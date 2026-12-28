@@ -807,9 +807,9 @@ impl Cluster {
         let mut held = HashMap::<Attempt, u64>::new();
         let mut posted = Vec::new();
         for (i, disk) in self.disks.iter().enumerate() {
-            let own = |lsn| Attempt {
+            let own = |number| Attempt {
                 coordinator: ShardId(i as u16),
-                lsn,
+                number,
             };
             let mut note_hold = |attempt, at: u64| {
                 let latest = held.entry(attempt).or_default();
@@ -819,10 +819,9 @@ impl Cluster {
                 MemDisk::with_bytes(disk.bytes()),
                 &self.identity(i),
                 None,
-                &mut |lsn, e: &Entry| match e.record {
-                    Record::Prepared { .. } => note_hold(own(lsn), e.at),
+                &mut |_, e: &Entry| match e.record {
                     Record::Held { attempt, .. } => note_hold(attempt, e.at),
-                    Record::Committed { hold } => posted.push((own(hold), e.at)),
+                    Record::Decided { attempt, .. } => posted.push((own(attempt), e.at)),
                     Record::Posted { attempt, posted_at } => {
                         assert!(e.at > posted_at);
                         posted.push((attempt, posted_at));
@@ -1084,11 +1083,22 @@ fn a_cross_shard_transfer_is_whole_after_a_crash_at_any_point() {
         credit: account(1, 1),
         amount: 10,
     };
+    // Three records are written, each with a write and a sync. The first attempt after a restart also
+    // needs a record for its number.
+    let operations = [(true, 8), (false, 6)];
+    let cases = operations.map(|(is_first, last)| (1..=last + 1).map(move |o| (is_first, last, o)));
     let (mut posted, mut dropped) = (0, 0);
-    // Four records are written, each with a write and a sync, so the ninth never fails.
-    for operation in 1..=9 {
+    for (is_first, last, operation) in cases.into_iter().flatten() {
         for seed in 0..50 {
             let mut c = Cluster::new(seed, 2);
+            if !is_first {
+                c.submit(one(Transfer {
+                    id: transfer_id(0, 2),
+                    credit: account(1, 2),
+                    ..transfer
+                }));
+                c.drain();
+            }
             c.set_fuse(Some(operation));
             c.submit(one(transfer));
             let mut result = Ok(());
@@ -1097,7 +1107,7 @@ fn a_cross_shard_transfer_is_whole_after_a_crash_at_any_point() {
             {
                 result = c.step(shard, 1);
             }
-            assert_eq!(result.is_err(), operation <= 8);
+            assert_eq!(result.is_err(), operation <= last);
             c.crash();
             c.set_fuse(None);
             c.start().unwrap();
@@ -1271,7 +1281,6 @@ fn a_question_about_an_old_attempt_gets_its_own_answer() {
         credit: missing,
         amount: 10,
     };
-    let first_hold = ACCOUNTS_PER_SHARD as u64 + 1;
     c.submit(one(transfer));
     c.drain();
     assert_eq!(c.rejected, 1);
@@ -1283,8 +1292,7 @@ fn a_question_about_an_old_attempt_gets_its_own_answer() {
     c.check_settled();
     assert_eq!(c.acknowledged.len(), 1);
 
-    let second_hold = first_hold + 2; // After the first attempt's hold and abort.
-    for (hold, posted) in [(first_hold, false), (second_hold, true)] {
+    for (hold, posted) in [(1, false), (2, true)] {
         let question = Input::Peer {
             from: ShardId(1),
             at: 0,
@@ -1302,6 +1310,111 @@ fn a_question_about_an_old_attempt_gets_its_own_answer() {
         };
         assert_eq!(posted_at.is_some(), posted);
     }
+}
+
+/// The coordinator's log says nothing about an attempt that it had not decided. After a restart, no
+/// other attempt may get its number, because a participant can still hold a part of it.
+#[test]
+fn a_forgotten_attempt_is_not_mistaken_for_a_later_one() {
+    let transfer = |local, amount| Transfer {
+        id: transfer_id(0, local),
+        debit: account(0, 0),
+        credit: account(1, local % 3),
+        amount,
+    };
+    // How many attempts there were before, some of them in an earlier run.
+    for before in 0..2 * 8 + 2 {
+        let mut c = Cluster::new(before as u64, 2);
+        for local in 0..before {
+            c.submit(one(transfer(100 + local, 1)));
+            c.drain();
+            if local == 3 {
+                c.start().unwrap();
+                c.drain();
+            }
+        }
+        c.submit(one(transfer(1, 1_000)));
+        c.step(0, 1).unwrap();
+        c.step(1, 1).unwrap(); // Shard 1 holds its part, and then the vote gets lost.
+        assert_eq!(c.shards[1].state().summary().pending_holds, 1);
+        c.unanswered.clear();
+        c.crash();
+        c.start().unwrap();
+        c.recovered[1] = true; // It asks later.
+
+        c.submit(one(transfer(2, 10)));
+        c.drain();
+        assert!(c.acknowledged.contains_key(&transfer_id(0, 2)));
+        c.settle();
+        c.check_settled();
+        let forgotten = c.shards[1].state().transfer(transfer_id(0, 1)).unwrap();
+        assert_eq!(forgotten, None);
+    }
+}
+
+/// Older versions logged the coordinator's hold, and named the attempt after the record's position.
+#[test]
+fn a_hold_in_the_log_of_an_older_version_is_called_off() {
+    let mut c = Cluster::new(1, 2);
+    let transfer = Transfer {
+        id: transfer_id(0, 1),
+        debit: account(0, 0),
+        credit: account(1, 1),
+        amount: 10,
+    };
+    let end = c.shards[0].position();
+    let hold = end.next_lsn;
+    let mut log = Log::open(
+        c.disks[0].clone(),
+        &c.identity(0),
+        Some(end),
+        &mut |_, _: &Entry| {},
+    )
+    .unwrap();
+    let writes = vec![Write::Transfer(transfer)];
+    let entry = |at, record| Entry { at, record };
+    log.append(&[entry(
+        5_000,
+        Record::Prepared {
+            participants: vec![ShardId(1)],
+            writes: writes.clone(),
+        },
+    )])
+    .unwrap();
+    let attempt = Attempt {
+        coordinator: ShardId(0),
+        number: hold,
+    };
+    let held = Record::Held {
+        attempt,
+        prepared_at: 5_000,
+        writes,
+    };
+    let end = c.shards[1].position();
+    let mut log = Log::open(
+        c.disks[1].clone(),
+        &c.identity(1),
+        Some(end),
+        &mut |_, _: &Entry| {},
+    )
+    .unwrap();
+    log.append(&[entry(5_001, held)]).unwrap();
+
+    c.start().unwrap();
+    for shard in &c.shards {
+        assert_eq!(shard.state().summary().pending_holds, 1);
+    }
+    c.drain();
+    for shard in &c.shards {
+        assert_eq!(shard.state().summary().pending_holds, 0);
+        assert_eq!(shard.state().transfer(transfer.id).unwrap(), None);
+    }
+    // A new attempt has another number.
+    c.submit(one(transfer));
+    c.drain();
+    c.check_settled();
+    assert_eq!(c.shards[0].state().committed(hold).unwrap(), None);
+    assert_eq!(c.acknowledged.len(), 1);
 }
 
 /// A retry can overtake the message that ends the attempt before it. The old hold must not count
@@ -1349,7 +1462,7 @@ fn a_shard_that_asked_hears_about_an_abort() {
         amount: 10,
     }));
     c.step(0, 1).unwrap();
-    let hold = ACCOUNTS_PER_SHARD as u64 + 1;
+    let hold = 1;
     let question = Input::Peer {
         from: ShardId(1),
         at: 0,

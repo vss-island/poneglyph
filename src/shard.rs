@@ -10,11 +10,13 @@
 //! last one knows whether the id is taken, so ids are unique in the whole database. The shard of the
 //! first write's id coordinates.
 //!
-//! 1. The coordinator checks its part, logs a hold and sends every other shard its part.
+//! 1. The coordinator checks its part, holds it in memory and sends every other shard its part.
 //! 2. Each participant checks its part, logs a hold and votes yes, or logs nothing and votes no.
-//! 3. The coordinator logs `Committed` or `Aborted`. This is the only decision, and the same record
-//!    makes or releases its own part. The client gets its answer here.
+//! 3. If all votes are yes, the coordinator logs `Decided`, which also makes its own part. That is
+//!    the only decision. Otherwise it forgets its hold. The client gets its answer here.
 //! 4. Each participant receives `Resolve` and logs that it made or released its part.
+//!
+//! So a client waits for two disk syncs in a row, one in step 2 and one in step 3.
 //!
 //! If a shard finds that a write was already made, the coordinator starts again without that write.
 //!
@@ -25,8 +27,14 @@
 //! the parts of other shards that wait for it go before new transactions, so that starting again
 //! comes to an end too.
 //!
-//! After a crash, a coordinator aborts every hold it had not decided. A participant asks the
-//! coordinator about each hold it still has, and hears "aborted" unless the log says otherwise.
+//! After a crash, a coordinator has forgotten every attempt it had not decided, so those are aborted. A
+//! participant asks the coordinator about each hold it still has, and hears "aborted" unless the log
+//! says otherwise.
+//!
+//! That is only right if the coordinator never gives a new attempt the number of a forgotten one. A
+//! participant that still holds a part of the old attempt would hear about the new one. So the
+//! coordinator logs [`Record::Attempts`] before any message can leave with a number that the last such
+//! record doesn't cover. After a restart it starts behind all numbers that this covers.
 //!
 //! # Lost messages
 //!
@@ -79,7 +87,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::log::{Log, LogIdentity, LogPosition, MAX_PAYLOAD};
 use crate::record::{Attempt, Entry, Key, Lsn, Record};
-use crate::state::{Checked, Problem, State};
+use crate::state::{Checked, Hold, Problem, State};
 use crate::storage::{Directory, Storage, StorageError};
 use crate::types::{
     AccountId, CommitReceipt, Duplicate, LedgerCode, Reject, RowKey, ShardId, Transaction,
@@ -97,6 +105,10 @@ const MAX_CLOCK_DIFFERENCE: u64 = 60 * 1_000_000_000;
 /// How far ahead of a read a [`Record::Ceiling`] is, in nanoseconds. So a shard with many reads and
 /// no writes makes only one per second. After a restart its clock can be ahead by this much.
 const CEILING_MARGIN: u64 = 1_000_000_000;
+
+/// How many attempts one [`Record::Attempts`] covers. A restart skips the rest of them, and there are
+/// enough numbers for that.
+const ATTEMPTS_AT_ONCE: u64 = if cfg!(test) { 8 } else { 1 << 20 };
 
 pub(crate) type CommitResult = Result<CommitReceipt, Reject>;
 
@@ -116,7 +128,7 @@ pub(crate) enum No {
 /// What a coordinator asks another shard to hold.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Prepared {
-    /// The timestamp of the coordinator's record.
+    /// When the coordinator started the attempt, by its clock.
     prepared_at: u64,
     /// The shard has not voted on this transaction before, in this attempt or an earlier one.
     is_first: bool,
@@ -126,21 +138,21 @@ pub(crate) struct Prepared {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum PeerMessage {
     Prepare {
-        hold: Lsn,
+        hold: u64,
         prepared: Prepared,
     },
     Vote {
-        hold: Lsn,
+        hold: u64,
         vote: Vote,
     },
     /// The coordinator's decision: the posting time, or `None` if it was aborted.
     Resolve {
-        hold: Lsn,
+        hold: u64,
         posted_at: Option<u64>,
     },
     /// Asks the coordinator for a decision that a crash may have hidden from this shard.
     Query {
-        hold: Lsn,
+        hold: u64,
     },
 }
 
@@ -229,8 +241,10 @@ pub(crate) struct Shard<S, T> {
     /// Records of the current batch, already applied to `state` but not on disk yet.
     unwritten: Vec<Entry>,
     outputs: Vec<Output<T>>,
-    /// Transactions that this shard coordinates and has not decided, by their hold.
-    pending: HashMap<Lsn, Pending<T>>,
+    /// Transactions that this shard coordinates and has not decided, by the number of their attempt.
+    pending: HashMap<u64, Pending<T>>,
+    /// The number of the next attempt that this shard coordinates.
+    next_attempt: u64,
     /// Reads that run after the next flush, because they may see records that are not on disk yet.
     ready: Vec<ReadFn>,
     /// Who wants to know where the log ends after the next flush.
@@ -431,6 +445,8 @@ impl<S: Storage, T> Shard<S, T> {
         let log = Log::open(storage, identity, position, &mut state)?;
         Ok(Self {
             clock: log.position().last_at.max(state.ceiling()),
+            // In logs of older versions, the number of an attempt is the position of a record.
+            next_attempt: state.attempts().max(log.position().next_lsn),
             id: identity.shard,
             shard_count: identity.shard_count,
             log,
@@ -455,9 +471,13 @@ impl<S: Storage, T> Shard<S, T> {
         let holds: Vec<Attempt> = self.state.holds().into_keys().collect();
         for attempt in holds {
             if attempt.coordinator == self.id {
-                self.abort(attempt.lsn)?;
+                // Only older versions logged these.
+                let participants = self.participants(attempt.number);
+                let hold = attempt.number;
+                self.write(Record::Aborted { hold })?;
+                self.resolve(hold, participants, None);
             } else {
-                let hold = attempt.lsn;
+                let hold = attempt.number;
                 self.send(attempt.coordinator, PeerMessage::Query { hold });
             }
         }
@@ -501,7 +521,7 @@ impl<S: Storage, T> Shard<S, T> {
                     let holds: Vec<Attempt> = self.state.holds().into_keys().collect();
                     for attempt in holds {
                         if attempt.coordinator == peer {
-                            let hold = attempt.lsn;
+                            let hold = attempt.number;
                             self.send(peer, PeerMessage::Query { hold });
                         }
                     }
@@ -568,11 +588,37 @@ impl<S: Storage, T> Shard<S, T> {
         self.outputs.push(Output::Send { to, at, message });
     }
 
-    fn own(&self, lsn: Lsn) -> Attempt {
+    fn own(&self, number: u64) -> Attempt {
         Attempt {
             coordinator: self.id,
-            lsn,
+            number,
         }
+    }
+
+    /// Holds this shard's part of a new attempt. Returns its number and the time when it started.
+    fn hold_own(
+        &mut self,
+        participants: Vec<ShardId>,
+        writes: Vec<Write>,
+    ) -> Result<(u64, u64), StorageError> {
+        let number = self.next_attempt;
+        self.next_attempt += 1;
+        if number >= self.state.attempts() {
+            // Messages about the attempt wait for the next flush, and so for this.
+            let until = number + ATTEMPTS_AT_ONCE;
+            self.write(Record::Attempts { until })?;
+        }
+        self.clock = self.clock.checked_add(1).expect("the clock ran out");
+        let now = self.clock;
+        let hold = Hold {
+            participants,
+            prepared_at: now,
+            held_at: now,
+            writes,
+            is_logged: false,
+        };
+        self.state.hold_own(number, hold)?;
+        Ok((number, now))
     }
 
     /// Checks this shard's part and asks the others to check theirs.
@@ -632,10 +678,8 @@ impl<S: Storage, T> Shard<S, T> {
             ..Votes::default()
         };
         pending.votes.add(Ok(checked));
-        let (hold, prepared_at) = self.write(Record::Prepared {
-            participants: others.keys().copied().collect(),
-            writes,
-        })?;
+        let participants = others.keys().copied().collect();
+        let (hold, prepared_at) = self.hold_own(participants, writes)?;
         for (shard, part) in others {
             let prepared = Prepared {
                 prepared_at,
@@ -659,7 +703,7 @@ impl<S: Storage, T> Shard<S, T> {
             PeerMessage::Prepare { hold, prepared } => {
                 let attempt = Attempt {
                     coordinator: from,
-                    lsn: hold,
+                    number: hold,
                 };
                 self.hold_part(attempt, prepared)?;
             }
@@ -678,7 +722,7 @@ impl<S: Storage, T> Shard<S, T> {
             PeerMessage::Resolve { hold, posted_at } => {
                 let attempt = Attempt {
                     coordinator: from,
-                    lsn: hold,
+                    number: hold,
                 };
                 self.waiting_parts.remove(&attempt);
                 if self.state.hold(attempt).is_some() {
@@ -743,7 +787,7 @@ impl<S: Storage, T> Shard<S, T> {
                 },
             }
         };
-        let hold = attempt.lsn;
+        let hold = attempt.number;
         self.send(attempt.coordinator, PeerMessage::Vote { hold, vote });
         Ok(())
     }
@@ -802,7 +846,7 @@ impl<S: Storage, T> Shard<S, T> {
         let waiting: BTreeSet<Attempt> = undecided.chain(foreign).collect();
         let overdue = std::mem::replace(&mut self.overdue, waiting);
         for attempt in &overdue & &self.overdue {
-            let hold = attempt.lsn;
+            let hold = attempt.number;
             if attempt.coordinator != self.id {
                 self.send(attempt.coordinator, PeerMessage::Query { hold });
                 continue;
@@ -830,7 +874,7 @@ impl<S: Storage, T> Shard<S, T> {
     }
 
     /// Ends an attempt once every vote is in, or once a missing vote can't come any more.
-    fn decide(&mut self, hold: Lsn) -> Result<(), StorageError> {
+    fn decide(&mut self, hold: u64) -> Result<(), StorageError> {
         let mut pending = self.pending.remove(&hold).expect("it was not decided yet");
         let votes = std::mem::take(&mut pending.votes);
         if votes.start_again || !votes.duplicates.is_empty() {
@@ -844,8 +888,12 @@ impl<S: Storage, T> Shard<S, T> {
             self.abort(hold)?;
             self.finish(pending, Err(reject));
         } else {
-            let participants = self.participants(hold);
-            let (_, at) = self.write(Record::Committed { hold })?;
+            let own = self.own_hold(hold);
+            let (participants, writes) = (own.participants.clone(), own.writes.clone());
+            let (_, at) = self.write(Record::Decided {
+                attempt: hold,
+                writes,
+            })?;
             self.resolve(hold, participants, Some(at));
             self.wake(self.own(hold))?;
             self.finish(pending, Ok(Some(at)));
@@ -853,19 +901,24 @@ impl<S: Storage, T> Shard<S, T> {
         Ok(())
     }
 
-    fn abort(&mut self, hold: Lsn) -> Result<(), StorageError> {
+    /// Calls off an attempt. That needs no record, because after a restart it is called off anyway.
+    fn abort(&mut self, hold: u64) -> Result<(), StorageError> {
         let participants = self.participants(hold);
-        self.write(Record::Aborted { hold })?;
+        self.state.release_own(hold)?;
         self.resolve(hold, participants, None);
         self.wake(self.own(hold))
     }
 
-    fn participants(&self, hold: Lsn) -> Vec<ShardId> {
-        let hold = self.state.hold(self.own(hold));
-        hold.expect("it was not decided yet").participants.clone()
+    fn own_hold(&self, number: u64) -> &Hold {
+        let hold = self.state.hold(self.own(number));
+        hold.expect("it was not decided yet")
     }
 
-    fn resolve(&mut self, hold: Lsn, participants: Vec<ShardId>, posted_at: Option<u64>) {
+    fn participants(&self, number: u64) -> Vec<ShardId> {
+        self.own_hold(number).participants.clone()
+    }
+
+    fn resolve(&mut self, hold: u64, participants: Vec<ShardId>, posted_at: Option<u64>) {
         for shard in participants {
             self.send(shard, PeerMessage::Resolve { hold, posted_at });
         }
@@ -876,7 +929,7 @@ impl<S: Storage, T> Shard<S, T> {
     fn on_peer_stopped(&mut self, peer: ShardId) -> Result<(), StorageError> {
         self.stopped_peers.insert(peer);
         self.waiting_parts.retain(|a, _| a.coordinator != peer);
-        let mut undecided: Vec<Lsn> = self
+        let mut undecided: Vec<u64> = self
             .pending
             .iter()
             .filter(|(_, p)| p.votes.missing.contains(&peer))
@@ -912,7 +965,7 @@ impl<S: Storage, T> Shard<S, T> {
                 Waiter::Part(attempt) => {
                     if self.waiting_parts.remove(&attempt).is_some() {
                         let vote = Err(No::Rejected(0, unavailable));
-                        let hold = attempt.lsn;
+                        let hold = attempt.number;
                         self.send(attempt.coordinator, PeerMessage::Vote { hold, vote });
                     }
                 }

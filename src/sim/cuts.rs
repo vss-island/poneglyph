@@ -32,6 +32,14 @@ impl Cluster {
             Shard::open(disk, directory, &identity, self.memory).unwrap()
         });
         let mut shards: Vec<_> = shards.collect();
+        // The nodes of a cluster start one after the other. So a coordinator can begin new attempts
+        // before another shard asks about an old one, and must not give them the same number.
+        for shard in &shards {
+            for attempt in shard.state().holds().into_keys() {
+                let coordinator = shards[usize::from(attempt.coordinator.0)].state();
+                assert!(attempt.number < coordinator.attempts(), "cut at {until}");
+            }
+        }
         recover_all(&mut shards).unwrap();
         shards
     }
