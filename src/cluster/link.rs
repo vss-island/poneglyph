@@ -98,12 +98,7 @@ impl Link {
     }
 
     /// Each connection has its own ids, so a late response of an old one must not count.
-    pub(super) fn on_response(
-        &self,
-        from: &mpsc::UnboundedSender<Frame>,
-        id: u64,
-        response: Response,
-    ) {
+    pub fn on_response(&self, from: &mpsc::UnboundedSender<Frame>, id: u64, response: Response) {
         let waiting = match &mut *self.connection() {
             Some(c) if c.outgoing.same_channel(from) => c.waiting.remove(&id),
             _ => None,
