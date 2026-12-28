@@ -1,6 +1,6 @@
 //! Uses the database like an application would: over a socket, with an ordinary Postgres driver.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -1132,20 +1132,31 @@ impl RawClient {
     /// Reads everything up to "ready for query". Returns the error code, if there is one, and the
     /// state of the transaction.
     fn answer(&mut self) -> (String, char) {
-        let mut code = String::new();
+        let (_, code, state) = self.read_answer().unwrap();
+        (code, state)
+    }
+
+    /// Like [`Self::answer`], but also returns the first column of the first row, and fails if the
+    /// server has gone.
+    fn read_answer(&mut self) -> io::Result<(String, String, char)> {
+        let (mut value, mut code) = (String::new(), String::new());
         loop {
             let mut head = [0; 5];
-            self.0.read_exact(&mut head).unwrap();
+            self.0.read_exact(&mut head)?;
             let length = u32::from_be_bytes(head[1..].try_into().unwrap());
             let mut body = vec![0; length as usize - 4];
-            self.0.read_exact(&mut body).unwrap();
+            self.0.read_exact(&mut body)?;
             match head[0] {
                 b'E' => {
                     let mut fields = body.split(|b| *b == 0);
                     let field = fields.find(|f| f.first() == Some(&b'C')).unwrap();
                     code = String::from_utf8(field[1..].into()).unwrap();
                 }
-                b'Z' => return (code, body[0].into()),
+                b'D' if value.is_empty() => {
+                    let length = u32::from_be_bytes(body[2..6].try_into().unwrap());
+                    value = String::from_utf8(body[6..][..length as usize].into()).unwrap();
+                }
+                b'Z' => return Ok((value, code, body[0].into())),
                 _ => {}
             }
         }
@@ -1296,6 +1307,130 @@ async fn everything_is_there_after_the_server_was_killed() {
         text(&client, "SELECT count(*) FROM more").await.unwrap(),
         "2"
     );
+}
+
+/// Clients send many statements without waiting, and some hang up before the answers. Each answer has
+/// to be the one of its own statement, and what was confirmed must be there after a crash.
+#[test]
+fn answers_belong_to_their_statements_and_are_true_after_a_crash() {
+    const CLIENTS: u32 = 8;
+    const BATCH: u32 = 20;
+    let dir = TempDir::new().unwrap();
+    let dir = dir.path().join("db");
+    let server = Process::start(&dir);
+    let address = server.1;
+    let mut client = RawClient::connect(address);
+    client.simple("CREATE TABLE t (a int PRIMARY KEY)");
+    let work = move |number: u32| {
+        let mut client = RawClient::connect(address);
+        let mut confirmed = Vec::new();
+        for batch in 0.. {
+            let first = number * 10_000_000 + batch * BATCH;
+            let mut messages = Vec::new();
+            for n in 0..BATCH {
+                // Every fourth one repeats the one before, and fails.
+                let key = first + n - u32::from(n % 4 == 3);
+                let sql = format!("\0INSERT INTO t VALUES ({key}) RETURNING a\0\0\0");
+                for (kind, body) in [
+                    (b'P', sql.as_bytes()),
+                    (b'B', &[0; 8]),
+                    (b'E', &[0; 5]),
+                    (b'S', &[]),
+                ] {
+                    messages.push(kind);
+                    messages.extend((body.len() as u32 + 4).to_be_bytes());
+                    messages.extend(body);
+                }
+            }
+            if client.0.write_all(&messages).is_err() {
+                return confirmed;
+            }
+            if batch % 5 == 4 {
+                // Hangs up. Whether these were posted stays unknown.
+                match TcpStream::connect(address) {
+                    Ok(_) => client = RawClient::connect(address),
+                    Err(_) => return confirmed,
+                }
+                continue;
+            }
+            for n in 0..BATCH {
+                let Ok((value, code, state)) = client.read_answer() else {
+                    return confirmed;
+                };
+                let (key, expected) = match n % 4 {
+                    3 => (String::new(), "23505"),
+                    _ => ((first + n).to_string(), ""),
+                };
+                assert_eq!((value, &*code, state), (key, expected, 'I'));
+                if n % 4 != 3 {
+                    confirmed.push(first + n);
+                }
+            }
+        }
+        unreachable!()
+    };
+    let workers: Vec<_> = (0..CLIENTS)
+        .map(|number| std::thread::spawn(move || work(number)))
+        .collect();
+    std::thread::sleep(Duration::from_secs(1));
+    drop(server); // kill -9
+    let confirmed: Vec<_> = workers.into_iter().map(|w| w.join()).collect();
+
+    let server = Process::start(&dir);
+    let mut client = RawClient::connect(server.1);
+    let mut count = 0;
+    for keys in confirmed {
+        let keys = keys.expect("a client got a wrong answer");
+        for keys in keys.chunks(500) {
+            let list: Vec<_> = keys.iter().map(u32::to_string).collect();
+            let sql = format!("SELECT count(*) FROM t WHERE a IN ({})\0", list.join(","));
+            client.send(Some(b'Q'), sql.as_bytes());
+            let (found, ..) = client.read_answer().unwrap();
+            assert_eq!(found, keys.len().to_string());
+            count += keys.len();
+        }
+    }
+    assert!(count > 0);
+}
+
+/// Reading a very long statement takes a while, and must not take the threads of all others.
+#[test]
+fn large_statements_do_not_hold_up_others() {
+    let server = Server::start(2);
+    let address = server.address;
+    let list = vec!["1"; 300_000].join(",");
+    let large = Arc::new(format!("SELECT 1 WHERE 1 IN ({list})"));
+    let working = Arc::new(());
+    let threads = std::thread::available_parallelism().unwrap().get();
+    // Prepared or not, there are more of them than the server has threads.
+    let workers: Vec<_> = (0..2 * threads)
+        .map(|n| {
+            let (large, working) = (large.clone(), working.clone());
+            std::thread::spawn(move || {
+                let mut client = RawClient::connect(address);
+                let run = [RawClient::simple as Run, RawClient::extended][n % 2];
+                let answers = [(); 4].map(|_| run(&mut client, &large));
+                drop(working);
+                answers
+            })
+        })
+        .collect();
+    let still_working = Arc::downgrade(&working);
+    drop(working);
+    let mut client = RawClient::connect(address);
+    client.simple("CREATE TABLE t (a int PRIMARY KEY)");
+    let mut done = 0;
+    while still_working.strong_count() > 0 {
+        let sql = format!("INSERT INTO t VALUES ({done})");
+        assert_eq!(client.extended(&sql), (String::new(), 'I'));
+        done += 1;
+    }
+    for worker in workers {
+        for answer in worker.join().unwrap() {
+            assert_eq!(answer, (String::new(), 'I'));
+        }
+    }
+    assert!(done >= 30, "only {done} small statements in all that time");
 }
 
 /// Applications read columns by these names. All of them are those of Postgres.

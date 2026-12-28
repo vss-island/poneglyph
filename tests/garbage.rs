@@ -320,3 +320,56 @@ fn broken_messages_only_end_their_own_connection() {
     });
     run("SELECT count(*) FROM t").unwrap();
 }
+
+/// Reads messages until one of this kind, and returns the kinds of all of them.
+fn read_until(stream: &mut TcpStream, last: u8) -> String {
+    let mut kinds = String::new();
+    loop {
+        let mut header = [0; 5];
+        stream.read_exact(&mut header).unwrap();
+        let len = u32::from_be_bytes(header[1..].try_into().unwrap());
+        stream.read_exact(&mut vec![0; len as usize - 4]).unwrap();
+        kinds.push(header[0].into());
+        if header[0] == last {
+            return kinds;
+        }
+    }
+}
+
+/// Answers may wait for the end of the statement, but not if the client asks for them before.
+#[test]
+fn flush_brings_the_answers_so_far() {
+    let server = Server::start(2);
+    let mut stream = TcpStream::connect(server.address).unwrap();
+    let timeout = Some(Duration::from_secs(20));
+    stream.set_read_timeout(timeout).unwrap();
+    let mut startup = 196_608_u32.to_be_bytes().to_vec();
+    startup.extend(b"user\0u\0\0");
+    let len = startup.len() as u32 + 4;
+    stream.write_all(&len.to_be_bytes()).unwrap();
+    stream.write_all(&startup).unwrap();
+    read_until(&mut stream, b'Z');
+
+    let parse = |sql: &str| message(b'P', format!("\0{sql}\0\0\0").as_bytes());
+    let bind = message(b'B', &[0; 8]);
+    let bind_a_value = message(b'B', b"\0\0\0\0\0\x01\0\0\0\x011\0\0");
+    let execute = message(b'E', &[0; 5]);
+    let (flush, sync) = (message(b'H', b""), message(b'S', b""));
+    let mut send = |messages: &[&[u8]], last| {
+        stream.write_all(&messages.concat()).unwrap();
+        read_until(&mut stream, last)
+    };
+    assert_eq!(send(&[&parse("SELECT 1"), &flush], b'1'), "1");
+    assert_eq!(send(&[&bind, &flush], b'2'), "2");
+    assert_eq!(send(&[&execute, &sync], b'Z'), "DCZ");
+    // The same without a statement.
+    assert_eq!(send(&[&parse(""), &bind, &execute, &sync], b'Z'), "12IZ");
+    assert_eq!(
+        send(&[&parse(""), &bind_a_value, &execute, &sync], b'Z'),
+        "1EZ"
+    );
+    assert_eq!(
+        send(&[&parse("SELECT 1"), &bind_a_value, &execute, &sync], b'Z'),
+        "12EZ"
+    );
+}
