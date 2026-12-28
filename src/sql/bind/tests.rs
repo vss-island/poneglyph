@@ -168,13 +168,12 @@ fn operators_need_types_that_fit() {
         ("CASE WHEN id THEN 1 END", code::TYPE_MISMATCH),
         ("id::uuid", "42846"),
         ("id::varchar(3)", code::UNSUPPORTED),
-        ("id ~ 'a'", code::NO_FUNCTION),
+        ("id ~ 'a'", code::UNSUPPORTED),
         ("id & 1", code::UNSUPPORTED),
         ("count(id, id)", code::NO_FUNCTION),
     ] {
         let found = failure(sql).0;
-        let either = [code, code::UNSUPPORTED];
-        assert!(either.contains(&&*found), "{sql}: {found}");
+        assert_eq!(found, code, "{sql}");
     }
 }
 

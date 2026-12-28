@@ -4,6 +4,7 @@ use super::catalog::{Catalog, Table, TableId};
 use super::error::SqlError;
 use super::plan::{self, Insert, Plan, Select};
 use super::value::{Type, Value};
+use crate::numbers::TableNumber;
 
 /// A catalog with the tables of these `CREATE TABLE` statements, numbered from 0.
 pub(super) fn catalog(definitions: &[&str]) -> Catalog {
@@ -12,7 +13,7 @@ pub(super) fn catalog(definitions: &[&str]) -> Catalog {
             panic!("{sql} makes no table");
         };
         Table {
-            id: TableId::User(number),
+            id: TableId::User(TableNumber::new(number)),
             ..Table::clone(&table)
         }
     });

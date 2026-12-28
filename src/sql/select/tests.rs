@@ -22,7 +22,7 @@ fn count(sql: &str) -> (usize, usize, usize) {
     let rows = found.iter().filter(|a| !a.is_large()).count();
     let placed = found
         .iter()
-        .filter(|a| a.is_large() && a.shard(7).is_some());
+        .filter(|a| a.is_large() && a.shard(ShardCount::new(7).unwrap()).is_some());
     (rows, found.len() - rows, placed.count())
 }
 
@@ -87,7 +87,7 @@ fn no_row_that_matches_is_left_out() {
                 Value::Text(["", "a", "a\0", "b"][n as usize / 25].into()),
                 Value::Int(n % 3),
             ];
-            rows.push((table.row_key(0, &row), row));
+            rows.push((table.row_key(TableNumber::new(0), &row), row));
         }
         let mut seed = 1u64;
         let mut random = |n: usize| {
@@ -163,7 +163,10 @@ fn a_join_looks_up_only_the_keys_that_it_needs() {
     // The filter finds a single row by itself.
     let found = look_up("shop = 1 AND day = 1 AND id = 1", &[0], &[&[7]]);
     let row = [1, 1, 1].map(Value::Int);
-    assert_eq!(found, [Access::Row(table.row_key(1, &row))]);
+    assert_eq!(
+        found,
+        [Access::Row(table.row_key(TableNumber::new(1), &row))]
+    );
     assert!(look_up("true", &[0], &[]).is_empty());
 
     let can = |filter: Option<&str>, columns: &[usize]| {
@@ -268,7 +271,7 @@ fn answer(sql: &str, shards: usize) -> Result<Vec<String>, SqlError> {
             Value::Int(stock),
         ];
         let part = &mut parts[id as usize * 5 % shards];
-        part.add_stored(&select.tables[0], &encode_row(&row), Some(9))?;
+        part.add_stored(&select.tables[0], &encode_row(&row), Some(Time::new(9)))?;
     }
     let parts = parts.into_iter().map(|part| {
         let bytes = postcard::to_stdvec(&part.finish()).unwrap();
