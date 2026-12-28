@@ -18,6 +18,7 @@
 //! hold can only be posted later than the time it was made. So everything up to the account's oldest
 //! hold is settled. Without holds, that is everything.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map, hash_map};
 use std::sync::Arc;
 
@@ -35,7 +36,7 @@ use crate::storage::{Directory, StorageError};
 use crate::store::{Checkpoint, Direction, Scan, Store};
 use crate::types::{
     Account, AccountBalance, AccountId, BalanceLimit, Duplicate, LedgerCode, PostedTransfer,
-    Reject, RowKey, ShardId, ShardSummary, Totals, Transfer, TransferId, Write,
+    Reject, RowKey, RowRange, ShardId, ShardSummary, Totals, Transfer, TransferId, Write,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +86,9 @@ pub(crate) struct Row {
 
 /// A row with its key as in its [`RowKey`].
 type KeyAndRow = (Arc<[u8]>, Row);
+
+/// The same for a time at which the row may not have been there.
+type KeyAndPastRow = (Arc<[u8]>, Option<Row>);
 
 /// A table definition. Its position in [`State::tables`] is its number.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -516,36 +520,67 @@ impl State {
         Ok(now.or_else(|| self.old_rows.row_at(key, at).cloned()))
     }
 
-    /// The rows of a table with their keys, in the order of these. Only those after `after`.
+    /// The rows of a table with their keys, in the order of these.
     pub fn rows(
         &self,
         table: u32,
-        after: Option<&[u8]>,
+        range: &RowRange,
+        direction: Direction,
     ) -> Result<impl Iterator<Item = Stored<KeyAndRow>>, StorageError> {
-        let mut keys = entry::all_rows(table);
-        if let Some(after) = after {
-            keys.start.extend(after);
-            keys.start = just_after(keys.start);
-        }
-        let scan = self.store.scan(keys)?;
+        let keys = entry::row_keys(table, range);
+        let scan = self.store.scan_in(keys, direction)?;
         Ok(decoded(scan, |key, value| {
             Some((entry::decode_row_key(key)?.into(), to_row(value)?))
         }))
     }
 
-    /// The rows of a table that were there at a time and have been changed or deleted since, also
-    /// with their keys. Only those after `after` and up to `last`, if these are given.
+    /// The same for the rows that were there at a time. The state must still
+    /// [have](Self::has_rows_at) that.
     ///
-    /// Together with those of [`rows`](Self::rows) from that time or before, these are the rows as
-    /// they were then. The state must still [have](Self::has_rows_at) that.
-    pub fn replaced_rows(
+    /// A key without a row at that time can give `None`. So a read can stop at any key and go on
+    /// [beyond](RowRange::beyond) it later, also if rows have changed in between.
+    pub fn rows_at(
         &self,
         table: u32,
         at: u64,
-        after: Option<&[u8]>,
-        last: Option<&[u8]>,
-    ) -> impl Iterator<Item = (Arc<[u8]>, &Row)> {
-        self.old_rows.at(table, at, after, last)
+        range: &RowRange,
+        direction: Direction,
+    ) -> Result<impl Iterator<Item = Stored<KeyAndPastRow>>, StorageError> {
+        let mut now = self.rows(table, range, direction)?.peekable();
+        // This goes from key to key, however many old rows each has. All of them count for the pace of
+        // a read, because there can be many that changed before `at` and don't matter to it.
+        let mut rest = Some(range.clone());
+        let replaced = std::iter::from_fn(move || {
+            let range = rest.take()?;
+            let key = self.old_rows.next_key(table, &range, direction)?;
+            rest = Some(range.beyond(&key.key, direction));
+            Some(key)
+        });
+        let mut replaced = replaced.peekable();
+        Ok(std::iter::from_fn(move || {
+            let order = match (now.peek(), replaced.peek()) {
+                (None, None) => return None,
+                (Some(Err(_)), _) | (_, None) => Ordering::Less,
+                (None, _) => Ordering::Greater,
+                (Some(Ok((a, _))), Some(b)) => match direction {
+                    Direction::Ascending => a.cmp(&b.key),
+                    Direction::Descending => b.key.cmp(a),
+                },
+            };
+            let old = (order != Ordering::Less).then(|| replaced.next()).flatten();
+            let new = (order != Ordering::Greater).then(|| now.next()).flatten();
+            Some(match (new, old) {
+                (Some(Err(e)), _) => Err(e),
+                // Nothing that was replaced can be from the same time.
+                (Some(Ok((key, row))), _) if row.posted_at <= at => Ok((key, Some(row))),
+                (_, Some(key)) => {
+                    let row = self.old_rows.row_at(&key, at).cloned();
+                    Ok((key.key, row))
+                }
+                (Some(Ok((key, _))), None) => Ok((key, None)),
+                (None, None) => unreachable!("one of them has the next key"),
+            })
+        }))
     }
 
     /// Whether the rows that this part makes may have been there before and be deleted by now, all

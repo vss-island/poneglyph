@@ -7,8 +7,8 @@
 use crate::record::{Lsn, limit_code, take, take_limit};
 use crate::store::Keys;
 use crate::types::{
-    Account, AccountBalance, AccountId, LedgerCode, PostedTransfer, RowKey, ShardId, Totals,
-    Transfer, TransferId,
+    Account, AccountBalance, AccountId, LedgerCode, PostedTransfer, RowKey, RowRange, ShardId,
+    Totals, Transfer, TransferId,
 };
 
 const ACCOUNT: u8 = 1;
@@ -216,8 +216,13 @@ pub(crate) fn decode_row_key(key: &[u8]) -> Option<&[u8]> {
     key.get(5..).filter(|_| key[0] == ROW)
 }
 
-pub(crate) fn all_rows(table: u32) -> Keys {
-    Keys::with_prefix(&key(ROW, table.to_be_bytes()))
+pub(crate) fn row_keys(table: u32, range: &RowRange) -> Keys {
+    let mut keys = Keys::with_prefix(&key(ROW, table.to_be_bytes()));
+    if let Some(end) = &range.end {
+        keys.end = [&keys.start, &**end].concat();
+    }
+    keys.start.extend(&range.start);
+    keys
 }
 
 pub(crate) fn encode_row(posted_at: u64, value: &[u8]) -> Vec<u8> {

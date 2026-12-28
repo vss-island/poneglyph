@@ -165,6 +165,170 @@ async fn a_condition_splits_a_table_into_three() {
     );
 }
 
+/// A condition on the first columns of a key reads only a part of the table, in order. `(…) IS TRUE`
+/// hides it from the planner, so the database looks at every row and sorts them.
+#[tokio::test]
+async fn ways_to_find_rows_agree() {
+    const VALUES: [(&str, &[&str]); 8] = [
+        ("smallint", &["-300", "-1", "0", "1", "2", "255", "256"]),
+        ("integer", &["-70000", "-1", "0", "1", "2", "255", "256"]),
+        (
+            "bigint",
+            &["-5000000000", "-1", "0", "1", "2", "255", "5000000000"],
+        ),
+        (
+            "numeric",
+            &[
+                "-10.5", "-1", "0", "0.05", "0.5", "1.0", "1.00", "9", "10", "100",
+            ],
+        ),
+        ("text", &["", " ", "a", "ab", "a b", "b", "é"]),
+        ("boolean", &["true", "false"]),
+        (
+            "uuid",
+            &[
+                "00000000-0000-0000-0000-000000000000",
+                "0194d3c0-0000-7000-8000-00000000000a",
+                "0194d3c0-0000-7000-8000-00000000000b",
+                "ffffffff-ffff-ffff-ffff-ffffffffffff",
+            ],
+        ),
+        (
+            "timestamptz",
+            &[
+                "1969-12-31 23:59:59+00",
+                "1970-01-01 00:00:00+00",
+                "2026-12-28 12:00:00+00",
+                "2026-12-28 12:00:00.000001+00",
+            ],
+        ),
+    ];
+    let mut found = 0;
+    for seed in seeds() {
+        let mut rng = Rng(seed);
+        let shards = 1 + (seed % 5) as u16;
+        let server = match seed % 2 {
+            0 => Server::start(shards),
+            _ => Server::start_on_disk(shards),
+        };
+        let client = server.connect().await;
+        let count = 1 + rng.below(3);
+        let types: Vec<_> = (0..count).map(|_| rng.pick(&VALUES)).collect();
+        let constant = |rng: &mut Rng, column: usize| {
+            let (ty, values) = types[column];
+            format!("CAST('{}' AS {ty})", rng.pick(values))
+        };
+        let columns = types.iter().enumerate();
+        let columns = columns
+            .map(|(i, (ty, _))| format!("c{i} {ty}"))
+            .collect::<Vec<_>>();
+        let key: Vec<_> = (0..count).map(|i| format!("c{i}")).collect();
+        let key = key.join(", ");
+        let place = match rng.below(3) {
+            0 => format!(" PARTITION BY HASH (c{})", rng.below(count)),
+            1 => format!(" PARTITION BY HASH ({key})"),
+            _ => String::new(),
+        };
+        let columns = columns.join(", ");
+        let create = format!("CREATE TABLE t ({columns}, v int, PRIMARY KEY ({key})){place}");
+        load(&client, &[create]).await;
+        let insert = |rng: &mut Rng, v: usize| {
+            let values: Vec<_> = (0..count).map(|i| constant(rng, i)).collect();
+            format!("INSERT INTO t VALUES ({}, {v})", values.join(", "))
+        };
+        for v in 0..80 {
+            // Many of these are there already.
+            let _ = ask(&client, &insert(&mut rng, v), Protocol::Simple).await;
+        }
+        for round in 0..QUERIES {
+            // Some of the queries see changes that aren't committed yet.
+            if round % 10 == 0 {
+                load(&client, &["BEGIN".into()]).await;
+                for _ in 0..rng.below(8) {
+                    let v = rng.below(80);
+                    load(&client, &[format!("DELETE FROM t WHERE v = {v}")]).await;
+                    let sql = format!("UPDATE t SET v = v + 100 WHERE v = {}", rng.below(80));
+                    load(&client, &[sql]).await;
+                }
+            }
+            let mut conditions = Vec::new();
+            for column in 0..count {
+                let c = format!("c{column}");
+                let op = rng.pick(&["<", "<=", ">", ">="]);
+                let [x, y, z] = [(); 3].map(|()| constant(&mut rng, column));
+                conditions.push(match rng.below(9) {
+                    0 | 1 => format!("{c} = {x}"),
+                    2 => format!("{x} = {c}"),
+                    3 => format!("{c} IN ({x}, {y}, {x}, NULL)"),
+                    4 => format!("{c} {op} {x}"),
+                    5 => format!("{x} {op} {c} AND {c} <> {y}"),
+                    6 => format!("{c} BETWEEN {x} AND {y}"),
+                    7 => format!("{c} {op} {x} AND {c} {op} {y} AND {c} < {z}"),
+                    _ => continue,
+                });
+            }
+            if conditions.is_empty() || rng.one_in(4) {
+                conditions.push(format!("v < {}", rng.below(200)));
+            }
+            let p = conditions.join(" AND ");
+            let mut order: Vec<_> = (0..count).map(|i| format!("c{i}")).collect();
+            let direction = rng.pick(&["", " DESC"]);
+            if rng.one_in(3) {
+                order.rotate_left(1);
+            }
+            if rng.one_in(4) {
+                order.insert(rng.below(count + 1), "v".into());
+            }
+            let mut order: Vec<_> = order.iter().map(|c| format!("{c}{direction}")).collect();
+            if rng.one_in(4) {
+                order[0] = order[0].replace(" DESC", "") + rng.pick(&["", " DESC"]);
+            }
+            let order = order.join(", ");
+            let limit = match rng.below(3) {
+                0 => String::new(),
+                1 => format!(" LIMIT {}", rng.below(12)),
+                _ => format!(" LIMIT {} OFFSET {}", rng.below(12), rng.below(12)),
+            };
+            let _note = OnPanic(format!(
+                "seed {seed}: ({key}){place} {p} ORDER BY {order}{limit}"
+            ));
+            for sql in [
+                format!("SELECT * FROM t WHERE $ ORDER BY @{limit}"),
+                "SELECT count(*), sum(v) FROM t WHERE $".into(),
+                "SELECT a.v, b.v FROM t AS a JOIN t AS b ON a.c0 = b.c0 AND a.v <= b.v \
+                 WHERE a.v IN (SELECTED) ORDER BY 1, 2"
+                    .replace("SELECTED", &format!("{}, {}", rng.below(80), rng.below(80))),
+            ] {
+                let mut answers = Vec::new();
+                for filter in [p.clone(), format!("({p}) IS TRUE")] {
+                    let sql = sql.replace('$', &filter);
+                    // `coalesce` hides that the order is that of the key.
+                    let sql = match answers.is_empty() {
+                        true => sql.replace('@', &order),
+                        false => {
+                            let hidden = sql.replace("a.c0 = b.c0", "(a.c0 = b.c0) IS TRUE");
+                            let columns = (0..count).fold(order.clone(), |order, i| {
+                                order.replace(&format!("c{i}"), &format!("coalesce(c{i}, NULL)"))
+                            });
+                            hidden.replace('@', &columns)
+                        }
+                    };
+                    answers.push(ask(&client, &sql, Protocol::Extended).await.unwrap());
+                }
+                assert_eq!(answers[0], answers[1], "{sql}");
+                found += answers[0].len();
+            }
+            if round % 10 == 9 {
+                load(&client, &["ROLLBACK".into()]).await;
+            }
+        }
+    }
+    assert!(
+        found > QUERIES * seeds().count(),
+        "most queries find nothing"
+    );
+}
+
 /// A search for transfers can use an id, an account or a range of times, and read them in order.
 /// `(…) IS TRUE` hides all of that from the planner, so the database looks at every transfer.
 #[tokio::test]

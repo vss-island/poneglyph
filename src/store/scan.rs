@@ -4,6 +4,8 @@ use std::cmp::Ordering;
 use std::ops::Bound;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use super::memtable::{Memtable, Range};
 use super::run::{Cursor, Run};
 use crate::storage::StorageError;
@@ -28,7 +30,7 @@ impl Keys {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Direction {
     Ascending,
     Descending,

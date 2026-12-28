@@ -1446,3 +1446,50 @@ async fn a_damaged_copy_only_stops_itself() {
     let sql = "SELECT n FROM notes GROUP BY n";
     assert_eq!(text(&client, sql).await.unwrap(), "10");
 }
+
+/// Reads parts of a table in the order of its keys, through every node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn key_ranges_work_across_nodes_with_copies() {
+    let servers = Servers::start_with_copies(3, 3).await;
+    let client = servers.connect(0).await;
+    for (table, place) in [("a", ""), ("b", " PARTITION BY HASH (y)")] {
+        let columns = "x int, y int, v int, PRIMARY KEY (x, y)";
+        let sql = format!("CREATE TABLE {table} ({columns}){place}");
+        client.batch_execute(&sql).await.unwrap();
+        let rows: Vec<_> = (0..400)
+            .map(|i| format!("({}, {i}, 1)", i % 5 - 2))
+            .collect();
+        let sql = format!("INSERT INTO {table} VALUES {}", rows.join(", "));
+        client.batch_execute(&sql).await.unwrap();
+        let sql = format!("UPDATE {table} SET v = 2 WHERE x >= 1 AND y < 200");
+        client.batch_execute(&sql).await.unwrap();
+    }
+    for node in 0..3 {
+        let client = servers.connect(node).await;
+        for table in ["a", "b"] {
+            for filter in [
+                "x = -1",
+                "x IN (2, -2) AND y > 7",
+                "x < 0",
+                "x = 1 AND y < 90",
+            ] {
+                for order in ["x, y", "x DESC, y DESC"] {
+                    let ask = async |filter: String, order: String| {
+                        let sql = format!(
+                            "SELECT x, y, v FROM {table} WHERE {filter} ORDER BY {order} LIMIT 30"
+                        );
+                        let rows = client.query(&sql, &[]).await.expect(&sql);
+                        let row = |r: &tokio_postgres::Row| [0, 1, 2].map(|i| r.get::<_, i32>(i));
+                        rows.iter().map(row).collect::<Vec<_>>()
+                    };
+                    let found = ask(filter.into(), order.into()).await;
+                    // This hides the key, so every row is read and sorted.
+                    let hidden = order.replace('x', "coalesce(x, NULL)");
+                    let expected = ask(format!("({filter}) IS TRUE"), hidden).await;
+                    assert_eq!(found, expected, "{table} {filter} {order}");
+                    assert!(found.len() >= 18);
+                }
+            }
+        }
+    }
+}

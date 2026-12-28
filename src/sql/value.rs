@@ -282,6 +282,30 @@ impl Value {
         }
     }
 
+    /// The form that a value has in a key, which must not be null. The bytes of two values of the same
+    /// type have the same order as the values, and equal values have equal bytes. No value's bytes are
+    /// the beginning of another's, so this also holds for several values in a row.
+    pub(crate) fn store_sorted(&self, out: &mut Vec<u8>) {
+        // The lowest number has only zero bits.
+        let of_int = |n: i64| (n as u64 ^ 1 << 63).to_be_bytes();
+        match self {
+            Self::Null => unreachable!("a key has no nulls"),
+            Self::Bool(b) => out.push((*b).into()),
+            Self::Int(n) | Self::Timestamptz(n) => out.extend(of_int(*n)),
+            Self::Numeric(n) => store_sorted_numeric(n, out),
+            Self::Text(text) => {
+                for byte in text.bytes() {
+                    out.push(byte);
+                    if byte == 0 {
+                        out.push(u8::MAX);
+                    }
+                }
+                out.extend([0, 0]);
+            }
+            Self::Uuid(id) => out.extend(id.as_bytes()),
+        }
+    }
+
     /// Takes one stored value off the front of `input`.
     pub(crate) fn load(input: &mut &[u8]) -> Option<Self> {
         fn take<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
@@ -379,6 +403,34 @@ fn checked_text(text: &str) -> Result<&str, SqlError> {
         return Err(SqlError::new(code::INVALID_TEXT, message));
     }
     Ok(text)
+}
+
+/// A byte for the sign, the place of the first digit that isn't zero, and then the digits in pairs.
+/// Each pair is one more than its number, and a zero ends them. For negative numbers, all bits after
+/// the sign are the other way round.
+fn store_sorted_numeric(n: &BigDecimal, out: &mut Vec<u8>) {
+    let (digits, scale) = n.as_bigint_and_exponent();
+    let (sign, digits) = (digits.sign(), digits.magnitude().to_string());
+    out.push(match sign {
+        Sign::Minus => 0,
+        Sign::NoSign => 1,
+        Sign::Plus => 2,
+    });
+    if sign == Sign::NoSign {
+        return;
+    }
+    let start = out.len();
+    // The number is 0.DIGITS times ten to the power of this.
+    let exponent = digits.len() as i64 - scale;
+    out.extend((exponent as u64 ^ 1 << 63).to_be_bytes());
+    for pair in digits.trim_end_matches('0').as_bytes().chunks(2) {
+        let digit = |i: usize| pair.get(i).map_or(0, |d| d - b'0');
+        out.push(digit(0) * 10 + digit(1) + 1);
+    }
+    out.push(0);
+    if sign == Sign::Minus {
+        out[start..].iter_mut().for_each(|b| *b = !*b);
+    }
 }
 
 /// The most decimal places of a numeric, as in Postgres.
@@ -546,6 +598,73 @@ mod tests {
 
     fn parse(text: &str, ty: Type) -> Value {
         Value::parse(text, ty).unwrap()
+    }
+
+    #[test]
+    fn the_bytes_in_a_key_have_the_order_of_the_values() {
+        let numbers = "-1e20 -1000 -100.5 -100 -99.99 -99.9 -99 -10 -9.1 -9 -1.01 -1.001 -1 -0.5 -0.05 \
+                       -0.0501 -1e-9 0 1e-9 0.05 0.0501 0.051 0.5 0.55 1 1.001 1.01 1.1 2 9 9.1 10 11 99 \
+                       99.9 99.99 100 100.5 101 1000 1e20 1.0000001e20";
+        let texts = [
+            "",
+            " ",
+            "a",
+            "a\u{1}",
+            "a b",
+            "aa",
+            "ab",
+            "b",
+            "é",
+            "\u{10ffff}",
+            "a\0",
+            "a\0b",
+        ];
+        let integers = [
+            i64::MIN,
+            -256,
+            -255,
+            -1,
+            0,
+            1,
+            127,
+            128,
+            255,
+            256,
+            65_536,
+            i64::MAX,
+        ];
+        let ids = [0, 1, 255, 256, 1 << 64, u128::MAX];
+        let of_types = [
+            vec![Value::Bool(true), Value::Bool(false)],
+            integers.map(Value::Int).to_vec(),
+            integers.map(Value::Timestamptz).to_vec(),
+            texts.map(|t| Value::Text(t.into())).to_vec(),
+            ids.map(|id| Value::Uuid(Uuid::from_u128(id))).to_vec(),
+            numbers
+                .split_whitespace()
+                .map(|n| parse(n, Type::Numeric))
+                .collect(),
+        ];
+        let bytes = |values: &[&Value]| {
+            let mut out = Vec::new();
+            values.iter().for_each(|v| v.store_sorted(&mut out));
+            out
+        };
+        for values in &of_types {
+            for (a, b) in values
+                .iter()
+                .flat_map(|a| values.iter().map(move |b| (a, b)))
+            {
+                assert_eq!(bytes(&[a]).cmp(&bytes(&[b])), a.order(b), "{a:?} {b:?}");
+                // What follows only matters if they are equal.
+                for (x, y) in [(&values[0], &values[1]), (&values[1], &values[0])] {
+                    let expected = a.order(b).then(x.order(y));
+                    assert_eq!(bytes(&[a, x]).cmp(&bytes(&[b, y])), expected, "{a:?} {b:?}");
+                }
+            }
+        }
+        let same = ["100", "100.00", "1e2", "0.1e3"].map(|n| bytes(&[&parse(n, Type::Numeric)]));
+        assert!(same.iter().all(|n| *n == same[0]));
     }
 
     /// Postgres goes on for longer, so the scripts can't have this one.

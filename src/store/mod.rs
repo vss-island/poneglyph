@@ -193,7 +193,12 @@ impl Store {
 
     /// Reads a range of keys. Deleted keys appear without a value.
     pub fn scan(&self, keys: Keys) -> Result<Scan<'_>, StorageError> {
-        Scan::merged(self.origins(None).collect(), keys, Direction::Ascending)
+        self.scan_in(keys, Direction::Ascending)
+    }
+
+    /// The same in either direction.
+    pub fn scan_in(&self, keys: Keys, direction: Direction) -> Result<Scan<'_>, StorageError> {
+        Scan::merged(self.origins(None).collect(), keys, direction)
     }
 
     /// Reads a range in which keys were only ever added at the end. Then later runs have later keys,

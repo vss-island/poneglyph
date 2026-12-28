@@ -176,6 +176,29 @@ With a single client Postgres is faster. [docs/benchmarks.md](docs/benchmarks.md
 | Types | `boolean`, `smallint`, `integer`, `bigint`, `numeric`, `text`, `varchar`, `uuid`, `timestamptz` |
 | Functions | `count`, `sum`, `avg`, `min`, `max`, `uuidv7`, `uuidv7_beside`, `gen_random_uuid`, `now`, `coalesce`, `abs`, `lower`, `upper`, `length` |
 
+The primary key decides how fast a table can be searched:
+
+```sql
+CREATE TABLE entries (
+    account uuid, effective_at timestamptz, transfer uuid, amount bigint NOT NULL,
+    PRIMARY KEY (account, effective_at, transfer)
+);
+SELECT sum(amount) FROM entries WHERE account = $1 AND effective_at <= '2026-06-30';
+SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1;
+```
+
+- **Rows are kept in the order of the primary key**, and those with the same first column are together on one
+  shard. So both queries go to one shard. The first reads only the entries that it adds up, and the
+  second only one.
+- **What helps** are conditions on the first columns of the key: `=` and `IN` on any number of them, and then
+  `<`, `<=`, `>`, `>=` or `BETWEEN` on the next one. Other searches look at every row.
+- **`PARTITION BY HASH (…)`** after the columns chooses others from the primary key to decide the shard. Use it
+  if the first column has few different values, such as a country, because all rows of one country would be on
+  the same shard: `CREATE TABLE … (…) PARTITION BY HASH (country, id)`. A search for one country
+  then asks all shards, and still reads only the rows of that country. There are no `PARTITION OF` tables.
+- Tables from before this order existed keep working, but only a complete key is looked up there. Copy the rows
+  into a new table to change that.
+
 `accounts` has `id`, `ledger` (accounts can only trade within the same one, normally a currency) and
 `balance_limit`, which is `none`, `debits_within_credits` or `credits_within_debits`. The database
 adds `balance` (credits minus debits), `debits_posted`, `credits_posted`, `debits_pending`,
@@ -203,8 +226,8 @@ SELECT id, balance FROM accounts_at('2026-11-30 23:59:59.999999+00') ORDER BY ba
   key inside `BEGIN` shows up as an error of `COMMIT`. `ON CONFLICT DO NOTHING` counts its rows before
   it knows which ones will be skipped.
 - **Joins** can be inner, left, right, full or cross joins, with `ON`, `USING` or commas. All tables are
-  read as of the same instant. If a join asks for a primary key or for `debit_account` or
-  `credit_account`, only the rows with those values are read. So follow ids where you can:
+  read as of the same instant. If a join asks for the first columns of a primary key, or for `debit_account`
+  or `credit_account`, only the rows with those values are read. So follow ids where you can:
   `orders JOIN transfers ON transfers.id = orders.transfer WHERE orders.id = 7` reads two rows.
 - **`UPDATE` and `DELETE` work on your own tables**, and never on `accounts` and `transfers`. Correct a
   mistake there with a transfer in the other direction. `UPDATE … FROM` and `DELETE … USING` don't exist
@@ -218,8 +241,8 @@ SELECT id, balance FROM accounts_at('2026-11-30 23:59:59.999999+00') ORDER BY ba
   in the same transaction, or using a table that the transaction has created.
 - Anything else that isn't supported is an error too, and never ignored.
 
-`uuidv7_beside(id)` makes an id on the same shard as another one. A row whose primary key is one
-`uuid` is stored by the same rule, so an order can live beside its account.
+`uuidv7_beside(id)` makes an id on the same shard as another one. A row whose shard is
+decided by one `uuid` is stored by the same rule, so an order can live beside its account.
 
 ## Rust
 
@@ -331,7 +354,8 @@ the shard that has the answer. The transfers of one account come from its histor
 - Subqueries, `NATURAL JOIN`, joins in parentheses, indexes, savepoints and `REPEATABLE READ` don't exist yet. Neither do the system
   tables of Postgres, so `\d` in psql and tools such as SQLAlchemy don't work.
   `information_schema.tables` and `information_schema.columns` do.
-- A search without `id = …` or an account in its condition looks at every row. It takes turns with
+- A search without a condition on the first columns of the primary key, or on an account of a transfer, looks
+  at every row. It takes turns with
   transfers, and slows them down meanwhile. The whole result is built in memory.
 - A join keeps what it needs of its tables in memory. It is refused if that is more than 5 million rows
   from one table, if it has more rows than that, or if it would compare more than a billion pairs. All
