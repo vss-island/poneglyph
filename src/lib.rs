@@ -8,6 +8,7 @@ mod connection;
 mod entry;
 mod ledger;
 mod log;
+mod numbers;
 mod old_rows;
 mod pace;
 mod question;

@@ -25,6 +25,7 @@ use std::time::Duration;
 use crate::backup::BackupReceipt;
 use crate::cluster::Cluster;
 use crate::ledger::Ledger;
+use crate::numbers::TableNumber;
 use crate::question::{Answer, Question};
 use crate::record::TABLES_SHARD;
 use crate::types::{Error, Reject};
@@ -119,7 +120,7 @@ impl Database {
     }
 
     pub fn shard_count(&self) -> u16 {
-        self.ledger.shard_count()
+        self.ledger.shard_count().get()
     }
 
     /// Makes a backup in the folder `dir` while the database is in use, like `BACKUP TO`. If the folder has
@@ -153,7 +154,7 @@ fn load_catalog(ledger: &Ledger) -> Result<Catalog, Error> {
     // A row must get a later time than the table that it is for, or a backup could end between them.
     ledger.catch_up_with(TABLES_SHARD)?;
     let tables = tables.iter().zip(0..).map(|(t, number)| {
-        Table::decode(number, &t.name, &t.definition)
+        Table::decode(TableNumber::new(number), &t.name, &t.definition)
             .ok_or_else(|| Error::UnknownTableFormat(t.name.to_string()))
     });
     Ok(Catalog::new(tables.collect::<Result<Vec<_>, _>>()?))
@@ -201,6 +202,7 @@ fn read_error(e: Error) -> SqlError {
 mod tests {
     use super::*;
     use crate::cluster::wire::{Frame, ReadError, Request, Response};
+    use crate::numbers::Time;
     use crate::types::ShardId;
 
     /// Node 2 of two, which has shard 1. The list of tables is on shard 0.
@@ -225,7 +227,7 @@ mod tests {
         places.running_on(&link, &outgoing, &[(ShardId(0), 1)]);
         let node_1 = std::thread::spawn(move || {
             let mut answers = vec![
-                Response::Clock(1),
+                Response::Clock(Time::new(1)),
                 Response::Read(Ok(Answer::Tables(Vec::new()))),
                 Response::Read(Err(ReadError::Stopped(ShardId(1)))),
             ];

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::error::{SqlError, code};
+use crate::numbers::Time;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Type {
@@ -97,9 +98,9 @@ impl Value {
         *self == Self::Null
     }
 
-    /// A timestamp from a shard, which counts nanoseconds.
-    pub(crate) fn from_nanos(nanos: u64) -> Self {
-        Self::Timestamptz((nanos / 1_000) as i64)
+    /// A timestamp from a shard, without what is less than a microsecond.
+    pub(crate) fn from_time(time: Time) -> Self {
+        Self::Timestamptz((time.get() / 1_000) as i64)
     }
 
     /// Orders two values of the same type. Nulls come last. Text is ordered by its bytes.

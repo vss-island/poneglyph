@@ -24,6 +24,7 @@ use crate::cluster::link::{Link, Responder};
 use crate::cluster::node_file::LogEnd;
 use crate::cluster::wire::{Frame, ReadError, Request, Response, Whereabouts};
 use crate::log::LogPosition;
+use crate::numbers::{ShardCount, Time};
 use crate::pace::Pace;
 use crate::question::{Answer, Question};
 use crate::replica::{Change, Members};
@@ -339,7 +340,7 @@ impl Places {
         connection: &UnboundedSender<Frame>,
         from: ShardId,
         to: ShardId,
-        at: u64,
+        at: Time,
         message: PeerMessage,
     ) {
         let places = self.read();
@@ -447,7 +448,7 @@ impl Places {
     }
 
     /// Asks a shard for its clock. If it has stopped, `tell` is dropped.
-    pub fn clock(&self, shard: ShardId, tell: impl FnOnce(u64) + Send + 'static) {
+    pub fn clock(&self, shard: ShardId, tell: impl FnOnce(Time) + Send + 'static) {
         let place = &self.read()[usize::from(shard.0)];
         match &place.at {
             At::Node(link) => {
@@ -464,7 +465,7 @@ impl Places {
 
     /// Asks a shard where its log ends once it has every record up to a time. See [`Input::End`]. If the
     /// shard has stopped, `tell` is dropped.
-    pub fn end(&self, shard: ShardId, at: u64, tell: impl FnOnce(LogEnd) + Send + 'static) {
+    pub fn end(&self, shard: ShardId, at: Time, tell: impl FnOnce(LogEnd) + Send + 'static) {
         let place = &self.read()[usize::from(shard.0)];
         match &place.at {
             At::Node(link) => {
@@ -618,10 +619,10 @@ impl ActorSystem {
     /// nodes behind `links`.
     pub fn start<S: Storage + Send + 'static>(
         shards: Vec<(Shard<S, ReplyTo>, u64)>,
-        shard_count: u16,
+        shard_count: ShardCount,
         links: Vec<Arc<Link>>,
     ) -> io::Result<Self> {
-        let places = (0..shard_count).map(|_| Place {
+        let places = shard_count.shards().map(|_| Place {
             at: At::Unknown,
             is_running: false,
             epoch: 0,
@@ -853,14 +854,14 @@ fn handle_mail<S: Storage>(
     Ok(())
 }
 
-/// Nanoseconds since the Unix epoch, or 0 if the clock is set to a time that doesn't fit. Shards
+/// The wall clock, or 0 if the clock is set to a time that doesn't fit. Shards
 /// then count on from their last timestamp.
-pub(crate) fn now() -> u64 {
+pub(crate) fn now() -> Time {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
         .and_then(|d| u64::try_from(d.as_nanos()).ok())
-        .unwrap_or(0)
+        .map_or(Time::ZERO, Time::new)
 }
 
 #[cfg(test)]
@@ -904,7 +905,9 @@ mod tests {
     #[test]
     fn a_shard_that_appears_on_another_node_has_stopped_in_between() {
         let links = [2, 3].map(|node| Arc::new(Link::new(node)));
-        let actors = ActorSystem::start::<File>(Vec::new(), 2, links.to_vec()).unwrap();
+        let actors =
+            ActorSystem::start::<File>(Vec::new(), ShardCount::new(2).unwrap(), links.to_vec())
+                .unwrap();
         let places = actors.places();
         let (mailbox, inbox) = channel();
         places.write()[0].at = At::Here(mailbox);
@@ -942,7 +945,7 @@ mod tests {
                 let identity = LogIdentity {
                     database: 1,
                     shard: ShardId(i),
-                    shard_count: 2,
+                    shard_count: ShardCount::new(2).unwrap(),
                 };
                 let file = tempfile::tempfile().unwrap();
                 let mut storage = FailingFile(file, std::sync::Arc::clone(&switches[i as usize]));
@@ -955,14 +958,15 @@ mod tests {
             })
             .collect();
         let link = Arc::new(Link::new(2));
-        let system = ActorSystem::start(shards, 2, vec![link.clone()]).unwrap();
+        let system =
+            ActorSystem::start(shards, ShardCount::new(2).unwrap(), vec![link.clone()]).unwrap();
         let places = system.places();
         let (outgoing, mut frames) = tokio::sync::mpsc::unbounded_channel();
         places.connected(&link, outgoing.clone(), oneshot::channel().0);
         let commit = |transaction: Transaction| {
             let (channel, reply) = oneshot::channel();
             places.commit(
-                transaction.coordinator(2),
+                transaction.coordinator(ShardCount::new(2).unwrap()),
                 transaction,
                 ReplyTo::Client(channel),
             );
@@ -977,7 +981,7 @@ mod tests {
         };
         // Shard 0 coordinates it.
         let transaction = |local, other| all_of([insert(0, local, 1), insert(other, local, 2)]);
-        let all = || Question::Scan(Arc::new(Scan::rows(ROWS, 3, None, u64::MAX)));
+        let all = || Question::Scan(Arc::new(Scan::rows(ROWS, 3, None, Time::MAX)));
         assert!(commit(transaction(1, 1)).unwrap().is_ok());
 
         switches[1].store(true, std::sync::atomic::Ordering::SeqCst);

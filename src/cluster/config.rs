@@ -11,6 +11,7 @@ use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use uuid::Uuid;
 
+use crate::numbers::{ShardCount, Time};
 use crate::types::{Error, ShardId};
 
 /// The name in the certificate. It stands for the whole cluster, so it is not a host name.
@@ -29,7 +30,7 @@ const COMMENT: &str = "\
 #[derive(Clone)]
 pub struct Cluster {
     pub(crate) database: u128,
-    pub(crate) shard_count: u16,
+    pub(crate) shard_count: ShardCount,
     /// How many nodes have each shard when the database is new. It works as long as more than half of them
     /// do.
     pub(crate) copies: u16,
@@ -47,7 +48,7 @@ pub(crate) struct RestorePoint {
     /// The database that the backup was made of.
     pub database: u128,
     /// The last time that counts.
-    pub until: u64,
+    pub until: Time,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -148,7 +149,7 @@ impl Cluster {
                 ["shards", count] => {
                     let is_first = shard_count.is_none();
                     let count = count.parse().ok();
-                    shard_count = count.filter(|n| (1..u16::MAX).contains(n));
+                    shard_count = count.filter(|n| *n < u16::MAX).and_then(ShardCount::new);
                     is_first && shard_count.is_some()
                 }
                 ["copies", count] => {
@@ -158,7 +159,10 @@ impl Cluster {
                 }
                 ["restored", database, until] => {
                     let is_first = restored.is_none();
-                    let point = database.parse::<Uuid>().ok().zip(until.parse().ok());
+                    let point = database
+                        .parse::<Uuid>()
+                        .ok()
+                        .zip(until.parse().ok().map(Time::new));
                     restored = point.map(|(database, until)| RestorePoint {
                         database: database.as_u128(),
                         until,
@@ -184,7 +188,7 @@ impl Cluster {
         let shard_count = shard_count.ok_or_else(|| invalid("the line \"shards\" is missing"))?;
         let mut shards: Vec<_> = nodes.iter().flat_map(Node::first_shards).collect();
         shards.sort();
-        if !shards.into_iter().eq((0..shard_count).map(ShardId)) {
+        if !shards.into_iter().eq(shard_count.shards()) {
             return Err(invalid("each shard must be on exactly one node"));
         }
         let copies = copies.unwrap_or(1);
@@ -304,7 +308,7 @@ mod tests {
         let addresses = ["10.0.0.1:5433", "db2.internal:5433", "[::1]:5433"].map(String::from);
         let file = Cluster::generate(&addresses, 8).unwrap();
         let cluster = Cluster::parse(&file).unwrap();
-        assert_eq!(cluster.shard_count, 8);
+        assert_eq!(cluster.shard_count, ShardCount::new(8).unwrap());
         let nodes: Vec<_> = cluster
             .nodes
             .iter()

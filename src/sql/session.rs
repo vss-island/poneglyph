@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use tokio::task::block_in_place;
 
@@ -19,6 +19,8 @@ use super::insert::{self, NewRow};
 use super::plan::{self, Change, Insert, OutputColumn, Plan, Returning, plan};
 use super::value::{Type, Value};
 use super::{Database, ledger_error, read_error, select};
+use crate::actor::now;
+use crate::numbers::{StepNumber, Time};
 use crate::types::{CommitReceipt, Error, Reject, RowKey, Transaction, Write};
 
 /// How long an UPDATE or DELETE without BEGIN tries again when others change the same rows.
@@ -136,13 +138,11 @@ fn backup_columns() -> Vec<OutputColumn> {
 
 impl Open {
     fn new(implicit: bool) -> Self {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH);
-        let now = now.map_or(0, |t| t.as_nanos() as u64);
         Self {
             implicit,
             failed: false,
             read_only: false,
-            started_at: Value::from_nanos(now),
+            started_at: Value::from_time(now()),
             writes: Transaction::new(),
             sources: Vec::new(),
             written: HashSet::new(),
@@ -345,7 +345,7 @@ impl Session {
                     tag: "BACKUP",
                     columns: backup_columns(),
                     rows: vec![vec![
-                        Value::from_nanos(receipt.as_of),
+                        Value::from_time(Time::new(receipt.as_of)),
                         bytes(receipt.bytes),
                         bytes(receipt.new_bytes),
                     ]],
@@ -573,7 +573,7 @@ impl Session {
     /// Ends the transaction and makes its writes.
     async fn commit(&mut self) -> Result<CommitReceipt, SqlError> {
         let nothing = CommitReceipt {
-            posted_at: 0,
+            posted_at: Time::ZERO,
             duplicates: Vec::new(),
         };
         let Some(open) = self.transaction.take() else {
@@ -649,7 +649,7 @@ impl Open {
         // A row that it has left alone could need the change by the time of the commit.
         let mut looked_at = self.own.take_looked_at();
         let step = step.and_then(|step| Some((step.len()?, Arc::new(step))));
-        let number_of_step = self.writes.steps.len() as u32;
+        let number_of_step = StepNumber::new(self.writes.steps.len() as u32);
         let mut moved = Vec::new();
         for Found {
             old,
@@ -725,9 +725,9 @@ impl Open {
     fn update_row(
         &mut self,
         key: &RowKey,
-        posted_at: Option<u64>,
+        posted_at: Option<Time>,
         value: &Option<Arc<[u8]>>,
-        (step, work): (u32, usize),
+        (step, work): (StepNumber, usize),
         source: Source,
     ) -> Result<(), Source> {
         let (write, open) = match self.own.get(key) {
@@ -784,7 +784,7 @@ impl Open {
     fn write_row(
         &mut self,
         key: RowKey,
-        expected: Option<u64>,
+        expected: Option<Time>,
         value: Option<Arc<[u8]>>,
         source: Source,
     ) {

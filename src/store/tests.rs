@@ -4,13 +4,14 @@ use std::collections::BTreeMap;
 
 use super::*;
 use crate::log::LogPosition;
+use crate::numbers::{Lsn, ShardCount, Time};
 use crate::sim::MemDirectory;
 use crate::types::ShardId;
 
 const IDENTITY: LogIdentity = LogIdentity {
     database: 5,
     shard: ShardId(1),
-    shard_count: 2,
+    shard_count: ShardCount::new(2).unwrap(),
 };
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -25,9 +26,9 @@ fn checkpoint(n: u64) -> Checkpoint {
         position: LogPosition {
             offset: n,
             last_frame: 0,
-            next_lsn: n,
+            next_lsn: Lsn::new(n),
             last_crc: 0,
-            last_at: n,
+            last_at: Time::new(n),
         },
         extra: vec![1; n as usize % 5],
     }

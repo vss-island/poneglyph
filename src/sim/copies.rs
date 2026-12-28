@@ -667,7 +667,7 @@ fn a_replaced_leader_says_nothing() {
         let questions = [
             Input::Clock(Box::new(move |_| clock())),
             Input::End {
-                at: 0,
+                at: Time::ZERO,
                 tell: Box::new(move |_| end()),
             },
             Input::Read {
@@ -679,22 +679,24 @@ fn a_replaced_leader_says_nothing() {
             },
             Input::Peer {
                 from: ShardId(1),
-                at: 1,
-                message: PeerMessage::Query { hold: 1 },
+                at: Time::new(1),
+                message: PeerMessage::Query {
+                    hold: AttemptNumber::new(1),
+                },
             },
         ];
         let replica = m.groups[0].copies[old].replica.as_mut().unwrap();
         assert!(replica.shard().is_some(), "it still thinks that it leads");
         // Half of the time there is something for the log, too.
         if seed % 2 == 0 {
-            replica.handle(questions, 5_000).unwrap();
+            replica.handle(questions, Time::new(5_000)).unwrap();
         } else {
             let deposit = Input::Commit {
                 reply_to: usize::MAX,
                 transaction: all_of([insert(0, 50, 10)]),
             };
             replica
-                .handle(questions.into_iter().chain([deposit]), 5_000)
+                .handle(questions.into_iter().chain([deposit]), Time::new(5_000))
                 .unwrap();
         }
         m.c.inboxes[1].clear();
@@ -751,7 +753,7 @@ fn a_new_copy_elects_nobody_before_it_knows_that_it_joined() {
     ) {
         let replica = m.groups[0].copies[leader].replica.as_mut().unwrap();
         if replica.shard().is_some() {
-            replica.change(Change::Join(4), 1).unwrap();
+            replica.change(Change::Join(4), Time::new(1)).unwrap();
         }
         m.elect(0, &[0, 1, 2], None);
     }
@@ -794,7 +796,7 @@ fn a_copy_that_can_not_take_over_holds_nobody_up() {
     let replica = m.groups[0].copies[leader].replica.as_mut().unwrap();
     assert!(replica.shard().is_some());
     let change = Change::Lead(lost as u16 + 1);
-    let progress = replica.change(change, 1).unwrap();
+    let progress = replica.change(change, Time::new(1)).unwrap();
     assert!(matches!(progress, Progress::Waits(_)), "{progress:?}");
     assert!(replica.shard().is_some());
 }
@@ -816,7 +818,9 @@ fn a_copy_only_goes_if_the_new_one_counts() {
     }
     let replica = m.groups[0].copies[leader].replica.as_mut().unwrap();
     let instead = Some(4);
-    let progress = replica.change(Change::Leave { node, instead }, 1).unwrap();
+    let progress = replica
+        .change(Change::Leave { node, instead }, Time::new(1))
+        .unwrap();
     assert!(matches!(progress, Progress::Impossible(_)), "{progress:?}");
     assert_eq!(replica.members().copies.voters, [1, 2, 3]);
 }

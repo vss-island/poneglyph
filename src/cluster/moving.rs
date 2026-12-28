@@ -279,7 +279,7 @@ impl Files {
 
     /// Gets a shard from another node, and starts it here. If this fails, it can be tried again.
     fn take(&self, shard: ShardId, from: Option<&Link>) -> Result<(), String> {
-        if shard.0 >= self.identity.shard_count {
+        if !self.identity.shard_count.has(shard) {
             return Err(format!("there is no shard {}", shard.0));
         }
         if let Some(holding) = self.node.read().get(shard) {
