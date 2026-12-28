@@ -49,6 +49,9 @@ const HEARTBEAT: usize = 2;
 /// How many ticks without one a follower waits before it wants to lead. The exact number is random and
 /// up to twice this, so that rarely two of them try at once.
 const PATIENCE: usize = 10;
+/// How many messages with frames may be on their way to a copy. All of them are in memory, and each can
+/// have 4 MiB. A copy that was away can miss a lot, and so can the others on its node.
+const MAX_ON_THE_WAY: usize = 4;
 
 /// Opens the directory of the store again and again.
 pub(crate) type OpenDirectory = Box<dyn Fn() -> io::Result<Box<dyn Directory>> + Send>;
@@ -174,7 +177,7 @@ impl<S: Storage, T> Replica<S, T> {
             check_quorum: true,
             applied: confirmed,
             max_size_per_msg: 4 * MAX_PAYLOAD as u64,
-            max_inflight_msgs: 64,
+            max_inflight_msgs: MAX_ON_THE_WAY,
             disable_proposal_forwarding: true,
             ..Config::default()
         };

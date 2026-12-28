@@ -95,7 +95,14 @@ struct Servers {
 impl Servers {
     /// Starts a new cluster, whose nodes reach each other only through proxies.
     async fn start(count: usize) -> Self {
-        let generate = |names: &[String]| Cluster::generate(names, SHARDS).unwrap();
+        Self::start_with_copies(count, 1).await
+    }
+
+    async fn start_with_copies(count: usize, copies: u16) -> Self {
+        let generate = |names: &[String]| {
+            let file = Cluster::generate_with_copies(names, SHARDS, copies);
+            file.unwrap()
+        };
         Self::start_with(count, generate, |_| ()).await
     }
 
@@ -550,17 +557,23 @@ async fn back_up(servers: Arc<Servers>, end: Instant) -> usize {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn killed_nodes_and_broken_connections_lose_no_money() {
-    make_trouble(false).await;
+    make_trouble(1, false).await;
 }
 
 /// Also moves shards from node to node all the time.
 #[tokio::test(flavor = "multi_thread")]
 async fn moving_shards_lose_no_money() {
-    make_trouble(true).await;
+    make_trouble(1, true).await;
 }
 
-async fn make_trouble(with_moves: bool) {
-    let servers = Arc::new(Servers::start(3).await);
+/// Every shard is on every node, and the lead goes from one to another all the time.
+#[tokio::test(flavor = "multi_thread")]
+async fn killed_nodes_and_broken_connections_lose_no_money_with_copies() {
+    make_trouble(3, false).await;
+}
+
+async fn make_trouble(copies: u16, with_moves: bool) {
+    let servers = Arc::new(Servers::start_with_copies(3, copies).await);
     let accounts: Vec<_> = (0..6).map(|n| account(n % SHARDS)).collect();
     let client = servers.connect(0).await;
     open_accounts(&client, &accounts).await;
@@ -829,6 +842,20 @@ async fn a_node_only_uses_its_own_directory() {
     create.arg("--create");
     fails(create, "already");
 
+    // It would count other votes than before.
+    let file = fs::read_to_string(servers.cluster_file(0)).unwrap();
+    let addresses = ["a:1", "b:1", "c:1"].map(String::from);
+    let copies = Cluster::generate_with_copies(&addresses, SHARDS, 3).unwrap();
+    let id = |file: &str| {
+        file.lines()
+            .find(|l| l.starts_with("database"))
+            .map(String::from)
+    };
+    let copies = copies.replace(&id(&copies).unwrap(), &id(&file).unwrap());
+    fs::write(servers.cluster_file(0), copies).unwrap();
+    fails(servers.command(0), "another number of copies");
+    fs::write(servers.cluster_file(0), file).unwrap();
+
     fs::rename(servers.data(0), servers.data(2)).unwrap();
     fails(servers.command(0), "add --create");
     assert!(!servers.data(0).exists());
@@ -879,16 +906,19 @@ async fn a_copy_of_a_node_and_a_node_made_again_are_refused() {
             "node 1 was created a second time",
         ),
     ] {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_poneglyph"));
-        command
-            .args(["--listen", "127.0.0.1:0", "--node-listen", "127.0.0.1:0"])
-            .args(["--node", "1", "--cluster"])
-            .arg(servers.cluster_file(0))
-            .args(option)
-            .arg(data)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut process = command.spawn().unwrap();
+        let start = |option: Option<&str>| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_poneglyph"));
+            command
+                .args(["--listen", "127.0.0.1:0", "--node-listen", "127.0.0.1:0"])
+                .args(["--node", "1", "--cluster"])
+                .arg(servers.cluster_file(0))
+                .args(option)
+                .arg(data)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            command.spawn().unwrap()
+        };
+        let mut process = start(option);
         let errors = BufReader::new(process.stderr.take().unwrap());
         let first = errors.lines().next().unwrap().unwrap();
         assert!(first.contains(reason), "{first}");
@@ -911,6 +941,13 @@ async fn a_copy_of_a_node_and_a_node_made_again_are_refused() {
         }
         process.kill().unwrap();
         process.wait().unwrap();
+        // Each start counts, so without a note of that, the others would accept it at some point.
+        let mut process = start(None);
+        let errors = BufReader::new(process.stderr.take().unwrap());
+        let first = errors.lines().next().unwrap().unwrap();
+        let _ = process.kill();
+        process.wait().unwrap();
+        assert!(first.contains("isn't the newest directory"), "{first}");
     }
     let sum = "SELECT sum(balance), max(balance) FROM accounts";
     let two = servers.connect(1).await;
@@ -1089,7 +1126,17 @@ async fn a_shard_moves_with_everything_that_it_has() {
 /// Three machines become two, which have the other shards and the state of an earlier moment.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_backup_becomes_another_cluster() {
-    let old = Servers::start(3).await;
+    restore(1, 2).await;
+}
+
+/// All copies of a shard must start with the same log.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_becomes_another_cluster_with_copies() {
+    restore(3, 4).await;
+}
+
+async fn restore(copies: u16, count: usize) {
+    let old = Servers::start_with_copies(3, copies).await;
     let client = old.connect(1).await;
     let ids: Vec<_> = (0..SHARDS).map(account).collect();
     open_accounts(&client, &ids).await;
@@ -1126,10 +1173,13 @@ async fn a_backup_becomes_another_cluster() {
 
     let backup = Backup::open(&folder).unwrap().until_text(&last).unwrap();
     let new = Servers::start_with(
-        2,
-        |names| backup.generate_cluster(names).unwrap(),
+        count,
+        |names| {
+            let file = backup.generate_cluster_with_copies(names, copies);
+            file.unwrap()
+        },
         |servers| {
-            for node in 0..2 {
+            for node in 0..count {
                 let run = |more: &[&str]| {
                     let mut command = Command::new(env!("CARGO_BIN_EXE_poneglyph"));
                     let number = (node + 1).to_string();
@@ -1149,14 +1199,14 @@ async fn a_backup_becomes_another_cluster() {
         },
     )
     .await;
-    for node in 0..2 {
+    for node in 0..count {
         let client = new.connect(node).await;
         wait_for(&client, everything[0]).await;
         for (sql, before) in everything.iter().zip(&before) {
             assert_eq!(text(&client, sql).await.unwrap(), *before, "{sql}");
         }
     }
-    for node in 0..2 {
+    for node in 0..count {
         let client = new.connect(node).await;
         let payment = (Uuid::from(TransferId::now_v7()), ids[0], ids[5], 1);
         text(&client, &insert(&vec![payment])).await.unwrap();
@@ -1179,5 +1229,267 @@ async fn a_backup_becomes_another_cluster() {
         let error = backup.restore_node(&to, &cluster, 1).unwrap_err();
         assert!(error.to_string().contains(reason), "{error}");
         assert!(!to.exists());
+    }
+}
+
+/// The numbers of the nodes, from 0, where the shards run.
+async fn places(servers: &Servers) -> Vec<Option<usize>> {
+    let cluster = servers.operator();
+    let places = tokio::task::spawn_blocking(move || cluster.shards());
+    let places = places.await.unwrap().unwrap_or_default();
+    let places = places.iter().map(|p| {
+        let node = p.node.filter(|_| p.is_running)?;
+        Some(usize::from(node) - 1)
+    });
+    places.collect()
+}
+
+/// Adds rows one by one through any node, as long as `end` is not set. Returns those that were
+/// confirmed, and the longest time that one took.
+async fn add_rows(
+    servers: Arc<Servers>,
+    writer: usize,
+    end: watch::Receiver<bool>,
+) -> (Vec<usize>, Duration) {
+    let mut random = Random(writer as u64);
+    let (mut rows, mut longest) = (Vec::new(), Duration::ZERO);
+    let mut client = None;
+    let mut row = writer;
+    while !*end.borrow() {
+        let start = Instant::now();
+        loop {
+            assert!(start.elapsed() < PATIENCE, "row {row} doesn't go in");
+            if client.is_none() {
+                client = connect_anywhere(&servers, &mut random).await;
+            }
+            let Some(connection) = &client else { continue };
+            let sql = format!("INSERT INTO notes VALUES ({row}, 'note') ON CONFLICT DO NOTHING");
+            match text(connection, &sql).await {
+                Ok(_) => break,
+                Err(e) => assert!(is_outage(&e), "{e:?}"),
+            }
+            client = None;
+        }
+        longest = longest.max(start.elapsed());
+        rows.push(row);
+        row += 10;
+    }
+    (rows, longest)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_machine_loses_nothing_and_the_others_go_on() {
+    let servers = Arc::new(Servers::start_with_copies(3, 3).await);
+    let client = servers.connect(0).await;
+    let sql = "CREATE TABLE notes (id int PRIMARY KEY, note text)";
+    text(&client, sql).await.unwrap();
+    let mut expected = Vec::new();
+    let count = "SELECT count(*) FROM notes";
+
+    // Each node is away for a while, and the last one never comes back.
+    for lost in 0..3 {
+        let (end, is_over) = watch::channel(false);
+        let writers: Vec<_> = (0..4)
+            .map(|n| {
+                let writer = n + 10_000 * lost;
+                tokio::spawn(add_rows(servers.clone(), writer, is_over.clone()))
+            })
+            .collect();
+        sleep(Duration::from_millis(500)).await;
+        servers.kill(lost);
+        if lost == 2 {
+            fs::remove_dir_all(servers.data(lost)).unwrap();
+        }
+        // The two others have all shards.
+        let start = Instant::now();
+        loop {
+            let places = places(&servers).await;
+            if places.len() == usize::from(SHARDS)
+                && places.iter().all(|p| p.is_some_and(|node| node != lost))
+            {
+                break;
+            }
+            assert!(start.elapsed() < PATIENCE, "{places:?}");
+            sleep(Duration::from_millis(50)).await;
+        }
+        println!("node {} was replaced after {:?}", lost + 1, start.elapsed());
+        sleep(Duration::from_millis(500)).await;
+        end.send_replace(true);
+        for writer in writers {
+            let (rows, longest) = writer.await.unwrap();
+            assert!(rows.len() > 10);
+            println!("{} rows, the longest took {longest:?}", rows.len());
+            expected.extend(rows);
+        }
+        expected.sort();
+        let all: Vec<_> = expected.iter().map(usize::to_string).collect();
+        for node in (0..3).filter(|node| *node != lost) {
+            let client = servers.connect(node).await;
+            wait_for(&client, count).await;
+            let rows = text(&client, "SELECT id FROM notes ORDER BY id").await;
+            assert!(rows.unwrap() == all.join(" "), "node {} differs", node + 1);
+        }
+        if lost < 2 {
+            // The next one is killed before this one can have everything again.
+            servers.launch(lost, &[]);
+            servers.ready(lost).await;
+        }
+    }
+
+    // An empty node could confirm that a payment never happened, so it can't just take the place.
+    servers.launch(2, &["--create"]);
+    let start = Instant::now();
+    loop {
+        let log = fs::read_to_string(servers.log(0)).unwrap();
+        if log.contains("was created a second time") {
+            break;
+        }
+        assert!(start.elapsed() < PATIENCE, "{log}");
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    // One of three is not enough, not even to read.
+    servers.kill(1);
+    let client = servers.connect(0).await;
+    let start = Instant::now();
+    let error = loop {
+        let e = text(&client, count)
+            .await
+            .expect_err("others may know more");
+        assert!(is_outage(&e), "{e:?}");
+        if message(&e).contains("too few of the nodes") {
+            break e;
+        }
+        assert!(start.elapsed() < PATIENCE, "{e:?}");
+        sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(error.code(), Some(&SqlState::CANNOT_CONNECT_NOW));
+    servers.launch(1, &[]);
+    wait_for(&client, count).await;
+    let rows = text(&client, count).await.unwrap();
+    assert_eq!(rows, expected.len().to_string());
+}
+
+/// It doesn't know yet that the others go on without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_is_cut_off_tells_nothing_old() {
+    let servers = Servers::start_with_copies(3, 3).await;
+    let mut clients = Vec::new();
+    for node in 0..3 {
+        clients.push(servers.connect(node).await);
+    }
+    let sql = "CREATE TABLE notes (id int PRIMARY KEY, n int);
+               INSERT INTO notes VALUES (1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0), (7, 0)";
+    clients[0].batch_execute(sql).await.unwrap();
+    for (round, wire) in (1..).zip([Wire::Stalled, Wire::Cut, Wire::Stalled]) {
+        let cut_off = round % 3;
+        let others = [(cut_off + 1) % 3, (cut_off + 2) % 3];
+        for other in others {
+            servers.set(cut_off, other, wire);
+        }
+        // This needs a new leader for all shards that were led there.
+        wait_for(
+            &clients[others[0]],
+            &format!("UPDATE notes SET n = {round}"),
+        )
+        .await;
+        let sql = "SELECT n FROM notes GROUP BY n";
+        let new = round.to_string();
+        assert_eq!(text(&clients[others[1]], sql).await.unwrap(), new);
+        for id in 1..=7 {
+            let sql = format!("SELECT n FROM notes WHERE id = {id}");
+            let e = text(&clients[cut_off], &sql).await;
+            assert!(is_outage(&e.expect_err("this can't be the newest")));
+        }
+        for other in others {
+            servers.set(cut_off, other, Wire::Works);
+        }
+        wait_for(&clients[cut_off], sql).await;
+        assert_eq!(text(&clients[cut_off], sql).await.unwrap(), new);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_copy_only_stops_itself() {
+    let servers = Servers::start_with_copies(3, 3).await;
+    let client = servers.connect(0).await;
+    let sql = "CREATE TABLE notes (id int PRIMARY KEY, n int);
+               INSERT INTO notes VALUES (1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0), (7, 0)";
+    client.batch_execute(sql).await.unwrap();
+    for n in 1..5 {
+        let sql = format!("UPDATE notes SET n = {n}");
+        text(&client, &sql).await.unwrap();
+    }
+    servers.kill(1);
+    let log = servers.data(1).join("shard-00000.log");
+    let mut bytes = fs::read(&log).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 1;
+    fs::write(&log, bytes).unwrap();
+    servers.launch(1, &[]);
+    let two = servers.connect(1).await;
+    wait_for(&two, "UPDATE notes SET n = n + 1").await;
+    let said = fs::read_to_string(servers.log(1)).unwrap();
+    assert!(
+        said.contains("the copy of shard 0 on this node stops"),
+        "{said}"
+    );
+    servers.check_running();
+
+    // It still has a copy of the other shards, and shard 0 has two left.
+    for sql in ["UPDATE notes SET n = 9", "SELECT count(*) FROM notes"] {
+        text(&two, sql).await.unwrap();
+    }
+    assert!(places(&servers).await[0].is_some_and(|node| node != 1));
+    servers.kill(1);
+    wait_for(&client, "UPDATE notes SET n = 10").await;
+    let sql = "SELECT n FROM notes GROUP BY n";
+    assert_eq!(text(&client, sql).await.unwrap(), "10");
+}
+
+/// Reads parts of a table in the order of its keys, through every node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn key_ranges_work_across_nodes_with_copies() {
+    let servers = Servers::start_with_copies(3, 3).await;
+    let client = servers.connect(0).await;
+    for (table, place) in [("a", ""), ("b", " PARTITION BY HASH (y)")] {
+        let columns = "x int, y int, v int, PRIMARY KEY (x, y)";
+        let sql = format!("CREATE TABLE {table} ({columns}){place}");
+        client.batch_execute(&sql).await.unwrap();
+        let rows: Vec<_> = (0..400)
+            .map(|i| format!("({}, {i}, 1)", i % 5 - 2))
+            .collect();
+        let sql = format!("INSERT INTO {table} VALUES {}", rows.join(", "));
+        client.batch_execute(&sql).await.unwrap();
+        let sql = format!("UPDATE {table} SET v = 2 WHERE x >= 1 AND y < 200");
+        client.batch_execute(&sql).await.unwrap();
+    }
+    for node in 0..3 {
+        let client = servers.connect(node).await;
+        for table in ["a", "b"] {
+            for filter in [
+                "x = -1",
+                "x IN (2, -2) AND y > 7",
+                "x < 0",
+                "x = 1 AND y < 90",
+            ] {
+                for order in ["x, y", "x DESC, y DESC"] {
+                    let ask = async |filter: String, order: String| {
+                        let sql = format!(
+                            "SELECT x, y, v FROM {table} WHERE {filter} ORDER BY {order} LIMIT 30"
+                        );
+                        let rows = client.query(&sql, &[]).await.expect(&sql);
+                        let row = |r: &tokio_postgres::Row| [0, 1, 2].map(|i| r.get::<_, i32>(i));
+                        rows.iter().map(row).collect::<Vec<_>>()
+                    };
+                    let found = ask(filter.into(), order.into()).await;
+                    // This hides the key, so every row is read and sorted.
+                    let hidden = order.replace('x', "coalesce(x, NULL)");
+                    let expected = ask(format!("({filter}) IS TRUE"), hidden).await;
+                    assert_eq!(found, expected, "{table} {filter} {order}");
+                    assert!(found.len() >= 18);
+                }
+            }
+        }
     }
 }

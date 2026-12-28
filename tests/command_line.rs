@@ -84,7 +84,9 @@ fn wrong_options_are_explained_and_make_nothing() {
             &[db, "--cluster", "c", "--node", "1", "--shards", "2"],
             "in the cluster file",
         ),
-        (&[db, "--nodes", "a:1"], "only goes with --new-cluster"),
+        (&[db, "--nodes", "a:1"], "only go with --new-cluster"),
+        (&[db, "--copies", "3"], "only go with --new-cluster"),
+        (&["--new-cluster", db, "--copies", "2"], "must be 1, 3 or 5"),
         (&["--new-cluster", db], "needs --nodes"),
         (&[db, "--until", "2026-12-28"], "only goes with --restore"),
         (&["--restore", "b"], "directory is missing"),
@@ -228,4 +230,19 @@ fn a_backup_is_restored_once_and_then_started() {
     assert!(out.contains("2 nodes and 3 shards"), "{out}");
     let file = std::fs::read_to_string(&cluster).unwrap();
     assert!(file.contains("\nrestored "), "{file}");
+}
+
+#[test]
+fn copies_need_enough_nodes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cluster");
+    let file = path.to_str().unwrap();
+    let make = |nodes: &str| run(&["--new-cluster", file, "--copies", "3", "--nodes", nodes]);
+    let (code, _, err) = make("a:1,b:1");
+    assert_eq!(code, Some(1));
+    assert!(err.contains("need 3 nodes"), "{err}");
+    assert!(!path.exists());
+    assert_eq!(make("a:1,b:1,c:1").0, Some(0));
+    let content = std::fs::read_to_string(path).unwrap();
+    assert!(content.lines().any(|line| line == "copies 3"));
 }

@@ -4,8 +4,8 @@ A database for ledgers, written in Rust. The goal is a SQL-compatible database t
 moving money between accounts and can shard across machines.
 
 **Status:** it runs on one or several machines, as a server for Postgres clients or as an embedded Rust
-library. There are backups, but no passwords and no replication yet, and the on-disk format may still change. Don't
-keep real money in it.
+library. There are backups and copies of the shards on other machines, but no passwords yet, and the on-disk format may
+still change. Don't keep real money in it.
 
 ## Start it
 
@@ -46,8 +46,11 @@ The shards of one database can be on several machines, which are called nodes. E
 shards and can answer every query.
 
 ```sh
-poneglyph --new-cluster cluster.txt --nodes db1:5433,db2:5433,db3:5433 --shards 24
+poneglyph --new-cluster cluster.txt --nodes db1:5433,db2:5433,db3:5433 --shards 24 --copies 3
 ```
+
+With `--copies 3`, every shard is on three nodes, and any one of them can be lost without losing a confirmed
+payment. Without it, each shard is only on one.
 
 Copy that file to every machine, and start each node there with its own number:
 
@@ -56,7 +59,7 @@ poneglyph --cluster cluster.txt --node 1 --create /var/lib/poneglyph   # on db1,
 poneglyph --cluster cluster.txt --node 1 /var/lib/poneglyph            # on db1, from then on
 ```
 
-Shards can move while the database runs, for example to a machine that was added:
+Shards without copies can move while the database runs, for example to a machine that was added:
 
 ```sh
 poneglyph --cluster cluster.txt --show-shards
@@ -72,7 +75,7 @@ after another, and start the new one with `--create`. It has no shards until you
 - **Without `--create`, a node never starts empty.** If its disk wasn't mounted, that would look like a
   new node, and its money would seem to be gone.
 - **Never run a node twice.** The other nodes remember the newest start of each node, and refuse older
-  copies and nodes that were created a second time. Those then stop. But a copy that can't reach any
+  copies and nodes that were created a second time. Those then stop, and can't be started again. But a copy that can't reach any
   other node doesn't find out, and still answers clients on its own machine.
 - **Let only the nodes reach the port for nodes,** for example with a firewall. Strangers can't read or
   change anything there, but they can keep nodes from connecting again.
@@ -81,14 +84,22 @@ after another, and start the new one with `--create`. It has no shards until you
   that moment may be reported with an unknown outcome. If a machine fails before the shard has stopped,
   the shard stays where it was, and you have to ask for the move again. After that, the move goes on by
   itself when both machines are back.
-- **There are no copies yet.** While a node is away, its shards are too. Transactions and queries on
-  other shards carry on, but a query over all shards fails. A transaction that was running may be
+- **Copies** (`--copies 3` or `5`) agree through Raft. One of them leads and does the work, and a
+  transaction is confirmed once more than half of them have it on disk. If the leader is lost, another copy
+  takes over, usually within two seconds, and has everything that was confirmed. A node that comes back catches
+  up by itself. While half of the copies or more can't be reached, the shard doesn't answer at all.
+- **A lost node can't be replaced yet.** The others go on without it, but with three copies they stop if
+  a second one is lost before that. Nor can copies move to other nodes or be added to an existing
+  database, except by restoring a backup into a new one with `--copies 3`.
+- **Without copies,** the shards of a node are away while it is. Transactions and queries on
+  other shards carry on, but a query over all shards fails.
+- **When a node is lost**, with or without copies, a transaction that was running may be
   reported with an unknown outcome (`08007`). Send it again with the same ids. If it had an `UPDATE` or
   `DELETE`, look first whether it was made, because those would do their work a second time. A transfer
   or a row with an id of its own in the same transaction tells you.
 - **The clocks of the machines** must not differ by more than ten seconds, or the nodes won't talk to
   each other. Use NTP.
-- **The list of tables** is on shard 0, so a node waits for the node with that shard when it starts.
+- **The list of tables** is on shard 0, so a node waits until it can reach that shard when it starts.
 
 ## Backups
 
@@ -317,7 +328,7 @@ the shard that has the answer. The transfers of one account come from its histor
 | `src/backup.rs` | Backups and restoring them, described in [docs/backup-format.md](docs/backup-format.md) |
 | `src/store/`, `src/entry.rs` | The store and what is in it, described in [docs/store-format.md](docs/store-format.md) |
 | `src/log.rs`, `src/record.rs` | The log, described in [docs/log-format.md](docs/log-format.md) |
-| `src/replica/` | One of several copies of a shard, which agree through Raft. The server doesn't use it yet |
+| `src/replica/` | One of several copies of a shard, which agree through Raft. `src/actor/copy.rs` runs it on a node |
 | `src/sql/` | SQL: `plan.rs` and `bind.rs` resolve names and types, `session.rs` runs statements |
 | `src/server.rs`, `src/main.rs` | The Postgres protocol and the server program |
 | `src/sim.rs`, `src/sim/` | Crash tests on a simulated disk, and on a bad network |
@@ -336,8 +347,10 @@ the shard that has the answer. The transfers of one account come from its histor
 - An account's past goes by posting time. There is no way yet to post a transfer with an earlier
   date and get balances by that date.
 - The server only accepts clients from its own machine, because there are no passwords yet.
-- A node can't be taken out of the cluster file, but all its shards can move away. Shards don't move by
-  themselves.
+- A node can't be taken out of the cluster file, but all its shards can move away if they have no copies.
+  Shards don't move by themselves.
+- Which nodes have the copies of a shard is decided when the database is made. A node that starts again
+  doesn't get back the shards that it led.
 - Subqueries, `NATURAL JOIN`, joins in parentheses, indexes, savepoints and `REPEATABLE READ` don't exist yet. Neither do the system
   tables of Postgres, so `\d` in psql and tools such as SQLAlchemy don't work.
   `information_schema.tables` and `information_schema.columns` do.
@@ -361,11 +374,13 @@ the shard that has the answer. The transfers of one account come from its histor
 - A transaction can write 768 KiB, which is about 12,000 transfers. That goes for `UPDATE` and `DELETE`
   too, which count the whole new row or the key. So change a big table in parts, such as
   `WHERE id BETWEEN 1 AND 10000`.
-- If a shard's disk fails, that shard stops until its node is restarted. The others carry on. If only
+- If a shard's disk fails, that shard stops until its node is restarted, or another copy takes over. The
+  others carry on. If only
   a query can't read something, that query gets an error and the shard carries on.
 - If the last frame of a log is damaged, it looks the same as a write that a crash cut short, so it
-  is dropped. Keeping copies on other machines is the planned answer.
-
+  is dropped. That goes for a copy too, which doesn't know then that it may have confirmed the frame. If
+  the other node that confirmed it is lost before the copy has caught up, the frame is lost. A damaged frame before the
+  last one only stops this copy, which can't be repaired yet.
 - A backup is about as large as the logs, and isn't compressed. A new one can't replace parts of an old one,
   so a folder has one backup, which can be restored to any time before it.
 
@@ -383,7 +398,7 @@ things going wrong. The tests here copy that:
 | `src/sim/cuts.rs` | Cuts the logs of these simulations at random times, as restoring a backup does, and compares the result with the past of the original |
 | `src/sim/faults.rs` | Makes reads, writes and syncs fail, and fills up the disk, before it cuts the power |
 | `tests/kill.rs` | Kills a real process with `SIGKILL`, over and over |
-| `tests/cluster.rs` | Runs three servers as one database, kills them, and cuts or stalls the connections between them while clients make payments, shards move and backups are made |
+| `tests/cluster.rs` | Runs three servers as one database, kills them, and cuts or stalls the connections between them while clients make payments, shards move and backups are made. The same with three copies of each shard, and one of the machines lost for good |
 | `tests/backup.rs` | Makes backups while clients make payments, restores them to different times, and damages them |
 | `tests/damage.rs` | Damages, cuts, swaps and extends the files, and fills up the disk |
 | `tests/model.rs` | Does random work on a ledger, and compares every answer with a simple model |

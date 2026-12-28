@@ -167,9 +167,9 @@ mod tests {
             [b.clone(), a.clone()]
         );
         // Parts of it.
-        assert_eq!(keys(&[2], None, up), [b.clone()]);
-        assert_eq!(keys(&[], Some(&[2]), up), [a.clone()]);
-        assert_eq!(keys(&[1], Some(&[1, 0]), up), [a.clone()]);
+        assert_eq!(keys(&[2], None, up), std::slice::from_ref(&b));
+        assert_eq!(keys(&[], Some(&[2]), up), std::slice::from_ref(&a));
+        assert_eq!(keys(&[1], Some(&[1, 0]), up), std::slice::from_ref(&a));
         assert_eq!(keys(&[3], Some(&[4]), up), []);
         assert_eq!(keys(&[2], Some(&[2]), up), []);
         let at = |at| -> Vec<_> {

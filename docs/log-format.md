@@ -189,7 +189,7 @@ frame and what follows it.
 
 ## Copies of a shard
 
-The server doesn't make copies yet. Only the tests do, with the code in `src/replica/`.
+With `--copies 3` or `5`, each shard has a log on that many nodes. `src/replica/` has the code.
 
 All copies have the same bytes in their logs, except for frames at the end that are not confirmed yet. The
 copies agree on the frames through Raft. Each frame is one entry of Raft, the first frame is entry 1, and

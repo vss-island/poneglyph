@@ -1,0 +1,336 @@
+//! Runs a copy of a shard that is also on other nodes. `src/replica/` has the rules.
+//!
+//! Each copy is an actor with a mailbox, whether or not it leads. Messages of the other copies always go
+//! there. Everything else goes to the leader, and [`Places`] knows which node that is.
+
+use std::collections::VecDeque;
+
+use prost::Message as _;
+use raft::prelude::Message;
+
+use super::*;
+use crate::replica::{Event, Replica};
+
+/// How often a copy notices that time goes on. A leader that is lost gets replaced after 10 to 20 of
+/// these, and a bit more for the election.
+const TICK: Duration = Duration::from_millis(100);
+
+impl Places {
+    /// Sends a message to another copy of a shard. It gets lost if the node is away.
+    fn send_to_copy(&self, shard: ShardId, message: &Message) {
+        if let Some(link) = u16::try_from(message.to).ok().and_then(|n| self.link(n)) {
+            let message = message.encode_to_vec();
+            link.send(Frame::Copy { shard, message });
+        }
+    }
+
+    /// A message of another copy of a shard has arrived.
+    pub fn message_from_copy(
+        &self,
+        link: &Arc<Link>,
+        connection: &UnboundedSender<Frame>,
+        shard: ShardId,
+        message: &[u8],
+    ) -> Result<(), prost::DecodeError> {
+        let message = Message::decode(message)?;
+        let places = self.read();
+        let place = places.get(usize::from(shard.0));
+        if link.uses(connection)
+            && message.from == u64::from(link.node)
+            && let Some(copy) = place.and_then(|p| p.copy.as_ref())
+        {
+            let _ = copy.send(Mail::Copy(Box::new(message)));
+        }
+        Ok(())
+    }
+
+    /// The copy on this node leads from now on, unless there is already a later leader.
+    fn leads(&self, shard: ShardId, term: u64) {
+        let mut places = self.write();
+        let index = usize::from(shard.0);
+        let Some(mailbox) = places[index].copy.clone() else {
+            return;
+        };
+        if places[index].epoch >= term {
+            return;
+        }
+        // It doesn't know about the others yet, or what it knows is from the last time that it led.
+        for (other, place) in (0..).map(ShardId).zip(places.iter()) {
+            if other != shard {
+                let _ = mailbox.send(Mail::Input(match place.is_running {
+                    true => Input::PeerStarted(other),
+                    false => Input::PeerStopped(other),
+                }));
+            }
+        }
+        if places[index].is_running {
+            tell(&places, shard, false);
+        }
+        tell(&places, shard, true);
+        let place = &mut places[index];
+        place.at = At::Here(mailbox);
+        place.is_running = true;
+        place.epoch = term;
+        for link in &self.links {
+            link.send(Frame::Running(vec![(shard, term)]));
+        }
+    }
+
+    /// The copy on this node doesn't lead any more. Another one may already do.
+    fn follows(&self, shard: ShardId, term: u64) {
+        let mut places = self.write();
+        let place = &mut places[usize::from(shard.0)];
+        if !matches!(place.at, At::Here(_)) || place.epoch != term {
+            return;
+        }
+        place.at = At::Unknown;
+        place.is_running = false;
+        tell(&places, shard, false);
+        for link in &self.links {
+            link.send(Frame::Stopped(shard));
+        }
+    }
+
+    /// The copy on this node can't go on until the node is restarted. The others can.
+    fn copy_failed(&self, shard: ShardId, reason: String) {
+        eprintln!("the copy of shard {} on this node stops: {reason}", shard.0);
+        let place = &mut self.write()[usize::from(shard.0)];
+        place.copy = None;
+        place.failure = Some(reason);
+    }
+}
+
+impl ActorSystem {
+    /// Starts the actor for a copy of a shard that other nodes have too.
+    ///
+    /// If its files can't be used, it only counts as failed, because the other copies can do without it.
+    pub fn add_copy<S: Storage + Send + 'static>(
+        &self,
+        shard: ShardId,
+        replica: Result<Replica<S, ReplyTo>, String>,
+    ) -> io::Result<()> {
+        let replica = match replica {
+            Ok(replica) => replica,
+            Err(reason) => {
+                self.places.copy_failed(shard, reason);
+                return Ok(());
+            }
+        };
+        let (mailbox, inbox) = channel();
+        self.places.write()[usize::from(shard.0)].copy = Some(mailbox);
+        let copy = Copy {
+            shard,
+            leads: None,
+            places: self.places.clone(),
+        };
+        let thread = std::thread::Builder::new()
+            .name(format!("copy-{}", shard.0))
+            .stack_size(STACK_SIZE)
+            .spawn(move || {
+                run(replica, inbox, copy);
+                None
+            })?;
+        self.threads().insert(shard, thread);
+        Ok(())
+    }
+}
+
+/// What the actor of a copy knows about its place. When this is dropped, everybody hears that the copy
+/// doesn't lead any more.
+struct Copy {
+    shard: ShardId,
+    /// The term in which it leads.
+    leads: Option<u64>,
+    places: Arc<Places>,
+}
+
+impl Copy {
+    fn follow(&mut self) {
+        if let Some(term) = self.leads.take() {
+            self.places.follows(self.shard, term);
+        }
+    }
+}
+
+impl Drop for Copy {
+    fn drop(&mut self) {
+        self.follow();
+        if std::thread::panicking() {
+            let bug = "it hit a bug, so its node has to be restarted";
+            self.places.copy_failed(self.shard, bug.into());
+        }
+    }
+}
+
+fn run<S: Storage>(mut replica: Replica<S, ReplyTo>, inbox: Receiver<Mail>, mut copy: Copy) {
+    if let Err(e) = handle_mail(&mut replica, &inbox, &mut copy) {
+        // Clients see the failure when `replica` and `inbox` are dropped, which is after this.
+        copy.follow();
+        copy.places.copy_failed(copy.shard, e.to_string());
+    }
+}
+
+fn handle_mail<S: Storage>(
+    replica: &mut Replica<S, ReplyTo>,
+    inbox: &Receiver<Mail>,
+    copy: &mut Copy,
+) -> Result<(), StorageError> {
+    // Everything that arrives while a batch isn't confirmed yet becomes the next batch.
+    let mut waiting = VecDeque::new();
+    let mut last_tick = Instant::now();
+    let mut last_reminder = Instant::now();
+    let mut last_batch = Instant::now();
+    loop {
+        if last_tick.elapsed() >= TICK {
+            // If this thread was busy for longer, that says nothing about the leader. Its messages may
+            // still be in the mailbox.
+            last_tick = Instant::now();
+            replica.tick();
+        }
+        if let Some(shard) = replica.shard() {
+            if last_reminder.elapsed() >= REMIND && shard.is_waiting() {
+                last_reminder = Instant::now();
+                last_batch = last_reminder;
+                replica.remind(now())?;
+            } else if !waiting.is_empty() {
+                last_batch = Instant::now();
+                let count = waiting.len().min(MAX_BATCH);
+                replica.handle(waiting.drain(..count), now())?;
+            }
+        }
+        let (shard, places) = (copy.shard, copy.places.clone());
+        for event in replica.run(|message| places.send_to_copy(shard, &message))? {
+            match event {
+                Event::Leads(term) => {
+                    eprintln!("this node leads shard {} now, in term {term}", shard.0);
+                    copy.leads = Some(term);
+                    places.leads(shard, term);
+                }
+                Event::Follows => {
+                    copy.follow();
+                    // Nothing of this has happened, but those who asked can't know that.
+                    waiting.clear();
+                }
+                Event::Says(outputs) => {
+                    if !outputs.is_empty() {
+                        places.deliver(shard, outputs);
+                    }
+                    // If there is always more to do, reads get half of the time.
+                    let time = last_batch.elapsed().clamp(READING_TIME, MAX_READING_TIME);
+                    if replica.shard().is_some_and(|shard| shard.is_reading()) {
+                        replica.read_on(&Pace::time(time));
+                    }
+                }
+            }
+        }
+
+        let is_reading = replica.shard().is_some_and(|shard| shard.is_reading());
+        let first = if replica.shard().is_some() && !waiting.is_empty() {
+            inbox.try_recv().ok()
+        } else if is_reading || replica.has_work() {
+            let mail = inbox.try_recv().ok();
+            // Use the time for work that would otherwise get in the way of later requests.
+            if mail.is_none() {
+                if is_reading {
+                    replica.read_on(&Pace::time(READING_TIME));
+                }
+                replica.work()?;
+            }
+            mail
+        } else {
+            match inbox.recv_timeout(TICK.saturating_sub(last_tick.elapsed())) {
+                Ok(mail) => Some(mail),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+        };
+        for mail in first.into_iter().chain(inbox.try_iter()).take(MAX_BATCH) {
+            match mail {
+                Mail::Copy(message) => replica.receive(*message)?,
+                Mail::Input(input) if copy.leads.is_some() => waiting.push_back(input),
+                // It was sent before others heard that this copy doesn't lead any more.
+                Mail::Input(_) => {}
+                Mail::Stop => return Ok(()),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::File;
+
+    #[test]
+    fn only_the_newest_leader_counts() {
+        let links = [2, 3].map(|node| Arc::new(Link::new(node)));
+        let actors = ActorSystem::start::<File>(Vec::new(), 2, links.to_vec()).unwrap();
+        let places = actors.places();
+        // Both shards have a copy here, and shard 1 watches what is said about shard 0.
+        let [(own, inbox), (watching, watched)] = [channel(), channel()];
+        for (place, mailbox) in places.write().iter_mut().zip([own, watching]) {
+            place.copy = Some(mailbox);
+        }
+        let news = |inbox: &Receiver<Mail>| {
+            let news = inbox.try_iter().map(|mail| match mail {
+                Mail::Input(Input::PeerStarted(shard)) => (shard.0, true),
+                Mail::Input(Input::PeerStopped(shard)) => (shard.0, false),
+                _ => panic!("nobody sent anything else"),
+            });
+            news.collect::<Vec<_>>()
+        };
+        let mut frames = Vec::new();
+        let connections = [(); 2].map(|()| {
+            let (outgoing, sent) = tokio::sync::mpsc::unbounded_channel();
+            frames.push(sent);
+            outgoing
+        });
+        for (link, connection) in links.iter().zip(&connections) {
+            places.connected(link, connection.clone(), oneshot::channel().0);
+        }
+        let on = |shard| places.list(1)[shard];
+        let (zero, one) = (ShardId(0), ShardId(1));
+        places.leads(one, 1);
+        // It hears about the others only now.
+        assert_eq!(news(&watched), [(0, false)]);
+
+        places.running_on(&links[0], &connections[0], &[(zero, 3)]);
+        assert_eq!(on(0), (Some(2), true));
+        places.leads(zero, 2); // It was elected before that, and doesn't know that it was replaced.
+        assert_eq!(on(0), (Some(2), true));
+        assert_eq!(news(&watched), [(0, true)]);
+        places.leads(zero, 4);
+        assert_eq!(on(0), (Some(1), true));
+        assert_eq!(news(&watched), [(0, false), (0, true)]);
+        assert_eq!(news(&inbox), [(1, true)]);
+        places.follows(zero, 2); // Late news of the time before.
+        places.stopped_on(&links[0], &connections[0], zero);
+        assert_eq!(on(0), (Some(1), true));
+
+        // It is replaced, and hears of the new leader before it stops leading itself.
+        places.running_on(&links[1], &connections[1], &[(zero, 5)]);
+        places.follows(zero, 4);
+        assert_eq!(on(0), (Some(3), true));
+        assert_eq!(news(&watched), [(0, false), (0, true)]);
+
+        // A leader that only stops leaves nobody.
+        places.leads(zero, 6);
+        places.follows(zero, 6);
+        assert_eq!(on(0), (None, false));
+        assert_eq!(news(&watched), [(0, false), (0, true), (0, false)]);
+        assert!(places.failure(zero).unwrap().contains("choosing a leader"));
+        places.copy_failed(zero, "the disk is broken".into());
+        assert_eq!(places.failure(zero).unwrap(), "the disk is broken");
+        assert!(!places.has_failed(zero), "the others may go on");
+
+        let said = std::iter::from_fn(|| frames[0].try_recv().ok());
+        let said: Vec<_> = said
+            .filter_map(|frame| match frame {
+                Frame::Running(shards) => shards.first().copied(),
+                Frame::Stopped(shard) => Some((shard, 0)),
+                frame => panic!("{frame:?}"),
+            })
+            .collect();
+        assert_eq!(said, [(one, 1), (zero, 4), (zero, 6), (zero, 0)]);
+    }
+}

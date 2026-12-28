@@ -13,9 +13,10 @@ use poneglyph::{Backup, Cluster, Database, Error, ShardId, ShardPlace};
 const HELP: &str = "\
 Usage: poneglyph [options] <directory>
        poneglyph --cluster <file> --node <number> [--create] [options] <directory>
-       poneglyph --new-cluster <file> --nodes <addresses> [--shards <number>]
+       poneglyph --new-cluster <file> --nodes <addresses> [--shards <number>] [--copies <number>]
        poneglyph --restore <backup> [--until <time>] <directory>
        poneglyph --restore <backup> [--until <time>] --new-cluster <file> --nodes <addresses>
+                 [--copies <number>]
        poneglyph --restore <backup> --cluster <file> --node <number> <directory>
        poneglyph --cluster <file> --show-shards
        poneglyph --cluster <file> --move-shard <number> --to <node>
@@ -35,6 +36,10 @@ Options for several machines:
   --new-cluster <file>     Make this file. It has a private key that protects the connections
                            between the nodes, so keep it secret. Every node needs a copy.
   --nodes <addresses>      Where the nodes reach each other, for example db1:5433,db2:5433,db3:5433
+  --copies <number>        How many nodes have each shard: 1, 3 or 5 (default 1). With 3, the
+                           database goes on without any one of the nodes, and nothing that was
+                           confirmed is lost with it. With 5, that is so for any two. It can't be
+                           changed later.
   --cluster <file>         The database is the one that this file describes.
   --node <number>          Which of its nodes this is, from 1.
   --create                 Create the node. Without this, an empty directory is an error, because
@@ -65,6 +70,7 @@ enum Command {
         file: PathBuf,
         nodes: Vec<String>,
         shards: Option<u16>,
+        copies: u16,
         restore: Option<RestoreOptions>,
     },
     Restore {
@@ -106,7 +112,7 @@ fn command() -> Result<Command, String> {
     let (mut listen, mut shards, mut new_cluster, mut nodes) = (None, None, None, None);
     let (mut cluster, mut node, mut create, mut node_listen) = (None, None, false, None);
     let (mut show_shards, mut move_shard, mut to) = (false, None, None);
-    let (mut restore, mut until) = (None, None);
+    let (mut copies, mut restore, mut until) = (None, None, None);
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         let Some(name) = arg.to_str().filter(|a| a.starts_with('-')) else {
@@ -132,8 +138,8 @@ fn command() -> Result<Command, String> {
             "--cluster" => set(&mut cluster, name, PathBuf::from(path()?))?,
             "--new-cluster" => set(&mut new_cluster, name, PathBuf::from(path()?))?,
             "--restore" => set(&mut restore, name, PathBuf::from(path()?))?,
-            "--listen" | "--shards" | "--nodes" | "--node" | "--node-listen" | "--move-shard"
-            | "--to" | "--until" => {
+            "--listen" | "--shards" | "--copies" | "--nodes" | "--node" | "--node-listen"
+            | "--move-shard" | "--to" | "--until" => {
                 let value = path()?.into_string();
                 let value = value.map_err(|_| format!("the value of {name} is not text"))?;
                 match name {
@@ -149,6 +155,14 @@ fn command() -> Result<Command, String> {
                             format!("--shards must be a number from 1 to {}", u16::MAX - 1)
                         })?;
                         set(&mut shards, name, number)?;
+                    }
+                    "--copies" => {
+                        let number = value.parse().ok().filter(|n| [1, 3, 5].contains(n));
+                        set(
+                            &mut copies,
+                            name,
+                            number.ok_or("--copies must be 1, 3 or 5")?,
+                        )?;
                     }
                     "--nodes" => {
                         let addresses = value.split(',').map(|a| a.trim().to_string());
@@ -177,6 +191,7 @@ fn command() -> Result<Command, String> {
             directory.is_some(),
             listen.is_some(),
             shards.is_some(),
+            copies.is_some(),
             new_cluster.is_some(),
             nodes.is_some(),
             node.is_some(),
@@ -204,7 +219,9 @@ fn command() -> Result<Command, String> {
     if let Some(file) = new_cluster {
         let is_alone = directory.is_none() && listen.is_none() && cluster.is_none();
         if !is_alone || node.is_some() || create || node_listen.is_some() {
-            return Err("--new-cluster only goes with --nodes, --shards and --restore".into());
+            return Err(
+                "--new-cluster only goes with --nodes, --shards, --copies and --restore".into(),
+            );
         }
         let nodes = nodes.ok_or("--new-cluster needs --nodes")?;
         if restore.is_some() && shards.is_some() {
@@ -214,11 +231,12 @@ fn command() -> Result<Command, String> {
             file,
             nodes,
             shards,
+            copies: copies.unwrap_or(1),
             restore,
         });
     }
-    if nodes.is_some() {
-        return Err("--nodes only goes with --new-cluster".into());
+    if nodes.is_some() || copies.is_some() {
+        return Err("--nodes and --copies only go with --new-cluster".into());
     }
     if let Some(backup) = restore {
         if listen.is_some() || shards.is_some() || create || node_listen.is_some() {
@@ -271,16 +289,21 @@ fn new_cluster(
     path: &Path,
     nodes: &[String],
     shards: Option<u16>,
+    copies: u16,
     restore: Option<&RestoreOptions>,
 ) -> Result<(), Error> {
     let backup = restore.map(open_backup).transpose()?;
     // Shards can move to other machines but not split, so there should be some to spare.
     let default = nodes.len().saturating_mul(8).min(1_024) as u16;
     let (content, shards) = match &backup {
-        Some(backup) => (backup.generate_cluster(nodes)?, backup.shard_count()),
+        Some(backup) => {
+            let content = backup.generate_cluster_with_copies(nodes, copies)?;
+            (content, backup.shard_count())
+        }
         None => {
             let shards = shards.unwrap_or(default);
-            (Cluster::generate(nodes, shards)?, shards)
+            let content = Cluster::generate_with_copies(nodes, shards, copies)?;
+            (content, shards)
         }
     };
     let mut options = OpenOptions::new();
@@ -424,8 +447,9 @@ fn run(command: Command) -> Result<(), Error> {
             file,
             nodes,
             shards,
+            copies,
             restore,
-        } => new_cluster(&file, &nodes, shards, restore.as_ref())?,
+        } => new_cluster(&file, &nodes, shards, copies, restore.as_ref())?,
         Command::Restore {
             directory,
             backup,

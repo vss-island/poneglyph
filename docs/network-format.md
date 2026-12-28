@@ -9,6 +9,7 @@ This is between the nodes only. Clients use the protocol of Postgres.
 ```text
 database <UUID>
 shards <number of shards>
+copies <1, 3 or 5>
 restored <UUID> <time>
 node <number> <host>:<port> [<first shard>-<last shard>]
 -----BEGIN CERTIFICATE-----
@@ -17,11 +18,16 @@ node <number> <host>:<port> [<first shard>-<last shard>]
 ...
 ```
 
+The line `copies` says how many nodes have each shard. Without it, that is one.
+
 The line `restored` is only there if the database begins with what is in a backup. It has the database that
 the backup was made of, and the last time that counts, in nanoseconds since the Unix epoch. All nodes must
 use the same time. So a node with shards can't be created without the backup then.
 
-The range says which shards a node is created with, and each shard must be in exactly one. The address
+The range says which shards a node is created with, and each shard must be in exactly one. If there are several copies, that node has the first one, and the others are on the next
+nodes with a range, in the order of their numbers. After the last one comes the first one again.
+
+The address
 may differ between the copies if the nodes don't all reach a node in the same way. Everything else has
 to be the same.
 
@@ -32,11 +38,12 @@ It is in the directory of a node, next to the logs of its shards. Integers are l
 | Bytes | Content |
 | --- | --- |
 | 8 | `PONEGNOD` |
-| 4 | version, 2 |
+| 4 | version, 3 |
 | 2 | number of the node |
 | 40 | its last start |
 | 2 | number of its shards |
-| 24 for each shard | see below |
+| 26 or more for each shard | see below |
+| 1 | 1 if another node has refused this one because these are not its newest files, otherwise 0 |
 | 2 | number of shards that have left this node |
 | 10 for each of them | the shard (2) and the epoch that it had after that (8) |
 | 2 | number of other nodes that it has met |
@@ -53,6 +60,12 @@ and a random number made for this start (16).
 | 4 | checksum of the last frame in its log, if it was given away |
 | 8 | length of its log, if it was given away |
 | 8 | epoch: how often the shard has moved, plus one. New frames in its log have this one too |
+| 2 | number of nodes with a copy, or 0 if there is only this one |
+| 2 for each of them | its number |
+
+With copies, the epoch here doesn't count. The epochs of the frames are the terms of Raft then, and the node
+has a [vote file](log-format.md#the-vote-file) for the shard. Version 2 of the file, from before there were
+copies, ends each shard after the epoch, and doesn't say whether the node was refused. It can still be read.
 
 A node takes a shard only if the epoch is higher than all that it has had. So a node that was cut off for
 a while can't bring back what it once gave away.
@@ -69,14 +82,17 @@ no private key gets no answer at all. There are no separate keys for each node: 
 is any other one, and also read and change everything.
 
 Both sides first send `PONENODE`, the version of this format (4 bytes), and a message with the database,
-the number of shards, the node's number, its start, its shards and its clock. Then both say whether they
+the number of shards, the node's number, its start, its shards, the nodes with the copies of its shards, and its clock. Then both say whether they
 accept the other one, or why not. They refuse
 
 - another cluster, or a node that isn't in their cluster file,
 - a clock that differs from theirs by more than ten seconds,
 - a node with a shard that they have themselves or that they know on a third node, with the same epoch,
+- a node that names other nodes with the copies of a shard than they do, or that should have one and doesn't, because then two leaders could each
+  count a majority,
 - a node that was created again, or a copy that isn't the newest start of the node that they know. They
-  write down each new start before they accept it. The one that is refused stops its shards.
+  write down each new start before they accept it. The one that is refused stops its shards, and writes
+  down that it can't be started again. Otherwise its count would become higher than the one they know.
 
 At most 64 connections at a time may be at this stage. More of them wait. So a stranger can keep nodes from
 connecting again, but can't use up the memory or files of a node. Let only the nodes reach the port.
@@ -89,6 +105,11 @@ goes for new records in the log too, because a node that takes a shard gets its 
 - **What runs where:** after a new connection, the first message except for pings lists the shards that run on the
   sender's node, with their epochs. If two nodes have the same shard, the higher epoch is right, and the
   other node stops its shard. Another message says that a shard has stopped.
+- **Between the copies of a shard:** messages of Raft, in the format of the library
+  [raft](https://github.com/tikv/raft-rs), which is Protocol Buffers. The numbers of the copies are those of
+  their nodes. An entry has one frame of the log. The messages get lost when the connection breaks, and Raft
+  sends again what is still needed. The leader of a shard is the one who says that the shard runs on its node,
+  and the epoch is its term.
 - **Moving a shard:** the new node asks for parts of the log, and then for the shard itself. If a node
   has given a shard away and the other one may not have it yet, it says so after each new connection.
   `src/cluster/moving.rs` describes the steps.

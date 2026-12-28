@@ -36,8 +36,10 @@ pub(super) struct Hello {
     pub shard_count: u16,
     pub node: u16,
     pub start: Start,
-    /// The shards that the node has, whether or not they run, and their epochs.
+    /// The shards that only this node has, whether or not they run, and their epochs.
     pub shards: Vec<(ShardId, u64)>,
+    /// The shards that the node has a copy of, and the nodes with all copies.
+    pub copies: Vec<(ShardId, Vec<u16>)>,
     /// The sender's wall clock, in nanoseconds since the Unix epoch.
     pub now: u64,
 }
@@ -74,6 +76,11 @@ pub(crate) enum Frame {
         to: ShardId,
         at: u64,
         message: PeerMessage,
+    },
+    /// From one copy of a shard to another, in the format of the library `raft`.
+    Copy {
+        shard: ShardId,
+        message: Vec<u8>,
     },
     Request {
         id: u64,
