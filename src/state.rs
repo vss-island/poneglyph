@@ -292,6 +292,10 @@ impl State {
         self.holds.iter().map(|(a, h)| (*a, h)).collect()
     }
 
+    pub fn has_holds(&self) -> bool {
+        !self.holds.is_empty()
+    }
+
     /// Undecided transactions with transfers of this account, oldest first.
     pub fn holds_of(&self, account: AccountId) -> impl Iterator<Item = Attempt> {
         let unsettled = self.unsettled.get(&account).into_iter();
@@ -479,6 +483,31 @@ impl State {
             }
         }
         Ok(Ok(checked))
+    }
+
+    /// The [ledgers](Checked::ledgers) of a part that is held already.
+    pub fn ledgers(&self, held: &[(usize, Write)]) -> Vec<(usize, LedgerCode)> {
+        let opened = held.iter().filter_map(|(_, w)| match w {
+            Write::OpenAccount(account) => Some((account.id, account.ledger)),
+            _ => None,
+        });
+        let opened: HashMap<AccountId, LedgerCode> = opened.collect();
+        let ledger = |id: AccountId| match self.accounts.get(&id) {
+            Some(a) => a.account.ledger,
+            None => opened[&id],
+        };
+        let transfers = held.iter().filter_map(|(index, w)| match w {
+            Write::Transfer(t) => Some((*index, t)),
+            _ => None,
+        });
+        let one_side = transfers.filter_map(|(index, t)| {
+            match (self.is_here(t.debit), self.is_here(t.credit)) {
+                (true, false) => Some((index, ledger(t.debit))),
+                (false, true) => Some((index, ledger(t.credit))),
+                _ => None,
+            }
+        });
+        one_side.collect()
     }
 
     /// When the same write was made before, or an error if its key was used for something else.

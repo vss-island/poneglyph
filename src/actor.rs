@@ -9,10 +9,10 @@
 //! between shards will need a sync that doesn't block.
 
 use std::io;
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::shard::{CommitResult, Input, Output, Shard};
 use crate::storage::{Storage, StorageError};
@@ -20,6 +20,9 @@ use crate::types::ShardId;
 
 /// The most messages an actor handles with one disk sync.
 const MAX_BATCH: usize = 4096;
+
+/// How often a shard sends messages again that have got no answer.
+const REMIND: Duration = Duration::from_secs(1);
 
 /// Where a client waits, with the request's position in its call.
 pub(crate) struct ReplyTo {
@@ -148,13 +151,25 @@ fn handle_mail<S: Storage>(
     inbox: &Receiver<Mail>,
     peers: &Peers,
 ) -> Result<(), StorageError> {
+    let mut last_reminder = Instant::now();
     loop {
+        if last_reminder.elapsed() >= REMIND {
+            last_reminder = Instant::now();
+            peers.deliver(shard.remind());
+        }
         let first = match inbox.try_recv() {
             Ok(mail) => mail,
             // Use the time for work that would otherwise get in the way of later requests.
             Err(TryRecvError::Empty) if shard.has_work() => {
                 shard.work()?;
                 continue;
+            }
+            Err(_) if shard.is_waiting() => {
+                match inbox.recv_timeout(REMIND.saturating_sub(last_reminder.elapsed())) {
+                    Ok(mail) => mail,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
             }
             Err(_) => match inbox.recv() {
                 Ok(mail) => mail,
