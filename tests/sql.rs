@@ -627,8 +627,7 @@ async fn what_is_not_supported_is_refused() {
         .unwrap();
     for sql in [
         "SELECT DISTINCT b FROM t",
-        "SELECT * FROM t, accounts",
-        "SELECT * FROM t JOIN accounts ON true",
+        "SELECT * FROM t NATURAL JOIN accounts",
         "SELECT * FROM (SELECT 1) x",
         "SELECT (SELECT 1)",
         "SELECT * FROM t WHERE a IN (SELECT 1)",
@@ -945,6 +944,11 @@ async fn many_clients_at_once_keep_the_books_balanced() {
                 let count = text(&client, sql).await.unwrap().parse().unwrap();
                 assert!(count >= last);
                 last = count;
+                // Accounts and transfers are read at the same time, on all shards.
+                let sql = "SELECT a.id, a.debits_posted, sum(t.amount)
+                           FROM accounts a JOIN transfers t ON t.debit_account = a.id
+                           GROUP BY a.id, a.debits_posted HAVING sum(t.amount) <> a.debits_posted";
+                assert_eq!(text(&client, sql).await.unwrap(), "");
                 let now = text(&client, "SELECT now()").await.unwrap();
                 let sql = format!("SELECT id, balance FROM accounts_at('{now}') ORDER BY id");
                 past.push((text(&client, &sql).await.unwrap(), sql));
@@ -1037,6 +1041,45 @@ async fn the_time_of_past_balances_can_be_a_parameter() {
         "SELECT * FROM accounts_at(now(){})",
         "::timestamptz".repeat(5_000)
     );
+    assert_eq!(failure(&client, &sql).await.0, "54001");
+}
+
+/// Whatever a client asks for, the server must not run out of memory or stack.
+#[tokio::test]
+async fn joins_that_are_too_large_are_refused() {
+    let server = Server::start(2);
+    let client = server.connect().await;
+    let rows: Vec<_> = (0..3_000).map(|n| format!("({n})")).collect();
+    let sql = format!(
+        "CREATE TABLE t (a int PRIMARY KEY); INSERT INTO t VALUES {}",
+        rows.join(",")
+    );
+    client.batch_execute(&sql).await.unwrap();
+    // 9 million pairs are no problem if few rows are left, or if they are only counted.
+    let sql = "SELECT count(*), sum(x.a - y.a) FROM t x, t y";
+    assert_eq!(text(&client, sql).await.unwrap(), "9000000|0");
+    let sql = "SELECT x.a, y.a FROM t x JOIN t y ON x.a > y.a * 2998";
+    assert_eq!(text(&client, sql).await.unwrap().split(' ').count(), 3_000);
+    let sql = "SELECT x.a, y.a FROM t x, t y ORDER BY 1 DESC, 2 LIMIT 1";
+    assert_eq!(text(&client, sql).await.unwrap(), "2999|0");
+    let sql = "SELECT x.a, y.a FROM t x, t y LIMIT 7";
+    assert_eq!(text(&client, sql).await.unwrap().split(' ').count(), 7);
+    for sql in [
+        "SELECT x.a, y.a FROM t x, t y",
+        "SELECT count(*) FROM t x, t y, t z",
+    ] {
+        assert_eq!(failure(&client, sql).await.0, "54000", "{sql}");
+    }
+
+    let tables = |n: usize| (0..n).map(|n| format!("t t{n}")).collect::<Vec<_>>();
+    let sql = format!(
+        "SELECT count(*) FROM {} USING (a)",
+        tables(100)
+            .join(" USING (a) FULL JOIN ")
+            .replacen(" USING (a)", "", 1)
+    );
+    assert_eq!(text(&client, &sql).await.unwrap(), "3000");
+    let sql = format!("SELECT 1 FROM {}", tables(101).join(","));
     assert_eq!(failure(&client, &sql).await.0, "54001");
 }
 

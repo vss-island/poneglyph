@@ -372,12 +372,20 @@ impl Ledger {
         shards: impl IntoIterator<Item = ShardId>,
         question: &Question,
     ) -> Result<Vec<Answer>, Error> {
+        self.ask_each(shards.into_iter().map(|shard| (shard, question.clone())))
+    }
+
+    /// Asks each shard something else, at the same time. The answers come in any order.
+    pub(crate) fn ask_each(
+        &self,
+        questions: impl IntoIterator<Item = (ShardId, Question)>,
+    ) -> Result<Vec<Answer>, Error> {
         let (channel, replies) = channel();
         let mut waiting = BTreeSet::new();
-        for shard in shards {
+        for (shard, question) in questions {
             waiting.insert(shard);
             let channel = channel.clone();
-            self.places().ask(shard, question.clone(), move |answer| {
+            self.places().ask(shard, question, move |answer| {
                 let _ = channel.send((shard, answer));
             });
         }

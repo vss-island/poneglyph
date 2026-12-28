@@ -33,6 +33,7 @@ pub(crate) mod code {
     pub const NO_TABLE: &str = "42P01";
     pub const AMBIGUOUS: &str = "42702";
     pub const DUPLICATE_COLUMN: &str = "42701";
+    pub const DUPLICATE_ALIAS: &str = "42712";
     pub const DUPLICATE_TABLE: &str = "42P07";
     pub const GROUPING: &str = "42803";
     pub const TYPE_MISMATCH: &str = "42804";

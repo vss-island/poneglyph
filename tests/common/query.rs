@@ -140,6 +140,9 @@ pub struct Generator<'a> {
     /// Whether to use the wrong type now and then.
     nonsense: bool,
     table: Option<&'a str>,
+    /// How many times the table is in the query. The first is `t0`. With only one, names have no
+    /// table in front.
+    joined: usize,
 }
 
 /// How deep expressions are nested.
@@ -156,6 +159,7 @@ impl<'a> Generator<'a> {
             risky,
             nonsense: false,
             table: Some(table),
+            joined: 1,
         }
     }
 
@@ -185,9 +189,68 @@ impl<'a> Generator<'a> {
         }
     }
 
+    fn column(&mut self, name: &str) -> String {
+        match self.joined {
+            1 => name.into(),
+            n => format!("t{}.{name}", self.rng.below(n)),
+        }
+    }
+
+    /// What comes after FROM, sometimes with several tables.
+    fn from(&mut self) -> String {
+        let table = self.table.unwrap();
+        self.joined = 1;
+        if !self.rng.one_in(2) {
+            return table.into();
+        }
+        let mut from = format!("{table} AS t0");
+        for n in 1..=1 + self.rng.below(2) {
+            let kind = self
+                .rng
+                .pick(&["JOIN", "JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"]);
+            let other = self.rng.below(n);
+            let pairs = [
+                "k = i4", "i4 = k", "k = k", "i2 = k", "s = s", "u = u", "n = n", "b = b",
+            ];
+            let count = 1 + usize::from(self.rng.one_in(3));
+            let mut on: Vec<_> = (0..count)
+                .map(|_| {
+                    let pair = self.rng.pick(&pairs);
+                    let (a, b) = pair.split_once(" = ").unwrap();
+                    format!("t{other}.{a} = t{n}.{b}")
+                })
+                .collect();
+            self.joined = n + 1;
+            match self.rng.below(8) {
+                // Without the table's name, `k` would be ambiguous after another join.
+                0 if n == 1 => {
+                    let columns = self.rng.pick(&["k", "k, s", "i4"]);
+                    from += &format!(" {kind} {table} AS t{n} USING ({columns})");
+                    continue;
+                }
+                1 => {
+                    from += &format!(", {table} AS t{n}");
+                    continue;
+                }
+                // Postgres can only do full joins on equal values.
+                2 | 3 if kind != "FULL JOIN" => {
+                    let condition = self.condition(1);
+                    // Once in a while without any equal values.
+                    if self.rng.one_in(4) {
+                        on.clear();
+                    }
+                    on.push(condition);
+                }
+                _ => {}
+            }
+            from += &format!(" {kind} {table} AS t{n} ON {}", on.join(" AND "));
+        }
+        from
+    }
+
     fn leaf(&mut self, ty: Ty) -> String {
         if self.table.is_some() && !self.rng.one_in(3) {
-            return ty.column().into();
+            return self.column(ty.column());
         }
         if self.rng.one_in(10) {
             return format!("CAST(NULL AS {})", ty.name());
@@ -388,10 +451,11 @@ impl<'a> Generator<'a> {
         }
         let k = self.rng.below(ROWS + 2).to_string();
         let k = self.constant(&k, Int4);
+        let column = self.column("k");
         let by_key = if self.rng.one_in(2) {
-            format!("k = {k}")
+            format!("{column} = {k}")
         } else {
-            format!("{k} = k")
+            format!("{k} = {column}")
         };
         match self.rng.below(4) {
             0 => format!("{by_key} OR {condition}"),
@@ -403,7 +467,11 @@ impl<'a> Generator<'a> {
 
     /// Rows with a filter, an order and a limit.
     pub fn rows_query(&mut self) -> Query {
-        let table = self.table.unwrap();
+        let from = self.from();
+        let keys: Vec<_> = match self.joined {
+            1 => vec!["k".into()],
+            n => (0..n).map(|n| format!("t{n}.k")).collect(),
+        };
         let count = 1 + self.rng.below(3);
         let output: Vec<_> = (0..count)
             .map(|_| {
@@ -411,25 +479,33 @@ impl<'a> Generator<'a> {
                 self.expression(ty, DEPTH)
             })
             .collect();
-        let mut sql = format!("SELECT k, {} FROM {table}", output.join(", "));
+        let mut sql = format!(
+            "SELECT {}, {} FROM {from}",
+            keys.join(", "),
+            output.join(", ")
+        );
         if !self.rng.one_in(4) {
             sql += &format!(" WHERE {}", self.filter());
         }
         if self.rng.one_in(4) {
             return self.finish(sql, true);
         }
-        // The key at the end leaves only one possible order.
+        // The keys at the end leave only one possible order.
         sql += " ORDER BY ";
         for _ in 0..self.rng.below(3) {
             let ty = self.rng.pick(&TYPES);
             let by = match self.rng.below(3) {
                 0 => self.expression(ty, 2),
-                1 => ty.column().into(),
-                _ => (2 + self.rng.below(count)).to_string(),
+                1 => self.column(ty.column()),
+                _ => (1 + keys.len() + self.rng.below(count)).to_string(),
             };
             sql += &format!("{by}{}, ", self.direction());
         }
-        sql += &format!("k{}", self.direction());
+        let keys: Vec<_> = keys
+            .iter()
+            .map(|k| format!("{k}{}", self.direction()))
+            .collect();
+        sql += &keys.join(", ");
         if self.rng.one_in(3) {
             sql += &format!(" LIMIT {}", self.rng.below(ROWS + 3));
         }
@@ -447,14 +523,14 @@ impl<'a> Generator<'a> {
 
     /// Groups and aggregates.
     pub fn groups_query(&mut self) -> Query {
-        let table = self.table.unwrap();
+        let from = self.from();
         let keys: Vec<_> = (0..self.rng.below(3))
             .map(|_| {
                 let ty = self.rng.pick(&TYPES);
                 // Whether 1 or 1.0 stands for the group is not defined, but as text they differ.
                 match ty {
-                    Numeric => "CAST(n AS text)".into(),
-                    ty if self.rng.one_in(2) => ty.column().into(),
+                    Numeric => format!("CAST({} AS text)", self.column("n")),
+                    ty if self.rng.one_in(2) => self.column(ty.column()),
                     ty => self.sensible(ty, 2),
                 }
             })
@@ -465,7 +541,7 @@ impl<'a> Generator<'a> {
         for _ in 0..1 + self.rng.below(3) {
             output.push(self.aggregate());
         }
-        let mut sql = format!("SELECT {} FROM {table}", output.join(", "));
+        let mut sql = format!("SELECT {} FROM {from}", output.join(", "));
         if self.rng.one_in(2) {
             sql += &format!(" WHERE {}", self.filter());
         }
@@ -514,6 +590,7 @@ impl<'a> Generator<'a> {
     /// An expression without a table.
     pub fn plain_query(&mut self) -> Query {
         let table = self.table.take();
+        self.joined = 1;
         let ty = self.rng.pick(&TYPES);
         let sql = format!("SELECT {}", self.expression(ty, DEPTH + 1));
         self.table = table;

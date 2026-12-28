@@ -9,6 +9,7 @@ mod catalog;
 pub(crate) mod error;
 mod expr;
 mod insert;
+mod join;
 mod plan;
 pub(crate) mod select;
 pub(crate) mod session;
