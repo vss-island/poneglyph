@@ -12,17 +12,18 @@ use std::time::Instant;
 
 use tokio::sync::oneshot;
 
-use crate::actor::{ActorSystem, Places, ReadFailure, ReplyTo};
+use crate::actor::{ActorSystem, Places, ReplyTo};
 use crate::cluster::Cluster;
 use crate::cluster::link::{self, Link, Network};
 use crate::cluster::moving::MoverThreads;
 use crate::cluster::node_file::{self, LogEnd, NodeFile, OwnFile};
 use crate::log::{FILE_HEADER_LEN, FIRST_EPOCH, Log, LogIdentity};
 use crate::numbers::{ShardCount, Time};
-use crate::question::{Answer, Question};
-use crate::record::Copies;
+use crate::question::{Ask, ReadFailure, Tables};
+use crate::record::{Copies, TABLES_SHARD};
 use crate::replica::{Members, Replica, Settings, Vote, VoteFile};
 use crate::shard::{Shard, recover_all};
+use crate::state::Table;
 use crate::storage::{Directory, FsDirectory, StorageError, sync_dir};
 use crate::types::{CommitReceipt, Error, ShardId, Transaction};
 
@@ -318,40 +319,25 @@ impl Ledger {
         }
     }
 
-    /// Asks the one shard that knows the answer.
-    pub(crate) fn ask(&self, question: Question) -> Result<Answer, Error> {
-        self.ask_until(question, None)
-    }
-
-    /// Like [`Self::ask`], but fails if there is no answer by `deadline`.
-    pub(crate) fn ask_before(
-        &self,
-        question: Question,
-        deadline: Instant,
-    ) -> Result<Answer, Error> {
-        self.ask_until(question, Some(deadline))
-    }
-
-    fn ask_until(&self, question: Question, deadline: Option<Instant>) -> Result<Answer, Error> {
-        let shard = question.shard();
-        let shard = shard.expect("only one shard has the answer");
-        let mut answers = self.ask_each_until([(shard, question)], deadline)?;
+    /// All tables. Fails if there is no answer by `deadline`.
+    pub(crate) fn tables(&self, deadline: Option<Instant>) -> Result<Vec<Table>, Error> {
+        let mut answers = self.ask_each_until([(TABLES_SHARD, Tables)], deadline)?;
         Ok(answers.pop().expect("one answer per shard"))
     }
 
     /// Asks each of these shards at the same time. The answers come in any order.
-    pub(crate) fn ask_each(
+    pub(crate) fn ask_each<Q: Ask>(
         &self,
-        questions: impl IntoIterator<Item = (ShardId, Question)>,
-    ) -> Result<Vec<Answer>, Error> {
+        questions: impl IntoIterator<Item = (ShardId, Q)>,
+    ) -> Result<Vec<Q::Answer>, Error> {
         self.ask_each_until(questions, None)
     }
 
-    fn ask_each_until(
+    fn ask_each_until<Q: Ask>(
         &self,
-        questions: impl IntoIterator<Item = (ShardId, Question)>,
+        questions: impl IntoIterator<Item = (ShardId, Q)>,
         deadline: Option<Instant>,
-    ) -> Result<Vec<Answer>, Error> {
+    ) -> Result<Vec<Q::Answer>, Error> {
         let (channel, replies) = channel();
         let mut waiting = BTreeSet::new();
         for (shard, question) in questions {
@@ -368,7 +354,6 @@ impl Ledger {
             waiting.remove(&shard);
             answers.push(result.map_err(|e| match e {
                 ReadFailure::Stopped(stopped) => self.unavailable(stopped),
-                ReadFailure::Storage(e) => storage_error(&self.dir, shard, e),
                 ReadFailure::Remote(detail) => Error::Remote { shard, detail },
             })?);
         }
@@ -466,20 +451,15 @@ impl Ledger {
     /// Whether that row is there.
     pub(crate) fn has_row(&self, place: u16, local: u64) -> Result<bool, Error> {
         let scan = crate::sql::select::Scan::rows(crate::sim::ROWS, 3, None, Time::MAX);
-        let question = Question::Scan(Arc::new(scan));
         let shard = self
             .shard_count()
             .shard_of(crate::numbers::RowPlace::new(place));
-        let answers = self.ask_each([(shard, question)])?;
-        let [Answer::Scan(Ok(_))] = &answers[..] else {
-            panic!("{answers:?} is no answer to a scan");
-        };
-        let rows = answers.into_iter().flat_map(|answer| match answer {
-            Answer::Scan(Ok(part)) => part.into_values(),
-            _ => Vec::new(),
-        });
+        let answers = self.ask_each([(shard, Arc::new(scan))])?;
+        let mut rows = answers
+            .into_iter()
+            .flat_map(|part| part.unwrap().into_values());
         let row = [i64::from(place), local as i64, 0].map(crate::sql::value::Value::Int);
-        Ok(rows.into_iter().any(|r| r == row))
+        Ok(rows.any(|r| r == row))
     }
 }
 

@@ -213,9 +213,9 @@ fn rows_change_as_a_whole_and_no_change_gets_lost() {
                     let direction = directions[c.rng.below(3) as usize];
                     for inbox in &mut c.inboxes {
                         let found = Arc::clone(&found);
-                        let scan = Running::new(Arc::new(Scan::rows(TABLE, 2, direction, at)));
-                        let run = read_scan(scan, move |answer| {
-                            let Ok(Answer::Scan(part)) = answer else {
+                        let scan = Arc::new(Scan::rows(TABLE, 2, direction, at));
+                        let run = scan.read(move |answer| {
+                            let Ok(part) = answer else {
                                 panic!("no shard is away");
                             };
                             // An error means that the shard doesn't know that time any more.

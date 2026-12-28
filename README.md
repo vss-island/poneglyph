@@ -314,6 +314,7 @@ on the node that got the query. If the conditions name the columns that decide t
 | File | Contents |
 | --- | --- |
 | `src/connection.rs` | SQL for Rust programs |
+| `src/question.rs` | What can be asked of a shard, with the type of each answer |
 | `src/ledger.rs` | The shards of a node, and the files on disk |
 | `src/actor.rs` | Mailboxes and threads |
 | `src/cluster/` | The connections to other nodes, and the files that describe a cluster, described in [docs/network-format.md](docs/network-format.md) |

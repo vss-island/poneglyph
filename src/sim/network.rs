@@ -155,19 +155,18 @@ impl Auditor {
                 let direction = directions[c.rng.below(3) as usize];
                 let scan = Scan::rows(table, columns, direction, at);
                 let (seen, too_late) = (Arc::clone(&self.seen), Arc::clone(&self.too_late));
-                let run = read_scan(Running::new(Arc::new(scan)), move |answer| match answer {
-                    Ok(Answer::Scan(Ok(part))) => lock(&seen).push(Found {
+                let run = Arc::new(scan).read(move |answer| match answer {
+                    Ok(Ok(part)) => lock(&seen).push(Found {
                         at,
                         shard,
                         table,
                         direction,
                         rows: part.into_values().iter().map(|r| int_values(r)).collect(),
                     }),
-                    Ok(Answer::Scan(Err(e))) => {
+                    Ok(Err(e)) => {
                         assert_eq!(e.code, code::SERIALIZATION, "{e:?}");
                         too_late.fetch_add(1, Ordering::Relaxed);
                     }
-                    Ok(other) => panic!("{other:?} is no answer to a scan"),
                     Err(_) => {} // It waited for a shard that is away.
                 });
                 c.inboxes[shard].push_back(Input::Read {
