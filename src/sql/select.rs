@@ -368,12 +368,15 @@ fn choose_accesses(table: &Table, filter: Option<&Expr>, lookup: Option<&Lookup>
     };
     let mut accesses = Vec::new();
     let mut seen = HashSet::new();
+    // Different keys can lead to the same places, and finding those takes time as well.
+    let mut found = 0;
     for key in keys {
         for (column, value) in columns.iter().zip(key) {
             known.choices[*column] = Some(vec![value.clone()]);
         }
         for access in known.accesses(table) {
-            if access == Access::Everything || accesses.len() == MAX_ACCESSES {
+            found += 1;
+            if access == Access::Everything || found > MAX_ACCESSES {
                 return own;
             }
             if seen.insert(access.clone()) {

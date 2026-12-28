@@ -547,10 +547,14 @@ impl State {
         direction: Direction,
     ) -> Result<impl Iterator<Item = Stored<KeyAndPastRow>>, StorageError> {
         let mut now = self.rows(table, range, direction)?.peekable();
-        let mut replaced = self.old_rows.at(table, at, range);
-        let replaced = std::iter::from_fn(move || match direction {
-            Direction::Ascending => replaced.next(),
-            Direction::Descending => replaced.next_back(),
+        // This goes from key to key, however many old rows each has. All of them count for the pace of
+        // a read, because there can be many that changed before `at` and don't matter to it.
+        let mut rest = Some(range.clone());
+        let replaced = std::iter::from_fn(move || {
+            let range = rest.take()?;
+            let key = self.old_rows.next_key(table, &range, direction)?;
+            rest = Some(range.beyond(&key.key, direction));
+            Some(key)
         });
         let mut replaced = replaced.peekable();
         Ok(std::iter::from_fn(move || {
@@ -558,19 +562,22 @@ impl State {
                 (None, None) => return None,
                 (Some(Err(_)), _) | (_, None) => Ordering::Less,
                 (None, _) => Ordering::Greater,
-                (Some(Ok((a, _))), Some((b, _))) => match direction {
-                    Direction::Ascending => a.cmp(b),
-                    Direction::Descending => b.cmp(a),
+                (Some(Ok((a, _))), Some(b)) => match direction {
+                    Direction::Ascending => a.cmp(&b.key),
+                    Direction::Descending => b.key.cmp(a),
                 },
             };
             let old = (order != Ordering::Less).then(|| replaced.next()).flatten();
             let new = (order != Ordering::Greater).then(|| now.next()).flatten();
             Some(match (new, old) {
-                // If both are there, the new one is too new.
-                (_, Some((key, row))) => Ok((key, Some(row.clone()))),
-                (Some(new), None) => {
-                    new.map(|(key, row)| (key, Some(row).filter(|row| row.posted_at <= at)))
+                (Some(Err(e)), _) => Err(e),
+                // Nothing that was replaced can be from the same time.
+                (Some(Ok((key, row))), _) if row.posted_at <= at => Ok((key, Some(row))),
+                (_, Some(key)) => {
+                    let row = self.old_rows.row_at(&key, at).cloned();
+                    Ok((key.key, row))
                 }
+                (Some(Ok((key, _))), None) => Ok((key, None)),
                 (None, None) => unreachable!("one of them has the next key"),
             })
         }))

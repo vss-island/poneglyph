@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::state::Row;
+use crate::store::Direction;
 use crate::types::{RowKey, RowRange};
 
 pub(crate) struct OldRows {
@@ -77,31 +78,23 @@ impl OldRows {
         at >= self.forgotten
     }
 
-    /// The rows of a table that were there at a time, but have changed since, in the order of their
-    /// keys.
-    pub fn at(
-        &self,
-        table: u32,
-        at: u64,
-        range: &RowRange,
-    ) -> impl DoubleEndedIterator<Item = (Arc<[u8]>, &Row)> {
+    /// The first key in a range of a table, or the last one if it goes backwards, whose row has changed
+    /// at any time that is still known.
+    pub fn next_key(&self, table: u32, range: &RowRange, direction: Direction) -> Option<RowKey> {
         let from = |table: u32, key: &[u8]| ((table, key.into(), 0), 0);
         let end = match &range.end {
             Some(end) => from(table, end),
             None => from(table + 1, &[]),
         };
-        let times = self.times.range(from(table, &range.start)..end);
-        // A row was there from its posting time until it was replaced.
-        times.filter_map(move |(key, changed_at)| {
-            if *changed_at <= at {
-                return None;
-            }
-            let row = &self.changes[&(*changed_at, row_key(key))].row;
-            (row.posted_at <= at).then(|| (key.1.clone(), row))
-        })
+        let mut times = self.times.range(from(table, &range.start)..end);
+        let (key, _) = match direction {
+            Direction::Ascending => times.next(),
+            Direction::Descending => times.next_back(),
+        }?;
+        Some(row_key(key))
     }
 
-    /// One row as in [`Self::at`].
+    /// The row that was there at a time, if it has changed since.
     pub fn row_at(&self, key: &RowKey, at: u64) -> Option<&Row> {
         let from = (in_store(key), at.checked_add(1)?);
         let (found, changed_at) = self.times.range(from..).next()?;
@@ -155,21 +148,36 @@ mod tests {
         // It came back at 30.
         old.add(&a, row(30), 40, false);
         old.add(&b, row(2), 15, false);
-        let at = |at| -> Vec<_> {
-            old.at(1, at, &RowRange::default())
-                .map(|(k, r)| (k[0], r.posted_at))
-                .collect()
-        };
-        // Parts of it.
-        let part = |start: &[u8], end: Option<&[u8]>| {
+        // All keys that it finds, one after another.
+        let keys = |start: &[u8], end: Option<&[u8]>, direction| {
             let (start, end) = (start.into(), end.map(<[u8]>::to_vec));
-            old.at(1, 9, &RowRange { start, end }).count()
+            let mut range = RowRange { start, end };
+            let mut keys = Vec::new();
+            while let Some(key) = old.next_key(1, &range, direction) {
+                range = range.beyond(&key.key, direction);
+                keys.push(key);
+            }
+            keys
         };
-        assert_eq!(part(&[2], None), 1);
-        assert_eq!(part(&[], Some(&[2])), 1);
-        assert_eq!(part(&[1], Some(&[1, 0])), 1);
-        assert_eq!(part(&[3], Some(&[4])), 0);
-        assert_eq!(part(&[2], Some(&[2])), 0);
+        let up = Direction::Ascending;
+        let all = keys(&[], None, up);
+        assert_eq!(all, [a.clone(), b.clone()]);
+        assert_eq!(
+            keys(&[], None, Direction::Descending),
+            [b.clone(), a.clone()]
+        );
+        // Parts of it.
+        assert_eq!(keys(&[2], None, up), [b.clone()]);
+        assert_eq!(keys(&[], Some(&[2]), up), [a.clone()]);
+        assert_eq!(keys(&[1], Some(&[1, 0]), up), [a.clone()]);
+        assert_eq!(keys(&[3], Some(&[4]), up), []);
+        assert_eq!(keys(&[2], Some(&[2]), up), []);
+        let at = |at| -> Vec<_> {
+            let rows = all
+                .iter()
+                .filter_map(|k| Some((k.key[0], old.row_at(k, at)?)));
+            rows.map(|(k, row)| (k, row.posted_at)).collect()
+        };
         assert_eq!(at(4), [(2, 2)]);
         assert_eq!(at(9), [(1, 5), (2, 2)]);
         assert_eq!(at(10), [(1, 10), (2, 2)]);
@@ -177,13 +185,6 @@ mod tests {
         assert_eq!(at(30), [(1, 30)]);
         assert_eq!(at(40), []);
         assert_eq!(at(u64::MAX), []);
-        for time in 3..50 {
-            for key in [&a, &b] {
-                let one = |(k, row)| (k == key.key).then_some(row);
-                let found = old.at(1, time, &RowRange::default()).find_map(one);
-                assert_eq!(old.row_at(key, time), found);
-            }
-        }
         assert_eq!(old.row_at(&a, u64::MAX), None);
         assert!(old.reach_back_to(3) && !old.reach_back_to(2));
         assert!(old.may_be_deleted_since(&a, 20) && !old.may_be_deleted_since(&a, 21));
