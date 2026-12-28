@@ -174,9 +174,10 @@ fn measure(
         let start = Instant::now();
         let _ = next(WARMING_UP, MEASURING);
         thread::sleep(Duration::from_secs_f64(options.seconds));
+        // Before the clients hang up, because then their Postgres processes end and don't count.
+        let after = server.cpu_times().into_iter();
         let _ = next(MEASURING, DONE);
         let seconds = start.elapsed().as_secs_f64();
-        let after = server.cpu_times().into_iter();
         let server_cpu = after
             .map(|(id, time)| time - before.get(&id).unwrap_or(&0.0))
             .sum();
