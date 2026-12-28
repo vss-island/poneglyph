@@ -19,7 +19,6 @@ use serde::{Deserialize, Serialize};
 use super::catalog::{Table, TableId, decode_row, encode_row};
 use super::error::SqlError;
 use super::expr::Expr;
-use super::memory::size_of_values;
 use super::plan::{Change, MAX_CHANGED};
 use super::select;
 use super::value::Value;
@@ -77,6 +76,8 @@ pub(crate) struct Step {
     filter: Option<Expr>,
     /// The columns that it sets, or `None` if it deletes the row.
     set: Option<Vec<(usize, Expr)>>,
+    /// The columns that the expressions name, as often as they do.
+    reads: Vec<usize>,
 }
 
 impl Step {
@@ -97,10 +98,16 @@ impl Step {
             table: table.clone(),
             filter: change.rows.filter.clone(),
             set,
+            reads: Vec::new(),
         };
         let values = step.set.iter_mut().flatten().map(|(_, value)| value);
         for expr in step.filter.iter_mut().chain(values) {
             expr.fill(params, now);
+            expr.visit(&mut |e| {
+                if let Expr::Column(index) = e {
+                    step.reads.push(*index);
+                }
+            });
         }
         Some(step)
     }
@@ -109,6 +116,23 @@ impl Step {
     pub fn len(&self) -> Option<usize> {
         let len = postcard::to_stdvec(self).ok()?.len();
         (len <= MAX_STEP).then_some(len)
+    }
+
+    /// The work of computing the change of a row, see [`MAX_WORK`]. An expression can name a long text
+    /// many times, even if little comes out.
+    fn work_before(&self, old: &[Value]) -> usize {
+        let read = self.reads.iter().filter_map(|index| old.get(*index));
+        read.map(length).sum()
+    }
+
+    /// The work of making a row with these values.
+    fn work_after(new: &[Value]) -> usize {
+        new.iter().map(|value| 8 + length(value)).sum()
+    }
+
+    /// All the work with a row that a shard does for this step.
+    pub fn work(&self, old: &[Value], new: Option<&[Value]>) -> usize {
+        self.work_before(old) + new.map_or(0, Self::work_after)
     }
 
     /// Adds these amounts to whole numbers in a row, if one of them isn't less than a limit.
@@ -126,6 +150,7 @@ impl Step {
             table: Arc::new(Table::of_numbers(4, columns)),
             filter: Some(filter),
             set: Some(set.collect()),
+            reads: Vec::new(),
         }
     }
 
@@ -172,13 +197,15 @@ pub(crate) fn work_out<'a>(
                 // Only the first step sees the time. After that, the row is the transaction's own.
                 None => decode_row(stored, step.table.columns.len())?,
             };
+            // The row can be much larger than when the transaction read it. If it isn't, this must not
+            // refuse what the session has allowed, because that would happen again every time.
+            done += step.work_before(&old);
+            if done > 2 * MAX_WORK {
+                return None;
+            }
             match step.apply(&old, posted_at.take())? {
                 Some(new) => {
-                    // The row can be much larger than when the transaction read it.
-                    done += size_of_values(&new);
-                    if done > MAX_WORK {
-                        return None;
-                    }
+                    done += Step::work_after(&new);
                     row = Some(new);
                 }
                 // Nothing can change a deleted row, so this was the last step.
@@ -195,8 +222,18 @@ pub(crate) fn work_out<'a>(
 const MAX_STEP: usize = 64 << 10;
 
 /// The most work that a transaction can leave to the shards, as the bytes of the steps and rows that
-/// they have to go through. More than that would hold up others.
+/// they have to go through. More than that would hold up others. Rows can grow until the commit, so a
+/// shard does up to twice as much for one.
 const MAX_WORK: usize = 4 << 20;
+
+/// The bytes of a value that can be long, or 0 for others.
+fn length(value: &Value) -> usize {
+    match value {
+        Value::Text(text) => text.len(),
+        Value::Numeric(n) => n.as_bigint_and_scale().0.bits() as usize / 8,
+        _ => 0,
+    }
+}
 
 /// The rows of ordinary tables that a transaction has written and not committed yet.
 #[derive(Default)]
