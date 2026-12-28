@@ -828,8 +828,16 @@ impl Cluster {
         for shard in 0..self.shards.len() {
             self.step(shard, 64).unwrap();
         }
-        while let Some(shard) = self.inboxes.iter().position(|i| !i.is_empty()) {
-            self.step(shard, 64).unwrap();
+        loop {
+            while let Some(shard) = self.inboxes.iter().position(|i| !i.is_empty()) {
+                self.step(shard, 64).unwrap();
+            }
+            if !self.shards.iter().any(|s| s.is_resting()) {
+                break;
+            }
+            for shard in 0..self.shards.len() {
+                self.remind(shard).unwrap();
+            }
         }
         for shard in &mut self.shards {
             while shard.is_reading() {
@@ -1613,8 +1621,39 @@ fn contended_ids_do_not_keep_transactions_going_in_circles() {
             steps += 1;
             assert!(steps < 20_000, "the shards never finish");
         }
+        c.drain();
         c.check_settled();
     }
+}
+
+/// If everything happens in a regular order, a few of them can send each other back forever, unless
+/// they rest.
+#[test]
+fn a_regular_order_does_not_keep_them_going_in_circles_either() {
+    let mut rested = 0;
+    for seed in seeds(20_000) {
+        let mut c = Cluster::new(seed, 2 + seed as usize % 3);
+        for _ in 0..3 + seed % 4 {
+            let transaction = c.contended_transaction();
+            c.submit(transaction);
+        }
+        for _ in 0..c.rng.below(30) {
+            let shard = c.rng.below(c.shards.len() as u64) as usize;
+            c.step(shard, 3).unwrap();
+        }
+        let mut steps = 0;
+        while let Some(shard) = c.inboxes.iter().position(|i| !i.is_empty()) {
+            c.step(shard, 64).unwrap();
+            steps += 1;
+            assert!(steps < 5_000, "seed {seed}: the shards never finish");
+        }
+        rested += usize::from(c.shards.iter().any(|s| s.is_resting()));
+        c.drain();
+        c.check_settled();
+    }
+    // Guards against a change that quietly stops this from testing anything.
+    println!("transactions rested in {rested} runs");
+    assert!(rested > 0);
 }
 
 /// One shard fails at a random disk operation while the others carry on. No client of theirs may be
@@ -1636,7 +1675,8 @@ fn a_shard_that_stops_at_any_time_hangs_nobody() {
             steps += 1;
             assert!(steps < 20_000, "the shards never finish");
             let live = |i: usize| !(stopped && i == failing);
-            if steps > 250 && (0..shards).all(|i| !live(i) || c.inboxes[i].is_empty()) {
+            let is_done = |i: usize| c.inboxes[i].is_empty() && !c.shards[i].is_resting();
+            if steps > 250 && (0..shards).all(|i| !live(i) || is_done(i)) {
                 break;
             }
             let shard = c.rng.below(shards as u64) as usize;
@@ -1667,7 +1707,12 @@ fn a_shard_that_stops_at_any_time_hangs_nobody() {
                     });
                 }
                 _ => {
-                    if c.step(shard, 4).is_err() {
+                    let result = if c.inboxes[shard].is_empty() {
+                        c.remind(shard)
+                    } else {
+                        c.step(shard, 4)
+                    };
+                    if result.is_err() {
                         assert_eq!(shard, failing);
                         stopped = true;
                         c.stop(failing);

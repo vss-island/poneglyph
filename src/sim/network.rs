@@ -302,11 +302,13 @@ impl Cluster {
         }
     }
 
-    pub fn remind(&mut self, shard: usize) {
+    pub fn remind(&mut self, shard: usize) -> Result<(), StorageError> {
         if self.recovered[shard] {
-            let outputs = self.shards[shard].remind();
+            self.shards[shard].remind(self.now + 5_000 * shard as u64)?;
+            let outputs = self.shards[shard].confirm();
             self.deliver(shard, outputs);
         }
+        Ok(())
     }
 
     /// Stops one shard and opens it again. Its clients get no answers, and some of the messages that
@@ -337,6 +339,9 @@ impl Cluster {
         let len = self.disks[shard].bytes().len();
         let told = Arc::new(AtomicBool::new(false));
         let result = match self.recovered[shard] {
+            true if self.rng.below(8) == 0 => {
+                self.shards[shard].remind(self.now + 5_000 * shard as u64)
+            }
             true => {
                 let told = told.clone();
                 let tell = move || told.store(true, Ordering::Relaxed);
@@ -389,7 +394,7 @@ impl Cluster {
         {
             self.drain();
             for shard in 0..self.shards.len() {
-                self.remind(shard);
+                self.remind(shard).unwrap();
             }
             rounds += 1;
             assert!(rounds < 1_000, "the shards never finish");
@@ -429,11 +434,10 @@ fn a_bad_network_and_single_restarts_do_no_harm() {
                     let i = c.rng.below(payers.len() as u64) as usize;
                     payers[i].act(&mut c, i);
                 }
-                8..10 => {
+                8 | 9 => {
                     c.disturb(shard);
                     lost += 1;
                 }
-                10 => c.remind(shard),
                 11 if c.rng.below(3) == 0 => {
                     let operations = 1 + c.rng.below(20);
                     c.set_shard_fuse(shard, &Countdown::new(Fault::Crash, operations));
@@ -455,8 +459,12 @@ fn a_bad_network_and_single_restarts_do_no_harm() {
                     away.retain(|(told, _)| *told != shard);
                 }
                 13 if !notices => c.submit_read(),
-                _ => {
-                    if c.step(shard, 5).is_err() {
+                action => {
+                    let result = match action {
+                        10 => c.remind(shard),
+                        _ => c.step(shard, 5),
+                    };
+                    if result.is_err() {
                         c.restart(shard);
                         away.retain(|(told, _)| *told != shard);
                         restarts += 1;
