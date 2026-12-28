@@ -79,16 +79,22 @@ pub(crate) fn run(
         Some(table) => {
             let access = choose_access(table, select.filter.as_ref());
             let count = db.ledger.shard_count();
+            // One shard is at one time anyway.
+            let mut at = u64::MAX;
             let (shards, scope) = match &access {
                 Access::Account(id) | Access::TransfersOf(id, ..) => {
                     (one(id.shard(count)), Scope::Account(*id))
                 }
                 Access::Transfer(id) => (one(id.shard(count)), Scope::Transfer(*id)),
                 Access::Row(key) => (one(key.shard(count)), Scope::Row(key.clone())),
-                Access::Everything => (0..count, Scope::All),
+                Access::Everything if count == 1 => (0..count, Scope::All),
+                Access::Everything => {
+                    at = db.ledger.snapshot().map_err(read_error)?;
+                    (0..count, Scope::Snapshot(at))
+                }
             };
             let on_shard = select.clone();
-            let scan = move |state: &State| scan(state, &on_shard, &access, needed);
+            let scan = move |state: &State| scan(state, &on_shard, &access, needed, at);
             let results = db.ledger.read_all(shards.map(ShardId), &scope, scan);
             for part in results.map_err(read_error)? {
                 parts.push(part?);
@@ -228,12 +234,13 @@ fn history_direction(select: &Select) -> Option<Direction> {
     })
 }
 
-/// Runs on a shard's thread.
+/// Runs on a shard's thread. Leaves out what was posted after `at`, if it looks at everything.
 fn scan(
     state: &State,
     select: &Select,
     access: &Access,
     needed: Option<usize>,
+    at: u64,
 ) -> Result<PartResult, SqlError> {
     let mut part = Part::new(select, needed);
     let table = select.table.as_ref().expect("a scan needs a table");
@@ -244,8 +251,9 @@ fn scan(
             }
         }
         (TableId::Accounts, _) => {
-            for account in state.accounts() {
-                if part.add(&|i| account_column(account, i))?.is_full() {
+            for account in state.accounts_at(at) {
+                let account = account?;
+                if part.add(&|i| account_column(&account, i))?.is_full() {
                     break;
                 }
             }
@@ -270,6 +278,9 @@ fn scan(
             // A transfer is stored on up to three shards, and counts only on that of its id.
             for transfer in state.own_transfers()? {
                 let transfer = transfer?;
+                if transfer.posted_at > at {
+                    continue;
+                }
                 if part.add(&|i| transfer_column(&transfer, i))?.is_full() {
                     break;
                 }
@@ -282,7 +293,11 @@ fn scan(
         }
         (TableId::User(number), _) => {
             for row in state.rows(number)? {
-                if part.add_stored(table, &row?.value)?.is_full() {
+                let row = row?;
+                if row.posted_at > at {
+                    continue;
+                }
+                if part.add_stored(table, &row.value)?.is_full() {
                     break;
                 }
             }

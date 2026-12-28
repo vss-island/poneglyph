@@ -62,6 +62,7 @@ the Unix epoch and strictly increase within a shard.
 | 5 | Aborted, which releases the coordinator's part | position of the "prepared" record (8) |
 | 6 | Posted, which makes a participant's part | attempt, posting time (8) |
 | 7 | Released, which releases a participant's part | attempt |
+| 8 | Ceiling, a promise to post nothing up to a time | that time (8) |
 
 - An attempt is the coordinating shard (2) and the position of its "prepared" record (8).
 - Writes are a count (4), then each write as a type (1) and its fields. A shard stores only the
@@ -69,6 +70,8 @@ the Unix epoch and strictly increase within a shard.
 - A transaction across shards is posted at the timestamp of its "committed" record. The other shards
   store that time in "posted", which has a later timestamp of its own. So the order of a log is not
   the order in which transactions became final.
+- After a restart, a shard gives new records timestamps after its highest ceiling. A read of a certain
+  time needs that, because the clock of the machine may have been set back in the meantime.
 
 | Write | Fields |
 | --- | --- |

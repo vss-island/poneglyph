@@ -39,7 +39,8 @@ async fn setups_do_not_change_answers() {
         load(&one, &statements).await;
         load(&on_five, &statements).await;
     }
-    let restarted = five.restarted().connect().await;
+    let restarted = five.restarted(); // Has the files, so it must outlive the connection.
+    let restarted_client = restarted.connect().await;
 
     let mut answered = 0;
     for seed in seeds() {
@@ -58,7 +59,7 @@ async fn setups_do_not_change_answers() {
                 ask(&one, sql, Protocol::Simple).await,
                 ask(&one, sql, Protocol::Extended).await,
                 ask(&on_five, sql, Protocol::Simple).await,
-                ask(&restarted, sql, Protocol::Simple).await,
+                ask(&restarted_client, sql, Protocol::Simple).await,
                 params.map(|(rows, _)| rows).map_err(|e| state(&e)),
             ];
             let answers = answers.map(|a| match query.unordered {

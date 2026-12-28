@@ -1,4 +1,4 @@
-# Store format, version 1
+# Store format, version 2
 
 Each shard has a directory `shard-NNNNN` next to its log. It holds the shard's data, sorted so that
 it can be looked up without reading the log.
@@ -25,7 +25,7 @@ it doesn't name are left over from a crash and are deleted.
 | Size | Field |
 | --- | --- |
 | 8 | `PONEGIDX` |
-| 4 | Format version, 1 |
+| 4 | Format version, 2 |
 | 16, 2, 2 | Database id, shard number, shard count |
 | 8 | The byte of the log where the next frame starts |
 | 8 | The byte of the log where the last frame starts, or 0 |
@@ -43,6 +43,7 @@ belong together.
 The state outside the runs is:
 
 - the number of transfers with a part on this shard (8)
+- the highest ceiling in the log, or 0 (8)
 - the tables: a count (4), then for each its name and definition as in the log, and its time (8)
 - the undecided transactions: a count (4), then for each its attempt (10), the number of participants
   (2), the participants (2 each), the time when the coordinator prepared it (8), the time when this

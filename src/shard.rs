@@ -54,7 +54,13 @@
 //!
 //! A client can have its answer before a participant has heard the decision. So a read first waits
 //! for the holds of other shards that were there when it arrived. That way it sees every transaction
-//! that was confirmed before it was sent. Reads on different shards don't happen at one instant.
+//! that was confirmed before it was sent.
+//!
+//! A read of several shards has to see the same transactions on all of them. It first asks each one
+//! for its clock and takes the highest, so everything that was confirmed before has an earlier time.
+//! Then each shard answers as of that time. It moves its own clock there, so that it posts nothing
+//! before it any more, and waits for the holds that it had already. [`Record::Ceiling`] keeps that
+//! promise over a restart.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -75,6 +81,10 @@ pub(crate) const MAX_TRANSACTION: usize = MAX_PAYLOAD / 4 * 3;
 /// How far ahead of the wall clock the time of a read of the past can be, in nanoseconds. Another
 /// shard may have posted something at that time. Anything later counts as the future.
 const MAX_CLOCK_DIFFERENCE: u64 = 60 * 1_000_000_000;
+
+/// How far ahead of a read a [`Record::Ceiling`] is, in nanoseconds. So a shard with many reads and
+/// no writes makes only one per second. After a restart its clock can be ahead by this much.
+const CEILING_MARGIN: u64 = 1_000_000_000;
 
 pub(crate) type CommitResult = Result<CommitReceipt, Reject>;
 
@@ -132,6 +142,8 @@ pub(crate) enum Scope {
     Row(RowKey),
     /// Everything on the shard.
     All,
+    /// Everything as it was at a time, which must come from [`Input::Clock`].
+    Snapshot(u64),
     /// The shard as it is right now, including unfinished holds. Waits for nothing.
     Unsettled,
 }
@@ -150,6 +162,8 @@ pub(crate) enum Input<T> {
         scope: Scope,
         run: ReadFn,
     },
+    /// Asks for the time of this shard. Whatever was confirmed before is not later.
+    Clock(Box<dyn FnOnce(u64) + Send>),
     Peer {
         from: ShardId,
         /// The sender's clock.
@@ -387,7 +401,7 @@ impl<S: Storage, T> Shard<S, T> {
         let (mut state, position) = State::open(directory, identity, memory)?;
         let log = Log::open(storage, identity, position, &mut state)?;
         Ok(Self {
-            clock: log.position().last_at,
+            clock: log.position().last_at.max(state.ceiling()),
             id: identity.shard,
             shard_count: identity.shard_count,
             log,
@@ -438,7 +452,8 @@ impl<S: Storage, T> Shard<S, T> {
                     Ok(pending) => self.start(pending)?,
                     Err((to, reject)) => self.reply(to, Err(reject)),
                 },
-                Input::Read { scope, run } => self.on_read(scope, run, now),
+                Input::Read { scope, run } => self.on_read(scope, run, now)?,
+                Input::Clock(tell) => tell(self.clock),
                 Input::Peer { from, at, message } => {
                     self.clock = self.clock.max(at);
                     self.on_message(from, message)?;
@@ -896,23 +911,29 @@ impl<S: Storage, T> Shard<S, T> {
         Ok(())
     }
 
-    fn on_read(&mut self, scope: Scope, run: ReadFn, now: u64) {
-        // Compared with the wall clock, so that many reads can't push this shard ahead step by step.
-        if let Scope::Past(_, at) = scope
-            && at.saturating_sub(now) <= MAX_CLOCK_DIFFERENCE
-        {
-            // Nothing can be posted before `at` any more, except by the holds that are here now.
-            self.clock = self.clock.max(at);
+    fn on_read(&mut self, scope: Scope, run: ReadFn, now: u64) -> Result<(), StorageError> {
+        match scope {
+            // Compared with the wall clock, so that many reads can't push this shard ahead step by
+            // step. If that was set back, times up to this shard's clock are still in the past.
+            Scope::Past(_, at)
+                if at <= self.clock || at.saturating_sub(now) <= MAX_CLOCK_DIFFERENCE =>
+            {
+                self.close(at)?;
+            }
+            Scope::Snapshot(at) => self.close(at)?,
+            _ => {}
         }
         let holds = self.unsettled(scope);
         if let Some(stopped) = holds
             .iter()
             .find(|a| self.stopped_peers.contains(&a.coordinator))
         {
-            return run(Err(stopped.coordinator));
+            run(Err(stopped.coordinator));
+            return Ok(());
         }
         if holds.is_empty() {
-            return self.ready.push(run);
+            self.ready.push(run);
+            return Ok(());
         }
         let id = self.next_read;
         self.next_read += 1;
@@ -921,19 +942,33 @@ impl<S: Storage, T> Shard<S, T> {
             let waiters = self.waiting.entry(attempt).or_default();
             waiters.push(Waiter::Read(id));
         }
+        Ok(())
+    }
+
+    /// Makes sure that nothing is posted up to `at` any more, except by the holds that are here now.
+    fn close(&mut self, at: u64) -> Result<(), StorageError> {
+        self.clock = self.clock.max(at);
+        if at > self.log.position().last_at.max(self.state.ceiling()) {
+            let until = at.saturating_add(CEILING_MARGIN);
+            self.write(Record::Ceiling { until })?;
+        }
+        Ok(())
     }
 
     /// Holds whose outcome may already be known to a client, but not to this shard.
     fn unsettled(&self, scope: Scope) -> Vec<Attempt> {
-        if let Scope::Past(id, at) = scope {
-            let mut holds = self.unsettled(Scope::Account(id));
+        if let Scope::Past(_, at) | Scope::Snapshot(at) = scope {
+            let mut holds = self.unsettled(match scope {
+                Scope::Past(id, _) => Scope::Account(id),
+                _ => Scope::All,
+            });
             // The others can only be posted later than `at`.
             holds.retain(|a| self.state.hold(*a).is_some_and(|hold| hold.held_at < at));
             return holds;
         }
         let of_key = |key| self.state.holder(&key).into_iter().collect();
         let holds: Vec<Attempt> = match scope {
-            Scope::Unsettled | Scope::Past(..) => Vec::new(),
+            Scope::Unsettled | Scope::Past(..) | Scope::Snapshot(_) => Vec::new(),
             Scope::All => self.state.holds().into_keys().collect(),
             Scope::Transfer(id) => of_key(Key::Transfer(id)),
             Scope::Row(key) => of_key(Key::Row(key)),
@@ -952,6 +987,12 @@ impl<S: Storage, T> Shard<S, T> {
     #[cfg(test)]
     pub fn state(&self) -> &State {
         &self.state
+    }
+
+    /// The number of reads that wait for a hold.
+    #[cfg(test)]
+    pub fn waiting_reads(&self) -> usize {
+        self.waiting_reads.len()
     }
 }
 
@@ -1010,6 +1051,7 @@ mod tests {
             };
             shard.step([read], now).unwrap();
         }
-        assert!(shard.clock <= now + MAX_CLOCK_DIFFERENCE);
+        // The record of the ceiling takes one more.
+        assert!(shard.clock <= now + MAX_CLOCK_DIFFERENCE + 1);
     }
 }

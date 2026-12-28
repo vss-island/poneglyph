@@ -930,11 +930,30 @@ async fn many_clients_at_once_keep_the_books_balanced() {
             posted
         }));
     }
+    let working = Arc::new(());
+    let auditor = tokio::spawn({
+        let (working, client) = (Arc::downgrade(&working), server.connect().await);
+        async move {
+            let mut last = 0;
+            while working.strong_count() > 0 {
+                // The money doesn't change while it is on its way from one account to another.
+                let sql = "SELECT sum(balance), sum(CASE WHEN balance > 0 THEN balance END)
+                           FROM accounts";
+                assert_eq!(text(&client, sql).await.unwrap(), "0|120");
+                let sql = "SELECT count(*) FROM transfers";
+                let count = text(&client, sql).await.unwrap().parse().unwrap();
+                assert!(count >= last);
+                last = count;
+            }
+        }
+    });
     let mut posted = 6;
     for worker in workers {
         posted += worker.await.unwrap();
     }
     assert!(posted > 6);
+    drop(working);
+    auditor.await.unwrap();
     let sql = "SELECT count(*) FROM transfers";
     assert_eq!(text(&client, sql).await.unwrap(), posted.to_string());
     let sql = "SELECT sum(balance), sum(debits_pending) FROM accounts";
