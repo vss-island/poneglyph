@@ -88,8 +88,8 @@ the database is opened. The undecided transactions above give the right ones.
 The filter has the keys of transfers and rows, and the first 17 bytes of history keys.
 
 If several runs have the same key, the newest one counts. Accounts are written again with every
-manifest after which they changed. Everything else is written once, because SQL can't change or
-delete rows yet. The format can already do both.
+manifest after which they changed, and rows when SQL changes them. A deleted row is an entry without a
+value, until no older run is left that could have the row. Everything else is written once.
 
 ## Levels
 

@@ -1,11 +1,12 @@
 //! SQL on top of the ledger: parsing, planning and running statements.
 //!
 //! A statement passes through `plan` (names and types), which uses `bind` for expressions, and then
-//! `session`, which keeps transactions and calls `select` and `insert`. The last two turn it into
+//! `session`, which keeps transactions and calls `select`, `insert` and `change`. Those turn it into
 //! reads and writes of the ledger.
 
 mod bind;
 mod catalog;
+mod change;
 pub(crate) mod error;
 mod expr;
 mod insert;
@@ -153,6 +154,7 @@ fn ledger_error(e: Error) -> SqlError {
             | Reject::SameAccount
             | Reject::LimitExceeded(_) => code::CHECK,
             Reject::BalanceOverflow(_) => code::OUT_OF_RANGE,
+            Reject::RowChanged(_) => code::SERIALIZATION,
             Reject::TransactionTooLarge => code::TOO_LARGE,
             Reject::ShardUnavailable(_) => code::UNAVAILABLE,
             Reject::UnknownShard(_) | Reject::EmptyTransaction => code::INTERNAL,
@@ -162,7 +164,8 @@ fn ledger_error(e: Error) -> SqlError {
     };
     match e {
         Error::Rejected(reject @ Reject::TransactionTooLarge) => {
-            SqlError::new(code, reject.to_string()).hint("Insert fewer rows at a time.")
+            SqlError::new(code, reject.to_string())
+                .hint("Write fewer rows at a time, such as those with a certain range of keys.")
         }
         Error::Rejected(reject) => SqlError::new(code, reject.to_string()),
         e => SqlError::new(code, e.to_string()),

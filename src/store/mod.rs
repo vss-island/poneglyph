@@ -138,13 +138,12 @@ impl Store {
         Ok((store, checkpoint))
     }
 
-    /// Writes an entry. Returns whether the key is already among those that came in last.
+    /// Writes an entry. Returns whether it replaced one of those that came in last.
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> bool {
         self.change(key, Some(value))
     }
 
     /// Removes an entry, whether or not it exists.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for DELETE in SQL"))]
     pub fn delete(&mut self, key: &[u8]) {
         self.change(key, None);
     }

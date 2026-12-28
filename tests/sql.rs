@@ -561,12 +561,12 @@ async fn a_failed_transaction_has_to_be_rolled_back() {
         .await
         .unwrap();
     client.batch_execute("BEGIN").await.unwrap();
-    client
-        .batch_execute("INSERT INTO t VALUES (1)")
-        .await
-        .unwrap();
-    // The transaction can't see its own writes yet, so it must not pretend that there are none.
-    assert_eq!(failure(&client, "SELECT * FROM t").await.0, "0A000");
+    let sql = "INSERT INTO t VALUES (1); INSERT INTO accounts (ledger) VALUES (1)";
+    client.batch_execute(sql).await.unwrap();
+    assert_eq!(text(&client, "SELECT a FROM t").await.unwrap(), "1");
+    // It can't see its own writes in the ledger yet, so it must not pretend that there are none.
+    let sql = "SELECT * FROM accounts";
+    assert_eq!(failure(&client, sql).await.0, "0A000");
     assert_eq!(failure(&client, "SELECT 1").await.0, "25P02");
     assert_eq!(
         client
@@ -1496,7 +1496,11 @@ async fn messages_say_what_is_wrong() {
         ("SELECT true + 1", "boolean + integer"),
         ("SELECT lower(1)", "lower(integer)"),
         ("SELECT lower(NULL, 1.5)", "lower(unknown, numeric)"),
-        ("UPDATE t SET c = 'y'", "UPDATE"),
+        ("TRUNCATE t", "Use DELETE"),
+        ("TRUNCATE accounts", "The ledger only ever grows"),
+        ("UPDATE t SET a = 'x'", "integer"),
+        ("UPDATE t SET a = now()", "column \"a\""),
+        ("UPDATE t SET c = NULL", "column \"c\" of relation \"t\""),
         ("UPDATE accounts SET code = 1", "The ledger only ever grows"),
         ("DELETE FROM transfers", "The ledger only ever grows"),
         ("CREATE TABLE u (a int)", "needs a primary key"),
@@ -1530,9 +1534,180 @@ async fn messages_say_what_is_wrong() {
     let error = error.await.unwrap_err();
     assert_eq!(error.as_db_error().unwrap().hint(), None);
     client.batch_execute("ROLLBACK").await.unwrap();
-    let error = client
-        .batch_execute("UPDATE t SET c = 'y'")
-        .await
-        .unwrap_err();
+    let error = client.batch_execute("DROP TABLE t").await.unwrap_err();
     assert_eq!(error.as_db_error().unwrap().hint(), None);
+}
+
+/// The rows are read by the UPDATE, and may be different by the time of the COMMIT.
+#[tokio::test]
+async fn changes_of_the_same_row_do_not_get_lost() {
+    let server = Server::start(3);
+    let (a, b) = (server.connect().await, server.connect().await);
+    let run = async |client: &Client, sql: &str| client.batch_execute(sql).await.expect(sql);
+    let sql = "CREATE TABLE t (a int PRIMARY KEY, b int)";
+    run(&a, sql).await;
+    let rows = async || text(&a, "SELECT a, b FROM t ORDER BY a").await.unwrap();
+    run(&a, "INSERT INTO t VALUES (1, 10), (2, 20)").await;
+
+    for (change, other, after) in [
+        (
+            "UPDATE t SET b = b + 1",
+            "UPDATE t SET b = 5 WHERE a = 2",
+            "1|10 2|5",
+        ),
+        (
+            "DELETE FROM t WHERE a = 1",
+            "UPDATE t SET b = 5 WHERE a = 1",
+            "1|5 2|20",
+        ),
+        (
+            "UPDATE t SET a = 3 WHERE a = 2",
+            "DELETE FROM t WHERE a = 2",
+            "1|10",
+        ),
+        // The row that is there now isn't the one that it has read.
+        (
+            "UPDATE t SET b = 0 WHERE a = 2",
+            "DELETE FROM t WHERE a = 2; INSERT INTO t VALUES (2, 20)",
+            "1|10 2|20",
+        ),
+    ] {
+        run(&a, "BEGIN").await;
+        run(&a, change).await;
+        run(&b, other).await;
+        let (code, message) = failure(&a, "COMMIT").await;
+        assert_eq!(code, "40001", "{change}: {message}");
+        assert!(message.contains("\"t\" (a)=("), "{message}");
+        assert_eq!(rows().await, after, "{change}");
+        run(&a, "DELETE FROM t; INSERT INTO t VALUES (1, 10), (2, 20)").await;
+    }
+
+    // Changes of other rows are no problem, nor are those of rows that were only looked at.
+    run(&a, "BEGIN; UPDATE t SET b = b + 1 WHERE a = 1").await;
+    run(&b, "UPDATE t SET b = b + 1 WHERE a = 2").await;
+    run(&a, "COMMIT").await;
+    assert_eq!(rows().await, "1|11 2|21");
+
+    // A key that seemed to be free, for a row that is gone again.
+    run(
+        &a,
+        "BEGIN; INSERT INTO t VALUES (2, 0); DELETE FROM t WHERE a = 2",
+    )
+    .await;
+    let (code, message) = failure(&a, "COMMIT").await;
+    assert_eq!(code, "23505", "{message}");
+    run(
+        &a,
+        "BEGIN; INSERT INTO t VALUES (3, 0); DELETE FROM t WHERE a = 3",
+    )
+    .await;
+    run(&a, "COMMIT").await;
+    assert_eq!(rows().await, "1|11 2|21");
+
+    let sql = "UPDATE t SET b = 7; UPDATE t SET b = b + a; DELETE FROM t WHERE b = 8";
+    run(&a, sql).await;
+    assert_eq!(rows().await, "2|9");
+    let sql = "UPDATE t SET b = $1 WHERE a = $2 RETURNING b + $1";
+    let found = a.query(sql, &[&30i32, &2i32]).await.unwrap();
+    assert_eq!(found[0].get::<_, i32>(0), 60);
+    let sql = "UPDATE t SET b = b + $1";
+    assert_eq!(a.execute(sql, &[&1i32]).await.unwrap(), 1);
+    assert_eq!(rows().await, "2|31");
+}
+
+/// Clients move amounts between rows of an ordinary table, while others add all of them up.
+#[tokio::test]
+async fn readers_see_all_of_a_change_or_nothing() {
+    const ROWS: usize = 12;
+    let server = Server::start(4);
+    let client = server.connect().await;
+    let sql = "CREATE TABLE t (a int PRIMARY KEY, b int, moves int)";
+    client.batch_execute(sql).await.unwrap();
+    for a in 0..ROWS {
+        let sql = format!("INSERT INTO t VALUES ({a}, 100, 0)");
+        client.batch_execute(&sql).await.unwrap();
+    }
+    let writers = (0..6).map(async |n: usize| {
+        let client = server.connect().await;
+        let mut done = 0;
+        for round in 0..60 {
+            let from = (n + round) * 5 % ROWS;
+            let to = (n * 7 + round * round) % ROWS;
+            let list = format!("IN ({from}, {to})");
+            // By itself, a statement tries again until it works. A transaction doesn't.
+            let sql = match round % 3 {
+                _ if from == to => continue,
+                0 => format!(
+                    "UPDATE t SET moves = moves + 1, b = b + CASE a WHEN {to} THEN 1 ELSE -1 END \
+                     WHERE a {list}"
+                ),
+                // The two rows get each other's amounts, and new keys for a moment.
+                1 => {
+                    format!("UPDATE t SET a = {from} + {to} - a, moves = moves + 1 WHERE a {list}")
+                }
+                _ => format!(
+                    "BEGIN; UPDATE t SET b = b - 1, moves = moves + 1 WHERE a = {from}; \
+                     UPDATE t SET b = b + 1, moves = moves + 1 WHERE a = {to}; COMMIT"
+                ),
+            };
+            match client.batch_execute(&sql).await {
+                Ok(()) => done += 2,
+                Err(e) => {
+                    assert_eq!(e.code().unwrap().code(), "40001", "{sql}: {e}");
+                    assert!(sql.starts_with("BEGIN"), "{sql}");
+                    let _ = client.batch_execute("ROLLBACK").await;
+                }
+            }
+        }
+        done
+    });
+    let is_over = std::cell::Cell::new(false);
+    let reader = async {
+        let client = server.connect().await;
+        let mut count = 0;
+        while !is_over.get() {
+            let sql = "SELECT count(*), sum(b) FROM t";
+            assert_eq!(text(&client, sql).await.unwrap(), "12|1200");
+            let sql = "SELECT count(*), sum(y.b) FROM t x JOIN t y ON x.a = y.a AND x.b = y.b";
+            assert_eq!(text(&client, sql).await.unwrap(), "12|1200");
+            count += 1;
+        }
+        count
+    };
+    let writers = async {
+        let done: i32 = futures::future::join_all(writers).await.iter().sum();
+        is_over.set(true);
+        done
+    };
+    let (done, reads) = tokio::join!(writers, reader);
+    assert!(reads > 10 && done > 100, "{reads} reads, {done} changes");
+    let sql = "SELECT sum(moves) FROM t";
+    assert_eq!(text(&client, sql).await.unwrap(), done.to_string());
+}
+
+/// A server that collected all the rows first could run out of memory.
+#[tokio::test]
+async fn a_change_of_too_many_rows_stops_at_once() {
+    let server = Server::start(3);
+    let client = server.connect().await;
+    let sql = "CREATE TABLE t (a int PRIMARY KEY, b int)";
+    client.batch_execute(sql).await.unwrap();
+    for part in 0..6 {
+        let rows: Vec<_> = (0..10_000)
+            .map(|n| format!("({}, 1)", part * 10_000 + n))
+            .collect();
+        let sql = format!("INSERT INTO t VALUES {}", rows.join(", "));
+        client.batch_execute(&sql).await.unwrap();
+    }
+    for sql in ["UPDATE t SET b = 2", "DELETE FROM t"] {
+        assert_eq!(failure(&client, sql).await.0, "54000");
+        // Not only at the COMMIT.
+        client.batch_execute("BEGIN").await.unwrap();
+        assert_eq!(failure(&client, sql).await.0, "54000");
+        client.batch_execute("ROLLBACK").await.unwrap();
+    }
+    let sql = "UPDATE t SET b = 2 WHERE a % 10 = 0";
+    assert_eq!(client.execute(sql, &[]).await.unwrap(), 6_000);
+    let sql = "SELECT count(*), sum(b) FROM t";
+    assert_eq!(text(&client, sql).await.unwrap(), "60000|66000");
 }

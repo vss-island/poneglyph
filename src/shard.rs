@@ -45,7 +45,9 @@
 //! - A participant that already holds its part votes yes again.
 //! - A `Prepare` that arrives after its attempt has ended makes a new hold only if the attempt was
 //!   aborted, because otherwise its writes are there already. The participant then asks about it
-//!   like about any other.
+//!   like about any other. A row that the attempt made can be gone again, though. So an attempt to
+//!   make a row must have started after the last deletion of a row with that key. If it hasn't, it
+//!   has to start again, which does nothing if it has ended.
 //! - Only the coordinator's log says what the outcome is, and it never changes.
 //!
 //! # Refusals
@@ -111,7 +113,7 @@ type Vote = Result<Checked, No>;
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub(crate) enum No {
     Rejected(usize, Reject),
-    /// A later attempt has the same id, so this one must start again.
+    /// Something later than this attempt is in its way, so it must start again.
     StartAgain,
 }
 
@@ -323,9 +325,11 @@ impl<T> Pending<T> {
             if let Some(earlier) = first.get(&write.key()) {
                 if transaction.must_be_new.contains(&index) {
                     refused = refused.or(Some(Reject::AlreadyExists(index)));
-                } else if transaction.writes[*earlier] == *write
-                    || matches!(write, Write::InsertRow { .. })
-                {
+                } else if match (&transaction.writes[*earlier], write) {
+                    (Write::ChangeRow { .. }, _) | (_, Write::ChangeRow { .. }) => false,
+                    (_, Write::InsertRow { .. }) => true,
+                    (earlier, write) => earlier == write,
+                } {
                     repeated.push((index, *earlier));
                 } else {
                     refused = refused.or(Some(match write {
@@ -722,6 +726,16 @@ impl<S: Storage, T> Shard<S, T> {
             })
         } else {
             match self.state.check(&prepared.part)? {
+                // The attempt may have been posted long ago, and its rows deleted since. The next
+                // one will be later than that.
+                Ok(checked)
+                    if checked.duplicates.is_empty()
+                        && self
+                            .state
+                            .may_be_deleted_since(&prepared.part, prepared.prepared_at) =>
+                {
+                    Err(No::StartAgain)
+                }
                 Ok(checked) => {
                     if checked.duplicates.is_empty() {
                         self.write(Record::Held {

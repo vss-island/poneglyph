@@ -86,6 +86,7 @@ the Unix epoch and strictly increase within a shard.
 | 2, transfer | transfer id (16), debit account (16), credit account (16), amount (16) |
 | 3, insert a row | table (4), place (2), key length (4), key, value length (4), value |
 | 4, create a table | name length (4), name, definition length (4), definition |
+| 5, change a row | table (4), place (2), key length (4), key, what is there before, what is there afterwards |
 
 - An id can be any 128-bit value, such as a UUIDv7. Its bytes are in the reverse of the usual UUID
   order, because all integers here are little-endian.
@@ -93,6 +94,9 @@ the Unix epoch and strictly increase within a shard.
 - A transfer is stored on the shards of its two accounts and of its own id.
 - Shard 0 stores all tables. They are numbered from 0, in the order of their records that take
   effect.
+- What is there before a change is 1 (1) and the posting time of that row (8), or only 0 (1) if there is
+  no row. What is there afterwards is 1 (1), length (4) and the row, or only 0 (1) if there is no row.
+  A log where the row before is another one is refused.
 - Keys, rows and definitions are lists of SQL values, described below.
 
 New kinds of record and write get new type numbers. A reader refuses a type it doesn't know.

@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::query::{Constants, Generator, random_table};
+use common::query::{Constants, Generator, random_table, random_transaction};
 use common::{Answer, OnPanic, Protocol, Rng, Server, ask, sorted, state};
 use poneglyph::{AccountId, ShardId, Uuid};
 use tokio_postgres::Client;
@@ -25,6 +25,44 @@ async fn load(client: &Client, statements: &[String]) {
     }
 }
 
+/// Runs the same transactions on both.
+async fn change(a: &Client, b: &Client, seed: u64) {
+    let table = format!("r{seed}");
+    let mut rng = Rng(seed);
+    for _ in 0..20 {
+        let statements = random_transaction(&mut rng, &table);
+        let is_alone = statements.len() == 1;
+        let _note = OnPanic(format!("seed {seed}: {statements:#?}"));
+        let both = async |sql: &str| {
+            let a = ask(a, sql, Protocol::Simple).await;
+            (a, ask(b, sql, Protocol::Simple).await)
+        };
+        if !is_alone {
+            both("BEGIN").await.0.unwrap();
+        }
+        let mut end = "COMMIT";
+        for query in &statements {
+            let (x, y) = both(&query.sql).await;
+            if x.is_ok() != y.is_ok() {
+                // Only a query can leave out rows that it doesn't need.
+                assert!(query.can_fail && query.sql.starts_with("SELECT"));
+                end = "ROLLBACK";
+                break;
+            }
+            if x.is_ok() {
+                assert_eq!(x.map(sorted), y.map(sorted));
+            }
+        }
+        if !is_alone {
+            let (x, y) = both(end).await;
+            assert_eq!(x, y);
+        }
+        let sql = format!("SELECT * FROM {table} ORDER BY k");
+        let (x, y) = both(&sql).await;
+        assert_eq!(x, y);
+    }
+}
+
 fn seeds() -> std::ops::Range<u64> {
     let first = common::first_seed();
     first..first + TABLES * common::scale()
@@ -38,6 +76,7 @@ async fn setups_do_not_change_answers() {
         let statements = random_table(&mut Rng(seed), &format!("r{seed}"));
         load(&one, &statements).await;
         load(&on_five, &statements).await;
+        change(&one, &on_five, seed).await;
     }
     let restarted = five.restarted(); // Has the files, so it must outlive the connection.
     let restarted_client = restarted.connect().await;

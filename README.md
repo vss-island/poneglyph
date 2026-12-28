@@ -83,7 +83,9 @@ after another, and start the new one with `--create`. It has no shards until you
   itself when both machines are back.
 - **There are no copies yet.** While a node is away, its shards are too. Transactions and queries on
   other shards carry on, but a query over all shards fails. A transaction that was running may be
-  reported with an unknown outcome (`08007`). Send it again with the same ids.
+  reported with an unknown outcome (`08007`). Send it again with the same ids. If it had an `UPDATE` or
+  `DELETE`, look first whether it was made, because those would do their work a second time. A transfer
+  or a row with an id of its own in the same transaction tells you.
 - **The clocks of the machines** must not differ by more than ten seconds, or the nodes won't talk to
   each other. Use NTP.
 - **The list of tables** is on shard 0, so a node waits for the node with that shard when it starts.
@@ -115,7 +117,7 @@ With a single client Postgres is faster. [docs/benchmarks.md](docs/benchmarks.md
 
 | | |
 | --- | --- |
-| Statements | `CREATE TABLE`, `INSERT` with `RETURNING` and `ON CONFLICT DO NOTHING`, `SELECT` with `JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY` and `LIMIT`, `BEGIN`, `COMMIT`, `ROLLBACK` |
+| Statements | `CREATE TABLE`, `INSERT` with `RETURNING` and `ON CONFLICT DO NOTHING`, `UPDATE` and `DELETE` with `WHERE` and `RETURNING`, `SELECT` with `JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY` and `LIMIT`, `BEGIN`, `COMMIT`, `ROLLBACK` |
 | Types | `boolean`, `smallint`, `integer`, `bigint`, `numeric`, `text`, `varchar`, `uuid`, `timestamptz` |
 | Functions | `count`, `sum`, `avg`, `min`, `max`, `uuidv7`, `uuidv7_beside`, `gen_random_uuid`, `now`, `coalesce`, `abs`, `lower`, `upper`, `length` |
 
@@ -149,9 +151,16 @@ SELECT id, balance FROM accounts_at('2026-11-30 23:59:59.999999+00') ORDER BY ba
   read as of the same instant. If a join asks for a primary key or for `debit_account` or
   `credit_account`, only the rows with those values are read. So follow ids where you can:
   `orders JOIN transfers ON transfers.id = orders.transfer WHERE orders.id = 7` reads two rows.
-- **A transaction can't read a table that it has written to**, and can't use a table that it has
-  created. Both are errors.
-- `UPDATE`, `DELETE` and `TRUNCATE` are refused. For accounts and transfers that is for good.
+- **`UPDATE` and `DELETE` work on your own tables**, and never on `accounts` and `transfers`. Correct a
+  mistake there with a transfer in the other direction. `UPDATE … FROM` and `DELETE … USING` don't exist
+  yet.
+- **A changed row can make `COMMIT` fail.** If somebody else changes a row after your transaction has
+  updated or deleted it and before its `COMMIT`, then `COMMIT` fails with the error 40001 and writes
+  nothing. Run the whole transaction again. In Postgres the second transaction would have waited
+  instead. An `UPDATE` or `DELETE` without `BEGIN` tries again by itself, for up to 10 seconds.
+- **A transaction sees its own changes** in ordinary tables, but not in `accounts` and `transfers`.
+  Reading those after writing to them is an error. So is reading a table after `ON CONFLICT DO NOTHING`
+  in the same transaction, or using a table that the transaction has created.
 - Anything else that isn't supported is an error too, and never ignored.
 
 `uuidv7_beside(id)` makes an id on the same shard as another one. A row whose primary key is one
@@ -213,6 +222,10 @@ accounts of a ledger is always zero. It leaves out transfers that are posted whi
 of the shards don't have to agree for that, and `src/shard.rs` describes how it works. Only the pending
 amounts are those of the moment at which each shard answers.
 
+An `UPDATE` or `DELETE` first reads its rows, with the time at which each was written. The shards check
+at the commit that these are still the rows that are there. For a `SELECT` that has just begun, a shard
+keeps the rows that were replaced last in memory (`src/old_rows.rs`).
+
 The log is the truth, and each shard also has a store, which is a small log-structured merge tree.
 New transfers, rows and account history collect in memory, go to disk as sorted files when there are
 enough, and are merged into bigger files bit by bit. Opening a database loads the accounts from the
@@ -243,8 +256,8 @@ the shard that has the answer. The transfers of one account come from its histor
 
 - All accounts are kept in memory, at roughly 200 bytes each. So is an index of the stores, which
   grows by a few bytes for every transfer.
-- The logs are never shortened. Together with the stores, a database takes up almost three times the
-  size of its logs.
+- The logs are never shortened, so what was deleted from a table is still in them. Together with the
+  stores, a database takes up almost three times the size of its logs.
 - Opening a database checks only the part of the log that isn't in the store yet. To check all of it,
   move the `shard-…` directories away while the database is stopped, and open it again.
 - Each shard needs up to about 20 open files. With very many shards, raise the limit of the process.
@@ -274,7 +287,9 @@ the shard that has the answer. The transfers of one account come from its histor
 - The number of shards is fixed when a ledger is created.
 - A transaction across shards needs two disk syncs, one after another, before the caller gets its
   answer. Within a shard it needs one.
-- A transaction can write 768 KiB, which is about 12,000 transfers.
+- A transaction can write 768 KiB, which is about 12,000 transfers. That goes for `UPDATE` and `DELETE`
+  too, which count the whole new row or the key. So change a big table in parts, such as
+  `WHERE id BETWEEN 1 AND 10000`.
 - If a shard's disk fails, that shard stops until its node is restarted. The others carry on. If only
   a query can't read something, that query gets an error and the shard carries on.
 - If the last frame of a log is damaged, it looks the same as a write that a crash cut short, so it
@@ -289,6 +304,7 @@ things going wrong. The tests here copy that:
 | --- | --- |
 | `src/sim.rs` | Stops the shards inside random disk operations, then loses or damages whatever was not synced. Compares balances, histories and stores with the transfers that were sent |
 | `src/sim/network.rs` | Also loses, repeats and reorders the messages between shards, and restarts single shards while the others carry on |
+| `src/sim/rows.rs` | Moves amounts between rows on such a network, which must keep their sum, also for those who read in the meantime |
 | `src/sim/faults.rs` | Makes reads, writes and syncs fail, and fills up the disk, before it cuts the power |
 | `tests/kill.rs` | Kills a real process with `SIGKILL`, over and over |
 | `tests/cluster.rs` | Runs three servers as one database, kills them, and cuts or stalls the connections between them while clients make payments and shards move |
