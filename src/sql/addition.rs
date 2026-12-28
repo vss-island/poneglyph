@@ -9,7 +9,6 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive, Zero};
-use serde::{Deserialize, Serialize};
 
 use super::catalog::{Limit, Table, encode_row};
 use super::change::{MAX_WORK, Step};
@@ -19,7 +18,7 @@ use super::value::{Type, Value};
 /// What a transaction adds to one column of a row. The limits are about the value before that.
 ///
 /// If the amount is 0, the transaction only depends on the column.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Addition {
     pub column: u16,
     pub amount: Value,

@@ -74,10 +74,10 @@
 //!
 //! Updates that only add to numbers don't even take turns. The hold and the log have the amounts, as a
 //! [`LoggedWrite::Add`], and the shard makes them to whatever is there when it hears that they are
-//! posted. So many undecided transactions can hold the same row for that. Each also has limits, such as a balance
-//! that must be enough, and `src/adders.rs` makes sure that all of them hold whatever becomes of the
-//! others. Everything else that wants the row waits until all of these have ended. If something does
-//! wait, no others may join, or it could wait forever.
+//! posted. So many undecided transactions can hold the same row for that. Each also has limits, such as
+//! a balance that must be enough, and `src/adders.rs` makes sure that all of them hold whatever becomes
+//! of the others. Everything else that wants the row waits until all of these have ended. If something
+//! does wait, no others may join, or it could wait forever.
 //!
 //! These can be posted in another order than that of their posting times. If one comes that is earlier
 //! than what the row has already, the state also changes what the row was in between. No read has seen
