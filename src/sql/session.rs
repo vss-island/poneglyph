@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::task::block_in_place;
 
 use super::catalog::{Table, TableId, encode_row};
-use super::change::{self, Found, OwnRow, OwnRows};
+use super::change::{self, Found, OwnRow, OwnRows, Step};
 use super::error::{SqlError, code};
 use super::insert::{self, NewRow};
 use super::plan::{self, Change, Insert, OutputColumn, Plan, Returning, plan};
@@ -368,6 +368,10 @@ impl Session {
                 let now = self.now();
                 // This waits for the shards, and may have many rows to sort.
                 let rows = block_in_place(|| select::run(&self.db, select, params, &now, own))?;
+                if let Some(open) = &mut self.transaction {
+                    let looked_at = open.own.take_looked_at();
+                    open.pin(looked_at);
+                }
                 Ok(Outcome::Rows {
                     tag: "SELECT",
                     columns: select.columns.clone(),
@@ -542,7 +546,12 @@ impl Session {
                 returned(returning, rows, params, now)
             });
             let output = output.transpose()?;
-            open.change_rows(&change.table, found)?;
+            // If the client sees the new rows, they have to be exactly these.
+            let step = match returning {
+                Some(_) => None,
+                None => Step::new(change, params, now),
+            };
+            open.change_rows(&change.table, found, step)?;
             Ok::<_, SqlError>((count, output))
         })?;
         if alone {
@@ -576,7 +585,8 @@ impl Session {
         let Open {
             writes, sources, ..
         } = open;
-        let is_change = |write: &Write| matches!(write, Write::ChangeRow { .. });
+        let is_change =
+            |write: &Write| matches!(write, Write::ChangeRow { .. } | Write::Update { .. });
         let has_changes = writes.writes.iter().any(is_change);
         let result = self.db.ledger.commit(writes).await;
         let result = result.map_err(|e| match &e {
@@ -625,11 +635,21 @@ fn returned<'a>(
 }
 
 impl Open {
-    /// Notes what an UPDATE or DELETE does to the rows that it has found.
-    fn change_rows(&mut self, table: &Arc<Table>, found: Vec<Found>) -> Result<(), SqlError> {
+    /// Notes what an UPDATE or DELETE does to the rows that it has found. With a `step`, the shards can
+    /// do it again at the commit.
+    fn change_rows(
+        &mut self,
+        table: &Arc<Table>,
+        found: Vec<Found>,
+        step: Option<Step>,
+    ) -> Result<(), SqlError> {
         let TableId::User(number) = table.id else {
             unreachable!("only ordinary tables can be changed");
         };
+        // A row that it has left alone could need the change by the time of the commit.
+        let mut looked_at = self.own.take_looked_at();
+        let step = step.and_then(|step| Some((step.len()?, Arc::new(step))));
+        let number_of_step = self.writes.steps.len() as u32;
         let mut moved = Vec::new();
         for Found {
             old,
@@ -638,6 +658,9 @@ impl Open {
         } in found
         {
             let key = table.row_key(number, &old);
+            let work = step
+                .as_ref()
+                .map(|(len, step)| len + step.work(&old, new.as_deref()));
             let stays = new
                 .as_ref()
                 .is_some_and(|new| table.row_key(number, new) == key);
@@ -645,10 +668,21 @@ impl Open {
                 Some(new) if stays => (Some(encode_row(&new)), None),
                 new => (None, new),
             };
-            let source = Source::Row(table.clone(), old);
+            let mut source = Source::Row(table.clone(), old);
+            if let (Some((_, step)), Some(work)) = (&step, work) {
+                match self.update_row(&key, posted_at, &value, (number_of_step, work), source) {
+                    Ok(()) => {
+                        looked_at.remove(&key);
+                        self.writes.steps.insert(number_of_step, step.clone());
+                        continue;
+                    }
+                    Err(unused) => source = unused,
+                }
+            }
             self.write_row(key, posted_at, value, source);
             moved.extend(new);
         }
+        self.pin(looked_at);
         // Only now are all keys free that this statement gives up.
         for new in moved {
             let (key, value) = (table.row_key(number, &new), encode_row(&new));
@@ -674,6 +708,7 @@ impl Open {
                 let own = OwnRow {
                     write,
                     value: Some(value.clone()),
+                    open: None,
                 };
                 self.own.put(key.clone(), own);
                 self.writes.must_be_new.insert(write);
@@ -682,6 +717,66 @@ impl Open {
             }
         }
         Ok(())
+    }
+
+    /// Lets the shard change a row at the commit. `value` is what comes out as far as is known now, and the
+    /// step comes with the work that it is for the shard. Gives back `source` if this row has to be written with
+    /// [`Self::write_row`] instead.
+    fn update_row(
+        &mut self,
+        key: &RowKey,
+        posted_at: Option<u64>,
+        value: &Option<Arc<[u8]>>,
+        (step, work): (u32, usize),
+        source: Source,
+    ) -> Result<(), Source> {
+        let (write, open) = match self.own.get(key) {
+            None => (self.writes.len(), posted_at),
+            Some(own) => (own.write, own.open),
+        };
+        if open.is_none() || !self.own.leave_to_shard(work) {
+            return Err(source);
+        }
+        match self.writes.writes.get_mut(write) {
+            Some(Write::Update { steps, .. }) => steps.push(step),
+            Some(other) => unreachable!("{other:?} is not open"),
+            None => {
+                self.writes.writes.push(Write::Update {
+                    key: key.clone(),
+                    steps: vec![step],
+                });
+                self.sources.push(source);
+            }
+        }
+        let own = OwnRow {
+            write,
+            value: value.clone(),
+            open,
+        };
+        self.own.put(key.clone(), own);
+        Ok(())
+    }
+
+    /// Makes the transaction depend on the versions of these rows that it has read.
+    fn pin(&mut self, rows: HashSet<RowKey>) {
+        for key in rows {
+            let own = self.own.get(&key).expect("it was looked at");
+            // The same statement can have replaced it since.
+            if own.open.is_none() {
+                continue;
+            }
+            let row = OwnRow {
+                write: own.write,
+                value: own.value.clone(),
+                open: None,
+            };
+            self.writes.writes[row.write] = Write::ChangeRow {
+                key: key.clone(),
+                expected: own.open,
+                value: row.value.clone(),
+            };
+            self.own.put(key, row);
+        }
     }
 
     /// Replaces or deletes a row. Unless the transaction has written it already, `expected` is the
@@ -697,13 +792,14 @@ impl Open {
         let (write, expected) = match self.own.get(&key) {
             Some(own) => match &self.writes.writes[own.write] {
                 Write::ChangeRow { expected, .. } => (own.write, *expected),
-                _ => (own.write, None),
+                _ => (own.write, own.open),
             },
             None => (self.writes.len(), expected),
         };
         let own = OwnRow {
             write,
             value: value.clone(),
+            open: None,
         };
         self.own.put(key.clone(), own);
         let change = Write::ChangeRow {

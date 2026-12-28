@@ -447,12 +447,15 @@ async fn pay(servers: Arc<Servers>, accounts: Vec<Uuid>, seed: u64, end: Instant
         // Nobody knows whether this happened if it fails, but it must not happen in part.
         let (from, to) = (random.below(6), random.below(6));
         if let (Some(connection), true) = (&client, from != to) {
+            // The new row says whether the UPDATE was made, and it must not be made twice.
             let sql = format!(
-                "UPDATE purses SET n = n + CASE id WHEN {to} THEN 1 ELSE -1 END
-                 WHERE id IN ({from}, {to})"
+                "INSERT INTO passed VALUES ('{}', {from}, {to});
+                 UPDATE purses SET n = n + CASE id WHEN {to} THEN 1 ELSE -1 END
+                 WHERE id IN ({from}, {to})",
+                Uuid::now_v7()
             );
-            match connection.execute(&sql, &[]).await {
-                Ok(count) => assert_eq!(count, 2),
+            match connection.batch_execute(&sql).await {
+                Ok(()) => {}
                 Err(e) => {
                     assert!(is_outage(&e), "{e:?}");
                     client = None;
@@ -488,8 +491,8 @@ async fn connect_anywhere(servers: &Servers, random: &mut Random) -> Option<Clie
 
 /// Whatever happens, no query sees a payment that is only partly there. Returns how many got an
 /// answer.
-async fn audit(servers: Arc<Servers>, end: Instant) -> usize {
-    let mut random = Random(99);
+async fn audit(servers: Arc<Servers>, seed: u64, end: Instant) -> usize {
+    let mut random = Random(seed);
     let (mut answers, mut last) = (0, 0);
     while Instant::now() < end {
         let Some(client) = connect_anywhere(&servers, &mut random).await else {
@@ -624,7 +627,8 @@ async fn make_trouble(count: usize, copies: u16, with_moves: bool) {
     let servers = Arc::new(Servers::start_with_copies(count, copies).await);
     let accounts: Vec<_> = (0..6).map(|n| on_shard(n % SHARDS)).collect();
     let client = servers.connect(0).await;
-    let sql = "CREATE TABLE purses (id int PRIMARY KEY, n int);
+    let sql = "CREATE TABLE passed (id uuid PRIMARY KEY, giver int, taker int);
+               CREATE TABLE purses (id int PRIMARY KEY, n int);
                INSERT INTO purses VALUES (0, 100), (1, 100), (2, 100), (3, 100), (4, 100), (5, 100)";
     client.batch_execute(sql).await.unwrap();
 
@@ -633,7 +637,8 @@ async fn make_trouble(count: usize, copies: u16, with_moves: bool) {
     let workers: Vec<_> = (0..6)
         .map(|n| tokio::spawn(pay(servers.clone(), accounts.clone(), n, end)))
         .collect();
-    let auditor = tokio::spawn(audit(servers.clone(), end));
+    // An audit needs all shards, so one client alone sometimes gets only a few answers.
+    let auditors = [98, 99].map(|seed| tokio::spawn(audit(servers.clone(), seed, end)));
 
     let backups = tokio::spawn(back_up(servers.clone(), end));
 
@@ -702,7 +707,10 @@ async fn make_trouble(count: usize, copies: u16, with_moves: bool) {
     for worker in workers {
         payments.extend(worker.await.unwrap());
     }
-    let audits = auditor.await.unwrap();
+    let mut audits = 0;
+    for auditor in auditors {
+        audits += auditor.await.unwrap();
+    }
     let moved = mover.await.unwrap();
     let backups = backups.await.unwrap();
     assert!(!with_moves || moved > 10, "only {moved} moves worked");
@@ -750,6 +758,16 @@ async fn make_trouble(count: usize, copies: u16, with_moves: bool) {
         let mut rows: Vec<_> = rows.split(' ').collect();
         rows.sort();
         assert!(rows == transfers, "node {} has other transfers", node + 1);
+        let mut purses = [100; 6];
+        let passed = text(&client, "SELECT giver, taker FROM passed").await;
+        for row in passed.unwrap().split(' ') {
+            let (giver, taker) = row.split_once('|').unwrap();
+            purses[giver.parse::<usize>().unwrap()] -= 1;
+            purses[taker.parse::<usize>().unwrap()] += 1;
+        }
+        let sql = "SELECT n FROM purses ORDER BY id";
+        let expected = purses.map(|n| n.to_string()).join(" ");
+        assert_eq!(text(&client, sql).await.unwrap(), expected);
     }
 }
 

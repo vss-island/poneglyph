@@ -1317,38 +1317,118 @@ async fn messages_say_what_is_wrong() {
     assert_eq!(error.as_db_error().unwrap().hint(), None);
 }
 
-/// The rows are read by the UPDATE, and may be different by the time of the COMMIT.
+/// Changes a row in a transaction, while somebody else changes it before the COMMIT.
 #[tokio::test]
 async fn changes_of_the_same_row_do_not_get_lost() {
     let server = Server::start(3);
     let (a, b) = (server.connect().await, server.connect().await);
     let run = async |client: &Client, sql: &str| client.batch_execute(sql).await.expect(sql);
-    let sql = "CREATE TABLE t (a int PRIMARY KEY, b int)";
+    let sql = "CREATE TABLE t (a int PRIMARY KEY, b int NOT NULL, c varchar(3))";
     run(&a, sql).await;
     let rows = async || text(&a, "SELECT a, b FROM t ORDER BY a").await.unwrap();
-    run(&a, "INSERT INTO t VALUES (1, 10), (2, 20)").await;
+    let reset = "DELETE FROM t; INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'x')";
+    run(&a, reset).await;
 
+    // The transaction does the same as if it had started after the other one.
     for (change, other, after) in [
         (
             "UPDATE t SET b = b + 1",
             "UPDATE t SET b = 5 WHERE a = 2",
-            "1|10 2|5",
+            "1|11 2|6",
+        ),
+        (
+            "UPDATE t SET b = b * 2 WHERE a = 2 AND b >= 3; UPDATE t SET b = b + 1 WHERE a = 2",
+            "UPDATE t SET b = b - 15 WHERE a = 2",
+            "1|10 2|11",
         ),
         (
             "DELETE FROM t WHERE a = 1",
             "UPDATE t SET b = 5 WHERE a = 1",
+            "2|20",
+        ),
+        (
+            "UPDATE t SET b = b + 1 WHERE a = 1; DELETE FROM t WHERE b = 11",
+            "UPDATE t SET b = 10, c = 'y' WHERE a = 1",
+            "2|20",
+        ),
+        (
+            "UPDATE t SET b = b + 1 WHERE a = 2",
+            "DELETE FROM t WHERE a = 2; INSERT INTO t VALUES (2, 7)",
+            "1|10 2|8",
+        ),
+        // It has read other rows only.
+        (
+            "UPDATE t SET b = b + 1 WHERE a = 2; SELECT b FROM t WHERE a = 1",
+            "UPDATE t SET b = 0",
+            "1|0 2|1",
+        ),
+    ] {
+        run(&a, "BEGIN").await;
+        run(&a, change).await;
+        run(&b, other).await;
+        run(&a, "COMMIT").await;
+        assert_eq!(rows().await, after, "{change}");
+        run(&a, reset).await;
+    }
+
+    // Here the client has been told something that is wrong now, or the change isn't possible any more.
+    for (change, other, after) in [
+        (
+            "UPDATE t SET b = b - 15 WHERE a = 2 AND b >= 15",
+            "UPDATE t SET b = 14 WHERE a = 2",
+            "1|10 2|14",
+        ),
+        (
+            "DELETE FROM t WHERE b = 10",
+            "UPDATE t SET b = 11 WHERE a = 1",
+            "1|11 2|20",
+        ),
+        (
+            "UPDATE t SET b = 100 / (b - 5) WHERE a = 1",
+            "UPDATE t SET b = 5 WHERE a = 1",
             "1|5 2|20",
+        ),
+        (
+            "UPDATE t SET c = c || 'yz' WHERE a = 1",
+            "UPDATE t SET c = 'xx' WHERE a = 1",
+            "1|10 2|20",
         ),
         (
             "UPDATE t SET a = 3 WHERE a = 2",
             "DELETE FROM t WHERE a = 2",
             "1|10",
         ),
-        // The row that is there now isn't the one that it has read.
+        ("UPDATE t SET b = 0", "DELETE FROM t WHERE a = 2", "1|10"),
         (
-            "UPDATE t SET b = 0 WHERE a = 2",
-            "DELETE FROM t WHERE a = 2; INSERT INTO t VALUES (2, 20)",
-            "1|10 2|20",
+            "UPDATE t SET b = b + 1 WHERE a = 1 RETURNING b",
+            "UPDATE t SET b = 5 WHERE a = 1",
+            "1|5 2|20",
+        ),
+        (
+            "UPDATE t SET b = b + 1 WHERE a = 1; SELECT b FROM t WHERE a = 1",
+            "UPDATE t SET b = 5 WHERE a = 1",
+            "1|5 2|20",
+        ),
+        (
+            "UPDATE t SET b = b + 1 WHERE a = 1; SELECT count(*) FROM t WHERE b = 11",
+            "UPDATE t SET b = 5 WHERE a = 1",
+            "1|5 2|20",
+        ),
+        (
+            "UPDATE t SET b = b + 1; SELECT x.a FROM t x JOIN t y ON x.b = y.a",
+            "UPDATE t SET b = 1 WHERE a = 2",
+            "1|10 2|1",
+        ),
+        // The second one left this row alone, and wouldn't now.
+        (
+            "UPDATE t SET b = b + 1 WHERE a = 1; DELETE FROM t WHERE b = 6",
+            "UPDATE t SET b = 5 WHERE a = 1",
+            "1|5 2|20",
+        ),
+        (
+            "DELETE FROM t WHERE a = 1; INSERT INTO t VALUES (1, 0)",
+            "UPDATE t SET b = 5 WHERE a = 1",
+            "1|5 2|20",
         ),
     ] {
         run(&a, "BEGIN").await;
@@ -1358,10 +1438,10 @@ async fn changes_of_the_same_row_do_not_get_lost() {
         assert_eq!(code, "40001", "{change}: {message}");
         assert!(message.contains("\"t\" (a)=("), "{message}");
         assert_eq!(rows().await, after, "{change}");
-        run(&a, "DELETE FROM t; INSERT INTO t VALUES (1, 10), (2, 20)").await;
+        run(&a, reset).await;
     }
 
-    // Changes of other rows are no problem, nor are those of rows that were only looked at.
+    // Changes of other rows are no problem.
     run(&a, "BEGIN; UPDATE t SET b = b + 1 WHERE a = 1").await;
     run(&b, "UPDATE t SET b = b + 1 WHERE a = 2").await;
     run(&a, "COMMIT").await;
@@ -1392,6 +1472,151 @@ async fn changes_of_the_same_row_do_not_get_lost() {
     let sql = "UPDATE t SET b = b + $1";
     assert_eq!(a.execute(sql, &[&1i32]).await.unwrap(), 1);
     assert_eq!(rows().await, "2|31");
+}
+
+/// Every transaction changes the same row, and others on all shards. None of them has to be sent again.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_clients_can_change_one_row() {
+    const CLIENTS: usize = 8;
+    const ROUNDS: usize = 50;
+    let server = Server::start(4);
+    let client = server.connect().await;
+    let sql = "CREATE TABLE t (a int PRIMARY KEY, b numeric(9, 2), n int); \
+               CREATE TABLE entries (a int, client int, round int, PRIMARY KEY (a, client, round))";
+    client.batch_execute(sql).await.unwrap();
+    for a in 0..=CLIENTS {
+        let sql = format!("INSERT INTO t VALUES ({a}, 1000, 0)");
+        client.batch_execute(&sql).await.unwrap();
+    }
+    let work = (1..=CLIENTS).map(async |a| {
+        let client = server.connect().await;
+        for round in 0..ROUNDS {
+            let sql = format!(
+                "BEGIN; INSERT INTO entries VALUES (0, {a}, {round}), ({a}, {a}, {round}); \
+                 UPDATE t SET b = b - 0.25, n = n + 1 WHERE a = {a} AND b >= 0.25; \
+                 UPDATE t SET b = b + 0.25, n = n + 1 WHERE a = 0; COMMIT"
+            );
+            client.batch_execute(&sql).await.unwrap();
+        }
+    });
+    futures::future::join_all(work).await;
+    let all = CLIENTS * ROUNDS;
+    let sql = "SELECT b, n FROM t WHERE a = 0";
+    let expected = format!("{}.00|{all}", 1000 + all / 4);
+    assert_eq!(text(&client, sql).await.unwrap(), expected);
+    let sql = "SELECT sum(b), sum(n) FROM t";
+    let expected = format!("{}.00|{}", 1000 * (CLIENTS + 1), 2 * all);
+    assert_eq!(text(&client, sql).await.unwrap(), expected);
+    let sql = "SELECT count(*) FROM entries";
+    assert_eq!(text(&client, sql).await.unwrap(), (2 * all).to_string());
+}
+
+/// An amount that is spent by many at once is spent only as often as it is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_condition_of_an_update_holds_at_the_commit() {
+    let server = Server::start(2);
+    let client = server.connect().await;
+    let sql = "CREATE TABLE t (a int PRIMARY KEY, b int); INSERT INTO t VALUES (1, 100), (2, 0)";
+    client.batch_execute(sql).await.unwrap();
+    let work = (0..8).map(async |_| {
+        let client = server.connect().await;
+        let mut spent = 0;
+        loop {
+            client.batch_execute("BEGIN").await.unwrap();
+            let sql = "UPDATE t SET b = b - 3 WHERE a = 1 AND b >= 3";
+            if client.execute(sql, &[]).await.unwrap() == 0 {
+                client.batch_execute("ROLLBACK").await.unwrap();
+                return spent;
+            }
+            let sql = "UPDATE t SET b = b + 3 WHERE a = 2; COMMIT";
+            match client.batch_execute(sql).await {
+                Ok(()) => spent += 3,
+                Err(e) => assert_eq!(e.code().unwrap().code(), "40001", "{e}"),
+            }
+        }
+    });
+    let spent: i32 = futures::future::join_all(work).await.iter().sum();
+    assert_eq!(spent, 99);
+    let sql = "SELECT a, b FROM t ORDER BY a";
+    assert_eq!(text(&client, sql).await.unwrap(), "1|1 2|99");
+}
+
+/// A row that gets much larger before the COMMIT doesn't cost the server much.
+#[tokio::test]
+async fn an_update_of_a_row_that_has_grown_stays_cheap() {
+    let server = Server::start(1);
+    let (a, b) = (server.connect().await, server.connect().await);
+    let sql = "CREATE TABLE t (a int PRIMARY KEY, c text); INSERT INTO t VALUES (1, '')";
+    a.batch_execute(sql).await.unwrap();
+    let many = "UPDATE t SET c = c || c; ".repeat(200);
+    a.batch_execute(&format!("BEGIN; {many}")).await.unwrap();
+    b.batch_execute("UPDATE t SET c = 'x'").await.unwrap();
+    let (code, message) = failure(&a, "COMMIT").await;
+    assert_eq!(code, "40001", "{message}");
+    assert_eq!(text(&a, "SELECT c FROM t").await.unwrap(), "x");
+}
+
+/// The shards must not find a transaction too much work that the session has left to them. Otherwise it could
+/// never be committed.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_row_can_be_changed_thousands_of_times_in_a_transaction() {
+    let server = Server::start(1);
+    let client = server.connect().await;
+    let columns: Vec<_> = (0..40).map(|i| format!("c{i} int")).collect();
+    let sql = format!("CREATE TABLE t (a int PRIMARY KEY, {})", columns.join(", "));
+    client.batch_execute(&sql).await.unwrap();
+    let sql = "INSERT INTO t (a, c0) VALUES (1, 0)";
+    client.batch_execute(sql).await.unwrap();
+    let many = "UPDATE t SET c0 = c0 + 1; ".repeat(4_000);
+    let sql = format!("BEGIN; {many}COMMIT");
+    client.batch_execute(&sql).await.unwrap();
+    assert_eq!(text(&client, "SELECT c0 FROM t").await.unwrap(), "4000");
+}
+
+/// Each column that an expression names costs as much as its value is long, also if little comes out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_expression_about_a_row_that_has_grown_stays_cheap() {
+    let server = Server::start(1);
+    let (a, b) = (server.connect().await, server.connect().await);
+    let sql = "CREATE TABLE t (a int PRIMARY KEY, n int, c text); INSERT INTO t VALUES (1, 0, '')";
+    a.batch_execute(sql).await.unwrap();
+    let sum = vec!["c"; 900].join(" || ");
+    let sql = format!("BEGIN; UPDATE t SET n = length({sum})");
+    a.batch_execute(&sql).await.unwrap();
+    let long = "x".repeat(500_000);
+    let sql = format!("UPDATE t SET c = '{long}'");
+    b.batch_execute(&sql).await.unwrap();
+    let started = std::time::Instant::now();
+    let (code, message) = failure(&a, "COMMIT").await;
+    assert_eq!(code, "40001", "{message}");
+    // All of it would copy 200 GB.
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+/// More than the shards should do at the commit, so the rows go there as they were computed.
+#[tokio::test]
+async fn very_long_updates_work_too() {
+    let server = Server::start(1);
+    let client = server.connect().await;
+    let sql = "CREATE TABLE t (a int PRIMARY KEY, b int, c text)";
+    client.batch_execute(sql).await.unwrap();
+    let rows: Vec<_> = (0..1000).map(|a| format!("({a}, 0, '')")).collect();
+    let sql = format!("INSERT INTO t VALUES {}", rows.join(", "));
+    client.batch_execute(&sql).await.unwrap();
+    let list: Vec<_> = (0..4000).map(|a| a.to_string()).collect();
+    let sql = format!("UPDATE t SET b = b + 1 WHERE a IN ({})", list.join(", "));
+    client.batch_execute(&sql).await.unwrap();
+    let many = format!("BEGIN; {}COMMIT", "UPDATE t SET b = b + 1; ".repeat(100));
+    client.batch_execute(&many).await.unwrap();
+    let long = "x".repeat(50_000);
+    let sql = format!("UPDATE t SET c = c || '{long}', b = b + 1 WHERE a < 8");
+    client.batch_execute(&sql).await.unwrap();
+    // Too large only together with what is there.
+    let sql = format!("UPDATE t SET c = c || '{long}' WHERE a < 8");
+    let (code, _) = failure(&client, &sql).await;
+    assert_eq!(code, "54000");
+    let sql = "SELECT b, length(c), count(*) FROM t GROUP BY b, length(c) ORDER BY b";
+    assert_eq!(text(&client, sql).await.unwrap(), "101|0|992 102|50000|8");
 }
 
 /// Clients move amounts between rows of an ordinary table, while others add all of them up.
