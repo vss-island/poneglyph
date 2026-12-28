@@ -110,22 +110,11 @@ pub(crate) fn run(
                 Access::Everything => None,
             };
             let shards = shard.map_or(0..count, |s| s.0..s.0 + 1).map(ShardId);
-            let now = || db.ledger.snapshot(shards.clone()).map_err(read_error);
             let at = match past {
                 // One shard is at one time anyway.
                 None if shards.len() == 1 => u64::MAX,
-                None => now()?,
-                // After now, there is only what is there now. The rest of the current microsecond
-                // counts as the past, so that the answer for a time that was shown never changes.
-                Some(Value::Timestamptz(past)) => {
-                    let (now, past) =
-                        (now()?, first_nano(past.saturating_add(1)).saturating_sub(1));
-                    if past <= now.saturating_add(1_000) {
-                        past
-                    } else {
-                        now
-                    }
-                }
+                None => db.ledger.snapshot().map_err(read_error)?,
+                Some(Value::Timestamptz(past)) => past_or_now(db, past)?,
                 // Nothing was there at an unknown time.
                 Some(_) => 0,
             };
@@ -150,6 +139,21 @@ pub(crate) fn run(
         rows.truncate(limit);
     }
     Ok(rows)
+}
+
+/// The last nanosecond that counts for `accounts_at(past)`, or now if that is in the future.
+///
+/// The answer for a past time must never change, so it is read at exactly that time. The rest of its
+/// microsecond belongs to it, because times are shown without their last three digits.
+fn past_or_now(db: &Database, past: i64) -> Result<u64, SqlError> {
+    let past = first_nano(past.saturating_add(1)).saturating_sub(1);
+    let is_past = |now: u64| past <= now.saturating_add(1_000);
+    if is_past(crate::actor::now()) {
+        return Ok(past);
+    }
+    // The clock of any shard can be ahead of this machine's, and a client may have seen its times.
+    let now = db.ledger.snapshot().map_err(read_error)?;
+    Ok(if is_past(now) { past } else { now })
 }
 
 fn no_columns(_: usize) -> Value {
@@ -283,7 +287,7 @@ impl Scan {
     pub fn scope(&self) -> Scope {
         match &self.access {
             Access::Account(id) | Access::TransfersOf(id, ..) => Scope::Account(*id),
-            Access::AccountAt(id) => Scope::Past(*id, self.at),
+            Access::AccountAt(id) => Scope::AccountSnapshot(*id, self.at),
             Access::Transfer(id) => Scope::Transfer(*id),
             Access::Row(key) => Scope::Row(key.clone()),
             Access::Everything if self.at == u64::MAX => Scope::All,

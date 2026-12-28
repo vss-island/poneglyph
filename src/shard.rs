@@ -144,8 +144,11 @@ pub(crate) enum Scope {
     Row(RowKey),
     /// Everything on the shard.
     All,
-    /// Everything as it was at a time, which must come from [`Input::Clock`].
+    /// Everything as it was at a time. It must be one that a clock has reached: that of a shard, from
+    /// [`Input::Clock`], or that of a machine.
     Snapshot(u64),
+    /// An account as it was at such a time.
+    AccountSnapshot(AccountId, u64),
     /// The shard as it is right now, including unfinished holds. Waits for nothing.
     Unsettled,
 }
@@ -923,7 +926,7 @@ impl<S: Storage, T> Shard<S, T> {
             {
                 self.close(at)?;
             }
-            Scope::Snapshot(at) => self.close(at)?,
+            Scope::Snapshot(at) | Scope::AccountSnapshot(_, at) => self.close(at)?,
             _ => {}
         }
         let holds = self.unsettled(scope);
@@ -960,9 +963,9 @@ impl<S: Storage, T> Shard<S, T> {
 
     /// Holds whose outcome may already be known to a client, but not to this shard.
     fn unsettled(&self, scope: Scope) -> Vec<Attempt> {
-        if let Scope::Past(_, at) | Scope::Snapshot(at) = scope {
+        if let Scope::Past(_, at) | Scope::Snapshot(at) | Scope::AccountSnapshot(_, at) = scope {
             let mut holds = self.unsettled(match scope {
-                Scope::Past(id, _) => Scope::Account(id),
+                Scope::Past(id, _) | Scope::AccountSnapshot(id, _) => Scope::Account(id),
                 _ => Scope::All,
             });
             // The others can only be posted later than `at`.
@@ -971,7 +974,10 @@ impl<S: Storage, T> Shard<S, T> {
         }
         let of_key = |key| self.state.holder(&key).into_iter().collect();
         let holds: Vec<Attempt> = match scope {
-            Scope::Unsettled | Scope::Past(..) | Scope::Snapshot(_) => Vec::new(),
+            Scope::Unsettled
+            | Scope::Past(..)
+            | Scope::Snapshot(_)
+            | Scope::AccountSnapshot(..) => Vec::new(),
             Scope::All => self.state.holds().into_keys().collect(),
             Scope::Transfer(id) => of_key(Key::Transfer(id)),
             Scope::Row(key) => of_key(Key::Row(key)),

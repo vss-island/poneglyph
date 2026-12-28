@@ -128,7 +128,9 @@ SELECT id, balance FROM accounts_at('2026-11-30 23:59:59.999999+00') ORDER BY ba
   changes, and all balances of a ledger in it add up to zero.
 - With `WHERE id = …` it is one lookup, however long the account's history is.
 - Accounts that weren't open yet are missing, and so are the columns with pending amounts, because
-  those of the past aren't kept. A time in the future gives the balances of now.
+  those of the past aren't kept.
+- A time in the future gives the balances of now. That needs all shards even for one account, because
+  their clocks can differ a little.
 
 - **Make the id of a transfer in your application**, and use `ON CONFLICT DO NOTHING`. Then you can
   send it again after a lost connection and it posts once. If the id belongs to a different transfer,

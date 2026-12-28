@@ -398,11 +398,11 @@ impl Ledger {
         }
     }
 
-    /// The time of now for a snapshot of these shards. It is not before anything that was
-    /// confirmed on them until now.
-    pub(crate) fn snapshot(&self, shards: impl IntoIterator<Item = ShardId>) -> Result<u64, Error> {
+    /// The time of now for a snapshot of all shards. It is not before anything that was
+    /// confirmed until now.
+    pub(crate) fn snapshot(&self) -> Result<u64, Error> {
         let (channel, replies) = channel();
-        let mut waiting: BTreeSet<_> = shards.into_iter().collect();
+        let mut waiting: BTreeSet<_> = (0..self.shard_count()).map(ShardId).collect();
         for shard in &waiting {
             let (shard, channel) = (*shard, channel.clone());
             self.places().clock(shard, move |clock| {

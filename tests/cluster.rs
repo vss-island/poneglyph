@@ -862,15 +862,22 @@ async fn a_shard_moves_with_everything_that_it_has() {
         let note = format!("INSERT INTO notes VALUES ({n}, 'note {n}')");
         text(&client, &note).await.unwrap();
     }
+    // In the middle of the history.
+    let sql = "SELECT posted_at FROM transfers ORDER BY posted_at LIMIT 1 OFFSET 15000";
+    let time = text(&client, sql).await.unwrap();
+    let past = "SELECT id, balance, debits_posted FROM accounts_at";
+    let past = format!("{past}('{time}') ORDER BY id");
     let everything = [
         "SELECT id, balance, debits_posted FROM accounts ORDER BY id",
         "SELECT count(*), sum(amount), min(id), max(id), max(posted_at) FROM transfers",
         "SELECT count(*), min(note), max(id) FROM notes",
+        &past,
     ];
     let mut before = Vec::new();
     for sql in everything {
         before.push(text(&client, sql).await.unwrap());
     }
+    assert_ne!(before[3], before[0]);
 
     // Shard 0 has the list of tables. The last node gets everything, and the first two nothing.
     for shard in 0..SHARDS {

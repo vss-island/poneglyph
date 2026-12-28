@@ -980,6 +980,66 @@ async fn many_clients_at_once_keep_the_books_balanced() {
     assert_eq!(balance.debits_posted, 120);
 }
 
+/// The clocks of the shards differ, by seconds between machines. A time that one of them has already
+/// reached is the past on all of them.
+#[tokio::test]
+async fn a_time_that_any_shard_has_reached_is_the_past() {
+    let server = Server::start(3);
+    let client = server.connect().await;
+    let ids = [0, 0, 1, 1].map(|s| AccountId::now_v7().on_shard(poneglyph::ShardId(s)));
+    let [a, b, c, d] = ids.map(Uuid::from);
+    for id in [a, b, c, d] {
+        let sql = format!("INSERT INTO accounts (id, ledger) VALUES ('{id}', 1)");
+        text(&client, &sql).await.unwrap();
+    }
+    // This read sets the clock of the first shard ahead.
+    let ahead = SystemTime::now() + Duration::from_secs(30);
+    let ahead = ahead.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+    let ledger = server.database.ledger();
+    ledger
+        .totals_at(ids[0], ahead.as_nanos() as u64)
+        .unwrap()
+        .unwrap();
+    // On the shard of the accounts, so that the shards don't hear of each other's time.
+    let id = |shard| Uuid::from(AccountId::now_v7().on_shard(poneglyph::ShardId(shard)));
+    let first = id(0);
+    post(&client, [&first, &a, &b], 1).await.unwrap();
+    let sql = format!("SELECT posted_at FROM transfers WHERE id = '{first}'");
+    let time = text(&client, &sql).await.unwrap();
+
+    let sql = format!("SELECT balance FROM accounts_at('{time}') WHERE id = '{d}'");
+    let before = text(&client, &sql).await.unwrap();
+    assert_eq!(before, "0");
+    post(&client, [&id(1), &c, &d], 1).await.unwrap();
+    assert_eq!(text(&client, &sql).await.unwrap(), before);
+}
+
+#[tokio::test]
+async fn the_time_of_past_balances_can_be_a_parameter() {
+    let server = Server::start(3);
+    let client = server.connect().await;
+    let [a, b] = two_accounts(&client).await;
+    let id = Uuid::from(TransferId::now_v7());
+    post(&client, [&id, &b, &a], 5).await.unwrap();
+    let sql = "SELECT posted_at FROM transfers";
+    let posted: SystemTime = client.query_one(sql, &[]).await.unwrap().get(0);
+    let sql = "SELECT CAST(balance AS bigint) FROM accounts_at($2) WHERE id = $1";
+    let statement = client.prepare(sql).await.unwrap();
+    assert_eq!(statement.params(), [Type::UUID, Type::TIMESTAMPTZ]);
+    // The transfer counts from exactly the time that it shows.
+    let before = posted - Duration::from_micros(1);
+    for (time, balance) in [(before, 0), (posted, 5)] {
+        let row = client.query_one(&statement, &[&a, &time]).await.unwrap();
+        assert_eq!(row.get::<_, i64>(0), balance);
+    }
+    // Too many levels are refused, as anywhere else.
+    let sql = format!(
+        "SELECT * FROM accounts_at(now(){})",
+        "::timestamptz".repeat(5_000)
+    );
+    assert_eq!(failure(&client, &sql).await.0, "54001");
+}
+
 /// Speaks the protocol itself, to see what drivers hide.
 struct RawClient(TcpStream);
 
