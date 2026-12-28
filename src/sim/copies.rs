@@ -186,7 +186,7 @@ impl Machines {
                 0 => copy.messages[next].clone(),
                 _ => copy.messages.swap_remove(next),
             };
-            replica.receive(message);
+            replica.receive(message)?;
         }
         if replica.shard().is_some() {
             c.now = c.now + c.rng.below(50) - 10;
@@ -565,7 +565,7 @@ fn nobody_gets_a_second_vote_in_a_term() {
         };
         message.set_msg_type(MessageType::MsgRequestVote);
         let replica = m.groups[0].copies[0].replica.as_mut().unwrap();
-        replica.receive(message);
+        replica.receive(message).unwrap();
         let mut answers = Vec::new();
         replica.run(|answer| answers.push(answer)).unwrap();
         m.crash(0, 0);
@@ -577,4 +577,40 @@ fn nobody_gets_a_second_vote_in_a_term() {
     assert!(ask(2));
     assert!(!ask(3), "it forgot its vote");
     assert!(ask(2), "the first answer may have been lost");
+}
+
+/// Damage to the end of a log looks like a crash in the middle of a write, so the frame is dropped.
+#[test]
+fn a_copy_that_has_lost_a_confirmed_frame_stops() {
+    let mut m = Machines::new(3, 1, 1 << 20);
+    let leader = m.elect(0, &[0, 1, 2], None);
+    while !m.is_settled() {
+        m.elect(0, &[0, 1, 2], None);
+    }
+    let i = (leader + 1) % COPIES;
+    let copy = &mut m.groups[0].copies[i];
+    let replica = copy.replica.take().unwrap();
+    let count = replica.frame_count();
+    let last = replica.frame(count).len();
+    drop(replica);
+    copy.disk.cut(copy.disk.bytes().len() - last);
+    m.start(0, i);
+
+    let replica = m.groups[0].copies[i].replica.as_mut().unwrap();
+    assert_eq!(replica.frame_count(), count - 1);
+    let mut message = Message {
+        from: leader as u64 + 1,
+        to: i as u64 + 1,
+        term: replica.term_and_vote().0,
+        commit: count,
+        ..Message::default()
+    };
+    message.set_msg_type(MessageType::MsgHeartbeat);
+    let earlier = Message {
+        term: message.term - 1,
+        ..message.clone()
+    };
+    replica.receive(earlier).unwrap();
+    let result = replica.receive(message);
+    assert!(matches!(result, Err(StorageError::Corrupt(_))));
 }

@@ -58,6 +58,9 @@ impl VoteFile {
                 "is missing, so this copy may have forgotten its vote",
             ));
         }
+        // A killed process can leave a vote whose new name was never synced. Sync before relying on it,
+        // or a later power loss could bring the vote before it back.
+        directory.sync()?;
         let file = directory.open(&name)?;
         let mut bytes = vec![0; file.len()? as usize];
         file.read_exact_at(0, &mut bytes)?;
@@ -158,6 +161,18 @@ mod tests {
             if result.is_ok() {
                 assert_eq!(found, votes[1]);
                 break;
+            }
+            // If only the process was killed, the copy goes on with what it finds. A later power loss
+            // must not take that back.
+            for seed in 0..20 {
+                let directory = MemDirectory::with_contents(before.clone());
+                let mut file = VoteFile::open(Box::new(directory.clone()), ID).unwrap();
+                directory.fail_after(Some(operations));
+                assert!(file.set(votes[1]).is_err());
+                directory.fail_after(None);
+                let found = open(&directory, ID).unwrap();
+                directory.lose_power_with(seed);
+                assert_eq!(open(&directory, ID).unwrap(), found);
             }
         }
 

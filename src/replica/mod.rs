@@ -32,7 +32,7 @@ mod vote;
 use std::io;
 use std::mem;
 
-use raft::prelude::{Entry, Message};
+use raft::prelude::{Entry, Message, MessageType};
 use raft::{Config, RawNode, StateRole};
 
 use self::frames::Frames;
@@ -198,9 +198,24 @@ impl<S: Storage, T> Replica<S, T> {
     }
 
     /// Takes a message of another copy. They can get lost, arrive twice or overtake each other.
-    pub fn receive(&mut self, message: Message) {
+    ///
+    /// After an error the copy must be dropped.
+    pub fn receive(&mut self, message: Message) -> Result<(), StorageError> {
+        // A leader only calls frames confirmed that this copy has told it are on disk. If one is
+        // missing, the log was damaged since, and Raft would panic.
+        let last = self.raft.raft.raft_log.last_index();
+        if message.get_msg_type() == MessageType::MsgHeartbeat
+            && message.term >= self.raft.raft.term
+            && message.commit > last
+        {
+            return Err(StorageError::Corrupt(format!(
+                "the log ends with frame {last}, but this copy has confirmed frame {}",
+                message.commit
+            )));
+        }
         // It may be too old, or from somebody who isn't a copy. Then there is nothing to do.
         let _ = self.raft.step(message);
+        Ok(())
     }
 
     /// The shard, if this copy leads and nothing waits to be confirmed. It may only be used to read and
