@@ -124,9 +124,12 @@ pub(crate) struct HistoryEntry {
 }
 
 pub(crate) fn history_prefix(account: AccountId) -> Vec<u8> {
-    let prefix = key(HISTORY, account.0.to_be_bytes());
-    debug_assert_eq!(prefix.len(), HISTORY_PREFIX);
-    prefix
+    // With room for the rest of a history key.
+    let mut out = Vec::with_capacity(HISTORY_PREFIX + 12);
+    out.push(HISTORY);
+    out.extend(account.0.to_be_bytes());
+    debug_assert_eq!(out.len(), HISTORY_PREFIX);
+    out
 }
 
 pub(crate) fn history_key(account: AccountId, place: Place) -> Vec<u8> {

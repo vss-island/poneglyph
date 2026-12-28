@@ -323,8 +323,8 @@ impl Ledger {
 
 /// Checks every log in `dir` before a new ledger touches any of them.
 ///
-/// A store is only made once there is a manifest. Logs without records are left over from a crash during creation. Anything more is history whose
-/// manifest went missing.
+/// A store is only made once there is a manifest. Logs without records are left over from a crash
+/// during creation. Anything more is history whose manifest went missing.
 fn refuse_existing_history(dir: &Path) -> Result<(), Error> {
     for file in fs::read_dir(dir)? {
         let file = file?;

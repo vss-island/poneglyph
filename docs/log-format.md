@@ -128,7 +128,8 @@ columns in the primary key, and their positions from 0. A column is:
 
 ## Recovery
 
-Frames are checked in order, starting after the last one that is in the shard's store. If one is not intact, there are two cases:
+Frames are checked in order, starting after the last one that is in the shard's store. If one is not
+intact, there are two cases:
 
 - **Nothing intact follows it, and what is left is no longer than one frame.** It is the write that
   a crash interrupted. Nobody was told about its records, so it is cut off.

@@ -166,6 +166,8 @@ the shard that has the answer. The transfers of one account come from its histor
 - Opening a database checks only the part of the log that isn't in the store yet. To check all of it,
   move the `shard-…` directories away while the database is stopped, and open it again.
 - Each shard needs up to about 20 open files. With very many shards, raise the limit of the process.
+- If a shard stops in the middle of a transaction, the later history of the accounts in that
+  transaction stays in memory on the other shards until the database is opened again.
 - An account's past goes by posting time. There is no way yet to post a transfer with an earlier
   date and get balances by that date.
 - The server only listens on addresses of its own machine, because there are no passwords yet.

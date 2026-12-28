@@ -88,7 +88,7 @@ impl Memtable {
                 len: DELETED,
             },
             Some(value) => {
-                let start = self.arena.len() as u32;
+                let start = u32::try_from(self.arena.len()).expect("the table is too big");
                 self.arena.extend(value);
                 let len = value.len() as u32;
                 Slot { start, len }

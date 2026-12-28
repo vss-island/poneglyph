@@ -50,8 +50,8 @@ use crate::types::{
 /// record, next to a list of up to 65,534 participants.
 pub(crate) const MAX_TRANSACTION: usize = MAX_PAYLOAD / 4 * 3;
 
-/// How far ahead of this shard the time of a read of the past can be, in nanoseconds. Another shard
-/// may have posted something at that time. Anything later counts as the future.
+/// How far ahead of the wall clock the time of a read of the past can be, in nanoseconds. Another
+/// shard may have posted something at that time. Anything later counts as the future.
 const MAX_CLOCK_DIFFERENCE: u64 = 60 * 1_000_000_000;
 
 pub(crate) type CommitResult = Result<CommitReceipt, Reject>;
@@ -378,7 +378,7 @@ impl<S: Storage, T> Shard<S, T> {
                     Ok(pending) => self.start(pending)?,
                     Err((to, reject)) => self.reply(to, Err(reject)),
                 },
-                Input::Read { scope, run } => self.on_read(scope, run),
+                Input::Read { scope, run } => self.on_read(scope, run, now),
                 Input::Peer { from, at, message } => {
                     self.clock = self.clock.max(at);
                     self.on_message(from, message)?;
@@ -468,10 +468,8 @@ impl<S: Storage, T> Shard<S, T> {
                 Ok(checked) if checked.duplicates.is_empty() => break (own_part, parts, checked),
                 Ok(checked) => {
                     if let Err(reject) = pending.leave_out(checked.duplicates) {
-                        {
-                            self.finish(pending, Err(reject));
-                            return Ok(());
-                        }
+                        self.finish(pending, Err(reject));
+                        return Ok(());
                     }
                 }
                 Err(Problem::Rejected(_, reject)) => {
@@ -482,10 +480,8 @@ impl<S: Storage, T> Shard<S, T> {
                     let coordinator = other.coordinator;
                     if self.stopped_peers.contains(&coordinator) {
                         let reject = Reject::ShardUnavailable(coordinator);
-                        {
-                            self.finish(pending, Err(reject));
-                            return Ok(());
-                        }
+                        self.finish(pending, Err(reject));
+                        return Ok(());
                     }
                     let waiters = self.waiting.entry(other).or_default();
                     waiters.push(Waiter::Commit(Box::new(pending)));
@@ -494,10 +490,8 @@ impl<S: Storage, T> Shard<S, T> {
             }
         };
         if pending.writes.is_empty() {
-            {
-                self.finish(pending, Ok(None));
-                return Ok(());
-            }
+            self.finish(pending, Ok(None));
+            return Ok(());
         }
         let writes = own_part.into_iter().map(|(_, w)| w).collect();
         if others.is_empty() {
@@ -507,10 +501,8 @@ impl<S: Storage, T> Shard<S, T> {
         }
         if let Some(stopped) = others.keys().find(|s| self.stopped_peers.contains(s)) {
             let reject = Reject::ShardUnavailable(*stopped);
-            {
-                self.finish(pending, Err(reject));
-                return Ok(());
-            }
+            self.finish(pending, Err(reject));
+            return Ok(());
         }
         pending.votes = Votes {
             missing: others.keys().copied().collect(),
@@ -760,9 +752,10 @@ impl<S: Storage, T> Shard<S, T> {
         Ok(())
     }
 
-    fn on_read(&mut self, scope: Scope, run: ReadFn) {
+    fn on_read(&mut self, scope: Scope, run: ReadFn, now: u64) {
+        // Compared with the wall clock, so that many reads can't push this shard ahead step by step.
         if let Scope::Past(_, at) = scope
-            && at.saturating_sub(self.clock) <= MAX_CLOCK_DIFFERENCE
+            && at.saturating_sub(now) <= MAX_CLOCK_DIFFERENCE
         {
             // Nothing can be posted before `at` any more, except by the holds that are here now.
             self.clock = self.clock.max(at);
@@ -802,19 +795,7 @@ impl<S: Storage, T> Shard<S, T> {
             Scope::Row(key) => of_key(Key::Row(key)),
             Scope::Account(id) => match self.state.account(id) {
                 None => of_key(Key::Account(id)),
-                Some(a) if a.debits_pending == 0 && a.credits_pending == 0 => Vec::new(),
-                Some(_) => self
-                    .state
-                    .holds()
-                    .into_iter()
-                    .filter(|(_, hold)| {
-                        hold.writes.iter().any(|w| match w {
-                            Write::Transfer(t) => t.debit == id || t.credit == id,
-                            _ => false,
-                        })
-                    })
-                    .map(|(attempt, _)| attempt)
-                    .collect(),
+                Some(_) => self.state.holds_of(id).collect(),
             },
         };
         // This shard answers clients about its own decisions only after it has made them.
@@ -858,5 +839,33 @@ fn post_messages<T>(from: ShardId, outputs: Vec<Output<T>>, inboxes: &mut [Vec<I
         if let Output::Send { to, at, message } = output {
             inboxes[to.0 as usize].push(Input::Peer { from, at, message });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::{MemDirectory, MemDisk};
+
+    #[test]
+    fn reads_of_the_past_do_not_push_the_clock_ahead() {
+        let identity = LogIdentity {
+            database: 1,
+            shard: ShardId(0),
+            shard_count: 1,
+        };
+        let mut disk = MemDisk::default();
+        Log::create(&mut disk, &identity).unwrap();
+        let directory = Box::new(MemDirectory::default());
+        let mut shard = Shard::<_, ()>::open(disk, directory, &identity, 1 << 20).unwrap();
+        let now = 1_000 * MAX_CLOCK_DIFFERENCE;
+        for _ in 0..10 {
+            let read = Input::Read {
+                scope: Scope::Past(AccountId(1), shard.clock.max(now) + MAX_CLOCK_DIFFERENCE),
+                run: Box::new(|_| ()),
+            };
+            shard.step([read], now).unwrap();
+        }
+        assert!(shard.clock <= now + MAX_CLOCK_DIFFERENCE);
     }
 }

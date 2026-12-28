@@ -13,11 +13,12 @@
 //! account's totals after it. So a past balance is one lookup.
 //!
 //! The log is in another order, because a shard can hear late that a transaction was posted. Putting
-//! an entry in the middle would make all later totals wrong. So new entries first go to `recent`, and
-//! move to the store when nothing can come before them any more. A hold can only be posted later than
-//! the time it was made. So everything up to the oldest hold is settled.
+//! an entry in the middle would make all later totals wrong. So while an account has holds, its new
+//! entries wait in `unsettled`, and move to the store when nothing can come before them any more. A
+//! hold can only be posted later than the time it was made. So everything up to the account's oldest
+//! hold is settled. Without holds, that is everything.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map, hash_map};
 use std::sync::Arc;
 
 use crate::entry::{self, HistoryEntry, Place};
@@ -84,6 +85,16 @@ pub(crate) struct Table {
     pub posted_at: u64,
 }
 
+/// The end of one account's history, as long as something can still come before a part of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Unsettled {
+    /// The holds with transfers of the account, by the time they were made.
+    holds: BTreeSet<(u64, Attempt)>,
+    recent: BTreeMap<Place, PostedTransfer>,
+    /// The sum of the transfers in `recent`.
+    totals: Totals,
+}
+
 pub(crate) struct State {
     shard: ShardId,
     shard_count: u16,
@@ -96,12 +107,8 @@ pub(crate) struct State {
     holds: HashMap<Attempt, Hold>,
     /// The keys that the holds are about to write.
     held_keys: HashMap<Key, Attempt>,
-    /// The holds by the time they were made.
-    holds_by_time: BTreeSet<(u64, Attempt)>,
-    /// The end of each account's history, which is not settled yet.
-    recent: BTreeMap<(Place, AccountId), PostedTransfer>,
-    /// For each account in `recent`, the sum of its transfers there.
-    recent_totals: HashMap<AccountId, Totals>,
+    /// Only has accounts with a hold. Sorted, so that equal states are written in the same way.
+    unsettled: BTreeMap<AccountId, Unsettled>,
     /// Has the transfers, the settled history, the rows, and the posting time of every transaction
     /// that this shard coordinated, for shards that ask.
     store: Store,
@@ -131,9 +138,7 @@ impl State {
             tables: Vec::new(),
             holds: HashMap::new(),
             held_keys: HashMap::new(),
-            holds_by_time: BTreeSet::new(),
-            recent: BTreeMap::new(),
-            recent_totals: HashMap::new(),
+            unsettled: BTreeMap::new(),
             store,
             max_replay: 4 * memory as u64,
             saved: 0,
@@ -176,14 +181,17 @@ impl State {
             out.extend(hold.held_at.to_le_bytes());
             put_writes(&mut out, &hold.writes);
         }
-        out.extend((self.recent.len() as u32).to_le_bytes());
-        for ((place, account), transfer) in &self.recent {
-            put_bytes(&mut out, &entry::history_key(*account, *place));
-            let entry = HistoryEntry {
-                transfer: *transfer,
-                totals: Totals::default(),
-            };
-            put_bytes(&mut out, &entry::encode_history(*account, &entry));
+        let recent: usize = self.unsettled.values().map(|u| u.recent.len()).sum();
+        out.extend((recent as u32).to_le_bytes());
+        for (account, unsettled) in &self.unsettled {
+            for (place, transfer) in &unsettled.recent {
+                put_bytes(&mut out, &entry::history_key(*account, *place));
+                let entry = HistoryEntry {
+                    transfer: *transfer,
+                    totals: Totals::default(),
+                };
+                put_bytes(&mut out, &entry::encode_history(*account, &entry));
+            }
         }
         out
     }
@@ -213,14 +221,18 @@ impl State {
             for write in &hold.writes {
                 self.held_keys.insert(write.key(), attempt);
             }
-            self.holds_by_time.insert((hold.held_at, attempt));
+            for account in self.accounts_of(&hold.writes) {
+                let unsettled = self.unsettled.entry(account).or_default();
+                unsettled.holds.insert((hold.held_at, attempt));
+            }
             self.holds.insert(attempt, hold);
         }
         for _ in 0..u32::from_le_bytes(take(input)?) {
             let key = take_bytes(input)?;
             let transfer = entry::decode_history(key, take_bytes(input)?)?.transfer;
             let (place, account) = entry::decode_history_key(key)?;
-            self.add_recent(account, place, transfer);
+            // Only accounts with a hold have such entries.
+            add_recent(self.unsettled.get_mut(&account)?, account, place, transfer);
         }
         input.is_empty().then_some(())
     }
@@ -280,6 +292,12 @@ impl State {
         self.holds.iter().map(|(a, h)| (*a, h)).collect()
     }
 
+    /// Undecided transactions with transfers of this account, oldest first.
+    pub fn holds_of(&self, account: AccountId) -> impl Iterator<Item = Attempt> {
+        let unsettled = self.unsettled.get(&account).into_iter();
+        unsettled.flat_map(|u| u.holds.iter().map(|(_, attempt)| *attempt))
+    }
+
     /// The posting time of a transaction that this shard coordinated.
     pub fn committed(&self, hold: Lsn) -> Result<Option<u64>, StorageError> {
         let found = self.store.get(&entry::decision_key(hold))?.map(|value| {
@@ -331,41 +349,40 @@ impl State {
         last: u64,
         direction: Direction,
     ) -> impl Iterator<Item = Stored<HistoryEntry>> {
-        let mut recent = Vec::new();
-        if let (Some(sum), Some(a)) = (
-            self.recent_totals.get(&account),
-            self.accounts.get(&account),
-        ) {
-            let mut totals = Totals {
-                debits_posted: a.debits_posted - sum.debits_posted,
-                credits_posted: a.credits_posted - sum.credits_posted,
-            };
-            for ((_, id), transfer) in &self.recent {
-                if *id == account {
-                    *totals_of(&mut totals, account, transfer) += transfer.transfer.amount;
-                    if (first..=last).contains(&transfer.posted_at) {
-                        let transfer = *transfer;
-                        recent.push(Ok(HistoryEntry { transfer, totals }));
-                    }
-                }
-            }
-        }
-        let keys = entry::history_keys(account, first, last);
-        let prefix = entry::history_prefix(account);
+        // Recent entries are later than all settled ones. Going back, their totals are counted from
+        // the account's current ones, so that a read that needs only the last few stops early.
+        let unsettled = self
+            .unsettled
+            .get(&account)
+            .zip(self.accounts.get(&account));
+        let is_wanted = move |t: &PostedTransfer| (first..=last).contains(&t.posted_at);
+        let newest_first = (direction == Direction::Descending).then_some(unsettled);
+        let newest_first = newest_first.flatten().into_iter().flat_map(move |(u, a)| {
+            let mut after = posted(a);
+            u.recent.values().rev().filter_map(move |transfer| {
+                let totals = after;
+                *totals_of(&mut after, account, transfer) -= transfer.transfer.amount;
+                let transfer = *transfer;
+                is_wanted(&transfer).then_some(Ok(HistoryEntry { transfer, totals }))
+            })
+        });
+        let oldest_first = (direction == Direction::Ascending).then_some(unsettled);
+        let oldest_first = oldest_first.flatten().into_iter().flat_map(move |(u, a)| {
+            let mut totals = before(a, &u.totals);
+            u.recent.values().filter_map(move |transfer| {
+                *totals_of(&mut totals, account, transfer) += transfer.transfer.amount;
+                let transfer = *transfer;
+                is_wanted(&transfer).then_some(Ok(HistoryEntry { transfer, totals }))
+            })
+        });
         let settled = (first <= last).then(|| {
+            let keys = entry::history_keys(account, first, last);
+            let prefix = entry::history_prefix(account);
             let scan = self.store.scan_appended(keys, direction, &prefix);
             decoded(scan, entry::decode_history)
         });
         let settled = settled.into_iter().flatten();
-        // Recent entries are later than all settled ones.
-        let (before, after) = match direction {
-            Direction::Ascending => (Vec::new(), recent),
-            Direction::Descending => {
-                recent.reverse();
-                (recent, Vec::new())
-            }
-        };
-        before.into_iter().chain(settled).chain(after)
+        newest_first.chain(settled).chain(oldest_first)
     }
 
     /// An account's totals at a time in the past, or `None` if it wasn't open yet.
@@ -412,7 +429,7 @@ impl State {
         }
         let accounts: BTreeMap<_, _> = self.accounts.iter().map(|(id, a)| (*id, *a)).collect();
         let held_keys: BTreeMap<_, _> = self.held_keys.clone().into_iter().collect();
-        let held = (held_keys, self.holds_by_time.clone());
+        let held = (held_keys, self.unsettled.clone());
         (accounts, self.extra(), held, entries)
     }
 
@@ -488,9 +505,7 @@ impl State {
 
     /// Makes one logged change. An error means the log contradicts itself.
     pub fn apply(&mut self, lsn: Lsn, entry: &Entry) -> Result<(), StorageError> {
-        self.change(lsn, entry).map_err(StorageError::Corrupt)?;
-        self.settle();
-        Ok(())
+        self.change(lsn, entry).map_err(StorageError::Corrupt)
     }
 
     fn change(&mut self, lsn: Lsn, entry: &Entry) -> Result<(), String> {
@@ -532,14 +547,26 @@ impl State {
                 let ended = self.end_hold(own(*hold))?;
                 let key = entry::decision_key(*hold);
                 self.store.put(&key, &entry.at.to_le_bytes());
-                self.write_all(&ended.writes, entry.at, self.shard)
+                self.write_all(&ended.writes, entry.at, self.shard)?;
+                self.settle(&ended.writes);
+                Ok(())
             }
-            Record::Aborted { hold } => self.end_hold(own(*hold)).map(drop),
+            Record::Aborted { hold } => {
+                let ended = self.end_hold(own(*hold))?;
+                self.settle(&ended.writes);
+                Ok(())
+            }
             Record::Posted { attempt, posted_at } => {
                 let ended = self.end_hold(*attempt)?;
-                self.write_all(&ended.writes, *posted_at, attempt.coordinator)
+                self.write_all(&ended.writes, *posted_at, attempt.coordinator)?;
+                self.settle(&ended.writes);
+                Ok(())
             }
-            Record::Released { attempt } => self.end_hold(*attempt).map(drop),
+            Record::Released { attempt } => {
+                let ended = self.end_hold(*attempt)?;
+                self.settle(&ended.writes);
+                Ok(())
+            }
         }
     }
 
@@ -571,7 +598,7 @@ impl State {
                     };
                     for id in [transfer.debit, transfer.credit] {
                         if self.is_here(id) {
-                            self.add_recent(id, place, new);
+                            self.add_history(id, place, new);
                         }
                     }
                     self.transfer_count += 1;
@@ -599,37 +626,47 @@ impl State {
         Ok(())
     }
 
-    fn add_recent(&mut self, account: AccountId, place: Place, transfer: PostedTransfer) {
-        let totals = self.recent_totals.entry(account).or_default();
-        *totals_of(totals, account, &transfer) += transfer.transfer.amount;
-        self.recent.insert((place, account), transfer);
+    /// Adds a transfer that the account's totals already include.
+    fn add_history(&mut self, account: AccountId, place: Place, transfer: PostedTransfer) {
+        if let Some(unsettled) = self.unsettled.get_mut(&account) {
+            return add_recent(unsettled, account, place, transfer);
+        }
+        let totals = posted(&self.accounts[&account]);
+        let value = entry::encode_history(account, &HistoryEntry { transfer, totals });
+        self.store.put(&entry::history_key(account, place), &value);
     }
 
-    /// Moves history to the store that nothing can come before any more.
-    fn settle(&mut self) {
-        while let Some(first) = self.recent.first_entry() {
-            let (place, account) = *first.key();
-            if let Some((held_at, _)) = self.holds_by_time.first()
-                && place.posted_at > *held_at
+    /// Moves history to the store that nothing can come before any more, after a hold with these
+    /// writes has ended.
+    fn settle(&mut self, writes: &[Write]) {
+        for account in self.accounts_of(writes) {
+            let btree_map::Entry::Occupied(mut found) = self.unsettled.entry(account) else {
+                continue; // It is in several of the writes.
+            };
+            let unsettled = found.get_mut();
+            let oldest_hold = unsettled.holds.first().map_or(u64::MAX, |(at, _)| *at);
+            while let Some(first) = unsettled.recent.first_entry()
+                && first.key().posted_at <= oldest_hold
             {
-                return;
+                let (place, transfer) = first.remove_entry();
+                *totals_of(&mut unsettled.totals, account, &transfer) -= transfer.transfer.amount;
+                let totals = before(&self.accounts[&account], &unsettled.totals);
+                let value = entry::encode_history(account, &HistoryEntry { transfer, totals });
+                self.store.put(&entry::history_key(account, place), &value);
             }
-            let transfer = first.remove();
-            let a = &self.accounts[&account];
-            let hash_map::Entry::Occupied(mut later) = self.recent_totals.entry(account) else {
-                unreachable!("the account has recent history");
-            };
-            *totals_of(later.get_mut(), account, &transfer) -= transfer.transfer.amount;
-            let totals = Totals {
-                debits_posted: a.debits_posted - later.get().debits_posted,
-                credits_posted: a.credits_posted - later.get().credits_posted,
-            };
-            if *later.get() == Totals::default() {
-                later.remove();
+            if unsettled.holds.is_empty() {
+                found.remove();
             }
-            let value = entry::encode_history(account, &HistoryEntry { transfer, totals });
-            self.store.put(&entry::history_key(account, place), &value);
         }
+    }
+
+    /// The accounts on this shard that the transfers among these writes change. Can have repeats.
+    fn accounts_of(&self, writes: &[Write]) -> Vec<AccountId> {
+        let transfers = writes.iter().filter_map(|w| match w {
+            Write::Transfer(t) => Some([t.debit, t.credit]),
+            _ => None,
+        });
+        transfers.flatten().filter(|id| self.is_here(*id)).collect()
     }
 
     fn add_hold(&mut self, attempt: Attempt, hold: Hold) -> Result<(), String> {
@@ -640,19 +677,27 @@ impl State {
             }
         }
         self.change_held(writes, |pending, amount| pending.checked_add(amount))?;
-        self.holds_by_time.insert((hold.held_at, attempt));
+        for account in self.accounts_of(writes) {
+            let unsettled = self.unsettled.entry(account).or_default();
+            unsettled.holds.insert((hold.held_at, attempt));
+        }
         match self.holds.insert(attempt, hold) {
             None => Ok(()),
             Some(_) => Err(format!("{attempt:?} was held twice")),
         }
     }
 
+    /// The caller must [settle](Self::settle) its accounts, once its transfers are in their history.
     fn end_hold(&mut self, attempt: Attempt) -> Result<Hold, String> {
         let hold = self
             .holds
             .remove(&attempt)
             .ok_or_else(|| format!("there is no open hold for {attempt:?}"))?;
-        self.holds_by_time.remove(&(hold.held_at, attempt));
+        for account in self.accounts_of(&hold.writes) {
+            if let Some(unsettled) = self.unsettled.get_mut(&account) {
+                unsettled.holds.remove(&(hold.held_at, attempt));
+            }
+        }
         for write in &hold.writes {
             self.held_keys.remove(&write.key());
         }
@@ -808,6 +853,31 @@ fn totals_of<'a>(
         &mut totals.debits_posted
     } else {
         &mut totals.credits_posted
+    }
+}
+
+fn add_recent(
+    unsettled: &mut Unsettled,
+    account: AccountId,
+    place: Place,
+    transfer: PostedTransfer,
+) {
+    *totals_of(&mut unsettled.totals, account, &transfer) += transfer.transfer.amount;
+    unsettled.recent.insert(place, transfer);
+}
+
+fn posted(a: &AccountBalance) -> Totals {
+    Totals {
+        debits_posted: a.debits_posted,
+        credits_posted: a.credits_posted,
+    }
+}
+
+/// What an account had before its last transfers, which add up to `last`.
+fn before(a: &AccountBalance, last: &Totals) -> Totals {
+    Totals {
+        debits_posted: a.debits_posted - last.debits_posted,
+        credits_posted: a.credits_posted - last.credits_posted,
     }
 }
 
@@ -1002,5 +1072,72 @@ mod tests {
             let error = apply(last).unwrap_err().to_string();
             assert!(error.contains(reason), "{error}");
         }
+    }
+
+    /// A shard that has stopped can leave a hold open for a long time.
+    #[test]
+    fn a_hold_delays_the_history_of_its_own_accounts_only() {
+        let identity = LogIdentity {
+            database: 1,
+            shard: ShardId(0),
+            shard_count: 1,
+        };
+        let directory = Box::new(MemDirectory::default());
+        let (mut state, _) = State::open(directory, &identity, 1 << 20).unwrap();
+        let accounts = (0..4).map(|id| {
+            Write::OpenAccount(Account {
+                id: AccountId(id),
+                ledger: LedgerCode(1),
+                limit: BalanceLimit::None,
+            })
+        });
+        let transfer = |id, debit, credit| {
+            Write::Transfer(Transfer {
+                id: TransferId(id),
+                debit: AccountId(debit),
+                credit: AccountId(credit),
+                amount: id,
+            })
+        };
+        let applied = |writes| Record::Applied { writes };
+        let records = [
+            applied(accounts.collect()),
+            applied(vec![transfer(10, 1, 2)]),
+            Record::Prepared {
+                participants: Vec::new(),
+                writes: vec![transfer(100, 0, 1)],
+            },
+            applied(vec![transfer(1_000, 1, 2)]),
+            applied(vec![transfer(10_000, 2, 1)]),
+            Record::Committed { hold: 3 },
+        ];
+        for (record, lsn) in records.into_iter().zip(1..) {
+            if lsn == 6 {
+                let waiting = state.unsettled.iter().map(|(id, u)| (id.0, u.recent.len()));
+                assert_eq!(waiting.collect::<Vec<_>>(), [(0, 0), (1, 2)]);
+            }
+            state.apply(lsn, &Entry { at: lsn, record }).unwrap();
+            if lsn < 5 {
+                continue;
+            }
+            // The same before and after the hold has ended.
+            let read = |first, last, direction| -> Vec<_> {
+                let history = state.history(AccountId(1), first, last, direction);
+                let entries = history.map(Result::unwrap);
+                let entries = entries.filter(|e| e.transfer.posted_at < 6);
+                entries
+                    .map(|e| (e.totals.debits_posted, e.totals.credits_posted))
+                    .collect()
+            };
+            let mut all = vec![(10, 0), (1_010, 0), (1_010, 10_000)];
+            assert_eq!(read(0, u64::MAX, Direction::Ascending), all);
+            assert_eq!(read(4, 4, Direction::Ascending), all[1..2]);
+            assert_eq!(read(4, 4, Direction::Descending), all[1..2]);
+            all.reverse();
+            assert_eq!(read(0, u64::MAX, Direction::Descending), all);
+        }
+        assert!(state.unsettled.is_empty());
+        let end = state.totals_at(AccountId(1), 6).unwrap().unwrap();
+        assert_eq!((end.debits_posted, end.credits_posted), (1_010, 10_100));
     }
 }
