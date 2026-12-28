@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::book::{Balances, Book, Paid, Transfer, id};
 use common::{LITTLE_MEMORY, Rng, for_seeds};
@@ -126,6 +126,15 @@ fn a_backup_has_all_that_was_confirmed_and_no_half_payments() {
         let mut backups = Vec::new();
         for n in 0..12 {
             thread::sleep(Duration::from_millis(30));
+            // The last one has many payments to keep, however slow the machine is. Without a limit, a
+            // client that fails would make this wait forever.
+            let start = Instant::now();
+            while n == 11
+                && confirmed.lock().unwrap().len() <= 100
+                && start.elapsed() < Duration::from_secs(60)
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
             // Some are the first one in their folder, and others bring one up to date.
             let dir = place.path(&format!("backup{}", n % 3));
             let before = confirmed.lock().unwrap().clone();

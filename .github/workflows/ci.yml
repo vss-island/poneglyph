@@ -19,3 +19,7 @@ jobs:
       - run: cargo test --locked
       - run: .github/start-postgres.sh
       - run: cargo test --locked --test postgres -- --ignored
+      - run: python3 -m venv "$RUNNER_TEMP/clients" && "$RUNNER_TEMP/clients/bin/pip" install -r tests/end_to_end/requirements.txt
+      - run: cargo test --locked --test end_to_end -- --ignored
+        env:
+          PONEGLYPH_TEST_PYTHON: ${{ runner.temp }}/clients/bin/python

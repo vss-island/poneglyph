@@ -494,3 +494,6 @@ fn data_row(row: &[Value], types: &[Type], formats: &[FieldFormat]) -> DataRow {
     }
     DataRow::new(data, row.len() as i16)
 }
+
+#[cfg(test)]
+mod tests;

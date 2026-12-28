@@ -1,0 +1,394 @@
+//! The states of a transaction, and the writes that it keeps until the end.
+
+use futures::executor::block_on;
+
+use super::super::testing::{line, shop};
+use super::*;
+
+struct Client {
+    session: Session,
+    _dir: Option<tempfile::TempDir>,
+}
+
+impl Client {
+    /// With a table `t` that has the rows 1 to 3.
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::create(dir.path(), 2).unwrap());
+        let mut client = Self {
+            session: Session::new(db),
+            _dir: Some(dir),
+        };
+        client.ok("CREATE TABLE t (id int PRIMARY KEY, n int)");
+        client.ok("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)");
+        client
+    }
+
+    fn other(&self) -> Self {
+        Self {
+            session: Session::new(self.session.db.clone()),
+            _dir: None,
+        }
+    }
+
+    /// Runs a script. Returns what the last statement answered, or the code of the error.
+    fn run(&mut self, sql: &str) -> Result<String, String> {
+        let (outcomes, error) = block_on(self.session.run_script(sql));
+        match error {
+            Some(e) => Err(e.code.into()),
+            None => Ok(match outcomes.last().unwrap() {
+                Outcome::Rows { rows, .. } => {
+                    rows.iter().map(|r| line(r)).collect::<Vec<_>>().join(", ")
+                }
+                Outcome::Done(tag) => tag.to_string(),
+                Outcome::Changed { tag, count } => format!("{tag} {count}"),
+                Outcome::Empty => "nothing".into(),
+            }),
+        }
+    }
+
+    fn ok(&mut self, sql: &str) -> String {
+        self.run(sql).unwrap_or_else(|code| panic!("{sql}: {code}"))
+    }
+
+    fn rows(&mut self) -> String {
+        self.ok("SELECT id, n FROM t ORDER BY id")
+    }
+
+    fn open(&self) -> &Open {
+        self.session.transaction.as_ref().unwrap()
+    }
+}
+
+#[test]
+fn each_statement_leads_to_the_next_state() {
+    use Status::*;
+    let good = "SELECT 1";
+    let bad = "SELECT 1 / 0";
+    let aborted = Err(code::FAILED_TRANSACTION.to_string());
+    let by_zero = Err(code::DIVISION_BY_ZERO.to_string());
+    let done = |tag: &str| Ok(tag.to_string());
+    for (from, sql, answer, to) in [
+        (Idle, good, done("1"), Idle),
+        (Idle, bad, by_zero.clone(), Idle),
+        (Idle, "", done("nothing"), Idle),
+        (Idle, "BEGIN", done("BEGIN"), InTransaction),
+        (Idle, "COMMIT", done("COMMIT"), Idle),
+        (Idle, "ROLLBACK", done("ROLLBACK"), Idle),
+        (InTransaction, good, done("1"), InTransaction),
+        (InTransaction, bad, by_zero, Failed),
+        (InTransaction, "SELEC", Err(code::SYNTAX.into()), Failed),
+        (InTransaction, "BEGIN", done("BEGIN"), InTransaction),
+        (InTransaction, "COMMIT", done("COMMIT"), Idle),
+        (InTransaction, "ROLLBACK", done("ROLLBACK"), Idle),
+        (Failed, good, aborted.clone(), Failed),
+        (Failed, "BEGIN", aborted.clone(), Failed),
+        (Failed, "SHOW timezone", aborted, Failed),
+        (Failed, "", done("nothing"), Failed),
+        // The answer has to say that nothing was committed.
+        (Failed, "COMMIT", done("ROLLBACK"), Idle),
+        (Failed, "ROLLBACK", done("ROLLBACK"), Idle),
+    ] {
+        let mut client = Client::new();
+        match from {
+            Idle => {}
+            InTransaction => drop(client.ok("BEGIN")),
+            Failed => {
+                client.ok("BEGIN; INSERT INTO t VALUES (9, 9)");
+                client.run(bad).unwrap_err();
+            }
+        }
+        assert_eq!(client.session.status(), from);
+        assert_eq!(client.run(sql), answer, "{sql} when {from:?}");
+        assert_eq!(client.session.status(), to, "{sql} when {from:?}");
+        if to == Idle {
+            assert_eq!(client.rows(), "1 10, 2 20, 3 30", "{sql} when {from:?}");
+        }
+    }
+}
+
+#[test]
+fn a_script_is_one_transaction_unless_it_says_otherwise() {
+    for (script, after, status) in [
+        (
+            "DELETE FROM t WHERE id = 1; SELECT 1 / 0",
+            "1 10, 2 20, 3 30",
+            Status::Idle,
+        ),
+        (
+            "DELETE FROM t WHERE id = 1; COMMIT; SELECT 1 / 0",
+            "2 20, 3 30",
+            Status::Idle,
+        ),
+        (
+            "DELETE FROM t WHERE id = 1; BEGIN; DELETE FROM t; ROLLBACK",
+            "1 10, 2 20, 3 30",
+            Status::Idle,
+        ),
+        (
+            "BEGIN; DELETE FROM t WHERE id = 1; COMMIT; DELETE FROM t WHERE id = 2",
+            "3 30",
+            Status::Idle,
+        ),
+        (
+            "DELETE FROM t; ROLLBACK; DELETE FROM t WHERE id = 3",
+            "1 10, 2 20",
+            Status::Idle,
+        ),
+        // A mistake in the text itself is noticed before anything runs.
+        (
+            "DELETE FROM t; COMMIT; SELEC",
+            "1 10, 2 20, 3 30",
+            Status::Idle,
+        ),
+        ("DELETE FROM t; BEGIN", "", Status::InTransaction),
+    ] {
+        let mut client = Client::new();
+        let _ = client.run(script);
+        assert_eq!(client.session.status(), status, "{script}");
+        assert_eq!(client.rows(), after, "{script}");
+    }
+}
+
+/// However often a transaction changes a row, the shards hear of it once, and what they should find.
+#[test]
+fn changes_of_one_row_become_one_write() {
+    let mut client = Client::new();
+    client.ok("BEGIN; UPDATE t SET n = 11 WHERE id = 1; UPDATE t SET n = n + 1 WHERE id = 1");
+    let [Write::Update { steps, .. }] = &*client.open().writes.writes else {
+        panic!("{:?}", client.open().writes);
+    };
+    assert_eq!(steps, &[0, 1].map(StepNumber::new));
+    // Now the client has seen the row, so it must still be the same one at the commit.
+    assert_eq!(client.rows(), "1 12, 2 20, 3 30");
+    let [
+        Write::ChangeRow {
+            expected, value, ..
+        },
+    ] = &*client.open().writes.writes
+    else {
+        panic!("{:?}", client.open().writes);
+    };
+    assert!(expected.is_some() && value.is_some());
+    let expected = *expected;
+    client
+        .ok("DELETE FROM t WHERE id = 1; INSERT INTO t VALUES (1, 5); DELETE FROM t WHERE id = 1");
+    let [
+        Write::ChangeRow {
+            expected: later,
+            value,
+            ..
+        },
+    ] = &*client.open().writes.writes
+    else {
+        panic!("{:?}", client.open().writes);
+    };
+    assert_eq!((later, value), (&expected, &None));
+    assert_eq!(client.rows(), "2 20, 3 30");
+    client.ok("COMMIT");
+    assert_eq!(client.rows(), "2 20, 3 30");
+
+    // A new row that is deleted again still must not have been there.
+    client.ok("BEGIN; INSERT INTO t VALUES (7, 7); DELETE FROM t WHERE id = 7");
+    let [
+        Write::ChangeRow {
+            expected: None,
+            value: None,
+            ..
+        },
+    ] = &*client.open().writes.writes
+    else {
+        panic!("{:?}", client.open().writes);
+    };
+    client.other().ok("INSERT INTO t VALUES (7, 70)");
+    assert_eq!(client.run("COMMIT"), Err(code::UNIQUE.into()));
+    assert_eq!(client.rows(), "2 20, 3 30, 7 70");
+}
+
+#[test]
+fn keys_can_change_places_in_one_statement() {
+    let mut client = Client::new();
+    client.ok("UPDATE t SET id = 4 - id");
+    assert_eq!(client.rows(), "1 30, 2 20, 3 10");
+    client.ok("BEGIN; UPDATE t SET id = id + 1; UPDATE t SET id = id - 1");
+    assert_eq!(client.rows(), "1 30, 2 20, 3 10");
+    client.ok("COMMIT");
+    assert_eq!(client.rows(), "1 30, 2 20, 3 10");
+    assert_eq!(client.run("UPDATE t SET id = 5"), Err(code::UNIQUE.into()));
+    assert_eq!(
+        client.run("UPDATE t SET id = 3 WHERE id = 1"),
+        Err(code::UNIQUE.into())
+    );
+    assert_eq!(client.rows(), "1 30, 2 20, 3 10");
+}
+
+#[test]
+fn a_duplicate_is_found_as_soon_as_it_can_be() {
+    let mut client = Client::new();
+    let duplicate = Err(code::UNIQUE.to_string());
+    assert_eq!(client.run("INSERT INTO t VALUES (4, 0), (4, 0)"), duplicate);
+    client.ok("BEGIN; INSERT INTO t VALUES (4, 0)");
+    assert_eq!(client.run("INSERT INTO t VALUES (4, 0)"), duplicate);
+    client.ok("ROLLBACK");
+    // Rows of others are only seen at the end.
+    client.ok("BEGIN; INSERT INTO t VALUES (1, 0)");
+    assert_eq!(client.run("COMMIT"), duplicate);
+    assert_eq!(client.session.status(), Status::Idle);
+    assert_eq!(client.rows(), "1 10, 2 20, 3 30");
+}
+
+#[test]
+fn rows_that_exist_are_skipped_only_if_asked() {
+    let mut client = Client::new();
+    let skip = "ON CONFLICT DO NOTHING";
+    let insert = format!("INSERT INTO t VALUES (3, 0), (4, 40) {skip}");
+    assert_eq!(client.ok(&format!("{insert} RETURNING id")), "4");
+    assert_eq!(client.ok(&insert), "INSERT 0 0");
+    client.ok("BEGIN; INSERT INTO t VALUES (5, 50)");
+    // The transaction knows its own rows, but not yet whether there is a 6.
+    let more = format!("INSERT INTO t VALUES (5, 0), (6, 60) {skip}");
+    assert_eq!(client.ok(&more), "INSERT 0 1");
+    let unsupported = Err(code::UNSUPPORTED.to_string());
+    assert_eq!(client.run("SELECT n FROM t"), unsupported);
+    client.ok("ROLLBACK; BEGIN");
+    assert_eq!(client.run(&format!("{insert} RETURNING id")), unsupported);
+    client.ok("ROLLBACK");
+    assert_eq!(client.rows(), "1 10, 2 20, 3 30, 4 40");
+}
+
+#[test]
+fn a_read_only_transaction_writes_nothing() {
+    let refused = Err(code::READ_ONLY.to_string());
+    for write in [
+        "INSERT INTO t VALUES (4, 0)",
+        "UPDATE t SET n = 0",
+        "DELETE FROM t WHERE false",
+        "CREATE TABLE u (id int PRIMARY KEY)",
+    ] {
+        let mut client = Client::new();
+        client.ok("BEGIN READ ONLY; SELECT 1");
+        assert_eq!(client.run(write), refused, "{write}");
+        client.ok("ROLLBACK; BEGIN; SET TRANSACTION READ ONLY");
+        assert_eq!(client.run(write), refused, "{write}");
+        client.ok("ROLLBACK");
+        // It only counts for that transaction.
+        client.ok(write);
+    }
+    let mut client = Client::new();
+    client.ok("BEGIN READ ONLY");
+    let writable = "SET TRANSACTION READ WRITE";
+    assert_eq!(client.run(writable), Err(code::ACTIVE_TRANSACTION.into()));
+}
+
+#[test]
+fn a_new_table_is_there_after_the_commit() {
+    let mut client = Client::new();
+    let mut other = client.other();
+    let exists = Err(code::DUPLICATE_TABLE.to_string());
+    client.ok("BEGIN; CREATE TABLE u (id int PRIMARY KEY)");
+    assert_eq!(client.run("CREATE TABLE u (id int PRIMARY KEY)"), exists);
+    client.ok("ROLLBACK; BEGIN; CREATE TABLE u (id int PRIMARY KEY)");
+    client.ok("CREATE TABLE IF NOT EXISTS u (id int PRIMARY KEY)");
+    let prepared = client.session.prepare("SELECT 1 FROM u", &[]);
+    let error = prepared.unwrap_err();
+    assert_eq!(error.code, code::NO_TABLE);
+    assert!(error.hint.unwrap().contains("after the transaction"));
+    client.ok("ROLLBACK");
+    other.ok("BEGIN; CREATE TABLE u (id int PRIMARY KEY)");
+    client.ok("CREATE TABLE u (id int PRIMARY KEY); INSERT INTO u VALUES (1)");
+    assert_eq!(other.run("COMMIT"), exists);
+    assert_eq!(other.ok("SELECT id FROM u"), "1");
+}
+
+#[test]
+fn the_time_stands_still_in_a_transaction() {
+    let mut client = Client::new();
+    client.ok("BEGIN");
+    let first = client.ok("SELECT now()");
+    std::thread::sleep(Duration::from_millis(2));
+    assert_eq!(client.ok("SELECT now()"), first);
+    client.ok("COMMIT");
+    assert_ne!(client.ok("SELECT now()"), first);
+}
+
+#[test]
+fn a_statement_says_what_it_needs_and_returns() {
+    let mut client = Client::new();
+    let mut prepare = |sql: &str, types: &[Option<Type>]| {
+        let prepared = client.session.prepare(sql, types)?;
+        let columns = prepared.columns().map(|columns| {
+            let columns = columns.into_iter().map(|c| (c.name, c.ty));
+            columns.collect::<Vec<_>>()
+        });
+        Ok::<_, SqlError>((prepared.params, columns))
+    };
+    let column = |name: &str, ty| Some(vec![(name.to_string(), ty)]);
+    for (sql, params, columns) in [
+        (
+            "SELECT n FROM t WHERE id = $1",
+            vec![Type::Int4],
+            column("n", Type::Int4),
+        ),
+        ("INSERT INTO t VALUES ($1, 2)", vec![Type::Int4], None),
+        (
+            "DELETE FROM t RETURNING id",
+            vec![],
+            column("id", Type::Int4),
+        ),
+        ("UPDATE t SET n = $1", vec![Type::Int4], None),
+        ("SHOW timezone", vec![], column("timezone", Type::Text)),
+        // One that isn't used is text.
+        (
+            "SELECT $2::int AS a",
+            vec![Type::Text, Type::Int4],
+            column("a", Type::Int4),
+        ),
+        ("BEGIN", vec![], None),
+        ("", vec![], None),
+    ] {
+        assert_eq!(prepare(sql, &[]).unwrap(), (params, columns), "{sql}");
+    }
+    let known = prepare("SELECT $1", &[Some(Type::Bool)]).unwrap();
+    assert_eq!(known, (vec![Type::Bool], column("?column?", Type::Bool)));
+    let several = prepare("SELECT 1; SELECT 2", &[]).unwrap_err();
+    assert_eq!(several.code, code::SYNTAX);
+    let backup = prepare("BACKUP TO '/a'", &[]).unwrap().1.unwrap();
+    assert_eq!(backup.len(), 3);
+    assert_eq!(client.run("SELECT $1"), Err(code::NO_PARAMETER.into()));
+}
+
+/// The rows of an INSERT, with parameters and the limits of the columns.
+#[test]
+fn new_rows_are_checked_against_their_columns() {
+    let shop = shop();
+    let rows = |sql: &str, params: &[Value]| {
+        let insert = super::super::testing::insert(sql, &shop);
+        let rows = insert::rows(&insert, params, &Value::Timestamptz(5));
+        rows.map(|rows| rows.iter().map(|r| line(&r.values)).collect::<Vec<_>>())
+            .map_err(|e| e.code.to_string())
+    };
+    let id = "00000000-0000-0000-0000-000000000001";
+    let person = |name: &str| {
+        rows(
+            &format!("INSERT INTO people VALUES ('{id}', '{name}')"),
+            &[],
+        )
+    };
+    let at = Value::Timestamptz(5);
+    assert_eq!(
+        person("Alice").unwrap(),
+        [format!("{id} Alice {at} false").replace("false", &Value::Bool(false).to_string())]
+    );
+    // Only spaces can be cut off.
+    assert_eq!(person("Alice  "), person("Alice"));
+    assert_eq!(person("Alice B"), Err(code::TOO_LONG.into()));
+    let two = [Value::Int(7), Value::Null];
+    assert_eq!(
+        rows("INSERT INTO items VALUES ($1, 'a', 1, $1)", &two).unwrap(),
+        ["7 a 1 7"]
+    );
+    let missing = rows("INSERT INTO items VALUES ($1, 'a', 1, $2)", &two);
+    assert_eq!(missing, Err(code::NOT_NULL.into()));
+    let key = rows("INSERT INTO items VALUES ($2, 'a', 1, $1)", &two);
+    assert_eq!(key, Err(code::NOT_NULL.into()));
+}

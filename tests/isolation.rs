@@ -1,0 +1,450 @@
+//! Runs small transactions at the same time, in every order that their statements can have, and
+//! compares each answer with a model of what the README guarantees.
+//!
+//! `tests/model.rs` does random work with one client. Here every overlap of a few statements is tried,
+//! so a bug that needs one certain order can't hide.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use common::{LITTLE_MEMORY, Rng, for_seeds};
+use poneglyph::{Connection, Database, Value};
+
+type Rows = BTreeMap<i64, i64>;
+
+/// The key and value of every row. The third row doesn't exist.
+const START: [(i64, i64); 2] = [(1, 10), (2, 20)];
+
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    Read,
+    /// Adds to the value of a row.
+    Add(i64, i64),
+    /// The same, and shows the new row to the client.
+    AddAndShow(i64, i64),
+    /// Takes from the value of a row, if there is enough.
+    Take(i64, i64),
+    Insert(i64, i64),
+    Delete(i64),
+    /// Gives a row another key.
+    Move(i64, i64),
+    Commit,
+    Rollback,
+}
+
+use Step::*;
+
+impl Step {
+    fn sql(self) -> String {
+        match self {
+            Read => "SELECT id, n FROM t ORDER BY id".into(),
+            Add(id, n) => format!("UPDATE t SET n = n + {n} WHERE id = {id}"),
+            AddAndShow(id, n) => format!("{} RETURNING id, n", Add(id, n).sql()),
+            Take(id, n) => format!("UPDATE t SET n = n - {n} WHERE id = {id} AND n >= {n}"),
+            Insert(id, n) => format!("INSERT INTO t VALUES ({id}, {n})"),
+            Delete(id) => format!("DELETE FROM t WHERE id = {id}"),
+            Move(from, to) => format!("UPDATE t SET id = {to} WHERE id = {from}"),
+            Commit => "COMMIT".into(),
+            Rollback => "ROLLBACK".into(),
+        }
+    }
+}
+
+const DUPLICATE: &str = "23505";
+const CONFLICT: &str = "40001";
+const ABORTED: &str = "25P02";
+
+#[derive(Clone, Debug, PartialEq)]
+enum Answer {
+    Rows(Rows),
+    Changed(usize),
+    /// One of these codes. Which problem is found first depends on the shards.
+    Error(Vec<&'static str>),
+}
+
+/// A row that a transaction has written.
+struct Own {
+    value: Option<i64>,
+    expects: Expects,
+}
+
+/// What must be there at the commit.
+enum Expects {
+    /// Inserted, so nothing.
+    Nothing,
+    /// The row as it was then, because the client has seen what the transaction made of it.
+    Version(u64),
+    /// Any row that all of these can change again. The version is the one that they have changed so far.
+    Changeable(u64, Vec<Step>),
+}
+
+/// What an UPDATE or DELETE makes of a row, or `None` if its condition doesn't hold.
+fn changed(step: Step, n: i64) -> Option<Option<i64>> {
+    match step {
+        Add(_, by) | AddAndShow(_, by) => Some(Some(n + by)),
+        Take(_, by) => (n >= by).then_some(Some(n - by)),
+        Delete(_) => Some(None),
+        _ => unreachable!("{step:?} is no such change"),
+    }
+}
+
+#[derive(Default)]
+struct Transaction {
+    own: BTreeMap<i64, Own>,
+    failed: bool,
+}
+
+/// The committed rows, with a number for each that is never used again.
+struct Model {
+    rows: BTreeMap<i64, (i64, u64)>,
+    versions: u64,
+    transactions: Vec<Transaction>,
+}
+
+impl Model {
+    fn new(count: usize) -> Self {
+        let rows = START.iter().zip(1..).map(|((id, n), v)| (*id, (*n, v)));
+        Self {
+            rows: rows.collect(),
+            versions: 100,
+            transactions: (0..count).map(|_| Transaction::default()).collect(),
+        }
+    }
+
+    fn committed(&self) -> Rows {
+        self.rows.iter().map(|(id, (n, _))| (*id, *n)).collect()
+    }
+
+    /// Each statement sees what is committed at that moment, and the transaction's own changes.
+    fn seen(&self, who: usize) -> Rows {
+        let mut rows = self.committed();
+        for (id, own) in &self.transactions[who].own {
+            match own.value {
+                Some(n) => rows.insert(*id, n),
+                None => rows.remove(id),
+            };
+        }
+        rows
+    }
+
+    /// The transaction has used what it made of this row, so now it needs exactly that version.
+    fn pin(&mut self, who: usize, id: i64) {
+        if let Some(own) = self.transactions[who].own.get_mut(&id)
+            && let Expects::Changeable(version, _) = own.expects
+        {
+            own.expects = Expects::Version(version);
+        }
+    }
+
+    /// An UPDATE or DELETE of one row, which keeps its key. Returns what comes out, if it was found.
+    fn change(&mut self, who: usize, id: i64, step: Step) -> Option<Option<i64>> {
+        let found = self.seen(who).get(&id).and_then(|n| changed(step, *n));
+        let Some(value) = found else {
+            // The condition could hold for another version.
+            self.pin(who, id);
+            return None;
+        };
+        let version = self.rows.get(&id).map(|(_, version)| *version);
+        let own = self.transactions[who].own.entry(id).or_insert_with(|| Own {
+            value,
+            expects: Expects::Changeable(version.expect("it was found"), Vec::new()),
+        });
+        own.value = value;
+        if let Expects::Changeable(_, steps) = &mut own.expects {
+            steps.push(step);
+        }
+        found
+    }
+
+    /// Returns false if the transaction itself has such a row already.
+    fn insert(&mut self, who: usize, id: i64, n: i64) -> bool {
+        self.pin(who, id);
+        let own = self.transactions[who].own.entry(id).or_insert(Own {
+            value: None,
+            expects: Expects::Nothing,
+        });
+        if own.value.is_some() {
+            return false;
+        }
+        own.value = Some(n);
+        true
+    }
+
+    fn step(&mut self, who: usize, step: Step) -> Answer {
+        if self.transactions[who].failed && !matches!(step, Commit | Rollback) {
+            return Answer::Error(vec![ABORTED]);
+        }
+        let seen = self.seen(who);
+        match step {
+            Read => {
+                for id in 1..=4 {
+                    self.pin(who, id);
+                }
+                Answer::Rows(seen)
+            }
+            Add(id, _) | Take(id, _) | Delete(id) => {
+                Answer::Changed(self.change(who, id, step).iter().count())
+            }
+            AddAndShow(id, _) => {
+                let found = self.change(who, id, step).flatten();
+                self.pin(who, id);
+                Answer::Rows(found.map(|n| (id, n)).into_iter().collect())
+            }
+            Insert(..) | Move(..) => {
+                let (to, n) = match step {
+                    Insert(id, n) => (id, n),
+                    Move(from, to) => {
+                        let found = self.change(who, from, Delete(from));
+                        self.pin(who, from);
+                        if found.is_none() {
+                            return Answer::Changed(0);
+                        }
+                        let n = &seen[&from];
+                        (to, *n)
+                    }
+                    _ => unreachable!(),
+                };
+                if self.insert(who, to, n) {
+                    return Answer::Changed(1);
+                }
+                self.transactions[who].failed = true;
+                Answer::Error(vec![DUPLICATE])
+            }
+            Rollback => {
+                self.transactions[who] = Transaction::default();
+                Answer::Changed(0)
+            }
+            Commit => self.commit(who),
+        }
+    }
+
+    fn commit(&mut self, who: usize) -> Answer {
+        let Transaction { mut own, failed } = std::mem::take(&mut self.transactions[who]);
+        if failed {
+            return Answer::Changed(0);
+        }
+        let mut problems = Vec::new();
+        for (id, own) in &mut own {
+            let now = self.rows.get(id);
+            match &own.expects {
+                Expects::Nothing if now.is_some() => problems.push(DUPLICATE),
+                Expects::Version(v) if now.is_none_or(|(_, now)| now != v) => {
+                    problems.push(CONFLICT);
+                }
+                Expects::Changeable(_, steps) => {
+                    let start = now.map(|(n, _)| *n);
+                    // Outside, whether all worked so far, and inside, whether there still is a row.
+                    let end = steps
+                        .iter()
+                        .try_fold(start, |row, step| changed(*step, row?));
+                    match end {
+                        Some(value) => own.value = value,
+                        None => problems.push(CONFLICT),
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !problems.is_empty() {
+            return Answer::Error(problems);
+        }
+        for (id, own) in own {
+            self.versions += 1;
+            match own.value {
+                Some(n) => self.rows.insert(id, (n, self.versions)),
+                None => self.rows.remove(&id),
+            };
+        }
+        Answer::Changed(0)
+    }
+}
+
+fn rows_of(rows: &[Vec<Value>]) -> Rows {
+    let pairs = rows.iter().map(|row| match row[..] {
+        [Value::Int(id), Value::Int(n)] => (id, n),
+        _ => panic!("{row:?}"),
+    });
+    let found: Rows = pairs.collect();
+    assert_eq!(found.len(), rows.len(), "a row is there twice: {rows:?}");
+    found
+}
+
+struct Setup {
+    _dir: tempfile::TempDir,
+    connections: Vec<Connection>,
+    /// Checks the rows after all others are done, and puts them back.
+    judge: Connection,
+}
+
+impl Setup {
+    fn new(shards: u16, on_disk: bool, clients: usize) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut database = Database::create(&path, shards).unwrap();
+        if on_disk {
+            drop(database);
+            database = Database::open_with_memory(&path, LITTLE_MEMORY).unwrap();
+        }
+        let database = Arc::new(database);
+        let connect = || database.connect().unwrap();
+        let mut judge = connect();
+        judge
+            .run("CREATE TABLE t (id int PRIMARY KEY, n int NOT NULL)")
+            .unwrap();
+        Self {
+            _dir: dir,
+            connections: (0..clients).map(|_| connect()).collect(),
+            judge,
+        }
+    }
+
+    /// Runs transactions at the same time. `order` says whose statement is next.
+    fn run(&mut self, transactions: &[&[Step]], order: &[usize]) {
+        self.judge
+            .run("DELETE FROM t; INSERT INTO t VALUES (1, 10), (2, 20)")
+            .unwrap();
+        let mut model = Model::new(transactions.len());
+        let mut left: Vec<_> = transactions.iter().map(|t| t.iter()).collect();
+        for connection in &mut self.connections[..transactions.len()] {
+            connection.run("BEGIN").unwrap();
+        }
+        let mut history = Vec::new();
+        for who in order {
+            let step = *left[*who].next().unwrap();
+            let expected = model.step(*who, step);
+            let found = self.connections[*who].run(&step.sql());
+            history.push(format!("{who}: {} gives {found:?}", step.sql()));
+            let fits = match (&expected, &found) {
+                (Answer::Rows(rows), Ok(found)) => *rows == rows_of(&found.rows),
+                (Answer::Changed(count), Ok(found)) => *count == found.count,
+                (Answer::Error(codes), Err(e)) => codes.contains(&&*e.code),
+                _ => false,
+            };
+            assert!(fits, "expected {expected:?} at the end of {history:#?}");
+        }
+        assert!(left.iter_mut().all(|steps| steps.next().is_none()));
+        let found = self.judge.run(&Read.sql()).unwrap();
+        assert_eq!(rows_of(&found.rows), model.committed(), "{history:#?}");
+    }
+}
+
+/// All orders of the statements of two transactions that have `a` and `b` of them.
+fn orders(a: usize, b: usize) -> Vec<Vec<usize>> {
+    if a == 0 || b == 0 {
+        return vec![[vec![0; a], vec![1; b]].concat()];
+    }
+    let mut all = Vec::new();
+    for (first, rest) in [(0, orders(a - 1, b)), (1, orders(a, b - 1))] {
+        all.extend(rest.into_iter().map(|rest| [vec![first], rest].concat()));
+    }
+    all
+}
+
+const TRANSACTIONS: [&[Step]; 12] = [
+    &[Read, Read, Commit],
+    // A payment, which changes two rows.
+    &[Take(1, 8), Add(2, 8), Commit],
+    &[Take(2, 15), Add(1, 15), Commit],
+    &[Add(1, 1), Read, Commit],
+    &[AddAndShow(2, 1), Add(1, 1), Commit],
+    // Each of these goes on with what the one before has made.
+    &[Add(1, 3), Take(1, 12), Delete(2), Commit],
+    &[Add(1, 5), Add(2, 5), Rollback],
+    &[Insert(3, 30), Read, Commit],
+    &[Insert(3, 33), Delete(3), Commit],
+    &[Delete(1), Insert(1, 11), Commit],
+    &[Move(1, 3), Read, Commit],
+    &[Delete(2), Commit],
+];
+
+#[test]
+fn two_transactions_in_every_order() {
+    let mut count = 0;
+    for (shards, on_disk) in [(1, false), (3, true)] {
+        let mut setup = Setup::new(shards, on_disk, 2);
+        for (i, a) in TRANSACTIONS.iter().enumerate() {
+            for b in &TRANSACTIONS[i..] {
+                for order in orders(a.len(), b.len()) {
+                    setup.run(&[a, b], &order);
+                    count += 1;
+                }
+            }
+        }
+    }
+    assert!(count > 1_900, "only {count}");
+}
+
+/// Three transactions have too many orders to try them all.
+#[test]
+fn three_random_transactions_in_random_orders() {
+    let mut setups = [(1, true), (3, false), (8, true)].map(|(n, disk)| Setup::new(n, disk, 3));
+    for_seeds(400, |seed| {
+        let mut rng = Rng(seed);
+        let mut transactions = Vec::new();
+        for _ in 0..3 {
+            let mut steps = Vec::new();
+            for _ in 0..1 + rng.below(4) {
+                let id = 1 + rng.below(4) as i64;
+                let n = 1 + rng.below(15) as i64;
+                steps.push(match rng.below(8) {
+                    0 => Read,
+                    1 | 2 => Add(id, n),
+                    3 => Take(id, n),
+                    4 => Insert(id, n),
+                    5 => Delete(id),
+                    6 => AddAndShow(id, n),
+                    // To another row, because one that stays isn't new.
+                    _ => Move(id, id % 4 + 1),
+                });
+            }
+            steps.push(if rng.below(6) == 0 { Rollback } else { Commit });
+            transactions.push(steps);
+        }
+        let mut order = Vec::new();
+        for (who, steps) in transactions.iter().enumerate() {
+            order.extend(vec![who; steps.len()]);
+        }
+        for i in (1..order.len()).rev() {
+            order.swap(i, rng.below(i + 1));
+        }
+        let transactions: Vec<_> = transactions.iter().map(|t| &**t).collect();
+        setups[seed as usize % 3].run(&transactions, &order);
+    });
+}
+
+/// What the README says about a `SELECT` before a change: it doesn't protect anything, and a condition
+/// in the `UPDATE` does.
+#[test]
+fn only_the_condition_of_a_change_holds_at_the_commit() {
+    let mut setup = Setup::new(2, false, 2);
+    let unchecked: &[Step] = &[Read, Add(2, -15), Commit];
+    let checked: &[Step] = &[Read, Take(2, 15), Commit];
+    // Both have looked before either of them writes. The second one changes the row after the first one has
+    // committed, or before that.
+    for order in [[0, 1, 0, 0, 1, 1], [0, 1, 0, 1, 0, 1]] {
+        for (steps, left) in [(unchecked, -10), (checked, 5)] {
+            setup.run(&[steps, steps], &order);
+            let found = setup.judge.run("SELECT n FROM t WHERE id = 2").unwrap();
+            assert_eq!(found.rows, [[Value::Int(left)]]);
+        }
+    }
+}
+
+/// A client that goes away in the middle leaves nothing behind, and nobody waits for it.
+#[test]
+fn a_connection_that_ends_takes_its_transaction_with_it() {
+    let mut setup = Setup::new(3, false, 1);
+    setup
+        .judge
+        .run("INSERT INTO t VALUES (1, 10), (2, 20)")
+        .unwrap();
+    let mut gone = setup.connections.pop().unwrap();
+    gone.run("BEGIN; DELETE FROM t; INSERT INTO t VALUES (3, 30)")
+        .unwrap();
+    drop(gone);
+    setup.judge.run(&Add(1, 1).sql()).unwrap();
+    let found = setup.judge.run(&Read.sql()).unwrap();
+    assert_eq!(rows_of(&found.rows), Rows::from([(1, 11), (2, 20)]));
+}

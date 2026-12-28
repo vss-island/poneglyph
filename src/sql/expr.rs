@@ -549,4 +549,194 @@ mod tests {
             assert_eq!(divide(&a, &b).to_plain_string(), expected, "{a} / {b}");
         }
     }
+
+    fn eval(e: Expr) -> Value {
+        e.eval(&|_| unreachable!("it has no columns")).unwrap()
+    }
+
+    /// True, false and unknown.
+    const TRUTH: [Value; 3] = [Value::Bool(true), Value::Bool(false), Value::Null];
+
+    fn constant(value: &Value) -> Box<Expr> {
+        Box::new(Expr::Const(value.clone()))
+    }
+
+    #[test]
+    fn logic_has_three_values() {
+        let [t, f, n] = TRUTH;
+        let and = [[&t, &f, &n], [&f, &f, &f], [&n, &f, &n]];
+        let or = [[&t, &t, &t], [&t, &f, &n], [&t, &n, &n]];
+        for (i, a) in TRUTH.iter().enumerate() {
+            for (j, b) in TRUTH.iter().enumerate() {
+                let pair = || (constant(a), constant(b));
+                let (x, y) = pair();
+                assert_eq!(&eval(Expr::And(x, y)), and[i][j], "{a} AND {b}");
+                let (x, y) = pair();
+                assert_eq!(&eval(Expr::Or(x, y)), or[i][j], "{a} OR {b}");
+                let (x, y) = pair();
+                assert_eq!(eval(Expr::IsSame(x, y)), Value::Bool(i == j));
+            }
+            assert_eq!(&eval(Expr::Not(constant(a))), [&f, &t, &n][i]);
+            assert_eq!(eval(Expr::IsNull(constant(a))), Value::Bool(i == 2));
+            let holds = Expr::Const(a.clone()).holds(&|_| unreachable!());
+            assert_eq!(holds, Ok(i == 0));
+        }
+    }
+
+    #[test]
+    fn comparing_with_null_is_unknown() {
+        use CompareOp::*;
+        let numbers = [1, 2].map(Value::Int);
+        for (op, less, same) in [
+            (Equal, false, true),
+            (NotEqual, true, false),
+            (Less, true, false),
+            (LessOrEqual, true, true),
+            (Greater, false, false),
+            (GreaterOrEqual, false, true),
+        ] {
+            let [one, two] = &numbers;
+            assert_eq!(op.compare(one, two), Value::Bool(less), "{op:?}");
+            assert_eq!(op.compare(one, one), Value::Bool(same), "{op:?}");
+            assert_eq!(op.compare(one, &Value::Null), Value::Null);
+            assert_eq!(op.compare(&Value::Null, &Value::Null), Value::Null);
+            for (a, b) in [(one, two), (two, one), (one, one)] {
+                assert_eq!(op.compare(a, b), op.swapped().compare(b, a), "{op:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_null_in_a_list_or_range_leaves_the_question_open() {
+        let list = |items: &[Option<i64>]| -> Vec<Expr> {
+            let value = |n: &Option<i64>| n.map_or(Value::Null, Value::Int);
+            items.iter().map(|n| Expr::Const(value(n))).collect()
+        };
+        let [t, f, n] = TRUTH;
+        for (value, items, expected) in [
+            (Some(1), &[Some(1), None][..], &t),
+            (Some(1), &[None, Some(1)], &t),
+            (Some(1), &[Some(2)], &f),
+            (Some(1), &[Some(2), None], &n),
+            (None, &[Some(2)], &n),
+        ] {
+            let value = Box::new(list(&[value]).remove(0));
+            assert_eq!(&eval(Expr::In(value, list(items))), expected);
+        }
+        for (value, low, high, expected) in [
+            (Some(2), Some(1), Some(3), &t),
+            (Some(1), Some(1), Some(1), &t),
+            (Some(4), Some(1), Some(3), &f),
+            (Some(0), Some(1), Some(3), &f),
+            (Some(2), Some(3), Some(1), &f),
+            // One side is enough to know that it is outside.
+            (Some(0), Some(1), None, &f),
+            (Some(4), None, Some(3), &f),
+            (Some(2), Some(1), None, &n),
+            (Some(2), None, Some(3), &n),
+            (None, Some(1), Some(3), &n),
+        ] {
+            let mut all = list(&[value, low, high]).into_iter().map(Box::new);
+            let mut next = || all.next().unwrap();
+            let between = Expr::Between(next(), next(), next());
+            assert_eq!(&eval(between), expected, "{value:?} {low:?} {high:?}");
+        }
+    }
+
+    /// What isn't needed must not be computed, because it can fail.
+    #[test]
+    fn only_the_branch_that_counts_is_computed() {
+        let int = |n| Expr::Const(Value::Int(n));
+        let fails = || {
+            let (one, zero) = (Box::new(int(1)), Box::new(int(0)));
+            Expr::Arith(ArithOp::Divide, one, zero, Type::Int4)
+        };
+        let is_failing = || Expr::IsNull(Box::new(fails()));
+        let [t, f, _] = TRUTH;
+        let when = |condition: &Value, result| (Expr::Const(condition.clone()), result);
+        let otherwise = Box::new(fails());
+        let case = Expr::Case(vec![when(&f, fails()), when(&t, int(5))], otherwise);
+        assert_eq!(eval(case), Value::Int(5));
+        let branches = vec![(int(1), fails()), (int(2), int(6)), (fails(), fails())];
+        let switch = Expr::Switch(Box::new(int(2)), branches, Box::new(fails()));
+        assert_eq!(eval(switch), Value::Int(6));
+        let null = Expr::Const(Value::Null);
+        // Null equals nothing, not even null.
+        let branches = vec![(null.clone(), fails())];
+        let switch = Expr::Switch(Box::new(null.clone()), branches, Box::new(int(7)));
+        assert_eq!(eval(switch), Value::Int(7));
+        let coalesce = Expr::Coalesce(vec![null, int(8), fails()]);
+        assert_eq!(eval(coalesce), Value::Int(8));
+        assert_eq!(eval(Expr::And(constant(&f), Box::new(is_failing()))), f);
+        assert_eq!(eval(Expr::Or(constant(&t), Box::new(is_failing()))), t);
+        assert!(is_failing().eval(&|_| unreachable!()).is_err());
+    }
+
+    #[test]
+    fn integers_never_wrap_around() {
+        use ArithOp::*;
+        let compute = |a, op, b, ty| arith(op, Value::Int(a), Value::Int(b), ty);
+        for (a, op, b, ty, expected) in [
+            (i64::MAX, Add, 1, Type::Int8, None),
+            (i64::MIN, Subtract, 1, Type::Int8, None),
+            (i64::MAX, Multiply, 2, Type::Int8, None),
+            (i64::MIN, Divide, -1, Type::Int8, None),
+            (i64::MIN, Modulo, -1, Type::Int8, Some(0)),
+            (32_767, Add, 1, Type::Int2, None),
+            (32_767, Add, 1, Type::Int4, Some(32_768)),
+            (-32_768, Divide, -1, Type::Int2, None),
+            (-7, Divide, 2, Type::Int4, Some(-3)),
+            (-7, Modulo, 2, Type::Int4, Some(-1)),
+        ] {
+            let found = compute(a, op, b, ty);
+            match expected {
+                Some(n) => assert_eq!(found, Ok(Value::Int(n)), "{a} {op:?} {b}"),
+                None => assert_eq!(found.unwrap_err().code, code::OUT_OF_RANGE),
+            }
+        }
+        for op in [Divide, Modulo] {
+            let error = compute(1, op, 0, Type::Int4).unwrap_err();
+            assert_eq!(error.code, code::DIVISION_BY_ZERO);
+            let null = arith(op, Value::Null, Value::Int(0), Type::Int4);
+            assert_eq!(null, Ok(Value::Null));
+        }
+        let smallest = [Value::Int(i64::MIN)];
+        let abs = call(Function::Abs(Type::Int8), smallest.into());
+        assert_eq!(abs.unwrap_err().code, code::OUT_OF_RANGE);
+    }
+
+    #[test]
+    fn ids_can_be_made_beside_each_other() {
+        let other = Uuid::from_u128(0xabcd_1234);
+        let beside = || match call(Function::UuidV7Beside, vec![Value::Uuid(other)]) {
+            Ok(Value::Uuid(id)) => id,
+            other => panic!("{other:?}"),
+        };
+        let (a, b) = (beside(), beside());
+        assert_ne!(a, b);
+        assert_eq!([a, b].map(|id| id.as_u128() as u16), [0x1234; 2]);
+        assert_eq!(a.get_version_num(), 7);
+        assert_eq!(uuid_v4().get_version_num(), 4);
+    }
+
+    #[test]
+    fn only_what_never_varies_is_constant() {
+        let call = |f| Expr::Call(f, Vec::new());
+        for e in [
+            Expr::Column(0),
+            Expr::Param(0),
+            call(Function::Now),
+            call(Function::UuidV4),
+            call(Function::UuidV7),
+        ] {
+            let nested = Expr::Coalesce(vec![Expr::Const(Value::Int(1)), e.clone()]);
+            assert!(
+                e.constant().is_none() && nested.constant().is_none(),
+                "{e:?}"
+            );
+        }
+        let mut e = Expr::Coalesce(vec![Expr::Param(1), call(Function::Now)]);
+        e.fill(&[Value::Int(1), Value::Null], &Value::Timestamptz(5));
+        assert_eq!(e.constant(), Some(Ok(Value::Timestamptz(5))));
+    }
 }
