@@ -171,3 +171,17 @@ CREATE TABLE keyed (a integer, b integer PRIMARY KEY)
 
 statement error (42803)
 SELECT a FROM keyed GROUP BY b
+
+statement error (0A000)
+SELECT {fn lower('A')}
+
+query ?
+SELECT current_database(), current_catalog
+----
+poneglyph poneglyph
+
+statement error (0A000)
+SELECT {d '2026-12-28'}
+
+statement error (22023)
+CREATE TABLE wide (a numeric(2, 3) PRIMARY KEY)
