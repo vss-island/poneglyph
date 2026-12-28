@@ -876,19 +876,31 @@ async fn a_shard_moves_with_everything_that_it_has() {
         servers.move_shard(shard, 2).await.unwrap();
         servers.move_shard(shard, 2).await.unwrap(); // It is there already.
     }
-    let places = tokio::task::spawn_blocking({
+    let start = Instant::now();
+    loop {
         let cluster = servers.operator();
-        move || cluster.shards().unwrap()
-    });
-    let places = places.await.unwrap();
-    assert!(
-        places.iter().all(|p| p.node == Some(3) && p.is_running),
-        "{places:?}"
-    );
+        let places = tokio::task::spawn_blocking(move || cluster.shards().unwrap());
+        let places = places.await.unwrap();
+        // The node that answers may hear of the last move a little later.
+        if places.iter().all(|p| p.node == Some(3) && p.is_running) {
+            break;
+        }
+        assert!(start.elapsed() < PATIENCE, "{places:?}");
+        sleep(Duration::from_millis(50)).await;
+    }
     for node in 0..3 {
         let client = servers.connect(node).await;
         for (sql, before) in everything.iter().zip(&before) {
-            assert_eq!(text(&client, sql).await.unwrap(), *before);
+            // The other nodes may hear of the last move a little later.
+            let start = Instant::now();
+            let after = loop {
+                match text(&client, sql).await {
+                    Ok(after) => break after,
+                    Err(e) => assert!(start.elapsed() < PATIENCE, "{e}"),
+                }
+                sleep(Duration::from_millis(50)).await;
+            };
+            assert_eq!(after, *before);
         }
     }
     let logs = |node| {

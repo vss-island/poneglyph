@@ -54,8 +54,9 @@ impl Cluster {
     /// Moves a shard to a node, and waits until the shard runs there. If it runs there already, nothing
     /// happens.
     ///
-    /// The shard is only unavailable for a moment, however large it is. After an error it may still
-    /// arrive later. It is safe to call this again.
+    /// The shard is usually only unavailable for a moment, however large it is. That takes longer if it
+    /// gets new data faster than the nodes can copy it. After an error it may still arrive later, or
+    /// not. It is safe to call this again.
     pub fn move_shard(&self, shard: ShardId, to: u16) -> Result<(), Error> {
         let request = Request::Move(MoveRequest::Take);
         match self.ask(self.node(to)?, shard, request)? {

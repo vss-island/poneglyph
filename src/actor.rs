@@ -437,6 +437,11 @@ impl Places {
         place.is_some_and(|p| p.is_running && matches!(p.at, At::Here(_)))
     }
 
+    /// Whether a shard has already run with this epoch or a later one, as far as this node knows.
+    pub fn is_past(&self, shard: ShardId, epoch: u64) -> bool {
+        self.read()[usize::from(shard.0)].epoch >= epoch
+    }
+
     /// The other node that has a shard, as far as this one knows.
     pub fn node_of(&self, shard: ShardId) -> Option<Arc<Link>> {
         match &self.read().get(usize::from(shard.0))?.at {
@@ -539,15 +544,19 @@ impl ActorSystem {
         self.threads.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Starts an actor for a recovered shard, and tells everybody that it is here.
+    /// Starts an actor for a recovered shard, and tells everybody that it is here. Returns `false` if it
+    /// has already run elsewhere with this epoch, because then this is a copy that must not run.
     pub fn add<S: Storage + Send + 'static>(
         &self,
         shard: Shard<S, ReplyTo>,
         epoch: u64,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         let own_id = shard.id();
         let (mailbox, inbox) = channel();
         let mut places = self.places.write();
+        if places[usize::from(own_id.0)].epoch >= epoch {
+            return Ok(false);
+        }
         for (other, place) in (0..).map(ShardId).zip(places.iter()) {
             if other != own_id && !place.is_running {
                 let _ = mailbox.send(Mail::Input(Input::PeerStopped(other)));
@@ -581,12 +590,12 @@ impl ActorSystem {
             link.send(Frame::Running(vec![(own_id, epoch)]));
         }
         self.threads().insert(own_id, thread);
-        Ok(())
+        Ok(true)
     }
 
     /// Stops the actor of a shard, so that the shard can move. Clients who still wait for it hear that
     /// the outcome is unknown. Returns the end of its log, or nothing if the shard isn't running or
-    /// something failed.
+    /// something failed, or if another node has a newer one.
     pub fn stop(&self, shard: ShardId) -> Option<LogPosition> {
         let thread = {
             // With the lock, this can't find the thread of an actor that has just been added, and that
@@ -602,10 +611,11 @@ impl ActorSystem {
         if place.failure.is_some() {
             return None; // Another node has all shards of this one, see `Places::stop`.
         }
-        // From now on, requests are refused and not lost.
-        if matches!(place.at, At::Here(_)) {
-            place.at = At::Unknown;
+        if !matches!(place.at, At::Here(_)) {
+            return None; // Another node has a newer one, so this one must not go anywhere.
         }
+        // From now on, requests are refused and not lost.
+        place.at = At::Unknown;
         Some(position)
     }
 

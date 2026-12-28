@@ -76,9 +76,11 @@ after another, and start the new one with `--create`. It has no shards until you
   other node doesn't find out, and still answers clients on its own machine.
 - **Let only the nodes reach the port for nodes,** for example with a firewall. Strangers can't read or
   change anything there, but they can keep nodes from connecting again.
-- **Moving a shard** copies it while it is in use, and stops it only for the last MiB. Transactions that
-  it is working on at that moment may be reported with an unknown outcome. If a machine fails halfway,
-  the move goes on when both are back.
+- **Moving a shard** copies it while it is in use, and stops it only for the last part. That is about a
+  MiB, or more if new data arrives faster than it can be copied. Transactions that it is working on at
+  that moment may be reported with an unknown outcome. If a machine fails before the shard has stopped,
+  the shard stays where it was, and you have to ask for the move again. After that, the move goes on by
+  itself when both machines are back.
 - **There are no copies yet.** While a node is away, its shards are too. Transactions and queries on
   other shards carry on, but a query over all shards fails. A transaction that was running may be
   reported with an unknown outcome (`08007`). Send it again with the same ids.

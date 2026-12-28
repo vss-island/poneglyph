@@ -42,7 +42,7 @@ const MIN_MEMORY_PER_SHARD: usize = 1 << 20;
 pub struct Ledger {
     network: Option<Network>,
     pub(crate) movers: Option<MoverThreads>,
-    actors: Arc<ActorSystem>,
+    pub(crate) actors: Arc<ActorSystem>,
     shard_count: u16,
     dir: PathBuf,
     _lock: File,

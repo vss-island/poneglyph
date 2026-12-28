@@ -289,6 +289,9 @@ impl Files {
             let message = format!("node {} only has an old copy of it", from.node);
             return Err(Problem::Other(message));
         }
+        if self.actors.places().is_past(shard, epoch) {
+            return Err(self.refuse_old_copy(shard, epoch, from));
+        }
         copy_log(shard, from, &mut log, Some(end.len))?;
         let opened = self.open(shard)?;
         if LogEnd::from(opened.position()) != end {
@@ -306,9 +309,20 @@ impl Files {
         let mut opened = [opened];
         recover_all(&mut opened).map_err(|(_, e)| Problem::Other(e.to_string()))?;
         let [opened] = opened;
-        self.actors.add(opened, epoch)?;
+        if !self.actors.add(opened, epoch)? {
+            return Err(self.refuse_old_copy(shard, epoch, from));
+        }
         eprintln!("shard {} is here now", shard.0);
         Ok(())
+    }
+
+    /// `from` has given an old copy to this node, for example from a backup, while a third node has the
+    /// shard with the same epoch. This remembers that, so that nobody tries to take the copy again.
+    fn refuse_old_copy(&self, shard: ShardId, epoch: u64, from: &Link) -> Problem {
+        match self.change(|node| node.remove(shard, epoch)) {
+            Ok(()) => Problem::Other(format!("node {} only has an old copy of it", from.node)),
+            Err(e) => e.into(),
+        }
     }
 
     fn open(&self, shard: ShardId) -> Result<crate::ledger::FileShard, Problem> {
@@ -735,6 +749,40 @@ mod tests {
         mover.request(SHARD, 2, MoveRequest::Give, Responder::new(0, nobody));
         wait_until("the shard arrives", || new.has_shard(SHARD));
         new.open_account(account(1)).unwrap();
+    }
+
+    /// Lets `ledger` hear from `node` that the shard runs there.
+    fn hear_of_newer(ledger: &Ledger, node: u16, epoch: u64) {
+        let places = ledger.actors.places();
+        let link = places.link(node).unwrap();
+        let connection = tokio::sync::mpsc::unbounded_channel().0;
+        let keep = tokio::sync::oneshot::channel().0;
+        places.connected(link, connection.clone(), keep);
+        places.running_on(link, &connection, &[(SHARD, epoch)]);
+        places.disconnected(link, &connection);
+    }
+
+    #[test]
+    fn an_old_copy_is_not_taken_if_the_shard_has_run_elsewhere() {
+        let pair = Pair::new();
+        let new = pair.open(2);
+        hear_of_newer(&new, 1, 2);
+        let _old = pair.open(1);
+        let other = AccountId((1 << 16) + 1);
+        wait_until("they are connected", || new.account(other).is_ok());
+        let error = pair.cluster.move_shard(SHARD, 2).unwrap_err().to_string();
+        assert!(error.contains("only has an old copy"), "{error}");
+        assert!(!new.has_shard(SHARD));
+        assert_eq!(pair.holdings(2), []);
+    }
+
+    #[test]
+    fn an_old_copy_can_not_be_given_away() {
+        let pair = Pair::new();
+        let old = pair.open(1);
+        hear_of_newer(&old, 2, 2);
+        assert!(!old.has_shard(SHARD));
+        assert!(old.actors.stop(SHARD).is_none());
     }
 
     #[test]
