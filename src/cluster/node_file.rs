@@ -76,8 +76,9 @@ pub(crate) struct Holding {
     /// Set if the shard was given to another node, which has the shard from this epoch on. The files
     /// only stay until that node has them all.
     pub given: Option<Given>,
-    /// The numbers of all nodes with a copy, this one included. Empty if there is only this one, and
-    /// then nothing here is about Raft. Otherwise the epoch doesn't count, because the log has the
+    /// The numbers of all nodes that got a copy when this one did, itself included. The file with its
+    /// vote knows who has them now. Empty if only this node can have the shard, and then nothing here
+    /// is about Raft. Otherwise the epoch doesn't count, because the log has the
     /// terms, and the shard is never given away.
     pub copies: Vec<u16>,
 }
@@ -201,7 +202,7 @@ impl NodeFile {
         shards.map(|h| (h.shard, h.epoch)).collect()
     }
 
-    /// The shards that this node has a copy of, and the nodes with all copies.
+    /// The shards that this node has a copy of, and [`Holding::copies`].
     pub fn copies(&self) -> Vec<(ShardId, Vec<u16>)> {
         let shards = self.shards.iter().filter(|h| !h.copies.is_empty());
         shards.map(|h| (h.shard, h.copies.clone())).collect()

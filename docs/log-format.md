@@ -70,6 +70,7 @@ the Unix epoch and strictly increase within a shard.
 | 9 | Decided, which commits an attempt and makes the coordinator's part | number of the attempt (8), writes |
 | 10 | Attempts, which covers all numbers below its own | that number (8) |
 | 11 | Leader, with which a copy of the shard begins to lead | none |
+| 12 | Copies, which says on which nodes the copies of the shard are from now on | the nodes whose copies count, the nodes that are joining |
 
 - An attempt is the coordinating shard (2) and a number that this shard never uses twice (8). A shard
   logs "attempts" before it uses a number that the last such record doesn't cover, and goes on after
@@ -194,17 +195,33 @@ record posts nothing.
 If a frame of a copy differs from what the leader has at the same place, the copy cuts it and everything
 after it off. A confirmed frame can't be cut off, because a majority of the copies has it.
 
+A "copies" record is always alone in its frame. Each of its two lists is a count (2) and the numbers of the
+nodes (2 each). The new list counts as soon as the frame is in the log of a copy, and the one before it
+counts again if the frame is cut off. Only one node is different from the list before, and the next change
+has to wait until this one is confirmed. So any two majorities have a copy in common. A log that is restored
+from a backup has "leader" records instead, because the new database is on other nodes.
+
 ### The vote file
 
-`shard-NNNNN.vote` is what a copy has promised to the others. Without it, a copy could vote twice in one
-term, so it doesn't start if the file is missing or damaged. The file is always replaced as a whole.
+`shard-NNNNN.vote` is what a copy has promised to the others, and who they are. Without it, a copy could
+vote twice in one term, so it doesn't start if the file is missing or damaged. The file is always replaced
+as a whole. It stays when the copy is deleted, because the node may get another one later.
 
 | Bytes | Length | Contents |
 | --- | --- | --- |
 | 0 | 8 | `PONEGVOT` |
-| 8 | 4 | Version, 1 |
+| 8 | 4 | Version, 2 |
 | 12 | 16 | Database id |
 | 28 | 2 | Shard |
 | 30 | 8 | The highest term that the copy knows |
 | 38 | 8 | The copy that it voted for in this term, from 1, or 0 for none |
-| 46 | 4 | CRC-32 of everything before |
+| 46 | 8 | The last confirmed frame that says where the copies are, or 0 if they are where they were at first |
+| 54 | | Where they are, as in a "copies" record |
+| | 4 | CRC-32 of everything before |
+
+Version 1, from before copies could move, ends after the vote. The copies are then where the file
+[`NODE`](network-format.md#the-file-node) says.
+
+A new copy begins with an empty log and gets all frames from the leader. It doesn't vote for anybody until it
+has the frame with which it joined. An earlier copy on the same node may have confirmed other frames
+before that one, and this one must not forget them.

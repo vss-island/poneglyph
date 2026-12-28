@@ -465,9 +465,13 @@ impl<S: Storage> Log<S> {
     }
 
     /// Adds a frame that another copy of this log has, if it belongs here.
-    pub fn append_frame(&mut self, frame: &[u8]) -> Result<(), StorageError> {
+    pub fn append_frame(
+        &mut self,
+        frame: &[u8],
+        replay: &mut impl Replay,
+    ) -> Result<(), StorageError> {
         let end = self.chain.position.offset;
-        if self.chain.read(frame, &mut Ignore)? != Some(frame.len()) {
+        if self.chain.read(frame, replay)? != Some(frame.len()) {
             return Err(StorageError::Corrupt("a new frame isn't whole".into()));
         }
         self.epoch = self.chain.epoch;

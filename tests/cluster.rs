@@ -1,7 +1,7 @@
 //! Several real servers that keep one database together. They are killed, and the connections
 //! between them are cut or stall, while clients move money around.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream as StdStream};
@@ -101,6 +101,8 @@ struct Servers {
     nodes: Vec<Mutex<Node>>,
     /// The connection between each two nodes, with the numbers from 0.
     wires: BTreeMap<(usize, usize), watch::Sender<Wire>>,
+    /// Where an operator reaches each node, also after it was started again.
+    doors: Vec<SocketAddr>,
 }
 
 impl Servers {
@@ -128,6 +130,7 @@ impl Servers {
             dir: TempDir::new().unwrap(),
             nodes: Vec::new(),
             wires: BTreeMap::new(),
+            doors: Vec::new(),
         };
         let names: Vec<_> = (1..=count).map(|n| format!("node{n}:1")).collect();
         let file = generate(&names);
@@ -150,6 +153,16 @@ impl Servers {
                 tokio::spawn(proxy(listener, target, wire));
                 servers.wires.insert((from, to), sender);
             }
+        }
+        for node in &servers.nodes {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            servers.doors.push(listener.local_addr().unwrap());
+            let target = node.lock().unwrap().peers.clone();
+            // Nobody can cut this one.
+            tokio::spawn(async move {
+                let (_open, wire) = watch::channel(Wire::Works);
+                proxy(listener, target, wire).await;
+            });
         }
         for (node, file) in files.iter().enumerate() {
             fs::write(servers.cluster_file(node), file).unwrap();
@@ -260,13 +273,10 @@ impl Servers {
         }
     }
 
-    /// The cluster as an operator sees it, who doesn't go through the proxies. Nodes that are down
-    /// have an address where nobody listens.
+    /// The cluster as an operator sees it, whose connections always work.
     fn operator(&self) -> Cluster {
         let mut file = fs::read_to_string(self.cluster_file(0)).unwrap();
-        for (number, node) in (1..).zip(&self.nodes) {
-            let address = *node.lock().unwrap().peers.lock().unwrap();
-            let address = address.map_or(format!("127.0.0.1:{number}"), |a| a.to_string());
+        for (number, address) in (1..).zip(&self.doors) {
             let start = file.find(&format!("node {number} ")).unwrap();
             let end = start + file[start..].find('\n').unwrap();
             let shards = file[start..end].split(' ').nth(3).unwrap_or_default();
@@ -277,10 +287,27 @@ impl Servers {
     }
 
     async fn move_shard(&self, shard: u16, to: usize) -> Result<(), poneglyph::Error> {
+        self.operate(move |c| c.move_shard(ShardId(shard), to as u16 + 1))
+            .await
+    }
+
+    async fn move_copy(&self, shard: u16, from: usize, to: usize) -> Result<(), poneglyph::Error> {
+        let (from, to) = (from as u16 + 1, to as u16 + 1);
+        self.operate(move |c| c.move_copy(ShardId(shard), from, to))
+            .await
+    }
+
+    /// Does something as an operator, and waits until it is done.
+    async fn operate<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(Cluster) -> T + Send + 'static,
+    ) -> T {
         let cluster = self.operator();
-        let moved = move || cluster.move_shard(ShardId(shard), to as u16 + 1);
-        let moved = timeout(PATIENCE, tokio::task::spawn_blocking(moved)).await;
-        moved.expect("the shard doesn't arrive").unwrap()
+        let done = timeout(
+            4 * PATIENCE,
+            tokio::task::spawn_blocking(move || work(cluster)),
+        );
+        done.await.expect("it never ends").unwrap()
     }
 
     async fn connect(&self, node: usize) -> Client {
@@ -420,12 +447,15 @@ async fn pay(servers: Arc<Servers>, accounts: Vec<Uuid>, seed: u64, end: Instant
         // Nobody knows whether this happened if it fails, but it must not happen in part.
         let (from, to) = (random.below(6), random.below(6));
         if let (Some(connection), true) = (&client, from != to) {
+            // The new row says whether the UPDATE was made, and it must not be made twice.
             let sql = format!(
-                "UPDATE purses SET n = n + CASE id WHEN {to} THEN 1 ELSE -1 END
-                 WHERE id IN ({from}, {to})"
+                "INSERT INTO passed VALUES ('{}', {from}, {to});
+                 UPDATE purses SET n = n + CASE id WHEN {to} THEN 1 ELSE -1 END
+                 WHERE id IN ({from}, {to})",
+                Uuid::now_v7()
             );
-            match connection.execute(&sql, &[]).await {
-                Ok(count) => assert_eq!(count, 2),
+            match connection.batch_execute(&sql).await {
+                Ok(()) => {}
                 Err(e) => {
                     assert!(is_outage(&e), "{e:?}");
                     client = None;
@@ -538,11 +568,13 @@ async fn back_up(servers: Arc<Servers>, end: Instant) -> usize {
         }
         let new = TempDir::new().unwrap();
         let path = new.path().join("db");
-        let restored = tokio::task::spawn_blocking({
-            let (folder, path) = (folder.clone(), path.clone());
-            move || Backup::open(folder).unwrap().restore(path)
-        });
-        restored.await.unwrap().unwrap();
+        // This needs a process of its own. A server that this one starts at the same time would hold the lock
+        // of the new database for a moment.
+        let mut restore = Command::new(env!("CARGO_BIN_EXE_poneglyph"));
+        restore.arg("--restore").arg(&folder).arg(&path);
+        let restored = tokio::task::spawn_blocking(move || restore.output().unwrap());
+        let restored = restored.await.unwrap();
+        assert!(restored.status.success(), "{restored:?}");
         let mut command = Command::new(env!("CARGO_BIN_EXE_poneglyph"));
         command.args(["--listen", "127.0.0.1:0"]).arg(&path);
         let mut process = Running(command.stdout(Stdio::piped()).spawn().unwrap());
@@ -570,26 +602,33 @@ async fn back_up(servers: Arc<Servers>, end: Instant) -> usize {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn killed_nodes_and_broken_connections_lose_no_money() {
-    make_trouble(1, false).await;
+    make_trouble(3, 1, false).await;
 }
 
 /// Also moves shards from node to node all the time.
 #[tokio::test(flavor = "multi_thread")]
 async fn moving_shards_lose_no_money() {
-    make_trouble(1, true).await;
+    make_trouble(3, 1, true).await;
 }
 
 /// Every shard is on every node, and the lead goes from one to another all the time.
 #[tokio::test(flavor = "multi_thread")]
 async fn killed_nodes_and_broken_connections_lose_no_money_with_copies() {
-    make_trouble(3, false).await;
+    make_trouble(3, 3, false).await;
 }
 
-async fn make_trouble(copies: u16, with_moves: bool) {
-    let servers = Arc::new(Servers::start_with_copies(3, copies).await);
+/// Copies come and go, and the lead is handed over, while nodes and connections break.
+#[tokio::test(flavor = "multi_thread")]
+async fn moving_copies_lose_no_money() {
+    make_trouble(4, 3, true).await;
+}
+
+async fn make_trouble(count: usize, copies: u16, with_moves: bool) {
+    let servers = Arc::new(Servers::start_with_copies(count, copies).await);
     let accounts: Vec<_> = (0..6).map(|n| on_shard(n % SHARDS)).collect();
     let client = servers.connect(0).await;
-    let sql = "CREATE TABLE purses (id int PRIMARY KEY, n int);
+    let sql = "CREATE TABLE passed (id uuid PRIMARY KEY, giver int, taker int);
+               CREATE TABLE purses (id int PRIMARY KEY, n int);
                INSERT INTO purses VALUES (0, 100), (1, 100), (2, 100), (3, 100), (4, 100), (5, 100)";
     client.batch_execute(sql).await.unwrap();
 
@@ -608,8 +647,13 @@ async fn make_trouble(copies: u16, with_moves: bool) {
             let mut random = Random(7);
             let mut moved = 0;
             while with_moves && Instant::now() < end {
-                let (shard, to) = (random.below(SHARDS.into()) as u16, random.below(3));
-                match servers.move_shard(shard, to).await {
+                let shard = random.below(SHARDS.into()) as u16;
+                let (from, to) = (random.below(count), random.below(count));
+                let result = match copies > 1 && random.below(3) > 0 {
+                    true => servers.move_copy(shard, from, to).await,
+                    false => servers.move_shard(shard, to).await,
+                };
+                match result {
                     Ok(()) => moved += 1,
                     Err(e) => println!("{e}"),
                 }
@@ -622,8 +666,8 @@ async fn make_trouble(copies: u16, with_moves: bool) {
     let mut random = Random(Uuid::now_v7().as_u128() as u64);
     let mut trouble = 0;
     while Instant::now() < end {
-        let node = random.below(3);
-        let other = (node + 1 + random.below(2)) % 3;
+        let node = random.below(count);
+        let other = (node + 1 + random.below(count - 1)) % count;
         let pause = Duration::from_millis(random.below(1_000) as u64);
         servers.check_running();
         match trouble % 4 {
@@ -685,7 +729,7 @@ async fn make_trouble(copies: u16, with_moves: bool) {
         .map(|(id, balance)| format!("{id}|{balance}"))
         .collect();
     balances.sort();
-    for node in 0..3 {
+    for node in 0..count {
         // Transactions that nobody finished are given up soon, now that everything works.
         let start = Instant::now();
         loop {
@@ -710,6 +754,16 @@ async fn make_trouble(copies: u16, with_moves: bool) {
         let mut rows: Vec<_> = rows.split(' ').collect();
         rows.sort();
         assert!(rows == transfers, "node {} has other transfers", node + 1);
+        let mut purses = [100; 6];
+        let passed = text(&client, "SELECT giver, taker FROM passed").await;
+        for row in passed.unwrap().split(' ') {
+            let (giver, taker) = row.split_once('|').unwrap();
+            purses[giver.parse::<usize>().unwrap()] -= 1;
+            purses[taker.parse::<usize>().unwrap()] += 1;
+        }
+        let sql = "SELECT n FROM purses ORDER BY id";
+        let expected = purses.map(|n| n.to_string()).join(" ");
+        assert_eq!(text(&client, sql).await.unwrap(), expected);
     }
 }
 
@@ -847,20 +901,6 @@ async fn a_node_only_uses_its_own_directory() {
     let mut create = servers.command(0);
     create.arg("--create");
     fails(create, "already");
-
-    // It would count other votes than before.
-    let file = fs::read_to_string(servers.cluster_file(0)).unwrap();
-    let addresses = ["a:1", "b:1", "c:1"].map(String::from);
-    let copies = Cluster::generate_with_copies(&addresses, SHARDS, 3).unwrap();
-    let id = |file: &str| {
-        file.lines()
-            .find(|l| l.starts_with("database"))
-            .map(String::from)
-    };
-    let copies = copies.replace(&id(&copies).unwrap(), &id(&file).unwrap());
-    fs::write(servers.cluster_file(0), copies).unwrap();
-    fails(servers.command(0), "another number of copies");
-    fs::write(servers.cluster_file(0), file).unwrap();
 
     fs::rename(servers.data(0), servers.data(2)).unwrap();
     fails(servers.command(0), "add --create");
@@ -1414,13 +1454,13 @@ async fn a_node_that_is_cut_off_tells_nothing_old() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_damaged_copy_only_stops_itself() {
-    let servers = Servers::start_with_copies(3, 3).await;
+    let servers = start_with_spare_nodes(4, 3).await;
     let client = servers.connect(0).await;
-    let sql = "CREATE TABLE notes (id int PRIMARY KEY, n int);
-               INSERT INTO notes VALUES (1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0), (7, 0)";
+    let sql = "CREATE TABLE marks (id int PRIMARY KEY, n int);
+               INSERT INTO marks VALUES (1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0), (7, 0)";
     client.batch_execute(sql).await.unwrap();
     for n in 1..5 {
-        let sql = format!("UPDATE notes SET n = {n}");
+        let sql = format!("UPDATE marks SET n = {n}");
         text(&client, &sql).await.unwrap();
     }
     servers.kill(1);
@@ -1431,7 +1471,7 @@ async fn a_damaged_copy_only_stops_itself() {
     fs::write(&log, bytes).unwrap();
     servers.launch(1, &[]);
     let two = servers.connect(1).await;
-    wait_for(&two, "UPDATE notes SET n = n + 1").await;
+    wait_for(&two, "UPDATE marks SET n = n + 1").await;
     let said = fs::read_to_string(servers.log(1)).unwrap();
     assert!(
         said.contains("the copy of shard 0 on this node stops"),
@@ -1440,14 +1480,202 @@ async fn a_damaged_copy_only_stops_itself() {
     servers.check_running();
 
     // It still has a copy of the other shards, and shard 0 has two left.
-    for sql in ["UPDATE notes SET n = 9", "SELECT count(*) FROM notes"] {
+    for sql in ["UPDATE marks SET n = 9", "SELECT count(*) FROM marks"] {
         text(&two, sql).await.unwrap();
     }
     assert!(places(&servers).await[0].is_some_and(|node| node != 1));
     servers.kill(1);
-    wait_for(&client, "UPDATE notes SET n = 10").await;
-    let sql = "SELECT n FROM notes GROUP BY n";
+    wait_for(&client, "UPDATE marks SET n = 10").await;
+    let sql = "SELECT n FROM marks GROUP BY n";
     assert_eq!(text(&client, sql).await.unwrap(), "10");
+
+    // It gets a new copy after the damaged one has gone.
+    servers.launch(1, &[]);
+    servers.ready(1).await;
+    servers.move_copy(0, 1, 3).await.unwrap();
+    servers.move_copy(0, 3, 1).await.unwrap();
+    servers.kill(0);
+    let client = servers.connect(1).await;
+    wait_for(&client, "UPDATE marks SET n = 11").await;
+    assert_eq!(text(&client, sql).await.unwrap(), "11");
+}
+
+/// Which nodes have a copy of each shard, with the numbers from 0.
+async fn copies(servers: &Servers) -> Vec<Vec<usize>> {
+    let places = servers.operate(|cluster| cluster.shards()).await.unwrap();
+    let copies = places.into_iter().map(|place| {
+        assert_eq!(place.joining, []);
+        let copies = place.copies.unwrap_or_default();
+        copies.iter().map(|node| usize::from(*node) - 1).collect()
+    });
+    copies.collect()
+}
+
+/// Lets clients add rows until `work` is done, and checks that all rows are still there after that.
+async fn while_adding_rows(servers: &Arc<Servers>, first: usize, work: impl Future<Output = ()>) {
+    let (end, is_over) = watch::channel(false);
+    let writers = (0..4).map(|n| add_rows(servers.clone(), first + n, is_over.clone()));
+    let writers: Vec<_> = writers.map(tokio::spawn).collect();
+    work.await;
+    sleep(Duration::from_millis(200)).await;
+    end.send_replace(true);
+    let mut expected = Vec::new();
+    for writer in writers {
+        let (rows, longest) = writer.await.unwrap();
+        println!("{} rows, the longest took {longest:?}", rows.len());
+        expected.extend(rows);
+    }
+    let mut random = Random(0);
+    let client = loop {
+        if let Some(client) = connect_anywhere(servers, &mut random).await {
+            break client;
+        }
+    };
+    let sql = "SELECT id FROM notes";
+    wait_for(&client, sql).await;
+    let found = text(&client, sql).await.unwrap();
+    let found: BTreeSet<usize> = found.split(' ').map(|id| id.parse().unwrap()).collect();
+    assert!(expected.len() > 20);
+    assert!(expected.iter().all(|row| found.contains(row)));
+}
+
+/// Three nodes with all copies, and more without any.
+async fn start_with_spare_nodes(count: usize, copies: u16) -> Arc<Servers> {
+    let generate = |names: &[String]| {
+        let file = Cluster::generate_with_copies(&names[..3], SHARDS, copies).unwrap();
+        let spare = (4..).zip(&names[3..]);
+        let spare: String = spare
+            .map(|(n, name)| format!("node {n} {name}\n"))
+            .collect();
+        file.replacen("node 1 ", &format!("{spare}node 1 "), 1)
+    };
+    let servers = Servers::start_with(count, generate, |_| ()).await;
+    let sql = "CREATE TABLE notes (id int PRIMARY KEY, note text)";
+    text(&servers.connect(0).await, sql).await.unwrap();
+    Arc::new(servers)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_node_replaces_a_lost_one() {
+    let servers = start_with_spare_nodes(5, 3).await;
+    let all = usize::from(SHARDS);
+    // The nodes that have the copies. Each time, one is lost and another one takes its place.
+    for (round, (lost, new)) in [(0, 3), (1, 4)].into_iter().enumerate() {
+        let work = async {
+            sleep(Duration::from_millis(300)).await;
+            servers.kill(lost);
+            fs::remove_dir_all(servers.data(lost)).unwrap();
+            let (old, node) = (lost as u16 + 1, new as u16 + 1);
+            let replace = move |cluster: Cluster| cluster.replace_node(old, node);
+            assert_eq!(servers.operate(replace).await.unwrap(), all);
+            // Whoever isn't sure whether that worked can ask again.
+            assert_eq!(servers.operate(replace).await.unwrap(), 0);
+        };
+        while_adding_rows(&servers, 10_000 * round, work).await;
+        let expected: Vec<_> = (round + 1..round + 4).collect();
+        assert_eq!(copies(&servers).await, vec![expected; all]);
+    }
+    // Now these three are like any others.
+    let work = async {
+        servers.kill(2);
+        sleep(Duration::from_secs(3)).await;
+    };
+    while_adding_rows(&servers, 20_000, work).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_copy_becomes_several_and_one_again() {
+    let servers = start_with_spare_nodes(5, 1).await;
+    for (round, count) in [3, 5, 3, 1, 3].into_iter().enumerate() {
+        let work = async {
+            let set = move |cluster: Cluster| cluster.set_copies(count);
+            servers.operate(set).await.unwrap();
+            servers.operate(set).await.unwrap(); // Nothing is left to do.
+        };
+        while_adding_rows(&servers, 10_000 * round, work).await;
+        let copies = copies(&servers).await;
+        assert!(copies.iter().all(|c| c.len() == usize::from(count)));
+        let on = |node| copies.iter().filter(|c| c.contains(&node)).count();
+        let load: Vec<_> = (0..5).map(on).collect();
+        println!("{count} copies: {load:?}");
+        if count == 3 {
+            servers.kill(round % 5);
+            let work = sleep(Duration::from_secs(3));
+            while_adding_rows(&servers, 10_000 * round + 5_000, work).await;
+            servers.launch(round % 5, &[]);
+            servers.ready(round % 5).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_moves_and_leaves_nothing_behind() {
+    let servers = start_with_spare_nodes(4, 3).await;
+    let files = |node: usize| {
+        let files = fs::read_dir(servers.data(node)).unwrap();
+        let names = files.map(|f| f.unwrap().file_name().into_string().unwrap());
+        let mut names: Vec<_> = names.filter(|n| n.starts_with("shard-00002")).collect();
+        names.sort();
+        names
+    };
+    let kept = ["shard-00002", "shard-00002.log", "shard-00002.vote"];
+    let is_deleted = async |node| {
+        let start = Instant::now();
+        while files(node) != ["shard-00002.vote"] {
+            assert!(start.elapsed() < PATIENCE, "{:?}", files(node));
+            sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let work = async {
+        // First the lead goes to every node, and only those with a copy can have it.
+        for node in 0..3 {
+            servers.move_shard(2, node).await.unwrap();
+            assert_eq!(places(&servers).await[2], Some(node));
+        }
+        for (error, expected) in [
+            (servers.move_shard(2, 3).await, "node 4 has no copy of it"),
+            (servers.move_copy(2, 0, 1).await, "has a copy of it already"),
+            (servers.move_copy(2, 3, 1).await, ""),
+            (servers.move_copy(2, 0, 8).await, "has no node 9"),
+            (servers.move_copy(77, 0, 1).await, "there is no shard 77"),
+        ] {
+            match error {
+                Ok(()) => assert_eq!(expected, "", "there is nothing left to do"),
+                Err(e) => assert!(e.to_string().contains(expected), "{e}"),
+            }
+        }
+        // The leader goes. Then a node goes that is down, and only hears of it later.
+        servers.move_copy(2, 2, 3).await.unwrap();
+        assert_eq!(copies(&servers).await[2], [0, 1, 3]);
+        assert_eq!(files(3), kept);
+        is_deleted(2).await;
+        servers.kill(0);
+        servers.move_copy(2, 0, 2).await.unwrap();
+        assert_eq!(copies(&servers).await[2], [1, 2, 3]);
+        assert_eq!(files(0), kept);
+        servers.launch(0, &[]);
+        is_deleted(0).await;
+        // It comes back, and leaves again.
+        servers.move_copy(2, 1, 0).await.unwrap();
+        is_deleted(1).await;
+        servers.move_copy(2, 0, 1).await.unwrap();
+        is_deleted(0).await;
+    };
+    while_adding_rows(&servers, 0, work).await;
+    // After a restart, the nodes still know where everything is.
+    for node in 0..4 {
+        servers.kill(node);
+    }
+    for node in 0..4 {
+        servers.launch(node, &[]);
+    }
+    for node in 0..4 {
+        servers.ready(node).await;
+    }
+    let work = sleep(Duration::from_millis(500));
+    while_adding_rows(&servers, 10_000, work).await;
+    assert_eq!(copies(&servers).await[2], [1, 2, 3]);
+    servers.check_running();
 }
 
 /// Reads parts of a table in the order of its keys, through every node.
