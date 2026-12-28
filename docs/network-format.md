@@ -69,7 +69,7 @@ accept the other one, or why not. They refuse
 
 - another cluster, or a node that isn't in their cluster file,
 - a clock that differs from theirs by more than ten seconds,
-- a node with a shard that they have themselves or that they know on a third node,
+- a node with a shard that they have themselves or that they know on a third node, with the same epoch,
 - a node that was created again, or a copy that isn't the newest start of the node that they know. They
   write down each new start before they accept it. The one that is refused stops its shards.
 
