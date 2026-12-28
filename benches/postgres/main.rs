@@ -140,8 +140,7 @@ fn measure(
                 let mut times = Vec::new();
                 let mut confirmed = 0;
                 loop {
-                    let before = phase.load(Ordering::Relaxed);
-                    if before == DONE {
+                    if phase.load(Ordering::Relaxed) == DONE {
                         return Ok((times, confirmed));
                     }
                     let postings = (0..workload.batch)
@@ -155,7 +154,9 @@ fn measure(
                         return Err(io::Error::other(error));
                     }
                     confirmed += workload.batch as u64;
-                    if before == MEASURING && phase.load(Ordering::Relaxed) == MEASURING {
+                    // Counts all that end in time, whenever they began. Leaving some out would be
+                    // worse for the slower system.
+                    if phase.load(Ordering::Relaxed) == MEASURING {
                         times.push(time.as_micros() as u32);
                     }
                 }

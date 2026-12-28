@@ -33,7 +33,9 @@ use pgwire::messages::response::{EmptyQueryResponse, TransactionStatus};
 use pgwire::messages::simplequery::Query;
 use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
 
+use tokio::runtime::Handle;
 use tokio::sync::{Mutex, MutexGuard};
+use tokio::task::block_in_place;
 
 use crate::actor::STACK_SIZE;
 use crate::sql::error::{SqlError, code};
@@ -109,8 +111,26 @@ impl Connection {
     }
 }
 
-/// Ends only this connection if a statement panics.
-async fn catch_panic<T>(statement: impl Future<Output = T>) -> PgWireResult<T> {
+/// A prepared statement, and the length of its text.
+#[derive(Clone)]
+struct Statement {
+    prepared: Arc<Prepared>,
+    len: usize,
+}
+
+/// Statements with more bytes than this get a thread of their own. Reading this many takes a few
+/// milliseconds, and other clients of the thread wait that long.
+const LARGE_STATEMENT: usize = 8 << 10;
+
+/// Runs a statement whose text has `len` bytes. If it panics, only this connection ends.
+async fn run<T>(len: usize, statement: impl Future<Output = T>) -> PgWireResult<T> {
+    let statement = async {
+        if len > LARGE_STATEMENT {
+            block_in_place(|| Handle::current().block_on(statement))
+        } else {
+            statement.await
+        }
+    };
     let result = AssertUnwindSafe(statement).catch_unwind().await;
     result.map_err(|_| {
         let message = "the statement hit a bug, so its outcome is unknown";
@@ -176,7 +196,7 @@ impl SimpleQueryHandler for Connection {
         }
         client.set_state(PgWireConnectionState::QueryInProgress);
         let mut session = self.session(client.transaction_status()).await;
-        let (outcomes, error) = catch_panic(session.run_script(&query.query)).await?;
+        let (outcomes, error) = run(query.query.len(), session.run_script(&query.query)).await?;
         let status = transaction_status(&session);
         for outcome in outcomes {
             match response(outcome, &Format::UnifiedText)? {
@@ -212,7 +232,7 @@ impl SimpleQueryHandler for Connection {
 
 #[async_trait]
 impl ExtendedQueryHandler for Connection {
-    type Statement = Arc<Prepared>;
+    type Statement = Statement;
     type QueryParser = Self;
 
     fn query_parser(&self) -> Arc<Self> {
@@ -281,16 +301,17 @@ impl ExtendedQueryHandler for Connection {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let mut session = self.session(client.transaction_status()).await;
-        let run = async {
+        let statement = &portal.statement.statement;
+        let execute = async {
             match parameters(portal) {
-                Ok(params) => session.execute(&portal.statement.statement, &params).await,
+                Ok(params) => session.execute(&statement.prepared, &params).await,
                 Err(e) => {
                     session.fail();
                     Err(e)
                 }
             }
         };
-        let outcome = catch_panic(run).await?;
+        let outcome = run(statement.len, execute).await?;
         match outcome {
             Ok(outcome) => response(outcome, &portal.result_column_format),
             Err(e) => {
@@ -304,7 +325,7 @@ impl ExtendedQueryHandler for Connection {
 
 #[async_trait]
 impl QueryParser for Connection {
-    type Statement = Arc<Prepared>;
+    type Statement = Statement;
 
     async fn parse_sql<C>(
         &self,
@@ -326,20 +347,28 @@ impl QueryParser for Connection {
                 }
             }
         };
-        let prepared = catch_panic(prepare).await?;
-        Ok(Some(Arc::new(prepared.map_err(user_error)?)))
+        let prepared = run(sql.len(), prepare).await?;
+        Ok(Some(Statement {
+            prepared: Arc::new(prepared.map_err(user_error)?),
+            len: sql.len(),
+        }))
     }
 
-    fn get_parameter_types(&self, prepared: &Self::Statement) -> PgWireResult<Vec<PgType>> {
-        Ok(prepared.params.iter().map(|ty| pg_type(*ty)).collect())
+    fn get_parameter_types(&self, statement: &Self::Statement) -> PgWireResult<Vec<PgType>> {
+        Ok(statement
+            .prepared
+            .params
+            .iter()
+            .map(|ty| pg_type(*ty))
+            .collect())
     }
 
     fn get_result_schema(
         &self,
-        prepared: &Self::Statement,
+        statement: &Self::Statement,
         format: Option<&Format>,
     ) -> PgWireResult<Vec<FieldInfo>> {
-        let columns = prepared.columns().unwrap_or_default();
+        let columns = statement.prepared.columns().unwrap_or_default();
         let columns = columns.into_iter().map(|c| (c.name, c.ty));
         fields(columns, format.unwrap_or(&Format::UnifiedText)).map_err(user_error)
     }
@@ -388,8 +417,8 @@ fn formats(format: &Format, count: usize) -> Result<Vec<FieldFormat>, SqlError> 
     Ok((0..count).map(|i| format.format_for(i)).collect())
 }
 
-fn parameters(portal: &Portal<Arc<Prepared>>) -> Result<Vec<Value>, SqlError> {
-    let types = &portal.statement.statement.params;
+fn parameters(portal: &Portal<Statement>) -> Result<Vec<Value>, SqlError> {
+    let types = &portal.statement.statement.prepared.params;
     let count = portal.parameters.len();
     if count != types.len() {
         let expected = types.len();
