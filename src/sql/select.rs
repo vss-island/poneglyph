@@ -51,8 +51,8 @@ pub(crate) fn run(
             other => unreachable!("{other:?} is not a number"),
         },
     };
-    let limit = bound(&select.limit, "LIMIT", code::INVALID_LIMIT)?;
     let offset = bound(&select.offset, "OFFSET", "2201X")?.unwrap_or(0);
+    let limit = bound(&select.limit, "LIMIT", code::INVALID_LIMIT)?;
     if limit == Some(0) {
         return Ok(Vec::new());
     }

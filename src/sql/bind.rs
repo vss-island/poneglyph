@@ -105,12 +105,6 @@ impl Binder<'_> {
         Ok((self.convert(bound, ty, false)?, ty))
     }
 
-    /// Binds an expression that must have this type.
-    pub fn bind_as(&mut self, ast: &ast::Expr, ty: Type) -> Result<Expr, SqlError> {
-        let bound = self.bind(ast)?;
-        self.convert(bound, ty, false)
-    }
-
     pub fn bind_condition(&mut self, ast: &ast::Expr, clause: &str) -> Result<Expr, SqlError> {
         let bound = self.bind(ast)?;
         if let Some(ty) = bound.ty
@@ -176,6 +170,10 @@ impl Binder<'_> {
                         .into_iter()
                         .find(|t| *t == c || *t == ty);
                     wider.unwrap_or(Type::Int2)
+                }
+                // These compare the values with each other.
+                Some(c) if ["IN", "BETWEEN", "CASE/WHEN"].contains(&what) => {
+                    return Err(no_operator("=", Some(c), Some(ty)));
                 }
                 Some(c) => {
                     let message = format!("{what} types {c} and {ty} cannot be matched");
@@ -333,9 +331,17 @@ impl Binder<'_> {
                 pattern,
                 escape_char: None,
             } => {
+                let (text, pattern) = (self.bind(expr)?, self.bind(pattern)?);
+                if [text.ty, pattern.ty]
+                    .iter()
+                    .flatten()
+                    .any(|t| *t != Type::Text)
+                {
+                    return Err(no_operator("LIKE", text.ty, pattern.ty));
+                }
                 let like = Expr::Like {
-                    text: Box::new(self.bind_as(expr, Type::Text)?),
-                    pattern: Box::new(self.bind_as(pattern, Type::Text)?),
+                    text: Box::new(self.convert(text, Type::Text, false)?),
+                    pattern: Box::new(self.convert(pattern, Type::Text, false)?),
                     ignore_case: matches!(ast, ast::Expr::ILike { .. }),
                 };
                 boolean(negate(like, *negated))
@@ -593,9 +599,20 @@ impl Binder<'_> {
         }
         let name = function_name(&function.name).unwrap_or_default();
         let count = bound.len();
+        let types: Vec<_> = bound.iter().map(|e| type_name(e.ty)).collect();
+        let no_function = || {
+            let types = types.join(", ");
+            let message = format!("function {}({types}) does not exist", function.name);
+            SqlError::new(code::NO_FUNCTION, message)
+        };
         let mut call = |bound: Vec<Typed>, f, types: &[Type], result| {
             let args = bound.into_iter().zip(types);
-            let args = args.map(|(e, ty)| self.convert(e, *ty, false));
+            let args = args.map(|(e, ty)| {
+                self.convert(e, *ty, false).map_err(|e| match e.code {
+                    code::TYPE_MISMATCH => no_function(),
+                    _ => e,
+                })
+            });
             let args = args.collect::<Result<_, _>>()?;
             Ok(Typed::new(Expr::Call(f, args), result))
         };
@@ -625,15 +642,7 @@ impl Binder<'_> {
             ("current_database" | "current_catalog", 0) => text(super::catalog::DATABASE_NAME),
             ("current_schema", 0) => text("public"),
             ("current_user" | "session_user" | "user", 0) => text(super::USER),
-            _ => {
-                let types: Vec<_> = bound.iter().map(|e| type_name(e.ty)).collect();
-                let message = format!(
-                    "function {}({}) does not exist",
-                    function.name,
-                    types.join(", ")
-                );
-                Err(SqlError::new(code::NO_FUNCTION, message))
-            }
+            _ => Err(no_function()),
         }
     }
 
