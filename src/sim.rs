@@ -19,11 +19,12 @@ use crate::actor::read_scan;
 use crate::log::{Log, LogIdentity};
 use crate::pace::Pace;
 use crate::question::Answer;
-use crate::record::{Attempt, Entry, Record};
+use crate::record::{Attempt, Entry, Key, Record};
 use crate::shard::{Input, Output, PeerMessage, Scope, Shard};
+use crate::sql::catalog::{decode_row, encode_row};
 use crate::sql::select::{Running, Scan};
 use crate::sql::value::Value;
-use crate::state::State;
+use crate::state::{Row, State};
 use crate::storage::{Directory, Storage, StorageError, StoredFile};
 use crate::store::Direction;
 use crate::types::*;
@@ -381,26 +382,135 @@ impl Rng {
 /// Tokens index `Cluster::sent`.
 type Token = usize;
 
-/// Accounts and transfer ids are made with `on_shard`, so their last 16 bits are the shard itself.
-fn shard_of(id: AccountId) -> ShardId {
-    id.shard(u16::MAX)
+/// Rows that are only made, never changed.
+const ROWS: u32 = 0;
+/// One row for each account, which every payment replaces.
+const BALANCES: u32 = 1;
+/// One row for each payment and account.
+const ENTRIES: u32 = 2;
+/// Rows that a [`network::Payer`] moves around.
+const WALLETS: u32 = 3;
+
+/// Whole numbers, as they are in a row.
+fn numbers(numbers: &[i64]) -> Arc<[u8]> {
+    let values: Vec<_> = numbers.iter().map(|n| Value::Int(*n)).collect();
+    encode_row(&values)
 }
 
-fn transfer_id(shard: usize, local: u128) -> TransferId {
-    TransferId(account(shard, local).0)
+fn to_numbers(value: &[u8], count: usize) -> Vec<i64> {
+    int_values(&decode_row(value, count).unwrap())
 }
 
-fn one(transfer: Transfer) -> Transaction {
-    let mut transaction = Transaction::new();
-    transaction.transfer(transfer);
+fn int_values(values: &[Value]) -> Vec<i64> {
+    let ints = values.iter().map(|value| match value {
+        Value::Int(n) => *n,
+        other => panic!("{other:?} is not a whole number"),
+    });
+    ints.collect()
+}
+
+fn row_key(shard: usize, local: u64) -> RowKey {
+    RowKey {
+        table: ROWS,
+        place: shard as u16,
+        key: local.to_be_bytes().into(),
+    }
+}
+
+/// Makes a row. Its value says which one it is, so that a scan can tell.
+fn insert(shard: usize, local: u64, n: i64) -> Write {
+    Write::InsertRow {
+        key: row_key(shard, local),
+        value: numbers(&[shard as i64, local as i64, n]),
+    }
+}
+
+fn all_of(writes: impl Into<Vec<Write>>) -> Transaction {
+    Transaction {
+        writes: writes.into(),
+        ..Transaction::new()
+    }
+}
+
+/// The same, but each of the rows must be new.
+fn all_new(writes: impl Into<Vec<Write>>) -> Transaction {
+    let mut transaction = all_of(writes);
+    transaction.must_be_new = (0..transaction.len()).collect();
     transaction
 }
 
-fn transfers(transaction: &Transaction) -> impl Iterator<Item = &Transfer> {
-    transaction.writes.iter().filter_map(|w| match w {
-        Write::Transfer(t) => Some(t),
+/// The rows that a transaction makes in the tables where they stay as they are.
+fn made(transaction: &Transaction) -> impl Iterator<Item = (usize, &RowKey, &Arc<[u8]>)> {
+    let writes = transaction.writes.iter().enumerate();
+    writes.filter_map(|(index, write)| match write {
+        Write::InsertRow { key, value } if [ROWS, ENTRIES].contains(&key.table) => {
+            Some((index, key, value))
+        }
         _ => None,
     })
+}
+
+/// A shard, and a number on that shard.
+type Account = (usize, u64);
+
+fn balance_key((shard, local): Account) -> RowKey {
+    RowKey {
+        table: BALANCES,
+        ..row_key(shard, local)
+    }
+}
+
+/// What an account has, and how many payments it was part of.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Balance {
+    amount: i64,
+    payments: i64,
+}
+
+impl Balance {
+    fn store(self, (shard, local): Account) -> Arc<[u8]> {
+        numbers(&[shard as i64, local as i64, self.amount, self.payments])
+    }
+
+    fn load(row: &[i64]) -> (Account, Self) {
+        let [shard, local, amount, payments] = *row else {
+            panic!("{row:?} is not a balance");
+        };
+        ((shard as usize, local as u64), Self { amount, payments })
+    }
+}
+
+/// The rows of a table that a shard has, by key.
+fn rows_of(state: &State, table: u32) -> BTreeMap<Arc<[u8]>, Row> {
+    let all = RowRange::default();
+    let rows = state.rows(table, &all, Direction::Ascending);
+    rows.unwrap().map(Result::unwrap).collect()
+}
+
+/// What the entries on a shard add up to that were posted up to a time, by account.
+fn totals_at(state: &State, at: u64) -> BTreeMap<Account, Balance> {
+    let mut totals = BTreeMap::<Account, Balance>::new();
+    for row in rows_of(state, ENTRIES).values() {
+        let [shard, local, _, amount] = to_numbers(&row.value, 4)[..] else {
+            unreachable!("there are four")
+        };
+        if row.posted_at <= at {
+            let total = totals.entry((shard as usize, local as u64)).or_default();
+            total.amount += amount;
+            total.payments += 1;
+        }
+    }
+    totals
+}
+
+/// The balances that a shard has now, with the times when they were written.
+fn balances(state: &State) -> BTreeMap<Account, (u64, Balance)> {
+    let rows = rows_of(state, BALANCES);
+    let balances = rows.values().map(|row| {
+        let (account, balance) = Balance::load(&to_numbers(&row.value, 4));
+        (account, (row.posted_at, balance))
+    });
+    balances.collect()
 }
 
 /// What a read returned, or `None` if the disk failed. No other error is possible.
@@ -428,34 +538,20 @@ struct Cluster {
     sent: Vec<Transaction>,
     unanswered: HashMap<Token, Transaction>,
     answers: HashMap<Token, Result<CommitReceipt, Reject>>,
-    /// Transfers that a client was told are final, with the time it was given.
-    acknowledged: HashMap<TransferId, (Transfer, u64)>,
+    /// Rows that a client was told are there for good, with the time it was given.
+    acknowledged: BTreeMap<RowKey, u64>,
+    /// The newest balances that the clients know, with the times when they were written.
+    known: Arc<Mutex<BTreeMap<Account, (u64, Balance)>>>,
+    payments: usize,
     rejected: usize,
     /// Reads that ran and saw everything they should.
     reads: Arc<AtomicUsize>,
     /// What reads of the past have returned. It must stay true.
-    past: Arc<Mutex<Vec<(AccountId, u64, Totals)>>>,
+    past: Arc<Mutex<Vec<(Account, u64, Balance)>>>,
     crashes: usize,
 }
 
-const ACCOUNTS_PER_SHARD: u128 = 4;
-
-fn account(shard: usize, local: u128) -> AccountId {
-    AccountId(local << 16).on_shard(ShardId(shard as u16))
-}
-
-fn open_account(id: AccountId, limit: BalanceLimit) -> Input<Token> {
-    let mut transaction = Transaction::new();
-    transaction.open_account(Account {
-        id,
-        ledger: LedgerCode(1),
-        limit,
-    });
-    Input::Commit {
-        reply_to: usize::MAX,
-        transaction,
-    }
-}
+const ACCOUNTS_PER_SHARD: u64 = 4;
 
 impl Cluster {
     fn identity(&self, shard: usize) -> LogIdentity {
@@ -485,7 +581,9 @@ impl Cluster {
             sent: Vec::new(),
             unanswered: HashMap::new(),
             answers: HashMap::new(),
-            acknowledged: HashMap::new(),
+            acknowledged: BTreeMap::new(),
+            known: Arc::default(),
+            payments: 0,
             rejected: 0,
             reads: Arc::default(),
             past: Arc::default(),
@@ -496,16 +594,16 @@ impl Cluster {
         }
         c.start().unwrap();
         for (i, shard) in c.shards.iter_mut().enumerate() {
-            for local in 0..ACCOUNTS_PER_SHARD {
-                // The first account of a shard funds the others.
-                let limit = match local {
-                    0 => BalanceLimit::None,
-                    3 => BalanceLimit::CreditsWithinDebits,
-                    _ => BalanceLimit::DebitsWithinCredits,
-                };
-                let input = open_account(account(i, local), limit);
-                shard.step([input], 0).unwrap();
-            }
+            let open = |local| Write::InsertRow {
+                key: balance_key((i, local)),
+                value: Balance::default().store((i, local)),
+            };
+            let input = Input::Commit {
+                reply_to: usize::MAX,
+                transaction: all_of((0..ACCOUNTS_PER_SHARD).map(open).collect::<Vec<_>>()),
+            };
+            shard.step([input], 0).unwrap();
+            lock(&c.known).extend(balances(shard.state()));
         }
         c
     }
@@ -558,18 +656,19 @@ impl Cluster {
     fn on_reply(&mut self, sent: &Transaction, result: Result<CommitReceipt, Reject>) {
         let receipt = match result {
             Ok(receipt) => receipt,
-            // Says nothing about an earlier request with the same transfers or changes.
-            Err(Reject::ShardUnavailable(_) | Reject::RowChanged(_) | Reject::AlreadyExists(_)) => {
-                self.rejected += 1;
-                return;
-            }
             Err(e) => {
-                let known = transfers(sent)
-                    .filter(|t| self.acknowledged.get(&t.id).is_some_and(|(a, _)| a == *t));
-                assert!(
-                    known.count() < transfers(sent).count(),
-                    "a posted transaction was rejected: {e}"
-                );
+                let is_right = match e {
+                    Reject::ShardUnavailable(_) => true,
+                    Reject::RowChanged(i) => {
+                        matches!(&sent.writes[i], Write::ChangeRow { expected, .. } if expected.is_some())
+                    }
+                    Reject::AlreadyExists(i) => match &sent.writes[i] {
+                        Write::ChangeRow { expected, .. } => expected.is_none(),
+                        _ => sent.must_be_new.contains(&i),
+                    },
+                    _ => false,
+                };
+                assert!(is_right, "{e} is no reason to refuse {sent:?}");
                 self.rejected += 1;
                 return;
             }
@@ -579,12 +678,18 @@ impl Cluster {
             .iter()
             .map(|d| (d.index, d.posted_at))
             .collect();
-        for (index, write) in sent.writes.iter().enumerate() {
-            if let Write::Transfer(t) = write {
-                let at = earlier.get(&index).copied();
-                let entry = (*t, at.unwrap_or(receipt.posted_at));
-                let first = self.acknowledged.entry(t.id).or_insert(entry);
-                assert_eq!(*first, entry, "a retry got a different answer");
+        for (index, key, _) in made(sent) {
+            let at = earlier.get(&index).copied().unwrap_or(receipt.posted_at);
+            let first = self.acknowledged.entry(key.clone()).or_insert(at);
+            assert_eq!(*first, at, "a retry got a different answer");
+        }
+        for write in &sent.writes {
+            if let Write::ChangeRow { key, value, .. } = write
+                && key.table == BALANCES
+            {
+                let row = to_numbers(value.as_ref().unwrap(), 4);
+                learn(&self.known, receipt.posted_at, &row);
+                self.payments += 1;
             }
         }
     }
@@ -600,134 +705,159 @@ impl Cluster {
         });
     }
 
-    /// Asks for an account or a transfer. The answer must include everything confirmed so far.
+    /// Asks for a row. The answer must include everything confirmed so far.
     fn submit_read(&mut self) {
-        let known: BTreeMap<_, _> = self.acknowledged.iter().collect();
-        if known.is_empty() {
-            return;
-        }
-        let i = self.rng.below(known.len() as u64) as usize;
-        let transfer = known.into_values().nth(i).unwrap().0;
         let reads = Arc::clone(&self.reads);
         if self.rng.below(2) == 0 {
-            self.inboxes[shard_of(AccountId(transfer.id.0)).0 as usize].push_back(Input::Read {
-                scope: Scope::Transfer(transfer.id),
+            if self.acknowledged.is_empty() {
+                return;
+            }
+            let i = self.rng.below(self.acknowledged.len() as u64) as usize;
+            let (key, at) = self.acknowledged.iter().nth(i).unwrap();
+            let (key, at) = (key.clone(), *at);
+            self.inboxes[key.place as usize].push_back(Input::Read {
+                scope: Scope::Row(key.clone()),
                 run: Box::new(move |state: Result<&State, ShardId>, _: &Pace| {
                     let Ok(state) = state else { return None }; // It needed a shard that has stopped.
-                    let found = unless_failed(state.transfer(transfer.id))?;
-                    assert_eq!(found.unwrap().transfer, transfer, "a read missed it");
+                    let found = unless_failed(state.row(&key))?;
+                    assert_eq!(
+                        found.map(|r| r.posted_at),
+                        Some(at),
+                        "a read missed {key:?}"
+                    );
                     reads.fetch_add(1, Ordering::Relaxed);
                     None
                 }),
             });
             return;
         }
-        let id = transfer.credit;
-        if self.rng.below(2) == 0 {
+        let account = self.random_account();
+        self.ask_for_balance(account);
+    }
+
+    /// Reads a balance as it is now, or as it was at the last change that a client knows of.
+    fn ask_for_balance(&mut self, account: Account) {
+        let reads = Arc::clone(&self.reads);
+        let key = balance_key(account);
+        let (at, balance) = lock(&self.known)[&account];
+        if self.rng.below(3) == 0 {
             // Another transaction may still be on its way to the same account.
-            let at = self.acknowledged[&transfer.id].1;
             let past = Arc::clone(&self.past);
-            self.inboxes[shard_of(id).0 as usize].push_back(Input::Read {
-                scope: Scope::Past(id, at),
+            self.inboxes[account.0].push_back(Input::Read {
+                scope: Scope::Snapshot(at),
                 run: Box::new(move |state: Result<&State, ShardId>, _: &Pace| {
                     let Ok(state) = state else { return None }; // It needed a shard that has stopped.
-                    let totals = unless_failed(state.totals_at(id, at))?;
-                    lock(&past).push((id, at, totals.unwrap()));
+                    if !state.has_rows_at(at) {
+                        return None; // It has been too long.
+                    }
+                    let row = unless_failed(state.row_at(&key, at))?.expect("it was there");
+                    let (_, found) = Balance::load(&to_numbers(&row.value, 4));
+                    assert_eq!((row.posted_at, found), (at, balance));
+                    lock(&past).push((account, at, found));
                     reads.fetch_add(1, Ordering::Relaxed);
                     None
                 }),
             });
             return;
         }
-        let confirmed: u128 = self
-            .acknowledged
-            .values()
-            .filter(|(t, _)| t.credit == id)
-            .map(|(t, _)| t.amount)
-            .sum();
-        self.inboxes[shard_of(id).0 as usize].push_back(Input::Read {
-            scope: Scope::Account(id),
+        let known = Arc::clone(&self.known);
+        self.inboxes[account.0].push_back(Input::Read {
+            scope: Scope::Row(key.clone()),
             run: Box::new(move |state: Result<&State, ShardId>, _: &Pace| {
                 let Ok(state) = state else { return None }; // It needed a shard that has stopped.
-                let a = state.account(id).unwrap();
-                assert!(a.credits_posted >= confirmed, "a read missed a transfer");
+                let row = unless_failed(state.row(&key))?.expect("accounts stay");
+                let found = to_numbers(&row.value, 4);
+                assert!(row.posted_at >= at, "a read missed a payment");
+                assert!(Balance::load(&found).1.payments >= balance.payments);
+                learn(&known, row.posted_at, &found);
                 reads.fetch_add(1, Ordering::Relaxed);
                 None
             }),
         });
     }
 
+    fn random_shard(&mut self) -> usize {
+        self.rng.below(self.disks.len() as u64) as usize
+    }
+
+    fn random_account(&mut self) -> Account {
+        (self.random_shard(), self.rng.below(ACCOUNTS_PER_SHARD))
+    }
+
     fn random_transaction(&mut self) -> Transaction {
         if !self.sent.is_empty() && self.rng.below(4) == 0 {
             // A client that lost its answer sends the same transaction again.
             let i = self.rng.below(self.sent.len() as u64) as usize;
-            return self.sent[i].clone();
+            // Some rows get deleted, and must not come back like this.
+            let is_other = |w: &Write| matches!(w.key(), Key::Row(key) if key.table > ENTRIES);
+            if !self.sent[i].writes.iter().any(is_other) {
+                return self.sent[i].clone();
+            }
         }
-        let mut transaction = Transaction::new();
-        let shards = self.disks.len() as u64;
-        let unique = 1_000 + 10 * self.sent.len() as u128;
-        if self.rng.below(5) == 0 {
-            // Opens an account, funds it and spends some of that, all at once.
-            let shard = self.rng.below(shards) as usize;
-            let new = account(shard, unique);
-            transaction.open_account(Account {
-                id: new,
-                ledger: LedgerCode(1),
-                limit: BalanceLimit::DebitsWithinCredits,
-            });
-            let mut transfer = self.random_transfer(unique);
-            (transfer.credit, transfer.amount) = (new, 50);
-            transaction.transfer(transfer);
-            let mut transfer = self.random_transfer(unique + 1);
-            // Sometimes that is more than it has.
-            (transfer.debit, transfer.amount) = (new, 20 + self.rng.below(40) as u128);
-            transaction.transfer(transfer);
+        let unique = 1_000 + 10 * self.sent.len() as u64;
+        if self.rng.below(5) < 2 {
+            return self.random_payment(unique);
         }
-        for n in 0..self.rng.below(3) + u64::from(transaction.is_empty()) {
-            let transfer = self.random_transfer(unique + 2 + u128::from(n));
-            transaction.transfer(transfer);
+        let rows = 1 + self.rng.below(4);
+        let writes: Vec<_> = (0..rows).map(|n| self.random_row(unique + n)).collect();
+        match self.rng.below(3) {
+            0 => all_new(writes),
+            _ => all_of(writes),
         }
-        if self.rng.below(3) == 0 {
-            let key = RowKey {
-                table: 0,
-                place: self.rng.below(shards) as u16,
-                key: unique.to_le_bytes().into(),
-            };
-            let value = Arc::from(*b"order");
-            // The first write decides which shard coordinates.
-            let at = self.rng.below(2) as usize * transaction.len();
-            let row = Write::InsertRow { key, value };
-            transaction.writes.insert(at, row);
-        }
-        transaction
     }
 
-    fn random_transfer(&mut self, unique: u128) -> Transfer {
-        let shards = self.disks.len() as u64;
-        // Reusing an id for a different transfer is a client's mistake that must do no harm.
-        let reused = if self.rng.below(20) == 0 && !self.sent.is_empty() {
+    /// Makes a row, which mostly has a new key.
+    fn random_row(&mut self, unique: u64) -> Write {
+        let n = self.rng.below(100) as i64;
+        if self.rng.below(20) == 0 && !self.sent.is_empty() {
+            // Somebody else may have used the key for another row.
             let i = self.rng.below(self.sent.len() as u64) as usize;
-            transfers(&self.sent[i]).next().map(|t| t.id)
-        } else {
-            None
-        };
-        let id_shard = self.rng.below(shards) as usize;
-        let mut pick = || {
-            // One account id in 60 or so does not exist.
-            let local = self.rng.below(60);
-            let local = if local == 59 {
-                99
-            } else {
-                u128::from(local) % ACCOUNTS_PER_SHARD
-            };
-            account(self.rng.below(shards) as usize, local)
-        };
-        Transfer {
-            debit: pick(),
-            credit: pick(),
-            id: reused.unwrap_or(transfer_id(id_shard, unique)),
-            amount: u128::from(self.rng.below(100)),
+            let key = made(&self.sent[i]).map(|(_, key, _)| key);
+            if let Some(key) = key.into_iter().find(|key| key.table == ROWS) {
+                let local = u64::from_be_bytes((*key.key).try_into().unwrap());
+                return insert(key.place.into(), local, n);
+            }
         }
+        insert(self.random_shard(), unique, n)
+    }
+
+    /// Moves an amount between two accounts, from the balances that the clients know. It makes a row
+    /// for the payment and an entry for each account.
+    fn random_payment(&mut self, id: u64) -> Transaction {
+        let (from, mut to) = (self.random_account(), self.random_account());
+        if from == to {
+            to.1 = (to.1 + 1) % ACCOUNTS_PER_SHARD;
+        }
+        let amount = self.rng.below(100) as i64;
+        let mut writes = vec![insert(self.random_shard(), id, amount)];
+        for (account, amount) in [(from, -amount), (to, amount)] {
+            let (at, mut balance) = lock(&self.known)[&account];
+            balance.amount += amount;
+            balance.payments += 1;
+            writes.push(Write::ChangeRow {
+                key: balance_key(account),
+                expected: Some(at),
+                value: Some(balance.store(account)),
+            });
+            let (shard, local) = account;
+            writes.push(Write::InsertRow {
+                key: RowKey {
+                    table: ENTRIES,
+                    place: shard as u16,
+                    key: [local.to_be_bytes(), id.to_be_bytes()].concat().into(),
+                },
+                value: numbers(&[shard as i64, local as i64, id as i64, amount]),
+            });
+        }
+        // The first write decides which shard coordinates.
+        let first = self.rng.below(writes.len() as u64) as usize;
+        writes.rotate_left(first);
+        let mut transaction = all_of(writes);
+        if self.rng.below(2) == 0 {
+            let new = made(&transaction).map(|(index, ..)| index).collect();
+            transaction.must_be_new = new;
+        }
+        transaction
     }
 
     /// Lets one shard handle part of its inbox.
@@ -740,7 +870,6 @@ impl Cluster {
         }
         self.handle(shard, limit)?;
         let outputs = self.shards[shard].confirm();
-        self.check_limits(shard);
         self.deliver(shard, outputs);
         self.shards[shard].maintain()?;
         while self.shards[shard].has_work() && self.rng.below(3) == 0 {
@@ -760,17 +889,6 @@ impl Cluster {
         // Wall clocks sometimes go back, and each shard's is off by a different amount.
         self.now = self.now + self.rng.below(50) - 10;
         self.shards[shard].handle(inputs, self.now + 5_000 * shard as u64)
-    }
-
-    fn check_limits(&self, shard: usize) {
-        for a in self.shards[shard].state().accounts() {
-            let within = match a.account.limit {
-                BalanceLimit::None => true,
-                BalanceLimit::DebitsWithinCredits => a.debits_posted <= a.credits_posted,
-                BalanceLimit::CreditsWithinDebits => a.credits_posted <= a.debits_posted,
-            };
-            assert!(within, "{a:?}");
-        }
     }
 
     fn crash(&mut self) {
@@ -888,161 +1006,110 @@ impl Cluster {
     /// Checks a cluster with no work left against the transactions alone.
     fn check_settled(&self) {
         assert!(self.unanswered.is_empty(), "a client never got its answer");
-
-        // Collect the transfers, with the shards that have each one.
-        let mut posted = BTreeMap::<TransferId, (Transfer, u64, BTreeSet<ShardId>)>::new();
+        let mut found = BTreeMap::<RowKey, Row>::new();
         for (i, shard) in self.shards.iter().enumerate() {
-            assert_eq!(shard.state().summary().pending_holds, 0, "a hold was left");
-            for p in shard.state().transfers(None).unwrap().map(Result::unwrap) {
-                let entry = posted.entry(p.transfer.id).or_insert((
-                    p.transfer,
-                    p.posted_at,
-                    BTreeSet::new(),
-                ));
-                assert_eq!(
-                    (entry.0, entry.1),
-                    (p.transfer, p.posted_at),
-                    "the shards disagree"
-                );
-                entry.2.insert(ShardId(i as u16));
+            assert!(!shard.state().has_holds(), "a hold was left");
+            for table in [ROWS, ENTRIES] {
+                let rows = rows_of(shard.state(), table).into_iter();
+                found.extend(rows.map(|(key, row)| {
+                    let place = i as u16;
+                    (RowKey { table, place, key }, row)
+                }));
             }
         }
         self.check_timestamps();
-        let mut expected = HashMap::<AccountId, (u128, u128)>::new();
-        for (transfer, _, on) in posted.values() {
-            let parts = [transfer.debit, transfer.credit, AccountId(transfer.id.0)];
+        for (key, at) in &self.acknowledged {
+            let posted_at = found.get(key).map(|row| row.posted_at);
             assert_eq!(
-                *on,
-                parts.map(shard_of).into(),
-                "{transfer:?} is only partly posted"
+                posted_at,
+                Some(*at),
+                "an answer about {key:?} was taken back"
             );
-            expected.entry(transfer.debit).or_default().0 += transfer.amount;
-            expected.entry(transfer.credit).or_default().1 += transfer.amount;
         }
-        self.check_whole(&posted);
-        for (id, (transfer, at)) in &self.acknowledged {
-            let found = posted.get(id).map(|p| (p.0, p.1));
-            assert_eq!(found, Some((*transfer, *at)), "an answer was taken back");
-        }
-        for shard in &self.shards {
-            for a in shard.state().accounts() {
-                let want = expected.get(&a.account.id).copied().unwrap_or_default();
-                assert_eq!((a.debits_posted, a.credits_posted), want, "{a:?}");
-                assert_eq!((a.debits_pending, a.credits_pending), (0, 0));
-            }
-        }
-        self.check_histories(&posted);
+        self.check_whole(&found);
+        self.check_balances();
     }
 
-    /// Compares each account's history with a sorted list of all transfers.
-    fn check_histories(&self, posted: &BTreeMap<TransferId, (Transfer, u64, BTreeSet<ShardId>)>) {
-        let mut expected = BTreeMap::<AccountId, Vec<PostedTransfer>>::new();
-        for (transfer, posted_at, _) in posted.values() {
-            for id in [transfer.debit, transfer.credit] {
-                expected.entry(id).or_default().push(PostedTransfer {
-                    transfer: *transfer,
-                    posted_at: *posted_at,
-                });
+    /// Each balance must be what its entries add up to. So no payment was lost, made twice or made only
+    /// in part.
+    fn check_balances(&self) {
+        let mut sum = 0;
+        for (i, shard) in self.shards.iter().enumerate() {
+            let mut totals = totals_at(shard.state(), u64::MAX);
+            let balances = balances(shard.state());
+            assert_eq!(balances.len() as u64, ACCOUNTS_PER_SHARD);
+            for (account, (at, balance)) in balances {
+                assert_eq!(account.0, i);
+                let total = totals.remove(&account).unwrap_or_default();
+                assert_eq!(balance, total, "the balance of {account:?} is wrong");
+                assert!(at >= lock(&self.known)[&account].0);
+                sum += balance.amount;
             }
+            assert!(totals.is_empty(), "nobody has these entries: {totals:?}");
         }
-        let mut totals_at = BTreeMap::<(AccountId, u64), Totals>::new();
-        for shard in &self.shards {
-            let state = shard.state();
-            for a in state.accounts() {
-                let id = a.account.id;
-                let read = |first, last, direction| -> Vec<_> {
-                    let history = state.history(id, first, last, direction);
-                    history.map(Result::unwrap).collect()
-                };
-                let all = read(0, u64::MAX, Direction::Ascending);
-                let mut totals = Totals::default();
-                for entry in &all {
-                    let t = &entry.transfer.transfer;
-                    totals.debits_posted += if t.debit == id { t.amount } else { 0 };
-                    totals.credits_posted += if t.credit == id { t.amount } else { 0 };
-                    assert_eq!(entry.totals, totals, "wrong totals in the history of {id}");
-                    totals_at.insert((id, entry.transfer.posted_at), totals);
-                }
-                let mut found: Vec<_> = all.iter().map(|e| e.transfer).collect();
-                assert!(found.is_sorted_by_key(|t| t.posted_at));
-                let mut want = expected.remove(&id).unwrap_or_default();
-                let key = |t: &PostedTransfer| (t.posted_at, t.transfer.id);
-                found.sort_by_key(key);
-                want.sort_by_key(key);
-                assert_eq!(found, want, "the history of {id} is wrong");
-
-                // Any part of it, in both directions.
-                if let (Some(a), Some(b)) = (all.get(all.len() / 3), all.get(all.len() / 2)) {
-                    let (first, last) = (a.transfer.posted_at, b.transfer.posted_at);
-                    let mut part = all.clone();
-                    part.retain(|e| (first..=last).contains(&e.transfer.posted_at));
-                    assert_eq!(read(first, last, Direction::Ascending), part);
-                    part.reverse();
-                    assert_eq!(read(first, last, Direction::Descending), part);
-                    let before = state.totals_at(id, first - 1).unwrap();
-                    let earlier = totals_at.range((id, 0)..(id, first)).next_back();
-                    let want = (a_opened(state, id) < first)
-                        .then(|| earlier.map(|(_, t)| *t).unwrap_or_default());
-                    assert_eq!(before, want);
-                }
-            }
-        }
-        assert!(expected.is_empty());
-        for (id, at, totals) in lock(&self.past).iter() {
-            assert_eq!(totals_at[&(*id, *at)], *totals, "the past of {id} changed");
+        assert_eq!(sum, 0, "a payment has only one side");
+        for (account, at, balance) in lock(&self.past).iter() {
+            let totals = totals_at(self.shards[account.0].state(), *at);
+            let total = totals.get(account).copied().unwrap_or_default();
+            assert_eq!(total, *balance, "the past of {account:?} changed");
         }
     }
-}
 
-fn a_opened(state: &State, id: AccountId) -> u64 {
-    state.account(id).unwrap().opened_at
-}
-
-impl Cluster {
-    /// Every transaction must be posted as a whole or not at all.
-    fn check_whole(&self, posted: &BTreeMap<TransferId, (Transfer, u64, BTreeSet<ShardId>)>) {
-        let mut users = HashMap::<TransferId, Vec<&Transaction>>::new();
-        for transaction in &self.sent {
-            for t in transfers(transaction) {
-                let users = users.entry(t.id).or_default();
-                if !users.contains(&transaction) {
-                    users.push(transaction);
-                }
-            }
-        }
-        for (transfer, ..) in posted.values() {
-            let sent = users[&transfer.id]
-                .iter()
-                .any(|u| transfers(u).any(|t| t == transfer));
-            assert!(sent, "nobody sent {transfer:?}");
-        }
-        for transaction in &self.sent {
-            // If an id is also in another transaction, that one may have posted its transfer.
-            if transfers(transaction).any(|t| users[&t.id].len() > 1) {
+    /// Every transaction must be made as a whole or not at all.
+    fn check_whole(&self, found: &BTreeMap<RowKey, Row>) {
+        // Who wants to make each row, and with which values. The same transaction counts once.
+        let mut different = Vec::<(&Transaction, Vec<Token>)>::new();
+        let mut users = HashMap::<&RowKey, BTreeSet<usize>>::new();
+        for (token, transaction) in self.sent.iter().enumerate() {
+            let Some((_, first, _)) = made(transaction).next() else {
+                continue;
+            };
+            let mut known = users.get(first).into_iter().flatten().copied();
+            if let Some(i) = known.find(|i| different[*i].0 == transaction) {
+                different[i].1.push(token);
                 continue;
             }
-            let times: BTreeSet<Option<u64>> = transfers(transaction)
-                .map(|t| posted.get(&t.id).map(|p| p.1))
-                .collect();
-            assert!(times.len() <= 1, "{transaction:?} is only partly posted");
-            if times.is_empty() {
-                continue; // It has no transfers to compare with.
+            for (_, key, _) in made(transaction) {
+                users.entry(key).or_default().insert(different.len());
             }
-            for write in &transaction.writes {
-                let made_at = match write {
-                    Write::OpenAccount(a) => {
-                        let shard = &self.shards[shard_of(a.id).0 as usize];
-                        shard.state().account(a.id).map(|a| a.opened_at)
+            different.push((transaction, vec![token]));
+        }
+        for (key, row) in found {
+            let mut users = users[key].iter().flat_map(|i| made(different[*i].0));
+            assert!(
+                users.any(|(_, k, value)| (k, value) == (key, &row.value)),
+                "nobody sent {key:?} like this"
+            );
+        }
+        for (transaction, tokens) in different {
+            let answers = || tokens.iter().map(|token| self.answers.get(token));
+            for receipt in answers().flatten().flatten() {
+                for (index, key, value) in made(transaction) {
+                    if !receipt.duplicates.iter().any(|d| d.index == index) {
+                        assert_eq!(found[key].value, *value, "{key:?} has another value");
                     }
-                    Write::InsertRow { key, .. } => {
-                        let shard = &self.shards[key.place as usize];
-                        shard.state().row(key).unwrap().map(|r| r.posted_at)
-                    }
-                    _ => continue,
-                };
-                assert_eq!(BTreeSet::from([made_at]), times, "{transaction:?}");
+                }
+            }
+            // If a key is also in another transaction, that one may have made the row.
+            if made(transaction).any(|(_, key, _)| users[key].len() > 1) {
+                continue;
+            }
+            let times = made(transaction).map(|(_, key, _)| found.get(key).map(|r| r.posted_at));
+            let times: BTreeSet<Option<u64>> = times.collect();
+            assert_eq!(times.len(), 1, "{transaction:?} is only partly made");
+            if answers().all(|a| matches!(a, Some(Err(_)))) {
+                assert!(times.contains(&None), "it was refused: {transaction:?}");
             }
         }
+    }
+}
+
+/// Remembers a balance, unless a newer one is known.
+fn learn(known: &Mutex<BTreeMap<Account, (u64, Balance)>>, at: u64, row: &[i64]) {
+    let (account, balance) = Balance::load(row);
+    let mut known = lock(known);
+    if known.get(&account).is_none_or(|(newest, _)| *newest < at) {
+        known.insert(account, (at, balance));
     }
 }
 
@@ -1054,13 +1121,13 @@ fn seeds(count: u64) -> Range<u64> {
 }
 
 #[test]
-fn random_crashes_never_lose_or_repeat_a_transfer() {
-    let (mut acknowledged, mut cross_shard, mut rejected, mut crashes) = (0, 0, 0, 0);
-    let (mut several, mut reads, mut rows, mut runs) = (0, 0, 0, 0);
+fn random_crashes_never_lose_or_repeat_a_change() {
+    let (mut acknowledged, mut payments, mut rejected, mut crashes) = (0, 0, 0, 0);
+    let (mut cross_shard, mut reads, mut runs) = (0, 0, 0);
     for seed in seeds(400) {
         let shards = 1 + seed as usize % 4;
         println!("seed {seed}"); // Shown only if the test fails.
-        // From a few transfers to a few hundred.
+        // From a few rows to a few hundred.
         let mut c = Cluster::with_memory(seed, shards, 500 << (seed % 8));
         for _ in 0..12 {
             c.run_until_crash();
@@ -1094,45 +1161,31 @@ fn random_crashes_never_lose_or_repeat_a_transfer() {
             }
         }
         acknowledged += c.acknowledged.len();
-        cross_shard += c
-            .acknowledged
-            .values()
-            .filter(|(t, _)| shard_of(t.debit) != shard_of(t.credit))
+        cross_shard += (0..c.sent.len())
+            .filter(|token| matches!(c.answers.get(token), Some(Ok(_))))
+            .map(|token| c.sent[token].writes.iter())
+            .filter(|w| w.clone().any(|a| w.clone().any(|b| place(a) != place(b))))
             .count();
+        payments += c.payments / 2;
         rejected += c.rejected;
         crashes += c.crashes;
         reads += c.reads.load(Ordering::Relaxed);
-        let states = c.shards.iter().map(|s| s.state());
-        rows += states
-            .map(|s| {
-                s.rows(0, &RowRange::default(), Direction::Ascending)
-                    .unwrap()
-                    .count()
-            })
-            .sum::<usize>();
-        several += c
-            .sent
-            .iter()
-            .filter(|t| t.len() > 1 && transfers(t).all(|t| c.acknowledged.contains_key(&t.id)))
-            .count();
     }
-    println!("{crashes} crashes, {acknowledged} transfers, {cross_shard} cross-shard");
-    println!("{several} transactions with several writes, {rejected} rejected, {reads} reads");
-    println!("{rows} rows, up to {runs} runs");
+    println!("{crashes} crashes, {acknowledged} rows, {payments} payments, {rejected} refused");
+    println!("{cross_shard} transactions across shards, {reads} reads, up to {runs} runs");
     // Guards against a change that quietly stops the simulation from testing anything.
-    assert!(crashes >= 4_000 && cross_shard > 10_000 && rejected > 1_000);
-    assert!(several > 5_000 && reads > 5_000 && rows > 2_000 && runs > 5);
+    assert!(crashes >= 4_000 && cross_shard > 5_000 && rejected > 1_000);
+    assert!(acknowledged > 20_000 && payments > 2_000 && reads > 5_000 && runs > 5);
 }
 
-/// Crashes one cross-shard transfer at every disk operation, with every mix of what survives.
+fn place(write: &Write) -> ShardId {
+    write.key().shard(u16::MAX)
+}
+
+/// Crashes one transaction across shards at every disk operation, with every mix of what survives.
 #[test]
-fn a_cross_shard_transfer_is_whole_after_a_crash_at_any_point() {
-    let transfer = Transfer {
-        id: transfer_id(0, 1),
-        debit: account(0, 0),
-        credit: account(1, 1),
-        amount: 10,
-    };
+fn a_transaction_is_whole_after_a_crash_at_any_point() {
+    let transaction = |local| all_of([insert(0, local, 10), insert(1, local, 10)]);
     // Three records are written, each with a write and a sync. The first attempt after a restart also
     // needs a record for its number.
     let operations = [(true, 8), (false, 6)];
@@ -1142,15 +1195,11 @@ fn a_cross_shard_transfer_is_whole_after_a_crash_at_any_point() {
         for seed in 0..50 {
             let mut c = Cluster::new(seed, 2);
             if !is_first {
-                c.submit(one(Transfer {
-                    id: transfer_id(0, 2),
-                    credit: account(1, 2),
-                    ..transfer
-                }));
+                c.submit(transaction(2));
                 c.drain();
             }
             c.set_fuse(Some(operation));
-            c.submit(one(transfer));
+            c.submit(transaction(1));
             let mut result = Ok(());
             while result.is_ok()
                 && let Some(shard) = c.inboxes.iter().position(|i| !i.is_empty())
@@ -1163,46 +1212,31 @@ fn a_cross_shard_transfer_is_whole_after_a_crash_at_any_point() {
             c.start().unwrap();
             c.drain();
             c.check_settled();
-            match c.shards[0].state().transfer(transfer.id).unwrap() {
+            match c.shards[0].state().row(&row_key(0, 1)).unwrap() {
                 Some(_) => posted += 1,
                 None => dropped += 1,
             }
-            // Whatever happened, sending it again leaves it posted exactly once.
-            c.submit(one(transfer));
+            // Whatever happened, sending it again leaves it made exactly once.
+            c.submit(transaction(1));
             c.drain();
             c.check_settled();
-            assert_eq!(
-                c.shards[1]
-                    .state()
-                    .account(transfer.credit)
-                    .unwrap()
-                    .credits_posted,
-                10
-            );
+            assert!(c.acknowledged.contains_key(&row_key(1, 1)));
         }
     }
     assert!(posted > 0 && dropped > 0);
 }
 
-/// Two transactions that share ids can each hold what the other needs. They must not both post, and
+/// Two transactions that share keys can each hold what the other needs. They must not both be made, and
 /// neither may be left half done or waiting.
 #[test]
-fn transactions_that_share_ids_do_not_mix() {
+fn transactions_that_share_keys_do_not_mix() {
     for seed in 0..50 {
         let mut c = Cluster::new(seed, 3);
-        let transfer = |id, amount| Transfer {
-            id,
-            debit: account(2, 0),
-            credit: account(1, 1),
-            amount,
-        };
-        let ids = [transfer_id(0, 5), transfer_id(1, 5)];
-        for (amount, ids) in [(10, ids), (20, [ids[1], ids[0]])] {
-            let mut transaction = Transaction::new();
-            for id in ids {
-                transaction.transfer(transfer(id, amount));
-            }
-            c.submit(transaction);
+        for (n, shards) in [(10, [0, 1]), (20, [1, 0])] {
+            let shared = shards.map(|shard| insert(shard, 5, n));
+            let mut writes = shared.to_vec();
+            writes.push(insert(2, n as u64, n));
+            c.submit(all_new(writes));
         }
         c.step(0, 1).unwrap(); // Both coordinators hold their own part.
         c.step(1, 1).unwrap();
@@ -1211,68 +1245,42 @@ fn transactions_that_share_ids_do_not_mix() {
             c.step(shard, 1).unwrap();
         }
         c.check_settled();
-        assert_eq!((c.acknowledged.len(), c.rejected), (2, 1));
-        // Sent again, both get the same answer as before.
+        assert_eq!((c.acknowledged.len(), c.rejected), (3, 1));
+        // Sent again, neither is made.
         for i in 0..2 {
             let again = c.sent[i].clone();
             c.submit(again);
         }
         c.drain();
         c.check_settled();
-        assert_eq!((c.acknowledged.len(), c.rejected), (2, 2));
+        assert_eq!((c.acknowledged.len(), c.rejected), (3, 3));
     }
 }
 
-/// A transaction can include changes that were already made by another one.
+/// A transaction can include rows that were already made by another one.
 #[test]
-fn duplicates_are_left_out_and_the_rest_posts() {
+fn duplicates_are_left_out_and_the_rest_is_made() {
     let mut c = Cluster::new(1, 3);
-    // The debit account can only pay for the first transfer once.
-    let wallet = account(1, 1);
-    let fund = Transfer {
-        id: transfer_id(1, 1),
-        debit: account(1, 0),
-        credit: wallet,
-        amount: 10,
-    };
-    let spend = |id| Transfer {
-        id,
-        debit: wallet,
-        credit: account(2, 0),
-        amount: 10,
-    };
-    c.submit(one(fund));
+    c.submit(all_of([insert(2, 2, 10)]));
     c.drain();
-    c.submit(one(spend(transfer_id(2, 2))));
-    c.drain();
-    let (first, second) = (transfer_id(0, 3), transfer_id(0, 4));
-    let mut transaction = one(Transfer {
-        id: first,
-        debit: account(0, 0),
-        credit: wallet,
-        amount: 10,
-    });
-    transaction.transfer(spend(transfer_id(2, 2)));
-    transaction.transfer(spend(second));
-    c.submit(transaction);
+    c.submit(all_of([
+        insert(0, 3, 10),
+        insert(2, 2, 20),
+        insert(0, 4, 10),
+    ]));
     c.drain();
     c.check_settled();
-    assert_eq!((c.acknowledged.len(), c.rejected), (4, 0));
-    let times = [transfer_id(2, 2), first, second].map(|id| c.acknowledged[&id].1);
+    assert_eq!((c.acknowledged.len(), c.rejected), (3, 0));
+    let times = [(2, 2), (0, 3), (0, 4)].map(|(s, n)| c.acknowledged[&row_key(s, n)]);
     assert!(times[0] < times[1] && times[1] == times[2]);
 }
 
 /// A shard that stops must not leave clients of other shards waiting.
 #[test]
-fn a_stopped_peer_calls_off_undecided_transfers() {
+fn a_stopped_peer_calls_off_undecided_transactions() {
     let mut c = Cluster::new(1, 2);
-    let transfer = Transfer {
-        id: transfer_id(0, 1),
-        debit: account(0, 0),
-        credit: account(1, 1),
-        amount: 10,
-    };
-    c.submit(one(transfer));
+    let transaction = |local| all_of([insert(0, local, 10), insert(1, local, 10)]);
+    c.submit(transaction(1));
     c.step(0, 1).unwrap();
     // Shard 1 logs its hold, then stops before its vote is sent.
     let prepare = c.inboxes[1].pop_front().unwrap();
@@ -1285,37 +1293,28 @@ fn a_stopped_peer_calls_off_undecided_transfers() {
     ));
     c.shards[1].step([prepare], 0).unwrap();
     c.inboxes[0].push_back(Input::PeerStopped(ShardId(1)));
-    c.submit(one(Transfer {
-        id: transfer_id(0, 2),
-        ..transfer
-    }));
+    c.submit(transaction(2));
     while !c.inboxes[0].is_empty() {
         c.step(0, 1).unwrap();
     }
     c.inboxes[1].clear(); // Nobody reads its mail.
     assert_eq!(c.rejected, 2);
     // Shard 0 can't settle this hold, so a read that needs to know must fail instead of waiting.
-    let result = Arc::new(std::sync::Mutex::new(Vec::new()));
-    for scope in [
-        Scope::Account(transfer.credit),
-        Scope::Transfer(transfer.id),
-        Scope::Unsettled,
-    ] {
+    let result = Arc::new(Mutex::new(Vec::new()));
+    for scope in [Scope::Row(row_key(1, 1)), Scope::All, Scope::Unsettled] {
         let result = Arc::clone(&result);
         let run = Box::new(move |state: Result<&State, ShardId>, _: &Pace| {
-            result.lock().unwrap().push(state.err());
+            lock(&result).push(state.err());
             None
         });
         c.shards[1].step([Input::Read { scope, run }], 0).unwrap();
     }
-    assert!(result.lock().unwrap().is_empty() || result.lock().unwrap().len() == 1);
+    assert_eq!(*lock(&result), [None]);
     let stopped = Input::PeerStopped(ShardId(0));
     c.shards[1].step([stopped], 0).unwrap();
-    let mut seen = result.lock().unwrap().clone();
-    seen.sort();
-    assert_eq!(seen, [None, Some(ShardId(0)), Some(ShardId(0))]);
+    assert_eq!(*lock(&result), [None, Some(ShardId(0)), Some(ShardId(0))]);
     // After a restart, shard 1 asks about its hold and releases it.
-    assert_eq!(c.shards[1].state().summary().pending_holds, 1);
+    assert!(c.shards[1].state().has_holds());
     c.start().unwrap();
     c.drain();
     c.check_settled();
@@ -1325,20 +1324,18 @@ fn a_stopped_peer_calls_off_undecided_transfers() {
 #[test]
 fn a_question_about_an_old_attempt_gets_its_own_answer() {
     let mut c = Cluster::new(1, 2);
-    let missing = account(1, 50);
-    let transfer = Transfer {
-        id: transfer_id(0, 1),
-        debit: account(0, 0),
-        credit: missing,
-        amount: 10,
+    // Fails as long as the balance is another one.
+    let account = (1, 0);
+    let (at, balance) = lock(&c.known)[&account];
+    let change = |expected| Write::ChangeRow {
+        key: balance_key(account),
+        expected: Some(expected),
+        value: Some(balance.store(account)),
     };
-    c.submit(one(transfer));
+    c.submit(all_of([insert(0, 1, 10), change(at + 1)]));
     c.drain();
     assert_eq!(c.rejected, 1);
-
-    let input = open_account(missing, BalanceLimit::None);
-    c.shards[1].step([input], 0).unwrap();
-    c.submit(one(transfer));
+    c.submit(all_of([insert(0, 1, 10), change(at)]));
     c.drain();
     c.check_settled();
     assert_eq!(c.acknowledged.len(), 1);
@@ -1367,38 +1364,33 @@ fn a_question_about_an_old_attempt_gets_its_own_answer() {
 /// other attempt may get its number, because a participant can still hold a part of it.
 #[test]
 fn a_forgotten_attempt_is_not_mistaken_for_a_later_one() {
-    let transfer = |local, amount| Transfer {
-        id: transfer_id(0, local),
-        debit: account(0, 0),
-        credit: account(1, local % 3),
-        amount,
-    };
+    let transaction = |local| all_of([insert(0, local, 1), insert(1, local, 1)]);
     // How many attempts there were before, some of them in an earlier run.
     for before in 0..2 * 8 + 2 {
-        let mut c = Cluster::new(before as u64, 2);
+        let mut c = Cluster::new(before, 2);
         for local in 0..before {
-            c.submit(one(transfer(100 + local, 1)));
+            c.submit(transaction(100 + local));
             c.drain();
             if local == 3 {
                 c.start().unwrap();
                 c.drain();
             }
         }
-        c.submit(one(transfer(1, 1_000)));
+        c.submit(transaction(1));
         c.step(0, 1).unwrap();
         c.step(1, 1).unwrap(); // Shard 1 holds its part, and then the vote gets lost.
-        assert_eq!(c.shards[1].state().summary().pending_holds, 1);
+        assert!(c.shards[1].state().has_holds());
         c.unanswered.clear();
         c.crash();
         c.start().unwrap();
         c.recovered[1] = true; // It asks later.
 
-        c.submit(one(transfer(2, 10)));
+        c.submit(transaction(2));
         c.drain();
-        assert!(c.acknowledged.contains_key(&transfer_id(0, 2)));
+        assert!(c.acknowledged.contains_key(&row_key(0, 2)));
         c.settle();
         c.check_settled();
-        let forgotten = c.shards[1].state().transfer(transfer_id(0, 1)).unwrap();
+        let forgotten = c.shards[1].state().row(&row_key(1, 1)).unwrap();
         assert_eq!(forgotten, None);
     }
 }
@@ -1407,95 +1399,60 @@ fn a_forgotten_attempt_is_not_mistaken_for_a_later_one() {
 #[test]
 fn a_hold_in_the_log_of_an_older_version_is_called_off() {
     let mut c = Cluster::new(1, 2);
-    let transfer = Transfer {
-        id: transfer_id(0, 1),
-        debit: account(0, 0),
-        credit: account(1, 1),
-        amount: 10,
-    };
-    let end = c.shards[0].position();
-    let hold = end.next_lsn;
-    let mut log = Log::open(
-        c.disks[0].clone(),
-        &c.identity(0),
-        Some(end),
-        &mut |_, _: &Entry| {},
-    )
-    .unwrap();
-    let writes = vec![Write::Transfer(transfer)];
-    let entry = |at, record| Entry { at, record };
-    log.append(&[entry(
-        5_000,
-        Record::Prepared {
-            participants: vec![ShardId(1)],
-            writes: writes.clone(),
-        },
-    )])
-    .unwrap();
+    let parts = [insert(0, 1, 10), insert(1, 1, 10)];
+    let hold = c.shards[0].position().next_lsn;
     let attempt = Attempt {
         coordinator: ShardId(0),
         number: hold,
     };
-    let held = Record::Held {
-        attempt,
-        prepared_at: 5_000,
-        writes,
-    };
-    let end = c.shards[1].position();
-    let mut log = Log::open(
-        c.disks[1].clone(),
-        &c.identity(1),
-        Some(end),
-        &mut |_, _: &Entry| {},
-    )
-    .unwrap();
-    log.append(&[entry(5_001, held)]).unwrap();
+    let records = [
+        Record::Prepared {
+            participants: vec![ShardId(1)],
+            writes: vec![parts[0].clone()],
+        },
+        Record::Held {
+            attempt,
+            prepared_at: 5_000,
+            writes: vec![parts[1].clone()],
+        },
+    ];
+    for (i, record) in records.into_iter().enumerate() {
+        let end = Some(c.shards[i].position());
+        let disk = c.disks[i].clone();
+        let mut log = Log::open(disk, &c.identity(i), end, &mut |_, _: &Entry| {}).unwrap();
+        let at = 5_000 + i as u64;
+        log.append(&[Entry { at, record }]).unwrap();
+    }
 
     c.start().unwrap();
-    for shard in &c.shards {
-        assert_eq!(shard.state().summary().pending_holds, 1);
-    }
+    assert!(c.shards.iter().all(|shard| shard.state().has_holds()));
     c.drain();
-    for shard in &c.shards {
-        assert_eq!(shard.state().summary().pending_holds, 0);
-        assert_eq!(shard.state().transfer(transfer.id).unwrap(), None);
+    for (i, shard) in c.shards.iter().enumerate() {
+        assert!(!shard.state().has_holds());
+        assert_eq!(shard.state().row(&row_key(i, 1)).unwrap(), None);
     }
     // A new attempt has another number.
-    c.submit(one(transfer));
+    c.submit(all_of(parts));
     c.drain();
     c.check_settled();
     assert_eq!(c.shards[0].state().committed(hold).unwrap(), None);
-    assert_eq!(c.acknowledged.len(), 1);
+    assert_eq!(c.acknowledged.len(), 2);
 }
 
-/// A retry can overtake the message that ends the attempt before it. The old hold must not count
-/// against the account a second time.
+/// A retry can overtake the message that ends the attempt before it. The old hold must not be in its way
+/// for good.
 #[test]
 fn a_retry_replaces_the_hold_of_an_aborted_attempt() {
     let mut c = Cluster::new(1, 2);
-    let limited = account(1, 3);
-    c.submit(one(Transfer {
-        id: transfer_id(1, 1),
-        debit: limited,
-        credit: account(1, 0),
-        amount: 10,
-    }));
-    c.drain();
-    // This uses up all that `limited` can receive.
-    let transfer = Transfer {
-        id: transfer_id(0, 2),
-        debit: account(0, 0),
-        credit: limited,
-        amount: 10,
-    };
-    c.submit(one(transfer));
+    let transaction = all_new([insert(0, 2, 10), insert(1, 2, 10)]);
+    c.submit(transaction.clone());
     c.step(0, 1).unwrap();
-    c.step(1, 1).unwrap(); // Shard 1 holds the credit, and then both shards restart.
+    c.step(1, 1).unwrap(); // Shard 1 holds its part, and then both shards restart.
     c.unanswered.clear();
     c.start().unwrap();
-    assert_eq!(c.shards[1].state().summary().pending_holds, 1);
+    assert!(c.shards[1].state().has_holds());
 
-    c.submit(one(transfer));
+    c.submit(transaction);
     c.step(0, 1).unwrap(); // Shard 0 aborts, and prepares again before shard 1 has asked.
     c.drain();
     c.check_settled();
@@ -1506,12 +1463,7 @@ fn a_retry_replaces_the_hold_of_an_aborted_attempt() {
 #[test]
 fn a_shard_that_asked_hears_about_an_abort() {
     let mut c = Cluster::new(1, 2);
-    c.submit(one(Transfer {
-        id: transfer_id(0, 1),
-        debit: account(0, 0),
-        credit: account(1, 1),
-        amount: 10,
-    }));
+    c.submit(all_of([insert(0, 1, 10), insert(1, 1, 10)]));
     c.step(0, 1).unwrap();
     let hold = 1;
     let question = Input::Peer {
@@ -1540,26 +1492,20 @@ fn a_shard_that_asked_hears_about_an_abort() {
 #[test]
 fn a_part_that_waits_is_dropped_when_its_attempt_ends() {
     let mut c = Cluster::new(1, 4);
-    let shared = transfer_id(1, 9);
     for coordinator in [0, 3] {
         // Shard 3 has the later clock.
-        let mut transaction = Transaction::new();
-        for id in [transfer_id(coordinator, 5), shared] {
-            transaction.transfer(Transfer {
-                id,
-                debit: account(coordinator, 0),
-                credit: account(2, 0),
-                amount: 10,
-            });
-        }
-        c.submit(transaction);
+        c.submit(all_of([
+            insert(coordinator, 5, 10),
+            insert(1, 9, 10),
+            insert(2, coordinator as u64, 10),
+        ]));
         c.step(coordinator, 1).unwrap();
     }
     c.step(1, 2).unwrap();
     while !c.inboxes[1].is_empty() {
-        c.step(1, 2).unwrap(); // Holds the shared id for one, and the other waits.
+        c.step(1, 2).unwrap(); // Holds the shared key for one, and the other waits.
     }
-    assert_eq!(c.shards[1].state().summary().pending_holds, 1);
+    assert_eq!(c.shards[1].state().holds().len(), 1);
     c.inboxes[2].clear();
     // Shard 2 stops before it votes, so both are called off, the one that waits first.
     for coordinator in [3, 0] {
@@ -1572,29 +1518,30 @@ fn a_part_that_waits_is_dropped_when_its_attempt_ends() {
         c.step(1, 1).unwrap();
     }
     assert_eq!(c.rejected, 2);
-    assert_eq!(c.shards[1].state().summary().pending_holds, 0);
+    assert!(!c.shards[1].state().has_holds());
 }
 
 impl Cluster {
-    /// Transactions that mostly want the same few transfer ids, in any order and combination.
+    /// Transactions that mostly want the same few keys, in any order and combination.
     fn contended_transaction(&mut self) -> Transaction {
         let shards = self.disks.len();
-        let mut transaction = Transaction::new();
+        let mut writes = Vec::new();
         for _ in 0..1 + self.rng.below(4) {
-            let n = self.rng.below(6) as usize;
-            transaction.transfer(Transfer {
-                id: transfer_id(n % shards, 500 + n as u128),
-                debit: account((n + 1) % shards, 0),
-                credit: account((n / 2) % shards, 1),
-                // Sometimes another transfer with the same id, of which only one can win.
-                amount: 10 + u128::from(self.rng.below(8) == 0),
-            });
+            let n = self.rng.below(6);
+            // Sometimes another row with the same key, of which only one can win.
+            let value = 10 + i64::from(self.rng.below(8) == 0);
+            writes.push(insert(n as usize % shards, 500 + n, value));
+            // Up to two other shards have a row that belongs to it, and that others want as well.
+            writes.push(insert((n as usize + 1) % shards, 600 + n, value));
+            writes.push(insert(n as usize / 2 % shards, 700 + n, value));
         }
         if self.rng.below(3) == 0 {
-            let transfer = self.random_transfer(1_000 + 10 * self.sent.len() as u128);
-            transaction.transfer(transfer);
+            writes.push(self.random_row(1_000 + 10 * self.sent.len() as u64));
         }
-        transaction
+        match self.rng.below(8) {
+            0 => all_new(writes),
+            _ => all_of(writes),
+        }
     }
 
     /// Tells the others that a shard has stopped, and forgets the clients that only it could answer.
@@ -1609,9 +1556,9 @@ impl Cluster {
     }
 }
 
-/// Transactions that share ids send each other back to the start. That must come to an end.
+/// Transactions that share keys send each other back to the start. That must come to an end.
 #[test]
-fn contended_ids_do_not_keep_transactions_going_in_circles() {
+fn contended_keys_do_not_keep_transactions_going_in_circles() {
     for seed in 0..300 {
         println!("seed {seed}"); // Shown only if the test fails.
         let mut c = Cluster::new(seed, 2 + seed as usize % 6);
@@ -1700,11 +1647,11 @@ fn a_shard_that_stops_at_any_time_hangs_nobody() {
                     }
                 }
                 2 if steps <= 250 && shard != failing => {
-                    let local = c.rng.below(ACCOUNTS_PER_SHARD as u64);
+                    let local = c.rng.below(ACCOUNTS_PER_SHARD);
                     let answered = Arc::clone(&answered);
                     asked += 1;
                     c.inboxes[shard].push_back(Input::Read {
-                        scope: Scope::Account(account(shard, local.into())),
+                        scope: Scope::Row(balance_key((shard, local))),
                         run: Box::new(move |_, _| {
                             answered.fetch_add(1, Ordering::Relaxed);
                             None
@@ -1738,6 +1685,6 @@ fn a_shard_that_stops_at_any_time_hangs_nobody() {
         posted += c.acknowledged.len();
     }
     // Guards against a change that quietly stops this from testing anything.
-    println!("{stops} stopped, {posted} transfers");
+    println!("{stops} stopped, {posted} rows");
     assert!(stops > 400 && posted > 3_000);
 }

@@ -51,32 +51,23 @@ impl Cluster {
         records[self.rng.below(records.len() as u64) as usize].at
     }
 
-    /// Restores a few times, and compares accounts and transfers. Must only be called when nothing is on
+    /// Restores a few times, and compares the rows. Must only be called when nothing is on
     /// its way.
     pub fn check_cuts(&mut self) {
         for _ in 0..3 {
             let at = self.any_time();
             for (old, new) in self.shards.iter().zip(self.restored(at)) {
                 let (old, new) = (old.state(), new.state());
-                assert_eq!(new.summary().pending_holds, 0);
-                let accounts = |state: &State, at| -> BTreeMap<_, _> {
-                    let accounts = state.accounts().filter(|a| a.opened_at <= at);
-                    let accounts = accounts.map(|a| {
-                        let id = a.account.id;
-                        let totals = state.totals_at(id, at).unwrap().unwrap();
-                        (id, (a.account, a.opened_at, totals))
-                    });
-                    accounts.collect()
-                };
-                assert_eq!(accounts(new, u64::MAX), accounts(old, at), "at {at}");
-                let transfers = |state: &State, at| -> BTreeMap<_, _> {
-                    let transfers = state.transfers(None).unwrap().map(Result::unwrap);
-                    let transfers = transfers.filter(|t| t.posted_at <= at);
-                    transfers.map(|t| (t.transfer.id, t)).collect()
-                };
-                assert_eq!(transfers(new, u64::MAX), transfers(old, at), "at {at}");
-                for a in new.accounts() {
-                    assert_eq!((a.debits_pending, a.credits_pending), (0, 0));
+                assert!(!new.has_holds());
+                for table in [ROWS, ENTRIES] {
+                    let mut before = rows_of(old, table);
+                    before.retain(|_, row| row.posted_at <= at);
+                    assert_eq!(rows_of(new, table), before, "table {table} at {at}");
+                }
+                let totals = totals_at(old, at);
+                for (account, (_, balance)) in balances(new) {
+                    let total = totals.get(&account).copied().unwrap_or_default();
+                    assert_eq!(balance, total, "{account:?} at {at}");
                 }
             }
         }
@@ -84,7 +75,7 @@ impl Cluster {
 
     /// `end` is what a shard has said about the end of its log at some time. All records up to that time
     /// must be before it, even if the shard has restarted since. Only the first record of a new leader may
-    /// come later, because it says nothing about money.
+    /// come later, because it changes nothing.
     pub fn check_end(&self, shard: usize, at: u64, end: LogPosition) {
         assert!(end.offset <= self.disks[shard].bytes().len() as u64);
         for (lsn, entry) in (1..).zip(self.records(shard)) {

@@ -136,7 +136,7 @@ fn a_failing_disk_loses_nothing_that_was_confirmed() {
         seen.posted += c.acknowledged.len();
     }
     println!(
-        "{:?} stopped, {} survived, {} failed to open, {} transfers, {} rested",
+        "{:?} stopped, {} survived, {} failed to open, {} rows, {} rested",
         seen.stopped, seen.survived, seen.failed_opens, seen.posted, seen.rested
     );
     // Guards against a change that quietly stops this from testing anything.
@@ -145,26 +145,20 @@ fn a_failing_disk_loses_nothing_that_was_confirmed() {
     assert!(seen.failed_opens > 100 && seen.posted > 50_000);
 }
 
-/// After a failed sync, the operating system believes that the data is on disk. A ledger that is
+/// After a failed sync, the operating system believes that the data is on disk. A database that is
 /// opened again must not find that data and build on it.
 #[test]
 fn what_a_failed_sync_left_out_is_cut_off() {
-    let transfer = |n| Transfer {
-        id: transfer_id(0, n),
-        debit: account(0, 0),
-        credit: account(0, 1),
-        amount: 10,
-    };
     for seed in 0..50 {
         let mut c = Cluster::new(seed, 1);
         // The write works, and the sync after it fails.
         c.set_shard_fuse(0, &Countdown::new(Fault::Write, 2));
-        c.submit(one(transfer(1)));
+        c.submit(all_of([insert(0, 1, 10)]));
         assert!(c.step(0, 1).is_err());
         c.unanswered.clear();
 
         c.start().unwrap();
-        c.submit(one(transfer(2)));
+        c.submit(all_of([insert(0, 2, 10)]));
         c.drain();
         assert_eq!(c.acknowledged.len(), 1);
 

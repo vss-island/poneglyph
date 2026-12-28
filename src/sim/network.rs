@@ -4,119 +4,98 @@
 use super::*;
 use crate::log::LogPosition;
 
-/// A client that passes the same money on from account to account. It sends each transaction only
-/// after the one before was confirmed, so the ledger never has a reason to refuse one.
+/// A client that passes the same money on from wallet to wallet, each of which is a row that it makes
+/// and later deletes. It sends each transaction only after the one before was confirmed, so there is
+/// never a reason to refuse one.
 pub struct Payer {
-    /// Has exactly [`Payer::AMOUNT`], and nobody else uses it. `None` at the start.
-    wallet: Option<AccountId>,
-    /// Transactions still to be sent for the current payment, the next one last.
-    planned: Vec<Transaction>,
-    next_wallet: AccountId,
+    /// The wallet that has the money, with the time when it was made. `None` at the start.
+    wallet: Option<(RowKey, u64)>,
+    next_wallet: RowKey,
     sent: Option<Token>,
-    /// How often it has made a plan, which makes its ids unique.
-    plans: u128,
+    /// Whether the last transaction was sent before, and may have been made then.
+    is_repeated: bool,
+    /// How many wallets it has thought of, which makes their keys unique.
+    wallets: u64,
     pub payments: usize,
 }
 
 impl Payer {
-    const AMOUNT: u128 = 7;
-
     pub fn new() -> Self {
         Self {
             wallet: None,
-            planned: Vec::new(),
-            next_wallet: AccountId(0),
+            next_wallet: row_key(0, 0),
             sent: None,
-            plans: 0,
+            is_repeated: false,
+            wallets: 0,
             payments: 0,
         }
     }
 
-    fn plan(&mut self, c: &mut Cluster, number: usize) {
-        let shards = c.disks.len() as u64;
-        // Far away from the ids of the other transactions.
-        self.plans += 1;
-        let unique = (1 << 60) + ((number as u128) << 40) + self.plans;
-        self.next_wallet = account(c.rng.below(shards) as usize, unique);
-        let mut open = Transaction::new();
-        open.open_account(Account {
-            id: self.next_wallet,
-            ledger: LedgerCode(1),
-            limit: BalanceLimit::DebitsWithinCredits,
-        });
-        let mut pay = one(Transfer {
-            id: transfer_id(c.rng.below(shards) as usize, unique),
-            debit: self.wallet.unwrap_or(account(0, 0)),
-            credit: self.next_wallet,
-            amount: Self::AMOUNT,
-        });
-        self.planned = if c.rng.below(2) == 0 {
-            vec![pay, open]
-        } else {
-            open.writes.append(&mut pay.writes);
-            vec![open]
+    fn pay(&mut self, c: &mut Cluster, number: usize) -> Transaction {
+        self.wallets += 1;
+        let local = ((number as u64) << 40) + self.wallets;
+        self.next_wallet = RowKey {
+            table: WALLETS,
+            ..row_key(c.random_shard(), local)
         };
+        let mut writes = vec![Write::ChangeRow {
+            key: self.next_wallet.clone(),
+            expected: None,
+            value: Some(numbers(&[7])),
+        }];
+        if let Some((key, at)) = &self.wallet {
+            let first = c.rng.below(2) as usize;
+            let delete = Write::ChangeRow {
+                key: key.clone(),
+                expected: Some(*at),
+                value: None,
+            };
+            writes.insert(first, delete);
+        }
+        all_of(writes)
     }
 
     /// Sends the next transaction, or the same one again if there was no answer.
     pub fn act(&mut self, c: &mut Cluster, number: usize) {
+        let mut again = None;
         if let Some(token) = self.sent {
             if c.unanswered.contains_key(&token) {
                 return;
             }
             match c.answers.get(&token) {
-                Some(Ok(_)) => {
-                    self.planned.pop();
-                    if self.planned.is_empty() {
-                        self.wallet = Some(self.next_wallet);
-                        self.payments += 1;
-                    }
+                Some(Ok(receipt)) => {
+                    self.wallet = Some((self.next_wallet.clone(), receipt.posted_at));
+                    self.payments += 1;
                 }
-                None | Some(Err(Reject::ShardUnavailable(_))) => {}
-                // Another client was faster and used the id for something else. Yet another one may
-                // send this payment again, which holds the money for a while. So start over with a
-                // new wallet.
-                Some(Err(Reject::TransferConflict(_))) => {
-                    self.planned.clear();
-                    self.wallet = None;
+                None => {
+                    self.is_repeated = true;
+                    again = Some(token);
                 }
+                Some(Err(Reject::ShardUnavailable(_))) => again = Some(token),
+                // It was made the first time, but nobody knows when. So start over.
+                Some(Err(_)) if self.is_repeated => self.wallet = None,
                 Some(Err(e)) => panic!("refused, but the client had seen the money arrive: {e}"),
             }
         }
-        if self.planned.is_empty() {
-            self.plan(c, number);
-        }
+        let transaction = match again {
+            Some(token) => c.sent[token].clone(),
+            None => {
+                self.is_repeated = false;
+                self.pay(c, number)
+            }
+        };
         self.sent = Some(c.sent.len());
-        c.submit(self.planned.last().unwrap().clone());
+        c.submit(transaction);
     }
 }
 
 /// What a scan of a shard has found, as of one time.
-enum Found {
-    Accounts(BTreeMap<AccountId, Totals>),
-    /// Those whose id belongs to the shard, by id.
-    Transfers(Vec<TransferId>),
-    /// The transfers that an account has paid or received, in the order of the scan.
-    History {
-        account: AccountId,
-        is_debit: bool,
-        descending: bool,
-        transfers: Vec<TransferId>,
-    },
-}
-
-fn uuid(value: &Value) -> u128 {
-    match value {
-        Value::Uuid(id) => id.as_u128(),
-        other => panic!("{other:?} is not an id"),
-    }
-}
-
-fn number(value: &Value) -> u128 {
-    match value {
-        Value::Numeric(n) => n.to_string().parse().unwrap(),
-        other => panic!("{other:?} is not a number"),
-    }
+struct Found {
+    at: u64,
+    shard: usize,
+    table: u32,
+    direction: Option<Direction>,
+    rows: Vec<Vec<i64>>,
 }
 
 /// A client that looks at all shards at one time, again and again.
@@ -127,7 +106,9 @@ pub struct Auditor {
     asked: Option<usize>,
     /// The latest posting time that a client knew when the clocks were asked for.
     confirmed: u64,
-    seen: Arc<Mutex<Vec<(u64, usize, Found)>>>,
+    seen: Arc<Mutex<Vec<Found>>>,
+    /// Scans that came when the shard didn't know that time any more.
+    pub too_late: Arc<AtomicUsize>,
     /// Where the logs ended, as each shard has said for a backup.
     ends: Arc<Mutex<Vec<(u64, usize, LogPosition)>>>,
 }
@@ -138,12 +119,7 @@ impl Auditor {
         let Some(waited) = &mut self.asked else {
             self.clocks = Arc::default();
             self.asked = Some(0);
-            self.confirmed = c
-                .acknowledged
-                .values()
-                .map(|(_, at)| *at)
-                .max()
-                .unwrap_or(0);
+            self.confirmed = c.acknowledged.values().copied().max().unwrap_or(0);
             for inbox in &mut c.inboxes {
                 let clocks = Arc::clone(&self.clocks);
                 inbox.push_back(Input::Clock(Box::new(move |at| lock(&clocks).push(at))));
@@ -160,13 +136,8 @@ impl Auditor {
         }
         self.asked = None;
         let at = clocks.into_iter().max().unwrap();
-        assert!(at >= self.confirmed, "the snapshot misses a transfer");
+        assert!(at >= self.confirmed, "the snapshot misses a row");
         for shard in 0..shards {
-            let account = account(shard, c.rng.below(ACCOUNTS_PER_SHARD as u64).into());
-            let (is_debit, descending) = (c.rng.below(2) == 0, c.rng.below(2) == 0);
-            let ids = |rows: Vec<Vec<Value>>| -> Vec<TransferId> {
-                rows.iter().map(|row| TransferId(uuid(&row[0]))).collect()
-            };
             let ends = Arc::clone(&self.ends);
             let tell = Box::new(move |end| lock(&ends).push((at, shard, end)));
             // It must keep the shard from writing at that time by itself, and so must the first scan.
@@ -174,95 +145,65 @@ impl Auditor {
             if c.rng.below(2) == 0 {
                 c.inboxes[shard].extend(end.take());
             }
-            self.scan(c, at, shard, Scan::accounts(at), |rows| {
-                let totals = rows.iter().map(|row| {
-                    let totals = Totals {
-                        debits_posted: number(&row[4]),
-                        credits_posted: number(&row[5]),
-                    };
-                    (AccountId(uuid(&row[0])), totals)
+            for (table, columns) in [(BALANCES, 4), (ROWS, 3), (ENTRIES, 4)] {
+                let directions = [
+                    None,
+                    Some(Direction::Ascending),
+                    Some(Direction::Descending),
+                ];
+                let direction = directions[c.rng.below(3) as usize];
+                let scan = Scan::rows(table, columns, direction, at);
+                let (seen, too_late) = (Arc::clone(&self.seen), Arc::clone(&self.too_late));
+                let run = read_scan(Running::new(Arc::new(scan)), move |answer| match answer {
+                    Ok(Answer::Scan(Ok(part))) => lock(&seen).push(Found {
+                        at,
+                        shard,
+                        table,
+                        direction,
+                        rows: part.into_values().iter().map(|r| int_values(r)).collect(),
+                    }),
+                    Ok(Answer::Scan(Err(_))) => _ = too_late.fetch_add(1, Ordering::Relaxed),
+                    Ok(other) => panic!("{other:?} is no answer to a scan"),
+                    Err(_) => {} // It waited for a shard that is away.
                 });
-                let count = rows.len();
-                let found: BTreeMap<_, _> = totals.collect();
-                assert_eq!(found.len(), count, "it found an account twice");
-                Found::Accounts(found)
-            });
-            self.scan(c, at, shard, Scan::transfers(at), move |rows| {
-                Found::Transfers(ids(rows))
-            });
-            let history = Scan::history(account, is_debit, descending, at);
-            self.scan(c, at, shard, history, move |rows| Found::History {
-                account,
-                is_debit,
-                descending,
-                transfers: ids(rows),
-            });
+                c.inboxes[shard].push_back(Input::Read {
+                    scope: Scope::Snapshot(at),
+                    run,
+                });
+            }
             c.inboxes[shard].extend(end);
         }
-    }
-
-    fn scan(
-        &self,
-        c: &mut Cluster,
-        at: u64,
-        shard: usize,
-        scan: Scan,
-        to_found: impl FnOnce(Vec<Vec<Value>>) -> Found + Send + 'static,
-    ) {
-        let seen = Arc::clone(&self.seen);
-        let run = read_scan(Running::new(Arc::new(scan)), move |answer| match answer {
-            Ok(Answer::Scan(part)) => {
-                let found = to_found(part.unwrap().into_values());
-                lock(&seen).push((at, shard, found));
-            }
-            Ok(other) => panic!("{other:?} is no answer to a scan"),
-            Err(_) => {} // It waited for a shard that is away.
-        });
-        c.inboxes[shard].push_back(Input::Read {
-            scope: Scope::Snapshot(at),
-            run,
-        });
     }
 
     /// Compares what it saw with what the shards say about the past in the end. Returns how much
     /// that was.
     pub fn check(&self, c: &Cluster) -> usize {
         let seen = lock(&self.seen);
-        for (at, shard, found) in seen.iter() {
-            let state = c.shards[*shard].state();
-            match found {
-                Found::Accounts(accounts) => {
-                    let opened = state.accounts().filter(|a| a.opened_at <= *at);
-                    let want = opened.map(|a| {
-                        let id = a.account.id;
-                        (id, state.totals_at(id, *at).unwrap().unwrap())
+        for found in seen.iter() {
+            let (at, state) = (found.at, c.shards[found.shard].state());
+            let mut want: Vec<Vec<i64>> = match found.table {
+                BALANCES => {
+                    let totals = totals_at(state, at);
+                    let accounts = (0..ACCOUNTS_PER_SHARD).map(|local| (found.shard, local));
+                    let balances = accounts.map(|account| {
+                        let total = totals.get(&account).copied().unwrap_or_default();
+                        to_numbers(&total.store(account), 4)
                     });
-                    assert_eq!(*accounts, want.collect(), "shard {shard} at {at}");
+                    balances.collect()
                 }
-                Found::Transfers(transfers) => {
-                    let want = state.transfers(None).unwrap().map(Result::unwrap);
-                    let want = want.filter(|t| state.is_own(t));
-                    let want = want.filter(|t| t.posted_at <= *at).map(|t| t.transfer.id);
-                    let want: Vec<_> = want.collect();
-                    assert_eq!(*transfers, want, "transfers up to {at} on shard {shard}");
+                table => {
+                    let mut rows = rows_of(state, table);
+                    rows.retain(|_, row| row.posted_at <= at);
+                    let columns = if table == ROWS { 3 } else { 4 };
+                    let rows = rows.values().map(|row| to_numbers(&row.value, columns));
+                    rows.collect()
                 }
-                Found::History {
-                    account,
-                    is_debit,
-                    descending,
-                    transfers,
-                } => {
-                    let direction = match descending {
-                        true => Direction::Descending,
-                        false => Direction::Ascending,
-                    };
-                    let want = state.history(*account, 0, *at, direction);
-                    let want = want.map(|entry| entry.unwrap().transfer.transfer);
-                    let want = want.filter(|t| *is_debit == (t.debit == *account));
-                    let want: Vec<_> = want.map(|t| t.id).collect();
-                    assert_eq!(*transfers, want, "{account:?} up to {at}");
-                }
+            };
+            if found.direction == Some(Direction::Descending) {
+                want.reverse();
             }
+            let Found { shard, table, .. } = found;
+            assert_eq!(found.rows, want, "table {table} on shard {shard} at {at}");
         }
         let ends = lock(&self.ends);
         for (at, shard, end) in ends.iter() {
@@ -490,89 +431,62 @@ fn a_bad_network_and_single_restarts_do_no_harm() {
     }
     println!("{restarts} restarts, {lost} disturbances, {payments} payments passed on");
     println!("{taken_back} batches taken back");
-    println!("{acknowledged} transfers, {reads} reads, {snapshots} scans of a shard");
+    println!("{acknowledged} rows, {reads} reads, {snapshots} scans of a shard");
     // Guards against a change that quietly stops this from testing anything.
     assert!(restarts > 1_000 && lost > 10_000 && payments > 2_000 && taken_back > 500);
     assert!(acknowledged > 10_000 && reads > 1_000 && snapshots > 15_000 && ends > 5_000);
 }
 
-/// A shard can have many transfers whose ids belong to others, such as those to a bank.
+/// Most of what a scan reads can be too new for it.
 #[test]
-fn a_scan_also_pauses_between_transfers_that_do_not_count() {
-    const COUNT: u128 = 50;
-    let mut c = Cluster::new(1, 2);
-    for local in 0..COUNT {
-        c.submit(one(Transfer {
-            id: transfer_id(0, 100 + local),
-            debit: account(0, 0),
-            credit: account(1, 0),
-            amount: 1,
-        }));
+fn a_scan_also_pauses_between_rows_that_do_not_count() {
+    const COUNT: u64 = 50;
+    let mut c = Cluster::new(1, 1);
+    c.submit(all_of([insert(0, 0, 1)]));
+    c.drain();
+    let at = c.acknowledged[&row_key(0, 0)];
+    for local in 1..COUNT {
+        c.submit(all_of([insert(0, local, 1)]));
     }
     c.drain();
-    for (shard, want) in [(0, COUNT as usize), (1, 0)] {
-        let state = c.shards[shard].state();
-        let mut scan = Running::new(Arc::new(Scan::transfers(u64::MAX - 1)));
-        let mut pauses = 0;
-        let part = loop {
-            match scan.run(state, &Pace::rows(1)) {
-                Some(part) => break part.unwrap(),
-                None => pauses += 1,
-            }
-        };
-        assert_eq!(part.into_values().len(), want);
-        assert_eq!(pauses, COUNT, "on shard {shard}");
-    }
+    let mut scan = Running::new(Arc::new(Scan::rows(ROWS, 3, None, at)));
+    let mut pauses = 0;
+    let part = loop {
+        match scan.run(c.shards[0].state(), &Pace::rows(1)) {
+            Some(part) => break part.unwrap(),
+            None => pauses += 1,
+        }
+    };
+    assert_eq!(part.into_values().len(), 1);
+    assert_eq!(pauses, COUNT);
 }
 
-/// A client can hear that money has arrived before the account's shard does.
+/// A client can hear that a row was written before the row's shard does.
 #[test]
-fn money_that_a_client_has_seen_arrive_can_be_spent() {
-    // The shard that decides on the deposit, and the one that decides on the payment. The clocks of
-    // shards with a higher number are ahead.
-    for (deposit_at, payment_at) in [(0, 1), (0, 2), (2, 1), (2, 0)] {
-        for account_is_new in [false, true] {
+fn a_row_that_a_client_has_seen_can_be_changed() {
+    // The shard that decides on the first transaction, and the one that decides on the second. The
+    // clocks of shards with a higher number are ahead.
+    for (first, second) in [(0, 1), (0, 2), (2, 1), (2, 0)] {
+        for is_new in [false, true] {
             let mut c = Cluster::new(1, 3);
-            let wallet = account(1, if account_is_new { 70 } else { 1 });
-            let mut deposit = Transaction::new();
-            let transfer = Transfer {
-                id: transfer_id(deposit_at, 9),
-                debit: account(deposit_at, 0),
-                credit: wallet,
-                amount: 10,
+            let key = match is_new {
+                true => row_key(1, 70),
+                false => balance_key((1, 0)),
             };
-            deposit.transfer(transfer);
-            if account_is_new {
-                let open = Write::OpenAccount(Account {
-                    id: wallet,
-                    ledger: LedgerCode(1),
-                    limit: BalanceLimit::DebitsWithinCredits,
-                });
-                deposit.writes.push(open);
-                // An account has to be opened before it is used, and the first write decides who
-                // coordinates.
-                let first = one(Transfer {
-                    id: transfer_id(deposit_at, 8),
-                    debit: account(deposit_at, 0),
-                    credit: account(deposit_at, 1),
-                    amount: 1,
-                });
-                deposit.writes.rotate_right(1);
-                deposit.writes.splice(0..0, first.writes);
-            }
-            c.submit(deposit);
-            for shard in [deposit_at, 1, deposit_at] {
+            let expected = (!is_new).then(|| lock(&c.known)[&(1, 0)].0);
+            let change = |expected| Write::ChangeRow {
+                key: key.clone(),
+                expected,
+                value: Some(numbers(&[1, 0, 0, 0])),
+            };
+            c.submit(all_of([insert(first, 9, 1), change(expected)]));
+            for shard in [first, 1, first] {
                 c.step(shard, 1).unwrap();
             }
-            assert!(c.answers[&0].is_ok());
+            let seen = c.answers[&0].as_ref().unwrap().posted_at;
             let outcome = c.inboxes[1].pop_front().unwrap();
 
-            c.submit(one(Transfer {
-                id: transfer_id(payment_at, 10),
-                debit: wallet,
-                credit: account(payment_at, 0),
-                amount: 10,
-            }));
+            c.submit(all_of([insert(second, 10, 1), change(Some(seen))]));
             for _ in 0..5 {
                 for shard in 0..3 {
                     if !c.inboxes[shard].is_empty() {
@@ -582,136 +496,42 @@ fn money_that_a_client_has_seen_arrive_can_be_spent() {
             }
             assert!(!c.answers.contains_key(&1), "it can't know yet");
             c.inboxes[1].push_back(outcome);
-            c.drain();
-            c.check_settled();
+            c.settle();
             assert!(c.answers[&1].is_ok(), "{:?}", c.answers[&1]);
         }
     }
 }
 
-/// A question about a payment that can't be made has to be answered, however busy the account is.
+/// Everybody who waits for a row is told at once when it changes, and all but one are refused.
 #[test]
-fn a_real_refusal_does_not_wait_forever() {
-    for payment_at in [0, 1] {
+fn many_changes_of_one_row_take_little_time() {
+    const COUNT: u64 = 1_000;
+    let account = (1, 1);
+    for decides_at in [0, 1] {
         let mut c = Cluster::new(1, 3);
-        let mut payment = None;
-        for round in 0.. {
-            assert!(round < 50, "new deposits keep the payment waiting");
-            c.submit(one(Transfer {
-                id: transfer_id(2, 100 + round),
-                debit: account(2, 0),
-                credit: account(1, 1),
-                amount: 1,
-            }));
-            if round == 5 {
-                payment = Some(c.sent.len());
-                c.submit(one(Transfer {
-                    id: transfer_id(payment_at, 10),
-                    debit: account(1, 1),
-                    credit: account(payment_at, 0),
-                    amount: 1_000_000,
-                }));
-            }
-            // Shard 2 can't keep up, so there is always a deposit that it hasn't decided. Its clock
-            // is the furthest ahead.
-            for shard in [1, 2, 0] {
-                if !c.inboxes[shard].is_empty() {
-                    c.step(shard, 1).unwrap();
-                }
-            }
-            if let Some(answer) = payment.and_then(|token| c.answers.get(&token)) {
-                assert_eq!(*answer, Err(Reject::LimitExceeded(account(1, 1))));
-                break;
-            }
-        }
-        c.drain();
-        c.check_settled();
-    }
-}
-
-/// The coordinator compares the ledgers of the two accounts, which it only knows from the votes.
-#[test]
-fn a_repeated_vote_says_as_much_as_the_first() {
-    for account_is_new in [false, true] {
-        let mut c = Cluster::new(1, 2);
-        let id = account(1, 70);
-        let open = Write::OpenAccount(Account {
-            id,
-            ledger: LedgerCode(2),
-            limit: BalanceLimit::None,
-        });
-        let mut transaction = Transaction::new();
-        transaction.writes.push(open);
-        if !account_is_new {
-            c.submit(transaction);
-            c.drain();
-            transaction = Transaction::new();
-        }
-        transaction.transfer(Transfer {
-            id: transfer_id(0, 9),
-            debit: account(0, 0),
-            credit: id,
-            amount: 10,
-        });
-        // Shard 0 coordinates, because its account is in the first write.
-        transaction.writes.insert(
-            0,
-            Write::Transfer(Transfer {
-                id: transfer_id(0, 8),
-                debit: account(0, 0),
-                credit: account(0, 1),
-                amount: 1,
-            }),
-        );
-        let token = c.sent.len();
-        c.submit(transaction);
-        c.step(0, 1).unwrap();
-        c.step(1, 1).unwrap();
-        c.inboxes[0].clear(); // The vote is lost.
-        assert_eq!(c.shards[1].state().summary().pending_holds, 1);
-        c.settle();
-        c.check_settled();
-        assert_eq!(c.answers[&token], Err(Reject::LedgerMismatch));
-    }
-}
-
-/// Checking every payment again after each deposit would take minutes here.
-#[test]
-fn many_refusals_on_a_busy_account_take_little_time() {
-    const COUNT: u128 = 1_000;
-    for payment_at in [0, 1] {
-        let mut c = Cluster::new(1, 3);
+        let (at, balance) = lock(&c.known)[&account];
+        let change = |shard, local| {
+            all_of([
+                insert(shard, local, 1),
+                Write::ChangeRow {
+                    key: balance_key(account),
+                    expected: Some(at),
+                    value: Some(balance.store(account)),
+                },
+            ])
+        };
+        c.submit(change(2, 1));
+        c.step(2, 1).unwrap();
+        c.step(1, 1).unwrap(); // Shard 1 holds the row now.
         for n in 0..COUNT {
-            c.submit(one(Transfer {
-                id: transfer_id(2, 100 + n),
-                debit: account(2, 0),
-                credit: account(1, 1),
-                amount: 1,
-            }));
-        }
-        // Shard 1 holds all deposits and doesn't know yet whether they were made.
-        for shard in [2, 1] {
-            while !c.inboxes[shard].is_empty() {
-                c.step(shard, 100).unwrap();
-            }
-        }
-        let first = c.sent.len();
-        for n in 0..COUNT {
-            c.submit(one(Transfer {
-                id: transfer_id(payment_at, 10_000 + n),
-                debit: account(1, 1),
-                credit: account(payment_at, 0),
-                amount: 1_000_000,
-            }));
+            c.submit(change(decides_at, 100 + n));
         }
         let start = std::time::Instant::now();
         c.drain();
         assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
         c.check_settled();
-        for token in first..c.sent.len() {
-            let refused = Err(Reject::LimitExceeded(account(1, 1)));
-            assert_eq!(c.answers[&token], refused);
-        }
+        assert_eq!(c.rejected as u64, COUNT);
+        assert!(c.answers[&0].is_ok());
     }
 }
 
@@ -721,37 +541,24 @@ fn many_refusals_on_a_busy_account_take_little_time() {
 fn a_restart_with_an_earlier_clock_does_not_change_the_past() {
     // Without a store, and with one that has everything in the log.
     for memory in [1 << 20, 1] {
-        for scope in [
-            |_, at| Scope::Snapshot(at),
-            Scope::Past,
-            Scope::AccountSnapshot,
-        ] {
-            let mut c = Cluster::with_memory(1, 1, memory);
-            let transfer = |n| Transfer {
-                id: transfer_id(0, n),
-                debit: account(0, 0),
-                credit: account(0, 1),
-                amount: 10,
-            };
-            let id = transfer(0).credit;
-            c.submit(one(transfer(1)));
+        let mut c = Cluster::with_memory(1, 1, memory);
+        c.submit(all_of([insert(0, 1, 10)]));
+        c.drain();
+        // The second read is under the ceiling of the first, so it makes no record itself.
+        let mut at = c.acknowledged[&row_key(0, 1)];
+        for _ in 0..2 {
+            at += 1_000_000;
+            c.inboxes[0].push_back(Input::Read {
+                scope: Scope::Snapshot(at),
+                run: Box::new(|_, _| None),
+            });
             c.drain();
-            // The second read is under the ceiling of the first, so it makes no record itself.
-            let mut at = c.acknowledged[&transfer(1).id].1;
-            for _ in 0..2 {
-                at += 1_000_000;
-                c.inboxes[0].push_back(Input::Read {
-                    scope: scope(id, at),
-                    run: Box::new(|_, _| None),
-                });
-                c.drain();
-            }
-            c.restart(0);
-            c.now = 1;
-            c.submit(one(transfer(2)));
-            c.drain();
-            assert!(c.acknowledged[&transfer(2).id].1 > at);
         }
+        c.restart(0);
+        c.now = 1;
+        c.submit(all_of([insert(0, 2, 10)]));
+        c.drain();
+        assert!(c.acknowledged[&row_key(0, 2)] > at);
     }
 }
 
@@ -760,13 +567,7 @@ fn a_restart_with_an_earlier_clock_does_not_change_the_past() {
 fn a_clock_that_was_set_back_before_a_read_does_not_change_the_past() {
     let hour = 3_600 * 1_000_000_000;
     let mut c = Cluster::new(1, 1);
-    let transfer = |n| Transfer {
-        id: transfer_id(0, n),
-        debit: account(0, 0),
-        credit: account(0, 1),
-        amount: 10,
-    };
-    c.submit(one(transfer(1)));
+    c.submit(all_of([insert(0, 1, 10)]));
     c.drain();
     // Nothing is written at this time, so the log doesn't show that the clock was here.
     c.now = 9 * hour;
@@ -774,13 +575,13 @@ fn a_clock_that_was_set_back_before_a_read_does_not_change_the_past() {
     c.now = hour;
     let at = 8 * hour;
     c.inboxes[0].push_back(Input::Read {
-        scope: Scope::Past(account(0, 1), at),
+        scope: Scope::Snapshot(at),
         run: Box::new(|_, _| None),
     });
     c.drain();
     c.restart(0);
     c.now = hour;
-    c.submit(one(transfer(2)));
+    c.submit(all_of([insert(0, 2, 10)]));
     c.drain();
-    assert!(c.acknowledged[&transfer(2).id].1 > at);
+    assert!(c.acknowledged[&row_key(0, 2)] > at);
 }

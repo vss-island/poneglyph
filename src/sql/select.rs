@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::bind::{Aggregate, AggregateKind};
 #[cfg(test)]
-use super::catalog::{Catalog, Column};
+use super::catalog::Column;
 use super::catalog::{Table, TableId, decode_row, place_of};
 use super::change::OwnRows;
 use super::error::{SqlError, code};
@@ -751,35 +751,6 @@ impl Scan {
             hidden: HashSet::new(),
             is_whole: false,
         }
-    }
-
-    pub fn accounts(at: u64) -> Self {
-        let catalog = Catalog::new([]);
-        let table = catalog.table("accounts").unwrap();
-        Self::all_columns(table.clone(), Access::Everything, at)
-    }
-
-    pub fn transfers(at: u64) -> Self {
-        let catalog = Catalog::new([]);
-        let table = catalog.table("transfers").unwrap();
-        Self::all_columns(table.clone(), Access::Everything, at)
-    }
-
-    /// The transfers that an account has paid or received, by time.
-    pub fn history(account: AccountId, is_debit: bool, descending: bool, at: u64) -> Self {
-        let mut scan = Self::transfers(at);
-        scan.accesses = vec![Access::TransfersOf {
-            account,
-            is_debit,
-            first: 0,
-            last: u64::MAX,
-        }];
-        Arc::get_mut(&mut scan.select).unwrap().order.push(Order {
-            by: SortKey::Output(4),
-            descending,
-            nulls_first: false,
-        });
-        scan
     }
 
     /// A table with so many whole numbers in each row.
