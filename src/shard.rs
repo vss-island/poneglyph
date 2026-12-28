@@ -73,8 +73,8 @@
 //! hold and the log have only the result. If an attempt starts again, so does this.
 //!
 //! Updates that only add to numbers don't even take turns. The hold and the log have the amounts, as a
-//! [`Write::Add`], and the shard makes them to whatever is there when it hears that they are posted. So
-//! many undecided transactions can hold the same row for that. Each also has limits, such as a balance
+//! [`LoggedWrite::Add`], and the shard makes them to whatever is there when it hears that they are
+//! posted. So many undecided transactions can hold the same row for that. Each also has limits, such as a balance
 //! that must be enough, and `src/adders.rs` makes sure that all of them hold whatever becomes of the
 //! others. Everything else that wants the row waits until all of these have ended. If something does
 //! wait, no others may join, or it could wait forever.
@@ -118,7 +118,7 @@ use serde::{Deserialize, Serialize};
 use crate::log::{Log, LogIdentity, LogPosition, MAX_PAYLOAD};
 use crate::numbers::{AttemptNumber, Lsn, ShardCount, StepNumber, Time};
 use crate::pace::Pace;
-use crate::record::{Attempt, Copies, Entry, Key, Record};
+use crate::record::{Attempt, Copies, Entry, Key, LoggedWrite, Record};
 use crate::state::{Checked, HasPosted, Hold, Part, Problem, State};
 use crate::storage::{Directory, Storage, StorageError};
 use crate::types::{CommitReceipt, Duplicate, Reject, RowKey, ShardId, Steps, Transaction, Write};
@@ -723,7 +723,7 @@ impl<S: Storage, T> Shard<S, T> {
     fn hold_own(
         &mut self,
         participants: Vec<ShardId>,
-        writes: Vec<Write>,
+        writes: Vec<LoggedWrite>,
     ) -> Result<(AttemptNumber, Time), StorageError> {
         let number = self.next_attempt;
         self.next_attempt = number.after(1);

@@ -5,7 +5,7 @@ use super::*;
 use crate::log::LogPosition;
 use crate::shard::recover_all;
 
-fn is_balance(write: &Write) -> bool {
+fn is_balance(write: &LoggedWrite) -> bool {
     matches!(write.key(), Key::Row(key) if key.table == BALANCES)
 }
 
