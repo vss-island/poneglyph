@@ -491,8 +491,8 @@ async fn connect_anywhere(servers: &Servers, random: &mut Random) -> Option<Clie
 
 /// Whatever happens, no query sees a payment that is only partly there. Returns how many got an
 /// answer.
-async fn audit(servers: Arc<Servers>, end: Instant) -> usize {
-    let mut random = Random(99);
+async fn audit(servers: Arc<Servers>, seed: u64, end: Instant) -> usize {
+    let mut random = Random(seed);
     let (mut answers, mut last) = (0, 0);
     while Instant::now() < end {
         let Some(client) = connect_anywhere(&servers, &mut random).await else {
@@ -637,7 +637,8 @@ async fn make_trouble(count: usize, copies: u16, with_moves: bool) {
     let workers: Vec<_> = (0..6)
         .map(|n| tokio::spawn(pay(servers.clone(), accounts.clone(), n, end)))
         .collect();
-    let auditor = tokio::spawn(audit(servers.clone(), end));
+    // An audit needs all shards, so one client alone sometimes gets only a few answers.
+    let auditors = [98, 99].map(|seed| tokio::spawn(audit(servers.clone(), seed, end)));
 
     let backups = tokio::spawn(back_up(servers.clone(), end));
 
@@ -706,7 +707,10 @@ async fn make_trouble(count: usize, copies: u16, with_moves: bool) {
     for worker in workers {
         payments.extend(worker.await.unwrap());
     }
-    let audits = auditor.await.unwrap();
+    let mut audits = 0;
+    for auditor in auditors {
+        audits += auditor.await.unwrap();
+    }
     let moved = mover.await.unwrap();
     let backups = backups.await.unwrap();
     assert!(!with_moves || moved > 10, "only {moved} moves worked");
