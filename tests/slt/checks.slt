@@ -1,0 +1,173 @@
+# Conditions that every row of a table has to meet.
+statement ok
+CREATE TABLE accounts (id int PRIMARY KEY, balance bigint NOT NULL DEFAULT 0, held bigint NOT NULL DEFAULT 0 CHECK (held >= 0), lowest bigint, state text CONSTRAINT known CHECK (state IN ('open', 'closed')), CHECK (balance - held >= 0), CONSTRAINT enough CHECK (balance >= lowest))
+
+statement count 2
+INSERT INTO accounts VALUES (1, 100, 0, NULL, 'open'), (2, 100, 30, 50, NULL)
+
+statement error (23514)
+INSERT INTO accounts VALUES (3, -1)
+
+statement error (23514)
+INSERT INTO accounts VALUES (3, 5, 6)
+
+statement error (23514)
+INSERT INTO accounts VALUES (3, 5, 0, 6)
+
+statement error (23514)
+INSERT INTO accounts (id, state) VALUES (3, 'new')
+
+# All rows or none.
+statement error (23514)
+INSERT INTO accounts VALUES (3, 1), (4, -1)
+
+# Even if the row would be skipped.
+statement error (23514)
+INSERT INTO accounts VALUES (1, -1) ON CONFLICT DO NOTHING
+
+# A null in a column that can't have one is found first.
+statement error (23502)
+INSERT INTO accounts VALUES (3, NULL, -1)
+
+statement count 1
+UPDATE accounts SET balance = balance - 100 WHERE id = 1
+
+statement error (23514)
+UPDATE accounts SET balance = balance - 1 WHERE id = 1
+
+statement count 1
+UPDATE accounts SET balance = balance - 20 WHERE id = 2
+
+statement count 1
+UPDATE accounts SET held = held + 50 WHERE id = 2
+
+statement error (23514)
+UPDATE accounts SET held = held + 1 WHERE id = 2
+
+statement error (23514)
+UPDATE accounts SET balance = balance - 31 WHERE id = 2
+
+statement error (23514)
+UPDATE accounts SET held = -1 WHERE id = 2
+
+# What was held is taken.
+statement count 1
+UPDATE accounts SET held = held - 30, balance = balance - 30 WHERE id = 2
+
+statement count 1
+UPDATE accounts SET lowest = NULL WHERE id = 2
+
+statement count 1
+UPDATE accounts SET held = 0, balance = balance - 50 WHERE id = 2
+
+# One of several rows is enough.
+statement error (23514)
+UPDATE accounts SET balance = balance - 1 WHERE id IN (1, 2)
+
+query ?
+SELECT id, balance, held, lowest, state FROM accounts ORDER BY id
+----
+1 0 0 NULL open
+2 0 0 NULL NULL
+
+# Each statement of a transaction has to be right, not only the end.
+statement ok
+BEGIN
+
+statement count 1
+UPDATE accounts SET balance = balance + 10 WHERE id = 1
+
+statement count 1
+UPDATE accounts SET balance = balance - 10 WHERE id = 1
+
+statement error (23514)
+UPDATE accounts SET balance = balance - 10 WHERE id = 1
+
+statement ok
+ROLLBACK
+
+# A new key is a new row, and a row that goes away can be wrong for nothing.
+statement error (23514)
+UPDATE accounts SET id = 7, balance = -7 WHERE id = 1
+
+statement count 1
+DELETE FROM accounts WHERE id = 1
+
+# Names, functions and operators mean the same as elsewhere.
+statement ok
+CREATE TABLE things ("Name" varchar(9) PRIMARY KEY CHECK ("Name" = lower("Name") AND length(things."Name") > 1), n numeric(6, 2) CHECK (n BETWEEN -1 AND 1.005 OR n IS NULL), day timestamptz CHECK (day > '2026-01-01 00:00:00+00'), code text CHECK (code LIKE 'a%' AND NOT code LIKE '%z'), k int CHECK (CASE WHEN k > 5 THEN k % 2 = 0 ELSE k <> 3 END), m int CHECK (10 / m > 1))
+
+statement count 1
+INSERT INTO things VALUES ('ab', 1.004, '2026-01-01 00:00:01+00', 'ab', 6, 5)
+
+# The value is rounded before it is checked.
+statement error (23514)
+INSERT INTO things (  "Name", n) VALUES ('cd', 1.006)
+
+statement count 1
+INSERT INTO things ("Name", n) VALUES ('cd', NULL)
+
+statement error (23514)
+INSERT INTO things ("Name") VALUES ('X1')
+
+statement error (23514)
+INSERT INTO things ("Name") VALUES ('x')
+
+statement error (23514)
+UPDATE things SET day = '2026-01-01 05:30:00+05:30'
+
+statement error (23514)
+UPDATE things SET code = 'abz'
+
+statement error (23514)
+UPDATE things SET k = 7
+
+statement error (23514)
+UPDATE things SET k = 3
+
+statement error (23514)
+UPDATE things SET m = 6
+
+# The condition itself can fail.
+statement error (22012)
+UPDATE things SET m = 0
+
+# A constant is a condition too.
+statement ok
+CREATE TABLE never (a int PRIMARY KEY, CHECK (false))
+
+statement error (23514)
+INSERT INTO never VALUES (1)
+
+statement ok
+CREATE TABLE unknown (a int PRIMARY KEY, CHECK (NULL))
+
+statement count 1
+INSERT INTO unknown VALUES (1)
+
+statement error (42804)
+CREATE TABLE u (a int PRIMARY KEY, CHECK (a))
+
+statement error (42703)
+CREATE TABLE u (a int PRIMARY KEY, CHECK (b > 0))
+
+statement error (42P01)
+CREATE TABLE u (a int PRIMARY KEY, CHECK (things.k > 0))
+
+statement error (42803)
+CREATE TABLE u (a int PRIMARY KEY, CHECK (sum(a) > 0))
+
+statement error (42883)
+CREATE TABLE u (a int PRIMARY KEY, CHECK (a = 'x'::text))
+
+statement error (22P02)
+CREATE TABLE u (a int PRIMARY KEY, CHECK (a = 'x'))
+
+statement error (0A000)
+CREATE TABLE u (a int PRIMARY KEY, CHECK (a = (SELECT 1)))
+
+statement error (42710)
+CREATE TABLE u (a int PRIMARY KEY, CONSTRAINT c CHECK (a > 0), CONSTRAINT c CHECK (a > 1))
+
+statement error (42601)
+CREATE TABLE u (a int PRIMARY KEY, CHECK a > 0)

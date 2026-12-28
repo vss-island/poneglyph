@@ -7,6 +7,8 @@ use bigdecimal::{BigDecimal, RoundingMode};
 use serde::{Deserialize, Serialize};
 
 use super::error::{SqlError, code};
+use super::expr::Expr;
+use super::plan;
 use super::value::{Type, Value, out_of_range};
 use crate::numbers::{RowPlace, TableNumber};
 use crate::types::RowKey;
@@ -33,6 +35,20 @@ pub(crate) struct Table {
     ///
     /// `None` for tables from before there was such an order. All columns of their keys decide.
     pub placed_by: Option<Vec<usize>>,
+    /// In the order of their names, which is the one in which Postgres looks at them.
+    pub checks: Vec<Check>,
+}
+
+/// A condition that all rows of a table meet. The result depends on nothing but the row.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Check {
+    pub name: String,
+    /// What is stored of the condition.
+    pub sql: String,
+    /// The same with the columns of the table.
+    pub condition: Expr,
+    /// The columns that the condition names, as often as it does.
+    pub reads: Vec<usize>,
 }
 
 /// A table of the `information_schema`. Its rows come from the [`Catalog`], and nobody can change them.
@@ -115,6 +131,17 @@ impl Column {
     }
 }
 
+impl Check {
+    pub fn new(name: String, sql: String, condition: Expr) -> Self {
+        Self {
+            name,
+            sql,
+            reads: condition.columns(),
+            condition,
+        }
+    }
+}
+
 impl Relation {
     pub fn schema(&self) -> &'static str {
         match self {
@@ -168,6 +195,7 @@ impl Table {
             columns: (0..columns).map(column).collect(),
             key: Vec::new(),
             placed_by: None,
+            checks: Vec::new(),
         }
     }
 
@@ -183,6 +211,21 @@ impl Table {
             return Err(SqlError::new(code::NOT_NULL, message));
         }
         Ok(value)
+    }
+
+    /// Checks a new row, whose values have all been through [`Self::check`].
+    pub fn check_row(&self, row: &[Value]) -> Result<(), SqlError> {
+        for check in &self.checks {
+            // Like in Postgres, null is good enough.
+            if check.condition.eval(&|index| row[index].clone())? == Value::Bool(false) {
+                let message = format!(
+                    "new row for relation \"{}\" violates check constraint \"{}\"",
+                    self.name, check.name
+                );
+                return Err(SqlError::new(code::CHECK, message));
+            }
+        }
+        Ok(())
     }
 
     /// Where a row with this primary key is stored.
@@ -231,7 +274,12 @@ impl Table {
     pub fn encode(&self) -> Arc<[u8]> {
         let mut out = Vec::new();
         let mut put = |value: Value| value.store(&mut out);
-        put(Value::Int(if self.placed_by.is_some() { 2 } else { 1 }));
+        let version = match (&self.placed_by, self.checks.is_empty()) {
+            (None, _) => 1, // Nobody makes such tables any more, so they have no checks.
+            (Some(_), true) => 2,
+            (Some(_), false) => 3,
+        };
+        put(Value::Int(version));
         put(Value::Int(self.columns.len() as i64));
         for c in &self.columns {
             put(Value::Text(c.name.clone()));
@@ -263,6 +311,13 @@ impl Table {
                 put(Value::Int(*index as i64));
             }
         }
+        if version == 3 {
+            put(Value::Int(self.checks.len() as i64));
+            for check in &self.checks {
+                put(Value::Text(check.name.clone()));
+                put(Value::Text(check.sql.clone()));
+            }
+        }
         out.into()
     }
 
@@ -275,7 +330,7 @@ impl Table {
             }
         }
         let version = int(input)?;
-        if !matches!(version, 1 | 2) {
+        if !matches!(version, 1..=3) {
             return None;
         }
         let mut columns = Vec::new();
@@ -320,19 +375,41 @@ impl Table {
             1 => None,
             _ => Some(positions()?),
         };
+        let mut checks = Vec::new();
+        if version == 3 {
+            for _ in 0..int(input)? {
+                let (Value::Text(name), Value::Text(sql)) =
+                    (Value::load(input)?, Value::load(input)?)
+                else {
+                    return None;
+                };
+                checks.push((name, sql));
+            }
+        }
         let valid = input.is_empty()
             && !key.is_empty()
             && key.iter().all(|i| *i < columns.len())
             && placed_by
                 .as_ref()
                 .is_none_or(|p| !p.is_empty() && p.iter().all(|i| key.contains(i)));
-        valid.then(|| Self {
+        if !valid {
+            return None;
+        }
+        let mut table = Arc::new(Self {
             number,
             name: name.into(),
             columns,
             key,
             placed_by,
-        })
+            checks: Vec::new(),
+        });
+        let checks = checks.into_iter().map(|(name, sql)| {
+            let condition = plan::check_condition(&table, &sql).ok()?;
+            Some(Check::new(name, sql, condition))
+        });
+        let checks = checks.collect::<Option<_>>()?;
+        Arc::make_mut(&mut table).checks = checks;
+        Some(Arc::unwrap_or_clone(table))
     }
 }
 
@@ -489,6 +566,7 @@ mod tests {
             columns: columns.map(|(name, ty)| Column::new(name, ty)).into(),
             key: vec![0],
             placed_by: None,
+            checks: Vec::new(),
         };
         table.columns[0].default = Some(Default::UuidV7);
         table.columns[2].default = Some(Default::Constant(Value::Text("none".into())));
@@ -518,6 +596,23 @@ mod tests {
                 );
             }
         }
+        let conditions = ["customer > 0 OR orders.note IS NULL", "length(note) < 5"];
+        let shared = Arc::new(table.clone());
+        let check = |sql: &str| {
+            let condition = plan::check_condition(&shared, sql).unwrap();
+            Check::new(format!("{sql}?"), sql.into(), condition)
+        };
+        table.checks = conditions.map(check).into();
+        let bytes = table.encode();
+        let decode = |bytes: &[u8]| Table::decode(TableNumber::new(3), "orders", bytes);
+        assert_eq!(decode(&bytes), Some(table.clone()));
+        assert_eq!(table.checks[0].reads, [1, 2]);
+        for len in 0..bytes.len() {
+            assert_eq!(decode(&bytes[..len]), None);
+        }
+        table.checks[1].sql = "gone < 5".into();
+        assert_eq!(decode(&table.encode()), None);
+        table.checks.clear();
         // Only the key can decide about the place.
         for wrong in [vec![], vec![1]] {
             table.placed_by = Some(wrong);

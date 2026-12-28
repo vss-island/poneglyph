@@ -480,7 +480,7 @@ async fn what_is_not_supported_is_refused() {
         "INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'y'",
         "CREATE TABLE u (a int PRIMARY KEY, b float)",
         "CREATE TABLE u (a int PRIMARY KEY, b int UNIQUE)",
-        "CREATE TABLE u (a int PRIMARY KEY, b int CHECK (b > 0))",
+        "CREATE TABLE u (a int PRIMARY KEY, b timestamptz CHECK (b < now()))",
         "CREATE TABLE u (a int PRIMARY KEY REFERENCES t (a))",
         "CREATE TEMPORARY TABLE u (a int PRIMARY KEY)",
         "CREATE TABLE u AS SELECT 1",
@@ -1039,7 +1039,7 @@ async fn everything_is_there_after_the_server_was_killed() {
     client
         .batch_execute(
             "CREATE TABLE orders (id uuid PRIMARY KEY, transfer uuid NOT NULL, note varchar(9));
-             CREATE TABLE more (a int, b int DEFAULT 5, PRIMARY KEY (b, a))",
+             CREATE TABLE more (a int CHECK (a <> 9), b int DEFAULT 5, PRIMARY KEY (b, a))",
         )
         .await
         .unwrap();
@@ -1078,6 +1078,8 @@ async fn everything_is_there_after_the_server_was_killed() {
     );
     let (code, _) = failure(&client, "INSERT INTO more (a) VALUES (2)").await;
     assert_eq!(code, "23505");
+    let (code, _) = failure(&client, "INSERT INTO more (a) VALUES (9)").await;
+    assert_eq!(code, "23514");
     client
         .batch_execute("CREATE TABLE third (a int PRIMARY KEY)")
         .await
@@ -1630,6 +1632,90 @@ async fn a_condition_of_an_update_holds_at_the_commit() {
     assert_eq!(spent, 99);
     let sql = "SELECT a, b FROM t ORDER BY a";
     assert_eq!(text(&client, sql).await.unwrap(), "1|1 2|99");
+}
+
+/// Payments and reservations of the same account, on several shards, never take more than there is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_holds_whatever_many_clients_do() {
+    let server = Server::start(3);
+    let client = server.connect().await;
+    let sql = "CREATE TABLE t (a int PRIMARY KEY, b bigint NOT NULL, held bigint NOT NULL,
+                   CONSTRAINT enough CHECK (b - held >= 0), CHECK (held >= 0));
+               INSERT INTO t VALUES (1, 300, 0), (2, 0, 0), (3, 0, 0), (4, 0, 0)";
+    client.batch_execute(sql).await.unwrap();
+    let work = (0..12).map(async |n| {
+        let client = server.connect().await;
+        let (mut spent, mut held, mut refused) = (0, 0, 0);
+        while refused < 3 {
+            let to = 2 + n % 3;
+            let (change, amount) = if n % 4 == 0 {
+                ("held = held + 2", 0)
+            } else {
+                ("b = b - 3", 3)
+            };
+            let sql = format!(
+                "BEGIN; UPDATE t SET {change} WHERE a = 1;
+                 UPDATE t SET b = b + {amount} WHERE a = {to}; COMMIT"
+            );
+            match client.batch_execute(&sql).await {
+                Ok(()) if amount == 0 => held += 2,
+                Ok(()) => spent += amount,
+                Err(e) => {
+                    let e = e.as_db_error().unwrap();
+                    match e.code().code() {
+                        // Somebody else was faster.
+                        "40001" => {}
+                        "23514" => {
+                            assert!(e.message().contains("\"enough\""), "{e}");
+                            refused += 1;
+                        }
+                        _ => panic!("{e}"),
+                    }
+                    client.batch_execute("ROLLBACK").await.unwrap();
+                }
+            }
+        }
+        (spent, held)
+    });
+    let done = futures::future::join_all(work).await;
+    let spent: i64 = done.iter().map(|(spent, _)| *spent).sum();
+    let held: i64 = done.iter().map(|(_, held)| *held).sum();
+    assert!(spent > 0 && held > 0, "{spent} and {held}");
+    let left = 300 - spent - held;
+    assert!((0..3).contains(&left), "{left} are left");
+    let sql = "SELECT b, held FROM t WHERE a = 1";
+    let expected = format!("{}|{held}", 300 - spent);
+    assert_eq!(text(&client, sql).await.unwrap(), expected);
+    let sql = "SELECT sum(b) FROM t WHERE a > 1";
+    assert_eq!(text(&client, sql).await.unwrap(), spent.to_string());
+}
+
+/// The rule was met when the statement ran, but not any more at the COMMIT.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_is_made_again_at_the_commit() {
+    let server = Server::start(2);
+    let (a, b) = (server.connect().await, server.connect().await);
+    let sql = "CREATE TABLE t (a int PRIMARY KEY, b int CHECK (b >= 0), c text);
+               INSERT INTO t VALUES (1, 10, 'x'), (2, 10, 'x')";
+    a.batch_execute(sql).await.unwrap();
+    // The second one isn't only an addition.
+    for change in ["b = b - 8", "b = b - 8, c = 'y'"] {
+        a.batch_execute("UPDATE t SET b = 10").await.unwrap();
+        let sql = format!("BEGIN; UPDATE t SET {change}");
+        a.batch_execute(&sql).await.unwrap();
+        let sql = "UPDATE t SET b = 5 WHERE a = 2";
+        b.batch_execute(sql).await.unwrap();
+        assert_eq!(failure(&a, "COMMIT").await.0, "40001");
+        // The next try finds out why.
+        let (code, message) = failure(&a, &sql.replace('5', "-5")).await;
+        assert_eq!(code, "23514");
+        assert_eq!(
+            message,
+            "new row for relation \"t\" violates check constraint \"t_b_check\""
+        );
+        let rows = text(&a, "SELECT a, b, c FROM t ORDER BY a").await.unwrap();
+        assert_eq!(rows, "1|10|x 2|5|x");
+    }
 }
 
 /// A row that gets much larger before the COMMIT doesn't cost the server much.

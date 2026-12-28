@@ -48,7 +48,10 @@ of three runs:
 | It works out the new row, and transactions across shards take turns | 11,000 | 5,300 | 16,900 |
 | It adds for many undecided transactions at once | 11,000 | 10,900 | 35,100 |
 
-Before that, an `UPDATE` failed if somebody else had changed the row since it was read, and clients had to send each
+A `CHECK` on the balances, even one with two columns such as `balance - held >= …`, makes no difference that is larger
+than that between two runs.
+
+Before both, an `UPDATE` failed if somebody else had changed the row since it was read, and clients had to send each
 transfer of `busy-random-ids` about five times. Now no transfer is sent again.
 
 ### While somebody reads

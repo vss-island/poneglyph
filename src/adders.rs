@@ -217,7 +217,7 @@ mod tests {
         fn expected(&self, at: Time) -> (Time, Arc<[u8]>) {
             let mut row = (
                 Time::new(1),
-                encode_row(&[Value::Int(START), Value::Int(0)]),
+                encode_row(&[Value::Int(START), Value::Int(0), Value::Int(0)]),
             );
             for (posted_at, change) in &self.made {
                 if *posted_at > at {
@@ -242,7 +242,7 @@ mod tests {
     #[test]
     fn many_can_add_to_a_row_at_the_same_time() {
         let (mut most, mut posted, mut waited, mut past, mut replaced) = (0, 0, 0, 0, 0);
-        for seed in 0..3_000 {
+        for seed in 0..4_000 {
             let mut rng = Rng(seed);
             let mut t = Test {
                 state: Test::open(&[]),
@@ -250,7 +250,7 @@ mod tests {
                 clock: Time::ZERO,
                 made: Vec::new(),
             };
-            let value = encode_row(&[Value::Int(START), Value::Int(0)]);
+            let value = encode_row(&[Value::Int(START), Value::Int(0), Value::Int(0)]);
             let writes = vec![Write::InsertRow { key: key(), value }];
             t.write(Record::Applied { writes });
             let mut open = BTreeMap::new();
@@ -260,9 +260,17 @@ mod tests {
                 match rng.below(7) {
                     0..3 => {
                         let amount = rng.below(60) as i64 - 35;
-                        // What the row must have before.
+                        // What the row must have before. The check asks for more if some is reserved.
                         let limit = (0, (-amount).max(0) + rng.below(20) as i64);
-                        let step = Arc::new(Step::adding(2, &[(0, amount), (1, 1)], limit));
+                        let step = match rng.below(12) {
+                            0 => {
+                                let amount = rng.below(30) as i64 - 15;
+                                let limit = (2, (-amount).max(0));
+                                Step::adding(3, &[(2, amount), (1, 1)], limit)
+                            }
+                            _ => Step::adding(3, &[(0, amount), (1, 1)], limit),
+                        };
+                        let step = Arc::new(step.with_check("c0 - c2 >= 0"));
                         let first = StepNumber::new(0);
                         let steps = Steps::from([(first, step.clone())]);
                         let update = Write::Update {
@@ -333,6 +341,7 @@ mod tests {
                         let (_, version, value) = seen[i].clone();
                         let mut value = load_row(&value).unwrap();
                         value[0] = Value::Int(START);
+                        value[2] = Value::Int(0);
                         let value = encode_row(&value);
                         let change = Write::ChangeRow {
                             key: key(),
