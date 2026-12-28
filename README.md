@@ -161,7 +161,8 @@ the shard that has the answer. The transfers of one account come from its histor
 
 - All accounts are kept in memory, at roughly 200 bytes each. So is an index of the stores, which
   grows by a few bytes for every transfer.
-- The logs are never shortened, so everything is on disk about twice.
+- The logs are never shortened. Together with the stores, a database takes up almost three times the
+  size of its logs.
 - Opening a database checks only the part of the log that isn't in the store yet. To check all of it,
   move the `shard-…` directories away while the database is stopped, and open it again.
 - Each shard needs up to about 20 open files. With very many shards, raise the limit of the process.
