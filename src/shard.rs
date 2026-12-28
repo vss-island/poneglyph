@@ -87,7 +87,8 @@
 //!
 //! A client can have its answer before a participant has heard the decision. So a read first waits
 //! for the holds of other shards that were there when it arrived. That way it sees every transaction
-//! that was confirmed before it was sent.
+//! that was confirmed before it was sent. If others add to a row meanwhile, it can have to wait for some
+//! of those too, see [`Shard::go_on`].
 //!
 //! A read of several shards has to see the same transactions on all of them. It first asks each one
 //! for its clock and takes the highest, so everything that was confirmed before has an earlier time.
@@ -312,8 +313,7 @@ pub(crate) struct Shard<S, T> {
     ends: Vec<TellEnd>,
     /// What waits for each hold to end.
     waiting: BTreeMap<Attempt, Vec<Waiter<T>>>,
-    /// Reads that wait, with the number of holds left.
-    waiting_reads: HashMap<u64, (usize, ReadFn)>,
+    waiting_reads: HashMap<u64, WaitingRead>,
     next_read: u64,
     /// Parts of other shards' attempts that wait.
     waiting_parts: BTreeMap<Attempt, Prepared>,
@@ -322,6 +322,15 @@ pub(crate) struct Shard<S, T> {
     stopped_peers: HashSet<ShardId>,
     /// The highest timestamp this shard has used or received.
     clock: Time,
+}
+
+struct WaitingRead {
+    /// The number of holds that it still waits for.
+    left: usize,
+    run: ReadFn,
+    /// What the read looks at, and the latest posting time of the holds that it has waited for. `None`
+    /// if it only waits for those that could hide one of them.
+    first: Option<(Scope, Time)>,
 }
 
 enum Waiter<T> {
@@ -834,7 +843,7 @@ impl<S: Storage, T> Shard<S, T> {
                         Some(posted_at) => Record::Posted { attempt, posted_at },
                         None => Record::Released { attempt },
                     })?;
-                    self.wake(attempt)?;
+                    self.wake(attempt, posted_at)?;
                 }
             }
             PeerMessage::Query { hold } => {
@@ -1002,7 +1011,7 @@ impl<S: Storage, T> Shard<S, T> {
                 writes,
             })?;
             self.resolve(hold, participants, Some(at));
-            self.wake(self.own(hold))?;
+            self.wake(self.own(hold), Some(at))?;
             self.finish(pending, Ok(Some(at)));
         }
         Ok(())
@@ -1021,7 +1030,7 @@ impl<S: Storage, T> Shard<S, T> {
         let participants = self.participants(hold);
         self.state.release_own(hold)?;
         self.resolve(hold, participants, None);
-        self.wake(self.own(hold))
+        self.wake(self.own(hold), None)
     }
 
     fn own_hold(&self, number: AttemptNumber) -> &Hold {
@@ -1078,8 +1087,8 @@ impl<S: Storage, T> Shard<S, T> {
         for waiter in waiters {
             match waiter {
                 Waiter::Read(id) => {
-                    if let Some((_, read)) = self.waiting_reads.remove(&id) {
-                        self.failed.push((read, peer));
+                    if let Some(read) = self.waiting_reads.remove(&id) {
+                        self.failed.push((read.run, peer));
                     }
                 }
                 Waiter::Part(attempt) => {
@@ -1095,12 +1104,13 @@ impl<S: Storage, T> Shard<S, T> {
         Ok(())
     }
 
-    /// Carries on with whatever waited for a hold that has just ended.
+    /// Carries on with whatever waited for a hold that has just ended. `posted_at` is `None` if it was
+    /// called off.
     ///
     /// Parts go first, in the order of their attempts, because those already hold something on other
     /// shards. If a waiting commit took the key instead, it would be the later attempt and send the
     /// part back to start again. Two shards could do that to each other forever.
-    fn wake(&mut self, ended: Attempt) -> Result<(), StorageError> {
+    fn wake(&mut self, ended: Attempt, posted_at: Option<Time>) -> Result<(), StorageError> {
         let mut waiters = self.waiting.remove(&ended).unwrap_or_default();
         waiters.sort_by_key(|waiter| match waiter {
             Waiter::Read(_) => (0, None),
@@ -1114,11 +1124,14 @@ impl<S: Storage, T> Shard<S, T> {
             match waiter {
                 Waiter::Read(id) => {
                     // It is gone if it failed because of another hold.
-                    if let Some((left, _)) = self.waiting_reads.get_mut(&id) {
-                        *left -= 1;
-                        if *left == 0 {
-                            let (_, read) = self.waiting_reads.remove(&id).expect("just seen");
-                            self.ready.push(read);
+                    if let Some(read) = self.waiting_reads.get_mut(&id) {
+                        read.left -= 1;
+                        if let (Some((_, latest)), Some(at)) = (&mut read.first, posted_at) {
+                            *latest = at.max(*latest);
+                        }
+                        if read.left == 0 {
+                            let read = self.waiting_reads.remove(&id).expect("just seen");
+                            self.go_on(read);
                         }
                     }
                 }
@@ -1138,26 +1151,53 @@ impl<S: Storage, T> Shard<S, T> {
         if let Scope::Snapshot(at) = scope {
             self.close(at)?;
         }
-        let holds = self.unsettled(scope);
+        let holds = self.unsettled(scope.clone());
+        self.wait_for(holds, run, Some((scope, Time::ZERO)));
+        Ok(())
+    }
+
+    /// Goes on with a read once the holds that it waited for have ended.
+    ///
+    /// One of them can have been posted by a clock that is ahead of this one. Others that came after the
+    /// read can add to the same row since an earlier time, and then [`State::latest_time`] is too early
+    /// to see it. So these must end as well. All that come from now on are later.
+    fn go_on(&mut self, read: WaitingRead) {
+        let holds = match read.first {
+            Some((scope, latest)) => {
+                let mut holds = self.unsettled(scope);
+                holds.retain(|a| {
+                    self.state
+                        .hold(*a)
+                        .is_some_and(|hold| hold.held_at < latest)
+                });
+                holds
+            }
+            None => Vec::new(),
+        };
+        self.wait_for(holds, read.run, None);
+    }
+
+    fn wait_for(&mut self, holds: Vec<Attempt>, run: ReadFn, first: Option<(Scope, Time)>) {
         if let Some(stopped) = holds
             .iter()
             .find(|a| self.stopped_peers.contains(&a.coordinator))
         {
             self.failed.push((run, stopped.coordinator));
-            return Ok(());
+            return;
         }
         if holds.is_empty() {
             self.ready.push(run);
-            return Ok(());
+            return;
         }
         let id = self.next_read;
         self.next_read += 1;
-        self.waiting_reads.insert(id, (holds.len(), run));
+        let left = holds.len();
+        self.waiting_reads
+            .insert(id, WaitingRead { left, run, first });
         for attempt in holds {
             let waiters = self.waiting.entry(attempt).or_default();
             waiters.push(Waiter::Read(id));
         }
-        Ok(())
     }
 
     /// Makes sure that nothing is posted up to `at` any more, except by the holds that are here now.

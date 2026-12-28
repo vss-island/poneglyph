@@ -347,3 +347,74 @@ fn a_key_is_free_as_soon_as_a_client_knows_that_its_row_is_gone() {
     assert_eq!(c.answers[&again].as_ref().err(), None);
     assert!(c.purse_time(1).is_some());
 }
+
+/// A read waits for a hold whose outcome its client may know. If that was posted by a clock that is
+/// ahead, others that add to the row can hold it since an earlier time. The read must still see it.
+#[test]
+fn a_read_sees_an_addition_that_was_posted_by_a_clock_that_is_ahead() {
+    for one_row in [true, false] {
+        // The clock of shard 2 is ahead of the others.
+        let mut c = Cluster::new(1, 3);
+        for n in 0..3 {
+            let purse = Purse {
+                amount: 100,
+                moves: 0,
+            };
+            c.submit(all_of([Write::InsertRow {
+                key: key(n),
+                value: purse.store().unwrap(),
+            }]));
+        }
+        c.settle();
+        let add = |c: &mut Cluster, coordinator, amount| {
+            let step = StepNumber::new(0);
+            let update = |n| Write::Update {
+                key: key(n),
+                steps: vec![step],
+            };
+            let adding = Step::adding(2, &[(0, amount), (1, 1)], (0, 0));
+            c.submit(Transaction {
+                writes: vec![update(coordinator), update(0)],
+                steps: Steps::from([(step, Arc::new(adding))]),
+                ..Transaction::new()
+            });
+            c.step(coordinator.into(), 1).unwrap();
+            c.step(0, 1).unwrap(); // Shard 0 holds its part.
+        };
+        add(&mut c, 2, 5);
+        c.now = c.now + 1_000;
+        c.step(2, 1).unwrap();
+        assert!(c.unanswered.is_empty(), "the client knows of it");
+        let resolve = c.inboxes[0].pop_front().unwrap();
+
+        let found = Arc::new(Mutex::new(Vec::new()));
+        let answers = Arc::clone(&found);
+        // A read of what is there now can't pause.
+        c.shards[0].set_first_pace(Pace::to_the_end);
+        let mut scan = Scan::rows(TABLE, 2, None, Time::MAX);
+        if one_row {
+            scan = scan.of_row(key(0));
+        }
+        let scope = scan.scope();
+        assert_eq!(matches!(scope, Scope::Row(_)), one_row);
+        let run = Arc::new(scan).read(move |answer| {
+            let Ok(Ok(part)) = answer else {
+                panic!("the shard is there and has the rows");
+            };
+            let rows = part.into_values();
+            let amounts = rows.iter().map(|r| Purse::from_values(r).amount);
+            lock(&answers).extend(amounts);
+        });
+        c.inboxes[0].push_back(Input::Read { scope, run });
+        c.step(0, 1).unwrap();
+        add(&mut c, 1, 7);
+        c.inboxes[0].push_back(resolve);
+        c.step(0, 1).unwrap();
+        c.settle();
+        let found = lock(&found).clone();
+        assert!(
+            [[105], [112]].contains(&found[..].try_into().unwrap()),
+            "{found:?}"
+        );
+    }
+}

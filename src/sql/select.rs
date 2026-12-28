@@ -643,6 +643,13 @@ impl Scan {
 }
 
 impl Scan {
+    /// The same for one row.
+    #[cfg(test)]
+    pub fn of_row(self, key: RowKey) -> Self {
+        let accesses = vec![Access::Row(key)];
+        Self { accesses, ..self }
+    }
+
     pub fn scope(&self) -> Scope {
         match self.accesses.as_slice() {
             _ if self.at != Time::MAX => Scope::Snapshot(self.at),

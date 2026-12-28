@@ -304,8 +304,8 @@ impl State {
     ///
     /// When a transaction adds to a row, others can be posted later and still have an earlier time. So
     /// what is there now can be something that never was, and its posting time doesn't say which others
-    /// are missing. Before the earliest hold, nothing can change any more. A read has waited for the
-    /// holds that were there when it came, so everything that its client knows of is earlier too.
+    /// are missing. Before the earliest hold, nothing can change any more. A read has waited for all
+    /// holds that are earlier than something that its client may know of.
     pub fn latest_time(&self, key: Option<&RowKey>) -> Time {
         let Some(key) = key else {
             return self.adding.first().map_or(Time::MAX, |(at, _)| *at);
