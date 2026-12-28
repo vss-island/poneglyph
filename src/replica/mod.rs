@@ -147,6 +147,7 @@ pub(crate) struct Replica<S: Storage, T> {
     copies: Copies,
     /// Messages about lost frames that have to be sent.
     lost: Vec<Message>,
+    ticks: usize,
 }
 
 enum Role<T> {
@@ -267,6 +268,7 @@ impl<S: Storage, T> Replica<S, T> {
             batches: 0,
             copies,
             lost: Vec::new(),
+            ticks: 0,
         })
     }
 
@@ -276,6 +278,40 @@ impl<S: Storage, T> Replica<S, T> {
             return;
         }
         self.raft.tick();
+        self.ticks += 1;
+        if self.ticks.is_multiple_of(HEARTBEAT) && self.raft.raft.leader_id == raft::INVALID_ID {
+            self.ask_for_lost();
+        }
+    }
+
+    /// Without a leader, this asks the other copies for frames that this one has lost. The others may be unable to
+    /// elect anybody without them, if only a copy has them that doesn't count yet.
+    fn ask_for_lost(&mut self) {
+        let Some(lost) = self.raft.store().lost() else {
+            return;
+        };
+        let others = self.copies.all().map(u64::from);
+        for other in others.filter(|other| *other != self.settings.id) {
+            let mut message = self.lost_message(other);
+            (message.log_term, message.index) = (lost.term, lost.frames);
+            self.lost.push(message);
+        }
+    }
+
+    /// Says that frames are missing after the last one.
+    fn lost_message(&self, to: u64) -> Message {
+        let raft = &self.raft.raft;
+        let mut message = Message {
+            from: raft.id,
+            to,
+            term: raft.term,
+            reject: true,
+            reject_hint: raft.raft_log.last_index(),
+            context: LOST.into(),
+            ..Message::default()
+        };
+        message.set_msg_type(MessageType::MsgAppendResponse);
+        message
     }
 
     /// Whether [`Self::run`] has yet to write frames that Raft has. They may change who has the copies, so
@@ -289,8 +325,17 @@ impl<S: Storage, T> Replica<S, T> {
     /// After an error the copy must be dropped.
     pub fn receive(&mut self, mut message: Message) -> Result<(), StorageError> {
         if message.context == LOST {
-            self.send_again(&message);
-            return Ok(());
+            return match message.get_msg_type() {
+                MessageType::MsgAppend => {
+                    self.take_back(&message);
+                    Ok(())
+                }
+                _ if self.raft.raft.state == StateRole::Leader => {
+                    self.send_again(&message);
+                    Ok(())
+                }
+                _ => self.give_back(&message),
+            };
         }
         let last = self.raft.raft.raft_log.last_index();
         let is_from_leader = message.get_msg_type() == MessageType::MsgHeartbeat
@@ -332,17 +377,7 @@ impl<S: Storage, T> Replica<S, T> {
         let leader = message.from;
         let _ = self.raft.step(message);
         if is_from_leader && self.raft.store().lost().is_some() {
-            let raft = &self.raft.raft;
-            let mut message = Message {
-                from: raft.id,
-                to: leader,
-                term: raft.term,
-                reject: true,
-                reject_hint: raft.raft_log.last_index(),
-                context: LOST.into(),
-                ..Message::default()
-            };
-            message.set_msg_type(MessageType::MsgAppendResponse);
+            let message = self.lost_message(leader);
             self.lost.push(message);
         }
         Ok(())
@@ -353,7 +388,7 @@ impl<S: Storage, T> Replica<S, T> {
     /// copy only elects somebody who has it.
     fn send_again(&mut self, message: &Message) {
         let raft = &mut self.raft.raft;
-        if raft.state != StateRole::Leader || raft.term != message.term {
+        if raft.term != message.term {
             return;
         }
         let Some(progress) = raft.mut_prs().get_mut(message.from) else {
@@ -365,6 +400,47 @@ impl<S: Storage, T> Replica<S, T> {
             progress.become_probe();
             progress.next_idx = message.reject_hint + 1;
             raft.send_append(message.from);
+        }
+    }
+
+    /// Sends another copy what it has lost, although nobody leads. This must have the last lost frame. Then
+    /// everything before it is also the same as the other copy once had.
+    fn give_back(&mut self, message: &Message) -> Result<(), StorageError> {
+        let (frames, last, from) = (self.raft.store(), message.index, message.reject_hint);
+        let is_known = last <= frames.count() && frames.term_of(last) == message.log_term;
+        if self.is_behind() || !is_known || from >= last {
+            return Ok(());
+        }
+        let size = Some(4 * MAX_PAYLOAD as u64);
+        let mut answer = Message {
+            from: self.settings.id,
+            to: message.from,
+            index: from,
+            log_term: frames.term_of(from),
+            entries: frames.entries_to_send(from + 1, last + 1, size)?,
+            context: LOST.into(),
+            ..Message::default()
+        };
+        answer.set_msg_type(MessageType::MsgAppend);
+        self.lost.push(answer);
+        Ok(())
+    }
+
+    /// Takes frames from [`Self::give_back`]. This copy had them before, so it promises nothing new to anybody,
+    /// and doesn't need a leader for it.
+    fn take_back(&mut self, message: &Message) {
+        let frames = self.raft.store();
+        let follows = message.index == frames.count()
+            && message.log_term == frames.last_term()
+            && message.entries.last().is_some_and(|entry| {
+                let end = End {
+                    term: entry.term,
+                    frames: entry.index,
+                };
+                frames.lost().is_some_and(|lost| end <= lost)
+            });
+        if follows && !self.is_behind() {
+            self.raft.raft.raft_log.append(&message.entries);
         }
     }
 

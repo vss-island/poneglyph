@@ -265,6 +265,8 @@ has, frames are lost. Then the copy goes on with what it has:
   would if nothing was missing. It never wants to lead itself.
 - It tells the leader, who sends the frames again. Raft has no message for that, so it is a rejection with the context
   `lost`.
+- If nobody leads, it asks all other copies. One that has the last lost frame sends what is missing. Sometimes nobody
+  can be elected before that, because only a copy that doesn't count yet has these frames.
 - This ends once its log goes that far again, or has a frame of a later term. A leader is always elected without the
   help of this copy or has everything that it had, so nothing confirmed can be missing by then.
 

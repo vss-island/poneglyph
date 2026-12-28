@@ -381,7 +381,8 @@ on the node that got the query. If the conditions name the columns that decide t
 - Damage in an old part of a log is only noticed when somebody needs that part, for example for a backup or for
   another copy. Nothing looks for it regularly.
 - If copies on two machines have lost the same part of their logs, their shard waits, because that part may have been
-  confirmed. There is no command yet to go on without it.
+  confirmed. It also waits if a copy loses its vote file while only one other copy counts, for example because the
+  third one was damaged just before. There is no command yet to go on without it.
 - If the files of a copy are damaged, it is repaired by itself. If its disk fails with an error, it is not. Then it
   stops until the node is restarted, and the other copies go on.
 - A backup is about as large as the logs, and isn't compressed. A new one can't replace parts of an old one,

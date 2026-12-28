@@ -194,7 +194,6 @@ impl<S: Storage> Frames<S> {
         }
     }
 
-    #[cfg(test)]
     pub fn count(&self) -> u64 {
         self.count
     }
@@ -313,7 +312,8 @@ impl<S: Storage> Frames<S> {
         self.failure.borrow_mut().take()
     }
 
-    fn entries_to_send(
+    /// The frames from `low` on and before `high`, as many as fit, but at least one.
+    pub fn entries_to_send(
         &self,
         low: u64,
         high: u64,
@@ -339,7 +339,7 @@ impl<S: Storage> Frames<S> {
         Ok(entries)
     }
 
-    fn term_of(&self, index: u64) -> u64 {
+    pub fn term_of(&self, index: u64) -> u64 {
         let after = self.terms.partition_point(|(_, first)| *first <= index);
         after.checked_sub(1).map_or(0, |i| self.terms[i].0)
     }
@@ -348,14 +348,12 @@ impl<S: Storage> Frames<S> {
 impl<S: Storage> raft::Storage for Frames<S> {
     fn initial_state(&self) -> raft::Result<RaftState> {
         let vote = self.vote();
+        // The log can have a higher term only if it is from before there were copies. That also goes for what was
+        // lost. This copy must not begin a term again that it had frames of.
+        let known = self.own_end().max(self.end.end()).term;
         let hard_state = HardState {
-            // The log can have a higher term only if it is from before there were copies.
-            term: vote.term.max(self.last_term()),
-            vote: if vote.term < self.last_term() {
-                0
-            } else {
-                vote.to
-            },
+            term: vote.term.max(known),
+            vote: if vote.term < known { 0 } else { vote.to },
             commit: self.confirmed,
         };
         let members = self.copies();

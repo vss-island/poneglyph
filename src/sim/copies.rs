@@ -229,6 +229,11 @@ impl Machines {
         if !group.copies.iter().all(is_fine) || !group.copies[i].exists {
             return;
         }
+        // If one that has joined again doesn't count yet, the other two need each other.
+        let voters = &group.members.copies.voters;
+        if voters.len() < COPIES && voters.contains(&(i as u16 + 1)) {
+            return;
+        }
         self.crash(shard, i);
         let rng = &mut self.c.rng;
         let copy = &mut self.groups[shard].copies[i];
@@ -1112,6 +1117,57 @@ fn a_copy_that_has_lost_a_frame_elects_only_those_who_have_it() {
         }
         m.settle();
     }
+}
+
+/// A leader wrote a frame that only reached a copy that doesn't count yet, and then lost it.
+#[test]
+fn lost_frames_come_back_without_a_leader() {
+    let mut m = Machines::new(3, 1, 1 << 20);
+    m.ask_for(Change::Join(4), |p| matches!(p, Progress::Done));
+    m.groups[0].copies[3].exists = false;
+    let leader = m.elect(0, &[0, 1, 2], None);
+    while !m.is_settled() {
+        m.elect(0, &[0, 1, 2], None);
+    }
+    let newest = m.groups[0].copies[leader].disk.clone();
+    let (disk, votes) = (MemDisk::with_bytes(newest.bytes()), MemDirectory::default());
+    let members = m.groups[0].members.clone();
+    VoteFile::create(
+        Box::new(votes.clone()),
+        m.c.identity(0),
+        Vote::default(),
+        members,
+    )
+    .unwrap();
+    for i in 0..COPIES {
+        m.crash(0, i);
+    }
+    let copy = &mut m.groups[0].copies[3];
+    (copy.disk, copy.votes, copy.exists) = (disk, votes, true);
+    let all = frames(&newest);
+    newest.damage(|bytes| bytes[100] ^= 1);
+    m.groups[0].copies[leader].is_damaged = true;
+    m.groups[0].copies[leader].is_suspect = true;
+    m.start(0, leader);
+    let replica = m.groups[0].copies[leader].replica.as_ref().unwrap();
+    assert!(replica.has_lost() && replica.frame_count() < all.len() as u64);
+    for _ in 0..100 {
+        for i in [leader, 3] {
+            m.start(0, i);
+            m.tick(0, i);
+            m.step(0, i);
+            assert!(!m.groups[0].copies[i].leads);
+        }
+    }
+    assert!(
+        !m.groups[0].copies[leader]
+            .replica
+            .as_ref()
+            .unwrap()
+            .has_lost()
+    );
+    assert_eq!(frames(&newest), all);
+    m.settle();
 }
 
 /// If a file is damaged that says what the copy once had, a leader still knows some of it.
