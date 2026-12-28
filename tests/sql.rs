@@ -1157,3 +1157,107 @@ async fn everything_is_there_after_the_server_was_killed() {
         "2"
     );
 }
+
+/// Applications read columns by these names. All of them are those of Postgres.
+#[tokio::test]
+async fn columns_have_the_names_of_postgres() {
+    let server = Server::start(1);
+    let client = server.connect().await;
+    let sql = "CREATE TABLE t (a int PRIMARY KEY, b text, c numeric(6, 2))";
+    client.batch_execute(sql).await.unwrap();
+    for (sql, names) in [
+        (
+            "SELECT 1, a, t.b, lower(b), c::text, 1::bigint, (a), a + 1, 'x' AS \"Y z\" FROM t",
+            "?column?|a|b|lower|c|int8|a|?column?|Y z",
+        ),
+        (
+            "SELECT count(*), coalesce(1, 2), pg_catalog.upper('a'), current_database(), \
+             current_catalog",
+            "count|coalesce|upper|current_database|current_catalog",
+        ),
+        (
+            "SELECT CASE WHEN true THEN 1 END, CASE WHEN true THEN 1 ELSE a END, (1::text), \
+             true::boolean, 1::smallint, 1::int, 1::numeric, 'x'::varchar FROM t",
+            "case|a|text|bool|int2|int4|numeric|varchar",
+        ),
+        (
+            "SELECT uuid '01941f29-7c00-7aaa-bfff-ffffffffffff', timestamptz '2026-12-28', \
+             now()::text, null::uuid, (CASE WHEN true THEN 1 END)::int8, *, t.* FROM t",
+            "uuid|timestamptz|now|uuid|int8|a|b|c|a|b|c",
+        ),
+        (
+            "INSERT INTO t VALUES (5, 'x', 2) RETURNING a, a + 1, t.b::varchar",
+            "a|?column?|b",
+        ),
+    ] {
+        let statement = client.prepare(sql).await.unwrap();
+        let found: Vec<_> = statement.columns().iter().map(|c| c.name()).collect();
+        assert_eq!(found.join("|"), names, "{sql}");
+    }
+}
+
+/// The parts of messages that people need to find a mistake.
+#[tokio::test]
+async fn messages_say_what_is_wrong() {
+    let server = Server::start(1);
+    let client = server.connect().await;
+    let sql = "CREATE TABLE t (a int, b int, c text NOT NULL, PRIMARY KEY (a, b))";
+    client.batch_execute(sql).await.unwrap();
+    client
+        .batch_execute("INSERT INTO t VALUES (1, 2, 'x')")
+        .await
+        .unwrap();
+    for (sql, part) in [
+        ("INSERT INTO t VALUES (1, 2, 'x')", "(a, b)=(1, 2)"),
+        (
+            "INSERT INTO t VALUES (1, 3, NULL)",
+            "column \"c\" of relation \"t\"",
+        ),
+        ("INSERT INTO t VALUES (now(), 3, 'x')", "column \"a\""),
+        (
+            "INSERT INTO transfers (id) VALUES (NULL)",
+            "sending the transfer again",
+        ),
+        ("SELECT true + 1", "boolean + integer"),
+        ("SELECT lower(1)", "lower(integer)"),
+        ("SELECT lower(NULL, 1.5)", "lower(unknown, numeric)"),
+        ("UPDATE t SET c = 'y'", "UPDATE"),
+        ("UPDATE accounts SET code = 1", "The ledger only ever grows"),
+        ("DELETE FROM transfers", "The ledger only ever grows"),
+        ("CREATE TABLE u (a int)", "needs a primary key"),
+        ("CREATE TABLE u (a float PRIMARY KEY)", "Use numeric"),
+        (
+            "CREATE TABLE u (a double precision PRIMARY KEY)",
+            "Use numeric",
+        ),
+        (
+            "CREATE TABLE u (a timestamp PRIMARY KEY)",
+            "Use timestamptz",
+        ),
+        ("CREATE TABLE u (a json PRIMARY KEY)", "The types are"),
+        (
+            "BEGIN; CREATE TABLE u (a int PRIMARY KEY); INSERT INTO u VALUES (1)",
+            "has committed",
+        ),
+        (
+            "ROLLBACK; BEGIN; SELECT * FROM u",
+            "relation \"u\" does not exist",
+        ),
+    ] {
+        let error = client.batch_execute(sql).await.unwrap_err();
+        let error = error.as_db_error().unwrap();
+        let text = [Some(error.message()), error.detail(), error.hint()];
+        let text = text.into_iter().flatten().collect::<Vec<_>>().join("\n");
+        assert!(text.contains(part), "{sql}: {text}");
+    }
+    // A hint about tables that wait for a commit would be wrong here.
+    let error = client.batch_execute("ROLLBACK; BEGIN; SELECT * FROM u");
+    let error = error.await.unwrap_err();
+    assert_eq!(error.as_db_error().unwrap().hint(), None);
+    client.batch_execute("ROLLBACK").await.unwrap();
+    let error = client
+        .batch_execute("UPDATE t SET c = 'y'")
+        .await
+        .unwrap_err();
+    assert_eq!(error.as_db_error().unwrap().hint(), None);
+}

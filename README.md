@@ -194,7 +194,8 @@ the shard that has the answer. The transfers of one account come from its histor
 - A transaction across shards needs three disk syncs, one after another, before the caller gets its
   answer. Within a shard it needs one.
 - A transaction can write 768 KiB, which is about 12,000 transfers.
-- If a shard's disk fails, that shard stops until the ledger is reopened. The others carry on.
+- If a shard's disk fails, that shard stops until the ledger is reopened. The others carry on. If only
+  a query can't read something, that query gets an error and the shard carries on.
 - If the last frame of a log is damaged, it looks the same as a write that a crash cut short, so it
   is dropped. Keeping copies on other machines is the planned answer.
 
@@ -207,6 +208,7 @@ things going wrong. The tests here copy that:
 | --- | --- |
 | `src/sim.rs` | Stops the shards inside random disk operations, then loses or damages whatever was not synced. Compares balances, histories and stores with the transfers that were sent |
 | `src/sim/network.rs` | Also loses, repeats and reorders the messages between shards, and restarts single shards while the others carry on |
+| `src/sim/faults.rs` | Makes reads, writes and syncs fail, and fills up the disk, before it cuts the power |
 | `tests/kill.rs` | Kills a real process with `SIGKILL`, over and over |
 | `tests/damage.rs` | Damages, cuts, swaps and extends the files, and fills up the disk |
 | `tests/model.rs` | Does random work on a ledger, and compares every answer with a simple model |

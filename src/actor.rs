@@ -233,6 +233,9 @@ mod tests {
         fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
             self.0.append(bytes)
         }
+        fn rewrite(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+            self.0.rewrite(offset, bytes)
+        }
         fn sync(&mut self) -> io::Result<()> {
             if self.1.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(io::Error::other("disk failed"));

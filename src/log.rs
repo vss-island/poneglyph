@@ -159,8 +159,8 @@ impl<S: Storage> Log<S> {
             )));
         }
 
-        // A killed process can leave a frame that was written but never synced. Sync before relying
-        // on it, or a later power loss could take back something this run has already reported.
+        // A killed process can leave changes that were never synced. Sync before relying on them, or
+        // a later power loss could take back something this run has already reported.
         storage.sync()?;
 
         let beginning = LogPosition {
@@ -198,6 +198,14 @@ impl<S: Storage> Log<S> {
                 log.drop_torn_frame(offset, len)?;
                 break;
             };
+            if offset + frame.len() as u64 == len {
+                // If writing this frame failed and the process was killed before it could cut the
+                // frame off, the operating system may believe that there is nothing left to write.
+                // This makes it write the frame again, which helps on XFS and Btrfs. ext4 may still
+                // lose it (see `docs/log-format.md`).
+                log.storage.rewrite(offset, &frame)?;
+                log.storage.sync()?;
+            }
             log.replay_frame(&header, &frame, replay)?;
             replay.end_frame(log.position)?;
         }
@@ -315,7 +323,8 @@ impl<S: Storage> Log<S> {
     /// Writes the records and returns once they are on disk.
     ///
     /// After an error the log must not be used again: the operating system may have dropped the
-    /// data, so a second sync that succeeds would prove nothing.
+    /// data, so a second sync that succeeds would prove nothing. That is also true for the next
+    /// process that opens the log, so the frame is cut off. Nobody was told about its records.
     pub fn append(&mut self, entries: &[Entry]) -> io::Result<()> {
         let mut rest = entries;
         while !rest.is_empty() {
@@ -346,8 +355,12 @@ impl<S: Storage> Log<S> {
             let crc = self.frame_crc(&frame);
             frame[CRC_AT..FRAME_HEADER_LEN].copy_from_slice(&crc.to_le_bytes());
 
-            self.storage.append(&frame)?;
-            self.storage.sync()?;
+            let written = self.storage.append(&frame);
+            if let Err(e) = written.and_then(|()| self.storage.sync()) {
+                // If this fails too, there is nothing left to try. The first error says more.
+                let _ = self.storage.truncate(self.position.offset);
+                return Err(e);
+            }
             let LogPosition {
                 offset, next_lsn, ..
             } = self.position;
