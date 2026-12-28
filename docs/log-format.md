@@ -73,11 +73,16 @@ the Unix epoch and strictly increase within a shard.
 | --- | --- |
 | 1, open an account | account id (16), ledger code (4), limit (1) |
 | 2, transfer | transfer id (16), debit account (16), credit account (16), amount (16) |
+| 3, insert a row | table (4), place (2), key length (4), key, value length (4), value |
+| 4, create a table | name length (4), name, definition length (4), definition |
 
 - An id can be any 128-bit value, such as a UUIDv7. Its bytes are in the reverse of the usual UUID
   order, because all integers here are little-endian.
 - Limits are 0 for none, 1 for debits within credits and 2 for credits within debits.
 - A transfer is stored on the shards of its two accounts and of its own id.
+- Shard 0 stores all tables. They are numbered from 0, in the order of their records that take
+  effect.
+- Keys, rows and definitions are lists of SQL values, described below.
 
 New kinds of record and write get new type numbers. A reader refuses a type it doesn't know.
 
@@ -85,9 +90,40 @@ Version 1 could only hold single transfers. It was never released, and it is ref
 
 ## Which shard an id belongs to
 
-The lowest 16 bits of the account id or transfer id, modulo the shard count. These are the last two bytes of a
-UUID, which are random in a UUIDv7. The first bytes would not work, because they are a timestamp.
+The lowest 16 bits of the account id or transfer id, modulo the shard count. These are the last two
+bytes of a UUID, which are random in a UUIDv7. The first bytes would not work, because they are a timestamp.
 This rule can't change once a ledger exists.
+
+## SQL values
+
+Each value is a type (1) and its bytes. The type of the column is not needed to read them.
+
+| Type | Value | Bytes |
+| --- | --- | --- |
+| 0 | null | |
+| 1 | boolean | 0 or 1 (1) |
+| 2 | integer of any size | signed (8) |
+| 3 | numeric | length (4), number of decimal places (4, signed), all digits as one signed integer |
+| 4 | text | length (4), UTF-8 |
+| 5 | UUID | in the usual UUID order (16) |
+| 6 | timestamptz | microseconds since the Unix epoch, signed (8) |
+
+A row holds the values of all its columns in order. Its key holds the columns of the primary key.
+Numerics in a key have no zeros at the end, so that 1.0 and 1.00 are the same.
+
+The place of a row, modulo the shard count, is its shard. If the key is a single UUID, the place is
+its last two bytes, as for accounts and transfers. Otherwise it is the lowest 16 bits of the key's
+checksum.
+
+A definition holds these values: 1 (its version), the number of columns, the columns, the number of
+columns in the primary key, and their positions from 0. A column is:
+
+- its name
+- its type, from 0: boolean, smallint, integer, bigint, numeric, text, uuid, timestamptz
+- its limit as three integers: 0, 0, 0 for none, 1, length, 0 for `varchar`, or 2, precision, scale
+- whether it is "not null"
+- its default as an integer and a value: 0 for none, 1 for the value, 2 for `now()`, 3 for
+  `uuidv7()`, 4 for `gen_random_uuid()`
 
 ## Recovery
 

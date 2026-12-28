@@ -28,6 +28,10 @@ pub(crate) struct ReplyTo {
     pub channel: Sender<(usize, CommitResult)>,
 }
 
+/// A shard computes the conditions of queries, which takes stack space for each level of nesting.
+/// Only what is used takes memory. Debug builds need most of this.
+pub(crate) const STACK_SIZE: usize = 64 << 20;
+
 enum Mail {
     Input(Input<ReplyTo>),
     Stop,
@@ -58,6 +62,7 @@ impl ActorSystem {
             let failure = Arc::clone(&system.failures[i]);
             let thread = std::thread::Builder::new()
                 .name(format!("shard-{i}"))
+                .stack_size(STACK_SIZE)
                 .spawn(move || run(shard, inbox, peers, &failure))?;
             system.threads.push(thread);
         }

@@ -1,7 +1,9 @@
 //! The records a shard writes to its log, and their byte encoding (see `docs/log-format.md`).
 
+use std::sync::Arc;
+
 use crate::types::{
-    Account, AccountId, BalanceLimit, LedgerCode, ShardId, Transfer, TransferId, Write,
+    Account, AccountId, BalanceLimit, LedgerCode, RowKey, ShardId, Transfer, TransferId, Write,
 };
 
 /// Position of a record in its shard's log. The first record is 1.
@@ -17,18 +19,31 @@ pub(crate) struct Attempt {
 }
 
 /// What a write must be the only one of.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum Key {
     Account(AccountId),
     Transfer(TransferId),
+    Row(RowKey),
+    Table(Arc<str>),
+}
+
+/// The shard that keeps the table definitions.
+pub(crate) const TABLES_SHARD: ShardId = ShardId(0);
+
+impl RowKey {
+    pub fn shard(&self, shard_count: u16) -> ShardId {
+        ShardId(self.place % shard_count)
+    }
 }
 
 impl Key {
     /// The shard that knows whether the key is taken. It takes part in every write of the key.
-    pub fn shard(self, shard_count: u16) -> ShardId {
+    pub fn shard(&self, shard_count: u16) -> ShardId {
         match self {
             Self::Account(id) => id.shard(shard_count),
             Self::Transfer(id) => id.shard(shard_count),
+            Self::Row(key) => key.shard(shard_count),
+            Self::Table(_) => TABLES_SHARD,
         }
     }
 }
@@ -38,22 +53,31 @@ impl Write {
         match self {
             Self::OpenAccount(account) => Key::Account(account.id),
             Self::Transfer(transfer) => Key::Transfer(transfer.id),
+            Self::InsertRow { key, .. } => Key::Row(key.clone()),
+            Self::CreateTable { name, .. } => Key::Table(name.clone()),
         }
     }
 
     /// Every shard with a part in this write. A shard can be listed more than once.
     pub fn shards(&self, shard_count: u16) -> impl Iterator<Item = ShardId> {
         let accounts = match self {
-            Self::OpenAccount(_) => [None, None],
             Self::Transfer(t) => [Some(t.debit), Some(t.credit)],
+            _ => [None, None],
         };
         let accounts = accounts.into_iter().flatten();
         std::iter::once(self.key().shard(shard_count))
             .chain(accounts.map(move |a| a.shard(shard_count)))
     }
 
-    /// The most bytes that a write takes in a record.
-    pub const MAX_LEN: usize = 65;
+    /// The bytes that the write takes in a record.
+    pub fn encoded_len(&self) -> usize {
+        1 + match self {
+            Self::OpenAccount(_) => 21,
+            Self::Transfer(_) => 64,
+            Self::InsertRow { key, value } => 14 + key.key.len() + value.len(),
+            Self::CreateTable { name, definition } => 8 + name.len() + definition.len(),
+        }
+    }
 }
 
 /// A record with its timestamp.
@@ -223,6 +247,18 @@ fn put_writes(out: &mut Vec<u8>, writes: &[Write]) {
                 out.extend(t.credit.0.to_le_bytes());
                 out.extend(t.amount.to_le_bytes());
             }
+            Write::InsertRow { key, value } => {
+                out.push(3);
+                out.extend(key.table.to_le_bytes());
+                out.extend(key.place.to_le_bytes());
+                put_bytes(out, &key.key);
+                put_bytes(out, value);
+            }
+            Write::CreateTable { name, definition } => {
+                out.push(4);
+                put_bytes(out, name.as_bytes());
+                put_bytes(out, definition);
+            }
         }
     }
 }
@@ -249,10 +285,34 @@ fn take_writes(input: &mut &[u8]) -> Option<Vec<Write>> {
                 credit: AccountId(u128::from_le_bytes(take(input)?)),
                 amount: u128::from_le_bytes(take(input)?),
             }),
+            [3] => Write::InsertRow {
+                key: RowKey {
+                    table: u32::from_le_bytes(take(input)?),
+                    place: u16::from_le_bytes(take(input)?),
+                    key: take_bytes(input)?.into(),
+                },
+                value: take_bytes(input)?.into(),
+            },
+            [4] => Write::CreateTable {
+                name: std::str::from_utf8(take_bytes(input)?).ok()?.into(),
+                definition: take_bytes(input)?.into(),
+            },
             _ => return None,
         });
     }
     Some(writes)
+}
+
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend((bytes.len() as u32).to_le_bytes());
+    out.extend(bytes);
+}
+
+fn take_bytes<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let len = u32::from_le_bytes(take(input)?);
+    let (head, rest) = input.split_at_checked(len as usize)?;
+    *input = rest;
+    Some(head)
 }
 
 fn put_attempt(out: &mut Vec<u8>, a: Attempt) {
@@ -301,11 +361,23 @@ mod tests {
             opened(BalanceLimit::DebitsWithinCredits),
             opened(BalanceLimit::CreditsWithinDebits),
             Write::Transfer(transfer),
+            Write::InsertRow {
+                key: RowKey {
+                    table: 7,
+                    place: 65_535,
+                    key: [1, 2, 3].into(),
+                },
+                value: [].into(),
+            },
+            Write::CreateTable {
+                name: "número".into(),
+                definition: [9; 300].into(),
+            },
         ];
         for write in &writes {
             let mut bytes = Vec::new();
-            put_writes(&mut bytes, &[*write]);
-            assert!(bytes.len() - 4 <= Write::MAX_LEN);
+            put_writes(&mut bytes, std::slice::from_ref(write));
+            assert_eq!(bytes.len() - 4, write.encoded_len());
         }
         let entries = [
             Record::Applied {

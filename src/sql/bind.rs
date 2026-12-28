@@ -1,0 +1,804 @@
+//! Resolves the names and types of expressions.
+//!
+//! String literals, nulls and parameters start without a type, and take the one that their
+//! surroundings need. That is how `id = $1` or `id = '0194…'` compares UUIDs.
+
+use sqlparser::ast::{
+    self, BinaryOperator, CastKind, DataType, ExactNumberInfo, FunctionArg, FunctionArgExpr,
+    FunctionArguments, Ident, ObjectName, TimezoneInfo, UnaryOperator,
+};
+
+use super::catalog::{Limit, Table};
+use super::error::{SqlError, code};
+use super::expr::{ArithOp, CompareOp, Expr, Function};
+use super::value::{Type, Value};
+
+/// An expression with its type, if it has one yet.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Typed {
+    pub expr: Expr,
+    pub ty: Option<Type>,
+}
+
+impl Typed {
+    fn new(expr: Expr, ty: Type) -> Self {
+        Self { expr, ty: Some(ty) }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Aggregate {
+    pub kind: AggregateKind,
+    /// `None` for `count(*)`.
+    pub arg: Option<Expr>,
+    /// The type of the result.
+    pub ty: Type,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AggregateKind {
+    Count,
+    Sum,
+    Min,
+    Max,
+    Avg,
+}
+
+/// The rows after `GROUP BY`: first the keys, then the results of the aggregates.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Grouping {
+    pub keys: Vec<Typed>,
+    pub aggregates: Vec<Aggregate>,
+}
+
+pub(crate) struct Binder<'a> {
+    pub params: &'a mut Vec<Option<Type>>,
+    pub table: Option<&'a Table>,
+    /// The name that qualifies columns, which is the alias if there is one.
+    pub table_name: String,
+    /// Set while binding expressions that see groups instead of rows.
+    pub grouping: Option<Grouping>,
+}
+
+pub(crate) fn name_of(ident: &Ident) -> String {
+    match ident.quote_style {
+        Some(_) => ident.value.clone(),
+        None => ident.value.to_lowercase(),
+    }
+}
+
+/// Splits a name into an optional schema and the name itself.
+pub(crate) fn split_name(name: &ObjectName) -> Result<(Option<String>, String), SqlError> {
+    let parts: Option<Vec<_>> = name.0.iter().map(|p| p.as_ident().map(name_of)).collect();
+    match parts.as_deref() {
+        Some([name]) => Ok((None, name.clone())),
+        Some([schema, name]) => Ok((Some(schema.clone()), name.clone())),
+        _ => Err(SqlError::unsupported(format!("the name {name}"))),
+    }
+}
+
+/// The names of the aggregate functions.
+pub(crate) fn aggregate_kind(name: &ObjectName) -> Option<AggregateKind> {
+    Some(match function_name(name)?.as_str() {
+        "count" => AggregateKind::Count,
+        "sum" => AggregateKind::Sum,
+        "min" => AggregateKind::Min,
+        "max" => AggregateKind::Max,
+        "avg" => AggregateKind::Avg,
+        _ => return None,
+    })
+}
+
+fn function_name(name: &ObjectName) -> Option<String> {
+    match split_name(name).ok()? {
+        (None, name) => Some(name),
+        (Some(schema), name) if schema == "pg_catalog" => Some(name),
+        _ => None,
+    }
+}
+
+impl Binder<'_> {
+    /// Binds an expression whose type is only needed for output, so text is good enough.
+    pub fn bind_output(&mut self, ast: &ast::Expr) -> Result<(Expr, Type), SqlError> {
+        let bound = self.bind(ast)?;
+        let ty = bound.ty.unwrap_or(Type::Text);
+        Ok((self.convert(bound, ty, false)?, ty))
+    }
+
+    /// Binds an expression that must have this type.
+    pub fn bind_as(&mut self, ast: &ast::Expr, ty: Type) -> Result<Expr, SqlError> {
+        let bound = self.bind(ast)?;
+        self.convert(bound, ty, false)
+    }
+
+    pub fn bind_condition(&mut self, ast: &ast::Expr, clause: &str) -> Result<Expr, SqlError> {
+        let bound = self.bind(ast)?;
+        if let Some(ty) = bound.ty
+            && ty != Type::Bool
+        {
+            let message = format!("argument of {clause} must be type boolean, not type {ty}");
+            return Err(SqlError::new(code::TYPE_MISMATCH, message));
+        }
+        self.convert(bound, Type::Bool, false)
+    }
+
+    /// Converts to a type, if that is allowed without asking for it. Storing a value in a column
+    /// allows more than using it in an expression.
+    pub fn convert(&mut self, e: Typed, to: Type, assign: bool) -> Result<Expr, SqlError> {
+        let Some(from) = e.ty else {
+            return self.give_type(e.expr, to);
+        };
+        let rank = |ty| match ty {
+            Type::Int2 => Some(0),
+            Type::Int4 => Some(1),
+            Type::Int8 => Some(2),
+            Type::Numeric => Some(3),
+            _ => None,
+        };
+        let allowed = match (rank(from), rank(to)) {
+            _ if from == to => return Ok(e.expr),
+            (Some(from), Some(to)) => assign || from < to,
+            _ => assign && to == Type::Text,
+        };
+        if !allowed {
+            let message = format!("expected type {to}, but the expression has type {from}");
+            return Err(SqlError::new(code::TYPE_MISMATCH, message)
+                .hint("Write a cast, such as CAST(x AS type), if that is what you want."));
+        }
+        Ok(cast(e.expr, from, to))
+    }
+
+    /// Gives a type to a string literal, a null or a parameter.
+    fn give_type(&mut self, expr: Expr, ty: Type) -> Result<Expr, SqlError> {
+        match expr {
+            Expr::Const(Value::Text(text)) => Ok(Expr::Const(Value::parse(&text, ty)?)),
+            Expr::Param(index) => match self.params[index] {
+                None => {
+                    self.params[index] = Some(ty);
+                    Ok(expr)
+                }
+                // Its type became known after this expression was bound.
+                Some(known) => self.convert(Typed::new(expr, known), ty, false),
+            },
+            expr => Ok(expr),
+        }
+    }
+
+    /// Converts expressions to one type that fits all of them.
+    fn unify(&mut self, list: Vec<Typed>, what: &str) -> Result<(Vec<Expr>, Type), SqlError> {
+        let mut common: Option<Type> = None;
+        for ty in list.iter().filter_map(|e| e.ty) {
+            common = Some(match common {
+                None => ty,
+                Some(c) if c == ty => c,
+                Some(c) if c.is_number() && ty.is_number() => {
+                    let wider = [Type::Numeric, Type::Int8, Type::Int4]
+                        .into_iter()
+                        .find(|t| *t == c || *t == ty);
+                    wider.unwrap_or(Type::Int2)
+                }
+                Some(c) => {
+                    let message = format!("{what} types {c} and {ty} cannot be matched");
+                    return Err(SqlError::new(code::TYPE_MISMATCH, message));
+                }
+            });
+        }
+        let ty = common.unwrap_or(Type::Text);
+        let list = list.into_iter().map(|e| self.convert(e, ty, false));
+        Ok((list.collect::<Result<_, _>>()?, ty))
+    }
+
+    /// Binds two expressions that are compared with each other.
+    fn pair(&mut self, op: &str, a: Typed, b: Typed) -> Result<(Box<Expr>, Box<Expr>), SqlError> {
+        if let (Some(x), Some(y)) = (a.ty, b.ty)
+            && x != y
+            && !(x.is_number() && y.is_number())
+        {
+            return Err(no_operator(op, Some(x), Some(y)));
+        }
+        let (list, _) = self.unify(vec![a, b], op)?;
+        let [a, b] = <[Expr; 2]>::try_from(list).expect("two went in");
+        Ok((Box::new(a), Box::new(b)))
+    }
+
+    pub fn bind(&mut self, ast: &ast::Expr) -> Result<Typed, SqlError> {
+        if let Some(grouping) = self.grouping.take() {
+            // An expression that is also in GROUP BY stands for that key.
+            let as_row = self.bind_row(ast);
+            let found = as_row
+                .ok()
+                .and_then(|e| grouping.keys.iter().position(|key| *key == e));
+            let ty = found.and_then(|index| grouping.keys[index].ty);
+            self.grouping = Some(grouping);
+            if let (Some(index), Some(ty)) = (found, ty) {
+                return Ok(Typed::new(Expr::Column(index), ty));
+            }
+        }
+        self.bind_row(ast)
+    }
+
+    fn bind_row(&mut self, ast: &ast::Expr) -> Result<Typed, SqlError> {
+        let boolean = |expr| Ok(Typed::new(expr, Type::Bool));
+        let negate = |expr, negated| {
+            if negated {
+                Expr::Not(Box::new(expr))
+            } else {
+                expr
+            }
+        };
+        match ast {
+            ast::Expr::Nested(e) => self.bind(e),
+            ast::Expr::Identifier(name) => self.bind_column(None, name),
+            ast::Expr::CompoundIdentifier(parts) => match parts.as_slice() {
+                [table, name] => self.bind_column(Some(name_of(table)), name),
+                [schema, table, name] => {
+                    self.check_schema(Some(&name_of(schema)))?;
+                    self.bind_column(Some(name_of(table)), name)
+                }
+                _ => Err(SqlError::unsupported(ast)),
+            },
+            ast::Expr::Value(value) => self.bind_literal(&value.value),
+            ast::Expr::TypedString(s) if !s.uses_odbc_syntax => {
+                let text = s.value.value.clone().into_string();
+                let text = text.ok_or_else(|| SqlError::unsupported(ast))?;
+                let (ty, limit) = column_type(&s.data_type)?;
+                if limit != Limit::None {
+                    let what = format!("a literal of type {}", s.data_type);
+                    return Err(SqlError::unsupported(what));
+                }
+                Ok(Typed::new(Expr::Const(Value::parse(&text, ty)?), ty))
+            }
+            ast::Expr::UnaryOp { op, expr } => match op {
+                UnaryOperator::Not => {
+                    let e = self.bind_condition(expr, "NOT")?;
+                    boolean(Expr::Not(Box::new(e)))
+                }
+                UnaryOperator::Plus => {
+                    let e = self.bind(expr)?;
+                    if !e.ty.is_some_and(Type::is_number) {
+                        let message = format!("operator does not exist: + {}", type_name(e.ty));
+                        return Err(SqlError::new(code::NO_FUNCTION, message));
+                    }
+                    Ok(e)
+                }
+                UnaryOperator::Minus => {
+                    let e = self.bind(expr)?;
+                    let zero = Typed::new(Expr::Const(Value::Int(0)), Type::Int2);
+                    let e = self.arith(ArithOp::Subtract, "-", zero, e)?;
+                    Ok(fold(e))
+                }
+                _ => Err(SqlError::unsupported(format!("the operator {op}"))),
+            },
+            ast::Expr::BinaryOp { left, op, right } => self.bind_binary(left, op, right),
+            ast::Expr::IsNull(e) | ast::Expr::IsNotNull(e) => {
+                let (e, _) = self.bind_output(e)?;
+                let negated = matches!(ast, ast::Expr::IsNotNull(_));
+                boolean(negate(Expr::IsNull(Box::new(e)), negated))
+            }
+            ast::Expr::IsTrue(e)
+            | ast::Expr::IsNotTrue(e)
+            | ast::Expr::IsFalse(e)
+            | ast::Expr::IsNotFalse(e) => {
+                let e = Box::new(self.bind_condition(e, "IS TRUE")?);
+                let wanted = matches!(ast, ast::Expr::IsTrue(_) | ast::Expr::IsNotTrue(_));
+                let negated = matches!(ast, ast::Expr::IsNotTrue(_) | ast::Expr::IsNotFalse(_));
+                let wanted = Box::new(Expr::Const(Value::Bool(wanted)));
+                boolean(negate(Expr::IsSame(e, wanted), negated))
+            }
+            ast::Expr::IsDistinctFrom(a, b) | ast::Expr::IsNotDistinctFrom(a, b) => {
+                let (a, b) = (self.bind(a)?, self.bind(b)?);
+                let (a, b) = self.pair("=", a, b)?;
+                let negated = matches!(ast, ast::Expr::IsDistinctFrom(..));
+                boolean(negate(Expr::IsSame(a, b), negated))
+            }
+            ast::Expr::Between {
+                expr,
+                negated,
+                low,
+                high,
+            } => {
+                let value = self.bind(expr)?;
+                let list = vec![value, self.bind(low)?, self.bind(high)?];
+                let (list, _) = self.unify(list, "BETWEEN")?;
+                let [value, low, high] = <[Expr; 3]>::try_from(list)
+                    .expect("three went in")
+                    .map(Box::new);
+                boolean(negate(Expr::Between(value, low, high), *negated))
+            }
+            ast::Expr::In {
+                expr,
+                target: ast::InTarget::List(list),
+                negated,
+                global: false,
+            } => {
+                let mut all = vec![self.bind(expr)?];
+                for e in list {
+                    all.push(self.bind(e)?);
+                }
+                let (mut all, _) = self.unify(all, "IN")?;
+                let value = Box::new(all.remove(0));
+                boolean(negate(Expr::In(value, all), *negated))
+            }
+            ast::Expr::Like {
+                negated,
+                any: false,
+                expr,
+                pattern,
+                escape_char: None,
+            }
+            | ast::Expr::ILike {
+                negated,
+                any: false,
+                expr,
+                pattern,
+                escape_char: None,
+            } => {
+                let like = Expr::Like {
+                    text: Box::new(self.bind_as(expr, Type::Text)?),
+                    pattern: Box::new(self.bind_as(pattern, Type::Text)?),
+                    ignore_case: matches!(ast, ast::Expr::ILike { .. }),
+                };
+                boolean(negate(like, *negated))
+            }
+            ast::Expr::Cast {
+                kind: CastKind::Cast | CastKind::DoubleColon,
+                expr,
+                data_type,
+                format: None,
+            } => {
+                let (ty, limit) = column_type(data_type)?;
+                if limit != Limit::None {
+                    return Err(SqlError::unsupported(format!("a cast to {data_type}")));
+                }
+                let e = self.bind(expr)?;
+                match e.ty {
+                    None => Ok(Typed::new(self.give_type(e.expr, ty)?, ty)),
+                    Some(from) if Value::can_cast(from, ty) => {
+                        Ok(Typed::new(cast(e.expr, from, ty), ty))
+                    }
+                    Some(from) => {
+                        let message = format!("cannot cast type {from} to {ty}");
+                        Err(SqlError::new("42846", message))
+                    }
+                }
+            }
+            ast::Expr::Case {
+                operand,
+                conditions,
+                else_result,
+                ..
+            } => {
+                // With an operand, the first of these is the operand.
+                let mut tests: Vec<Typed> = Vec::new();
+                if let Some(operand) = operand {
+                    tests.push(self.bind(operand)?);
+                }
+                let mut results = Vec::new();
+                for when in conditions {
+                    tests.push(match operand {
+                        None => {
+                            let e = self.bind_condition(&when.condition, "CASE/WHEN")?;
+                            Typed::new(e, Type::Bool)
+                        }
+                        Some(_) => self.bind(&when.condition)?,
+                    });
+                    results.push(self.bind(&when.result)?);
+                }
+                results.push(match else_result {
+                    Some(e) => self.bind(e)?,
+                    None => null(),
+                });
+                let (mut results, ty) = self.unify(results, "CASE")?;
+                let otherwise = Box::new(results.pop().expect("the else was just added"));
+                let (mut tests, _) = self.unify(tests, "CASE/WHEN")?;
+                let operand = operand.as_ref().map(|_| Box::new(tests.remove(0)));
+                let branches = tests.into_iter().zip(results).collect();
+                let case = match operand {
+                    None => Expr::Case(branches, otherwise),
+                    Some(operand) => Expr::Switch(operand, branches, otherwise),
+                };
+                Ok(Typed::new(case, ty))
+            }
+            ast::Expr::Function(function) => self.bind_function(function),
+            ast::Expr::Subquery(_)
+            | ast::Expr::Exists { .. }
+            | ast::Expr::In {
+                target: ast::InTarget::Subquery(_),
+                ..
+            } => Err(SqlError::unsupported("a subquery")),
+            _ => Err(SqlError::unsupported(format!("the expression {ast}"))),
+        }
+    }
+
+    /// Checks the schema in a name such as `public.accounts.id`.
+    pub fn check_schema(&self, schema: Option<&str>) -> Result<(), SqlError> {
+        match (schema, self.table) {
+            (Some(schema), Some(table)) if schema != table.schema() => {
+                let name = &self.table_name;
+                let message = format!("missing FROM-clause entry for table \"{schema}.{name}\"");
+                Err(SqlError::new(code::NO_TABLE, message))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn bind_column(&mut self, table: Option<String>, name: &Ident) -> Result<Typed, SqlError> {
+        let name = name_of(name);
+        if let Some(table) = &table
+            && *table != self.table_name
+        {
+            let message = format!("missing FROM-clause entry for table \"{table}\"");
+            return Err(SqlError::new(code::NO_TABLE, message));
+        }
+        let found = self.table.and_then(|t| Some((t, t.column(&name)?)));
+        let Some((table, index)) = found else {
+            let message = format!("column \"{name}\" does not exist");
+            return Err(SqlError::new(code::NO_COLUMN, message));
+        };
+        if self.grouping.is_some() {
+            let message = format!(
+                "column \"{}.{name}\" must appear in the GROUP BY clause or be used in an \
+                 aggregate function",
+                self.table_name
+            );
+            return Err(SqlError::new(code::GROUPING, message));
+        }
+        Ok(Typed::new(Expr::Column(index), table.columns[index].ty))
+    }
+
+    fn bind_literal(&mut self, value: &ast::Value) -> Result<Typed, SqlError> {
+        Ok(match value {
+            ast::Value::Null => null(),
+            ast::Value::Boolean(b) => Typed::new(Expr::Const(Value::Bool(*b)), Type::Bool),
+            ast::Value::Number(text, false) => {
+                let integer = [Type::Int4, Type::Int8]
+                    .into_iter()
+                    .find_map(|ty| Some((Value::parse(text, ty).ok()?, ty)));
+                let (value, ty) = match integer {
+                    Some(found) => found,
+                    None => (Value::parse(text, Type::Numeric)?, Type::Numeric),
+                };
+                Typed::new(Expr::Const(value), ty)
+            }
+            ast::Value::SingleQuotedString(text) | ast::Value::EscapedStringLiteral(text) => {
+                Typed {
+                    expr: Expr::Const(Value::parse(text, Type::Text)?),
+                    ty: None,
+                }
+            }
+            ast::Value::DollarQuotedString(s) => Typed {
+                expr: Expr::Const(Value::parse(&s.value, Type::Text)?),
+                ty: None,
+            },
+            ast::Value::Placeholder(name) => {
+                let number = name.strip_prefix('$').and_then(|n| n.parse::<u16>().ok());
+                let index = match number {
+                    Some(n) if n > 0 => usize::from(n) - 1,
+                    _ => {
+                        let message = format!("there is no parameter {name}");
+                        return Err(SqlError::new(code::NO_PARAMETER, message));
+                    }
+                };
+                if self.params.len() <= index {
+                    self.params.resize(index + 1, None);
+                }
+                Typed {
+                    expr: Expr::Param(index),
+                    ty: self.params[index],
+                }
+            }
+            _ => return Err(SqlError::unsupported(format!("the literal {value}"))),
+        })
+    }
+
+    fn bind_binary(
+        &mut self,
+        left: &ast::Expr,
+        op: &BinaryOperator,
+        right: &ast::Expr,
+    ) -> Result<Typed, SqlError> {
+        let compare = match op {
+            BinaryOperator::And | BinaryOperator::Or => {
+                let clause = op.to_string();
+                let a = Box::new(self.bind_condition(left, &clause)?);
+                let b = Box::new(self.bind_condition(right, &clause)?);
+                let expr = match op {
+                    BinaryOperator::And => Expr::And(a, b),
+                    _ => Expr::Or(a, b),
+                };
+                return Ok(Typed::new(expr, Type::Bool));
+            }
+            BinaryOperator::Eq => Some(CompareOp::Equal),
+            BinaryOperator::NotEq => Some(CompareOp::NotEqual),
+            BinaryOperator::Lt => Some(CompareOp::Less),
+            BinaryOperator::LtEq => Some(CompareOp::LessOrEqual),
+            BinaryOperator::Gt => Some(CompareOp::Greater),
+            BinaryOperator::GtEq => Some(CompareOp::GreaterOrEqual),
+            _ => None,
+        };
+        let name = op.to_string();
+        if let Some(compare) = compare {
+            let (a, b) = (self.bind(left)?, self.bind(right)?);
+            let (a, b) = self.pair(&name, a, b)?;
+            return Ok(Typed::new(Expr::Compare(compare, a, b), Type::Bool));
+        }
+        let arith = match op {
+            BinaryOperator::Plus => ArithOp::Add,
+            BinaryOperator::Minus => ArithOp::Subtract,
+            BinaryOperator::Multiply => ArithOp::Multiply,
+            BinaryOperator::Divide => ArithOp::Divide,
+            BinaryOperator::Modulo => ArithOp::Modulo,
+            BinaryOperator::StringConcat => {
+                let (a, b) = (self.bind(left)?, self.bind(right)?);
+                if ![a.ty, b.ty]
+                    .iter()
+                    .any(|t| t.is_none_or(|t| t == Type::Text))
+                {
+                    return Err(no_operator(&name, a.ty, b.ty));
+                }
+                let args = vec![
+                    self.convert(a, Type::Text, true)?,
+                    self.convert(b, Type::Text, true)?,
+                ];
+                return Ok(Typed::new(Expr::Call(Function::Concat, args), Type::Text));
+            }
+            _ => return Err(SqlError::unsupported(format!("the operator {op}"))),
+        };
+        let (a, b) = (self.bind(left)?, self.bind(right)?);
+        self.arith(arith, &name, a, b)
+    }
+
+    fn arith(&mut self, op: ArithOp, name: &str, a: Typed, b: Typed) -> Result<Typed, SqlError> {
+        let types = (a.ty, b.ty);
+        let known = a.ty.or(b.ty);
+        if known.is_none() || [a.ty, b.ty].iter().flatten().any(|t| !t.is_number()) {
+            return Err(no_operator(name, types.0, types.1));
+        }
+        let (list, ty) = self.unify(vec![a, b], name)?;
+        let [a, b] = <[Expr; 2]>::try_from(list).expect("two went in");
+        Ok(Typed::new(
+            Expr::Arith(op, Box::new(a), Box::new(b), ty),
+            ty,
+        ))
+    }
+
+    fn bind_function(&mut self, function: &ast::Function) -> Result<Typed, SqlError> {
+        let plain = function.within_group.is_empty()
+            && function.filter.is_none()
+            && function.null_treatment.is_none()
+            && function.over.is_none()
+            && !function.uses_odbc_syntax
+            && matches!(function.parameters, FunctionArguments::None);
+        let args = match &function.args {
+            FunctionArguments::None => &[][..],
+            FunctionArguments::List(list)
+                if list.clauses.is_empty() && list.duplicate_treatment.is_none() =>
+            {
+                &list.args
+            }
+            _ => return Err(SqlError::unsupported(format!("the call {function}"))),
+        };
+        if !plain {
+            return Err(SqlError::unsupported(format!("the call {function}")));
+        }
+        if let Some(kind) = aggregate_kind(&function.name) {
+            return self.bind_aggregate(kind, args);
+        }
+        let mut bound = Vec::new();
+        for arg in args {
+            let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = arg else {
+                return Err(SqlError::unsupported(format!("the call {function}")));
+            };
+            bound.push(self.bind(e)?);
+        }
+        let name = function_name(&function.name).unwrap_or_default();
+        let count = bound.len();
+        let mut call = |bound: Vec<Typed>, f, types: &[Type], result| {
+            let args = bound.into_iter().zip(types);
+            let args = args.map(|(e, ty)| self.convert(e, *ty, false));
+            let args = args.collect::<Result<_, _>>()?;
+            Ok(Typed::new(Expr::Call(f, args), result))
+        };
+        let text = |s: &str| {
+            let value = Value::Text(s.into());
+            Ok(Typed::new(Expr::Const(value), Type::Text))
+        };
+        match (name.as_str(), count) {
+            ("now" | "current_timestamp" | "transaction_timestamp", 0) => {
+                call(bound, Function::Now, &[], Type::Timestamptz)
+            }
+            ("uuidv7", 0) => call(bound, Function::UuidV7, &[], Type::Uuid),
+            ("gen_random_uuid" | "uuidv4", 0) => call(bound, Function::UuidV4, &[], Type::Uuid),
+            ("uuidv7_beside", 1) => call(bound, Function::UuidV7Beside, &[Type::Uuid], Type::Uuid),
+            ("lower", 1) => call(bound, Function::Lower, &[Type::Text], Type::Text),
+            ("upper", 1) => call(bound, Function::Upper, &[Type::Text], Type::Text),
+            ("length", 1) => call(bound, Function::Length, &[Type::Text], Type::Int4),
+            ("abs", 1) if bound[0].ty.is_some_and(Type::is_number) => {
+                let ty = bound[0].ty.expect("just checked");
+                call(bound, Function::Abs(ty), &[ty], ty)
+            }
+            ("coalesce", 1..) => {
+                let (list, ty) = self.unify(bound, "COALESCE")?;
+                Ok(Typed::new(Expr::Coalesce(list), ty))
+            }
+            ("version", 0) => text(super::VERSION),
+            ("current_database" | "current_catalog", 0) => text(super::catalog::DATABASE_NAME),
+            ("current_schema", 0) => text("public"),
+            ("current_user" | "session_user" | "user", 0) => text(super::USER),
+            _ => {
+                let types: Vec<_> = bound.iter().map(|e| type_name(e.ty)).collect();
+                let message = format!(
+                    "function {}({}) does not exist",
+                    function.name,
+                    types.join(", ")
+                );
+                Err(SqlError::new(code::NO_FUNCTION, message))
+            }
+        }
+    }
+
+    fn bind_aggregate(
+        &mut self,
+        kind: AggregateKind,
+        args: &[FunctionArg],
+    ) -> Result<Typed, SqlError> {
+        // Inside the call, names mean rows again.
+        let Some(mut grouping) = self.grouping.take() else {
+            let message = "aggregate functions are not allowed here";
+            return Err(SqlError::new(code::GROUPING, message));
+        };
+        let arg = match args {
+            [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)] if kind == AggregateKind::Count => {
+                Ok(None)
+            }
+            [FunctionArg::Unnamed(FunctionArgExpr::Expr(e))] => self.bind_output(e).map(Some),
+            _ => Err(SqlError::new(
+                code::NO_FUNCTION,
+                "an aggregate function takes one argument",
+            )),
+        };
+        let aggregate = arg.and_then(|arg| {
+            let arg_ty = arg.as_ref().map(|(_, ty)| *ty);
+            let ty = match (kind, arg_ty) {
+                (AggregateKind::Count, _) => Type::Int8,
+                (AggregateKind::Sum, Some(Type::Int2 | Type::Int4)) => Type::Int8,
+                (AggregateKind::Sum | AggregateKind::Avg, Some(ty)) if ty.is_number() => {
+                    Type::Numeric
+                }
+                (AggregateKind::Min | AggregateKind::Max, Some(ty)) => ty,
+                _ => {
+                    let name = format!("{kind:?}").to_lowercase();
+                    let message = format!("function {name}({}) does not exist", type_name(arg_ty));
+                    return Err(SqlError::new(code::NO_FUNCTION, message));
+                }
+            };
+            let arg = match arg {
+                // Sums are computed in the type of the result.
+                Some((e, from)) if matches!(kind, AggregateKind::Sum | AggregateKind::Avg) => {
+                    Some(cast(e, from, ty))
+                }
+                other => other.map(|(e, _)| e),
+            };
+            Ok(Aggregate { kind, arg, ty })
+        });
+        let result = aggregate.map(|aggregate| {
+            let known = grouping.aggregates.iter().position(|a| *a == aggregate);
+            let index = known.unwrap_or(grouping.aggregates.len());
+            let ty = aggregate.ty;
+            if known.is_none() {
+                grouping.aggregates.push(aggregate);
+            }
+            Typed::new(Expr::Column(grouping.keys.len() + index), ty)
+        });
+        self.grouping = Some(grouping);
+        result
+    }
+}
+
+fn null() -> Typed {
+    Typed {
+        expr: Expr::Const(Value::Null),
+        ty: None,
+    }
+}
+
+fn cast(expr: Expr, from: Type, to: Type) -> Expr {
+    if from == to {
+        return expr;
+    }
+    let cast = Expr::Cast(Box::new(expr), from, to);
+    fold(Typed::new(cast, to)).expr
+}
+
+/// Computes an expression made of literals, such as `-5`. An error is left for when it runs.
+fn fold(e: Typed) -> Typed {
+    let literal = match &e.expr {
+        Expr::Cast(a, ..) => matches!(**a, Expr::Const(_)),
+        Expr::Arith(_, a, b, _) => {
+            matches!((&**a, &**b), (Expr::Const(_), Expr::Const(_)))
+        }
+        _ => false,
+    };
+    if literal && let Some(Ok(value)) = e.expr.constant() {
+        return Typed {
+            expr: Expr::Const(value),
+            ..e
+        };
+    }
+    e
+}
+
+fn type_name(ty: Option<Type>) -> &'static str {
+    ty.map_or("unknown", Type::name)
+}
+
+fn no_operator(op: &str, a: Option<Type>, b: Option<Type>) -> SqlError {
+    let (a, b) = (type_name(a), type_name(b));
+    let message = format!("operator does not exist: {a} {op} {b}");
+    SqlError::new(code::NO_FUNCTION, message)
+}
+
+/// The type that a type name in SQL stands for.
+pub(crate) fn column_type(ty: &DataType) -> Result<(Type, Limit), SqlError> {
+    let digits = |info: &ExactNumberInfo| {
+        let (precision, scale) = match *info {
+            ExactNumberInfo::None => return Ok(Limit::None),
+            ExactNumberInfo::Precision(p) => (p, 0),
+            ExactNumberInfo::PrecisionAndScale(p, s) => (p, s),
+        };
+        match (u32::try_from(precision), u32::try_from(scale)) {
+            (Ok(p @ 1..=1_000), Ok(s)) if s <= p => Ok(Limit::Digits(p, s)),
+            _ => Err(SqlError::new(
+                code::INVALID_PARAMETER,
+                format!("{ty} must have a precision from 1 to 1000 and a scale up to it"),
+            )),
+        }
+    };
+    Ok(match ty {
+        DataType::Bool | DataType::Boolean => (Type::Bool, Limit::None),
+        DataType::SmallInt(None) | DataType::Int2(None) => (Type::Int2, Limit::None),
+        DataType::Int(None) | DataType::Integer(None) | DataType::Int4(None) => {
+            (Type::Int4, Limit::None)
+        }
+        DataType::BigInt(None) | DataType::Int8(None) => (Type::Int8, Limit::None),
+        DataType::Numeric(info) | DataType::Decimal(info) | DataType::Dec(info) => {
+            (Type::Numeric, digits(info)?)
+        }
+        DataType::Text => (Type::Text, Limit::None),
+        DataType::Varchar(length) | DataType::CharacterVarying(length) => {
+            let limit = match length {
+                None => Limit::None,
+                Some(ast::CharacterLength::IntegerLength { length, unit: None })
+                    if (1..=10_485_760).contains(length) =>
+                {
+                    Limit::Length(*length as u32)
+                }
+                Some(_) => return Err(SqlError::unsupported(format!("type {ty}"))),
+            };
+            (Type::Text, limit)
+        }
+        DataType::Uuid => (Type::Uuid, Limit::None),
+        DataType::Timestamp(None, TimezoneInfo::WithTimeZone | TimezoneInfo::Tz) => {
+            (Type::Timestamptz, Limit::None)
+        }
+        DataType::Real
+        | DataType::Float(_)
+        | DataType::Float4
+        | DataType::Float8
+        | DataType::Double(_)
+        | DataType::DoublePrecision => {
+            return Err(SqlError::unsupported(format!("type {ty}"))
+                .hint("Use numeric, which stores decimal numbers exactly."));
+        }
+        DataType::Timestamp(..) => {
+            return Err(SqlError::unsupported(format!("type {ty}"))
+                .hint("Use timestamptz, which stores a moment in time."));
+        }
+        _ => {
+            return Err(SqlError::unsupported(format!("type {ty}")).hint(
+                "The types are boolean, smallint, integer, bigint, numeric, text, varchar, uuid \
+                 and timestamptz.",
+            ));
+        }
+    })
+}

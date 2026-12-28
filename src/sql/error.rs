@@ -1,0 +1,81 @@
+//! Errors as Postgres clients expect them: a five-letter SQLSTATE code and a message.
+
+use std::fmt;
+
+/// See <https://www.postgresql.org/docs/current/errcodes-appendix.html>.
+pub(crate) mod code {
+    pub const UNSUPPORTED: &str = "0A000";
+    pub const OUT_OF_RANGE: &str = "22003";
+    pub const DIVISION_BY_ZERO: &str = "22012";
+    pub const TOO_LONG: &str = "22001";
+    pub const INVALID_TEXT: &str = "22P02";
+    pub const INVALID_DATETIME: &str = "22007";
+    pub const INVALID_LIMIT: &str = "2201W";
+    pub const INVALID_BINARY: &str = "22P03";
+    pub const INVALID_PARAMETER: &str = "22023";
+    pub const NOT_NULL: &str = "23502";
+    pub const FOREIGN_KEY: &str = "23503";
+    pub const UNIQUE: &str = "23505";
+    pub const CHECK: &str = "23514";
+    pub const ACTIVE_TRANSACTION: &str = "25001";
+    pub const READ_ONLY: &str = "25006";
+    pub const FAILED_TRANSACTION: &str = "25P02";
+    pub const GENERATED: &str = "428C9";
+    pub const SYNTAX: &str = "42601";
+    pub const NO_COLUMN: &str = "42703";
+    pub const NO_FUNCTION: &str = "42883";
+    pub const NO_TABLE: &str = "42P01";
+    pub const AMBIGUOUS: &str = "42702";
+    pub const DUPLICATE_COLUMN: &str = "42701";
+    pub const DUPLICATE_TABLE: &str = "42P07";
+    pub const GROUPING: &str = "42803";
+    pub const TYPE_MISMATCH: &str = "42804";
+    pub const BAD_TABLE: &str = "42P16";
+    pub const BAD_REFERENCE: &str = "42P10";
+    pub const NO_PARAMETER: &str = "42P02";
+    pub const NO_SETTING: &str = "42704";
+    pub const PROTOCOL: &str = "08P01";
+    pub const OUTCOME_UNKNOWN: &str = "08007";
+    pub const TOO_LARGE: &str = "54000";
+    pub const TOO_MANY_COLUMNS: &str = "54011";
+    pub const TOO_COMPLEX: &str = "54001";
+    pub const UNAVAILABLE: &str = "57P03";
+    pub const INTERNAL: &str = "XX000";
+    pub const CORRUPT: &str = "XX001";
+}
+
+/// Why a SQL statement failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SqlError {
+    /// The SQLSTATE code.
+    pub code: &'static str,
+    pub message: String,
+    pub hint: Option<&'static str>,
+}
+
+impl SqlError {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            hint: None,
+        }
+    }
+
+    pub(crate) fn unsupported(what: impl fmt::Display) -> Self {
+        Self::new(code::UNSUPPORTED, format!("{what} is not supported"))
+    }
+
+    pub(crate) fn hint(mut self, hint: &'static str) -> Self {
+        self.hint = Some(hint);
+        self
+    }
+}
+
+impl fmt::Display for SqlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ({})", self.message, self.code)
+    }
+}
+
+impl std::error::Error for SqlError {}

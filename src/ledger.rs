@@ -1,5 +1,6 @@
 //! The public handle: it lays out the files, starts the shard actors and sends them requests.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -255,6 +256,36 @@ impl Ledger {
         match replies.recv() {
             Ok(result) => result.map_err(|stopped| self.unavailable(stopped)),
             Err(_) => Err(self.unavailable(shard)),
+        }
+    }
+
+    /// Runs `f` on each of these shards at the same time.
+    pub(crate) fn read_all<R: Send + 'static>(
+        &self,
+        shards: impl IntoIterator<Item = ShardId>,
+        scope: &Scope,
+        f: impl Fn(&State) -> R + Clone + Send + 'static,
+    ) -> Result<Vec<R>, Error> {
+        let (channel, replies) = channel();
+        let mut waiting = BTreeSet::new();
+        for shard in shards {
+            waiting.insert(shard);
+            let (channel, f) = (channel.clone(), f.clone());
+            let run = Box::new(move |state: Result<&State, ShardId>| {
+                let _ = channel.send((shard, state.map(f)));
+            });
+            let scope = scope.clone();
+            self.actors.send(shard, Input::Read { scope, run });
+        }
+        drop(channel);
+        let mut results = Vec::new();
+        for (shard, result) in replies {
+            waiting.remove(&shard);
+            results.push(result.map_err(|stopped| self.unavailable(stopped))?);
+        }
+        match waiting.first() {
+            Some(shard) => Err(self.unavailable(*shard)),
+            None => Ok(results),
         }
     }
 

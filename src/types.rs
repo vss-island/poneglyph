@@ -3,6 +3,7 @@
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use uuid::Uuid;
 
@@ -164,11 +165,29 @@ pub struct AccountBalance {
     pub credits_pending: u128,
 }
 
+/// Names a row of an ordinary SQL table. The SQL layer decides what the bytes mean.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct RowKey {
+    pub table: u32,
+    /// Decides the shard, in the same way as the lowest 16 bits of an id.
+    pub place: u16,
+    pub key: Arc<[u8]>,
+}
+
 /// One change in a [`Transaction`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Write {
     OpenAccount(Account),
     Transfer(Transfer),
+    InsertRow {
+        key: RowKey,
+        value: Arc<[u8]>,
+    },
+    /// Shard 0 keeps all tables, and numbers them from 0 in the order they were made.
+    CreateTable {
+        name: Arc<str>,
+        definition: Arc<[u8]>,
+    },
 }
 
 /// Changes that all take effect at the same moment, or not at all.
@@ -178,6 +197,8 @@ pub(crate) enum Write {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Transaction {
     pub(crate) writes: Vec<Write>,
+    /// The writes with these indexes must be new. A duplicate rejects the transaction.
+    pub(crate) must_be_new: std::collections::BTreeSet<usize>,
 }
 
 impl Transaction {
@@ -272,6 +293,9 @@ pub enum Reject {
     SameAccount,
     LimitExceeded(AccountId),
     BalanceOverflow(AccountId),
+    /// The change with this index was already made, and the transaction needed it to be new. Only
+    /// SQL statements ask for that.
+    AlreadyExists(usize),
     EmptyTransaction,
     TransactionTooLarge,
     /// A shard that the transaction needs has stopped, so it was called off.
@@ -294,6 +318,7 @@ impl fmt::Display for Reject {
             Self::SameAccount => write!(f, "the debit and credit accounts are the same"),
             Self::LimitExceeded(a) => write!(f, "account {a} would exceed its balance limit"),
             Self::BalanceOverflow(a) => write!(f, "the balance of account {a} would overflow"),
+            Self::AlreadyExists(index) => write!(f, "change {index} was already made"),
             Self::EmptyTransaction => write!(f, "the transaction is empty"),
             Self::TransactionTooLarge => write!(f, "the transaction is too large"),
             Self::ShardUnavailable(s) => write!(f, "shard {} is unavailable", s.0),
@@ -316,6 +341,8 @@ pub enum Error {
         path: PathBuf,
         detail: String,
     },
+    /// The database has a SQL table that this version can't read.
+    UnknownTableFormat(String),
     AlreadyExists(PathBuf),
     NotFound(PathBuf),
     /// Another process has this ledger open.
@@ -336,6 +363,9 @@ impl fmt::Display for Error {
                 }
             }
             Self::Corrupt { path, detail } => write!(f, "{} is corrupt: {detail}", path.display()),
+            Self::UnknownTableFormat(name) => {
+                write!(f, "the definition of table \"{name}\" can't be read")
+            }
             Self::AlreadyExists(p) => write!(f, "{} already holds a ledger", p.display()),
             Self::NotFound(p) => write!(f, "{} does not hold a ledger", p.display()),
             Self::Locked(p) => write!(f, "{} is open in another process", p.display()),
