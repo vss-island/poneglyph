@@ -242,9 +242,9 @@ mod tests {
             ("node 2", "node 0"),
             ("b:1", "a:1"),
             ("b:1", "b"),
-            ("2-3", "1-3"),
-            ("2-3", "3-2"),
-            ("2-3", "2-3 4-5"),
+            (" 2-3", " 1-3"),
+            (" 2-3", " 3-2"),
+            (" 2-3", " 2-3 4-5"),
             ("BEGIN CERTIFICATE", "BEGIN NOTHING"),
             ("BEGIN PRIVATE KEY", "BEGIN NOTHING"),
         ] {

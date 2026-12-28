@@ -8,10 +8,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::channel;
 
-use crate::actor::{ActorSystem, Places, ReadFailure};
+use crate::actor::{ActorSystem, Places, ReadFailure, ReplyTo};
 use crate::cluster::Cluster;
 use crate::cluster::link::{self, Link, Network};
-use crate::cluster::node_file::{self, NodeFile};
+use crate::cluster::moving::MoverThreads;
+use crate::cluster::node_file::{self, NodeFile, OwnFile};
 use crate::log::{FILE_HEADER_LEN, Log, LogIdentity};
 use crate::question::{Answer, Question};
 use crate::shard::{Shard, recover_all};
@@ -39,13 +40,22 @@ const MIN_MEMORY_PER_SHARD: usize = 1 << 20;
 /// sync, so throughput grows with the number of concurrent callers and with
 /// [`transfer_many`](Self::transfer_many).
 pub struct Ledger {
-    // Dropped in this order: first nothing new arrives from other nodes, then the actors stop, and
-    // only then can another process get in.
-    _network: Option<Network>,
-    actors: ActorSystem,
+    network: Option<Network>,
+    pub(crate) movers: Option<MoverThreads>,
+    pub(crate) actors: Arc<ActorSystem>,
     shard_count: u16,
     dir: PathBuf,
     _lock: File,
+}
+
+impl Drop for Ledger {
+    fn drop(&mut self) {
+        // First nothing new arrives from other nodes, then no more shards come or go, then the actors
+        // stop, and only after this can another process get in.
+        self.network = None;
+        self.movers = None;
+        self.actors.stop_all();
+    }
 }
 
 impl Ledger {
@@ -109,8 +119,8 @@ impl Ledger {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
             _ => {}
         }
-        let shards = match &node {
-            Some(node) => node.shards.clone(),
+        let shards: Vec<_> = match &node {
+            Some(node) => node.shards.iter().map(|h| h.shard).collect(),
             None => (0..identity.shard_count).map(ShardId).collect(),
         };
         for shard in shards {
@@ -187,50 +197,40 @@ impl Ledger {
 
         let node_file = own_node_file(dir, &manifest, node.as_ref())?;
         let own_shards = match &node_file {
-            Some(file) => file.shards.clone(),
-            None => (0..manifest.shard_count).map(ShardId).collect(),
+            Some(file) => file.running(),
+            None => (0..manifest.shard_count).map(|n| (ShardId(n), 1)).collect(),
         };
 
         // Open every log before starting any thread, so a damaged one leaves nothing running.
-        let mut shards = Vec::new();
-        let memory = memory.unwrap_or_else(|| {
-            let part = MEMORY / own_shards.len().max(1);
-            part.clamp(MIN_MEMORY_PER_SHARD, MAX_MEMORY_PER_SHARD)
-        });
-        for shard in own_shards {
-            let path = log_path(dir, shard);
-            let identity = LogIdentity { shard, ..manifest };
-            let file = match OpenOptions::new().read(true).write(true).open(&path) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    return Err(Error::Corrupt {
-                        path,
-                        detail: "the shard's log is missing".into(),
-                    });
-                }
-                other => other?,
-            };
-            let directory = FsDirectory::open(store_path(dir, identity.shard))?;
-            let shard = Shard::open(file, Box::new(directory), &identity, memory);
-            shards.push(shard.map_err(|e| storage_error(dir, identity.shard, e))?);
-        }
+        let part = memory.unwrap_or_else(|| memory_per_shard(own_shards.len()));
+        let shards = own_shards
+            .iter()
+            .map(|(shard, _)| open_shard(dir, &manifest, *shard, part));
+        let mut shards = shards.collect::<Result<Vec<_>, _>>()?;
         recover_all(&mut shards).map_err(|(shard, e)| storage_error(dir, shard, e))?;
 
         let links = node.iter().flat_map(|(cluster, own, _)| {
             let others = cluster.nodes.iter().filter(move |n| n.number != *own);
             others.map(|n| Arc::new(Link::new(n.number)))
         });
-        let actors = ActorSystem::start(shards, manifest.shard_count, links.collect())?;
-        let network = match (node, node_file) {
-            (Some((cluster, _, listener)), Some(mut file)) => {
-                file.count_start()?;
-                file.write(dir)?;
-                let places = actors.places().clone();
-                Some(link::start(cluster.clone(), listener, places, file, dir)?)
-            }
-            _ => None,
-        };
+        let shards = shards.into_iter().zip(own_shards);
+        let shards = shards.map(|(shard, (_, epoch))| (shard, epoch));
+        let actors = ActorSystem::start(shards.collect(), manifest.shard_count, links.collect())?;
+        let actors = Arc::new(actors);
+        let (mut movers, mut network) = (None, None);
+        if let (Some((cluster, _, listener)), Some(mut file)) = (node, node_file) {
+            file.count_start()?;
+            file.write(dir)?;
+            let file = Arc::new(OwnFile::new(dir.into(), file));
+            let threads = MoverThreads::start(file.clone(), manifest, memory, actors.clone())?;
+            let mover = threads.mover.clone();
+            movers = Some(threads);
+            let places = actors.places().clone();
+            network = Some(link::start(cluster.clone(), listener, places, file, mover)?);
+        }
         Ok(Self {
-            _network: network,
+            network,
+            movers,
             actors,
             shard_count: manifest.shard_count,
             dir: dir.into(),
@@ -465,6 +465,37 @@ fn own_node_file(
     Err(Error::Cluster(detail))
 }
 
+/// How much new data each of `count` shards keeps in memory.
+pub(crate) fn memory_per_shard(count: usize) -> usize {
+    (MEMORY / count.max(1)).clamp(MIN_MEMORY_PER_SHARD, MAX_MEMORY_PER_SHARD)
+}
+
+/// A shard with its log in a real file.
+pub(crate) type FileShard = Shard<File, ReplyTo>;
+
+/// Opens the files of a shard. `identity` is that of any shard of the same ledger.
+pub(crate) fn open_shard(
+    dir: &Path,
+    identity: &LogIdentity,
+    shard: ShardId,
+    memory: usize,
+) -> Result<FileShard, Error> {
+    let path = log_path(dir, shard);
+    let identity = LogIdentity { shard, ..*identity };
+    let file = match OpenOptions::new().read(true).write(true).open(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(Error::Corrupt {
+                path,
+                detail: "the shard's log is missing".into(),
+            });
+        }
+        other => other?,
+    };
+    let directory = FsDirectory::open(store_path(dir, shard))?;
+    let opened = Shard::open(file, Box::new(directory), &identity, memory);
+    opened.map_err(|e| storage_error(dir, shard, e))
+}
+
 /// Checks every log in `dir` before a new ledger touches any of them.
 ///
 /// A store is only made once there is a manifest. Logs without records are left over from a crash
@@ -508,12 +539,12 @@ fn manifest_path(dir: &Path) -> PathBuf {
     dir.join("MANIFEST")
 }
 
-fn log_path(dir: &Path, shard: ShardId) -> PathBuf {
+pub(crate) fn log_path(dir: &Path, shard: ShardId) -> PathBuf {
     dir.join(format!("shard-{:05}.log", shard.0))
 }
 
 /// The directory of a shard's store.
-fn store_path(dir: &Path, shard: ShardId) -> PathBuf {
+pub(crate) fn store_path(dir: &Path, shard: ShardId) -> PathBuf {
     dir.join(format!("shard-{:05}", shard.0))
 }
 

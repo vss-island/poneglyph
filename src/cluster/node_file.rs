@@ -5,9 +5,11 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
+use crate::log::LogPosition;
 use crate::storage::sync_dir;
 use crate::types::{Error, ShardId};
 
@@ -15,13 +17,13 @@ use crate::types::{Error, ShardId};
 pub(crate) const NAME: &str = "NODE";
 
 const MAGIC: [u8; 8] = *b"PONEGNOD";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// One start of a node's program. The other nodes remember the last one that they have met.
 ///
 /// So they notice when somebody creates a node again, or starts a copy of it. Its shards would not
 /// know about payments that the others have, and the other way round.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Start {
     /// Made at random when the node was created.
     pub id: u128,
@@ -52,10 +54,46 @@ impl Start {
 pub(crate) struct NodeFile {
     pub node: u16,
     pub start: Start,
-    /// Every one of them must have a log in the same directory.
-    pub shards: Vec<ShardId>,
+    pub shards: Vec<Holding>,
+    /// The epochs with which other nodes got shards that used to be here. A node that has been away
+    /// since before that may still offer an older copy.
+    pub left: BTreeMap<ShardId, u64>,
     /// The other nodes that this one has met.
     pub known: BTreeMap<u16, Start>,
+}
+
+/// A shard whose log is in the same directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Holding {
+    pub shard: ShardId,
+    /// How often the shard has moved, plus one. The node with the highest number has the shard.
+    pub epoch: u64,
+    /// Set if the shard was given to another node, which has the shard from this epoch on. The files
+    /// only stay until that node has them all.
+    pub given: Option<Given>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Given {
+    pub to: u16,
+    pub end: LogEnd,
+}
+
+/// Says that a copy of a log is complete and right. Each frame has the checksum of the one before, so
+/// the last one stands for all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LogEnd {
+    pub len: u64,
+    pub last_crc: u32,
+}
+
+impl From<LogPosition> for LogEnd {
+    fn from(position: LogPosition) -> Self {
+        Self {
+            len: position.offset,
+            last_crc: position.last_crc,
+        }
+    }
 }
 
 fn path(dir: &Path) -> PathBuf {
@@ -77,10 +115,16 @@ impl NodeFile {
             count: 0,
             run: random()?,
         };
+        let shards = shards.into_iter().map(|shard| Holding {
+            shard,
+            epoch: 1,
+            given: None,
+        });
         Ok(Self {
             node,
             start,
-            shards,
+            shards: shards.collect(),
+            left: BTreeMap::new(),
             known: BTreeMap::new(),
         })
     }
@@ -123,14 +167,53 @@ impl NodeFile {
         sync_dir(dir)
     }
 
+    pub fn get(&self, shard: ShardId) -> Option<&Holding> {
+        self.shards.iter().find(|h| h.shard == shard)
+    }
+
+    /// Forgets a shard, which another node has with a higher epoch.
+    pub fn remove(&mut self, shard: ShardId, epoch: u64) {
+        self.shards.retain(|h| h.shard != shard);
+        self.left.insert(shard, epoch);
+    }
+
+    /// Whether a shard has already been here with this epoch or a later one, or still is.
+    pub fn is_past(&self, shard: ShardId, epoch: u64) -> bool {
+        self.left.get(&shard).is_some_and(|left| *left >= epoch)
+            || self.get(shard).is_some_and(|h| h.epoch >= epoch)
+    }
+
+    /// The shards that run on this node, and their epochs.
+    pub fn running(&self) -> Vec<(ShardId, u64)> {
+        let shards = self.shards.iter().filter(|h| h.given.is_none());
+        shards.map(|h| (h.shard, h.epoch)).collect()
+    }
+
     fn encode(&self) -> Vec<u8> {
         let mut out = MAGIC.to_vec();
         out.extend(VERSION.to_le_bytes());
         out.extend(self.node.to_le_bytes());
         encode_start(&self.start, &mut out);
         out.extend((self.shards.len() as u16).to_le_bytes());
-        for shard in &self.shards {
+        for holding in &self.shards {
+            let nobody = Given {
+                to: 0,
+                end: LogEnd {
+                    len: 0,
+                    last_crc: 0,
+                },
+            };
+            let given = holding.given.unwrap_or(nobody);
+            out.extend(holding.shard.0.to_le_bytes());
+            out.extend(given.to.to_le_bytes());
+            out.extend(given.end.last_crc.to_le_bytes());
+            out.extend(given.end.len.to_le_bytes());
+            out.extend(holding.epoch.to_le_bytes());
+        }
+        out.extend((self.left.len() as u16).to_le_bytes());
+        for (shard, epoch) in &self.left {
             out.extend(shard.0.to_le_bytes());
+            out.extend(epoch.to_le_bytes());
         }
         out.extend((self.known.len() as u16).to_le_bytes());
         for (node, start) in &self.known {
@@ -160,14 +243,18 @@ impl NodeFile {
     fn decode_content(input: &mut &[u8]) -> Option<Self> {
         let node = take_u16(input)?;
         let start = take_start(input)?;
-        let shards = (0..take_u16(input)?).map(|_| take_u16(input).map(ShardId));
+        let shards = (0..take_u16(input)?).map(|_| take_holding(input));
         let shards = shards.collect::<Option<_>>()?;
+        let left = (0..take_u16(input)?)
+            .map(|_| Some((ShardId(take_u16(input)?), u64::from_le_bytes(take(input)?))));
+        let left = left.collect::<Option<_>>()?;
         let known = (0..take_u16(input)?).map(|_| Some((take_u16(input)?, take_start(input)?)));
         let known = known.collect::<Option<_>>()?;
         Some(Self {
             node,
             start,
             shards,
+            left,
             known,
         })
     }
@@ -189,12 +276,61 @@ fn take_u16(input: &mut &[u8]) -> Option<u16> {
     take(input).map(u16::from_le_bytes)
 }
 
+fn take_holding(input: &mut &[u8]) -> Option<Holding> {
+    let shard = ShardId(take_u16(input)?);
+    let to = take_u16(input)?;
+    let last_crc = u32::from_le_bytes(take(input)?);
+    let len = u64::from_le_bytes(take(input)?);
+    let epoch = u64::from_le_bytes(take(input)?);
+    let end = LogEnd { len, last_crc };
+    Some(Holding {
+        shard,
+        epoch,
+        given: (to != 0).then_some(Given { to, end }),
+    })
+}
+
 fn take_start(input: &mut &[u8]) -> Option<Start> {
     Some(Start {
         id: u128::from_le_bytes(take(input)?),
         count: u64::from_le_bytes(take(input)?),
         run: u128::from_le_bytes(take(input)?),
     })
+}
+
+/// The file of a running node, and what it says.
+pub(crate) struct OwnFile {
+    dir: PathBuf,
+    content: Mutex<NodeFile>,
+}
+
+impl OwnFile {
+    /// `content` must be what the file in `dir` has.
+    pub fn new(dir: PathBuf, content: NodeFile) -> Self {
+        let content = Mutex::new(content);
+        Self { dir, content }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn read(&self) -> MutexGuard<'_, NodeFile> {
+        self.content.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Changes the file, unless `change` fails or changes nothing. If this fails, nothing changes in
+    /// memory, and what is on the disk only counts after a restart.
+    pub fn change(&self, change: impl FnOnce(&mut NodeFile) -> io::Result<()>) -> io::Result<()> {
+        let mut content = self.read();
+        let mut new = content.clone();
+        change(&mut new)?;
+        if new != *content {
+            new.write(&self.dir)?;
+            *content = new;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -208,6 +344,15 @@ mod tests {
         let mut file = NodeFile::new(3, vec![ShardId(0), ShardId(700)]).unwrap();
         let other = NodeFile::new(4, Vec::new()).unwrap();
         file.known.insert(4, other.start);
+        file.left.insert(ShardId(9), 1 << 33);
+        file.shards[1].epoch = 5;
+        file.shards[1].given = Some(Given {
+            to: 2,
+            end: LogEnd {
+                len: 1 << 40,
+                last_crc: 77,
+            },
+        });
         file.write(dir.path()).unwrap();
         assert_eq!(NodeFile::read(dir.path()).unwrap(), Some(file.clone()));
         let good = file.encode();

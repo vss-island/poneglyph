@@ -9,9 +9,11 @@
 //! For now every actor has its own thread, and a disk sync blocks that thread. Sharing a core
 //! between shards will need a sync that doesn't block.
 
+use std::collections::HashMap;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
-use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,6 +22,7 @@ use tokio::sync::oneshot;
 
 use crate::cluster::link::{Link, Responder};
 use crate::cluster::wire::{Frame, ReadError, Request, Response};
+use crate::log::LogPosition;
 use crate::question::{Answer, Question};
 use crate::shard::{CommitResult, Input, Output, PeerMessage, Shard, is_too_large};
 use crate::state::State;
@@ -78,28 +81,58 @@ pub(crate) enum Mail {
 /// [`Input::PeerStopped`] and their messages to other nodes say last is how it is.
 pub(crate) struct Places {
     places: RwLock<Vec<Place>>,
-    /// Why each shard of this node stopped, set just before its clients notice.
-    failures: Vec<OnceLock<String>>,
     /// The other nodes.
     links: Vec<Arc<Link>>,
+    is_closed: AtomicBool,
 }
 
-enum Place {
-    Here {
-        mailbox: Sender<Mail>,
-        is_running: bool,
-    },
+struct Place {
+    at: At,
+    is_running: bool,
+    /// Goes up by one each time that the shard moves to another node. If two nodes say that they
+    /// have it, the higher number is right.
+    epoch: u64,
+    /// Why it stopped, if it was on this node. Set just before its clients notice.
+    failure: Option<String>,
+}
+
+enum At {
+    Here(Sender<Mail>),
     /// On another node, which may be away.
     Node(Arc<Link>),
-    /// On a node that has not been connected yet.
+    /// On a node that has not been connected yet, or between two nodes.
     Unknown,
 }
 
 impl Place {
     fn send(&self, input: Input<ReplyTo>) {
-        if let Self::Here { mailbox, .. } = self {
+        if let At::Here(mailbox) = &self.at {
             let _ = mailbox.send(Mail::Input(input));
         }
+    }
+
+    fn is_on(&self, link: &Arc<Link>) -> bool {
+        matches!(&self.at, At::Node(there) if Arc::ptr_eq(there, link))
+    }
+
+    /// Whether another node may have this shard with this epoch, as far as this node knows.
+    fn may_run_on(&self, node: u16, epoch: u64) -> bool {
+        let is_elsewhere = match &self.at {
+            At::Here(_) => true,
+            At::Node(link) => link.node != node,
+            At::Unknown => false,
+        };
+        epoch > self.epoch || (epoch == self.epoch && !is_elsewhere)
+    }
+}
+
+/// Tells the shards here that another one runs, or doesn't.
+fn tell(places: &[Place], shard: ShardId, is_running: bool) {
+    for place in places {
+        place.send(match is_running {
+            true => Input::PeerStarted(shard),
+            false => Input::PeerStopped(shard),
+        });
     }
 }
 
@@ -122,15 +155,18 @@ impl Places {
         for output in outputs {
             match output {
                 Output::Reply { to, result } => to.reply(result),
-                Output::Send { to, at, message } => match &places[to.0 as usize] {
-                    Place::Node(link) => link.send(Frame::Peer {
-                        from,
-                        to,
-                        at,
-                        message,
-                    }),
-                    place => place.send(Input::Peer { from, at, message }),
-                },
+                Output::Send { to, at, message } => {
+                    let place = &places[usize::from(to.0)];
+                    match &place.at {
+                        At::Node(link) => link.send(Frame::Peer {
+                            from,
+                            to,
+                            at,
+                            message,
+                        }),
+                        _ => place.send(Input::Peer { from, at, message }),
+                    }
+                }
             }
         }
     }
@@ -138,12 +174,12 @@ impl Places {
     /// Tells every other shard that one of this node has stopped.
     fn stopped(&self, shard: ShardId) {
         let mut places = self.write();
-        if let Place::Here { is_running, .. } = &mut places[shard.0 as usize] {
-            *is_running = false;
+        let place = &mut places[usize::from(shard.0)];
+        if !matches!(place.at, At::Here(_)) {
+            return; // It is running on another node by now.
         }
-        for place in places.iter() {
-            place.send(Input::PeerStopped(shard));
-        }
+        place.is_running = false;
+        tell(&places, shard, false);
         for link in &self.links {
             link.send(Frame::Stopped(shard));
         }
@@ -151,10 +187,10 @@ impl Places {
 
     /// Stops all shards of this node for good, because another one has them.
     pub fn stop(&self, reason: &str) {
-        for (place, failure) in self.read().iter().zip(&self.failures) {
-            if let Place::Here { mailbox, .. } = place {
-                let _ = failure.set(reason.into());
+        for place in self.write().iter_mut() {
+            if let At::Here(mailbox) = &place.at {
                 let _ = mailbox.send(Mail::Stop);
+                place.failure.get_or_insert_with(|| reason.into());
             }
         }
     }
@@ -166,33 +202,37 @@ impl Places {
         outgoing: UnboundedSender<Frame>,
         keep: oneshot::Sender<()>,
     ) {
-        let places = self.write();
-        link.set(None);
-        tell_about_node(&places, link);
-        let running = (0..).zip(places.iter()).filter_map(|(shard, place)| {
-            let is_running = matches!(
-                place,
-                Place::Here {
-                    is_running: true,
-                    ..
-                }
-            );
-            is_running.then_some(ShardId(shard))
-        });
+        let mut places = self.write();
+        disconnect(&mut places, link);
+        if self.is_closed.load(Ordering::SeqCst) {
+            return;
+        }
+        let running = (0..).map(ShardId).zip(places.iter());
+        let running = running.filter(|(_, p)| p.is_running && matches!(p.at, At::Here(_)));
+        let running = running.map(|(shard, place)| (shard, place.epoch));
         let _ = outgoing.send(Frame::Running(running.collect()));
         link.set(Some((outgoing, keep)));
     }
 
     /// Must be called when a connection has ended. Does nothing if there is a newer one.
     pub fn disconnected(&self, link: &Arc<Link>, outgoing: &UnboundedSender<Frame>) {
-        let places = self.write();
+        let mut places = self.write();
         if link.uses(outgoing) {
-            link.set(None);
-            tell_about_node(&places, link);
+            disconnect(&mut places, link);
         }
     }
 
-    /// Another node has said which shards run there.
+    /// Ends all connections for good. Whoever waits for an answer from another node hears that there
+    /// won't be one.
+    pub fn close(&self) {
+        let mut places = self.write();
+        self.is_closed.store(true, Ordering::SeqCst);
+        for link in &self.links {
+            disconnect(&mut places, link);
+        }
+    }
+
+    /// Another node has said which shards run there, and their epochs.
     ///
     /// Like the next two, this does nothing if it comes from a connection that has been replaced.
     /// What an old one still brings says nothing about now.
@@ -200,48 +240,50 @@ impl Places {
         &self,
         link: &Arc<Link>,
         connection: &UnboundedSender<Frame>,
-        shards: &[ShardId],
+        shards: &[(ShardId, u64)],
     ) {
         let mut places = self.write();
         if !link.uses(connection) {
             return;
         }
-        for shard in shards {
-            let index = usize::from(shard.0);
-            match places.get(index) {
-                None => continue,
-                Some(Place::Here { .. }) => {
-                    eprintln!(
-                        "node {} also has shard {}, which is here",
-                        link.node, shard.0
-                    );
-                    continue;
-                }
-                Some(Place::Node(other)) if !Arc::ptr_eq(other, link) => {
-                    eprintln!(
-                        "node {} also has shard {}, which is on node {}",
-                        link.node, shard.0, other.node
-                    );
-                    continue;
-                }
-                Some(_) => places[index] = Place::Node(link.clone()),
+        for (shard, epoch) in shards {
+            let Some(place) = places.get_mut(usize::from(shard.0)) else {
+                continue;
+            };
+            if !place.may_run_on(link.node, *epoch) {
+                let (node, shard) = (link.node, shard.0);
+                eprintln!("node {node} also has shard {shard}, but that copy is ignored");
+                continue;
             }
-            for place in places.iter() {
-                place.send(Input::PeerStarted(*shard));
+            if matches!(place.at, At::Here(_)) {
+                // The files here are from before the shard moved. Its actor stops, because this drops
+                // its mailbox.
+                eprintln!(
+                    "shard {} stops, because node {} has a newer one",
+                    shard.0, link.node
+                );
             }
+            let was_running = std::mem::replace(&mut place.is_running, true);
+            place.at = At::Node(link.clone());
+            place.epoch = *epoch;
+            if was_running {
+                // It must have stopped in between, and the news of that may come too late.
+                tell(&places, *shard, false);
+            }
+            tell(&places, *shard, true);
         }
     }
 
-    /// Finds a shard that a node says it has, although it is here or on a third node. Two nodes with
-    /// the same shard would each take payments that the other one doesn't know.
-    pub fn conflict(&self, node: u16, shards: &[ShardId]) -> Option<ShardId> {
+    /// Finds a shard that a node says it has with some epoch, although it is here or on a third node
+    /// with the same one. Two nodes with the same shard would each take payments that the other one
+    /// doesn't know. If the epochs differ, it is clear which one is right.
+    pub fn conflict(&self, node: u16, shards: &[(ShardId, u64)]) -> Option<ShardId> {
         let places = self.read();
-        let is_elsewhere = |shard: &&ShardId| match places.get(usize::from(shard.0)) {
-            Some(Place::Here { .. }) | None => true,
-            Some(Place::Node(link)) => link.node != node,
-            Some(Place::Unknown) => false,
+        let is_wrong = |(shard, epoch): &&(ShardId, u64)| {
+            let place = places.get(usize::from(shard.0));
+            place.is_none_or(|p| p.epoch == *epoch && !p.may_run_on(node, *epoch))
         };
-        shards.iter().find(is_elsewhere).copied()
+        shards.iter().find(is_wrong).map(|(shard, _)| *shard)
     }
 
     pub fn stopped_on(
@@ -250,11 +292,11 @@ impl Places {
         connection: &UnboundedSender<Frame>,
         shard: ShardId,
     ) {
-        let places = self.read();
-        if link.uses(connection) && is_on(&places, shard, link) {
-            for place in places.iter() {
-                place.send(Input::PeerStopped(shard));
-            }
+        let mut places = self.write();
+        let place = places.get_mut(usize::from(shard.0));
+        if let Some(place) = place.filter(|p| link.uses(connection) && p.is_on(link)) {
+            place.is_running = false;
+            tell(&places, shard, false);
         }
     }
 
@@ -269,7 +311,9 @@ impl Places {
     ) {
         let places = self.read();
         if link.uses(connection)
-            && is_on(&places, from, link)
+            && places
+                .get(usize::from(from.0))
+                .is_some_and(|p| p.is_on(link))
             && let Some(place) = places.get(usize::from(to.0))
         {
             place.send(Input::Peer { from, at, message });
@@ -294,6 +338,7 @@ impl Places {
             Request::Clock => {
                 Input::Clock(Box::new(move |at| responder.respond(Response::Clock(at))))
             }
+            Request::Move(_) | Request::Places => unreachable!("these are not for a shard"),
         };
         // If the shard isn't here, dropping the responder says so.
         if let Some(place) = self.read().get(usize::from(shard.0)) {
@@ -310,12 +355,20 @@ impl Places {
         index: usize,
         channel: Sender<(usize, CommitResult)>,
     ) {
-        match &self.read()[usize::from(shard.0)] {
+        let place = &self.read()[usize::from(shard.0)];
+        match &place.at {
+            // A shard that has failed drops the message, and then the client hears why.
+            At::Here(_) if place.is_running || place.failure.is_some() => {
+                place.send(Input::Commit {
+                    reply_to: ReplyTo::Here { index, channel },
+                    transaction,
+                })
+            }
             // Not worth sending, and it may not even fit into a message.
-            Place::Node(_) if is_too_large(&transaction) => {
+            At::Node(_) if is_too_large(&transaction) => {
                 let _ = channel.send((index, Err(Reject::TransactionTooLarge)));
             }
-            Place::Node(link) if link.is_up() => {
+            At::Node(link) if place.is_running => {
                 let on_response = move |response| {
                     if let Response::Commit(result) = response {
                         let _ = channel.send((index, result));
@@ -323,14 +376,10 @@ impl Places {
                 };
                 link.ask(shard, Request::Commit(transaction), Box::new(on_response));
             }
-            Place::Node(_) | Place::Unknown => {
+            _ => {
                 // Nothing was sent, so nothing can have happened.
                 let _ = channel.send((index, Err(Reject::ShardUnavailable(shard))));
             }
-            place => place.send(Input::Commit {
-                reply_to: ReplyTo::Here { index, channel },
-                transaction,
-            }),
         }
     }
 
@@ -341,8 +390,9 @@ impl Places {
         question: Question,
         on_answer: impl FnOnce(Result<Answer, ReadFailure>) + Send + 'static,
     ) {
-        match &self.read()[usize::from(shard.0)] {
-            Place::Node(link) => {
+        let place = &self.read()[usize::from(shard.0)];
+        match &place.at {
+            At::Node(link) => {
                 let on_response = move |response| {
                     if let Response::Read(answer) = response {
                         on_answer(answer.map_err(|e| match e {
@@ -353,14 +403,15 @@ impl Places {
                 };
                 link.ask(shard, Request::Read(question), Box::new(on_response));
             }
-            place => place.send(read_input(question, on_answer)),
+            _ => place.send(read_input(question, on_answer)),
         }
     }
 
     /// Asks a shard for its clock. If it has stopped, `tell` is dropped.
     pub fn clock(&self, shard: ShardId, tell: impl FnOnce(u64) + Send + 'static) {
-        match &self.read()[usize::from(shard.0)] {
-            Place::Node(link) => {
+        let place = &self.read()[usize::from(shard.0)];
+        match &place.at {
+            At::Node(link) => {
                 let on_response = move |response| {
                     if let Response::Clock(at) = response {
                         tell(at);
@@ -368,39 +419,70 @@ impl Places {
                 };
                 link.ask(shard, Request::Clock, Box::new(on_response));
             }
-            place => place.send(Input::Clock(Box::new(tell))),
+            _ => place.send(Input::Clock(Box::new(tell))),
         }
     }
 
     /// Whether a shard is on this node.
     pub fn has(&self, shard: ShardId) -> bool {
         let places = self.read();
-        matches!(places.get(usize::from(shard.0)), Some(Place::Here { .. }))
+        let place = places.get(usize::from(shard.0));
+        place.is_some_and(|p| matches!(p.at, At::Here(_)))
+    }
+
+    /// Whether a shard is on this node and hasn't failed.
+    pub fn runs_here(&self, shard: ShardId) -> bool {
+        let places = self.read();
+        let place = places.get(usize::from(shard.0));
+        place.is_some_and(|p| p.is_running && matches!(p.at, At::Here(_)))
+    }
+
+    /// Whether a shard has already run with this epoch or a later one, as far as this node knows.
+    pub fn is_past(&self, shard: ShardId, epoch: u64) -> bool {
+        self.read()[usize::from(shard.0)].epoch >= epoch
+    }
+
+    /// The other node that has a shard, as far as this one knows.
+    pub fn node_of(&self, shard: ShardId) -> Option<Arc<Link>> {
+        match &self.read().get(usize::from(shard.0))?.at {
+            At::Node(link) => Some(link.clone()),
+            _ => None,
+        }
+    }
+
+    /// Where each shard is, and whether it runs. `own` is the number of this node.
+    pub fn list(&self, own: u16) -> Vec<(Option<u16>, bool)> {
+        let places = self.read();
+        let list = places.iter().map(|place| {
+            let node = match &place.at {
+                At::Here(_) => Some(own),
+                At::Node(link) => Some(link.node),
+                At::Unknown => None,
+            };
+            (node, place.is_running)
+        });
+        list.collect()
     }
 
     /// Why a shard doesn't answer, if that is known.
     pub fn failure(&self, shard: ShardId) -> Option<String> {
-        match &self.read()[usize::from(shard.0)] {
-            Place::Here { .. } => self.failures[usize::from(shard.0)].get().cloned(),
-            Place::Node(link) if link.is_up() => None,
-            Place::Node(link) => Some(format!("node {} can't be reached", link.node)),
-            Place::Unknown => Some("its node has not been connected yet".into()),
+        let place = &self.read()[usize::from(shard.0)];
+        match &place.at {
+            At::Here(_) => place.failure.clone(),
+            At::Node(link) if link.is_up() => None,
+            At::Node(link) => Some(format!("node {} can't be reached", link.node)),
+            At::Unknown => Some("no node that can be reached has it".into()),
         }
     }
 }
 
-fn is_on(places: &[Place], shard: ShardId, link: &Arc<Link>) -> bool {
-    let place = places.get(usize::from(shard.0));
-    matches!(place, Some(Place::Node(there)) if Arc::ptr_eq(there, link))
-}
-
-/// Tells the shards here that those of a node are away.
-fn tell_about_node(places: &[Place], link: &Arc<Link>) {
-    for shard in (0..places.len() as u16).map(ShardId) {
-        if is_on(places, shard, link) {
-            for place in places {
-                place.send(Input::PeerStopped(shard));
-            }
+/// Ends the connection to a node, and tells the shards here that those of the node are away.
+fn disconnect(places: &mut [Place], link: &Arc<Link>) {
+    link.set(None);
+    for index in 0..places.len() {
+        if places[index].is_running && places[index].is_on(link) {
+            places[index].is_running = false;
+            tell(places, ShardId(index as u16), false);
         }
     }
 }
@@ -422,52 +504,34 @@ fn read_input(
 /// The running shard actors of this node. Dropping it stops them.
 pub(crate) struct ActorSystem {
     places: Arc<Places>,
-    threads: Vec<JoinHandle<()>>,
+    /// Each one ends with the last position in its log, if it was told to stop and nothing failed.
+    threads: Mutex<HashMap<ShardId, JoinHandle<Option<LogPosition>>>>,
 }
 
 impl ActorSystem {
-    /// Starts one actor per recovered shard. All other shards are on the nodes behind `links`.
+    /// Starts one actor per recovered shard, which comes with its epoch. All other shards are on the
+    /// nodes behind `links`.
     pub fn start<S: Storage + Send + 'static>(
-        shards: Vec<Shard<S, ReplyTo>>,
+        shards: Vec<(Shard<S, ReplyTo>, u64)>,
         shard_count: u16,
         links: Vec<Arc<Link>>,
     ) -> io::Result<Self> {
-        let mut places: Vec<_> = (0..shard_count).map(|_| Place::Unknown).collect();
-        let mut inboxes = Vec::new();
-        for shard in &shards {
-            let (mailbox, inbox) = channel();
-            places[usize::from(shard.id().0)] = Place::Here {
-                mailbox,
-                is_running: true,
-            };
-            inboxes.push(inbox);
-        }
-        for (other, place) in (0..).map(ShardId).zip(&places) {
-            if matches!(place, Place::Unknown) {
-                for place in &places {
-                    place.send(Input::PeerStopped(other));
-                }
-            }
-        }
-        let mut system = Self {
+        let places = (0..shard_count).map(|_| Place {
+            at: At::Unknown,
+            is_running: false,
+            epoch: 0,
+            failure: None,
+        });
+        let system = Self {
             places: Arc::new(Places {
-                places: RwLock::new(places),
-                failures: (0..shard_count).map(|_| OnceLock::new()).collect(),
+                places: RwLock::new(places.collect()),
                 links,
+                is_closed: AtomicBool::new(false),
             }),
-            threads: Vec::new(),
+            threads: Mutex::default(),
         };
-        for (shard, inbox) in shards.into_iter().zip(inboxes) {
-            let own_id = shard.id();
-            let peers = Peers {
-                own_id,
-                places: system.places.clone(),
-            };
-            let thread = std::thread::Builder::new()
-                .name(format!("shard-{}", own_id.0))
-                .stack_size(STACK_SIZE)
-                .spawn(move || run(shard, inbox, peers))?;
-            system.threads.push(thread);
+        for (shard, epoch) in shards {
+            system.add(shard, epoch)?;
         }
         Ok(system)
     }
@@ -475,19 +539,103 @@ impl ActorSystem {
     pub fn places(&self) -> &Arc<Places> {
         &self.places
     }
+
+    fn threads(&self) -> MutexGuard<'_, HashMap<ShardId, JoinHandle<Option<LogPosition>>>> {
+        self.threads.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Starts an actor for a recovered shard, and tells everybody that it is here. Returns `false` if it
+    /// has already run elsewhere with this epoch, because then this is a copy that must not run.
+    pub fn add<S: Storage + Send + 'static>(
+        &self,
+        shard: Shard<S, ReplyTo>,
+        epoch: u64,
+    ) -> io::Result<bool> {
+        let own_id = shard.id();
+        let (mailbox, inbox) = channel();
+        let mut places = self.places.write();
+        if places[usize::from(own_id.0)].epoch >= epoch {
+            return Ok(false);
+        }
+        for (other, place) in (0..).map(ShardId).zip(places.iter()) {
+            if other != own_id && !place.is_running {
+                let _ = mailbox.send(Mail::Input(Input::PeerStopped(other)));
+            }
+        }
+        // It gets its `Peers` last, because dropping them takes the lock.
+        let (start, started) = channel();
+        let thread = std::thread::Builder::new()
+            .name(format!("shard-{}", own_id.0))
+            .stack_size(STACK_SIZE)
+            .spawn(move || {
+                let peers = started.recv().ok()?;
+                run(shard, inbox, peers)
+            })?;
+        let _ = start.send(Peers {
+            own_id,
+            places: self.places.clone(),
+        });
+        places[usize::from(own_id.0)] = Place {
+            at: At::Here(mailbox),
+            is_running: true,
+            epoch,
+            failure: None,
+        };
+        for (other, place) in (0..).map(ShardId).zip(places.iter()) {
+            if other != own_id {
+                place.send(Input::PeerStarted(own_id));
+            }
+        }
+        for link in &self.places.links {
+            link.send(Frame::Running(vec![(own_id, epoch)]));
+        }
+        self.threads().insert(own_id, thread);
+        Ok(true)
+    }
+
+    /// Stops the actor of a shard, so that the shard can move. Clients who still wait for it hear that
+    /// the outcome is unknown. Returns the end of its log, or nothing if the shard isn't running or
+    /// something failed, or if another node has a newer one.
+    pub fn stop(&self, shard: ShardId) -> Option<LogPosition> {
+        let thread = {
+            // With the lock, this can't find the thread of an actor that has just been added, and that
+            // was not told to stop.
+            let places = self.places.read();
+            if let At::Here(mailbox) = &places[usize::from(shard.0)].at {
+                let _ = mailbox.send(Mail::Stop);
+            }
+            self.threads().remove(&shard)?
+        };
+        let position = thread.join().ok()??;
+        let place = &mut self.places.write()[usize::from(shard.0)];
+        if place.failure.is_some() {
+            return None; // Another node has all shards of this one, see `Places::stop`.
+        }
+        if !matches!(place.at, At::Here(_)) {
+            return None; // Another node has a newer one, so this one must not go anywhere.
+        }
+        // From now on, requests are refused and not lost.
+        place.at = At::Unknown;
+        Some(position)
+    }
+
+    /// Stops all actors, and waits until they have let go of their files.
+    pub fn stop_all(&self) {
+        // Decisions still on their way to another shard arrive when the ledger is next opened.
+        for place in self.places.read().iter() {
+            if let At::Here(mailbox) = &place.at {
+                let _ = mailbox.send(Mail::Stop);
+            }
+        }
+        for (_, thread) in self.threads().drain() {
+            let _ = thread.join();
+        }
+    }
 }
 
 impl Drop for ActorSystem {
     fn drop(&mut self) {
-        // Decisions still on their way to another shard arrive when the ledger is next opened.
-        for place in self.places.read().iter() {
-            if let Place::Here { mailbox, .. } = place {
-                let _ = mailbox.send(Mail::Stop);
-            }
-        }
-        for thread in self.threads.drain(..) {
-            let _ = thread.join();
-        }
+        self.stop_all();
     }
 }
 
@@ -513,11 +661,19 @@ impl Drop for Peers {
     }
 }
 
-fn run<S: Storage>(mut shard: Shard<S, ReplyTo>, inbox: Receiver<Mail>, peers: Peers) {
-    if let Err(e) = handle_mail(&mut shard, &inbox, &peers) {
-        // Clients see the failure when `shard` and `inbox` are dropped, which is after this.
-        let failure = &peers.places.failures[usize::from(peers.own_id.0)];
-        let _ = failure.set(e.to_string());
+fn run<S: Storage>(
+    mut shard: Shard<S, ReplyTo>,
+    inbox: Receiver<Mail>,
+    peers: Peers,
+) -> Option<LogPosition> {
+    match handle_mail(&mut shard, &inbox, &peers) {
+        Ok(()) => Some(shard.position()),
+        Err(e) => {
+            // Clients see the failure when `shard` and `inbox` are dropped, which is after this.
+            let mut places = peers.places.write();
+            places[usize::from(peers.own_id.0)].failure = Some(e.to_string());
+            None
+        }
     }
 }
 
@@ -620,6 +776,40 @@ mod tests {
         }
     }
 
+    /// The news that it has stopped on the old node may come later, or never.
+    #[test]
+    fn a_shard_that_appears_on_another_node_has_stopped_in_between() {
+        let links = [2, 3].map(|node| Arc::new(Link::new(node)));
+        let actors = ActorSystem::start::<File>(Vec::new(), 2, links.to_vec()).unwrap();
+        let places = actors.places();
+        let (mailbox, inbox) = channel();
+        places.write()[0].at = At::Here(mailbox);
+        let news = || {
+            let news = inbox.try_iter().map(|mail| match mail {
+                Mail::Input(Input::PeerStarted(shard)) => (shard.0, true),
+                Mail::Input(Input::PeerStopped(shard)) => (shard.0, false),
+                _ => panic!("nobody sent anything else"),
+            });
+            news.collect::<Vec<_>>()
+        };
+        let connections = [(); 2].map(|()| tokio::sync::mpsc::unbounded_channel().0);
+        for (link, connection) in links.iter().zip(&connections) {
+            places.connected(link, connection.clone(), oneshot::channel().0);
+        }
+        let shard = ShardId(1);
+        places.running_on(&links[0], &connections[0], &[(shard, 1)]);
+        assert_eq!(news(), [(1, true)]);
+        places.running_on(&links[1], &connections[1], &[(shard, 2)]);
+        assert_eq!(news(), [(1, false), (1, true)]);
+        // The old node is late.
+        places.stopped_on(&links[0], &connections[0], shard);
+        places.running_on(&links[0], &connections[0], &[(shard, 1)]);
+        places.disconnected(&links[0], &connections[0]);
+        assert_eq!(news(), []);
+        places.disconnected(&links[1], &connections[1]);
+        assert_eq!(news(), [(1, false)]);
+    }
+
     #[test]
     fn a_failed_disk_stops_one_shard_and_hangs_nobody() {
         let switches = [(); 2].map(|_| std::sync::Arc::default());
@@ -634,7 +824,10 @@ mod tests {
                 let mut storage = FailingFile(file, std::sync::Arc::clone(&switches[i as usize]));
                 Log::create(&mut storage, &identity).unwrap();
                 let directory = Box::new(MemDirectory::default());
-                Shard::open(storage, directory, &identity, 1 << 20).unwrap()
+                (
+                    Shard::open(storage, directory, &identity, 1 << 20).unwrap(),
+                    1,
+                )
             })
             .collect();
         let link = Arc::new(Link::new(2));
@@ -691,7 +884,7 @@ mod tests {
         let Ok(Frame::Running(running)) = frames.try_recv() else {
             panic!("that is the first thing to say");
         };
-        assert_eq!(running, [ShardId(0), ShardId(1)]);
+        assert_eq!(running, [(ShardId(0), 1), (ShardId(1), 1)]);
         let stopped = frames.try_recv();
         assert!(matches!(stopped, Ok(Frame::Stopped(ShardId(1)))));
         // Their clients get an answer too.
@@ -719,5 +912,11 @@ mod tests {
         };
         assert_eq!(summary.totals[&LedgerCode(1)].debits_posted, 1);
         assert_eq!(summary.pending_holds, 0);
+
+        // If another node is the real one, this one can't give away what it has.
+        places.stop("this is an old copy");
+        assert!(system.stop(ShardId(0)).is_none());
+        let failure = places.failure(ShardId(0));
+        assert_eq!(failure.as_deref(), Some("this is an old copy"));
     }
 }
