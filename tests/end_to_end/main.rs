@@ -10,10 +10,12 @@
 //! ```
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
@@ -25,13 +27,53 @@ fn poneglyph() -> Command {
     Command::new(env!("CARGO_BIN_EXE_poneglyph"))
 }
 
+/// Runs a program to its end, but kills it if that takes too long.
+fn run(command: &mut Command) -> Output {
+    let command = command.stdin(Stdio::null());
+    let command = command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    finish(command.spawn().unwrap())
+}
+
+/// Waits for the end of a program, and returns what it wrote to its pipes.
+fn finish(mut child: Child) -> Output {
+    fn read(pipe: Option<impl Read + Send + 'static>) -> JoinHandle<Vec<u8>> {
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                pipe.read_to_end(&mut bytes).unwrap();
+            }
+            bytes
+        })
+    }
+    drop(child.stdin.take());
+    let (stdout, stderr) = (read(child.stdout.take()), read(child.stderr.take()));
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() > PATIENCE {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let error = String::from_utf8_lossy(&stderr.join().unwrap()).into_owned();
+            panic!("a program didn't end in {PATIENCE:?}: {error}");
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    Output {
+        status,
+        stdout: stdout.join().unwrap(),
+        stderr: stderr.join().unwrap(),
+    }
+}
+
 /// Runs a program to its end, which must be a success, and returns what it says.
 fn succeed(command: &mut Command) -> String {
     let Output {
         status,
         stdout,
         stderr,
-    } = command.output().unwrap();
+    } = run(command);
     let (out, err) = (String::from_utf8(stdout), String::from_utf8(stderr));
     let (out, err) = (out.unwrap(), err.unwrap());
     assert!(status.success(), "{command:?}: {status}\n{out}\n{err}");
@@ -51,13 +93,19 @@ impl Server {
         let output = BufReader::new(process.stdout.take().unwrap());
         // From here on, it is killed if something goes wrong.
         let mut server = Self { process, port: 0 };
-        for line in output.lines().map_while(Result::ok) {
-            if let Some(address) = line.strip_prefix("ready on 127.0.0.1:") {
-                server.port = address.parse().unwrap();
-                return server;
+        let (tell, port) = mpsc::channel();
+        thread::spawn(move || {
+            for line in output.lines().map_while(Result::ok) {
+                if let Some(address) = line.strip_prefix("ready on 127.0.0.1:") {
+                    let _ = tell.send(address.parse().unwrap());
+                }
             }
+        });
+        match port.recv_timeout(PATIENCE) {
+            Ok(port) => server.port = port,
+            Err(e) => panic!("{command:?} ended or took too long before it was ready: {e}"),
         }
-        panic!("{command:?} ended before it was ready");
+        server
     }
 
     fn open(dir: &Path) -> Self {
@@ -82,13 +130,13 @@ impl Server {
     fn sql_soon(&self, sql: &str) -> String {
         let start = Instant::now();
         loop {
-            let output = self.psql().args(["-c", sql]).output().unwrap();
+            let output = run(self.psql().args(["-c", sql]));
             if output.status.success() {
                 return String::from_utf8(output.stdout).unwrap().trim_end().into();
             }
             let error = String::from_utf8_lossy(&output.stderr);
             assert!(start.elapsed() < PATIENCE, "{error} for {sql}");
-            std::thread::sleep(Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(100));
         }
     }
 
@@ -150,8 +198,7 @@ fn the_first_steps_of_the_readme_work() {
     let again = examples("Start it", "sql");
     let again = again.split_once("BEGIN;").unwrap().1;
     let mut psql = server.psql();
-    let output = psql.args(["-c", &format!("BEGIN;{again}")]).output();
-    let output = output.unwrap();
+    let output = run(psql.args(["-c", &format!("BEGIN;{again}")]));
     assert!(!output.status.success());
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(error.contains("duplicate key"), "{error}");
@@ -188,7 +235,7 @@ fn psql_shows_errors_and_goes_on() {
     let mut stdin = psql.stdin.take().unwrap();
     stdin.write_all(script.as_bytes()).unwrap();
     drop(stdin);
-    let output = psql.wait_with_output().unwrap();
+    let output = finish(psql);
     let text = |bytes| String::from_utf8(bytes).unwrap();
     let (out, err) = (text(output.stdout), text(output.stderr));
     assert!(output.status.success(), "{err}");
@@ -218,7 +265,7 @@ fn pay(server: &Server, count: usize) {
     let mut stdin = psql.stdin.take().unwrap();
     stdin.write_all(script.as_bytes()).unwrap();
     drop(stdin);
-    assert!(psql.wait().unwrap().success());
+    assert!(finish(psql).status.success());
 }
 
 /// A bad day of an operator: a backup, a mistake, a crash, and going back to before the mistake.
@@ -237,7 +284,7 @@ fn a_mistake_can_be_undone_from_a_backup() {
     assert_eq!(good, "Alice|1530\nthe shop|970");
     // The backup only knows times that it has seen, so there has to be one after the mistake.
     let time = server.sql("SELECT now()");
-    std::thread::sleep(Duration::from_millis(10));
+    thread::sleep(Duration::from_millis(10));
     server.sql("UPDATE accounts SET balance = 0");
     server.kill();
     let server = Server::open(&data);
@@ -293,7 +340,7 @@ impl Cluster {
         let starting = (0..count).map(|node| cluster.command(node, &["--create"]));
         let starting = starting.collect::<Vec<_>>().into_iter();
         let starting =
-            starting.map(|mut command| std::thread::spawn(move || Server::start(&mut command)));
+            starting.map(|mut command| thread::spawn(move || Server::start(&mut command)));
         let starting: Vec<_> = starting.collect();
         for node in starting {
             cluster.nodes.push(Some(node.join().unwrap()));
@@ -342,7 +389,7 @@ fn shards_move_between_nodes_while_clients_go_on() {
     assert_eq!(places, "node 1: 0-1\nnode 2: 2-3\nnode 3: 4-5\n");
     let script = examples("Start it", "sql");
     cluster.node(1).sql(&script);
-    std::thread::scope(|scope| {
+    thread::scope(|scope| {
         let paying = scope.spawn(|| pay(cluster.node(0), 200));
         for (shard, to) in [("4", "2"), ("5", "1"), ("2", "1")] {
             let said = cluster.operate(&["--move-shard", shard, "--to", to]);
@@ -355,7 +402,7 @@ fn shards_move_between_nodes_while_clients_go_on() {
     // The node that answers may hear of the last move a little later.
     while cluster.operate(&["--show-shards"]) != "node 1: 0-2 5\nnode 2: 3-4\n" {
         assert!(start.elapsed() < PATIENCE);
-        std::thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(50));
     }
     // The third node has nothing left, so nobody misses it.
     cluster.kill(2);
@@ -370,8 +417,7 @@ fn shards_move_between_nodes_while_clients_go_on() {
     }
     let mut wrong = poneglyph();
     wrong.arg("--cluster").arg(cluster.file());
-    let wrong = wrong.args(["--move-shard", "6", "--to", "1"]).output();
-    let wrong = wrong.unwrap();
+    let wrong = run(wrong.args(["--move-shard", "6", "--to", "1"]));
     assert_eq!(wrong.status.code(), Some(1));
     assert!(!wrong.stderr.is_empty());
 }

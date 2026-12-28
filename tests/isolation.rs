@@ -262,11 +262,13 @@ impl Model {
 }
 
 fn rows_of(rows: &[Vec<Value>]) -> Rows {
-    let rows = rows.iter().map(|row| match row[..] {
+    let pairs = rows.iter().map(|row| match row[..] {
         [Value::Int(id), Value::Int(n)] => (id, n),
         _ => panic!("{row:?}"),
     });
-    rows.collect()
+    let found: Rows = pairs.collect();
+    assert_eq!(found.len(), rows.len(), "a row is there twice: {rows:?}");
+    found
 }
 
 struct Setup {
