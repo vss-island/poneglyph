@@ -141,7 +141,7 @@ impl<S: Storage> Log<S> {
     /// `start`, that is the whole log. What comes before `start` is not checked, except for its last
     /// frame, which shows that the position belongs to this log.
     pub fn open(
-        storage: S,
+        mut storage: S,
         expected: &LogIdentity,
         start: Option<LogPosition>,
         replay: &mut impl Replay,
@@ -158,6 +158,10 @@ impl<S: Storage> Log<S> {
                 "the log belongs to {identity:?}, not {expected:?}"
             )));
         }
+
+        // A killed process can leave changes that were never synced. Sync before relying on them, or
+        // a later power loss could take back something this run has already reported.
+        storage.sync()?;
 
         let beginning = LogPosition {
             offset: FILE_HEADER_LEN as u64,
@@ -195,10 +199,10 @@ impl<S: Storage> Log<S> {
                 break;
             };
             if offset + frame.len() as u64 == len {
-                // A killed process or a failed sync can leave a last frame that isn't on disk.
-                // Make sure of it before relying on it, or a later power loss could take back
-                // something this run has already reported. A sync alone is not enough: after one
-                // has failed, the operating system believes that there is nothing left to write.
+                // If writing this frame failed and the process was killed before it could cut the
+                // frame off, the operating system may believe that there is nothing left to write.
+                // This makes it write the frame again, which helps on XFS and Btrfs. ext4 may still
+                // lose it (see `docs/log-format.md`).
                 log.storage.rewrite(offset, &frame)?;
                 log.storage.sync()?;
             }
@@ -319,7 +323,8 @@ impl<S: Storage> Log<S> {
     /// Writes the records and returns once they are on disk.
     ///
     /// After an error the log must not be used again: the operating system may have dropped the
-    /// data, so a second sync that succeeds would prove nothing.
+    /// data, so a second sync that succeeds would prove nothing. That is also true for the next
+    /// process that opens the log, so the frame is cut off. Nobody was told about its records.
     pub fn append(&mut self, entries: &[Entry]) -> io::Result<()> {
         let mut rest = entries;
         while !rest.is_empty() {
@@ -350,8 +355,12 @@ impl<S: Storage> Log<S> {
             let crc = self.frame_crc(&frame);
             frame[CRC_AT..FRAME_HEADER_LEN].copy_from_slice(&crc.to_le_bytes());
 
-            self.storage.append(&frame)?;
-            self.storage.sync()?;
+            let written = self.storage.append(&frame);
+            if let Err(e) = written.and_then(|()| self.storage.sync()) {
+                // If this fails too, there is nothing left to try. The first error says more.
+                let _ = self.storage.truncate(self.position.offset);
+                return Err(e);
+            }
             let LogPosition {
                 offset, next_lsn, ..
             } = self.position;

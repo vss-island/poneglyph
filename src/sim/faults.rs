@@ -134,9 +134,9 @@ fn a_failing_disk_loses_nothing_that_was_confirmed() {
 }
 
 /// After a failed sync, the operating system believes that the data is on disk. A ledger that is
-/// opened again finds that data, and must not build on it before it really is there.
+/// opened again must not find that data and build on it.
 #[test]
-fn what_a_failed_sync_left_out_is_written_again() {
+fn what_a_failed_sync_left_out_is_cut_off() {
     let transfer = |n| Transfer {
         id: transfer_id(0, n),
         debit: account(0, 0),

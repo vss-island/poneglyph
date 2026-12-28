@@ -135,10 +135,17 @@ intact, there are two cases:
   a crash interrupted. Nobody was told about its records, so it is cut off.
 - **Anything else.** Synced history is damaged, and the log is refused without being changed.
 
-If the last frame is intact, it is written again in the same place and synced before it is used. It may
-come from a run that was killed before its sync, or whose sync failed. After a failed sync, Linux
-[treats the data as written](https://wiki.postgresql.org/wiki/Fsync_Errors), so another sync alone
-would succeed without writing it.
+## Failed writes
+
+After a failed sync, Linux [treats the data as written](https://wiki.postgresql.org/wiki/Fsync_Errors).
+Reads still find it, and another sync succeeds without writing it. So when a write or sync of a frame
+fails, the shard cuts the frame off and stops. Nobody was told about its records.
+
+A process can be killed after the operating system failed to write a frame, and before it could cut the
+frame off. So if the last frame is intact when a log is opened, it is written again in the same place
+and synced. That is enough on XFS and Btrfs. It is not always enough on ext4, which can keep new
+blocks marked as empty after a failed write. There, a power loss after such a kill can still lose the
+frame and what follows it.
 
 ## Prepared for replication
 

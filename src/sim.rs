@@ -41,6 +41,7 @@ enum Fault {
 enum Operation {
     Read,
     Write,
+    Truncate,
     Sync,
 }
 
@@ -96,6 +97,7 @@ struct Disk {
     synced: usize,
     /// What a failed sync did not write. The operating system forgets that these bytes are not on
     /// disk, so later syncs succeed without them. Reads still find them, until the power is lost.
+    /// As on ext4, writing them again doesn't help. Only cutting them off does.
     forgotten: Range<usize>,
     /// Shared by every disk of a machine.
     fuse: Fuse,
@@ -169,17 +171,9 @@ impl Storage for MemDisk {
     }
 
     fn rewrite(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
-        let mut disk = lock(&self.0);
-        let range = offset as usize..offset as usize + bytes.len();
-        assert_eq!(disk.bytes[range.clone()], *bytes);
-        burn(&disk.fuse, Operation::Write)?;
-        if !disk.forgotten.is_empty() {
-            // Now they are like any other bytes that were not synced.
-            assert!(range.start <= disk.forgotten.start && disk.forgotten.end <= range.end);
-            disk.synced = disk.synced.min(disk.forgotten.start);
-            disk.forgotten = 0..0;
-        }
-        Ok(())
+        let disk = lock(&self.0);
+        assert_eq!(disk.bytes[offset as usize..][..bytes.len()], *bytes);
+        burn(&disk.fuse, Operation::Write)
     }
 
     fn sync(&mut self) -> io::Result<()> {
@@ -201,6 +195,7 @@ impl Storage for MemDisk {
 
     fn truncate(&mut self, len: u64) -> io::Result<()> {
         let mut disk = lock(&self.0);
+        burn(&disk.fuse, Operation::Truncate)?;
         disk.bytes.truncate(len as usize);
         disk.synced = disk.synced.min(len as usize);
         disk.forgotten.end = disk.forgotten.end.min(len as usize);

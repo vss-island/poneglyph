@@ -39,7 +39,7 @@ pub(crate) trait Storage {
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
     /// Adds bytes at the end. They may be lost or torn by a crash until `sync` returns.
     fn append(&mut self, bytes: &[u8]) -> io::Result<()>;
-    /// Writes bytes again that are already there, so that the next `sync` makes sure of them.
+    /// Writes bytes again that are already there, so that the next `sync` writes them too.
     fn rewrite(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()>;
     fn sync(&mut self) -> io::Result<()>;
     fn truncate(&mut self, len: u64) -> io::Result<()>;
