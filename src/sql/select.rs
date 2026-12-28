@@ -11,7 +11,7 @@ use bigdecimal::BigDecimal;
 use serde::{Deserialize, Serialize};
 
 use super::bind::{Aggregate, AggregateKind};
-use super::catalog::{Table, TableId, decode_row, place_of};
+use super::catalog::{Relation, Table, decode_row, place_of};
 use super::change::OwnRows;
 use super::error::{SqlError, code};
 use super::expr::{CompareOp, Expr, Row, add, divide};
@@ -19,7 +19,7 @@ use super::memory::{Meter, Reserved, size_of_values};
 use super::plan::{Order, Select, SortKey};
 use super::value::{Type, Value, check_numeric, integer, out_of_range};
 use super::{Database, join, read_error};
-use crate::numbers::{RowPlace, ShardCount, TableNumber, Time};
+use crate::numbers::{RowPlace, ShardCount, Time};
 use crate::pace::Pace;
 use crate::shard::Scope;
 use crate::state::State;
@@ -196,20 +196,22 @@ pub(super) fn fetch(
     reading: Reading,
 ) -> Result<Vec<PartResult>, SqlError> {
     let (at, memory) = join.unzip();
-    let table = &select.tables[0];
-    if matches!(table.id, TableId::SchemaTables | TableId::SchemaColumns) {
-        let reserved = memory.map(|m| m.reserve(0)).transpose()?;
-        let mut part = Part::new(&**select, needed, reserved);
-        if db.has_other_nodes {
-            db.reload_catalog().map_err(read_error)?;
-        }
-        for row in db.catalog().schema_rows(table.id) {
-            if part.add(&|i| row[i].clone())?.is_full() {
-                break;
+    let table = match &select.tables[0] {
+        Relation::Table(table) => table,
+        Relation::Schema(table) => {
+            let reserved = memory.map(|m| m.reserve(0)).transpose()?;
+            let mut part = Part::new(&**select, needed, reserved);
+            if db.has_other_nodes {
+                db.reload_catalog().map_err(read_error)?;
             }
+            for row in db.catalog().schema_rows(table) {
+                if part.add(&|i| row[i].clone())?.is_full() {
+                    break;
+                }
+            }
+            return Ok(vec![part.finish()]);
         }
-        return Ok(vec![part.finish()]);
-    }
+    };
 
     let count = db.ledger.shard_count();
     let reserved = memory.map(|m| m.reserve(0)).transpose()?;
@@ -342,7 +344,7 @@ fn choose_accesses(table: &Table, filter: Option<&Expr>, lookup: Option<&Lookup>
 
 /// How many rows of a table a query has to read, as far as one can tell without looking. Lower is
 /// better.
-pub(super) fn cost(table: &Table, filter: Option<&Expr>) -> usize {
+pub(super) fn cost(relation: &Relation, filter: Option<&Expr>) -> usize {
     let of_one = |access| match access {
         Access::Row(_) => 0,
         Access::Rows { place: Some(_), .. } => 1,
@@ -350,14 +352,19 @@ pub(super) fn cost(table: &Table, filter: Option<&Expr>) -> usize {
         Access::Everything if filter.is_some() => 3,
         Access::Everything => 4,
     };
-    let accesses = Known::new(table, filter).accesses(table);
-    accesses.into_iter().map(of_one).max().unwrap_or(0)
+    match relation {
+        Relation::Table(table) => {
+            let accesses = Known::new(table, filter).accesses(table);
+            accesses.into_iter().map(of_one).max().unwrap_or(0)
+        }
+        Relation::Schema(_) => of_one(Access::Everything),
+    }
 }
 
 /// Whether rows can be found by the values of these columns, and those that the filter gives.
-pub(super) fn can_look_up(table: &Table, filter: Option<&Expr>, columns: &[usize]) -> bool {
-    match table.id {
-        TableId::User(_) => {
+pub(super) fn can_look_up(relation: &Relation, filter: Option<&Expr>, columns: &[usize]) -> bool {
+    match relation {
+        Relation::Table(table) => {
             let known = Known::new(table, filter);
             let is_known = |i: &usize| columns.contains(i) || known.choices[*i].is_some();
             match &table.placed_by {
@@ -369,7 +376,7 @@ pub(super) fn can_look_up(table: &Table, filter: Option<&Expr>, columns: &[usize
                 }
             }
         }
-        TableId::SchemaTables | TableId::SchemaColumns => false,
+        Relation::Schema(_) => false,
     }
 }
 
@@ -455,16 +462,12 @@ impl Known {
 
     /// No row is in two of them.
     fn accesses(&self, table: &Table) -> Vec<Access> {
-        let found: Option<Vec<_>> = match table.id {
-            TableId::User(number) => self.row_accesses(table, number),
-            TableId::SchemaTables | TableId::SchemaColumns => None,
-        };
-        found
+        self.row_accesses(table)
             .filter(|accesses| accesses.len() <= MAX_ACCESSES)
             .unwrap_or_else(|| vec![Access::Everything])
     }
 
-    fn row_accesses(&self, table: &Table, number: TableNumber) -> Option<Vec<Access>> {
+    fn row_accesses(&self, table: &Table) -> Option<Vec<Access>> {
         // Every combination of values for the first columns of the key.
         let mut rows = vec![vec![Value::Null; table.columns.len()]];
         let mut found = 0;
@@ -487,7 +490,7 @@ impl Known {
             found += 1;
         }
         let accesses: HashSet<_> = if found == table.key.len() {
-            let keys = rows.iter().map(|row| table.row_key(number, row));
+            let keys = rows.iter().map(|row| table.row_key(row));
             keys.map(Access::Row).collect()
         } else {
             let placed_by = table.placed_by.as_ref()?;
@@ -564,7 +567,7 @@ fn column_of(e: &Expr) -> Option<usize> {
 
 /// See [`Scan::direction`].
 fn key_direction(select: &Select) -> Option<Direction> {
-    let [table] = &*select.tables else {
+    let [Relation::Table(table)] = &*select.tables else {
         return None;
     };
     if select.grouping.is_some() || select.order.is_empty() || table.placed_by.is_none() {
@@ -604,7 +607,7 @@ impl Scan {
         let output = (0..table.columns.len()).map(Expr::Column);
         let select = Select {
             output: output.collect(),
-            tables: vec![table],
+            tables: vec![Relation::Table(table)],
             joined: None,
             filter: None,
             grouping: None,
@@ -629,7 +632,7 @@ impl Scan {
 
     /// Reads a [`Table::of_numbers`].
     pub fn rows(
-        number: TableNumber,
+        number: crate::numbers::TableNumber,
         columns: usize,
         direction: Option<Direction>,
         at: Time,
@@ -760,16 +763,18 @@ impl Scan {
         part: &mut Part<Arc<Select>>,
         pace: &Pace,
     ) -> Result<Step, SqlError> {
-        let table = &self.select.tables[0];
-        let is_full = match (table.id, access) {
-            (TableId::User(_), _) if !state.has_rows_at(at) => return Err(too_old()),
-            (TableId::User(_), Access::Row(key)) => match state.row_at(key, at)? {
+        let Relation::Table(table) = &self.select.tables[0] else {
+            unreachable!("a shard has only ordinary tables");
+        };
+        let is_full = match access {
+            _ if !state.has_rows_at(at) => return Err(too_old()),
+            Access::Row(key) => match state.row_at(key, at)? {
                 Some(row) => part
                     .add_stored(table, &row.value, Some(row.posted_at))?
                     .is_full(),
                 None => false,
             },
-            (TableId::User(number), _) => {
+            _ => {
                 let direction = self.direction.filter(|_| self.accesses.len() == 1);
                 part.is_ordered = direction.is_some();
                 let direction = direction.unwrap_or(Direction::Ascending);
@@ -780,7 +785,7 @@ impl Scan {
                 if let Seen::Rows(key) = seen {
                     range = range.beyond(key, direction);
                 }
-                for found in state.rows_at(number, at, &range, direction)? {
+                for found in state.rows_at(table.number, at, &range, direction)? {
                     let (key, row) = found?;
                     if let Some(row) = row
                         && !self.hidden.contains(&key)
@@ -796,7 +801,6 @@ impl Scan {
                 }
                 false
             }
-            (TableId::SchemaTables | TableId::SchemaColumns, _) => unreachable!("not on a shard"),
         };
         Ok(if is_full { Step::Full } else { Step::Done })
     }

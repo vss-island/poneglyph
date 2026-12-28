@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
-use super::catalog::{Table, TableId, decode_row, encode_row};
+use super::catalog::{Table, decode_row, encode_row};
 use super::error::SqlError;
 use super::expr::Expr;
 use super::plan::{Change, MAX_CHANGED};
@@ -315,20 +315,17 @@ impl OwnRows {
             place,
             key: key.into(),
         };
-        let rows = match (table.id, place) {
-            (TableId::User(number), None) => Some(self.rows.range(
+        let number = table.number;
+        let rows = match place {
+            None => self.rows.range(
                 first(number, RowPlace::new(0), &[])..first(number.next(), RowPlace::new(0), &[]),
-            )),
+            ),
             // There can be many small ranges.
-            (TableId::User(number), Some(place)) => {
-                Some(self.rows.range(first(number, place, &range.start)..))
-            }
-            _ => None,
+            Some(place) => self.rows.range(first(number, place, &range.start)..),
         };
-        let end = place.map(|place| (table.id, place));
-        let rows = rows.into_iter().flatten().take_while(move |(key, _)| {
-            end.is_none_or(|end| {
-                (TableId::User(key.table), key.place) == end
+        let rows = rows.take_while(move |(key, _)| {
+            place.is_none_or(|place| {
+                (key.table, key.place) == (number, place)
                     && range.end.as_ref().is_none_or(|end| *key.key < **end)
             })
         });

@@ -398,7 +398,7 @@ mod tests {
     use crate::adders::fits;
     use crate::numbers::{TableNumber, Time};
     use crate::sim::Rng;
-    use crate::sql::catalog::{Column, TableId};
+    use crate::sql::catalog::Column;
 
     fn numeric(text: &str) -> Value {
         Value::parse(text, Type::Numeric).unwrap()
@@ -411,7 +411,7 @@ mod tests {
             ..Column::new(name, ty)
         };
         Arc::new(Table {
-            id: TableId::User(TableNumber::new(1)),
+            number: TableNumber::new(1),
             name: "t".into(),
             columns: vec![
                 column("id", Type::Int8, Limit::None),
