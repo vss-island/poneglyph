@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod actor;
+mod adders;
 mod backup;
 mod cluster;
 mod connection;

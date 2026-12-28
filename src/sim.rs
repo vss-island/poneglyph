@@ -364,7 +364,7 @@ impl Directory for MemDirectory {
 }
 
 /// SplitMix64.
-struct Rng(u64);
+pub(crate) struct Rng(pub u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -375,7 +375,7 @@ impl Rng {
         z ^ (z >> 31)
     }
 
-    fn below(&mut self, n: u64) -> u64 {
+    pub fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
 }
@@ -777,7 +777,11 @@ impl Cluster {
             scope: Scope::Row(key.clone()),
             run: Box::new(move |state: Result<&State, ShardId>, _: &Pace| {
                 let Ok(state) = state else { return None }; // It needed a shard that has stopped.
-                let row = unless_failed(state.row(&key))?.expect("accounts stay");
+                let now = state.latest_time(Some(&key));
+                if !state.has_rows_at(now) {
+                    return None; // Too much has changed since.
+                }
+                let row = unless_failed(state.row_at(&key, now))?.expect("accounts stay");
                 let found = to_numbers(&row.value, 4);
                 assert!(row.posted_at >= at, "a read missed a payment");
                 assert!(Balance::load(&found).1.payments >= balance.payments);
