@@ -84,6 +84,21 @@ DISCARD ALL
 statement ok
 DEALLOCATE ALL
 
+# With RESET ALL, this is how the pool of asyncpg cleans a connection before somebody else gets it.
+query ?
+SELECT pg_advisory_unlock_all()
+----
+""
+
+statement ok
+CLOSE ALL
+
+statement ok
+UNLISTEN *
+
+statement ok
+UNLISTEN x
+
 statement ok
 BEGIN READ WRITE
 

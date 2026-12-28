@@ -364,6 +364,11 @@ pub(crate) fn plan(
         Sql::Reset(_) => Ok(Plan::Accepted("RESET")),
         Sql::Discard { .. } => Ok(Plan::Accepted("DISCARD ALL")),
         Sql::Deallocate { .. } => Ok(Plan::Accepted("DEALLOCATE")),
+        // There are no cursors and no notifications, so this has nothing to do. Connection pools send it.
+        Sql::Close {
+            cursor: ast::CloseCursor::All,
+        } => Ok(Plan::Accepted("CLOSE CURSOR ALL")),
+        Sql::UNLISTEN { .. } => Ok(Plan::Accepted("UNLISTEN")),
         Sql::ShowVariable { variable } => {
             let name: Vec<_> = variable.iter().map(name_of).collect();
             let name = match name.join("_").as_str() {
