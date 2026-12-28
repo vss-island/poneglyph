@@ -95,7 +95,10 @@ impl Database {
     fn new(ledger: Ledger, has_other_nodes: bool) -> Result<Self, Error> {
         let catalog = loop {
             match load_catalog(&ledger) {
-                Err(Error::Unavailable { shard, .. }) if !ledger.has_failed(shard) => {
+                // Without a cause, the shard has failed just now, and the next try says why.
+                Err(Error::Unavailable { shard, cause })
+                    if cause.is_none() || !ledger.has_failed(shard) =>
+                {
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 catalog => break catalog?,
