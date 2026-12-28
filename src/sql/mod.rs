@@ -4,6 +4,7 @@
 //! `session`, which keeps transactions and calls `select`, `insert` and `change`. Those turn it into
 //! reads and writes of the shards.
 
+pub(crate) mod addition;
 mod bind;
 pub(crate) mod catalog;
 pub(crate) mod change;

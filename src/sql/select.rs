@@ -692,7 +692,14 @@ impl Running {
     pub fn run(&mut self, state: &State, pace: &Pace) -> Option<Result<PartResult, SqlError>> {
         let whole = Pace::to_the_end();
         let pace = if self.scan.is_whole { &whole } else { pace };
-        match self.step(state, pace) {
+        let at = match self.scan.at {
+            Time::MAX => state.latest_time(match self.scan.accesses.as_slice() {
+                [Access::Row(key)] => Some(key),
+                _ => None,
+            }),
+            at => at,
+        };
+        match self.step(state, at, pace) {
             // What was read has no time, so later rows may not fit to it.
             Ok(false) if self.scan.at == Time::MAX => Some(Err(took_too_long())),
             Ok(false) => None,
@@ -702,7 +709,7 @@ impl Running {
     }
 
     /// Returns whether it is done.
-    fn step(&mut self, state: &State, pace: &Pace) -> Result<bool, SqlError> {
+    fn step(&mut self, state: &State, at: Time, pace: &Pace) -> Result<bool, SqlError> {
         let scan = &self.scan;
         let part = match &mut self.part {
             Some(part) => part,
@@ -716,7 +723,7 @@ impl Running {
             }
         };
         while let Some(access) = scan.accesses.get(self.access) {
-            match scan.add(state, access, &self.seen, part, pace)? {
+            match scan.add(state, at, access, &self.seen, part, pace)? {
                 Step::Done => {
                     self.access += 1;
                     self.seen = Seen::Nothing;
@@ -736,17 +743,17 @@ impl Running {
 }
 
 impl Scan {
-    /// Adds the rows that are in one place, except for those that it has seen.
+    /// Adds the rows that were in one place at a time, except for those that it has seen.
     fn add(
         &self,
         state: &State,
+        at: Time,
         access: &Access,
         seen: &Seen,
         part: &mut Part<Arc<Select>>,
         pace: &Pace,
     ) -> Result<Step, SqlError> {
         let table = &self.select.tables[0];
-        let at = self.at;
         let is_full = match (table.id, access) {
             (TableId::User(_), _) if !state.has_rows_at(at) => return Err(too_old()),
             (TableId::User(_), Access::Row(key)) => match state.row_at(key, at)? {

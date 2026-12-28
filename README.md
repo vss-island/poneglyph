@@ -353,8 +353,15 @@ on the node that got the query. If the conditions name the columns that decide t
 - Several statements in one message are one transaction, as in Postgres, except that a
   `CREATE TABLE` at the start takes effect at once. Statements that a driver sends in a pipeline
   without `BEGIN` commit one by one.
-- Transactions across shards that change the same row are made one after another, because each keeps the row until all of
-  its shards have agreed.
+- Many transactions can add to the same row at once, across shards too, if their `UPDATE`s of it look like
+  `SET balance = balance - 5, payments = payments + 1 WHERE id = … AND balance >= 5`:
+  - each column gets itself plus or minus a value that doesn't depend on other numbers in the row,
+  - and the conditions on numbers compare one column with such a value, by `=`, `<`, `<=`, `>`, `>=` or
+    `BETWEEN`. For a `numeric` without precision and scale, `<` and `>` don't count.
+
+  If there may not be enough for all of them, some wait until others are done. All other changes of a row across
+  shards take turns, because each keeps the row until all of its shards have agreed. So `updated_at = now()` in
+  the row of a busy account makes it slow.
 - The number of shards is fixed when a database is created.
 - A transaction across shards needs two disk syncs, one after another, before the caller gets its
   answer. Within a shard it needs one.

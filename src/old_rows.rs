@@ -67,6 +67,46 @@ impl OldRows {
         }
     }
 
+    /// Notes that a row was also changed at a time that is before its last change. `row` is the one that is
+    /// there now, and `change` makes the change to what a row had. Returns the row as it must be now, or
+    /// `None` if `change` does.
+    ///
+    /// No read can have looked at that time or a later one yet, because it would have waited.
+    pub fn change_past(
+        &mut self,
+        key: &RowKey,
+        row: Row,
+        at: Time,
+        change: impl Fn(&[u8]) -> Option<Arc<[u8]>>,
+    ) -> Option<Row> {
+        let from = (in_store(key), at.checked_next()?);
+        let to = (in_store(key), Time::MAX);
+        let times = self.times.range(from..=to).map(|(_, time)| *time);
+        for time in times.collect::<Vec<_>>() {
+            // It can be forgotten when this makes room.
+            let Some(old) = self.changes.get_mut(&(time, key.clone())) else {
+                continue;
+            };
+            let value = change(&old.value)?;
+            self.size = self.size + value.len() - old.value.len();
+            let before = std::mem::replace(&mut old.value, value);
+            if old.posted_at < at {
+                let posted_at = std::mem::replace(&mut old.posted_at, at);
+                let before = Row {
+                    value: before,
+                    posted_at,
+                };
+                if at > self.forgotten {
+                    self.add(key, before, at);
+                }
+            }
+        }
+        Some(Row {
+            value: change(&row.value)?,
+            posted_at: row.posted_at,
+        })
+    }
+
     /// Whether all changes after this time are still known.
     pub fn reach_back_to(&self, at: Time) -> bool {
         at >= self.forgotten

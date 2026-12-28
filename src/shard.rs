@@ -72,6 +72,17 @@
 //! change the same row one after another, and none of them has to start again because of the others. The
 //! hold and the log have only the result. If an attempt starts again, so does this.
 //!
+//! Updates that only add to numbers don't even take turns. The hold and the log have the amounts, as a
+//! [`Write::Add`], and the shard makes them to whatever is there when it hears that they are posted. So
+//! many undecided transactions can hold the same row for that. Each also has limits, such as a balance
+//! that must be enough, and `src/adders.rs` makes sure that all of them hold whatever becomes of the
+//! others. Everything else that wants the row waits until all of these have ended. If something does
+//! wait, no others may join, or it could wait forever.
+//!
+//! These can be posted in another order than that of their posting times. If one comes that is earlier
+//! than what the row has already, the state also changes what the row was in between. No read has seen
+//! that yet, see [`State::latest_time`].
+//!
 //! # Reads
 //!
 //! A client can have its answer before a participant has heard the decision. So a read first waits
@@ -1167,13 +1178,12 @@ impl<S: Storage, T> Shard<S, T> {
             holds.retain(|a| self.state.hold(*a).is_some_and(|hold| hold.held_at < at));
             return holds;
         }
-        let of_key = |key| self.state.holder(&key).into_iter().collect();
         let holds: Vec<Attempt> = match scope {
             #[cfg(test)]
             Scope::Unsettled => Vec::new(),
             Scope::Snapshot(_) => Vec::new(),
             Scope::All => self.state.holds().into_keys().collect(),
-            Scope::Row(key) => of_key(Key::Row(key)),
+            Scope::Row(key) => self.state.holders(&Key::Row(key)),
         };
         // This shard answers clients about its own decisions only after it has made them.
         holds

@@ -139,6 +139,38 @@ impl Expr {
         f(self);
     }
 
+    /// Whether every column in this is one of those that `f` accepts.
+    pub fn has_only(&self, f: &impl Fn(usize) -> bool) -> bool {
+        match self {
+            Self::Const(_) | Self::Param(_) => true,
+            Self::Column(index) => f(*index),
+            Self::Cast(e, _, _) | Self::Not(e) | Self::IsNull(e) => e.has_only(f),
+            Self::Arith(_, a, b, _)
+            | Self::Compare(_, a, b)
+            | Self::And(a, b)
+            | Self::Or(a, b)
+            | Self::IsSame(a, b)
+            | Self::Like {
+                text: a,
+                pattern: b,
+                ..
+            } => a.has_only(f) && b.has_only(f),
+            Self::In(e, list) => e.has_only(f) && list.iter().all(|e| e.has_only(f)),
+            Self::Between(e, low, high) => [e, low, high].iter().all(|e| e.has_only(f)),
+            Self::Switch(operand, branches, otherwise) => {
+                let mut branches = branches.iter();
+                operand.has_only(f)
+                    && branches.all(|(a, b)| a.has_only(f) && b.has_only(f))
+                    && otherwise.has_only(f)
+            }
+            Self::Case(branches, otherwise) => {
+                let mut branches = branches.iter();
+                branches.all(|(a, b)| a.has_only(f) && b.has_only(f)) && otherwise.has_only(f)
+            }
+            Self::Coalesce(list) | Self::Call(_, list) => list.iter().all(|e| e.has_only(f)),
+        }
+    }
+
     /// Puts in the parameters and the time of the statement.
     pub fn fill(&mut self, params: &[Value], now: &Value) {
         self.visit(&mut |e| match e {

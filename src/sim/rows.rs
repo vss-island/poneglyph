@@ -30,7 +30,8 @@ impl Purse {
     fn from_values(values: &[Value]) -> Self {
         match values {
             [Value::Int(amount), Value::Int(moves)] => Self {
-                amount: *amount as u64,
+                // Nobody takes more than there is.
+                amount: (*amount).try_into().unwrap(),
                 moves: *moves as u64,
             },
             other => panic!("{other:?} is not a purse"),
@@ -63,10 +64,15 @@ fn purses(state: &State) -> Purse {
 }
 
 impl Cluster {
-    /// A purse with its posting time, as a client would have read it.
-    fn purse(&self, n: u8) -> (Option<Time>, Purse) {
-        let shard = &self.shards[key(n).shard(self.shard_count()).0 as usize];
-        match shard.state().row(&key(n)).unwrap() {
+    /// A purse with its posting time, as a client would have read it, alone or together with others.
+    fn purse(&self, n: u8, alone: bool) -> (Option<Time>, Purse) {
+        let key = key(n);
+        let shard = &self.shards[key.shard(self.shard_count()).0 as usize];
+        let now = shard.state().latest_time(alone.then_some(&key));
+        if !shard.state().has_rows_at(now) {
+            return (None, Purse::default()); // Too much has changed since.
+        }
+        match shard.state().row_at(&key, now).unwrap() {
             Some(row) => (Some(row.posted_at), Purse::load(&row.value)),
             None => (None, Purse::default()),
         }
@@ -81,8 +87,9 @@ impl Cluster {
     fn move_between_purses(&mut self) -> Option<Token> {
         let from = self.rng.below(PURSES.into()) as u8;
         let to = (from + 1 + self.rng.below(u64::from(PURSES) - 1) as u8) % PURSES;
-        let (from_at, mut a) = self.purse(from);
-        let (to_at, mut b) = self.purse(to);
+        let alone = self.rng.below(2) == 0;
+        let (from_at, mut a) = self.purse(from, alone);
+        let (to_at, mut b) = self.purse(to, alone);
         from_at?;
         let is_all = self.rng.below(3) == 0;
         let amount = if is_all {
