@@ -1419,6 +1419,38 @@ SELECT CAST(CAST('2026-12-28 24:00:00' AS text) AS timestamptz)
 ----
 2026-12-29 00:00:00+00
 
+query ?
+SELECT CAST('2026-12-28 24:00:00+05:30' AS timestamptz)
+----
+2026-12-28 18:30:00+00
+
+query ?
+SELECT CAST(CAST('2026-12-28 24:00:00+05:30' AS text) AS timestamptz)
+----
+2026-12-28 18:30:00+00
+
+query ?
+SELECT CAST('2026-12-28 24:00:00-08' AS timestamptz)
+----
+2026-12-29 08:00:00+00
+
+query ?
+SELECT CAST(CAST('2026-12-28 24:00:00-08' AS text) AS timestamptz)
+----
+2026-12-29 08:00:00+00
+
+query error (22008)
+SELECT CAST('2026-12-28 24:00:01' AS timestamptz)
+
+query error (22008)
+SELECT CAST(CAST('2026-12-28 24:00:01' AS text) AS timestamptz)
+
+query error (22008)
+SELECT CAST('2026-12-28 24:01:00+00' AS timestamptz)
+
+query error (22008)
+SELECT CAST(CAST('2026-12-28 24:01:00+00' AS text) AS timestamptz)
+
 query error (22008)
 SELECT CAST('2026-12-28 25:00:00' AS timestamptz)
 

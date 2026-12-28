@@ -405,8 +405,12 @@ fn parse_timestamp(text: &str) -> Result<i64, ParseErrorKind> {
         _ => text,
     };
     // The end of a day can be written as 24:00.
+    let is_midnight = |rest: &str| {
+        let seconds = rest.split(['+', '-']).next().unwrap_or_default(); // Without the offset
+        !seconds.contains(|c: char| ('1'..='9').contains(&c))
+    };
     let (text, days) = match text.split_once(" 24:00") {
-        Some((date, rest)) if !rest.contains(|c: char| ('1'..='9').contains(&c)) => {
+        Some((date, rest)) if is_midnight(rest) => {
             (format!("{date} 00:00{rest}"), TimeDelta::days(1))
         }
         _ => (text, TimeDelta::zero()),
@@ -444,7 +448,9 @@ fn parse_timestamp(text: &str) -> Result<i64, ParseErrorKind> {
     if year < 1 {
         return Err(ParseErrorKind::OutOfRange);
     }
-    let time = time + days;
+    let time = time
+        .checked_add_signed(days)
+        .ok_or(ParseErrorKind::OutOfRange)?;
     // Like Postgres, a half goes to the even neighbour.
     let micros = time.timestamp_micros();
     let rest = time.nanosecond() % 1_000;
@@ -521,6 +527,14 @@ mod tests {
 
     fn parse(text: &str, ty: Type) -> Value {
         Value::parse(text, ty).unwrap()
+    }
+
+    /// Postgres goes on for longer, so the scripts can't have this one.
+    #[test]
+    fn a_time_after_the_last_one_is_an_error() {
+        assert!(Value::parse("+262142-12-31 23:59:59", Type::Timestamptz).is_ok());
+        let error = Value::parse("+262142-12-31 24:00:00", Type::Timestamptz).unwrap_err();
+        assert_eq!(error.code, code::DATETIME_OUT_OF_RANGE);
     }
 
     #[test]
