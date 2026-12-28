@@ -337,7 +337,7 @@ impl Cluster {
 #[test]
 #[ignore = "needs psql"]
 fn shards_move_between_nodes_while_clients_go_on() {
-    let mut cluster = Cluster::new(3, &["--shards", "6"]);
+    let mut cluster = Cluster::new(3, &["--shards", "6", "--copies", "1"]);
     let places = cluster.operate(&["--show-shards"]);
     assert_eq!(places, "node 1: 0-1\nnode 2: 2-3\nnode 3: 4-5\n");
     let script = examples("Start it", "sql");
