@@ -193,6 +193,19 @@ impl Servers {
         *node.peers.lock().unwrap() = None;
     }
 
+    /// A node only ends when this test kills it. One that ends by itself takes its shards away for
+    /// good, and then the test would only notice much later that something doesn't go through.
+    fn check_running(&self) {
+        for (number, node) in (1..).zip(&self.nodes) {
+            let mut node = node.lock().unwrap();
+            if let Some(status) = node.process.as_mut().and_then(|p| p.try_wait().unwrap()) {
+                let log = fs::read_to_string(self.log(number - 1)).unwrap();
+                let last = log.lines().last().unwrap_or_default();
+                panic!("node {number} has ended by itself, with {status}: {last}");
+            }
+        }
+    }
+
     fn address(&self, node: usize) -> Option<SocketAddr> {
         *self.nodes[node].lock().unwrap().sql.lock().unwrap()
     }
@@ -469,6 +482,7 @@ async fn make_trouble(with_moves: bool) {
         let node = random.below(3);
         let other = (node + 1 + random.below(2)) % 3;
         let pause = Duration::from_millis(random.below(1_000) as u64);
+        servers.check_running();
         match trouble % 4 {
             0 => {
                 servers.kill(node);
@@ -500,6 +514,7 @@ async fn make_trouble(with_moves: bool) {
         sleep(Duration::from_millis(random.below(1_500) as u64)).await;
     }
 
+    servers.check_running();
     let mut payments = Vec::new();
     for worker in workers {
         payments.extend(worker.await.unwrap());

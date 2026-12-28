@@ -86,10 +86,12 @@ impl Database {
         Self::new(Ledger::open_node(dir, cluster, node, listener)?, true)
     }
 
+    /// Shards may be moving, and other nodes may come and go. So this tries again until there is an
+    /// answer, unless one of the shards here has failed, because that doesn't get better.
     fn new(ledger: Ledger, has_other_nodes: bool) -> Result<Self, Error> {
         let catalog = loop {
             match load_catalog(&ledger) {
-                Err(Error::Unavailable { shard, .. }) if !ledger.has_shard(shard) => {
+                Err(Error::Unavailable { shard, .. }) if !ledger.has_failed(shard) => {
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 catalog => break catalog?,
@@ -172,5 +174,69 @@ fn read_error(e: Error) -> SqlError {
             SqlError::new(code::UNAVAILABLE, message)
         }
         e => ledger_error(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::wire::{Frame, ReadError, Request, Response};
+    use crate::types::ShardId;
+
+    /// Node 2 of two, which has shard 1. The list of tables is on shard 0.
+    fn second_node(dir: &Path) -> Ledger {
+        let cluster = Cluster::generate(&["a:1".into(), "b:1".into()], 2).unwrap();
+        let cluster = Cluster::parse(&cluster).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        Ledger::create_node(dir, &cluster, 2, listener).unwrap()
+    }
+
+    /// Shard 0 may have to wait for a shard that is on its way to or from this node. It says that this
+    /// one has stopped, while it is already or still here.
+    #[test]
+    fn a_node_starts_while_one_of_its_shards_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = second_node(dir.path());
+        let places = ledger.actors.places();
+        let link = places.link(1).unwrap().clone();
+        let (outgoing, mut frames) = tokio::sync::mpsc::unbounded_channel();
+        let (keep, _kept) = tokio::sync::oneshot::channel();
+        places.connected(&link, outgoing.clone(), keep);
+        places.running_on(&link, &outgoing, &[(ShardId(0), 1)]);
+        let node_1 = std::thread::spawn(move || {
+            let mut answers = vec![
+                Ok(Answer::Tables(Vec::new())),
+                Err(ReadError::Stopped(ShardId(1))),
+            ];
+            while let Some(answer) = answers.pop() {
+                let id = loop {
+                    match frames.blocking_recv() {
+                        Some(Frame::Request { id, request, .. }) => {
+                            assert!(matches!(request, Request::Read(Question::Tables)));
+                            break id;
+                        }
+                        Some(_) => {}
+                        None => return false,
+                    }
+                };
+                link.on_response(&outgoing, id, Response::Read(answer));
+            }
+            true
+        });
+        let database = Database::new(ledger, true);
+        assert!(database.is_ok(), "{:?}", database.err());
+        drop(database);
+        assert!(node_1.join().unwrap(), "it didn't ask again");
+    }
+
+    #[test]
+    fn a_node_does_not_start_with_a_failed_shard() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::create(dir.path(), 1).unwrap();
+        let places = ledger.actors.places();
+        places.ask(ShardId(0), Question::Summary, |_| panic!("a bug"));
+        let error = Database::new(ledger, false).err().unwrap().to_string();
+        assert!(error.contains("shard 0 gave no answer"), "{error}");
+        assert!(error.contains("hit a bug"), "{error}");
     }
 }

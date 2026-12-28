@@ -246,7 +246,13 @@ impl Ledger {
         self.shard_count
     }
 
+    /// Whether a shard is on this node and can't run until the node is restarted.
+    pub(crate) fn has_failed(&self, shard: ShardId) -> bool {
+        self.places().has_failed(shard)
+    }
+
     /// Whether a shard is on this node.
+    #[cfg(test)]
     pub(crate) fn has_shard(&self, shard: ShardId) -> bool {
         self.places().has(shard)
     }

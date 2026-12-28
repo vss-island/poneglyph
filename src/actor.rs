@@ -423,7 +423,15 @@ impl Places {
         }
     }
 
+    /// Whether a shard is on this node and has failed. One that only stops to move has not.
+    pub fn has_failed(&self, shard: ShardId) -> bool {
+        let places = self.read();
+        let place = places.get(usize::from(shard.0));
+        place.is_some_and(|p| p.failure.is_some() && matches!(p.at, At::Here(_)))
+    }
+
     /// Whether a shard is on this node.
+    #[cfg(test)]
     pub fn has(&self, shard: ShardId) -> bool {
         let places = self.read();
         let place = places.get(usize::from(shard.0));
@@ -657,6 +665,11 @@ impl Peers {
 
 impl Drop for Peers {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            let place = &mut self.places.write()[usize::from(self.own_id.0)];
+            let bug = || "it hit a bug, so its node has to be restarted".into();
+            place.failure.get_or_insert_with(bug);
+        }
         self.places.stopped(self.own_id);
     }
 }
