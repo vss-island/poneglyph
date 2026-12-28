@@ -1,0 +1,246 @@
+# The rules of the ledger, at and next to every limit.
+#
+# The last four digits of an id decide its shard, so the accounts are on different ones.
+statement ok
+INSERT INTO accounts (id, ledger, balance_limit) VALUES ('01941f29-7c00-7aaa-bfff-aaaaaaaa0000', 1, 'none'), ('01941f29-7c00-7aaa-bfff-aaaaaaaa0001', 1, 'debits_within_credits'), ('01941f29-7c00-7aaa-bfff-aaaaaaaa0002', 1, 'credits_within_debits'), ('01941f29-7c00-7aaa-bfff-aaaaaaaa0003', 1, 'debits_within_credits'), ('01941f29-7c00-7aaa-bfff-aaaaaaaa0004', 2, 'none')
+
+query ?
+SELECT id, ledger, balance_limit, balance, debits_posted, credits_posted FROM accounts ORDER BY id LIMIT 2
+----
+01941f29-7c00-7aaa-bfff-aaaaaaaa0000 1 none 0 0 0
+01941f29-7c00-7aaa-bfff-aaaaaaaa0001 1 debits_within_credits 0 0 0
+
+# An empty wallet can't pay, not even one.
+statement error (23514)
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES ('01941f29-7c00-7aaa-bfff-cccccccc0001', '01941f29-7c00-7aaa-bfff-aaaaaaaa0001', '01941f29-7c00-7aaa-bfff-aaaaaaaa0000', 1)
+
+statement error (23514)
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES ('01941f29-7c00-7aaa-bfff-cccccccc0001', '01941f29-7c00-7aaa-bfff-aaaaaaaa0000', '01941f29-7c00-7aaa-bfff-aaaaaaaa0002', 1)
+
+statement ok
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES ('01941f29-7c00-7aaa-bfff-cccccccc0001', '01941f29-7c00-7aaa-bfff-aaaaaaaa0000', '01941f29-7c00-7aaa-bfff-aaaaaaaa0001', 100)
+
+statement error (23514)
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES ('01941f29-7c00-7aaa-bfff-cccccccc0002', '01941f29-7c00-7aaa-bfff-aaaaaaaa0001', '01941f29-7c00-7aaa-bfff-aaaaaaaa0003', 101)
+
+statement ok
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES ('01941f29-7c00-7aaa-bfff-cccccccc0002', '01941f29-7c00-7aaa-bfff-aaaaaaaa0001', '01941f29-7c00-7aaa-bfff-aaaaaaaa0003', 100)
+
+statement error (23514)
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES ('01941f29-7c00-7aaa-bfff-cccccccc0003', '01941f29-7c00-7aaa-bfff-aaaaaaaa0001', '01941f29-7c00-7aaa-bfff-aaaaaaaa0003', 1)
+
+query ?
+SELECT id, balance, debits_posted, credits_posted FROM accounts WHERE ledger = 1 ORDER BY id
+----
+01941f29-7c00-7aaa-bfff-aaaaaaaa0000 -100 100 0
+01941f29-7c00-7aaa-bfff-aaaaaaaa0001 0 100 100
+01941f29-7c00-7aaa-bfff-aaaaaaaa0002 0 0 0
+01941f29-7c00-7aaa-bfff-aaaaaaaa0003 100 0 100
+
+# The mirror image: it has to be debited first.
+statement ok
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES ('01941f29-7c00-7aaa-bfff-cccccccc0004', '01941f29-7c00-7aaa-bfff-aaaaaaaa0002', '01941f29-7c00-7aaa-bfff-aaaaaaaa0000', 5)
+
+statement error (23514)
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES ('01941f29-7c00-7aaa-bfff-cccccccc0005', '01941f29-7c00-7aaa-bfff-aaaaaaaa0000', '01941f29-7c00-7aaa-bfff-aaaaaaaa0002', 6)
+
+statement ok
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES ('01941f29-7c00-7aaa-bfff-cccccccc0005', '01941f29-7c00-7aaa-bfff-aaaaaaaa0000', '01941f29-7c00-7aaa-bfff-aaaaaaaa0002', 5)
+
+# Transfers that make no sense.
+statement error (23514)
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES ('01941f29-7c00-7aaa-bfff-cccccccc0006', '01941f29-7c00-7aaa-bfff-aaaaaaaa0000', '01941f29-7c00-7aaa-bfff-aaaaaaaa0001', 0)
+
+statement error (23514)
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES ('01941f29-7c00-7aaa-bfff-cccccccc0006', '01941f29-7c00-7aaa-bfff-aaaaaaaa0000', '01941f29-7c00-7aaa-bfff-aaaaaaaa0000', 1)
+
+statement error (23514)
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES ('01941f29-7c00-7aaa-bfff-cccccccc0006', '01941f29-7c00-7aaa-bfff-aaaaaaaa0000', '01941f29-7c00-7aaa-bfff-aaaaaaaa0004', 1)
+
+statement error (23503)
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES ('01941f29-7c00-7aaa-bfff-cccccccc0006', '01941f29-7c00-7aaa-bfff-aaaaaaaa0000', '01941f29-7c00-7aaa-bfff-aaaaaaaa0009', 1)
+
+statement error (23503)
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES ('01941f29-7c00-7aaa-bfff-cccccccc0006', '01941f29-7c00-7aaa-bfff-aaaaaaaa0009', '01941f29-7c00-7aaa-bfff-aaaaaaaa0000', 1)
+
+statement error (23514)
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES ('01941f29-7c00-7aaa-bfff-cccccccc0006', '01941f29-7c00-7aaa-bfff-aaaaaaaa0000', '01941f29-7c00-7aaa-bfff-aaaaaaaa0001', -1)
+
+statement error (23502)
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES ('01941f29-7c00-7aaa-bfff-cccccccc0006', '01941f29-7c00-7aaa-bfff-aaaaaaaa0000', '01941f29-7c00-7aaa-bfff-aaaaaaaa0001', NULL)
+
+statement error (23502)
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES (NULL, '01941f29-7c00-7aaa-bfff-aaaaaaaa0000', '01941f29-7c00-7aaa-bfff-aaaaaaaa0001', 1)
+
+# An id is for one transfer.
+statement error (23505)
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES ('01941f29-7c00-7aaa-bfff-cccccccc0001', '01941f29-7c00-7aaa-bfff-aaaaaaaa0000', '01941f29-7c00-7aaa-bfff-aaaaaaaa0001', 100)
+
+statement count 0
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES ('01941f29-7c00-7aaa-bfff-cccccccc0001', '01941f29-7c00-7aaa-bfff-aaaaaaaa0000', '01941f29-7c00-7aaa-bfff-aaaaaaaa0001', 100) ON CONFLICT DO NOTHING
+
+statement error (23505)
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES ('01941f29-7c00-7aaa-bfff-cccccccc0001', '01941f29-7c00-7aaa-bfff-aaaaaaaa0000', '01941f29-7c00-7aaa-bfff-aaaaaaaa0001', 99) ON CONFLICT DO NOTHING
+
+statement error (23505)
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES ('01941f29-7c00-7aaa-bfff-cccccccc0001', '01941f29-7c00-7aaa-bfff-aaaaaaaa0001', '01941f29-7c00-7aaa-bfff-aaaaaaaa0000', 100) ON CONFLICT DO NOTHING
+
+query ?
+SELECT count(*), sum(amount) FROM transfers
+----
+4 210
+
+# An account can be sent again, but not with other settings.
+statement count 0
+INSERT INTO accounts (id, ledger, balance_limit) VALUES ('01941f29-7c00-7aaa-bfff-aaaaaaaa0004', 2, 'none') ON CONFLICT DO NOTHING
+
+statement error (23505)
+INSERT INTO accounts (id, ledger, balance_limit) VALUES ('01941f29-7c00-7aaa-bfff-aaaaaaaa0004', 2, 'none')
+
+statement error (23505)
+INSERT INTO accounts (id, ledger, balance_limit) VALUES ('01941f29-7c00-7aaa-bfff-aaaaaaaa0004', 3, 'none') ON CONFLICT DO NOTHING
+
+statement error (23505)
+INSERT INTO accounts (id, ledger, balance_limit) VALUES ('01941f29-7c00-7aaa-bfff-aaaaaaaa0004', 2, 'debits_within_credits') ON CONFLICT DO NOTHING
+
+# In a transaction, money can be spent after it came in but not before.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO accounts (id, ledger, balance_limit) VALUES ('01941f29-7c00-7aaa-bfff-aaaaaaaa0005', 1, 'debits_within_credits')
+
+statement ok
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES ('01941f29-7c00-7aaa-bfff-cccccccc0007', '01941f29-7c00-7aaa-bfff-aaaaaaaa0003', '01941f29-7c00-7aaa-bfff-aaaaaaaa0005', 40)
+
+statement ok
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES ('01941f29-7c00-7aaa-bfff-cccccccc0008', '01941f29-7c00-7aaa-bfff-aaaaaaaa0005', '01941f29-7c00-7aaa-bfff-aaaaaaaa0001', 40)
+
+statement ok
+COMMIT
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES ('01941f29-7c00-7aaa-bfff-cccccccc0009', '01941f29-7c00-7aaa-bfff-aaaaaaaa0005', '01941f29-7c00-7aaa-bfff-aaaaaaaa0001', 10)
+
+statement ok
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES ('01941f29-7c00-7aaa-bfff-cccccccc000a', '01941f29-7c00-7aaa-bfff-aaaaaaaa0003', '01941f29-7c00-7aaa-bfff-aaaaaaaa0005', 10)
+
+statement error (23514)
+COMMIT
+
+query ?
+SELECT id, balance, debits_pending, credits_pending FROM accounts ORDER BY id
+----
+01941f29-7c00-7aaa-bfff-aaaaaaaa0000 -100 0 0
+01941f29-7c00-7aaa-bfff-aaaaaaaa0001 40 0 0
+01941f29-7c00-7aaa-bfff-aaaaaaaa0002 0 0 0
+01941f29-7c00-7aaa-bfff-aaaaaaaa0003 60 0 0
+01941f29-7c00-7aaa-bfff-aaaaaaaa0004 0 0 0
+01941f29-7c00-7aaa-bfff-aaaaaaaa0005 0 0 0
+
+# One bad transfer of many leaves none.
+statement error (23514)
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES ('01941f29-7c00-7aaa-bfff-cccccccc000b', '01941f29-7c00-7aaa-bfff-aaaaaaaa0003', '01941f29-7c00-7aaa-bfff-aaaaaaaa0001', 30), ('01941f29-7c00-7aaa-bfff-cccccccc000c', '01941f29-7c00-7aaa-bfff-aaaaaaaa0003', '01941f29-7c00-7aaa-bfff-aaaaaaaa0005', 30), ('01941f29-7c00-7aaa-bfff-cccccccc000d', '01941f29-7c00-7aaa-bfff-aaaaaaaa0003', '01941f29-7c00-7aaa-bfff-aaaaaaaa0000', 1)
+
+statement ok
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES ('01941f29-7c00-7aaa-bfff-cccccccc000b', '01941f29-7c00-7aaa-bfff-aaaaaaaa0003', '01941f29-7c00-7aaa-bfff-aaaaaaaa0001', 30), ('01941f29-7c00-7aaa-bfff-cccccccc000c', '01941f29-7c00-7aaa-bfff-aaaaaaaa0003', '01941f29-7c00-7aaa-bfff-aaaaaaaa0005', 30)
+
+query ?
+SELECT balance FROM accounts WHERE id = '01941f29-7c00-7aaa-bfff-aaaaaaaa0003'
+----
+0
+
+# Each way to look for transfers finds the same ones.
+query ?
+SELECT id, amount FROM transfers WHERE id = '01941f29-7c00-7aaa-bfff-cccccccc0007'
+----
+01941f29-7c00-7aaa-bfff-cccccccc0007 40
+
+query ?
+SELECT count(*), sum(amount) FROM transfers WHERE debit_account = '01941f29-7c00-7aaa-bfff-aaaaaaaa0003'
+----
+3 100
+
+query ?
+SELECT count(*), sum(amount) FROM transfers WHERE '01941f29-7c00-7aaa-bfff-aaaaaaaa0003' = debit_account AND credit_account = '01941f29-7c00-7aaa-bfff-aaaaaaaa0005'
+----
+2 70
+
+query ?
+SELECT count(*), sum(amount) FROM transfers WHERE credit_account = '01941f29-7c00-7aaa-bfff-aaaaaaaa0003'
+----
+1 100
+
+query ?
+SELECT count(*), sum(amount) FROM transfers WHERE debit_account = '01941f29-7c00-7aaa-bfff-aaaaaaaa0003' OR credit_account = '01941f29-7c00-7aaa-bfff-aaaaaaaa0003'
+----
+4 200
+
+query ?
+SELECT count(*), sum(amount) FROM transfers WHERE debit_account = '01941f29-7c00-7aaa-bfff-aaaaaaaa0003' AND credit_account = '01941f29-7c00-7aaa-bfff-aaaaaaaa0003'
+----
+0 NULL
+
+query ?
+SELECT count(*) FROM transfers WHERE debit_account = '01941f29-7c00-7aaa-bfff-aaaaaaaa0009'
+----
+0
+
+query ?
+SELECT count(*) FROM transfers WHERE debit_account = '01941f29-7c00-7aaa-bfff-aaaaaaaa0003' AND posted_at < '2020-01-01'
+----
+0
+
+query ?
+SELECT count(*) FROM transfers WHERE debit_account = '01941f29-7c00-7aaa-bfff-aaaaaaaa0003' AND posted_at > '2020-01-01'
+----
+3
+
+query ?
+SELECT count(*) FROM transfers WHERE id = '01941f29-7c00-7aaa-bfff-cccccccc0007' AND debit_account = '01941f29-7c00-7aaa-bfff-aaaaaaaa0000'
+----
+0
+
+query ?
+SELECT count(*) FROM transfers WHERE id = '01941f29-7c00-7aaa-bfff-cccccccc0007' AND id = '01941f29-7c00-7aaa-bfff-cccccccc0008'
+----
+0
+
+# The largest amounts. Postgres has no type for them but numeric.
+statement ok
+INSERT INTO accounts (id, ledger, balance_limit) VALUES ('01941f29-7c00-7aaa-bfff-bbbbbbbb0000', 9, 'none'), ('01941f29-7c00-7aaa-bfff-bbbbbbbb0001', 9, 'none'), ('01941f29-7c00-7aaa-bfff-bbbbbbbb0002', 9, 'none')
+
+statement ok
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES ('01941f29-7c00-7aaa-bfff-cccccccc1001', '01941f29-7c00-7aaa-bfff-bbbbbbbb0000', '01941f29-7c00-7aaa-bfff-bbbbbbbb0001', 340282366920938463463374607431768211455)
+
+statement error (22003)
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES ('01941f29-7c00-7aaa-bfff-cccccccc1002', '01941f29-7c00-7aaa-bfff-bbbbbbbb0000', '01941f29-7c00-7aaa-bfff-bbbbbbbb0002', 1)
+
+statement error (22003)
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES ('01941f29-7c00-7aaa-bfff-cccccccc1002', '01941f29-7c00-7aaa-bfff-bbbbbbbb0002', '01941f29-7c00-7aaa-bfff-bbbbbbbb0001', 1)
+
+statement error (22003)
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES ('01941f29-7c00-7aaa-bfff-cccccccc1002', '01941f29-7c00-7aaa-bfff-bbbbbbbb0001', '01941f29-7c00-7aaa-bfff-bbbbbbbb0000', 340282366920938463463374607431768211456)
+
+statement ok
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES ('01941f29-7c00-7aaa-bfff-cccccccc1002', '01941f29-7c00-7aaa-bfff-bbbbbbbb0001', '01941f29-7c00-7aaa-bfff-bbbbbbbb0000', 340282366920938463463374607431768211455)
+
+query ?
+SELECT id, balance, debits_posted FROM accounts WHERE ledger = 9 ORDER BY id
+----
+01941f29-7c00-7aaa-bfff-bbbbbbbb0000 0 340282366920938463463374607431768211455
+01941f29-7c00-7aaa-bfff-bbbbbbbb0001 0 340282366920938463463374607431768211455
+01941f29-7c00-7aaa-bfff-bbbbbbbb0002 0 0
+
+query ?
+SELECT sum(amount) FROM transfers WHERE id IN ('01941f29-7c00-7aaa-bfff-cccccccc1001', '01941f29-7c00-7aaa-bfff-cccccccc1002')
+----
+680564733841876926926749214863536422910
+
+query ?
+SELECT sum(balance), sum(debits_posted) - sum(credits_posted) FROM accounts
+----
+0 0

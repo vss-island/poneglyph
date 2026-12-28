@@ -5,7 +5,8 @@ use std::fmt::{self, Write as _};
 
 use bigdecimal::num_bigint::{BigInt, Sign};
 use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive, Zero};
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Timelike};
+use chrono::format::ParseErrorKind;
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Timelike};
 use uuid::Uuid;
 
 use super::error::{SqlError, code};
@@ -139,11 +140,18 @@ impl Value {
                 integer(n, ty)?
             }
             Type::Numeric => Self::Numeric(parse_numeric(trimmed).ok_or_else(invalid)??),
+            // The library also knows a form that starts with `urn:uuid:`, but Postgres doesn't.
+            Type::Uuid if trimmed.starts_with(['u', 'U']) => return Err(invalid()),
             Type::Uuid => Self::Uuid(trimmed.parse().map_err(|_| invalid())?),
-            Type::Timestamptz => Self::Timestamptz(
-                parse_timestamp(trimmed)
-                    .ok_or_else(|| SqlError::new(code::INVALID_DATETIME, invalid().message))?,
-            ),
+            Type::Timestamptz => {
+                Self::Timestamptz(parse_timestamp(trimmed).map_err(|kind| match kind {
+                    ParseErrorKind::OutOfRange => {
+                        let message = format!("date/time field value out of range: \"{text}\"");
+                        SqlError::new(code::DATETIME_OUT_OF_RANGE, message)
+                    }
+                    _ => SqlError::new(code::INVALID_DATETIME, invalid().message),
+                })?)
+            }
         })
     }
 
@@ -383,7 +391,10 @@ fn parse_numeric(text: &str) -> Option<Result<BigDecimal, SqlError>> {
     Some(check_numeric(text.parse().ok()?))
 }
 
-fn parse_timestamp(text: &str) -> Option<i64> {
+/// Reads a time as microseconds since the Unix epoch.
+///
+/// The error is `OutOfRange` if the text looks like a time but there is no such day, hour or minute.
+fn parse_timestamp(text: &str) -> Result<i64, ParseErrorKind> {
     // `Z` and offsets without minutes, such as `+00`, need a form that chrono reads.
     let text = text.replacen(['T', 't'], " ", 1);
     let text = text
@@ -393,18 +404,58 @@ fn parse_timestamp(text: &str) -> Option<i64> {
         Some(at) if at > 10 && text.len() - at == 3 => format!("{text}:00"),
         _ => text,
     };
-    for format in ["%Y-%m-%d %H:%M:%S%.f%#z", "%Y-%m-%d %H:%M:%S%.f %#z"] {
-        if let Ok(t) = DateTime::parse_from_str(&text, format) {
-            return Some(t.timestamp_micros());
+    // The end of a day can be written as 24:00.
+    let is_midnight = |rest: &str| {
+        let seconds = rest.split(['+', '-']).next().unwrap_or_default(); // Without the offset
+        !seconds.contains(|c: char| ('1'..='9').contains(&c))
+    };
+    let (text, days) = match text.split_once(" 24:00") {
+        Some((date, rest)) if is_midnight(rest) => {
+            (format!("{date} 00:00{rest}"), TimeDelta::days(1))
         }
+        _ => (text, TimeDelta::zero()),
+    };
+
+    let mut out_of_range = false;
+    let mut note = |e: chrono::ParseError| out_of_range |= e.kind() == ParseErrorKind::OutOfRange;
+    let with_offset = ["%Y-%m-%d %H:%M:%S%.f%#z", "%Y-%m-%d %H:%M:%S%.f %#z"];
+    let without = ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M"];
+    let found = with_offset
+        .iter()
+        .find_map(|f| DateTime::parse_from_str(&text, f).map_err(&mut note).ok())
+        .map(|t| (t.year(), t.to_utc()))
+        .or_else(|| {
+            let mut times = without.iter();
+            let t = times.find_map(|f| {
+                let t = NaiveDateTime::parse_from_str(&text, f);
+                t.map_err(&mut note).ok()
+            })?;
+            Some((t.year(), t.and_utc()))
+        })
+        .or_else(|| {
+            let date = NaiveDate::parse_from_str(&text, "%Y-%m-%d");
+            let date = date.map_err(&mut note).ok()?;
+            Some((date.year(), date.and_time(NaiveTime::MIN).and_utc()))
+        });
+    let Some((year, time)) = found else {
+        return Err(if out_of_range {
+            ParseErrorKind::OutOfRange
+        } else {
+            ParseErrorKind::Invalid
+        });
+    };
+    // There is no year 0 in this calendar, and Postgres writes earlier ones as BC.
+    if year < 1 {
+        return Err(ParseErrorKind::OutOfRange);
     }
-    for format in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M"] {
-        if let Ok(t) = NaiveDateTime::parse_from_str(&text, format) {
-            return Some(t.and_utc().timestamp_micros());
-        }
-    }
-    let date = NaiveDate::parse_from_str(&text, "%Y-%m-%d").ok()?;
-    Some(date.and_hms_opt(0, 0, 0)?.and_utc().timestamp_micros())
+    let time = time
+        .checked_add_signed(days)
+        .ok_or(ParseErrorKind::OutOfRange)?;
+    // Like Postgres, a half goes to the even neighbour.
+    let micros = time.timestamp_micros();
+    let rest = time.nanosecond() % 1_000;
+    let up = rest > 500 || rest == 500 && micros % 2 != 0;
+    Ok(micros + i64::from(up))
 }
 
 /// The binary form is a list of digits in base 10,000, aligned to the decimal point.
@@ -476,6 +527,14 @@ mod tests {
 
     fn parse(text: &str, ty: Type) -> Value {
         Value::parse(text, ty).unwrap()
+    }
+
+    /// Postgres goes on for longer, so the scripts can't have this one.
+    #[test]
+    fn a_time_after_the_last_one_is_an_error() {
+        assert!(Value::parse("+262142-12-31 23:59:59", Type::Timestamptz).is_ok());
+        let error = Value::parse("+262142-12-31 24:00:00", Type::Timestamptz).unwrap_err();
+        assert_eq!(error.code, code::DATETIME_OUT_OF_RANGE);
     }
 
     #[test]

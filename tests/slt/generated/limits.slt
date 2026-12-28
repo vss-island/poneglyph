@@ -1,0 +1,508 @@
+# LIMIT and OFFSET at zero, at the number of rows, next to it and far beyond.
+# Made by tests/postgres/matrix.rs with the answers of Postgres. Don't edit it.
+
+statement ok
+CREATE TABLE l (k integer PRIMARY KEY)
+
+statement ok
+INSERT INTO l VALUES (1), (2), (3), (4), (5)
+
+query ?
+SELECT k FROM l ORDER BY k LIMIT 0
+----
+
+query ?
+SELECT k FROM l ORDER BY k OFFSET 0
+----
+1
+2
+3
+4
+5
+
+query ?
+SELECT count(*) FROM l LIMIT 0
+----
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 0 OFFSET 0
+----
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 0 OFFSET 1
+----
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 0 OFFSET 4
+----
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 0 OFFSET 5
+----
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 0 OFFSET 6
+----
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 0 OFFSET NULL
+----
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 0 OFFSET 9223372036854775807
+----
+
+query error (2201X)
+SELECT k FROM l ORDER BY k DESC LIMIT 0 OFFSET -1
+
+query ?
+SELECT k FROM l ORDER BY k LIMIT 1
+----
+1
+
+query ?
+SELECT k FROM l ORDER BY k OFFSET 1
+----
+2
+3
+4
+5
+
+query ?
+SELECT count(*) FROM l LIMIT 1
+----
+5
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 1 OFFSET 0
+----
+5
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 1 OFFSET 1
+----
+4
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 1 OFFSET 4
+----
+1
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 1 OFFSET 5
+----
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 1 OFFSET 6
+----
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 1 OFFSET NULL
+----
+5
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 1 OFFSET 9223372036854775807
+----
+
+query error (2201X)
+SELECT k FROM l ORDER BY k DESC LIMIT 1 OFFSET -1
+
+query ?
+SELECT k FROM l ORDER BY k LIMIT 4
+----
+1
+2
+3
+4
+
+query ?
+SELECT k FROM l ORDER BY k OFFSET 4
+----
+5
+
+query ?
+SELECT count(*) FROM l LIMIT 4
+----
+5
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 4 OFFSET 0
+----
+5
+4
+3
+2
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 4 OFFSET 1
+----
+4
+3
+2
+1
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 4 OFFSET 4
+----
+1
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 4 OFFSET 5
+----
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 4 OFFSET 6
+----
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 4 OFFSET NULL
+----
+5
+4
+3
+2
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 4 OFFSET 9223372036854775807
+----
+
+query error (2201X)
+SELECT k FROM l ORDER BY k DESC LIMIT 4 OFFSET -1
+
+query ?
+SELECT k FROM l ORDER BY k LIMIT 5
+----
+1
+2
+3
+4
+5
+
+query ?
+SELECT k FROM l ORDER BY k OFFSET 5
+----
+
+query ?
+SELECT count(*) FROM l LIMIT 5
+----
+5
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 5 OFFSET 0
+----
+5
+4
+3
+2
+1
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 5 OFFSET 1
+----
+4
+3
+2
+1
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 5 OFFSET 4
+----
+1
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 5 OFFSET 5
+----
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 5 OFFSET 6
+----
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 5 OFFSET NULL
+----
+5
+4
+3
+2
+1
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 5 OFFSET 9223372036854775807
+----
+
+query error (2201X)
+SELECT k FROM l ORDER BY k DESC LIMIT 5 OFFSET -1
+
+query ?
+SELECT k FROM l ORDER BY k LIMIT 6
+----
+1
+2
+3
+4
+5
+
+query ?
+SELECT k FROM l ORDER BY k OFFSET 6
+----
+
+query ?
+SELECT count(*) FROM l LIMIT 6
+----
+5
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 6 OFFSET 0
+----
+5
+4
+3
+2
+1
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 6 OFFSET 1
+----
+4
+3
+2
+1
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 6 OFFSET 4
+----
+1
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 6 OFFSET 5
+----
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 6 OFFSET 6
+----
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 6 OFFSET NULL
+----
+5
+4
+3
+2
+1
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 6 OFFSET 9223372036854775807
+----
+
+query error (2201X)
+SELECT k FROM l ORDER BY k DESC LIMIT 6 OFFSET -1
+
+query ?
+SELECT k FROM l ORDER BY k LIMIT NULL
+----
+1
+2
+3
+4
+5
+
+query ?
+SELECT k FROM l ORDER BY k OFFSET NULL
+----
+1
+2
+3
+4
+5
+
+query ?
+SELECT count(*) FROM l LIMIT NULL
+----
+5
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT NULL OFFSET 0
+----
+5
+4
+3
+2
+1
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT NULL OFFSET 1
+----
+4
+3
+2
+1
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT NULL OFFSET 4
+----
+1
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT NULL OFFSET 5
+----
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT NULL OFFSET 6
+----
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT NULL OFFSET NULL
+----
+5
+4
+3
+2
+1
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT NULL OFFSET 9223372036854775807
+----
+
+query error (2201X)
+SELECT k FROM l ORDER BY k DESC LIMIT NULL OFFSET -1
+
+query ?
+SELECT k FROM l ORDER BY k LIMIT 9223372036854775807
+----
+1
+2
+3
+4
+5
+
+query ?
+SELECT k FROM l ORDER BY k OFFSET 9223372036854775807
+----
+
+query ?
+SELECT count(*) FROM l LIMIT 9223372036854775807
+----
+5
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 9223372036854775807 OFFSET 0
+----
+5
+4
+3
+2
+1
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 9223372036854775807 OFFSET 1
+----
+4
+3
+2
+1
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 9223372036854775807 OFFSET 4
+----
+1
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 9223372036854775807 OFFSET 5
+----
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 9223372036854775807 OFFSET 6
+----
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 9223372036854775807 OFFSET NULL
+----
+5
+4
+3
+2
+1
+
+query ?
+SELECT k FROM l ORDER BY k DESC LIMIT 9223372036854775807 OFFSET 9223372036854775807
+----
+
+query error (2201X)
+SELECT k FROM l ORDER BY k DESC LIMIT 9223372036854775807 OFFSET -1
+
+query error (2201W)
+SELECT k FROM l ORDER BY k LIMIT -1
+
+query error (2201X)
+SELECT k FROM l ORDER BY k OFFSET -1
+
+query error (2201W)
+SELECT count(*) FROM l LIMIT -1
+
+query error (2201W)
+SELECT k FROM l ORDER BY k DESC LIMIT -1 OFFSET 0
+
+query error (2201W)
+SELECT k FROM l ORDER BY k DESC LIMIT -1 OFFSET 1
+
+query error (2201W)
+SELECT k FROM l ORDER BY k DESC LIMIT -1 OFFSET 4
+
+query error (2201W)
+SELECT k FROM l ORDER BY k DESC LIMIT -1 OFFSET 5
+
+query error (2201W)
+SELECT k FROM l ORDER BY k DESC LIMIT -1 OFFSET 6
+
+query error (2201W)
+SELECT k FROM l ORDER BY k DESC LIMIT -1 OFFSET NULL
+
+query error (2201W)
+SELECT k FROM l ORDER BY k DESC LIMIT -1 OFFSET 9223372036854775807
+
+query error (2201X)
+SELECT k FROM l ORDER BY k DESC LIMIT -1 OFFSET -1
+
+query ?
+SELECT k FROM l ORDER BY k LIMIT 1 + 1
+----
+1
+2
+
+query ?
+SELECT k FROM l ORDER BY k LIMIT ALL
+----
+1
+2
+3
+4
+5
+
+query ?
+SELECT k FROM l ORDER BY k LIMIT '2'
+----
+1
+2
+
+query error (22P02)
+SELECT k FROM l ORDER BY k LIMIT 'x'
+
+query ?
+SELECT k FROM l ORDER BY k LIMIT 1.5
+----
+1
+2
+
+query ?
+SELECT k FROM l ORDER BY k LIMIT 2.5
+----
+1
+2
+3
+
+query error (22003)
+SELECT k FROM l ORDER BY k LIMIT 9223372036854775808
+
+query error (22012)
+SELECT k FROM l ORDER BY k LIMIT 1/0

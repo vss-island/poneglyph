@@ -172,7 +172,7 @@ impl Cluster {
 #[test]
 fn a_bad_network_and_single_restarts_do_no_harm() {
     let (mut restarts, mut payments, mut acknowledged, mut lost, mut reads) = (0, 0, 0, 0, 0);
-    for seed in 0..400 {
+    for seed in seeds(400) {
         println!("seed {seed}"); // Shown only if the test fails.
         let shards = 2 + seed as usize % 3;
         let mut c = Cluster::with_memory(seed, shards, 1_000 << (seed % 6));

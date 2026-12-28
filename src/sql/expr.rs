@@ -409,11 +409,13 @@ pub(crate) fn uuid_v4() -> Uuid {
 }
 
 /// Matches `%` with any text and `_` with any character. A backslash takes the next one literally.
+/// Like in Postgres, one at the end is only an error if the text gets that far.
 fn like(text: &str, pattern: &str) -> Result<bool, SqlError> {
     enum Part {
         Any,
         One,
         Exactly(char),
+        LoneBackslash,
     }
     let mut parts = Vec::new();
     let mut chars = pattern.chars();
@@ -421,10 +423,7 @@ fn like(text: &str, pattern: &str) -> Result<bool, SqlError> {
         parts.push(match c {
             '%' => Part::Any,
             '_' => Part::One,
-            '\\' => Part::Exactly(chars.next().ok_or_else(|| {
-                let message = "LIKE pattern must not end with escape character";
-                SqlError::new("22025", message)
-            })?),
+            '\\' => chars.next().map_or(Part::LoneBackslash, Part::Exactly),
             c => Part::Exactly(c),
         });
     }
@@ -440,6 +439,10 @@ fn like(text: &str, pattern: &str) -> Result<bool, SqlError> {
             }
             Some(Part::One) => (t, p) = (t + 1, p + 1),
             Some(Part::Exactly(c)) if *c == text[t] => (t, p) = (t + 1, p + 1),
+            Some(Part::LoneBackslash) => {
+                let message = "LIKE pattern must not end with escape character";
+                return Err(SqlError::new("22025", message));
+            }
             _ => match retry {
                 Some((any, from)) => {
                     retry = Some((any, from + 1));

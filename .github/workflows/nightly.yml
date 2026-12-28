@@ -1,0 +1,55 @@
+# The random tests again, with new seeds and many more cases than on a pull request.
+name: Nightly
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  random:
+    # The newest one that has Postgres 16.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        test: [--lib, --test model, --test random_sql, --test damage, --test garbage, --test postgres]
+    env:
+      PONEGLYPH_TEST_SCALE: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: .github/start-postgres.sh
+      # Far enough apart that two nights never try the same seeds.
+      - run: echo "PONEGLYPH_TEST_SEED=$((GITHUB_RUN_NUMBER * 10000000))" >> "$GITHUB_ENV"
+      - run: cargo test --locked ${{ matrix.test }} -- ${{ matrix.test == '--test postgres' && '--ignored' || '' }}
+
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --component llvm-tools && rustup default stable
+      - run: cargo install --locked cargo-llvm-cov@0.9.4
+      - run: cargo llvm-cov --locked --no-report
+      - run: |
+          { echo '```'; cargo llvm-cov report; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          cargo llvm-cov report --fail-under-lines 93
+
+  # Puts bugs into the code, and lists the ones that no test notices. Not every one of them needs a
+  # test: some change nothing that can be seen. Each night tries another 1 in 40.
+  mutants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo install --locked cargo-mutants@27.1.0
+      - run: |
+          status=0
+          cargo mutants --in-place --timeout 300 --sharding round-robin \
+            --shard "$((GITHUB_RUN_NUMBER % 40))/40" || status=$?
+          { echo 'Not noticed:'; echo '```'; cat mutants.out/missed.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          # 2 is for bugs that were not noticed, and 3 for tests that ran out of time.
+          [ $status -eq 0 ] || [ $status -eq 2 ] || [ $status -eq 3 ]

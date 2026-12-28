@@ -570,8 +570,12 @@ fn plan_query(
         Some(limit) => return Err(SqlError::unsupported(limit)),
     };
     binder.table = None; // A limit can't depend on a row.
-    let limit = limit.map(|e| binder.bind_as(e, Type::Int8)).transpose()?;
-    let offset = offset.map(|e| binder.bind_as(e, Type::Int8)).transpose()?;
+    let mut count = |e| {
+        let bound = binder.bind(e)?;
+        binder.convert(bound, Type::Int8, true) // Rounds, as Postgres does.
+    };
+    let limit = limit.map(&mut count).transpose()?;
+    let offset = offset.map(&mut count).transpose()?;
     Ok(Select {
         table,
         filter,

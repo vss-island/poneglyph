@@ -90,20 +90,29 @@ impl Ledger {
         if let Some(parent) = fs::canonicalize(dir)?.parent() {
             sync_dir(parent)?;
         }
-        Self::start(dir, lock)
+        Self::start(dir, lock, None)
     }
 
     /// Opens an existing ledger. Anything that a crash interrupted is finished before this returns.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, Error> {
-        let dir = dir.as_ref();
+        Self::open_in(dir.as_ref(), None)
+    }
+
+    /// Like [`Ledger::open`], but each shard keeps only about this many bytes of new data in memory.
+    /// No answer depends on it. With very little, a test reaches the code for data on disk soon.
+    pub fn open_with_memory(dir: impl AsRef<Path>, bytes_per_shard: usize) -> Result<Self, Error> {
+        Self::open_in(dir.as_ref(), Some(bytes_per_shard))
+    }
+
+    fn open_in(dir: &Path, memory: Option<usize>) -> Result<Self, Error> {
         if !manifest_path(dir).try_exists()? {
             return Err(Error::NotFound(dir.into()));
         }
         let lock = lock(dir)?;
-        Self::start(dir, lock)
+        Self::start(dir, lock, memory)
     }
 
-    fn start(dir: &Path, lock: File) -> Result<Self, Error> {
+    fn start(dir: &Path, lock: File, memory: Option<usize>) -> Result<Self, Error> {
         let path = manifest_path(dir);
         let manifest = fs::read(&path)?
             .as_slice()
@@ -121,8 +130,10 @@ impl Ledger {
 
         // Open every log before starting any thread, so a damaged one leaves nothing running.
         let mut shards = Vec::new();
-        let memory = MEMORY / usize::from(manifest.shard_count);
-        let memory = memory.clamp(MIN_MEMORY_PER_SHARD, MAX_MEMORY_PER_SHARD);
+        let memory = memory.unwrap_or_else(|| {
+            let part = MEMORY / usize::from(manifest.shard_count);
+            part.clamp(MIN_MEMORY_PER_SHARD, MAX_MEMORY_PER_SHARD)
+        });
         for shard in 0..manifest.shard_count {
             let path = log_path(dir, ShardId(shard));
             let identity = LogIdentity {

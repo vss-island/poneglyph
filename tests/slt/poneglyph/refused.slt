@@ -1,0 +1,173 @@
+# What isn't supported has to be refused, because ignoring it would give wrong results.
+statement ok
+CREATE TABLE t (a integer PRIMARY KEY, b integer)
+
+statement ok
+INSERT INTO t VALUES (1, 1), (2, 1)
+
+statement error (0A000)
+SELECT DISTINCT b FROM t
+
+statement error (0A000)
+SELECT a FROM t UNION SELECT b FROM t
+
+statement error (0A000)
+SELECT x.a FROM t x JOIN t y ON x.a = y.b
+
+statement error (0A000)
+SELECT 1 FROM t, t AS u
+
+statement error (0A000)
+SELECT a FROM (SELECT a FROM t) x
+
+statement error (0A000)
+SELECT a FROM t WHERE a IN (SELECT b FROM t)
+
+statement error (0A000)
+SELECT a FROM t WHERE EXISTS (SELECT 1)
+
+statement error (0A000)
+WITH x AS (SELECT 1) SELECT 1
+
+statement error (0A000)
+SELECT a FROM t FOR UPDATE
+
+statement error (0A000)
+SELECT count(DISTINCT b) FROM t
+
+statement error (0A000)
+SELECT count(*) FILTER (WHERE a > 1) FROM t
+
+statement error (0A000)
+SELECT sum(a) OVER () FROM t
+
+statement error (0A000)
+SELECT b FROM t GROUP BY ROLLUP (b)
+
+statement error (0A000)
+VALUES (1)
+
+statement error (0A000)
+INSERT INTO t SELECT 5, 5
+
+statement error (0A000)
+INSERT INTO t VALUES (1, 5) ON CONFLICT (a) DO UPDATE SET b = 5
+
+statement error (0A000)
+UPDATE t SET b = 5
+
+statement error (0A000)
+DELETE FROM t
+
+statement error (0A000)
+TRUNCATE t
+
+statement error (0A000)
+DROP TABLE t
+
+statement error (0A000)
+UPDATE accounts SET ledger = 5
+
+statement error (0A000)
+DELETE FROM transfers
+
+statement error (0A000)
+SAVEPOINT s
+
+statement error (0A000)
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+statement error (0A000)
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+statement error (0A000)
+CREATE TABLE u (a integer PRIMARY KEY, b integer UNIQUE)
+
+statement error (0A000)
+CREATE TABLE u (a integer PRIMARY KEY, b integer CHECK (b > 0))
+
+statement error (0A000)
+CREATE TABLE u (a integer PRIMARY KEY, b integer REFERENCES t (a))
+
+statement error (0A000)
+CREATE TABLE u (a integer PRIMARY KEY, b double precision)
+
+statement error (0A000)
+CREATE TABLE u (a integer PRIMARY KEY, b timestamp)
+
+statement error (42P16)
+CREATE TABLE u (a integer)
+
+statement error (0A000)
+CREATE TEMPORARY TABLE u (a integer PRIMARY KEY)
+
+statement error (42P01)
+SELECT 1 FROM u
+
+statement error (0A000)
+SELECT CAST(1 AS numeric(5, 2))
+
+statement error (0A000)
+SELECT 'a' LIKE 'b' ESCAPE 'c'
+
+statement error (0A000)
+SET timezone = 'Asia/Kolkata'
+
+statement error (42704)
+SET nope = 1
+
+statement ok
+SET application_name = 'x'
+
+# The generated columns belong to the database.
+statement error (428C9)
+INSERT INTO accounts (id, ledger, balance_limit, balance) VALUES ('00000000-0000-0000-0000-000000000001', 1, 'none', 5)
+
+statement error (0A000)
+INSERT INTO accounts (id, ledger, balance_limit) VALUES ('00000000-0000-0000-0000-000000000001', 1, 'none') RETURNING opened_at
+
+query ?
+SELECT count(*) FROM accounts
+----
+0
+
+# A transaction can't read what it has written.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (3, 3)
+
+statement error (0A000)
+SELECT a FROM t
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE u (a integer PRIMARY KEY)
+
+statement error (42P01)
+INSERT INTO u VALUES (1)
+
+statement ok
+ROLLBACK
+
+statement error (42P01)
+SELECT 1 FROM u
+
+query ?
+SELECT a, b FROM t ORDER BY a
+----
+1 1
+2 1
+
+# Postgres allows this, because b is the key.
+statement ok
+CREATE TABLE keyed (a integer, b integer PRIMARY KEY)
+
+statement error (42803)
+SELECT a FROM keyed GROUP BY b

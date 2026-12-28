@@ -53,6 +53,11 @@ impl Database {
         Self::new(Ledger::open(dir)?)
     }
 
+    /// See [`Ledger::open_with_memory`].
+    pub fn open_with_memory(dir: impl AsRef<Path>, bytes_per_shard: usize) -> Result<Self, Error> {
+        Self::new(Ledger::open_with_memory(dir, bytes_per_shard)?)
+    }
+
     fn new(ledger: Ledger) -> Result<Self, Error> {
         let catalog = RwLock::new(Arc::new(load_catalog(&ledger)?));
         Ok(Self { ledger, catalog })

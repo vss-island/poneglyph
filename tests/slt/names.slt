@@ -1,0 +1,109 @@
+# Names: case, quotes, schemas and what a table definition refuses.
+statement ok
+CREATE TABLE Mixed (Id integer PRIMARY KEY, "Id" integer, "sp ace" text, "sel""ect" integer)
+
+statement ok
+INSERT INTO MIXED (ID, "Id", "sp ace", "sel""ect") VALUES (1, 2, 'x', 3)
+
+query ?
+SELECT id, "Id", "sp ace", "sel""ect" FROM mixed
+----
+1 2 x 3
+
+query error (42P01)
+SELECT mixed.id, m."Id" FROM mixed AS m WHERE m.id = 1
+
+query ?
+SELECT m.id FROM mixed m
+----
+1
+
+query ?
+SELECT m.* FROM mixed m
+----
+1 2 x 3
+
+statement error (42P01)
+SELECT mixed.id FROM mixed m
+
+statement error (42P01)
+SELECT id FROM "Mixed"
+
+statement error (42703)
+SELECT "ID" FROM mixed
+
+statement error (42703)
+SELECT nope FROM mixed
+
+statement error (42P01)
+SELECT 1 FROM nope
+
+statement error (42P01)
+SELECT nope.id FROM mixed
+
+statement error (42P07)
+CREATE TABLE mixed (a integer PRIMARY KEY)
+
+statement ok
+CREATE TABLE IF NOT EXISTS mixed (a integer PRIMARY KEY)
+
+query ?
+SELECT id FROM mixed
+----
+1
+
+statement error (42701)
+CREATE TABLE twice (a integer PRIMARY KEY, A integer)
+
+statement error (42703)
+CREATE TABLE bad_key (a integer, PRIMARY KEY (b))
+
+statement error (42701)
+CREATE TABLE same_key (a integer, PRIMARY KEY (a, a))
+
+statement error (42P16)
+CREATE TABLE two_keys (a integer PRIMARY KEY, b integer PRIMARY KEY)
+
+statement error (42601)
+CREATE TABLE both_nulls (a integer PRIMARY KEY, b integer NULL NOT NULL)
+
+statement error (42601)
+CREATE TABLE two_defaults (a integer PRIMARY KEY, b integer DEFAULT 1 DEFAULT 2)
+
+statement error (22P02)
+CREATE TABLE bad_default (a integer PRIMARY KEY, b integer DEFAULT 'x')
+
+statement error (42804)
+CREATE TABLE wrong_default (a integer PRIMARY KEY, b integer DEFAULT true)
+
+statement error (22023)
+CREATE TABLE no_digits (a integer PRIMARY KEY, b numeric(0))
+
+statement error (22023)
+CREATE TABLE many_digits (a integer PRIMARY KEY, b numeric(1001))
+
+# None of the tables above were made.
+statement error (42P01)
+SELECT 1 FROM twice
+
+statement error (42P01)
+SELECT 1 FROM two_defaults
+
+statement ok
+CREATE TABLE abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabc (a integer PRIMARY KEY)
+
+query ?
+SELECT count(*) FROM abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabc
+----
+0
+
+statement ok
+CREATE TABLE "☃" ("é" integer PRIMARY KEY)
+
+statement ok
+INSERT INTO "☃" ("é") VALUES (7)
+
+query ?
+SELECT "é" FROM "☃"
+----
+7
