@@ -4,7 +4,8 @@ A database for ledgers, written in Rust. The goal is a SQL-compatible database t
 moving money between accounts and can shard across machines.
 
 **Status:** it runs on one or several machines, as a server for Postgres clients or as an embedded Rust
-library. There are no passwords and no replication yet, and the on-disk format may still change. Don't keep real money in it.
+library. There are no passwords and no replication yet, and the on-disk format may still change. Don't
+keep real money in it.
 
 ## Start it
 
@@ -60,6 +61,11 @@ poneglyph --cluster cluster.txt --node 1 /var/lib/poneglyph            # on db1,
   accepts them only from its own machine.
 - **Without `--create`, a node never starts empty.** If its disk wasn't mounted, that would look like a
   new node, and its money would seem to be gone.
+- **Never run a node twice.** The other nodes remember the newest start of each node, and refuse older
+  copies and nodes that were created a second time. Those then stop. But a copy that can't reach any
+  other node doesn't find out, and still answers clients on its own machine.
+- **Let only the nodes reach the port for nodes,** for example with a firewall. Strangers can't read or
+  change anything there, but they can keep nodes from connecting again.
 - **There are no copies yet.** While a node is away, its shards are too. Transactions and queries on
   other shards carry on, but a query over all shards fails. A transaction that was running may be
   reported with an unknown outcome (`08007`). Send it again with the same ids.

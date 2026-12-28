@@ -29,9 +29,15 @@ It is in the directory of a node, next to the logs of its shards. Integers are l
 | 8 | `PONEGNOD` |
 | 4 | version, 1 |
 | 2 | number of the node |
+| 40 | its last start |
 | 2 | number of its shards |
 | 2 for each shard | the shard |
+| 2 | number of other nodes that it has met |
+| 42 for each of them | number of the node (2) and its last known start (40) |
 | 4 | CRC-32 (IEEE) of all that |
+
+A start is a random number made when the node was created (16 bytes), how often it has been started (8),
+and a random number made for this start (16).
 
 A directory without this file has a database on one machine. The `MANIFEST` next to it is the same for
 both, and it is made last.
@@ -44,13 +50,23 @@ no private key gets no answer at all. There are no separate keys for each node: 
 is any other one, and also read and change everything.
 
 Both sides first send `PONENODE`, the version of this format (4 bytes), and a message with the database,
-the number of shards and the node's number. If something doesn't fit, they hang up.
+the number of shards, the node's number, its start, its shards and its clock. Then both say whether they
+accept the other one, or why not. They refuse
+
+- another cluster, or a node that isn't in their cluster file,
+- a clock that differs from theirs by more than ten seconds,
+- a node with a shard that they have themselves or that they know on a third node,
+- a node that was created again, or a copy that isn't the newest start of the node that they know. They
+  write down each new start before they accept it. The one that is refused stops its shards.
+
+At most 64 connections at a time may be at this stage. More of them wait. So a stranger can keep nodes from
+connecting again, but can't use up the memory or files of a node. Let only the nodes reach the port.
 
 From then on, each message is a length (4 bytes) and that many bytes in the format of
 [postcard](https://postcard.jamesmunns.com/wire-format). `src/cluster/wire.rs` has the messages. Every
 change to them, or to anything in them, needs a new version, and all nodes must run the same one.
 
-- **What runs where:** the first message after a new connection lists the shards that run on the
+- **What runs where:** after a new connection, the first message except for pings lists the shards that run on the
   sender's node. Another one says that a shard has stopped.
 - **Between shards:** the messages that `src/shard.rs` describes. They get lost when the connection
   breaks, and the shards send them again.

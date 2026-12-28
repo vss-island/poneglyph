@@ -77,6 +77,8 @@ async fn forward(
 
 struct Node {
     process: Option<Child>,
+    /// Finds out the addresses. It ends when the process does.
+    reader: Option<std::thread::JoinHandle<()>>,
     /// For clients.
     sql: Address,
     /// For the other nodes.
@@ -104,6 +106,7 @@ impl Servers {
         for _ in 0..count {
             servers.nodes.push(Mutex::new(Node {
                 process: None,
+                reader: None,
                 sql: Address::default(),
                 peers: Address::default(),
             }));
@@ -167,7 +170,7 @@ impl Servers {
         let mut node = self.nodes[node].lock().unwrap();
         assert!(node.process.replace(process).is_none());
         let (sql, peers) = (node.sql.clone(), node.peers.clone());
-        std::thread::spawn(move || {
+        node.reader = Some(std::thread::spawn(move || {
             for line in output.lines().map_while(Result::ok) {
                 let address = line.rsplit(' ').next().and_then(|a| a.parse().ok());
                 if line.contains(" listens for other nodes on ") {
@@ -176,7 +179,7 @@ impl Servers {
                     *sql.lock().unwrap() = address;
                 }
             }
-        });
+        }));
     }
 
     fn kill(&self, node: usize) {
@@ -184,12 +187,10 @@ impl Servers {
         let mut process = node.process.take().unwrap();
         process.kill().unwrap();
         process.wait().unwrap();
-        // The thread that sets them must not do that later than this.
-        (node.sql, node.peers) = {
-            let peers = node.peers.clone();
-            *peers.lock().unwrap() = None;
-            (Address::default(), peers)
-        };
+        // It must not set the addresses later than this.
+        node.reader.take().unwrap().join().unwrap();
+        *node.sql.lock().unwrap() = None;
+        *node.peers.lock().unwrap() = None;
     }
 
     fn address(&self, node: usize) -> Option<SocketAddr> {
@@ -660,4 +661,129 @@ async fn a_node_only_uses_its_own_directory() {
     // A database that was never part of a cluster.
     poneglyph::Database::create(servers.data(0), SHARDS).unwrap();
     fails(servers.command(0), "a whole database");
+}
+
+/// Two nodes with the same shards would each take payments that the other one doesn't know.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_of_a_node_and_a_node_made_again_are_refused() {
+    let servers = Servers::start(2).await;
+    let accounts = [account(0), account(5)];
+    let one = servers.connect(0).await;
+    open_accounts(&one, &accounts).await;
+    let pay = |on| insert(&vec![(account(on), accounts[0], accounts[1], 1)]);
+    // The nodes may not have heard of each other yet when they are ready.
+    text(&one, &pay(0)).await.unwrap();
+
+    servers.kill(0);
+    let copy = servers.dir.path().join("copy");
+    fs::create_dir(&copy).unwrap();
+    copy_files(&servers.data(0), &copy);
+    servers.launch(0, &[]);
+    let one = servers.connect(0).await;
+    wait_for(&one, &pay(0)).await;
+
+    // The second one of each pair starts like the first, but with another directory.
+    let made_again = servers.dir.path().join("made again");
+    for (data, option, reason) in [
+        (&copy, None, "this is an old copy of node 1"),
+        (
+            &made_again,
+            Some("--create"),
+            "node 1 was created a second time",
+        ),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_poneglyph"));
+        command
+            .args(["--listen", "127.0.0.1:0", "--node-listen", "127.0.0.1:0"])
+            .args(["--node", "1", "--cluster"])
+            .arg(servers.cluster_file(0))
+            .args(option)
+            .arg(data)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut process = command.spawn().unwrap();
+        let errors = BufReader::new(process.stderr.take().unwrap());
+        let first = errors.lines().next().unwrap().unwrap();
+        assert!(first.contains(reason), "{first}");
+        // It doesn't use its shards, whether or not it was ready before it was refused.
+        let mut output = BufReader::new(process.stdout.take().unwrap()).lines();
+        if let Some(ready) =
+            output.find_map(|line| Some(line.ok()?.strip_prefix("ready on ")?.parse()))
+        {
+            let client = connect(ready.unwrap()).await.unwrap();
+            let sql = format!("SELECT balance FROM accounts WHERE id = '{}'", accounts[0]);
+            let start = Instant::now();
+            while !matches!(text(&client, &sql).await, Err(e) if message(&e).contains(reason)) {
+                assert!(start.elapsed() < PATIENCE, "it still has its shards");
+                sleep(Duration::from_millis(10)).await;
+            }
+        }
+        // The real one doesn't even notice.
+        for _ in 0..5 {
+            text(&one, &pay(0)).await.unwrap();
+        }
+        process.kill().unwrap();
+        process.wait().unwrap();
+    }
+    let sum = "SELECT sum(balance), max(balance) FROM accounts";
+    let two = servers.connect(1).await;
+    assert_eq!(text(&two, sum).await.unwrap(), "0|12");
+}
+
+fn copy_files(from: &std::path::Path, to: &std::path::Path) {
+    for file in fs::read_dir(from).unwrap() {
+        let file = file.unwrap();
+        let to = to.join(file.file_name());
+        if file.file_type().unwrap().is_dir() {
+            fs::create_dir(&to).unwrap();
+            copy_files(&file.path(), &to);
+        } else {
+            fs::copy(file.path(), to).unwrap();
+        }
+    }
+}
+
+/// Sends a statement again until the nodes are connected.
+async fn wait_for(client: &Client, sql: &str) {
+    let start = Instant::now();
+    while let Err(e) = text(client, sql).await {
+        assert!(is_outage(&e) && start.elapsed() < PATIENCE, "{e:?}");
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn strangers_and_huge_requests_disturb_nobody() {
+    let servers = Servers::start(2).await;
+    let one = servers.connect(0).await;
+    wait_for(&one, "SELECT count(*) FROM accounts").await;
+
+    // They connect and say nothing.
+    let port = servers.nodes[1].lock().unwrap().peers.clone();
+    let port = port.lock().unwrap().unwrap();
+    let strangers: Vec<_> = (0..300)
+        .map(|_| StdStream::connect(port).unwrap())
+        .collect();
+    let id = servers.nodes[1]
+        .lock()
+        .unwrap()
+        .process
+        .as_ref()
+        .unwrap()
+        .id();
+    if let Ok(files) = fs::read_dir(format!("/proc/{id}/fd")) {
+        assert!(files.count() < 150, "strangers use up the files");
+    }
+
+    // Shard 0 is on the first node, so it coordinates neither of these.
+    text(&one, "CREATE TABLE notes (id uuid PRIMARY KEY, note text)")
+        .await
+        .unwrap();
+    let row = |note: &str| format!("INSERT INTO notes VALUES ('{}', '{note}')", account(5));
+    let e = text(&one, &row(&"x".repeat(1 << 20))).await.unwrap_err();
+    assert_eq!(e.code(), Some(&SqlState::PROGRAM_LIMIT_EXCEEDED), "{e:?}");
+    text(&one, &row("short")).await.unwrap();
+    drop(strangers);
+    let log = fs::read_to_string(servers.log(0)).unwrap();
+    assert!(!log.contains("no longer connected"), "{log}");
 }

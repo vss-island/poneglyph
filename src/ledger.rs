@@ -83,10 +83,7 @@ impl Ledger {
             shard: MANIFEST_SHARD,
             shard_count: cluster.shard_count,
         };
-        let file = NodeFile {
-            node,
-            shards: cluster.node(node)?.first_shards(),
-        };
+        let file = NodeFile::new(node, cluster.node(node)?.first_shards())?;
         let dir = dir.as_ref();
         let lock = Self::make_files(dir, &manifest, Some(file))?;
         Self::start(dir, lock, None, Some((cluster, node, listener)))
@@ -188,7 +185,11 @@ impl Ledger {
             })
             .map_err(|detail| Error::Corrupt { path, detail })?;
 
-        let own_shards = own_shards(dir, &manifest, node.as_ref())?;
+        let node_file = own_node_file(dir, &manifest, node.as_ref())?;
+        let own_shards = match &node_file {
+            Some(file) => file.shards.clone(),
+            None => (0..manifest.shard_count).map(ShardId).collect(),
+        };
 
         // Open every log before starting any thread, so a damaged one leaves nothing running.
         let mut shards = Vec::new();
@@ -219,11 +220,17 @@ impl Ledger {
             others.map(|n| Arc::new(Link::new(n.number)))
         });
         let actors = ActorSystem::start(shards, manifest.shard_count, links.collect())?;
-        let network = node.map(|(cluster, own, listener)| {
-            link::start(cluster.clone(), own, listener, actors.places().clone())
-        });
+        let network = match (node, node_file) {
+            (Some((cluster, _, listener)), Some(mut file)) => {
+                file.count_start()?;
+                file.write(dir)?;
+                let places = actors.places().clone();
+                Some(link::start(cluster.clone(), listener, places, file, dir)?)
+            }
+            _ => None,
+        };
         Ok(Self {
-            _network: network.transpose()?,
+            _network: network,
             actors,
             shard_count: manifest.shard_count,
             dir: dir.into(),
@@ -425,15 +432,16 @@ impl Ledger {
 /// The cluster, the number of this node, and where the others connect to it.
 type OwnNode<'a> = (&'a Cluster, u16, TcpListener);
 
-/// The shards in this directory. Fails if it isn't the directory of this node.
-fn own_shards(
+/// The file that says which shards are here, or `None` if all are. Fails if this isn't the directory
+/// of this node.
+fn own_node_file(
     dir: &Path,
     manifest: &LogIdentity,
     node: Option<&OwnNode>,
-) -> Result<Vec<ShardId>, Error> {
+) -> Result<Option<NodeFile>, Error> {
     let place = dir.display();
     let detail = match (NodeFile::read(dir)?, node) {
-        (None, None) => return Ok((0..manifest.shard_count).map(ShardId).collect()),
+        (None, None) => return Ok(None),
         (Some(file), None) => {
             format!("{place} belongs to node {} of a cluster", file.node)
         }
@@ -451,7 +459,7 @@ fn own_shards(
         }
         (Some(file), Some((cluster, own, _))) => {
             cluster.node(*own)?;
-            return Ok(file.shards);
+            return Ok(Some(file));
         }
     };
     Err(Error::Cluster(detail))

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 
+use super::node_file::Start;
 use crate::question::{Answer, Question};
 use crate::shard::{CommitResult, PeerMessage};
 use crate::types::{ShardId, Transaction};
@@ -31,6 +32,29 @@ pub(super) struct Hello {
     pub database: u128,
     pub shard_count: u16,
     pub node: u16,
+    pub start: Start,
+    /// The shards that the node has, whether or not they run.
+    pub shards: Vec<ShardId>,
+    /// The sender's wall clock, in nanoseconds since the Unix epoch.
+    pub now: u64,
+}
+
+/// The second message, from both sides: whether the other one's [`Hello`] is fine, or why not.
+pub(super) type Verdict = Result<(), Refusal>;
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum Refusal {
+    /// The one that is refused is not the real node with its number, so it must stop.
+    NotTheNode(String),
+    Other(String),
+}
+
+impl Refusal {
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::NotTheNode(reason) | Self::Other(reason) => reason,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -92,10 +116,13 @@ fn invalid(message: impl ToString) -> io::Error {
 pub(super) fn encode<T: Serialize>(message: &T, out: &mut Vec<u8>) -> io::Result<()> {
     let start = out.len();
     out.extend([0; 4]);
-    postcard::to_io(message, &mut *out).map_err(invalid)?;
+    let result = postcard::to_io(message, &mut *out)
+        .map(drop)
+        .map_err(invalid);
     let len = out.len() - start - 4;
-    if len > MAX_LEN {
-        out.truncate(start);
+    if result.is_err() || len > MAX_LEN {
+        out.truncate(start); // The messages before it are fine.
+        result?;
         return Err(invalid("the message is too large"));
     }
     out[start..start + 4].copy_from_slice(&(len as u32).to_le_bytes());

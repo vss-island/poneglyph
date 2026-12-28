@@ -284,6 +284,12 @@ impl Votes {
     }
 }
 
+/// Whether a shard would refuse a transaction for its size alone.
+pub(crate) fn is_too_large(transaction: &Transaction) -> bool {
+    let len: usize = transaction.writes.iter().map(Write::encoded_len).sum();
+    len > MAX_TRANSACTION
+}
+
 impl<T> Pending<T> {
     fn new(reply_to: T, transaction: Transaction) -> Result<Self, (T, Reject)> {
         let mut writes = Vec::new();
@@ -293,8 +299,7 @@ impl<T> Pending<T> {
         if transaction.is_empty() {
             refused = Some(Reject::EmptyTransaction);
         }
-        let len: usize = transaction.writes.iter().map(Write::encoded_len).sum();
-        if len > MAX_TRANSACTION {
+        if is_too_large(&transaction) {
             return Err((reply_to, Reject::TransactionTooLarge));
         }
         for (index, write) in transaction.writes.iter().enumerate() {

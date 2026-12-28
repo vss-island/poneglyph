@@ -91,7 +91,7 @@ impl Cluster {
         let (settings, pem) = file.split_at(file.find("-----BEGIN").unwrap_or(file.len()));
         let (mut database, mut shard_count) = (None, None);
         let mut nodes = Vec::<Node>::new();
-        for line in settings.lines() {
+        for (number, line) in (1..).zip(settings.lines()) {
             let words: Vec<_> = line.split_whitespace().collect();
             let understood = match *words {
                 [] => true,
@@ -119,7 +119,8 @@ impl Cluster {
                 _ => false,
             };
             if !understood {
-                return Err(invalid(format!("this line makes no sense: {line}")));
+                // Doesn't show the line, because it may be a part of the key.
+                return Err(invalid(format!("line {number} of the file makes no sense")));
             }
         }
         let database = database.ok_or_else(|| invalid("the line \"database\" is missing"))?;

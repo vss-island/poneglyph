@@ -21,7 +21,7 @@ use tokio::sync::oneshot;
 use crate::cluster::link::{Link, Responder};
 use crate::cluster::wire::{Frame, ReadError, Request, Response};
 use crate::question::{Answer, Question};
-use crate::shard::{CommitResult, Input, Output, PeerMessage, Shard};
+use crate::shard::{CommitResult, Input, Output, PeerMessage, Shard, is_too_large};
 use crate::state::State;
 use crate::storage::{Storage, StorageError};
 use crate::types::{Reject, ShardId, Transaction};
@@ -149,6 +149,16 @@ impl Places {
         }
     }
 
+    /// Stops all shards of this node for good, because another one has them.
+    pub fn stop(&self, reason: &str) {
+        for (place, failure) in self.read().iter().zip(&self.failures) {
+            if let Place::Here { mailbox, .. } = place {
+                let _ = failure.set(reason.into());
+                let _ = mailbox.send(Mail::Stop);
+            }
+        }
+    }
+
     /// Uses a new connection to a node instead of the one before.
     pub fn connected(
         &self,
@@ -207,12 +217,31 @@ impl Places {
                     );
                     continue;
                 }
+                Some(Place::Node(other)) if !Arc::ptr_eq(other, link) => {
+                    eprintln!(
+                        "node {} also has shard {}, which is on node {}",
+                        link.node, shard.0, other.node
+                    );
+                    continue;
+                }
                 Some(_) => places[index] = Place::Node(link.clone()),
             }
             for place in places.iter() {
                 place.send(Input::PeerStarted(*shard));
             }
         }
+    }
+
+    /// Finds a shard that a node says it has, although it is here or on a third node. Two nodes with
+    /// the same shard would each take payments that the other one doesn't know.
+    pub fn conflict(&self, node: u16, shards: &[ShardId]) -> Option<ShardId> {
+        let places = self.read();
+        let is_elsewhere = |shard: &&ShardId| match places.get(usize::from(shard.0)) {
+            Some(Place::Here { .. }) | None => true,
+            Some(Place::Node(link)) => link.node != node,
+            Some(Place::Unknown) => false,
+        };
+        shards.iter().find(is_elsewhere).copied()
     }
 
     pub fn stopped_on(
@@ -282,6 +311,10 @@ impl Places {
         channel: Sender<(usize, CommitResult)>,
     ) {
         match &self.read()[usize::from(shard.0)] {
+            // Not worth sending, and it may not even fit into a message.
+            Place::Node(_) if is_too_large(&transaction) => {
+                let _ = channel.send((index, Err(Reject::TransactionTooLarge)));
+            }
             Place::Node(link) if link.is_up() => {
                 let on_response = move |response| {
                     if let Response::Commit(result) = response {
