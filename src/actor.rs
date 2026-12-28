@@ -849,7 +849,7 @@ mod tests {
     use super::*;
     use crate::log::{Log, LogIdentity};
     use crate::sim::{MemDirectory, ROWS, all_of, insert};
-    use crate::sql::select::Scan;
+    use crate::sql::select::{ReadAt, Scan};
     use crate::sql::value::Value;
     use crate::types::*;
     use std::fs::File;
@@ -961,7 +961,7 @@ mod tests {
         };
         // Shard 0 coordinates it.
         let transaction = |local, other| all_of([insert(0, local, 1), insert(other, local, 2)]);
-        let all = || Arc::new(Scan::rows(ROWS, 3, None, Time::MAX));
+        let all = || Arc::new(Scan::rows(ROWS, 3, None, ReadAt::Latest));
         assert!(commit(transaction(1, 1)).unwrap().is_ok());
 
         switches[1].store(true, std::sync::atomic::Ordering::SeqCst);

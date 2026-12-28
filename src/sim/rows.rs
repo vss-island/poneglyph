@@ -220,7 +220,7 @@ fn rows_change_as_a_whole_and_no_change_gets_lost() {
                     let direction = directions[c.rng.below(3) as usize];
                     for inbox in &mut c.inboxes {
                         let found = Arc::clone(&found);
-                        let scan = Arc::new(Scan::rows(TABLE, 2, direction, at));
+                        let scan = Arc::new(Scan::rows(TABLE, 2, direction, ReadAt::AsOf(at)));
                         let run = scan.read(move |answer| {
                             let Ok(part) = answer else {
                                 panic!("no shard is away");
@@ -391,7 +391,7 @@ fn a_read_sees_an_addition_that_was_posted_by_a_clock_that_is_ahead() {
         let answers = Arc::clone(&found);
         // A read of what is there now can't pause.
         c.shards[0].set_first_pace(Pace::to_the_end);
-        let mut scan = Scan::rows(TABLE, 2, None, Time::MAX);
+        let mut scan = Scan::rows(TABLE, 2, None, ReadAt::Latest);
         if one_row {
             scan = scan.of_row(key(0));
         }
