@@ -21,8 +21,8 @@ const CRC_AT: usize = 36;
 /// Also the limit for one record, because a record can't be split between frames.
 pub(crate) const MAX_PAYLOAD: usize = 1 << 20;
 
-/// The leader's term, once shards are replicated. Until then there is only ever one.
-const EPOCH: u64 = 1;
+/// The first epoch of a shard. It gets a higher one whenever it goes to another node.
+pub(crate) const FIRST_EPOCH: u64 = 1;
 
 /// Written once at the start of the file, so a log can't be opened as another shard's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,11 +129,15 @@ pub(crate) struct Chain {
     database: u128,
     shard: ShardId,
     position: LogPosition,
+    /// That of the last frame, or 0 if that isn't known.
+    epoch: u64,
 }
 
 pub(crate) struct Log<S> {
     storage: S,
     chain: Chain,
+    /// Goes into new frames.
+    epoch: u64,
 }
 
 impl Chain {
@@ -150,6 +154,7 @@ impl Chain {
             database: identity.database,
             shard: identity.shard,
             position: start.unwrap_or(beginning),
+            epoch: 0,
         }
     }
 
@@ -191,11 +196,14 @@ impl Chain {
         let offset = self.position.offset;
         let corrupt =
             |what: String| StorageError::Corrupt(format!("frame at byte {offset}: {what}"));
-        if header.epoch != EPOCH || header.reserved != 0 || header.count == 0 {
+        if header.epoch < FIRST_EPOCH || header.reserved != 0 || header.count == 0 {
             return Err(corrupt("its header has unsupported values".into()));
         }
         if header.shard != self.shard {
             return Err(corrupt("it belongs to another shard".into()));
+        }
+        if header.epoch < self.epoch {
+            return Err(corrupt("its epoch goes back".into()));
         }
         let mut position = self.position;
         if header.prev_crc != position.last_crc || header.first_lsn != position.next_lsn {
@@ -225,6 +233,7 @@ impl Chain {
             last_crc: header.crc,
             ..position
         };
+        self.epoch = header.epoch;
         Ok(())
     }
 
@@ -275,7 +284,11 @@ impl<S: Storage> Log<S> {
 
         let beginning = Chain::new(&identity, None).position;
         let chain = Chain::new(&identity, start);
-        let mut log = Self { storage, chain };
+        let mut log = Self {
+            storage,
+            chain,
+            epoch: FIRST_EPOCH,
+        };
         let mut frame = Vec::new();
         if log.chain.position != beginning {
             let LogPosition {
@@ -286,11 +299,13 @@ impl<S: Storage> Log<S> {
             } else {
                 None
             };
-            if last.is_none_or(|header| header.crc != log.chain.position.last_crc) {
-                return Err(StorageError::Corrupt(format!(
+            let last = last.filter(|header| header.crc == log.chain.position.last_crc);
+            let last = last.ok_or_else(|| {
+                StorageError::Corrupt(format!(
                     "it doesn't have the frame at byte {last_frame} that the store was made from"
-                )));
-            }
+                ))
+            })?;
+            log.chain.epoch = last.epoch;
         }
         while log.chain.position.offset < len {
             let offset = log.chain.position.offset;
@@ -309,7 +324,21 @@ impl<S: Storage> Log<S> {
             log.chain.replay_frame(&header, &frame, replay)?;
             replay.end_frame(log.chain.position)?;
         }
+        log.epoch = log.chain.epoch.max(FIRST_EPOCH);
         Ok(log)
+    }
+
+    /// Sets the epoch of new frames. There must not be a later one in the log, because then another
+    /// node has had the shard since.
+    pub fn set_epoch(&mut self, epoch: u64) -> Result<(), StorageError> {
+        if epoch < self.epoch {
+            return Err(StorageError::Corrupt(format!(
+                "it goes on to epoch {}, but this node has the shard with epoch {epoch}",
+                self.epoch
+            )));
+        }
+        self.epoch = epoch;
+        Ok(())
     }
 
     /// Reads the frame at `offset` into `frame`, or returns `None` if it is not intact.
@@ -400,7 +429,7 @@ impl<S: Storage> Log<S> {
             let payload_len = (frame.len() - FRAME_HEADER_LEN) as u32;
             frame[0..4].copy_from_slice(&FRAME_MAGIC);
             frame[4..8].copy_from_slice(&payload_len.to_le_bytes());
-            frame[8..16].copy_from_slice(&EPOCH.to_le_bytes());
+            frame[8..16].copy_from_slice(&self.epoch.to_le_bytes());
             frame[16..24].copy_from_slice(&self.chain.position.next_lsn.to_le_bytes());
             frame[24..28].copy_from_slice(&(chunk.len() as u32).to_le_bytes());
             frame[28..32].copy_from_slice(&self.chain.position.last_crc.to_le_bytes());
@@ -425,6 +454,7 @@ impl<S: Storage> Log<S> {
                 last_crc: crc,
                 last_at: chunk.last().expect("it is not empty").at,
             };
+            self.chain.epoch = self.epoch;
         }
         Ok(())
     }
@@ -572,13 +602,44 @@ mod tests {
     /// An intact frame from a future version must be refused, not cut off as torn.
     #[test]
     fn unsupported_header_values_are_refused() {
-        assert!(open(with_last_header(8, &EPOCH.to_le_bytes())).is_ok());
+        assert!(open(with_last_header(8, &FIRST_EPOCH.to_le_bytes())).is_ok());
         for bytes in [
-            with_last_header(8, &2u64.to_le_bytes()),
+            with_last_header(8, &0u64.to_le_bytes()),
             with_last_header(24, &0u32.to_le_bytes()),
             with_last_header(34, &1u16.to_le_bytes()),
         ] {
             assert!(matches!(open(bytes), Err(StorageError::Corrupt(_))));
+        }
+    }
+
+    #[test]
+    fn epochs_never_go_back() {
+        let disk = MemDisk::default();
+        Log::create(&mut disk.clone(), &ID).unwrap();
+        let mut positions = Vec::new();
+        for epoch in [1, 1, 3] {
+            // Opened from different places, because the store has the first frames later.
+            let start = positions.last().copied();
+            let mut log = Log::open(disk.clone(), &ID, start, &mut ignore).unwrap();
+            log.set_epoch(epoch).unwrap();
+            log.append(&[entry(1 + positions.len() as u64)]).unwrap();
+            positions.push(log.position());
+        }
+        for start in [None, Some(positions[1]), Some(positions[2])] {
+            let mut log = Log::open(disk.clone(), &ID, start, &mut ignore).unwrap();
+            assert!(log.set_epoch(2).is_err());
+            // Without a new one, it goes on with the last.
+            assert_eq!(log.epoch, 3);
+        }
+
+        // A frame of an older epoch behind the others. `Log` doesn't write one.
+        let mut log = Log::open(disk.clone(), &ID, None, &mut ignore).unwrap();
+        log.epoch = 2;
+        log.append(&[entry(9)]).unwrap();
+        for start in [None, Some(positions[2])] {
+            let bytes = MemDisk::with_bytes(disk.bytes());
+            let result = Log::open(bytes, &ID, start, &mut ignore);
+            assert!(matches!(result, Err(StorageError::Corrupt(_))));
         }
     }
 
@@ -591,7 +652,7 @@ mod tests {
             let mut fake = vec![0; FRAME_HEADER_LEN];
             fake[0..4].copy_from_slice(&FRAME_MAGIC);
             fake[4..8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-            fake[8..16].copy_from_slice(&EPOCH.to_le_bytes());
+            fake[8..16].copy_from_slice(&FIRST_EPOCH.to_le_bytes());
             fake[16..24].copy_from_slice(&1_000u64.to_le_bytes());
             fake[24..28].copy_from_slice(&u32::from(!payload.is_empty()).to_le_bytes());
             fake[32..34].copy_from_slice(&ID.shard.0.to_le_bytes());

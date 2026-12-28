@@ -148,6 +148,14 @@ impl MemDisk {
         }
         disk.synced = disk.bytes.len();
     }
+
+    /// Takes back what was written, although it was synced.
+    fn cut(&self, len: usize) {
+        let mut disk = lock(&self.0);
+        disk.bytes.truncate(len);
+        disk.synced = len;
+        disk.forgotten = 0..0;
+    }
 }
 
 impl Storage for MemDisk {
@@ -414,6 +422,8 @@ struct Cluster {
     shards: Vec<Shard<MemDisk, Token>>,
     inboxes: Vec<VecDeque<Input<Token>>>,
     recovered: Vec<bool>,
+    /// Goes up when a shard is replaced.
+    epochs: Vec<u64>,
     sent: Vec<Transaction>,
     unanswered: HashMap<Token, Transaction>,
     answers: HashMap<Token, Result<CommitReceipt, Reject>>,
@@ -470,6 +480,7 @@ impl Cluster {
             shards: Vec::new(),
             inboxes: Vec::new(),
             recovered: Vec::new(),
+            epochs: vec![1; shard_count],
             sent: Vec::new(),
             unanswered: HashMap::new(),
             answers: HashMap::new(),
@@ -505,6 +516,7 @@ impl Cluster {
             &self.identity(i),
             self.memory,
         )?;
+        shard.set_epoch(self.epochs[i])?;
         shard.set_first_pace(|| Pace::rows(1));
         Ok(shard)
     }
@@ -720,16 +732,13 @@ impl Cluster {
     /// Lets one shard handle part of its inbox.
     fn step(&mut self, shard: usize, limit: u64) -> Result<(), StorageError> {
         if !self.recovered[shard] {
-            let outputs = self.shards[shard].recover()?;
+            self.shards[shard].recover()?;
+            let outputs = self.shards[shard].confirm();
             self.recovered[shard] = true;
             self.deliver(shard, outputs);
         }
-        let available = self.inboxes[shard].len();
-        let n = available.min(1 + self.rng.below(limit) as usize);
-        let inputs: Vec<_> = self.inboxes[shard].drain(..n).collect();
-        // Wall clocks sometimes go back, and each shard's is off by a different amount.
-        self.now = self.now + self.rng.below(50) - 10;
-        let outputs = self.shards[shard].step(inputs, self.now + 5_000 * shard as u64)?;
+        self.handle(shard, limit)?;
+        let outputs = self.shards[shard].confirm();
         self.check_limits(shard);
         self.deliver(shard, outputs);
         self.shards[shard].maintain()?;
@@ -740,6 +749,16 @@ impl Cluster {
             self.shards[shard].read_on(&Pace::rows(1 + self.rng.below(3) as u32));
         }
         Ok(())
+    }
+
+    /// Lets one shard handle part of its inbox, but doesn't confirm that.
+    fn handle(&mut self, shard: usize, limit: u64) -> Result<(), StorageError> {
+        let available = self.inboxes[shard].len();
+        let n = available.min(1 + self.rng.below(limit) as usize);
+        let inputs: Vec<_> = self.inboxes[shard].drain(..n).collect();
+        // Wall clocks sometimes go back, and each shard's is off by a different amount.
+        self.now = self.now + self.rng.below(50) - 10;
+        self.shards[shard].handle(inputs, self.now + 5_000 * shard as u64)
     }
 
     fn check_limits(&self, shard: usize) {

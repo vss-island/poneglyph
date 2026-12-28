@@ -31,7 +31,7 @@ has returned.
 | --- | --- | --- |
 | 0 | 4 | `PGFR` |
 | 4 | 4 | Payload length, at most 1 MiB |
-| 8 | 8 | Epoch, always 1 for now |
+| 8 | 8 | Epoch, from 1. It never goes back within a log |
 | 16 | 8 | Position of the first record |
 | 24 | 4 | Number of records, at least 1 |
 | 28 | 4 | Checksum of the previous frame, or of the file header |
@@ -43,7 +43,11 @@ has returned.
 The checksum includes the database id because clients choose most bytes of a transfer. Without it,
 they could hide a complete frame in one and make recovery take it for real history.
 
-An intact frame with an unknown epoch, a count of 0 or bytes 34 and 35 set is refused.
+The epoch goes up by one whenever the shard moves to another node, so it says in which stay of the shard
+the frame was written. Older versions always wrote 1, and refuse a log with any other number.
+
+An intact frame with an epoch of 0 or lower than in the frame before it, a count of 0, or bytes 34 and 35
+set is refused. So is a log with a higher epoch than the one that the node has the shard with.
 
 A record's position is a count that starts at 1 for each shard. It is not a byte offset, so it stays
 the same if a log is trimmed, moved or merged with others.
@@ -164,4 +168,4 @@ frame and what follows it.
 ## Prepared for replication
 
 Replicas can copy frames unchanged and compare the checksum chain to find where two logs differ. The
-epoch is reserved for the leader's term. None of this is implemented yet.
+epoch will also be the leader's term. None of this is implemented yet.

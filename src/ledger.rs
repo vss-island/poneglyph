@@ -17,7 +17,7 @@ use crate::cluster::Cluster;
 use crate::cluster::link::{self, Link, Network};
 use crate::cluster::moving::MoverThreads;
 use crate::cluster::node_file::{self, LogEnd, NodeFile, OwnFile};
-use crate::log::{FILE_HEADER_LEN, Log, LogIdentity};
+use crate::log::{FILE_HEADER_LEN, FIRST_EPOCH, Log, LogIdentity};
 use crate::question::{Answer, Question};
 use crate::shard::{Shard, recover_all};
 use crate::storage::{FsDirectory, StorageError, sync_dir};
@@ -210,15 +210,20 @@ impl Ledger {
         let node_file = own_node_file(dir, &manifest, node.as_ref())?;
         let own_shards = match &node_file {
             Some(file) => file.running(),
-            None => (0..manifest.shard_count).map(|n| (ShardId(n), 1)).collect(),
+            None => (0..manifest.shard_count)
+                .map(|n| (ShardId(n), FIRST_EPOCH))
+                .collect(),
         };
 
         // Open every log before starting any thread, so a damaged one leaves nothing running.
         let part = memory.unwrap_or_else(|| memory_per_shard(own_shards.len()));
-        let shards = own_shards
-            .iter()
-            .map(|(shard, _)| open_shard(dir, &manifest, *shard, part));
-        let mut shards = shards.collect::<Result<Vec<_>, _>>()?;
+        let shards = own_shards.iter().map(|(id, epoch)| {
+            let mut shard = open_shard(dir, &manifest, *id, part)?;
+            let set = shard.set_epoch(*epoch);
+            set.map_err(|e| storage_error(dir, *id, e))?;
+            Ok(shard)
+        });
+        let mut shards = shards.collect::<Result<Vec<_>, Error>>()?;
         recover_all(&mut shards).map_err(|(shard, e)| storage_error(dir, shard, e))?;
 
         let links = node.iter().flat_map(|(cluster, own, _)| {

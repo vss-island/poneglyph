@@ -330,6 +330,22 @@ impl Cluster {
             .retain(|_, t| t.coordinator(shard_count).0 as usize != shard);
     }
 
+    /// Lets a shard handle something, but takes that back. That is what happens if the node with the
+    /// shard gets cut off, and another one goes on with a copy that doesn't have the last batch.
+    /// Returns whether there was a record in it.
+    pub fn replace(&mut self, shard: usize) -> bool {
+        let len = self.disks[shard].bytes().len();
+        let result = match self.recovered[shard] {
+            true => self.handle(shard, 5),
+            false => self.shards[shard].recover(),
+        };
+        let has_records = result.is_ok() && self.disks[shard].bytes().len() > len;
+        self.disks[shard].cut(len);
+        self.epochs[shard] += 1;
+        self.restart(shard);
+        has_records
+    }
+
     /// Lets everything finish on a network that works again.
     pub fn settle(&mut self) {
         let mut rounds = 0;
@@ -356,7 +372,7 @@ impl Cluster {
 #[test]
 fn a_bad_network_and_single_restarts_do_no_harm() {
     let (mut restarts, mut payments, mut acknowledged, mut lost) = (0, 0, 0, 0);
-    let (mut reads, mut snapshots, mut ends) = (0, 0, 0);
+    let (mut reads, mut snapshots, mut ends, mut taken_back) = (0, 0, 0, 0);
     for seed in seeds(400) {
         println!("seed {seed}"); // Shown only if the test fails.
         let shards = 2 + seed as usize % 3;
@@ -402,6 +418,11 @@ fn a_bad_network_and_single_restarts_do_no_harm() {
                     });
                 }
                 14..16 => auditor.act(&mut c),
+                16 if c.rng.below(2) == 0 => {
+                    taken_back += usize::from(c.replace(shard));
+                    restarts += 1;
+                    away.retain(|(told, _)| *told != shard);
+                }
                 13 if !notices => c.submit_read(),
                 _ => {
                     if c.step(shard, 5).is_err() {
@@ -429,9 +450,10 @@ fn a_bad_network_and_single_restarts_do_no_harm() {
         reads += c.reads.load(Ordering::Relaxed);
     }
     println!("{restarts} restarts, {lost} disturbances, {payments} payments passed on");
+    println!("{taken_back} batches taken back");
     println!("{acknowledged} transfers, {reads} reads, {snapshots} scans of a shard");
     // Guards against a change that quietly stops this from testing anything.
-    assert!(restarts > 1_000 && lost > 10_000 && payments > 2_000);
+    assert!(restarts > 1_000 && lost > 10_000 && payments > 2_000 && taken_back > 500);
     assert!(acknowledged > 10_000 && reads > 1_000 && snapshots > 15_000 && ends > 5_000);
 }
 
