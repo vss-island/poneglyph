@@ -4,7 +4,9 @@ mod common;
 
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -77,7 +79,7 @@ fn a_connection_runs_scripts_and_statements() {
     let time = "SELECT 1 WHERE $1 < now()";
     assert_eq!(
         code(a.query(time, &[Value::Timestamptz(i64::MAX)])),
-        "22003"
+        "22008"
     );
     // A parameter is never SQL.
     let evil = Value::from("x'; DELETE FROM t; --");
@@ -404,4 +406,28 @@ fn history_and_past_balances_come_from_disk() {
         Err(Error::Corrupt { path, .. }) => assert_eq!(path, log),
         other => panic!("{other:?}"),
     }
+}
+
+/// A process that starts another one shares its open files with it for a moment. The lock must not
+/// stay for that long after the database is closed.
+#[test]
+fn a_closed_database_opens_at_once_while_the_process_starts_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    drop(Database::create(&path, 1).unwrap());
+    let is_done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| {
+                while !is_done.load(Ordering::Relaxed) {
+                    let me = env!("CARGO_BIN_EXE_poneglyph");
+                    let help = Command::new(me).arg("--help").output();
+                    assert!(help.unwrap().status.success());
+                }
+            });
+        }
+        let failed = (0..300).find_map(|_| Database::open(&path).err());
+        is_done.store(true, Ordering::Relaxed);
+        assert!(failed.is_none(), "{failed:?}");
+    });
 }
