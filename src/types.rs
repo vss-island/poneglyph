@@ -10,7 +10,6 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::numbers::{RowPlace, StepNumber, TableNumber, Time};
-use crate::sql::addition::Addition;
 use crate::sql::change::Step;
 use crate::store::Direction;
 
@@ -52,7 +51,8 @@ impl RowRange {
     }
 }
 
-/// One change in a [`Transaction`].
+/// One change in a [`Transaction`], as a client asks for it. The log has a
+/// [`LoggedWrite`](crate::record::LoggedWrite) instead.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Write {
     InsertRow {
@@ -67,15 +67,9 @@ pub(crate) enum Write {
         /// `None` if there is no row afterwards.
         value: Option<Arc<[u8]>>,
     },
-    /// Adds to numbers in the row that is there when the transaction is posted. Shards make this out of an
-    /// [`Self::Update`], and clients never send it.
-    Add {
-        key: RowKey,
-        additions: Vec<Addition>,
-    },
-    /// Changes the row that is there at the commit, whichever version that is. The shard turns this into a
-    /// [`Self::ChangeRow`] or [`Self::Add`] before it writes or holds anything, so no log ever has it.
-    /// Fails if a step doesn't apply to the row any more, or if there is no row.
+    /// Changes the row that is there at the commit, whichever version that is. The shard works out what
+    /// comes of it before it writes or holds anything. Fails if a step doesn't apply to the row any more,
+    /// or if there is no row.
     Update {
         key: RowKey,
         /// What to do with the row, one after another. The numbers are those in

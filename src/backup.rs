@@ -38,10 +38,10 @@ use crate::log::{
     Chain, FILE_HEADER_LEN, Ignore, Log, LogIdentity, LogPosition, MAX_PAYLOAD, Replay,
 };
 use crate::numbers::{Lsn, ShardCount, Time};
-use crate::record::{Entry, Record, take};
+use crate::record::{Entry, LoggedWrite, Record, take};
 use crate::sql::value::{Type, Value};
 use crate::storage::{StorageError, sync_dir};
-use crate::types::{Error, ShardId, Write as Change};
+use crate::types::{Error, ShardId};
 
 /// The file that makes a folder a backup.
 const NAME: &str = "BACKUP";
@@ -699,7 +699,7 @@ impl Replay for Kept {
             self.bytes += write.encoded_len();
             // Programs from before there were backups could give a row an earlier time than its table, if
             // the clocks of two shards differed. The next table would get the same number.
-            if let Change::InsertRow { key, .. } | Change::ChangeRow { key, .. } = write
+            if let LoggedWrite::InsertRow { key, .. } | LoggedWrite::ChangeRow { key, .. } = write
                 && key.table.get() as usize >= self.tables
             {
                 return Err(StorageError::Corrupt(format!(

@@ -155,7 +155,7 @@ mod tests {
     use super::*;
     use crate::log::{LogIdentity, Replay};
     use crate::numbers::{AttemptNumber, Lsn, RowPlace, ShardCount, StepNumber, TableNumber};
-    use crate::record::{Entry, Record};
+    use crate::record::{Entry, LoggedWrite, Record};
     use crate::sim::{MemDirectory, Rng};
     use crate::sql::addition::load_row;
     use crate::sql::catalog::encode_row;
@@ -251,7 +251,7 @@ mod tests {
                 made: Vec::new(),
             };
             let value = encode_row(&[Value::Int(START), Value::Int(0), Value::Int(0)]);
-            let writes = vec![Write::InsertRow { key: key(), value }];
+            let writes = vec![LoggedWrite::InsertRow { key: key(), value }];
             t.write(Record::Applied { writes });
             let mut open = BTreeMap::new();
             // What reads have seen, with their time. Nothing may change that later.
@@ -325,8 +325,9 @@ mod tests {
                     _ => {
                         let at = t.state.latest_time(Some(&key())).min(t.clock);
                         // A read waits for the holds that will replace the row.
-                        let replaces =
-                            |hold: &&Hold| matches!(hold.writes[..], [Write::ChangeRow { .. }]);
+                        let replaces = |hold: &&Hold| {
+                            matches!(hold.writes[..], [LoggedWrite::ChangeRow { .. }])
+                        };
                         let holds = t.state.holds();
                         let waits = holds.values().any(replaces);
                         if waits || !t.state.has_rows_at(at) {
