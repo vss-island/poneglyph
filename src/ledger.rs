@@ -252,7 +252,7 @@ impl Ledger {
     /// epoch. `None` if it wasn't open yet. A time in the future gives the totals of now.
     ///
     /// This is one lookup, however long the account's history is. The answer for a time in the past
-    /// never changes, as long as the machine's clock isn't set back.
+    /// never changes.
     pub fn totals_at(&self, id: AccountId, at: u64) -> Result<Option<Totals>, Error> {
         self.read(self.shard_of(id), Scope::Past(id, at), move |state| {
             state.totals_at(id, at)
@@ -291,6 +291,30 @@ impl Ledger {
                 result.map_err(|e| storage_error(&self.dir, shard, e))
             }
             Err(_) => Err(self.unavailable(shard)),
+        }
+    }
+
+    /// The time of now for a [`Scope::Snapshot`] of all shards. It is not before anything that was
+    /// confirmed until now.
+    pub(crate) fn snapshot(&self) -> Result<u64, Error> {
+        let (channel, replies) = channel();
+        let mut waiting: BTreeSet<_> = (0..self.shard_count()).map(ShardId).collect();
+        for shard in &waiting {
+            let (shard, channel) = (*shard, channel.clone());
+            let tell = Box::new(move |clock| {
+                let _ = channel.send((shard, clock));
+            });
+            self.actors.send(shard, Input::Clock(tell));
+        }
+        drop(channel);
+        let mut latest = 0;
+        for (shard, clock) in replies {
+            waiting.remove(&shard);
+            latest = latest.max(clock);
+        }
+        match waiting.first() {
+            Some(shard) => Err(self.unavailable(*shard)),
+            None => Ok(latest),
         }
     }
 

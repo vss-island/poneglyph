@@ -135,6 +135,11 @@ A read sees every transaction that was confirmed before the read was sent. So do
 that any client has seen arrive can be spent at once. Money that another payment holds counts as
 spent until that payment is decided.
 
+A `SELECT` that looks at every shard sees all of them at the same instant, so `sum(balance)` over all
+accounts of a ledger is always zero. It leaves out transfers that are posted while it runs. The clocks
+of the shards don't have to agree for that, and `src/shard.rs` describes how it works. Only the pending
+amounts are those of the moment at which each shard answers.
+
 The log is the truth, and each shard also has a store, which is a small log-structured merge tree.
 New transfers, rows and account history collect in memory, go to disk as sorted files when there are
 enough, and are merged into bigger files bit by bit. Opening a database loads the accounts from the
@@ -189,8 +194,6 @@ the shard that has the answer. The transfers of one account come from its histor
 - A transaction across shards needs three disk syncs, one after another, before the caller gets its
   answer. Within a shard it needs one.
 - A transaction can write 768 KiB, which is about 12,000 transfers.
-- Reads on different shards don't look at the same instant, so sums over many accounts are only exact
-  while nothing is being posted.
 - If a shard's disk fails, that shard stops until the ledger is reopened. The others carry on. If only
   a query can't read something, that query gets an error and the shard carries on.
 - If the last frame of a log is damaged, it looks the same as a write that a crash cut short, so it

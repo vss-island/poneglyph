@@ -84,8 +84,7 @@ impl Write {
 ///
 /// Timestamps are nanoseconds since the Unix epoch and strictly increase within a log. A shard also
 /// moves its clock past every timestamp it receives in a message, so an effect is always later than
-/// its cause, even across shards. Consistent reads across shards will need this, and it can't be
-/// added to history afterwards.
+/// its cause, even across shards. Reads of all shards at one time depend on this.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Entry {
     pub at: u64,
@@ -137,6 +136,9 @@ pub(crate) enum Record {
     Posted { attempt: Attempt, posted_at: u64 },
     /// A participant releases its part.
     Released { attempt: Attempt },
+    /// After a restart, the shard makes no record with a timestamp up to `until`. A read may have
+    /// looked at a time up to there, and nothing can be posted before that any more.
+    Ceiling { until: u64 },
 }
 
 impl Record {
@@ -184,6 +186,10 @@ impl Record {
                 out.push(7);
                 put_attempt(out, *attempt);
             }
+            Self::Ceiling { until } => {
+                out.push(8);
+                out.extend(until.to_le_bytes());
+            }
         }
     }
 
@@ -220,6 +226,9 @@ impl Record {
             },
             7 => Self::Released {
                 attempt: take_attempt(input)?,
+            },
+            8 => Self::Ceiling {
+                until: u64::from_le_bytes(take(input)?),
             },
             _ => return None,
         })
@@ -407,6 +416,7 @@ mod tests {
                 posted_at: 10,
             },
             Record::Released { attempt },
+            Record::Ceiling { until: 12 },
         ]
         .map(|record| Entry { at: 11, record });
         let mut bytes = Vec::new();
