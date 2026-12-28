@@ -31,6 +31,12 @@ tempfile = "3"
 tokio = { version = "1", features = ["macros"] }
 tokio-postgres = { version = "0.7.19", features = ["with-uuid-1"] }
 
+# Compares the server with Postgres. `cargo bench -- --help` explains it.
+[[bench]]
+name = "postgres"
+path = "benches/postgres/main.rs"
+harness = false
+
 # The simulation runs thousands of crashes, so give tests some optimization.
 [profile.test]
 opt-level = 1

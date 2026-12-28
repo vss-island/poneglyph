@@ -1,0 +1,261 @@
+//! Compares Poneglyph with a Postgres on the same machine. Run it with `cargo bench`.
+//!
+//! Both are used in the same way: clients on local connections that each send one prepared
+//! statement, wait until it is on disk, and send the next. At the end, the number of transfers in
+//! the database must be the number of confirmed ones, and all balances must add up to zero.
+
+mod client;
+mod systems;
+mod workload;
+
+use std::io;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use client::Client;
+use systems::{Kind, Server};
+use workload::{Rng, Uuid, WORKLOADS, Workload};
+
+const HELP: &str = "\
+Usage: cargo bench -- [options]
+
+Options:
+  --seconds <number>    How long to measure each line (default 5)
+  --clients <numbers>   Numbers of connections to try (default 1,32,128)
+  --only <names>        Only these workloads, for example one-shard,across-50
+  --system <name>       Only poneglyph or only postgres
+  --shards <number>     Shards of Poneglyph (default: one for each CPU, but at least 2)
+  --accounts <number>   Accounts in the ledger (default 100000)
+  --dir <directory>     Where the databases go. It must be on a real disk.
+  --postgres <directory>  Where initdb and postgres are (default /usr/lib/postgresql/16/bin)
+
+PONEGLYPH_BENCH_PROGRAM can name another build of the server, to compare the two.";
+
+struct Options {
+    seconds: f64,
+    clients: Vec<usize>,
+    only: Option<Vec<String>>,
+    systems: Vec<Kind>,
+    shards: u16,
+    accounts: usize,
+    dir: PathBuf,
+    postgres: PathBuf,
+}
+
+fn options() -> Result<Option<Options>, String> {
+    let cpus = thread::available_parallelism().map_or(1, usize::from);
+    let mut options = Options {
+        seconds: 5.0,
+        clients: vec![1, 32, 128],
+        only: None,
+        systems: vec![Kind::Postgres, Kind::Poneglyph],
+        shards: cpus.clamp(2, 1024) as u16,
+        accounts: 100_000,
+        dir: env!("CARGO_TARGET_TMPDIR").into(),
+        postgres: "/usr/lib/postgresql/16/bin".into(),
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(name) = args.next() {
+        match name.as_str() {
+            "--bench" => continue, // Cargo adds this.
+            "--help" => return Ok(None),
+            _ => {}
+        }
+        let value = args.next().ok_or(format!("{name} needs a value"))?;
+        let wrong = |_| format!("{name} can't be {value}");
+        let list = || value.split(',').map(str::to_string);
+        match name.as_str() {
+            "--seconds" => options.seconds = value.parse().map_err(|_| wrong(()))?,
+            "--clients" => {
+                let clients: Result<_, _> = list().map(|n| n.parse()).collect();
+                options.clients = clients.map_err(|_| wrong(()))?;
+            }
+            "--only" => {
+                let is_known = |name: &String| WORKLOADS.iter().any(|w| w.name == name);
+                if !list().all(|name| is_known(&name)) {
+                    let names = WORKLOADS.map(|w| w.name).join(", ");
+                    return Err(format!("the workloads are {names}"));
+                }
+                options.only = Some(list().collect());
+            }
+            "--system" => {
+                options
+                    .systems
+                    .retain(|s| s.name().eq_ignore_ascii_case(&value));
+                if options.systems.is_empty() {
+                    return Err(wrong(()));
+                }
+            }
+            "--shards" => {
+                options.shards = value.parse().ok().filter(|n| *n > 1).ok_or(wrong(()))?;
+            }
+            "--accounts" => options.accounts = value.parse().map_err(|_| wrong(()))?,
+            "--dir" => options.dir = value.into(),
+            "--postgres" => options.postgres = value.into(),
+            _ => return Err(format!("there is no option {name}")),
+        }
+    }
+    if options.accounts < 2 * usize::from(options.shards) {
+        return Err("there must be at least two accounts for each shard".into());
+    }
+    Ok(Some(options))
+}
+
+const WARMING_UP: u8 = 0;
+const MEASURING: u8 = 1;
+const DONE: u8 = 2;
+
+struct Measured {
+    /// How long each statement took, in microseconds, sorted.
+    times: Vec<u32>,
+    /// All transfers that were confirmed, including those while warming up.
+    confirmed: u64,
+    seconds: f64,
+    server_cpu: f64,
+}
+
+fn measure(
+    server: &Server,
+    workload: &Workload,
+    accounts: &[Uuid],
+    options: &Options,
+    clients: usize,
+    seed: u64,
+) -> io::Result<Measured> {
+    let phase = AtomicU8::new(WARMING_UP);
+    let statement = server.kind.statement(workload.batch);
+    let connections = (0..clients).map(|_| {
+        let mut client = Client::connect(server.address)?;
+        client.prepare(&statement)?;
+        Ok(client)
+    });
+    let connections = connections.collect::<io::Result<Vec<_>>>()?;
+    thread::scope(|scope| {
+        let run = |mut client: Client, mut rng: Rng| {
+            let phase = &phase;
+            move || {
+                let mut times = Vec::new();
+                let mut confirmed = 0;
+                loop {
+                    let before = phase.load(Ordering::Relaxed);
+                    if before == DONE {
+                        return Ok((times, confirmed));
+                    }
+                    let postings = (0..workload.batch)
+                        .map(|_| workload.next(accounts, options.shards, &mut rng));
+                    let params = server.kind.parameters(&postings.collect::<Vec<_>>());
+                    let start = Instant::now();
+                    let reply = client.execute(params.iter().map(Vec::as_slice))?;
+                    let time = start.elapsed();
+                    if let Some(error) = reply.error {
+                        phase.store(DONE, Ordering::Relaxed);
+                        return Err(io::Error::other(error));
+                    }
+                    confirmed += workload.batch as u64;
+                    if before == MEASURING && phase.load(Ordering::Relaxed) == MEASURING {
+                        times.push(time.as_micros() as u32);
+                    }
+                }
+            }
+        };
+        let threads: Vec<_> = connections
+            .into_iter()
+            .enumerate()
+            .map(|(i, client)| scope.spawn(run(client, Rng(seed << 32 | i as u64))))
+            .collect();
+        let next =
+            |from, to| phase.compare_exchange(from, to, Ordering::Relaxed, Ordering::Relaxed);
+        thread::sleep(Duration::from_secs(1));
+        let before = server.cpu_times();
+        let start = Instant::now();
+        let _ = next(WARMING_UP, MEASURING);
+        thread::sleep(Duration::from_secs_f64(options.seconds));
+        let _ = next(MEASURING, DONE);
+        let seconds = start.elapsed().as_secs_f64();
+        let after = server.cpu_times().into_iter();
+        let server_cpu = after
+            .map(|(id, time)| time - before.get(&id).unwrap_or(&0.0))
+            .sum();
+        let mut all = Measured {
+            times: Vec::new(),
+            confirmed: 0,
+            seconds,
+            server_cpu,
+        };
+        for thread in threads {
+            let (times, confirmed) = thread.join().expect("a client panicked")?;
+            all.times.extend(times);
+            all.confirmed += confirmed;
+        }
+        all.times.sort_unstable();
+        Ok(all)
+    })
+}
+
+fn run(options: &Options) -> io::Result<()> {
+    println!(
+        "| Workload | Clients | System | Transfers/s | Median | 99% | Server CPU per transfer |"
+    );
+    println!("| --- | ---: | --- | ---: | ---: | ---: | ---: |");
+    let is_wanted = |w: &&Workload| {
+        let only = options.only.as_ref();
+        only.is_none_or(|only| only.iter().any(|name| name == w.name))
+    };
+    for workload in WORKLOADS.iter().filter(is_wanted) {
+        for kind in &options.systems {
+            // A new database each time, so that no line depends on the ones before.
+            let server = Server::start(*kind, &options.dir, options.shards, &options.postgres)?;
+            let accounts = workload::accounts(options.accounts, options.shards, &mut Rng(1));
+            let mut client = Client::connect(server.address)?;
+            kind.open_accounts(&mut client, &accounts)?;
+            let mut confirmed = 0;
+            for (clients, seed) in options.clients.iter().zip(1..) {
+                let measured = measure(&server, workload, &accounts, options, *clients, seed)?;
+                confirmed += measured.confirmed;
+                let count = measured.times.len();
+                if count == 0 {
+                    return Err(io::Error::other("nothing was confirmed in time"));
+                }
+                let transfers = (count * workload.batch) as f64;
+                println!(
+                    "| {} | {clients} | {} | {:.0} | {:.2} ms | {:.2} ms | {:.1} µs |",
+                    workload.name,
+                    kind.name(),
+                    transfers / measured.seconds,
+                    f64::from(measured.times[count / 2]) / 1000.0,
+                    f64::from(measured.times[count * 99 / 100]) / 1000.0,
+                    measured.server_cpu * 1e6 / transfers,
+                );
+            }
+            let (count, sum) = kind.totals(&mut client)?;
+            if count != confirmed || sum != "0" {
+                let name = kind.name();
+                return Err(io::Error::other(format!(
+                    "{name} has {count} transfers and balances of {sum}, but confirmed {confirmed}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let result = match options() {
+        Ok(None) => {
+            println!("{HELP}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(Some(options)) => run(&options).map_err(|e| e.to_string()),
+        Err(e) => Err(format!("{e}\n\n{HELP}")),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}

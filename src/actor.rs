@@ -42,6 +42,8 @@ pub(crate) enum ReplyTo {
         index: usize,
         channel: Sender<(usize, CommitResult)>,
     },
+    /// A client of this node that waits for nothing else, and that blocks no thread meanwhile.
+    Task(oneshot::Sender<CommitResult>),
     /// Another node.
     Node(Responder),
 }
@@ -51,6 +53,9 @@ impl ReplyTo {
         match self {
             Self::Here { index, channel } => {
                 let _ = channel.send((index, result));
+            }
+            Self::Task(channel) => {
+                let _ = channel.send(result);
             }
             Self::Node(responder) => responder.respond(Response::Commit(result)),
         }
@@ -346,39 +351,33 @@ impl Places {
         }
     }
 
-    /// Commits a transaction on the shard that must coordinate it. If the shard has stopped, the
-    /// channel is dropped without an answer.
-    pub fn commit(
-        &self,
-        shard: ShardId,
-        transaction: Transaction,
-        index: usize,
-        channel: Sender<(usize, CommitResult)>,
-    ) {
+    /// Commits a transaction on the shard that must coordinate it. If the shard has stopped,
+    /// `reply_to` is dropped without an answer.
+    pub fn commit(&self, shard: ShardId, transaction: Transaction, reply_to: ReplyTo) {
         let place = &self.read()[usize::from(shard.0)];
         match &place.at {
             // A shard that has failed drops the message, and then the client hears why.
             At::Here(_) if place.is_running || place.failure.is_some() => {
                 place.send(Input::Commit {
-                    reply_to: ReplyTo::Here { index, channel },
+                    reply_to,
                     transaction,
                 })
             }
             // Not worth sending, and it may not even fit into a message.
             At::Node(_) if is_too_large(&transaction) => {
-                let _ = channel.send((index, Err(Reject::TransactionTooLarge)));
+                reply_to.reply(Err(Reject::TransactionTooLarge));
             }
             At::Node(link) if place.is_running => {
                 let on_response = move |response| {
                     if let Response::Commit(result) = response {
-                        let _ = channel.send((index, result));
+                        reply_to.reply(result);
                     }
                 };
                 link.ask(shard, Request::Commit(transaction), Box::new(on_response));
             }
             _ => {
                 // Nothing was sent, so nothing can have happened.
-                let _ = channel.send((index, Err(Reject::ShardUnavailable(shard))));
+                reply_to.reply(Err(Reject::ShardUnavailable(shard)));
             }
         }
     }

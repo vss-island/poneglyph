@@ -2,10 +2,15 @@
 //!
 //! Writes are kept until COMMIT and then sent to the ledger together. So a transaction never holds
 //! up others while its client thinks, and problems such as a missing account show up at COMMIT.
+//!
+//! A session runs on the threads of the server's runtime. Waiting for a commit blocks none of them,
+//! so that thousands of clients can wait for the same disk sync at little cost.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use tokio::task::block_in_place;
 
 use super::catalog::{Table, TableId};
 use super::error::{SqlError, code};
@@ -131,12 +136,8 @@ impl Session {
         }
     }
 
-    /// Runs `f`, which fails the transaction if it fails.
-    fn guard<T>(
-        &mut self,
-        f: impl FnOnce(&mut Self) -> Result<T, SqlError>,
-    ) -> Result<T, SqlError> {
-        let result = f(self);
+    /// Fails the transaction if a part of it failed.
+    fn guard<T>(&mut self, result: Result<T, SqlError>) -> Result<T, SqlError> {
         if result.is_err() {
             self.fail();
         }
@@ -146,43 +147,50 @@ impl Session {
     /// Runs all statements in the text. Also returns the results from before an error.
     ///
     /// Several statements are one transaction, unless they contain BEGIN or COMMIT.
-    pub fn run_script(&mut self, sql: &str) -> (Vec<Outcome>, Option<SqlError>) {
+    pub async fn run_script(&mut self, sql: &str) -> (Vec<Outcome>, Option<SqlError>) {
         let mut outcomes = Vec::new();
-        let result = self.guard(|session| {
-            let statements = plan::parse(sql)?;
-            let several = statements.len() > 1;
-            for statement in &statements {
-                if several && session.transaction.is_none() {
-                    session.transaction = Some(Open::new(true));
-                }
-                let prepared = session.prepare_parsed(Some(statement), &[])?;
-                if !prepared.params.is_empty() {
-                    let message = "there is no parameter $1";
-                    return Err(SqlError::new(code::NO_PARAMETER, message));
-                }
-                outcomes.push(session.run(&prepared, &[])?);
-            }
-            if session.transaction.as_ref().is_some_and(|t| t.implicit) {
-                session.commit()?;
-            }
-            Ok(())
-        });
+        let result = self.run_statements(sql, &mut outcomes).await;
+        let result = self.guard(result);
         if outcomes.is_empty() && result.is_ok() {
             outcomes.push(Outcome::Empty);
         }
         (outcomes, result.err())
     }
 
+    async fn run_statements(
+        &mut self,
+        sql: &str,
+        outcomes: &mut Vec<Outcome>,
+    ) -> Result<(), SqlError> {
+        let statements = plan::parse(sql)?;
+        let several = statements.len() > 1;
+        for statement in &statements {
+            if several && self.transaction.is_none() {
+                self.transaction = Some(Open::new(true));
+            }
+            let prepared = self.prepare_parsed(Some(statement), &[])?;
+            if !prepared.params.is_empty() {
+                let message = "there is no parameter $1";
+                return Err(SqlError::new(code::NO_PARAMETER, message));
+            }
+            outcomes.push(self.run(&prepared, &[]).await?);
+        }
+        if self.transaction.as_ref().is_some_and(|t| t.implicit) {
+            self.commit().await?;
+        }
+        Ok(())
+    }
+
     /// Prepares one statement. `types` are the parameter types that the client knows.
     pub fn prepare(&mut self, sql: &str, types: &[Option<Type>]) -> Result<Prepared, SqlError> {
-        self.guard(|session| {
-            let statements = plan::parse(sql)?;
+        let prepared = plan::parse(sql).and_then(|statements| {
             if statements.len() > 1 {
                 let message = "cannot insert multiple commands into a prepared statement";
                 return Err(SqlError::new(code::SYNTAX, message));
             }
-            session.prepare_parsed(statements.first(), types)
-        })
+            self.prepare_parsed(statements.first(), types)
+        });
+        self.guard(prepared)
     }
 
     fn prepare_parsed(
@@ -197,7 +205,7 @@ impl Session {
             && self.db.has_other_nodes
         {
             // It may have been made on another node.
-            self.db.reload_catalog().map_err(read_error)?;
+            block_in_place(|| self.db.reload_catalog()).map_err(read_error)?;
             params = types.to_vec();
             planned = Some(plan(statement, &self.db.catalog(), &mut params));
         }
@@ -220,11 +228,16 @@ impl Session {
         })
     }
 
-    pub fn execute(&mut self, prepared: &Prepared, params: &[Value]) -> Result<Outcome, SqlError> {
-        self.guard(|session| session.run(prepared, params))
+    pub async fn execute(
+        &mut self,
+        prepared: &Prepared,
+        params: &[Value],
+    ) -> Result<Outcome, SqlError> {
+        let result = self.run(prepared, params).await;
+        self.guard(result)
     }
 
-    fn run(&mut self, prepared: &Prepared, params: &[Value]) -> Result<Outcome, SqlError> {
+    async fn run(&mut self, prepared: &Prepared, params: &[Value]) -> Result<Outcome, SqlError> {
         let Some(plan) = &prepared.plan else {
             return Ok(Outcome::Empty);
         };
@@ -250,7 +263,7 @@ impl Session {
                 Ok(Outcome::Done("ROLLBACK"))
             }
             Plan::Commit => {
-                self.commit()?;
+                self.commit().await?;
                 Ok(Outcome::Done("COMMIT"))
             }
             Plan::Accepted(tag) => Ok(Outcome::Done(tag)),
@@ -273,7 +286,7 @@ impl Session {
                 table,
                 if_not_exists,
             } => {
-                self.create_table(table, *if_not_exists)?;
+                self.create_table(table, *if_not_exists).await?;
                 Ok(Outcome::Done("CREATE TABLE"))
             }
             Plan::Select(select) => {
@@ -286,14 +299,16 @@ impl Session {
                             .hint("Read before you write, or after COMMIT."),
                     );
                 }
-                let rows = select::run(&self.db, select, params, &self.now())?;
+                let now = self.now();
+                // This waits for the shards, and may have many rows to sort.
+                let rows = block_in_place(|| select::run(&self.db, select, params, &now))?;
                 Ok(Outcome::Rows {
                     tag: "SELECT",
                     columns: select.columns.clone(),
                     rows,
                 })
             }
-            Plan::Insert(insert) => self.insert(insert, params),
+            Plan::Insert(insert) => self.insert(insert, params).await,
         }
     }
 
@@ -312,7 +327,7 @@ impl Session {
         Ok(())
     }
 
-    fn create_table(&mut self, table: &Table, if_not_exists: bool) -> Result<(), SqlError> {
+    async fn create_table(&mut self, table: &Table, if_not_exists: bool) -> Result<(), SqlError> {
         self.check_writable("CREATE TABLE")?;
         let name = &table.name;
         let alone = self.transaction.is_none();
@@ -338,12 +353,12 @@ impl Session {
         // A script that creates tables usually goes on to fill them, which takes a table that
         // exists. So unless the script has BEGIN, the table is made at once.
         if open.implicit && first {
-            self.commit()?;
+            self.commit().await?;
         }
         Ok(())
     }
 
-    fn insert(&mut self, insert: &Insert, params: &[Value]) -> Result<Outcome, SqlError> {
+    async fn insert(&mut self, insert: &Insert, params: &[Value]) -> Result<Outcome, SqlError> {
         self.check_writable("INSERT")?;
         let now = self.now();
         let rows = insert::rows(insert, params, &now)?;
@@ -383,7 +398,7 @@ impl Session {
         }
         let mut skipped = HashSet::new();
         if alone {
-            let receipt = self.commit()?;
+            let receipt = self.commit().await?;
             skipped.extend(receipt.duplicates.iter().map(|d| d.index));
         }
         let Some(returning) = &insert.returning else {
@@ -399,7 +414,7 @@ impl Session {
     }
 
     /// Ends the transaction and makes its writes.
-    fn commit(&mut self) -> Result<CommitReceipt, SqlError> {
+    async fn commit(&mut self) -> Result<CommitReceipt, SqlError> {
         let nothing = CommitReceipt {
             posted_at: 0,
             duplicates: Vec::new(),
@@ -413,7 +428,8 @@ impl Session {
         let Open {
             writes, sources, ..
         } = open;
-        let result = self.db.ledger.commit(writes).map_err(|e| {
+        let result = self.db.ledger.commit_async(writes).await;
+        let result = result.map_err(|e| {
             let exists = "duplicate key value violates the primary key of";
             match &e {
                 Error::Rejected(Reject::AlreadyExists(index)) => match &sources[*index] {
@@ -438,7 +454,7 @@ impl Session {
         if result.is_ok() && sources.iter().any(|s| matches!(s, Source::Table(_))) {
             // If this fails, the shard has stopped. The commit still counts, and the next
             // statement will notice.
-            let _ = self.db.reload_catalog();
+            let _ = block_in_place(|| self.db.reload_catalog());
         }
         result
     }
