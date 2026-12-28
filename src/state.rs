@@ -47,11 +47,13 @@ enum Side {
 pub(crate) struct Hold {
     /// The other shards, if this one coordinates.
     pub participants: Vec<ShardId>,
-    /// The timestamp of the coordinator's record.
+    /// When the coordinator started the attempt, by its clock.
     pub prepared_at: u64,
-    /// The timestamp of this shard's own record. The transaction can only be posted later.
+    /// The same for this shard's hold. The transaction can only be posted later.
     pub held_at: u64,
     pub writes: Vec<Write>,
+    /// Whether the log has this hold. If not, this shard coordinates, and a restart calls it off.
+    pub is_logged: bool,
 }
 
 /// Why a check failed.
@@ -123,6 +125,8 @@ pub(crate) struct State {
     store: Store,
     /// The highest [`Record::Ceiling`].
     ceiling: u64,
+    /// The highest [`Record::Attempts`].
+    attempts: u64,
     /// The most log to replay after a restart, in bytes, and how much of the log was there when the
     /// state was last saved.
     max_replay: u64,
@@ -152,6 +156,7 @@ impl State {
             unsettled: BTreeMap::new(),
             store,
             ceiling: 0,
+            attempts: 0,
             max_replay: 4 * memory as u64,
             saved: 0,
         };
@@ -163,7 +168,9 @@ impl State {
         });
         let last_posted = checkpoint.position.last_at;
         let accounts = accounts.map(|a| {
-            let now = a?;
+            let mut now = a?;
+            // These may include holds that were never logged. `load_extra` adds up the others.
+            (now.debits_pending, now.credits_pending) = (0, 0);
             Ok((now.account.id, Known { now, last_posted }))
         });
         let accounts = accounts.collect::<Result<_, StorageError>>()?;
@@ -176,19 +183,22 @@ impl State {
     }
 
     /// Everything that is not in the store as entries: the number of transfers, the ceiling, the
-    /// tables, the holds and the recent history.
+    /// numbers of attempts, the tables, the logged holds and the recent history.
     fn extra(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend(self.transfer_count.to_le_bytes());
         out.extend(self.ceiling.to_le_bytes());
+        out.extend(self.attempts.to_le_bytes());
         out.extend((self.tables.len() as u32).to_le_bytes());
         for table in &self.tables {
             put_bytes(&mut out, table.name.as_bytes());
             put_bytes(&mut out, &table.definition);
             out.extend(table.posted_at.to_le_bytes());
         }
-        out.extend((self.holds.len() as u32).to_le_bytes());
-        for (attempt, hold) in self.holds() {
+        let mut holds = self.holds();
+        holds.retain(|_, hold| hold.is_logged);
+        out.extend((holds.len() as u32).to_le_bytes());
+        for (attempt, hold) in holds {
             put_attempt(&mut out, attempt);
             out.extend((hold.participants.len() as u16).to_le_bytes());
             for shard in &hold.participants {
@@ -217,6 +227,7 @@ impl State {
         let input = &mut input;
         self.transfer_count = u64::from_le_bytes(take(input)?);
         self.ceiling = u64::from_le_bytes(take(input)?);
+        self.attempts = u64::from_le_bytes(take(input)?);
         for _ in 0..u32::from_le_bytes(take(input)?) {
             self.tables.push(Table {
                 name: std::str::from_utf8(take_bytes(input)?).ok()?.into(),
@@ -234,16 +245,9 @@ impl State {
                 prepared_at: u64::from_le_bytes(take(input)?),
                 held_at: u64::from_le_bytes(take(input)?),
                 writes: take_writes(input)?,
+                is_logged: true,
             };
-            // The accounts already count its amounts as pending.
-            for write in &hold.writes {
-                self.held_keys.insert(write.key(), attempt);
-            }
-            for account in self.accounts_of(&hold.writes) {
-                let unsettled = self.unsettled.entry(account).or_default();
-                unsettled.holds.insert((hold.held_at, attempt));
-            }
-            self.holds.insert(attempt, hold);
+            self.add_hold(attempt, hold).ok()?;
         }
         for _ in 0..u32::from_le_bytes(take(input)?) {
             let key = take_bytes(input)?;
@@ -293,6 +297,31 @@ impl State {
         self.ceiling
     }
 
+    /// No attempt of this shard had this number or a higher one, unless the log is from an older
+    /// version. Then the number was the position of a record.
+    pub fn attempts(&self) -> u64 {
+        self.attempts
+    }
+
+    /// Holds this shard's own part of an attempt that it coordinates. The log doesn't have that.
+    pub fn hold_own(&mut self, number: u64, hold: Hold) -> Result<(), StorageError> {
+        let result = self.add_hold(self.own(number), hold);
+        result.map_err(StorageError::Corrupt)
+    }
+
+    /// Ends such a hold without making its changes.
+    pub fn release_own(&mut self, number: u64) -> Result<(), StorageError> {
+        let ended = self.end_hold(self.own(number));
+        ended.map(drop).map_err(StorageError::Corrupt)
+    }
+
+    fn own(&self, number: u64) -> Attempt {
+        Attempt {
+            coordinator: self.shard,
+            number,
+        }
+    }
+
     /// A transfer with an account or its id on this shard.
     pub fn transfer(&self, id: TransferId) -> Result<Option<PostedTransfer>, StorageError> {
         let key = entry::transfer_key(id);
@@ -320,14 +349,16 @@ impl State {
     }
 
     /// Undecided transactions with transfers of this account, oldest first.
+    ///
+    /// Leaves out those that the log doesn't have. This shard decides about them itself.
     pub fn holds_of(&self, account: AccountId) -> impl Iterator<Item = Attempt> {
         let unsettled = self.unsettled.get(&account).into_iter();
         unsettled.flat_map(|u| u.holds.iter().map(|(_, attempt)| *attempt))
     }
 
     /// The posting time of a transaction that this shard coordinated.
-    pub fn committed(&self, hold: Lsn) -> Result<Option<u64>, StorageError> {
-        let found = self.store.get(&entry::decision_key(hold))?.map(|value| {
+    pub fn committed(&self, attempt: u64) -> Result<Option<u64>, StorageError> {
+        let found = self.store.get(&entry::decision_key(attempt))?.map(|value| {
             let at = value.try_into().map(u64::from_le_bytes);
             at.map_err(|_| unreadable("a decision"))
         });
@@ -586,10 +617,6 @@ impl State {
     }
 
     fn change(&mut self, lsn: Lsn, entry: &Entry) -> Result<(), String> {
-        let own = |lsn| Attempt {
-            coordinator: self.shard,
-            lsn,
-        };
         match &entry.record {
             Record::Applied { writes } => self.write_all(writes, entry.at, self.shard),
             Record::Prepared {
@@ -601,8 +628,9 @@ impl State {
                     prepared_at: entry.at,
                     held_at: entry.at,
                     writes: writes.clone(),
+                    is_logged: true,
                 };
-                self.add_hold(own(lsn), hold)
+                self.add_hold(self.own(lsn), hold)
             }
             Record::Held {
                 attempt,
@@ -617,11 +645,12 @@ impl State {
                     prepared_at: *prepared_at,
                     held_at: entry.at,
                     writes: writes.clone(),
+                    is_logged: true,
                 };
                 self.add_hold(*attempt, hold)
             }
             Record::Committed { hold } => {
-                let ended = self.end_hold(own(*hold))?;
+                let ended = self.end_hold(self.own(*hold))?;
                 let key = entry::decision_key(*hold);
                 self.store.put(&key, &entry.at.to_le_bytes());
                 self.write_all(&ended.writes, entry.at, self.shard)?;
@@ -629,7 +658,7 @@ impl State {
                 Ok(())
             }
             Record::Aborted { hold } => {
-                let ended = self.end_hold(own(*hold))?;
+                let ended = self.end_hold(self.own(*hold))?;
                 self.settle(&ended.writes);
                 Ok(())
             }
@@ -646,6 +675,23 @@ impl State {
             }
             Record::Ceiling { until } => {
                 self.ceiling = self.ceiling.max(*until);
+                Ok(())
+            }
+            Record::Decided { attempt, writes } => {
+                // After a restart, the hold is gone.
+                if self.holds.contains_key(&self.own(*attempt)) {
+                    self.end_hold(self.own(*attempt))?;
+                }
+                let key = entry::decision_key(*attempt);
+                if self.store.put(&key, &entry.at.to_le_bytes()) {
+                    return Err(format!("attempt {attempt} was decided twice"));
+                }
+                // This is later than everything here, so it goes to the end of each history even if
+                // that still waits for holds of other shards.
+                self.write_all(writes, entry.at, self.shard)
+            }
+            Record::Attempts { until } => {
+                self.attempts = self.attempts.max(*until);
                 Ok(())
             }
         }
@@ -763,7 +809,10 @@ impl State {
             }
         }
         self.change_held(writes, |pending, amount| pending.checked_add(amount))?;
-        for account in self.accounts_of(writes) {
+        // If only this shard's memory has the hold, its decision will be the newest entry of the log, and
+        // so later than all history until then. Nothing has to wait for it.
+        let logged = hold.is_logged.then(|| self.accounts_of(writes));
+        for account in logged.into_iter().flatten() {
             let unsettled = self.unsettled.entry(account).or_default();
             unsettled.holds.insert((hold.held_at, attempt));
         }
@@ -871,7 +920,8 @@ impl Replay for State {
         let writes = match &entry.record {
             Record::Applied { writes }
             | Record::Prepared { writes, .. }
-            | Record::Held { writes, .. } => &writes[..],
+            | Record::Held { writes, .. }
+            | Record::Decided { writes, .. } => &writes[..],
             _ => &[],
         };
         for write in writes {
@@ -1075,7 +1125,7 @@ mod tests {
         let held = |coordinator, lsn, writes: &[Write]| Record::Held {
             attempt: Attempt {
                 coordinator: ShardId(coordinator),
-                lsn,
+                number: lsn,
             },
             prepared_at: 1,
             writes: writes.to_vec(),
@@ -1087,7 +1137,16 @@ mod tests {
             amount: 1,
         });
         let big = transfer(1, u128::MAX);
-        let bad: [(&str, Vec<Record>); 13] = [
+        let decided = |attempt, writes: &[Write]| Record::Decided {
+            attempt,
+            writes: writes.to_vec(),
+        };
+        let bad: [(&str, Vec<Record>); 15] = [
+            ("decided twice", vec![decided(1, &[]), decided(1, &[])]),
+            (
+                "written twice",
+                vec![applied(&[transfer(1, 1)]), decided(1, &[transfer(1, 1)])],
+            ),
             ("wrong coordinator", vec![held(0, 1, &[])]),
             ("another shard", vec![applied(&[account(1)])]),
             ("another shard", vec![applied(&[elsewhere])]),
@@ -1125,7 +1184,7 @@ mod tests {
                 vec![Record::Released {
                     attempt: Attempt {
                         coordinator: ShardId(1),
-                        lsn: 9,
+                        number: 9,
                     },
                 }],
             ),

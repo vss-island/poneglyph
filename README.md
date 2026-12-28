@@ -272,7 +272,7 @@ the shard that has the answer. The transfers of one account come from its histor
   `AccountId::beside` to put accounts that often trade together on the same one, and
   `TransferId::beside` to put a transfer's id on the shard of its account.
 - The number of shards is fixed when a ledger is created.
-- A transaction across shards needs three disk syncs, one after another, before the caller gets its
+- A transaction across shards needs two disk syncs, one after another, before the caller gets its
   answer. Within a shard it needs one.
 - A transaction can write 768 KiB, which is about 12,000 transfers.
 - If a shard's disk fails, that shard stops until its node is restarted. The others carry on. If only

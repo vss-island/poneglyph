@@ -9,13 +9,13 @@ use crate::types::{
 /// Position of a record in its shard's log. The first record is 1.
 pub(crate) type Lsn = u64;
 
-/// Names one try at a transaction across shards: the coordinating shard, and the position of the
-/// [`Record::Prepared`] that started the try. A refused transaction that is sent again gets a new
-/// attempt, so messages about the old one can't affect it.
+/// Names one try at a transaction across shards: the coordinating shard, and a number that this shard
+/// never uses twice, not even after a crash (see [`Record::Attempts`]). A refused transaction that is
+/// sent again gets a new attempt, so messages about the old one can't affect it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Attempt {
     pub coordinator: ShardId,
-    pub lsn: Lsn,
+    pub number: u64,
 }
 
 /// What a write must be the only one of.
@@ -113,13 +113,15 @@ impl Entry {
 pub(crate) enum Record {
     /// A transaction that needs no other shard.
     Applied { writes: Vec<Write> },
-    /// Held on the coordinating shard, whose part can be empty. This record's position names the
-    /// attempt. The participants are the other shards.
+    /// Held on the coordinating shard, whose part can be empty. This record's position is the number
+    /// of the attempt. The participants are the other shards.
+    ///
+    /// Only older versions wrote this and the next two about such a hold. It is in memory now.
     Prepared {
         participants: Vec<ShardId>,
         writes: Vec<Write>,
     },
-    /// Held on a participant. `prepared_at` is the timestamp of the coordinator's record.
+    /// Held on a participant. `prepared_at` is when the coordinator started the attempt.
     Held {
         attempt: Attempt,
         prepared_at: u64,
@@ -139,6 +141,13 @@ pub(crate) enum Record {
     /// After a restart, the shard makes no record with a timestamp up to `until`. A read may have
     /// looked at a time up to there, and nothing can be posted before that any more.
     Ceiling { until: u64 },
+    /// The final decision to make the changes, with the coordinator's part, which can be empty. This
+    /// record's timestamp is the posting time of the whole transaction. There is no record of a
+    /// decision against the changes.
+    Decided { attempt: u64, writes: Vec<Write> },
+    /// Attempts of this shard may have had any number below `until`. After a restart it goes on from
+    /// there. A number that was used twice could make a participant post the wrong transaction.
+    Attempts { until: u64 },
 }
 
 impl Record {
@@ -190,6 +199,15 @@ impl Record {
                 out.push(8);
                 out.extend(until.to_le_bytes());
             }
+            Self::Decided { attempt, writes } => {
+                out.push(9);
+                out.extend(attempt.to_le_bytes());
+                put_writes(out, writes);
+            }
+            Self::Attempts { until } => {
+                out.push(10);
+                out.extend(until.to_le_bytes());
+            }
         }
     }
 
@@ -228,6 +246,13 @@ impl Record {
                 attempt: take_attempt(input)?,
             },
             8 => Self::Ceiling {
+                until: u64::from_le_bytes(take(input)?),
+            },
+            9 => Self::Decided {
+                attempt: u64::from_le_bytes(take(input)?),
+                writes: take_writes(input)?,
+            },
+            10 => Self::Attempts {
                 until: u64::from_le_bytes(take(input)?),
             },
             _ => return None,
@@ -334,7 +359,7 @@ pub(crate) fn take_bytes<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
 
 pub(crate) fn put_attempt(out: &mut Vec<u8>, a: Attempt) {
     out.extend(a.coordinator.0.to_le_bytes());
-    out.extend(a.lsn.to_le_bytes());
+    out.extend(a.number.to_le_bytes());
 }
 
 pub(crate) fn take<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
@@ -346,7 +371,7 @@ pub(crate) fn take<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
 pub(crate) fn take_attempt(input: &mut &[u8]) -> Option<Attempt> {
     Some(Attempt {
         coordinator: ShardId(u16::from_le_bytes(take(input)?)),
-        lsn: u64::from_le_bytes(take(input)?),
+        number: u64::from_le_bytes(take(input)?),
     })
 }
 
@@ -364,7 +389,7 @@ mod tests {
         };
         let attempt = Attempt {
             coordinator: ShardId(3),
-            lsn: 99,
+            number: 99,
         };
         let opened = |limit| {
             Write::OpenAccount(Account {
@@ -407,8 +432,10 @@ mod tests {
             Record::Held {
                 attempt,
                 prepared_at: 8,
-                writes,
+                writes: writes.clone(),
             },
+            Record::Decided { attempt: 9, writes },
+            Record::Attempts { until: 13 },
             Record::Committed { hold: 9 },
             Record::Aborted { hold: 9 },
             Record::Posted {

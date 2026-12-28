@@ -56,18 +56,25 @@ the Unix epoch and strictly increase within a shard.
 | Type | Record | Fields |
 | --- | --- | --- |
 | 1 | Applied, for a transaction within the shard | writes |
-| 2 | Prepared, which holds the coordinator's part | number of participants (2), their shards (2 each), writes |
-| 3 | Held, which holds a participant's part | attempt, timestamp of its "prepared" record (8), writes |
-| 4 | Committed, which makes the coordinator's part | position of the "prepared" record (8) |
-| 5 | Aborted, which releases the coordinator's part | position of the "prepared" record (8) |
+| 2 | Prepared, which holds the coordinator's part (older versions) | number of participants (2), their shards (2 each), writes |
+| 3 | Held, which holds a participant's part | attempt, time when the coordinator started it (8), writes |
+| 4 | Committed, which makes the coordinator's part (older versions) | position of the "prepared" record (8) |
+| 5 | Aborted, which releases the coordinator's part (older versions) | position of the "prepared" record (8) |
 | 6 | Posted, which makes a participant's part | attempt, posting time (8) |
 | 7 | Released, which releases a participant's part | attempt |
 | 8 | Ceiling, a promise to post nothing up to a time | that time (8) |
+| 9 | Decided, which commits an attempt and makes the coordinator's part | number of the attempt (8), writes |
+| 10 | Attempts, which covers all numbers below its own | that number (8) |
 
-- An attempt is the coordinating shard (2) and the position of its "prepared" record (8).
+- An attempt is the coordinating shard (2) and a number that this shard never uses twice (8). A shard
+  logs "attempts" before it uses a number that the last such record doesn't cover, and goes on after
+  all covered ones when it restarts. In older versions the number is the position of the "prepared"
+  record. So the first number is at least the position after the log's last record.
+- The coordinator keeps its own hold in memory, and logs nothing when it calls an attempt off. An attempt
+  that a participant holds and the coordinator doesn't know was called off.
 - Writes are a count (4), then each write as a type (1) and its fields. A shard stores only the
   writes that it has a part in, so the coordinator's list can be empty.
-- A transaction across shards is posted at the timestamp of its "committed" record. The other shards
+- A transaction across shards is posted at the timestamp of its "decided" record. The other shards
   store that time in "posted", which has a later timestamp of its own. So the order of a log is not
   the order in which transactions became final.
 - After a restart, a shard gives new records timestamps after its highest ceiling. A read of a certain
