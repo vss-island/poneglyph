@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::channel;
 
+use tokio::sync::oneshot;
+
 use crate::actor::{ActorSystem, Places, ReadFailure, ReplyTo};
 use crate::cluster::Cluster;
 use crate::cluster::link::{self, Link, Network};
@@ -264,6 +266,21 @@ impl Ledger {
         self.commit_many(vec![transaction]).pop().unwrap()
     }
 
+    /// Like [`Self::commit`], but doesn't block the thread.
+    pub(crate) async fn commit_async(
+        &self,
+        transaction: Transaction,
+    ) -> Result<CommitReceipt, Error> {
+        let shard = transaction.coordinator(self.shard_count());
+        let (channel, reply) = oneshot::channel();
+        let reply_to = ReplyTo::Task(channel);
+        self.places().commit(shard, transaction, reply_to);
+        match reply.await {
+            Ok(result) => result.map_err(Error::Rejected),
+            Err(_) => Err(self.unavailable(shard)),
+        }
+    }
+
     /// Opens an account on the shard that its id belongs to. Repeating the same call is harmless.
     pub fn open_account(&self, account: Account) -> Result<(), Error> {
         let mut transaction = Transaction::new();
@@ -304,7 +321,8 @@ impl Ledger {
             let shard = transaction.coordinator(self.shard_count());
             shards.push(shard);
             let channel = channel.clone();
-            self.places().commit(shard, transaction, index, channel);
+            let reply_to = ReplyTo::Here { index, channel };
+            self.places().commit(shard, transaction, reply_to);
         }
         drop(channel);
         let mut results: Vec<_> = shards.iter().map(|_| None).collect();

@@ -2,10 +2,15 @@
 //!
 //! Writes are kept until COMMIT and then sent to the ledger together. So a transaction never holds
 //! up others while its client thinks, and problems such as a missing account show up at COMMIT.
+//!
+//! A session runs on the threads of the server's runtime. Waiting for a commit blocks none of them,
+//! so that thousands of clients can wait for the same disk sync at little cost.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use tokio::task::block_in_place;
 
 use super::catalog::{Table, TableId, encode_row};
 use super::change::{self, Found, OwnRow, OwnRows};
@@ -41,10 +46,19 @@ struct Open {
 }
 
 enum Source {
-    /// The table and key of a row.
-    Row(String),
+    /// A row, with the values of all its columns.
+    Row(Arc<Table>, Vec<Value>),
     /// The name of a new table.
     Table(String),
+}
+
+impl Source {
+    fn describe(&self) -> String {
+        match self {
+            Self::Row(table, values) => insert::describe_key(table, values),
+            Self::Table(name) => format!("\"{name}\""),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,12 +158,8 @@ impl Session {
         }
     }
 
-    /// Runs `f`, which fails the transaction if it fails.
-    fn guard<T>(
-        &mut self,
-        f: impl FnOnce(&mut Self) -> Result<T, SqlError>,
-    ) -> Result<T, SqlError> {
-        let result = f(self);
+    /// Fails the transaction if a part of it failed.
+    fn guard<T>(&mut self, result: Result<T, SqlError>) -> Result<T, SqlError> {
         if result.is_err() {
             self.fail();
         }
@@ -159,43 +169,50 @@ impl Session {
     /// Runs all statements in the text. Also returns the results from before an error.
     ///
     /// Several statements are one transaction, unless they contain BEGIN or COMMIT.
-    pub fn run_script(&mut self, sql: &str) -> (Vec<Outcome>, Option<SqlError>) {
+    pub async fn run_script(&mut self, sql: &str) -> (Vec<Outcome>, Option<SqlError>) {
         let mut outcomes = Vec::new();
-        let result = self.guard(|session| {
-            let statements = plan::parse(sql)?;
-            let several = statements.len() > 1;
-            for statement in &statements {
-                if several && session.transaction.is_none() {
-                    session.transaction = Some(Open::new(true));
-                }
-                let prepared = session.prepare_parsed(Some(statement), &[])?;
-                if !prepared.params.is_empty() {
-                    let message = "there is no parameter $1";
-                    return Err(SqlError::new(code::NO_PARAMETER, message));
-                }
-                outcomes.push(session.run(&prepared, &[])?);
-            }
-            if session.transaction.as_ref().is_some_and(|t| t.implicit) {
-                session.commit()?;
-            }
-            Ok(())
-        });
+        let result = self.run_statements(sql, &mut outcomes).await;
+        let result = self.guard(result);
         if outcomes.is_empty() && result.is_ok() {
             outcomes.push(Outcome::Empty);
         }
         (outcomes, result.err())
     }
 
+    async fn run_statements(
+        &mut self,
+        sql: &str,
+        outcomes: &mut Vec<Outcome>,
+    ) -> Result<(), SqlError> {
+        let statements = plan::parse(sql)?;
+        let several = statements.len() > 1;
+        for statement in &statements {
+            if several && self.transaction.is_none() {
+                self.transaction = Some(Open::new(true));
+            }
+            let prepared = self.prepare_parsed(Some(statement), &[])?;
+            if !prepared.params.is_empty() {
+                let message = "there is no parameter $1";
+                return Err(SqlError::new(code::NO_PARAMETER, message));
+            }
+            outcomes.push(self.run(&prepared, &[]).await?);
+        }
+        if self.transaction.as_ref().is_some_and(|t| t.implicit) {
+            self.commit().await?;
+        }
+        Ok(())
+    }
+
     /// Prepares one statement. `types` are the parameter types that the client knows.
     pub fn prepare(&mut self, sql: &str, types: &[Option<Type>]) -> Result<Prepared, SqlError> {
-        self.guard(|session| {
-            let statements = plan::parse(sql)?;
+        let prepared = plan::parse(sql).and_then(|statements| {
             if statements.len() > 1 {
                 let message = "cannot insert multiple commands into a prepared statement";
                 return Err(SqlError::new(code::SYNTAX, message));
             }
-            session.prepare_parsed(statements.first(), types)
-        })
+            self.prepare_parsed(statements.first(), types)
+        });
+        self.guard(prepared)
     }
 
     fn prepare_parsed(
@@ -210,7 +227,7 @@ impl Session {
             && self.db.has_other_nodes
         {
             // It may have been made on another node.
-            self.db.reload_catalog().map_err(read_error)?;
+            block_in_place(|| self.db.reload_catalog()).map_err(read_error)?;
             params = types.to_vec();
             planned = Some(plan(statement, &self.db.catalog(), &mut params));
         }
@@ -233,11 +250,16 @@ impl Session {
         })
     }
 
-    pub fn execute(&mut self, prepared: &Prepared, params: &[Value]) -> Result<Outcome, SqlError> {
-        self.guard(|session| session.run(prepared, params))
+    pub async fn execute(
+        &mut self,
+        prepared: &Prepared,
+        params: &[Value],
+    ) -> Result<Outcome, SqlError> {
+        let result = self.run(prepared, params).await;
+        self.guard(result)
     }
 
-    fn run(&mut self, prepared: &Prepared, params: &[Value]) -> Result<Outcome, SqlError> {
+    async fn run(&mut self, prepared: &Prepared, params: &[Value]) -> Result<Outcome, SqlError> {
         let Some(plan) = &prepared.plan else {
             return Ok(Outcome::Empty);
         };
@@ -263,7 +285,7 @@ impl Session {
                 Ok(Outcome::Done("ROLLBACK"))
             }
             Plan::Commit => {
-                self.commit()?;
+                self.commit().await?;
                 Ok(Outcome::Done("COMMIT"))
             }
             Plan::Accepted(tag) => Ok(Outcome::Done(tag)),
@@ -286,7 +308,7 @@ impl Session {
                 table,
                 if_not_exists,
             } => {
-                self.create_table(table, *if_not_exists)?;
+                self.create_table(table, *if_not_exists).await?;
                 Ok(Outcome::Done("CREATE TABLE"))
             }
             Plan::Select(select) => {
@@ -296,15 +318,17 @@ impl Session {
                 let own = self.transaction.as_ref().map(|open| &open.own);
                 let nothing = OwnRows::default();
                 let own = own.unwrap_or(&nothing);
-                let rows = select::run(&self.db, select, params, &self.now(), own)?;
+                let now = self.now();
+                // This waits for the shards, and may have many rows to sort.
+                let rows = block_in_place(|| select::run(&self.db, select, params, &now, own))?;
                 Ok(Outcome::Rows {
                     tag: "SELECT",
                     columns: select.columns.clone(),
                     rows,
                 })
             }
-            Plan::Insert(insert) => self.insert(insert, params),
-            Plan::Change(change) => self.change(change, params),
+            Plan::Insert(insert) => self.insert(insert, params).await,
+            Plan::Change(change) => self.change(change, params).await,
         }
     }
 
@@ -341,7 +365,7 @@ impl Session {
         Ok(())
     }
 
-    fn create_table(&mut self, table: &Table, if_not_exists: bool) -> Result<(), SqlError> {
+    async fn create_table(&mut self, table: &Table, if_not_exists: bool) -> Result<(), SqlError> {
         self.check_writable("CREATE TABLE")?;
         let name = &table.name;
         let alone = self.transaction.is_none();
@@ -367,12 +391,12 @@ impl Session {
         // A script that creates tables usually goes on to fill them, which takes a table that
         // exists. So unless the script has BEGIN, the table is made at once.
         if open.implicit && first {
-            self.commit()?;
+            self.commit().await?;
         }
         Ok(())
     }
 
-    fn insert(&mut self, insert: &Insert, params: &[Value]) -> Result<Outcome, SqlError> {
+    async fn insert(&mut self, insert: &Insert, params: &[Value]) -> Result<Outcome, SqlError> {
         self.check_writable("INSERT")?;
         let now = self.now();
         let rows = insert::rows(insert, params, &now)?;
@@ -396,7 +420,7 @@ impl Session {
         let open = self.transaction.get_or_insert_with(|| Open::new(true));
         let mut count = rows.len();
         for NewRow { write, values } in rows {
-            let source = insert::describe_key(&insert.table, &values);
+            let source = Source::Row(insert.table.clone(), values);
             if let Write::InsertRow { key, value } = &write {
                 let own = open.own.get(key);
                 if insert.skip_existing && own.is_some_and(|own| own.value.is_some()) {
@@ -413,11 +437,11 @@ impl Session {
                 open.writes.must_be_new.insert(open.writes.writes.len());
             }
             open.writes.writes.push(write);
-            open.sources.push(Source::Row(source));
+            open.sources.push(source);
         }
         let mut skipped = HashSet::new();
         if alone {
-            let receipt = self.commit()?;
+            let receipt = self.commit().await?;
             skipped.extend(receipt.duplicates.iter().map(|d| d.index));
         }
         let Some(returning) = &insert.returning else {
@@ -435,7 +459,7 @@ impl Session {
         })
     }
 
-    fn change(&mut self, change: &Change, params: &[Value]) -> Result<Outcome, SqlError> {
+    async fn change(&mut self, change: &Change, params: &[Value]) -> Result<Outcome, SqlError> {
         self.check_writable(change.command())?;
         self.check_readable(&change.table)?;
         let now = self.now();
@@ -443,7 +467,7 @@ impl Session {
         let started = Instant::now();
         loop {
             // Like Postgres, a statement by itself then changes the rows that are there now.
-            match self.try_change(change, params, &now, alone) {
+            match self.try_change(change, params, &now, alone).await {
                 Err(e)
                     if alone && e.code == code::SERIALIZATION && started.elapsed() < MAX_RETRY =>
                 {
@@ -454,7 +478,7 @@ impl Session {
         }
     }
 
-    fn try_change(
+    async fn try_change(
         &mut self,
         change: &Change,
         params: &[Value],
@@ -462,17 +486,21 @@ impl Session {
         alone: bool,
     ) -> Result<Outcome, SqlError> {
         let open = self.transaction.get_or_insert_with(|| Open::new(true));
-        let found = change::find(&self.db, change, params, now, &open.own)?;
-        let count = found.len();
         let returning = change.returning.as_ref();
-        let output = returning.map(|returning| {
-            let rows = found.iter().map(|row| row.new.as_ref().unwrap_or(&row.old));
-            returned(returning, rows, params, now)
-        });
-        let output = output.transpose()?;
-        open.change_rows(&change.table, found)?;
+        // This waits for the shards, and there may be many rows.
+        let (count, output) = block_in_place(|| {
+            let found = change::find(&self.db, change, params, now, &open.own)?;
+            let count = found.len();
+            let output = returning.map(|returning| {
+                let rows = found.iter().map(|row| row.new.as_ref().unwrap_or(&row.old));
+                returned(returning, rows, params, now)
+            });
+            let output = output.transpose()?;
+            open.change_rows(&change.table, found)?;
+            Ok::<_, SqlError>((count, output))
+        })?;
         if alone {
-            self.commit()?;
+            self.commit().await?;
         }
         Ok(match (returning, output) {
             (Some(returning), Some(rows)) => Outcome::Rows {
@@ -488,7 +516,7 @@ impl Session {
     }
 
     /// Ends the transaction and makes its writes.
-    fn commit(&mut self) -> Result<CommitReceipt, SqlError> {
+    async fn commit(&mut self) -> Result<CommitReceipt, SqlError> {
         let nothing = CommitReceipt {
             posted_at: 0,
             duplicates: Vec::new(),
@@ -504,15 +532,14 @@ impl Session {
         } = open;
         let is_change = |write: &Write| matches!(write, Write::ChangeRow { .. });
         let has_changes = writes.writes.iter().any(is_change);
-        let result = self.db.ledger.commit(writes).map_err(|e| match &e {
+        let result = self.db.ledger.commit_async(writes).await;
+        let result = result.map_err(|e| match &e {
             Error::Rejected(Reject::AlreadyExists(index)) => match &sources[*index] {
-                Source::Row(row) => row_exists(row),
+                row @ Source::Row(..) => row_exists(&row.describe()),
                 Source::Table(name) => table_exists(name),
             },
             Error::Rejected(Reject::RowChanged(index)) => {
-                let row = match &sources[*index] {
-                    Source::Row(name) | Source::Table(name) => name,
-                };
+                let row = sources[*index].describe();
                 let message = format!("another transaction has changed {row}");
                 SqlError::new(code::SERIALIZATION, message)
                     .hint("Nothing was written. Run the whole transaction again.")
@@ -537,7 +564,7 @@ impl Session {
         if result.is_ok() && sources.iter().any(|s| matches!(s, Source::Table(_))) {
             // If this fails, the shard has stopped. The commit still counts, and the next
             // statement will notice.
-            let _ = self.db.reload_catalog();
+            let _ = block_in_place(|| self.db.reload_catalog());
         }
         result
     }
@@ -561,7 +588,7 @@ fn returned<'a>(
 
 impl Open {
     /// Notes what an UPDATE or DELETE does to the rows that it has found.
-    fn change_rows(&mut self, table: &Table, found: Vec<Found>) -> Result<(), SqlError> {
+    fn change_rows(&mut self, table: &Arc<Table>, found: Vec<Found>) -> Result<(), SqlError> {
         let TableId::User(number) = table.id else {
             unreachable!("only ordinary tables can be changed");
         };
@@ -573,7 +600,6 @@ impl Open {
         } in found
         {
             let key = table.row_key(number, &old);
-            let source = insert::describe_key(table, &old);
             let stays = new
                 .as_ref()
                 .is_some_and(|new| table.row_key(number, new) == key);
@@ -581,13 +607,14 @@ impl Open {
                 Some(new) if stays => (Some(encode_row(&new)), None),
                 new => (None, new),
             };
+            let source = Source::Row(table.clone(), old);
             self.write_row(key, posted_at, value, source);
             moved.extend(new);
         }
         // Only now are all keys free that this statement gives up.
         for new in moved {
-            let source = insert::describe_key(table, &new);
-            self.insert_row(table.row_key(number, &new), encode_row(&new), source)?;
+            let (key, value) = (table.row_key(number, &new), encode_row(&new));
+            self.insert_row(key, value, Source::Row(table.clone(), new))?;
         }
         Ok(())
     }
@@ -597,10 +624,12 @@ impl Open {
         &mut self,
         key: RowKey,
         value: Arc<[u8]>,
-        source: String,
+        source: Source,
     ) -> Result<(), SqlError> {
         match self.own.get(&key) {
-            Some(OwnRow { value: Some(_), .. }) => return Err(row_exists(&source)),
+            Some(OwnRow { value: Some(_), .. }) => {
+                return Err(row_exists(&source.describe()));
+            }
             Some(_) => self.write_row(key, None, Some(value), source),
             None => {
                 let write = self.writes.len();
@@ -611,7 +640,7 @@ impl Open {
                 self.own.put(key.clone(), own);
                 self.writes.must_be_new.insert(write);
                 self.writes.writes.push(Write::InsertRow { key, value });
-                self.sources.push(Source::Row(source));
+                self.sources.push(source);
             }
         }
         Ok(())
@@ -624,7 +653,7 @@ impl Open {
         key: RowKey,
         expected: Option<u64>,
         value: Option<Arc<[u8]>>,
-        source: String,
+        source: Source,
     ) {
         // One write says what all changes of a row come to.
         let (write, expected) = match self.own.get(&key) {
@@ -648,7 +677,7 @@ impl Open {
             self.writes.writes[write] = change;
         } else {
             self.writes.writes.push(change);
-            self.sources.push(Source::Row(source));
+            self.sources.push(source);
         }
     }
 

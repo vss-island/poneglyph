@@ -90,6 +90,13 @@ after another, and start the new one with `--create`. It has no shards until you
   each other. Use NTP.
 - **The list of tables** is on shard 0, so a node waits for the node with that shard when it starts.
 
+## Speed
+
+On one machine with 4 CPUs and 128 clients, it posts two to three times as many transfers per second as
+Postgres 16 with the same durability, and about ten times as many if a few accounts are in most transfers.
+With a single client Postgres is faster. [docs/benchmarks.md](docs/benchmarks.md) has the numbers, and
+`cargo bench` measures them again.
+
 ## What the core guarantees
 
 - **Debits equal credits.** A transfer changes both of its accounts or neither, even if they are on
