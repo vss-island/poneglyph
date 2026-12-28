@@ -16,19 +16,13 @@ use crate::types::{RowKey, RowRange};
 
 pub(crate) struct OldRows {
     /// What each change replaced, by its posting time.
-    changes: BTreeMap<(u64, RowKey), Replaced>,
+    changes: BTreeMap<(u64, RowKey), Row>,
     /// The same keys the other way round.
     times: BTreeSet<(InStore, u64)>,
     /// The latest posting time of a change that is not in `changes`.
     forgotten: u64,
     size: usize,
     max_size: usize,
-}
-
-struct Replaced {
-    row: Row,
-    /// Whether nothing came in its place.
-    is_deleted: bool,
 }
 
 /// A key in the order in which the store has the rows: by table, then by the bytes.
@@ -59,13 +53,12 @@ impl OldRows {
     }
 
     /// Notes that `row` was replaced or deleted at a time.
-    pub fn add(&mut self, key: &RowKey, row: Row, at: u64, is_deleted: bool) {
+    pub fn add(&mut self, key: &RowKey, row: Row, at: u64) {
         self.size += size(key, &row);
         self.times.insert((in_store(key), at));
-        let replaced = Replaced { row, is_deleted };
-        self.changes.insert((at, key.clone()), replaced);
+        self.changes.insert((at, key.clone()), row);
         while self.size > self.max_size
-            && let Some(((at, key), Replaced { row, .. })) = self.changes.pop_first()
+            && let Some(((at, key), row)) = self.changes.pop_first()
         {
             self.size -= size(&key, &row);
             self.times.remove(&(in_store(&key), at));
@@ -101,16 +94,8 @@ impl OldRows {
         if *found != in_store(key) {
             return None;
         }
-        let row = &self.changes[&(*changed_at, key.clone())].row;
+        let row = &self.changes[&(*changed_at, key.clone())];
         (row.posted_at <= at).then_some(row)
-    }
-
-    /// Whether a row with this key may have been deleted after a time.
-    pub fn may_be_deleted_since(&self, key: &RowKey, at: u64) -> bool {
-        let later = (in_store(key), at)..=(in_store(key), u64::MAX);
-        let mut later = self.times.range(later);
-        !self.reach_back_to(at)
-            || later.any(|(_, changed_at)| self.changes[&(*changed_at, key.clone())].is_deleted)
     }
 }
 
@@ -142,12 +127,12 @@ mod tests {
     fn each_time_has_the_row_that_was_there() {
         let mut old = OldRows::new(1 << 20, 3);
         let (a, b) = (key(1, 1), key(1, 2));
-        old.add(&a, row(5), 10, false);
-        old.add(&key(2, 1), row(1), 11, false);
-        old.add(&a, row(10), 20, true);
+        old.add(&a, row(5), 10);
+        old.add(&key(2, 1), row(1), 11);
+        old.add(&a, row(10), 20);
         // It came back at 30.
-        old.add(&a, row(30), 40, false);
-        old.add(&b, row(2), 15, false);
+        old.add(&a, row(30), 40);
+        old.add(&b, row(2), 15);
         // All keys that it finds, one after another.
         let keys = |start: &[u8], end: Option<&[u8]>, direction| {
             let (start, end) = (start.into(), end.map(<[u8]>::to_vec));
@@ -187,21 +172,19 @@ mod tests {
         assert_eq!(at(u64::MAX), []);
         assert_eq!(old.row_at(&a, u64::MAX), None);
         assert!(old.reach_back_to(3) && !old.reach_back_to(2));
-        assert!(old.may_be_deleted_since(&a, 20) && !old.may_be_deleted_since(&a, 21));
-        assert!(old.may_be_deleted_since(&b, 2) && !old.may_be_deleted_since(&b, 3));
     }
 
     #[test]
     fn the_oldest_changes_go_first() {
         let mut old = OldRows::new(1_000, 0);
         for at in 2..100 {
-            old.add(&key(1, 1), row(at - 1), at, false);
+            old.add(&key(1, 1), row(at - 1), at);
         }
         assert!(old.changes.len() == old.times.len() && (2..=5).contains(&old.changes.len()));
         assert!(old.reach_back_to(98) && !old.reach_back_to(90));
         assert_eq!(old.row_at(&key(1, 1), 98), Some(&row(98)));
         old.max_size = 0;
-        old.add(&key(1, 1), row(99), 100, true);
+        old.add(&key(1, 1), row(99), 100);
         assert!(old.changes.is_empty() && old.size == 0 && old.forgotten == 100);
     }
 }

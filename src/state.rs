@@ -7,7 +7,7 @@
 //! from time to time. So a restart only has to replay the end of the log.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -19,9 +19,11 @@ use crate::record::{
     Attempt, Entry, Key, Lsn, Record, put_attempt, put_bytes, put_writes, take, take_attempt,
     take_bytes, take_writes,
 };
+use crate::shard::MAX_TRANSACTION;
+use crate::sql::change::work_out;
 use crate::storage::{Directory, StorageError};
 use crate::store::{Checkpoint, Direction, Scan, Store};
-use crate::types::{Duplicate, Reject, RowKey, RowRange, ShardId, Write};
+use crate::types::{Duplicate, Reject, RowKey, RowRange, ShardId, Steps, Write};
 
 /// One shard's part of an undecided transaction.
 #[derive(Debug, PartialEq, Eq)]
@@ -45,6 +47,9 @@ pub(crate) enum Problem {
     /// An undecided transaction is about to write the same key.
     HeldBy(Attempt),
 }
+
+/// A shard's part of a transaction: writes with their index in the whole.
+pub(crate) type Part = Vec<(usize, Write)>;
 
 /// The result of a check that found nothing wrong.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +90,8 @@ pub(crate) struct State {
     store: Store,
     /// What the last changes of rows replaced.
     old_rows: OldRows,
+    /// The attempts of other shards that this one has posted lately.
+    posted: Posted,
     /// The highest [`Record::Ceiling`].
     ceiling: u64,
     /// The highest [`Record::Attempts`].
@@ -115,6 +122,7 @@ impl State {
             held_keys: HashMap::new(),
             store,
             old_rows: OldRows::new(memory, last_at),
+            posted: Posted::new(last_at),
             ceiling: 0,
             attempts: 0,
             max_replay: 4 * memory as u64,
@@ -348,20 +356,6 @@ impl State {
         }))
     }
 
-    /// Whether the rows that this part makes may have been there before and be deleted by now, all
-    /// after a time.
-    pub fn may_be_deleted_since(&self, part: &[(usize, Write)], at: u64) -> bool {
-        part.iter().any(|(_, write)| match write {
-            Write::InsertRow { key, .. }
-            | Write::ChangeRow {
-                key,
-                expected: None,
-                ..
-            } => self.old_rows.may_be_deleted_since(key, at),
-            _ => false,
-        })
-    }
-
     /// All tables, on shard 0. Other shards have none.
     pub fn tables(&self) -> &[Table] {
         &self.tables
@@ -385,21 +379,57 @@ impl State {
         (self.extra(), held_keys, entries)
     }
 
+    /// Whether this shard has posted its part of an attempt that another one coordinates.
+    pub fn has_posted(&self, attempt: Attempt, prepared_at: u64) -> HasPosted {
+        self.posted.has(attempt, prepared_at)
+    }
+
     /// Checks this shard's part of a transaction, in order. Each write comes with its index in the
     /// transaction, and each key appears once. An error is about the first write with a problem.
+    ///
+    /// Also returns the writes as the log can have them, without duplicates.
     ///
     /// The outer error means that the store can't be read.
     pub fn check(
         &self,
-        writes: &[(usize, Write)],
-    ) -> Result<Result<Checked, Problem>, StorageError> {
+        part: &[(usize, Write)],
+        steps: &Steps,
+    ) -> Result<Result<(Checked, Vec<Write>), Problem>, StorageError> {
         let mut checked = Checked::default();
-        for (index, write) in writes {
+        let mut writes = Vec::with_capacity(part.len());
+        let mut size = 0;
+        for (index, write) in part {
             let index = *index;
             let holder = self.holder(&write.key());
             // A hold on a row can be about to change or delete the one that is there.
             if let (Key::Row(_), Some(attempt)) = (write.key(), holder) {
                 return Ok(Err(Problem::HeldBy(attempt)));
+            }
+            if let Write::Update { key, steps: own } = write {
+                let steps = own
+                    .iter()
+                    .map(|number| steps.get(number).map(|step| &**step));
+                let found = self.row(key)?;
+                let changed = found.and_then(|row| {
+                    let value = work_out(steps, &row.value, row.posted_at)?;
+                    Some((value, row))
+                });
+                let Some((value, row)) = changed else {
+                    return Ok(Err(Problem::Rejected(index, Reject::RowChanged(index))));
+                };
+                let change = Write::ChangeRow {
+                    key: key.clone(),
+                    expected: Some(row.posted_at),
+                    value,
+                };
+                // Only here is it known how large the row gets.
+                size += change.encoded_len();
+                if size > MAX_TRANSACTION {
+                    let reject = Reject::TransactionTooLarge;
+                    return Ok(Err(Problem::Rejected(index, reject)));
+                }
+                writes.push(change);
+                continue;
             }
             match self.existing(index, write)? {
                 Ok(None) => {}
@@ -412,8 +442,14 @@ impl State {
             if let Some(attempt) = holder {
                 return Ok(Err(Problem::HeldBy(attempt)));
             }
+            size += write.encoded_len();
+            writes.push(write.clone());
         }
-        Ok(Ok(checked))
+        if size > MAX_TRANSACTION {
+            let (index, _) = part[0];
+            return Ok(Err(Problem::Rejected(index, Reject::TransactionTooLarge)));
+        }
+        Ok(Ok((checked, writes)))
     }
 
     /// When the same write was made before, or an error if it can't be made any more. `index` is its
@@ -433,6 +469,7 @@ impl State {
                     (_, Some(_)) => Err(Reject::RowChanged(index)),
                 }
             }
+            Write::Update { .. } => unreachable!("it has been worked out"),
             Write::CreateTable { name, .. } => {
                 let table = self.tables.iter().find(|t| t.name == *name);
                 Ok(table.map(|t| t.posted_at))
@@ -493,6 +530,7 @@ impl State {
             }
             Record::Posted { attempt, posted_at } => {
                 let ended = self.end_hold(*attempt)?;
+                self.posted.add(*attempt, entry.at);
                 self.write_all(&ended.writes, *posted_at)
             }
             Record::Released { attempt } => {
@@ -551,10 +589,11 @@ impl State {
                         None => {}
                     }
                     if let Some(row) = found {
-                        self.old_rows.add(key, row, at, value.is_none());
+                        self.old_rows.add(key, row, at);
                     }
                     false
                 }
+                Write::Update { .. } => unreachable!("the shard has worked it out"),
                 Write::CreateTable { name, definition } => {
                     let known = self.tables.iter().any(|t| t.name == *name);
                     self.tables.push(Table {
@@ -593,6 +632,63 @@ impl State {
             self.held_keys.remove(&write.key());
         }
         Ok(hold)
+    }
+}
+
+/// The attempts that ended with a [`Record::Posted`] not long ago.
+///
+/// A message that asks this shard to hold its part can arrive once more after that. Then the part must
+/// not be made a second time, and its rows don't always show that it was made already. None of this
+/// is on disk, except for the log.
+struct Posted {
+    attempts: HashSet<Attempt>,
+    /// The same in their order, with the time when this shard posted them.
+    order: VecDeque<(u64, Attempt)>,
+    /// The latest of these times that is not in `order`. An attempt that started later can't be
+    /// missing here, because this shard's clock is ahead of everything that it has heard of.
+    forgotten: u64,
+}
+
+/// See [`State::has_posted`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HasPosted {
+    Yes,
+    No,
+    /// It was too long ago.
+    Unknown,
+}
+
+impl Posted {
+    /// With this many, the oldest are forgotten.
+    const MAX: usize = if cfg!(test) { 4 } else { 1 << 16 };
+
+    fn new(forgotten: u64) -> Self {
+        Self {
+            attempts: HashSet::new(),
+            order: VecDeque::new(),
+            forgotten,
+        }
+    }
+
+    fn add(&mut self, attempt: Attempt, at: u64) {
+        self.attempts.insert(attempt);
+        self.order.push_back((at, attempt));
+        if self.order.len() > Self::MAX
+            && let Some((at, attempt)) = self.order.pop_front()
+        {
+            self.attempts.remove(&attempt);
+            self.forgotten = at;
+        }
+    }
+
+    fn has(&self, attempt: Attempt, prepared_at: u64) -> HasPosted {
+        if self.attempts.contains(&attempt) {
+            HasPosted::Yes
+        } else if prepared_at > self.forgotten {
+            HasPosted::No
+        } else {
+            HasPosted::Unknown
+        }
     }
 }
 

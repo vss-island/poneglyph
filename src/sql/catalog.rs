@@ -103,6 +103,19 @@ impl Table {
         self.columns.iter().position(|c| c.name == name)
     }
 
+    /// A table with so many whole numbers in each row.
+    #[cfg(test)]
+    pub fn of_numbers(number: u32, columns: usize) -> Self {
+        let column = |i| Column::new(&format!("c{i}"), Type::Int8);
+        Self {
+            id: TableId::User(number),
+            name: "test".into(),
+            columns: (0..columns).map(column).collect(),
+            key: vec![0],
+            placed_by: None,
+        }
+    }
+
     /// Checks a new value for a column, and applies the column's limits.
     pub fn check(&self, column: usize, value: Value) -> Result<Value, SqlError> {
         let column = &self.columns[column];

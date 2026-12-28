@@ -90,6 +90,21 @@ impl Cluster {
         } else {
             self.rng.below(a.amount + 1)
         };
+        let mut steps = Steps::new();
+        // Shards can work out all changes that leave both rows there.
+        if !is_all && to_at.is_some() && self.rng.below(2) == 0 {
+            let limit = (0, amount as i64);
+            let take = Step::adding(2, &[(0, -(amount as i64))], limit);
+            steps.insert(0, Arc::new(take));
+            // One row can get several changes.
+            let part = self.rng.below(amount + 1) as i64;
+            let rest = amount as i64 - part;
+            steps.insert(1, Arc::new(Step::adding(2, &[(0, part)], (0, 0))));
+            steps.insert(
+                2,
+                Arc::new(Step::adding(2, &[(0, rest), (1, 1)], (0, part))),
+            );
+        }
         a.amount -= amount;
         b.amount += amount;
         b.moves += 1;
@@ -105,6 +120,10 @@ impl Cluster {
             change(from, from_at, if is_all { None } else { a.store() }),
             change(to, to_at, b.store()),
         ];
+        if !steps.is_empty() {
+            let update = |n, steps| Write::Update { key: key(n), steps };
+            writes = vec![update(from, vec![0]), update(to, vec![1, 2])];
+        }
         if self.rng.below(2) == 0 {
             writes.reverse();
         }
@@ -113,6 +132,7 @@ impl Cluster {
         self.submit(Transaction {
             writes,
             must_be_new,
+            steps,
             after: 0,
         });
         Some(token)
@@ -286,7 +306,7 @@ fn a_key_is_free_as_soon_as_a_client_knows_that_its_row_is_gone() {
         c.submit(Transaction {
             writes,
             must_be_new,
-            after: 0,
+            ..Transaction::new()
         });
         c.sent.len() - 1
     };

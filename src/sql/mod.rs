@@ -6,7 +6,7 @@
 
 mod bind;
 pub(crate) mod catalog;
-mod change;
+pub(crate) mod change;
 pub(crate) mod error;
 mod expr;
 mod insert;

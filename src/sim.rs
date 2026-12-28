@@ -22,6 +22,7 @@ use crate::question::Answer;
 use crate::record::{Attempt, Entry, Key, Record};
 use crate::shard::{Input, Output, PeerMessage, Scope, Shard};
 use crate::sql::catalog::{decode_row, encode_row};
+use crate::sql::change::Step;
 use crate::sql::select::{Running, Scan};
 use crate::sql::value::Value;
 use crate::state::{Row, State};
@@ -659,9 +660,12 @@ impl Cluster {
             Err(e) => {
                 let is_right = match e {
                     Reject::ShardUnavailable(_) => true,
-                    Reject::RowChanged(i) => {
-                        matches!(&sent.writes[i], Write::ChangeRow { expected, .. } if expected.is_some())
-                    }
+                    Reject::RowChanged(i) => match &sent.writes[i] {
+                        Write::ChangeRow { expected, .. } => expected.is_some(),
+                        // Nothing can keep a payment from adding to a balance.
+                        Write::Update { key, .. } => key.table != BALANCES,
+                        _ => false,
+                    },
                     Reject::AlreadyExists(i) => match &sent.writes[i] {
                         Write::ChangeRow { expected, .. } => expected.is_none(),
                         _ => sent.must_be_new.contains(&i),
@@ -683,6 +687,10 @@ impl Cluster {
             let first = self.acknowledged.entry(key.clone()).or_insert(at);
             assert_eq!(*first, at, "a retry got a different answer");
         }
+        let updates = sent.writes.iter();
+        self.payments += updates
+            .filter(|w| matches!(w, Write::Update { .. }))
+            .count();
         for write in &sent.writes {
             if let Write::ChangeRow { key, value, .. } = write
                 && key.table == BALANCES
@@ -830,14 +838,27 @@ impl Cluster {
         }
         let amount = self.rng.below(100) as i64;
         let mut writes = vec![insert(self.random_shard(), id, amount)];
+        let mut steps = Steps::new();
         for (account, amount) in [(from, -amount), (to, amount)] {
             let (at, mut balance) = lock(&self.known)[&account];
             balance.amount += amount;
             balance.payments += 1;
-            writes.push(Write::ChangeRow {
-                key: balance_key(account),
-                expected: Some(at),
-                value: Some(balance.store(account)),
+            let key = balance_key(account);
+            writes.push(if self.rng.below(2) == 0 {
+                // The shard works this out from what is there, which doesn't have to be what the client knows.
+                let step = Step::adding(4, &[(2, amount), (3, 1)], (3, 0));
+                let number = steps.len() as u32;
+                steps.insert(number, Arc::new(step));
+                Write::Update {
+                    key,
+                    steps: vec![number],
+                }
+            } else {
+                Write::ChangeRow {
+                    key,
+                    expected: Some(at),
+                    value: Some(balance.store(account)),
+                }
             });
             let (shard, local) = account;
             writes.push(Write::InsertRow {
@@ -853,7 +874,10 @@ impl Cluster {
         let first = self.rng.below(writes.len() as u64) as usize;
         writes.rotate_left(first);
         let mut transaction = all_of(writes);
-        if self.rng.below(2) == 0 {
+        // If the client sends this again, only its new rows show that it was made already.
+        let has_updates = !steps.is_empty();
+        transaction.steps = steps;
+        if has_updates || self.rng.below(2) == 0 {
             let new = made(&transaction).map(|(index, ..)| index).collect();
             transaction.must_be_new = new;
         }
