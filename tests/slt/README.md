@@ -7,7 +7,7 @@ of them five times, with different numbers of shards and with text and prepared 
 | Directory | Contents |
 | --- | --- |
 | `.` | Written by hand. Postgres gives the same answers. |
-| `poneglyph/` | Written by hand, for the ledger and for what is refused. Postgres can't run them. |
+| `poneglyph/` | Written by hand, for what is refused or works in another way. Postgres can't run them. |
 | `generated/` | Every operation with every combination of values at the limits. `tests/postgres/matrix.rs` makes them. |
 
 ## Add a test

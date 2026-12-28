@@ -1,0 +1,152 @@
+# A ledger on ordinary tables: what applications do with accounts, payments and their entries.
+statement ok
+CREATE TABLE accounts (id uuid PRIMARY KEY, name text NOT NULL, balance numeric(39, 0) NOT NULL)
+
+statement ok
+CREATE TABLE payments (id uuid PRIMARY KEY, valid_on timestamptz NOT NULL, note text)
+
+# The balance is the one after the entry.
+statement ok
+CREATE TABLE entries (account uuid, n bigint, payment uuid NOT NULL, amount numeric(39, 0) NOT NULL, balance numeric(39, 0) NOT NULL, PRIMARY KEY (account, n))
+
+# The last four digits of an id decide its shard, so the accounts are on different ones.
+statement count 3
+INSERT INTO accounts VALUES ('01941f29-7c00-7aaa-bfff-aaaaaaaa0000', 'bank', 0), ('01941f29-7c00-7aaa-bfff-aaaaaaaa0001', 'alice', 0), ('01941f29-7c00-7aaa-bfff-aaaaaaaa0002', 'bob', 0)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO payments VALUES ('01941f29-7c00-7aaa-bfff-cccccccc0001', '2026-01-05 10:00:00+00', 'salary')
+
+query ?
+UPDATE accounts SET balance = balance - 100 WHERE id = '01941f29-7c00-7aaa-bfff-aaaaaaaa0000' RETURNING balance
+----
+-100
+
+query ?
+UPDATE accounts SET balance = balance + 100 WHERE id = '01941f29-7c00-7aaa-bfff-aaaaaaaa0001' RETURNING balance
+----
+100
+
+statement ok
+INSERT INTO entries VALUES ('01941f29-7c00-7aaa-bfff-aaaaaaaa0000', 1, '01941f29-7c00-7aaa-bfff-cccccccc0001', -100, -100), ('01941f29-7c00-7aaa-bfff-aaaaaaaa0001', 1, '01941f29-7c00-7aaa-bfff-cccccccc0001', 100, 100)
+
+# The transaction sees what it has written.
+query ?
+SELECT name, balance FROM accounts ORDER BY name
+----
+alice 100
+bank -100
+bob 0
+
+statement ok
+COMMIT
+
+# Both sides with one statement.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO payments VALUES ('01941f29-7c00-7aaa-bfff-cccccccc0002', '2026-01-03 09:30:00+00', NULL)
+
+query ? rowsort
+UPDATE accounts SET balance = balance + CASE name WHEN 'bob' THEN 30 ELSE -30 END WHERE id IN ('01941f29-7c00-7aaa-bfff-aaaaaaaa0001', '01941f29-7c00-7aaa-bfff-aaaaaaaa0002') AND balance >= CASE name WHEN 'alice' THEN 30 ELSE 0 END RETURNING name, balance
+----
+alice 70
+bob 30
+
+statement ok
+INSERT INTO entries VALUES ('01941f29-7c00-7aaa-bfff-aaaaaaaa0001', 2, '01941f29-7c00-7aaa-bfff-cccccccc0002', -30, 70), ('01941f29-7c00-7aaa-bfff-aaaaaaaa0002', 1, '01941f29-7c00-7aaa-bfff-cccccccc0002', 30, 30)
+
+statement ok
+COMMIT
+
+# Somebody who has too little can't pay, and then nothing of the payment stays.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO payments VALUES ('01941f29-7c00-7aaa-bfff-cccccccc0003', '2026-01-06 00:00:00+00', NULL)
+
+statement count 0
+UPDATE accounts SET balance = balance - 31 WHERE id = '01941f29-7c00-7aaa-bfff-aaaaaaaa0002' AND balance >= 31
+
+statement ok
+ROLLBACK
+
+query ?
+SELECT count(*) FROM payments
+----
+2
+
+# A payment that is sent again.
+statement error (23505)
+INSERT INTO payments VALUES ('01941f29-7c00-7aaa-bfff-cccccccc0002', '2026-01-03 09:30:00+00', NULL)
+
+statement count 0
+INSERT INTO payments VALUES ('01941f29-7c00-7aaa-bfff-cccccccc0002', '2026-01-03 09:30:00+00', NULL) ON CONFLICT DO NOTHING
+
+statement count 1
+INSERT INTO payments VALUES ('01941f29-7c00-7aaa-bfff-cccccccc0002', '2026-01-03 09:30:00+00', NULL), ('01941f29-7c00-7aaa-bfff-cccccccc0004', '2026-01-07 00:00:00+00', 'nothing yet') ON CONFLICT (id) DO NOTHING
+
+statement count 1
+DELETE FROM payments WHERE note = 'nothing yet'
+
+# The balance at a time, by the entries' own order and by the date on which they are valid.
+query ?
+SELECT balance FROM entries WHERE account = '01941f29-7c00-7aaa-bfff-aaaaaaaa0001' AND n <= 1 ORDER BY n DESC LIMIT 1
+----
+100
+
+query ?
+SELECT balance FROM entries WHERE account = '01941f29-7c00-7aaa-bfff-aaaaaaaa0001' ORDER BY n DESC LIMIT 1
+----
+70
+
+query ?
+SELECT a.name, coalesce(sum(CASE WHEN p.valid_on < '2026-01-04 00:00:00+00' THEN e.amount END), 0) FROM accounts a LEFT JOIN entries e ON e.account = a.id LEFT JOIN payments p ON p.id = e.payment GROUP BY a.name ORDER BY 1
+----
+alice -30
+bank 0
+bob 30
+
+# Everything adds up.
+query ?
+SELECT a.name FROM accounts a LEFT JOIN entries e ON e.account = a.id GROUP BY a.name, a.balance HAVING coalesce(sum(e.amount), 0) <> a.balance
+----
+
+query ?
+SELECT sum(balance), count(*) FROM accounts
+----
+0 3
+
+query ?
+SELECT payment, sum(amount), count(*) FROM entries GROUP BY payment ORDER BY payment
+----
+01941f29-7c00-7aaa-bfff-cccccccc0001 0 2
+01941f29-7c00-7aaa-bfff-cccccccc0002 0 2
+
+query ?
+SELECT f.name, t.name, x.amount FROM entries x JOIN entries y ON y.payment = x.payment AND y.amount < 0 JOIN accounts f ON f.id = y.account JOIN accounts t ON t.id = x.account WHERE x.amount > 0 ORDER BY 3
+----
+alice bob 30
+bank alice 100
+
+query ?
+SELECT p.note, a.name FROM payments p LEFT JOIN entries e ON e.payment = p.id AND e.account = '01941f29-7c00-7aaa-bfff-aaaaaaaa0000' LEFT JOIN accounts a ON a.id = e.account ORDER BY p.id
+----
+salary bank
+NULL NULL
+
+# The largest amounts that 128 bits can hold.
+statement ok
+UPDATE accounts SET balance = 340282366920938463463374607431768211455 WHERE name = 'bank'
+
+query ?
+SELECT balance, balance + balance, balance * 2 - balance = balance FROM accounts WHERE name = 'bank'
+----
+340282366920938463463374607431768211455 680564733841876926926749214863536422910 t
+
+statement error (22003)
+UPDATE accounts SET balance = balance * 10 WHERE name = 'bank'

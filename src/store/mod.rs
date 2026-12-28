@@ -191,25 +191,14 @@ impl Store {
             .chain(runs)
     }
 
-    /// Reads a range of keys. Deleted keys appear without a value.
+    #[cfg(test)]
     pub fn scan(&self, keys: Keys) -> Result<Scan<'_>, StorageError> {
         self.scan_in(keys, Direction::Ascending)
     }
 
-    /// The same in either direction.
+    /// Reads a range of keys. Deleted keys appear without a value.
     pub fn scan_in(&self, keys: Keys, direction: Direction) -> Result<Scan<'_>, StorageError> {
         Scan::merged(self.origins(None).collect(), keys, direction)
-    }
-
-    /// Reads a range in which keys were only ever added at the end. Then later runs have later keys,
-    /// and a scan that stops early doesn't have to look at all of them. All keys of the range must
-    /// have this filter key.
-    pub fn scan_appended(&self, keys: Keys, direction: Direction, filter_key: &[u8]) -> Scan<'_> {
-        let mut origins: Vec<_> = self.origins(Some(filter_key)).collect();
-        if direction == Direction::Ascending {
-            origins.reverse();
-        }
-        Scan::chained(origins, keys, direction)
     }
 
     /// Whether the shard should [freeze](Self::freeze) the store soon.

@@ -2,7 +2,7 @@
 //!
 //! A shard actor owns its log and balances. Actors share no memory and only talk by messages, so
 //! their data needs no locks. A shard can also be on another node, and [`Places`] knows which one.
-//! That makes no difference to the shards. The ledger's rules all live in [`Shard`], which knows
+//! That makes no difference to the shards. All the rules live in [`Shard`], which knows
 //! nothing about threads, mailboxes or nodes. That leaves this file and [`Storage`] as the only
 //! parts to replace when shards move to one thread per core.
 //!
@@ -38,7 +38,7 @@ mod copy;
 /// The most messages an actor handles with one disk sync.
 const MAX_BATCH: usize = 4096;
 /// How long a shard goes on with a read between two batches at most. If the batches take longer than
-/// that, transfers go first.
+/// that, commits go first.
 const MAX_READING_TIME: Duration = Duration::from_millis(2);
 
 /// How often a shard sends messages again that have got no answer.
@@ -46,13 +46,8 @@ const REMIND: Duration = Duration::from_secs(1);
 
 /// Where the answer to a commit goes.
 pub(crate) enum ReplyTo {
-    /// A client of this node, with the request's position in its call.
-    Here {
-        index: usize,
-        channel: Sender<(usize, CommitResult)>,
-    },
-    /// A client of this node that waits for nothing else, and that blocks no thread meanwhile.
-    Task(oneshot::Sender<CommitResult>),
+    /// A client of this node. It blocks no thread meanwhile.
+    Client(oneshot::Sender<CommitResult>),
     /// Another node.
     Node(Responder),
 }
@@ -60,10 +55,7 @@ pub(crate) enum ReplyTo {
 impl ReplyTo {
     fn reply(self, result: CommitResult) {
         match self {
-            Self::Here { index, channel } => {
-                let _ = channel.send((index, result));
-            }
-            Self::Task(channel) => {
+            Self::Client(channel) => {
                 let _ = channel.send(result);
             }
             Self::Node(responder) => responder.respond(Response::Commit(result)),
@@ -705,7 +697,7 @@ impl ActorSystem {
 
     /// Stops all actors, and waits until they have let go of their files.
     pub fn stop_all(&self) {
-        // Decisions still on their way to another shard arrive when the ledger is next opened.
+        // Decisions still on their way to another shard arrive when the database is next opened.
         for place in self.places.read().iter() {
             place.stop();
         }
@@ -842,7 +834,9 @@ pub(crate) fn now() -> u64 {
 mod tests {
     use super::*;
     use crate::log::{Log, LogIdentity};
-    use crate::sim::MemDirectory;
+    use crate::sim::{MemDirectory, ROWS, all_of, insert};
+    use crate::sql::select::Scan;
+    use crate::sql::value::Value;
     use crate::types::*;
     use std::fs::File;
 
@@ -933,10 +927,13 @@ mod tests {
         let (outgoing, mut frames) = tokio::sync::mpsc::unbounded_channel();
         places.connected(&link, outgoing.clone(), oneshot::channel().0);
         let commit = |transaction: Transaction| {
-            let (channel, replies) = channel();
-            let reply_to = ReplyTo::Here { index: 0, channel };
-            places.commit(transaction.coordinator(2), transaction, reply_to);
-            replies.recv().ok().map(|(_, result)| result)
+            let (channel, reply) = oneshot::channel();
+            places.commit(
+                transaction.coordinator(2),
+                transaction,
+                ReplyTo::Client(channel),
+            );
+            reply.blocking_recv().ok()
         };
         let read = |shard, question| {
             let (channel, replies) = channel();
@@ -945,34 +942,17 @@ mod tests {
             });
             replies.recv().ok().flatten()
         };
-        let id = |shard, local: u8| AccountId(u128::from(local) << 16).on_shard(ShardId(shard));
-        for id in [id(0, 1), id(0, 2), id(1, 1)] {
-            let mut open = Transaction::new();
-            open.open_account(Account {
-                id,
-                ledger: LedgerCode(1),
-                limit: BalanceLimit::None,
-            });
-            assert!(commit(open).unwrap().is_ok());
-        }
-        // Even ids are coordinated by shard 0.
-        let transfer = |n, credit| {
-            let mut transaction = Transaction::new();
-            transaction.transfer(Transfer {
-                id: TransferId(n),
-                debit: id(0, 1),
-                credit,
-                amount: 1,
-            });
-            transaction
-        };
+        // Shard 0 coordinates it.
+        let transaction = |local, other| all_of([insert(0, local, 1), insert(other, local, 2)]);
+        let all = || Question::Scan(Arc::new(Scan::rows(ROWS, 3, None, u64::MAX)));
+        assert!(commit(transaction(1, 1)).unwrap().is_ok());
 
         switches[1].store(true, std::sync::atomic::Ordering::SeqCst);
         for n in [2, 4] {
             let reject = Reject::ShardUnavailable(ShardId(1));
-            assert_eq!(commit(transfer(n, id(1, 1))), Some(Err(reject)));
+            assert_eq!(commit(transaction(n, 1)), Some(Err(reject)));
         }
-        assert!(read(1, Question::Summary).is_none());
+        assert!(read(1, all()).is_none());
         assert_eq!(
             places.failure(ShardId(1)).unwrap(),
             "I/O error: disk failed"
@@ -988,8 +968,8 @@ mod tests {
         // Their clients get an answer too.
         let requests = [
             Request::Clock,
-            Request::Read(Question::Summary),
-            Request::Commit(transfer(1, id(1, 1))),
+            Request::Read(all()),
+            Request::Commit(all_of([insert(1, 5, 1)])),
         ];
         for (n, request) in (0..).zip(requests) {
             places.request(ShardId(1), request, Responder::new(n, outgoing.clone()));
@@ -1004,12 +984,12 @@ mod tests {
             }
         }
         // The healthy shard carries on, and the holds were released.
-        assert!(commit(transfer(6, id(0, 2))).unwrap().is_ok());
-        let Some(Answer::Summary(summary)) = read(0, Question::Summary) else {
+        assert!(commit(all_of([insert(0, 6, 1)])).unwrap().is_ok());
+        let Some(Answer::Scan(Ok(part))) = read(0, all()) else {
             panic!("shard 0 is healthy");
         };
-        assert_eq!(summary.totals[&LedgerCode(1)].debits_posted, 1);
-        assert_eq!(summary.pending_holds, 0);
+        let rows = part.into_values();
+        assert_eq!(rows, [[0, 1, 1], [0, 6, 1]].map(|r| r.map(Value::Int)));
 
         // If another node is the real one, this one can't give away what it has.
         places.stop("this is an old copy");

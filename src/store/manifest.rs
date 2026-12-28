@@ -9,7 +9,7 @@ pub(super) const TEMPORARY_NAME: &str = "MANIFEST.tmp";
 const MAGIC: [u8; 8] = *b"PONEGIDX";
 /// Must change with anything in the store's files, including the keys and values. A store of another
 /// version is thrown away and made again from the log.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 
 /// What a run is, apart from its content.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

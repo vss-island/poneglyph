@@ -1,7 +1,7 @@
 //! One client's connection: its transaction, and running statements in it.
 //!
-//! Writes are kept until COMMIT and then sent to the ledger together. So a transaction never holds
-//! up others while its client thinks, and problems such as a missing account show up at COMMIT.
+//! Writes are kept until COMMIT and then sent to the shards together. So a transaction never holds
+//! up others while its client thinks, and problems such as a duplicate key show up at COMMIT.
 //!
 //! A session runs on the threads of the server's runtime. Waiting for a commit blocks none of them,
 //! so that thousands of clients can wait for the same disk sync at little cost.
@@ -41,7 +41,7 @@ struct Open {
     sources: Vec<Source>,
     /// The tables that it can't read any more, because the result of its writes isn't known yet.
     written: HashSet<TableId>,
-    /// Its rows in all other tables.
+    /// Its rows in all tables.
     own: OwnRows,
 }
 
@@ -359,8 +359,8 @@ impl Session {
                 Ok(Outcome::Done("CREATE TABLE"))
             }
             Plan::Select(select) => {
-                for from in &select.tables {
-                    self.check_readable(&from.table)?;
+                for table in &select.tables {
+                    self.check_readable(table)?;
                 }
                 let own = self.transaction.as_ref().map(|open| &open.own);
                 let nothing = OwnRows::default();
@@ -382,18 +382,15 @@ impl Session {
     /// Whether the transaction can still read a table.
     fn check_readable(&self, table: &Table) -> Result<(), SqlError> {
         let open = self.transaction.as_ref();
-        if open.is_none_or(|open| !open.has_written(table.id)) {
+        if open.is_none_or(|open| !open.written.contains(&table.id)) {
             return Ok(());
         }
         let what = format!("reading \"{}\" after writing to it", table.name);
         Err(
-            SqlError::unsupported(format!("{what} in the same transaction")).hint(match table.id {
-                TableId::User(_) => {
-                    "Which rows ON CONFLICT DO NOTHING skips is only known at COMMIT. Read before \
-                     it, or after COMMIT."
-                }
-                _ => "Read before you write, or after COMMIT.",
-            }),
+            SqlError::unsupported(format!("{what} in the same transaction")).hint(
+                "Which rows ON CONFLICT DO NOTHING skips is only known at COMMIT. Read before it, or \
+                 after COMMIT.",
+            ),
         )
     }
 
@@ -466,24 +463,26 @@ impl Session {
         // Without a transaction, the statement is one by itself.
         let open = self.transaction.get_or_insert_with(|| Open::new(true));
         let mut count = rows.len();
-        for NewRow { write, values } in rows {
+        for NewRow {
+            key,
+            stored,
+            values,
+        } in rows
+        {
             let source = Source::Row(insert.table.clone(), values);
-            if let Write::InsertRow { key, value } = &write {
-                let own = open.own.get(key);
-                if insert.skip_existing && own.is_some_and(|own| own.value.is_some()) {
-                    count -= 1;
-                    continue;
-                }
-                if own.is_some() || !insert.skip_existing {
-                    open.insert_row(key.clone(), value.clone(), source)?;
-                    continue;
-                }
+            let own = open.own.get(&key);
+            if insert.skip_existing && own.is_some_and(|own| own.value.is_some()) {
+                count -= 1;
+                continue;
+            }
+            if own.is_some() || !insert.skip_existing {
+                open.insert_row(key, stored, source)?;
+                continue;
             }
             open.written.insert(insert.table.id);
-            if !insert.skip_existing {
-                open.writes.must_be_new.insert(open.writes.writes.len());
-            }
-            open.writes.writes.push(write);
+            open.writes
+                .writes
+                .push(Write::InsertRow { key, value: stored });
             open.sources.push(source);
         }
         let mut skipped = HashSet::new();
@@ -579,7 +578,7 @@ impl Session {
         } = open;
         let is_change = |write: &Write| matches!(write, Write::ChangeRow { .. });
         let has_changes = writes.writes.iter().any(is_change);
-        let result = self.db.ledger.commit_async(writes).await;
+        let result = self.db.ledger.commit(writes).await;
         let result = result.map_err(|e| match &e {
             Error::Rejected(Reject::AlreadyExists(index)) => match &sources[*index] {
                 row @ Source::Row(..) => row_exists(&row.describe()),
@@ -591,21 +590,13 @@ impl Session {
                 SqlError::new(code::SERIALIZATION, message)
                     .hint("Nothing was written. Run the whole transaction again.")
             }
-            Error::Rejected(Reject::AccountConflict(id)) => {
-                row_exists(&format!("\"accounts\" (id)=({id})"))
-                    .hint("The account exists with another ledger or balance limit.")
-            }
-            Error::Rejected(Reject::TransferConflict(id)) => {
-                row_exists(&format!("\"transfers\" (id)=({id})"))
-                    .hint("The id belongs to a different transfer.")
-            }
             // An UPDATE such as `n = n + 1` would do its work twice.
             Error::Unavailable { .. } if has_changes => ledger_error(e).hint(
                 "All of the transaction was made, or nothing. When the shard is back, look which \
                  before you run it again.",
             ),
             Error::Unavailable { .. } => ledger_error(e)
-                .hint("When the shard is back, send the same rows with the same ids again."),
+                .hint("When the shard is back, send the same rows with the same keys again."),
             _ => ledger_error(e),
         });
         if result.is_ok() && sources.iter().any(|s| matches!(s, Source::Table(_))) {
@@ -736,16 +727,6 @@ impl Open {
     fn creates(&self, name: &str) -> bool {
         let mut sources = self.sources.iter();
         sources.any(|s| matches!(s, Source::Table(table) if table == name))
-    }
-
-    fn has_written(&self, table: TableId) -> bool {
-        match table {
-            // A transfer changes accounts.
-            TableId::Accounts | TableId::AccountsAt => [TableId::Accounts, TableId::Transfers]
-                .iter()
-                .any(|t| self.written.contains(t)),
-            table => self.written.contains(&table),
-        }
     }
 }
 

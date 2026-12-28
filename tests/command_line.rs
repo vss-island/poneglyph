@@ -204,8 +204,8 @@ fn a_backup_is_restored_once_and_then_started() {
     let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
     let (backup, new, cluster) = (path("backup"), path("new"), path("cluster"));
     {
-        let ledger = poneglyph::Ledger::create(path("db"), 3).unwrap();
-        ledger.back_up(&backup).unwrap();
+        let database = poneglyph::Database::create(path("db"), 3).unwrap();
+        database.back_up(&backup).unwrap();
     }
     let (code, _, err) = run(&["--restore", &path("nothing"), &new]);
     assert_eq!(code, Some(1));
@@ -220,7 +220,7 @@ fn a_backup_is_restored_once_and_then_started() {
     assert!(out.contains("as of 20"), "{out}");
     let (code, _, err) = run(&["--restore", &backup, &new]);
     assert_eq!(code, Some(1));
-    assert!(err.contains("already holds a ledger"), "{err}");
+    assert!(err.contains("already holds a database"), "{err}");
     let (_server, lines) = start(Path::new(&new), &["--shards", "5"]);
     assert!(lines[0].contains("has 3 shards already"), "{lines:?}");
 

@@ -1,7 +1,8 @@
 # Poneglyph
 
-A database for ledgers, written in Rust. The goal is a SQL-compatible database that is optimized for
-moving money between accounts and can shard across machines.
+A SQL database written in Rust, which speaks the protocol of Postgres and can shard across machines. It is a
+general one, whose tables are all your own, and it is made to be good at ledgers: transactions across shards that
+never happen in part, sums that every reader sees as of one instant, and an append-only log of everything.
 
 **Status:** it runs on one or several machines, as a server for Postgres clients or as an embedded Rust
 library. There are backups and copies of the shards on other machines, but no passwords yet, and the on-disk format may
@@ -14,31 +15,48 @@ cargo run --release -- /tmp/ledger
 psql -h 127.0.0.1
 ```
 
-Two tables are always there: `accounts` and `transfers`.
+A ledger can be three tables:
 
 ```sql
-INSERT INTO accounts (id, ledger, balance_limit) VALUES
-    ('0194d3c0-0000-7000-8000-00000000000a', 978, 'none'),                   -- the bank
-    ('0194d3c0-0000-7000-8000-00000000000b', 978, 'debits_within_credits');  -- Alice
+CREATE TABLE accounts (id uuid PRIMARY KEY, name text NOT NULL, balance bigint NOT NULL DEFAULT 0);
+CREATE TABLE payments (id uuid PRIMARY KEY, effective_at timestamptz NOT NULL, note text);
+CREATE TABLE entries (
+    account uuid, effective_at timestamptz, payment uuid, amount bigint NOT NULL,
+    PRIMARY KEY (account, effective_at, payment)
+);
 
-INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES
-    (uuidv7(), '0194d3c0-0000-7000-8000-00000000000a', '0194d3c0-0000-7000-8000-00000000000b', 2500);
-
-SELECT id, balance FROM accounts ORDER BY balance;
+INSERT INTO accounts VALUES
+    ('0194d3c0-0000-7000-8000-00000000000a', 'the shop', 0),
+    ('0194d3c0-0000-7000-8000-00000000000b', 'Alice', 2500);
+-- What Alice starts with is an entry too.
+INSERT INTO entries VALUES
+    ('0194d3c0-0000-7000-8000-00000000000b', now(), '0194d3c0-0000-7000-8000-0000000000fe', 2500);
 ```
 
-Your own tables can change in the same transaction as the money:
+A payment changes both balances and has an entry on each side, all in one transaction:
 
 ```sql
-CREATE TABLE orders (id uuid PRIMARY KEY DEFAULT uuidv7(), transfer uuid NOT NULL, note text);
-
 BEGIN;
-INSERT INTO transfers VALUES
-    ('0194d3c0-0000-7000-8000-0000000000ff', '0194d3c0-0000-7000-8000-00000000000b',
-     '0194d3c0-0000-7000-8000-00000000000a', 950);
-INSERT INTO orders (transfer, note) VALUES ('0194d3c0-0000-7000-8000-0000000000ff', 'coffee');
+INSERT INTO payments VALUES ('0194d3c0-0000-7000-8000-0000000000ff', now(), 'coffee');
+UPDATE accounts SET balance = balance - 950
+    WHERE id = '0194d3c0-0000-7000-8000-00000000000b' AND balance >= 950;
+UPDATE accounts SET balance = balance + 950 WHERE id = '0194d3c0-0000-7000-8000-00000000000a';
+INSERT INTO entries VALUES
+    ('0194d3c0-0000-7000-8000-00000000000b', now(), '0194d3c0-0000-7000-8000-0000000000ff', -950),
+    ('0194d3c0-0000-7000-8000-00000000000a', now(), '0194d3c0-0000-7000-8000-0000000000ff', 950);
 COMMIT;
 ```
+
+- **If the first `UPDATE` changes no row, Alice has too little.** Then send `ROLLBACK`. The condition still
+  holds at the `COMMIT`, because that fails if somebody has changed the row in the meantime. A `SELECT` before
+  the payment doesn't give you that.
+- **If `COMMIT` fails with 40001,** another payment has changed one of the accounts. Send the whole
+  transaction again.
+- **The id of the payment comes from your application.** After a lost connection, look for it in `payments` to
+  know whether the payment was made. If you send it all again anyway, it can't be made twice, because `COMMIT` fails
+  with 23505.
+- **`effective_at` can be in the past.** It is a column like any other, and a balance at some date is the sum of the
+  entries up to then.
 
 ## Several machines
 
@@ -50,7 +68,7 @@ poneglyph --new-cluster cluster.txt --nodes db1:5433,db2:5433,db3:5433 --shards 
 ```
 
 With `--copies 3`, every shard is on three nodes, and any one of them can be lost without losing a confirmed
-payment. Without it, each shard is only on one.
+transaction. Without it, each shard is only on one.
 
 Copy that file to every machine, and start each node there with its own number:
 
@@ -73,7 +91,7 @@ after another, and start the new one with `--create`. It has no shards until you
   Whoever has it can read and change everything. Clients still connect without passwords, so each node
   accepts them only from its own machine.
 - **Without `--create`, a node never starts empty.** If its disk wasn't mounted, that would look like a
-  new node, and its money would seem to be gone.
+  new node, and its data would seem to be gone.
 - **Never run a node twice.** The other nodes remember the newest start of each node, and refuse older
   copies and nodes that were created a second time. Those then stop, and can't be started again. But a copy that can't reach any
   other node doesn't find out, and still answers clients on its own machine.
@@ -95,8 +113,8 @@ after another, and start the new one with `--create`. It has no shards until you
   other shards carry on, but a query over all shards fails.
 - **When a node is lost**, with or without copies, a transaction that was running may be
   reported with an unknown outcome (`08007`). Send it again with the same ids. If it had an `UPDATE` or
-  `DELETE`, look first whether it was made, because those would do their work a second time. A transfer
-  or a row with an id of its own in the same transaction tells you.
+  `DELETE`, look first whether it was made, because those would do their work a second time. A new row
+  with an id of its own in the same transaction tells you, and stops a second time too.
 - **The clocks of the machines** must not differ by more than ten seconds, or the nodes won't talk to
   each other. Use NTP.
 - **The list of tables** is on shard 0, so a node waits until it can reach that shard when it starts.
@@ -142,31 +160,33 @@ poneglyph --restore /backups/ledger --cluster new.txt --node 1 /var/lib/poneglyp
   again.
 - **Stop the old database** before clients use the new one. They are two separate databases from then on.
 
-On one machine with 4 CPUs, a backup of 2 million transfers (496 MiB) took one second, and restoring 3.8
-million took 14 seconds. While full backups ran one after another, a third fewer transfers were posted.
+On one machine with 4 CPUs, a backup of 496 MiB took one second.
 
 ## Speed
 
-On one machine with 4 CPUs and 128 clients, it posts two to three times as many transfers per second as
-Postgres 16 with the same durability, and about ten times as many if a few accounts are in most transfers.
-With a single client Postgres is faster. [docs/benchmarks.md](docs/benchmarks.md) has the numbers, and
-`cargo bench` measures them again.
+Payments are still slower than in Postgres 16 with the same durability. On one machine with 4 CPUs and 32 or 128
+clients, Postgres posts two to four times as many per second, and up to thirty times as many if many large
+transactions change the same accounts. [docs/benchmarks.md](docs/benchmarks.md) has the numbers and the reasons, and `cargo
+bench` measures them again. What would help most is to
+make changes on the shard, without reading the row first.
 
-## What the core guarantees
+## What it guarantees
 
-- **Debits equal credits.** A transfer changes both of its accounts or neither, even if they are on
-  different shards and the machine loses power halfway.
-- **Transactions are whole.** One can open accounts and post many transfers, on any shards. All of it
-  happens at the same moment or none of it does.
-- **Retries are safe.** Each transfer has an id that you choose, ideally a UUIDv7. It belongs to that
-  transfer in the whole database. Sending it again never posts it twice, and returns the original
-  posting time.
-- **An answer is final.** `Ok` means that the transfer is synced to disk.
-- **History can't be edited.** The log is append-only and there is no call to change or delete a
-  transfer. You correct a mistake with a new transfer. Damaged data is refused, never used.
-- **The past is one lookup.** `totals_at` returns what an account had received and spent at any time,
-  however long its history is.
-- **Limits hold.** An account can be barred from spending more than it has received.
+- **Transactions are whole.** One can change many rows of several tables, on any shards. All of it happens at the
+  same moment or none of it does, even if the machine loses power halfway.
+- **An answer is final.** Once `COMMIT` has succeeded, everything is synced to disk.
+- **A `SELECT` sees one instant,** on all shards and in all of its tables. It sees every transaction
+  that was confirmed before it was sent. So if payments only move money, the sum of all balances never changes, no
+  matter how many payments are being made.
+- **Changes don't get lost.** If two transactions change the same row, the second one fails or runs again
+  with the new row.
+- **A primary key is there once** in the whole database, so a request with an id of its own can't
+  happen twice.
+- **Damaged data is refused, never used.**
+
+`SELECT`s in a transaction aren't checked again at the `COMMIT`. If a change depends on a row that was read,
+change that row with an `UPDATE` that has the condition in its `WHERE`, and look whether it changed one. An
+`UPDATE` without the condition isn't enough, because it reads the row again.
 
 ## SQL
 
@@ -176,13 +196,10 @@ With a single client Postgres is faster. [docs/benchmarks.md](docs/benchmarks.md
 | Types | `boolean`, `smallint`, `integer`, `bigint`, `numeric`, `text`, `varchar`, `uuid`, `timestamptz` |
 | Functions | `count`, `sum`, `avg`, `min`, `max`, `uuidv7`, `uuidv7_beside`, `gen_random_uuid`, `now`, `coalesce`, `abs`, `lower`, `upper`, `length` |
 
-The primary key decides how fast a table can be searched:
+The primary key decides how fast a table can be searched. That of `entries` above begins with the account and the
+date:
 
 ```sql
-CREATE TABLE entries (
-    account uuid, effective_at timestamptz, transfer uuid, amount bigint NOT NULL,
-    PRIMARY KEY (account, effective_at, transfer)
-);
 SELECT sum(amount) FROM entries WHERE account = $1 AND effective_at <= '2026-06-30';
 SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1;
 ```
@@ -199,132 +216,92 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
 - Tables from before this order existed keep working, but only a complete key is looked up there. Copy the rows
   into a new table to change that.
 
-`accounts` has `id`, `ledger` (accounts can only trade within the same one, normally a currency) and
-`balance_limit`, which is `none`, `debits_within_credits` or `credits_within_debits`. The database
-adds `balance` (credits minus debits), `debits_posted`, `credits_posted`, `debits_pending`,
-`credits_pending` and `opened_at`. `transfers` has `id`, `debit_account`, `credit_account`, `amount`
-and `posted_at`. Amounts are whole numbers in the smallest unit, such as cents.
-
-`accounts_at(time)` is used like a table and has the accounts as they were at that time:
-
-```sql
-SELECT id, balance FROM accounts_at('2026-11-30 23:59:59.999999+00') ORDER BY balance;
-```
-
-- It counts all transfers with a `posted_at` up to that time. The answer for a time in the past never
-  changes, and all balances of a ledger in it add up to zero.
-- With `WHERE id = …` it is one lookup, however long the account's history is.
-- Accounts that weren't open yet are missing, and so are the columns with pending amounts, because
-  those of the past aren't kept.
-- A time in the future gives the balances of now. That needs all shards even for one account, because
-  their clocks can differ a little.
-
-- **Make the id of a transfer in your application**, and use `ON CONFLICT DO NOTHING`. Then you can
-  send it again after a lost connection and it posts once. If the id belongs to a different transfer,
-  you get an error anyway.
-- **Writes reach the ledger at `COMMIT`.** So an overdrawn account, a missing account or a duplicate
-  key inside `BEGIN` shows up as an error of `COMMIT`. `ON CONFLICT DO NOTHING` counts its rows before
-  it knows which ones will be skipped.
+- **Conflicts show up at `COMMIT`.** A duplicate key inside `BEGIN` is an error of `COMMIT`.
+  `ON CONFLICT DO NOTHING` counts its rows before it knows which ones will be skipped.
 - **Joins** can be inner, left, right, full or cross joins, with `ON`, `USING` or commas. All tables are
-  read as of the same instant. If a join asks for the first columns of a primary key, or for `debit_account`
-  or `credit_account`, only the rows with those values are read. So follow ids where you can:
-  `orders JOIN transfers ON transfers.id = orders.transfer WHERE orders.id = 7` reads two rows.
-- **`UPDATE` and `DELETE` work on your own tables**, and never on `accounts` and `transfers`. Correct a
-  mistake there with a transfer in the other direction. `UPDATE … FROM` and `DELETE … USING` don't exist
-  yet.
+  read as of the same instant. If a join asks for the first columns of a primary key, only the rows with
+  those values are read. So follow ids where you can:
+  `orders JOIN payments ON payments.id = orders.payment WHERE orders.id = 7` reads two rows.
+- **`UPDATE … FROM` and `DELETE … USING`** don't exist yet.
 - **A changed row can make `COMMIT` fail.** If somebody else changes a row after your transaction has
   updated or deleted it and before its `COMMIT`, then `COMMIT` fails with the error 40001 and writes
   nothing. Run the whole transaction again. In Postgres the second transaction would have waited
   instead. An `UPDATE` or `DELETE` without `BEGIN` tries again by itself, for up to 10 seconds.
-- **A transaction sees its own changes** in ordinary tables, but not in `accounts` and `transfers`.
-  Reading those after writing to them is an error. So is reading a table after `ON CONFLICT DO NOTHING`
-  in the same transaction, or using a table that the transaction has created.
+- **A transaction sees its own changes.** But reading a table after `ON CONFLICT DO NOTHING` in the same
+  transaction is an error, and so is using a table that the transaction has created.
 - Anything else that isn't supported is an error too, and never ignored.
 
-`uuidv7_beside(id)` makes an id on the same shard as another one. A row whose shard is
-decided by one `uuid` is stored by the same rule, so an order can live beside its account.
+`uuidv7_beside(id)` makes an id on the same shard as another one. A transaction within one shard needs one disk sync
+instead of two, so this makes payments between accounts that often trade with each other faster.
 
 ## Rust
 
+The database can also run inside your program. It has the same SQL there:
+
 ```rust
-use poneglyph::{
-    Account, AccountId, BalanceLimit, Ledger, LedgerCode, Transaction, Transfer, TransferId,
-};
+use std::sync::Arc;
+
+use poneglyph::{Database, Uuid, Value};
 
 # let dir = tempfile::tempdir()?;
 # let path = dir.path();
-let ledger = Ledger::create(path, 16)?;
+let database = Arc::new(Database::create(path, 16)?);
+let mut connection = database.connect()?;
+connection.run("CREATE TABLE accounts (id uuid PRIMARY KEY, balance bigint NOT NULL)")?;
 
-// The id decides the shard. A new UUIDv7 lands on a random one.
-let bank = AccountId::now_v7();
-let alice = AccountId::now_v7();
-for (id, limit) in [(bank, BalanceLimit::None), (alice, BalanceLimit::DebitsWithinCredits)] {
-    ledger.open_account(Account { id, ledger: LedgerCode(978), limit })?;
-}
+let (alice, shop) = (Uuid::now_v7(), Uuid::now_v7());
+let open = "INSERT INTO accounts VALUES ($1, $2)";
+connection.query(open, &[Value::Uuid(alice), Value::Int(25_00)])?;
+connection.query(open, &[Value::Uuid(shop), Value::Int(0)])?;
 
-let deposit = Transfer { id: TransferId::now_v7(), debit: bank, credit: alice, amount: 25_00 };
-let receipt = ledger.transfer(deposit)?;
-assert!(!receipt.duplicate);
-assert!(ledger.transfer(deposit)?.duplicate);
+connection.run("BEGIN")?;
+let take = "UPDATE accounts SET balance = balance - $2 WHERE id = $1 AND balance >= $2";
+let taken = connection.query(take, &[Value::Uuid(alice), Value::Int(9_50)])?;
+assert_eq!(taken.count, 1);
+let give = "UPDATE accounts SET balance = balance + $2 WHERE id = $1";
+connection.query(give, &[Value::Uuid(shop), Value::Int(9_50)])?;
+connection.run("COMMIT")?;
 
-// Opens a shop's account and pays it, or does neither.
-let shop = AccountId::now_v7();
-let mut purchase = Transaction::new();
-purchase
-    .open_account(Account { id: shop, ledger: LedgerCode(978), limit: BalanceLimit::None })
-    .transfer(Transfer { id: TransferId::now_v7(), debit: alice, credit: shop, amount: 9_50 });
-ledger.commit(purchase)?;
-assert_eq!(ledger.account(shop)?.unwrap().credits_posted, 9_50);
-
-// What Alice had after the deposit, before the purchase.
-let then = ledger.totals_at(alice, receipt.posted_at)?.unwrap();
-assert_eq!((then.credits_posted, then.debits_posted), (25_00, 0));
+let result = connection.query("SELECT balance FROM accounts ORDER BY balance", &[])?;
+assert_eq!(result.rows, [[Value::Int(9_50)], [Value::Int(15_50)]]);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
 ## How it works
 
-Each shard is an actor. It owns its accounts, its balances and its own log, and handles one message
-at a time, so there are no locks. Messages that arrive while the disk is syncing are handled
-together with the next sync. A transaction involves the shards of its accounts, and the shard that
-each transfer id belongs to, which keeps that id unique. If that is more than one shard, they send
-each other messages, and each holds its part until one of them logs the decision. `src/shard.rs`
-describes that protocol.
+Each shard is an actor. It owns its rows and its own log, and handles one message at a time, so there are no
+locks. Messages that arrive while the disk is syncing are handled together with the next sync. If a
+transaction writes to more than one shard, they send each other messages, and each holds its part until one
+of them logs the decision. `src/shard.rs` describes that protocol.
 
-A read sees every transaction that was confirmed before the read was sent. So does a transfer: money
-that any client has seen arrive can be spent at once. Money that another payment holds counts as
-spent until that payment is decided.
-
-A `SELECT` that looks at every shard sees all of them at the same instant, so `sum(balance)` over all
-accounts of a ledger is always zero. It leaves out transfers that are posted while it runs. The clocks
-of the shards don't have to agree for that, and `src/shard.rs` describes how it works. Only the pending
-amounts are those of the moment at which each shard answers.
+A read sees every transaction that was confirmed before the read was sent. A `SELECT` that looks at every
+shard sees all of them at the same instant, and leaves out what is written while it runs. The clocks of the shards
+don't have to agree for that, and `src/shard.rs` describes how it works.
 
 An `UPDATE` or `DELETE` first reads its rows, with the time at which each was written. The shards check
 at the commit that these are still the rows that are there. For a `SELECT` that has just begun, a shard
 keeps the rows that were replaced last in memory (`src/old_rows.rs`).
 
 The log is the truth, and each shard also has a store, which is a small log-structured merge tree.
-New transfers, rows and account history collect in memory, go to disk as sorted files when there are
-enough, and are merged into bigger files bit by bit. Opening a database loads the accounts from the
-stores and replays only the end of each log. `src/store/mod.rs` describes how that survives crashes.
+New rows collect in memory, go to disk as sorted files when there are enough, and are merged into bigger files
+bit by bit. Opening a database replays only the end of each log. `src/store/mod.rs` describes how that
+survives crashes.
 If a store is lost, it is made again from the log.
 
 A SQL connection keeps the writes of its transaction until `COMMIT` and then sends them all at once,
 so nobody waits for a client that is thinking. For a `SELECT`, each shard filters, sums and sorts its
 own rows, and the results are merged. If that takes long, the shard does it in short steps and goes on
-with transfers in between, but the result is still as of one time. The tables of a join are put together
-on the node that got the query. A condition such as `id = …` or `debit_account = …` asks only
-the shard that has the answer. The transfers of one account come from its history, so a condition on
-`posted_at` and `ORDER BY posted_at DESC LIMIT 50` read only what they need.
+with other work in between, but the result is still as of one time. The tables of a join are put together
+on the node that got the query. If the conditions name the columns that decide the shard, only that shard is asked.
 
 | File | Contents |
 | --- | --- |
-| `src/ledger.rs` | The public API and the files on disk |
+| `src/connection.rs` | SQL for Rust programs |
+| `src/ledger.rs` | The shards of a node, and the files on disk |
 | `src/actor.rs` | Mailboxes and threads |
 | `src/cluster/` | The connections to other nodes, and the files that describe a cluster, described in [docs/network-format.md](docs/network-format.md) |
 | `src/shard.rs` | One shard's rules and the cross-shard protocol, without threads or files |
-| `src/state.rs` | What a shard knows: balances and holds in memory, the rest in its store |
+| `src/state.rs` | What a shard knows: undecided transactions in memory, the rest in its store |
 | `src/backup.rs` | Backups and restoring them, described in [docs/backup-format.md](docs/backup-format.md) |
 | `src/store/`, `src/entry.rs` | The store and what is in it, described in [docs/store-format.md](docs/store-format.md) |
 | `src/log.rs`, `src/record.rs` | The log, described in [docs/log-format.md](docs/log-format.md) |
@@ -335,17 +312,12 @@ the shard that has the answer. The transfers of one account come from its histor
 
 ## Current limits
 
-- All accounts are kept in memory, at roughly 200 bytes each. So is an index of the stores, which
-  grows by a few bytes for every transfer.
+- An index of the stores is kept in memory. It grows by a few bytes for every row.
 - The logs are never shortened, so what was deleted from a table is still in them. Together with the
   stores, a database takes up almost three times the size of its logs.
 - Opening a database checks only the part of the log that isn't in the store yet. To check all of it,
   move the `shard-…` directories away while the database is stopped, and open it again.
 - Each shard needs up to about 20 open files. With very many shards, raise the limit of the process.
-- If a shard stops in the middle of a transaction, the later history of the accounts in that
-  transaction stays in memory on the other shards until the database is opened again.
-- An account's past goes by posting time. There is no way yet to post a transfer with an earlier
-  date and get balances by that date.
 - The server only accepts clients from its own machine, because there are no passwords yet.
 - A node can't be taken out of the cluster file, but all its shards can move away if they have no copies.
   Shards don't move by themselves.
@@ -354,9 +326,8 @@ the shard that has the answer. The transfers of one account come from its histor
 - Subqueries, `NATURAL JOIN`, joins in parentheses, indexes, savepoints and `REPEATABLE READ` don't exist yet. Neither do the system
   tables of Postgres, so `\d` in psql and tools such as SQLAlchemy don't work.
   `information_schema.tables` and `information_schema.columns` do.
-- A search without a condition on the first columns of the primary key, or on an account of a transfer, looks
-  at every row. It takes turns with
-  transfers, and slows them down meanwhile. The whole result is built in memory.
+- A search without a condition on the first columns of the primary key looks at every row. It takes turns
+  with transactions, and slows them down meanwhile. The whole result is built in memory.
 - A join keeps what it needs of its tables in memory. It is refused if that is more than 5 million rows
   from one table, if it has more rows than that, or if it would compare more than a billion pairs. All
   joins that run on a node can use about 1 GiB together, and one that needs more is refused. A join needs
@@ -365,13 +336,12 @@ the shard that has the answer. The transfers of one account come from its histor
 - Several statements in one message are one transaction, as in Postgres, except that a
   `CREATE TABLE` at the start takes effect at once. Statements that a driver sends in a pipeline
   without `BEGIN` commit one by one.
-- A transaction within one shard is faster, but new ids land on random shards. Use
-  `AccountId::beside` to put accounts that often trade together on the same one, and
-  `TransferId::beside` to put a transfer's id on the shard of its account.
-- The number of shards is fixed when a ledger is created.
+- Many transactions that change the same row at the same time get in each other's way, because only one of
+  them can win and the others have to start again.
+- The number of shards is fixed when a database is created.
 - A transaction across shards needs two disk syncs, one after another, before the caller gets its
   answer. Within a shard it needs one.
-- A transaction can write 768 KiB, which is about 12,000 transfers. That goes for `UPDATE` and `DELETE`
+- A transaction can write 768 KiB, which is several thousand rows. That goes for `UPDATE` and `DELETE`
   too, which count the whole new row or the key. So change a big table in parts, such as
   `WHERE id BETWEEN 1 AND 10000`.
 - If a shard's disk fails, that shard stops until its node is restarted, or another copy takes over. The
@@ -391,22 +361,22 @@ things going wrong. The tests here copy that:
 
 | Tests | What they do |
 | --- | --- |
-| `src/sim.rs` | Stops the shards inside random disk operations, then loses or damages whatever was not synced. Compares balances, histories and stores with the transfers that were sent |
+| `src/sim.rs` | Stops the shards inside random disk operations, then loses or damages whatever was not synced. Compares balances, entries and stores with the payments that were sent |
 | `src/sim/network.rs` | Also loses, repeats and reorders the messages between shards, and restarts single shards while the others carry on |
 | `src/sim/rows.rs` | Moves amounts between rows on such a network, which must keep their sum, also for those who read in the meantime |
-| `src/sim/copies.rs` | Keeps three copies of each shard, on machines that crash, get cut off or are lost for good. No confirmed transfer may get lost, and a leader that was replaced must not say anything |
+| `src/sim/copies.rs` | Keeps three copies of each shard, on machines that crash, get cut off or are lost for good. No confirmed transaction may get lost, and a leader that was replaced must not say anything |
 | `src/sim/cuts.rs` | Cuts the logs of these simulations at random times, as restoring a backup does, and compares the result with the past of the original |
 | `src/sim/faults.rs` | Makes reads, writes and syncs fail, and fills up the disk, before it cuts the power |
 | `tests/kill.rs` | Kills a real process with `SIGKILL`, over and over |
 | `tests/cluster.rs` | Runs three servers as one database, kills them, and cuts or stalls the connections between them while clients make payments, shards move and backups are made. The same with three copies of each shard, and one of the machines lost for good |
 | `tests/backup.rs` | Makes backups while clients make payments, restores them to different times, and damages them |
 | `tests/damage.rs` | Damages, cuts, swaps and extends the files, and fills up the disk |
-| `tests/model.rs` | Does random work on a ledger, and compares every answer with a simple model |
+| `tests/model.rs` | Does random work on tables, and compares every answer with a simple model |
 | `tests/slt.rs` | Runs the thousands of SQL statements in [tests/slt](tests/slt/README.md) in five setups |
 | `tests/random_sql.rs` | Asks random questions in several ways that must agree, such as with and without a lookup by key |
 | `tests/postgres/` | Compares random queries, and the answers in the scripts, with a real Postgres |
 | `tests/garbage.rs` | Sends broken SQL and broken messages |
-| `tests/sql.rs`, `tests/ledger.rs`, `tests/command_line.rs` | Use the server, the library and the program like an application would |
+| `tests/sql.rs`, `tests/database.rs`, `tests/command_line.rs` | Use the server, the library and the program like an application would |
 
 `cargo test` runs all of them except for `tests/postgres/`, which needs a server and says how to give it
 one. Random tests always try the same cases, unless these are set:
@@ -415,7 +385,7 @@ one. Random tests always try the same cases, unless these are set:
 - `PONEGLYPH_TEST_SEED=123` starts at another seed. A failure prints the seed that repeats it.
 
 New data goes to disk only once a shard has a MiB of it. Half of these setups use
-`Ledger::open_with_memory` with 1,000 bytes, so that small tests cover the stores on disk too.
+`Database::open_with_memory` with 1,000 bytes, so that small tests cover the stores on disk too.
 
 Two tools test the tests. `cargo llvm-cov` shows which lines they never reach. `cargo mutants` puts in
 bugs and reports the ones that no test notices. CI runs both every night, `cargo mutants` on a part of the

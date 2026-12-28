@@ -24,6 +24,9 @@ pub(crate) const MAX_PAYLOAD: usize = 1 << 20;
 /// The first epoch of a shard. It gets a higher one whenever it goes to another node.
 pub(crate) const FIRST_EPOCH: u64 = 1;
 
+const UNKNOWN_RECORD: &str = "it holds a record that this version doesn't know. If the database has the \
+    built-in accounts and transfers of older versions, only those can read it. Nothing in it was changed";
+
 /// Written once at the start of the file, so a log can't be opened as another shard's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LogIdentity {
@@ -228,8 +231,8 @@ impl Chain {
         }
         let mut payload = &frame[FRAME_HEADER_LEN..];
         for _ in 0..header.count {
-            let entry = Entry::decode(&mut payload)
-                .ok_or_else(|| corrupt("it holds an unknown record".into()))?;
+            let entry =
+                Entry::decode(&mut payload).ok_or_else(|| corrupt(UNKNOWN_RECORD.into()))?;
             if entry.at <= position.last_at {
                 return Err(corrupt("its timestamps go back".into()));
             }
@@ -257,7 +260,7 @@ impl Chain {
     /// Covers the frame except for the checksum field itself, preceded by the database id.
     ///
     /// The id is random and never shown to clients. Without it, a client could hide a complete
-    /// frame inside a transfer's fields, and recovery would mistake it for real history.
+    /// frame inside the fields of a row, and recovery would mistake it for real history.
     fn frame_crc(&self, frame: &[u8]) -> u32 {
         let mut hasher = crc32fast::Hasher::new();
         hasher.update(&self.database.to_le_bytes());
@@ -578,8 +581,11 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::sim::MemDisk;
+    use crate::types::{RowKey, Write};
 
     const ID: LogIdentity = LogIdentity {
         database: 42,
@@ -594,6 +600,16 @@ mod tests {
             at: n,
             record: Record::Aborted { hold: n },
         }
+    }
+
+    fn insert_row(value: impl Into<Arc<[u8]>>) -> Write {
+        let key = RowKey {
+            table: 0,
+            place: 0,
+            key: [1].into(),
+        };
+        let value = value.into();
+        Write::InsertRow { key, value }
     }
 
     fn open(bytes: Vec<u8>) -> Result<(Vec<Entry>, MemDisk), StorageError> {
@@ -671,16 +687,11 @@ mod tests {
 
     #[test]
     fn large_batches_are_split_into_frames() {
-        let transfer = crate::types::Transfer {
-            id: crate::types::TransferId(1),
-            debit: crate::types::AccountId(1),
-            credit: crate::types::AccountId(2),
-            amount: 1,
-        };
-        let entry = |at, transfers| Entry {
+        let write = insert_row([7; 45]);
+        let entry = |at, writes| Entry {
             at,
             record: Record::Applied {
-                writes: vec![crate::types::Write::Transfer(transfer); transfers],
+                writes: vec![write.clone(); writes],
             },
         };
         // Many small records, then some that need most of a frame each.
@@ -704,6 +715,30 @@ mod tests {
         let crc = log.chain.frame_crc(&bytes[start..]);
         bytes[start + CRC_AT..start + FRAME_HEADER_LEN].copy_from_slice(&crc.to_le_bytes());
         bytes
+    }
+
+    /// Older versions had accounts and transfers, which were writes of type 1 and 2.
+    #[test]
+    fn a_log_with_transfers_is_refused_with_the_reason() {
+        let entry = |writes| Entry {
+            at: 1,
+            record: Record::Applied { writes },
+        };
+        let mut before_writes = Vec::new();
+        entry(Vec::new()).encode(&mut before_writes);
+        let mut disk = MemDisk::default();
+        Log::create(&mut disk, &ID).unwrap();
+        let start = disk.bytes().len();
+        let mut log = Log::open(disk.clone(), &ID, None, &mut ignore).unwrap();
+        log.append(&[entry(vec![insert_row([7; 64])])]).unwrap();
+        for kind in [1, 2] {
+            let mut bytes = disk.bytes();
+            bytes[start + FRAME_HEADER_LEN + before_writes.len()] = kind;
+            let crc = log.chain.frame_crc(&bytes[start..]);
+            bytes[start + CRC_AT..start + FRAME_HEADER_LEN].copy_from_slice(&crc.to_le_bytes());
+            let error = open(bytes).err().unwrap().to_string();
+            assert!(error.contains("accounts and transfers"), "{error}");
+        }
     }
 
     /// An intact frame from a future version must be refused, not cut off as torn.
@@ -750,9 +785,9 @@ mod tests {
         }
     }
 
-    /// A client chooses 64 bytes of each transfer, which is enough for a whole small frame.
+    /// A client chooses what is in a row, which can be a whole frame.
     #[test]
-    fn a_frame_hidden_in_a_transfer_is_not_mistaken_for_history() {
+    fn a_frame_hidden_in_a_row_is_not_mistaken_for_history() {
         let mut payload = Vec::new();
         entry(1).encode(&mut payload);
         for payload in [Vec::new(), payload] {
@@ -769,25 +804,15 @@ mod tests {
             hasher.update(&fake[..CRC_AT]);
             hasher.update(&fake[FRAME_HEADER_LEN..]);
             fake[CRC_AT..FRAME_HEADER_LEN].copy_from_slice(&hasher.finalize().to_le_bytes());
-            assert!(fake.len() <= 64);
-            fake.resize(64, 0);
-
-            let field = |i: usize| u128::from_le_bytes(fake[i * 16..][..16].try_into().unwrap());
-            let transfer = crate::types::Transfer {
-                id: crate::types::TransferId(field(0)),
-                debit: crate::types::AccountId(field(1)),
-                credit: crate::types::AccountId(field(2)),
-                amount: field(3),
-            };
             let (bytes, _) = sample();
             let disk = MemDisk::with_bytes(bytes);
             let mut log = Log::open(disk.clone(), &ID, None, &mut ignore).unwrap();
             let record = Record::Applied {
-                writes: vec![crate::types::Write::Transfer(transfer)],
+                writes: vec![insert_row(&*fake)],
             };
             log.append(&[Entry { at: 9, record }, entry(10)]).unwrap();
             let mut torn = disk.bytes();
-            assert!(torn.windows(64).any(|w| w == fake));
+            assert!(torn.windows(fake.len()).any(|w| w == fake));
             torn.pop();
             assert_eq!(open(torn).unwrap().0.len(), 3);
         }

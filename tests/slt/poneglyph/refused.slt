@@ -20,8 +20,11 @@ SELECT x.a FROM t x JOIN (t y JOIN t z ON y.a = z.a) ON x.a = y.b
 statement error (42601)
 SELECT x.a FROM t x JOIN t y
 
-statement error (42P01)
-SELECT x.a FROM t x JOIN accounts_at(x.opened_at) ON true
+statement error (42883)
+SELECT x.a FROM t x JOIN generate_series(1, x.b) ON true
+
+statement error (42883)
+SELECT * FROM t(1)
 
 statement error (0A000)
 SELECT x.a FROM t x JOIN (SELECT a FROM t) y ON x.a = y.a
@@ -87,19 +90,10 @@ statement error (0A000)
 DELETE FROM information_schema.tables
 
 statement error (0A000)
-UPDATE accounts_at(now()) SET ledger = 5
-
-statement error (0A000)
 TRUNCATE t
 
 statement error (0A000)
 DROP TABLE t
-
-statement error (0A000)
-UPDATE accounts SET ledger = 5
-
-statement error (0A000)
-DELETE FROM transfers
 
 statement error (0A000)
 SAVEPOINT s
@@ -148,31 +142,6 @@ SET nope = 1
 
 statement ok
 SET application_name = 'x'
-
-# The generated columns belong to the database.
-statement error (428C9)
-INSERT INTO accounts (id, ledger, balance_limit, balance) VALUES ('00000000-0000-0000-0000-000000000001', 1, 'none', 5)
-
-statement error (0A000)
-INSERT INTO accounts (id, ledger, balance_limit) VALUES ('00000000-0000-0000-0000-000000000001', 1, 'none') RETURNING opened_at
-
-query ?
-SELECT count(*) FROM accounts
-----
-0
-
-# A transaction can't read what it has written to the ledger.
-statement ok
-BEGIN
-
-statement ok
-INSERT INTO accounts (ledger) VALUES (3)
-
-statement error (0A000)
-SELECT count(*) FROM accounts
-
-statement ok
-ROLLBACK
 
 statement ok
 BEGIN

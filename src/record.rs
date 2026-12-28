@@ -2,9 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::types::{
-    Account, AccountId, BalanceLimit, LedgerCode, RowKey, ShardId, Transfer, TransferId, Write,
-};
+use crate::types::{RowKey, ShardId, Write};
 
 /// Position of a record in its shard's log. The first record is 1.
 pub(crate) type Lsn = u64;
@@ -21,8 +19,6 @@ pub(crate) struct Attempt {
 /// What a write must be the only one of.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum Key {
-    Account(AccountId),
-    Transfer(TransferId),
     Row(RowKey),
     Table(Arc<str>),
 }
@@ -37,11 +33,9 @@ impl RowKey {
 }
 
 impl Key {
-    /// The shard that knows whether the key is taken. It takes part in every write of the key.
+    /// The shard that knows whether the key is taken. Every write of the key happens there.
     pub fn shard(&self, shard_count: u16) -> ShardId {
         match self {
-            Self::Account(id) => id.shard(shard_count),
-            Self::Transfer(id) => id.shard(shard_count),
             Self::Row(key) => key.shard(shard_count),
             Self::Table(_) => TABLES_SHARD,
         }
@@ -51,29 +45,14 @@ impl Key {
 impl Write {
     pub fn key(&self) -> Key {
         match self {
-            Self::OpenAccount(account) => Key::Account(account.id),
-            Self::Transfer(transfer) => Key::Transfer(transfer.id),
             Self::InsertRow { key, .. } | Self::ChangeRow { key, .. } => Key::Row(key.clone()),
             Self::CreateTable { name, .. } => Key::Table(name.clone()),
         }
     }
 
-    /// Every shard with a part in this write. A shard can be listed more than once.
-    pub fn shards(&self, shard_count: u16) -> impl Iterator<Item = ShardId> {
-        let accounts = match self {
-            Self::Transfer(t) => [Some(t.debit), Some(t.credit)],
-            _ => [None, None],
-        };
-        let accounts = accounts.into_iter().flatten();
-        std::iter::once(self.key().shard(shard_count))
-            .chain(accounts.map(move |a| a.shard(shard_count)))
-    }
-
     /// The bytes that the write takes in a record.
     pub fn encoded_len(&self) -> usize {
         1 + match self {
-            Self::OpenAccount(_) => 21,
-            Self::Transfer(_) => 64,
             Self::InsertRow { key, value } => 14 + key.key.len() + value.len(),
             Self::ChangeRow {
                 key,
@@ -295,19 +274,6 @@ pub(crate) fn put_writes(out: &mut Vec<u8>, writes: &[Write]) {
     out.extend((writes.len() as u32).to_le_bytes());
     for write in writes {
         match write {
-            Write::OpenAccount(account) => {
-                out.push(1);
-                out.extend(account.id.0.to_le_bytes());
-                out.extend(account.ledger.0.to_le_bytes());
-                out.push(limit_code(account.limit));
-            }
-            Write::Transfer(t) => {
-                out.push(2);
-                out.extend(t.id.0.to_le_bytes());
-                out.extend(t.debit.0.to_le_bytes());
-                out.extend(t.credit.0.to_le_bytes());
-                out.extend(t.amount.to_le_bytes());
-            }
             Write::InsertRow { key, value } => {
                 out.push(3);
                 put_row_key(out, key);
@@ -342,17 +308,7 @@ pub(crate) fn take_writes(input: &mut &[u8]) -> Option<Vec<Write>> {
     let mut writes = Vec::new();
     for _ in 0..count {
         writes.push(match take(input)? {
-            [1] => Write::OpenAccount(Account {
-                id: AccountId(u128::from_le_bytes(take(input)?)),
-                ledger: LedgerCode(u32::from_le_bytes(take(input)?)),
-                limit: take_limit(input)?,
-            }),
-            [2] => Write::Transfer(Transfer {
-                id: TransferId(u128::from_le_bytes(take(input)?)),
-                debit: AccountId(u128::from_le_bytes(take(input)?)),
-                credit: AccountId(u128::from_le_bytes(take(input)?)),
-                amount: u128::from_le_bytes(take(input)?),
-            }),
+            // 1 and 2 were accounts and transfers, which older versions had built in.
             [3] => Write::InsertRow {
                 key: take_row_key(input)?,
                 value: take_bytes(input)?.into(),
@@ -378,23 +334,6 @@ pub(crate) fn take_writes(input: &mut &[u8]) -> Option<Vec<Write>> {
         });
     }
     Some(writes)
-}
-
-pub(crate) fn limit_code(limit: BalanceLimit) -> u8 {
-    match limit {
-        BalanceLimit::None => 0,
-        BalanceLimit::DebitsWithinCredits => 1,
-        BalanceLimit::CreditsWithinDebits => 2,
-    }
-}
-
-pub(crate) fn take_limit(input: &mut &[u8]) -> Option<BalanceLimit> {
-    Some(match take(input)? {
-        [0] => BalanceLimit::None,
-        [1] => BalanceLimit::DebitsWithinCredits,
-        [2] => BalanceLimit::CreditsWithinDebits,
-        _ => return None,
-    })
 }
 
 pub(crate) fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -447,22 +386,9 @@ mod tests {
 
     #[test]
     fn every_record_survives_encoding() {
-        let transfer = Transfer {
-            id: TransferId(u128::MAX - 1),
-            debit: AccountId(u128::MAX - 7),
-            credit: AccountId(8),
-            amount: 1 << 100,
-        };
         let attempt = Attempt {
             coordinator: ShardId(3),
             number: 99,
-        };
-        let opened = |limit| {
-            Write::OpenAccount(Account {
-                id: transfer.debit,
-                ledger: LedgerCode(840),
-                limit,
-            })
         };
         let key = RowKey {
             table: 7,
@@ -479,10 +405,6 @@ mod tests {
             changed(Some(1), None),
             changed(None, Some([].into())),
             changed(None, None),
-            opened(BalanceLimit::None),
-            opened(BalanceLimit::DebitsWithinCredits),
-            opened(BalanceLimit::CreditsWithinDebits),
-            Write::Transfer(transfer),
             Write::InsertRow {
                 key: key.clone(),
                 value: [].into(),
@@ -532,6 +454,9 @@ mod tests {
         }
         assert!(input.is_empty());
         assert_eq!(Record::decode(&mut [200u8].as_slice()), None);
+        // What was a transfer once.
+        let old = [&[1, 1, 0, 0, 0, 2], &[0; 64][..]].concat();
+        assert_eq!(Record::decode(&mut &*old), None);
         // A count that promises more than there is.
         assert_eq!(
             Record::decode(&mut [1, 255, 255, 255, 255].as_slice()),

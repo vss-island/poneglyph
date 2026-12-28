@@ -22,10 +22,7 @@ use crate::question::{Answer, Question};
 use crate::replica::{Replica, Settings, VoteFile};
 use crate::shard::{Shard, recover_all};
 use crate::storage::{Directory, FsDirectory, StorageError, sync_dir};
-use crate::types::{
-    Account, AccountBalance, AccountId, CommitReceipt, Error, PostedTransfer, Receipt, Reject,
-    ShardId, ShardSummary, Totals, Transaction, Transfer, TransferId,
-};
+use crate::types::{CommitReceipt, Error, ShardId, Transaction};
 
 /// The manifest is a log header under this shard number. It is written last, so its presence
 /// means that every shard's log was created. No shard can have this number, because the count is a
@@ -39,12 +36,8 @@ const MEMORY: usize = 256 << 20;
 const MAX_MEMORY_PER_SHARD: usize = 16 << 20;
 const MIN_MEMORY_PER_SHARD: usize = 1 << 20;
 
-/// An open ledger. Share it between threads by reference or in an `Arc`.
-///
-/// Every call returns after its effect is on disk. Requests that arrive together share one disk
-/// sync, so throughput grows with the number of concurrent callers and with
-/// [`transfer_many`](Self::transfer_many).
-pub struct Ledger {
+/// The files and shards of an open database, below SQL.
+pub(crate) struct Ledger {
     network: Option<Network>,
     pub(crate) movers: Option<MoverThreads>,
     pub(crate) actors: Arc<ActorSystem>,
@@ -298,27 +291,13 @@ impl Ledger {
         self.places().has(shard)
     }
 
-    /// The shard that an account id belongs to, whether or not the account exists.
-    pub fn shard_of(&self, id: AccountId) -> ShardId {
-        id.shard(self.shard_count())
-    }
-
     /// Makes every change in the transaction at the same moment, or none of them.
     ///
-    /// Sending the same transaction again is safe. Changes that were already made are reported as
-    /// duplicates and not made again, whichever transaction made them.
-    pub fn commit(&self, transaction: Transaction) -> Result<CommitReceipt, Error> {
-        self.commit_many(vec![transaction]).pop().unwrap()
-    }
-
-    /// Like [`Self::commit`], but doesn't block the thread.
-    pub(crate) async fn commit_async(
-        &self,
-        transaction: Transaction,
-    ) -> Result<CommitReceipt, Error> {
+    /// Rows that were already there are reported as duplicates and not made again.
+    pub(crate) async fn commit(&self, transaction: Transaction) -> Result<CommitReceipt, Error> {
         let shard = transaction.coordinator(self.shard_count());
         let (channel, reply) = oneshot::channel();
-        let reply_to = ReplyTo::Task(channel);
+        let reply_to = ReplyTo::Client(channel);
         self.send(shard, transaction, reply_to);
         match reply.await {
             Ok(result) => {
@@ -327,104 +306,6 @@ impl Ledger {
                 Ok(receipt)
             }
             Err(_) => Err(self.unavailable(shard)),
-        }
-    }
-
-    /// Opens an account on the shard that its id belongs to. Repeating the same call is harmless.
-    pub fn open_account(&self, account: Account) -> Result<(), Error> {
-        let mut transaction = Transaction::new();
-        transaction.open_account(account);
-        self.commit(transaction).map(drop)
-    }
-
-    /// Posts a transfer, or finds that it was already posted.
-    pub fn transfer(&self, transfer: Transfer) -> Result<Receipt, Error> {
-        self.transfer_many(&[transfer]).pop().unwrap()
-    }
-
-    /// Posts independent transfers together, which is much faster than one at a time. Results are
-    /// in the order of `transfers`, and one that fails does not stop the others. To post them all
-    /// or not at all, use [`commit`](Self::commit).
-    pub fn transfer_many(&self, transfers: &[Transfer]) -> Vec<Result<Receipt, Error>> {
-        let transactions = transfers.iter().map(|transfer| {
-            let mut transaction = Transaction::new();
-            transaction.transfer(*transfer);
-            transaction
-        });
-        let results = self.commit_many(transactions.collect());
-        results
-            .into_iter()
-            .map(|result| {
-                result.map(|receipt| Receipt {
-                    posted_at: receipt.posted_at,
-                    duplicate: !receipt.duplicates.is_empty(),
-                })
-            })
-            .collect()
-    }
-
-    fn commit_many(&self, transactions: Vec<Transaction>) -> Vec<Result<CommitReceipt, Error>> {
-        let (channel, replies) = channel();
-        let mut shards = Vec::new();
-        for (index, transaction) in transactions.into_iter().enumerate() {
-            let shard = transaction.coordinator(self.shard_count());
-            shards.push(shard);
-            let channel = channel.clone();
-            let reply_to = ReplyTo::Here { index, channel };
-            self.send(shard, transaction, reply_to);
-        }
-        drop(channel);
-        let mut results: Vec<_> = shards.iter().map(|_| None).collect();
-        // Ends early if every shard has replied or dropped its copy of the channel.
-        for (index, result) in replies.iter().take(shards.len()) {
-            if let Ok(receipt) = &result {
-                self.saw(receipt.posted_at);
-            }
-            results[index] = Some(result.map_err(Error::Rejected));
-        }
-        shards
-            .into_iter()
-            .zip(results)
-            .map(|(shard, result)| result.unwrap_or_else(|| Err(self.unavailable(shard))))
-            .collect()
-    }
-
-    /// An account with its balance, which includes every transfer confirmed before this call.
-    pub fn account(&self, id: AccountId) -> Result<Option<AccountBalance>, Error> {
-        match self.ask(Question::Account(id))? {
-            Answer::Account(account) => Ok(account),
-            other => unreachable!("{other:?} is not about an account"),
-        }
-    }
-
-    /// What an account had received and spent at a time in the past, in nanoseconds since the Unix
-    /// epoch. `None` if it wasn't open yet. A time in the future gives the totals of now.
-    ///
-    /// This is one lookup, however long the account's history is. The answer for a time in the past
-    /// never changes.
-    pub fn totals_at(&self, id: AccountId, at: u64) -> Result<Option<Totals>, Error> {
-        match self.ask(Question::TotalsAt(id, at))? {
-            Answer::TotalsAt(totals) => Ok(totals),
-            other => unreachable!("{other:?} is not about the past"),
-        }
-    }
-
-    pub fn posted_transfer(&self, id: TransferId) -> Result<Option<PostedTransfer>, Error> {
-        match self.ask(Question::Transfer(id))? {
-            Answer::Transfer(transfer) => Ok(transfer),
-            other => unreachable!("{other:?} is not about a transfer"),
-        }
-    }
-
-    /// Totals for one shard as it is now. Summaries of different shards are not taken at the same
-    /// instant, so they only add up while no transaction across shards is running.
-    pub fn summary(&self, shard: ShardId) -> Result<ShardSummary, Error> {
-        if shard.0 >= self.shard_count() {
-            return Err(Reject::UnknownShard(shard).into());
-        }
-        match self.ask_all([shard], &Question::Summary)?.pop() {
-            Some(Answer::Summary(summary)) => Ok(summary),
-            other => unreachable!("{other:?} is not a summary"),
         }
     }
 
@@ -443,22 +324,13 @@ impl Ledger {
     }
 
     fn ask_until(&self, question: Question, deadline: Option<Instant>) -> Result<Answer, Error> {
-        let shard = question.shard(self.shard_count());
+        let shard = question.shard();
         let shard = shard.expect("only one shard has the answer");
         let mut answers = self.ask_each_until([(shard, question)], deadline)?;
         Ok(answers.pop().expect("one answer per shard"))
     }
 
     /// Asks each of these shards at the same time. The answers come in any order.
-    pub(crate) fn ask_all(
-        &self,
-        shards: impl IntoIterator<Item = ShardId>,
-        question: &Question,
-    ) -> Result<Vec<Answer>, Error> {
-        self.ask_each(shards.into_iter().map(|shard| (shard, question.clone())))
-    }
-
-    /// Asks each shard something else, at the same time. The answers come in any order.
     pub(crate) fn ask_each(
         &self,
         questions: impl IntoIterator<Item = (ShardId, Question)>,
@@ -571,6 +443,32 @@ impl Ledger {
             shard,
             cause: self.places().failure(shard),
         }
+    }
+}
+
+#[cfg(test)]
+impl Ledger {
+    /// Makes a row in the table of the simulation.
+    pub(crate) fn insert(&self, place: u16, local: u64) -> Result<(), Error> {
+        let row = crate::sim::insert(place.into(), local, 0);
+        futures::executor::block_on(self.commit(crate::sim::all_of([row]))).map(drop)
+    }
+
+    /// Whether that row is there.
+    pub(crate) fn has_row(&self, place: u16, local: u64) -> Result<bool, Error> {
+        let scan = crate::sql::select::Scan::rows(crate::sim::ROWS, 3, None, u64::MAX);
+        let question = Question::Scan(Arc::new(scan));
+        let shard = ShardId(place % self.shard_count());
+        let answers = self.ask_each([(shard, question)])?;
+        let [Answer::Scan(Ok(_))] = &answers[..] else {
+            panic!("{answers:?} is no answer to a scan");
+        };
+        let rows = answers.into_iter().flat_map(|answer| match answer {
+            Answer::Scan(Ok(part)) => part.into_values(),
+            _ => Vec::new(),
+        });
+        let row = [i64::from(place), local as i64, 0].map(crate::sql::value::Value::Int);
+        Ok(rows.into_iter().any(|r| r == row))
     }
 }
 

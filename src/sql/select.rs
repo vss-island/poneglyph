@@ -12,13 +12,13 @@ use serde::{Deserialize, Serialize};
 
 use super::bind::{Aggregate, AggregateKind};
 #[cfg(test)]
-use super::catalog::{Catalog, Column};
+use super::catalog::Column;
 use super::catalog::{Table, TableId, decode_row, place_of};
 use super::change::OwnRows;
 use super::error::{SqlError, code};
 use super::expr::{CompareOp, Expr, Row, add, divide};
 use super::memory::{Meter, Reserved, size_of_values};
-use super::plan::{Order, Select, SortKey, Source};
+use super::plan::{Order, Select, SortKey};
 use super::value::{Type, Value, check_numeric, integer, out_of_range};
 use super::{Database, join, read_error};
 use crate::pace::Pace;
@@ -26,25 +26,13 @@ use crate::question::{Answer, Question};
 use crate::shard::Scope;
 use crate::state::State;
 use crate::store::Direction;
-use crate::types::{
-    AccountBalance, AccountId, PostedTransfer, RowKey, RowRange, ShardId, TransferId,
-};
+use crate::types::{RowKey, RowRange, ShardId};
 
 /// Where the rows that can match are.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 enum Access {
-    Account(AccountId),
-    Transfer(TransferId),
-    /// The transfers with an account on one side, from one time to another, both included. All of
-    /// them are on the account's shard.
-    TransfersOf {
-        account: AccountId,
-        is_debit: bool,
-        first: u64,
-        last: u64,
-    },
     Row(RowKey),
-    /// The rows of an ordinary table with these keys, on the shard of `place` if that is known.
+    /// The rows with these keys, on the shard of `place` if that is known.
     Rows {
         place: Option<u16>,
         range: RowRange,
@@ -56,8 +44,6 @@ impl Access {
     /// The only shard with these rows, or `None` if they are on all.
     fn shard(&self, count: u16) -> Option<ShardId> {
         Some(match self {
-            Self::Account(id) | Self::TransfersOf { account: id, .. } => id.shard(count),
-            Self::Transfer(id) => id.shard(count),
             Self::Row(key) => key.shard(count),
             Self::Rows { place, .. } => ShardId((*place)? % count),
             Self::Everything => return None,
@@ -66,10 +52,7 @@ impl Access {
 
     /// Whether it can be more than one row.
     fn is_large(&self) -> bool {
-        matches!(
-            self,
-            Self::TransfersOf { .. } | Self::Rows { .. } | Self::Everything
-        )
+        matches!(self, Self::Rows { .. } | Self::Everything)
     }
 }
 
@@ -96,7 +79,7 @@ pub(crate) struct Scan {
     /// Where it counts. A scan from another node has none, and is limited by itself.
     #[serde(skip)]
     memory: Option<Meter>,
-    /// The direction in which the keys of an ordinary table have to be read so that its rows come in
+    /// The direction in which the keys have to be read so that the rows come in
     /// the order of the result, or `None` if they have to be sorted.
     direction: Option<Direction>,
     /// The keys of rows that the transaction has changed itself, so that these are out of date.
@@ -215,7 +198,7 @@ pub(super) fn fetch(
     reading: Reading,
 ) -> Result<Vec<PartResult>, SqlError> {
     let (at, memory) = join.unzip();
-    let Source { table, at: past } = &select.tables[0];
+    let table = &select.tables[0];
     if matches!(table.id, TableId::SchemaTables | TableId::SchemaColumns) {
         let reserved = memory.map(|m| m.reserve(0)).transpose()?;
         let mut part = Part::new(&**select, needed, reserved);
@@ -230,7 +213,6 @@ pub(super) fn fetch(
         return Ok(vec![part.finish()]);
     }
 
-    let past = past.as_ref().map(|e| e.eval(&no_columns)).transpose()?;
     let count = db.ledger.shard_count();
     let reserved = memory.map(|m| m.reserve(0)).transpose()?;
     let mut own_part = Part::new(&**select, needed, reserved);
@@ -273,17 +255,11 @@ pub(super) fn fetch(
     if shards.is_empty() {
         return Ok(vec![own_part]);
     }
-    let now = || match at {
-        Some(at) => Ok(at),
-        None => db.ledger.snapshot().map_err(read_error),
-    };
-    let read_at = match past {
+    let read_at = match at {
+        Some(at) => at,
         // One shard is at one time anyway.
-        None if shards.len() == 1 && at.is_none() && reading == Reading::Now => u64::MAX,
-        None => now()?,
-        Some(Value::Timestamptz(past)) => past_or_now(past, now)?,
-        // Nothing was there at an unknown time.
-        Some(_) => 0,
+        None if shards.len() == 1 && reading == Reading::Now => u64::MAX,
+        None => db.ledger.snapshot().map_err(read_error)?,
     };
     let direction = key_direction(select);
     let questions = shards.into_iter().map(|(shard, accesses)| {
@@ -308,24 +284,6 @@ pub(super) fn fetch(
     std::iter::once(Ok(own_part)).chain(parts).collect()
 }
 
-/// The last nanosecond that counts for `accounts_at(past)`, or now if that is in the future.
-///
-/// The answer for a past time must never change, so it is read at exactly that time. The rest of its
-/// microsecond belongs to it, because times are shown without their last three digits.
-fn past_or_now(
-    past: i64,
-    snapshot: impl FnOnce() -> Result<u64, SqlError>,
-) -> Result<u64, SqlError> {
-    let past = first_nano(past.saturating_add(1)).saturating_sub(1);
-    let is_past = |now: u64| past <= now.saturating_add(1_000);
-    if is_past(crate::actor::now()) {
-        return Ok(past);
-    }
-    // The clock of any shard can be ahead of this machine's, and a client may have seen its times.
-    let now = snapshot()?;
-    Ok(if is_past(now) { past } else { now })
-}
-
 fn no_columns(_: usize) -> Value {
     unreachable!("there is no table")
 }
@@ -343,7 +301,6 @@ impl Select {
             .chain(&mut self.having)
             .chain(&mut self.limit)
             .chain(&mut self.offset)
-            .chain(self.tables.iter_mut().filter_map(|t| t.at.as_mut()))
             .chain(self.order.iter_mut().filter_map(|o| match &mut o.by {
                 SortKey::Output(_) => None,
                 SortKey::Expr(e) => Some(e),
@@ -390,13 +347,12 @@ fn choose_accesses(table: &Table, filter: Option<&Expr>, lookup: Option<&Lookup>
 /// How many rows of a table a query has to read, as far as one can tell without looking. Lower is
 /// better.
 pub(super) fn cost(table: &Table, filter: Option<&Expr>) -> usize {
-    let is_long = table.id == TableId::Transfers;
     let of_one = |access| match access {
-        Access::Account(_) | Access::Transfer(_) | Access::Row(_) => 0,
-        Access::TransfersOf { .. } | Access::Rows { place: Some(_), .. } => 1,
+        Access::Row(_) => 0,
+        Access::Rows { place: Some(_), .. } => 1,
         Access::Rows { place: None, .. } => 2,
-        Access::Everything if filter.is_some() => 3 + usize::from(is_long),
-        Access::Everything => 5 + usize::from(is_long),
+        Access::Everything if filter.is_some() => 3,
+        Access::Everything => 4,
     };
     let accesses = Known::new(table, filter).accesses(table);
     accesses.into_iter().map(of_one).max().unwrap_or(0)
@@ -404,10 +360,7 @@ pub(super) fn cost(table: &Table, filter: Option<&Expr>) -> usize {
 
 /// Whether rows can be found by the values of these columns, and those that the filter gives.
 pub(super) fn can_look_up(table: &Table, filter: Option<&Expr>, columns: &[usize]) -> bool {
-    let has = |name| table.column(name).is_some_and(|c| columns.contains(&c));
     match table.id {
-        TableId::Accounts | TableId::AccountsAt => has("id"),
-        TableId::Transfers => has("id") || has("debit_account") || has("credit_account"),
         TableId::User(_) => {
             let known = Known::new(table, filter);
             let is_known = |i: &usize| columns.contains(i) || known.choices[*i].is_some();
@@ -436,9 +389,6 @@ struct Known {
     /// The lowest and highest value of a column, and whether it can have that value itself.
     low: Vec<Option<(Value, bool)>>,
     high: Vec<Option<(Value, bool)>>,
-    /// The range of `posted_at`.
-    first: u64,
-    last: u64,
 }
 
 impl Known {
@@ -448,20 +398,18 @@ impl Known {
             choices: vec![None; count],
             low: vec![None; count],
             high: vec![None; count],
-            first: 0,
-            last: u64::MAX,
         };
         let mut conditions: Vec<&Expr> = filter.into_iter().collect();
         while let Some(condition) = conditions.pop() {
             match condition {
                 Expr::And(a, b) => conditions.extend([&**a, &**b]),
                 Expr::Compare(op, a, b) => {
-                    known.compare(table, a, *op, b);
-                    known.compare(table, b, op.swapped(), a);
+                    known.compare(a, *op, b);
+                    known.compare(b, op.swapped(), a);
                 }
                 Expr::Between(value, low, high) => {
-                    known.compare(table, value, CompareOp::GreaterOrEqual, low);
-                    known.compare(table, value, CompareOp::LessOrEqual, high);
+                    known.compare(value, CompareOp::GreaterOrEqual, low);
+                    known.compare(value, CompareOp::LessOrEqual, high);
                 }
                 Expr::In(value, list) => {
                     let list = list.iter().map(|e| e.constant()?.ok());
@@ -485,7 +433,7 @@ impl Known {
         }
     }
 
-    fn compare(&mut self, table: &Table, column: &Expr, op: CompareOp, value: &Expr) {
+    fn compare(&mut self, column: &Expr, op: CompareOp, value: &Expr) {
         let Some(index) = column_of(column) else {
             return;
         };
@@ -494,10 +442,6 @@ impl Known {
         };
         if value.is_null() {
             return;
-        }
-        if let (TableId::Transfers, Value::Timestamptz(at)) = (table.id, &value) {
-            let (from, to) = nanos_that_match(op, *at);
-            (self.first, self.last) = (self.first.max(from), self.last.min(to));
         }
         // The first one is as good as any other. Whatever it lets through is checked again.
         let bound = |bound: &mut Option<_>, includes| {
@@ -515,37 +459,7 @@ impl Known {
 
     /// No row is in two of them.
     fn accesses(&self, table: &Table) -> Vec<Access> {
-        let ids = |column: &str| {
-            let choices = self.choices[table.column(column)?].as_ref()?;
-            let ids = choices.iter().filter_map(|value| match value {
-                Value::Uuid(id) => Some(*id),
-                _ => None,
-            });
-            Some(ids.collect::<HashSet<_>>())
-        };
         let found: Option<Vec<_>> = match table.id {
-            TableId::Accounts | TableId::AccountsAt => ids("id").map(|ids| {
-                let accesses = ids.into_iter().map(|id| Access::Account(id.into()));
-                accesses.collect()
-            }),
-            TableId::Transfers => {
-                let of = |column, is_debit| {
-                    let of_one = |id: uuid::Uuid| Access::TransfersOf {
-                        account: id.into(),
-                        is_debit,
-                        first: self.first,
-                        last: self.last,
-                    };
-                    ids(column).map(|ids| ids.into_iter().map(of_one).collect())
-                };
-                let by_id = ids("id").map(|ids| {
-                    let accesses = ids.into_iter().map(|id| Access::Transfer(id.into()));
-                    accesses.collect()
-                });
-                by_id
-                    .or_else(|| of("debit_account", true))
-                    .or_else(|| of("credit_account", false))
-            }
             TableId::User(number) => self.row_accesses(table, number),
             TableId::SchemaTables | TableId::SchemaColumns => None,
         };
@@ -654,7 +568,7 @@ fn column_of(e: &Expr) -> Option<usize> {
 
 /// See [`Scan::direction`].
 fn key_direction(select: &Select) -> Option<Direction> {
-    let [Source { table, .. }] = &*select.tables else {
+    let [table] = &*select.tables else {
         return None;
     };
     if select.grouping.is_some() || select.order.is_empty() || table.placed_by.is_none() {
@@ -687,42 +601,6 @@ fn key_direction(select: &Select) -> Option<Direction> {
     Some(direction.unwrap_or(Direction::Ascending))
 }
 
-/// The first nanosecond of a microsecond. Nothing in a ledger is from before 1970.
-fn first_nano(micros: i64) -> u64 {
-    u64::try_from(micros).unwrap_or(0).saturating_mul(1_000)
-}
-
-/// The first and last time in nanoseconds that can match a comparison with `at`, which is in
-/// microseconds. A column shows a time without its last three digits.
-fn nanos_that_match(op: CompareOp, at: i64) -> (u64, u64) {
-    let (first, after) = (first_nano(at), first_nano(at.saturating_add(1)));
-    match op {
-        CompareOp::Equal => (first, after),
-        CompareOp::NotEqual => (0, u64::MAX),
-        CompareOp::Less | CompareOp::LessOrEqual => (0, after),
-        CompareOp::Greater | CompareOp::GreaterOrEqual => (first, u64::MAX),
-    }
-}
-
-/// The direction in which a history has to be read so that its rows come in the right order, or
-/// `None` if they have to be sorted.
-fn history_direction(select: &Select) -> Option<Direction> {
-    let ([order], None) = (&*select.order, &select.grouping) else {
-        return None;
-    };
-    let by = match &order.by {
-        SortKey::Expr(e) => e,
-        SortKey::Output(index) => &select.output[*index],
-    };
-    let table = &select.tables.first()?.table;
-    let is_time = matches!(by, Expr::Column(i) if Some(*i) == table.column("posted_at"));
-    is_time.then_some(if order.descending {
-        Direction::Descending
-    } else {
-        Direction::Ascending
-    })
-}
-
 /// Scans for the simulation, which doesn't speak SQL. They return all columns.
 #[cfg(test)]
 impl Scan {
@@ -730,7 +608,7 @@ impl Scan {
         let output = (0..table.columns.len()).map(Expr::Column);
         let select = Select {
             output: output.collect(),
-            tables: vec![Source { table, at: None }],
+            tables: vec![table],
             joined: None,
             filter: None,
             grouping: None,
@@ -753,35 +631,6 @@ impl Scan {
         }
     }
 
-    pub fn accounts(at: u64) -> Self {
-        let catalog = Catalog::new([]);
-        let table = catalog.table("accounts").unwrap();
-        Self::all_columns(table.clone(), Access::Everything, at)
-    }
-
-    pub fn transfers(at: u64) -> Self {
-        let catalog = Catalog::new([]);
-        let table = catalog.table("transfers").unwrap();
-        Self::all_columns(table.clone(), Access::Everything, at)
-    }
-
-    /// The transfers that an account has paid or received, by time.
-    pub fn history(account: AccountId, is_debit: bool, descending: bool, at: u64) -> Self {
-        let mut scan = Self::transfers(at);
-        scan.accesses = vec![Access::TransfersOf {
-            account,
-            is_debit,
-            first: 0,
-            last: u64::MAX,
-        }];
-        Arc::get_mut(&mut scan.select).unwrap().order.push(Order {
-            by: SortKey::Output(4),
-            descending,
-            nulls_first: false,
-        });
-        scan
-    }
-
     /// A table with so many whole numbers in each row.
     pub fn rows(number: u32, columns: usize, direction: Option<Direction>, at: u64) -> Self {
         let column = |i| Column::new(&format!("c{i}"), Type::Int8);
@@ -802,14 +651,7 @@ impl Scan {
 impl Scan {
     pub fn scope(&self) -> Scope {
         match self.accesses.as_slice() {
-            [Access::Account(id) | Access::TransfersOf { account: id, .. }]
-                if self.at != u64::MAX =>
-            {
-                Scope::AccountSnapshot(*id, self.at)
-            }
             _ if self.at != u64::MAX => Scope::Snapshot(self.at),
-            [Access::Account(id) | Access::TransfersOf { account: id, .. }] => Scope::Account(*id),
-            [Access::Transfer(id)] => Scope::Transfer(*id),
             [Access::Row(key)] => Scope::Row(key.clone()),
             _ => Scope::All,
         }
@@ -830,12 +672,6 @@ pub(crate) struct Running {
 #[derive(Clone)]
 enum Seen {
     Nothing,
-    /// So many of the accounts.
-    Accounts(usize),
-    /// Up to this one, in the order of the ids.
-    Transfers(TransferId),
-    /// All with an earlier time, or a later one if the scan goes backwards.
-    Until(u64),
     /// Up to the one with this key.
     Rows(Arc<[u8]>),
 }
@@ -915,103 +751,9 @@ impl Scan {
         part: &mut Part<Arc<Select>>,
         pace: &Pace,
     ) -> Result<Step, SqlError> {
-        let table = &self.select.tables[0].table;
+        let table = &self.select.tables[0];
         let at = self.at;
-        let account_column = match table.id {
-            TableId::AccountsAt => account_at_column,
-            _ => account_column,
-        };
         let is_full = match (table.id, access) {
-            (TableId::Accounts | TableId::AccountsAt, Access::Account(id)) => {
-                match state.account_at(*id, at)? {
-                    Some(account) => part.add(&|i| account_column(&account, i))?.is_full(),
-                    None => false,
-                }
-            }
-            (TableId::Accounts | TableId::AccountsAt, _) => {
-                let mut count = match seen {
-                    Seen::Accounts(count) => *count,
-                    _ => 0,
-                };
-                for account in state.accounts_at(at, count) {
-                    count += 1;
-                    if let Some(account) = account?
-                        && part.add(&|i| account_column(&account, i))?.is_full()
-                    {
-                        return Ok(Step::Full);
-                    }
-                    if pace.is_over() {
-                        return Ok(Step::Pause(Seen::Accounts(count)));
-                    }
-                }
-                false
-            }
-            (TableId::Transfers, Access::Transfer(id)) => {
-                match state.transfer(*id)?.filter(|t| t.posted_at <= at) {
-                    Some(transfer) => part.add(&|i| transfer_column(&transfer, i))?.is_full(),
-                    None => false,
-                }
-            }
-            (
-                TableId::Transfers,
-                Access::TransfersOf {
-                    account,
-                    is_debit,
-                    first,
-                    last,
-                },
-            ) => {
-                let direction =
-                    history_direction(&self.select).filter(|_| self.accesses.len() == 1);
-                part.is_ordered = direction.is_some();
-                let direction = direction.unwrap_or(Direction::Ascending);
-                let (mut first, mut last) = (*first, at.min(*last));
-                match (seen, direction) {
-                    (Seen::Until(time), Direction::Ascending) => first = *time,
-                    (Seen::Until(time), Direction::Descending) => last = *time,
-                    _ => {}
-                }
-                let mut previous = None;
-                let mut must_pause = false;
-                for entry in state.history(*account, first, last, direction) {
-                    let transfer = entry?.transfer;
-                    // Several can have the same time, and it can only go on with all of them.
-                    let time = transfer.posted_at;
-                    if must_pause && previous != Some(time) {
-                        return Ok(Step::Pause(Seen::Until(time)));
-                    }
-                    previous = Some(time);
-                    // Another place may have the transfers on the other side.
-                    if *is_debit == (transfer.transfer.debit == *account)
-                        && part.add(&|i| transfer_column(&transfer, i))?.is_full()
-                    {
-                        return Ok(Step::Full);
-                    }
-                    must_pause = must_pause || pace.is_over();
-                }
-                false
-            }
-            (TableId::Transfers, _) => {
-                let after = match seen {
-                    Seen::Transfers(id) => Some(*id),
-                    _ => None,
-                };
-                // A transfer is stored on up to three shards, and counts only on that of its id. The
-                // others take time too, and there can be many in a row.
-                for transfer in state.transfers(after)? {
-                    let transfer = transfer?;
-                    if state.is_own(&transfer)
-                        && transfer.posted_at <= at
-                        && part.add(&|i| transfer_column(&transfer, i))?.is_full()
-                    {
-                        return Ok(Step::Full);
-                    }
-                    if pace.is_over() {
-                        return Ok(Step::Pause(Seen::Transfers(transfer.transfer.id)));
-                    }
-                }
-                false
-            }
             (TableId::User(_), _) if !state.has_rows_at(at) => return Err(too_old()),
             (TableId::User(_), Access::Row(key)) => match state.row_at(key, at)? {
                 Some(row) => part
@@ -1049,43 +791,6 @@ impl Scan {
             (TableId::SchemaTables | TableId::SchemaColumns, _) => unreachable!("not on a shard"),
         };
         Ok(if is_full { Step::Full } else { Step::Done })
-    }
-}
-
-/// The columns are in the order of [`Table::accounts`].
-fn account_column(a: &AccountBalance, index: usize) -> Value {
-    match index {
-        0 => Value::Uuid(a.account.id.into()),
-        1 => Value::Int(a.account.ledger.0.into()),
-        2 => Value::Text(super::insert::limit_name(a.account.limit).into()),
-        3 => {
-            let credits = BigDecimal::from(a.credits_posted);
-            Value::Numeric(credits - BigDecimal::from(a.debits_posted))
-        }
-        4 => a.debits_posted.into(),
-        5 => a.credits_posted.into(),
-        6 => a.debits_pending.into(),
-        7 => a.credits_pending.into(),
-        8 => Value::from_nanos(a.opened_at),
-        _ => unreachable!("accounts has nine columns"),
-    }
-}
-
-/// The columns are in the order of [`Table::accounts_at`].
-fn account_at_column(a: &AccountBalance, index: usize) -> Value {
-    // That has no pending amounts.
-    account_column(a, if index < 6 { index } else { index + 2 })
-}
-
-/// The columns are in the order of [`Table::transfers`].
-fn transfer_column(t: &PostedTransfer, index: usize) -> Value {
-    match index {
-        0 => Value::Uuid(t.transfer.id.into()),
-        1 => Value::Uuid(t.transfer.debit.into()),
-        2 => Value::Uuid(t.transfer.credit.into()),
-        3 => t.transfer.amount.into(),
-        4 => Value::from_nanos(t.posted_at),
-        _ => unreachable!("transfers has five columns"),
     }
 }
 

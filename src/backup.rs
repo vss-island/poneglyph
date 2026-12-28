@@ -22,7 +22,6 @@
 //!
 //! `docs/backup-format.md` describes the files.
 
-use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -42,7 +41,7 @@ use crate::question::{Answer, Question};
 use crate::record::{Entry, Lsn, take};
 use crate::sql::value::{Type, Value};
 use crate::storage::{StorageError, sync_dir};
-use crate::types::{Error, LedgerCode, ShardId, Totals, Write as Change};
+use crate::types::{Error, ShardId, Write as Change};
 
 /// The file that makes a folder a backup.
 const NAME: &str = "BACKUP";
@@ -261,13 +260,13 @@ fn with_patience<T>(mut attempt: impl FnMut(Instant) -> Result<T, Error>) -> Res
 }
 
 impl Ledger {
-    /// Makes a backup of the whole ledger in the folder `dir` on this machine, while the ledger is in
+    /// Makes a backup of the whole database in the folder `dir` on this machine, while the database is in
     /// use. In a cluster, this also gets the shards of the other nodes.
     ///
-    /// If the folder has an older backup of the same ledger, that is brought up to date, and only what is
+    /// If the folder has an older backup of the same database, that is brought up to date, and only what is
     /// new has to be copied. If this fails, the older one is still good.
     ///
-    /// [`Backup`] makes a new ledger from it.
+    /// [`Backup`] makes a new database from it.
     pub fn back_up(&self, dir: impl AsRef<Path>) -> Result<BackupReceipt, Error> {
         let dir = dir.as_ref();
         let parent = dir.parent().filter(|p| !p.as_os_str().is_empty());
@@ -439,10 +438,10 @@ fn not_its_continuation(shard: ShardId, is_update: bool, e: StorageError) -> Err
     fail(format!("can't copy shard {}: {e}{hint}", shard.0))
 }
 
-/// A backup that [`Ledger::back_up`] has made. It can become a new ledger, on one machine or as a
-/// cluster, with the same number of shards.
+/// A backup that [`Database::back_up`](crate::Database::back_up) has made. It can become a new
+/// database, on one machine or as a cluster, with the same number of shards.
 ///
-/// The new ledger has everything up to [`Backup::as_of`], or up to an earlier time that was chosen with
+/// The new database has everything up to [`Backup::as_of`], or up to an earlier time that was chosen with
 /// [`Backup::until`]. A transaction is in it as a whole or not at all.
 #[derive(Clone, Debug)]
 pub struct Backup {
@@ -508,7 +507,7 @@ impl Backup {
         self.until(if is_the_end { as_of } else { last })
     }
 
-    /// Makes a new ledger in `dir`, which [`Ledger::open`] or [`Database::open`](crate::Database::open)
+    /// Makes a new database in `dir`, which [`Database::open`](crate::Database::open)
     /// can open then. After an error, don't use what is in `dir`.
     pub fn restore(&self, dir: impl AsRef<Path>) -> Result<(), Error> {
         let dir = dir.as_ref();
@@ -516,7 +515,8 @@ impl Backup {
         getrandom::fill(&mut database).map_err(io::Error::other)?;
         self.make_files(dir, u128::from_le_bytes(database), None)?;
         // This finishes the transactions that were on their way.
-        check_sums(&Ledger::open(dir)?)
+        Ledger::open(dir)?;
+        Ok(())
     }
 
     /// Makes a cluster file for a new database with what is in this backup. See [`Cluster::generate`].
@@ -539,8 +539,9 @@ impl Backup {
         Cluster::generate_with(addresses, self.shard_count(), copies, Some(point))
     }
 
-    /// Makes one node of a cluster in `dir`, which [`Ledger::open_node`] can open then. It gets the
-    /// shards that the cluster file has for it.
+    /// Makes one node of a cluster in `dir`, which
+    /// [`Database::open_node`](crate::Database::open_node) can open then. It gets the shards that the
+    /// cluster file has for it.
     ///
     /// The cluster file must come from [`Self::generate_cluster`], and says up to what time this goes. So
     /// all nodes get the same, even if somebody has brought the backup up to date in between. Returns
@@ -724,28 +725,6 @@ fn for_each(
     })
 }
 
-/// Fails unless debits equal credits, which must be true for every ledger where nothing is on its way.
-fn check_sums(ledger: &Ledger) -> Result<(), Error> {
-    let mut sums = BTreeMap::<LedgerCode, Totals>::new();
-    for shard in (0..ledger.shard_count()).map(ShardId) {
-        for (code, totals) in ledger.summary(shard)?.totals {
-            let sum = sums.entry(code).or_default();
-            sum.debits_posted = sum.debits_posted.wrapping_add(totals.debits_posted);
-            sum.credits_posted = sum.credits_posted.wrapping_add(totals.credits_posted);
-        }
-    }
-    match sums
-        .iter()
-        .find(|(_, s)| s.debits_posted != s.credits_posted)
-    {
-        Some((code, _)) => Err(fail(format!(
-            "the restored database is wrong, so don't use it: debits and credits of ledger {} differ",
-            code.0
-        ))),
-        None => Ok(()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -816,7 +795,7 @@ mod tests {
         const HOUR: u64 = 3_600 * 1_000_000_000;
         let dir = tempfile::tempdir().unwrap();
         let database = Arc::new(Database::create(dir.path().join("db"), 4).unwrap());
-        let ledger = database.ledger();
+        let ledger = &database.ledger;
         let start = ledger.snapshot().unwrap();
         ledger.ends([ShardId(0)], start + HOUR, soon()).unwrap();
 
@@ -840,32 +819,22 @@ mod tests {
 
         // Each statement is on some shard, and must be later than all before.
         ledger.ends([ShardId(3)], start + 2 * HOUR, soon()).unwrap();
-        let on_3 = crate::AccountId::now_v7().on_shard(ShardId(3));
-        let sql = |id| {
-            format!("INSERT INTO accounts (id, ledger, balance_limit) VALUES ('{id}', 1, 'none')")
+        let insert = async |shard| {
+            let row = crate::sim::insert(shard, 1, 0);
+            let receipt = ledger.commit(crate::sim::all_of([row])).await;
+            receipt.unwrap().posted_at
         };
-        run(&sql(on_3)).await;
-        let on_1 = crate::AccountId::now_v7().on_shard(ShardId(1));
-        run(&sql(on_1)).await;
-        let opened = |id| ledger.account(id).unwrap().unwrap().opened_at;
-        assert!(opened(on_3) > start + 2 * HOUR && opened(on_1) > opened(on_3));
+        let on_3 = insert(3).await;
+        let on_1 = insert(1).await;
+        assert!(on_3 > start + 2 * HOUR && on_1 > on_3);
     }
 
-    /// Databases from before [`Ledger::back_up`] was there can have such rows.
+    /// Databases from before [`Database::back_up`](crate::Database::back_up) was there can have such rows.
     #[test]
     fn rows_without_a_table_are_refused() {
         let dir = tempfile::tempdir().unwrap();
         let ledger = Ledger::create(dir.path().join("db"), 1).unwrap();
-        let mut transaction = crate::Transaction::new();
-        transaction.writes.push(Change::InsertRow {
-            key: crate::types::RowKey {
-                table: 0,
-                place: 0,
-                key: [1].into(),
-            },
-            value: [1].into(),
-        });
-        ledger.commit(transaction).unwrap();
+        ledger.insert(0, 1).unwrap();
         let folder = dir.path().join("backup");
         ledger.back_up(&folder).unwrap();
         let error = Backup::open(&folder)

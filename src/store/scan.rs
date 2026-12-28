@@ -133,8 +133,6 @@ pub(crate) struct Scan<'a> {
     current: Option<usize>,
     /// The source with the next key after the current one's.
     runner_up: Option<usize>,
-    /// Origins that are read one after another when `sources` has nothing left.
-    later: std::vec::IntoIter<Origin<'a>>,
 }
 
 impl<'a> Scan<'a> {
@@ -154,21 +152,7 @@ impl<'a> Scan<'a> {
             sources,
             current: None,
             runner_up: None,
-            later: Vec::new().into_iter(),
         })
-    }
-
-    /// For origins that hold separate parts of the range. They come in the order of the scan, and
-    /// each one is only touched when it is reached.
-    pub(super) fn chained(origins: Vec<Origin<'a>>, keys: Keys, direction: Direction) -> Self {
-        Self {
-            keys,
-            direction,
-            sources: Vec::new(),
-            current: None,
-            runner_up: None,
-            later: origins.into_iter(),
-        }
     }
 
     /// Moves to the next entry, which is the first one at the start. Returns false at the end.
@@ -185,28 +169,20 @@ impl<'a> Scan<'a> {
                 return Ok(true);
             }
         }
-        loop {
-            let first = self.first(None);
-            if let Some(first) = first {
-                for other in 0..self.sources.len() {
-                    if other != first
-                        && self.sources[other].is_some()
-                        && self.compare(first, other) == Ordering::Equal
-                    {
-                        self.advance(other)?;
-                    }
-                }
-                self.current = Some(first);
-                self.runner_up = self.first(Some(first));
-                return Ok(true);
+        let Some(first) = self.first(None) else {
+            return Ok(false);
+        };
+        for other in 0..self.sources.len() {
+            if other != first
+                && self.sources[other].is_some()
+                && self.compare(first, other) == Ordering::Equal
+            {
+                self.advance(other)?;
             }
-            let Some(origin) = self.later.next() else {
-                return Ok(false);
-            };
-            self.sources.clear();
-            let source = Source::open(origin, &self.keys, self.direction)?;
-            self.sources.extend(source.map(Some));
         }
+        self.current = Some(first);
+        self.runner_up = self.first(Some(first));
+        Ok(true)
     }
 
     pub fn key(&self) -> &[u8] {

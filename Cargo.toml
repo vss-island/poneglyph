@@ -15,7 +15,6 @@ chrono = { version = "0.4.46", default-features = false, features = ["clock", "s
 crc32fast = "1"
 futures = "0.3.34"
 getrandom = { version = "0.3", features = ["std"] }
-indexmap = { version = "2", default-features = false, features = ["std"] }
 pgwire = { version = "0.44", default-features = false, features = ["server-api"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 prost = "0.14"

@@ -1,28 +1,29 @@
-//! Backups of a ledger that is in use, and new ledgers that are made from them.
+//! Backups of a database that is in use, and new ones that are made from them.
 
 mod common;
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use common::book::{Balances, Book, Paid, Transfer, id};
 use common::{LITTLE_MEMORY, Rng, for_seeds};
 use poneglyph::*;
 use tempfile::TempDir;
 
 const SHARDS: u16 = 4;
 
-fn account(n: u16) -> AccountId {
-    AccountId(u128::from(n) << 16).on_shard(ShardId(n % SHARDS))
+fn account(n: u16) -> Uuid {
+    id(n % SHARDS, n.into())
 }
 
-fn transfer(from: u16, to: u16, amount: u128) -> Transfer {
+fn transfer(from: u16, to: u16, amount: i64) -> Transfer {
     Transfer {
-        id: TransferId::now_v7(),
+        id: Uuid::now_v7(),
         debit: account(from),
         credit: account(to),
         amount,
@@ -32,6 +33,32 @@ fn transfer(from: u16, to: u16, amount: u128) -> Transfer {
 struct Place {
     dir: TempDir,
     restored: usize,
+}
+
+/// A database with a ledger in it.
+struct Ledger {
+    database: Arc<Database>,
+    book: Book,
+}
+
+impl Ledger {
+    fn new(database: Database) -> Self {
+        let database = Arc::new(database);
+        let book = Book::new(&database);
+        Self { database, book }
+    }
+
+    fn pay(&mut self, from: u16, to: u16, amount: i64) {
+        assert_eq!(self.book.pay(transfer(from, to, amount)), Paid::Now);
+    }
+
+    fn balances(&mut self) -> Balances {
+        self.book.balances().unwrap()
+    }
+
+    fn back_up(&self, dir: impl AsRef<Path>) -> Result<BackupReceipt, Error> {
+        self.database.back_up(dir)
+    }
 }
 
 impl Place {
@@ -46,16 +73,12 @@ impl Place {
 
     /// A ledger with eight accounts, two on each shard.
     fn ledger(&self) -> Ledger {
-        drop(Ledger::create(self.path("db"), SHARDS).unwrap());
-        let ledger = Ledger::open_with_memory(self.path("db"), LITTLE_MEMORY).unwrap();
+        drop(Database::create(self.path("db"), SHARDS).unwrap());
+        let database = Database::open_with_memory(self.path("db"), LITTLE_MEMORY);
+        let mut ledger = Ledger::new(database.unwrap());
+        ledger.book.create();
         for n in 0..2 * SHARDS {
-            ledger
-                .open_account(Account {
-                    id: account(n),
-                    ledger: LedgerCode(1),
-                    limit: BalanceLimit::None,
-                })
-                .unwrap();
+            ledger.book.open_account(account(n), None);
         }
         ledger
     }
@@ -64,15 +87,8 @@ impl Place {
         self.restored += 1;
         let dir = self.path(&format!("restored{}", self.restored));
         backup.restore(&dir).unwrap();
-        Ledger::open(dir).unwrap()
+        Ledger::new(Database::open(dir).unwrap())
     }
-}
-
-fn balances(ledger: &Ledger) -> Vec<(u128, u128)> {
-    let accounts = (0..2 * SHARDS).map(|n| ledger.account(account(n)).unwrap().unwrap());
-    accounts
-        .map(|a| (a.debits_posted, a.credits_posted))
-        .collect()
 }
 
 fn message<T>(result: Result<T, Error>) -> String {
@@ -86,13 +102,14 @@ fn message<T>(result: Result<T, Error>) -> String {
 #[test]
 fn a_backup_has_all_that_was_confirmed_and_no_half_payments() {
     let mut place = Place::new();
-    let ledger = place.ledger();
-    let confirmed = Mutex::new(Vec::<[TransferId; 2]>::new());
-    let sent = Mutex::new(Vec::<[TransferId; 2]>::new());
+    let mut ledger = place.ledger();
+    let confirmed = Mutex::new(Vec::<[Uuid; 2]>::new());
+    let sent = Mutex::new(Vec::<[Uuid; 2]>::new());
     let is_over = AtomicBool::new(false);
     let backups = thread::scope(|s| {
         for client in 0..4 {
-            let (ledger, confirmed, sent, is_over) = (&ledger, &confirmed, &sent, &is_over);
+            let mut book = Book::new(&ledger.database);
+            let (confirmed, sent, is_over) = (&confirmed, &sent, &is_over);
             s.spawn(move || {
                 let mut rng = Rng(client);
                 while !is_over.load(Ordering::Relaxed) {
@@ -101,9 +118,7 @@ fn a_backup_has_all_that_was_confirmed_and_no_half_payments() {
                     let payment = [transfer(from, via, 7), transfer(via, to, 5)];
                     let ids = payment.map(|t| t.id);
                     sent.lock().unwrap().push(ids);
-                    let mut transaction = Transaction::new();
-                    transaction.transfer(payment[0]).transfer(payment[1]);
-                    ledger.commit(transaction).unwrap();
+                    assert_eq!(book.try_pay(&payment), Ok(Paid::Now));
                     confirmed.lock().unwrap().push(ids);
                 }
             });
@@ -124,31 +139,23 @@ fn a_backup_has_all_that_was_confirmed_and_no_half_payments() {
     });
 
     let sent = sent.into_inner().unwrap();
+    let all = ledger.book.transfers().unwrap();
     for (n, (before, receipt, dir)) in backups.iter().enumerate() {
         assert_eq!(receipt.new_bytes == receipt.bytes, n < 3, "{receipt:?}");
         let backup = Backup::open(dir).unwrap();
         assert_eq!(backup.as_of(), receipt.as_of);
-        let restored = place.restore(&backup);
-        let has = |id| {
-            let found = restored.posted_transfer(id).unwrap();
-            assert_eq!(found, {
-                let original = ledger.posted_transfer(id).unwrap();
-                original.filter(|t| t.posted_at <= receipt.as_of)
-            });
-            found.is_some()
-        };
+        let mut restored = place.restore(&backup);
+        restored.book.check();
+        let found = restored.book.transfers().unwrap();
+        assert!(found.iter().all(|(id, t)| all.get(id) == Some(t)));
         for ids in before {
-            assert_eq!(ids.map(has), [true; 2]);
+            assert!(ids.iter().all(|id| found.contains_key(id)));
         }
-        for ids in &sent {
-            let [a, b] = ids.map(has);
-            assert_eq!(a, b, "half a payment");
+        for [a, b] in &sent {
+            let is_whole = found.contains_key(a) == found.contains_key(b);
+            assert!(is_whole, "half a payment");
         }
-        for n in 0..2 * SHARDS {
-            let then = ledger.totals_at(account(n), receipt.as_of).unwrap();
-            assert_eq!(restored.totals_at(account(n), u64::MAX).unwrap(), then);
-        }
-        restored.transfer(transfer(0, 5, 1)).unwrap();
+        restored.pay(0, 5, 1);
     }
     assert!(backups.last().unwrap().0.len() > 100);
 }
@@ -164,22 +171,23 @@ fn copy(from: &Path, to: &Path) {
 #[test]
 fn a_backup_can_be_restored_to_any_earlier_time() {
     let mut place = Place::new();
-    let ledger = place.ledger();
+    let mut ledger = place.ledger();
     let mut history = Vec::new();
+    let dir = place.path("backup");
     for n in 0..60 {
-        let t = transfer(n % 8, (n + 1 + n / 8) % 8, u128::from(n) + 1);
-        // The next one would be a duplicate or go to itself.
-        if t.debit != t.credit {
-            let receipt = ledger.transfer(t).unwrap();
-            history.push((receipt.posted_at, balances(&ledger)));
+        let (from, to) = (n % 8, (n + 1 + n / 8) % 8);
+        if from != to {
+            ledger.pay(from, to, i64::from(n) + 1);
+            // A backup says exactly up to which time it goes.
+            let at = ledger.back_up(&dir).unwrap().as_of;
+            history.push((at, ledger.balances()));
         }
     }
-    let dir = place.path("backup");
-    let as_of = ledger.back_up(&dir).unwrap().as_of;
+    let as_of = history.last().unwrap().0;
     for (at, balances_then) in history.iter().step_by(6) {
         let backup = Backup::open(&dir).unwrap().until(*at).unwrap();
-        let restored = place.restore(&backup);
-        assert_eq!(balances(&restored), *balances_then);
+        let mut restored = place.restore(&backup);
+        assert_eq!(restored.balances(), *balances_then);
         // A backup of the new one is another backup.
         let error = message(restored.back_up(&dir));
         assert!(error.contains("another database"), "{error}");
@@ -194,17 +202,19 @@ fn a_backup_can_be_restored_to_any_earlier_time() {
     assert!(message(backup.clone().until_text("yesterday-ish")).contains("invalid input"));
     // Before anything has happened, there is nothing.
     let empty = place.restore(&backup.until_text("2020-01-01 00:00:00+00").unwrap());
-    assert_eq!(empty.account(account(1)).unwrap(), None);
+    let mut client = empty.database.connect().unwrap();
+    let sql = "SELECT * FROM information_schema.tables WHERE table_schema = 'public'";
+    assert_eq!(client.run(sql).unwrap().count, 0);
 }
 
 #[test]
 fn a_failed_attempt_does_not_hurt_the_backup_before() {
     let mut place = Place::new();
-    let ledger = place.ledger();
+    let mut ledger = place.ledger();
     let dir = place.path("backup");
-    ledger.transfer(transfer(0, 1, 10)).unwrap();
+    ledger.pay(0, 1, 10);
     ledger.back_up(&dir).unwrap();
-    let before = balances(&ledger);
+    let before = ledger.balances();
     // This is what an attempt leaves that ends in the middle.
     for shard in 0..SHARDS {
         let path = dir.join(format!("shard-{shard:05}.backup"));
@@ -213,14 +223,14 @@ fn a_failed_attempt_does_not_hurt_the_backup_before() {
         fs::write(path, bytes).unwrap();
     }
     fs::write(dir.join("BACKUP.tmp"), "nothing").unwrap();
-    let restored = place.restore(&Backup::open(&dir).unwrap());
-    assert_eq!(balances(&restored), before);
+    let mut restored = place.restore(&Backup::open(&dir).unwrap());
+    assert_eq!(restored.balances(), before);
 
-    ledger.transfer(transfer(1, 2, 10)).unwrap();
+    ledger.pay(1, 2, 10);
     let receipt = ledger.back_up(&dir).unwrap();
     assert!(receipt.new_bytes < 1_000, "{receipt:?}");
-    let restored = place.restore(&Backup::open(&dir).unwrap());
-    assert_eq!(balances(&restored), balances(&ledger));
+    let mut restored = place.restore(&Backup::open(&dir).unwrap());
+    assert_eq!(restored.balances(), ledger.balances());
 
     // The first attempt can end like that, too.
     let first = place.path("first");
@@ -228,8 +238,8 @@ fn a_failed_attempt_does_not_hurt_the_backup_before() {
     fs::write(first.join("shard-00000.backup"), "a part").unwrap();
     assert!(message(Backup::open(&first)).contains("no complete backup"));
     ledger.back_up(&first).unwrap();
-    let restored = place.restore(&Backup::open(&first).unwrap());
-    assert_eq!(balances(&restored), balances(&ledger));
+    let mut restored = place.restore(&Backup::open(&first).unwrap());
+    assert_eq!(restored.balances(), ledger.balances());
 }
 
 #[test]
@@ -261,7 +271,7 @@ fn a_backup_never_goes_to_the_wrong_place() {
     let backup = Backup::open(&dir).unwrap();
     drop(ledger);
     let error = message(backup.restore(place.path("db")));
-    assert!(error.contains("already holds a ledger"), "{error}");
+    assert!(error.contains("already holds a database"), "{error}");
     #[cfg(unix)]
     for path in [dir.join("BACKUP"), dir.join("shard-00000.backup"), dir] {
         use std::os::unix::fs::PermissionsExt;
@@ -277,7 +287,7 @@ fn a_backup_never_goes_to_the_wrong_place() {
 fn links_and_open_files_in_the_folder_do_no_harm() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let mut place = Place::new();
-    let ledger = place.ledger();
+    let mut ledger = place.ledger();
     let log = place.path("db").join("shard-00000.log");
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
     let dir = place.path("backup");
@@ -295,11 +305,11 @@ fn links_and_open_files_in_the_folder_do_no_harm() {
     assert_eq!(copies.each_ref().map(|path| mode(path)), [0o600; 2]);
 
     open(&copies[1]);
-    ledger.transfer(transfer(0, 1, 5)).unwrap();
+    ledger.pay(0, 1, 5);
     ledger.back_up(&dir).unwrap();
     assert_eq!(mode(&copies[1]), 0o600);
-    let restored = place.restore(&Backup::open(&dir).unwrap());
-    assert_eq!(balances(&restored), balances(&ledger));
+    let mut restored = place.restore(&Backup::open(&dir).unwrap());
+    assert_eq!(restored.balances(), ledger.balances());
 
     fs::remove_file(&copies[0]).unwrap();
     symlink(&log, &copies[0]).unwrap();
@@ -320,38 +330,39 @@ fn a_database_that_has_lost_something_can_not_replace_its_backup() {
             .collect();
         let old: Vec<_> = logs.iter().map(|log| fs::read(log).unwrap()).collect();
         let dir = place.path("backup");
-        let ledger = Ledger::open(place.path("db")).unwrap();
+        let mut ledger = Ledger::new(Database::open(place.path("db")).unwrap());
         for n in 0..8 {
-            ledger.transfer(transfer(n, (n + 1) % 8, 3)).unwrap();
+            ledger.pay(n, (n + 1) % 8, 3);
         }
         ledger.back_up(&dir).unwrap();
-        let before = balances(&ledger);
+        let before = ledger.balances();
         drop(ledger);
 
         for (log, bytes) in logs.iter().zip(old) {
             fs::write(log, bytes).unwrap();
             fs::remove_dir_all(log.with_extension("")).unwrap();
         }
-        let ledger = Ledger::open(place.path("db")).unwrap();
+        let mut ledger = Ledger::new(Database::open(place.path("db")).unwrap());
         for n in 0..8 * more {
-            ledger.transfer(transfer(n % 8, (n + 1) % 8, 4)).unwrap();
+            ledger.pay(n % 8, (n + 1) % 8, 4);
         }
         let error = message(ledger.back_up(&dir));
         assert!(error.contains("another folder"), "{error}");
-        let restored = place.restore(&Backup::open(&dir).unwrap());
-        assert_eq!(balances(&restored), before);
+        let mut restored = place.restore(&Backup::open(&dir).unwrap());
+        assert_eq!(restored.balances(), before);
     }
 }
 
 #[test]
 fn a_damaged_backup_is_refused() {
     let place = Place::new();
-    let ledger = place.ledger();
+    let mut ledger = place.ledger();
     for n in 0..40 {
-        ledger.transfer(transfer(n % 8, (n + 1) % 8, 3)).unwrap();
+        ledger.pay(n % 8, (n + 1) % 8, 3);
     }
     let good = place.path("good");
     ledger.back_up(&good).unwrap();
+    let balances = ledger.balances();
     let mut files: Vec<_> = fs::read_dir(&good)
         .unwrap()
         .map(|f| f.unwrap().file_name().into_string().unwrap())
@@ -388,9 +399,10 @@ fn a_damaged_backup_is_refused() {
         assert!(error.contains(&**name), "{name}: {error}");
         reasons.insert(error.rsplit(": ").next().unwrap().to_string());
         // Nobody can take what is there for a ledger, and another attempt works.
-        assert!(matches!(Ledger::open(&to), Err(Error::NotFound(_))));
+        assert!(matches!(Database::open(&to), Err(Error::NotFound(_))));
         Backup::open(&good).unwrap().restore(&to).unwrap();
-        assert_eq!(balances(&Ledger::open(&to).unwrap()), balances(&ledger));
+        let mut restored = Ledger::new(Database::open(&to).unwrap());
+        assert_eq!(restored.balances(), balances);
     });
     assert!(reasons.len() > 3, "{reasons:?}");
 }
@@ -398,9 +410,9 @@ fn a_damaged_backup_is_refused() {
 #[test]
 fn a_backup_notices_damage_in_the_old_part_of_a_log() {
     let place = Place::new();
-    let ledger = place.ledger();
+    let mut ledger = place.ledger();
     for n in 0..200 {
-        ledger.transfer(transfer(n % 8, (n + 1) % 8, 3)).unwrap();
+        ledger.pay(n % 8, (n + 1) % 8, 3);
     }
     let log = place.path("db").join("shard-00001.log");
     let mut bytes = fs::read(&log).unwrap();

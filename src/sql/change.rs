@@ -1,7 +1,7 @@
 //! UPDATE and DELETE, and the rows that a transaction has changed so far.
 //!
 //! A statement first reads the rows that it changes. Each write then says which version of the row
-//! it is about, and the ledger refuses the transaction if there is another one by the time it
+//! it is about, and the shards refuse the transaction if there is another one by the time it
 //! commits.
 
 use std::collections::BTreeMap;

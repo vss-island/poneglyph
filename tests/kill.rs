@@ -1,50 +1,50 @@
-//! Kills a real process with SIGKILL while it posts transfers, over and over on the same ledger.
+//! Kills a real process with SIGKILL while it makes payments, over and over on the same database.
 //!
 //! This covers the real files, threads and restart path. The operating system keeps running, so it
 //! can't show whether data was synced. The simulated disk in `src/sim.rs` covers that.
 
-use std::collections::HashMap;
+mod common;
+
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use poneglyph::*;
+use common::book::{Book, Transfer, id};
+use poneglyph::{Database, Uuid};
 
 const DIR: &str = "PONEGLYPH_KILL_TEST_DIR";
 const SHARDS: u16 = 4;
-const CLIENTS: u128 = 4;
-const ACCOUNTS_PER_SHARD: u128 = 5;
+const CLIENTS: u64 = 4;
+const ACCOUNTS_PER_SHARD: u64 = 5;
 const ROUNDS: u32 = 25;
 
-fn account(shard: ShardId, local: u128) -> AccountId {
-    AccountId(local << 16).on_shard(shard)
+fn accounts() -> impl Iterator<Item = Uuid> {
+    (0..SHARDS).flat_map(|shard| (0..ACCOUNTS_PER_SHARD).map(move |local| id(shard, local)))
 }
 
 /// Transfer `n` is always the same, so the parent can work out what each id should contain.
-fn transfer(n: u128) -> Transfer {
-    let pick = |x: u128| {
-        let shard = ShardId((x % u128::from(SHARDS)) as u16);
-        account(shard, x / 7 % ACCOUNTS_PER_SHARD)
-    };
+fn transfer(n: u64) -> Transfer {
+    let pick = |x: u64| (x % u64::from(SHARDS), x / 7 % ACCOUNTS_PER_SHARD);
     let debit = pick(n.wrapping_mul(2_654_435_761) >> 5);
     let mut credit = pick(n.wrapping_mul(40_503) >> 3);
     if credit == debit {
-        let local = ((credit.0 >> 16) + 1) % ACCOUNTS_PER_SHARD;
-        credit = account(credit.shard(SHARDS), local);
+        credit.1 = (credit.1 + 1) % ACCOUNTS_PER_SHARD;
     }
+    let [debit, credit] = [debit, credit].map(|(shard, local)| id(shard as u16, local));
     Transfer {
-        id: TransferId(n),
+        id: id(n as u16, n),
         debit,
         credit,
-        amount: n % 97 + 1,
+        amount: n as i64 % 97 + 1,
     }
 }
 
-/// Runs only as the child process. It posts transfers until it is killed, and notes each one in a
-/// file after the ledger has confirmed it.
+/// Runs only as the child process. It makes payments until it is killed, and notes each one in a file
+/// after the database has confirmed it.
 #[test]
 #[ignore = "started by the test below"]
 fn child() {
@@ -53,10 +53,11 @@ fn child() {
     };
     let dir = Path::new(&dir);
     // So little memory that the stores on disk are always being written.
-    let ledger = Ledger::open_with_memory(dir.join("db"), 1000).unwrap();
+    let database = Database::open_with_memory(dir.join("db"), common::LITTLE_MEMORY).unwrap();
+    let database = Arc::new(database);
     thread::scope(|s| {
         for client in 0..CLIENTS {
-            let ledger = &ledger;
+            let mut book = Book::new(&database);
             s.spawn(move || {
                 let acks = dir.join(format!("acks-{client}"));
                 // Start a little before the last confirmed transfer, so some are retries.
@@ -69,19 +70,16 @@ fn child() {
                     .open(acks)
                     .unwrap();
                 loop {
-                    let batch: Vec<_> = (0..8).map(|i| transfer(n + i * CLIENTS)).collect();
-                    for (t, result) in batch.iter().zip(ledger.transfer_many(&batch)) {
-                        result.unwrap();
-                        file.write_all(format!("{}\n", t.id.0).as_bytes()).unwrap();
-                    }
-                    n += 8 * CLIENTS;
+                    book.pay(transfer(n));
+                    file.write_all(format!("{n}\n").as_bytes()).unwrap();
+                    n += CLIENTS;
                 }
             });
         }
     });
 }
 
-fn read_acks(path: &Path) -> Vec<u128> {
+fn read_acks(path: &Path) -> Vec<u64> {
     let text = fs::read_to_string(path).unwrap_or_default();
     text.lines().map(|l| l.parse().unwrap()).collect()
 }
@@ -90,20 +88,12 @@ fn read_acks(path: &Path) -> Vec<u128> {
 fn a_killed_process_loses_and_repeats_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("db");
-    let ledger = Ledger::create(&db, SHARDS).unwrap();
-    for shard in 0..SHARDS {
-        for local in 0..ACCOUNTS_PER_SHARD {
-            let id = account(ShardId(shard), local);
-            ledger
-                .open_account(Account {
-                    id,
-                    ledger: LedgerCode(1),
-                    limit: BalanceLimit::None,
-                })
-                .unwrap();
-        }
+    let mut book = Book::new(&Arc::new(Database::create(&db, SHARDS).unwrap()));
+    book.create();
+    for id in accounts() {
+        book.open_account(id, None);
     }
-    drop(ledger);
+    drop(book);
 
     let mut confirmed = 0;
     for round in 0..ROUNDS {
@@ -133,41 +123,24 @@ fn a_killed_process_loses_and_repeats_nothing() {
     }
 }
 
-/// Reopens the ledger and compares it with the transfers alone.
+/// Opens the database again, and compares it with what was sent and confirmed.
 fn check(dir: &Path) {
-    let ledger = Ledger::open(dir.join("db")).unwrap();
-    for shard in (0..SHARDS).map(ShardId) {
-        let summary = ledger.summary(shard).unwrap();
-        assert_eq!(summary.pending_holds, 0, "opening left a hold unfinished");
-    }
-
-    let mut expected = HashMap::<AccountId, (u128, u128)>::new();
+    let database = Database::open(dir.join("db")).unwrap();
+    let mut book = Book::new(&Arc::new(database));
+    let mut found = book.transfers().unwrap();
     for client in 0..CLIENTS {
         let mut acks = read_acks(&dir.join(format!("acks-{client}")));
         acks.sort();
         acks.dedup();
-        let last = acks.last().copied().unwrap_or(client);
-        // Unconfirmed transfers may have posted too, but only from the batch after the last one.
-        let ids = (client..=last + 16 * CLIENTS).step_by(CLIENTS as usize);
-        for n in ids {
-            let t = transfer(n);
-            let found = ledger.posted_transfer(t.id).unwrap();
-            if acks.binary_search(&n).is_ok() {
-                assert!(found.is_some(), "confirmed transfer {n} was lost");
-            }
-            if let Some(posted) = found {
-                assert_eq!(posted.transfer, t);
-                expected.entry(t.debit).or_default().0 += t.amount;
-                expected.entry(t.credit).or_default().1 += t.amount;
-            }
+        for n in &acks {
+            let transfer = transfer(*n);
+            let found = found.remove(&transfer.id);
+            assert_eq!(found, Some(transfer), "confirmed transfer {n}");
         }
+        // One more may be there that wasn't confirmed.
+        let next = transfer(acks.last().map_or(client, |last| last + CLIENTS));
+        assert!(found.remove(&next.id).is_none_or(|found| found == next));
     }
-    for shard in 0..SHARDS {
-        for local in 0..ACCOUNTS_PER_SHARD {
-            let id = account(ShardId(shard), local);
-            let a = ledger.account(id).unwrap().unwrap();
-            let want = expected.get(&id).copied().unwrap_or_default();
-            assert_eq!((a.debits_posted, a.credits_posted), want, "account {id}");
-        }
-    }
+    assert!(found.is_empty(), "nobody sent these: {found:?}");
+    book.check();
 }

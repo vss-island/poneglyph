@@ -1,8 +1,8 @@
-//! SQL on top of the ledger: parsing, planning and running statements.
+//! SQL on top of the shards: parsing, planning and running statements.
 //!
 //! A statement passes through `plan` (names and types), which uses `bind` for expressions, and then
 //! `session`, which keeps transactions and calls `select`, `insert` and `change`. Those turn it into
-//! reads and writes of the ledger.
+//! reads and writes of the shards.
 
 mod bind;
 pub(crate) mod catalog;
@@ -22,6 +22,7 @@ use std::path::Path;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
+use crate::backup::BackupReceipt;
 use crate::cluster::Cluster;
 use crate::ledger::Ledger;
 use crate::question::{Answer, Question};
@@ -39,12 +40,10 @@ pub(crate) const VERSION: &str = concat!(
 /// There is only one user, because there are no passwords yet.
 pub(crate) const USER: &str = "poneglyph";
 
-/// A ledger that can be used with SQL. Share it between connections in an `Arc`.
-///
-/// [`serve`](crate::serve) lets Postgres clients connect to it. The functions of the
-/// [`Ledger`] can be used at the same time.
+/// An open database. [`connect`](Self::connect) gives a connection that runs SQL, and
+/// [`serve`](crate::serve) lets Postgres clients connect to it. Both can be used at the same time.
 pub struct Database {
-    ledger: Ledger,
+    pub(crate) ledger: Ledger,
     catalog: RwLock<Arc<Catalog>>,
     /// Whether a table can be made without this node noticing.
     has_other_nodes: bool,
@@ -53,22 +52,26 @@ pub struct Database {
 }
 
 impl Database {
-    /// Creates a database in `dir`. See [`Ledger::create`].
+    /// Creates a database in `dir`. The number of shards can't be changed later, so choose more than you
+    /// have machines: shards can move between machines but not split.
     pub fn create(dir: impl AsRef<Path>, shard_count: u16) -> Result<Self, Error> {
         Self::new(Ledger::create(dir, shard_count)?, false)
     }
 
-    /// Opens an existing database, which can also be one that was made with [`Ledger::create`].
+    /// Opens an existing database. Anything that a crash interrupted is finished before this returns.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, Error> {
         Self::new(Ledger::open(dir)?, false)
     }
 
-    /// See [`Ledger::open_with_memory`].
+    /// Like [`Self::open`], but each shard keeps only about this many bytes of new data in memory. No
+    /// answer depends on it. With very little, a test reaches the code for data on disk soon.
     pub fn open_with_memory(dir: impl AsRef<Path>, bytes_per_shard: usize) -> Result<Self, Error> {
         Self::new(Ledger::open_with_memory(dir, bytes_per_shard)?, false)
     }
 
-    /// Creates one node of a database on several machines. See [`Ledger::create_node`].
+    /// Creates one node of a database on several machines. Do this once for every node, and use
+    /// [`Self::open_node`] from then on. Other nodes connect to `listener`. They need to reach it at the
+    /// node's address in the cluster file.
     ///
     /// Waits until the node with the list of tables is connected, which is the one with shard 0.
     pub fn create_node(
@@ -80,7 +83,8 @@ impl Database {
         Self::new(Ledger::create_node(dir, cluster, node, listener)?, true)
     }
 
-    /// Opens one node of a database on several machines. See [`Ledger::open_node`].
+    /// Opens one node of a database on several machines, which [`Self::create_node`] made. Until another
+    /// node is connected, its shards count as unavailable.
     ///
     /// Waits until the node with the list of tables is connected, which is the one with shard 0.
     pub fn open_node(
@@ -114,8 +118,15 @@ impl Database {
         })
     }
 
-    pub fn ledger(&self) -> &Ledger {
-        &self.ledger
+    pub fn shard_count(&self) -> u16 {
+        self.ledger.shard_count()
+    }
+
+    /// Makes a backup in the folder `dir` while the database is in use, like `BACKUP TO`. If the folder has
+    /// an older backup of this database, only what is new gets copied. [`Backup`](crate::Backup) makes a
+    /// new database from it.
+    pub fn back_up(&self, dir: impl AsRef<Path>) -> Result<BackupReceipt, Error> {
+        self.ledger.back_up(dir)
     }
 
     fn catalog(&self) -> Arc<Catalog> {
@@ -153,19 +164,11 @@ fn load_catalog(ledger: &Ledger) -> Result<Catalog, Error> {
 fn ledger_error(e: Error) -> SqlError {
     let code = match &e {
         Error::Rejected(reject) => match reject {
-            Reject::AccountNotFound(_) => code::FOREIGN_KEY,
-            Reject::AccountConflict(_) | Reject::TransferConflict(_) | Reject::AlreadyExists(_) => {
-                code::UNIQUE
-            }
-            Reject::LedgerMismatch
-            | Reject::ZeroAmount
-            | Reject::SameAccount
-            | Reject::LimitExceeded(_) => code::CHECK,
-            Reject::BalanceOverflow(_) => code::OUT_OF_RANGE,
+            Reject::AlreadyExists(_) => code::UNIQUE,
             Reject::RowChanged(_) => code::SERIALIZATION,
             Reject::TransactionTooLarge => code::TOO_LARGE,
             Reject::ShardUnavailable(_) => code::UNAVAILABLE,
-            Reject::UnknownShard(_) | Reject::EmptyTransaction => code::INTERNAL,
+            Reject::EmptyTransaction => code::INTERNAL,
         },
         Error::Unavailable { .. } => code::OUTCOME_UNKNOWN,
         Error::Backup(_) => code::NOT_POSSIBLE_NOW,
@@ -255,7 +258,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ledger = Ledger::create(dir.path(), 1).unwrap();
         let places = ledger.actors.places();
-        places.ask(ShardId(0), Question::Summary, |_| panic!("a bug"));
+        places.ask(ShardId(0), Question::Tables, |_| panic!("a bug"));
         let error = Database::new(ledger, false).err().unwrap().to_string();
         assert!(error.contains("shard 0 gave no answer"), "{error}");
         assert!(error.contains("hit a bug"), "{error}");

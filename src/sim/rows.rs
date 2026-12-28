@@ -5,11 +5,10 @@
 //! got lost can be noticed.
 
 use super::*;
-use crate::sql::catalog::{decode_row, encode_row};
 
 const PURSES: u8 = 8;
 const TOTAL: u64 = 1_000;
-const TABLE: u32 = 1;
+const TABLE: u32 = 4;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Purse {
@@ -154,8 +153,8 @@ fn rows_change_as_a_whole_and_no_change_gets_lost() {
             match c.rng.below(20) {
                 0..3 => moves.extend(c.move_between_purses()),
                 3 => {
-                    let transfer = c.random_transfer(1_000 + round);
-                    c.submit(one(transfer));
+                    let transaction = c.random_transaction();
+                    c.submit(transaction);
                 }
                 4 => c.disturb(shard),
                 6 => {

@@ -21,6 +21,15 @@ pub struct Reply {
     pub error: Option<String>,
 }
 
+impl Reply {
+    fn into_result(self) -> io::Result<Option<Vec<u8>>> {
+        match self.error {
+            Some(e) => Err(io::Error::other(e)),
+            None => Ok(self.value),
+        }
+    }
+}
+
 impl Client {
     pub fn connect(address: SocketAddr) -> io::Result<Self> {
         let stream = TcpStream::connect(address)?;
@@ -54,12 +63,17 @@ impl Client {
 
     /// Runs statements without parameters, and returns the first value.
     pub fn query(&mut self, sql: &str) -> io::Result<Option<String>> {
+        let value = self.run(sql)?.into_result()?;
+        Ok(value.map(|v| String::from_utf8_lossy(&v).into_owned()))
+    }
+
+    /// Runs statements without parameters, which are one transaction.
+    pub fn run(&mut self, sql: &str) -> io::Result<Reply> {
         self.message(b'Q', |body| {
             body.extend(sql.as_bytes());
             body.push(0);
         });
-        let value = self.finish()?;
-        Ok(value.map(|v| String::from_utf8_lossy(&v).into_owned()))
+        self.reply()
     }
 
     /// Prepares the statement that [`Self::execute`] runs.
@@ -94,11 +108,7 @@ impl Client {
     }
 
     fn finish(&mut self) -> io::Result<Option<Vec<u8>>> {
-        let reply = self.reply()?;
-        match reply.error {
-            Some(e) => Err(io::Error::other(e)),
-            None => Ok(reply.value),
-        }
+        self.reply()?.into_result()
     }
 
     /// Sends what is waiting, and reads until the server is ready again.

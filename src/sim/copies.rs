@@ -441,7 +441,7 @@ fn copies_take_over_without_losing_a_payment() {
     }
     println!("{takeovers} takeovers, {stale} while the old leader still thought it led");
     println!("{crashes} crashes, {losses} machines lost, {payments} payments passed on");
-    println!("{acknowledged} transfers, {reads} reads, {snapshots} scans of a shard");
+    println!("{acknowledged} rows, {reads} reads, {snapshots} scans of a shard");
     // Guards against a change that quietly stops this from testing anything.
     assert!(takeovers > 1_500 && stale > 70 && crashes > 3_000 && losses > 60);
     assert!(payments > 1_500 && acknowledged > 8_000 && reads > 10_000 && snapshots > 1_500);
@@ -488,17 +488,12 @@ fn a_replaced_leader_says_nothing() {
         m.elect(0, &others, Some(old));
 
         // The new leader makes a payment.
-        let transfer = Transfer {
-            id: transfer_id(0, 9),
-            debit: account(0, 0),
-            credit: account(0, 1),
-            amount: 10,
-        };
-        m.c.submit(one(transfer));
+        let key = row_key(0, 9);
+        m.c.submit(all_of([insert(0, 9, 10)]));
         while !m.c.unanswered.is_empty() {
             m.elect(0, &others, Some(old));
         }
-        assert!(m.c.acknowledged.contains_key(&transfer.id));
+        assert!(m.c.acknowledged.contains_key(&key));
 
         let told = Arc::new(AtomicUsize::new(0));
         let tell = || {
@@ -513,7 +508,7 @@ fn a_replaced_leader_says_nothing() {
                 tell: Box::new(move |_| end()),
             },
             Input::Read {
-                scope: Scope::Transfer(transfer.id),
+                scope: Scope::Row(key),
                 run: Box::new(move |_, _| {
                     read();
                     None
@@ -531,7 +526,10 @@ fn a_replaced_leader_says_nothing() {
         if seed % 2 == 0 {
             replica.handle(questions, 5_000).unwrap();
         } else {
-            let deposit = open_account(account(0, 50), BalanceLimit::None);
+            let deposit = Input::Commit {
+                reply_to: usize::MAX,
+                transaction: all_of([insert(0, 50, 10)]),
+            };
             replica
                 .handle(questions.into_iter().chain([deposit]), 5_000)
                 .unwrap();

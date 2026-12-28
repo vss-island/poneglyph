@@ -20,13 +20,10 @@ pub(crate) mod code {
     pub const INVALID_BINARY: &str = "22P03";
     pub const INVALID_PARAMETER: &str = "22023";
     pub const NOT_NULL: &str = "23502";
-    pub const FOREIGN_KEY: &str = "23503";
     pub const UNIQUE: &str = "23505";
-    pub const CHECK: &str = "23514";
     pub const ACTIVE_TRANSACTION: &str = "25001";
     pub const READ_ONLY: &str = "25006";
     pub const FAILED_TRANSACTION: &str = "25P02";
-    pub const GENERATED: &str = "428C9";
     pub const SERIALIZATION: &str = "40001";
     pub const SYNTAX: &str = "42601";
     pub const NO_COLUMN: &str = "42703";

@@ -6,9 +6,9 @@
 
 mod common;
 
+use common::book::id;
 use common::query::{Constants, Generator, random_table, random_transaction};
 use common::{Answer, OnPanic, Protocol, Rng, Server, ask, sorted, state};
-use poneglyph::{AccountId, ShardId, Uuid};
 use tokio_postgres::Client;
 
 const TABLES: u64 = 12;
@@ -329,10 +329,16 @@ async fn ways_to_find_rows_agree() {
     );
 }
 
-/// A search for transfers can use an id, an account or a range of times, and read them in order.
-/// `(…) IS TRUE` hides all of that from the planner, so the database looks at every transfer.
+/// Joins fetch the rows with certain keys, or compare the values of whole tables. If `(…) IS TRUE`
+/// hides the condition, they have to try all pairs.
 #[tokio::test]
-async fn ways_to_find_transfers_agree() {
+async fn ways_to_join_a_ledger_agree() {
+    const TABLES: &str = "
+        CREATE TABLE accounts (id uuid PRIMARY KEY, balance bigint);
+        CREATE TABLE transfers (id uuid PRIMARY KEY, debit uuid, credit uuid, amount bigint);
+        CREATE TABLE entries (
+            account uuid, id uuid, amount bigint, balance bigint, PRIMARY KEY (account, id)
+        )";
     for seed in seeds() {
         let mut rng = Rng(seed);
         let shards = 1 + (seed % 5) as u16;
@@ -341,178 +347,79 @@ async fn ways_to_find_transfers_agree() {
             _ => Server::start_on_disk(shards),
         };
         let client = server.connect().await;
-        let id = |kind: u128, n: usize| {
-            let id = AccountId(kind << 100 | (n as u128) << 16);
-            Uuid::from(id.on_shard(ShardId(n as u16 % shards)))
-        };
-        let accounts: Vec<_> = (0..6).map(|n| id(1, n)).collect();
-        let rows: Vec<_> = accounts
-            .iter()
-            .map(|a| format!("('{a}', 1, 'none')"))
-            .collect();
-        let columns = "accounts (id, ledger, balance_limit)";
-        load(
-            &client,
-            &[format!("INSERT INTO {columns} VALUES {}", rows.join(","))],
-        )
-        .await;
-        let mut count = 0;
-        while count < 120 {
-            // Transfers of one statement have the same time.
-            let rows: Vec<_> = (0..1 + rng.below(5))
-                .map(|_| {
-                    count += 1;
-                    let debit = rng.below(accounts.len());
-                    let credit = (debit + 1 + rng.below(accounts.len() - 1)) % accounts.len();
-                    let (debit, credit) = (accounts[debit], accounts[credit]);
-                    let amount = 1 + rng.below(9);
-                    format!("('{}', '{debit}', '{credit}', {amount})", id(2, count))
-                })
-                .collect();
+        let mut balances = [0; 6];
+        let accounts: Vec<_> = (0..6).map(|n| id(n as u16, n)).collect();
+        let (mut transfers, mut entries) = (Vec::new(), Vec::new());
+        let mut ids = Vec::new();
+        for n in 0..120 {
+            let debit = rng.below(accounts.len());
+            let credit = (debit + 1 + rng.below(accounts.len() - 1)) % accounts.len();
+            let amount = 1 + rng.below(9) as i64;
+            let id = id(n, 100 + u64::from(n));
+            let (from, to) = (accounts[debit], accounts[credit]);
+            transfers.push(format!("('{id}', '{from}', '{to}', {amount})"));
+            for (account, amount) in [(debit, -amount), (credit, amount)] {
+                balances[account] += amount;
+                let (account, balance) = (accounts[account], balances[account]);
+                entries.push(format!("('{account}', '{id}', {amount}, {balance})"));
+            }
+            ids.push(id);
+        }
+        let accounts_now = accounts.iter().zip(balances);
+        let accounts_now = accounts_now.map(|(id, balance)| format!("('{id}', {balance})"));
+        load(&client, &[TABLES.into()]).await;
+        for (table, rows) in [
+            ("accounts", accounts_now.collect()),
+            ("transfers", transfers),
+            ("entries", entries),
+        ] {
             load(
                 &client,
-                &[format!("INSERT INTO transfers VALUES {}", rows.join(","))],
+                &[format!("INSERT INTO {table} VALUES {}", rows.join(", "))],
             )
             .await;
         }
-        let sql = "SELECT posted_at FROM transfers";
-        let times = ask(&client, sql, Protocol::Simple).await.unwrap().concat();
 
-        ways_to_join_the_ledger_agree(&client, &mut rng, &accounts, &times).await;
-        balances_of_the_past_add_up(&client, &accounts, &times).await;
+        let mut rows = 0;
         for _ in 0..QUERIES {
-            let conditions: Vec<_> = (0..1 + rng.below(4))
-                .map(|_| {
-                    let account = rng.pick(&accounts);
-                    let time = rng.pick(&times);
-                    let op = rng.pick(&["=", "<", "<=", ">", ">=", "<>"]);
-                    match rng.below(9) {
-                        0 | 1 => format!("debit_account = '{account}'"),
-                        2 => format!("credit_account = '{account}'"),
-                        3 => format!("'{account}' = debit_account"),
-                        4 => format!("id = '{}'", id(2, 1 + rng.below(count + 2))),
-                        5 => format!("posted_at {op} '{time}'"),
-                        6 => format!("'{time}' {op} posted_at"),
-                        7 => format!("posted_at BETWEEN '{time}' AND '{}'", rng.pick(&times)),
-                        _ => format!("amount {op} {}", rng.below(10)),
-                    }
-                })
-                .collect();
-            let glue = if rng.one_in(8) { " OR " } else { " AND " };
-            let p = conditions.join(glue);
-            let direction = rng.pick(&["", " DESC"]);
-            let limit = match rng.below(3) {
-                0 => format!(" LIMIT {}", rng.below(12)),
-                1 => format!(" LIMIT {} OFFSET {}", rng.below(12), rng.below(12)),
-                _ => String::new(),
-            };
-            let _note = OnPanic(format!("seed {seed}: {p}{direction}{limit}"));
-            for (output, tail) in [
-                (
-                    "id, debit_account, credit_account, amount, posted_at",
-                    String::new(),
-                ),
-                (
-                    "count(*), sum(amount), min(posted_at), max(posted_at)",
-                    String::new(),
-                ),
-                // Transfers with the same time can come in any order, so only the times count.
-                (
-                    "posted_at",
-                    format!(" ORDER BY posted_at{direction}{limit}"),
-                ),
-                ("id", format!(" ORDER BY posted_at{direction}, id{limit}")),
-                ("id", format!(" ORDER BY id{direction}{limit}")),
-            ] {
-                let mut answers = Vec::new();
-                for filter in [p.clone(), format!("({p}) IS TRUE")] {
-                    let sql = format!("SELECT {output} FROM transfers WHERE {filter}{tail}");
-                    let rows = ask(&client, &sql, Protocol::Extended).await.unwrap();
-                    answers.push(if tail.is_empty() { sorted(rows) } else { rows });
-                }
-                assert_eq!(answers[0], answers[1], "{output}{tail}");
+            let kind = rng.pick(&["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"]);
+            let (table, on) = rng.pick(&[
+                ("accounts", "a.id = t.debit"),
+                ("accounts", "t.credit = a.id"),
+                ("accounts", "a.id = t.debit AND t.amount > 4"),
+                ("accounts", "a.id = t.debit AND a.balance > 0"),
+                ("accounts", "t.debit = a.id AND t.credit = b.id"),
+                ("entries", "a.id = t.id AND a.account = t.debit"),
+                ("entries", "a.id = t.id AND a.account = b.id"),
+                ("entries", "a.account = t.credit AND a.id <= t.id"),
+            ]);
+            let filter = rng
+                .pick(&[
+                    "",
+                    "WHERE a.id = '{A}'",
+                    "WHERE t.debit = '{A}' AND b.id <> '{B}'",
+                    "WHERE t.credit = '{A}' AND t.id <= '{T}'",
+                    "WHERE b.id = '{B}' AND a.id IN ('{A}', '{B}', '{T}')",
+                    "WHERE t.id IS NULL OR a.id = '{A}'",
+                    "WHERE t.id = '{T}'",
+                ])
+                .replace("{A}", &rng.pick(&accounts).to_string())
+                .replace("{B}", &rng.pick(&accounts).to_string())
+                .replace("{T}", &rng.pick(&ids).to_string());
+            let mut answers = Vec::new();
+            for on in [on.to_string(), format!("({on}) IS TRUE")] {
+                let sql = format!(
+                    "SELECT a.id, a.balance, b.id, b.balance, t.id, t.amount FROM accounts b
+                     CROSS JOIN transfers t {kind} {table} a ON {on} {filter}"
+                );
+                let _note = OnPanic(sql.clone());
+                answers.push(sorted(
+                    ask(&client, &sql, Protocol::Extended).await.unwrap(),
+                ));
             }
+            assert!(answers[0] == answers[1], "{kind} {on} {filter}");
+            rows += answers[0].len();
         }
-    }
-}
-
-/// Joins fetch the rows with certain keys, or compare the values of whole tables. If `(…) IS TRUE`
-/// hides the condition, they have to try all pairs.
-async fn ways_to_join_the_ledger_agree(
-    client: &Client,
-    rng: &mut Rng,
-    accounts: &[Uuid],
-    times: &[String],
-) {
-    let mut rows = 0;
-    for _ in 0..QUERIES / 2 {
-        let accounts_then = format!("accounts_at('{}')", rng.pick(times));
-        let accounts_table = rng.pick(&["accounts", &accounts_then]);
-        let kind = rng.pick(&["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"]);
-        let on = rng.pick(&[
-            "a.id = t.debit_account",
-            "t.credit_account = a.id",
-            "a.id = t.debit_account AND t.amount > 4",
-            "a.id = t.debit_account AND a.balance > 0",
-            "t.debit_account = a.id AND t.credit_account = b.id",
-        ]);
-        let (account, other) = (rng.pick(accounts), rng.pick(accounts));
-        let filter = rng
-            .pick(&[
-                "",
-                "WHERE a.id = '{A}'",
-                "WHERE t.debit_account = '{A}' AND b.id <> '{B}'",
-                "WHERE t.credit_account = '{A}' AND t.posted_at <= '{T}'",
-                "WHERE b.id = '{B}' AND a.id IN ('{A}', '{B}')",
-                "WHERE t.id IS NULL OR a.id = '{A}'",
-            ])
-            .replace("{A}", &account.to_string())
-            .replace("{B}", &other.to_string())
-            .replace("{T}", &rng.pick(times));
-        let mut answers = Vec::new();
-        for on in [on.to_string(), format!("({on}) IS TRUE")] {
-            let sql = format!(
-                "SELECT a.id, a.balance, b.id, b.balance, t.id, t.amount FROM accounts b
-                 CROSS JOIN transfers t {kind} {accounts_table} a ON {on} {filter}"
-            );
-            let _note = OnPanic(sql.clone());
-            answers.push(sorted(ask(client, &sql, Protocol::Extended).await.unwrap()));
-        }
-        assert!(answers[0] == answers[1], "{kind} {on} {filter}");
-        rows += answers[0].len();
-    }
-    assert!(rows > 1_000, "{rows} rows");
-}
-
-/// `accounts_at` gives what one gets by adding up the transfers until then.
-async fn balances_of_the_past_add_up(client: &Client, accounts: &[Uuid], times: &[String]) {
-    let sql = "SELECT debit_account, credit_account, amount, posted_at FROM transfers";
-    let transfers = ask(client, sql, Protocol::Simple).await.unwrap();
-    for time in times.iter().step_by(7) {
-        let mut expected = Vec::new();
-        for account in accounts {
-            let account = account.to_string();
-            let total = |side: usize| -> u32 {
-                // All times have the same length, so their texts have the same order.
-                let counts = |t: &&Vec<String>| t[side] == account && t[3] <= *time;
-                let amounts = transfers.iter().filter(counts);
-                amounts.map(|t| t[2].parse::<u32>().unwrap()).sum()
-            };
-            let (debits, credits) = (total(0), total(1));
-            let balance = i64::from(credits) - i64::from(debits);
-            let numbers = [balance, debits.into(), credits.into()].map(|n| n.to_string());
-            let row = [std::slice::from_ref(&account), &numbers[..]].concat();
-            let sql = format!(
-                "SELECT id, balance, debits_posted, credits_posted FROM accounts_at('{time}')"
-            );
-            let one = format!("{sql} WHERE id = '{account}'");
-            let one = ask(client, &one, Protocol::Extended).await.unwrap();
-            assert_eq!(one, std::slice::from_ref(&row), "{time}");
-            expected.push(row);
-            if expected.len() == accounts.len() {
-                let all = ask(client, &sql, Protocol::Extended).await.unwrap();
-                assert_eq!(sorted(all), sorted(expected.clone()), "{time}");
-            }
-        }
+        assert!(rows > 1_000, "{rows} rows");
     }
 }

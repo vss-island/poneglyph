@@ -2,6 +2,7 @@
 
 #![allow(dead_code)] // Every suite is compiled by itself and uses only a part.
 
+pub mod book;
 pub mod query;
 pub mod slt;
 

@@ -133,7 +133,7 @@ pub struct OutputColumn {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Select {
     /// The tables in FROM. Their columns are numbered one after another.
-    pub tables: Vec<Source>,
+    pub tables: Vec<Arc<Table>>,
     /// How the tables are joined, if there are several.
     pub joined: Option<Joined>,
     pub filter: Option<Expr>,
@@ -145,14 +145,6 @@ pub(crate) struct Select {
     pub order: Vec<Order>,
     pub limit: Option<Expr>,
     pub offset: Option<Expr>,
-}
-
-/// A table in FROM.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct Source {
-    pub table: Arc<Table>,
-    /// The time in `accounts_at(…)`.
-    pub at: Option<Expr>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -198,8 +190,8 @@ pub(crate) enum SortKey {
 #[derive(Clone, Debug)]
 pub(crate) struct Insert {
     pub table: Arc<Table>,
-    /// One expression for each column of the table, or `None` for a generated column.
-    pub rows: Vec<Vec<Option<Expr>>>,
+    /// One expression for each column of the table.
+    pub rows: Vec<Vec<Expr>>,
     /// `ON CONFLICT DO NOTHING`
     pub skip_existing: bool,
     pub returning: Option<Returning>,
@@ -311,23 +303,6 @@ pub(crate) fn plan(
     catalog: &Catalog,
     params: &mut Vec<Option<Type>>,
 ) -> Result<Plan, SqlError> {
-    // Accounts and transfers will never support this.
-    let check_ledger = |command: &str| {
-        let ledger = ast::visit_relations(sql, |name| match split_name(name) {
-            Ok((_, name)) if name == "accounts" || name == "transfers" => ControlFlow::Break(name),
-            _ => ControlFlow::Continue(()),
-        });
-        match ledger {
-            ControlFlow::Break(table) => {
-                let message = format!("{command} is not possible on \"{table}\"");
-                Err(SqlError::new(code::UNSUPPORTED, message).hint(
-                    "The ledger only ever grows. Correct a mistake with a new transfer in the \
-                     other direction.",
-                ))
-            }
-            ControlFlow::Continue(()) => Ok(()),
-        }
-    };
     // Commands of psql such as \d ask for tables of Postgres itself, in complicated queries. Tell
     // the user about the tables instead of the first clause that isn't supported.
     let system_table = ast::visit_relations(sql, |name| match split_name(name) {
@@ -350,22 +325,13 @@ pub(crate) fn plan(
             insert, catalog, params,
         )?))),
         Sql::CreateTable(create) => plan_create_table(create),
-        Sql::Update(update) => {
-            check_ledger("UPDATE")?;
-            Ok(Plan::Change(Arc::new(plan_update(
-                update, catalog, params,
-            )?)))
-        }
-        Sql::Delete(delete) => {
-            check_ledger("DELETE")?;
-            Ok(Plan::Change(Arc::new(plan_delete(
-                delete, catalog, params,
-            )?)))
-        }
-        Sql::Truncate { .. } => {
-            check_ledger("TRUNCATE")?;
-            Err(SqlError::unsupported("TRUNCATE").hint("Use DELETE."))
-        }
+        Sql::Update(update) => Ok(Plan::Change(Arc::new(plan_update(
+            update, catalog, params,
+        )?))),
+        Sql::Delete(delete) => Ok(Plan::Change(Arc::new(plan_delete(
+            delete, catalog, params,
+        )?))),
+        Sql::Truncate { .. } => Err(SqlError::unsupported("TRUNCATE").hint("Use DELETE.")),
         Sql::Drop { .. } => Err(SqlError::unsupported("DROP")),
         Sql::StartTransaction {
             modes,
@@ -570,8 +536,10 @@ fn plan_query(
         return Err(SqlError::unsupported("WITH"));
     }
     if let Some(lock) = query.locks.first() {
-        return Err(SqlError::unsupported(format!("SELECT {lock}"))
-            .hint("Balance limits are checked when a transfer posts, so no lock is needed."));
+        return Err(SqlError::unsupported(format!("SELECT {lock}")).hint(
+            "Rows are never locked. If one that a transaction changes has changed since it was read, \
+             COMMIT fails.",
+        ));
     }
     // ALL is what happens without DISTINCT.
     if !matches!(select.distinct, None | Some(ast::Distinct::All)) {
@@ -731,17 +699,20 @@ fn plan_query(
 /// More tables than this can't be joined, because handling a join takes stack space for each.
 const MAX_TABLES: usize = 100;
 
+/// The tables in FROM, how they are joined, and the names of their columns.
+type Tables = (Vec<Arc<Table>>, Option<Joined>, Scope);
+
 /// Finds the tables in FROM, how they are joined, and the names of their columns.
 fn plan_from(
     from: &[ast::TableWithJoins],
     catalog: &Catalog,
     params: &mut Vec<Option<Type>>,
-) -> Result<(Vec<Source>, Option<Joined>, Scope), SqlError> {
-    let mut tables: Vec<Source> = Vec::new();
+) -> Result<Tables, SqlError> {
+    let mut tables: Vec<Arc<Table>> = Vec::new();
     let mut names: Vec<String> = Vec::new();
     let mut first = 0;
-    let mut add = |relation: &TableFactor, params: &mut _| {
-        let (source, name) = plan_table(relation, catalog, params)?;
+    let mut add = |relation: &TableFactor| {
+        let (table, name) = plan_table(relation, catalog)?;
         if names.contains(&name) {
             let message = format!("table name \"{name}\" specified more than once");
             return Err(SqlError::new(code::DUPLICATE_ALIAS, message));
@@ -752,25 +723,25 @@ fn plan_from(
         }
         names.push(name.clone());
         let index = tables.len();
-        let table = NamedTable {
+        let named = NamedTable {
             name,
-            table: source.table.clone(),
+            table: table.clone(),
             first,
         };
-        first += source.table.columns.len();
-        tables.push(source);
-        Ok((Joined::Table(index), table))
+        first += table.columns.len();
+        tables.push(table);
+        Ok((Joined::Table(index), named))
     };
     let mut items = Vec::new();
     let mut all: Option<Joined> = None;
     for item in from {
-        let (mut joined, table) = add(&item.relation, params)?;
+        let (mut joined, table) = add(&item.relation)?;
         let mut names = Item {
             tables: vec![table],
             merged: Vec::new(),
         };
         for join in &item.joins {
-            let (right, table) = add(&join.relation, params)?;
+            let (right, table) = add(&join.relation)?;
             let (kind, on) = plan_join(join, &mut names, table, params)?;
             joined = Joined::Join {
                 kind,
@@ -959,11 +930,7 @@ fn coalesce(a: Ast, b: Ast) -> Ast {
 }
 
 /// Finds a table, and the name that its columns can be qualified with.
-fn plan_table(
-    from: &TableFactor,
-    catalog: &Catalog,
-    params: &mut Vec<Option<Type>>,
-) -> Result<(Source, String), SqlError> {
+fn plan_table(from: &TableFactor, catalog: &Catalog) -> Result<(Arc<Table>, String), SqlError> {
     let TableFactor::Table {
         name, alias, args, ..
     } = from
@@ -998,38 +965,16 @@ fn plan_table(
         return Err(unsupported_clause(from));
     }
     let (schema, name) = split_name(name)?;
-    let source = match args {
-        None => Source {
-            table: catalog.find(schema.as_deref(), &name)?,
-            at: None,
-        },
-        Some(args) => {
-            let function = catalog.function(schema.as_deref(), &name);
-            let mut binder = Binder {
-                params,
-                scope: Scope::default(),
-                grouping: None,
-            };
-            let at = match (args.args.as_slice(), &args.settings) {
-                ([ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(at))], None) => at,
-                _ => return Err(no_table_function(from)),
-            };
-            let at = binder.bind(at)?;
-            let (Some(table), None | Some(Type::Timestamptz)) = (function, at.ty) else {
-                return Err(no_table_function(from));
-            };
-            Source {
-                table,
-                at: Some(binder.convert(at, Type::Timestamptz, false)?),
-            }
-        }
-    };
-    Ok((source, table_alias.unwrap_or(name)))
-}
-
-fn no_table_function(from: &TableFactor) -> SqlError {
-    SqlError::new(code::NO_FUNCTION, format!("function {from} does not exist"))
-        .hint("The only function in FROM is accounts_at(timestamptz).")
+    if let Some(args) = args {
+        let args = args.args.iter().map(|arg| arg.to_string());
+        let call = format!("{name}({})", args.collect::<Vec<_>>().join(", "));
+        return Err(SqlError::new(
+            code::NO_FUNCTION,
+            format!("function {call} does not exist"),
+        ));
+    }
+    let table = catalog.find(schema.as_deref(), &name)?;
+    Ok((table, table_alias.unwrap_or(name)))
 }
 
 /// The most columns of a result, as in Postgres. The protocol counts them in 16 bits.
@@ -1215,19 +1160,11 @@ fn plan_insert(
             let message = format!("column \"{column}\" specified more than once");
             return Err(SqlError::new(code::DUPLICATE_COLUMN, message));
         }
-        if table.columns[index].generated {
-            let message = format!("cannot insert a value into column \"{column}\"");
-            return Err(
-                SqlError::new(code::GENERATED, message).hint("The database fills in this column.")
-            );
-        }
         targets.push(index);
     }
     let all_columns = targets.is_empty();
     if all_columns {
-        targets = (0..table.columns.len())
-            .filter(|i| !table.columns[*i].generated)
-            .collect();
+        targets = (0..table.columns.len()).collect();
     }
 
     let Some(source) = &insert.source else {
@@ -1260,12 +1197,12 @@ fn plan_insert(
                 format!("INSERT has more {more}"),
             ));
         }
-        let mut row: Vec<Option<Expr>> = table.columns.iter().map(default_value).collect();
+        let mut row: Vec<Expr> = table.columns.iter().map(default_value).collect();
         for (value, index) in values.iter().zip(&targets) {
             if is_default(value) {
                 continue;
             }
-            row[*index] = Some(bind_new_value(&mut binder, value, &table.columns[*index])?);
+            row[*index] = bind_new_value(&mut binder, value, &table.columns[*index])?;
         }
         rows.push(row);
     }
@@ -1304,27 +1241,6 @@ fn plan_insert(
         Some(items) => {
             binder.scope = Scope::of(&name, &table);
             let returning = plan_returning(items, &mut binder)?;
-            // The database only knows these after the commit, which can be much later.
-            let generated = ast::visit_expressions(items, |e| match e {
-                Ast::Identifier(name) => check_generated(&table, name),
-                Ast::CompoundIdentifier(parts) => match parts.last() {
-                    Some(name) => check_generated(&table, name),
-                    None => ControlFlow::Continue(()),
-                },
-                _ => ControlFlow::Continue(()),
-            });
-            let wildcard = items.iter().any(|i| {
-                matches!(
-                    i,
-                    SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
-                )
-            });
-            if generated.is_break() || wildcard && table.columns.iter().any(|c| c.generated) {
-                return Err(SqlError::unsupported(
-                    "RETURNING with a column that the database fills in",
-                )
-                .hint("Name the columns you inserted, and read the others with SELECT."));
-            }
             Some(returning)
         }
     };
@@ -1424,8 +1340,7 @@ fn plan_change(
     if !from.joins.is_empty() {
         return Err(unsupported_clause(from));
     }
-    let (source, name) = plan_table(&from.relation, catalog, params)?;
-    let table = source.table.clone();
+    let (table, name) = plan_table(&from.relation, catalog)?;
     if !matches!(table.id, TableId::User(_)) {
         let message = format!("cannot change \"{}\"", table.name);
         return Err(SqlError::new(code::UNSUPPORTED, message));
@@ -1460,7 +1375,7 @@ fn plan_change(
         targets.push(index);
         let column = &table.columns[index];
         output.push(if is_default(&assignment.value) {
-            default_value(column).expect("only the ledger's tables have generated columns")
+            default_value(column)
         } else {
             bind_new_value(&mut binder, &assignment.value, column)?
         });
@@ -1470,9 +1385,9 @@ fn plan_change(
     let returning = returning.map(|items| plan_returning(items, &mut binder));
     let returning = returning.transpose()?;
     Ok(Change {
-        table,
+        table: table.clone(),
         rows: Select {
-            tables: vec![source],
+            tables: vec![table],
             joined: None,
             filter,
             grouping: None,
@@ -1490,28 +1405,18 @@ fn plan_change(
     })
 }
 
-fn check_generated(table: &Table, name: &Ident) -> ControlFlow<()> {
-    match table.column(&name_of(name)) {
-        Some(index) if table.columns[index].generated => ControlFlow::Break(()),
-        _ => ControlFlow::Continue(()),
-    }
-}
-
 fn is_default(e: &Ast) -> bool {
     matches!(e, Ast::Identifier(name) if name.quote_style.is_none() && name_of(name) == "default")
 }
 
-fn default_value(column: &Column) -> Option<Expr> {
-    if column.generated {
-        return None;
-    }
-    Some(match &column.default {
+fn default_value(column: &Column) -> Expr {
+    match &column.default {
         None => Expr::Const(Value::Null),
         Some(Default::Constant(value)) => Expr::Const(value.clone()),
         Some(Default::Now) => Expr::Call(Function::Now, Vec::new()),
         Some(Default::UuidV7) => Expr::Call(Function::UuidV7, Vec::new()),
         Some(Default::UuidV4) => Expr::Call(Function::UuidV4, Vec::new()),
-    })
+    }
 }
 
 fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlError> {
@@ -1554,7 +1459,6 @@ fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlError> {
             limit,
             not_null: false,
             default: None,
-            generated: false,
         };
         let has = |wanted: fn(&ColumnOption) -> bool| {
             def.options.iter().filter(|o| wanted(&o.option)).count()
