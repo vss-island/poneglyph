@@ -492,6 +492,7 @@ async fn what_is_not_supported_is_refused() {
         "SET TIME ZONE 'Asia/Kolkata'",
         "COPY t FROM STDIN",
         "LISTEN x",
+        "CLOSE x",
     ] {
         assert_eq!(failure(&client, sql).await.0, "0A000", "{sql}");
     }
@@ -502,6 +503,7 @@ async fn what_is_not_supported_is_refused() {
         ("SET other.timezone = 'UTC'", "42704"),
         ("SET search_path TO information_schema", "0A000"),
         ("SELECT +true", "42883"),
+        ("SELECT pg_advisory_lock(1)", "42883"),
         ("CREATE TABLE u (a int NULL PRIMARY KEY)", "42601"),
         (
             "CREATE TABLE u (a int PRIMARY KEY DEFAULT 1 DEFAULT 2)",
