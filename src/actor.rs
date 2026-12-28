@@ -26,12 +26,9 @@ use crate::cluster::wire::{Frame, ReadError, Request, Response, Whereabouts};
 use crate::log::LogPosition;
 use crate::numbers::{ShardCount, Time};
 use crate::pace::Pace;
-use crate::question::{Answer, Question};
+use crate::question::{Answer, Ask, Question, ReadFailure, Tables};
 use crate::replica::{Change, Members};
-use crate::shard::{
-    CommitResult, Input, Output, PeerMessage, READING_TIME, ReadFn, Rest, Shard, is_too_large,
-};
-use crate::sql::select::Running;
+use crate::shard::{CommitResult, Input, Output, PeerMessage, READING_TIME, Shard, is_too_large};
 use crate::storage::{Storage, StorageError};
 use crate::types::{Reject, ShardId, Transaction};
 
@@ -63,15 +60,6 @@ impl ReplyTo {
             Self::Node(responder) => responder.respond(Response::Commit(result)),
         }
     }
-}
-
-/// Why a shard didn't answer a question.
-pub(crate) enum ReadFailure {
-    /// It had to wait for this shard, which has stopped.
-    Stopped(ShardId),
-    Storage(StorageError),
-    /// The same on another node.
-    Remote(String),
 }
 
 /// A shard computes the conditions of queries, which takes stack space for each level of nesting.
@@ -361,14 +349,8 @@ impl Places {
                 reply_to: ReplyTo::Node(responder),
                 transaction,
             },
-            Request::Read(question) => read_input(question, move |answer| {
-                let answer = answer.map_err(|e| match e {
-                    ReadFailure::Stopped(shard) => ReadError::Stopped(shard),
-                    ReadFailure::Storage(e) => ReadError::Failed(e.to_string()),
-                    ReadFailure::Remote(e) => ReadError::Failed(e),
-                });
-                responder.respond(Response::Read(answer));
-            }),
+            Request::Read(Question::Tables) => respond_to(Tables, Answer::Tables, responder),
+            Request::Read(Question::Scan(scan)) => respond_to(scan, Answer::Scan, responder),
             Request::Clock => {
                 Input::Clock(Box::new(move |at| responder.respond(Response::Clock(at))))
             }
@@ -424,24 +406,31 @@ impl Places {
     }
 
     /// Asks a shard. If it has stopped, `on_answer` is dropped.
-    pub fn ask(
+    pub fn ask<Q: Ask>(
         &self,
         shard: ShardId,
-        question: Question,
-        on_answer: impl FnOnce(Result<Answer, ReadFailure>) + Send + 'static,
+        question: Q,
+        on_answer: impl FnOnce(Result<Q::Answer, ReadFailure>) + Send + 'static,
     ) {
         let place = &self.read()[usize::from(shard.0)];
         match &place.at {
             At::Node(link) => {
                 let on_response = move |response| {
                     if let Response::Read(answer) = response {
-                        on_answer(answer.map_err(|e| match e {
-                            ReadError::Stopped(shard) => ReadFailure::Stopped(shard),
-                            ReadError::Failed(message) => ReadFailure::Remote(message),
-                        }));
+                        on_answer(match answer {
+                            Ok(answer) => Q::from_answer(answer).ok_or_else(|| {
+                                ReadFailure::Remote("it answered another question".into())
+                            }),
+                            Err(ReadError::Stopped(shard)) => Err(ReadFailure::Stopped(shard)),
+                            Err(ReadError::Failed(message)) => Err(ReadFailure::Remote(message)),
+                        });
                     }
                 };
-                link.ask(shard, Request::Read(question), Box::new(on_response));
+                link.ask(
+                    shard,
+                    Request::Read(question.into_question()),
+                    Box::new(on_response),
+                );
             }
             _ => place.send(read_input(question, on_answer)),
         }
@@ -569,41 +558,28 @@ fn disconnect(places: &mut [Place], link: &Arc<Link>) {
     }
 }
 
-fn read_input(
-    question: Question,
-    on_answer: impl FnOnce(Result<Answer, ReadFailure>) + Send + 'static,
+fn read_input<Q: Ask>(
+    question: Q,
+    on_answer: impl FnOnce(Result<Q::Answer, ReadFailure>) + Send + 'static,
 ) -> Input<ReplyTo> {
-    let scope = question.scope();
-    let run: ReadFn = match question {
-        Question::Scan(scan) => read_scan(Running::new(scan), on_answer),
-        question => Box::new(move |state, _| {
-            on_answer(match state {
-                Ok(state) => question.answer(state).map_err(ReadFailure::Storage),
-                Err(stopped) => Err(ReadFailure::Stopped(stopped)),
-            });
-            None
-        }),
-    };
-    Input::Read { scope, run }
+    Input::Read {
+        scope: question.scope(),
+        run: question.read(on_answer),
+    }
 }
 
-/// Runs a scan with all its pauses.
-pub(crate) fn read_scan(
-    mut scan: Running,
-    on_answer: impl FnOnce(Result<Answer, ReadFailure>) + Send + 'static,
-) -> ReadFn {
-    Box::new(move |state, pace| {
-        let result = match state {
-            Ok(state) => scan.run(state, pace).map(|part| Ok(Answer::Scan(part))),
-            Err(stopped) => Some(Err(ReadFailure::Stopped(stopped))),
-        };
-        match result {
-            Some(result) => {
-                on_answer(result);
-                None
-            }
-            None => Some(Rest(read_scan(scan, on_answer))),
-        }
+/// Answers a question of another node. `wrap` makes the answer to `Q` an [`Answer`].
+fn respond_to<Q: Ask>(
+    question: Q,
+    wrap: fn(Q::Answer) -> Answer,
+    responder: Responder,
+) -> Input<ReplyTo> {
+    read_input(question, move |answer| {
+        let answer = answer.map(wrap).map_err(|e| match e {
+            ReadFailure::Stopped(shard) => ReadError::Stopped(shard),
+            ReadFailure::Remote(e) => ReadError::Failed(e),
+        });
+        responder.respond(Response::Read(answer));
     })
 }
 
@@ -981,7 +957,7 @@ mod tests {
         };
         // Shard 0 coordinates it.
         let transaction = |local, other| all_of([insert(0, local, 1), insert(other, local, 2)]);
-        let all = || Question::Scan(Arc::new(Scan::rows(ROWS, 3, None, Time::MAX)));
+        let all = || Arc::new(Scan::rows(ROWS, 3, None, Time::MAX));
         assert!(commit(transaction(1, 1)).unwrap().is_ok());
 
         switches[1].store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1005,7 +981,7 @@ mod tests {
         // Their clients get an answer too.
         let requests = [
             Request::Clock,
-            Request::Read(all()),
+            Request::Read(all().into_question()),
             Request::Commit(all_of([insert(1, 5, 1)])),
         ];
         for (n, request) in (0..).zip(requests) {
@@ -1022,7 +998,7 @@ mod tests {
         }
         // The healthy shard carries on, and the holds were released.
         assert!(commit(all_of([insert(0, 6, 1)])).unwrap().is_ok());
-        let Some(Answer::Scan(Ok(part))) = read(0, all()) else {
+        let Some(Ok(part)) = read(0, all()) else {
             panic!("shard 0 is healthy");
         };
         let rows = part.into_values();
