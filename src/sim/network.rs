@@ -304,7 +304,7 @@ impl Cluster {
 
     pub fn remind(&mut self, shard: usize) -> Result<(), StorageError> {
         if self.recovered[shard] {
-            let outputs = self.shards[shard].remind()?;
+            let outputs = self.shards[shard].remind(self.now + 5_000 * shard as u64)?;
             self.deliver(shard, outputs);
         }
         Ok(())

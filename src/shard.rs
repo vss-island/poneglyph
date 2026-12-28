@@ -906,10 +906,13 @@ impl<S: Storage, T> Shard<S, T> {
 
     /// Sends messages again that may have been lost. Call this now and then while
     /// [`Self::is_waiting`]. It only does something about what was already waiting at the last call.
-    /// It also starts transactions again that have rested for long enough.
+    /// It also starts transactions again that have rested for long enough. `now` is the wall clock in
+    /// nanoseconds.
     ///
     /// After an error the shard must be dropped, as after one of [`Self::step`].
-    pub fn remind(&mut self) -> Result<Vec<Output<T>>, StorageError> {
+    pub fn remind(&mut self, now: u64) -> Result<Vec<Output<T>>, StorageError> {
+        // Without this, what starts again would get the time of the last request before its rest.
+        self.clock = self.clock.max(now);
         let undecided = self.pending.keys().map(|hold| self.own(*hold));
         let holds = self.state.holds();
         let foreign = holds.into_keys().filter(|a| a.coordinator != self.id);
@@ -1244,6 +1247,65 @@ fn post_messages<T>(
 mod tests {
     use super::*;
     use crate::sim::{MemDirectory, MemDisk};
+    use crate::types::{Account, BalanceLimit};
+
+    /// The number and the time of the attempt that the outputs ask the other shard to hold.
+    fn attempt(outputs: &[Output<()>]) -> Option<(u64, u64)> {
+        outputs.iter().find_map(|output| match output {
+            Output::Send {
+                message: PeerMessage::Prepare { hold, prepared },
+                ..
+            } => Some((*hold, prepared.prepared_at)),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_transaction_that_has_rested_starts_again_at_the_present_time() {
+        let identity = LogIdentity {
+            database: 1,
+            shard: ShardId(0),
+            shard_count: 2,
+        };
+        let mut disk = MemDisk::default();
+        Log::create(&mut disk, &identity).unwrap();
+        let directory = Box::new(MemDirectory::default());
+        let mut shard = Shard::<_, ()>::open(disk, directory, &identity, 1 << 20).unwrap();
+        let mut transaction = Transaction::new();
+        for id in [0, 1].map(|s| AccountId(1 << 16).on_shard(ShardId(s))) {
+            transaction.open_account(Account {
+                id,
+                ledger: LedgerCode(1),
+                limit: BalanceLimit::None,
+            });
+        }
+        let commit = Input::Commit {
+            reply_to: (),
+            transaction,
+        };
+        let mut outputs = shard.step([commit], 1_000).unwrap();
+        for _ in 0..MAX_TRIES {
+            assert!(!shard.is_resting());
+            let (hold, _) = attempt(&outputs).expect("it starts again at once");
+            let vote = Input::Peer {
+                from: ShardId(1),
+                at: 1_000,
+                message: PeerMessage::Vote {
+                    hold,
+                    vote: Err(No::StartAgain),
+                },
+            };
+            outputs = shard.step([vote], 1_000).unwrap();
+        }
+        assert!(shard.is_resting() && shard.is_waiting());
+        assert_eq!(attempt(&outputs), None);
+        // Nothing else happens during the rest, but the time goes on.
+        let now = 1_000_000;
+        let started = (0..2).find_map(|_| attempt(&shard.remind(now).unwrap()));
+        let (_, prepared_at) = started.expect("the first rest is two calls at most");
+        assert!(prepared_at >= now);
+        assert!(!shard.is_resting());
+    }
 
     #[test]
     fn reads_of_the_past_do_not_push_the_clock_ahead() {
