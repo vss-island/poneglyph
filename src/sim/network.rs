@@ -389,3 +389,43 @@ fn a_repeated_vote_says_as_much_as_the_first() {
         assert_eq!(c.answers[&token], Err(Reject::LedgerMismatch));
     }
 }
+
+/// Checking every payment again after each deposit would take minutes here.
+#[test]
+fn many_refusals_on_a_busy_account_take_little_time() {
+    const COUNT: u128 = 1_000;
+    for payment_at in [0, 1] {
+        let mut c = Cluster::new(1, 3);
+        for n in 0..COUNT {
+            c.submit(one(Transfer {
+                id: transfer_id(2, 100 + n),
+                debit: account(2, 0),
+                credit: account(1, 1),
+                amount: 1,
+            }));
+        }
+        // Shard 1 holds all deposits and doesn't know yet whether they were made.
+        for shard in [2, 1] {
+            while !c.inboxes[shard].is_empty() {
+                c.step(shard, 100).unwrap();
+            }
+        }
+        let first = c.sent.len();
+        for n in 0..COUNT {
+            c.submit(one(Transfer {
+                id: transfer_id(payment_at, 10_000 + n),
+                debit: account(1, 1),
+                credit: account(payment_at, 0),
+                amount: 1_000_000,
+            }));
+        }
+        let start = std::time::Instant::now();
+        c.drain();
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+        c.check_settled();
+        for token in first..c.sent.len() {
+            let refused = Err(Reject::LimitExceeded(account(1, 1)));
+            assert_eq!(c.answers[&token], refused);
+        }
+    }
+}

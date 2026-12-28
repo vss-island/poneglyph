@@ -45,8 +45,8 @@
 //! A client can see money arrive before the account's shard has heard that the transfer was
 //! committed. So a write that the shard would refuse for lack of money, or because the account
 //! doesn't exist, first waits for the holds of other shards on that account. Only those that were
-//! there when the transaction first reached the shard can matter. A coordinator remembers them. A
-//! participant waits for holds of earlier attempts. If there are later ones, it sends a new
+//! there when the transaction first reached the shard can matter. A coordinator remembers when that
+//! was. A participant waits for holds of earlier attempts. If there are later ones, it sends a new
 //! transaction back to start again, which puts it after them. It does so only once, so that new
 //! holds can't delay an answer forever.
 //!
@@ -233,9 +233,9 @@ struct Pending<T> {
     votes: Votes,
     /// The shards that have voted in this attempt or an earlier one.
     voted: BTreeSet<ShardId>,
-    /// The holds that were there when the transaction was first refused for a reason that one of
-    /// them may take away.
-    in_doubt: Option<BTreeSet<Attempt>>,
+    /// When the transaction was first refused for a reason that a hold may take away. Only holds
+    /// that were made up to then can matter.
+    in_doubt: Option<u64>,
 }
 
 #[derive(Default)]
@@ -535,17 +535,15 @@ impl<S: Storage, T> Shard<S, T> {
                     continue;
                 }
                 Err(Problem::Rejected(_, reject)) => {
-                    let mut holds = self.holds_behind(reject);
-                    if !holds.is_empty() {
-                        let all = || self.state.holds().into_keys().collect();
-                        let in_doubt = pending.in_doubt.get_or_insert_with(all);
-                        holds.retain(|a| in_doubt.contains(a));
-                    }
-                    let Some(hold) = holds.first() else {
+                    let in_doubt = *pending.in_doubt.get_or_insert(self.clock);
+                    let holds = self.holds_behind(reject);
+                    let was_there =
+                        |a: &Attempt| self.state.hold(*a).expect("it is open").held_at <= in_doubt;
+                    let Some(hold) = holds.into_iter().rev().find(was_there) else {
                         self.finish(pending, Err(reject));
                         return Ok(());
                     };
-                    *hold
+                    hold
                 }
                 Err(Problem::HeldBy(other)) => other,
             };
@@ -712,11 +710,15 @@ impl<S: Storage, T> Shard<S, T> {
             return Err(No::Rejected(0, Reject::ShardUnavailable(stopped)));
         }
         // If all are later, this shard's clock is past them, so the next attempt will be too.
-        let earlier = holds.into_iter().find(is_earlier);
+        let earlier = holds.into_iter().rev().find(is_earlier);
         earlier.ok_or(No::StartAgain)
     }
 
-    /// Holds of other shards whose end may take away the reason for a refusal.
+    /// Holds of other shards whose end may take away the reason for a refusal, oldest first.
+    ///
+    /// Wait for the newest one that matters. By then the others have usually ended too. Checking
+    /// again after each of them would block the shard for minutes if a busy account has thousands
+    /// of holds and as many payments that it can't make.
     fn holds_behind(&self, reject: Reject) -> Vec<Attempt> {
         match reject {
             Reject::AccountNotFound(id)
