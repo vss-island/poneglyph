@@ -10,8 +10,11 @@ exist yet, and the on-disk format may still change. Don't keep real money in it.
 
 - **Debits equal credits.** A transfer changes both of its accounts or neither, even if they are on
   different shards and the machine loses power halfway.
-- **Retries are safe.** Each transfer has an id that you choose, ideally a UUIDv7. Sending it again never posts it
-  twice, and returns the original posting time.
+- **Transactions are whole.** One can open accounts and post many transfers, on any shards. All of it
+  happens at the same moment or none of it does.
+- **Retries are safe.** Each transfer has an id that you choose, ideally a UUIDv7. It belongs to that
+  transfer in the whole database. Sending it again never posts it twice, and returns the original
+  posting time.
 - **An answer is final.** `Ok` means that the transfer is synced to disk.
 - **History can't be edited.** The log is append-only and there is no call to change or delete a
   transfer. You correct a mistake with a new transfer. Damaged history is refused when it is opened.
@@ -20,7 +23,9 @@ exist yet, and the on-disk format may still change. Don't keep real money in it.
 ## Example
 
 ```rust
-use poneglyph::{Account, AccountId, BalanceLimit, Ledger, LedgerCode, Transfer, TransferId};
+use poneglyph::{
+    Account, AccountId, BalanceLimit, Ledger, LedgerCode, Transaction, Transfer, TransferId,
+};
 
 # let dir = tempfile::tempdir()?;
 # let path = dir.path();
@@ -37,6 +42,15 @@ let deposit = Transfer { id: TransferId::now_v7(), debit: bank, credit: alice, a
 let receipt = ledger.transfer(deposit)?;
 assert!(!receipt.duplicate);
 assert!(ledger.transfer(deposit)?.duplicate);
+
+// Opens a shop's account and pays it, or does neither.
+let shop = AccountId::now_v7();
+let mut purchase = Transaction::new();
+purchase
+    .open_account(Account { id: shop, ledger: LedgerCode(978), limit: BalanceLimit::None })
+    .transfer(Transfer { id: TransferId::now_v7(), debit: alice, credit: shop, amount: 9_50 });
+ledger.commit(purchase)?;
+assert_eq!(ledger.account(shop)?.unwrap().credits_posted, 9_50);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
@@ -44,8 +58,12 @@ assert!(ledger.transfer(deposit)?.duplicate);
 
 Each shard is an actor. It owns its accounts, its balances and its own log, and handles one message
 at a time, so there are no locks. Messages that arrive while the disk is syncing are handled
-together with the next sync. A transfer between shards takes messages between their actors, with a
-hold on each side and one logged decision. `src/shard.rs` describes that protocol.
+together with the next sync. A transaction involves the shards of its accounts, and the shard that
+each transfer id belongs to, which keeps that id unique. If that is more than one shard, they send
+each other messages, and each holds its part until one of them logs the decision. `src/shard.rs`
+describes that protocol.
+
+A read sees every transaction that was confirmed before the read was sent.
 
 | File | Contents |
 | --- | --- |
@@ -59,13 +77,18 @@ hold on each side and one logged decision. `src/shard.rs` describes that protoco
 ## Current limits
 
 - All accounts and transfers are kept in memory, and opening a ledger reads its whole log.
-- A transfer within a shard is faster, but new accounts land on random shards. Use
-  `AccountId::beside` to put accounts that often trade together on the same one.
+- A transaction within one shard is faster, but new ids land on random shards. Use
+  `AccountId::beside` to put accounts that often trade together on the same one, and
+  `TransferId::beside` to put a transfer's id on the shard of its account.
 - The number of shards is fixed when a ledger is created.
-- A transfer between shards needs four disk syncs, one after another, before the credit has
-  posted, against one sync for a transfer within a shard. The caller gets its answer after three.
-- A transfer id is checked on the shards of its two accounts. Using one id for two different
-  transfers is reported if they have a shard in common, and otherwise not noticed.
+- A transaction across shards needs three disk syncs, one after another, before the caller gets its
+  answer. Within a shard it needs one.
+- A transaction can hold about 12,000 transfers.
+- Reads on different shards don't look at the same instant, so sums over many accounts are only exact
+  while nothing is being posted.
+- A transfer can be refused for lack of money that another client has already seen arrive, if the
+  account's shard hasn't heard of it yet. Sending it again is safe. Inside one process, the client
+  that sent the money never sees this, because the shards hear before it gets its answer.
 - If a shard's disk fails, that shard stops until the ledger is reopened. The others carry on.
 - If the last frame of a log is damaged, it looks the same as a write that a crash cut short, so it
   is dropped. Keeping copies on other machines is the planned answer.

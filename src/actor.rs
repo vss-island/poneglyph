@@ -15,7 +15,7 @@ use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::log::LogError;
-use crate::shard::{Input, Output, Request, Response, Shard};
+use crate::shard::{CommitResult, Input, Output, Shard};
 use crate::storage::Storage;
 use crate::types::ShardId;
 
@@ -25,7 +25,7 @@ const MAX_BATCH: usize = 4096;
 /// Where a client waits, with the request's position in its call.
 pub(crate) struct ReplyTo {
     pub index: usize,
-    pub channel: Sender<(usize, Response)>,
+    pub channel: Sender<(usize, CommitResult)>,
 }
 
 enum Mail {
@@ -73,16 +73,15 @@ impl ActorSystem {
         self.failures[shard.0 as usize].get().cloned()
     }
 
-    /// If the shard has stopped, this drops `reply_to`, which the caller sees as no reply.
-    pub fn request(&self, shard: ShardId, reply_to: ReplyTo, request: Request) {
-        let _ =
-            self.mailboxes[shard.0 as usize].send(Mail::Input(Input::Client { reply_to, request }));
+    /// If the shard has stopped, this drops `input`, which the caller sees as no reply.
+    pub fn send(&self, shard: ShardId, input: Input<ReplyTo>) {
+        let _ = self.mailboxes[shard.0 as usize].send(Mail::Input(input));
     }
 }
 
 impl Drop for ActorSystem {
     fn drop(&mut self) {
-        // Credits still on their way to another shard are finished when the ledger is next opened.
+        // Decisions still on their way to another shard arrive when the ledger is next opened.
         for mailbox in &self.mailboxes {
             let _ = mailbox.send(Mail::Stop);
         }
@@ -104,8 +103,8 @@ impl Peers {
     fn deliver(&self, outputs: Vec<Output<ReplyTo>>) {
         for output in outputs {
             match output {
-                Output::Reply { to, response } => {
-                    let _ = to.channel.send((to.index, response));
+                Output::Reply { to, result } => {
+                    let _ = to.channel.send((to.index, result));
                 }
                 Output::Send { to, at, message } => {
                     let from = self.own_id;
@@ -183,6 +182,8 @@ fn now() -> u64 {
 mod tests {
     use super::*;
     use crate::log::{Log, LogIdentity};
+    use crate::shard::Scope;
+    use crate::state::State;
     use crate::types::*;
     use std::fs::File;
 
@@ -227,55 +228,64 @@ mod tests {
             })
             .collect();
         let system = ActorSystem::start(shards).unwrap();
-        let ask = |shard, request| {
+        let commit = |transaction: Transaction| {
             let (channel, replies) = channel();
-            system.request(ShardId(shard), ReplyTo { index: 0, channel }, request);
-            replies.recv().ok().map(|(_, response)| response)
+            let reply_to = ReplyTo { index: 0, channel };
+            let shard = transaction.coordinator(2);
+            system.send(
+                shard,
+                Input::Commit {
+                    reply_to,
+                    transaction,
+                },
+            );
+            replies.recv().ok().map(|(_, result)| result)
+        };
+        let read = |shard, scope| {
+            let (channel, replies) = channel();
+            let run = Box::new(move |state: Result<&State, ShardId>| {
+                let _ = channel.send(state.map(State::summary));
+            });
+            system.send(ShardId(shard), Input::Read { scope, run });
+            replies.recv().ok()
         };
         let id = |shard, local: u8| AccountId(u128::from(local) << 16).on_shard(ShardId(shard));
-        for account in [id(0, 1), id(0, 2), id(1, 1)] {
-            let request = Request::OpenAccount(Account {
-                id: account,
+        for id in [id(0, 1), id(0, 2), id(1, 1)] {
+            let mut open = Transaction::new();
+            open.open_account(Account {
+                id,
                 ledger: LedgerCode(1),
                 limit: BalanceLimit::None,
             });
-            assert_eq!(
-                ask(account.shard(2).0, request),
-                Some(Response::AccountOpened(Ok(())))
-            );
+            assert!(commit(open).unwrap().is_ok());
         }
+        // Even ids are coordinated by shard 0.
         let transfer = |n, credit| {
-            Request::Transfer(Transfer {
+            let mut transaction = Transaction::new();
+            transaction.transfer(Transfer {
                 id: TransferId(n),
                 debit: id(0, 1),
                 credit,
                 amount: 1,
-            })
+            });
+            transaction
         };
 
         switches[1].store(true, std::sync::atomic::Ordering::SeqCst);
-        for n in 1..=2 {
-            assert_eq!(
-                ask(0, transfer(n, id(1, 1))),
-                Some(Response::Transferred(Err(Reject::ShardUnavailable(
-                    ShardId(1)
-                ))))
-            );
+        for n in [2, 4] {
+            let reject = Reject::ShardUnavailable(ShardId(1));
+            assert_eq!(commit(transfer(n, id(1, 1))), Some(Err(reject)));
         }
-        assert_eq!(ask(1, Request::Summary), None);
+        assert_eq!(read(1, Scope::Unsettled), None);
         assert_eq!(
             system.failure(ShardId(1)).unwrap(),
             "I/O error: disk failed"
         );
         assert_eq!(system.failure(ShardId(0)), None);
         // The healthy shard carries on, and the holds were released.
-        assert!(matches!(
-            ask(0, transfer(3, id(0, 2))),
-            Some(Response::Transferred(Ok(_)))
-        ));
-        let Some(Response::Account(Some(a))) = ask(0, Request::GetAccount(id(0, 1))) else {
-            panic!("account is gone");
-        };
-        assert_eq!((a.debits_posted, a.debits_pending), (1, 0));
+        assert!(commit(transfer(6, id(0, 2))).unwrap().is_ok());
+        let summary = read(0, Scope::Account(id(0, 1))).unwrap().unwrap();
+        assert_eq!(summary.totals[&LedgerCode(1)].debits_posted, 1);
+        assert_eq!(summary.pending_holds, 0);
     }
 }

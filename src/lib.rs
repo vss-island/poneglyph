@@ -14,7 +14,8 @@ mod types;
 
 pub use ledger::Ledger;
 pub use types::{
-    Account, AccountBalance, AccountId, BalanceLimit, Error, LedgerCode, PostedTransfer, Receipt,
-    Reject, ShardId, ShardSummary, Totals, Transfer, TransferId,
+    Account, AccountBalance, AccountId, BalanceLimit, CommitReceipt, Duplicate, Error, LedgerCode,
+    PostedTransfer, Receipt, Reject, ShardId, ShardSummary, Totals, Transaction, Transfer,
+    TransferId,
 };
 pub use uuid::Uuid;

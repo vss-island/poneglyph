@@ -75,7 +75,7 @@ impl fmt::Display for AccountId {
 }
 
 /// Chosen by the caller, and the key that makes retries safe: sending the same transfer again with
-/// the same id never posts it twice.
+/// the same id never posts it twice. An id belongs to one transfer in the whole database.
 ///
 /// Any 128-bit value works. UUIDv7 is the recommended kind: [`TransferId::now_v7`] makes one, an
 /// existing [`Uuid`] converts without loss. The time inside it is the client's, so the ledger never
@@ -87,6 +87,18 @@ impl TransferId {
     /// Makes a new UUIDv7. Ids made by one process always increase.
     pub fn now_v7() -> Self {
         Uuid::now_v7().into()
+    }
+
+    /// Changes the last 16 bits so that the shard of `account` also checks this id. That saves
+    /// messages and disk syncs if `account` is one of the transfer's accounts. A UUIDv7 stays a
+    /// valid UUIDv7.
+    pub fn beside(self, account: AccountId) -> Self {
+        Self(AccountId(self.0).beside(account).0)
+    }
+
+    /// The shard that keeps this id unique, by the same rule as [`AccountId::shard`].
+    pub fn shard(self, shard_count: u16) -> ShardId {
+        AccountId(self.0).shard(shard_count)
     }
 }
 
@@ -143,17 +155,76 @@ pub struct Transfer {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AccountBalance {
     pub account: Account,
+    /// Nanoseconds since the Unix epoch.
+    pub opened_at: u64,
     pub debits_posted: u128,
     pub credits_posted: u128,
-    /// Held by cross-shard transfers that are not finished on this shard yet.
+    /// Held by transactions that other shards take part in and that are not finished here yet.
     pub debits_pending: u128,
     pub credits_pending: u128,
+}
+
+/// One change in a [`Transaction`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Write {
+    OpenAccount(Account),
+    Transfer(Transfer),
+}
+
+/// Changes that all take effect at the same moment, or not at all.
+///
+/// They are checked in the order they were added. So a transfer can use an account that was opened
+/// before it, and spend money that came in before it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Transaction {
+    pub(crate) writes: Vec<Write>,
+}
+
+impl Transaction {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn open_account(&mut self, account: Account) -> &mut Self {
+        self.writes.push(Write::OpenAccount(account));
+        self
+    }
+
+    pub fn transfer(&mut self, transfer: Transfer) -> &mut Self {
+        self.writes.push(Write::Transfer(transfer));
+        self
+    }
+
+    pub fn len(&self) -> usize {
+        self.writes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.writes.is_empty()
+    }
+}
+
+/// Proof that a whole transaction is on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitReceipt {
+    /// Nanoseconds since the Unix epoch. If everything was a duplicate, the latest of their times.
+    pub posted_at: u64,
+    /// The changes that were already in the database, in order. They were not made again.
+    pub duplicates: Vec<Duplicate>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Duplicate {
+    /// Position in the transaction, from 0.
+    pub index: usize,
+    /// When the change was first made.
+    pub posted_at: u64,
 }
 
 /// Proof that a transfer is on disk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Receipt {
-    /// Nanoseconds since the Unix epoch. Both shards of a transfer store the same value.
+    /// Nanoseconds since the Unix epoch. Every shard of a transfer stores the same value.
     pub posted_at: u64,
     /// True if an earlier request had already posted this transfer.
     pub duplicate: bool,
@@ -178,8 +249,10 @@ pub struct Totals {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShardSummary {
     pub accounts: usize,
+    /// Transfers that this shard has a part in, so one transfer can count on up to three shards:
+    /// those of its accounts and of its id.
     pub posted_transfers: usize,
-    /// Cross-shard transfers that this shard has not finished yet.
+    /// Transactions across shards that this shard has not finished yet.
     pub pending_holds: usize,
     pub totals: std::collections::BTreeMap<LedgerCode, Totals>,
 }
@@ -199,7 +272,9 @@ pub enum Reject {
     SameAccount,
     LimitExceeded(AccountId),
     BalanceOverflow(AccountId),
-    /// The other side's shard has stopped, so the transfer was called off.
+    EmptyTransaction,
+    TransactionTooLarge,
+    /// A shard that the transaction needs has stopped, so it was called off.
     ShardUnavailable(ShardId),
 }
 
@@ -219,6 +294,8 @@ impl fmt::Display for Reject {
             Self::SameAccount => write!(f, "the debit and credit accounts are the same"),
             Self::LimitExceeded(a) => write!(f, "account {a} would exceed its balance limit"),
             Self::BalanceOverflow(a) => write!(f, "the balance of account {a} would overflow"),
+            Self::EmptyTransaction => write!(f, "the transaction is empty"),
+            Self::TransactionTooLarge => write!(f, "the transaction is too large"),
             Self::ShardUnavailable(s) => write!(f, "shard {} is unavailable", s.0),
         }
     }
