@@ -4,10 +4,13 @@
 //! the log is the same on all of them, up to where they differ.
 
 use std::cell::RefCell;
+use std::io;
 
 use raft::prelude::{ConfState, Entry, HardState, Snapshot};
 use raft::{GetEntriesContext, RaftState};
 
+use super::end::{End, EndFile};
+use super::repair::forget_saved;
 use super::vote::{Members, Vote, VoteFile};
 use crate::log::{FILE_HEADER_LEN, Log, LogIdentity, LogPosition, Replay};
 use crate::numbers::Lsn;
@@ -33,6 +36,10 @@ pub(super) struct Frames<S> {
     count: u64,
     /// How many frames were certainly confirmed when the log was opened.
     confirmed: u64,
+    /// How far the log goes, or how far it went before a part of it was lost.
+    end: EndFile,
+    /// Whether there can be files of [`super::repair`].
+    may_have_saved: bool,
     /// Why a frame could not be read. Raft doesn't pass that on.
     failure: RefCell<Option<StorageError>>,
 }
@@ -70,6 +77,7 @@ impl<S: Storage> Frames<S> {
     ) -> Result<Self, StorageError> {
         let mut found = Changes::default();
         let log = Log::open(storage, identity, confirmed, &mut found)?;
+        let end = EndFile::open(vote.directory(), *identity)?;
         let mut frames = Self {
             log,
             vote,
@@ -79,11 +87,17 @@ impl<S: Storage> Frames<S> {
             terms: Vec::new(),
             count: 0,
             confirmed: 0,
+            end,
+            may_have_saved: true,
             failure: RefCell::new(None),
         };
         let mut offset = FILE_HEADER_LEN as u64;
         while offset < frames.log.position().offset {
             let (len, term) = frames.log.frame_at(offset)?;
+            if term < frames.last_term() {
+                let detail = format!("the term of the frame at byte {offset} goes back");
+                return Err(StorageError::Corrupt(detail));
+            }
             frames.note(offset, term);
             offset += len;
             if confirmed.is_some_and(|c| c.offset == offset) {
@@ -101,6 +115,10 @@ impl<S: Storage> Frames<S> {
             copies,
         });
         frames.changes = found.filter(|m| m.since > since).collect();
+        frames.note_end()?;
+        if let Some(lost) = frames.lost() {
+            frames.end.set_now(lost, frames.end.offset())?; // It may not be on disk yet.
+        }
         Ok(frames)
     }
 
@@ -132,6 +150,40 @@ impl<S: Storage> Frames<S> {
         Ok(Some(members))
     }
 
+    /// The end of the log that this copy once had, if it doesn't have as much now. It may have told the others
+    /// that it has all of that.
+    pub fn lost(&self) -> Option<End> {
+        Some(self.end.end()).filter(|end| *end > self.own_end())
+    }
+
+    /// Notes that this copy once had a log that went up to here.
+    pub fn set_lost(&mut self, end: End) -> io::Result<()> {
+        self.end.set_now(end.max(self.end.end()), self.end.offset())
+    }
+
+    fn own_end(&self) -> End {
+        End {
+            term: self.last_term(),
+            frames: self.count,
+        }
+    }
+
+    /// Must be called before the others hear of new frames.
+    ///
+    /// If something was lost, it is back once the log ends there or later. All frames are from leaders who
+    /// were elected without the vote of this copy. So they have everything that it may have helped to
+    /// confirm, and the frames came in order. This is also true if the last one is from a later term.
+    fn note_end(&mut self) -> io::Result<()> {
+        if self.lost().is_none() {
+            self.end.set(self.own_end(), self.log.position().offset)?;
+            if self.may_have_saved {
+                forget_saved(self.vote.directory(), self.vote.identity())?;
+                self.may_have_saved = false;
+            }
+        }
+        Ok(())
+    }
+
     fn note(&mut self, offset: u64, term: u64) {
         if self.count.is_multiple_of(MARK_EVERY) {
             self.marks.push(offset);
@@ -142,7 +194,6 @@ impl<S: Storage> Frames<S> {
         }
     }
 
-    #[cfg(test)]
     pub fn count(&self) -> u64 {
         self.count
     }
@@ -228,10 +279,19 @@ impl<S: Storage> Frames<S> {
                 });
             }
         }
-        Ok(())
+        Ok(self.note_end()?)
     }
 
     fn cut(&mut self, count: u64) -> Result<(), StorageError> {
+        if self.lost().is_none() {
+            // Before the frames go, or else they could look lost after a crash.
+            let term = self.term_of(count);
+            let end = End {
+                term,
+                frames: count,
+            };
+            self.end.set_now(end, 0)?;
+        }
         let last = match count {
             0 => None,
             count => Some(self.offset(count)?),
@@ -252,7 +312,8 @@ impl<S: Storage> Frames<S> {
         self.failure.borrow_mut().take()
     }
 
-    fn entries_to_send(
+    /// The frames from `low` on and before `high`, as many as fit, but at least one.
+    pub fn entries_to_send(
         &self,
         low: u64,
         high: u64,
@@ -278,7 +339,7 @@ impl<S: Storage> Frames<S> {
         Ok(entries)
     }
 
-    fn term_of(&self, index: u64) -> u64 {
+    pub fn term_of(&self, index: u64) -> u64 {
         let after = self.terms.partition_point(|(_, first)| *first <= index);
         after.checked_sub(1).map_or(0, |i| self.terms[i].0)
     }
@@ -287,14 +348,12 @@ impl<S: Storage> Frames<S> {
 impl<S: Storage> raft::Storage for Frames<S> {
     fn initial_state(&self) -> raft::Result<RaftState> {
         let vote = self.vote();
+        // The log can have a higher term only if it is from before there were copies. That also goes for what was
+        // lost. This copy must not begin a term again that it had frames of.
+        let known = self.own_end().max(self.end.end()).term;
         let hard_state = HardState {
-            // The log can have a higher term only if it is from before there were copies.
-            term: vote.term.max(self.last_term()),
-            vote: if vote.term < self.last_term() {
-                0
-            } else {
-                vote.to
-            },
+            term: vote.term.max(known),
+            vote: if vote.term < known { 0 } else { vote.to },
             commit: self.confirmed,
         };
         let members = self.copies();
@@ -390,6 +449,33 @@ mod tests {
             term,
             ..Entry::default()
         }
+    }
+
+    /// A leader may have other frames. Those that go because of that aren't lost, even if a crash comes before
+    /// the new ones are there. But those that are gone without a reason are.
+    #[test]
+    fn only_what_nobody_has_cut_off_is_lost() {
+        let (disk, directory) = (empty_log(), MemDirectory::default());
+        let own = Box::new(directory.clone());
+        VoteFile::create(own, ID, Vote::default(), Members::default()).unwrap();
+        let open = || {
+            let vote = VoteFile::open(Box::new(directory.clone()), ID, &[]).unwrap();
+            Frames::open(disk.clone(), &ID, None, vote).unwrap()
+        };
+        let mut frames = open();
+        frames
+            .append(&[entry(1, 1), entry(2, 1), entry(3, 1)])
+            .unwrap();
+        frames.cut(2).unwrap();
+        let frames = open();
+        assert_eq!((frames.count(), frames.lost()), (2, None));
+        disk.cut(frames.offset(1).unwrap() as usize);
+        let mut frames = open();
+        assert_eq!(frames.count(), 0);
+        assert_eq!(frames.lost(), Some(End { term: 1, frames: 2 }));
+        // Another leader never had them.
+        frames.append(&[entry(1, 2)]).unwrap();
+        assert_eq!(frames.lost(), None);
     }
 
     /// Replaces the end of a log again and again, by something longer or shorter.

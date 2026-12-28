@@ -109,6 +109,8 @@ struct Disk {
     /// disk, so later syncs succeed without them. Reads still find them, until the power is lost.
     /// As on ext4, writing them again doesn't help. Only cutting them off does.
     forgotten: Range<usize>,
+    /// What was in places that were written again since the last sync, newest last.
+    replaced: Vec<(usize, Vec<u8>)>,
     /// Shared by every disk of a machine.
     fuse: Fuse,
 }
@@ -137,6 +139,11 @@ impl MemDisk {
         if rng.below(4) > 0 {
             disk.bytes[forgotten].fill(0);
         }
+        while let Some((offset, old)) = disk.replaced.pop() {
+            if rng.below(2) == 0 {
+                disk.bytes[offset..][..old.len()].copy_from_slice(&old);
+            }
+        }
         let synced = disk.synced;
         let unsynced = disk.bytes.len() - synced;
         let keep = match rng.below(3) {
@@ -152,8 +159,16 @@ impl MemDisk {
         disk.synced = disk.bytes.len();
     }
 
+    /// Damages the file behind the back of the program.
+    fn damage(&self, change: impl FnOnce(&mut Vec<u8>)) {
+        let mut disk = lock(&self.0);
+        change(&mut disk.bytes);
+        disk.synced = disk.bytes.len();
+        disk.replaced.clear();
+    }
+
     /// Takes back what was written, although it was synced.
-    fn cut(&self, len: usize) {
+    pub fn cut(&self, len: usize) {
         let mut disk = lock(&self.0);
         disk.bytes.truncate(len);
         disk.synced = len;
@@ -189,9 +204,15 @@ impl Storage for MemDisk {
     }
 
     fn rewrite(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
-        let disk = lock(&self.0);
-        assert_eq!(disk.bytes[offset as usize..][..bytes.len()], *bytes);
-        burn(&disk.fuse, Operation::Write)
+        let mut disk = lock(&self.0);
+        burn(&disk.fuse, Operation::Write)?;
+        let place = offset as usize..offset as usize + bytes.len();
+        if disk.bytes[place.clone()] != *bytes {
+            let old = disk.bytes[place.clone()].to_vec();
+            disk.replaced.push((place.start, old));
+            disk.bytes[place].copy_from_slice(bytes);
+        }
+        Ok(())
     }
 
     fn sync(&mut self) -> io::Result<()> {
@@ -208,6 +229,7 @@ impl Storage for MemDisk {
             disk.forgotten = start..disk.bytes.len();
         }
         disk.synced = disk.bytes.len();
+        disk.replaced.clear();
         result
     }
 
@@ -308,6 +330,11 @@ impl MemDirectory {
 
     pub fn lose_power_with(&self, seed: u64) {
         self.lose_power(&mut Rng(seed));
+    }
+
+    /// The files, which others can still change.
+    fn files(&self) -> Files {
+        lock(&self.0).files.clone()
     }
 
     /// The content of all files.
@@ -514,11 +541,12 @@ fn balances(state: &State) -> BTreeMap<Account, (Time, Balance)> {
     balances.collect()
 }
 
-/// What a read returned, or `None` if the disk failed. No other error is possible.
-fn unless_failed<T>(result: Result<T, StorageError>) -> Option<T> {
+/// What a read returned, or `None` if the disk failed. No other error is possible, unless the test damages files.
+fn unless_failed<T>(result: Result<T, StorageError>, is_damaging: bool) -> Option<T> {
     match result {
         Ok(found) => Some(found),
         Err(StorageError::Io(_)) => None,
+        Err(StorageError::CorruptStore { .. }) if is_damaging => None,
         Err(e) => panic!("{e}"),
     }
 }
@@ -550,6 +578,8 @@ struct Cluster {
     /// What reads of the past have returned. It must stay true.
     past: Arc<Mutex<Vec<(Account, Time, Balance)>>>,
     crashes: usize,
+    /// Whether the test damages files. Then a read can fail because of that.
+    is_damaging: bool,
 }
 
 const ACCOUNTS_PER_SHARD: u64 = 4;
@@ -593,6 +623,7 @@ impl Cluster {
             reads: Arc::default(),
             past: Arc::default(),
             crashes: 0,
+            is_damaging: false,
         };
         for i in 0..shard_count {
             Log::<MemDisk>::create(&mut c.disks[i].clone(), &c.identity(i)).unwrap();
@@ -719,7 +750,7 @@ impl Cluster {
 
     /// Asks for a row. The answer must include everything confirmed so far.
     fn submit_read(&mut self) {
-        let reads = Arc::clone(&self.reads);
+        let (reads, is_damaging) = (Arc::clone(&self.reads), self.is_damaging);
         if self.rng.below(2) == 0 {
             if self.acknowledged.is_empty() {
                 return;
@@ -731,7 +762,7 @@ impl Cluster {
                 scope: Scope::Row(key.clone()),
                 run: Box::new(move |state: Result<&State, ShardId>, _: &Pace| {
                     let Ok(state) = state else { return None }; // It needed a shard that has stopped.
-                    let found = unless_failed(state.row(&key))?;
+                    let found = unless_failed(state.row(&key), is_damaging)?;
                     assert_eq!(
                         found.map(|r| r.posted_at),
                         Some(at),
@@ -749,7 +780,7 @@ impl Cluster {
 
     /// Reads a balance as it is now, or as it was at the last change that a client knows of.
     fn ask_for_balance(&mut self, account: Account) {
-        let reads = Arc::clone(&self.reads);
+        let (reads, is_damaging) = (Arc::clone(&self.reads), self.is_damaging);
         let key = balance_key(account);
         let (at, balance) = lock(&self.known)[&account];
         if self.rng.below(3) == 0 {
@@ -762,7 +793,8 @@ impl Cluster {
                     if !state.has_rows_at(at) {
                         return None; // It has been too long.
                     }
-                    let row = unless_failed(state.row_at(&key, at))?.expect("it was there");
+                    let row =
+                        unless_failed(state.row_at(&key, at), is_damaging)?.expect("it was there");
                     let (_, found) = Balance::load(&to_numbers(&row.value, 4));
                     assert_eq!((row.posted_at, found), (at, balance));
                     lock(&past).push((account, at, found));
@@ -781,7 +813,8 @@ impl Cluster {
                 if !state.has_rows_at(now) {
                     return None; // Too much has changed since.
                 }
-                let row = unless_failed(state.row_at(&key, now))?.expect("accounts stay");
+                let row = unless_failed(state.row_at(&key, now), is_damaging)?;
+                let row = row.expect("accounts stay");
                 let found = to_numbers(&row.value, 4);
                 assert!(row.posted_at >= at, "a read missed a payment");
                 assert!(Balance::load(&found).1.payments >= balance.payments);

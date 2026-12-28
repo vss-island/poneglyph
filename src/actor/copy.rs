@@ -10,6 +10,7 @@ use raft::prelude::Message;
 
 use super::*;
 use crate::cluster::wire::Changed;
+use crate::ledger::CopyFailure;
 use crate::replica::{Event, Replica};
 
 /// How often a copy notices that time goes on. A leader that is lost gets replaced after 10 to 20 of
@@ -133,12 +134,24 @@ impl Places {
         }
     }
 
-    /// The copy on this node can't go on until the node is restarted. The others can.
-    fn copy_failed(&self, shard: ShardId, reason: String) {
+    /// The copy on this node can't go on until it is repaired or the node is restarted. The others can.
+    fn copy_failed(&self, shard: ShardId, failure: CopyFailure) {
+        let CopyFailure { reason, remedy } = failure;
         eprintln!("the copy of shard {} on this node stops: {reason}", shard.0);
         let place = &mut self.write()[usize::from(shard.0)];
         place.copy = None;
         place.failure = Some(reason);
+        place.remedy = remedy;
+    }
+
+    /// The copies on this node that have failed, but may work again.
+    pub fn remedies(&self) -> Vec<(ShardId, Remedy)> {
+        let places = self.read();
+        let places = (0..).map(ShardId).zip(places.iter());
+        let failed = places.filter(|(_, place)| place.copy.is_none());
+        failed
+            .filter_map(|(shard, place)| Some((shard, place.remedy?)))
+            .collect()
     }
 }
 
@@ -149,12 +162,12 @@ impl ActorSystem {
     pub fn add_copy<S: Storage + Send + 'static>(
         &self,
         shard: ShardId,
-        replica: Result<Replica<S, ReplyTo>, String>,
+        replica: Result<Replica<S, ReplyTo>, CopyFailure>,
     ) -> io::Result<()> {
         let replica = match replica {
             Ok(replica) => replica,
-            Err(reason) => {
-                self.places.copy_failed(shard, reason);
+            Err(failure) => {
+                self.places.copy_failed(shard, failure);
                 return Ok(());
             }
         };
@@ -163,6 +176,7 @@ impl ActorSystem {
             let place = &mut self.places.write()[usize::from(shard.0)];
             place.copy = Some(mailbox);
             place.failure = None;
+            place.remedy = None;
         }
         self.places
             .members_changed(shard, replica.members().clone());
@@ -219,7 +233,11 @@ impl Drop for Copy {
         self.follow();
         if std::thread::panicking() {
             let bug = "it hit a bug, so its node has to be restarted";
-            self.places.copy_failed(self.shard, bug.into());
+            let failure = CopyFailure {
+                reason: bug.into(),
+                remedy: None,
+            };
+            self.places.copy_failed(self.shard, failure);
         }
     }
 }
@@ -228,7 +246,13 @@ fn run<S: Storage>(mut replica: Replica<S, ReplyTo>, inbox: Receiver<Mail>, mut 
     if let Err(e) = handle_mail(&mut replica, &inbox, &mut copy) {
         // Clients see the failure when `replica` and `inbox` are dropped, which is after this.
         copy.follow();
-        copy.places.copy_failed(copy.shard, e.to_string());
+        // If it is alone, repairing it would throw away what nobody else has.
+        let is_damaged = !matches!(e, StorageError::Io(_));
+        let failure = CopyFailure {
+            reason: e.to_string(),
+            remedy: (is_damaged && replica.has_others()).then_some(Remedy::Check),
+        };
+        copy.places.copy_failed(copy.shard, failure);
     }
 }
 
@@ -249,6 +273,7 @@ fn handle_mail<S: Storage>(
             // still be in the mailbox.
             last_tick = Instant::now();
             replica.tick();
+            replica.check_store()?;
         }
         let has_time = replica.shard().is_some();
         if has_time && let Some((change, responder)) = changes.pop_front() {
@@ -410,7 +435,11 @@ mod tests {
         assert_eq!(on(0), (None, false));
         assert_eq!(news(&watched), [(0, false), (0, true), (0, false)]);
         assert!(places.failure(zero).unwrap().contains("choosing a leader"));
-        places.copy_failed(zero, "the disk is broken".into());
+        let failure = CopyFailure {
+            reason: "the disk is broken".into(),
+            remedy: None,
+        };
+        places.copy_failed(zero, failure);
         assert_eq!(places.failure(zero).unwrap(), "the disk is broken");
         assert!(!places.has_failed(zero), "the others may go on");
 

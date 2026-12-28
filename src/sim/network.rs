@@ -155,6 +155,7 @@ impl Auditor {
                 let direction = directions[c.rng.below(3) as usize];
                 let scan = Scan::rows(table, columns, direction, at);
                 let (seen, too_late) = (Arc::clone(&self.seen), Arc::clone(&self.too_late));
+                let is_damaging = c.is_damaging;
                 let run = Arc::new(scan).read(move |answer| match answer {
                     Ok(Ok(part)) => lock(&seen).push(Found {
                         at,
@@ -164,7 +165,8 @@ impl Auditor {
                         rows: part.into_values().iter().map(|r| int_values(r)).collect(),
                     }),
                     Ok(Err(e)) => {
-                        assert_eq!(e.code, code::SERIALIZATION, "{e:?}");
+                        let is_damage = is_damaging && e.code == code::CORRUPT;
+                        assert!(is_damage || e.code == code::SERIALIZATION, "{e:?}");
                         too_late.fetch_add(1, Ordering::Relaxed);
                     }
                     Err(_) => {} // It waited for a shard that is away.

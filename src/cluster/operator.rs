@@ -155,6 +155,15 @@ impl Cluster {
         }
         let mut operator = Operator::new(self);
         let mut places = operator.shards()?;
+        // Copies on nodes that are away go first. Without one that works, the others could be too few.
+        let has_more = |p: &ShardPlace| {
+            let copies = p.copies.as_ref().map_or(0, Vec::len);
+            copies > count.into()
+        };
+        let away = match places.iter().any(has_more) {
+            true => operator.away(),
+            false => Vec::new(),
+        };
         for index in 0..places.len() {
             let shard = ShardId(index as u16);
             loop {
@@ -178,8 +187,11 @@ impl Cluster {
                     continue;
                 };
                 if copies.len() > count.into() {
-                    let others = copies.iter().copied().filter(|n| Some(*n) != place.node);
-                    let node = others.max_by_key(|n| load(*n)).expect("there are two");
+                    // A leader that has just been lost may still be known as such.
+                    let others = copies.iter().copied();
+                    let others = others.filter(|n| Some(*n) != place.node || away.contains(n));
+                    let node = others.max_by_key(|n| (away.contains(n), load(*n)));
+                    let node = node.expect("there are two");
                     operator.change(
                         shard,
                         Change::Leave {
@@ -190,6 +202,11 @@ impl Cluster {
                     continue;
                 }
                 if copies.len() == count.into() {
+                    // Left over from an attempt that was interrupted.
+                    for node in place.joining {
+                        let instead = None;
+                        operator.change(shard, Change::Leave { node, instead })?;
+                    }
                     break;
                 }
                 let mut nodes: Vec<_> = self.nodes.iter().map(|n| n.number).collect();
@@ -249,6 +266,16 @@ impl<'a> Operator<'a> {
             }
         }
         Err(last)
+    }
+
+    /// The nodes that don't answer.
+    fn away(&self) -> Vec<u16> {
+        let nodes = self.cluster.nodes.iter();
+        let away = nodes.filter(|node| {
+            let answer = self.cluster.ask(node, ShardId(0), Request::Places);
+            answer.is_err()
+        });
+        away.map(|node| node.number).collect()
     }
 
     fn shard(&mut self, shard: ShardId) -> Result<ShardPlace, Error> {

@@ -21,7 +21,7 @@ use crate::log::{FILE_HEADER_LEN, FIRST_EPOCH, Log, LogIdentity};
 use crate::numbers::{ShardCount, Time};
 use crate::question::{Ask, ReadFailure, Tables};
 use crate::record::{Copies, TABLES_SHARD};
-use crate::replica::{Members, Replica, Settings, Vote, VoteFile};
+use crate::replica::{Files, Members, OpenDirectory, Remedy, Replica, Settings, Vote, VoteFile};
 use crate::shard::{Shard, recover_all};
 use crate::state::Table;
 use crate::storage::{Directory, FsDirectory, StorageError, sync_dir};
@@ -245,8 +245,8 @@ impl Ledger {
         }
         for (shard, copies) in copies {
             let own = node_file.as_ref().expect("it has the copies").node;
-            let replica = open_copy(dir, &manifest, shard, (own, &copies), part);
-            actors.add_copy(shard, replica.map_err(|e| e.to_string()))?;
+            let replica = open_copy(dir, &manifest, shard, (own, &copies), part, false);
+            actors.add_copy(shard, replica)?;
         }
         let (mut movers, mut network) = (None, None);
         if let (Some((cluster, _, listener)), Some(mut file)) = (node, node_file) {
@@ -548,16 +548,24 @@ pub(crate) fn open_shard(
     opened.map_err(|e| storage_error(dir, shard, e))
 }
 
-/// Opens the files of a copy of a shard. `own` is the number of this node, and `first` is
-/// [`Holding::copies`](node_file::Holding).
+/// Why the copy of a shard on this node doesn't run.
+#[derive(Clone, Debug)]
+pub(crate) struct CopyFailure {
+    pub reason: String,
+    /// What the node can do about it by itself.
+    pub remedy: Option<Remedy>,
+}
+
+/// Opens the files of a copy of a shard, and repairs them if necessary. With `check`, reads all of them.
+/// `own` is the number of this node, and `first` is [`Holding::copies`](node_file::Holding).
 pub(crate) fn open_copy(
     dir: &Path,
     identity: &LogIdentity,
     shard: ShardId,
     (own, first): (u16, &[u16]),
     memory: usize,
-) -> Result<Replica<File, ReplyTo>, Error> {
-    let file = open_log(dir, shard)?;
+    check: bool,
+) -> Result<Replica<File, ReplyTo>, CopyFailure> {
     let identity = LogIdentity { shard, ..*identity };
     let settings = Settings {
         identity,
@@ -565,14 +573,24 @@ pub(crate) fn open_copy(
         memory,
         patience: None,
     };
-    let store = store_path(dir, shard);
-    let open_store = move || {
-        let directory = FsDirectory::open(store.clone())?;
-        Ok(Box::new(directory) as Box<dyn Directory>)
+    let directory = |path: PathBuf| -> OpenDirectory {
+        Arc::new(move || Ok(Box::new(FsDirectory::open(path.clone())?)))
     };
-    let vote = VoteFile::open(vote_directory(dir)?, identity, first);
-    let opened = vote.and_then(|vote| Replica::open(settings, file, vote, Box::new(open_store)));
-    opened.map_err(|e| storage_error(dir, shard, e))
+    let files = Files {
+        log: || {
+            open_log(dir, shard).map_err(|e| match e {
+                Error::Io(e) => StorageError::Io(e),
+                e => StorageError::Corrupt(e.to_string()),
+            })
+        },
+        directory: directory(dir.into()),
+        store: directory(store_path(dir, shard)),
+    };
+    let opened = files.open(&settings, first, check);
+    opened.map_err(|(e, remedy)| CopyFailure {
+        reason: storage_error(dir, shard, e).to_string(),
+        remedy,
+    })
 }
 
 /// Lets `places` know what the files on this node say about who has the copies. This includes shards

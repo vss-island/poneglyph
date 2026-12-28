@@ -665,9 +665,11 @@ async fn make_trouble(count: usize, copies: u16, with_moves: bool) {
     });
 
     let mut random = Random(Uuid::now_v7().as_u128() as u64);
-    let mut trouble = 0;
+    let (mut trouble, mut damaged) = (0, 0);
     while Instant::now() < end {
-        let node = random.below(count);
+        // Node 1 also gets damaged, always the same one, because the others must have everything.
+        let is_first = copies > 1 && trouble % 4 == 0 && random.below(2) == 0;
+        let node = if is_first { 0 } else { random.below(count) };
         let other = (node + 1 + random.below(count - 1)) % count;
         let pause = Duration::from_millis(random.below(1_000) as u64);
         servers.check_running();
@@ -675,6 +677,14 @@ async fn make_trouble(count: usize, copies: u16, with_moves: bool) {
             0 => {
                 servers.kill(node);
                 sleep(pause).await;
+                if copies > 1 && node == 0 {
+                    let shard = random.below(SHARDS.into());
+                    let log = servers.data(node).join(format!("shard-{shard:05}.log"));
+                    if log.exists() && fs::metadata(&log).unwrap().len() > 100 {
+                        damage(&log, &mut random);
+                        damaged += 1;
+                    }
+                }
                 servers.launch(node, &[]);
             }
             1 => {
@@ -715,7 +725,8 @@ async fn make_trouble(count: usize, copies: u16, with_moves: bool) {
     let backups = backups.await.unwrap();
     assert!(!with_moves || moved > 10, "only {moved} moves worked");
     println!(
-        "{} payments, {audits} audits, {backups} backups, {moved} moves, {trouble} times trouble",
+        "{} payments, {audits} audits, {backups} backups, {moved} moves, {trouble} times trouble, \
+         {damaged} logs damaged",
         payments.len()
     );
     assert!(payments.len() > 50 && audits > 10 && backups > 1);
@@ -1456,52 +1467,144 @@ async fn a_node_that_is_cut_off_tells_nothing_old() {
     }
 }
 
+/// Damages one byte of a file, or some of its end.
+fn damage(path: &std::path::Path, random: &mut Random) {
+    let mut bytes = fs::read(path).unwrap();
+    // Not in the header of a log, so that most of it can still be used.
+    let at = bytes.len() - 1 - random.below((bytes.len() - 36).min(20_000));
+    match random.below(2) {
+        0 => bytes[at] ^= 1,
+        _ => bytes.truncate(at),
+    }
+    fs::write(path, bytes).unwrap();
+}
+
+/// Waits until a node has said something often enough.
+async fn wait_for_words(servers: &Servers, node: usize, words: &str, count: usize) {
+    let start = Instant::now();
+    loop {
+        let said = fs::read_to_string(servers.log(node)).unwrap();
+        if said.matches(words).count() >= count {
+            return;
+        }
+        assert!(start.elapsed() < PATIENCE, "{words}: {said}");
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_damaged_copy_only_stops_itself() {
-    let servers = start_with_spare_nodes(4, 3).await;
+async fn a_damaged_copy_is_repaired() {
+    let servers = Arc::new(Servers::start_with_copies(3, 3).await);
     let client = servers.connect(0).await;
-    let sql = "CREATE TABLE marks (id int PRIMARY KEY, n int);
-               INSERT INTO marks VALUES (1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0), (7, 0)";
+    let sql = "CREATE TABLE notes (id int PRIMARY KEY, note text)";
     client.batch_execute(sql).await.unwrap();
-    for n in 1..5 {
-        let sql = format!("UPDATE marks SET n = {n}");
-        text(&client, &sql).await.unwrap();
+    let data = servers.data(1);
+    let [log, vote, end] =
+        ["log", "vote", "end"].map(|kind| data.join(format!("shard-00000.{kind}")));
+    let mut random = Random(1);
+    let mut rejoined = 0;
+    let kinds = [
+        "log",
+        "log and store",
+        "end",
+        "vote",
+        "no vote",
+        "no log",
+        "nothing",
+        "log and vote",
+    ];
+    for (round, kind) in kinds.into_iter().enumerate() {
+        println!("damaged: {kind}");
+        let work = async {
+            sleep(Duration::from_millis(300)).await;
+            servers.kill(1);
+            sleep(Duration::from_millis(300)).await;
+            match kind {
+                "log" => damage(&log, &mut random),
+                "log and store" => {
+                    damage(&log, &mut random);
+                    for file in fs::read_dir(data.join("shard-00000")).unwrap() {
+                        damage_anything(&file.unwrap().path());
+                    }
+                }
+                "end" => damage_anything(&end),
+                "vote" => damage_anything(&vote),
+                "no vote" => fs::remove_file(&vote).unwrap(),
+                "no log" => fs::remove_file(&log).unwrap(),
+                "nothing" => {
+                    for file in [&log, &vote, &end] {
+                        fs::remove_file(file).unwrap();
+                    }
+                }
+                _ => {
+                    damage(&log, &mut random);
+                    damage_anything(&vote);
+                }
+            }
+            servers.launch(1, &[]);
+            servers.ready(1).await;
+            if !["log", "log and store", "end"].contains(&kind) {
+                rejoined += 1;
+                let words = "the copy of shard 0 on this node runs again";
+                wait_for_words(&servers, 1, words, rejoined).await;
+            }
+            // It counts again, and has everything. Otherwise this could not go on without another one.
+            wait_until_repaired(&servers, 1).await;
+            servers.kill(2);
+            sleep(Duration::from_secs(3)).await;
+            servers.launch(2, &[]);
+            servers.ready(2).await;
+        };
+        while_adding_rows(&servers, 10_000 * round, work).await;
+        servers.check_running();
     }
-    servers.kill(1);
-    let log = servers.data(1).join("shard-00000.log");
-    let mut bytes = fs::read(&log).unwrap();
+    // What was cut off is only kept until everything is there again.
+    for file in fs::read_dir(&data).unwrap() {
+        let name = file.unwrap().file_name().into_string().unwrap();
+        assert!(!name.contains("damaged"), "{name}");
+    }
+}
+
+fn damage_anything(path: &std::path::Path) {
+    let mut bytes = fs::read(path).unwrap();
     let middle = bytes.len() / 2;
-    bytes[middle] ^= 1;
-    fs::write(&log, bytes).unwrap();
-    servers.launch(1, &[]);
-    let two = servers.connect(1).await;
-    wait_for(&two, "UPDATE marks SET n = n + 1").await;
-    let said = fs::read_to_string(servers.log(1)).unwrap();
-    assert!(
-        said.contains("the copy of shard 0 on this node stops"),
-        "{said}"
-    );
-    servers.check_running();
-
-    // It still has a copy of the other shards, and shard 0 has two left.
-    for sql in ["UPDATE marks SET n = 9", "SELECT count(*) FROM marks"] {
-        text(&two, sql).await.unwrap();
+    if let Some(byte) = bytes.get_mut(middle) {
+        *byte ^= 1;
     }
-    assert!(places(&servers).await[0].is_some_and(|node| node != 1));
-    servers.kill(1);
-    wait_for(&client, "UPDATE marks SET n = 10").await;
-    let sql = "SELECT n FROM marks GROUP BY n";
-    assert_eq!(text(&client, sql).await.unwrap(), "10");
+    fs::write(path, bytes).unwrap();
+}
 
-    // It gets a new copy after the damaged one has gone.
-    servers.launch(1, &[]);
-    servers.ready(1).await;
-    servers.move_copy(0, 1, 3).await.unwrap();
-    servers.move_copy(0, 3, 1).await.unwrap();
-    servers.kill(0);
-    let client = servers.connect(1).await;
-    wait_for(&client, "UPDATE marks SET n = 11").await;
-    assert_eq!(text(&client, sql).await.unwrap(), "11");
+/// Waits until the log of shard 0 on a node has all that the logs on the others have now.
+async fn wait_until_repaired(servers: &Servers, node: usize) {
+    let read = |node| fs::read(servers.data(node).join("shard-00000.log")).unwrap_or_default();
+    let expected = read((node + 1) % 3);
+    let start = Instant::now();
+    loop {
+        let copies = servers.operate(|cluster| cluster.shards()).await.unwrap();
+        let counts = copies[0].copies.as_ref().is_some_and(|c| c.len() == 3);
+        // The end of the other one may not be confirmed.
+        if counts && read(node).starts_with(&expected[..expected.len() - expected.len() / 50]) {
+            return;
+        }
+        assert!(start.elapsed() < PATIENCE, "the copy isn't repaired");
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// One of the nodes is lost while the operator wants fewer copies.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_node_is_the_first_to_lose_its_copies() {
+    let servers = start_with_spare_nodes(3, 3).await;
+    let work = async {
+        servers.kill(0);
+        servers.operate(|c| c.set_copies(1)).await.unwrap();
+    };
+    while_adding_rows(&servers, 0, work).await;
+    let copies = copies(&servers).await;
+    assert!(
+        copies.iter().all(|c| c.len() == 1 && c[0] != 0),
+        "{copies:?}"
+    );
 }
 
 /// Which nodes have a copy of each shard, with the numbers from 0.
@@ -1622,7 +1725,7 @@ async fn a_copy_moves_and_leaves_nothing_behind() {
         names.sort();
         names
     };
-    let kept = ["shard-00002", "shard-00002.log", "shard-00002.vote"];
+    let kept = ["", ".end", ".log", ".vote"].map(|end| format!("shard-00002{end}"));
     let is_deleted = async |node| {
         let start = Instant::now();
         while files(node) != ["shard-00002.vote"] {

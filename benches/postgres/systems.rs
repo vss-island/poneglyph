@@ -23,6 +23,12 @@ CREATE TABLE transfers (
 );
 ";
 
+/// Fails while not all shards can be reached.
+const READY: &str = "
+CREATE TABLE IF NOT EXISTS ready (id bigint PRIMARY KEY);
+SELECT count(*) FROM ready;
+";
+
 /// Finds the transfers of one account by time, which are indexes in Postgres. The rows of an account
 /// are on its own shard.
 const PONEGLYPH: &str = "
@@ -247,31 +253,52 @@ fn text(id: &Uuid) -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// How large the database is. Only Poneglyph has a choice here.
+pub struct Size {
+    pub shards: u16,
+    pub nodes: u16,
+    pub copies: u16,
+}
+
 /// A running server with empty tables. Dropping it stops the server and removes its files.
 pub struct Server {
     pub kind: Kind,
-    pub address: SocketAddr,
-    process: Child,
+    /// Of each node.
+    pub addresses: Vec<SocketAddr>,
+    processes: Vec<Child>,
     dir: PathBuf,
 }
 
 impl Server {
-    pub fn start(kind: Kind, dir: &Path, shards: u16, postgres: &Path) -> io::Result<Self> {
+    pub fn start(kind: Kind, dir: &Path, size: &Size, postgres: &Path) -> io::Result<Self> {
         let dir = dir.join(kind.name().to_lowercase());
         let _ = fs::remove_dir_all(&dir);
-        let (process, address) = match kind {
-            Kind::Poneglyph => start_poneglyph(&dir, shards)?,
-            Kind::Postgres => start_postgres(&dir, postgres)?,
+        let (processes, addresses) = match kind {
+            Kind::Poneglyph if size.nodes > 1 => start_cluster(&dir, size)?,
+            Kind::Poneglyph => {
+                let shards = ["--shards", &size.shards.to_string()];
+                let (process, address) = start_poneglyph(&dir, &shards)?;
+                (vec![process], vec![address])
+            }
+            Kind::Postgres => {
+                let (process, address) = start_postgres(&dir, postgres)?;
+                (vec![process], vec![address])
+            }
         };
         let server = Self {
             kind,
-            address,
-            process,
+            addresses,
+            processes,
             dir,
         };
         let started = Instant::now();
         let mut client = loop {
-            match Client::connect(address) {
+            // The nodes of a cluster answer before they have found each other.
+            let ready = Client::connect(server.addresses[0]).and_then(|mut client| {
+                client.query(READY)?;
+                Ok(client)
+            });
+            match ready {
                 Ok(client) => break client,
                 Err(e) if started.elapsed() > Duration::from_secs(30) => return Err(e),
                 Err(_) => std::thread::sleep(Duration::from_millis(50)),
@@ -285,9 +312,15 @@ impl Server {
         Ok(server)
     }
 
+    /// Connects a client. They are spread over the nodes.
+    pub fn connect(&self, client: usize, batch: usize) -> io::Result<Client> {
+        let address = self.addresses[client % self.addresses.len()];
+        self.kind.connect(address, batch)
+    }
+
     /// The CPU time that each process of the server has used, in seconds.
     pub fn cpu_times(&self) -> HashMap<u32, f64> {
-        let own = self.process.id();
+        let own: Vec<_> = self.processes.iter().map(Child::id).collect();
         let mut times = HashMap::new();
         for process in fs::read_dir("/proc").into_iter().flatten().flatten() {
             let Ok(stat) = fs::read_to_string(process.path().join("stat")) else {
@@ -300,7 +333,7 @@ impl Server {
             };
             let numbers: Vec<u32> = rest.split(' ').map(|f| f.parse().unwrap_or(0)).collect();
             // Postgres has one process for each connection.
-            if id == own || numbers.get(1) == Some(&own) {
+            if own.contains(&id) || numbers.get(1).is_some_and(|parent| own.contains(parent)) {
                 times.insert(id, f64::from(numbers[11] + numbers[12]) / 100.0);
             }
         }
@@ -311,24 +344,68 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         // Postgres shuts down at once on SIGQUIT, and takes its other processes with it.
-        let id = self.process.id().to_string();
-        let _ = Command::new("kill").args(["-QUIT", &id]).status();
-        let _ = self.process.wait();
+        for process in &mut self.processes {
+            let id = process.id().to_string();
+            let _ = Command::new("kill").args(["-QUIT", &id]).status();
+            let _ = process.wait();
+        }
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
-fn start_poneglyph(dir: &Path, shards: u16) -> io::Result<(Child, SocketAddr)> {
+fn poneglyph() -> Command {
     let program = std::env::var_os("PONEGLYPH_BENCH_PROGRAM");
-    let program = program.unwrap_or_else(|| env!("CARGO_BIN_EXE_poneglyph").into());
-    let mut process = Command::new(program)
-        .args(["--listen", "127.0.0.1:0", "--shards", &shards.to_string()])
+    Command::new(program.unwrap_or_else(|| env!("CARGO_BIN_EXE_poneglyph").into()))
+}
+
+fn start_cluster(dir: &Path, size: &Size) -> io::Result<(Vec<Child>, Vec<SocketAddr>)> {
+    fs::create_dir_all(dir)?;
+    let listeners = (0..size.nodes).map(|_| TcpListener::bind("127.0.0.1:0"));
+    let listeners = listeners.collect::<io::Result<Vec<_>>>()?;
+    let addresses = listeners.iter().map(|l| Ok(l.local_addr()?.to_string()));
+    let addresses = addresses.collect::<io::Result<Vec<_>>>()?;
+    drop(listeners); // Nobody else gets these ports so soon.
+    let file = dir.join("cluster.txt").display().to_string();
+    let made = poneglyph()
+        .args(["--new-cluster", &file, "--nodes", &addresses.join(",")])
+        .args(["--shards", &size.shards.to_string()])
+        .args(["--copies", &size.copies.to_string()])
+        .stdout(Stdio::null())
+        .status()?;
+    if !made.success() {
+        return Err(io::Error::other("poneglyph didn't make a cluster file"));
+    }
+    let nodes = (1..=size.nodes).map(|node| {
+        let node = node.to_string();
+        let options = ["--cluster", &file, "--node", &node, "--create"];
+        launch_poneglyph(&dir.join(&node), &options)
+    });
+    // None of them is ready before it has found others.
+    let mut nodes = nodes.collect::<io::Result<Vec<_>>>()?;
+    let addresses = nodes.iter_mut().map(wait_for_address);
+    let addresses = addresses.collect::<io::Result<_>>()?;
+    Ok((nodes, addresses))
+}
+
+fn start_poneglyph(dir: &Path, options: &[&str]) -> io::Result<(Child, SocketAddr)> {
+    let mut process = launch_poneglyph(dir, options)?;
+    let address = wait_for_address(&mut process)?;
+    Ok((process, address))
+}
+
+fn launch_poneglyph(dir: &Path, options: &[&str]) -> io::Result<Child> {
+    poneglyph()
+        .args(["--listen", "127.0.0.1:0"])
+        .args(options)
         .arg(dir)
         .stdout(Stdio::piped())
-        .spawn()?;
+        .spawn()
+}
+
+fn wait_for_address(process: &mut Child) -> io::Result<SocketAddr> {
     for line in BufReader::new(process.stdout.take().expect("it is a pipe")).lines() {
         if let Some(address) = line?.strip_prefix("ready on ") {
-            return Ok((process, address.parse().map_err(io::Error::other)?));
+            return address.parse().map_err(io::Error::other);
         }
     }
     Err(io::Error::other("poneglyph didn't start"))
