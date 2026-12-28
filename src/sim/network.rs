@@ -260,6 +260,9 @@ impl Cluster {
             rounds += 1;
             assert!(rounds < 1_000, "the shards never finish");
         }
+        for shard in &self.shards {
+            assert_eq!(shard.waiting_reads(), 0, "a read never finishes");
+        }
     }
 }
 
@@ -567,4 +570,34 @@ fn a_restart_with_an_earlier_clock_does_not_change_the_past() {
             assert!(c.acknowledged[&transfer(2).id].1 > at);
         }
     }
+}
+
+/// The same, but the clock is set back by hours while the shard runs, and the read comes after that.
+#[test]
+fn a_clock_that_was_set_back_before_a_read_does_not_change_the_past() {
+    let hour = 3_600 * 1_000_000_000;
+    let mut c = Cluster::new(1, 1);
+    let transfer = |n| Transfer {
+        id: transfer_id(0, n),
+        debit: account(0, 0),
+        credit: account(0, 1),
+        amount: 10,
+    };
+    c.submit(one(transfer(1)));
+    c.drain();
+    // Nothing is written at this time, so the log doesn't show that the clock was here.
+    c.now = 9 * hour;
+    c.step(0, 5).unwrap();
+    c.now = hour;
+    let at = 8 * hour;
+    c.inboxes[0].push_back(Input::Read {
+        scope: Scope::Past(account(0, 1), at),
+        run: Box::new(|_| ()),
+    });
+    c.drain();
+    c.restart(0);
+    c.now = hour;
+    c.submit(one(transfer(2)));
+    c.drain();
+    assert!(c.acknowledged[&transfer(2).id].1 > at);
 }

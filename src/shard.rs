@@ -914,8 +914,10 @@ impl<S: Storage, T> Shard<S, T> {
     fn on_read(&mut self, scope: Scope, run: ReadFn, now: u64) -> Result<(), StorageError> {
         match scope {
             // Compared with the wall clock, so that many reads can't push this shard ahead step by
-            // step.
-            Scope::Past(_, at) if at.saturating_sub(now) <= MAX_CLOCK_DIFFERENCE => {
+            // step. If that was set back, times up to this shard's clock are still in the past.
+            Scope::Past(_, at)
+                if at <= self.clock || at.saturating_sub(now) <= MAX_CLOCK_DIFFERENCE =>
+            {
                 self.close(at)?;
             }
             Scope::Snapshot(at) => self.close(at)?,
@@ -985,6 +987,12 @@ impl<S: Storage, T> Shard<S, T> {
     #[cfg(test)]
     pub fn state(&self) -> &State {
         &self.state
+    }
+
+    /// The number of reads that wait for a hold.
+    #[cfg(test)]
+    pub fn waiting_reads(&self) -> usize {
+        self.waiting_reads.len()
     }
 }
 
