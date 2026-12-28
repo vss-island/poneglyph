@@ -98,7 +98,12 @@ impl Link {
     }
 
     /// Each connection has its own ids, so a late response of an old one must not count.
-    fn on_response(&self, from: &mpsc::UnboundedSender<Frame>, id: u64, response: Response) {
+    pub(super) fn on_response(
+        &self,
+        from: &mpsc::UnboundedSender<Frame>,
+        id: u64,
+        response: Response,
+    ) {
         let waiting = match &mut *self.connection() {
             Some(c) if c.outgoing.same_channel(from) => c.waiting.remove(&id),
             _ => None,
@@ -553,7 +558,7 @@ mod tests {
             shard: ShardId(0),
             shard_count: 2,
         };
-        let threads = MoverThreads::start(file.clone(), identity, 1, Arc::new(actors)).unwrap();
+        let threads = MoverThreads::start(file.clone(), identity, None, Arc::new(actors)).unwrap();
         let local = Local {
             node: 1,
             cluster,

@@ -588,10 +588,15 @@ impl ActorSystem {
     /// the outcome is unknown. Returns the end of its log, or nothing if the shard isn't running or
     /// something failed.
     pub fn stop(&self, shard: ShardId) -> Option<LogPosition> {
-        if let At::Here(mailbox) = &self.places.read()[usize::from(shard.0)].at {
-            let _ = mailbox.send(Mail::Stop);
-        }
-        let thread = self.threads().remove(&shard)?;
+        let thread = {
+            // With the lock, this can't find the thread of an actor that has just been added, and that
+            // was not told to stop.
+            let places = self.places.read();
+            if let At::Here(mailbox) = &places[usize::from(shard.0)].at {
+                let _ = mailbox.send(Mail::Stop);
+            }
+            self.threads().remove(&shard)?
+        };
         let position = thread.join().ok()??;
         let place = &mut self.places.write()[usize::from(shard.0)];
         if place.failure.is_some() {

@@ -25,9 +25,9 @@ use std::time::Duration;
 
 use super::link::{Link, Responder};
 use super::node_file::{Given, Holding, LogEnd, NodeFile, OwnFile};
-use super::wire::{MoveRequest, MoveResponse, Request, Response};
+use super::wire::{Frame, MoveRequest, MoveResponse, Request, Response};
 use crate::actor::{ActorSystem, STACK_SIZE};
-use crate::ledger::{log_path, open_shard, store_path};
+use crate::ledger::{log_path, memory_per_shard, open_shard, store_path};
 use crate::log::LogIdentity;
 use crate::shard::recover_all;
 use crate::storage::sync_dir;
@@ -75,7 +75,8 @@ struct Files {
     node: Arc<OwnFile>,
     /// Of any shard.
     identity: LogIdentity,
-    memory: usize,
+    /// For each shard, if it doesn't depend on how many there are.
+    memory: Option<usize>,
     actors: Arc<ActorSystem>,
 }
 
@@ -90,7 +91,7 @@ impl MoverThreads {
     pub fn start(
         node: Arc<OwnFile>,
         identity: LogIdentity,
-        memory: usize,
+        memory: Option<usize>,
         actors: Arc<ActorSystem>,
     ) -> io::Result<Self> {
         let files = Arc::new(Files {
@@ -203,8 +204,11 @@ impl Files {
             };
             match take {
                 Ok(take) => {
-                    if let Some(from) = take.from {
-                        owed.insert(take.shard, from);
+                    if let Some((from, epoch)) = take.from {
+                        if self.node.read().is_past(take.shard, epoch) {
+                            continue; // It has arrived in the meantime.
+                        }
+                        owed.insert(take.shard, (from, epoch));
                     }
                     let from = owed.get(&take.shard).map(|(from, _)| from.clone());
                     let from = from.or_else(|| self.actors.places().node_of(take.shard));
@@ -221,6 +225,9 @@ impl Files {
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => owed.retain(|shard, (from, _)| {
+                    if !from.is_up() {
+                        return true; // It says so again when it is back.
+                    }
                     let result = self.take(*shard, Some(from));
                     log_failure(*shard, &result);
                     result.is_err()
@@ -246,15 +253,18 @@ impl Files {
         eprintln!("shard {} is coming from node {}", shard.0, from.node);
         // An old actor may still be on its way out.
         self.actors.stop(shard);
-        let mut result = self.copy_and_start(shard, from);
-        if matches!(result, Err(Problem::WrongCopy(_))) {
-            // It may have been left over from an earlier attempt.
+        let mut problem = String::new();
+        // What is wrong with the first copy may have been left over from an earlier attempt.
+        for _ in 0..2 {
+            match self.copy_and_start(shard, from) {
+                Ok(()) => return Ok(()),
+                Err(Problem::Other(message)) => return Err(message),
+                Err(Problem::WrongCopy(message)) => problem = message,
+            }
+            // Also after the last attempt, because the next one would trust it.
             self.delete(shard).map_err(|e| e.to_string())?;
-            result = self.copy_and_start(shard, from);
         }
-        result.map_err(|problem| match problem {
-            Problem::WrongCopy(message) | Problem::Other(message) => message,
-        })
+        Err(problem)
     }
 
     fn copy_and_start(&self, shard: ShardId, from: &Link) -> Result<(), Problem> {
@@ -264,7 +274,7 @@ impl Files {
             .write(true)
             .open(log_path(self.node.dir(), shard))?;
         for _ in 0..MAX_ROUNDS {
-            let new = copy_log(shard, from, &mut log, u64::MAX)?;
+            let new = copy_log(shard, from, &mut log, None)?;
             // This moves most of it to the store, so that opening the shard is quick later.
             self.open(shard)?;
             if new < SMALL {
@@ -279,13 +289,13 @@ impl Files {
             let message = format!("node {} only has an old copy of it", from.node);
             return Err(Problem::Other(message));
         }
-        copy_log(shard, from, &mut log, end.len)?;
+        copy_log(shard, from, &mut log, Some(end.len))?;
         let opened = self.open(shard)?;
         if LogEnd::from(opened.position()) != end {
             let message = "the copied log is not the same as the original";
             return Err(Problem::WrongCopy(message.into()));
         }
-        sync_dir(self.node.dir())?;
+        sync_dir(self.node.dir()).map_err(not_synced)?;
         self.change(|node| {
             node.shards.push(Holding {
                 shard,
@@ -302,7 +312,9 @@ impl Files {
     }
 
     fn open(&self, shard: ShardId) -> Result<crate::ledger::FileShard, Problem> {
-        let opened = open_shard(self.node.dir(), &self.identity, shard, self.memory);
+        let count = self.node.read().shards.len() + 1;
+        let memory = self.memory.unwrap_or_else(|| memory_per_shard(count));
+        let opened = open_shard(self.node.dir(), &self.identity, shard, memory);
         opened.map_err(|e| match e {
             crate::Error::Corrupt { .. } => Problem::WrongCopy(e.to_string()),
             e => Problem::Other(e.to_string()),
@@ -321,8 +333,10 @@ impl Files {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         };
-        ignore_missing(fs::remove_dir_all(store_path(self.node.dir(), shard)))?;
+        let store = ignore_missing(fs::remove_dir_all(store_path(self.node.dir(), shard)));
+        // Even if that failed: nothing works without the log.
         ignore_missing(fs::remove_file(log_path(self.node.dir(), shard)))?;
+        store?;
         sync_dir(self.node.dir())
     }
 
@@ -341,7 +355,17 @@ impl Files {
                         MoveRequest::Take => unreachable!("it goes to the other thread"),
                     };
                     let response = response.unwrap_or_else(MoveResponse::Failed);
+                    let given = match &response {
+                        MoveResponse::Given(epoch, _) => Some(*epoch),
+                        _ => None,
+                    };
                     responder.respond(Response::Move(response));
+                    // The connection of the request may have been replaced before the shard was given
+                    // away. Then nobody gets the response, and the new connection has already said what
+                    // was given away before. This also makes the other node try again if it fails.
+                    if let (Some(epoch), Some(link)) = (given, self.actors.places().link(to)) {
+                        link.send(Frame::Given(vec![(shard, epoch)]));
+                    }
                 }
                 Give::Running(shards) => {
                     for (shard, epoch) in shards {
@@ -359,10 +383,11 @@ impl Files {
         }
         let read = || {
             let mut file = File::open(log_path(self.node.dir(), shard))?;
+            let len = file.metadata()?.len();
             file.seek(SeekFrom::Start(offset))?;
             let mut bytes = Vec::new();
             file.take(CHUNK).read_to_end(&mut bytes)?;
-            io::Result::Ok(MoveResponse::Log(bytes))
+            io::Result::Ok(MoveResponse::Log { bytes, len })
         };
         read().map_err(|e| format!("can't read the log: {e}"))
     }
@@ -394,13 +419,16 @@ impl Files {
 
     /// Deletes the files of a shard that has arrived where it was given to. By now it may even have
     /// moved on from there.
+    ///
+    /// The files go first. As soon as `NODE` doesn't have the shard any more, the other thread may bring
+    /// it back, and must not lose its new files.
     fn forget(&self, shard: ShardId, epoch: u64) {
         let is_done = |h: &Holding| h.shard == shard && h.epoch <= epoch && h.given.is_some();
         if !self.node.read().shards.iter().any(is_done) {
             return;
         }
-        let forgotten = self.change(|node| node.remove(shard, epoch));
-        if let Err(e) = forgotten.and_then(|()| self.delete(shard)) {
+        let deleted = self.delete(shard);
+        if let Err(e) = deleted.and_then(|()| self.change(|node| node.remove(shard, epoch))) {
             eprintln!("can't delete the old files of shard {}: {e}", shard.0);
         }
     }
@@ -419,7 +447,7 @@ impl Files {
 }
 
 enum Problem {
-    /// What was copied can't be used.
+    /// What was copied can't be used, and has to be deleted.
     WrongCopy(String),
     Other(String),
 }
@@ -428,6 +456,11 @@ impl From<io::Error> for Problem {
     fn from(e: io::Error) -> Self {
         Self::Other(e.to_string())
     }
+}
+
+/// The operating system may have dropped the data, so another sync that succeeds would prove nothing.
+fn not_synced(e: io::Error) -> Problem {
+    Problem::WrongCopy(format!("can't write the copy to the disk: {e}"))
 }
 
 fn log_failure(shard: ShardId, result: &Result<(), String>) {
@@ -456,23 +489,31 @@ fn ask(node: &Link, shard: ShardId, request: MoveRequest) -> Result<MoveResponse
     }
 }
 
-/// Copies what is missing at the end of a log, up to `len` bytes in all. Returns how much that was.
-fn copy_log(shard: ShardId, from: &Link, log: &mut File, len: u64) -> Result<u64, Problem> {
+/// Copies what is missing at the end of a log, up to `end`. Without that, it stops where the log ended
+/// when this began, because new entries may arrive faster than they can be copied. Returns how much
+/// it was.
+fn copy_log(
+    shard: ShardId,
+    from: &Link,
+    log: &mut File,
+    mut end: Option<u64>,
+) -> Result<u64, Problem> {
     let start = log.seek(SeekFrom::End(0))?;
     let mut offset = start;
-    while offset < len {
-        let mut bytes = match ask(from, shard, MoveRequest::Log(offset))? {
-            MoveResponse::Log(bytes) => bytes,
+    while end.is_none_or(|end| offset < end) {
+        let (mut bytes, len) = match ask(from, shard, MoveRequest::Log(offset))? {
+            MoveResponse::Log { bytes, len } => (bytes, len),
             other => return Err(unexpected(other)),
         };
+        let end = *end.get_or_insert(len);
         if bytes.is_empty() {
             break;
         }
-        bytes.truncate(usize::try_from(len - offset).unwrap_or(usize::MAX));
+        bytes.truncate(usize::try_from(end.saturating_sub(offset)).unwrap_or(usize::MAX));
         log.write_all(&bytes)?;
         offset += bytes.len() as u64;
     }
-    log.sync_data()?;
+    log.sync_data().map_err(not_synced)?;
     Ok(offset - start)
 }
 
@@ -604,10 +645,12 @@ mod tests {
             wait_until("the old node knows", || {
                 old.open_account(account(3)).is_ok()
             });
-            wait_until("the old files are deleted", || {
-                !log_path(&pair.dir(1), SHARD).exists()
+            wait_until("the shard is forgotten", || {
+                pair.holdings(1) == [(ShardId(1), 1)]
             });
-            assert_eq!(pair.holdings(1), [(ShardId(1), 1)]);
+            // The files must be gone first, or else they could get in the way when it comes back.
+            assert!(!log_path(&pair.dir(1), SHARD).exists());
+            assert!(!store_path(&pair.dir(1), SHARD).exists());
             assert_eq!(pair.holdings(2), [(SHARD, 2)]);
         }
     }
@@ -678,6 +721,50 @@ mod tests {
         let (_old, _new) = (pair.open(1), pair.open(2));
         wait_until("the old copy is deleted", || pair.holdings(1).len() == 1);
         assert_eq!(pair.holdings(2), [(SHARD, 4)]);
+    }
+
+    /// The connection broke while the old node was about to give the shard away, and there is a new one
+    /// already.
+    #[test]
+    fn a_shard_arrives_even_if_nobody_gets_the_response() {
+        let pair = Pair::new();
+        let (old, new) = (pair.open(1), pair.open(2));
+        wait_until("they are connected", || new.account(account(1).id).is_ok());
+        let nobody = tokio::sync::mpsc::unbounded_channel().0;
+        let mover = &old.movers.as_ref().unwrap().mover;
+        mover.request(SHARD, 2, MoveRequest::Give, Responder::new(0, nobody));
+        wait_until("the shard arrives", || new.has_shard(SHARD));
+        new.open_account(account(1)).unwrap();
+    }
+
+    #[test]
+    fn a_shard_that_is_always_busy_can_be_copied() {
+        let link = Arc::new(Link::new(2));
+        let (outgoing, mut frames) = tokio::sync::mpsc::unbounded_channel();
+        link.set(Some((outgoing.clone(), tokio::sync::oneshot::channel().0)));
+        // Ten more bytes arrive before each request.
+        std::thread::spawn({
+            let link = link.clone();
+            move || {
+                for len in (10..).step_by(10) {
+                    let Some(Frame::Request { id, request, .. }) = frames.blocking_recv() else {
+                        return;
+                    };
+                    let Request::Move(MoveRequest::Log(offset)) = request else {
+                        panic!("nobody asked for anything else");
+                    };
+                    let bytes = vec![7; (len - offset).min(4) as usize];
+                    let response = Response::Move(MoveResponse::Log { bytes, len });
+                    link.on_response(&outgoing, id, response);
+                }
+            }
+        });
+        let copy = |end| {
+            let mut log = tempfile::tempfile().unwrap();
+            copy_log(SHARD, &link, &mut log, end).ok().unwrap()
+        };
+        assert_eq!(copy(None), 10);
+        assert_eq!(copy(Some(5)), 5);
     }
 
     #[test]

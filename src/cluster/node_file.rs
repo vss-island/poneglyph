@@ -177,10 +177,10 @@ impl NodeFile {
         self.left.insert(shard, epoch);
     }
 
-    /// Whether a shard was here with a later epoch than this one, or still is.
+    /// Whether a shard has already been here with this epoch or a later one, or still is.
     pub fn is_past(&self, shard: ShardId, epoch: u64) -> bool {
         self.left.get(&shard).is_some_and(|left| *left >= epoch)
-            || self.get(shard).is_some_and(|h| h.epoch > epoch)
+            || self.get(shard).is_some_and(|h| h.epoch >= epoch)
     }
 
     /// The shards that run on this node, and their epochs.

@@ -115,7 +115,11 @@ pub(crate) enum MoveRequest {
 pub(crate) enum MoveResponse {
     Taken,
     /// Empty at the end of the log.
-    Log(Vec<u8>),
+    Log {
+        bytes: Vec<u8>,
+        /// How long the whole log was at that moment.
+        len: u64,
+    },
     /// The new epoch, and where the log ends.
     Given(u64, LogEnd),
     Failed(String),

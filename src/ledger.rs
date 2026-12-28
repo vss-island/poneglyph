@@ -41,7 +41,7 @@ const MIN_MEMORY_PER_SHARD: usize = 1 << 20;
 /// [`transfer_many`](Self::transfer_many).
 pub struct Ledger {
     network: Option<Network>,
-    movers: Option<MoverThreads>,
+    pub(crate) movers: Option<MoverThreads>,
     actors: Arc<ActorSystem>,
     shard_count: u16,
     dir: PathBuf,
@@ -202,13 +202,10 @@ impl Ledger {
         };
 
         // Open every log before starting any thread, so a damaged one leaves nothing running.
-        let memory = memory.unwrap_or_else(|| {
-            let part = MEMORY / own_shards.len().max(1);
-            part.clamp(MIN_MEMORY_PER_SHARD, MAX_MEMORY_PER_SHARD)
-        });
+        let part = memory.unwrap_or_else(|| memory_per_shard(own_shards.len()));
         let shards = own_shards
             .iter()
-            .map(|(shard, _)| open_shard(dir, &manifest, *shard, memory));
+            .map(|(shard, _)| open_shard(dir, &manifest, *shard, part));
         let mut shards = shards.collect::<Result<Vec<_>, _>>()?;
         recover_all(&mut shards).map_err(|(shard, e)| storage_error(dir, shard, e))?;
 
@@ -466,6 +463,11 @@ fn own_node_file(
         }
     };
     Err(Error::Cluster(detail))
+}
+
+/// How much new data each of `count` shards keeps in memory.
+pub(crate) fn memory_per_shard(count: usize) -> usize {
+    (MEMORY / count.max(1)).clamp(MIN_MEMORY_PER_SHARD, MAX_MEMORY_PER_SHARD)
 }
 
 /// A shard with its log in a real file.
