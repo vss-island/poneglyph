@@ -146,7 +146,7 @@ fn one(transfer: Transfer) -> Transaction {
 fn transfers(transaction: &Transaction) -> impl Iterator<Item = &Transfer> {
     transaction.writes.iter().filter_map(|w| match w {
         Write::Transfer(t) => Some(t),
-        Write::OpenAccount(_) => None,
+        _ => None,
     })
 }
 
@@ -372,6 +372,18 @@ impl Cluster {
         for n in 0..self.rng.below(3) + u64::from(transaction.is_empty()) {
             let transfer = self.random_transfer(unique + 2 + u128::from(n));
             transaction.transfer(transfer);
+        }
+        if self.rng.below(3) == 0 {
+            let key = RowKey {
+                table: 0,
+                place: self.rng.below(shards) as u16,
+                key: unique.to_le_bytes().into(),
+            };
+            let value = Arc::from(*b"order");
+            // The first write decides which shard coordinates.
+            let at = self.rng.below(2) as usize * transaction.len();
+            let row = Write::InsertRow { key, value };
+            transaction.writes.insert(at, row);
         }
         transaction
     }
@@ -602,11 +614,18 @@ impl Cluster {
                 .collect();
             assert!(times.len() <= 1, "{transaction:?} is only partly posted");
             for write in &transaction.writes {
-                if let Write::OpenAccount(a) = write {
-                    let shard = &self.shards[shard_of(a.id).0 as usize];
-                    let opened_at = shard.state().account(a.id).map(|a| a.opened_at);
-                    assert_eq!(BTreeSet::from([opened_at]), times, "{transaction:?}");
-                }
+                let made_at = match write {
+                    Write::OpenAccount(a) => {
+                        let shard = &self.shards[shard_of(a.id).0 as usize];
+                        shard.state().account(a.id).map(|a| a.opened_at)
+                    }
+                    Write::InsertRow { key, .. } => {
+                        let shard = &self.shards[key.place as usize];
+                        shard.state().row(key).map(|r| r.posted_at)
+                    }
+                    _ => continue,
+                };
+                assert_eq!(BTreeSet::from([made_at]), times, "{transaction:?}");
             }
         }
     }
@@ -615,7 +634,7 @@ impl Cluster {
 #[test]
 fn random_crashes_never_lose_or_repeat_a_transfer() {
     let (mut acknowledged, mut cross_shard, mut rejected, mut crashes) = (0, 0, 0, 0);
-    let (mut several, mut reads) = (0, 0);
+    let (mut several, mut reads, mut rows) = (0, 0, 0);
     for seed in 0..400 {
         let shards = 1 + seed as usize % 4;
         println!("seed {seed}"); // Shown only if the test fails.
@@ -653,6 +672,8 @@ fn random_crashes_never_lose_or_repeat_a_transfer() {
         rejected += c.rejected;
         crashes += c.crashes;
         reads += c.reads.load(Ordering::Relaxed);
+        let states = c.shards.iter().map(|s| s.state());
+        rows += states.map(|s| s.rows(0).count()).sum::<usize>();
         several += c
             .sent
             .iter()
@@ -661,9 +682,10 @@ fn random_crashes_never_lose_or_repeat_a_transfer() {
     }
     println!("{crashes} crashes, {acknowledged} transfers, {cross_shard} cross-shard");
     println!("{several} transactions with several writes, {rejected} rejected, {reads} reads");
+    println!("{rows} rows");
     // Guards against a change that quietly stops the simulation from testing anything.
     assert!(crashes >= 4_000 && cross_shard > 10_000 && rejected > 1_000);
-    assert!(several > 5_000 && reads > 5_000);
+    assert!(several > 5_000 && reads > 5_000 && rows > 2_000);
 }
 
 /// Crashes one cross-shard transfer at every disk operation, with every mix of what survives.

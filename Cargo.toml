@@ -8,12 +8,22 @@ license = "MIT"
 repository = "https://github.com/vss96/poneglyph"
 
 [dependencies]
+async-trait = "0.1.95"
+bigdecimal = { version = "0.4.11", default-features = false, features = ["std"] }
+bytes = "1.12.2"
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
 crc32fast = "1"
+futures = "0.3.34"
 getrandom = { version = "0.3", features = ["std"] }
+pgwire = { version = "0.44", default-features = false, features = ["server-api"] }
+sqlparser = { version = "0.64", features = ["visitor"] }
+tokio = { version = "1.55.1", features = ["rt-multi-thread", "net", "time"] }
 uuid = { version = "1", features = ["v7"] }
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["macros"] }
+tokio-postgres = { version = "0.7.19", features = ["with-uuid-1"] }
 
 # The simulation runs thousands of crashes, so give tests some optimization.
 [profile.test]

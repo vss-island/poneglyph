@@ -1,0 +1,1033 @@
+//! Turns the text of a statement into a plan, with every name and type resolved.
+//!
+//! The parser accepts far more SQL than Poneglyph runs, and a clause that was silently ignored would
+//! give wrong results. So each statement is rebuilt from only the parts that are understood, and
+//! compared with the original.
+
+use std::ops::ControlFlow;
+use std::sync::Arc;
+
+use sqlparser::ast::{
+    self, ColumnOption, Expr as Ast, Ident, SelectItem, SetExpr, Statement as Sql, TableConstraint,
+    TableFactor, TransactionAccessMode, TransactionIsolationLevel, TransactionMode,
+};
+use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, Tokenizer};
+
+use super::bind::{Aggregate, Binder, Grouping, aggregate_kind, column_type, name_of, split_name};
+use super::catalog::{Catalog, Column, Default, Table, TableId};
+use super::error::{SqlError, code};
+use super::expr::{Expr, Function};
+use super::value::{Type, Value};
+
+#[derive(Clone, Debug)]
+pub(crate) enum Plan {
+    Select(Arc<Select>),
+    Insert(Arc<Insert>),
+    CreateTable {
+        table: Arc<Table>,
+        if_not_exists: bool,
+    },
+    Begin {
+        read_only: bool,
+    },
+    Commit,
+    Rollback,
+    /// Commands such as `SET` that are accepted and change nothing. Holds the command's name.
+    Accepted(&'static str),
+    SetTransaction {
+        read_only: Option<bool>,
+    },
+    Show {
+        name: String,
+        value: String,
+    },
+}
+
+/// A column of a result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputColumn {
+    pub name: String,
+    pub ty: Type,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Select {
+    pub table: Option<Arc<Table>>,
+    pub filter: Option<Expr>,
+    /// With a grouping, the expressions below see its rows instead of the table's.
+    pub grouping: Option<GroupPlan>,
+    pub having: Option<Expr>,
+    pub output: Vec<Expr>,
+    pub columns: Vec<OutputColumn>,
+    pub order: Vec<Order>,
+    pub limit: Option<Expr>,
+    pub offset: Option<Expr>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct GroupPlan {
+    pub keys: Vec<Expr>,
+    pub aggregates: Vec<Aggregate>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Order {
+    pub expr: Expr,
+    pub descending: bool,
+    pub nulls_first: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Insert {
+    pub table: Arc<Table>,
+    /// One expression for each column of the table, or `None` for a generated column.
+    pub rows: Vec<Vec<Option<Expr>>>,
+    /// `ON CONFLICT DO NOTHING`
+    pub skip_existing: bool,
+    pub returning: Option<Returning>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Returning {
+    pub output: Vec<Expr>,
+    pub columns: Vec<OutputColumn>,
+}
+
+/// Parses SQL text into statements.
+pub(crate) fn parse(sql: &str) -> Result<Vec<Sql>, SqlError> {
+    let syntax = |message: String| SqlError::new(code::SYNTAX, message);
+    let dialect = PostgreSqlDialect {};
+    let tokens = Tokenizer::new(&dialect, sql)
+        .tokenize_with_location()
+        .map_err(|e| syntax(e.to_string()))?;
+    check_depth(tokens.iter().map(|t| &t.token))?;
+    Parser::new(&dialect)
+        .with_tokens_with_locations(tokens)
+        .parse_statements()
+        .map_err(|e| syntax(e.to_string().replacen("sql parser error: ", "", 1)))
+}
+
+/// Refuses expressions such as `1+1+1+…` with thousands of terms.
+///
+/// The parser nests each term in the next. Handling one takes stack space for every level, and
+/// running out would end the whole process. It limits parentheses itself, but not this.
+fn check_depth<'a>(tokens: impl Iterator<Item = &'a Token>) -> Result<(), SqlError> {
+    const MAX_TOKENS: usize = 2_000;
+    // The number of tokens since the last comma, for each open parenthesis.
+    let mut open = vec![0];
+    for token in tokens {
+        match token {
+            Token::Whitespace(_) => continue,
+            Token::LParen | Token::LBracket => open.push(0),
+            Token::RParen | Token::RBracket if open.len() > 1 => {
+                open.pop();
+            }
+            Token::Comma => *open.last_mut().expect("never empty") = 0,
+            Token::SemiColon => open = vec![0],
+            _ => {}
+        }
+        let count = open.last_mut().expect("never empty");
+        *count += 1;
+        if *count > MAX_TOKENS {
+            let message = format!("an expression has more than {MAX_TOKENS} parts");
+            return Err(SqlError::new(code::TOO_COMPLEX, message)
+                .hint("Use IN with a list instead of many conditions with OR."));
+        }
+    }
+    Ok(())
+}
+
+/// Resolves one statement. `params` starts with the types that the client gave, and gets the rest.
+pub(crate) fn plan(
+    sql: &Sql,
+    catalog: &Catalog,
+    params: &mut Vec<Option<Type>>,
+) -> Result<Plan, SqlError> {
+    // Accounts and transfers will never support this, but other tables could.
+    let change = |command: &str| {
+        let ledger = ast::visit_relations(sql, |name| match split_name(name) {
+            Ok((_, name)) if name == "accounts" || name == "transfers" => ControlFlow::Break(name),
+            _ => ControlFlow::Continue(()),
+        });
+        match ledger {
+            ControlFlow::Break(table) => {
+                let message = format!("{command} is not possible on \"{table}\"");
+                SqlError::new(code::UNSUPPORTED, message).hint(
+                    "The ledger only ever grows. Correct a mistake with a new transfer in the \
+                     other direction.",
+                )
+            }
+            ControlFlow::Continue(()) => SqlError::unsupported(command),
+        }
+    };
+    // Commands of psql such as \d ask for tables of Postgres itself, in complicated queries. Tell
+    // the user about the tables instead of the first clause that isn't supported.
+    let system_table = ast::visit_relations(sql, |name| match split_name(name) {
+        Ok((schema, name))
+            if schema.as_deref() == Some("pg_catalog") || name.starts_with("pg_") =>
+        {
+            match catalog.find(schema.as_deref(), &name) {
+                Ok(_) => ControlFlow::Continue(()),
+                Err(e) => ControlFlow::Break(e),
+            }
+        }
+        _ => ControlFlow::Continue(()),
+    });
+    if let ControlFlow::Break(e) = system_table {
+        return Err(e);
+    }
+    match sql {
+        Sql::Query(query) => Ok(Plan::Select(Arc::new(plan_query(query, catalog, params)?))),
+        Sql::Insert(insert) => Ok(Plan::Insert(Arc::new(plan_insert(
+            insert, catalog, params,
+        )?))),
+        Sql::CreateTable(create) => plan_create_table(create),
+        Sql::Update(_) => Err(change("UPDATE")),
+        Sql::Delete(_) => Err(change("DELETE")),
+        Sql::Truncate { .. } => Err(change("TRUNCATE")),
+        Sql::Drop { .. } => Err(SqlError::unsupported("DROP")),
+        Sql::StartTransaction {
+            modes,
+            modifier: None,
+            statements,
+            exception: None,
+            has_end_keyword: false,
+            ..
+        } if statements.is_empty() => Ok(Plan::Begin {
+            read_only: transaction_modes(modes)?.unwrap_or(false),
+        }),
+        Sql::Commit {
+            chain: false,
+            modifier: None,
+            ..
+        } => Ok(Plan::Commit),
+        Sql::Rollback {
+            chain: false,
+            savepoint: None,
+        } => Ok(Plan::Rollback),
+        Sql::Savepoint { .. }
+        | Sql::ReleaseSavepoint { .. }
+        | Sql::Rollback {
+            savepoint: Some(_), ..
+        } => Err(SqlError::unsupported("SAVEPOINT")),
+        Sql::Set(set) => plan_set(set),
+        // Settings never change. Prepared statements stay, which does no harm, because preparing
+        // one with the same name replaces it.
+        Sql::Reset(_) => Ok(Plan::Accepted("RESET")),
+        Sql::Discard { .. } => Ok(Plan::Accepted("DISCARD ALL")),
+        Sql::Deallocate { .. } => Ok(Plan::Accepted("DEALLOCATE")),
+        Sql::ShowVariable { variable } => {
+            let name: Vec<_> = variable.iter().map(name_of).collect();
+            let name = match name.join("_").as_str() {
+                "time_zone" => "timezone".into(),
+                name => name.to_string(),
+            };
+            match setting(&name) {
+                Some(value) => Ok(Plan::Show {
+                    name,
+                    value: value.into(),
+                }),
+                None => Err(no_setting(&name)),
+            }
+        }
+        _ => {
+            let text = sql.to_string();
+            let words = text.split_whitespace().take(2).collect::<Vec<_>>();
+            Err(SqlError::unsupported(words.join(" ")))
+        }
+    }
+}
+
+/// Settings with their only value, except for those that just describe the client.
+const SETTINGS: [(&str, &str); 10] = [
+    ("client_encoding", "UTF8"),
+    ("server_encoding", "UTF8"),
+    ("datestyle", "ISO, MDY"),
+    ("intervalstyle", "postgres"),
+    ("timezone", "UTC"),
+    ("standard_conforming_strings", "on"),
+    ("integer_datetimes", "on"),
+    ("transaction_isolation", "read committed"),
+    ("default_transaction_isolation", "read committed"),
+    ("server_version", super::SERVER_VERSION),
+];
+
+fn setting(name: &str) -> Option<&'static str> {
+    match name {
+        "transaction_isolation_level" => setting("transaction_isolation"),
+        "search_path" => Some("public"),
+        "application_name" => Some(""),
+        "extra_float_digits" => Some("1"),
+        _ => SETTINGS.iter().find(|(n, _)| *n == name).map(|(_, v)| *v),
+    }
+}
+
+fn no_setting(name: &str) -> SqlError {
+    let message = format!("unrecognized configuration parameter \"{name}\"");
+    SqlError::new(code::NO_SETTING, message)
+}
+
+fn plan_set(set: &ast::Set) -> Result<Plan, SqlError> {
+    let (name, values) = match set {
+        ast::Set::SingleAssignment {
+            hivevar: false,
+            variable,
+            values,
+            ..
+        } => (split_name(variable)?.1, values.as_slice()),
+        ast::Set::SetTimeZone { value, .. } => ("timezone".into(), std::slice::from_ref(value)),
+        ast::Set::SetNames {
+            charset_name,
+            collation_name: None,
+        } => {
+            let known = ["utf8", "utf-8"].contains(&charset_name.value.to_lowercase().as_str());
+            return if known {
+                Ok(Plan::Accepted("SET"))
+            } else {
+                Err(SqlError::unsupported(set))
+            };
+        }
+        ast::Set::SetTransaction {
+            modes,
+            snapshot: None,
+            session,
+        } => {
+            let read_only = transaction_modes(modes)?;
+            return match (session, read_only) {
+                (false, read_only) => Ok(Plan::SetTransaction { read_only }),
+                (true, None | Some(false)) => Ok(Plan::Accepted("SET")),
+                (true, Some(true)) => Err(SqlError::unsupported(set)),
+            };
+        }
+        _ => return Err(SqlError::unsupported(set)),
+    };
+    let values: Vec<String> = values
+        .iter()
+        .map(|v| match v {
+            Ast::Value(v) => v.value.clone().into_string().unwrap_or(v.to_string()),
+            v => v.to_string(),
+        })
+        .collect();
+    let value = values.join(", ").to_lowercase();
+    let known = setting(&name)
+        .ok_or_else(|| no_setting(&name))?
+        .to_lowercase();
+    let accepted = match name.as_str() {
+        // These say something about the client, or can't change any result.
+        "application_name" | "extra_float_digits" | "search_path" => true,
+        "client_encoding" => ["utf8", "utf-8", "unicode"].contains(&value.as_str()),
+        "timezone" => ["utc", "etc/utc", "gmt", "0", "+00:00"].contains(&value.as_str()),
+        "datestyle" => value.starts_with("iso"),
+        "standard_conforming_strings" => ["on", "true"].contains(&value.as_str()),
+        _ => value == known || value == "default",
+    };
+    if !accepted {
+        let message = format!("{name} can only be {}", setting(&name).unwrap_or_default());
+        return Err(SqlError::new(code::UNSUPPORTED, message));
+    }
+    Ok(Plan::Accepted("SET"))
+}
+
+/// Checks the modes of a transaction. Returns whether it is read-only, if they say so.
+fn transaction_modes(modes: &[TransactionMode]) -> Result<Option<bool>, SqlError> {
+    let mut read_only = None;
+    for mode in modes {
+        match mode {
+            TransactionMode::AccessMode(mode) => {
+                read_only = Some(*mode == TransactionAccessMode::ReadOnly);
+            }
+            TransactionMode::IsolationLevel(
+                TransactionIsolationLevel::ReadUncommitted
+                | TransactionIsolationLevel::ReadCommitted,
+            ) => {}
+            TransactionMode::IsolationLevel(level) => {
+                let level = format!("the isolation level {level}");
+                return Err(
+                    SqlError::unsupported(level).hint("Only READ COMMITTED is available so far.")
+                );
+            }
+        }
+    }
+    Ok(read_only)
+}
+
+/// Parses a statement to fill with the parts that are understood.
+fn blank_query(sql: &str) -> ast::Query {
+    match parse(sql).map(|mut s| s.pop()) {
+        Ok(Some(Sql::Query(query))) => *query,
+        other => unreachable!("{other:?}"),
+    }
+}
+
+fn unsupported_clause(statement: &impl std::fmt::Display) -> SqlError {
+    let text: String = statement.to_string().chars().take(200).collect();
+    SqlError::unsupported(format!("a clause in this statement: {text}"))
+}
+
+fn plan_query(
+    query: &ast::Query,
+    catalog: &Catalog,
+    params: &mut Vec<Option<Type>>,
+) -> Result<Select, SqlError> {
+    let select = match &*query.body {
+        SetExpr::Select(select) => select,
+        SetExpr::Values(_) => return Err(SqlError::unsupported("VALUES outside INSERT")),
+        SetExpr::SetOperation { op, .. } => return Err(SqlError::unsupported(op)),
+        _ => return Err(unsupported_clause(query)),
+    };
+    if query.with.is_some() {
+        return Err(SqlError::unsupported("WITH"));
+    }
+    if let Some(lock) = query.locks.first() {
+        return Err(SqlError::unsupported(format!("SELECT {lock}"))
+            .hint("Balance limits are checked when a transfer posts, so no lock is needed."));
+    }
+    if select.distinct.is_some() {
+        return Err(SqlError::unsupported("SELECT DISTINCT").hint("Use GROUP BY."));
+    }
+    let mut understood = blank_query("SELECT 1");
+    understood.order_by.clone_from(&query.order_by);
+    understood.limit_clause.clone_from(&query.limit_clause);
+    if let SetExpr::Select(s) = &mut *understood.body {
+        s.projection.clone_from(&select.projection);
+        s.from.clone_from(&select.from);
+        s.selection.clone_from(&select.selection);
+        s.group_by.clone_from(&select.group_by);
+        s.having.clone_from(&select.having);
+    }
+    if understood != *query {
+        return Err(unsupported_clause(query));
+    }
+
+    let (table, table_name) = match select.from.as_slice() {
+        [] => (None, String::new()),
+        [from] if from.joins.is_empty() => {
+            let (table, name) = plan_from(&from.relation, catalog)?;
+            (Some(table), name)
+        }
+        _ => return Err(SqlError::unsupported("a query on several tables")),
+    };
+    let mut binder = Binder {
+        params,
+        table: table.as_deref(),
+        table_name,
+        grouping: None,
+    };
+    let filter = select.selection.as_ref();
+    let filter = filter
+        .map(|e| binder.bind_condition(e, "WHERE"))
+        .transpose()?;
+
+    let items = expand_wildcards(&select.projection, &binder)?;
+    let order = match &query.order_by {
+        None => &[][..],
+        Some(ast::OrderBy {
+            kind: ast::OrderByKind::Expressions(list),
+            interpolate: None,
+        }) => list,
+        Some(order) => return Err(SqlError::unsupported(order)),
+    };
+    let ast::GroupByExpr::Expressions(group_by, modifiers) = &select.group_by else {
+        return Err(SqlError::unsupported("GROUP BY ALL"));
+    };
+    if !modifiers.is_empty() {
+        return Err(unsupported_clause(query));
+    }
+    let grouped = !group_by.is_empty()
+        || select.having.is_some()
+        || items.iter().any(|(e, _)| has_aggregate(e))
+        || order.iter().any(|o| has_aggregate(&o.expr));
+    if grouped {
+        let mut keys = Vec::new();
+        for e in group_by {
+            let e = match position(e, items.len(), "GROUP BY")? {
+                Some(index) => &items[index].0,
+                None => output_alias(e, &items, &binder).unwrap_or(e),
+            };
+            let mut key = binder.bind(e)?;
+            let (expr, ty) = binder.bind_output(e)?;
+            (key.expr, key.ty) = (expr, Some(ty));
+            keys.push(key);
+        }
+        binder.grouping = Some(Grouping {
+            keys,
+            aggregates: Vec::new(),
+        });
+    }
+
+    let mut output = Vec::new();
+    let mut columns = Vec::new();
+    for (e, name) in &items {
+        let (expr, ty) = binder.bind_output(e)?;
+        output.push(expr);
+        columns.push(OutputColumn {
+            name: name.clone(),
+            ty,
+        });
+    }
+    let having = select.having.as_ref();
+    let having = having
+        .map(|e| binder.bind_condition(e, "HAVING"))
+        .transpose()?;
+    let mut orders = Vec::new();
+    for o in order {
+        let alias = match &o.expr {
+            Ast::Identifier(name) => {
+                let name = name_of(name);
+                let mut same = (0..columns.len()).filter(|i| columns[*i].name == name);
+                let first = same.next();
+                if first.is_some_and(|first| same.any(|i| output[i] != output[first])) {
+                    let message = format!("ORDER BY \"{name}\" is ambiguous");
+                    return Err(SqlError::new(code::AMBIGUOUS, message));
+                }
+                first
+            }
+            _ => None,
+        };
+        let expr = match alias.or(position(&o.expr, output.len(), "ORDER BY")?) {
+            Some(index) => output[index].clone(),
+            None => binder.bind_output(&o.expr)?.0,
+        };
+        let descending = match &o.options.sort {
+            None | Some(ast::OrderBySort::Asc) => false,
+            Some(ast::OrderBySort::Desc) => true,
+            Some(_) => return Err(SqlError::unsupported(o)),
+        };
+        if o.with_fill.is_some() {
+            return Err(SqlError::unsupported(o));
+        }
+        orders.push(Order {
+            expr,
+            descending,
+            nulls_first: o.options.nulls_first.unwrap_or(descending),
+        });
+    }
+    let grouping = binder.grouping.take().map(|g| GroupPlan {
+        keys: g.keys.into_iter().map(|k| k.expr).collect(),
+        aggregates: g.aggregates,
+    });
+
+    let (limit, offset) = match &query.limit_clause {
+        None => (None, None),
+        Some(ast::LimitClause::LimitOffset {
+            limit,
+            offset,
+            limit_by,
+        }) if limit_by.is_empty() => (limit.as_ref(), offset.as_ref().map(|o| &o.value)),
+        Some(limit) => return Err(SqlError::unsupported(limit)),
+    };
+    binder.table = None; // A limit can't depend on a row.
+    let limit = limit.map(|e| binder.bind_as(e, Type::Int8)).transpose()?;
+    let offset = offset.map(|e| binder.bind_as(e, Type::Int8)).transpose()?;
+    Ok(Select {
+        table,
+        filter,
+        grouping,
+        having,
+        output,
+        columns,
+        order: orders,
+        limit,
+        offset,
+    })
+}
+
+fn plan_from(from: &TableFactor, catalog: &Catalog) -> Result<(Arc<Table>, String), SqlError> {
+    let TableFactor::Table { name, alias, .. } = from else {
+        return Err(SqlError::unsupported("a subquery"));
+    };
+    let mut understood = blank_query("SELECT 1 FROM t");
+    let SetExpr::Select(s) = &mut *understood.body else {
+        unreachable!("it is a SELECT");
+    };
+    let mut blank = s.from.remove(0).relation;
+    if let TableFactor::Table {
+        name: blank_name,
+        alias: blank_alias,
+        ..
+    } = &mut blank
+    {
+        blank_name.clone_from(name);
+        blank_alias.clone_from(alias);
+    }
+    let table_alias = match alias {
+        Some(a) if a.columns.is_empty() && a.at.is_none() => Some(name_of(&a.name)),
+        None => None,
+        Some(_) => return Err(unsupported_clause(from)),
+    };
+    if blank != *from {
+        return Err(unsupported_clause(from));
+    }
+    let (schema, name) = split_name(name)?;
+    let table = catalog.find(schema.as_deref(), &name)?;
+    Ok((table, table_alias.unwrap_or(name)))
+}
+
+/// Replaces `*` with the columns it stands for, and names every column.
+fn expand_wildcards(items: &[SelectItem], binder: &Binder) -> Result<Vec<(Ast, String)>, SqlError> {
+    let mut result = Vec::new();
+    for item in items {
+        let wildcard = match item {
+            SelectItem::UnnamedExpr(e) => {
+                result.push((e.clone(), column_name(e)));
+                continue;
+            }
+            SelectItem::ExprWithAlias { expr, alias } => {
+                result.push((expr.clone(), name_of(alias)));
+                continue;
+            }
+            SelectItem::Wildcard(options) => options,
+            SelectItem::QualifiedWildcard(
+                ast::SelectItemQualifiedWildcardKind::ObjectName(name),
+                options,
+            ) if split_name(name)?.1 == binder.table_name => options,
+            _ => return Err(SqlError::unsupported(item)),
+        };
+        if *wildcard != ast::WildcardAdditionalOptions::default() {
+            return Err(SqlError::unsupported(item));
+        }
+        let Some(table) = binder.table else {
+            let message = "SELECT * with no tables specified is not valid";
+            return Err(SqlError::new(code::SYNTAX, message));
+        };
+        for c in &table.columns {
+            let name = Ident::with_quote('"', c.name.clone());
+            result.push((Ast::Identifier(name), c.name.clone()));
+        }
+    }
+    Ok(result)
+}
+
+/// The name that Postgres gives to a column without an alias.
+fn column_name(e: &Ast) -> String {
+    let own = own_name(e);
+    own.or_else(|| weak_name(e)).unwrap_or("?column?".into())
+}
+
+/// The name of a column or function, also from inside a cast or CASE.
+fn own_name(e: &Ast) -> Option<String> {
+    match e {
+        Ast::Identifier(name) => Some(name_of(name)),
+        Ast::CompoundIdentifier(parts) => parts.last().map(name_of),
+        Ast::Function(f) => split_name(&f.name).ok().map(|(_, name)| name),
+        Ast::Nested(e) | Ast::Cast { expr: e, .. } => own_name(e),
+        Ast::Case { else_result, .. } => own_name(else_result.as_ref()?),
+        _ => None,
+    }
+}
+
+/// The name for a cast or CASE that has nothing better inside.
+fn weak_name(e: &Ast) -> Option<String> {
+    let ty = match e {
+        Ast::Nested(e) => return weak_name(e),
+        Ast::Case { .. } => return Some("case".into()),
+        Ast::Cast { data_type, .. } => data_type,
+        Ast::TypedString(s) => &s.data_type,
+        _ => return None,
+    };
+    let name = match column_type(ty).ok()?.0 {
+        Type::Bool => "bool",
+        Type::Int2 => "int2",
+        Type::Int4 => "int4",
+        Type::Int8 => "int8",
+        Type::Timestamptz => "timestamptz",
+        ty => ty.name(),
+    };
+    Some(name.into())
+}
+
+fn has_aggregate(e: &Ast) -> bool {
+    let found = ast::visit_expressions(e, |e| match e {
+        Ast::Function(f) if aggregate_kind(&f.name).is_some() => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    });
+    found.is_break()
+}
+
+/// Reads the number of an output column, such as in `ORDER BY 2`. Returns its index.
+fn position(e: &Ast, count: usize, clause: &str) -> Result<Option<usize>, SqlError> {
+    let Ast::Value(value) = e else {
+        return Ok(None);
+    };
+    let ast::Value::Number(text, _) = &value.value else {
+        return Ok(None);
+    };
+    match text.parse::<usize>() {
+        Ok(n) if (1..=count).contains(&n) => Ok(Some(n - 1)),
+        _ => {
+            let message = format!("{clause} position {text} is not in select list");
+            Err(SqlError::new(code::BAD_REFERENCE, message))
+        }
+    }
+}
+
+/// The expression behind an alias in `GROUP BY`. A column of the table with that name goes first.
+fn output_alias<'a>(e: &Ast, items: &'a [(Ast, String)], binder: &Binder) -> Option<&'a Ast> {
+    let Ast::Identifier(name) = e else {
+        return None;
+    };
+    let name = name_of(name);
+    if binder.table.is_some_and(|t| t.column(&name).is_some()) {
+        return None;
+    }
+    items.iter().find(|(_, n)| *n == name).map(|(e, _)| e)
+}
+
+fn plan_insert(
+    insert: &ast::Insert,
+    catalog: &Catalog,
+    params: &mut Vec<Option<Type>>,
+) -> Result<Insert, SqlError> {
+    let mut understood = match parse("INSERT INTO t VALUES (1)").map(|mut s| s.pop()) {
+        Ok(Some(Sql::Insert(insert))) => insert,
+        other => unreachable!("{other:?}"),
+    };
+    understood.table.clone_from(&insert.table);
+    understood.columns.clone_from(&insert.columns);
+    understood.source.clone_from(&insert.source);
+    understood.on.clone_from(&insert.on);
+    understood.returning.clone_from(&insert.returning);
+    if understood != *insert {
+        return Err(unsupported_clause(insert));
+    }
+    let ast::TableObject::TableName(name) = &insert.table else {
+        return Err(unsupported_clause(insert));
+    };
+    let (schema, name) = split_name(name)?;
+    let table = catalog.find(schema.as_deref(), &name)?;
+    if matches!(table.id, TableId::SchemaTables | TableId::SchemaColumns) {
+        let message = format!("cannot insert into \"{name}\"");
+        return Err(SqlError::new(code::UNSUPPORTED, message));
+    }
+
+    // The table's column for each value of a row.
+    let mut targets = Vec::new();
+    for column in &insert.columns {
+        let column = split_name(column)?.1;
+        let index = table.column(&column).ok_or_else(|| {
+            let message = format!("column \"{column}\" of relation \"{name}\" does not exist");
+            SqlError::new(code::NO_COLUMN, message)
+        })?;
+        if targets.contains(&index) {
+            let message = format!("column \"{column}\" specified more than once");
+            return Err(SqlError::new(code::DUPLICATE_COLUMN, message));
+        }
+        if table.columns[index].generated {
+            let message = format!("cannot insert a value into column \"{column}\"");
+            return Err(
+                SqlError::new(code::GENERATED, message).hint("The database fills in this column.")
+            );
+        }
+        targets.push(index);
+    }
+    let all_columns = targets.is_empty();
+    if all_columns {
+        targets = (0..table.columns.len())
+            .filter(|i| !table.columns[*i].generated)
+            .collect();
+    }
+
+    let Some(source) = &insert.source else {
+        return Err(SqlError::unsupported("INSERT without VALUES"));
+    };
+    let SetExpr::Values(values) = &*source.body else {
+        return Err(SqlError::unsupported("INSERT … SELECT"));
+    };
+    let mut blank = blank_query("VALUES (1)");
+    blank.body.clone_from(&source.body);
+    if blank != **source {
+        return Err(unsupported_clause(insert));
+    }
+    let mut binder = Binder {
+        params,
+        table: None,
+        table_name: name.clone(),
+        grouping: None,
+    };
+    let mut rows = Vec::new();
+    for values in &values.rows {
+        let values = &values.content;
+        if values.len() > targets.len() || values.len() < targets.len() && !all_columns {
+            let more = if values.len() > targets.len() {
+                "expressions than target columns"
+            } else {
+                "target columns than expressions"
+            };
+            return Err(SqlError::new(
+                code::SYNTAX,
+                format!("INSERT has more {more}"),
+            ));
+        }
+        let mut row: Vec<Option<Expr>> = table.columns.iter().map(default_value).collect();
+        for (value, index) in values.iter().zip(&targets) {
+            if is_default(value) {
+                continue;
+            }
+            let column = &table.columns[*index];
+            let bound = binder.bind(value)?;
+            let expr = binder.convert(bound, column.ty, true).map_err(|mut e| {
+                if e.code == code::TYPE_MISMATCH {
+                    e.message = format!("column \"{}\": {}", column.name, e.message);
+                }
+                e
+            })?;
+            row[*index] = Some(expr);
+        }
+        rows.push(row);
+    }
+
+    let skip_existing = match &insert.on {
+        None => false,
+        Some(ast::OnInsert::OnConflict(conflict)) => {
+            if conflict.action != ast::OnConflictAction::DoNothing {
+                return Err(SqlError::unsupported("ON CONFLICT DO UPDATE"));
+            }
+            match &conflict.conflict_target {
+                None => {}
+                Some(ast::ConflictTarget::Columns {
+                    columns,
+                    predicate: None,
+                }) => {
+                    let mut named: Vec<_> =
+                        columns.iter().map(|c| table.column(&name_of(c))).collect();
+                    let mut key: Vec<_> = table.key.iter().map(|i| Some(*i)).collect();
+                    named.sort();
+                    key.sort();
+                    if named != key {
+                        let message = "ON CONFLICT must name the columns of the primary key";
+                        return Err(SqlError::new(code::BAD_REFERENCE, message));
+                    }
+                }
+                Some(_) => return Err(unsupported_clause(insert)),
+            }
+            true
+        }
+        Some(_) => return Err(unsupported_clause(insert)),
+    };
+
+    let returning = match &insert.returning {
+        None => None,
+        Some(items) => {
+            binder.table = Some(&table);
+            let mut returning = Returning {
+                output: Vec::new(),
+                columns: Vec::new(),
+            };
+            for (e, name) in expand_wildcards(items, &binder)? {
+                let (expr, ty) = binder.bind_output(&e)?;
+                returning.output.push(expr);
+                returning.columns.push(OutputColumn { name, ty });
+            }
+            // The database only knows these after the commit, which can be much later.
+            let generated = ast::visit_expressions(items, |e| match e {
+                Ast::Identifier(name) => check_generated(&table, name),
+                Ast::CompoundIdentifier(parts) => match parts.last() {
+                    Some(name) => check_generated(&table, name),
+                    None => ControlFlow::Continue(()),
+                },
+                _ => ControlFlow::Continue(()),
+            });
+            let wildcard = items.iter().any(|i| {
+                matches!(
+                    i,
+                    SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+                )
+            });
+            if generated.is_break() || wildcard && table.columns.iter().any(|c| c.generated) {
+                return Err(SqlError::unsupported(
+                    "RETURNING with a column that the database fills in",
+                )
+                .hint("Name the columns you inserted, and read the others with SELECT."));
+            }
+            Some(returning)
+        }
+    };
+    Ok(Insert {
+        table,
+        rows,
+        skip_existing,
+        returning,
+    })
+}
+
+fn check_generated(table: &Table, name: &Ident) -> ControlFlow<()> {
+    match table.column(&name_of(name)) {
+        Some(index) if table.columns[index].generated => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    }
+}
+
+fn is_default(e: &Ast) -> bool {
+    matches!(e, Ast::Identifier(name) if name.quote_style.is_none() && name_of(name) == "default")
+}
+
+fn default_value(column: &Column) -> Option<Expr> {
+    if column.generated {
+        return None;
+    }
+    Some(match &column.default {
+        None => Expr::Const(Value::Null),
+        Some(Default::Constant(value)) => Expr::Const(value.clone()),
+        Some(Default::Now) => Expr::Call(Function::Now, Vec::new()),
+        Some(Default::UuidV7) => Expr::Call(Function::UuidV7, Vec::new()),
+        Some(Default::UuidV4) => Expr::Call(Function::UuidV4, Vec::new()),
+    })
+}
+
+fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlError> {
+    let mut understood = match parse("CREATE TABLE t (a int)").map(|mut s| s.pop()) {
+        Ok(Some(Sql::CreateTable(create))) => create,
+        other => unreachable!("{other:?}"),
+    };
+    understood.name.clone_from(&create.name);
+    understood.columns.clone_from(&create.columns);
+    understood.constraints.clone_from(&create.constraints);
+    understood.if_not_exists = create.if_not_exists;
+    if understood != *create {
+        return Err(unsupported_clause(create));
+    }
+    let (schema, name) = split_name(&create.name)?;
+    if schema.as_deref().is_some_and(|s| s != "public") {
+        return Err(SqlError::unsupported("a schema other than public"));
+    }
+    check_name(&name)?;
+    let bad = |message: String| SqlError::new(code::BAD_TABLE, message);
+
+    let mut columns: Vec<Column> = Vec::new();
+    let mut keys: Vec<Vec<usize>> = Vec::new();
+    for def in &create.columns {
+        let column = name_of(&def.name);
+        check_name(&column)?;
+        if columns.iter().any(|c| c.name == column) {
+            let message = format!("column \"{column}\" specified more than once");
+            return Err(SqlError::new(code::DUPLICATE_COLUMN, message));
+        }
+        let (ty, limit) = column_type(&def.data_type)?;
+        let mut new = Column {
+            name: column,
+            ty,
+            limit,
+            not_null: false,
+            default: None,
+            generated: false,
+        };
+        for option in &def.options {
+            match &option.option {
+                ColumnOption::Null => {}
+                ColumnOption::NotNull => new.not_null = true,
+                ColumnOption::Default(e) => new.default = plan_default(e, &new)?,
+                ColumnOption::PrimaryKey(key) => {
+                    check_key(key)?;
+                    keys.push(vec![columns.len()]);
+                }
+                option => return Err(unsupported_constraint(option)),
+            }
+        }
+        columns.push(new);
+    }
+    for constraint in &create.constraints {
+        let TableConstraint::PrimaryKey(key) = constraint else {
+            return Err(unsupported_constraint(constraint));
+        };
+        check_key(key)?;
+        let mut indexes = Vec::new();
+        for column in &key.columns {
+            let Ast::Identifier(name) = &column.column.expr else {
+                return Err(unsupported_constraint(constraint));
+            };
+            let plain = column.operator_class.is_none()
+                && column.column.options == ast::OrderByOptions::default()
+                && column.column.with_fill.is_none();
+            if !plain {
+                return Err(unsupported_constraint(constraint));
+            }
+            let name = name_of(name);
+            let index = columns.iter().position(|c| c.name == name).ok_or_else(|| {
+                let message = format!("column \"{name}\" named in key does not exist");
+                SqlError::new(code::NO_COLUMN, message)
+            })?;
+            if indexes.contains(&index) {
+                let message = format!("column \"{name}\" appears twice in primary key constraint");
+                return Err(SqlError::new(code::DUPLICATE_COLUMN, message));
+            }
+            indexes.push(index);
+        }
+        keys.push(indexes);
+    }
+    let key = match keys.as_slice() {
+        [key] => key.clone(),
+        [] => {
+            return Err(bad(format!("table \"{name}\" needs a primary key"))
+                .hint("For example: id uuid PRIMARY KEY DEFAULT uuidv7()"));
+        }
+        _ => {
+            return Err(bad(format!(
+                "multiple primary keys for table \"{name}\" are not allowed"
+            )));
+        }
+    };
+    for index in &key {
+        columns[*index].not_null = true;
+    }
+    Ok(Plan::CreateTable {
+        table: Arc::new(Table {
+            id: TableId::User(0), // The number is known once the table has been made.
+            name,
+            columns,
+            key,
+        }),
+        if_not_exists: create.if_not_exists,
+    })
+}
+
+fn check_name(name: &str) -> Result<(), SqlError> {
+    if name.is_empty() || name.len() > 63 || name.contains('\0') {
+        let message = format!("the name \"{name}\" must have 1 to 63 bytes");
+        return Err(SqlError::new("42622", message));
+    }
+    Ok(())
+}
+
+fn check_key(key: &ast::PrimaryKeyConstraint) -> Result<(), SqlError> {
+    let plain = key.index_name.is_none()
+        && key.index_type.is_none()
+        && key.include.is_empty()
+        && key.index_options.is_empty()
+        && key.characteristics.is_none();
+    if plain {
+        Ok(())
+    } else {
+        Err(unsupported_constraint(key))
+    }
+}
+
+fn unsupported_constraint(constraint: &impl std::fmt::Display) -> SqlError {
+    SqlError::unsupported(format!("the constraint {constraint}"))
+        .hint("The constraints are PRIMARY KEY, NOT NULL and DEFAULT.")
+}
+
+fn plan_default(e: &Ast, column: &Column) -> Result<Option<Default>, SqlError> {
+    let mut params = Vec::new();
+    let mut binder = Binder {
+        params: &mut params,
+        table: None,
+        table_name: String::new(),
+        grouping: None,
+    };
+    let bound = binder.bind(e)?;
+    let expr = binder.convert(bound, column.ty, true)?;
+    Ok(Some(match expr {
+        Expr::Call(Function::Now, _) => Default::Now,
+        Expr::Call(Function::UuidV7, _) => Default::UuidV7,
+        Expr::Call(Function::UuidV4, _) => Default::UuidV4,
+        expr => match expr.constant() {
+            Some(value) => match column.check(value?)? {
+                Value::Null => return Ok(None),
+                value => Default::Constant(value),
+            },
+            None => return Err(SqlError::unsupported(format!("the default {e}"))),
+        },
+    }))
+}

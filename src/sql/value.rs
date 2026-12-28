@@ -1,0 +1,604 @@
+//! SQL types and values, with their text, binary and stored forms.
+
+use std::cmp::Ordering;
+use std::fmt::{self, Write as _};
+
+use bigdecimal::num_bigint::{BigInt, Sign};
+use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive, Zero};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Timelike};
+use uuid::Uuid;
+
+use super::error::{SqlError, code};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Type {
+    Bool,
+    Int2,
+    Int4,
+    Int8,
+    Numeric,
+    Text,
+    Uuid,
+    Timestamptz,
+}
+
+impl Type {
+    pub(crate) const ALL: [Self; 8] = [
+        Self::Bool,
+        Self::Int2,
+        Self::Int4,
+        Self::Int8,
+        Self::Numeric,
+        Self::Text,
+        Self::Uuid,
+        Self::Timestamptz,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Bool => "boolean",
+            Self::Int2 => "smallint",
+            Self::Int4 => "integer",
+            Self::Int8 => "bigint",
+            Self::Numeric => "numeric",
+            Self::Text => "text",
+            Self::Uuid => "uuid",
+            Self::Timestamptz => "timestamp with time zone",
+        }
+    }
+
+    pub(crate) fn is_integer(self) -> bool {
+        self.integer_range().is_some()
+    }
+
+    pub(crate) fn is_number(self) -> bool {
+        self.is_integer() || self == Self::Numeric
+    }
+
+    fn integer_range(self) -> Option<(i64, i64)> {
+        match self {
+            Self::Int2 => Some((i16::MIN.into(), i16::MAX.into())),
+            Self::Int4 => Some((i32::MIN.into(), i32::MAX.into())),
+            Self::Int8 => Some((i64::MIN, i64::MAX)),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Type {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Values of all integer types are `Int`. The type itself is known from the context.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Numeric(BigDecimal),
+    Text(String),
+    Uuid(Uuid),
+    /// Microseconds since the Unix epoch.
+    Timestamptz(i64),
+}
+
+impl From<u128> for Value {
+    fn from(n: u128) -> Self {
+        Self::Numeric(BigDecimal::from(n))
+    }
+}
+
+impl Value {
+    pub(crate) fn is_null(&self) -> bool {
+        *self == Self::Null
+    }
+
+    /// A timestamp from the ledger, which counts nanoseconds.
+    pub(crate) fn from_nanos(nanos: u64) -> Self {
+        Self::Timestamptz((nanos / 1_000) as i64)
+    }
+
+    /// Orders two values of the same type. Nulls come last. Text is ordered by its bytes.
+    pub(crate) fn order(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Null, Self::Null) => Ordering::Equal,
+            (Self::Null, _) => Ordering::Greater,
+            (_, Self::Null) => Ordering::Less,
+            (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
+            (Self::Int(a), Self::Int(b)) => a.cmp(b),
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            (Self::Text(a), Self::Text(b)) => a.cmp(b),
+            (Self::Uuid(a), Self::Uuid(b)) => a.cmp(b),
+            (Self::Timestamptz(a), Self::Timestamptz(b)) => a.cmp(b),
+            _ => unreachable!("{self:?} and {other:?} have different types"),
+        }
+    }
+
+    /// Reads the text form of a value.
+    pub(crate) fn parse(text: &str, ty: Type) -> Result<Self, SqlError> {
+        let invalid = || {
+            let message = format!("invalid input syntax for type {ty}: \"{text}\"");
+            SqlError::new(code::INVALID_TEXT, message)
+        };
+        let trimmed = text.trim();
+        Ok(match ty {
+            Type::Text => Self::Text(checked_text(text)?.into()),
+            Type::Bool => match trimmed.to_ascii_lowercase().as_str() {
+                "t" | "true" | "y" | "yes" | "on" | "1" => Self::Bool(true),
+                "f" | "false" | "n" | "no" | "off" | "0" => Self::Bool(false),
+                _ => return Err(invalid()),
+            },
+            Type::Int2 | Type::Int4 | Type::Int8 => {
+                let digits = trimmed.strip_prefix(['-', '+']).unwrap_or(trimmed);
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(invalid());
+                }
+                let n = trimmed.parse().map_err(|_| out_of_range(ty))?;
+                integer(n, ty)?
+            }
+            Type::Numeric => Self::Numeric(parse_numeric(trimmed).ok_or_else(invalid)??),
+            Type::Uuid => Self::Uuid(trimmed.parse().map_err(|_| invalid())?),
+            Type::Timestamptz => Self::Timestamptz(
+                parse_timestamp(trimmed)
+                    .ok_or_else(|| SqlError::new(code::INVALID_DATETIME, invalid().message))?,
+            ),
+        })
+    }
+
+    /// Converts between types. `from` is the type of this value.
+    pub(crate) fn cast(self, from: Type, to: Type) -> Result<Self, SqlError> {
+        Ok(match (self, to) {
+            (Self::Null, _) => Self::Null,
+            (value, _) if from == to => value,
+            (Self::Int(n), Type::Numeric) => Self::Numeric(n.into()),
+            (Self::Int(n), Type::Bool) if from == Type::Int4 => Self::Bool(n != 0),
+            (Self::Int(n), to) if to.is_integer() => integer(n, to)?,
+            (Self::Bool(b), Type::Int4) => Self::Int(b.into()),
+            (Self::Numeric(n), to) if to.is_integer() => {
+                let n = n.with_scale_round(0, RoundingMode::HalfUp);
+                integer(n.to_i64().ok_or_else(|| out_of_range(to))?, to)?
+            }
+            (Self::Text(text), to) => Self::parse(&text, to)?,
+            (value, Type::Text) => Self::Text(match value {
+                Self::Bool(b) => b.to_string(),
+                value => value.to_string(),
+            }),
+            _ => {
+                let message = format!("cannot cast type {from} to {to}");
+                return Err(SqlError::new(code::NO_FUNCTION, message));
+            }
+        })
+    }
+
+    /// Whether [`cast`](Self::cast) has a conversion between these types.
+    pub(crate) fn can_cast(from: Type, to: Type) -> bool {
+        from == to
+            || from == Type::Text
+            || to == Type::Text
+            || from.is_number() && to.is_number()
+            || matches!(
+                (from, to),
+                (Type::Int4, Type::Bool) | (Type::Bool, Type::Int4)
+            )
+    }
+
+    /// The format of the binary protocol. Not for nulls, which have no bytes.
+    pub(crate) fn to_binary(&self, ty: Type, out: &mut Vec<u8>) {
+        match self {
+            Self::Null => {}
+            Self::Bool(b) => out.push((*b).into()),
+            Self::Int(n) => match ty {
+                Type::Int2 => out.extend((*n as i16).to_be_bytes()),
+                Type::Int4 => out.extend((*n as i32).to_be_bytes()),
+                _ => out.extend(n.to_be_bytes()),
+            },
+            Self::Numeric(n) => numeric_to_binary(n, out),
+            Self::Text(text) => out.extend(text.as_bytes()),
+            Self::Uuid(id) => out.extend(id.as_bytes()),
+            Self::Timestamptz(t) => out.extend((t - POSTGRES_EPOCH).to_be_bytes()),
+        }
+    }
+
+    pub(crate) fn from_binary(bytes: &[u8], ty: Type) -> Result<Self, SqlError> {
+        let value = match ty {
+            Type::Bool => match bytes {
+                [b] => Some(Self::Bool(*b != 0)),
+                _ => None,
+            },
+            Type::Int2 => bytes
+                .try_into()
+                .ok()
+                .map(|b| Self::Int(i16::from_be_bytes(b).into())),
+            Type::Int4 => bytes
+                .try_into()
+                .ok()
+                .map(|b| Self::Int(i32::from_be_bytes(b).into())),
+            Type::Int8 => bytes
+                .try_into()
+                .ok()
+                .map(|b| Self::Int(i64::from_be_bytes(b))),
+            Type::Numeric => match numeric_from_binary(bytes) {
+                Some(n) => Some(Self::Numeric(check_numeric(n)?)),
+                None => None,
+            },
+            Type::Text => match std::str::from_utf8(bytes) {
+                Ok(text) => Some(Self::Text(checked_text(text)?.into())),
+                Err(_) => None,
+            },
+            Type::Uuid => Uuid::from_slice(bytes).ok().map(Self::Uuid),
+            Type::Timestamptz => bytes
+                .try_into()
+                .ok()
+                .and_then(|b| i64::from_be_bytes(b).checked_add(POSTGRES_EPOCH))
+                .filter(|t| DateTime::from_timestamp_micros(*t).is_some())
+                .map(Self::Timestamptz),
+        };
+        value.ok_or_else(|| {
+            let message = format!("invalid binary value for type {ty}");
+            SqlError::new(code::INVALID_BINARY, message)
+        })
+    }
+
+    /// The form in which rows are stored. It can be read back without the type.
+    pub(crate) fn store(&self, out: &mut Vec<u8>) {
+        let mut put = |tag, bytes: &[u8]| {
+            out.push(tag);
+            out.extend((bytes.len() as u32).to_le_bytes());
+            out.extend(bytes);
+        };
+        match self {
+            Self::Null => out.push(0),
+            Self::Bool(b) => out.extend([1, (*b).into()]),
+            Self::Int(n) => {
+                out.push(2);
+                out.extend(n.to_le_bytes());
+            }
+            Self::Numeric(n) => {
+                let (digits, scale) = n.as_bigint_and_exponent();
+                let mut bytes = (scale as i32).to_le_bytes().to_vec();
+                bytes.extend(digits.to_signed_bytes_le());
+                put(3, &bytes);
+            }
+            Self::Text(text) => put(4, text.as_bytes()),
+            Self::Uuid(id) => {
+                out.push(5);
+                out.extend(id.as_bytes());
+            }
+            Self::Timestamptz(t) => {
+                out.push(6);
+                out.extend(t.to_le_bytes());
+            }
+        }
+    }
+
+    /// Takes one stored value off the front of `input`.
+    pub(crate) fn load(input: &mut &[u8]) -> Option<Self> {
+        fn take<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
+            let (head, rest) = input.split_first_chunk::<N>()?;
+            *input = rest;
+            Some(*head)
+        }
+        fn bytes<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
+            let len = u32::from_le_bytes(take(input)?);
+            let (head, rest) = input.split_at_checked(len as usize)?;
+            *input = rest;
+            Some(head)
+        }
+        Some(match take(input)? {
+            [0] => Self::Null,
+            [1] => Self::Bool(take::<1>(input)? != [0]),
+            [2] => Self::Int(i64::from_le_bytes(take(input)?)),
+            [3] => {
+                let mut bytes = bytes(input)?;
+                let scale = i32::from_le_bytes(take(&mut bytes)?);
+                let digits = BigInt::from_signed_bytes_le(bytes);
+                Self::Numeric(BigDecimal::new(digits, scale.into()))
+            }
+            [4] => Self::Text(std::str::from_utf8(bytes(input)?).ok()?.into()),
+            [5] => Self::Uuid(Uuid::from_bytes(take(input)?)),
+            [6] => Self::Timestamptz(i64::from_le_bytes(take(input)?)),
+            _ => return None,
+        })
+    }
+}
+
+/// Writes the text form that Postgres uses. Timestamps are in UTC.
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Null => Ok(()),
+            Self::Bool(b) => f.write_str(if *b { "t" } else { "f" }),
+            Self::Int(n) => n.fmt(f),
+            Self::Numeric(n) => f.write_str(&n.to_plain_string()),
+            Self::Text(text) => f.write_str(text),
+            Self::Uuid(id) => id.fmt(f),
+            Self::Timestamptz(t) => {
+                let Some(t) = DateTime::from_timestamp_micros(*t) else {
+                    return f.write_str("out of range");
+                };
+                write!(f, "{}", t.format("%Y-%m-%d %H:%M:%S"))?;
+                let micros = t.nanosecond() / 1_000;
+                if micros != 0 {
+                    let digits = format!("{micros:06}");
+                    write!(f, ".{}", digits.trim_end_matches('0'))?;
+                }
+                f.write_str("+00")
+            }
+        }
+    }
+}
+
+/// 2000-01-01, from which the binary protocol counts.
+const POSTGRES_EPOCH: i64 = 946_684_800_000_000;
+
+pub(crate) fn out_of_range(ty: Type) -> SqlError {
+    SqlError::new(code::OUT_OF_RANGE, format!("{ty} out of range"))
+}
+
+pub(crate) fn integer(n: i64, ty: Type) -> Result<Value, SqlError> {
+    let (min, max) = ty.integer_range().expect("an integer type");
+    if n < min || n > max {
+        return Err(out_of_range(ty));
+    }
+    Ok(Value::Int(n))
+}
+
+/// Postgres can't store a zero byte in text, and its protocol uses one to end strings.
+fn checked_text(text: &str) -> Result<&str, SqlError> {
+    if text.contains('\0') {
+        let message = "text can't contain a zero byte";
+        return Err(SqlError::new(code::INVALID_TEXT, message));
+    }
+    Ok(text)
+}
+
+/// The most decimal places of a numeric, as in Postgres.
+pub(crate) const MAX_SCALE: i64 = 16_383;
+
+/// The limits of Postgres: 131,072 digits before the decimal point and 16,383 after it.
+///
+/// Without them, a few bytes such as `1e999999999` could ask for a gigabyte of zeros.
+pub(crate) fn check_numeric(n: BigDecimal) -> Result<BigDecimal, SqlError> {
+    let scale = n.fractional_digit_count();
+    if scale > MAX_SCALE || n.digits() as i64 - scale > 131_072 {
+        return Err(out_of_range(Type::Numeric));
+    }
+    Ok(if scale < 0 { n.with_scale(0) } else { n })
+}
+
+fn parse_numeric(text: &str) -> Option<Result<BigDecimal, SqlError>> {
+    let allowed = |b: u8| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.' | b'e' | b'E');
+    if !text.bytes().all(allowed) || !text.bytes().any(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // An exponent that doesn't fit would fail to parse, but its syntax is fine.
+    if let Some((_, exponent)) = text.split_once(['e', 'E'])
+        && exponent.trim_start_matches(['+', '-', '0']).len() > 6
+        && exponent[1..].bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some(Err(out_of_range(Type::Numeric)));
+    }
+    Some(check_numeric(text.parse().ok()?))
+}
+
+fn parse_timestamp(text: &str) -> Option<i64> {
+    // `Z` and offsets without minutes, such as `+00`, need a form that chrono reads.
+    let text = text.replacen(['T', 't'], " ", 1);
+    let text = text
+        .strip_suffix(['Z', 'z'])
+        .map_or(text.clone(), |t| format!("{}+00", t.trim()));
+    let text = match text.rfind(['+', '-']) {
+        Some(at) if at > 10 && text.len() - at == 3 => format!("{text}:00"),
+        _ => text,
+    };
+    for format in ["%Y-%m-%d %H:%M:%S%.f%#z", "%Y-%m-%d %H:%M:%S%.f %#z"] {
+        if let Ok(t) = DateTime::parse_from_str(&text, format) {
+            return Some(t.timestamp_micros());
+        }
+    }
+    for format in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M"] {
+        if let Ok(t) = NaiveDateTime::parse_from_str(&text, format) {
+            return Some(t.and_utc().timestamp_micros());
+        }
+    }
+    let date = NaiveDate::parse_from_str(&text, "%Y-%m-%d").ok()?;
+    Some(date.and_hms_opt(0, 0, 0)?.and_utc().timestamp_micros())
+}
+
+/// The binary form is a list of digits in base 10,000, aligned to the decimal point.
+fn numeric_to_binary(n: &BigDecimal, out: &mut Vec<u8>) {
+    let text = n.abs().to_plain_string();
+    let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
+    let mut digits = String::new();
+    let _ = write!(
+        digits,
+        "{whole:0>width$}",
+        width = whole.len().div_ceil(4) * 4
+    );
+    let whole_groups = digits.len() / 4;
+    let _ = write!(
+        digits,
+        "{fraction:0<width$}",
+        width = fraction.len().div_ceil(4) * 4
+    );
+    let groups: Vec<i16> = digits
+        .as_bytes()
+        .chunks(4)
+        .map(|c| c.iter().fold(0, |n, d| n * 10 + i16::from(d - b'0')))
+        .collect();
+    let leading = groups.iter().take_while(|g| **g == 0).count();
+    let trailing = groups.iter().rev().take_while(|g| **g == 0).count();
+    let used = groups.get(leading..groups.len() - trailing).unwrap_or(&[]);
+    let weight = if used.is_empty() {
+        0
+    } else {
+        whole_groups as i16 - leading as i16 - 1
+    };
+    let sign: u16 = if n.sign() == Sign::Minus { 0x4000 } else { 0 };
+    out.extend((used.len() as i16).to_be_bytes());
+    out.extend(weight.to_be_bytes());
+    out.extend(sign.to_be_bytes());
+    out.extend((fraction.len() as i16).to_be_bytes());
+    for group in used {
+        out.extend(group.to_be_bytes());
+    }
+}
+
+fn numeric_from_binary(bytes: &[u8]) -> Option<BigDecimal> {
+    let (words, rest) = bytes.as_chunks::<2>();
+    if !rest.is_empty() {
+        return None;
+    }
+    let mut words = words.iter().map(|b| i16::from_be_bytes(*b));
+    let count = words.next()?;
+    let weight = i64::from(words.next()?);
+    let sign = words.next()?;
+    let scale = i64::from(words.next()?);
+    let groups: Vec<i16> = words.collect();
+    let valid = groups.len() == usize::try_from(count).ok()?
+        && groups.iter().all(|g| (0..10_000).contains(g))
+        && matches!(sign, 0 | 0x4000) // NaN and infinity have other values.
+        && scale >= 0;
+    if !valid {
+        return None;
+    }
+    let mut digits = String::from(if sign == 0 { "0" } else { "-0" });
+    for group in &groups {
+        let _ = write!(digits, "{group:04}");
+    }
+    let exponent = (groups.len() as i64 - 1 - weight) * 4;
+    let n = BigDecimal::new(digits.parse().ok()?, exponent);
+    if n.is_zero() {
+        return Some(BigDecimal::new(0.into(), scale));
+    }
+    Some(n.with_scale(scale))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(text: &str, ty: Type) -> Value {
+        Value::parse(text, ty).unwrap()
+    }
+
+    #[test]
+    fn every_form_of_a_value_can_be_read_back() {
+        let max = u128::MAX.to_string();
+        let samples = [
+            (Type::Bool, vec!["t", "f"]),
+            (Type::Int2, vec!["-32768", "32767"]),
+            (Type::Int4, vec!["-2147483648", "0"]),
+            (
+                Type::Int8,
+                vec!["-9223372036854775808", "9223372036854775807"],
+            ),
+            (
+                Type::Numeric,
+                vec![
+                    "0",
+                    "0.00",
+                    "1",
+                    "-1",
+                    "10000",
+                    "9999",
+                    "123456789",
+                    "0.0001",
+                    "0.00001",
+                    "-12.50",
+                    "100000000",
+                    "10000.0001",
+                    "1.10",
+                    &max,
+                ],
+            ),
+            (Type::Text, vec!["", "naïve ☃"]),
+            (Type::Uuid, vec!["01941f29-7c00-7aaa-bfff-ffffffffffff"]),
+            (
+                Type::Timestamptz,
+                vec![
+                    "2026-12-28 05:55:38+00",
+                    "1969-12-31 23:59:59.5+00",
+                    "2026-12-28 05:55:38.000001+00",
+                ],
+            ),
+        ];
+        for (ty, texts) in samples {
+            for text in texts {
+                let value = parse(text, ty);
+                assert_eq!(value.to_string(), text);
+                let mut binary = Vec::new();
+                value.to_binary(ty, &mut binary);
+                let back = Value::from_binary(&binary, ty).unwrap();
+                assert_eq!(back.to_string(), text, "{binary:?}");
+                let mut stored = Vec::new();
+                value.store(&mut stored);
+                let mut input = stored.as_slice();
+                let back = Value::load(&mut input).unwrap();
+                assert_eq!(back.to_string(), text);
+                assert!(input.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn numeric_has_the_binary_form_of_postgres() {
+        let binary = |text| {
+            let mut out = Vec::new();
+            parse(text, Type::Numeric).to_binary(Type::Numeric, &mut out);
+            let words = out.chunks(2).map(|b| i16::from_be_bytes([b[0], b[1]]));
+            words.collect::<Vec<_>>()
+        };
+        // Number of digits, weight, sign and scale, then the digits.
+        assert_eq!(binary("0"), [0, 0, 0, 0]);
+        assert_eq!(binary("12345.6"), [3, 1, 0, 1, 1, 2345, 6000]);
+        assert_eq!(binary("-0.00012"), [2, -1, 0x4000, 5, 1, 2000]);
+        assert_eq!(binary("50000000"), [1, 1, 0, 0, 5000]);
+    }
+
+    #[test]
+    fn timestamps_are_read_in_common_forms() {
+        for text in [
+            "2026-12-28T05:55:38Z",
+            "2026-12-28 05:55:38",
+            "2026-12-28 05:55:38.000+00:00",
+            "2026-12-28 11:25:38+05:30",
+            "2026-12-28 07:55:38 +02",
+        ] {
+            let value = parse(text, Type::Timestamptz);
+            assert_eq!(value.to_string(), "2026-12-28 05:55:38+00", "{text}");
+        }
+        let date = parse("2026-12-28", Type::Timestamptz);
+        assert_eq!(date.to_string(), "2026-12-28 00:00:00+00");
+    }
+
+    #[test]
+    fn bad_text_is_refused() {
+        for (text, ty, code) in [
+            ("1.5", Type::Int4, code::INVALID_TEXT),
+            ("", Type::Int4, code::INVALID_TEXT),
+            ("40000", Type::Int2, code::OUT_OF_RANGE),
+            ("99999999999999999999", Type::Int8, code::OUT_OF_RANGE),
+            ("abc", Type::Numeric, code::INVALID_TEXT),
+            ("NaN", Type::Numeric, code::INVALID_TEXT),
+            ("1e999999999", Type::Numeric, code::OUT_OF_RANGE),
+            ("1e999999999999999999999", Type::Numeric, code::OUT_OF_RANGE),
+            ("1e-20000", Type::Numeric, code::OUT_OF_RANGE),
+            ("e", Type::Numeric, code::INVALID_TEXT),
+            ("1e", Type::Numeric, code::INVALID_TEXT),
+            ("maybe", Type::Bool, code::INVALID_TEXT),
+            ("123", Type::Uuid, code::INVALID_TEXT),
+            ("yesterday", Type::Timestamptz, code::INVALID_DATETIME),
+            ("a\0b", Type::Text, code::INVALID_TEXT),
+        ] {
+            assert_eq!(Value::parse(text, ty).unwrap_err().code, code, "{text}");
+        }
+        for ty in Type::ALL {
+            if ty != Type::Text {
+                assert!(Value::from_binary(&[1, 2, 3], ty).is_err());
+            }
+        }
+    }
+}

@@ -4,11 +4,12 @@
 //! requests and recovery share `apply`, so a restart always rebuilds the balances that clients saw.
 
 use std::collections::{BTreeMap, HashMap, HashSet, hash_map};
+use std::sync::Arc;
 
 use crate::record::{Attempt, Entry, Key, Lsn, Record};
 use crate::types::{
     Account, AccountBalance, AccountId, BalanceLimit, Duplicate, LedgerCode, PostedTransfer,
-    Reject, ShardId, ShardSummary, Totals, Transfer, TransferId, Write,
+    Reject, RowKey, ShardId, ShardSummary, Totals, Transfer, TransferId, Write,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +47,20 @@ pub(crate) struct Checked {
     pub ledgers: Vec<(usize, LedgerCode)>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Row {
+    pub value: Arc<[u8]>,
+    pub posted_at: u64,
+}
+
+/// A table definition. Its position in [`State::tables`] is its number.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Table {
+    pub name: Arc<str>,
+    pub definition: Arc<[u8]>,
+    pub posted_at: u64,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct State {
     shard: ShardId,
@@ -53,6 +68,9 @@ pub(crate) struct State {
     accounts: HashMap<AccountId, AccountBalance>,
     /// Transfers with an account or their id on this shard.
     transfers: HashMap<TransferId, PostedTransfer>,
+    /// Rows of ordinary tables, by table.
+    rows: HashMap<u32, HashMap<RowKey, Row>>,
+    tables: Vec<Table>,
     holds: HashMap<Attempt, Hold>,
     /// The keys that the holds are about to write.
     held_keys: HashMap<Key, Attempt>,
@@ -67,6 +85,8 @@ impl State {
             shard_count,
             accounts: HashMap::new(),
             transfers: HashMap::new(),
+            rows: HashMap::new(),
+            tables: Vec::new(),
             holds: HashMap::new(),
             held_keys: HashMap::new(),
             committed: HashMap::new(),
@@ -86,8 +106,8 @@ impl State {
         self.holds.get(&attempt)
     }
 
-    pub fn holder(&self, key: Key) -> Option<Attempt> {
-        self.held_keys.get(&key).copied()
+    pub fn holder(&self, key: &Key) -> Option<Attempt> {
+        self.held_keys.get(key).copied()
     }
 
     /// Undecided transactions. The order is fixed, so that a simulation can be repeated.
@@ -115,6 +135,34 @@ impl State {
         }
     }
 
+    pub fn accounts(&self) -> impl Iterator<Item = &AccountBalance> {
+        self.accounts.values()
+    }
+
+    /// Every transfer with a part on this shard.
+    pub fn transfers(&self) -> impl Iterator<Item = &PostedTransfer> {
+        self.transfers.values()
+    }
+
+    /// The transfers whose id belongs to this shard. Over all shards, that is each transfer once.
+    pub fn own_transfers(&self) -> impl Iterator<Item = &PostedTransfer> {
+        self.transfers()
+            .filter(|t| t.transfer.id.shard(self.shard_count) == self.shard)
+    }
+
+    pub fn row(&self, key: &RowKey) -> Option<&Row> {
+        self.rows.get(&key.table)?.get(key)
+    }
+
+    pub fn rows(&self, table: u32) -> impl Iterator<Item = &Row> {
+        self.rows.get(&table).into_iter().flat_map(HashMap::values)
+    }
+
+    /// All tables, on shard 0. Other shards have none.
+    pub fn tables(&self) -> &[Table] {
+        &self.tables
+    }
+
     fn is_here(&self, id: AccountId) -> bool {
         id.shard(self.shard_count) == self.shard
     }
@@ -140,7 +188,7 @@ impl State {
                 }
                 Err(reject) => return Err(Problem::Rejected(index, reject)),
             }
-            if let Some(attempt) = self.holder(write.key()) {
+            if let Some(attempt) = self.holder(&write.key()) {
                 return Err(Problem::HeldBy(attempt));
             }
             match write {
@@ -153,6 +201,7 @@ impl State {
                     let ledger = ledger.map_err(|r| Problem::Rejected(index, r))?;
                     checked.ledgers.extend(ledger.map(|l| (index, l)));
                 }
+                Write::InsertRow { .. } | Write::CreateTable { .. } => {}
             }
         }
         Ok(checked)
@@ -171,6 +220,12 @@ impl State {
                 Some(_) => Err(Reject::TransferConflict(transfer.id)),
                 None => Ok(None),
             },
+            // What a row or a table contains is up to the SQL layer. Here only the key counts.
+            Write::InsertRow { key, .. } => Ok(self.row(key).map(|r| r.posted_at)),
+            Write::CreateTable { name, .. } => {
+                let table = self.tables.iter().find(|t| t.name == *name);
+                Ok(table.map(|t| t.posted_at))
+            }
         }
     }
 
@@ -231,6 +286,23 @@ impl State {
                     };
                     self.transfers.insert(transfer.id, new).is_some()
                 }
+                Write::InsertRow { key, value } => {
+                    let row = Row {
+                        value: value.clone(),
+                        posted_at: at,
+                    };
+                    let table = self.rows.entry(key.table).or_default();
+                    table.insert(key.clone(), row).is_some()
+                }
+                Write::CreateTable { name, definition } => {
+                    let known = self.existing(write).is_ok_and(|at| at.is_some());
+                    self.tables.push(Table {
+                        name: name.clone(),
+                        definition: definition.clone(),
+                        posted_at: at,
+                    });
+                    known
+                }
             };
             if replaced {
                 return Err(format!("{:?} was written twice", write.key()));
@@ -288,7 +360,7 @@ impl State {
             .iter()
             .filter_map(|w| match w {
                 Write::OpenAccount(account) => Some(account.id),
-                Write::Transfer(_) => None,
+                _ => None,
             })
             .collect();
         for write in writes {
@@ -342,16 +414,6 @@ impl State {
             .and_then(|()| posted.checked_add(*pending))
             .map(drop)
             .ok_or_else(|| format!("the balance of account {id} is out of range"))
-    }
-
-    #[cfg(test)]
-    pub fn accounts(&self) -> impl Iterator<Item = &AccountBalance> {
-        self.accounts.values()
-    }
-
-    #[cfg(test)]
-    pub fn transfers(&self) -> impl Iterator<Item = &PostedTransfer> {
-        self.transfers.values()
     }
 }
 
@@ -496,7 +558,10 @@ mod tests {
                 vec![prepared(&[transfer(1, 1)]), prepared(&[transfer(1, 1)])],
             ),
             ("held twice", vec![held(1, 1, &[]), held(1, 1, &[])]),
-            ("out of range", vec![applied(&[big, transfer(2, 1)])]),
+            (
+                "out of range",
+                vec![applied(&[big.clone(), transfer(2, 1)])],
+            ),
             (
                 "out of range",
                 vec![applied(&[big]), prepared(&[transfer(2, 1)])],

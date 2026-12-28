@@ -1,0 +1,934 @@
+//! Uses the database like an application would: over a socket, with an ordinary Postgres driver.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use poneglyph::{AccountId, Database, TransferId, Uuid};
+use tempfile::TempDir;
+use tokio_postgres::error::SqlState;
+use tokio_postgres::types::Type;
+use tokio_postgres::{Client, Error, GenericClient, NoTls, SimpleQueryMessage};
+
+/// A server in this process. Its threads run until the process ends.
+struct Server {
+    address: SocketAddr,
+    database: Arc<Database>,
+    _dir: TempDir,
+}
+
+impl Server {
+    fn start(shards: u16) -> Self {
+        let dir = TempDir::new().unwrap();
+        let database = Arc::new(Database::create(dir.path().join("db"), shards).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let shared = database.clone();
+        std::thread::spawn(move || poneglyph::serve(shared, listener));
+        Self {
+            address,
+            database,
+            _dir: dir,
+        }
+    }
+
+    async fn connect(&self) -> Client {
+        connect(self.address).await
+    }
+}
+
+async fn connect(address: SocketAddr) -> Client {
+    let config = format!("host=127.0.0.1 port={} user=test", address.port());
+    let (client, connection) = tokio_postgres::connect(&config, NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client
+}
+
+/// Runs SQL and writes the rows as text, with `|` between columns and a space between rows.
+async fn text(client: &Client, sql: &str) -> Result<String, Error> {
+    let messages = client.simple_query(sql).await?;
+    let rows = messages.iter().filter_map(|m| match m {
+        SimpleQueryMessage::Row(row) => {
+            let columns = (0..row.len()).map(|i| row.get(i).unwrap_or("null"));
+            Some(columns.collect::<Vec<_>>().join("|"))
+        }
+        _ => None,
+    });
+    Ok(rows.collect::<Vec<_>>().join(" "))
+}
+
+/// The error code and message of a statement that must fail.
+async fn failure(client: &Client, sql: &str) -> (String, String) {
+    let error = match client.simple_query(sql).await {
+        Ok(_) => panic!("{sql} should have failed"),
+        Err(e) => e,
+    };
+    let error = error.as_db_error().unwrap();
+    (error.code().code().into(), error.message().into())
+}
+
+/// Opens two accounts, on shards 1 and 2 if there are that many. The first can't be overdrawn.
+async fn two_accounts(client: &Client) -> [Uuid; 2] {
+    let shards = [1, 2].map(poneglyph::ShardId);
+    let ids = shards.map(|s| Uuid::from(AccountId::now_v7().on_shard(s)));
+    let sql = "INSERT INTO accounts (id, ledger, balance_limit)
+               VALUES ($1, 840, 'debits_within_credits'), ($2, 840, 'none')";
+    assert_eq!(client.execute(sql, &[&ids[0], &ids[1]]).await.unwrap(), 2);
+    ids
+}
+
+const TRANSFER: &str = "INSERT INTO transfers (id, debit_account, credit_account, amount)
+                        VALUES ($1, $2, $3, CAST($4 AS bigint))";
+
+async fn post(
+    client: &impl GenericClient,
+    [id, debit, credit]: [&Uuid; 3],
+    amount: i64,
+) -> Result<u64, Error> {
+    client
+        .execute(TRANSFER, &[id, debit, credit, &amount])
+        .await
+}
+
+async fn balance(client: &Client, id: Uuid) -> i64 {
+    let sql = "SELECT CAST(balance AS bigint) FROM accounts WHERE id = $1";
+    client.query_one(sql, &[&id]).await.unwrap().get(0)
+}
+
+#[tokio::test]
+async fn every_type_survives_the_binary_protocol() {
+    let server = Server::start(4);
+    let client = server.connect().await;
+    client
+        .batch_execute(
+            "CREATE TABLE everything (
+                id uuid PRIMARY KEY DEFAULT uuidv7(),
+                b boolean, i2 smallint, i4 integer, i8 bigint, n numeric(12, 2), t text,
+                v varchar(5) NOT NULL DEFAULT 'none', at timestamptz DEFAULT now()
+            )",
+        )
+        .await
+        .unwrap();
+
+    let sql = "INSERT INTO everything (b, i2, i4, i8, n, t, at)
+               VALUES ($1, $2, $3, $4, CAST($5 AS text)::numeric, $6, $7) RETURNING id, v";
+    let statement = client.prepare(sql).await.unwrap();
+    let expected = [
+        Type::BOOL,
+        Type::INT2,
+        Type::INT4,
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TIMESTAMPTZ,
+    ];
+    assert_eq!(statement.params(), expected);
+    let at = SystemTime::UNIX_EPOCH + Duration::from_micros(1_700_000_000_123_456);
+    let row = client
+        .query_one(
+            &statement,
+            &[&true, &-2_i16, &3_i32, &i64::MIN, &"12.345", &"it's ☃", &at],
+        )
+        .await
+        .unwrap();
+    let id: Uuid = row.get(0);
+    assert_eq!(id.get_version_num(), 7);
+    assert_eq!(row.get::<_, &str>(1), "none");
+
+    let sql = "SELECT b, i2, i4, i8, t, at, CAST(n AS text), n > $2 FROM everything WHERE id = $1";
+    let row = client
+        .query_one(sql, &[&id, &Decimal("12.34")])
+        .await
+        .unwrap();
+    assert!(row.get::<_, bool>(0));
+    assert_eq!(row.get::<_, i16>(1), -2);
+    assert_eq!(row.get::<_, i32>(2), 3);
+    assert_eq!(row.get::<_, i64>(3), i64::MIN);
+    assert_eq!(row.get::<_, &str>(4), "it's ☃");
+    assert_eq!(row.get::<_, SystemTime>(5), at);
+    assert_eq!(row.get::<_, &str>(6), "12.35");
+    assert!(row.get::<_, bool>(7));
+
+    let nulls: [Option<i32>; 1] = [None];
+    let sql = "INSERT INTO everything (i4) VALUES ($1) RETURNING i4, t";
+    let row = client.query_one(sql, &[&nulls[0]]).await.unwrap();
+    assert_eq!(row.get::<_, Option<i32>>(0), None);
+    assert_eq!(row.get::<_, Option<&str>>(1), None);
+}
+
+/// A numeric parameter in the binary format, for small numbers with two decimal places.
+#[derive(Debug)]
+struct Decimal(&'static str);
+
+impl tokio_postgres::types::ToSql for Decimal {
+    fn to_sql(
+        &self,
+        _: &Type,
+        out: &mut bytes::BytesMut,
+    ) -> Result<tokio_postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        let (whole, fraction) = self.0.split_once('.').unwrap();
+        // Two groups of four digits: weight 0, positive, two decimal places.
+        for n in [
+            2,
+            0,
+            0,
+            2,
+            whole.parse::<i16>()?,
+            fraction.parse::<i16>()? * 100,
+        ] {
+            out.extend(n.to_be_bytes());
+        }
+        Ok(tokio_postgres::types::IsNull::No)
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::NUMERIC
+    }
+
+    tokio_postgres::types::to_sql_checked!();
+}
+
+#[tokio::test]
+async fn a_transaction_moves_money_or_does_nothing() {
+    let server = Server::start(4);
+    let mut client = server.connect().await;
+    let [wallet, bank] = two_accounts(&client).await;
+    let ids = [(); 5].map(|()| Uuid::from(TransferId::now_v7()));
+
+    // The money arrives and leaves in the same transaction.
+    let transaction = client.transaction().await.unwrap();
+    for (id, debit, credit, amount) in [
+        (&ids[0], &bank, &wallet, 100),
+        (&ids[1], &wallet, &bank, 30),
+    ] {
+        assert_eq!(
+            post(&transaction, [id, debit, credit], amount)
+                .await
+                .unwrap(),
+            1
+        );
+    }
+    transaction.commit().await.unwrap();
+    assert_eq!(balance(&client, wallet).await, 70);
+    assert_eq!(balance(&client, bank).await, -70);
+
+    // The second transfer is too large, which stops the first one too.
+    let transaction = client.transaction().await.unwrap();
+    for (id, amount) in [(&ids[2], 1), (&ids[3], 70)] {
+        post(&transaction, [id, &wallet, &bank], amount)
+            .await
+            .unwrap();
+    }
+    let error = transaction.commit().await.unwrap_err();
+    assert_eq!(error.code(), Some(&SqlState::CHECK_VIOLATION));
+    assert_eq!(balance(&client, wallet).await, 70);
+
+    // Dropping it rolls it back.
+    let transaction = client.transaction().await.unwrap();
+    post(&transaction, [&ids[4], &wallet, &bank], 1)
+        .await
+        .unwrap();
+    drop(transaction);
+    assert_eq!(balance(&client, wallet).await, 70);
+    assert_eq!(
+        text(&client, "SELECT count(*) FROM transfers")
+            .await
+            .unwrap(),
+        "2"
+    );
+}
+
+#[tokio::test]
+async fn a_transfer_id_is_used_once() {
+    let server = Server::start(4);
+    let client = server.connect().await;
+    let [wallet, bank] = two_accounts(&client).await;
+    let id = Uuid::from(TransferId::now_v7());
+    post(&client, [&id, &bank, &wallet], 5).await.unwrap();
+
+    let again = post(&client, [&id, &bank, &wallet], 5).await;
+    assert_eq!(again.unwrap_err().code(), Some(&SqlState::UNIQUE_VIOLATION));
+    let retry = format!("{TRANSFER} ON CONFLICT (id) DO NOTHING");
+    let again = client.execute(&retry, &[&id, &bank, &wallet, &5_i64]).await;
+    assert_eq!(again.unwrap(), 0);
+    // Another amount is not a retry, so this must not pass silently.
+    let other = client.execute(&retry, &[&id, &bank, &wallet, &6_i64]).await;
+    assert_eq!(other.unwrap_err().code(), Some(&SqlState::UNIQUE_VIOLATION));
+    assert_eq!(balance(&client, wallet).await, 5);
+}
+
+#[tokio::test]
+async fn the_ledger_enforces_its_rules() {
+    let server = Server::start(3);
+    let client = server.connect().await;
+    let [wallet, bank] = two_accounts(&client).await;
+    let transfer = |debit: &str, credit: &str, amount: &str| {
+        format!("INSERT INTO transfers VALUES (uuidv7(), '{debit}', '{credit}', {amount})")
+    };
+    let (wallet, bank) = (wallet.to_string(), bank.to_string());
+    let missing = Uuid::now_v7().to_string();
+    let max = u128::MAX.to_string();
+    for (sql, code) in [
+        ("UPDATE transfers SET amount = 1".into(), "0A000"),
+        ("UPDATE accounts SET ledger = 1".into(), "0A000"),
+        ("DELETE FROM transfers".into(), "0A000"),
+        ("DELETE FROM accounts".into(), "0A000"),
+        ("TRUNCATE transfers".into(), "0A000"),
+        ("DROP TABLE accounts".into(), "0A000"),
+        (transfer(&wallet, &bank, "1"), "23514"),
+        (transfer(&bank, &bank, "1"), "23514"),
+        (transfer(&bank, &wallet, "0"), "23514"),
+        (transfer(&bank, &wallet, "-5"), "23514"),
+        (transfer(&bank, &wallet, "0.5"), "23514"),
+        (transfer(&bank, &wallet, &format!("{max}0")), "22003"),
+        (transfer(&bank, &wallet, "NULL"), "23502"),
+        (transfer(&bank, &missing, "1"), "23503"),
+        (
+            "INSERT INTO transfers (debit_account) VALUES (uuidv7())".into(),
+            "23502",
+        ),
+        (
+            "INSERT INTO accounts (ledger, balance) VALUES (1, 5)".into(),
+            "428C9",
+        ),
+        ("INSERT INTO accounts (ledger) VALUES (-1)".into(), "22003"),
+        (
+            "INSERT INTO accounts (ledger, balance_limit) VALUES (1, 'x')".into(),
+            "23514",
+        ),
+        (
+            format!("INSERT INTO accounts (id, ledger) VALUES ('{bank}', 7)"),
+            "23505",
+        ),
+        (
+            "INSERT INTO information_schema.tables VALUES (1)".into(),
+            "0A000",
+        ),
+    ] {
+        assert_eq!(failure(&client, &sql).await.0, code, "{sql}");
+    }
+    assert_eq!(
+        text(&client, "SELECT count(*) FROM transfers")
+            .await
+            .unwrap(),
+        "0"
+    );
+
+    // The largest amount is exact.
+    client
+        .simple_query(&transfer(&bank, &wallet, &max))
+        .await
+        .unwrap();
+    let sql = "SELECT sum(amount), max(amount) - 1 FROM transfers";
+    let expected = format!("{max}|{}", u128::MAX - 1);
+    assert_eq!(text(&client, sql).await.unwrap(), expected);
+    let sql = format!("SELECT balance FROM accounts WHERE id = '{bank}'");
+    assert_eq!(text(&client, &sql).await.unwrap(), format!("-{max}"));
+}
+
+#[tokio::test]
+async fn queries_put_the_shards_together() {
+    let server = Server::start(5);
+    let client = server.connect().await;
+    client
+        .batch_execute(
+            "CREATE TABLE items (kind text, number integer, price numeric, note text,
+                                 PRIMARY KEY (kind, number))",
+        )
+        .await
+        .unwrap();
+    let rows: Vec<_> = (0..200)
+        .map(|n| {
+            let kind = ["a", "b", "c"][n % 3];
+            let note = if n % 10 == 0 { "'ten'" } else { "NULL" };
+            format!("('{kind}', {n}, {n}.5, {note})")
+        })
+        .collect();
+    let sql = format!("INSERT INTO items VALUES {}", rows.join(", "));
+    client.simple_query(&sql).await.unwrap();
+
+    for (sql, expected) in [
+        (
+            "SELECT kind, count(*), sum(price), min(number), max(number), avg(number)
+             FROM items GROUP BY kind ORDER BY kind",
+            "a|67|6666.5|0|198|99.0000000000000000 \
+             b|67|6733.5|1|199|100.0000000000000000 \
+             c|66|6600.0|2|197|99.5000000000000000",
+        ),
+        (
+            "SELECT number FROM items ORDER BY number DESC LIMIT 3",
+            "199 198 197",
+        ),
+        (
+            "SELECT number FROM items ORDER BY number LIMIT 3 OFFSET 198",
+            "198 199",
+        ),
+        (
+            "SELECT kind, number FROM items WHERE kind = 'b' AND number = 7",
+            "b|7",
+        ),
+        (
+            "SELECT count(*) FROM items WHERE kind = 'b' AND number = 8",
+            "0",
+        ),
+        (
+            "SELECT count(*), count(note), sum(number) FROM items WHERE price > 1000",
+            "0|0|null",
+        ),
+        (
+            "SELECT note, count(*) FROM items GROUP BY 1 ORDER BY 1",
+            "ten|20 null|180",
+        ),
+        (
+            "SELECT note, number FROM items ORDER BY note DESC, number LIMIT 1",
+            "null|1",
+        ),
+        (
+            "SELECT number % 4 AS rest FROM items GROUP BY rest HAVING sum(number) > 4950
+             ORDER BY rest",
+            "2 3",
+        ),
+        ("SELECT count(*) FROM (VALUES (1)) x", ""),
+    ] {
+        match text(&client, sql).await {
+            Ok(result) => assert_eq!(result, expected, "{sql}"),
+            Err(e) => assert_eq!((e.code().unwrap().code(), expected), ("0A000", ""), "{sql}"),
+        }
+    }
+    let all = client
+        .simple_query("SELECT * FROM items LIMIT 150")
+        .await
+        .unwrap();
+    let rows = all
+        .iter()
+        .filter(|m| matches!(m, SimpleQueryMessage::Row(_)));
+    assert_eq!(rows.count(), 150);
+}
+
+#[tokio::test]
+async fn transfers_count_once_and_can_be_found_by_account() {
+    let server = Server::start(4);
+    let client = server.connect().await;
+    let ids: Vec<_> = (0..8)
+        .map(|n| Uuid::from(AccountId::now_v7().on_shard(poneglyph::ShardId(n % 4))))
+        .collect();
+    for id in &ids {
+        let sql = "INSERT INTO accounts (id, ledger) VALUES ($1, 1)";
+        client.execute(sql, &[id]).await.unwrap();
+    }
+    for n in 0..64 {
+        let (debit, credit) = (ids[n % 8], ids[(n / 8 + n + 1) % 8]);
+        if debit != credit {
+            let id = Uuid::from(TransferId::now_v7());
+            post(&client, [&id, &debit, &credit], n as i64 + 1)
+                .await
+                .unwrap();
+        }
+    }
+    let sql = "SELECT count(*), sum(amount) FROM transfers";
+    let sum: usize = (0..56).map(|n| n + 1).sum();
+    assert_eq!(text(&client, sql).await.unwrap(), format!("56|{sum}"));
+    assert_eq!(
+        text(&client, "SELECT sum(balance) FROM accounts")
+            .await
+            .unwrap(),
+        "0"
+    );
+    for id in ids {
+        let sql = format!(
+            "SELECT count(*), sum(CASE WHEN credit_account = '{id}' THEN amount ELSE -amount END)
+             FROM transfers WHERE debit_account = '{id}' OR credit_account = '{id}'"
+        );
+        let scanned = text(&client, &sql).await.unwrap();
+        // The same, from the account's own shard.
+        let side = |side| {
+            format!(
+                "SELECT count(*), coalesce(sum(amount), 0) FROM transfers WHERE {side} = '{id}'"
+            )
+        };
+        let mut total = (0, 0);
+        for (name, sign) in [("debit_account", -1), ("credit_account", 1)] {
+            let result = text(&client, &side(name)).await.unwrap();
+            let (count, sum) = result.split_once('|').unwrap();
+            total.0 += count.parse::<i64>().unwrap();
+            total.1 += sign * sum.parse::<i64>().unwrap();
+        }
+        assert_eq!(scanned, format!("{}|{}", total.0, total.1));
+        assert_eq!(balance(&client, id).await, total.1);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_transaction_has_to_be_rolled_back() {
+    let server = Server::start(2);
+    let client = server.connect().await;
+    client
+        .batch_execute("CREATE TABLE t (a int PRIMARY KEY)")
+        .await
+        .unwrap();
+    client.batch_execute("BEGIN").await.unwrap();
+    client
+        .batch_execute("INSERT INTO t VALUES (1)")
+        .await
+        .unwrap();
+    // The transaction can't see its own writes yet, so it must not pretend that there are none.
+    assert_eq!(failure(&client, "SELECT * FROM t").await.0, "0A000");
+    assert_eq!(failure(&client, "SELECT 1").await.0, "25P02");
+    assert_eq!(
+        client
+            .query("SELECT 1", &[])
+            .await
+            .unwrap_err()
+            .code()
+            .unwrap()
+            .code(),
+        "25P02"
+    );
+    client.batch_execute("COMMIT").await.unwrap(); // The answer is ROLLBACK.
+    assert_eq!(text(&client, "SELECT count(*) FROM t").await.unwrap(), "0");
+
+    // An unknown column fails while preparing, which counts too.
+    client
+        .batch_execute("BEGIN; INSERT INTO t VALUES (1)")
+        .await
+        .unwrap();
+    client.prepare("SELECT nope FROM t").await.unwrap_err();
+    assert_eq!(
+        failure(&client, "INSERT INTO t VALUES (2)").await.0,
+        "25P02"
+    );
+    client.batch_execute("ROLLBACK").await.unwrap();
+
+    // Several statements at once are one transaction.
+    let sql = "INSERT INTO t VALUES (1); INSERT INTO t VALUES (2); SELECT 1/0";
+    assert_eq!(failure(&client, sql).await.0, "22012");
+    assert_eq!(text(&client, "SELECT count(*) FROM t").await.unwrap(), "0");
+    client
+        .batch_execute("INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)")
+        .await
+        .unwrap();
+    let sql = "INSERT INTO t VALUES (3); INSERT INTO t VALUES (2)";
+    let (code, message) = failure(&client, sql).await;
+    assert_eq!(code, "23505");
+    assert!(message.contains("\"t\" (a)=(2)"), "{message}");
+    assert_eq!(
+        text(&client, "SELECT a FROM t ORDER BY a").await.unwrap(),
+        "1 2"
+    );
+
+    let sql = "BEGIN READ ONLY; INSERT INTO t VALUES (9)";
+    assert_eq!(failure(&client, sql).await.0, "25006");
+    client.batch_execute("ROLLBACK").await.unwrap();
+    let sql = "BEGIN ISOLATION LEVEL SERIALIZABLE";
+    assert_eq!(failure(&client, sql).await.0, "0A000");
+}
+
+#[tokio::test]
+async fn what_is_not_supported_is_refused() {
+    let server = Server::start(1);
+    let client = server.connect().await;
+    client
+        .batch_execute("CREATE TABLE t (a int PRIMARY KEY, b text)")
+        .await
+        .unwrap();
+    for sql in [
+        "SELECT DISTINCT b FROM t",
+        "SELECT * FROM t, accounts",
+        "SELECT * FROM t JOIN accounts ON true",
+        "SELECT * FROM (SELECT 1) x",
+        "SELECT (SELECT 1)",
+        "SELECT * FROM t WHERE a IN (SELECT 1)",
+        "WITH x AS (SELECT 1) SELECT * FROM t",
+        "SELECT 1 UNION SELECT 2",
+        "SELECT * FROM t FOR UPDATE",
+        "SELECT * FROM t TABLESAMPLE BERNOULLI (1)",
+        "SELECT * FROM t FETCH FIRST 1 ROWS ONLY",
+        "SELECT count(DISTINCT b) FROM t",
+        "SELECT sum(a) FILTER (WHERE a > 1) FROM t",
+        "SELECT row_number() OVER () FROM t",
+        "SELECT * INTO u FROM t",
+        "INSERT INTO t SELECT 1, 'x'",
+        "INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'y'",
+        "CREATE TABLE u (a int PRIMARY KEY, b float)",
+        "CREATE TABLE u (a int PRIMARY KEY, b int UNIQUE)",
+        "CREATE TABLE u (a int PRIMARY KEY, b int CHECK (b > 0))",
+        "CREATE TABLE u (a int PRIMARY KEY REFERENCES t (a))",
+        "CREATE TEMPORARY TABLE u (a int PRIMARY KEY)",
+        "CREATE TABLE u AS SELECT 1",
+        "CREATE INDEX i ON t (b)",
+        "ALTER TABLE t ADD COLUMN c int",
+        "SAVEPOINT x",
+        "SET TIME ZONE 'Asia/Kolkata'",
+        "COPY t FROM STDIN",
+        "LISTEN x",
+    ] {
+        assert_eq!(failure(&client, sql).await.0, "0A000", "{sql}");
+    }
+    assert_eq!(failure(&client, "CREATE TABLE u (a int)").await.0, "42P16");
+    assert_eq!(text(&client, "SELECT count(*) FROM t").await.unwrap(), "0");
+    let sql = "SELECT table_name FROM information_schema.tables ORDER BY 1";
+    assert_eq!(text(&client, sql).await.unwrap(), "accounts t transfers");
+}
+
+#[tokio::test]
+async fn tables_can_be_made_in_a_transaction() {
+    let server = Server::start(3);
+    let client = server.connect().await;
+    client
+        .batch_execute("CREATE TABLE old (a int PRIMARY KEY)")
+        .await
+        .unwrap();
+    client
+        .batch_execute(
+            "BEGIN;
+             CREATE TABLE one (a int PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS one (b int PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS old (b int PRIMARY KEY);
+             CREATE TABLE two (a int PRIMARY KEY);
+             INSERT INTO old VALUES (1), (2), (3);
+             COMMIT",
+        )
+        .await
+        .unwrap();
+    client
+        .batch_execute("INSERT INTO two VALUES (7)")
+        .await
+        .unwrap();
+    assert_eq!(
+        text(&client, "SELECT count(*) FROM one").await.unwrap(),
+        "0"
+    );
+    assert_eq!(text(&client, "SELECT a FROM two").await.unwrap(), "7");
+    assert_eq!(
+        text(&client, "SELECT count(a) FROM old").await.unwrap(),
+        "3"
+    );
+
+    client
+        .batch_execute("BEGIN; CREATE TABLE three (a int PRIMARY KEY)")
+        .await
+        .unwrap();
+    client
+        .batch_execute("CREATE TABLE IF NOT EXISTS three (a int PRIMARY KEY)")
+        .await
+        .unwrap();
+    assert_eq!(
+        failure(&client, "INSERT INTO three VALUES (1)").await.0,
+        "42P01"
+    );
+    client.batch_execute("ROLLBACK").await.unwrap();
+    assert_eq!(failure(&client, "SELECT * FROM three").await.0, "42P01");
+
+    // Somebody else was faster.
+    client
+        .batch_execute("BEGIN; CREATE TABLE three (a int PRIMARY KEY)")
+        .await
+        .unwrap();
+    let sql = "CREATE TABLE three (b int PRIMARY KEY); INSERT INTO three VALUES (1)";
+    server.connect().await.batch_execute(sql).await.unwrap();
+    assert_eq!(failure(&client, "COMMIT").await.0, "42P07");
+    assert_eq!(text(&client, "SELECT b FROM three").await.unwrap(), "1");
+    assert_eq!(
+        failure(&client, "CREATE TABLE three (b int PRIMARY KEY)")
+            .await
+            .0,
+        "42P07"
+    );
+    // Nothing is left open by a statement that did nothing.
+    client
+        .execute("CREATE TABLE IF NOT EXISTS three (b int PRIMARY KEY)", &[])
+        .await
+        .unwrap();
+    client
+        .batch_execute("INSERT INTO three VALUES (2)")
+        .await
+        .unwrap();
+    let other = server.connect().await;
+    assert_eq!(
+        text(&other, "SELECT count(*) FROM three").await.unwrap(),
+        "2"
+    );
+}
+
+/// These would use up the stack if they were just tried.
+#[tokio::test]
+async fn huge_expressions_do_not_stop_the_server() {
+    let server = Server::start(1);
+    let client = server.connect().await;
+    let sum = |terms: usize| format!("SELECT 0{}", "+1".repeat(terms));
+    assert_eq!(text(&client, &sum(990)).await.unwrap(), "990");
+    assert_eq!(failure(&client, &sum(100_000)).await.0, "54001");
+    let not = format!("SELECT {} true", "NOT ".repeat(1_900));
+    let _ = client.simple_query(&not).await;
+    let parentheses = format!("SELECT {}1{}", "(".repeat(100_000), ")".repeat(100_000));
+    client.simple_query(&parentheses).await.unwrap_err();
+    let cases = format!(
+        "SELECT {}1{}",
+        "CASE WHEN true THEN ".repeat(400),
+        " END".repeat(400)
+    );
+    let _ = client.simple_query(&cases).await;
+    let list = vec!["1"; 50_000].join(",");
+    let sql = format!("SELECT 2 IN ({list})");
+    assert_eq!(text(&client, &sql).await.unwrap(), "f");
+    assert_eq!(text(&client, "SELECT 1").await.unwrap(), "1");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn many_clients_at_once_keep_the_books_balanced() {
+    let server = Arc::new(Server::start(4));
+    let client = server.connect().await;
+    let ids: Vec<_> = (0..6)
+        .map(|n| Uuid::from(AccountId::now_v7().on_shard(poneglyph::ShardId(n % 4))))
+        .collect();
+    let bank = Uuid::now_v7();
+    let sql = "INSERT INTO accounts (id, ledger, balance_limit) VALUES ($1, 1, $2)";
+    client.execute(sql, &[&bank, &"none"]).await.unwrap();
+    for id in &ids {
+        client
+            .execute(sql, &[id, &"debits_within_credits"])
+            .await
+            .unwrap();
+        let first = Uuid::from(TransferId::now_v7());
+        client
+            .execute(TRANSFER, &[&first, &bank, id, &20_i64])
+            .await
+            .unwrap();
+    }
+    let mut workers = Vec::new();
+    for worker in 0..8_usize {
+        let (server, ids) = (server.clone(), ids.clone());
+        workers.push(tokio::spawn(async move {
+            let mut client = server.connect().await;
+            let mut posted = 0;
+            for n in 0..40 {
+                // Money goes around three accounts, with amounts that often don't fit.
+                let path = [n, n + worker + 1, n + 2 * worker + 3].map(|i| ids[i % 6]);
+                let transaction = client.transaction().await.unwrap();
+                for pair in path.windows(2).filter(|p| p[0] != p[1]) {
+                    let id = Uuid::from(TransferId::now_v7());
+                    let amount = (n % 17) as i64 + 1;
+                    post(&transaction, [&id, &pair[0], &pair[1]], amount)
+                        .await
+                        .unwrap();
+                    posted += 1;
+                }
+                if let Err(e) = transaction.commit().await {
+                    assert_eq!(e.code(), Some(&SqlState::CHECK_VIOLATION), "{e}");
+                    posted -= path.windows(2).filter(|p| p[0] != p[1]).count();
+                }
+            }
+            posted
+        }));
+    }
+    let mut posted = 6;
+    for worker in workers {
+        posted += worker.await.unwrap();
+    }
+    assert!(posted > 6);
+    let sql = "SELECT count(*) FROM transfers";
+    assert_eq!(text(&client, sql).await.unwrap(), posted.to_string());
+    let sql = "SELECT sum(balance), sum(debits_pending) FROM accounts";
+    assert_eq!(text(&client, sql).await.unwrap(), "0|0");
+    let sql = "SELECT count(*) FROM accounts WHERE balance < 0";
+    assert_eq!(text(&client, sql).await.unwrap(), "1"); // The bank
+    // The Rust functions see the same.
+    let balance = server
+        .database
+        .ledger()
+        .account(bank.into())
+        .unwrap()
+        .unwrap();
+    assert_eq!(balance.debits_posted, 120);
+}
+
+/// Speaks the protocol itself, to see what drivers hide.
+struct RawClient(TcpStream);
+
+impl RawClient {
+    fn connect(address: SocketAddr) -> Self {
+        let mut client = Self(TcpStream::connect(address).unwrap());
+        // Version 3.0
+        client.send(None, b"\0\x03\0\0user\0test\0\0");
+        assert_eq!(client.answer(), ("".into(), 'I'));
+        client
+    }
+
+    fn send(&mut self, kind: Option<u8>, body: &[u8]) {
+        let mut message: Vec<u8> = kind.into_iter().collect();
+        message.extend((body.len() as u32 + 4).to_be_bytes());
+        message.extend(body);
+        self.0.write_all(&message).unwrap();
+    }
+
+    /// Reads everything up to "ready for query". Returns the error code, if there is one, and the
+    /// state of the transaction.
+    fn answer(&mut self) -> (String, char) {
+        let mut code = String::new();
+        loop {
+            let mut head = [0; 5];
+            self.0.read_exact(&mut head).unwrap();
+            let length = u32::from_be_bytes(head[1..].try_into().unwrap());
+            let mut body = vec![0; length as usize - 4];
+            self.0.read_exact(&mut body).unwrap();
+            match head[0] {
+                b'E' => {
+                    let mut fields = body.split(|b| *b == 0);
+                    let field = fields.find(|f| f.first() == Some(&b'C')).unwrap();
+                    code = String::from_utf8(field[1..].into()).unwrap();
+                }
+                b'Z' => return (code, body[0].into()),
+                _ => {}
+            }
+        }
+    }
+
+    fn simple(&mut self, sql: &str) -> (String, char) {
+        self.send(Some(b'Q'), format!("{sql}\0").as_bytes());
+        self.answer()
+    }
+
+    /// Runs a statement with the messages for prepared statements.
+    fn extended(&mut self, sql: &str) -> (String, char) {
+        self.send(Some(b'P'), format!("\0{sql}\0\0\0").as_bytes());
+        self.send(Some(b'B'), &[0; 8]);
+        self.send(Some(b'E'), &[0; 5]);
+        self.send(Some(b'S'), &[]);
+        self.answer()
+    }
+}
+
+type Run = fn(&mut RawClient, &str) -> (String, char);
+
+#[test]
+fn clients_hear_the_state_of_their_transaction() {
+    let server = Server::start(2);
+    let mut client = RawClient::connect(server.address);
+    let ok = |state| (String::new(), state);
+    let error = |code: &str, state| (code.to_string(), state);
+    let table = "CREATE TABLE t (a int PRIMARY KEY)";
+    assert_eq!(client.extended(table), ok('I'));
+    let insert = "INSERT INTO t VALUES (1)";
+    assert_eq!(client.extended(insert), ok('I'));
+
+    for run in [RawClient::simple as Run, RawClient::extended] {
+        assert_eq!(run(&mut client, "BEGIN"), ok('T'));
+        assert_eq!(run(&mut client, insert), ok('T'));
+        // The transaction is over, although its last statement failed.
+        assert_eq!(run(&mut client, "COMMIT"), error("23505", 'I'));
+        assert_eq!(run(&mut client, "SELECT 1/0"), error("22012", 'I'));
+
+        assert_eq!(run(&mut client, "BEGIN"), ok('T'));
+        assert_eq!(run(&mut client, "SELECT 1/0"), error("22012", 'E'));
+        assert_eq!(run(&mut client, "SELECT 1"), error("25P02", 'E'));
+        assert_eq!(run(&mut client, "COMMIT"), ok('I'));
+
+        // Binds a statement that doesn't exist.
+        assert_eq!(run(&mut client, "BEGIN"), ok('T'));
+        assert_eq!(run(&mut client, "INSERT INTO t VALUES (2)"), ok('T'));
+        client.send(Some(b'B'), b"\0nope\0\0\0\0\0\0\0");
+        client.send(Some(b'S'), &[]);
+        assert_eq!(client.answer(), error("26000", 'E'));
+        assert_eq!(run(&mut client, "SELECT 1"), error("25P02", 'E'));
+        assert_eq!(run(&mut client, "COMMIT"), ok('I'));
+    }
+    // Two format codes for three columns
+    client.send(Some(b'P'), b"\0SELECT a, a, a FROM t\0\0\0");
+    client.send(Some(b'B'), &[0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0, 1]);
+    client.send(Some(b'E'), &[0; 5]);
+    client.send(Some(b'S'), &[]);
+    assert_eq!(client.answer(), error("08P01", 'I'));
+    assert_eq!(client.simple("SELECT 1"), ok('I'));
+}
+
+struct Process(Child, SocketAddr);
+
+impl Process {
+    fn start(dir: &Path) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_poneglyph"))
+            .args(["--listen", "127.0.0.1:0", "--shards", "3"])
+            .arg(dir)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let address = lines.find_map(|line| {
+            let line = line.unwrap();
+            line.strip_prefix("ready on ").map(|a| a.parse().unwrap())
+        });
+        Self(child, address.unwrap())
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[tokio::test]
+async fn everything_is_there_after_the_server_was_killed() {
+    let dir = TempDir::new().unwrap();
+    let dir = dir.path().join("db");
+    let server = Process::start(&dir);
+    let client = connect(server.1).await;
+    let [wallet, bank] = two_accounts(&client).await;
+    client
+        .batch_execute(
+            "CREATE TABLE orders (id uuid PRIMARY KEY, transfer uuid NOT NULL, note varchar(9));
+             CREATE TABLE more (a int, b int DEFAULT 5, PRIMARY KEY (b, a))",
+        )
+        .await
+        .unwrap();
+    let id = Uuid::from(TransferId::now_v7());
+    // A row and a transfer in one transaction.
+    client.batch_execute("BEGIN").await.unwrap();
+    post(&client, [&id, &bank, &wallet], 12).await.unwrap();
+    let sql = "INSERT INTO orders VALUES ($1, $2, 'paid')";
+    client.execute(sql, &[&Uuid::now_v7(), &id]).await.unwrap();
+    client.batch_execute("COMMIT").await.unwrap();
+    client
+        .batch_execute("INSERT INTO more (a) VALUES (1), (2)")
+        .await
+        .unwrap();
+    client
+        .batch_execute("BEGIN; INSERT INTO more (a) VALUES (3)")
+        .await
+        .unwrap();
+    drop(server); // kill -9
+
+    let server = Process::start(&dir);
+    let client = connect(server.1).await;
+    assert_eq!(balance(&client, wallet).await, 12);
+    let expected = format!("{id}|paid");
+    assert_eq!(
+        text(&client, "SELECT transfer, note FROM orders")
+            .await
+            .unwrap(),
+        expected
+    );
+    assert_eq!(
+        text(&client, "SELECT * FROM more ORDER BY a")
+            .await
+            .unwrap(),
+        "1|5 2|5"
+    );
+    let (code, _) = failure(&client, "INSERT INTO more (a) VALUES (2)").await;
+    assert_eq!(code, "23505");
+    client
+        .batch_execute("CREATE TABLE third (a int PRIMARY KEY)")
+        .await
+        .unwrap();
+    client
+        .batch_execute("INSERT INTO third VALUES (1)")
+        .await
+        .unwrap();
+    assert_eq!(
+        text(&client, "SELECT count(*) FROM more").await.unwrap(),
+        "2"
+    );
+}

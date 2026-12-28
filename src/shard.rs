@@ -35,14 +35,15 @@
 //! that was confirmed before it was sent. Reads on different shards don't happen at one instant.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::log::{Log, LogError, LogIdentity, MAX_PAYLOAD};
 use crate::record::{Attempt, Entry, Key, Lsn, Record};
 use crate::state::{Checked, Problem, State};
 use crate::storage::Storage;
 use crate::types::{
-    AccountId, CommitReceipt, Duplicate, LedgerCode, Reject, ShardId, Transaction, TransferId,
-    Write,
+    AccountId, CommitReceipt, Duplicate, LedgerCode, Reject, RowKey, ShardId, Transaction,
+    TransferId, Write,
 };
 
 /// The most bytes that the writes of one transaction can take. A shard's part must fit in one
@@ -87,10 +88,13 @@ pub(crate) enum PeerMessage {
 }
 
 /// What a read looks at, which decides the holds it waits for.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Scope {
     Account(AccountId),
     Transfer(TransferId),
+    Row(RowKey),
+    /// Everything on the shard.
+    All,
     /// The shard as it is right now, including unfinished holds. Waits for nothing.
     Unsettled,
 }
@@ -180,6 +184,7 @@ struct Pending<T> {
     duplicates: Vec<Duplicate>,
     /// Writes that appear twice in the transaction, with the index of the first one.
     repeated: Vec<(usize, usize)>,
+    must_be_new: BTreeSet<usize>,
     votes: Votes,
 }
 
@@ -226,17 +231,23 @@ impl<T> Pending<T> {
         if transaction.is_empty() {
             refused = Some(Reject::EmptyTransaction);
         }
-        if transaction.len() > MAX_TRANSACTION / Write::MAX_LEN {
+        let len: usize = transaction.writes.iter().map(Write::encoded_len).sum();
+        if len > MAX_TRANSACTION {
             return Err((reply_to, Reject::TransactionTooLarge));
         }
         for (index, write) in transaction.writes.iter().enumerate() {
             if let Some(earlier) = first.get(&write.key()) {
-                if transaction.writes[*earlier] == *write {
+                if transaction.must_be_new.contains(&index) {
+                    refused = refused.or(Some(Reject::AlreadyExists(index)));
+                } else if transaction.writes[*earlier] == *write
+                    || matches!(write, Write::InsertRow { .. })
+                {
                     repeated.push((index, *earlier));
                 } else {
                     refused = refused.or(Some(match write {
                         Write::OpenAccount(a) => Reject::AccountConflict(a.id),
                         Write::Transfer(t) => Reject::TransferConflict(t.id),
+                        _ => Reject::AlreadyExists(index),
                     }));
                 }
                 continue;
@@ -249,7 +260,7 @@ impl<T> Pending<T> {
                 }
             }
             first.insert(write.key(), index);
-            writes.push((index, *write));
+            writes.push((index, write.clone()));
         }
         if let Some(reject) = refused {
             return Err((reply_to, reject));
@@ -259,17 +270,24 @@ impl<T> Pending<T> {
             writes,
             duplicates: Vec::new(),
             repeated,
+            must_be_new: transaction.must_be_new,
             votes: Votes::default(),
         })
     }
 
-    fn leave_out(&mut self, duplicates: Vec<Duplicate>) {
+    /// Leaves out writes that were already made, unless they had to be new.
+    fn leave_out(&mut self, duplicates: Vec<Duplicate>) -> Result<(), Reject> {
+        let mut indexes = duplicates.iter().map(|d| d.index);
+        if let Some(index) = indexes.find(|i| self.must_be_new.contains(i)) {
+            return Err(Reject::AlreadyExists(index));
+        }
         let known: HashSet<usize> = self.duplicates.iter().map(|d| d.index).collect();
         let mut new: BTreeMap<usize, Duplicate> =
             duplicates.into_iter().map(|d| (d.index, d)).collect();
         new.retain(|index, _| !known.contains(index));
         self.writes.retain(|(index, _)| !new.contains_key(index));
         self.duplicates.extend(new.into_values());
+        Ok(())
     }
 
     fn receipt(&self, committed_at: Option<u64>) -> CommitReceipt {
@@ -361,7 +379,10 @@ impl<S: Storage, T> Shard<S, T> {
         self.log.append(&self.unwritten)?;
         self.unwritten.clear();
         for read in std::mem::take(&mut self.ready) {
-            read(Ok(&self.state));
+            // A read changes nothing, so if one panics, the shard is still good. The caller sees
+            // that its answer never comes.
+            let state = AssertUnwindSafe(&self.state);
+            let _ = catch_unwind(AssertUnwindSafe(move || read(Ok(&state))));
         }
         Ok(std::mem::take(&mut self.outputs))
     }
@@ -404,13 +425,20 @@ impl<S: Storage, T> Shard<S, T> {
             for (index, write) in &pending.writes {
                 let shards: BTreeSet<_> = write.shards(self.shard_count).collect();
                 for shard in shards {
-                    parts.entry(shard).or_default().push((*index, *write));
+                    parts
+                        .entry(shard)
+                        .or_default()
+                        .push((*index, write.clone()));
                 }
             }
             let own_part = parts.remove(&self.id).unwrap_or_default();
             match self.state.check(&own_part) {
                 Ok(checked) if checked.duplicates.is_empty() => break (own_part, parts, checked),
-                Ok(checked) => pending.leave_out(checked.duplicates),
+                Ok(checked) => {
+                    if let Err(reject) = pending.leave_out(checked.duplicates) {
+                        return self.finish(pending, Err(reject));
+                    }
+                }
                 Err(Problem::Rejected(_, reject)) => return self.finish(pending, Err(reject)),
                 Err(Problem::HeldBy(other)) => {
                     let coordinator = other.coordinator;
@@ -550,8 +578,10 @@ impl<S: Storage, T> Shard<S, T> {
         if votes.start_again || !votes.duplicates.is_empty() {
             // Other problems may go away with the duplicates, so they don't count yet.
             self.abort(hold);
-            pending.leave_out(votes.duplicates);
-            self.start(pending);
+            match pending.leave_out(votes.duplicates) {
+                Ok(()) => self.start(pending),
+                Err(reject) => self.finish(pending, Err(reject)),
+            }
         } else if let Some((_, reject)) = votes.refused {
             self.abort(hold);
             self.finish(pending, Err(reject));
@@ -692,10 +722,12 @@ impl<S: Storage, T> Shard<S, T> {
 
     /// Holds whose outcome may already be known to a client, but not to this shard.
     fn unsettled(&self, scope: Scope) -> Vec<Attempt> {
-        let of_key = |key| self.state.holder(key).into_iter().collect();
+        let of_key = |key| self.state.holder(&key).into_iter().collect();
         let holds: Vec<Attempt> = match scope {
             Scope::Unsettled => Vec::new(),
+            Scope::All => self.state.holds().into_keys().collect(),
             Scope::Transfer(id) => of_key(Key::Transfer(id)),
+            Scope::Row(key) => of_key(Key::Row(key)),
             Scope::Account(id) => match self.state.account(id) {
                 None => of_key(Key::Account(id)),
                 Some(a) if a.debits_pending == 0 && a.credits_pending == 0 => Vec::new(),
@@ -705,8 +737,8 @@ impl<S: Storage, T> Shard<S, T> {
                     .into_iter()
                     .filter(|(_, hold)| {
                         hold.writes.iter().any(|w| match w {
-                            Write::OpenAccount(_) => false,
                             Write::Transfer(t) => t.debit == id || t.credit == id,
+                            _ => false,
                         })
                     })
                     .map(|(attempt, _)| attempt)

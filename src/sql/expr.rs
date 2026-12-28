@@ -1,0 +1,462 @@
+//! Expressions after their names and types have been resolved, and how to compute them.
+
+use std::cmp::Ordering;
+
+use bigdecimal::{BigDecimal, RoundingMode, Zero};
+use uuid::Uuid;
+
+use super::error::{SqlError, code};
+use super::value::{MAX_SCALE, Type, Value, check_numeric, integer};
+use crate::types::{AccountId, TransferId};
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Expr {
+    Const(Value),
+    /// A statement parameter, from 0. [`Expr::fill`] replaces it before anything is computed.
+    Param(usize),
+    Column(usize),
+    Cast(Box<Expr>, Type, Type),
+    /// Both sides have the type of the result.
+    Arith(ArithOp, Box<Expr>, Box<Expr>, Type),
+    /// Both sides have the same type.
+    Compare(CompareOp, Box<Expr>, Box<Expr>),
+    And(Box<Expr>, Box<Expr>),
+    Or(Box<Expr>, Box<Expr>),
+    Not(Box<Expr>),
+    IsNull(Box<Expr>),
+    /// Unlike `=`, this treats null as a value.
+    IsSame(Box<Expr>, Box<Expr>),
+    In(Box<Expr>, Vec<Expr>),
+    Like {
+        text: Box<Expr>,
+        pattern: Box<Expr>,
+        ignore_case: bool,
+    },
+    Case(Vec<(Expr, Expr)>, Box<Expr>),
+    Coalesce(Vec<Expr>),
+    Call(Function, Vec<Expr>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArithOp {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Modulo,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompareOp {
+    Equal,
+    NotEqual,
+    Less,
+    LessOrEqual,
+    Greater,
+    GreaterOrEqual,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Function {
+    /// The start of the transaction. [`Expr::fill`] replaces it.
+    Now,
+    UuidV7,
+    UuidV4,
+    /// `uuidv7_beside(uuid)`: a new id on the same shard as another one.
+    UuidV7Beside,
+    Abs(Type),
+    Lower,
+    Upper,
+    Length,
+    Concat,
+}
+
+/// Where the columns of a row come from. Rows compute only the columns that are asked for.
+pub(crate) type Row<'a> = &'a dyn Fn(usize) -> Value;
+
+impl Expr {
+    /// Calls `f` on this expression and everything in it, innermost first.
+    fn visit(&mut self, f: &mut impl FnMut(&mut Self)) {
+        match self {
+            Self::Const(_) | Self::Param(_) | Self::Column(_) => {}
+            Self::Cast(e, _, _) | Self::Not(e) | Self::IsNull(e) => e.visit(f),
+            Self::Arith(_, a, b, _)
+            | Self::Compare(_, a, b)
+            | Self::And(a, b)
+            | Self::Or(a, b)
+            | Self::IsSame(a, b)
+            | Self::Like {
+                text: a,
+                pattern: b,
+                ..
+            } => {
+                a.visit(f);
+                b.visit(f);
+            }
+            Self::In(e, list) => {
+                e.visit(f);
+                list.iter_mut().for_each(|e| e.visit(f));
+            }
+            Self::Case(branches, otherwise) => {
+                for (condition, result) in branches {
+                    condition.visit(f);
+                    result.visit(f);
+                }
+                otherwise.visit(f);
+            }
+            Self::Coalesce(list) | Self::Call(_, list) => list.iter_mut().for_each(|e| e.visit(f)),
+        }
+        f(self);
+    }
+
+    /// Puts in the parameters and the time of the statement.
+    pub fn fill(&mut self, params: &[Value], now: &Value) {
+        self.visit(&mut |e| match e {
+            Self::Param(index) => *e = Self::Const(params[*index].clone()),
+            Self::Call(Function::Now, _) => *e = Self::Const(now.clone()),
+            _ => {}
+        });
+    }
+
+    /// Computes an expression that is the same for every row, or returns `None`.
+    pub fn constant(&self) -> Option<Result<Value, SqlError>> {
+        let mut varies = false;
+        self.clone().visit(&mut |e| {
+            varies |= matches!(
+                e,
+                Self::Column(_)
+                    | Self::Param(_)
+                    | Self::Call(
+                        Function::Now
+                            | Function::UuidV7
+                            | Function::UuidV4
+                            | Function::UuidV7Beside,
+                        _
+                    )
+            );
+        });
+        (!varies).then(|| self.eval(&|_| unreachable!("it has no columns")))
+    }
+
+    pub fn eval(&self, row: Row) -> Result<Value, SqlError> {
+        Ok(match self {
+            Self::Const(value) => value.clone(),
+            Self::Param(_) => unreachable!("parameters were filled in"),
+            Self::Column(index) => row(*index),
+            Self::Cast(e, from, to) => e.eval(row)?.cast(*from, *to)?,
+            Self::Arith(op, a, b, ty) => arith(*op, a.eval(row)?, b.eval(row)?, *ty)?,
+            Self::Compare(op, a, b) => {
+                let (a, b) = (a.eval(row)?, b.eval(row)?);
+                if a.is_null() || b.is_null() {
+                    Value::Null
+                } else {
+                    Value::Bool(op.holds(a.order(&b)))
+                }
+            }
+            Self::And(a, b) => match a.eval(row)? {
+                Value::Bool(false) => Value::Bool(false),
+                a => match b.eval(row)? {
+                    Value::Bool(false) => Value::Bool(false),
+                    b if a.is_null() || b.is_null() => Value::Null,
+                    _ => Value::Bool(true),
+                },
+            },
+            Self::Or(a, b) => match a.eval(row)? {
+                Value::Bool(true) => Value::Bool(true),
+                a => match b.eval(row)? {
+                    Value::Bool(true) => Value::Bool(true),
+                    b if a.is_null() || b.is_null() => Value::Null,
+                    _ => Value::Bool(false),
+                },
+            },
+            Self::Not(e) => match e.eval(row)? {
+                Value::Bool(b) => Value::Bool(!b),
+                _ => Value::Null,
+            },
+            Self::IsNull(e) => Value::Bool(e.eval(row)?.is_null()),
+            Self::IsSame(a, b) => Value::Bool(a.eval(row)? == b.eval(row)?),
+            Self::In(e, list) => {
+                let value = e.eval(row)?;
+                let mut unknown = value.is_null();
+                for item in list {
+                    let item = item.eval(row)?;
+                    if item.is_null() {
+                        unknown = true;
+                    } else if item == value {
+                        return Ok(Value::Bool(true));
+                    }
+                }
+                if unknown {
+                    Value::Null
+                } else {
+                    Value::Bool(false)
+                }
+            }
+            Self::Like {
+                text,
+                pattern,
+                ignore_case,
+            } => match (text.eval(row)?, pattern.eval(row)?) {
+                (Value::Text(mut text), Value::Text(mut pattern)) => {
+                    if *ignore_case {
+                        text = text.to_lowercase();
+                        pattern = pattern.to_lowercase();
+                    }
+                    Value::Bool(like(&text, &pattern)?)
+                }
+                _ => Value::Null,
+            },
+            Self::Case(branches, otherwise) => {
+                for (condition, result) in branches {
+                    if condition.holds(row)? {
+                        return result.eval(row);
+                    }
+                }
+                otherwise.eval(row)?
+            }
+            Self::Coalesce(list) => {
+                for e in list {
+                    let value = e.eval(row)?;
+                    if !value.is_null() {
+                        return Ok(value);
+                    }
+                }
+                Value::Null
+            }
+            Self::Call(function, args) => {
+                let args = args.iter().map(|e| e.eval(row));
+                call(*function, args.collect::<Result<_, _>>()?)?
+            }
+        })
+    }
+
+    /// Whether a condition is true, which null is not.
+    pub fn holds(&self, row: Row) -> Result<bool, SqlError> {
+        Ok(self.eval(row)? == Value::Bool(true))
+    }
+}
+
+impl CompareOp {
+    fn holds(self, order: Ordering) -> bool {
+        match self {
+            Self::Equal => order.is_eq(),
+            Self::NotEqual => order.is_ne(),
+            Self::Less => order.is_lt(),
+            Self::LessOrEqual => order.is_le(),
+            Self::Greater => order.is_gt(),
+            Self::GreaterOrEqual => order.is_ge(),
+        }
+    }
+}
+
+fn arith(op: ArithOp, a: Value, b: Value, ty: Type) -> Result<Value, SqlError> {
+    let by_zero = || SqlError::new(code::DIVISION_BY_ZERO, "division by zero");
+    let divides = matches!(op, ArithOp::Divide | ArithOp::Modulo);
+    match (a, b) {
+        (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+        (Value::Int(_), Value::Int(0)) if divides => Err(by_zero()),
+        (Value::Int(a), Value::Int(b)) => {
+            let result = match op {
+                ArithOp::Add => a.checked_add(b),
+                ArithOp::Subtract => a.checked_sub(b),
+                ArithOp::Multiply => a.checked_mul(b),
+                ArithOp::Divide => a.checked_div(b),
+                // The smallest integer modulo -1 is 0, but its division overflows.
+                ArithOp::Modulo => Some(a.wrapping_rem(b)),
+            };
+            integer(result.ok_or_else(|| super::value::out_of_range(ty))?, ty)
+        }
+        (Value::Numeric(_), Value::Numeric(b)) if divides && b.is_zero() => Err(by_zero()),
+        (Value::Numeric(a), Value::Numeric(b)) => {
+            let result = match op {
+                ArithOp::Add => add(a, b),
+                ArithOp::Subtract => add(a, -b),
+                ArithOp::Multiply => {
+                    let scale = a.fractional_digit_count() + b.fractional_digit_count();
+                    (a * b).with_scale_round(scale.min(MAX_SCALE), RoundingMode::HalfUp)
+                }
+                ArithOp::Divide => divide(&a, &b),
+                ArithOp::Modulo => {
+                    let whole = (&a / &b).with_scale_round(0, RoundingMode::Down);
+                    let scale = b.fractional_digit_count();
+                    add(a, -(whole * b).with_scale(scale))
+                }
+            };
+            Ok(Value::Numeric(check_numeric(result)?))
+        }
+        (a, b) => unreachable!("arithmetic on {a:?} and {b:?}"),
+    }
+}
+
+/// Adds and keeps the decimal places of both. The library drops them when one side is zero.
+pub(crate) fn add(a: BigDecimal, b: BigDecimal) -> BigDecimal {
+    let scale = a.fractional_digit_count().max(b.fractional_digit_count());
+    (a + b).with_scale(scale)
+}
+
+/// Divides with as many decimal places as Postgres, which wants at least 16 significant digits.
+pub(crate) fn divide(a: &BigDecimal, b: &BigDecimal) -> BigDecimal {
+    // The position and value of the first digit in base 10,000.
+    let first = |n: &BigDecimal| -> (i64, i64) {
+        if n.is_zero() {
+            return (0, 0);
+        }
+        let power = n.digits() as i64 - n.fractional_digit_count() - 1;
+        let weight = power.div_euclid(4);
+        let group = n.abs() * BigDecimal::new(1.into(), weight * 4);
+        let group = group.with_scale_round(0, RoundingMode::Down);
+        (weight, group.to_string().parse().unwrap_or(0))
+    };
+    let ((weight_a, first_a), (weight_b, first_b)) = (first(a), first(b));
+    let weight = weight_a - weight_b - i64::from(first_a <= first_b);
+    let scale = (16 - weight * 4)
+        .max(a.fractional_digit_count())
+        .max(b.fractional_digit_count())
+        .clamp(0, 1_000);
+    // One integer division, rounded half away from zero.
+    let (digits_a, scale_a) = a.as_bigint_and_exponent();
+    let (digits_b, scale_b) = b.as_bigint_and_exponent();
+    let shift = scale + 1 - scale_a + scale_b;
+    let ten = |n: i64| bigdecimal::num_bigint::BigInt::from(10).pow(n as u32);
+    let quotient = if shift >= 0 {
+        digits_a * ten(shift) / digits_b
+    } else {
+        digits_a / (digits_b * ten(-shift))
+    };
+    BigDecimal::new(quotient, scale + 1).with_scale_round(scale, RoundingMode::HalfUp)
+}
+
+fn call(function: Function, args: Vec<Value>) -> Result<Value, SqlError> {
+    if args.iter().any(Value::is_null) {
+        return Ok(Value::Null);
+    }
+    Ok(match (function, args.as_slice()) {
+        (Function::UuidV7, _) => Value::Uuid(Uuid::now_v7()),
+        (Function::UuidV4, _) => Value::Uuid(uuid_v4()),
+        (Function::UuidV7Beside, [Value::Uuid(other)]) => {
+            let id = TransferId::now_v7().beside(AccountId::from(*other));
+            Value::Uuid(id.into())
+        }
+        (Function::Abs(ty), [Value::Int(n)]) => {
+            let n = n.checked_abs();
+            integer(n.ok_or_else(|| super::value::out_of_range(ty))?, ty)?
+        }
+        (Function::Abs(_), [Value::Numeric(n)]) => Value::Numeric(n.abs()),
+        (Function::Lower, [Value::Text(text)]) => Value::Text(text.to_lowercase()),
+        (Function::Upper, [Value::Text(text)]) => Value::Text(text.to_uppercase()),
+        (Function::Length, [Value::Text(text)]) => Value::Int(text.chars().count() as i64),
+        (Function::Concat, [Value::Text(a), Value::Text(b)]) => Value::Text(format!("{a}{b}")),
+        (function, args) => unreachable!("{function:?} of {args:?}"),
+    })
+}
+
+pub(crate) fn uuid_v4() -> Uuid {
+    // Random in all bits except the ones that name the version, like any v4.
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).expect("the operating system has random numbers");
+    uuid::Builder::from_random_bytes(bytes).into_uuid()
+}
+
+/// Matches `%` with any text and `_` with any character. A backslash takes the next one literally.
+fn like(text: &str, pattern: &str) -> Result<bool, SqlError> {
+    enum Part {
+        Any,
+        One,
+        Exactly(char),
+    }
+    let mut parts = Vec::new();
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        parts.push(match c {
+            '%' => Part::Any,
+            '_' => Part::One,
+            '\\' => Part::Exactly(chars.next().ok_or_else(|| {
+                let message = "LIKE pattern must not end with escape character";
+                SqlError::new("22025", message)
+            })?),
+            c => Part::Exactly(c),
+        });
+    }
+    let text: Vec<char> = text.chars().collect();
+    let (mut t, mut p) = (0, 0);
+    // The last `%`, and the text position up to which it has matched.
+    let mut retry = None;
+    while t < text.len() {
+        match parts.get(p) {
+            Some(Part::Any) => {
+                retry = Some((p, t));
+                p += 1;
+            }
+            Some(Part::One) => (t, p) = (t + 1, p + 1),
+            Some(Part::Exactly(c)) if *c == text[t] => (t, p) = (t + 1, p + 1),
+            _ => match retry {
+                Some((any, from)) => {
+                    retry = Some((any, from + 1));
+                    (t, p) = (from + 1, any + 1);
+                }
+                None => return Ok(false),
+            },
+        }
+    }
+    Ok(parts[p..].iter().all(|part| matches!(part, Part::Any)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The results are those of Postgres, which keeps the decimal places of zeros.
+    #[test]
+    fn arithmetic_keeps_decimal_places() {
+        use ArithOp::*;
+        for (a, op, b, expected) in [
+            ("23", Add, "0.0", "23.0"),
+            ("0.00", Subtract, "5", "-5.00"),
+            ("0.000", Multiply, "7.0", "0.0000"),
+            ("0.001", Modulo, "1.00000", "0.00100"),
+            ("-7", Modulo, "3.0", "-1.0"),
+        ] {
+            let [x, y] = [a, b].map(|n| Value::parse(n, Type::Numeric).unwrap());
+            let result = arith(op, x, y, Type::Numeric).unwrap();
+            assert_eq!(result.to_string(), expected, "{a} {op:?} {b}");
+        }
+    }
+
+    #[test]
+    fn like_matches_patterns() {
+        for (text, pattern, expected) in [
+            ("", "", true),
+            ("", "%", true),
+            ("abc", "abc", true),
+            ("abc", "ab", false),
+            ("abc", "a%", true),
+            ("abc", "%c", true),
+            ("abc", "%b%", true),
+            ("abc", "_b_", true),
+            ("abc", "____", false),
+            ("aXbXc", "a%X_", true),
+            ("50%", "50\\%", true),
+            ("505", "50\\%", false),
+            ("☃☃", "__", true),
+        ] {
+            assert_eq!(like(text, pattern).unwrap(), expected, "{text} {pattern}");
+        }
+        assert!(like("a", "\\").is_err());
+    }
+
+    /// The expected results come from Postgres.
+    #[test]
+    fn division_has_the_decimal_places_of_postgres() {
+        for (a, b, expected) in [
+            ("1", "3", "0.33333333333333333333"),
+            ("10", "4", "2.5000000000000000"),
+            ("100", "3", "33.3333333333333333"),
+            ("-2", "3", "-0.66666666666666666667"),
+            ("0", "5", "0.00000000000000000000"),
+            ("1234567", "10", "123456.700000000000"),
+        ] {
+            let [a, b] = [a, b].map(|n| n.parse::<BigDecimal>().unwrap());
+            assert_eq!(divide(&a, &b).to_plain_string(), expected, "{a} / {b}");
+        }
+    }
+}
