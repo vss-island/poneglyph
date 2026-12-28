@@ -5,10 +5,11 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Identifies one shard. The number of shards is fixed when a ledger is created.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ShardId(pub u16);
 
 /// An account id. It decides which shard the account lives on, so any node can route a request
@@ -20,7 +21,7 @@ pub struct ShardId(pub u16);
 /// The shard is the lowest 16 bits, modulo the number of shards. Those bits are random in an
 /// ordinary UUIDv7, so accounts spread out evenly. Transfers within a shard are faster, so use
 /// [`beside`](Self::beside) to put accounts that often trade with each other together.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct AccountId(pub u128);
 
 impl AccountId {
@@ -81,7 +82,7 @@ impl fmt::Display for AccountId {
 /// Any 128-bit value works. UUIDv7 is the recommended kind: [`TransferId::now_v7`] makes one, an
 /// existing [`Uuid`] converts without loss. The time inside it is the client's, so the ledger never
 /// uses it for ordering.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct TransferId(pub u128);
 
 impl TransferId {
@@ -123,11 +124,11 @@ impl fmt::Display for TransferId {
 }
 
 /// Groups accounts that can trade with each other, normally one per currency.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct LedgerCode(pub u32);
 
 /// A limit that the ledger enforces on every transfer. Held amounts count against it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BalanceLimit {
     None,
     /// The account can't spend more than it has received, such as a customer's wallet.
@@ -136,7 +137,7 @@ pub enum BalanceLimit {
     CreditsWithinDebits,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
     pub id: AccountId,
     pub ledger: LedgerCode,
@@ -144,7 +145,7 @@ pub struct Account {
 }
 
 /// Moves `amount` from `debit` to `credit`. Both sides always change by the same amount.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transfer {
     pub id: TransferId,
     pub debit: AccountId,
@@ -153,7 +154,7 @@ pub struct Transfer {
 }
 
 /// An account with its running totals.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountBalance {
     pub account: Account,
     /// Nanoseconds since the Unix epoch.
@@ -166,7 +167,7 @@ pub struct AccountBalance {
 }
 
 /// Names a row of an ordinary SQL table. The SQL layer decides what the bytes mean.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct RowKey {
     pub table: u32,
     /// Decides the shard, in the same way as the lowest 16 bits of an id.
@@ -175,7 +176,7 @@ pub(crate) struct RowKey {
 }
 
 /// One change in a [`Transaction`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Write {
     OpenAccount(Account),
     Transfer(Transfer),
@@ -194,7 +195,7 @@ pub(crate) enum Write {
 ///
 /// They are checked in the order they were added. So a transfer can use an account that was opened
 /// before it, and spend money that came in before it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transaction {
     pub(crate) writes: Vec<Write>,
     /// The writes with these indexes must be new. A duplicate rejects the transaction.
@@ -226,7 +227,7 @@ impl Transaction {
 }
 
 /// Proof that a whole transaction is on disk.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitReceipt {
     /// Nanoseconds since the Unix epoch. If everything was a duplicate, the latest of their times.
     pub posted_at: u64,
@@ -234,7 +235,7 @@ pub struct CommitReceipt {
     pub duplicates: Vec<Duplicate>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Duplicate {
     /// Position in the transaction, from 0.
     pub index: usize,
@@ -251,7 +252,7 @@ pub struct Receipt {
     pub duplicate: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostedTransfer {
     pub transfer: Transfer,
     pub posted_at: u64,
@@ -261,13 +262,13 @@ pub struct PostedTransfer {
 ///
 /// For a ledger code, added over all shards with [`u128::wrapping_add`], `debits_posted` equals
 /// `credits_posted` whenever `pending_holds` is zero everywhere. The totals wrap around at 2^128.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Totals {
     pub debits_posted: u128,
     pub credits_posted: u128,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShardSummary {
     pub accounts: usize,
     /// Transfers that this shard has a part in, so one transfer can count on up to three shards:
@@ -280,7 +281,7 @@ pub struct ShardSummary {
 
 /// Why the ledger refused a request. A refused request changed no balance, so the same id can be
 /// sent again once the cause is fixed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reject {
     UnknownShard(ShardId),
     AccountNotFound(AccountId),
@@ -329,11 +330,11 @@ impl fmt::Display for Reject {
 #[derive(Debug)]
 pub enum Error {
     Rejected(Reject),
-    /// The shard stopped before it answered, so the request may or may not have taken effect.
-    /// Reopen the ledger and send it again with the same id.
+    /// The shard stopped before it answered, or the connection to its node broke. So the request
+    /// may or may not have taken effect. Send it again with the same id when the shard is back.
     Unavailable {
         shard: ShardId,
-        /// The disk error that stopped the shard, if that was the reason.
+        /// The disk error that stopped the shard, or its missing connection.
         cause: Option<String>,
     },
     /// The files on disk contradict themselves. No history was changed.
@@ -348,6 +349,13 @@ pub enum Error {
     /// Another process has this ledger open.
     Locked(PathBuf),
     InvalidShardCount,
+    /// Something is wrong with the cluster file, or it doesn't fit the directory.
+    Cluster(String),
+    /// A shard on another node couldn't answer a question.
+    Remote {
+        shard: ShardId,
+        detail: String,
+    },
     Io(io::Error),
 }
 
@@ -356,7 +364,11 @@ impl fmt::Display for Error {
         match self {
             Self::Rejected(r) => write!(f, "rejected: {r}"),
             Self::Unavailable { shard, cause } => {
-                write!(f, "shard {} stopped, so the outcome is unknown", shard.0)?;
+                write!(
+                    f,
+                    "shard {} gave no answer, so the outcome is unknown",
+                    shard.0
+                )?;
                 match cause {
                     Some(cause) => write!(f, ": {cause}"),
                     None => Ok(()),
@@ -370,6 +382,8 @@ impl fmt::Display for Error {
             Self::NotFound(p) => write!(f, "{} does not hold a ledger", p.display()),
             Self::Locked(p) => write!(f, "{} is open in another process", p.display()),
             Self::InvalidShardCount => write!(f, "a ledger needs at least one shard"),
+            Self::Cluster(detail) => write!(f, "{detail}"),
+            Self::Remote { shard, detail } => write!(f, "shard {}: {detail}", shard.0),
             Self::Io(e) => write!(f, "I/O error: {e}"),
         }
     }

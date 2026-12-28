@@ -3,9 +3,9 @@
 A database for ledgers, written in Rust. The goal is a SQL-compatible database that is optimized for
 moving money between accounts and can shard across machines.
 
-**Status:** it runs on one machine, as a server for Postgres clients or as an embedded Rust library.
-There are no passwords, no encryption and no replication yet, and the on-disk format may still
-change. Don't keep real money in it.
+**Status:** it runs on one or several machines, as a server for Postgres clients or as an embedded Rust
+library. There are no passwords and no replication yet, and the on-disk format may still change. Don't
+keep real money in it.
 
 ## Start it
 
@@ -39,6 +39,39 @@ INSERT INTO transfers VALUES
 INSERT INTO orders (transfer, note) VALUES ('0194d3c0-0000-7000-8000-0000000000ff', 'coffee');
 COMMIT;
 ```
+
+## Several machines
+
+The shards of one database can be on several machines, which are called nodes. Each node has its own
+shards and can answer every query.
+
+```sh
+poneglyph --new-cluster cluster.txt --nodes db1:5433,db2:5433,db3:5433 --shards 24
+```
+
+Copy that file to every machine, and start each node there with its own number:
+
+```sh
+poneglyph --cluster cluster.txt --node 1 --create /var/lib/poneglyph   # on db1, the first time
+poneglyph --cluster cluster.txt --node 1 /var/lib/poneglyph            # on db1, from then on
+```
+
+- **Keep the file secret.** It has the private key that protects the connections between the nodes.
+  Whoever has it can read and change everything. Clients still connect without passwords, so each node
+  accepts them only from its own machine.
+- **Without `--create`, a node never starts empty.** If its disk wasn't mounted, that would look like a
+  new node, and its money would seem to be gone.
+- **Never run a node twice.** The other nodes remember the newest start of each node, and refuse older
+  copies and nodes that were created a second time. Those then stop. But a copy that can't reach any
+  other node doesn't find out, and still answers clients on its own machine.
+- **Let only the nodes reach the port for nodes,** for example with a firewall. Strangers can't read or
+  change anything there, but they can keep nodes from connecting again.
+- **There are no copies yet.** While a node is away, its shards are too. Transactions and queries on
+  other shards carry on, but a query over all shards fails. A transaction that was running may be
+  reported with an unknown outcome (`08007`). Send it again with the same ids.
+- **The clocks of the machines** must not differ by more than ten seconds, or the nodes won't talk to
+  each other. Use NTP.
+- **The list of tables** is on shard 0, so a node waits for the node with that shard when it starts.
 
 ## What the core guarantees
 
@@ -156,6 +189,7 @@ the shard that has the answer. The transfers of one account come from its histor
 | --- | --- |
 | `src/ledger.rs` | The public API and the files on disk |
 | `src/actor.rs` | Mailboxes and threads |
+| `src/cluster/` | The connections to other nodes, and the files that describe a cluster, described in [docs/network-format.md](docs/network-format.md) |
 | `src/shard.rs` | One shard's rules and the cross-shard protocol, without threads or files |
 | `src/state.rs` | What a shard knows: balances and holds in memory, the rest in its store |
 | `src/store/`, `src/entry.rs` | The store and what is in it, described in [docs/store-format.md](docs/store-format.md) |
@@ -177,7 +211,8 @@ the shard that has the answer. The transfers of one account come from its histor
   transaction stays in memory on the other shards until the database is opened again.
 - An account's past goes by posting time. There is no way yet to post a transfer with an earlier
   date and get balances by that date.
-- The server only listens on addresses of its own machine, because there are no passwords yet.
+- The server only accepts clients from its own machine, because there are no passwords yet.
+- Nodes can't be added yet, and shards can't move to another node.
 - Joins, subqueries, indexes, savepoints and `REPEATABLE READ` don't exist yet. Neither do the system
   tables of Postgres, so `\d` in psql and tools such as SQLAlchemy don't work.
   `information_schema.tables` and `information_schema.columns` do.
@@ -194,7 +229,7 @@ the shard that has the answer. The transfers of one account come from its histor
 - A transaction across shards needs three disk syncs, one after another, before the caller gets its
   answer. Within a shard it needs one.
 - A transaction can write 768 KiB, which is about 12,000 transfers.
-- If a shard's disk fails, that shard stops until the ledger is reopened. The others carry on. If only
+- If a shard's disk fails, that shard stops until its node is restarted. The others carry on. If only
   a query can't read something, that query gets an error and the shard carries on.
 - If the last frame of a log is damaged, it looks the same as a write that a crash cut short, so it
   is dropped. Keeping copies on other machines is the planned answer.
@@ -210,6 +245,7 @@ things going wrong. The tests here copy that:
 | `src/sim/network.rs` | Also loses, repeats and reorders the messages between shards, and restarts single shards while the others carry on |
 | `src/sim/faults.rs` | Makes reads, writes and syncs fail, and fills up the disk, before it cuts the power |
 | `tests/kill.rs` | Kills a real process with `SIGKILL`, over and over |
+| `tests/cluster.rs` | Runs three servers as one database, kills them, and cuts or stalls the connections between them while clients make payments |
 | `tests/damage.rs` | Damages, cuts, swaps and extends the files, and fills up the disk |
 | `tests/model.rs` | Does random work on a ledger, and compares every answer with a simple model |
 | `tests/slt.rs` | Runs the thousands of SQL statements in [tests/slt](tests/slt/README.md) in five setups |

@@ -10,16 +10,18 @@ pub(crate) mod error;
 mod expr;
 mod insert;
 mod plan;
-mod select;
+pub(crate) mod select;
 pub(crate) mod session;
 pub(crate) mod value;
 
+use std::net::TcpListener;
 use std::path::Path;
 use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
 
+use crate::cluster::Cluster;
 use crate::ledger::Ledger;
-use crate::record::TABLES_SHARD;
-use crate::shard::Scope;
+use crate::question::{Answer, Question};
 use crate::types::{Error, Reject};
 use catalog::{Catalog, Table};
 use error::{SqlError, code};
@@ -40,27 +42,64 @@ pub(crate) const USER: &str = "poneglyph";
 pub struct Database {
     ledger: Ledger,
     catalog: RwLock<Arc<Catalog>>,
+    /// Whether a table can be made without this node noticing.
+    has_other_nodes: bool,
 }
 
 impl Database {
     /// Creates a database in `dir`. See [`Ledger::create`].
     pub fn create(dir: impl AsRef<Path>, shard_count: u16) -> Result<Self, Error> {
-        Self::new(Ledger::create(dir, shard_count)?)
+        Self::new(Ledger::create(dir, shard_count)?, false)
     }
 
     /// Opens an existing database, which can also be one that was made with [`Ledger::create`].
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, Error> {
-        Self::new(Ledger::open(dir)?)
+        Self::new(Ledger::open(dir)?, false)
     }
 
     /// See [`Ledger::open_with_memory`].
     pub fn open_with_memory(dir: impl AsRef<Path>, bytes_per_shard: usize) -> Result<Self, Error> {
-        Self::new(Ledger::open_with_memory(dir, bytes_per_shard)?)
+        Self::new(Ledger::open_with_memory(dir, bytes_per_shard)?, false)
     }
 
-    fn new(ledger: Ledger) -> Result<Self, Error> {
-        let catalog = RwLock::new(Arc::new(load_catalog(&ledger)?));
-        Ok(Self { ledger, catalog })
+    /// Creates one node of a database on several machines. See [`Ledger::create_node`].
+    ///
+    /// Waits until the node with the list of tables is connected, which is the one with shard 0.
+    pub fn create_node(
+        dir: impl AsRef<Path>,
+        cluster: &Cluster,
+        node: u16,
+        listener: TcpListener,
+    ) -> Result<Self, Error> {
+        Self::new(Ledger::create_node(dir, cluster, node, listener)?, true)
+    }
+
+    /// Opens one node of a database on several machines. See [`Ledger::open_node`].
+    ///
+    /// Waits until the node with the list of tables is connected, which is the one with shard 0.
+    pub fn open_node(
+        dir: impl AsRef<Path>,
+        cluster: &Cluster,
+        node: u16,
+        listener: TcpListener,
+    ) -> Result<Self, Error> {
+        Self::new(Ledger::open_node(dir, cluster, node, listener)?, true)
+    }
+
+    fn new(ledger: Ledger, has_other_nodes: bool) -> Result<Self, Error> {
+        let catalog = loop {
+            match load_catalog(&ledger) {
+                Err(Error::Unavailable { shard, .. }) if !ledger.has_shard(shard) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                catalog => break catalog?,
+            }
+        };
+        Ok(Self {
+            ledger,
+            catalog: RwLock::new(Arc::new(catalog)),
+            has_other_nodes,
+        })
     }
 
     pub fn ledger(&self) -> &Ledger {
@@ -85,16 +124,14 @@ impl Database {
 }
 
 fn load_catalog(ledger: &Ledger) -> Result<Catalog, Error> {
-    let tables = ledger.read_all([TABLES_SHARD], &Scope::All, |state| {
-        let tables = state.tables().iter().zip(0..);
-        let tables = tables.map(|(t, number)| {
-            Table::decode(number, &t.name, &t.definition).ok_or_else(|| t.name.clone())
-        });
-        tables.collect::<Result<Vec<_>, _>>()
-    })?;
-    let tables = tables.into_iter().collect::<Result<Vec<_>, _>>();
-    let tables = tables.map_err(|name| Error::UnknownTableFormat(name.to_string()))?;
-    Ok(Catalog::new(tables.into_iter().flatten()))
+    let Answer::Tables(tables) = ledger.ask(Question::Tables)? else {
+        unreachable!("it asked for tables");
+    };
+    let tables = tables.iter().zip(0..).map(|(t, number)| {
+        Table::decode(number, &t.name, &t.definition)
+            .ok_or_else(|| Error::UnknownTableFormat(t.name.to_string()))
+    });
+    Ok(Catalog::new(tables.collect::<Result<Vec<_>, _>>()?))
 }
 
 /// Translates an error from committing. Errors about one write are translated by `session`, which
@@ -131,7 +168,7 @@ fn read_error(e: Error) -> SqlError {
     match e {
         Error::Unavailable { shard, cause } => {
             let cause = cause.map(|c| format!(": {c}")).unwrap_or_default();
-            let message = format!("shard {} has stopped{cause}", shard.0);
+            let message = format!("shard {} is unavailable{cause}", shard.0);
             SqlError::new(code::UNAVAILABLE, message)
         }
         e => ledger_error(e),

@@ -3,13 +3,18 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::channel;
 
-use crate::actor::{ActorSystem, ReplyTo};
+use crate::actor::{ActorSystem, Places, ReadFailure};
+use crate::cluster::Cluster;
+use crate::cluster::link::{self, Link, Network};
+use crate::cluster::node_file::{self, NodeFile};
 use crate::log::{FILE_HEADER_LEN, Log, LogIdentity};
-use crate::shard::{Input, Scope, Shard, recover_all};
-use crate::state::State;
+use crate::question::{Answer, Question};
+use crate::shard::{Shard, recover_all};
 use crate::storage::{FsDirectory, StorageError, sync_dir};
 use crate::types::{
     Account, AccountBalance, AccountId, CommitReceipt, Error, PostedTransfer, Receipt, Reject,
@@ -34,8 +39,11 @@ const MIN_MEMORY_PER_SHARD: usize = 1 << 20;
 /// sync, so throughput grows with the number of concurrent callers and with
 /// [`transfer_many`](Self::transfer_many).
 pub struct Ledger {
-    /// Declared before the lock, so the actors stop before another process can get in.
+    // Dropped in this order: first nothing new arrives from other nodes, then the actors stop, and
+    // only then can another process get in.
+    _network: Option<Network>,
     actors: ActorSystem,
+    shard_count: u16,
     dir: PathBuf,
     _lock: File,
 }
@@ -44,10 +52,49 @@ impl Ledger {
     /// Creates a ledger in `dir`. The number of shards can't be changed later, so choose more than
     /// you have machines: shards can move between machines but not split.
     pub fn create(dir: impl AsRef<Path>, shard_count: u16) -> Result<Self, Error> {
-        let dir = dir.as_ref();
         if shard_count == 0 {
             return Err(Error::InvalidShardCount);
         }
+        let mut database = [0; 16];
+        getrandom::fill(&mut database).map_err(io::Error::other)?;
+        let manifest = LogIdentity {
+            database: u128::from_le_bytes(database),
+            shard: MANIFEST_SHARD,
+            shard_count,
+        };
+        let dir = dir.as_ref();
+        let lock = Self::make_files(dir, &manifest, None)?;
+        Self::start(dir, lock, None, None)
+    }
+
+    /// Creates the part of a ledger that belongs to one node of a cluster, and connects to the
+    /// other nodes. Do this once for every node, and use [`Ledger::open_node`] from then on.
+    ///
+    /// Other nodes connect to `listener`. They need to reach it at the node's address in the
+    /// cluster file.
+    pub fn create_node(
+        dir: impl AsRef<Path>,
+        cluster: &Cluster,
+        node: u16,
+        listener: TcpListener,
+    ) -> Result<Self, Error> {
+        let manifest = LogIdentity {
+            database: cluster.database,
+            shard: MANIFEST_SHARD,
+            shard_count: cluster.shard_count,
+        };
+        let file = NodeFile::new(node, cluster.node(node)?.first_shards())?;
+        let dir = dir.as_ref();
+        let lock = Self::make_files(dir, &manifest, Some(file))?;
+        Self::start(dir, lock, None, Some((cluster, node, listener)))
+    }
+
+    /// Makes all files of a new ledger. With a `node`, only its shards.
+    fn make_files(
+        dir: &Path,
+        identity: &LogIdentity,
+        node: Option<NodeFile>,
+    ) -> Result<File, Error> {
         fs::create_dir_all(dir)?;
         let lock = lock(dir)?;
         let manifest = manifest_path(dir);
@@ -57,62 +104,72 @@ impl Ledger {
 
         refuse_existing_history(dir)?;
 
-        let mut database = [0; 16];
-        getrandom::fill(&mut database).map_err(io::Error::other)?;
-        let database = u128::from_le_bytes(database);
-        for shard in 0..shard_count {
-            let path = log_path(dir, ShardId(shard));
-            let mut file = File::create(&path)?;
-            Log::create(
-                &mut file,
-                &LogIdentity {
-                    database,
-                    shard: ShardId(shard),
-                    shard_count,
-                },
-            )?;
+        // What a crash during an earlier attempt left may be for something else.
+        match fs::remove_file(dir.join(node_file::NAME)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        let shards = match &node {
+            Some(node) => node.shards.clone(),
+            None => (0..identity.shard_count).map(ShardId).collect(),
+        };
+        for shard in shards {
+            let mut file = File::create(log_path(dir, shard))?;
+            Log::create(&mut file, &LogIdentity { shard, ..*identity })?;
+        }
+        if let Some(node) = node {
+            node.write(dir)?;
         }
         sync_dir(dir)?;
 
         let tmp = dir.join("MANIFEST.tmp");
         let mut file = File::create(&tmp)?;
-        file.write_all(
-            &LogIdentity {
-                database,
-                shard: MANIFEST_SHARD,
-                shard_count,
-            }
-            .encode(),
-        )?;
+        file.write_all(&identity.encode())?;
         file.sync_all()?;
         fs::rename(&tmp, &manifest)?;
         sync_dir(dir)?;
         if let Some(parent) = fs::canonicalize(dir)?.parent() {
             sync_dir(parent)?;
         }
-        Self::start(dir, lock, None)
+        Ok(lock)
     }
 
     /// Opens an existing ledger. Anything that a crash interrupted is finished before this returns.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, Error> {
-        Self::open_in(dir.as_ref(), None)
+        Self::open_in(dir.as_ref(), None, None)
     }
 
     /// Like [`Ledger::open`], but each shard keeps only about this many bytes of new data in memory.
     /// No answer depends on it. With very little, a test reaches the code for data on disk soon.
     pub fn open_with_memory(dir: impl AsRef<Path>, bytes_per_shard: usize) -> Result<Self, Error> {
-        Self::open_in(dir.as_ref(), Some(bytes_per_shard))
+        Self::open_in(dir.as_ref(), Some(bytes_per_shard), None)
     }
 
-    fn open_in(dir: &Path, memory: Option<usize>) -> Result<Self, Error> {
+    /// Opens one node of a cluster, which [`Ledger::create_node`] made. This doesn't wait for the
+    /// other nodes. Until one of them is connected, its shards count as unavailable.
+    pub fn open_node(
+        dir: impl AsRef<Path>,
+        cluster: &Cluster,
+        node: u16,
+        listener: TcpListener,
+    ) -> Result<Self, Error> {
+        Self::open_in(dir.as_ref(), None, Some((cluster, node, listener)))
+    }
+
+    fn open_in(dir: &Path, memory: Option<usize>, node: Option<OwnNode>) -> Result<Self, Error> {
         if !manifest_path(dir).try_exists()? {
             return Err(Error::NotFound(dir.into()));
         }
         let lock = lock(dir)?;
-        Self::start(dir, lock, memory)
+        Self::start(dir, lock, memory, node)
     }
 
-    fn start(dir: &Path, lock: File, memory: Option<usize>) -> Result<Self, Error> {
+    fn start(
+        dir: &Path,
+        lock: File,
+        memory: Option<usize>,
+        node: Option<OwnNode>,
+    ) -> Result<Self, Error> {
         let path = manifest_path(dir);
         let manifest = fs::read(&path)?
             .as_slice()
@@ -128,18 +185,21 @@ impl Ledger {
             })
             .map_err(|detail| Error::Corrupt { path, detail })?;
 
+        let node_file = own_node_file(dir, &manifest, node.as_ref())?;
+        let own_shards = match &node_file {
+            Some(file) => file.shards.clone(),
+            None => (0..manifest.shard_count).map(ShardId).collect(),
+        };
+
         // Open every log before starting any thread, so a damaged one leaves nothing running.
         let mut shards = Vec::new();
         let memory = memory.unwrap_or_else(|| {
-            let part = MEMORY / usize::from(manifest.shard_count);
+            let part = MEMORY / own_shards.len().max(1);
             part.clamp(MIN_MEMORY_PER_SHARD, MAX_MEMORY_PER_SHARD)
         });
-        for shard in 0..manifest.shard_count {
-            let path = log_path(dir, ShardId(shard));
-            let identity = LogIdentity {
-                shard: ShardId(shard),
-                ..manifest
-            };
+        for shard in own_shards {
+            let path = log_path(dir, shard);
+            let identity = LogIdentity { shard, ..manifest };
             let file = match OpenOptions::new().read(true).write(true).open(&path) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     return Err(Error::Corrupt {
@@ -153,17 +213,42 @@ impl Ledger {
             let shard = Shard::open(file, Box::new(directory), &identity, memory);
             shards.push(shard.map_err(|e| storage_error(dir, identity.shard, e))?);
         }
-        recover_all(&mut shards).map_err(|(i, e)| storage_error(dir, ShardId(i as u16), e))?;
+        recover_all(&mut shards).map_err(|(shard, e)| storage_error(dir, shard, e))?;
 
+        let links = node.iter().flat_map(|(cluster, own, _)| {
+            let others = cluster.nodes.iter().filter(move |n| n.number != *own);
+            others.map(|n| Arc::new(Link::new(n.number)))
+        });
+        let actors = ActorSystem::start(shards, manifest.shard_count, links.collect())?;
+        let network = match (node, node_file) {
+            (Some((cluster, _, listener)), Some(mut file)) => {
+                file.count_start()?;
+                file.write(dir)?;
+                let places = actors.places().clone();
+                Some(link::start(cluster.clone(), listener, places, file, dir)?)
+            }
+            _ => None,
+        };
         Ok(Self {
-            actors: ActorSystem::start(shards)?,
+            _network: network,
+            actors,
+            shard_count: manifest.shard_count,
             dir: dir.into(),
             _lock: lock,
         })
     }
 
+    fn places(&self) -> &Places {
+        self.actors.places()
+    }
+
     pub fn shard_count(&self) -> u16 {
-        self.actors.len() as u16
+        self.shard_count
+    }
+
+    /// Whether a shard is on this node.
+    pub(crate) fn has_shard(&self, shard: ShardId) -> bool {
+        self.places().has(shard)
     }
 
     /// The shard that an account id belongs to, whether or not the account exists.
@@ -218,20 +303,13 @@ impl Ledger {
         for (index, transaction) in transactions.into_iter().enumerate() {
             let shard = transaction.coordinator(self.shard_count());
             shards.push(shard);
-            let reply_to = ReplyTo {
-                index,
-                channel: channel.clone(),
-            };
-            let input = Input::Commit {
-                reply_to,
-                transaction,
-            };
-            self.actors.send(shard, input);
+            let channel = channel.clone();
+            self.places().commit(shard, transaction, index, channel);
         }
         drop(channel);
         let mut results: Vec<_> = shards.iter().map(|_| None).collect();
-        // Ends when every shard has replied or dropped its copy of the channel.
-        for (index, result) in replies {
+        // Ends early if every shard has replied or dropped its copy of the channel.
+        for (index, result) in replies.iter().take(shards.len()) {
             results[index] = Some(result.map_err(Error::Rejected));
         }
         shards
@@ -243,9 +321,10 @@ impl Ledger {
 
     /// An account with its balance, which includes every transfer confirmed before this call.
     pub fn account(&self, id: AccountId) -> Result<Option<AccountBalance>, Error> {
-        self.read(self.shard_of(id), Scope::Account(id), move |state| {
-            Ok(state.account(id).copied())
-        })
+        match self.ask(Question::Account(id))? {
+            Answer::Account(account) => Ok(account),
+            other => unreachable!("{other:?} is not about an account"),
+        }
     }
 
     /// What an account had received and spent at a time in the past, in nanoseconds since the Unix
@@ -254,61 +333,85 @@ impl Ledger {
     /// This is one lookup, however long the account's history is. The answer for a time in the past
     /// never changes.
     pub fn totals_at(&self, id: AccountId, at: u64) -> Result<Option<Totals>, Error> {
-        self.read(self.shard_of(id), Scope::Past(id, at), move |state| {
-            state.totals_at(id, at)
-        })
+        match self.ask(Question::TotalsAt(id, at))? {
+            Answer::TotalsAt(totals) => Ok(totals),
+            other => unreachable!("{other:?} is not about the past"),
+        }
     }
 
     pub fn posted_transfer(&self, id: TransferId) -> Result<Option<PostedTransfer>, Error> {
-        let shard = id.shard(self.shard_count());
-        self.read(shard, Scope::Transfer(id), move |state| state.transfer(id))
+        match self.ask(Question::Transfer(id))? {
+            Answer::Transfer(transfer) => Ok(transfer),
+            other => unreachable!("{other:?} is not about a transfer"),
+        }
     }
 
     /// Totals for one shard as it is now. Summaries of different shards are not taken at the same
     /// instant, so they only add up while no transaction across shards is running.
     pub fn summary(&self, shard: ShardId) -> Result<ShardSummary, Error> {
-        self.read(shard, Scope::Unsettled, |state| Ok(state.summary()))
-    }
-
-    /// Runs `f` on a shard's own thread.
-    fn read<R: Send + 'static>(
-        &self,
-        shard: ShardId,
-        scope: Scope,
-        f: impl FnOnce(&State) -> Result<R, StorageError> + Send + 'static,
-    ) -> Result<R, Error> {
         if shard.0 >= self.shard_count() {
             return Err(Reject::UnknownShard(shard).into());
         }
-        let (channel, replies) = channel();
-        let run = Box::new(move |state: Result<&State, ShardId>| {
-            let _ = channel.send(state.map(f));
-        });
-        self.actors.send(shard, Input::Read { scope, run });
-        match replies.recv() {
-            Ok(result) => {
-                let result = result.map_err(|stopped| self.unavailable(stopped))?;
-                result.map_err(|e| storage_error(&self.dir, shard, e))
-            }
-            Err(_) => Err(self.unavailable(shard)),
+        match self.ask_all([shard], &Question::Summary)?.pop() {
+            Some(Answer::Summary(summary)) => Ok(summary),
+            other => unreachable!("{other:?} is not a summary"),
         }
     }
 
-    /// The time of now for a [`Scope::Snapshot`] of all shards. It is not before anything that was
+    /// Asks the one shard that knows the answer.
+    pub(crate) fn ask(&self, question: Question) -> Result<Answer, Error> {
+        let shard = question.shard(self.shard_count());
+        let shard = shard.expect("only one shard has the answer");
+        let mut answers = self.ask_all([shard], &question)?;
+        Ok(answers.pop().expect("one answer per shard"))
+    }
+
+    /// Asks each of these shards at the same time. The answers come in any order.
+    pub(crate) fn ask_all(
+        &self,
+        shards: impl IntoIterator<Item = ShardId>,
+        question: &Question,
+    ) -> Result<Vec<Answer>, Error> {
+        let (channel, replies) = channel();
+        let mut waiting = BTreeSet::new();
+        for shard in shards {
+            waiting.insert(shard);
+            let channel = channel.clone();
+            self.places().ask(shard, question.clone(), move |answer| {
+                let _ = channel.send((shard, answer));
+            });
+        }
+        drop(channel);
+        let mut answers = Vec::new();
+        // Without the limit, this would sleep once more until the channel is closed.
+        for (shard, result) in replies.iter().take(waiting.len()) {
+            waiting.remove(&shard);
+            answers.push(result.map_err(|e| match e {
+                ReadFailure::Stopped(stopped) => self.unavailable(stopped),
+                ReadFailure::Storage(e) => storage_error(&self.dir, shard, e),
+                ReadFailure::Remote(detail) => Error::Remote { shard, detail },
+            })?);
+        }
+        match waiting.first() {
+            Some(shard) => Err(self.unavailable(*shard)),
+            None => Ok(answers),
+        }
+    }
+
+    /// The time of now for a snapshot of all shards. It is not before anything that was
     /// confirmed until now.
     pub(crate) fn snapshot(&self) -> Result<u64, Error> {
         let (channel, replies) = channel();
         let mut waiting: BTreeSet<_> = (0..self.shard_count()).map(ShardId).collect();
         for shard in &waiting {
             let (shard, channel) = (*shard, channel.clone());
-            let tell = Box::new(move |clock| {
+            self.places().clock(shard, move |clock| {
                 let _ = channel.send((shard, clock));
             });
-            self.actors.send(shard, Input::Clock(tell));
         }
         drop(channel);
         let mut latest = 0;
-        for (shard, clock) in replies {
+        for (shard, clock) in replies.iter().take(waiting.len()) {
             waiting.remove(&shard);
             latest = latest.max(clock);
         }
@@ -318,42 +421,48 @@ impl Ledger {
         }
     }
 
-    /// Runs `f` on each of these shards at the same time.
-    pub(crate) fn read_all<R: Send + 'static>(
-        &self,
-        shards: impl IntoIterator<Item = ShardId>,
-        scope: &Scope,
-        f: impl Fn(&State) -> R + Clone + Send + 'static,
-    ) -> Result<Vec<R>, Error> {
-        let (channel, replies) = channel();
-        let mut waiting = BTreeSet::new();
-        for shard in shards {
-            waiting.insert(shard);
-            let (channel, f) = (channel.clone(), f.clone());
-            let run = Box::new(move |state: Result<&State, ShardId>| {
-                let _ = channel.send((shard, state.map(f)));
-            });
-            let scope = scope.clone();
-            self.actors.send(shard, Input::Read { scope, run });
-        }
-        drop(channel);
-        let mut results = Vec::new();
-        for (shard, result) in replies {
-            waiting.remove(&shard);
-            results.push(result.map_err(|stopped| self.unavailable(stopped))?);
-        }
-        match waiting.first() {
-            Some(shard) => Err(self.unavailable(*shard)),
-            None => Ok(results),
-        }
-    }
-
     fn unavailable(&self, shard: ShardId) -> Error {
         Error::Unavailable {
             shard,
-            cause: self.actors.failure(shard),
+            cause: self.places().failure(shard),
         }
     }
+}
+
+/// The cluster, the number of this node, and where the others connect to it.
+type OwnNode<'a> = (&'a Cluster, u16, TcpListener);
+
+/// The file that says which shards are here, or `None` if all are. Fails if this isn't the directory
+/// of this node.
+fn own_node_file(
+    dir: &Path,
+    manifest: &LogIdentity,
+    node: Option<&OwnNode>,
+) -> Result<Option<NodeFile>, Error> {
+    let place = dir.display();
+    let detail = match (NodeFile::read(dir)?, node) {
+        (None, None) => return Ok(None),
+        (Some(file), None) => {
+            format!("{place} belongs to node {} of a cluster", file.node)
+        }
+        (None, Some(_)) => {
+            format!("{place} has a whole database, which can't be a node of a cluster")
+        }
+        (Some(_), Some((cluster, ..)))
+            if (cluster.database, cluster.shard_count)
+                != (manifest.database, manifest.shard_count) =>
+        {
+            format!("{place} belongs to another cluster than the one in the cluster file")
+        }
+        (Some(file), Some((_, own, _))) if file.node != *own => {
+            format!("{place} belongs to node {}, not to node {own}", file.node)
+        }
+        (Some(file), Some((cluster, own, _))) => {
+            cluster.node(*own)?;
+            return Ok(Some(file));
+        }
+    };
+    Err(Error::Cluster(detail))
 }
 
 /// Checks every log in `dir` before a new ledger touches any of them.

@@ -4,12 +4,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bigdecimal::{BigDecimal, RoundingMode};
+use serde::{Deserialize, Serialize};
 
 use super::error::{SqlError, code};
 use super::value::{Type, Value, out_of_range};
 use crate::types::RowKey;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum TableId {
     Accounts,
     Transfers,
@@ -20,7 +21,7 @@ pub(crate) enum TableId {
     SchemaColumns,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Table {
     pub id: TableId,
     pub name: String,
@@ -29,7 +30,7 @@ pub(crate) struct Table {
     pub key: Vec<usize>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Column {
     pub name: String,
     pub ty: Type,
@@ -40,7 +41,7 @@ pub(crate) struct Column {
     pub generated: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Limit {
     None,
     /// `varchar(n)`, in characters.
@@ -49,7 +50,7 @@ pub(crate) enum Limit {
     Digits(u32, u32),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Default {
     Constant(Value),
     Now,

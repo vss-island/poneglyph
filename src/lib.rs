@@ -2,9 +2,11 @@
 #![forbid(unsafe_code)]
 
 mod actor;
+mod cluster;
 mod entry;
 mod ledger;
 mod log;
+mod question;
 mod record;
 mod server;
 mod shard;
@@ -16,6 +18,7 @@ mod storage;
 mod store;
 mod types;
 
+pub use cluster::Cluster;
 pub use ledger::Ledger;
 pub use server::serve;
 pub use sql::Database;

@@ -3,6 +3,7 @@
 //! String literals, nulls and parameters start without a type, and take the one that their
 //! surroundings need. That is how `id = $1` or `id = '0194…'` compares UUIDs.
 
+use serde::{Deserialize, Serialize};
 use sqlparser::ast::{
     self, BinaryOperator, CastKind, DataType, ExactNumberInfo, FunctionArg, FunctionArgExpr,
     FunctionArguments, Ident, ObjectName, TimezoneInfo, UnaryOperator,
@@ -26,7 +27,7 @@ impl Typed {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Aggregate {
     pub kind: AggregateKind,
     /// `None` for `count(*)`.
@@ -35,7 +36,7 @@ pub(crate) struct Aggregate {
     pub ty: Type,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum AggregateKind {
     Count,
     Sum,
@@ -608,7 +609,7 @@ impl Binder<'_> {
         let mut call = |bound: Vec<Typed>, f, types: &[Type], result| {
             let args = bound.into_iter().zip(types);
             let args = args.map(|(e, ty)| {
-                self.convert(e, *ty, false).map_err(|e| match e.code {
+                self.convert(e, *ty, false).map_err(|e| match &*e.code {
                     code::TYPE_MISMATCH => no_function(),
                     _ => e,
                 })

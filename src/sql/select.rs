@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bigdecimal::BigDecimal;
+use serde::{Deserialize, Serialize};
 
 use super::bind::{Aggregate, AggregateKind};
 use super::catalog::{Table, TableId, decode_row};
@@ -14,13 +15,14 @@ use super::expr::{CompareOp, Expr, Row, add, divide};
 use super::plan::{Order, Select, SortKey};
 use super::value::{Type, Value, check_numeric, integer, out_of_range};
 use super::{Database, read_error};
+use crate::question::{Answer, Question};
 use crate::shard::Scope;
 use crate::state::State;
 use crate::store::Direction;
 use crate::types::{AccountBalance, AccountId, PostedTransfer, RowKey, ShardId, TransferId};
 
 /// Where the rows that can match are.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 enum Access {
     Account(AccountId),
     Transfer(TransferId),
@@ -29,6 +31,18 @@ enum Access {
     TransfersOf(AccountId, u64, u64),
     Row(RowKey),
     Everything,
+}
+
+/// A shard's part of a SELECT.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Scan {
+    /// The parameters are filled in.
+    select: Arc<Select>,
+    access: Access,
+    /// The number of rows that the whole result needs.
+    needed: Option<usize>,
+    /// If it looks at everything, it leaves out what was posted after this time.
+    at: u64,
 }
 
 /// `now` is the time at which the transaction started.
@@ -69,6 +83,9 @@ pub(crate) fn run(
         }
         Some(table) if matches!(table.id, TableId::SchemaTables | TableId::SchemaColumns) => {
             let mut part = Part::new(&select, needed);
+            if db.has_other_nodes {
+                db.reload_catalog().map_err(read_error)?;
+            }
             for row in db.catalog().schema_rows(table.id) {
                 if part.add(&|i| row[i].clone())?.is_full() {
                     break;
@@ -79,24 +96,28 @@ pub(crate) fn run(
         Some(table) => {
             let access = choose_access(table, select.filter.as_ref());
             let count = db.ledger.shard_count();
-            // One shard is at one time anyway.
-            let mut at = u64::MAX;
-            let (shards, scope) = match &access {
-                Access::Account(id) | Access::TransfersOf(id, ..) => {
-                    (one(id.shard(count)), Scope::Account(*id))
-                }
-                Access::Transfer(id) => (one(id.shard(count)), Scope::Transfer(*id)),
-                Access::Row(key) => (one(key.shard(count)), Scope::Row(key.clone())),
-                Access::Everything if count == 1 => (0..count, Scope::All),
-                Access::Everything => {
-                    at = db.ledger.snapshot().map_err(read_error)?;
-                    (0..count, Scope::Snapshot(at))
-                }
+            let shard = match &access {
+                Access::Account(id) | Access::TransfersOf(id, ..) => Some(id.shard(count)),
+                Access::Transfer(id) => Some(id.shard(count)),
+                Access::Row(key) => Some(key.shard(count)),
+                Access::Everything => None,
             };
-            let on_shard = select.clone();
-            let scan = move |state: &State| scan(state, &on_shard, &access, needed, at);
-            let results = db.ledger.read_all(shards.map(ShardId), &scope, scan);
-            for part in results.map_err(read_error)? {
+            let at = match shard {
+                None if count > 1 => db.ledger.snapshot().map_err(read_error)?,
+                _ => u64::MAX, // One shard is at one time anyway.
+            };
+            let scan = Scan {
+                select: select.clone(),
+                access,
+                needed,
+                at,
+            };
+            let shards = shard.map_or(0..count, |s| s.0..s.0 + 1).map(ShardId);
+            let answers = db.ledger.ask_all(shards, &Question::Scan(Arc::new(scan)));
+            for answer in answers.map_err(read_error)? {
+                let Answer::Scan(part) = answer else {
+                    unreachable!("{answer:?} doesn't answer a scan");
+                };
                 parts.push(part?);
             }
         }
@@ -107,10 +128,6 @@ pub(crate) fn run(
         rows.truncate(limit);
     }
     Ok(rows)
-}
-
-fn one(shard: ShardId) -> std::ops::Range<u16> {
-    shard.0..shard.0 + 1
 }
 
 fn no_columns(_: usize) -> Value {
@@ -234,15 +251,32 @@ fn history_direction(select: &Select) -> Option<Direction> {
     })
 }
 
-/// Runs on a shard's thread. Leaves out what was posted after `at`, if it looks at everything.
-fn scan(
-    state: &State,
-    select: &Select,
-    access: &Access,
-    needed: Option<usize>,
-    at: u64,
-) -> Result<PartResult, SqlError> {
-    let mut part = Part::new(select, needed);
+impl Scan {
+    pub fn scope(&self) -> Scope {
+        match &self.access {
+            Access::Account(id) | Access::TransfersOf(id, ..) => Scope::Account(*id),
+            Access::Transfer(id) => Scope::Transfer(*id),
+            Access::Row(key) => Scope::Row(key.clone()),
+            Access::Everything if self.at == u64::MAX => Scope::All,
+            Access::Everything => Scope::Snapshot(self.at),
+        }
+    }
+
+    /// Runs on a shard's thread.
+    pub fn run(&self, state: &State) -> Result<PartResult, SqlError> {
+        scan(state, self)
+    }
+}
+
+fn scan(state: &State, scan: &Scan) -> Result<PartResult, SqlError> {
+    let Scan {
+        select,
+        access,
+        needed,
+        at,
+    } = scan;
+    let at = *at;
+    let mut part = Part::new(select, *needed);
     let table = select.table.as_ref().expect("a scan needs a table");
     match (table.id, access) {
         (TableId::Accounts, Access::Account(id)) => {
@@ -437,7 +471,8 @@ impl<'a> Part<'a> {
 }
 
 /// What a shard sends back.
-struct PartResult {
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct PartResult {
     rows: Vec<Sortable>,
     groups: Groups,
 }
@@ -524,16 +559,33 @@ fn merge(
 }
 
 /// An aggregate that is being computed.
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 struct Total {
     kind: AggregateKind,
     /// The number of values that were not null.
     count: u64,
     /// For sums of integers.
     integer: i128,
+    #[serde(with = "numeric")]
     numeric: BigDecimal,
     /// The smallest or largest value.
     best: Option<Value>,
+}
+
+/// Sends a [`BigDecimal`] as a [`Value`].
+mod numeric {
+    use super::{BigDecimal, Deserialize, Serialize, Value};
+
+    pub fn serialize<S: serde::Serializer>(n: &BigDecimal, s: S) -> Result<S::Ok, S::Error> {
+        Value::Numeric(n.clone()).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BigDecimal, D::Error> {
+        match Value::deserialize(d)? {
+            Value::Numeric(n) => Ok(n),
+            _ => Err(serde::de::Error::custom("not a numeric")),
+        }
+    }
 }
 
 impl Total {
