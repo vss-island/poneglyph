@@ -766,6 +766,16 @@ mod tests {
     }
 
     #[test]
+    fn a_log_for_no_shards_is_refused() {
+        let mut header = ID.encode();
+        header[30..32].fill(0);
+        let crc = crc32fast::hash(&header[..32]);
+        header[32..].copy_from_slice(&crc.to_le_bytes());
+        let error = LogIdentity::decode(&header).unwrap_err();
+        assert!(error.contains("without shards"), "{error}");
+    }
+
+    #[test]
     fn epochs_never_go_back() {
         let disk = MemDisk::default();
         Log::create(&mut disk.clone(), &ID).unwrap();

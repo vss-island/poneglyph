@@ -52,7 +52,7 @@ pub(crate) fn decode_row(mut value: &[u8]) -> Option<(Time, &[u8])> {
     Some((posted_at, value))
 }
 
-/// When a transaction was posted that this shard coordinated..
+/// When a transaction was posted that this shard coordinated, by the number of its attempt.
 pub(crate) fn decision_key(attempt: AttemptNumber) -> Vec<u8> {
     key(DECISION, attempt.get().to_be_bytes())
 }

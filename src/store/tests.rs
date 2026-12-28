@@ -1,10 +1,10 @@
 //! The store alone, against a simple map.
 
-use crate::numbers::{Lsn, ShardCount, Time};
 use std::collections::BTreeMap;
 
 use super::*;
 use crate::log::LogPosition;
+use crate::numbers::{Lsn, ShardCount, Time};
 use crate::sim::MemDirectory;
 use crate::types::ShardId;
 

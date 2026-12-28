@@ -800,6 +800,11 @@ mod tests {
             assert!(Contents::decode(&bad).is_err());
             assert!(Contents::decode(&good[..i]).is_err());
         }
+        let without_shards = Contents {
+            ends: Vec::new(),
+            ..Contents::decode(&good).unwrap()
+        };
+        assert!(Contents::decode(&without_shards.encode()).is_err());
     }
 
     /// Even if the shard with the list of tables has a clock that is far ahead, and then another shard

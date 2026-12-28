@@ -1,6 +1,5 @@
 //! SQL types and values, with their text, binary and stored forms.
 
-use crate::numbers::Time;
 use std::cmp::Ordering;
 use std::fmt::{self, Write as _};
 
@@ -12,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::error::{SqlError, code};
+use crate::numbers::Time;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Type {
