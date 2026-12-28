@@ -27,6 +27,11 @@
 //! the parts of other shards that wait for it go before new transactions, so that starting again
 //! comes to an end too.
 //!
+//! Across several shards it may not. Transactions with the same ids and different coordinators can
+//! send each other back again and again, if their messages keep arriving in the same order. So one
+//! rests after every [`MAX_TRIES`] times that it was sent back. It holds nothing meanwhile, so
+//! the others can finish. Each rest has another length, and they get longer.
+//!
 //! After a crash, a coordinator has forgotten every attempt it had not decided, so those are aborted. A
 //! participant asks the coordinator about each hold it still has, and hears "aborted" unless the log
 //! says otherwise.
@@ -85,6 +90,7 @@
 //! [`Shard::recover`] finishes it. `src/backup.rs` makes use of that, and [`Input::End`] is for it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::time::Duration;
 
@@ -115,6 +121,9 @@ const CEILING_MARGIN: u64 = 1_000_000_000;
 /// How many attempts one [`Record::Attempts`] covers. A restart skips the rest of them, and there are
 /// enough numbers for that.
 const ATTEMPTS_AT_ONCE: u64 = if cfg!(test) { 8 } else { 1 << 20 };
+
+/// How often a transaction can be sent back before it rests until a later [`Shard::remind`].
+const MAX_TRIES: u32 = 8;
 
 /// How long a read runs before others get their turn. So this is about how long a large query can
 /// hold up a transfer on each shard that this touches.
@@ -260,6 +269,9 @@ pub(crate) struct Shard<S, T> {
     outputs: Vec<Output<T>>,
     /// Transactions that this shard coordinates and has not decided, by the number of their attempt.
     pending: HashMap<u64, Pending<T>>,
+    /// Transactions that were sent back too often, with the calls of [`Shard::remind`] until they
+    /// start again.
+    resting: Vec<(u64, Pending<T>)>,
     /// The number of the next attempt that this shard coordinates.
     next_attempt: u64,
     /// Reads that run after the next flush, because they may see records that are not on disk yet.
@@ -307,6 +319,8 @@ struct Pending<T> {
     /// When the transaction was first refused for a reason that a hold may take away. Only holds
     /// that were made up to then can matter.
     in_doubt: Option<u64>,
+    /// How often another shard has sent this back to start again.
+    sent_back: u32,
 }
 
 #[derive(Default)]
@@ -402,6 +416,7 @@ impl<T> Pending<T> {
             votes: Votes::default(),
             voted: BTreeSet::new(),
             in_doubt: None,
+            sent_back: 0,
         })
     }
 
@@ -475,6 +490,7 @@ impl<S: Storage, T> Shard<S, T> {
             unwritten: Vec::new(),
             outputs: Vec::new(),
             pending: HashMap::new(),
+            resting: Vec::new(),
             ready: Vec::new(),
             paused: VecDeque::new(),
             first_pace: || Pace::time(READING_TIME),
@@ -596,6 +612,12 @@ impl<S: Storage, T> Shard<S, T> {
     /// Whether a read has paused.
     pub fn is_reading(&self) -> bool {
         !self.paused.is_empty()
+    }
+
+    /// Whether a transaction rests until a later [`Self::remind`].
+    #[cfg(test)]
+    pub fn is_resting(&self) -> bool {
+        !self.resting.is_empty()
     }
 
     /// Goes on with the read that has paused for the longest time.
@@ -884,7 +906,10 @@ impl<S: Storage, T> Shard<S, T> {
 
     /// Sends messages again that may have been lost. Call this now and then while
     /// [`Self::is_waiting`]. It only does something about what was already waiting at the last call.
-    pub fn remind(&mut self) -> Vec<Output<T>> {
+    /// It also starts transactions again that have rested for long enough.
+    ///
+    /// After an error the shard must be dropped, as after one of [`Self::step`].
+    pub fn remind(&mut self) -> Result<Vec<Output<T>>, StorageError> {
         let undecided = self.pending.keys().map(|hold| self.own(*hold));
         let holds = self.state.holds();
         let foreign = holds.into_keys().filter(|a| a.coordinator != self.id);
@@ -910,12 +935,19 @@ impl<S: Storage, T> Shard<S, T> {
                 self.send(shard, PeerMessage::Prepare { hold, prepared });
             }
         }
-        std::mem::take(&mut self.outputs)
+        for (left, pending) in std::mem::take(&mut self.resting) {
+            if left > 1 {
+                self.resting.push((left - 1, pending));
+            } else {
+                self.start(pending)?;
+            }
+        }
+        self.flush()
     }
 
-    /// Whether this shard waits for a message from another one.
+    /// Whether this shard waits for a message from another one, or for [`Self::remind`].
     pub fn is_waiting(&self) -> bool {
-        self.state.has_holds()
+        self.state.has_holds() || !self.resting.is_empty()
     }
 
     /// Ends an attempt once every vote is in, or once a missing vote can't come any more.
@@ -925,7 +957,12 @@ impl<S: Storage, T> Shard<S, T> {
         if votes.start_again || !votes.duplicates.is_empty() {
             // Other problems may go away with the duplicates, so they don't count yet.
             self.abort(hold)?;
+            pending.sent_back += u32::from(votes.start_again);
             match pending.leave_out(votes.duplicates) {
+                Ok(()) if votes.start_again && pending.sent_back.is_multiple_of(MAX_TRIES) => {
+                    let time = self.resting_time(hold, pending.sent_back / MAX_TRIES);
+                    self.resting.push((time, pending));
+                }
                 Ok(()) => self.start(pending)?,
                 Err(reject) => self.finish(pending, Err(reject)),
             }
@@ -944,6 +981,14 @@ impl<S: Storage, T> Shard<S, T> {
             self.finish(pending, Ok(Some(at)));
         }
         Ok(())
+    }
+
+    /// How many calls of [`Self::remind`] a transaction waits for after its last attempt. The number
+    /// looks random, but a simulation can be repeated. Its limit doubles with every rest, up to 32.
+    fn resting_time(&self, attempt: u64, rests: u32) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        (self.id.0, attempt).hash(&mut hasher);
+        1 + hasher.finish() % (1 << rests.min(5))
     }
 
     /// Calls off an attempt. That needs no record, because after a restart it is called off anyway.
