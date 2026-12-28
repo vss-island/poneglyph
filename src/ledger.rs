@@ -7,7 +7,8 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Instant;
 
 use tokio::sync::oneshot;
 
@@ -411,9 +412,22 @@ impl Ledger {
 
     /// Asks the one shard that knows the answer.
     pub(crate) fn ask(&self, question: Question) -> Result<Answer, Error> {
+        self.ask_until(question, None)
+    }
+
+    /// Like [`Self::ask`], but fails if there is no answer by `deadline`.
+    pub(crate) fn ask_before(
+        &self,
+        question: Question,
+        deadline: Instant,
+    ) -> Result<Answer, Error> {
+        self.ask_until(question, Some(deadline))
+    }
+
+    fn ask_until(&self, question: Question, deadline: Option<Instant>) -> Result<Answer, Error> {
         let shard = question.shard(self.shard_count());
         let shard = shard.expect("only one shard has the answer");
-        let mut answers = self.ask_all([shard], &question)?;
+        let mut answers = self.ask_each_until([(shard, question)], deadline)?;
         Ok(answers.pop().expect("one answer per shard"))
     }
 
@@ -431,6 +445,14 @@ impl Ledger {
         &self,
         questions: impl IntoIterator<Item = (ShardId, Question)>,
     ) -> Result<Vec<Answer>, Error> {
+        self.ask_each_until(questions, None)
+    }
+
+    fn ask_each_until(
+        &self,
+        questions: impl IntoIterator<Item = (ShardId, Question)>,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<Answer>, Error> {
         let (channel, replies) = channel();
         let mut waiting = BTreeSet::new();
         for (shard, question) in questions {
@@ -443,7 +465,7 @@ impl Ledger {
         drop(channel);
         let mut answers = Vec::new();
         // Without the limit, this would sleep once more until the channel is closed.
-        for (shard, result) in replies.iter().take(waiting.len()) {
+        for (shard, result) in until(&replies, deadline).take(waiting.len()) {
             waiting.remove(&shard);
             answers.push(result.map_err(|e| match e {
                 ReadFailure::Stopped(stopped) => self.unavailable(stopped),
@@ -460,17 +482,26 @@ impl Ledger {
     /// The time of now for a snapshot of all shards. It is not before anything that was
     /// confirmed until now.
     pub(crate) fn snapshot(&self) -> Result<u64, Error> {
-        self.latest_clock((0..self.shard_count()).map(ShardId))
+        self.latest_clock((0..self.shard_count()).map(ShardId), None)
+    }
+
+    /// Like [`Self::snapshot`], but fails if a shard doesn't answer by `deadline`.
+    pub(crate) fn snapshot_before(&self, deadline: Instant) -> Result<u64, Error> {
+        self.latest_clock((0..self.shard_count()).map(ShardId), Some(deadline))
     }
 
     /// Makes sure that whatever this node sends from now on happens after all that one shard has done.
     pub(crate) fn catch_up_with(&self, shard: ShardId) -> Result<(), Error> {
-        self.saw(self.latest_clock([shard])?);
+        self.saw(self.latest_clock([shard], None)?);
         Ok(())
     }
 
-    fn latest_clock(&self, shards: impl IntoIterator<Item = ShardId>) -> Result<u64, Error> {
-        let clocks = self.collect(shards, |shard, channel| {
+    fn latest_clock(
+        &self,
+        shards: impl IntoIterator<Item = ShardId>,
+        deadline: Option<Instant>,
+    ) -> Result<u64, Error> {
+        let clocks = self.collect(shards, deadline, |shard, channel| {
             self.places().clock(shard, move |clock| {
                 let _ = channel.send((shard, clock));
             });
@@ -479,23 +510,25 @@ impl Ledger {
     }
 
     /// Where the logs of these shards end once they have every record up to a time. See
-    /// [`crate::shard::Input::End`].
+    /// [`crate::shard::Input::End`]. Fails if a shard doesn't answer by `deadline`.
     pub(crate) fn ends(
         &self,
         shards: impl IntoIterator<Item = ShardId>,
         at: u64,
+        deadline: Instant,
     ) -> Result<BTreeMap<ShardId, LogEnd>, Error> {
-        self.collect(shards, |shard, channel| {
+        self.collect(shards, Some(deadline), |shard, channel| {
             self.places().end(shard, at, move |end| {
                 let _ = channel.send((shard, end));
             });
         })
     }
 
-    /// Asks each shard with `ask`, at the same time, and waits for all answers.
+    /// Asks each shard with `ask`, at the same time, and waits for all answers, or until `deadline`.
     fn collect<T>(
         &self,
         shards: impl IntoIterator<Item = ShardId>,
+        deadline: Option<Instant>,
         ask: impl Fn(ShardId, Sender<(ShardId, T)>),
     ) -> Result<BTreeMap<ShardId, T>, Error> {
         let (channel, replies) = channel();
@@ -505,7 +538,7 @@ impl Ledger {
         }
         drop(channel);
         let mut answers = BTreeMap::new();
-        for (shard, answer) in replies.iter().take(waiting.len()) {
+        for (shard, answer) in until(&replies, deadline).take(waiting.len()) {
             waiting.remove(&shard);
             answers.insert(shard, answer);
         }
@@ -521,6 +554,17 @@ impl Ledger {
             cause: self.places().failure(shard),
         }
     }
+}
+
+/// What arrives until the channel is closed or `deadline` is over.
+fn until<T>(replies: &Receiver<T>, deadline: Option<Instant>) -> impl Iterator<Item = T> {
+    std::iter::from_fn(move || match deadline {
+        None => replies.recv().ok(),
+        Some(deadline) => {
+            let left = deadline.saturating_duration_since(Instant::now());
+            replies.recv_timeout(left).ok()
+        }
+    })
 }
 
 /// The cluster, the number of this node, and where the others connect to it.

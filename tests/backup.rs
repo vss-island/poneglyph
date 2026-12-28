@@ -270,6 +270,45 @@ fn a_backup_never_goes_to_the_wrong_place() {
     }
 }
 
+/// Neither files that are left over nor those of the last backup may lead somewhere else, or let others
+/// read what is new.
+#[cfg(unix)]
+#[test]
+fn links_and_open_files_in_the_folder_do_no_harm() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let mut place = Place::new();
+    let ledger = place.ledger();
+    let log = place.path("db").join("shard-00000.log");
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let dir = place.path("backup");
+    let copies = [0, 1].map(|shard| dir.join(format!("shard-{shard:05}.backup")));
+    let open = |path: &Path| fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+
+    fs::create_dir(&dir).unwrap();
+    symlink(&log, &copies[0]).unwrap();
+    symlink(&log, dir.join("BACKUP.tmp")).unwrap();
+    fs::write(&copies[1], "left over").unwrap();
+    open(&copies[1]);
+    let before = fs::read(&log).unwrap();
+    ledger.back_up(&dir).unwrap();
+    assert!(fs::read(&log).unwrap().starts_with(&before));
+    assert_eq!(copies.each_ref().map(|path| mode(path)), [0o600; 2]);
+
+    open(&copies[1]);
+    ledger.transfer(transfer(0, 1, 5)).unwrap();
+    ledger.back_up(&dir).unwrap();
+    assert_eq!(mode(&copies[1]), 0o600);
+    let restored = place.restore(&Backup::open(&dir).unwrap());
+    assert_eq!(balances(&restored), balances(&ledger));
+
+    fs::remove_file(&copies[0]).unwrap();
+    symlink(&log, &copies[0]).unwrap();
+    let before = fs::read(&log).unwrap();
+    let error = message(ledger.back_up(&dir));
+    assert!(error.contains("not a regular file"), "{error}");
+    assert!(fs::read(&log).unwrap().starts_with(&before));
+}
+
 /// Somebody has put back old files of the database, and it went on from there.
 #[test]
 fn a_database_that_has_lost_something_can_not_replace_its_backup() {

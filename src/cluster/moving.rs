@@ -22,7 +22,7 @@ use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::link::{Link, Responder};
 use super::node_file::{Given, Holding, LogEnd, NodeFile, OwnFile};
@@ -506,12 +506,14 @@ fn read_log(path: &Path, offset: u64) -> io::Result<(Vec<u8>, u64)> {
 /// Reads a part of a shard's log from a byte on, on whatever node the shard is. The end may not be
 /// synced yet. On failure, says why.
 ///
-/// The shard may be moving. So this can fail now and work a moment later.
+/// The shard may be moving. So this can fail now and work a moment later. Another node has until
+/// `deadline` to answer.
 pub(crate) fn read_log_anywhere(
     places: &Places,
     dir: &Path,
     shard: ShardId,
     offset: u64,
+    deadline: Instant,
 ) -> Result<Vec<u8>, String> {
     if places.has(shard) {
         let read = read_log(&log_path(dir, shard), offset);
@@ -519,7 +521,7 @@ pub(crate) fn read_log_anywhere(
     }
     let from = places.node_of(shard);
     let from = from.ok_or("no node that can be reached has it")?;
-    match ask(&from, shard, MoveRequest::Log(offset)) {
+    match ask_until(&from, shard, MoveRequest::Log(offset), Some(deadline)) {
         Ok(MoveResponse::Log { bytes, .. }) => Ok(bytes),
         Ok(other) => Err(unexpected(other).into()),
         Err(problem) => Err(problem.into()),
@@ -528,13 +530,30 @@ pub(crate) fn read_log_anywhere(
 
 /// Asks another node, and waits for the answer.
 fn ask(node: &Link, shard: ShardId, request: MoveRequest) -> Result<MoveResponse, Problem> {
+    ask_until(node, shard, request, None)
+}
+
+/// Like [`ask`], but gives up at `deadline`. A later answer is ignored.
+fn ask_until(
+    node: &Link,
+    shard: ShardId,
+    request: MoveRequest,
+    deadline: Option<Instant>,
+) -> Result<MoveResponse, Problem> {
     let (channel, answer) = channel();
     let on_response = move |response| {
         let _ = channel.send(response);
     };
     node.ask(shard, Request::Move(request), Box::new(on_response));
-    match answer.recv() {
+    let answer = match deadline {
+        None => answer.recv().map_err(RecvTimeoutError::from),
+        Some(at) => answer.recv_timeout(at.saturating_duration_since(Instant::now())),
+    };
+    match answer {
         Ok(Response::Move(response)) => Ok(response),
+        Err(RecvTimeoutError::Timeout) => {
+            Err(Problem::Other(format!("node {} doesn't answer", node.node)))
+        }
         _ => Err(Problem::Other(format!("lost node {}", node.node))),
     }
 }

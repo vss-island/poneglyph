@@ -55,10 +55,42 @@ pub(crate) enum Plan {
     Backup(PathBuf),
 }
 
+/// The text without the spaces and comments at the beginning. This runs for every statement, so it
+/// doesn't split all of it into tokens.
+fn after_comments(sql: &str) -> &str {
+    let mut rest = sql.trim_start();
+    loop {
+        if let Some(comment) = rest.strip_prefix("--") {
+            rest = comment.split_once('\n').map_or("", |(_, next)| next);
+        } else if rest.starts_with("/*") {
+            // They can be nested.
+            let mut depth = 0;
+            loop {
+                if let Some(inner) = rest.strip_prefix("/*") {
+                    (depth, rest) = (depth + 1, inner);
+                } else if let Some(outer) = rest.strip_prefix("*/") {
+                    (depth, rest) = (depth - 1, outer);
+                } else {
+                    let mut chars = rest.chars();
+                    if chars.next().is_none() {
+                        return rest;
+                    }
+                    rest = chars.as_str();
+                }
+                if depth == 0 {
+                    break;
+                }
+            }
+        } else {
+            return rest;
+        }
+        rest = rest.trim_start();
+    }
+}
+
 /// Reads `BACKUP TO '<folder>'`, which only Poneglyph has. `None` if the text is anything else.
 pub(crate) fn backup(sql: &str) -> Option<Result<Plan, SqlError>> {
-    let start = sql.trim_start();
-    let is_backup = start.get(..6)?.eq_ignore_ascii_case("backup");
+    let is_backup = after_comments(sql).get(..6)?.eq_ignore_ascii_case("backup");
     if !is_backup {
         return None;
     }

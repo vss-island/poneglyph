@@ -49,8 +49,9 @@ const LOCK: &str = "LOCK";
 const MAGIC: [u8; 8] = *b"PONEGBAK";
 const VERSION: u32 = 1;
 
-/// How long to wait for a shard that is away, for example because it is moving to another node.
-const PATIENCE: Duration = Duration::from_secs(10);
+/// How long to wait for a shard that is away, for example because it is moving to another node, or that
+/// doesn't answer.
+const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
 const RETRY: Duration = Duration::from_millis(50);
 
 /// How much of a file is read at once.
@@ -185,13 +186,30 @@ fn copy_path(dir: &Path, shard: ShardId) -> PathBuf {
     dir.join(format!("shard-{:05}.backup", shard.0))
 }
 
-/// Makes or empties a file that only its owner can read.
+/// Makes a new file that only its owner can read, in place of what may be there. That isn't written to,
+/// because it can be readable for others, or a link to something else.
 fn create_private(path: &Path) -> io::Result<File> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
     let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     options.open(path)
+}
+
+/// Opens a file that [`create_private`] has made. Somebody may have replaced it or let others read it
+/// since.
+fn open_private(path: &Path) -> io::Result<File> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(io::Error::other("it is not a regular file"));
+    }
+    let file = OpenOptions::new().write(true).open(path)?;
+    #[cfg(unix)]
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    Ok(file)
 }
 
 /// Makes the folder if it isn't there, but not the one that it is in. If that is missing, a disk may not
@@ -227,12 +245,12 @@ fn refuse_other_files(dir: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// Tries again for a while if a shard is away.
-fn with_patience<T>(mut attempt: impl FnMut() -> Result<T, Error>) -> Result<T, Error> {
-    let start = Instant::now();
+/// Tries again for a while if a shard is away. Each attempt gets the time when it has to end.
+fn with_patience<T>(mut attempt: impl FnMut(Instant) -> Result<T, Error>) -> Result<T, Error> {
+    let deadline = Instant::now() + PATIENCE;
     loop {
-        match attempt() {
-            Err(Error::Unavailable { .. }) if start.elapsed() < PATIENCE => {
+        match attempt(deadline) {
+            Err(Error::Unavailable { .. }) if Instant::now() < deadline => {
                 std::thread::sleep(RETRY);
             }
             result => return result,
@@ -284,13 +302,14 @@ impl Ledger {
         }
 
         let shards = || (0..shard_count).map(ShardId);
-        let as_of = with_patience(|| self.snapshot())?;
+        let as_of = with_patience(|deadline| self.snapshot_before(deadline))?;
         if old.as_ref().is_some_and(|old| old.as_of > as_of) {
             return Err(is_older(dir));
         }
-        let ends = with_patience(|| self.ends(shards(), as_of))?;
+        let ends = with_patience(|deadline| self.ends(shards(), as_of, deadline))?;
         // Shard 0 has made all of them that count, or knows that it has to.
-        let Answer::Tables(tables) = with_patience(|| self.ask(Question::Tables))? else {
+        let tables = with_patience(|deadline| self.ask_before(Question::Tables, deadline))?;
+        let Answer::Tables(tables) = tables else {
             unreachable!("it asked for tables");
         };
         let tables = tables.iter().map(|t| t.posted_at);
@@ -344,8 +363,7 @@ impl Ledger {
                     path: path.clone(),
                     detail,
                 };
-                let file = OpenOptions::new().write(true).open(&path);
-                let mut file = file.map_err(|e| missing(e.to_string()))?;
+                let mut file = open_private(&path).map_err(|e| missing(e.to_string()))?;
                 if file.metadata()?.len() < start.offset {
                     return Err(missing("the end is missing".into()));
                 }
@@ -367,9 +385,11 @@ impl Ledger {
                     shard.0
                 )));
             }
-            let mut bytes = match read_log_anywhere(self.places(), &self.dir, shard, have) {
+            let deadline = last_progress + PATIENCE;
+            let read = read_log_anywhere(self.places(), &self.dir, shard, have, deadline);
+            let mut bytes = match read {
                 Ok(bytes) if !bytes.is_empty() => bytes,
-                _ if last_progress.elapsed() < PATIENCE => {
+                _ if Instant::now() < deadline => {
                     std::thread::sleep(RETRY);
                     continue;
                 }
@@ -732,6 +752,36 @@ mod tests {
     use crate::Database;
     use crate::sql::session::Session;
 
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_secs(60)
+    }
+
+    #[test]
+    fn a_shard_that_does_not_answer_ends_the_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::create(dir.path().join("db"), 2).unwrap();
+        let folder = dir.path().join("backup");
+        let (go_on, wait) = std::sync::mpsc::channel::<()>();
+        // The shard runs this itself, so it can't do anything else.
+        ledger.places().clock(ShardId(1), move |_| {
+            let _ = wait.recv();
+        });
+        let deadline = Instant::now() + Duration::from_millis(50);
+        for result in [
+            ledger.snapshot_before(deadline).map(drop),
+            ledger.ends([ShardId(1)], 1, deadline).map(drop),
+            ledger.back_up(&folder).map(drop),
+        ] {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error, Error::Unavailable { shard, .. } if shard == ShardId(1)),
+                "{error}"
+            );
+        }
+        drop(go_on);
+        ledger.back_up(&folder).unwrap();
+    }
+
     #[test]
     fn a_damaged_file_is_noticed() {
         let end = LogPosition {
@@ -766,7 +816,7 @@ mod tests {
         let database = Arc::new(Database::create(dir.path().join("db"), 4).unwrap());
         let ledger = database.ledger();
         let start = ledger.snapshot().unwrap();
-        ledger.ends([ShardId(0)], start + HOUR).unwrap();
+        ledger.ends([ShardId(0)], start + HOUR, soon()).unwrap();
 
         let mut session = Session::new(database.clone());
         let mut run = async |sql: &str| {
@@ -787,7 +837,7 @@ mod tests {
         before.restore(dir.path().join("before")).unwrap();
 
         // Each statement is on some shard, and must be later than all before.
-        ledger.ends([ShardId(3)], start + 2 * HOUR).unwrap();
+        ledger.ends([ShardId(3)], start + 2 * HOUR, soon()).unwrap();
         let on_3 = crate::AccountId::now_v7().on_shard(ShardId(3));
         let sql = |id| {
             format!("INSERT INTO accounts (id, ledger, balance_limit) VALUES ('{id}', 1, 'none')")

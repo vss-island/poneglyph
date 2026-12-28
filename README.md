@@ -122,8 +122,9 @@ poneglyph --restore /backups/ledger --cluster new.txt --node 1 /var/lib/poneglyp
 
 - **Keep it on another disk or machine.** `BACKUP TO` writes to the machine whose node gets the statement.
   Mount a network drive there, or copy the folder elsewhere when the statement is done.
-- **Restore it now and then**, to be sure that it works. That checks every byte. Bringing a backup up to date
-  doesn't check what is already in the folder, so also begin a new folder from time to time.
+- **Restore it now and then**, to be sure that it works. That checks every byte, except for what comes
+  after the time given with `--until`. Bringing a backup up to date doesn't check what is already in the
+  folder, so also begin a new folder from time to time.
 - **It isn't encrypted**, and only the server's user can read it. Everybody who can connect can make one,
   because there are no passwords yet.
 - **It needs all shards.** If one is away for more than 10 seconds, `BACKUP` fails and you have to run it

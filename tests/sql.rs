@@ -1735,6 +1735,9 @@ async fn a_backup_is_a_statement_by_itself() {
     // With the simple protocol and with a prepared statement.
     let answer = text(&client, &format!(" {sql} ; ")).await.unwrap();
     assert_eq!(answer.split('|').count(), 3, "{answer}");
+    let commented = format!("-- every night\n /* a /* nested */ one */ {sql} -- done");
+    let answer = text(&client, &commented).await.unwrap();
+    assert_eq!(answer.split('|').count(), 3, "{answer}");
     let row = client.query_one(&sql, &[]).await.unwrap();
     assert_eq!(row.columns()[0].name(), "as_of");
     assert!(row.get::<_, SystemTime>("as_of") <= SystemTime::now());

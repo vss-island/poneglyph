@@ -484,6 +484,16 @@ async fn audit(servers: Arc<Servers>, end: Instant) -> usize {
     answers
 }
 
+/// Ends the server even if the test fails.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Makes backups through any node, always in the same folder, and restores each one on one machine.
 /// Returns how many there were.
 async fn back_up(servers: Arc<Servers>, end: Instant) -> usize {
@@ -519,8 +529,8 @@ async fn back_up(servers: Arc<Servers>, end: Instant) -> usize {
         restored.await.unwrap().unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_poneglyph"));
         command.args(["--listen", "127.0.0.1:0"]).arg(&path);
-        let mut process = command.stdout(Stdio::piped()).spawn().unwrap();
-        let output = BufReader::new(process.stdout.take().unwrap());
+        let mut process = Running(command.stdout(Stdio::piped()).spawn().unwrap());
+        let output = BufReader::new(process.0.stdout.take().unwrap());
         let ready = output.lines().map(Result::unwrap).find_map(|line| {
             let address = line.strip_prefix("ready on ")?;
             Some(address.parse().unwrap())
@@ -532,8 +542,7 @@ async fn back_up(servers: Arc<Servers>, end: Instant) -> usize {
         assert!(count.is_multiple_of(2), "a payment is only partly there");
         let purses = text(&client, "SELECT sum(n), count(*) FROM purses").await;
         assert_eq!(purses.unwrap(), "600|6");
-        process.kill().unwrap();
-        process.wait().unwrap();
+        drop(process);
         backups += 1;
     }
     backups
