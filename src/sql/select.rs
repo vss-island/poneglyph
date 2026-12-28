@@ -2,7 +2,8 @@
 //! can on its own, and the results are then put together.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use bigdecimal::BigDecimal;
@@ -12,9 +13,10 @@ use super::bind::{Aggregate, AggregateKind};
 use super::catalog::{Table, TableId, decode_row};
 use super::error::{SqlError, code};
 use super::expr::{CompareOp, Expr, Row, add, divide};
+use super::memory::{Meter, Reserved, size_of_values};
 use super::plan::{Order, Select, SortKey, Source};
 use super::value::{Type, Value, check_numeric, integer, out_of_range};
-use super::{Database, read_error};
+use super::{Database, join, read_error};
 use crate::question::{Answer, Question};
 use crate::shard::Scope;
 use crate::state::State;
@@ -22,29 +24,62 @@ use crate::store::Direction;
 use crate::types::{AccountBalance, AccountId, PostedTransfer, RowKey, ShardId, TransferId};
 
 /// Where the rows that can match are.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 enum Access {
     Account(AccountId),
-    /// The account as it was at [`Scan::at`].
-    AccountAt(AccountId),
     Transfer(TransferId),
-    /// The transfers of one account from one time to another, both included. All of them are on the
-    /// account's shard.
-    TransfersOf(AccountId, u64, u64),
+    /// The transfers with an account on one side, from one time to another, both included. All of
+    /// them are on the account's shard.
+    TransfersOf {
+        account: AccountId,
+        is_debit: bool,
+        first: u64,
+        last: u64,
+    },
     Row(RowKey),
     Everything,
+}
+
+impl Access {
+    /// The only shard with these rows, or `None` if they are on all.
+    fn shard(&self, count: u16) -> Option<ShardId> {
+        Some(match self {
+            Self::Account(id) | Self::TransfersOf { account: id, .. } => id.shard(count),
+            Self::Transfer(id) => id.shard(count),
+            Self::Row(key) => key.shard(count),
+            Self::Everything => return None,
+        })
+    }
+
+    /// Whether it can be more than one row.
+    fn is_large(&self) -> bool {
+        matches!(self, Self::TransfersOf { .. } | Self::Everything)
+    }
+}
+
+/// Asks only for rows whose `columns` have the values of one of the `keys`. Others can come too.
+pub(super) struct Lookup {
+    pub columns: Vec<usize>,
+    pub keys: Vec<Vec<Value>>,
+    pub _memory: Reserved,
 }
 
 /// A shard's part of a SELECT.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Scan {
-    /// The parameters are filled in.
+    /// From one table. The parameters are filled in.
     select: Arc<Select>,
-    access: Access,
+    /// No row is in two of them.
+    accesses: Vec<Access>,
     /// The number of rows that the whole result needs.
     needed: Option<usize>,
-    /// If it looks at everything or at the past, it leaves out what was posted after this time.
+    /// Leaves out what was posted after this time.
     at: u64,
+    /// Whether the result counts as memory of a join.
+    is_limited: bool,
+    /// Where it counts. A scan from another node has none, and is limited by itself.
+    #[serde(skip)]
+    memory: Option<Meter>,
 }
 
 /// `now` is the time at which the transaction started.
@@ -75,64 +110,22 @@ pub(crate) fn run(
     // No more than these are needed from any shard.
     let needed = limit.map(|n| n.saturating_add(offset));
 
-    let select = Arc::new(select);
-    let mut parts = Vec::new();
-    match &select.from {
-        None => {
-            let mut part = Part::new(&select, needed);
+    let parts = match select.joined.take() {
+        Some(joined) if select.tables.len() > 1 => {
+            vec![join::run(db, &mut select, joined, needed)?]
+        }
+        _ if select.tables.is_empty() => {
+            let mut part = Part::new(&select, needed, None);
             part.add(&no_columns)?;
-            parts.push(part.finish());
+            vec![part.finish()]
         }
-        Some(Source { table, .. })
-            if matches!(table.id, TableId::SchemaTables | TableId::SchemaColumns) =>
-        {
-            let mut part = Part::new(&select, needed);
-            if db.has_other_nodes {
-                db.reload_catalog().map_err(read_error)?;
-            }
-            for row in db.catalog().schema_rows(table.id) {
-                if part.add(&|i| row[i].clone())?.is_full() {
-                    break;
-                }
-            }
-            parts.push(part.finish());
+        _ => {
+            let shared = Arc::new(select);
+            let parts = fetch(db, &shared, needed, None, None)?;
+            select = Arc::unwrap_or_clone(shared);
+            parts
         }
-        Some(Source { table, at: past }) => {
-            let past = past.as_ref().map(|e| e.eval(&no_columns)).transpose()?;
-            let access = choose_access(table, select.filter.as_ref());
-            let count = db.ledger.shard_count();
-            let shard = match &access {
-                Access::Account(id) | Access::AccountAt(id) | Access::TransfersOf(id, ..) => {
-                    Some(id.shard(count))
-                }
-                Access::Transfer(id) => Some(id.shard(count)),
-                Access::Row(key) => Some(key.shard(count)),
-                Access::Everything => None,
-            };
-            let shards = shard.map_or(0..count, |s| s.0..s.0 + 1).map(ShardId);
-            let at = match past {
-                // One shard is at one time anyway.
-                None if shards.len() == 1 => u64::MAX,
-                None => db.ledger.snapshot().map_err(read_error)?,
-                Some(Value::Timestamptz(past)) => past_or_now(db, past)?,
-                // Nothing was there at an unknown time.
-                Some(_) => 0,
-            };
-            let scan = Scan {
-                select: select.clone(),
-                access,
-                needed,
-                at,
-            };
-            let answers = db.ledger.ask_all(shards, &Question::Scan(Arc::new(scan)));
-            for answer in answers.map_err(read_error)? {
-                let Answer::Scan(part) = answer else {
-                    unreachable!("{answer:?} doesn't answer a scan");
-                };
-                parts.push(part?);
-            }
-        }
-    }
+    };
     let mut rows = merge(&select, parts, needed)?;
     rows.drain(..offset.min(rows.len()));
     if let Some(limit) = limit {
@@ -141,18 +134,94 @@ pub(crate) fn run(
     Ok(rows)
 }
 
+/// Runs a SELECT from one table on the shards that have its rows, and returns their parts.
+///
+/// A join reads all its tables at one time, and counts the memory that they need.
+pub(super) fn fetch(
+    db: &Database,
+    select: &Arc<Select>,
+    needed: Option<usize>,
+    lookup: Option<&Lookup>,
+    join: Option<(u64, &Meter)>,
+) -> Result<Vec<PartResult>, SqlError> {
+    let (at, memory) = join.unzip();
+    let Source { table, at: past } = &select.tables[0];
+    if matches!(table.id, TableId::SchemaTables | TableId::SchemaColumns) {
+        let reserved = memory.map(|m| m.reserve(0)).transpose()?;
+        let mut part = Part::new(select, needed, reserved);
+        if db.has_other_nodes {
+            db.reload_catalog().map_err(read_error)?;
+        }
+        for row in db.catalog().schema_rows(table.id) {
+            if part.add(&|i| row[i].clone())?.is_full() {
+                break;
+            }
+        }
+        return Ok(vec![part.finish()]);
+    }
+
+    let past = past.as_ref().map(|e| e.eval(&no_columns)).transpose()?;
+    let count = db.ledger.shard_count();
+    let mut shards = BTreeMap::<ShardId, Vec<Access>>::new();
+    for access in choose_accesses(table, select.filter.as_ref(), lookup) {
+        match access.shard(count) {
+            Some(shard) => shards.entry(shard).or_default().push(access),
+            None => {
+                shards = (0..count)
+                    .map(|n| (ShardId(n), vec![access.clone()]))
+                    .collect()
+            }
+        }
+    }
+    if shards.is_empty() {
+        return Ok(Vec::new());
+    }
+    let now = || match at {
+        Some(at) => Ok(at),
+        None => db.ledger.snapshot().map_err(read_error),
+    };
+    let read_at = match past {
+        // One shard is at one time anyway.
+        None if shards.len() == 1 && at.is_none() => u64::MAX,
+        None => now()?,
+        Some(Value::Timestamptz(past)) => past_or_now(past, now)?,
+        // Nothing was there at an unknown time.
+        Some(_) => 0,
+    };
+    let questions = shards.into_iter().map(|(shard, accesses)| {
+        let scan = Scan {
+            select: select.clone(),
+            accesses,
+            needed,
+            at: read_at,
+            is_limited: memory.is_some(),
+            memory: memory.cloned(),
+        };
+        (shard, Question::Scan(Arc::new(scan)))
+    });
+    let answers = db.ledger.ask_each(questions).map_err(read_error)?;
+    let parts = answers.into_iter().map(|answer| match answer {
+        Answer::Scan(part) => part,
+        _ => unreachable!("{answer:?} doesn't answer a scan"),
+    });
+    parts.collect()
+}
+
 /// The last nanosecond that counts for `accounts_at(past)`, or now if that is in the future.
 ///
 /// The answer for a past time must never change, so it is read at exactly that time. The rest of its
 /// microsecond belongs to it, because times are shown without their last three digits.
-fn past_or_now(db: &Database, past: i64) -> Result<u64, SqlError> {
+fn past_or_now(
+    past: i64,
+    snapshot: impl FnOnce() -> Result<u64, SqlError>,
+) -> Result<u64, SqlError> {
     let past = first_nano(past.saturating_add(1)).saturating_sub(1);
     let is_past = |now: u64| past <= now.saturating_add(1_000);
     if is_past(crate::actor::now()) {
         return Ok(past);
     }
     // The clock of any shard can be ahead of this machine's, and a client may have seen its times.
-    let now = db.ledger.snapshot().map_err(read_error)?;
+    let now = snapshot()?;
     Ok(if is_past(now) { past } else { now })
 }
 
@@ -173,23 +242,108 @@ impl Select {
             .chain(&mut self.having)
             .chain(&mut self.limit)
             .chain(&mut self.offset)
-            .chain(self.from.iter_mut().filter_map(|f| f.at.as_mut()))
+            .chain(self.tables.iter_mut().filter_map(|t| t.at.as_mut()))
             .chain(self.order.iter_mut().filter_map(|o| match &mut o.by {
                 SortKey::Output(_) => None,
                 SortKey::Expr(e) => Some(e),
             }))
             .chain(grouping);
         all.for_each(|e| e.fill(params, now));
+        if let Some(joined) = &mut self.joined {
+            joined.fill(params, now);
+        }
     }
 }
 
-/// Finds the smallest place to look, from conditions such as `id = …`. The filter is still checked
-/// for every row, so this only has to include all rows that can match.
-fn choose_access(table: &Table, filter: Option<&Expr>) -> Access {
-    let mut known: Vec<Option<Value>> = vec![None; table.columns.len()];
-    let (mut first, mut last) = (0, u64::MAX);
-    let mut conditions: Vec<&Expr> = filter.into_iter().collect();
-    let mut compare = |column: &Expr, op, value: &Expr| {
+/// Finds the smallest places to look, from conditions such as `id = …` and from what a join looks
+/// up. The conditions are still checked for every row, so this only has to include all rows that
+/// can match.
+fn choose_accesses(table: &Table, filter: Option<&Expr>, lookup: Option<&Lookup>) -> Vec<Access> {
+    let mut known = Known::new(table, filter);
+    let own = known.access(table);
+    let lookup = lookup.filter(|_| own.is_large());
+    let Some(Lookup { columns, keys, .. }) = lookup else {
+        return vec![own];
+    };
+    let mut accesses = Vec::new();
+    let mut seen = HashSet::new();
+    for key in keys {
+        for (column, value) in columns.iter().zip(key) {
+            known.values[*column] = Some(value.clone());
+        }
+        let access = known.access(table);
+        if access == Access::Everything {
+            return vec![own];
+        }
+        if seen.insert(access.clone()) {
+            accesses.push(access);
+        }
+    }
+    accesses
+}
+
+/// How many rows of a table a query has to read, as far as one can tell without looking. Lower is
+/// better.
+pub(super) fn cost(table: &Table, filter: Option<&Expr>) -> usize {
+    let access = Known::new(table, filter).access(table);
+    let is_long = table.id == TableId::Transfers;
+    match (access, filter) {
+        (Access::Account(_) | Access::Transfer(_) | Access::Row(_), _) => 0,
+        (Access::TransfersOf { .. }, _) => 1,
+        (Access::Everything, Some(_)) => 2 + usize::from(is_long),
+        (Access::Everything, None) => 4 + usize::from(is_long),
+    }
+}
+
+/// Whether rows can be found by the values of these columns, and those that the filter gives.
+pub(super) fn can_look_up(table: &Table, filter: Option<&Expr>, columns: &[usize]) -> bool {
+    let has = |name| table.column(name).is_some_and(|c| columns.contains(&c));
+    match table.id {
+        TableId::Accounts | TableId::AccountsAt => has("id"),
+        TableId::Transfers => has("id") || has("debit_account") || has("credit_account"),
+        TableId::User(_) => {
+            let known = Known::new(table, filter);
+            let mut key = table.key.iter();
+            key.all(|i| columns.contains(i) || known.values[*i].is_some())
+        }
+        TableId::SchemaTables | TableId::SchemaColumns => false,
+    }
+}
+
+/// What a filter says about the columns of all rows that can match.
+struct Known {
+    values: Vec<Option<Value>>,
+    /// The range of `posted_at`.
+    first: u64,
+    last: u64,
+}
+
+impl Known {
+    fn new(table: &Table, filter: Option<&Expr>) -> Self {
+        let mut known = Self {
+            values: vec![None; table.columns.len()],
+            first: 0,
+            last: u64::MAX,
+        };
+        let mut conditions: Vec<&Expr> = filter.into_iter().collect();
+        while let Some(condition) = conditions.pop() {
+            match condition {
+                Expr::And(a, b) => conditions.extend([&**a, &**b]),
+                Expr::Compare(op, a, b) => {
+                    known.compare(table, a, *op, b);
+                    known.compare(table, b, op.swapped(), a);
+                }
+                Expr::Between(value, low, high) => {
+                    known.compare(table, value, CompareOp::GreaterOrEqual, low);
+                    known.compare(table, value, CompareOp::LessOrEqual, high);
+                }
+                _ => {}
+            }
+        }
+        known
+    }
+
+    fn compare(&mut self, table: &Table, column: &Expr, op: CompareOp, value: &Expr) {
         let Expr::Column(index) = *column else {
             return;
         };
@@ -198,53 +352,47 @@ fn choose_access(table: &Table, filter: Option<&Expr>) -> Access {
         };
         if let (TableId::Transfers, Value::Timestamptz(at)) = (table.id, &value) {
             let (from, to) = nanos_that_match(op, *at);
-            (first, last) = (first.max(from), last.min(to));
+            (self.first, self.last) = (self.first.max(from), self.last.min(to));
         }
         if op == CompareOp::Equal && !value.is_null() {
-            known[index] = Some(value);
-        }
-    };
-    while let Some(condition) = conditions.pop() {
-        match condition {
-            Expr::And(a, b) => conditions.extend([&**a, &**b]),
-            Expr::Compare(op, a, b) => {
-                compare(a, *op, b);
-                compare(b, op.swapped(), a);
-            }
-            Expr::Between(value, low, high) => {
-                compare(value, CompareOp::GreaterOrEqual, low);
-                compare(value, CompareOp::LessOrEqual, high);
-            }
-            _ => {}
+            self.values[index] = Some(value);
         }
     }
-    let id = |column: &str| match &known[table.column(column)?] {
-        Some(Value::Uuid(id)) => Some(*id),
-        _ => None,
-    };
-    let found = match table.id {
-        TableId::Accounts => id("id").map(|id| Access::Account(id.into())),
-        TableId::AccountsAt => id("id").map(|id| Access::AccountAt(id.into())),
-        TableId::Transfers => {
-            let of = |column| id(column).map(|id| Access::TransfersOf(id.into(), first, last));
-            id("id")
-                .map(|id| Access::Transfer(id.into()))
-                .or_else(|| of("debit_account"))
-                .or_else(|| of("credit_account"))
-        }
-        TableId::User(number) => {
-            let complete = table.key.iter().all(|i| known[*i].is_some());
-            complete.then(|| {
-                let values: Vec<_> = known
-                    .into_iter()
-                    .map(|v| v.unwrap_or(Value::Null))
-                    .collect();
-                Access::Row(table.row_key(number, &values))
-            })
-        }
-        TableId::SchemaTables | TableId::SchemaColumns => None,
-    };
-    found.unwrap_or(Access::Everything)
+
+    fn access(&self, table: &Table) -> Access {
+        let id = |column: &str| match &self.values[table.column(column)?] {
+            Some(Value::Uuid(id)) => Some(*id),
+            _ => None,
+        };
+        let found = match table.id {
+            TableId::Accounts | TableId::AccountsAt => {
+                id("id").map(|id| Access::Account(id.into()))
+            }
+            TableId::Transfers => {
+                let of = |column, is_debit| {
+                    id(column).map(|id| Access::TransfersOf {
+                        account: id.into(),
+                        is_debit,
+                        first: self.first,
+                        last: self.last,
+                    })
+                };
+                id("id")
+                    .map(|id| Access::Transfer(id.into()))
+                    .or_else(|| of("debit_account", true))
+                    .or_else(|| of("credit_account", false))
+            }
+            TableId::User(number) => {
+                let complete = table.key.iter().all(|i| self.values[*i].is_some());
+                complete.then(|| {
+                    let values = self.values.iter().map(|v| v.clone().unwrap_or(Value::Null));
+                    Access::Row(table.row_key(number, &values.collect::<Vec<_>>()))
+                })
+            }
+            TableId::SchemaTables | TableId::SchemaColumns => None,
+        };
+        found.unwrap_or(Access::Everything)
+    }
 }
 
 /// The first nanosecond of a microsecond. Nothing in a ledger is from before 1970.
@@ -274,7 +422,7 @@ fn history_direction(select: &Select) -> Option<Direction> {
         SortKey::Expr(e) => e,
         SortKey::Output(index) => &select.output[*index],
     };
-    let table = &select.from.as_ref()?.table;
+    let table = &select.tables.first()?.table;
     let is_time = matches!(by, Expr::Column(i) if Some(*i) == table.column("posted_at"));
     is_time.then_some(if order.descending {
         Direction::Descending
@@ -285,106 +433,119 @@ fn history_direction(select: &Select) -> Option<Direction> {
 
 impl Scan {
     pub fn scope(&self) -> Scope {
-        match &self.access {
-            Access::Account(id) | Access::TransfersOf(id, ..) => Scope::Account(*id),
-            Access::AccountAt(id) => Scope::AccountSnapshot(*id, self.at),
-            Access::Transfer(id) => Scope::Transfer(*id),
-            Access::Row(key) => Scope::Row(key.clone()),
-            Access::Everything if self.at == u64::MAX => Scope::All,
-            Access::Everything => Scope::Snapshot(self.at),
+        match self.accesses.as_slice() {
+            [Access::Account(id) | Access::TransfersOf { account: id, .. }]
+                if self.at != u64::MAX =>
+            {
+                Scope::AccountSnapshot(*id, self.at)
+            }
+            _ if self.at != u64::MAX => Scope::Snapshot(self.at),
+            [Access::Account(id) | Access::TransfersOf { account: id, .. }] => Scope::Account(*id),
+            [Access::Transfer(id)] => Scope::Transfer(*id),
+            [Access::Row(key)] => Scope::Row(key.clone()),
+            _ => Scope::All,
         }
     }
 
     /// Runs on a shard's thread.
     pub fn run(&self, state: &State) -> Result<PartResult, SqlError> {
-        scan(state, self)
+        let memory = if self.is_limited {
+            Some(self.memory.clone().unwrap_or_default().reserve(0)?)
+        } else {
+            None
+        };
+        let mut part = Part::new(&self.select, self.needed, memory);
+        for access in &self.accesses {
+            if self.add(state, access, &mut part)?.is_full() {
+                break;
+            }
+        }
+        Ok(part.finish())
     }
-}
 
-fn scan(state: &State, scan: &Scan) -> Result<PartResult, SqlError> {
-    let Scan {
-        select,
-        access,
-        needed,
-        at,
-    } = scan;
-    let at = *at;
-    let mut part = Part::new(select, *needed);
-    let table = &select.from.as_ref().expect("a scan needs a table").table;
-    match (table.id, access) {
-        (TableId::Accounts, Access::Account(id)) => {
-            if let Some(account) = state.account(*id) {
-                part.add(&|i| account_column(account, i))?;
-            }
-        }
-        (TableId::Accounts, _) => {
-            for account in state.accounts_at(at) {
-                let account = account?;
-                if part.add(&|i| account_column(&account, i))?.is_full() {
-                    break;
+    /// Adds the rows that are in one place.
+    fn add(&self, state: &State, access: &Access, part: &mut Part) -> Result<Progress, SqlError> {
+        let table = &self.select.tables[0].table;
+        let at = self.at;
+        let account_column = match table.id {
+            TableId::AccountsAt => account_at_column,
+            _ => account_column,
+        };
+        match (table.id, access) {
+            (TableId::Accounts | TableId::AccountsAt, Access::Account(id)) => {
+                if let Some(account) = state.account_at(*id, at)? {
+                    return part.add(&|i| account_column(&account, i));
                 }
             }
-        }
-        (TableId::AccountsAt, Access::AccountAt(id)) => {
-            if let Some(account) = state.account_at(*id, at)? {
-                part.add(&|i| account_at_column(&account, i))?;
-            }
-        }
-        (TableId::AccountsAt, _) => {
-            for account in state.accounts_at(at) {
-                let account = account?;
-                if part.add(&|i| account_at_column(&account, i))?.is_full() {
-                    break;
+            (TableId::Accounts | TableId::AccountsAt, _) => {
+                for account in state.accounts_at(at) {
+                    let account = account?;
+                    if part.add(&|i| account_column(&account, i))?.is_full() {
+                        return Ok(Progress::Full);
+                    }
                 }
             }
-        }
-        (TableId::Transfers, Access::Transfer(id)) => {
-            if let Some(transfer) = state.transfer(*id)? {
-                part.add(&|i| transfer_column(&transfer, i))?;
-            }
-        }
-        (TableId::Transfers, Access::TransfersOf(account, first, last)) => {
-            let direction = history_direction(select);
-            part.is_ordered = direction.is_some();
-            let direction = direction.unwrap_or(Direction::Ascending);
-            for entry in state.history(*account, *first, *last, direction) {
-                let transfer = entry?.transfer;
-                if part.add(&|i| transfer_column(&transfer, i))?.is_full() {
-                    break;
+            (TableId::Transfers, Access::Transfer(id)) => {
+                if let Some(transfer) = state.transfer(*id)?.filter(|t| t.posted_at <= at) {
+                    return part.add(&|i| transfer_column(&transfer, i));
                 }
             }
-        }
-        (TableId::Transfers, _) => {
-            // A transfer is stored on up to three shards, and counts only on that of its id.
-            for transfer in state.own_transfers()? {
-                let transfer = transfer?;
-                if transfer.posted_at > at {
-                    continue;
-                }
-                if part.add(&|i| transfer_column(&transfer, i))?.is_full() {
-                    break;
-                }
-            }
-        }
-        (TableId::User(_), Access::Row(key)) => {
-            if let Some(row) = state.row(key)? {
-                part.add_stored(table, &row.value)?;
-            }
-        }
-        (TableId::User(number), _) => {
-            for row in state.rows(number)? {
-                let row = row?;
-                if row.posted_at > at {
-                    continue;
-                }
-                if part.add_stored(table, &row.value)?.is_full() {
-                    break;
+            (
+                TableId::Transfers,
+                Access::TransfersOf {
+                    account,
+                    is_debit,
+                    first,
+                    last,
+                },
+            ) => {
+                let direction =
+                    history_direction(&self.select).filter(|_| self.accesses.len() == 1);
+                part.is_ordered = direction.is_some();
+                let direction = direction.unwrap_or(Direction::Ascending);
+                for entry in state.history(*account, *first, at.min(*last), direction) {
+                    let transfer = entry?.transfer;
+                    // Another place may have the transfers on the other side.
+                    if *is_debit != (transfer.transfer.debit == *account) {
+                        continue;
+                    }
+                    if part.add(&|i| transfer_column(&transfer, i))?.is_full() {
+                        return Ok(Progress::Full);
+                    }
                 }
             }
+            (TableId::Transfers, _) => {
+                // A transfer is stored on up to three shards, and counts only on that of its id.
+                for transfer in state.own_transfers()? {
+                    let transfer = transfer?;
+                    if transfer.posted_at > at {
+                        continue;
+                    }
+                    if part.add(&|i| transfer_column(&transfer, i))?.is_full() {
+                        return Ok(Progress::Full);
+                    }
+                }
+            }
+            (TableId::User(_), Access::Row(key)) => {
+                if let Some(row) = state.row(key)?.filter(|row| row.posted_at <= at) {
+                    return part.add_stored(table, &row.value);
+                }
+            }
+            (TableId::User(number), _) => {
+                for row in state.rows(number)? {
+                    let row = row?;
+                    if row.posted_at > at {
+                        continue;
+                    }
+                    if part.add_stored(table, &row.value)?.is_full() {
+                        return Ok(Progress::Full);
+                    }
+                }
+            }
+            (TableId::SchemaTables | TableId::SchemaColumns, _) => unreachable!("not on a shard"),
         }
-        (TableId::SchemaTables | TableId::SchemaColumns, _) => unreachable!("not on a shard"),
+        Ok(Progress::More)
     }
-    Ok(part.finish())
 }
 
 /// The columns are in the order of [`Table::accounts`].
@@ -430,36 +591,39 @@ type Sortable = (Vec<Value>, Result<Vec<Value>, SqlError>);
 type Groups = HashMap<Vec<Value>, Vec<Total>>;
 
 /// The result so far on one shard.
-struct Part<'a> {
+pub(super) struct Part<'a> {
     select: &'a Select,
     needed: Option<usize>,
     /// The rows come in the order of the result.
     is_ordered: bool,
     rows: Vec<Sortable>,
     groups: Groups,
+    /// For joins, the size of the result.
+    memory: Option<Reserved>,
 }
 
 #[derive(PartialEq)]
-enum Progress {
+pub(super) enum Progress {
     More,
     /// More rows can't change the result.
     Full,
 }
 
 impl Progress {
-    fn is_full(&self) -> bool {
+    pub fn is_full(&self) -> bool {
         *self == Self::Full
     }
 }
 
 impl<'a> Part<'a> {
-    fn new(select: &'a Select, needed: Option<usize>) -> Self {
+    pub fn new(select: &'a Select, needed: Option<usize>, memory: Option<Reserved>) -> Self {
         Self {
             select,
             needed,
             is_ordered: false,
             rows: Vec::new(),
             groups: HashMap::new(),
+            memory,
         }
     }
 
@@ -471,7 +635,7 @@ impl<'a> Part<'a> {
         self.add(&|i| row[i].clone())
     }
 
-    fn add(&mut self, row: Row) -> Result<Progress, SqlError> {
+    pub fn add(&mut self, row: Row) -> Result<Progress, SqlError> {
         if let Some(filter) = &self.select.filter
             && !filter.holds(row)?
         {
@@ -480,14 +644,28 @@ impl<'a> Part<'a> {
         if let Some(grouping) = &self.select.grouping {
             let key = grouping.keys.iter().map(|e| e.eval(row));
             let key = key.collect::<Result<Vec<_>, _>>()?;
-            let totals = self.groups.entry(key).or_insert_with(|| {
-                let totals = grouping.aggregates.iter().map(Total::new);
-                totals.collect()
-            });
+            let totals = match self.groups.entry(key) {
+                Entry::Occupied(e) => e.into_mut(),
+                Entry::Vacant(e) => {
+                    if let Some(memory) = &mut self.memory {
+                        // The table of groups can be half empty.
+                        let entry = 2 * size_of::<(Vec<Value>, Vec<Total>)>();
+                        let totals = grouping.aggregates.len() * size_of::<Total>();
+                        memory.grow(entry + size_of_values(e.key()) + totals)?;
+                    }
+                    e.insert(grouping.aggregates.iter().map(Total::new).collect())
+                }
+            };
             for (total, aggregate) in totals.iter_mut().zip(&grouping.aggregates) {
                 match &aggregate.arg {
                     None => total.add(Value::Bool(true))?,
-                    Some(arg) => total.add(arg.eval(row)?)?,
+                    Some(arg) => {
+                        let before = total.size_of_best();
+                        total.add(arg.eval(row)?)?;
+                        if let Some(memory) = &mut self.memory {
+                            memory.grow(total.size_of_best().saturating_sub(before))?;
+                        }
+                    }
                 }
             }
             return Ok(Progress::More);
@@ -497,7 +675,11 @@ impl<'a> Part<'a> {
         if !sorted && is_full(&self.rows) {
             return Ok(Progress::Full); // For LIMIT 0
         }
-        self.rows.push(sortable(self.select, row)?);
+        let row = sortable(self.select, row)?;
+        if let Some(memory) = &mut self.memory {
+            memory.grow(size_of_row(&row))?;
+        }
+        self.rows.push(row);
         // Now and then, drop the rows that are too late in the order to be in the result.
         if sorted
             && self
@@ -505,6 +687,9 @@ impl<'a> Part<'a> {
                 .is_some_and(|n| self.rows.len() / 2 > n.max(1_000))
         {
             sort(&self.select.order, &mut self.rows, self.needed);
+            if let Some(memory) = &mut self.memory {
+                memory.shrink_to(self.rows.iter().map(size_of_row).sum());
+            }
         }
         Ok(if !sorted && is_full(&self.rows) {
             Progress::Full
@@ -513,11 +698,17 @@ impl<'a> Part<'a> {
         })
     }
 
-    fn finish(mut self) -> PartResult {
+    /// The number of rows that it holds.
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn finish(mut self) -> PartResult {
         sort(&self.select.order, &mut self.rows, self.needed);
         PartResult {
             rows: self.rows,
             groups: self.groups,
+            memory: self.memory,
         }
     }
 }
@@ -527,6 +718,21 @@ impl<'a> Part<'a> {
 pub(crate) struct PartResult {
     rows: Vec<Sortable>,
     groups: Groups,
+    /// Not set for what another node has sent.
+    #[serde(skip)]
+    memory: Option<Reserved>,
+}
+
+impl PartResult {
+    /// Returns the rows, and the memory that they count for in a join.
+    pub fn into_rows(self, meter: &Meter) -> Result<(Vec<Vec<Value>>, Reserved), SqlError> {
+        let memory = match self.memory {
+            Some(memory) => memory,
+            None => meter.reserve(self.rows.iter().map(size_of_row).sum())?,
+        };
+        let rows = self.rows.into_iter().map(|(_, output)| output);
+        Ok((rows.collect::<Result<_, _>>()?, memory))
+    }
 }
 
 fn sortable(select: &Select, row: Row) -> Result<Sortable, SqlError> {
@@ -539,6 +745,12 @@ fn sortable(select: &Select, row: Row) -> Result<Sortable, SqlError> {
         (SortKey::Output(index), Err(_)) => select.output[*index].eval(row),
     });
     Ok((order.collect::<Result<_, _>>()?, output))
+}
+
+/// The memory of a row in a list, which can be half empty.
+fn size_of_row((order, output): &Sortable) -> usize {
+    let output = output.as_ref().map_or(0, |values| size_of_values(values));
+    2 * size_of::<Sortable>() + size_of_values(order) + output
 }
 
 fn sort(order: &[Order], rows: &mut Vec<Sortable>, needed: Option<usize>) {
@@ -572,14 +784,16 @@ fn merge(
 ) -> Result<Vec<Vec<Value>>, SqlError> {
     let mut rows = Vec::new();
     let mut groups = Groups::new();
+    let mut memory = None; // A join has only one part.
     for part in parts {
+        memory = memory.or(part.memory);
         rows.extend(part.rows);
         for (key, totals) in part.groups {
             match groups.entry(key) {
-                std::collections::hash_map::Entry::Vacant(e) => {
+                Entry::Vacant(e) => {
                     e.insert(totals);
                 }
-                std::collections::hash_map::Entry::Occupied(mut e) => {
+                Entry::Occupied(mut e) => {
                     for (total, other) in e.get_mut().iter_mut().zip(totals) {
                         total.merge(other)?;
                     }
@@ -603,7 +817,11 @@ fn merge(
             {
                 continue;
             }
-            rows.push(sortable(select, &row)?);
+            let row = sortable(select, &row)?;
+            if let Some(memory) = &mut memory {
+                memory.grow(size_of_row(&row))?;
+            }
+            rows.push(row);
         }
     }
     sort(&select.order, &mut rows, needed);
@@ -683,6 +901,12 @@ impl Total {
         {
             self.best = Some(value);
         }
+    }
+
+    fn size_of_best(&self) -> usize {
+        self.best
+            .as_ref()
+            .map_or(0, |v| size_of_values(std::slice::from_ref(v)))
     }
 
     fn merge(&mut self, other: Self) -> Result<(), SqlError> {

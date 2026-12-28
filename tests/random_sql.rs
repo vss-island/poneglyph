@@ -175,6 +175,7 @@ async fn ways_to_find_transfers_agree() {
         let sql = "SELECT posted_at FROM transfers";
         let times = ask(&client, sql, Protocol::Simple).await.unwrap().concat();
 
+        ways_to_join_the_ledger_agree(&client, &mut rng, &accounts, &times).await;
         balances_of_the_past_add_up(&client, &accounts, &times).await;
         for _ in 0..QUERIES {
             let conditions: Vec<_> = (0..1 + rng.below(4))
@@ -230,6 +231,54 @@ async fn ways_to_find_transfers_agree() {
             }
         }
     }
+}
+
+/// Joins fetch the rows with certain keys, or compare the values of whole tables. If `(…) IS TRUE`
+/// hides the condition, they have to try all pairs.
+async fn ways_to_join_the_ledger_agree(
+    client: &Client,
+    rng: &mut Rng,
+    accounts: &[Uuid],
+    times: &[String],
+) {
+    let mut rows = 0;
+    for _ in 0..QUERIES / 2 {
+        let accounts_then = format!("accounts_at('{}')", rng.pick(times));
+        let accounts_table = rng.pick(&["accounts", &accounts_then]);
+        let kind = rng.pick(&["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"]);
+        let on = rng.pick(&[
+            "a.id = t.debit_account",
+            "t.credit_account = a.id",
+            "a.id = t.debit_account AND t.amount > 4",
+            "a.id = t.debit_account AND a.balance > 0",
+            "t.debit_account = a.id AND t.credit_account = b.id",
+        ]);
+        let (account, other) = (rng.pick(accounts), rng.pick(accounts));
+        let filter = rng
+            .pick(&[
+                "",
+                "WHERE a.id = '{A}'",
+                "WHERE t.debit_account = '{A}' AND b.id <> '{B}'",
+                "WHERE t.credit_account = '{A}' AND t.posted_at <= '{T}'",
+                "WHERE b.id = '{B}' AND a.id IN ('{A}', '{B}')",
+                "WHERE t.id IS NULL OR a.id = '{A}'",
+            ])
+            .replace("{A}", &account.to_string())
+            .replace("{B}", &other.to_string())
+            .replace("{T}", &rng.pick(times));
+        let mut answers = Vec::new();
+        for on in [on.to_string(), format!("({on}) IS TRUE")] {
+            let sql = format!(
+                "SELECT a.id, a.balance, b.id, b.balance, t.id, t.amount FROM accounts b
+                 CROSS JOIN transfers t {kind} {accounts_table} a ON {on} {filter}"
+            );
+            let _note = OnPanic(sql.clone());
+            answers.push(sorted(ask(client, &sql, Protocol::Extended).await.unwrap()));
+        }
+        assert!(answers[0] == answers[1], "{kind} {on} {filter}");
+        rows += answers[0].len();
+    }
+    assert!(rows > 1_000, "{rows} rows");
 }
 
 /// `accounts_at` gives what one gets by adding up the transfers until then.

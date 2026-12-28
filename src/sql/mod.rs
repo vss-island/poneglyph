@@ -9,6 +9,8 @@ mod catalog;
 pub(crate) mod error;
 mod expr;
 mod insert;
+mod join;
+mod memory;
 mod plan;
 pub(crate) mod select;
 pub(crate) mod session;
@@ -44,6 +46,8 @@ pub struct Database {
     catalog: RwLock<Arc<Catalog>>,
     /// Whether a table can be made without this node noticing.
     has_other_nodes: bool,
+    /// What the joins that are running use.
+    join_memory: memory::Meter,
 }
 
 impl Database {
@@ -99,6 +103,7 @@ impl Database {
             ledger,
             catalog: RwLock::new(Arc::new(catalog)),
             has_other_nodes,
+            join_memory: memory::Meter::default(),
         })
     }
 

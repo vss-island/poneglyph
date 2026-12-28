@@ -94,7 +94,7 @@ pub(crate) type Row<'a> = &'a dyn Fn(usize) -> Value;
 
 impl Expr {
     /// Calls `f` on this expression and everything in it, innermost first.
-    fn visit(&mut self, f: &mut impl FnMut(&mut Self)) {
+    pub fn visit(&mut self, f: &mut impl FnMut(&mut Self)) {
         match self {
             Self::Const(_) | Self::Param(_) | Self::Column(_) => {}
             Self::Cast(e, _, _) | Self::Not(e) | Self::IsNull(e) => e.visit(f),

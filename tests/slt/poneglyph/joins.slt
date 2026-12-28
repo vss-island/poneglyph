@@ -1,0 +1,92 @@
+# Joins with the tables of the ledger, which are found by their ids and accounts.
+statement ok
+CREATE TABLE owners (account uuid PRIMARY KEY, name text)
+
+statement ok
+CREATE TABLE orders (id integer PRIMARY KEY, transfer uuid)
+
+statement ok
+INSERT INTO accounts (id, ledger, balance_limit) VALUES ('01941f29-7c00-7aaa-bfff-aaaaaaaa0000', 1, 'none'), ('01941f29-7c00-7aaa-bfff-aaaaaaaa0001', 1, 'none'), ('01941f29-7c00-7aaa-bfff-aaaaaaaa0002', 1, 'none')
+
+statement ok
+INSERT INTO owners VALUES ('01941f29-7c00-7aaa-bfff-aaaaaaaa0000', 'bank'), ('01941f29-7c00-7aaa-bfff-aaaaaaaa0001', 'alice'), ('01941f29-7c00-7aaa-bfff-aaaaaaaa0002', 'bob')
+
+statement ok
+INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES ('01941f29-7c00-7aaa-bfff-cccccccc0001', '01941f29-7c00-7aaa-bfff-aaaaaaaa0000', '01941f29-7c00-7aaa-bfff-aaaaaaaa0001', 100), ('01941f29-7c00-7aaa-bfff-cccccccc0002', '01941f29-7c00-7aaa-bfff-aaaaaaaa0001', '01941f29-7c00-7aaa-bfff-aaaaaaaa0002', 30), ('01941f29-7c00-7aaa-bfff-cccccccc0003', '01941f29-7c00-7aaa-bfff-aaaaaaaa0002', '01941f29-7c00-7aaa-bfff-aaaaaaaa0001', 5)
+
+statement ok
+INSERT INTO orders VALUES (1, '01941f29-7c00-7aaa-bfff-cccccccc0002'), (2, '01941f29-7c00-7aaa-bfff-cccccccc0009'), (3, NULL)
+
+query ?
+SELECT o.name, a.balance FROM accounts a JOIN owners o ON o.account = a.id ORDER BY 1
+----
+alice 75
+bank -100
+bob 25
+
+query ?
+SELECT f.name, t.name, x.amount FROM transfers x JOIN owners f ON f.account = x.debit_account JOIN owners t ON t.account = x.credit_account ORDER BY 3
+----
+bob alice 5
+alice bob 30
+bank alice 100
+
+query ?
+SELECT orders.id, amount, name FROM orders LEFT JOIN transfers t ON t.id = orders.transfer LEFT JOIN owners ON account = t.debit_account ORDER BY 1
+----
+1 30 alice
+2 NULL NULL
+3 NULL NULL
+
+query ?
+SELECT public.owners.name FROM owners JOIN public.orders ON public.orders.id = 1 AND public.owners.name = 'bob'
+----
+bob
+
+# Each transfer has two sides, and both of them can be in the list of accounts.
+query ?
+SELECT o.name, count(*), sum(t.amount) FROM owners o JOIN transfers t ON t.credit_account = o.account GROUP BY o.name ORDER BY 1
+----
+alice 2 105
+bob 1 30
+
+query ?
+SELECT o.name, count(*), sum(t.amount) FROM owners o JOIN transfers t ON o.account IN (t.credit_account, t.debit_account) GROUP BY o.name ORDER BY 1
+----
+alice 3 135
+bank 1 100
+bob 2 35
+
+# What changed since a time in the past.
+query ?
+SELECT a.balance, b.balance FROM accounts a LEFT JOIN accounts_at('2020-01-01 00:00:00+00') b USING (id) ORDER BY 1
+----
+-100 NULL
+25 NULL
+75 NULL
+
+query ?
+SELECT count(*) FROM accounts a JOIN accounts_at(now()) b USING (id) WHERE a.balance = b.balance
+----
+3
+
+query ?
+SELECT t.table_name, count(*) FROM information_schema.tables t JOIN information_schema.columns c USING (table_name) GROUP BY t.table_name ORDER BY 1
+----
+accounts 9
+orders 2
+owners 2
+transfers 5
+
+# A transaction can't read what it has written, in a join neither.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO orders VALUES (4, NULL)
+
+statement error (0A000)
+SELECT count(*) FROM owners, orders
+
+statement ok
+ROLLBACK
