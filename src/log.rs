@@ -12,15 +12,15 @@ use crate::storage::Storage;
 use crate::types::ShardId;
 
 const FILE_MAGIC: [u8; 8] = *b"PONEGLYF";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 pub(crate) const FILE_HEADER_LEN: usize = 36;
 
 const FRAME_MAGIC: [u8; 4] = *b"PGFR";
 const FRAME_HEADER_LEN: usize = 40;
 /// Everything in the frame header before its checksum.
 const CRC_AT: usize = 36;
-const MAX_PAYLOAD: usize = 1 << 20;
-const MAX_RECORD: usize = 128;
+/// Also the limit for one record, because a record can't be split between frames.
+pub(crate) const MAX_PAYLOAD: usize = 1 << 20;
 
 /// The leader's term, once shards are replicated. Until then there is only ever one.
 const EPOCH: u64 = 1;
@@ -280,11 +280,23 @@ impl<S: Storage> Log<S> {
     /// After an error the log must not be used again: the operating system may have dropped the
     /// data, so a second sync that succeeds would prove nothing.
     pub fn append(&mut self, entries: &[Entry]) -> io::Result<()> {
-        for chunk in entries.chunks(MAX_PAYLOAD / MAX_RECORD) {
+        let mut rest = entries;
+        while !rest.is_empty() {
+            // Take as many entries as fit in one frame.
             let mut frame = vec![0; FRAME_HEADER_LEN];
-            for entry in chunk {
+            let mut count = 0;
+            for entry in rest {
+                let before = frame.len();
                 entry.encode(&mut frame);
+                if frame.len() - FRAME_HEADER_LEN > MAX_PAYLOAD {
+                    frame.truncate(before);
+                    break;
+                }
+                count += 1;
             }
+            assert!(count > 0, "a record is larger than a frame");
+            let chunk;
+            (chunk, rest) = rest.split_at(count);
             let payload_len = (frame.len() - FRAME_HEADER_LEN) as u32;
             frame[0..4].copy_from_slice(&FRAME_MAGIC);
             frame[4..8].copy_from_slice(&payload_len.to_le_bytes());
@@ -350,7 +362,7 @@ mod tests {
         let disk = MemDisk::with_bytes(bytes);
         let mut seen = Vec::new();
         Log::open(disk.clone(), &ID, |_, r| {
-            seen.push(*r);
+            seen.push(r.clone());
             Ok(())
         })?;
         Ok((seen, disk))
@@ -421,30 +433,29 @@ mod tests {
     }
 
     #[test]
-    fn large_batches_are_split_and_the_largest_record_fits() {
+    fn large_batches_are_split_into_frames() {
         let transfer = crate::types::Transfer {
             id: crate::types::TransferId(1),
             debit: crate::types::AccountId(1),
             credit: crate::types::AccountId(2),
             amount: 1,
         };
-        let record = Record::CreditHeld {
-            attempt: crate::record::Attempt {
-                coordinator: ShardId(0),
-                lsn: 1,
+        let entry = |at, transfers| Entry {
+            at,
+            record: Record::Applied {
+                writes: vec![crate::types::Write::Transfer(transfer); transfers],
             },
-            transfer,
         };
-        let mut bytes = Vec::new();
-        Entry { at: 1, record }.encode(&mut bytes);
-        assert!(bytes.len() <= MAX_RECORD);
-
+        // Many small records, then some that need most of a frame each.
+        let entries: Vec<_> = (1..=20_000)
+            .map(|at| entry(at, 1))
+            .chain((20_001..=20_003).map(|at| entry(at, 10_000)))
+            .collect();
         let mut disk = MemDisk::default();
         Log::create(&mut disk, &ID).unwrap();
         let mut log = Log::open(disk.clone(), &ID, |_, _| Ok(())).unwrap();
-        let entries: Vec<_> = (1..=20_000).map(|at| Entry { at, record }).collect();
         log.append(&entries).unwrap();
-        assert_eq!(open(disk.bytes()).unwrap().0.len(), 20_000);
+        assert!(open(disk.bytes()).unwrap().0 == entries);
     }
 
     /// Rewrites a header field of the last frame and fixes its checksum.
@@ -503,7 +514,9 @@ mod tests {
             let (bytes, _) = sample();
             let disk = MemDisk::with_bytes(bytes);
             let mut log = Log::open(disk.clone(), &ID, |_, _| Ok(())).unwrap();
-            let record = Record::DebitHeld { transfer };
+            let record = Record::Applied {
+                writes: vec![crate::types::Write::Transfer(transfer)],
+            };
             log.append(&[Entry { at: 9, record }, entry(10)]).unwrap();
             let mut torn = disk.bytes();
             assert!(torn.windows(64).any(|w| w == fake));

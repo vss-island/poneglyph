@@ -5,13 +5,16 @@
 //! That covers power loss, which killing a real process can't. A failure prints its seed.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::log::{Log, LogError, LogIdentity};
 use crate::record::{Attempt, Record};
-use crate::shard::{Input, Output, PeerMessage, Request, Response, Shard};
+use crate::shard::{Input, Output, PeerMessage, Scope, Shard};
+use crate::state::State;
 use crate::storage::Storage;
 use crate::types::*;
 
@@ -125,9 +128,26 @@ impl Rng {
 /// Tokens index `Cluster::sent`.
 type Token = usize;
 
-/// Accounts are made with `on_shard`, so their last 16 bits are the shard itself.
+/// Accounts and transfer ids are made with `on_shard`, so their last 16 bits are the shard itself.
 fn shard_of(id: AccountId) -> ShardId {
     id.shard(u16::MAX)
+}
+
+fn transfer_id(shard: usize, local: u128) -> TransferId {
+    TransferId(account(shard, local).0)
+}
+
+fn one(transfer: Transfer) -> Transaction {
+    let mut transaction = Transaction::new();
+    transaction.transfer(transfer);
+    transaction
+}
+
+fn transfers(transaction: &Transaction) -> impl Iterator<Item = &Transfer> {
+    transaction.writes.iter().filter_map(|w| match w {
+        Write::Transfer(t) => Some(t),
+        Write::OpenAccount(_) => None,
+    })
 }
 
 struct Cluster {
@@ -137,11 +157,13 @@ struct Cluster {
     shards: Vec<Shard<MemDisk, Token>>,
     inboxes: Vec<VecDeque<Input<Token>>>,
     recovered: Vec<bool>,
-    sent: Vec<Transfer>,
-    unanswered: HashMap<Token, Transfer>,
+    sent: Vec<Transaction>,
+    unanswered: HashMap<Token, Transaction>,
     /// Transfers that a client was told are final, with the time it was given.
-    acknowledged: HashMap<(ShardId, TransferId), (Transfer, u64)>,
+    acknowledged: HashMap<TransferId, (Transfer, u64)>,
     rejected: usize,
+    /// Reads that ran and saw everything they should.
+    reads: Arc<AtomicUsize>,
     crashes: usize,
 }
 
@@ -149,6 +171,19 @@ const ACCOUNTS_PER_SHARD: u128 = 4;
 
 fn account(shard: usize, local: u128) -> AccountId {
     AccountId(local << 16).on_shard(ShardId(shard as u16))
+}
+
+fn open_account(id: AccountId, limit: BalanceLimit) -> Input<Token> {
+    let mut transaction = Transaction::new();
+    transaction.open_account(Account {
+        id,
+        ledger: LedgerCode(1),
+        limit,
+    });
+    Input::Commit {
+        reply_to: usize::MAX,
+        transaction,
+    }
 }
 
 impl Cluster {
@@ -172,6 +207,7 @@ impl Cluster {
             unanswered: HashMap::new(),
             acknowledged: HashMap::new(),
             rejected: 0,
+            reads: Arc::default(),
             crashes: 0,
         };
         for i in 0..shard_count {
@@ -186,15 +222,7 @@ impl Cluster {
                     3 => BalanceLimit::CreditsWithinDebits,
                     _ => BalanceLimit::DebitsWithinCredits,
                 };
-                let request = Request::OpenAccount(Account {
-                    id: account(i, local),
-                    ledger: LedgerCode(1),
-                    limit,
-                });
-                let input = Input::Client {
-                    reply_to: usize::MAX,
-                    request,
-                };
+                let input = open_account(account(i, local), limit);
                 shard.step([input], 0).unwrap();
             }
         }
@@ -225,54 +253,134 @@ impl Cluster {
                         message,
                     });
                 }
-                Output::Reply { to, response } => {
-                    let transfer = self.unanswered.remove(&to).expect("one reply per request");
-                    match response {
-                        Response::Transferred(Ok(receipt)) => {
-                            let key = (shard_of(transfer.debit), transfer.id);
-                            let entry = (transfer, receipt.posted_at);
-                            let first = self.acknowledged.entry(key).or_insert(entry);
-                            assert_eq!(*first, entry, "a retry got a different answer");
-                        }
-                        Response::Transferred(Err(e)) => {
-                            let key = (shard_of(transfer.debit), transfer.id);
-                            let earlier = self.acknowledged.get(&key);
-                            assert!(
-                                earlier.is_none_or(|(t, _)| *t != transfer),
-                                "a posted transfer was rejected: {e}"
-                            );
-                            self.rejected += 1;
-                        }
-                        other => panic!("{other:?}"),
-                    }
+                Output::Reply { to, result } => {
+                    let sent = self.unanswered.remove(&to).expect("one reply per request");
+                    self.on_reply(&sent, result);
                 }
             }
         }
     }
 
-    fn submit(&mut self, transfer: Transfer) {
+    fn on_reply(&mut self, sent: &Transaction, result: Result<CommitReceipt, Reject>) {
+        let receipt = match result {
+            Ok(receipt) => receipt,
+            Err(e) => {
+                let known = transfers(sent)
+                    .filter(|t| self.acknowledged.get(&t.id).is_some_and(|(a, _)| a == *t));
+                assert!(
+                    known.count() < transfers(sent).count(),
+                    "a posted transaction was rejected: {e}"
+                );
+                self.rejected += 1;
+                return;
+            }
+        };
+        let earlier: HashMap<_, _> = receipt
+            .duplicates
+            .iter()
+            .map(|d| (d.index, d.posted_at))
+            .collect();
+        for (index, write) in sent.writes.iter().enumerate() {
+            if let Write::Transfer(t) = write {
+                let at = earlier.get(&index).copied();
+                let entry = (*t, at.unwrap_or(receipt.posted_at));
+                let first = self.acknowledged.entry(t.id).or_insert(entry);
+                assert_eq!(*first, entry, "a retry got a different answer");
+            }
+        }
+    }
+
+    fn submit(&mut self, transaction: Transaction) {
         let token = self.sent.len();
-        self.sent.push(transfer);
-        self.unanswered.insert(token, transfer);
-        self.inboxes[shard_of(transfer.debit).0 as usize].push_back(Input::Client {
+        self.sent.push(transaction.clone());
+        self.unanswered.insert(token, transaction.clone());
+        let shard = transaction.coordinator(self.disks.len() as u16);
+        self.inboxes[shard.0 as usize].push_back(Input::Commit {
             reply_to: token,
-            request: Request::Transfer(transfer),
+            transaction,
         });
     }
 
-    fn random_transfer(&mut self) -> Transfer {
-        let shards = self.disks.len() as u64;
-        if !self.sent.is_empty() && self.rng.below(4) == 0 {
-            // A client that lost its answer sends the same transfer again.
-            let i = self.rng.below(self.sent.len() as u64) as usize;
-            return self.sent[i];
+    /// Asks for an account or a transfer. The answer must include everything confirmed so far.
+    fn submit_read(&mut self) {
+        let known: BTreeMap<_, _> = self.acknowledged.iter().collect();
+        if known.is_empty() {
+            return;
         }
+        let i = self.rng.below(known.len() as u64) as usize;
+        let transfer = known.into_values().nth(i).unwrap().0;
+        let reads = Arc::clone(&self.reads);
+        if self.rng.below(2) == 0 {
+            self.inboxes[shard_of(AccountId(transfer.id.0)).0 as usize].push_back(Input::Read {
+                scope: Scope::Transfer(transfer.id),
+                run: Box::new(move |state: Result<&State, ShardId>| {
+                    let found = state.unwrap().transfer(transfer.id);
+                    assert_eq!(found.unwrap().transfer, transfer, "a read missed it");
+                    reads.fetch_add(1, Ordering::Relaxed);
+                }),
+            });
+            return;
+        }
+        let id = transfer.credit;
+        let confirmed: u128 = self
+            .acknowledged
+            .values()
+            .filter(|(t, _)| t.credit == id)
+            .map(|(t, _)| t.amount)
+            .sum();
+        self.inboxes[shard_of(id).0 as usize].push_back(Input::Read {
+            scope: Scope::Account(id),
+            run: Box::new(move |state: Result<&State, ShardId>| {
+                let a = state.unwrap().account(id).unwrap();
+                assert!(a.credits_posted >= confirmed, "a read missed a transfer");
+                reads.fetch_add(1, Ordering::Relaxed);
+            }),
+        });
+    }
+
+    fn random_transaction(&mut self) -> Transaction {
+        if !self.sent.is_empty() && self.rng.below(4) == 0 {
+            // A client that lost its answer sends the same transaction again.
+            let i = self.rng.below(self.sent.len() as u64) as usize;
+            return self.sent[i].clone();
+        }
+        let mut transaction = Transaction::new();
+        let shards = self.disks.len() as u64;
+        let unique = 1_000 + 10 * self.sent.len() as u128;
+        if self.rng.below(5) == 0 {
+            // Opens an account, funds it and spends some of that, all at once.
+            let shard = self.rng.below(shards) as usize;
+            let new = account(shard, unique);
+            transaction.open_account(Account {
+                id: new,
+                ledger: LedgerCode(1),
+                limit: BalanceLimit::DebitsWithinCredits,
+            });
+            let mut transfer = self.random_transfer(unique);
+            (transfer.credit, transfer.amount) = (new, 50);
+            transaction.transfer(transfer);
+            let mut transfer = self.random_transfer(unique + 1);
+            // Sometimes that is more than it has.
+            (transfer.debit, transfer.amount) = (new, 20 + self.rng.below(40) as u128);
+            transaction.transfer(transfer);
+        }
+        for n in 0..self.rng.below(3) + u64::from(transaction.is_empty()) {
+            let transfer = self.random_transfer(unique + 2 + u128::from(n));
+            transaction.transfer(transfer);
+        }
+        transaction
+    }
+
+    fn random_transfer(&mut self, unique: u128) -> Transfer {
+        let shards = self.disks.len() as u64;
         // Reusing an id for a different transfer is a client's mistake that must do no harm.
-        let id = if self.rng.below(20) == 0 {
-            self.rng.below(self.sent.len() as u64 + 1)
+        let reused = if self.rng.below(20) == 0 && !self.sent.is_empty() {
+            let i = self.rng.below(self.sent.len() as u64) as usize;
+            transfers(&self.sent[i]).next().map(|t| t.id)
         } else {
-            1_000_000 + self.sent.len() as u64
+            None
         };
+        let id_shard = self.rng.below(shards) as usize;
         let mut pick = || {
             // One account id in 60 or so does not exist.
             let local = self.rng.below(60);
@@ -286,7 +394,7 @@ impl Cluster {
         Transfer {
             debit: pick(),
             credit: pick(),
-            id: TransferId(u128::from(id)),
+            id: reused.unwrap_or(transfer_id(id_shard, unique)),
             amount: u128::from(self.rng.below(100)),
         }
     }
@@ -313,12 +421,8 @@ impl Cluster {
         for a in self.shards[shard].state().accounts() {
             let within = match a.account.limit {
                 BalanceLimit::None => true,
-                BalanceLimit::DebitsWithinCredits => {
-                    a.debits_posted + a.debits_pending <= a.credits_posted
-                }
-                BalanceLimit::CreditsWithinDebits => {
-                    a.credits_posted + a.credits_pending <= a.debits_posted
-                }
+                BalanceLimit::DebitsWithinCredits => a.debits_posted <= a.credits_posted,
+                BalanceLimit::CreditsWithinDebits => a.credits_posted <= a.debits_posted,
             };
             assert!(within, "{a:?}");
         }
@@ -349,12 +453,16 @@ impl Cluster {
         self.set_fuse(Some(operations));
         let mut result = self.start();
         while result.is_ok() {
-            if self.rng.below(2) == 0 {
-                let transfer = self.random_transfer();
-                self.submit(transfer);
-            } else {
-                let shard = self.rng.below(self.shards.len() as u64) as usize;
-                result = self.step(shard, 6);
+            match self.rng.below(5) {
+                0 | 1 => {
+                    let transaction = self.random_transaction();
+                    self.submit(transaction);
+                }
+                2 => self.submit_read(),
+                _ => {
+                    let shard = self.rng.below(self.shards.len() as u64) as usize;
+                    result = self.step(shard, 6);
+                }
             }
         }
         assert!(matches!(result, Err(LogError::Io(_))), "{:?}", result.err());
@@ -371,7 +479,7 @@ impl Cluster {
         }
     }
 
-    /// A cross-shard transfer must become final after both of its holds, or a consistent read
+    /// A transaction across shards must become final after all of its holds, or a consistent read
     /// between them could miss it.
     fn check_timestamps(&self) {
         let mut held = HashMap::<Attempt, u64>::new();
@@ -390,10 +498,10 @@ impl Cluster {
                 &self.identity(i),
                 |lsn, e| {
                     match e.record {
-                        Record::DebitHeld { .. } => note_hold(own(lsn), e.at),
-                        Record::CreditHeld { attempt, .. } => note_hold(attempt, e.at),
+                        Record::Prepared { .. } => note_hold(own(lsn), e.at),
+                        Record::Held { attempt, .. } => note_hold(attempt, e.at),
                         Record::Committed { hold } => posted.push((own(hold), e.at)),
-                        Record::CreditPosted { attempt, posted_at } => {
+                        Record::Posted { attempt, posted_at } => {
                             assert!(e.at > posted_at);
                             posted.push((attempt, posted_at));
                         }
@@ -412,39 +520,43 @@ impl Cluster {
         }
     }
 
-    /// Checks a cluster with no work left against the transfers alone.
+    /// Checks a cluster with no work left against the transactions alone.
     fn check_settled(&self) {
         assert!(self.unanswered.is_empty(), "a client never got its answer");
 
         // Collect the transfers, with the shards that have each one.
-        let mut posted = BTreeMap::<(ShardId, TransferId), (Transfer, u64, Vec<ShardId>)>::new();
+        let mut posted = BTreeMap::<TransferId, (Transfer, u64, BTreeSet<ShardId>)>::new();
         for (i, shard) in self.shards.iter().enumerate() {
             assert_eq!(shard.state().summary().pending_holds, 0, "a hold was left");
-            for p in shard.state().all_posted() {
-                let entry = posted
-                    .entry((shard_of(p.transfer.debit), p.transfer.id))
-                    .or_insert((p.transfer, p.at, Vec::new()));
+            for p in shard.state().transfers() {
+                let entry = posted.entry(p.transfer.id).or_insert((
+                    p.transfer,
+                    p.posted_at,
+                    BTreeSet::new(),
+                ));
                 assert_eq!(
                     (entry.0, entry.1),
-                    (p.transfer, p.at),
+                    (p.transfer, p.posted_at),
                     "the shards disagree"
                 );
-                entry.2.push(ShardId(i as u16));
-                assert!(self.sent.contains(&p.transfer), "nobody sent {p:?}");
+                entry.2.insert(ShardId(i as u16));
             }
         }
         self.check_timestamps();
         let mut expected = HashMap::<AccountId, (u128, u128)>::new();
         for (transfer, _, on) in posted.values() {
-            let mut sides = vec![shard_of(transfer.debit), shard_of(transfer.credit)];
-            sides.sort();
-            sides.dedup();
-            assert_eq!(*on, sides, "{transfer:?} is only half posted");
+            let parts = [transfer.debit, transfer.credit, AccountId(transfer.id.0)];
+            assert_eq!(
+                *on,
+                parts.map(shard_of).into(),
+                "{transfer:?} is only partly posted"
+            );
             expected.entry(transfer.debit).or_default().0 += transfer.amount;
             expected.entry(transfer.credit).or_default().1 += transfer.amount;
         }
-        for (key, (transfer, at)) in &self.acknowledged {
-            let found = posted.get(key).map(|p| (p.0, p.1));
+        self.check_whole(&posted);
+        for (id, (transfer, at)) in &self.acknowledged {
+            let found = posted.get(id).map(|p| (p.0, p.1));
             assert_eq!(found, Some((*transfer, *at)), "an answer was taken back");
         }
         for shard in &self.shards {
@@ -457,9 +569,48 @@ impl Cluster {
     }
 }
 
+impl Cluster {
+    /// Every transaction must be posted as a whole or not at all.
+    fn check_whole(&self, posted: &BTreeMap<TransferId, (Transfer, u64, BTreeSet<ShardId>)>) {
+        let mut users = HashMap::<TransferId, Vec<&Transaction>>::new();
+        for transaction in &self.sent {
+            for t in transfers(transaction) {
+                let users = users.entry(t.id).or_default();
+                if !users.contains(&transaction) {
+                    users.push(transaction);
+                }
+            }
+        }
+        for (transfer, ..) in posted.values() {
+            let sent = users[&transfer.id]
+                .iter()
+                .any(|u| transfers(u).any(|t| t == transfer));
+            assert!(sent, "nobody sent {transfer:?}");
+        }
+        for transaction in &self.sent {
+            // If an id is also in another transaction, that one may have posted its transfer.
+            if transfers(transaction).any(|t| users[&t.id].len() > 1) {
+                continue;
+            }
+            let times: BTreeSet<Option<u64>> = transfers(transaction)
+                .map(|t| posted.get(&t.id).map(|p| p.1))
+                .collect();
+            assert!(times.len() <= 1, "{transaction:?} is only partly posted");
+            for write in &transaction.writes {
+                if let Write::OpenAccount(a) = write {
+                    let shard = &self.shards[shard_of(a.id).0 as usize];
+                    let opened_at = shard.state().account(a.id).map(|a| a.opened_at);
+                    assert_eq!(BTreeSet::from([opened_at]), times, "{transaction:?}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn random_crashes_never_lose_or_repeat_a_transfer() {
     let (mut acknowledged, mut cross_shard, mut rejected, mut crashes) = (0, 0, 0, 0);
+    let (mut several, mut reads) = (0, 0);
     for seed in 0..400 {
         let shards = 1 + seed as usize % 4;
         println!("seed {seed}"); // Shown only if the test fails.
@@ -474,8 +625,9 @@ fn random_crashes_never_lose_or_repeat_a_transfer() {
         }
         c.start().unwrap();
         for _ in 0..50 {
-            let transfer = c.random_transfer();
-            c.submit(transfer);
+            let transaction = c.random_transaction();
+            c.submit(transaction);
+            c.submit_read();
         }
         c.drain();
         c.check_settled();
@@ -495,17 +647,25 @@ fn random_crashes_never_lose_or_repeat_a_transfer() {
             .count();
         rejected += c.rejected;
         crashes += c.crashes;
+        reads += c.reads.load(Ordering::Relaxed);
+        several += c
+            .sent
+            .iter()
+            .filter(|t| t.len() > 1 && transfers(t).all(|t| c.acknowledged.contains_key(&t.id)))
+            .count();
     }
     println!("{crashes} crashes, {acknowledged} transfers, {cross_shard} cross-shard");
+    println!("{several} transactions with several writes, {rejected} rejected, {reads} reads");
     // Guards against a change that quietly stops the simulation from testing anything.
     assert!(crashes >= 4_000 && cross_shard > 10_000 && rejected > 1_000);
+    assert!(several > 5_000 && reads > 5_000);
 }
 
 /// Crashes one cross-shard transfer at every disk operation, with every mix of what survives.
 #[test]
 fn a_cross_shard_transfer_is_whole_after_a_crash_at_any_point() {
     let transfer = Transfer {
-        id: TransferId(1),
+        id: transfer_id(0, 1),
         debit: account(0, 0),
         credit: account(1, 1),
         amount: 10,
@@ -516,7 +676,7 @@ fn a_cross_shard_transfer_is_whole_after_a_crash_at_any_point() {
         for seed in 0..50 {
             let mut c = Cluster::new(seed, 2);
             c.set_fuse(Some(operation));
-            c.submit(transfer);
+            c.submit(one(transfer));
             let mut result = Ok(());
             while result.is_ok()
                 && let Some(shard) = c.inboxes.iter().position(|i| !i.is_empty())
@@ -529,12 +689,12 @@ fn a_cross_shard_transfer_is_whole_after_a_crash_at_any_point() {
             c.start().unwrap();
             c.drain();
             c.check_settled();
-            match c.shards[0].state().posted(transfer.id) {
+            match c.shards[0].state().transfer(transfer.id) {
                 Some(_) => posted += 1,
                 None => dropped += 1,
             }
             // Whatever happened, sending it again leaves it posted exactly once.
-            c.submit(transfer);
+            c.submit(one(transfer));
             c.drain();
             c.check_settled();
             assert_eq!(
@@ -550,24 +710,82 @@ fn a_cross_shard_transfer_is_whole_after_a_crash_at_any_point() {
     assert!(posted > 0 && dropped > 0);
 }
 
-/// The same id used from two shards must not let one transfer's abort release the other's hold.
+/// Two transactions that share ids can each hold what the other needs. They must not both post, and
+/// neither may be left half done or waiting.
 #[test]
-fn an_abort_only_releases_its_own_hold() {
+fn transactions_that_share_ids_do_not_mix() {
+    for seed in 0..50 {
+        let mut c = Cluster::new(seed, 3);
+        let transfer = |id, amount| Transfer {
+            id,
+            debit: account(2, 0),
+            credit: account(1, 1),
+            amount,
+        };
+        let ids = [transfer_id(0, 5), transfer_id(1, 5)];
+        for (amount, ids) in [(10, ids), (20, [ids[1], ids[0]])] {
+            let mut transaction = Transaction::new();
+            for id in ids {
+                transaction.transfer(transfer(id, amount));
+            }
+            c.submit(transaction);
+        }
+        c.step(0, 1).unwrap(); // Both coordinators hold their own part.
+        c.step(1, 1).unwrap();
+        while c.inboxes.iter().any(|i| !i.is_empty()) {
+            let shard = c.rng.below(3) as usize;
+            c.step(shard, 1).unwrap();
+        }
+        c.check_settled();
+        assert_eq!((c.acknowledged.len(), c.rejected), (2, 1));
+        // Sent again, both get the same answer as before.
+        for i in 0..2 {
+            let again = c.sent[i].clone();
+            c.submit(again);
+        }
+        c.drain();
+        c.check_settled();
+        assert_eq!((c.acknowledged.len(), c.rejected), (2, 2));
+    }
+}
+
+/// A transaction can include changes that were already made by another one.
+#[test]
+fn duplicates_are_left_out_and_the_rest_posts() {
     let mut c = Cluster::new(1, 3);
-    let id = TransferId(5);
-    let send = |from: usize| Transfer {
-        id,
-        debit: account(from, 0),
-        credit: account(1, 1),
+    // The debit account can only pay for the first transfer once.
+    let wallet = account(1, 1);
+    let fund = Transfer {
+        id: transfer_id(1, 1),
+        debit: account(1, 0),
+        credit: wallet,
         amount: 10,
     };
-    c.submit(send(0));
-    c.submit(send(2));
-    c.step(0, 1).unwrap(); // Both coordinators hold their debit.
-    c.step(2, 1).unwrap();
+    let spend = |id| Transfer {
+        id,
+        debit: wallet,
+        credit: account(2, 0),
+        amount: 10,
+    };
+    c.submit(one(fund));
+    c.drain();
+    c.submit(one(spend(transfer_id(2, 2))));
+    c.drain();
+    let (first, second) = (transfer_id(0, 3), transfer_id(0, 4));
+    let mut transaction = one(Transfer {
+        id: first,
+        debit: account(0, 0),
+        credit: wallet,
+        amount: 10,
+    });
+    transaction.transfer(spend(transfer_id(2, 2)));
+    transaction.transfer(spend(second));
+    c.submit(transaction);
     c.drain();
     c.check_settled();
-    assert_eq!((c.acknowledged.len(), c.rejected), (1, 1));
+    assert_eq!((c.acknowledged.len(), c.rejected), (4, 0));
+    let times = [transfer_id(2, 2), first, second].map(|id| c.acknowledged[&id].1);
+    assert!(times[0] < times[1] && times[1] == times[2]);
 }
 
 /// A shard that stops must not leave clients of other shards waiting.
@@ -575,12 +793,12 @@ fn an_abort_only_releases_its_own_hold() {
 fn a_stopped_peer_calls_off_undecided_transfers() {
     let mut c = Cluster::new(1, 2);
     let transfer = Transfer {
-        id: TransferId(1),
+        id: transfer_id(0, 1),
         debit: account(0, 0),
         credit: account(1, 1),
         amount: 10,
     };
-    c.submit(transfer);
+    c.submit(one(transfer));
     c.step(0, 1).unwrap();
     // Shard 1 logs its hold, then stops before its vote is sent.
     let prepare = c.inboxes[1].pop_front().unwrap();
@@ -593,15 +811,34 @@ fn a_stopped_peer_calls_off_undecided_transfers() {
     ));
     c.shards[1].step([prepare], 0).unwrap();
     c.inboxes[0].push_back(Input::PeerStopped(ShardId(1)));
-    c.submit(Transfer {
-        id: TransferId(2),
+    c.submit(one(Transfer {
+        id: transfer_id(0, 2),
         ..transfer
-    });
+    }));
     while !c.inboxes[0].is_empty() {
         c.step(0, 1).unwrap();
     }
     c.inboxes[1].clear(); // Nobody reads its mail.
     assert_eq!(c.rejected, 2);
+    // Shard 0 can't settle this hold, so a read that needs to know must fail instead of waiting.
+    let result = Arc::new(std::sync::Mutex::new(Vec::new()));
+    for scope in [
+        Scope::Account(transfer.credit),
+        Scope::Transfer(transfer.id),
+        Scope::Unsettled,
+    ] {
+        let result = Arc::clone(&result);
+        let run = Box::new(move |state: Result<&State, ShardId>| {
+            result.lock().unwrap().push(state.err());
+        });
+        c.shards[1].step([Input::Read { scope, run }], 0).unwrap();
+    }
+    assert!(result.lock().unwrap().is_empty() || result.lock().unwrap().len() == 1);
+    let stopped = Input::PeerStopped(ShardId(0));
+    c.shards[1].step([stopped], 0).unwrap();
+    let mut seen = result.lock().unwrap().clone();
+    seen.sort();
+    assert_eq!(seen, [None, Some(ShardId(0)), Some(ShardId(0))]);
     // After a restart, shard 1 asks about its hold and releases it.
     assert_eq!(c.shards[1].state().summary().pending_holds, 1);
     c.start().unwrap();
@@ -615,27 +852,19 @@ fn a_question_about_an_old_attempt_gets_its_own_answer() {
     let mut c = Cluster::new(1, 2);
     let missing = account(1, 50);
     let transfer = Transfer {
-        id: TransferId(1),
+        id: transfer_id(0, 1),
         debit: account(0, 0),
         credit: missing,
         amount: 10,
     };
     let first_hold = ACCOUNTS_PER_SHARD as u64 + 1;
-    c.submit(transfer);
+    c.submit(one(transfer));
     c.drain();
     assert_eq!(c.rejected, 1);
 
-    let request = Request::OpenAccount(Account {
-        id: missing,
-        ledger: LedgerCode(1),
-        limit: BalanceLimit::None,
-    });
-    let input = Input::Client {
-        reply_to: usize::MAX,
-        request,
-    };
+    let input = open_account(missing, BalanceLimit::None);
     c.shards[1].step([input], 0).unwrap();
-    c.submit(transfer);
+    c.submit(one(transfer));
     c.drain();
     c.check_settled();
     assert_eq!(c.acknowledged.len(), 1);
@@ -645,10 +874,7 @@ fn a_question_about_an_old_attempt_gets_its_own_answer() {
         let question = Input::Peer {
             from: ShardId(1),
             at: 0,
-            message: PeerMessage::Query {
-                hold,
-                transfer: transfer.id,
-            },
+            message: PeerMessage::Query { hold },
         };
         let outputs = c.shards[0].step([question], 0).unwrap();
         let [
@@ -670,28 +896,28 @@ fn a_question_about_an_old_attempt_gets_its_own_answer() {
 fn a_retry_replaces_the_hold_of_an_aborted_attempt() {
     let mut c = Cluster::new(1, 2);
     let limited = account(1, 3);
-    c.submit(Transfer {
-        id: TransferId(1),
+    c.submit(one(Transfer {
+        id: transfer_id(1, 1),
         debit: limited,
         credit: account(1, 0),
         amount: 10,
-    });
+    }));
     c.drain();
     // This uses up all that `limited` can receive.
     let transfer = Transfer {
-        id: TransferId(2),
+        id: transfer_id(0, 2),
         debit: account(0, 0),
         credit: limited,
         amount: 10,
     };
-    c.submit(transfer);
+    c.submit(one(transfer));
     c.step(0, 1).unwrap();
     c.step(1, 1).unwrap(); // Shard 1 holds the credit, and then both shards restart.
     c.unanswered.clear();
     c.start().unwrap();
     assert_eq!(c.shards[1].state().summary().pending_holds, 1);
 
-    c.submit(transfer);
+    c.submit(one(transfer));
     c.step(0, 1).unwrap(); // Shard 0 aborts, and prepares again before shard 1 has asked.
     c.drain();
     c.check_settled();
@@ -702,21 +928,18 @@ fn a_retry_replaces_the_hold_of_an_aborted_attempt() {
 #[test]
 fn a_shard_that_asked_hears_about_an_abort() {
     let mut c = Cluster::new(1, 2);
-    c.submit(Transfer {
-        id: TransferId(1),
+    c.submit(one(Transfer {
+        id: transfer_id(0, 1),
         debit: account(0, 0),
         credit: account(1, 1),
         amount: 10,
-    });
+    }));
     c.step(0, 1).unwrap();
     let hold = ACCOUNTS_PER_SHARD as u64 + 1;
     let question = Input::Peer {
         from: ShardId(1),
         at: 0,
-        message: PeerMessage::Query {
-            hold,
-            transfer: TransferId(1),
-        },
+        message: PeerMessage::Query { hold },
     };
     assert!(c.shards[0].step([question], 0).unwrap().is_empty());
     let outputs = c.shards[0]
@@ -733,4 +956,43 @@ fn a_shard_that_asked_hears_about_an_abort() {
             ..
         }
     )));
+}
+
+/// An attempt that was called off while it waited must not hold anything when its turn comes.
+#[test]
+fn a_part_that_waits_is_dropped_when_its_attempt_ends() {
+    let mut c = Cluster::new(1, 4);
+    let shared = transfer_id(1, 9);
+    for coordinator in [0, 3] {
+        // Shard 3 has the later clock.
+        let mut transaction = Transaction::new();
+        for id in [transfer_id(coordinator, 5), shared] {
+            transaction.transfer(Transfer {
+                id,
+                debit: account(coordinator, 0),
+                credit: account(2, 0),
+                amount: 10,
+            });
+        }
+        c.submit(transaction);
+        c.step(coordinator, 1).unwrap();
+    }
+    c.step(1, 2).unwrap();
+    while !c.inboxes[1].is_empty() {
+        c.step(1, 2).unwrap(); // Holds the shared id for one, and the other waits.
+    }
+    assert_eq!(c.shards[1].state().summary().pending_holds, 1);
+    c.inboxes[2].clear();
+    // Shard 2 stops before it votes, so both are called off, the one that waits first.
+    for coordinator in [3, 0] {
+        c.inboxes[coordinator].push_back(Input::PeerStopped(ShardId(2)));
+        while !c.inboxes[coordinator].is_empty() {
+            c.step(coordinator, 1).unwrap();
+        }
+    }
+    while !c.inboxes[1].is_empty() {
+        c.step(1, 1).unwrap();
+    }
+    assert_eq!(c.rejected, 2);
+    assert_eq!(c.shards[1].state().summary().pending_holds, 0);
 }

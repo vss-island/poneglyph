@@ -1,17 +1,59 @@
 //! The records a shard writes to its log, and their byte encoding (see `docs/log-format.md`).
 
-use crate::types::{Account, AccountId, BalanceLimit, LedgerCode, ShardId, Transfer, TransferId};
+use crate::types::{
+    Account, AccountId, BalanceLimit, LedgerCode, ShardId, Transfer, TransferId, Write,
+};
 
 /// Position of a record in its shard's log. The first record is 1.
 pub(crate) type Lsn = u64;
 
-/// Names one try at a cross-shard transfer: the coordinating shard, and the position of the
-/// [`Record::DebitHeld`] that started the try. A refused transfer that is sent again gets a new
+/// Names one try at a transaction across shards: the coordinating shard, and the position of the
+/// [`Record::Prepared`] that started the try. A refused transaction that is sent again gets a new
 /// attempt, so messages about the old one can't affect it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Attempt {
     pub coordinator: ShardId,
     pub lsn: Lsn,
+}
+
+/// What a write must be the only one of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum Key {
+    Account(AccountId),
+    Transfer(TransferId),
+}
+
+impl Key {
+    /// The shard that knows whether the key is taken. It takes part in every write of the key.
+    pub fn shard(self, shard_count: u16) -> ShardId {
+        match self {
+            Self::Account(id) => id.shard(shard_count),
+            Self::Transfer(id) => id.shard(shard_count),
+        }
+    }
+}
+
+impl Write {
+    pub fn key(&self) -> Key {
+        match self {
+            Self::OpenAccount(account) => Key::Account(account.id),
+            Self::Transfer(transfer) => Key::Transfer(transfer.id),
+        }
+    }
+
+    /// Every shard with a part in this write. A shard can be listed more than once.
+    pub fn shards(&self, shard_count: u16) -> impl Iterator<Item = ShardId> {
+        let accounts = match self {
+            Self::OpenAccount(_) => [None, None],
+            Self::Transfer(t) => [Some(t.debit), Some(t.credit)],
+        };
+        let accounts = accounts.into_iter().flatten();
+        std::iter::once(self.key().shard(shard_count))
+            .chain(accounts.map(move |a| a.shard(shard_count)))
+    }
+
+    /// The most bytes that a write takes in a record.
+    pub const MAX_LEN: usize = 65;
 }
 
 /// A record with its timestamp.
@@ -20,7 +62,7 @@ pub(crate) struct Attempt {
 /// moves its clock past every timestamp it receives in a message, so an effect is always later than
 /// its cause, even across shards. Consistent reads across shards will need this, and it can't be
 /// added to history afterwards.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Entry {
     pub at: u64,
     pub record: Record,
@@ -42,48 +84,129 @@ impl Entry {
 }
 
 /// Each record is one atomic change. Replaying them in order rebuilds the shard.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// A shard logs only the writes that it has a part in.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Record {
-    AccountOpened {
-        account: Account,
+    /// A transaction that needs no other shard.
+    Applied { writes: Vec<Write> },
+    /// Held on the coordinating shard, whose part can be empty. This record's position names the
+    /// attempt. The participants are the other shards.
+    Prepared {
+        participants: Vec<ShardId>,
+        writes: Vec<Write>,
     },
-    /// A transfer with both accounts on this shard.
-    TransferPosted {
-        transfer: Transfer,
-    },
-    /// Pending, debit side. This record's position names the attempt.
-    DebitHeld {
-        transfer: Transfer,
-    },
-    /// Pending, credit side.
-    CreditHeld {
+    /// Held on a participant. `prepared_at` is the timestamp of the coordinator's record.
+    Held {
         attempt: Attempt,
-        transfer: Transfer,
+        prepared_at: u64,
+        writes: Vec<Write>,
     },
-    /// The final decision to post, which also posts the debit. This record's timestamp is the
-    /// posting time of the whole transfer.
-    Committed {
-        hold: Lsn,
-    },
-    /// The final decision not to post, which also releases the debit.
-    Aborted {
-        hold: Lsn,
-    },
-    /// `posted_at` is the coordinator's posting time. It is earlier than this record's timestamp,
-    /// so the order of a log is not the order in which transfers became final.
-    CreditPosted {
-        attempt: Attempt,
-        posted_at: u64,
-    },
-    CreditReleased {
-        attempt: Attempt,
-    },
+    /// The final decision to make the changes, which also makes the coordinator's part. This
+    /// record's timestamp is the posting time of the whole transaction.
+    Committed { hold: Lsn },
+    /// The final decision against the changes, which also releases the coordinator's part.
+    Aborted { hold: Lsn },
+    /// A participant makes its part of the changes. `posted_at` is the coordinator's posting time.
+    /// It is earlier than this record's timestamp, so the order of a log is not the order in which
+    /// transactions became final.
+    Posted { attempt: Attempt, posted_at: u64 },
+    /// A participant releases its part.
+    Released { attempt: Attempt },
 }
 
 impl Record {
     fn encode(&self, out: &mut Vec<u8>) {
-        match *self {
-            Self::AccountOpened { account } => {
+        match self {
+            Self::Applied { writes } => {
+                out.push(1);
+                put_writes(out, writes);
+            }
+            Self::Prepared {
+                participants,
+                writes,
+            } => {
+                out.push(2);
+                out.extend((participants.len() as u16).to_le_bytes());
+                for shard in participants {
+                    out.extend(shard.0.to_le_bytes());
+                }
+                put_writes(out, writes);
+            }
+            Self::Held {
+                attempt,
+                prepared_at,
+                writes,
+            } => {
+                out.push(3);
+                put_attempt(out, *attempt);
+                out.extend(prepared_at.to_le_bytes());
+                put_writes(out, writes);
+            }
+            Self::Committed { hold } => {
+                out.push(4);
+                out.extend(hold.to_le_bytes());
+            }
+            Self::Aborted { hold } => {
+                out.push(5);
+                out.extend(hold.to_le_bytes());
+            }
+            Self::Posted { attempt, posted_at } => {
+                out.push(6);
+                put_attempt(out, *attempt);
+                out.extend(posted_at.to_le_bytes());
+            }
+            Self::Released { attempt } => {
+                out.push(7);
+                put_attempt(out, *attempt);
+            }
+        }
+    }
+
+    fn decode(input: &mut &[u8]) -> Option<Self> {
+        let [tag] = take(input)?;
+        Some(match tag {
+            1 => Self::Applied {
+                writes: take_writes(input)?,
+            },
+            2 => {
+                let count = u16::from_le_bytes(take(input)?);
+                let participants = (0..count)
+                    .map(|_| Some(ShardId(u16::from_le_bytes(take(input)?))))
+                    .collect::<Option<_>>()?;
+                Self::Prepared {
+                    participants,
+                    writes: take_writes(input)?,
+                }
+            }
+            3 => Self::Held {
+                attempt: take_attempt(input)?,
+                prepared_at: u64::from_le_bytes(take(input)?),
+                writes: take_writes(input)?,
+            },
+            4 => Self::Committed {
+                hold: u64::from_le_bytes(take(input)?),
+            },
+            5 => Self::Aborted {
+                hold: u64::from_le_bytes(take(input)?),
+            },
+            6 => Self::Posted {
+                attempt: take_attempt(input)?,
+                posted_at: u64::from_le_bytes(take(input)?),
+            },
+            7 => Self::Released {
+                attempt: take_attempt(input)?,
+            },
+            _ => return None,
+        })
+    }
+}
+
+fn put_writes(out: &mut Vec<u8>, writes: &[Write]) {
+    out.extend((writes.len() as u32).to_le_bytes());
+    for write in writes {
+        match write {
+            Write::OpenAccount(account) => {
                 out.push(1);
                 out.extend(account.id.0.to_le_bytes());
                 out.extend(account.ledger.0.to_le_bytes());
@@ -93,87 +216,43 @@ impl Record {
                     BalanceLimit::CreditsWithinDebits => 2,
                 });
             }
-            Self::TransferPosted { transfer } => {
+            Write::Transfer(t) => {
                 out.push(2);
-                put_transfer(out, &transfer);
-            }
-            Self::DebitHeld { transfer } => {
-                out.push(3);
-                put_transfer(out, &transfer);
-            }
-            Self::CreditHeld { attempt, transfer } => {
-                out.push(4);
-                put_attempt(out, attempt);
-                put_transfer(out, &transfer);
-            }
-            Self::Committed { hold } => {
-                out.push(5);
-                out.extend(hold.to_le_bytes());
-            }
-            Self::Aborted { hold } => {
-                out.push(6);
-                out.extend(hold.to_le_bytes());
-            }
-            Self::CreditPosted { attempt, posted_at } => {
-                out.push(7);
-                put_attempt(out, attempt);
-                out.extend(posted_at.to_le_bytes());
-            }
-            Self::CreditReleased { attempt } => {
-                out.push(8);
-                put_attempt(out, attempt);
+                out.extend(t.id.0.to_le_bytes());
+                out.extend(t.debit.0.to_le_bytes());
+                out.extend(t.credit.0.to_le_bytes());
+                out.extend(t.amount.to_le_bytes());
             }
         }
     }
-
-    fn decode(input: &mut &[u8]) -> Option<Self> {
-        let [tag] = take(input)?;
-        Some(match tag {
-            1 => Self::AccountOpened {
-                account: Account {
-                    id: AccountId(u128::from_le_bytes(take(input)?)),
-                    ledger: LedgerCode(u32::from_le_bytes(take(input)?)),
-                    limit: match take(input)? {
-                        [0] => BalanceLimit::None,
-                        [1] => BalanceLimit::DebitsWithinCredits,
-                        [2] => BalanceLimit::CreditsWithinDebits,
-                        _ => return None,
-                    },
-                },
-            },
-            2 => Self::TransferPosted {
-                transfer: take_transfer(input)?,
-            },
-            3 => Self::DebitHeld {
-                transfer: take_transfer(input)?,
-            },
-            4 => Self::CreditHeld {
-                attempt: take_attempt(input)?,
-                transfer: take_transfer(input)?,
-            },
-            5 => Self::Committed {
-                hold: u64::from_le_bytes(take(input)?),
-            },
-            6 => Self::Aborted {
-                hold: u64::from_le_bytes(take(input)?),
-            },
-            7 => Self::CreditPosted {
-                attempt: take_attempt(input)?,
-                posted_at: u64::from_le_bytes(take(input)?),
-            },
-            8 => Self::CreditReleased {
-                attempt: take_attempt(input)?,
-            },
-            _ => return None,
-        })
-    }
 }
 
-fn put_transfer(out: &mut Vec<u8>, t: &Transfer) {
-    out.extend(t.id.0.to_le_bytes());
-    out.extend(t.debit.0.to_le_bytes());
-    out.extend(t.credit.0.to_le_bytes());
-    out.extend(t.amount.to_le_bytes());
+fn take_writes(input: &mut &[u8]) -> Option<Vec<Write>> {
+    let count = u32::from_le_bytes(take(input)?);
+    // A wrong count runs out of input before it can use much memory.
+    let mut writes = Vec::new();
+    for _ in 0..count {
+        writes.push(match take(input)? {
+            [1] => Write::OpenAccount(Account {
+                id: AccountId(u128::from_le_bytes(take(input)?)),
+                ledger: LedgerCode(u32::from_le_bytes(take(input)?)),
+                limit: match take(input)? {
+                    [0] => BalanceLimit::None,
+                    [1] => BalanceLimit::DebitsWithinCredits,
+                    [2] => BalanceLimit::CreditsWithinDebits,
+                    _ => return None,
+                },
+            }),
+            [2] => Write::Transfer(Transfer {
+                id: TransferId(u128::from_le_bytes(take(input)?)),
+                debit: AccountId(u128::from_le_bytes(take(input)?)),
+                credit: AccountId(u128::from_le_bytes(take(input)?)),
+                amount: u128::from_le_bytes(take(input)?),
+            }),
+            _ => return None,
+        });
+    }
+    Some(writes)
 }
 
 fn put_attempt(out: &mut Vec<u8>, a: Attempt) {
@@ -185,15 +264,6 @@ fn take<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
     let (head, rest) = input.split_first_chunk::<N>()?;
     *input = rest;
     Some(*head)
-}
-
-fn take_transfer(input: &mut &[u8]) -> Option<Transfer> {
-    Some(Transfer {
-        id: TransferId(u128::from_le_bytes(take(input)?)),
-        debit: AccountId(u128::from_le_bytes(take(input)?)),
-        credit: AccountId(u128::from_le_bytes(take(input)?)),
-        amount: u128::from_le_bytes(take(input)?),
-    })
 }
 
 fn take_attempt(input: &mut &[u8]) -> Option<Attempt> {
@@ -219,38 +289,60 @@ mod tests {
             coordinator: ShardId(3),
             lsn: 99,
         };
-        let opened = |limit| Record::AccountOpened {
-            account: Account {
+        let opened = |limit| {
+            Write::OpenAccount(Account {
                 id: transfer.debit,
                 ledger: LedgerCode(840),
                 limit,
-            },
+            })
         };
-        let records = [
+        let writes = vec![
             opened(BalanceLimit::None),
             opened(BalanceLimit::DebitsWithinCredits),
             opened(BalanceLimit::CreditsWithinDebits),
-            Record::TransferPosted { transfer },
-            Record::DebitHeld { transfer },
-            Record::CreditHeld { attempt, transfer },
+            Write::Transfer(transfer),
+        ];
+        for write in &writes {
+            let mut bytes = Vec::new();
+            put_writes(&mut bytes, &[*write]);
+            assert!(bytes.len() - 4 <= Write::MAX_LEN);
+        }
+        let entries = [
+            Record::Applied {
+                writes: writes.clone(),
+            },
+            Record::Prepared {
+                participants: vec![ShardId(4), ShardId(65_534)],
+                writes: Vec::new(),
+            },
+            Record::Held {
+                attempt,
+                prepared_at: 8,
+                writes,
+            },
             Record::Committed { hold: 9 },
             Record::Aborted { hold: 9 },
-            Record::CreditPosted {
+            Record::Posted {
                 attempt,
                 posted_at: 10,
             },
-            Record::CreditReleased { attempt },
-        ];
+            Record::Released { attempt },
+        ]
+        .map(|record| Entry { at: 11, record });
         let mut bytes = Vec::new();
-        let entry = |r: &Record| Entry { at: 11, record: *r };
-        for r in &records {
-            entry(r).encode(&mut bytes);
+        for entry in &entries {
+            entry.encode(&mut bytes);
         }
         let mut input = bytes.as_slice();
-        for r in &records {
-            assert_eq!(Entry::decode(&mut input), Some(entry(r)));
+        for entry in &entries {
+            assert_eq!(Entry::decode(&mut input).as_ref(), Some(entry));
         }
         assert!(input.is_empty());
         assert_eq!(Record::decode(&mut [200u8].as_slice()), None);
+        // A count that promises more than there is.
+        assert_eq!(
+            Record::decode(&mut [1, 255, 255, 255, 255].as_slice()),
+            None
+        );
     }
 }

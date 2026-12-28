@@ -1,4 +1,4 @@
-# Log format, version 1
+# Log format, version 2
 
 A ledger is a directory:
 
@@ -15,7 +15,7 @@ All integers are little-endian. Checksums are CRC-32 (IEEE).
 | Offset | Size | Field |
 | --- | --- | --- |
 | 0 | 8 | `PONEGLYF` |
-| 8 | 4 | Format version, 1 |
+| 8 | 4 | Format version, 2 |
 | 12 | 16 | Database id, random |
 | 28 | 2 | Shard number |
 | 30 | 2 | Shard count |
@@ -54,29 +54,38 @@ the Unix epoch and strictly increase within a shard.
 
 | Type | Record | Fields |
 | --- | --- | --- |
-| 1 | Account opened | account id (16), ledger code (4), limit (1) |
-| 2 | Transfer posted within the shard | transfer |
-| 3 | Debit held | transfer |
-| 4 | Credit held | attempt, transfer |
-| 5 | Committed, which posts the debit | position of the debit hold (8) |
-| 6 | Aborted, which releases the debit | position of the debit hold (8) |
-| 7 | Credit posted | attempt, posting time (8) |
-| 8 | Credit released | attempt |
+| 1 | Applied, for a transaction within the shard | writes |
+| 2 | Prepared, which holds the coordinator's part | number of participants (2), their shards (2 each), writes |
+| 3 | Held, which holds a participant's part | attempt, timestamp of its "prepared" record (8), writes |
+| 4 | Committed, which makes the coordinator's part | position of the "prepared" record (8) |
+| 5 | Aborted, which releases the coordinator's part | position of the "prepared" record (8) |
+| 6 | Posted, which makes a participant's part | attempt, posting time (8) |
+| 7 | Released, which releases a participant's part | attempt |
 
-- A transfer is its id, debit account, credit account and amount, 16 bytes each.
-  An id can be any 128-bit value, such as a UUIDv7. Its bytes are in the reverse of the usual UUID
+- An attempt is the coordinating shard (2) and the position of its "prepared" record (8).
+- Writes are a count (4), then each write as a type (1) and its fields. A shard stores only the
+  writes that it has a part in, so the coordinator's list can be empty.
+- A transaction across shards is posted at the timestamp of its "committed" record. The other shards
+  store that time in "posted", which has a later timestamp of its own. So the order of a log is not
+  the order in which transactions became final.
+
+| Write | Fields |
+| --- | --- |
+| 1, open an account | account id (16), ledger code (4), limit (1) |
+| 2, transfer | transfer id (16), debit account (16), credit account (16), amount (16) |
+
+- An id can be any 128-bit value, such as a UUIDv7. Its bytes are in the reverse of the usual UUID
   order, because all integers here are little-endian.
-- An attempt is the coordinating shard (2) and the position of its debit hold (8).
 - Limits are 0 for none, 1 for debits within credits and 2 for credits within debits.
-- A cross-shard transfer is posted at the timestamp of its "committed" record. The credit shard
-  stores that time in "credit posted", which has a later timestamp of its own. So the order of a log
-  is not the order in which transfers became final.
+- A transfer is stored on the shards of its two accounts and of its own id.
 
-New kinds of record get new type numbers. A reader refuses a type it doesn't know.
+New kinds of record and write get new type numbers. A reader refuses a type it doesn't know.
 
-## Which shard an account is on
+Version 1 could only hold single transfers. It was never released, and it is refused.
 
-The lowest 16 bits of the account id, modulo the shard count. These are the last two bytes of a
+## Which shard an id belongs to
+
+The lowest 16 bits of the account id or transfer id, modulo the shard count. These are the last two bytes of a
 UUID, which are random in a UUIDv7. The first bytes would not work, because they are a timestamp.
 This rule can't change once a ledger exists.
 

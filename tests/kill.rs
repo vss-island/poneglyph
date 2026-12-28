@@ -150,15 +150,11 @@ fn check(dir: &Path) {
         let ids = (client..=last + 16 * CLIENTS).step_by(CLIENTS as usize);
         for n in ids {
             let t = transfer(n);
-            let debit = ledger.posted_transfer(t.debit.shard(SHARDS), t.id).unwrap();
-            let credit = ledger
-                .posted_transfer(t.credit.shard(SHARDS), t.id)
-                .unwrap();
-            assert_eq!(debit, credit, "transfer {n} is half posted");
+            let found = ledger.posted_transfer(t.id).unwrap();
             if acks.binary_search(&n).is_ok() {
-                assert!(debit.is_some(), "confirmed transfer {n} was lost");
+                assert!(found.is_some(), "confirmed transfer {n} was lost");
             }
-            if let Some(posted) = debit {
+            if let Some(posted) = found {
                 assert_eq!(posted.transfer, t);
                 expected.entry(t.debit).or_default().0 += t.amount;
                 expected.entry(t.credit).or_default().1 += t.amount;

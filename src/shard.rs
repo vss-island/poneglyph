@@ -2,61 +2,76 @@
 //!
 //! [`Shard::step`] handles a batch of inputs, writes their records with one sync, and only then
 //! returns the replies and messages. Nothing leaves a shard before the records behind it are on
-//! disk, which is the rule that the cross-shard protocol below depends on.
+//! disk, which is the rule that the protocol below depends on.
 //!
-//! # Cross-shard transfers
+//! # Transactions across shards
 //!
-//! The debit account's shard coordinates.
+//! A write has a part on the shard of every account it changes, and on the shard of its own id. That
+//! last one knows whether the id is taken, so ids are unique in the whole database. The shard of the
+//! first write's id coordinates.
 //!
-//! 1. The coordinator checks the debit, logs a hold and sends `Prepare` to the credit shard.
-//! 2. The credit shard checks the credit, logs a hold and votes yes, or logs nothing and votes no.
-//! 3. The coordinator logs `Committed` or `Aborted`. This is the only decision, and it posts or
-//!    releases the debit in the same record. The client gets its answer here.
-//! 4. The credit shard receives `Resolve` and logs that it posted or released its hold.
+//! 1. The coordinator checks its part, logs a hold and sends every other shard its part.
+//! 2. Each participant checks its part, logs a hold and votes yes, or logs nothing and votes no.
+//! 3. The coordinator logs `Committed` or `Aborted`. This is the only decision, and the same record
+//!    makes or releases its own part. The client gets its answer here.
+//! 4. Each participant receives `Resolve` and logs that it made or released its part.
 //!
-//! After a crash, a coordinator aborts every hold it had not decided. A credit shard asks the
-//! coordinator about each hold it still has. The coordinator answers "posted" if its log says so
-//! and "aborted" otherwise, so it never has to keep a list of aborted transfers.
+//! If a shard finds that a write was already made, the coordinator starts again without that write.
+//!
+//! Two undecided transactions can want the same id, for example when a client sends one twice. A
+//! coordinator waits for the other transaction before it holds anything. A participant makes a
+//! later attempt wait for an earlier one. It refuses the opposite, and that coordinator then lets
+//! go of its holds and starts again as the later one. So nobody waits in a circle.
+//!
+//! After a crash, a coordinator aborts every hold it had not decided. A participant asks the
+//! coordinator about each hold it still has, and hears "aborted" unless the log says otherwise.
+//!
+//! # Reads
+//!
+//! A client can have its answer before a participant has heard the decision. So a read first waits
+//! for the holds of other shards that were there when it arrived. That way it sees every transaction
+//! that was confirmed before it was sent. Reads on different shards don't happen at one instant.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::log::{Log, LogError, LogIdentity};
-use crate::record::{Attempt, Entry, Lsn, Record};
-use crate::state::{Side, State};
+use crate::log::{Log, LogError, LogIdentity, MAX_PAYLOAD};
+use crate::record::{Attempt, Entry, Key, Lsn, Record};
+use crate::state::{Checked, Problem, State};
 use crate::storage::Storage;
 use crate::types::{
-    Account, AccountBalance, AccountId, LedgerCode, PostedTransfer, Receipt, Reject, ShardId,
-    ShardSummary, Transfer, TransferId,
+    AccountId, CommitReceipt, Duplicate, LedgerCode, Reject, ShardId, Transaction, TransferId,
+    Write,
 };
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Request {
-    OpenAccount(Account),
-    Transfer(Transfer),
-    GetAccount(AccountId),
-    GetTransfer(TransferId),
-    Summary,
-}
+/// The most bytes that the writes of one transaction can take. A shard's part must fit in one
+/// record, next to a list of up to 65,534 participants.
+pub(crate) const MAX_TRANSACTION: usize = MAX_PAYLOAD / 4 * 3;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Response {
-    AccountOpened(Result<(), Reject>),
-    Transferred(Result<Receipt, Reject>),
-    Account(Option<AccountBalance>),
-    Transfer(Option<PostedTransfer>),
-    Summary(ShardSummary),
-}
+pub(crate) type CommitResult = Result<CommitReceipt, Reject>;
+
+/// A shard's part of a transaction: writes with their index in the whole.
+type Part = Vec<(usize, Write)>;
+
+/// Yes if there are no duplicates. Otherwise why the shard can't hold its part.
+type Vote = Result<Checked, No>;
 
 #[derive(Clone, Copy, Debug)]
+pub(crate) enum No {
+    Rejected(usize, Reject),
+    /// A later attempt has the same id, so this one must start again.
+    StartAgain,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) enum PeerMessage {
     Prepare {
         hold: Lsn,
-        transfer: Transfer,
-        ledger: LedgerCode,
+        prepared_at: u64,
+        part: Part,
     },
     Vote {
         hold: Lsn,
-        vote: Result<(), Reject>,
+        vote: Vote,
     },
     /// The coordinator's decision: the posting time, or `None` if it was aborted.
     Resolve {
@@ -66,15 +81,31 @@ pub(crate) enum PeerMessage {
     /// Asks the coordinator for a decision that a crash may have hidden from this shard.
     Query {
         hold: Lsn,
-        transfer: TransferId,
     },
 }
 
+/// What a read looks at, which decides the holds it waits for.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Scope {
+    Account(AccountId),
+    Transfer(TransferId),
+    /// The shard as it is right now, including unfinished holds. Waits for nothing.
+    Unsettled,
+}
+
+/// Looks at a shard's state. Gets an error if it had to wait for a shard that has stopped.
+pub(crate) type ReadFn = Box<dyn FnOnce(Result<&State, ShardId>) + Send>;
+
 /// `T` says where a reply goes. The shard only stores it and hands it back.
 pub(crate) enum Input<T> {
-    Client {
+    /// Must be sent to [`Transaction::coordinator`].
+    Commit {
         reply_to: T,
-        request: Request,
+        transaction: Transaction,
+    },
+    Read {
+        scope: Scope,
+        run: ReadFn,
     },
     Peer {
         from: ShardId,
@@ -90,13 +121,21 @@ pub(crate) enum Input<T> {
 pub(crate) enum Output<T> {
     Reply {
         to: T,
-        response: Response,
+        result: CommitResult,
     },
     Send {
         to: ShardId,
         at: u64,
         message: PeerMessage,
     },
+}
+
+impl Transaction {
+    /// Retries go to the same shard as the original, so it can recognise them.
+    pub(crate) fn coordinator(&self, shard_count: u16) -> ShardId {
+        let first = self.writes.first();
+        first.map_or(ShardId(0), |w| w.key().shard(shard_count))
+    }
 }
 
 pub(crate) struct Shard<S, T> {
@@ -107,11 +146,146 @@ pub(crate) struct Shard<S, T> {
     /// Records of the current batch, already applied to `state` but not on disk yet.
     unwritten: Vec<Entry>,
     outputs: Vec<Output<T>>,
-    /// Clients waiting for a decision, by the hold it is about.
-    waiting: HashMap<Lsn, Vec<T>>,
+    /// Transactions that this shard coordinates and has not decided, by their hold.
+    pending: HashMap<Lsn, Pending<T>>,
+    /// Reads that run after the next flush, because they may see records that are not on disk yet.
+    ready: Vec<ReadFn>,
+    /// What waits for each hold to end.
+    waiting: BTreeMap<Attempt, Vec<Waiter<T>>>,
+    /// Reads that wait, with the number of holds left.
+    waiting_reads: HashMap<u64, (usize, ReadFn)>,
+    next_read: u64,
+    /// Parts of other shards' attempts that wait, with the time those were prepared.
+    waiting_parts: BTreeMap<Attempt, (u64, Part)>,
     stopped_peers: HashSet<ShardId>,
     /// The highest timestamp this shard has used or received.
     clock: u64,
+}
+
+enum Waiter<T> {
+    /// A key of `waiting_reads`.
+    Read(u64),
+    /// A key of `waiting_parts`.
+    Part(Attempt),
+    Commit(Box<Pending<T>>),
+}
+
+/// A transaction on its way to a decision.
+struct Pending<T> {
+    reply_to: T,
+    /// The writes that are still to be made.
+    writes: Part,
+    duplicates: Vec<Duplicate>,
+    /// Writes that appear twice in the transaction, with the index of the first one.
+    repeated: Vec<(usize, usize)>,
+    votes: Votes,
+}
+
+#[derive(Default)]
+struct Votes {
+    missing: BTreeSet<ShardId>,
+    duplicates: Vec<Duplicate>,
+    ledgers: HashMap<usize, LedgerCode>,
+    refused: Option<(usize, Reject)>,
+    start_again: bool,
+}
+
+impl Votes {
+    fn add(&mut self, vote: Vote) {
+        match vote {
+            Ok(checked) => {
+                self.duplicates.extend(checked.duplicates);
+                for (index, ledger) in checked.ledgers {
+                    let other = self.ledgers.insert(index, ledger);
+                    if other.is_some_and(|other| other != ledger) {
+                        self.refuse(index, Reject::LedgerMismatch);
+                    }
+                }
+            }
+            Err(No::Rejected(index, reject)) => self.refuse(index, reject),
+            Err(No::StartAgain) => self.start_again = true,
+        }
+    }
+
+    /// Keeps the first problem in the transaction, so the answer doesn't depend on timing.
+    fn refuse(&mut self, index: usize, reject: Reject) {
+        if self.refused.is_none_or(|(first, _)| index < first) {
+            self.refused = Some((index, reject));
+        }
+    }
+}
+
+impl<T> Pending<T> {
+    fn new(reply_to: T, transaction: Transaction) -> Result<Self, (T, Reject)> {
+        let mut writes = Vec::new();
+        let mut repeated = Vec::new();
+        let mut first = HashMap::<Key, usize>::new();
+        let mut refused = None;
+        if transaction.is_empty() {
+            refused = Some(Reject::EmptyTransaction);
+        }
+        if transaction.len() > MAX_TRANSACTION / Write::MAX_LEN {
+            return Err((reply_to, Reject::TransactionTooLarge));
+        }
+        for (index, write) in transaction.writes.iter().enumerate() {
+            if let Some(earlier) = first.get(&write.key()) {
+                if transaction.writes[*earlier] == *write {
+                    repeated.push((index, *earlier));
+                } else {
+                    refused = refused.or(Some(match write {
+                        Write::OpenAccount(a) => Reject::AccountConflict(a.id),
+                        Write::Transfer(t) => Reject::TransferConflict(t.id),
+                    }));
+                }
+                continue;
+            }
+            if let Write::Transfer(t) = write {
+                if t.amount == 0 {
+                    refused = refused.or(Some(Reject::ZeroAmount));
+                } else if t.debit == t.credit {
+                    refused = refused.or(Some(Reject::SameAccount));
+                }
+            }
+            first.insert(write.key(), index);
+            writes.push((index, *write));
+        }
+        if let Some(reject) = refused {
+            return Err((reply_to, reject));
+        }
+        Ok(Self {
+            reply_to,
+            writes,
+            duplicates: Vec::new(),
+            repeated,
+            votes: Votes::default(),
+        })
+    }
+
+    fn leave_out(&mut self, duplicates: Vec<Duplicate>) {
+        let known: HashSet<usize> = self.duplicates.iter().map(|d| d.index).collect();
+        let mut new: BTreeMap<usize, Duplicate> =
+            duplicates.into_iter().map(|d| (d.index, d)).collect();
+        new.retain(|index, _| !known.contains(index));
+        self.writes.retain(|(index, _)| !new.contains_key(index));
+        self.duplicates.extend(new.into_values());
+    }
+
+    fn receipt(&self, committed_at: Option<u64>) -> CommitReceipt {
+        let mut duplicates = self.duplicates.clone();
+        let latest = duplicates.iter().map(|d| d.posted_at).max();
+        let posted_at = committed_at.or(latest).unwrap_or(0);
+        let times: HashMap<usize, u64> =
+            duplicates.iter().map(|d| (d.index, d.posted_at)).collect();
+        duplicates.extend(self.repeated.iter().map(|&(index, first)| Duplicate {
+            index,
+            posted_at: times.get(&first).copied().unwrap_or(posted_at),
+        }));
+        duplicates.sort_by_key(|d| d.index);
+        CommitReceipt {
+            posted_at,
+            duplicates,
+        }
+    }
 }
 
 impl<S: Storage, T> Shard<S, T> {
@@ -127,24 +301,27 @@ impl<S: Storage, T> Shard<S, T> {
             state,
             unwritten: Vec::new(),
             outputs: Vec::new(),
-            waiting: HashMap::new(),
+            pending: HashMap::new(),
+            ready: Vec::new(),
+            waiting: BTreeMap::new(),
+            waiting_reads: HashMap::new(),
+            next_read: 0,
+            waiting_parts: BTreeMap::new(),
             stopped_peers: HashSet::new(),
         })
     }
 
-    /// Starts to finish what a crash interrupted. The outputs ask other shards for decisions.
+    /// Starts to finish what a crash interrupted. The outputs tell other shards about aborts, and
+    /// ask them for decisions.
     pub fn recover(&mut self) -> Result<Vec<Output<T>>, LogError> {
-        for hold in self.state.debit_holds().into_keys() {
-            self.write(Record::Aborted { hold });
-        }
-        for (attempt, transfer) in self.state.credit_holds() {
-            self.send(
-                attempt.coordinator,
-                PeerMessage::Query {
-                    hold: attempt.lsn,
-                    transfer: transfer.id,
-                },
-            );
+        let holds: Vec<Attempt> = self.state.holds().into_keys().collect();
+        for attempt in holds {
+            if attempt.coordinator == self.id {
+                self.abort(attempt.lsn);
+            } else {
+                let hold = attempt.lsn;
+                self.send(attempt.coordinator, PeerMessage::Query { hold });
+            }
         }
         self.flush()
     }
@@ -160,7 +337,14 @@ impl<S: Storage, T> Shard<S, T> {
         self.clock = self.clock.max(now);
         for input in inputs {
             match input {
-                Input::Client { reply_to, request } => self.on_request(reply_to, request),
+                Input::Commit {
+                    reply_to,
+                    transaction,
+                } => match Pending::new(reply_to, transaction) {
+                    Ok(pending) => self.start(pending),
+                    Err((to, reject)) => self.reply(to, Err(reject)),
+                },
+                Input::Read { scope, run } => self.on_read(scope, run),
                 Input::Peer { from, at, message } => {
                     self.clock = self.clock.max(at);
                     self.on_message(from, message);
@@ -174,6 +358,9 @@ impl<S: Storage, T> Shard<S, T> {
     fn flush(&mut self) -> Result<Vec<Output<T>>, LogError> {
         self.log.append(&self.unwritten)?;
         self.unwritten.clear();
+        for read in std::mem::take(&mut self.ready) {
+            read(Ok(&self.state));
+        }
         Ok(std::mem::take(&mut self.outputs))
     }
 
@@ -182,20 +369,18 @@ impl<S: Storage, T> Shard<S, T> {
     /// Timestamps never repeat or go back, even if the wall clock does.
     fn write(&mut self, record: Record) -> (Lsn, u64) {
         self.clock = self.clock.checked_add(1).expect("the clock ran out");
-        let entry = Entry {
-            at: self.clock,
-            record,
-        };
+        let at = self.clock;
+        let entry = Entry { at, record };
         let lsn = self.log.next_lsn() + self.unwritten.len() as u64;
         self.state
             .apply(lsn, &entry)
             .expect("a checked change always applies");
         self.unwritten.push(entry);
-        (lsn, entry.at)
+        (lsn, at)
     }
 
-    fn reply(&mut self, to: T, response: Response) {
-        self.outputs.push(Output::Reply { to, response });
+    fn reply(&mut self, to: T, result: CommitResult) {
+        self.outputs.push(Output::Reply { to, result });
     }
 
     fn send(&mut self, to: ShardId, message: PeerMessage) {
@@ -203,222 +388,321 @@ impl<S: Storage, T> Shard<S, T> {
         self.outputs.push(Output::Send { to, at, message });
     }
 
-    fn on_request(&mut self, reply_to: T, request: Request) {
-        let response = match request {
-            Request::OpenAccount(account) => Response::AccountOpened(self.open_account(account)),
-            Request::Transfer(transfer) => return self.on_transfer(reply_to, transfer),
-            Request::GetAccount(id) => Response::Account(self.state.account(id).copied()),
-            Request::GetTransfer(id) => {
-                Response::Transfer(self.state.posted(id).map(PostedTransfer::from))
+    fn own(&self, lsn: Lsn) -> Attempt {
+        Attempt {
+            coordinator: self.id,
+            lsn,
+        }
+    }
+
+    /// Checks this shard's part and asks the others to check theirs.
+    fn start(&mut self, mut pending: Pending<T>) {
+        let (own_part, others, checked) = loop {
+            let mut parts = BTreeMap::<ShardId, Part>::new();
+            for (index, write) in &pending.writes {
+                let shards: BTreeSet<_> = write.shards(self.shard_count).collect();
+                for shard in shards {
+                    parts.entry(shard).or_default().push((*index, *write));
+                }
             }
-            Request::Summary => Response::Summary(self.state.summary()),
+            let own_part = parts.remove(&self.id).unwrap_or_default();
+            match self.state.check(&own_part) {
+                Ok(checked) if checked.duplicates.is_empty() => break (own_part, parts, checked),
+                Ok(checked) => pending.leave_out(checked.duplicates),
+                Err(Problem::Rejected(_, reject)) => return self.finish(pending, Err(reject)),
+                Err(Problem::HeldBy(other)) => {
+                    let coordinator = other.coordinator;
+                    if self.stopped_peers.contains(&coordinator) {
+                        let reject = Reject::ShardUnavailable(coordinator);
+                        return self.finish(pending, Err(reject));
+                    }
+                    let waiters = self.waiting.entry(other).or_default();
+                    return waiters.push(Waiter::Commit(Box::new(pending)));
+                }
+            }
         };
-        self.reply(reply_to, response);
-    }
-
-    fn open_account(&mut self, account: Account) -> Result<(), Reject> {
-        match self.state.account(account.id) {
-            Some(existing) if existing.account == account => Ok(()),
-            Some(_) => Err(Reject::AccountConflict(account.id)),
-            None => {
-                self.write(Record::AccountOpened { account });
-                Ok(())
-            }
+        if pending.writes.is_empty() {
+            return self.finish(pending, Ok(None));
         }
-    }
-
-    fn on_transfer(&mut self, reply_to: T, transfer: Transfer) {
-        if let Some((hold, held)) = self.state.debit_hold_by_id(transfer.id)
-            && *held == transfer
-        {
-            // A retry of a transfer that is still being decided gets the same answer.
-            self.waiting.entry(hold).or_default().push(reply_to);
-            return;
+        let writes = own_part.into_iter().map(|(_, w)| w).collect();
+        if others.is_empty() {
+            let (_, posted_at) = self.write(Record::Applied { writes });
+            return self.finish(pending, Ok(Some(posted_at)));
         }
-        match self.start_transfer(transfer) {
-            Ok(Started::Done(receipt)) => {
-                self.reply(reply_to, Response::Transferred(Ok(receipt)));
-            }
-            Ok(Started::Held(hold)) => self.waiting.entry(hold).or_default().push(reply_to),
-            Err(reject) => self.reply(reply_to, Response::Transferred(Err(reject))),
+        if let Some(stopped) = others.keys().find(|s| self.stopped_peers.contains(s)) {
+            let reject = Reject::ShardUnavailable(*stopped);
+            return self.finish(pending, Err(reject));
         }
-    }
-
-    fn start_transfer(&mut self, transfer: Transfer) -> Result<Started, Reject> {
-        if let Some(posted) = self.state.posted(transfer.id) {
-            return if posted.transfer == transfer {
-                Ok(Started::Done(Receipt {
-                    posted_at: posted.at,
-                    duplicate: true,
-                }))
-            } else {
-                Err(Reject::TransferConflict(transfer.id))
-            };
-        }
-        if self.state.debit_hold_by_id(transfer.id).is_some()
-            || self.state.credit_hold_by_id(transfer.id).is_some()
-        {
-            return Err(Reject::TransferConflict(transfer.id));
-        }
-        if transfer.amount == 0 {
-            return Err(Reject::ZeroAmount);
-        }
-        if transfer.debit == transfer.credit {
-            return Err(Reject::SameAccount);
-        }
-        let credit_shard = transfer.credit.shard(self.shard_count);
-        if self.stopped_peers.contains(&credit_shard) {
-            return Err(Reject::ShardUnavailable(credit_shard));
-        }
-        let ledger = self
-            .state
-            .check_side(transfer.debit, Side::Debit, transfer.amount)?;
-
-        if credit_shard == self.id {
-            let credit_ledger =
-                self.state
-                    .check_side(transfer.credit, Side::Credit, transfer.amount)?;
-            if ledger != credit_ledger {
-                return Err(Reject::LedgerMismatch);
-            }
-            let (_, posted_at) = self.write(Record::TransferPosted { transfer });
-            return Ok(Started::Done(Receipt {
-                posted_at,
-                duplicate: false,
-            }));
-        }
-
-        let (hold, _) = self.write(Record::DebitHeld { transfer });
-        self.send(
-            credit_shard,
-            PeerMessage::Prepare {
+        pending.votes = Votes {
+            missing: others.keys().copied().collect(),
+            ..Votes::default()
+        };
+        pending.votes.add(Ok(checked));
+        let (hold, prepared_at) = self.write(Record::Prepared {
+            participants: others.keys().copied().collect(),
+            writes,
+        });
+        for (shard, part) in others {
+            let message = PeerMessage::Prepare {
                 hold,
-                transfer,
-                ledger,
-            },
-        );
-        Ok(Started::Held(hold))
+                prepared_at,
+                part,
+            };
+            self.send(shard, message);
+        }
+        self.pending.insert(hold, pending);
+    }
+
+    /// Answers the client. `Ok` holds the time of the commit, or `None` if nothing was left to do.
+    fn finish(&mut self, pending: Pending<T>, result: Result<Option<u64>, Reject>) {
+        let result = result.map(|at| pending.receipt(at));
+        self.reply(pending.reply_to, result);
     }
 
     fn on_message(&mut self, from: ShardId, message: PeerMessage) {
         match message {
             PeerMessage::Prepare {
                 hold,
-                transfer,
-                ledger,
+                prepared_at,
+                part,
             } => {
                 let attempt = Attempt {
                     coordinator: from,
                     lsn: hold,
                 };
-                let vote = self.hold_credit(attempt, transfer, ledger);
-                self.send(from, PeerMessage::Vote { hold, vote });
+                self.hold_part(attempt, prepared_at, part);
             }
-            PeerMessage::Vote { hold, vote } => self.decide(hold, vote),
+            PeerMessage::Vote { hold, vote } => {
+                let Some(pending) = self.pending.get_mut(&hold) else {
+                    return; // Already decided.
+                };
+                if pending.votes.missing.remove(&from) {
+                    pending.votes.add(vote);
+                    if pending.votes.missing.is_empty() {
+                        self.decide(hold);
+                    }
+                }
+            }
             PeerMessage::Resolve { hold, posted_at } => {
                 let attempt = Attempt {
                     coordinator: from,
                     lsn: hold,
                 };
-                if self.state.credit_hold(attempt).is_some() {
+                self.waiting_parts.remove(&attempt);
+                if self.state.hold(attempt).is_some() {
                     self.write(match posted_at {
-                        Some(posted_at) => Record::CreditPosted { attempt, posted_at },
-                        None => Record::CreditReleased { attempt },
+                        Some(posted_at) => Record::Posted { attempt, posted_at },
+                        None => Record::Released { attempt },
                     });
+                    self.wake(attempt);
                 }
             }
-            PeerMessage::Query { hold, transfer } => {
-                if self.state.debit_hold(hold).is_some() {
+            PeerMessage::Query { hold } => {
+                if self.state.hold(self.own(hold)).is_some() {
                     return; // Not decided yet. `decide` sends the outcome when it is known.
                 }
-                let attempt = Attempt {
-                    coordinator: self.id,
-                    lsn: hold,
-                };
-                let posted_at = self
-                    .state
-                    .posted(transfer)
-                    .filter(|p| p.attempt == Some(attempt))
-                    .map(|p| p.at);
+                let posted_at = self.state.committed(hold);
                 self.send(from, PeerMessage::Resolve { hold, posted_at });
             }
         }
     }
 
-    fn hold_credit(
-        &mut self,
-        attempt: Attempt,
-        transfer: Transfer,
-        ledger: LedgerCode,
-    ) -> Result<(), Reject> {
-        if self.state.credit_hold(attempt).is_some() {
-            return Ok(());
-        }
-        // A coordinator only starts another attempt after it has aborted the one before. So an older
-        // hold is over, even if the message that says so is still on its way.
-        if let Some(held) = self.state.credit_hold_by_id(transfer.id)
-            && held.coordinator == attempt.coordinator
-            && held.lsn < attempt.lsn
-        {
-            self.write(Record::CreditReleased { attempt: held });
-        }
-        // The coordinator only knows the ids it has seen itself, so check this shard's as well.
-        let conflict = self.state.posted(transfer.id).is_some()
-            || self.state.debit_hold_by_id(transfer.id).is_some()
-            || self.state.credit_hold_by_id(transfer.id).is_some();
-        if conflict {
-            return Err(Reject::TransferConflict(transfer.id));
-        }
-        let credit_ledger =
-            self.state
-                .check_side(transfer.credit, Side::Credit, transfer.amount)?;
-        if ledger != credit_ledger {
-            return Err(Reject::LedgerMismatch);
-        }
-        self.write(Record::CreditHeld { attempt, transfer });
-        Ok(())
-    }
-
-    fn decide(&mut self, hold: Lsn, vote: Result<(), Reject>) {
-        let Some(transfer) = self.state.debit_hold(hold).copied() else {
-            return; // Already decided.
-        };
-        let result = vote.map(|()| {
-            let (_, posted_at) = self.write(Record::Committed { hold });
-            Receipt {
-                posted_at,
-                duplicate: false,
+    /// Holds this shard's part and votes, now or after an earlier attempt has ended.
+    fn hold_part(&mut self, attempt: Attempt, prepared_at: u64, part: Part) {
+        let vote = match self.state.check(&part) {
+            Ok(checked) => {
+                if checked.duplicates.is_empty() {
+                    self.write(Record::Held {
+                        attempt,
+                        prepared_at,
+                        writes: part.into_iter().map(|(_, w)| w).collect(),
+                    });
+                }
+                Ok(checked)
             }
-        });
-        if result.is_err() {
-            self.write(Record::Aborted { hold });
-        }
-        // A shard that voted no has nothing to release, but one that asked is waiting for this.
-        self.send(
-            transfer.credit.shard(self.shard_count),
-            PeerMessage::Resolve {
-                hold,
-                posted_at: result.ok().map(|r| r.posted_at),
-            },
-        );
-        for (i, to) in self.waiting.remove(&hold).into_iter().flatten().enumerate() {
-            let result = result.map(|r| Receipt {
-                duplicate: i > 0,
-                ..r
-            });
-            self.reply(to, Response::Transferred(result));
+            Err(Problem::Rejected(index, reject)) => Err(No::Rejected(index, reject)),
+            Err(Problem::HeldBy(other)) => {
+                let coordinator = other.coordinator;
+                let held = self.state.hold(other).expect("it holds the key");
+                if self.stopped_peers.contains(&coordinator) {
+                    Err(No::Rejected(0, Reject::ShardUnavailable(coordinator)))
+                } else if (held.prepared_at, coordinator) < (prepared_at, attempt.coordinator) {
+                    let waiters = self.waiting.entry(other).or_default();
+                    waiters.push(Waiter::Part(attempt));
+                    self.waiting_parts.insert(attempt, (prepared_at, part));
+                    return;
+                } else {
+                    // Its clock is now past the other attempt, so its next one is later.
+                    Err(No::StartAgain)
+                }
+            }
+        };
+        let hold = attempt.lsn;
+        self.send(attempt.coordinator, PeerMessage::Vote { hold, vote });
+    }
+
+    /// Ends an attempt once every vote is in, or once a missing vote can't come any more.
+    fn decide(&mut self, hold: Lsn) {
+        let mut pending = self.pending.remove(&hold).expect("it was not decided yet");
+        let votes = std::mem::take(&mut pending.votes);
+        if votes.start_again || !votes.duplicates.is_empty() {
+            // Other problems may go away with the duplicates, so they don't count yet.
+            self.abort(hold);
+            pending.leave_out(votes.duplicates);
+            self.start(pending);
+        } else if let Some((_, reject)) = votes.refused {
+            self.abort(hold);
+            self.finish(pending, Err(reject));
+        } else {
+            let participants = self.participants(hold);
+            let (_, at) = self.write(Record::Committed { hold });
+            self.resolve(hold, participants, Some(at));
+            self.wake(self.own(hold));
+            self.finish(pending, Ok(Some(at)));
         }
     }
 
-    /// Calls off undecided transfers with a shard that can't vote any more. If that shard had
-    /// already logged a hold, it learns about the abort when it asks after a restart.
+    fn abort(&mut self, hold: Lsn) {
+        let participants = self.participants(hold);
+        self.write(Record::Aborted { hold });
+        self.resolve(hold, participants, None);
+        self.wake(self.own(hold));
+    }
+
+    fn participants(&self, hold: Lsn) -> Vec<ShardId> {
+        let hold = self.state.hold(self.own(hold));
+        hold.expect("it was not decided yet").participants.clone()
+    }
+
+    fn resolve(&mut self, hold: Lsn, participants: Vec<ShardId>, posted_at: Option<u64>) {
+        for shard in participants {
+            self.send(shard, PeerMessage::Resolve { hold, posted_at });
+        }
+    }
+
+    /// Calls off undecided transactions with a shard that can't vote any more, and whatever waits
+    /// for its decisions. If that shard had already logged a hold, it asks about it after a restart.
     fn on_peer_stopped(&mut self, peer: ShardId) {
         self.stopped_peers.insert(peer);
-        for (hold, transfer) in self.state.debit_holds() {
-            if transfer.credit.shard(self.shard_count) == peer {
-                self.decide(hold, Err(Reject::ShardUnavailable(peer)));
+        self.waiting_parts.retain(|a, _| a.coordinator != peer);
+        let mut undecided: Vec<Lsn> = self
+            .pending
+            .iter()
+            .filter(|(_, p)| p.votes.missing.contains(&peer))
+            .map(|(hold, _)| *hold)
+            .collect();
+        undecided.sort();
+        for hold in undecided {
+            if let Some(pending) = self.pending.get_mut(&hold) {
+                pending.votes = Votes::default();
+                pending.votes.refuse(0, Reject::ShardUnavailable(peer));
+                self.decide(hold);
             }
         }
+        let blocked: Vec<Attempt> = self
+            .waiting
+            .keys()
+            .filter(|a| a.coordinator == peer)
+            .copied()
+            .collect();
+        let unavailable = Reject::ShardUnavailable(peer);
+        let waiters: Vec<_> = blocked
+            .iter()
+            .flat_map(|a| self.waiting.remove(a))
+            .flatten()
+            .collect();
+        for waiter in waiters {
+            match waiter {
+                Waiter::Read(id) => {
+                    if let Some((_, read)) = self.waiting_reads.remove(&id) {
+                        read(Err(peer));
+                    }
+                }
+                Waiter::Part(attempt) => {
+                    if self.waiting_parts.remove(&attempt).is_some() {
+                        let vote = Err(No::Rejected(0, unavailable));
+                        let hold = attempt.lsn;
+                        self.send(attempt.coordinator, PeerMessage::Vote { hold, vote });
+                    }
+                }
+                Waiter::Commit(pending) => self.finish(*pending, Err(unavailable)),
+            }
+        }
+    }
+
+    /// Carries on with whatever waited for a hold that has just ended.
+    fn wake(&mut self, ended: Attempt) {
+        for waiter in self.waiting.remove(&ended).into_iter().flatten() {
+            match waiter {
+                Waiter::Read(id) => {
+                    // It is gone if it failed because of another hold.
+                    if let Some((left, _)) = self.waiting_reads.get_mut(&id) {
+                        *left -= 1;
+                        if *left == 0 {
+                            let (_, read) = self.waiting_reads.remove(&id).expect("just seen");
+                            self.ready.push(read);
+                        }
+                    }
+                }
+                Waiter::Part(attempt) => {
+                    // It is gone if its coordinator has called it off.
+                    if let Some((prepared_at, part)) = self.waiting_parts.remove(&attempt) {
+                        self.hold_part(attempt, prepared_at, part);
+                    }
+                }
+                Waiter::Commit(pending) => self.start(*pending),
+            }
+        }
+    }
+
+    fn on_read(&mut self, scope: Scope, run: ReadFn) {
+        let holds = self.unsettled(scope);
+        if let Some(stopped) = holds
+            .iter()
+            .find(|a| self.stopped_peers.contains(&a.coordinator))
+        {
+            return run(Err(stopped.coordinator));
+        }
+        if holds.is_empty() {
+            return self.ready.push(run);
+        }
+        let id = self.next_read;
+        self.next_read += 1;
+        self.waiting_reads.insert(id, (holds.len(), run));
+        for attempt in holds {
+            let waiters = self.waiting.entry(attempt).or_default();
+            waiters.push(Waiter::Read(id));
+        }
+    }
+
+    /// Holds whose outcome may already be known to a client, but not to this shard.
+    fn unsettled(&self, scope: Scope) -> Vec<Attempt> {
+        let of_key = |key| self.state.holder(key).into_iter().collect();
+        let holds: Vec<Attempt> = match scope {
+            Scope::Unsettled => Vec::new(),
+            Scope::Transfer(id) => of_key(Key::Transfer(id)),
+            Scope::Account(id) => match self.state.account(id) {
+                None => of_key(Key::Account(id)),
+                Some(a) if a.debits_pending == 0 && a.credits_pending == 0 => Vec::new(),
+                Some(_) => self
+                    .state
+                    .holds()
+                    .into_iter()
+                    .filter(|(_, hold)| {
+                        hold.writes.iter().any(|w| match w {
+                            Write::OpenAccount(_) => false,
+                            Write::Transfer(t) => t.debit == id || t.credit == id,
+                        })
+                    })
+                    .map(|(attempt, _)| attempt)
+                    .collect(),
+            },
+        };
+        // This shard answers clients about its own decisions only after it has made them.
+        holds
+            .into_iter()
+            .filter(|a| a.coordinator != self.id)
+            .collect()
     }
 
     #[cfg(test)]
@@ -455,9 +739,4 @@ fn post_messages<T>(from: ShardId, outputs: Vec<Output<T>>, inboxes: &mut [Vec<I
             inboxes[to.0 as usize].push(Input::Peer { from, at, message });
         }
     }
-}
-
-enum Started {
-    Done(Receipt),
-    Held(Lsn),
 }

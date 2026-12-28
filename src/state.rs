@@ -1,28 +1,49 @@
 //! Everything one shard knows, rebuilt by replaying its log.
 //!
-//! `check_*` decides whether a change is allowed, and [`State::apply`] makes it. Live requests and
-//! recovery share `apply`, so a restart always rebuilds the balances that clients saw.
+//! [`State::check`] decides whether changes are allowed, and [`State::apply`] makes them. Live
+//! requests and recovery share `apply`, so a restart always rebuilds the balances that clients saw.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map};
 
-use crate::record::{Attempt, Entry, Lsn, Record};
+use crate::record::{Attempt, Entry, Key, Lsn, Record};
 use crate::types::{
-    Account, AccountBalance, AccountId, BalanceLimit, LedgerCode, PostedTransfer, Reject, ShardId,
-    ShardSummary, Totals, Transfer, TransferId,
+    Account, AccountBalance, AccountId, BalanceLimit, Duplicate, LedgerCode, PostedTransfer,
+    Reject, ShardId, ShardSummary, Totals, Transfer, TransferId, Write,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Side {
+enum Side {
     Debit,
     Credit,
 }
 
+/// One shard's part of an undecided transaction.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Hold {
+    /// The other shards, if this one coordinates.
+    pub participants: Vec<ShardId>,
+    /// The timestamp of the coordinator's record.
+    pub prepared_at: u64,
+    pub writes: Vec<Write>,
+}
+
+/// Why a check failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Posted {
-    pub transfer: Transfer,
-    pub at: u64,
-    /// The attempt that posted a cross-shard transfer.
-    pub attempt: Option<Attempt>,
+pub(crate) enum Problem {
+    /// The write with this index can't be made.
+    Rejected(usize, Reject),
+    /// An undecided transaction is about to write the same key.
+    HeldBy(Attempt),
+}
+
+/// The result of a check that found nothing wrong.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Checked {
+    /// Writes that were already made. They must be left out, and the rest checked again.
+    pub duplicates: Vec<Duplicate>,
+    /// The ledger of each transfer that has only one account here, by its index. The coordinator
+    /// compares it with the other side's.
+    pub ledgers: Vec<(usize, LedgerCode)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -30,13 +51,13 @@ pub(crate) struct State {
     shard: ShardId,
     shard_count: u16,
     accounts: HashMap<AccountId, AccountBalance>,
-    posted: HashMap<TransferId, Posted>,
-    /// Transfers this shard coordinates and has not decided yet, by the position of their hold.
-    debit_holds: HashMap<Lsn, Transfer>,
-    debit_hold_ids: HashMap<TransferId, Lsn>,
-    /// Transfers another shard coordinates, waiting here for its decision.
-    credit_holds: HashMap<Attempt, Transfer>,
-    credit_hold_ids: HashMap<TransferId, Attempt>,
+    /// Transfers with an account or their id on this shard.
+    transfers: HashMap<TransferId, PostedTransfer>,
+    holds: HashMap<Attempt, Hold>,
+    /// The keys that the holds are about to write.
+    held_keys: HashMap<Key, Attempt>,
+    /// The posting time of every transaction that this shard coordinated, for shards that ask.
+    committed: HashMap<Lsn, u64>,
 }
 
 impl State {
@@ -45,11 +66,10 @@ impl State {
             shard,
             shard_count,
             accounts: HashMap::new(),
-            posted: HashMap::new(),
-            debit_holds: HashMap::new(),
-            debit_hold_ids: HashMap::new(),
-            credit_holds: HashMap::new(),
-            credit_hold_ids: HashMap::new(),
+            transfers: HashMap::new(),
+            holds: HashMap::new(),
+            held_keys: HashMap::new(),
+            committed: HashMap::new(),
         }
     }
 
@@ -57,34 +77,27 @@ impl State {
         self.accounts.get(&id)
     }
 
-    pub fn posted(&self, id: TransferId) -> Option<&Posted> {
-        self.posted.get(&id)
+    /// A transfer with an account or its id on this shard.
+    pub fn transfer(&self, id: TransferId) -> Option<&PostedTransfer> {
+        self.transfers.get(&id)
     }
 
-    pub fn debit_hold(&self, lsn: Lsn) -> Option<&Transfer> {
-        self.debit_holds.get(&lsn)
+    pub fn hold(&self, attempt: Attempt) -> Option<&Hold> {
+        self.holds.get(&attempt)
     }
 
-    pub fn debit_hold_by_id(&self, id: TransferId) -> Option<(Lsn, &Transfer)> {
-        let lsn = *self.debit_hold_ids.get(&id)?;
-        Some((lsn, &self.debit_holds[&lsn]))
+    pub fn holder(&self, key: Key) -> Option<Attempt> {
+        self.held_keys.get(&key).copied()
     }
 
-    /// Undecided holds in log order.
-    pub fn debit_holds(&self) -> BTreeMap<Lsn, Transfer> {
-        self.debit_holds.iter().map(|(l, t)| (*l, *t)).collect()
+    /// Undecided transactions. The order is fixed, so that a simulation can be repeated.
+    pub fn holds(&self) -> BTreeMap<Attempt, &Hold> {
+        self.holds.iter().map(|(a, h)| (*a, h)).collect()
     }
 
-    pub fn credit_hold(&self, attempt: Attempt) -> Option<&Transfer> {
-        self.credit_holds.get(&attempt)
-    }
-
-    pub fn credit_hold_by_id(&self, id: TransferId) -> Option<Attempt> {
-        self.credit_hold_ids.get(&id).copied()
-    }
-
-    pub fn credit_holds(&self) -> BTreeMap<Attempt, Transfer> {
-        self.credit_holds.iter().map(|(a, t)| (*a, *t)).collect()
+    /// The posting time of a transaction that this shard coordinated.
+    pub fn committed(&self, hold: Lsn) -> Option<u64> {
+        self.committed.get(&hold).copied()
     }
 
     pub fn summary(&self) -> ShardSummary {
@@ -96,137 +109,225 @@ impl State {
         }
         ShardSummary {
             accounts: self.accounts.len(),
-            posted_transfers: self.posted.len(),
-            pending_holds: self.debit_holds.len() + self.credit_holds.len(),
+            posted_transfers: self.transfers.len(),
+            pending_holds: self.holds.len(),
             totals,
         }
     }
 
-    /// Checks that `amount` can move on one side of an account, and returns the account's ledger.
+    fn is_here(&self, id: AccountId) -> bool {
+        id.shard(self.shard_count) == self.shard
+    }
+
+    /// Checks this shard's part of a transaction, in order. Each write comes with its index in the
+    /// transaction, and each key appears once. An error is about the first write with a problem.
     ///
     /// Held amounts count as if they had posted. So a hold can always be posted later, whatever
-    /// else happens to the account in the meantime.
-    pub fn check_side(
-        &self,
-        id: AccountId,
-        side: Side,
-        amount: u128,
-    ) -> Result<LedgerCode, Reject> {
-        let a = self.accounts.get(&id).ok_or(Reject::AccountNotFound(id))?;
-        let (posted, pending, limit) = match side {
-            Side::Debit => (
-                a.debits_posted,
-                a.debits_pending,
-                (a.account.limit == BalanceLimit::DebitsWithinCredits).then_some(a.credits_posted),
-            ),
-            Side::Credit => (
-                a.credits_posted,
-                a.credits_pending,
-                (a.account.limit == BalanceLimit::CreditsWithinDebits).then_some(a.debits_posted),
-            ),
+    /// else happens to its accounts in the meantime.
+    pub fn check(&self, writes: &[(usize, Write)]) -> Result<Checked, Problem> {
+        let mut checked = Checked::default();
+        let mut accounts = Overlay {
+            state: self,
+            changed: HashMap::new(),
         };
-        // Holds keep `posted + pending` in range, so only the last addition can overflow.
-        let total = (posted + pending)
-            .checked_add(amount)
-            .ok_or(Reject::BalanceOverflow(id))?;
-        if limit.is_some_and(|limit| total > limit) {
-            return Err(Reject::LimitExceeded(id));
+        for (index, write) in writes {
+            let index = *index;
+            match self.existing(write) {
+                Ok(None) => {}
+                Ok(Some(posted_at)) => {
+                    checked.duplicates.push(Duplicate { index, posted_at });
+                    continue;
+                }
+                Err(reject) => return Err(Problem::Rejected(index, reject)),
+            }
+            if let Some(attempt) = self.holder(write.key()) {
+                return Err(Problem::HeldBy(attempt));
+            }
+            match write {
+                Write::OpenAccount(account) => {
+                    let new = new_account(*account, 0);
+                    accounts.changed.insert(account.id, new);
+                }
+                Write::Transfer(transfer) => {
+                    let ledger = accounts.add(transfer);
+                    let ledger = ledger.map_err(|r| Problem::Rejected(index, r))?;
+                    checked.ledgers.extend(ledger.map(|l| (index, l)));
+                }
+            }
         }
-        Ok(a.account.ledger)
+        Ok(checked)
+    }
+
+    /// When the same write was made before, or an error if its key was used for something else.
+    fn existing(&self, write: &Write) -> Result<Option<u64>, Reject> {
+        match write {
+            Write::OpenAccount(account) => match self.accounts.get(&account.id) {
+                Some(a) if a.account == *account => Ok(Some(a.opened_at)),
+                Some(_) => Err(Reject::AccountConflict(account.id)),
+                None => Ok(None),
+            },
+            Write::Transfer(transfer) => match self.transfers.get(&transfer.id) {
+                Some(p) if p.transfer == *transfer => Ok(Some(p.posted_at)),
+                Some(_) => Err(Reject::TransferConflict(transfer.id)),
+                None => Ok(None),
+            },
+        }
     }
 
     /// Makes one logged change. An error means the log contradicts itself.
     pub fn apply(&mut self, lsn: Lsn, entry: &Entry) -> Result<(), String> {
-        let at = entry.at;
-        match entry.record {
-            Record::AccountOpened { account } => self.open_account(account),
-            Record::TransferPosted { transfer } => {
-                self.add_posted(transfer, at, None)?;
-                self.post(transfer.debit, Side::Debit, transfer.amount)?;
-                self.post(transfer.credit, Side::Credit, transfer.amount)?;
-                Ok(())
-            }
-            Record::DebitHeld { transfer } => {
-                self.hold(transfer.debit, Side::Debit, transfer.amount)?;
-                self.debit_holds.insert(lsn, transfer);
-                match self.debit_hold_ids.insert(transfer.id, lsn) {
-                    None => Ok(()),
-                    Some(_) => Err(format!("transfer {} was held twice", transfer.id)),
-                }
-            }
-            Record::CreditHeld { attempt, transfer } => {
-                if attempt.coordinator != transfer.debit.shard(self.shard_count) {
+        let own = |lsn| Attempt {
+            coordinator: self.shard,
+            lsn,
+        };
+        match &entry.record {
+            Record::Applied { writes } => self.write_all(writes, entry.at),
+            Record::Prepared {
+                participants,
+                writes,
+            } => self.add_hold(own(lsn), participants, entry.at, writes),
+            Record::Held {
+                attempt,
+                prepared_at,
+                writes,
+            } => {
+                if attempt.coordinator == self.shard {
                     return Err(format!("{attempt:?} has the wrong coordinator"));
                 }
-                self.hold(transfer.credit, Side::Credit, transfer.amount)?;
-                let same_attempt = self.credit_holds.insert(attempt, transfer);
-                let same_id = self.credit_hold_ids.insert(transfer.id, attempt);
-                if same_attempt.is_some() || same_id.is_some() {
-                    return Err(format!("transfer {} was held twice", transfer.id));
-                }
-                Ok(())
+                self.add_hold(*attempt, &[], *prepared_at, writes)
             }
             Record::Committed { hold } => {
-                let transfer = self.end_debit_hold(hold)?;
-                let attempt = Attempt {
-                    coordinator: self.shard,
-                    lsn: hold,
-                };
-                self.add_posted(transfer, at, Some(attempt))?;
-                self.post(transfer.debit, Side::Debit, transfer.amount)?;
-                Ok(())
+                let ended = self.end_hold(own(*hold))?;
+                self.committed.insert(*hold, entry.at);
+                self.write_all(&ended.writes, entry.at)
             }
-            Record::Aborted { hold } => self.end_debit_hold(hold).map(drop),
-            Record::CreditPosted { attempt, posted_at } => {
-                let transfer = self.end_credit_hold(attempt)?;
-                self.add_posted(transfer, posted_at, Some(attempt))?;
-                self.post(transfer.credit, Side::Credit, transfer.amount)?;
-                Ok(())
+            Record::Aborted { hold } => self.end_hold(own(*hold)).map(drop),
+            Record::Posted { attempt, posted_at } => {
+                let ended = self.end_hold(*attempt)?;
+                self.write_all(&ended.writes, *posted_at)
             }
-            Record::CreditReleased { attempt } => self.end_credit_hold(attempt).map(drop),
+            Record::Released { attempt } => self.end_hold(*attempt).map(drop),
         }
     }
 
-    fn open_account(&mut self, account: Account) -> Result<(), String> {
-        if account.id.shard(self.shard_count) != self.shard {
-            return Err(format!("account {} belongs to another shard", account.id));
+    fn write_all(&mut self, writes: &[Write], at: u64) -> Result<(), String> {
+        for write in writes {
+            if !write.shards(self.shard_count).any(|s| s == self.shard) {
+                return Err(format!("{:?} belongs to another shard", write.key()));
+            }
+            let replaced = match write {
+                Write::OpenAccount(account) => {
+                    let new = new_account(*account, at);
+                    self.accounts.insert(account.id, new).is_some()
+                }
+                Write::Transfer(transfer) => {
+                    self.change_accounts(transfer, |posted, _| {
+                        *posted = posted.checked_add(transfer.amount)?;
+                        Some(())
+                    })?;
+                    let new = PostedTransfer {
+                        transfer: *transfer,
+                        posted_at: at,
+                    };
+                    self.transfers.insert(transfer.id, new).is_some()
+                }
+            };
+            if replaced {
+                return Err(format!("{:?} was written twice", write.key()));
+            }
         }
-        let balance = AccountBalance {
-            account,
-            debits_posted: 0,
-            credits_posted: 0,
-            debits_pending: 0,
-            credits_pending: 0,
+        Ok(())
+    }
+
+    fn add_hold(
+        &mut self,
+        attempt: Attempt,
+        participants: &[ShardId],
+        prepared_at: u64,
+        writes: &[Write],
+    ) -> Result<(), String> {
+        for write in writes {
+            if self.held_keys.insert(write.key(), attempt).is_some() {
+                return Err(format!("{:?} was held twice", write.key()));
+            }
+        }
+        self.change_held(writes, |pending, amount| pending.checked_add(amount))?;
+        let hold = Hold {
+            participants: participants.to_vec(),
+            prepared_at,
+            writes: writes.to_vec(),
         };
-        match self.accounts.insert(account.id, balance) {
+        match self.holds.insert(attempt, hold) {
             None => Ok(()),
-            Some(_) => Err(format!("account {} was opened twice", account.id)),
+            Some(_) => Err(format!("{attempt:?} was held twice")),
         }
     }
 
-    fn post(&mut self, id: AccountId, side: Side, amount: u128) -> Result<(), String> {
-        self.change(id, side, |posted, _| {
-            *posted = posted.checked_add(amount)?;
-            Some(())
-        })
+    fn end_hold(&mut self, attempt: Attempt) -> Result<Hold, String> {
+        let hold = self
+            .holds
+            .remove(&attempt)
+            .ok_or_else(|| format!("there is no open hold for {attempt:?}"))?;
+        for write in &hold.writes {
+            self.held_keys.remove(&write.key());
+        }
+        self.change_held(&hold.writes, |pending, amount| pending.checked_sub(amount))?;
+        Ok(hold)
     }
 
-    fn hold(&mut self, id: AccountId, side: Side, amount: u128) -> Result<(), String> {
-        self.change(id, side, |_, pending| {
-            *pending = pending.checked_add(amount)?;
-            Some(())
-        })
+    /// Changes the pending totals for each transfer of a hold.
+    ///
+    /// An account that the same transaction opens doesn't exist yet. It needs no pending totals,
+    /// because nobody else can use it.
+    fn change_held(
+        &mut self,
+        writes: &[Write],
+        change: impl Fn(u128, u128) -> Option<u128>,
+    ) -> Result<(), String> {
+        let opened: HashSet<AccountId> = writes
+            .iter()
+            .filter_map(|w| match w {
+                Write::OpenAccount(account) => Some(account.id),
+                Write::Transfer(_) => None,
+            })
+            .collect();
+        for write in writes {
+            let Write::Transfer(transfer) = write else {
+                continue;
+            };
+            for (id, side) in [
+                (transfer.debit, Side::Debit),
+                (transfer.credit, Side::Credit),
+            ] {
+                if self.is_here(id) && !opened.contains(&id) {
+                    self.change_account(id, side, |_, pending| {
+                        *pending = change(*pending, transfer.amount)?;
+                        Some(())
+                    })?;
+                }
+            }
+        }
+        Ok(())
     }
 
-    fn release(&mut self, id: AccountId, side: Side, amount: u128) -> Result<(), String> {
-        self.change(id, side, |_, pending| {
-            *pending = pending.checked_sub(amount)?;
-            Some(())
-        })
+    fn change_accounts(
+        &mut self,
+        transfer: &Transfer,
+        change: impl Fn(&mut u128, &mut u128) -> Option<()>,
+    ) -> Result<(), String> {
+        for (id, side) in [
+            (transfer.debit, Side::Debit),
+            (transfer.credit, Side::Credit),
+        ] {
+            if self.is_here(id) {
+                self.change_account(id, side, &change)?;
+            }
+        }
+        Ok(())
     }
 
     /// Changes one side's posted and pending totals, and checks that their sum stays in range.
-    fn change(
+    fn change_account(
         &mut self,
         id: AccountId,
         side: Side,
@@ -236,51 +337,11 @@ impl State {
             .accounts
             .get_mut(&id)
             .ok_or_else(|| format!("account {id} was never opened"))?;
-        let (posted, pending) = match side {
-            Side::Debit => (&mut a.debits_posted, &mut a.debits_pending),
-            Side::Credit => (&mut a.credits_posted, &mut a.credits_pending),
-        };
+        let (posted, pending) = totals_mut(a, side);
         change(posted, pending)
             .and_then(|()| posted.checked_add(*pending))
             .map(drop)
             .ok_or_else(|| format!("the balance of account {id} is out of range"))
-    }
-
-    fn add_posted(
-        &mut self,
-        transfer: Transfer,
-        at: u64,
-        attempt: Option<Attempt>,
-    ) -> Result<(), String> {
-        let posted = Posted {
-            transfer,
-            at,
-            attempt,
-        };
-        match self.posted.insert(transfer.id, posted) {
-            None => Ok(()),
-            Some(_) => Err(format!("transfer {} was posted twice", transfer.id)),
-        }
-    }
-
-    fn end_debit_hold(&mut self, lsn: Lsn) -> Result<Transfer, String> {
-        let transfer = self
-            .debit_holds
-            .remove(&lsn)
-            .ok_or_else(|| format!("there is no open debit hold {lsn}"))?;
-        self.debit_hold_ids.remove(&transfer.id);
-        self.release(transfer.debit, Side::Debit, transfer.amount)?;
-        Ok(transfer)
-    }
-
-    fn end_credit_hold(&mut self, attempt: Attempt) -> Result<Transfer, String> {
-        let transfer = self
-            .credit_holds
-            .remove(&attempt)
-            .ok_or_else(|| format!("there is no open credit hold {attempt:?}"))?;
-        self.credit_hold_ids.remove(&transfer.id);
-        self.release(transfer.credit, Side::Credit, transfer.amount)?;
-        Ok(transfer)
     }
 
     #[cfg(test)]
@@ -289,17 +350,81 @@ impl State {
     }
 
     #[cfg(test)]
-    pub fn all_posted(&self) -> impl Iterator<Item = &Posted> {
-        self.posted.values()
+    pub fn transfers(&self) -> impl Iterator<Item = &PostedTransfer> {
+        self.transfers.values()
     }
 }
 
-impl From<&Posted> for PostedTransfer {
-    fn from(p: &Posted) -> Self {
-        Self {
-            transfer: p.transfer,
-            posted_at: p.at,
+/// The accounts as they will be after the writes checked so far.
+struct Overlay<'a> {
+    state: &'a State,
+    changed: HashMap<AccountId, AccountBalance>,
+}
+
+impl Overlay<'_> {
+    /// Adds this shard's sides of a transfer. If that is only one side, returns its ledger.
+    fn add(&mut self, transfer: &Transfer) -> Result<Option<LedgerCode>, Reject> {
+        let mut ledger = None;
+        let mut both = false;
+        for (id, side) in [
+            (transfer.debit, Side::Debit),
+            (transfer.credit, Side::Credit),
+        ] {
+            if !self.state.is_here(id) {
+                continue;
+            }
+            let this = self.add_side(id, side, transfer.amount)?;
+            both = ledger.is_some();
+            if ledger.is_some_and(|other| other != this) {
+                return Err(Reject::LedgerMismatch);
+            }
+            ledger = Some(this);
         }
+        Ok(ledger.filter(|_| !both))
+    }
+
+    fn add_side(&mut self, id: AccountId, side: Side, amount: u128) -> Result<LedgerCode, Reject> {
+        let a = match self.changed.entry(id) {
+            hash_map::Entry::Occupied(e) => e.into_mut(),
+            hash_map::Entry::Vacant(e) => {
+                let a = self.state.accounts.get(&id);
+                e.insert(*a.ok_or(Reject::AccountNotFound(id))?)
+            }
+        };
+        let limit = match (side, a.account.limit) {
+            (Side::Debit, BalanceLimit::DebitsWithinCredits) => Some(a.credits_posted),
+            (Side::Credit, BalanceLimit::CreditsWithinDebits) => Some(a.debits_posted),
+            _ => None,
+        };
+        let (posted, pending) = totals_mut(a, side);
+        // `posted + pending` is always in range, so only the last addition can overflow.
+        let total = (*posted + *pending)
+            .checked_add(amount)
+            .ok_or(Reject::BalanceOverflow(id))?;
+        if limit.is_some_and(|limit| total > limit) {
+            return Err(Reject::LimitExceeded(id));
+        }
+        // The transaction's own amounts count as posted, because they post at the same moment.
+        *posted += amount;
+        Ok(a.account.ledger)
+    }
+}
+
+fn new_account(account: Account, opened_at: u64) -> AccountBalance {
+    AccountBalance {
+        account,
+        opened_at,
+        debits_posted: 0,
+        credits_posted: 0,
+        debits_pending: 0,
+        credits_pending: 0,
+    }
+}
+
+fn totals_mut(a: &mut AccountBalance, side: Side) -> (&mut u128, &mut u128) {
+    match side {
+        Side::Debit => (&mut a.debits_posted, &mut a.debits_pending),
+        Side::Credit => (&mut a.credits_posted, &mut a.credits_pending),
     }
 }
 
@@ -310,61 +435,87 @@ mod tests {
     /// None of these can happen live. Reading them back must fail, not panic or go unnoticed.
     #[test]
     fn a_log_that_contradicts_itself_is_refused() {
-        let account = |id| Record::AccountOpened {
-            account: Account {
+        let account = |id| {
+            Write::OpenAccount(Account {
                 id: AccountId(id),
                 ledger: LedgerCode(1),
                 limit: BalanceLimit::None,
+            })
+        };
+        // Even ids are on this shard.
+        let transfer = |id, amount| {
+            Write::Transfer(Transfer {
+                id: TransferId(id),
+                debit: AccountId(0),
+                credit: AccountId(2),
+                amount,
+            })
+        };
+        let applied = |writes: &[Write]| Record::Applied {
+            writes: writes.to_vec(),
+        };
+        let prepared = |writes: &[Write]| Record::Prepared {
+            participants: vec![ShardId(1)],
+            writes: writes.to_vec(),
+        };
+        let held = |coordinator, lsn, writes: &[Write]| Record::Held {
+            attempt: Attempt {
+                coordinator: ShardId(coordinator),
+                lsn,
             },
+            prepared_at: 1,
+            writes: writes.to_vec(),
         };
-        let transfer = |id, amount| Transfer {
-            id: TransferId(id),
-            debit: AccountId(0),
-            credit: AccountId(2),
-            amount,
-        };
-        let posted = |id, amount| Record::TransferPosted {
-            transfer: transfer(id, amount),
-        };
-        let debit_held = |id, amount| Record::DebitHeld {
-            transfer: transfer(id, amount),
-        };
-        let attempt = |lsn| Attempt {
-            coordinator: ShardId(1),
-            lsn,
-        };
-        let credit_held = |lsn, id| Record::CreditHeld {
-            attempt: attempt(lsn),
-            transfer: Transfer {
-                debit: AccountId(1),
-                ..transfer(id, 1)
-            },
-        };
-        let wrong_coordinator = Record::CreditHeld {
-            attempt: attempt(1),
-            transfer: transfer(1, 1),
-        };
-        let bad: [(&str, Vec<Record>); 10] = [
-            ("wrong coordinator", vec![wrong_coordinator]),
-            ("another shard", vec![account(1)]),
-            ("opened twice", vec![account(0)]),
-            ("posted twice", vec![posted(1, 1), posted(1, 1)]),
-            ("held twice", vec![debit_held(1, 1), debit_held(1, 1)]),
-            ("held twice", vec![credit_held(1, 1), credit_held(1, 2)]),
-            ("held twice", vec![credit_held(1, 1), credit_held(2, 1)]),
-            ("out of range", vec![posted(1, u128::MAX), posted(2, 1)]),
-            ("out of range", vec![posted(1, u128::MAX), debit_held(2, 1)]),
+        let elsewhere = Write::Transfer(Transfer {
+            id: TransferId(1),
+            debit: AccountId(1),
+            credit: AccountId(3),
+            amount: 1,
+        });
+        let big = transfer(1, u128::MAX);
+        let bad: [(&str, Vec<Record>); 13] = [
+            ("wrong coordinator", vec![held(0, 1, &[])]),
+            ("another shard", vec![applied(&[account(1)])]),
+            ("another shard", vec![applied(&[elsewhere])]),
+            ("written twice", vec![applied(&[account(0)])]),
+            (
+                "written twice",
+                vec![applied(&[transfer(1, 1)]), applied(&[transfer(1, 1)])],
+            ),
+            (
+                "never opened",
+                vec![applied(&[Write::Transfer(Transfer {
+                    id: TransferId(1),
+                    debit: AccountId(4),
+                    credit: AccountId(0),
+                    amount: 1,
+                })])],
+            ),
+            (
+                "held twice",
+                vec![prepared(&[transfer(1, 1)]), prepared(&[transfer(1, 1)])],
+            ),
+            ("held twice", vec![held(1, 1, &[]), held(1, 1, &[])]),
+            ("out of range", vec![applied(&[big, transfer(2, 1)])]),
+            (
+                "out of range",
+                vec![applied(&[big]), prepared(&[transfer(2, 1)])],
+            ),
+            ("no open", vec![Record::Committed { hold: 9 }]),
+            ("no open", vec![Record::Aborted { hold: 9 }]),
             (
                 "no open",
-                vec![Record::CreditReleased {
-                    attempt: attempt(9),
+                vec![Record::Released {
+                    attempt: Attempt {
+                        coordinator: ShardId(1),
+                        lsn: 9,
+                    },
                 }],
             ),
         ];
         for (reason, records) in bad {
             let mut state = State::new(ShardId(0), 2);
-            let all: Vec<_> = [account(0), account(2)]
-                .into_iter()
+            let all: Vec<_> = std::iter::once(applied(&[account(0), account(2)]))
                 .chain(records)
                 .collect();
             let (last, good) = all.split_last().unwrap();
@@ -375,7 +526,7 @@ mod tests {
                     lsn,
                     &Entry {
                         at: lsn,
-                        record: *record,
+                        record: record.clone(),
                     },
                 )
             };

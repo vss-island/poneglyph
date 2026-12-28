@@ -7,11 +7,12 @@ use std::sync::mpsc::channel;
 
 use crate::actor::{ActorSystem, ReplyTo};
 use crate::log::{FILE_HEADER_LEN, Log, LogError, LogIdentity};
-use crate::shard::{Request, Response, Shard, recover_all};
+use crate::shard::{Input, Scope, Shard, recover_all};
+use crate::state::State;
 use crate::storage::sync_dir;
 use crate::types::{
-    Account, AccountBalance, AccountId, Error, PostedTransfer, Receipt, Reject, ShardId,
-    ShardSummary, Transfer, TransferId,
+    Account, AccountBalance, AccountId, CommitReceipt, Error, PostedTransfer, Receipt, Reject,
+    ShardId, ShardSummary, Transaction, Transfer, TransferId,
 };
 
 /// The manifest is a log header under this shard number. It is written last, so its presence
@@ -146,93 +147,113 @@ impl Ledger {
         id.shard(self.shard_count())
     }
 
+    /// Makes every change in the transaction at the same moment, or none of them.
+    ///
+    /// Sending the same transaction again is safe. Changes that were already made are reported as
+    /// duplicates and not made again, whichever transaction made them.
+    pub fn commit(&self, transaction: Transaction) -> Result<CommitReceipt, Error> {
+        self.commit_many(vec![transaction]).pop().unwrap()
+    }
+
     /// Opens an account on the shard that its id belongs to. Repeating the same call is harmless.
     pub fn open_account(&self, account: Account) -> Result<(), Error> {
-        match self.call(self.shard_of(account.id), Request::OpenAccount(account))? {
-            Response::AccountOpened(result) => Ok(result?),
-            other => unreachable!("{other:?}"),
-        }
+        let mut transaction = Transaction::new();
+        transaction.open_account(account);
+        self.commit(transaction).map(drop)
     }
 
     /// Posts a transfer, or finds that it was already posted.
-    ///
-    /// When this returns `Ok`, the transfer is final. If the accounts are on different shards, the
-    /// credit can stay in `credits_pending` for a moment before it shows in `credits_posted`.
     pub fn transfer(&self, transfer: Transfer) -> Result<Receipt, Error> {
         self.transfer_many(&[transfer]).pop().unwrap()
     }
 
     /// Posts independent transfers together, which is much faster than one at a time. Results are
-    /// in the order of `transfers`, and one that fails does not stop the others.
+    /// in the order of `transfers`, and one that fails does not stop the others. To post them all
+    /// or not at all, use [`commit`](Self::commit).
     pub fn transfer_many(&self, transfers: &[Transfer]) -> Vec<Result<Receipt, Error>> {
-        let (channel, replies) = channel();
-        let mut results: Vec<Option<Result<Receipt, Error>>> =
-            transfers.iter().map(|_| None).collect();
-        for (index, transfer) in transfers.iter().enumerate() {
-            let reply_to = ReplyTo {
-                index,
-                channel: channel.clone(),
-            };
-            self.actors.request(
-                self.shard_of(transfer.debit),
-                reply_to,
-                Request::Transfer(*transfer),
-            );
-        }
-        drop(channel);
-        // Ends when every shard has replied or dropped its copy of the channel.
-        for (index, response) in replies {
-            results[index] = Some(match response {
-                Response::Transferred(result) => result.map_err(Error::Rejected),
-                other => unreachable!("{other:?}"),
-            });
-        }
-        transfers
-            .iter()
-            .zip(results)
-            .map(|(t, result)| {
-                result.unwrap_or_else(|| Err(self.unavailable(self.shard_of(t.debit))))
+        let transactions = transfers.iter().map(|transfer| {
+            let mut transaction = Transaction::new();
+            transaction.transfer(*transfer);
+            transaction
+        });
+        let results = self.commit_many(transactions.collect());
+        results
+            .into_iter()
+            .map(|result| {
+                result.map(|receipt| Receipt {
+                    posted_at: receipt.posted_at,
+                    duplicate: !receipt.duplicates.is_empty(),
+                })
             })
             .collect()
     }
 
-    pub fn account(&self, id: AccountId) -> Result<Option<AccountBalance>, Error> {
-        match self.call(self.shard_of(id), Request::GetAccount(id))? {
-            Response::Account(account) => Ok(account),
-            other => unreachable!("{other:?}"),
+    fn commit_many(&self, transactions: Vec<Transaction>) -> Vec<Result<CommitReceipt, Error>> {
+        let (channel, replies) = channel();
+        let mut shards = Vec::new();
+        for (index, transaction) in transactions.into_iter().enumerate() {
+            let shard = transaction.coordinator(self.shard_count());
+            shards.push(shard);
+            let reply_to = ReplyTo {
+                index,
+                channel: channel.clone(),
+            };
+            let input = Input::Commit {
+                reply_to,
+                transaction,
+            };
+            self.actors.send(shard, input);
         }
+        drop(channel);
+        let mut results: Vec<_> = shards.iter().map(|_| None).collect();
+        // Ends when every shard has replied or dropped its copy of the channel.
+        for (index, result) in replies {
+            results[index] = Some(result.map_err(Error::Rejected));
+        }
+        shards
+            .into_iter()
+            .zip(results)
+            .map(|(shard, result)| result.unwrap_or_else(|| Err(self.unavailable(shard))))
+            .collect()
     }
 
-    /// Looks up a transfer on the shard of either of its accounts.
-    pub fn posted_transfer(
+    /// An account with its balance, which includes every transfer confirmed before this call.
+    pub fn account(&self, id: AccountId) -> Result<Option<AccountBalance>, Error> {
+        self.read(self.shard_of(id), Scope::Account(id), move |state| {
+            state.account(id).copied()
+        })
+    }
+
+    pub fn posted_transfer(&self, id: TransferId) -> Result<Option<PostedTransfer>, Error> {
+        let shard = id.shard(self.shard_count());
+        self.read(shard, Scope::Transfer(id), move |state| {
+            state.transfer(id).copied()
+        })
+    }
+
+    /// Totals for one shard as it is now. Summaries of different shards are not taken at the same
+    /// instant, so they only add up while no transaction across shards is running.
+    pub fn summary(&self, shard: ShardId) -> Result<ShardSummary, Error> {
+        self.read(shard, Scope::Unsettled, State::summary)
+    }
+
+    /// Runs `f` on a shard's own thread.
+    fn read<R: Send + 'static>(
         &self,
         shard: ShardId,
-        id: TransferId,
-    ) -> Result<Option<PostedTransfer>, Error> {
-        match self.call(shard, Request::GetTransfer(id))? {
-            Response::Transfer(transfer) => Ok(transfer),
-            other => unreachable!("{other:?}"),
-        }
-    }
-
-    /// Totals for one shard. Summaries of different shards are not taken at the same instant, so
-    /// they only add up while no cross-shard transfer is running.
-    pub fn summary(&self, shard: ShardId) -> Result<ShardSummary, Error> {
-        match self.call(shard, Request::Summary)? {
-            Response::Summary(summary) => Ok(summary),
-            other => unreachable!("{other:?}"),
-        }
-    }
-
-    fn call(&self, shard: ShardId, request: Request) -> Result<Response, Error> {
+        scope: Scope,
+        f: impl FnOnce(&State) -> R + Send + 'static,
+    ) -> Result<R, Error> {
         if shard.0 >= self.shard_count() {
             return Err(Reject::UnknownShard(shard).into());
         }
         let (channel, replies) = channel();
-        self.actors
-            .request(shard, ReplyTo { index: 0, channel }, request);
+        let run = Box::new(move |state: Result<&State, ShardId>| {
+            let _ = channel.send(state.map(f));
+        });
+        self.actors.send(shard, Input::Read { scope, run });
         match replies.recv() {
-            Ok((_, response)) => Ok(response),
+            Ok(result) => result.map_err(|stopped| self.unavailable(stopped)),
             Err(_) => Err(self.unavailable(shard)),
         }
     }

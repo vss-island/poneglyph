@@ -96,16 +96,13 @@ fn transfers_survive_reopening() {
         ledger.account(id(3, 1)).unwrap().unwrap().credits_posted,
         12
     );
-    for shard in [0, 3] {
-        let found = ledger.posted_transfer(ShardId(shard), cross.id).unwrap();
-        assert_eq!(
-            found,
-            Some(PostedTransfer {
-                transfer: cross,
-                posted_at: second.posted_at
-            })
-        );
-    }
+    assert_eq!(
+        ledger.posted_transfer(cross.id).unwrap(),
+        Some(PostedTransfer {
+            transfer: cross,
+            posted_at: second.posted_at
+        })
+    );
 }
 
 /// Every rule gives the same answer whether the other account is on this shard or another one.
@@ -160,7 +157,7 @@ fn invalid_transfers_are_rejected_without_effect() {
 #[test]
 fn an_id_belongs_to_one_transfer_and_one_account() {
     let dir = tempfile::tempdir().unwrap();
-    let ledger = Ledger::create(dir.path(), 2).unwrap();
+    let ledger = Ledger::create(dir.path(), 3).unwrap();
     let (a, b) = (id(0, 1), id(1, 1));
     open_account(&ledger, a, EUR, BalanceLimit::None);
     open_account(&ledger, a, EUR, BalanceLimit::None); // The same again is fine.
@@ -172,12 +169,104 @@ fn an_id_belongs_to_one_transfer_and_one_account() {
     });
     assert_eq!(rejected(changed), Reject::AccountConflict(a));
 
-    ledger.transfer(transfer(1, a, b, 5)).unwrap();
+    // Shard 2 has nothing to do with the first transfer, except that it may keep the id unique.
+    let (c, d) = (id(2, 1), id(2, 2));
+    open_account(&ledger, c, EUR, BalanceLimit::None);
+    open_account(&ledger, d, EUR, BalanceLimit::None);
+    for n in 1..=3 {
+        ledger.transfer(transfer(n, a, b, 5)).unwrap();
+        let conflict = Reject::TransferConflict(TransferId(n));
+        for other in [
+            transfer(n, a, b, 6),
+            transfer(n, b, a, 5),
+            transfer(n, c, d, 5),
+        ] {
+            assert_eq!(rejected(ledger.transfer(other)), conflict);
+        }
+    }
     check_balanced(&ledger);
-    let conflict = Reject::TransferConflict(TransferId(1));
-    assert_eq!(rejected(ledger.transfer(transfer(1, a, b, 6))), conflict);
-    // Shard 1 also knows the id, from the credit.
-    assert_eq!(rejected(ledger.transfer(transfer(1, b, a, 5))), conflict);
+}
+
+#[test]
+fn a_transaction_posts_as_a_whole_or_not_at_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Ledger::create(dir.path(), 4).unwrap();
+    let (bank, wallet, shop) = (id(0, 1), id(1, 1), id(2, 1));
+    open_account(&ledger, bank, EUR, BalanceLimit::None);
+    let spend = |amount| {
+        let mut transaction = Transaction::new();
+        for (id, limit) in [
+            (wallet, BalanceLimit::DebitsWithinCredits),
+            (shop, BalanceLimit::None),
+        ] {
+            transaction.open_account(Account {
+                id,
+                ledger: EUR,
+                limit,
+            });
+        }
+        transaction
+            .transfer(transfer(1, bank, wallet, 100))
+            .transfer(transfer(2, wallet, shop, amount));
+        transaction
+    };
+    let limit = Reject::LimitExceeded(wallet);
+    assert_eq!(rejected(ledger.commit(spend(101))), limit);
+    assert_eq!(ledger.account(wallet).unwrap(), None);
+    assert_eq!(ledger.posted_transfer(TransferId(1)).unwrap(), None);
+
+    let first = ledger.commit(spend(60)).unwrap();
+    assert!(first.duplicates.is_empty());
+    // Every read after the answer sees all of it, on every shard.
+    let balance = |id| {
+        let a = ledger.account(id).unwrap().unwrap();
+        (a.debits_posted, a.credits_posted, a.opened_at)
+    };
+    assert_eq!(balance(wallet), (60, 100, first.posted_at));
+    assert_eq!(balance(shop), (0, 60, first.posted_at));
+
+    let again = ledger.commit(spend(60)).unwrap();
+    assert_eq!(again.posted_at, first.posted_at);
+    assert_eq!(again.duplicates.len(), 4);
+    let conflict = Reject::TransferConflict(TransferId(2));
+    assert_eq!(rejected(ledger.commit(spend(61))), conflict);
+
+    let mut twice = Transaction::new();
+    twice.transfer(transfer(3, bank, shop, 1));
+    twice.transfer(transfer(3, bank, shop, 1));
+    assert_eq!(ledger.commit(twice).unwrap().duplicates.len(), 1);
+    assert_eq!(balance(shop).1, 61);
+
+    let empty = ledger.commit(Transaction::new());
+    assert_eq!(rejected(empty), Reject::EmptyTransaction);
+    check_balanced(&ledger);
+}
+
+#[test]
+fn a_transaction_can_be_large_but_not_too_large() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Ledger::create(dir.path(), 3).unwrap();
+    let accounts = [id(0, 1), id(1, 1), id(2, 1)];
+    for id in accounts {
+        open_account(&ledger, id, EUR, BalanceLimit::None);
+    }
+    let with = |count: u128| {
+        let mut transaction = Transaction::new();
+        for n in 0..count {
+            let debit = accounts[n as usize % 3];
+            let credit = accounts[(n as usize + 1) % 3];
+            transaction.transfer(transfer(n, debit, credit, 1));
+        }
+        transaction
+    };
+    let too_large = Reject::TransactionTooLarge;
+    assert_eq!(rejected(ledger.commit(with(20_000))), too_large);
+    ledger.commit(with(12_000)).unwrap();
+    drop(ledger);
+    let ledger = Ledger::open(dir.path()).unwrap();
+    for id in accounts {
+        assert_eq!(ledger.account(id).unwrap().unwrap().debits_posted, 4_000);
+    }
 }
 
 #[test]
@@ -300,10 +389,7 @@ fn a_uuid_v7_id_is_stored_in_full() {
     drop(ledger);
 
     let ledger = Ledger::open(dir.path()).unwrap();
-    let found = ledger
-        .posted_transfer(ShardId(0), external.into())
-        .unwrap()
-        .unwrap();
+    let found = ledger.posted_transfer(external.into()).unwrap().unwrap();
     assert_eq!(Uuid::from(found.transfer.id), external);
     assert_eq!(found.transfer.id.to_string(), external.to_string());
 }
