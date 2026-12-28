@@ -67,7 +67,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use serde::{Deserialize, Serialize};
 
-use crate::log::{Log, LogIdentity, MAX_PAYLOAD};
+use crate::log::{Log, LogIdentity, LogPosition, MAX_PAYLOAD};
 use crate::record::{Attempt, Entry, Key, Lsn, Record};
 use crate::state::{Checked, Problem, State};
 use crate::storage::{Directory, Storage, StorageError};
@@ -989,6 +989,11 @@ impl<S: Storage, T> Shard<S, T> {
 
     pub fn id(&self) -> ShardId {
         self.id
+    }
+
+    /// The end of the log.
+    pub fn position(&self) -> LogPosition {
+        self.log.position()
     }
 
     #[cfg(test)]

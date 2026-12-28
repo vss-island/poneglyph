@@ -1,4 +1,4 @@
-# How the nodes of a cluster talk, version 1
+# How the nodes of a cluster talk, version 2
 
 This is between the nodes only. Clients use the protocol of Postgres.
 
@@ -27,11 +27,13 @@ It is in the directory of a node, next to the logs of its shards. Integers are l
 | Bytes | Content |
 | --- | --- |
 | 8 | `PONEGNOD` |
-| 4 | version, 1 |
+| 4 | version, 2 |
 | 2 | number of the node |
 | 40 | its last start |
 | 2 | number of its shards |
-| 2 for each shard | the shard |
+| 24 for each shard | see below |
+| 2 | number of shards that have left this node |
+| 10 for each of them | the shard (2) and the epoch that it had after that (8) |
 | 2 | number of other nodes that it has met |
 | 42 for each of them | number of the node (2) and its last known start (40) |
 | 4 | CRC-32 (IEEE) of all that |
@@ -39,8 +41,20 @@ It is in the directory of a node, next to the logs of its shards. Integers are l
 A start is a random number made when the node was created (16 bytes), how often it has been started (8),
 and a random number made for this start (16).
 
+| Bytes | Content for each shard |
+| --- | --- |
+| 2 | the shard |
+| 2 | 0, or the node that it was given to |
+| 4 | checksum of the last frame in its log, if it was given away |
+| 8 | length of its log, if it was given away |
+| 8 | epoch: how often the shard has moved, plus one |
+
+A node takes a shard only if the epoch is higher than all that it has had. So a node that was cut off for
+a while can't bring back what it once gave away.
+
 A directory without this file has a database on one machine. The `MANIFEST` next to it is the same for
-both, and it is made last.
+both, and it is made last. Files of a shard that is not in `NODE` don't count. They can be left over
+from a move that was interrupted.
 
 ## Connections
 
@@ -67,7 +81,11 @@ From then on, each message is a length (4 bytes) and that many bytes in the form
 change to them, or to anything in them, needs a new version, and all nodes must run the same one.
 
 - **What runs where:** after a new connection, the first message except for pings lists the shards that run on the
-  sender's node. Another one says that a shard has stopped.
+  sender's node, with their epochs. If two nodes have the same shard, the higher epoch is right, and the
+  other node stops its shard. Another message says that a shard has stopped.
+- **Moving a shard:** the new node asks for parts of the log, and then for the shard itself. If a node
+  has given a shard away and the other one may not have it yet, it says so after each new connection.
+  `src/cluster/moving.rs` describes the steps.
 - **Between shards:** the messages that `src/shard.rs` describes. They get lost when the connection
   breaks, and the shards send them again.
 - **Requests** of clients who are connected to another node than the one with the shard. Each has a
@@ -75,3 +93,6 @@ change to them, or to anything in them, needs a new version, and all nodes must 
   outcome is unknown.
 - **Pings** with the time of the sender's clock, once per second. A node that sends nothing for five
   seconds counts as gone. If the clocks of two nodes differ by more than ten seconds, they don't talk.
+
+An operator's program connects in the same way, but says that it is node 0. It can ask where the shards
+are, and ask a node to take one.

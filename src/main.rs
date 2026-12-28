@@ -1,5 +1,6 @@
 //! The database server: `poneglyph --help` explains the options.
 
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener};
@@ -7,16 +8,19 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use poneglyph::{Cluster, Database, Error};
+use poneglyph::{Cluster, Database, Error, ShardId, ShardPlace};
 
 const HELP: &str = "\
 Usage: poneglyph [options] <directory>
        poneglyph --cluster <file> --node <number> [--create] [options] <directory>
        poneglyph --new-cluster <file> --nodes <addresses> [--shards <number>]
+       poneglyph --cluster <file> --show-shards
+       poneglyph --cluster <file> --move-shard <number> --to <node>
 
 The first form serves the database in <directory> to Postgres clients, and creates it if there is
 none. The second does the same for one node of a database on several machines. The third makes the
-file that describes such a database.
+file that describes such a database. The last two ask its running nodes where the shards are, and
+move one of them to another node.
 
 Options:
   --listen <address>  Where to accept connections (default 127.0.0.1:5432). It has to be an address
@@ -39,6 +43,14 @@ Options for several machines:
 
 enum Command {
     Help,
+    ShowShards {
+        cluster: PathBuf,
+    },
+    MoveShard {
+        cluster: PathBuf,
+        shard: u16,
+        to: u16,
+    },
     NewCluster {
         file: PathBuf,
         nodes: Vec<String>,
@@ -71,6 +83,7 @@ fn command() -> Result<Command, String> {
     let mut directory = None;
     let (mut listen, mut shards, mut new_cluster, mut nodes) = (None, None, None, None);
     let (mut cluster, mut node, mut create, mut node_listen) = (None, None, false, None);
+    let (mut show_shards, mut move_shard, mut to) = (false, None, None);
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         let Some(name) = arg.to_str().filter(|a| a.starts_with('-')) else {
@@ -85,13 +98,18 @@ fn command() -> Result<Command, String> {
                 create = true;
                 continue;
             }
+            "--show-shards" => {
+                show_shards = true;
+                continue;
+            }
             _ => {}
         }
         let mut path = || args.next().ok_or_else(|| format!("{name} needs a value"));
         match name {
             "--cluster" => set(&mut cluster, name, PathBuf::from(path()?))?,
             "--new-cluster" => set(&mut new_cluster, name, PathBuf::from(path()?))?,
-            "--listen" | "--shards" | "--nodes" | "--node" | "--node-listen" => {
+            "--listen" | "--shards" | "--nodes" | "--node" | "--node-listen" | "--move-shard"
+            | "--to" => {
                 let value = path()?.into_string();
                 let value = value.map_err(|_| format!("the value of {name} is not text"))?;
                 match name {
@@ -112,10 +130,15 @@ fn command() -> Result<Command, String> {
                         let addresses = value.split(',').map(|a| a.trim().to_string());
                         set(&mut nodes, name, addresses.collect::<Vec<_>>())?;
                     }
-                    "--node" => {
+                    "--node" | "--move-shard" | "--to" => {
                         let number = value.parse::<u16>();
-                        let number = number.map_err(|_| "--node must be a number".to_string())?;
-                        set(&mut node, name, number)?;
+                        let number = number.map_err(|_| format!("{name} must be a number"))?;
+                        let option = match name {
+                            "--node" => &mut node,
+                            "--to" => &mut to,
+                            _ => &mut move_shard,
+                        };
+                        set(option, name, number)?;
                     }
                     _ => set(&mut node_listen, name, value)?,
                 }
@@ -124,6 +147,28 @@ fn command() -> Result<Command, String> {
         }
     }
 
+    if show_shards || move_shard.is_some() || to.is_some() {
+        let others = [
+            directory.is_some(),
+            listen.is_some(),
+            shards.is_some(),
+            new_cluster.is_some(),
+            nodes.is_some(),
+            node.is_some(),
+            node_listen.is_some(),
+            create,
+        ];
+        return match (cluster, show_shards, move_shard, to) {
+            _ if others.contains(&true) => {
+                Err("--show-shards and --move-shard only go with --cluster and --to".into())
+            }
+            (Some(cluster), true, None, None) => Ok(Command::ShowShards { cluster }),
+            (Some(cluster), false, Some(shard), Some(to)) => {
+                Ok(Command::MoveShard { cluster, shard, to })
+            }
+            _ => Err("use --cluster with either --show-shards, or --move-shard and --to".into()),
+        };
+    }
     if let Some(file) = new_cluster {
         let is_alone = directory.is_none() && listen.is_none() && cluster.is_none();
         if !is_alone || node.is_some() || create || node_listen.is_some() {
@@ -189,11 +234,44 @@ fn new_cluster(path: &Path, nodes: &[String], shards: u16) -> Result<(), Error> 
     Ok(())
 }
 
+fn read_cluster(path: &Path) -> Result<Cluster, Error> {
+    let content = fs::read_to_string(path)
+        .map_err(|e| Error::Cluster(format!("can't read {}: {e}", path.display())))?;
+    Cluster::parse(&content)
+}
+
+/// Prints one line for each node, with ranges of shards such as `0-3 7`.
+fn show_shards(cluster: &Cluster) -> Result<(), Error> {
+    let mut nodes = BTreeMap::<_, Vec<(u16, u16)>>::new();
+    for ShardPlace {
+        shard,
+        node,
+        is_running,
+    } in cluster.shards()?
+    {
+        let ranges = nodes.entry((!is_running, node)).or_default();
+        match ranges.last_mut() {
+            Some((_, last)) if *last + 1 == shard.0 => *last = shard.0,
+            _ => ranges.push((shard.0, shard.0)),
+        }
+    }
+    for ((is_away, node), ranges) in nodes {
+        let node = node.map_or("nowhere to be found".into(), |n| format!("node {n}"));
+        let ranges = ranges.iter().map(|(first, last)| match first == last {
+            true => first.to_string(),
+            false => format!("{first}-{last}"),
+        });
+        let ranges = ranges.collect::<Vec<_>>().join(" ");
+        println!(
+            "{node}{}: {ranges}",
+            if is_away { " (not running)" } else { "" }
+        );
+    }
+    Ok(())
+}
+
 fn open_node(directory: &Path, options: &NodeOptions) -> Result<Database, Error> {
-    let path = options.cluster.display();
-    let content = fs::read_to_string(&options.cluster)
-        .map_err(|e| Error::Cluster(format!("can't read {path}: {e}")))?;
-    let cluster = Cluster::parse(&content)?;
+    let cluster = read_cluster(&options.cluster)?;
     let address = match &options.listen {
         Some(address) => address,
         None => cluster.address(options.number)?,
@@ -242,6 +320,11 @@ fn open(directory: &Path, shards: Option<u16>) -> Result<Database, Error> {
 fn run(command: Command) -> Result<(), Error> {
     match command {
         Command::Help => println!("{HELP}"),
+        Command::ShowShards { cluster } => show_shards(&read_cluster(&cluster)?)?,
+        Command::MoveShard { cluster, shard, to } => {
+            read_cluster(&cluster)?.move_shard(ShardId(shard), to)?;
+            println!("shard {shard} is on node {to}");
+        }
         Command::NewCluster {
             file,
             nodes,

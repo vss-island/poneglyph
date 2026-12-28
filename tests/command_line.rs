@@ -86,6 +86,11 @@ fn wrong_options_are_explained_and_make_nothing() {
         ),
         (&[db, "--nodes", "a:1"], "only goes with --new-cluster"),
         (&["--new-cluster", db], "needs --nodes"),
+        (&["--show-shards"], "use --cluster"),
+        (&["--cluster", "c", "--show-shards", db], "only go with"),
+        (&["--cluster", "c", "--move-shard", "1"], "--to"),
+        (&["--cluster", "c", "--to", "1"], "--move-shard and"),
+        (&["--cluster", "c", "--move-shard", "x"], "must be a number"),
         (
             &["--new-cluster", db, "--nodes", "a:1", db],
             "only goes with",

@@ -8,7 +8,6 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::TcpListener as StdListener;
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -21,9 +20,11 @@ use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use super::config::{CERTIFICATE_NAME, Cluster};
-use super::node_file::{NodeFile, Start};
+use super::moving::Mover;
+use super::node_file::{OwnFile, Start};
 use super::wire::{
-    self, Frame, Hello, PING, ReadError, Refusal, Request, Response, SILENCE, Verdict,
+    self, Frame, Hello, MoveRequest, OPERATOR, PING, ReadError, Refusal, Request, Response,
+    SILENCE, Verdict,
 };
 use crate::actor::{Places, STACK_SIZE, now};
 use crate::types::{Error, ShardId};
@@ -169,24 +170,19 @@ struct Local {
     node: u16,
     cluster: Cluster,
     places: Arc<Places>,
-    file: Mutex<NodeFile>,
-    /// Where `file` is.
-    dir: PathBuf,
+    file: Arc<OwnFile>,
+    mover: Arc<Mover>,
 }
 
 impl Local {
-    fn file(&self) -> MutexGuard<'_, NodeFile> {
-        self.file.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     fn hello(&self) -> Hello {
-        let file = self.file();
+        let file = self.file.read();
         Hello {
             database: self.cluster.database,
             shard_count: self.cluster.shard_count,
             node: self.node,
             start: file.start,
-            shards: file.shards.clone(),
+            shards: file.running(),
             now: now(),
         }
     }
@@ -200,6 +196,9 @@ impl Local {
         {
             return refuse("the nodes belong to different clusters".into());
         }
+        if node == OPERATOR {
+            return Ok(());
+        }
         if self.places.link(node).is_none() {
             return refuse(format!(
                 "node {node} is not in the cluster file of node {}",
@@ -210,7 +209,7 @@ impl Local {
         if difference > MAX_CLOCK_DIFFERENCE {
             return refuse(clocks_differ(difference));
         }
-        let is_known = self.file().check(node, &hello.start);
+        let is_known = self.file.read().check(node, &hello.start);
         is_known.map_err(Refusal::NotTheNode)?;
         if let Some(shard) = self.places.conflict(node, &hello.shards) {
             return refuse(format!(
@@ -223,20 +222,16 @@ impl Local {
 
     /// Makes sure that no older copy of a node will be trusted, even after a restart.
     fn remember(&self, hello: &Hello) -> io::Result<()> {
-        let mut file = self.file();
-        file.check(hello.node, &hello.start)
-            .map_err(io::Error::other)?;
-        if file.known.get(&hello.node) != Some(&hello.start) {
-            let mut new = file.clone();
-            new.known.insert(hello.node, hello.start);
-            new.write(&self.dir)?;
-            *file = new;
-        }
-        Ok(())
+        self.file.change(|file| {
+            file.check(hello.node, &hello.start)
+                .map_err(io::Error::other)?;
+            file.known.insert(hello.node, hello.start);
+            Ok(())
+        })
     }
 
     fn is_newest(&self, node: u16, start: &Start) -> bool {
-        self.file().known.get(&node) == Some(start)
+        self.file.read().known.get(&node) == Some(start)
     }
 }
 
@@ -246,16 +241,14 @@ fn clocks_differ(difference: Duration) -> String {
 }
 
 /// Connects to the other nodes, and lets them connect to `listener`, until the result is dropped.
-///
-/// `file` is what the file `NODE` in `dir` has.
 pub(crate) fn start(
     cluster: Cluster,
     listener: StdListener,
     places: Arc<Places>,
-    file: NodeFile,
-    dir: &Path,
+    file: Arc<OwnFile>,
+    mover: Arc<Mover>,
 ) -> Result<Network, Error> {
-    let node = file.node;
+    let node = file.read().node;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("network")
@@ -271,8 +264,8 @@ pub(crate) fn start(
         node,
         cluster,
         places,
-        file: Mutex::new(file),
-        dir: dir.into(),
+        file,
+        mover,
     });
     runtime.spawn(accept(local.clone(), listener));
     for other in &local.cluster.nodes {
@@ -289,8 +282,12 @@ pub(crate) struct Network(Option<Runtime>);
 impl Drop for Network {
     fn drop(&mut self) {
         if let Some(runtime) = self.0.take() {
-            // The ordinary way waits, which isn't allowed on the threads of another runtime.
-            runtime.shutdown_background();
+            // This waits for its threads, which isn't allowed on the threads of another runtime. Without
+            // the wait, glibc may crash: it still reads from the stack of a thread that ends at the same
+            // moment as nobody wants to wait for it any more, and frees a stack of this size at once.
+            // Only the lookup of an address can take longer.
+            let stop = move || runtime.shutdown_timeout(SILENCE);
+            let _ = std::thread::spawn(stop).join();
         }
     }
 }
@@ -324,8 +321,12 @@ async fn accept(local: Arc<Local>, listener: TcpListener) {
             // node that connects has one.
             let greeted = greeted.await;
             drop(permit);
-            if let Ok(Ok((stream, hello))) = greeted {
-                run(&local, &hello, stream).await;
+            match greeted {
+                Ok(Ok((stream, hello))) if hello.node == OPERATOR => {
+                    serve_operator(&local, stream).await;
+                }
+                Ok(Ok((stream, hello))) => run(&local, &hello, stream).await,
+                _ => {}
             }
         });
     }
@@ -363,7 +364,7 @@ async fn dial(local: Arc<Local>, node: u16, address: String) {
     }
 }
 
-fn refuse(message: &str) -> io::Error {
+pub(super) fn refuse(message: &str) -> io::Error {
     io::Error::other(message)
 }
 
@@ -374,17 +375,15 @@ async fn greet(
 ) -> io::Result<Hello> {
     let hello = wire::greet(stream, &local.hello()).await?;
     let verdict = local.check(&hello);
-    let mut out = Vec::new();
-    wire::encode(&verdict, &mut out)?;
-    stream.write_all(&out).await?;
-    stream.flush().await?;
-    let theirs: Verdict = wire::read(stream).await?;
+    let theirs = wire::exchange_verdicts(stream, &verdict).await?;
     if let Err(Refusal::NotTheNode(reason)) = &theirs {
         // The real one may be running, and then its shards must not run here too.
         local.places.stop(reason);
     }
     verdict.and(theirs).map_err(|e| refuse(e.reason()))?;
-    local.remember(&hello)?;
+    if hello.node != OPERATOR {
+        local.remember(&hello)?;
+    }
     Ok(hello)
 }
 
@@ -401,10 +400,15 @@ async fn run(local: &Local, hello: &Hello, stream: impl AsyncRead + AsyncWrite) 
         local.places.disconnected(link, &outgoing);
         return;
     }
+    let given = local.mover.given_to(node);
+    if !given.is_empty() {
+        let _ = outgoing.send(Frame::Given(given));
+    }
     eprintln!("node {node} is connected");
+    let on_response = |id, response| link.on_response(&outgoing, id, response);
     let reason = tokio::select! {
         result = receive(local, link, &outgoing, input) => result,
-        result = transmit(link, &outgoing, frames, output) => result,
+        result = transmit(frames, output, on_response) => result,
         _ = replaced => Err(refuse("there is a new connection")),
     };
     local.places.disconnected(link, &outgoing);
@@ -413,6 +417,33 @@ async fn run(local: &Local, hello: &Hello, stream: impl AsyncRead + AsyncWrite) 
         _ => "the connection was closed".into(),
     };
     eprintln!("node {node} is no longer connected: {reason}");
+}
+
+/// Answers an operator, who isn't a node, until they hang up.
+async fn serve_operator(local: &Local, stream: impl AsyncRead + AsyncWrite) {
+    let (outgoing, frames) = mpsc::unbounded_channel();
+    let (mut input, output) = split(stream);
+    let receive = async {
+        while let Ok(frame) = wire::read(&mut input).await {
+            let Frame::Request { id, shard, request } = frame else {
+                continue;
+            };
+            let responder = Responder::new(id, outgoing.clone());
+            match request {
+                Request::Move(request @ MoveRequest::Take) => {
+                    local.mover.request(shard, OPERATOR, request, responder);
+                }
+                Request::Places => {
+                    responder.respond(Response::Places(local.places.list(local.node)));
+                }
+                _ => {} // Everything else is only for nodes.
+            }
+        }
+    };
+    tokio::select! {
+        () = receive => {}
+        _ = transmit(frames, output, |_, _| ()) => {}
+    }
 }
 
 async fn receive(
@@ -433,9 +464,18 @@ async fn receive(
             Frame::Response { id, response } => link.on_response(outgoing, id, response),
             Frame::Request { id, shard, request } => {
                 let responder = Responder::new(id, outgoing.clone());
-                local.places.request(shard, request, responder);
+                match request {
+                    Request::Move(request) => {
+                        local.mover.request(shard, link.node, request, responder);
+                    }
+                    request => local.places.request(shard, request, responder),
+                }
             }
-            Frame::Running(shards) => local.places.running_on(link, outgoing, &shards),
+            Frame::Running(shards) => {
+                local.places.running_on(link, outgoing, &shards);
+                local.mover.running_on(shards);
+            }
+            Frame::Given(shards) => local.mover.given(link, shards),
             Frame::Stopped(shard) => local.places.stopped_on(link, outgoing, shard),
             Frame::Peer {
                 from,
@@ -449,11 +489,12 @@ async fn receive(
     }
 }
 
-async fn transmit(
-    link: &Link,
-    outgoing: &mpsc::UnboundedSender<Frame>,
+/// Sends messages until the connection breaks. A request that can't be sent gets its answer from here,
+/// through `on_response`.
+pub(super) async fn transmit(
     mut frames: mpsc::UnboundedReceiver<Frame>,
     mut output: impl AsyncWrite + Unpin,
+    on_response: impl Fn(u64, Response),
 ) -> io::Result<()> {
     let mut ping = interval(PING);
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -463,7 +504,7 @@ async fn transmit(
             // Only this client has a problem, so the connection stays.
             (Err(e), Frame::Request { id, .. }) => {
                 let error = ReadError::Failed(format!("the request can't be sent: {e}"));
-                link.on_response(outgoing, *id, Response::Read(Err(error)));
+                on_response(*id, Response::Read(Err(error)));
                 Ok(())
             }
             (result, _) => result,
@@ -493,21 +534,34 @@ async fn transmit(
 mod tests {
     use super::*;
     use crate::actor::ActorSystem;
+    use crate::cluster::moving::MoverThreads;
+    use crate::cluster::node_file::NodeFile;
+    use crate::log::LogIdentity;
 
     /// Node 1 of two, without any shard.
-    fn local() -> (ActorSystem, Local, tempfile::TempDir) {
-        let file = Cluster::generate(&["a:1".into(), "b:1".into()], 2).unwrap();
+    fn local() -> (MoverThreads, Local, tempfile::TempDir) {
+        let cluster = Cluster::generate(&["a:1".into(), "b:1".into()], 2).unwrap();
+        let cluster = Cluster::parse(&cluster).unwrap();
         let links = vec![Arc::new(Link::new(2))];
         let actors = ActorSystem::start::<std::fs::File>(Vec::new(), 2, links).unwrap();
+        let places = actors.places().clone();
         let dir = tempfile::tempdir().unwrap();
+        let file = NodeFile::new(1, Vec::new()).unwrap();
+        let file = Arc::new(OwnFile::new(dir.path().into(), file));
+        let identity = LogIdentity {
+            database: 1,
+            shard: ShardId(0),
+            shard_count: 2,
+        };
+        let threads = MoverThreads::start(file.clone(), identity, 1, Arc::new(actors)).unwrap();
         let local = Local {
             node: 1,
-            cluster: Cluster::parse(&file).unwrap(),
-            places: actors.places().clone(),
-            file: Mutex::new(NodeFile::new(1, Vec::new()).unwrap()),
-            dir: dir.path().into(),
+            cluster,
+            places,
+            file,
+            mover: threads.mover.clone(),
         };
-        (actors, local, dir)
+        (threads, local, dir)
     }
 
     #[tokio::test]
@@ -536,10 +590,8 @@ mod tests {
         let (mut here, mut there) = tokio::io::duplex(1_000);
         let other = async {
             wire::greet(&mut there, hello).await.unwrap();
-            let mut out = Vec::new();
-            wire::encode(&Verdict::Ok(()), &mut out).unwrap();
-            there.write_all(&out).await.unwrap();
-            wire::read(&mut there).await.unwrap()
+            let verdict = wire::exchange_verdicts(&mut there, &Ok(()));
+            verdict.await.unwrap()
         };
         let (result, verdict): (_, Verdict) = tokio::join!(greet(local, &mut here), other);
         let verdict = verdict.map_err(|e| e.reason().to_string());
@@ -557,7 +609,7 @@ mod tests {
             let mut hello = Hello {
                 node: 2,
                 start: file.start,
-                shards: file.shards.clone(),
+                shards: file.running(),
                 ..local.hello()
             };
             change(&mut hello);
@@ -571,13 +623,13 @@ mod tests {
             (&|h| h.node = 3, "node 3 is not in the cluster file"),
             (&|h| h.now += hour, "clocks of the nodes differ"),
             (&|h| h.now -= hour, "clocks of the nodes differ"),
-            (&|h| h.shards.push(ShardId(2)), "has shard 2"),
+            (&|h| h.shards.push((ShardId(2), 1)), "has shard 2"),
         ];
         for (change, expected) in wrong {
             let error = answer(&local, &hello(change)).await.unwrap_err();
             assert!(error.contains(expected), "{error}");
         }
-        assert!(local.file().known.is_empty());
+        assert!(local.file.read().known.is_empty());
 
         assert_eq!(answer(&local, &hello(&|_| ())).await, Ok(()));
         assert!(local.is_newest(2, &file.start));
@@ -597,10 +649,13 @@ mod tests {
         let (outgoing, _frames) = mpsc::unbounded_channel();
         let keep = oneshot::channel().0;
         local.places.connected(link, outgoing.clone(), keep);
-        local.places.running_on(link, &outgoing, &[ShardId(1)]);
-        assert_eq!(local.places.conflict(2, &[ShardId(1)]), None);
-        assert_eq!(local.places.conflict(3, &[ShardId(1)]), Some(ShardId(1)));
-        assert_eq!(local.places.conflict(3, &[ShardId(0)]), None);
+        let shard = ShardId(1);
+        local.places.running_on(link, &outgoing, &[(shard, 5)]);
+        assert_eq!(local.places.conflict(2, &[(shard, 5)]), None);
+        assert_eq!(local.places.conflict(3, &[(shard, 5)]), Some(shard));
+        assert_eq!(local.places.conflict(3, &[(ShardId(0), 1)]), None);
+        // It has moved, and one of them doesn't know that yet.
+        assert_eq!(local.places.conflict(3, &[(shard, 4), (shard, 6)]), None);
     }
 
     #[test]

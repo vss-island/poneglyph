@@ -208,6 +208,29 @@ impl Servers {
         }
     }
 
+    /// The cluster as an operator sees it, who doesn't go through the proxies. Nodes that are down
+    /// have an address where nobody listens.
+    fn operator(&self) -> Cluster {
+        let mut file = fs::read_to_string(self.cluster_file(0)).unwrap();
+        for (number, node) in (1..).zip(&self.nodes) {
+            let address = *node.lock().unwrap().peers.lock().unwrap();
+            let address = address.map_or(format!("127.0.0.1:{number}"), |a| a.to_string());
+            let start = file.find(&format!("node {number} ")).unwrap();
+            let end = start + file[start..].find('\n').unwrap();
+            let shards = file[start..end].split(' ').nth(3).unwrap_or_default();
+            let line = format!("node {number} {address} {shards}");
+            file.replace_range(start..end, &line);
+        }
+        Cluster::parse(&file).unwrap()
+    }
+
+    async fn move_shard(&self, shard: u16, to: usize) -> Result<(), poneglyph::Error> {
+        let cluster = self.operator();
+        let moved = move || cluster.move_shard(ShardId(shard), to as u16 + 1);
+        let moved = timeout(PATIENCE, tokio::task::spawn_blocking(moved)).await;
+        moved.expect("the shard doesn't arrive").unwrap()
+    }
+
     async fn connect(&self, node: usize) -> Client {
         connect(self.ready(node).await).await.unwrap()
     }
@@ -401,6 +424,16 @@ async fn audit(servers: Arc<Servers>, end: Instant) -> usize {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn killed_nodes_and_broken_connections_lose_no_money() {
+    make_trouble(false).await;
+}
+
+/// Also moves shards from node to node all the time.
+#[tokio::test(flavor = "multi_thread")]
+async fn moving_shards_lose_no_money() {
+    make_trouble(true).await;
+}
+
+async fn make_trouble(with_moves: bool) {
     let servers = Arc::new(Servers::start(3).await);
     let accounts: Vec<_> = (0..6).map(|n| account(n % SHARDS)).collect();
     open_accounts(&servers.connect(0).await, &accounts).await;
@@ -411,6 +444,23 @@ async fn killed_nodes_and_broken_connections_lose_no_money() {
         .map(|n| tokio::spawn(pay(servers.clone(), accounts.clone(), n, end)))
         .collect();
     let auditor = tokio::spawn(audit(servers.clone(), end));
+
+    let mover = tokio::spawn({
+        let servers = servers.clone();
+        async move {
+            let mut random = Random(7);
+            let mut moved = 0;
+            while with_moves && Instant::now() < end {
+                let (shard, to) = (random.below(SHARDS.into()) as u16, random.below(3));
+                match servers.move_shard(shard, to).await {
+                    Ok(()) => moved += 1,
+                    Err(e) => println!("{e}"),
+                }
+                sleep(Duration::from_millis(random.below(400) as u64)).await;
+            }
+            moved
+        }
+    });
 
     let mut random = Random(Uuid::now_v7().as_u128() as u64);
     let mut trouble = 0;
@@ -454,8 +504,10 @@ async fn killed_nodes_and_broken_connections_lose_no_money() {
         payments.extend(worker.await.unwrap());
     }
     let audits = auditor.await.unwrap();
+    let moved = mover.await.unwrap();
+    assert!(!with_moves || moved > 10, "only {moved} moves worked");
     println!(
-        "{} payments, {audits} audits, {trouble} times trouble",
+        "{} payments, {audits} audits, {moved} moves, {trouble} times trouble",
         payments.len()
     );
     assert!(payments.len() > 50 && audits > 10);
@@ -786,4 +838,96 @@ async fn strangers_and_huge_requests_disturb_nobody() {
     drop(strangers);
     let log = fs::read_to_string(servers.log(0)).unwrap();
     assert!(!log.contains("no longer connected"), "{log}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shard_moves_with_everything_that_it_has() {
+    let servers = Servers::start(3).await;
+    let client = servers.connect(1).await;
+    let ids = [account(0), account(1), account(5)];
+    open_accounts(&client, &ids).await;
+    text(
+        &client,
+        "CREATE TABLE notes (id int PRIMARY KEY, note text)",
+    )
+    .await
+    .unwrap();
+    for n in 0..60_i64 {
+        let payment = (0..500).map(|i| {
+            let id = Uuid::from(TransferId::now_v7());
+            (id, ids[i % 3], ids[(i + 1) % 3], n + 1)
+        });
+        text(&client, &insert(&payment.collect())).await.unwrap();
+        let note = format!("INSERT INTO notes VALUES ({n}, 'note {n}')");
+        text(&client, &note).await.unwrap();
+    }
+    let everything = [
+        "SELECT id, balance, debits_posted FROM accounts ORDER BY id",
+        "SELECT count(*), sum(amount), min(id), max(id), max(posted_at) FROM transfers",
+        "SELECT count(*), min(note), max(id) FROM notes",
+    ];
+    let mut before = Vec::new();
+    for sql in everything {
+        before.push(text(&client, sql).await.unwrap());
+    }
+
+    // Shard 0 has the list of tables. The last node gets everything, and the first two nothing.
+    for shard in 0..SHARDS {
+        servers.move_shard(shard, 2).await.unwrap();
+        servers.move_shard(shard, 2).await.unwrap(); // It is there already.
+    }
+    let places = tokio::task::spawn_blocking({
+        let cluster = servers.operator();
+        move || cluster.shards().unwrap()
+    });
+    let places = places.await.unwrap();
+    assert!(
+        places.iter().all(|p| p.node == Some(3) && p.is_running),
+        "{places:?}"
+    );
+    for node in 0..3 {
+        let client = servers.connect(node).await;
+        for (sql, before) in everything.iter().zip(&before) {
+            assert_eq!(text(&client, sql).await.unwrap(), *before);
+        }
+    }
+    let logs = |node| {
+        let files = fs::read_dir(servers.data(node)).unwrap();
+        let names = files.map(|f| f.unwrap().file_name().into_string().unwrap());
+        names.filter(|n| n.starts_with("shard-")).count()
+    };
+    let start = Instant::now();
+    while logs(0) + logs(1) > 0 {
+        assert!(start.elapsed() < PATIENCE, "the old files are still there");
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    // They stay there, and a shard can come back.
+    for node in 0..3 {
+        servers.kill(node);
+        servers.launch(node, &[]);
+    }
+    for node in 0..3 {
+        servers.ready(node).await;
+    }
+    let start = Instant::now();
+    while servers.move_shard(1, 0).await.is_err() {
+        assert!(start.elapsed() < PATIENCE);
+        sleep(Duration::from_millis(50)).await;
+    }
+    let client = servers.connect(1).await;
+    let start = Instant::now();
+    while text(&client, everything[0]).await.is_err() {
+        assert!(start.elapsed() < PATIENCE);
+        sleep(Duration::from_millis(50)).await;
+    }
+    for (sql, before) in everything.iter().zip(&before) {
+        assert_eq!(text(&client, sql).await.unwrap(), *before);
+    }
+    text(&client, &insert(&vec![(account(1), ids[0], ids[1], 1)]))
+        .await
+        .unwrap();
+
+    let error = servers.move_shard(SHARDS, 0).await.unwrap_err();
+    assert!(error.to_string().contains("there is no shard"), "{error}");
 }

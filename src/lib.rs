@@ -18,7 +18,7 @@ mod storage;
 mod store;
 mod types;
 
-pub use cluster::Cluster;
+pub use cluster::{Cluster, ShardPlace};
 pub use ledger::Ledger;
 pub use server::serve;
 pub use sql::Database;

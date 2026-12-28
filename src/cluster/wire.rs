@@ -9,13 +9,13 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 
-use super::node_file::Start;
+use super::node_file::{LogEnd, Start};
 use crate::question::{Answer, Question};
 use crate::shard::{CommitResult, PeerMessage};
 use crate::types::{ShardId, Transaction};
 
 /// Must change with every change of the messages or of anything in them.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const MAGIC: [u8; 8] = *b"PONENODE";
 
 /// The most bytes in one message. Only the result of a query can get near it.
@@ -26,6 +26,9 @@ const MAX_LEN: usize = 256 << 20;
 pub(super) const SILENCE: Duration = Duration::from_secs(5);
 pub(super) const PING: Duration = Duration::from_secs(1);
 
+/// Stands for a program that isn't a node, but tells the nodes what to do.
+pub(super) const OPERATOR: u16 = 0;
+
 /// The first message on a connection, from both sides.
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct Hello {
@@ -33,8 +36,8 @@ pub(super) struct Hello {
     pub shard_count: u16,
     pub node: u16,
     pub start: Start,
-    /// The shards that the node has, whether or not they run.
-    pub shards: Vec<ShardId>,
+    /// The shards that the node has, whether or not they run, and their epochs.
+    pub shards: Vec<(ShardId, u64)>,
     /// The sender's wall clock, in nanoseconds since the Unix epoch.
     pub now: u64,
 }
@@ -59,8 +62,10 @@ impl Refusal {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum Frame {
-    /// These shards run on the sender's node.
-    Running(Vec<ShardId>),
+    /// These shards run on the sender's node, with these epochs.
+    Running(Vec<(ShardId, u64)>),
+    /// The sender has given these shards to the other node, which should take them.
+    Given(Vec<(ShardId, u64)>),
     /// A shard of the sender's node has stopped.
     Stopped(ShardId),
     /// From one shard to another.
@@ -89,6 +94,31 @@ pub(crate) enum Request {
     Commit(Transaction),
     Read(Question),
     Clock,
+    /// Not for the shard itself, but for the node that has its files.
+    Move(MoveRequest),
+    /// Where all shards are. The shard doesn't matter.
+    Places,
+}
+
+/// The steps of moving a shard. `src/cluster/moving.rs` explains them.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) enum MoveRequest {
+    /// From the operator: get this shard from the node that has it.
+    Take,
+    /// A part of the shard's log, from this byte on.
+    Log(u64),
+    /// Stop the shard, and give it to the node that asks.
+    Give,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) enum MoveResponse {
+    Taken,
+    /// Empty at the end of the log.
+    Log(Vec<u8>),
+    /// The new epoch, and where the log ends.
+    Given(u64, LogEnd),
+    Failed(String),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -96,6 +126,9 @@ pub(crate) enum Response {
     Commit(CommitResult),
     Read(Result<Answer, ReadError>),
     Clock(u64),
+    Move(MoveResponse),
+    /// The node of each shard, if it is known, and whether the shard runs.
+    Places(Vec<(Option<u16>, bool)>),
     /// The shard has stopped, so the outcome is unknown.
     Lost,
 }
@@ -181,6 +214,19 @@ pub(super) async fn greet(
     if start[8..] != VERSION.to_le_bytes() {
         return Err(invalid("it runs another version of Poneglyph"));
     }
+    read(stream).await
+}
+
+/// Tells the other side what this one thinks of its [`Hello`], and returns its answer to that of this
+/// side.
+pub(super) async fn exchange_verdicts(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    own: &Verdict,
+) -> io::Result<Verdict> {
+    let mut out = Vec::new();
+    encode(own, &mut out)?;
+    stream.write_all(&out).await?;
+    stream.flush().await?;
     read(stream).await
 }
 

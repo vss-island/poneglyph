@@ -56,6 +56,16 @@ poneglyph --cluster cluster.txt --node 1 --create /var/lib/poneglyph   # on db1,
 poneglyph --cluster cluster.txt --node 1 /var/lib/poneglyph            # on db1, from then on
 ```
 
+Shards can move while the database runs, for example to a machine that was added:
+
+```sh
+poneglyph --cluster cluster.txt --show-shards
+poneglyph --cluster cluster.txt --move-shard 5 --to 3
+```
+
+To add a machine, add a line such as `node 4 db4:5433` to the file on every machine, restart the nodes one
+after another, and start the new one with `--create`. It has no shards until you move some there.
+
 - **Keep the file secret.** It has the private key that protects the connections between the nodes.
   Whoever has it can read and change everything. Clients still connect without passwords, so each node
   accepts them only from its own machine.
@@ -66,6 +76,9 @@ poneglyph --cluster cluster.txt --node 1 /var/lib/poneglyph            # on db1,
   other node doesn't find out, and still answers clients on its own machine.
 - **Let only the nodes reach the port for nodes,** for example with a firewall. Strangers can't read or
   change anything there, but they can keep nodes from connecting again.
+- **Moving a shard** copies it while it is in use, and stops it only for the last MiB. Transactions that
+  it is working on at that moment may be reported with an unknown outcome. If a machine fails halfway,
+  the move goes on when both are back.
 - **There are no copies yet.** While a node is away, its shards are too. Transactions and queries on
   other shards carry on, but a query over all shards fails. A transaction that was running may be
   reported with an unknown outcome (`08007`). Send it again with the same ids.
@@ -212,7 +225,8 @@ the shard that has the answer. The transfers of one account come from its histor
 - An account's past goes by posting time. There is no way yet to post a transfer with an earlier
   date and get balances by that date.
 - The server only accepts clients from its own machine, because there are no passwords yet.
-- Nodes can't be added yet, and shards can't move to another node.
+- A node can't be taken out of the cluster file, but all its shards can move away. Shards don't move by
+  themselves.
 - Joins, subqueries, indexes, savepoints and `REPEATABLE READ` don't exist yet. Neither do the system
   tables of Postgres, so `\d` in psql and tools such as SQLAlchemy don't work.
   `information_schema.tables` and `information_schema.columns` do.
@@ -245,7 +259,7 @@ things going wrong. The tests here copy that:
 | `src/sim/network.rs` | Also loses, repeats and reorders the messages between shards, and restarts single shards while the others carry on |
 | `src/sim/faults.rs` | Makes reads, writes and syncs fail, and fills up the disk, before it cuts the power |
 | `tests/kill.rs` | Kills a real process with `SIGKILL`, over and over |
-| `tests/cluster.rs` | Runs three servers as one database, kills them, and cuts or stalls the connections between them while clients make payments |
+| `tests/cluster.rs` | Runs three servers as one database, kills them, and cuts or stalls the connections between them while clients make payments and shards move |
 | `tests/damage.rs` | Damages, cuts, swaps and extends the files, and fills up the disk |
 | `tests/model.rs` | Does random work on a ledger, and compares every answer with a simple model |
 | `tests/slt.rs` | Runs the thousands of SQL statements in [tests/slt](tests/slt/README.md) in five setups |
