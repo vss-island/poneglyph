@@ -231,14 +231,21 @@ impl Binder<'_> {
             ast::Expr::Identifier(name) => self.bind_column(None, name),
             ast::Expr::CompoundIdentifier(parts) => match parts.as_slice() {
                 [table, name] => self.bind_column(Some(name_of(table)), name),
-                [_, table, name] => self.bind_column(Some(name_of(table)), name),
+                [schema, table, name] => {
+                    self.check_schema(Some(&name_of(schema)))?;
+                    self.bind_column(Some(name_of(table)), name)
+                }
                 _ => Err(SqlError::unsupported(ast)),
             },
             ast::Expr::Value(value) => self.bind_literal(&value.value),
             ast::Expr::TypedString(s) if !s.uses_odbc_syntax => {
                 let text = s.value.value.clone().into_string();
                 let text = text.ok_or_else(|| SqlError::unsupported(ast))?;
-                let (ty, _) = column_type(&s.data_type)?;
+                let (ty, limit) = column_type(&s.data_type)?;
+                if limit != Limit::None {
+                    let what = format!("a literal of type {}", s.data_type);
+                    return Err(SqlError::unsupported(what));
+                }
                 Ok(Typed::new(Expr::Const(Value::parse(&text, ty)?), ty))
             }
             ast::Expr::UnaryOp { op, expr } => match op {
@@ -284,13 +291,12 @@ impl Binder<'_> {
                 high,
             } => {
                 let value = self.bind(expr)?;
-                let (low, high) = (self.bind(low)?, self.bind(high)?);
-                let (a, low) = self.pair(">=", value.clone(), low)?;
-                let (b, high) = self.pair("<=", value, high)?;
-                let above = Expr::Compare(CompareOp::GreaterOrEqual, a, low);
-                let below = Expr::Compare(CompareOp::LessOrEqual, b, high);
-                let both = Expr::And(Box::new(above), Box::new(below));
-                boolean(negate(both, *negated))
+                let list = vec![value, self.bind(low)?, self.bind(high)?];
+                let (list, _) = self.unify(list, "BETWEEN")?;
+                let [value, low, high] = <[Expr; 3]>::try_from(list)
+                    .expect("three went in")
+                    .map(Box::new);
+                boolean(negate(Expr::Between(value, low, high), *negated))
             }
             ast::Expr::In {
                 expr,
@@ -355,17 +361,19 @@ impl Binder<'_> {
                 else_result,
                 ..
             } => {
-                let operand = operand.as_ref().map(|e| self.bind(e)).transpose()?;
-                let mut tests = Vec::new();
+                // With an operand, the first of these is the operand.
+                let mut tests: Vec<Typed> = Vec::new();
+                if let Some(operand) = operand {
+                    tests.push(self.bind(operand)?);
+                }
                 let mut results = Vec::new();
                 for when in conditions {
-                    tests.push(match &operand {
-                        None => self.bind_condition(&when.condition, "CASE/WHEN")?,
-                        Some(operand) => {
-                            let value = self.bind(&when.condition)?;
-                            let (a, b) = self.pair("=", operand.clone(), value)?;
-                            Expr::Compare(CompareOp::Equal, a, b)
+                    tests.push(match operand {
+                        None => {
+                            let e = self.bind_condition(&when.condition, "CASE/WHEN")?;
+                            Typed::new(e, Type::Bool)
                         }
+                        Some(_) => self.bind(&when.condition)?,
                     });
                     results.push(self.bind(&when.result)?);
                 }
@@ -375,8 +383,14 @@ impl Binder<'_> {
                 });
                 let (mut results, ty) = self.unify(results, "CASE")?;
                 let otherwise = Box::new(results.pop().expect("the else was just added"));
+                let (mut tests, _) = self.unify(tests, "CASE/WHEN")?;
+                let operand = operand.as_ref().map(|_| Box::new(tests.remove(0)));
                 let branches = tests.into_iter().zip(results).collect();
-                Ok(Typed::new(Expr::Case(branches, otherwise), ty))
+                let case = match operand {
+                    None => Expr::Case(branches, otherwise),
+                    Some(operand) => Expr::Switch(operand, branches, otherwise),
+                };
+                Ok(Typed::new(case, ty))
             }
             ast::Expr::Function(function) => self.bind_function(function),
             ast::Expr::Subquery(_)
@@ -386,6 +400,18 @@ impl Binder<'_> {
                 ..
             } => Err(SqlError::unsupported("a subquery")),
             _ => Err(SqlError::unsupported(format!("the expression {ast}"))),
+        }
+    }
+
+    /// Checks the schema in a name such as `public.accounts.id`.
+    pub fn check_schema(&self, schema: Option<&str>) -> Result<(), SqlError> {
+        match (schema, self.table) {
+            (Some(schema), Some(table)) if schema != table.schema() => {
+                let name = &self.table_name;
+                let message = format!("missing FROM-clause entry for table \"{schema}.{name}\"");
+                Err(SqlError::new(code::NO_TABLE, message))
+            }
+            _ => Ok(()),
         }
     }
 

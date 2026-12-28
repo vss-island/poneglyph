@@ -344,10 +344,24 @@ impl Session {
                 "ON CONFLICT DO NOTHING with RETURNING in a transaction",
             ));
         }
+        // Before anything is written, because an error has to mean that nothing was.
+        let mut output = Vec::new();
+        if let Some(returning) = &insert.returning {
+            let now = self.now();
+            for NewRow { values, .. } in &rows {
+                let mut row = Vec::new();
+                for e in &returning.output {
+                    let mut e = e.clone();
+                    e.fill(params, &now);
+                    row.push(e.eval(&|i| values[i].clone())?);
+                }
+                output.push(row);
+            }
+        }
         // Without a transaction, the statement is one by itself.
         let open = self.transaction.get_or_insert_with(|| Open::new(true));
         open.written.insert(insert.table.id);
-        let mut inserted = Vec::new();
+        let count = rows.len();
         for NewRow { write, values } in rows {
             if !insert.skip_existing {
                 open.writes.must_be_new.insert(open.writes.writes.len());
@@ -356,28 +370,17 @@ impl Session {
             let key = insert::describe_key(&insert.table, &values);
             let source = format!("\"{}\" {key}", insert.table.name);
             open.sources.push(Source::Row(source));
-            inserted.push(values);
         }
+        let mut skipped = HashSet::new();
         if alone {
             let receipt = self.commit()?;
-            let mut skipped = receipt.duplicates.iter().map(|d| d.index).peekable();
-            let mut index = 0..;
-            inserted.retain(|_| skipped.next_if_eq(&index.next().unwrap_or(0)).is_none());
+            skipped.extend(receipt.duplicates.iter().map(|d| d.index));
         }
         let Some(returning) = &insert.returning else {
-            return Ok(Outcome::Inserted(inserted.len()));
+            return Ok(Outcome::Inserted(count - skipped.len()));
         };
-        let now = self.now();
-        let mut output = Vec::new();
-        for values in &inserted {
-            let mut row = Vec::new();
-            for e in &returning.output {
-                let mut e = e.clone();
-                e.fill(params, &now);
-                row.push(e.eval(&|i| values[i].clone())?);
-            }
-            output.push(row);
-        }
+        let mut index = 0..;
+        output.retain(|_| index.next().is_some_and(|i| !skipped.contains(&i)));
         Ok(Outcome::Rows {
             tag: "INSERT 0",
             columns: returning.columns.clone(),

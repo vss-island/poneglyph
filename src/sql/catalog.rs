@@ -109,6 +109,13 @@ impl Table {
         self.columns.iter().position(|c| c.name == name)
     }
 
+    pub fn schema(&self) -> &'static str {
+        match self.id {
+            TableId::SchemaTables | TableId::SchemaColumns => "information_schema",
+            TableId::Accounts | TableId::Transfers | TableId::User(_) => "public",
+        }
+    }
+
     fn accounts() -> Self {
         Self {
             id: TableId::Accounts,

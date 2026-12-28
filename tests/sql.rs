@@ -559,6 +559,8 @@ async fn what_is_not_supported_is_refused() {
         "CREATE TEMPORARY TABLE u (a int PRIMARY KEY)",
         "CREATE TABLE u AS SELECT 1",
         "CREATE INDEX i ON t (b)",
+        "SELECT varchar(1) 'abc'",
+        "INSERT INTO t (other.a) VALUES (1)",
         "ALTER TABLE t ADD COLUMN c int",
         "SAVEPOINT x",
         "SET TIME ZONE 'Asia/Kolkata'",
@@ -568,6 +570,20 @@ async fn what_is_not_supported_is_refused() {
         assert_eq!(failure(&client, sql).await.0, "0A000", "{sql}");
     }
     assert_eq!(failure(&client, "CREATE TABLE u (a int)").await.0, "42P16");
+    for (sql, code) in [
+        ("SELECT other.t.a FROM t", "42P01"),
+        ("SELECT other.t.* FROM t", "42P01"),
+        ("SET other.timezone = 'UTC'", "42704"),
+        ("CREATE TABLE u (a int NULL PRIMARY KEY)", "42601"),
+        (
+            "CREATE TABLE u (a int PRIMARY KEY DEFAULT 1 DEFAULT 2)",
+            "42601",
+        ),
+    ] {
+        assert_eq!(failure(&client, sql).await.0, code, "{sql}");
+    }
+    let sql = "SELECT ALL public.t.a, public.t.* FROM public.t";
+    assert_eq!(text(&client, sql).await.unwrap(), "");
     assert_eq!(text(&client, "SELECT count(*) FROM t").await.unwrap(), "0");
     let sql = "SELECT table_name FROM information_schema.tables ORDER BY 1";
     assert_eq!(text(&client, sql).await.unwrap(), "accounts t transfers");
@@ -653,6 +669,21 @@ async fn tables_can_be_made_in_a_transaction() {
     );
 }
 
+#[tokio::test]
+async fn a_failed_returning_inserts_nothing() {
+    let server = Server::start(2);
+    let client = server.connect().await;
+    client
+        .batch_execute("CREATE TABLE t (a int PRIMARY KEY); INSERT INTO t VALUES (2)")
+        .await
+        .unwrap();
+    let sql = "INSERT INTO t VALUES (1), (0) RETURNING 1 / a";
+    assert_eq!(failure(&client, sql).await.0, "22012");
+    assert_eq!(text(&client, "SELECT a FROM t").await.unwrap(), "2");
+    let sql = "INSERT INTO t VALUES (1), (2), (3), (3) ON CONFLICT DO NOTHING RETURNING a * 10";
+    assert_eq!(text(&client, sql).await.unwrap(), "10 30");
+}
+
 /// These would use up the stack if they were just tried.
 #[tokio::test]
 async fn huge_expressions_do_not_stop_the_server() {
@@ -671,6 +702,45 @@ async fn huge_expressions_do_not_stop_the_server() {
         " END".repeat(400)
     );
     let _ = client.simple_query(&cases).await;
+    // Each pair of parentheses is short enough, but not all of them together.
+    let ones = "+1".repeat(900);
+    let nested = (0..40).fold("1".to_string(), |inner, _| format!("({inner}){ones}"));
+    let nested = format!("SELECT {nested}");
+    assert_eq!(failure(&client, &nested).await.0, "54001");
+    let hidden = (0..40).fold("1".to_string(), |inner, _| {
+        format!("coalesce({inner}, 1){ones}")
+    });
+    assert_eq!(
+        failure(&client, &format!("SELECT {hidden}")).await.0,
+        "54001"
+    );
+    let selects = format!("SELECT 1, 1{}", " UNION SELECT 1, 1".repeat(1_000));
+    assert_eq!(failure(&client, &selects).await.0, "54001");
+    let selects = format!("SELECT 1, 1{}", " UNION SELECT 1, 1".repeat(99));
+    assert_eq!(failure(&client, &selects).await.0, "0A000");
+    // These would double in size with every level if the first part were copied.
+    let nest = |levels, before: &str, after: &str| {
+        let whole = |inner, _| format!("{before} ({inner}) {after}");
+        format!("SELECT {}", (0..levels).fold("1 = 1".to_string(), whole))
+    };
+    let between = nest(35, "", "BETWEEN true AND true");
+    assert_eq!(text(&client, &between).await.unwrap(), "t");
+    let branches = format!(
+        "{}WHEN true THEN true END",
+        "WHEN false THEN false ".repeat(9)
+    );
+    let case = nest(20, "CASE", &branches);
+    assert_eq!(text(&client, &case).await.unwrap(), "t");
+    // A shard computes this one.
+    client
+        .batch_execute("CREATE TABLE t (a int PRIMARY KEY); INSERT INTO t VALUES (1)")
+        .await
+        .unwrap();
+    let sql = format!("SELECT a FROM t WHERE a{} = 991", "+1".repeat(990));
+    assert_eq!(text(&client, &sql).await.unwrap(), "1");
+    let columns = vec!["1"; 1_665].join(",");
+    let sql = format!("SELECT {columns}");
+    assert_eq!(failure(&client, &sql).await.0, "54011");
     let list = vec!["1"; 50_000].join(",");
     let sql = format!("SELECT 2 IN ({list})");
     assert_eq!(text(&client, &sql).await.unwrap(), "f");

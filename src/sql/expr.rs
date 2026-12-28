@@ -32,7 +32,11 @@ pub(crate) enum Expr {
         pattern: Box<Expr>,
         ignore_case: bool,
     },
+    /// Whether a value lies between two others. It is computed only once.
+    Between(Box<Expr>, Box<Expr>, Box<Expr>),
     Case(Vec<(Expr, Expr)>, Box<Expr>),
+    /// `CASE x WHEN …`, which compares `x` with the first part of each branch.
+    Switch(Box<Expr>, Vec<(Expr, Expr)>, Box<Expr>),
     Coalesce(Vec<Expr>),
     Call(Function, Vec<Expr>),
 }
@@ -97,6 +101,19 @@ impl Expr {
                 e.visit(f);
                 list.iter_mut().for_each(|e| e.visit(f));
             }
+            Self::Between(e, low, high) => {
+                e.visit(f);
+                low.visit(f);
+                high.visit(f);
+            }
+            Self::Switch(operand, branches, otherwise) => {
+                operand.visit(f);
+                for (value, result) in branches {
+                    value.visit(f);
+                    result.visit(f);
+                }
+                otherwise.visit(f);
+            }
             Self::Case(branches, otherwise) => {
                 for (condition, result) in branches {
                     condition.visit(f);
@@ -145,12 +162,15 @@ impl Expr {
             Self::Column(index) => row(*index),
             Self::Cast(e, from, to) => e.eval(row)?.cast(*from, *to)?,
             Self::Arith(op, a, b, ty) => arith(*op, a.eval(row)?, b.eval(row)?, *ty)?,
-            Self::Compare(op, a, b) => {
-                let (a, b) = (a.eval(row)?, b.eval(row)?);
-                if a.is_null() || b.is_null() {
-                    Value::Null
-                } else {
-                    Value::Bool(op.holds(a.order(&b)))
+            Self::Compare(op, a, b) => op.compare(&a.eval(row)?, &b.eval(row)?),
+            Self::Between(e, low, high) => {
+                let value = e.eval(row)?;
+                match CompareOp::GreaterOrEqual.compare(&value, &low.eval(row)?) {
+                    Value::Bool(false) => Value::Bool(false),
+                    above => match CompareOp::LessOrEqual.compare(&value, &high.eval(row)?) {
+                        Value::Bool(true) => above,
+                        below => below,
+                    },
                 }
             }
             Self::And(a, b) => match a.eval(row)? {
@@ -214,6 +234,16 @@ impl Expr {
                 }
                 otherwise.eval(row)?
             }
+            Self::Switch(operand, branches, otherwise) => {
+                let operand = operand.eval(row)?;
+                for (value, result) in branches {
+                    let same = CompareOp::Equal.compare(&operand, &value.eval(row)?);
+                    if same == Value::Bool(true) {
+                        return result.eval(row);
+                    }
+                }
+                otherwise.eval(row)?
+            }
             Self::Coalesce(list) => {
                 for e in list {
                     let value = e.eval(row)?;
@@ -237,6 +267,14 @@ impl Expr {
 }
 
 impl CompareOp {
+    /// Compares two values of the same type. The result is null if one of them is.
+    fn compare(self, a: &Value, b: &Value) -> Value {
+        if a.is_null() || b.is_null() {
+            return Value::Null;
+        }
+        Value::Bool(self.holds(a.order(b)))
+    }
+
     fn holds(self, order: Ordering) -> bool {
         match self {
             Self::Equal => order.is_eq(),
@@ -276,10 +314,10 @@ fn arith(op: ArithOp, a: Value, b: Value, ty: Type) -> Result<Value, SqlError> {
                     (a * b).with_scale_round(scale.min(MAX_SCALE), RoundingMode::HalfUp)
                 }
                 ArithOp::Divide => divide(&a, &b),
+                // Not by way of `/`, which rounds to 100 digits.
                 ArithOp::Modulo => {
-                    let whole = (&a / &b).with_scale_round(0, RoundingMode::Down);
-                    let scale = b.fractional_digit_count();
-                    add(a, -(whole * b).with_scale(scale))
+                    let scale = a.fractional_digit_count().max(b.fractional_digit_count());
+                    (a % b).with_scale(scale)
                 }
             };
             Ok(Value::Numeric(check_numeric(result)?))
@@ -415,6 +453,8 @@ mod tests {
             ("0.000", Multiply, "7.0", "0.0000"),
             ("0.001", Modulo, "1.00000", "0.00100"),
             ("-7", Modulo, "3.0", "-1.0"),
+            ("1e130", Modulo, "7", "4"),
+            ("1e120", Modulo, "0.3", "0.1"),
         ] {
             let [x, y] = [a, b].map(|n| Value::parse(n, Type::Numeric).unwrap());
             let result = arith(op, x, y, Type::Numeric).unwrap();

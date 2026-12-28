@@ -30,14 +30,11 @@ use pgwire::messages::response::{EmptyQueryResponse, TransactionStatus};
 use pgwire::messages::simplequery::Query;
 use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
 
+use crate::actor::STACK_SIZE;
 use crate::sql::error::{SqlError, code};
 use crate::sql::session::{Outcome, Prepared, Session, Status};
 use crate::sql::value::{Type, Value};
 use crate::sql::{Database, SERVER_VERSION};
-
-/// Statements run on threads of this size. Handling an expression takes stack space for each level
-/// of nesting.
-const STACK_SIZE: usize = 16 << 20;
 
 /// Answers Postgres clients until the process ends. Returns only if it can't start.
 ///

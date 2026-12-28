@@ -12,6 +12,7 @@ use sqlparser::ast::{
     TableFactor, TransactionAccessMode, TransactionIsolationLevel, TransactionMode,
 };
 use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
@@ -114,24 +115,49 @@ pub(crate) fn parse(sql: &str) -> Result<Vec<Sql>, SqlError> {
 /// The parser nests each term in the next. Handling one takes stack space for every level, and
 /// running out would end the whole process. It limits parentheses itself, but not this.
 fn check_depth<'a>(tokens: impl Iterator<Item = &'a Token>) -> Result<(), SqlError> {
-    const MAX_TOKENS: usize = 2_000;
-    // The number of tokens since the last comma, for each open parenthesis.
-    let mut open = vec![0];
+    const MAX_DEPTH: usize = 2_000;
+    // One level of these takes far more stack space, and none of them can run yet anyway.
+    // `SELECT 1, 1 UNION SELECT 1, 1 UNION …` nests too, and commas don't end that.
+    const MAX_SELECTS: usize = 100;
+
+    /// How deep a list in parentheses can be nested. One token adds at most one level.
+    #[derive(Default)]
+    struct List {
+        /// Of the item that is being read, including what is in parentheses in it.
+        item: usize,
+        /// Of the deepest item before it.
+        deepest: usize,
+    }
+    let mut open = vec![List::default()];
+    let mut depth = 0; // The sum of the items that are being read.
+    let mut selects = 0;
     for token in tokens {
+        let mut levels = 1;
         match token {
             Token::Whitespace(_) => continue,
-            Token::LParen | Token::LBracket => open.push(0),
+            Token::LParen | Token::LBracket => open.push(List::default()),
             Token::RParen | Token::RBracket if open.len() > 1 => {
-                open.pop();
+                // In `(1+1)+1`, what was in the parentheses is nested in what follows.
+                let list = open.pop().expect("just checked");
+                depth -= list.item;
+                levels += list.item.max(list.deepest);
             }
-            Token::Comma => *open.last_mut().expect("never empty") = 0,
-            Token::SemiColon => open = vec![0],
+            Token::Comma => {
+                let list = open.last_mut().expect("never empty");
+                depth -= list.item;
+                list.deepest = list.deepest.max(std::mem::take(&mut list.item));
+            }
+            Token::SemiColon => {
+                open = vec![List::default()];
+                (depth, selects) = (0, 0);
+            }
+            Token::Word(word) if word.keyword == Keyword::SELECT => selects += 1,
             _ => {}
         }
-        let count = open.last_mut().expect("never empty");
-        *count += 1;
-        if *count > MAX_TOKENS {
-            let message = format!("an expression has more than {MAX_TOKENS} parts");
+        open.last_mut().expect("never empty").item += levels;
+        depth += levels;
+        if depth > MAX_DEPTH || selects > MAX_SELECTS {
+            let message = format!("an expression has more than {MAX_DEPTH} parts");
             return Err(SqlError::new(code::TOO_COMPLEX, message)
                 .hint("Use IN with a list instead of many conditions with OR."));
         }
@@ -276,7 +302,10 @@ fn plan_set(set: &ast::Set) -> Result<Plan, SqlError> {
             variable,
             values,
             ..
-        } => (split_name(variable)?.1, values.as_slice()),
+        } => match split_name(variable)? {
+            (None, name) => (name, values.as_slice()),
+            (Some(_), _) => return Err(no_setting(&variable.to_string())),
+        },
         ast::Set::SetTimeZone { value, .. } => ("timezone".into(), std::slice::from_ref(value)),
         ast::Set::SetNames {
             charset_name,
@@ -384,13 +413,15 @@ fn plan_query(
         return Err(SqlError::unsupported(format!("SELECT {lock}"))
             .hint("Balance limits are checked when a transfer posts, so no lock is needed."));
     }
-    if select.distinct.is_some() {
+    // ALL is what happens without DISTINCT.
+    if !matches!(select.distinct, None | Some(ast::Distinct::All)) {
         return Err(SqlError::unsupported("SELECT DISTINCT").hint("Use GROUP BY."));
     }
     let mut understood = blank_query("SELECT 1");
     understood.order_by.clone_from(&query.order_by);
     understood.limit_clause.clone_from(&query.limit_clause);
     if let SetExpr::Select(s) = &mut *understood.body {
+        s.distinct.clone_from(&select.distinct);
         s.projection.clone_from(&select.projection);
         s.from.clone_from(&select.from);
         s.selection.clone_from(&select.selection);
@@ -565,10 +596,18 @@ fn plan_from(from: &TableFactor, catalog: &Catalog) -> Result<(Arc<Table>, Strin
     Ok((table, table_alias.unwrap_or(name)))
 }
 
+/// The most columns of a result, as in Postgres. The protocol counts them in 16 bits.
+const MAX_OUTPUT: usize = 1_664;
+/// The most columns of a table, as in Postgres.
+const MAX_COLUMNS: usize = 1_600;
+
 /// Replaces `*` with the columns it stands for, and names every column.
 fn expand_wildcards(items: &[SelectItem], binder: &Binder) -> Result<Vec<(Ast, String)>, SqlError> {
     let mut result = Vec::new();
     for item in items {
+        if result.len() > MAX_OUTPUT {
+            break; // The rest would only take memory.
+        }
         let wildcard = match item {
             SelectItem::UnnamedExpr(e) => {
                 result.push((e.clone(), column_name(e)));
@@ -582,7 +621,10 @@ fn expand_wildcards(items: &[SelectItem], binder: &Binder) -> Result<Vec<(Ast, S
             SelectItem::QualifiedWildcard(
                 ast::SelectItemQualifiedWildcardKind::ObjectName(name),
                 options,
-            ) if split_name(name)?.1 == binder.table_name => options,
+            ) if split_name(name)?.1 == binder.table_name => {
+                binder.check_schema(split_name(name)?.0.as_deref())?;
+                options
+            }
             _ => return Err(SqlError::unsupported(item)),
         };
         if *wildcard != ast::WildcardAdditionalOptions::default() {
@@ -596,6 +638,10 @@ fn expand_wildcards(items: &[SelectItem], binder: &Binder) -> Result<Vec<(Ast, S
             let name = Ident::with_quote('"', c.name.clone());
             result.push((Ast::Identifier(name), c.name.clone()));
         }
+    }
+    if result.len() > MAX_OUTPUT {
+        let message = format!("a result can have at most {MAX_OUTPUT} columns");
+        return Err(SqlError::new(code::TOO_MANY_COLUMNS, message));
     }
     Ok(result)
 }
@@ -705,7 +751,9 @@ fn plan_insert(
     // The table's column for each value of a row.
     let mut targets = Vec::new();
     for column in &insert.columns {
-        let column = split_name(column)?.1;
+        let (None, column) = split_name(column)? else {
+            return Err(SqlError::unsupported(format!("the column name {column}")));
+        };
         let index = table.column(&column).ok_or_else(|| {
             let message = format!("column \"{column}\" of relation \"{name}\" does not exist");
             SqlError::new(code::NO_COLUMN, message)
@@ -895,6 +943,10 @@ fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlError> {
     check_name(&name)?;
     let bad = |message: String| SqlError::new(code::BAD_TABLE, message);
 
+    if create.columns.len() > MAX_COLUMNS {
+        let message = format!("a table can have at most {MAX_COLUMNS} columns");
+        return Err(SqlError::new(code::TOO_MANY_COLUMNS, message));
+    }
     let mut columns: Vec<Column> = Vec::new();
     let mut keys: Vec<Vec<usize>> = Vec::new();
     for def in &create.columns {
@@ -913,6 +965,19 @@ fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlError> {
             default: None,
             generated: false,
         };
+        let has = |wanted: fn(&ColumnOption) -> bool| {
+            def.options.iter().filter(|o| wanted(&o.option)).count()
+        };
+        let nulls = has(|o| matches!(o, ColumnOption::Null));
+        let not_nulls = has(|o| matches!(o, ColumnOption::NotNull | ColumnOption::PrimaryKey(_)));
+        if nulls > 0 && not_nulls > 0 {
+            let message = format!("conflicting NULL/NOT NULL for column \"{}\"", new.name);
+            return Err(SqlError::new(code::SYNTAX, message));
+        }
+        if has(|o| matches!(o, ColumnOption::Default(_))) > 1 {
+            let message = format!("multiple default values for column \"{}\"", new.name);
+            return Err(SqlError::new(code::SYNTAX, message));
+        }
         for option in &def.options {
             match &option.option {
                 ColumnOption::Null => {}
