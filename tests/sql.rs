@@ -1064,12 +1064,33 @@ async fn joins_that_are_too_large_are_refused() {
     assert_eq!(text(&client, sql).await.unwrap(), "2999|0");
     let sql = "SELECT x.a, y.a FROM t x, t y LIMIT 7";
     assert_eq!(text(&client, sql).await.unwrap().split(' ').count(), 7);
-    for sql in [
-        "SELECT x.a, y.a FROM t x, t y",
-        "SELECT count(*) FROM t x, t y, t z",
+    // The rows of the result need too much memory, and those on the way are too many.
+    for (sql, state) in [
+        ("SELECT x.a, y.a FROM t x, t y", "53200"),
+        ("SELECT count(*) FROM t x, t y GROUP BY x.a, y.a", "53200"),
+        ("SELECT count(*) FROM t x, t y, t z", "54000"),
     ] {
-        assert_eq!(failure(&client, sql).await.0, "54000", "{sql}");
+        assert_eq!(failure(&client, sql).await.0, state, "{sql}");
     }
+
+    // Few rows can be large too, wherever they are kept.
+    let sql = format!(
+        "CREATE TABLE big (b int PRIMARY KEY, s text); INSERT INTO big VALUES (1, '{}')",
+        "x".repeat(200_000)
+    );
+    client.batch_execute(&sql).await.unwrap();
+    for sql in [
+        "SELECT s, s FROM t, big",
+        "SELECT s FROM t, big ORDER BY lower(s), a",
+        "SELECT a, min(s), max(s) FROM t, big GROUP BY a",
+        "SELECT count(*) FROM t, big GROUP BY a, s, lower(s)",
+    ] {
+        let state = failure(&client, sql).await.0;
+        assert_eq!(state, "53200", "{sql}");
+    }
+    // What a query has used is free again after it, also if it has failed.
+    let sql = "SELECT a, length(s) FROM t, big ORDER BY 1 DESC LIMIT 1";
+    assert_eq!(text(&client, sql).await.unwrap(), "2999|200000");
 
     let tables = |n: usize| (0..n).map(|n| format!("t t{n}")).collect::<Vec<_>>();
     let sql = format!(
@@ -1079,6 +1100,12 @@ async fn joins_that_are_too_large_are_refused() {
             .replacen(" USING (a)", "", 1)
     );
     assert_eq!(text(&client, &sql).await.unwrap(), "3000");
+    // Each of these names stands for 100 columns.
+    let sql = sql.replace(
+        "count(*)",
+        &format!("coalesce({})", ["a"; 20_000].join(",")),
+    );
+    assert_eq!(failure(&client, &sql).await.0, "54001");
     let sql = format!("SELECT 1 FROM {}", tables(101).join(","));
     assert_eq!(failure(&client, &sql).await.0, "54001");
 }

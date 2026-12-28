@@ -59,7 +59,13 @@ pub(crate) struct Grouping {
 pub(crate) struct Scope {
     /// What the commas in FROM separate.
     pub items: Vec<Item>,
+    /// How many columns the merged ones have become so far.
+    expanded: usize,
 }
+
+/// A merged column of full joins stands for one column of each table. So a short name can become
+/// something long, and a long query with many of them would need more memory than there is.
+const MAX_EXPANDED: usize = 100_000;
 
 /// Tables that are joined with each other.
 #[derive(Clone, Default)]
@@ -83,23 +89,27 @@ pub(crate) struct NamedTable {
 pub(crate) struct Merged {
     pub name: String,
     pub value: ast::Expr,
+    /// The number of columns in `value`.
+    pub size: usize,
     /// The positions of the columns that can only be reached with the name of their table.
     pub hidden: Vec<usize>,
 }
 
 impl Scope {
+    pub fn new(items: Vec<Item>) -> Self {
+        Self { items, expanded: 0 }
+    }
+
     pub fn of(name: &str, table: &Arc<Table>) -> Self {
         let table = NamedTable {
             name: name.into(),
             table: table.clone(),
             first: 0,
         };
-        Self {
-            items: vec![Item {
-                tables: vec![table],
-                merged: Vec::new(),
-            }],
-        }
+        Self::new(vec![Item {
+            tables: vec![table],
+            merged: Vec::new(),
+        }])
     }
 
     pub fn tables(&self) -> impl Iterator<Item = &NamedTable> {
@@ -123,7 +133,7 @@ impl Scope {
 }
 
 pub(crate) enum Found<'a> {
-    Merged(&'a ast::Expr),
+    Merged(&'a Merged),
     /// A table and the position of the column in it.
     Column(&'a NamedTable, usize),
 }
@@ -139,7 +149,7 @@ impl Item {
             let index = t.table.column(name)?;
             (!self.is_hidden(t.first + index)).then_some(Found::Column(t, index))
         });
-        merged.map(|m| Found::Merged(&m.value)).chain(columns)
+        merged.map(Found::Merged).chain(columns)
     }
 }
 
@@ -529,8 +539,13 @@ impl Binder<'_> {
             }
             None => self.scope.find(&name)?,
         };
-        if let Some(Found::Merged(value)) = found {
-            let value = value.clone();
+        if let Some(Found::Merged(merged)) = found {
+            let (value, size) = (merged.value.clone(), merged.size);
+            self.scope.expanded += size;
+            if self.scope.expanded > MAX_EXPANDED {
+                let message = format!("the query uses \"{name}\" of USING too often");
+                return Err(SqlError::new(code::TOO_COMPLEX, message));
+            }
             return self.bind(&value);
         }
         let Some(Found::Column(table, index)) = found else {

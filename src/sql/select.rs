@@ -2,6 +2,7 @@
 //! can on its own, and the results are then put together.
 
 use std::cmp::Ordering;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -12,6 +13,7 @@ use super::bind::{Aggregate, AggregateKind};
 use super::catalog::{Table, TableId, decode_row};
 use super::error::{SqlError, code};
 use super::expr::{CompareOp, Expr, Row, add, divide};
+use super::memory::{Meter, Reserved, size_of_values};
 use super::plan::{Order, Select, SortKey, Source};
 use super::value::{Type, Value, check_numeric, integer, out_of_range};
 use super::{Database, join, read_error};
@@ -59,6 +61,7 @@ impl Access {
 pub(super) struct Lookup {
     pub columns: Vec<usize>,
     pub keys: Vec<Vec<Value>>,
+    pub _memory: Reserved,
 }
 
 /// A shard's part of a SELECT.
@@ -72,6 +75,11 @@ pub(crate) struct Scan {
     needed: Option<usize>,
     /// Leaves out what was posted after this time.
     at: u64,
+    /// Whether the result counts as memory of a join.
+    is_limited: bool,
+    /// Where it counts. A scan from another node has none, and is limited by itself.
+    #[serde(skip)]
+    memory: Option<Meter>,
 }
 
 /// `now` is the time at which the transaction started.
@@ -107,7 +115,7 @@ pub(crate) fn run(
             vec![join::run(db, &mut select, joined, needed)?]
         }
         _ if select.tables.is_empty() => {
-            let mut part = Part::new(&select, needed);
+            let mut part = Part::new(&select, needed, None);
             part.add(&no_columns)?;
             vec![part.finish()]
         }
@@ -128,17 +136,19 @@ pub(crate) fn run(
 
 /// Runs a SELECT from one table on the shards that have its rows, and returns their parts.
 ///
-/// A join reads all its tables at one time, which is `at`.
+/// A join reads all its tables at one time, and counts the memory that they need.
 pub(super) fn fetch(
     db: &Database,
     select: &Arc<Select>,
     needed: Option<usize>,
     lookup: Option<&Lookup>,
-    at: Option<u64>,
+    join: Option<(u64, &Meter)>,
 ) -> Result<Vec<PartResult>, SqlError> {
+    let (at, memory) = join.unzip();
     let Source { table, at: past } = &select.tables[0];
     if matches!(table.id, TableId::SchemaTables | TableId::SchemaColumns) {
-        let mut part = Part::new(select, needed);
+        let reserved = memory.map(|m| m.reserve(0)).transpose()?;
+        let mut part = Part::new(select, needed, reserved);
         if db.has_other_nodes {
             db.reload_catalog().map_err(read_error)?;
         }
@@ -184,6 +194,8 @@ pub(super) fn fetch(
             accesses,
             needed,
             at: read_at,
+            is_limited: memory.is_some(),
+            memory: memory.cloned(),
         };
         (shard, Question::Scan(Arc::new(scan)))
     });
@@ -250,7 +262,7 @@ fn choose_accesses(table: &Table, filter: Option<&Expr>, lookup: Option<&Lookup>
     let mut known = Known::new(table, filter);
     let own = known.access(table);
     let lookup = lookup.filter(|_| own.is_large());
-    let Some(Lookup { columns, keys }) = lookup else {
+    let Some(Lookup { columns, keys, .. }) = lookup else {
         return vec![own];
     };
     let mut accesses = Vec::new();
@@ -437,7 +449,12 @@ impl Scan {
 
     /// Runs on a shard's thread.
     pub fn run(&self, state: &State) -> Result<PartResult, SqlError> {
-        let mut part = Part::new(&self.select, self.needed);
+        let memory = if self.is_limited {
+            Some(self.memory.clone().unwrap_or_default().reserve(0)?)
+        } else {
+            None
+        };
+        let mut part = Part::new(&self.select, self.needed, memory);
         for access in &self.accesses {
             if self.add(state, access, &mut part)?.is_full() {
                 break;
@@ -581,6 +598,8 @@ pub(super) struct Part<'a> {
     is_ordered: bool,
     rows: Vec<Sortable>,
     groups: Groups,
+    /// For joins, the size of the result.
+    memory: Option<Reserved>,
 }
 
 #[derive(PartialEq)]
@@ -597,13 +616,14 @@ impl Progress {
 }
 
 impl<'a> Part<'a> {
-    pub fn new(select: &'a Select, needed: Option<usize>) -> Self {
+    pub fn new(select: &'a Select, needed: Option<usize>, memory: Option<Reserved>) -> Self {
         Self {
             select,
             needed,
             is_ordered: false,
             rows: Vec::new(),
             groups: HashMap::new(),
+            memory,
         }
     }
 
@@ -624,14 +644,28 @@ impl<'a> Part<'a> {
         if let Some(grouping) = &self.select.grouping {
             let key = grouping.keys.iter().map(|e| e.eval(row));
             let key = key.collect::<Result<Vec<_>, _>>()?;
-            let totals = self.groups.entry(key).or_insert_with(|| {
-                let totals = grouping.aggregates.iter().map(Total::new);
-                totals.collect()
-            });
+            let totals = match self.groups.entry(key) {
+                Entry::Occupied(e) => e.into_mut(),
+                Entry::Vacant(e) => {
+                    if let Some(memory) = &mut self.memory {
+                        // The table of groups can be half empty.
+                        let entry = 2 * size_of::<(Vec<Value>, Vec<Total>)>();
+                        let totals = grouping.aggregates.len() * size_of::<Total>();
+                        memory.grow(entry + size_of_values(e.key()) + totals)?;
+                    }
+                    e.insert(grouping.aggregates.iter().map(Total::new).collect())
+                }
+            };
             for (total, aggregate) in totals.iter_mut().zip(&grouping.aggregates) {
                 match &aggregate.arg {
                     None => total.add(Value::Bool(true))?,
-                    Some(arg) => total.add(arg.eval(row)?)?,
+                    Some(arg) => {
+                        let before = total.size_of_best();
+                        total.add(arg.eval(row)?)?;
+                        if let Some(memory) = &mut self.memory {
+                            memory.grow(total.size_of_best().saturating_sub(before))?;
+                        }
+                    }
                 }
             }
             return Ok(Progress::More);
@@ -641,7 +675,11 @@ impl<'a> Part<'a> {
         if !sorted && is_full(&self.rows) {
             return Ok(Progress::Full); // For LIMIT 0
         }
-        self.rows.push(sortable(self.select, row)?);
+        let row = sortable(self.select, row)?;
+        if let Some(memory) = &mut self.memory {
+            memory.grow(size_of_row(&row))?;
+        }
+        self.rows.push(row);
         // Now and then, drop the rows that are too late in the order to be in the result.
         if sorted
             && self
@@ -649,6 +687,9 @@ impl<'a> Part<'a> {
                 .is_some_and(|n| self.rows.len() / 2 > n.max(1_000))
         {
             sort(&self.select.order, &mut self.rows, self.needed);
+            if let Some(memory) = &mut self.memory {
+                memory.shrink_to(self.rows.iter().map(size_of_row).sum());
+            }
         }
         Ok(if !sorted && is_full(&self.rows) {
             Progress::Full
@@ -667,6 +708,7 @@ impl<'a> Part<'a> {
         PartResult {
             rows: self.rows,
             groups: self.groups,
+            memory: self.memory,
         }
     }
 }
@@ -676,11 +718,20 @@ impl<'a> Part<'a> {
 pub(crate) struct PartResult {
     rows: Vec<Sortable>,
     groups: Groups,
+    /// Not set for what another node has sent.
+    #[serde(skip)]
+    memory: Option<Reserved>,
 }
 
 impl PartResult {
-    pub fn into_rows(self) -> Result<Vec<Vec<Value>>, SqlError> {
-        self.rows.into_iter().map(|(_, output)| output).collect()
+    /// Returns the rows, and the memory that they count for in a join.
+    pub fn into_rows(self, meter: &Meter) -> Result<(Vec<Vec<Value>>, Reserved), SqlError> {
+        let memory = match self.memory {
+            Some(memory) => memory,
+            None => meter.reserve(self.rows.iter().map(size_of_row).sum())?,
+        };
+        let rows = self.rows.into_iter().map(|(_, output)| output);
+        Ok((rows.collect::<Result<_, _>>()?, memory))
     }
 }
 
@@ -694,6 +745,12 @@ fn sortable(select: &Select, row: Row) -> Result<Sortable, SqlError> {
         (SortKey::Output(index), Err(_)) => select.output[*index].eval(row),
     });
     Ok((order.collect::<Result<_, _>>()?, output))
+}
+
+/// The memory of a row in a list, which can be half empty.
+fn size_of_row((order, output): &Sortable) -> usize {
+    let output = output.as_ref().map_or(0, |values| size_of_values(values));
+    2 * size_of::<Sortable>() + size_of_values(order) + output
 }
 
 fn sort(order: &[Order], rows: &mut Vec<Sortable>, needed: Option<usize>) {
@@ -727,14 +784,16 @@ fn merge(
 ) -> Result<Vec<Vec<Value>>, SqlError> {
     let mut rows = Vec::new();
     let mut groups = Groups::new();
+    let mut memory = None; // A join has only one part.
     for part in parts {
+        memory = memory.or(part.memory);
         rows.extend(part.rows);
         for (key, totals) in part.groups {
             match groups.entry(key) {
-                std::collections::hash_map::Entry::Vacant(e) => {
+                Entry::Vacant(e) => {
                     e.insert(totals);
                 }
-                std::collections::hash_map::Entry::Occupied(mut e) => {
+                Entry::Occupied(mut e) => {
                     for (total, other) in e.get_mut().iter_mut().zip(totals) {
                         total.merge(other)?;
                     }
@@ -758,7 +817,11 @@ fn merge(
             {
                 continue;
             }
-            rows.push(sortable(select, &row)?);
+            let row = sortable(select, &row)?;
+            if let Some(memory) = &mut memory {
+                memory.grow(size_of_row(&row))?;
+            }
+            rows.push(row);
         }
     }
     sort(&select.order, &mut rows, needed);
@@ -838,6 +901,12 @@ impl Total {
         {
             self.best = Some(value);
         }
+    }
+
+    fn size_of_best(&self) -> usize {
+        self.best
+            .as_ref()
+            .map_or(0, |v| size_of_values(std::slice::from_ref(v)))
     }
 
     fn merge(&mut self, other: Self) -> Result<(), SqlError> {

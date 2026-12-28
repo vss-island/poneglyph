@@ -43,6 +43,7 @@ pub(crate) mod code {
     pub const NO_SETTING: &str = "42704";
     pub const PROTOCOL: &str = "08P01";
     pub const OUTCOME_UNKNOWN: &str = "08007";
+    pub const OUT_OF_MEMORY: &str = "53200";
     pub const TOO_LARGE: &str = "54000";
     pub const TOO_MANY_COLUMNS: &str = "54011";
     pub const TOO_COMPLEX: &str = "54001";

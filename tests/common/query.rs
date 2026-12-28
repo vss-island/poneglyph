@@ -204,7 +204,12 @@ impl<'a> Generator<'a> {
             return table.into();
         }
         let mut from = format!("{table} AS t0");
-        for n in 1..=1 + self.rng.below(2) {
+        // Four tables without equal values between them would be too many rows.
+        let more = match self.rng.one_in(4) {
+            true => 3,
+            false => 1 + self.rng.below(2),
+        };
+        for n in 1..=more {
             let kind = self
                 .rng
                 .pick(&["JOIN", "JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"]);
@@ -228,7 +233,7 @@ impl<'a> Generator<'a> {
                     from += &format!(" {kind} {table} AS t{n} USING ({columns})");
                     continue;
                 }
-                1 => {
+                1 if more < 3 => {
                     from += &format!(", {table} AS t{n}");
                     continue;
                 }
@@ -236,7 +241,7 @@ impl<'a> Generator<'a> {
                 2 | 3 if kind != "FULL JOIN" => {
                     let condition = self.condition(1);
                     // Once in a while without any equal values.
-                    if self.rng.one_in(4) {
+                    if more < 3 && self.rng.one_in(4) {
                         on.clear();
                     }
                     on.push(condition);

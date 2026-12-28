@@ -254,8 +254,9 @@ the shard that has the answer. The transfers of one account come from its histor
 - A search without `id = …` or an account in its condition looks at every row, and the shard does
   nothing else meanwhile. The whole result is built in memory.
 - A join keeps what it needs of its tables in memory. It is refused if that is more than 5 million rows
-  from one table, if it has more rows than that, or if it would compare more than a billion pairs. It
-  needs all nodes, even if its rows are on one.
+  from one table, if it has more rows than that, or if it would compare more than a billion pairs. All
+  joins that run on a node can use about 1 GiB together, and one that needs more is refused. A join needs
+  all nodes, even if its rows are on one.
 - Text is sorted by its bytes.
 - Several statements in one message are one transaction, as in Postgres, except that a
   `CREATE TABLE` at the start takes effect at once. Statements that a driver sends in a pipeline

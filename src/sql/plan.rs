@@ -679,7 +679,7 @@ fn plan_from(
             },
         });
     }
-    Ok((tables, all, Scope { items }))
+    Ok((tables, all, Scope::new(items)))
 }
 
 /// Adds a table to those that it is joined with. Returns the condition.
@@ -710,9 +710,7 @@ fn plan_join(
             // It can use the tables that are joined here, but not others in FROM.
             let mut binder = Binder {
                 params,
-                scope: Scope {
-                    items: vec![names.clone()],
-                },
+                scope: Scope::new(vec![names.clone()]),
                 grouping: None,
             };
             let on = binder.bind_condition(condition, "JOIN/ON")?;
@@ -745,9 +743,9 @@ fn plan_join(
             SqlError::new(code::NO_COLUMN, message)
         };
         let mut found = names.find(&name);
-        let (left, mut hidden) = match found.next().ok_or_else(|| missing("left"))? {
-            Found::Merged(value) => (value.clone(), Vec::new()),
-            Found::Column(t, index) => (qualified(&t.name, &name), vec![t.first + index]),
+        let (left, size, mut hidden) = match found.next().ok_or_else(|| missing("left"))? {
+            Found::Merged(m) => (m.value.clone(), m.size, Vec::new()),
+            Found::Column(t, index) => (qualified(&t.name, &name), 1, vec![t.first + index]),
         };
         if found.next().is_some() {
             let message =
@@ -771,7 +769,7 @@ fn plan_join(
         both.tables.push(table.clone());
         let mut binder = Binder {
             params,
-            scope: Scope { items: vec![both] },
+            scope: Scope::new(vec![both]),
             grouping: None,
         };
         let sides = vec![binder.bind(&left)?, binder.bind(&right)?];
@@ -788,9 +786,16 @@ fn plan_join(
         merged.push(Merged {
             name,
             value: match kind {
+                // Equal numbers can look different, such as 1 and 1.00. Postgres shows the one that
+                // has the type already.
+                JoinKind::Inner if types[0] != Some(ty) && types[1] == Some(ty) => right,
                 JoinKind::Inner | JoinKind::Left => left,
                 JoinKind::Right => right,
                 JoinKind::Full => coalesce(left, right),
+            },
+            size: match kind {
+                JoinKind::Full => size + 1,
+                _ => size,
             },
             hidden,
         });

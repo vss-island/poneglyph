@@ -6,21 +6,23 @@
 //! So `orders JOIN transfers ON transfers.id = orders.transfer WHERE orders.id = …` reads two rows,
 //! however many there are.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::bind::Aggregate;
 use super::error::{SqlError, code};
 use super::expr::{CompareOp, Expr};
+use super::memory::{Reserved, size_of_values};
 use super::plan::{JoinKind, Joined, OutputColumn, Select, SortKey, Source};
 use super::select::{self, Lookup, Part, PartResult, Progress};
 use super::value::Value;
 use super::{Database, read_error};
 
-/// The most rows that a join reads from one table, puts together on the way, or returns. They are all in
-/// memory, and running out of that would end the whole process.
+/// The most rows that a join reads from one table, puts together on the way, or returns. Wide rows
+/// reach the limit in `memory.rs` before.
 const MAX_ROWS: usize = 5_000_000;
-/// The most pairs of rows that one join compares. Nobody can stop a query that takes for ever.
+/// The most pairs of rows that one query compares. Nobody can stop a query that takes for ever.
 const MAX_PAIRS: u64 = 1_000_000_000;
 /// With more keys than this, it is faster to read the whole table.
 const MAX_KEYS: usize = 10_000;
@@ -58,7 +60,7 @@ pub(super) fn run(
     }
 
     let last = join.prepare(node, None)?;
-    let mut part = Part::new(select, needed);
+    let mut part = Part::new(select, needed, Some(db.join_memory.reserve(0)?));
     join.perform(last, &mut |row| {
         let progress = part.add(&|i| join.value(row, i))?;
         if part.len() > MAX_ROWS {
@@ -163,6 +165,7 @@ struct Rows {
     /// The number of tables in the query.
     width: usize,
     cells: Vec<u32>,
+    memory: Reserved,
 }
 
 /// In a row, for a table that isn't in it or has no partner. This is the largest number, so the
@@ -170,6 +173,11 @@ struct Rows {
 const NONE: u32 = u32::MAX;
 
 impl Rows {
+    /// Makes sure that there is memory for more rows. The list can be half empty.
+    fn reserve(&mut self, count: usize) -> Result<(), SqlError> {
+        self.memory.grow(2 * count * self.width * size_of::<u32>())
+    }
+
     fn len(&self) -> usize {
         self.cells.len() / self.width
     }
@@ -209,6 +217,7 @@ struct Table {
     /// For each column its position in `rows`, if the query needs it.
     places: Vec<Option<usize>>,
     rows: Vec<Vec<Value>>,
+    memory: Vec<Reserved>,
 }
 
 struct Join<'a> {
@@ -218,6 +227,8 @@ struct Join<'a> {
     tables: Vec<Table>,
     /// The table of each column.
     owners: Vec<usize>,
+    /// How many pairs of rows it has compared.
+    pairs: Cell<u64>,
 }
 
 impl<'a> Join<'a> {
@@ -234,6 +245,7 @@ impl<'a> Join<'a> {
                 first,
                 places: vec![None; count],
                 rows: Vec::new(),
+                memory: Vec::new(),
             });
         }
         Ok(Self {
@@ -241,6 +253,7 @@ impl<'a> Join<'a> {
             at,
             tables,
             owners,
+            pairs: Cell::new(0),
         })
     }
 
@@ -412,7 +425,8 @@ impl<'a> Join<'a> {
         match node {
             Node::Table { index, filter } => {
                 let count = self.load(index, filter, lookup)?;
-                let mut rows = self.no_rows(1 << index);
+                let mut rows = self.no_rows(1 << index)?;
+                rows.reserve(count)?;
                 rows.cells = vec![NONE; count * rows.width];
                 for (number, row) in rows.cells.chunks_exact_mut(rows.width).enumerate() {
                     row[index] = number as u32;
@@ -427,10 +441,15 @@ impl<'a> Join<'a> {
                 on,
                 after,
             } => {
-                let left = self.rows(*left, None)?;
+                let mut left = self.rows(*left, None)?;
+                let of_right = right.tables();
                 let right = match self.partners(&left, *right, &on, !is_full)? {
                     Some(right) => right,
-                    None => return Ok(Step::Done(left)),
+                    None => {
+                        // They are part of the rows, as nulls. Conditions on them still count.
+                        left.tables |= of_right;
+                        return Ok(Step::Done(left));
+                    }
                 };
                 Ok(Step::Join {
                     left,
@@ -443,12 +462,13 @@ impl<'a> Join<'a> {
         }
     }
 
-    fn no_rows(&self, tables: Tables) -> Rows {
-        Rows {
+    fn no_rows(&self, tables: Tables) -> Result<Rows, SqlError> {
+        Ok(Rows {
             tables,
             width: self.tables.len(),
             cells: Vec::new(),
-        }
+            memory: self.db.join_memory.reserve(0)?,
+        })
     }
 
     /// Fetches the rows of a node that can go with `left`. Returns `None` if there is nothing to go
@@ -501,7 +521,7 @@ impl<'a> Join<'a> {
             let tables = rows.tables | input.tables();
             let on = take(&mut conditions, |c| is_within(c.tables, tables));
             let Some(right) = self.partners(&rows, input, &on, true)? else {
-                return Ok(Step::Done(self.no_rows(all)));
+                return Ok(Step::Done(self.no_rows(all)?));
             };
             let step = Step::Join {
                 left: rows,
@@ -511,6 +531,7 @@ impl<'a> Join<'a> {
                 after: Vec::new(),
             };
             if inputs.is_empty() {
+                assert!(conditions.is_empty(), "a condition was not checked");
                 return Ok(step);
             }
             rows = self.collect(step)?;
@@ -564,14 +585,25 @@ impl<'a> Join<'a> {
             return Ok(None);
         };
         let mut keys = HashSet::new();
+        let mut memory = self.db.join_memory.reserve(0)?;
         for row in left.iter() {
-            keys.extend(self.key(&values, row)?);
+            if let Some(key) = self.key(&values, row)?
+                && !keys.contains(&key)
+            {
+                // Finding out where the rows are takes a few copies.
+                memory.grow(4 * size_of_values(&key))?;
+                keys.insert(key);
+            }
             if keys.len() > MAX_KEYS {
                 return Ok(None);
             }
         }
         let keys = keys.into_iter().collect();
-        Ok(Some(Lookup { columns, keys }))
+        Ok(Some(Lookup {
+            columns,
+            keys,
+            _memory: memory,
+        }))
     }
 
     /// Fetches the rows of a table. Returns how many there are.
@@ -607,10 +639,12 @@ impl<'a> Join<'a> {
             &Arc::new(select),
             needed,
             lookup.as_ref(),
-            Some(self.at),
+            Some((self.at, &self.db.join_memory)),
         )?;
         for part in parts {
-            table.rows.extend(part.into_rows()?);
+            let (rows, memory) = part.into_rows(&self.db.join_memory)?;
+            table.rows.extend(rows);
+            table.memory.push(memory);
             if table.rows.len() > MAX_ROWS {
                 let name = &table.source.table.name;
                 let message = format!("a join would read more than {MAX_ROWS} rows of \"{name}\"");
@@ -633,12 +667,13 @@ impl<'a> Join<'a> {
                 ref left,
                 ref right,
                 ..
-            } => self.no_rows(left.tables | right.tables),
+            } => self.no_rows(left.tables | right.tables)?,
         };
         self.perform(step, &mut |row| {
             if rows.len() == MAX_ROWS {
                 return Err(too_many_rows());
             }
+            rows.reserve(1)?;
             rows.cells.extend(row);
             Ok(Progress::More)
         })?;
@@ -700,22 +735,24 @@ impl<'a> Join<'a> {
             }
         }
         // Without anything to compare, all rows have the same empty key.
+        let mut memory = self.db.join_memory.reserve(right.len())?;
         let mut index = HashMap::<Vec<Value>, Vec<u32>>::new();
         for (number, row) in right.iter().enumerate() {
             if let Some(key) = self.key(&right_keys, row)? {
+                let entry = 2 * size_of::<(Vec<Value>, Vec<u32>)>() + 4 * size_of::<u32>();
+                memory.grow(entry + size_of_values(&key))?;
                 index.entry(key).or_default().push(number as u32);
             }
         }
         let mut has_partner = vec![false; right.len()];
-        let mut pairs = 0;
         let mut both = vec![NONE; left.width];
         for row in left.iter() {
             let key = self.key(&left_keys, row)?;
             let candidates = key.and_then(|key| index.get(&key));
             let mut found = false;
             for number in candidates.into_iter().flatten() {
-                pairs += 1;
-                if pairs > MAX_PAIRS {
+                self.pairs.set(self.pairs.get() + 1);
+                if self.pairs.get() > MAX_PAIRS {
                     let message = format!("a join would compare more than {MAX_PAIRS} pairs");
                     return Err(SqlError::new(code::TOO_LARGE, message)
                         .hint("Add a condition such as a.x = b.y between the tables."));

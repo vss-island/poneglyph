@@ -602,3 +602,55 @@ SELECT 1 / (a.k - b.k) FROM a JOIN b ON a.k = b.k
 query ?
 SELECT 1 / (a.k - b.k) FROM a JOIN b ON a.k = b.k WHERE a.k > 10
 ----
+
+# A side without any rows still has columns, which are null for the conditions of the next join.
+query ?
+SELECT b.k, a.k, empty.k, c.y, c.z FROM empty LEFT JOIN a ON empty.k = a.k RIGHT JOIN b ON b.k = empty.k JOIN c ON coalesce(a.x, 9) = c.y ORDER BY 1
+----
+1 NULL NULL 9 n
+2 NULL NULL 9 n
+5 NULL NULL 9 n
+6 NULL NULL 9 n
+
+query ?
+SELECT b.k, c.z FROM empty LEFT JOIN a ON empty.k = a.k RIGHT JOIN b ON b.k = empty.k, c WHERE a.x = c.y
+
+query ?
+SELECT b.k, c.z FROM empty LEFT JOIN a ON empty.k = a.k RIGHT JOIN b ON b.k = empty.k JOIN c ON a.x IS NOT NULL AND c.y = b.y
+
+statement ok
+CREATE TABLE n (k numeric PRIMARY KEY)
+
+statement ok
+INSERT INTO n VALUES (1.00), (7.0)
+
+# Equal numbers of two types can look different. An inner join shows the one that has the common type.
+query ?
+SELECT k FROM a JOIN n USING (k)
+----
+1.00
+
+query ?
+SELECT k FROM n JOIN a USING (k)
+----
+1.00
+
+query ?
+SELECT k FROM a LEFT JOIN n USING (k) WHERE a.k = 1
+----
+1
+
+query ?
+SELECT k FROM a RIGHT JOIN n USING (k) ORDER BY k
+----
+1.00
+7.0
+
+query ?
+SELECT k FROM a FULL JOIN n USING (k) ORDER BY k
+----
+1
+2
+3
+4
+7.0
