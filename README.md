@@ -118,6 +118,20 @@ adds `balance` (credits minus debits), `debits_posted`, `credits_posted`, `debit
 `credits_pending` and `opened_at`. `transfers` has `id`, `debit_account`, `credit_account`, `amount`
 and `posted_at`. Amounts are whole numbers in the smallest unit, such as cents.
 
+`accounts_at(time)` is used like a table and has the accounts as they were at that time:
+
+```sql
+SELECT id, balance FROM accounts_at('2026-11-30 23:59:59.999999+00') ORDER BY balance;
+```
+
+- It counts all transfers with a `posted_at` up to that time. The answer for a time in the past never
+  changes, and all balances of a ledger in it add up to zero.
+- With `WHERE id = …` it is one lookup, however long the account's history is.
+- Accounts that weren't open yet are missing, and so are the columns with pending amounts, because
+  those of the past aren't kept.
+- A time in the future gives the balances of now. That needs all shards even for one account, because
+  their clocks can differ a little.
+
 - **Make the id of a transfer in your application**, and use `ON CONFLICT DO NOTHING`. Then you can
   send it again after a lost connection and it posts once. If the id belongs to a different transfer,
   you get an error anyway.

@@ -175,6 +175,7 @@ async fn ways_to_find_transfers_agree() {
         let sql = "SELECT posted_at FROM transfers";
         let times = ask(&client, sql, Protocol::Simple).await.unwrap().concat();
 
+        balances_of_the_past_add_up(&client, &accounts, &times).await;
         for _ in 0..QUERIES {
             let conditions: Vec<_> = (0..1 + rng.below(4))
                 .map(|_| {
@@ -226,6 +227,39 @@ async fn ways_to_find_transfers_agree() {
                     answers.push(if tail.is_empty() { sorted(rows) } else { rows });
                 }
                 assert_eq!(answers[0], answers[1], "{output}{tail}");
+            }
+        }
+    }
+}
+
+/// `accounts_at` gives what one gets by adding up the transfers until then.
+async fn balances_of_the_past_add_up(client: &Client, accounts: &[Uuid], times: &[String]) {
+    let sql = "SELECT debit_account, credit_account, amount, posted_at FROM transfers";
+    let transfers = ask(client, sql, Protocol::Simple).await.unwrap();
+    for time in times.iter().step_by(7) {
+        let mut expected = Vec::new();
+        for account in accounts {
+            let account = account.to_string();
+            let total = |side: usize| -> u32 {
+                // All times have the same length, so their texts have the same order.
+                let counts = |t: &&Vec<String>| t[side] == account && t[3] <= *time;
+                let amounts = transfers.iter().filter(counts);
+                amounts.map(|t| t[2].parse::<u32>().unwrap()).sum()
+            };
+            let (debits, credits) = (total(0), total(1));
+            let balance = i64::from(credits) - i64::from(debits);
+            let numbers = [balance, debits.into(), credits.into()].map(|n| n.to_string());
+            let row = [std::slice::from_ref(&account), &numbers[..]].concat();
+            let sql = format!(
+                "SELECT id, balance, debits_posted, credits_posted FROM accounts_at('{time}')"
+            );
+            let one = format!("{sql} WHERE id = '{account}'");
+            let one = ask(client, &one, Protocol::Extended).await.unwrap();
+            assert_eq!(one, std::slice::from_ref(&row), "{time}");
+            expected.push(row);
+            if expected.len() == accounts.len() {
+                let all = ask(client, &sql, Protocol::Extended).await.unwrap();
+                assert_eq!(sorted(all), sorted(expected.clone()), "{time}");
             }
         }
     }
