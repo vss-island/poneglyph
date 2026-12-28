@@ -7,11 +7,12 @@
 //! from time to time. So a restart only has to replay the end of the log.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::adders::{Adders, fits};
 use crate::entry;
 use crate::log::{LogIdentity, LogPosition, Replay};
 use crate::numbers::{AttemptNumber, Lsn, ShardCount, TableNumber, Time};
@@ -21,6 +22,7 @@ use crate::record::{
     take_bytes, take_writes,
 };
 use crate::shard::MAX_TRANSACTION;
+use crate::sql::addition::{Addition, add_to, additions, load_row};
 use crate::sql::change::work_out;
 use crate::storage::{Directory, StorageError};
 use crate::store::{Checkpoint, Direction, Scan, Store};
@@ -84,8 +86,12 @@ pub(crate) struct State {
     shard_count: ShardCount,
     tables: Vec<Table>,
     holds: HashMap<Attempt, Hold>,
-    /// The keys that the holds are about to write.
+    /// The keys that the holds are about to write, except for those that they only add to.
     held_keys: HashMap<Key, Attempt>,
+    /// The rows that the holds are about to add to.
+    adders: HashMap<RowKey, Adders>,
+    /// The holds of other shards that add to rows, by [`Hold::held_at`].
+    adding: BTreeSet<(Time, Attempt)>,
     /// Has the rows, and the posting time of every transaction that this shard coordinated, for shards
     /// that ask.
     store: Store,
@@ -123,6 +129,8 @@ impl State {
             tables: Vec::new(),
             holds: HashMap::new(),
             held_keys: HashMap::new(),
+            adders: HashMap::new(),
+            adding: BTreeSet::new(),
             store,
             old_rows: OldRows::new(memory, last_at),
             posted: Posted::new(last_at),
@@ -256,8 +264,14 @@ impl State {
         self.holds.get(&attempt)
     }
 
-    pub fn holder(&self, key: &Key) -> Option<Attempt> {
-        self.held_keys.get(key).copied()
+    /// The holds that are about to write a key.
+    pub fn holders(&self, key: &Key) -> Vec<Attempt> {
+        let adders = match key {
+            Key::Row(key) => self.adders.get(key),
+            Key::Table(_) => None,
+        };
+        let adders = adders.into_iter().flat_map(Adders::attempts);
+        adders.chain(self.held_keys.get(key).copied()).collect()
     }
 
     /// Undecided transactions. The order is fixed, so that a simulation can be repeated.
@@ -283,6 +297,24 @@ impl State {
         found
             .map(|value| to_row(&value).ok_or_else(|| unreadable("a row")))
             .transpose()
+    }
+
+    /// The latest time as of which a read can look at everything on this shard, or [`Time::MAX`] if it can
+    /// look at what is there now. With a key, this is only about that row.
+    ///
+    /// When a transaction adds to a row, others can be posted later and still have an earlier time. So
+    /// what is there now can be something that never was, and its posting time doesn't say which others
+    /// are missing. Before the earliest hold, nothing can change any more. A read has waited for all
+    /// holds that are earlier than something that its client may know of.
+    pub fn latest_time(&self, key: Option<&RowKey>) -> Time {
+        let Some(key) = key else {
+            return self.adding.first().map_or(Time::MAX, |(at, _)| *at);
+        };
+        let adders = self.adders.get(key).into_iter().flat_map(Adders::attempts);
+        // This shard gives its own transactions a later time than everything that is there.
+        let others = adders.filter(|a| a.coordinator != self.shard);
+        let times = others.filter_map(|a| Some(self.holds.get(&a)?.held_at));
+        times.min().unwrap_or(Time::MAX)
     }
 
     /// Whether rows can still be read as they were at a time.
@@ -379,7 +411,10 @@ impl State {
             }
         }
         let held_keys: BTreeMap<_, _> = self.held_keys.clone().into_iter().collect();
-        (self.extra(), held_keys, entries)
+        let adders = self.adders.iter();
+        let adders = adders.map(|(key, a)| (key.clone(), a.attempts().collect::<Vec<_>>()));
+        let adders: BTreeMap<_, _> = adders.collect();
+        (self.extra(), held_keys, adders, entries)
     }
 
     /// Whether this shard has posted its part of an attempt that another one coordinates.
@@ -390,11 +425,12 @@ impl State {
     /// Checks this shard's part of a transaction, in order. Each write comes with its index in the
     /// transaction, and each key appears once. An error is about the first write with a problem.
     ///
-    /// Also returns the writes as the log can have them, without duplicates.
+    /// Also returns the writes as the log can have them, without duplicates. If an undecided transaction is
+    /// in the way of a write, nobody else can add to that row until all that do so have ended.
     ///
     /// The outer error means that the store can't be read.
     pub fn check(
-        &self,
+        &mut self,
         part: &[(usize, Write)],
         steps: &Steps,
     ) -> Result<Result<(Checked, Vec<Write>), Problem>, StorageError> {
@@ -403,7 +439,7 @@ impl State {
         let mut size = 0;
         for (index, write) in part {
             let index = *index;
-            let holder = self.holder(&write.key());
+            let holder = self.held_keys.get(&write.key()).copied();
             // A hold on a row can be about to change or delete the one that is there.
             if let (Key::Row(_), Some(attempt)) = (write.key(), holder) {
                 return Ok(Err(Problem::HeldBy(attempt)));
@@ -413,17 +449,32 @@ impl State {
                     .iter()
                     .map(|number| steps.get(number).map(|step| &**step));
                 let found = self.row(key)?;
-                let changed = found.and_then(|row| {
-                    let value = work_out(steps, &row.value, row.posted_at)?;
-                    Some((value, row))
+                let additions = found.as_ref().and_then(|row| {
+                    let row = load_row(&row.value)?;
+                    let additions = additions(steps.clone(), &row)?;
+                    let adders = self.adders.get(key);
+                    let fits =
+                        !adders.is_some_and(Adders::is_closed) && fits(adders, &row, &additions);
+                    fits.then_some(additions)
                 });
-                let Some((value, row)) = changed else {
-                    return Ok(Err(Problem::Rejected(index, Reject::RowChanged(index))));
-                };
-                let change = Write::ChangeRow {
-                    key: key.clone(),
-                    expected: Some(row.posted_at),
-                    value,
+                let change = if let Some(additions) = additions {
+                    let key = key.clone();
+                    Write::Add { key, additions }
+                } else if let Some(attempt) = self.wait_for_adders(key) {
+                    return Ok(Err(Problem::HeldBy(attempt)));
+                } else {
+                    let changed = found.and_then(|row| {
+                        let value = work_out(steps, &row.value, row.posted_at)?;
+                        Some((value, row))
+                    });
+                    let Some((value, row)) = changed else {
+                        return Ok(Err(Problem::Rejected(index, Reject::RowChanged(index))));
+                    };
+                    Write::ChangeRow {
+                        key: key.clone(),
+                        expected: Some(row.posted_at),
+                        value,
+                    }
                 };
                 // Only here is it known how large the row gets.
                 size += change.encoded_len();
@@ -433,6 +484,11 @@ impl State {
                 }
                 writes.push(change);
                 continue;
+            }
+            if let Key::Row(key) = &write.key()
+                && let Some(attempt) = self.wait_for_adders(key)
+            {
+                return Ok(Err(Problem::HeldBy(attempt)));
             }
             match self.existing(index, write)? {
                 Ok(None) => {}
@@ -455,6 +511,13 @@ impl State {
         Ok(Ok((checked, writes)))
     }
 
+    /// The last of the holds that add to a row, if there are any. Makes sure that there won't be more.
+    fn wait_for_adders(&mut self, key: &RowKey) -> Option<Attempt> {
+        let adders = self.adders.get_mut(key)?;
+        adders.close();
+        adders.latest()
+    }
+
     /// When the same write was made before, or an error if it can't be made any more. `index` is its
     /// place in the transaction.
     fn existing(
@@ -472,6 +535,10 @@ impl State {
                     (_, Some(_)) => Err(Reject::RowChanged(index)),
                 }
             }
+            Write::Add { key, .. } => match self.row(key)? {
+                Some(_) => Ok(None),
+                None => Err(Reject::RowChanged(index)),
+            },
             Write::Update { .. } => unreachable!("it has been worked out"),
             Write::CreateTable { name, .. } => {
                 let table = self.tables.iter().find(|t| t.name == *name);
@@ -596,6 +663,10 @@ impl State {
                     }
                     false
                 }
+                Write::Add { key, additions } => {
+                    self.add(key, additions, at)?;
+                    false
+                }
                 Write::Update { .. } => unreachable!("the shard has worked it out"),
                 Write::CreateTable { name, definition } => {
                     let known = self.tables.iter().any(|t| t.name == *name);
@@ -614,9 +685,46 @@ impl State {
         Ok(())
     }
 
+    /// Adds to a row. Others that were posted later can have done that already.
+    fn add(&mut self, key: &RowKey, additions: &[Addition], at: Time) -> Result<(), Wrong> {
+        let wrong = || format!("nothing can be added to {key:?} like this");
+        let old = self.row(key)?.ok_or_else(wrong)?;
+        let add = |value: &[u8]| add_to(value, additions);
+        let new = if at >= old.posted_at {
+            let value = add(&old.value).ok_or_else(wrong)?;
+            if at > old.posted_at {
+                self.old_rows.add(key, old, at);
+            }
+            Row {
+                value,
+                posted_at: at,
+            }
+        } else {
+            let new = self.old_rows.change_past(key, old, at, add);
+            new.ok_or_else(wrong)?
+        };
+        let value = entry::encode_row(new.posted_at, &new.value);
+        self.store.put(&entry::row_key(key), &value);
+        Ok(())
+    }
+
     fn add_hold(&mut self, attempt: Attempt, hold: Hold) -> Result<(), String> {
         for write in &hold.writes {
-            if self.held_keys.insert(write.key(), attempt).is_some() {
+            let is_new = if let Write::Add { key, additions } = write {
+                let is_free = !self.held_keys.contains_key(&write.key());
+                let adders = self.adders.entry(key.clone()).or_default();
+                if attempt.coordinator != self.shard {
+                    self.adding.insert((hold.held_at, attempt));
+                }
+                is_free && adders.add(hold.prepared_at, attempt, additions)
+            } else {
+                let is_free = match write.key() {
+                    Key::Row(key) => !self.adders.contains_key(&key),
+                    Key::Table(_) => true,
+                };
+                is_free && self.held_keys.insert(write.key(), attempt).is_none()
+            };
+            if !is_new {
                 return Err(format!("{:?} was held twice", write.key()));
             }
         }
@@ -631,8 +739,18 @@ impl State {
             .holds
             .remove(&attempt)
             .ok_or_else(|| format!("there is no open hold for {attempt:?}"))?;
+        self.adding.remove(&(hold.held_at, attempt));
         for write in &hold.writes {
-            self.held_keys.remove(&write.key());
+            let Write::Add { key, additions } = write else {
+                self.held_keys.remove(&write.key());
+                continue;
+            };
+            if let Some(adders) = self.adders.get_mut(key) {
+                adders.remove(hold.prepared_at, attempt, additions);
+                if adders.is_empty() {
+                    self.adders.remove(key);
+                }
+            }
         }
         Ok(hold)
     }

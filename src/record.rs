@@ -5,6 +5,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::numbers::{AttemptNumber, RowPlace, ShardCount, TableNumber, Time};
+use crate::sql::addition::Addition;
+use crate::sql::value::Value;
 use crate::types::{RowKey, ShardId, Write};
 
 /// Names one try at a transaction across shards: the coordinating shard, and a number that this shard
@@ -47,6 +49,7 @@ impl Write {
         match self {
             Self::InsertRow { key, .. }
             | Self::ChangeRow { key, .. }
+            | Self::Add { key, .. }
             | Self::Update { key, .. } => Key::Row(key.clone()),
             Self::CreateTable { name, .. } => Key::Table(name.clone()),
         }
@@ -64,6 +67,13 @@ impl Write {
             } => {
                 let value = value.as_ref().map_or(0, |value| 4 + value.len());
                 12 + key.key.len() + expected.map_or(0, |_| 8) + value
+            }
+            Self::Add { key, additions } => {
+                let mut values = Vec::new();
+                for addition in additions {
+                    put_addition(&mut values, addition);
+                }
+                14 + key.key.len() + values.len()
             }
             Self::Update { key, steps } => 14 + key.key.len() + 4 * steps.len(),
             Self::CreateTable { name, definition } => 8 + name.len() + definition.len(),
@@ -349,6 +359,14 @@ pub(crate) fn put_writes(out: &mut Vec<u8>, writes: &[Write]) {
                 put_bytes(out, definition);
             }
             Write::Update { .. } => unreachable!("the shard has worked it out"),
+            Write::Add { key, additions } => {
+                out.push(6);
+                put_row_key(out, key);
+                out.extend((additions.len() as u32).to_le_bytes());
+                for addition in additions {
+                    put_addition(out, addition);
+                }
+            }
             Write::ChangeRow {
                 key,
                 expected,
@@ -395,10 +413,41 @@ pub(crate) fn take_writes(input: &mut &[u8]) -> Option<Vec<Write>> {
                     _ => return None,
                 },
             },
+            [6] => {
+                let key = take_row_key(input)?;
+                let count = u32::from_le_bytes(take(input)?);
+                let additions = (0..count).map(|_| take_addition(input));
+                Write::Add {
+                    key,
+                    additions: additions.collect::<Option<_>>()?,
+                }
+            }
             _ => return None,
         });
     }
     Some(writes)
+}
+
+fn put_addition(out: &mut Vec<u8>, addition: &Addition) {
+    let Addition {
+        column,
+        amount,
+        at_least,
+        at_most,
+    } = addition;
+    out.extend(column.to_le_bytes());
+    for value in [amount, at_least, at_most] {
+        value.store(out);
+    }
+}
+
+fn take_addition(input: &mut &[u8]) -> Option<Addition> {
+    Some(Addition {
+        column: u16::from_le_bytes(take(input)?),
+        amount: Value::load(input)?,
+        at_least: Value::load(input)?,
+        at_most: Value::load(input)?,
+    })
 }
 
 pub(crate) fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -470,6 +519,23 @@ mod tests {
             changed(Some(Time::new(1)), None),
             changed(None, Some([].into())),
             changed(None, None),
+            Write::Add {
+                key: key.clone(),
+                additions: vec![
+                    Addition {
+                        column: 2,
+                        amount: Value::Int(-5),
+                        at_least: Value::Int(i64::MIN + 5),
+                        at_most: Value::Int(i64::MAX),
+                    },
+                    Addition {
+                        column: 700,
+                        amount: Value::Numeric("0.50".parse().unwrap()),
+                        at_least: Value::Numeric("-99.99".parse().unwrap()),
+                        at_most: Value::Numeric("99.49".parse().unwrap()),
+                    },
+                ],
+            },
             Write::InsertRow {
                 key: key.clone(),
                 value: [].into(),

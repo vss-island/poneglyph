@@ -58,7 +58,8 @@ impl Type {
         self.is_integer() || self == Self::Numeric
     }
 
-    fn integer_range(self) -> Option<(i64, i64)> {
+    /// The lowest and highest number of an integer type.
+    pub(crate) fn integer_range(self) -> Option<(i64, i64)> {
         match self {
             Self::Int2 => Some((i16::MIN.into(), i16::MAX.into())),
             Self::Int4 => Some((i32::MIN.into(), i32::MAX.into())),

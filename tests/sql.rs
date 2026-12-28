@@ -1511,6 +1511,95 @@ async fn many_clients_can_change_one_row() {
     assert_eq!(text(&client, sql).await.unwrap(), (2 * all).to_string());
 }
 
+/// Many transactions add to the same rows in different ways, while others replace or read them.
+#[tokio::test(flavor = "multi_thread")]
+async fn additions_and_other_changes_of_a_row_mix() {
+    const ROUNDS: usize = 200;
+    let server = Server::start(4);
+    let client = server.connect().await;
+    let sql = "CREATE TABLE t (a int PRIMARY KEY, b numeric(9, 2) NOT NULL, n int, note text); \
+               INSERT INTO t VALUES (1, 100, 0, ''), (2, 100, 0, ''), (3, 100, 0, ''), (4, 100, 0, '')";
+    client.batch_execute(sql).await.unwrap();
+    let add = async |i: usize| {
+        let client = server.connect().await;
+        for round in 0..ROUNDS {
+            // The amounts add up to 0.
+            let (one, other) = ((i + round) % 4 + 1, (i + round * 3 + 2) % 4 + 1);
+            let sql = match round % 3 {
+                0 => "UPDATE t SET b = b + CASE a WHEN 1 THEN -0.5 WHEN 2 THEN 1 ELSE -0.25 END, \
+                      n = n + 1 WHERE a IN (4, 1, 3, 2) AND b > -100000"
+                    .into(),
+                _ if one == other => continue,
+                1 => format!(
+                    "BEGIN; UPDATE t SET b = b - 0.75, n = n + 2 WHERE a = {one}; \
+                     UPDATE t SET n = 2 + n, b = 0.75 + b WHERE a = {other}; COMMIT"
+                ),
+                _ => format!(
+                    "BEGIN; UPDATE t SET b = b - 0.75 WHERE a = {one}; \
+                     UPDATE t SET b = b + 1 WHERE a = {other}; \
+                     UPDATE t SET b = b - 0.25, n = n + 4 WHERE a = {other} AND b IS NOT NULL; COMMIT"
+                ),
+            };
+            client.batch_execute(&sql).await.unwrap();
+        }
+    };
+    // The shard can't do these together with others, but they still get their turn.
+    let replace = async || {
+        let client = server.connect().await;
+        for round in 0..ROUNDS {
+            let a = round % 4 + 1;
+            let sql = format!(
+                "BEGIN; UPDATE t SET b = b * 1, n = n + 4, note = '{round}' WHERE a = {a}; \
+                 UPDATE t SET note = note || '' WHERE a = {}; COMMIT",
+                a % 4 + 1
+            );
+            client.batch_execute(&sql).await.unwrap();
+        }
+    };
+    // This one is told what comes out, so nobody else must have changed the row since.
+    let returning = async || {
+        let client = server.connect().await;
+        let mut done = 0;
+        for round in 0..ROUNDS {
+            // Finds the row alone, or together with the others of its shard.
+            let filter = if round % 2 == 0 { "" } else { "+ 0" };
+            let a = round % 4 + 1;
+            let sql =
+                format!("BEGIN; UPDATE t SET n = n + 4 WHERE a {filter} = {a} RETURNING n; COMMIT");
+            match client.batch_execute(&sql).await {
+                Ok(()) => done += 1,
+                Err(e) => {
+                    assert_eq!(e.code().unwrap().code(), "40001", "{e}");
+                    client.batch_execute("ROLLBACK").await.unwrap();
+                }
+            }
+        }
+        done
+    };
+    let read = async || {
+        let client = server.connect().await;
+        let mut last = 0;
+        for _ in 0..ROUNDS {
+            let sql = "SELECT sum(b), sum(n) FROM t";
+            let row = text(&client, sql).await.unwrap();
+            let (sum, n) = row.split_once('|').unwrap();
+            assert_eq!(sum, "400.00");
+            let n: i64 = n.parse().unwrap();
+            assert!(n >= last && n % 4 == 0, "{last}, then {n}");
+            last = n;
+        }
+    };
+    let adders = futures::future::join_all((0..6).map(add));
+    let (_, (), done, ()) = futures::join!(adders, replace(), returning(), read());
+    let clients_rounds = (0..6).flat_map(|i| (0..ROUNDS).map(move |round| (i, round)));
+    let made = clients_rounds
+        .filter(|(i, round)| round % 3 == 0 || (i + round) % 4 != (i + round * 3 + 2) % 4);
+    let expected = 4 * (made.count() + ROUNDS + done);
+    let sql = "SELECT sum(b), sum(n) FROM t";
+    let found = text(&client, sql).await.unwrap();
+    assert_eq!(found, format!("400.00|{expected}"));
+}
+
 /// An amount that is spent by many at once is spent only as often as it is there.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_condition_of_an_update_holds_at_the_commit() {

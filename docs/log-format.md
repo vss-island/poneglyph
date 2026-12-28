@@ -91,6 +91,7 @@ the Unix epoch and strictly increase within a shard.
 | 3, insert a row | table (4), place (2), key length (4), key, value length (4), value |
 | 4, create a table | name length (4), name, definition length (4), definition |
 | 5, change a row | table (4), place (2), key length (4), key, what is there before, what is there afterwards |
+| 6, add to a row | table (4), place (2), key length (4), key, number of columns (4), and for each its position in the row from 0 (2), amount, lowest and highest number that it can be added to |
 
 - Types 1 and 2 opened accounts and posted transfers, which older versions had built in. A log with one of them
   is refused, and only those older versions can read it. Its database doesn't open, or if it is part of a cluster
@@ -101,6 +102,13 @@ the Unix epoch and strictly increase within a shard.
 - What is there before a change is 1 (1) and the posting time of that row (8), or only 0 (1) if there is
   no row. What is there afterwards is 1 (1), length (4) and the row, or only 0 (1) if there is no row.
   A log where the row before is another one is refused.
+- An addition is made to the row as it is when the transaction is posted, so the log doesn't have the
+  result. Several open holds can add to the same row, but then no other hold can have it. Their limits,
+  which are SQL values too, are what a shard needs after a restart to decide who else may join. An amount of 0 is
+  only about the limits. A numeric gets as many decimal places as the longer one of the number and the
+  amount.
+- If an addition is posted with an earlier time than the row has, the row keeps its time. Otherwise it
+  gets that of the addition.
 - Keys, rows and definitions are lists of SQL values, described below.
 
 New kinds of record and write get new type numbers. A reader refuses a type it doesn't know.
