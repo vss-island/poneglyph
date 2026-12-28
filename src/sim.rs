@@ -113,34 +113,70 @@ impl Storage for MemDisk {
 
 type Files = BTreeMap<String, MemDisk>;
 
+#[derive(Clone)]
+enum Change {
+    Put(String, MemDisk),
+    Rename(String, String),
+    Remove(String),
+}
+
+impl Change {
+    /// Does nothing and returns false if a file that it needs is missing.
+    fn apply(self, files: &mut Files) -> bool {
+        match self {
+            Self::Put(name, file) => {
+                files.insert(name, file);
+                true
+            }
+            Self::Rename(from, to) => match files.remove(&from) {
+                Some(file) => {
+                    files.insert(to, file);
+                    true
+                }
+                None => false,
+            },
+            Self::Remove(name) => files.remove(&name).is_some(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Names {
     files: Files,
-    /// The files as they were after each change since the last sync, starting with that sync.
-    unsynced: Vec<Files>,
+    /// The files at the last sync, and the changes since then.
+    synced: Files,
+    unsynced: Vec<Change>,
     fuse: Fuse,
 }
 
-/// A directory in memory. A crash can undo the changes after the last sync, the latest ones first.
+/// A directory in memory. A crash can undo any of the changes since the last sync, and keep others
+/// that were made later.
 #[derive(Clone, Default)]
 pub(crate) struct MemDirectory(Arc<Mutex<Names>>);
 
 impl MemDirectory {
-    fn change(&self, change: impl FnOnce(&mut Files, &Fuse) -> io::Result<()>) -> io::Result<()> {
+    fn change(&self, change: Change) -> io::Result<()> {
         let mut names = lock(&self.0);
-        let names = &mut *names;
         burn(&names.fuse)?;
-        names.unsynced.push(names.files.clone());
-        change(&mut names.files, &names.fuse)
+        names.unsynced.push(change.clone());
+        if change.apply(&mut names.files) {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::NotFound.into())
+        }
     }
 
     fn lose_power(&self, rng: &mut Rng) {
         let mut names = lock(&self.0);
         let names = &mut *names;
-        let mut possible = std::mem::take(&mut names.unsynced);
-        possible.push(std::mem::take(&mut names.files));
-        let i = rng.below(possible.len() as u64) as usize;
-        names.files = possible.swap_remove(i);
+        names.files = names.synced.clone();
+        let kept_of_four = rng.below(5);
+        for change in names.unsynced.drain(..) {
+            if rng.below(4) < kept_of_four {
+                change.apply(&mut names.files);
+            }
+        }
+        names.synced = names.files.clone();
         for file in names.files.values() {
             file.lose_power(rng);
         }
@@ -164,8 +200,10 @@ impl MemDirectory {
     pub fn with_contents(contents: BTreeMap<String, Vec<u8>>) -> Self {
         let files = contents.into_iter();
         let files = files.map(|(name, bytes)| (name, MemDisk::with_bytes(bytes)));
+        let files: Files = files.collect();
         Self(Arc::new(Mutex::new(Names {
-            files: files.collect(),
+            synced: files.clone(),
+            files,
             ..Names::default()
         })))
     }
@@ -178,11 +216,8 @@ impl Directory for MemDirectory {
 
     fn create(&self, name: &str) -> io::Result<StoredFile> {
         let file = MemDisk::default();
-        self.change(|files, fuse| {
-            lock(&file.0).fuse = fuse.clone();
-            files.insert(name.into(), file.clone());
-            Ok(())
-        })?;
+        lock(&file.0).fuse = lock(&self.0).fuse.clone();
+        self.change(Change::Put(name.into(), file.clone()))?;
         Ok(Box::new(file))
     }
 
@@ -192,23 +227,17 @@ impl Directory for MemDirectory {
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-        self.change(|files, _| {
-            let file = files.remove(from).ok_or(io::ErrorKind::NotFound)?;
-            files.insert(to.into(), file);
-            Ok(())
-        })
+        self.change(Change::Rename(from.into(), to.into()))
     }
 
     fn remove(&self, name: &str) -> io::Result<()> {
-        self.change(|files, _| {
-            files.remove(name).ok_or(io::ErrorKind::NotFound)?;
-            Ok(())
-        })
+        self.change(Change::Remove(name.into()))
     }
 
     fn sync(&self) -> io::Result<()> {
         let mut names = lock(&self.0);
         burn(&names.fuse)?;
+        names.synced = names.files.clone();
         names.unsynced.clear();
         Ok(())
     }
