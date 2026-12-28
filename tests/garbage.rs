@@ -1,0 +1,322 @@
+//! Broken SQL and broken messages. The server has to answer with an error or hang up, and go on.
+
+mod common;
+
+use std::io::{Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::sync::Once;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use common::slt::scripts;
+use common::{OnPanic, Protocol, Rng, Server, ask, for_seeds};
+
+/// Panics of the server's threads would only close a connection, so they are counted here.
+static PANICS: AtomicUsize = AtomicUsize::new(0);
+
+fn count_panics() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let usual = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            PANICS.fetch_add(1, Ordering::SeqCst);
+            usual(info);
+        }));
+    });
+}
+
+fn check_no_panics() {
+    assert_eq!(PANICS.load(Ordering::SeqCst), 0, "a thread panicked");
+}
+
+/// The SQL of all scripts, without what they expect.
+fn corpus() -> Vec<String> {
+    let mut statements = Vec::new();
+    for dir in ["", "poneglyph", "generated"] {
+        for script in scripts(dir) {
+            let text = std::fs::read_to_string(script).unwrap();
+            let blocks = text.split("\n\n").map(|b| {
+                let lines = b.lines().skip_while(|l| l.starts_with('#')).skip(1);
+                lines.take_while(|l| *l != "----").collect::<Vec<_>>()
+            });
+            statements.extend(blocks.map(|b| b.join("\n")).filter(|s| !s.is_empty()));
+        }
+    }
+    assert!(statements.len() > 5_000);
+    statements
+}
+
+/// Words, numbers, strings, spaces and single signs.
+fn tokens(sql: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut last = None;
+    for c in sql.chars() {
+        let kind = if c.is_alphanumeric() || c == '_' {
+            0
+        } else {
+            1
+        };
+        match tokens.last_mut() {
+            Some(token) if kind == 0 && last == Some(0) => token.push(c),
+            _ => tokens.push(c.into()),
+        }
+        last = Some(kind);
+    }
+    tokens
+}
+
+const ODD: &[&str] = &[
+    "NULL",
+    "(",
+    ")",
+    "((",
+    "'",
+    "\"",
+    ",",
+    ";",
+    "-",
+    "--",
+    "/*",
+    "*/",
+    "$1",
+    "$0",
+    "$99999",
+    "::",
+    "[",
+    "]",
+    "{",
+    "}",
+    ".",
+    "..",
+    "*",
+    "%",
+    "\\",
+    "E'\\",
+    "$$",
+    "0x",
+    "1e999999999",
+    "9223372036854775808",
+    "SELECT",
+    "FROM",
+    "WHERE",
+    "GROUP BY",
+    "CASE",
+    "END",
+    "NOT",
+    "ALL",
+    "INTERVAL",
+    "ARRAY[1]",
+    "\u{0}",
+    "\u{feff}",
+    "☃",
+    "é",
+    "integer",
+    "numeric(1000, 1000)",
+];
+
+fn mutate(rng: &mut Rng, sql: &str, other: &str) -> String {
+    let mut parts = tokens(sql);
+    for _ in 0..1 + rng.below(3) {
+        let at = rng.below(parts.len().max(1)).min(parts.len());
+        match rng.below(7) {
+            0 if at < parts.len() => drop(parts.remove(at)),
+            1 if at < parts.len() => parts.insert(at, parts[at].clone()),
+            2 if at < parts.len() => {
+                let with = rng.below(parts.len());
+                parts.swap(at, with);
+            }
+            3 => parts.truncate(at),
+            4 => {
+                // The end of another statement
+                let mut other = tokens(other);
+                parts.truncate(at);
+                parts.extend(other.split_off(rng.below(other.len())));
+            }
+            5 if at < parts.len() => parts[at] = rng.pick(ODD).into(),
+            _ => parts.insert(at, format!(" {} ", rng.pick(ODD))),
+        }
+    }
+    parts.concat()
+}
+
+#[tokio::test]
+async fn broken_sql_gets_an_ordinary_error() {
+    count_panics();
+    let corpus = corpus();
+    let server = Server::start(2);
+    let mut client = server.connect().await;
+    let (mut fine, mut wrong) = (0, 0);
+    let first = common::first_seed();
+    for seed in first..first + 10_000 * common::scale() {
+        let mut rng = Rng(seed);
+        let (sql, other) = (rng.pick(&corpus), rng.pick(&corpus));
+        let sql = mutate(&mut rng, &sql, &other);
+        let _note = OnPanic(format!("seed {seed}: {sql:?}"));
+        // The driver itself refuses a zero byte.
+        if sql.contains('\0') {
+            continue;
+        }
+        let protocol = if rng.one_in(2) {
+            Protocol::Simple
+        } else {
+            Protocol::Extended
+        };
+        if protocol == Protocol::Extended
+            && client
+                .prepare(&sql)
+                .await
+                .is_ok_and(|s| !s.params().is_empty())
+        {
+            continue; // There are no values for its parameters.
+        }
+        match ask(&client, &sql, protocol).await {
+            Ok(_) => fine += 1,
+            Err(code) => {
+                assert!(!code.starts_with("XX"), "an internal error: {code}");
+                wrong += 1;
+            }
+        }
+        check_no_panics();
+        // Some of these start a transaction.
+        if rng.one_in(50) {
+            client = server.connect().await;
+        }
+    }
+    println!("{fine} statements were fine, {wrong} were not");
+    assert!(fine > 500 && wrong > 500);
+    let answer = ask(&server.connect().await, "SELECT 1", Protocol::Simple).await;
+    assert_eq!(answer.unwrap(), [["1"]]);
+}
+
+fn message(kind: u8, body: &[u8]) -> Vec<u8> {
+    let mut message = vec![kind];
+    message.extend((body.len() as u32 + 4).to_be_bytes());
+    message.extend(body);
+    message
+}
+
+/// One message as a driver could send it.
+fn valid_message(rng: &mut Rng) -> Vec<u8> {
+    let name = rng.pick(&["", "a", "b"]);
+    let sql = rng.pick(&[
+        "SELECT 1",
+        "SELECT CAST($1 AS integer) + 1",
+        "SELECT CAST($1 AS numeric), CAST($2 AS text), CAST($3 AS uuid), CAST($4 AS timestamptz)",
+        "SELECT * FROM t",
+        "INSERT INTO t VALUES ($1, 'x')",
+        "BEGIN",
+        "COMMIT",
+        "",
+    ]);
+    match rng.below(9) {
+        0 => message(b'Q', format!("{sql}\0").as_bytes()),
+        1 | 2 => {
+            let types: &[u8] =
+                rng.pick(&[&[0, 0][..], &[0, 1, 0, 0, 0, 23], &[0, 1, 0, 0, 255, 255]]);
+            message(
+                b'P',
+                &[format!("{name}\0{sql}\0").as_bytes(), types].concat(),
+            )
+        }
+        3 | 4 => {
+            let mut body = format!("{name}\0{name}\0").into_bytes();
+            body.extend([0, 1, 0, rng.below(2) as u8]); // One format for all parameters
+            let count = rng.below(5) as u8;
+            body.extend([0, count]);
+            for _ in 0..count {
+                let value: &[u8] = rng.pick(&[
+                    &[0, 0, 0, 5][..],
+                    b"12",
+                    b"",
+                    &[0, 1, 0, 0, 0, 0, 0, 0, 0, 7],
+                    &[255; 16],
+                    &[0x7f; 8],
+                ]);
+                if rng.one_in(6) {
+                    body.extend((-1_i32).to_be_bytes());
+                } else {
+                    body.extend((value.len() as u32).to_be_bytes());
+                    body.extend(value);
+                }
+            }
+            body.extend([0, 1, 0, rng.below(2) as u8]);
+            message(b'B', &body)
+        }
+        5 => {
+            let mut body = format!("{name}\0").into_bytes();
+            body.extend((rng.below(3) as u32).to_be_bytes());
+            message(b'E', &body)
+        }
+        6 => {
+            let kind = rng.pick(&["S", "P"]);
+            let letter = rng.pick(b"DC");
+            message(letter, format!("{kind}{name}\0").as_bytes())
+        }
+        7 => message(rng.pick(b"SHXcfdp"), b""),
+        _ => message(b'S', b""),
+    }
+}
+
+fn send_garbage(address: SocketAddr, rng: &mut Rng) {
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    // The length, version 3.0 and the settings
+    let start = *b"\0\0\0\x13\0\x03\0\0user\0test\0\0";
+    let mut bytes = Vec::new();
+    for _ in 0..rng.below(12) {
+        bytes.extend(valid_message(rng));
+    }
+    // Sometimes the start is broken too. Before it, the server doesn't know who is there.
+    if rng.one_in(5) {
+        bytes.splice(0..0, start);
+    } else {
+        stream.write_all(&start).unwrap();
+    }
+    for _ in 0..rng.below(4) {
+        if bytes.is_empty() {
+            break;
+        }
+        let at = rng.below(bytes.len());
+        match rng.below(5) {
+            0 => bytes[at] = rng.next() as u8,
+            1 => bytes[at] ^= 1 << rng.below(8),
+            2 => drop(bytes.remove(at)),
+            3 => bytes.insert(at, rng.next() as u8),
+            _ => bytes.truncate(at),
+        }
+    }
+    // The server may hang up at any time.
+    let _ = stream.write_all(&bytes);
+    let _ = stream.shutdown(Shutdown::Write);
+    let mut answer = Vec::new();
+    if let Err(e) = stream.read_to_end(&mut answer) {
+        let timed_out = matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        );
+        assert!(
+            !timed_out,
+            "the server neither answers nor hangs up: {bytes:?}"
+        );
+    }
+}
+
+#[test]
+fn broken_messages_only_end_their_own_connection() {
+    count_panics();
+    let server = Server::start(2);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let client = runtime.block_on(server.connect());
+    let run = |sql: &str| runtime.block_on(ask(&client, sql, Protocol::Extended));
+    run("CREATE TABLE t (a integer PRIMARY KEY, b text)").unwrap();
+    for_seeds(1_500, |seed| {
+        send_garbage(server.address, &mut Rng(seed));
+        check_no_panics();
+        if seed % 100 == 0 {
+            assert_eq!(run("SELECT 1").unwrap(), [["1"]]);
+        }
+    });
+    run("SELECT count(*) FROM t").unwrap();
+}

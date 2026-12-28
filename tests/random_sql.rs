@@ -1,0 +1,231 @@
+//! Asks the same thing in several ways, which must give the same answer.
+//!
+//! This needs no other database to compare with. A wrong answer shows up because the ways go through
+//! different code: another number of shards, text or binary, constants or parameters, before or after
+//! a restart, and a lookup by key or a search through every row.
+
+mod common;
+
+use common::query::{Constants, Generator, random_table};
+use common::{Answer, OnPanic, Protocol, Rng, Server, ask, sorted, state};
+use poneglyph::{AccountId, ShardId, Uuid};
+use tokio_postgres::Client;
+
+const TABLES: u64 = 12;
+const QUERIES: usize = 60;
+
+/// One part of a query can fail while another way to run it never gets to that part.
+fn is_data_error(answer: &Answer) -> bool {
+    answer.as_ref().is_err_and(|code| code.starts_with("22"))
+}
+
+async fn load(client: &Client, statements: &[String]) {
+    for sql in statements {
+        ask(client, sql, Protocol::Simple).await.expect(sql);
+    }
+}
+
+fn seeds() -> std::ops::Range<u64> {
+    let first = common::first_seed();
+    first..first + TABLES * common::scale()
+}
+
+#[tokio::test]
+async fn setups_do_not_change_answers() {
+    let (one, five) = (Server::start(1), Server::start_on_disk(5));
+    let (one, on_five) = (one.connect().await, five.connect().await);
+    for seed in seeds() {
+        let statements = random_table(&mut Rng(seed), &format!("r{seed}"));
+        load(&one, &statements).await;
+        load(&on_five, &statements).await;
+    }
+    let restarted = five.restarted().connect().await;
+
+    let mut answered = 0;
+    for seed in seeds() {
+        let table = format!("r{seed}");
+        let mut rng = Rng(!seed);
+        for _ in 0..QUERIES {
+            let same_choices = Rng(rng.0);
+            let query = Generator::new(&mut rng, &table, Constants::Literals).query();
+            let mut again = same_choices;
+            let with_params = Generator::new(&mut again, &table, Constants::Parameters).query();
+            let _note = OnPanic(format!("seed {seed}: {}", query.sql));
+
+            let sql = &query.sql;
+            let params = common::extended(&on_five, &with_params.sql, &with_params.params).await;
+            let answers = [
+                ask(&one, sql, Protocol::Simple).await,
+                ask(&one, sql, Protocol::Extended).await,
+                ask(&on_five, sql, Protocol::Simple).await,
+                ask(&restarted, sql, Protocol::Simple).await,
+                params.map(|(rows, _)| rows).map_err(|e| state(&e)),
+            ];
+            let answers = answers.map(|a| match query.unordered {
+                true => a.map(sorted),
+                false => a,
+            });
+            for other in &answers[1..] {
+                let excused =
+                    query.can_fail && (is_data_error(&answers[0]) || is_data_error(other));
+                assert!(excused || *other == answers[0], "{answers:#?}");
+            }
+            answered += usize::from(answers[0].is_ok());
+        }
+    }
+    assert!(
+        answered > QUERIES * seeds().count() / 2,
+        "most queries fail"
+    );
+}
+
+/// Each row meets a condition, or its opposite, or the condition is null. The database may find the
+/// rows of the first case with a lookup, but it has to compute the condition in the select list.
+#[tokio::test]
+async fn a_condition_splits_a_table_into_three() {
+    let server = Server::start(4);
+    let client = server.connect().await;
+    let mut checked = 0;
+    for seed in seeds() {
+        let table = format!("r{seed}");
+        let mut rng = Rng(seed);
+        load(&client, &random_table(&mut rng, &table)).await;
+        for _ in 0..QUERIES {
+            let p = Generator::new(&mut rng, &table, Constants::Literals).filter();
+            let _note = OnPanic(format!("seed {seed}: {p}"));
+            let keys = async |filter: &str| {
+                let sql = format!("SELECT k FROM {table} WHERE {filter}");
+                ask(&client, &sql, Protocol::Simple).await.map(sorted)
+            };
+            let true_for = keys(&p).await;
+            let parts = [
+                true_for.clone(),
+                keys(&format!("NOT ({p})")).await,
+                keys(&format!("({p}) IS NULL")).await,
+            ];
+            let sql = format!("SELECT k FROM {table}");
+            let all = ask(&client, &sql, Protocol::Simple).await.unwrap();
+            let sql = format!("SELECT k, ({p}) IS TRUE FROM {table}");
+            let computed = ask(&client, &sql, Protocol::Extended).await;
+            if parts.iter().chain([&computed]).any(is_data_error) {
+                continue;
+            }
+            let parts = parts.map(|p| p.unwrap()).concat();
+            assert_eq!(sorted(parts), sorted(all));
+
+            let computed = computed.unwrap().into_iter().filter(|row| row[1] == "t");
+            let computed: Vec<_> = computed.map(|row| vec![row[0].clone()]).collect();
+            assert_eq!(sorted(computed), true_for.unwrap());
+            checked += 1;
+        }
+    }
+    assert!(
+        checked > QUERIES * seeds().count() / 2,
+        "most conditions fail"
+    );
+}
+
+/// A search for transfers can use an id, an account or a range of times, and read them in order.
+/// `(…) IS TRUE` hides all of that from the planner, so the database looks at every transfer.
+#[tokio::test]
+async fn ways_to_find_transfers_agree() {
+    for seed in seeds() {
+        let mut rng = Rng(seed);
+        let shards = 1 + (seed % 5) as u16;
+        let server = match seed % 2 {
+            0 => Server::start(shards),
+            _ => Server::start_on_disk(shards),
+        };
+        let client = server.connect().await;
+        let id = |kind: u128, n: usize| {
+            let id = AccountId(kind << 100 | (n as u128) << 16);
+            Uuid::from(id.on_shard(ShardId(n as u16 % shards)))
+        };
+        let accounts: Vec<_> = (0..6).map(|n| id(1, n)).collect();
+        let rows: Vec<_> = accounts
+            .iter()
+            .map(|a| format!("('{a}', 1, 'none')"))
+            .collect();
+        let columns = "accounts (id, ledger, balance_limit)";
+        load(
+            &client,
+            &[format!("INSERT INTO {columns} VALUES {}", rows.join(","))],
+        )
+        .await;
+        let mut count = 0;
+        while count < 120 {
+            // Transfers of one statement have the same time.
+            let rows: Vec<_> = (0..1 + rng.below(5))
+                .map(|_| {
+                    count += 1;
+                    let debit = rng.below(accounts.len());
+                    let credit = (debit + 1 + rng.below(accounts.len() - 1)) % accounts.len();
+                    let (debit, credit) = (accounts[debit], accounts[credit]);
+                    let amount = 1 + rng.below(9);
+                    format!("('{}', '{debit}', '{credit}', {amount})", id(2, count))
+                })
+                .collect();
+            load(
+                &client,
+                &[format!("INSERT INTO transfers VALUES {}", rows.join(","))],
+            )
+            .await;
+        }
+        let sql = "SELECT posted_at FROM transfers";
+        let times = ask(&client, sql, Protocol::Simple).await.unwrap().concat();
+
+        for _ in 0..QUERIES {
+            let conditions: Vec<_> = (0..1 + rng.below(4))
+                .map(|_| {
+                    let account = rng.pick(&accounts);
+                    let time = rng.pick(&times);
+                    let op = rng.pick(&["=", "<", "<=", ">", ">=", "<>"]);
+                    match rng.below(9) {
+                        0 | 1 => format!("debit_account = '{account}'"),
+                        2 => format!("credit_account = '{account}'"),
+                        3 => format!("'{account}' = debit_account"),
+                        4 => format!("id = '{}'", id(2, 1 + rng.below(count + 2))),
+                        5 => format!("posted_at {op} '{time}'"),
+                        6 => format!("'{time}' {op} posted_at"),
+                        7 => format!("posted_at BETWEEN '{time}' AND '{}'", rng.pick(&times)),
+                        _ => format!("amount {op} {}", rng.below(10)),
+                    }
+                })
+                .collect();
+            let glue = if rng.one_in(8) { " OR " } else { " AND " };
+            let p = conditions.join(glue);
+            let direction = rng.pick(&["", " DESC"]);
+            let limit = match rng.below(3) {
+                0 => format!(" LIMIT {}", rng.below(12)),
+                1 => format!(" LIMIT {} OFFSET {}", rng.below(12), rng.below(12)),
+                _ => String::new(),
+            };
+            let _note = OnPanic(format!("seed {seed}: {p}{direction}{limit}"));
+            for (output, tail) in [
+                (
+                    "id, debit_account, credit_account, amount, posted_at",
+                    String::new(),
+                ),
+                (
+                    "count(*), sum(amount), min(posted_at), max(posted_at)",
+                    String::new(),
+                ),
+                // Transfers with the same time can come in any order, so only the times count.
+                (
+                    "posted_at",
+                    format!(" ORDER BY posted_at{direction}{limit}"),
+                ),
+                ("id", format!(" ORDER BY posted_at{direction}, id{limit}")),
+                ("id", format!(" ORDER BY id{direction}{limit}")),
+            ] {
+                let mut answers = Vec::new();
+                for filter in [p.clone(), format!("({p}) IS TRUE")] {
+                    let sql = format!("SELECT {output} FROM transfers WHERE {filter}{tail}");
+                    let rows = ask(&client, &sql, Protocol::Extended).await.unwrap();
+                    answers.push(if tail.is_empty() { sorted(rows) } else { rows });
+                }
+                assert_eq!(answers[0], answers[1], "{output}{tail}");
+            }
+        }
+    }
+}

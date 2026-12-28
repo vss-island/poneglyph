@@ -1,0 +1,697 @@
+# Functions with every type, with null and with the wrong number of arguments.
+# Made by tests/postgres/matrix.rs with the answers of Postgres. Don't edit it.
+
+query ?
+SELECT lower(CAST('' AS text)), upper(CAST('' AS text)), length(CAST('' AS text))
+----
+"" "" 0
+
+query ?
+SELECT CAST('' AS text) || CAST('' AS text)
+----
+""
+
+query ?
+SELECT CAST('' AS text) || CAST('x' AS text)
+----
+x
+
+query ?
+SELECT CAST('' AS text) || CAST('☃' AS text)
+----
+☃
+
+query ?
+SELECT CAST('' AS text) || CAST(NULL AS text)
+----
+NULL
+
+query ?
+SELECT CAST('' AS text) || 5, 5 || CAST('' AS text), CAST('' AS text) || NULL
+----
+5 5 NULL
+
+query ?
+SELECT lower(CAST(' ' AS text)), upper(CAST(' ' AS text)), length(CAST(' ' AS text))
+----
+" " " " 1
+
+query ?
+SELECT CAST(' ' AS text) || CAST('' AS text)
+----
+" "
+
+query ?
+SELECT CAST(' ' AS text) || CAST('x' AS text)
+----
+" x"
+
+query ?
+SELECT CAST(' ' AS text) || CAST('☃' AS text)
+----
+" ☃"
+
+query ?
+SELECT CAST(' ' AS text) || CAST(NULL AS text)
+----
+NULL
+
+query ?
+SELECT CAST(' ' AS text) || 5, 5 || CAST(' ' AS text), CAST(' ' AS text) || NULL
+----
+" 5" "5 " NULL
+
+query ?
+SELECT lower(CAST('A' AS text)), upper(CAST('A' AS text)), length(CAST('A' AS text))
+----
+a A 1
+
+query ?
+SELECT CAST('A' AS text) || CAST('' AS text)
+----
+A
+
+query ?
+SELECT CAST('A' AS text) || CAST('x' AS text)
+----
+Ax
+
+query ?
+SELECT CAST('A' AS text) || CAST('☃' AS text)
+----
+A☃
+
+query ?
+SELECT CAST('A' AS text) || CAST(NULL AS text)
+----
+NULL
+
+query ?
+SELECT CAST('A' AS text) || 5, 5 || CAST('A' AS text), CAST('A' AS text) || NULL
+----
+A5 5A NULL
+
+query ?
+SELECT lower(CAST('a' AS text)), upper(CAST('a' AS text)), length(CAST('a' AS text))
+----
+a A 1
+
+query ?
+SELECT CAST('a' AS text) || CAST('' AS text)
+----
+a
+
+query ?
+SELECT CAST('a' AS text) || CAST('x' AS text)
+----
+ax
+
+query ?
+SELECT CAST('a' AS text) || CAST('☃' AS text)
+----
+a☃
+
+query ?
+SELECT CAST('a' AS text) || CAST(NULL AS text)
+----
+NULL
+
+query ?
+SELECT CAST('a' AS text) || 5, 5 || CAST('a' AS text), CAST('a' AS text) || NULL
+----
+a5 5a NULL
+
+query ?
+SELECT lower(CAST('a ' AS text)), upper(CAST('a ' AS text)), length(CAST('a ' AS text))
+----
+"a " "A " 2
+
+query ?
+SELECT CAST('a ' AS text) || CAST('' AS text)
+----
+"a "
+
+query ?
+SELECT CAST('a ' AS text) || CAST('x' AS text)
+----
+"a x"
+
+query ?
+SELECT CAST('a ' AS text) || CAST('☃' AS text)
+----
+"a ☃"
+
+query ?
+SELECT CAST('a ' AS text) || CAST(NULL AS text)
+----
+NULL
+
+query ?
+SELECT CAST('a ' AS text) || 5, 5 || CAST('a ' AS text), CAST('a ' AS text) || NULL
+----
+"a 5" "5a " NULL
+
+query ?
+SELECT lower(CAST('ab' AS text)), upper(CAST('ab' AS text)), length(CAST('ab' AS text))
+----
+ab AB 2
+
+query ?
+SELECT CAST('ab' AS text) || CAST('' AS text)
+----
+ab
+
+query ?
+SELECT CAST('ab' AS text) || CAST('x' AS text)
+----
+abx
+
+query ?
+SELECT CAST('ab' AS text) || CAST('☃' AS text)
+----
+ab☃
+
+query ?
+SELECT CAST('ab' AS text) || CAST(NULL AS text)
+----
+NULL
+
+query ?
+SELECT CAST('ab' AS text) || 5, 5 || CAST('ab' AS text), CAST('ab' AS text) || NULL
+----
+ab5 5ab NULL
+
+query ?
+SELECT lower(CAST('b' AS text)), upper(CAST('b' AS text)), length(CAST('b' AS text))
+----
+b B 1
+
+query ?
+SELECT CAST('b' AS text) || CAST('' AS text)
+----
+b
+
+query ?
+SELECT CAST('b' AS text) || CAST('x' AS text)
+----
+bx
+
+query ?
+SELECT CAST('b' AS text) || CAST('☃' AS text)
+----
+b☃
+
+query ?
+SELECT CAST('b' AS text) || CAST(NULL AS text)
+----
+NULL
+
+query ?
+SELECT CAST('b' AS text) || 5, 5 || CAST('b' AS text), CAST('b' AS text) || NULL
+----
+b5 5b NULL
+
+query ?
+SELECT lower(CAST('Z' AS text)), upper(CAST('Z' AS text)), length(CAST('Z' AS text))
+----
+z Z 1
+
+query ?
+SELECT CAST('Z' AS text) || CAST('' AS text)
+----
+Z
+
+query ?
+SELECT CAST('Z' AS text) || CAST('x' AS text)
+----
+Zx
+
+query ?
+SELECT CAST('Z' AS text) || CAST('☃' AS text)
+----
+Z☃
+
+query ?
+SELECT CAST('Z' AS text) || CAST(NULL AS text)
+----
+NULL
+
+query ?
+SELECT CAST('Z' AS text) || 5, 5 || CAST('Z' AS text), CAST('Z' AS text) || NULL
+----
+Z5 5Z NULL
+
+query ?
+SELECT lower(CAST('é' AS text)), upper(CAST('é' AS text)), length(CAST('é' AS text))
+----
+é É 1
+
+query ?
+SELECT CAST('é' AS text) || CAST('' AS text)
+----
+é
+
+query ?
+SELECT CAST('é' AS text) || CAST('x' AS text)
+----
+éx
+
+query ?
+SELECT CAST('é' AS text) || CAST('☃' AS text)
+----
+é☃
+
+query ?
+SELECT CAST('é' AS text) || CAST(NULL AS text)
+----
+NULL
+
+query ?
+SELECT CAST('é' AS text) || 5, 5 || CAST('é' AS text), CAST('é' AS text) || NULL
+----
+é5 5é NULL
+
+query ?
+SELECT lower(CAST('É' AS text)), upper(CAST('É' AS text)), length(CAST('É' AS text))
+----
+é É 1
+
+query ?
+SELECT CAST('É' AS text) || CAST('' AS text)
+----
+É
+
+query ?
+SELECT CAST('É' AS text) || CAST('x' AS text)
+----
+Éx
+
+query ?
+SELECT CAST('É' AS text) || CAST('☃' AS text)
+----
+É☃
+
+query ?
+SELECT CAST('É' AS text) || CAST(NULL AS text)
+----
+NULL
+
+query ?
+SELECT CAST('É' AS text) || 5, 5 || CAST('É' AS text), CAST('É' AS text) || NULL
+----
+É5 5É NULL
+
+query ?
+SELECT lower(CAST('z' AS text)), upper(CAST('z' AS text)), length(CAST('z' AS text))
+----
+z Z 1
+
+query ?
+SELECT CAST('z' AS text) || CAST('' AS text)
+----
+z
+
+query ?
+SELECT CAST('z' AS text) || CAST('x' AS text)
+----
+zx
+
+query ?
+SELECT CAST('z' AS text) || CAST('☃' AS text)
+----
+z☃
+
+query ?
+SELECT CAST('z' AS text) || CAST(NULL AS text)
+----
+NULL
+
+query ?
+SELECT CAST('z' AS text) || 5, 5 || CAST('z' AS text), CAST('z' AS text) || NULL
+----
+z5 5z NULL
+
+query ?
+SELECT lower(CAST('☃' AS text)), upper(CAST('☃' AS text)), length(CAST('☃' AS text))
+----
+☃ ☃ 1
+
+query ?
+SELECT CAST('☃' AS text) || CAST('' AS text)
+----
+☃
+
+query ?
+SELECT CAST('☃' AS text) || CAST('x' AS text)
+----
+☃x
+
+query ?
+SELECT CAST('☃' AS text) || CAST('☃' AS text)
+----
+☃☃
+
+query ?
+SELECT CAST('☃' AS text) || CAST(NULL AS text)
+----
+NULL
+
+query ?
+SELECT CAST('☃' AS text) || 5, 5 || CAST('☃' AS text), CAST('☃' AS text) || NULL
+----
+☃5 5☃ NULL
+
+query ?
+SELECT lower(CAST('10' AS text)), upper(CAST('10' AS text)), length(CAST('10' AS text))
+----
+10 10 2
+
+query ?
+SELECT CAST('10' AS text) || CAST('' AS text)
+----
+10
+
+query ?
+SELECT CAST('10' AS text) || CAST('x' AS text)
+----
+10x
+
+query ?
+SELECT CAST('10' AS text) || CAST('☃' AS text)
+----
+10☃
+
+query ?
+SELECT CAST('10' AS text) || CAST(NULL AS text)
+----
+NULL
+
+query ?
+SELECT CAST('10' AS text) || 5, 5 || CAST('10' AS text), CAST('10' AS text) || NULL
+----
+105 510 NULL
+
+query ?
+SELECT lower(CAST('9' AS text)), upper(CAST('9' AS text)), length(CAST('9' AS text))
+----
+9 9 1
+
+query ?
+SELECT CAST('9' AS text) || CAST('' AS text)
+----
+9
+
+query ?
+SELECT CAST('9' AS text) || CAST('x' AS text)
+----
+9x
+
+query ?
+SELECT CAST('9' AS text) || CAST('☃' AS text)
+----
+9☃
+
+query ?
+SELECT CAST('9' AS text) || CAST(NULL AS text)
+----
+NULL
+
+query ?
+SELECT CAST('9' AS text) || 5, 5 || CAST('9' AS text), CAST('9' AS text) || NULL
+----
+95 59 NULL
+
+query ?
+SELECT lower(CAST(NULL AS text)), upper(CAST(NULL AS text)), length(CAST(NULL AS text))
+----
+NULL NULL NULL
+
+query ?
+SELECT CAST(NULL AS text) || CAST('' AS text)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS text) || CAST('x' AS text)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS text) || CAST('☃' AS text)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS text) || CAST(NULL AS text)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS text) || 5, 5 || CAST(NULL AS text), CAST(NULL AS text) || NULL
+----
+NULL NULL NULL
+
+query ?
+SELECT coalesce(CAST('true' AS boolean)), coalesce(CAST(NULL AS boolean), CAST('true' AS boolean)), coalesce(CAST(NULL AS boolean), CAST(NULL AS boolean))
+----
+t t NULL
+
+query ?
+SELECT coalesce(CAST('true' AS boolean), CAST(NULL AS boolean)) IS NULL
+----
+f
+
+query ?
+SELECT CAST('true' AS boolean) || 'x'
+----
+truex
+
+query error (42883)
+SELECT lower(CAST('true' AS boolean))
+
+query error (42883)
+SELECT upper(CAST('true' AS boolean))
+
+query error (42883)
+SELECT length(CAST('true' AS boolean))
+
+query error (42883)
+SELECT abs(CAST('true' AS boolean))
+
+query ?
+SELECT coalesce(CAST('-32767' AS smallint)), coalesce(CAST(NULL AS smallint), CAST('-32767' AS smallint)), coalesce(CAST(NULL AS smallint), CAST(NULL AS smallint))
+----
+-32767 -32767 NULL
+
+query ?
+SELECT coalesce(CAST('-32767' AS smallint), CAST(NULL AS smallint)) IS NULL
+----
+f
+
+query ?
+SELECT CAST('-32767' AS smallint) || 'x'
+----
+-32767x
+
+query error (42883)
+SELECT lower(CAST('-32767' AS smallint))
+
+query error (42883)
+SELECT upper(CAST('-32767' AS smallint))
+
+query error (42883)
+SELECT length(CAST('-32767' AS smallint))
+
+query ?
+SELECT abs(CAST('-32767' AS smallint))
+----
+32767
+
+query ?
+SELECT coalesce(CAST('-2147483647' AS integer)), coalesce(CAST(NULL AS integer), CAST('-2147483647' AS integer)), coalesce(CAST(NULL AS integer), CAST(NULL AS integer))
+----
+-2147483647 -2147483647 NULL
+
+query ?
+SELECT coalesce(CAST('-2147483647' AS integer), CAST(NULL AS integer)) IS NULL
+----
+f
+
+query ?
+SELECT CAST('-2147483647' AS integer) || 'x'
+----
+-2147483647x
+
+query error (42883)
+SELECT lower(CAST('-2147483647' AS integer))
+
+query error (42883)
+SELECT upper(CAST('-2147483647' AS integer))
+
+query error (42883)
+SELECT length(CAST('-2147483647' AS integer))
+
+query ?
+SELECT abs(CAST('-2147483647' AS integer))
+----
+2147483647
+
+query ?
+SELECT coalesce(CAST('-9223372036854775807' AS bigint)), coalesce(CAST(NULL AS bigint), CAST('-9223372036854775807' AS bigint)), coalesce(CAST(NULL AS bigint), CAST(NULL AS bigint))
+----
+-9223372036854775807 -9223372036854775807 NULL
+
+query ?
+SELECT coalesce(CAST('-9223372036854775807' AS bigint), CAST(NULL AS bigint)) IS NULL
+----
+f
+
+query ?
+SELECT CAST('-9223372036854775807' AS bigint) || 'x'
+----
+-9223372036854775807x
+
+query error (42883)
+SELECT lower(CAST('-9223372036854775807' AS bigint))
+
+query error (42883)
+SELECT upper(CAST('-9223372036854775807' AS bigint))
+
+query error (42883)
+SELECT length(CAST('-9223372036854775807' AS bigint))
+
+query ?
+SELECT abs(CAST('-9223372036854775807' AS bigint))
+----
+9223372036854775807
+
+query ?
+SELECT coalesce(CAST('-1.50' AS numeric)), coalesce(CAST(NULL AS numeric), CAST('-1.50' AS numeric)), coalesce(CAST(NULL AS numeric), CAST(NULL AS numeric))
+----
+-1.50 -1.50 NULL
+
+query ?
+SELECT coalesce(CAST('-1.50' AS numeric), CAST(NULL AS numeric)) IS NULL
+----
+f
+
+query ?
+SELECT CAST('-1.50' AS numeric) || 'x'
+----
+-1.50x
+
+query error (42883)
+SELECT lower(CAST('-1.50' AS numeric))
+
+query error (42883)
+SELECT upper(CAST('-1.50' AS numeric))
+
+query error (42883)
+SELECT length(CAST('-1.50' AS numeric))
+
+query ?
+SELECT abs(CAST('-1.50' AS numeric))
+----
+1.50
+
+query ?
+SELECT coalesce(CAST(' ' AS text)), coalesce(CAST(NULL AS text), CAST(' ' AS text)), coalesce(CAST(NULL AS text), CAST(NULL AS text))
+----
+" " " " NULL
+
+query ?
+SELECT coalesce(CAST(' ' AS text), CAST(NULL AS text)) IS NULL
+----
+f
+
+query ?
+SELECT CAST(' ' AS text) || 'x'
+----
+" x"
+
+query ?
+SELECT lower(CAST(' ' AS text))
+----
+" "
+
+query ?
+SELECT upper(CAST(' ' AS text))
+----
+" "
+
+query ?
+SELECT length(CAST(' ' AS text))
+----
+1
+
+query error (42883)
+SELECT abs(CAST(' ' AS text))
+
+query ?
+SELECT coalesce(CAST('00000000-0000-0000-0000-000000000001' AS uuid)), coalesce(CAST(NULL AS uuid), CAST('00000000-0000-0000-0000-000000000001' AS uuid)), coalesce(CAST(NULL AS uuid), CAST(NULL AS uuid))
+----
+00000000-0000-0000-0000-000000000001 00000000-0000-0000-0000-000000000001 NULL
+
+query ?
+SELECT coalesce(CAST('00000000-0000-0000-0000-000000000001' AS uuid), CAST(NULL AS uuid)) IS NULL
+----
+f
+
+query ?
+SELECT CAST('00000000-0000-0000-0000-000000000001' AS uuid) || 'x'
+----
+00000000-0000-0000-0000-000000000001x
+
+query error (42883)
+SELECT lower(CAST('00000000-0000-0000-0000-000000000001' AS uuid))
+
+query error (42883)
+SELECT upper(CAST('00000000-0000-0000-0000-000000000001' AS uuid))
+
+query error (42883)
+SELECT length(CAST('00000000-0000-0000-0000-000000000001' AS uuid))
+
+query error (42883)
+SELECT abs(CAST('00000000-0000-0000-0000-000000000001' AS uuid))
+
+query ?
+SELECT coalesce(CAST('1970-01-01 00:00:00+00' AS timestamptz)), coalesce(CAST(NULL AS timestamptz), CAST('1970-01-01 00:00:00+00' AS timestamptz)), coalesce(CAST(NULL AS timestamptz), CAST(NULL AS timestamptz))
+----
+1970-01-01 00:00:00+00 1970-01-01 00:00:00+00 NULL
+
+query ?
+SELECT coalesce(CAST('1970-01-01 00:00:00+00' AS timestamptz), CAST(NULL AS timestamptz)) IS NULL
+----
+f
+
+query ?
+SELECT CAST('1970-01-01 00:00:00+00' AS timestamptz) || 'x'
+----
+"1970-01-01 00:00:00+00x"
+
+query error (42883)
+SELECT lower(CAST('1970-01-01 00:00:00+00' AS timestamptz))
+
+query error (42883)
+SELECT upper(CAST('1970-01-01 00:00:00+00' AS timestamptz))
+
+query error (42883)
+SELECT length(CAST('1970-01-01 00:00:00+00' AS timestamptz))
+
+query error (42883)
+SELECT abs(CAST('1970-01-01 00:00:00+00' AS timestamptz))
+
+query error (42883)
+SELECT abs()
+
+query error (42883)
+SELECT abs(1, 2)
+
+query error (42883)
+SELECT lower()
+
+query error (42883)
+SELECT upper('a', 'b')
+
+query error (42883)
+SELECT nope(1)

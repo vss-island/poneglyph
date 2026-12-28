@@ -198,9 +198,30 @@ the shard that has the answer. The transfers of one account come from its histor
 
 ## Tests
 
-`cargo test` runs everything. The simulation in `src/sim.rs` stops the shards inside random disk
-operations and then loses or damages whatever was not synced. `tests/kill.rs` kills a real process
-with `SIGKILL` over and over. Both compare every balance with the transfers that were sent.
-The simulation also compares every account's history with a sorted list of all transfers, and the
-stores with new ones that it makes from the logs.
-`tests/sql.rs` uses the server through an ordinary Postgres driver.
+SQLite is tested by running the same code again and again with other inputs, in other setups and with
+things going wrong. The tests here copy that:
+
+| Tests | What they do |
+| --- | --- |
+| `src/sim.rs` | Stops the shards inside random disk operations, then loses or damages whatever was not synced. Compares balances, histories and stores with the transfers that were sent |
+| `tests/kill.rs` | Kills a real process with `SIGKILL`, over and over |
+| `tests/damage.rs` | Damages, cuts, swaps and extends the files, and fills up the disk |
+| `tests/model.rs` | Does random work on a ledger, and compares every answer with a simple model |
+| `tests/slt.rs` | Runs the thousands of SQL statements in [tests/slt](tests/slt/README.md) in five setups |
+| `tests/random_sql.rs` | Asks random questions in several ways that must agree, such as with and without a lookup by key |
+| `tests/postgres/` | Compares random queries, and the answers in the scripts, with a real Postgres |
+| `tests/garbage.rs` | Sends broken SQL and broken messages |
+| `tests/sql.rs`, `tests/ledger.rs`, `tests/command_line.rs` | Use the server, the library and the program like an application would |
+
+`cargo test` runs all of them except for `tests/postgres/`, which needs a server and says how to give it
+one. Random tests always try the same cases, unless these are set:
+
+- `PONEGLYPH_TEST_SCALE=20` tries 20 times as many. CI does that every night, with new seeds.
+- `PONEGLYPH_TEST_SEED=123` starts at another seed. A failure prints the seed that repeats it.
+
+New data goes to disk only once a shard has a MiB of it. Half of these setups use
+`Ledger::open_with_memory` with 1,000 bytes, so that small tests cover the stores on disk too.
+
+Two tools test the tests. `cargo llvm-cov` shows which lines they never reach. `cargo mutants` puts in
+bugs and reports the ones that no test notices. CI runs both every night, `cargo mutants` on a part of the
+code.

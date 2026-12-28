@@ -1,0 +1,3869 @@
+# Every text against every pattern.
+# Made by tests/postgres/matrix.rs with the answers of Postgres. Don't edit it.
+
+query ?
+SELECT '' LIKE ''
+----
+t
+
+query ?
+SELECT '' ILIKE ''
+----
+t
+
+query ?
+SELECT '' NOT LIKE ''
+----
+f
+
+query ?
+SELECT '' LIKE '%'
+----
+t
+
+query ?
+SELECT '' ILIKE '%'
+----
+t
+
+query ?
+SELECT '' NOT LIKE '%'
+----
+f
+
+query ?
+SELECT '' LIKE '%%'
+----
+t
+
+query ?
+SELECT '' ILIKE '%%'
+----
+t
+
+query ?
+SELECT '' NOT LIKE '%%'
+----
+f
+
+query ?
+SELECT '' LIKE '_'
+----
+f
+
+query ?
+SELECT '' ILIKE '_'
+----
+f
+
+query ?
+SELECT '' NOT LIKE '_'
+----
+t
+
+query ?
+SELECT '' LIKE '__'
+----
+f
+
+query ?
+SELECT '' ILIKE '__'
+----
+f
+
+query ?
+SELECT '' NOT LIKE '__'
+----
+t
+
+query ?
+SELECT '' LIKE 'a'
+----
+f
+
+query ?
+SELECT '' ILIKE 'a'
+----
+f
+
+query ?
+SELECT '' NOT LIKE 'a'
+----
+t
+
+query ?
+SELECT '' LIKE 'a%'
+----
+f
+
+query ?
+SELECT '' ILIKE 'a%'
+----
+f
+
+query ?
+SELECT '' NOT LIKE 'a%'
+----
+t
+
+query ?
+SELECT '' LIKE '%b'
+----
+f
+
+query ?
+SELECT '' ILIKE '%b'
+----
+f
+
+query ?
+SELECT '' NOT LIKE '%b'
+----
+t
+
+query ?
+SELECT '' LIKE '%a%'
+----
+f
+
+query ?
+SELECT '' ILIKE '%a%'
+----
+f
+
+query ?
+SELECT '' NOT LIKE '%a%'
+----
+t
+
+query ?
+SELECT '' LIKE '%ab'
+----
+f
+
+query ?
+SELECT '' ILIKE '%ab'
+----
+f
+
+query ?
+SELECT '' NOT LIKE '%ab'
+----
+t
+
+query ?
+SELECT '' LIKE 'a_b'
+----
+f
+
+query ?
+SELECT '' ILIKE 'a_b'
+----
+f
+
+query ?
+SELECT '' NOT LIKE 'a_b'
+----
+t
+
+query ?
+SELECT '' LIKE 'a\%b'
+----
+f
+
+query ?
+SELECT '' ILIKE 'a\%b'
+----
+f
+
+query ?
+SELECT '' NOT LIKE 'a\%b'
+----
+t
+
+query ?
+SELECT '' LIKE 'a\_b'
+----
+f
+
+query ?
+SELECT '' ILIKE 'a\_b'
+----
+f
+
+query ?
+SELECT '' NOT LIKE 'a\_b'
+----
+t
+
+query ?
+SELECT '' LIKE 'a\\b'
+----
+f
+
+query ?
+SELECT '' ILIKE 'a\\b'
+----
+f
+
+query ?
+SELECT '' NOT LIKE 'a\\b'
+----
+t
+
+query ?
+SELECT '' LIKE '_%_'
+----
+f
+
+query ?
+SELECT '' ILIKE '_%_'
+----
+f
+
+query ?
+SELECT '' NOT LIKE '_%_'
+----
+t
+
+query ?
+SELECT '' LIKE '%a%b%'
+----
+f
+
+query ?
+SELECT '' ILIKE '%a%b%'
+----
+f
+
+query ?
+SELECT '' NOT LIKE '%a%b%'
+----
+t
+
+query ?
+SELECT '' LIKE 'é'
+----
+f
+
+query ?
+SELECT '' ILIKE 'é'
+----
+f
+
+query ?
+SELECT '' NOT LIKE 'é'
+----
+t
+
+query ?
+SELECT '' LIKE 'É%'
+----
+f
+
+query ?
+SELECT '' ILIKE 'É%'
+----
+f
+
+query ?
+SELECT '' NOT LIKE 'É%'
+----
+t
+
+query ?
+SELECT '' LIKE '%X%c'
+----
+f
+
+query ?
+SELECT '' ILIKE '%X%c'
+----
+f
+
+query ?
+SELECT '' NOT LIKE '%X%c'
+----
+t
+
+query ?
+SELECT '' LIKE '\a'
+----
+f
+
+query ?
+SELECT '' ILIKE '\a'
+----
+f
+
+query ?
+SELECT '' NOT LIKE '\a'
+----
+t
+
+query ?
+SELECT '' LIKE 'a\'
+----
+f
+
+query ?
+SELECT '' ILIKE 'a\'
+----
+f
+
+query ?
+SELECT '' NOT LIKE 'a\'
+----
+t
+
+query ?
+SELECT '' LIKE '%\'
+----
+f
+
+query ?
+SELECT '' ILIKE '%\'
+----
+f
+
+query ?
+SELECT '' NOT LIKE '%\'
+----
+t
+
+query ?
+SELECT 'a' LIKE ''
+----
+f
+
+query ?
+SELECT 'a' ILIKE ''
+----
+f
+
+query ?
+SELECT 'a' NOT LIKE ''
+----
+t
+
+query ?
+SELECT 'a' LIKE '%'
+----
+t
+
+query ?
+SELECT 'a' ILIKE '%'
+----
+t
+
+query ?
+SELECT 'a' NOT LIKE '%'
+----
+f
+
+query ?
+SELECT 'a' LIKE '%%'
+----
+t
+
+query ?
+SELECT 'a' ILIKE '%%'
+----
+t
+
+query ?
+SELECT 'a' NOT LIKE '%%'
+----
+f
+
+query ?
+SELECT 'a' LIKE '_'
+----
+t
+
+query ?
+SELECT 'a' ILIKE '_'
+----
+t
+
+query ?
+SELECT 'a' NOT LIKE '_'
+----
+f
+
+query ?
+SELECT 'a' LIKE '__'
+----
+f
+
+query ?
+SELECT 'a' ILIKE '__'
+----
+f
+
+query ?
+SELECT 'a' NOT LIKE '__'
+----
+t
+
+query ?
+SELECT 'a' LIKE 'a'
+----
+t
+
+query ?
+SELECT 'a' ILIKE 'a'
+----
+t
+
+query ?
+SELECT 'a' NOT LIKE 'a'
+----
+f
+
+query ?
+SELECT 'a' LIKE 'a%'
+----
+t
+
+query ?
+SELECT 'a' ILIKE 'a%'
+----
+t
+
+query ?
+SELECT 'a' NOT LIKE 'a%'
+----
+f
+
+query ?
+SELECT 'a' LIKE '%b'
+----
+f
+
+query ?
+SELECT 'a' ILIKE '%b'
+----
+f
+
+query ?
+SELECT 'a' NOT LIKE '%b'
+----
+t
+
+query ?
+SELECT 'a' LIKE '%a%'
+----
+t
+
+query ?
+SELECT 'a' ILIKE '%a%'
+----
+t
+
+query ?
+SELECT 'a' NOT LIKE '%a%'
+----
+f
+
+query ?
+SELECT 'a' LIKE '%ab'
+----
+f
+
+query ?
+SELECT 'a' ILIKE '%ab'
+----
+f
+
+query ?
+SELECT 'a' NOT LIKE '%ab'
+----
+t
+
+query ?
+SELECT 'a' LIKE 'a_b'
+----
+f
+
+query ?
+SELECT 'a' ILIKE 'a_b'
+----
+f
+
+query ?
+SELECT 'a' NOT LIKE 'a_b'
+----
+t
+
+query ?
+SELECT 'a' LIKE 'a\%b'
+----
+f
+
+query ?
+SELECT 'a' ILIKE 'a\%b'
+----
+f
+
+query ?
+SELECT 'a' NOT LIKE 'a\%b'
+----
+t
+
+query ?
+SELECT 'a' LIKE 'a\_b'
+----
+f
+
+query ?
+SELECT 'a' ILIKE 'a\_b'
+----
+f
+
+query ?
+SELECT 'a' NOT LIKE 'a\_b'
+----
+t
+
+query ?
+SELECT 'a' LIKE 'a\\b'
+----
+f
+
+query ?
+SELECT 'a' ILIKE 'a\\b'
+----
+f
+
+query ?
+SELECT 'a' NOT LIKE 'a\\b'
+----
+t
+
+query ?
+SELECT 'a' LIKE '_%_'
+----
+f
+
+query ?
+SELECT 'a' ILIKE '_%_'
+----
+f
+
+query ?
+SELECT 'a' NOT LIKE '_%_'
+----
+t
+
+query ?
+SELECT 'a' LIKE '%a%b%'
+----
+f
+
+query ?
+SELECT 'a' ILIKE '%a%b%'
+----
+f
+
+query ?
+SELECT 'a' NOT LIKE '%a%b%'
+----
+t
+
+query ?
+SELECT 'a' LIKE 'é'
+----
+f
+
+query ?
+SELECT 'a' ILIKE 'é'
+----
+f
+
+query ?
+SELECT 'a' NOT LIKE 'é'
+----
+t
+
+query ?
+SELECT 'a' LIKE 'É%'
+----
+f
+
+query ?
+SELECT 'a' ILIKE 'É%'
+----
+f
+
+query ?
+SELECT 'a' NOT LIKE 'É%'
+----
+t
+
+query ?
+SELECT 'a' LIKE '%X%c'
+----
+f
+
+query ?
+SELECT 'a' ILIKE '%X%c'
+----
+f
+
+query ?
+SELECT 'a' NOT LIKE '%X%c'
+----
+t
+
+query ?
+SELECT 'a' LIKE '\a'
+----
+t
+
+query ?
+SELECT 'a' ILIKE '\a'
+----
+t
+
+query ?
+SELECT 'a' NOT LIKE '\a'
+----
+f
+
+query ?
+SELECT 'a' LIKE 'a\'
+----
+f
+
+query ?
+SELECT 'a' ILIKE 'a\'
+----
+f
+
+query ?
+SELECT 'a' NOT LIKE 'a\'
+----
+t
+
+query error (22025)
+SELECT 'a' LIKE '%\'
+
+query error (22025)
+SELECT 'a' ILIKE '%\'
+
+query error (22025)
+SELECT 'a' NOT LIKE '%\'
+
+query ?
+SELECT 'A' LIKE ''
+----
+f
+
+query ?
+SELECT 'A' ILIKE ''
+----
+f
+
+query ?
+SELECT 'A' NOT LIKE ''
+----
+t
+
+query ?
+SELECT 'A' LIKE '%'
+----
+t
+
+query ?
+SELECT 'A' ILIKE '%'
+----
+t
+
+query ?
+SELECT 'A' NOT LIKE '%'
+----
+f
+
+query ?
+SELECT 'A' LIKE '%%'
+----
+t
+
+query ?
+SELECT 'A' ILIKE '%%'
+----
+t
+
+query ?
+SELECT 'A' NOT LIKE '%%'
+----
+f
+
+query ?
+SELECT 'A' LIKE '_'
+----
+t
+
+query ?
+SELECT 'A' ILIKE '_'
+----
+t
+
+query ?
+SELECT 'A' NOT LIKE '_'
+----
+f
+
+query ?
+SELECT 'A' LIKE '__'
+----
+f
+
+query ?
+SELECT 'A' ILIKE '__'
+----
+f
+
+query ?
+SELECT 'A' NOT LIKE '__'
+----
+t
+
+query ?
+SELECT 'A' LIKE 'a'
+----
+f
+
+query ?
+SELECT 'A' ILIKE 'a'
+----
+t
+
+query ?
+SELECT 'A' NOT LIKE 'a'
+----
+t
+
+query ?
+SELECT 'A' LIKE 'a%'
+----
+f
+
+query ?
+SELECT 'A' ILIKE 'a%'
+----
+t
+
+query ?
+SELECT 'A' NOT LIKE 'a%'
+----
+t
+
+query ?
+SELECT 'A' LIKE '%b'
+----
+f
+
+query ?
+SELECT 'A' ILIKE '%b'
+----
+f
+
+query ?
+SELECT 'A' NOT LIKE '%b'
+----
+t
+
+query ?
+SELECT 'A' LIKE '%a%'
+----
+f
+
+query ?
+SELECT 'A' ILIKE '%a%'
+----
+t
+
+query ?
+SELECT 'A' NOT LIKE '%a%'
+----
+t
+
+query ?
+SELECT 'A' LIKE '%ab'
+----
+f
+
+query ?
+SELECT 'A' ILIKE '%ab'
+----
+f
+
+query ?
+SELECT 'A' NOT LIKE '%ab'
+----
+t
+
+query ?
+SELECT 'A' LIKE 'a_b'
+----
+f
+
+query ?
+SELECT 'A' ILIKE 'a_b'
+----
+f
+
+query ?
+SELECT 'A' NOT LIKE 'a_b'
+----
+t
+
+query ?
+SELECT 'A' LIKE 'a\%b'
+----
+f
+
+query ?
+SELECT 'A' ILIKE 'a\%b'
+----
+f
+
+query ?
+SELECT 'A' NOT LIKE 'a\%b'
+----
+t
+
+query ?
+SELECT 'A' LIKE 'a\_b'
+----
+f
+
+query ?
+SELECT 'A' ILIKE 'a\_b'
+----
+f
+
+query ?
+SELECT 'A' NOT LIKE 'a\_b'
+----
+t
+
+query ?
+SELECT 'A' LIKE 'a\\b'
+----
+f
+
+query ?
+SELECT 'A' ILIKE 'a\\b'
+----
+f
+
+query ?
+SELECT 'A' NOT LIKE 'a\\b'
+----
+t
+
+query ?
+SELECT 'A' LIKE '_%_'
+----
+f
+
+query ?
+SELECT 'A' ILIKE '_%_'
+----
+f
+
+query ?
+SELECT 'A' NOT LIKE '_%_'
+----
+t
+
+query ?
+SELECT 'A' LIKE '%a%b%'
+----
+f
+
+query ?
+SELECT 'A' ILIKE '%a%b%'
+----
+f
+
+query ?
+SELECT 'A' NOT LIKE '%a%b%'
+----
+t
+
+query ?
+SELECT 'A' LIKE 'é'
+----
+f
+
+query ?
+SELECT 'A' ILIKE 'é'
+----
+f
+
+query ?
+SELECT 'A' NOT LIKE 'é'
+----
+t
+
+query ?
+SELECT 'A' LIKE 'É%'
+----
+f
+
+query ?
+SELECT 'A' ILIKE 'É%'
+----
+f
+
+query ?
+SELECT 'A' NOT LIKE 'É%'
+----
+t
+
+query ?
+SELECT 'A' LIKE '%X%c'
+----
+f
+
+query ?
+SELECT 'A' ILIKE '%X%c'
+----
+f
+
+query ?
+SELECT 'A' NOT LIKE '%X%c'
+----
+t
+
+query ?
+SELECT 'A' LIKE '\a'
+----
+f
+
+query ?
+SELECT 'A' ILIKE '\a'
+----
+t
+
+query ?
+SELECT 'A' NOT LIKE '\a'
+----
+t
+
+query ?
+SELECT 'A' LIKE 'a\'
+----
+f
+
+query ?
+SELECT 'A' ILIKE 'a\'
+----
+f
+
+query ?
+SELECT 'A' NOT LIKE 'a\'
+----
+t
+
+query error (22025)
+SELECT 'A' LIKE '%\'
+
+query error (22025)
+SELECT 'A' ILIKE '%\'
+
+query error (22025)
+SELECT 'A' NOT LIKE '%\'
+
+query ?
+SELECT 'ab' LIKE ''
+----
+f
+
+query ?
+SELECT 'ab' ILIKE ''
+----
+f
+
+query ?
+SELECT 'ab' NOT LIKE ''
+----
+t
+
+query ?
+SELECT 'ab' LIKE '%'
+----
+t
+
+query ?
+SELECT 'ab' ILIKE '%'
+----
+t
+
+query ?
+SELECT 'ab' NOT LIKE '%'
+----
+f
+
+query ?
+SELECT 'ab' LIKE '%%'
+----
+t
+
+query ?
+SELECT 'ab' ILIKE '%%'
+----
+t
+
+query ?
+SELECT 'ab' NOT LIKE '%%'
+----
+f
+
+query ?
+SELECT 'ab' LIKE '_'
+----
+f
+
+query ?
+SELECT 'ab' ILIKE '_'
+----
+f
+
+query ?
+SELECT 'ab' NOT LIKE '_'
+----
+t
+
+query ?
+SELECT 'ab' LIKE '__'
+----
+t
+
+query ?
+SELECT 'ab' ILIKE '__'
+----
+t
+
+query ?
+SELECT 'ab' NOT LIKE '__'
+----
+f
+
+query ?
+SELECT 'ab' LIKE 'a'
+----
+f
+
+query ?
+SELECT 'ab' ILIKE 'a'
+----
+f
+
+query ?
+SELECT 'ab' NOT LIKE 'a'
+----
+t
+
+query ?
+SELECT 'ab' LIKE 'a%'
+----
+t
+
+query ?
+SELECT 'ab' ILIKE 'a%'
+----
+t
+
+query ?
+SELECT 'ab' NOT LIKE 'a%'
+----
+f
+
+query ?
+SELECT 'ab' LIKE '%b'
+----
+t
+
+query ?
+SELECT 'ab' ILIKE '%b'
+----
+t
+
+query ?
+SELECT 'ab' NOT LIKE '%b'
+----
+f
+
+query ?
+SELECT 'ab' LIKE '%a%'
+----
+t
+
+query ?
+SELECT 'ab' ILIKE '%a%'
+----
+t
+
+query ?
+SELECT 'ab' NOT LIKE '%a%'
+----
+f
+
+query ?
+SELECT 'ab' LIKE '%ab'
+----
+t
+
+query ?
+SELECT 'ab' ILIKE '%ab'
+----
+t
+
+query ?
+SELECT 'ab' NOT LIKE '%ab'
+----
+f
+
+query ?
+SELECT 'ab' LIKE 'a_b'
+----
+f
+
+query ?
+SELECT 'ab' ILIKE 'a_b'
+----
+f
+
+query ?
+SELECT 'ab' NOT LIKE 'a_b'
+----
+t
+
+query ?
+SELECT 'ab' LIKE 'a\%b'
+----
+f
+
+query ?
+SELECT 'ab' ILIKE 'a\%b'
+----
+f
+
+query ?
+SELECT 'ab' NOT LIKE 'a\%b'
+----
+t
+
+query ?
+SELECT 'ab' LIKE 'a\_b'
+----
+f
+
+query ?
+SELECT 'ab' ILIKE 'a\_b'
+----
+f
+
+query ?
+SELECT 'ab' NOT LIKE 'a\_b'
+----
+t
+
+query ?
+SELECT 'ab' LIKE 'a\\b'
+----
+f
+
+query ?
+SELECT 'ab' ILIKE 'a\\b'
+----
+f
+
+query ?
+SELECT 'ab' NOT LIKE 'a\\b'
+----
+t
+
+query ?
+SELECT 'ab' LIKE '_%_'
+----
+t
+
+query ?
+SELECT 'ab' ILIKE '_%_'
+----
+t
+
+query ?
+SELECT 'ab' NOT LIKE '_%_'
+----
+f
+
+query ?
+SELECT 'ab' LIKE '%a%b%'
+----
+t
+
+query ?
+SELECT 'ab' ILIKE '%a%b%'
+----
+t
+
+query ?
+SELECT 'ab' NOT LIKE '%a%b%'
+----
+f
+
+query ?
+SELECT 'ab' LIKE 'é'
+----
+f
+
+query ?
+SELECT 'ab' ILIKE 'é'
+----
+f
+
+query ?
+SELECT 'ab' NOT LIKE 'é'
+----
+t
+
+query ?
+SELECT 'ab' LIKE 'É%'
+----
+f
+
+query ?
+SELECT 'ab' ILIKE 'É%'
+----
+f
+
+query ?
+SELECT 'ab' NOT LIKE 'É%'
+----
+t
+
+query ?
+SELECT 'ab' LIKE '%X%c'
+----
+f
+
+query ?
+SELECT 'ab' ILIKE '%X%c'
+----
+f
+
+query ?
+SELECT 'ab' NOT LIKE '%X%c'
+----
+t
+
+query ?
+SELECT 'ab' LIKE '\a'
+----
+f
+
+query ?
+SELECT 'ab' ILIKE '\a'
+----
+f
+
+query ?
+SELECT 'ab' NOT LIKE '\a'
+----
+t
+
+query error (22025)
+SELECT 'ab' LIKE 'a\'
+
+query error (22025)
+SELECT 'ab' ILIKE 'a\'
+
+query error (22025)
+SELECT 'ab' NOT LIKE 'a\'
+
+query error (22025)
+SELECT 'ab' LIKE '%\'
+
+query error (22025)
+SELECT 'ab' ILIKE '%\'
+
+query error (22025)
+SELECT 'ab' NOT LIKE '%\'
+
+query ?
+SELECT 'aab' LIKE ''
+----
+f
+
+query ?
+SELECT 'aab' ILIKE ''
+----
+f
+
+query ?
+SELECT 'aab' NOT LIKE ''
+----
+t
+
+query ?
+SELECT 'aab' LIKE '%'
+----
+t
+
+query ?
+SELECT 'aab' ILIKE '%'
+----
+t
+
+query ?
+SELECT 'aab' NOT LIKE '%'
+----
+f
+
+query ?
+SELECT 'aab' LIKE '%%'
+----
+t
+
+query ?
+SELECT 'aab' ILIKE '%%'
+----
+t
+
+query ?
+SELECT 'aab' NOT LIKE '%%'
+----
+f
+
+query ?
+SELECT 'aab' LIKE '_'
+----
+f
+
+query ?
+SELECT 'aab' ILIKE '_'
+----
+f
+
+query ?
+SELECT 'aab' NOT LIKE '_'
+----
+t
+
+query ?
+SELECT 'aab' LIKE '__'
+----
+f
+
+query ?
+SELECT 'aab' ILIKE '__'
+----
+f
+
+query ?
+SELECT 'aab' NOT LIKE '__'
+----
+t
+
+query ?
+SELECT 'aab' LIKE 'a'
+----
+f
+
+query ?
+SELECT 'aab' ILIKE 'a'
+----
+f
+
+query ?
+SELECT 'aab' NOT LIKE 'a'
+----
+t
+
+query ?
+SELECT 'aab' LIKE 'a%'
+----
+t
+
+query ?
+SELECT 'aab' ILIKE 'a%'
+----
+t
+
+query ?
+SELECT 'aab' NOT LIKE 'a%'
+----
+f
+
+query ?
+SELECT 'aab' LIKE '%b'
+----
+t
+
+query ?
+SELECT 'aab' ILIKE '%b'
+----
+t
+
+query ?
+SELECT 'aab' NOT LIKE '%b'
+----
+f
+
+query ?
+SELECT 'aab' LIKE '%a%'
+----
+t
+
+query ?
+SELECT 'aab' ILIKE '%a%'
+----
+t
+
+query ?
+SELECT 'aab' NOT LIKE '%a%'
+----
+f
+
+query ?
+SELECT 'aab' LIKE '%ab'
+----
+t
+
+query ?
+SELECT 'aab' ILIKE '%ab'
+----
+t
+
+query ?
+SELECT 'aab' NOT LIKE '%ab'
+----
+f
+
+query ?
+SELECT 'aab' LIKE 'a_b'
+----
+t
+
+query ?
+SELECT 'aab' ILIKE 'a_b'
+----
+t
+
+query ?
+SELECT 'aab' NOT LIKE 'a_b'
+----
+f
+
+query ?
+SELECT 'aab' LIKE 'a\%b'
+----
+f
+
+query ?
+SELECT 'aab' ILIKE 'a\%b'
+----
+f
+
+query ?
+SELECT 'aab' NOT LIKE 'a\%b'
+----
+t
+
+query ?
+SELECT 'aab' LIKE 'a\_b'
+----
+f
+
+query ?
+SELECT 'aab' ILIKE 'a\_b'
+----
+f
+
+query ?
+SELECT 'aab' NOT LIKE 'a\_b'
+----
+t
+
+query ?
+SELECT 'aab' LIKE 'a\\b'
+----
+f
+
+query ?
+SELECT 'aab' ILIKE 'a\\b'
+----
+f
+
+query ?
+SELECT 'aab' NOT LIKE 'a\\b'
+----
+t
+
+query ?
+SELECT 'aab' LIKE '_%_'
+----
+t
+
+query ?
+SELECT 'aab' ILIKE '_%_'
+----
+t
+
+query ?
+SELECT 'aab' NOT LIKE '_%_'
+----
+f
+
+query ?
+SELECT 'aab' LIKE '%a%b%'
+----
+t
+
+query ?
+SELECT 'aab' ILIKE '%a%b%'
+----
+t
+
+query ?
+SELECT 'aab' NOT LIKE '%a%b%'
+----
+f
+
+query ?
+SELECT 'aab' LIKE 'é'
+----
+f
+
+query ?
+SELECT 'aab' ILIKE 'é'
+----
+f
+
+query ?
+SELECT 'aab' NOT LIKE 'é'
+----
+t
+
+query ?
+SELECT 'aab' LIKE 'É%'
+----
+f
+
+query ?
+SELECT 'aab' ILIKE 'É%'
+----
+f
+
+query ?
+SELECT 'aab' NOT LIKE 'É%'
+----
+t
+
+query ?
+SELECT 'aab' LIKE '%X%c'
+----
+f
+
+query ?
+SELECT 'aab' ILIKE '%X%c'
+----
+f
+
+query ?
+SELECT 'aab' NOT LIKE '%X%c'
+----
+t
+
+query ?
+SELECT 'aab' LIKE '\a'
+----
+f
+
+query ?
+SELECT 'aab' ILIKE '\a'
+----
+f
+
+query ?
+SELECT 'aab' NOT LIKE '\a'
+----
+t
+
+query error (22025)
+SELECT 'aab' LIKE 'a\'
+
+query error (22025)
+SELECT 'aab' ILIKE 'a\'
+
+query error (22025)
+SELECT 'aab' NOT LIKE 'a\'
+
+query error (22025)
+SELECT 'aab' LIKE '%\'
+
+query error (22025)
+SELECT 'aab' ILIKE '%\'
+
+query error (22025)
+SELECT 'aab' NOT LIKE '%\'
+
+query ?
+SELECT 'abab' LIKE ''
+----
+f
+
+query ?
+SELECT 'abab' ILIKE ''
+----
+f
+
+query ?
+SELECT 'abab' NOT LIKE ''
+----
+t
+
+query ?
+SELECT 'abab' LIKE '%'
+----
+t
+
+query ?
+SELECT 'abab' ILIKE '%'
+----
+t
+
+query ?
+SELECT 'abab' NOT LIKE '%'
+----
+f
+
+query ?
+SELECT 'abab' LIKE '%%'
+----
+t
+
+query ?
+SELECT 'abab' ILIKE '%%'
+----
+t
+
+query ?
+SELECT 'abab' NOT LIKE '%%'
+----
+f
+
+query ?
+SELECT 'abab' LIKE '_'
+----
+f
+
+query ?
+SELECT 'abab' ILIKE '_'
+----
+f
+
+query ?
+SELECT 'abab' NOT LIKE '_'
+----
+t
+
+query ?
+SELECT 'abab' LIKE '__'
+----
+f
+
+query ?
+SELECT 'abab' ILIKE '__'
+----
+f
+
+query ?
+SELECT 'abab' NOT LIKE '__'
+----
+t
+
+query ?
+SELECT 'abab' LIKE 'a'
+----
+f
+
+query ?
+SELECT 'abab' ILIKE 'a'
+----
+f
+
+query ?
+SELECT 'abab' NOT LIKE 'a'
+----
+t
+
+query ?
+SELECT 'abab' LIKE 'a%'
+----
+t
+
+query ?
+SELECT 'abab' ILIKE 'a%'
+----
+t
+
+query ?
+SELECT 'abab' NOT LIKE 'a%'
+----
+f
+
+query ?
+SELECT 'abab' LIKE '%b'
+----
+t
+
+query ?
+SELECT 'abab' ILIKE '%b'
+----
+t
+
+query ?
+SELECT 'abab' NOT LIKE '%b'
+----
+f
+
+query ?
+SELECT 'abab' LIKE '%a%'
+----
+t
+
+query ?
+SELECT 'abab' ILIKE '%a%'
+----
+t
+
+query ?
+SELECT 'abab' NOT LIKE '%a%'
+----
+f
+
+query ?
+SELECT 'abab' LIKE '%ab'
+----
+t
+
+query ?
+SELECT 'abab' ILIKE '%ab'
+----
+t
+
+query ?
+SELECT 'abab' NOT LIKE '%ab'
+----
+f
+
+query ?
+SELECT 'abab' LIKE 'a_b'
+----
+f
+
+query ?
+SELECT 'abab' ILIKE 'a_b'
+----
+f
+
+query ?
+SELECT 'abab' NOT LIKE 'a_b'
+----
+t
+
+query ?
+SELECT 'abab' LIKE 'a\%b'
+----
+f
+
+query ?
+SELECT 'abab' ILIKE 'a\%b'
+----
+f
+
+query ?
+SELECT 'abab' NOT LIKE 'a\%b'
+----
+t
+
+query ?
+SELECT 'abab' LIKE 'a\_b'
+----
+f
+
+query ?
+SELECT 'abab' ILIKE 'a\_b'
+----
+f
+
+query ?
+SELECT 'abab' NOT LIKE 'a\_b'
+----
+t
+
+query ?
+SELECT 'abab' LIKE 'a\\b'
+----
+f
+
+query ?
+SELECT 'abab' ILIKE 'a\\b'
+----
+f
+
+query ?
+SELECT 'abab' NOT LIKE 'a\\b'
+----
+t
+
+query ?
+SELECT 'abab' LIKE '_%_'
+----
+t
+
+query ?
+SELECT 'abab' ILIKE '_%_'
+----
+t
+
+query ?
+SELECT 'abab' NOT LIKE '_%_'
+----
+f
+
+query ?
+SELECT 'abab' LIKE '%a%b%'
+----
+t
+
+query ?
+SELECT 'abab' ILIKE '%a%b%'
+----
+t
+
+query ?
+SELECT 'abab' NOT LIKE '%a%b%'
+----
+f
+
+query ?
+SELECT 'abab' LIKE 'é'
+----
+f
+
+query ?
+SELECT 'abab' ILIKE 'é'
+----
+f
+
+query ?
+SELECT 'abab' NOT LIKE 'é'
+----
+t
+
+query ?
+SELECT 'abab' LIKE 'É%'
+----
+f
+
+query ?
+SELECT 'abab' ILIKE 'É%'
+----
+f
+
+query ?
+SELECT 'abab' NOT LIKE 'É%'
+----
+t
+
+query ?
+SELECT 'abab' LIKE '%X%c'
+----
+f
+
+query ?
+SELECT 'abab' ILIKE '%X%c'
+----
+f
+
+query ?
+SELECT 'abab' NOT LIKE '%X%c'
+----
+t
+
+query ?
+SELECT 'abab' LIKE '\a'
+----
+f
+
+query ?
+SELECT 'abab' ILIKE '\a'
+----
+f
+
+query ?
+SELECT 'abab' NOT LIKE '\a'
+----
+t
+
+query error (22025)
+SELECT 'abab' LIKE 'a\'
+
+query error (22025)
+SELECT 'abab' ILIKE 'a\'
+
+query error (22025)
+SELECT 'abab' NOT LIKE 'a\'
+
+query error (22025)
+SELECT 'abab' LIKE '%\'
+
+query error (22025)
+SELECT 'abab' ILIKE '%\'
+
+query error (22025)
+SELECT 'abab' NOT LIKE '%\'
+
+query ?
+SELECT 'a%b' LIKE ''
+----
+f
+
+query ?
+SELECT 'a%b' ILIKE ''
+----
+f
+
+query ?
+SELECT 'a%b' NOT LIKE ''
+----
+t
+
+query ?
+SELECT 'a%b' LIKE '%'
+----
+t
+
+query ?
+SELECT 'a%b' ILIKE '%'
+----
+t
+
+query ?
+SELECT 'a%b' NOT LIKE '%'
+----
+f
+
+query ?
+SELECT 'a%b' LIKE '%%'
+----
+t
+
+query ?
+SELECT 'a%b' ILIKE '%%'
+----
+t
+
+query ?
+SELECT 'a%b' NOT LIKE '%%'
+----
+f
+
+query ?
+SELECT 'a%b' LIKE '_'
+----
+f
+
+query ?
+SELECT 'a%b' ILIKE '_'
+----
+f
+
+query ?
+SELECT 'a%b' NOT LIKE '_'
+----
+t
+
+query ?
+SELECT 'a%b' LIKE '__'
+----
+f
+
+query ?
+SELECT 'a%b' ILIKE '__'
+----
+f
+
+query ?
+SELECT 'a%b' NOT LIKE '__'
+----
+t
+
+query ?
+SELECT 'a%b' LIKE 'a'
+----
+f
+
+query ?
+SELECT 'a%b' ILIKE 'a'
+----
+f
+
+query ?
+SELECT 'a%b' NOT LIKE 'a'
+----
+t
+
+query ?
+SELECT 'a%b' LIKE 'a%'
+----
+t
+
+query ?
+SELECT 'a%b' ILIKE 'a%'
+----
+t
+
+query ?
+SELECT 'a%b' NOT LIKE 'a%'
+----
+f
+
+query ?
+SELECT 'a%b' LIKE '%b'
+----
+t
+
+query ?
+SELECT 'a%b' ILIKE '%b'
+----
+t
+
+query ?
+SELECT 'a%b' NOT LIKE '%b'
+----
+f
+
+query ?
+SELECT 'a%b' LIKE '%a%'
+----
+t
+
+query ?
+SELECT 'a%b' ILIKE '%a%'
+----
+t
+
+query ?
+SELECT 'a%b' NOT LIKE '%a%'
+----
+f
+
+query ?
+SELECT 'a%b' LIKE '%ab'
+----
+f
+
+query ?
+SELECT 'a%b' ILIKE '%ab'
+----
+f
+
+query ?
+SELECT 'a%b' NOT LIKE '%ab'
+----
+t
+
+query ?
+SELECT 'a%b' LIKE 'a_b'
+----
+t
+
+query ?
+SELECT 'a%b' ILIKE 'a_b'
+----
+t
+
+query ?
+SELECT 'a%b' NOT LIKE 'a_b'
+----
+f
+
+query ?
+SELECT 'a%b' LIKE 'a\%b'
+----
+t
+
+query ?
+SELECT 'a%b' ILIKE 'a\%b'
+----
+t
+
+query ?
+SELECT 'a%b' NOT LIKE 'a\%b'
+----
+f
+
+query ?
+SELECT 'a%b' LIKE 'a\_b'
+----
+f
+
+query ?
+SELECT 'a%b' ILIKE 'a\_b'
+----
+f
+
+query ?
+SELECT 'a%b' NOT LIKE 'a\_b'
+----
+t
+
+query ?
+SELECT 'a%b' LIKE 'a\\b'
+----
+f
+
+query ?
+SELECT 'a%b' ILIKE 'a\\b'
+----
+f
+
+query ?
+SELECT 'a%b' NOT LIKE 'a\\b'
+----
+t
+
+query ?
+SELECT 'a%b' LIKE '_%_'
+----
+t
+
+query ?
+SELECT 'a%b' ILIKE '_%_'
+----
+t
+
+query ?
+SELECT 'a%b' NOT LIKE '_%_'
+----
+f
+
+query ?
+SELECT 'a%b' LIKE '%a%b%'
+----
+t
+
+query ?
+SELECT 'a%b' ILIKE '%a%b%'
+----
+t
+
+query ?
+SELECT 'a%b' NOT LIKE '%a%b%'
+----
+f
+
+query ?
+SELECT 'a%b' LIKE 'é'
+----
+f
+
+query ?
+SELECT 'a%b' ILIKE 'é'
+----
+f
+
+query ?
+SELECT 'a%b' NOT LIKE 'é'
+----
+t
+
+query ?
+SELECT 'a%b' LIKE 'É%'
+----
+f
+
+query ?
+SELECT 'a%b' ILIKE 'É%'
+----
+f
+
+query ?
+SELECT 'a%b' NOT LIKE 'É%'
+----
+t
+
+query ?
+SELECT 'a%b' LIKE '%X%c'
+----
+f
+
+query ?
+SELECT 'a%b' ILIKE '%X%c'
+----
+f
+
+query ?
+SELECT 'a%b' NOT LIKE '%X%c'
+----
+t
+
+query ?
+SELECT 'a%b' LIKE '\a'
+----
+f
+
+query ?
+SELECT 'a%b' ILIKE '\a'
+----
+f
+
+query ?
+SELECT 'a%b' NOT LIKE '\a'
+----
+t
+
+query error (22025)
+SELECT 'a%b' LIKE 'a\'
+
+query error (22025)
+SELECT 'a%b' ILIKE 'a\'
+
+query error (22025)
+SELECT 'a%b' NOT LIKE 'a\'
+
+query error (22025)
+SELECT 'a%b' LIKE '%\'
+
+query error (22025)
+SELECT 'a%b' ILIKE '%\'
+
+query error (22025)
+SELECT 'a%b' NOT LIKE '%\'
+
+query ?
+SELECT 'a_b' LIKE ''
+----
+f
+
+query ?
+SELECT 'a_b' ILIKE ''
+----
+f
+
+query ?
+SELECT 'a_b' NOT LIKE ''
+----
+t
+
+query ?
+SELECT 'a_b' LIKE '%'
+----
+t
+
+query ?
+SELECT 'a_b' ILIKE '%'
+----
+t
+
+query ?
+SELECT 'a_b' NOT LIKE '%'
+----
+f
+
+query ?
+SELECT 'a_b' LIKE '%%'
+----
+t
+
+query ?
+SELECT 'a_b' ILIKE '%%'
+----
+t
+
+query ?
+SELECT 'a_b' NOT LIKE '%%'
+----
+f
+
+query ?
+SELECT 'a_b' LIKE '_'
+----
+f
+
+query ?
+SELECT 'a_b' ILIKE '_'
+----
+f
+
+query ?
+SELECT 'a_b' NOT LIKE '_'
+----
+t
+
+query ?
+SELECT 'a_b' LIKE '__'
+----
+f
+
+query ?
+SELECT 'a_b' ILIKE '__'
+----
+f
+
+query ?
+SELECT 'a_b' NOT LIKE '__'
+----
+t
+
+query ?
+SELECT 'a_b' LIKE 'a'
+----
+f
+
+query ?
+SELECT 'a_b' ILIKE 'a'
+----
+f
+
+query ?
+SELECT 'a_b' NOT LIKE 'a'
+----
+t
+
+query ?
+SELECT 'a_b' LIKE 'a%'
+----
+t
+
+query ?
+SELECT 'a_b' ILIKE 'a%'
+----
+t
+
+query ?
+SELECT 'a_b' NOT LIKE 'a%'
+----
+f
+
+query ?
+SELECT 'a_b' LIKE '%b'
+----
+t
+
+query ?
+SELECT 'a_b' ILIKE '%b'
+----
+t
+
+query ?
+SELECT 'a_b' NOT LIKE '%b'
+----
+f
+
+query ?
+SELECT 'a_b' LIKE '%a%'
+----
+t
+
+query ?
+SELECT 'a_b' ILIKE '%a%'
+----
+t
+
+query ?
+SELECT 'a_b' NOT LIKE '%a%'
+----
+f
+
+query ?
+SELECT 'a_b' LIKE '%ab'
+----
+f
+
+query ?
+SELECT 'a_b' ILIKE '%ab'
+----
+f
+
+query ?
+SELECT 'a_b' NOT LIKE '%ab'
+----
+t
+
+query ?
+SELECT 'a_b' LIKE 'a_b'
+----
+t
+
+query ?
+SELECT 'a_b' ILIKE 'a_b'
+----
+t
+
+query ?
+SELECT 'a_b' NOT LIKE 'a_b'
+----
+f
+
+query ?
+SELECT 'a_b' LIKE 'a\%b'
+----
+f
+
+query ?
+SELECT 'a_b' ILIKE 'a\%b'
+----
+f
+
+query ?
+SELECT 'a_b' NOT LIKE 'a\%b'
+----
+t
+
+query ?
+SELECT 'a_b' LIKE 'a\_b'
+----
+t
+
+query ?
+SELECT 'a_b' ILIKE 'a\_b'
+----
+t
+
+query ?
+SELECT 'a_b' NOT LIKE 'a\_b'
+----
+f
+
+query ?
+SELECT 'a_b' LIKE 'a\\b'
+----
+f
+
+query ?
+SELECT 'a_b' ILIKE 'a\\b'
+----
+f
+
+query ?
+SELECT 'a_b' NOT LIKE 'a\\b'
+----
+t
+
+query ?
+SELECT 'a_b' LIKE '_%_'
+----
+t
+
+query ?
+SELECT 'a_b' ILIKE '_%_'
+----
+t
+
+query ?
+SELECT 'a_b' NOT LIKE '_%_'
+----
+f
+
+query ?
+SELECT 'a_b' LIKE '%a%b%'
+----
+t
+
+query ?
+SELECT 'a_b' ILIKE '%a%b%'
+----
+t
+
+query ?
+SELECT 'a_b' NOT LIKE '%a%b%'
+----
+f
+
+query ?
+SELECT 'a_b' LIKE 'é'
+----
+f
+
+query ?
+SELECT 'a_b' ILIKE 'é'
+----
+f
+
+query ?
+SELECT 'a_b' NOT LIKE 'é'
+----
+t
+
+query ?
+SELECT 'a_b' LIKE 'É%'
+----
+f
+
+query ?
+SELECT 'a_b' ILIKE 'É%'
+----
+f
+
+query ?
+SELECT 'a_b' NOT LIKE 'É%'
+----
+t
+
+query ?
+SELECT 'a_b' LIKE '%X%c'
+----
+f
+
+query ?
+SELECT 'a_b' ILIKE '%X%c'
+----
+f
+
+query ?
+SELECT 'a_b' NOT LIKE '%X%c'
+----
+t
+
+query ?
+SELECT 'a_b' LIKE '\a'
+----
+f
+
+query ?
+SELECT 'a_b' ILIKE '\a'
+----
+f
+
+query ?
+SELECT 'a_b' NOT LIKE '\a'
+----
+t
+
+query error (22025)
+SELECT 'a_b' LIKE 'a\'
+
+query error (22025)
+SELECT 'a_b' ILIKE 'a\'
+
+query error (22025)
+SELECT 'a_b' NOT LIKE 'a\'
+
+query error (22025)
+SELECT 'a_b' LIKE '%\'
+
+query error (22025)
+SELECT 'a_b' ILIKE '%\'
+
+query error (22025)
+SELECT 'a_b' NOT LIKE '%\'
+
+query ?
+SELECT 'a\b' LIKE ''
+----
+f
+
+query ?
+SELECT 'a\b' ILIKE ''
+----
+f
+
+query ?
+SELECT 'a\b' NOT LIKE ''
+----
+t
+
+query ?
+SELECT 'a\b' LIKE '%'
+----
+t
+
+query ?
+SELECT 'a\b' ILIKE '%'
+----
+t
+
+query ?
+SELECT 'a\b' NOT LIKE '%'
+----
+f
+
+query ?
+SELECT 'a\b' LIKE '%%'
+----
+t
+
+query ?
+SELECT 'a\b' ILIKE '%%'
+----
+t
+
+query ?
+SELECT 'a\b' NOT LIKE '%%'
+----
+f
+
+query ?
+SELECT 'a\b' LIKE '_'
+----
+f
+
+query ?
+SELECT 'a\b' ILIKE '_'
+----
+f
+
+query ?
+SELECT 'a\b' NOT LIKE '_'
+----
+t
+
+query ?
+SELECT 'a\b' LIKE '__'
+----
+f
+
+query ?
+SELECT 'a\b' ILIKE '__'
+----
+f
+
+query ?
+SELECT 'a\b' NOT LIKE '__'
+----
+t
+
+query ?
+SELECT 'a\b' LIKE 'a'
+----
+f
+
+query ?
+SELECT 'a\b' ILIKE 'a'
+----
+f
+
+query ?
+SELECT 'a\b' NOT LIKE 'a'
+----
+t
+
+query ?
+SELECT 'a\b' LIKE 'a%'
+----
+t
+
+query ?
+SELECT 'a\b' ILIKE 'a%'
+----
+t
+
+query ?
+SELECT 'a\b' NOT LIKE 'a%'
+----
+f
+
+query ?
+SELECT 'a\b' LIKE '%b'
+----
+t
+
+query ?
+SELECT 'a\b' ILIKE '%b'
+----
+t
+
+query ?
+SELECT 'a\b' NOT LIKE '%b'
+----
+f
+
+query ?
+SELECT 'a\b' LIKE '%a%'
+----
+t
+
+query ?
+SELECT 'a\b' ILIKE '%a%'
+----
+t
+
+query ?
+SELECT 'a\b' NOT LIKE '%a%'
+----
+f
+
+query ?
+SELECT 'a\b' LIKE '%ab'
+----
+f
+
+query ?
+SELECT 'a\b' ILIKE '%ab'
+----
+f
+
+query ?
+SELECT 'a\b' NOT LIKE '%ab'
+----
+t
+
+query ?
+SELECT 'a\b' LIKE 'a_b'
+----
+t
+
+query ?
+SELECT 'a\b' ILIKE 'a_b'
+----
+t
+
+query ?
+SELECT 'a\b' NOT LIKE 'a_b'
+----
+f
+
+query ?
+SELECT 'a\b' LIKE 'a\%b'
+----
+f
+
+query ?
+SELECT 'a\b' ILIKE 'a\%b'
+----
+f
+
+query ?
+SELECT 'a\b' NOT LIKE 'a\%b'
+----
+t
+
+query ?
+SELECT 'a\b' LIKE 'a\_b'
+----
+f
+
+query ?
+SELECT 'a\b' ILIKE 'a\_b'
+----
+f
+
+query ?
+SELECT 'a\b' NOT LIKE 'a\_b'
+----
+t
+
+query ?
+SELECT 'a\b' LIKE 'a\\b'
+----
+t
+
+query ?
+SELECT 'a\b' ILIKE 'a\\b'
+----
+t
+
+query ?
+SELECT 'a\b' NOT LIKE 'a\\b'
+----
+f
+
+query ?
+SELECT 'a\b' LIKE '_%_'
+----
+t
+
+query ?
+SELECT 'a\b' ILIKE '_%_'
+----
+t
+
+query ?
+SELECT 'a\b' NOT LIKE '_%_'
+----
+f
+
+query ?
+SELECT 'a\b' LIKE '%a%b%'
+----
+t
+
+query ?
+SELECT 'a\b' ILIKE '%a%b%'
+----
+t
+
+query ?
+SELECT 'a\b' NOT LIKE '%a%b%'
+----
+f
+
+query ?
+SELECT 'a\b' LIKE 'é'
+----
+f
+
+query ?
+SELECT 'a\b' ILIKE 'é'
+----
+f
+
+query ?
+SELECT 'a\b' NOT LIKE 'é'
+----
+t
+
+query ?
+SELECT 'a\b' LIKE 'É%'
+----
+f
+
+query ?
+SELECT 'a\b' ILIKE 'É%'
+----
+f
+
+query ?
+SELECT 'a\b' NOT LIKE 'É%'
+----
+t
+
+query ?
+SELECT 'a\b' LIKE '%X%c'
+----
+f
+
+query ?
+SELECT 'a\b' ILIKE '%X%c'
+----
+f
+
+query ?
+SELECT 'a\b' NOT LIKE '%X%c'
+----
+t
+
+query ?
+SELECT 'a\b' LIKE '\a'
+----
+f
+
+query ?
+SELECT 'a\b' ILIKE '\a'
+----
+f
+
+query ?
+SELECT 'a\b' NOT LIKE '\a'
+----
+t
+
+query error (22025)
+SELECT 'a\b' LIKE 'a\'
+
+query error (22025)
+SELECT 'a\b' ILIKE 'a\'
+
+query error (22025)
+SELECT 'a\b' NOT LIKE 'a\'
+
+query error (22025)
+SELECT 'a\b' LIKE '%\'
+
+query error (22025)
+SELECT 'a\b' ILIKE '%\'
+
+query error (22025)
+SELECT 'a\b' NOT LIKE '%\'
+
+query ?
+SELECT 'é' LIKE ''
+----
+f
+
+query ?
+SELECT 'é' ILIKE ''
+----
+f
+
+query ?
+SELECT 'é' NOT LIKE ''
+----
+t
+
+query ?
+SELECT 'é' LIKE '%'
+----
+t
+
+query ?
+SELECT 'é' ILIKE '%'
+----
+t
+
+query ?
+SELECT 'é' NOT LIKE '%'
+----
+f
+
+query ?
+SELECT 'é' LIKE '%%'
+----
+t
+
+query ?
+SELECT 'é' ILIKE '%%'
+----
+t
+
+query ?
+SELECT 'é' NOT LIKE '%%'
+----
+f
+
+query ?
+SELECT 'é' LIKE '_'
+----
+t
+
+query ?
+SELECT 'é' ILIKE '_'
+----
+t
+
+query ?
+SELECT 'é' NOT LIKE '_'
+----
+f
+
+query ?
+SELECT 'é' LIKE '__'
+----
+f
+
+query ?
+SELECT 'é' ILIKE '__'
+----
+f
+
+query ?
+SELECT 'é' NOT LIKE '__'
+----
+t
+
+query ?
+SELECT 'é' LIKE 'a'
+----
+f
+
+query ?
+SELECT 'é' ILIKE 'a'
+----
+f
+
+query ?
+SELECT 'é' NOT LIKE 'a'
+----
+t
+
+query ?
+SELECT 'é' LIKE 'a%'
+----
+f
+
+query ?
+SELECT 'é' ILIKE 'a%'
+----
+f
+
+query ?
+SELECT 'é' NOT LIKE 'a%'
+----
+t
+
+query ?
+SELECT 'é' LIKE '%b'
+----
+f
+
+query ?
+SELECT 'é' ILIKE '%b'
+----
+f
+
+query ?
+SELECT 'é' NOT LIKE '%b'
+----
+t
+
+query ?
+SELECT 'é' LIKE '%a%'
+----
+f
+
+query ?
+SELECT 'é' ILIKE '%a%'
+----
+f
+
+query ?
+SELECT 'é' NOT LIKE '%a%'
+----
+t
+
+query ?
+SELECT 'é' LIKE '%ab'
+----
+f
+
+query ?
+SELECT 'é' ILIKE '%ab'
+----
+f
+
+query ?
+SELECT 'é' NOT LIKE '%ab'
+----
+t
+
+query ?
+SELECT 'é' LIKE 'a_b'
+----
+f
+
+query ?
+SELECT 'é' ILIKE 'a_b'
+----
+f
+
+query ?
+SELECT 'é' NOT LIKE 'a_b'
+----
+t
+
+query ?
+SELECT 'é' LIKE 'a\%b'
+----
+f
+
+query ?
+SELECT 'é' ILIKE 'a\%b'
+----
+f
+
+query ?
+SELECT 'é' NOT LIKE 'a\%b'
+----
+t
+
+query ?
+SELECT 'é' LIKE 'a\_b'
+----
+f
+
+query ?
+SELECT 'é' ILIKE 'a\_b'
+----
+f
+
+query ?
+SELECT 'é' NOT LIKE 'a\_b'
+----
+t
+
+query ?
+SELECT 'é' LIKE 'a\\b'
+----
+f
+
+query ?
+SELECT 'é' ILIKE 'a\\b'
+----
+f
+
+query ?
+SELECT 'é' NOT LIKE 'a\\b'
+----
+t
+
+query ?
+SELECT 'é' LIKE '_%_'
+----
+f
+
+query ?
+SELECT 'é' ILIKE '_%_'
+----
+f
+
+query ?
+SELECT 'é' NOT LIKE '_%_'
+----
+t
+
+query ?
+SELECT 'é' LIKE '%a%b%'
+----
+f
+
+query ?
+SELECT 'é' ILIKE '%a%b%'
+----
+f
+
+query ?
+SELECT 'é' NOT LIKE '%a%b%'
+----
+t
+
+query ?
+SELECT 'é' LIKE 'é'
+----
+t
+
+query ?
+SELECT 'é' ILIKE 'é'
+----
+t
+
+query ?
+SELECT 'é' NOT LIKE 'é'
+----
+f
+
+query ?
+SELECT 'é' LIKE 'É%'
+----
+f
+
+query ?
+SELECT 'é' ILIKE 'É%'
+----
+t
+
+query ?
+SELECT 'é' NOT LIKE 'É%'
+----
+t
+
+query ?
+SELECT 'é' LIKE '%X%c'
+----
+f
+
+query ?
+SELECT 'é' ILIKE '%X%c'
+----
+f
+
+query ?
+SELECT 'é' NOT LIKE '%X%c'
+----
+t
+
+query ?
+SELECT 'é' LIKE '\a'
+----
+f
+
+query ?
+SELECT 'é' ILIKE '\a'
+----
+f
+
+query ?
+SELECT 'é' NOT LIKE '\a'
+----
+t
+
+query ?
+SELECT 'é' LIKE 'a\'
+----
+f
+
+query ?
+SELECT 'é' ILIKE 'a\'
+----
+f
+
+query ?
+SELECT 'é' NOT LIKE 'a\'
+----
+t
+
+query error (22025)
+SELECT 'é' LIKE '%\'
+
+query error (22025)
+SELECT 'é' ILIKE '%\'
+
+query error (22025)
+SELECT 'é' NOT LIKE '%\'
+
+query ?
+SELECT 'É☃' LIKE ''
+----
+f
+
+query ?
+SELECT 'É☃' ILIKE ''
+----
+f
+
+query ?
+SELECT 'É☃' NOT LIKE ''
+----
+t
+
+query ?
+SELECT 'É☃' LIKE '%'
+----
+t
+
+query ?
+SELECT 'É☃' ILIKE '%'
+----
+t
+
+query ?
+SELECT 'É☃' NOT LIKE '%'
+----
+f
+
+query ?
+SELECT 'É☃' LIKE '%%'
+----
+t
+
+query ?
+SELECT 'É☃' ILIKE '%%'
+----
+t
+
+query ?
+SELECT 'É☃' NOT LIKE '%%'
+----
+f
+
+query ?
+SELECT 'É☃' LIKE '_'
+----
+f
+
+query ?
+SELECT 'É☃' ILIKE '_'
+----
+f
+
+query ?
+SELECT 'É☃' NOT LIKE '_'
+----
+t
+
+query ?
+SELECT 'É☃' LIKE '__'
+----
+t
+
+query ?
+SELECT 'É☃' ILIKE '__'
+----
+t
+
+query ?
+SELECT 'É☃' NOT LIKE '__'
+----
+f
+
+query ?
+SELECT 'É☃' LIKE 'a'
+----
+f
+
+query ?
+SELECT 'É☃' ILIKE 'a'
+----
+f
+
+query ?
+SELECT 'É☃' NOT LIKE 'a'
+----
+t
+
+query ?
+SELECT 'É☃' LIKE 'a%'
+----
+f
+
+query ?
+SELECT 'É☃' ILIKE 'a%'
+----
+f
+
+query ?
+SELECT 'É☃' NOT LIKE 'a%'
+----
+t
+
+query ?
+SELECT 'É☃' LIKE '%b'
+----
+f
+
+query ?
+SELECT 'É☃' ILIKE '%b'
+----
+f
+
+query ?
+SELECT 'É☃' NOT LIKE '%b'
+----
+t
+
+query ?
+SELECT 'É☃' LIKE '%a%'
+----
+f
+
+query ?
+SELECT 'É☃' ILIKE '%a%'
+----
+f
+
+query ?
+SELECT 'É☃' NOT LIKE '%a%'
+----
+t
+
+query ?
+SELECT 'É☃' LIKE '%ab'
+----
+f
+
+query ?
+SELECT 'É☃' ILIKE '%ab'
+----
+f
+
+query ?
+SELECT 'É☃' NOT LIKE '%ab'
+----
+t
+
+query ?
+SELECT 'É☃' LIKE 'a_b'
+----
+f
+
+query ?
+SELECT 'É☃' ILIKE 'a_b'
+----
+f
+
+query ?
+SELECT 'É☃' NOT LIKE 'a_b'
+----
+t
+
+query ?
+SELECT 'É☃' LIKE 'a\%b'
+----
+f
+
+query ?
+SELECT 'É☃' ILIKE 'a\%b'
+----
+f
+
+query ?
+SELECT 'É☃' NOT LIKE 'a\%b'
+----
+t
+
+query ?
+SELECT 'É☃' LIKE 'a\_b'
+----
+f
+
+query ?
+SELECT 'É☃' ILIKE 'a\_b'
+----
+f
+
+query ?
+SELECT 'É☃' NOT LIKE 'a\_b'
+----
+t
+
+query ?
+SELECT 'É☃' LIKE 'a\\b'
+----
+f
+
+query ?
+SELECT 'É☃' ILIKE 'a\\b'
+----
+f
+
+query ?
+SELECT 'É☃' NOT LIKE 'a\\b'
+----
+t
+
+query ?
+SELECT 'É☃' LIKE '_%_'
+----
+t
+
+query ?
+SELECT 'É☃' ILIKE '_%_'
+----
+t
+
+query ?
+SELECT 'É☃' NOT LIKE '_%_'
+----
+f
+
+query ?
+SELECT 'É☃' LIKE '%a%b%'
+----
+f
+
+query ?
+SELECT 'É☃' ILIKE '%a%b%'
+----
+f
+
+query ?
+SELECT 'É☃' NOT LIKE '%a%b%'
+----
+t
+
+query ?
+SELECT 'É☃' LIKE 'é'
+----
+f
+
+query ?
+SELECT 'É☃' ILIKE 'é'
+----
+f
+
+query ?
+SELECT 'É☃' NOT LIKE 'é'
+----
+t
+
+query ?
+SELECT 'É☃' LIKE 'É%'
+----
+t
+
+query ?
+SELECT 'É☃' ILIKE 'É%'
+----
+t
+
+query ?
+SELECT 'É☃' NOT LIKE 'É%'
+----
+f
+
+query ?
+SELECT 'É☃' LIKE '%X%c'
+----
+f
+
+query ?
+SELECT 'É☃' ILIKE '%X%c'
+----
+f
+
+query ?
+SELECT 'É☃' NOT LIKE '%X%c'
+----
+t
+
+query ?
+SELECT 'É☃' LIKE '\a'
+----
+f
+
+query ?
+SELECT 'É☃' ILIKE '\a'
+----
+f
+
+query ?
+SELECT 'É☃' NOT LIKE '\a'
+----
+t
+
+query ?
+SELECT 'É☃' LIKE 'a\'
+----
+f
+
+query ?
+SELECT 'É☃' ILIKE 'a\'
+----
+f
+
+query ?
+SELECT 'É☃' NOT LIKE 'a\'
+----
+t
+
+query error (22025)
+SELECT 'É☃' LIKE '%\'
+
+query error (22025)
+SELECT 'É☃' ILIKE '%\'
+
+query error (22025)
+SELECT 'É☃' NOT LIKE '%\'
+
+query ?
+SELECT 'aXbXc' LIKE ''
+----
+f
+
+query ?
+SELECT 'aXbXc' ILIKE ''
+----
+f
+
+query ?
+SELECT 'aXbXc' NOT LIKE ''
+----
+t
+
+query ?
+SELECT 'aXbXc' LIKE '%'
+----
+t
+
+query ?
+SELECT 'aXbXc' ILIKE '%'
+----
+t
+
+query ?
+SELECT 'aXbXc' NOT LIKE '%'
+----
+f
+
+query ?
+SELECT 'aXbXc' LIKE '%%'
+----
+t
+
+query ?
+SELECT 'aXbXc' ILIKE '%%'
+----
+t
+
+query ?
+SELECT 'aXbXc' NOT LIKE '%%'
+----
+f
+
+query ?
+SELECT 'aXbXc' LIKE '_'
+----
+f
+
+query ?
+SELECT 'aXbXc' ILIKE '_'
+----
+f
+
+query ?
+SELECT 'aXbXc' NOT LIKE '_'
+----
+t
+
+query ?
+SELECT 'aXbXc' LIKE '__'
+----
+f
+
+query ?
+SELECT 'aXbXc' ILIKE '__'
+----
+f
+
+query ?
+SELECT 'aXbXc' NOT LIKE '__'
+----
+t
+
+query ?
+SELECT 'aXbXc' LIKE 'a'
+----
+f
+
+query ?
+SELECT 'aXbXc' ILIKE 'a'
+----
+f
+
+query ?
+SELECT 'aXbXc' NOT LIKE 'a'
+----
+t
+
+query ?
+SELECT 'aXbXc' LIKE 'a%'
+----
+t
+
+query ?
+SELECT 'aXbXc' ILIKE 'a%'
+----
+t
+
+query ?
+SELECT 'aXbXc' NOT LIKE 'a%'
+----
+f
+
+query ?
+SELECT 'aXbXc' LIKE '%b'
+----
+f
+
+query ?
+SELECT 'aXbXc' ILIKE '%b'
+----
+f
+
+query ?
+SELECT 'aXbXc' NOT LIKE '%b'
+----
+t
+
+query ?
+SELECT 'aXbXc' LIKE '%a%'
+----
+t
+
+query ?
+SELECT 'aXbXc' ILIKE '%a%'
+----
+t
+
+query ?
+SELECT 'aXbXc' NOT LIKE '%a%'
+----
+f
+
+query ?
+SELECT 'aXbXc' LIKE '%ab'
+----
+f
+
+query ?
+SELECT 'aXbXc' ILIKE '%ab'
+----
+f
+
+query ?
+SELECT 'aXbXc' NOT LIKE '%ab'
+----
+t
+
+query ?
+SELECT 'aXbXc' LIKE 'a_b'
+----
+f
+
+query ?
+SELECT 'aXbXc' ILIKE 'a_b'
+----
+f
+
+query ?
+SELECT 'aXbXc' NOT LIKE 'a_b'
+----
+t
+
+query ?
+SELECT 'aXbXc' LIKE 'a\%b'
+----
+f
+
+query ?
+SELECT 'aXbXc' ILIKE 'a\%b'
+----
+f
+
+query ?
+SELECT 'aXbXc' NOT LIKE 'a\%b'
+----
+t
+
+query ?
+SELECT 'aXbXc' LIKE 'a\_b'
+----
+f
+
+query ?
+SELECT 'aXbXc' ILIKE 'a\_b'
+----
+f
+
+query ?
+SELECT 'aXbXc' NOT LIKE 'a\_b'
+----
+t
+
+query ?
+SELECT 'aXbXc' LIKE 'a\\b'
+----
+f
+
+query ?
+SELECT 'aXbXc' ILIKE 'a\\b'
+----
+f
+
+query ?
+SELECT 'aXbXc' NOT LIKE 'a\\b'
+----
+t
+
+query ?
+SELECT 'aXbXc' LIKE '_%_'
+----
+t
+
+query ?
+SELECT 'aXbXc' ILIKE '_%_'
+----
+t
+
+query ?
+SELECT 'aXbXc' NOT LIKE '_%_'
+----
+f
+
+query ?
+SELECT 'aXbXc' LIKE '%a%b%'
+----
+t
+
+query ?
+SELECT 'aXbXc' ILIKE '%a%b%'
+----
+t
+
+query ?
+SELECT 'aXbXc' NOT LIKE '%a%b%'
+----
+f
+
+query ?
+SELECT 'aXbXc' LIKE 'é'
+----
+f
+
+query ?
+SELECT 'aXbXc' ILIKE 'é'
+----
+f
+
+query ?
+SELECT 'aXbXc' NOT LIKE 'é'
+----
+t
+
+query ?
+SELECT 'aXbXc' LIKE 'É%'
+----
+f
+
+query ?
+SELECT 'aXbXc' ILIKE 'É%'
+----
+f
+
+query ?
+SELECT 'aXbXc' NOT LIKE 'É%'
+----
+t
+
+query ?
+SELECT 'aXbXc' LIKE '%X%c'
+----
+t
+
+query ?
+SELECT 'aXbXc' ILIKE '%X%c'
+----
+t
+
+query ?
+SELECT 'aXbXc' NOT LIKE '%X%c'
+----
+f
+
+query ?
+SELECT 'aXbXc' LIKE '\a'
+----
+f
+
+query ?
+SELECT 'aXbXc' ILIKE '\a'
+----
+f
+
+query ?
+SELECT 'aXbXc' NOT LIKE '\a'
+----
+t
+
+query error (22025)
+SELECT 'aXbXc' LIKE 'a\'
+
+query error (22025)
+SELECT 'aXbXc' ILIKE 'a\'
+
+query error (22025)
+SELECT 'aXbXc' NOT LIKE 'a\'
+
+query error (22025)
+SELECT 'aXbXc' LIKE '%\'
+
+query error (22025)
+SELECT 'aXbXc' ILIKE '%\'
+
+query error (22025)
+SELECT 'aXbXc' NOT LIKE '%\'
+
+query ?
+SELECT NULL LIKE 'a', NULL NOT ILIKE 'a'
+----
+NULL NULL
+
+query ?
+SELECT 'a' LIKE NULL, 'a' NOT ILIKE NULL
+----
+NULL NULL
+
+query ?
+SELECT NULL LIKE NULL, NULL NOT ILIKE NULL
+----
+NULL NULL

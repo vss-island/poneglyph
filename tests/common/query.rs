@@ -1,0 +1,561 @@
+//! Makes random tables and random queries.
+//!
+//! An expression is built from the type that it must have, so most queries are valid and get past
+//! the type checks to the code behind them. Columns hold the values at the limits of their types.
+
+use super::Rng;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ty {
+    Bool,
+    Int2,
+    Int4,
+    Int8,
+    Numeric,
+    Text,
+    Uuid,
+    Timestamptz,
+}
+
+use Ty::*;
+
+const TYPES: [Ty; 8] = [Bool, Int2, Int4, Int8, Numeric, Text, Uuid, Timestamptz];
+const INTEGERS: [Ty; 3] = [Int2, Int4, Int8];
+
+impl Ty {
+    pub fn name(self) -> &'static str {
+        match self {
+            Bool => "boolean",
+            Int2 => "smallint",
+            Int4 => "integer",
+            Int8 => "bigint",
+            Numeric => "numeric",
+            Text => "text",
+            Uuid => "uuid",
+            Timestamptz => "timestamptz",
+        }
+    }
+
+    /// The column of the random tables that has this type.
+    fn column(self) -> &'static str {
+        match self {
+            Bool => "b",
+            Int2 => "i2",
+            Int4 => "i4",
+            Int8 => "i8",
+            Numeric => "n",
+            Text => "s",
+            Uuid => "u",
+            Timestamptz => "ts",
+        }
+    }
+
+    fn values(self) -> &'static [&'static str] {
+        match self {
+            Bool => &["true", "false"],
+            Int2 => &["-32768", "-7", "-1", "0", "1", "2", "3", "10", "32767"],
+            Int4 => &[
+                "-2147483648",
+                "-40000",
+                "-1",
+                "0",
+                "1",
+                "2",
+                "3",
+                "2147483647",
+            ],
+            Int8 => &[
+                "-9223372036854775808",
+                "-3000000000",
+                "-1",
+                "0",
+                "1",
+                "2",
+                "3",
+                "9223372036854775807",
+            ],
+            Numeric => &[
+                "-99999999999999999999",
+                "-2.50",
+                "-1",
+                "0",
+                "0.00",
+                "0.001",
+                "0.5",
+                "1",
+                "1.0",
+                "2",
+                "3",
+                "10000",
+                "123456.789",
+            ],
+            Text => &[
+                "", "a", "A", "ab", "aB%", "b_", "é", "É☃", "x y", "10", "zz",
+            ],
+            Uuid => &[
+                "00000000-0000-0000-0000-000000000000",
+                "00000000-0000-0000-0000-000000000001",
+                "01941f29-7c00-7aaa-bfff-ffffffffffff",
+                "01941f29-7c00-7aaa-bfff-fffffffffffe",
+                "ffffffff-ffff-ffff-ffff-ffffffffffff",
+            ],
+            Timestamptz => &[
+                "1969-12-31 23:59:59.999999+00",
+                "1970-01-01 00:00:00+00",
+                "2026-12-28 05:55:38.5+00",
+                "2026-12-28 05:55:39+00",
+                "9999-12-31 23:59:59.999999+00",
+            ],
+        }
+    }
+}
+
+/// How to write the constants of a query. The answers have to be the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Constants {
+    Literals,
+    /// `$1`, `$2` and so on, with the values sent apart from the statement
+    Parameters,
+}
+
+#[derive(Clone, Debug)]
+pub struct Query {
+    pub sql: String,
+    /// The text of each parameter.
+    pub params: Vec<String>,
+    /// The order of the rows is not defined.
+    pub unordered: bool,
+    /// Something in it can overflow, divide by zero or be text that isn't a value. Databases may
+    /// compute the parts of a query in any order, or not at all, so one can fail and another not.
+    pub can_fail: bool,
+}
+
+pub struct Generator<'a> {
+    rng: &'a mut Rng,
+    constants: Constants,
+    params: Vec<String>,
+    can_fail: bool,
+    /// Whether to use operations that can fail.
+    risky: bool,
+    /// Whether to use the wrong type now and then.
+    nonsense: bool,
+    table: Option<&'a str>,
+}
+
+/// How deep expressions are nested.
+const DEPTH: usize = 3;
+
+impl<'a> Generator<'a> {
+    pub fn new(rng: &'a mut Rng, table: &'a str, constants: Constants) -> Self {
+        let risky = rng.one_in(3);
+        Self {
+            rng,
+            constants,
+            params: Vec::new(),
+            can_fail: false,
+            risky,
+            nonsense: false,
+            table: Some(table),
+        }
+    }
+
+    pub fn with_nonsense(mut self) -> Self {
+        self.nonsense = true;
+        self.can_fail = true;
+        self
+    }
+
+    fn finish(&mut self, sql: String, unordered: bool) -> Query {
+        Query {
+            sql,
+            params: std::mem::take(&mut self.params),
+            unordered,
+            can_fail: self.can_fail,
+        }
+    }
+
+    fn constant(&mut self, value: &str, ty: Ty) -> String {
+        let ty = ty.name();
+        match self.constants {
+            Constants::Literals => format!("CAST('{value}' AS {ty})"),
+            Constants::Parameters => {
+                self.params.push(value.into());
+                format!("CAST(${} AS {ty})", self.params.len())
+            }
+        }
+    }
+
+    fn leaf(&mut self, ty: Ty) -> String {
+        if self.table.is_some() && !self.rng.one_in(3) {
+            return ty.column().into();
+        }
+        if self.rng.one_in(10) {
+            return format!("CAST(NULL AS {})", ty.name());
+        }
+        let value = self.rng.pick(ty.values());
+        self.constant(value, ty)
+    }
+
+    /// For where a wrong type is valid here but not in Postgres, or makes the result ambiguous.
+    fn sensible(&mut self, ty: Ty, depth: usize) -> String {
+        let nonsense = std::mem::replace(&mut self.nonsense, false);
+        let e = self.expression(ty, depth);
+        self.nonsense = nonsense;
+        e
+    }
+
+    /// Marks the query, if operations that can fail are allowed.
+    fn risk(&mut self) -> bool {
+        self.can_fail |= self.risky;
+        self.risky
+    }
+
+    pub fn expression(&mut self, ty: Ty, depth: usize) -> String {
+        let ty = if self.nonsense && self.rng.one_in(20) {
+            self.rng.pick(&TYPES)
+        } else {
+            ty
+        };
+        if depth == 0 || self.rng.one_in(5) {
+            return self.leaf(ty);
+        }
+        let depth = depth - 1;
+        match self.rng.below(10) {
+            0 => {
+                let c = self.expression(Bool, depth);
+                let (a, b) = (self.expression(ty, depth), self.expression(ty, depth));
+                return format!("CASE WHEN {c} THEN {a} ELSE {b} END");
+            }
+            1 => {
+                let (a, b) = (self.expression(ty, depth), self.expression(ty, depth));
+                return format!("coalesce({a}, {b})");
+            }
+            2 => {
+                let of = self.rng.pick(&TYPES);
+                let (x, y) = (self.expression(of, depth), self.expression(of, depth));
+                let (a, b) = (self.expression(ty, depth), self.expression(ty, depth));
+                return format!("CASE {x} WHEN {y} THEN {a} WHEN {x} THEN {b} END");
+            }
+            _ => {}
+        }
+        match ty {
+            Bool => self.condition(depth),
+            Int2 | Int4 | Int8 => self.integer(ty, depth),
+            Numeric => self.numeric(depth),
+            Text => match self.rng.below(4) {
+                0 => format!("lower({})", self.expression(Text, depth)),
+                1 => format!("upper({})", self.expression(Text, depth)),
+                2 => {
+                    let of = self.rng.pick(&TYPES);
+                    let e = self.expression(of, depth);
+                    format!("CAST({e} AS text)")
+                }
+                _ => {
+                    let a = self.expression(Text, depth);
+                    let b = self.expression(Text, depth);
+                    format!("({a} || {b})")
+                }
+            },
+            Uuid | Timestamptz => self.leaf(ty),
+        }
+    }
+
+    fn integer(&mut self, ty: Ty, depth: usize) -> String {
+        if ty == Int4 && self.rng.one_in(3) {
+            return match self.rng.below(2) {
+                0 => format!("length({})", self.expression(Text, depth)),
+                _ => format!("CAST({} AS integer)", self.expression(Bool, depth)),
+            };
+        }
+        if !self.risk() {
+            // From a smaller type nothing can go wrong.
+            let smaller = INTEGERS.iter().position(|t| *t == ty).unwrap();
+            if smaller == 0 {
+                return self.leaf(ty);
+            }
+            let from = INTEGERS[self.rng.below(smaller)];
+            let op = self.rng.pick(&["+", "-"]);
+            let (a, b) = (self.leaf(from), self.leaf(from));
+            let name = ty.name();
+            return format!("(CAST({a} AS {name}) {op} {b})");
+        }
+        match self.rng.below(4) {
+            0 => format!("abs({})", self.expression(ty, depth)),
+            1 => format!("(- {})", self.expression(ty, depth)),
+            2 => {
+                let from = self.rng.pick(&[Int2, Int4, Int8, Numeric, Text]);
+                let e = self.expression(from, depth);
+                format!("CAST({e} AS {})", ty.name())
+            }
+            _ => {
+                let op = self.rng.pick(&["+", "-", "*", "/", "%"]);
+                let (a, b) = (self.expression(ty, depth), self.expression(ty, depth));
+                format!("({a} {op} {b})")
+            }
+        }
+    }
+
+    fn numeric(&mut self, depth: usize) -> String {
+        match self.rng.below(5) {
+            0 => format!("abs({})", self.expression(Numeric, depth)),
+            1 => format!("(- {})", self.expression(Numeric, depth)),
+            2 => {
+                let from = self.rng.pick(&INTEGERS);
+                format!("CAST({} AS numeric)", self.expression(from, depth))
+            }
+            _ => {
+                let mut ops = vec!["+", "-", "*"];
+                let other = self.rng.pick(&[Numeric, Numeric, Int4]);
+                if self.rng.one_in(3) && self.risk() {
+                    ops = vec!["/", "%"];
+                }
+                let op = self.rng.pick(&ops);
+                let a = self.expression(Numeric, depth);
+                let b = self.expression(other, depth);
+                format!("({a} {op} {b})")
+            }
+        }
+    }
+
+    pub fn condition(&mut self, depth: usize) -> String {
+        match self.rng.below(12) {
+            0 | 1 => {
+                let (a, b) = (self.expression(Bool, depth), self.expression(Bool, depth));
+                let op = self.rng.pick(&["AND", "OR"]);
+                format!("({a} {op} {b})")
+            }
+            2 => format!("(NOT {})", self.expression(Bool, depth)),
+            3 => {
+                let ty = self.rng.pick(&TYPES);
+                let not = self.rng.pick(&["", "NOT "]);
+                format!("({} IS {not}NULL)", self.expression(ty, depth))
+            }
+            4 => {
+                let truth = self.rng.pick(&["TRUE", "NOT TRUE", "FALSE", "NOT FALSE"]);
+                format!("({} IS {truth})", self.expression(Bool, depth))
+            }
+            5 => {
+                let not = self.rng.pick(&["", "NOT "]);
+                let like = self.rng.pick(&["LIKE", "ILIKE"]);
+                let text = self.expression(Text, depth);
+                let patterns = ["%", "a%", "%B%", "_", "", "%é", "\\%", "1_", "É%", "a\\_%"];
+                let pattern = self.rng.pick(&patterns);
+                let pattern = self.constant(pattern, Text);
+                format!("({text} {not}{like} {pattern})")
+            }
+            6 => {
+                let ty = self.rng.pick(&TYPES);
+                let not = self.rng.pick(&["", "NOT "]);
+                let value = self.expression(ty, depth);
+                let count = 1 + self.rng.below(3);
+                let list: Vec<_> = (0..count).map(|_| self.expression(ty, depth)).collect();
+                format!("({value} {not}IN ({}))", list.join(", "))
+            }
+            7 => {
+                let ty = self.rng.pick(&TYPES);
+                let not = self.rng.pick(&["", "NOT "]);
+                let e = self.expression(ty, depth);
+                let (low, high) = (self.expression(ty, depth), self.expression(ty, depth));
+                format!("({e} {not}BETWEEN {low} AND {high})")
+            }
+            8 => {
+                let ty = self.rng.pick(&TYPES);
+                let not = self.rng.pick(&["", "NOT "]);
+                let (a, b) = (self.expression(ty, depth), self.expression(ty, depth));
+                format!("({a} IS {not}DISTINCT FROM {b})")
+            }
+            _ => {
+                let ty = self.rng.pick(&TYPES);
+                // Different number types can be compared.
+                let other = match ty {
+                    Int2 | Int4 | Int8 | Numeric if self.rng.one_in(3) => {
+                        self.rng.pick(&[Int2, Int4, Int8, Numeric])
+                    }
+                    _ => ty,
+                };
+                let op = self.rng.pick(&["=", "<>", "<", "<=", ">", ">="]);
+                let (a, b) = (self.expression(ty, depth), self.expression(other, depth));
+                format!("({a} {op} {b})")
+            }
+        }
+    }
+
+    /// A condition that often asks for one row by its key, which takes a shorter way than a scan.
+    pub fn filter(&mut self) -> String {
+        let condition = self.condition(DEPTH);
+        if !self.rng.one_in(4) {
+            return condition;
+        }
+        let k = self.rng.below(ROWS + 2).to_string();
+        let k = self.constant(&k, Int4);
+        let by_key = if self.rng.one_in(2) {
+            format!("k = {k}")
+        } else {
+            format!("{k} = k")
+        };
+        match self.rng.below(4) {
+            0 => format!("{by_key} OR {condition}"),
+            1 => by_key,
+            2 => format!("{condition} AND {by_key}"),
+            _ => format!("{by_key} AND {condition}"),
+        }
+    }
+
+    /// Rows with a filter, an order and a limit.
+    pub fn rows_query(&mut self) -> Query {
+        let table = self.table.unwrap();
+        let count = 1 + self.rng.below(3);
+        let output: Vec<_> = (0..count)
+            .map(|_| {
+                let ty = self.rng.pick(&TYPES);
+                self.expression(ty, DEPTH)
+            })
+            .collect();
+        let mut sql = format!("SELECT k, {} FROM {table}", output.join(", "));
+        if !self.rng.one_in(4) {
+            sql += &format!(" WHERE {}", self.filter());
+        }
+        if self.rng.one_in(4) {
+            return self.finish(sql, true);
+        }
+        // The key at the end leaves only one possible order.
+        sql += " ORDER BY ";
+        for _ in 0..self.rng.below(3) {
+            let ty = self.rng.pick(&TYPES);
+            let by = match self.rng.below(3) {
+                0 => self.expression(ty, 2),
+                1 => ty.column().into(),
+                _ => (2 + self.rng.below(count)).to_string(),
+            };
+            sql += &format!("{by}{}, ", self.direction());
+        }
+        sql += &format!("k{}", self.direction());
+        if self.rng.one_in(3) {
+            sql += &format!(" LIMIT {}", self.rng.below(ROWS + 3));
+        }
+        if self.rng.one_in(3) {
+            sql += &format!(" OFFSET {}", self.rng.below(ROWS + 3));
+        }
+        self.finish(sql, false)
+    }
+
+    fn direction(&mut self) -> String {
+        let direction = self.rng.pick(&["", " ASC", " DESC"]);
+        let nulls = self.rng.pick(&["", " NULLS FIRST", " NULLS LAST"]);
+        format!("{direction}{nulls}")
+    }
+
+    /// Groups and aggregates.
+    pub fn groups_query(&mut self) -> Query {
+        let table = self.table.unwrap();
+        let keys: Vec<_> = (0..self.rng.below(3))
+            .map(|_| {
+                let ty = self.rng.pick(&TYPES);
+                // Whether 1 or 1.0 stands for the group is not defined, but as text they differ.
+                match ty {
+                    Numeric => "CAST(n AS text)".into(),
+                    ty if self.rng.one_in(2) => ty.column().into(),
+                    ty => self.sensible(ty, 2),
+                }
+            })
+            // Without a column, a key looks like a constant, which Postgres refuses in places.
+            .filter(|k: &String| k.contains(|c: char| c.is_ascii_lowercase()))
+            .collect();
+        let mut output = keys.clone();
+        for _ in 0..1 + self.rng.below(3) {
+            output.push(self.aggregate());
+        }
+        let mut sql = format!("SELECT {} FROM {table}", output.join(", "));
+        if self.rng.one_in(2) {
+            sql += &format!(" WHERE {}", self.filter());
+        }
+        if !keys.is_empty() {
+            let positions: Vec<_> = (1..=keys.len()).map(|n| n.to_string()).collect();
+            sql += &format!(" GROUP BY {}", positions.join(", "));
+        }
+        if self.rng.one_in(3) {
+            let of = self.expression(Int4, 1);
+            let n = self.rng.below(5);
+            sql += &format!(" HAVING count({of}) > {n}");
+        }
+        let unordered = keys.is_empty() || self.rng.one_in(2);
+        if !unordered {
+            let positions: Vec<_> = (1..=keys.len())
+                .map(|n| format!("{n}{}", self.direction()))
+                .collect();
+            sql += &format!(" ORDER BY {}", positions.join(", "));
+            if self.rng.one_in(3) {
+                sql += &format!(" LIMIT {}", self.rng.below(5));
+            }
+        }
+        self.finish(sql, unordered)
+    }
+
+    fn aggregate(&mut self) -> String {
+        match self.rng.below(5) {
+            0 => "count(*)".into(),
+            1 => {
+                let ty = self.rng.pick(&TYPES);
+                format!("count({})", self.expression(ty, 2))
+            }
+            2 | 3 => {
+                let f = self.rng.pick(&["sum", "avg"]);
+                let ty = self.rng.pick(&[Int2, Int4, Int8, Numeric]);
+                format!("{f}({})", self.expression(ty, 2))
+            }
+            _ => {
+                let f = self.rng.pick(&["min", "max"]);
+                let ty = self.rng.pick(&[Int2, Int4, Int8, Text, Timestamptz]);
+                format!("{f}({})", self.sensible(ty, 2))
+            }
+        }
+    }
+
+    /// An expression without a table.
+    pub fn plain_query(&mut self) -> Query {
+        let table = self.table.take();
+        let ty = self.rng.pick(&TYPES);
+        let sql = format!("SELECT {}", self.expression(ty, DEPTH + 1));
+        self.table = table;
+        self.finish(sql, false)
+    }
+
+    pub fn query(&mut self) -> Query {
+        match self.rng.below(5) {
+            0 => self.plain_query(),
+            1 | 2 => self.groups_query(),
+            _ => self.rows_query(),
+        }
+    }
+}
+
+const ROWS: usize = 40;
+
+/// The statements that make and fill a random table. Its key is `k`, and one value in five of its
+/// other columns is null.
+pub fn random_table(rng: &mut Rng, name: &str) -> Vec<String> {
+    let columns: Vec<_> = TYPES
+        .iter()
+        .map(|ty| format!("{} {}", ty.column(), ty.name()))
+        .collect();
+    let columns = columns.join(", ");
+    let create = format!("CREATE TABLE {name} (k integer PRIMARY KEY, {columns})");
+    let mut rows = Vec::new();
+    for k in 0..rng.below(ROWS + 1) {
+        let mut row = vec![k.to_string()];
+        for ty in TYPES {
+            row.push(if rng.one_in(5) {
+                "NULL".into()
+            } else {
+                format!("'{}'", rng.pick(ty.values()))
+            });
+        }
+        rows.push(format!("({})", row.join(", ")));
+    }
+    let mut statements = vec![create];
+    // Several statements, so that the rows are in several transactions.
+    for part in rows.chunks(7) {
+        statements.push(format!("INSERT INTO {name} VALUES {}", part.join(", ")));
+    }
+    statements
+}

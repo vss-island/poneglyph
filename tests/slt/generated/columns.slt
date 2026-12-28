@@ -1,0 +1,692 @@
+# Values that just fit into a column, and values that just don't.
+# Made by tests/postgres/matrix.rs with the answers of Postgres. Don't edit it.
+
+statement ok
+CREATE TABLE varchar3 (k integer PRIMARY KEY, v varchar(3))
+
+statement ok
+INSERT INTO varchar3 VALUES (1, '')
+
+statement ok
+INSERT INTO varchar3 VALUES (2, 'a')
+
+statement ok
+INSERT INTO varchar3 VALUES (3, 'abc')
+
+statement error (22001)
+INSERT INTO varchar3 VALUES (4, 'abcd')
+
+statement ok
+INSERT INTO varchar3 VALUES (5, 'abc ')
+
+statement ok
+INSERT INTO varchar3 VALUES (6, 'abc  ')
+
+statement ok
+INSERT INTO varchar3 VALUES (7, 'é☃é')
+
+statement error (22001)
+INSERT INTO varchar3 VALUES (8, 'é☃éx')
+
+statement ok
+INSERT INTO varchar3 VALUES (9, NULL)
+
+statement ok
+INSERT INTO varchar3 VALUES (10, 123)
+
+query ?
+SELECT v FROM varchar3 ORDER BY k
+----
+""
+a
+abc
+abc
+abc
+é☃é
+NULL
+123
+
+query ?
+SELECT count(*) FROM varchar3 WHERE v IS NULL
+----
+1
+
+statement ok
+CREATE TABLE varchar1 (k integer PRIMARY KEY, v varchar(1))
+
+statement ok
+INSERT INTO varchar1 VALUES (11, '')
+
+statement ok
+INSERT INTO varchar1 VALUES (12, 'a')
+
+statement error (22001)
+INSERT INTO varchar1 VALUES (13, 'abc')
+
+statement error (22001)
+INSERT INTO varchar1 VALUES (14, 'abcd')
+
+statement error (22001)
+INSERT INTO varchar1 VALUES (15, 'abc ')
+
+statement error (22001)
+INSERT INTO varchar1 VALUES (16, 'abc  ')
+
+statement error (22001)
+INSERT INTO varchar1 VALUES (17, 'é☃é')
+
+statement error (22001)
+INSERT INTO varchar1 VALUES (18, 'é☃éx')
+
+statement ok
+INSERT INTO varchar1 VALUES (19, NULL)
+
+statement error (22001)
+INSERT INTO varchar1 VALUES (20, 123)
+
+query ?
+SELECT v FROM varchar1 ORDER BY k
+----
+""
+a
+NULL
+
+query ?
+SELECT count(*) FROM varchar1 WHERE v IS NULL
+----
+1
+
+statement ok
+CREATE TABLE varchar_any (k integer PRIMARY KEY, v varchar)
+
+statement ok
+INSERT INTO varchar_any VALUES (21, '')
+
+statement ok
+INSERT INTO varchar_any VALUES (22, 'a')
+
+statement ok
+INSERT INTO varchar_any VALUES (23, 'abc')
+
+statement ok
+INSERT INTO varchar_any VALUES (24, 'abcd')
+
+statement ok
+INSERT INTO varchar_any VALUES (25, 'abc ')
+
+statement ok
+INSERT INTO varchar_any VALUES (26, 'abc  ')
+
+statement ok
+INSERT INTO varchar_any VALUES (27, 'é☃é')
+
+statement ok
+INSERT INTO varchar_any VALUES (28, 'é☃éx')
+
+statement ok
+INSERT INTO varchar_any VALUES (29, NULL)
+
+statement ok
+INSERT INTO varchar_any VALUES (30, 123)
+
+query ?
+SELECT v FROM varchar_any ORDER BY k
+----
+""
+a
+abc
+abcd
+"abc "
+"abc  "
+é☃é
+é☃éx
+NULL
+123
+
+query ?
+SELECT count(*) FROM varchar_any WHERE v IS NULL
+----
+1
+
+statement ok
+CREATE TABLE numeric_5_2 (k integer PRIMARY KEY, v numeric(5, 2))
+
+statement ok
+INSERT INTO numeric_5_2 VALUES (31, 0)
+
+statement ok
+INSERT INTO numeric_5_2 VALUES (32, 0.004)
+
+statement ok
+INSERT INTO numeric_5_2 VALUES (33, 0.005)
+
+statement ok
+INSERT INTO numeric_5_2 VALUES (34, -0.005)
+
+statement ok
+INSERT INTO numeric_5_2 VALUES (35, 9.99)
+
+statement ok
+INSERT INTO numeric_5_2 VALUES (36, 9.994)
+
+statement ok
+INSERT INTO numeric_5_2 VALUES (37, 9.995)
+
+statement ok
+INSERT INTO numeric_5_2 VALUES (38, -9.995)
+
+statement ok
+INSERT INTO numeric_5_2 VALUES (39, 10)
+
+statement ok
+INSERT INTO numeric_5_2 VALUES (40, 999.99)
+
+statement ok
+INSERT INTO numeric_5_2 VALUES (41, 999.994)
+
+statement error (22003)
+INSERT INTO numeric_5_2 VALUES (42, 999.995)
+
+statement error (22003)
+INSERT INTO numeric_5_2 VALUES (43, 1000)
+
+statement ok
+INSERT INTO numeric_5_2 VALUES (44, '1e2')
+
+statement ok
+INSERT INTO numeric_5_2 VALUES (45, NULL)
+
+statement error (22P02)
+INSERT INTO numeric_5_2 VALUES (46, 'x')
+
+statement error (42804)
+INSERT INTO numeric_5_2 VALUES (47, true)
+
+query ?
+SELECT v FROM numeric_5_2 ORDER BY k
+----
+0.00
+0.00
+0.01
+-0.01
+9.99
+9.99
+10.00
+-10.00
+10.00
+999.99
+999.99
+100.00
+NULL
+
+query ?
+SELECT count(*) FROM numeric_5_2 WHERE v IS NULL
+----
+1
+
+statement ok
+CREATE TABLE numeric_3_2 (k integer PRIMARY KEY, v numeric(3, 2))
+
+statement ok
+INSERT INTO numeric_3_2 VALUES (48, 0)
+
+statement ok
+INSERT INTO numeric_3_2 VALUES (49, 0.004)
+
+statement ok
+INSERT INTO numeric_3_2 VALUES (50, 0.005)
+
+statement ok
+INSERT INTO numeric_3_2 VALUES (51, -0.005)
+
+statement ok
+INSERT INTO numeric_3_2 VALUES (52, 9.99)
+
+statement ok
+INSERT INTO numeric_3_2 VALUES (53, 9.994)
+
+statement error (22003)
+INSERT INTO numeric_3_2 VALUES (54, 9.995)
+
+statement error (22003)
+INSERT INTO numeric_3_2 VALUES (55, -9.995)
+
+statement error (22003)
+INSERT INTO numeric_3_2 VALUES (56, 10)
+
+statement error (22003)
+INSERT INTO numeric_3_2 VALUES (57, 999.99)
+
+statement error (22003)
+INSERT INTO numeric_3_2 VALUES (58, 999.994)
+
+statement error (22003)
+INSERT INTO numeric_3_2 VALUES (59, 999.995)
+
+statement error (22003)
+INSERT INTO numeric_3_2 VALUES (60, 1000)
+
+statement error (22003)
+INSERT INTO numeric_3_2 VALUES (61, '1e2')
+
+statement ok
+INSERT INTO numeric_3_2 VALUES (62, NULL)
+
+statement error (22P02)
+INSERT INTO numeric_3_2 VALUES (63, 'x')
+
+statement error (42804)
+INSERT INTO numeric_3_2 VALUES (64, true)
+
+query ?
+SELECT v FROM numeric_3_2 ORDER BY k
+----
+0.00
+0.00
+0.01
+-0.01
+9.99
+9.99
+NULL
+
+query ?
+SELECT count(*) FROM numeric_3_2 WHERE v IS NULL
+----
+1
+
+statement ok
+CREATE TABLE numeric_4 (k integer PRIMARY KEY, v numeric(4))
+
+statement ok
+INSERT INTO numeric_4 VALUES (65, 0)
+
+statement ok
+INSERT INTO numeric_4 VALUES (66, 0.004)
+
+statement ok
+INSERT INTO numeric_4 VALUES (67, 0.005)
+
+statement ok
+INSERT INTO numeric_4 VALUES (68, -0.005)
+
+statement ok
+INSERT INTO numeric_4 VALUES (69, 9.99)
+
+statement ok
+INSERT INTO numeric_4 VALUES (70, 9.994)
+
+statement ok
+INSERT INTO numeric_4 VALUES (71, 9.995)
+
+statement ok
+INSERT INTO numeric_4 VALUES (72, -9.995)
+
+statement ok
+INSERT INTO numeric_4 VALUES (73, 10)
+
+statement ok
+INSERT INTO numeric_4 VALUES (74, 999.99)
+
+statement ok
+INSERT INTO numeric_4 VALUES (75, 999.994)
+
+statement ok
+INSERT INTO numeric_4 VALUES (76, 999.995)
+
+statement ok
+INSERT INTO numeric_4 VALUES (77, 1000)
+
+statement ok
+INSERT INTO numeric_4 VALUES (78, '1e2')
+
+statement ok
+INSERT INTO numeric_4 VALUES (79, NULL)
+
+statement error (22P02)
+INSERT INTO numeric_4 VALUES (80, 'x')
+
+statement error (42804)
+INSERT INTO numeric_4 VALUES (81, true)
+
+query ?
+SELECT v FROM numeric_4 ORDER BY k
+----
+0
+0
+0
+0
+10
+10
+10
+-10
+10
+1000
+1000
+1000
+1000
+100
+NULL
+
+query ?
+SELECT count(*) FROM numeric_4 WHERE v IS NULL
+----
+1
+
+statement ok
+CREATE TABLE numeric_any (k integer PRIMARY KEY, v numeric)
+
+statement ok
+INSERT INTO numeric_any VALUES (82, 0)
+
+statement ok
+INSERT INTO numeric_any VALUES (83, 0.004)
+
+statement ok
+INSERT INTO numeric_any VALUES (84, 0.005)
+
+statement ok
+INSERT INTO numeric_any VALUES (85, -0.005)
+
+statement ok
+INSERT INTO numeric_any VALUES (86, 9.99)
+
+statement ok
+INSERT INTO numeric_any VALUES (87, 9.994)
+
+statement ok
+INSERT INTO numeric_any VALUES (88, 9.995)
+
+statement ok
+INSERT INTO numeric_any VALUES (89, -9.995)
+
+statement ok
+INSERT INTO numeric_any VALUES (90, 10)
+
+statement ok
+INSERT INTO numeric_any VALUES (91, 999.99)
+
+statement ok
+INSERT INTO numeric_any VALUES (92, 999.994)
+
+statement ok
+INSERT INTO numeric_any VALUES (93, 999.995)
+
+statement ok
+INSERT INTO numeric_any VALUES (94, 1000)
+
+statement ok
+INSERT INTO numeric_any VALUES (95, '1e2')
+
+statement ok
+INSERT INTO numeric_any VALUES (96, NULL)
+
+statement error (22P02)
+INSERT INTO numeric_any VALUES (97, 'x')
+
+statement error (42804)
+INSERT INTO numeric_any VALUES (98, true)
+
+query ?
+SELECT v FROM numeric_any ORDER BY k
+----
+0
+0.004
+0.005
+-0.005
+9.99
+9.994
+9.995
+-9.995
+10
+999.99
+999.994
+999.995
+1000
+100
+NULL
+
+query ?
+SELECT count(*) FROM numeric_any WHERE v IS NULL
+----
+1
+
+statement ok
+CREATE TABLE int2_column (k integer PRIMARY KEY, v smallint)
+
+statement ok
+INSERT INTO int2_column VALUES (99, 32767)
+
+statement error (22003)
+INSERT INTO int2_column VALUES (100, 32768)
+
+statement ok
+INSERT INTO int2_column VALUES (101, -32768)
+
+statement error (22003)
+INSERT INTO int2_column VALUES (102, -32769)
+
+statement error (22003)
+INSERT INTO int2_column VALUES (103, 2147483647)
+
+statement error (22003)
+INSERT INTO int2_column VALUES (104, 2147483648)
+
+statement ok
+INSERT INTO int2_column VALUES (105, 0.5)
+
+statement ok
+INSERT INTO int2_column VALUES (106, 1.5)
+
+statement ok
+INSERT INTO int2_column VALUES (107, '7')
+
+statement error (22P02)
+INSERT INTO int2_column VALUES (108, '7.5')
+
+statement error (42804)
+INSERT INTO int2_column VALUES (109, true)
+
+statement ok
+INSERT INTO int2_column VALUES (110, NULL)
+
+statement error (22003)
+INSERT INTO int2_column VALUES (111, 9223372036854775807)
+
+statement error (22003)
+INSERT INTO int2_column VALUES (112, 9223372036854775808)
+
+query ?
+SELECT v FROM int2_column ORDER BY k
+----
+32767
+-32768
+1
+2
+7
+NULL
+
+query ?
+SELECT count(*) FROM int2_column WHERE v IS NULL
+----
+1
+
+statement ok
+CREATE TABLE int4_column (k integer PRIMARY KEY, v integer)
+
+statement ok
+INSERT INTO int4_column VALUES (113, 32767)
+
+statement ok
+INSERT INTO int4_column VALUES (114, 32768)
+
+statement ok
+INSERT INTO int4_column VALUES (115, -32768)
+
+statement ok
+INSERT INTO int4_column VALUES (116, -32769)
+
+statement ok
+INSERT INTO int4_column VALUES (117, 2147483647)
+
+statement error (22003)
+INSERT INTO int4_column VALUES (118, 2147483648)
+
+statement ok
+INSERT INTO int4_column VALUES (119, 0.5)
+
+statement ok
+INSERT INTO int4_column VALUES (120, 1.5)
+
+statement ok
+INSERT INTO int4_column VALUES (121, '7')
+
+statement error (22P02)
+INSERT INTO int4_column VALUES (122, '7.5')
+
+statement error (42804)
+INSERT INTO int4_column VALUES (123, true)
+
+statement ok
+INSERT INTO int4_column VALUES (124, NULL)
+
+statement error (22003)
+INSERT INTO int4_column VALUES (125, 9223372036854775807)
+
+statement error (22003)
+INSERT INTO int4_column VALUES (126, 9223372036854775808)
+
+query ?
+SELECT v FROM int4_column ORDER BY k
+----
+32767
+32768
+-32768
+-32769
+2147483647
+1
+2
+7
+NULL
+
+query ?
+SELECT count(*) FROM int4_column WHERE v IS NULL
+----
+1
+
+statement ok
+CREATE TABLE int8_column (k integer PRIMARY KEY, v bigint)
+
+statement ok
+INSERT INTO int8_column VALUES (127, 32767)
+
+statement ok
+INSERT INTO int8_column VALUES (128, 32768)
+
+statement ok
+INSERT INTO int8_column VALUES (129, -32768)
+
+statement ok
+INSERT INTO int8_column VALUES (130, -32769)
+
+statement ok
+INSERT INTO int8_column VALUES (131, 2147483647)
+
+statement ok
+INSERT INTO int8_column VALUES (132, 2147483648)
+
+statement ok
+INSERT INTO int8_column VALUES (133, 0.5)
+
+statement ok
+INSERT INTO int8_column VALUES (134, 1.5)
+
+statement ok
+INSERT INTO int8_column VALUES (135, '7')
+
+statement error (22P02)
+INSERT INTO int8_column VALUES (136, '7.5')
+
+statement error (42804)
+INSERT INTO int8_column VALUES (137, true)
+
+statement ok
+INSERT INTO int8_column VALUES (138, NULL)
+
+statement ok
+INSERT INTO int8_column VALUES (139, 9223372036854775807)
+
+statement error (22003)
+INSERT INTO int8_column VALUES (140, 9223372036854775808)
+
+query ?
+SELECT v FROM int8_column ORDER BY k
+----
+32767
+32768
+-32768
+-32769
+2147483647
+2147483648
+1
+2
+7
+NULL
+9223372036854775807
+
+query ?
+SELECT count(*) FROM int8_column WHERE v IS NULL
+----
+1
+
+statement ok
+CREATE TABLE bool_column (k integer PRIMARY KEY, v boolean)
+
+statement ok
+INSERT INTO bool_column VALUES (141, true)
+
+statement ok
+INSERT INTO bool_column VALUES (142, 'yes')
+
+statement error (42804)
+INSERT INTO bool_column VALUES (143, 1)
+
+statement error (22P02)
+INSERT INTO bool_column VALUES (144, '2')
+
+statement ok
+INSERT INTO bool_column VALUES (145, NULL)
+
+query ?
+SELECT v FROM bool_column ORDER BY k
+----
+t
+t
+NULL
+
+query ?
+SELECT count(*) FROM bool_column WHERE v IS NULL
+----
+1
+
+statement ok
+CREATE TABLE not_null (k integer PRIMARY KEY, v integer NOT NULL DEFAULT 5)
+
+statement ok
+INSERT INTO not_null VALUES (146, 1)
+
+statement error (23502)
+INSERT INTO not_null VALUES (147, NULL)
+
+statement ok
+INSERT INTO not_null VALUES (148, DEFAULT)
+
+query ?
+SELECT v FROM not_null ORDER BY k
+----
+1
+5
+
+query ?
+SELECT count(*) FROM not_null WHERE v IS NULL
+----
+0
