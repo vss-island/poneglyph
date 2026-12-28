@@ -375,11 +375,18 @@ fn files_that_are_wrong_are_refused_and_left_alone() {
 fn runs(store: &Path) -> Vec<(String, u64)> {
     let files = fs::read_dir(store).unwrap().map(Result::unwrap);
     let mut runs: Vec<_> = files
-        .map(|f| {
+        .filter_map(|f| {
             let name = f.file_name().into_string().unwrap();
-            (name, f.metadata().unwrap().len())
+            if !name.ends_with(".run") {
+                return None;
+            }
+            match f.metadata() {
+                Ok(metadata) => Some((name, metadata.len())),
+                // The store removes files that it has merged while it runs.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => panic!("{e}"),
+            }
         })
-        .filter(|(name, _)| name.ends_with(".run"))
         .collect();
     runs.sort();
     runs

@@ -752,7 +752,7 @@ fn handle_mail<S: Storage>(
     loop {
         if last_reminder.elapsed() >= REMIND {
             last_reminder = Instant::now();
-            peers.deliver(shard.remind());
+            peers.deliver(shard.remind(now())?);
         }
         let first = match inbox.try_recv() {
             Ok(mail) => mail,

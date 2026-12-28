@@ -157,7 +157,6 @@ fn rows_change_as_a_whole_and_no_change_gets_lost() {
                     c.submit(one(transfer));
                 }
                 4 => c.disturb(shard),
-                5 => c.remind(shard),
                 6 => {
                     for input in &c.inboxes[shard] {
                         if let Input::Peer { from, at, message } = input {
@@ -204,8 +203,12 @@ fn rows_change_as_a_whole_and_no_change_gets_lost() {
                     let operations = 1 + c.rng.below(20);
                     c.set_shard_fuse(shard, &Countdown::new(Fault::Crash, operations));
                 }
-                _ => {
-                    if c.step(shard, 5).is_err() {
+                action => {
+                    let result = match action {
+                        5 => c.remind(shard),
+                        _ => c.step(shard, 5),
+                    };
+                    if result.is_err() {
                         c.restart(shard);
                         restarts += 1;
                     }
