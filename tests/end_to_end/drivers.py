@@ -95,11 +95,7 @@ async def with_asyncpg():
 
     # Many connections at once, on one row.
     config = dict(host=HOST, port=PORT, user="test", database="test")
-
-    async def reset(_):
-        """By itself, the pool would call pg_advisory_unlock_all(), which Poneglyph doesn't have."""
-
-    async with asyncpg.create_pool(**config, min_size=8, max_size=8, reset=reset) as pool:
+    async with asyncpg.create_pool(**config, min_size=8, max_size=8) as pool:
         change = "UPDATE b SET i = i + 1 WHERE id = $1"
         await asyncio.gather(*(pool.execute(change, ROWS[1][0]) for _ in range(50)))
         check(await pool.fetchval("SELECT i FROM b WHERE id = $1", ROWS[1][0]), 50)
