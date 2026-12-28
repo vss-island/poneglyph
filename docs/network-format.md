@@ -1,4 +1,4 @@
-# How the nodes of a cluster talk, version 5
+# How the nodes of a cluster talk, version 6
 
 This is between the nodes only. Clients use the protocol of Postgres.
 
@@ -78,7 +78,8 @@ connecting again, but can't use up the memory or files of a node. Let only the n
 
 From then on, each message is a length (4 bytes) and that many bytes in the format of
 [postcard](https://postcard.jamesmunns.com/wire-format). `src/cluster/wire.rs` has the messages. Every
-change to them, or to anything in them, needs a new version, and all nodes must run the same one.
+change to them, or to anything in them, needs a new version, and all nodes must run the same one. That
+goes for new records in the log too, because a node that takes a shard gets its log.
 
 - **What runs where:** after a new connection, the first message except for pings lists the shards that run on the
   sender's node, with their epochs. If two nodes have the same shard, the higher epoch is right, and the
