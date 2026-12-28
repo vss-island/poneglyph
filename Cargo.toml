@@ -15,6 +15,7 @@ chrono = { version = "0.4.46", default-features = false, features = ["clock", "s
 crc32fast = "1"
 futures = "0.3.34"
 getrandom = { version = "0.3", features = ["std"] }
+indexmap = { version = "2", default-features = false, features = ["std"] }
 pgwire = { version = "0.44", default-features = false, features = ["server-api"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
@@ -30,6 +31,15 @@ sqllogictest = "0.29.1"
 tempfile = "3"
 tokio = { version = "1", features = ["macros"] }
 tokio-postgres = { version = "0.7.19", features = ["with-uuid-1"] }
+
+# So that `cargo bench` only runs the benchmark below, which has options of its own.
+[lib]
+bench = false
+
+[[bin]]
+name = "poneglyph"
+path = "src/main.rs"
+bench = false
 
 # Compares the server with Postgres. `cargo bench -- --help` explains it.
 [[bench]]

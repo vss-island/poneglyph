@@ -4,12 +4,15 @@
 use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Deref;
 use std::sync::Arc;
 
 use bigdecimal::BigDecimal;
 use serde::{Deserialize, Serialize};
 
 use super::bind::{Aggregate, AggregateKind};
+#[cfg(test)]
+use super::catalog::{Catalog, Column};
 use super::catalog::{Table, TableId, decode_row};
 use super::change::OwnRows;
 use super::error::{SqlError, code};
@@ -18,9 +21,10 @@ use super::memory::{Meter, Reserved, size_of_values};
 use super::plan::{Order, Select, SortKey, Source};
 use super::value::{Type, Value, check_numeric, integer, out_of_range};
 use super::{Database, join, read_error};
+use crate::pace::Pace;
 use crate::question::{Answer, Question};
 use crate::shard::Scope;
-use crate::state::State;
+use crate::state::{Row as StoredRow, State};
 use crate::store::Direction;
 use crate::types::{AccountBalance, AccountId, PostedTransfer, RowKey, ShardId, TransferId};
 
@@ -83,6 +87,8 @@ pub(crate) struct Scan {
     memory: Option<Meter>,
     /// The keys of rows that the transaction has changed itself, so that these are out of date.
     hidden: HashSet<Arc<[u8]>>,
+    /// Must not pause, however long it takes.
+    is_whole: bool,
 }
 
 /// `now` is the time at which the transaction started. `own` has the rows that it has changed.
@@ -93,16 +99,35 @@ pub(crate) fn run(
     now: &Value,
     own: &OwnRows,
 ) -> Result<Vec<Vec<Value>>, SqlError> {
-    // A shard remembers what was replaced in the last seconds, so this rarely takes a second try.
-    const TRIES: usize = 10;
+    // A shard remembers what was replaced in the last seconds, so this rarely takes many tries.
+    let mut tries = vec![Reading::Now, Reading::AsOfOneTime, Reading::AsOfOneTime];
+    tries.extend([Reading::Whole; 7]);
     let mut result = Err(too_old());
-    for _ in 0..TRIES {
-        result = run_once(db, select, params, now, own);
+    for reading in tries {
+        result = run_once(db, select, params, now, own, reading);
         if !matches!(&result, Err(e) if e.code == code::SERIALIZATION) {
             break;
         }
     }
     result
+}
+
+/// How a SELECT reads the shards.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reading {
+    /// One shard doesn't need a time if it is quick.
+    Now,
+    /// So that it can pause.
+    AsOfOneTime,
+    /// The same without a pause, for rows that change faster than it can read them.
+    Whole,
+}
+
+fn took_too_long() -> SqlError {
+    SqlError::new(
+        code::SERIALIZATION,
+        "reading this takes too long without a pause",
+    )
 }
 
 fn too_old() -> SqlError {
@@ -116,6 +141,7 @@ fn run_once(
     params: &[Value],
     now: &Value,
     own: &OwnRows,
+    reading: Reading,
 ) -> Result<Vec<Vec<Value>>, SqlError> {
     let mut select = select.clone();
     select.fill(params, now);
@@ -140,7 +166,7 @@ fn run_once(
 
     let parts = match select.joined.take() {
         Some(joined) if select.tables.len() > 1 => {
-            vec![join::run(db, &mut select, joined, needed, own)?]
+            vec![join::run(db, &mut select, joined, needed, own, reading)?]
         }
         _ if select.tables.is_empty() => {
             let mut part = Part::new(&select, needed, None);
@@ -149,7 +175,7 @@ fn run_once(
         }
         _ => {
             let shared = Arc::new(select);
-            let parts = fetch(db, &shared, needed, None, None, own)?;
+            let parts = fetch(db, &shared, needed, None, None, own, reading)?;
             select = Arc::unwrap_or_clone(shared);
             parts
         }
@@ -172,12 +198,13 @@ pub(super) fn fetch(
     lookup: Option<&Lookup>,
     join: Option<(u64, &Meter)>,
     own: &OwnRows,
+    reading: Reading,
 ) -> Result<Vec<PartResult>, SqlError> {
     let (at, memory) = join.unzip();
     let Source { table, at: past } = &select.tables[0];
     if matches!(table.id, TableId::SchemaTables | TableId::SchemaColumns) {
         let reserved = memory.map(|m| m.reserve(0)).transpose()?;
-        let mut part = Part::new(select, needed, reserved);
+        let mut part = Part::new(&**select, needed, reserved);
         if db.has_other_nodes {
             db.reload_catalog().map_err(read_error)?;
         }
@@ -192,7 +219,7 @@ pub(super) fn fetch(
     let past = past.as_ref().map(|e| e.eval(&no_columns)).transpose()?;
     let count = db.ledger.shard_count();
     let reserved = memory.map(|m| m.reserve(0)).transpose()?;
-    let mut own_part = Part::new(select, needed, reserved);
+    let mut own_part = Part::new(&**select, needed, reserved);
     let mut shards = BTreeMap::<ShardId, Vec<Access>>::new();
     let mut hidden = HashMap::<ShardId, HashSet<Arc<[u8]>>>::new();
     for access in choose_accesses(table, select.filter.as_ref(), lookup) {
@@ -232,7 +259,7 @@ pub(super) fn fetch(
     };
     let read_at = match past {
         // One shard is at one time anyway.
-        None if shards.len() == 1 && at.is_none() => u64::MAX,
+        None if shards.len() == 1 && at.is_none() && reading == Reading::Now => u64::MAX,
         None => now()?,
         Some(Value::Timestamptz(past)) => past_or_now(past, now)?,
         // Nothing was there at an unknown time.
@@ -247,6 +274,7 @@ pub(super) fn fetch(
             is_limited: memory.is_some(),
             memory: memory.cloned(),
             hidden: hidden.remove(&shard).unwrap_or_default(),
+            is_whole: reading == Reading::Whole,
         };
         (shard, Question::Scan(Arc::new(scan)))
     });
@@ -482,6 +510,77 @@ fn history_direction(select: &Select) -> Option<Direction> {
     })
 }
 
+/// Scans for the simulation, which doesn't speak SQL. They return all columns.
+#[cfg(test)]
+impl Scan {
+    fn all_columns(table: Arc<Table>, access: Access, at: u64) -> Self {
+        let output = (0..table.columns.len()).map(Expr::Column);
+        let select = Select {
+            output: output.collect(),
+            tables: vec![Source { table, at: None }],
+            joined: None,
+            filter: None,
+            grouping: None,
+            having: None,
+            columns: Vec::new(),
+            order: Vec::new(),
+            limit: None,
+            offset: None,
+        };
+        Self {
+            select: Arc::new(select),
+            accesses: vec![access],
+            needed: None,
+            at,
+            is_limited: false,
+            memory: None,
+            hidden: HashSet::new(),
+            is_whole: false,
+        }
+    }
+
+    pub fn accounts(at: u64) -> Self {
+        let catalog = Catalog::new([]);
+        let table = catalog.table("accounts").unwrap();
+        Self::all_columns(table.clone(), Access::Everything, at)
+    }
+
+    pub fn transfers(at: u64) -> Self {
+        let catalog = Catalog::new([]);
+        let table = catalog.table("transfers").unwrap();
+        Self::all_columns(table.clone(), Access::Everything, at)
+    }
+
+    /// The transfers that an account has paid or received, by time.
+    pub fn history(account: AccountId, is_debit: bool, descending: bool, at: u64) -> Self {
+        let mut scan = Self::transfers(at);
+        scan.accesses = vec![Access::TransfersOf {
+            account,
+            is_debit,
+            first: 0,
+            last: u64::MAX,
+        }];
+        Arc::get_mut(&mut scan.select).unwrap().order.push(Order {
+            by: SortKey::Output(4),
+            descending,
+            nulls_first: false,
+        });
+        scan
+    }
+
+    /// A table with so many whole numbers in each row.
+    pub fn rows(number: u32, columns: usize, at: u64) -> Self {
+        let column = |i| Column::new(&format!("c{i}"), Type::Int8);
+        let table = Table {
+            id: TableId::User(number),
+            name: "test".into(),
+            columns: (0..columns).map(column).collect(),
+            key: vec![0],
+        };
+        Self::all_columns(Arc::new(table), Access::Everything, at)
+    }
+}
+
 impl Scan {
     pub fn scope(&self) -> Scope {
         match self.accesses.as_slice() {
@@ -497,48 +596,142 @@ impl Scan {
             _ => Scope::All,
         }
     }
+}
 
-    /// Runs on a shard's thread.
-    pub fn run(&self, state: &State) -> Result<PartResult, SqlError> {
-        let memory = if self.is_limited {
-            Some(self.memory.clone().unwrap_or_default().reserve(0)?)
-        } else {
-            None
-        };
-        let mut part = Part::new(&self.select, self.needed, memory);
-        for access in &self.accesses {
-            if self.add(state, access, &mut part)?.is_full() {
-                break;
-            }
+/// A [`Scan`] on its way through a shard.
+pub(crate) struct Running {
+    scan: Arc<Scan>,
+    /// Not there before the first step, and after the last one.
+    part: Option<Part<Arc<Select>>>,
+    /// The access that is being read, and how far.
+    access: usize,
+    seen: Seen,
+}
+
+/// How far a scan has come in one access.
+#[derive(Clone)]
+enum Seen {
+    Nothing,
+    /// So many of the accounts.
+    Accounts(usize),
+    /// Up to this one, in the order of the ids.
+    Transfers(TransferId),
+    /// All with an earlier time, or a later one if the scan goes backwards.
+    Until(u64),
+    /// Up to the one with this key.
+    Rows(Arc<[u8]>),
+}
+
+enum Step {
+    /// The access has nothing more.
+    Done,
+    /// More rows can't change the result.
+    Full,
+    Pause(Seen),
+}
+
+impl Running {
+    pub fn new(scan: Arc<Scan>) -> Self {
+        Self {
+            scan,
+            part: None,
+            access: 0,
+            seen: Seen::Nothing,
         }
-        Ok(part.finish())
     }
 
-    /// Adds the rows that are in one place.
-    fn add(&self, state: &State, access: &Access, part: &mut Part) -> Result<Progress, SqlError> {
+    /// Runs on a shard's thread. Returns `None` if it has to pause. Then it must be called again.
+    pub fn run(&mut self, state: &State, pace: &Pace) -> Option<Result<PartResult, SqlError>> {
+        let whole = Pace::to_the_end();
+        let pace = if self.scan.is_whole { &whole } else { pace };
+        match self.step(state, pace) {
+            // What was read has no time, so later rows may not fit to it.
+            Ok(false) if self.scan.at == u64::MAX => Some(Err(took_too_long())),
+            Ok(false) => None,
+            Ok(true) => self.part.take().map(|part| Ok(part.finish())),
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    /// Returns whether it is done.
+    fn step(&mut self, state: &State, pace: &Pace) -> Result<bool, SqlError> {
+        let scan = &self.scan;
+        let part = match &mut self.part {
+            Some(part) => part,
+            none => {
+                let memory = if scan.is_limited {
+                    Some(scan.memory.clone().unwrap_or_default().reserve(0)?)
+                } else {
+                    None
+                };
+                none.insert(Part::new(scan.select.clone(), scan.needed, memory))
+            }
+        };
+        while let Some(access) = scan.accesses.get(self.access) {
+            match scan.add(state, access, &self.seen, part, pace)? {
+                Step::Done => {
+                    self.access += 1;
+                    self.seen = Seen::Nothing;
+                }
+                Step::Full => return Ok(true),
+                Step::Pause(seen) => {
+                    self.seen = seen;
+                    return Ok(false);
+                }
+            }
+            if self.access < scan.accesses.len() && pace.is_over() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl Scan {
+    /// Adds the rows that are in one place, except for those that it has seen.
+    fn add(
+        &self,
+        state: &State,
+        access: &Access,
+        seen: &Seen,
+        part: &mut Part<Arc<Select>>,
+        pace: &Pace,
+    ) -> Result<Step, SqlError> {
         let table = &self.select.tables[0].table;
         let at = self.at;
         let account_column = match table.id {
             TableId::AccountsAt => account_at_column,
             _ => account_column,
         };
-        match (table.id, access) {
+        let is_full = match (table.id, access) {
             (TableId::Accounts | TableId::AccountsAt, Access::Account(id)) => {
-                if let Some(account) = state.account_at(*id, at)? {
-                    return part.add(&|i| account_column(&account, i));
+                match state.account_at(*id, at)? {
+                    Some(account) => part.add(&|i| account_column(&account, i))?.is_full(),
+                    None => false,
                 }
             }
             (TableId::Accounts | TableId::AccountsAt, _) => {
-                for account in state.accounts_at(at) {
-                    let account = account?;
-                    if part.add(&|i| account_column(&account, i))?.is_full() {
-                        return Ok(Progress::Full);
+                let mut count = match seen {
+                    Seen::Accounts(count) => *count,
+                    _ => 0,
+                };
+                for account in state.accounts_at(at, count) {
+                    count += 1;
+                    if let Some(account) = account?
+                        && part.add(&|i| account_column(&account, i))?.is_full()
+                    {
+                        return Ok(Step::Full);
+                    }
+                    if pace.is_over() {
+                        return Ok(Step::Pause(Seen::Accounts(count)));
                     }
                 }
+                false
             }
             (TableId::Transfers, Access::Transfer(id)) => {
-                if let Some(transfer) = state.transfer(*id)?.filter(|t| t.posted_at <= at) {
-                    return part.add(&|i| transfer_column(&transfer, i));
+                match state.transfer(*id)?.filter(|t| t.posted_at <= at) {
+                    Some(transfer) => part.add(&|i| transfer_column(&transfer, i))?.is_full(),
+                    None => false,
                 }
             }
             (
@@ -554,47 +747,97 @@ impl Scan {
                     history_direction(&self.select).filter(|_| self.accesses.len() == 1);
                 part.is_ordered = direction.is_some();
                 let direction = direction.unwrap_or(Direction::Ascending);
-                for entry in state.history(*account, *first, at.min(*last), direction) {
-                    let transfer = entry?.transfer;
-                    // Another place may have the transfers on the other side.
-                    if *is_debit != (transfer.transfer.debit == *account) {
-                        continue;
-                    }
-                    if part.add(&|i| transfer_column(&transfer, i))?.is_full() {
-                        return Ok(Progress::Full);
-                    }
+                let (mut first, mut last) = (*first, at.min(*last));
+                match (seen, direction) {
+                    (Seen::Until(time), Direction::Ascending) => first = *time,
+                    (Seen::Until(time), Direction::Descending) => last = *time,
+                    _ => {}
                 }
+                let mut previous = None;
+                let mut must_pause = false;
+                for entry in state.history(*account, first, last, direction) {
+                    let transfer = entry?.transfer;
+                    // Several can have the same time, and it can only go on with all of them.
+                    let time = transfer.posted_at;
+                    if must_pause && previous != Some(time) {
+                        return Ok(Step::Pause(Seen::Until(time)));
+                    }
+                    previous = Some(time);
+                    // Another place may have the transfers on the other side.
+                    if *is_debit == (transfer.transfer.debit == *account)
+                        && part.add(&|i| transfer_column(&transfer, i))?.is_full()
+                    {
+                        return Ok(Step::Full);
+                    }
+                    must_pause = must_pause || pace.is_over();
+                }
+                false
             }
             (TableId::Transfers, _) => {
-                // A transfer is stored on up to three shards, and counts only on that of its id.
-                for transfer in state.own_transfers()? {
+                let after = match seen {
+                    Seen::Transfers(id) => Some(*id),
+                    _ => None,
+                };
+                // A transfer is stored on up to three shards, and counts only on that of its id. The
+                // others take time too, and there can be many in a row.
+                for transfer in state.transfers(after)? {
                     let transfer = transfer?;
-                    if transfer.posted_at > at {
-                        continue;
+                    if state.is_own(&transfer)
+                        && transfer.posted_at <= at
+                        && part.add(&|i| transfer_column(&transfer, i))?.is_full()
+                    {
+                        return Ok(Step::Full);
                     }
-                    if part.add(&|i| transfer_column(&transfer, i))?.is_full() {
-                        return Ok(Progress::Full);
+                    if pace.is_over() {
+                        return Ok(Step::Pause(Seen::Transfers(transfer.transfer.id)));
                     }
                 }
+                false
             }
             (TableId::User(_), _) if !state.has_rows_at(at) => return Err(too_old()),
-            (TableId::User(_), Access::Row(key)) => {
-                if let Some(row) = state.row_at(key, at)? {
-                    return part.add_stored(table, &row.value, Some(row.posted_at));
-                }
-            }
+            (TableId::User(_), Access::Row(key)) => match state.row_at(key, at)? {
+                Some(row) => part
+                    .add_stored(table, &row.value, Some(row.posted_at))?
+                    .is_full(),
+                None => false,
+            },
             (TableId::User(number), _) => {
-                for row in state.rows_at(number, at, &self.hidden)? {
-                    let row = row?;
-                    let posted_at = Some(row.posted_at);
-                    if part.add_stored(table, &row.value, posted_at)?.is_full() {
-                        return Ok(Progress::Full);
+                let after = match seen {
+                    Seen::Rows(key) => Some(&**key),
+                    _ => None,
+                };
+                let mut add = |key: &Arc<[u8]>, row: &StoredRow| {
+                    if row.posted_at > at || self.hidden.contains(key) {
+                        return Ok(false);
+                    }
+                    let added = part.add_stored(table, &row.value, Some(row.posted_at));
+                    added.map(|progress| progress.is_full())
+                };
+                let mut last = None;
+                for found in state.rows(number, after)? {
+                    let (key, row) = found?;
+                    if add(&key, &row)? {
+                        return Ok(Step::Full);
+                    }
+                    if pace.is_over() {
+                        last = Some(key);
+                        break;
                     }
                 }
+                // The next step has a later state, so this one must finish all keys that it passes.
+                for (key, row) in state.replaced_rows(number, at, after, last.as_deref()) {
+                    if add(&key, row)? {
+                        return Ok(Step::Full);
+                    }
+                }
+                if let Some(last) = last {
+                    return Ok(Step::Pause(Seen::Rows(last)));
+                }
+                false
             }
             (TableId::SchemaTables | TableId::SchemaColumns, _) => unreachable!("not on a shard"),
-        }
-        Ok(Progress::More)
+        };
+        Ok(if is_full { Step::Full } else { Step::Done })
     }
 }
 
@@ -641,8 +884,8 @@ type Sortable = (Vec<Value>, Result<Vec<Value>, SqlError>);
 type Groups = HashMap<Vec<Value>, Vec<Total>>;
 
 /// The result so far on one shard.
-pub(super) struct Part<'a> {
-    select: &'a Select,
+pub(super) struct Part<S> {
+    select: S,
     needed: Option<usize>,
     /// The rows come in the order of the result.
     is_ordered: bool,
@@ -665,8 +908,8 @@ impl Progress {
     }
 }
 
-impl<'a> Part<'a> {
-    pub fn new(select: &'a Select, needed: Option<usize>, memory: Option<Reserved>) -> Self {
+impl<S: Deref<Target = Select>> Part<S> {
+    pub fn new(select: S, needed: Option<usize>, memory: Option<Reserved>) -> Self {
         Self {
             select,
             needed,
@@ -734,7 +977,7 @@ impl<'a> Part<'a> {
         if !sorted && is_full(&self.rows) {
             return Ok(Progress::Full); // For LIMIT 0
         }
-        let row = sortable(self.select, row)?;
+        let row = sortable(&self.select, row)?;
         if let Some(memory) = &mut self.memory {
             memory.grow(size_of_row(&row))?;
         }
@@ -762,8 +1005,11 @@ impl<'a> Part<'a> {
         self.rows.len()
     }
 
+    /// The rows are in no order yet. [`merge`] sorts them, because a shard can't pause meanwhile.
     pub fn finish(mut self) -> PartResult {
-        sort(&self.select.order, &mut self.rows, self.needed);
+        if self.needed.is_some_and(|n| self.rows.len() > n) {
+            sort(&self.select.order, &mut self.rows, self.needed);
+        }
         PartResult {
             rows: self.rows,
             groups: self.groups,
@@ -783,6 +1029,11 @@ pub(crate) struct PartResult {
 }
 
 impl PartResult {
+    #[cfg(test)]
+    pub fn into_values(self) -> Vec<Vec<Value>> {
+        self.rows.into_iter().map(|(_, row)| row.unwrap()).collect()
+    }
+
     /// Returns the rows, and the memory that they count for in a join.
     pub fn into_rows(self, meter: &Meter) -> Result<(Vec<Vec<Value>>, Reserved), SqlError> {
         let memory = match self.memory {

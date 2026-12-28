@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::client::Client;
-use crate::workload::{Posting, Uuid};
+use crate::workload::{Posting, Report, Uuid};
 
 /// What a ledger needs from Postgres, with as little work as possible:
 ///
@@ -175,15 +175,20 @@ impl Kind {
         Ok(())
     }
 
+    pub fn report(self, report: Report) -> &'static str {
+        match (report, self) {
+            (Report::Balances, Self::Poneglyph) => "SELECT sum(balance) FROM accounts",
+            (Report::Balances, Self::Postgres) => "SELECT sum(credits - debits) FROM accounts",
+            (Report::Transfers(_), _) => "SELECT count(*), sum(amount) FROM transfers",
+        }
+    }
+
     /// The number of transfers, and the difference between all credits and debits.
     pub fn totals(self, client: &mut Client) -> io::Result<(u64, String)> {
         let count = client
             .query("SELECT count(*) FROM transfers")?
             .unwrap_or_default();
-        let sum = client.query(match self {
-            Self::Poneglyph => "SELECT sum(balance) FROM accounts",
-            Self::Postgres => "SELECT sum(credits - debits) FROM accounts",
-        })?;
+        let sum = client.query(self.report(Report::Balances))?;
         Ok((
             count.parse().map_err(io::Error::other)?,
             sum.unwrap_or_default(),

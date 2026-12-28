@@ -8,15 +8,20 @@ mod cuts;
 mod network;
 mod rows;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::actor::read_scan;
 use crate::log::{Log, LogIdentity};
+use crate::pace::Pace;
+use crate::question::Answer;
 use crate::record::{Attempt, Entry, Record};
 use crate::shard::{Input, Output, PeerMessage, Scope, Shard};
+use crate::sql::select::{Running, Scan};
+use crate::sql::value::Value;
 use crate::state::State;
 use crate::storage::{Directory, Storage, StorageError, StoredFile};
 use crate::store::Direction;
@@ -493,6 +498,17 @@ impl Cluster {
         c
     }
 
+    fn open(&self, i: usize) -> Result<Shard<MemDisk, Token>, StorageError> {
+        let mut shard = Shard::open(
+            self.disks[i].clone(),
+            Box::new(self.directories[i].clone()),
+            &self.identity(i),
+            self.memory,
+        )?;
+        shard.set_first_pace(|| Pace::rows(1));
+        Ok(shard)
+    }
+
     /// Opens every shard. Each one recovers when it first runs, so requests and messages can reach
     /// a shard while another still has holds from before the crash. In one process `Ledger::open`
     /// prevents that, but separate machines will restart at different times.
@@ -500,12 +516,7 @@ impl Cluster {
         self.shards.clear();
         self.inboxes = self.disks.iter().map(|_| VecDeque::new()).collect();
         for i in 0..self.disks.len() {
-            let shard = Shard::open(
-                self.disks[i].clone(),
-                Box::new(self.directories[i].clone()),
-                &self.identity(i),
-                self.memory,
-            )?;
+            let shard = self.open(i)?;
             self.shards.push(shard);
         }
         self.recovered = vec![false; self.shards.len()];
@@ -588,13 +599,12 @@ impl Cluster {
         if self.rng.below(2) == 0 {
             self.inboxes[shard_of(AccountId(transfer.id.0)).0 as usize].push_back(Input::Read {
                 scope: Scope::Transfer(transfer.id),
-                run: Box::new(move |state: Result<&State, ShardId>| {
-                    let Ok(state) = state else { return }; // It needed a shard that has stopped.
-                    let Some(found) = unless_failed(state.transfer(transfer.id)) else {
-                        return;
-                    };
+                run: Box::new(move |state: Result<&State, ShardId>, _: &Pace| {
+                    let Ok(state) = state else { return None }; // It needed a shard that has stopped.
+                    let found = unless_failed(state.transfer(transfer.id))?;
                     assert_eq!(found.unwrap().transfer, transfer, "a read missed it");
                     reads.fetch_add(1, Ordering::Relaxed);
+                    None
                 }),
             });
             return;
@@ -606,13 +616,12 @@ impl Cluster {
             let past = Arc::clone(&self.past);
             self.inboxes[shard_of(id).0 as usize].push_back(Input::Read {
                 scope: Scope::Past(id, at),
-                run: Box::new(move |state: Result<&State, ShardId>| {
-                    let Ok(state) = state else { return }; // It needed a shard that has stopped.
-                    let Some(totals) = unless_failed(state.totals_at(id, at)) else {
-                        return;
-                    };
+                run: Box::new(move |state: Result<&State, ShardId>, _: &Pace| {
+                    let Ok(state) = state else { return None }; // It needed a shard that has stopped.
+                    let totals = unless_failed(state.totals_at(id, at))?;
                     lock(&past).push((id, at, totals.unwrap()));
                     reads.fetch_add(1, Ordering::Relaxed);
+                    None
                 }),
             });
             return;
@@ -625,11 +634,12 @@ impl Cluster {
             .sum();
         self.inboxes[shard_of(id).0 as usize].push_back(Input::Read {
             scope: Scope::Account(id),
-            run: Box::new(move |state: Result<&State, ShardId>| {
-                let Ok(state) = state else { return }; // It needed a shard that has stopped.
+            run: Box::new(move |state: Result<&State, ShardId>, _: &Pace| {
+                let Ok(state) = state else { return None }; // It needed a shard that has stopped.
                 let a = state.account(id).unwrap();
                 assert!(a.credits_posted >= confirmed, "a read missed a transfer");
                 reads.fetch_add(1, Ordering::Relaxed);
+                None
             }),
         });
     }
@@ -726,6 +736,9 @@ impl Cluster {
         while self.shards[shard].has_work() && self.rng.below(3) == 0 {
             self.shards[shard].work()?;
         }
+        while self.shards[shard].is_reading() && self.rng.below(3) > 0 {
+            self.shards[shard].read_on(&Pace::rows(1 + self.rng.below(3) as u32));
+        }
         Ok(())
     }
 
@@ -799,6 +812,11 @@ impl Cluster {
         while let Some(shard) = self.inboxes.iter().position(|i| !i.is_empty()) {
             self.step(shard, 64).unwrap();
         }
+        for shard in &mut self.shards {
+            while shard.is_reading() {
+                shard.read_on(&Pace::to_the_end());
+            }
+        }
     }
 
     /// A transaction across shards must become final after all of its holds, or a consistent read
@@ -847,7 +865,7 @@ impl Cluster {
         let mut posted = BTreeMap::<TransferId, (Transfer, u64, BTreeSet<ShardId>)>::new();
         for (i, shard) in self.shards.iter().enumerate() {
             assert_eq!(shard.state().summary().pending_holds, 0, "a hold was left");
-            for p in shard.state().transfers().unwrap().map(Result::unwrap) {
+            for p in shard.state().transfers(None).unwrap().map(Result::unwrap) {
                 let entry = posted.entry(p.transfer.id).or_insert((
                     p.transfer,
                     p.posted_at,
@@ -1058,7 +1076,7 @@ fn random_crashes_never_lose_or_repeat_a_transfer() {
         reads += c.reads.load(Ordering::Relaxed);
         let states = c.shards.iter().map(|s| s.state());
         rows += states
-            .map(|s| s.rows_at(0, u64::MAX, &HashSet::new()).unwrap().count())
+            .map(|s| s.rows(0, None).unwrap().count())
             .sum::<usize>();
         several += c
             .sent
@@ -1252,8 +1270,9 @@ fn a_stopped_peer_calls_off_undecided_transfers() {
         Scope::Unsettled,
     ] {
         let result = Arc::clone(&result);
-        let run = Box::new(move |state: Result<&State, ShardId>| {
+        let run = Box::new(move |state: Result<&State, ShardId>, _: &Pace| {
             result.lock().unwrap().push(state.err());
+            None
         });
         c.shards[1].step([Input::Read { scope, run }], 0).unwrap();
     }
@@ -1622,8 +1641,9 @@ fn a_shard_that_stops_at_any_time_hangs_nobody() {
                     asked += 1;
                     c.inboxes[shard].push_back(Input::Read {
                         scope: Scope::Account(account(shard, local.into())),
-                        run: Box::new(move |_| {
+                        run: Box::new(move |_, _| {
                             answered.fetch_add(1, Ordering::Relaxed);
+                            None
                         }),
                     });
                 }

@@ -1,7 +1,7 @@
 # Comparison with Postgres
 
 `cargo bench` starts a new Poneglyph and a new Postgres 16 on the same machine, and lets the same clients
-post transfers to both. `cargo bench -- --help` lists the options. All lines take about six minutes.
+post transfers to both. `cargo bench -- --help` lists the options. All lines take about eight minutes.
 
 ## Results
 
@@ -35,6 +35,23 @@ mean nothing.
 - **The disk of this machine syncs in about 0.06 ms,** because it doesn't wait for a real device. On a disk
   that takes longer, transfers across shards lose more time against Postgres with few clients.
 
+### While somebody reads
+
+One more client runs the same large query again and again. The numbers are transfers per second, and for the
+last column how often the query ran per second.
+
+| Workload | 1 client | 32 clients | 128 clients | Queries, 32 clients |
+| --- | ---: | ---: | ---: | ---: |
+| `report-balances` | 5,000 / **600** | 19,700 / **13,000** | 18,800 / **25,200** | 67 / **105** |
+| `report-transfers` | 5,100 / **900** | 12,500 / **14,000** | 15,100 / **25,900** | 18 / **5.8** |
+
+- **A large query takes turns with transfers.** Each shard reads for 0.25 to 2 ms, then handles what has arrived,
+  and so on. Before, a shard did nothing else until it was done, and `report-transfers` left only 560
+  transfers per second with 32 clients and 17 with one.
+- **With one client Postgres is much faster here,** because the query has a CPU of its own there. In Poneglyph
+  each step of a transfer can meet a shard that is reading.
+- **Adding up all transfers is about three times as slow as in Postgres.**
+
 ## Workloads
 
 | Name | Transfers |
@@ -44,6 +61,8 @@ mean nothing.
 | `random-ids` | Accounts and ids are wherever they fall. That is what an application gets that doesn't use `uuidv7_beside` |
 | `busy-…` | One side of each transfer is one of only four accounts |
 | `batch-random-ids` | 100 transfers in each transaction, sent as one statement |
+| `report-balances` | Like `random-ids`, while one more client adds up all balances |
+| `report-transfers` | The same with the number and sum of all transfers, of which there are a million at the start |
 
 Shards make no difference to Postgres, so its numbers for the first five differ only by chance.
 
@@ -59,7 +78,7 @@ Shards make no difference to Postgres, so its numbers for the first five differ 
 - **The results are checked.** At the end, each database must have exactly the confirmed transfers, and
   its balances must add up to zero.
 
-It doesn't cover several machines, databases much larger than memory, or queries.
+It doesn't cover several machines, databases much larger than memory, or queries other than these two.
 
 ## What was tried
 

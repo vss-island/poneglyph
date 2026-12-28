@@ -5,7 +5,7 @@
 //! reads and writes of the ledger.
 
 mod bind;
-mod catalog;
+pub(crate) mod catalog;
 mod change;
 pub(crate) mod error;
 mod expr;

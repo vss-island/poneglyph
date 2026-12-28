@@ -440,6 +440,12 @@ fn history_and_past_balances_come_from_disk() {
     fs::remove_dir_all(&store).unwrap();
     let ledger = Ledger::open(dir.path()).unwrap();
     check(&ledger);
+    // A file that is still being written would be removed at the next start.
+    let mut files = Vec::new();
+    while files != runs(&store) {
+        files = runs(&store);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     drop(ledger);
 
     // A damaged one is noticed, and the error says what to do.

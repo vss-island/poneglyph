@@ -8,6 +8,7 @@
 //! None of this is on disk. Reads don't survive a restart either.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 use std::sync::Arc;
 
 use crate::state::Row;
@@ -17,7 +18,7 @@ pub(crate) struct OldRows {
     /// What each change replaced, by its posting time.
     changes: BTreeMap<(u64, RowKey), Replaced>,
     /// The same keys the other way round.
-    times: BTreeSet<(RowKey, u64)>,
+    times: BTreeSet<(InStore, u64)>,
     /// The latest posting time of a change that is not in `changes`.
     forgotten: u64,
     size: usize,
@@ -28,6 +29,21 @@ struct Replaced {
     row: Row,
     /// Whether nothing came in its place.
     is_deleted: bool,
+}
+
+/// A key in the order in which the store has the rows: by table, then by the bytes.
+type InStore = (u32, Arc<[u8]>, u16);
+
+fn in_store(key: &RowKey) -> InStore {
+    (key.table, key.key.clone(), key.place)
+}
+
+fn row_key((table, key, place): &InStore) -> RowKey {
+    RowKey {
+        table: *table,
+        place: *place,
+        key: key.clone(),
+    }
 }
 
 impl OldRows {
@@ -45,14 +61,14 @@ impl OldRows {
     /// Notes that `row` was replaced or deleted at a time.
     pub fn add(&mut self, key: &RowKey, row: Row, at: u64, is_deleted: bool) {
         self.size += size(key, &row);
-        self.times.insert((key.clone(), at));
+        self.times.insert((in_store(key), at));
         let replaced = Replaced { row, is_deleted };
         self.changes.insert((at, key.clone()), replaced);
         while self.size > self.max_size
             && let Some(((at, key), Replaced { row, .. })) = self.changes.pop_first()
         {
             self.size -= size(&key, &row);
-            self.times.remove(&(key, at));
+            self.times.remove(&(in_store(&key), at));
             self.forgotten = self.forgotten.max(at);
         }
     }
@@ -62,35 +78,48 @@ impl OldRows {
         at >= self.forgotten
     }
 
-    /// The rows of a table that were there at a time, but have changed since.
-    pub fn at(&self, table: u32, at: u64) -> impl Iterator<Item = (&RowKey, &Row)> {
-        let first = RowKey {
-            table: 0,
-            place: 0,
-            key: Arc::from([]),
-        };
-        let after = at.checked_add(1).map(|after| (after, first));
-        let changes = after.map(|after| self.changes.range(after..));
-        let changes = changes.into_iter().flatten();
-        changes
-            .filter(move |((_, key), old)| key.table == table && old.row.posted_at <= at)
-            .map(|((_, key), old)| (key, &old.row))
+    /// The rows of a table that were there at a time, but have changed since. Only those with a key
+    /// after `after` and up to `last`, if these are given.
+    pub fn at(
+        &self,
+        table: u32,
+        at: u64,
+        after: Option<&[u8]>,
+        last: Option<&[u8]>,
+    ) -> impl Iterator<Item = (Arc<[u8]>, &Row)> {
+        let end_of = |key: &[u8]| Bound::Excluded(((table, key.into(), u16::MAX), u64::MAX));
+        let start = Bound::Included(((table, [].into(), 0), 0));
+        let end = Bound::Included(((table + 1, [].into(), 0), 0));
+        let times = self
+            .times
+            .range((after.map_or(start, end_of), last.map_or(end, end_of)));
+        // A row was there from its posting time until it was replaced.
+        times.filter_map(move |(key, changed_at)| {
+            if key.0 != table || *changed_at <= at {
+                return None;
+            }
+            let row = &self.changes[&(*changed_at, row_key(key))].row;
+            (row.posted_at <= at).then(|| (key.1.clone(), row))
+        })
     }
 
     /// One row as in [`Self::at`].
     pub fn row_at(&self, key: &RowKey, at: u64) -> Option<&Row> {
-        let from = (key.clone(), at.checked_add(1)?);
+        let from = (in_store(key), at.checked_add(1)?);
         let (found, changed_at) = self.times.range(from..).next()?;
-        let row = &self.changes[&(*changed_at, found.clone())].row;
-        (found == key && row.posted_at <= at).then_some(row)
+        if *found != in_store(key) {
+            return None;
+        }
+        let row = &self.changes[&(*changed_at, key.clone())].row;
+        (row.posted_at <= at).then_some(row)
     }
 
     /// Whether a row with this key may have been deleted after a time.
     pub fn may_be_deleted_since(&self, key: &RowKey, at: u64) -> bool {
-        let later = (key.clone(), at)..=(key.clone(), u64::MAX);
+        let later = (in_store(key), at)..=(in_store(key), u64::MAX);
         let mut later = self.times.range(later);
         !self.reach_back_to(at)
-            || later.any(|(key, changed_at)| self.changes[&(*changed_at, key.clone())].is_deleted)
+            || later.any(|(_, changed_at)| self.changes[&(*changed_at, key.clone())].is_deleted)
     }
 }
 
@@ -129,21 +158,27 @@ mod tests {
         old.add(&a, row(30), 40, false);
         old.add(&b, row(2), 15, false);
         let at = |at| -> Vec<_> {
-            old.at(1, at)
-                .map(|(k, r)| (k.key[0], r.posted_at))
+            old.at(1, at, None, None)
+                .map(|(k, r)| (k[0], r.posted_at))
                 .collect()
         };
+        // Parts of it.
+        assert_eq!(old.at(1, 9, Some(&[1]), None).count(), 1);
+        assert_eq!(old.at(1, 9, None, Some(&[1])).count(), 1);
+        assert_eq!(old.at(1, 9, Some(&[0]), Some(&[1])).count(), 1);
+        assert_eq!(old.at(1, 9, Some(&[2]), Some(&[3])).count(), 0);
         assert_eq!(at(4), [(2, 2)]);
         assert_eq!(at(9), [(1, 5), (2, 2)]);
-        assert_eq!(at(10), [(2, 2), (1, 10)]);
+        assert_eq!(at(10), [(1, 10), (2, 2)]);
         assert_eq!(at(20), []);
         assert_eq!(at(30), [(1, 30)]);
         assert_eq!(at(40), []);
         assert_eq!(at(u64::MAX), []);
         for time in 3..50 {
             for key in [&a, &b] {
-                let one = old.at(1, time).find(|(k, _)| *k == key).map(|(_, r)| r);
-                assert_eq!(old.row_at(key, time), one);
+                let one = |(k, row)| (k == key.key).then_some(row);
+                let found = old.at(1, time, None, None).find_map(one);
+                assert_eq!(old.row_at(key, time), found);
             }
         }
         assert_eq!(old.row_at(&a, u64::MAX), None);

@@ -21,6 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map, hash_map};
 use std::sync::Arc;
 
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 use crate::entry::{self, HistoryEntry, Place};
@@ -82,6 +83,9 @@ pub(crate) struct Row {
     pub posted_at: u64,
 }
 
+/// A row with its key as in its [`RowKey`].
+type KeyAndRow = (Arc<[u8]>, Row);
+
 /// A table definition. Its position in [`State::tables`] is its number.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Table {
@@ -110,7 +114,8 @@ struct Known {
 pub(crate) struct State {
     shard: ShardId,
     shard_count: u16,
-    accounts: HashMap<AccountId, Known>,
+    /// In the order in which they were opened, or read from the store.
+    accounts: IndexMap<AccountId, Known>,
     /// Accounts that are different from their copy in the store.
     changed: HashSet<AccountId>,
     /// Transfers with an account or their id on this shard.
@@ -151,7 +156,7 @@ impl State {
         let mut state = Self {
             shard: identity.shard,
             shard_count: identity.shard_count,
-            accounts: HashMap::new(),
+            accounts: IndexMap::new(),
             changed: HashSet::new(),
             transfer_count: 0,
             tables: Vec::new(),
@@ -391,9 +396,16 @@ impl State {
 
     /// All accounts that were open at a time, with what they had received and spent by then. The
     /// pending amounts are those of now.
-    pub fn accounts_at(&self, at: u64) -> impl Iterator<Item = Stored<AccountBalance>> {
-        let known = self.accounts.values();
-        known.filter_map(move |a| self.known_at(a, at).transpose())
+    ///
+    /// Leaves out the first `skip` places. A place without an account at that time gives `None`, so a
+    /// read can stop anywhere and go on later behind the places that it has seen. They don't change.
+    pub fn accounts_at(
+        &self,
+        at: u64,
+        skip: usize,
+    ) -> impl Iterator<Item = Stored<Option<AccountBalance>>> {
+        let known = self.accounts.get_range(skip..).into_iter().flatten();
+        known.map(move |(_, a)| self.known_at(a, at))
     }
 
     /// One account as in [`State::accounts_at`], or `None` if it wasn't open yet.
@@ -417,19 +429,22 @@ impl State {
         Ok(Some(then))
     }
 
-    /// Every transfer with a part on this shard, by id.
-    pub fn transfers(&self) -> Result<impl Iterator<Item = Stored<PostedTransfer>>, StorageError> {
-        let scan = self.store.scan(entry::all_transfers())?;
+    /// Every transfer with a part on this shard, by id, and only those after `after`.
+    pub fn transfers(
+        &self,
+        after: Option<TransferId>,
+    ) -> Result<impl Iterator<Item = Stored<PostedTransfer>>, StorageError> {
+        let mut keys = entry::all_transfers();
+        if let Some(after) = after {
+            keys.start = just_after(entry::transfer_key(after));
+        }
+        let scan = self.store.scan(keys)?;
         Ok(decoded(scan, entry::decode_transfer))
     }
 
-    /// The transfers whose id belongs to this shard. Over all shards, that is each transfer once.
-    pub fn own_transfers(
-        &self,
-    ) -> Result<impl Iterator<Item = Stored<PostedTransfer>>, StorageError> {
-        let is_own = |t: &PostedTransfer| t.transfer.id.shard(self.shard_count) == self.shard;
-        let transfers = self.transfers()?;
-        Ok(transfers.filter(move |t| t.as_ref().map_or(true, is_own)))
+    /// Whether a transfer's id belongs to this shard. Over all shards, that is each transfer once.
+    pub fn is_own(&self, transfer: &PostedTransfer) -> bool {
+        transfer.transfer.id.shard(self.shard_count) == self.shard
     }
 
     /// An account's transfers that were posted from `first` to `last`, both included, by time.
@@ -501,27 +516,36 @@ impl State {
         Ok(now.or_else(|| self.old_rows.row_at(key, at).cloned()))
     }
 
-    /// The rows of a table as they were at a time, without those that have one of the `hidden` keys.
-    /// The state must still [have](Self::has_rows_at) that time.
-    pub fn rows_at<'a>(
-        &'a self,
+    /// The rows of a table with their keys, in the order of these. Only those after `after`.
+    pub fn rows(
+        &self,
+        table: u32,
+        after: Option<&[u8]>,
+    ) -> Result<impl Iterator<Item = Stored<KeyAndRow>>, StorageError> {
+        let mut keys = entry::all_rows(table);
+        if let Some(after) = after {
+            keys.start.extend(after);
+            keys.start = just_after(keys.start);
+        }
+        let scan = self.store.scan(keys)?;
+        Ok(decoded(scan, |key, value| {
+            Some((entry::decode_row_key(key)?.into(), to_row(value)?))
+        }))
+    }
+
+    /// The rows of a table that were there at a time and have been changed or deleted since, also
+    /// with their keys. Only those after `after` and up to `last`, if these are given.
+    ///
+    /// Together with those of [`rows`](Self::rows) from that time or before, these are the rows as
+    /// they were then. The state must still [have](Self::has_rows_at) that.
+    pub fn replaced_rows(
+        &self,
         table: u32,
         at: u64,
-        hidden: &'a HashSet<Arc<[u8]>>,
-    ) -> Result<impl Iterator<Item = Stored<Row>> + 'a, StorageError> {
-        let scan = self.store.scan(entry::all_rows(table))?;
-        let now = decoded(scan, |key, value| {
-            let is_hidden = !hidden.is_empty() && hidden.contains(entry::decode_row_key(key)?);
-            Some((is_hidden, to_row(value)?))
-        });
-        let now = now.filter_map(move |found| match found {
-            Ok((is_hidden, row)) => (!is_hidden && row.posted_at <= at).then_some(Ok(row)),
-            Err(e) => Some(Err(e)),
-        });
-        // If a row was there and has changed since, the one that is there now is later.
-        let old = self.old_rows.at(table, at);
-        let old = old.filter(|(key, _)| !hidden.contains(&key.key));
-        Ok(now.chain(old.map(|(_, row)| Ok(row.clone()))))
+        after: Option<&[u8]>,
+        last: Option<&[u8]>,
+    ) -> impl Iterator<Item = (Arc<[u8]>, &Row)> {
+        self.old_rows.at(table, at, after, last)
     }
 
     /// Whether the rows that this part makes may have been there before and be deleted by now, all
@@ -1056,6 +1080,12 @@ impl Replay for State {
 
 /// An item of the store, or why it can't be read.
 type Stored<T> = Result<T, StorageError>;
+
+/// The first key that comes after `key`.
+fn just_after(mut key: Vec<u8>) -> Vec<u8> {
+    key.push(0);
+    key
+}
 
 fn unreadable(what: &str) -> StorageError {
     StorageError::CorruptStore {

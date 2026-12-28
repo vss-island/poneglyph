@@ -70,7 +70,7 @@ impl Cluster {
                 };
                 assert_eq!(accounts(new, u64::MAX), accounts(old, at), "at {at}");
                 let transfers = |state: &State, at| -> BTreeMap<_, _> {
-                    let transfers = state.transfers().unwrap().map(Result::unwrap);
+                    let transfers = state.transfers(None).unwrap().map(Result::unwrap);
                     let transfers = transfers.filter(|t| t.posted_at <= at);
                     transfers.map(|t| (t.transfer.id, t)).collect()
                 };

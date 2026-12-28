@@ -1722,6 +1722,101 @@ async fn a_change_of_too_many_rows_stops_at_once() {
     assert_eq!(text(&client, sql).await.unwrap(), "60000|66000");
 }
 
+/// Each of these queries reads so many rows that it pauses many times. In between, everything that it
+/// reads changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn large_reads_see_one_time_while_everything_changes() {
+    const ROWS: i64 = 40_000;
+    const PURSES: i64 = 10;
+    const CLIENTS: i64 = 4;
+    for shards in [1, 3] {
+        let server = Server::start(shards);
+        let client = server.connect().await;
+        let sql = "CREATE TABLE purses (id int PRIMARY KEY, n int)";
+        client.batch_execute(sql).await.unwrap();
+        for first in (0..ROWS).step_by(4_000) {
+            let rows: Vec<_> = (first..first + 4_000)
+                .map(|id| format!("({id}, 100)"))
+                .collect();
+            let sql = format!("INSERT INTO purses VALUES {}", rows.join(", "));
+            client.batch_execute(&sql).await.unwrap();
+        }
+        let [_, bank] = two_accounts(&client).await;
+        let payer = Uuid::from(AccountId::now_v7());
+        let sql = "INSERT INTO accounts (id, ledger, balance_limit) VALUES ($1, 840, 'none')";
+        client.execute(sql, &[&payer]).await.unwrap();
+        // So that this account's history is long.
+        for _ in 0..30 {
+            let rows: Vec<_> = (0..1_000)
+                .map(|_| format!("('{}', '{payer}', '{bank}', 1)", Uuid::now_v7()))
+                .collect();
+            let rows = rows.join(", ");
+            let sql = "INSERT INTO transfers (id, debit_account, credit_account, amount)";
+            client
+                .batch_execute(&format!("{sql} VALUES {rows}"))
+                .await
+                .unwrap();
+        }
+
+        let is_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut workers = Vec::new();
+        for number in 0..CLIENTS {
+            let mut client = server.connect().await;
+            let is_done = is_done.clone();
+            workers.push(tokio::spawn(async move {
+                let mut changes = 0;
+                while !is_done.load(std::sync::atomic::Ordering::Relaxed) {
+                    // Each client has its own rows, spread over the whole table.
+                    let first = (changes % (ROWS / CLIENTS / PURSES)) * CLIENTS * PURSES + number;
+                    let second = first + CLIENTS * (1 + changes % (PURSES - 1));
+                    let both = client.transaction().await.unwrap();
+                    for (id, by) in [(first, -1), (second, 1)] {
+                        let sql = format!("UPDATE purses SET n = n + {by} WHERE id = {id}");
+                        both.batch_execute(&sql).await.unwrap();
+                    }
+                    // Two transfers at once, so there is never an odd number of them.
+                    for _ in 0..2 {
+                        post(&both, [&Uuid::now_v7(), &payer, &bank], 1)
+                            .await
+                            .unwrap();
+                    }
+                    both.commit().await.unwrap();
+                    changes += 1;
+                }
+                changes
+            }));
+        }
+        let mut last = 0;
+        for _ in 0..20 {
+            let sql = "SELECT count(*), sum(n) FROM purses";
+            let want = format!("{ROWS}|{}", ROWS * 100);
+            assert_eq!(text(&client, sql).await.unwrap(), want);
+            let sql = "SELECT sum(balance) FROM accounts";
+            assert_eq!(text(&client, sql).await.unwrap(), "0");
+            for sql in [
+                "SELECT count(*) FROM transfers".to_string(),
+                format!("SELECT count(*) FROM transfers WHERE debit_account = '{payer}'"),
+                format!("SELECT count(*) FROM transfers WHERE credit_account = '{bank}'"),
+            ] {
+                let count: u64 = text(&client, &sql).await.unwrap().parse().unwrap();
+                assert!(
+                    count >= last && count.is_multiple_of(2),
+                    "{count} after {last}: {sql}"
+                );
+                last = count;
+            }
+        }
+        is_done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut changes = 0;
+        for worker in workers {
+            changes += worker.await.unwrap();
+        }
+        assert!(changes > 50, "only {changes} changes were made meanwhile");
+        let count = text(&client, "SELECT count(*) FROM transfers").await;
+        assert_eq!(count.unwrap(), (30_000 + 2 * changes).to_string());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_backup_is_a_statement_by_itself() {
     let server = Server::start(2);
