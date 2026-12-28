@@ -159,6 +159,22 @@ pub(crate) enum Record {
 }
 
 impl Record {
+    /// The changes that are written down in this record, whether or not they are made.
+    pub fn writes(&self) -> &[Write] {
+        match self {
+            Self::Applied { writes }
+            | Self::Prepared { writes, .. }
+            | Self::Held { writes, .. }
+            | Self::Decided { writes, .. } => writes,
+            Self::Committed { .. }
+            | Self::Aborted { .. }
+            | Self::Posted { .. }
+            | Self::Released { .. }
+            | Self::Ceiling { .. }
+            | Self::Attempts { .. } => &[],
+        }
+    }
+
     fn encode(&self, out: &mut Vec<u8>) {
         match self {
             Self::Applied { writes } => {

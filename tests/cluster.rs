@@ -10,7 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use poneglyph::{AccountId, Cluster, ShardId, TransferId, Uuid};
+use poneglyph::{AccountId, Backup, Cluster, ShardId, TransferId, Uuid};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -95,13 +95,24 @@ struct Servers {
 impl Servers {
     /// Starts a new cluster, whose nodes reach each other only through proxies.
     async fn start(count: usize) -> Self {
+        let generate = |names: &[String]| Cluster::generate(names, SHARDS).unwrap();
+        Self::start_with(count, generate, |_| ()).await
+    }
+
+    /// `generate` makes the cluster file, and `prepare` can do something before the nodes start. They
+    /// make their files only if that hasn't.
+    async fn start_with(
+        count: usize,
+        generate: impl FnOnce(&[String]) -> String,
+        prepare: impl FnOnce(&Self),
+    ) -> Self {
         let mut servers = Self {
             dir: TempDir::new().unwrap(),
             nodes: Vec::new(),
             wires: BTreeMap::new(),
         };
         let names: Vec<_> = (1..=count).map(|n| format!("node{n}:1")).collect();
-        let file = Cluster::generate(&names, SHARDS).unwrap();
+        let file = generate(&names);
         let mut files = vec![file; count];
         for _ in 0..count {
             servers.nodes.push(Mutex::new(Node {
@@ -124,7 +135,11 @@ impl Servers {
         }
         for (node, file) in files.iter().enumerate() {
             fs::write(servers.cluster_file(node), file).unwrap();
-            servers.launch(node, &["--create"]);
+        }
+        prepare(&servers);
+        for node in 0..count {
+            let is_there = servers.data(node).exists();
+            servers.launch(node, if is_there { &[] } else { &["--create"] });
         }
         for node in 0..count {
             // Nodes answer clients before they are connected to each other.
@@ -469,6 +484,70 @@ async fn audit(servers: Arc<Servers>, end: Instant) -> usize {
     answers
 }
 
+/// Ends the server even if the test fails.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Makes backups through any node, always in the same folder, and restores each one on one machine.
+/// Returns how many there were.
+async fn back_up(servers: Arc<Servers>, end: Instant) -> usize {
+    let mut random = Random(5);
+    let folder = servers.dir.path().join("backup");
+    let mut backups = 0;
+    while Instant::now() < end {
+        sleep(Duration::from_millis(random.below(500) as u64)).await;
+        let Some(client) = connect_anywhere(&servers, &mut random).await else {
+            continue;
+        };
+        let Ok(before) = text(&client, "SELECT count(*) FROM transfers").await else {
+            continue;
+        };
+        let sql = format!("BACKUP TO '{}'", folder.display());
+        // Waits longer than the rest for shards that are away. If the node goes away, there is an error,
+        // and otherwise the statement ends.
+        let made = timeout(2 * PATIENCE, client.batch_execute(&sql)).await;
+        if let Err(e) = made.expect("the backup never ends") {
+            let code = e.code().map(|c| c.code().to_string());
+            let is_busy = message(&e).contains("another backup is being made");
+            let is_away = message(&e).contains("can't copy shard");
+            assert!(is_outage(&e) || is_busy || is_away, "{code:?} {e:?}");
+            continue;
+        }
+        let new = TempDir::new().unwrap();
+        let path = new.path().join("db");
+        let restored = tokio::task::spawn_blocking({
+            let (folder, path) = (folder.clone(), path.clone());
+            // This also checks that debits equal credits.
+            move || Backup::open(folder).unwrap().restore(path)
+        });
+        restored.await.unwrap().unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_poneglyph"));
+        command.args(["--listen", "127.0.0.1:0"]).arg(&path);
+        let mut process = Running(command.stdout(Stdio::piped()).spawn().unwrap());
+        let output = BufReader::new(process.0.stdout.take().unwrap());
+        let ready = output.lines().map(Result::unwrap).find_map(|line| {
+            let address = line.strip_prefix("ready on ")?;
+            Some(address.parse().unwrap())
+        });
+        let client = connect(ready.unwrap()).await.unwrap();
+        let count = text(&client, "SELECT count(*) FROM transfers").await;
+        let count: u64 = count.unwrap().parse().unwrap();
+        assert!(count >= before.parse().unwrap(), "{before} became {count}");
+        assert!(count.is_multiple_of(2), "a payment is only partly there");
+        let purses = text(&client, "SELECT sum(n), count(*) FROM purses").await;
+        assert_eq!(purses.unwrap(), "600|6");
+        drop(process);
+        backups += 1;
+    }
+    backups
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn killed_nodes_and_broken_connections_lose_no_money() {
     make_trouble(false).await;
@@ -495,6 +574,8 @@ async fn make_trouble(with_moves: bool) {
         .map(|n| tokio::spawn(pay(servers.clone(), accounts.clone(), n, end)))
         .collect();
     let auditor = tokio::spawn(audit(servers.clone(), end));
+
+    let backups = tokio::spawn(back_up(servers.clone(), end));
 
     let mover = tokio::spawn({
         let servers = servers.clone();
@@ -558,12 +639,13 @@ async fn make_trouble(with_moves: bool) {
     }
     let audits = auditor.await.unwrap();
     let moved = mover.await.unwrap();
+    let backups = backups.await.unwrap();
     assert!(!with_moves || moved > 10, "only {moved} moves worked");
     println!(
-        "{} payments, {audits} audits, {moved} moves, {trouble} times trouble",
+        "{} payments, {audits} audits, {backups} backups, {moved} moves, {trouble} times trouble",
         payments.len()
     );
-    assert!(payments.len() > 50 && audits > 10);
+    assert!(payments.len() > 50 && audits > 10 && backups > 1);
 
     let mut balances: HashMap<_, _> = accounts.iter().map(|id| (*id, 0)).collect();
     let mut transfers = Vec::new();
@@ -1002,4 +1084,100 @@ async fn a_shard_moves_with_everything_that_it_has() {
 
     let error = servers.move_shard(SHARDS, 0).await.unwrap_err();
     assert!(error.to_string().contains("there is no shard"), "{error}");
+}
+
+/// Three machines become two, which have the other shards and the state of an earlier moment.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_becomes_another_cluster() {
+    let old = Servers::start(3).await;
+    let client = old.connect(1).await;
+    let ids: Vec<_> = (0..SHARDS).map(account).collect();
+    open_accounts(&client, &ids).await;
+    let sql = "CREATE TABLE notes (id int PRIMARY KEY, note text)";
+    text(&client, sql).await.unwrap();
+    let mut random = Random(3);
+    for n in 0..40_i64 {
+        let payment = (0..5).map(|_| {
+            let (from, more) = (random.below(6), 1 + random.below(5));
+            let id = Uuid::from(TransferId::now_v7());
+            (id, ids[from], ids[(from + more) % 6], n + 1)
+        });
+        let note = format!("INSERT INTO notes VALUES ({n}, 'note {n}')");
+        let sql = format!("BEGIN; {}; {note}; COMMIT", insert(&payment.collect()));
+        text(&client, &sql).await.unwrap();
+    }
+    let everything = [
+        "SELECT id, balance, debits_posted, opened_at FROM accounts ORDER BY id",
+        "SELECT id, debit_account, credit_account, amount, posted_at FROM transfers ORDER BY id",
+        "SELECT * FROM notes ORDER BY id",
+    ];
+    let mut before = Vec::new();
+    for sql in everything {
+        before.push(text(&client, sql).await.unwrap());
+    }
+    let last = text(&client, "SELECT max(posted_at) FROM transfers").await;
+    let last = last.unwrap();
+    // The mistake.
+    text(&client, "DELETE FROM notes").await.unwrap();
+    let folder = old.dir.path().join("backup");
+    let sql = format!("BACKUP TO '{}'", folder.display());
+    let answer = text(&client, &sql).await.unwrap();
+    assert_eq!(answer.split('|').count(), 3, "{answer}");
+
+    let backup = Backup::open(&folder).unwrap().until_text(&last).unwrap();
+    let new = Servers::start_with(
+        2,
+        |names| backup.generate_cluster(names).unwrap(),
+        |servers| {
+            for node in 0..2 {
+                let run = |more: &[&str]| {
+                    let mut command = Command::new(env!("CARGO_BIN_EXE_poneglyph"));
+                    let number = (node + 1).to_string();
+                    command.args(["--node", &number, "--cluster"]);
+                    command.arg(servers.cluster_file(node)).args(more);
+                    let output = command.arg(servers.data(node)).output().unwrap();
+                    let [out, err] = [output.stdout, output.stderr].map(String::from_utf8);
+                    (output.status.success(), out.unwrap() + &err.unwrap())
+                };
+                // It would be empty.
+                let (worked, said) = run(&["--create", "--node-listen", "127.0.0.1:0"]);
+                assert!(!worked && said.contains("needs the backup too"), "{said}");
+                let (worked, said) = run(&["--restore", folder.to_str().unwrap()]);
+                let expected = format!("as of {last}");
+                assert!(worked && said.contains(&expected), "{said}");
+            }
+        },
+    )
+    .await;
+    for node in 0..2 {
+        let client = new.connect(node).await;
+        wait_for(&client, everything[0]).await;
+        for (sql, before) in everything.iter().zip(&before) {
+            assert_eq!(text(&client, sql).await.unwrap(), *before, "{sql}");
+        }
+    }
+    for node in 0..2 {
+        let client = new.connect(node).await;
+        let payment = (Uuid::from(TransferId::now_v7()), ids[0], ids[5], 1);
+        text(&client, &insert(&vec![payment])).await.unwrap();
+        let note = format!("INSERT INTO notes VALUES ({}, 'new')", 100 + node);
+        text(&client, &note).await.unwrap();
+    }
+
+    // This file is for an empty database, and that one for another backup.
+    let names = ["a:1".to_string(), "b:1".to_string()];
+    let empty = Cluster::generate(&names, SHARDS).unwrap();
+    let client = new.connect(0).await;
+    let other = new.dir.path().join("backup");
+    let sql = format!("BACKUP TO '{}'", other.display());
+    text(&client, &sql).await.unwrap();
+    let other = Backup::open(&other).unwrap();
+    let other = other.generate_cluster(&names).unwrap();
+    for (file, reason) in [(empty, "empty database"), (other, "another backup")] {
+        let cluster = Cluster::parse(&file).unwrap();
+        let to = new.dir.path().join("nowhere");
+        let error = backup.restore_node(&to, &cluster, 1).unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+        assert!(!to.exists());
+    }
 }

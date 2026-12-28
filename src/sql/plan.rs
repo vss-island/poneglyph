@@ -5,6 +5,7 @@
 //! compared with the original.
 
 use std::ops::ControlFlow;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,76 @@ pub(crate) enum Plan {
         name: String,
         value: String,
     },
+    /// Makes a backup in this folder of the server.
+    Backup(PathBuf),
+}
+
+/// The text without the spaces and comments at the beginning. This runs for every statement, so it
+/// doesn't split all of it into tokens.
+fn after_comments(sql: &str) -> &str {
+    let mut rest = sql.trim_start();
+    loop {
+        if let Some(comment) = rest.strip_prefix("--") {
+            rest = comment.split_once('\n').map_or("", |(_, next)| next);
+        } else if rest.starts_with("/*") {
+            // They can be nested.
+            let mut depth = 0;
+            loop {
+                if let Some(inner) = rest.strip_prefix("/*") {
+                    (depth, rest) = (depth + 1, inner);
+                } else if let Some(outer) = rest.strip_prefix("*/") {
+                    (depth, rest) = (depth - 1, outer);
+                } else {
+                    let mut chars = rest.chars();
+                    if chars.next().is_none() {
+                        return rest;
+                    }
+                    rest = chars.as_str();
+                }
+                if depth == 0 {
+                    break;
+                }
+            }
+        } else {
+            return rest;
+        }
+        rest = rest.trim_start();
+    }
+}
+
+/// Reads `BACKUP TO '<folder>'`, which only Poneglyph has. `None` if the text is anything else.
+pub(crate) fn backup(sql: &str) -> Option<Result<Plan, SqlError>> {
+    let is_backup = after_comments(sql).get(..6)?.eq_ignore_ascii_case("backup");
+    if !is_backup {
+        return None;
+    }
+    // If the parser of all other statements can't read it, that has the better message.
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize().ok()?;
+    let mut tokens: Vec<_> = tokens
+        .into_iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_)))
+        .collect();
+    while tokens.last() == Some(&Token::SemiColon) {
+        tokens.pop();
+    }
+    let is_word = |token: &Token, word: &str| matches!(token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word));
+    Some(match &tokens[..] {
+        [first, to, Token::SingleQuotedString(folder)]
+            if is_word(first, "backup") && is_word(to, "to") =>
+        {
+            match PathBuf::from(folder) {
+                folder if folder.is_absolute() => Ok(Plan::Backup(folder)),
+                _ => Err(SqlError::new(
+                    code::INVALID_PARAMETER,
+                    "the folder for a backup must be an absolute path, such as '/backups/ledger'",
+                )),
+            }
+        }
+        _ => Err(SqlError::new(
+            code::SYNTAX,
+            "a backup is made with BACKUP TO '/a/folder', without other statements",
+        )),
+    })
 }
 
 /// A column of a result.

@@ -114,6 +114,7 @@ impl Cluster {
         self.submit(Transaction {
             writes,
             must_be_new,
+            after: 0,
         });
         Some(token)
     }
@@ -237,6 +238,16 @@ fn rows_change_as_a_whole_and_no_change_gets_lost() {
         made += all.moves;
         refused += moves.len() as u64 - confirmed - unknown;
 
+        for _ in 0..3 {
+            let at = c.any_time();
+            let restored = c.restored(at);
+            let parts = restored
+                .iter()
+                .map(|s| purses(s.state(), u64::MAX).unwrap());
+            let all: Purse = parts.sum();
+            assert!([0, TOTAL].contains(&all.amount), "restored a part at {at}");
+        }
+
         // What the log says is the same as what the store has.
         for (i, live) in c.shards.iter().enumerate() {
             let log = MemDisk::with_bytes(c.disks[i].bytes());
@@ -265,6 +276,7 @@ fn a_key_is_free_as_soon_as_a_client_knows_that_its_row_is_gone() {
         c.submit(Transaction {
             writes,
             must_be_new,
+            after: 0,
         });
         c.sent.len() - 1
     };

@@ -2,6 +2,7 @@
 //! one while the others carry on.
 
 use super::*;
+use crate::log::LogPosition;
 
 /// A client that passes the same money on from account to account. It sends each transaction only
 /// after the one before was confirmed, so the ledger never has a reason to refuse one.
@@ -103,6 +104,8 @@ struct Auditor {
     /// The latest posting time that a client knew when the clocks were asked for.
     confirmed: u64,
     seen: Arc<Mutex<Vec<(u64, usize, Seen)>>>,
+    /// Where the logs ended, as each shard has said for a backup.
+    ends: Arc<Mutex<Vec<(u64, usize, LogPosition)>>>,
 }
 
 impl Auditor {
@@ -153,10 +156,18 @@ impl Auditor {
                 let count = transfers.filter(|t| t.posted_at <= at).count();
                 lock(&seen).push((at, shard, (accounts.collect(), count)));
             };
-            inbox.push_back(Input::Read {
+            let read = Input::Read {
                 scope: Scope::Snapshot(at),
                 run: Box::new(run),
-            });
+            };
+            let ends = Arc::clone(&self.ends);
+            let tell = Box::new(move |end| lock(&ends).push((at, shard, end)));
+            // Each of the two must keep the shard from writing at that time by itself.
+            let mut both = [read, Input::End { at, tell }];
+            if c.rng.below(2) == 0 {
+                both.reverse();
+            }
+            inbox.extend(both);
         }
     }
 
@@ -175,6 +186,10 @@ impl Auditor {
                 (id, state.totals_at(id, *at).unwrap().unwrap())
             });
             assert_eq!(*accounts, want.collect(), "shard {shard} at {at}");
+        }
+        let ends = lock(&self.ends);
+        for (at, shard, end) in ends.iter() {
+            c.check_end(*shard, *at, *end);
         }
         seen.len()
     }
@@ -269,7 +284,7 @@ impl Cluster {
 #[test]
 fn a_bad_network_and_single_restarts_do_no_harm() {
     let (mut restarts, mut payments, mut acknowledged, mut lost) = (0, 0, 0, 0);
-    let (mut reads, mut snapshots) = (0, 0);
+    let (mut reads, mut snapshots, mut ends) = (0, 0, 0);
     for seed in seeds(400) {
         println!("seed {seed}"); // Shown only if the test fails.
         let shards = 2 + seed as usize % 3;
@@ -335,6 +350,8 @@ fn a_bad_network_and_single_restarts_do_no_harm() {
         c.settle();
         c.check_settled();
         snapshots += auditor.check(&c);
+        ends += lock(&auditor.ends).len();
+        c.check_cuts();
         payments += payers.iter().map(|p| p.payments).sum::<usize>();
         acknowledged += c.acknowledged.len();
         reads += c.reads.load(Ordering::Relaxed);
@@ -343,7 +360,7 @@ fn a_bad_network_and_single_restarts_do_no_harm() {
     println!("{acknowledged} transfers, {reads} reads, {snapshots} snapshots of a shard");
     // Guards against a change that quietly stops this from testing anything.
     assert!(restarts > 1_000 && lost > 10_000 && payments > 2_000);
-    assert!(acknowledged > 10_000 && reads > 1_000 && snapshots > 5_000);
+    assert!(acknowledged > 10_000 && reads > 1_000 && snapshots > 5_000 && ends > 5_000);
 }
 
 /// A client can hear that money has arrived before the account's shard does.

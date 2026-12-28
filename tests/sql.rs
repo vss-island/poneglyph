@@ -1118,8 +1118,8 @@ impl RawClient {
         Self::try_connect(address).unwrap()
     }
 
-    /// Like [`Self::connect`], but fails if the server has gone.
-    fn try_connect(address: SocketAddr) -> std::io::Result<Self> {
+    /// Fails if the server has gone, or goes in the meantime.
+    fn try_connect(address: SocketAddr) -> io::Result<Self> {
         let mut client = Self(TcpStream::connect(address)?);
         // Version 3.0
         client.try_send(None, b"\0\x03\0\0user\0test\0\0")?;
@@ -1132,7 +1132,7 @@ impl RawClient {
         self.try_send(kind, body).unwrap();
     }
 
-    fn try_send(&mut self, kind: Option<u8>, body: &[u8]) -> std::io::Result<()> {
+    fn try_send(&mut self, kind: Option<u8>, body: &[u8]) -> io::Result<()> {
         let mut message: Vec<u8> = kind.into_iter().collect();
         message.extend((body.len() as u32 + 4).to_be_bytes());
         message.extend(body);
@@ -1720,4 +1720,45 @@ async fn a_change_of_too_many_rows_stops_at_once() {
     assert_eq!(client.execute(sql, &[]).await.unwrap(), 6_000);
     let sql = "SELECT count(*), sum(b) FROM t";
     assert_eq!(text(&client, sql).await.unwrap(), "60000|66000");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_is_a_statement_by_itself() {
+    let server = Server::start(2);
+    let client = server.connect().await;
+    let dir = TempDir::new().unwrap();
+    let folder = dir.path().join("it's here");
+    let sql = format!(
+        "BACKUP TO '{}'",
+        folder.to_str().unwrap().replace('\'', "''")
+    );
+    // With the simple protocol and with a prepared statement.
+    let answer = text(&client, &format!(" {sql} ; ")).await.unwrap();
+    assert_eq!(answer.split('|').count(), 3, "{answer}");
+    let commented = format!("-- every night\n /* a /* nested */ one */ {sql} -- done");
+    let answer = text(&client, &commented).await.unwrap();
+    assert_eq!(answer.split('|').count(), 3, "{answer}");
+    let row = client.query_one(&sql, &[]).await.unwrap();
+    assert_eq!(row.columns()[0].name(), "as_of");
+    assert!(row.get::<_, SystemTime>("as_of") <= SystemTime::now());
+    assert!(row.get::<_, i64>("bytes") >= 2 * 36);
+    assert!(folder.join("BACKUP").exists());
+
+    for (sql, code, message) in [
+        ("BACKUP", "42601", "BACKUP TO"),
+        ("backup to nowhere", "42601", "BACKUP TO"),
+        ("BACKUP TO '/a' '/b'", "42601", "BACKUP TO"),
+        ("BACKUP TO '/a'; SELECT 1", "42601", "BACKUP TO"),
+        ("BACKUP TO 'here'", "22023", "absolute"),
+        ("BACKUP TO '/missing/place'", "55000", "can't make"),
+    ] {
+        let (found, text) = failure(&client, sql).await;
+        assert!(
+            found == code && text.contains(message),
+            "{sql}: {found} {text}"
+        );
+    }
+    text(&client, "BEGIN").await.unwrap();
+    let (code, _) = failure(&client, &sql).await;
+    assert_eq!(code, "25001");
 }
