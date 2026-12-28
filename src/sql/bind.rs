@@ -609,7 +609,7 @@ impl Binder<'_> {
         let mut call = |bound: Vec<Typed>, f, types: &[Type], result| {
             let args = bound.into_iter().zip(types);
             let args = args.map(|(e, ty)| {
-                self.convert(e, *ty, false).map_err(|e| match e.code {
+                self.convert(e, *ty, false).map_err(|e| match &*e.code {
                     code::TYPE_MISMATCH => no_function(),
                     _ => e,
                 })

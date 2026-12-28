@@ -83,6 +83,9 @@ pub(crate) fn run(
         }
         Some(table) if matches!(table.id, TableId::SchemaTables | TableId::SchemaColumns) => {
             let mut part = Part::new(&select, needed);
+            if db.has_other_nodes {
+                db.reload_catalog().map_err(read_error)?;
+            }
             for row in db.catalog().schema_rows(table.id) {
                 if part.add(&|i| row[i].clone())?.is_full() {
                     break;

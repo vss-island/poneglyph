@@ -1,0 +1,663 @@
+//! Several real servers that keep one database together. They are killed, and the connections
+//! between them are cut or stall, while clients move money around.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpStream as StdStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use poneglyph::{AccountId, Cluster, ShardId, TransferId, Uuid};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio::time::{sleep, timeout};
+use tokio_postgres::error::SqlState;
+use tokio_postgres::{Client, Error, NoTls, SimpleQueryMessage};
+
+const SHARDS: u16 = 6;
+/// The cluster notices a stalled connection after five seconds.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// What a proxy does with the connection between two nodes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wire {
+    Works,
+    /// Connections break, and new ones too.
+    Cut,
+    /// Nothing arrives, but the connection stays open. What was on its way may arrive later.
+    Stalled,
+}
+
+/// Where a program listens, once it has said so.
+type Address = Arc<Mutex<Option<SocketAddr>>>;
+
+async fn proxy(listener: TcpListener, target: Address, wire: watch::Receiver<Wire>) {
+    loop {
+        let (near, _) = listener.accept().await.unwrap();
+        let target = *target.lock().unwrap();
+        let mut wire = wire.clone();
+        if *wire.borrow() == Wire::Cut {
+            continue;
+        }
+        tokio::spawn(async move {
+            let Some(target) = target else { return };
+            let Ok(far) = TcpStream::connect(target).await else {
+                return;
+            };
+            let (near_in, near_out) = near.into_split();
+            let (far_in, far_out) = far.into_split();
+            tokio::select! {
+                () = forward(near_in, far_out, wire.clone()) => {}
+                () = forward(far_in, near_out, wire.clone()) => {}
+                _ = wire.wait_for(|w| *w == Wire::Cut) => {}
+            }
+        });
+    }
+}
+
+async fn forward(
+    mut from: tokio::net::tcp::OwnedReadHalf,
+    mut to: tokio::net::tcp::OwnedWriteHalf,
+    mut wire: watch::Receiver<Wire>,
+) {
+    let mut bytes = vec![0; 16 << 10];
+    while let Ok(n @ 1..) = from.read(&mut bytes).await {
+        if wire.wait_for(|w| *w != Wire::Stalled).await.is_err()
+            || to.write_all(&bytes[..n]).await.is_err()
+        {
+            return;
+        }
+    }
+}
+
+struct Node {
+    process: Option<Child>,
+    /// For clients.
+    sql: Address,
+    /// For the other nodes.
+    peers: Address,
+}
+
+struct Servers {
+    dir: TempDir,
+    nodes: Vec<Mutex<Node>>,
+    /// The connection between each two nodes, with the numbers from 0.
+    wires: BTreeMap<(usize, usize), watch::Sender<Wire>>,
+}
+
+impl Servers {
+    /// Starts a new cluster, whose nodes reach each other only through proxies.
+    async fn start(count: usize) -> Self {
+        let mut servers = Self {
+            dir: TempDir::new().unwrap(),
+            nodes: Vec::new(),
+            wires: BTreeMap::new(),
+        };
+        let names: Vec<_> = (1..=count).map(|n| format!("node{n}:1")).collect();
+        let file = Cluster::generate(&names, SHARDS).unwrap();
+        let mut files = vec![file; count];
+        for _ in 0..count {
+            servers.nodes.push(Mutex::new(Node {
+                process: None,
+                sql: Address::default(),
+                peers: Address::default(),
+            }));
+        }
+        for (from, file) in files.iter_mut().enumerate() {
+            for to in from + 1..count {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap().to_string();
+                *file = file.replace(&names[to], &address);
+                let (sender, wire) = watch::channel(Wire::Works);
+                let target = servers.nodes[to].lock().unwrap().peers.clone();
+                tokio::spawn(proxy(listener, target, wire));
+                servers.wires.insert((from, to), sender);
+            }
+        }
+        for (node, file) in files.iter().enumerate() {
+            fs::write(servers.cluster_file(node), file).unwrap();
+            servers.launch(node, &["--create"]);
+        }
+        for node in 0..count {
+            servers.ready(node).await;
+        }
+        servers
+    }
+
+    fn cluster_file(&self, node: usize) -> PathBuf {
+        self.dir.path().join(format!("cluster{}", node + 1))
+    }
+
+    fn data(&self, node: usize) -> PathBuf {
+        self.dir.path().join(format!("data{}", node + 1))
+    }
+
+    fn log(&self, node: usize) -> PathBuf {
+        self.dir.path().join(format!("log{}", node + 1))
+    }
+
+    fn command(&self, node: usize) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_poneglyph"));
+        command
+            .args(["--listen", "127.0.0.1:0", "--node-listen", "127.0.0.1:0"])
+            .args(["--node", &(node + 1).to_string()])
+            .arg("--cluster")
+            .arg(self.cluster_file(node))
+            .arg(self.data(node));
+        command
+    }
+
+    fn launch(&self, node: usize, more: &[&str]) {
+        let log = File::options()
+            .create(true)
+            .append(true)
+            .open(self.log(node));
+        let mut command = self.command(node);
+        command
+            .args(more)
+            .stdout(Stdio::piped())
+            .stderr(log.unwrap());
+        let mut process = command.spawn().unwrap();
+        let output = BufReader::new(process.stdout.take().unwrap());
+        let mut node = self.nodes[node].lock().unwrap();
+        assert!(node.process.replace(process).is_none());
+        let (sql, peers) = (node.sql.clone(), node.peers.clone());
+        std::thread::spawn(move || {
+            for line in output.lines().map_while(Result::ok) {
+                let address = line.rsplit(' ').next().and_then(|a| a.parse().ok());
+                if line.contains(" listens for other nodes on ") {
+                    *peers.lock().unwrap() = address;
+                } else if line.starts_with("ready on ") {
+                    *sql.lock().unwrap() = address;
+                }
+            }
+        });
+    }
+
+    fn kill(&self, node: usize) {
+        let mut node = self.nodes[node].lock().unwrap();
+        let mut process = node.process.take().unwrap();
+        process.kill().unwrap();
+        process.wait().unwrap();
+        // The thread that sets them must not do that later than this.
+        (node.sql, node.peers) = {
+            let peers = node.peers.clone();
+            *peers.lock().unwrap() = None;
+            (Address::default(), peers)
+        };
+    }
+
+    fn address(&self, node: usize) -> Option<SocketAddr> {
+        *self.nodes[node].lock().unwrap().sql.lock().unwrap()
+    }
+
+    async fn ready(&self, node: usize) -> SocketAddr {
+        let start = Instant::now();
+        loop {
+            if let Some(address) = self.address(node) {
+                return address;
+            }
+            assert!(start.elapsed() < PATIENCE, "node {} isn't ready", node + 1);
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn connect(&self, node: usize) -> Client {
+        connect(self.ready(node).await).await.unwrap()
+    }
+
+    fn set(&self, a: usize, b: usize, wire: Wire) {
+        self.wires[&(a.min(b), a.max(b))].send_replace(wire);
+    }
+}
+
+impl Drop for Servers {
+    fn drop(&mut self) {
+        for (number, node) in self.nodes.iter().enumerate() {
+            let node = node.lock();
+            if let Some(process) = node.ok().and_then(|mut n| n.process.take()).as_mut() {
+                let _ = process.kill();
+                let _ = process.wait();
+            }
+            if std::thread::panicking() {
+                let log = fs::read_to_string(self.log(number)).unwrap_or_default();
+                eprintln!("--- node {}\n{log}", number + 1);
+            }
+        }
+    }
+}
+
+async fn connect(address: SocketAddr) -> Result<Client, Error> {
+    let config = format!("host=127.0.0.1 port={} user=test", address.port());
+    let (client, connection) = tokio_postgres::connect(&config, NoTls).await?;
+    tokio::spawn(connection);
+    Ok(client)
+}
+
+/// Runs SQL and writes the rows as text, with `|` between columns and a space between rows. There must
+/// always be an answer, even if it is an error.
+async fn text(client: &Client, sql: &str) -> Result<String, Error> {
+    let messages = timeout(PATIENCE, client.simple_query(sql)).await;
+    let messages = messages.expect("the server doesn't answer")?;
+    let rows = messages.iter().filter_map(|m| match m {
+        SimpleQueryMessage::Row(row) => {
+            let columns = (0..row.len()).map(|i| row.get(i).unwrap_or("null"));
+            Some(columns.collect::<Vec<_>>().join("|"))
+        }
+        _ => None,
+    });
+    Ok(rows.collect::<Vec<_>>().join(" "))
+}
+
+/// Whether an error only says that something was out of reach. Then nobody may know whether the
+/// statement took effect, but it is safe to send it again.
+fn is_outage(e: &Error) -> bool {
+    match e.code() {
+        // The connection to the server broke.
+        None => true,
+        Some(code) => [
+            SqlState::CANNOT_CONNECT_NOW,
+            SqlState::TRANSACTION_RESOLUTION_UNKNOWN,
+        ]
+        .contains(code),
+    }
+}
+
+fn message(e: &Error) -> String {
+    let e = e.as_db_error().map(|e| e.message().to_string());
+    e.unwrap_or_default()
+}
+
+fn account(shard: u16) -> Uuid {
+    AccountId::now_v7().on_shard(ShardId(shard)).into()
+}
+
+async fn open_accounts(client: &Client, ids: &[Uuid]) {
+    for id in ids {
+        let sql = "INSERT INTO accounts (id, ledger, balance_limit) VALUES ($1, 1, 'none')";
+        client.execute(sql, &[id]).await.unwrap();
+    }
+}
+
+/// Small random numbers. Which ones they are is not important here, because no two runs of real
+/// processes are the same anyway.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut x = self.0;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((x ^ (x >> 31)) % n as u64) as usize
+    }
+}
+
+/// Transfers that are made at the same moment.
+type Payment = Vec<(Uuid, Uuid, Uuid, i64)>;
+
+fn insert(payment: &Payment) -> String {
+    let rows = payment
+        .iter()
+        .map(|(id, from, to, amount)| format!("('{id}', '{from}', '{to}', {amount})"));
+    let rows = rows.collect::<Vec<_>>().join(", ");
+    let columns = "id, debit_account, credit_account, amount";
+    format!("INSERT INTO transfers ({columns}) VALUES {rows} ON CONFLICT DO NOTHING")
+}
+
+/// Makes payments through any node until the time is over. Each one is sent again until a node has
+/// confirmed it.
+async fn pay(servers: Arc<Servers>, accounts: Vec<Uuid>, seed: u64, end: Instant) -> Vec<Payment> {
+    let mut random = Random(seed);
+    let mut done = Vec::new();
+    let mut client = None;
+    while Instant::now() < end {
+        let first = random.below(accounts.len());
+        let path = [0, 1, 2].map(|i| accounts[(first + i * (1 + seed as usize % 2)) % 6]);
+        let transfers = path.windows(2).map(|pair| {
+            let id = Uuid::from(TransferId::now_v7());
+            (id, pair[0], pair[1], random.below(100) as i64 + 1)
+        });
+        let payment: Payment = transfers.collect();
+        let start = Instant::now();
+        loop {
+            assert!(
+                start.elapsed() < 2 * PATIENCE,
+                "a payment doesn't go through"
+            );
+            if client.is_none() {
+                client = connect_anywhere(&servers, &mut random).await;
+            }
+            let Some(connection) = &client else { continue };
+            match text(connection, &insert(&payment)).await {
+                Ok(_) => break,
+                Err(e) => {
+                    assert!(is_outage(&e), "{e:?}");
+                    client = None;
+                }
+            }
+        }
+        // Every node knows about it from now on.
+        if let Some(reader) = connect_anywhere(&servers, &mut random).await {
+            let ids: Vec<_> = payment.iter().map(|p| format!("'{}'", p.0)).collect();
+            let sql = format!(
+                "SELECT count(*) FROM transfers WHERE id IN ({})",
+                ids.join(", ")
+            );
+            match text(&reader, &sql).await {
+                Ok(count) => assert_eq!(count, "2"),
+                Err(e) => assert!(is_outage(&e), "{e:?}"),
+            }
+        }
+        done.push(payment);
+    }
+    done
+}
+
+async fn connect_anywhere(servers: &Servers, random: &mut Random) -> Option<Client> {
+    if let Some(address) = servers.address(random.below(servers.nodes.len()))
+        && let Ok(client) = connect(address).await
+    {
+        return Some(client);
+    }
+    sleep(Duration::from_millis(20)).await;
+    None
+}
+
+/// Whatever happens, no query sees a payment that is only partly there. Returns how many got an
+/// answer.
+async fn audit(servers: Arc<Servers>, end: Instant) -> usize {
+    let mut random = Random(99);
+    let (mut answers, mut last) = (0, 0);
+    while Instant::now() < end {
+        let Some(client) = connect_anywhere(&servers, &mut random).await else {
+            continue;
+        };
+        let balance = text(&client, "SELECT sum(balance) FROM accounts").await;
+        let count = text(&client, "SELECT count(*) FROM transfers").await;
+        for result in [&balance, &count] {
+            if let Err(e) = result {
+                assert!(is_outage(e), "{e:?}");
+            }
+        }
+        if let Ok(balance) = balance {
+            assert_eq!(balance, "0");
+            answers += 1;
+        }
+        if let Ok(count) = count {
+            let count: u64 = count.parse().unwrap();
+            assert!(count.is_multiple_of(2) && count >= last, "{last}, {count}");
+            last = count;
+        }
+    }
+    answers
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn killed_nodes_and_broken_connections_lose_no_money() {
+    let servers = Arc::new(Servers::start(3).await);
+    let accounts: Vec<_> = (0..6).map(|n| account(n % SHARDS)).collect();
+    open_accounts(&servers.connect(0).await, &accounts).await;
+
+    let scale = std::env::var("PONEGLYPH_TEST_SCALE").map_or(1, |s| s.parse().unwrap());
+    let end = Instant::now() + Duration::from_secs(25) * scale;
+    let workers: Vec<_> = (0..6)
+        .map(|n| tokio::spawn(pay(servers.clone(), accounts.clone(), n, end)))
+        .collect();
+    let auditor = tokio::spawn(audit(servers.clone(), end));
+
+    let mut random = Random(Uuid::now_v7().as_u128() as u64);
+    let mut trouble = 0;
+    while Instant::now() < end {
+        let node = random.below(3);
+        let other = (node + 1 + random.below(2)) % 3;
+        let pause = Duration::from_millis(random.below(1_000) as u64);
+        match trouble % 4 {
+            0 => {
+                servers.kill(node);
+                sleep(pause).await;
+                servers.launch(node, &[]);
+            }
+            1 => {
+                servers.set(node, other, Wire::Cut);
+                sleep(pause).await;
+                servers.set(node, other, Wire::Works);
+            }
+            2 => {
+                // Every other time until the nodes notice, so that old messages arrive too late.
+                servers.set(node, other, Wire::Stalled);
+                let long = Duration::from_secs(6 * (trouble / 4 % 2));
+                sleep(pause + long).await;
+                servers.set(node, other, Wire::Works);
+            }
+            _ => {
+                // A node restarts while it can't reach one of the others.
+                servers.set(node, other, Wire::Cut);
+                servers.kill(node);
+                servers.launch(node, &[]);
+                sleep(pause).await;
+                servers.set(node, other, Wire::Works);
+            }
+        }
+        trouble += 1;
+        sleep(Duration::from_millis(random.below(1_500) as u64)).await;
+    }
+
+    let mut payments = Vec::new();
+    for worker in workers {
+        payments.extend(worker.await.unwrap());
+    }
+    let audits = auditor.await.unwrap();
+    println!(
+        "{} payments, {audits} audits, {trouble} times trouble",
+        payments.len()
+    );
+    assert!(payments.len() > 50 && audits > 10);
+
+    let mut balances: HashMap<_, _> = accounts.iter().map(|id| (*id, 0)).collect();
+    let mut transfers = Vec::new();
+    for (id, from, to, amount) in payments.into_iter().flatten() {
+        *balances.get_mut(&from).unwrap() -= amount;
+        *balances.get_mut(&to).unwrap() += amount;
+        transfers.push(format!("{id}|{from}|{to}|{amount}"));
+    }
+    transfers.sort();
+    let mut balances: Vec<_> = balances
+        .iter()
+        .map(|(id, balance)| format!("{id}|{balance}|0"))
+        .collect();
+    balances.sort();
+    for node in 0..3 {
+        // Transactions that nobody finished are given up soon, now that everything works.
+        let start = Instant::now();
+        loop {
+            let client = servers.connect(node).await;
+            let sql = "SELECT id, balance, debits_pending + credits_pending FROM accounts";
+            let result = text(&client, sql).await.map(|rows| {
+                let mut rows: Vec<_> = rows.split(' ').map(String::from).collect();
+                rows.sort();
+                rows
+            });
+            match result {
+                Ok(rows) if rows == balances => break,
+                result if start.elapsed() > PATIENCE => {
+                    assert_eq!(result.unwrap(), balances, "node {}", node + 1);
+                }
+                _ => sleep(Duration::from_millis(100)).await,
+            }
+        }
+        let client = servers.connect(node).await;
+        let sql = "SELECT id, debit_account, credit_account, amount FROM transfers";
+        let rows = text(&client, sql).await.unwrap();
+        let mut rows: Vec<_> = rows.split(' ').collect();
+        rows.sort();
+        assert!(rows == transfers, "node {} has other transfers", node + 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_is_away_only_stops_its_own_shards() {
+    let servers = Servers::start(2).await;
+    let (one, two) = (servers.connect(0).await, servers.connect(1).await);
+    // Shards 0 to 2 are on the first node.
+    let [a, b, far] = [account(0), account(2), account(5)];
+    open_accounts(&two, &[a, b, far]).await;
+
+    // A new table can be used everywhere at once.
+    let sql = "CREATE TABLE notes (id int PRIMARY KEY, note text)";
+    text(&two, sql).await.unwrap();
+    text(
+        &one,
+        "INSERT INTO notes VALUES (1, 'one'), (2, 'two'), (3, 'three')",
+    )
+    .await
+    .unwrap();
+    text(&one, "CREATE TABLE more (id int PRIMARY KEY)")
+        .await
+        .unwrap();
+    let sql = "SELECT count(*) FROM information_schema.tables WHERE table_name = 'more'";
+    assert_eq!(text(&two, sql).await.unwrap(), "1");
+    let sql = "SELECT note FROM notes ORDER BY id";
+    assert_eq!(text(&two, sql).await.unwrap(), "one two three");
+
+    // A connection that stays open but brings nothing is given up.
+    servers.set(0, 1, Wire::Stalled);
+    let sum = "SELECT sum(balance) FROM accounts";
+    let answer = timeout(PATIENCE / 2, text(&one, sum)).await;
+    assert!(is_outage(&answer.unwrap().unwrap_err()));
+    servers.set(0, 1, Wire::Works);
+    let start = Instant::now();
+    while text(&one, sum).await.is_err() || text(&two, sum).await.is_err() {
+        assert!(start.elapsed() < PATIENCE);
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    servers.kill(1);
+    let near = |id: Uuid| insert(&vec![(id, a, b, 5)]);
+    let on = account; // The rule for ids is the same.
+    let start = Instant::now();
+    let error = loop {
+        // This may be sent before the node notices, and then nobody knows what became of it.
+        let e = text(&one, &insert(&vec![(on(0), a, far, 100)])).await;
+        let e = e.unwrap_err();
+        assert!(is_outage(&e), "{e:?}");
+        if e.code() == Some(&SqlState::CANNOT_CONNECT_NOW) {
+            break message(&e);
+        }
+        assert!(start.elapsed() < PATIENCE);
+    };
+    assert!(error.contains("shard 5"), "{error}");
+    // The shard of this one's id is away too. It was never sent, and the answer says so.
+    let e = text(&one, &near(on(5))).await.unwrap_err();
+    assert_eq!(e.code(), Some(&SqlState::CANNOT_CONNECT_NOW), "{e:?}");
+    text(&one, &near(on(1))).await.unwrap();
+    let sql = format!("SELECT balance FROM accounts WHERE id = '{b}'");
+    assert_eq!(text(&one, &sql).await.unwrap(), "5");
+    let error = text(&one, "SELECT sum(balance) FROM accounts").await;
+    let error = message(&error.unwrap_err());
+    assert!(error.contains("node 2 can't be reached"), "{error}");
+
+    servers.launch(1, &[]);
+    let two = servers.connect(1).await;
+    let sql = "SELECT sum(balance), sum(CASE WHEN balance > 0 THEN balance END) FROM accounts";
+    let start = Instant::now();
+    while text(&two, sql).await.ok().as_deref() != Some("0|5") {
+        let balances = "SELECT id, balance FROM accounts";
+        assert!(
+            start.elapsed() < PATIENCE,
+            "{:?}",
+            text(&two, balances).await
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+    text(&two, &insert(&vec![(on(5), a, far, 1)]))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn strangers_get_no_answer() {
+    let servers = Servers::start(2).await;
+    let address = servers.nodes[1].lock().unwrap().peers.clone();
+    let port = address.lock().unwrap().unwrap();
+
+    // No encryption.
+    let mut stream = StdStream::connect(port).unwrap();
+    stream.write_all(b"PONENODE\x01\0\0\0 let me in").unwrap();
+    let timeout = Some(Duration::from_secs(10));
+    stream.set_read_timeout(timeout).unwrap();
+    let mut answer = Vec::new();
+    let _ = std::io::Read::read_to_end(&mut stream, &mut answer);
+    assert!(!answer.windows(8).any(|w| w == b"PONENODE"));
+
+    // The same cluster with another key.
+    let file = fs::read_to_string(servers.cluster_file(0)).unwrap();
+    let names = ["a:1".to_string(), "b:1".to_string()];
+    let other = Cluster::generate(&names, SHARDS).unwrap();
+    let start = |file: &str| file.find("-----BEGIN").unwrap();
+    let forged = file[..start(&file)].to_string() + &other[start(&other)..];
+    servers.kill(0);
+    fs::write(servers.cluster_file(0), forged).unwrap();
+    servers.launch(0, &[]);
+    let client = servers.connect(0).await; // It has shard 0 itself.
+    sleep(Duration::from_secs(1)).await;
+    let error = text(&client, "SELECT sum(balance) FROM accounts").await;
+    assert!(is_outage(&error.unwrap_err()));
+    let log = fs::read_to_string(servers.log(0)).unwrap();
+    assert!(log.contains("can't connect to node 2"), "{log}");
+
+    // With the right key it works again.
+    servers.kill(0);
+    fs::write(servers.cluster_file(0), file).unwrap();
+    servers.launch(0, &[]);
+    let client = servers.connect(0).await;
+    let start = Instant::now();
+    while text(&client, "SELECT sum(balance) FROM accounts")
+        .await
+        .is_err()
+    {
+        assert!(start.elapsed() < PATIENCE);
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_only_uses_its_own_directory() {
+    let servers = Servers::start(2).await;
+    servers.kill(0);
+    servers.kill(1);
+    let fails = |mut command: Command, message: &str| {
+        let output = command.output().unwrap();
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{error}");
+        assert!(error.contains(message), "{error}");
+    };
+    let mut create = servers.command(0);
+    create.arg("--create");
+    fails(create, "already");
+
+    fs::rename(servers.data(0), servers.data(2)).unwrap();
+    fails(servers.command(0), "add --create");
+    assert!(!servers.data(0).exists());
+    fs::rename(servers.data(1), servers.data(0)).unwrap();
+    fails(servers.command(0), "belongs to node 2");
+
+    let mut plain = Command::new(env!("CARGO_BIN_EXE_poneglyph"));
+    plain.args(["--listen", "127.0.0.1:0"]).arg(servers.data(0));
+    fails(plain, "belongs to node 2 of a cluster");
+
+    fs::rename(servers.data(0), servers.data(1)).unwrap();
+    let names = ["a:1".to_string(), "b:1".to_string()];
+    let other = Cluster::generate(&names, SHARDS).unwrap();
+    fs::write(servers.cluster_file(1), other).unwrap();
+    fails(servers.command(1), "another cluster");
+
+    // A database that was never part of a cluster.
+    poneglyph::Database::create(servers.data(0), SHARDS).unwrap();
+    fails(servers.command(0), "a whole database");
+}

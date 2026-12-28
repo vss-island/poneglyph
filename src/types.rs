@@ -176,7 +176,7 @@ pub(crate) struct RowKey {
 }
 
 /// One change in a [`Transaction`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Write {
     OpenAccount(Account),
     Transfer(Transfer),
@@ -195,7 +195,7 @@ pub(crate) enum Write {
 ///
 /// They are checked in the order they were added. So a transfer can use an account that was opened
 /// before it, and spend money that came in before it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transaction {
     pub(crate) writes: Vec<Write>,
     /// The writes with these indexes must be new. A duplicate rejects the transaction.
@@ -227,7 +227,7 @@ impl Transaction {
 }
 
 /// Proof that a whole transaction is on disk.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitReceipt {
     /// Nanoseconds since the Unix epoch. If everything was a duplicate, the latest of their times.
     pub posted_at: u64,
@@ -235,7 +235,7 @@ pub struct CommitReceipt {
     pub duplicates: Vec<Duplicate>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Duplicate {
     /// Position in the transaction, from 0.
     pub index: usize,
@@ -281,7 +281,7 @@ pub struct ShardSummary {
 
 /// Why the ledger refused a request. A refused request changed no balance, so the same id can be
 /// sent again once the cause is fixed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reject {
     UnknownShard(ShardId),
     AccountNotFound(AccountId),
@@ -330,11 +330,11 @@ impl fmt::Display for Reject {
 #[derive(Debug)]
 pub enum Error {
     Rejected(Reject),
-    /// The shard stopped before it answered, so the request may or may not have taken effect.
-    /// Reopen the ledger and send it again with the same id.
+    /// The shard stopped before it answered, or the connection to its node broke. So the request
+    /// may or may not have taken effect. Send it again with the same id when the shard is back.
     Unavailable {
         shard: ShardId,
-        /// The disk error that stopped the shard, if that was the reason.
+        /// The disk error that stopped the shard, or its missing connection.
         cause: Option<String>,
     },
     /// The files on disk contradict themselves. No history was changed.
@@ -349,6 +349,13 @@ pub enum Error {
     /// Another process has this ledger open.
     Locked(PathBuf),
     InvalidShardCount,
+    /// Something is wrong with the cluster file, or it doesn't fit the directory.
+    Cluster(String),
+    /// A shard on another node couldn't answer a question.
+    Remote {
+        shard: ShardId,
+        detail: String,
+    },
     Io(io::Error),
 }
 
@@ -357,7 +364,11 @@ impl fmt::Display for Error {
         match self {
             Self::Rejected(r) => write!(f, "rejected: {r}"),
             Self::Unavailable { shard, cause } => {
-                write!(f, "shard {} stopped, so the outcome is unknown", shard.0)?;
+                write!(
+                    f,
+                    "shard {} gave no answer, so the outcome is unknown",
+                    shard.0
+                )?;
                 match cause {
                     Some(cause) => write!(f, ": {cause}"),
                     None => Ok(()),
@@ -371,6 +382,8 @@ impl fmt::Display for Error {
             Self::NotFound(p) => write!(f, "{} does not hold a ledger", p.display()),
             Self::Locked(p) => write!(f, "{} is open in another process", p.display()),
             Self::InvalidShardCount => write!(f, "a ledger needs at least one shard"),
+            Self::Cluster(detail) => write!(f, "{detail}"),
+            Self::Remote { shard, detail } => write!(f, "shard {}: {detail}", shard.0),
             Self::Io(e) => write!(f, "I/O error: {e}"),
         }
     }

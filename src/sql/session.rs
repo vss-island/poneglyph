@@ -12,7 +12,7 @@ use super::error::{SqlError, code};
 use super::insert::{self, NewRow};
 use super::plan::{self, Insert, OutputColumn, Plan, plan};
 use super::value::{Type, Value};
-use super::{Database, ledger_error, select};
+use super::{Database, ledger_error, read_error, select};
 use crate::types::{CommitReceipt, Error, Reject, Transaction, Write};
 
 pub(crate) struct Session {
@@ -191,7 +191,16 @@ impl Session {
         types: &[Option<Type>],
     ) -> Result<Prepared, SqlError> {
         let mut params = types.to_vec();
-        let planned = statement.map(|s| plan(s, &self.db.catalog(), &mut params));
+        let mut planned = statement.map(|s| plan(s, &self.db.catalog(), &mut params));
+        if let (Some(statement), Some(Err(e))) = (statement, &planned)
+            && e.code == code::NO_TABLE
+            && self.db.has_other_nodes
+        {
+            // It may have been made on another node.
+            self.db.reload_catalog().map_err(read_error)?;
+            params = types.to_vec();
+            planned = Some(plan(statement, &self.db.catalog(), &mut params));
+        }
         let ends = matches!(planned, Some(Ok(Plan::Commit | Plan::Rollback)) | None);
         if self.status() == Status::Failed && !ends {
             return Err(failed_transaction());
@@ -422,7 +431,7 @@ impl Session {
                         .hint("The id belongs to a different transfer.")
                 }
                 Error::Unavailable { .. } => ledger_error(e)
-                    .hint("Restart the database, then send the same rows with the same ids again."),
+                    .hint("When the shard is back, send the same rows with the same ids again."),
                 _ => ledger_error(e),
             }
         });

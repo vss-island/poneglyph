@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: [--lib, --test model, --test random_sql, --test damage, --test garbage, --test postgres]
+        test: [--lib, --test model, --test random_sql, --test damage, --test garbage, --test cluster, --test postgres]
     env:
       PONEGLYPH_TEST_SCALE: 20
     steps:

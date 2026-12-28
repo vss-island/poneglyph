@@ -74,6 +74,22 @@ fn wrong_options_are_explained_and_make_nothing() {
         (&[db, "--listen", "0.0.0.0:0"], "no passwords"),
         (&[db, "--listen", "192.0.2.1:0"], "no passwords"),
         (&[db, "--listen", "[::]:0"], "no passwords"),
+        (&[db, "--shards", "2", "--shards", "3"], "only once"),
+        (&[db, "--create"], "needs both --cluster and --node"),
+        (&[db, "--node", "1"], "needs both --cluster and --node"),
+        (&[db, "--cluster", "c"], "needs both --cluster and --node"),
+        (&[db, "--node-listen", "a:1"], "needs both"),
+        (&[db, "--cluster", "c", "--node", "x"], "must be a number"),
+        (
+            &[db, "--cluster", "c", "--node", "1", "--shards", "2"],
+            "in the cluster file",
+        ),
+        (&[db, "--nodes", "a:1"], "only goes with --new-cluster"),
+        (&["--new-cluster", db], "needs --nodes"),
+        (
+            &["--new-cluster", db, "--nodes", "a:1", db],
+            "only goes with",
+        ),
     ] {
         let (code, _, err) = run(args);
         assert_eq!(code, Some(2), "{args:?}");
@@ -114,4 +130,30 @@ fn a_port_that_is_taken_makes_nothing() {
     let (code, _, err) = run(&["--listen", &address, path.to_str().unwrap()]);
     assert_eq!(code, Some(1), "{err}");
     assert!(!path.exists());
+}
+
+#[test]
+fn a_cluster_file_is_secret_and_never_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cluster");
+    let args = ["--new-cluster", path.to_str().unwrap(), "--nodes"];
+    let (code, _, err) = run(&[&args[..], &["a:1,b"]].concat());
+    assert_eq!(code, Some(1), "{err}");
+    assert!(!path.exists());
+
+    let (code, out, err) = run(&[&args[..], &["a:1, b:1"]].concat());
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("2 nodes and 16 shards"), "{out}");
+    let made = std::fs::read_to_string(&path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = path.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    let (code, _, err) = run(&[&args[..], &["a:1,b:1"]].concat());
+    assert_eq!(code, Some(1));
+    assert!(err.contains("can't make"), "{err}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), made);
 }

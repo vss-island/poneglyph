@@ -65,6 +65,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
+use serde::{Deserialize, Serialize};
+
 use crate::log::{Log, LogIdentity, MAX_PAYLOAD};
 use crate::record::{Attempt, Entry, Key, Lsn, Record};
 use crate::state::{Checked, Problem, State};
@@ -94,7 +96,7 @@ type Part = Vec<(usize, Write)>;
 /// Yes if there are no duplicates. Otherwise why the shard can't hold its part.
 type Vote = Result<Checked, No>;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub(crate) enum No {
     Rejected(usize, Reject),
     /// A later attempt has the same id, so this one must start again.
@@ -102,7 +104,7 @@ pub(crate) enum No {
 }
 
 /// What a coordinator asks another shard to hold.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Prepared {
     /// The timestamp of the coordinator's record.
     prepared_at: u64,
@@ -111,7 +113,7 @@ pub(crate) struct Prepared {
     part: Part,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum PeerMessage {
     Prepare {
         hold: Lsn,
@@ -173,10 +175,6 @@ pub(crate) enum Input<T> {
     /// Another shard stopped and won't answer until [`Input::PeerStarted`].
     PeerStopped(ShardId),
     /// A shard that had stopped is back.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "needs shards in other processes")
-    )]
     PeerStarted(ShardId),
 }
 
@@ -984,6 +982,10 @@ impl<S: Storage, T> Shard<S, T> {
             .collect()
     }
 
+    pub fn id(&self) -> ShardId {
+        self.id
+    }
+
     #[cfg(test)]
     pub fn state(&self) -> &State {
         &self.state
@@ -996,33 +998,41 @@ impl<S: Storage, T> Shard<S, T> {
     }
 }
 
-/// Finishes everything a crash interrupted, for shards that are all in this process. On failure,
-/// also returns the position of the shard that failed.
+/// Finishes everything a crash interrupted between these shards. Messages to others are lost, and
+/// have to be sent again later. On failure, also returns the shard that failed.
 pub(crate) fn recover_all<S: Storage, T>(
     shards: &mut [Shard<S, T>],
-) -> Result<(), (usize, StorageError)> {
-    let mut inboxes: Vec<Vec<Input<T>>> = shards.iter().map(|_| Vec::new()).collect();
-    for (i, shard) in shards.iter_mut().enumerate() {
-        let outputs = shard.recover().map_err(|e| (i, e))?;
+) -> Result<(), (ShardId, StorageError)> {
+    let mut inboxes: BTreeMap<ShardId, Vec<Input<T>>> =
+        shards.iter().map(|s| (s.id, Vec::new())).collect();
+    for shard in shards.iter_mut() {
+        let outputs = shard.recover().map_err(|e| (shard.id, e))?;
         post_messages(shard.id, outputs, &mut inboxes);
     }
     // Each shard handles all its messages with one sync per round.
-    while inboxes.iter().any(|inbox| !inbox.is_empty()) {
-        for (i, shard) in shards.iter_mut().enumerate() {
-            let inputs = std::mem::take(&mut inboxes[i]);
-            let outputs = shard.step(inputs, 0).map_err(|e| (i, e))?;
-            shard.maintain().map_err(|e| (i, e))?;
-            post_messages(shard.id, outputs, &mut inboxes);
+    while inboxes.values().any(|inbox| !inbox.is_empty()) {
+        for shard in shards.iter_mut() {
+            let id = shard.id;
+            let inputs = inboxes.insert(id, Vec::new()).unwrap_or_default();
+            let outputs = shard.step(inputs, 0).map_err(|e| (id, e))?;
+            shard.maintain().map_err(|e| (id, e))?;
+            post_messages(id, outputs, &mut inboxes);
         }
     }
     Ok(())
 }
 
-fn post_messages<T>(from: ShardId, outputs: Vec<Output<T>>, inboxes: &mut [Vec<Input<T>>]) {
+fn post_messages<T>(
+    from: ShardId,
+    outputs: Vec<Output<T>>,
+    inboxes: &mut BTreeMap<ShardId, Vec<Input<T>>>,
+) {
     for output in outputs {
         // No client has asked for anything during recovery, so there are no replies.
-        if let Output::Send { to, at, message } = output {
-            inboxes[to.0 as usize].push(Input::Peer { from, at, message });
+        if let Output::Send { to, at, message } = output
+            && let Some(inbox) = inboxes.get_mut(&to)
+        {
+            inbox.push(Input::Peer { from, at, message });
         }
     }
 }

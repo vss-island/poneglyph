@@ -64,7 +64,7 @@ pub(crate) enum Problem {
 }
 
 /// The result of a check that found nothing wrong.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Checked {
     /// Writes that were already made. They must be left out, and the rest checked again.
     pub duplicates: Vec<Duplicate>,
