@@ -83,7 +83,7 @@ is any other one, and also read and change everything.
 
 Both sides first send `PONENODE`, the version of this format (4 bytes), and a message with the database,
 the number of shards, the node's number, its start, its shards, what it knows about where the copies of all
-shards are, and its clock. Then both say whether they the other one, or why not. They refuse
+shards are, and its clock. Then both say whether they accept the other one, or why not. They refuse
 
 - another cluster, or a node that isn't in their cluster file,
 - a clock that differs from theirs by more than ten seconds,
@@ -112,7 +112,7 @@ goes for new records in the log too, because a node that takes a shard gets its 
   sends again what is still needed. The leader of a shard is the one who says that the shard runs on its node,
   and the epoch is its term.
 - **Where the copies are:** each node says what it knows about that after a new connection, with the number of
-  the frame that says so, and again when it changes for a copy that leads. A node with a copy that isn't
+  the frame that says so, and again when it changes for a copy that leads, or when a copy begins to lead. A node with a copy that isn't
   needed any more deletes it then.
 - **Changing where the copies are:** a node asks the leader to let it join, and later to count its copy.
   The leader answers how far that is, and whoever asked asks again until it is done.

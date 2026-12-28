@@ -104,6 +104,9 @@ struct Files {
     /// For each shard, if it doesn't depend on how many there are.
     memory: Option<usize>,
     actors: Arc<ActorSystem>,
+    /// Held while the files of a copy are made or deleted, because either thread can do that. Nobody waits
+    /// for another node meanwhile.
+    copies: Mutex<()>,
 }
 
 /// The threads of a [`Mover`]. Dropping this waits until they have stopped, which takes until the
@@ -125,6 +128,7 @@ impl MoverThreads {
             identity,
             memory,
             actors,
+            copies: Mutex::new(()),
         });
         let ((takes, to_take), (gives, to_give)) = (channel(), channel());
         let mover = Arc::new(Mover {
@@ -337,6 +341,12 @@ impl Files {
             {
                 places.learn_members(shard, changed.members.clone());
                 match changed.progress {
+                    // Another node knows better than this leader, which may have been replaced.
+                    Progress::Done
+                        if !is_here && places.members(shard) != Some(changed.members.clone()) =>
+                    {
+                        problem = "its leader doesn't know the newest state of the copies".into();
+                    }
                     Progress::Done if !is_here => {
                         self.start_copy(shard, changed.term, changed.members)?;
                         last_step = Instant::now();
@@ -364,6 +374,7 @@ impl Files {
 
     /// Makes the files of a copy that a leader has let join, and starts it.
     fn start_copy(&self, shard: ShardId, term: u64, members: Members) -> Result<(), String> {
+        let _guard = lock(&self.copies);
         let dir = self.node.dir();
         let identity = LogIdentity {
             shard,
@@ -637,6 +648,7 @@ impl Files {
     /// The vote stays, because this node may join again later. It also has to know then which leaders are
     /// too old to say so. As in [`Self::forget`], the entry in `NODE` goes last.
     fn drop_copy(&self, shard: ShardId) -> Result<(), Error> {
+        let _guard = lock(&self.copies);
         let (holding, own) = {
             let node = self.node.read();
             (node.get(shard).cloned(), node.node)

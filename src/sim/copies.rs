@@ -297,13 +297,17 @@ impl Machines {
         }
         let copies = replica.members().copies.clone();
         let any = 1 + c.rng.below((COPIES + MORE) as u64) as u16;
+        let leave = |node| Change::Leave {
+            node,
+            instead: None,
+        };
         let change = match (&copies.joining[..], copies.voters.len()) {
             _ if c.rng.below(5) == 0 => Change::Lead(any),
             ([node, ..], _) if c.rng.below(10) > 0 => Change::Vote(*node),
-            ([node, ..], _) => Change::Leave(*node),
+            ([node, ..], _) => leave(*node),
             (_, COPIES) => Change::Join(any),
             (_, n) if n < COPIES + MORE && c.rng.below(3) == 0 => Change::Join(any),
-            _ => Change::Leave(any),
+            _ => leave(any),
         };
         let is_lost = |node| self.lost.is_some_and(|lost| lost + 1 == usize::from(node));
         let exists = |node| exist[usize::from(node) - 1];
@@ -314,7 +318,7 @@ impl Machines {
             Ok(progress) => progress,
             Err(e) => panic!("{e}"), // It only writes to memory.
         };
-        if progress == Progress::Done && matches!(change, Change::Leave(_)) {
+        if progress == Progress::Done && matches!(change, Change::Leave { .. }) {
             assert!(!copies.has(any));
         }
         progress == Progress::Started
@@ -771,6 +775,50 @@ fn a_new_copy_elects_nobody_before_it_knows_that_it_joined() {
     m.settle();
     let [old, new] = [0, 3].map(|i| m.groups[0].copies[i].disk.bytes());
     assert!(old == new);
+}
+
+/// While the lead is being handed over, the shard does nothing.
+#[test]
+fn a_copy_that_can_not_take_over_holds_nobody_up() {
+    let mut m = Machines::new(1, 1, 1 << 20);
+    let leader = m.elect(0, &[0, 1, 2], None);
+    let lost = (leader + 1) % COPIES;
+    let others: Vec<_> = (0..COPIES).filter(|i| *i != lost).collect();
+    m.crash(0, lost);
+    // After a while the leader notices.
+    for _ in 0..30 {
+        m.elect(0, &others, None);
+        m.tick(0, leader);
+    }
+    m.elect(0, &others, None);
+    let replica = m.groups[0].copies[leader].replica.as_mut().unwrap();
+    assert!(replica.shard().is_some());
+    let change = Change::Lead(lost as u16 + 1);
+    let progress = replica.change(change, 1).unwrap();
+    assert!(matches!(progress, Progress::Waits(_)), "{progress:?}");
+    assert!(replica.shard().is_some());
+}
+
+/// The operator may have been told by a node that doesn't know that it has lost its copy.
+#[test]
+fn a_copy_only_goes_if_the_new_one_counts() {
+    let mut m = Machines::new(1, 1, 1 << 20);
+    let leader = m.elect(0, &[0, 1, 2], None);
+    let node = ((leader + 1) % COPIES) as u16 + 1;
+    while m.groups[0].copies[leader]
+        .replica
+        .as_mut()
+        .unwrap()
+        .shard()
+        .is_none()
+    {
+        m.elect(0, &[0, 1, 2], None);
+    }
+    let replica = m.groups[0].copies[leader].replica.as_mut().unwrap();
+    let instead = Some(4);
+    let progress = replica.change(Change::Leave { node, instead }, 1).unwrap();
+    assert!(matches!(progress, Progress::Impossible(_)), "{progress:?}");
+    assert_eq!(replica.members().copies.voters, [1, 2, 3]);
 }
 
 /// Damage to the end of a log looks like a crash in the middle of a write, so the frame is dropped.

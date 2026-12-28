@@ -93,7 +93,7 @@ impl Cluster {
                 ),
             ));
         }
-        operator.change(shard, Change::Lead(to)).map(drop)
+        operator.change(shard, Change::Lead(to))
     }
 
     /// Moves one of several copies of a shard from one node to another. Nobody has to wait for this, and
@@ -180,7 +180,13 @@ impl Cluster {
                 if copies.len() > count.into() {
                     let others = copies.iter().copied().filter(|n| Some(*n) != place.node);
                     let node = others.max_by_key(|n| load(*n)).expect("there are two");
-                    operator.change(shard, Change::Leave(node))?;
+                    operator.change(
+                        shard,
+                        Change::Leave {
+                            node,
+                            instead: None,
+                        },
+                    )?;
                     continue;
                 }
                 if copies.len() == count.into() {
@@ -271,7 +277,15 @@ impl<'a> Operator<'a> {
         if !is_there && counts {
             self.ask_to_move(to, shard, MoveRequest::Copy)?;
         }
-        self.change(shard, Change::Leave(from)).map(drop)
+        // What this program was told may be out of date, so the leader checks that the new copy counts.
+        let instead = counts.then_some(to);
+        self.change(
+            shard,
+            Change::Leave {
+                node: from,
+                instead,
+            },
+        )
     }
 
     /// Asks a node to do something with its files, and waits until it is done.

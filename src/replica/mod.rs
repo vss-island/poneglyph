@@ -81,8 +81,9 @@ pub(crate) enum Change {
     Join(u16),
     /// The copy of this node has everything, so it counts from now on.
     Vote(u16),
-    /// This node doesn't have a copy any more.
-    Leave(u16),
+    /// This node doesn't have a copy any more. If it goes because another one has taken its place, that
+    /// one must count, whatever whoever asks believes.
+    Leave { node: u16, instead: Option<u16> },
     /// This node leads.
     Lead(u16),
 }
@@ -373,9 +374,13 @@ impl<S: Storage, T> Replica<S, T> {
                 copies.joining.remove(place);
                 copies.voters.push(node);
             }
-            Change::Leave(node) => {
+            Change::Leave { node, instead } => {
                 if !copies.has(node) {
                     return Ok(Progress::Done);
+                }
+                if let Some(other) = instead.filter(|n| !copies.voters.contains(n)) {
+                    let detail = format!("node {other} has no complete copy");
+                    return Ok(Progress::Impossible(detail));
                 }
                 if node == own {
                     let others = copies.voters.iter().filter(|n| **n != own);
@@ -423,8 +428,17 @@ impl<S: Storage, T> Replica<S, T> {
         Ok(Progress::Started)
     }
 
-    /// The other copy takes over once it has everything.
+    /// The other copy takes over once it has everything. The shard does nothing until then, or for about a
+    /// second if that fails. So this only tries it if it should work at once.
     fn hand_over(&mut self, node: u16) -> Progress {
+        let progress = self.raft.raft.prs().get(node.into());
+        let Some(progress) = progress.filter(|p| p.recent_active) else {
+            return Progress::Waits(format!("node {node} can't be reached"));
+        };
+        let missing = self.raft.raft.raft_log.last_index() - progress.matched;
+        if missing > MAX_MISSING {
+            return Progress::Behind(missing);
+        }
         self.raft.transfer_leader(node.into());
         // Nobody here sees whether it does.
         Progress::Waits(format!("node {node} hasn't taken over yet"))

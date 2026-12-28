@@ -610,13 +610,14 @@ fn learn_members(
             None
         });
         let is_first = !first.is_empty();
+        // Without a copy here, the first ones can only be from an attempt to share the shard that a crash
+        // ended, so they don't count. The shard may even have moved to another node since.
+        let known = known.filter(|members| is_first || members.since > 0);
         let first = || Members {
             since: 0,
             copies: Copies::only(first),
         };
-        // A copy that was about to become one of several has its file already, but doesn't count.
-        let is_alone = node.running().iter().any(|(s, _)| *s == shard);
-        if let Some(members) = known.or_else(|| is_first.then(first)).filter(|_| !is_alone) {
+        if let Some(members) = known.or_else(|| is_first.then(first)) {
             places.learn_members(shard, members);
         }
     }
@@ -701,5 +702,41 @@ pub(crate) fn lock(dir: &Path) -> Result<File, Error> {
         Ok(()) => Ok(file),
         Err(TryLockError::WouldBlock) => Err(Error::Locked(dir.into())),
         Err(TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copies_that_never_came_to_be_do_not_count() {
+        let identity = LogIdentity {
+            database: 42,
+            shard: ShardId(0),
+            shard_count: 1,
+        };
+        // What the file with the vote says since which frame, and whether the node has a copy.
+        for (since, has_copy, counts) in [
+            (0, false, false), // From a crash while the shard was being shared.
+            (0, true, true),
+            (5, false, true), // The copy was deleted.
+            (5, true, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let copies = Copies::only(&[1]);
+            let members = Members { since, copies };
+            let votes = vote_directory(dir.path()).unwrap();
+            VoteFile::create(votes, identity, Vote::default(), members.clone()).unwrap();
+            let shards = match has_copy {
+                true => vec![(ShardId(0), vec![1])],
+                false => Vec::new(),
+            };
+            let node = NodeFile::new(1, shards).unwrap();
+            let actors = ActorSystem::start::<File>(Vec::new(), 1, Vec::new()).unwrap();
+            learn_members(dir.path(), &identity, &node, actors.places()).unwrap();
+            let known = actors.places().members(ShardId(0));
+            assert_eq!(known, counts.then_some(members));
+        }
     }
 }

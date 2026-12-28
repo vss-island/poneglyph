@@ -474,7 +474,7 @@ async fn serve_operator(local: &Local, stream: impl AsyncRead + AsyncWrite) {
                     responder.respond(Response::Places(local.places.list(local.node)));
                 }
                 // Joining is for the node itself.
-                Request::Change(Change::Leave(_) | Change::Lead(_)) => {
+                Request::Change(Change::Leave { .. } | Change::Lead(_)) => {
                     local.places.request(shard, request, responder);
                 }
                 _ => {} // Everything else is only for nodes.

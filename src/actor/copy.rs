@@ -108,8 +108,13 @@ impl Places {
         place.at = At::Here(mailbox);
         place.is_running = true;
         place.epoch = term;
+        let members = place.members.clone();
         for link in &self.links {
             link.send(Frame::Running(vec![(shard, term)]));
+            // The leader before this one may have been lost before it said so.
+            if let Some(members) = members.clone() {
+                link.send(Frame::Members(vec![(shard, members)]));
+            }
         }
     }
 
@@ -378,6 +383,11 @@ mod tests {
         places.leads(zero, 2); // It was elected before that, and doesn't know that it was replaced.
         assert_eq!(on(0), (Some(2), true));
         assert_eq!(news(&watched), [(0, true)]);
+        let members = Members {
+            since: 7,
+            copies: crate::record::Copies::only(&[1, 2, 4]),
+        };
+        places.learn_members(zero, members.clone());
         places.leads(zero, 4);
         assert_eq!(on(0), (Some(1), true));
         assert_eq!(news(&watched), [(0, false), (0, true)]);
@@ -407,9 +417,21 @@ mod tests {
             .filter_map(|frame| match frame {
                 Frame::Running(shards) => shards.first().copied(),
                 Frame::Stopped(shard) => Some((shard, 0)),
+                Frame::Members(shards) => {
+                    assert_eq!(shards, [(zero, members.clone())]);
+                    Some((zero, 7))
+                }
                 frame => panic!("{frame:?}"),
             })
             .collect();
-        assert_eq!(said, [(one, 1), (zero, 4), (zero, 6), (zero, 0)]);
+        let expected = [
+            (one, 1),
+            (zero, 4),
+            (zero, 7),
+            (zero, 6),
+            (zero, 7),
+            (zero, 0),
+        ];
+        assert_eq!(said, expected);
     }
 }
