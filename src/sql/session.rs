@@ -94,6 +94,13 @@ pub(crate) enum Outcome {
 }
 
 impl Prepared {
+    fn without_params(plan: Plan) -> Self {
+        Self {
+            plan: Some(plan),
+            params: Vec::new(),
+        }
+    }
+
     /// The columns of the result, or `None` if there are no rows.
     pub fn columns(&self) -> Option<Vec<OutputColumn>> {
         match self.plan.as_ref()? {
@@ -101,6 +108,7 @@ impl Prepared {
             Plan::Insert(insert) => Some(insert.returning.as_ref()?.columns.clone()),
             Plan::Change(change) => Some(change.returning.as_ref()?.columns.clone()),
             Plan::Show { name, .. } => Some(show_columns(name)),
+            Plan::Backup(_) => Some(backup_columns()),
             _ => None,
         }
     }
@@ -111,6 +119,19 @@ fn show_columns(name: &str) -> Vec<OutputColumn> {
         name: name.into(),
         ty: Type::Text,
     }]
+}
+
+fn backup_columns() -> Vec<OutputColumn> {
+    let columns = [
+        ("as_of", Type::Timestamptz),
+        ("bytes", Type::Int8),
+        ("new_bytes", Type::Int8),
+    ];
+    let columns = columns.map(|(name, ty)| OutputColumn {
+        name: name.into(),
+        ty,
+    });
+    columns.into()
 }
 
 impl Open {
@@ -184,6 +205,10 @@ impl Session {
         sql: &str,
         outcomes: &mut Vec<Outcome>,
     ) -> Result<(), SqlError> {
+        if let Some(plan) = plan::backup(sql) {
+            outcomes.push(self.run(&Prepared::without_params(plan?), &[]).await?);
+            return Ok(());
+        }
         let statements = plan::parse(sql)?;
         let several = statements.len() > 1;
         for statement in &statements {
@@ -205,6 +230,9 @@ impl Session {
 
     /// Prepares one statement. `types` are the parameter types that the client knows.
     pub fn prepare(&mut self, sql: &str, types: &[Option<Type>]) -> Result<Prepared, SqlError> {
+        if let Some(plan) = plan::backup(sql) {
+            return self.guard(plan.map(Prepared::without_params));
+        }
         let prepared = plan::parse(sql).and_then(|statements| {
             if statements.len() > 1 {
                 let message = "cannot insert multiple commands into a prepared statement";
@@ -304,6 +332,25 @@ impl Session {
                 columns: show_columns(name),
                 rows: vec![vec![Value::Text(value.clone())]],
             }),
+            Plan::Backup(folder) => {
+                if self.transaction.is_some() {
+                    let message = "BACKUP can't run in a transaction";
+                    return Err(SqlError::new(code::ACTIVE_TRANSACTION, message));
+                }
+                // This copies files, which can take minutes.
+                let receipt = block_in_place(|| self.db.ledger.back_up(folder));
+                let receipt = receipt.map_err(read_error)?;
+                let bytes = |n: u64| Value::Int(n as i64);
+                Ok(Outcome::Rows {
+                    tag: "BACKUP",
+                    columns: backup_columns(),
+                    rows: vec![vec![
+                        Value::from_nanos(receipt.as_of),
+                        bytes(receipt.bytes),
+                        bytes(receipt.new_bytes),
+                    ]],
+                })
+            }
             Plan::CreateTable {
                 table,
                 if_not_exists,

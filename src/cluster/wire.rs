@@ -15,7 +15,7 @@ use crate::shard::{CommitResult, PeerMessage};
 use crate::types::{ShardId, Transaction};
 
 /// Must change with every change of the messages or of anything in them.
-const VERSION: u32 = 7;
+const VERSION: u32 = 8;
 const MAGIC: [u8; 8] = *b"PONENODE";
 
 /// The most bytes in one message. Only the result of a query can get near it.
@@ -94,6 +94,8 @@ pub(crate) enum Request {
     Commit(Transaction),
     Read(Question),
     Clock,
+    /// For a backup: where the log ends once it has every record up to this time.
+    End(u64),
     /// Not for the shard itself, but for the node that has its files.
     Move(MoveRequest),
     /// Where all shards are. The shard doesn't matter.
@@ -130,6 +132,7 @@ pub(crate) enum Response {
     Commit(CommitResult),
     Read(Result<Answer, ReadError>),
     Clock(u64),
+    End(LogEnd),
     Move(MoveResponse),
     /// The node of each shard, if it is known, and whether the shard runs.
     Places(Vec<(Option<u16>, bool)>),

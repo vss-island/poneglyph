@@ -21,6 +21,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
 use crate::cluster::link::{Link, Responder};
+use crate::cluster::node_file::LogEnd;
 use crate::cluster::wire::{Frame, ReadError, Request, Response};
 use crate::log::LogPosition;
 use crate::pace::Pace;
@@ -349,6 +350,10 @@ impl Places {
             Request::Clock => {
                 Input::Clock(Box::new(move |at| responder.respond(Response::Clock(at))))
             }
+            Request::End(at) => Input::End {
+                at,
+                tell: Box::new(move |end| responder.respond(Response::End(end.into()))),
+            },
             Request::Move(_) | Request::Places => unreachable!("these are not for a shard"),
         };
         // If the shard isn't here, dropping the responder says so.
@@ -428,6 +433,26 @@ impl Places {
         }
     }
 
+    /// Asks a shard where its log ends once it has every record up to a time. See [`Input::End`]. If the
+    /// shard has stopped, `tell` is dropped.
+    pub fn end(&self, shard: ShardId, at: u64, tell: impl FnOnce(LogEnd) + Send + 'static) {
+        let place = &self.read()[usize::from(shard.0)];
+        match &place.at {
+            At::Node(link) => {
+                let on_response = move |response| {
+                    if let Response::End(end) = response {
+                        tell(end);
+                    }
+                };
+                link.ask(shard, Request::End(at), Box::new(on_response));
+            }
+            _ => place.send(Input::End {
+                at,
+                tell: Box::new(move |end| tell(end.into())),
+            }),
+        }
+    }
+
     /// Whether a shard is on this node and has failed. One that only stops to move has not.
     pub fn has_failed(&self, shard: ShardId) -> bool {
         let places = self.read();
@@ -436,7 +461,6 @@ impl Places {
     }
 
     /// Whether a shard is on this node.
-    #[cfg(test)]
     pub fn has(&self, shard: ShardId) -> bool {
         let places = self.read();
         let place = places.get(usize::from(shard.0));

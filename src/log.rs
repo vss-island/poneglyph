@@ -124,120 +124,62 @@ impl<F: FnMut(Lsn, &Entry)> Replay for F {
     }
 }
 
-pub(crate) struct Log<S> {
-    storage: S,
+/// Follows a log from frame to frame, and makes sure that each one belongs there.
+pub(crate) struct Chain {
     database: u128,
     shard: ShardId,
     position: LogPosition,
 }
 
-impl<S: Storage> Log<S> {
-    pub fn create(storage: &mut S, identity: &LogIdentity) -> io::Result<()> {
-        storage.append(&identity.encode())?;
-        storage.sync()
-    }
+pub(crate) struct Log<S> {
+    storage: S,
+    chain: Chain,
+}
 
-    /// Hands every record after `start` to `replay` in order, and drops a torn last frame. Without
-    /// `start`, that is the whole log. What comes before `start` is not checked, except for its last
-    /// frame, which shows that the position belongs to this log.
-    pub fn open(
-        mut storage: S,
-        expected: &LogIdentity,
-        start: Option<LogPosition>,
-        replay: &mut impl Replay,
-    ) -> Result<Self, StorageError> {
-        let len = storage.len()?;
-        if len < FILE_HEADER_LEN as u64 {
-            return Err(StorageError::Corrupt("the file header is missing".into()));
-        }
-        let mut header = [0; FILE_HEADER_LEN];
-        storage.read_exact_at(0, &mut header)?;
-        let identity = LogIdentity::decode(&header).map_err(StorageError::Corrupt)?;
-        if identity != *expected {
-            return Err(StorageError::Corrupt(format!(
-                "the log belongs to {identity:?}, not {expected:?}"
-            )));
-        }
-
-        // A killed process can leave changes that were never synced. Sync before relying on them, or
-        // a later power loss could take back something this run has already reported.
-        storage.sync()?;
-
+impl Chain {
+    /// Begins after `start`, or else with the first frame of the log.
+    pub fn new(identity: &LogIdentity, start: Option<LogPosition>) -> Self {
         let beginning = LogPosition {
             offset: FILE_HEADER_LEN as u64,
             last_frame: 0,
             next_lsn: 1,
-            last_crc: u32_at(&header, 32),
+            last_crc: u32_at(&identity.encode(), 32),
             last_at: 0,
         };
-        let mut log = Self {
-            storage,
+        Self {
             database: identity.database,
             shard: identity.shard,
             position: start.unwrap_or(beginning),
-        };
-        let mut frame = Vec::new();
-        if log.position != beginning {
-            let LogPosition {
-                offset, last_frame, ..
-            } = log.position;
-            let last = if offset <= len {
-                log.read_frame(last_frame, offset, &mut frame)?
-            } else {
-                None
-            };
-            if last.is_none_or(|header| header.crc != log.position.last_crc) {
-                return Err(StorageError::Corrupt(format!(
-                    "it doesn't have the frame at byte {last_frame} that the store was made from"
-                )));
-            }
         }
-        while log.position.offset < len {
-            let offset = log.position.offset;
-            let Some(header) = log.read_frame(offset, len, &mut frame)? else {
-                log.drop_torn_frame(offset, len)?;
-                break;
-            };
-            if offset + frame.len() as u64 == len {
-                // If writing this frame failed and the process was killed before it could cut the
-                // frame off, the operating system may believe that there is nothing left to write.
-                // This makes it write the frame again, which helps on XFS and Btrfs. ext4 may still
-                // lose it (see `docs/log-format.md`).
-                log.storage.rewrite(offset, &frame)?;
-                log.storage.sync()?;
-            }
-            log.replay_frame(&header, &frame, replay)?;
-            replay.end_frame(log.position)?;
-        }
-        Ok(log)
     }
 
-    /// Reads the frame at `offset` into `frame`, or returns `None` if it is not intact.
-    fn read_frame(
+    pub fn position(&self) -> LogPosition {
+        self.position
+    }
+
+    /// Hands the records of the next frame to `replay`, and returns the length of the frame. `bytes` is
+    /// what follows in the log. `None` means that it doesn't have the whole frame yet.
+    pub fn read(
         &mut self,
-        offset: u64,
-        len: u64,
-        frame: &mut Vec<u8>,
-    ) -> io::Result<Option<FrameHeader>> {
-        let available = len - offset;
-        if available < FRAME_HEADER_LEN as u64 {
+        bytes: &[u8],
+        replay: &mut impl Replay,
+    ) -> Result<Option<usize>, StorageError> {
+        if bytes.len() < FRAME_HEADER_LEN {
             return Ok(None);
         }
-        frame.resize(FRAME_HEADER_LEN, 0);
-        self.storage.read_exact_at(offset, frame)?;
-        let Some(header) = FrameHeader::parse(frame) else {
+        let damaged = || {
+            let offset = self.position.offset;
+            StorageError::Corrupt(format!("the frame at byte {offset} is damaged"))
+        };
+        let header = FrameHeader::parse(bytes).ok_or_else(damaged)?;
+        let Some(frame) = bytes.get(..FRAME_HEADER_LEN + header.payload_len) else {
             return Ok(None);
         };
-        let total = FRAME_HEADER_LEN + header.payload_len;
-        if available < total as u64 {
-            return Ok(None);
+        if self.frame_crc(frame) != header.crc {
+            return Err(damaged());
         }
-        frame.resize(total, 0);
-        self.storage.read_exact_at(
-            offset + FRAME_HEADER_LEN as u64,
-            &mut frame[FRAME_HEADER_LEN..],
-        )?;
-        Ok((self.frame_crc(frame) == header.crc).then_some(header))
+        self.replay_frame(&header, frame, replay)?;
+        Ok(Some(frame.len()))
     }
 
     fn replay_frame(
@@ -286,6 +228,118 @@ impl<S: Storage> Log<S> {
         Ok(())
     }
 
+    /// Covers the frame except for the checksum field itself, preceded by the database id.
+    ///
+    /// The id is random and never shown to clients. Without it, a client could hide a complete
+    /// frame inside a transfer's fields, and recovery would mistake it for real history.
+    fn frame_crc(&self, frame: &[u8]) -> u32 {
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&self.database.to_le_bytes());
+        hasher.update(&frame[..CRC_AT]);
+        hasher.update(&frame[FRAME_HEADER_LEN..]);
+        hasher.finalize()
+    }
+}
+
+impl<S: Storage> Log<S> {
+    pub fn create(storage: &mut S, identity: &LogIdentity) -> io::Result<()> {
+        storage.append(&identity.encode())?;
+        storage.sync()
+    }
+
+    /// Hands every record after `start` to `replay` in order, and drops a torn last frame. Without
+    /// `start`, that is the whole log. What comes before `start` is not checked, except for its last
+    /// frame, which shows that the position belongs to this log.
+    pub fn open(
+        mut storage: S,
+        expected: &LogIdentity,
+        start: Option<LogPosition>,
+        replay: &mut impl Replay,
+    ) -> Result<Self, StorageError> {
+        let len = storage.len()?;
+        if len < FILE_HEADER_LEN as u64 {
+            return Err(StorageError::Corrupt("the file header is missing".into()));
+        }
+        let mut header = [0; FILE_HEADER_LEN];
+        storage.read_exact_at(0, &mut header)?;
+        let identity = LogIdentity::decode(&header).map_err(StorageError::Corrupt)?;
+        if identity != *expected {
+            return Err(StorageError::Corrupt(format!(
+                "the log belongs to {identity:?}, not {expected:?}"
+            )));
+        }
+
+        // A killed process can leave changes that were never synced. Sync before relying on them, or
+        // a later power loss could take back something this run has already reported.
+        storage.sync()?;
+
+        let beginning = Chain::new(&identity, None).position;
+        let chain = Chain::new(&identity, start);
+        let mut log = Self { storage, chain };
+        let mut frame = Vec::new();
+        if log.chain.position != beginning {
+            let LogPosition {
+                offset, last_frame, ..
+            } = log.chain.position;
+            let last = if offset <= len {
+                log.read_frame(last_frame, offset, &mut frame)?
+            } else {
+                None
+            };
+            if last.is_none_or(|header| header.crc != log.chain.position.last_crc) {
+                return Err(StorageError::Corrupt(format!(
+                    "it doesn't have the frame at byte {last_frame} that the store was made from"
+                )));
+            }
+        }
+        while log.chain.position.offset < len {
+            let offset = log.chain.position.offset;
+            let Some(header) = log.read_frame(offset, len, &mut frame)? else {
+                log.drop_torn_frame(offset, len)?;
+                break;
+            };
+            if offset + frame.len() as u64 == len {
+                // If writing this frame failed and the process was killed before it could cut the
+                // frame off, the operating system may believe that there is nothing left to write.
+                // This makes it write the frame again, which helps on XFS and Btrfs. ext4 may still
+                // lose it (see `docs/log-format.md`).
+                log.storage.rewrite(offset, &frame)?;
+                log.storage.sync()?;
+            }
+            log.chain.replay_frame(&header, &frame, replay)?;
+            replay.end_frame(log.chain.position)?;
+        }
+        Ok(log)
+    }
+
+    /// Reads the frame at `offset` into `frame`, or returns `None` if it is not intact.
+    fn read_frame(
+        &mut self,
+        offset: u64,
+        len: u64,
+        frame: &mut Vec<u8>,
+    ) -> io::Result<Option<FrameHeader>> {
+        let available = len - offset;
+        if available < FRAME_HEADER_LEN as u64 {
+            return Ok(None);
+        }
+        frame.resize(FRAME_HEADER_LEN, 0);
+        self.storage.read_exact_at(offset, frame)?;
+        let Some(header) = FrameHeader::parse(frame) else {
+            return Ok(None);
+        };
+        let total = FRAME_HEADER_LEN + header.payload_len;
+        if available < total as u64 {
+            return Ok(None);
+        }
+        frame.resize(total, 0);
+        self.storage.read_exact_at(
+            offset + FRAME_HEADER_LEN as u64,
+            &mut frame[FRAME_HEADER_LEN..],
+        )?;
+        Ok((self.chain.frame_crc(frame) == header.crc).then_some(header))
+    }
+
     /// Cuts off a damaged frame at `offset`, unless something after it shows that it was not the
     /// last one. In that case it had been synced, so cutting it would lose real history.
     fn drop_torn_frame(&mut self, offset: u64, len: u64) -> Result<(), StorageError> {
@@ -303,9 +357,9 @@ impl<S: Storage> Log<S> {
             }
             if let Some(header) = FrameHeader::parse(rest)
                 && let Some(frame) = rest.get(..FRAME_HEADER_LEN + header.payload_len)
-                && self.frame_crc(frame) == header.crc
-                && header.shard == self.shard
-                && header.first_lsn > self.position.next_lsn
+                && self.chain.frame_crc(frame) == header.crc
+                && header.shard == self.chain.shard
+                && header.first_lsn > self.chain.position.next_lsn
                 && header.count > 0
             {
                 return Err(corrupt());
@@ -317,7 +371,7 @@ impl<S: Storage> Log<S> {
     }
 
     pub fn position(&self) -> LogPosition {
-        self.position
+        self.chain.position
     }
 
     /// Writes the records and returns once they are on disk.
@@ -347,24 +401,24 @@ impl<S: Storage> Log<S> {
             frame[0..4].copy_from_slice(&FRAME_MAGIC);
             frame[4..8].copy_from_slice(&payload_len.to_le_bytes());
             frame[8..16].copy_from_slice(&EPOCH.to_le_bytes());
-            frame[16..24].copy_from_slice(&self.position.next_lsn.to_le_bytes());
+            frame[16..24].copy_from_slice(&self.chain.position.next_lsn.to_le_bytes());
             frame[24..28].copy_from_slice(&(chunk.len() as u32).to_le_bytes());
-            frame[28..32].copy_from_slice(&self.position.last_crc.to_le_bytes());
+            frame[28..32].copy_from_slice(&self.chain.position.last_crc.to_le_bytes());
             // Names the owner of the frame, so that shards can share one log later.
-            frame[32..34].copy_from_slice(&self.shard.0.to_le_bytes());
-            let crc = self.frame_crc(&frame);
+            frame[32..34].copy_from_slice(&self.chain.shard.0.to_le_bytes());
+            let crc = self.chain.frame_crc(&frame);
             frame[CRC_AT..FRAME_HEADER_LEN].copy_from_slice(&crc.to_le_bytes());
 
             let written = self.storage.append(&frame);
             if let Err(e) = written.and_then(|()| self.storage.sync()) {
                 // If this fails too, there is nothing left to try. The first error says more.
-                let _ = self.storage.truncate(self.position.offset);
+                let _ = self.storage.truncate(self.chain.position.offset);
                 return Err(e);
             }
             let LogPosition {
                 offset, next_lsn, ..
-            } = self.position;
-            self.position = LogPosition {
+            } = self.chain.position;
+            self.chain.position = LogPosition {
                 offset: offset + frame.len() as u64,
                 last_frame: offset,
                 next_lsn: next_lsn + chunk.len() as u64,
@@ -373,18 +427,6 @@ impl<S: Storage> Log<S> {
             };
         }
         Ok(())
-    }
-
-    /// Covers the frame except for the checksum field itself, preceded by the database id.
-    ///
-    /// The id is random and never shown to clients. Without it, a client could hide a complete
-    /// frame inside a transfer's fields, and recovery would mistake it for real history.
-    fn frame_crc(&self, frame: &[u8]) -> u32 {
-        let mut hasher = crc32fast::Hasher::new();
-        hasher.update(&self.database.to_le_bytes());
-        hasher.update(&frame[..CRC_AT]);
-        hasher.update(&frame[FRAME_HEADER_LEN..]);
-        hasher.finalize()
     }
 }
 
@@ -522,7 +564,7 @@ mod tests {
         let start = ends[2];
         bytes[start + at..start + at + value.len()].copy_from_slice(value);
         let log = Log::open(MemDisk::with_bytes(sample().0), &ID, None, &mut ignore).unwrap();
-        let crc = log.frame_crc(&bytes[start..]);
+        let crc = log.chain.frame_crc(&bytes[start..]);
         bytes[start + CRC_AT..start + FRAME_HEADER_LEN].copy_from_slice(&crc.to_le_bytes());
         bytes
     }

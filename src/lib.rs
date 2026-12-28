@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod actor;
+mod backup;
 mod cluster;
 mod entry;
 mod ledger;
@@ -20,6 +21,7 @@ mod storage;
 mod store;
 mod types;
 
+pub use backup::{Backup, BackupReceipt};
 pub use cluster::{Cluster, ShardPlace};
 pub use ledger::Ledger;
 pub use server::serve;

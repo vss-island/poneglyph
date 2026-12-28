@@ -86,6 +86,39 @@ fn wrong_options_are_explained_and_make_nothing() {
         ),
         (&[db, "--nodes", "a:1"], "only goes with --new-cluster"),
         (&["--new-cluster", db], "needs --nodes"),
+        (&[db, "--until", "2026-12-28"], "only goes with --restore"),
+        (&["--restore", "b"], "directory is missing"),
+        (&["--restore", "b", db, "--create"], "no other options"),
+        (&["--restore", "b", db, "--shards", "2"], "no other options"),
+        (&["--restore", "b", db, "--node", "1"], "needs both"),
+        (&["--restore", "b", "--show-shards"], "only go with"),
+        (
+            &[
+                db,
+                "--restore",
+                "b",
+                "--until",
+                "x",
+                "--cluster",
+                "c",
+                "--node",
+                "1",
+            ],
+            "then has the time",
+        ),
+        (
+            &[
+                "--restore",
+                "b",
+                "--new-cluster",
+                db,
+                "--nodes",
+                "a:1",
+                "--shards",
+                "3",
+            ],
+            "that of the backup",
+        ),
         (&["--show-shards"], "use --cluster"),
         (&["--cluster", "c", "--show-shards", db], "only go with"),
         (&["--cluster", "c", "--move-shard", "1"], "--to"),
@@ -161,4 +194,38 @@ fn a_cluster_file_is_secret_and_never_replaced() {
     assert_eq!(code, Some(1));
     assert!(err.contains("can't make"), "{err}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), made);
+}
+
+#[test]
+fn a_backup_is_restored_once_and_then_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    let (backup, new, cluster) = (path("backup"), path("new"), path("cluster"));
+    {
+        let ledger = poneglyph::Ledger::create(path("db"), 3).unwrap();
+        ledger.back_up(&backup).unwrap();
+    }
+    let (code, _, err) = run(&["--restore", &path("nothing"), &new]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("no complete backup"), "{err}");
+    let until = ["--restore", &backup, "--until"];
+    let (code, _, err) = run(&[&until[..], &["2999-01-01", &new]].concat());
+    assert_eq!(code, Some(1));
+    assert!(err.contains("up to"), "{err}");
+
+    let (code, out, err) = run(&["--restore", &backup, &new]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("as of 20"), "{out}");
+    let (code, _, err) = run(&["--restore", &backup, &new]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("already holds a ledger"), "{err}");
+    let (_server, lines) = start(Path::new(&new), &["--shards", "5"]);
+    assert!(lines[0].contains("has 3 shards already"), "{lines:?}");
+
+    let nodes = ["--new-cluster", &cluster, "--nodes", "a:1,b:1"];
+    let (code, out, err) = run(&[&["--restore", &backup][..], &nodes].concat());
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("2 nodes and 3 shards"), "{out}");
+    let file = std::fs::read_to_string(&cluster).unwrap();
+    assert!(file.contains("\nrestored "), "{file}");
 }

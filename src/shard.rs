@@ -75,6 +75,14 @@
 //! A read of many rows would hold up everything else, so it pauses after a while and goes on later.
 //! What it has not seen yet can change in between, but not what was there at its time: transfers and
 //! their order stay as they are, and the state remembers what the last changes of rows replaced.
+//!
+//! # Backups
+//!
+//! Every message has the sender's clock, and the receiver moves past it before it writes anything. So
+//! if one record is the reason for another, on any shard, it has an earlier timestamp. If all logs are
+//! cut at the same time, each of them has the reasons for everything that is in the others. That is
+//! what the shards could also have found on their disks after a crash, with all messages lost, and
+//! [`Shard::recover`] finishes it. `src/backup.rs` makes use of that, and [`Input::End`] is for it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -187,6 +195,9 @@ pub(crate) type ReadFn = Box<dyn FnOnce(Result<&State, ShardId>, &Pace) -> Optio
 /// What is left of a read that has paused.
 pub(crate) struct Rest(pub ReadFn);
 
+/// Gets the end of a shard's log.
+pub(crate) type TellEnd = Box<dyn FnOnce(LogPosition) + Send>;
+
 /// `T` says where a reply goes. The shard only stores it and hands it back.
 pub(crate) enum Input<T> {
     /// Must be sent to [`Transaction::coordinator`].
@@ -200,6 +211,12 @@ pub(crate) enum Input<T> {
     },
     /// Asks for the time of this shard. Whatever was confirmed before is not later.
     Clock(Box<dyn FnOnce(u64) + Send>),
+    /// Asks where the log ends once it has every record up to this time. All later records get later
+    /// timestamps, also after a restart. The time must be one that the clock of a shard has reached.
+    End {
+        at: u64,
+        tell: TellEnd,
+    },
     Peer {
         from: ShardId,
         /// The sender's clock.
@@ -251,6 +268,8 @@ pub(crate) struct Shard<S, T> {
     paused: VecDeque<Rest>,
     /// How long a read may take before it has to pause for the first time.
     first_pace: fn() -> Pace,
+    /// Who wants to know where the log ends after the next flush.
+    ends: Vec<TellEnd>,
     /// What waits for each hold to end.
     waiting: BTreeMap<Attempt, Vec<Waiter<T>>>,
     /// Reads that wait, with the number of holds left.
@@ -459,6 +478,7 @@ impl<S: Storage, T> Shard<S, T> {
             ready: Vec::new(),
             paused: VecDeque::new(),
             first_pace: || Pace::time(READING_TIME),
+            ends: Vec::new(),
             waiting: BTreeMap::new(),
             waiting_reads: HashMap::new(),
             next_read: 0,
@@ -501,12 +521,19 @@ impl<S: Storage, T> Shard<S, T> {
                 Input::Commit {
                     reply_to,
                     transaction,
-                } => match Pending::new(reply_to, transaction) {
-                    Ok(pending) => self.start(pending)?,
-                    Err((to, reject)) => self.reply(to, Err(reject)),
-                },
+                } => {
+                    self.clock = self.clock.max(transaction.after);
+                    match Pending::new(reply_to, transaction) {
+                        Ok(pending) => self.start(pending)?,
+                        Err((to, reject)) => self.reply(to, Err(reject)),
+                    }
+                }
                 Input::Read { scope, run } => self.on_read(scope, run, now)?,
                 Input::Clock(tell) => tell(self.clock),
+                Input::End { at, tell } => {
+                    self.close(at)?;
+                    self.ends.push(tell);
+                }
                 Input::Peer { from, at, message } => {
                     self.clock = self.clock.max(at);
                     self.on_message(from, message)?;
@@ -546,6 +573,9 @@ impl<S: Storage, T> Shard<S, T> {
     fn flush(&mut self) -> Result<Vec<Output<T>>, StorageError> {
         self.log.append(&self.unwritten)?;
         self.unwritten.clear();
+        for tell in std::mem::take(&mut self.ends) {
+            tell(self.log.position());
+        }
         for read in std::mem::take(&mut self.ready) {
             self.read(read, &(self.first_pace)());
         }

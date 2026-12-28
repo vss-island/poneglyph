@@ -1,12 +1,14 @@
 //! The public handle: it lays out the files, starts the shard actors and sends them requests.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::channel;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Instant;
 
 use tokio::sync::oneshot;
 
@@ -14,7 +16,7 @@ use crate::actor::{ActorSystem, Places, ReadFailure, ReplyTo};
 use crate::cluster::Cluster;
 use crate::cluster::link::{self, Link, Network};
 use crate::cluster::moving::MoverThreads;
-use crate::cluster::node_file::{self, NodeFile, OwnFile};
+use crate::cluster::node_file::{self, LogEnd, NodeFile, OwnFile};
 use crate::log::{FILE_HEADER_LEN, Log, LogIdentity};
 use crate::question::{Answer, Question};
 use crate::shard::{Shard, recover_all};
@@ -27,7 +29,7 @@ use crate::types::{
 /// The manifest is a log header under this shard number. It is written last, so its presence
 /// means that every shard's log was created. No shard can have this number, because the count is a
 /// `u16` and numbering starts at zero.
-const MANIFEST_SHARD: ShardId = ShardId(u16::MAX);
+pub(crate) const MANIFEST_SHARD: ShardId = ShardId(u16::MAX);
 
 /// How much new data all shards together keep in memory before it goes to their stores, roughly. One
 /// shard needs up to twice its part, because it takes in more while it writes.
@@ -45,8 +47,12 @@ pub struct Ledger {
     network: Option<Network>,
     pub(crate) movers: Option<MoverThreads>,
     pub(crate) actors: Arc<ActorSystem>,
-    shard_count: u16,
-    dir: PathBuf,
+    pub(crate) identity: LogIdentity,
+    pub(crate) dir: PathBuf,
+    /// The latest time that this node has seen in an answer. What it sends from then on happens later,
+    /// even if the clock of the next shard is behind. So a backup, which ends at some time, can't have
+    /// a row without having the table that it was meant for.
+    seen: AtomicU64,
     _lock: File,
 }
 
@@ -75,7 +81,7 @@ impl Ledger {
             shard_count,
         };
         let dir = dir.as_ref();
-        let lock = Self::make_files(dir, &manifest, None)?;
+        let lock = Self::make_files(dir, &manifest, None, make_empty_logs)?;
         Self::start(dir, lock, None, None)
     }
 
@@ -96,16 +102,23 @@ impl Ledger {
             shard_count: cluster.shard_count,
         };
         let file = NodeFile::new(node, cluster.node(node)?.first_shards())?;
+        if cluster.restored.is_some() && !file.shards.is_empty() {
+            return Err(Error::Cluster(format!(
+                "this cluster is restored from a backup, so node {node} needs the backup too"
+            )));
+        }
         let dir = dir.as_ref();
-        let lock = Self::make_files(dir, &manifest, Some(file))?;
+        let lock = Self::make_files(dir, &manifest, Some(file), make_empty_logs)?;
         Self::start(dir, lock, None, Some((cluster, node, listener)))
     }
 
-    /// Makes all files of a new ledger. With a `node`, only its shards.
-    fn make_files(
+    /// Makes all files of a new ledger. With a `node`, only its shards. `make_logs` gets the directory,
+    /// the identity of any shard, and the shards whose logs it has to make.
+    pub(crate) fn make_files(
         dir: &Path,
         identity: &LogIdentity,
         node: Option<NodeFile>,
+        make_logs: impl FnOnce(&Path, &LogIdentity, &[ShardId]) -> Result<(), Error>,
     ) -> Result<File, Error> {
         fs::create_dir_all(dir)?;
         let lock = lock(dir)?;
@@ -125,10 +138,7 @@ impl Ledger {
             Some(node) => node.shards.iter().map(|h| h.shard).collect(),
             None => (0..identity.shard_count).map(ShardId).collect(),
         };
-        for shard in shards {
-            let mut file = File::create(log_path(dir, shard))?;
-            Log::create(&mut file, &LogIdentity { shard, ..*identity })?;
-        }
+        make_logs(dir, identity, &shards)?;
         if let Some(node) = node {
             node.write(dir)?;
         }
@@ -234,18 +244,29 @@ impl Ledger {
             network,
             movers,
             actors,
-            shard_count: manifest.shard_count,
+            identity: manifest,
             dir: dir.into(),
+            seen: AtomicU64::new(0),
             _lock: lock,
         })
     }
 
-    fn places(&self) -> &Places {
+    pub(crate) fn places(&self) -> &Places {
         self.actors.places()
     }
 
     pub fn shard_count(&self) -> u16 {
-        self.shard_count
+        self.identity.shard_count
+    }
+
+    /// Notes a time that somebody may know of from now on.
+    fn saw(&self, at: u64) {
+        self.seen.fetch_max(at, Ordering::SeqCst);
+    }
+
+    fn send(&self, shard: ShardId, mut transaction: Transaction, reply_to: ReplyTo) {
+        transaction.after = self.seen.load(Ordering::SeqCst);
+        self.places().commit(shard, transaction, reply_to);
     }
 
     /// Whether a shard is on this node and can't run until the node is restarted.
@@ -280,9 +301,13 @@ impl Ledger {
         let shard = transaction.coordinator(self.shard_count());
         let (channel, reply) = oneshot::channel();
         let reply_to = ReplyTo::Task(channel);
-        self.places().commit(shard, transaction, reply_to);
+        self.send(shard, transaction, reply_to);
         match reply.await {
-            Ok(result) => result.map_err(Error::Rejected),
+            Ok(result) => {
+                let receipt = result.map_err(Error::Rejected)?;
+                self.saw(receipt.posted_at);
+                Ok(receipt)
+            }
             Err(_) => Err(self.unavailable(shard)),
         }
     }
@@ -328,12 +353,15 @@ impl Ledger {
             shards.push(shard);
             let channel = channel.clone();
             let reply_to = ReplyTo::Here { index, channel };
-            self.places().commit(shard, transaction, reply_to);
+            self.send(shard, transaction, reply_to);
         }
         drop(channel);
         let mut results: Vec<_> = shards.iter().map(|_| None).collect();
         // Ends early if every shard has replied or dropped its copy of the channel.
         for (index, result) in replies.iter().take(shards.len()) {
+            if let Ok(receipt) = &result {
+                self.saw(receipt.posted_at);
+            }
             results[index] = Some(result.map_err(Error::Rejected));
         }
         shards
@@ -384,9 +412,22 @@ impl Ledger {
 
     /// Asks the one shard that knows the answer.
     pub(crate) fn ask(&self, question: Question) -> Result<Answer, Error> {
+        self.ask_until(question, None)
+    }
+
+    /// Like [`Self::ask`], but fails if there is no answer by `deadline`.
+    pub(crate) fn ask_before(
+        &self,
+        question: Question,
+        deadline: Instant,
+    ) -> Result<Answer, Error> {
+        self.ask_until(question, Some(deadline))
+    }
+
+    fn ask_until(&self, question: Question, deadline: Option<Instant>) -> Result<Answer, Error> {
         let shard = question.shard(self.shard_count());
         let shard = shard.expect("only one shard has the answer");
-        let mut answers = self.ask_all([shard], &question)?;
+        let mut answers = self.ask_each_until([(shard, question)], deadline)?;
         Ok(answers.pop().expect("one answer per shard"))
     }
 
@@ -404,6 +445,14 @@ impl Ledger {
         &self,
         questions: impl IntoIterator<Item = (ShardId, Question)>,
     ) -> Result<Vec<Answer>, Error> {
+        self.ask_each_until(questions, None)
+    }
+
+    fn ask_each_until(
+        &self,
+        questions: impl IntoIterator<Item = (ShardId, Question)>,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<Answer>, Error> {
         let (channel, replies) = channel();
         let mut waiting = BTreeSet::new();
         for (shard, question) in questions {
@@ -416,7 +465,7 @@ impl Ledger {
         drop(channel);
         let mut answers = Vec::new();
         // Without the limit, this would sleep once more until the channel is closed.
-        for (shard, result) in replies.iter().take(waiting.len()) {
+        for (shard, result) in until(&replies, deadline).take(waiting.len()) {
             waiting.remove(&shard);
             answers.push(result.map_err(|e| match e {
                 ReadFailure::Stopped(stopped) => self.unavailable(stopped),
@@ -433,23 +482,69 @@ impl Ledger {
     /// The time of now for a snapshot of all shards. It is not before anything that was
     /// confirmed until now.
     pub(crate) fn snapshot(&self) -> Result<u64, Error> {
-        let (channel, replies) = channel();
-        let mut waiting: BTreeSet<_> = (0..self.shard_count()).map(ShardId).collect();
-        for shard in &waiting {
-            let (shard, channel) = (*shard, channel.clone());
+        self.latest_clock((0..self.shard_count()).map(ShardId), None)
+    }
+
+    /// Like [`Self::snapshot`], but fails if a shard doesn't answer by `deadline`.
+    pub(crate) fn snapshot_before(&self, deadline: Instant) -> Result<u64, Error> {
+        self.latest_clock((0..self.shard_count()).map(ShardId), Some(deadline))
+    }
+
+    /// Makes sure that whatever this node sends from now on happens after all that one shard has done.
+    pub(crate) fn catch_up_with(&self, shard: ShardId) -> Result<(), Error> {
+        self.saw(self.latest_clock([shard], None)?);
+        Ok(())
+    }
+
+    fn latest_clock(
+        &self,
+        shards: impl IntoIterator<Item = ShardId>,
+        deadline: Option<Instant>,
+    ) -> Result<u64, Error> {
+        let clocks = self.collect(shards, deadline, |shard, channel| {
             self.places().clock(shard, move |clock| {
                 let _ = channel.send((shard, clock));
             });
+        })?;
+        Ok(clocks.into_values().max().unwrap_or(0))
+    }
+
+    /// Where the logs of these shards end once they have every record up to a time. See
+    /// [`crate::shard::Input::End`]. Fails if a shard doesn't answer by `deadline`.
+    pub(crate) fn ends(
+        &self,
+        shards: impl IntoIterator<Item = ShardId>,
+        at: u64,
+        deadline: Instant,
+    ) -> Result<BTreeMap<ShardId, LogEnd>, Error> {
+        self.collect(shards, Some(deadline), |shard, channel| {
+            self.places().end(shard, at, move |end| {
+                let _ = channel.send((shard, end));
+            });
+        })
+    }
+
+    /// Asks each shard with `ask`, at the same time, and waits for all answers, or until `deadline`.
+    fn collect<T>(
+        &self,
+        shards: impl IntoIterator<Item = ShardId>,
+        deadline: Option<Instant>,
+        ask: impl Fn(ShardId, Sender<(ShardId, T)>),
+    ) -> Result<BTreeMap<ShardId, T>, Error> {
+        let (channel, replies) = channel();
+        let mut waiting: BTreeSet<_> = shards.into_iter().collect();
+        for shard in &waiting {
+            ask(*shard, channel.clone());
         }
         drop(channel);
-        let mut latest = 0;
-        for (shard, clock) in replies.iter().take(waiting.len()) {
+        let mut answers = BTreeMap::new();
+        for (shard, answer) in until(&replies, deadline).take(waiting.len()) {
             waiting.remove(&shard);
-            latest = latest.max(clock);
+            answers.insert(shard, answer);
         }
         match waiting.first() {
             Some(shard) => Err(self.unavailable(*shard)),
-            None => Ok(latest),
+            None => Ok(answers),
         }
     }
 
@@ -459,6 +554,17 @@ impl Ledger {
             cause: self.places().failure(shard),
         }
     }
+}
+
+/// What arrives until the channel is closed or `deadline` is over.
+fn until<T>(replies: &Receiver<T>, deadline: Option<Instant>) -> impl Iterator<Item = T> {
+    std::iter::from_fn(move || match deadline {
+        None => replies.recv().ok(),
+        Some(deadline) => {
+            let left = deadline.saturating_duration_since(Instant::now());
+            replies.recv_timeout(left).ok()
+        }
+    })
 }
 
 /// The cluster, the number of this node, and where the others connect to it.
@@ -495,6 +601,15 @@ fn own_node_file(
         }
     };
     Err(Error::Cluster(detail))
+}
+
+fn make_empty_logs(dir: &Path, identity: &LogIdentity, shards: &[ShardId]) -> Result<(), Error> {
+    for shard in shards {
+        let mut file = File::create(log_path(dir, *shard))?;
+        let shard = *shard;
+        Log::create(&mut file, &LogIdentity { shard, ..*identity })?;
+    }
+    Ok(())
 }
 
 /// How much new data each of `count` shards keeps in memory.
@@ -550,7 +665,7 @@ fn refuse_existing_history(dir: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-fn storage_error(dir: &Path, shard: ShardId, e: StorageError) -> Error {
+pub(crate) fn storage_error(dir: &Path, shard: ShardId, e: StorageError) -> Error {
     match e {
         StorageError::Io(e) => Error::Io(e),
         StorageError::Corrupt(detail) => Error::Corrupt {
@@ -580,7 +695,7 @@ pub(crate) fn store_path(dir: &Path, shard: ShardId) -> PathBuf {
     dir.join(format!("shard-{:05}", shard.0))
 }
 
-fn lock(dir: &Path) -> Result<File, Error> {
+pub(crate) fn lock(dir: &Path) -> Result<File, Error> {
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)

@@ -1,4 +1,4 @@
-# How the nodes of a cluster talk, version 7
+# How the nodes of a cluster talk, version 8
 
 This is between the nodes only. Clients use the protocol of Postgres.
 
@@ -9,12 +9,17 @@ This is between the nodes only. Clients use the protocol of Postgres.
 ```text
 database <UUID>
 shards <number of shards>
+restored <UUID> <time>
 node <number> <host>:<port> [<first shard>-<last shard>]
 -----BEGIN CERTIFICATE-----
 ...
 -----BEGIN PRIVATE KEY-----
 ...
 ```
+
+The line `restored` is only there if the database begins with what is in a backup. It has the database that
+the backup was made of, and the last time that counts, in nanoseconds since the Unix epoch. All nodes must
+use the same time. So a node with shards can't be created without the backup then.
 
 The range says which shards a node is created with, and each shard must be in exactly one. The address
 may differ between the copies if the nodes don't all reach a node in the same way. Everything else has

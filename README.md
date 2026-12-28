@@ -4,7 +4,7 @@ A database for ledgers, written in Rust. The goal is a SQL-compatible database t
 moving money between accounts and can shard across machines.
 
 **Status:** it runs on one or several machines, as a server for Postgres clients or as an embedded Rust
-library. There are no passwords and no replication yet, and the on-disk format may still change. Don't
+library. There are backups, but no passwords and no replication yet, and the on-disk format may still change. Don't
 keep real money in it.
 
 ## Start it
@@ -90,6 +90,50 @@ after another, and start the new one with `--create`. It has no shards until you
   each other. Use NTP.
 - **The list of tables** is on shard 0, so a node waits for the node with that shard when it starts.
 
+## Backups
+
+`BACKUP TO` copies the whole database into a folder of the server, while it is in use:
+
+```sh
+psql -h 127.0.0.1 -c "BACKUP TO '/backups/ledger'"
+```
+
+It has everything that was confirmed before, on all shards and nodes, and no transaction only in part. The
+same statement again brings the backup up to date and copies only what is new. If that fails, the backup from
+before is still good. So run it as often as you like, for example with cron.
+
+Restoring makes a new database, with as many shards as before:
+
+```sh
+poneglyph --restore /backups/ledger /var/lib/new
+poneglyph --restore /backups/ledger --until '2026-12-28 13:30:00+00' /var/lib/before-the-mistake
+```
+
+The second one leaves out everything after that time, which can be any time up to that of the backup. The
+answer of `BACKUP` has that time. Start the new database as usual afterwards.
+
+A backup of one machine can become a database on several, or the other way round. Make a cluster file from the
+backup, copy it to every machine, and restore each node there before it starts:
+
+```sh
+poneglyph --restore /backups/ledger --new-cluster new.txt --nodes db4:5433,db5:5433
+poneglyph --restore /backups/ledger --cluster new.txt --node 1 /var/lib/poneglyph    # on db4
+```
+
+- **Keep it on another disk or machine.** `BACKUP TO` writes to the machine whose node gets the statement.
+  Mount a network drive there, or copy the folder elsewhere when the statement is done.
+- **Restore it now and then**, to be sure that it works. That checks every byte, except for what comes
+  after the time given with `--until`. Bringing a backup up to date doesn't check what is already in the
+  folder, so also begin a new folder from time to time.
+- **It isn't encrypted**, and only the server's user can read it. Everybody who can connect can make one,
+  because there are no passwords yet.
+- **It needs all shards.** If one is away for more than 10 seconds, `BACKUP` fails and you have to run it
+  again.
+- **Stop the old database** before clients use the new one. They are two separate databases from then on.
+
+On one machine with 4 CPUs, a backup of 2 million transfers (496 MiB) took one second, and restoring 3.8
+million took 14 seconds. While full backups ran one after another, a third fewer transfers were posted.
+
 ## Speed
 
 On one machine with 4 CPUs and 128 clients, it posts two to three times as many transfers per second as
@@ -117,7 +161,7 @@ With a single client Postgres is faster. [docs/benchmarks.md](docs/benchmarks.md
 
 | | |
 | --- | --- |
-| Statements | `CREATE TABLE`, `INSERT` with `RETURNING` and `ON CONFLICT DO NOTHING`, `UPDATE` and `DELETE` with `WHERE` and `RETURNING`, `SELECT` with `JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY` and `LIMIT`, `BEGIN`, `COMMIT`, `ROLLBACK` |
+| Statements | `CREATE TABLE`, `INSERT` with `RETURNING` and `ON CONFLICT DO NOTHING`, `UPDATE` and `DELETE` with `WHERE` and `RETURNING`, `SELECT` with `JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY` and `LIMIT`, `BEGIN`, `COMMIT`, `ROLLBACK`, `BACKUP TO` |
 | Types | `boolean`, `smallint`, `integer`, `bigint`, `numeric`, `text`, `varchar`, `uuid`, `timestamptz` |
 | Functions | `count`, `sum`, `avg`, `min`, `max`, `uuidv7`, `uuidv7_beside`, `gen_random_uuid`, `now`, `coalesce`, `abs`, `lower`, `upper`, `length` |
 
@@ -247,6 +291,7 @@ the shard that has the answer. The transfers of one account come from its histor
 | `src/cluster/` | The connections to other nodes, and the files that describe a cluster, described in [docs/network-format.md](docs/network-format.md) |
 | `src/shard.rs` | One shard's rules and the cross-shard protocol, without threads or files |
 | `src/state.rs` | What a shard knows: balances and holds in memory, the rest in its store |
+| `src/backup.rs` | Backups and restoring them, described in [docs/backup-format.md](docs/backup-format.md) |
 | `src/store/`, `src/entry.rs` | The store and what is in it, described in [docs/store-format.md](docs/store-format.md) |
 | `src/log.rs`, `src/record.rs` | The log, described in [docs/log-format.md](docs/log-format.md) |
 | `src/sql/` | SQL: `plan.rs` and `bind.rs` resolve names and types, `session.rs` runs statements |
@@ -296,6 +341,9 @@ the shard that has the answer. The transfers of one account come from its histor
 - If the last frame of a log is damaged, it looks the same as a write that a crash cut short, so it
   is dropped. Keeping copies on other machines is the planned answer.
 
+- A backup is about as large as the logs, and isn't compressed. A new one can't replace parts of an old one,
+  so a folder has one backup, which can be restored to any time before it.
+
 ## Tests
 
 SQLite is tested by running the same code again and again with other inputs, in other setups and with
@@ -306,9 +354,11 @@ things going wrong. The tests here copy that:
 | `src/sim.rs` | Stops the shards inside random disk operations, then loses or damages whatever was not synced. Compares balances, histories and stores with the transfers that were sent |
 | `src/sim/network.rs` | Also loses, repeats and reorders the messages between shards, and restarts single shards while the others carry on |
 | `src/sim/rows.rs` | Moves amounts between rows on such a network, which must keep their sum, also for those who read in the meantime |
+| `src/sim/cuts.rs` | Cuts the logs of these simulations at random times, as restoring a backup does, and compares the result with the past of the original |
 | `src/sim/faults.rs` | Makes reads, writes and syncs fail, and fills up the disk, before it cuts the power |
 | `tests/kill.rs` | Kills a real process with `SIGKILL`, over and over |
-| `tests/cluster.rs` | Runs three servers as one database, kills them, and cuts or stalls the connections between them while clients make payments and shards move |
+| `tests/cluster.rs` | Runs three servers as one database, kills them, and cuts or stalls the connections between them while clients make payments, shards move and backups are made |
+| `tests/backup.rs` | Makes backups while clients make payments, restores them to different times, and damages them |
 | `tests/damage.rs` | Damages, cuts, swaps and extends the files, and fills up the disk |
 | `tests/model.rs` | Does random work on a ledger, and compares every answer with a simple model |
 | `tests/slt.rs` | Runs the thousands of SQL statements in [tests/slt](tests/slt/README.md) in five setups |

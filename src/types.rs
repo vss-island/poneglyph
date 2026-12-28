@@ -208,6 +208,8 @@ pub struct Transaction {
     pub(crate) writes: Vec<Write>,
     /// The writes with these indexes must be new. A duplicate rejects the transaction.
     pub(crate) must_be_new: std::collections::BTreeSet<usize>,
+    /// The transaction gets a later time than this one. [`crate::Ledger`] fills it in.
+    pub(crate) after: u64,
 }
 
 impl Transaction {
@@ -365,6 +367,8 @@ pub enum Error {
     InvalidShardCount,
     /// Something is wrong with the cluster file, or it doesn't fit the directory.
     Cluster(String),
+    /// A backup can't be made in this place, or can't be restored in this way.
+    Backup(String),
     /// A shard on another node couldn't answer a question.
     Remote {
         shard: ShardId,
@@ -396,7 +400,7 @@ impl fmt::Display for Error {
             Self::NotFound(p) => write!(f, "{} does not hold a ledger", p.display()),
             Self::Locked(p) => write!(f, "{} is open in another process", p.display()),
             Self::InvalidShardCount => write!(f, "a ledger needs at least one shard"),
-            Self::Cluster(detail) => write!(f, "{detail}"),
+            Self::Cluster(detail) | Self::Backup(detail) => write!(f, "{detail}"),
             Self::Remote { shard, detail } => write!(f, "shard {}: {detail}", shard.0),
             Self::Io(e) => write!(f, "I/O error: {e}"),
         }
