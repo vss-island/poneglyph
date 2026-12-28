@@ -30,7 +30,8 @@ const COMMENT: &str = "\
 pub struct Cluster {
     pub(crate) database: u128,
     pub(crate) shard_count: u16,
-    /// How many nodes have each shard. The database works as long as more than half of them do.
+    /// How many nodes have each shard when the database is new. It works as long as more than half of them
+    /// do.
     pub(crate) copies: u16,
     pub(crate) nodes: Vec<Node>,
     /// Set if the database starts with what a backup has.
@@ -82,7 +83,7 @@ impl Cluster {
     /// Like [`Self::generate`], but this many nodes have a copy of each shard: 1, 3 or 5. A payment is
     /// confirmed when more than half of them have it on disk, and the others take over if one is lost.
     ///
-    /// This number can't be changed later either.
+    /// [`Self::set_copies`] changes this for a database that exists already.
     pub fn generate_with_copies(
         addresses: &[String],
         shard_count: u16,

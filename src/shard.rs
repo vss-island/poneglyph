@@ -98,7 +98,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::log::{Log, LogIdentity, LogPosition, MAX_PAYLOAD};
 use crate::pace::Pace;
-use crate::record::{Attempt, Entry, Key, Lsn, Record};
+use crate::record::{Attempt, Copies, Entry, Key, Lsn, Record};
 use crate::state::{Checked, Hold, Problem, State};
 use crate::storage::{Directory, Storage, StorageError};
 use crate::types::{CommitReceipt, Duplicate, Reject, RowKey, ShardId, Transaction, Write};
@@ -919,6 +919,15 @@ impl<S: Storage, T> Shard<S, T> {
                 self.start(pending)?;
             }
         }
+        self.flush()
+    }
+
+    /// Writes down that other nodes have the copies from now on. This is a batch of its own, like
+    /// [`Self::handle`].
+    pub fn change_copies(&mut self, copies: Copies, now: u64) -> Result<(), StorageError> {
+        assert!(!self.is_unconfirmed, "one batch at a time");
+        self.clock = self.clock.max(now);
+        self.write(Record::Copies(copies))?;
         self.flush()
     }
 

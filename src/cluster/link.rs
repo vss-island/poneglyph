@@ -27,6 +27,7 @@ use super::wire::{
     SILENCE, Verdict,
 };
 use crate::actor::{Places, STACK_SIZE, now};
+use crate::replica::{Change, Members};
 use crate::types::{Error, ShardId};
 
 /// Shards take over each other's timestamps. So a machine whose clock is far ahead would move all
@@ -183,7 +184,7 @@ impl Local {
             node: self.node,
             start: file.start,
             shards: file.running(),
-            copies: file.copies(),
+            copies: self.places.all_members(),
             now: now(),
         }
     }
@@ -212,21 +213,23 @@ impl Local {
         }
         let is_known = self.file.read().check(node, &hello.start);
         is_known.map_err(Refusal::NotTheNode)?;
-        // Each side must count the same votes. Whoever has the only copy counts none.
-        let (own, own_copies) = {
-            let file = self.file.read();
-            (file.running(), file.copies())
+        // Each side must know the same nodes with copies, or one of them something newer. If a node
+        // counts but has never heard of that, it was created with another cluster file. And if one of
+        // them has the shard alone, nobody else can have a copy.
+        let (own, own_members) = (self.file.read().running(), self.places.all_members());
+        let find = |list: &[(ShardId, Members)], shard| {
+            let found = list.iter().find(|(s, _)| *s == shard);
+            found.map(|(_, members)| members.clone())
         };
         let is_wrong = |shard: &ShardId| {
-            let nodes = |copies: &[(ShardId, Vec<u16>)]| {
-                let copies = copies.iter().find(|(s, _)| s == shard);
-                copies.map(|(_, nodes)| nodes.clone())
-            };
             let is_single = |shards: &[(ShardId, u64)]| shards.iter().any(|(s, _)| s == shard);
-            match (nodes(&own_copies), nodes(&hello.copies)) {
-                (Some(own), Some(other)) => own != other,
-                (Some(copies), None) => copies.contains(&node) || is_single(&hello.shards),
-                (None, Some(copies)) => copies.contains(&self.node) || is_single(&own),
+            let is_unknown = |to: u16, members: Members, single: &[(ShardId, u64)]| {
+                members.copies.voters.contains(&to) || is_single(single)
+            };
+            match (find(&own_members, *shard), find(&hello.copies, *shard)) {
+                (Some(own), Some(other)) => own.since == other.since && own != other,
+                (Some(own), None) => is_unknown(node, own, &hello.shards),
+                (None, Some(other)) => is_unknown(self.node, other, &own),
                 (None, None) => false,
             }
         };
@@ -462,11 +465,17 @@ async fn serve_operator(local: &Local, stream: impl AsyncRead + AsyncWrite) {
             };
             let responder = Responder::new(id, outgoing.clone());
             match request {
-                Request::Move(request @ MoveRequest::Take) => {
+                Request::Move(
+                    request @ (MoveRequest::Take | MoveRequest::Copy | MoveRequest::Share),
+                ) => {
                     local.mover.request(shard, OPERATOR, request, responder);
                 }
                 Request::Places => {
                     responder.respond(Response::Places(local.places.list(local.node)));
+                }
+                // Joining is for the node itself.
+                Request::Change(Change::Leave(_) | Change::Lead(_)) => {
+                    local.places.request(shard, request, responder);
                 }
                 _ => {} // Everything else is only for nodes.
             }
@@ -506,6 +515,13 @@ async fn receive(
             Frame::Running(shards) => {
                 local.places.running_on(link, outgoing, &shards);
                 local.mover.running_on(shards);
+            }
+            Frame::Members(shards) => {
+                for (shard, members) in &shards {
+                    local.places.learn_members(*shard, members.clone());
+                }
+                let shards = shards.into_iter().map(|(shard, _)| shard);
+                local.mover.members_changed(shards.collect());
             }
             Frame::Given(shards) => local.mover.given(link, shards),
             Frame::Copy { shard, message } => {
@@ -574,6 +590,7 @@ mod tests {
     use crate::cluster::moving::MoverThreads;
     use crate::cluster::node_file::NodeFile;
     use crate::log::LogIdentity;
+    use crate::record::Copies;
 
     /// Node 1 of two, without any shard.
     fn local() -> (MoverThreads, Local, tempfile::TempDir) {
@@ -652,14 +669,23 @@ mod tests {
             change(&mut hello);
             hello
         };
-        // It has a copy of the shard that the other node has alone.
-        let own = NodeFile::new(1, vec![(ShardId(0), vec![1, 2, 3])]).unwrap();
-        local.file.read().shards = own.shards;
-        for (copies, fits) in [(vec![1, 2, 3], true), (vec![2, 3, 4], false)] {
+        let members = |since, voters: &[u16]| Members {
+            since,
+            copies: Copies::only(voters),
+        };
+        local
+            .places
+            .learn_members(ShardId(0), members(5, &[1, 2, 3]));
+        let refusal = "disagree about where the copies of shard 0 are";
+        for (copies, fits) in [
+            (members(5, &[1, 2, 3]), true),
+            (members(5, &[2, 3, 4]), false),
+            // One of them hasn't heard the news yet.
+            (members(4, &[2, 3, 4]), true),
+            (members(6, &[2, 3, 4]), true),
+        ] {
             let change = |h: &mut Hello| h.copies = vec![(ShardId(0), copies.clone())];
-            let answer = answer(&local, &hello(&change)).await;
-            let refusal = "disagree about where the copies of shard 0 are";
-            assert!(match answer {
+            assert!(match answer(&local, &hello(&change)).await {
                 Ok(()) => fits,
                 Err(e) => !fits && e.contains(refusal),
             });
@@ -669,13 +695,16 @@ mod tests {
             h.shards = vec![(ShardId(0), 1)];
         };
         assert!(answer(&local, &hello(&alone)).await.is_err());
-        // It should have a copy, but doesn't know that.
+        // It should have a copy, but was created without.
         let none = |h: &mut Hello| {
             h.copies.clear();
             h.shards.clear();
         };
         assert!(answer(&local, &hello(&none)).await.is_err());
-        local.file.read().shards.clear();
+        local
+            .places
+            .learn_members(ShardId(0), members(7, &[1, 3, 4]));
+        assert_eq!(answer(&local, &hello(&none)).await, Ok(()));
         local.file.read().known.clear();
 
         let hour = 3_600_000_000_000;
