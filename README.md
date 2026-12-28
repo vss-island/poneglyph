@@ -51,7 +51,9 @@ COMMIT;
   posting time.
 - **An answer is final.** `Ok` means that the transfer is synced to disk.
 - **History can't be edited.** The log is append-only and there is no call to change or delete a
-  transfer. You correct a mistake with a new transfer. Damaged history is refused when it is opened.
+  transfer. You correct a mistake with a new transfer. Damaged data is refused, never used.
+- **The past is one lookup.** `totals_at` returns what an account had received and spent at any time,
+  however long its history is.
 - **Limits hold.** An account can be barred from spending more than it has received.
 
 ## SQL
@@ -113,6 +115,10 @@ purchase
     .transfer(Transfer { id: TransferId::now_v7(), debit: alice, credit: shop, amount: 9_50 });
 ledger.commit(purchase)?;
 assert_eq!(ledger.account(shop)?.unwrap().credits_posted, 9_50);
+
+// What Alice had after the deposit, before the purchase.
+let then = ledger.totals_at(alice, receipt.posted_at)?.unwrap();
+assert_eq!((then.credits_posted, then.debits_posted), (25_00, 0));
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
@@ -127,17 +133,25 @@ describes that protocol.
 
 A read sees every transaction that was confirmed before the read was sent.
 
+The log is the truth, and each shard also has a store, which is a small log-structured merge tree.
+New transfers, rows and account history collect in memory, go to disk as sorted files when there are
+enough, and are merged into bigger files bit by bit. Opening a database loads the accounts from the
+stores and replays only the end of each log. `src/store/mod.rs` describes how that survives crashes.
+If a store is lost, it is made again from the log.
+
 A SQL connection keeps the writes of its transaction until `COMMIT` and then sends them all at once,
 so nobody waits for a client that is thinking. For a `SELECT`, each shard filters, sums and sorts its
 own rows, and the results are merged. A condition such as `id = …` or `debit_account = …` asks only
-the shard that has the answer.
+the shard that has the answer. The transfers of one account come from its history, so a condition on
+`posted_at` and `ORDER BY posted_at DESC LIMIT 50` read only what they need.
 
 | File | Contents |
 | --- | --- |
 | `src/ledger.rs` | The public API and the files on disk |
 | `src/actor.rs` | Mailboxes and threads |
 | `src/shard.rs` | One shard's rules and the cross-shard protocol, without threads or files |
-| `src/state.rs` | Balances, holds and posted transfers in memory |
+| `src/state.rs` | What a shard knows: balances and holds in memory, the rest in its store |
+| `src/store/`, `src/entry.rs` | The store and what is in it, described in [docs/store-format.md](docs/store-format.md) |
 | `src/log.rs`, `src/record.rs` | The log, described in [docs/log-format.md](docs/log-format.md) |
 | `src/sql/` | SQL: `plan.rs` and `bind.rs` resolve names and types, `session.rs` runs statements |
 | `src/server.rs`, `src/main.rs` | The Postgres protocol and the server program |
@@ -145,7 +159,14 @@ the shard that has the answer.
 
 ## Current limits
 
-- All rows, accounts and transfers are kept in memory, and opening a database reads its whole log.
+- All accounts are kept in memory, at roughly 200 bytes each. So is an index of the stores, which
+  grows by a few bytes for every transfer.
+- The logs are never shortened, so everything is on disk about twice.
+- Opening a database checks only the part of the log that isn't in the store yet. To check all of it,
+  move the `shard-…` directories away while the database is stopped, and open it again.
+- Each shard needs up to about 20 open files. With very many shards, raise the limit of the process.
+- An account's past goes by posting time. There is no way yet to post a transfer with an earlier
+  date and get balances by that date.
 - The server only listens on addresses of its own machine, because there are no passwords yet.
 - Joins, subqueries, indexes, savepoints and `REPEATABLE READ` don't exist yet. Neither do the system
   tables of Postgres, so `\d` in psql and tools such as SQLAlchemy don't work.
@@ -177,4 +198,6 @@ the shard that has the answer.
 `cargo test` runs everything. The simulation in `src/sim.rs` stops the shards inside random disk
 operations and then loses or damages whatever was not synced. `tests/kill.rs` kills a real process
 with `SIGKILL` over and over. Both compare every balance with the transfers that were sent.
+The simulation also compares every account's history with a sorted list of all transfers, and the
+stores with new ones that it makes from the logs.
 `tests/sql.rs` uses the server through an ordinary Postgres driver.

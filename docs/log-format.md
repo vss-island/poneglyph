@@ -6,6 +6,7 @@ A ledger is a directory:
 | --- | --- |
 | `MANIFEST` | A file header with shard number 65535. It is written last during creation. |
 | `shard-NNNNN.log` | One per shard: a file header, then frames. |
+| `shard-NNNNN` | One directory per shard with its [store](store-format.md), which is made from the log. |
 | `LOCK` | Locked while a process has the ledger open. |
 
 All integers are little-endian. Checksums are CRC-32 (IEEE).
@@ -127,7 +128,7 @@ columns in the primary key, and their positions from 0. A column is:
 
 ## Recovery
 
-Frames are checked in order. If one is not intact, there are two cases:
+Frames are checked in order, starting after the last one that is in the shard's store. If one is not intact, there are two cases:
 
 - **Nothing intact follows it, and what is left is no longer than one frame.** It is the write that
   a crash interrupted. Nobody was told about its records, so it is cut off.
