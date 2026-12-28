@@ -89,7 +89,14 @@ impl Write {
                 expected,
                 value,
             } => len_of_change(key, *expected, value.as_deref()),
-            Self::Update { key, steps } => 15 + key.key.len() + 4 * steps.len(),
+            Self::Update {
+                key,
+                steps,
+                otherwise,
+            } => {
+                let row = otherwise.as_ref().map_or(0, |row| row.len());
+                15 + key.key.len() + 4 * steps.len() + row
+            }
             Self::CreateTable { name, definition } => len_of_table(name, definition),
         }
     }

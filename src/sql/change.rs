@@ -26,13 +26,17 @@ use super::{Database, ledger_error};
 use crate::numbers::{RowPlace, Time};
 use crate::types::{Reject, RowKey, RowRange};
 
-/// A row that an UPDATE or DELETE has found.
+/// A row that a statement has found, and what becomes of it.
 pub(crate) struct Found {
     pub old: Vec<Value>,
     /// `None` if it is to be deleted.
     pub new: Option<Vec<Value>>,
     /// The posting time of the row, or `None` if this transaction has written it.
     pub posted_at: Option<Time>,
+    /// The step that does this, among those of the statement.
+    pub step: usize,
+    /// The stored form of the row to insert if this one is gone at the commit.
+    pub otherwise: Option<Arc<[u8]>>,
 }
 
 /// Finds the rows that a statement changes. `own` has the earlier changes of the transaction.
@@ -66,6 +70,8 @@ pub(crate) fn find(
             old,
             new,
             posted_at,
+            step: 0,
+            otherwise: None,
         })
     });
     found.collect()
@@ -96,22 +102,59 @@ impl Step {
                 Some(targets.iter().copied().zip(values).collect::<Vec<_>>())
             }
         };
+        Some(Self::with(table, change.rows.filter.clone(), set, |expr| {
+            expr.fill(params, now);
+        }))
+    }
+
+    /// What `ON CONFLICT DO UPDATE` does if `new` is in conflict with a row.
+    pub fn on_conflict(
+        table: &Arc<Table>,
+        set: &[(usize, Expr)],
+        filter: Option<&Expr>,
+        params: &[Value],
+        now: &Value,
+        new: &[Value],
+    ) -> Self {
+        let first = table.columns.len() + 1;
+        let set = Some(set.to_vec());
+        Self::with(table, filter.cloned(), set, |expr| {
+            expr.fill(params, now);
+            expr.visit(&mut |e| {
+                if let Expr::Column(index) = e
+                    && let Some(index) = index.checked_sub(first)
+                {
+                    *e = Expr::Const(new[index].clone());
+                }
+            });
+        })
+    }
+
+    /// `fill` puts in what is the same for all rows.
+    fn with(
+        table: &Arc<Table>,
+        filter: Option<Expr>,
+        set: Option<Vec<(usize, Expr)>>,
+        fill: impl Fn(&mut Expr),
+    ) -> Self {
         let mut step = Self {
             table: table.clone(),
-            filter: change.rows.filter.clone(),
+            filter,
             set,
             reads: Vec::new(),
         };
         let values = step.set.iter_mut().flatten().map(|(_, value)| value);
         for expr in step.filter.iter_mut().chain(values) {
-            expr.fill(params, now);
-            expr.visit(&mut |e| {
-                if let Expr::Column(index) = e {
-                    step.reads.push(*index);
-                }
-            });
+            fill(expr);
+            step.reads.extend(expr.columns());
         }
-        Some(step)
+        step
+    }
+
+    /// Whether it can move a row to another key.
+    pub fn sets_key(&self) -> bool {
+        let mut targets = self.set.iter().flatten().map(|(target, _)| target);
+        targets.any(|target| self.table.key.contains(target))
     }
 
     /// The bytes that it takes in a message, or `None` if it is too large to send along.
@@ -186,26 +229,30 @@ impl Step {
     }
 
     /// The new values of a row, or `None` within if the row goes away. `None` if the change is not
-    /// about this row or would fail.
-    fn apply(&self, old: &[Value], posted_at: Option<Time>) -> Option<Option<Vec<Value>>> {
+    /// about this row.
+    pub fn apply(
+        &self,
+        old: &[Value],
+        posted_at: Option<Time>,
+    ) -> Result<Option<Option<Vec<Value>>>, SqlError> {
         let row = |index: usize| match old.get(index) {
             Some(value) => value.clone(),
             None => posted_at.map_or(Value::Null, |at| Value::Int(at.get() as i64)),
         };
         if let Some(filter) = &self.filter
-            && !filter.holds(&row).ok()?
+            && !filter.holds(&row)?
         {
-            return None;
+            return Ok(None);
         }
         let Some(set) = &self.set else {
-            return Some(None);
+            return Ok(Some(None));
         };
         let mut new = old.to_vec();
         for (index, value) in set {
-            new[*index] = self.table.check(*index, value.eval(&row).ok()?).ok()?;
+            new[*index] = self.table.check(*index, value.eval(&row)?)?;
         }
-        self.table.check_row(&new).ok()?;
-        Some(Some(new))
+        self.table.check_row(&new)?;
+        Ok(Some(Some(new)))
     }
 }
 
@@ -235,7 +282,7 @@ pub(crate) fn work_out<'a>(
             if done > 2 * MAX_WORK {
                 return None;
             }
-            match step.apply(&old, posted_at.take())? {
+            match step.apply(&old, posted_at.take()).ok()?? {
                 Some(new) => {
                     done += step.work_after(&new);
                     row = Some(new);
@@ -277,16 +324,35 @@ pub(crate) struct OwnRows {
     work: usize,
 }
 
+/// What a transaction has found with a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Version {
+    /// A row with this posting time.
+    PostedAt(Time),
+    /// No row.
+    Missing,
+}
+
+impl Version {
+    /// As in a [`Write::ChangeRow`](crate::types::Write::ChangeRow).
+    pub fn expected(self) -> Option<Time> {
+        match self {
+            Self::PostedAt(at) => Some(at),
+            Self::Missing => None,
+        }
+    }
+}
+
 pub(crate) struct OwnRow {
     /// The place of its write in the transaction.
     pub write: usize,
     /// The stored form of the row as it is now, or `None` if it is deleted.
     pub value: Option<Arc<[u8]>>,
-    /// If its write is a [`Write::Update`], when the version was posted that `value` comes from. The
-    /// shard will change whichever version it has, so the client must not get to know this one.
+    /// If its write is a [`Write::Update`], the version that `value` comes from. The shard will change
+    /// whichever version it has, so the client must not get to know this one.
     ///
     /// [`Write::Update`]: crate::types::Write::Update
-    pub open: Option<Time>,
+    pub open: Option<Version>,
 }
 
 impl OwnRows {

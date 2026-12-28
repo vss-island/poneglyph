@@ -1,15 +1,18 @@
 //! INSERT, UPDATE and DELETE.
 
+use std::sync::Arc;
+
 use sqlparser::ast::{self, Expr as Ast, SelectItem, SetExpr, Statement as Sql};
 
 use super::from::plan_table;
 use super::parse::parse;
 use super::query::expand_wildcards;
 use super::{
-    Change, Insert, MAX_CHANGED, OutputColumn, Returning, Select, blank_query, unsupported_clause,
+    Change, Insert, MAX_CHANGED, OnConflict, OutputColumn, Returning, Select, blank_query,
+    unsupported_clause,
 };
 use crate::sql::bind::{Binder, Scope, name_of, split_name};
-use crate::sql::catalog::{Catalog, Column, Default, Relation};
+use crate::sql::catalog::{Catalog, Column, Default, Relation, Table};
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::{Expr, Function};
 use crate::sql::value::{Type, Value};
@@ -24,6 +27,7 @@ pub(super) fn plan_insert(
         other => unreachable!("{other:?}"),
     };
     understood.table.clone_from(&insert.table);
+    understood.table_alias.clone_from(&insert.table_alias);
     understood.columns.clone_from(&insert.columns);
     understood.source.clone_from(&insert.source);
     understood.on.clone_from(&insert.on);
@@ -38,6 +42,12 @@ pub(super) fn plan_insert(
     let Relation::Table(table) = catalog.find(schema.as_deref(), &name)? else {
         let message = format!("cannot insert into \"{name}\"");
         return Err(SqlError::new(code::UNSUPPORTED, message));
+    };
+
+    // What the rest of the statement calls the table.
+    let alias = match &insert.table_alias {
+        Some(alias) => name_of(&alias.alias),
+        None => name.clone(),
     };
 
     // The table's column for each value of a row.
@@ -101,13 +111,15 @@ pub(super) fn plan_insert(
         rows.push(row);
     }
 
-    let skip_existing = match &insert.on {
-        None => false,
+    let on_conflict = match &insert.on {
+        None => OnConflict::Fail,
         Some(ast::OnInsert::OnConflict(conflict)) => {
-            if conflict.action != ast::OnConflictAction::DoNothing {
-                return Err(SqlError::unsupported("ON CONFLICT DO UPDATE"));
-            }
             match &conflict.conflict_target {
+                None if conflict.action != ast::OnConflictAction::DoNothing => {
+                    let message = "ON CONFLICT DO UPDATE must name the columns of the primary key";
+                    return Err(SqlError::new(code::SYNTAX, message)
+                        .hint("For example, ON CONFLICT (id) DO UPDATE."));
+                }
                 None => {}
                 Some(ast::ConflictTarget::Columns {
                     columns,
@@ -117,6 +129,7 @@ pub(super) fn plan_insert(
                         columns.iter().map(|c| table.column(&name_of(c))).collect();
                     let mut key: Vec<_> = table.key.iter().map(|i| Some(*i)).collect();
                     named.sort();
+                    named.dedup();
                     key.sort();
                     if named != key {
                         let message = "ON CONFLICT must name the columns of the primary key";
@@ -125,7 +138,19 @@ pub(super) fn plan_insert(
                 }
                 Some(_) => return Err(unsupported_clause(insert)),
             }
-            true
+            match &conflict.action {
+                ast::OnConflictAction::DoNothing => OnConflict::Skip,
+                ast::OnConflictAction::DoUpdate(update) => {
+                    binder.scope = conflict_scope(&alias, &table)?;
+                    let set = bind_assignments(&mut binder, &table, &update.assignments)?;
+                    let filter = update.selection.as_ref();
+                    let filter = filter.map(|e| binder.bind_condition(e, "WHERE"));
+                    OnConflict::Update {
+                        set,
+                        filter: filter.transpose()?,
+                    }
+                }
+            }
         }
         Some(_) => return Err(unsupported_clause(insert)),
     };
@@ -133,7 +158,7 @@ pub(super) fn plan_insert(
     let returning = match &insert.returning {
         None => None,
         Some(items) => {
-            binder.scope = Scope::of(&name, &table);
+            binder.scope = Scope::of(&alias, &table);
             let returning = plan_returning(items, &mut binder)?;
             Some(returning)
         }
@@ -141,9 +166,61 @@ pub(super) fn plan_insert(
     Ok(Insert {
         table,
         rows,
-        skip_existing,
+        on_conflict,
         returning,
     })
+}
+
+/// The tables that `ON CONFLICT DO UPDATE` can name: the one with the row that is there, and `excluded` with the
+/// new row.
+fn conflict_scope(name: &str, table: &Arc<Table>) -> Result<Scope, SqlError> {
+    const NEW: &str = "excluded";
+    if name == NEW {
+        let message = format!("table name \"{NEW}\" specified more than once");
+        return Err(SqlError::new(code::DUPLICATE_ALIAS, message));
+    }
+    let mut scope = Scope::of(name, table);
+    let mut new = Scope::of(NEW, table);
+    new.items[0].tables[0].first = table.columns.len() + 1;
+    scope.items.append(&mut new.items);
+    Ok(scope)
+}
+
+/// Resolves what comes after `SET`.
+fn bind_assignments(
+    binder: &mut Binder,
+    table: &Table,
+    assignments: &[ast::Assignment],
+) -> Result<Vec<(usize, Expr)>, SqlError> {
+    let mut set: Vec<(usize, Expr)> = Vec::new();
+    for assignment in assignments {
+        let ast::AssignmentTarget::ColumnName(column) = &assignment.target else {
+            return Err(SqlError::unsupported("SET with several columns at once"));
+        };
+        let (None, column) = split_name(column)? else {
+            return Err(SqlError::unsupported(format!("the column name {column}"))
+                .hint("Name the column without its table."));
+        };
+        let index = table.column(&column).ok_or_else(|| {
+            let message = format!(
+                "column \"{column}\" of relation \"{}\" does not exist",
+                table.name
+            );
+            SqlError::new(code::NO_COLUMN, message)
+        })?;
+        if set.iter().any(|(target, _)| *target == index) {
+            let message = format!("multiple assignments to same column \"{column}\"");
+            return Err(SqlError::new(code::SYNTAX, message));
+        }
+        let column = &table.columns[index];
+        let value = if is_default(&assignment.value) {
+            default_value(column)
+        } else {
+            bind_new_value(binder, &assignment.value, column)?
+        };
+        set.push((index, value));
+    }
+    Ok(set)
 }
 
 fn plan_returning(items: &[SelectItem], binder: &mut Binder) -> Result<Returning, SqlError> {
@@ -246,34 +323,9 @@ fn plan_change(
     };
     let count = table.columns.len();
     let mut output: Vec<Expr> = (0..=count).map(Expr::Column).collect();
-    let mut targets = Vec::new();
-    for assignment in set.unwrap_or_default() {
-        let ast::AssignmentTarget::ColumnName(column) = &assignment.target else {
-            return Err(SqlError::unsupported("SET with several columns at once"));
-        };
-        let (None, column) = split_name(column)? else {
-            return Err(SqlError::unsupported(format!("the column name {column}"))
-                .hint("Name the column without its table."));
-        };
-        let index = table.column(&column).ok_or_else(|| {
-            let message = format!(
-                "column \"{column}\" of relation \"{}\" does not exist",
-                table.name
-            );
-            SqlError::new(code::NO_COLUMN, message)
-        })?;
-        if targets.contains(&index) {
-            let message = format!("multiple assignments to same column \"{column}\"");
-            return Err(SqlError::new(code::SYNTAX, message));
-        }
-        targets.push(index);
-        let column = &table.columns[index];
-        output.push(if is_default(&assignment.value) {
-            default_value(column)
-        } else {
-            bind_new_value(&mut binder, &assignment.value, column)?
-        });
-    }
+    let set = set.map(|assignments| bind_assignments(&mut binder, &table, assignments));
+    let set = set.transpose()?;
+    output.extend(set.iter().flatten().map(|(_, value)| value.clone()));
     let filter = condition.map(|e| binder.bind_condition(e, "WHERE"));
     let filter = filter.transpose()?;
     let returning = returning.map(|items| plan_returning(items, &mut binder));
@@ -294,7 +346,7 @@ fn plan_change(
             limit: Some(Expr::Const(Value::Int(MAX_CHANGED as i64 + 1))),
             offset: None,
         },
-        set: set.map(|_| targets),
+        set: set.map(|set| set.into_iter().map(|(target, _)| target).collect()),
         returning,
     })
 }

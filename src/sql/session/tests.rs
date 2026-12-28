@@ -256,6 +256,64 @@ fn rows_that_exist_are_skipped_only_if_asked() {
     assert_eq!(client.rows(), "1 10, 2 20, 3 30, 4 40");
 }
 
+/// The shards hear of a row to insert or change once, with what to do in both cases.
+#[test]
+fn a_row_can_be_inserted_or_changed() {
+    let mut client = Client::new();
+    let add = |id, n| {
+        format!(
+            "INSERT INTO t VALUES ({id}, {n}) ON CONFLICT (id) DO UPDATE SET n = t.n + excluded.n"
+        )
+    };
+    client.ok(&format!("BEGIN; {}; {}", add(7, 1), add(1, 1)));
+    client.ok(&format!(
+        "{}; UPDATE t SET n = n * 2 WHERE id = 7",
+        add(7, 2)
+    ));
+    let writes = &client.open().writes.writes;
+    let [
+        Write::Update {
+            steps,
+            otherwise: Some(new),
+            ..
+        },
+        Write::Update {
+            otherwise: Some(one),
+            ..
+        },
+    ] = &**writes
+    else {
+        panic!("{writes:?}");
+    };
+    assert_eq!(steps.len(), 3);
+    let row = |n| encode_row(&[Value::Int(7), Value::Int(n)]);
+    assert_eq!(*new, row(6));
+    assert_eq!(*one, encode_row(&[Value::Int(1), Value::Int(1)]));
+    // What comes out is different now that others have done the same first.
+    let mut other = client.other();
+    other.ok(&format!("{}; DELETE FROM t WHERE id = 1", add(7, 70)));
+    client.ok("COMMIT");
+    assert_eq!(client.rows(), "1 1, 2 20, 3 30, 7 146");
+
+    // A transaction that has seen its new row needs it to be new.
+    client.ok(&format!("BEGIN; {}; SELECT * FROM t", add(8, 1)));
+    let writes = &client.open().writes.writes;
+    let [
+        Write::ChangeRow {
+            expected: None,
+            value: Some(_),
+            ..
+        },
+    ] = &**writes
+    else {
+        panic!("{writes:?}");
+    };
+    other.ok(&add(8, 1));
+    assert_eq!(client.run("COMMIT"), Err(code::SERIALIZATION.into()));
+    // By itself, the statement just tries again.
+    assert_eq!(client.ok(&format!("{} RETURNING n", add(8, 1))), "2");
+}
+
 #[test]
 fn a_read_only_transaction_writes_nothing() {
     let refused = Err(code::READ_ONLY.to_string());

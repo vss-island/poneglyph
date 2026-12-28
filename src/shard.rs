@@ -70,7 +70,8 @@
 //! A [`Write::Update`] says how to change a row instead of what comes out. The shard works that out
 //! when it holds or makes the change, from the row that is there then. So many transactions can
 //! change the same row one after another, and none of them has to start again because of the others. The
-//! hold and the log have only the result. If an attempt starts again, so does this.
+//! hold and the log have only the result. If an attempt starts again, so does this. An update can also bring
+//! a row to insert if there is none, for `ON CONFLICT DO UPDATE`.
 //!
 //! Updates that only add to numbers don't even take turns. The hold and the log have the amounts, as a
 //! [`LoggedWrite::Add`], and the shard makes them to whatever is there when it hears that they are

@@ -58,7 +58,8 @@ impl Access {
 pub(super) struct Lookup {
     pub columns: Vec<usize>,
     pub keys: Vec<Vec<Value>>,
-    pub _memory: Reserved,
+    /// For those of a join.
+    pub _memory: Option<Reserved>,
 }
 
 /// A shard's part of a SELECT.
@@ -94,17 +95,58 @@ pub(crate) fn run(
     now: &Value,
     own: &OwnRows,
 ) -> Result<Vec<Vec<Value>>, SqlError> {
+    try_readings(|reading| run_once(db, select, params, now, own, reading))
+}
+
+fn try_readings<T>(read: impl Fn(Reading) -> Result<T, SqlError>) -> Result<T, SqlError> {
     // A shard remembers what was replaced in the last seconds, so this rarely takes many tries.
     let mut tries = vec![Reading::Now, Reading::AsOfOneTime, Reading::AsOfOneTime];
     tries.extend([Reading::Whole; 7]);
     let mut result = Err(too_old());
     for reading in tries {
-        result = run_once(db, select, params, now, own, reading);
+        result = read(reading);
         if !matches!(&result, Err(e) if e.code == code::SERIALIZATION) {
             break;
         }
     }
     result
+}
+
+/// Finds the rows with these keys, and returns all their columns and then the posting time, or null if the
+/// transaction has written the row. A key has the values of the columns in [`Table::key`].
+pub(super) fn rows_with_keys(
+    db: &Database,
+    table: &Arc<Table>,
+    keys: Vec<Vec<Value>>,
+    own: &OwnRows,
+) -> Result<Vec<Vec<Value>>, SqlError> {
+    let select = Arc::new(Select {
+        tables: vec![Relation::Table(table.clone())],
+        joined: None,
+        filter: None,
+        grouping: None,
+        having: None,
+        output: (0..=table.columns.len()).map(Expr::Column).collect(),
+        columns: Vec::new(),
+        order: Vec::new(),
+        limit: None,
+        offset: None,
+    });
+    let mut found = Vec::new();
+    // With more keys at once it would read the whole table.
+    for keys in keys.chunks(MAX_ACCESSES) {
+        let lookup = Lookup {
+            columns: table.key.clone(),
+            keys: keys.to_vec(),
+            _memory: None,
+        };
+        let rows = try_readings(|reading| {
+            let parts = fetch(db, &select, None, Some(&lookup), None, own, reading)?;
+            merge(&select, parts, None)
+        });
+        found.extend(rows?);
+    }
+    Ok(found)
 }
 
 /// How a SELECT reads the shards.

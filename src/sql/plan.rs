@@ -129,9 +129,22 @@ pub(crate) struct Insert {
     pub table: Arc<Table>,
     /// One expression for each column of the table.
     pub rows: Vec<Vec<Expr>>,
-    /// `ON CONFLICT DO NOTHING`
-    pub skip_existing: bool,
+    pub on_conflict: OnConflict,
     pub returning: Option<Returning>,
+}
+
+/// What happens to a new row whose key is there already.
+#[derive(Clone, Debug)]
+pub(crate) enum OnConflict {
+    Fail,
+    /// `DO NOTHING`
+    Skip,
+    /// `DO UPDATE`, which changes the row that is there. The columns of the new row come after those of the
+    /// table and the posting time.
+    Update {
+        set: Vec<(usize, Expr)>,
+        filter: Option<Expr>,
+    },
 }
 
 /// More rows than a transaction has room for if it changes or deletes them. Each one takes at least 13

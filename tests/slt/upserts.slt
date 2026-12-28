@@ -1,0 +1,206 @@
+# INSERT … ON CONFLICT DO UPDATE.
+statement ok
+CREATE TABLE daily (account int, day int, total bigint NOT NULL, changes int NOT NULL DEFAULT 1, note text, PRIMARY KEY (account, day), CHECK (total > -100))
+
+statement count 1
+INSERT INTO daily VALUES (1, 1, 10) ON CONFLICT (account, day) DO UPDATE SET total = daily.total + excluded.total, changes = daily.changes + 1
+
+statement count 1
+INSERT INTO daily VALUES (1, 1, 5) ON CONFLICT (day, account) DO UPDATE SET total = daily.total + excluded.total, changes = daily.changes + 1
+
+# Some rows are new and others are not.
+statement count 3
+INSERT INTO daily VALUES (1, 1, 1), (1, 2, 2), (2, 1, 3) ON CONFLICT (account, day) DO UPDATE SET total = daily.total + excluded.total, changes = daily.changes + 1
+
+query ?
+SELECT * FROM daily ORDER BY account, day
+----
+1 1 16 3 NULL
+1 2 2 1 NULL
+2 1 3 1 NULL
+
+query ? rowsort
+INSERT INTO daily VALUES (1, 1, 1), (3, 1, 7) ON CONFLICT (account, day) DO UPDATE SET total = EXCLUDED.total, note = 'was ' || daily.total RETURNING *, total * 2
+----
+1 1 1 3 "was 16" 2
+3 1 7 1 NULL 14
+
+# Rows that the condition leaves out don't count.
+statement count 1
+INSERT INTO daily VALUES (1, 1, 1), (1, 2, 1) ON CONFLICT (account, day) DO UPDATE SET total = 100 WHERE daily.total > excluded.total
+
+query ?
+INSERT INTO daily VALUES (1, 1, 1) ON CONFLICT (account, day) DO UPDATE SET total = 100 WHERE false RETURNING total
+----
+
+query ?
+SELECT * FROM daily ORDER BY account, day
+----
+1 1 1 3 "was 16"
+1 2 100 1 NULL
+2 1 3 1 NULL
+3 1 7 1 NULL
+
+# The new row has to be right even if it isn't inserted.
+statement error (23514)
+INSERT INTO daily VALUES (1, 1, -100) ON CONFLICT (account, day) DO UPDATE SET total = 5
+
+statement error (23502)
+INSERT INTO daily VALUES (1, 1, NULL) ON CONFLICT (account, day) DO UPDATE SET total = 5
+
+statement error (23514)
+INSERT INTO daily VALUES (1, 1, -99), (9, 9, 9) ON CONFLICT (account, day) DO UPDATE SET total = daily.total + 3 * excluded.total
+
+statement error (23502)
+INSERT INTO daily VALUES (1, 1, 1) ON CONFLICT (account, day) DO UPDATE SET total = NULL
+
+statement error (22012)
+INSERT INTO daily VALUES (1, 1, 1) ON CONFLICT (account, day) DO UPDATE SET total = 1 / (excluded.total - 1)
+
+# One statement can change a row only once.
+statement error (21000)
+INSERT INTO daily VALUES (1, 1, 1), (1, 1, 1) ON CONFLICT (account, day) DO UPDATE SET total = 5
+
+statement error (21000)
+INSERT INTO daily VALUES (7, 7, 1), (7, 7, 1) ON CONFLICT (account, day) DO UPDATE SET total = 5
+
+statement count 1
+INSERT INTO daily VALUES (1, 1, 1), (1, 1, 2) ON CONFLICT (account, day) DO UPDATE SET total = 5 WHERE excluded.total = 2
+
+# A default, the other columns of the table, and a key that is set to what it is.
+statement count 1
+INSERT INTO daily VALUES (1, 1, 1, 50) ON CONFLICT (account, day) DO UPDATE SET account = excluded.account, day = excluded.day, changes = DEFAULT, total = daily.changes + daily.day
+
+# And to another one.
+statement count 1
+INSERT INTO daily VALUES (3, 1, 1) ON CONFLICT (account, day) DO UPDATE SET day = 9
+
+statement error (23505)
+INSERT INTO daily VALUES (1, 1, 1) ON CONFLICT (account, day) DO UPDATE SET day = 2
+
+query ?
+SELECT * FROM daily ORDER BY account, day
+----
+1 1 4 1 "was 16"
+1 2 100 1 NULL
+2 1 3 1 NULL
+3 9 7 1 NULL
+
+# Several times in a transaction, mixed with other changes of the same rows.
+statement ok
+BEGIN
+
+statement count 1
+INSERT INTO daily VALUES (5, 1, 10) ON CONFLICT (account, day) DO UPDATE SET total = daily.total + excluded.total
+
+statement count 1
+INSERT INTO daily VALUES (5, 1, 10) ON CONFLICT (account, day) DO UPDATE SET total = daily.total + excluded.total
+
+statement count 1
+UPDATE daily SET total = total + 1 WHERE account = 5
+
+query ?
+SELECT total FROM daily WHERE account = 5
+----
+21
+
+statement count 1
+DELETE FROM daily WHERE account = 5
+
+statement count 1
+INSERT INTO daily VALUES (5, 1, 3) ON CONFLICT (account, day) DO UPDATE SET total = daily.total + excluded.total
+
+statement count 1
+INSERT INTO daily VALUES (5, 2, 4)
+
+statement count 2
+INSERT INTO daily VALUES (5, 1, 3), (5, 2, 3) ON CONFLICT (account, day) DO UPDATE SET total = daily.total + excluded.total
+
+statement count 1
+INSERT INTO daily VALUES (5, 3, 4) ON CONFLICT (account, day) DO UPDATE SET total = 0
+
+statement count 0
+INSERT INTO daily VALUES (5, 3, 4) ON CONFLICT (account, day) DO NOTHING
+
+statement ok
+COMMIT
+
+query ?
+SELECT * FROM daily WHERE account = 5 ORDER BY day
+----
+5 1 6 1 NULL
+5 2 7 1 NULL
+5 3 4 1 NULL
+
+# An empty transaction in the end.
+statement ok
+BEGIN
+
+statement count 1
+INSERT INTO daily VALUES (6, 1, 10) ON CONFLICT (account, day) DO UPDATE SET total = 1
+
+statement count 1
+DELETE FROM daily WHERE account = 6
+
+statement ok
+COMMIT
+
+statement error (23505)
+INSERT INTO daily VALUES (5, 1, 3)
+
+# Keys that are equal without looking equal.
+statement ok
+CREATE TABLE rates (k numeric PRIMARY KEY, v text)
+
+statement count 1
+INSERT INTO rates VALUES (1.0, 'a')
+
+statement count 1
+INSERT INTO rates VALUES (1.00, 'b') ON CONFLICT (k) DO UPDATE SET v = rates.v || excluded.v
+
+statement count 1
+INSERT INTO rates VALUES (1.000, 'c') ON CONFLICT (k) DO UPDATE SET k = excluded.k, v = rates.v || excluded.v
+
+query ?
+SELECT * FROM rates
+----
+1.000 abc
+
+# An alias takes the place of the name.
+statement count 1
+INSERT INTO rates AS r VALUES (1, 'd') ON CONFLICT (k) DO UPDATE SET v = r.v || excluded.v
+
+query ?
+INSERT INTO rates AS r (v, k) VALUES ('e', 1) ON CONFLICT (k) DO UPDATE SET v = r.v || excluded.v WHERE r.k = 1 RETURNING r.v, v
+----
+abcde abcde
+
+statement error (42P01)
+INSERT INTO rates AS r VALUES (1, 'd') ON CONFLICT (k) DO UPDATE SET v = rates.v
+
+statement error (42702)
+INSERT INTO rates VALUES (1, 'd') ON CONFLICT (k) DO UPDATE SET v = v || 'x'
+
+statement error (42702)
+INSERT INTO rates VALUES (1, 'd') ON CONFLICT (k) DO UPDATE SET v = 'x' WHERE k = 1
+
+statement error (42601)
+INSERT INTO rates VALUES (1, 'd') ON CONFLICT DO UPDATE SET v = 'x'
+
+statement error (42P10)
+INSERT INTO rates VALUES (1, 'd') ON CONFLICT (v) DO UPDATE SET v = 'x'
+
+statement error (42703)
+INSERT INTO rates VALUES (1, 'd') ON CONFLICT (k) DO UPDATE SET w = 'x'
+
+statement error (42703)
+INSERT INTO rates VALUES (1, 'd') ON CONFLICT (k) DO UPDATE SET v = excluded.w
+
+statement error (42601)
+INSERT INTO rates VALUES (1, 'd') ON CONFLICT (k) DO UPDATE SET v = 'x', v = 'y'
+
+statement error (42P01)
+INSERT INTO rates VALUES (1, 'd') ON CONFLICT (k) DO UPDATE SET v = 'x' RETURNING excluded.v
+
+statement error (42804)
+INSERT INTO rates VALUES (1, 'd') ON CONFLICT (k) DO UPDATE SET v = 'x' WHERE 1

@@ -610,6 +610,9 @@ impl<'a> Generator<'a> {
             0 => {
                 let k = self.rng.below(ROWS + 10);
                 let row = random_row(self.rng, k);
+                if self.rng.one_in(2) {
+                    return self.upsert(table, k, row);
+                }
                 let skip = match alone && self.rng.one_in(2) {
                     true => " ON CONFLICT DO NOTHING",
                     false => "",
@@ -618,17 +621,7 @@ impl<'a> Generator<'a> {
             }
             1 => format!("DELETE FROM {table}"),
             _ => {
-                let mut types = TYPES.to_vec();
-                let mut set = Vec::new();
-                for _ in 0..1 + self.rng.below(3) {
-                    let ty = types.swap_remove(self.rng.below(types.len()));
-                    let value = match self.rng.below(6) {
-                        0 => "DEFAULT".into(),
-                        // It has the value from before, wherever it is in the list.
-                        _ => self.expression(ty, 2),
-                    };
-                    set.push(format!("{} = {value}", ty.column()));
-                }
+                let mut set = self.assignments();
                 if self.rng.one_in(4) {
                     let by = self.rng.pick(&["- 1", "+ 1", "+ 20", "* -1"]);
                     set.push(format!("k = k {by}"));
@@ -645,6 +638,45 @@ impl<'a> Generator<'a> {
             }
         }
         sql += " RETURNING *";
+        self.finish(sql, true)
+    }
+
+    /// What comes after `SET`.
+    fn assignments(&mut self) -> Vec<String> {
+        let mut types = TYPES.to_vec();
+        let mut set = Vec::new();
+        for _ in 0..1 + self.rng.below(3) {
+            let ty = types.swap_remove(self.rng.below(types.len()));
+            let value = match self.rng.below(6) {
+                0 => "DEFAULT".into(),
+                // It has the value from before, wherever it is in the list.
+                _ => self.expression(ty, 2),
+            };
+            set.push(format!("{} = {value}", ty.column()));
+        }
+        set
+    }
+
+    /// Inserts this row and maybe another one, or changes those that are there.
+    fn upsert(&mut self, table: &str, k: usize, row: String) -> Query {
+        let mut rows = row;
+        if self.rng.one_in(2) {
+            // Once in a while it is the same key, which is an error.
+            let other = (k + self.rng.below(ROWS)) % (ROWS + 10);
+            rows += &format!(", {}", random_row(self.rng, other));
+        }
+        // Its expressions name `t0` and `t1`, so the row that is there has to be one of them.
+        self.joined = 2;
+        let set = self.assignments().join(", ");
+        let filter = match self.rng.one_in(2) {
+            true => format!(" WHERE {}", self.filter()),
+            false => String::new(),
+        };
+        let update = format!("{set}{filter}").replace("t1.", "excluded.");
+        let returning = self.rng.pick(&["", " RETURNING *"]);
+        let sql = format!(
+            "INSERT INTO {table} AS t0 VALUES {rows} ON CONFLICT (k) DO UPDATE SET {update}{returning}"
+        );
         self.finish(sql, true)
     }
 

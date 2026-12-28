@@ -450,11 +450,15 @@ impl State {
                 return Ok(Err(Problem::HeldBy(attempt)));
             }
             let write = match write {
-                Write::Update { key, steps: own } => {
+                Write::Update {
+                    key,
+                    steps: own,
+                    otherwise,
+                } => {
                     let own = own
                         .iter()
                         .map(|number| steps.get(number).map(|step| &**step));
-                    let change = match self.logged_update(index, key, own)? {
+                    let change = match self.logged_update(index, key, own, otherwise.as_ref())? {
                         Ok(change) => change,
                         Err(problem) => return Ok(Err(problem)),
                     };
@@ -512,14 +516,23 @@ impl State {
     }
 
     /// Works out what an update does to the row that is there now. `steps` has `None` for a step that is
-    /// missing. `index` is its place in the transaction.
+    /// missing. `otherwise` is the row to insert if there is none, and `index` is the place of the update in
+    /// the transaction.
     fn logged_update<'a>(
         &mut self,
         index: usize,
         key: &RowKey,
         steps: impl Iterator<Item = Option<&'a Step>> + Clone,
+        otherwise: Option<&Arc<[u8]>>,
     ) -> Result<Result<LoggedWrite, Problem>, StorageError> {
         let found = self.row(key)?;
+        // Nobody can add to a row that isn't there.
+        if let (None, Some(value)) = (&found, otherwise) {
+            return Ok(Ok(LoggedWrite::InsertRow {
+                key: key.clone(),
+                value: value.clone(),
+            }));
+        }
         let additions = found.as_ref().and_then(|row| {
             let row = load_row(&row.value)?;
             let additions = additions(steps.clone(), &row)?;

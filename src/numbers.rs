@@ -77,6 +77,12 @@ number! {
     StepNumber(u32)
 }
 
+impl StepNumber {
+    pub fn next(self) -> Self {
+        Self(self.0 + 1)
+    }
+}
+
 number! {
     /// Decides the shard of a row, whatever the number of shards is. See [`ShardCount::shard_of`].
     RowPlace(u16)

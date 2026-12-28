@@ -98,8 +98,8 @@ impl Cluster {
             self.rng.below(a.amount + 1)
         };
         let mut steps = Steps::new();
-        // Shards can work out all changes that leave both rows there.
-        if !is_all && to_at.is_some() && self.rng.below(2) == 0 {
+        // Shards can work out all changes that leave the first row there.
+        if !is_all && self.rng.below(2) == 0 {
             let limit = (0, amount as i64);
             let take = Step::adding(2, &[(0, -(amount as i64))], limit);
             steps.insert(StepNumber::new(0), Arc::new(take));
@@ -131,10 +131,20 @@ impl Cluster {
             change(to, to_at, b.store()),
         ];
         if !steps.is_empty() {
-            let update = |n, steps| Write::Update { key: key(n), steps };
+            let update = |n, steps, otherwise| Write::Update {
+                key: key(n),
+                steps,
+                otherwise,
+            };
+            // Whether or not the second row was there a moment ago.
+            let new = Purse { amount, moves: 1 };
             writes = vec![
-                update(from, vec![StepNumber::new(0)]),
-                update(to, vec![StepNumber::new(1), StepNumber::new(2)]),
+                update(from, vec![StepNumber::new(0)], None),
+                update(
+                    to,
+                    vec![StepNumber::new(1), StepNumber::new(2)],
+                    new.store(),
+                ),
             ];
         }
         if self.rng.below(2) == 0 {
@@ -371,6 +381,7 @@ fn a_read_sees_an_addition_that_was_posted_by_a_clock_that_is_ahead() {
             let update = |n| Write::Update {
                 key: key(n),
                 steps: vec![step],
+                otherwise: None,
             };
             let adding = Step::adding(2, &[(0, amount), (1, 1)], (0, 0));
             c.submit(Transaction {
