@@ -86,6 +86,11 @@ struct Merge {
 }
 
 impl Store {
+    /// Whether a read has found something damaged since the store was opened.
+    pub fn is_damaged(&self) -> bool {
+        self.runs.iter().any(|run| run.run.is_damaged())
+    }
+
     /// Opens the store in `directory`, or starts an empty one. The log has to be replayed from the
     /// checkpoint, or from its beginning if there is none.
     pub fn open(

@@ -48,8 +48,13 @@ pub(crate) struct VoteFile {
     members: Members,
 }
 
+/// The name of a file next to the log of a shard.
+pub(super) fn file_name(shard: ShardId, kind: &str) -> String {
+    format!("shard-{:05}.{kind}", shard.0)
+}
+
 fn name(shard: ShardId) -> String {
-    format!("shard-{:05}.vote", shard.0)
+    file_name(shard, "vote")
 }
 
 impl VoteFile {
@@ -75,6 +80,10 @@ impl VoteFile {
     /// The file stays when a copy is deleted, so there can be one from an earlier copy. That has votes that
     /// must not be forgotten. And if the leader has been replaced without knowing it, it may not know
     /// either that this node had the copy and lost it again. Then this fails.
+    ///
+    /// If that file is damaged, the votes are forgotten. That is harmless, because a majority without this
+    /// node has confirmed that its copy doesn't count. So nobody who doesn't know that can win an election
+    /// any more, and for all others the earlier votes of this node don't count either.
     pub fn join(
         directory: Box<dyn Directory>,
         identity: LogIdentity,
@@ -83,16 +92,16 @@ impl VoteFile {
     ) -> Result<Self, StorageError> {
         let mut vote = Vote { term, to: 0 };
         if directory.list()?.contains(&name(identity.shard)) {
-            let old = Self::open(directory, identity, &[])?;
-            // If they are the same, a crash came before the copy was there.
-            if old.members.since >= members.since && old.members != members {
-                let detail = "the leader doesn't know the newest state of the copies";
-                return Err(StorageError::Io(io::Error::other(detail)));
+            match read(&*directory, &identity, &[]) {
+                // If they are the same, a crash came before the copy was there.
+                Ok((_, old)) if old.since >= members.since && old != members => {
+                    let detail = "the leader doesn't know the newest state of the copies";
+                    return Err(StorageError::Io(io::Error::other(detail)));
+                }
+                Ok((old, _)) if old.term >= term => vote = old,
+                Ok(_) | Err(StorageError::Corrupt(_)) => {}
+                Err(e) => return Err(e),
             }
-            if old.vote.term >= term {
-                vote = old.vote;
-            }
-            return Self::create(old.directory, identity, vote, members);
         }
         Self::create(directory, identity, vote, members)
     }
@@ -107,7 +116,7 @@ impl VoteFile {
         if !directory.list()?.contains(&name(identity.shard)) {
             return Ok(None);
         }
-        Ok(Some(Self::open(directory, identity, first)?.members))
+        Ok(Some(read(&*directory, &identity, first)?.1))
     }
 
     /// `first` are the nodes that have had the copies since the beginning. They only count if the file
@@ -117,58 +126,22 @@ impl VoteFile {
         identity: LogIdentity,
         first: &[u16],
     ) -> Result<Self, StorageError> {
-        let name = name(identity.shard);
-        let wrong = |detail| StorageError::Corrupt(format!("{name} {detail}"));
-        // It is only ever replaced as a whole, so it can't be missing or cut short after a crash.
-        if !directory.list()?.contains(&name) {
-            return Err(wrong(
-                "is missing, so this copy may have forgotten its vote",
-            ));
-        }
-        // A killed process can leave a vote whose new name was never synced. Sync before relying on it,
-        // or a later power loss could bring the vote before it back.
-        directory.sync()?;
-        let file = directory.open(&name)?;
-        let mut bytes = vec![0; file.len()? as usize];
-        file.read_exact_at(0, &mut bytes)?;
-        let content = bytes.split_last_chunk::<4>();
-        let content = content.filter(|(c, crc)| crc32fast::hash(c) == u32::from_le_bytes(**crc));
-        let (mut input, _) = content.ok_or_else(|| wrong("is damaged"))?;
-        let input = &mut input;
-        let (magic, version) = (take(input), take(input).map(u32::from_le_bytes));
-        if magic != Some(MAGIC) || ![Some(OLD_VERSION), Some(VERSION)].contains(&version) {
-            return Err(wrong("has a format that is not supported"));
-        }
-        let owner = (take(input), take(input));
-        if owner
-            != (
-                Some(identity.database.to_le_bytes()),
-                Some(identity.shard.0.to_le_bytes()),
-            )
-        {
-            return Err(wrong("belongs to another shard or database"));
-        }
-        let (term, to) = (take(input), take(input));
-        let members = match version {
-            Some(OLD_VERSION) => Some(Members {
-                since: 0,
-                copies: Copies::only(first),
-            }),
-            _ => take_members(input),
-        };
-        let (Some(term), Some(to), Some(members), []) = (term, to, members, *input) else {
-            return Err(wrong("has the wrong length"));
-        };
-        let vote = Vote {
-            term: u64::from_le_bytes(term),
-            to: u64::from_le_bytes(to),
-        };
+        let (vote, members) = read(&*directory, &identity, first)?;
         Ok(Self {
             directory,
             identity,
             vote,
             members,
         })
+    }
+
+    pub fn identity(&self) -> &LogIdentity {
+        &self.identity
+    }
+
+    /// Where the file is.
+    pub fn directory(&self) -> &dyn Directory {
+        &*self.directory
     }
 
     pub fn vote(&self) -> Vote {
@@ -213,6 +186,62 @@ impl VoteFile {
         self.directory.sync()?;
         Ok(())
     }
+}
+
+fn read(
+    directory: &dyn Directory,
+    identity: &LogIdentity,
+    first: &[u16],
+) -> Result<(Vote, Members), StorageError> {
+    let name = name(identity.shard);
+    let wrong = |detail| StorageError::Corrupt(format!("{name} {detail}"));
+    // It is only ever replaced as a whole, so it can't be missing or cut short after a crash.
+    if !directory.list()?.contains(&name) {
+        return Err(wrong(
+            "is missing, so this copy may have forgotten its vote",
+        ));
+    }
+    // A killed process can leave a vote whose new name was never synced. Sync before relying on it,
+    // or a later power loss could bring the vote before it back.
+    directory.sync()?;
+    let file = directory.open(&name)?;
+    let mut bytes = vec![0; file.len()? as usize];
+    file.read_exact_at(0, &mut bytes)?;
+    let content = bytes.split_last_chunk::<4>();
+    let content = content.filter(|(c, crc)| crc32fast::hash(c) == u32::from_le_bytes(**crc));
+    let (mut input, _) = content.ok_or_else(|| wrong("is damaged"))?;
+    let input = &mut input;
+    let (magic, version) = (take(input), take(input).map(u32::from_le_bytes));
+    if magic != Some(MAGIC) || ![Some(OLD_VERSION), Some(VERSION)].contains(&version) {
+        // It may be from a newer version, so nobody should take it for damaged.
+        let detail = format!("{name} has a format that is not supported");
+        return Err(StorageError::Io(io::Error::other(detail)));
+    }
+    let owner = (take(input), take(input));
+    if owner
+        != (
+            Some(identity.database.to_le_bytes()),
+            Some(identity.shard.0.to_le_bytes()),
+        )
+    {
+        return Err(wrong("belongs to another shard or database"));
+    }
+    let (term, to) = (take(input), take(input));
+    let members = match version {
+        Some(OLD_VERSION) => Some(Members {
+            since: 0,
+            copies: Copies::only(first),
+        }),
+        _ => take_members(input),
+    };
+    let (Some(term), Some(to), Some(members), []) = (term, to, members, *input) else {
+        return Err(wrong("has the wrong length"));
+    };
+    let vote = Vote {
+        term: u64::from_le_bytes(term),
+        to: u64::from_le_bytes(to),
+    };
+    Ok((vote, members))
 }
 
 fn take_members(input: &mut &[u8]) -> Option<Members> {
@@ -263,32 +292,33 @@ mod tests {
         let before = directory.contents();
         let all = VoteFile::open(Box::new(directory.clone()), ID, &[8]).unwrap();
         assert_eq!(all.members(), &members);
-        for operations in 1.. {
+        let set = |operations| {
             let directory = MemDirectory::with_contents(before.clone());
             let mut file = VoteFile::open(Box::new(directory.clone()), ID, &[8]).unwrap();
             directory.fail_after(Some(operations));
             let result = file.set(votes[1]);
             directory.fail_after(None);
+            (directory, result.is_ok())
+        };
+        for operations in 1.. {
+            let mut is_done = false;
             for seed in 0..20 {
+                let (directory, is_set) = set(operations);
                 directory.lose_power_with(seed);
-            }
-            let found = open(&directory, ID).unwrap();
-            assert!(votes.contains(&found));
-            if result.is_ok() {
-                assert_eq!(found, votes[1]);
-                break;
-            }
-            // If only the process was killed, the copy goes on with what it finds. A later power loss
-            // must not take that back.
-            for seed in 0..20 {
-                let directory = MemDirectory::with_contents(before.clone());
-                let mut file = VoteFile::open(Box::new(directory.clone()), ID, &[8]).unwrap();
-                directory.fail_after(Some(operations));
-                assert!(file.set(votes[1]).is_err());
-                directory.fail_after(None);
+                let found = open(&directory, ID).unwrap();
+                assert!(votes.contains(&found));
+                assert!(!is_set || found == votes[1]);
+                is_done = is_set;
+
+                // If only the process was killed, the copy goes on with what it finds. A later power loss
+                // must not take that back.
+                let (directory, _) = set(operations);
                 let found = open(&directory, ID).unwrap();
                 directory.lose_power_with(seed);
                 assert_eq!(open(&directory, ID).unwrap(), found);
+            }
+            if is_done {
+                break;
             }
         }
 
@@ -342,6 +372,12 @@ mod tests {
         }
         let later = join(8, members(30, &[4])).unwrap();
         assert_eq!(later, Vote { term: 8, to: 0 });
+
+        let mut files = directory.contents();
+        files.get_mut(&name(ID.shard)).unwrap()[30] ^= 1;
+        let damaged = Box::new(MemDirectory::with_contents(files));
+        let file = VoteFile::join(damaged, ID, 9, members(30, &[4])).unwrap();
+        assert_eq!(file.vote(), Vote { term: 9, to: 0 });
     }
 
     #[test]

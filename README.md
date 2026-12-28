@@ -120,6 +120,11 @@ If one of them fails, for example because a machine is restarted at that moment,
 - **Replace a lost node soon.** The others go on without it, but with three copies they stop if a second one is
   lost before that. This doesn't happen by itself. The new node needs a number of its own, because the
   others would refuse an empty node with the old one. The line of the lost node has to stay in the file.
+- **Damaged files of a copy repair themselves.** The node keeps what is intact and gets the rest from the leader, and
+  meanwhile the copy elects nobody who may lack what it has lost. That needs a leader, or a copy that can
+  become one because it has everything. If it is this copy that the others need for that, the shard waits for
+  them instead of losing something. What was cut off a log stays next to it as `shard-NNNNN.damaged-…` until the copy
+  has it again.
 - **Moving a copy** stops nothing. The new one gets the whole log and counts once it has almost
   everything, and only then the old one goes. So a shard never has fewer copies than before.
 - **With one copy,** the shards of a node are away while it is. Transactions and queries on
@@ -194,7 +199,7 @@ If most payments change the same few accounts, both are about equally fast.
   one has made of it, or fails.
 - **A primary key is there once** in the whole database, so a request with an id of its own can't
   happen twice.
-- **Damaged data is refused, never used.**
+- **Damaged data is refused, never used.** If there are other copies, it is replaced by theirs.
 
 `SELECT`s in a transaction aren't checked again at the `COMMIT`. If a change depends on a row that was read,
 change that row with an `UPDATE` that has the condition in its `WHERE`, and look whether it changed one. An
@@ -383,10 +388,14 @@ on the node that got the query. If the conditions name the columns that decide t
   others carry on. If only
   a query can't read something, that query gets an error and the shard carries on.
 - If the last frame of a log is damaged, it looks the same as a write that a crash cut short, so it
-  is dropped. That goes for a copy too, which doesn't know then that it may have confirmed the frame. If
-  the other node that confirmed it is lost before the copy has caught up, the frame is lost. A damaged frame before the
-  last one only stops this copy, which can't be repaired yet. Move it to another node with `--move-shard`,
-  and back if you like.
+  is dropped. A copy of a shard knows the difference, except for frames from the last seconds before a power loss.
+- Damage in an old part of a log is only noticed when somebody needs that part, for example for a backup or for
+  another copy. Nothing looks for it regularly.
+- If copies on two machines have lost the same part of their logs, their shard waits, because that part may have been
+  confirmed. It also waits if a copy loses its vote file while only one other copy counts, for example because the
+  third one was damaged just before. There is no command yet to go on without it.
+- If the files of a copy are damaged, it is repaired by itself. If its disk fails with an error, it is not. Then it
+  stops until the node is restarted, and the other copies go on.
 - A backup is about as large as the logs, and isn't compressed. A new one can't replace parts of an old one,
   so a folder has one backup, which can be restored to any time before it.
 
@@ -407,7 +416,7 @@ catalog (`src/sql/testing.rs`), so most of them need no database.
 | `src/sim.rs` | Stops the shards inside random disk operations, then loses or damages whatever was not synced. Compares balances, entries and stores with the payments that were sent |
 | `src/sim/network.rs` | Also loses, repeats and reorders the messages between shards, and restarts single shards while the others carry on |
 | `src/sim/rows.rs` | Moves amounts between rows on such a network, which must keep their sum, also for those who read in the meantime |
-| `src/sim/copies.rs` | Keeps three copies of each shard, on machines that crash, get cut off or are lost for good. No confirmed transaction may get lost, and a leader that was replaced must not say anything. Copies also come and go, on five machines |
+| `src/sim/copies.rs` | Keeps three copies of each shard, on machines that crash, get cut off or are lost for good. No confirmed transaction may get lost, and a leader that was replaced must not say anything. Copies also come and go, on five machines, and files get damaged |
 | `src/sim/cuts.rs` | Cuts the logs of these simulations at random times, as restoring a backup does, and compares the result with the past of the original |
 | `src/sim/faults.rs` | Makes reads, writes and syncs fail, and fills up the disk, before it cuts the power |
 
@@ -416,7 +425,7 @@ catalog (`src/sql/testing.rs`), so most of them need no database.
 | Tests | What they do |
 | --- | --- |
 | `tests/kill.rs` | Kills a real process with `SIGKILL`, over and over |
-| `tests/cluster.rs` | Runs three servers as one database, kills them, and cuts or stalls the connections between them while clients make payments, shards move and backups are made. The same with three copies of each shard, which also move, and with machines that are lost for good and replaced |
+| `tests/cluster.rs` | Runs three servers as one database, kills them, and cuts or stalls the connections between them while clients make payments, shards move and backups are made. The same with three copies of each shard, which also move, with damaged files, and with machines that are lost for good and replaced |
 | `tests/backup.rs` | Makes backups while clients make payments, restores them to different times, and damages them |
 | `tests/damage.rs` | Damages, cuts, swaps and extends the files, and fills up the disk |
 | `tests/model.rs` | Does random work on tables, and compares every answer with a simple model |

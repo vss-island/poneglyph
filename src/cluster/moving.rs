@@ -24,6 +24,9 @@
 //! 4. If the operator wants another copy to go, they tell the leader. The node of that copy hears that
 //!    it isn't needed any more, and deletes its files. Only the vote stays.
 //!
+//! The same thread also repairs the copies of this node whose files are damaged, and goes on with a move that was
+//! interrupted.
+//!
 //! Before a node asks to join, it must have deleted an earlier copy. The leader hears everything from a
 //! node in order, so it can't mistake what that one has confirmed for something that the new copy has.
 
@@ -45,7 +48,7 @@ use crate::ledger::{
 };
 use crate::log::{FIRST_EPOCH, Log, LogIdentity};
 use crate::record::Copies;
-use crate::replica::{Change, Members, Progress, Vote, VoteFile};
+use crate::replica::{Change, Members, Progress, Remedy, Vote, VoteFile, forget_log};
 use crate::shard::recover_all;
 use crate::storage::{StorageError, sync_dir};
 use crate::types::{Error, ShardId};
@@ -64,6 +67,8 @@ const PAUSE: Duration = Duration::from_millis(100);
 const PATIENCE: Duration = Duration::from_secs(30);
 /// When to try again to take a shard that was given to this node.
 const RETRY: Duration = Duration::from_secs(2);
+/// If a copy fails again and again, for example because its disk is broken, it is repaired at most this often.
+const MAX_REPAIR_PAUSE: Duration = Duration::from_secs(300);
 
 /// The files of a node. Its shards change them, so there is one thread for all changes of what is here,
 /// and another one that gives other nodes what they ask for. With only one, two nodes that take shards
@@ -232,14 +237,16 @@ impl Files {
     fn take_all(&self, to_take: &Receiver<Take>) {
         // Shards that this node must take, because nobody else can run them any more.
         let mut owed: BTreeMap<ShardId, (Arc<Link>, u64)> = BTreeMap::new();
+        let mut repairs = BTreeMap::new();
+        let mut last_look = Instant::now();
         loop {
             // They may have been here and left again before the other node heard of it.
             owed.retain(|shard, (_, epoch)| !self.node.read().is_past(*shard, *epoch));
-            let take = match owed.is_empty() {
-                true => to_take.recv().map_err(|_| RecvTimeoutError::Disconnected),
-                false => to_take.recv_timeout(RETRY),
-            };
-            match take {
+            if last_look.elapsed() >= RETRY {
+                self.look_after_copies(&mut repairs);
+                last_look = Instant::now();
+            }
+            match to_take.recv_timeout(RETRY) {
                 Ok(take) => {
                     if let Some((from, epoch)) = take.from {
                         if self.node.read().is_past(take.shard, epoch) {
@@ -372,6 +379,111 @@ impl Files {
         Err(problem)
     }
 
+    /// Repairs copies that have failed, and goes on with those that don't count yet. Each time, this does at
+    /// most one step for each shard.
+    fn look_after_copies(&self, repairs: &mut BTreeMap<ShardId, Repair>) {
+        let places = self.actors.places();
+        if places.is_closed() || self.node.read().is_refused {
+            return;
+        }
+        let mut failed = places.remedies();
+        // The others may have been deleted since.
+        failed.retain(|(shard, _)| {
+            let node = self.node.read();
+            node.get(*shard).is_some_and(|h| !h.copies.is_empty())
+        });
+        // One that has worked for a while may try again soon if it fails once more.
+        repairs.retain(|shard, repair| {
+            failed.iter().any(|(s, _)| s == shard) || repair.last.elapsed() < 2 * repair.pause
+        });
+        for (shard, remedy) in failed {
+            let now = Instant::now();
+            let repair = repairs.entry(shard).or_insert(Repair {
+                last: now,
+                pause: Duration::ZERO,
+                after: None,
+            });
+            if repair.last.elapsed() < repair.pause {
+                continue;
+            }
+            repair.last = now;
+            // It may still be on its way out.
+            self.actors.stop_copy(shard);
+            let result = match remedy {
+                Remedy::Check => {
+                    let _guard = lock(&self.copies);
+                    if self.node.read().get(shard).is_none() {
+                        continue; // It has just been deleted.
+                    }
+                    self.open_copy(shard, true).map(|()| true)
+                }
+                Remedy::Rejoin => self.rejoin(shard, &mut repair.after),
+            };
+            match result {
+                // Only the leader has to do something, which doesn't take long.
+                Ok(false) => {}
+                Ok(true) => {
+                    eprintln!("the copy of shard {} on this node runs again", shard.0);
+                    repair.after = None;
+                    repair.pause = (2 * repair.pause).clamp(RETRY, MAX_REPAIR_PAUSE);
+                }
+                Err(e) => {
+                    eprintln!("can't repair the copy of shard {}: {e}", shard.0);
+                    repair.pause = (2 * repair.pause).clamp(RETRY, MAX_REPAIR_PAUSE);
+                }
+            }
+        }
+
+        // An odd number of copies counts, except while one is missing. If this node was to add another one
+        // and was interrupted, the operator decides.
+        let own = self.node.read().node;
+        for (shard, members) in places.all_members() {
+            let is_missing = members.copies.voters.len().is_multiple_of(2);
+            if is_missing
+                && members.copies.joining.contains(&own)
+                && places.has_copy(shard)
+                && let Some(leader) = places.node_of(shard)
+                && let Some(changed) = ask_to_change(&leader, shard, Change::Vote(own))
+            {
+                places.learn_members(shard, changed.members);
+            }
+        }
+    }
+
+    /// Lets the copy of this node start again without anything. Returns whether it runs. If not, this has to
+    /// be called again with the same `after`.
+    fn rejoin(&self, shard: ShardId, after: &mut Option<u64>) -> Result<bool, String> {
+        let places = self.actors.places();
+        let own = self.node.read().node;
+        let leader = places.node_of(shard);
+        let leader = leader.ok_or("no node that can be reached leads it")?;
+        let change = Change::Rejoin {
+            node: own,
+            after: *after,
+        };
+        let changed = ask_to_change(&leader, shard, change).ok_or("its leader doesn't answer")?;
+        match changed.progress {
+            Progress::Done => {
+                places.learn_members(shard, changed.members.clone());
+                // As in `get_copy`. This node may not even have a copy any more.
+                if places.members(shard).as_ref() != Some(&changed.members) {
+                    return Err("its leader doesn't know the newest state of the copies".into());
+                }
+                self.start_copy(shard, changed.term, changed.members)?;
+                Ok(true)
+            }
+            Progress::Started => {
+                // Some other node may know better than this leader.
+                let known = places.members(shard).map_or(0, |members| members.since);
+                after.get_or_insert(known.max(changed.members.since));
+                Ok(false)
+            }
+            Progress::Behind(_) => Ok(false),
+            // If it isn't needed any more, it is deleted once this node hears of that.
+            Progress::Waits(why) | Progress::Impossible(why) => Err(why),
+        }
+    }
+
     /// Makes the files of a copy that a leader has let join, and starts it.
     fn start_copy(&self, shard: ShardId, term: u64, members: Members) -> Result<(), String> {
         let _guard = lock(&self.copies);
@@ -390,6 +502,7 @@ impl Files {
             Log::create(&mut log, &identity)?;
             sync_dir(dir)?;
             self.change(|node| {
+                node.shards.retain(|h| h.shard != shard); // It is there if the copy starts again.
                 node.shards.push(Holding {
                     shard,
                     epoch: FIRST_EPOCH,
@@ -400,10 +513,11 @@ impl Files {
             Ok(())
         };
         make().map_err(|e| e.to_string())?;
-        self.open_copy(shard)
+        self.open_copy(shard, false)
     }
 
-    fn open_copy(&self, shard: ShardId) -> Result<(), String> {
+    /// With `check`, reads all files and repairs what is damaged.
+    fn open_copy(&self, shard: ShardId, check: bool) -> Result<(), String> {
         let (own, first, count) = {
             let node = self.node.read();
             let first = node.get(shard).map(|h| h.copies.clone());
@@ -416,9 +530,9 @@ impl Files {
             shard,
             (own, &first),
             memory,
+            check,
         );
-        let replica = replica.map_err(|e| e.to_string());
-        let failure = replica.as_ref().err().cloned();
+        let failure = replica.as_ref().err().map(|e| e.reason.clone());
         let added = self.actors.add_copy(shard, replica);
         added.map_err(|e| e.to_string())?;
         failure.map_or(Ok(()), Err)
@@ -511,7 +625,11 @@ impl Files {
         // Even if that failed: nothing works without the log.
         ignore_missing(fs::remove_file(log_path(self.node.dir(), shard)))?;
         store?;
-        sync_dir(self.node.dir())
+        let identity = LogIdentity {
+            shard,
+            ..self.identity
+        };
+        forget_log(&*vote_directory(self.node.dir())?, &identity)
     }
 
     fn give_all(&self, to_give: Receiver<Give>) {
@@ -639,7 +757,7 @@ impl Files {
         });
         // What is on the disk is not certain, so the shard can't start again here.
         changed.map_err(|e| format!("can't write the files, so restart the node: {e}"))?;
-        self.open_copy(shard)?;
+        self.open_copy(shard, false)?;
         Ok(MoveResponse::Done)
     }
 
@@ -670,7 +788,15 @@ impl Files {
             ..self.identity
         };
         let vote = VoteFile::open(vote_directory(dir)?, identity, &holding.copies);
-        let changed = vote.and_then(|mut vote| vote.set_members(members));
+        let changed = match vote {
+            Ok(mut vote) => vote.set_members(members),
+            // The votes are forgotten. As in `VoteFile::join`, that is harmless.
+            Err(StorageError::Corrupt(_)) => {
+                let vote = Vote::default();
+                VoteFile::create(vote_directory(dir)?, identity, vote, members).map(drop)
+            }
+            Err(e) => Err(e),
+        };
         changed.map_err(|e| storage_error(dir, shard, e))?;
         self.delete(shard)?;
         self.change(|node| node.shards.retain(|h| h.shard != shard))?;
@@ -706,6 +832,15 @@ impl Files {
             eprintln!("can't write the file NODE: {e}");
         }
     }
+}
+
+/// The attempts to repair a copy.
+struct Repair {
+    last: Instant,
+    /// How long to wait after the last one.
+    pause: Duration,
+    /// See [`Change::Rejoin`].
+    after: Option<u64>,
 }
 
 enum Problem {

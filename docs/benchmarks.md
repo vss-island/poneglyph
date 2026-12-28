@@ -70,6 +70,22 @@ last column how often the query ran per second.
   each step of a transfer can meet a shard that is reading.
 - **The queries are four to six times as slow as in Postgres.**
 
+### With several nodes and copies
+
+Transfers per second of Poneglyph only, with 1 / 32 / 128 clients. The clients are spread over the nodes. These were measured
+with an earlier version than the numbers above, so only compare them with each other.
+
+| Workload | One node | 3 nodes, 1 copy | 3 nodes, 3 copies |
+| --- | ---: | ---: | ---: |
+| `one-shard` | 1,200 / 9,900 / 9,000 | 900 / 7,800 / 9,400 | 700 / 5,200 / 7,300 |
+| `across-100` | 800 / 6,400 / 7,400 | 600 / 5,000 / 6,200 | 400 / 2,900 / 4,400 |
+| `random-ids` | 900 / 6,400 / 7,700 | 600 / 5,000 / 6,200 | 400 / 2,800 / 4,400 |
+| `busy-one-shard` | 1,200 / 9,600 / 8,800 | 800 / 7,900 / 9,000 | 700 / 4,500 / 7,100 |
+
+All nodes and the clients share one machine with 4 CPUs, one disk and no real network. So this shows what the copies cost
+in CPU time, but not how nodes on machines of their own would do. There, each commit also waits for
+the network, and three nodes have three times the CPUs. Try it with `--nodes 3 --copies 3`.
+
 ## Workloads
 
 | Name | Transfers |

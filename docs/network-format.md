@@ -1,4 +1,4 @@
-# How the nodes of a cluster talk, version 17
+# How the nodes of a cluster talk, version 18
 
 This is between the nodes only. Clients use the protocol of Postgres.
 
@@ -109,13 +109,15 @@ goes for new records in the log too, because a node that takes a shard gets its 
 - **Between the copies of a shard:** messages of Raft, in the format of the library
   [raft](https://github.com/tikv/raft-rs), which is Protocol Buffers. The numbers of the copies are those of
   their nodes. An entry has one frame of the log. The messages get lost when the connection breaks, and Raft
-  sends again what is still needed. The leader of a shard is the one who says that the shard runs on its node,
+  sends again what is still needed. A rejection with the context `lost` says that a copy
+  [has lost frames](log-format.md#repairing-a-copy). The leader of a shard is the one who says that the shard runs on its node,
   and the epoch is its term.
 - **Where the copies are:** each node says what it knows about that after a new connection, with the number of
   the frame that says so, and again when it changes for a copy that leads, or when a copy begins to lead. A node with a copy that isn't
   needed any more deletes it then.
 - **Changing where the copies are:** a node asks the leader to let it join, and later to count its copy.
-  The leader answers how far that is, and whoever asked asks again until it is done.
+  The leader answers how far that is, and whoever asked asks again until it is done. A node whose copy has lost its vote
+  asks the leader to [let it join again](log-format.md#repairing-a-copy).
 - **Moving a shard** that only one node can have: the new node asks for parts of the log, and then for the shard itself. If a node
   has given a shard away and the other one may not have it yet, it says so after each new connection.
   `src/cluster/moving.rs` describes the steps.

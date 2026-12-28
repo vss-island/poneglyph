@@ -124,6 +124,24 @@ impl LogPosition {
     }
 }
 
+/// The first damaged frame of a log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Damage {
+    /// The byte where it starts.
+    pub offset: u64,
+    /// The last frame after it that is intact, if there is one.
+    pub last: Option<IntactFrame>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IntactFrame {
+    pub epoch: u64,
+    /// The byte where it ends.
+    pub end: u64,
+    /// How many frames there are at most up to this one.
+    pub number: u64,
+}
+
 /// Takes in the records of a log while it is being opened.
 pub(crate) trait Replay {
     fn record(&mut self, lsn: Lsn, entry: &Entry) -> Result<(), StorageError>;
@@ -367,6 +385,87 @@ impl<S: Storage> Log<S> {
         }
         self.epoch = epoch;
         Ok(())
+    }
+
+    /// Finds the first frame that isn't as it was written, or `None` if all are. Doesn't look at the records,
+    /// so those of a newer version don't count as damage.
+    pub fn find_damage(storage: S, identity: &LogIdentity) -> Result<Option<Damage>, StorageError> {
+        let len = storage.len()?;
+        let mut header = [0; FILE_HEADER_LEN];
+        if len < FILE_HEADER_LEN as u64 {
+            return Err(StorageError::Corrupt("the file header is missing".into()));
+        }
+        storage.read_exact_at(0, &mut header)?;
+        if header != identity.encode() {
+            let detail = "the file header is not that of this shard's log";
+            return Err(StorageError::Corrupt(detail.into()));
+        }
+        let mut log = Self {
+            storage,
+            chain: Chain::new(identity, None),
+            epoch: FIRST_EPOCH,
+        };
+        let (mut frame, mut frames) = (Vec::new(), 0);
+        while log.chain.position.offset < len {
+            let LogPosition {
+                offset,
+                next_lsn,
+                last_crc,
+                ..
+            } = log.chain.position;
+            let header = log.read_frame(offset, len, &mut frame)?;
+            let header = header.filter(|h| {
+                h.shard == identity.shard
+                    && (h.first_lsn, h.prev_crc) == (next_lsn, last_crc)
+                    && h.epoch >= log.chain.epoch
+            });
+            let Some(header) = header else {
+                let last = log.last_intact_frame(offset, len)?;
+                return Ok(Some(Damage {
+                    offset,
+                    // Each lost frame had at least one record.
+                    last: last.map(|(header, end)| IntactFrame {
+                        epoch: header.epoch,
+                        end,
+                        number: frames + 1 + header.first_lsn.get().saturating_sub(next_lsn.get()),
+                    }),
+                }));
+            };
+            frames += 1;
+            log.chain.epoch = header.epoch;
+            log.chain.position = LogPosition {
+                offset: offset + frame.len() as u64,
+                next_lsn: next_lsn.after(header.count as usize),
+                last_crc: header.crc,
+                ..log.chain.position
+            };
+        }
+        Ok(None)
+    }
+
+    /// Looks for frames from a byte on, where one may start anywhere. Returns the last one, and where it
+    /// ends.
+    fn last_intact_frame(&self, from: u64, len: u64) -> io::Result<Option<(FrameHeader, u64)>> {
+        let (mut last, mut frame, mut window) = (None, Vec::new(), Vec::new());
+        let mut offset = from;
+        while offset + (FRAME_HEADER_LEN as u64) <= len {
+            if let Some(header) = self.read_frame(offset, len, &mut frame)?
+                && header.shard == self.chain.shard
+            {
+                offset += frame.len() as u64;
+                last = Some((header, offset));
+                continue;
+            }
+            offset += 1;
+            window.resize((len - offset).min(1 << 16) as usize, 0);
+            self.storage.read_exact_at(offset, &mut window)?;
+            let mut places = window.windows(FRAME_MAGIC.len());
+            let next = places.position(|bytes| bytes == FRAME_MAGIC);
+            // The last bytes may be the beginning of one.
+            offset +=
+                next.unwrap_or(window.len().saturating_sub(FRAME_MAGIC.len() - 1).max(1)) as u64;
+        }
+        Ok(last)
     }
 
     /// Reads the frame at `offset` into `frame`, or returns `None` if it is not intact.
@@ -681,6 +780,40 @@ mod tests {
             let result = open(edited);
             assert!(matches!(result, Err(StorageError::Corrupt(_))), "byte {at}");
         }
+    }
+
+    #[test]
+    fn damage_is_found_where_it_begins() {
+        let (bytes, ends) = sample();
+        let find = |bytes: &[u8]| Log::find_damage(MemDisk::with_bytes(bytes.to_vec()), &ID);
+        assert_eq!(find(&bytes).unwrap(), None);
+        for at in 0..bytes.len() {
+            let mut edited = bytes.clone();
+            edited[at] ^= 0x10;
+            let Some(frame) = ends.iter().rposition(|end| *end <= at) else {
+                assert!(matches!(find(&edited), Err(StorageError::Corrupt(_))));
+                continue;
+            };
+            let damage = find(&edited).unwrap().unwrap();
+            let last = IntactFrame {
+                epoch: FIRST_EPOCH,
+                end: ends[3] as u64,
+                number: 3,
+            };
+            assert_eq!(damage.offset, ends[frame] as u64, "byte {at}");
+            assert_eq!(damage.last, (frame < 2).then_some(last), "byte {at}");
+        }
+        // Only the end is missing.
+        for cut in ends[2] + 1..bytes.len() {
+            let damage = find(&bytes[..cut]).unwrap().unwrap();
+            assert_eq!((damage.offset, damage.last), (ends[2] as u64, None));
+        }
+        // All frames are intact, but one is missing.
+        let mut shorter = bytes.clone();
+        shorter.drain(ends[1]..ends[2]);
+        let damage = find(&shorter).unwrap().unwrap();
+        assert_eq!(damage.offset, ends[1] as u64);
+        assert_eq!(damage.last.unwrap().number, 3);
     }
 
     #[test]

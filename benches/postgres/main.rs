@@ -16,7 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use client::Client;
-use systems::{Kind, Server};
+use systems::{Kind, Server, Size};
 use workload::{Report, Rng, Uuid, WORKLOADS, Workload};
 
 const HELP: &str = "\
@@ -28,6 +28,8 @@ Options:
   --only <names>        Only these workloads, for example one-shard,across-50
   --system <name>       Only poneglyph or only postgres
   --shards <number>     Shards of Poneglyph (default: one for each CPU, but at least 2)
+  --nodes <number>      Nodes of Poneglyph, all on this machine (default 1)
+  --copies <number>     On how many nodes each shard is (default 1)
   --accounts <number>   Number of accounts (default 100000)
   --dir <directory>     Where the databases go. It must be on a real disk.
   --postgres <directory>  Where initdb and postgres are (default /usr/lib/postgresql/16/bin)
@@ -39,7 +41,7 @@ struct Options {
     clients: Vec<usize>,
     only: Option<Vec<String>>,
     systems: Vec<Kind>,
-    shards: u16,
+    size: Size,
     accounts: usize,
     dir: PathBuf,
     postgres: PathBuf,
@@ -52,7 +54,11 @@ fn options() -> Result<Option<Options>, String> {
         clients: vec![1, 32, 128],
         only: None,
         systems: vec![Kind::Postgres, Kind::Poneglyph],
-        shards: cpus.clamp(2, 1024) as u16,
+        size: Size {
+            shards: cpus.clamp(2, 1024) as u16,
+            nodes: 1,
+            copies: 1,
+        },
         accounts: 100_000,
         dir: env!("CARGO_TARGET_TMPDIR").into(),
         postgres: "/usr/lib/postgresql/16/bin".into(),
@@ -90,15 +96,19 @@ fn options() -> Result<Option<Options>, String> {
                 }
             }
             "--shards" => {
-                options.shards = value.parse().ok().filter(|n| *n > 1).ok_or(wrong(()))?;
+                options.size.shards = value.parse().ok().filter(|n| *n > 1).ok_or(wrong(()))?;
             }
+            "--nodes" => {
+                options.size.nodes = value.parse().ok().filter(|n| *n > 0).ok_or(wrong(()))?;
+            }
+            "--copies" => options.size.copies = value.parse().map_err(|_| wrong(()))?,
             "--accounts" => options.accounts = value.parse().map_err(|_| wrong(()))?,
             "--dir" => options.dir = value.into(),
             "--postgres" => options.postgres = value.into(),
             _ => return Err(format!("there is no option {name}")),
         }
     }
-    if options.accounts < 2 * usize::from(options.shards) {
+    if options.accounts < 2 * usize::from(options.size.shards) {
         return Err("there must be at least two accounts for each shard".into());
     }
     Ok(Some(options))
@@ -130,10 +140,10 @@ fn measure(
     seed: u64,
 ) -> io::Result<Measured> {
     let phase = AtomicU8::new(WARMING_UP);
-    let connections = (0..clients).map(|_| server.kind.connect(server.address, workload.batch));
+    let connections = (0..clients).map(|i| server.connect(i, workload.batch));
     let connections = connections.collect::<io::Result<Vec<_>>>()?;
     let reporter = workload.report.map(|report| {
-        let client = Client::connect(server.address)?;
+        let client = Client::connect(server.addresses[0])?;
         Ok::<_, io::Error>((client, report.sql()))
     });
     let reporter = reporter.transpose()?;
@@ -163,7 +173,7 @@ fn measure(
                         return Ok((times, confirmed, retries));
                     }
                     let postings = (0..workload.batch)
-                        .map(|_| workload.next(accounts, options.shards, &mut rng));
+                        .map(|_| workload.next(accounts, options.size.shards, &mut rng));
                     let request = server.kind.request(&postings.collect::<Vec<_>>());
                     let start = Instant::now();
                     let again = match request.send(&mut client) {
@@ -233,10 +243,11 @@ fn fill(server: &Server, accounts: &[Uuid], options: &Options, count: usize) -> 
     let like = like.expect("there is one with batches");
     let batches = count.div_ceil(CLIENTS * like.batch);
     let post = |seed| {
-        let mut client = server.kind.connect(server.address, like.batch)?;
+        let mut client = server.connect(0, like.batch)?;
         let mut rng = Rng(u64::MAX - seed);
         for _ in 0..batches {
-            let postings = (0..like.batch).map(|_| like.next(accounts, options.shards, &mut rng));
+            let postings =
+                (0..like.batch).map(|_| like.next(accounts, options.size.shards, &mut rng));
             let request = server.kind.request(&postings.collect::<Vec<_>>());
             request.send(&mut client)?;
         }
@@ -264,9 +275,9 @@ fn run(options: &Options) -> io::Result<()> {
     for workload in WORKLOADS.iter().filter(is_wanted) {
         for kind in &options.systems {
             // A new database each time, so that no line depends on the ones before.
-            let server = Server::start(*kind, &options.dir, options.shards, &options.postgres)?;
-            let accounts = workload::accounts(options.accounts, options.shards, &mut Rng(1));
-            let mut client = Client::connect(server.address)?;
+            let server = Server::start(*kind, &options.dir, &options.size, &options.postgres)?;
+            let accounts = workload::accounts(options.accounts, options.size.shards, &mut Rng(1));
+            let mut client = Client::connect(server.addresses[0])?;
             kind.open_accounts(&mut client, &accounts)?;
             let mut confirmed = match workload.report {
                 Some(Report::Transfers(count)) => fill(&server, &accounts, options, count)?,

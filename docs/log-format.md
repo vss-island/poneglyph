@@ -7,6 +7,8 @@ A database is a directory:
 | `MANIFEST` | A file header with shard number 65535. It is written last during creation. |
 | `shard-NNNNN.log` | One per shard: a file header, then frames. |
 | `shard-NNNNN` | One directory per shard with its [store](store-format.md), which is made from the log. |
+| `shard-NNNNN.vote`, `.end` | Only for [copies of a shard](#copies-of-a-shard) |
+| `shard-NNNNN.damaged-…` | What was cut off a damaged log of a copy, from this byte on. It is deleted once the copy has everything again. |
 | `LOCK` | Locked while a process has the database open. |
 
 All integers are little-endian. Checksums are CRC-32 (IEEE).
@@ -177,7 +179,8 @@ intact, there are two cases:
 
 - **Nothing intact follows it, and what is left is no longer than one frame.** It is the write that
   a crash interrupted. Nobody was told about its records, so it is cut off.
-- **Anything else.** Synced history is damaged, and the log is refused without being changed.
+- **Anything else.** Synced history is damaged, and the log is refused without being changed. If there are other
+  copies of the shard, it is [repaired](#repairing-a-copy).
 
 ## Failed writes
 
@@ -215,7 +218,7 @@ from a backup has "leader" records instead, because the new database is on other
 ### The vote file
 
 `shard-NNNNN.vote` is what a copy has promised to the others, and who they are. Without it, a copy could
-vote twice in one term, so it doesn't start if the file is missing or damaged. The file is always replaced
+vote twice in one term. So if the file is missing or damaged, it has to [join again](#repairing-a-copy). The file is always replaced
 as a whole. It stays when the copy is deleted, because the node may get another one later.
 
 | Bytes | Length | Contents |
@@ -236,3 +239,49 @@ Version 1, from before copies could move, ends after the vote. The copies are th
 A new copy begins with an empty log and gets all frames from the leader. It doesn't vote for anybody until it
 has the frame with which it joined. An earlier copy on the same node may have confirmed other frames
 before that one, and this one must not forget them.
+
+### The end file
+
+`shard-NNNNN.end` says how far the log of a copy goes. Without it, a log that has lost its end would look like an
+older one, and the copy would elect somebody who lacks frames that it has confirmed.
+
+| Bytes | Length | Contents |
+| --- | --- | --- |
+| 0 | 8 | `PONEGEND` |
+| 8 | 16 | Database id |
+| 24 | 2 | Shard |
+| 26 | 8 | The term of the last frame |
+| 34 | 8 | The number of frames |
+| 42 | 8 | The length of the log in bytes |
+| 50 | 4 | CRC-32 of everything before |
+
+It is written in place after a frame is synced and before the others hear of it, but isn't synced itself. So after a
+power loss it can be some seconds old, or unreadable, and then a damaged last frame counts as torn. It is
+synced before frames are cut off because the leader has others, or else those would look lost.
+
+### Repairing a copy
+
+If the log goes less far than the end file says, or if the leader says that this copy has confirmed more than it
+has, frames are lost. Then the copy goes on with what it has:
+
+- It elects only a candidate whose log ends at least where its own once did, by term and then by number, as Raft
+  would if nothing was missing. It never wants to lead itself.
+- It tells the leader, who sends the frames again. Raft has no message for that, so it is a rejection with the context
+  `lost`.
+- If nobody leads, it asks all other copies. One that has the last lost frame sends what is missing. Sometimes nobody
+  can be elected before that, because only a copy that doesn't count yet has these frames.
+- This ends once its log goes that far again, or has a frame of a later term. A leader is always elected without the
+  help of this copy or has everything that it had, so nothing confirmed can be missing by then.
+
+If a frame before the end is damaged, everything from there on is saved in another file and cut off. The end file
+gets the last intact frame after the damage, in case it is older than that. If the store can't be read or is ahead of
+the log, it is deleted and made again.
+
+If the vote file or the log is missing, or the header of the log is damaged, nothing can be saved. Then the node asks the
+leader for a new "copies" record that lists it as joining, and starts again with an empty log. The record must be confirmed
+after the loss. From then on, votes that the node has forgotten don't matter: nobody who lacks the record can win an
+election any more, and for those who have it, the node had no vote.
+
+None of this happens if there are no other copies. A single one is refused, as described above, and also if its log goes
+less far than the end file says. If there is no backup, deleting the end file makes the copy go on without what
+is missing.

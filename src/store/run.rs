@@ -5,6 +5,7 @@
 
 use std::cmp::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::log::LogIdentity;
 use crate::storage::{Directory, StorageError, StoredFile};
@@ -336,6 +337,7 @@ impl RunWriter {
         self.write()?;
         self.file.sync()?;
         Ok(Run {
+            is_damaged: AtomicBool::new(false),
             number: self.number,
             identity: self.identity,
             file: self.file,
@@ -356,6 +358,8 @@ pub(super) struct Run {
     index: Index,
     filter: Filter,
     pub filter_keys: u64,
+    /// Set once a part of it could not be read as it was written.
+    is_damaged: AtomicBool,
 }
 
 impl Run {
@@ -405,6 +409,7 @@ impl Run {
         let words = filter.as_chunks().0.iter();
         let words = words.map(|w| u64::from_le_bytes(*w)).collect();
         Ok(Self {
+            is_damaged: AtomicBool::new(false),
             number,
             identity,
             len,
@@ -420,6 +425,10 @@ impl Run {
         self.filter.may_contain(Filter::hash(filter_key))
     }
 
+    pub fn is_damaged(&self) -> bool {
+        self.is_damaged.load(Relaxed)
+    }
+
     fn read_block(&self, number: usize, block: &mut Block) -> Result<(), StorageError> {
         let offset = self.index.offsets[number];
         let len = self.index.offsets[number + 1] - offset;
@@ -428,6 +437,7 @@ impl Run {
         self.file.read_exact_at(offset, &mut block.bytes)?;
         let (content, crc) = block.bytes.split_at(block.bytes.len() - 4);
         if checksum(&self.identity, self.number, offset, content) != u32_at(crc, 0) {
+            self.is_damaged.store(true, Relaxed);
             return Err(StorageError::CorruptStore {
                 file: file_name(self.number),
                 detail: format!("the block at byte {offset} is damaged"),
