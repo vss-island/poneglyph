@@ -69,6 +69,7 @@ the Unix epoch and strictly increase within a shard.
 | 8 | Ceiling, a promise to post nothing up to a time | that time (8) |
 | 9 | Decided, which commits an attempt and makes the coordinator's part | number of the attempt (8), writes |
 | 10 | Attempts, which covers all numbers below its own | that number (8) |
+| 11 | Leader, with which a copy of the shard begins to lead | none |
 
 - An attempt is the coordinating shard (2) and a number that this shard never uses twice (8). A shard
   logs "attempts" before it uses a number that the last such record doesn't cover, and goes on after
@@ -165,7 +166,32 @@ and synced. That is enough on XFS and Btrfs. It is not always enough on ext4, wh
 blocks marked as empty after a failed write. There, a power loss after such a kill can still lose the
 frame and what follows it.
 
-## Prepared for replication
+## Copies of a shard
 
-Replicas can copy frames unchanged and compare the checksum chain to find where two logs differ. The
-epoch will also be the leader's term. None of this is implemented yet.
+The server doesn't make copies yet. Only the tests do, with the code in `src/replica/`.
+
+All copies have the same bytes in their logs, except for frames at the end that are not confirmed yet. The
+copies agree on the frames through Raft. Each frame is one entry of Raft, the first frame is entry 1, and
+the epoch is the term.
+
+A new leader begins its term with a frame that has a single "leader" record. Its timestamp is one more than
+that of the record before it, so it can be below the last ceiling. That does no harm, because the
+record posts nothing.
+
+If a frame of a copy differs from what the leader has at the same place, the copy cuts it and everything
+after it off. A confirmed frame can't be cut off, because a majority of the copies has it.
+
+### The vote file
+
+`shard-NNNNN.vote` is what a copy has promised to the others. Without it, a copy could vote twice in one
+term, so it doesn't start if the file is missing or damaged. The file is always replaced as a whole.
+
+| Bytes | Length | Contents |
+| --- | --- | --- |
+| 0 | 8 | `PONEGVOT` |
+| 8 | 4 | Version, 1 |
+| 12 | 16 | Database id |
+| 28 | 2 | Shard |
+| 30 | 8 | The highest term that the copy knows |
+| 38 | 8 | The copy that it voted for in this term, from 1, or 0 for none |
+| 46 | 4 | CRC-32 of everything before |

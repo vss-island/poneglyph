@@ -492,7 +492,12 @@ impl<S: Storage, T> Shard<S, T> {
     ) -> Result<Self, StorageError> {
         let (mut state, position) = State::open(directory, identity, memory)?;
         let log = Log::open(storage, identity, position, &mut state)?;
-        Ok(Self {
+        Ok(Self::new(log, state, identity))
+    }
+
+    /// `state` must be exactly what the log has. Call [`Self::recover`] before anything else.
+    pub fn new(log: Log<S>, state: State, identity: &LogIdentity) -> Self {
+        Self {
             clock: log.position().last_at.max(state.ceiling()),
             // In logs of older versions, the number of an attempt is the position of a record.
             next_attempt: state.attempts().max(log.position().next_lsn),
@@ -517,7 +522,12 @@ impl<S: Storage, T> Shard<S, T> {
             waiting_parts: BTreeMap::new(),
             overdue: BTreeSet::new(),
             stopped_peers: HashSet::new(),
-        })
+        }
+    }
+
+    /// Where the log writes to.
+    pub fn storage_mut(&mut self) -> &mut S {
+        self.log.storage_mut()
     }
 
     /// Sets the epoch with which this node has the shard. See [`Log::set_epoch`].

@@ -1,0 +1,616 @@
+//! Several copies of every shard, on machines that crash, get cut off or are lost for good. The network
+//! between the copies loses, repeats and reorders messages.
+//!
+//! Clients and other shards send to any copy that believes it leads, also if another one has taken
+//! over since.
+
+use raft::prelude::{Message, MessageType};
+
+use super::network::{Auditor, Payer};
+use super::*;
+use crate::replica::{Event, Replica, Settings, VoteFile};
+
+const COPIES: usize = 3;
+
+struct Copy {
+    disk: MemDisk,
+    directory: MemDirectory,
+    /// For the vote.
+    votes: MemDirectory,
+    /// `None` while it is down.
+    replica: Option<Replica<MemDisk, Token>>,
+    messages: Vec<Message>,
+    /// Requests that it may still answer.
+    tokens: BTreeSet<Token>,
+    leads: bool,
+    /// How many of its frames were compared with those of the others.
+    compared: u64,
+}
+
+#[derive(Default)]
+struct Group {
+    copies: Vec<Copy>,
+    /// Who has led in which term.
+    leaders: BTreeMap<u64, usize>,
+    /// What some copy has said is confirmed.
+    confirmed: Vec<Vec<u8>>,
+}
+
+/// Uses the inboxes, clients and checks of a [`Cluster`], but not its shards.
+struct Machines {
+    c: Cluster,
+    groups: Vec<Group>,
+    /// No message gets to or from this machine.
+    cut_off: Option<usize>,
+    lost: Option<usize>,
+    is_settling: bool,
+    takeovers: usize,
+    stale: usize,
+    crashes: usize,
+}
+
+impl Machines {
+    fn new(seed: u64, shards: usize, memory: usize) -> Self {
+        let mut c = Cluster::with_memory(seed, shards, memory);
+        c.shards.clear();
+        let mut groups = Vec::new();
+        for shard in 0..shards {
+            let mut group = Group::default();
+            for _ in 0..COPIES {
+                let votes = MemDirectory::default();
+                VoteFile::create(Box::new(votes.clone()), c.identity(shard)).unwrap();
+                group.copies.push(Copy {
+                    disk: MemDisk::with_bytes(c.disks[shard].bytes()),
+                    directory: MemDirectory::with_contents(c.directories[shard].contents()),
+                    votes,
+                    replica: None,
+                    messages: Vec::new(),
+                    tokens: BTreeSet::new(),
+                    leads: false,
+                    compared: 0,
+                });
+            }
+            groups.push(group);
+        }
+        let mut machines = Self {
+            c,
+            groups,
+            cut_off: None,
+            lost: None,
+            is_settling: false,
+            takeovers: 0,
+            stale: 0,
+            crashes: 0,
+        };
+        machines.start_all();
+        machines
+    }
+
+    fn start_all(&mut self) {
+        for shard in 0..self.groups.len() {
+            for i in 0..COPIES {
+                self.start(shard, i);
+            }
+        }
+    }
+
+    /// Starts a copy that is down, unless its machine is lost.
+    fn start(&mut self, shard: usize, i: usize) {
+        let copy = &mut self.groups[shard].copies[i];
+        if copy.replica.is_some() || self.lost == Some(i) {
+            return;
+        }
+        let identity = self.c.identity(shard);
+        let settings = Settings {
+            identity,
+            id: i as u64 + 1,
+            copies: (1..=COPIES as u64).collect(),
+            memory: self.c.memory,
+            patience: Some(10 + 3 * ((shard + i) % COPIES)),
+        };
+        let directory = copy.directory.clone();
+        let open = Box::new(move || Ok(Box::new(directory.clone()) as Box<dyn Directory>));
+        let replica = VoteFile::open(Box::new(copy.votes.clone()), identity)
+            .and_then(|vote| Replica::open(settings, copy.disk.clone(), vote, open));
+        copy.compared = 0;
+        match replica {
+            Ok(replica) => copy.replica = Some(replica),
+            Err(StorageError::Io(_)) => self.crash(shard, i),
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    fn set_fuse(&self, shard: usize, i: usize, fuse: &Fuse) {
+        let copy = &self.groups[shard].copies[i];
+        lock(&copy.disk.0).fuse = fuse.clone();
+        copy.directory.set_fuse(fuse);
+        copy.votes.set_fuse(fuse);
+    }
+
+    fn crash(&mut self, shard: usize, i: usize) {
+        self.set_fuse(shard, i, &None);
+        let copy = &mut self.groups[shard].copies[i];
+        copy.replica = None;
+        self.crashes += 1;
+        copy.messages.clear();
+        if self.c.rng.below(3) > 0 {
+            copy.disk.lose_power(&mut self.c.rng);
+            copy.directory.lose_power(&mut self.c.rng);
+            copy.votes.lose_power(&mut self.c.rng);
+        }
+        self.forget_clients(shard, i);
+    }
+
+    /// Clients of a copy that has stopped or doesn't lead any more get no answer.
+    fn forget_clients(&mut self, shard: usize, i: usize) {
+        let copy = &mut self.groups[shard].copies[i];
+        copy.leads = false;
+        for token in std::mem::take(&mut copy.tokens) {
+            self.c.unanswered.remove(&token);
+        }
+    }
+
+    /// Lets a copy do a few things. It crashes if a disk fails.
+    fn step(&mut self, shard: usize, i: usize) {
+        let before = self.vote(shard, i);
+        match self.try_step(shard, i) {
+            Ok(()) => {
+                // The moment at which a forgotten vote does the most harm.
+                if self.vote(shard, i) != before && self.c.rng.below(8) == 0 {
+                    self.crash(shard, i);
+                    if self.c.rng.below(2) == 0 {
+                        self.start(shard, i);
+                    }
+                }
+            }
+            Err(StorageError::Io(_)) => self.crash(shard, i),
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    fn vote(&self, shard: usize, i: usize) -> Option<(u64, u64)> {
+        let replica = self.groups[shard].copies[i].replica.as_ref();
+        replica.map(|r| r.term_and_vote())
+    }
+
+    fn try_step(&mut self, shard: usize, i: usize) -> Result<(), StorageError> {
+        let c = &mut self.c;
+        let group = &mut self.groups[shard];
+        let copy = &mut group.copies[i];
+        let Some(replica) = &mut copy.replica else {
+            return Ok(());
+        };
+        for _ in 0..c.rng.below(5).min(copy.messages.len() as u64) {
+            let next = c.rng.below(copy.messages.len() as u64) as usize;
+            let message = match c.rng.below(10) {
+                0 => copy.messages[next].clone(),
+                _ => copy.messages.swap_remove(next),
+            };
+            replica.receive(message)?;
+        }
+        if replica.shard().is_some() {
+            c.now = c.now + c.rng.below(50) - 10;
+            let now = c.now + 5_000 * shard as u64 + 700 * i as u64;
+            let available = c.inboxes[shard].len();
+            // In the end only once nobody has anything else to do. Otherwise each reminder could cause
+            // more messages than the others can handle until the next one.
+            let is_time = !self.is_settling || c.inboxes.iter().all(|inbox| inbox.is_empty());
+            if is_time && c.rng.below(10) == 0 {
+                replica.remind(now)?;
+            } else if available > 0 {
+                let n = available.min(1 + c.rng.below(6) as usize);
+                let inputs: Vec<_> = c.inboxes[shard].drain(..n).collect();
+                for input in &inputs {
+                    if let Input::Commit { reply_to, .. } = input {
+                        copy.tokens.insert(*reply_to);
+                    }
+                }
+                replica.handle(inputs, now)?;
+            }
+        }
+
+        let mut sent = Vec::new();
+        let events = replica.run(|message| sent.push(message));
+        // What was sent before a crash can arrive.
+        for message in sent {
+            let to = message.to as usize - 1;
+            let is_cut = self.cut_off.is_some_and(|m| m == i || m == to);
+            if !is_cut && group.copies[to].replica.is_some() && c.rng.below(12) > 0 {
+                group.copies[to].messages.push(message);
+            }
+        }
+        let events = events?;
+        let copy = &mut group.copies[i];
+        let replica = copy.replica.as_mut().expect("it has just run");
+        for index in copy.compared + 1..=replica.confirmed() {
+            let frame = replica.frame(index);
+            match group.confirmed.get(index as usize - 1) {
+                Some(known) => assert!(*known == frame, "copies differ in frame {index}"),
+                None => group.confirmed.push(frame),
+            }
+            copy.compared = index;
+        }
+        while replica.has_work() && c.rng.below(3) == 0 {
+            replica.work()?;
+        }
+        while c.rng.below(3) > 0 && replica.shard().is_some_and(|s| s.is_reading()) {
+            replica.read_on(&Pace::rows(1 + c.rng.below(3) as u32));
+        }
+        for event in events {
+            match event {
+                Event::Leads(term) => {
+                    let earlier = self.groups[shard].leaders.insert(term, i);
+                    assert_eq!(earlier, None, "term {term} has two leaders");
+                    self.takeovers += 1;
+                    self.stale += usize::from(self.old_leader(shard).is_some());
+                    self.groups[shard].copies[i].leads = true;
+                }
+                Event::Follows => self.forget_clients(shard, i),
+                Event::Says(outputs) => {
+                    for output in &outputs {
+                        if let Output::Reply { to, .. } = output {
+                            self.groups[shard].copies[i].tokens.remove(to);
+                        }
+                    }
+                    self.c.deliver(shard, outputs);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A copy that doesn't know yet that another one has taken over.
+    fn old_leader(&self, shard: usize) -> Option<usize> {
+        let group = &self.groups[shard];
+        let (_, leader) = group.leaders.last_key_value()?;
+        (0..COPIES).find(|i| i != leader && group.copies[*i].leads)
+    }
+
+    fn tick(&mut self, shard: usize, i: usize) {
+        if let Some(replica) = &mut self.groups[shard].copies[i].replica {
+            replica.tick();
+        }
+    }
+
+    /// Whether all work is done and all copies know that.
+    fn is_settled(&mut self) -> bool {
+        let is_done = |group: &mut Group| {
+            let count = group.confirmed.len() as u64;
+            let mut live = group.copies.iter_mut().filter_map(|c| c.replica.as_mut());
+            let mut leaders = 0;
+            let all_know = live.all(|replica| {
+                if let Some(shard) = replica.shard() {
+                    leaders += 1;
+                    if shard.is_waiting() || shard.is_reading() || shard.waiting_reads() > 0 {
+                        return false;
+                    }
+                }
+                replica.confirmed() == count && replica.frame_count() == count
+            });
+            all_know && leaders == 1
+        };
+        self.c.unanswered.is_empty()
+            && self.c.inboxes.iter().all(|inbox| inbox.is_empty())
+            && self.groups.iter_mut().all(is_done)
+    }
+
+    /// Repairs everything except for a lost machine, and waits until there is nothing left to do. Then
+    /// checks that all copies are the same.
+    fn settle(&mut self) {
+        self.cut_off = None;
+        self.is_settling = true;
+        for shard in 0..self.groups.len() {
+            for i in 0..COPIES {
+                self.set_fuse(shard, i, &None);
+            }
+        }
+        for round in 0.. {
+            assert!(round < 20_000, "the copies never finish");
+            self.start_all();
+            for shard in 0..self.groups.len() {
+                for i in 0..COPIES {
+                    if round % 4 == 0 {
+                        self.tick(shard, i);
+                    }
+                    self.step(shard, i);
+                }
+            }
+            if self.is_settled() {
+                break;
+            }
+        }
+        for (shard, group) in self.groups.iter_mut().enumerate() {
+            let mut alone_shards = Vec::new();
+            for copy in &mut group.copies {
+                let Some(replica) = copy.replica.take() else {
+                    continue;
+                };
+                drop(replica); // Two can't use one directory.
+                let files = MemDirectory::with_contents(copy.directory.contents());
+                let log = MemDisk::with_bytes(copy.disk.bytes());
+                let identity = self.c.identity(shard);
+                let memory = self.c.memory;
+                let alone = Shard::<_, Token>::open(log, Box::new(files), &identity, memory);
+                alone_shards.push(alone.unwrap());
+                let bytes = copy.disk.bytes();
+                assert!(bytes.ends_with(&group.confirmed.concat()));
+                self.c.disks[shard] = copy.disk.clone();
+                self.c.directories[shard] = copy.directory.clone();
+            }
+            for pair in alone_shards.windows(2) {
+                assert!(pair[0].state().contents() == pair[1].state().contents());
+            }
+            self.c.epochs[shard] = *group.leaders.keys().last().unwrap();
+        }
+    }
+}
+
+#[test]
+fn copies_take_over_without_losing_a_payment() {
+    let (mut takeovers, mut stale, mut crashes, mut payments) = (0, 0, 0, 0);
+    let (mut acknowledged, mut reads, mut snapshots, mut losses) = (0, 0, 0, 0);
+    for seed in seeds(400) {
+        println!("seed {seed}"); // Shown only if the test fails.
+        let shards = 1 + seed as usize % 3;
+        let mut m = Machines::new(seed, shards, 1_000 << (seed % 6));
+        let mut payers: Vec<_> = (0..3).map(|_| Payer::new()).collect();
+        let mut auditor = Auditor::default();
+        let steps = 2_500 * shards as u64;
+        // One run in three goes on with two machines from here.
+        let loss = m.c.rng.below(3 * steps);
+        for step in 0..steps {
+            let shard = m.c.rng.below(shards as u64) as usize;
+            let i = m.c.rng.below(COPIES as u64) as usize;
+            if step == loss {
+                for shard in 0..shards {
+                    m.crash(shard, i);
+                }
+                m.lost = Some(i);
+                losses += 1;
+            }
+            match m.c.rng.below(200) {
+                0..5 => {
+                    let transaction = match m.c.rng.below(2) {
+                        0 => m.c.random_transaction(),
+                        _ => m.c.contended_transaction(),
+                    };
+                    m.c.submit(transaction);
+                }
+                5..11 => {
+                    let i = m.c.rng.below(payers.len() as u64) as usize;
+                    payers[i].act(&mut m.c, i);
+                }
+                11 => m.c.disturb(shard),
+                12..15 => auditor.act(&mut m.c),
+                15..18 => m.c.submit_read(),
+                18 if m.c.rng.below(3) == 0 => {
+                    let operations = 1 + m.c.rng.below(20);
+                    m.set_fuse(shard, i, &Countdown::new(Fault::Crash, operations));
+                }
+                19 if m.c.rng.below(8) == 0 => {
+                    // A machine stops, or once in a while all of them.
+                    let all = m.c.rng.below(6) == 0;
+                    for shard in 0..shards {
+                        for other in 0..COPIES {
+                            if all || other == i {
+                                m.crash(shard, other);
+                            }
+                        }
+                    }
+                }
+                20 if m.c.rng.below(4) == 0 => {
+                    m.cut_off = match m.cut_off {
+                        Some(_) => None,
+                        // Mostly one that leads.
+                        None => {
+                            let copies = &m.groups[shard].copies;
+                            let leader = copies.iter().position(|copy| copy.leads);
+                            leader.or(Some(i))
+                        }
+                    };
+                }
+                21..24 => m.start(shard, i),
+                // Time stands almost still on a machine that is cut off, because it is overloaded, for
+                // example. So its copies go on leading for a while after others have taken over.
+                24..60 if m.cut_off == Some(i) && m.c.rng.below(8) > 0 => {}
+                24..60 => m.tick(shard, i),
+                60..70 => {
+                    // Clients look for what the new leader has done, but ask the old one.
+                    if let Some(old) = m.old_leader(shard) {
+                        m.c.submit_read();
+                        m.step(shard, old);
+                    }
+                }
+                _ => m.step(shard, i),
+            }
+        }
+        m.settle();
+        // From here on, one copy of each shard goes on alone, and is checked like any other.
+        let c = &mut m.c;
+        c.start().unwrap();
+        c.settle();
+        c.check_settled();
+        snapshots += auditor.check(c);
+        c.check_cuts();
+        takeovers += m.takeovers;
+        stale += m.stale;
+        crashes += m.crashes;
+        payments += payers.iter().map(|p| p.payments).sum::<usize>();
+        acknowledged += m.c.acknowledged.len();
+        reads += m.c.reads.load(Ordering::Relaxed);
+    }
+    println!("{takeovers} takeovers, {stale} while the old leader still thought it led");
+    println!("{crashes} crashes, {losses} machines lost, {payments} payments passed on");
+    println!("{acknowledged} transfers, {reads} reads, {snapshots} scans of a shard");
+    // Guards against a change that quietly stops this from testing anything.
+    assert!(takeovers > 1_500 && stale > 70 && crashes > 3_000 && losses > 60);
+    assert!(payments > 1_500 && acknowledged > 8_000 && reads > 10_000 && snapshots > 1_500);
+}
+
+impl Machines {
+    /// Lets some copies of a shard go on until the shard has another leader than `old`.
+    fn elect(&mut self, shard: usize, copies: &[usize], old: Option<usize>) -> usize {
+        for _ in 0..10_000 {
+            for i in copies {
+                self.start(shard, *i);
+                self.tick(shard, *i);
+                self.step(shard, *i);
+            }
+            let mut leaders = copies
+                .iter()
+                .filter(|i| self.groups[shard].copies[**i].leads);
+            if let Some(leader) = leaders.find(|i| Some(**i) != old) {
+                return *leader;
+            }
+        }
+        panic!("nobody leads");
+    }
+}
+
+/// Its clock has stopped, so it can't notice by itself that it was replaced.
+#[test]
+fn a_replaced_leader_says_nothing() {
+    for seed in 0..20 {
+        let mut m = Machines::new(seed, 2, 1 << 20);
+        let old = m.elect(0, &[0, 1, 2], None);
+        while m.groups[0].copies[old]
+            .replica
+            .as_mut()
+            .unwrap()
+            .shard()
+            .is_none()
+        {
+            m.step(0, old);
+            m.elect(0, &[0, 1, 2], None);
+        }
+        m.cut_off = Some(old);
+        let others: Vec<_> = (0..COPIES).filter(|i| *i != old).collect();
+        m.elect(0, &others, Some(old));
+
+        // The new leader makes a payment.
+        let transfer = Transfer {
+            id: transfer_id(0, 9),
+            debit: account(0, 0),
+            credit: account(0, 1),
+            amount: 10,
+        };
+        m.c.submit(one(transfer));
+        while !m.c.unanswered.is_empty() {
+            m.elect(0, &others, Some(old));
+        }
+        assert!(m.c.acknowledged.contains_key(&transfer.id));
+
+        let told = Arc::new(AtomicUsize::new(0));
+        let tell = || {
+            let told = Arc::clone(&told);
+            move || _ = told.fetch_add(1, Ordering::Relaxed)
+        };
+        let (clock, end, read) = (tell(), tell(), tell());
+        let questions = [
+            Input::Clock(Box::new(move |_| clock())),
+            Input::End {
+                at: 0,
+                tell: Box::new(move |_| end()),
+            },
+            Input::Read {
+                scope: Scope::Transfer(transfer.id),
+                run: Box::new(move |_, _| {
+                    read();
+                    None
+                }),
+            },
+            Input::Peer {
+                from: ShardId(1),
+                at: 1,
+                message: PeerMessage::Query { hold: 1 },
+            },
+        ];
+        let replica = m.groups[0].copies[old].replica.as_mut().unwrap();
+        assert!(replica.shard().is_some(), "it still thinks that it leads");
+        // Half of the time there is something for the log, too.
+        if seed % 2 == 0 {
+            replica.handle(questions, 5_000).unwrap();
+        } else {
+            let deposit = open_account(account(0, 50), BalanceLimit::None);
+            replica
+                .handle(questions.into_iter().chain([deposit]), 5_000)
+                .unwrap();
+        }
+        m.c.inboxes[1].clear();
+        for _ in 0..100 {
+            m.step(0, old);
+        }
+        // Nor does it say anything once it hears of the new leader.
+        m.cut_off = None;
+        while m.groups[0].copies[old].leads {
+            m.elect(0, &[0, 1, 2], Some(old));
+        }
+        assert_eq!(told.load(Ordering::Relaxed), 0);
+        assert!(m.c.inboxes[1].is_empty());
+        m.settle();
+    }
+}
+
+#[test]
+fn nobody_gets_a_second_vote_in_a_term() {
+    let mut m = Machines::new(1, 1, 1 << 20);
+    let mut ask = |from: u64| {
+        let mut message = Message {
+            from,
+            to: 1,
+            term: 9,
+            log_term: 9,
+            index: 1_000,
+            ..Message::default()
+        };
+        message.set_msg_type(MessageType::MsgRequestVote);
+        let replica = m.groups[0].copies[0].replica.as_mut().unwrap();
+        replica.receive(message).unwrap();
+        let mut answers = Vec::new();
+        replica.run(|answer| answers.push(answer)).unwrap();
+        m.crash(0, 0);
+        m.start(0, 0);
+        assert_eq!(answers.len(), 1);
+        assert_eq!((answers[0].to, answers[0].term), (from, 9));
+        !answers[0].reject
+    };
+    assert!(ask(2));
+    assert!(!ask(3), "it forgot its vote");
+    assert!(ask(2), "the first answer may have been lost");
+}
+
+/// Damage to the end of a log looks like a crash in the middle of a write, so the frame is dropped.
+#[test]
+fn a_copy_that_has_lost_a_confirmed_frame_stops() {
+    let mut m = Machines::new(3, 1, 1 << 20);
+    let leader = m.elect(0, &[0, 1, 2], None);
+    while !m.is_settled() {
+        m.elect(0, &[0, 1, 2], None);
+    }
+    let i = (leader + 1) % COPIES;
+    let copy = &mut m.groups[0].copies[i];
+    let replica = copy.replica.take().unwrap();
+    let count = replica.frame_count();
+    let last = replica.frame(count).len();
+    drop(replica);
+    copy.disk.cut(copy.disk.bytes().len() - last);
+    m.start(0, i);
+
+    let replica = m.groups[0].copies[i].replica.as_mut().unwrap();
+    assert_eq!(replica.frame_count(), count - 1);
+    let mut message = Message {
+        from: leader as u64 + 1,
+        to: i as u64 + 1,
+        term: replica.term_and_vote().0,
+        commit: count,
+        ..Message::default()
+    };
+    message.set_msg_type(MessageType::MsgHeartbeat);
+    let earlier = Message {
+        term: message.term - 1,
+        ..message.clone()
+    };
+    replica.receive(earlier).unwrap();
+    let result = replica.receive(message);
+    assert!(matches!(result, Err(StorageError::Corrupt(_))));
+}

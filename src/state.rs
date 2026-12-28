@@ -788,6 +788,7 @@ impl State {
                 self.attempts = self.attempts.max(*until);
                 Ok(())
             }
+            Record::Leader => Ok(()),
         }
     }
 

@@ -35,7 +35,9 @@ use crate::cluster::{Cluster, RestorePoint};
 use crate::ledger::{
     self, Ledger, MANIFEST_SHARD, log_path, memory_per_shard, open_shard, storage_error,
 };
-use crate::log::{Chain, FILE_HEADER_LEN, Log, LogIdentity, LogPosition, MAX_PAYLOAD, Replay};
+use crate::log::{
+    Chain, FILE_HEADER_LEN, Ignore, Log, LogIdentity, LogPosition, MAX_PAYLOAD, Replay,
+};
 use crate::question::{Answer, Question};
 use crate::record::{Entry, Lsn, take};
 use crate::sql::value::{Type, Value};
@@ -436,15 +438,6 @@ fn not_its_continuation(shard: ShardId, is_update: bool, e: StorageError) -> Err
         false => "",
     };
     fail(format!("can't copy shard {}: {e}{hint}", shard.0))
-}
-
-/// Only checks that the records can be read.
-struct Ignore;
-
-impl Replay for Ignore {
-    fn record(&mut self, _: Lsn, _: &Entry) -> Result<(), StorageError> {
-        Ok(())
-    }
 }
 
 /// A backup that [`Ledger::back_up`] has made. It can become a new ledger, on one machine or as a
