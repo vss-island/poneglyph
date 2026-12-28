@@ -597,8 +597,9 @@ mod tests {
 
     use super::*;
     use crate::numbers::{AttemptNumber, RowPlace, TableNumber};
+    use crate::record::LoggedWrite;
     use crate::sim::MemDisk;
-    use crate::types::{RowKey, Write};
+    use crate::types::RowKey;
 
     const ID: LogIdentity = LogIdentity {
         database: 42,
@@ -617,14 +618,14 @@ mod tests {
         }
     }
 
-    fn insert_row(value: impl Into<Arc<[u8]>>) -> Write {
+    fn insert_row(value: impl Into<Arc<[u8]>>) -> LoggedWrite {
         let key = RowKey {
             table: TableNumber::new(0),
             place: RowPlace::new(0),
             key: [1].into(),
         };
         let value = value.into();
-        Write::InsertRow { key, value }
+        LoggedWrite::InsertRow { key, value }
     }
 
     fn open(bytes: Vec<u8>) -> Result<(Vec<Entry>, MemDisk), StorageError> {

@@ -44,12 +44,36 @@ impl Key {
     }
 }
 
+/// What a shard logs and holds for a [`Write`]. It says exactly what to do, so that replaying the log
+/// always has the same result. A [`Write::Update`] becomes a [`Self::ChangeRow`] or a [`Self::Add`], and
+/// all others stay as they are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LoggedWrite {
+    /// See [`Write::InsertRow`].
+    InsertRow { key: RowKey, value: Arc<[u8]> },
+    /// See [`Write::ChangeRow`].
+    ChangeRow {
+        key: RowKey,
+        expected: Option<Time>,
+        value: Option<Arc<[u8]>>,
+    },
+    /// Adds to numbers in the row that is there when the transaction is posted.
+    Add {
+        key: RowKey,
+        additions: Vec<Addition>,
+    },
+    /// See [`Write::CreateTable`].
+    CreateTable {
+        name: Arc<str>,
+        definition: Arc<[u8]>,
+    },
+}
+
 impl Write {
     pub fn key(&self) -> Key {
         match self {
             Self::InsertRow { key, .. }
             | Self::ChangeRow { key, .. }
-            | Self::Add { key, .. }
             | Self::Update { key, .. } => Key::Row(key.clone()),
             Self::CreateTable { name, .. } => Key::Table(name.clone()),
         }
@@ -58,27 +82,61 @@ impl Write {
     /// The bytes that the write takes in a record. For a [`Write::Update`], which is never in one, only
     /// about what it takes in a message.
     pub fn encoded_len(&self) -> usize {
-        1 + match self {
-            Self::InsertRow { key, value } => 14 + key.key.len() + value.len(),
+        match self {
+            Self::InsertRow { key, value } => len_of_insert(key, value),
             Self::ChangeRow {
                 key,
                 expected,
                 value,
-            } => {
-                let value = value.as_ref().map_or(0, |value| 4 + value.len());
-                12 + key.key.len() + expected.map_or(0, |_| 8) + value
+            } => len_of_change(key, *expected, value.as_deref()),
+            Self::Update { key, steps } => 15 + key.key.len() + 4 * steps.len(),
+            Self::CreateTable { name, definition } => len_of_table(name, definition),
+        }
+    }
+}
+
+impl LoggedWrite {
+    pub fn key(&self) -> Key {
+        match self {
+            Self::InsertRow { key, .. } | Self::ChangeRow { key, .. } | Self::Add { key, .. } => {
+                Key::Row(key.clone())
             }
+            Self::CreateTable { name, .. } => Key::Table(name.clone()),
+        }
+    }
+
+    /// The bytes that the write takes in a record.
+    pub fn encoded_len(&self) -> usize {
+        match self {
+            Self::InsertRow { key, value } => len_of_insert(key, value),
+            Self::ChangeRow {
+                key,
+                expected,
+                value,
+            } => len_of_change(key, *expected, value.as_deref()),
             Self::Add { key, additions } => {
                 let mut values = Vec::new();
                 for addition in additions {
                     put_addition(&mut values, addition);
                 }
-                14 + key.key.len() + values.len()
+                15 + key.key.len() + values.len()
             }
-            Self::Update { key, steps } => 14 + key.key.len() + 4 * steps.len(),
-            Self::CreateTable { name, definition } => 8 + name.len() + definition.len(),
+            Self::CreateTable { name, definition } => len_of_table(name, definition),
         }
     }
+}
+
+fn len_of_insert(key: &RowKey, value: &[u8]) -> usize {
+    15 + key.key.len() + value.len()
+}
+
+fn len_of_change(key: &RowKey, expected: Option<Time>, value: Option<&[u8]>) -> usize {
+    let value = value.map_or(0, |value| 4 + value.len());
+    13 + key.key.len() + expected.map_or(0, |_| 8) + value
+}
+
+fn len_of_table(name: &str, definition: &[u8]) -> usize {
+    9 + name.len() + definition.len()
 }
 
 /// A record with its timestamp.
@@ -113,20 +171,20 @@ impl Entry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Record {
     /// A transaction that needs no other shard.
-    Applied { writes: Vec<Write> },
+    Applied { writes: Vec<LoggedWrite> },
     /// Held on the coordinating shard, whose part can be empty. This record's position is the number
     /// of the attempt. The participants are the other shards.
     ///
     /// Only older versions wrote this and the next two about such a hold. It is in memory now.
     Prepared {
         participants: Vec<ShardId>,
-        writes: Vec<Write>,
+        writes: Vec<LoggedWrite>,
     },
     /// Held on a participant. `prepared_at` is when the coordinator started the attempt.
     Held {
         attempt: Attempt,
         prepared_at: Time,
-        writes: Vec<Write>,
+        writes: Vec<LoggedWrite>,
     },
     /// The final decision to make the changes, which also makes the coordinator's part. This
     /// record's timestamp is the posting time of the whole transaction.
@@ -147,7 +205,7 @@ pub(crate) enum Record {
     /// decision against the changes.
     Decided {
         attempt: AttemptNumber,
-        writes: Vec<Write>,
+        writes: Vec<LoggedWrite>,
     },
     /// Attempts of this shard may have had any number below `until`. After a restart it goes on from
     /// there. A number that was used twice could make a participant post the wrong transaction.
@@ -211,7 +269,7 @@ impl Copies {
 
 impl Record {
     /// The changes that are written down in this record, whether or not they are made.
-    pub fn writes(&self) -> &[Write] {
+    pub fn writes(&self) -> &[LoggedWrite] {
         match self {
             Self::Applied { writes }
             | Self::Prepared { writes, .. }
@@ -344,22 +402,21 @@ impl Record {
     }
 }
 
-pub(crate) fn put_writes(out: &mut Vec<u8>, writes: &[Write]) {
+pub(crate) fn put_writes(out: &mut Vec<u8>, writes: &[LoggedWrite]) {
     out.extend((writes.len() as u32).to_le_bytes());
     for write in writes {
         match write {
-            Write::InsertRow { key, value } => {
+            LoggedWrite::InsertRow { key, value } => {
                 out.push(3);
                 put_row_key(out, key);
                 put_bytes(out, value);
             }
-            Write::CreateTable { name, definition } => {
+            LoggedWrite::CreateTable { name, definition } => {
                 out.push(4);
                 put_bytes(out, name.as_bytes());
                 put_bytes(out, definition);
             }
-            Write::Update { .. } => unreachable!("the shard has worked it out"),
-            Write::Add { key, additions } => {
+            LoggedWrite::Add { key, additions } => {
                 out.push(6);
                 put_row_key(out, key);
                 out.extend((additions.len() as u32).to_le_bytes());
@@ -367,7 +424,7 @@ pub(crate) fn put_writes(out: &mut Vec<u8>, writes: &[Write]) {
                     put_addition(out, addition);
                 }
             }
-            Write::ChangeRow {
+            LoggedWrite::ChangeRow {
                 key,
                 expected,
                 value,
@@ -385,22 +442,22 @@ pub(crate) fn put_writes(out: &mut Vec<u8>, writes: &[Write]) {
     }
 }
 
-pub(crate) fn take_writes(input: &mut &[u8]) -> Option<Vec<Write>> {
+pub(crate) fn take_writes(input: &mut &[u8]) -> Option<Vec<LoggedWrite>> {
     let count = u32::from_le_bytes(take(input)?);
     // A wrong count runs out of input before it can use much memory.
     let mut writes = Vec::new();
     for _ in 0..count {
         writes.push(match take(input)? {
             // 1 and 2 were accounts and transfers, which older versions had built in.
-            [3] => Write::InsertRow {
+            [3] => LoggedWrite::InsertRow {
                 key: take_row_key(input)?,
                 value: take_bytes(input)?.into(),
             },
-            [4] => Write::CreateTable {
+            [4] => LoggedWrite::CreateTable {
                 name: std::str::from_utf8(take_bytes(input)?).ok()?.into(),
                 definition: take_bytes(input)?.into(),
             },
-            [5] => Write::ChangeRow {
+            [5] => LoggedWrite::ChangeRow {
                 key: take_row_key(input)?,
                 expected: match take(input)? {
                     [0] => None,
@@ -417,7 +474,7 @@ pub(crate) fn take_writes(input: &mut &[u8]) -> Option<Vec<Write>> {
                 let key = take_row_key(input)?;
                 let count = u32::from_le_bytes(take(input)?);
                 let additions = (0..count).map(|_| take_addition(input));
-                Write::Add {
+                LoggedWrite::Add {
                     key,
                     additions: additions.collect::<Option<_>>()?,
                 }
@@ -509,7 +566,7 @@ mod tests {
             place: RowPlace::new(65_535),
             key: [1, 2, 3].into(),
         };
-        let changed = |expected, value| Write::ChangeRow {
+        let changed = |expected, value| LoggedWrite::ChangeRow {
             key: key.clone(),
             expected,
             value,
@@ -519,7 +576,7 @@ mod tests {
             changed(Some(Time::new(1)), None),
             changed(None, Some([].into())),
             changed(None, None),
-            Write::Add {
+            LoggedWrite::Add {
                 key: key.clone(),
                 additions: vec![
                     Addition {
@@ -536,11 +593,11 @@ mod tests {
                     },
                 ],
             },
-            Write::InsertRow {
+            LoggedWrite::InsertRow {
                 key: key.clone(),
                 value: [].into(),
             },
-            Write::CreateTable {
+            LoggedWrite::CreateTable {
                 name: "número".into(),
                 definition: [9; 300].into(),
             },

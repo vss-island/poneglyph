@@ -18,12 +18,12 @@ use crate::log::{LogIdentity, LogPosition, Replay};
 use crate::numbers::{AttemptNumber, Lsn, ShardCount, TableNumber, Time};
 use crate::old_rows::OldRows;
 use crate::record::{
-    Attempt, Entry, Key, Record, put_attempt, put_bytes, put_writes, take, take_attempt,
-    take_bytes, take_writes,
+    Attempt, Entry, Key, LoggedWrite, Record, put_attempt, put_bytes, put_writes, take,
+    take_attempt, take_bytes, take_writes,
 };
 use crate::shard::MAX_TRANSACTION;
 use crate::sql::addition::{Addition, add_to, additions, load_row};
-use crate::sql::change::work_out;
+use crate::sql::change::{Step, work_out};
 use crate::storage::{Directory, StorageError};
 use crate::store::{Checkpoint, Direction, Scan, Store};
 use crate::types::{Duplicate, Reject, RowKey, RowRange, ShardId, Steps, Write};
@@ -37,7 +37,7 @@ pub(crate) struct Hold {
     pub prepared_at: Time,
     /// The same for this shard's hold. The transaction can only be posted later.
     pub held_at: Time,
-    pub writes: Vec<Write>,
+    pub writes: Vec<LoggedWrite>,
     /// Whether the log has this hold. If not, this shard coordinates, and a restart calls it off.
     pub is_logged: bool,
 }
@@ -433,7 +433,7 @@ impl State {
         &mut self,
         part: &[(usize, Write)],
         steps: &Steps,
-    ) -> Result<Result<(Checked, Vec<Write>), Problem>, StorageError> {
+    ) -> Result<Result<(Checked, Vec<LoggedWrite>), Problem>, StorageError> {
         let mut checked = Checked::default();
         let mut writes = Vec::with_capacity(part.len());
         let mut size = 0;
@@ -444,53 +444,48 @@ impl State {
             if let (Key::Row(_), Some(attempt)) = (write.key(), holder) {
                 return Ok(Err(Problem::HeldBy(attempt)));
             }
-            if let Write::Update { key, steps: own } = write {
-                let steps = own
-                    .iter()
-                    .map(|number| steps.get(number).map(|step| &**step));
-                let found = self.row(key)?;
-                let additions = found.as_ref().and_then(|row| {
-                    let row = load_row(&row.value)?;
-                    let additions = additions(steps.clone(), &row)?;
-                    let adders = self.adders.get(key);
-                    let fits =
-                        !adders.is_some_and(Adders::is_closed) && fits(adders, &row, &additions);
-                    fits.then_some(additions)
-                });
-                let change = if let Some(additions) = additions {
-                    let key = key.clone();
-                    Write::Add { key, additions }
-                } else if let Some(attempt) = self.wait_for_adders(key) {
-                    return Ok(Err(Problem::HeldBy(attempt)));
-                } else {
-                    let changed = found.and_then(|row| {
-                        let value = work_out(steps, &row.value, row.posted_at)?;
-                        Some((value, row))
-                    });
-                    let Some((value, row)) = changed else {
-                        return Ok(Err(Problem::Rejected(index, Reject::RowChanged(index))));
+            let write = match write {
+                Write::Update { key, steps: own } => {
+                    let own = own
+                        .iter()
+                        .map(|number| steps.get(number).map(|step| &**step));
+                    let change = match self.logged_update(index, key, own)? {
+                        Ok(change) => change,
+                        Err(problem) => return Ok(Err(problem)),
                     };
-                    Write::ChangeRow {
-                        key: key.clone(),
-                        expected: Some(row.posted_at),
-                        value,
+                    // Only here is it known how large the row gets.
+                    size += change.encoded_len();
+                    if size > MAX_TRANSACTION {
+                        let reject = Reject::TransactionTooLarge;
+                        return Ok(Err(Problem::Rejected(index, reject)));
                     }
-                };
-                // Only here is it known how large the row gets.
-                size += change.encoded_len();
-                if size > MAX_TRANSACTION {
-                    let reject = Reject::TransactionTooLarge;
-                    return Ok(Err(Problem::Rejected(index, reject)));
+                    writes.push(change);
+                    continue;
                 }
-                writes.push(change);
-                continue;
-            }
+                Write::InsertRow { key, value } => LoggedWrite::InsertRow {
+                    key: key.clone(),
+                    value: value.clone(),
+                },
+                Write::ChangeRow {
+                    key,
+                    expected,
+                    value,
+                } => LoggedWrite::ChangeRow {
+                    key: key.clone(),
+                    expected: *expected,
+                    value: value.clone(),
+                },
+                Write::CreateTable { name, definition } => LoggedWrite::CreateTable {
+                    name: name.clone(),
+                    definition: definition.clone(),
+                },
+            };
             if let Key::Row(key) = &write.key()
                 && let Some(attempt) = self.wait_for_adders(key)
             {
                 return Ok(Err(Problem::HeldBy(attempt)));
             }
-            match self.existing(index, write)? {
+            match self.existing(index, &write)? {
                 Ok(None) => {}
                 Ok(Some(posted_at)) => {
                     checked.duplicates.push(Duplicate { index, posted_at });
@@ -502,13 +497,50 @@ impl State {
                 return Ok(Err(Problem::HeldBy(attempt)));
             }
             size += write.encoded_len();
-            writes.push(write.clone());
+            writes.push(write);
         }
         if size > MAX_TRANSACTION {
             let (index, _) = part[0];
             return Ok(Err(Problem::Rejected(index, Reject::TransactionTooLarge)));
         }
         Ok(Ok((checked, writes)))
+    }
+
+    /// Works out what an update does to the row that is there now. `steps` has `None` for a step that is
+    /// missing. `index` is its place in the transaction.
+    fn logged_update<'a>(
+        &mut self,
+        index: usize,
+        key: &RowKey,
+        steps: impl Iterator<Item = Option<&'a Step>> + Clone,
+    ) -> Result<Result<LoggedWrite, Problem>, StorageError> {
+        let found = self.row(key)?;
+        let additions = found.as_ref().and_then(|row| {
+            let row = load_row(&row.value)?;
+            let additions = additions(steps.clone(), &row)?;
+            let adders = self.adders.get(key);
+            let fits = !adders.is_some_and(Adders::is_closed) && fits(adders, &row, &additions);
+            fits.then_some(additions)
+        });
+        if let Some(additions) = additions {
+            let key = key.clone();
+            return Ok(Ok(LoggedWrite::Add { key, additions }));
+        }
+        if let Some(attempt) = self.wait_for_adders(key) {
+            return Ok(Err(Problem::HeldBy(attempt)));
+        }
+        let changed = found.and_then(|row| {
+            let value = work_out(steps, &row.value, row.posted_at)?;
+            Some((value, row))
+        });
+        Ok(match changed {
+            Some((value, row)) => Ok(LoggedWrite::ChangeRow {
+                key: key.clone(),
+                expected: Some(row.posted_at),
+                value,
+            }),
+            None => Err(Problem::Rejected(index, Reject::RowChanged(index))),
+        })
     }
 
     /// The last of the holds that add to a row, if there are any. Makes sure that there won't be more.
@@ -523,24 +555,23 @@ impl State {
     fn existing(
         &self,
         index: usize,
-        write: &Write,
+        write: &LoggedWrite,
     ) -> Result<Result<Option<Time>, Reject>, StorageError> {
         Ok(match write {
             // What a row or a table contains is up to the SQL layer. Here only the key counts.
-            Write::InsertRow { key, .. } => Ok(self.row(key)?.map(|r| r.posted_at)),
-            Write::ChangeRow { key, expected, .. } => {
+            LoggedWrite::InsertRow { key, .. } => Ok(self.row(key)?.map(|r| r.posted_at)),
+            LoggedWrite::ChangeRow { key, expected, .. } => {
                 match (self.row(key)?.map(|r| r.posted_at), expected) {
                     (found, expected) if found == *expected => Ok(None),
                     (_, None) => Err(Reject::AlreadyExists(index)),
                     (_, Some(_)) => Err(Reject::RowChanged(index)),
                 }
             }
-            Write::Add { key, .. } => match self.row(key)? {
+            LoggedWrite::Add { key, .. } => match self.row(key)? {
                 Some(_) => Ok(None),
                 None => Err(Reject::RowChanged(index)),
             },
-            Write::Update { .. } => unreachable!("it has been worked out"),
-            Write::CreateTable { name, .. } => {
+            LoggedWrite::CreateTable { name, .. } => {
                 let table = self.tables.iter().find(|t| t.name == *name);
                 Ok(table.map(|t| t.posted_at))
             }
@@ -630,17 +661,17 @@ impl State {
         }
     }
 
-    fn write_all(&mut self, writes: &[Write], at: Time) -> Result<(), Wrong> {
+    fn write_all(&mut self, writes: &[LoggedWrite], at: Time) -> Result<(), Wrong> {
         for write in writes {
             if write.key().shard(self.shard_count) != self.shard {
                 return Err(format!("{:?} belongs to another shard", write.key()).into());
             }
             let replaced = match write {
-                Write::InsertRow { key, value } => {
+                LoggedWrite::InsertRow { key, value } => {
                     let value = entry::encode_row(at, value);
                     self.store.put(&entry::row_key(key), &value)
                 }
-                Write::ChangeRow {
+                LoggedWrite::ChangeRow {
                     key,
                     expected,
                     value,
@@ -663,12 +694,11 @@ impl State {
                     }
                     false
                 }
-                Write::Add { key, additions } => {
+                LoggedWrite::Add { key, additions } => {
                     self.add(key, additions, at)?;
                     false
                 }
-                Write::Update { .. } => unreachable!("the shard has worked it out"),
-                Write::CreateTable { name, definition } => {
+                LoggedWrite::CreateTable { name, definition } => {
                     let known = self.tables.iter().any(|t| t.name == *name);
                     self.tables.push(Table {
                         name: name.clone(),
@@ -710,7 +740,7 @@ impl State {
 
     fn add_hold(&mut self, attempt: Attempt, hold: Hold) -> Result<(), String> {
         for write in &hold.writes {
-            let is_new = if let Write::Add { key, additions } = write {
+            let is_new = if let LoggedWrite::Add { key, additions } = write {
                 let is_free = !self.held_keys.contains_key(&write.key());
                 let adders = self.adders.entry(key.clone()).or_default();
                 if attempt.coordinator != self.shard {
@@ -741,7 +771,7 @@ impl State {
             .ok_or_else(|| format!("there is no open hold for {attempt:?}"))?;
         self.adding.remove(&(hold.held_at, attempt));
         for write in &hold.writes {
-            let Write::Add { key, additions } = write else {
+            let LoggedWrite::Add { key, additions } = write else {
                 self.held_keys.remove(&write.key());
                 continue;
             };
@@ -847,7 +877,7 @@ impl Replay for State {
         for write in writes {
             if !matches!(self.existing(0, write)?, Ok(None)) {
                 let problem = match write {
-                    Write::ChangeRow { .. } => "is not what a change of it expects",
+                    LoggedWrite::ChangeRow { .. } => "is not what a change of it expects",
                     _ => "was written twice",
                 };
                 let message = format!("{:?} {problem}", write.key());
@@ -919,24 +949,24 @@ mod tests {
             place: RowPlace::new(place),
             key: [1].into(),
         };
-        let insert = |place| Write::InsertRow {
+        let insert = |place| LoggedWrite::InsertRow {
             key: key(place),
             value: [1].into(),
         };
-        let change = |expected: Option<u64>, value: Option<Arc<[u8]>>| Write::ChangeRow {
+        let change = |expected: Option<u64>, value: Option<Arc<[u8]>>| LoggedWrite::ChangeRow {
             key: key(0),
             expected: expected.map(Time::new),
             value,
         };
-        let table = || Write::CreateTable {
+        let table = || LoggedWrite::CreateTable {
             name: "orders".into(),
             definition: [].into(),
         };
         let row = || Some([1].into());
-        let applied = |write: Write| Record::Applied {
+        let applied = |write: LoggedWrite| Record::Applied {
             writes: vec![write],
         };
-        let prepared = |write: Write| Record::Prepared {
+        let prepared = |write: LoggedWrite| Record::Prepared {
             participants: vec![ShardId(1)],
             writes: vec![write],
         };
