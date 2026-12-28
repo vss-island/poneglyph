@@ -1,0 +1,294 @@
+//! The tables in FROM, and how they are joined.
+
+use sqlparser::ast::{self, Expr as Ast, Ident, SetExpr, TableFactor};
+
+use super::{JoinKind, Joined, blank_query, unsupported_clause};
+use crate::sql::bind::{Binder, Found, Item, Merged, NamedTable, Scope, name_of, split_name};
+use crate::sql::catalog::{Catalog, Relation};
+use crate::sql::error::{SqlError, code};
+use crate::sql::expr::{CompareOp, Expr};
+use crate::sql::value::Type;
+
+/// More tables than this can't be joined, because handling a join takes stack space for each.
+pub(super) const MAX_TABLES: usize = 100;
+
+/// The tables in FROM, how they are joined, and the names of their columns.
+type Tables = (Vec<Relation>, Option<Joined>, Scope);
+
+/// Finds the tables in FROM, how they are joined, and the names of their columns.
+pub(super) fn plan_from(
+    from: &[ast::TableWithJoins],
+    catalog: &Catalog,
+    params: &mut Vec<Option<Type>>,
+) -> Result<Tables, SqlError> {
+    let mut tables: Vec<Relation> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    let mut first = 0;
+    let mut add = |relation: &TableFactor| {
+        let (table, name) = plan_table(relation, catalog)?;
+        if names.contains(&name) {
+            let message = format!("table name \"{name}\" specified more than once");
+            return Err(SqlError::new(code::DUPLICATE_ALIAS, message));
+        }
+        if names.len() == MAX_TABLES {
+            let message = format!("a query can use at most {MAX_TABLES} tables");
+            return Err(SqlError::new(code::TOO_COMPLEX, message));
+        }
+        names.push(name.clone());
+        let index = tables.len();
+        let named = NamedTable {
+            name,
+            table: table.clone(),
+            first,
+        };
+        first += table.columns().len();
+        tables.push(table);
+        Ok((Joined::Table(index), named))
+    };
+    let mut items = Vec::new();
+    let mut all: Option<Joined> = None;
+    for item in from {
+        let (mut joined, table) = add(&item.relation)?;
+        let mut names = Item {
+            tables: vec![table],
+            merged: Vec::new(),
+        };
+        for join in &item.joins {
+            let (right, table) = add(&join.relation)?;
+            let (kind, on) = plan_join(join, &mut names, table, params)?;
+            joined = Joined::Join {
+                kind,
+                left: Box::new(joined),
+                right: Box::new(right),
+                on,
+            };
+        }
+        items.push(names);
+        all = Some(match all {
+            None => joined,
+            Some(left) => Joined::Join {
+                kind: JoinKind::Inner,
+                left: Box::new(left),
+                right: Box::new(joined),
+                on: None,
+            },
+        });
+    }
+    Ok((tables, all, Scope::new(items)))
+}
+
+/// Adds a table to those that it is joined with. Returns the condition.
+fn plan_join(
+    join: &ast::Join,
+    names: &mut Item,
+    table: NamedTable,
+    params: &mut Vec<Option<Type>>,
+) -> Result<(JoinKind, Option<Expr>), SqlError> {
+    use ast::JoinOperator as Op;
+    let (kind, constraint) = match &join.join_operator {
+        Op::Join(c) | Op::Inner(c) => (JoinKind::Inner, c),
+        Op::Left(c) | Op::LeftOuter(c) => (JoinKind::Left, c),
+        Op::Right(c) | Op::RightOuter(c) => (JoinKind::Right, c),
+        Op::FullOuter(c) => (JoinKind::Full, c),
+        Op::CrossJoin(ast::JoinConstraint::None) => {
+            names.tables.push(table);
+            return Ok((JoinKind::Inner, None));
+        }
+        _ => return Err(unsupported_clause(join)),
+    };
+    if join.global {
+        return Err(unsupported_clause(join));
+    }
+    let columns = match constraint {
+        ast::JoinConstraint::On(condition) => {
+            names.tables.push(table);
+            // It can use the tables that are joined here, but not others in FROM.
+            let mut binder = Binder {
+                params,
+                scope: Scope::new(vec![names.clone()]),
+                grouping: None,
+            };
+            let on = binder.bind_condition(condition, "JOIN/ON")?;
+            return Ok((kind, Some(on)));
+        }
+        ast::JoinConstraint::Using(columns) => columns,
+        ast::JoinConstraint::Natural => {
+            return Err(SqlError::unsupported("NATURAL JOIN").hint("Use JOIN … USING."));
+        }
+        ast::JoinConstraint::UsingAlias(..) => return Err(unsupported_clause(join)),
+        ast::JoinConstraint::None => {
+            return Err(SqlError::new(code::SYNTAX, "a JOIN needs ON or USING"));
+        }
+    };
+
+    let mut on: Option<Expr> = None;
+    let mut merged: Vec<Merged> = Vec::new();
+    for column in columns {
+        let (None, name) = split_name(column)? else {
+            return Err(unsupported_clause(join));
+        };
+        if merged.iter().any(|m| m.name == name) {
+            let message = format!("column name \"{name}\" appears more than once in USING clause");
+            return Err(SqlError::new(code::DUPLICATE_COLUMN, message));
+        }
+        let missing = |side: &str| {
+            let message = format!(
+                "column \"{name}\" specified in USING clause does not exist in {side} table"
+            );
+            SqlError::new(code::NO_COLUMN, message)
+        };
+        let mut found = names.find(&name);
+        let (left, size, mut hidden) = match found.next().ok_or_else(|| missing("left"))? {
+            Found::Merged(m) => (m.value.clone(), m.size, Vec::new()),
+            Found::Column(t, index) => (qualified(&t.name, &name), 1, vec![t.first + index]),
+        };
+        if found.next().is_some() {
+            let message =
+                format!("common column name \"{name}\" appears more than once in left table");
+            return Err(SqlError::new(code::AMBIGUOUS, message));
+        }
+        drop(found);
+        let index = table.table.column(&name).ok_or_else(|| missing("right"))?;
+        hidden.push(table.first + index);
+        // What an earlier USING has merged is part of the new column.
+        hidden.extend(
+            names
+                .merged
+                .iter()
+                .filter(|m| m.name == name)
+                .flat_map(|m| m.hidden.clone()),
+        );
+        let right = qualified(&table.name, &name);
+
+        let mut both = names.clone();
+        both.tables.push(table.clone());
+        let mut binder = Binder {
+            params,
+            scope: Scope::new(vec![both]),
+            grouping: None,
+        };
+        let sides = vec![binder.bind(&left)?, binder.bind(&right)?];
+        let types = [sides[0].ty, sides[1].ty];
+        let (sides, ty) = binder.unify(sides, "JOIN/USING")?;
+        let [a, b] = <[Expr; 2]>::try_from(sides).expect("two went in");
+        let same = Expr::Compare(CompareOp::Equal, Box::new(a), Box::new(b));
+        on = Some(match on {
+            None => same,
+            Some(on) => Expr::And(Box::new(on), Box::new(same)),
+        });
+        let [left, right] = [(left, types[0]), (right, types[1])]
+            .map(|(e, from)| if from == Some(ty) { e } else { cast_to(e, ty) });
+        merged.push(Merged {
+            name,
+            value: match kind {
+                // Equal numbers can look different, such as 1 and 1.00. Postgres shows the one that
+                // has the type already.
+                JoinKind::Inner if types[0] != Some(ty) && types[1] == Some(ty) => right,
+                JoinKind::Inner | JoinKind::Left => left,
+                JoinKind::Right => right,
+                JoinKind::Full => coalesce(left, right),
+            },
+            size: match kind {
+                JoinKind::Full => size + 1,
+                _ => size,
+            },
+            hidden,
+        });
+    }
+    names.tables.push(table);
+    names
+        .merged
+        .retain(|old| merged.iter().all(|new| new.name != old.name));
+    merged.append(&mut names.merged);
+    names.merged = merged;
+    Ok((kind, on))
+}
+
+pub(super) fn qualified(table: &str, column: &str) -> Ast {
+    let names = [table, column].map(|name| Ident::with_quote('"', name));
+    Ast::CompoundIdentifier(names.into())
+}
+
+/// Different types only fit together if they are numbers.
+fn cast_to(e: Ast, ty: Type) -> Ast {
+    Ast::Cast {
+        kind: ast::CastKind::Cast,
+        expr: Box::new(e),
+        data_type: match ty {
+            Type::Int4 => ast::DataType::Integer(None),
+            Type::Int8 => ast::DataType::BigInt(None),
+            Type::Numeric => ast::DataType::Numeric(ast::ExactNumberInfo::None),
+            ty => unreachable!("nothing is converted to {ty}"),
+        },
+        format: None,
+    }
+}
+
+fn coalesce(a: Ast, b: Ast) -> Ast {
+    let args = [a, b].map(|e| ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)));
+    Ast::Function(ast::Function {
+        name: ast::ObjectName::from(vec![Ident::new("coalesce")]),
+        uses_odbc_syntax: false,
+        parameters: ast::FunctionArguments::None,
+        args: ast::FunctionArguments::List(ast::FunctionArgumentList {
+            duplicate_treatment: None,
+            args: args.into(),
+            clauses: Vec::new(),
+        }),
+        filter: None,
+        null_treatment: None,
+        over: None,
+        within_group: Vec::new(),
+    })
+}
+
+/// Finds a table, and the name that its columns can be qualified with.
+pub(super) fn plan_table(
+    from: &TableFactor,
+    catalog: &Catalog,
+) -> Result<(Relation, String), SqlError> {
+    let TableFactor::Table {
+        name, alias, args, ..
+    } = from
+    else {
+        return Err(match from {
+            TableFactor::NestedJoin { .. } => SqlError::unsupported("a join in parentheses"),
+            _ => SqlError::unsupported("a subquery"),
+        });
+    };
+    let mut understood = blank_query("SELECT 1 FROM t");
+    let SetExpr::Select(s) = &mut *understood.body else {
+        unreachable!("it is a SELECT");
+    };
+    let mut blank = s.from.remove(0).relation;
+    if let TableFactor::Table {
+        name: blank_name,
+        alias: blank_alias,
+        args: blank_args,
+        ..
+    } = &mut blank
+    {
+        blank_args.clone_from(args);
+        blank_name.clone_from(name);
+        blank_alias.clone_from(alias);
+    }
+    let table_alias = match alias {
+        Some(a) if a.columns.is_empty() && a.at.is_none() => Some(name_of(&a.name)),
+        None => None,
+        Some(_) => return Err(unsupported_clause(from)),
+    };
+    if blank != *from {
+        return Err(unsupported_clause(from));
+    }
+    let (schema, name) = split_name(name)?;
+    if let Some(args) = args {
+        let args = args.args.iter().map(|arg| arg.to_string());
+        let call = format!("{name}({})", args.collect::<Vec<_>>().join(", "));
+        return Err(SqlError::new(
+            code::NO_FUNCTION,
+            format!("function {call} does not exist"),
+        ));
+    }
+    let table = catalog.find(schema.as_deref(), &name)?;
+    Ok((table, table_alias.unwrap_or(name)))
+}

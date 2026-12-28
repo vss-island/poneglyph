@@ -73,10 +73,10 @@ pub(crate) fn find(
 /// What an UPDATE or DELETE does to each of its rows.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Step {
-    table: Arc<Table>,
-    filter: Option<Expr>,
+    pub(super) table: Arc<Table>,
+    pub(super) filter: Option<Expr>,
     /// The columns that it sets, or `None` if it deletes the row.
-    set: Option<Vec<(usize, Expr)>>,
+    pub(super) set: Option<Vec<(usize, Expr)>>,
     /// The columns that the expressions name, as often as they do.
     reads: Vec<usize>,
 }
@@ -121,7 +121,7 @@ impl Step {
 
     /// The work of computing the change of a row, see [`MAX_WORK`]. An expression can name a long text
     /// many times, even if little comes out.
-    fn work_before(&self, old: &[Value]) -> usize {
+    pub(super) fn work_before(&self, old: &[Value]) -> usize {
         let read = self.reads.iter().filter_map(|index| old.get(*index));
         read.map(length).sum()
     }
@@ -134,6 +134,16 @@ impl Step {
     /// All the work with a row that a shard does for this step.
     pub fn work(&self, old: &[Value], new: Option<&[Value]>) -> usize {
         self.work_before(old) + new.map_or(0, Self::work_after)
+    }
+
+    #[cfg(test)]
+    pub fn of(table: Arc<Table>, filter: Option<Expr>, set: Option<Vec<(usize, Expr)>>) -> Self {
+        Self {
+            table,
+            filter,
+            set,
+            reads: Vec::new(),
+        }
     }
 
     /// Adds these amounts to whole numbers in a row, if one of them isn't less than a limit.
@@ -226,7 +236,7 @@ const MAX_STEP: usize = 64 << 10;
 /// The most work that a transaction can leave to the shards, as the bytes of the steps and rows that
 /// they have to go through. More than that would hold up others. Rows can grow until the commit, so a
 /// shard does up to twice as much for one.
-const MAX_WORK: usize = 4 << 20;
+pub(super) const MAX_WORK: usize = 4 << 20;
 
 /// The bytes of a value that can be long, or 0 for others.
 fn length(value: &Value) -> usize {

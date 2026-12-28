@@ -1,0 +1,132 @@
+//! `SET`, `SHOW` and the modes of a transaction.
+
+use sqlparser::ast::{
+    self, Expr as Ast, TransactionAccessMode, TransactionIsolationLevel, TransactionMode,
+};
+
+use super::Plan;
+use crate::sql::bind::split_name;
+use crate::sql::error::{SqlError, code};
+
+/// Settings with their only value, except for those that just describe the client.
+const SETTINGS: [(&str, &str); 10] = [
+    ("client_encoding", "UTF8"),
+    ("server_encoding", "UTF8"),
+    ("datestyle", "ISO, MDY"),
+    ("intervalstyle", "postgres"),
+    ("timezone", "UTC"),
+    ("standard_conforming_strings", "on"),
+    ("integer_datetimes", "on"),
+    ("transaction_isolation", "read committed"),
+    ("default_transaction_isolation", "read committed"),
+    ("server_version", crate::sql::SERVER_VERSION),
+];
+
+pub(super) fn setting(name: &str) -> Option<&'static str> {
+    match name {
+        "transaction_isolation_level" => setting("transaction_isolation"),
+        "search_path" => Some("public"),
+        "application_name" => Some(""),
+        "extra_float_digits" => Some("1"),
+        _ => SETTINGS.iter().find(|(n, _)| *n == name).map(|(_, v)| *v),
+    }
+}
+
+pub(super) fn no_setting(name: &str) -> SqlError {
+    let message = format!("unrecognized configuration parameter \"{name}\"");
+    SqlError::new(code::NO_SETTING, message)
+}
+
+pub(super) fn plan_set(set: &ast::Set) -> Result<Plan, SqlError> {
+    let (name, values) = match set {
+        ast::Set::SingleAssignment {
+            hivevar: false,
+            variable,
+            values,
+            ..
+        } => match split_name(variable)? {
+            (None, name) => (name, values.as_slice()),
+            (Some(_), _) => return Err(no_setting(&variable.to_string())),
+        },
+        ast::Set::SetTimeZone { value, .. } => ("timezone".into(), std::slice::from_ref(value)),
+        ast::Set::SetNames {
+            charset_name,
+            collation_name: None,
+        } => {
+            let known = ["utf8", "utf-8"].contains(&charset_name.value.to_lowercase().as_str());
+            return if known {
+                Ok(Plan::Accepted("SET"))
+            } else {
+                Err(SqlError::unsupported(set))
+            };
+        }
+        ast::Set::SetTransaction {
+            modes,
+            snapshot: None,
+            session,
+        } => {
+            let read_only = transaction_modes(modes)?;
+            return match (session, read_only) {
+                (false, read_only) => Ok(Plan::SetTransaction { read_only }),
+                (true, None | Some(false)) => Ok(Plan::Accepted("SET")),
+                (true, Some(true)) => Err(SqlError::unsupported(set)),
+            };
+        }
+        _ => return Err(SqlError::unsupported(set)),
+    };
+    let values: Vec<String> = values
+        .iter()
+        .map(|v| match v {
+            Ast::Value(v) => v.value.clone().into_string().unwrap_or(v.to_string()),
+            v => v.to_string(),
+        })
+        .collect();
+    let value = values.join(", ").to_lowercase();
+    let known = setting(&name)
+        .ok_or_else(|| no_setting(&name))?
+        .to_lowercase();
+    let accepted = match name.as_str() {
+        // These say something about the client, or can't change any result.
+        "application_name" | "extra_float_digits" => true,
+        // Names without a schema are only looked for in `public`.
+        "search_path" => {
+            let mut schemas = value.split(',').map(|s| s.trim().trim_matches('"'));
+            value == "default"
+                || value.contains("public")
+                    && schemas.all(|s| ["public", "$user", "pg_catalog"].contains(&s))
+        }
+        "client_encoding" => ["utf8", "utf-8", "unicode"].contains(&value.as_str()),
+        "timezone" => ["utc", "etc/utc", "gmt", "0", "+00:00"].contains(&value.as_str()),
+        "datestyle" => value.starts_with("iso"),
+        "standard_conforming_strings" => ["on", "true"].contains(&value.as_str()),
+        _ => value == known || value == "default",
+    };
+    if !accepted {
+        let message = format!("{name} can only be {}", setting(&name).unwrap_or_default());
+        return Err(SqlError::new(code::UNSUPPORTED, message));
+    }
+    Ok(Plan::Accepted("SET"))
+}
+
+/// Checks the modes of a transaction. Returns whether it is read-only, if they say so.
+pub(super) fn transaction_modes(modes: &[TransactionMode]) -> Result<Option<bool>, SqlError> {
+    let mut read_only = None;
+    for mode in modes {
+        match mode {
+            TransactionMode::AccessMode(mode) => {
+                read_only = Some(*mode == TransactionAccessMode::ReadOnly);
+            }
+            TransactionMode::IsolationLevel(
+                TransactionIsolationLevel::ReadUncommitted
+                | TransactionIsolationLevel::ReadCommitted,
+            ) => {}
+            TransactionMode::IsolationLevel(level) => {
+                let level = format!("the isolation level {level}");
+                return Err(
+                    SqlError::unsupported(level).hint("Only READ COMMITTED is available so far.")
+                );
+            }
+        }
+    }
+    Ok(read_only)
+}

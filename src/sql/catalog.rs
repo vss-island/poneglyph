@@ -166,7 +166,7 @@ impl Table {
             number,
             name: "test".into(),
             columns: (0..columns).map(column).collect(),
-            key: vec![0],
+            key: Vec::new(),
             placed_by: None,
         }
     }

@@ -325,7 +325,7 @@ on the node that got the query. If the conditions name the columns that decide t
 | `src/log.rs`, `src/record.rs` | The log, described in [docs/log-format.md](docs/log-format.md) |
 | `src/replica/` | One of several copies of a shard, which agree through Raft. `src/actor/copy.rs` runs it on a node |
 | `src/types.rs`, `src/numbers.rs` | What all of these share. A time, a position in the log or the number of a table is a type of its own, so that the compiler notices when they are mixed up |
-| `src/sql/` | SQL: `plan.rs` and `bind.rs` resolve names and types, `session.rs` runs statements |
+| `src/sql/` | SQL: `plan.rs`, `plan/` and `bind.rs` resolve names and types, `session.rs` runs statements |
 | `src/server.rs`, `src/main.rs` | The Postgres protocol and the server program |
 | `src/sim.rs`, `src/sim/` | Crash tests on a simulated disk, and on a bad network |
 
@@ -353,8 +353,15 @@ on the node that got the query. If the conditions name the columns that decide t
 - Several statements in one message are one transaction, as in Postgres, except that a
   `CREATE TABLE` at the start takes effect at once. Statements that a driver sends in a pipeline
   without `BEGIN` commit one by one.
-- Transactions across shards that change the same row are made one after another, because each keeps the row until all of
-  its shards have agreed.
+- Many transactions can add to the same row at once, across shards too, if their `UPDATE`s of it look like
+  `SET balance = balance - 5, payments = payments + 1 WHERE id = … AND balance >= 5`:
+  - each column gets itself plus or minus a value that doesn't depend on other numbers in the row,
+  - and the conditions on numbers compare one column with such a value, by `=`, `<`, `<=`, `>`, `>=` or
+    `BETWEEN`. For a `numeric` without precision and scale, `<` and `>` don't count.
+
+  If there may not be enough for all of them, some wait until others are done. All other changes of a row across
+  shards take turns, because each keeps the row until all of its shards have agreed. So `updated_at = now()` in
+  the row of a busy account makes it slow.
 - The number of shards is fixed when a database is created.
 - A transaction across shards needs two disk syncs, one after another, before the caller gets its
   answer. Within a shard it needs one.
