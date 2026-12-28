@@ -16,6 +16,7 @@ use super::value::{Type, Value, check_numeric, integer, out_of_range};
 use super::{Database, read_error};
 use crate::shard::Scope;
 use crate::state::State;
+use crate::store::Direction;
 use crate::types::{AccountBalance, AccountId, PostedTransfer, RowKey, ShardId, TransferId};
 
 /// Where the rows that can match are.
@@ -23,8 +24,9 @@ use crate::types::{AccountBalance, AccountId, PostedTransfer, RowKey, ShardId, T
 enum Access {
     Account(AccountId),
     Transfer(TransferId),
-    /// The transfers of one account, which are all on the account's shard.
-    TransfersOf(AccountId),
+    /// The transfers of one account from one time to another, both included. All of them are on the
+    /// account's shard.
+    TransfersOf(AccountId, u64, u64),
     Row(RowKey),
     Everything,
 }
@@ -78,7 +80,7 @@ pub(crate) fn run(
             let access = choose_access(table, select.filter.as_ref());
             let count = db.ledger.shard_count();
             let (shards, scope) = match &access {
-                Access::Account(id) | Access::TransfersOf(id) => {
+                Access::Account(id) | Access::TransfersOf(id, ..) => {
                     (one(id.shard(count)), Scope::Account(*id))
                 }
                 Access::Transfer(id) => (one(id.shard(count)), Scope::Transfer(*id)),
@@ -135,19 +137,33 @@ impl Select {
 /// for every row, so this only has to include all rows that can match.
 fn choose_access(table: &Table, filter: Option<&Expr>) -> Access {
     let mut known: Vec<Option<Value>> = vec![None; table.columns.len()];
+    let (mut first, mut last) = (0, u64::MAX);
     let mut conditions: Vec<&Expr> = filter.into_iter().collect();
+    let mut compare = |column: &Expr, op, value: &Expr| {
+        let Expr::Column(index) = *column else {
+            return;
+        };
+        let Some(Ok(value)) = value.constant() else {
+            return;
+        };
+        if let (TableId::Transfers, Value::Timestamptz(at)) = (table.id, &value) {
+            let (from, to) = nanos_that_match(op, *at);
+            (first, last) = (first.max(from), last.min(to));
+        }
+        if op == CompareOp::Equal && !value.is_null() {
+            known[index] = Some(value);
+        }
+    };
     while let Some(condition) = conditions.pop() {
         match condition {
             Expr::And(a, b) => conditions.extend([&**a, &**b]),
-            Expr::Compare(CompareOp::Equal, a, b) => {
-                for (column, value) in [(a, b), (b, a)] {
-                    if let Expr::Column(index) = **column
-                        && let Some(Ok(value)) = value.constant()
-                        && !value.is_null()
-                    {
-                        known[index] = Some(value);
-                    }
-                }
+            Expr::Compare(op, a, b) => {
+                compare(a, *op, b);
+                compare(b, op.swapped(), a);
+            }
+            Expr::Between(value, low, high) => {
+                compare(value, CompareOp::GreaterOrEqual, low);
+                compare(value, CompareOp::LessOrEqual, high);
             }
             _ => {}
         }
@@ -159,7 +175,7 @@ fn choose_access(table: &Table, filter: Option<&Expr>) -> Access {
     let found = match table.id {
         TableId::Accounts => id("id").map(|id| Access::Account(id.into())),
         TableId::Transfers => {
-            let of = |column| id(column).map(|id| Access::TransfersOf(id.into()));
+            let of = |column| id(column).map(|id| Access::TransfersOf(id.into(), first, last));
             id("id")
                 .map(|id| Access::Transfer(id.into()))
                 .or_else(|| of("debit_account"))
@@ -178,6 +194,38 @@ fn choose_access(table: &Table, filter: Option<&Expr>) -> Access {
         TableId::SchemaTables | TableId::SchemaColumns => None,
     };
     found.unwrap_or(Access::Everything)
+}
+
+/// The first and last time in nanoseconds that can match a comparison with `at`, which is in
+/// microseconds. A column shows a time without its last three digits.
+fn nanos_that_match(op: CompareOp, at: i64) -> (u64, u64) {
+    let start = |micros: i64| u64::try_from(micros).unwrap_or(0).saturating_mul(1_000);
+    let (first, after) = (start(at), start(at.saturating_add(1)));
+    match op {
+        CompareOp::Equal => (first, after),
+        CompareOp::NotEqual => (0, u64::MAX),
+        CompareOp::Less | CompareOp::LessOrEqual => (0, after),
+        CompareOp::Greater | CompareOp::GreaterOrEqual => (first, u64::MAX),
+    }
+}
+
+/// The direction in which a history has to be read so that its rows come in the right order, or
+/// `None` if they have to be sorted.
+fn history_direction(select: &Select) -> Option<Direction> {
+    let ([order], None) = (&*select.order, &select.grouping) else {
+        return None;
+    };
+    let by = match &order.by {
+        SortKey::Expr(e) => e,
+        SortKey::Output(index) => &select.output[*index],
+    };
+    let table = select.table.as_ref()?;
+    let is_time = matches!(by, Expr::Column(i) if Some(*i) == table.column("posted_at"));
+    is_time.then_some(if order.descending {
+        Direction::Descending
+    } else {
+        Direction::Ascending
+    })
 }
 
 /// Runs on a shard's thread.
@@ -203,33 +251,38 @@ fn scan(
             }
         }
         (TableId::Transfers, Access::Transfer(id)) => {
-            if let Some(transfer) = state.transfer(*id) {
-                part.add(&|i| transfer_column(transfer, i))?;
+            if let Some(transfer) = state.transfer(*id)? {
+                part.add(&|i| transfer_column(&transfer, i))?;
             }
         }
-        (TableId::Transfers, Access::TransfersOf(_)) => {
-            for transfer in state.transfers() {
-                if part.add(&|i| transfer_column(transfer, i))?.is_full() {
+        (TableId::Transfers, Access::TransfersOf(account, first, last)) => {
+            let direction = history_direction(select);
+            part.is_ordered = direction.is_some();
+            let direction = direction.unwrap_or(Direction::Ascending);
+            for entry in state.history(*account, *first, *last, direction) {
+                let transfer = entry?.transfer;
+                if part.add(&|i| transfer_column(&transfer, i))?.is_full() {
                     break;
                 }
             }
         }
         (TableId::Transfers, _) => {
             // A transfer is stored on up to three shards, and counts only on that of its id.
-            for transfer in state.own_transfers() {
-                if part.add(&|i| transfer_column(transfer, i))?.is_full() {
+            for transfer in state.own_transfers()? {
+                let transfer = transfer?;
+                if part.add(&|i| transfer_column(&transfer, i))?.is_full() {
                     break;
                 }
             }
         }
         (TableId::User(_), Access::Row(key)) => {
-            if let Some(row) = state.row(key) {
+            if let Some(row) = state.row(key)? {
                 part.add_stored(table, &row.value)?;
             }
         }
         (TableId::User(number), _) => {
-            for row in state.rows(number) {
-                if part.add_stored(table, &row.value)?.is_full() {
+            for row in state.rows(number)? {
+                if part.add_stored(table, &row?.value)?.is_full() {
                     break;
                 }
             }
@@ -279,6 +332,8 @@ type Groups = HashMap<Vec<Value>, Vec<Total>>;
 struct Part<'a> {
     select: &'a Select,
     needed: Option<usize>,
+    /// The rows come in the order of the result.
+    is_ordered: bool,
     rows: Vec<Sortable>,
     groups: Groups,
 }
@@ -301,6 +356,7 @@ impl<'a> Part<'a> {
         Self {
             select,
             needed,
+            is_ordered: false,
             rows: Vec::new(),
             groups: HashMap::new(),
         }
@@ -335,7 +391,7 @@ impl<'a> Part<'a> {
             }
             return Ok(Progress::More);
         }
-        let sorted = !self.select.order.is_empty();
+        let sorted = !self.select.order.is_empty() && !self.is_ordered;
         let is_full = |rows: &Vec<_>| self.needed.is_some_and(|n| rows.len() >= n);
         if !sorted && is_full(&self.rows) {
             return Ok(Progress::Full); // For LIMIT 0

@@ -4,44 +4,52 @@
 //! them in the middle of a random disk operation, then loses or damages whatever was not synced.
 //! That covers power loss, which killing a real process can't. A failure prints its seed.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
-use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::log::{Log, LogError, LogIdentity};
-use crate::record::{Attempt, Record};
+use crate::log::{Log, LogIdentity};
+use crate::record::{Attempt, Entry, Record};
 use crate::shard::{Input, Output, PeerMessage, Scope, Shard};
 use crate::state::State;
-use crate::storage::Storage;
+use crate::storage::{Directory, Storage, StorageError, StoredFile};
+use crate::store::Direction;
 use crate::types::*;
+
+type Fuse = Option<Arc<AtomicU64>>;
+
+/// Counts one operation, and fails if it is the last one.
+fn burn(fuse: &Fuse) -> io::Result<()> {
+    if let Some(fuse) = fuse {
+        let left = fuse.load(Ordering::Relaxed).saturating_sub(1);
+        fuse.store(left, Ordering::Relaxed);
+        if left == 0 {
+            return Err(io::Error::other("crash"));
+        }
+    }
+    Ok(())
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 #[derive(Default)]
 struct Disk {
     bytes: Vec<u8>,
     synced: usize,
     /// Shared by every disk of a machine: how many more writes and syncs succeed.
-    fuse: Option<Rc<RefCell<u64>>>,
-}
-
-impl Disk {
-    fn burn(&self) -> bool {
-        let Some(fuse) = &self.fuse else { return false };
-        let mut left = fuse.borrow_mut();
-        *left = left.saturating_sub(1);
-        *left == 0
-    }
+    fuse: Fuse,
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct MemDisk(Rc<RefCell<Disk>>);
+pub(crate) struct MemDisk(Arc<Mutex<Disk>>);
 
 impl MemDisk {
     pub fn with_bytes(bytes: Vec<u8>) -> Self {
         let synced = bytes.len();
-        Self(Rc::new(RefCell::new(Disk {
+        Self(Arc::new(Mutex::new(Disk {
             bytes,
             synced,
             fuse: None,
@@ -49,12 +57,12 @@ impl MemDisk {
     }
 
     pub fn bytes(&self) -> Vec<u8> {
-        self.0.borrow().bytes.clone()
+        lock(&self.0).bytes.clone()
     }
 
     /// Keeps a random part of the unsynced bytes and may damage it.
     fn lose_power(&self, rng: &mut Rng) {
-        let mut disk = self.0.borrow_mut();
+        let mut disk = lock(&self.0);
         let synced = disk.synced;
         let unsynced = disk.bytes.len() - synced;
         let keep = match rng.below(3) {
@@ -72,38 +80,174 @@ impl MemDisk {
 }
 
 impl Storage for MemDisk {
-    fn len(&mut self) -> io::Result<u64> {
-        Ok(self.0.borrow().bytes.len() as u64)
+    fn len(&self) -> io::Result<u64> {
+        Ok(lock(&self.0).bytes.len() as u64)
     }
 
-    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         let offset = offset as usize;
-        buf.copy_from_slice(&self.0.borrow().bytes[offset..offset + buf.len()]);
+        buf.copy_from_slice(&lock(&self.0).bytes[offset..offset + buf.len()]);
         Ok(())
     }
 
     fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let mut disk = self.0.borrow_mut();
+        let mut disk = lock(&self.0);
         disk.bytes.extend(bytes);
-        if disk.burn() {
-            return Err(io::Error::other("crash during write"));
-        }
-        Ok(())
+        burn(&disk.fuse)
     }
 
     fn sync(&mut self) -> io::Result<()> {
-        let mut disk = self.0.borrow_mut();
-        if disk.burn() {
-            return Err(io::Error::other("crash during sync"));
-        }
+        let mut disk = lock(&self.0);
+        burn(&disk.fuse)?;
         disk.synced = disk.bytes.len();
         Ok(())
     }
 
     fn truncate(&mut self, len: u64) -> io::Result<()> {
-        let mut disk = self.0.borrow_mut();
+        let mut disk = lock(&self.0);
         disk.bytes.truncate(len as usize);
         disk.synced = disk.synced.min(len as usize);
+        Ok(())
+    }
+}
+
+type Files = BTreeMap<String, MemDisk>;
+
+#[derive(Clone)]
+enum Change {
+    Put(String, MemDisk),
+    Rename(String, String),
+    Remove(String),
+}
+
+impl Change {
+    /// Does nothing and returns false if a file that it needs is missing.
+    fn apply(self, files: &mut Files) -> bool {
+        match self {
+            Self::Put(name, file) => {
+                files.insert(name, file);
+                true
+            }
+            Self::Rename(from, to) => match files.remove(&from) {
+                Some(file) => {
+                    files.insert(to, file);
+                    true
+                }
+                None => false,
+            },
+            Self::Remove(name) => files.remove(&name).is_some(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Names {
+    files: Files,
+    /// The files at the last sync, and the changes since then.
+    synced: Files,
+    unsynced: Vec<Change>,
+    fuse: Fuse,
+}
+
+/// A directory in memory. A crash can undo any of the changes since the last sync, and keep others
+/// that were made later.
+#[derive(Clone, Default)]
+pub(crate) struct MemDirectory(Arc<Mutex<Names>>);
+
+impl MemDirectory {
+    fn change(&self, change: Change) -> io::Result<()> {
+        let mut names = lock(&self.0);
+        burn(&names.fuse)?;
+        names.unsynced.push(change.clone());
+        if change.apply(&mut names.files) {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::NotFound.into())
+        }
+    }
+
+    fn lose_power(&self, rng: &mut Rng) {
+        let mut names = lock(&self.0);
+        let names = &mut *names;
+        names.files = names.synced.clone();
+        let kept_of_four = rng.below(5);
+        for change in names.unsynced.drain(..) {
+            if rng.below(4) < kept_of_four {
+                change.apply(&mut names.files);
+            }
+        }
+        names.synced = names.files.clone();
+        for file in names.files.values() {
+            file.lose_power(rng);
+        }
+    }
+
+    fn set_fuse(&self, fuse: &Fuse) {
+        let mut names = lock(&self.0);
+        names.fuse = fuse.clone();
+        for file in names.files.values() {
+            lock(&file.0).fuse = fuse.clone();
+        }
+    }
+
+    /// Lets this many operations succeed. For tests of the store alone.
+    pub fn fail_after(&self, operations: Option<u64>) {
+        self.set_fuse(&operations.map(|n| Arc::new(AtomicU64::new(n))));
+    }
+
+    pub fn lose_power_with(&self, seed: u64) {
+        self.lose_power(&mut Rng(seed));
+    }
+
+    /// The content of all files.
+    pub fn contents(&self) -> BTreeMap<String, Vec<u8>> {
+        let names = lock(&self.0);
+        let files = names.files.iter().map(|(n, f)| (n.clone(), f.bytes()));
+        files.collect()
+    }
+
+    pub fn with_contents(contents: BTreeMap<String, Vec<u8>>) -> Self {
+        let files = contents.into_iter();
+        let files = files.map(|(name, bytes)| (name, MemDisk::with_bytes(bytes)));
+        let files: Files = files.collect();
+        Self(Arc::new(Mutex::new(Names {
+            synced: files.clone(),
+            files,
+            ..Names::default()
+        })))
+    }
+}
+
+impl Directory for MemDirectory {
+    fn list(&self) -> io::Result<Vec<String>> {
+        Ok(lock(&self.0).files.keys().cloned().collect())
+    }
+
+    fn create(&self, name: &str) -> io::Result<StoredFile> {
+        let file = MemDisk::default();
+        lock(&file.0).fuse = lock(&self.0).fuse.clone();
+        self.change(Change::Put(name.into(), file.clone()))?;
+        Ok(Box::new(file))
+    }
+
+    fn open(&self, name: &str) -> io::Result<StoredFile> {
+        let file = lock(&self.0).files.get(name).cloned();
+        Ok(Box::new(file.ok_or(io::ErrorKind::NotFound)?))
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.change(Change::Rename(from.into(), to.into()))
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.change(Change::Remove(name.into()))
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        let mut names = lock(&self.0);
+        burn(&names.fuse)?;
+        names.synced = names.files.clone();
+        names.unsynced.clear();
         Ok(())
     }
 }
@@ -154,6 +298,10 @@ struct Cluster {
     rng: Rng,
     now: u64,
     disks: Vec<MemDisk>,
+    /// The directories of the shards' stores.
+    directories: Vec<MemDirectory>,
+    /// The shards write to their stores whenever they have taken in this much.
+    memory: usize,
     shards: Vec<Shard<MemDisk, Token>>,
     inboxes: Vec<VecDeque<Input<Token>>>,
     recovered: Vec<bool>,
@@ -164,6 +312,8 @@ struct Cluster {
     rejected: usize,
     /// Reads that ran and saw everything they should.
     reads: Arc<AtomicUsize>,
+    /// What reads of the past have returned. It must stay true.
+    past: Arc<Mutex<Vec<(AccountId, u64, Totals)>>>,
     crashes: usize,
 }
 
@@ -196,10 +346,17 @@ impl Cluster {
     }
 
     fn new(seed: u64, shard_count: usize) -> Self {
+        // Enough that nothing is written to a store.
+        Self::with_memory(seed, shard_count, 1 << 20)
+    }
+
+    fn with_memory(seed: u64, shard_count: usize, memory: usize) -> Self {
         let mut c = Self {
             rng: Rng(seed),
             now: 1_000,
             disks: (0..shard_count).map(|_| MemDisk::default()).collect(),
+            directories: (0..shard_count).map(|_| MemDirectory::default()).collect(),
+            memory,
             shards: Vec::new(),
             inboxes: Vec::new(),
             recovered: Vec::new(),
@@ -208,6 +365,7 @@ impl Cluster {
             acknowledged: HashMap::new(),
             rejected: 0,
             reads: Arc::default(),
+            past: Arc::default(),
             crashes: 0,
         };
         for i in 0..shard_count {
@@ -232,11 +390,16 @@ impl Cluster {
     /// Opens every shard. Each one recovers when it first runs, so requests and messages can reach
     /// a shard while another still has holds from before the crash. In one process `Ledger::open`
     /// prevents that, but separate machines will restart at different times.
-    fn start(&mut self) -> Result<(), LogError> {
+    fn start(&mut self) -> Result<(), StorageError> {
         self.shards.clear();
         self.inboxes = self.disks.iter().map(|_| VecDeque::new()).collect();
         for i in 0..self.disks.len() {
-            let shard = Shard::open(self.disks[i].clone(), &self.identity(i))?;
+            let shard = Shard::open(
+                self.disks[i].clone(),
+                Box::new(self.directories[i].clone()),
+                &self.identity(i),
+                self.memory,
+            )?;
             self.shards.push(shard);
         }
         self.recovered = vec![false; self.shards.len()];
@@ -319,7 +482,7 @@ impl Cluster {
             self.inboxes[shard_of(AccountId(transfer.id.0)).0 as usize].push_back(Input::Read {
                 scope: Scope::Transfer(transfer.id),
                 run: Box::new(move |state: Result<&State, ShardId>| {
-                    let found = state.unwrap().transfer(transfer.id);
+                    let found = state.unwrap().transfer(transfer.id).unwrap();
                     assert_eq!(found.unwrap().transfer, transfer, "a read missed it");
                     reads.fetch_add(1, Ordering::Relaxed);
                 }),
@@ -327,6 +490,20 @@ impl Cluster {
             return;
         }
         let id = transfer.credit;
+        if self.rng.below(2) == 0 {
+            // Another transaction may still be on its way to the same account.
+            let at = self.acknowledged[&transfer.id].1;
+            let past = Arc::clone(&self.past);
+            self.inboxes[shard_of(id).0 as usize].push_back(Input::Read {
+                scope: Scope::Past(id, at),
+                run: Box::new(move |state: Result<&State, ShardId>| {
+                    let totals = state.unwrap().totals_at(id, at).unwrap().unwrap();
+                    lock(&past).push((id, at, totals));
+                    reads.fetch_add(1, Ordering::Relaxed);
+                }),
+            });
+            return;
+        }
         let confirmed: u128 = self
             .acknowledged
             .values()
@@ -417,7 +594,7 @@ impl Cluster {
     }
 
     /// Lets one shard handle part of its inbox.
-    fn step(&mut self, shard: usize, limit: u64) -> Result<(), LogError> {
+    fn step(&mut self, shard: usize, limit: u64) -> Result<(), StorageError> {
         if !self.recovered[shard] {
             let outputs = self.shards[shard].recover()?;
             self.recovered[shard] = true;
@@ -431,6 +608,10 @@ impl Cluster {
         let outputs = self.shards[shard].step(inputs, self.now + 5_000 * shard as u64)?;
         self.check_limits(shard);
         self.deliver(shard, outputs);
+        self.shards[shard].maintain()?;
+        while self.shards[shard].has_work() && self.rng.below(3) == 0 {
+            self.shards[shard].work()?;
+        }
         Ok(())
     }
 
@@ -452,16 +633,22 @@ impl Cluster {
             // Only the process died. The next one sees unsynced bytes that can still be lost.
             return;
         }
-        for disk in &self.disks {
+        for (disk, directory) in self.disks.iter().zip(&self.directories) {
             disk.lose_power(&mut self.rng);
+            directory.lose_power(&mut self.rng);
         }
     }
 
     fn set_fuse(&mut self, operations: Option<u64>) {
-        let fuse = operations.map(|n| Rc::new(RefCell::new(n)));
-        for disk in &self.disks {
-            disk.0.borrow_mut().fuse = fuse.clone();
+        let fuse = operations.map(|n| Arc::new(AtomicU64::new(n)));
+        for shard in 0..self.disks.len() {
+            self.set_shard_fuse(shard, &fuse);
         }
+    }
+
+    fn set_shard_fuse(&self, shard: usize, fuse: &Fuse) {
+        lock(&self.disks[shard].0).fuse = fuse.clone();
+        self.directories[shard].set_fuse(fuse);
     }
 
     /// Runs random traffic until the fuse stops the machine.
@@ -482,7 +669,11 @@ impl Cluster {
                 }
             }
         }
-        assert!(matches!(result, Err(LogError::Io(_))), "{:?}", result.err());
+        assert!(
+            matches!(result, Err(StorageError::Io(_))),
+            "{:?}",
+            result.err()
+        );
         self.crash();
         self.set_fuse(None);
     }
@@ -513,18 +704,16 @@ impl Cluster {
             Log::open(
                 MemDisk::with_bytes(disk.bytes()),
                 &self.identity(i),
-                |lsn, e| {
-                    match e.record {
-                        Record::Prepared { .. } => note_hold(own(lsn), e.at),
-                        Record::Held { attempt, .. } => note_hold(attempt, e.at),
-                        Record::Committed { hold } => posted.push((own(hold), e.at)),
-                        Record::Posted { attempt, posted_at } => {
-                            assert!(e.at > posted_at);
-                            posted.push((attempt, posted_at));
-                        }
-                        _ => {}
+                None,
+                &mut |lsn, e: &Entry| match e.record {
+                    Record::Prepared { .. } => note_hold(own(lsn), e.at),
+                    Record::Held { attempt, .. } => note_hold(attempt, e.at),
+                    Record::Committed { hold } => posted.push((own(hold), e.at)),
+                    Record::Posted { attempt, posted_at } => {
+                        assert!(e.at > posted_at);
+                        posted.push((attempt, posted_at));
                     }
-                    Ok(())
+                    _ => {}
                 },
             )
             .unwrap();
@@ -545,7 +734,7 @@ impl Cluster {
         let mut posted = BTreeMap::<TransferId, (Transfer, u64, BTreeSet<ShardId>)>::new();
         for (i, shard) in self.shards.iter().enumerate() {
             assert_eq!(shard.state().summary().pending_holds, 0, "a hold was left");
-            for p in shard.state().transfers() {
+            for p in shard.state().transfers().unwrap().map(Result::unwrap) {
                 let entry = posted.entry(p.transfer.id).or_insert((
                     p.transfer,
                     p.posted_at,
@@ -583,7 +772,71 @@ impl Cluster {
                 assert_eq!((a.debits_pending, a.credits_pending), (0, 0));
             }
         }
+        self.check_histories(&posted);
     }
+
+    /// Compares each account's history with a sorted list of all transfers.
+    fn check_histories(&self, posted: &BTreeMap<TransferId, (Transfer, u64, BTreeSet<ShardId>)>) {
+        let mut expected = BTreeMap::<AccountId, Vec<PostedTransfer>>::new();
+        for (transfer, posted_at, _) in posted.values() {
+            for id in [transfer.debit, transfer.credit] {
+                expected.entry(id).or_default().push(PostedTransfer {
+                    transfer: *transfer,
+                    posted_at: *posted_at,
+                });
+            }
+        }
+        let mut totals_at = BTreeMap::<(AccountId, u64), Totals>::new();
+        for shard in &self.shards {
+            let state = shard.state();
+            for a in state.accounts() {
+                let id = a.account.id;
+                let read = |first, last, direction| -> Vec<_> {
+                    let history = state.history(id, first, last, direction);
+                    history.map(Result::unwrap).collect()
+                };
+                let all = read(0, u64::MAX, Direction::Ascending);
+                let mut totals = Totals::default();
+                for entry in &all {
+                    let t = &entry.transfer.transfer;
+                    totals.debits_posted += if t.debit == id { t.amount } else { 0 };
+                    totals.credits_posted += if t.credit == id { t.amount } else { 0 };
+                    assert_eq!(entry.totals, totals, "wrong totals in the history of {id}");
+                    totals_at.insert((id, entry.transfer.posted_at), totals);
+                }
+                let mut found: Vec<_> = all.iter().map(|e| e.transfer).collect();
+                assert!(found.is_sorted_by_key(|t| t.posted_at));
+                let mut want = expected.remove(&id).unwrap_or_default();
+                let key = |t: &PostedTransfer| (t.posted_at, t.transfer.id);
+                found.sort_by_key(key);
+                want.sort_by_key(key);
+                assert_eq!(found, want, "the history of {id} is wrong");
+
+                // Any part of it, in both directions.
+                if let (Some(a), Some(b)) = (all.get(all.len() / 3), all.get(all.len() / 2)) {
+                    let (first, last) = (a.transfer.posted_at, b.transfer.posted_at);
+                    let mut part = all.clone();
+                    part.retain(|e| (first..=last).contains(&e.transfer.posted_at));
+                    assert_eq!(read(first, last, Direction::Ascending), part);
+                    part.reverse();
+                    assert_eq!(read(first, last, Direction::Descending), part);
+                    let before = state.totals_at(id, first - 1).unwrap();
+                    let earlier = totals_at.range((id, 0)..(id, first)).next_back();
+                    let want = (a_opened(state, id) < first)
+                        .then(|| earlier.map(|(_, t)| *t).unwrap_or_default());
+                    assert_eq!(before, want);
+                }
+            }
+        }
+        assert!(expected.is_empty());
+        for (id, at, totals) in lock(&self.past).iter() {
+            assert_eq!(totals_at[&(*id, *at)], *totals, "the past of {id} changed");
+        }
+    }
+}
+
+fn a_opened(state: &State, id: AccountId) -> u64 {
+    state.account(id).unwrap().opened_at
 }
 
 impl Cluster {
@@ -621,7 +874,7 @@ impl Cluster {
                     }
                     Write::InsertRow { key, .. } => {
                         let shard = &self.shards[key.place as usize];
-                        shard.state().row(key).map(|r| r.posted_at)
+                        shard.state().row(key).unwrap().map(|r| r.posted_at)
                     }
                     _ => continue,
                 };
@@ -634,11 +887,12 @@ impl Cluster {
 #[test]
 fn random_crashes_never_lose_or_repeat_a_transfer() {
     let (mut acknowledged, mut cross_shard, mut rejected, mut crashes) = (0, 0, 0, 0);
-    let (mut several, mut reads, mut rows) = (0, 0, 0);
+    let (mut several, mut reads, mut rows, mut runs) = (0, 0, 0, 0);
     for seed in 0..400 {
         let shards = 1 + seed as usize % 4;
         println!("seed {seed}"); // Shown only if the test fails.
-        let mut c = Cluster::new(seed, shards);
+        // From a few transfers to a few hundred.
+        let mut c = Cluster::with_memory(seed, shards, 500 << (seed % 8));
         for _ in 0..12 {
             c.run_until_crash();
             if c.rng.below(3) == 0 {
@@ -656,12 +910,18 @@ fn random_crashes_never_lose_or_repeat_a_transfer() {
         c.drain();
         c.check_settled();
 
-        // Reading the log again must give exactly the state that the live shards built.
+        // Opening the store, or making it again from the log, must give exactly the state that the
+        // live shards built.
         for (i, live) in c.shards.iter().enumerate() {
-            let reopened =
-                Shard::<_, Token>::open(MemDisk::with_bytes(c.disks[i].bytes()), &c.identity(i))
-                    .unwrap();
-            assert_eq!(reopened.state(), live.state());
+            let files = c.directories[i].contents();
+            runs = runs.max(files.keys().filter(|n| n.ends_with(".run")).count());
+            for files in [files, BTreeMap::new()] {
+                let log = MemDisk::with_bytes(c.disks[i].bytes());
+                let directory = Box::new(MemDirectory::with_contents(files));
+                let reopened =
+                    Shard::<_, Token>::open(log, directory, &c.identity(i), c.memory).unwrap();
+                assert!(reopened.state().contents() == live.state().contents());
+            }
         }
         acknowledged += c.acknowledged.len();
         cross_shard += c
@@ -673,7 +933,7 @@ fn random_crashes_never_lose_or_repeat_a_transfer() {
         crashes += c.crashes;
         reads += c.reads.load(Ordering::Relaxed);
         let states = c.shards.iter().map(|s| s.state());
-        rows += states.map(|s| s.rows(0).count()).sum::<usize>();
+        rows += states.map(|s| s.rows(0).unwrap().count()).sum::<usize>();
         several += c
             .sent
             .iter()
@@ -682,10 +942,10 @@ fn random_crashes_never_lose_or_repeat_a_transfer() {
     }
     println!("{crashes} crashes, {acknowledged} transfers, {cross_shard} cross-shard");
     println!("{several} transactions with several writes, {rejected} rejected, {reads} reads");
-    println!("{rows} rows");
+    println!("{rows} rows, up to {runs} runs");
     // Guards against a change that quietly stops the simulation from testing anything.
     assert!(crashes >= 4_000 && cross_shard > 10_000 && rejected > 1_000);
-    assert!(several > 5_000 && reads > 5_000 && rows > 2_000);
+    assert!(several > 5_000 && reads > 5_000 && rows > 2_000 && runs > 5);
 }
 
 /// Crashes one cross-shard transfer at every disk operation, with every mix of what survives.
@@ -716,7 +976,7 @@ fn a_cross_shard_transfer_is_whole_after_a_crash_at_any_point() {
             c.start().unwrap();
             c.drain();
             c.check_settled();
-            match c.shards[0].state().transfer(transfer.id) {
+            match c.shards[0].state().transfer(transfer.id).unwrap() {
                 Some(_) => posted += 1,
                 None => dropped += 1,
             }
@@ -1090,7 +1350,7 @@ fn a_shard_that_stops_at_any_time_hangs_nobody() {
         let mut c = Cluster::new(seed, shards);
         let failing = c.rng.below(shards as u64) as usize;
         let operations = 1 + c.rng.below(40);
-        c.disks[failing].0.borrow_mut().fuse = Some(Rc::new(RefCell::new(operations)));
+        c.set_shard_fuse(failing, &Some(Arc::new(AtomicU64::new(operations))));
         let answered = Arc::new(AtomicUsize::new(0));
         let (mut asked, mut stopped) = (0, false);
         let mut steps = 0;
@@ -1139,8 +1399,9 @@ fn a_shard_that_stops_at_any_time_hangs_nobody() {
         assert!(c.unanswered.is_empty(), "a client never got its answer");
         assert_eq!(answered.load(Ordering::Relaxed), asked, "a read never ran");
 
-        c.disks[failing].0.borrow_mut().fuse = None;
-        c.disks[failing].clone().lose_power(&mut c.rng);
+        c.set_shard_fuse(failing, &None);
+        c.disks[failing].lose_power(&mut c.rng);
+        c.directories[failing].lose_power(&mut c.rng);
         c.start().unwrap();
         c.drain();
         c.check_settled();

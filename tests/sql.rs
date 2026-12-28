@@ -461,6 +461,66 @@ async fn transfers_count_once_and_can_be_found_by_account() {
     }
 }
 
+/// Conditions on an account and a time decide what is read, and must not change the result.
+#[tokio::test]
+async fn an_account_statement_has_the_right_rows() {
+    let server = Server::start(3);
+    let client = server.connect().await;
+    let [a, b] = two_accounts(&client).await;
+    for n in 1..=40 {
+        let (debit, credit) = if n % 3 == 0 { (a, b) } else { (b, a) };
+        post(&client, [&Uuid::now_v7(), &debit, &credit], n)
+            .await
+            .unwrap();
+    }
+    let nth = async |n: usize| {
+        let sql = "SELECT posted_at FROM transfers ORDER BY posted_at LIMIT 1";
+        text(&client, &format!("{sql} OFFSET {n}")).await.unwrap()
+    };
+    let (early, late) = (nth(9).await, nth(29).await);
+    let mut conditions: Vec<_> = ["=", "<>", "<", "<=", ">", ">="]
+        .iter()
+        .flat_map(|op| {
+            [
+                format!("posted_at {op} '{early}'"),
+                format!("'{early}' {op} posted_at"),
+            ]
+        })
+        .collect();
+    conditions.push("true".into());
+    conditions.push(format!("posted_at BETWEEN '{early}' AND '{late}'"));
+    conditions.push(format!("NOT posted_at BETWEEN '{early}' AND '{late}'"));
+    conditions.push(format!("posted_at > '{early}' AND posted_at < '{late}'"));
+    conditions.push(format!("posted_at > '{late}' AND posted_at < '{early}'"));
+    let mut rows = 0;
+    for condition in &conditions {
+        for column in ["debit_account", "credit_account"] {
+            for rest in [
+                "ORDER BY posted_at",
+                "ORDER BY posted_at DESC LIMIT 5",
+                "ORDER BY 2 DESC LIMIT 3 OFFSET 2",
+                "ORDER BY amount DESC LIMIT 4",
+                "AND amount > 10 ORDER BY posted_at LIMIT 3",
+            ] {
+                let query = |column: &str| {
+                    let what = "SELECT amount, posted_at FROM transfers";
+                    format!("{what} WHERE {column} = '{a}' AND {condition} {rest}")
+                };
+                // The account's history is not used if the column is hidden in an expression.
+                let plain = query(&format!("coalesce({column}, id)"));
+                let found = text(&client, &query(column)).await.unwrap();
+                assert_eq!(
+                    found,
+                    text(&client, &plain).await.unwrap(),
+                    "{condition} {rest}"
+                );
+                rows += found.matches('|').count();
+            }
+        }
+    }
+    assert!(rows > 500, "{rows} rows");
+}
+
 #[tokio::test]
 async fn a_failed_transaction_has_to_be_rolled_back() {
     let server = Server::start(2);

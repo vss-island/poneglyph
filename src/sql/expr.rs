@@ -60,6 +60,19 @@ pub(crate) enum CompareOp {
     GreaterOrEqual,
 }
 
+impl CompareOp {
+    /// The operator that means the same when its two sides change places.
+    pub fn swapped(self) -> Self {
+        match self {
+            Self::Equal | Self::NotEqual => self,
+            Self::Less => Self::Greater,
+            Self::LessOrEqual => Self::GreaterOrEqual,
+            Self::Greater => Self::Less,
+            Self::GreaterOrEqual => Self::LessOrEqual,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Function {
     /// The start of the transaction. [`Expr::fill`] replaces it.
