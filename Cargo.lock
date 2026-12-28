@@ -1298,6 +1298,7 @@ dependencies = [
  "indexmap",
  "pgwire",
  "postcard",
+ "prost",
  "raft",
  "rcgen",
  "rustls",

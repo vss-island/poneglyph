@@ -30,6 +30,8 @@ const COMMENT: &str = "\
 pub struct Cluster {
     pub(crate) database: u128,
     pub(crate) shard_count: u16,
+    /// How many nodes have each shard. The database works as long as more than half of them do.
+    pub(crate) copies: u16,
     pub(crate) nodes: Vec<Node>,
     /// Set if the database starts with what a backup has.
     pub(crate) restored: Option<RestorePoint>,
@@ -53,12 +55,12 @@ pub(crate) struct Node {
     pub number: u16,
     /// A host name or IP address, and a port.
     pub address: String,
-    /// The shards that it gets when it is created.
+    /// The shards that it gets when it is created. If there are several copies, the first of each.
     first_shards: Option<RangeInclusive<u16>>,
 }
 
 impl Node {
-    pub fn first_shards(&self) -> Vec<ShardId> {
+    fn first_shards(&self) -> Vec<ShardId> {
         let shards = self.first_shards.clone().into_iter().flatten();
         shards.map(ShardId).collect()
     }
@@ -74,12 +76,25 @@ impl Cluster {
     ///
     /// It contains a new private key.
     pub fn generate(addresses: &[String], shard_count: u16) -> Result<String, Error> {
-        Self::generate_with(addresses, shard_count, None)
+        Self::generate_with(addresses, shard_count, 1, None)
+    }
+
+    /// Like [`Self::generate`], but this many nodes have a copy of each shard: 1, 3 or 5. A payment is
+    /// confirmed when more than half of them have it on disk, and the others take over if one is lost.
+    ///
+    /// This number can't be changed later either.
+    pub fn generate_with_copies(
+        addresses: &[String],
+        shard_count: u16,
+        copies: u16,
+    ) -> Result<String, Error> {
+        Self::generate_with(addresses, shard_count, copies, None)
     }
 
     pub(crate) fn generate_with(
         addresses: &[String],
         shard_count: u16,
+        copies: u16,
         restored: Option<RestorePoint>,
     ) -> Result<String, Error> {
         if shard_count == 0 || shard_count == u16::MAX {
@@ -92,6 +107,9 @@ impl Cluster {
         let mut line = |text: String| writeln!(file, "{text}").expect("it is a string");
         line(format!("database {}", Uuid::now_v7()));
         line(format!("shards {shard_count}"));
+        if copies != 1 {
+            line(format!("copies {copies}"));
+        }
         if let Some(RestorePoint { database, until }) = restored {
             line(format!("restored {} {until}", Uuid::from_u128(database)));
         }
@@ -113,6 +131,7 @@ impl Cluster {
     pub fn parse(file: &str) -> Result<Self, Error> {
         let (settings, pem) = file.split_at(file.find("-----BEGIN").unwrap_or(file.len()));
         let (mut database, mut shard_count, mut restored) = (None, None, None);
+        let mut copies = None;
         let mut nodes = Vec::<Node>::new();
         for (number, line) in (1..).zip(settings.lines()) {
             let words: Vec<_> = line.split_whitespace().collect();
@@ -130,6 +149,11 @@ impl Cluster {
                     let count = count.parse().ok();
                     shard_count = count.filter(|n| (1..u16::MAX).contains(n));
                     is_first && shard_count.is_some()
+                }
+                ["copies", count] => {
+                    let is_first = copies.is_none();
+                    copies = count.parse().ok().filter(|n| [1, 3, 5].contains(n));
+                    is_first && copies.is_some()
                 }
                 ["restored", database, until] => {
                     let is_first = restored.is_none();
@@ -162,10 +186,17 @@ impl Cluster {
         if !shards.into_iter().eq((0..shard_count).map(ShardId)) {
             return Err(invalid("each shard must be on exactly one node"));
         }
+        let copies = copies.unwrap_or(1);
+        let with_shards = nodes.iter().filter(|n| n.first_shards.is_some()).count();
+        if with_shards < usize::from(copies) {
+            let detail = format!("{copies} copies of each shard need {copies} nodes with shards");
+            return Err(invalid(detail));
+        }
         let (server, client) = tls(pem.as_bytes())?;
         Ok(Self {
             database,
             shard_count,
+            copies,
             nodes,
             restored,
             server: Arc::new(server),
@@ -195,6 +226,33 @@ impl Cluster {
     pub(crate) fn node(&self, number: u16) -> Result<&Node, Error> {
         let node = self.nodes.iter().find(|n| n.number == number);
         node.ok_or_else(|| invalid(format!("the cluster file has no node {number}")))
+    }
+
+    /// The shards that a node is created with, and the numbers of all nodes that get a copy of each. That
+    /// is nobody if there is only this one.
+    ///
+    /// The copies of a shard are on the nodes that follow the first one. All nodes work this out by
+    /// themselves, so the order of the lines doesn't matter, nor do nodes that were added later.
+    pub(crate) fn first_shards(&self, node: u16) -> Result<Vec<(ShardId, Vec<u16>)>, Error> {
+        let own = self.node(node)?;
+        if self.copies == 1 {
+            let shards = own.first_shards().into_iter();
+            return Ok(shards.map(|shard| (shard, Vec::new())).collect());
+        }
+        let mut nodes: Vec<_> = self.nodes.iter().collect();
+        nodes.retain(|n| n.first_shards.is_some());
+        nodes.sort_by_key(|n| n.number);
+        let mut shards = Vec::new();
+        for (i, first) in nodes.iter().enumerate() {
+            let copies = nodes.iter().cycle().skip(i).take(self.copies.into());
+            let copies: Vec<_> = copies.map(|n| n.number).collect();
+            if copies.contains(&node) {
+                let those = first.first_shards().into_iter();
+                shards.extend(those.map(|shard| (shard, copies.clone())));
+            }
+        }
+        shards.sort();
+        Ok(shards)
     }
 
     /// The address where a node listens for the others.
@@ -256,9 +314,43 @@ mod tests {
         // A node that is added later starts without shards.
         let more = file.replace("shards 8\n", "shards 8\nnode 7 10.0.0.7:5433\n");
         let cluster = Cluster::parse(&more).unwrap();
-        assert_eq!(cluster.node(7).unwrap().first_shards(), []);
+        assert_eq!(cluster.first_shards(7).unwrap(), []);
         assert_eq!(cluster.address(7).unwrap(), "10.0.0.7:5433");
         assert!(cluster.node(4).is_err());
+    }
+
+    #[test]
+    fn the_copies_of_a_shard_are_on_different_nodes() {
+        let addresses = ["a:1", "b:1", "c:1", "d:1"].map(String::from);
+        for copies in [1, 3] {
+            let file = Cluster::generate_with_copies(&addresses, 9, copies).unwrap();
+            // Neither the order nor a node that is added later makes a difference.
+            let mut lines: Vec<_> = file.lines().collect();
+            let last = lines.iter().position(|l| l.starts_with("node 4")).unwrap();
+            lines.swap(last - 3, last);
+            lines.insert(last, "node 9 e:1");
+            for file in [file.clone(), lines.join("\n")] {
+                let cluster = Cluster::parse(&file).unwrap();
+                let mut found = std::collections::BTreeMap::<_, Vec<_>>::new();
+                for node in 1..=4 {
+                    for (shard, on) in cluster.first_shards(node).unwrap() {
+                        assert_eq!(on.is_empty(), copies == 1);
+                        assert!(copies == 1 || on.contains(&node));
+                        found.entry(shard).or_default().push((node, on));
+                    }
+                }
+                assert_eq!(found.len(), 9);
+                for on in found.values() {
+                    assert_eq!(on.len(), usize::from(copies));
+                    assert!(on.iter().all(|(_, all)| *all == on[0].1));
+                }
+                if cluster.node(9).is_ok() {
+                    assert_eq!(cluster.first_shards(9).unwrap(), []);
+                }
+            }
+        }
+        assert!(Cluster::generate_with_copies(&addresses, 9, 2).is_err());
+        assert!(Cluster::generate_with_copies(&addresses, 9, 5).is_err());
     }
 
     #[test]
@@ -270,6 +362,9 @@ mod tests {
             ("shards 4", "shards 0"),
             ("shards 4", "shards 4\nshards 4"),
             ("shards 4", ""),
+            ("shards 4", "shards 4\ncopies 2"),
+            ("shards 4", "shards 4\ncopies 3"),
+            ("shards 4", "shards 4\ncopies 1\ncopies 1"),
             ("database", "databases"),
             ("node 2", "node 1"),
             ("node 2", "node 0"),

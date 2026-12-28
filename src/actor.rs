@@ -33,6 +33,8 @@ use crate::sql::select::Running;
 use crate::storage::{Storage, StorageError};
 use crate::types::{Reject, ShardId, Transaction};
 
+mod copy;
+
 /// The most messages an actor handles with one disk sync.
 const MAX_BATCH: usize = 4096;
 /// How long a shard goes on with a read between two batches at most. If the batches take longer than
@@ -84,6 +86,8 @@ pub(crate) const STACK_SIZE: usize = 64 << 20;
 
 pub(crate) enum Mail {
     Input(Input<ReplyTo>),
+    /// From another copy of the same shard.
+    Copy(Box<raft::prelude::Message>),
     Stop,
 }
 
@@ -102,17 +106,20 @@ struct Place {
     at: At,
     is_running: bool,
     /// Goes up by one each time that the shard moves to another node. If two nodes say that they
-    /// have it, the higher number is right.
+    /// have it, the higher number is right. With several copies, this is the term of the leader.
     epoch: u64,
     /// Why it stopped, if it was on this node. Set just before its clients notice.
     failure: Option<String>,
+    /// The mailbox of the copy on this node, if there are others on other nodes. Then the shard is where
+    /// the leader is.
+    copy: Option<Sender<Mail>>,
 }
 
 enum At {
     Here(Sender<Mail>),
     /// On another node, which may be away.
     Node(Arc<Link>),
-    /// On a node that has not been connected yet, or between two nodes.
+    /// On a node that has not been connected yet, or between two nodes. Or no copy leads.
     Unknown,
 }
 
@@ -121,6 +128,16 @@ impl Place {
         if let At::Here(mailbox) = &self.at {
             let _ = mailbox.send(Mail::Input(input));
         }
+    }
+
+    /// Tells the actor on this node to stop. Returns whether there is one.
+    fn stop(&self) -> bool {
+        let mailbox = match (&self.copy, &self.at) {
+            (Some(mailbox), _) | (None, At::Here(mailbox)) => mailbox,
+            _ => return false,
+        };
+        let _ = mailbox.send(Mail::Stop);
+        true
     }
 
     fn is_on(&self, link: &Arc<Link>) -> bool {
@@ -200,8 +217,7 @@ impl Places {
     /// Stops all shards of this node for good, because another one has them.
     pub fn stop(&self, reason: &str) {
         for place in self.write().iter_mut() {
-            if let At::Here(mailbox) = &place.at {
-                let _ = mailbox.send(Mail::Stop);
+            if place.stop() {
                 place.failure.get_or_insert_with(|| reason.into());
             }
         }
@@ -267,7 +283,7 @@ impl Places {
                 eprintln!("node {node} also has shard {shard}, but that copy is ignored");
                 continue;
             }
-            if matches!(place.at, At::Here(_)) {
+            if matches!(place.at, At::Here(_)) && place.copy.is_none() {
                 // The files here are from before the shard moved. Its actor stops, because this drops
                 // its mailbox.
                 eprintln!(
@@ -507,6 +523,11 @@ impl Places {
         match &place.at {
             At::Here(_) => place.failure.clone(),
             At::Node(link) if link.is_up() => None,
+            _ if place.failure.is_some() => place.failure.clone(),
+            _ if place.copy.is_some() => Some(
+                "too few of the nodes with a copy can be reached, or they are choosing a leader"
+                    .into(),
+            ),
             At::Node(link) => Some(format!("node {} can't be reached", link.node)),
             At::Unknown => Some("no node that can be reached has it".into()),
         }
@@ -582,6 +603,7 @@ impl ActorSystem {
             is_running: false,
             epoch: 0,
             failure: None,
+            copy: None,
         });
         let system = Self {
             places: Arc::new(Places {
@@ -641,6 +663,7 @@ impl ActorSystem {
             is_running: true,
             epoch,
             failure: None,
+            copy: None,
         };
         for (other, place) in (0..).map(ShardId).zip(places.iter()) {
             if other != own_id {
@@ -684,9 +707,7 @@ impl ActorSystem {
     pub fn stop_all(&self) {
         // Decisions still on their way to another shard arrive when the ledger is next opened.
         for place in self.places.read().iter() {
-            if let At::Here(mailbox) = &place.at {
-                let _ = mailbox.send(Mail::Stop);
-            }
+            place.stop();
         }
         for (_, thread) in self.threads().drain() {
             let _ = thread.join();
@@ -784,6 +805,7 @@ fn handle_mail<S: Storage>(
         {
             match mail {
                 Mail::Input(input) => inputs.push(input),
+                Mail::Copy(_) => unreachable!("there are no other copies"),
                 Mail::Stop => {
                     stopping = true;
                     break;

@@ -41,6 +41,8 @@ const CHUNK: u64 = 4 << 20;
 const SMALL: u64 = 1 << 20;
 /// If a shard writes faster than its log can be copied, it has to stop at some point.
 const MAX_ROUNDS: u32 = 10;
+/// This needs a way to change which nodes have the copies.
+const NO_MOVES: &str = "shards with several copies can't move yet";
 /// When to try again to take a shard that was given to this node.
 const RETRY: Duration = Duration::from_secs(2);
 
@@ -244,6 +246,9 @@ impl Files {
             return Err(format!("there is no shard {}", shard.0));
         }
         if let Some(holding) = self.node.read().get(shard) {
+            if !holding.copies.is_empty() {
+                return Err(NO_MOVES.into());
+            }
             return match holding.given {
                 None if self.actors.places().runs_here(shard) => Ok(()),
                 None => Err("it is on this node, but has failed".into()),
@@ -307,6 +312,7 @@ impl Files {
                 shard,
                 epoch,
                 given: None,
+                copies: Vec::new(),
             });
         })?;
         let mut opened = [opened];
@@ -404,8 +410,11 @@ impl Files {
     }
 
     fn give(&self, shard: ShardId, to: u16) -> Result<MoveResponse, String> {
-        let holding = self.node.read().get(shard).copied();
+        let holding = self.node.read().get(shard).cloned();
         let holding = holding.ok_or_else(|| format!("shard {} isn't on this node", shard.0))?;
+        if !holding.copies.is_empty() {
+            return Err(NO_MOVES.into());
+        }
         if let Some(given) = holding.given {
             if given.to != to {
                 return Err(format!("it is on its way to node {}", given.to));
@@ -447,7 +456,9 @@ impl Files {
     /// Lets go of a shard that another node has with a higher epoch, although it was never given away
     /// here. So the files are from a backup. They stay, in case that somebody wants to look at them.
     fn drop_old_copy(&self, shard: ShardId, epoch: u64) {
-        let is_old = |h: &Holding| h.shard == shard && h.epoch < epoch && h.given.is_none();
+        let is_old = |h: &Holding| {
+            h.shard == shard && h.epoch < epoch && h.given.is_none() && h.copies.is_empty()
+        };
         if !self.node.read().shards.iter().any(is_old) {
             return;
         }
@@ -751,6 +762,7 @@ mod tests {
                 shard: SHARD,
                 epoch: 1,
                 given: None,
+                copies: Vec::new(),
             });
         });
         let old = pair.open(1);
@@ -793,6 +805,7 @@ mod tests {
                 shard: SHARD,
                 epoch: 4,
                 given: None,
+                copies: Vec::new(),
             });
         });
         let (_old, _new) = (pair.open(1), pair.open(2));
