@@ -356,19 +356,29 @@ impl State {
     /// All accounts that were open at a time, with what they had received and spent by then. The
     /// pending amounts are those of now.
     pub fn accounts_at(&self, at: u64) -> impl Iterator<Item = Stored<AccountBalance>> {
-        let opened = self
-            .accounts
-            .values()
-            .filter(move |a| a.now.opened_at <= at);
-        opened.map(move |a| {
-            let mut then = a.now;
-            if a.last_posted > at {
-                let totals = self.totals_at(a.now.account.id, at)?.unwrap_or_default();
-                then.debits_posted = totals.debits_posted;
-                then.credits_posted = totals.credits_posted;
-            }
-            Ok(then)
-        })
+        let known = self.accounts.values();
+        known.filter_map(move |a| self.known_at(a, at).transpose())
+    }
+
+    /// One account as in [`State::accounts_at`], or `None` if it wasn't open yet.
+    pub fn account_at(&self, id: AccountId, at: u64) -> Stored<Option<AccountBalance>> {
+        match self.accounts.get(&id) {
+            Some(a) => self.known_at(a, at),
+            None => Ok(None),
+        }
+    }
+
+    fn known_at(&self, a: &Known, at: u64) -> Stored<Option<AccountBalance>> {
+        if a.now.opened_at > at {
+            return Ok(None);
+        }
+        let mut then = a.now;
+        if a.last_posted > at {
+            let totals = self.totals_at(a.now.account.id, at)?.unwrap_or_default();
+            then.debits_posted = totals.debits_posted;
+            then.credits_posted = totals.credits_posted;
+        }
+        Ok(Some(then))
     }
 
     /// Every transfer with a part on this shard, by id.

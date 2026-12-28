@@ -12,7 +12,7 @@ use super::bind::{Aggregate, AggregateKind};
 use super::catalog::{Table, TableId, decode_row};
 use super::error::{SqlError, code};
 use super::expr::{CompareOp, Expr, Row, add, divide};
-use super::plan::{Order, Select, SortKey};
+use super::plan::{Order, Select, SortKey, Source};
 use super::value::{Type, Value, check_numeric, integer, out_of_range};
 use super::{Database, read_error};
 use crate::question::{Answer, Question};
@@ -25,6 +25,8 @@ use crate::types::{AccountBalance, AccountId, PostedTransfer, RowKey, ShardId, T
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 enum Access {
     Account(AccountId),
+    /// The account as it was at [`Scan::at`].
+    AccountAt(AccountId),
     Transfer(TransferId),
     /// The transfers of one account from one time to another, both included. All of them are on the
     /// account's shard.
@@ -41,7 +43,7 @@ pub(crate) struct Scan {
     access: Access,
     /// The number of rows that the whole result needs.
     needed: Option<usize>,
-    /// If it looks at everything, it leaves out what was posted after this time.
+    /// If it looks at everything or at the past, it leaves out what was posted after this time.
     at: u64,
 }
 
@@ -75,13 +77,15 @@ pub(crate) fn run(
 
     let select = Arc::new(select);
     let mut parts = Vec::new();
-    match &select.table {
+    match &select.from {
         None => {
             let mut part = Part::new(&select, needed);
             part.add(&no_columns)?;
             parts.push(part.finish());
         }
-        Some(table) if matches!(table.id, TableId::SchemaTables | TableId::SchemaColumns) => {
+        Some(Source { table, .. })
+            if matches!(table.id, TableId::SchemaTables | TableId::SchemaColumns) =>
+        {
             let mut part = Part::new(&select, needed);
             if db.has_other_nodes {
                 db.reload_catalog().map_err(read_error)?;
@@ -93,18 +97,26 @@ pub(crate) fn run(
             }
             parts.push(part.finish());
         }
-        Some(table) => {
+        Some(Source { table, at: past }) => {
+            let past = past.as_ref().map(|e| e.eval(&no_columns)).transpose()?;
             let access = choose_access(table, select.filter.as_ref());
             let count = db.ledger.shard_count();
             let shard = match &access {
-                Access::Account(id) | Access::TransfersOf(id, ..) => Some(id.shard(count)),
+                Access::Account(id) | Access::AccountAt(id) | Access::TransfersOf(id, ..) => {
+                    Some(id.shard(count))
+                }
                 Access::Transfer(id) => Some(id.shard(count)),
                 Access::Row(key) => Some(key.shard(count)),
                 Access::Everything => None,
             };
-            let at = match shard {
-                None if count > 1 => db.ledger.snapshot().map_err(read_error)?,
-                _ => u64::MAX, // One shard is at one time anyway.
+            let shards = shard.map_or(0..count, |s| s.0..s.0 + 1).map(ShardId);
+            let at = match past {
+                // One shard is at one time anyway.
+                None if shards.len() == 1 => u64::MAX,
+                None => db.ledger.snapshot().map_err(read_error)?,
+                Some(Value::Timestamptz(past)) => past_or_now(db, past)?,
+                // Nothing was there at an unknown time.
+                Some(_) => 0,
             };
             let scan = Scan {
                 select: select.clone(),
@@ -112,7 +124,6 @@ pub(crate) fn run(
                 needed,
                 at,
             };
-            let shards = shard.map_or(0..count, |s| s.0..s.0 + 1).map(ShardId);
             let answers = db.ledger.ask_all(shards, &Question::Scan(Arc::new(scan)));
             for answer in answers.map_err(read_error)? {
                 let Answer::Scan(part) = answer else {
@@ -128,6 +139,21 @@ pub(crate) fn run(
         rows.truncate(limit);
     }
     Ok(rows)
+}
+
+/// The last nanosecond that counts for `accounts_at(past)`, or now if that is in the future.
+///
+/// The answer for a past time must never change, so it is read at exactly that time. The rest of its
+/// microsecond belongs to it, because times are shown without their last three digits.
+fn past_or_now(db: &Database, past: i64) -> Result<u64, SqlError> {
+    let past = first_nano(past.saturating_add(1)).saturating_sub(1);
+    let is_past = |now: u64| past <= now.saturating_add(1_000);
+    if is_past(crate::actor::now()) {
+        return Ok(past);
+    }
+    // The clock of any shard can be ahead of this machine's, and a client may have seen its times.
+    let now = db.ledger.snapshot().map_err(read_error)?;
+    Ok(if is_past(now) { past } else { now })
 }
 
 fn no_columns(_: usize) -> Value {
@@ -147,6 +173,7 @@ impl Select {
             .chain(&mut self.having)
             .chain(&mut self.limit)
             .chain(&mut self.offset)
+            .chain(self.from.iter_mut().filter_map(|f| f.at.as_mut()))
             .chain(self.order.iter_mut().filter_map(|o| match &mut o.by {
                 SortKey::Output(_) => None,
                 SortKey::Expr(e) => Some(e),
@@ -197,6 +224,7 @@ fn choose_access(table: &Table, filter: Option<&Expr>) -> Access {
     };
     let found = match table.id {
         TableId::Accounts => id("id").map(|id| Access::Account(id.into())),
+        TableId::AccountsAt => id("id").map(|id| Access::AccountAt(id.into())),
         TableId::Transfers => {
             let of = |column| id(column).map(|id| Access::TransfersOf(id.into(), first, last));
             id("id")
@@ -219,11 +247,15 @@ fn choose_access(table: &Table, filter: Option<&Expr>) -> Access {
     found.unwrap_or(Access::Everything)
 }
 
+/// The first nanosecond of a microsecond. Nothing in a ledger is from before 1970.
+fn first_nano(micros: i64) -> u64 {
+    u64::try_from(micros).unwrap_or(0).saturating_mul(1_000)
+}
+
 /// The first and last time in nanoseconds that can match a comparison with `at`, which is in
 /// microseconds. A column shows a time without its last three digits.
 fn nanos_that_match(op: CompareOp, at: i64) -> (u64, u64) {
-    let start = |micros: i64| u64::try_from(micros).unwrap_or(0).saturating_mul(1_000);
-    let (first, after) = (start(at), start(at.saturating_add(1)));
+    let (first, after) = (first_nano(at), first_nano(at.saturating_add(1)));
     match op {
         CompareOp::Equal => (first, after),
         CompareOp::NotEqual => (0, u64::MAX),
@@ -242,7 +274,7 @@ fn history_direction(select: &Select) -> Option<Direction> {
         SortKey::Expr(e) => e,
         SortKey::Output(index) => &select.output[*index],
     };
-    let table = select.table.as_ref()?;
+    let table = &select.from.as_ref()?.table;
     let is_time = matches!(by, Expr::Column(i) if Some(*i) == table.column("posted_at"));
     is_time.then_some(if order.descending {
         Direction::Descending
@@ -255,6 +287,7 @@ impl Scan {
     pub fn scope(&self) -> Scope {
         match &self.access {
             Access::Account(id) | Access::TransfersOf(id, ..) => Scope::Account(*id),
+            Access::AccountAt(id) => Scope::AccountSnapshot(*id, self.at),
             Access::Transfer(id) => Scope::Transfer(*id),
             Access::Row(key) => Scope::Row(key.clone()),
             Access::Everything if self.at == u64::MAX => Scope::All,
@@ -277,7 +310,7 @@ fn scan(state: &State, scan: &Scan) -> Result<PartResult, SqlError> {
     } = scan;
     let at = *at;
     let mut part = Part::new(select, *needed);
-    let table = select.table.as_ref().expect("a scan needs a table");
+    let table = &select.from.as_ref().expect("a scan needs a table").table;
     match (table.id, access) {
         (TableId::Accounts, Access::Account(id)) => {
             if let Some(account) = state.account(*id) {
@@ -288,6 +321,19 @@ fn scan(state: &State, scan: &Scan) -> Result<PartResult, SqlError> {
             for account in state.accounts_at(at) {
                 let account = account?;
                 if part.add(&|i| account_column(&account, i))?.is_full() {
+                    break;
+                }
+            }
+        }
+        (TableId::AccountsAt, Access::AccountAt(id)) => {
+            if let Some(account) = state.account_at(*id, at)? {
+                part.add(&|i| account_at_column(&account, i))?;
+            }
+        }
+        (TableId::AccountsAt, _) => {
+            for account in state.accounts_at(at) {
+                let account = account?;
+                if part.add(&|i| account_at_column(&account, i))?.is_full() {
                     break;
                 }
             }
@@ -358,6 +404,12 @@ fn account_column(a: &AccountBalance, index: usize) -> Value {
         8 => Value::from_nanos(a.opened_at),
         _ => unreachable!("accounts has nine columns"),
     }
+}
+
+/// The columns are in the order of [`Table::accounts_at`].
+fn account_at_column(a: &AccountBalance, index: usize) -> Value {
+    // That has no pending amounts.
+    account_column(a, if index < 6 { index } else { index + 2 })
 }
 
 /// The columns are in the order of [`Table::transfers`].

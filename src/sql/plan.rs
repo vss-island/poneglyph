@@ -56,7 +56,7 @@ pub struct OutputColumn {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Select {
-    pub table: Option<Arc<Table>>,
+    pub from: Option<Source>,
     pub filter: Option<Expr>,
     /// With a grouping, the expressions below see its rows instead of the table's.
     pub grouping: Option<GroupPlan>,
@@ -66,6 +66,14 @@ pub(crate) struct Select {
     pub order: Vec<Order>,
     pub limit: Option<Expr>,
     pub offset: Option<Expr>,
+}
+
+/// Where the rows of a SELECT come from.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Source {
+    pub table: Arc<Table>,
+    /// The time in `accounts_at(…)`.
+    pub at: Option<Expr>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -447,17 +455,17 @@ fn plan_query(
         return Err(unsupported_clause(query));
     }
 
-    let (table, table_name) = match select.from.as_slice() {
+    let (from, table_name) = match select.from.as_slice() {
         [] => (None, String::new()),
         [from] if from.joins.is_empty() => {
-            let (table, name) = plan_from(&from.relation, catalog)?;
-            (Some(table), name)
+            let (source, name) = plan_from(&from.relation, catalog, params)?;
+            (Some(source), name)
         }
         _ => return Err(SqlError::unsupported("a query on several tables")),
     };
     let mut binder = Binder {
         params,
-        table: table.as_deref(),
+        table: from.as_ref().map(|f| &*f.table),
         table_name,
         grouping: None,
     };
@@ -578,7 +586,7 @@ fn plan_query(
     let limit = limit.map(&mut count).transpose()?;
     let offset = offset.map(&mut count).transpose()?;
     Ok(Select {
-        table,
+        from,
         filter,
         grouping,
         having,
@@ -590,8 +598,16 @@ fn plan_query(
     })
 }
 
-fn plan_from(from: &TableFactor, catalog: &Catalog) -> Result<(Arc<Table>, String), SqlError> {
-    let TableFactor::Table { name, alias, .. } = from else {
+/// Finds a table, and the name that its columns can be qualified with.
+fn plan_from(
+    from: &TableFactor,
+    catalog: &Catalog,
+    params: &mut Vec<Option<Type>>,
+) -> Result<(Source, String), SqlError> {
+    let TableFactor::Table {
+        name, alias, args, ..
+    } = from
+    else {
         return Err(SqlError::unsupported("a subquery"));
     };
     let mut understood = blank_query("SELECT 1 FROM t");
@@ -602,9 +618,11 @@ fn plan_from(from: &TableFactor, catalog: &Catalog) -> Result<(Arc<Table>, Strin
     if let TableFactor::Table {
         name: blank_name,
         alias: blank_alias,
+        args: blank_args,
         ..
     } = &mut blank
     {
+        blank_args.clone_from(args);
         blank_name.clone_from(name);
         blank_alias.clone_from(alias);
     }
@@ -617,8 +635,39 @@ fn plan_from(from: &TableFactor, catalog: &Catalog) -> Result<(Arc<Table>, Strin
         return Err(unsupported_clause(from));
     }
     let (schema, name) = split_name(name)?;
-    let table = catalog.find(schema.as_deref(), &name)?;
-    Ok((table, table_alias.unwrap_or(name)))
+    let source = match args {
+        None => Source {
+            table: catalog.find(schema.as_deref(), &name)?,
+            at: None,
+        },
+        Some(args) => {
+            let function = catalog.function(schema.as_deref(), &name);
+            let mut binder = Binder {
+                params,
+                table: None,
+                table_name: String::new(),
+                grouping: None,
+            };
+            let at = match (args.args.as_slice(), &args.settings) {
+                ([ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(at))], None) => at,
+                _ => return Err(no_table_function(from)),
+            };
+            let at = binder.bind(at)?;
+            let (Some(table), None | Some(Type::Timestamptz)) = (function, at.ty) else {
+                return Err(no_table_function(from));
+            };
+            Source {
+                table,
+                at: Some(binder.convert(at, Type::Timestamptz, false)?),
+            }
+        }
+    };
+    Ok((source, table_alias.unwrap_or(name)))
+}
+
+fn no_table_function(from: &TableFactor) -> SqlError {
+    SqlError::new(code::NO_FUNCTION, format!("function {from} does not exist"))
+        .hint("The only function in FROM is accounts_at(timestamptz).")
 }
 
 /// The most columns of a result, as in Postgres. The protocol counts them in 16 bits.

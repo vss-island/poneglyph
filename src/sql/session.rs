@@ -290,10 +290,10 @@ impl Session {
                 Ok(Outcome::Done("CREATE TABLE"))
             }
             Plan::Select(select) => {
-                if let (Some(open), Some(table)) = (&self.transaction, &select.table)
-                    && open.has_written(table.id)
+                if let (Some(open), Some(from)) = (&self.transaction, &select.from)
+                    && open.has_written(from.table.id)
                 {
-                    let what = format!("reading \"{}\" after writing to it", table.name);
+                    let what = format!("reading \"{}\" after writing to it", from.table.name);
                     return Err(
                         SqlError::unsupported(format!("{what} in the same transaction"))
                             .hint("Read before you write, or after COMMIT."),
@@ -474,7 +474,7 @@ impl Open {
     fn has_written(&self, table: TableId) -> bool {
         match table {
             // A transfer changes accounts.
-            TableId::Accounts => [table, TableId::Transfers]
+            TableId::Accounts | TableId::AccountsAt => [TableId::Accounts, TableId::Transfers]
                 .iter()
                 .any(|t| self.written.contains(t)),
             table => self.written.contains(&table),

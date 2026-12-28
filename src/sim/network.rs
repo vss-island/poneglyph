@@ -542,7 +542,11 @@ fn many_refusals_on_a_busy_account_take_little_time() {
 fn a_restart_with_an_earlier_clock_does_not_change_the_past() {
     // Without a store, and with one that has everything in the log.
     for memory in [1 << 20, 1] {
-        for scope in [|_, at| Scope::Snapshot(at), Scope::Past] {
+        for scope in [
+            |_, at| Scope::Snapshot(at),
+            Scope::Past,
+            Scope::AccountSnapshot,
+        ] {
             let mut c = Cluster::with_memory(1, 1, memory);
             let transfer = |n| Transfer {
                 id: transfer_id(0, n),
