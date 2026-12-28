@@ -182,7 +182,7 @@ impl Auditor {
 
 impl Cluster {
     /// Loses, repeats or reorders messages that are on their way to a shard.
-    fn disturb(&mut self, to: usize) {
+    pub fn disturb(&mut self, to: usize) {
         let inbox = &mut self.inboxes[to];
         let is_message = |i: &Input<Token>| matches!(i, Input::Peer { .. });
         let messages: Vec<usize> = (0..inbox.len())

@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::entry::{self, HistoryEntry, Place};
 use crate::log::{LogIdentity, LogPosition, Replay};
+use crate::old_rows::OldRows;
 use crate::record::{
     Attempt, Entry, Key, Lsn, Record, put_attempt, put_bytes, put_writes, take, take_attempt,
     take_bytes, take_writes,
@@ -121,6 +122,8 @@ pub(crate) struct State {
     /// Has the transfers, the settled history, the rows, and the posting time of every transaction
     /// that this shard coordinated, for shards that ask.
     store: Store,
+    /// What the last changes of rows replaced.
+    old_rows: OldRows,
     /// The highest [`Record::Ceiling`].
     ceiling: u64,
     /// The most log to replay after a restart, in bytes, and how much of the log was there when the
@@ -140,6 +143,7 @@ impl State {
         memory: usize,
     ) -> Result<(Self, Option<LogPosition>), StorageError> {
         let (store, checkpoint) = Store::open(directory, *identity, memory, entry::filter_key)?;
+        let last_at = checkpoint.as_ref().map_or(0, |c| c.position.last_at);
         let mut state = Self {
             shard: identity.shard,
             shard_count: identity.shard_count,
@@ -151,6 +155,7 @@ impl State {
             held_keys: HashMap::new(),
             unsettled: BTreeMap::new(),
             store,
+            old_rows: OldRows::new(memory, last_at),
             ceiling: 0,
             max_replay: 4 * memory as u64,
             saved: 0,
@@ -161,9 +166,9 @@ impl State {
         let accounts = decoded(state.store.scan(entry::all_accounts())?, |key, value| {
             entry::decode_account(key, value)
         });
-        let last_posted = checkpoint.position.last_at;
         let accounts = accounts.map(|a| {
             let now = a?;
+            let last_posted = last_at;
             Ok((now.account.id, Known { now, last_posted }))
         });
         let accounts = accounts.collect::<Result<_, StorageError>>()?;
@@ -454,9 +459,52 @@ impl State {
             .transpose()
     }
 
-    pub fn rows(&self, table: u32) -> Result<impl Iterator<Item = Stored<Row>>, StorageError> {
+    /// Whether rows can still be read as they were at a time.
+    pub fn has_rows_at(&self, at: u64) -> bool {
+        self.old_rows.reach_back_to(at)
+    }
+
+    /// A row as it was at a time. The state must still [have](Self::has_rows_at) that.
+    pub fn row_at(&self, key: &RowKey, at: u64) -> Result<Option<Row>, StorageError> {
+        let now = self.row(key)?.filter(|row| row.posted_at <= at);
+        Ok(now.or_else(|| self.old_rows.row_at(key, at).cloned()))
+    }
+
+    /// The rows of a table as they were at a time, without those that have one of the `hidden` keys.
+    /// The state must still [have](Self::has_rows_at) that time.
+    pub fn rows_at<'a>(
+        &'a self,
+        table: u32,
+        at: u64,
+        hidden: &'a HashSet<Arc<[u8]>>,
+    ) -> Result<impl Iterator<Item = Stored<Row>> + 'a, StorageError> {
         let scan = self.store.scan(entry::all_rows(table))?;
-        Ok(decoded(scan, |_, value| to_row(value)))
+        let now = decoded(scan, |key, value| {
+            let is_hidden = !hidden.is_empty() && hidden.contains(entry::decode_row_key(key)?);
+            Some((is_hidden, to_row(value)?))
+        });
+        let now = now.filter_map(move |found| match found {
+            Ok((is_hidden, row)) => (!is_hidden && row.posted_at <= at).then_some(Ok(row)),
+            Err(e) => Some(Err(e)),
+        });
+        // If a row was there and has changed since, the one that is there now is later.
+        let old = self.old_rows.at(table, at);
+        let old = old.filter(|(key, _)| !hidden.contains(&key.key));
+        Ok(now.chain(old.map(|(_, row)| Ok(row.clone()))))
+    }
+
+    /// Whether the rows that this part makes may have been there before and be deleted by now, all
+    /// after a time.
+    pub fn may_be_deleted_since(&self, part: &[(usize, Write)], at: u64) -> bool {
+        part.iter().any(|(_, write)| match write {
+            Write::InsertRow { key, .. }
+            | Write::ChangeRow {
+                key,
+                expected: None,
+                ..
+            } => self.old_rows.may_be_deleted_since(key, at),
+            _ => false,
+        })
     }
 
     /// All tables, on shard 0. Other shards have none.
@@ -475,8 +523,10 @@ impl State {
         let mut scan = self.store.scan(everything).unwrap();
         while scan.next().unwrap() {
             // The copies of the accounts are only up to date at a checkpoint.
-            if entry::decode_account(scan.key(), scan.value().unwrap()).is_none() {
-                entries.push((scan.key().to_vec(), scan.value().unwrap().to_vec()));
+            if let Some(value) = scan.value()
+                && entry::decode_account(scan.key(), value).is_none()
+            {
+                entries.push((scan.key().to_vec(), value.to_vec()));
             }
         }
         let accounts: BTreeMap<_, _> = self.accounts().map(|a| (a.account.id, *a)).collect();
@@ -507,7 +557,12 @@ impl State {
         };
         for (index, write) in writes {
             let index = *index;
-            match self.existing(write)? {
+            let holder = self.holder(&write.key());
+            // A hold on a row can be about to change or delete the one that is there.
+            if let (Key::Row(_), Some(attempt)) = (write.key(), holder) {
+                return Ok(Err(Problem::HeldBy(attempt)));
+            }
+            match self.existing(index, write)? {
                 Ok(None) => {}
                 Ok(Some(posted_at)) => {
                     checked.duplicates.push(Duplicate { index, posted_at });
@@ -515,7 +570,7 @@ impl State {
                 }
                 Err(reject) => return Ok(Err(Problem::Rejected(index, reject))),
             }
-            if let Some(attempt) = self.holder(&write.key()) {
+            if let Some(attempt) = holder {
                 return Ok(Err(Problem::HeldBy(attempt)));
             }
             match write {
@@ -527,7 +582,7 @@ impl State {
                     Ok(ledger) => checked.ledgers.extend(ledger.map(|l| (index, l))),
                     Err(reject) => return Ok(Err(Problem::Rejected(index, reject))),
                 },
-                Write::InsertRow { .. } | Write::CreateTable { .. } => {}
+                Write::InsertRow { .. } | Write::ChangeRow { .. } | Write::CreateTable { .. } => {}
             }
         }
         Ok(Ok(checked))
@@ -558,8 +613,13 @@ impl State {
         one_side.collect()
     }
 
-    /// When the same write was made before, or an error if its key was used for something else.
-    fn existing(&self, write: &Write) -> Result<Result<Option<u64>, Reject>, StorageError> {
+    /// When the same write was made before, or an error if it can't be made any more. `index` is its
+    /// place in the transaction.
+    fn existing(
+        &self,
+        index: usize,
+        write: &Write,
+    ) -> Result<Result<Option<u64>, Reject>, StorageError> {
         Ok(match write {
             Write::OpenAccount(account) => match self.account(account.id) {
                 Some(a) if a.account == *account => Ok(Some(a.opened_at)),
@@ -573,6 +633,13 @@ impl State {
             },
             // What a row or a table contains is up to the SQL layer. Here only the key counts.
             Write::InsertRow { key, .. } => Ok(self.row(key)?.map(|r| r.posted_at)),
+            Write::ChangeRow { key, expected, .. } => {
+                match (self.row(key)?.map(|r| r.posted_at), expected) {
+                    (found, expected) if found == *expected => Ok(None),
+                    (_, None) => Err(Reject::AlreadyExists(index)),
+                    (_, Some(_)) => Err(Reject::RowChanged(index)),
+                }
+            }
             Write::CreateTable { name, .. } => {
                 let table = self.tables.iter().find(|t| t.name == *name);
                 Ok(table.map(|t| t.posted_at))
@@ -582,10 +649,13 @@ impl State {
 
     /// Makes one logged change. An error means the log contradicts itself.
     pub fn apply(&mut self, lsn: Lsn, entry: &Entry) -> Result<(), StorageError> {
-        self.change(lsn, entry).map_err(StorageError::Corrupt)
+        self.change(lsn, entry).map_err(|e| match e {
+            Wrong::Log(detail) => StorageError::Corrupt(detail),
+            Wrong::Store(e) => e,
+        })
     }
 
-    fn change(&mut self, lsn: Lsn, entry: &Entry) -> Result<(), String> {
+    fn change(&mut self, lsn: Lsn, entry: &Entry) -> Result<(), Wrong> {
         let own = |lsn| Attempt {
             coordinator: self.shard,
             lsn,
@@ -602,7 +672,7 @@ impl State {
                     held_at: entry.at,
                     writes: writes.clone(),
                 };
-                self.add_hold(own(lsn), hold)
+                Ok(self.add_hold(own(lsn), hold)?)
             }
             Record::Held {
                 attempt,
@@ -610,7 +680,7 @@ impl State {
                 writes,
             } => {
                 if attempt.coordinator == self.shard {
-                    return Err(format!("{attempt:?} has the wrong coordinator"));
+                    return Err(format!("{attempt:?} has the wrong coordinator").into());
                 }
                 let hold = Hold {
                     participants: Vec::new(),
@@ -618,7 +688,7 @@ impl State {
                     held_at: entry.at,
                     writes: writes.clone(),
                 };
-                self.add_hold(*attempt, hold)
+                Ok(self.add_hold(*attempt, hold)?)
             }
             Record::Committed { hold } => {
                 let ended = self.end_hold(own(*hold))?;
@@ -651,10 +721,10 @@ impl State {
         }
     }
 
-    fn write_all(&mut self, writes: &[Write], at: u64, coordinator: ShardId) -> Result<(), String> {
+    fn write_all(&mut self, writes: &[Write], at: u64, coordinator: ShardId) -> Result<(), Wrong> {
         for (index, write) in writes.iter().enumerate() {
             if !write.shards(self.shard_count).any(|s| s == self.shard) {
-                return Err(format!("{:?} belongs to another shard", write.key()));
+                return Err(format!("{:?} belongs to another shard", write.key()).into());
             }
             let replaced = match write {
                 Write::OpenAccount(account) => {
@@ -693,6 +763,29 @@ impl State {
                     let value = entry::encode_row(at, value);
                     self.store.put(&entry::row_key(key), &value)
                 }
+                Write::ChangeRow {
+                    key,
+                    expected,
+                    value,
+                } => {
+                    let found = self.row(key)?;
+                    if found.as_ref().map(|r| r.posted_at) != *expected {
+                        let message = format!("{key:?} is not what a change of it expects");
+                        return Err(message.into());
+                    }
+                    match value {
+                        Some(value) => {
+                            let value = entry::encode_row(at, value);
+                            self.store.put(&entry::row_key(key), &value);
+                        }
+                        None if found.is_some() => self.store.delete(&entry::row_key(key)),
+                        None => {}
+                    }
+                    if let Some(row) = found {
+                        self.old_rows.add(key, row, at, value.is_none());
+                    }
+                    false
+                }
                 Write::CreateTable { name, definition } => {
                     let known = self.tables.iter().any(|t| t.name == *name);
                     self.tables.push(Table {
@@ -704,7 +797,7 @@ impl State {
                 }
             };
             if replaced {
-                return Err(format!("{:?} was written twice", write.key()));
+                return Err(format!("{:?} was written twice", write.key()).into());
             }
         }
         Ok(())
@@ -863,6 +956,25 @@ impl State {
     }
 }
 
+/// Why a logged change can't be made.
+enum Wrong {
+    /// The log contradicts itself.
+    Log(String),
+    Store(StorageError),
+}
+
+impl From<String> for Wrong {
+    fn from(detail: String) -> Self {
+        Self::Log(detail)
+    }
+}
+
+impl From<StorageError> for Wrong {
+    fn from(e: StorageError) -> Self {
+        Self::Store(e)
+    }
+}
+
 /// Hands each logged record to the state, and lets the store write along the way. So the memory that
 /// is needed doesn't grow with the log.
 impl Replay for State {
@@ -875,8 +987,12 @@ impl Replay for State {
             _ => &[],
         };
         for write in writes {
-            if !matches!(self.existing(write)?, Ok(None)) {
-                let message = format!("{:?} was written twice", write.key());
+            if !matches!(self.existing(0, write)?, Ok(None)) {
+                let problem = match write {
+                    Write::ChangeRow { .. } => "is not what a change of it expects",
+                    _ => "was written twice",
+                };
+                let message = format!("{:?} {problem}", write.key());
                 return Err(StorageError::Corrupt(message));
             }
         }
@@ -1087,7 +1203,35 @@ mod tests {
             amount: 1,
         });
         let big = transfer(1, u128::MAX);
-        let bad: [(&str, Vec<Record>); 13] = [
+        let change = |expected, value: Option<Arc<[u8]>>| Write::ChangeRow {
+            key: RowKey {
+                table: 0,
+                place: 0,
+                key: [1].into(),
+            },
+            expected,
+            value,
+        };
+        let row = || Some([1].into());
+        let bad: [(&str, Vec<Record>); 17] = [
+            ("expects", vec![applied(&[change(Some(1), row())])]),
+            ("expects", vec![applied(&[change(Some(1), None)])]),
+            (
+                "expects",
+                vec![
+                    applied(&[change(None, row())]),
+                    applied(&[change(None, row())]),
+                ],
+            ),
+            // It was made at 2 and deleted at 3.
+            (
+                "expects",
+                vec![
+                    applied(&[change(None, row())]),
+                    applied(&[change(Some(2), None)]),
+                    applied(&[change(Some(2), row())]),
+                ],
+            ),
             ("wrong coordinator", vec![held(0, 1, &[])]),
             ("another shard", vec![applied(&[account(1)])]),
             ("another shard", vec![applied(&[elsewhere])]),

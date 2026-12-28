@@ -66,10 +66,28 @@ statement error (0A000)
 INSERT INTO t VALUES (1, 5) ON CONFLICT (a) DO UPDATE SET b = 5
 
 statement error (0A000)
-UPDATE t SET b = 5
+UPDATE t SET b = 5 FROM t x
 
 statement error (0A000)
-DELETE FROM t
+UPDATE t SET (a, b) = (1, 5)
+
+statement error (0A000)
+UPDATE t SET b = 5 LIMIT 1
+
+statement error (0A000)
+UPDATE t SET b = (SELECT 5)
+
+statement error (0A000)
+DELETE FROM t USING t x
+
+statement error (0A000)
+DELETE FROM t LIMIT 1
+
+statement error (0A000)
+DELETE FROM information_schema.tables
+
+statement error (0A000)
+UPDATE accounts_at(now()) SET ledger = 5
 
 statement error (0A000)
 TRUNCATE t
@@ -143,15 +161,15 @@ SELECT count(*) FROM accounts
 ----
 0
 
-# A transaction can't read what it has written.
+# A transaction can't read what it has written to the ledger.
 statement ok
 BEGIN
 
 statement ok
-INSERT INTO t VALUES (3, 3)
+INSERT INTO accounts (ledger) VALUES (3)
 
 statement error (0A000)
-SELECT a FROM t
+SELECT count(*) FROM accounts
 
 statement ok
 ROLLBACK

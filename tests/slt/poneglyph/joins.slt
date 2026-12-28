@@ -78,15 +78,27 @@ orders 2
 owners 2
 transfers 5
 
-# A transaction can't read what it has written, in a join neither.
+# After ON CONFLICT DO NOTHING, a transaction doesn't know yet what is in the table.
 statement ok
 BEGIN
 
 statement ok
-INSERT INTO orders VALUES (4, NULL)
+INSERT INTO orders VALUES (4, NULL) ON CONFLICT DO NOTHING
 
 statement error (0A000)
 SELECT count(*) FROM owners, orders
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO orders VALUES (4, NULL) ON CONFLICT DO NOTHING
+
+statement error (0A000)
+UPDATE orders SET id = 5
 
 statement ok
 ROLLBACK

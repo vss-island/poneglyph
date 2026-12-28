@@ -602,6 +602,52 @@ impl<'a> Generator<'a> {
         self.finish(sql, false)
     }
 
+    /// Changes, deletes or adds some rows, and returns them. `alone` if it is a transaction by itself.
+    pub fn change(&mut self, alone: bool) -> Query {
+        let table = self.table.unwrap();
+        self.joined = 1;
+        let mut sql = match self.rng.below(5) {
+            0 => {
+                let k = self.rng.below(ROWS + 10);
+                let row = random_row(self.rng, k);
+                let skip = match alone && self.rng.one_in(2) {
+                    true => " ON CONFLICT DO NOTHING",
+                    false => "",
+                };
+                return self.finish(format!("INSERT INTO {table} VALUES {row}{skip}"), false);
+            }
+            1 => format!("DELETE FROM {table}"),
+            _ => {
+                let mut types = TYPES.to_vec();
+                let mut set = Vec::new();
+                for _ in 0..1 + self.rng.below(3) {
+                    let ty = types.swap_remove(self.rng.below(types.len()));
+                    let value = match self.rng.below(6) {
+                        0 => "DEFAULT".into(),
+                        // It has the value from before, wherever it is in the list.
+                        _ => self.expression(ty, 2),
+                    };
+                    set.push(format!("{} = {value}", ty.column()));
+                }
+                if self.rng.one_in(4) {
+                    let by = self.rng.pick(&["- 1", "+ 1", "+ 20", "* -1"]);
+                    set.push(format!("k = k {by}"));
+                }
+                format!("UPDATE {table} SET {}", set.join(", "))
+            }
+        };
+        // Without a condition once in a while. Otherwise the table would soon be empty.
+        if !self.rng.one_in(30) {
+            sql += &format!(" WHERE {}", self.filter());
+            if self.rng.one_in(2) {
+                let k = self.rng.below(ROWS);
+                sql += &format!(" AND k BETWEEN {k} AND {}", k + 5);
+            }
+        }
+        sql += " RETURNING *";
+        self.finish(sql, true)
+    }
+
     pub fn query(&mut self) -> Query {
         match self.rng.below(5) {
             0 => self.plain_query(),
@@ -624,15 +670,7 @@ pub fn random_table(rng: &mut Rng, name: &str) -> Vec<String> {
     let create = format!("CREATE TABLE {name} (k integer PRIMARY KEY, {columns})");
     let mut rows = Vec::new();
     for k in 0..rng.below(ROWS + 1) {
-        let mut row = vec![k.to_string()];
-        for ty in TYPES {
-            row.push(if rng.one_in(5) {
-                "NULL".into()
-            } else {
-                format!("'{}'", rng.pick(ty.values()))
-            });
-        }
-        rows.push(format!("({})", row.join(", ")));
+        rows.push(random_row(rng, k));
     }
     let mut statements = vec![create];
     // Several statements, so that the rows are in several transactions.
@@ -640,4 +678,31 @@ pub fn random_table(rng: &mut Rng, name: &str) -> Vec<String> {
         statements.push(format!("INSERT INTO {name} VALUES {}", part.join(", ")));
     }
     statements
+}
+
+fn random_row(rng: &mut Rng, k: usize) -> String {
+    let mut row = vec![k.to_string()];
+    for ty in TYPES {
+        row.push(if rng.one_in(5) {
+            "NULL".into()
+        } else {
+            format!("'{}'", rng.pick(ty.values()))
+        });
+    }
+    format!("({})", row.join(", "))
+}
+
+/// Changes of a random table and queries in between, without BEGIN and COMMIT. A single one must run
+/// without them.
+pub fn random_transaction(rng: &mut Rng, table: &str) -> Vec<Query> {
+    let count = 1 + rng.below(6);
+    let statements = (0..count).map(|_| {
+        let wants_query = rng.one_in(3);
+        let mut generator = Generator::new(rng, table, Constants::Literals);
+        match wants_query {
+            true => generator.query(),
+            false => generator.change(count == 1),
+        }
+    });
+    statements.collect()
 }

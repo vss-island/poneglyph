@@ -13,7 +13,7 @@ mod matrix;
 use std::fmt::Write;
 use std::path::Path;
 
-use common::query::{Constants, Generator, random_table};
+use common::query::{Constants, Generator, random_table, random_transaction};
 use common::slt::{Connection, scripts, visible};
 use common::{Answer, Protocol, Rng, Server, ask, connect_postgres};
 use sqllogictest::{
@@ -202,4 +202,85 @@ async fn random_queries_have_the_answers_of_postgres() {
 #[ignore = "needs Postgres"]
 async fn nonsense_is_refused_as_in_postgres() {
     compare_random(true, 20, 100).await;
+}
+
+/// Runs the same random transactions on both. Each reads what it has written itself.
+#[tokio::test]
+#[ignore = "needs Postgres"]
+async fn random_changes_have_the_results_of_postgres() {
+    const TRANSACTIONS: usize = 60;
+    let server = Server::start(3);
+    let client = server.connect().await;
+    let postgres = connect_postgres("changes", true).await;
+    let (mut committed, mut failed, mut changed) = (0, 0, 0);
+    let first = common::first_seed();
+    for seed in first..first + 40 * common::scale() {
+        let mut rng = Rng(seed);
+        let table = format!("r{seed}");
+        for sql in random_table(&mut rng, &table) {
+            for client in [&postgres, &client] {
+                ask(client, &sql, Protocol::Simple).await.expect(&sql);
+            }
+        }
+        for _ in 0..TRANSACTIONS {
+            let statements = random_transaction(&mut rng, &table);
+            let end = rng.pick(&["COMMIT", "COMMIT", "COMMIT", "ROLLBACK"]);
+            let is_alone = statements.len() == 1;
+            let (begin, end) = match is_alone {
+                true => ("SELECT 1", "SELECT 1"),
+                false => ("BEGIN", end),
+            };
+            let both = async |sql: &str| {
+                let want = ask(&postgres, sql, Protocol::Simple).await;
+                (want, ask(&client, sql, Protocol::Extended).await)
+            };
+            let _ = both(begin).await;
+            let mut has_failed = false;
+            for query in &statements {
+                let sql = &query.sql;
+                let (want, got) = both(sql).await;
+                let _note = common::OnPanic(format!("seed {seed}: {sql}"));
+                if let (Ok(want), Ok(got)) = (&want, &got) {
+                    let (mut want, mut got) = (want.clone(), got.clone());
+                    if query.unordered {
+                        (want, got) = (common::sorted(want), common::sorted(got));
+                    }
+                    assert_eq!(got, want);
+                    changed += usize::from(sql.contains("RETURNING") && !want.is_empty());
+                    continue;
+                }
+                // Poneglyph may only find at COMMIT that a key is taken, and it doesn't mind if two
+                // rows of one statement swap their keys.
+                let is_taken = |answer: &Answer| *answer == Err("23505".into());
+                let excused = query.can_fail && (is_data_error(&want) || is_data_error(&got));
+                assert!(
+                    want == got || excused || is_taken(&want),
+                    "{want:?} {got:?}"
+                );
+                has_failed = true;
+                break;
+            }
+            if has_failed {
+                let _ = both("ROLLBACK").await;
+                failed += 1;
+                if is_alone {
+                    // One of them may have done it.
+                    let sql = format!("SELECT * FROM {table} ORDER BY k");
+                    let (want, got) = both(&sql).await;
+                    if want != got {
+                        let _ = both(&format!("DELETE FROM {table}")).await;
+                    }
+                }
+                continue;
+            }
+            let _note = common::OnPanic(format!("seed {seed}: {statements:#?}"));
+            let (want, got) = both(end).await;
+            assert_eq!(got, want);
+            committed += 1;
+            let (want, got) = both(&format!("SELECT * FROM {table} ORDER BY k")).await;
+            assert_eq!(got, want);
+        }
+    }
+    println!("{committed} transactions, {failed} failed, {changed} statements changed something");
+    assert!(committed > failed, "most transactions fail");
 }
