@@ -21,7 +21,6 @@ use super::value::{Type, Value, check_numeric, integer, out_of_range};
 use super::{Database, join, read_error};
 use crate::numbers::{RowPlace, ShardCount, TableNumber, Time};
 use crate::pace::Pace;
-use crate::question::{Answer, Question};
 use crate::shard::Scope;
 use crate::state::State;
 use crate::store::Direction;
@@ -275,13 +274,9 @@ pub(super) fn fetch(
             hidden: hidden.remove(&shard).unwrap_or_default(),
             is_whole: reading == Reading::Whole,
         };
-        (shard, Question::Scan(Arc::new(scan)))
+        (shard, Arc::new(scan))
     });
-    let answers = db.ledger.ask_each(questions).map_err(read_error)?;
-    let parts = answers.into_iter().map(|answer| match answer {
-        Answer::Scan(part) => part,
-        _ => unreachable!("{answer:?} doesn't answer a scan"),
-    });
+    let parts = db.ledger.ask_each(questions).map_err(read_error)?;
     std::iter::once(Ok(own_part)).chain(parts).collect()
 }
 

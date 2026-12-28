@@ -1,20 +1,131 @@
-//! What can be asked of a shard, as data. So a question can also go to a shard on another machine.
+//! What can be asked of a shard. Each question is a type that knows the type of its answer, see [`Ask`].
+//! [`Question`] and [`Answer`] are the same as data, for a shard on another machine.
 
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::shard::Scope;
+use crate::shard::{ReadFn, Rest, Scope};
 use crate::sql::error::SqlError;
-use crate::sql::select::{PartResult, Scan};
-use crate::state::{State, Table};
-use crate::storage::StorageError;
+use crate::sql::select::{PartResult, Running, Scan};
+use crate::state::Table;
 use crate::types::ShardId;
 
+/// Why a shard didn't answer a question.
+pub(crate) enum ReadFailure {
+    /// It had to wait for this shard, which has stopped.
+    Stopped(ShardId),
+    /// It is on another node, which says this.
+    Remote(String),
+}
+
+/// A question to one shard.
+pub(crate) trait Ask {
+    type Answer: Send + 'static;
+
+    /// What the answer depends on.
+    fn scope(&self) -> Scope;
+
+    /// Answers it on the thread of a shard of this node.
+    fn read(
+        self,
+        on_answer: impl FnOnce(Result<Self::Answer, ReadFailure>) + Send + 'static,
+    ) -> ReadFn;
+
+    /// For a shard on another node.
+    fn into_question(self) -> Question;
+
+    /// What the other node has sent back, or `None` if that answers another question.
+    fn from_answer(answer: Answer) -> Option<Self::Answer>;
+}
+
+/// All tables, in the order of their numbers. Only [`TABLES_SHARD`](crate::record::TABLES_SHARD) knows
+/// them all.
+pub(crate) struct Tables;
+
+impl Ask for Tables {
+    type Answer = Vec<Table>;
+
+    fn scope(&self) -> Scope {
+        Scope::All
+    }
+
+    fn read(
+        self,
+        on_answer: impl FnOnce(Result<Self::Answer, ReadFailure>) + Send + 'static,
+    ) -> ReadFn {
+        Box::new(move |state, _| {
+            on_answer(match state {
+                Ok(state) => Ok(state.tables().to_vec()),
+                Err(stopped) => Err(ReadFailure::Stopped(stopped)),
+            });
+            None
+        })
+    }
+
+    fn into_question(self) -> Question {
+        Question::Tables
+    }
+
+    fn from_answer(answer: Answer) -> Option<Self::Answer> {
+        match answer {
+            Answer::Tables(tables) => Some(tables),
+            Answer::Scan(_) => None,
+        }
+    }
+}
+
+/// A shard's part of a SELECT.
+impl Ask for Arc<Scan> {
+    type Answer = Result<PartResult, SqlError>;
+
+    fn scope(&self) -> Scope {
+        Scan::scope(self)
+    }
+
+    fn read(
+        self,
+        on_answer: impl FnOnce(Result<Self::Answer, ReadFailure>) + Send + 'static,
+    ) -> ReadFn {
+        go_on(Running::new(self), on_answer)
+    }
+
+    fn into_question(self) -> Question {
+        Question::Scan(self)
+    }
+
+    fn from_answer(answer: Answer) -> Option<Self::Answer> {
+        match answer {
+            Answer::Scan(part) => Some(part),
+            Answer::Tables(_) => None,
+        }
+    }
+}
+
+/// Runs a scan with all its pauses.
+fn go_on(
+    mut scan: Running,
+    on_answer: impl FnOnce(Result<Result<PartResult, SqlError>, ReadFailure>) + Send + 'static,
+) -> ReadFn {
+    Box::new(move |state, pace| {
+        let result = match state {
+            Ok(state) => scan.run(state, pace).map(Ok),
+            Err(stopped) => Some(Err(ReadFailure::Stopped(stopped))),
+        };
+        match result {
+            Some(result) => {
+                on_answer(result);
+                None
+            }
+            None => Some(Rest(go_on(scan, on_answer))),
+        }
+    })
+}
+
+/// Any [`Ask`], in a message to another node.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum Question {
     Tables,
-    /// A shard's part of a SELECT.
     Scan(Arc<Scan>),
 }
 
@@ -25,27 +136,17 @@ pub(crate) enum Answer {
     Scan(Result<PartResult, SqlError>),
 }
 
-impl Question {
-    pub fn scope(&self) -> Scope {
-        match self {
-            Self::Tables => Scope::All,
-            Self::Scan(scan) => scan.scope(),
-        }
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    /// Answers all but a [`Scan`], which can take long. Runs on the shard's thread.
-    pub fn answer(&self, state: &State) -> Result<Answer, StorageError> {
-        Ok(match self {
-            Self::Tables => Answer::Tables(state.tables().to_vec()),
-            Self::Scan(_) => unreachable!("a scan is run step by step"),
-        })
-    }
-
-    /// The shard to ask, if there is only one that knows.
-    pub fn shard(&self) -> Option<ShardId> {
-        match self {
-            Self::Tables => Some(crate::record::TABLES_SHARD),
-            Self::Scan(_) => None,
-        }
+    #[test]
+    fn an_answer_to_another_question_is_none() {
+        let tables = || Answer::Tables(Vec::new());
+        let failed = || Answer::Scan(Err(SqlError::new("22012", "division by zero")));
+        assert!(Tables::from_answer(tables()).is_some());
+        assert!(Tables::from_answer(failed()).is_none());
+        assert!(<Arc<Scan>>::from_answer(failed()).is_some());
+        assert!(<Arc<Scan>>::from_answer(tables()).is_none());
     }
 }

@@ -38,7 +38,6 @@ use crate::log::{
     Chain, FILE_HEADER_LEN, Ignore, Log, LogIdentity, LogPosition, MAX_PAYLOAD, Replay,
 };
 use crate::numbers::{Lsn, ShardCount, Time};
-use crate::question::{Answer, Question};
 use crate::record::{Entry, Record, take};
 use crate::sql::value::{Type, Value};
 use crate::storage::{StorageError, sync_dir};
@@ -319,10 +318,7 @@ impl Ledger {
         }
         let ends = with_patience(|deadline| self.ends(shards(), as_of, deadline))?;
         // Shard 0 has made all of them that count, or knows that it has to.
-        let tables = with_patience(|deadline| self.ask_before(Question::Tables, deadline))?;
-        let Answer::Tables(tables) = tables else {
-            unreachable!("it asked for tables");
-        };
+        let tables = with_patience(|deadline| self.tables(Some(deadline)))?;
         let tables = tables.iter().map(|t| t.posted_at);
         let mut contents = Contents {
             database: self.identity.database,

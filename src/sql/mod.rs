@@ -26,7 +26,6 @@ use crate::backup::BackupReceipt;
 use crate::cluster::Cluster;
 use crate::ledger::Ledger;
 use crate::numbers::TableNumber;
-use crate::question::{Answer, Question};
 use crate::record::TABLES_SHARD;
 use crate::types::{Error, Reject};
 use catalog::{Catalog, Table};
@@ -148,9 +147,7 @@ impl Database {
 }
 
 fn load_catalog(ledger: &Ledger) -> Result<Catalog, Error> {
-    let Answer::Tables(tables) = ledger.ask(Question::Tables)? else {
-        unreachable!("it asked for tables");
-    };
+    let tables = ledger.tables(None)?;
     // A row must get a later time than the table that it is for, or a backup could end between them.
     ledger.catch_up_with(TABLES_SHARD)?;
     let tables = tables.iter().zip(0..).map(|(t, number)| {
@@ -203,6 +200,7 @@ mod tests {
     use super::*;
     use crate::cluster::wire::{Frame, ReadError, Request, Response};
     use crate::numbers::Time;
+    use crate::question::{Answer, Question, Tables};
     use crate::types::ShardId;
 
     /// Node 2 of two, which has shard 1. The list of tables is on shard 0.
@@ -260,7 +258,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ledger = Ledger::create(dir.path(), 1).unwrap();
         let places = ledger.actors.places();
-        places.ask(ShardId(0), Question::Tables, |_| panic!("a bug"));
+        places.ask(ShardId(0), Tables, |_| panic!("a bug"));
         let error = Database::new(ledger, false).err().unwrap().to_string();
         assert!(error.contains("shard 0 gave no answer"), "{error}");
         assert!(error.contains("hit a bug"), "{error}");

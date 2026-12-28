@@ -15,11 +15,10 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::actor::read_scan;
 use crate::log::{Log, LogIdentity};
 use crate::numbers::{AttemptNumber, Lsn, RowPlace, ShardCount, StepNumber, TableNumber, Time};
 use crate::pace::Pace;
-use crate::question::Answer;
+use crate::question::Ask;
 use crate::record::{Attempt, Entry, Key, Record};
 use crate::shard::{Input, Output, PeerMessage, Scope, Shard};
 use crate::sql::catalog::{decode_row, encode_row};
