@@ -86,9 +86,9 @@ pub enum Value {
     Timestamptz(i64),
 }
 
-impl From<u128> for Value {
-    fn from(n: u128) -> Self {
-        Self::Numeric(BigDecimal::from(n))
+impl From<&str> for Value {
+    fn from(text: &str) -> Self {
+        Self::Text(text.into())
     }
 }
 
@@ -97,7 +97,7 @@ impl Value {
         *self == Self::Null
     }
 
-    /// A timestamp from the ledger, which counts nanoseconds.
+    /// A timestamp from a shard, which counts nanoseconds.
     pub(crate) fn from_nanos(nanos: u64) -> Self {
         Self::Timestamptz((nanos / 1_000) as i64)
     }

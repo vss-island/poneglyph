@@ -4,6 +4,7 @@
 mod actor;
 mod backup;
 mod cluster;
+mod connection;
 mod entry;
 mod ledger;
 mod log;
@@ -24,12 +25,10 @@ mod types;
 
 pub use backup::{Backup, BackupReceipt};
 pub use cluster::{Cluster, ShardPlace};
-pub use ledger::Ledger;
+pub use connection::{Connection, Rows};
 pub use server::serve;
 pub use sql::Database;
-pub use types::{
-    Account, AccountBalance, AccountId, BalanceLimit, CommitReceipt, Duplicate, Error, LedgerCode,
-    PostedTransfer, Receipt, Reject, ShardId, ShardSummary, Totals, Transaction, Transfer,
-    TransferId,
-};
+pub use sql::error::SqlError;
+pub use sql::value::{Type, Value};
+pub use types::{Error, Reject, ShardId};
 pub use uuid::Uuid;

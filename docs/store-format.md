@@ -1,4 +1,4 @@
-# Store format, version 3
+# Store format, version 4
 
 Each shard has a directory `shard-NNNNN` next to its log. It holds the shard's data, sorted so that
 it can be looked up without reading the log.
@@ -25,7 +25,7 @@ it doesn't name are left over from a crash and are deleted.
 | Size | Field |
 | --- | --- |
 | 8 | `PONEGIDX` |
-| 4 | Format version, 3 |
+| 4 | Format version, 4 |
 | 16, 2, 2 | Database id, shard number, shard count |
 | 8 | The byte of the log where the next frame starts |
 | 8 | The byte of the log where the last frame starts, or 0 |
@@ -42,15 +42,12 @@ belong together.
 
 The state outside the runs is:
 
-- the number of transfers with a part on this shard (8)
 - the highest ceiling in the log, or 0 (8)
 - the end of the highest range of attempts in the log, or 0 (8)
 - the tables: a count (4), then for each its name and definition as in the log, and its time (8)
 - the undecided transactions of which the log has a hold: a count (4), then for each its attempt (10),
   the number of participants (2), the participants (2 each), the time when the coordinator started it
   (8), the time when this shard held it (8), and its writes as in the log
-- the account history that isn't settled yet: a count (4), then for each entry the length (4) and
-  bytes of its key and of its value, with zeros for the totals
 
 ## Run
 
@@ -76,23 +73,18 @@ The first byte of a key is its kind. Numbers in keys are big-endian, so that the
 
 | Kind | Key | Value |
 | --- | --- | --- |
-| 1, account | account id (16) | ledger code (4), limit (1), time when it was opened (8), debits posted, credits posted, debits pending, credits pending (16 each) |
-| 2, transfer | transfer id (16) | debit account (16), credit account (16), amount (16), posting time (8) |
-| 3, history | account id (16), posting time (8), deciding shard (2), position in this shard's part of the transaction (2) | transfer id (16), the other account (16), 0 for a debit or 1 for a credit (1), amount (16), the account's debits and credits after this transfer (16 each) |
 | 4, row | table (4), key of the row as in the log | posting time (8), row as in the log |
 | 5, decision | number of the attempt (8) | posting time (8) |
 
-The pending amounts of an account can include transactions that were never logged, so they are ignored when
-the database is opened. The undecided transactions above give the right ones.
+Kinds 1 to 3 were for the accounts and transfers that older versions had built in.
 
-The filter has the keys of transfers and rows, and the first 17 bytes of history keys.
+The filter has the keys of rows.
 
-If several runs have the same key, the newest one counts. Accounts are written again with every
-manifest after which they changed, and rows when SQL changes them. A deleted row is an entry without a
+If several runs have the same key, the newest one counts. Rows are written again when SQL changes them. A deleted row is an entry without a
 value, until no older run is left that could have the row. Everything else is written once.
 
 ## Levels
 
 Four neighbouring runs of the same level are merged into one. It goes to the next level, unless it is
 still small enough for this one. Only neighbours are merged, so that each run covers one stretch of
-the log. For the history of an account this means that newer runs only have later transfers.
+the log.

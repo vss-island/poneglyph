@@ -8,7 +8,6 @@ use uuid::Uuid;
 
 use super::error::{SqlError, code};
 use super::value::{MAX_SCALE, Type, Value, check_numeric, integer};
-use crate::types::{AccountId, TransferId};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Expr {
@@ -386,8 +385,10 @@ fn call(function: Function, args: Vec<Value>) -> Result<Value, SqlError> {
         (Function::UuidV7, _) => Value::Uuid(Uuid::now_v7()),
         (Function::UuidV4, _) => Value::Uuid(uuid_v4()),
         (Function::UuidV7Beside, [Value::Uuid(other)]) => {
-            let id = TransferId::now_v7().beside(AccountId::from(*other));
-            Value::Uuid(id.into())
+            // These bits decide the place of a row, see `Table::row_key`.
+            const PLACE: u128 = 0xffff;
+            let id = Uuid::now_v7().as_u128() & !PLACE | other.as_u128() & PLACE;
+            Value::Uuid(Uuid::from_u128(id))
         }
         (Function::Abs(ty), [Value::Int(n)]) => {
             let n = n.checked_abs();

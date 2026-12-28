@@ -10,7 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use poneglyph::{AccountId, Backup, Cluster, ShardId, TransferId, Uuid};
+use poneglyph::{Backup, Cluster, ShardId, Uuid};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -22,6 +22,17 @@ use tokio_postgres::{Client, Error, NoTls, SimpleQueryMessage};
 const SHARDS: u16 = 6;
 /// The cluster notices a stalled connection after five seconds.
 const PATIENCE: Duration = Duration::from_secs(30);
+
+/// Every transfer has an entry in each of its two accounts, whose balance is the sum of its entries.
+const TABLES: &str = "
+    CREATE TABLE IF NOT EXISTS transfers (
+        id uuid PRIMARY KEY, debit_account uuid, credit_account uuid, amount bigint
+    );
+    CREATE TABLE IF NOT EXISTS entries (
+        account uuid, id uuid, amount bigint, PRIMARY KEY (account, id)
+    )";
+/// This asks every shard.
+const SUM: &str = "SELECT sum(amount) FROM entries";
 
 /// What a proxy does with the connection between two nodes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,7 +163,7 @@ impl Servers {
             // Nodes answer clients before they are connected to each other.
             let client = servers.connect(node).await;
             let start = Instant::now();
-            while let Err(e) = text(&client, "SELECT count(*) FROM accounts").await {
+            while let Err(e) = text(&client, &format!("{TABLES}; {SUM}")).await {
                 assert!(start.elapsed() < PATIENCE, "{e}");
                 sleep(Duration::from_millis(10)).await;
             }
@@ -338,15 +349,9 @@ fn message(e: &Error) -> String {
     e.unwrap_or_default()
 }
 
-fn account(shard: u16) -> Uuid {
-    AccountId::now_v7().on_shard(ShardId(shard)).into()
-}
-
-async fn open_accounts(client: &Client, ids: &[Uuid]) {
-    for id in ids {
-        let sql = "INSERT INTO accounts (id, ledger, balance_limit) VALUES ($1, 1, 'none')";
-        client.execute(sql, &[id]).await.unwrap();
-    }
+/// Makes an id, whose last 16 bits decide the shard of its rows.
+fn on_shard(shard: u16) -> Uuid {
+    Uuid::from_u128(Uuid::now_v7().as_u128() & !0xffff | u128::from(shard))
 }
 
 /// Small random numbers. Which ones they are is not important here, because no two runs of real
@@ -367,12 +372,17 @@ impl Random {
 type Payment = Vec<(Uuid, Uuid, Uuid, i64)>;
 
 fn insert(payment: &Payment) -> String {
-    let rows = payment
-        .iter()
-        .map(|(id, from, to, amount)| format!("('{id}', '{from}', '{to}', {amount})"));
-    let rows = rows.collect::<Vec<_>>().join(", ");
-    let columns = "id, debit_account, credit_account, amount";
-    format!("INSERT INTO transfers ({columns}) VALUES {rows} ON CONFLICT DO NOTHING")
+    let (mut transfers, mut entries) = (Vec::new(), Vec::new());
+    for (id, from, to, amount) in payment {
+        transfers.push(format!("('{id}', '{from}', '{to}', {amount})"));
+        entries.push(format!("('{from}', '{id}', -{amount})"));
+        entries.push(format!("('{to}', '{id}', {amount})"));
+    }
+    let [transfers, entries] = [transfers, entries].map(|rows| rows.join(", "));
+    format!(
+        "INSERT INTO transfers VALUES {transfers} ON CONFLICT DO NOTHING;
+         INSERT INTO entries VALUES {entries} ON CONFLICT DO NOTHING"
+    )
 }
 
 /// Makes payments through any node until the time is over. Each one is sent again until a node has
@@ -385,7 +395,7 @@ async fn pay(servers: Arc<Servers>, accounts: Vec<Uuid>, seed: u64, end: Instant
         let first = random.below(accounts.len());
         let path = [0, 1, 2].map(|i| accounts[(first + i * (1 + seed as usize % 2)) % 6]);
         let transfers = path.windows(2).map(|pair| {
-            let id = Uuid::from(TransferId::now_v7());
+            let id = Uuid::now_v7();
             (id, pair[0], pair[1], random.below(100) as i64 + 1)
         });
         let payment: Payment = transfers.collect();
@@ -458,16 +468,15 @@ async fn audit(servers: Arc<Servers>, end: Instant) -> usize {
         let Some(client) = connect_anywhere(&servers, &mut random).await else {
             continue;
         };
-        let balance = text(&client, "SELECT sum(balance) FROM accounts").await;
-        let past = text(&client, "SELECT sum(balance) FROM accounts_at(now())").await;
+        let balance = text(&client, SUM).await;
         let count = text(&client, "SELECT count(*) FROM transfers").await;
         let purses = text(&client, "SELECT sum(n) FROM purses").await;
         // Two tables, read on all nodes at the same time.
-        let sql = "SELECT count(*) FROM accounts a
-                   JOIN transfers t ON t.debit_account = a.id
-                   GROUP BY a.id, a.debits_posted HAVING sum(t.amount) <> a.debits_posted";
+        let sql = "SELECT count(*) FROM transfers t
+                   LEFT JOIN entries e ON e.account = t.credit_account AND e.id = t.id
+                   WHERE e.amount IS NULL OR e.amount <> t.amount";
         let wrong = text(&client, sql).await;
-        for result in [&balance, &past, &wrong, &count, &purses] {
+        for result in [&balance, &wrong, &count, &purses] {
             if let Err(e) = result {
                 assert!(is_outage(e), "{e:?}");
             }
@@ -476,10 +485,11 @@ async fn audit(servers: Arc<Servers>, end: Instant) -> usize {
             assert_eq!(purses, "600");
         }
         if let Ok(wrong) = wrong {
-            assert_eq!(wrong, "");
+            assert_eq!(wrong, "0");
         }
-        for balance in [balance, past].into_iter().flatten() {
-            assert_eq!(balance, "0");
+        if let Ok(balance) = balance {
+            // Without any payment there is no sum.
+            assert!(["0", "null"].contains(&&*balance), "{balance}");
             answers += 1;
         }
         if let Ok(count) = count {
@@ -530,7 +540,6 @@ async fn back_up(servers: Arc<Servers>, end: Instant) -> usize {
         let path = new.path().join("db");
         let restored = tokio::task::spawn_blocking({
             let (folder, path) = (folder.clone(), path.clone());
-            // This also checks that debits equal credits.
             move || Backup::open(folder).unwrap().restore(path)
         });
         restored.await.unwrap().unwrap();
@@ -547,6 +556,10 @@ async fn back_up(servers: Arc<Servers>, end: Instant) -> usize {
         let count: u64 = count.unwrap().parse().unwrap();
         assert!(count >= before.parse().unwrap(), "{before} became {count}");
         assert!(count.is_multiple_of(2), "a payment is only partly there");
+        let entries = text(&client, "SELECT sum(amount), count(*) FROM entries").await;
+        if count > 0 {
+            assert_eq!(entries.unwrap(), format!("0|{}", 2 * count));
+        }
         let purses = text(&client, "SELECT sum(n), count(*) FROM purses").await;
         assert_eq!(purses.unwrap(), "600|6");
         drop(process);
@@ -574,9 +587,8 @@ async fn killed_nodes_and_broken_connections_lose_no_money_with_copies() {
 
 async fn make_trouble(copies: u16, with_moves: bool) {
     let servers = Arc::new(Servers::start_with_copies(3, copies).await);
-    let accounts: Vec<_> = (0..6).map(|n| account(n % SHARDS)).collect();
+    let accounts: Vec<_> = (0..6).map(|n| on_shard(n % SHARDS)).collect();
     let client = servers.connect(0).await;
-    open_accounts(&client, &accounts).await;
     let sql = "CREATE TABLE purses (id int PRIMARY KEY, n int);
                INSERT INTO purses VALUES (0, 100), (1, 100), (2, 100), (3, 100), (4, 100), (5, 100)";
     client.batch_execute(sql).await.unwrap();
@@ -670,7 +682,7 @@ async fn make_trouble(copies: u16, with_moves: bool) {
     transfers.sort();
     let mut balances: Vec<_> = balances
         .iter()
-        .map(|(id, balance)| format!("{id}|{balance}|0"))
+        .map(|(id, balance)| format!("{id}|{balance}"))
         .collect();
     balances.sort();
     for node in 0..3 {
@@ -678,7 +690,7 @@ async fn make_trouble(copies: u16, with_moves: bool) {
         let start = Instant::now();
         loop {
             let client = servers.connect(node).await;
-            let sql = "SELECT id, balance, debits_pending + credits_pending FROM accounts";
+            let sql = "SELECT account, sum(amount) FROM entries GROUP BY account";
             let result = text(&client, sql).await.map(|rows| {
                 let mut rows: Vec<_> = rows.split(' ').map(String::from).collect();
                 rows.sort();
@@ -706,8 +718,7 @@ async fn a_node_that_is_away_only_stops_its_own_shards() {
     let servers = Servers::start(2).await;
     let (one, two) = (servers.connect(0).await, servers.connect(1).await);
     // Shards 0 to 2 are on the first node.
-    let [a, b, far] = [account(0), account(2), account(5)];
-    open_accounts(&two, &[a, b, far]).await;
+    let [a, b, far] = [on_shard(0), on_shard(2), on_shard(5)];
 
     // A new table can be used everywhere at once.
     let sql = "CREATE TABLE notes (id int PRIMARY KEY, note text)";
@@ -728,23 +739,21 @@ async fn a_node_that_is_away_only_stops_its_own_shards() {
 
     // A connection that stays open but brings nothing is given up.
     servers.set(0, 1, Wire::Stalled);
-    let sum = "SELECT sum(balance) FROM accounts";
-    let answer = timeout(PATIENCE / 2, text(&one, sum)).await;
+    let answer = timeout(PATIENCE / 2, text(&one, SUM)).await;
     assert!(is_outage(&answer.unwrap().unwrap_err()));
     servers.set(0, 1, Wire::Works);
     let start = Instant::now();
-    while text(&one, sum).await.is_err() || text(&two, sum).await.is_err() {
+    while text(&one, SUM).await.is_err() || text(&two, SUM).await.is_err() {
         assert!(start.elapsed() < PATIENCE);
         sleep(Duration::from_millis(50)).await;
     }
 
     servers.kill(1);
     let near = |id: Uuid| insert(&vec![(id, a, b, 5)]);
-    let on = account; // The rule for ids is the same.
     let start = Instant::now();
     let error = loop {
         // This may be sent before the node notices, and then nobody knows what became of it.
-        let e = text(&one, &insert(&vec![(on(0), a, far, 100)])).await;
+        let e = text(&one, &insert(&vec![(on_shard(0), a, far, 100)])).await;
         let e = e.unwrap_err();
         assert!(is_outage(&e), "{e:?}");
         if e.code() == Some(&SqlState::CANNOT_CONNECT_NOW) {
@@ -754,21 +763,21 @@ async fn a_node_that_is_away_only_stops_its_own_shards() {
     };
     assert!(error.contains("shard 5"), "{error}");
     // The shard of this one's id is away too. It was never sent, and the answer says so.
-    let e = text(&one, &near(on(5))).await.unwrap_err();
+    let e = text(&one, &near(on_shard(5))).await.unwrap_err();
     assert_eq!(e.code(), Some(&SqlState::CANNOT_CONNECT_NOW), "{e:?}");
-    text(&one, &near(on(1))).await.unwrap();
-    let sql = format!("SELECT balance FROM accounts WHERE id = '{b}'");
+    text(&one, &near(on_shard(1))).await.unwrap();
+    let sql = format!("SELECT amount FROM entries WHERE account = '{b}'");
     assert_eq!(text(&one, &sql).await.unwrap(), "5");
-    let error = text(&one, "SELECT sum(balance) FROM accounts").await;
+    let error = text(&one, SUM).await;
     let error = message(&error.unwrap_err());
     assert!(error.contains("node 2 can't be reached"), "{error}");
 
     servers.launch(1, &[]);
     let two = servers.connect(1).await;
-    let sql = "SELECT sum(balance), sum(CASE WHEN balance > 0 THEN balance END) FROM accounts";
+    let sql = "SELECT sum(amount), sum(CASE WHEN amount > 0 THEN amount END) FROM entries";
     let start = Instant::now();
     while text(&two, sql).await.ok().as_deref() != Some("0|5") {
-        let balances = "SELECT id, balance FROM accounts";
+        let balances = "SELECT account, amount FROM entries";
         assert!(
             start.elapsed() < PATIENCE,
             "{:?}",
@@ -776,7 +785,7 @@ async fn a_node_that_is_away_only_stops_its_own_shards() {
         );
         sleep(Duration::from_millis(50)).await;
     }
-    text(&two, &insert(&vec![(on(5), a, far, 1)]))
+    text(&two, &insert(&vec![(on_shard(5), a, far, 1)]))
         .await
         .unwrap();
 }
@@ -807,7 +816,7 @@ async fn strangers_get_no_answer() {
     servers.launch(0, &[]);
     let client = servers.connect(0).await; // It has shard 0 itself.
     sleep(Duration::from_secs(1)).await;
-    let error = text(&client, "SELECT sum(balance) FROM accounts").await;
+    let error = text(&client, SUM).await;
     assert!(is_outage(&error.unwrap_err()));
     let log = fs::read_to_string(servers.log(0)).unwrap();
     assert!(log.contains("can't connect to node 2"), "{log}");
@@ -818,10 +827,7 @@ async fn strangers_get_no_answer() {
     servers.launch(0, &[]);
     let client = servers.connect(0).await;
     let start = Instant::now();
-    while text(&client, "SELECT sum(balance) FROM accounts")
-        .await
-        .is_err()
-    {
+    while text(&client, SUM).await.is_err() {
         assert!(start.elapsed() < PATIENCE);
         sleep(Duration::from_millis(50)).await;
     }
@@ -881,10 +887,9 @@ async fn a_node_only_uses_its_own_directory() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_copy_of_a_node_and_a_node_made_again_are_refused() {
     let servers = Servers::start(2).await;
-    let accounts = [account(0), account(5)];
+    let accounts = [on_shard(0), on_shard(5)];
     let one = servers.connect(0).await;
-    open_accounts(&one, &accounts).await;
-    let pay = |on| insert(&vec![(account(on), accounts[0], accounts[1], 1)]);
+    let pay = |on| insert(&vec![(on_shard(on), accounts[0], accounts[1], 1)]);
     // The nodes may not have heard of each other yet when they are ready.
     text(&one, &pay(0)).await.unwrap();
 
@@ -928,7 +933,7 @@ async fn a_copy_of_a_node_and_a_node_made_again_are_refused() {
             output.find_map(|line| Some(line.ok()?.strip_prefix("ready on ")?.parse()))
         {
             let client = connect(ready.unwrap()).await.unwrap();
-            let sql = format!("SELECT balance FROM accounts WHERE id = '{}'", accounts[0]);
+            let sql = format!("SELECT * FROM entries WHERE account = '{}'", accounts[0]);
             let start = Instant::now();
             while !matches!(text(&client, &sql).await, Err(e) if message(&e).contains(reason)) {
                 assert!(start.elapsed() < PATIENCE, "it still has its shards");
@@ -949,9 +954,9 @@ async fn a_copy_of_a_node_and_a_node_made_again_are_refused() {
         process.wait().unwrap();
         assert!(first.contains("isn't the newest directory"), "{first}");
     }
-    let sum = "SELECT sum(balance), max(balance) FROM accounts";
+    let sum = "SELECT sum(amount), count(*) FROM entries";
     let two = servers.connect(1).await;
-    assert_eq!(text(&two, sum).await.unwrap(), "0|12");
+    assert_eq!(text(&two, sum).await.unwrap(), "0|24");
 }
 
 fn copy_files(from: &std::path::Path, to: &std::path::Path) {
@@ -980,7 +985,7 @@ async fn wait_for(client: &Client, sql: &str) {
 async fn strangers_and_huge_requests_disturb_nobody() {
     let servers = Servers::start(2).await;
     let one = servers.connect(0).await;
-    wait_for(&one, "SELECT count(*) FROM accounts").await;
+    wait_for(&one, SUM).await;
 
     // They connect and say nothing.
     let port = servers.nodes[1].lock().unwrap().peers.clone();
@@ -1003,7 +1008,7 @@ async fn strangers_and_huge_requests_disturb_nobody() {
     text(&one, "CREATE TABLE notes (id uuid PRIMARY KEY, note text)")
         .await
         .unwrap();
-    let row = |note: &str| format!("INSERT INTO notes VALUES ('{}', '{note}')", account(5));
+    let row = |note: &str| format!("INSERT INTO notes VALUES ('{}', '{note}')", on_shard(5));
     let e = text(&one, &row(&"x".repeat(1 << 20))).await.unwrap_err();
     assert_eq!(e.code(), Some(&SqlState::PROGRAM_LIMIT_EXCEEDED), "{e:?}");
     text(&one, &row("short")).await.unwrap();
@@ -1016,8 +1021,7 @@ async fn strangers_and_huge_requests_disturb_nobody() {
 async fn a_shard_moves_with_everything_that_it_has() {
     let servers = Servers::start(3).await;
     let client = servers.connect(1).await;
-    let ids = [account(0), account(1), account(5)];
-    open_accounts(&client, &ids).await;
+    let ids = [on_shard(0), on_shard(1), on_shard(5)];
     text(
         &client,
         "CREATE TABLE notes (id int PRIMARY KEY, note text)",
@@ -1026,7 +1030,7 @@ async fn a_shard_moves_with_everything_that_it_has() {
     .unwrap();
     for n in 0..60_i64 {
         let payment = (0..500).map(|i| {
-            let id = Uuid::from(TransferId::now_v7());
+            let id = Uuid::now_v7();
             (id, ids[i % 3], ids[(i + 1) % 3], n + 1)
         });
         text(&client, &insert(&payment.collect())).await.unwrap();
@@ -1034,13 +1038,13 @@ async fn a_shard_moves_with_everything_that_it_has() {
         text(&client, &note).await.unwrap();
     }
     // In the middle of the history.
-    let sql = "SELECT posted_at FROM transfers ORDER BY posted_at LIMIT 1 OFFSET 15000";
-    let time = text(&client, sql).await.unwrap();
-    let past = "SELECT id, balance, debits_posted FROM accounts_at";
-    let past = format!("{past}('{time}') ORDER BY id");
+    let sql = "SELECT id FROM transfers ORDER BY id LIMIT 1 OFFSET 15000";
+    let middle = text(&client, sql).await.unwrap();
+    let past = "SELECT account, sum(amount), max(id) FROM entries";
+    let past = format!("{past} WHERE id < '{middle}' GROUP BY account ORDER BY account");
     let everything = [
-        "SELECT id, balance, debits_posted FROM accounts ORDER BY id",
-        "SELECT count(*), sum(amount), min(id), max(id), max(posted_at) FROM transfers",
+        "SELECT account, sum(amount), max(id) FROM entries GROUP BY account ORDER BY account",
+        "SELECT count(*), sum(amount), min(id), max(id) FROM transfers",
         "SELECT count(*), min(note), max(id) FROM notes",
         &past,
     ];
@@ -1115,7 +1119,7 @@ async fn a_shard_moves_with_everything_that_it_has() {
     for (sql, before) in everything.iter().zip(&before) {
         assert_eq!(text(&client, sql).await.unwrap(), *before);
     }
-    text(&client, &insert(&vec![(account(1), ids[0], ids[1], 1)]))
+    text(&client, &insert(&vec![(on_shard(1), ids[0], ids[1], 1)]))
         .await
         .unwrap();
 
@@ -1138,15 +1142,14 @@ async fn a_backup_becomes_another_cluster_with_copies() {
 async fn restore(copies: u16, count: usize) {
     let old = Servers::start_with_copies(3, copies).await;
     let client = old.connect(1).await;
-    let ids: Vec<_> = (0..SHARDS).map(account).collect();
-    open_accounts(&client, &ids).await;
+    let ids: Vec<_> = (0..SHARDS).map(on_shard).collect();
     let sql = "CREATE TABLE notes (id int PRIMARY KEY, note text)";
     text(&client, sql).await.unwrap();
     let mut random = Random(3);
     for n in 0..40_i64 {
         let payment = (0..5).map(|_| {
             let (from, more) = (random.below(6), 1 + random.below(5));
-            let id = Uuid::from(TransferId::now_v7());
+            let id = Uuid::now_v7();
             (id, ids[from], ids[(from + more) % 6], n + 1)
         });
         let note = format!("INSERT INTO notes VALUES ({n}, 'note {n}')");
@@ -1154,15 +1157,15 @@ async fn restore(copies: u16, count: usize) {
         text(&client, &sql).await.unwrap();
     }
     let everything = [
-        "SELECT id, balance, debits_posted, opened_at FROM accounts ORDER BY id",
-        "SELECT id, debit_account, credit_account, amount, posted_at FROM transfers ORDER BY id",
+        "SELECT * FROM entries ORDER BY account, id",
+        "SELECT * FROM transfers ORDER BY id",
         "SELECT * FROM notes ORDER BY id",
     ];
     let mut before = Vec::new();
     for sql in everything {
         before.push(text(&client, sql).await.unwrap());
     }
-    let last = text(&client, "SELECT max(posted_at) FROM transfers").await;
+    let last = text(&client, "SELECT now()").await;
     let last = last.unwrap();
     // The mistake.
     text(&client, "DELETE FROM notes").await.unwrap();
@@ -1208,7 +1211,7 @@ async fn restore(copies: u16, count: usize) {
     }
     for node in 0..count {
         let client = new.connect(node).await;
-        let payment = (Uuid::from(TransferId::now_v7()), ids[0], ids[5], 1);
+        let payment = (Uuid::now_v7(), ids[0], ids[5], 1);
         text(&client, &insert(&vec![payment])).await.unwrap();
         let note = format!("INSERT INTO notes VALUES ({}, 'new')", 100 + node);
         text(&client, &note).await.unwrap();

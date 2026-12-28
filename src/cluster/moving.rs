@@ -606,8 +606,9 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+    use crate::Cluster;
+    use crate::ledger::Ledger;
     use crate::types::*;
-    use crate::{Cluster, Ledger};
 
     const SHARD: ShardId = ShardId(0);
 
@@ -668,14 +669,6 @@ mod tests {
         }
     }
 
-    fn account(n: u128) -> Account {
-        Account {
-            id: AccountId(n << 16),
-            ledger: LedgerCode(1),
-            limit: BalanceLimit::None,
-        }
-    }
-
     fn open(dir: &Path) -> Result<crate::ledger::FileShard, Error> {
         let manifest = fs::read(dir.join("MANIFEST")).unwrap();
         let identity = LogIdentity::decode(&manifest.try_into().unwrap()).unwrap();
@@ -695,12 +688,12 @@ mod tests {
             let [log, copy] = [1, 2].map(|node| log_path(&pair.dir(node), SHARD));
             let empty = fs::read(&log).unwrap();
             for n in 7..10 {
-                pair.open(1).open_account(account(n)).unwrap();
+                pair.open(1).insert(0, n).unwrap();
             }
             let other = fs::read(&log).unwrap();
             fs::write(&log, empty).unwrap();
             fs::remove_dir_all(store_path(&pair.dir(1), SHARD)).unwrap();
-            pair.open(1).open_account(account(1)).unwrap();
+            pair.open(1).insert(0, 1).unwrap();
             let mut damaged = fs::read(&log).unwrap();
             damaged.extend([0; 100]);
             match leftover {
@@ -718,16 +711,14 @@ mod tests {
             });
 
             let old = pair.open(1);
-            let refused = old.open_account(account(2));
+            let refused = old.insert(0, 2);
             let reject = Reject::ShardUnavailable(SHARD);
             assert!(matches!(refused, Err(Error::Rejected(r)) if r == reject));
             let new = pair.open(2);
             wait_until("the shard arrives", || new.has_shard(SHARD));
-            assert!(new.account(account(1).id).unwrap().is_some());
-            new.open_account(account(2)).unwrap();
-            wait_until("the old node knows", || {
-                old.open_account(account(3)).is_ok()
-            });
+            assert!(new.has_row(0, 1).unwrap());
+            new.insert(0, 2).unwrap();
+            wait_until("the old node knows", || old.insert(0, 3).is_ok());
             wait_until("the shard is forgotten", || {
                 pair.holdings(1) == [(ShardId(1), 1)]
             });
@@ -750,11 +741,9 @@ mod tests {
         let backup = fs::read(log_path(&pair.dir(1), SHARD)).unwrap();
         {
             let (old, new) = (pair.open(1), pair.open(2));
-            wait_until("they are connected", || new.account(account(1).id).is_ok());
+            wait_until("they are connected", || new.has_row(0, 1).is_ok());
             pair.cluster.move_shard(SHARD, 2).unwrap();
-            wait_until("the old node knows", || {
-                old.open_account(account(1)).is_ok()
-            });
+            wait_until("the old node knows", || old.insert(0, 1).is_ok());
         }
         fs::write(log_path(&pair.dir(1), SHARD), backup).unwrap();
         pair.change(1, |file| {
@@ -766,16 +755,16 @@ mod tests {
             });
         });
         let old = pair.open(1);
-        assert!(old.account(account(1).id).unwrap().is_none());
+        assert!(!old.has_row(0, 1).unwrap());
         let new = pair.open(2);
         wait_until("the old copy stops", || !old.has_shard(SHARD));
-        assert!(old.account(account(1).id).unwrap().is_some());
-        assert!(new.account(account(1).id).unwrap().is_some());
+        assert!(old.has_row(0, 1).unwrap());
+        assert!(new.has_row(0, 1).unwrap());
         wait_until("it is forgotten", || pair.holdings(1).len() == 1);
         // It can still come back.
         pair.cluster.move_shard(SHARD, 1).unwrap();
         assert!(old.has_shard(SHARD));
-        assert!(old.account(account(1).id).unwrap().is_some());
+        assert!(old.has_row(0, 1).unwrap());
         assert_eq!(pair.holdings(1), [(ShardId(1), 1), (SHARD, 3)]);
     }
 
@@ -793,8 +782,7 @@ mod tests {
         pair.change(2, |file| file.remove(SHARD, 3));
         {
             let (_old, new) = (pair.open(1), pair.open(2));
-            let other = AccountId((1 << 16) + 1);
-            wait_until("they are connected", || new.account(other).is_ok());
+            wait_until("they are connected", || new.has_row(1, 1).is_ok());
             std::thread::sleep(Duration::from_millis(500)); // It would arrive in that time.
             assert!(!new.has_shard(SHARD));
         }
@@ -819,12 +807,12 @@ mod tests {
     fn a_shard_arrives_even_if_nobody_gets_the_response() {
         let pair = Pair::new();
         let (old, new) = (pair.open(1), pair.open(2));
-        wait_until("they are connected", || new.account(account(1).id).is_ok());
+        wait_until("they are connected", || new.has_row(0, 1).is_ok());
         let nobody = tokio::sync::mpsc::unbounded_channel().0;
         let mover = &old.movers.as_ref().unwrap().mover;
         mover.request(SHARD, 2, MoveRequest::Give, Responder::new(0, nobody));
         wait_until("the shard arrives", || new.has_shard(SHARD));
-        new.open_account(account(1)).unwrap();
+        new.insert(0, 1).unwrap();
     }
 
     /// Lets `ledger` hear from `node` that the shard runs there.
@@ -844,8 +832,7 @@ mod tests {
         let new = pair.open(2);
         hear_of_newer(&new, 1, 2);
         let _old = pair.open(1);
-        let other = AccountId((1 << 16) + 1);
-        wait_until("they are connected", || new.account(other).is_ok());
+        wait_until("they are connected", || new.has_row(1, 1).is_ok());
         let error = pair.cluster.move_shard(SHARD, 2).unwrap_err().to_string();
         assert!(error.contains("only has an old copy"), "{error}");
         assert!(!new.has_shard(SHARD));

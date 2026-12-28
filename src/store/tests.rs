@@ -188,7 +188,7 @@ fn deleted_and_replaced_entries_leave_the_disk() {
 }
 
 #[test]
-fn a_scan_of_appended_keys_works_in_both_directions() {
+fn a_scan_works_in_both_directions() {
     let directory = MemDirectory::default();
     let mut store = open(&directory, 1 << 20).unwrap();
     let key = |owner: u32, n: u32| [owner.to_be_bytes(), n.to_be_bytes()].concat();
@@ -208,7 +208,7 @@ fn a_scan_of_appended_keys_works_in_both_directions() {
                 start: key(owner, 500),
                 end: key(owner, 2_950),
             };
-            let mut scan = store.scan_appended(keys, direction, &owner.to_be_bytes());
+            let mut scan = store.scan_in(keys, direction).unwrap();
             let mut found = Vec::new();
             while scan.next().unwrap() {
                 found.push(scan.key().to_vec());

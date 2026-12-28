@@ -614,9 +614,11 @@ SELECT b.k, a.k, empty.k, c.y, c.z FROM empty LEFT JOIN a ON empty.k = a.k RIGHT
 
 query ?
 SELECT b.k, c.z FROM empty LEFT JOIN a ON empty.k = a.k RIGHT JOIN b ON b.k = empty.k, c WHERE a.x = c.y
+----
 
 query ?
 SELECT b.k, c.z FROM empty LEFT JOIN a ON empty.k = a.k RIGHT JOIN b ON b.k = empty.k JOIN c ON a.x IS NOT NULL AND c.y = b.y
+----
 
 statement ok
 CREATE TABLE n (k numeric PRIMARY KEY)

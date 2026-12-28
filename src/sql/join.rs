@@ -3,7 +3,7 @@
 //! Each table is read at most once, all of them at the same time. The shards send only the columns that
 //! are needed, and only the rows that meet the conditions on that table alone. When the rows of one
 //! table are there and another one is joined by its key, only the rows with those keys are fetched.
-//! So `orders JOIN transfers ON transfers.id = orders.transfer WHERE orders.id = …` reads two rows,
+//! So `orders JOIN payments ON payments.id = orders.payment WHERE orders.id = …` reads two rows,
 //! however many there are.
 
 use std::cell::Cell;
@@ -15,7 +15,7 @@ use super::change::OwnRows;
 use super::error::{SqlError, code};
 use super::expr::{CompareOp, Expr};
 use super::memory::{Reserved, size_of_values};
-use super::plan::{JoinKind, Joined, OutputColumn, Select, SortKey, Source};
+use super::plan::{JoinKind, Joined, OutputColumn, Select, SortKey};
 use super::select::{self, Lookup, Part, PartResult, Progress, Reading};
 use super::value::Value;
 use super::{Database, read_error};
@@ -214,7 +214,7 @@ enum Kind {
 }
 
 struct Table {
-    source: Source,
+    source: Arc<super::catalog::Table>,
     /// The position of its first column among those of all tables.
     first: usize,
     /// For each column its position in `rows`, if the query needs it.
@@ -240,7 +240,7 @@ struct Join<'a> {
 impl<'a> Join<'a> {
     fn new(
         db: &'a Database,
-        sources: Vec<Source>,
+        sources: Vec<Arc<super::catalog::Table>>,
         own: &'a OwnRows,
         reading: Reading,
     ) -> Result<Self, SqlError> {
@@ -248,7 +248,7 @@ impl<'a> Join<'a> {
         let mut owners = Vec::new();
         let mut tables = Vec::new();
         for (index, source) in sources.into_iter().enumerate() {
-            let count = source.table.columns.len();
+            let count = source.columns.len();
             let first = owners.len();
             owners.extend(std::iter::repeat_n(index, count));
             tables.push(Table {
@@ -556,7 +556,7 @@ impl<'a> Join<'a> {
             Node::Table { index, filter } => {
                 let table = &self.tables[*index];
                 let filter = table.own_filter(filter.iter().map(|c| c.expr.clone()));
-                select::cost(&table.source.table, filter.as_ref())
+                select::cost(&table.source, filter.as_ref())
             }
             Node::Outer { left, is_full, .. } if !is_full => self.cost(left),
             _ => usize::MAX,
@@ -584,8 +584,7 @@ impl<'a> Join<'a> {
             return None;
         }
         let filter = table.own_filter(filter.iter().map(|c| c.expr.clone()));
-        select::can_look_up(&table.source.table, filter.as_ref(), &columns)
-            .then_some((columns, values))
+        select::can_look_up(&table.source, filter.as_ref(), &columns).then_some((columns, values))
     }
 
     fn lookup(
@@ -661,7 +660,7 @@ impl<'a> Join<'a> {
             table.rows.extend(rows);
             table.memory.push(memory);
             if table.rows.len() > MAX_ROWS {
-                let name = &table.source.table.name;
+                let name = &table.source.name;
                 let message = format!("a join would read more than {MAX_ROWS} rows of \"{name}\"");
                 return Err(SqlError::new(code::TOO_LARGE, message)
                     .hint("Add conditions on that table which leave out more rows."));

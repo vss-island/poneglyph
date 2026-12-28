@@ -1,271 +1,270 @@
-//! Random work on a ledger, compared with a model that is too simple to be wrong.
+//! Random transactions, compared with a model that is too simple to be wrong.
 //!
-//! The model keeps balances in a map and runs one transaction after another. The ledger has shards,
+//! The model keeps rows in a map and runs one transaction after another. The database has shards,
 //! messages, holds, a log and restarts, and must give the same answers.
 
 mod common;
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::thread;
 
+use common::book::{Book, Paid, Transfer, id};
 use common::{LITTLE_MEMORY, Rng, for_seeds};
 use poneglyph::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Balance {
-    account: Account,
-    debits: u128,
-    credits: u128,
+/// So few that they often meet.
+const KEYS: usize = 12;
+
+fn key(n: usize) -> Uuid {
+    id(n as u16 * 3 % 7, n as u64)
 }
 
-#[derive(Clone, Default)]
+type Items = BTreeMap<Uuid, i64>;
+
+#[derive(Default)]
 struct Model {
-    accounts: HashMap<AccountId, Balance>,
-    transfers: HashMap<TransferId, Transfer>,
+    committed: Items,
+    /// The rows as the open transaction sees them.
+    now: Items,
+    /// Those that it has written itself. The others can still turn out to be there at COMMIT.
+    written: BTreeMap<Uuid, bool>,
+    /// It has made a row that was there already.
+    is_doomed: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Change {
-    Open(Account),
-    Post(Transfer),
-}
-
-/// The indexes of the changes that were already made, or the reasons that are right for a refusal.
-type Expected = Result<Vec<usize>, Vec<Reject>>;
+/// How many rows a statement has changed, or an error's code.
+type Answer = Result<usize, &'static str>;
+const DUPLICATE: &str = "23505";
 
 impl Model {
-    fn commit(&mut self, changes: &[Change]) -> Expected {
-        // What is wrong with the request itself comes first.
-        if changes.is_empty() {
-            return Err(vec![Reject::EmptyTransaction]);
-        }
-        let mut accounts = HashMap::new();
-        let mut transfers = HashMap::new();
-        for change in changes {
-            let wrong = match change {
-                Change::Open(a) => match accounts.insert(a.id, *a) {
-                    Some(other) if other != *a => Some(Reject::AccountConflict(a.id)),
-                    _ => None,
-                },
-                Change::Post(t) => match transfers.insert(t.id, *t) {
-                    Some(other) if other != *t => Some(Reject::TransferConflict(t.id)),
-                    Some(_) => None,
-                    None if t.amount == 0 => Some(Reject::ZeroAmount),
-                    None if t.debit == t.credit => Some(Reject::SameAccount),
-                    None => None,
-                },
-            };
-            if let Some(reject) = wrong {
-                return Err(vec![reject]);
-            }
-        }
-        let mut next = self.clone();
-        let mut duplicates = Vec::new();
-        // Shards check their parts independently, so any one that is wrong can be named.
-        let mut wrong = Vec::new();
-        for (index, change) in changes.iter().enumerate() {
-            match next.make(change) {
-                Ok(true) => duplicates.push(index),
-                Ok(false) => {}
-                Err(reasons) => wrong.extend(reasons),
-            }
-        }
-        if !wrong.is_empty() {
-            return Err(wrong);
-        }
-        *self = next;
-        Ok(duplicates)
+    fn begin(&mut self) {
+        self.now = self.committed.clone();
+        self.written.clear();
+        self.is_doomed = false;
     }
 
-    /// Returns whether the change was already made, or everything that is wrong with it. A side of
-    /// a transfer that has no problem is changed even if the other side has one.
-    fn make(&mut self, change: &Change) -> Result<bool, Vec<Reject>> {
-        let t = match change {
-            Change::Open(account) => {
-                let new = Balance {
-                    account: *account,
-                    debits: 0,
-                    credits: 0,
-                };
-                return match self.accounts.get(&account.id) {
-                    Some(b) if b.account == *account => Ok(true),
-                    Some(_) => Err(vec![Reject::AccountConflict(account.id)]),
-                    None => {
-                        self.accounts.insert(account.id, new);
-                        Ok(false)
-                    }
-                };
-            }
-            Change::Post(t) => t,
+    fn commit(&mut self) -> Answer {
+        if self.is_doomed {
+            return Err(DUPLICATE);
+        }
+        self.committed = self.now.clone();
+        Ok(0)
+    }
+
+    fn write(&mut self, key: Uuid, n: Option<i64>) {
+        self.written.insert(key, n.is_some());
+        match n {
+            Some(n) => self.now.insert(key, n),
+            None => self.now.remove(&key),
         };
-        let mut wrong = Vec::new();
-        match self.transfers.get(&t.id) {
-            Some(known) if known == t => return Ok(true),
-            // The accounts can be on shards that don't know this id.
-            Some(_) => wrong.push(Reject::TransferConflict(t.id)),
-            None => {}
+    }
+
+    fn insert(&mut self, key: Uuid, n: i64) -> Answer {
+        match self.written.get(&key) {
+            Some(true) => return Err(DUPLICATE),
+            Some(false) => {}
+            None => self.is_doomed |= self.committed.contains_key(&key),
         }
-        let ledgers = [t.debit, t.credit].map(|id| {
-            let Some(b) = self.accounts.get_mut(&id) else {
-                wrong.push(Reject::AccountNotFound(id));
-                return None;
-            };
-            let (side, other, limited) = if id == t.debit {
-                (&mut b.debits, b.credits, BalanceLimit::DebitsWithinCredits)
-            } else {
-                (&mut b.credits, b.debits, BalanceLimit::CreditsWithinDebits)
-            };
-            match side.checked_add(t.amount) {
-                None => wrong.push(Reject::BalanceOverflow(id)),
-                Some(sum) if b.account.limit == limited && sum > other => {
-                    wrong.push(Reject::LimitExceeded(id));
+        self.write(key, Some(n));
+        Ok(1)
+    }
+
+    fn matching(&self, range: &Range) -> Items {
+        let rows = self.now.iter().filter(|(key, _)| range.contains(**key));
+        rows.map(|(key, n)| (*key, *n)).collect()
+    }
+}
+
+/// Some of the rows, by their keys.
+#[derive(Debug)]
+enum Range {
+    All,
+    In(Vec<Uuid>),
+    From(Uuid),
+}
+
+impl Range {
+    fn random(rng: &mut Rng) -> Self {
+        match rng.below(4) {
+            0 => Self::All,
+            1 => Self::From(key(rng.below(KEYS))),
+            _ => Self::In((0..=rng.below(3)).map(|_| key(rng.below(KEYS))).collect()),
+        }
+    }
+
+    fn contains(&self, key: Uuid) -> bool {
+        match self {
+            Self::All => true,
+            Self::In(keys) => keys.contains(&key),
+            Self::From(first) => key >= *first,
+        }
+    }
+
+    fn sql(&self) -> String {
+        match self {
+            Self::All => "true".into(),
+            Self::In(keys) => {
+                let keys: Vec<_> = keys.iter().map(|key| format!("'{key}'")).collect();
+                format!("id IN ({})", keys.join(", "))
+            }
+            Self::From(first) => format!("id >= '{first}'"),
+        }
+    }
+}
+
+/// Runs a random statement, and compares the answers. If it is `alone`, it is a transaction by itself.
+fn step(rng: &mut Rng, model: &mut Model, client: &mut Connection, alone: bool) -> Answer {
+    let (sql, expected) = match rng.below(10) {
+        0..4 => {
+            let (key, n) = (key(rng.below(KEYS)), rng.below(100) as i64);
+            let sql = format!("INSERT INTO items VALUES ('{key}', {n})");
+            (sql, model.insert(key, n))
+        }
+        4..6 => {
+            let (range, by) = (Range::random(rng), rng.below(9) as i64 - 4);
+            let rows = model.matching(&range);
+            for (key, n) in &rows {
+                model.write(*key, Some(n + by));
+            }
+            let sql = format!("UPDATE items SET n = n + ({by}) WHERE {}", range.sql());
+            (sql, Ok(rows.len()))
+        }
+        6 => {
+            let range = Range::random(rng);
+            let rows = model.matching(&range);
+            for key in rows.keys() {
+                model.write(*key, None);
+            }
+            (
+                format!("DELETE FROM items WHERE {}", range.sql()),
+                Ok(rows.len()),
+            )
+        }
+        7 => {
+            // Another key, which is often on another shard.
+            let (from, to) = (key(rng.below(KEYS)), key(rng.below(KEYS)));
+            let sql = format!("UPDATE items SET id = '{to}' WHERE id = '{from}'");
+            let expected = match model.now.get(&from).copied() {
+                Some(n) if from != to => {
+                    model.write(from, None);
+                    model.insert(to, n)
                 }
-                Some(sum) => *side = sum,
-            }
-            Some(b.account.ledger)
-        });
-        if let [Some(debit), Some(credit)] = ledgers
-            && debit != credit
-        {
-            wrong.push(Reject::LedgerMismatch);
+                found => {
+                    if let Some(n) = found {
+                        model.write(from, Some(n));
+                    }
+                    Ok(usize::from(found.is_some()))
+                }
+            };
+            (sql, expected)
         }
-        if !wrong.is_empty() {
-            return Err(wrong);
+        _ => {
+            let range = Range::random(rng);
+            let sql = format!("SELECT id, n FROM items WHERE {} ORDER BY id", range.sql());
+            let rows = client.run(&sql).unwrap().rows;
+            let expected: Vec<_> = model.matching(&range).into_iter().collect();
+            assert_eq!(to_items(&rows), expected, "{sql}");
+            return Ok(rows.len());
         }
-        self.transfers.insert(t.id, *t);
-        Ok(false)
-    }
-
-    /// Compares everything.
-    fn check(&self, ledger: &Ledger, ids: &[AccountId]) {
-        for id in ids {
-            let found = ledger.account(*id).unwrap();
-            let pending = found.map(|a| (a.debits_pending, a.credits_pending));
-            assert!(matches!(pending, None | Some((0, 0))), "{found:?}");
-            let found = found.map(|a| Balance {
-                account: a.account,
-                debits: a.debits_posted,
-                credits: a.credits_posted,
-            });
-            assert_eq!(found, self.accounts.get(id).copied());
-        }
-        for (id, transfer) in &self.transfers {
-            let found = ledger.posted_transfer(*id).unwrap();
-            assert_eq!(found.map(|p| p.transfer), Some(*transfer));
-        }
-        let mut accounts = 0;
-        let mut totals = BTreeMap::<LedgerCode, (u128, u128)>::new();
-        for shard in (0..ledger.shard_count()).map(ShardId) {
-            let summary = ledger.summary(shard).unwrap();
-            accounts += summary.accounts;
-            assert_eq!(summary.pending_holds, 0);
-            for (code, t) in summary.totals {
-                let sum = totals.entry(code).or_default();
-                sum.0 = sum.0.wrapping_add(t.debits_posted);
-                sum.1 = sum.1.wrapping_add(t.credits_posted);
-            }
-        }
-        assert_eq!(accounts, self.accounts.len());
-        assert!(totals.values().all(|(d, c)| d == c), "{totals:?}");
-    }
+    };
+    let expected = match expected {
+        Ok(count) if alone => model.commit().map(|_| count),
+        expected => expected,
+    };
+    let result = client.run(&sql);
+    let found = result.as_ref().map(|rows| rows.count);
+    assert_eq!(found.map_err(|e| &*e.code), expected, "{sql}: {result:?}");
+    expected
 }
 
-const ACCOUNTS: usize = 9;
-
-fn account_id(n: usize, shards: u16) -> AccountId {
-    AccountId((n as u128 + 1) << 16).on_shard(ShardId(n as u16 % shards))
-}
-
-fn random_change(rng: &mut Rng, shards: u16) -> Change {
-    // One more than are ever opened by the first branch
-    let pick = |rng: &mut Rng| account_id(rng.below(ACCOUNTS), shards);
-    if rng.one_in(5) {
-        let n = rng.below(ACCOUNTS - 1);
-        // Almost always the same settings for an id
-        let settings = if rng.one_in(15) { n + 1 } else { n };
-        return Change::Open(Account {
-            id: account_id(n, shards),
-            ledger: LedgerCode(1 + u32::from(settings == 5)),
-            limit: match settings % 3 {
-                0 => BalanceLimit::None,
-                1 => BalanceLimit::DebitsWithinCredits,
-                _ => BalanceLimit::CreditsWithinDebits,
-            },
-        });
-    }
-    let amounts = [0, 1, 1, 2, 3, 5, 10, 100, 1 << 64, u128::MAX - 5, u128::MAX];
-    let large = rng.one_in(20);
-    let below = if large { amounts.len() } else { 8 };
-    Change::Post(Transfer {
-        // Few enough ids that they collide
-        id: TransferId(u128::from(rng.next() % 400)),
-        debit: pick(rng),
-        credit: pick(rng),
-        amount: amounts[rng.below(below).max(usize::from(!rng.one_in(20)))],
-    })
+fn to_items(rows: &[Vec<Value>]) -> Vec<(Uuid, i64)> {
+    let items = rows.iter().map(|row| match row[..] {
+        [Value::Uuid(id), Value::Int(n)] => (id, n),
+        _ => panic!("{row:?}"),
+    });
+    items.collect()
 }
 
 #[test]
 fn one_client_gets_the_answers_of_the_model() {
     for_seeds(16, |seed| {
         let mut rng = Rng(seed);
-        let shards = 1 + (seed % 6) as u16;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
         let on_disk = rng.one_in(2);
-        let open = || match on_disk {
-            true => Ledger::open_with_memory(&path, LITTLE_MEMORY).unwrap(),
-            false => Ledger::open(&path).unwrap(),
-        };
-        drop(Ledger::create(&path, shards).unwrap());
-        let mut ledger = open();
-        let mut model = Model::default();
-        let ids: Vec<_> = (0..ACCOUNTS).map(|n| account_id(n, shards)).collect();
-        let mut sent = Vec::<Vec<Change>>::new();
-        let (mut posted, mut refused) = (0, 0);
-        for step in 0..300 {
-            let changes = if !sent.is_empty() && rng.one_in(10) {
-                rng.pick(&sent) // A client that lost the answer
-            } else {
-                let count = if rng.one_in(3) { rng.below(6) } else { 1 };
-                (0..count)
-                    .map(|_| random_change(&mut rng, shards))
-                    .collect()
+        let open = || {
+            let database = match on_disk {
+                true => Database::open_with_memory(&path, LITTLE_MEMORY).unwrap(),
+                false => Database::open(&path).unwrap(),
             };
-            let mut transaction = Transaction::new();
-            for change in &changes {
-                match change {
-                    Change::Open(account) => transaction.open_account(*account),
-                    Change::Post(transfer) => transaction.transfer(*transfer),
-                };
-            }
-            let expected = model.commit(&changes);
-            let result = ledger.commit(transaction);
-            match (&expected, &result) {
-                (Ok(duplicates), Ok(receipt)) => {
-                    let found: Vec<_> = receipt.duplicates.iter().map(|d| d.index).collect();
-                    assert_eq!(found, *duplicates, "step {step}: {changes:?}");
-                    posted += 1;
+            Arc::new(database).connect().unwrap()
+        };
+        drop(Database::create(&path, 1 + (seed % 6) as u16).unwrap());
+        let mut client = open();
+        client
+            .run("CREATE TABLE items (id uuid PRIMARY KEY, n bigint NOT NULL)")
+            .unwrap();
+        let mut model = Model::default();
+        let (mut committed, mut refused) = (0, 0);
+        for _ in 0..250 {
+            model.begin();
+            let result = match rng.below(4) {
+                0 => step(&mut rng, &mut model, &mut client, true),
+                1 => {
+                    // Only new rows count.
+                    let keys: Vec<_> = (0..1 + rng.below(4))
+                        .map(|_| key(rng.below(KEYS)))
+                        .collect();
+                    let rows: Vec<_> = keys.iter().map(|key| format!("('{key}', 5)")).collect();
+                    let mut new = 0;
+                    for key in keys {
+                        new += usize::from(!model.now.contains_key(&key));
+                        model.now.entry(key).or_insert(5);
+                    }
+                    let rows = rows.join(", ");
+                    let sql = format!("INSERT INTO items VALUES {rows} ON CONFLICT DO NOTHING");
+                    assert_eq!(client.run(&sql).unwrap().count, new, "{sql}");
+                    model.commit()
                 }
-                (Err(reasons), Err(Error::Rejected(reject))) if reasons.contains(reject) => {
-                    refused += 1;
+                _ => {
+                    client.run("BEGIN").unwrap();
+                    let steps = 1 + rng.below(6);
+                    let result = (0..steps)
+                        .try_for_each(|_| step(&mut rng, &mut model, &mut client, false).map(drop));
+                    if result.is_err() || rng.one_in(8) {
+                        client.run("ROLLBACK").unwrap();
+                        result.map(|()| 0)
+                    } else {
+                        let result = model.commit();
+                        let found = client.run("COMMIT").map(|_| 0);
+                        assert_eq!(
+                            found.as_ref().map_err(|e| &*e.code),
+                            result.as_ref().map_err(|e| *e)
+                        );
+                        result
+                    }
                 }
-                _ => panic!("step {step}: {changes:?}\n{result:?}, but expected {expected:?}"),
+            };
+            match result {
+                Ok(_) => committed += 1,
+                Err(_) => refused += 1,
             }
-            sent.push(changes);
-            if rng.one_in(60) {
-                drop(ledger);
-                ledger = open();
+            if rng.one_in(50) {
+                drop(client);
+                client = open();
             }
-            if rng.one_in(30) {
-                model.check(&ledger, &ids);
-            }
+            let rows = client
+                .run("SELECT id, n FROM items ORDER BY id")
+                .unwrap()
+                .rows;
+            let expected: Vec<_> = model.committed.iter().map(|(id, n)| (*id, *n)).collect();
+            assert_eq!(to_items(&rows), expected);
         }
-        model.check(&ledger, &ids);
         assert!(
-            posted > 20 && refused > 20,
-            "{posted} posted, {refused} refused"
+            committed > 20 && refused > 20,
+            "{committed} committed, {refused} refused"
         );
     });
 }
@@ -274,35 +273,27 @@ fn one_client_gets_the_answers_of_the_model() {
 #[test]
 fn many_clients_never_see_an_impossible_balance() {
     const CLIENTS: usize = 6;
+    const ACCOUNTS: usize = 9;
     for_seeds(6, |seed| {
-        let shards = 1 + (seed % 4) as u16;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
-        drop(Ledger::create(&path, shards).unwrap());
-        let ledger = Ledger::open_with_memory(&path, LITTLE_MEMORY).unwrap();
-        let ids: Vec<_> = (0..ACCOUNTS).map(|n| account_id(n, shards)).collect();
+        drop(Database::create(&path, 1 + (seed % 4) as u16).unwrap());
+        let database = Arc::new(Database::open_with_memory(&path, LITTLE_MEMORY).unwrap());
+        let ids: Vec<_> = (0..ACCOUNTS).map(key).collect();
+        let mut book = Book::new(&database);
+        book.create();
         for (n, id) in ids.iter().enumerate() {
-            let limit = match n {
-                0 => BalanceLimit::None,
-                _ => BalanceLimit::DebitsWithinCredits,
-            };
-            let (id, code) = (*id, LedgerCode(1));
-            ledger
-                .open_account(Account {
-                    id,
-                    ledger: code,
-                    limit,
-                })
-                .unwrap();
+            book.open_account(*id, (n > 0).then_some(0));
         }
         // What was sent to each account, and what of that was confirmed. The truth is between them.
-        let sent: Vec<_> = ids.iter().map(|_| AtomicU64::new(0)).collect();
-        let confirmed: Vec<_> = ids.iter().map(|_| AtomicU64::new(0)).collect();
-        let results = thread::scope(|s| {
+        let sent: Vec<_> = ids.iter().map(|_| AtomicI64::new(0)).collect();
+        let confirmed: Vec<_> = ids.iter().map(|_| AtomicI64::new(0)).collect();
+        let accepted = thread::scope(|s| {
             let clients: Vec<_> = (0..CLIENTS)
                 .map(|client| {
-                    let (ledger, ids, sent, confirmed) = (&ledger, &ids, &sent, &confirmed);
+                    let (database, ids, sent, confirmed) = (&database, &ids, &sent, &confirmed);
                     s.spawn(move || {
+                        let mut book = Book::new(database);
                         let mut rng = Rng(seed << 8 | client as u64);
                         let mut accepted = Vec::new();
                         let mut last = vec![0; ids.len()];
@@ -312,35 +303,30 @@ fn many_clients_never_see_an_impossible_balance() {
                                 to = (to + 1) % ACCOUNTS;
                             }
                             let from = if rng.one_in(3) && to != 0 { 0 } else { from };
-                            let amount = 1 + rng.below(20) as u64;
+                            let amount = 1 + rng.below(20) as i64;
                             let transfer = Transfer {
-                                id: TransferId(
-                                    (client as u128) << 64 | n << 3 | rng.below(8) as u128,
-                                ),
+                                id: id(rng.below(8) as u16, (client as u64) << 32 | n),
                                 debit: ids[from],
                                 credit: ids[to],
-                                amount: amount.into(),
+                                amount,
                             };
                             sent[to].fetch_add(amount, Ordering::SeqCst);
-                            match ledger.transfer(transfer) {
-                                Ok(_) => {
+                            match book.pay(transfer) {
+                                Paid::Now => {
                                     confirmed[to].fetch_add(amount, Ordering::SeqCst);
                                     accepted.push(transfer);
                                 }
-                                Err(Error::Rejected(Reject::LimitExceeded(id))) => {
-                                    assert_eq!(id, ids[from]);
-                                }
-                                Err(e) => panic!("{e}"),
+                                Paid::TooLittle(id) => assert_eq!(id, ids[from]),
+                                Paid::Before => panic!("{transfer:?} is new"),
                             }
                             let look = rng.below(ACCOUNTS);
                             let at_least = confirmed[look].load(Ordering::SeqCst);
-                            let a = ledger.account(ids[look]).unwrap().unwrap();
+                            let (debits, credits) = book.balance(ids[look]);
                             let at_most = sent[look].load(Ordering::SeqCst);
-                            let credits = a.credits_posted as u64;
-                            assert!((at_least..=at_most).contains(&credits), "{a:?}");
-                            assert!(credits >= last[look], "a balance went back: {a:?}");
+                            assert!((at_least..=at_most).contains(&credits), "{credits}");
+                            assert!(credits >= last[look], "a balance went back");
                             last[look] = credits;
-                            assert!(look == 0 || a.debits_posted <= a.credits_posted, "{a:?}");
+                            assert!(look == 0 || debits <= credits, "{debits} of {credits}");
                         }
                         accepted
                     })
@@ -349,24 +335,8 @@ fn many_clients_never_see_an_impossible_balance() {
             let results = clients.into_iter().map(|c| c.join().unwrap());
             results.collect::<Vec<_>>().concat()
         });
-        let mut model = Model::default();
-        for id in &ids {
-            let account = ledger.account(*id).unwrap().unwrap().account;
-            let (debits, credits) = (0, 0);
-            model.accounts.insert(
-                *id,
-                Balance {
-                    account,
-                    debits,
-                    credits,
-                },
-            );
-        }
-        for t in results {
-            model.accounts.get_mut(&t.debit).unwrap().debits += t.amount;
-            model.accounts.get_mut(&t.credit).unwrap().credits += t.amount;
-            assert!(model.transfers.insert(t.id, t).is_none());
-        }
-        model.check(&ledger, &ids);
+        let accepted: BTreeMap<_, _> = accepted.into_iter().map(|t| (t.id, t)).collect();
+        assert_eq!(book.transfers().unwrap(), accepted);
+        book.check();
     });
 }

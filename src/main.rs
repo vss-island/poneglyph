@@ -428,7 +428,7 @@ fn open(directory: &Path, shards: Option<u16>) -> Result<Database, Error> {
         }
         opened => opened?,
     };
-    let count = database.ledger().shard_count();
+    let count = database.shard_count();
     if shards.is_some_and(|n| n != count) {
         println!("--shards is ignored, because the database has {count} shards already");
     }

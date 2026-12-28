@@ -12,10 +12,6 @@ use crate::types::RowKey;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum TableId {
-    Accounts,
-    Transfers,
-    /// `accounts_at(…)`: the accounts as they were at a time.
-    AccountsAt,
     /// A table made with `CREATE TABLE`.
     User(u32),
     /// `information_schema.tables` and `information_schema.columns`.
@@ -44,8 +40,6 @@ pub(crate) struct Column {
     pub limit: Limit,
     pub not_null: bool,
     pub default: Option<Default>,
-    /// The database fills it in, so it can't be inserted.
-    pub generated: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -73,14 +67,6 @@ impl Column {
             limit: Limit::None,
             not_null: true,
             default: None,
-            generated: false,
-        }
-    }
-
-    fn generated(name: &str, ty: Type) -> Self {
-        Self {
-            generated: true,
-            ..Self::new(name, ty)
         }
     }
 
@@ -134,64 +120,7 @@ impl Table {
     pub fn schema(&self) -> &'static str {
         match self.id {
             TableId::SchemaTables | TableId::SchemaColumns => "information_schema",
-            TableId::Accounts | TableId::AccountsAt | TableId::Transfers | TableId::User(_) => {
-                "public"
-            }
-        }
-    }
-
-    fn accounts() -> Self {
-        Self {
-            id: TableId::Accounts,
-            name: "accounts".into(),
-            columns: vec![
-                Column {
-                    default: Some(Default::UuidV7),
-                    ..Column::new("id", Type::Uuid)
-                },
-                Column::new("ledger", Type::Int8),
-                Column {
-                    default: Some(Default::Constant(Value::Text("none".into()))),
-                    ..Column::new("balance_limit", Type::Text)
-                },
-                Column::generated("balance", Type::Numeric),
-                Column::generated("debits_posted", Type::Numeric),
-                Column::generated("credits_posted", Type::Numeric),
-                Column::generated("debits_pending", Type::Numeric),
-                Column::generated("credits_pending", Type::Numeric),
-                Column::generated("opened_at", Type::Timestamptz),
-            ],
-            key: vec![0],
-            placed_by: None,
-        }
-    }
-
-    /// Without the pending amounts, because those of the past aren't kept.
-    fn accounts_at() -> Self {
-        let mut columns = Self::accounts().columns;
-        columns.retain(|c| !c.name.ends_with("_pending"));
-        Self {
-            id: TableId::AccountsAt,
-            name: "accounts_at".into(),
-            columns,
-            key: vec![0],
-            placed_by: None,
-        }
-    }
-
-    fn transfers() -> Self {
-        Self {
-            id: TableId::Transfers,
-            name: "transfers".into(),
-            columns: vec![
-                Column::new("id", Type::Uuid),
-                Column::new("debit_account", Type::Uuid),
-                Column::new("credit_account", Type::Uuid),
-                Column::new("amount", Type::Numeric),
-                Column::generated("posted_at", Type::Timestamptz),
-            ],
-            key: vec![0],
-            placed_by: None,
+            TableId::User(_) => "public",
         }
     }
 
@@ -201,7 +130,7 @@ impl Table {
             name: name.into(),
             columns: columns
                 .iter()
-                .map(|(name, ty)| Column::generated(name, *ty))
+                .map(|(name, ty)| Column::new(name, *ty))
                 .collect(),
             key: Vec::new(),
             placed_by: None,
@@ -210,8 +139,8 @@ impl Table {
 
     /// Where a row with this primary key is stored.
     ///
-    /// If one UUID decides, it follows the rule for account and transfer ids, so a row can share a
-    /// shard with them. Otherwise it is a checksum. Both rules are part of the storage format.
+    /// If one UUID decides, that is its last 16 bits, so that `uuidv7_beside` can choose the shard.
+    /// Otherwise it is a checksum. Both rules are part of the storage format.
     pub fn row_key(&self, table: u32, values: &[Value]) -> RowKey {
         let Some(placed_by) = &self.placed_by else {
             return self.unsorted_row_key(table, values);
@@ -331,7 +260,6 @@ impl Table {
                 limit,
                 not_null,
                 default,
-                generated: false,
             });
         }
         let mut positions = || {
@@ -391,22 +319,19 @@ pub(crate) fn decode_row(mut bytes: &[u8], columns: usize) -> Option<Vec<Value>>
 #[derive(Clone, Debug)]
 pub(crate) struct Catalog {
     tables: HashMap<String, Arc<Table>>,
-    accounts_at: Arc<Table>,
     schema_tables: Arc<Table>,
     schema_columns: Arc<Table>,
 }
 
 impl Catalog {
     pub fn new(user_tables: impl IntoIterator<Item = Table>) -> Self {
-        let tables = [Table::accounts(), Table::transfers()]
+        let tables = user_tables
             .into_iter()
-            .chain(user_tables)
             .map(|t| (t.name.clone(), Arc::new(t)))
             .collect();
         let text = |name| (name, Type::Text);
         Self {
             tables,
-            accounts_at: Arc::new(Table::accounts_at()),
             schema_tables: Arc::new(Table::schema_table(
                 TableId::SchemaTables,
                 "tables",
@@ -463,12 +388,6 @@ impl Catalog {
         })
     }
 
-    /// Finds a function that is used like a table.
-    pub fn function(&self, schema: Option<&str>, name: &str) -> Option<Arc<Table>> {
-        let found = matches!((schema, name), (None | Some("public"), "accounts_at"));
-        found.then(|| self.accounts_at.clone())
-    }
-
     /// The rows of `information_schema.tables` or `information_schema.columns`.
     pub fn schema_rows(&self, id: TableId) -> Vec<Vec<Value>> {
         let text = |s: &str| Value::Text(s.into());
@@ -502,37 +421,49 @@ pub(crate) const DATABASE_NAME: &str = "poneglyph";
 mod tests {
     use super::*;
 
+    fn orders() -> Table {
+        let columns = [
+            ("id", Type::Uuid),
+            ("customer", Type::Int8),
+            ("note", Type::Text),
+            ("made_at", Type::Timestamptz),
+            ("token", Type::Uuid),
+        ];
+        let mut table = Table::schema_table(TableId::User(3), "orders", &columns);
+        table.key = vec![0];
+        table.columns[0].default = Some(Default::UuidV7);
+        table.columns[2].default = Some(Default::Constant(Value::Text("none".into())));
+        table
+    }
+
     #[test]
     fn a_definition_can_be_read_back() {
-        let mut table = Table::accounts();
-        table.id = TableId::User(3);
-        for c in &mut table.columns {
-            c.generated = false;
-        }
+        let mut table = orders();
         table.columns[1].limit = Limit::Digits(10, 2);
         table.columns[2].limit = Limit::Length(5);
+        table.columns[2].not_null = false;
         table.columns[3].default = Some(Default::Now);
         table.columns[4].default = Some(Default::UuidV4);
         table.key = vec![2, 0];
         for placed_by in [None, Some(vec![0]), Some(vec![2, 0])] {
             table.placed_by = placed_by;
             let bytes = table.encode();
-            assert_eq!(Table::decode(3, "accounts", &bytes), Some(table.clone()));
+            assert_eq!(Table::decode(3, "orders", &bytes), Some(table.clone()));
             for len in 0..bytes.len() {
-                assert_eq!(Table::decode(3, "accounts", &bytes[..len]), None);
+                assert_eq!(Table::decode(3, "orders", &bytes[..len]), None);
             }
         }
         // Only the key can decide about the place.
         for wrong in [vec![], vec![1]] {
             table.placed_by = Some(wrong);
-            assert_eq!(Table::decode(3, "accounts", &table.encode()), None);
+            assert_eq!(Table::decode(3, "orders", &table.encode()), None);
         }
     }
 
     /// The mapping is part of the storage format, so these results must never change.
     #[test]
     fn the_place_of_a_row_is_fixed() {
-        let mut table = Table::accounts();
+        let mut table = orders();
         let id = "01941f29-7c00-7aaa-bfff-00000000fffe".parse().unwrap();
         let values = [Value::Uuid(id), Value::Int(42), Value::Text("x".into())];
         assert_eq!(table.row_key(0, &values).place, 0xfffe);

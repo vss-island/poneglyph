@@ -6,73 +6,61 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::error::Error as StdError;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use common::book::{Balances, Book, Paid, Transfer, id};
 use common::{LITTLE_MEMORY, OnPanic, Rng, copy_dir, for_seeds, scale};
 use poneglyph::*;
 use tempfile::TempDir;
 
 const SHARDS: u16 = 2;
-const ACCOUNTS: u128 = 4;
-const TRANSFERS: u128 = 24;
+const ACCOUNTS: u64 = 4;
+const TRANSFERS: u64 = 24;
 
-fn account(n: u128) -> AccountId {
-    AccountId((n + 1) << 16).on_shard(ShardId(n as u16 % SHARDS))
+fn account(n: u64) -> Uuid {
+    id(n as u16 % SHARDS, n + 1)
 }
 
-fn transfer(n: u128) -> Transfer {
+fn transfer(n: u64) -> Transfer {
     Transfer {
-        id: TransferId(n),
+        id: id(n as u16, n),
         debit: account(n % ACCOUNTS),
         credit: account((n + 1 + n / 5 % (ACCOUNTS - 1)) % ACCOUNTS),
-        amount: n + 1,
+        amount: n as i64 + 1,
     }
 }
 
 /// A small ledger that isn't open, with transfers on one shard and between both.
 fn small_ledger() -> TempDir {
     let dir = tempfile::tempdir().unwrap();
-    drop(Ledger::create(dir.path(), SHARDS).unwrap());
-    let ledger = Ledger::open_with_memory(dir.path(), LITTLE_MEMORY).unwrap();
+    drop(Database::create(dir.path(), SHARDS).unwrap());
+    let database = Database::open_with_memory(dir.path(), LITTLE_MEMORY).unwrap();
+    let mut book = Book::new(&Arc::new(database));
+    book.create();
     for n in 0..ACCOUNTS {
-        ledger
-            .open_account(Account {
-                id: account(n),
-                ledger: LedgerCode(1),
-                limit: BalanceLimit::None,
-            })
-            .unwrap();
+        book.open_account(account(n), None);
     }
     for n in 0..TRANSFERS {
-        ledger.transfer(transfer(n)).unwrap();
+        assert_eq!(book.pay(transfer(n)), Paid::Now);
     }
     dir
 }
 
 #[derive(Debug, PartialEq)]
 struct Contents {
-    accounts: Vec<Option<AccountBalance>>,
-    transfers: BTreeMap<u128, PostedTransfer>,
+    balances: Balances,
+    transfers: BTreeMap<Uuid, Transfer>,
 }
 
 /// Opens a ledger and reads everything. Any error counts as noticing the damage.
-fn read(dir: &Path) -> Result<Contents, Error> {
-    let ledger = Ledger::open(dir)?;
-    let accounts = (0..ACCOUNTS).map(|n| ledger.account(account(n)));
-    let accounts = accounts.collect::<Result<_, _>>()?;
-    let mut transfers = BTreeMap::new();
-    for n in 0..TRANSFERS {
-        if let Some(posted) = ledger.posted_transfer(TransferId(n))? {
-            transfers.insert(n, posted);
-        }
-    }
-    for shard in (0..SHARDS).map(ShardId) {
-        ledger.summary(shard)?;
-    }
+fn read(dir: &Path) -> Result<Contents, Box<dyn StdError>> {
+    let mut book = Book::new(&Arc::new(Database::open(dir)?));
     Ok(Contents {
-        accounts,
-        transfers,
+        balances: book.balances()?,
+        transfers: book.transfers()?,
     })
 }
 
@@ -125,13 +113,15 @@ impl Damaged {
         files.map(|f| f.strip_prefix(dir).unwrap().into()).collect()
     }
 
-    fn read_with(&self, file: &Path, bytes: &[u8]) -> Result<Contents, Error> {
+    fn read_with(&self, file: &Path, bytes: &[u8]) -> Result<Contents, Box<dyn StdError>> {
         let copy = tempfile::tempdir().unwrap();
         copy_dir(self.original.path(), copy.path()).unwrap();
         fs::write(copy.path().join(file), bytes).unwrap();
         let result = read(copy.path());
         // The damage must not be in the way of being found again.
-        if let Err(Error::Corrupt { .. }) = result {
+        if let Err(e) = &result
+            && let Some(Error::Corrupt { .. }) = e.downcast_ref()
+        {
             assert!(read(copy.path()).is_err(), "the second time, it opened");
         }
         result
@@ -139,15 +129,12 @@ impl Damaged {
 
     /// What is there must be true, even if something is missing.
     fn check_no_lies(&self, found: &Contents) {
-        for (n, posted) in &found.transfers {
-            assert_eq!(Some(posted), self.contents.transfers.get(n));
+        for (id, transfer) in &found.transfers {
+            assert_eq!(Some(transfer), self.contents.transfers.get(id));
         }
-        for (found, all) in found.accounts.iter().zip(&self.contents.accounts) {
-            if let (Some(found), Some(all)) = (found, all) {
-                assert_eq!(found.account, all.account);
-                assert!(found.debits_posted <= all.debits_posted);
-                assert!(found.credits_posted <= all.credits_posted);
-            }
+        for (id, (debits, credits)) in &found.balances {
+            let all = self.contents.balances[id];
+            assert!(*debits <= all.0 && *credits <= all.1);
         }
     }
 }
@@ -283,12 +270,12 @@ mod full_disk {
     use std::process::{Command, Stdio};
 
     const DIR: &str = "PONEGLYPH_FULL_DISK_TEST_DIR";
-    const MOST: u128 = 3_000;
+    const MOST: u64 = 3_000;
 
     /// Transfers with ids from 1,000, so that they are not those of `small_ledger`.
-    fn more(n: u128) -> Transfer {
+    fn more(n: u64) -> Transfer {
         Transfer {
-            id: TransferId(1_000 + n),
+            id: id(n as u16, 1_000 + n),
             ..transfer(n)
         }
     }
@@ -300,20 +287,20 @@ mod full_disk {
             return;
         };
         let dir = PathBuf::from(dir);
-        let ledger = match Ledger::open_with_memory(dir.join("db"), LITTLE_MEMORY) {
-            Ok(ledger) => ledger,
-            Err(Error::Io(_)) => return, // It is allowed to need space to open.
+        let database = match Database::open_with_memory(dir.join("db"), LITTLE_MEMORY) {
+            Ok(database) => Arc::new(database),
+            // It is allowed to need space to open.
+            Err(Error::Io(_) | Error::Unavailable { .. }) => return,
             Err(e) => panic!("{e}"),
         };
+        let mut book = Book::new(&database);
         // This file stays small.
         let mut acks = fs::File::create(dir.join("acks")).unwrap();
         let mut failed = false;
         for n in 0..MOST {
-            match ledger.transfer(more(n)) {
+            match book.try_pay(&[more(n)]) {
                 Ok(_) => writeln!(acks, "{n}").unwrap(),
-                Err(Error::Unavailable { .. } | Error::Rejected(Reject::ShardUnavailable(_))) => {
-                    failed = true;
-                }
+                Err(e) if ["57P03", "08007"].contains(&&*e.code) => failed = true,
                 Err(e) => panic!("{e}"),
             }
         }
@@ -348,31 +335,23 @@ mod full_disk {
             failures += usize::from(end == "failed");
 
             // There is space again.
-            let ledger = Ledger::open(base.path().join("db")).unwrap();
+            let database = Database::open(base.path().join("db")).unwrap();
+            let mut book = Book::new(&Arc::new(database));
+            let found = book.transfers().unwrap();
             let acks = fs::read_to_string(base.path().join("acks")).unwrap_or_default();
-            let acks: Vec<u128> = acks.lines().map(|l| l.parse().unwrap()).collect();
-            let mut totals = vec![(0, 0); ACCOUNTS as usize];
-            let all = (0..TRANSFERS).map(transfer).chain((0..MOST).map(more));
-            for t in all {
-                let found = ledger.posted_transfer(t.id).unwrap();
-                let acked = t.id.0 >= 1_000 && acks.binary_search(&(t.id.0 - 1_000)).is_ok();
-                assert!(found.is_some() || !acked, "{t:?} was lost");
-                if let Some(found) = found {
-                    assert_eq!(found.transfer, t);
-                    for (n, total) in (0..).zip(&mut totals) {
-                        total.0 += if t.debit == account(n) { t.amount } else { 0 };
-                        total.1 += if t.credit == account(n) { t.amount } else { 0 };
-                    }
-                }
+            let acked = acks.lines().map(|l| more(l.parse().unwrap()));
+            for t in (0..TRANSFERS).map(transfer).chain(acked) {
+                assert!(found.contains_key(&t.id), "{t:?} was lost");
             }
-            for (n, total) in (0..).zip(totals) {
-                let a = ledger.account(account(n)).unwrap().unwrap();
-                assert_eq!((a.debits_posted, a.credits_posted), total);
+            for t in (0..TRANSFERS).map(transfer).chain((0..MOST).map(more)) {
+                assert!(found.get(&t.id).is_none_or(|found| *found == t));
             }
+            book.check();
             // It works as before.
             for n in 0..20 {
-                ledger.transfer(more(n)).unwrap();
+                book.pay(more(n));
             }
+            book.check();
         }
         assert!(failures > 5, "the disk was only full {failures} times");
     }

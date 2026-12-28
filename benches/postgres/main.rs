@@ -1,8 +1,8 @@
 //! Compares Poneglyph with a Postgres on the same machine. Run it with `cargo bench`.
 //!
-//! Both are used in the same way: clients on local connections that each send one prepared
-//! statement, wait until it is on disk, and send the next. At the end, the number of transfers in
-//! the database must be the number of confirmed ones, and all balances must add up to zero.
+//! Both are used in the same way: clients on local connections that each send one transaction, wait
+//! until it is on disk, and send the next. At the end, the number of transfers in the database must
+//! be the number of confirmed ones, and all balances must add up to zero.
 
 mod client;
 mod systems;
@@ -28,7 +28,7 @@ Options:
   --only <names>        Only these workloads, for example one-shard,across-50
   --system <name>       Only poneglyph or only postgres
   --shards <number>     Shards of Poneglyph (default: one for each CPU, but at least 2)
-  --accounts <number>   Accounts in the ledger (default 100000)
+  --accounts <number>   Number of accounts (default 100000)
   --dir <directory>     Where the databases go. It must be on a real disk.
   --postgres <directory>  Where initdb and postgres are (default /usr/lib/postgresql/16/bin)
 
@@ -115,6 +115,8 @@ struct Measured {
     reports: Vec<u32>,
     /// All transfers that were confirmed, including those while warming up.
     confirmed: u64,
+    /// How often a transaction had to be sent again, because another one had changed its accounts.
+    retries: u64,
     seconds: f64,
     server_cpu: f64,
 }
@@ -128,16 +130,11 @@ fn measure(
     seed: u64,
 ) -> io::Result<Measured> {
     let phase = AtomicU8::new(WARMING_UP);
-    let statement = server.kind.statement(workload.batch);
-    let connections = (0..clients).map(|_| {
-        let mut client = Client::connect(server.address)?;
-        client.prepare(&statement)?;
-        Ok(client)
-    });
+    let connections = (0..clients).map(|_| server.kind.connect(server.address, workload.batch));
     let connections = connections.collect::<io::Result<Vec<_>>>()?;
     let reporter = workload.report.map(|report| {
         let client = Client::connect(server.address)?;
-        Ok::<_, io::Error>((client, server.kind.report(report)))
+        Ok::<_, io::Error>((client, report.sql()))
     });
     let reporter = reporter.transpose()?;
     thread::scope(|scope| {
@@ -160,25 +157,29 @@ fn measure(
             move || {
                 let mut times = Vec::new();
                 let mut confirmed = 0;
+                let mut retries = 0;
                 loop {
                     if phase.load(Ordering::Relaxed) == DONE {
-                        return Ok((times, confirmed));
+                        return Ok((times, confirmed, retries));
                     }
                     let postings = (0..workload.batch)
                         .map(|_| workload.next(accounts, options.shards, &mut rng));
-                    let params = server.kind.parameters(&postings.collect::<Vec<_>>());
+                    let request = server.kind.request(&postings.collect::<Vec<_>>());
                     let start = Instant::now();
-                    let reply = client.execute(params.iter().map(Vec::as_slice))?;
+                    let again = match request.send(&mut client) {
+                        Ok(again) => again,
+                        Err(e) => {
+                            phase.store(DONE, Ordering::Relaxed);
+                            return Err(e);
+                        }
+                    };
                     let time = start.elapsed();
-                    if let Some(error) = reply.error {
-                        phase.store(DONE, Ordering::Relaxed);
-                        return Err(io::Error::other(error));
-                    }
                     confirmed += workload.batch as u64;
                     // Counts all that end in time, whenever they began. Leaving some out would be
                     // worse for the slower system.
                     if phase.load(Ordering::Relaxed) == MEASURING {
                         times.push(time.as_micros() as u32);
+                        retries += again;
                     }
                 }
             }
@@ -206,13 +207,15 @@ fn measure(
             times: Vec::new(),
             reports: Vec::new(),
             confirmed: 0,
+            retries: 0,
             seconds,
             server_cpu,
         };
         for thread in threads {
-            let (times, confirmed) = thread.join().expect("a client panicked")?;
+            let (times, confirmed, retries) = thread.join().expect("a client panicked")?;
             all.times.extend(times);
             all.confirmed += confirmed;
+            all.retries += retries;
         }
         if let Some(thread) = reporter {
             all.reports = thread.join().expect("the reporting client panicked")?;
@@ -230,17 +233,14 @@ fn fill(server: &Server, accounts: &[Uuid], options: &Options, count: usize) -> 
     let like = like.expect("there is one with batches");
     let batches = count.div_ceil(CLIENTS * like.batch);
     let post = |seed| {
-        let mut client = Client::connect(server.address)?;
-        client.prepare(&server.kind.statement(like.batch))?;
+        let mut client = server.kind.connect(server.address, like.batch)?;
         let mut rng = Rng(u64::MAX - seed);
         for _ in 0..batches {
             let postings = (0..like.batch).map(|_| like.next(accounts, options.shards, &mut rng));
-            let params = server.kind.parameters(&postings.collect::<Vec<_>>());
-            if let Some(error) = client.execute(params.iter().map(Vec::as_slice))?.error {
-                return Err(io::Error::other(error));
-            }
+            let request = server.kind.request(&postings.collect::<Vec<_>>());
+            request.send(&mut client)?;
         }
-        Ok(())
+        Ok::<_, io::Error>(())
     };
     thread::scope(|scope| {
         let threads: Vec<_> = (0..CLIENTS as u64)
@@ -254,9 +254,9 @@ fn fill(server: &Server, accounts: &[Uuid], options: &Options, count: usize) -> 
 
 fn run(options: &Options) -> io::Result<()> {
     println!(
-        "| Workload | Clients | System | Transfers/s | Median | 99% | Longest | Server CPU per transfer | Reports/s |"
+        "| Workload | Clients | System | Transfers/s | Median | 99% | Longest | Server CPU per transfer | Sent again | Reports/s |"
     );
-    println!("| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |");
+    println!("| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
     let is_wanted = |w: &&Workload| {
         let only = options.only.as_ref();
         only.is_none_or(|only| only.iter().any(|name| name == w.name))
@@ -285,7 +285,7 @@ fn run(options: &Options) -> io::Result<()> {
                     None => "-".into(),
                 };
                 println!(
-                    "| {} | {clients} | {} | {:.0} | {:.2} ms | {:.2} ms | {:.2} ms | {:.1} µs | {reports} |",
+                    "| {} | {clients} | {} | {:.0} | {:.2} ms | {:.2} ms | {:.2} ms | {:.1} µs | {:.0}% | {reports} |",
                     workload.name,
                     kind.name(),
                     transfers / measured.seconds,
@@ -293,9 +293,10 @@ fn run(options: &Options) -> io::Result<()> {
                     f64::from(measured.times[count * 99 / 100]) / 1000.0,
                     f64::from(measured.times[count - 1]) / 1000.0,
                     measured.server_cpu * 1e6 / transfers,
+                    measured.retries as f64 * 100.0 / count as f64,
                 );
             }
-            let (count, sum) = kind.totals(&mut client)?;
+            let (count, sum) = systems::totals(&mut client)?;
             if count != confirmed || sum != "0" {
                 let name = kind.name();
                 return Err(io::Error::other(format!(

@@ -383,7 +383,7 @@ impl Rng {
 type Token = usize;
 
 /// Rows that are only made, never changed.
-const ROWS: u32 = 0;
+pub(crate) const ROWS: u32 = 0;
 /// One row for each account, which every payment replaces.
 const BALANCES: u32 = 1;
 /// One row for each payment and account.
@@ -409,7 +409,7 @@ fn int_values(values: &[Value]) -> Vec<i64> {
     ints.collect()
 }
 
-fn row_key(shard: usize, local: u64) -> RowKey {
+pub(crate) fn row_key(shard: usize, local: u64) -> RowKey {
     RowKey {
         table: ROWS,
         place: shard as u16,
@@ -418,14 +418,14 @@ fn row_key(shard: usize, local: u64) -> RowKey {
 }
 
 /// Makes a row. Its value says which one it is, so that a scan can tell.
-fn insert(shard: usize, local: u64, n: i64) -> Write {
+pub(crate) fn insert(shard: usize, local: u64, n: i64) -> Write {
     Write::InsertRow {
         key: row_key(shard, local),
         value: numbers(&[shard as i64, local as i64, n]),
     }
 }
 
-fn all_of(writes: impl Into<Vec<Write>>) -> Transaction {
+pub(crate) fn all_of(writes: impl Into<Vec<Write>>) -> Transaction {
     Transaction {
         writes: writes.into(),
         ..Transaction::new()

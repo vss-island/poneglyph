@@ -1,6 +1,6 @@
 //! Starts the two databases, and says how each one is told about accounts and transfers.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, BufRead, BufReader};
 use std::net::{SocketAddr, TcpListener};
@@ -11,47 +11,49 @@ use std::time::{Duration, Instant};
 use crate::client::Client;
 use crate::workload::{Posting, Report, Uuid};
 
-/// What a ledger needs from Postgres, with as little work as possible:
-///
-/// - One round trip for a transfer, because a function does everything.
-/// - Rows are locked in the order of their ids, so nothing deadlocks.
-/// - The indexes find the transfers of one account by time, which Poneglyph can do too.
-/// - Amounts are `bigint`, which is faster than `numeric`. Poneglyph's have 128 bits.
-/// - Free space in the pages of `accounts` lets Postgres change a balance without the index.
-const SCHEMA: &str = "
-CREATE TABLE accounts (
-    id uuid PRIMARY KEY,
-    ledger integer NOT NULL,
-    must_have_credits boolean NOT NULL,
-    debits bigint NOT NULL DEFAULT 0,
-    credits bigint NOT NULL DEFAULT 0,
-    CHECK (NOT must_have_credits OR debits <= credits)
-) WITH (fillfactor = 50);
+/// The tables are the same in both, as far as the application sees them.
+const TABLES: &str = "
+CREATE TABLE accounts (id uuid PRIMARY KEY, balance bigint NOT NULL);
 CREATE TABLE transfers (
     id uuid PRIMARY KEY,
     debit_account uuid NOT NULL,
     credit_account uuid NOT NULL,
-    amount bigint NOT NULL CHECK (amount > 0),
-    posted_at timestamptz NOT NULL DEFAULT clock_timestamp()
+    amount bigint NOT NULL,
+    posted_at timestamptz NOT NULL DEFAULT now()
 );
+";
+
+/// Finds the transfers of one account by time, which are indexes in Postgres. The rows of an account
+/// are on its own shard.
+const PONEGLYPH: &str = "
+CREATE TABLE entries (
+    account uuid,
+    posted_at timestamptz DEFAULT now(),
+    transfer uuid,
+    amount bigint NOT NULL,
+    PRIMARY KEY (account, posted_at, transfer)
+);
+";
+
+/// What a ledger needs from Postgres, with as little work as possible:
+///
+/// - One round trip for a transfer, because a function does everything.
+/// - Rows are locked in the order of their ids, so nothing deadlocks.
+/// - Free space in the pages of `accounts` lets Postgres change a balance without the index.
+const POSTGRES: &str = "
+ALTER TABLE accounts SET (fillfactor = 50);
 CREATE INDEX ON transfers (debit_account, posted_at);
 CREATE INDEX ON transfers (credit_account, posted_at);
 
 CREATE FUNCTION post(transfer uuid, debit uuid, credit uuid, amount bigint) RETURNS void
 LANGUAGE plpgsql AS $$
-DECLARE
-    debit_ledger integer;
-    credit_ledger integer;
 BEGIN
     IF debit < credit THEN
-        UPDATE accounts SET debits = debits + amount WHERE id = debit RETURNING ledger INTO debit_ledger;
-        UPDATE accounts SET credits = credits + amount WHERE id = credit RETURNING ledger INTO credit_ledger;
+        UPDATE accounts SET balance = balance - amount WHERE id = debit;
+        UPDATE accounts SET balance = balance + amount WHERE id = credit;
     ELSE
-        UPDATE accounts SET credits = credits + amount WHERE id = credit RETURNING ledger INTO credit_ledger;
-        UPDATE accounts SET debits = debits + amount WHERE id = debit RETURNING ledger INTO debit_ledger;
-    END IF;
-    IF debit_ledger IS DISTINCT FROM credit_ledger OR debit_ledger IS NULL THEN
-        RAISE 'the accounts do not exist or have different ledgers';
+        UPDATE accounts SET balance = balance + amount WHERE id = credit;
+        UPDATE accounts SET balance = balance - amount WHERE id = debit;
     END IF;
     INSERT INTO transfers VALUES (transfer, debit, credit, amount);
 END $$;
@@ -59,24 +61,15 @@ END $$;
 -- The same for many transfers at once. It changes each account only once.
 CREATE FUNCTION post_many(ids uuid[], debits_of uuid[], credits_of uuid[], amounts bigint[])
 RETURNS void LANGUAGE plpgsql AS $$
-DECLARE
-    changed integer;
-    expected integer;
 BEGIN
     PERFORM FROM accounts WHERE id = ANY (debits_of || credits_of) ORDER BY id FOR UPDATE;
     WITH sides AS (
-        SELECT unnest(debits_of) AS id, unnest(amounts) AS debit, 0 AS credit
-        UNION ALL SELECT unnest(credits_of), 0, unnest(amounts)
+        SELECT unnest(debits_of) AS id, -unnest(amounts) AS amount
+        UNION ALL SELECT unnest(credits_of), unnest(amounts)
     ), sums AS (
-        SELECT id, sum(debit)::bigint AS debit, sum(credit)::bigint AS credit FROM sides GROUP BY id
-    ), updated AS (
-        UPDATE accounts a SET debits = a.debits + s.debit, credits = a.credits + s.credit
-        FROM sums s WHERE a.id = s.id RETURNING 1
+        SELECT id, sum(amount)::bigint AS amount FROM sides GROUP BY id
     )
-    SELECT (SELECT count(*) FROM updated), (SELECT count(*) FROM sums) INTO changed, expected;
-    IF changed <> expected THEN
-        RAISE 'an account does not exist';
-    END IF;
+    UPDATE accounts a SET balance = a.balance + s.amount FROM sums s WHERE a.id = s.id;
     INSERT INTO transfers SELECT * FROM unnest(ids, debits_of, credits_of, amounts);
 END $$;
 ";
@@ -109,64 +102,44 @@ impl Kind {
         }
     }
 
-    /// The statement that posts `batch` transfers in one transaction.
-    pub fn statement(self, batch: usize) -> String {
-        match self {
-            Self::Postgres if batch == 1 => "SELECT post($1, $2, $3, $4)".into(),
-            Self::Postgres => "SELECT post_many($1, $2, $3, $4)".into(),
-            Self::Poneglyph => {
-                let rows = (0..batch).map(|row| {
-                    let n = row * 4;
-                    format!("(${}, ${}, ${}, ${}::bigint)", n + 1, n + 2, n + 3, n + 4)
-                });
-                let rows = rows.collect::<Vec<_>>().join(", ");
-                format!(
-                    "INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES {rows}"
-                )
-            }
+    /// A connection for [`Request`]s with this many transfers.
+    pub fn connect(self, address: SocketAddr, batch: usize) -> io::Result<Client> {
+        let mut client = Client::connect(address)?;
+        if self == Self::Postgres {
+            let function = if batch == 1 { "post" } else { "post_many" };
+            client.prepare(&format!("SELECT {function}($1, $2, $3, $4)"))?;
         }
+        Ok(client)
     }
 
-    /// The parameters of that statement.
-    pub fn parameters(self, postings: &[Posting]) -> Vec<Vec<u8>> {
-        if self == Self::Postgres && postings.len() > 1 {
-            const UUID: i32 = 2950;
-            const INT8: i32 = 20;
-            return vec![
-                array(UUID, postings.iter().map(|p| p.id.to_vec())),
-                array(UUID, postings.iter().map(|p| p.debit.to_vec())),
-                array(UUID, postings.iter().map(|p| p.credit.to_vec())),
-                array(
-                    INT8,
-                    postings.iter().map(|p| p.amount.to_be_bytes().to_vec()),
-                ),
-            ];
-        }
-        let of_one = |p: &Posting| {
-            [
+    /// Posts all of these in one transaction.
+    pub fn request(self, postings: &[Posting]) -> Request {
+        match (self, postings) {
+            (Self::Poneglyph, _) => Request::Script(script(postings)),
+            (Self::Postgres, [p]) => Request::Prepared([
                 p.id.to_vec(),
                 p.debit.to_vec(),
                 p.credit.to_vec(),
                 p.amount.to_be_bytes().to_vec(),
-            ]
-        };
-        postings.iter().flat_map(of_one).collect()
+            ]),
+            (Self::Postgres, _) => {
+                const UUID: i32 = 2950;
+                const INT8: i32 = 20;
+                let amounts = postings.iter().map(|p| p.amount.to_be_bytes().to_vec());
+                Request::Prepared([
+                    array(UUID, postings.iter().map(|p| p.id.to_vec())),
+                    array(UUID, postings.iter().map(|p| p.debit.to_vec())),
+                    array(UUID, postings.iter().map(|p| p.credit.to_vec())),
+                    array(INT8, amounts),
+                ])
+            }
+        }
     }
 
     pub fn open_accounts(self, client: &mut Client, ids: &[Uuid]) -> io::Result<()> {
         for ids in ids.chunks(1000) {
-            let rows = ids.iter().map(|id| match self {
-                Self::Poneglyph => format!("('{}', 978, 'none')", text(id)),
-                Self::Postgres => format!("('{}', 978, false)", text(id)),
-            });
-            let rows = rows.collect::<Vec<_>>().join(", ");
-            let limit = match self {
-                Self::Poneglyph => "balance_limit",
-                Self::Postgres => "must_have_credits",
-            };
-            client.query(&format!(
-                "INSERT INTO accounts (id, ledger, {limit}) VALUES {rows}"
-            ))?;
+            let rows = list(ids.iter().map(|id| format!("('{}', 0)", text(id))));
+            client.query(&format!("INSERT INTO accounts VALUES {rows}"))?;
         }
         if self == Self::Postgres {
             client.query("VACUUM ANALYZE accounts")?;
@@ -174,26 +147,87 @@ impl Kind {
         }
         Ok(())
     }
+}
 
-    pub fn report(self, report: Report) -> &'static str {
-        match (report, self) {
-            (Report::Balances, Self::Poneglyph) => "SELECT sum(balance) FROM accounts",
-            (Report::Balances, Self::Postgres) => "SELECT sum(credits - debits) FROM accounts",
-            (Report::Transfers(_), _) => "SELECT count(*), sum(amount) FROM transfers",
+/// One transaction, made before the clock starts.
+pub enum Request {
+    /// The parameters of the prepared statement.
+    Prepared([Vec<u8>; 4]),
+    Script(String),
+}
+
+impl Request {
+    /// Sends it until it goes through. Returns how often it had to be sent again, because another
+    /// client had changed the same rows.
+    pub fn send(&self, client: &mut Client) -> io::Result<u64> {
+        let mut again = 0;
+        loop {
+            let reply = match self {
+                Self::Prepared(params) => client.execute(params.iter().map(Vec::as_slice))?,
+                Self::Script(sql) => client.run(sql)?,
+            };
+            match reply.error {
+                None => return Ok(again),
+                Some(e) if e.starts_with("40001") => again += 1,
+                Some(e) => return Err(io::Error::other(e)),
+            }
         }
     }
+}
 
-    /// The number of transfers, and the difference between all credits and debits.
-    pub fn totals(self, client: &mut Client) -> io::Result<(u64, String)> {
-        let count = client
-            .query("SELECT count(*) FROM transfers")?
-            .unwrap_or_default();
-        let sum = client.query(self.report(Report::Balances))?;
-        Ok((
-            count.parse().map_err(io::Error::other)?,
-            sum.unwrap_or_default(),
-        ))
+/// The statements for Poneglyph. It has no functions, so this is how to do it in one round trip.
+fn script(postings: &[Posting]) -> String {
+    let mut changes = BTreeMap::new();
+    for p in postings {
+        *changes.entry(p.debit).or_insert(0) -= p.amount;
+        *changes.entry(p.credit).or_insert(0) += p.amount;
     }
+    let changes = changes.iter().map(|(id, change)| (text(id), change));
+    let (ids, cases): (Vec<_>, Vec<_>) = changes
+        .map(|(id, change)| (format!("'{id}'"), format!("WHEN '{id}' THEN {change}")))
+        .unzip();
+    let transfers = list(postings.iter().map(|p| {
+        let [id, debit, credit] = [p.id, p.debit, p.credit].map(|id| text(&id));
+        format!("('{id}', '{debit}', '{credit}', {})", p.amount)
+    }));
+    let entries = list(postings.iter().map(|p| {
+        let [id, debit, credit] = [p.id, p.debit, p.credit].map(|id| text(&id));
+        let amount = p.amount;
+        format!("('{debit}', '{id}', -{amount}), ('{credit}', '{id}', {amount})")
+    }));
+    format!(
+        "UPDATE accounts SET balance = balance + CASE id {} END WHERE id IN ({});
+         INSERT INTO transfers (id, debit_account, credit_account, amount) VALUES {transfers};
+         INSERT INTO entries (account, transfer, amount) VALUES {entries}",
+        cases.join(" "),
+        ids.join(", ")
+    )
+}
+
+fn list(items: impl Iterator<Item = String>) -> String {
+    items.collect::<Vec<_>>().join(", ")
+}
+
+impl Report {
+    pub fn sql(self) -> &'static str {
+        match self {
+            Self::Balances => "SELECT sum(balance) FROM accounts",
+            Self::Transfers(_) => "SELECT count(*), sum(amount) FROM transfers",
+        }
+    }
+}
+
+/// The number of transfers, and the sum of all balances.
+pub fn totals(client: &mut Client) -> io::Result<(u64, String)> {
+    let count = client.query("SELECT count(*) FROM transfers")?;
+    let sum = client.query(Report::Balances.sql())?;
+    Ok((
+        count
+            .unwrap_or_default()
+            .parse()
+            .map_err(io::Error::other)?,
+        sum.unwrap_or_default(),
+    ))
 }
 
 /// An array in Postgres's binary format.
@@ -213,7 +247,7 @@ fn text(id: &Uuid) -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// A running server with an empty ledger. Dropping it stops the server and removes its files.
+/// A running server with empty tables. Dropping it stops the server and removes its files.
 pub struct Server {
     pub kind: Kind,
     pub address: SocketAddr,
@@ -235,17 +269,19 @@ impl Server {
             process,
             dir,
         };
-        if kind == Kind::Postgres {
-            let started = Instant::now();
-            let mut client = loop {
-                match Client::connect(address) {
-                    Ok(client) => break client,
-                    Err(e) if started.elapsed() > Duration::from_secs(30) => return Err(e),
-                    Err(_) => std::thread::sleep(Duration::from_millis(50)),
-                }
-            };
-            client.query(SCHEMA)?;
-        }
+        let started = Instant::now();
+        let mut client = loop {
+            match Client::connect(address) {
+                Ok(client) => break client,
+                Err(e) if started.elapsed() > Duration::from_secs(30) => return Err(e),
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        };
+        client.query(TABLES)?;
+        client.query(match kind {
+            Kind::Poneglyph => PONEGLYPH,
+            Kind::Postgres => POSTGRES,
+        })?;
         Ok(server)
     }
 

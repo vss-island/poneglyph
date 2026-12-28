@@ -7,16 +7,15 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use poneglyph::{AccountId, Database, TransferId, Uuid};
+use poneglyph::{Database, Uuid};
 use tempfile::TempDir;
 use tokio_postgres::error::SqlState;
-use tokio_postgres::types::Type;
+use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Client, Error, GenericClient, NoTls, SimpleQueryMessage};
 
 /// A server in this process. Its threads run until the process ends.
 struct Server {
     address: SocketAddr,
-    database: Arc<Database>,
     _dir: TempDir,
 }
 
@@ -26,13 +25,8 @@ impl Server {
         let database = Arc::new(Database::create(dir.path().join("db"), shards).unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let shared = database.clone();
-        std::thread::spawn(move || poneglyph::serve(shared, listener));
-        Self {
-            address,
-            database,
-            _dir: dir,
-        }
+        std::thread::spawn(move || poneglyph::serve(database, listener));
+        Self { address, _dir: dir }
     }
 
     async fn connect(&self) -> Client {
@@ -70,32 +64,25 @@ async fn failure(client: &Client, sql: &str) -> (String, String) {
     (error.code().code().into(), error.message().into())
 }
 
-/// Opens two accounts, on shards 1 and 2 if there are that many. The first can't be overdrawn.
-async fn two_accounts(client: &Client) -> [Uuid; 2] {
-    let shards = [1, 2].map(poneglyph::ShardId);
-    let ids = shards.map(|s| Uuid::from(AccountId::now_v7().on_shard(s)));
-    let sql = "INSERT INTO accounts (id, ledger, balance_limit)
-               VALUES ($1, 840, 'debits_within_credits'), ($2, 840, 'none')";
-    assert_eq!(client.execute(sql, &[&ids[0], &ids[1]]).await.unwrap(), 2);
-    ids
+/// Every transfer has an entry in each of its two accounts, whose balance is the sum of its entries.
+const LEDGER: &str = "
+    CREATE TABLE transfers (id uuid PRIMARY KEY, debit uuid, credit uuid, amount bigint);
+    CREATE TABLE entries (account uuid, id uuid, amount bigint, PRIMARY KEY (account, id))";
+
+/// Makes an id, whose last 16 bits decide the shard of its rows.
+fn on_shard(shard: u16) -> Uuid {
+    Uuid::from_u128(Uuid::now_v7().as_u128() & !0xffff | u128::from(shard))
 }
 
-const TRANSFER: &str = "INSERT INTO transfers (id, debit_account, credit_account, amount)
-                        VALUES ($1, $2, $3, CAST($4 AS bigint))";
-
-async fn post(
-    client: &impl GenericClient,
-    [id, debit, credit]: [&Uuid; 3],
-    amount: i64,
-) -> Result<u64, Error> {
-    client
-        .execute(TRANSFER, &[id, debit, credit, &amount])
-        .await
-}
-
-async fn balance(client: &Client, id: Uuid) -> i64 {
-    let sql = "SELECT CAST(balance AS bigint) FROM accounts WHERE id = $1";
-    client.query_one(sql, &[&id]).await.unwrap().get(0)
+/// Posts a transfer. This takes several statements.
+async fn post(client: &impl GenericClient, [debit, credit]: [&Uuid; 2], amount: i64) -> Uuid {
+    let id = Uuid::now_v7();
+    let sql = "INSERT INTO transfers VALUES ($1, $2, $3, $4)";
+    let params: [&(dyn ToSql + Sync); 4] = [&id, debit, credit, &amount];
+    client.execute(sql, &params).await.unwrap();
+    let sql = "INSERT INTO entries VALUES ($2, $1, -$4::bigint), ($3, $1, $4)";
+    client.execute(sql, &params).await.unwrap();
+    id
 }
 
 #[tokio::test]
@@ -226,138 +213,100 @@ async fn a_client_can_choose_the_types_of_parameters() {
 async fn a_transaction_moves_money_or_does_nothing() {
     let server = Server::start(4);
     let mut client = server.connect().await;
-    let [wallet, bank] = two_accounts(&client).await;
-    let ids = [(); 5].map(|()| Uuid::from(TransferId::now_v7()));
+    let sql = "CREATE TABLE accounts (id uuid PRIMARY KEY, balance bigint NOT NULL)";
+    client.batch_execute(sql).await.unwrap();
+    let (wallet, bank) = (on_shard(1), on_shard(2));
+    let sql = "INSERT INTO accounts VALUES ($1, 0), ($2, 1000)";
+    assert_eq!(client.execute(sql, &[&wallet, &bank]).await.unwrap(), 2);
+    let add = "UPDATE accounts SET balance = balance + $2 WHERE id = $1";
+    let take = "UPDATE accounts SET balance = balance - $2 WHERE id = $1 AND balance >= $2";
+    let balances = "SELECT balance FROM accounts ORDER BY balance";
 
     // The money arrives and leaves in the same transaction.
     let transaction = client.transaction().await.unwrap();
-    for (id, debit, credit, amount) in [
-        (&ids[0], &bank, &wallet, 100),
-        (&ids[1], &wallet, &bank, 30),
+    for (sql, id, amount) in [
+        (take, &bank, 100_i64),
+        (add, &wallet, 100),
+        (take, &wallet, 30),
+        (add, &bank, 30),
     ] {
-        assert_eq!(
-            post(&transaction, [id, debit, credit], amount)
-                .await
-                .unwrap(),
-            1
-        );
+        assert_eq!(transaction.execute(sql, &[id, &amount]).await.unwrap(), 1);
     }
     transaction.commit().await.unwrap();
-    assert_eq!(balance(&client, wallet).await, 70);
-    assert_eq!(balance(&client, bank).await, -70);
+    assert_eq!(text(&client, balances).await.unwrap(), "70 930");
 
-    // The second transfer is too large, which stops the first one too.
+    // There isn't enough, which the client notices after it has written something.
     let transaction = client.transaction().await.unwrap();
-    for (id, amount) in [(&ids[2], 1), (&ids[3], 70)] {
-        post(&transaction, [id, &wallet, &bank], amount)
-            .await
-            .unwrap();
-    }
-    let error = transaction.commit().await.unwrap_err();
-    assert_eq!(error.code(), Some(&SqlState::CHECK_VIOLATION));
-    assert_eq!(balance(&client, wallet).await, 70);
-
-    // Dropping it rolls it back.
-    let transaction = client.transaction().await.unwrap();
-    post(&transaction, [&ids[4], &wallet, &bank], 1)
-        .await
-        .unwrap();
-    drop(transaction);
-    assert_eq!(balance(&client, wallet).await, 70);
     assert_eq!(
-        text(&client, "SELECT count(*) FROM transfers")
+        transaction.execute(add, &[&bank, &71_i64]).await.unwrap(),
+        1
+    );
+    assert_eq!(
+        transaction
+            .execute(take, &[&wallet, &71_i64])
             .await
             .unwrap(),
-        "2"
+        0
     );
+    transaction.rollback().await.unwrap();
+
+    // Dropping it rolls it back too.
+    let transaction = client.transaction().await.unwrap();
+    transaction.execute(add, &[&wallet, &1_i64]).await.unwrap();
+    drop(transaction);
+    assert_eq!(text(&client, balances).await.unwrap(), "70 930");
 }
 
 #[tokio::test]
-async fn a_transfer_id_is_used_once() {
+async fn an_id_is_used_once() {
     let server = Server::start(4);
     let client = server.connect().await;
-    let [wallet, bank] = two_accounts(&client).await;
-    let id = Uuid::from(TransferId::now_v7());
-    post(&client, [&id, &bank, &wallet], 5).await.unwrap();
-
-    let again = post(&client, [&id, &bank, &wallet], 5).await;
+    client.batch_execute(LEDGER).await.unwrap();
+    let (a, b) = (on_shard(1), on_shard(2));
+    let id = post(&client, [&a, &b], 5).await;
+    let insert = "INSERT INTO transfers VALUES ($1, $2, $3, 6)";
+    let again = client.execute(insert, &[&id, &a, &b]).await;
     assert_eq!(again.unwrap_err().code(), Some(&SqlState::UNIQUE_VIOLATION));
-    let retry = format!("{TRANSFER} ON CONFLICT (id) DO NOTHING");
-    let again = client.execute(&retry, &[&id, &bank, &wallet, &5_i64]).await;
-    assert_eq!(again.unwrap(), 0);
-    // Another amount is not a retry, so this must not pass silently.
-    let other = client.execute(&retry, &[&id, &bank, &wallet, &6_i64]).await;
-    assert_eq!(other.unwrap_err().code(), Some(&SqlState::UNIQUE_VIOLATION));
-    assert_eq!(balance(&client, wallet).await, 5);
+    let retry = format!("{insert} ON CONFLICT (id) DO NOTHING");
+    assert_eq!(client.execute(&retry, &[&id, &a, &b]).await.unwrap(), 0);
+    let sql = "SELECT count(*), sum(amount) FROM transfers";
+    assert_eq!(text(&client, sql).await.unwrap(), "1|5");
 }
 
 #[tokio::test]
-async fn the_ledger_enforces_its_rules() {
+async fn wrong_rows_are_refused() {
     let server = Server::start(3);
     let client = server.connect().await;
-    let [wallet, bank] = two_accounts(&client).await;
-    let transfer = |debit: &str, credit: &str, amount: &str| {
-        format!("INSERT INTO transfers VALUES (uuidv7(), '{debit}', '{credit}', {amount})")
-    };
-    let (wallet, bank) = (wallet.to_string(), bank.to_string());
-    let missing = Uuid::now_v7().to_string();
-    let max = u128::MAX.to_string();
+    let sql = "CREATE TABLE t (
+                   id uuid PRIMARY KEY DEFAULT uuidv7(), n numeric(39, 0) NOT NULL, s varchar(3)
+               )";
+    client.batch_execute(sql).await.unwrap();
+    let max = u128::MAX;
     for (sql, code) in [
-        ("UPDATE transfers SET amount = 1".into(), "0A000"),
-        ("UPDATE accounts SET ledger = 1".into(), "0A000"),
-        ("DELETE FROM transfers".into(), "0A000"),
-        ("DELETE FROM accounts".into(), "0A000"),
-        ("TRUNCATE transfers".into(), "0A000"),
-        ("DROP TABLE accounts".into(), "0A000"),
-        (transfer(&wallet, &bank, "1"), "23514"),
-        (transfer(&bank, &bank, "1"), "23514"),
-        (transfer(&bank, &wallet, "0"), "23514"),
-        (transfer(&bank, &wallet, "-5"), "23514"),
-        (transfer(&bank, &wallet, "0.5"), "23514"),
-        (transfer(&bank, &wallet, &format!("{max}0")), "22003"),
-        (transfer(&bank, &wallet, "NULL"), "23502"),
-        (transfer(&bank, &missing, "1"), "23503"),
-        (
-            "INSERT INTO transfers (debit_account) VALUES (uuidv7())".into(),
-            "23502",
-        ),
-        (
-            "INSERT INTO accounts (ledger, balance) VALUES (1, 5)".into(),
-            "428C9",
-        ),
-        ("INSERT INTO accounts (ledger) VALUES (-1)".into(), "22003"),
-        (
-            "INSERT INTO accounts (ledger, balance_limit) VALUES (1, 'x')".into(),
-            "23514",
-        ),
-        (
-            format!("INSERT INTO accounts (id, ledger) VALUES ('{bank}', 7)"),
-            "23505",
-        ),
-        (
-            "INSERT INTO information_schema.tables VALUES (1)".into(),
-            "0A000",
-        ),
+        ("INSERT INTO t (s) VALUES ('a')", "23502"),
+        ("INSERT INTO t (n) VALUES (NULL)", "23502"),
+        ("INSERT INTO t (id, n) VALUES (NULL, 1)", "23502"),
+        ("INSERT INTO t (n, s) VALUES (1, 'four')", "22001"),
+        (&format!("INSERT INTO t (n) VALUES ({max}0)"), "22003"),
+        ("INSERT INTO t (n) VALUES (true)", "42804"),
+        ("INSERT INTO t (nope) VALUES (1)", "42703"),
+        ("INSERT INTO t (n, n) VALUES (1, 1)", "42701"),
+        ("INSERT INTO t (id, n) VALUES (uuidv7(), 1, 2)", "42601"),
+        ("INSERT INTO information_schema.tables VALUES (1)", "0A000"),
+        // One wrong row of several.
+        ("INSERT INTO t (n) VALUES (1), (2), (1 / 0)", "22012"),
     ] {
-        assert_eq!(failure(&client, &sql).await.0, code, "{sql}");
+        assert_eq!(failure(&client, sql).await.0, code, "{sql}");
     }
-    assert_eq!(
-        text(&client, "SELECT count(*) FROM transfers")
-            .await
-            .unwrap(),
-        "0"
-    );
+    let count = text(&client, "SELECT count(*) FROM t").await;
+    assert_eq!(count.unwrap(), "0");
 
-    // The largest amount is exact.
-    client
-        .simple_query(&transfer(&bank, &wallet, &max))
-        .await
-        .unwrap();
-    let sql = "SELECT sum(amount), max(amount) - 1 FROM transfers";
-    let expected = format!("{max}|{}", u128::MAX - 1);
+    // Large numbers are exact.
+    let sql = format!("INSERT INTO t (n) VALUES ({max})");
+    client.batch_execute(&sql).await.unwrap();
+    let sql = "SELECT sum(n), max(n) - 1 FROM t";
+    let expected = format!("{max}|{}", max - 1);
     assert_eq!(text(&client, sql).await.unwrap(), expected);
-    let sql = format!("SELECT balance FROM accounts WHERE id = '{bank}'");
-    assert_eq!(text(&client, &sql).await.unwrap(), format!("-{max}"));
 }
 
 #[tokio::test]
@@ -440,132 +389,19 @@ async fn queries_put_the_shards_together() {
 }
 
 #[tokio::test]
-async fn transfers_count_once_and_can_be_found_by_account() {
-    let server = Server::start(4);
-    let client = server.connect().await;
-    let ids: Vec<_> = (0..8)
-        .map(|n| Uuid::from(AccountId::now_v7().on_shard(poneglyph::ShardId(n % 4))))
-        .collect();
-    for id in &ids {
-        let sql = "INSERT INTO accounts (id, ledger) VALUES ($1, 1)";
-        client.execute(sql, &[id]).await.unwrap();
-    }
-    for n in 0..64 {
-        let (debit, credit) = (ids[n % 8], ids[(n / 8 + n + 1) % 8]);
-        if debit != credit {
-            let id = Uuid::from(TransferId::now_v7());
-            post(&client, [&id, &debit, &credit], n as i64 + 1)
-                .await
-                .unwrap();
-        }
-    }
-    let sql = "SELECT count(*), sum(amount) FROM transfers";
-    let sum: usize = (0..56).map(|n| n + 1).sum();
-    assert_eq!(text(&client, sql).await.unwrap(), format!("56|{sum}"));
-    assert_eq!(
-        text(&client, "SELECT sum(balance) FROM accounts")
-            .await
-            .unwrap(),
-        "0"
-    );
-    for id in ids {
-        let sql = format!(
-            "SELECT count(*), sum(CASE WHEN credit_account = '{id}' THEN amount ELSE -amount END)
-             FROM transfers WHERE debit_account = '{id}' OR credit_account = '{id}'"
-        );
-        let scanned = text(&client, &sql).await.unwrap();
-        // The same, from the account's own shard.
-        let side = |side| {
-            format!(
-                "SELECT count(*), coalesce(sum(amount), 0) FROM transfers WHERE {side} = '{id}'"
-            )
-        };
-        let mut total = (0, 0);
-        for (name, sign) in [("debit_account", -1), ("credit_account", 1)] {
-            let result = text(&client, &side(name)).await.unwrap();
-            let (count, sum) = result.split_once('|').unwrap();
-            total.0 += count.parse::<i64>().unwrap();
-            total.1 += sign * sum.parse::<i64>().unwrap();
-        }
-        assert_eq!(scanned, format!("{}|{}", total.0, total.1));
-        assert_eq!(balance(&client, id).await, total.1);
-    }
-}
-
-/// Conditions on an account and a time decide what is read, and must not change the result.
-#[tokio::test]
-async fn an_account_statement_has_the_right_rows() {
-    let server = Server::start(3);
-    let client = server.connect().await;
-    let [a, b] = two_accounts(&client).await;
-    for n in 1..=40 {
-        let (debit, credit) = if n % 3 == 0 { (a, b) } else { (b, a) };
-        post(&client, [&Uuid::now_v7(), &debit, &credit], n)
-            .await
-            .unwrap();
-    }
-    let nth = async |n: usize| {
-        let sql = "SELECT posted_at FROM transfers ORDER BY posted_at LIMIT 1";
-        text(&client, &format!("{sql} OFFSET {n}")).await.unwrap()
-    };
-    let (early, late) = (nth(9).await, nth(29).await);
-    let mut conditions: Vec<_> = ["=", "<>", "<", "<=", ">", ">="]
-        .iter()
-        .flat_map(|op| {
-            [
-                format!("posted_at {op} '{early}'"),
-                format!("'{early}' {op} posted_at"),
-            ]
-        })
-        .collect();
-    conditions.push("true".into());
-    conditions.push(format!("posted_at BETWEEN '{early}' AND '{late}'"));
-    conditions.push(format!("NOT posted_at BETWEEN '{early}' AND '{late}'"));
-    conditions.push(format!("posted_at > '{early}' AND posted_at < '{late}'"));
-    conditions.push(format!("posted_at > '{late}' AND posted_at < '{early}'"));
-    let mut rows = 0;
-    for condition in &conditions {
-        for column in ["debit_account", "credit_account"] {
-            for rest in [
-                "ORDER BY posted_at",
-                "ORDER BY posted_at DESC LIMIT 5",
-                "ORDER BY 2 DESC LIMIT 3 OFFSET 2",
-                "ORDER BY amount DESC LIMIT 4",
-                "AND amount > 10 ORDER BY posted_at LIMIT 3",
-            ] {
-                let query = |column: &str| {
-                    let what = "SELECT amount, posted_at FROM transfers";
-                    format!("{what} WHERE {column} = '{a}' AND {condition} {rest}")
-                };
-                // The account's history is not used if the column is hidden in an expression.
-                let plain = query(&format!("coalesce({column}, id)"));
-                let found = text(&client, &query(column)).await.unwrap();
-                assert_eq!(
-                    found,
-                    text(&client, &plain).await.unwrap(),
-                    "{condition} {rest}"
-                );
-                rows += found.matches('|').count();
-            }
-        }
-    }
-    assert!(rows > 500, "{rows} rows");
-}
-
-#[tokio::test]
 async fn a_failed_transaction_has_to_be_rolled_back() {
     let server = Server::start(2);
     let client = server.connect().await;
     client
-        .batch_execute("CREATE TABLE t (a int PRIMARY KEY)")
+        .batch_execute("CREATE TABLE t (a int PRIMARY KEY); CREATE TABLE u (a int PRIMARY KEY)")
         .await
         .unwrap();
     client.batch_execute("BEGIN").await.unwrap();
-    let sql = "INSERT INTO t VALUES (1); INSERT INTO accounts (ledger) VALUES (1)";
+    let sql = "INSERT INTO t VALUES (1); INSERT INTO u VALUES (1) ON CONFLICT DO NOTHING";
     client.batch_execute(sql).await.unwrap();
     assert_eq!(text(&client, "SELECT a FROM t").await.unwrap(), "1");
-    // It can't see its own writes in the ledger yet, so it must not pretend that there are none.
-    let sql = "SELECT * FROM accounts";
+    // It isn't known yet whether the other row is new, so it must not pretend to know.
+    let sql = "SELECT * FROM u";
     assert_eq!(failure(&client, sql).await.0, "0A000");
     assert_eq!(failure(&client, "SELECT 1").await.0, "25P02");
     assert_eq!(
@@ -627,7 +463,7 @@ async fn what_is_not_supported_is_refused() {
         .unwrap();
     for sql in [
         "SELECT DISTINCT b FROM t",
-        "SELECT * FROM t NATURAL JOIN accounts",
+        "SELECT * FROM t NATURAL JOIN t x",
         "SELECT * FROM (SELECT 1) x",
         "SELECT (SELECT 1)",
         "SELECT * FROM t WHERE a IN (SELECT 1)",
@@ -687,7 +523,7 @@ async fn what_is_not_supported_is_refused() {
     assert_eq!(text(&client, sql).await.unwrap(), "");
     assert_eq!(text(&client, "SELECT count(*) FROM t").await.unwrap(), "0");
     let sql = "SELECT table_name FROM information_schema.tables ORDER BY 1";
-    assert_eq!(text(&client, sql).await.unwrap(), "accounts t transfers");
+    assert_eq!(text(&client, sql).await.unwrap(), "t");
 }
 
 #[tokio::test]
@@ -886,22 +722,15 @@ async fn huge_expressions_do_not_stop_the_server() {
 async fn many_clients_at_once_keep_the_books_balanced() {
     let server = Arc::new(Server::start(4));
     let client = server.connect().await;
-    let ids: Vec<_> = (0..6)
-        .map(|n| Uuid::from(AccountId::now_v7().on_shard(poneglyph::ShardId(n % 4))))
-        .collect();
-    let bank = Uuid::now_v7();
-    let sql = "INSERT INTO accounts (id, ledger, balance_limit) VALUES ($1, 1, $2)";
-    client.execute(sql, &[&bank, &"none"]).await.unwrap();
+    let sql = "CREATE TABLE accounts (id uuid PRIMARY KEY, balance bigint, entries bigint)";
+    client
+        .batch_execute(&format!("{LEDGER}; {sql}"))
+        .await
+        .unwrap();
+    let ids: Vec<_> = (0..6).map(|n| on_shard(n % 4)).collect();
     for id in &ids {
-        client
-            .execute(sql, &[id, &"debits_within_credits"])
-            .await
-            .unwrap();
-        let first = Uuid::from(TransferId::now_v7());
-        client
-            .execute(TRANSFER, &[&first, &bank, id, &20_i64])
-            .await
-            .unwrap();
+        let sql = "INSERT INTO accounts VALUES ($1, 20, 0)";
+        client.execute(sql, &[id]).await.unwrap();
     }
     let mut workers = Vec::new();
     for worker in 0..8_usize {
@@ -912,18 +741,11 @@ async fn many_clients_at_once_keep_the_books_balanced() {
             for n in 0..40 {
                 // Money goes around three accounts, with amounts that often don't fit.
                 let path = [n, n + worker + 1, n + 2 * worker + 3].map(|i| ids[i % 6]);
-                let transaction = client.transaction().await.unwrap();
-                for pair in path.windows(2).filter(|p| p[0] != p[1]) {
-                    let id = Uuid::from(TransferId::now_v7());
-                    let amount = (n % 17) as i64 + 1;
-                    post(&transaction, [&id, &pair[0], &pair[1]], amount)
-                        .await
-                        .unwrap();
-                    posted += 1;
-                }
-                if let Err(e) = transaction.commit().await {
-                    assert_eq!(e.code(), Some(&SqlState::CHECK_VIOLATION), "{e}");
-                    posted -= path.windows(2).filter(|p| p[0] != p[1]).count();
+                let pairs: Vec<_> = path.windows(2).filter(|p| p[0] != p[1]).collect();
+                let amount = (n % 17) as i64 + 1;
+                while let Err(e) = pay(&mut client, &pairs, amount, &mut posted).await {
+                    // Another client has changed an account.
+                    assert_eq!(e.code(), Some(&SqlState::T_R_SERIALIZATION_FAILURE), "{e}");
                 }
             }
             posted
@@ -934,114 +756,62 @@ async fn many_clients_at_once_keep_the_books_balanced() {
         let (working, client) = (Arc::downgrade(&working), server.connect().await);
         async move {
             let mut last = 0;
-            let mut past = Vec::new();
+            let mut audits = 0;
             while working.strong_count() > 0 {
                 // The money doesn't change while it is on its way from one account to another.
-                let sql = "SELECT sum(balance), sum(CASE WHEN balance > 0 THEN balance END)
-                           FROM accounts";
-                assert_eq!(text(&client, sql).await.unwrap(), "0|120");
+                let sql = "SELECT sum(balance), min(balance) >= 0 FROM accounts";
+                assert_eq!(text(&client, sql).await.unwrap(), "120|t");
                 let sql = "SELECT count(*) FROM transfers";
                 let count = text(&client, sql).await.unwrap().parse().unwrap();
                 assert!(count >= last);
                 last = count;
-                // Accounts and transfers are read at the same time, on all shards.
-                let sql = "SELECT a.id, a.debits_posted, sum(t.amount)
-                           FROM accounts a JOIN transfers t ON t.debit_account = a.id
-                           GROUP BY a.id, a.debits_posted HAVING sum(t.amount) <> a.debits_posted";
+                // Both tables are read at the same time, on all shards.
+                let sql = "SELECT a.id, a.entries, count(*), a.balance, sum(e.amount)
+                           FROM accounts a JOIN entries e ON e.account = a.id
+                           GROUP BY a.id, a.entries, a.balance
+                           HAVING count(*) <> a.entries OR sum(e.amount) + 20 <> a.balance";
                 assert_eq!(text(&client, sql).await.unwrap(), "");
-                let now = text(&client, "SELECT now()").await.unwrap();
-                let sql = format!("SELECT id, balance FROM accounts_at('{now}') ORDER BY id");
-                past.push((text(&client, &sql).await.unwrap(), sql));
+                audits += 1;
             }
-            past
+            audits
         }
     });
-    let mut posted = 6;
+    let mut posted = 0;
     for worker in workers {
         posted += worker.await.unwrap();
     }
     assert!(posted > 6);
     drop(working);
-    // What was answered about a time while others were writing stays true.
-    let past = auditor.await.unwrap();
-    assert!(past.len() > 5);
-    for (answer, sql) in &past {
-        assert_eq!(text(&client, sql).await.unwrap(), *answer);
-    }
+    let audits = auditor.await.unwrap();
+    assert!(audits > 5, "{audits} audits");
     let sql = "SELECT count(*) FROM transfers";
     assert_eq!(text(&client, sql).await.unwrap(), posted.to_string());
-    let sql = "SELECT sum(balance), sum(debits_pending) FROM accounts";
-    assert_eq!(text(&client, sql).await.unwrap(), "0|0");
-    let sql = "SELECT count(*) FROM accounts WHERE balance < 0";
-    assert_eq!(text(&client, sql).await.unwrap(), "1"); // The bank
-    // The Rust functions see the same.
-    let balance = server
-        .database
-        .ledger()
-        .account(bank.into())
-        .unwrap()
-        .unwrap();
-    assert_eq!(balance.debits_posted, 120);
+    let sql = "SELECT sum(balance), sum(entries) FROM accounts";
+    let expected = format!("120|{}", 2 * posted);
+    assert_eq!(text(&client, sql).await.unwrap(), expected);
 }
 
-/// The clocks of the shards differ, by seconds between machines. A time that one of them has already
-/// reached is the past on all of them.
-#[tokio::test]
-async fn a_time_that_any_shard_has_reached_is_the_past() {
-    let server = Server::start(3);
-    let client = server.connect().await;
-    let ids = [0, 0, 1, 1].map(|s| AccountId::now_v7().on_shard(poneglyph::ShardId(s)));
-    let [a, b, c, d] = ids.map(Uuid::from);
-    for id in [a, b, c, d] {
-        let sql = format!("INSERT INTO accounts (id, ledger) VALUES ('{id}', 1)");
-        text(&client, &sql).await.unwrap();
+/// Makes transfers of the same amount in one transaction, unless an account has too little.
+async fn pay(
+    client: &mut Client,
+    pairs: &[&[Uuid]],
+    amount: i64,
+    posted: &mut usize,
+) -> Result<(), Error> {
+    let transaction = client.transaction().await?;
+    for pair in pairs {
+        for (id, change) in pair.iter().zip([-amount, amount]) {
+            let sql = "UPDATE accounts SET balance = balance + $2, entries = entries + 1
+                       WHERE id = $1 AND balance + $2 >= 0";
+            if transaction.execute(sql, &[id, &change]).await? == 0 {
+                return transaction.rollback().await;
+            }
+        }
+        post(&transaction, [&pair[0], &pair[1]], amount).await;
     }
-    // This read sets the clock of the first shard ahead.
-    let ahead = SystemTime::now() + Duration::from_secs(30);
-    let ahead = ahead.duration_since(SystemTime::UNIX_EPOCH).unwrap();
-    let ledger = server.database.ledger();
-    ledger
-        .totals_at(ids[0], ahead.as_nanos() as u64)
-        .unwrap()
-        .unwrap();
-    // On the shard of the accounts, so that the shards don't hear of each other's time.
-    let id = |shard| Uuid::from(AccountId::now_v7().on_shard(poneglyph::ShardId(shard)));
-    let first = id(0);
-    post(&client, [&first, &a, &b], 1).await.unwrap();
-    let sql = format!("SELECT posted_at FROM transfers WHERE id = '{first}'");
-    let time = text(&client, &sql).await.unwrap();
-
-    let sql = format!("SELECT balance FROM accounts_at('{time}') WHERE id = '{d}'");
-    let before = text(&client, &sql).await.unwrap();
-    assert_eq!(before, "0");
-    post(&client, [&id(1), &c, &d], 1).await.unwrap();
-    assert_eq!(text(&client, &sql).await.unwrap(), before);
-}
-
-#[tokio::test]
-async fn the_time_of_past_balances_can_be_a_parameter() {
-    let server = Server::start(3);
-    let client = server.connect().await;
-    let [a, b] = two_accounts(&client).await;
-    let id = Uuid::from(TransferId::now_v7());
-    post(&client, [&id, &b, &a], 5).await.unwrap();
-    let sql = "SELECT posted_at FROM transfers";
-    let posted: SystemTime = client.query_one(sql, &[]).await.unwrap().get(0);
-    let sql = "SELECT CAST(balance AS bigint) FROM accounts_at($2) WHERE id = $1";
-    let statement = client.prepare(sql).await.unwrap();
-    assert_eq!(statement.params(), [Type::UUID, Type::TIMESTAMPTZ]);
-    // The transfer counts from exactly the time that it shows.
-    let before = posted - Duration::from_micros(1);
-    for (time, balance) in [(before, 0), (posted, 5)] {
-        let row = client.query_one(&statement, &[&a, &time]).await.unwrap();
-        assert_eq!(row.get::<_, i64>(0), balance);
-    }
-    // Too many levels are refused, as anywhere else.
-    let sql = format!(
-        "SELECT * FROM accounts_at(now(){})",
-        "::timestamptz".repeat(5_000)
-    );
-    assert_eq!(failure(&client, &sql).await.0, "54001");
+    transaction.commit().await?;
+    *posted += pairs.len();
+    Ok(())
 }
 
 /// Whatever a client asks for, the server must not run out of memory or stack.
@@ -1262,7 +1032,7 @@ async fn everything_is_there_after_the_server_was_killed() {
     let dir = dir.path().join("db");
     let server = Process::start(&dir);
     let client = connect(server.1).await;
-    let [wallet, bank] = two_accounts(&client).await;
+    client.batch_execute(LEDGER).await.unwrap();
     client
         .batch_execute(
             "CREATE TABLE orders (id uuid PRIMARY KEY, transfer uuid NOT NULL, note varchar(9));
@@ -1270,10 +1040,9 @@ async fn everything_is_there_after_the_server_was_killed() {
         )
         .await
         .unwrap();
-    let id = Uuid::from(TransferId::now_v7());
-    // A row and a transfer in one transaction.
+    // Rows of several tables in one transaction.
     client.batch_execute("BEGIN").await.unwrap();
-    post(&client, [&id, &bank, &wallet], 12).await.unwrap();
+    let id = post(&client, [&on_shard(1), &on_shard(2)], 12).await;
     let sql = "INSERT INTO orders VALUES ($1, $2, 'paid')";
     client.execute(sql, &[&Uuid::now_v7(), &id]).await.unwrap();
     client.batch_execute("COMMIT").await.unwrap();
@@ -1289,7 +1058,8 @@ async fn everything_is_there_after_the_server_was_killed() {
 
     let server = Process::start(&dir);
     let client = connect(server.1).await;
-    assert_eq!(balance(&client, wallet).await, 12);
+    let sql = "SELECT sum(amount), max(amount) FROM entries";
+    assert_eq!(text(&client, sql).await.unwrap(), "0|12");
     let expected = format!("{id}|paid");
     assert_eq!(
         text(&client, "SELECT transfer, note FROM orders")
@@ -1499,20 +1269,18 @@ async fn messages_say_what_is_wrong() {
             "column \"c\" of relation \"t\"",
         ),
         ("INSERT INTO t VALUES (now(), 3, 'x')", "column \"a\""),
-        (
-            "INSERT INTO transfers (id) VALUES (NULL)",
-            "sending the transfer again",
-        ),
         ("SELECT true + 1", "boolean + integer"),
         ("SELECT lower(1)", "lower(integer)"),
+        (
+            "SELECT * FROM t(1, 'x')",
+            "function t(1, 'x') does not exist",
+        ),
+        ("SELECT * FROM t FOR UPDATE", "Rows are never locked"),
         ("SELECT lower(NULL, 1.5)", "lower(unknown, numeric)"),
         ("TRUNCATE t", "Use DELETE"),
-        ("TRUNCATE accounts", "The ledger only ever grows"),
         ("UPDATE t SET a = 'x'", "integer"),
         ("UPDATE t SET a = now()", "column \"a\""),
         ("UPDATE t SET c = NULL", "column \"c\" of relation \"t\""),
-        ("UPDATE accounts SET code = 1", "The ledger only ever grows"),
-        ("DELETE FROM transfers", "The ledger only ever grows"),
         ("CREATE TABLE u (a int)", "needs a primary key"),
         ("CREATE TABLE u (a float PRIMARY KEY)", "Use numeric"),
         (
@@ -1741,21 +1509,23 @@ async fn large_reads_see_one_time_while_everything_changes() {
             let sql = format!("INSERT INTO purses VALUES {}", rows.join(", "));
             client.batch_execute(&sql).await.unwrap();
         }
-        let [_, bank] = two_accounts(&client).await;
-        let payer = Uuid::from(AccountId::now_v7());
-        let sql = "INSERT INTO accounts (id, ledger, balance_limit) VALUES ($1, 840, 'none')";
-        client.execute(sql, &[&payer]).await.unwrap();
+        client.batch_execute(LEDGER).await.unwrap();
+        let (payer, bank) = (on_shard(1), on_shard(2));
         // So that this account's history is long.
         for _ in 0..30 {
-            let rows: Vec<_> = (0..1_000)
-                .map(|_| format!("('{}', '{payer}', '{bank}', 1)", Uuid::now_v7()))
-                .collect();
-            let rows = rows.join(", ");
-            let sql = "INSERT INTO transfers (id, debit_account, credit_account, amount)";
-            client
-                .batch_execute(&format!("{sql} VALUES {rows}"))
-                .await
-                .unwrap();
+            let ids: Vec<_> = (0..1_000).map(|_| Uuid::now_v7()).collect();
+            let transfers = ids
+                .iter()
+                .map(|id| format!("('{id}', '{payer}', '{bank}', 1)"));
+            let entries = ids
+                .iter()
+                .map(|id| format!("('{payer}', '{id}', -1), ('{bank}', '{id}', 1)"));
+            let sql = format!(
+                "INSERT INTO transfers VALUES {}; INSERT INTO entries VALUES {}",
+                transfers.collect::<Vec<_>>().join(", "),
+                entries.collect::<Vec<_>>().join(", ")
+            );
+            client.batch_execute(&sql).await.unwrap();
         }
 
         let is_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1776,9 +1546,7 @@ async fn large_reads_see_one_time_while_everything_changes() {
                     }
                     // Two transfers at once, so there is never an odd number of them.
                     for _ in 0..2 {
-                        post(&both, [&Uuid::now_v7(), &payer, &bank], 1)
-                            .await
-                            .unwrap();
+                        post(&both, [&payer, &bank], 1).await;
                     }
                     both.commit().await.unwrap();
                     changes += 1;
@@ -1791,12 +1559,12 @@ async fn large_reads_see_one_time_while_everything_changes() {
             let sql = "SELECT count(*), sum(n) FROM purses";
             let want = format!("{ROWS}|{}", ROWS * 100);
             assert_eq!(text(&client, sql).await.unwrap(), want);
-            let sql = "SELECT sum(balance) FROM accounts";
+            let sql = "SELECT sum(amount) FROM entries";
             assert_eq!(text(&client, sql).await.unwrap(), "0");
             for sql in [
                 "SELECT count(*) FROM transfers".to_string(),
-                format!("SELECT count(*) FROM transfers WHERE debit_account = '{payer}'"),
-                format!("SELECT count(*) FROM transfers WHERE credit_account = '{bank}'"),
+                format!("SELECT count(*) FROM entries WHERE account = '{payer}'"),
+                format!("SELECT count(*) FROM entries WHERE account = '{bank}'"),
             ] {
                 let count: u64 = text(&client, &sql).await.unwrap().parse().unwrap();
                 assert!(

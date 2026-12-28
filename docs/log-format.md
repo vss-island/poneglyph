@@ -1,13 +1,13 @@
 # Log format, version 2
 
-A ledger is a directory:
+A database is a directory:
 
 | File | Contents |
 | --- | --- |
 | `MANIFEST` | A file header with shard number 65535. It is written last during creation. |
 | `shard-NNNNN.log` | One per shard: a file header, then frames. |
 | `shard-NNNNN` | One directory per shard with its [store](store-format.md), which is made from the log. |
-| `LOCK` | Locked while a process has the ledger open. |
+| `LOCK` | Locked while a process has the database open. |
 
 All integers are little-endian. Checksums are CRC-32 (IEEE).
 
@@ -40,7 +40,7 @@ has returned.
 | 36 | 4 | Checksum of the database id, bytes 0 to 35 and the payload |
 | 40 | | Payload |
 
-The checksum includes the database id because clients choose most bytes of a transfer. Without it,
+The checksum includes the database id because clients choose the bytes of their rows. Without it,
 they could hide a complete frame in one and make recovery take it for real history.
 
 The epoch goes up by one whenever the shard moves to another node, so it says in which stay of the shard
@@ -87,16 +87,12 @@ the Unix epoch and strictly increase within a shard.
 
 | Write | Fields |
 | --- | --- |
-| 1, open an account | account id (16), ledger code (4), limit (1) |
-| 2, transfer | transfer id (16), debit account (16), credit account (16), amount (16) |
 | 3, insert a row | table (4), place (2), key length (4), key, value length (4), value |
 | 4, create a table | name length (4), name, definition length (4), definition |
 | 5, change a row | table (4), place (2), key length (4), key, what is there before, what is there afterwards |
 
-- An id can be any 128-bit value, such as a UUIDv7. Its bytes are in the reverse of the usual UUID
-  order, because all integers here are little-endian.
-- Limits are 0 for none, 1 for debits within credits and 2 for credits within debits.
-- A transfer is stored on the shards of its two accounts and of its own id.
+- Types 1 and 2 opened accounts and posted transfers, which older versions had built in. A log with one of them
+  is refused, and only those older versions can read it.
 - Shard 0 stores all tables. They are numbered from 0, in the order of their records that take
   effect.
 - What is there before a change is 1 (1) and the posting time of that row (8), or only 0 (1) if there is
@@ -106,13 +102,7 @@ the Unix epoch and strictly increase within a shard.
 
 New kinds of record and write get new type numbers. A reader refuses a type it doesn't know.
 
-Version 1 could only hold single transfers. It was never released, and it is refused.
-
-## Which shard an id belongs to
-
-The lowest 16 bits of the account id or transfer id, modulo the shard count. These are the last two
-bytes of a UUID, which are random in a UUIDv7. The first bytes would not work, because they are a timestamp.
-This rule can't change once a ledger exists.
+Version 1 was never released, and it is refused.
 
 ## SQL values
 
@@ -146,9 +136,9 @@ zero byte. Zeros at the end of the digits are left out, so that 1.0 and 1.00 are
 digits is odd, the last one counts as a ten. For a negative number, all bits after the first byte are flipped.
 
 The place of a row, modulo the shard count, is its shard. The definition of the table says which columns
-of the key decide it. If that is a single UUID, the place is its last two bytes, as for accounts and
-transfers. Otherwise it is the lowest 16 bits of the checksum of these columns, in the form that they have in
-a key.
+of the key decide it. If that is a single UUID, the place is its last two bytes, which are
+random in a UUIDv7. The first ones are a timestamp. Otherwise it is the lowest 16 bits of the checksum of these columns, in the form that they have in
+a key. This rule can't change once a table exists.
 
 A definition holds these values: 2 (its version), the number of columns, the columns, the number of
 columns in the primary key, their positions from 0, the number of columns that decide the place, and their

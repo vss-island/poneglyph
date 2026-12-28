@@ -11,9 +11,8 @@
 //!
 //! # Transactions across shards
 //!
-//! A write has a part on the shard of every account it changes, and on the shard of its own id. That
-//! last one knows whether the id is taken, so ids are unique in the whole database. The shard of the
-//! first write's id coordinates.
+//! Each row is on the shard that its key belongs to, which knows whether the key is taken. The shard of
+//! the first write coordinates.
 //!
 //! 1. The coordinator checks its part, holds it in memory and sends every other shard its part.
 //! 2. Each participant checks its part, logs a hold and votes yes, or logs nothing and votes no.
@@ -25,14 +24,14 @@
 //!
 //! If a shard finds that a write was already made, the coordinator starts again without that write.
 //!
-//! Two undecided transactions can want the same id, for example when a client sends one twice. A
+//! Two undecided transactions can want the same key, for example when a client sends one twice. A
 //! coordinator waits for the other transaction before it holds anything. A participant makes a
 //! later attempt wait for an earlier one. It refuses the opposite, and that coordinator then lets
 //! go of its holds and starts again as the later one. So nobody waits in a circle. When a hold ends,
 //! the parts of other shards that wait for it go before new transactions, so that starting again
 //! comes to an end too.
 //!
-//! Across several shards it may not. Transactions with the same ids and different coordinators can
+//! Across several shards it may not. Transactions with the same keys and different coordinators can
 //! send each other back again and again, if their messages keep arriving in the same order. So one
 //! rests after every [`MAX_TRIES`] times that it was sent back. It holds nothing meanwhile, so
 //! the others can finish. Each rest has another length, and they get longer.
@@ -62,13 +61,9 @@
 //!
 //! # Refusals
 //!
-//! A client can see money arrive before the account's shard has heard that the transfer was
-//! committed. So a write that the shard would refuse for lack of money, or because the account
-//! doesn't exist, first waits for the holds of other shards on that account. Only those that were
-//! there when the transaction first reached the shard can matter. A coordinator remembers when that
-//! was. A participant waits for holds of earlier attempts. If there are later ones, it sends a new
-//! transaction back to start again, which puts it after them. It does so only once, so that new
-//! holds can't delay an answer forever.
+//! A client can see a row before the row's shard has heard that it was committed. So a write of a row
+//! that a transaction holds waits for the end of the hold, and only then can it be refused because the
+//! row isn't what it expects.
 //!
 //! # Reads
 //!
@@ -83,8 +78,8 @@
 //! promise over a restart.
 //!
 //! A read of many rows would hold up everything else, so it pauses after a while and goes on later.
-//! What it has not seen yet can change in between, but not what was there at its time: transfers and
-//! their order stay as they are, and the state remembers what the last changes of rows replaced.
+//! What it has not seen yet can change in between, but not what was there at its time, because the state
+//! remembers what the last changes of rows replaced.
 //!
 //! # Backups
 //!
@@ -106,18 +101,11 @@ use crate::pace::Pace;
 use crate::record::{Attempt, Entry, Key, Lsn, Record};
 use crate::state::{Checked, Hold, Problem, State};
 use crate::storage::{Directory, Storage, StorageError};
-use crate::types::{
-    AccountId, CommitReceipt, Duplicate, LedgerCode, Reject, RowKey, ShardId, Transaction,
-    TransferId, Write,
-};
+use crate::types::{CommitReceipt, Duplicate, Reject, RowKey, ShardId, Transaction, Write};
 
 /// The most bytes that the writes of one transaction can take. A shard's part must fit in one
 /// record, next to a list of up to 65,534 participants.
 pub(crate) const MAX_TRANSACTION: usize = MAX_PAYLOAD / 4 * 3;
-
-/// How far ahead of the wall clock the time of a read of the past can be, in nanoseconds. Another
-/// shard may have posted something at that time. Anything later counts as the future.
-const MAX_CLOCK_DIFFERENCE: u64 = 60 * 1_000_000_000;
 
 /// How far ahead of a read a [`Record::Ceiling`] is, in nanoseconds. So a shard with many reads and
 /// no writes makes only one per second. After a restart its clock can be ahead by this much.
@@ -131,7 +119,7 @@ const ATTEMPTS_AT_ONCE: u64 = if cfg!(test) { 8 } else { 1 << 20 };
 const MAX_TRIES: u32 = 8;
 
 /// How long a read runs before others get their turn. So this is about how long a large query can
-/// hold up a transfer on each shard that this touches.
+/// hold up a transaction on each shard that this touches.
 pub(crate) const READING_TIME: Duration = Duration::from_micros(250);
 
 pub(crate) type CommitResult = Result<CommitReceipt, Reject>;
@@ -154,8 +142,6 @@ pub(crate) enum No {
 pub(crate) struct Prepared {
     /// When the coordinator started the attempt, by its clock.
     prepared_at: u64,
-    /// The shard has not voted on this transaction before, in this attempt or an earlier one.
-    is_first: bool,
     part: Part,
 }
 
@@ -183,19 +169,14 @@ pub(crate) enum PeerMessage {
 /// What a read looks at, which decides the holds it waits for.
 #[derive(Clone, Debug)]
 pub(crate) enum Scope {
-    Account(AccountId),
-    /// An account as it was at a time.
-    Past(AccountId, u64),
-    Transfer(TransferId),
     Row(RowKey),
     /// Everything on the shard.
     All,
     /// Everything as it was at a time. It must be one that a clock has reached: that of a shard, from
     /// [`Input::Clock`], or that of a machine.
     Snapshot(u64),
-    /// An account as it was at such a time.
-    AccountSnapshot(AccountId, u64),
     /// The shard as it is right now, including unfinished holds. Waits for nothing.
+    #[cfg(test)]
     Unsettled,
 }
 
@@ -327,11 +308,6 @@ struct Pending<T> {
     repeated: Vec<(usize, usize)>,
     must_be_new: BTreeSet<usize>,
     votes: Votes,
-    /// The shards that have voted in this attempt or an earlier one.
-    voted: BTreeSet<ShardId>,
-    /// When the transaction was first refused for a reason that a hold may take away. Only holds
-    /// that were made up to then can matter.
-    in_doubt: Option<u64>,
     /// How often another shard has sent this back to start again.
     sent_back: u32,
 }
@@ -340,7 +316,6 @@ struct Pending<T> {
 struct Votes {
     missing: BTreeSet<ShardId>,
     duplicates: Vec<Duplicate>,
-    ledgers: HashMap<usize, LedgerCode>,
     refused: Option<(usize, Reject)>,
     start_again: bool,
 }
@@ -350,12 +325,6 @@ impl Votes {
         match vote {
             Ok(checked) => {
                 self.duplicates.extend(checked.duplicates);
-                for (index, ledger) in checked.ledgers {
-                    let other = self.ledgers.insert(index, ledger);
-                    if other.is_some_and(|other| other != ledger) {
-                        self.refuse(index, Reject::LedgerMismatch);
-                    }
-                }
             }
             Err(No::Rejected(index, reject)) => self.refuse(index, reject),
             Err(No::StartAgain) => self.start_again = true,
@@ -399,20 +368,9 @@ impl<T> Pending<T> {
                 } {
                     repeated.push((index, *earlier));
                 } else {
-                    refused = refused.or(Some(match write {
-                        Write::OpenAccount(a) => Reject::AccountConflict(a.id),
-                        Write::Transfer(t) => Reject::TransferConflict(t.id),
-                        _ => Reject::AlreadyExists(index),
-                    }));
+                    refused = refused.or(Some(Reject::AlreadyExists(index)));
                 }
                 continue;
-            }
-            if let Write::Transfer(t) = write {
-                if t.amount == 0 {
-                    refused = refused.or(Some(Reject::ZeroAmount));
-                } else if t.debit == t.credit {
-                    refused = refused.or(Some(Reject::SameAccount));
-                }
             }
             first.insert(write.key(), index);
             writes.push((index, write.clone()));
@@ -427,8 +385,6 @@ impl<T> Pending<T> {
             repeated,
             must_be_new: transaction.must_be_new,
             votes: Votes::default(),
-            voted: BTreeSet::new(),
-            in_doubt: None,
             sent_back: 0,
         })
     }
@@ -437,11 +393,8 @@ impl<T> Pending<T> {
     fn parts(&self, shard_count: u16) -> BTreeMap<ShardId, Part> {
         let mut parts = BTreeMap::<ShardId, Part>::new();
         for (index, write) in &self.writes {
-            let shards: BTreeSet<_> = write.shards(shard_count).collect();
-            for shard in shards {
-                let part = parts.entry(shard).or_default();
-                part.push((*index, write.clone()));
-            }
+            let part = parts.entry(write.key().shard(shard_count)).or_default();
+            part.push((*index, write.clone()));
         }
         parts
     }
@@ -587,7 +540,7 @@ impl<S: Storage, T> Shard<S, T> {
                         Err((to, reject)) => self.reply(to, Err(reject)),
                     }
                 }
-                Input::Read { scope, run } => self.on_read(scope, run, now)?,
+                Input::Read { scope, run } => self.on_read(scope, run)?,
                 Input::Clock(tell) => self.times.push((tell, self.clock)),
                 Input::End { at, tell } => {
                     self.close(at)?;
@@ -762,15 +715,8 @@ impl<S: Storage, T> Shard<S, T> {
                     continue;
                 }
                 Err(Problem::Rejected(_, reject)) => {
-                    let in_doubt = *pending.in_doubt.get_or_insert(self.clock);
-                    let holds = self.holds_behind(reject);
-                    let was_there =
-                        |a: &Attempt| self.state.hold(*a).expect("it is open").held_at <= in_doubt;
-                    let Some(hold) = holds.into_iter().rev().find(was_there) else {
-                        self.finish(pending, Err(reject));
-                        return Ok(());
-                    };
-                    hold
+                    self.finish(pending, Err(reject));
+                    return Ok(());
                 }
                 Err(Problem::HeldBy(other)) => other,
             };
@@ -807,11 +753,7 @@ impl<S: Storage, T> Shard<S, T> {
         let participants = others.keys().copied().collect();
         let (hold, prepared_at) = self.hold_own(participants, writes)?;
         for (shard, part) in others {
-            let prepared = Prepared {
-                prepared_at,
-                is_first: !pending.voted.contains(&shard),
-                part,
-            };
+            let prepared = Prepared { prepared_at, part };
             self.send(shard, PeerMessage::Prepare { hold, prepared });
         }
         self.pending.insert(hold, pending);
@@ -837,7 +779,6 @@ impl<S: Storage, T> Shard<S, T> {
                 let Some(pending) = self.pending.get_mut(&hold) else {
                     return Ok(()); // Already decided. If the shard missed that, it will ask.
                 };
-                pending.voted.insert(from);
                 if pending.votes.missing.remove(&from) {
                     pending.votes.add(vote);
                     if pending.votes.missing.is_empty() {
@@ -876,10 +817,7 @@ impl<S: Storage, T> Shard<S, T> {
             return Ok(()); // This is a repeat.
         }
         let vote = if self.state.hold(attempt).is_some() {
-            Ok(Checked {
-                duplicates: Vec::new(),
-                ledgers: self.state.ledgers(&prepared.part),
-            })
+            Ok(Checked::default())
         } else {
             match self.state.check(&prepared.part)? {
                 // The attempt may have been posted long ago, and its rows deleted since. The next
@@ -925,41 +863,21 @@ impl<S: Storage, T> Shard<S, T> {
         prepared: &Prepared,
         problem: Problem,
     ) -> Result<Attempt, No> {
-        let is_earlier = |other: &Attempt| {
-            let held = self.state.hold(*other).expect("it is open");
-            (held.prepared_at, other.coordinator) < (prepared.prepared_at, attempt.coordinator)
+        let other = match problem {
+            Problem::HeldBy(other) => other,
+            Problem::Rejected(index, reject) => return Err(No::Rejected(index, reject)),
         };
-        let holds = match problem {
-            Problem::HeldBy(other) => vec![other],
-            Problem::Rejected(index, reject) => {
-                let mut holds = self.holds_behind(reject);
-                holds.retain(|other| prepared.is_first || is_earlier(other));
-                if holds.is_empty() {
-                    return Err(No::Rejected(index, reject));
-                }
-                holds
-            }
-        };
-        let mut coordinators = holds.iter().map(|other| other.coordinator);
-        if let Some(stopped) = coordinators.find(|c| self.stopped_peers.contains(c)) {
-            return Err(No::Rejected(0, Reject::ShardUnavailable(stopped)));
+        if self.stopped_peers.contains(&other.coordinator) {
+            return Err(No::Rejected(0, Reject::ShardUnavailable(other.coordinator)));
         }
-        // If all are later, this shard's clock is past them, so the next attempt will be too.
-        let earlier = holds.into_iter().rev().find(is_earlier);
-        earlier.ok_or(No::StartAgain)
-    }
-
-    /// Holds of other shards whose end may take away the reason for a refusal, oldest first.
-    ///
-    /// Wait for the newest one that matters. By then the others have usually ended too. Checking
-    /// again after each of them would block the shard for minutes if a busy account has thousands
-    /// of holds and as many payments that it can't make.
-    fn holds_behind(&self, reject: Reject) -> Vec<Attempt> {
-        match reject {
-            Reject::AccountNotFound(id)
-            | Reject::LimitExceeded(id)
-            | Reject::BalanceOverflow(id) => self.unsettled(Scope::Account(id)),
-            _ => Vec::new(),
+        // If it is later, this shard's clock is past it, so the next attempt will be too.
+        let held = self.state.hold(other).expect("it is open");
+        let is_earlier =
+            (held.prepared_at, other.coordinator) < (prepared.prepared_at, attempt.coordinator);
+        if is_earlier {
+            Ok(other)
+        } else {
+            Err(No::StartAgain)
         }
     }
 
@@ -989,13 +907,8 @@ impl<S: Storage, T> Shard<S, T> {
             let pending = &self.pending[&hold];
             let mut parts = pending.parts(self.shard_count);
             parts.retain(|shard, _| pending.votes.missing.contains(shard));
-            let voted = pending.voted.clone();
             for (shard, part) in parts {
-                let prepared = Prepared {
-                    prepared_at,
-                    is_first: !voted.contains(&shard),
-                    part,
-                };
+                let prepared = Prepared { prepared_at, part };
                 self.send(shard, PeerMessage::Prepare { hold, prepared });
             }
         }
@@ -1168,17 +1081,9 @@ impl<S: Storage, T> Shard<S, T> {
         Ok(())
     }
 
-    fn on_read(&mut self, scope: Scope, run: ReadFn, now: u64) -> Result<(), StorageError> {
-        match scope {
-            // Compared with the wall clock, so that many reads can't push this shard ahead step by
-            // step. If that was set back, times up to this shard's clock are still in the past.
-            Scope::Past(_, at)
-                if at <= self.clock || at.saturating_sub(now) <= MAX_CLOCK_DIFFERENCE =>
-            {
-                self.close(at)?;
-            }
-            Scope::Snapshot(at) | Scope::AccountSnapshot(_, at) => self.close(at)?,
-            _ => {}
+    fn on_read(&mut self, scope: Scope, run: ReadFn) -> Result<(), StorageError> {
+        if let Scope::Snapshot(at) = scope {
+            self.close(at)?;
         }
         let holds = self.unsettled(scope);
         if let Some(stopped) = holds
@@ -1214,28 +1119,19 @@ impl<S: Storage, T> Shard<S, T> {
 
     /// Holds whose outcome may already be known to a client, but not to this shard.
     fn unsettled(&self, scope: Scope) -> Vec<Attempt> {
-        if let Scope::Past(_, at) | Scope::Snapshot(at) | Scope::AccountSnapshot(_, at) = scope {
-            let mut holds = self.unsettled(match scope {
-                Scope::Past(id, _) | Scope::AccountSnapshot(id, _) => Scope::Account(id),
-                _ => Scope::All,
-            });
+        if let Scope::Snapshot(at) = scope {
+            let mut holds = self.unsettled(Scope::All);
             // The others can only be posted later than `at`.
             holds.retain(|a| self.state.hold(*a).is_some_and(|hold| hold.held_at < at));
             return holds;
         }
         let of_key = |key| self.state.holder(&key).into_iter().collect();
         let holds: Vec<Attempt> = match scope {
-            Scope::Unsettled
-            | Scope::Past(..)
-            | Scope::Snapshot(_)
-            | Scope::AccountSnapshot(..) => Vec::new(),
+            #[cfg(test)]
+            Scope::Unsettled => Vec::new(),
+            Scope::Snapshot(_) => Vec::new(),
             Scope::All => self.state.holds().into_keys().collect(),
-            Scope::Transfer(id) => of_key(Key::Transfer(id)),
             Scope::Row(key) => of_key(Key::Row(key)),
-            Scope::Account(id) => match self.state.account(id) {
-                None => of_key(Key::Account(id)),
-                Some(_) => self.state.holds_of(id).collect(),
-            },
         };
         // This shard answers clients about its own decisions only after it has made them.
         holds
@@ -1308,7 +1204,6 @@ fn post_messages<T>(
 mod tests {
     use super::*;
     use crate::sim::{MemDirectory, MemDisk};
-    use crate::types::{Account, BalanceLimit};
 
     /// The number and the time of the attempt that the outputs ask the other shard to hold.
     fn attempt(outputs: &[Output<()>]) -> Option<(u64, u64)> {
@@ -1332,14 +1227,18 @@ mod tests {
         Log::create(&mut disk, &identity).unwrap();
         let directory = Box::new(MemDirectory::default());
         let mut shard = Shard::<_, ()>::open(disk, directory, &identity, 1 << 20).unwrap();
-        let mut transaction = Transaction::new();
-        for id in [0, 1].map(|s| AccountId(1 << 16).on_shard(ShardId(s))) {
-            transaction.open_account(Account {
-                id,
-                ledger: LedgerCode(1),
-                limit: BalanceLimit::None,
-            });
-        }
+        let insert = |place| Write::InsertRow {
+            key: RowKey {
+                table: 0,
+                place,
+                key: [1].into(),
+            },
+            value: [1].into(),
+        };
+        let transaction = Transaction {
+            writes: vec![insert(0), insert(1)],
+            ..Transaction::new()
+        };
         let commit = Input::Commit {
             reply_to: (),
             transaction,
@@ -1369,28 +1268,5 @@ mod tests {
         let (_, prepared_at) = started.expect("the first rest is two calls at most");
         assert!(prepared_at >= now);
         assert!(!shard.is_resting());
-    }
-
-    #[test]
-    fn reads_of_the_past_do_not_push_the_clock_ahead() {
-        let identity = LogIdentity {
-            database: 1,
-            shard: ShardId(0),
-            shard_count: 1,
-        };
-        let mut disk = MemDisk::default();
-        Log::create(&mut disk, &identity).unwrap();
-        let directory = Box::new(MemDirectory::default());
-        let mut shard = Shard::<_, ()>::open(disk, directory, &identity, 1 << 20).unwrap();
-        let now = 1_000 * MAX_CLOCK_DIFFERENCE;
-        for _ in 0..10 {
-            let read = Input::Read {
-                scope: Scope::Past(AccountId(1), shard.clock.max(now) + MAX_CLOCK_DIFFERENCE),
-                run: Box::new(|_, _| None),
-            };
-            shard.step([read], now).unwrap();
-        }
-        // The record of the ceiling takes one more.
-        assert!(shard.clock <= now + MAX_CLOCK_DIFFERENCE + 1);
     }
 }
