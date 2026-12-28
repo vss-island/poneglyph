@@ -17,10 +17,13 @@ use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
-use super::bind::{Aggregate, Binder, Grouping, aggregate_kind, column_type, name_of, split_name};
+use super::bind::{
+    Aggregate, Binder, Found, Grouping, Item, Merged, NamedTable, Scope, aggregate_kind,
+    column_type, name_of, split_name,
+};
 use super::catalog::{Catalog, Column, Default, Table, TableId};
 use super::error::{SqlError, code};
-use super::expr::{Expr, Function};
+use super::expr::{CompareOp, Expr, Function};
 use super::value::{Type, Value};
 
 #[derive(Clone, Debug)]
@@ -56,7 +59,10 @@ pub struct OutputColumn {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Select {
-    pub from: Option<Source>,
+    /// The tables in FROM. Their columns are numbered one after another.
+    pub tables: Vec<Source>,
+    /// How the tables are joined, if there are several.
+    pub joined: Option<Joined>,
     pub filter: Option<Expr>,
     /// With a grouping, the expressions below see its rows instead of the table's.
     pub grouping: Option<GroupPlan>,
@@ -68,12 +74,32 @@ pub(crate) struct Select {
     pub offset: Option<Expr>,
 }
 
-/// Where the rows of a SELECT come from.
+/// A table in FROM.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Source {
     pub table: Arc<Table>,
     /// The time in `accounts_at(…)`.
     pub at: Option<Expr>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) enum Joined {
+    /// The index of a table.
+    Table(usize),
+    Join {
+        kind: JoinKind,
+        left: Box<Joined>,
+        right: Box<Joined>,
+        on: Option<Expr>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum JoinKind {
+    Inner,
+    Left,
+    Right,
+    Full,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -455,18 +481,10 @@ fn plan_query(
         return Err(unsupported_clause(query));
     }
 
-    let (from, table_name) = match select.from.as_slice() {
-        [] => (None, String::new()),
-        [from] if from.joins.is_empty() => {
-            let (source, name) = plan_from(&from.relation, catalog, params)?;
-            (Some(source), name)
-        }
-        _ => return Err(SqlError::unsupported("a query on several tables")),
-    };
+    let (tables, joined, scope) = plan_from(&select.from, catalog, params)?;
     let mut binder = Binder {
         params,
-        table: from.as_ref().map(|f| &*f.table),
-        table_name,
+        scope,
         grouping: None,
     };
     let filter = select.selection.as_ref();
@@ -578,7 +596,7 @@ fn plan_query(
         }) if limit_by.is_empty() => (limit.as_ref(), offset.as_ref().map(|o| &o.value)),
         Some(limit) => return Err(SqlError::unsupported(limit)),
     };
-    binder.table = None; // A limit can't depend on a row.
+    binder.scope = Scope::default(); // A limit can't depend on a row.
     let mut count = |e| {
         let bound = binder.bind(e)?;
         binder.convert(bound, Type::Int8, true) // Rounds, as Postgres does.
@@ -586,7 +604,8 @@ fn plan_query(
     let limit = limit.map(&mut count).transpose()?;
     let offset = offset.map(&mut count).transpose()?;
     Ok(Select {
-        from,
+        tables,
+        joined,
         filter,
         grouping,
         having,
@@ -598,8 +617,238 @@ fn plan_query(
     })
 }
 
-/// Finds a table, and the name that its columns can be qualified with.
+/// More tables than this can't be joined, because handling a join takes stack space for each.
+const MAX_TABLES: usize = 100;
+
+/// Finds the tables in FROM, how they are joined, and the names of their columns.
 fn plan_from(
+    from: &[ast::TableWithJoins],
+    catalog: &Catalog,
+    params: &mut Vec<Option<Type>>,
+) -> Result<(Vec<Source>, Option<Joined>, Scope), SqlError> {
+    let mut tables: Vec<Source> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    let mut first = 0;
+    let mut add = |relation: &TableFactor, params: &mut _| {
+        let (source, name) = plan_table(relation, catalog, params)?;
+        if names.contains(&name) {
+            let message = format!("table name \"{name}\" specified more than once");
+            return Err(SqlError::new(code::DUPLICATE_ALIAS, message));
+        }
+        if names.len() == MAX_TABLES {
+            let message = format!("a query can use at most {MAX_TABLES} tables");
+            return Err(SqlError::new(code::TOO_COMPLEX, message));
+        }
+        names.push(name.clone());
+        let index = tables.len();
+        let table = NamedTable {
+            name,
+            table: source.table.clone(),
+            first,
+        };
+        first += source.table.columns.len();
+        tables.push(source);
+        Ok((Joined::Table(index), table))
+    };
+    let mut items = Vec::new();
+    let mut all: Option<Joined> = None;
+    for item in from {
+        let (mut joined, table) = add(&item.relation, params)?;
+        let mut names = Item {
+            tables: vec![table],
+            merged: Vec::new(),
+        };
+        for join in &item.joins {
+            let (right, table) = add(&join.relation, params)?;
+            let (kind, on) = plan_join(join, &mut names, table, params)?;
+            joined = Joined::Join {
+                kind,
+                left: Box::new(joined),
+                right: Box::new(right),
+                on,
+            };
+        }
+        items.push(names);
+        all = Some(match all {
+            None => joined,
+            Some(left) => Joined::Join {
+                kind: JoinKind::Inner,
+                left: Box::new(left),
+                right: Box::new(joined),
+                on: None,
+            },
+        });
+    }
+    Ok((tables, all, Scope::new(items)))
+}
+
+/// Adds a table to those that it is joined with. Returns the condition.
+fn plan_join(
+    join: &ast::Join,
+    names: &mut Item,
+    table: NamedTable,
+    params: &mut Vec<Option<Type>>,
+) -> Result<(JoinKind, Option<Expr>), SqlError> {
+    use ast::JoinOperator as Op;
+    let (kind, constraint) = match &join.join_operator {
+        Op::Join(c) | Op::Inner(c) => (JoinKind::Inner, c),
+        Op::Left(c) | Op::LeftOuter(c) => (JoinKind::Left, c),
+        Op::Right(c) | Op::RightOuter(c) => (JoinKind::Right, c),
+        Op::FullOuter(c) => (JoinKind::Full, c),
+        Op::CrossJoin(ast::JoinConstraint::None) => {
+            names.tables.push(table);
+            return Ok((JoinKind::Inner, None));
+        }
+        _ => return Err(unsupported_clause(join)),
+    };
+    if join.global {
+        return Err(unsupported_clause(join));
+    }
+    let columns = match constraint {
+        ast::JoinConstraint::On(condition) => {
+            names.tables.push(table);
+            // It can use the tables that are joined here, but not others in FROM.
+            let mut binder = Binder {
+                params,
+                scope: Scope::new(vec![names.clone()]),
+                grouping: None,
+            };
+            let on = binder.bind_condition(condition, "JOIN/ON")?;
+            return Ok((kind, Some(on)));
+        }
+        ast::JoinConstraint::Using(columns) => columns,
+        ast::JoinConstraint::Natural => {
+            return Err(SqlError::unsupported("NATURAL JOIN").hint("Use JOIN … USING."));
+        }
+        ast::JoinConstraint::UsingAlias(..) => return Err(unsupported_clause(join)),
+        ast::JoinConstraint::None => {
+            return Err(SqlError::new(code::SYNTAX, "a JOIN needs ON or USING"));
+        }
+    };
+
+    let mut on: Option<Expr> = None;
+    let mut merged: Vec<Merged> = Vec::new();
+    for column in columns {
+        let (None, name) = split_name(column)? else {
+            return Err(unsupported_clause(join));
+        };
+        if merged.iter().any(|m| m.name == name) {
+            let message = format!("column name \"{name}\" appears more than once in USING clause");
+            return Err(SqlError::new(code::DUPLICATE_COLUMN, message));
+        }
+        let missing = |side: &str| {
+            let message = format!(
+                "column \"{name}\" specified in USING clause does not exist in {side} table"
+            );
+            SqlError::new(code::NO_COLUMN, message)
+        };
+        let mut found = names.find(&name);
+        let (left, size, mut hidden) = match found.next().ok_or_else(|| missing("left"))? {
+            Found::Merged(m) => (m.value.clone(), m.size, Vec::new()),
+            Found::Column(t, index) => (qualified(&t.name, &name), 1, vec![t.first + index]),
+        };
+        if found.next().is_some() {
+            let message =
+                format!("common column name \"{name}\" appears more than once in left table");
+            return Err(SqlError::new(code::AMBIGUOUS, message));
+        }
+        drop(found);
+        let index = table.table.column(&name).ok_or_else(|| missing("right"))?;
+        hidden.push(table.first + index);
+        // What an earlier USING has merged is part of the new column.
+        hidden.extend(
+            names
+                .merged
+                .iter()
+                .filter(|m| m.name == name)
+                .flat_map(|m| m.hidden.clone()),
+        );
+        let right = qualified(&table.name, &name);
+
+        let mut both = names.clone();
+        both.tables.push(table.clone());
+        let mut binder = Binder {
+            params,
+            scope: Scope::new(vec![both]),
+            grouping: None,
+        };
+        let sides = vec![binder.bind(&left)?, binder.bind(&right)?];
+        let types = [sides[0].ty, sides[1].ty];
+        let (sides, ty) = binder.unify(sides, "JOIN/USING")?;
+        let [a, b] = <[Expr; 2]>::try_from(sides).expect("two went in");
+        let same = Expr::Compare(CompareOp::Equal, Box::new(a), Box::new(b));
+        on = Some(match on {
+            None => same,
+            Some(on) => Expr::And(Box::new(on), Box::new(same)),
+        });
+        let [left, right] = [(left, types[0]), (right, types[1])]
+            .map(|(e, from)| if from == Some(ty) { e } else { cast_to(e, ty) });
+        merged.push(Merged {
+            name,
+            value: match kind {
+                // Equal numbers can look different, such as 1 and 1.00. Postgres shows the one that
+                // has the type already.
+                JoinKind::Inner if types[0] != Some(ty) && types[1] == Some(ty) => right,
+                JoinKind::Inner | JoinKind::Left => left,
+                JoinKind::Right => right,
+                JoinKind::Full => coalesce(left, right),
+            },
+            size: match kind {
+                JoinKind::Full => size + 1,
+                _ => size,
+            },
+            hidden,
+        });
+    }
+    names.tables.push(table);
+    names
+        .merged
+        .retain(|old| merged.iter().all(|new| new.name != old.name));
+    merged.append(&mut names.merged);
+    names.merged = merged;
+    Ok((kind, on))
+}
+
+fn qualified(table: &str, column: &str) -> Ast {
+    let names = [table, column].map(|name| Ident::with_quote('"', name));
+    Ast::CompoundIdentifier(names.into())
+}
+
+/// Different types only fit together if they are numbers.
+fn cast_to(e: Ast, ty: Type) -> Ast {
+    Ast::Cast {
+        kind: ast::CastKind::Cast,
+        expr: Box::new(e),
+        data_type: match ty {
+            Type::Int4 => ast::DataType::Integer(None),
+            Type::Int8 => ast::DataType::BigInt(None),
+            Type::Numeric => ast::DataType::Numeric(ast::ExactNumberInfo::None),
+            ty => unreachable!("nothing is converted to {ty}"),
+        },
+        format: None,
+    }
+}
+
+fn coalesce(a: Ast, b: Ast) -> Ast {
+    let args = [a, b].map(|e| ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)));
+    Ast::Function(ast::Function {
+        name: ast::ObjectName::from(vec![Ident::new("coalesce")]),
+        uses_odbc_syntax: false,
+        parameters: ast::FunctionArguments::None,
+        args: ast::FunctionArguments::List(ast::FunctionArgumentList {
+            duplicate_treatment: None,
+            args: args.into(),
+            clauses: Vec::new(),
+        }),
+        filter: None,
+        null_treatment: None,
+        over: None,
+        within_group: Vec::new(),
+    })
+}
+
+/// Finds a table, and the name that its columns can be qualified with.
+fn plan_table(
     from: &TableFactor,
     catalog: &Catalog,
     params: &mut Vec<Option<Type>>,
@@ -608,7 +857,10 @@ fn plan_from(
         name, alias, args, ..
     } = from
     else {
-        return Err(SqlError::unsupported("a subquery"));
+        return Err(match from {
+            TableFactor::NestedJoin { .. } => SqlError::unsupported("a join in parentheses"),
+            _ => SqlError::unsupported("a subquery"),
+        });
     };
     let mut understood = blank_query("SELECT 1 FROM t");
     let SetExpr::Select(s) = &mut *understood.body else {
@@ -644,8 +896,7 @@ fn plan_from(
             let function = catalog.function(schema.as_deref(), &name);
             let mut binder = Binder {
                 params,
-                table: None,
-                table_name: String::new(),
+                scope: Scope::default(),
                 grouping: None,
             };
             let at = match (args.args.as_slice(), &args.settings) {
@@ -691,26 +942,42 @@ fn expand_wildcards(items: &[SelectItem], binder: &Binder) -> Result<Vec<(Ast, S
                 result.push((expr.clone(), name_of(alias)));
                 continue;
             }
-            SelectItem::Wildcard(options) => options,
-            SelectItem::QualifiedWildcard(
-                ast::SelectItemQualifiedWildcardKind::ObjectName(name),
+            SelectItem::Wildcard(options)
+            | SelectItem::QualifiedWildcard(
+                ast::SelectItemQualifiedWildcardKind::ObjectName(_),
                 options,
-            ) if split_name(name)?.1 == binder.table_name => {
-                binder.check_schema(split_name(name)?.0.as_deref())?;
-                options
-            }
+            ) => options,
             _ => return Err(SqlError::unsupported(item)),
         };
         if *wildcard != ast::WildcardAdditionalOptions::default() {
             return Err(SqlError::unsupported(item));
         }
-        let Some(table) = binder.table else {
+        let add = |result: &mut Vec<_>, t: &NamedTable, item: Option<&Item>| {
+            for (c, position) in t.table.columns.iter().zip(t.first..) {
+                if item.is_none_or(|item| !item.is_hidden(position)) {
+                    result.push((qualified(&t.name, &c.name), c.name.clone()));
+                }
+            }
+        };
+        if let SelectItem::QualifiedWildcard(
+            ast::SelectItemQualifiedWildcardKind::ObjectName(name),
+            _,
+        ) = item
+        {
+            let (schema, name) = split_name(name)?;
+            add(&mut result, binder.table(schema.as_deref(), &name)?, None);
+            continue;
+        }
+        if binder.scope.items.is_empty() {
             let message = "SELECT * with no tables specified is not valid";
             return Err(SqlError::new(code::SYNTAX, message));
-        };
-        for c in &table.columns {
-            let name = Ident::with_quote('"', c.name.clone());
-            result.push((Ast::Identifier(name), c.name.clone()));
+        }
+        for item in &binder.scope.items {
+            let merged = item.merged.iter();
+            result.extend(merged.map(|m| (m.value.clone(), m.name.clone())));
+            for table in &item.tables {
+                add(&mut result, table, Some(item));
+            }
         }
     }
     if result.len() > MAX_OUTPUT {
@@ -790,7 +1057,7 @@ fn output_alias<'a>(e: &Ast, items: &'a [(Ast, String)], binder: &Binder) -> Opt
         return None;
     };
     let name = name_of(name);
-    if binder.table.is_some_and(|t| t.column(&name).is_some()) {
+    if !matches!(binder.scope.find(&name), Ok(None)) {
         return None;
     }
     items.iter().find(|(_, n)| *n == name).map(|(e, _)| e)
@@ -865,8 +1132,7 @@ fn plan_insert(
     }
     let mut binder = Binder {
         params,
-        table: None,
-        table_name: name.clone(),
+        scope: Scope::default(),
         grouping: None,
     };
     let mut rows = Vec::new();
@@ -933,7 +1199,7 @@ fn plan_insert(
     let returning = match &insert.returning {
         None => None,
         Some(items) => {
-            binder.table = Some(&table);
+            binder.scope = Scope::of(&name, &table);
             let mut returning = Returning {
                 output: Vec::new(),
                 columns: Vec::new(),
@@ -1152,8 +1418,7 @@ fn plan_default(e: &Ast, column: &Column) -> Result<Option<Default>, SqlError> {
     let mut params = Vec::new();
     let mut binder = Binder {
         params: &mut params,
-        table: None,
-        table_name: String::new(),
+        scope: Scope::default(),
         grouping: None,
     };
     let bound = binder.bind(e)?;

@@ -290,10 +290,12 @@ impl Session {
                 Ok(Outcome::Done("CREATE TABLE"))
             }
             Plan::Select(select) => {
-                if let (Some(open), Some(from)) = (&self.transaction, &select.from)
-                    && open.has_written(from.table.id)
-                {
-                    let what = format!("reading \"{}\" after writing to it", from.table.name);
+                let written = self.transaction.as_ref().and_then(|open| {
+                    let mut tables = select.tables.iter().map(|from| &from.table);
+                    tables.find(|table| open.has_written(table.id))
+                });
+                if let Some(table) = written {
+                    let what = format!("reading \"{}\" after writing to it", table.name);
                     return Err(
                         SqlError::unsupported(format!("{what} in the same transaction"))
                             .hint("Read before you write, or after COMMIT."),

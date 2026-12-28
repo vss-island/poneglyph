@@ -3,6 +3,8 @@
 //! String literals, nulls and parameters start without a type, and take the one that their
 //! surroundings need. That is how `id = $1` or `id = '0194…'` compares UUIDs.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use sqlparser::ast::{
     self, BinaryOperator, CastKind, DataType, ExactNumberInfo, FunctionArg, FunctionArgExpr,
@@ -52,11 +54,108 @@ pub(crate) struct Grouping {
     pub aggregates: Vec<Aggregate>,
 }
 
+/// The names that an expression can use.
+#[derive(Clone, Default)]
+pub(crate) struct Scope {
+    /// What the commas in FROM separate.
+    pub items: Vec<Item>,
+    /// How many columns the merged ones have become so far.
+    expanded: usize,
+}
+
+/// A merged column of full joins stands for one column of each table. So a short name can become
+/// something long, and a long query with many of them would need more memory than there is.
+const MAX_EXPANDED: usize = 100_000;
+
+/// Tables that are joined with each other.
+#[derive(Clone, Default)]
+pub(crate) struct Item {
+    pub tables: Vec<NamedTable>,
+    /// The columns that `USING` has merged, the outermost join first.
+    pub merged: Vec<Merged>,
+}
+
+#[derive(Clone)]
+pub(crate) struct NamedTable {
+    /// The name that qualifies columns, which is the alias if there is one.
+    pub name: String,
+    pub table: Arc<Table>,
+    /// The position of the first column among those of all tables.
+    pub first: usize,
+}
+
+/// Several columns with the same name that count as one.
+#[derive(Clone)]
+pub(crate) struct Merged {
+    pub name: String,
+    pub value: ast::Expr,
+    /// The number of columns in `value`.
+    pub size: usize,
+    /// The positions of the columns that can only be reached with the name of their table.
+    pub hidden: Vec<usize>,
+}
+
+impl Scope {
+    pub fn new(items: Vec<Item>) -> Self {
+        Self { items, expanded: 0 }
+    }
+
+    pub fn of(name: &str, table: &Arc<Table>) -> Self {
+        let table = NamedTable {
+            name: name.into(),
+            table: table.clone(),
+            first: 0,
+        };
+        Self::new(vec![Item {
+            tables: vec![table],
+            merged: Vec::new(),
+        }])
+    }
+
+    pub fn tables(&self) -> impl Iterator<Item = &NamedTable> {
+        self.items.iter().flat_map(|item| &item.tables)
+    }
+
+    pub fn table(&self, name: &str) -> Option<&NamedTable> {
+        self.tables().find(|t| t.name == name)
+    }
+
+    /// Finds what a name without a table stands for. That can be nothing.
+    pub fn find(&self, name: &str) -> Result<Option<Found<'_>>, SqlError> {
+        let mut found = self.items.iter().flat_map(|item| item.find(name));
+        let first = found.next();
+        if found.next().is_some() {
+            let message = format!("column reference \"{name}\" is ambiguous");
+            return Err(SqlError::new(code::AMBIGUOUS, message));
+        }
+        Ok(first)
+    }
+}
+
+pub(crate) enum Found<'a> {
+    Merged(&'a Merged),
+    /// A table and the position of the column in it.
+    Column(&'a NamedTable, usize),
+}
+
+impl Item {
+    pub fn is_hidden(&self, position: usize) -> bool {
+        self.merged.iter().any(|m| m.hidden.contains(&position))
+    }
+
+    pub fn find(&self, name: &str) -> impl Iterator<Item = Found<'_>> {
+        let merged = self.merged.iter().filter(move |m| m.name == name);
+        let columns = self.tables.iter().filter_map(move |t| {
+            let index = t.table.column(name)?;
+            (!self.is_hidden(t.first + index)).then_some(Found::Column(t, index))
+        });
+        merged.map(Found::Merged).chain(columns)
+    }
+}
+
 pub(crate) struct Binder<'a> {
     pub params: &'a mut Vec<Option<Type>>,
-    pub table: Option<&'a Table>,
-    /// The name that qualifies columns, which is the alias if there is one.
-    pub table_name: String,
+    pub scope: Scope,
     /// Set while binding expressions that see groups instead of rows.
     pub grouping: Option<Grouping>,
 }
@@ -160,7 +259,7 @@ impl Binder<'_> {
     }
 
     /// Converts expressions to one type that fits all of them.
-    fn unify(&mut self, list: Vec<Typed>, what: &str) -> Result<(Vec<Expr>, Type), SqlError> {
+    pub fn unify(&mut self, list: Vec<Typed>, what: &str) -> Result<(Vec<Expr>, Type), SqlError> {
         let mut common: Option<Type> = None;
         for ty in list.iter().filter_map(|e| e.ty) {
             common = Some(match common {
@@ -229,11 +328,8 @@ impl Binder<'_> {
             ast::Expr::Nested(e) => self.bind(e),
             ast::Expr::Identifier(name) => self.bind_column(None, name),
             ast::Expr::CompoundIdentifier(parts) => match parts.as_slice() {
-                [table, name] => self.bind_column(Some(name_of(table)), name),
-                [schema, table, name] => {
-                    self.check_schema(Some(&name_of(schema)))?;
-                    self.bind_column(Some(name_of(table)), name)
-                }
+                [table, name] => self.bind_column(Some((None, table)), name),
+                [schema, table, name] => self.bind_column(Some((Some(schema), table)), name),
                 _ => Err(SqlError::unsupported(ast)),
             },
             ast::Expr::Value(value) => self.bind_literal(&value.value),
@@ -417,28 +513,42 @@ impl Binder<'_> {
         }
     }
 
-    /// Checks the schema in a name such as `public.accounts.id`.
-    pub fn check_schema(&self, schema: Option<&str>) -> Result<(), SqlError> {
-        match (schema, self.table) {
-            (Some(schema), Some(table)) if schema != table.schema() => {
-                let name = &self.table_name;
-                let message = format!("missing FROM-clause entry for table \"{schema}.{name}\"");
-                Err(SqlError::new(code::NO_TABLE, message))
-            }
-            _ => Ok(()),
-        }
+    /// Finds a table by the name in front of a column, such as `accounts` or `public.accounts`.
+    pub fn table(&self, schema: Option<&str>, name: &str) -> Result<&NamedTable, SqlError> {
+        let found = self.scope.table(name);
+        let found = found.filter(|t| schema.is_none_or(|s| s == t.table.schema()));
+        found.ok_or_else(|| {
+            let schema = schema.map(|s| format!("{s}.")).unwrap_or_default();
+            let message = format!("missing FROM-clause entry for table \"{schema}{name}\"");
+            SqlError::new(code::NO_TABLE, message)
+        })
     }
 
-    fn bind_column(&mut self, table: Option<String>, name: &Ident) -> Result<Typed, SqlError> {
+    fn bind_column(
+        &mut self,
+        table: Option<(Option<&Ident>, &Ident)>,
+        name: &Ident,
+    ) -> Result<Typed, SqlError> {
         let name = name_of(name);
-        if let Some(table) = &table
-            && *table != self.table_name
-        {
-            let message = format!("missing FROM-clause entry for table \"{table}\"");
-            return Err(SqlError::new(code::NO_TABLE, message));
+        let found = match table {
+            Some((schema, table)) => {
+                let schema = schema.map(name_of);
+                let table = self.table(schema.as_deref(), &name_of(table))?;
+                let index = table.table.column(&name);
+                index.map(|index| Found::Column(table, index))
+            }
+            None => self.scope.find(&name)?,
+        };
+        if let Some(Found::Merged(merged)) = found {
+            let (value, size) = (merged.value.clone(), merged.size);
+            self.scope.expanded += size;
+            if self.scope.expanded > MAX_EXPANDED {
+                let message = format!("the query uses \"{name}\" of USING too often");
+                return Err(SqlError::new(code::TOO_COMPLEX, message));
+            }
+            return self.bind(&value);
         }
-        let found = self.table.and_then(|t| Some((t, t.column(&name)?)));
-        let Some((table, index)) = found else {
+        let Some(Found::Column(table, index)) = found else {
             let message = format!("column \"{name}\" does not exist");
             return Err(SqlError::new(code::NO_COLUMN, message));
         };
@@ -446,11 +556,12 @@ impl Binder<'_> {
             let message = format!(
                 "column \"{}.{name}\" must appear in the GROUP BY clause or be used in an \
                  aggregate function",
-                self.table_name
+                table.name
             );
             return Err(SqlError::new(code::GROUPING, message));
         }
-        Ok(Typed::new(Expr::Column(index), table.columns[index].ty))
+        let ty = table.table.columns[index].ty;
+        Ok(Typed::new(Expr::Column(table.first + index), ty))
     }
 
     fn bind_literal(&mut self, value: &ast::Value) -> Result<Typed, SqlError> {
