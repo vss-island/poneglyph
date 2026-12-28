@@ -574,6 +574,8 @@ async fn what_is_not_supported_is_refused() {
         ("SELECT other.t.a FROM t", "42P01"),
         ("SELECT other.t.* FROM t", "42P01"),
         ("SET other.timezone = 'UTC'", "42704"),
+        ("SET search_path TO information_schema", "0A000"),
+        ("SELECT +true", "42883"),
         ("CREATE TABLE u (a int NULL PRIMARY KEY)", "42601"),
         (
             "CREATE TABLE u (a int PRIMARY KEY DEFAULT 1 DEFAULT 2)",
@@ -581,6 +583,15 @@ async fn what_is_not_supported_is_refused() {
         ),
     ] {
         assert_eq!(failure(&client, sql).await.0, code, "{sql}");
+    }
+    for path in [
+        "public",
+        "\"$user\", public",
+        "'\"$user\", public'",
+        "DEFAULT",
+    ] {
+        let sql = format!("SET search_path TO {path}");
+        client.batch_execute(&sql).await.unwrap();
     }
     let sql = "SELECT ALL public.t.a, public.t.* FROM public.t";
     assert_eq!(text(&client, sql).await.unwrap(), "");
@@ -682,6 +693,40 @@ async fn a_failed_returning_inserts_nothing() {
     assert_eq!(text(&client, "SELECT a FROM t").await.unwrap(), "2");
     let sql = "INSERT INTO t VALUES (1), (2), (3), (3) ON CONFLICT DO NOTHING RETURNING a * 10";
     assert_eq!(text(&client, sql).await.unwrap(), "10 30");
+    client
+        .batch_execute("CREATE TABLE u (a int PRIMARY KEY, b timestamptz)")
+        .await
+        .unwrap();
+    let sql = "INSERT INTO u VALUES (1, now()) RETURNING b = now()";
+    assert_eq!(text(&client, sql).await.unwrap(), "t");
+}
+
+#[tokio::test]
+async fn only_rows_in_the_result_are_computed() {
+    let server = Server::start(3);
+    let client = server.connect().await;
+    let ids: Vec<_> = (0..200).map(|n| format!("({n})")).collect();
+    let sql = format!(
+        "CREATE TABLE t (a int PRIMARY KEY); INSERT INTO t VALUES {}",
+        ids.join(",")
+    );
+    client.batch_execute(&sql).await.unwrap();
+    for (sql, expected) in [
+        ("SELECT 400 / a FROM t ORDER BY a DESC LIMIT 1", "2"),
+        ("SELECT 400 / a, a FROM t ORDER BY a DESC LIMIT 1", "2|199"),
+        ("SELECT a FROM t WHERE 1 / a > 0 LIMIT 0", ""),
+    ] {
+        assert_eq!(text(&client, sql).await.unwrap(), expected, "{sql}");
+    }
+    let sql = "SELECT 400 / a FROM t ORDER BY a LIMIT 1";
+    assert_eq!(failure(&client, sql).await.0, "22012");
+    for sql in [
+        "SELECT gen_random_uuid() AS u FROM t ORDER BY u",
+        "SELECT gen_random_uuid() FROM t ORDER BY 1",
+    ] {
+        let ids = text(&client, sql).await.unwrap();
+        assert!(ids.split(' ').is_sorted(), "{sql}");
+    }
 }
 
 /// These would use up the stack if they were just tried.

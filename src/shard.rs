@@ -35,7 +35,7 @@
 //! that was confirmed before it was sent. Reads on different shards don't happen at one instant.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use crate::log::{Log, LogError, LogIdentity, MAX_PAYLOAD};
 use crate::record::{Attempt, Entry, Key, Lsn, Record};
@@ -382,7 +382,11 @@ impl<S: Storage, T> Shard<S, T> {
             // A read changes nothing, so if one panics, the shard is still good. The caller sees
             // that its answer never comes.
             let state = AssertUnwindSafe(&self.state);
-            let _ = catch_unwind(AssertUnwindSafe(move || read(Ok(&state))));
+            let result = catch_unwind(AssertUnwindSafe(move || read(Ok(&state))));
+            // The reads of the simulation check what they see, and that must fail the test.
+            if let (true, Err(panic)) = (cfg!(test), result) {
+                resume_unwind(panic);
+            }
         }
         Ok(std::mem::take(&mut self.outputs))
     }

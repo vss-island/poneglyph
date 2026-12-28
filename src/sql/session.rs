@@ -336,7 +336,8 @@ impl Session {
 
     fn insert(&mut self, insert: &Insert, params: &[Value]) -> Result<Outcome, SqlError> {
         self.check_writable("INSERT")?;
-        let rows = insert::rows(insert, params, &self.now())?;
+        let now = self.now();
+        let rows = insert::rows(insert, params, &now)?;
         let alone = self.transaction.is_none();
         if !alone && insert.skip_existing && insert.returning.is_some() {
             // The rows that will be skipped are only known at COMMIT.
@@ -344,10 +345,10 @@ impl Session {
                 "ON CONFLICT DO NOTHING with RETURNING in a transaction",
             ));
         }
-        // Before anything is written, because an error has to mean that nothing was.
+        // Before anything is written, because an error has to mean that nothing was. It isn't known
+        // yet which rows ON CONFLICT will skip, so theirs count too.
         let mut output = Vec::new();
         if let Some(returning) = &insert.returning {
-            let now = self.now();
             for NewRow { values, .. } in &rows {
                 let mut row = Vec::new();
                 for e in &returning.output {

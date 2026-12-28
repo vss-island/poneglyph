@@ -11,7 +11,7 @@ use super::bind::{Aggregate, AggregateKind};
 use super::catalog::{Table, TableId, decode_row};
 use super::error::{SqlError, code};
 use super::expr::{CompareOp, Expr, Row, add, divide};
-use super::plan::{Order, Select};
+use super::plan::{Order, Select, SortKey};
 use super::value::{Type, Value, check_numeric, integer, out_of_range};
 use super::{Database, read_error};
 use crate::shard::Scope;
@@ -51,6 +51,9 @@ pub(crate) fn run(
     };
     let limit = bound(&select.limit, "LIMIT", code::INVALID_LIMIT)?;
     let offset = bound(&select.offset, "OFFSET", "2201X")?.unwrap_or(0);
+    if limit == Some(0) {
+        return Ok(Vec::new());
+    }
     // No more than these are needed from any shard.
     let needed = limit.map(|n| n.saturating_add(offset));
 
@@ -119,7 +122,10 @@ impl Select {
             .chain(&mut self.having)
             .chain(&mut self.limit)
             .chain(&mut self.offset)
-            .chain(self.order.iter_mut().map(|o| &mut o.expr))
+            .chain(self.order.iter_mut().filter_map(|o| match &mut o.by {
+                SortKey::Output(_) => None,
+                SortKey::Expr(e) => Some(e),
+            }))
             .chain(grouping);
         all.for_each(|e| e.fill(params, now));
     }
@@ -264,8 +270,9 @@ fn transfer_column(t: &PostedTransfer, index: usize) -> Value {
     }
 }
 
-/// An output row with the values that it is sorted by.
-type Sortable = (Vec<Value>, Vec<Value>);
+/// An output row with the values that it is sorted by. If the output can't be computed, that only
+/// matters if the row is in the result.
+type Sortable = (Vec<Value>, Result<Vec<Value>, SqlError>);
 type Groups = HashMap<Vec<Value>, Vec<Total>>;
 
 /// The result so far on one shard.
@@ -366,11 +373,14 @@ struct PartResult {
 
 fn sortable(select: &Select, row: Row) -> Result<Sortable, SqlError> {
     let output = select.output.iter().map(|e| e.eval(row));
-    let order = select.order.iter().map(|o| o.expr.eval(row));
-    Ok((
-        order.collect::<Result<_, _>>()?,
-        output.collect::<Result<_, _>>()?,
-    ))
+    let output: Result<Vec<_>, _> = output.collect();
+    let order = select.order.iter().map(|o| match (&o.by, &output) {
+        (SortKey::Expr(e), _) => e.eval(row),
+        (SortKey::Output(index), Ok(output)) => Ok(output[*index].clone()),
+        // Another column may be the problem, and this one may still decide the row's place.
+        (SortKey::Output(index), Err(_)) => select.output[*index].eval(row),
+    });
+    Ok((order.collect::<Result<_, _>>()?, output))
 }
 
 fn sort(order: &[Order], rows: &mut Vec<Sortable>, needed: Option<usize>) {
@@ -439,7 +449,7 @@ fn merge(
         }
     }
     sort(&select.order, &mut rows, needed);
-    Ok(rows.into_iter().map(|(_, output)| output).collect())
+    rows.into_iter().map(|(_, output)| output).collect()
 }
 
 /// An aggregate that is being computed.

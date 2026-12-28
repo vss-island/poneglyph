@@ -253,7 +253,14 @@ impl Binder<'_> {
                     let e = self.bind_condition(expr, "NOT")?;
                     boolean(Expr::Not(Box::new(e)))
                 }
-                UnaryOperator::Plus => self.bind(expr),
+                UnaryOperator::Plus => {
+                    let e = self.bind(expr)?;
+                    if !e.ty.is_some_and(Type::is_number) {
+                        let message = format!("operator does not exist: + {}", type_name(e.ty));
+                        return Err(SqlError::new(code::NO_FUNCTION, message));
+                    }
+                    Ok(e)
+                }
                 UnaryOperator::Minus => {
                     let e = self.bind(expr)?;
                     let zero = Typed::new(Expr::Const(Value::Int(0)), Type::Int2);

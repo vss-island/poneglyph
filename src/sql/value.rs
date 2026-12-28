@@ -411,18 +411,12 @@ fn parse_timestamp(text: &str) -> Option<i64> {
 fn numeric_to_binary(n: &BigDecimal, out: &mut Vec<u8>) {
     let text = n.abs().to_plain_string();
     let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
-    let mut digits = String::new();
-    let _ = write!(
-        digits,
-        "{whole:0>width$}",
-        width = whole.len().div_ceil(4) * 4
-    );
+    // Not with a width in `format!`, which can't be more than 65,535.
+    let zeros = |digits: &str| "0".repeat(digits.len().div_ceil(4) * 4 - digits.len());
+    let mut digits = zeros(whole) + whole;
     let whole_groups = digits.len() / 4;
-    let _ = write!(
-        digits,
-        "{fraction:0<width$}",
-        width = fraction.len().div_ceil(4) * 4
-    );
+    digits += fraction;
+    digits += &zeros(fraction);
     let groups: Vec<i16> = digits
         .as_bytes()
         .chunks(4)
@@ -434,7 +428,7 @@ fn numeric_to_binary(n: &BigDecimal, out: &mut Vec<u8>) {
     let weight = if used.is_empty() {
         0
     } else {
-        whole_groups as i16 - leading as i16 - 1
+        (whole_groups as i64 - leading as i64 - 1) as i16
     };
     let sign: u16 = if n.sign() == Sign::Minus { 0x4000 } else { 0 };
     out.extend((used.len() as i16).to_be_bytes());
@@ -556,6 +550,7 @@ mod tests {
         assert_eq!(binary("12345.6"), [3, 1, 0, 1, 1, 2345, 6000]);
         assert_eq!(binary("-0.00012"), [2, -1, 0x4000, 5, 1, 2000]);
         assert_eq!(binary("50000000"), [1, 1, 0, 0, 5000]);
+        assert_eq!(binary("1e131071"), [1, 32_767, 0, 0, 1000]);
     }
 
     #[test]

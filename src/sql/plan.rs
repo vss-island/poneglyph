@@ -75,9 +75,16 @@ pub(crate) struct GroupPlan {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Order {
-    pub expr: Expr,
+    pub by: SortKey,
     pub descending: bool,
     pub nulls_first: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum SortKey {
+    /// A column of the result. It isn't computed again, because `uuidv7()` would differ.
+    Output(usize),
+    Expr(Expr),
 }
 
 #[derive(Clone, Debug)]
@@ -345,7 +352,14 @@ fn plan_set(set: &ast::Set) -> Result<Plan, SqlError> {
         .to_lowercase();
     let accepted = match name.as_str() {
         // These say something about the client, or can't change any result.
-        "application_name" | "extra_float_digits" | "search_path" => true,
+        "application_name" | "extra_float_digits" => true,
+        // Names without a schema are only looked for in `public`.
+        "search_path" => {
+            let mut schemas = value.split(',').map(|s| s.trim().trim_matches('"'));
+            value == "default"
+                || value.contains("public")
+                    && schemas.all(|s| ["public", "$user", "pg_catalog"].contains(&s))
+        }
         "client_encoding" => ["utf8", "utf-8", "unicode"].contains(&value.as_str()),
         "timezone" => ["utc", "etc/utc", "gmt", "0", "+00:00"].contains(&value.as_str()),
         "datestyle" => value.starts_with("iso"),
@@ -517,9 +531,15 @@ fn plan_query(
             }
             _ => None,
         };
-        let expr = match alias.or(position(&o.expr, output.len(), "ORDER BY")?) {
-            Some(index) => output[index].clone(),
-            None => binder.bind_output(&o.expr)?.0,
+        let by = match alias.or(position(&o.expr, output.len(), "ORDER BY")?) {
+            Some(index) => SortKey::Output(index),
+            None => {
+                let expr = binder.bind_output(&o.expr)?.0;
+                match output.iter().position(|e| *e == expr) {
+                    Some(index) => SortKey::Output(index),
+                    None => SortKey::Expr(expr),
+                }
+            }
         };
         let descending = match &o.options.sort {
             None | Some(ast::OrderBySort::Asc) => false,
@@ -530,7 +550,7 @@ fn plan_query(
             return Err(SqlError::unsupported(o));
         }
         orders.push(Order {
-            expr,
+            by,
             descending,
             nulls_first: o.options.nulls_first.unwrap_or(descending),
         });
