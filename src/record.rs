@@ -85,7 +85,7 @@ impl Record {
         match *self {
             Self::AccountOpened { account } => {
                 out.push(1);
-                out.extend(account.id.as_u128().to_le_bytes());
+                out.extend(account.id.0.to_le_bytes());
                 out.extend(account.ledger.0.to_le_bytes());
                 out.push(match account.limit {
                     BalanceLimit::None => 0,
@@ -131,7 +131,7 @@ impl Record {
         Some(match tag {
             1 => Self::AccountOpened {
                 account: Account {
-                    id: AccountId::from_u128(u128::from_le_bytes(take(input)?)),
+                    id: AccountId(u128::from_le_bytes(take(input)?)),
                     ledger: LedgerCode(u32::from_le_bytes(take(input)?)),
                     limit: match take(input)? {
                         [0] => BalanceLimit::None,
@@ -171,8 +171,8 @@ impl Record {
 
 fn put_transfer(out: &mut Vec<u8>, t: &Transfer) {
     out.extend(t.id.0.to_le_bytes());
-    out.extend(t.debit.as_u128().to_le_bytes());
-    out.extend(t.credit.as_u128().to_le_bytes());
+    out.extend(t.debit.0.to_le_bytes());
+    out.extend(t.credit.0.to_le_bytes());
     out.extend(t.amount.to_le_bytes());
 }
 
@@ -190,8 +190,8 @@ fn take<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
 fn take_transfer(input: &mut &[u8]) -> Option<Transfer> {
     Some(Transfer {
         id: TransferId(u128::from_le_bytes(take(input)?)),
-        debit: AccountId::from_u128(u128::from_le_bytes(take(input)?)),
-        credit: AccountId::from_u128(u128::from_le_bytes(take(input)?)),
+        debit: AccountId(u128::from_le_bytes(take(input)?)),
+        credit: AccountId(u128::from_le_bytes(take(input)?)),
         amount: u128::from_le_bytes(take(input)?),
     })
 }
@@ -211,8 +211,8 @@ mod tests {
     fn every_record_survives_encoding() {
         let transfer = Transfer {
             id: TransferId(u128::MAX - 1),
-            debit: AccountId::new(ShardId(3), 7).unwrap(),
-            credit: AccountId::new(ShardId(u16::MAX), 8).unwrap(),
+            debit: AccountId(u128::MAX - 7),
+            credit: AccountId(8),
             amount: 1 << 100,
         };
         let attempt = Attempt {

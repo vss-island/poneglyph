@@ -17,3 +17,4 @@ pub use types::{
     Account, AccountBalance, AccountId, BalanceLimit, Error, LedgerCode, PostedTransfer, Receipt,
     Reject, ShardId, ShardSummary, Totals, Transfer, TransferId,
 };
+pub use uuid::Uuid;

@@ -59,6 +59,8 @@ the Unix epoch and strictly increase within a shard.
 | 8 | Credit released | attempt |
 
 - A transfer is its id, debit account, credit account and amount, 16 bytes each.
+  An id can be any 128-bit value, such as a UUIDv7. Its bytes are in the reverse of the usual UUID
+  order, because all integers here are little-endian.
 - An attempt is the coordinating shard (2) and the position of its debit hold (8).
 - Limits are 0 for none, 1 for debits within credits and 2 for credits within debits.
 - A cross-shard transfer is posted at the timestamp of its "committed" record. The credit shard
@@ -66,6 +68,12 @@ the Unix epoch and strictly increase within a shard.
   is not the order in which transfers became final.
 
 New kinds of record get new type numbers. A reader refuses a type it doesn't know.
+
+## Which shard an account is on
+
+The lowest 16 bits of the account id, modulo the shard count. These are the last two bytes of a
+UUID, which are random in a UUIDv7. The first bytes would not work, because they are a timestamp.
+This rule can't change once a ledger exists.
 
 ## Recovery
 

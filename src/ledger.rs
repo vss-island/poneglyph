@@ -141,9 +141,14 @@ impl Ledger {
         self.actors.len() as u16
     }
 
-    /// Opens an account on the shard named by its id. Repeating the same call is harmless.
+    /// The shard that an account id belongs to, whether or not the account exists.
+    pub fn shard_of(&self, id: AccountId) -> ShardId {
+        id.shard(self.shard_count())
+    }
+
+    /// Opens an account on the shard that its id belongs to. Repeating the same call is harmless.
     pub fn open_account(&self, account: Account) -> Result<(), Error> {
-        match self.call(account.id.shard(), Request::OpenAccount(account))? {
+        match self.call(self.shard_of(account.id), Request::OpenAccount(account))? {
             Response::AccountOpened(result) => Ok(result?),
             other => unreachable!("{other:?}"),
         }
@@ -164,20 +169,18 @@ impl Ledger {
         // Until a reply arrives, the outcome is unknown.
         let mut results: Vec<Result<Receipt, Error>> = transfers
             .iter()
-            .map(|t| Err(Error::Unavailable(t.debit.shard())))
+            .map(|t| Err(Error::Unavailable(self.shard_of(t.debit))))
             .collect();
         for (index, transfer) in transfers.iter().enumerate() {
-            let shard = transfer.debit.shard();
-            if shard.0 >= self.shard_count() {
-                results[index] = Err(Reject::UnknownShard(shard).into());
-                continue;
-            }
             let reply_to = ReplyTo {
                 index,
                 channel: channel.clone(),
             };
-            self.actors
-                .request(shard, reply_to, Request::Transfer(*transfer));
+            self.actors.request(
+                self.shard_of(transfer.debit),
+                reply_to,
+                Request::Transfer(*transfer),
+            );
         }
         drop(channel);
         // Ends when every shard has replied or dropped its copy of the channel.
@@ -191,7 +194,7 @@ impl Ledger {
     }
 
     pub fn account(&self, id: AccountId) -> Result<Option<AccountBalance>, Error> {
-        match self.call(id.shard(), Request::GetAccount(id))? {
+        match self.call(self.shard_of(id), Request::GetAccount(id))? {
             Response::Account(account) => Ok(account),
             other => unreachable!("{other:?}"),
         }

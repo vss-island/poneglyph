@@ -398,8 +398,8 @@ mod tests {
     fn large_batches_are_split_and_the_largest_record_fits() {
         let transfer = crate::types::Transfer {
             id: crate::types::TransferId(1),
-            debit: crate::types::AccountId::from_u128(1),
-            credit: crate::types::AccountId::from_u128(2),
+            debit: crate::types::AccountId(1),
+            credit: crate::types::AccountId(2),
             amount: 1,
         };
         let record = Record::CreditHeld {

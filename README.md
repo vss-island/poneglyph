@@ -10,7 +10,7 @@ exist yet, and the on-disk format may still change. Don't keep real money in it.
 
 - **Debits equal credits.** A transfer changes both of its accounts or neither, even if they are on
   different shards and the machine loses power halfway.
-- **Retries are safe.** Each transfer has an id that you choose. Sending it again never posts it
+- **Retries are safe.** Each transfer has an id that you choose, ideally a UUIDv7. Sending it again never posts it
   twice, and returns the original posting time.
 - **An answer is final.** `Ok` means that the transfer is synced to disk.
 - **History can't be edited.** The log is append-only and there is no call to change or delete a
@@ -20,20 +20,20 @@ exist yet, and the on-disk format may still change. Don't keep real money in it.
 ## Example
 
 ```rust
-use poneglyph::{Account, AccountId, BalanceLimit, Ledger, LedgerCode, ShardId, Transfer, TransferId};
+use poneglyph::{Account, AccountId, BalanceLimit, Ledger, LedgerCode, Transfer, TransferId};
 
 # let dir = tempfile::tempdir()?;
 # let path = dir.path();
 let ledger = Ledger::create(path, 16)?;
 
-// An account id names its shard. These two are on different ones.
-let bank = AccountId::new(ShardId(0), 1).unwrap();
-let alice = AccountId::new(ShardId(9), 1).unwrap();
+// The id decides the shard. A new UUIDv7 lands on a random one.
+let bank = AccountId::now_v7();
+let alice = AccountId::now_v7();
 for (id, limit) in [(bank, BalanceLimit::None), (alice, BalanceLimit::DebitsWithinCredits)] {
     ledger.open_account(Account { id, ledger: LedgerCode(978), limit })?;
 }
 
-let deposit = Transfer { id: TransferId(1), debit: bank, credit: alice, amount: 25_00 };
+let deposit = Transfer { id: TransferId::now_v7(), debit: bank, credit: alice, amount: 25_00 };
 let receipt = ledger.transfer(deposit)?;
 assert!(!receipt.duplicate);
 assert!(ledger.transfer(deposit)?.duplicate);
@@ -59,6 +59,8 @@ hold on each side and one logged decision. `src/shard.rs` describes that protoco
 ## Current limits
 
 - All accounts and transfers are kept in memory, and opening a ledger reads its whole log.
+- A transfer within a shard is faster, but new accounts land on random shards. Use
+  `AccountId::beside` to put accounts that often trade together on the same one.
 - The number of shards is fixed when a ledger is created.
 - A transfer between shards needs four disk syncs, one after another, before the credit has
   posted, against one sync for a transfer within a shard. The caller gets its answer after three.

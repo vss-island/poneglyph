@@ -4,42 +4,60 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
+use uuid::Uuid;
+
 /// Identifies one shard. The number of shards is fixed when a ledger is created.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ShardId(pub u16);
 
-/// An account id that carries the shard its account lives on.
+/// An account id. It decides which shard the account lives on, so any node can route a request
+/// without a directory lookup.
 ///
-/// The top 16 bits are the shard and the other 112 bits are chosen by the caller, so any node can
-/// route a request without a directory lookup. Moving a shard to another machine does not change
-/// the ids of its accounts.
+/// Any 128-bit value works. UUIDv7 is the recommended kind: [`AccountId::now_v7`] makes one, and an
+/// existing [`Uuid`] converts without loss.
+///
+/// The shard is the lowest 16 bits, modulo the number of shards. Those bits are random in an
+/// ordinary UUIDv7, so accounts spread out evenly. Transfers within a shard are faster, so use
+/// [`beside`](Self::beside) to put accounts that often trade with each other together.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct AccountId(u128);
+pub struct AccountId(pub u128);
 
 impl AccountId {
-    const LOCAL_BITS: u32 = 112;
+    const SHARD_BITS: u128 = 0xffff;
 
-    /// Returns `None` if `local` does not fit in 112 bits.
-    pub fn new(shard: ShardId, local: u128) -> Option<Self> {
-        (local >> Self::LOCAL_BITS == 0)
-            .then_some(Self(u128::from(shard.0) << Self::LOCAL_BITS | local))
+    /// Makes a new UUIDv7 on a random shard.
+    pub fn now_v7() -> Self {
+        Uuid::now_v7().into()
     }
 
-    pub fn from_u128(raw: u128) -> Self {
-        Self(raw)
+    /// Changes the last 16 bits so that the account lives on the same shard as `other`, whatever
+    /// the number of shards. A UUIDv7 stays a valid UUIDv7.
+    pub fn beside(self, other: Self) -> Self {
+        Self(self.0 & !Self::SHARD_BITS | other.0 & Self::SHARD_BITS)
     }
 
-    pub fn as_u128(self) -> u128 {
-        self.0
+    /// Changes the last 16 bits to name a shard, which must exist in the ledger.
+    pub fn on_shard(self, shard: ShardId) -> Self {
+        Self(self.0 & !Self::SHARD_BITS | u128::from(shard.0))
     }
 
-    pub fn shard(self) -> ShardId {
-        ShardId((self.0 >> Self::LOCAL_BITS) as u16)
+    /// The shard of this account in a ledger with `shard_count` shards.
+    ///
+    /// This rule is part of the storage format. Changing it would lose track of every account.
+    pub fn shard(self, shard_count: u16) -> ShardId {
+        ShardId((self.0 & Self::SHARD_BITS) as u16 % shard_count)
     }
+}
 
-    /// The part of the id within the shard.
-    pub fn local(self) -> u128 {
-        self.0 & ((1 << Self::LOCAL_BITS) - 1)
+impl From<Uuid> for AccountId {
+    fn from(id: Uuid) -> Self {
+        Self(id.as_u128())
+    }
+}
+
+impl From<AccountId> for Uuid {
+    fn from(id: AccountId) -> Self {
+        Self::from_u128(id.0)
     }
 }
 
@@ -49,16 +67,47 @@ impl fmt::Debug for AccountId {
     }
 }
 
+/// Writes the id as a UUID.
 impl fmt::Display for AccountId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}", self.shard().0, self.local())
+        Uuid::from(*self).fmt(f)
     }
 }
 
 /// Chosen by the caller, and the key that makes retries safe: sending the same transfer again with
 /// the same id never posts it twice.
+///
+/// Any 128-bit value works. UUIDv7 is the recommended kind: [`TransferId::now_v7`] makes one, an
+/// existing [`Uuid`] converts without loss. The time inside it is the client's, so the ledger never
+/// uses it for ordering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TransferId(pub u128);
+
+impl TransferId {
+    /// Makes a new UUIDv7. Ids made by one process always increase.
+    pub fn now_v7() -> Self {
+        Uuid::now_v7().into()
+    }
+}
+
+impl From<Uuid> for TransferId {
+    fn from(id: Uuid) -> Self {
+        Self(id.as_u128())
+    }
+}
+
+impl From<TransferId> for Uuid {
+    fn from(id: TransferId) -> Self {
+        Self::from_u128(id.0)
+    }
+}
+
+/// Writes the id as a UUID.
+impl fmt::Display for TransferId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Uuid::from(*self).fmt(f)
+    }
+}
 
 /// Groups accounts that can trade with each other, normally one per currency.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -163,7 +212,7 @@ impl fmt::Display for Reject {
                 write!(f, "account {a} already exists with other settings")
             }
             Self::TransferConflict(t) => {
-                write!(f, "transfer id {} belongs to a different transfer", t.0)
+                write!(f, "transfer id {t} belongs to a different transfer")
             }
             Self::LedgerMismatch => write!(f, "the accounts belong to different ledgers"),
             Self::ZeroAmount => write!(f, "the amount is zero"),

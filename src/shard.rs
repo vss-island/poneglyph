@@ -266,10 +266,7 @@ impl<S: Storage, T> Shard<S, T> {
         if transfer.debit == transfer.credit {
             return Err(Reject::SameAccount);
         }
-        let credit_shard = transfer.credit.shard();
-        if credit_shard.0 >= self.shard_count {
-            return Err(Reject::UnknownShard(credit_shard));
-        }
+        let credit_shard = transfer.credit.shard(self.shard_count);
         if self.stopped_peers.contains(&credit_shard) {
             return Err(Reject::ShardUnavailable(credit_shard));
         }
@@ -386,7 +383,7 @@ impl<S: Storage, T> Shard<S, T> {
             Ok(()) => {
                 let (_, posted_at) = self.write(Record::Committed { hold });
                 self.send(
-                    transfer.credit.shard(),
+                    transfer.credit.shard(self.shard_count),
                     PeerMessage::Resolve {
                         hold,
                         posted_at: Some(posted_at),
@@ -416,7 +413,7 @@ impl<S: Storage, T> Shard<S, T> {
     fn on_peer_stopped(&mut self, peer: ShardId) {
         self.stopped_peers.insert(peer);
         for (hold, transfer) in self.state.debit_holds() {
-            if transfer.credit.shard() == peer {
+            if transfer.credit.shard(self.shard_count) == peer {
                 self.decide(hold, Err(Reject::ShardUnavailable(peer)));
             }
         }

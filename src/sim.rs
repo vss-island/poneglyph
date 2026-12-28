@@ -125,6 +125,11 @@ impl Rng {
 /// Tokens index `Cluster::sent`.
 type Token = usize;
 
+/// Accounts are made with `on_shard`, so their last 16 bits are the shard itself.
+fn shard_of(id: AccountId) -> ShardId {
+    id.shard(u16::MAX)
+}
+
 struct Cluster {
     rng: Rng,
     now: u64,
@@ -142,7 +147,7 @@ struct Cluster {
 const ACCOUNTS_PER_SHARD: u128 = 3;
 
 fn account(shard: usize, local: u128) -> AccountId {
-    AccountId::new(ShardId(shard as u16), local).unwrap()
+    AccountId(local << 16).on_shard(ShardId(shard as u16))
 }
 
 impl Cluster {
@@ -222,13 +227,13 @@ impl Cluster {
                     let transfer = self.unanswered.remove(&to).expect("one reply per request");
                     match response {
                         Response::Transferred(Ok(receipt)) => {
-                            let key = (transfer.debit.shard(), transfer.id);
+                            let key = (shard_of(transfer.debit), transfer.id);
                             let entry = (transfer, receipt.posted_at);
                             let first = self.acknowledged.entry(key).or_insert(entry);
                             assert_eq!(*first, entry, "a retry got a different answer");
                         }
                         Response::Transferred(Err(e)) => {
-                            let key = (transfer.debit.shard(), transfer.id);
+                            let key = (shard_of(transfer.debit), transfer.id);
                             let earlier = self.acknowledged.get(&key);
                             assert!(
                                 earlier.is_none_or(|(t, _)| *t != transfer),
@@ -247,7 +252,7 @@ impl Cluster {
         let token = self.sent.len();
         self.sent.push(transfer);
         self.unanswered.insert(token, transfer);
-        self.inboxes[transfer.debit.shard().0 as usize].push_back(Input::Client {
+        self.inboxes[shard_of(transfer.debit).0 as usize].push_back(Input::Client {
             reply_to: token,
             request: Request::Transfer(transfer),
         });
@@ -403,7 +408,7 @@ impl Cluster {
             assert_eq!(shard.state().summary().pending_holds, 0, "a hold was left");
             for p in shard.state().all_posted() {
                 let entry = posted
-                    .entry((p.transfer.debit.shard(), p.transfer.id))
+                    .entry((shard_of(p.transfer.debit), p.transfer.id))
                     .or_insert((p.transfer, p.at, Vec::new()));
                 assert_eq!(
                     (entry.0, entry.1),
@@ -417,7 +422,7 @@ impl Cluster {
         self.check_timestamps();
         let mut expected = HashMap::<AccountId, (u128, u128)>::new();
         for (transfer, _, on) in posted.values() {
-            let mut sides = vec![transfer.debit.shard(), transfer.credit.shard()];
+            let mut sides = vec![shard_of(transfer.debit), shard_of(transfer.credit)];
             sides.sort();
             sides.dedup();
             assert_eq!(*on, sides, "{transfer:?} is only half posted");
@@ -472,7 +477,7 @@ fn random_crashes_never_lose_or_repeat_a_transfer() {
         cross_shard += c
             .acknowledged
             .values()
-            .filter(|(t, _)| t.debit.shard() != t.credit.shard())
+            .filter(|(t, _)| shard_of(t.debit) != shard_of(t.credit))
             .count();
         rejected += c.rejected;
         crashes += c.crashes;

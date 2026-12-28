@@ -10,6 +10,7 @@ repository = "https://github.com/vss96/poneglyph"
 [dependencies]
 crc32fast = "1"
 getrandom = { version = "0.3", features = ["std"] }
+uuid = { version = "1", features = ["v7"] }
 
 [dev-dependencies]
 tempfile = "3"

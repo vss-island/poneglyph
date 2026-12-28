@@ -210,7 +210,7 @@ impl State {
         };
         match self.posted.insert(transfer.id, posted) {
             None => Ok(()),
-            Some(_) => Err(format!("transfer {} was posted twice", transfer.id.0)),
+            Some(_) => Err(format!("transfer {} was posted twice", transfer.id)),
         }
     }
 

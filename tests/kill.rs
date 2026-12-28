@@ -19,17 +19,21 @@ const CLIENTS: u128 = 4;
 const ACCOUNTS_PER_SHARD: u128 = 5;
 const ROUNDS: u32 = 25;
 
+fn account(shard: ShardId, local: u128) -> AccountId {
+    AccountId(local << 16).on_shard(shard)
+}
+
 /// Transfer `n` is always the same, so the parent can work out what each id should contain.
 fn transfer(n: u128) -> Transfer {
     let pick = |x: u128| {
         let shard = ShardId((x % u128::from(SHARDS)) as u16);
-        AccountId::new(shard, x / 7 % ACCOUNTS_PER_SHARD).unwrap()
+        account(shard, x / 7 % ACCOUNTS_PER_SHARD)
     };
     let debit = pick(n.wrapping_mul(2_654_435_761) >> 5);
     let mut credit = pick(n.wrapping_mul(40_503) >> 3);
     if credit == debit {
-        let local = (credit.local() + 1) % ACCOUNTS_PER_SHARD;
-        credit = AccountId::new(credit.shard(), local).unwrap();
+        let local = ((credit.0 >> 16) + 1) % ACCOUNTS_PER_SHARD;
+        credit = account(credit.shard(SHARDS), local);
     }
     Transfer {
         id: TransferId(n),
@@ -88,7 +92,7 @@ fn a_killed_process_loses_and_repeats_nothing() {
     let ledger = Ledger::create(&db, SHARDS).unwrap();
     for shard in 0..SHARDS {
         for local in 0..ACCOUNTS_PER_SHARD {
-            let id = AccountId::new(ShardId(shard), local).unwrap();
+            let id = account(ShardId(shard), local);
             ledger
                 .open_account(Account {
                     id,
@@ -154,8 +158,10 @@ fn check(dir: &Path) -> bool {
         let ids = (client..=last + 16 * CLIENTS).step_by(CLIENTS as usize);
         for n in ids {
             let t = transfer(n);
-            let debit = ledger.posted_transfer(t.debit.shard(), t.id).unwrap();
-            let credit = ledger.posted_transfer(t.credit.shard(), t.id).unwrap();
+            let debit = ledger.posted_transfer(t.debit.shard(SHARDS), t.id).unwrap();
+            let credit = ledger
+                .posted_transfer(t.credit.shard(SHARDS), t.id)
+                .unwrap();
             assert_eq!(debit, credit, "transfer {n} is half posted");
             if acks.binary_search(&n).is_ok() {
                 assert!(debit.is_some(), "confirmed transfer {n} was lost");
@@ -169,7 +175,7 @@ fn check(dir: &Path) -> bool {
     }
     for shard in 0..SHARDS {
         for local in 0..ACCOUNTS_PER_SHARD {
-            let id = AccountId::new(ShardId(shard), local).unwrap();
+            let id = account(ShardId(shard), local);
             let a = ledger.account(id).unwrap().unwrap();
             let want = expected.get(&id).copied().unwrap_or_default();
             assert_eq!((a.debits_posted, a.credits_posted), want, "account {id}");

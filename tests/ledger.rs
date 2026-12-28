@@ -11,7 +11,7 @@ const EUR: LedgerCode = LedgerCode(978);
 const USD: LedgerCode = LedgerCode(840);
 
 fn id(shard: u16, local: u128) -> AccountId {
-    AccountId::new(ShardId(shard), local).unwrap()
+    AccountId(local << 16).on_shard(ShardId(shard))
 }
 
 fn open_account(ledger: &Ledger, id: AccountId, code: LedgerCode, limit: BalanceLimit) {
@@ -136,17 +136,10 @@ fn invalid_transfers_are_rejected_without_effect() {
             Reject::BalanceOverflow(whole)
         );
     }
-    let nowhere = id(7, 1);
-    let unknown = Reject::UnknownShard(ShardId(7));
     assert_eq!(
-        rejected(ledger.transfer(transfer(9, from, nowhere, 1))),
-        unknown
+        rejected(ledger.summary(ShardId(7))),
+        Reject::UnknownShard(ShardId(7))
     );
-    assert_eq!(
-        rejected(ledger.transfer(transfer(9, nowhere, from, 1))),
-        unknown
-    );
-    assert_eq!(rejected(ledger.account(nowhere)), unknown);
 
     let a = ledger.account(from).unwrap().unwrap();
     assert_eq!((a.debits_posted, a.debits_pending), (0, 0));
@@ -268,4 +261,67 @@ fn files_that_are_wrong_are_refused_and_left_alone() {
         Err(Error::Corrupt { .. })
     ));
     assert_eq!(fs::read(path.join("shard-00001.log")).unwrap(), before);
+}
+
+#[test]
+fn a_uuid_v7_id_is_stored_in_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Ledger::create(dir.path(), 2).unwrap();
+    let (a, b) = (id(0, 1), id(1, 1));
+    open_account(&ledger, a, EUR, BalanceLimit::None);
+    open_account(&ledger, b, EUR, BalanceLimit::None);
+    let external: Uuid = "01941f29-7c00-7aaa-bfff-ffffffffffff".parse().unwrap();
+    let made = [TransferId::now_v7(), TransferId::now_v7()];
+    assert!(TransferId::from(external) < made[0] && made[0] < made[1]);
+    for id in [external.into(), made[0], made[1]] {
+        ledger
+            .transfer(Transfer {
+                id,
+                ..transfer(0, a, b, 1)
+            })
+            .unwrap();
+    }
+    drop(ledger);
+
+    let ledger = Ledger::open(dir.path()).unwrap();
+    let found = ledger
+        .posted_transfer(ShardId(0), external.into())
+        .unwrap()
+        .unwrap();
+    assert_eq!(Uuid::from(found.transfer.id), external);
+    assert_eq!(found.transfer.id.to_string(), external.to_string());
+}
+
+#[test]
+fn ordinary_uuid_v7_accounts_spread_over_every_shard() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Ledger::create(dir.path(), 5).unwrap();
+    let ids: Vec<_> = (0..500).map(|_| AccountId::now_v7()).collect();
+    for id in &ids {
+        open_account(&ledger, *id, EUR, BalanceLimit::None);
+    }
+    for shard in 0..5 {
+        // 100 are expected, and fewer than 40 has a chance below one in a billion.
+        assert!(ledger.summary(ShardId(shard)).unwrap().accounts >= 40);
+    }
+    for pair in ids.windows(2) {
+        let together = pair[0].beside(pair[1]);
+        assert_eq!(ledger.shard_of(together), ledger.shard_of(pair[1]));
+        assert_eq!(Uuid::from(together).get_version_num(), 7);
+        assert_eq!(ledger.shard_of(pair[0].on_shard(ShardId(3))), ShardId(3));
+    }
+}
+
+/// The mapping is part of the storage format, so these results must never change.
+#[test]
+fn the_shard_of_an_account_is_fixed() {
+    let id = AccountId::from(
+        "01941f29-7c00-7aaa-bfff-00000000fffe"
+            .parse::<Uuid>()
+            .unwrap(),
+    );
+    assert_eq!(id.shard(1), ShardId(0));
+    assert_eq!(id.shard(5), ShardId(4));
+    assert_eq!(id.shard(64), ShardId(62));
+    assert_eq!(id.shard(u16::MAX), ShardId(65_534));
 }

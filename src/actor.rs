@@ -213,7 +213,7 @@ mod tests {
             system.request(ShardId(shard), ReplyTo { index: 0, channel }, request);
             replies.recv().ok().map(|(_, response)| response)
         };
-        let id = |shard, local| AccountId::new(ShardId(shard), local).unwrap();
+        let id = |shard, local: u8| AccountId(u128::from(local) << 16).on_shard(ShardId(shard));
         for account in [id(0, 1), id(0, 2), id(1, 1)] {
             let request = Request::OpenAccount(Account {
                 id: account,
@@ -221,7 +221,7 @@ mod tests {
                 limit: BalanceLimit::None,
             });
             assert_eq!(
-                ask(account.shard().0, request),
+                ask(account.shard(2).0, request),
                 Some(Response::AccountOpened(Ok(())))
             );
         }
