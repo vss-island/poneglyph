@@ -81,6 +81,40 @@ fn key(n: usize) -> Vec<u8> {
     key
 }
 
+/// The process is killed at any point, the next one opens the store, and then the power fails.
+#[test]
+fn a_store_that_was_opened_after_a_kill_survives_a_power_loss() {
+    let fill = |directory: &MemDirectory| -> Result<(), StorageError> {
+        let mut store = open(directory, 1_000)?;
+        for round in 1..=FANOUT {
+            store.put(&key(round), &[1; 50]);
+            store.freeze(checkpoint(round as u64))?;
+            while store.has_work() {
+                store.step()?;
+            }
+        }
+        Ok(())
+    };
+    for operations in 1.. {
+        let mut finished = false;
+        for seed in 0..50 {
+            let directory = MemDirectory::default();
+            directory.fail_after(Some(operations));
+            finished = fill(&directory).is_ok();
+            directory.fail_after(None);
+            drop(open(&directory, 1_000).unwrap());
+            directory.lose_power_with(seed);
+            if let Err(e) = open(&directory, 1_000) {
+                panic!("after {operations} operations, seed {seed}: {e}");
+            }
+        }
+        if finished {
+            assert!(operations > 30, "the store did too little");
+            return;
+        }
+    }
+}
+
 #[test]
 fn replaced_and_deleted_keys_stay_that_way() {
     let directory = MemDirectory::default();

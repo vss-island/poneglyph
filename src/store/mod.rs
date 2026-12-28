@@ -99,6 +99,9 @@ impl Store {
             Loaded::Found(manifest) => Some(manifest),
             Loaded::Unusable => None,
         };
+        // A killed process can leave a manifest whose new name was never synced. Sync before removing
+        // what only the manifest before it needs, or a power loss could bring that one back.
+        directory.sync()?;
         let entries = manifest.as_ref().map_or(&[][..], |m| &m.runs);
         // A crash can leave files that are not in the manifest yet, or not any more.
         for name in &names {

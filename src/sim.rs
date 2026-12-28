@@ -190,6 +190,15 @@ impl MemDirectory {
         }
     }
 
+    /// Lets this many operations succeed. For tests of the store alone.
+    pub fn fail_after(&self, operations: Option<u64>) {
+        self.set_fuse(&operations.map(|n| Arc::new(AtomicU64::new(n))));
+    }
+
+    pub fn lose_power_with(&self, seed: u64) {
+        self.lose_power(&mut Rng(seed));
+    }
+
     /// The content of all files.
     pub fn contents(&self) -> BTreeMap<String, Vec<u8>> {
         let names = lock(&self.0);
