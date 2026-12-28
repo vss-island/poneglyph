@@ -229,8 +229,12 @@ pub enum Error {
     Rejected(Reject),
     /// The shard stopped before it answered, so the request may or may not have taken effect.
     /// Reopen the ledger and send it again with the same id.
-    Unavailable(ShardId),
-    /// The files on disk contradict themselves. Nothing was changed.
+    Unavailable {
+        shard: ShardId,
+        /// The disk error that stopped the shard, if that was the reason.
+        cause: Option<String>,
+    },
+    /// The files on disk contradict themselves. No history was changed.
     Corrupt {
         path: PathBuf,
         detail: String,
@@ -247,8 +251,12 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Rejected(r) => write!(f, "rejected: {r}"),
-            Self::Unavailable(s) => {
-                write!(f, "shard {} stopped, so the outcome is unknown", s.0)
+            Self::Unavailable { shard, cause } => {
+                write!(f, "shard {} stopped, so the outcome is unknown", shard.0)?;
+                match cause {
+                    Some(cause) => write!(f, ": {cause}"),
+                    None => Ok(()),
+                }
             }
             Self::Corrupt { path, detail } => write!(f, "{} is corrupt: {detail}", path.display()),
             Self::AlreadyExists(p) => write!(f, "{} already holds a ledger", p.display()),

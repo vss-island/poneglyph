@@ -104,7 +104,6 @@ fn a_killed_process_loses_and_repeats_nothing() {
     }
     drop(ledger);
 
-    let mut interrupted = 0;
     let mut confirmed = 0;
     for round in 0..ROUNDS {
         let mut child = Command::new(std::env::current_exe().unwrap())
@@ -129,23 +128,16 @@ fn a_killed_process_loses_and_repeats_nothing() {
         child.kill().unwrap();
         child.wait().unwrap();
         confirmed = count();
-        interrupted += usize::from(check(dir.path()));
+        check(dir.path());
     }
-    println!("{interrupted} of {ROUNDS} kills left transfers for recovery to finish");
 }
 
-/// Reopens the ledger and compares it with the transfers alone. Returns whether the kill had
-/// interrupted a cross-shard transfer.
-fn check(dir: &Path) -> bool {
+/// Reopens the ledger and compares it with the transfers alone.
+fn check(dir: &Path) {
     let ledger = Ledger::open(dir.join("db")).unwrap();
-    let mut had_holds = false;
-    let deadline = Instant::now() + Duration::from_secs(30);
     for shard in (0..SHARDS).map(ShardId) {
-        while ledger.summary(shard).unwrap().pending_holds > 0 {
-            had_holds = true;
-            assert!(Instant::now() < deadline, "a hold was never finished");
-            thread::sleep(Duration::from_millis(1));
-        }
+        let summary = ledger.summary(shard).unwrap();
+        assert_eq!(summary.pending_holds, 0, "opening left a hold unfinished");
     }
 
     let mut expected = HashMap::<AccountId, (u128, u128)>::new();
@@ -181,5 +173,4 @@ fn check(dir: &Path) -> bool {
             assert_eq!((a.debits_posted, a.credits_posted), want, "account {id}");
         }
     }
-    had_holds
 }

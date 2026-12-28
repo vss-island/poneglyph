@@ -136,6 +136,7 @@ struct Cluster {
     disks: Vec<MemDisk>,
     shards: Vec<Shard<MemDisk, Token>>,
     inboxes: Vec<VecDeque<Input<Token>>>,
+    recovered: Vec<bool>,
     sent: Vec<Transfer>,
     unanswered: HashMap<Token, Transfer>,
     /// Transfers that a client was told are final, with the time it was given.
@@ -144,7 +145,7 @@ struct Cluster {
     crashes: usize,
 }
 
-const ACCOUNTS_PER_SHARD: u128 = 3;
+const ACCOUNTS_PER_SHARD: u128 = 4;
 
 fn account(shard: usize, local: u128) -> AccountId {
     AccountId(local << 16).on_shard(ShardId(shard as u16))
@@ -166,6 +167,7 @@ impl Cluster {
             disks: (0..shard_count).map(|_| MemDisk::default()).collect(),
             shards: Vec::new(),
             inboxes: Vec::new(),
+            recovered: Vec::new(),
             sent: Vec::new(),
             unanswered: HashMap::new(),
             acknowledged: HashMap::new(),
@@ -178,11 +180,11 @@ impl Cluster {
         c.start().unwrap();
         for (i, shard) in c.shards.iter_mut().enumerate() {
             for local in 0..ACCOUNTS_PER_SHARD {
-                // The first account of a shard funds the others, which can't be overdrawn.
-                let limit = if local == 0 {
-                    BalanceLimit::None
-                } else {
-                    BalanceLimit::DebitsWithinCredits
+                // The first account of a shard funds the others.
+                let limit = match local {
+                    0 => BalanceLimit::None,
+                    3 => BalanceLimit::CreditsWithinDebits,
+                    _ => BalanceLimit::DebitsWithinCredits,
                 };
                 let request = Request::OpenAccount(Account {
                     id: account(i, local),
@@ -199,6 +201,9 @@ impl Cluster {
         c
     }
 
+    /// Opens every shard. Each one recovers when it first runs, so requests and messages can reach
+    /// a shard while another still has holds from before the crash. In one process `Ledger::open`
+    /// prevents that, but separate machines will restart at different times.
     fn start(&mut self) -> Result<(), LogError> {
         self.shards.clear();
         self.inboxes = self.disks.iter().map(|_| VecDeque::new()).collect();
@@ -206,10 +211,7 @@ impl Cluster {
             let shard = Shard::open(self.disks[i].clone(), &self.identity(i))?;
             self.shards.push(shard);
         }
-        for i in 0..self.shards.len() {
-            let outputs = self.shards[i].recover()?;
-            self.deliver(i, outputs);
-        }
+        self.recovered = vec![false; self.shards.len()];
         Ok(())
     }
 
@@ -291,6 +293,11 @@ impl Cluster {
 
     /// Lets one shard handle part of its inbox.
     fn step(&mut self, shard: usize, limit: u64) -> Result<(), LogError> {
+        if !self.recovered[shard] {
+            let outputs = self.shards[shard].recover()?;
+            self.recovered[shard] = true;
+            self.deliver(shard, outputs);
+        }
         let available = self.inboxes[shard].len();
         let n = available.min(1 + self.rng.below(limit) as usize);
         let inputs: Vec<_> = self.inboxes[shard].drain(..n).collect();
@@ -304,12 +311,16 @@ impl Cluster {
 
     fn check_limits(&self, shard: usize) {
         for a in self.shards[shard].state().accounts() {
-            if a.account.limit == BalanceLimit::DebitsWithinCredits {
-                assert!(
-                    a.debits_posted + a.debits_pending <= a.credits_posted,
-                    "{a:?}"
-                );
-            }
+            let within = match a.account.limit {
+                BalanceLimit::None => true,
+                BalanceLimit::DebitsWithinCredits => {
+                    a.debits_posted + a.debits_pending <= a.credits_posted
+                }
+                BalanceLimit::CreditsWithinDebits => {
+                    a.credits_posted + a.credits_pending <= a.debits_posted
+                }
+            };
+            assert!(within, "{a:?}");
         }
     }
 
@@ -352,6 +363,9 @@ impl Cluster {
     }
 
     fn drain(&mut self) {
+        for shard in 0..self.shards.len() {
+            self.step(shard, 64).unwrap();
+        }
         while let Some(shard) = self.inboxes.iter().position(|i| !i.is_empty()) {
             self.step(shard, 64).unwrap();
         }
@@ -583,7 +597,10 @@ fn a_stopped_peer_calls_off_undecided_transfers() {
         id: TransferId(2),
         ..transfer
     });
-    c.drain();
+    while !c.inboxes[0].is_empty() {
+        c.step(0, 1).unwrap();
+    }
+    c.inboxes[1].clear(); // Nobody reads its mail.
     assert_eq!(c.rejected, 2);
     // After a restart, shard 1 asks about its hold and releases it.
     assert_eq!(c.shards[1].state().summary().pending_holds, 1);
@@ -645,4 +662,75 @@ fn a_question_about_an_old_attempt_gets_its_own_answer() {
         };
         assert_eq!(posted_at.is_some(), posted);
     }
+}
+
+/// A retry can overtake the message that ends the attempt before it. The old hold must not count
+/// against the account a second time.
+#[test]
+fn a_retry_replaces_the_hold_of_an_aborted_attempt() {
+    let mut c = Cluster::new(1, 2);
+    let limited = account(1, 3);
+    c.submit(Transfer {
+        id: TransferId(1),
+        debit: limited,
+        credit: account(1, 0),
+        amount: 10,
+    });
+    c.drain();
+    // This uses up all that `limited` can receive.
+    let transfer = Transfer {
+        id: TransferId(2),
+        debit: account(0, 0),
+        credit: limited,
+        amount: 10,
+    };
+    c.submit(transfer);
+    c.step(0, 1).unwrap();
+    c.step(1, 1).unwrap(); // Shard 1 holds the credit, and then both shards restart.
+    c.unanswered.clear();
+    c.start().unwrap();
+    assert_eq!(c.shards[1].state().summary().pending_holds, 1);
+
+    c.submit(transfer);
+    c.step(0, 1).unwrap(); // Shard 0 aborts, and prepares again before shard 1 has asked.
+    c.drain();
+    c.check_settled();
+    assert_eq!((c.acknowledged.len(), c.rejected), (2, 0));
+}
+
+/// A shard that asks about an undecided attempt must hear about an abort too.
+#[test]
+fn a_shard_that_asked_hears_about_an_abort() {
+    let mut c = Cluster::new(1, 2);
+    c.submit(Transfer {
+        id: TransferId(1),
+        debit: account(0, 0),
+        credit: account(1, 1),
+        amount: 10,
+    });
+    c.step(0, 1).unwrap();
+    let hold = ACCOUNTS_PER_SHARD as u64 + 1;
+    let question = Input::Peer {
+        from: ShardId(1),
+        at: 0,
+        message: PeerMessage::Query {
+            hold,
+            transfer: TransferId(1),
+        },
+    };
+    assert!(c.shards[0].step([question], 0).unwrap().is_empty());
+    let outputs = c.shards[0]
+        .step([Input::PeerStopped(ShardId(1))], 0)
+        .unwrap();
+    assert!(outputs.iter().any(|o| matches!(
+        o,
+        Output::Send {
+            to: ShardId(1),
+            message: PeerMessage::Resolve {
+                posted_at: None,
+                ..
+            },
+            ..
+        }
+    )));
 }

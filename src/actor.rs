@@ -10,6 +10,7 @@
 
 use std::io;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -35,14 +36,17 @@ enum Mail {
 /// The running shard actors of one process. Dropping it stops them.
 pub(crate) struct ActorSystem {
     mailboxes: Vec<Sender<Mail>>,
+    /// Why each shard stopped, set just before its clients notice.
+    failures: Vec<Arc<OnceLock<String>>>,
     threads: Vec<JoinHandle<()>>,
 }
 
 impl ActorSystem {
-    /// Starts one actor per shard. The position in `shards` is the shard's number.
+    /// Starts one actor per recovered shard. The position in `shards` is the shard's number.
     pub fn start<S: Storage + Send + 'static>(shards: Vec<Shard<S, ReplyTo>>) -> io::Result<Self> {
         let (mailboxes, inboxes): (Vec<_>, Vec<_>) = shards.iter().map(|_| channel()).unzip();
         let mut system = Self {
+            failures: mailboxes.iter().map(|_| Arc::default()).collect(),
             mailboxes,
             threads: Vec::new(),
         };
@@ -51,9 +55,10 @@ impl ActorSystem {
                 own_id: ShardId(i as u16),
                 mailboxes: system.mailboxes.clone(),
             };
+            let failure = Arc::clone(&system.failures[i]);
             let thread = std::thread::Builder::new()
                 .name(format!("shard-{i}"))
-                .spawn(move || run(shard, inbox, peers))?;
+                .spawn(move || run(shard, inbox, peers, &failure))?;
             system.threads.push(thread);
         }
         Ok(system)
@@ -61,6 +66,11 @@ impl ActorSystem {
 
     pub fn len(&self) -> usize {
         self.mailboxes.len()
+    }
+
+    /// Why a shard stopped, if a failed disk stopped it.
+    pub fn failure(&self, shard: ShardId) -> Option<String> {
+        self.failures[shard.0 as usize].get().cloned()
     }
 
     /// If the shard has stopped, this drops `reply_to`, which the caller sees as no reply.
@@ -118,9 +128,15 @@ impl Drop for Peers {
     }
 }
 
-fn run<S: Storage>(mut shard: Shard<S, ReplyTo>, inbox: Receiver<Mail>, peers: Peers) {
+fn run<S: Storage>(
+    mut shard: Shard<S, ReplyTo>,
+    inbox: Receiver<Mail>,
+    peers: Peers,
+    failure: &OnceLock<String>,
+) {
     if let Err(e) = handle_mail(&mut shard, &inbox, &peers) {
-        eprintln!("poneglyph: shard {} stopped: {e:?}", peers.own_id.0);
+        // Clients see the failure when `shard` and `inbox` are dropped, which is after this.
+        let _ = failure.set(e.to_string());
     }
 }
 
@@ -129,7 +145,6 @@ fn handle_mail<S: Storage>(
     inbox: &Receiver<Mail>,
     peers: &Peers,
 ) -> Result<(), LogError> {
-    peers.deliver(shard.recover()?);
     while let Ok(first) = inbox.recv() {
         // Whatever arrived during the last sync becomes the next batch.
         let mut inputs = Vec::new();
@@ -154,10 +169,14 @@ fn handle_mail<S: Storage>(
     Ok(())
 }
 
+/// Nanoseconds since the Unix epoch, or 0 if the clock is set to a time that doesn't fit. Shards
+/// then count on from their last timestamp.
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as u64)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_nanos()).ok())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -244,6 +263,11 @@ mod tests {
             );
         }
         assert_eq!(ask(1, Request::Summary), None);
+        assert_eq!(
+            system.failure(ShardId(1)).unwrap(),
+            "I/O error: disk failed"
+        );
+        assert_eq!(system.failure(ShardId(0)), None);
         // The healthy shard carries on, and the holds were released.
         assert!(matches!(
             ask(0, transfer(3, id(0, 2))),

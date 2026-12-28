@@ -117,7 +117,7 @@ pub(crate) struct Shard<S, T> {
 impl<S: Storage, T> Shard<S, T> {
     /// Rebuilds the shard from its log. Call [`Self::recover`] before anything else.
     pub fn open(storage: S, identity: &LogIdentity) -> Result<Self, LogError> {
-        let mut state = State::new(identity.shard);
+        let mut state = State::new(identity.shard, identity.shard_count);
         let log = Log::open(storage, identity, |lsn, entry| state.apply(lsn, entry))?;
         Ok(Self {
             clock: log.last_at(),
@@ -132,7 +132,7 @@ impl<S: Storage, T> Shard<S, T> {
         })
     }
 
-    /// Finishes what a crash interrupted.
+    /// Starts to finish what a crash interrupted. The outputs ask other shards for decisions.
     pub fn recover(&mut self) -> Result<Vec<Output<T>>, LogError> {
         for hold in self.state.debit_holds().into_keys() {
             self.write(Record::Aborted { hold });
@@ -181,7 +181,7 @@ impl<S: Storage, T> Shard<S, T> {
     ///
     /// Timestamps never repeat or go back, even if the wall clock does.
     fn write(&mut self, record: Record) -> (Lsn, u64) {
-        self.clock += 1;
+        self.clock = self.clock.checked_add(1).expect("the clock ran out");
         let entry = Entry {
             at: self.clock,
             record,
@@ -329,7 +329,7 @@ impl<S: Storage, T> Shard<S, T> {
             }
             PeerMessage::Query { hold, transfer } => {
                 if self.state.debit_hold(hold).is_some() {
-                    return; // Not decided yet. The decision will be sent when it is made.
+                    return; // Not decided yet. `decide` sends the outcome when it is known.
                 }
                 let attempt = Attempt {
                     coordinator: self.id,
@@ -354,14 +354,18 @@ impl<S: Storage, T> Shard<S, T> {
         if self.state.credit_hold(attempt).is_some() {
             return Ok(());
         }
-        // The coordinator only knows the ids it has seen itself, so check this shard's as well. An
-        // older attempt by the same coordinator is no conflict: it must have been aborted.
+        // A coordinator only starts another attempt after it has aborted the one before. So an older
+        // hold is over, even if the message that says so is still on its way.
+        if let Some(held) = self.state.credit_hold_by_id(transfer.id)
+            && held.coordinator == attempt.coordinator
+            && held.lsn < attempt.lsn
+        {
+            self.write(Record::CreditReleased { attempt: held });
+        }
+        // The coordinator only knows the ids it has seen itself, so check this shard's as well.
         let conflict = self.state.posted(transfer.id).is_some()
             || self.state.debit_hold_by_id(transfer.id).is_some()
-            || self
-                .state
-                .credit_hold_by_id(transfer.id)
-                .is_some_and(|held| held.coordinator != attempt.coordinator);
+            || self.state.credit_hold_by_id(transfer.id).is_some();
         if conflict {
             return Err(Reject::TransferConflict(transfer.id));
         }
@@ -379,26 +383,24 @@ impl<S: Storage, T> Shard<S, T> {
         let Some(transfer) = self.state.debit_hold(hold).copied() else {
             return; // Already decided.
         };
-        let result = match vote {
-            Ok(()) => {
-                let (_, posted_at) = self.write(Record::Committed { hold });
-                self.send(
-                    transfer.credit.shard(self.shard_count),
-                    PeerMessage::Resolve {
-                        hold,
-                        posted_at: Some(posted_at),
-                    },
-                );
-                Ok(Receipt {
-                    posted_at,
-                    duplicate: false,
-                })
+        let result = vote.map(|()| {
+            let (_, posted_at) = self.write(Record::Committed { hold });
+            Receipt {
+                posted_at,
+                duplicate: false,
             }
-            Err(reject) => {
-                self.write(Record::Aborted { hold });
-                Err(reject)
-            }
-        };
+        });
+        if result.is_err() {
+            self.write(Record::Aborted { hold });
+        }
+        // A shard that voted no has nothing to release, but one that asked is waiting for this.
+        self.send(
+            transfer.credit.shard(self.shard_count),
+            PeerMessage::Resolve {
+                hold,
+                posted_at: result.ok().map(|r| r.posted_at),
+            },
+        );
         for (i, to) in self.waiting.remove(&hold).into_iter().flatten().enumerate() {
             let result = result.map(|r| Receipt {
                 duplicate: i > 0,
@@ -422,6 +424,36 @@ impl<S: Storage, T> Shard<S, T> {
     #[cfg(test)]
     pub fn state(&self) -> &State {
         &self.state
+    }
+}
+
+/// Finishes everything a crash interrupted, for shards that are all in this process. On failure,
+/// also returns the position of the shard that failed.
+pub(crate) fn recover_all<S: Storage, T>(
+    shards: &mut [Shard<S, T>],
+) -> Result<(), (usize, LogError)> {
+    let mut inboxes: Vec<Vec<Input<T>>> = shards.iter().map(|_| Vec::new()).collect();
+    for (i, shard) in shards.iter_mut().enumerate() {
+        let outputs = shard.recover().map_err(|e| (i, e))?;
+        post_messages(shard.id, outputs, &mut inboxes);
+    }
+    // Each shard handles all its messages with one sync per round.
+    while inboxes.iter().any(|inbox| !inbox.is_empty()) {
+        for (i, shard) in shards.iter_mut().enumerate() {
+            let inputs = std::mem::take(&mut inboxes[i]);
+            let outputs = shard.step(inputs, 0).map_err(|e| (i, e))?;
+            post_messages(shard.id, outputs, &mut inboxes);
+        }
+    }
+    Ok(())
+}
+
+fn post_messages<T>(from: ShardId, outputs: Vec<Output<T>>, inboxes: &mut [Vec<Input<T>>]) {
+    for output in outputs {
+        // No client has asked for anything during recovery, so there are no replies.
+        if let Output::Send { to, at, message } = output {
+            inboxes[to.0 as usize].push(Input::Peer { from, at, message });
+        }
     }
 }
 

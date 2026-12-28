@@ -4,6 +4,7 @@
 //! crash can only damage the last frame, and nobody has been told about that frame yet. Recovery
 //! drops a damaged last frame and refuses to open a log that is damaged anywhere else.
 
+use std::fmt;
 use std::io;
 
 use crate::record::{Entry, Lsn};
@@ -28,6 +29,15 @@ const EPOCH: u64 = 1;
 pub(crate) enum LogError {
     Io(io::Error),
     Corrupt(String),
+}
+
+impl fmt::Display for LogError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "I/O error: {e}"),
+            Self::Corrupt(detail) => write!(f, "corrupt log: {detail}"),
+        }
+    }
 }
 
 impl From<io::Error> for LogError {
@@ -78,6 +88,8 @@ impl LogIdentity {
 
 struct FrameHeader {
     payload_len: usize,
+    epoch: u64,
+    reserved: u16,
     shard: ShardId,
     first_lsn: Lsn,
     count: u32,
@@ -90,6 +102,8 @@ impl FrameHeader {
         let payload_len = u32_at(h, 4) as usize;
         (h[..4] == FRAME_MAGIC && payload_len <= MAX_PAYLOAD).then(|| Self {
             payload_len,
+            epoch: u64_at(h, 8),
+            reserved: u16::from_le_bytes([h[34], h[35]]),
             first_lsn: u64_at(h, 16),
             count: u32_at(h, 24),
             prev_crc: u32_at(h, 28),
@@ -101,6 +115,7 @@ impl FrameHeader {
 
 pub(crate) struct Log<S> {
     storage: S,
+    database: u128,
     shard: ShardId,
     next_lsn: Lsn,
     /// Checksum of the last frame. Each frame stores its predecessor's, which chains them.
@@ -139,6 +154,7 @@ impl<S: Storage> Log<S> {
 
         let mut log = Self {
             storage,
+            database: identity.database,
             shard: identity.shard,
             next_lsn: 1,
             last_crc: u32_at(&header, 32),
@@ -182,7 +198,7 @@ impl<S: Storage> Log<S> {
             offset + FRAME_HEADER_LEN as u64,
             &mut frame[FRAME_HEADER_LEN..],
         )?;
-        Ok((frame_crc(frame) == header.crc).then_some(header))
+        Ok((self.frame_crc(frame) == header.crc).then_some(header))
     }
 
     fn replay_frame(
@@ -193,6 +209,9 @@ impl<S: Storage> Log<S> {
         replay: &mut impl FnMut(Lsn, &Entry) -> Result<(), String>,
     ) -> Result<(), LogError> {
         let corrupt = |what: String| LogError::Corrupt(format!("frame at byte {offset}: {what}"));
+        if header.epoch != EPOCH || header.reserved != 0 || header.count == 0 {
+            return Err(corrupt("its header has unsupported values".into()));
+        }
         if header.shard != self.shard {
             return Err(corrupt("it belongs to another shard".into()));
         }
@@ -234,7 +253,10 @@ impl<S: Storage> Log<S> {
             }
             if let Some(header) = FrameHeader::parse(rest)
                 && let Some(frame) = rest.get(..FRAME_HEADER_LEN + header.payload_len)
-                && frame_crc(frame) == header.crc
+                && self.frame_crc(frame) == header.crc
+                && header.shard == self.shard
+                && header.first_lsn > self.next_lsn
+                && header.count > 0
             {
                 return Err(corrupt());
             }
@@ -272,7 +294,7 @@ impl<S: Storage> Log<S> {
             frame[28..32].copy_from_slice(&self.last_crc.to_le_bytes());
             // Names the owner of the frame, so that shards can share one log later.
             frame[32..34].copy_from_slice(&self.shard.0.to_le_bytes());
-            let crc = frame_crc(&frame);
+            let crc = self.frame_crc(&frame);
             frame[CRC_AT..FRAME_HEADER_LEN].copy_from_slice(&crc.to_le_bytes());
 
             self.storage.append(&frame)?;
@@ -283,14 +305,18 @@ impl<S: Storage> Log<S> {
         }
         Ok(())
     }
-}
 
-/// Covers the frame except for the checksum field itself.
-fn frame_crc(frame: &[u8]) -> u32 {
-    let mut hasher = crc32fast::Hasher::new();
-    hasher.update(&frame[..CRC_AT]);
-    hasher.update(&frame[FRAME_HEADER_LEN..]);
-    hasher.finalize()
+    /// Covers the frame except for the checksum field itself, preceded by the database id.
+    ///
+    /// The id is random and never shown to clients. Without it, a client could hide a complete
+    /// frame inside a transfer's fields, and recovery would mistake it for real history.
+    fn frame_crc(&self, frame: &[u8]) -> u32 {
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&self.database.to_le_bytes());
+        hasher.update(&frame[..CRC_AT]);
+        hasher.update(&frame[FRAME_HEADER_LEN..]);
+        hasher.finalize()
+    }
 }
 
 fn u32_at(b: &[u8], at: usize) -> u32 {
@@ -419,5 +445,70 @@ mod tests {
         let entries: Vec<_> = (1..=20_000).map(|at| Entry { at, record }).collect();
         log.append(&entries).unwrap();
         assert_eq!(open(disk.bytes()).unwrap().0.len(), 20_000);
+    }
+
+    /// Rewrites a header field of the last frame and fixes its checksum.
+    fn with_last_header(at: usize, value: &[u8]) -> Vec<u8> {
+        let (mut bytes, ends) = sample();
+        let start = ends[2];
+        bytes[start + at..start + at + value.len()].copy_from_slice(value);
+        let log = Log::open(MemDisk::with_bytes(sample().0), &ID, |_, _| Ok(())).unwrap();
+        let crc = log.frame_crc(&bytes[start..]);
+        bytes[start + CRC_AT..start + FRAME_HEADER_LEN].copy_from_slice(&crc.to_le_bytes());
+        bytes
+    }
+
+    /// An intact frame from a future version must be refused, not cut off as torn.
+    #[test]
+    fn unsupported_header_values_are_refused() {
+        assert!(open(with_last_header(8, &EPOCH.to_le_bytes())).is_ok());
+        for bytes in [
+            with_last_header(8, &2u64.to_le_bytes()),
+            with_last_header(24, &0u32.to_le_bytes()),
+            with_last_header(34, &1u16.to_le_bytes()),
+        ] {
+            assert!(matches!(open(bytes), Err(LogError::Corrupt(_))));
+        }
+    }
+
+    /// A client chooses 64 bytes of each transfer, which is enough for a whole small frame.
+    #[test]
+    fn a_frame_hidden_in_a_transfer_is_not_mistaken_for_history() {
+        let mut payload = Vec::new();
+        entry(1).encode(&mut payload);
+        for payload in [Vec::new(), payload] {
+            let mut fake = vec![0; FRAME_HEADER_LEN];
+            fake[0..4].copy_from_slice(&FRAME_MAGIC);
+            fake[4..8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            fake[8..16].copy_from_slice(&EPOCH.to_le_bytes());
+            fake[16..24].copy_from_slice(&1_000u64.to_le_bytes());
+            fake[24..28].copy_from_slice(&u32::from(!payload.is_empty()).to_le_bytes());
+            fake[32..34].copy_from_slice(&ID.shard.0.to_le_bytes());
+            fake.extend(&payload);
+            // The best a client can do, because it doesn't know the database id.
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(&fake[..CRC_AT]);
+            hasher.update(&fake[FRAME_HEADER_LEN..]);
+            fake[CRC_AT..FRAME_HEADER_LEN].copy_from_slice(&hasher.finalize().to_le_bytes());
+            assert!(fake.len() <= 64);
+            fake.resize(64, 0);
+
+            let field = |i: usize| u128::from_le_bytes(fake[i * 16..][..16].try_into().unwrap());
+            let transfer = crate::types::Transfer {
+                id: crate::types::TransferId(field(0)),
+                debit: crate::types::AccountId(field(1)),
+                credit: crate::types::AccountId(field(2)),
+                amount: field(3),
+            };
+            let (bytes, _) = sample();
+            let disk = MemDisk::with_bytes(bytes);
+            let mut log = Log::open(disk.clone(), &ID, |_, _| Ok(())).unwrap();
+            let record = Record::DebitHeld { transfer };
+            log.append(&[Entry { at: 9, record }, entry(10)]).unwrap();
+            let mut torn = disk.bytes();
+            assert!(torn.windows(64).any(|w| w == fake));
+            torn.pop();
+            assert_eq!(open(torn).unwrap().0.len(), 3);
+        }
     }
 }

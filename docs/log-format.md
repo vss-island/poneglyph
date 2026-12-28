@@ -32,12 +32,17 @@ has returned.
 | 4 | 4 | Payload length, at most 1 MiB |
 | 8 | 8 | Epoch, always 1 for now |
 | 16 | 8 | Position of the first record |
-| 24 | 4 | Number of records |
+| 24 | 4 | Number of records, at least 1 |
 | 28 | 4 | Checksum of the previous frame, or of the file header |
 | 32 | 2 | Shard number |
 | 34 | 2 | Zero |
-| 36 | 4 | Checksum of bytes 0 to 35 and the payload |
+| 36 | 4 | Checksum of the database id, bytes 0 to 35 and the payload |
 | 40 | | Payload |
+
+The checksum includes the database id because clients choose most bytes of a transfer. Without it,
+they could hide a complete frame in one and make recovery take it for real history.
+
+An intact frame with an unknown epoch, a count of 0 or bytes 34 and 35 set is refused.
 
 A record's position is a count that starts at 1 for each shard. It is not a byte offset, so it stays
 the same if a log is trimmed, moved or merged with others.

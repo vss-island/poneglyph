@@ -7,7 +7,7 @@ use std::sync::mpsc::channel;
 
 use crate::actor::{ActorSystem, ReplyTo};
 use crate::log::{FILE_HEADER_LEN, Log, LogError, LogIdentity};
-use crate::shard::{Request, Response, Shard};
+use crate::shard::{Request, Response, Shard, recover_all};
 use crate::storage::sync_dir;
 use crate::types::{
     Account, AccountBalance, AccountId, Error, PostedTransfer, Receipt, Reject, ShardId,
@@ -45,19 +45,13 @@ impl Ledger {
             return Err(Error::AlreadyExists(dir.into()));
         }
 
+        refuse_existing_history(dir)?;
+
         let mut database = [0; 16];
         getrandom::fill(&mut database).map_err(io::Error::other)?;
         let database = u128::from_le_bytes(database);
         for shard in 0..shard_count {
             let path = log_path(dir, ShardId(shard));
-            // An empty log is left over from a crash during creation. Anything more is history
-            // whose manifest went missing, which must not be overwritten.
-            if fs::metadata(&path).is_ok_and(|m| m.len() > FILE_HEADER_LEN as u64) {
-                return Err(Error::Corrupt {
-                    path,
-                    detail: "it holds records, but the ledger's manifest is missing".into(),
-                });
-            }
             let mut file = File::create(&path)?;
             Log::create(
                 &mut file,
@@ -89,7 +83,7 @@ impl Ledger {
         Self::start(dir, lock)
     }
 
-    /// Opens an existing ledger and finishes anything a crash interrupted.
+    /// Opens an existing ledger. Anything that a crash interrupted is finished before this returns.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, Error> {
         let dir = dir.as_ref();
         if !manifest_path(dir).try_exists()? {
@@ -106,6 +100,13 @@ impl Ledger {
             .try_into()
             .map_err(|_| "it has the wrong size".to_string())
             .and_then(LogIdentity::decode)
+            .and_then(|m| {
+                if m.shard == MANIFEST_SHARD && m.shard_count > 0 {
+                    Ok(m)
+                } else {
+                    Err("it is not a ledger's manifest".into())
+                }
+            })
             .map_err(|detail| Error::Corrupt { path, detail })?;
 
         // Open every log before starting any thread, so a damaged one leaves nothing running.
@@ -125,11 +126,10 @@ impl Ledger {
                 }
                 other => other?,
             };
-            shards.push(Shard::open(file, &identity).map_err(|e| match e {
-                LogError::Io(e) => Error::Io(e),
-                LogError::Corrupt(detail) => Error::Corrupt { path, detail },
-            })?);
+            shards.push(Shard::open(file, &identity).map_err(|e| log_error(path, e))?);
         }
+        recover_all(&mut shards)
+            .map_err(|(i, e)| log_error(log_path(dir, ShardId(i as u16)), e))?;
 
         Ok(Self {
             actors: ActorSystem::start(shards)?,
@@ -166,11 +166,8 @@ impl Ledger {
     /// in the order of `transfers`, and one that fails does not stop the others.
     pub fn transfer_many(&self, transfers: &[Transfer]) -> Vec<Result<Receipt, Error>> {
         let (channel, replies) = channel();
-        // Until a reply arrives, the outcome is unknown.
-        let mut results: Vec<Result<Receipt, Error>> = transfers
-            .iter()
-            .map(|t| Err(Error::Unavailable(self.shard_of(t.debit))))
-            .collect();
+        let mut results: Vec<Option<Result<Receipt, Error>>> =
+            transfers.iter().map(|_| None).collect();
         for (index, transfer) in transfers.iter().enumerate() {
             let reply_to = ReplyTo {
                 index,
@@ -185,12 +182,18 @@ impl Ledger {
         drop(channel);
         // Ends when every shard has replied or dropped its copy of the channel.
         for (index, response) in replies {
-            results[index] = match response {
+            results[index] = Some(match response {
                 Response::Transferred(result) => result.map_err(Error::Rejected),
                 other => unreachable!("{other:?}"),
-            };
+            });
         }
-        results
+        transfers
+            .iter()
+            .zip(results)
+            .map(|(t, result)| {
+                result.unwrap_or_else(|| Err(self.unavailable(self.shard_of(t.debit))))
+            })
+            .collect()
     }
 
     pub fn account(&self, id: AccountId) -> Result<Option<AccountBalance>, Error> {
@@ -230,8 +233,44 @@ impl Ledger {
             .request(shard, ReplyTo { index: 0, channel }, request);
         match replies.recv() {
             Ok((_, response)) => Ok(response),
-            Err(_) => Err(Error::Unavailable(shard)),
+            Err(_) => Err(self.unavailable(shard)),
         }
+    }
+
+    fn unavailable(&self, shard: ShardId) -> Error {
+        Error::Unavailable {
+            shard,
+            cause: self.actors.failure(shard),
+        }
+    }
+}
+
+/// Checks every log in `dir` before a new ledger touches any of them.
+///
+/// Logs without records are left over from a crash during creation. Anything more is history whose
+/// manifest went missing.
+fn refuse_existing_history(dir: &Path) -> Result<(), Error> {
+    for file in fs::read_dir(dir)? {
+        let file = file?;
+        let name = file.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("shard-")
+            && name.ends_with(".log")
+            && file.metadata()?.len() > FILE_HEADER_LEN as u64
+        {
+            return Err(Error::Corrupt {
+                path: file.path(),
+                detail: "it holds records, but the ledger's manifest is missing".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn log_error(path: PathBuf, e: LogError) -> Error {
+    match e {
+        LogError::Io(e) => Error::Io(e),
+        LogError::Corrupt(detail) => Error::Corrupt { path, detail },
     }
 }
 

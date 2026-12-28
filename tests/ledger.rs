@@ -79,7 +79,12 @@ fn transfers_survive_reopening() {
     assert!(second.posted_at > first.posted_at);
     drop(ledger); // Possibly before shard 3 has posted its credit.
 
+    // Opening finishes that, so there is nothing to wait for.
     let ledger = Ledger::open(dir.path()).unwrap();
+    assert_eq!(
+        ledger.account(id(3, 1)).unwrap().unwrap().credits_posted,
+        12
+    );
     for (transfer, receipt) in [(local, first), (cross, second)] {
         let again = ledger.transfer(transfer).unwrap();
         assert!(again.duplicate);
@@ -251,16 +256,27 @@ fn files_that_are_wrong_are_refused_and_left_alone() {
     refuse(&|d| {
         fs::copy(d.join("shard-00001.log"), d.join("shard-00000.log")).unwrap();
     });
+    refuse(&|d| {
+        // A valid file header, but of a log.
+        let log = fs::read(d.join("shard-00000.log")).unwrap();
+        fs::write(d.join("MANIFEST"), &log[..36]).unwrap();
+    });
     refuse(&|d| fs::write(d.join("MANIFEST"), "junk").unwrap());
 
     // Without its manifest, a ledger with history must not be created over.
     fs::remove_file(path.join("MANIFEST")).unwrap();
-    let before = fs::read(path.join("shard-00001.log")).unwrap();
-    assert!(matches!(
-        Ledger::create(path, 2),
-        Err(Error::Corrupt { .. })
-    ));
-    assert_eq!(fs::read(path.join("shard-00001.log")).unwrap(), before);
+    let read = |shard| fs::read(path.join(format!("shard-0000{shard}.log"))).unwrap();
+    let before = [read(0), read(1)];
+    assert_eq!(
+        before[0].len(),
+        36,
+        "shard 0 should be empty, to check that it is left alone"
+    );
+    for shard_count in [1, 2] {
+        let result = Ledger::create(path, shard_count);
+        assert!(matches!(result, Err(Error::Corrupt { .. })));
+        assert_eq!([read(0), read(1)], before);
+    }
 }
 
 #[test]
