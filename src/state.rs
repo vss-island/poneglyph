@@ -442,15 +442,9 @@ impl State {
         Ok(decoded(scan, entry::decode_transfer))
     }
 
-    /// The transfers whose id belongs to this shard, by id, and only those after `after`. Over all
-    /// shards, that is each transfer once.
-    pub fn own_transfers(
-        &self,
-        after: Option<TransferId>,
-    ) -> Result<impl Iterator<Item = Stored<PostedTransfer>>, StorageError> {
-        let is_own = |t: &PostedTransfer| t.transfer.id.shard(self.shard_count) == self.shard;
-        let transfers = self.transfers(after)?;
-        Ok(transfers.filter(move |t| t.as_ref().map_or(true, is_own)))
+    /// Whether a transfer's id belongs to this shard. Over all shards, that is each transfer once.
+    pub fn is_own(&self, transfer: &PostedTransfer) -> bool {
+        transfer.transfer.id.shard(self.shard_count) == self.shard
     }
 
     /// An account's transfers that were posted from `first` to `last`, both included, by time.

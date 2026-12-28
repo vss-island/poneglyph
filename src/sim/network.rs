@@ -240,7 +240,8 @@ impl Auditor {
                     assert_eq!(*accounts, want.collect(), "shard {shard} at {at}");
                 }
                 Found::Transfers(transfers) => {
-                    let want = state.own_transfers(None).unwrap().map(Result::unwrap);
+                    let want = state.transfers(None).unwrap().map(Result::unwrap);
+                    let want = want.filter(|t| state.is_own(t));
                     let want = want.filter(|t| t.posted_at <= *at).map(|t| t.transfer.id);
                     let want: Vec<_> = want.collect();
                     assert_eq!(*transfers, want, "transfers up to {at} on shard {shard}");
@@ -432,6 +433,35 @@ fn a_bad_network_and_single_restarts_do_no_harm() {
     // Guards against a change that quietly stops this from testing anything.
     assert!(restarts > 1_000 && lost > 10_000 && payments > 2_000);
     assert!(acknowledged > 10_000 && reads > 1_000 && snapshots > 15_000 && ends > 5_000);
+}
+
+/// A shard can have many transfers whose ids belong to others, such as those to a bank.
+#[test]
+fn a_scan_also_pauses_between_transfers_that_do_not_count() {
+    const COUNT: u128 = 50;
+    let mut c = Cluster::new(1, 2);
+    for local in 0..COUNT {
+        c.submit(one(Transfer {
+            id: transfer_id(0, 100 + local),
+            debit: account(0, 0),
+            credit: account(1, 0),
+            amount: 1,
+        }));
+    }
+    c.drain();
+    for (shard, want) in [(0, COUNT as usize), (1, 0)] {
+        let state = c.shards[shard].state();
+        let mut scan = Running::new(Arc::new(Scan::transfers(u64::MAX - 1)));
+        let mut pauses = 0;
+        let part = loop {
+            match scan.run(state, &Pace::rows(1)) {
+                Some(part) => break part.unwrap(),
+                None => pauses += 1,
+            }
+        };
+        assert_eq!(part.into_values().len(), want);
+        assert_eq!(pauses, COUNT, "on shard {shard}");
+    }
 }
 
 /// A client can hear that money has arrived before the account's shard does.

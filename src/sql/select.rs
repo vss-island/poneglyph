@@ -778,10 +778,12 @@ impl Scan {
                     Seen::Transfers(id) => Some(*id),
                     _ => None,
                 };
-                // A transfer is stored on up to three shards, and counts only on that of its id.
-                for transfer in state.own_transfers(after)? {
+                // A transfer is stored on up to three shards, and counts only on that of its id. The
+                // others take time too, and there can be many in a row.
+                for transfer in state.transfers(after)? {
                     let transfer = transfer?;
-                    if transfer.posted_at <= at
+                    if state.is_own(&transfer)
+                        && transfer.posted_at <= at
                         && part.add(&|i| transfer_column(&transfer, i))?.is_full()
                     {
                         return Ok(Step::Full);
@@ -1003,8 +1005,11 @@ impl<S: Deref<Target = Select>> Part<S> {
         self.rows.len()
     }
 
+    /// The rows are in no order yet. [`merge`] sorts them, because a shard can't pause meanwhile.
     pub fn finish(mut self) -> PartResult {
-        sort(&self.select.order, &mut self.rows, self.needed);
+        if self.needed.is_some_and(|n| self.rows.len() > n) {
+            sort(&self.select.order, &mut self.rows, self.needed);
+        }
         PartResult {
             rows: self.rows,
             groups: self.groups,
