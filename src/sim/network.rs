@@ -335,11 +335,42 @@ impl Cluster {
     /// Returns whether there was a record in it.
     pub fn replace(&mut self, shard: usize) -> bool {
         let len = self.disks[shard].bytes().len();
+        let told = Arc::new(AtomicBool::new(false));
         let result = match self.recovered[shard] {
-            true => self.handle(shard, 5),
+            true => {
+                let told = told.clone();
+                let tell = move || told.store(true, Ordering::Relaxed);
+                let question = match self.rng.below(3) {
+                    0 => Input::Clock(Box::new(move |_| tell())),
+                    1 => Input::End {
+                        at: 0,
+                        tell: Box::new(move |_| tell()),
+                    },
+                    _ => Input::Read {
+                        scope: Scope::Unsettled,
+                        run: Box::new(move |_, _| {
+                            tell();
+                            None
+                        }),
+                    },
+                };
+                self.inboxes[shard].push_front(question);
+                self.handle(shard, 6)
+            }
             false => self.shards[shard].recover(),
         };
+        // While a shard waits for the confirmation, the store can finish what it has. So if it had
+        // got anything of this batch, it would be ahead of the log now, and couldn't be opened.
+        while result.is_ok() && self.shards[shard].has_work() {
+            if self.shards[shard].work().is_err() {
+                break;
+            }
+        }
         let has_records = result.is_ok() && self.disks[shard].bytes().len() > len;
+        assert!(
+            !told.load(Ordering::Relaxed),
+            "it answered before the confirmation"
+        );
         self.disks[shard].cut(len);
         self.epochs[shard] += 1;
         self.restart(shard);

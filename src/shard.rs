@@ -273,6 +273,8 @@ pub(crate) struct Shard<S, T> {
     is_unconfirmed: bool,
     /// Reads that run once the batch is confirmed, because they may see its records.
     ready: Vec<ReadFn>,
+    /// Reads that fail once the batch is confirmed, because they need a shard that has stopped.
+    failed: Vec<(ReadFn, ShardId)>,
     /// Reads that have paused. They take turns.
     paused: VecDeque<Rest>,
     /// How long a read may take before it has to pause for the first time.
@@ -487,6 +489,7 @@ impl<S: Storage, T> Shard<S, T> {
             pending: HashMap::new(),
             is_unconfirmed: false,
             ready: Vec::new(),
+            failed: Vec::new(),
             paused: VecDeque::new(),
             first_pace: || Pace::time(READING_TIME),
             times: Vec::new(),
@@ -616,6 +619,9 @@ impl<S: Storage, T> Shard<S, T> {
         }
         for tell in std::mem::take(&mut self.ends) {
             tell(self.log.position());
+        }
+        for (read, stopped) in std::mem::take(&mut self.failed) {
+            read(Err(stopped), &Pace::to_the_end());
         }
         for read in std::mem::take(&mut self.ready) {
             self.read(read, &(self.first_pace)());
@@ -1047,7 +1053,7 @@ impl<S: Storage, T> Shard<S, T> {
             match waiter {
                 Waiter::Read(id) => {
                     if let Some((_, read)) = self.waiting_reads.remove(&id) {
-                        read(Err(peer), &Pace::to_the_end());
+                        self.failed.push((read, peer));
                     }
                 }
                 Waiter::Part(attempt) => {
@@ -1119,7 +1125,7 @@ impl<S: Storage, T> Shard<S, T> {
             .iter()
             .find(|a| self.stopped_peers.contains(&a.coordinator))
         {
-            run(Err(stopped.coordinator), &Pace::to_the_end());
+            self.failed.push((run, stopped.coordinator));
             return Ok(());
         }
         if holds.is_empty() {
