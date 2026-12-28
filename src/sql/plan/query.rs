@@ -1,0 +1,332 @@
+//! SELECT: its output, grouping and order.
+
+use std::ops::ControlFlow;
+
+use sqlparser::ast::{self, Expr as Ast, SelectItem, SetExpr};
+
+use super::from::{plan_from, qualified};
+use super::{GroupPlan, Order, OutputColumn, Select, SortKey, blank_query, unsupported_clause};
+use crate::sql::bind::{
+    Binder, Grouping, Item, NamedTable, Scope, aggregate_kind, column_type, name_of, split_name,
+};
+use crate::sql::catalog::Catalog;
+use crate::sql::error::{SqlError, code};
+use crate::sql::value::Type;
+
+pub(super) fn plan_query(
+    query: &ast::Query,
+    catalog: &Catalog,
+    params: &mut Vec<Option<Type>>,
+) -> Result<Select, SqlError> {
+    let select = match &*query.body {
+        SetExpr::Select(select) => select,
+        SetExpr::Values(_) => return Err(SqlError::unsupported("VALUES outside INSERT")),
+        SetExpr::SetOperation { op, .. } => return Err(SqlError::unsupported(op)),
+        _ => return Err(unsupported_clause(query)),
+    };
+    if query.with.is_some() {
+        return Err(SqlError::unsupported("WITH"));
+    }
+    if let Some(lock) = query.locks.first() {
+        return Err(SqlError::unsupported(format!("SELECT {lock}")).hint(
+            "Rows are never locked. If one that a transaction changes has changed since it was read, \
+             COMMIT fails.",
+        ));
+    }
+    // ALL is what happens without DISTINCT.
+    if !matches!(select.distinct, None | Some(ast::Distinct::All)) {
+        return Err(SqlError::unsupported("SELECT DISTINCT").hint("Use GROUP BY."));
+    }
+    let mut understood = blank_query("SELECT 1");
+    understood.order_by.clone_from(&query.order_by);
+    understood.limit_clause.clone_from(&query.limit_clause);
+    if let SetExpr::Select(s) = &mut *understood.body {
+        s.distinct.clone_from(&select.distinct);
+        s.projection.clone_from(&select.projection);
+        s.from.clone_from(&select.from);
+        s.selection.clone_from(&select.selection);
+        s.group_by.clone_from(&select.group_by);
+        s.having.clone_from(&select.having);
+    }
+    if understood != *query {
+        return Err(unsupported_clause(query));
+    }
+
+    let (tables, joined, scope) = plan_from(&select.from, catalog, params)?;
+    let mut binder = Binder {
+        params,
+        scope,
+        grouping: None,
+    };
+    let filter = select.selection.as_ref();
+    let filter = filter
+        .map(|e| binder.bind_condition(e, "WHERE"))
+        .transpose()?;
+
+    let items = expand_wildcards(&select.projection, &binder)?;
+    let order = match &query.order_by {
+        None => &[][..],
+        Some(ast::OrderBy {
+            kind: ast::OrderByKind::Expressions(list),
+            interpolate: None,
+        }) => list,
+        Some(order) => return Err(SqlError::unsupported(order)),
+    };
+    let ast::GroupByExpr::Expressions(group_by, modifiers) = &select.group_by else {
+        return Err(SqlError::unsupported("GROUP BY ALL"));
+    };
+    if !modifiers.is_empty() {
+        return Err(unsupported_clause(query));
+    }
+    let grouped = !group_by.is_empty()
+        || select.having.is_some()
+        || items.iter().any(|(e, _)| has_aggregate(e))
+        || order.iter().any(|o| has_aggregate(&o.expr));
+    if grouped {
+        let mut keys = Vec::new();
+        for e in group_by {
+            let e = match position(e, items.len(), "GROUP BY")? {
+                Some(index) => &items[index].0,
+                None => output_alias(e, &items, &binder).unwrap_or(e),
+            };
+            let mut key = binder.bind(e)?;
+            let (expr, ty) = binder.bind_output(e)?;
+            (key.expr, key.ty) = (expr, Some(ty));
+            keys.push(key);
+        }
+        binder.grouping = Some(Grouping {
+            keys,
+            aggregates: Vec::new(),
+        });
+    }
+
+    let mut output = Vec::new();
+    let mut columns = Vec::new();
+    for (e, name) in &items {
+        let (expr, ty) = binder.bind_output(e)?;
+        output.push(expr);
+        columns.push(OutputColumn {
+            name: name.clone(),
+            ty,
+        });
+    }
+    let having = select.having.as_ref();
+    let having = having
+        .map(|e| binder.bind_condition(e, "HAVING"))
+        .transpose()?;
+    let mut orders = Vec::new();
+    for o in order {
+        let alias = match &o.expr {
+            Ast::Identifier(name) => {
+                let name = name_of(name);
+                let mut same = (0..columns.len()).filter(|i| columns[*i].name == name);
+                let first = same.next();
+                if first.is_some_and(|first| same.any(|i| output[i] != output[first])) {
+                    let message = format!("ORDER BY \"{name}\" is ambiguous");
+                    return Err(SqlError::new(code::AMBIGUOUS, message));
+                }
+                first
+            }
+            _ => None,
+        };
+        let by = match alias.or(position(&o.expr, output.len(), "ORDER BY")?) {
+            Some(index) => SortKey::Output(index),
+            None => {
+                let expr = binder.bind_output(&o.expr)?.0;
+                match output.iter().position(|e| *e == expr) {
+                    Some(index) => SortKey::Output(index),
+                    None => SortKey::Expr(expr),
+                }
+            }
+        };
+        let descending = match &o.options.sort {
+            None | Some(ast::OrderBySort::Asc) => false,
+            Some(ast::OrderBySort::Desc) => true,
+            Some(_) => return Err(SqlError::unsupported(o)),
+        };
+        if o.with_fill.is_some() {
+            return Err(SqlError::unsupported(o));
+        }
+        orders.push(Order {
+            by,
+            descending,
+            nulls_first: o.options.nulls_first.unwrap_or(descending),
+        });
+    }
+    let grouping = binder.grouping.take().map(|g| GroupPlan {
+        keys: g.keys.into_iter().map(|k| k.expr).collect(),
+        aggregates: g.aggregates,
+    });
+
+    let (limit, offset) = match &query.limit_clause {
+        None => (None, None),
+        Some(ast::LimitClause::LimitOffset {
+            limit,
+            offset,
+            limit_by,
+        }) if limit_by.is_empty() => (limit.as_ref(), offset.as_ref().map(|o| &o.value)),
+        Some(limit) => return Err(SqlError::unsupported(limit)),
+    };
+    binder.scope = Scope::default(); // A limit can't depend on a row.
+    let mut count = |e| {
+        let bound = binder.bind(e)?;
+        binder.convert(bound, Type::Int8, true) // Rounds, as Postgres does.
+    };
+    let limit = limit.map(&mut count).transpose()?;
+    let offset = offset.map(&mut count).transpose()?;
+    Ok(Select {
+        tables,
+        joined,
+        filter,
+        grouping,
+        having,
+        output,
+        columns,
+        order: orders,
+        limit,
+        offset,
+    })
+}
+
+/// The most columns of a result, as in Postgres. The protocol counts them in 16 bits.
+pub(super) const MAX_OUTPUT: usize = 1_664;
+
+/// Replaces `*` with the columns it stands for, and names every column.
+pub(super) fn expand_wildcards(
+    items: &[SelectItem],
+    binder: &Binder,
+) -> Result<Vec<(Ast, String)>, SqlError> {
+    let mut result = Vec::new();
+    for item in items {
+        if result.len() > MAX_OUTPUT {
+            break; // The rest would only take memory.
+        }
+        let wildcard = match item {
+            SelectItem::UnnamedExpr(e) => {
+                result.push((e.clone(), column_name(e)));
+                continue;
+            }
+            SelectItem::ExprWithAlias { expr, alias } => {
+                result.push((expr.clone(), name_of(alias)));
+                continue;
+            }
+            SelectItem::Wildcard(options)
+            | SelectItem::QualifiedWildcard(
+                ast::SelectItemQualifiedWildcardKind::ObjectName(_),
+                options,
+            ) => options,
+            _ => return Err(SqlError::unsupported(item)),
+        };
+        if *wildcard != ast::WildcardAdditionalOptions::default() {
+            return Err(SqlError::unsupported(item));
+        }
+        let add = |result: &mut Vec<_>, t: &NamedTable, item: Option<&Item>| {
+            for (c, position) in t.table.columns().iter().zip(t.first..) {
+                if item.is_none_or(|item| !item.is_hidden(position)) {
+                    result.push((qualified(&t.name, &c.name), c.name.clone()));
+                }
+            }
+        };
+        if let SelectItem::QualifiedWildcard(
+            ast::SelectItemQualifiedWildcardKind::ObjectName(name),
+            _,
+        ) = item
+        {
+            let (schema, name) = split_name(name)?;
+            add(&mut result, binder.table(schema.as_deref(), &name)?, None);
+            continue;
+        }
+        if binder.scope.items.is_empty() {
+            let message = "SELECT * with no tables specified is not valid";
+            return Err(SqlError::new(code::SYNTAX, message));
+        }
+        for item in &binder.scope.items {
+            let merged = item.merged.iter();
+            result.extend(merged.map(|m| (m.value.clone(), m.name.clone())));
+            for table in &item.tables {
+                add(&mut result, table, Some(item));
+            }
+        }
+    }
+    if result.len() > MAX_OUTPUT {
+        let message = format!("a result can have at most {MAX_OUTPUT} columns");
+        return Err(SqlError::new(code::TOO_MANY_COLUMNS, message));
+    }
+    Ok(result)
+}
+
+/// The name that Postgres gives to a column without an alias.
+fn column_name(e: &Ast) -> String {
+    let own = own_name(e);
+    own.or_else(|| weak_name(e)).unwrap_or("?column?".into())
+}
+
+/// The name of a column or function, also from inside a cast or CASE.
+fn own_name(e: &Ast) -> Option<String> {
+    match e {
+        Ast::Identifier(name) => Some(name_of(name)),
+        Ast::CompoundIdentifier(parts) => parts.last().map(name_of),
+        Ast::Function(f) => split_name(&f.name).ok().map(|(_, name)| name),
+        Ast::Nested(e) | Ast::Cast { expr: e, .. } => own_name(e),
+        Ast::Case { else_result, .. } => own_name(else_result.as_ref()?),
+        _ => None,
+    }
+}
+
+/// The name for a cast or CASE that has nothing better inside.
+fn weak_name(e: &Ast) -> Option<String> {
+    let ty = match e {
+        Ast::Nested(e) => return weak_name(e),
+        Ast::Case { .. } => return Some("case".into()),
+        Ast::Cast { data_type, .. } => data_type,
+        Ast::TypedString(s) => &s.data_type,
+        _ => return None,
+    };
+    let name = match column_type(ty).ok()?.0 {
+        Type::Bool => "bool",
+        Type::Int2 => "int2",
+        Type::Int4 => "int4",
+        Type::Int8 => "int8",
+        Type::Timestamptz => "timestamptz",
+        Type::Text if *ty != ast::DataType::Text => "varchar",
+        ty => ty.name(),
+    };
+    Some(name.into())
+}
+
+fn has_aggregate(e: &Ast) -> bool {
+    let found = ast::visit_expressions(e, |e| match e {
+        Ast::Function(f) if aggregate_kind(&f.name).is_some() => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    });
+    found.is_break()
+}
+
+/// Reads the number of an output column, such as in `ORDER BY 2`. Returns its index.
+fn position(e: &Ast, count: usize, clause: &str) -> Result<Option<usize>, SqlError> {
+    let Ast::Value(value) = e else {
+        return Ok(None);
+    };
+    let ast::Value::Number(text, _) = &value.value else {
+        return Ok(None);
+    };
+    match text.parse::<usize>() {
+        Ok(n) if (1..=count).contains(&n) => Ok(Some(n - 1)),
+        _ => {
+            let message = format!("{clause} position {text} is not in select list");
+            Err(SqlError::new(code::BAD_REFERENCE, message))
+        }
+    }
+}
+
+/// The expression behind an alias in `GROUP BY`. A column of the table with that name goes first.
+fn output_alias<'a>(e: &Ast, items: &'a [(Ast, String)], binder: &Binder) -> Option<&'a Ast> {
+    let Ast::Identifier(name) = e else {
+        return None;
+    };
+    let name = name_of(name);
+    if !matches!(binder.scope.find(&name), Ok(None)) {
+        return None;
+    }
+    items.iter().find(|(_, n)| *n == name).map(|(e, _)| e)
+}

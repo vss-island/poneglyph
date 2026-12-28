@@ -1,0 +1,243 @@
+//! CREATE TABLE.
+
+use std::sync::Arc;
+
+use sqlparser::ast::{self, ColumnOption, Expr as Ast, Statement as Sql, TableConstraint};
+
+use super::parse::parse;
+use super::{Plan, unsupported_clause};
+use crate::numbers::TableNumber;
+use crate::sql::bind::{Binder, Scope, column_type, name_of, split_name};
+use crate::sql::catalog::{Column, Default, Table};
+use crate::sql::error::{SqlError, code};
+use crate::sql::expr::{Expr, Function};
+use crate::sql::value::Value;
+
+/// The most columns of a table, as in Postgres.
+const MAX_COLUMNS: usize = 1_600;
+
+pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlError> {
+    let mut understood = match parse("CREATE TABLE t (a int)").map(|mut s| s.pop()) {
+        Ok(Some(Sql::CreateTable(create))) => create,
+        other => unreachable!("{other:?}"),
+    };
+    understood.name.clone_from(&create.name);
+    understood.columns.clone_from(&create.columns);
+    understood.constraints.clone_from(&create.constraints);
+    understood.partition_by.clone_from(&create.partition_by);
+    understood.if_not_exists = create.if_not_exists;
+    if understood != *create {
+        return Err(unsupported_clause(create));
+    }
+    let (schema, name) = split_name(&create.name)?;
+    if schema.as_deref().is_some_and(|s| s != "public") {
+        return Err(SqlError::unsupported("a schema other than public"));
+    }
+    check_name(&name)?;
+    let bad = |message: String| SqlError::new(code::BAD_TABLE, message);
+
+    if create.columns.len() > MAX_COLUMNS {
+        let message = format!("a table can have at most {MAX_COLUMNS} columns");
+        return Err(SqlError::new(code::TOO_MANY_COLUMNS, message));
+    }
+    let mut columns: Vec<Column> = Vec::new();
+    let mut keys: Vec<Vec<usize>> = Vec::new();
+    for def in &create.columns {
+        let column = name_of(&def.name);
+        check_name(&column)?;
+        if columns.iter().any(|c| c.name == column) {
+            let message = format!("column \"{column}\" specified more than once");
+            return Err(SqlError::new(code::DUPLICATE_COLUMN, message));
+        }
+        let (ty, limit) = column_type(&def.data_type)?;
+        let mut new = Column {
+            name: column,
+            ty,
+            limit,
+            not_null: false,
+            default: None,
+        };
+        let has = |wanted: fn(&ColumnOption) -> bool| {
+            def.options.iter().filter(|o| wanted(&o.option)).count()
+        };
+        let nulls = has(|o| matches!(o, ColumnOption::Null));
+        let not_nulls = has(|o| matches!(o, ColumnOption::NotNull | ColumnOption::PrimaryKey(_)));
+        if nulls > 0 && not_nulls > 0 {
+            let message = format!("conflicting NULL/NOT NULL for column \"{}\"", new.name);
+            return Err(SqlError::new(code::SYNTAX, message));
+        }
+        if has(|o| matches!(o, ColumnOption::Default(_))) > 1 {
+            let message = format!("multiple default values for column \"{}\"", new.name);
+            return Err(SqlError::new(code::SYNTAX, message));
+        }
+        for option in &def.options {
+            match &option.option {
+                ColumnOption::Null => {}
+                ColumnOption::NotNull => new.not_null = true,
+                ColumnOption::Default(e) => new.default = plan_default(e, &new)?,
+                ColumnOption::PrimaryKey(key) => {
+                    check_key(key)?;
+                    keys.push(vec![columns.len()]);
+                }
+                option => return Err(unsupported_constraint(option)),
+            }
+        }
+        columns.push(new);
+    }
+    for constraint in &create.constraints {
+        let TableConstraint::PrimaryKey(key) = constraint else {
+            return Err(unsupported_constraint(constraint));
+        };
+        check_key(key)?;
+        let mut indexes = Vec::new();
+        for column in &key.columns {
+            let Ast::Identifier(name) = &column.column.expr else {
+                return Err(unsupported_constraint(constraint));
+            };
+            let plain = column.operator_class.is_none()
+                && column.column.options == ast::OrderByOptions::default()
+                && column.column.with_fill.is_none();
+            if !plain {
+                return Err(unsupported_constraint(constraint));
+            }
+            let name = name_of(name);
+            let index = columns.iter().position(|c| c.name == name).ok_or_else(|| {
+                let message = format!("column \"{name}\" named in key does not exist");
+                SqlError::new(code::NO_COLUMN, message)
+            })?;
+            if indexes.contains(&index) {
+                let message = format!("column \"{name}\" appears twice in primary key constraint");
+                return Err(SqlError::new(code::DUPLICATE_COLUMN, message));
+            }
+            indexes.push(index);
+        }
+        keys.push(indexes);
+    }
+    let key = match keys.as_slice() {
+        [key] => key.clone(),
+        [] => {
+            return Err(bad(format!("table \"{name}\" needs a primary key"))
+                .hint("For example: id uuid PRIMARY KEY DEFAULT uuidv7()"));
+        }
+        _ => {
+            return Err(bad(format!(
+                "multiple primary keys for table \"{name}\" are not allowed"
+            )));
+        }
+    };
+    for index in &key {
+        columns[*index].not_null = true;
+    }
+    let placed_by = match &create.partition_by {
+        Some(e) => plan_partition(e, &columns, &key)?,
+        // So the rows with the same first column are together.
+        None => vec![key[0]],
+    };
+    Ok(Plan::CreateTable {
+        table: Arc::new(Table {
+            number: TableNumber::new(0), // The number is known once the table has been made.
+            name,
+            columns,
+            key,
+            placed_by: Some(placed_by),
+        }),
+        if_not_exists: create.if_not_exists,
+    })
+}
+
+/// The columns of `PARTITION BY HASH (…)`.
+fn plan_partition(e: &Ast, columns: &[Column], key: &[usize]) -> Result<Vec<usize>, SqlError> {
+    let other = || {
+        SqlError::unsupported(format!("PARTITION BY {e}"))
+            .hint("Use PARTITION BY HASH with columns of the primary key.")
+    };
+    let Ast::Function(f) = e else {
+        return Err(other());
+    };
+    let ast::FunctionArguments::List(list) = &f.args else {
+        return Err(other());
+    };
+    if !f.name.to_string().eq_ignore_ascii_case("hash") || list.args.is_empty() {
+        return Err(other());
+    }
+    let mut found = Vec::new();
+    for arg in &list.args {
+        let ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(Ast::Identifier(name))) = arg
+        else {
+            return Err(other());
+        };
+        let name = name_of(name);
+        let index = columns.iter().position(|c| c.name == name).ok_or_else(|| {
+            let message = format!("column \"{name}\" named in partition key does not exist");
+            SqlError::new(code::NO_COLUMN, message)
+        })?;
+        if !key.contains(&index) {
+            let message = "the primary key must include all columns of PARTITION BY";
+            return Err(SqlError::new(code::UNSUPPORTED, message));
+        }
+        if !found.contains(&index) {
+            found.push(index);
+        }
+    }
+    let mut plain = f.clone();
+    plain.args = ast::FunctionArguments::List(ast::FunctionArgumentList {
+        duplicate_treatment: None,
+        args: list.args.clone(),
+        clauses: Vec::new(),
+    });
+    (plain.over, plain.filter, plain.null_treatment) = (None, None, None);
+    plain.within_group.clear();
+    if plain != *f {
+        return Err(other());
+    }
+    Ok(found)
+}
+
+fn check_name(name: &str) -> Result<(), SqlError> {
+    if name.is_empty() || name.len() > 63 || name.contains('\0') {
+        let message = format!("the name \"{name}\" must have 1 to 63 bytes");
+        return Err(SqlError::new("42622", message));
+    }
+    Ok(())
+}
+
+fn check_key(key: &ast::PrimaryKeyConstraint) -> Result<(), SqlError> {
+    let plain = key.index_name.is_none()
+        && key.index_type.is_none()
+        && key.include.is_empty()
+        && key.index_options.is_empty()
+        && key.characteristics.is_none();
+    if plain {
+        Ok(())
+    } else {
+        Err(unsupported_constraint(key))
+    }
+}
+
+fn unsupported_constraint(constraint: &impl std::fmt::Display) -> SqlError {
+    SqlError::unsupported(format!("the constraint {constraint}"))
+        .hint("The constraints are PRIMARY KEY, NOT NULL and DEFAULT.")
+}
+
+fn plan_default(e: &Ast, column: &Column) -> Result<Option<Default>, SqlError> {
+    let mut params = Vec::new();
+    let mut binder = Binder {
+        params: &mut params,
+        scope: Scope::default(),
+        grouping: None,
+    };
+    let bound = binder.bind(e)?;
+    let expr = binder.convert(bound, column.ty, true)?;
+    Ok(Some(match expr {
+        Expr::Call(Function::Now, _) => Default::Now,
+        Expr::Call(Function::UuidV7, _) => Default::UuidV7,
+        Expr::Call(Function::UuidV4, _) => Default::UuidV4,
+        expr => match expr.constant() {
+            Some(value) => match column.check(value?)? {
+                Value::Null => return Ok(None),
+                value => Default::Constant(value),
+            },
+            None => return Err(SqlError::unsupported(format!("the default {e}"))),
+        },
+    }))
+}
