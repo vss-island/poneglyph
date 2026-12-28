@@ -6,7 +6,7 @@
 
 use std::io;
 
-use crate::record::{Entry, Lsn};
+use crate::record::{Entry, Lsn, Record};
 use crate::storage::{Storage, StorageError};
 use crate::types::ShardId;
 
@@ -92,7 +92,7 @@ impl FrameHeader {
 }
 
 /// A place between two frames of a log.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LogPosition {
     /// The byte where the next frame starts.
     pub offset: u64,
@@ -116,6 +116,15 @@ pub(crate) trait Replay {
     }
 }
 
+/// Only checks a log.
+pub(crate) struct Ignore;
+
+impl Replay for Ignore {
+    fn record(&mut self, _: Lsn, _: &Entry) -> Result<(), StorageError> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 impl<F: FnMut(Lsn, &Entry)> Replay for F {
     fn record(&mut self, lsn: Lsn, entry: &Entry) -> Result<(), StorageError> {
@@ -128,6 +137,8 @@ impl<F: FnMut(Lsn, &Entry)> Replay for F {
 pub(crate) struct Chain {
     database: u128,
     shard: ShardId,
+    /// Checksum of the file header, which the first frame follows.
+    header_crc: u32,
     position: LogPosition,
     /// That of the last frame, or 0 if that isn't known.
     epoch: u64,
@@ -143,18 +154,24 @@ pub(crate) struct Log<S> {
 impl Chain {
     /// Begins after `start`, or else with the first frame of the log.
     pub fn new(identity: &LogIdentity, start: Option<LogPosition>) -> Self {
-        let beginning = LogPosition {
+        let mut chain = Self {
+            database: identity.database,
+            shard: identity.shard,
+            header_crc: u32_at(&identity.encode(), 32),
+            position: LogPosition::default(),
+            epoch: 0,
+        };
+        chain.position = start.unwrap_or(chain.beginning());
+        chain
+    }
+
+    fn beginning(&self) -> LogPosition {
+        LogPosition {
             offset: FILE_HEADER_LEN as u64,
             last_frame: 0,
             next_lsn: 1,
-            last_crc: u32_at(&identity.encode(), 32),
+            last_crc: self.header_crc,
             last_at: 0,
-        };
-        Self {
-            database: identity.database,
-            shard: identity.shard,
-            position: start.unwrap_or(beginning),
-            epoch: 0,
         }
     }
 
@@ -343,7 +360,7 @@ impl<S: Storage> Log<S> {
 
     /// Reads the frame at `offset` into `frame`, or returns `None` if it is not intact.
     fn read_frame(
-        &mut self,
+        &self,
         offset: u64,
         len: u64,
         frame: &mut Vec<u8>,
@@ -403,6 +420,89 @@ impl<S: Storage> Log<S> {
         self.chain.position
     }
 
+    /// Goes on at the end of a log without reading it. `storage` gets only what is new.
+    pub fn continue_at(
+        storage: S,
+        identity: &LogIdentity,
+        position: LogPosition,
+        epoch: u64,
+    ) -> Self {
+        let mut chain = Chain::new(identity, Some(position));
+        chain.epoch = epoch;
+        Self {
+            storage,
+            chain,
+            epoch,
+        }
+    }
+
+    pub fn storage_mut(&mut self) -> &mut S {
+        &mut self.storage
+    }
+
+    /// The length and epoch of the frame that starts at this byte. Doesn't check the frame.
+    pub fn frame_at(&self, offset: u64) -> Result<(u64, u64), StorageError> {
+        let mut header = [0; FRAME_HEADER_LEN];
+        self.storage.read_exact_at(offset, &mut header)?;
+        let header = FrameHeader::parse(&header).ok_or_else(|| self.damaged(offset))?;
+        let len = FRAME_HEADER_LEN + header.payload_len;
+        Ok((len as u64, header.epoch))
+    }
+
+    /// The bytes of the frame that starts at this byte.
+    pub fn frame(&self, offset: u64) -> Result<Vec<u8>, StorageError> {
+        let mut frame = Vec::new();
+        let header = self.read_frame(offset, self.chain.position.offset, &mut frame)?;
+        header.ok_or_else(|| self.damaged(offset))?;
+        Ok(frame)
+    }
+
+    fn damaged(&self, offset: u64) -> StorageError {
+        StorageError::Corrupt(format!("the frame at byte {offset} is damaged"))
+    }
+
+    /// Adds a frame that another copy of this log has, if it belongs here.
+    pub fn append_frame(&mut self, frame: &[u8]) -> Result<(), StorageError> {
+        let end = self.chain.position.offset;
+        if self.chain.read(frame, &mut Ignore)? != Some(frame.len()) {
+            return Err(StorageError::Corrupt("a new frame isn't whole".into()));
+        }
+        self.epoch = self.chain.epoch;
+        Ok(self.write(end, frame)?)
+    }
+
+    /// The frame that begins the time of a leader. All copies make the same one.
+    pub fn leader_frame(&self, epoch: u64) -> Vec<u8> {
+        let at = self.chain.position.last_at + 1;
+        let record = Record::Leader;
+        self.encode_frame(&[Entry { at, record }], epoch).0
+    }
+
+    /// Cuts off everything after the frame that starts at `last_frame`, or all frames.
+    pub fn cut(&mut self, last_frame: Option<u64>) -> Result<(), StorageError> {
+        let mut chain = Chain {
+            position: self.chain.beginning(),
+            epoch: 0,
+            ..self.chain
+        };
+        if let Some(offset) = last_frame {
+            let frame = self.frame(offset)?;
+            let header = FrameHeader::parse(&frame).expect("it was checked");
+            chain.position = LogPosition {
+                offset,
+                next_lsn: header.first_lsn,
+                last_crc: header.prev_crc,
+                ..chain.position
+            };
+            chain.replay_frame(&header, &frame, &mut Ignore)?;
+        }
+        self.storage.truncate(chain.position.offset)?;
+        self.storage.sync()?;
+        self.epoch = chain.epoch.max(FIRST_EPOCH);
+        self.chain = chain;
+        Ok(())
+    }
+
     /// Writes the records and returns once they are on disk.
     ///
     /// After an error the log must not be used again: the operating system may have dropped the
@@ -411,39 +511,10 @@ impl<S: Storage> Log<S> {
     pub fn append(&mut self, entries: &[Entry]) -> io::Result<()> {
         let mut rest = entries;
         while !rest.is_empty() {
-            // Take as many entries as fit in one frame.
-            let mut frame = vec![0; FRAME_HEADER_LEN];
-            let mut count = 0;
-            for entry in rest {
-                let before = frame.len();
-                entry.encode(&mut frame);
-                if frame.len() - FRAME_HEADER_LEN > MAX_PAYLOAD {
-                    frame.truncate(before);
-                    break;
-                }
-                count += 1;
-            }
-            assert!(count > 0, "a record is larger than a frame");
+            let (frame, count) = self.encode_frame(rest, self.epoch);
             let chunk;
             (chunk, rest) = rest.split_at(count);
-            let payload_len = (frame.len() - FRAME_HEADER_LEN) as u32;
-            frame[0..4].copy_from_slice(&FRAME_MAGIC);
-            frame[4..8].copy_from_slice(&payload_len.to_le_bytes());
-            frame[8..16].copy_from_slice(&self.epoch.to_le_bytes());
-            frame[16..24].copy_from_slice(&self.chain.position.next_lsn.to_le_bytes());
-            frame[24..28].copy_from_slice(&(chunk.len() as u32).to_le_bytes());
-            frame[28..32].copy_from_slice(&self.chain.position.last_crc.to_le_bytes());
-            // Names the owner of the frame, so that shards can share one log later.
-            frame[32..34].copy_from_slice(&self.chain.shard.0.to_le_bytes());
-            let crc = self.chain.frame_crc(&frame);
-            frame[CRC_AT..FRAME_HEADER_LEN].copy_from_slice(&crc.to_le_bytes());
-
-            let written = self.storage.append(&frame);
-            if let Err(e) = written.and_then(|()| self.storage.sync()) {
-                // If this fails too, there is nothing left to try. The first error says more.
-                let _ = self.storage.truncate(self.chain.position.offset);
-                return Err(e);
-            }
+            self.write(self.chain.position.offset, &frame)?;
             let LogPosition {
                 offset, next_lsn, ..
             } = self.chain.position;
@@ -451,12 +522,49 @@ impl<S: Storage> Log<S> {
                 offset: offset + frame.len() as u64,
                 last_frame: offset,
                 next_lsn: next_lsn + chunk.len() as u64,
-                last_crc: crc,
+                last_crc: u32_at(&frame, CRC_AT),
                 last_at: chunk.last().expect("it is not empty").at,
             };
             self.chain.epoch = self.epoch;
         }
         Ok(())
+    }
+
+    /// Writes a frame at `end`, which is the end of the log.
+    fn write(&mut self, end: u64, frame: &[u8]) -> io::Result<()> {
+        let written = self.storage.append(frame);
+        written.and_then(|()| self.storage.sync()).inspect_err(|_| {
+            // If this fails too, there is nothing left to try. The first error says more.
+            let _ = self.storage.truncate(end);
+        })
+    }
+
+    /// Puts as many entries as fit into one frame, and returns how many these are.
+    fn encode_frame(&self, entries: &[Entry], epoch: u64) -> (Vec<u8>, usize) {
+        let mut frame = vec![0; FRAME_HEADER_LEN];
+        let mut count = 0;
+        for entry in entries {
+            let before = frame.len();
+            entry.encode(&mut frame);
+            if frame.len() - FRAME_HEADER_LEN > MAX_PAYLOAD {
+                frame.truncate(before);
+                break;
+            }
+            count += 1;
+        }
+        assert!(count > 0, "a record is larger than a frame");
+        let payload_len = (frame.len() - FRAME_HEADER_LEN) as u32;
+        frame[0..4].copy_from_slice(&FRAME_MAGIC);
+        frame[4..8].copy_from_slice(&payload_len.to_le_bytes());
+        frame[8..16].copy_from_slice(&epoch.to_le_bytes());
+        frame[16..24].copy_from_slice(&self.chain.position.next_lsn.to_le_bytes());
+        frame[24..28].copy_from_slice(&(count as u32).to_le_bytes());
+        frame[28..32].copy_from_slice(&self.chain.position.last_crc.to_le_bytes());
+        // Names the owner of the frame, so that shards can share one log later.
+        frame[32..34].copy_from_slice(&self.chain.shard.0.to_le_bytes());
+        let crc = self.chain.frame_crc(&frame);
+        frame[CRC_AT..FRAME_HEADER_LEN].copy_from_slice(&crc.to_le_bytes());
+        (frame, count)
     }
 }
 
@@ -471,7 +579,6 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::record::Record;
     use crate::sim::MemDisk;
 
     const ID: LogIdentity = LogIdentity {
