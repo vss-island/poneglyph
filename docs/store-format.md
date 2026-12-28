@@ -46,9 +46,9 @@ The state outside the runs is:
 - the highest ceiling in the log, or 0 (8)
 - the end of the highest range of attempts in the log, or 0 (8)
 - the tables: a count (4), then for each its name and definition as in the log, and its time (8)
-- the undecided transactions of which the log has a hold: a count (4), then for each its attempt (10), the number of participants
-  (2), the participants (2 each), the time when the coordinator started it (8), the time when this
-  shard held it (8), and its writes as in the log
+- the undecided transactions of which the log has a hold: a count (4), then for each its attempt (10),
+  the number of participants (2), the participants (2 each), the time when the coordinator started it
+  (8), the time when this shard held it (8), and its writes as in the log
 - the account history that isn't settled yet: a count (4), then for each entry the length (4) and
   bytes of its key and of its value, with zeros for the totals
 

@@ -127,7 +127,13 @@ impl Servers {
             servers.launch(node, &["--create"]);
         }
         for node in 0..count {
-            servers.ready(node).await;
+            // Nodes answer clients before they are connected to each other.
+            let client = servers.connect(node).await;
+            let start = Instant::now();
+            while let Err(e) = text(&client, "SELECT count(*) FROM accounts").await {
+                assert!(start.elapsed() < PATIENCE, "{e}");
+                sleep(Duration::from_millis(10)).await;
+            }
         }
         servers
     }
