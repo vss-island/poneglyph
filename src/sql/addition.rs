@@ -39,6 +39,14 @@ pub(crate) fn number(value: &Value) -> Option<BigDecimal> {
     }
 }
 
+/// The number in a value, if it is not much longer than others. That would make the sums slow.
+fn short_number(value: &Value) -> Option<BigDecimal> {
+    let n = number(value)?;
+    let is_short = n.digits() <= 2 * MAX_DIGITS as u64
+        && (-MAX_DIGITS..=MAX_DIGITS).contains(&n.fractional_digit_count());
+    is_short.then_some(n)
+}
+
 /// Reads all values of a stored row.
 pub(crate) fn load_row(mut stored: &[u8]) -> Option<Vec<Value>> {
     let mut row = Vec::new();
@@ -412,14 +420,10 @@ impl Sums<'_> {
         if !self.stays(e) {
             return None;
         }
-        let n = match e {
-            Expr::Const(value) => number(value)?,
-            _ => number(&self.eval(e)?)?,
-        };
-        // Every number that is much longer than others makes the sums slow.
-        let is_short = n.digits() <= 2 * MAX_DIGITS as u64
-            && (-MAX_DIGITS..=MAX_DIGITS).contains(&n.fractional_digit_count());
-        is_short.then_some(n)
+        match e {
+            Expr::Const(value) => short_number(value),
+            _ => short_number(&self.eval(e)?),
+        }
     }
 
     /// The number that an expression has for this row as long as nobody adds to it. If there is one, that
@@ -434,7 +438,7 @@ impl Sums<'_> {
                 return None;
             }
         }
-        let n = number(&self.eval(e)?)?;
+        let n = short_number(&self.eval(e)?)?;
         for index in columns {
             let now = number(&self.row[index])?;
             self.of(index)?.limit(Some(now.clone()), Some(now));
@@ -886,6 +890,16 @@ mod tests {
         assert!(!is_addition(
             compare(CompareOp::LessOrEqual, column(3), column(4)),
             Some(vec![(3, add(3, "1")), (4, add(4, "1"))])
+        ));
+        // A result that is much longer than the numbers in the columns.
+        let third = |n| Expr::Arith(ArithOp::Divide, number(n), column(3), Type::Numeric);
+        assert!(is_addition(
+            compare(CompareOp::GreaterOrEqual, column(4), third("1").into()),
+            good()
+        ));
+        assert!(!is_addition(
+            compare(CompareOp::GreaterOrEqual, column(4), third("1e-150").into()),
+            good()
         ));
         // The time of the row.
         assert!(!is_addition(
