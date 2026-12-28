@@ -207,7 +207,7 @@ impl Local {
                 self.node
             ));
         }
-        let difference = Duration::from_nanos(hello.now.abs_diff(now()));
+        let difference = hello.now.abs_diff(now());
         if difference > MAX_CLOCK_DIFFERENCE {
             return refuse(clocks_differ(difference));
         }
@@ -233,7 +233,7 @@ impl Local {
                 (None, None) => false,
             }
         };
-        if let Some(shard) = (0..self.cluster.shard_count).map(ShardId).find(is_wrong) {
+        if let Some(shard) = self.cluster.shard_count.shards().find(is_wrong) {
             let shard = shard.0;
             return refuse(format!(
                 "the nodes disagree about where the copies of shard {shard} are"
@@ -497,7 +497,7 @@ async fn receive(
     loop {
         match wire::read(&mut input).await? {
             Frame::Ping(there) => {
-                let difference = Duration::from_nanos(there.abs_diff(now()));
+                let difference = there.abs_diff(now());
                 if difference > MAX_CLOCK_DIFFERENCE {
                     return Err(refuse(&clocks_differ(difference)));
                 }
@@ -590,6 +590,7 @@ mod tests {
     use crate::cluster::moving::MoverThreads;
     use crate::cluster::node_file::NodeFile;
     use crate::log::LogIdentity;
+    use crate::numbers::{ShardCount, Time};
     use crate::record::Copies;
 
     /// Node 1 of two, without any shard.
@@ -597,7 +598,9 @@ mod tests {
         let cluster = Cluster::generate(&["a:1".into(), "b:1".into()], 2).unwrap();
         let cluster = Cluster::parse(&cluster).unwrap();
         let links = vec![Arc::new(Link::new(2))];
-        let actors = ActorSystem::start::<std::fs::File>(Vec::new(), 2, links).unwrap();
+        let actors =
+            ActorSystem::start::<std::fs::File>(Vec::new(), ShardCount::new(2).unwrap(), links)
+                .unwrap();
         let places = actors.places().clone();
         let dir = tempfile::tempdir().unwrap();
         let file = NodeFile::new(1, Vec::new()).unwrap();
@@ -605,7 +608,7 @@ mod tests {
         let identity = LogIdentity {
             database: 1,
             shard: ShardId(0),
-            shard_count: 2,
+            shard_count: ShardCount::new(2).unwrap(),
         };
         let threads = MoverThreads::start(file.clone(), identity, None, Arc::new(actors)).unwrap();
         let local = Local {
@@ -711,10 +714,13 @@ mod tests {
         type Change<'a> = &'a dyn Fn(&mut Hello);
         let wrong: [(Change, &str); 6] = [
             (&|h| h.database += 1, "different clusters"),
-            (&|h| h.shard_count += 1, "different clusters"),
+            (
+                &|h| h.shard_count = ShardCount::new(3).unwrap(),
+                "different clusters",
+            ),
             (&|h| h.node = 3, "node 3 is not in the cluster file"),
-            (&|h| h.now += hour, "clocks of the nodes differ"),
-            (&|h| h.now -= hour, "clocks of the nodes differ"),
+            (&|h| h.now = h.now + hour, "clocks of the nodes differ"),
+            (&|h| h.now = h.now - hour, "clocks of the nodes differ"),
             (&|h| h.shards.push((ShardId(2), 1)), "has shard 2"),
         ];
         for (change, expected) in wrong {
@@ -771,11 +777,14 @@ mod tests {
         ask("lost");
         let (new, _frames) = connect();
         ask("answered");
-        link.on_response(&old, 0, Response::Clock(1));
-        link.on_response(&new, 0, Response::Clock(2));
-        link.on_response(&new, 0, Response::Clock(3));
+        link.on_response(&old, 0, Response::Clock(Time::new(1)));
+        link.on_response(&new, 0, Response::Clock(Time::new(2)));
+        link.on_response(&new, 0, Response::Clock(Time::new(3)));
         drop(answers);
         link.set(None);
-        assert_eq!(received.iter().collect::<Vec<_>>(), [("answered", 2)]);
+        assert_eq!(
+            received.iter().collect::<Vec<_>>(),
+            [("answered", Time::new(2))]
+        );
     }
 }

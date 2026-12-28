@@ -19,6 +19,7 @@ use super::plan::{JoinKind, Joined, OutputColumn, Select, SortKey};
 use super::select::{self, Lookup, Part, PartResult, Progress, Reading};
 use super::value::Value;
 use super::{Database, read_error};
+use crate::numbers::Time;
 
 /// The most rows that a join reads from one table, puts together on the way, or returns. Wide rows
 /// reach the limit in `memory.rs` before.
@@ -226,7 +227,7 @@ struct Table {
 struct Join<'a> {
     db: &'a Database,
     /// The time at which all tables are read.
-    at: u64,
+    at: Time,
     /// The rows that the transaction has changed itself.
     own: &'a OwnRows,
     reading: Reading,

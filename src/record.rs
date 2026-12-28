@@ -4,10 +4,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::numbers::{AttemptNumber, RowPlace, ShardCount, TableNumber, Time};
 use crate::types::{RowKey, ShardId, Write};
-
-/// Position of a record in its shard's log. The first record is 1.
-pub(crate) type Lsn = u64;
 
 /// Names one try at a transaction across shards: the coordinating shard, and a number that this shard
 /// never uses twice, not even after a crash (see [`Record::Attempts`]). A refused transaction that is
@@ -15,7 +13,7 @@ pub(crate) type Lsn = u64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Attempt {
     pub coordinator: ShardId,
-    pub number: u64,
+    pub number: AttemptNumber,
 }
 
 /// What a write must be the only one of.
@@ -29,14 +27,14 @@ pub(crate) enum Key {
 pub(crate) const TABLES_SHARD: ShardId = ShardId(0);
 
 impl RowKey {
-    pub fn shard(&self, shard_count: u16) -> ShardId {
-        ShardId(self.place % shard_count)
+    pub fn shard(&self, shard_count: ShardCount) -> ShardId {
+        shard_count.shard_of(self.place)
     }
 }
 
 impl Key {
     /// The shard that knows whether the key is taken. Every write of the key happens there.
-    pub fn shard(&self, shard_count: u16) -> ShardId {
+    pub fn shard(&self, shard_count: ShardCount) -> ShardId {
         match self {
             Self::Row(key) => key.shard(shard_count),
             Self::Table(_) => TABLES_SHARD,
@@ -80,7 +78,7 @@ impl Write {
 /// its cause, even across shards. Reads of all shards at one time depend on this.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Entry {
-    pub at: u64,
+    pub at: Time,
     pub record: Record,
 }
 
@@ -93,7 +91,7 @@ impl Entry {
     /// Takes one entry off the front of `input`. `None` means the bytes are not a known record.
     pub fn decode(input: &mut &[u8]) -> Option<Self> {
         Some(Self {
-            at: u64::from_le_bytes(take(input)?),
+            at: Time::from_le_bytes(take(input)?),
             record: Record::decode(input)?,
         })
     }
@@ -117,30 +115,33 @@ pub(crate) enum Record {
     /// Held on a participant. `prepared_at` is when the coordinator started the attempt.
     Held {
         attempt: Attempt,
-        prepared_at: u64,
+        prepared_at: Time,
         writes: Vec<Write>,
     },
     /// The final decision to make the changes, which also makes the coordinator's part. This
     /// record's timestamp is the posting time of the whole transaction.
-    Committed { hold: Lsn },
+    Committed { hold: AttemptNumber },
     /// The final decision against the changes, which also releases the coordinator's part.
-    Aborted { hold: Lsn },
+    Aborted { hold: AttemptNumber },
     /// A participant makes its part of the changes. `posted_at` is the coordinator's posting time.
     /// It is earlier than this record's timestamp, so the order of a log is not the order in which
     /// transactions became final.
-    Posted { attempt: Attempt, posted_at: u64 },
+    Posted { attempt: Attempt, posted_at: Time },
     /// A participant releases its part.
     Released { attempt: Attempt },
     /// After a restart, the shard makes no record with a timestamp up to `until`. A read may have
     /// looked at a time up to there, and nothing can be posted before that any more.
-    Ceiling { until: u64 },
+    Ceiling { until: Time },
     /// The final decision to make the changes, with the coordinator's part, which can be empty. This
     /// record's timestamp is the posting time of the whole transaction. There is no record of a
     /// decision against the changes.
-    Decided { attempt: u64, writes: Vec<Write> },
+    Decided {
+        attempt: AttemptNumber,
+        writes: Vec<Write>,
+    },
     /// Attempts of this shard may have had any number below `until`. After a restart it goes on from
     /// there. A number that was used twice could make a participant post the wrong transaction.
-    Attempts { until: u64 },
+    Attempts { until: AttemptNumber },
     /// Another copy of the shard has become the leader. This is the first record of each leader, and
     /// it changes nothing. All copies make it on their own, so its timestamp is just one more than the
     /// one before, even if there is a higher [`Record::Ceiling`].
@@ -300,31 +301,31 @@ impl Record {
             }
             3 => Self::Held {
                 attempt: take_attempt(input)?,
-                prepared_at: u64::from_le_bytes(take(input)?),
+                prepared_at: Time::from_le_bytes(take(input)?),
                 writes: take_writes(input)?,
             },
             4 => Self::Committed {
-                hold: u64::from_le_bytes(take(input)?),
+                hold: AttemptNumber::from_le_bytes(take(input)?),
             },
             5 => Self::Aborted {
-                hold: u64::from_le_bytes(take(input)?),
+                hold: AttemptNumber::from_le_bytes(take(input)?),
             },
             6 => Self::Posted {
                 attempt: take_attempt(input)?,
-                posted_at: u64::from_le_bytes(take(input)?),
+                posted_at: Time::from_le_bytes(take(input)?),
             },
             7 => Self::Released {
                 attempt: take_attempt(input)?,
             },
             8 => Self::Ceiling {
-                until: u64::from_le_bytes(take(input)?),
+                until: Time::from_le_bytes(take(input)?),
             },
             9 => Self::Decided {
-                attempt: u64::from_le_bytes(take(input)?),
+                attempt: AttemptNumber::from_le_bytes(take(input)?),
                 writes: take_writes(input)?,
             },
             10 => Self::Attempts {
-                until: u64::from_le_bytes(take(input)?),
+                until: AttemptNumber::from_le_bytes(take(input)?),
             },
             11 => Self::Leader,
             12 => Self::Copies(Copies::decode(input)?),
@@ -385,7 +386,7 @@ pub(crate) fn take_writes(input: &mut &[u8]) -> Option<Vec<Write>> {
                 key: take_row_key(input)?,
                 expected: match take(input)? {
                     [0] => None,
-                    [1] => Some(u64::from_le_bytes(take(input)?)),
+                    [1] => Some(Time::from_le_bytes(take(input)?)),
                     _ => return None,
                 },
                 value: match take(input)? {
@@ -413,8 +414,8 @@ fn put_row_key(out: &mut Vec<u8>, key: &RowKey) {
 
 fn take_row_key(input: &mut &[u8]) -> Option<RowKey> {
     Some(RowKey {
-        table: u32::from_le_bytes(take(input)?),
-        place: u16::from_le_bytes(take(input)?),
+        table: TableNumber::from_le_bytes(take(input)?),
+        place: RowPlace::from_le_bytes(take(input)?),
         key: take_bytes(input)?.into(),
     })
 }
@@ -440,7 +441,7 @@ pub(crate) fn take<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
 pub(crate) fn take_attempt(input: &mut &[u8]) -> Option<Attempt> {
     Some(Attempt {
         coordinator: ShardId(u16::from_le_bytes(take(input)?)),
-        number: u64::from_le_bytes(take(input)?),
+        number: AttemptNumber::from_le_bytes(take(input)?),
     })
 }
 
@@ -452,11 +453,11 @@ mod tests {
     fn every_record_survives_encoding() {
         let attempt = Attempt {
             coordinator: ShardId(3),
-            number: 99,
+            number: AttemptNumber::new(99),
         };
         let key = RowKey {
-            table: 7,
-            place: 65_535,
+            table: TableNumber::new(7),
+            place: RowPlace::new(65_535),
             key: [1, 2, 3].into(),
         };
         let changed = |expected, value| Write::ChangeRow {
@@ -465,8 +466,8 @@ mod tests {
             value,
         };
         let writes = vec![
-            changed(Some(1 << 60), Some([5; 9].into())),
-            changed(Some(1), None),
+            changed(Some(Time::new(1 << 60)), Some([5; 9].into())),
+            changed(Some(Time::new(1)), None),
             changed(None, Some([].into())),
             changed(None, None),
             Write::InsertRow {
@@ -493,21 +494,35 @@ mod tests {
             },
             Record::Held {
                 attempt,
-                prepared_at: 8,
+                prepared_at: Time::new(8),
                 writes: writes.clone(),
             },
-            Record::Decided { attempt: 9, writes },
-            Record::Attempts { until: 13 },
-            Record::Committed { hold: 9 },
-            Record::Aborted { hold: 9 },
+            Record::Decided {
+                attempt: AttemptNumber::new(9),
+                writes,
+            },
+            Record::Attempts {
+                until: AttemptNumber::new(13),
+            },
+            Record::Committed {
+                hold: AttemptNumber::new(9),
+            },
+            Record::Aborted {
+                hold: AttemptNumber::new(9),
+            },
             Record::Posted {
                 attempt,
-                posted_at: 10,
+                posted_at: Time::new(10),
             },
             Record::Released { attempt },
-            Record::Ceiling { until: 12 },
+            Record::Ceiling {
+                until: Time::new(12),
+            },
         ]
-        .map(|record| Entry { at: 11, record });
+        .map(|record| Entry {
+            at: Time::new(11),
+            record,
+        });
         let mut bytes = Vec::new();
         for entry in &entries {
             entry.encode(&mut bytes);

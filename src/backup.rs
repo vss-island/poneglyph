@@ -37,8 +37,9 @@ use crate::ledger::{
 use crate::log::{
     Chain, FILE_HEADER_LEN, Ignore, Log, LogIdentity, LogPosition, MAX_PAYLOAD, Replay,
 };
+use crate::numbers::{Lsn, ShardCount, Time};
 use crate::question::{Answer, Question};
-use crate::record::{Entry, Lsn, Record, take};
+use crate::record::{Entry, Record, take};
 use crate::sql::value::{Type, Value};
 use crate::storage::{StorageError, sync_dir};
 use crate::types::{Error, ShardId, Write as Change};
@@ -78,11 +79,11 @@ pub struct BackupReceipt {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Contents {
     database: u128,
-    as_of: u64,
+    as_of: Time,
     /// The end of each shard's log that counts. What follows is left over from an attempt that failed.
     ends: Vec<LogPosition>,
     /// The posting times of the tables.
-    tables: Vec<u64>,
+    tables: Vec<Time>,
 }
 
 impl Contents {
@@ -125,19 +126,23 @@ impl Contents {
 
     fn decode_content(input: &mut &[u8]) -> Option<Self> {
         let number = |input: &mut &[u8]| take(input).map(u64::from_le_bytes);
+        let time = |input: &mut &[u8]| take(input).map(Time::from_le_bytes);
         let database = u128::from_le_bytes(take(input)?);
-        let as_of = number(input)?;
+        let as_of = time(input)?;
         let ends = (0..u16::from_le_bytes(take(input)?)).map(|_| {
             Some(LogPosition {
                 offset: number(input)?,
                 last_frame: number(input)?,
-                next_lsn: number(input)?,
+                next_lsn: Lsn::new(number(input)?),
                 last_crc: u32::from_le_bytes(take(input)?),
-                last_at: number(input)?,
+                last_at: time(input)?,
             })
         });
-        let ends = ends.collect::<Option<_>>()?;
-        let tables = (0..u32::from_le_bytes(take(input)?)).map(|_| number(input));
+        let ends = ends.collect::<Option<Vec<_>>>()?;
+        if ends.is_empty() {
+            return None;
+        }
+        let tables = (0..u32::from_le_bytes(take(input)?)).map(|_| time(input));
         let tables = tables.collect::<Option<_>>()?;
         Some(Self {
             database,
@@ -171,12 +176,16 @@ impl Contents {
         sync_dir(dir)
     }
 
+    fn shard_count(&self) -> ShardCount {
+        ShardCount::new(self.ends.len() as u16).expect("it has shard 0")
+    }
+
     /// The identity of a shard's log.
     fn identity(&self, shard: ShardId) -> LogIdentity {
         LogIdentity {
             database: self.database,
             shard,
-            shard_count: self.ends.len() as u16,
+            shard_count: self.shard_count(),
         }
     }
 }
@@ -294,7 +303,8 @@ impl Ledger {
         let old = Contents::read(dir)?.or(old);
         let shard_count = self.shard_count();
         if let Some(old) = &old
-            && (old.database, old.ends.len()) != (self.identity.database, usize::from(shard_count))
+            && (old.database, old.ends.len())
+                != (self.identity.database, usize::from(shard_count.get()))
         {
             return Err(fail(format!(
                 "{} has a backup of another database",
@@ -302,7 +312,7 @@ impl Ledger {
             )));
         }
 
-        let shards = || (0..shard_count).map(ShardId);
+        let shards = || shard_count.shards();
         let as_of = with_patience(|deadline| self.snapshot_before(deadline))?;
         if old.as_ref().is_some_and(|old| old.as_of > as_of) {
             return Err(is_older(dir));
@@ -330,7 +340,7 @@ impl Ledger {
         sync_dir(dir)?;
         contents.write(dir)?;
         Ok(BackupReceipt {
-            as_of,
+            as_of: as_of.get(),
             bytes: contents.ends.iter().map(|end| end.offset).sum(),
             new_bytes,
         })
@@ -447,7 +457,7 @@ fn not_its_continuation(shard: ShardId, is_update: bool, e: StorageError) -> Err
 pub struct Backup {
     dir: PathBuf,
     contents: Contents,
-    until: u64,
+    until: Time,
 }
 
 impl Backup {
@@ -466,20 +476,24 @@ impl Backup {
 
     /// The last time that the new ledger will have, in nanoseconds since the Unix epoch.
     pub fn as_of(&self) -> u64 {
-        self.until
+        self.until.get()
     }
 
     /// [`Self::as_of`] as text, such as `2026-12-28 13:28:42.123456+00`.
     pub fn as_of_text(&self) -> String {
-        Value::from_nanos(self.until).to_string()
+        Value::from_time(self.until).to_string()
     }
 
     pub fn shard_count(&self) -> u16 {
-        self.contents.ends.len() as u16
+        self.contents.shard_count().get()
     }
 
     /// Leaves out everything after this time, in nanoseconds since the Unix epoch.
-    pub fn until(mut self, time: u64) -> Result<Self, Error> {
+    pub fn until(self, time: u64) -> Result<Self, Error> {
+        self.until_time(Time::new(time))
+    }
+
+    fn until_time(mut self, time: Time) -> Result<Self, Error> {
         if time > self.contents.as_of {
             self.until = self.contents.as_of;
             return Err(fail(format!(
@@ -500,11 +514,11 @@ impl Backup {
         };
         let last = i128::from(micros) * 1_000 + 999;
         // Times that nanoseconds can't express are before or after everything here.
-        let last = last.clamp(0, u64::MAX.into()) as u64;
+        let last = Time::new(last.clamp(0, u64::MAX.into()) as u64);
         // The backup ends in the middle of a microsecond.
         let as_of = self.contents.as_of;
-        let is_the_end = last / 1_000 == as_of / 1_000;
-        self.until(if is_the_end { as_of } else { last })
+        let is_the_end = Value::from_time(last) == Value::from_time(as_of);
+        self.until_time(if is_the_end { as_of } else { last })
     }
 
     /// Makes a new database in `dir`, which [`Database::open`](crate::Database::open)
@@ -555,11 +569,11 @@ impl Backup {
         let point = cluster.restored.ok_or_else(|| {
             fail("the cluster file is for an empty database. Make one from the backup")
         })?;
-        let same_shards = cluster.shard_count == self.shard_count();
+        let same_shards = cluster.shard_count == self.contents.shard_count();
         if point.database != self.contents.database || !same_shards {
             return Err(fail("the cluster file was made from another backup"));
         }
-        let backup = self.clone().until(point.until)?;
+        let backup = self.clone().until_time(point.until)?;
         let file = NodeFile::new(node, cluster.first_shards(node)?)?;
         backup.make_files(dir.as_ref(), cluster.database, Some(file))?;
         Ok(backup.as_of_text())
@@ -569,7 +583,7 @@ impl Backup {
         let identity = LogIdentity {
             database,
             shard: MANIFEST_SHARD,
-            shard_count: self.shard_count(),
+            shard_count: self.contents.shard_count(),
         };
         let mut restored = Vec::new();
         let lock = Ledger::make_files(dir, &identity, node, |dir, identity, shards| {
@@ -668,7 +682,7 @@ impl Backup {
 
 /// Collects the records up to a time.
 struct Kept {
-    until: u64,
+    until: Time,
     /// How many tables there were at that time.
     tables: usize,
     entries: Vec<Entry>,
@@ -690,7 +704,7 @@ impl Replay for Kept {
             // Programs from before there were backups could give a row an earlier time than its table, if
             // the clocks of two shards differed. The next table would get the same number.
             if let Change::InsertRow { key, .. } | Change::ChangeRow { key, .. } = write
-                && key.table as usize >= self.tables
+                && key.table.get() as usize >= self.tables
             {
                 return Err(StorageError::Corrupt(format!(
                     "record {lsn} is about a table that didn't exist at that time. Restore to a time \
@@ -755,7 +769,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_millis(50);
         for result in [
             ledger.snapshot_before(deadline).map(drop),
-            ledger.ends([ShardId(1)], 1, deadline).map(drop),
+            ledger.ends([ShardId(1)], Time::new(1), deadline).map(drop),
             ledger.back_up(&folder).map(drop),
         ] {
             let error = result.unwrap_err();
@@ -773,15 +787,15 @@ mod tests {
         let end = LogPosition {
             offset: 1 << 40,
             last_frame: 1 << 39,
-            next_lsn: 77,
+            next_lsn: Lsn::new(77),
             last_crc: 5,
-            last_at: 1 << 60,
+            last_at: Time::new(1 << 60),
         };
         let contents = Contents {
             database: 1 << 100,
-            as_of: 1 << 61,
+            as_of: Time::new(1 << 61),
             ends: vec![end; 3],
-            tables: vec![1, 2],
+            tables: vec![Time::new(1), Time::new(2)],
         };
         let good = contents.encode();
         assert_eq!(Contents::decode(&good), Ok(contents));
@@ -791,6 +805,11 @@ mod tests {
             assert!(Contents::decode(&bad).is_err());
             assert!(Contents::decode(&good[..i]).is_err());
         }
+        let without_shards = Contents {
+            ends: Vec::new(),
+            ..Contents::decode(&good).unwrap()
+        };
+        assert!(Contents::decode(&without_shards.encode()).is_err());
     }
 
     /// Even if the shard with the list of tables has a clock that is far ahead, and then another shard
@@ -819,7 +838,7 @@ mod tests {
         };
         assert!(table > start + HOUR);
         // This fails if there is a row.
-        let before = backup.clone().until(table - 1).unwrap();
+        let before = backup.clone().until((table - 1).get()).unwrap();
         before.restore(dir.path().join("before")).unwrap();
 
         // Each statement is on some shard, and must be later than all before.

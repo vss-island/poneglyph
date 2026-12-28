@@ -10,23 +10,24 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use crate::numbers::{RowPlace, TableNumber, Time};
 use crate::state::Row;
 use crate::store::Direction;
 use crate::types::{RowKey, RowRange};
 
 pub(crate) struct OldRows {
     /// What each change replaced, by its posting time.
-    changes: BTreeMap<(u64, RowKey), Row>,
+    changes: BTreeMap<(Time, RowKey), Row>,
     /// The same keys the other way round.
-    times: BTreeSet<(InStore, u64)>,
+    times: BTreeSet<(InStore, Time)>,
     /// The latest posting time of a change that is not in `changes`.
-    forgotten: u64,
+    forgotten: Time,
     size: usize,
     max_size: usize,
 }
 
 /// A key in the order in which the store has the rows: by table, then by the bytes.
-type InStore = (u32, Arc<[u8]>, u16);
+type InStore = (TableNumber, Arc<[u8]>, RowPlace);
 
 fn in_store(key: &RowKey) -> InStore {
     (key.table, key.key.clone(), key.place)
@@ -42,7 +43,7 @@ fn row_key((table, key, place): &InStore) -> RowKey {
 
 impl OldRows {
     /// Changes up to `forgotten` are not known.
-    pub fn new(max_size: usize, forgotten: u64) -> Self {
+    pub fn new(max_size: usize, forgotten: Time) -> Self {
         Self {
             changes: BTreeMap::new(),
             times: BTreeSet::new(),
@@ -53,7 +54,7 @@ impl OldRows {
     }
 
     /// Notes that `row` was replaced or deleted at a time.
-    pub fn add(&mut self, key: &RowKey, row: Row, at: u64) {
+    pub fn add(&mut self, key: &RowKey, row: Row, at: Time) {
         self.size += size(key, &row);
         self.times.insert((in_store(key), at));
         self.changes.insert((at, key.clone()), row);
@@ -67,17 +68,23 @@ impl OldRows {
     }
 
     /// Whether all changes after this time are still known.
-    pub fn reach_back_to(&self, at: u64) -> bool {
+    pub fn reach_back_to(&self, at: Time) -> bool {
         at >= self.forgotten
     }
 
     /// The first key in a range of a table, or the last one if it goes backwards, whose row has changed
     /// at any time that is still known.
-    pub fn next_key(&self, table: u32, range: &RowRange, direction: Direction) -> Option<RowKey> {
-        let from = |table: u32, key: &[u8]| ((table, key.into(), 0), 0);
+    pub fn next_key(
+        &self,
+        table: TableNumber,
+        range: &RowRange,
+        direction: Direction,
+    ) -> Option<RowKey> {
+        let from =
+            |table: TableNumber, key: &[u8]| ((table, key.into(), RowPlace::new(0)), Time::ZERO);
         let end = match &range.end {
             Some(end) => from(table, end),
-            None => from(table + 1, &[]),
+            None => from(table.next(), &[]),
         };
         let mut times = self.times.range(from(table, &range.start)..end);
         let (key, _) = match direction {
@@ -88,8 +95,8 @@ impl OldRows {
     }
 
     /// The row that was there at a time, if it has changed since.
-    pub fn row_at(&self, key: &RowKey, at: u64) -> Option<&Row> {
-        let from = (in_store(key), at.checked_add(1)?);
+    pub fn row_at(&self, key: &RowKey, at: Time) -> Option<&Row> {
+        let from = (in_store(key), at.checked_next()?);
         let (found, changed_at) = self.times.range(from..).next()?;
         if *found != in_store(key) {
             return None;
@@ -110,8 +117,8 @@ mod tests {
 
     fn key(table: u32, name: u8) -> RowKey {
         RowKey {
-            table,
-            place: 0,
+            table: TableNumber::new(table),
+            place: RowPlace::new(0),
             key: [name].into(),
         }
     }
@@ -119,26 +126,30 @@ mod tests {
     fn row(posted_at: u64) -> Row {
         Row {
             value: [posted_at as u8].into(),
-            posted_at,
+            posted_at: t(posted_at),
         }
+    }
+
+    fn t(nanos: u64) -> Time {
+        Time::new(nanos)
     }
 
     #[test]
     fn each_time_has_the_row_that_was_there() {
-        let mut old = OldRows::new(1 << 20, 3);
+        let mut old = OldRows::new(1 << 20, t(3));
         let (a, b) = (key(1, 1), key(1, 2));
-        old.add(&a, row(5), 10);
-        old.add(&key(2, 1), row(1), 11);
-        old.add(&a, row(10), 20);
+        old.add(&a, row(5), t(10));
+        old.add(&key(2, 1), row(1), t(11));
+        old.add(&a, row(10), t(20));
         // It came back at 30.
-        old.add(&a, row(30), 40);
-        old.add(&b, row(2), 15);
+        old.add(&a, row(30), t(40));
+        old.add(&b, row(2), t(15));
         // All keys that it finds, one after another.
         let keys = |start: &[u8], end: Option<&[u8]>, direction| {
             let (start, end) = (start.into(), end.map(<[u8]>::to_vec));
             let mut range = RowRange { start, end };
             let mut keys = Vec::new();
-            while let Some(key) = old.next_key(1, &range, direction) {
+            while let Some(key) = old.next_key(TableNumber::new(1), &range, direction) {
                 range = range.beyond(&key.key, direction);
                 keys.push(key);
             }
@@ -160,8 +171,8 @@ mod tests {
         let at = |at| -> Vec<_> {
             let rows = all
                 .iter()
-                .filter_map(|k| Some((k.key[0], old.row_at(k, at)?)));
-            rows.map(|(k, row)| (k, row.posted_at)).collect()
+                .filter_map(|k| Some((k.key[0], old.row_at(k, t(at))?)));
+            rows.map(|(k, row)| (k, row.posted_at.get())).collect()
         };
         assert_eq!(at(4), [(2, 2)]);
         assert_eq!(at(9), [(1, 5), (2, 2)]);
@@ -170,21 +181,21 @@ mod tests {
         assert_eq!(at(30), [(1, 30)]);
         assert_eq!(at(40), []);
         assert_eq!(at(u64::MAX), []);
-        assert_eq!(old.row_at(&a, u64::MAX), None);
-        assert!(old.reach_back_to(3) && !old.reach_back_to(2));
+        assert_eq!(old.row_at(&a, Time::MAX), None);
+        assert!(old.reach_back_to(t(3)) && !old.reach_back_to(t(2)));
     }
 
     #[test]
     fn the_oldest_changes_go_first() {
-        let mut old = OldRows::new(1_000, 0);
+        let mut old = OldRows::new(1_000, t(0));
         for at in 2..100 {
-            old.add(&key(1, 1), row(at - 1), at);
+            old.add(&key(1, 1), row(at - 1), t(at));
         }
         assert!(old.changes.len() == old.times.len() && (2..=5).contains(&old.changes.len()));
-        assert!(old.reach_back_to(98) && !old.reach_back_to(90));
-        assert_eq!(old.row_at(&key(1, 1), 98), Some(&row(98)));
+        assert!(old.reach_back_to(t(98)) && !old.reach_back_to(t(90)));
+        assert_eq!(old.row_at(&key(1, 1), t(98)), Some(&row(98)));
         old.max_size = 0;
-        old.add(&key(1, 1), row(99), 100);
-        assert!(old.changes.is_empty() && old.size == 0 && old.forgotten == 100);
+        old.add(&key(1, 1), row(99), t(100));
+        assert!(old.changes.is_empty() && old.size == 0 && old.forgotten == t(100));
     }
 }

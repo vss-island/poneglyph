@@ -225,12 +225,13 @@ fn take_members(input: &mut &[u8]) -> Option<Members> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::numbers::ShardCount;
     use crate::sim::MemDirectory;
 
     const ID: LogIdentity = LogIdentity {
         database: 42,
         shard: ShardId(7),
-        shard_count: 9,
+        shard_count: ShardCount::new(9).unwrap(),
     };
 
     #[test]

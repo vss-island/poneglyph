@@ -6,7 +6,8 @@
 
 use std::io;
 
-use crate::record::{Entry, Lsn, Record};
+use crate::numbers::{Lsn, ShardCount, Time};
+use crate::record::{Entry, Record};
 use crate::storage::{Storage, StorageError};
 use crate::types::ShardId;
 
@@ -32,7 +33,7 @@ const UNKNOWN_RECORD: &str = "it holds a record that this version doesn't know. 
 pub(crate) struct LogIdentity {
     pub database: u128,
     pub shard: ShardId,
-    pub shard_count: u16,
+    pub shard_count: ShardCount,
 }
 
 impl LogIdentity {
@@ -42,7 +43,7 @@ impl LogIdentity {
         h[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
         h[12..28].copy_from_slice(&self.database.to_le_bytes());
         h[28..30].copy_from_slice(&self.shard.0.to_le_bytes());
-        h[30..32].copy_from_slice(&self.shard_count.to_le_bytes());
+        h[30..32].copy_from_slice(&self.shard_count.get().to_le_bytes());
         let crc = crc32fast::hash(&h[..32]);
         h[32..].copy_from_slice(&crc.to_le_bytes());
         h
@@ -62,7 +63,8 @@ impl LogIdentity {
         Ok(Self {
             database: u128::from_le_bytes(h[12..28].try_into().unwrap()),
             shard: ShardId(u16::from_le_bytes([h[28], h[29]])),
-            shard_count: u16::from_le_bytes([h[30], h[31]]),
+            shard_count: ShardCount::new(u16::from_le_bytes([h[30], h[31]]))
+                .ok_or("it is for a database without shards")?,
         })
     }
 }
@@ -85,7 +87,7 @@ impl FrameHeader {
             payload_len,
             epoch: u64_at(h, 8),
             reserved: u16::from_le_bytes([h[34], h[35]]),
-            first_lsn: u64_at(h, 16),
+            first_lsn: Lsn::new(u64_at(h, 16)),
             count: u32_at(h, 24),
             prev_crc: u32_at(h, 28),
             shard: ShardId(u16::from_le_bytes([h[32], h[33]])),
@@ -95,7 +97,7 @@ impl FrameHeader {
 }
 
 /// A place between two frames of a log.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LogPosition {
     /// The byte where the next frame starts.
     pub offset: u64,
@@ -106,7 +108,20 @@ pub(crate) struct LogPosition {
     /// chains them.
     pub last_crc: u32,
     /// Timestamp of the last record, or 0 for an empty log.
-    pub last_at: u64,
+    pub last_at: Time,
+}
+
+impl LogPosition {
+    /// Before the first frame of a log whose file header has this checksum.
+    fn beginning(header_crc: u32) -> Self {
+        Self {
+            offset: FILE_HEADER_LEN as u64,
+            last_frame: 0,
+            next_lsn: Lsn::FIRST,
+            last_crc: header_crc,
+            last_at: Time::ZERO,
+        }
+    }
 }
 
 /// Takes in the records of a log while it is being opened.
@@ -157,25 +172,18 @@ pub(crate) struct Log<S> {
 impl Chain {
     /// Begins after `start`, or else with the first frame of the log.
     pub fn new(identity: &LogIdentity, start: Option<LogPosition>) -> Self {
-        let mut chain = Self {
+        let header_crc = u32_at(&identity.encode(), 32);
+        Self {
             database: identity.database,
             shard: identity.shard,
-            header_crc: u32_at(&identity.encode(), 32),
-            position: LogPosition::default(),
+            header_crc,
+            position: start.unwrap_or(LogPosition::beginning(header_crc)),
             epoch: 0,
-        };
-        chain.position = start.unwrap_or(chain.beginning());
-        chain
+        }
     }
 
     fn beginning(&self) -> LogPosition {
-        LogPosition {
-            offset: FILE_HEADER_LEN as u64,
-            last_frame: 0,
-            next_lsn: 1,
-            last_crc: self.header_crc,
-            last_at: 0,
-        }
+        LogPosition::beginning(self.header_crc)
     }
 
     pub fn position(&self) -> LogPosition {
@@ -242,7 +250,7 @@ impl Chain {
                 StorageError::Corrupt(e) => corrupt(format!("record {lsn}: {e}")),
                 e => e,
             })?;
-            position.next_lsn += 1;
+            position.next_lsn = lsn.after(1);
         }
         if !payload.is_empty() {
             return Err(corrupt("it has extra bytes".into()));
@@ -480,7 +488,7 @@ impl<S: Storage> Log<S> {
 
     /// The frame that begins the time of a leader. All copies make the same one.
     pub fn leader_frame(&self, epoch: u64) -> Vec<u8> {
-        let at = self.chain.position.last_at + 1;
+        let at = self.chain.position.last_at.next();
         let record = Record::Leader;
         self.encode_frame(&[Entry { at, record }], epoch).0
     }
@@ -528,7 +536,7 @@ impl<S: Storage> Log<S> {
             self.chain.position = LogPosition {
                 offset: offset + frame.len() as u64,
                 last_frame: offset,
-                next_lsn: next_lsn + chunk.len() as u64,
+                next_lsn: next_lsn.after(chunk.len()),
                 last_crc: u32_at(&frame, CRC_AT),
                 last_at: chunk.last().expect("it is not empty").at,
             };
@@ -588,28 +596,31 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::numbers::{AttemptNumber, RowPlace, TableNumber};
     use crate::sim::MemDisk;
     use crate::types::{RowKey, Write};
 
     const ID: LogIdentity = LogIdentity {
         database: 42,
         shard: ShardId(1),
-        shard_count: 4,
+        shard_count: ShardCount::new(4).unwrap(),
     };
 
     fn ignore(_: Lsn, _: &Entry) {}
 
     fn entry(n: u64) -> Entry {
         Entry {
-            at: n,
-            record: Record::Aborted { hold: n },
+            at: Time::new(n),
+            record: Record::Aborted {
+                hold: AttemptNumber::new(n),
+            },
         }
     }
 
     fn insert_row(value: impl Into<Arc<[u8]>>) -> Write {
         let key = RowKey {
-            table: 0,
-            place: 0,
+            table: TableNumber::new(0),
+            place: RowPlace::new(0),
             key: [1].into(),
         };
         let value = value.into();
@@ -700,8 +711,8 @@ mod tests {
         };
         // Many small records, then some that need most of a frame each.
         let entries: Vec<_> = (1..=20_000)
-            .map(|at| entry(at, 1))
-            .chain((20_001..=20_003).map(|at| entry(at, 10_000)))
+            .map(|at| entry(Time::new(at), 1))
+            .chain((20_001..=20_003).map(|at| entry(Time::new(at), 10_000)))
             .collect();
         let mut disk = MemDisk::default();
         Log::create(&mut disk, &ID).unwrap();
@@ -725,7 +736,7 @@ mod tests {
     #[test]
     fn a_log_with_transfers_is_refused_with_the_reason() {
         let entry = |writes| Entry {
-            at: 1,
+            at: Time::new(1),
             record: Record::Applied { writes },
         };
         let mut before_writes = Vec::new();
@@ -756,6 +767,16 @@ mod tests {
         ] {
             assert!(matches!(open(bytes), Err(StorageError::Corrupt(_))));
         }
+    }
+
+    #[test]
+    fn a_log_for_no_shards_is_refused() {
+        let mut header = ID.encode();
+        header[30..32].fill(0);
+        let crc = crc32fast::hash(&header[..32]);
+        header[32..].copy_from_slice(&crc.to_le_bytes());
+        let error = LogIdentity::decode(&header).unwrap_err();
+        assert!(error.contains("without shards"), "{error}");
     }
 
     #[test]
@@ -814,7 +835,14 @@ mod tests {
             let record = Record::Applied {
                 writes: vec![insert_row(&*fake)],
             };
-            log.append(&[Entry { at: 9, record }, entry(10)]).unwrap();
+            log.append(&[
+                Entry {
+                    at: Time::new(9),
+                    record,
+                },
+                entry(10),
+            ])
+            .unwrap();
             let mut torn = disk.bytes();
             assert!(torn.windows(fake.len()).any(|w| w == fake));
             torn.pop();

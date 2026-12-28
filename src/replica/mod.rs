@@ -42,6 +42,7 @@ use serde::{Deserialize, Serialize};
 use self::frames::Frames;
 pub(crate) use self::vote::{Members, Vote, VoteFile};
 use crate::log::{Chain, Log, LogIdentity, MAX_PAYLOAD};
+use crate::numbers::Time;
 use crate::pace::Pace;
 use crate::record::Copies;
 use crate::shard::{Input, Output, Shard};
@@ -316,7 +317,7 @@ impl<S: Storage, T> Replica<S, T> {
     pub fn handle(
         &mut self,
         inputs: impl IntoIterator<Item = Input<T>>,
-        now: u64,
+        now: Time,
     ) -> Result<(), StorageError> {
         let shard = self.shard().expect("it leads and has time");
         shard.handle(inputs, now)?;
@@ -325,7 +326,7 @@ impl<S: Storage, T> Replica<S, T> {
     }
 
     /// Like [`Shard::remind`], under the same conditions as [`Self::handle`].
-    pub fn remind(&mut self, now: u64) -> Result<(), StorageError> {
+    pub fn remind(&mut self, now: Time) -> Result<(), StorageError> {
         let shard = self.shard().expect("it leads and has time");
         shard.remind(now)?;
         self.propose();
@@ -342,7 +343,7 @@ impl<S: Storage, T> Replica<S, T> {
     ///
     /// Only one copy comes or goes at a time. So any majority before a change has a copy in common with
     /// any majority after it, and no two leaders can both find one.
-    pub fn change(&mut self, change: Change, now: u64) -> Result<Progress, StorageError> {
+    pub fn change(&mut self, change: Change, now: Time) -> Result<Progress, StorageError> {
         let own = self.settings.id as u16;
         let mut copies = self.copies.clone();
         match change {

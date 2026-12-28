@@ -39,7 +39,7 @@ impl Cluster {
             match self.rng.below(5) {
                 0 | 1 if step <= 150 => {
                     let transaction = self.random_transaction();
-                    let coordinator = transaction.coordinator(shards as u16);
+                    let coordinator = transaction.coordinator(self.shard_count());
                     if live(coordinator.0 as usize) {
                         self.submit(transaction);
                     }

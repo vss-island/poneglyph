@@ -26,6 +26,7 @@ use super::catalog::{Catalog, Column, Default, Table, TableId};
 use super::error::{SqlError, code};
 use super::expr::{CompareOp, Expr, Function};
 use super::value::{Type, Value};
+use crate::numbers::TableNumber;
 use crate::shard::MAX_TRANSACTION;
 
 #[derive(Clone, Debug)]
@@ -1538,7 +1539,7 @@ fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlError> {
     };
     Ok(Plan::CreateTable {
         table: Arc::new(Table {
-            id: TableId::User(0), // The number is known once the table has been made.
+            id: TableId::User(TableNumber::new(0)), // The number is known once the table has been made.
             name,
             columns,
             key,

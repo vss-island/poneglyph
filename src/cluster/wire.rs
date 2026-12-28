@@ -10,6 +10,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 
 use super::node_file::{LogEnd, Start};
+use crate::numbers::{ShardCount, Time};
 use crate::question::{Answer, Question};
 use crate::record::Copies;
 use crate::replica::{Change, Members, Progress};
@@ -35,15 +36,15 @@ pub(super) const OPERATOR: u16 = 0;
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct Hello {
     pub database: u128,
-    pub shard_count: u16,
+    pub shard_count: ShardCount,
     pub node: u16,
     pub start: Start,
     /// The shards that only this node has, whether or not they run, and their epochs.
     pub shards: Vec<(ShardId, u64)>,
     /// Which nodes have the copies of which shards, as far as the node knows.
     pub copies: Vec<(ShardId, Members)>,
-    /// The sender's wall clock, in nanoseconds since the Unix epoch.
-    pub now: u64,
+    /// The sender's wall clock.
+    pub now: Time,
 }
 
 /// The second message, from both sides: whether the other one's [`Hello`] is fine, or why not.
@@ -78,7 +79,7 @@ pub(crate) enum Frame {
     Peer {
         from: ShardId,
         to: ShardId,
-        at: u64,
+        at: Time,
         message: PeerMessage,
     },
     /// From one copy of a shard to another, in the format of the library `raft`.
@@ -95,8 +96,8 @@ pub(crate) enum Frame {
         id: u64,
         response: Response,
     },
-    /// Has the sender's wall clock, in nanoseconds since the Unix epoch.
-    Ping(u64),
+    /// Has the sender's wall clock.
+    Ping(Time),
 }
 
 /// What a client on one node wants from a shard on another.
@@ -106,7 +107,7 @@ pub(crate) enum Request {
     Read(Question),
     Clock,
     /// For a backup: where the log ends once it has every record up to this time.
-    End(u64),
+    End(Time),
     /// For the leader of a shard with several copies: change which nodes have them, or who leads.
     Change(Change),
     /// Not for the shard itself, but for the node that has its files.
@@ -149,7 +150,7 @@ pub(crate) enum MoveResponse {
 pub(crate) enum Response {
     Commit(CommitResult),
     Read(Result<Answer, ReadError>),
-    Clock(u64),
+    Clock(Time),
     End(LogEnd),
     Changed(Changed),
     Move(MoveResponse),

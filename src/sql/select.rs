@@ -19,6 +19,7 @@ use super::memory::{Meter, Reserved, size_of_values};
 use super::plan::{Order, Select, SortKey};
 use super::value::{Type, Value, check_numeric, integer, out_of_range};
 use super::{Database, join, read_error};
+use crate::numbers::{RowPlace, ShardCount, TableNumber, Time};
 use crate::pace::Pace;
 use crate::question::{Answer, Question};
 use crate::shard::Scope;
@@ -32,7 +33,7 @@ enum Access {
     Row(RowKey),
     /// The rows with these keys, on the shard of `place` if that is known.
     Rows {
-        place: Option<u16>,
+        place: Option<RowPlace>,
         range: RowRange,
     },
     Everything,
@@ -40,10 +41,10 @@ enum Access {
 
 impl Access {
     /// The only shard with these rows, or `None` if they are on all.
-    fn shard(&self, count: u16) -> Option<ShardId> {
+    fn shard(&self, count: ShardCount) -> Option<ShardId> {
         Some(match self {
             Self::Row(key) => key.shard(count),
-            Self::Rows { place, .. } => ShardId((*place)? % count),
+            Self::Rows { place, .. } => count.shard_of((*place)?),
             Self::Everything => return None,
         })
     }
@@ -71,7 +72,7 @@ pub(crate) struct Scan {
     /// The number of rows that the whole result needs.
     needed: Option<usize>,
     /// Leaves out what was posted after this time.
-    at: u64,
+    at: Time,
     /// Whether the result counts as memory of a join.
     is_limited: bool,
     /// Where it counts. A scan from another node has none, and is limited by itself.
@@ -191,7 +192,7 @@ pub(super) fn fetch(
     select: &Arc<Select>,
     needed: Option<usize>,
     lookup: Option<&Lookup>,
-    join: Option<(u64, &Meter)>,
+    join: Option<(Time, &Meter)>,
     own: &OwnRows,
     reading: Reading,
 ) -> Result<Vec<PartResult>, SqlError> {
@@ -245,7 +246,7 @@ pub(super) fn fetch(
         match access.shard(count) {
             Some(shard) => shards.entry(shard).or_default().push(access),
             None => {
-                for shard in (0..count).map(ShardId) {
+                for shard in count.shards() {
                     shards.entry(shard).or_default().push(access.clone());
                 }
             }
@@ -258,7 +259,7 @@ pub(super) fn fetch(
     let read_at = match at {
         Some(at) => at,
         // One shard is at one time anyway.
-        None if shards.len() == 1 && reading == Reading::Now => u64::MAX,
+        None if shards.len() == 1 && reading == Reading::Now => Time::MAX,
         None => db.ledger.snapshot().map_err(read_error)?,
     };
     let direction = key_direction(select);
@@ -468,7 +469,7 @@ impl Known {
             .unwrap_or_else(|| vec![Access::Everything])
     }
 
-    fn row_accesses(&self, table: &Table, number: u32) -> Option<Vec<Access>> {
+    fn row_accesses(&self, table: &Table, number: TableNumber) -> Option<Vec<Access>> {
         // Every combination of values for the first columns of the key.
         let mut rows = vec![vec![Value::Null; table.columns.len()]];
         let mut found = 0;
@@ -604,7 +605,7 @@ fn key_direction(select: &Select) -> Option<Direction> {
 /// Scans for the simulation, which doesn't speak SQL. They return all columns.
 #[cfg(test)]
 impl Scan {
-    fn all_columns(table: Arc<Table>, access: Access, at: u64) -> Self {
+    fn all_columns(table: Arc<Table>, access: Access, at: Time) -> Self {
         let output = (0..table.columns.len()).map(Expr::Column);
         let select = Select {
             output: output.collect(),
@@ -632,7 +633,12 @@ impl Scan {
     }
 
     /// Reads a [`Table::of_numbers`].
-    pub fn rows(number: u32, columns: usize, direction: Option<Direction>, at: u64) -> Self {
+    pub fn rows(
+        number: TableNumber,
+        columns: usize,
+        direction: Option<Direction>,
+        at: Time,
+    ) -> Self {
         let table = Arc::new(Table::of_numbers(number, columns));
         Self {
             direction,
@@ -644,7 +650,7 @@ impl Scan {
 impl Scan {
     pub fn scope(&self) -> Scope {
         match self.accesses.as_slice() {
-            _ if self.at != u64::MAX => Scope::Snapshot(self.at),
+            _ if self.at != Time::MAX => Scope::Snapshot(self.at),
             [Access::Row(key)] => Scope::Row(key.clone()),
             _ => Scope::All,
         }
@@ -693,7 +699,7 @@ impl Running {
         let pace = if self.scan.is_whole { &whole } else { pace };
         match self.step(state, pace) {
             // What was read has no time, so later rows may not fit to it.
-            Ok(false) if self.scan.at == u64::MAX => Some(Err(took_too_long())),
+            Ok(false) if self.scan.at == Time::MAX => Some(Err(took_too_long())),
             Ok(false) => None,
             Ok(true) => self.part.take().map(|part| Ok(part.finish())),
             Err(e) => Some(Err(e)),
@@ -834,7 +840,7 @@ impl<S: Deref<Target = Select>> Part<S> {
         &mut self,
         table: &Table,
         stored: &[u8],
-        posted_at: Option<u64>,
+        posted_at: Option<Time>,
     ) -> Result<Progress, SqlError> {
         let row = decode_row(stored, table.columns.len()).ok_or_else(|| {
             let message = format!("a stored row of \"{}\" can't be read", table.name);
@@ -842,7 +848,7 @@ impl<S: Deref<Target = Select>> Part<S> {
         })?;
         self.add(&|i| match row.get(i) {
             Some(value) => value.clone(),
-            None => posted_at.map_or(Value::Null, |at| Value::Int(at as i64)),
+            None => posted_at.map_or(Value::Null, |at| Value::Int(at.get() as i64)),
         })
     }
 

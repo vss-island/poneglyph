@@ -8,12 +8,13 @@ use serde::{Deserialize, Serialize};
 
 use super::error::{SqlError, code};
 use super::value::{Type, Value, out_of_range};
+use crate::numbers::{RowPlace, TableNumber};
 use crate::types::RowKey;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum TableId {
     /// A table made with `CREATE TABLE`.
-    User(u32),
+    User(TableNumber),
     /// `information_schema.tables` and `information_schema.columns`.
     SchemaTables,
     SchemaColumns,
@@ -105,7 +106,7 @@ impl Table {
 
     /// A table with so many whole numbers in each row.
     #[cfg(test)]
-    pub fn of_numbers(number: u32, columns: usize) -> Self {
+    pub fn of_numbers(number: TableNumber, columns: usize) -> Self {
         let column = |i| Column::new(&format!("c{i}"), Type::Int8);
         Self {
             id: TableId::User(number),
@@ -154,7 +155,7 @@ impl Table {
     ///
     /// If one UUID decides, that is its last 16 bits, so that `uuidv7_beside` can choose the shard.
     /// Otherwise it is a checksum. Both rules are part of the storage format.
-    pub fn row_key(&self, table: u32, values: &[Value]) -> RowKey {
+    pub fn row_key(&self, table: TableNumber, values: &[Value]) -> RowKey {
         let Some(placed_by) = &self.placed_by else {
             return self.unsorted_row_key(table, values);
         };
@@ -169,7 +170,7 @@ impl Table {
         }
     }
 
-    fn unsorted_row_key(&self, table: u32, values: &[Value]) -> RowKey {
+    fn unsorted_row_key(&self, table: TableNumber, values: &[Value]) -> RowKey {
         let mut key = Vec::new();
         for index in &self.key {
             match &values[*index] {
@@ -180,14 +181,14 @@ impl Table {
         }
         let place = match *self.key {
             [index] => match &values[index] {
-                Value::Uuid(id) => Some(id.as_u128() as u16),
+                Value::Uuid(id) => Some(RowPlace::new(id.as_u128() as u16)),
                 _ => None,
             },
             _ => None,
         };
         RowKey {
             table,
-            place: place.unwrap_or_else(|| crc32fast::hash(&key) as u16),
+            place: place.unwrap_or_else(|| RowPlace::new(crc32fast::hash(&key) as u16)),
             key: key.into(),
         }
     }
@@ -231,7 +232,7 @@ impl Table {
         out.into()
     }
 
-    pub fn decode(number: u32, name: &str, mut input: &[u8]) -> Option<Self> {
+    pub fn decode(number: TableNumber, name: &str, mut input: &[u8]) -> Option<Self> {
         let input = &mut input;
         fn int(input: &mut &[u8]) -> Option<i64> {
             match Value::load(input)? {
@@ -302,17 +303,17 @@ impl Table {
 }
 
 /// The place of a row that these values decide about.
-pub(crate) fn place_of<'a>(values: impl Iterator<Item = &'a Value>) -> u16 {
+pub(crate) fn place_of<'a>(values: impl Iterator<Item = &'a Value>) -> RowPlace {
     let mut values = values.peekable();
     let first = values.next();
     if let (Some(Value::Uuid(id)), None) = (first, values.peek()) {
-        return id.as_u128() as u16;
+        return RowPlace::new(id.as_u128() as u16);
     }
     let mut bytes = Vec::new();
     for value in first.into_iter().chain(values) {
         value.store_sorted(&mut bytes);
     }
-    crc32fast::hash(&bytes) as u16
+    RowPlace::new(crc32fast::hash(&bytes) as u16)
 }
 
 pub(crate) fn encode_row(values: &[Value]) -> Arc<[u8]> {
@@ -442,7 +443,7 @@ mod tests {
             ("made_at", Type::Timestamptz),
             ("token", Type::Uuid),
         ];
-        let mut table = Table::schema_table(TableId::User(3), "orders", &columns);
+        let mut table = Table::schema_table(TableId::User(TableNumber::new(3)), "orders", &columns);
         table.key = vec![0];
         table.columns[0].default = Some(Default::UuidV7);
         table.columns[2].default = Some(Default::Constant(Value::Text("none".into())));
@@ -461,15 +462,24 @@ mod tests {
         for placed_by in [None, Some(vec![0]), Some(vec![2, 0])] {
             table.placed_by = placed_by;
             let bytes = table.encode();
-            assert_eq!(Table::decode(3, "orders", &bytes), Some(table.clone()));
+            assert_eq!(
+                Table::decode(TableNumber::new(3), "orders", &bytes),
+                Some(table.clone())
+            );
             for len in 0..bytes.len() {
-                assert_eq!(Table::decode(3, "orders", &bytes[..len]), None);
+                assert_eq!(
+                    Table::decode(TableNumber::new(3), "orders", &bytes[..len]),
+                    None
+                );
             }
         }
         // Only the key can decide about the place.
         for wrong in [vec![], vec![1]] {
             table.placed_by = Some(wrong);
-            assert_eq!(Table::decode(3, "orders", &table.encode()), None);
+            assert_eq!(
+                Table::decode(TableNumber::new(3), "orders", &table.encode()),
+                None
+            );
         }
     }
 
@@ -479,16 +489,25 @@ mod tests {
         let mut table = orders();
         let id = "01941f29-7c00-7aaa-bfff-00000000fffe".parse().unwrap();
         let values = [Value::Uuid(id), Value::Int(42), Value::Text("x".into())];
-        assert_eq!(table.row_key(0, &values).place, 0xfffe);
+        assert_eq!(
+            table.row_key(TableNumber::new(0), &values).place,
+            RowPlace::new(0xfffe)
+        );
         table.key = vec![1];
-        assert_eq!(table.row_key(0, &values).place, 17_078);
+        assert_eq!(
+            table.row_key(TableNumber::new(0), &values).place,
+            RowPlace::new(17_078)
+        );
         table.key = vec![2, 1];
-        assert_eq!(table.row_key(0, &values).place, 5_254);
+        assert_eq!(
+            table.row_key(TableNumber::new(0), &values).place,
+            RowPlace::new(5_254)
+        );
 
         table.key = vec![0];
         let key = |text| {
             let n = Value::parse(text, Type::Numeric).unwrap();
-            table.row_key(0, &[n])
+            table.row_key(TableNumber::new(0), &[n])
         };
         assert_eq!(key("1.0"), key("1.00"));
         assert_ne!(key("1.0"), key("10"));
@@ -496,10 +515,19 @@ mod tests {
         // Tables with sorted keys.
         table.key = vec![0, 1];
         table.placed_by = Some(vec![0]);
-        assert_eq!(table.row_key(0, &values).place, 0xfffe);
+        assert_eq!(
+            table.row_key(TableNumber::new(0), &values).place,
+            RowPlace::new(0xfffe)
+        );
         table.placed_by = Some(vec![1]);
-        assert_eq!(table.row_key(0, &values).place, 37_733);
+        assert_eq!(
+            table.row_key(TableNumber::new(0), &values).place,
+            RowPlace::new(37_733)
+        );
         table.placed_by = Some(vec![0, 1]);
-        assert_eq!(table.row_key(0, &values).place, 62_305);
+        assert_eq!(
+            table.row_key(TableNumber::new(0), &values).place,
+            RowPlace::new(62_305)
+        );
     }
 }

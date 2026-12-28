@@ -10,7 +10,8 @@ use raft::{GetEntriesContext, RaftState};
 
 use super::vote::{Members, Vote, VoteFile};
 use crate::log::{FILE_HEADER_LEN, Log, LogIdentity, LogPosition, Replay};
-use crate::record::{Copies, Lsn, Record};
+use crate::numbers::Lsn;
+use crate::record::{Copies, Record};
 use crate::storage::{Storage, StorageError};
 
 /// Remembers the place of every so many-th frame. The others are found by going on from there.
@@ -357,13 +358,14 @@ mod tests {
     use raft::Storage as _;
 
     use super::*;
+    use crate::numbers::ShardCount;
     use crate::sim::{MemDirectory, MemDisk};
     use crate::types::ShardId;
 
     const ID: LogIdentity = LogIdentity {
         database: 42,
         shard: ShardId(1),
-        shard_count: 4,
+        shard_count: ShardCount::new(4).unwrap(),
     };
 
     fn empty_log() -> MemDisk {

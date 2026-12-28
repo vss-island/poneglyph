@@ -8,7 +8,7 @@ use super::*;
 
 const PURSES: u8 = 8;
 const TOTAL: u64 = 1_000;
-const TABLE: u32 = 4;
+const TABLE: TableNumber = TableNumber::new(4);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Purse {
@@ -50,7 +50,7 @@ impl std::iter::Sum for Purse {
 fn key(n: u8) -> RowKey {
     RowKey {
         table: TABLE,
-        place: n.into(),
+        place: RowPlace::new(n.into()),
         key: [n].into(),
     }
 }
@@ -64,8 +64,8 @@ fn purses(state: &State) -> Purse {
 
 impl Cluster {
     /// A purse with its posting time, as a client would have read it.
-    fn purse(&self, n: u8) -> (Option<u64>, Purse) {
-        let shard = &self.shards[key(n).shard(self.disks.len() as u16).0 as usize];
+    fn purse(&self, n: u8) -> (Option<Time>, Purse) {
+        let shard = &self.shards[key(n).shard(self.shard_count()).0 as usize];
         match shard.state().row(&key(n)).unwrap() {
             Some(row) => (Some(row.posted_at), Purse::load(&row.value)),
             None => (None, Purse::default()),
@@ -73,8 +73,8 @@ impl Cluster {
     }
 
     /// When a row was written, or `None` if it isn't there.
-    fn purse_time(&self, n: u8) -> Option<u64> {
-        let shard = &self.shards[key(n).shard(self.disks.len() as u16).0 as usize];
+    fn purse_time(&self, n: u8) -> Option<Time> {
+        let shard = &self.shards[key(n).shard(self.shard_count()).0 as usize];
         shard.state().row(&key(n)).unwrap().map(|row| row.posted_at)
     }
 
@@ -95,13 +95,16 @@ impl Cluster {
         if !is_all && to_at.is_some() && self.rng.below(2) == 0 {
             let limit = (0, amount as i64);
             let take = Step::adding(2, &[(0, -(amount as i64))], limit);
-            steps.insert(0, Arc::new(take));
+            steps.insert(StepNumber::new(0), Arc::new(take));
             // One row can get several changes.
             let part = self.rng.below(amount + 1) as i64;
             let rest = amount as i64 - part;
-            steps.insert(1, Arc::new(Step::adding(2, &[(0, part)], (0, 0))));
             steps.insert(
-                2,
+                StepNumber::new(1),
+                Arc::new(Step::adding(2, &[(0, part)], (0, 0))),
+            );
+            steps.insert(
+                StepNumber::new(2),
                 Arc::new(Step::adding(2, &[(0, rest), (1, 1)], (0, part))),
             );
         }
@@ -122,7 +125,10 @@ impl Cluster {
         ];
         if !steps.is_empty() {
             let update = |n, steps| Write::Update { key: key(n), steps };
-            writes = vec![update(from, vec![0]), update(to, vec![1, 2])];
+            writes = vec![
+                update(from, vec![StepNumber::new(0)]),
+                update(to, vec![StepNumber::new(1), StepNumber::new(2)]),
+            ];
         }
         if self.rng.below(2) == 0 {
             writes.reverse();
@@ -133,7 +139,7 @@ impl Cluster {
             writes,
             must_be_new,
             steps,
-            after: 0,
+            after: Time::ZERO,
         });
         Some(token)
     }
@@ -166,7 +172,7 @@ fn rows_change_as_a_whole_and_no_change_gets_lost() {
         let mut late = Vec::new();
         let clocks = Arc::new(Mutex::new(Vec::new()));
         // What each snapshot has found so far, by its time.
-        type Found = BTreeMap<(u64, usize), Vec<Option<Purse>>>;
+        type Found = BTreeMap<(Time, usize), Vec<Option<Purse>>>;
         let found = Arc::new(Mutex::new(Found::new()));
         for round in 0..500 {
             let shard = c.rng.below(shards as u64) as usize;
