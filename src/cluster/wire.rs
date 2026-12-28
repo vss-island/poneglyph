@@ -12,6 +12,8 @@ use tokio::time::timeout;
 use super::node_file::{LogEnd, Start};
 use crate::numbers::{ShardCount, Time};
 use crate::question::{Answer, Question};
+use crate::record::Copies;
+use crate::replica::{Change, Members, Progress};
 use crate::shard::{CommitResult, PeerMessage};
 use crate::types::{ShardId, Transaction};
 
@@ -39,8 +41,8 @@ pub(super) struct Hello {
     pub start: Start,
     /// The shards that only this node has, whether or not they run, and their epochs.
     pub shards: Vec<(ShardId, u64)>,
-    /// The shards that the node has a copy of, and the nodes with all copies.
-    pub copies: Vec<(ShardId, Vec<u16>)>,
+    /// Which nodes have the copies of which shards, as far as the node knows.
+    pub copies: Vec<(ShardId, Members)>,
     /// The sender's wall clock.
     pub now: Time,
 }
@@ -67,6 +69,8 @@ impl Refusal {
 pub(crate) enum Frame {
     /// These shards run on the sender's node, with these epochs.
     Running(Vec<(ShardId, u64)>),
+    /// Which nodes have the copies of these shards, as far as the sender knows.
+    Members(Vec<(ShardId, Members)>),
     /// The sender has given these shards to the other node, which should take them.
     Given(Vec<(ShardId, u64)>),
     /// A shard of the sender's node has stopped.
@@ -104,6 +108,8 @@ pub(crate) enum Request {
     Clock,
     /// For a backup: where the log ends once it has every record up to this time.
     End(Time),
+    /// For the leader of a shard with several copies: change which nodes have them, or who leads.
+    Change(Change),
     /// Not for the shard itself, but for the node that has its files.
     Move(MoveRequest),
     /// Where all shards are. The shard doesn't matter.
@@ -115,6 +121,10 @@ pub(crate) enum Request {
 pub(crate) enum MoveRequest {
     /// From the operator: get this shard from the node that has it.
     Take,
+    /// From the operator: get one more copy of this shard, which has been shared.
+    Copy,
+    /// From the operator: let other nodes have copies of this shard too.
+    Share,
     /// A part of the shard's log, from this byte on.
     Log(u64),
     /// Stop the shard, and give it to the node that asks.
@@ -123,7 +133,8 @@ pub(crate) enum MoveRequest {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum MoveResponse {
-    Taken,
+    /// What the operator wanted is done.
+    Done,
     /// Empty at the end of the log.
     Log {
         bytes: Vec<u8>,
@@ -141,11 +152,30 @@ pub(crate) enum Response {
     Read(Result<Answer, ReadError>),
     Clock(Time),
     End(LogEnd),
+    Changed(Changed),
     Move(MoveResponse),
-    /// The node of each shard, if it is known, and whether the shard runs.
-    Places(Vec<(Option<u16>, bool)>),
+    Places(Vec<Whereabouts>),
     /// The shard has stopped, so the outcome is unknown.
     Lost,
+}
+
+/// The answer to [`Request::Change`].
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Changed {
+    pub progress: Progress,
+    /// That of the leader.
+    pub term: u64,
+    /// Who has the copies now.
+    pub members: Members,
+}
+
+/// What a node knows about where a shard is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Whereabouts {
+    pub node: Option<u16>,
+    pub is_running: bool,
+    /// Which nodes have the copies, if there can be several.
+    pub copies: Option<Copies>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

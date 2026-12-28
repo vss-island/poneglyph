@@ -8,8 +8,10 @@ use std::cell::RefCell;
 use raft::prelude::{ConfState, Entry, HardState, Snapshot};
 use raft::{GetEntriesContext, RaftState};
 
-use super::vote::{Vote, VoteFile};
-use crate::log::{FILE_HEADER_LEN, Ignore, Log, LogIdentity, LogPosition};
+use super::vote::{Members, Vote, VoteFile};
+use crate::log::{FILE_HEADER_LEN, Log, LogIdentity, LogPosition, Replay};
+use crate::numbers::Lsn;
+use crate::record::{Copies, Record};
 use crate::storage::{Storage, StorageError};
 
 /// Remembers the place of every so many-th frame. The others are found by going on from there.
@@ -18,8 +20,12 @@ const MARK_EVERY: u64 = if cfg!(test) { 4 } else { 64 };
 pub(super) struct Frames<S> {
     log: Log<S>,
     vote: VoteFile,
-    /// The numbers of all copies.
-    copies: Vec<u64>,
+    /// The frames that say who has the copies, and that are not confirmed yet as far as this copy knows.
+    /// `vote` has what was confirmed before them.
+    changes: Vec<Members>,
+    /// Who had the copies after each of these changes, or after one was cut off, since the last
+    /// [`Self::take_steps`].
+    steps: Vec<Copies>,
     /// Where frame 1 starts, and every [`MARK_EVERY`]-th after it.
     marks: Vec<u64>,
     /// Each term that has a frame, with its first one.
@@ -31,6 +37,29 @@ pub(super) struct Frames<S> {
     failure: RefCell<Option<StorageError>>,
 }
 
+/// Finds the frames of a log that say who has the copies.
+#[derive(Default)]
+struct Changes {
+    /// How many frames there were before this one.
+    frames: u64,
+    /// With the number of the frame, counted from where it began to look.
+    changes: Vec<(u64, Copies)>,
+}
+
+impl Replay for Changes {
+    fn record(&mut self, _: Lsn, entry: &crate::record::Entry) -> Result<(), StorageError> {
+        if let Record::Copies(copies) = &entry.record {
+            self.changes.push((self.frames + 1, copies.clone()));
+        }
+        Ok(())
+    }
+
+    fn end_frame(&mut self, _: LogPosition) -> Result<(), StorageError> {
+        self.frames += 1;
+        Ok(())
+    }
+}
+
 impl<S: Storage> Frames<S> {
     /// `confirmed` is the end of what the store has, if it has anything.
     pub fn open(
@@ -38,13 +67,14 @@ impl<S: Storage> Frames<S> {
         identity: &LogIdentity,
         confirmed: Option<LogPosition>,
         vote: VoteFile,
-        copies: Vec<u64>,
     ) -> Result<Self, StorageError> {
-        let log = Log::open(storage, identity, confirmed, &mut Ignore)?;
+        let mut found = Changes::default();
+        let log = Log::open(storage, identity, confirmed, &mut found)?;
         let mut frames = Self {
             log,
             vote,
-            copies,
+            changes: Vec::new(),
+            steps: Vec::new(),
             marks: Vec::new(),
             terms: Vec::new(),
             count: 0,
@@ -64,7 +94,42 @@ impl<S: Storage> Frames<S> {
             let detail = "the store ends in the middle of a frame";
             return Err(StorageError::Corrupt(detail.into()));
         }
+        // The store has nothing about them, but whoever wrote it had first put them into the vote file.
+        let since = frames.vote.members().since;
+        let found = found.changes.into_iter().map(|(frame, copies)| Members {
+            since: frames.confirmed + frame,
+            copies,
+        });
+        frames.changes = found.filter(|m| m.since > since).collect();
         Ok(frames)
+    }
+
+    /// Who has the copies for certain, and since when.
+    pub fn confirmed_members(&self) -> &Members {
+        self.vote.members()
+    }
+
+    /// Who has the copies, going by the last frame that says so. That counts as soon as the frame is in the
+    /// log, whether or not it is confirmed. If it gets cut off, those before it count again.
+    pub fn copies(&self) -> &Copies {
+        let last = self.changes.last();
+        &last.unwrap_or(self.confirmed_members()).copies
+    }
+
+    /// The changes of [`Self::copies`] since the last call, one by one.
+    pub fn take_steps(&mut self) -> Vec<Copies> {
+        std::mem::take(&mut self.steps)
+    }
+
+    /// Must be called when a frame is confirmed. If it says who has the copies, that is on disk before
+    /// this returns.
+    pub fn confirm(&mut self, index: u64) -> Result<Option<Members>, StorageError> {
+        if self.changes.first().is_none_or(|m| m.since > index) {
+            return Ok(None);
+        }
+        let members = self.changes.remove(0);
+        self.vote.set_members(members.clone())?;
+        Ok(Some(members))
     }
 
     fn note(&mut self, offset: u64, term: u64) {
@@ -150,8 +215,18 @@ impl<S: Storage> Frames<S> {
                 frame => frame,
             };
             let offset = self.log.position().offset;
-            self.log.append_frame(frame)?;
+            let mut found = Changes::default();
+            self.log.append_frame(frame, &mut found)?;
             self.note(offset, entry.term);
+            if let Some((_, copies)) = found.changes.pop()
+                && entry.index > self.confirmed_members().since
+            {
+                self.steps.push(copies.clone());
+                self.changes.push(Members {
+                    since: entry.index,
+                    copies,
+                });
+            }
         }
         Ok(())
     }
@@ -165,6 +240,10 @@ impl<S: Storage> Frames<S> {
         self.count = count;
         self.marks.truncate(count.div_ceil(MARK_EVERY) as usize);
         self.terms.retain(|(_, first)| *first <= count);
+        if self.changes.last().is_some_and(|m| m.since > count) {
+            self.changes.retain(|m| m.since <= count);
+            self.steps.push(self.copies().clone());
+        }
         Ok(())
     }
 
@@ -218,8 +297,11 @@ impl<S: Storage> raft::Storage for Frames<S> {
             },
             commit: self.confirmed,
         };
+        let members = self.copies();
+        let ids = |nodes: &[u16]| nodes.iter().map(|node| u64::from(*node)).collect();
         let conf_state = ConfState {
-            voters: self.copies.clone(),
+            voters: ids(&members.voters),
+            learners: ids(&members.joining),
             ..ConfState::default()
         };
         Ok(RaftState::new(hard_state, conf_state))
@@ -293,8 +375,13 @@ mod tests {
     }
 
     fn open(disk: &MemDisk, confirmed: Option<LogPosition>) -> Frames<MemDisk> {
-        let vote = VoteFile::create(Box::new(MemDirectory::default()), ID).unwrap();
-        Frames::open(disk.clone(), &ID, confirmed, vote, vec![1, 2, 3]).unwrap()
+        let vote = VoteFile::create(
+            Box::new(MemDirectory::default()),
+            ID,
+            Vote::default(),
+            Members::default(),
+        );
+        Frames::open(disk.clone(), &ID, confirmed, vote.unwrap()).unwrap()
     }
 
     fn entry(index: u64, term: u64) -> Entry {

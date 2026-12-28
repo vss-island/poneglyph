@@ -39,7 +39,7 @@ use crate::log::{
 };
 use crate::numbers::{Lsn, ShardCount, Time};
 use crate::question::{Answer, Question};
-use crate::record::{Entry, take};
+use crate::record::{Entry, Record, take};
 use crate::sql::value::{Type, Value};
 use crate::storage::{StorageError, sync_dir};
 use crate::types::{Error, ShardId, Write as Change};
@@ -713,7 +713,12 @@ impl Replay for Kept {
             }
         }
         self.bytes += 64;
-        self.entries.push(entry.clone());
+        let mut entry = entry.clone();
+        if let Record::Copies(_) = entry.record {
+            // The new database has its own nodes. This keeps the time and says nothing about them.
+            entry.record = Record::Leader;
+        }
+        self.entries.push(entry);
         Ok(())
     }
 }

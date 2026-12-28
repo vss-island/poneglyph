@@ -658,6 +658,9 @@ impl Open {
         } in found
         {
             let key = table.row_key(number, &old);
+            let work = step
+                .as_ref()
+                .map(|(len, step)| len + step.work(&old, new.as_deref()));
             let stays = new
                 .as_ref()
                 .is_some_and(|new| table.row_key(number, new) == key);
@@ -666,8 +669,8 @@ impl Open {
                 new => (None, new),
             };
             let mut source = Source::Row(table.clone(), old);
-            if let Some((len, step)) = &step {
-                match self.update_row(&key, posted_at, &value, (number_of_step, *len), source) {
+            if let (Some((_, step)), Some(work)) = (&step, work) {
+                match self.update_row(&key, posted_at, &value, (number_of_step, work), source) {
                     Ok(()) => {
                         looked_at.remove(&key);
                         self.writes.steps.insert(number_of_step, step.clone());
@@ -717,22 +720,21 @@ impl Open {
     }
 
     /// Lets the shard change a row at the commit. `value` is what comes out as far as is known now, and the
-    /// step comes with its length. Gives back `source` if this row has to be written with
+    /// step comes with the work that it is for the shard. Gives back `source` if this row has to be written with
     /// [`Self::write_row`] instead.
     fn update_row(
         &mut self,
         key: &RowKey,
         posted_at: Option<Time>,
         value: &Option<Arc<[u8]>>,
-        (step, step_len): (StepNumber, usize),
+        (step, work): (StepNumber, usize),
         source: Source,
     ) -> Result<(), Source> {
         let (write, open) = match self.own.get(key) {
             None => (self.writes.len(), posted_at),
             Some(own) => (own.write, own.open),
         };
-        let row_len = value.as_ref().map_or(0, |row| row.len());
-        if open.is_none() || !self.own.leave_to_shard(step_len + row_len) {
+        if open.is_none() || !self.own.leave_to_shard(work) {
             return Err(source);
         }
         match self.writes.writes.get_mut(write) {

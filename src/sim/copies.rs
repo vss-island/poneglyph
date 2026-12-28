@@ -8,11 +8,16 @@ use raft::prelude::{Message, MessageType};
 
 use super::network::{Auditor, Payer};
 use super::*;
-use crate::replica::{Event, Replica, Settings, VoteFile};
+use crate::replica::{Change, Event, Members, Progress, Replica, Settings, Vote, VoteFile};
 
+/// How many copies each shard has at first.
 const COPIES: usize = 3;
+/// Machines that can get one later.
+const MORE: usize = 2;
 
 struct Copy {
+    /// Whether the machine has files of the shard.
+    exists: bool,
     disk: MemDisk,
     directory: MemDirectory,
     /// For the vote.
@@ -34,6 +39,8 @@ struct Group {
     leaders: BTreeMap<u64, usize>,
     /// What some copy has said is confirmed.
     confirmed: Vec<Vec<u8>>,
+    /// Who has the copies, as the last copy that heard of it said.
+    members: Members,
 }
 
 /// Uses the inboxes, clients and checks of a [`Cluster`], but not its shards.
@@ -47,6 +54,9 @@ struct Machines {
     takeovers: usize,
     stale: usize,
     crashes: usize,
+    /// Copies that came, and copies that went.
+    joined: usize,
+    left: usize,
 }
 
 impl Machines {
@@ -56,10 +66,16 @@ impl Machines {
         let mut groups = Vec::new();
         for shard in 0..shards {
             let mut group = Group::default();
-            for _ in 0..COPIES {
+            group.members.copies.voters = (1..=COPIES as u16).collect();
+            for i in 0..COPIES + MORE {
                 let votes = MemDirectory::default();
-                VoteFile::create(Box::new(votes.clone()), c.identity(shard)).unwrap();
+                if i < COPIES {
+                    let (own, identity) = (Box::new(votes.clone()), c.identity(shard));
+                    VoteFile::create(own, identity, Vote::default(), group.members.clone())
+                        .unwrap();
+                }
                 group.copies.push(Copy {
+                    exists: i < COPIES,
                     disk: MemDisk::with_bytes(c.disks[shard].bytes()),
                     directory: MemDirectory::with_contents(c.directories[shard].contents()),
                     votes,
@@ -81,6 +97,8 @@ impl Machines {
             takeovers: 0,
             stale: 0,
             crashes: 0,
+            joined: 0,
+            left: 0,
         };
         machines.start_all();
         machines
@@ -88,7 +106,7 @@ impl Machines {
 
     fn start_all(&mut self) {
         for shard in 0..self.groups.len() {
-            for i in 0..COPIES {
+            for i in 0..COPIES + MORE {
                 self.start(shard, i);
             }
         }
@@ -97,20 +115,19 @@ impl Machines {
     /// Starts a copy that is down, unless its machine is lost.
     fn start(&mut self, shard: usize, i: usize) {
         let copy = &mut self.groups[shard].copies[i];
-        if copy.replica.is_some() || self.lost == Some(i) {
+        if !copy.exists || copy.replica.is_some() || self.lost == Some(i) {
             return;
         }
         let identity = self.c.identity(shard);
         let settings = Settings {
             identity,
             id: i as u64 + 1,
-            copies: (1..=COPIES as u64).collect(),
             memory: self.c.memory,
-            patience: Some(10 + 3 * ((shard + i) % COPIES)),
+            patience: Some(10 + 2 * ((shard + i) % (COPIES + MORE))),
         };
         let directory = copy.directory.clone();
         let open = Box::new(move || Ok(Box::new(directory.clone()) as Box<dyn Directory>));
-        let replica = VoteFile::open(Box::new(copy.votes.clone()), identity)
+        let replica = VoteFile::open(Box::new(copy.votes.clone()), identity, &[])
             .and_then(|vote| Replica::open(settings, copy.disk.clone(), vote, open));
         copy.compared = 0;
         match replica {
@@ -131,7 +148,7 @@ impl Machines {
         self.set_fuse(shard, i, &None);
         let copy = &mut self.groups[shard].copies[i];
         copy.replica = None;
-        self.crashes += 1;
+        self.crashes += usize::from(copy.exists);
         copy.messages.clear();
         if self.c.rng.below(3) > 0 {
             copy.disk.lose_power(&mut self.c.rng);
@@ -246,6 +263,12 @@ impl Machines {
                     self.groups[shard].copies[i].leads = true;
                 }
                 Event::Follows => self.forget_clients(shard, i),
+                Event::Copies(members) => {
+                    let group = &mut self.groups[shard];
+                    if members.since > group.members.since {
+                        group.members = members;
+                    }
+                }
                 Event::Says(outputs) => {
                     for output in &outputs {
                         if let Output::Reply { to, .. } = output {
@@ -259,11 +282,104 @@ impl Machines {
         Ok(())
     }
 
+    /// Somebody wants another machine to have a copy, or to lead. There are always at least three. Returns
+    /// whether something begins to change.
+    fn change(&mut self, shard: usize) -> bool {
+        let c = &mut self.c;
+        let group = &mut self.groups[shard];
+        let exist: Vec<_> = group.copies.iter().map(|copy| copy.exists).collect();
+        let Some(leader) = group.copies.iter_mut().rfind(|copy| copy.leads) else {
+            return false;
+        };
+        let replica = leader.replica.as_mut().expect("it leads");
+        if replica.shard().is_none() {
+            return false;
+        }
+        let copies = replica.members().copies.clone();
+        let any = 1 + c.rng.below((COPIES + MORE) as u64) as u16;
+        let leave = |node| Change::Leave {
+            node,
+            instead: None,
+        };
+        let change = match (&copies.joining[..], copies.voters.len()) {
+            _ if c.rng.below(5) == 0 => Change::Lead(any),
+            ([node, ..], _) if c.rng.below(10) > 0 => Change::Vote(*node),
+            ([node, ..], _) => leave(*node),
+            (_, COPIES) => Change::Join(any),
+            (_, n) if n < COPIES + MORE && c.rng.below(3) == 0 => Change::Join(any),
+            _ => leave(any),
+        };
+        let is_lost = |node| self.lost.is_some_and(|lost| lost + 1 == usize::from(node));
+        let exists = |node| exist[usize::from(node) - 1];
+        if matches!(change, Change::Join(node) if is_lost(node) || exists(node)) {
+            return false; // A machine asks for itself, and only once it has deleted its earlier copy.
+        }
+        let progress = match replica.change(change, c.now) {
+            Ok(progress) => progress,
+            Err(e) => panic!("{e}"), // It only writes to memory.
+        };
+        if progress == Progress::Done && matches!(change, Change::Leave { .. }) {
+            assert!(!copies.has(any));
+        }
+        progress == Progress::Started
+    }
+
+    /// A machine hears who has the copies. If it joined, it makes its files, and if it left, it deletes
+    /// them.
+    fn hear(&mut self, shard: usize, i: usize) {
+        let identity = self.c.identity(shard);
+        let node = i as u16 + 1;
+        let latest = self.groups[shard].members.clone();
+        if self.lost == Some(i) {
+            return;
+        }
+        if !self.groups[shard].copies[i].exists {
+            // Any leader can say so, also one that was replaced.
+            let leaders = self.groups[shard].copies.iter().filter(|copy| copy.leads);
+            let leaders: Vec<_> = leaders.filter_map(|copy| copy.replica.as_ref()).collect();
+            if leaders.is_empty() {
+                return;
+            }
+            let leader = leaders[self.c.rng.below(leaders.len() as u64) as usize];
+            let (term, members) = (leader.term_and_vote().0, leader.members().clone());
+            if !members.copies.joining.contains(&node) {
+                return;
+            }
+            let copy = &mut self.groups[shard].copies[i];
+            if VoteFile::join(Box::new(copy.votes.clone()), identity, term, members).is_err() {
+                return;
+            }
+            copy.disk = MemDisk::default();
+            Log::create(&mut copy.disk, &identity).unwrap();
+            copy.directory = MemDirectory::default();
+            copy.exists = true;
+            self.joined += 1;
+            self.start(shard, i);
+        } else if !latest.copies.has(node) {
+            let copy = &mut self.groups[shard].copies[i];
+            let is_old = |r: &Replica<_, _>| r.members().since <= latest.since;
+            if copy.replica.as_ref().is_some_and(is_old) {
+                self.crash(shard, i);
+                self.crashes -= 1;
+                let copy = &mut self.groups[shard].copies[i];
+                copy.exists = false;
+                let file = VoteFile::open(Box::new(copy.votes.clone()), identity, &[]);
+                file.unwrap().set_members(latest).unwrap();
+                self.left += 1;
+                // The machine deletes its files before it asks to join again, on the same connection. So
+                // what the earlier copy said doesn't arrive after that.
+                for other in &mut self.groups[shard].copies {
+                    other.messages.retain(|m| m.from != u64::from(node));
+                }
+            }
+        }
+    }
+
     /// A copy that doesn't know yet that another one has taken over.
     fn old_leader(&self, shard: usize) -> Option<usize> {
         let group = &self.groups[shard];
         let (_, leader) = group.leaders.last_key_value()?;
-        (0..COPIES).find(|i| i != leader && group.copies[*i].leads)
+        (0..COPIES + MORE).find(|i| i != leader && group.copies[*i].leads)
     }
 
     fn tick(&mut self, shard: usize, i: usize) {
@@ -294,21 +410,51 @@ impl Machines {
             && self.groups.iter_mut().all(is_done)
     }
 
+    /// Shows what the copies are waiting for.
+    fn explain(&mut self) {
+        println!("lost: {:?}", self.lost);
+        for (shard, group) in self.groups.iter_mut().enumerate() {
+            println!("shard {shard}: {:?}", group.members);
+            for (i, copy) in group.copies.iter_mut().enumerate() {
+                let Some(replica) = &mut copy.replica else {
+                    println!("  {}: exists: {}", i + 1, copy.exists);
+                    continue;
+                };
+                let (count, confirmed) = (replica.frame_count(), replica.confirmed());
+                let waits = replica.shard().map(|s| (s.is_waiting(), s.is_reading()));
+                println!(
+                    "  {}: leads: {}, frames: {count}, confirmed: {confirmed}, term and vote: {:?}, \
+                     waits: {waits:?}, {:?}",
+                    i + 1,
+                    copy.leads,
+                    replica.term_and_vote(),
+                    replica.members(),
+                );
+            }
+        }
+    }
+
     /// Repairs everything except for a lost machine, and waits until there is nothing left to do. Then
     /// checks that all copies are the same.
     fn settle(&mut self) {
         self.cut_off = None;
         self.is_settling = true;
         for shard in 0..self.groups.len() {
-            for i in 0..COPIES {
+            for i in 0..COPIES + MORE {
                 self.set_fuse(shard, i, &None);
             }
         }
         for round in 0.. {
-            assert!(round < 20_000, "the copies never finish");
+            if round == 20_000 {
+                self.explain();
+                panic!("the copies never finish");
+            }
             self.start_all();
             for shard in 0..self.groups.len() {
-                for i in 0..COPIES {
+                for i in 0..COPIES + MORE {
+                    self.hear(shard, i);
+                }
+                for i in 0..COPIES + MORE {
                     if round % 4 == 0 {
                         self.tick(shard, i);
                     }
@@ -348,6 +494,7 @@ impl Machines {
 #[test]
 fn copies_take_over_without_losing_a_payment() {
     let (mut takeovers, mut stale, mut crashes, mut payments) = (0, 0, 0, 0);
+    let (mut joined, mut left) = (0, 0);
     let (mut acknowledged, mut reads, mut snapshots, mut losses) = (0, 0, 0, 0);
     for seed in seeds(400) {
         println!("seed {seed}"); // Shown only if the test fails.
@@ -356,12 +503,15 @@ fn copies_take_over_without_losing_a_payment() {
         let mut payers: Vec<_> = (0..3).map(|_| Payer::new()).collect();
         let mut auditor = Auditor::default();
         let steps = 2_500 * shards as u64;
+        // In every other run, the same three machines keep the copies.
+        let machines = if seed % 2 == 0 { COPIES } else { COPIES + MORE };
         // One run in three goes on with two machines from here.
-        let loss = m.c.rng.below(3 * steps);
+        let mut loss = (m.c.rng.below(3 * steps), None);
         for step in 0..steps {
             let shard = m.c.rng.below(shards as u64) as usize;
-            let i = m.c.rng.below(COPIES as u64) as usize;
-            if step == loss {
+            let i = m.c.rng.below(machines as u64) as usize;
+            if step == loss.0 {
+                let i = loss.1.unwrap_or(i);
                 for shard in 0..shards {
                     m.crash(shard, i);
                 }
@@ -391,7 +541,7 @@ fn copies_take_over_without_losing_a_payment() {
                     // A machine stops, or once in a while all of them.
                     let all = m.c.rng.below(6) == 0;
                     for shard in 0..shards {
-                        for other in 0..COPIES {
+                        for other in 0..COPIES + MORE {
                             if all || other == i {
                                 m.crash(shard, other);
                             }
@@ -410,6 +560,15 @@ fn copies_take_over_without_losing_a_payment() {
                     };
                 }
                 21..24 => m.start(shard, i),
+                70..76 if machines > COPIES => {
+                    let leader = m.groups[shard].copies.iter().rposition(|copy| copy.leads);
+                    let will_lose = (step..steps).contains(&loss.0);
+                    if m.change(shard) && will_lose && m.c.rng.below(10) == 0 {
+                        // The worst moment is while only some have heard of the change.
+                        loss = (step + 1 + m.c.rng.below(100), leader);
+                    }
+                }
+                76..80 if machines > COPIES => m.hear(shard, i),
                 // Time stands almost still on a machine that is cut off, because it is overloaded, for
                 // example. So its copies go on leading for a while after others have taken over.
                 24..60 if m.cut_off == Some(i) && m.c.rng.below(8) > 0 => {}
@@ -435,16 +594,20 @@ fn copies_take_over_without_losing_a_payment() {
         takeovers += m.takeovers;
         stale += m.stale;
         crashes += m.crashes;
+        joined += m.joined;
+        left += m.left;
         payments += payers.iter().map(|p| p.payments).sum::<usize>();
         acknowledged += m.c.acknowledged.len();
         reads += m.c.reads.load(Ordering::Relaxed);
     }
     println!("{takeovers} takeovers, {stale} while the old leader still thought it led");
     println!("{crashes} crashes, {losses} machines lost, {payments} payments passed on");
+    println!("{joined} new copies, {left} deleted");
     println!("{acknowledged} rows, {reads} reads, {snapshots} scans of a shard");
     // Guards against a change that quietly stops this from testing anything.
     assert!(takeovers > 1_500 && stale > 70 && crashes > 3_000 && losses > 60);
-    assert!(payments > 1_500 && acknowledged > 8_000 && reads > 10_000 && snapshots > 1_500);
+    assert!(joined > 150 && left > 30);
+    assert!(payments > 1_500 && acknowledged > 8_000 && reads > 10_000 && snapshots > 1_000);
 }
 
 impl Machines {
@@ -577,6 +740,89 @@ fn nobody_gets_a_second_vote_in_a_term() {
     assert!(ask(2));
     assert!(!ask(3), "it forgot its vote");
     assert!(ask(2), "the first answer may have been lost");
+}
+
+/// An earlier copy on its machine may have confirmed something that the candidate doesn't have.
+#[test]
+fn a_new_copy_elects_nobody_before_it_knows_that_it_joined() {
+    let mut m = Machines::new(1, 1, 1 << 20);
+    let leader = m.elect(0, &[0, 1, 2], None);
+    while !matches!(
+        m.groups[0].copies[leader].replica.as_ref(),
+        Some(r) if r.members().copies.joining == [4]
+    ) {
+        let replica = m.groups[0].copies[leader].replica.as_mut().unwrap();
+        if replica.shard().is_some() {
+            replica.change(Change::Join(4), Time::new(1)).unwrap();
+        }
+        m.elect(0, &[0, 1, 2], None);
+    }
+    while !m.groups[0].copies[3].exists {
+        m.hear(0, 3);
+    }
+    for kind in [MessageType::MsgRequestPreVote, MessageType::MsgRequestVote] {
+        let mut message = Message {
+            from: 2,
+            to: 4,
+            term: 9,
+            log_term: 9,
+            index: 1_000,
+            ..Message::default()
+        };
+        message.set_msg_type(kind);
+        let replica = m.groups[0].copies[3].replica.as_mut().unwrap();
+        replica.receive(message).unwrap();
+        replica.run(|answer| panic!("{answer:?}")).unwrap();
+    }
+    m.settle();
+    let [old, new] = [0, 3].map(|i| m.groups[0].copies[i].disk.bytes());
+    assert!(old == new);
+}
+
+/// While the lead is being handed over, the shard does nothing.
+#[test]
+fn a_copy_that_can_not_take_over_holds_nobody_up() {
+    let mut m = Machines::new(1, 1, 1 << 20);
+    let leader = m.elect(0, &[0, 1, 2], None);
+    let lost = (leader + 1) % COPIES;
+    let others: Vec<_> = (0..COPIES).filter(|i| *i != lost).collect();
+    m.crash(0, lost);
+    // After a while the leader notices.
+    for _ in 0..30 {
+        m.elect(0, &others, None);
+        m.tick(0, leader);
+    }
+    m.elect(0, &others, None);
+    let replica = m.groups[0].copies[leader].replica.as_mut().unwrap();
+    assert!(replica.shard().is_some());
+    let change = Change::Lead(lost as u16 + 1);
+    let progress = replica.change(change, Time::new(1)).unwrap();
+    assert!(matches!(progress, Progress::Waits(_)), "{progress:?}");
+    assert!(replica.shard().is_some());
+}
+
+/// The operator may have been told by a node that doesn't know that it has lost its copy.
+#[test]
+fn a_copy_only_goes_if_the_new_one_counts() {
+    let mut m = Machines::new(1, 1, 1 << 20);
+    let leader = m.elect(0, &[0, 1, 2], None);
+    let node = ((leader + 1) % COPIES) as u16 + 1;
+    while m.groups[0].copies[leader]
+        .replica
+        .as_mut()
+        .unwrap()
+        .shard()
+        .is_none()
+    {
+        m.elect(0, &[0, 1, 2], None);
+    }
+    let replica = m.groups[0].copies[leader].replica.as_mut().unwrap();
+    let instead = Some(4);
+    let progress = replica
+        .change(Change::Leave { node, instead }, Time::new(1))
+        .unwrap();
+    assert!(matches!(progress, Progress::Impossible(_)), "{progress:?}");
+    assert_eq!(replica.members().copies.voters, [1, 2, 3]);
 }
 
 /// Damage to the end of a log looks like a crash in the middle of a write, so the frame is dropped.

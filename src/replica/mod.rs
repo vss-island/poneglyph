@@ -19,6 +19,9 @@
 //!   confirm, and holds that were never logged. So it is thrown away and made again from the store and
 //!   the log.
 //! - **Votes and frames are on disk before the others hear of them.**
+//! - **Copies come and go one at a time,** see [`Replica::change`]. A frame says who has them, and each copy
+//!   counts by the last such frame in its log, confirmed or not. A new copy only gets a vote of its own after
+//!   it has the frame with which it joined, and a node remembers its votes after its copy has gone.
 //!
 //! Taking over is the same as opening a shard after a crash: see [`Shard::recover`]. The term is the epoch
 //! of the frames.
@@ -32,15 +35,16 @@ mod vote;
 use std::io;
 use std::mem;
 
-use raft::prelude::{Entry, Message, MessageType};
+use raft::prelude::{ConfChangeSingle, ConfChangeType, ConfChangeV2, Entry, Message, MessageType};
 use raft::{Config, RawNode, StateRole};
+use serde::{Deserialize, Serialize};
 
 use self::frames::Frames;
-use self::vote::Vote;
-pub(crate) use self::vote::VoteFile;
+pub(crate) use self::vote::{Members, Vote, VoteFile};
 use crate::log::{Chain, Log, LogIdentity, MAX_PAYLOAD};
 use crate::numbers::Time;
 use crate::pace::Pace;
+use crate::record::Copies;
 use crate::shard::{Input, Output, Shard};
 use crate::state::State;
 use crate::storage::{Directory, Storage, StorageError};
@@ -53,6 +57,9 @@ const PATIENCE: usize = 10;
 /// How many messages with frames may be on their way to a copy. All of them are in memory, and each can
 /// have 4 MiB. A copy that was away can miss a lot, and so can the others on its node.
 const MAX_ON_THE_WAY: usize = 4;
+/// A new copy counts once it misses at most this many frames. Until it has those too, the shard may have
+/// to wait for it.
+const MAX_MISSING: u64 = 64;
 
 /// Opens the directory of the store again and again.
 pub(crate) type OpenDirectory = Box<dyn Fn() -> io::Result<Box<dyn Directory>> + Send>;
@@ -61,12 +68,38 @@ pub(crate) struct Settings {
     pub identity: LogIdentity,
     /// The number of this copy, from 1.
     pub id: u64,
-    /// The numbers of all copies.
-    pub copies: Vec<u64>,
     /// How much new data is kept in memory before it goes to the store, in bytes.
     pub memory: usize,
     /// Instead of a random number of ticks, so that a simulation can be repeated.
     pub patience: Option<usize>,
+}
+
+/// What [`Replica::change`] can do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Change {
+    /// This node gets a copy, which doesn't count yet. Nothing that an earlier copy on this node has said
+    /// may arrive after this, because Raft would take it for something that the new one has.
+    Join(u16),
+    /// The copy of this node has everything, so it counts from now on.
+    Vote(u16),
+    /// This node doesn't have a copy any more. If it goes because another one has taken its place, that
+    /// one must count, whatever whoever asks believes.
+    Leave { node: u16, instead: Option<u16> },
+    /// This node leads.
+    Lead(u16),
+}
+
+/// How far a [`Change`] is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Progress {
+    Done,
+    /// The next step is under way.
+    Started,
+    /// The copy still misses this many frames.
+    Behind(u64),
+    /// This may work later.
+    Waits(String),
+    Impossible(String),
 }
 
 /// What has happened.
@@ -76,6 +109,8 @@ pub(crate) enum Event<T> {
     /// It doesn't any more. Whoever waits for an answer from it won't get one, and the outcome is
     /// unknown.
     Follows,
+    /// These nodes have the copies for certain, and nobody needs any other copy any more.
+    Copies(Members),
     /// What the shard says.
     Says(Vec<Output<T>>),
 }
@@ -89,6 +124,8 @@ pub(crate) struct Replica<S: Storage, T> {
     /// leader.
     confirmed: u64,
     batches: u64,
+    /// Those that Raft counts.
+    copies: Copies,
 }
 
 enum Role<T> {
@@ -159,8 +196,8 @@ impl<S: Storage, T> Replica<S, T> {
     ) -> Result<Self, StorageError> {
         let identity = &settings.identity;
         let (state, position) = State::open(open_directory()?, identity, settings.memory)?;
-        let copies = settings.copies.clone();
-        let frames = Frames::open(storage, identity, position, vote, copies)?;
+        let frames = Frames::open(storage, identity, position, vote)?;
+        let copies = frames.copies().clone();
         let confirmed = frames.confirmed();
         let (min, max) = match settings.patience {
             Some(ticks) => (ticks, ticks + 1),
@@ -183,8 +220,17 @@ impl<S: Storage, T> Replica<S, T> {
             ..Config::default()
         };
         let logger = slog::Logger::root(slog::Discard, slog::o!());
+        let mut raft = RawNode::new(&config, frames, &logger).map_err(corrupt)?;
+        if copies
+            .voters
+            .iter()
+            .map(|n| u64::from(*n))
+            .eq([settings.id])
+        {
+            raft.campaign().map_err(corrupt)?; // There is nobody to wait for.
+        }
         Ok(Self {
-            raft: RawNode::new(&config, frames, &logger).map_err(corrupt)?,
+            raft,
             role: Role::Follows {
                 state: Box::new(state),
                 chain: Chain::new(identity, position),
@@ -193,12 +239,22 @@ impl<S: Storage, T> Replica<S, T> {
             open_directory,
             confirmed,
             batches: 0,
+            copies,
         })
     }
 
     /// Time goes on.
     pub fn tick(&mut self) {
+        if self.is_behind() {
+            return;
+        }
         self.raft.tick();
+    }
+
+    /// Whether [`Self::run`] has yet to write frames that Raft has. They may change who has the copies, so
+    /// this copy must not try to win an election yet.
+    fn is_behind(&self) -> bool {
+        !self.raft.raft.raft_log.unstable_entries().is_empty()
     }
 
     /// Takes a message of another copy. They can get lost, arrive twice or overtake each other.
@@ -217,6 +273,22 @@ impl<S: Storage, T> Replica<S, T> {
                 message.commit
             )));
         }
+        // A new copy doesn't have what an earlier one on this node may have confirmed. A candidate that
+        // lacks that too must not win because of it. The frame with which the node joined is later than
+        // that. Whoever has it can't have missed the end of the earlier copy.
+        let elects = [
+            MessageType::MsgRequestVote,
+            MessageType::MsgRequestPreVote,
+            MessageType::MsgTimeoutNow,
+        ];
+        if elects.contains(&message.get_msg_type())
+            && last < self.raft.store().confirmed_members().since
+        {
+            return Ok(());
+        }
+        if message.get_msg_type() == MessageType::MsgTimeoutNow && self.is_behind() {
+            return Ok(()); // The leader gives up soon, and may ask again.
+        }
         // It may be too old, or from somebody who isn't a copy. Then there is nothing to do.
         let _ = self.raft.step(message);
         Ok(())
@@ -226,12 +298,14 @@ impl<S: Storage, T> Replica<S, T> {
     /// for work on the store.
     pub fn shard(&mut self) -> Option<&mut Shard<Proposals, T>> {
         let is_leader = self.raft.raft.state == StateRole::Leader;
+        // Raft takes nothing new then. It goes on if the other copy doesn't take over soon.
+        let is_leaving = self.raft.raft.lead_transferee.is_some();
         match &mut self.role {
             Role::Leads {
                 term,
                 shard,
                 batch: None,
-            } if is_leader && *term == self.raft.raft.term => Some(shard),
+            } if is_leader && *term == self.raft.raft.term && !is_leaving => Some(shard),
             _ => None,
         }
     }
@@ -257,6 +331,118 @@ impl<S: Storage, T> Replica<S, T> {
         shard.remind(now)?;
         self.propose();
         Ok(())
+    }
+
+    /// Who has the copies for certain.
+    pub fn members(&self) -> &Members {
+        self.raft.store().confirmed_members()
+    }
+
+    /// Changes who has the copies or who leads, one step at a time, under the same conditions as
+    /// [`Self::handle`]. Whoever wants this has to call it again until there is nothing left to do.
+    ///
+    /// Only one copy comes or goes at a time. So any majority before a change has a copy in common with
+    /// any majority after it, and no two leaders can both find one.
+    pub fn change(&mut self, change: Change, now: Time) -> Result<Progress, StorageError> {
+        let own = self.settings.id as u16;
+        let mut copies = self.copies.clone();
+        match change {
+            Change::Join(node) => {
+                if copies.joining.contains(&node) {
+                    return Ok(Progress::Done);
+                }
+                if copies.voters.contains(&node) {
+                    let detail = format!("node {node} should have a copy already");
+                    return Ok(Progress::Impossible(detail));
+                }
+                copies.joining.push(node);
+            }
+            Change::Vote(node) => {
+                if copies.voters.contains(&node) {
+                    return Ok(Progress::Done);
+                }
+                let Some(place) = copies.joining.iter().position(|n| *n == node) else {
+                    let detail = format!("node {node} has no copy");
+                    return Ok(Progress::Impossible(detail));
+                };
+                let progress = self.raft.raft.prs().get(node.into());
+                let matched = progress.map_or(0, |p| p.matched);
+                let missing = self.raft.raft.raft_log.last_index() - matched;
+                // Without the first condition, the node may not even have begun with its copy.
+                if matched < self.members().since || missing > MAX_MISSING {
+                    return Ok(Progress::Behind(missing));
+                }
+                copies.joining.remove(place);
+                copies.voters.push(node);
+            }
+            Change::Leave { node, instead } => {
+                if !copies.has(node) {
+                    return Ok(Progress::Done);
+                }
+                if let Some(other) = instead.filter(|n| !copies.voters.contains(n)) {
+                    let detail = format!("node {other} has no complete copy");
+                    return Ok(Progress::Impossible(detail));
+                }
+                if node == own {
+                    let others = copies.voters.iter().filter(|n| **n != own);
+                    let matched = |node: &u16| {
+                        let progress = self.raft.raft.prs().get((*node).into());
+                        progress.filter(|p| p.recent_active).map(|p| p.matched)
+                    };
+                    let best = others
+                        .filter(|n| matched(n).is_some())
+                        .max_by_key(|n| matched(n));
+                    return Ok(match best.copied() {
+                        Some(node) => self.hand_over(node),
+                        None => Progress::Waits("no other copy can take over".into()),
+                    });
+                }
+                copies.voters.retain(|n| *n != node);
+                copies.joining.retain(|n| *n != node);
+            }
+            Change::Lead(node) => {
+                return Ok(match node {
+                    _ if node == own => Progress::Done,
+                    _ if copies.voters.contains(&node) => self.hand_over(node),
+                    _ => Progress::Impossible(format!("node {node} has no complete copy")),
+                });
+            }
+        }
+        // Otherwise nothing could be confirmed any more, not even that the change is taken back.
+        let is_there = |node: &&u16| {
+            let progress = self.raft.raft.prs().get(u64::from(**node));
+            **node == own || progress.is_some_and(|p| p.recent_active)
+        };
+        let there = copies.voters.iter().filter(is_there).count();
+        if 2 * there <= copies.voters.len() {
+            let detail = "too few of the nodes that would have the copies can be reached";
+            return Ok(Progress::Waits(detail.into()));
+        }
+        copies.voters.sort_unstable();
+        let shard = self.shard().expect("it leads and has time");
+        shard.change_copies(copies.clone(), now)?;
+        // Raft must count them before it sends the frame, because these have to confirm it. A copy that
+        // goes must not get it. It could then have more than the others and wouldn't try to lead, so if
+        // the leader fails, nobody might.
+        self.count(copies)?;
+        self.propose();
+        Ok(Progress::Started)
+    }
+
+    /// The other copy takes over once it has everything. The shard does nothing until then, or for about a
+    /// second if that fails. So this only tries it if it should work at once.
+    fn hand_over(&mut self, node: u16) -> Progress {
+        let progress = self.raft.raft.prs().get(node.into());
+        let Some(progress) = progress.filter(|p| p.recent_active) else {
+            return Progress::Waits(format!("node {node} can't be reached"));
+        };
+        let missing = self.raft.raft.raft_log.last_index() - progress.matched;
+        if missing > MAX_MISSING {
+            return Progress::Behind(missing);
+        }
+        self.raft.transfer_leader(node.into());
+        // Nobody here sees whether it does.
+        Progress::Waits(format!("node {node} hasn't taken over yet"))
     }
 
     /// Asks the others to confirm what the shard has just done.
@@ -309,6 +495,9 @@ impl<S: Storage, T> Replica<S, T> {
                 }
             }
             self.raft.mut_store().append(ready.entries())?;
+            for copies in self.raft.mut_store().take_steps() {
+                self.count(copies)?;
+            }
             let promises = ready.take_persisted_messages();
             promises.into_iter().for_each(&mut send);
             let mut confirmed = ready.take_committed_entries();
@@ -361,6 +550,10 @@ impl<S: Storage, T> Replica<S, T> {
     /// Takes in the next frame that is confirmed.
     fn confirm(&mut self, entry: &Entry, events: &mut Vec<Event<T>>) -> Result<(), StorageError> {
         assert_eq!(entry.index, self.confirmed + 1, "frames have no gaps");
+        // First, because the store never says again who has the copies.
+        if let Some(members) = self.raft.mut_store().confirm(entry.index)? {
+            events.push(Event::Copies(members));
+        }
         let is_last = match &mut self.role {
             Role::Follows { state, chain } => {
                 let frame = self.raft.store().frame(entry.index)?;
@@ -385,6 +578,39 @@ impl<S: Storage, T> Replica<S, T> {
             self.lead(entry.term)?;
             events.push(Event::Leads(entry.term));
         }
+        Ok(())
+    }
+
+    /// Lets Raft count the votes of these copies from now on. Usually one of them comes or goes. A leader
+    /// has already done this when it writes the frame.
+    fn count(&mut self, new: Copies) -> Result<(), StorageError> {
+        let old = &self.copies;
+        let mut changes = Vec::new();
+        let mut add = |kind, node: u16| {
+            let mut change = ConfChangeSingle {
+                node_id: node.into(),
+                ..ConfChangeSingle::default()
+            };
+            change.set_change_type(kind);
+            changes.push(change);
+        };
+        for node in new.voters.iter().filter(|n| !old.voters.contains(n)) {
+            add(ConfChangeType::AddNode, *node);
+        }
+        for node in new.joining.iter().filter(|n| !old.joining.contains(n)) {
+            add(ConfChangeType::AddLearnerNode, *node);
+        }
+        for node in old.all().filter(|n| !new.has(*n)) {
+            add(ConfChangeType::RemoveNode, node);
+        }
+        if !changes.is_empty() {
+            let change = ConfChangeV2 {
+                changes,
+                ..ConfChangeV2::default()
+            };
+            self.raft.apply_conf_change(&change).map_err(corrupt)?;
+        }
+        self.copies = new;
         Ok(())
     }
 

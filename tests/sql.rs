@@ -1556,6 +1556,43 @@ async fn an_update_of_a_row_that_has_grown_stays_cheap() {
     assert_eq!(text(&a, "SELECT c FROM t").await.unwrap(), "x");
 }
 
+/// The shards must not find a transaction too much work that the session has left to them. Otherwise it could
+/// never be committed.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_row_can_be_changed_thousands_of_times_in_a_transaction() {
+    let server = Server::start(1);
+    let client = server.connect().await;
+    let columns: Vec<_> = (0..40).map(|i| format!("c{i} int")).collect();
+    let sql = format!("CREATE TABLE t (a int PRIMARY KEY, {})", columns.join(", "));
+    client.batch_execute(&sql).await.unwrap();
+    let sql = "INSERT INTO t (a, c0) VALUES (1, 0)";
+    client.batch_execute(sql).await.unwrap();
+    let many = "UPDATE t SET c0 = c0 + 1; ".repeat(4_000);
+    let sql = format!("BEGIN; {many}COMMIT");
+    client.batch_execute(&sql).await.unwrap();
+    assert_eq!(text(&client, "SELECT c0 FROM t").await.unwrap(), "4000");
+}
+
+/// Each column that an expression names costs as much as its value is long, also if little comes out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_expression_about_a_row_that_has_grown_stays_cheap() {
+    let server = Server::start(1);
+    let (a, b) = (server.connect().await, server.connect().await);
+    let sql = "CREATE TABLE t (a int PRIMARY KEY, n int, c text); INSERT INTO t VALUES (1, 0, '')";
+    a.batch_execute(sql).await.unwrap();
+    let sum = vec!["c"; 900].join(" || ");
+    let sql = format!("BEGIN; UPDATE t SET n = length({sum})");
+    a.batch_execute(&sql).await.unwrap();
+    let long = "x".repeat(500_000);
+    let sql = format!("UPDATE t SET c = '{long}'");
+    b.batch_execute(&sql).await.unwrap();
+    let started = std::time::Instant::now();
+    let (code, message) = failure(&a, "COMMIT").await;
+    assert_eq!(code, "40001", "{message}");
+    // All of it would copy 200 GB.
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
 /// More than the shards should do at the commit, so the rows go there as they were computed.
 #[tokio::test]
 async fn very_long_updates_work_too() {

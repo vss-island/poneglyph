@@ -93,7 +93,7 @@ fn wrong_options_are_explained_and_make_nothing() {
         (&["--restore", "b", db, "--create"], "no other options"),
         (&["--restore", "b", db, "--shards", "2"], "no other options"),
         (&["--restore", "b", db, "--node", "1"], "needs both"),
-        (&["--restore", "b", "--show-shards"], "only go with"),
+        (&["--restore", "b", "--show-shards"], "with nothing else"),
         (
             &[
                 db,
@@ -122,9 +122,21 @@ fn wrong_options_are_explained_and_make_nothing() {
             "that of the backup",
         ),
         (&["--show-shards"], "use --cluster"),
-        (&["--cluster", "c", "--show-shards", db], "only go with"),
+        (
+            &["--cluster", "c", "--show-shards", db],
+            "with nothing else",
+        ),
         (&["--cluster", "c", "--move-shard", "1"], "--to"),
         (&["--cluster", "c", "--to", "1"], "--move-shard and"),
+        (&["--cluster", "c", "--replace-node", "1"], "--with"),
+        (
+            &["--cluster", "c", "--set-copies", "2"],
+            "must be 1, 3 or 5",
+        ),
+        (
+            &["--cluster", "c", "--set-copies", "3", "--show-shards"],
+            "with one of",
+        ),
         (&["--cluster", "c", "--move-shard", "x"], "must be a number"),
         (
             &["--new-cluster", db, "--nodes", "a:1", db],
@@ -238,6 +250,14 @@ fn copies_need_enough_nodes() {
     let path = dir.path().join("cluster");
     let file = path.to_str().unwrap();
     let make = |nodes: &str| run(&["--new-cluster", file, "--copies", "3", "--nodes", nodes]);
+    let make_default = |nodes: &str| {
+        assert_eq!(run(&["--new-cluster", file, "--nodes", nodes]).0, Some(0));
+        let content = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        content.lines().any(|line| line == "copies 3")
+    };
+    assert!(!make_default("a:1,b:1"));
+    assert!(make_default("a:1,b:1,c:1"));
     let (code, _, err) = make("a:1,b:1");
     assert_eq!(code, Some(1));
     assert!(err.contains("need 3 nodes"), "{err}");

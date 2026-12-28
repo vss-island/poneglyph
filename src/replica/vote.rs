@@ -1,17 +1,28 @@
-//! What a copy has promised to the others: the highest term that it knows, and whom it has voted for
-//! in that term. It must be on disk before the others hear of it. A copy that forgets its vote could
+//! What a copy must not forget, and what isn't in its log or can't be read there early enough.
+//!
+//! The first part is what it has promised to the others: the highest term that it knows, and whom it has
+//! voted for in that term. It must be on disk before the others hear of it. A copy that forgets its vote could
 //! give another one to somebody else, and then there could be two leaders in one term.
 //!
-//! This is not in the log, because the log only has what a leader wrote. Nor is it in the store, because
-//! that can be deleted and made again from the log. `docs/log-format.md` describes the file.
+//! The second part is which nodes have the copies. Changes of that are in the log, but the copy must know
+//! whom to count before it can find out what in the log is confirmed.
+//!
+//! The vote is not in the log, because the log only has what a leader wrote. Nor is any of this in the
+//! store, because that can be deleted and made again from the log. `docs/log-format.md` describes the file.
+
+use std::io;
+
+use serde::{Deserialize, Serialize};
 
 use crate::log::LogIdentity;
-use crate::record::take;
+use crate::record::{Copies, take};
 use crate::storage::{Directory, StorageError};
 use crate::types::ShardId;
 
 const MAGIC: [u8; 8] = *b"PONEGVOT";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+/// Without the nodes that have the copies.
+const OLD_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Vote {
@@ -20,11 +31,21 @@ pub(crate) struct Vote {
     pub to: u64,
 }
 
+/// Who has the copies, as of some frame.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Members {
+    /// The number of the confirmed frame that says so, or 0 if they are the first ones. Everything about
+    /// this in earlier frames is out of date.
+    pub since: u64,
+    pub copies: Copies,
+}
+
 pub(crate) struct VoteFile {
     /// Where the log is.
     directory: Box<dyn Directory>,
     identity: LogIdentity,
     vote: Vote,
+    members: Members,
 }
 
 fn name(shard: ShardId) -> String {
@@ -36,19 +57,65 @@ impl VoteFile {
     pub fn create(
         directory: Box<dyn Directory>,
         identity: LogIdentity,
+        vote: Vote,
+        members: Members,
     ) -> Result<Self, StorageError> {
         let mut file = Self {
             directory,
             identity,
-            vote: Vote::default(),
+            vote,
+            members,
         };
-        file.set(Vote::default())?;
+        file.write()?;
         Ok(file)
     }
 
+    /// For a node that a leader has just let join. `term` and `members` are what the leader said.
+    ///
+    /// The file stays when a copy is deleted, so there can be one from an earlier copy. That has votes that
+    /// must not be forgotten. And if the leader has been replaced without knowing it, it may not know
+    /// either that this node had the copy and lost it again. Then this fails.
+    pub fn join(
+        directory: Box<dyn Directory>,
+        identity: LogIdentity,
+        term: u64,
+        members: Members,
+    ) -> Result<Self, StorageError> {
+        let mut vote = Vote { term, to: 0 };
+        if directory.list()?.contains(&name(identity.shard)) {
+            let old = Self::open(directory, identity, &[])?;
+            // If they are the same, a crash came before the copy was there.
+            if old.members.since >= members.since && old.members != members {
+                let detail = "the leader doesn't know the newest state of the copies";
+                return Err(StorageError::Io(io::Error::other(detail)));
+            }
+            if old.vote.term >= term {
+                vote = old.vote;
+            }
+            return Self::create(old.directory, identity, vote, members);
+        }
+        Self::create(directory, identity, vote, members)
+    }
+
+    /// What the file says about who has the copies, or `None` if there is no file. There is one also if
+    /// the copy here was deleted.
+    pub fn known_members(
+        directory: Box<dyn Directory>,
+        identity: LogIdentity,
+        first: &[u16],
+    ) -> Result<Option<Members>, StorageError> {
+        if !directory.list()?.contains(&name(identity.shard)) {
+            return Ok(None);
+        }
+        Ok(Some(Self::open(directory, identity, first)?.members))
+    }
+
+    /// `first` are the nodes that have had the copies since the beginning. They only count if the file
+    /// is from a version that didn't write that down.
     pub fn open(
         directory: Box<dyn Directory>,
         identity: LogIdentity,
+        first: &[u16],
     ) -> Result<Self, StorageError> {
         let name = name(identity.shard);
         let wrong = |detail| StorageError::Corrupt(format!("{name} {detail}"));
@@ -68,7 +135,8 @@ impl VoteFile {
         let content = content.filter(|(c, crc)| crc32fast::hash(c) == u32::from_le_bytes(**crc));
         let (mut input, _) = content.ok_or_else(|| wrong("is damaged"))?;
         let input = &mut input;
-        if take(input) != Some(MAGIC) || take(input) != Some(VERSION.to_le_bytes()) {
+        let (magic, version) = (take(input), take(input).map(u32::from_le_bytes));
+        if magic != Some(MAGIC) || ![Some(OLD_VERSION), Some(VERSION)].contains(&version) {
             return Err(wrong("has a format that is not supported"));
         }
         let owner = (take(input), take(input));
@@ -80,7 +148,15 @@ impl VoteFile {
         {
             return Err(wrong("belongs to another shard or database"));
         }
-        let (Some(term), Some(to), []) = (take(input), take(input), *input) else {
+        let (term, to) = (take(input), take(input));
+        let members = match version {
+            Some(OLD_VERSION) => Some(Members {
+                since: 0,
+                copies: Copies::only(first),
+            }),
+            _ => take_members(input),
+        };
+        let (Some(term), Some(to), Some(members), []) = (term, to, members, *input) else {
             return Err(wrong("has the wrong length"));
         };
         let vote = Vote {
@@ -91,6 +167,7 @@ impl VoteFile {
             directory,
             identity,
             vote,
+            members,
         })
     }
 
@@ -100,12 +177,29 @@ impl VoteFile {
 
     /// Returns once the vote is on disk. After an error the copy must stop.
     pub fn set(&mut self, vote: Vote) -> Result<(), StorageError> {
+        self.vote = vote;
+        self.write()
+    }
+
+    pub fn members(&self) -> &Members {
+        &self.members
+    }
+
+    /// Like [`Self::set`].
+    pub fn set_members(&mut self, members: Members) -> Result<(), StorageError> {
+        self.members = members;
+        self.write()
+    }
+
+    fn write(&mut self) -> Result<(), StorageError> {
         let mut out = MAGIC.to_vec();
         out.extend(VERSION.to_le_bytes());
         out.extend(self.identity.database.to_le_bytes());
         out.extend(self.identity.shard.0.to_le_bytes());
-        out.extend(vote.term.to_le_bytes());
-        out.extend(vote.to.to_le_bytes());
+        out.extend(self.vote.term.to_le_bytes());
+        out.extend(self.vote.to.to_le_bytes());
+        out.extend(self.members.since.to_le_bytes());
+        self.members.copies.encode(&mut out);
         out.extend(crc32fast::hash(&out).to_le_bytes());
 
         let name = name(self.identity.shard);
@@ -117,9 +211,15 @@ impl VoteFile {
         self.directory.sync()?;
         self.directory.rename(&temporary, &name)?;
         self.directory.sync()?;
-        self.vote = vote;
         Ok(())
     }
+}
+
+fn take_members(input: &mut &[u8]) -> Option<Members> {
+    Some(Members {
+        since: u64::from_le_bytes(take(input)?),
+        copies: Copies::decode(input)?,
+    })
 }
 
 #[cfg(test)]
@@ -136,21 +236,36 @@ mod tests {
 
     #[test]
     fn a_vote_is_never_forgotten_or_mistaken() {
+        let members = Members {
+            since: 77,
+            copies: Copies {
+                voters: vec![1, 3, 4],
+                joining: vec![5],
+            },
+        };
         let directory = MemDirectory::default();
         let open = |directory: &MemDirectory, identity| {
-            VoteFile::open(Box::new(directory.clone()), identity).map(|file| file.vote())
+            VoteFile::open(Box::new(directory.clone()), identity, &[8]).map(|file| file.vote())
         };
         assert!(open(&directory, ID).is_err(), "it is missing");
-        let mut file = VoteFile::create(Box::new(directory.clone()), ID).unwrap();
+        let mut file = VoteFile::create(
+            Box::new(directory.clone()),
+            ID,
+            Vote::default(),
+            members.clone(),
+        )
+        .unwrap();
         assert_eq!(open(&directory, ID).unwrap(), Vote::default());
 
         // Whatever a crash interrupts, one of the two is there.
         let votes = [Vote { term: 1, to: 3 }, Vote { term: 9, to: 0 }];
         file.set(votes[0]).unwrap();
         let before = directory.contents();
+        let all = VoteFile::open(Box::new(directory.clone()), ID, &[8]).unwrap();
+        assert_eq!(all.members(), &members);
         for operations in 1.. {
             let directory = MemDirectory::with_contents(before.clone());
-            let mut file = VoteFile::open(Box::new(directory.clone()), ID).unwrap();
+            let mut file = VoteFile::open(Box::new(directory.clone()), ID, &[8]).unwrap();
             directory.fail_after(Some(operations));
             let result = file.set(votes[1]);
             directory.fail_after(None);
@@ -167,7 +282,7 @@ mod tests {
             // must not take that back.
             for seed in 0..20 {
                 let directory = MemDirectory::with_contents(before.clone());
-                let mut file = VoteFile::open(Box::new(directory.clone()), ID).unwrap();
+                let mut file = VoteFile::open(Box::new(directory.clone()), ID, &[8]).unwrap();
                 directory.fail_after(Some(operations));
                 assert!(file.set(votes[1]).is_err());
                 directory.fail_after(None);
@@ -193,5 +308,57 @@ mod tests {
                 "byte {at}"
             );
         }
+    }
+
+    #[test]
+    fn a_node_that_joins_again_remembers_the_last_time() {
+        let directory = MemDirectory::default();
+        let members = |since, joining: &[u16]| Members {
+            since,
+            copies: Copies {
+                voters: vec![1, 2, 3],
+                joining: joining.into(),
+            },
+        };
+        let join = |term, members| {
+            let own = Box::new(directory.clone());
+            VoteFile::join(own, ID, term, members).map(|file| file.vote())
+        };
+        // A crash can come before the node has its other files. Then it joins once more.
+        for _ in 0..2 {
+            let vote = join(5, members(10, &[4])).unwrap();
+            assert_eq!(vote, Vote { term: 5, to: 0 });
+        }
+        let mut file = VoteFile::open(Box::new(directory.clone()), ID, &[]).unwrap();
+        let voted = Vote { term: 7, to: 2 };
+        file.set(voted).unwrap();
+        file.set_members(members(20, &[])).unwrap();
+        for since in [10, 19, 20] {
+            let old = join(9, members(since, &[4]));
+            assert!(old.is_err(), "the leader doesn't know that this node left");
+        }
+        for term in [6, 7] {
+            assert_eq!(join(term, members(20 + term, &[4])).unwrap(), voted);
+        }
+        let later = join(8, members(30, &[4])).unwrap();
+        assert_eq!(later, Vote { term: 8, to: 0 });
+    }
+
+    #[test]
+    fn a_file_without_the_copies_can_be_read() {
+        let directory = MemDirectory::default();
+        let vote = Vote { term: 5, to: 2 };
+        let own = Box::new(directory.clone());
+        VoteFile::create(own, ID, vote, Members::default()).unwrap();
+        let mut files = directory.contents();
+        let bytes = files.get_mut(&name(ID.shard)).unwrap();
+        bytes.truncate(46);
+        bytes[8] = 1;
+        bytes.extend(crc32fast::hash(bytes).to_le_bytes());
+        let directory = Box::new(MemDirectory::with_contents(files));
+        let file = VoteFile::open(directory, ID, &[2, 3, 4]).unwrap();
+        assert_eq!(file.vote(), vote);
+        assert_eq!(file.members().since, 0);
+        assert_eq!(file.members().copies.voters, [2, 3, 4]);
     }
 }

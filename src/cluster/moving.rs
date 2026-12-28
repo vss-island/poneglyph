@@ -14,6 +14,18 @@
 //! So there is never more than one node that may run the shard, whatever crashes when. After step 2
 //! only the new one can go on, and it is told to whenever the two nodes connect. For all other shards,
 //! this looks as if the shard had stopped for a moment.
+//!
+//! A shard with several copies never stops for this, because its log arrives through Raft (see
+//! `src/replica/`):
+//!
+//! 1. The new node asks the leader to let it join, and then makes empty files.
+//! 2. It gets the whole log. Its copy doesn't count yet, so nobody waits for it.
+//! 3. Once little is missing, it asks the leader to count its copy.
+//! 4. If the operator wants another copy to go, they tell the leader. The node of that copy hears that
+//!    it isn't needed any more, and deletes its files. Only the vote stays.
+//!
+//! Before a node asks to join, it must have deleted an earlier copy. The leader hears everything from a
+//! node in order, so it can't mistake what that one has confirmed for something that the new copy has.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -26,13 +38,17 @@ use std::time::{Duration, Instant};
 
 use super::link::{Link, Responder};
 use super::node_file::{Given, Holding, LogEnd, NodeFile, OwnFile};
-use super::wire::{Frame, MoveRequest, MoveResponse, Request, Response};
+use super::wire::{Changed, Frame, MoveRequest, MoveResponse, Request, Response};
 use crate::actor::{ActorSystem, Places, STACK_SIZE};
-use crate::ledger::{log_path, memory_per_shard, open_shard, store_path};
-use crate::log::LogIdentity;
+use crate::ledger::{
+    log_path, memory_per_shard, open_copy, open_shard, storage_error, store_path, vote_directory,
+};
+use crate::log::{FIRST_EPOCH, Log, LogIdentity};
+use crate::record::Copies;
+use crate::replica::{Change, Members, Progress, Vote, VoteFile};
 use crate::shard::recover_all;
-use crate::storage::sync_dir;
-use crate::types::ShardId;
+use crate::storage::{StorageError, sync_dir};
+use crate::types::{Error, ShardId};
 
 /// How much of a log goes into one message.
 const CHUNK: u64 = 4 << 20;
@@ -41,8 +57,11 @@ const CHUNK: u64 = 4 << 20;
 const SMALL: u64 = 1 << 20;
 /// If a shard writes faster than its log can be copied, it has to stop at some point.
 const MAX_ROUNDS: u32 = 10;
-/// This needs a way to change which nodes have the copies.
-const NO_MOVES: &str = "shards with several copies can't move yet";
+/// How long to wait before asking the leader of a shard again.
+const PAUSE: Duration = Duration::from_millis(100);
+/// How long a new copy waits for anything to happen before it gives up. It is still there then, and goes
+/// on when somebody asks for it again.
+const PATIENCE: Duration = Duration::from_secs(30);
 /// When to try again to take a shard that was given to this node.
 const RETRY: Duration = Duration::from_secs(2);
 
@@ -60,6 +79,8 @@ struct Take {
     /// The node that has given the shard to this one, and the epoch. `None` if the operator wants the
     /// shard here.
     from: Option<(Arc<Link>, u64)>,
+    /// Whether it is about one of several copies.
+    is_copy: bool,
     responder: Option<Responder>,
 }
 
@@ -72,6 +93,8 @@ enum Give {
     },
     /// These shards run on other nodes, with these epochs.
     Running(Vec<(ShardId, u64)>),
+    /// Other nodes may have the copies of these shards now.
+    Members(Vec<ShardId>),
 }
 
 struct Files {
@@ -81,6 +104,9 @@ struct Files {
     /// For each shard, if it doesn't depend on how many there are.
     memory: Option<usize>,
     actors: Arc<ActorSystem>,
+    /// Held while the files of a copy are made or deleted, because either thread can do that. Nobody waits
+    /// for another node meanwhile.
+    copies: Mutex<()>,
 }
 
 /// The threads of a [`Mover`]. Dropping this waits until they have stopped, which takes until the
@@ -102,6 +128,7 @@ impl MoverThreads {
             identity,
             memory,
             actors,
+            copies: Mutex::new(()),
         });
         let ((takes, to_take), (gives, to_give)) = (channel(), channel());
         let mover = Arc::new(Mover {
@@ -142,10 +169,11 @@ impl Mover {
     /// Handles a request that `from` has sent.
     pub fn request(&self, shard: ShardId, from: u16, request: MoveRequest, responder: Responder) {
         match request {
-            MoveRequest::Take => {
+            MoveRequest::Take | MoveRequest::Copy => {
                 let _ = lock(&self.takes).send(Take {
                     shard,
                     from: None,
+                    is_copy: matches!(request, MoveRequest::Copy),
                     responder: Some(responder),
                 });
             }
@@ -166,6 +194,7 @@ impl Mover {
             let _ = lock(&self.takes).send(Take {
                 shard,
                 from: Some((from.clone(), epoch)),
+                is_copy: false,
                 responder: None,
             });
         }
@@ -174,6 +203,11 @@ impl Mover {
     /// Another node says that these shards run there.
     pub fn running_on(&self, shards: Vec<(ShardId, u64)>) {
         let _ = lock(&self.gives).send(Give::Running(shards));
+    }
+
+    /// [`Places`] has heard who has the copies of these shards.
+    pub fn members_changed(&self, shards: Vec<ShardId>) {
+        let _ = lock(&self.gives).send(Give::Members(shards));
     }
 
     /// The shards that were given to another node, which may not know that yet, and their epochs.
@@ -215,14 +249,17 @@ impl Files {
                     }
                     let from = owed.get(&take.shard).map(|(from, _)| from.clone());
                     let from = from.or_else(|| self.actors.places().node_of(take.shard));
-                    let result = self.take(take.shard, from.as_deref());
+                    let result = match take.is_copy {
+                        true => self.get_copy(take.shard),
+                        false => self.take(take.shard, from.as_deref()),
+                    };
                     if result.is_ok() {
                         owed.remove(&take.shard);
                     }
                     log_failure(take.shard, &result);
                     if let Some(responder) = take.responder {
                         responder.respond(Response::Move(match result {
-                            Ok(()) => MoveResponse::Taken,
+                            Ok(()) => MoveResponse::Done,
                             Err(message) => MoveResponse::Failed(message),
                         }));
                     }
@@ -247,7 +284,7 @@ impl Files {
         }
         if let Some(holding) = self.node.read().get(shard) {
             if !holding.copies.is_empty() {
-                return Err(NO_MOVES.into());
+                return Err("this node has one of several copies".into());
             }
             return match holding.given {
                 None if self.actors.places().runs_here(shard) => Ok(()),
@@ -271,6 +308,120 @@ impl Files {
             self.delete(shard).map_err(|e| e.to_string())?;
         }
         Err(problem)
+    }
+
+    /// Makes this node one of those whose copies of a shard count.
+    fn get_copy(&self, shard: ShardId) -> Result<(), String> {
+        if self.node.read().is_refused {
+            return Err("this node must not be used any more".into());
+        }
+        let places = self.actors.places();
+        let own = self.node.read().node;
+        let mut last_step = Instant::now();
+        let mut least_missing = u64::MAX;
+        let mut problem = String::from("no node that can be reached leads it");
+        while last_step.elapsed() < PATIENCE {
+            if places.is_closed() {
+                return Err("the node is stopping".into());
+            }
+            let is_here = self.node.read().get(shard).is_some();
+            let members = places.members(shard).unwrap_or_default().copies;
+            if is_here && members.voters.contains(&own) {
+                return match places.has_copy(shard) {
+                    true => Ok(()),
+                    false => Err("the copy on this node has failed".into()),
+                };
+            }
+            let change = match is_here {
+                true => Change::Vote(own),
+                false => Change::Join(own),
+            };
+            if let Some(from) = places.node_of(shard)
+                && let Some(changed) = ask_to_change(&from, shard, change)
+            {
+                places.learn_members(shard, changed.members.clone());
+                match changed.progress {
+                    // Another node knows better than this leader, which may have been replaced.
+                    Progress::Done
+                        if !is_here && places.members(shard) != Some(changed.members.clone()) =>
+                    {
+                        problem = "its leader doesn't know the newest state of the copies".into();
+                    }
+                    Progress::Done if !is_here => {
+                        self.start_copy(shard, changed.term, changed.members)?;
+                        last_step = Instant::now();
+                        continue;
+                    }
+                    Progress::Done | Progress::Started => {
+                        last_step = Instant::now();
+                        continue;
+                    }
+                    Progress::Behind(missing) => {
+                        if missing < least_missing {
+                            least_missing = missing;
+                            last_step = Instant::now();
+                        }
+                        problem = format!("the copy still misses {missing} frames");
+                    }
+                    // This can be about a copy that was here before, whose files go soon.
+                    Progress::Waits(why) | Progress::Impossible(why) => problem = why,
+                }
+            }
+            std::thread::sleep(PAUSE);
+        }
+        Err(problem)
+    }
+
+    /// Makes the files of a copy that a leader has let join, and starts it.
+    fn start_copy(&self, shard: ShardId, term: u64, members: Members) -> Result<(), String> {
+        let _guard = lock(&self.copies);
+        let dir = self.node.dir();
+        let identity = LogIdentity {
+            shard,
+            ..self.identity
+        };
+        eprintln!("this node gets a copy of shard {}", shard.0);
+        let copies = members.copies.all().collect();
+        let make = || -> Result<(), Error> {
+            self.delete(shard)?; // Something may be left of an earlier attempt.
+            let vote = VoteFile::join(vote_directory(dir)?, identity, term, members);
+            vote.map_err(|e| storage_error(dir, shard, e))?;
+            let mut log = File::create(log_path(dir, shard))?;
+            Log::create(&mut log, &identity)?;
+            sync_dir(dir)?;
+            self.change(|node| {
+                node.shards.push(Holding {
+                    shard,
+                    epoch: FIRST_EPOCH,
+                    given: None,
+                    copies,
+                });
+            })?;
+            Ok(())
+        };
+        make().map_err(|e| e.to_string())?;
+        self.open_copy(shard)
+    }
+
+    fn open_copy(&self, shard: ShardId) -> Result<(), String> {
+        let (own, first, count) = {
+            let node = self.node.read();
+            let first = node.get(shard).map(|h| h.copies.clone());
+            (node.node, first.unwrap_or_default(), node.shards.len())
+        };
+        let memory = self.memory.unwrap_or_else(|| memory_per_shard(count));
+        let replica = open_copy(
+            self.node.dir(),
+            &self.identity,
+            shard,
+            (own, &first),
+            memory,
+        );
+        let replica = replica.map_err(|e| e.to_string());
+        let failure = replica.as_ref().err().cloned();
+        let added = self.actors.add_copy(shard, replica);
+        added.map_err(|e| e.to_string())?;
+        failure.map_or(Ok(()), Err)
     }
 
     fn copy_and_start(&self, shard: ShardId, from: &Link) -> Result<(), Problem> {
@@ -375,7 +526,10 @@ impl Files {
                     let response = match request {
                         MoveRequest::Log(offset) => self.read_log(shard, offset),
                         MoveRequest::Give => self.give(shard, to),
-                        MoveRequest::Take => unreachable!("it goes to the other thread"),
+                        MoveRequest::Share => self.share(shard),
+                        MoveRequest::Take | MoveRequest::Copy => {
+                            unreachable!("it goes to the other thread")
+                        }
                     };
                     let response = response.unwrap_or_else(MoveResponse::Failed);
                     let given = match &response {
@@ -388,6 +542,13 @@ impl Files {
                     // was given away before. This also makes the other node try again if it fails.
                     if let (Some(epoch), Some(link)) = (given, self.actors.places().link(to)) {
                         link.send(Frame::Given(vec![(shard, epoch)]));
+                    }
+                }
+                Give::Members(shards) => {
+                    for shard in shards {
+                        if let Err(e) = self.drop_copy(shard) {
+                            eprintln!("can't delete the old copy of shard {}: {e}", shard.0);
+                        }
                     }
                 }
                 Give::Running(shards) => {
@@ -413,7 +574,7 @@ impl Files {
         let holding = self.node.read().get(shard).cloned();
         let holding = holding.ok_or_else(|| format!("shard {} isn't on this node", shard.0))?;
         if !holding.copies.is_empty() {
-            return Err(NO_MOVES.into());
+            return Err("it has several copies".into());
         }
         if let Some(given) = holding.given {
             if given.to != to {
@@ -435,6 +596,85 @@ impl Files {
         changed.map_err(|e| format!("can't write the file NODE, so restart the node: {e}"))?;
         eprintln!("shard {} now belongs to node {to}", shard.0);
         Ok(MoveResponse::Given(epoch, end))
+    }
+
+    /// Lets a shard that only this node can have be one of several copies from now on, although there are
+    /// no others yet.
+    fn share(&self, shard: ShardId) -> Result<MoveResponse, String> {
+        let (holding, own) = {
+            let node = self.node.read();
+            (node.get(shard).cloned(), node.node)
+        };
+        let holding = holding.ok_or_else(|| format!("shard {} isn't on this node", shard.0))?;
+        if !holding.copies.is_empty() {
+            return Ok(MoveResponse::Done);
+        }
+        if let Some(given) = holding.given {
+            return Err(format!("it is on its way to node {}", given.to));
+        }
+        let end = self.actors.stop(shard);
+        end.ok_or("the shard has failed, so its node has to be restarted first")?;
+        // The epochs of its frames so far are the first terms.
+        let vote = Vote {
+            term: holding.epoch,
+            to: 0,
+        };
+        let members = Members {
+            since: 0,
+            copies: Copies::only(&[own]),
+        };
+        let identity = LogIdentity {
+            shard,
+            ..self.identity
+        };
+        let directory = vote_directory(self.node.dir()).map_err(StorageError::Io);
+        let created = directory.and_then(|dir| VoteFile::create(dir, identity, vote, members));
+        let changed = created.map_err(|e| e.to_string()).and_then(|_| {
+            let changed = self.change(|node| {
+                for holding in node.shards.iter_mut().filter(|h| h.shard == shard) {
+                    holding.copies = vec![own];
+                }
+            });
+            changed.map_err(|e| e.to_string())
+        });
+        // What is on the disk is not certain, so the shard can't start again here.
+        changed.map_err(|e| format!("can't write the files, so restart the node: {e}"))?;
+        self.open_copy(shard)?;
+        Ok(MoveResponse::Done)
+    }
+
+    /// Deletes the copy of a shard if other nodes have them all by now.
+    ///
+    /// The vote stays, because this node may join again later. It also has to know then which leaders are
+    /// too old to say so. As in [`Self::forget`], the entry in `NODE` goes last.
+    fn drop_copy(&self, shard: ShardId) -> Result<(), Error> {
+        let _guard = lock(&self.copies);
+        let (holding, own) = {
+            let node = self.node.read();
+            (node.get(shard).cloned(), node.node)
+        };
+        let Some(holding) = holding.filter(|h| !h.copies.is_empty()) else {
+            return Ok(());
+        };
+        // In this order. The other thread can only bring a new copy if there is none here, and tells
+        // `Places` before that.
+        let members = self.actors.places().members(shard);
+        let Some(members) = members.filter(|m| !m.copies.has(own)) else {
+            return Ok(());
+        };
+        eprintln!("the copy of shard {} isn't needed any more", shard.0);
+        self.actors.stop_copy(shard);
+        let dir = self.node.dir();
+        let identity = LogIdentity {
+            shard,
+            ..self.identity
+        };
+        let vote = VoteFile::open(vote_directory(dir)?, identity, &holding.copies);
+        let changed = vote.and_then(|mut vote| vote.set_members(members));
+        changed.map_err(|e| storage_error(dir, shard, e))?;
+        self.delete(shard)?;
+        self.change(|node| node.shards.retain(|h| h.shard != shard))?;
+        Ok(())
     }
 
     /// Deletes the files of a shard that has arrived where it was given to. By now it may even have
@@ -538,6 +778,20 @@ pub(crate) fn read_log_anywhere(
         Ok(MoveResponse::Log { bytes, .. }) => Ok(bytes),
         Ok(other) => Err(unexpected(other).into()),
         Err(problem) => Err(problem.into()),
+    }
+}
+
+/// Asks the leader of a shard for a change. `None` if there is no answer, for example because it doesn't
+/// lead any more.
+fn ask_to_change(leader: &Link, shard: ShardId, change: Change) -> Option<Changed> {
+    let (channel, answer) = channel();
+    let on_response = move |response| {
+        let _ = channel.send(response);
+    };
+    leader.ask(shard, Request::Change(change), Box::new(on_response));
+    match answer.recv_timeout(PATIENCE) {
+        Ok(Response::Changed(changed)) => Some(changed),
+        _ => None,
     }
 }
 

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use poneglyph::{Backup, Cluster, Database, Error, ShardId, ShardPlace};
+use poneglyph::{Backup, Cluster, Database, Error, ShardId};
 
 const HELP: &str = "\
 Usage: poneglyph [options] <directory>
@@ -19,12 +19,15 @@ Usage: poneglyph [options] <directory>
                  [--copies <number>]
        poneglyph --restore <backup> --cluster <file> --node <number> <directory>
        poneglyph --cluster <file> --show-shards
-       poneglyph --cluster <file> --move-shard <number> --to <node>
+       poneglyph --cluster <file> --move-shard <number> --to <node> [--from <node>]
+       poneglyph --cluster <file> --replace-node <node> --with <node>
+       poneglyph --cluster <file> --set-copies <number>
 
 The first form serves the database in <directory> to Postgres clients, and creates it if there is
 none. The second does the same for one node of a database on several machines. The third makes the
 file that describes such a database. The next three make a new database from a backup, as explained
-below. The last two ask the running nodes where the shards are, and move one of them to another node.
+below. The last four work while the database runs: they show where the shards are, move one of them to
+another node, move everything from one node to another, and change how many copies there are.
 
 Options:
   --listen <address>  Where to accept connections (default 127.0.0.1:5432). It has to be an address
@@ -36,16 +39,26 @@ Options for several machines:
   --new-cluster <file>     Make this file. It has a private key that protects the connections
                            between the nodes, so keep it secret. Every node needs a copy.
   --nodes <addresses>      Where the nodes reach each other, for example db1:5433,db2:5433,db3:5433
-  --copies <number>        How many nodes have each shard: 1, 3 or 5 (default 1). With 3, the
-                           database goes on without any one of the nodes, and nothing that was
-                           confirmed is lost with it. With 5, that is so for any two. It can't be
-                           changed later.
+  --copies <number>        How many nodes have each shard: 1, 3 or 5 (default: 3, or 1 if there are
+                           fewer than 3 nodes). With 3, the database goes on without any one of the
+                           nodes, and nothing that was confirmed is lost with it. With 5, that is so
+                           for any two.
   --cluster <file>         The database is the one that this file describes.
   --node <number>          Which of its nodes this is, from 1.
   --create                 Create the node. Without this, an empty directory is an error, because
                            the node's data may just be somewhere else.
   --node-listen <address>  Where to accept connections of other nodes, if that isn't the node's
                            address in the file, for example 0.0.0.0:5433
+
+Options for changing where the shards are. If one of these fails, just try it again.
+  --move-shard <number>    Let this shard run on the node --to. If several nodes have copies, that
+                           must be one of them. With --from, only the copy of that node moves.
+  --replace-node <node>    Give everything that this node has to the node --with, for example a new
+                           one. If there are several copies, this node may be lost. To add a node, give
+                           it a new number and a line without shards in the cluster file, on all
+                           machines, and restart the nodes one after the other. The line of the lost
+                           node must stay.
+  --set-copies <number>    Change how many nodes have each shard, to 1, 3 or 5.
 
 Options for backups. The SQL statement BACKUP TO '/a/folder' makes one while the database runs.
   --restore <backup>  Make a new database in <directory> with what is in this folder, and end. Start
@@ -64,13 +77,24 @@ enum Command {
     MoveShard {
         cluster: PathBuf,
         shard: u16,
+        /// If only a copy moves.
+        from: Option<u16>,
         to: u16,
+    },
+    ReplaceNode {
+        cluster: PathBuf,
+        old: u16,
+        new: u16,
+    },
+    SetCopies {
+        cluster: PathBuf,
+        copies: u16,
     },
     NewCluster {
         file: PathBuf,
         nodes: Vec<String>,
         shards: Option<u16>,
-        copies: u16,
+        copies: Option<u16>,
         restore: Option<RestoreOptions>,
     },
     Restore {
@@ -111,7 +135,8 @@ fn command() -> Result<Command, String> {
     let mut directory = None;
     let (mut listen, mut shards, mut new_cluster, mut nodes) = (None, None, None, None);
     let (mut cluster, mut node, mut create, mut node_listen) = (None, None, false, None);
-    let (mut show_shards, mut move_shard, mut to) = (false, None, None);
+    let (mut show_shards, mut move_shard, mut from, mut to) = (false, None, None, None);
+    let (mut replace_node, mut with, mut set_copies) = (None, None, None);
     let (mut copies, mut restore, mut until) = (None, None, None);
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
@@ -139,7 +164,8 @@ fn command() -> Result<Command, String> {
             "--new-cluster" => set(&mut new_cluster, name, PathBuf::from(path()?))?,
             "--restore" => set(&mut restore, name, PathBuf::from(path()?))?,
             "--listen" | "--shards" | "--copies" | "--nodes" | "--node" | "--node-listen"
-            | "--move-shard" | "--to" | "--until" => {
+            | "--move-shard" | "--from" | "--to" | "--replace-node" | "--with" | "--set-copies"
+            | "--until" => {
                 let value = path()?.into_string();
                 let value = value.map_err(|_| format!("the value of {name} is not text"))?;
                 match name {
@@ -156,24 +182,28 @@ fn command() -> Result<Command, String> {
                         })?;
                         set(&mut shards, name, number)?;
                     }
-                    "--copies" => {
+                    "--copies" | "--set-copies" => {
                         let number = value.parse().ok().filter(|n| [1, 3, 5].contains(n));
-                        set(
-                            &mut copies,
-                            name,
-                            number.ok_or("--copies must be 1, 3 or 5")?,
-                        )?;
+                        let number = number.ok_or_else(|| format!("{name} must be 1, 3 or 5"))?;
+                        let option = match name {
+                            "--copies" => &mut copies,
+                            _ => &mut set_copies,
+                        };
+                        set(option, name, number)?;
                     }
                     "--nodes" => {
                         let addresses = value.split(',').map(|a| a.trim().to_string());
                         set(&mut nodes, name, addresses.collect::<Vec<_>>())?;
                     }
-                    "--node" | "--move-shard" | "--to" => {
+                    "--node" | "--move-shard" | "--from" | "--to" | "--replace-node" | "--with" => {
                         let number = value.parse::<u16>();
                         let number = number.map_err(|_| format!("{name} must be a number"))?;
                         let option = match name {
                             "--node" => &mut node,
+                            "--from" => &mut from,
                             "--to" => &mut to,
+                            "--replace-node" => &mut replace_node,
+                            "--with" => &mut with,
                             _ => &mut move_shard,
                         };
                         set(option, name, number)?;
@@ -186,7 +216,15 @@ fn command() -> Result<Command, String> {
         }
     }
 
-    if show_shards || move_shard.is_some() || to.is_some() {
+    let operator = [
+        show_shards,
+        move_shard.is_some(),
+        from.is_some() || to.is_some(),
+        replace_node.is_some(),
+        with.is_some(),
+        set_copies.is_some(),
+    ];
+    if operator.contains(&true) {
         let others = [
             directory.is_some(),
             listen.is_some(),
@@ -200,16 +238,31 @@ fn command() -> Result<Command, String> {
             restore.is_some(),
             until.is_some(),
         ];
-        return match (cluster, show_shards, move_shard, to) {
-            _ if others.contains(&true) => {
-                Err("--show-shards and --move-shard only go with --cluster and --to".into())
-            }
-            (Some(cluster), true, None, None) => Ok(Command::ShowShards { cluster }),
-            (Some(cluster), false, Some(shard), Some(to)) => {
-                Ok(Command::MoveShard { cluster, shard, to })
-            }
-            _ => Err("use --cluster with either --show-shards, or --move-shard and --to".into()),
-        };
+        let cluster = cluster.filter(|_| !others.contains(&true));
+        let command = cluster.and_then(|cluster| match operator {
+            [true, false, false, false, false, false] => Some(Command::ShowShards { cluster }),
+            [false, true, true, false, false, false] => Some(Command::MoveShard {
+                cluster,
+                shard: move_shard?,
+                from,
+                to: to?,
+            }),
+            [false, false, false, true, true, false] => Some(Command::ReplaceNode {
+                cluster,
+                old: replace_node?,
+                new: with?,
+            }),
+            [false, false, false, false, false, true] => Some(Command::SetCopies {
+                cluster,
+                copies: set_copies?,
+            }),
+            _ => None,
+        });
+        return command.ok_or_else(|| {
+            "use --cluster with one of --show-shards, --move-shard and --to, --replace-node and \
+             --with, or --set-copies, and with nothing else"
+                .into()
+        });
     }
     let restore = match (restore, until) {
         (Some(backup), until) => Some(RestoreOptions { backup, until }),
@@ -231,7 +284,7 @@ fn command() -> Result<Command, String> {
             file,
             nodes,
             shards,
-            copies: copies.unwrap_or(1),
+            copies,
             restore,
         });
     }
@@ -289,9 +342,10 @@ fn new_cluster(
     path: &Path,
     nodes: &[String],
     shards: Option<u16>,
-    copies: u16,
+    copies: Option<u16>,
     restore: Option<&RestoreOptions>,
 ) -> Result<(), Error> {
+    let copies = copies.unwrap_or(if nodes.len() < 3 { 1 } else { 3 });
     let backup = restore.map(open_backup).transpose()?;
     // Shards can move to other machines but not split, so there should be some to spare.
     let default = nodes.len().saturating_mul(8).min(1_024) as u16;
@@ -316,9 +370,13 @@ fn new_cluster(
     file.write_all(content.as_bytes())?;
     file.sync_all()?;
     println!(
-        "made {} for {} nodes and {shards} shards. It has a private key, so keep it secret",
+        "made {} for {} nodes and {shards} shards{}. It has a private key, so keep it secret",
         path.display(),
-        nodes.len()
+        nodes.len(),
+        match copies {
+            1 => String::new(),
+            n => format!(", with {n} copies of each"),
+        }
     );
     Ok(())
 }
@@ -358,34 +416,51 @@ fn read_cluster(path: &Path) -> Result<Cluster, Error> {
     Cluster::parse(&content)
 }
 
-/// Prints one line for each node, with ranges of shards such as `0-3 7`.
+/// Prints one line for each node, with ranges of shards such as `0-3 7`. If there are several copies,
+/// there is a line for those that the node leads, and one for all that it has.
 fn show_shards(cluster: &Cluster) -> Result<(), Error> {
-    let mut nodes = BTreeMap::<_, Vec<(u16, u16)>>::new();
-    for ShardPlace {
-        shard,
-        node,
-        is_running,
-    } in cluster.shards()?
-    {
-        let ranges = nodes.entry((!is_running, node)).or_default();
-        match ranges.last_mut() {
-            Some((_, last)) if *last + 1 == shard.0 => *last = shard.0,
-            _ => ranges.push((shard.0, shard.0)),
+    let mut lines = BTreeMap::<_, Vec<u16>>::new();
+    for place in cluster.shards()? {
+        let mut add = |node: Option<u16>, what| {
+            let is_away = node.is_none() || what == " (not running)";
+            let line = lines.entry((is_away, node, what)).or_default();
+            line.push(place.shard.0);
+        };
+        add(
+            place.node,
+            match place.is_running {
+                true => "",
+                false if place.node.is_none() => "",
+                false => " (not running)",
+            },
+        );
+        for node in place.copies.iter().flatten() {
+            add(Some(*node), " has copies of");
+        }
+        for node in &place.joining {
+            add(Some(*node), " is getting copies of");
         }
     }
-    for ((is_away, node), ranges) in nodes {
+    for ((_, node, what), shards) in lines {
         let node = node.map_or("nowhere to be found".into(), |n| format!("node {n}"));
-        let ranges = ranges.iter().map(|(first, last)| match first == last {
-            true => first.to_string(),
-            false => format!("{first}-{last}"),
-        });
-        let ranges = ranges.collect::<Vec<_>>().join(" ");
-        println!(
-            "{node}{}: {ranges}",
-            if is_away { " (not running)" } else { "" }
-        );
+        println!("{node}{what}: {}", ranges(&shards));
     }
     Ok(())
+}
+
+fn ranges(shards: &[u16]) -> String {
+    let mut ranges = Vec::<(u16, u16)>::new();
+    for shard in shards {
+        match ranges.last_mut() {
+            Some((_, last)) if *last + 1 == *shard => *last = *shard,
+            _ => ranges.push((*shard, *shard)),
+        }
+    }
+    let ranges = ranges.iter().map(|(first, last)| match first == last {
+        true => first.to_string(),
+        false => format!("{first}-{last}"),
+    });
+    ranges.collect::<Vec<_>>().join(" ")
 }
 
 fn open_node(directory: &Path, options: &NodeOptions) -> Result<Database, Error> {
@@ -439,9 +514,31 @@ fn run(command: Command) -> Result<(), Error> {
     match command {
         Command::Help => println!("{HELP}"),
         Command::ShowShards { cluster } => show_shards(&read_cluster(&cluster)?)?,
-        Command::MoveShard { cluster, shard, to } => {
-            read_cluster(&cluster)?.move_shard(ShardId(shard), to)?;
-            println!("shard {shard} is on node {to}");
+        Command::MoveShard {
+            cluster,
+            shard,
+            from,
+            to,
+        } => {
+            let cluster = read_cluster(&cluster)?;
+            match from {
+                Some(from) => {
+                    cluster.move_copy(ShardId(shard), from, to)?;
+                    println!("node {to} has a copy of shard {shard}, and node {from} doesn't");
+                }
+                None => {
+                    cluster.move_shard(ShardId(shard), to)?;
+                    println!("shard {shard} is on node {to}");
+                }
+            }
+        }
+        Command::ReplaceNode { cluster, old, new } => {
+            let moved = read_cluster(&cluster)?.replace_node(old, new)?;
+            println!("moved {moved} shards from node {old} to node {new}");
+        }
+        Command::SetCopies { cluster, copies } => {
+            read_cluster(&cluster)?.set_copies(copies)?;
+            println!("each shard has {copies} copies now");
         }
         Command::NewCluster {
             file,
