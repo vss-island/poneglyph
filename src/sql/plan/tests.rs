@@ -1,4 +1,10 @@
+use super::super::error::code;
+use super::super::expr::Function;
 use super::super::testing::{catalog, insert, plan, plan_with, refusal, select, shop};
+use super::super::value::Value;
+use super::from::MAX_TABLES;
+use super::parse::after_comments;
+use super::query::MAX_OUTPUT;
 use super::*;
 
 #[test]
