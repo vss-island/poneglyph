@@ -1,0 +1,81 @@
+# Log format, version 1
+
+A ledger is a directory:
+
+| File | Contents |
+| --- | --- |
+| `MANIFEST` | A file header with shard number 65535. It is written last during creation. |
+| `shard-NNNNN.log` | One per shard: a file header, then frames. |
+| `LOCK` | Locked while a process has the ledger open. |
+
+All integers are little-endian. Checksums are CRC-32 (IEEE).
+
+## File header, 36 bytes
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 8 | `PONEGLYF` |
+| 8 | 4 | Format version, 1 |
+| 12 | 16 | Database id, random |
+| 28 | 2 | Shard number |
+| 30 | 2 | Shard count |
+| 32 | 4 | Checksum of bytes 0 to 31 |
+
+## Frame
+
+A frame is a batch of records written with one sync. The next frame is not written until that sync
+has returned.
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 4 | `PGFR` |
+| 4 | 4 | Payload length, at most 1 MiB |
+| 8 | 8 | Epoch, always 1 for now |
+| 16 | 8 | Position of the first record |
+| 24 | 4 | Number of records |
+| 28 | 4 | Checksum of the previous frame, or of the file header |
+| 32 | 2 | Shard number |
+| 34 | 2 | Zero |
+| 36 | 4 | Checksum of bytes 0 to 35 and the payload |
+| 40 | | Payload |
+
+A record's position is a count that starts at 1 for each shard. It is not a byte offset, so it stays
+the same if a log is trimmed, moved or merged with others.
+
+## Records
+
+Each record is an 8-byte timestamp, a 1-byte type and its fields. Timestamps are nanoseconds since
+the Unix epoch and strictly increase within a shard.
+
+| Type | Record | Fields |
+| --- | --- | --- |
+| 1 | Account opened | account id (16), ledger code (4), limit (1) |
+| 2 | Transfer posted within the shard | transfer |
+| 3 | Debit held | transfer |
+| 4 | Credit held | attempt, transfer |
+| 5 | Committed, which posts the debit | position of the debit hold (8) |
+| 6 | Aborted, which releases the debit | position of the debit hold (8) |
+| 7 | Credit posted | attempt, posting time (8) |
+| 8 | Credit released | attempt |
+
+- A transfer is its id, debit account, credit account and amount, 16 bytes each.
+- An attempt is the coordinating shard (2) and the position of its debit hold (8).
+- Limits are 0 for none, 1 for debits within credits and 2 for credits within debits.
+- A cross-shard transfer is posted at the timestamp of its "committed" record. The credit shard
+  stores that time in "credit posted", which has a later timestamp of its own. So the order of a log
+  is not the order in which transfers became final.
+
+New kinds of record get new type numbers. A reader refuses a type it doesn't know.
+
+## Recovery
+
+Frames are checked in order. If one is not intact, there are two cases:
+
+- **Nothing intact follows it, and what is left is no longer than one frame.** It is the write that
+  a crash interrupted. Nobody was told about its records, so it is cut off.
+- **Anything else.** Synced history is damaged, and the log is refused without being changed.
+
+## Prepared for replication
+
+Replicas can copy frames unchanged and compare the checksum chain to find where two logs differ. The
+epoch is reserved for the leader's term. None of this is implemented yet.

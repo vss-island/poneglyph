@@ -1,0 +1,19 @@
+[package]
+name = "poneglyph"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "A sharded, SQL-compatible database optimized for ledger workloads"
+license = "MIT"
+repository = "https://github.com/vss96/poneglyph"
+
+[dependencies]
+crc32fast = "1"
+getrandom = { version = "0.3", features = ["std"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+# The simulation runs thousands of crashes, so give tests some optimization.
+[profile.test]
+opt-level = 1
