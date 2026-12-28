@@ -1,0 +1,290 @@
+//! The public vocabulary: ids, accounts, transfers and the reasons a request can fail.
+
+use std::fmt;
+use std::io;
+use std::path::PathBuf;
+
+use uuid::Uuid;
+
+/// Identifies one shard. The number of shards is fixed when a ledger is created.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ShardId(pub u16);
+
+/// An account id. It decides which shard the account lives on, so any node can route a request
+/// without a directory lookup.
+///
+/// Any 128-bit value works. UUIDv7 is the recommended kind: [`AccountId::now_v7`] makes one, and an
+/// existing [`Uuid`] converts without loss.
+///
+/// The shard is the lowest 16 bits, modulo the number of shards. Those bits are random in an
+/// ordinary UUIDv7, so accounts spread out evenly. Transfers within a shard are faster, so use
+/// [`beside`](Self::beside) to put accounts that often trade with each other together.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct AccountId(pub u128);
+
+impl AccountId {
+    const SHARD_BITS: u128 = 0xffff;
+
+    /// Makes a new UUIDv7 on a random shard.
+    pub fn now_v7() -> Self {
+        Uuid::now_v7().into()
+    }
+
+    /// Changes the last 16 bits so that the account lives on the same shard as `other`, whatever
+    /// the number of shards. A UUIDv7 stays a valid UUIDv7.
+    pub fn beside(self, other: Self) -> Self {
+        Self(self.0 & !Self::SHARD_BITS | other.0 & Self::SHARD_BITS)
+    }
+
+    /// Changes the last 16 bits to name a shard, which must exist in the ledger.
+    pub fn on_shard(self, shard: ShardId) -> Self {
+        Self(self.0 & !Self::SHARD_BITS | u128::from(shard.0))
+    }
+
+    /// The shard of this account in a ledger with `shard_count` shards.
+    ///
+    /// This rule is part of the storage format. Changing it would lose track of every account.
+    pub fn shard(self, shard_count: u16) -> ShardId {
+        ShardId((self.0 & Self::SHARD_BITS) as u16 % shard_count)
+    }
+}
+
+impl From<Uuid> for AccountId {
+    fn from(id: Uuid) -> Self {
+        Self(id.as_u128())
+    }
+}
+
+impl From<AccountId> for Uuid {
+    fn from(id: AccountId) -> Self {
+        Self::from_u128(id.0)
+    }
+}
+
+impl fmt::Debug for AccountId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "AccountId({self})")
+    }
+}
+
+/// Writes the id as a UUID.
+impl fmt::Display for AccountId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Uuid::from(*self).fmt(f)
+    }
+}
+
+/// Chosen by the caller, and the key that makes retries safe: sending the same transfer again with
+/// the same id never posts it twice.
+///
+/// Any 128-bit value works. UUIDv7 is the recommended kind: [`TransferId::now_v7`] makes one, an
+/// existing [`Uuid`] converts without loss. The time inside it is the client's, so the ledger never
+/// uses it for ordering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TransferId(pub u128);
+
+impl TransferId {
+    /// Makes a new UUIDv7. Ids made by one process always increase.
+    pub fn now_v7() -> Self {
+        Uuid::now_v7().into()
+    }
+}
+
+impl From<Uuid> for TransferId {
+    fn from(id: Uuid) -> Self {
+        Self(id.as_u128())
+    }
+}
+
+impl From<TransferId> for Uuid {
+    fn from(id: TransferId) -> Self {
+        Self::from_u128(id.0)
+    }
+}
+
+/// Writes the id as a UUID.
+impl fmt::Display for TransferId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Uuid::from(*self).fmt(f)
+    }
+}
+
+/// Groups accounts that can trade with each other, normally one per currency.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LedgerCode(pub u32);
+
+/// A limit that the ledger enforces on every transfer. Held amounts count against it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BalanceLimit {
+    None,
+    /// The account can't spend more than it has received, such as a customer's wallet.
+    DebitsWithinCredits,
+    /// The mirror image, for accounts that normally carry a debit balance.
+    CreditsWithinDebits,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Account {
+    pub id: AccountId,
+    pub ledger: LedgerCode,
+    pub limit: BalanceLimit,
+}
+
+/// Moves `amount` from `debit` to `credit`. Both sides always change by the same amount.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Transfer {
+    pub id: TransferId,
+    pub debit: AccountId,
+    pub credit: AccountId,
+    pub amount: u128,
+}
+
+/// An account with its running totals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AccountBalance {
+    pub account: Account,
+    pub debits_posted: u128,
+    pub credits_posted: u128,
+    /// Held by cross-shard transfers that are not finished on this shard yet.
+    pub debits_pending: u128,
+    pub credits_pending: u128,
+}
+
+/// Proof that a transfer is on disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Receipt {
+    /// Nanoseconds since the Unix epoch. Both shards of a transfer store the same value.
+    pub posted_at: u64,
+    /// True if an earlier request had already posted this transfer.
+    pub duplicate: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PostedTransfer {
+    pub transfer: Transfer,
+    pub posted_at: u64,
+}
+
+/// Totals of one ledger code on one shard.
+///
+/// Added over all shards with [`u128::wrapping_add`], `debits_posted` equals `credits_posted`
+/// whenever `pending_holds` is zero everywhere. The totals wrap around at 2^128.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Totals {
+    pub debits_posted: u128,
+    pub credits_posted: u128,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShardSummary {
+    pub accounts: usize,
+    pub posted_transfers: usize,
+    /// Cross-shard transfers that this shard has not finished yet.
+    pub pending_holds: usize,
+    pub totals: std::collections::BTreeMap<LedgerCode, Totals>,
+}
+
+/// Why the ledger refused a request. A refused request changed no balance, so the same id can be
+/// sent again once the cause is fixed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reject {
+    UnknownShard(ShardId),
+    AccountNotFound(AccountId),
+    /// The account exists with a different ledger or limit.
+    AccountConflict(AccountId),
+    /// The id already belongs to a different transfer.
+    TransferConflict(TransferId),
+    LedgerMismatch,
+    ZeroAmount,
+    SameAccount,
+    LimitExceeded(AccountId),
+    BalanceOverflow(AccountId),
+    /// The other side's shard has stopped, so the transfer was called off.
+    ShardUnavailable(ShardId),
+}
+
+impl fmt::Display for Reject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownShard(s) => write!(f, "shard {} does not exist", s.0),
+            Self::AccountNotFound(a) => write!(f, "account {a} does not exist"),
+            Self::AccountConflict(a) => {
+                write!(f, "account {a} already exists with other settings")
+            }
+            Self::TransferConflict(t) => {
+                write!(f, "transfer id {t} belongs to a different transfer")
+            }
+            Self::LedgerMismatch => write!(f, "the accounts belong to different ledgers"),
+            Self::ZeroAmount => write!(f, "the amount is zero"),
+            Self::SameAccount => write!(f, "the debit and credit accounts are the same"),
+            Self::LimitExceeded(a) => write!(f, "account {a} would exceed its balance limit"),
+            Self::BalanceOverflow(a) => write!(f, "the balance of account {a} would overflow"),
+            Self::ShardUnavailable(s) => write!(f, "shard {} is unavailable", s.0),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Error {
+    Rejected(Reject),
+    /// The shard stopped before it answered, so the request may or may not have taken effect.
+    /// Reopen the ledger and send it again with the same id.
+    Unavailable {
+        shard: ShardId,
+        /// The disk error that stopped the shard, if that was the reason.
+        cause: Option<String>,
+    },
+    /// The files on disk contradict themselves. No history was changed.
+    Corrupt {
+        path: PathBuf,
+        detail: String,
+    },
+    AlreadyExists(PathBuf),
+    NotFound(PathBuf),
+    /// Another process has this ledger open.
+    Locked(PathBuf),
+    InvalidShardCount,
+    Io(io::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected(r) => write!(f, "rejected: {r}"),
+            Self::Unavailable { shard, cause } => {
+                write!(f, "shard {} stopped, so the outcome is unknown", shard.0)?;
+                match cause {
+                    Some(cause) => write!(f, ": {cause}"),
+                    None => Ok(()),
+                }
+            }
+            Self::Corrupt { path, detail } => write!(f, "{} is corrupt: {detail}", path.display()),
+            Self::AlreadyExists(p) => write!(f, "{} already holds a ledger", p.display()),
+            Self::NotFound(p) => write!(f, "{} does not hold a ledger", p.display()),
+            Self::Locked(p) => write!(f, "{} is open in another process", p.display()),
+            Self::InvalidShardCount => write!(f, "a ledger needs at least one shard"),
+            Self::Io(e) => write!(f, "I/O error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<Reject> for Error {
+    fn from(r: Reject) -> Self {
+        Self::Rejected(r)
+    }
+}

@@ -1,0 +1,514 @@
+//! One shard's append-only log.
+//!
+//! Records are grouped into frames, and each frame is synced before the next one is written. So a
+//! crash can only damage the last frame, and nobody has been told about that frame yet. Recovery
+//! drops a damaged last frame and refuses to open a log that is damaged anywhere else.
+
+use std::fmt;
+use std::io;
+
+use crate::record::{Entry, Lsn};
+use crate::storage::Storage;
+use crate::types::ShardId;
+
+const FILE_MAGIC: [u8; 8] = *b"PONEGLYF";
+const FORMAT_VERSION: u32 = 1;
+pub(crate) const FILE_HEADER_LEN: usize = 36;
+
+const FRAME_MAGIC: [u8; 4] = *b"PGFR";
+const FRAME_HEADER_LEN: usize = 40;
+/// Everything in the frame header before its checksum.
+const CRC_AT: usize = 36;
+const MAX_PAYLOAD: usize = 1 << 20;
+const MAX_RECORD: usize = 128;
+
+/// The leader's term, once shards are replicated. Until then there is only ever one.
+const EPOCH: u64 = 1;
+
+#[derive(Debug)]
+pub(crate) enum LogError {
+    Io(io::Error),
+    Corrupt(String),
+}
+
+impl fmt::Display for LogError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "I/O error: {e}"),
+            Self::Corrupt(detail) => write!(f, "corrupt log: {detail}"),
+        }
+    }
+}
+
+impl From<io::Error> for LogError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+/// Written once at the start of the file, so a log can't be opened as another shard's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LogIdentity {
+    pub database: u128,
+    pub shard: ShardId,
+    pub shard_count: u16,
+}
+
+impl LogIdentity {
+    pub fn encode(&self) -> [u8; FILE_HEADER_LEN] {
+        let mut h = [0; FILE_HEADER_LEN];
+        h[0..8].copy_from_slice(&FILE_MAGIC);
+        h[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+        h[12..28].copy_from_slice(&self.database.to_le_bytes());
+        h[28..30].copy_from_slice(&self.shard.0.to_le_bytes());
+        h[30..32].copy_from_slice(&self.shard_count.to_le_bytes());
+        let crc = crc32fast::hash(&h[..32]);
+        h[32..].copy_from_slice(&crc.to_le_bytes());
+        h
+    }
+
+    pub fn decode(h: &[u8; FILE_HEADER_LEN]) -> Result<Self, String> {
+        if h[..8] != FILE_MAGIC {
+            return Err("this is not a Poneglyph file".into());
+        }
+        if u32_at(h, 32) != crc32fast::hash(&h[..32]) {
+            return Err("the file header is damaged".into());
+        }
+        let version = u32_at(h, 8);
+        if version != FORMAT_VERSION {
+            return Err(format!("format version {version} is not supported"));
+        }
+        Ok(Self {
+            database: u128::from_le_bytes(h[12..28].try_into().unwrap()),
+            shard: ShardId(u16::from_le_bytes([h[28], h[29]])),
+            shard_count: u16::from_le_bytes([h[30], h[31]]),
+        })
+    }
+}
+
+struct FrameHeader {
+    payload_len: usize,
+    epoch: u64,
+    reserved: u16,
+    shard: ShardId,
+    first_lsn: Lsn,
+    count: u32,
+    prev_crc: u32,
+    crc: u32,
+}
+
+impl FrameHeader {
+    fn parse(h: &[u8]) -> Option<Self> {
+        let payload_len = u32_at(h, 4) as usize;
+        (h[..4] == FRAME_MAGIC && payload_len <= MAX_PAYLOAD).then(|| Self {
+            payload_len,
+            epoch: u64_at(h, 8),
+            reserved: u16::from_le_bytes([h[34], h[35]]),
+            first_lsn: u64_at(h, 16),
+            count: u32_at(h, 24),
+            prev_crc: u32_at(h, 28),
+            shard: ShardId(u16::from_le_bytes([h[32], h[33]])),
+            crc: u32_at(h, CRC_AT),
+        })
+    }
+}
+
+pub(crate) struct Log<S> {
+    storage: S,
+    database: u128,
+    shard: ShardId,
+    next_lsn: Lsn,
+    /// Checksum of the last frame. Each frame stores its predecessor's, which chains them.
+    last_crc: u32,
+    last_at: u64,
+}
+
+impl<S: Storage> Log<S> {
+    pub fn create(storage: &mut S, identity: &LogIdentity) -> io::Result<()> {
+        storage.append(&identity.encode())?;
+        storage.sync()
+    }
+
+    /// Checks the whole log, hands every record to `replay` in order, and drops a torn last frame.
+    pub fn open(
+        mut storage: S,
+        expected: &LogIdentity,
+        mut replay: impl FnMut(Lsn, &Entry) -> Result<(), String>,
+    ) -> Result<Self, LogError> {
+        let len = storage.len()?;
+        if len < FILE_HEADER_LEN as u64 {
+            return Err(LogError::Corrupt("the file header is missing".into()));
+        }
+        let mut header = [0; FILE_HEADER_LEN];
+        storage.read_exact_at(0, &mut header)?;
+        let identity = LogIdentity::decode(&header).map_err(LogError::Corrupt)?;
+        if identity != *expected {
+            return Err(LogError::Corrupt(format!(
+                "the log belongs to {identity:?}, not {expected:?}"
+            )));
+        }
+
+        // A killed process can leave a frame that was written but never synced. Sync before relying
+        // on it, or a later power loss could take back something this run has already reported.
+        storage.sync()?;
+
+        let mut log = Self {
+            storage,
+            database: identity.database,
+            shard: identity.shard,
+            next_lsn: 1,
+            last_crc: u32_at(&header, 32),
+            last_at: 0,
+        };
+        let mut offset = FILE_HEADER_LEN as u64;
+        let mut frame = Vec::new();
+        while offset < len {
+            let Some(header) = log.read_frame(offset, len, &mut frame)? else {
+                log.drop_torn_frame(offset, len)?;
+                break;
+            };
+            log.replay_frame(offset, &header, &frame[FRAME_HEADER_LEN..], &mut replay)?;
+            offset += frame.len() as u64;
+        }
+        Ok(log)
+    }
+
+    /// Reads the frame at `offset` into `frame`, or returns `None` if it is not intact.
+    fn read_frame(
+        &mut self,
+        offset: u64,
+        len: u64,
+        frame: &mut Vec<u8>,
+    ) -> io::Result<Option<FrameHeader>> {
+        let available = len - offset;
+        if available < FRAME_HEADER_LEN as u64 {
+            return Ok(None);
+        }
+        frame.resize(FRAME_HEADER_LEN, 0);
+        self.storage.read_exact_at(offset, frame)?;
+        let Some(header) = FrameHeader::parse(frame) else {
+            return Ok(None);
+        };
+        let total = FRAME_HEADER_LEN + header.payload_len;
+        if available < total as u64 {
+            return Ok(None);
+        }
+        frame.resize(total, 0);
+        self.storage.read_exact_at(
+            offset + FRAME_HEADER_LEN as u64,
+            &mut frame[FRAME_HEADER_LEN..],
+        )?;
+        Ok((self.frame_crc(frame) == header.crc).then_some(header))
+    }
+
+    fn replay_frame(
+        &mut self,
+        offset: u64,
+        header: &FrameHeader,
+        mut payload: &[u8],
+        replay: &mut impl FnMut(Lsn, &Entry) -> Result<(), String>,
+    ) -> Result<(), LogError> {
+        let corrupt = |what: String| LogError::Corrupt(format!("frame at byte {offset}: {what}"));
+        if header.epoch != EPOCH || header.reserved != 0 || header.count == 0 {
+            return Err(corrupt("its header has unsupported values".into()));
+        }
+        if header.shard != self.shard {
+            return Err(corrupt("it belongs to another shard".into()));
+        }
+        if header.prev_crc != self.last_crc || header.first_lsn != self.next_lsn {
+            return Err(corrupt("it does not follow the frame before it".into()));
+        }
+        for _ in 0..header.count {
+            let entry = Entry::decode(&mut payload)
+                .ok_or_else(|| corrupt("it holds an unknown record".into()))?;
+            if entry.at <= self.last_at {
+                return Err(corrupt("its timestamps go back".into()));
+            }
+            self.last_at = entry.at;
+            replay(self.next_lsn, &entry)
+                .map_err(|e| corrupt(format!("record {}: {e}", self.next_lsn)))?;
+            self.next_lsn += 1;
+        }
+        if !payload.is_empty() {
+            return Err(corrupt("it has extra bytes".into()));
+        }
+        self.last_crc = header.crc;
+        Ok(())
+    }
+
+    /// Cuts off a damaged frame at `offset`, unless something after it shows that it was not the
+    /// last one. In that case it had been synced, so cutting it would lose real history.
+    fn drop_torn_frame(&mut self, offset: u64, len: u64) -> Result<(), LogError> {
+        let tail_len = len - offset;
+        let corrupt = || LogError::Corrupt(format!("the frame at byte {offset} is damaged"));
+        if tail_len > (FRAME_HEADER_LEN + MAX_PAYLOAD) as u64 {
+            return Err(corrupt());
+        }
+        let mut tail = vec![0; tail_len as usize];
+        self.storage.read_exact_at(offset, &mut tail)?;
+        for start in 1..tail.len() {
+            let rest = &tail[start..];
+            if rest.len() < FRAME_HEADER_LEN {
+                break;
+            }
+            if let Some(header) = FrameHeader::parse(rest)
+                && let Some(frame) = rest.get(..FRAME_HEADER_LEN + header.payload_len)
+                && self.frame_crc(frame) == header.crc
+                && header.shard == self.shard
+                && header.first_lsn > self.next_lsn
+                && header.count > 0
+            {
+                return Err(corrupt());
+            }
+        }
+        self.storage.truncate(offset)?;
+        self.storage.sync()?;
+        Ok(())
+    }
+
+    /// Timestamp of the last record, or 0 for an empty log.
+    pub fn last_at(&self) -> u64 {
+        self.last_at
+    }
+
+    pub fn next_lsn(&self) -> Lsn {
+        self.next_lsn
+    }
+
+    /// Writes the records and returns once they are on disk.
+    ///
+    /// After an error the log must not be used again: the operating system may have dropped the
+    /// data, so a second sync that succeeds would prove nothing.
+    pub fn append(&mut self, entries: &[Entry]) -> io::Result<()> {
+        for chunk in entries.chunks(MAX_PAYLOAD / MAX_RECORD) {
+            let mut frame = vec![0; FRAME_HEADER_LEN];
+            for entry in chunk {
+                entry.encode(&mut frame);
+            }
+            let payload_len = (frame.len() - FRAME_HEADER_LEN) as u32;
+            frame[0..4].copy_from_slice(&FRAME_MAGIC);
+            frame[4..8].copy_from_slice(&payload_len.to_le_bytes());
+            frame[8..16].copy_from_slice(&EPOCH.to_le_bytes());
+            frame[16..24].copy_from_slice(&self.next_lsn.to_le_bytes());
+            frame[24..28].copy_from_slice(&(chunk.len() as u32).to_le_bytes());
+            frame[28..32].copy_from_slice(&self.last_crc.to_le_bytes());
+            // Names the owner of the frame, so that shards can share one log later.
+            frame[32..34].copy_from_slice(&self.shard.0.to_le_bytes());
+            let crc = self.frame_crc(&frame);
+            frame[CRC_AT..FRAME_HEADER_LEN].copy_from_slice(&crc.to_le_bytes());
+
+            self.storage.append(&frame)?;
+            self.storage.sync()?;
+            self.next_lsn += chunk.len() as u64;
+            self.last_crc = crc;
+            self.last_at = chunk.last().map_or(self.last_at, |e| e.at);
+        }
+        Ok(())
+    }
+
+    /// Covers the frame except for the checksum field itself, preceded by the database id.
+    ///
+    /// The id is random and never shown to clients. Without it, a client could hide a complete
+    /// frame inside a transfer's fields, and recovery would mistake it for real history.
+    fn frame_crc(&self, frame: &[u8]) -> u32 {
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&self.database.to_le_bytes());
+        hasher.update(&frame[..CRC_AT]);
+        hasher.update(&frame[FRAME_HEADER_LEN..]);
+        hasher.finalize()
+    }
+}
+
+fn u32_at(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+}
+
+fn u64_at(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::record::Record;
+    use crate::sim::MemDisk;
+
+    const ID: LogIdentity = LogIdentity {
+        database: 42,
+        shard: ShardId(1),
+        shard_count: 4,
+    };
+
+    fn entry(n: u64) -> Entry {
+        Entry {
+            at: n,
+            record: Record::Aborted { hold: n },
+        }
+    }
+
+    fn open(bytes: Vec<u8>) -> Result<(Vec<Entry>, MemDisk), LogError> {
+        let disk = MemDisk::with_bytes(bytes);
+        let mut seen = Vec::new();
+        Log::open(disk.clone(), &ID, |_, r| {
+            seen.push(*r);
+            Ok(())
+        })?;
+        Ok((seen, disk))
+    }
+
+    /// Three frames of one record each, and the offset where each frame ends.
+    fn sample() -> (Vec<u8>, Vec<usize>) {
+        let mut disk = MemDisk::default();
+        Log::create(&mut disk, &ID).unwrap();
+        let mut log = Log::open(disk.clone(), &ID, |_, _| Ok(())).unwrap();
+        let mut ends = vec![disk.bytes().len()];
+        for hold in 1..=3 {
+            log.append(&[entry(hold)]).unwrap();
+            ends.push(disk.bytes().len());
+        }
+        (disk.bytes(), ends)
+    }
+
+    #[test]
+    fn a_log_cut_at_any_byte_keeps_every_complete_frame() {
+        let (bytes, ends) = sample();
+        for cut in ends[0]..=bytes.len() {
+            let complete = ends.iter().filter(|e| **e <= cut).count() - 1;
+            let (seen, disk) = open(bytes[..cut].to_vec()).unwrap();
+            assert_eq!(seen.len(), complete, "cut at {cut}");
+            assert_eq!(disk.bytes().len(), ends[complete]);
+        }
+    }
+
+    #[test]
+    fn appending_works_after_a_torn_frame_is_dropped() {
+        let (bytes, _) = sample();
+        let disk = MemDisk::with_bytes(bytes[..bytes.len() - 1].to_vec());
+        let mut log = Log::open(disk.clone(), &ID, |_, _| Ok(())).unwrap();
+        log.append(&[entry(77)]).unwrap();
+        let (seen, _) = open(disk.bytes()).unwrap();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[2], entry(77));
+    }
+
+    #[test]
+    fn a_change_to_any_byte_of_synced_history_is_refused() {
+        let (bytes, ends) = sample();
+        for at in 0..ends[2] {
+            let mut edited = bytes.clone();
+            edited[at] ^= 0x10;
+            let result = open(edited);
+            assert!(matches!(result, Err(LogError::Corrupt(_))), "byte {at}");
+        }
+    }
+
+    #[test]
+    fn removing_a_frame_from_the_middle_is_refused() {
+        let (mut bytes, ends) = sample();
+        bytes.drain(ends[1]..ends[2]);
+        assert!(matches!(open(bytes), Err(LogError::Corrupt(_))));
+    }
+
+    #[test]
+    fn another_shards_log_is_refused() {
+        let (bytes, _) = sample();
+        let other = LogIdentity {
+            shard: ShardId(2),
+            ..ID
+        };
+        let result = Log::open(MemDisk::with_bytes(bytes), &other, |_, _| Ok(()));
+        assert!(matches!(result, Err(LogError::Corrupt(_))));
+    }
+
+    #[test]
+    fn large_batches_are_split_and_the_largest_record_fits() {
+        let transfer = crate::types::Transfer {
+            id: crate::types::TransferId(1),
+            debit: crate::types::AccountId(1),
+            credit: crate::types::AccountId(2),
+            amount: 1,
+        };
+        let record = Record::CreditHeld {
+            attempt: crate::record::Attempt {
+                coordinator: ShardId(0),
+                lsn: 1,
+            },
+            transfer,
+        };
+        let mut bytes = Vec::new();
+        Entry { at: 1, record }.encode(&mut bytes);
+        assert!(bytes.len() <= MAX_RECORD);
+
+        let mut disk = MemDisk::default();
+        Log::create(&mut disk, &ID).unwrap();
+        let mut log = Log::open(disk.clone(), &ID, |_, _| Ok(())).unwrap();
+        let entries: Vec<_> = (1..=20_000).map(|at| Entry { at, record }).collect();
+        log.append(&entries).unwrap();
+        assert_eq!(open(disk.bytes()).unwrap().0.len(), 20_000);
+    }
+
+    /// Rewrites a header field of the last frame and fixes its checksum.
+    fn with_last_header(at: usize, value: &[u8]) -> Vec<u8> {
+        let (mut bytes, ends) = sample();
+        let start = ends[2];
+        bytes[start + at..start + at + value.len()].copy_from_slice(value);
+        let log = Log::open(MemDisk::with_bytes(sample().0), &ID, |_, _| Ok(())).unwrap();
+        let crc = log.frame_crc(&bytes[start..]);
+        bytes[start + CRC_AT..start + FRAME_HEADER_LEN].copy_from_slice(&crc.to_le_bytes());
+        bytes
+    }
+
+    /// An intact frame from a future version must be refused, not cut off as torn.
+    #[test]
+    fn unsupported_header_values_are_refused() {
+        assert!(open(with_last_header(8, &EPOCH.to_le_bytes())).is_ok());
+        for bytes in [
+            with_last_header(8, &2u64.to_le_bytes()),
+            with_last_header(24, &0u32.to_le_bytes()),
+            with_last_header(34, &1u16.to_le_bytes()),
+        ] {
+            assert!(matches!(open(bytes), Err(LogError::Corrupt(_))));
+        }
+    }
+
+    /// A client chooses 64 bytes of each transfer, which is enough for a whole small frame.
+    #[test]
+    fn a_frame_hidden_in_a_transfer_is_not_mistaken_for_history() {
+        let mut payload = Vec::new();
+        entry(1).encode(&mut payload);
+        for payload in [Vec::new(), payload] {
+            let mut fake = vec![0; FRAME_HEADER_LEN];
+            fake[0..4].copy_from_slice(&FRAME_MAGIC);
+            fake[4..8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            fake[8..16].copy_from_slice(&EPOCH.to_le_bytes());
+            fake[16..24].copy_from_slice(&1_000u64.to_le_bytes());
+            fake[24..28].copy_from_slice(&u32::from(!payload.is_empty()).to_le_bytes());
+            fake[32..34].copy_from_slice(&ID.shard.0.to_le_bytes());
+            fake.extend(&payload);
+            // The best a client can do, because it doesn't know the database id.
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(&fake[..CRC_AT]);
+            hasher.update(&fake[FRAME_HEADER_LEN..]);
+            fake[CRC_AT..FRAME_HEADER_LEN].copy_from_slice(&hasher.finalize().to_le_bytes());
+            assert!(fake.len() <= 64);
+            fake.resize(64, 0);
+
+            let field = |i: usize| u128::from_le_bytes(fake[i * 16..][..16].try_into().unwrap());
+            let transfer = crate::types::Transfer {
+                id: crate::types::TransferId(field(0)),
+                debit: crate::types::AccountId(field(1)),
+                credit: crate::types::AccountId(field(2)),
+                amount: field(3),
+            };
+            let (bytes, _) = sample();
+            let disk = MemDisk::with_bytes(bytes);
+            let mut log = Log::open(disk.clone(), &ID, |_, _| Ok(())).unwrap();
+            let record = Record::DebitHeld { transfer };
+            log.append(&[Entry { at: 9, record }, entry(10)]).unwrap();
+            let mut torn = disk.bytes();
+            assert!(torn.windows(64).any(|w| w == fake));
+            torn.pop();
+            assert_eq!(open(torn).unwrap().0.len(), 3);
+        }
+    }
+}
