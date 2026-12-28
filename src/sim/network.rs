@@ -72,8 +72,13 @@ impl Payer {
                     }
                 }
                 None | Some(Err(Reject::ShardUnavailable(_))) => {}
-                // Another client was faster and used the id for something else.
-                Some(Err(Reject::TransferConflict(_))) => self.planned.clear(),
+                // Another client was faster and used the id for something else. Yet another one may
+                // send this payment again, which holds the money for a while. So start over with a
+                // new wallet.
+                Some(Err(Reject::TransferConflict(_))) => {
+                    self.planned.clear();
+                    self.wallet = None;
+                }
                 Some(Err(e)) => panic!("refused, but the client had seen the money arrive: {e}"),
             }
         }

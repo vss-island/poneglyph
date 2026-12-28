@@ -132,7 +132,8 @@ each other messages, and each holds its part until one of them logs the decision
 describes that protocol.
 
 A read sees every transaction that was confirmed before the read was sent. So does a transfer: money
-that any client has seen arrive can be spent at once.
+that any client has seen arrive can be spent at once. Money that another payment holds counts as
+spent until that payment is decided.
 
 The log is the truth, and each shard also has a store, which is a small log-structured merge tree.
 New transfers, rows and account history collect in memory, go to disk as sorted files when there are
