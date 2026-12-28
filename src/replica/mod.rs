@@ -223,6 +223,12 @@ impl<S: Storage, T> Replica<S, T> {
         let confirmed = frames.confirmed();
         let voters = copies.voters.iter().map(|n| u64::from(*n));
         let is_alone = voters.eq([settings.id]);
+        if is_alone && frames.lost().is_some() {
+            // Nobody can send them again, or another copy has them that this one doesn't know of any more. Either
+            // way, it must not go on as if they had never been there.
+            let detail = "the end of the log is missing, and no other copy is known that has it";
+            return Err(StorageError::Corrupt(detail.into()));
+        }
         let (min, max) = match settings.patience {
             Some(ticks) => (ticks, ticks + 1),
             None => (PATIENCE, 2 * PATIENCE),
@@ -246,8 +252,7 @@ impl<S: Storage, T> Replica<S, T> {
         let logger = slog::Logger::root(slog::Discard, slog::o!());
         let mut raft = RawNode::new(&config, frames, &logger).map_err(corrupt)?;
         if is_alone {
-            // There is nobody to wait for. If something was lost, nobody else can have it. Its first frame
-            // has a later term, so then that no longer counts.
+            // There is nobody to wait for.
             raft.campaign().map_err(corrupt)?;
         }
         Ok(Self {

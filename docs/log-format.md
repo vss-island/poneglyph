@@ -277,4 +277,6 @@ leader for a new "copies" record that lists it as joining, and starts again with
 after the loss. From then on, votes that the node has forgotten don't matter: nobody who lacks the record can win an
 election any more, and for those who have it, the node had no vote.
 
-None of this happens if there are no other copies. A single one is refused, as described above.
+None of this happens if there are no other copies. A single one is refused, as described above, and also if its log goes
+less far than the end file says. If there is no backup, deleting the end file makes the copy go on without what
+is missing.

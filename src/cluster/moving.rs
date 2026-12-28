@@ -465,6 +465,10 @@ impl Files {
         match changed.progress {
             Progress::Done => {
                 places.learn_members(shard, changed.members.clone());
+                // As in `get_copy`. This node may not even have a copy any more.
+                if places.members(shard).as_ref() != Some(&changed.members) {
+                    return Err("its leader doesn't know the newest state of the copies".into());
+                }
                 self.start_copy(shard, changed.term, changed.members)?;
                 Ok(true)
             }

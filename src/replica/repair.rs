@@ -129,8 +129,14 @@ fn save(
     files: &dyn Directory,
     identity: &LogIdentity,
 ) -> io::Result<()> {
-    let mut file = files.create(&format!("{}{from}", prefix(identity)))?;
     let (mut offset, len) = (from, log.len()?);
+    let name = format!("{}{from}", prefix(identity));
+    // If the same place gets damaged again before the copy has everything, there is less after it than the
+    // first time. A file that a crash has cut short is not longer than what is there now.
+    if files.list()?.contains(&name) && files.open(&name)?.len()? > len - from {
+        return Ok(());
+    }
+    let mut file = files.create(&name)?;
     let mut chunk = Vec::new();
     while offset < len {
         chunk.resize((len - offset).min(CHUNK) as usize, 0);
@@ -162,4 +168,85 @@ pub(super) fn forget_saved(files: &dyn Directory, identity: &LogIdentity) -> io:
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::log::FILE_HEADER_LEN;
+    use crate::numbers::ShardCount;
+    use crate::record::Copies;
+    use crate::replica::{Members, Vote};
+    use crate::sim::{MemDirectory, MemDisk};
+    use crate::types::ShardId;
+
+    const ID: LogIdentity = LogIdentity {
+        database: 42,
+        shard: ShardId(0),
+        shard_count: ShardCount::new(1).unwrap(),
+    };
+
+    #[test]
+    fn a_single_copy_that_has_lost_frames_is_refused() {
+        let (mut disk, files) = (MemDisk::default(), MemDirectory::default());
+        Log::create(&mut disk, &ID).unwrap();
+        let set_voters = |voters: &[u16]| {
+            let members = Members {
+                since: 0,
+                copies: Copies::only(voters),
+            };
+            VoteFile::create(Box::new(files.clone()), ID, Vote::default(), members).unwrap();
+        };
+        let settings = Settings {
+            identity: ID,
+            id: 1,
+            memory: 1 << 20,
+            patience: None,
+        };
+        let open = |check| {
+            let opener = |directory: MemDirectory| -> OpenDirectory {
+                Arc::new(move || Ok(Box::new(directory.clone())))
+            };
+            let files = Files {
+                log: || Ok(disk.clone()),
+                directory: opener(files.clone()),
+                store: opener(MemDirectory::default()),
+            };
+            files.open::<()>(&settings, &[], check)
+        };
+        set_voters(&[1]);
+        let mut replica = open(false).ok().unwrap();
+        replica.run(|_| panic!("there is nobody else")).unwrap();
+        assert!(replica.shard().is_some(), "it leads");
+        assert!(disk.bytes().len() > FILE_HEADER_LEN);
+        drop(replica);
+        assert!(open(false).is_ok());
+
+        disk.cut(FILE_HEADER_LEN);
+        for check in [false, true] {
+            let result = open(check).err();
+            assert!(matches!(result, Some((StorageError::Corrupt(_), None))));
+        }
+        // Others may have what is missing.
+        set_voters(&[1, 2, 3]);
+        assert!(open(false).ok().unwrap().has_lost());
+        // The way out for the operator.
+        set_voters(&[1]);
+        files.clone().remove("shard-00000.end").unwrap();
+        assert!(open(false).is_ok());
+    }
+
+    #[test]
+    fn damage_in_the_same_place_keeps_what_was_saved_first() {
+        let (mut disk, files) = (MemDisk::default(), MemDirectory::default());
+        let saved = || files.contents()["shard-00000.damaged-2"].clone();
+        for (log, expected) in [("abcd", "cd"), ("abcdef", "cdef"), ("abxy", "cdef")] {
+            disk.cut(0);
+            disk.append(log.as_bytes()).unwrap();
+            save(&disk, 2, &files, &ID).unwrap();
+            assert_eq!(saved(), expected.as_bytes());
+        }
+    }
 }

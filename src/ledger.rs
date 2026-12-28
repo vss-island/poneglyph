@@ -556,8 +556,8 @@ pub(crate) struct CopyFailure {
     pub remedy: Option<Remedy>,
 }
 
-/// Opens the files of a copy of a shard, and repairs them if necessary. With `check`, reads all of them. `own` is the number of this node, and `first` is
-/// [`Holding::copies`](node_file::Holding).
+/// Opens the files of a copy of a shard, and repairs them if necessary. With `check`, reads all of them.
+/// `own` is the number of this node, and `first` is [`Holding::copies`](node_file::Holding).
 pub(crate) fn open_copy(
     dir: &Path,
     identity: &LogIdentity,
