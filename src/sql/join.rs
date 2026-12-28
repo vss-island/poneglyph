@@ -16,7 +16,7 @@ use super::error::{SqlError, code};
 use super::expr::{CompareOp, Expr};
 use super::memory::{Reserved, size_of_values};
 use super::plan::{JoinKind, Joined, OutputColumn, Select, SortKey, Source};
-use super::select::{self, Lookup, Part, PartResult, Progress};
+use super::select::{self, Lookup, Part, PartResult, Progress, Reading};
 use super::value::Value;
 use super::{Database, read_error};
 
@@ -35,8 +35,9 @@ pub(super) fn run(
     joined: Joined,
     needed: Option<usize>,
     own: &OwnRows,
+    reading: Reading,
 ) -> Result<PartResult, SqlError> {
-    let mut join = Join::new(db, std::mem::take(&mut select.tables), own)?;
+    let mut join = Join::new(db, std::mem::take(&mut select.tables), own, reading)?;
     let mut conditions = Vec::new();
     if let Some(filter) = select.filter.take() {
         join.split(filter, &mut conditions);
@@ -228,6 +229,7 @@ struct Join<'a> {
     at: u64,
     /// The rows that the transaction has changed itself.
     own: &'a OwnRows,
+    reading: Reading,
     tables: Vec<Table>,
     /// The table of each column.
     owners: Vec<usize>,
@@ -236,7 +238,12 @@ struct Join<'a> {
 }
 
 impl<'a> Join<'a> {
-    fn new(db: &'a Database, sources: Vec<Source>, own: &'a OwnRows) -> Result<Self, SqlError> {
+    fn new(
+        db: &'a Database,
+        sources: Vec<Source>,
+        own: &'a OwnRows,
+        reading: Reading,
+    ) -> Result<Self, SqlError> {
         let at = db.ledger.snapshot().map_err(read_error)?;
         let mut owners = Vec::new();
         let mut tables = Vec::new();
@@ -256,6 +263,7 @@ impl<'a> Join<'a> {
             db,
             at,
             own,
+            reading,
             tables,
             owners,
             pairs: Cell::new(0),
@@ -646,6 +654,7 @@ impl<'a> Join<'a> {
             lookup.as_ref(),
             Some((self.at, &self.db.join_memory)),
             self.own,
+            self.reading,
         )?;
         for part in parts {
             let (rows, memory) = part.into_rows(&self.db.join_memory)?;

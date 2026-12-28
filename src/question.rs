@@ -47,7 +47,7 @@ impl Question {
         }
     }
 
-    /// Runs on the shard's thread.
+    /// Answers all but a [`Scan`], which can take long. Runs on the shard's thread.
     pub fn answer(&self, state: &State) -> Result<Answer, StorageError> {
         Ok(match self {
             Self::Account(id) => Answer::Account(state.account(*id).copied()),
@@ -55,7 +55,7 @@ impl Question {
             Self::Transfer(id) => Answer::Transfer(state.transfer(*id)?),
             Self::Summary => Answer::Summary(state.summary()),
             Self::Tables => Answer::Tables(state.tables().to_vec()),
-            Self::Scan(scan) => Answer::Scan(scan.run(state)),
+            Self::Scan(_) => unreachable!("a scan is run step by step"),
         })
     }
 

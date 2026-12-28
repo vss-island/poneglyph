@@ -71,13 +71,19 @@
 //! Then each shard answers as of that time. It moves its own clock there, so that it posts nothing
 //! before it any more, and waits for the holds that it had already. [`Record::Ceiling`] keeps that
 //! promise over a restart.
+//!
+//! A read of many rows would hold up everything else, so it pauses after a while and goes on later.
+//! What it has not seen yet can change in between, but not what was there at its time: transfers and
+//! their order stay as they are, and the state remembers what the last changes of rows replaced.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::log::{Log, LogIdentity, LogPosition, MAX_PAYLOAD};
+use crate::pace::Pace;
 use crate::record::{Attempt, Entry, Key, Lsn, Record};
 use crate::state::{Checked, Hold, Problem, State};
 use crate::storage::{Directory, Storage, StorageError};
@@ -101,6 +107,10 @@ const CEILING_MARGIN: u64 = 1_000_000_000;
 /// How many attempts one [`Record::Attempts`] covers. A restart skips the rest of them, and there are
 /// enough numbers for that.
 const ATTEMPTS_AT_ONCE: u64 = if cfg!(test) { 8 } else { 1 << 20 };
+
+/// How long a read runs before others get their turn. So this is about how long a large query can
+/// hold up a transfer on each shard that this touches.
+pub(crate) const READING_TIME: Duration = Duration::from_micros(250);
 
 pub(crate) type CommitResult = Result<CommitReceipt, Reject>;
 
@@ -168,7 +178,14 @@ pub(crate) enum Scope {
 }
 
 /// Looks at a shard's state. Gets an error if it had to wait for a shard that has stopped.
-pub(crate) type ReadFn = Box<dyn FnOnce(Result<&State, ShardId>) + Send>;
+///
+/// If it takes longer than its [`Pace`], it returns the rest of its work, which goes on after some
+/// requests of others. The state is a later one then, so it must only look at what doesn't change
+/// any more, which is everything up to the time of a [`Scope::Snapshot`].
+pub(crate) type ReadFn = Box<dyn FnOnce(Result<&State, ShardId>, &Pace) -> Option<Rest> + Send>;
+
+/// What is left of a read that has paused.
+pub(crate) struct Rest(pub ReadFn);
 
 /// `T` says where a reply goes. The shard only stores it and hands it back.
 pub(crate) enum Input<T> {
@@ -230,6 +247,10 @@ pub(crate) struct Shard<S, T> {
     next_attempt: u64,
     /// Reads that run after the next flush, because they may see records that are not on disk yet.
     ready: Vec<ReadFn>,
+    /// Reads that have paused. They take turns.
+    paused: VecDeque<Rest>,
+    /// How long a read may take before it has to pause for the first time.
+    first_pace: fn() -> Pace,
     /// What waits for each hold to end.
     waiting: BTreeMap<Attempt, Vec<Waiter<T>>>,
     /// Reads that wait, with the number of holds left.
@@ -436,6 +457,8 @@ impl<S: Storage, T> Shard<S, T> {
             outputs: Vec::new(),
             pending: HashMap::new(),
             ready: Vec::new(),
+            paused: VecDeque::new(),
+            first_pace: || Pace::time(READING_TIME),
             waiting: BTreeMap::new(),
             waiting_reads: HashMap::new(),
             next_read: 0,
@@ -524,16 +547,38 @@ impl<S: Storage, T> Shard<S, T> {
         self.log.append(&self.unwritten)?;
         self.unwritten.clear();
         for read in std::mem::take(&mut self.ready) {
-            // A read changes nothing, so if one panics, the shard is still good. The caller sees
-            // that its answer never comes.
-            let state = AssertUnwindSafe(&self.state);
-            let result = catch_unwind(AssertUnwindSafe(move || read(Ok(&state))));
-            // The reads of the simulation check what they see, and that must fail the test.
-            if let (true, Err(panic)) = (cfg!(test), result) {
-                resume_unwind(panic);
-            }
+            self.read(read, &(self.first_pace)());
         }
         Ok(std::mem::take(&mut self.outputs))
+    }
+
+    fn read(&mut self, read: ReadFn, pace: &Pace) {
+        // A read changes nothing, so if one panics, the shard is still good. The caller sees that its
+        // answer never comes.
+        match catch_unwind(AssertUnwindSafe(|| read(Ok(&self.state), pace))) {
+            Ok(rest) => self.paused.extend(rest),
+            // The reads of the simulation check what they see, and that must fail the test.
+            Err(panic) if cfg!(test) => resume_unwind(panic),
+            Err(_) => {}
+        }
+    }
+
+    /// Whether a read has paused.
+    pub fn is_reading(&self) -> bool {
+        !self.paused.is_empty()
+    }
+
+    /// Goes on with the read that has paused for the longest time.
+    pub fn read_on(&mut self, pace: &Pace) {
+        if let Some(Rest(read)) = self.paused.pop_front() {
+            self.read(read, pace);
+        }
+    }
+
+    /// Lets each read pause after so many rows, so that a simulation can be repeated.
+    #[cfg(test)]
+    pub fn set_first_pace(&mut self, pace: fn() -> Pace) {
+        self.first_pace = pace;
     }
 
     /// Applies a record and queues it for the next flush. Returns its position and timestamp.
@@ -929,7 +974,7 @@ impl<S: Storage, T> Shard<S, T> {
             match waiter {
                 Waiter::Read(id) => {
                     if let Some((_, read)) = self.waiting_reads.remove(&id) {
-                        read(Err(peer));
+                        read(Err(peer), &Pace::to_the_end());
                     }
                 }
                 Waiter::Part(attempt) => {
@@ -1001,7 +1046,7 @@ impl<S: Storage, T> Shard<S, T> {
             .iter()
             .find(|a| self.stopped_peers.contains(&a.coordinator))
         {
-            run(Err(stopped.coordinator));
+            run(Err(stopped.coordinator), &Pace::to_the_end());
             return Ok(());
         }
         if holds.is_empty() {
@@ -1140,7 +1185,7 @@ mod tests {
         for _ in 0..10 {
             let read = Input::Read {
                 scope: Scope::Past(AccountId(1), shard.clock.max(now) + MAX_CLOCK_DIFFERENCE),
-                run: Box::new(|_| ()),
+                run: Box::new(|_, _| None),
             };
             shard.step([read], now).unwrap();
         }

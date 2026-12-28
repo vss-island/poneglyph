@@ -234,8 +234,9 @@ If a store is lost, it is made again from the log.
 
 A SQL connection keeps the writes of its transaction until `COMMIT` and then sends them all at once,
 so nobody waits for a client that is thinking. For a `SELECT`, each shard filters, sums and sorts its
-own rows, and the results are merged. The tables of a join are put together on the node that got the
-query. A condition such as `id = …` or `debit_account = …` asks only
+own rows, and the results are merged. If that takes long, the shard does it in short steps and goes on
+with transfers in between, but the result is still as of one time. The tables of a join are put together
+on the node that got the query. A condition such as `id = …` or `debit_account = …` asks only
 the shard that has the answer. The transfers of one account come from its history, so a condition on
 `posted_at` and `ORDER BY posted_at DESC LIMIT 50` read only what they need.
 
@@ -271,8 +272,8 @@ the shard that has the answer. The transfers of one account come from its histor
 - Subqueries, `NATURAL JOIN`, joins in parentheses, indexes, savepoints and `REPEATABLE READ` don't exist yet. Neither do the system
   tables of Postgres, so `\d` in psql and tools such as SQLAlchemy don't work.
   `information_schema.tables` and `information_schema.columns` do.
-- A search without `id = …` or an account in its condition looks at every row, and the shard does
-  nothing else meanwhile. The whole result is built in memory.
+- A search without `id = …` or an account in its condition looks at every row. It takes turns with
+  transfers, and slows them down meanwhile. The whole result is built in memory.
 - A join keeps what it needs of its tables in memory. It is refused if that is more than 5 million rows
   from one table, if it has more rows than that, or if it would compare more than a billion pairs. All
   joins that run on a node can use about 1 GiB together, and one that needs more is refused. A join needs

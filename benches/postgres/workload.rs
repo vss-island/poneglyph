@@ -21,56 +21,88 @@ pub struct Workload {
     /// One side of every transfer is one of so many accounts.
     pub busy: Option<usize>,
     pub batch: usize,
+    /// One more client asks for this again and again, without a pause.
+    pub report: Option<Report>,
 }
 
-pub const WORKLOADS: [Workload; 8] = [
+#[derive(Clone, Copy, Debug)]
+pub enum Report {
+    /// The sum of all balances.
+    Balances,
+    /// The number and the sum of all transfers. There are this many at the start.
+    Transfers(usize),
+}
+
+pub const WORKLOADS: [Workload; 10] = [
     Workload {
         name: "one-shard",
         across: Some(0),
         busy: None,
         batch: 1,
+        report: None,
     },
     Workload {
         name: "across-10",
         across: Some(10),
         busy: None,
         batch: 1,
+        report: None,
     },
     Workload {
         name: "across-50",
         across: Some(50),
         busy: None,
         batch: 1,
+        report: None,
     },
     Workload {
         name: "across-100",
         across: Some(100),
         busy: None,
         batch: 1,
+        report: None,
     },
     Workload {
         name: "random-ids",
         across: None,
         busy: None,
         batch: 1,
+        report: None,
     },
     Workload {
         name: "busy-one-shard",
         across: Some(0),
         busy: Some(4),
         batch: 1,
+        report: None,
     },
     Workload {
         name: "busy-random-ids",
         across: None,
         busy: Some(4),
         batch: 1,
+        report: None,
     },
     Workload {
         name: "batch-random-ids",
         across: None,
         busy: None,
         batch: 100,
+        report: None,
+    },
+    Workload {
+        name: "report-balances",
+        across: None,
+        busy: None,
+        batch: 1,
+        report: Some(Report::Balances),
+    },
+    Workload {
+        name: "report-transfers",
+        across: None,
+        busy: None,
+        batch: 1,
+        report: Some(Report::Transfers(1_000_000)),
     },
 ];
 

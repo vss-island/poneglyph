@@ -23,14 +23,20 @@ use tokio::sync::oneshot;
 use crate::cluster::link::{Link, Responder};
 use crate::cluster::wire::{Frame, ReadError, Request, Response};
 use crate::log::LogPosition;
+use crate::pace::Pace;
 use crate::question::{Answer, Question};
-use crate::shard::{CommitResult, Input, Output, PeerMessage, Shard, is_too_large};
-use crate::state::State;
+use crate::shard::{
+    CommitResult, Input, Output, PeerMessage, READING_TIME, ReadFn, Rest, Shard, is_too_large,
+};
+use crate::sql::select::Running;
 use crate::storage::{Storage, StorageError};
 use crate::types::{Reject, ShardId, Transaction};
 
 /// The most messages an actor handles with one disk sync.
 const MAX_BATCH: usize = 4096;
+/// How long a shard goes on with a read between two batches at most. If the batches take longer than
+/// that, transfers go first.
+const MAX_READING_TIME: Duration = Duration::from_millis(2);
 
 /// How often a shard sends messages again that have got no answer.
 const REMIND: Duration = Duration::from_secs(1);
@@ -499,13 +505,37 @@ fn read_input(
     on_answer: impl FnOnce(Result<Answer, ReadFailure>) + Send + 'static,
 ) -> Input<ReplyTo> {
     let scope = question.scope();
-    let run = Box::new(move |state: Result<&State, ShardId>| {
-        on_answer(match state {
-            Ok(state) => question.answer(state).map_err(ReadFailure::Storage),
-            Err(stopped) => Err(ReadFailure::Stopped(stopped)),
-        });
-    });
+    let run: ReadFn = match question {
+        Question::Scan(scan) => read_scan(Running::new(scan), on_answer),
+        question => Box::new(move |state, _| {
+            on_answer(match state {
+                Ok(state) => question.answer(state).map_err(ReadFailure::Storage),
+                Err(stopped) => Err(ReadFailure::Stopped(stopped)),
+            });
+            None
+        }),
+    };
     Input::Read { scope, run }
+}
+
+/// Runs a scan with all its pauses.
+pub(crate) fn read_scan(
+    mut scan: Running,
+    on_answer: impl FnOnce(Result<Answer, ReadFailure>) + Send + 'static,
+) -> ReadFn {
+    Box::new(move |state, pace| {
+        let result = match state {
+            Ok(state) => scan.run(state, pace).map(|part| Ok(Answer::Scan(part))),
+            Err(stopped) => Some(Err(ReadFailure::Stopped(stopped))),
+        };
+        match result {
+            Some(result) => {
+                on_answer(result);
+                None
+            }
+            None => Some(Rest(read_scan(scan, on_answer))),
+        }
+    })
 }
 
 /// The running shard actors of this node. Dropping it stops them.
@@ -703,7 +733,8 @@ fn handle_mail<S: Storage>(
         let first = match inbox.try_recv() {
             Ok(mail) => mail,
             // Use the time for work that would otherwise get in the way of later requests.
-            Err(TryRecvError::Empty) if shard.has_work() => {
+            Err(TryRecvError::Empty) if shard.has_work() || shard.is_reading() => {
+                shard.read_on(&Pace::time(READING_TIME));
                 shard.work()?;
                 continue;
             }
@@ -734,11 +765,18 @@ fn handle_mail<S: Storage>(
                 }
             }
         }
+        let start = Instant::now();
         peers.deliver(shard.step(inputs, now())?);
         shard.maintain()?;
         if stopping {
+            while shard.is_reading() {
+                shard.read_on(&Pace::to_the_end());
+            }
             break;
         }
+        // If there is always more to do, reads get half of the time.
+        let time = start.elapsed().clamp(READING_TIME, MAX_READING_TIME);
+        shard.read_on(&Pace::time(time));
     }
     Ok(())
 }

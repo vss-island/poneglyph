@@ -61,7 +61,7 @@ pub(crate) enum Default {
 }
 
 impl Column {
-    fn new(name: &str, ty: Type) -> Self {
+    pub fn new(name: &str, ty: Type) -> Self {
         Self {
             name: name.into(),
             ty,

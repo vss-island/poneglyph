@@ -5,6 +5,7 @@
 //! got lost can be noticed.
 
 use super::*;
+use crate::sql::catalog::{decode_row, encode_row};
 
 const PURSES: u8 = 8;
 const TOTAL: u64 = 1_000;
@@ -19,15 +20,21 @@ struct Purse {
 
 impl Purse {
     fn store(self) -> Option<Arc<[u8]>> {
-        let bytes = [self.amount.to_le_bytes(), self.moves.to_le_bytes()];
-        Some(bytes.concat().into())
+        let values = [self.amount, self.moves].map(|n| Value::Int(n as i64));
+        Some(encode_row(&values))
     }
 
     fn load(value: &[u8]) -> Self {
-        let (amount, moves) = value.split_at(8);
-        Self {
-            amount: u64::from_le_bytes(amount.try_into().unwrap()),
-            moves: u64::from_le_bytes(moves.try_into().unwrap()),
+        Self::from_values(&decode_row(value, 2).unwrap())
+    }
+
+    fn from_values(values: &[Value]) -> Self {
+        match values {
+            [Value::Int(amount), Value::Int(moves)] => Self {
+                amount: *amount as u64,
+                moves: *moves as u64,
+            },
+            other => panic!("{other:?} is not a purse"),
         }
     }
 }
@@ -49,18 +56,10 @@ fn key(n: u8) -> RowKey {
     }
 }
 
-/// What a shard has at a time, or `None` if it doesn't know that any more.
-fn purses(state: &State, at: u64) -> Option<Purse> {
-    let hidden = HashSet::new();
-    state.has_rows_at(at).then(|| {
-        let rows = state.rows_at(TABLE, at, &hidden).unwrap();
-        let purses = rows.map(|row| {
-            let row = row.unwrap();
-            assert!(row.posted_at <= at);
-            Purse::load(&row.value)
-        });
-        purses.sum()
-    })
+/// What a shard has now.
+fn purses(state: &State) -> Purse {
+    let rows = state.rows(TABLE, None).unwrap();
+    rows.map(|row| Purse::load(&row.unwrap().1.value)).sum()
 }
 
 impl Cluster {
@@ -182,14 +181,21 @@ fn rows_change_as_a_whole_and_no_change_gets_lost() {
                     let at = lock(&clocks).drain(..).max().unwrap();
                     for inbox in &mut c.inboxes {
                         let found = Arc::clone(&found);
-                        let run = move |state: Result<&State, ShardId>| {
-                            let purses = purses(state.unwrap(), at);
+                        let scan = Running::new(Arc::new(Scan::rows(TABLE, 2, at)));
+                        let run = read_scan(scan, move |answer| {
+                            let Ok(Answer::Scan(part)) = answer else {
+                                panic!("no shard is away");
+                            };
+                            // An error means that the shard doesn't know that time any more.
+                            let rows = part.ok().map(|part| part.into_values());
+                            let purses =
+                                rows.map(|rows| rows.iter().map(|r| Purse::from_values(r)).sum());
                             let mut found = lock(&found);
                             found.entry((at, round as usize)).or_default().push(purses);
-                        };
+                        });
                         inbox.push_back(Input::Read {
                             scope: Scope::Snapshot(at),
-                            run: Box::new(run),
+                            run,
                         });
                     }
                 }
@@ -220,10 +226,7 @@ fn rows_change_as_a_whole_and_no_change_gets_lost() {
                 None => too_late += 1,
             }
         }
-        let states = c
-            .shards
-            .iter()
-            .map(|s| purses(s.state(), u64::MAX).unwrap());
+        let states = c.shards.iter().map(|s| purses(s.state()));
         let all: Purse = states.sum();
         assert_eq!(all.amount, TOTAL, "a change was made only in part");
         let answers = moves.iter().map(|token| c.answers.get(token));
