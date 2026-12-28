@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use crate::types::{RowKey, ShardId, Write};
 
 /// Position of a record in its shard's log. The first record is 1.
@@ -139,6 +141,57 @@ pub(crate) enum Record {
     /// it changes nothing. All copies make it on their own, so its timestamp is just one more than the
     /// one before, even if there is a higher [`Record::Ceiling`].
     Leader,
+    /// From here on, these nodes have the copies of the shard. This is always alone in its frame. It
+    /// changes nothing about what the shard has.
+    Copies(Copies),
+}
+
+/// The numbers of the nodes with a copy of a shard.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Copies {
+    /// A majority of these must confirm each frame, and elects the leader.
+    pub voters: Vec<u16>,
+    /// These also get everything, but don't count yet, because they may still miss a lot.
+    pub joining: Vec<u16>,
+}
+
+impl Copies {
+    /// These count, and no node is joining.
+    pub fn only(voters: &[u16]) -> Self {
+        Self {
+            voters: voters.into(),
+            joining: Vec::new(),
+        }
+    }
+
+    pub fn all(&self) -> impl Iterator<Item = u16> {
+        self.voters.iter().chain(&self.joining).copied()
+    }
+
+    pub fn has(&self, node: u16) -> bool {
+        self.all().any(|n| n == node)
+    }
+
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        for nodes in [&self.voters, &self.joining] {
+            out.extend((nodes.len() as u16).to_le_bytes());
+            for node in nodes {
+                out.extend(node.to_le_bytes());
+            }
+        }
+    }
+
+    pub fn decode(input: &mut &[u8]) -> Option<Self> {
+        let mut take_nodes = || {
+            let count = u16::from_le_bytes(take(input)?);
+            let nodes = (0..count).map(|_| Some(u16::from_le_bytes(take(input)?)));
+            nodes.collect::<Option<_>>()
+        };
+        Some(Self {
+            voters: take_nodes()?,
+            joining: take_nodes()?,
+        })
+    }
 }
 
 impl Record {
@@ -155,7 +208,8 @@ impl Record {
             | Self::Released { .. }
             | Self::Ceiling { .. }
             | Self::Attempts { .. }
-            | Self::Leader => &[],
+            | Self::Leader
+            | Self::Copies(_) => &[],
         }
     }
 
@@ -217,6 +271,10 @@ impl Record {
                 out.extend(until.to_le_bytes());
             }
             Self::Leader => out.push(11),
+            Self::Copies(copies) => {
+                out.push(12);
+                copies.encode(out);
+            }
         }
     }
 
@@ -265,6 +323,7 @@ impl Record {
                 until: u64::from_le_bytes(take(input)?),
             },
             11 => Self::Leader,
+            12 => Self::Copies(Copies::decode(input)?),
             _ => return None,
         })
     }

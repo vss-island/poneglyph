@@ -22,10 +22,11 @@ use tokio::sync::oneshot;
 
 use crate::cluster::link::{Link, Responder};
 use crate::cluster::node_file::LogEnd;
-use crate::cluster::wire::{Frame, ReadError, Request, Response};
+use crate::cluster::wire::{Frame, ReadError, Request, Response, Whereabouts};
 use crate::log::LogPosition;
 use crate::pace::Pace;
 use crate::question::{Answer, Question};
+use crate::replica::{Change, Members};
 use crate::shard::{
     CommitResult, Input, Output, PeerMessage, READING_TIME, ReadFn, Rest, Shard, is_too_large,
 };
@@ -80,6 +81,8 @@ pub(crate) enum Mail {
     Input(Input<ReplyTo>),
     /// From another copy of the same shard.
     Copy(Box<raft::prelude::Message>),
+    /// Only for the leader of a shard with several copies.
+    Change(Change, Responder),
     Stop,
 }
 
@@ -105,6 +108,8 @@ struct Place {
     /// The mailbox of the copy on this node, if there are others on other nodes. Then the shard is where
     /// the leader is.
     copy: Option<Sender<Mail>>,
+    /// Which nodes have the copies, or `None` if only one node can have the shard.
+    members: Option<Members>,
 }
 
 enum At {
@@ -231,6 +236,10 @@ impl Places {
         let running = running.filter(|(_, p)| p.is_running && matches!(p.at, At::Here(_)));
         let running = running.map(|(shard, place)| (shard, place.epoch));
         let _ = outgoing.send(Frame::Running(running.collect()));
+        let members = known_members(&places);
+        if !members.is_empty() {
+            let _ = outgoing.send(Frame::Members(members));
+        }
         link.set(Some((outgoing, keep)));
     }
 
@@ -240,6 +249,10 @@ impl Places {
         if link.uses(outgoing) {
             disconnect(&mut places, link);
         }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.is_closed.load(Ordering::SeqCst)
     }
 
     /// Ends all connections for good. Whoever waits for an answer from another node hears that there
@@ -362,6 +375,14 @@ impl Places {
                 at,
                 tell: Box::new(move |end| responder.respond(Response::End(end.into()))),
             },
+            Request::Change(change) => {
+                let places = self.read();
+                let place = places.get(usize::from(shard.0));
+                if let Some(copy) = place.and_then(|p| p.copy.as_ref()) {
+                    let _ = copy.send(Mail::Change(change, responder));
+                }
+                return;
+            }
             Request::Move(_) | Request::Places => unreachable!("these are not for a shard"),
         };
         // If the shard isn't here, dropping the responder says so.
@@ -495,8 +516,8 @@ impl Places {
         }
     }
 
-    /// Where each shard is, and whether it runs. `own` is the number of this node.
-    pub fn list(&self, own: u16) -> Vec<(Option<u16>, bool)> {
+    /// Where each shard is. `own` is the number of this node.
+    pub fn list(&self, own: u16) -> Vec<Whereabouts> {
         let places = self.read();
         let list = places.iter().map(|place| {
             let node = match &place.at {
@@ -504,7 +525,11 @@ impl Places {
                 At::Node(link) => Some(link.node),
                 At::Unknown => None,
             };
-            (node, place.is_running)
+            Whereabouts {
+                node,
+                is_running: place.is_running,
+                copies: place.members.as_ref().map(|m| m.copies.clone()),
+            }
         });
         list.collect()
     }
@@ -524,6 +549,12 @@ impl Places {
             At::Unknown => Some("no node that can be reached has it".into()),
         }
     }
+}
+
+fn known_members(places: &[Place]) -> Vec<(ShardId, Members)> {
+    let places = (0..).map(ShardId).zip(places);
+    let known = places.filter_map(|(shard, place)| Some((shard, place.members.clone()?)));
+    known.collect()
 }
 
 /// Ends the connection to a node, and tells the shards here that those of the node are away.
@@ -596,6 +627,7 @@ impl ActorSystem {
             epoch: 0,
             failure: None,
             copy: None,
+            members: None,
         });
         let system = Self {
             places: Arc::new(Places {
@@ -656,6 +688,7 @@ impl ActorSystem {
             epoch,
             failure: None,
             copy: None,
+            members: None,
         };
         for (other, place) in (0..).map(ShardId).zip(places.iter()) {
             if other != own_id {
@@ -797,7 +830,7 @@ fn handle_mail<S: Storage>(
         {
             match mail {
                 Mail::Input(input) => inputs.push(input),
-                Mail::Copy(_) => unreachable!("there are no other copies"),
+                Mail::Copy(_) | Mail::Change(..) => unreachable!("there are no other copies"),
                 Mail::Stop => {
                     stopping = true;
                     break;
