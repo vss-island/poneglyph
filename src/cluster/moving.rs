@@ -294,11 +294,13 @@ impl Files {
             return Err(self.refuse_old_copy(shard, epoch, from));
         }
         copy_log(shard, from, &mut log, Some(end.len))?;
-        let opened = self.open(shard)?;
+        let mut opened = self.open(shard)?;
         if LogEnd::from(opened.position()) != end {
             let message = "the copied log is not the same as the original";
             return Err(Problem::WrongCopy(message.into()));
         }
+        let set = opened.set_epoch(epoch);
+        set.map_err(|e| Problem::Other(e.to_string()))?;
         sync_dir(self.node.dir()).map_err(not_synced)?;
         self.change(|node| {
             node.shards.push(Holding {
@@ -663,13 +665,14 @@ mod tests {
         }
     }
 
-    fn end_of_log(dir: &Path) -> LogEnd {
+    fn open(dir: &Path) -> Result<crate::ledger::FileShard, Error> {
         let manifest = fs::read(dir.join("MANIFEST")).unwrap();
         let identity = LogIdentity::decode(&manifest.try_into().unwrap()).unwrap();
         open_shard(dir, &identity, SHARD, 1 << 20)
-            .unwrap()
-            .position()
-            .into()
+    }
+
+    fn end_of_log(dir: &Path) -> LogEnd {
+        open(dir).unwrap().position().into()
     }
 
     /// Both nodes crashed after the old one had given the shard away. The rest of an older attempt is
@@ -721,6 +724,11 @@ mod tests {
             assert!(!log_path(&pair.dir(1), SHARD).exists());
             assert!(!store_path(&pair.dir(1), SHARD).exists());
             assert_eq!(pair.holdings(2), [(SHARD, 2)]);
+
+            drop(new);
+            let mut moved = open(&pair.dir(2)).unwrap();
+            assert!(moved.set_epoch(1).is_err(), "its log says that it moved");
+            moved.set_epoch(2).unwrap();
         }
     }
 

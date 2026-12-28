@@ -1,8 +1,13 @@
 //! One shard's logic: a single writer that takes requests in order, with no locks and no threads.
 //!
-//! [`Shard::step`] handles a batch of inputs, writes their records with one sync, and only then
-//! returns the replies and messages. Nothing leaves a shard before the records behind it are on
-//! disk, which is the rule that the protocol below depends on.
+//! [`Shard::handle`] handles a batch of inputs and writes their records with one sync. Only then does
+//! [`Shard::confirm`] return the replies and messages. Nothing leaves a shard before the records behind
+//! it are on disk, which is the rule that the protocol below depends on.
+//!
+//! There are two steps because a shard can have copies one day. Then its records also have to be on
+//! other machines before anything leaves it. Until that is certain, they can still be taken back: the
+//! shard is dropped, the log is cut, and all is as if the batch had never arrived. [`Shard::recover`]
+//! and [`Shard::remind`] have to be confirmed in the same way.
 //!
 //! # Transactions across shards
 //!
@@ -207,6 +212,9 @@ pub(crate) struct Rest(pub ReadFn);
 /// Gets the end of a shard's log.
 pub(crate) type TellEnd = Box<dyn FnOnce(LogPosition) + Send>;
 
+/// Gets the time of a shard.
+pub(crate) type TellTime = Box<dyn FnOnce(u64) + Send>;
+
 /// `T` says where a reply goes. The shard only stores it and hands it back.
 pub(crate) enum Input<T> {
     /// Must be sent to [`Transaction::coordinator`].
@@ -219,7 +227,7 @@ pub(crate) enum Input<T> {
         run: ReadFn,
     },
     /// Asks for the time of this shard. Whatever was confirmed before is not later.
-    Clock(Box<dyn FnOnce(u64) + Send>),
+    Clock(TellTime),
     /// Asks where the log ends once it has every record up to this time. All later records get later
     /// timestamps, also after a restart. The time must be one that the clock of a shard has reached.
     End {
@@ -274,13 +282,18 @@ pub(crate) struct Shard<S, T> {
     resting: Vec<(u64, Pending<T>)>,
     /// The number of the next attempt that this shard coordinates.
     next_attempt: u64,
-    /// Reads that run after the next flush, because they may see records that are not on disk yet.
+    /// Whether the last batch still waits for [`Shard::confirm`].
+    is_unconfirmed: bool,
+    /// Reads that run once the batch is confirmed, because they may see its records.
     ready: Vec<ReadFn>,
+    /// Reads that fail once the batch is confirmed, because they need a shard that has stopped.
+    failed: Vec<(ReadFn, ShardId)>,
     /// Reads that have paused. They take turns.
     paused: VecDeque<Rest>,
     /// How long a read may take before it has to pause for the first time.
     first_pace: fn() -> Pace,
-    /// Who wants to know where the log ends after the next flush.
+    /// Who wants to know the time, or where the log ends, once the batch is confirmed.
+    times: Vec<(TellTime, u64)>,
     ends: Vec<TellEnd>,
     /// What waits for each hold to end.
     waiting: BTreeMap<Attempt, Vec<Waiter<T>>>,
@@ -491,9 +504,12 @@ impl<S: Storage, T> Shard<S, T> {
             outputs: Vec::new(),
             pending: HashMap::new(),
             resting: Vec::new(),
+            is_unconfirmed: false,
             ready: Vec::new(),
+            failed: Vec::new(),
             paused: VecDeque::new(),
             first_pace: || Pace::time(READING_TIME),
+            times: Vec::new(),
             ends: Vec::new(),
             waiting: BTreeMap::new(),
             waiting_reads: HashMap::new(),
@@ -504,9 +520,14 @@ impl<S: Storage, T> Shard<S, T> {
         })
     }
 
-    /// Starts to finish what a crash interrupted. The outputs tell other shards about aborts, and
-    /// ask them for decisions.
-    pub fn recover(&mut self) -> Result<Vec<Output<T>>, StorageError> {
+    /// Sets the epoch with which this node has the shard. See [`Log::set_epoch`].
+    pub fn set_epoch(&mut self, epoch: u64) -> Result<(), StorageError> {
+        self.log.set_epoch(epoch)
+    }
+
+    /// Starts to finish what a crash interrupted. [`Self::confirm`] then returns messages that tell
+    /// other shards about aborts, and ask them for decisions.
+    pub fn recover(&mut self) -> Result<(), StorageError> {
         let holds: Vec<Attempt> = self.state.holds().into_keys().collect();
         for attempt in holds {
             if attempt.coordinator == self.id {
@@ -523,14 +544,26 @@ impl<S: Storage, T> Shard<S, T> {
         self.flush()
     }
 
-    /// Handles a batch in order. `now` is the wall clock in nanoseconds.
-    ///
-    /// After an error the shard must be dropped, because `state` is ahead of the disk.
+    /// Handles a batch, and confirms it at once.
     pub fn step(
         &mut self,
         inputs: impl IntoIterator<Item = Input<T>>,
         now: u64,
     ) -> Result<Vec<Output<T>>, StorageError> {
+        self.handle(inputs, now)?;
+        Ok(self.confirm())
+    }
+
+    /// Handles a batch in order, and writes its records. `now` is the wall clock in nanoseconds. Must
+    /// be followed by [`Self::confirm`] before anything else.
+    ///
+    /// After an error the shard must be dropped, because `state` is ahead of the disk.
+    pub fn handle(
+        &mut self,
+        inputs: impl IntoIterator<Item = Input<T>>,
+        now: u64,
+    ) -> Result<(), StorageError> {
+        assert!(!self.is_unconfirmed, "one batch at a time");
         self.clock = self.clock.max(now);
         for input in inputs {
             match input {
@@ -545,7 +578,7 @@ impl<S: Storage, T> Shard<S, T> {
                     }
                 }
                 Input::Read { scope, run } => self.on_read(scope, run, now)?,
-                Input::Clock(tell) => tell(self.clock),
+                Input::Clock(tell) => self.times.push((tell, self.clock)),
                 Input::End { at, tell } => {
                     self.close(at)?;
                     self.ends.push(tell);
@@ -570,9 +603,10 @@ impl<S: Storage, T> Shard<S, T> {
         self.flush()
     }
 
-    /// Lets the store write what has come in. Call this after each [`Self::step`], when its outputs
-    /// are on their way.
+    /// Lets the store write what has come in. Call this after each [`Self::confirm`], when the outputs
+    /// are on their way. The store can't take anything back.
     pub fn maintain(&mut self) -> Result<(), StorageError> {
+        assert!(!self.is_unconfirmed, "it may be taken back");
         self.state.maintain(self.log.position())
     }
 
@@ -586,16 +620,30 @@ impl<S: Storage, T> Shard<S, T> {
         self.state.work()
     }
 
-    fn flush(&mut self) -> Result<Vec<Output<T>>, StorageError> {
+    fn flush(&mut self) -> Result<(), StorageError> {
         self.log.append(&self.unwritten)?;
         self.unwritten.clear();
+        self.is_unconfirmed = true;
+        Ok(())
+    }
+
+    /// Must be called when nothing can take back the last batch any more. Answers the reads in it, and
+    /// returns what the shard has to say.
+    pub fn confirm(&mut self) -> Vec<Output<T>> {
+        self.is_unconfirmed = false;
+        for (tell, time) in std::mem::take(&mut self.times) {
+            tell(time);
+        }
         for tell in std::mem::take(&mut self.ends) {
             tell(self.log.position());
+        }
+        for (read, stopped) in std::mem::take(&mut self.failed) {
+            read(Err(stopped), &Pace::to_the_end());
         }
         for read in std::mem::take(&mut self.ready) {
             self.read(read, &(self.first_pace)());
         }
-        Ok(std::mem::take(&mut self.outputs))
+        std::mem::take(&mut self.outputs)
     }
 
     fn read(&mut self, read: ReadFn, pace: &Pace) {
@@ -622,6 +670,7 @@ impl<S: Storage, T> Shard<S, T> {
 
     /// Goes on with the read that has paused for the longest time.
     pub fn read_on(&mut self, pace: &Pace) {
+        assert!(!self.is_unconfirmed, "it may be taken back");
         if let Some(Rest(read)) = self.paused.pop_front() {
             self.read(read, pace);
         }
@@ -909,8 +958,10 @@ impl<S: Storage, T> Shard<S, T> {
     /// It also starts transactions again that have rested for long enough. `now` is the wall clock in
     /// nanoseconds.
     ///
-    /// After an error the shard must be dropped, as after one of [`Self::step`].
-    pub fn remind(&mut self, now: u64) -> Result<Vec<Output<T>>, StorageError> {
+    /// That can write records, so this must be followed by [`Self::confirm`], which returns the messages.
+    /// After an error the shard must be dropped, as after one of [`Self::handle`].
+    pub fn remind(&mut self, now: u64) -> Result<(), StorageError> {
+        assert!(!self.is_unconfirmed, "one batch at a time");
         // Without this, what starts again would get the time of the last request before its rest.
         self.clock = self.clock.max(now);
         let undecided = self.pending.keys().map(|hold| self.own(*hold));
@@ -1052,7 +1103,7 @@ impl<S: Storage, T> Shard<S, T> {
             match waiter {
                 Waiter::Read(id) => {
                     if let Some((_, read)) = self.waiting_reads.remove(&id) {
-                        read(Err(peer), &Pace::to_the_end());
+                        self.failed.push((read, peer));
                     }
                 }
                 Waiter::Part(attempt) => {
@@ -1124,7 +1175,7 @@ impl<S: Storage, T> Shard<S, T> {
             .iter()
             .find(|a| self.stopped_peers.contains(&a.coordinator))
         {
-            run(Err(stopped.coordinator), &Pace::to_the_end());
+            self.failed.push((run, stopped.coordinator));
             return Ok(());
         }
         if holds.is_empty() {
@@ -1212,8 +1263,8 @@ pub(crate) fn recover_all<S: Storage, T>(
     let mut inboxes: BTreeMap<ShardId, Vec<Input<T>>> =
         shards.iter().map(|s| (s.id, Vec::new())).collect();
     for shard in shards.iter_mut() {
-        let outputs = shard.recover().map_err(|e| (shard.id, e))?;
-        post_messages(shard.id, outputs, &mut inboxes);
+        shard.recover().map_err(|e| (shard.id, e))?;
+        post_messages(shard.id, shard.confirm(), &mut inboxes);
     }
     // Each shard handles all its messages with one sync per round.
     while inboxes.values().any(|inbox| !inbox.is_empty()) {
@@ -1301,7 +1352,10 @@ mod tests {
         assert_eq!(attempt(&outputs), None);
         // Nothing else happens during the rest, but the time goes on.
         let now = 1_000_000;
-        let started = (0..2).find_map(|_| attempt(&shard.remind(now).unwrap()));
+        let started = (0..2).find_map(|_| {
+            shard.remind(now).unwrap();
+            attempt(&shard.confirm())
+        });
         let (_, prepared_at) = started.expect("the first rest is two calls at most");
         assert!(prepared_at >= now);
         assert!(!shard.is_resting());

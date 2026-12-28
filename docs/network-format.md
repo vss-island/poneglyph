@@ -1,4 +1,4 @@
-# How the nodes of a cluster talk, version 8
+# How the nodes of a cluster talk, version 9
 
 This is between the nodes only. Clients use the protocol of Postgres.
 
@@ -52,7 +52,7 @@ and a random number made for this start (16).
 | 2 | 0, or the node that it was given to |
 | 4 | checksum of the last frame in its log, if it was given away |
 | 8 | length of its log, if it was given away |
-| 8 | epoch: how often the shard has moved, plus one |
+| 8 | epoch: how often the shard has moved, plus one. New frames in its log have this one too |
 
 A node takes a shard only if the epoch is higher than all that it has had. So a node that was cut off for
 a while can't bring back what it once gave away.
