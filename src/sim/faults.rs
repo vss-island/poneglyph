@@ -10,6 +10,8 @@ struct Seen {
     survived: usize,
     failed_opens: usize,
     posted: usize,
+    /// How often a transaction needed a reminder.
+    rested: usize,
 }
 
 impl Cluster {
@@ -22,7 +24,17 @@ impl Cluster {
             assert!(step < 20_000, "the shards never finish");
             let live = |i: usize| !(stopped && i == failing);
             if step > 150 && (0..shards).all(|i| !live(i) || self.inboxes[i].is_empty()) {
-                break;
+                // A transaction that rests goes on only after a reminder, which can hit the fault too.
+                let resting = (0..shards).find(|i| live(*i) && self.shards[*i].is_resting());
+                let Some(shard) = resting else { break };
+                seen.rested += 1;
+                if let Err(e) = self.remind(shard) {
+                    assert!(matches!(e, StorageError::Io(_)), "{e}");
+                    assert_eq!(shard, failing);
+                    stopped = true;
+                    self.stop(failing);
+                }
+                continue;
             }
             match self.rng.below(5) {
                 0 | 1 if step <= 150 => {
@@ -124,8 +136,8 @@ fn a_failing_disk_loses_nothing_that_was_confirmed() {
         seen.posted += c.acknowledged.len();
     }
     println!(
-        "{:?} stopped, {} survived, {} failed to open, {} transfers",
-        seen.stopped, seen.survived, seen.failed_opens, seen.posted
+        "{:?} stopped, {} survived, {} failed to open, {} transfers, {} rested",
+        seen.stopped, seen.survived, seen.failed_opens, seen.posted, seen.rested
     );
     // Guards against a change that quietly stops this from testing anything.
     assert!(seen.stopped["Write"] > 500 && seen.stopped["FullDisk"] > 400);

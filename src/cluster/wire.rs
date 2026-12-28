@@ -15,7 +15,7 @@ use crate::shard::{CommitResult, PeerMessage};
 use crate::types::{ShardId, Transaction};
 
 /// Must change with every change of the messages or of anything in them.
-const VERSION: u32 = 10;
+const VERSION: u32 = 11;
 const MAGIC: [u8; 8] = *b"PONENODE";
 
 /// The most bytes in one message. Only the result of a query can get near it.
