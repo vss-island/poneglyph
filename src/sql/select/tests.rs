@@ -8,9 +8,17 @@ use super::super::expr::ArithOp;
 use super::super::testing::{catalog, line, select, shop};
 use super::*;
 
+/// The first table that a query reads.
+fn table_of(select: &Select) -> &Arc<Table> {
+    let Relation::Table(table) = &select.tables[0] else {
+        panic!("it reads from information_schema");
+    };
+    table
+}
+
 fn places(sql: &str, catalog: &Catalog) -> Vec<Access> {
     let select = select(sql, catalog);
-    choose_accesses(&select.tables[0], select.filter.as_ref(), None)
+    choose_accesses(table_of(&select), select.filter.as_ref(), None)
 }
 
 /// How many single rows and ranges, and how many of the ranges are on one shard.
@@ -87,7 +95,7 @@ fn no_row_that_matches_is_left_out() {
                 Value::Text(["", "a", "a\0", "b"][n as usize / 25].into()),
                 Value::Int(n % 3),
             ];
-            rows.push((table.row_key(TableNumber::new(0), &row), row));
+            rows.push((table.row_key(&row), row));
         }
         let mut seed = 1u64;
         let mut random = |n: usize| {
@@ -163,16 +171,13 @@ fn a_join_looks_up_only_the_keys_that_it_needs() {
     // The filter finds a single row by itself.
     let found = look_up("shop = 1 AND day = 1 AND id = 1", &[0], &[&[7]]);
     let row = [1, 1, 1].map(Value::Int);
-    assert_eq!(
-        found,
-        [Access::Row(table.row_key(TableNumber::new(1), &row))]
-    );
+    assert_eq!(found, [Access::Row(table.row_key(&row))]);
     assert!(look_up("true", &[0], &[]).is_empty());
 
     let can = |filter: Option<&str>, columns: &[usize]| {
         let filter = filter.map(|f| format!("SELECT 1 FROM sales WHERE {f}"));
         let filter = filter.and_then(|sql| select(&sql, &shop).filter);
-        can_look_up(table, filter.as_ref(), columns)
+        can_look_up(&Relation::Table(table.clone()), filter.as_ref(), columns)
     };
     assert!(can(None, &[0]) && can(None, &[0, 3]) && can(Some("shop = 1"), &[1]));
     assert!(!can(None, &[1, 2]) && !can(None, &[3]));
@@ -193,7 +198,7 @@ fn a_better_place_to_look_costs_less() {
         let select = select(&format!("SELECT 1 FROM sales WHERE {condition}"), &shop);
         cost(&select.tables[0], select.filter.as_ref())
     });
-    let all = cost(shop.table("sales").unwrap(), None);
+    let all = cost(&shop.find(None, "sales").unwrap(), None);
     assert!(
         costs.is_sorted_by(|a, b| a < b) && costs[3] < all,
         "{costs:?}"
@@ -271,7 +276,7 @@ fn answer(sql: &str, shards: usize) -> Result<Vec<String>, SqlError> {
             Value::Int(stock),
         ];
         let part = &mut parts[id as usize * 5 % shards];
-        part.add_stored(&select.tables[0], &encode_row(&row), Some(Time::new(9)))?;
+        part.add_stored(table_of(&select), &encode_row(&row), Some(Time::new(9)))?;
     }
     let parts = parts.into_iter().map(|part| {
         let bytes = postcard::to_stdvec(&part.finish()).unwrap();
@@ -408,12 +413,12 @@ fn a_filter_is_checked_before_anything_else_is_computed() {
 #[test]
 fn a_stored_row_that_is_cut_off_is_refused() {
     let select = Arc::new(select("SELECT id FROM items", &shop()));
-    let table = select.tables[0].clone();
+    let table = table_of(&select);
     let row = [1, 2, 3, 4].map(Value::Int);
     let bytes = encode_row(&row);
     for len in 0..bytes.len() {
         let mut part = Part::new(select.clone(), None, None);
-        let result = part.add_stored(&table, &bytes[..len], None);
+        let result = part.add_stored(table, &bytes[..len], None);
         assert_eq!(result.err().unwrap().code, code::CORRUPT, "{len} bytes");
     }
 }

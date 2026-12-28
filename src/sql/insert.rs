@@ -1,6 +1,6 @@
 //! Turns an INSERT into rows.
 
-use super::catalog::{Table, TableId, encode_row};
+use super::catalog::{Table, encode_row};
 use super::error::SqlError;
 use super::plan::Insert;
 use super::value::Value;
@@ -21,9 +21,6 @@ pub(crate) fn rows(
     now: &Value,
 ) -> Result<Vec<NewRow>, SqlError> {
     let table = &insert.table;
-    let TableId::User(number) = table.id else {
-        unreachable!("nobody can write to {}", table.name);
-    };
     let mut rows = Vec::new();
     for exprs in &insert.rows {
         let mut values = Vec::new();
@@ -35,7 +32,7 @@ pub(crate) fn rows(
             values.push(value);
         }
         rows.push(NewRow {
-            key: table.row_key(number, &values),
+            key: table.row_key(&values),
             stored: encode_row(&values),
             values,
         });

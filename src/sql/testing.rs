@@ -1,6 +1,6 @@
 //! What the unit tests of SQL share: tables that exist only in a catalog, without any shard.
 
-use super::catalog::{Catalog, Table, TableId};
+use super::catalog::{Catalog, Table};
 use super::error::SqlError;
 use super::plan::{self, Insert, Plan, Select};
 use super::value::{Type, Value};
@@ -13,7 +13,7 @@ pub(super) fn catalog(definitions: &[&str]) -> Catalog {
             panic!("{sql} makes no table");
         };
         Table {
-            id: TableId::User(TableNumber::new(number)),
+            number: TableNumber::new(number),
             ..Table::clone(&table)
         }
     });
