@@ -382,10 +382,9 @@ impl Ledger {
         while chain.position().offset < end.len {
             let have = chain.position().offset + unchecked.len() as u64;
             if have >= end.len {
-                return Err(fail(format!(
-                    "the log of shard {} doesn't end where it should",
-                    shard.0
-                )));
+                // Also if this is another log, where `start` is in the middle of a frame.
+                let e = StorageError::Corrupt("the log doesn't end where it should".into());
+                return Err(not_its_continuation(shard, start.is_some(), e));
             }
             let deadline = last_progress + PATIENCE;
             let read = read_log_anywhere(self.places(), &self.dir, shard, have, deadline);
