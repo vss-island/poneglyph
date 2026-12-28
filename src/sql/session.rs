@@ -39,8 +39,8 @@ struct Open {
 }
 
 enum Source {
-    /// The table and key of a row.
-    Row(String),
+    /// A row, with the values of all its columns.
+    Row(Arc<Table>, Vec<Value>),
     /// The name of a new table.
     Table(String),
 }
@@ -392,9 +392,7 @@ impl Session {
                 open.writes.must_be_new.insert(open.writes.writes.len());
             }
             open.writes.writes.push(write);
-            let key = insert::describe_key(&insert.table, &values);
-            let source = format!("\"{}\" {key}", insert.table.name);
-            open.sources.push(Source::Row(source));
+            open.sources.push(Source::Row(insert.table.clone(), values));
         }
         let mut skipped = HashSet::new();
         if alone {
@@ -433,7 +431,11 @@ impl Session {
             let exists = "duplicate key value violates the primary key of";
             match &e {
                 Error::Rejected(Reject::AlreadyExists(index)) => match &sources[*index] {
-                    Source::Row(row) => SqlError::new(code::UNIQUE, format!("{exists} {row}")),
+                    Source::Row(table, values) => {
+                        let key = insert::describe_key(table, values);
+                        let message = format!("{exists} \"{}\" {key}", table.name);
+                        SqlError::new(code::UNIQUE, message)
+                    }
                     Source::Table(name) => table_exists(name),
                 },
                 Error::Rejected(Reject::AccountConflict(id)) => {

@@ -836,7 +836,8 @@ mod tests {
         places.connected(&link, outgoing.clone(), oneshot::channel().0);
         let commit = |transaction: Transaction| {
             let (channel, replies) = channel();
-            places.commit(transaction.coordinator(2), transaction, 0, channel);
+            let reply_to = ReplyTo::Here { index: 0, channel };
+            places.commit(transaction.coordinator(2), transaction, reply_to);
             replies.recv().ok().map(|(_, result)| result)
         };
         let read = |shard, question| {
