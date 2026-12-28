@@ -7,13 +7,13 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use super::Database;
 use super::catalog::{Table, TableId};
 use super::error::SqlError;
-use super::plan::Change;
+use super::plan::{Change, MAX_CHANGED};
 use super::select;
 use super::value::Value;
-use crate::types::RowKey;
+use super::{Database, ledger_error};
+use crate::types::{Reject, RowKey};
 
 /// A row that an UPDATE or DELETE has found.
 pub(crate) struct Found {
@@ -34,6 +34,9 @@ pub(crate) fn find(
 ) -> Result<Vec<Found>, SqlError> {
     let columns = &change.table.columns;
     let rows = select::run(db, &change.rows, params, now, own)?;
+    if rows.len() > MAX_CHANGED {
+        return Err(ledger_error(Reject::TransactionTooLarge.into()));
+    }
     let found = rows.into_iter().map(|mut old| {
         let mut values = old.split_off(columns.len()).into_iter();
         let posted_at = match values.next() {

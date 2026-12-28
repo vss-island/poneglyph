@@ -502,6 +502,8 @@ impl Session {
         let Open {
             writes, sources, ..
         } = open;
+        let is_change = |write: &Write| matches!(write, Write::ChangeRow { .. });
+        let has_changes = writes.writes.iter().any(is_change);
         let result = self.db.ledger.commit(writes).map_err(|e| match &e {
             Error::Rejected(Reject::AlreadyExists(index)) => match &sources[*index] {
                 Source::Row(row) => row_exists(row),
@@ -523,6 +525,11 @@ impl Session {
                 row_exists(&format!("\"transfers\" (id)=({id})"))
                     .hint("The id belongs to a different transfer.")
             }
+            // An UPDATE such as `n = n + 1` would do its work twice.
+            Error::Unavailable { .. } if has_changes => ledger_error(e).hint(
+                "All of the transaction was made, or nothing. When the shard is back, look which \
+                 before you run it again.",
+            ),
             Error::Unavailable { .. } => ledger_error(e)
                 .hint("When the shard is back, send the same rows with the same ids again."),
             _ => ledger_error(e),

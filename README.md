@@ -83,7 +83,9 @@ after another, and start the new one with `--create`. It has no shards until you
   itself when both machines are back.
 - **There are no copies yet.** While a node is away, its shards are too. Transactions and queries on
   other shards carry on, but a query over all shards fails. A transaction that was running may be
-  reported with an unknown outcome (`08007`). Send it again with the same ids.
+  reported with an unknown outcome (`08007`). Send it again with the same ids. If it had an `UPDATE` or
+  `DELETE`, look first whether it was made, because those would do their work a second time. A transfer
+  or a row with an id of its own in the same transaction tells you.
 - **The clocks of the machines** must not differ by more than ten seconds, or the nodes won't talk to
   each other. Use NTP.
 - **The list of tables** is on shard 0, so a node waits for the node with that shard when it starts.

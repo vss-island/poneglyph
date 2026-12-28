@@ -1549,3 +1549,30 @@ async fn readers_see_all_of_a_change_or_nothing() {
     let sql = "SELECT sum(moves) FROM t";
     assert_eq!(text(&client, sql).await.unwrap(), done.to_string());
 }
+
+/// A server that collected all the rows first could run out of memory.
+#[tokio::test]
+async fn a_change_of_too_many_rows_stops_at_once() {
+    let server = Server::start(3);
+    let client = server.connect().await;
+    let sql = "CREATE TABLE t (a int PRIMARY KEY, b int)";
+    client.batch_execute(sql).await.unwrap();
+    for part in 0..6 {
+        let rows: Vec<_> = (0..10_000)
+            .map(|n| format!("({}, 1)", part * 10_000 + n))
+            .collect();
+        let sql = format!("INSERT INTO t VALUES {}", rows.join(", "));
+        client.batch_execute(&sql).await.unwrap();
+    }
+    for sql in ["UPDATE t SET b = 2", "DELETE FROM t"] {
+        assert_eq!(failure(&client, sql).await.0, "54000");
+        // Not only at the COMMIT.
+        client.batch_execute("BEGIN").await.unwrap();
+        assert_eq!(failure(&client, sql).await.0, "54000");
+        client.batch_execute("ROLLBACK").await.unwrap();
+    }
+    let sql = "UPDATE t SET b = 2 WHERE a % 10 = 0";
+    assert_eq!(client.execute(sql, &[]).await.unwrap(), 6_000);
+    let sql = "SELECT count(*), sum(b) FROM t";
+    assert_eq!(text(&client, sql).await.unwrap(), "60000|66000");
+}

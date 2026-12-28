@@ -25,6 +25,7 @@ use super::catalog::{Catalog, Column, Default, Table, TableId};
 use super::error::{SqlError, code};
 use super::expr::{CompareOp, Expr, Function};
 use super::value::{Type, Value};
+use crate::shard::MAX_TRANSACTION;
 
 #[derive(Clone, Debug)]
 pub(crate) enum Plan {
@@ -132,6 +133,10 @@ pub(crate) struct Insert {
     pub skip_existing: bool,
     pub returning: Option<Returning>,
 }
+
+/// More rows than a transaction has room for if it changes or deletes them. Each one takes at least 13
+/// bytes and its key, see `Write::encoded_len`.
+pub(crate) const MAX_CHANGED: usize = MAX_TRANSACTION / 14;
 
 /// An UPDATE or DELETE.
 #[derive(Clone, Debug)]
@@ -1404,7 +1409,9 @@ fn plan_change(
             output,
             columns: Vec::new(),
             order: Vec::new(),
-            limit: None,
+            // With more rows the commit would be refused anyway, and all of them might not fit in
+            // memory.
+            limit: Some(Expr::Const(Value::Int(MAX_CHANGED as i64 + 1))),
             offset: None,
         },
         set: set.map(|_| targets),
