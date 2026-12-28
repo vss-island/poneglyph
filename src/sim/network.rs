@@ -90,6 +90,96 @@ impl Payer {
     }
 }
 
+/// What a shard had at a time: each account with its totals, and the number of transfers whose id
+/// belongs to the shard.
+type Seen = (BTreeMap<AccountId, Totals>, usize);
+
+/// A client that looks at all shards at one time, again and again.
+#[derive(Default)]
+struct Auditor {
+    clocks: Arc<Mutex<Vec<u64>>>,
+    /// Whether the clocks have been asked for, and how often it has looked since then.
+    asked: Option<usize>,
+    /// The latest posting time that a client knew when the clocks were asked for.
+    confirmed: u64,
+    seen: Arc<Mutex<Vec<(u64, usize, Seen)>>>,
+}
+
+impl Auditor {
+    fn act(&mut self, c: &mut Cluster) {
+        let shards = c.disks.len();
+        let Some(waited) = &mut self.asked else {
+            self.clocks = Arc::default();
+            self.asked = Some(0);
+            self.confirmed = c
+                .acknowledged
+                .values()
+                .map(|(_, at)| *at)
+                .max()
+                .unwrap_or(0);
+            for inbox in &mut c.inboxes {
+                let clocks = Arc::clone(&self.clocks);
+                inbox.push_back(Input::Clock(Box::new(move |at| lock(&clocks).push(at))));
+            }
+            return;
+        };
+        *waited += 1;
+        let clocks = lock(&self.clocks).clone();
+        if clocks.len() < shards {
+            if *waited > 10 {
+                self.asked = None; // A shard restarted and will never answer.
+            }
+            return;
+        }
+        self.asked = None;
+        let at = clocks.into_iter().max().unwrap();
+        assert!(at >= self.confirmed, "the snapshot misses a transfer");
+        for (shard, inbox) in c.inboxes.iter_mut().enumerate() {
+            let seen = Arc::clone(&self.seen);
+            let run = move |state: Result<&State, ShardId>| {
+                let Ok(state) = state else {
+                    return; // It waited for a shard that is away.
+                };
+                let accounts = state.accounts_at(at).map(|a| {
+                    let a = a.unwrap();
+                    let (debits_posted, credits_posted) = (a.debits_posted, a.credits_posted);
+                    let totals = Totals {
+                        debits_posted,
+                        credits_posted,
+                    };
+                    (a.account.id, totals)
+                });
+                let transfers = state.own_transfers().unwrap().map(Result::unwrap);
+                let count = transfers.filter(|t| t.posted_at <= at).count();
+                lock(&seen).push((at, shard, (accounts.collect(), count)));
+            };
+            inbox.push_back(Input::Read {
+                scope: Scope::Snapshot(at),
+                run: Box::new(run),
+            });
+        }
+    }
+
+    /// Compares what it saw with what the shards say about the past in the end. Returns how much
+    /// that was.
+    fn check(&self, c: &Cluster) -> usize {
+        let seen = lock(&self.seen);
+        for (at, shard, (accounts, count)) in seen.iter() {
+            let state = c.shards[*shard].state();
+            let transfers = state.own_transfers().unwrap().map(Result::unwrap);
+            let want = transfers.filter(|t| t.posted_at <= *at).count();
+            assert_eq!(*count, want, "transfers up to {at} on shard {shard}");
+            let opened = state.accounts().filter(|a| a.opened_at <= *at);
+            let want = opened.map(|a| {
+                let id = a.account.id;
+                (id, state.totals_at(id, *at).unwrap().unwrap())
+            });
+            assert_eq!(*accounts, want.collect(), "shard {shard} at {at}");
+        }
+        seen.len()
+    }
+}
+
 impl Cluster {
     /// Loses, repeats or reorders messages that are on their way to a shard.
     fn disturb(&mut self, to: usize) {
@@ -143,6 +233,10 @@ impl Cluster {
         )
         .unwrap();
         self.recovered[shard] = false;
+        if self.rng.below(3) == 0 {
+            // Somebody has set the clock back.
+            self.now = self.now.saturating_sub(self.rng.below(20_000)).max(1_000);
+        }
         let rng = &mut self.rng;
         self.inboxes[shard].retain(|i| matches!(i, Input::Peer { .. }) && rng.below(2) == 0);
         let shard_count = self.disks.len() as u16;
@@ -171,7 +265,8 @@ impl Cluster {
 
 #[test]
 fn a_bad_network_and_single_restarts_do_no_harm() {
-    let (mut restarts, mut payments, mut acknowledged, mut lost, mut reads) = (0, 0, 0, 0, 0);
+    let (mut restarts, mut payments, mut acknowledged, mut lost) = (0, 0, 0, 0);
+    let (mut reads, mut snapshots) = (0, 0);
     for seed in seeds(400) {
         println!("seed {seed}"); // Shown only if the test fails.
         let shards = 2 + seed as usize % 3;
@@ -181,6 +276,7 @@ fn a_bad_network_and_single_restarts_do_no_harm() {
         // What each shard has been told, by its number and that of the other shard.
         let mut away = BTreeSet::<(usize, usize)>::new();
         let mut payers: Vec<_> = (0..3).map(|_| Payer::new()).collect();
+        let mut auditor = Auditor::default();
         for _ in 0..600 {
             let shard = c.rng.below(shards as u64) as usize;
             let other = c.rng.below(shards as u64) as usize;
@@ -215,6 +311,7 @@ fn a_bad_network_and_single_restarts_do_no_harm() {
                         Input::PeerStopped(other_id)
                     });
                 }
+                14..16 => auditor.act(&mut c),
                 13 if !notices => c.submit_read(),
                 _ => {
                     if c.step(shard, 5).is_err() {
@@ -234,15 +331,16 @@ fn a_bad_network_and_single_restarts_do_no_harm() {
         }
         c.settle();
         c.check_settled();
+        snapshots += auditor.check(&c);
         payments += payers.iter().map(|p| p.payments).sum::<usize>();
         acknowledged += c.acknowledged.len();
         reads += c.reads.load(Ordering::Relaxed);
     }
     println!("{restarts} restarts, {lost} disturbances, {payments} payments passed on");
-    println!("{acknowledged} transfers, {reads} reads");
+    println!("{acknowledged} transfers, {reads} reads, {snapshots} snapshots of a shard");
     // Guards against a change that quietly stops this from testing anything.
     assert!(restarts > 1_000 && lost > 10_000 && payments > 2_000);
-    assert!(acknowledged > 10_000 && reads > 1_000);
+    assert!(acknowledged > 10_000 && reads > 1_000 && snapshots > 5_000);
 }
 
 /// A client can hear that money has arrived before the account's shard does.
@@ -431,6 +529,42 @@ fn many_refusals_on_a_busy_account_take_little_time() {
         for token in first..c.sent.len() {
             let refused = Err(Reject::LimitExceeded(account(1, 1)));
             assert_eq!(c.answers[&token], refused);
+        }
+    }
+}
+
+/// Nothing may be posted at a time that a read has already looked at, even if the machine's clock is
+/// set back while the shard is down.
+#[test]
+fn a_restart_with_an_earlier_clock_does_not_change_the_past() {
+    // Without a store, and with one that has everything in the log.
+    for memory in [1 << 20, 1] {
+        for scope in [|_, at| Scope::Snapshot(at), Scope::Past] {
+            let mut c = Cluster::with_memory(1, 1, memory);
+            let transfer = |n| Transfer {
+                id: transfer_id(0, n),
+                debit: account(0, 0),
+                credit: account(0, 1),
+                amount: 10,
+            };
+            let id = transfer(0).credit;
+            c.submit(one(transfer(1)));
+            c.drain();
+            // The second read is under the ceiling of the first, so it makes no record itself.
+            let mut at = c.acknowledged[&transfer(1).id].1;
+            for _ in 0..2 {
+                at += 1_000_000;
+                c.inboxes[0].push_back(Input::Read {
+                    scope: scope(id, at),
+                    run: Box::new(|_| ()),
+                });
+                c.drain();
+            }
+            c.restart(0);
+            c.now = 1;
+            c.submit(one(transfer(2)));
+            c.drain();
+            assert!(c.acknowledged[&transfer(2).id].1 > at);
         }
     }
 }

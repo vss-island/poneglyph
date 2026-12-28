@@ -95,10 +95,17 @@ struct Unsettled {
     totals: Totals,
 }
 
+/// An account in memory.
+struct Known {
+    now: AccountBalance,
+    /// No transfer of the account was posted later than this.
+    last_posted: u64,
+}
+
 pub(crate) struct State {
     shard: ShardId,
     shard_count: u16,
-    accounts: HashMap<AccountId, AccountBalance>,
+    accounts: HashMap<AccountId, Known>,
     /// Accounts that are different from their copy in the store.
     changed: HashSet<AccountId>,
     /// Transfers with an account or their id on this shard.
@@ -112,6 +119,8 @@ pub(crate) struct State {
     /// Has the transfers, the settled history, the rows, and the posting time of every transaction
     /// that this shard coordinated, for shards that ask.
     store: Store,
+    /// The highest [`Record::Ceiling`].
+    ceiling: u64,
     /// The most log to replay after a restart, in bytes, and how much of the log was there when the
     /// state was last saved.
     max_replay: u64,
@@ -140,6 +149,7 @@ impl State {
             held_keys: HashMap::new(),
             unsettled: BTreeMap::new(),
             store,
+            ceiling: 0,
             max_replay: 4 * memory as u64,
             saved: 0,
         };
@@ -149,8 +159,12 @@ impl State {
         let accounts = decoded(state.store.scan(entry::all_accounts())?, |key, value| {
             entry::decode_account(key, value)
         });
-        let accounts = accounts.map(|a| a.map(|a| (a.account.id, a)));
-        let accounts = accounts.collect::<Result<_, _>>()?;
+        let last_posted = checkpoint.position.last_at;
+        let accounts = accounts.map(|a| {
+            let now = a?;
+            Ok((now.account.id, Known { now, last_posted }))
+        });
+        let accounts = accounts.collect::<Result<_, StorageError>>()?;
         state.accounts = accounts;
         state
             .load_extra(&checkpoint.extra)
@@ -159,11 +173,12 @@ impl State {
         Ok((state, Some(checkpoint.position)))
     }
 
-    /// Everything that is not in the store as entries: the tables, the holds, the recent history and
-    /// the number of transfers.
+    /// Everything that is not in the store as entries: the number of transfers, the ceiling, the
+    /// tables, the holds and the recent history.
     fn extra(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend(self.transfer_count.to_le_bytes());
+        out.extend(self.ceiling.to_le_bytes());
         out.extend((self.tables.len() as u32).to_le_bytes());
         for table in &self.tables {
             put_bytes(&mut out, table.name.as_bytes());
@@ -199,6 +214,7 @@ impl State {
     fn load_extra(&mut self, mut input: &[u8]) -> Option<()> {
         let input = &mut input;
         self.transfer_count = u64::from_le_bytes(take(input)?);
+        self.ceiling = u64::from_le_bytes(take(input)?);
         for _ in 0..u32::from_le_bytes(take(input)?) {
             self.tables.push(Table {
                 name: std::str::from_utf8(take_bytes(input)?).ok()?.into(),
@@ -259,7 +275,7 @@ impl State {
     fn save(&mut self, position: LogPosition) -> Result<(), StorageError> {
         self.saved = position.offset;
         for id in std::mem::take(&mut self.changed) {
-            let value = entry::encode_account(&self.accounts[&id]);
+            let value = entry::encode_account(&self.accounts[&id].now);
             self.store.put(&entry::account_key(id), &value);
         }
         let extra = self.extra();
@@ -267,7 +283,12 @@ impl State {
     }
 
     pub fn account(&self, id: AccountId) -> Option<&AccountBalance> {
-        self.accounts.get(&id)
+        self.accounts.get(&id).map(|a| &a.now)
+    }
+
+    /// The shard has promised to post nothing up to this time, not even after a restart.
+    pub fn ceiling(&self) -> u64 {
+        self.ceiling
     }
 
     /// A transfer with an account or its id on this shard.
@@ -313,7 +334,7 @@ impl State {
 
     pub fn summary(&self) -> ShardSummary {
         let mut totals = BTreeMap::<LedgerCode, Totals>::new();
-        for a in self.accounts.values() {
+        for a in self.accounts() {
             let t = totals.entry(a.account.ledger).or_default();
             t.debits_posted = t.debits_posted.wrapping_add(a.debits_posted);
             t.credits_posted = t.credits_posted.wrapping_add(a.credits_posted);
@@ -327,7 +348,25 @@ impl State {
     }
 
     pub fn accounts(&self) -> impl Iterator<Item = &AccountBalance> {
-        self.accounts.values()
+        self.accounts.values().map(|a| &a.now)
+    }
+
+    /// All accounts that were open at a time, with what they had received and spent by then. The
+    /// pending amounts are those of now.
+    pub fn accounts_at(&self, at: u64) -> impl Iterator<Item = Stored<AccountBalance>> {
+        let opened = self
+            .accounts
+            .values()
+            .filter(move |a| a.now.opened_at <= at);
+        opened.map(move |a| {
+            let mut then = a.now;
+            if a.last_posted > at {
+                let totals = self.totals_at(a.now.account.id, at)?.unwrap_or_default();
+                then.debits_posted = totals.debits_posted;
+                then.credits_posted = totals.credits_posted;
+            }
+            Ok(then)
+        })
     }
 
     /// Every transfer with a part on this shard, by id.
@@ -355,10 +394,7 @@ impl State {
     ) -> impl Iterator<Item = Stored<HistoryEntry>> {
         // Recent entries are later than all settled ones. Going back, their totals are counted from
         // the account's current ones, so that a read that needs only the last few stops early.
-        let unsettled = self
-            .unsettled
-            .get(&account)
-            .zip(self.accounts.get(&account));
+        let unsettled = self.unsettled.get(&account).zip(self.account(account));
         let is_wanted = move |t: &PostedTransfer| (first..=last).contains(&t.posted_at);
         let newest_first = (direction == Direction::Descending).then_some(unsettled);
         let newest_first = newest_first.flatten().into_iter().flat_map(move |(u, a)| {
@@ -391,7 +427,7 @@ impl State {
 
     /// An account's totals at a time in the past, or `None` if it wasn't open yet.
     pub fn totals_at(&self, id: AccountId, at: u64) -> Result<Option<Totals>, StorageError> {
-        if self.accounts.get(&id).is_none_or(|a| a.opened_at > at) {
+        if self.account(id).is_none_or(|a| a.opened_at > at) {
             return Ok(None);
         }
         let last = self.history(id, 0, at, Direction::Descending).next();
@@ -431,7 +467,7 @@ impl State {
                 entries.push((scan.key().to_vec(), scan.value().unwrap().to_vec()));
             }
         }
-        let accounts: BTreeMap<_, _> = self.accounts.iter().map(|(id, a)| (*id, *a)).collect();
+        let accounts: BTreeMap<_, _> = self.accounts().map(|a| (a.account.id, *a)).collect();
         let held_keys: BTreeMap<_, _> = self.held_keys.clone().into_iter().collect();
         let held = (held_keys, self.unsettled.clone());
         (accounts, self.extra(), held, entries)
@@ -492,7 +528,7 @@ impl State {
             _ => None,
         });
         let opened: HashMap<AccountId, LedgerCode> = opened.collect();
-        let ledger = |id: AccountId| match self.accounts.get(&id) {
+        let ledger = |id: AccountId| match self.account(id) {
             Some(a) => a.account.ledger,
             None => opened[&id],
         };
@@ -513,7 +549,7 @@ impl State {
     /// When the same write was made before, or an error if its key was used for something else.
     fn existing(&self, write: &Write) -> Result<Result<Option<u64>, Reject>, StorageError> {
         Ok(match write {
-            Write::OpenAccount(account) => match self.accounts.get(&account.id) {
+            Write::OpenAccount(account) => match self.account(account.id) {
                 Some(a) if a.account == *account => Ok(Some(a.opened_at)),
                 Some(_) => Err(Reject::AccountConflict(account.id)),
                 None => Ok(None),
@@ -596,6 +632,10 @@ impl State {
                 self.settle(&ended.writes);
                 Ok(())
             }
+            Record::Ceiling { until } => {
+                self.ceiling = self.ceiling.max(*until);
+                Ok(())
+            }
         }
     }
 
@@ -606,7 +646,10 @@ impl State {
             }
             let replaced = match write {
                 Write::OpenAccount(account) => {
-                    let new = new_account(*account, at);
+                    let new = Known {
+                        now: new_account(*account, at),
+                        last_posted: at,
+                    };
                     self.changed.insert(account.id);
                     self.accounts.insert(account.id, new).is_some()
                 }
@@ -657,10 +700,12 @@ impl State {
 
     /// Adds a transfer that the account's totals already include.
     fn add_history(&mut self, account: AccountId, place: Place, transfer: PostedTransfer) {
+        let known = self.accounts.get_mut(&account).expect("it just changed");
+        known.last_posted = known.last_posted.max(transfer.posted_at);
+        let totals = posted(&known.now);
         if let Some(unsettled) = self.unsettled.get_mut(&account) {
             return add_recent(unsettled, account, place, transfer);
         }
-        let totals = posted(&self.accounts[&account]);
         let value = entry::encode_history(account, &HistoryEntry { transfer, totals });
         self.store.put(&entry::history_key(account, place), &value);
     }
@@ -679,7 +724,7 @@ impl State {
             {
                 let (place, transfer) = first.remove_entry();
                 *totals_of(&mut unsettled.totals, account, &transfer) -= transfer.transfer.amount;
-                let totals = before(&self.accounts[&account], &unsettled.totals);
+                let totals = before(&self.accounts[&account].now, &unsettled.totals);
                 let value = entry::encode_history(account, &HistoryEntry { transfer, totals });
                 self.store.put(&entry::history_key(account, place), &value);
             }
@@ -795,6 +840,7 @@ impl State {
         let a = self
             .accounts
             .get_mut(&id)
+            .map(|a| &mut a.now)
             .ok_or_else(|| format!("account {id} was never opened"))?;
         self.changed.insert(id);
         let (posted, pending) = totals_mut(a, side);
@@ -942,7 +988,7 @@ impl Overlay<'_> {
         let a = match self.changed.entry(id) {
             hash_map::Entry::Occupied(e) => e.into_mut(),
             hash_map::Entry::Vacant(e) => {
-                let a = self.state.accounts.get(&id);
+                let a = self.state.account(id);
                 e.insert(*a.ok_or(Reject::AccountNotFound(id))?)
             }
         };
