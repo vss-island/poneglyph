@@ -4,7 +4,8 @@
 //! The first byte of a key says what it is about. Numbers in keys are big-endian, so that the order
 //! of the bytes is the order of the numbers.
 
-use crate::record::{Lsn, take};
+use crate::numbers::{AttemptNumber, TableNumber, Time};
+use crate::record::take;
 use crate::store::Keys;
 use crate::types::{RowKey, RowRange};
 
@@ -22,7 +23,7 @@ fn key<const N: usize>(tag: u8, id: [u8; N]) -> Vec<u8> {
 }
 
 pub(crate) fn row_key(row: &RowKey) -> Vec<u8> {
-    let mut out = key(ROW, row.table.to_be_bytes());
+    let mut out = key(ROW, row.table.get().to_be_bytes());
     out.extend(&*row.key);
     out
 }
@@ -32,8 +33,8 @@ pub(crate) fn decode_row_key(key: &[u8]) -> Option<&[u8]> {
     key.get(5..).filter(|_| key[0] == ROW)
 }
 
-pub(crate) fn row_keys(table: u32, range: &RowRange) -> Keys {
-    let mut keys = Keys::with_prefix(&key(ROW, table.to_be_bytes()));
+pub(crate) fn row_keys(table: TableNumber, range: &RowRange) -> Keys {
+    let mut keys = Keys::with_prefix(&key(ROW, table.get().to_be_bytes()));
     if let Some(end) = &range.end {
         keys.end = [&keys.start, &**end].concat();
     }
@@ -41,17 +42,17 @@ pub(crate) fn row_keys(table: u32, range: &RowRange) -> Keys {
     keys
 }
 
-pub(crate) fn encode_row(posted_at: u64, value: &[u8]) -> Vec<u8> {
+pub(crate) fn encode_row(posted_at: Time, value: &[u8]) -> Vec<u8> {
     [&posted_at.to_le_bytes(), value].concat()
 }
 
 /// The posting time and the row itself.
-pub(crate) fn decode_row(mut value: &[u8]) -> Option<(u64, &[u8])> {
-    let posted_at = u64::from_le_bytes(take(&mut value)?);
+pub(crate) fn decode_row(mut value: &[u8]) -> Option<(Time, &[u8])> {
+    let posted_at = Time::from_le_bytes(take(&mut value)?);
     Some((posted_at, value))
 }
 
-/// When a transaction was posted that this shard coordinated, by the position of its hold.
-pub(crate) fn decision_key(hold: Lsn) -> Vec<u8> {
-    key(DECISION, hold.to_be_bytes())
+/// When a transaction was posted that this shard coordinated..
+pub(crate) fn decision_key(attempt: AttemptNumber) -> Vec<u8> {
+    key(DECISION, attempt.get().to_be_bytes())
 }

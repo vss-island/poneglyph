@@ -264,7 +264,9 @@ mod tests {
     #[test]
     fn only_the_newest_leader_counts() {
         let links = [2, 3].map(|node| Arc::new(Link::new(node)));
-        let actors = ActorSystem::start::<File>(Vec::new(), 2, links.to_vec()).unwrap();
+        let actors =
+            ActorSystem::start::<File>(Vec::new(), ShardCount::new(2).unwrap(), links.to_vec())
+                .unwrap();
         let places = actors.places();
         // Both shards have a copy here, and shard 1 watches what is said about shard 0.
         let [(own, inbox), (watching, watched)] = [channel(), channel()];

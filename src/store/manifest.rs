@@ -1,6 +1,7 @@
 //! The file that says which runs make up a store, and which part of the log is in them.
 
 use crate::log::{LogIdentity, LogPosition};
+use crate::numbers::{Lsn, ShardCount, Time};
 use crate::storage::{Directory, StorageError};
 use crate::types::ShardId;
 
@@ -97,13 +98,13 @@ impl Manifest {
         out.extend(VERSION.to_le_bytes());
         out.extend(identity.database.to_le_bytes());
         out.extend(identity.shard.0.to_le_bytes());
-        out.extend(identity.shard_count.to_le_bytes());
+        out.extend(identity.shard_count.get().to_le_bytes());
         let position = &self.checkpoint.position;
         for n in [
             position.offset,
             position.last_frame,
-            position.next_lsn,
-            position.last_at,
+            position.next_lsn.get(),
+            position.last_at.get(),
         ] {
             out.extend(n.to_le_bytes());
         }
@@ -125,13 +126,13 @@ impl Manifest {
         let identity = LogIdentity {
             database: u128::from_le_bytes(take(input)?),
             shard: ShardId(u16::from_le_bytes(take(input)?)),
-            shard_count: u16::from_le_bytes(take(input)?),
+            shard_count: ShardCount::new(u16::from_le_bytes(take(input)?))?,
         };
         let position = LogPosition {
             offset: u64::from_le_bytes(take(input)?),
             last_frame: u64::from_le_bytes(take(input)?),
-            next_lsn: u64::from_le_bytes(take(input)?),
-            last_at: u64::from_le_bytes(take(input)?),
+            next_lsn: Lsn::from_le_bytes(take(input)?),
+            last_at: Time::from_le_bytes(take(input)?),
             last_crc: u32::from_le_bytes(take(input)?),
         };
         let mut runs = Vec::new();

@@ -276,13 +276,14 @@ mod tests {
     use raft::Storage as _;
 
     use super::*;
+    use crate::numbers::ShardCount;
     use crate::sim::{MemDirectory, MemDisk};
     use crate::types::ShardId;
 
     const ID: LogIdentity = LogIdentity {
         database: 42,
         shard: ShardId(1),
-        shard_count: 4,
+        shard_count: ShardCount::new(4).unwrap(),
     };
 
     fn empty_log() -> MemDisk {

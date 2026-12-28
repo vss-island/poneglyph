@@ -10,7 +10,7 @@ use crate::sql::error::code;
 /// never a reason to refuse one.
 pub struct Payer {
     /// The wallet that has the money, with the time when it was made. `None` at the start.
-    wallet: Option<(RowKey, u64)>,
+    wallet: Option<(RowKey, Time)>,
     next_wallet: RowKey,
     sent: Option<Token>,
     /// Whether the last transaction was sent before, and may have been made then.
@@ -92,9 +92,9 @@ impl Payer {
 
 /// What a scan of a shard has found, as of one time.
 struct Found {
-    at: u64,
+    at: Time,
     shard: usize,
-    table: u32,
+    table: TableNumber,
     direction: Option<Direction>,
     rows: Vec<Vec<i64>>,
 }
@@ -102,16 +102,16 @@ struct Found {
 /// A client that looks at all shards at one time, again and again.
 #[derive(Default)]
 pub struct Auditor {
-    clocks: Arc<Mutex<Vec<u64>>>,
+    clocks: Arc<Mutex<Vec<Time>>>,
     /// Whether the clocks have been asked for, and how often it has looked since then.
     asked: Option<usize>,
     /// The latest posting time that a client knew when the clocks were asked for.
-    confirmed: u64,
+    confirmed: Time,
     seen: Arc<Mutex<Vec<Found>>>,
     /// Scans that came when the shard didn't know that time any more.
     pub too_late: Arc<AtomicUsize>,
     /// Where the logs ended, as each shard has said for a backup.
-    ends: Arc<Mutex<Vec<(u64, usize, LogPosition)>>>,
+    ends: Arc<Mutex<Vec<(Time, usize, LogPosition)>>>,
 }
 
 impl Auditor {
@@ -120,7 +120,7 @@ impl Auditor {
         let Some(waited) = &mut self.asked else {
             self.clocks = Arc::default();
             self.asked = Some(0);
-            self.confirmed = c.acknowledged.values().copied().max().unwrap_or(0);
+            self.confirmed = c.acknowledged.values().copied().max().unwrap_or(Time::ZERO);
             for inbox in &mut c.inboxes {
                 let clocks = Arc::clone(&self.clocks);
                 inbox.push_back(Input::Clock(Box::new(move |at| lock(&clocks).push(at))));
@@ -268,11 +268,12 @@ impl Cluster {
         self.recovered[shard] = false;
         if self.rng.below(3) == 0 {
             // Somebody has set the clock back.
-            self.now = self.now.saturating_sub(self.rng.below(20_000)).max(1_000);
+            let earlier = self.now.get().saturating_sub(self.rng.below(20_000));
+            self.now = Time::new(earlier.max(1_000));
         }
         let rng = &mut self.rng;
         self.inboxes[shard].retain(|i| matches!(i, Input::Peer { .. }) && rng.below(2) == 0);
-        let shard_count = self.disks.len() as u16;
+        let shard_count = self.shard_count();
         self.unanswered
             .retain(|_, t| t.coordinator(shard_count).0 as usize != shard);
     }
@@ -293,7 +294,7 @@ impl Cluster {
                 let question = match self.rng.below(3) {
                     0 => Input::Clock(Box::new(move |_| tell())),
                     1 => Input::End {
-                        at: 0,
+                        at: Time::ZERO,
                         tell: Box::new(move |_| tell()),
                     },
                     _ => Input::Read {
@@ -551,7 +552,7 @@ fn a_restart_with_an_earlier_clock_does_not_change_the_past() {
         // The second read is under the ceiling of the first, so it makes no record itself.
         let mut at = c.acknowledged[&row_key(0, 1)];
         for _ in 0..2 {
-            at += 1_000_000;
+            at = at + 1_000_000;
             c.inboxes[0].push_back(Input::Read {
                 scope: Scope::Snapshot(at),
                 run: Box::new(|_, _| None),
@@ -559,7 +560,7 @@ fn a_restart_with_an_earlier_clock_does_not_change_the_past() {
             c.drain();
         }
         c.restart(0);
-        c.now = 1;
+        c.now = Time::new(1);
         c.submit(all_of([insert(0, 2, 10)]));
         c.drain();
         assert!(c.acknowledged[&row_key(0, 2)] > at);
@@ -574,18 +575,18 @@ fn a_clock_that_was_set_back_before_a_read_does_not_change_the_past() {
     c.submit(all_of([insert(0, 1, 10)]));
     c.drain();
     // Nothing is written at this time, so the log doesn't show that the clock was here.
-    c.now = 9 * hour;
+    c.now = Time::new(9 * hour);
     c.step(0, 5).unwrap();
-    c.now = hour;
+    c.now = Time::new(hour);
     let at = 8 * hour;
     c.inboxes[0].push_back(Input::Read {
-        scope: Scope::Snapshot(at),
+        scope: Scope::Snapshot(Time::new(at)),
         run: Box::new(|_, _| None),
     });
     c.drain();
     c.restart(0);
-    c.now = hour;
+    c.now = Time::new(hour);
     c.submit(all_of([insert(0, 2, 10)]));
     c.drain();
-    assert!(c.acknowledged[&row_key(0, 2)] > at);
+    assert!(c.acknowledged[&row_key(0, 2)] > Time::new(at));
 }

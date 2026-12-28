@@ -504,7 +504,7 @@ fn a_replaced_leader_says_nothing() {
         let questions = [
             Input::Clock(Box::new(move |_| clock())),
             Input::End {
-                at: 0,
+                at: Time::ZERO,
                 tell: Box::new(move |_| end()),
             },
             Input::Read {
@@ -516,22 +516,24 @@ fn a_replaced_leader_says_nothing() {
             },
             Input::Peer {
                 from: ShardId(1),
-                at: 1,
-                message: PeerMessage::Query { hold: 1 },
+                at: Time::new(1),
+                message: PeerMessage::Query {
+                    hold: AttemptNumber::new(1),
+                },
             },
         ];
         let replica = m.groups[0].copies[old].replica.as_mut().unwrap();
         assert!(replica.shard().is_some(), "it still thinks that it leads");
         // Half of the time there is something for the log, too.
         if seed % 2 == 0 {
-            replica.handle(questions, 5_000).unwrap();
+            replica.handle(questions, Time::new(5_000)).unwrap();
         } else {
             let deposit = Input::Commit {
                 reply_to: usize::MAX,
                 transaction: all_of([insert(0, 50, 10)]),
             };
             replica
-                .handle(questions.into_iter().chain([deposit]), 5_000)
+                .handle(questions.into_iter().chain([deposit]), Time::new(5_000))
                 .unwrap();
         }
         m.c.inboxes[1].clear();

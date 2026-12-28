@@ -311,6 +311,7 @@ on the node that got the query. If the conditions name the columns that decide t
 | `src/store/`, `src/entry.rs` | The store and what is in it, described in [docs/store-format.md](docs/store-format.md) |
 | `src/log.rs`, `src/record.rs` | The log, described in [docs/log-format.md](docs/log-format.md) |
 | `src/replica/` | One of several copies of a shard, which agree through Raft. `src/actor/copy.rs` runs it on a node |
+| `src/types.rs`, `src/numbers.rs` | What all of these share. A time, a position in the log or the number of a table is a type of its own, so that the compiler notices when they are mixed up |
 | `src/sql/` | SQL: `plan.rs` and `bind.rs` resolve names and types, `session.rs` runs statements |
 | `src/server.rs`, `src/main.rs` | The Postgres protocol and the server program |
 | `src/sim.rs`, `src/sim/` | Crash tests on a simulated disk, and on a bad network |

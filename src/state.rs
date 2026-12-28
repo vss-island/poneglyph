@@ -14,9 +14,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::entry;
 use crate::log::{LogIdentity, LogPosition, Replay};
+use crate::numbers::{AttemptNumber, Lsn, ShardCount, TableNumber, Time};
 use crate::old_rows::OldRows;
 use crate::record::{
-    Attempt, Entry, Key, Lsn, Record, put_attempt, put_bytes, put_writes, take, take_attempt,
+    Attempt, Entry, Key, Record, put_attempt, put_bytes, put_writes, take, take_attempt,
     take_bytes, take_writes,
 };
 use crate::shard::MAX_TRANSACTION;
@@ -31,9 +32,9 @@ pub(crate) struct Hold {
     /// The other shards, if this one coordinates.
     pub participants: Vec<ShardId>,
     /// When the coordinator started the attempt, by its clock.
-    pub prepared_at: u64,
+    pub prepared_at: Time,
     /// The same for this shard's hold. The transaction can only be posted later.
-    pub held_at: u64,
+    pub held_at: Time,
     pub writes: Vec<Write>,
     /// Whether the log has this hold. If not, this shard coordinates, and a restart calls it off.
     pub is_logged: bool,
@@ -61,7 +62,7 @@ pub(crate) struct Checked {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Row {
     pub value: Arc<[u8]>,
-    pub posted_at: u64,
+    pub posted_at: Time,
 }
 
 /// A row with its key as in its [`RowKey`].
@@ -75,12 +76,12 @@ type KeyAndPastRow = (Arc<[u8]>, Option<Row>);
 pub(crate) struct Table {
     pub name: Arc<str>,
     pub definition: Arc<[u8]>,
-    pub posted_at: u64,
+    pub posted_at: Time,
 }
 
 pub(crate) struct State {
     shard: ShardId,
-    shard_count: u16,
+    shard_count: ShardCount,
     tables: Vec<Table>,
     holds: HashMap<Attempt, Hold>,
     /// The keys that the holds are about to write.
@@ -93,9 +94,9 @@ pub(crate) struct State {
     /// The attempts of other shards that this one has posted lately.
     posted: Posted,
     /// The highest [`Record::Ceiling`].
-    ceiling: u64,
+    ceiling: Time,
     /// The highest [`Record::Attempts`].
-    attempts: u64,
+    attempts: AttemptNumber,
     /// The most log to replay after a restart, in bytes, and how much of the log was there when the
     /// state was last saved.
     max_replay: u64,
@@ -113,7 +114,9 @@ impl State {
         memory: usize,
     ) -> Result<(Self, Option<LogPosition>), StorageError> {
         let (store, checkpoint) = Store::open(directory, *identity, memory, entry::filter_key)?;
-        let last_at = checkpoint.as_ref().map_or(0, |c| c.position.last_at);
+        let last_at = checkpoint
+            .as_ref()
+            .map_or(Time::ZERO, |c| c.position.last_at);
         let mut state = Self {
             shard: identity.shard,
             shard_count: identity.shard_count,
@@ -123,8 +126,8 @@ impl State {
             store,
             old_rows: OldRows::new(memory, last_at),
             posted: Posted::new(last_at),
-            ceiling: 0,
-            attempts: 0,
+            ceiling: Time::ZERO,
+            attempts: AttemptNumber::new(0),
             max_replay: 4 * memory as u64,
             saved: 0,
         };
@@ -168,13 +171,13 @@ impl State {
 
     fn load_extra(&mut self, mut input: &[u8]) -> Option<()> {
         let input = &mut input;
-        self.ceiling = u64::from_le_bytes(take(input)?);
-        self.attempts = u64::from_le_bytes(take(input)?);
+        self.ceiling = Time::from_le_bytes(take(input)?);
+        self.attempts = AttemptNumber::from_le_bytes(take(input)?);
         for _ in 0..u32::from_le_bytes(take(input)?) {
             self.tables.push(Table {
                 name: std::str::from_utf8(take_bytes(input)?).ok()?.into(),
                 definition: take_bytes(input)?.into(),
-                posted_at: u64::from_le_bytes(take(input)?),
+                posted_at: Time::from_le_bytes(take(input)?),
             });
         }
         for _ in 0..u32::from_le_bytes(take(input)?) {
@@ -184,8 +187,8 @@ impl State {
                 .collect::<Option<_>>()?;
             let hold = Hold {
                 participants,
-                prepared_at: u64::from_le_bytes(take(input)?),
-                held_at: u64::from_le_bytes(take(input)?),
+                prepared_at: Time::from_le_bytes(take(input)?),
+                held_at: Time::from_le_bytes(take(input)?),
                 writes: take_writes(input)?,
                 is_logged: true,
             };
@@ -220,29 +223,29 @@ impl State {
     }
 
     /// The shard has promised to post nothing up to this time, not even after a restart.
-    pub fn ceiling(&self) -> u64 {
+    pub fn ceiling(&self) -> Time {
         self.ceiling
     }
 
     /// No attempt of this shard had this number or a higher one, unless the log is from an older
     /// version. Then the number was the position of a record.
-    pub fn attempts(&self) -> u64 {
+    pub fn attempts(&self) -> AttemptNumber {
         self.attempts
     }
 
     /// Holds this shard's own part of an attempt that it coordinates. The log doesn't have that.
-    pub fn hold_own(&mut self, number: u64, hold: Hold) -> Result<(), StorageError> {
+    pub fn hold_own(&mut self, number: AttemptNumber, hold: Hold) -> Result<(), StorageError> {
         let result = self.add_hold(self.own(number), hold);
         result.map_err(StorageError::Corrupt)
     }
 
     /// Ends such a hold without making its changes.
-    pub fn release_own(&mut self, number: u64) -> Result<(), StorageError> {
+    pub fn release_own(&mut self, number: AttemptNumber) -> Result<(), StorageError> {
         let ended = self.end_hold(self.own(number));
         ended.map(drop).map_err(StorageError::Corrupt)
     }
 
-    fn own(&self, number: u64) -> Attempt {
+    fn own(&self, number: AttemptNumber) -> Attempt {
         Attempt {
             coordinator: self.shard,
             number,
@@ -267,9 +270,9 @@ impl State {
     }
 
     /// The posting time of a transaction that this shard coordinated.
-    pub fn committed(&self, attempt: u64) -> Result<Option<u64>, StorageError> {
+    pub fn committed(&self, attempt: AttemptNumber) -> Result<Option<Time>, StorageError> {
         let found = self.store.get(&entry::decision_key(attempt))?.map(|value| {
-            let at = value.try_into().map(u64::from_le_bytes);
+            let at = value.try_into().map(Time::from_le_bytes);
             at.map_err(|_| unreadable("a decision"))
         });
         found.transpose()
@@ -283,12 +286,12 @@ impl State {
     }
 
     /// Whether rows can still be read as they were at a time.
-    pub fn has_rows_at(&self, at: u64) -> bool {
+    pub fn has_rows_at(&self, at: Time) -> bool {
         self.old_rows.reach_back_to(at)
     }
 
     /// A row as it was at a time. The state must still [have](Self::has_rows_at) that.
-    pub fn row_at(&self, key: &RowKey, at: u64) -> Result<Option<Row>, StorageError> {
+    pub fn row_at(&self, key: &RowKey, at: Time) -> Result<Option<Row>, StorageError> {
         let now = self.row(key)?.filter(|row| row.posted_at <= at);
         Ok(now.or_else(|| self.old_rows.row_at(key, at).cloned()))
     }
@@ -296,7 +299,7 @@ impl State {
     /// The rows of a table with their keys, in the order of these.
     pub fn rows(
         &self,
-        table: u32,
+        table: TableNumber,
         range: &RowRange,
         direction: Direction,
     ) -> Result<impl Iterator<Item = Stored<KeyAndRow>>, StorageError> {
@@ -314,8 +317,8 @@ impl State {
     /// [beyond](RowRange::beyond) it later, also if rows have changed in between.
     pub fn rows_at(
         &self,
-        table: u32,
-        at: u64,
+        table: TableNumber,
+        at: Time,
         range: &RowRange,
         direction: Direction,
     ) -> Result<impl Iterator<Item = Stored<KeyAndPastRow>>, StorageError> {
@@ -380,7 +383,7 @@ impl State {
     }
 
     /// Whether this shard has posted its part of an attempt that another one coordinates.
-    pub fn has_posted(&self, attempt: Attempt, prepared_at: u64) -> HasPosted {
+    pub fn has_posted(&self, attempt: Attempt, prepared_at: Time) -> HasPosted {
         self.posted.has(attempt, prepared_at)
     }
 
@@ -458,7 +461,7 @@ impl State {
         &self,
         index: usize,
         write: &Write,
-    ) -> Result<Result<Option<u64>, Reject>, StorageError> {
+    ) -> Result<Result<Option<Time>, Reject>, StorageError> {
         Ok(match write {
             // What a row or a table contains is up to the SQL layer. Here only the key counts.
             Write::InsertRow { key, .. } => Ok(self.row(key)?.map(|r| r.posted_at)),
@@ -499,7 +502,7 @@ impl State {
                     writes: writes.clone(),
                     is_logged: true,
                 };
-                Ok(self.add_hold(self.own(lsn), hold)?)
+                Ok(self.add_hold(self.own(AttemptNumber::of_record(lsn)), hold)?)
             }
             Record::Held {
                 attempt,
@@ -560,7 +563,7 @@ impl State {
         }
     }
 
-    fn write_all(&mut self, writes: &[Write], at: u64) -> Result<(), Wrong> {
+    fn write_all(&mut self, writes: &[Write], at: Time) -> Result<(), Wrong> {
         for write in writes {
             if write.key().shard(self.shard_count) != self.shard {
                 return Err(format!("{:?} belongs to another shard", write.key()).into());
@@ -643,10 +646,10 @@ impl State {
 struct Posted {
     attempts: HashSet<Attempt>,
     /// The same in their order, with the time when this shard posted them.
-    order: VecDeque<(u64, Attempt)>,
+    order: VecDeque<(Time, Attempt)>,
     /// The latest of these times that is not in `order`. An attempt that started later can't be
     /// missing here, because this shard's clock is ahead of everything that it has heard of.
-    forgotten: u64,
+    forgotten: Time,
 }
 
 /// See [`State::has_posted`].
@@ -662,7 +665,7 @@ impl Posted {
     /// With this many, the oldest are forgotten.
     const MAX: usize = if cfg!(test) { 4 } else { 1 << 16 };
 
-    fn new(forgotten: u64) -> Self {
+    fn new(forgotten: Time) -> Self {
         Self {
             attempts: HashSet::new(),
             order: VecDeque::new(),
@@ -670,7 +673,7 @@ impl Posted {
         }
     }
 
-    fn add(&mut self, attempt: Attempt, at: u64) {
+    fn add(&mut self, attempt: Attempt, at: Time) {
         self.attempts.insert(attempt);
         self.order.push_back((at, attempt));
         if self.order.len() > Self::MAX
@@ -681,7 +684,7 @@ impl Posted {
         }
     }
 
-    fn has(&self, attempt: Attempt, prepared_at: u64) -> HasPosted {
+    fn has(&self, attempt: Attempt, prepared_at: Time) -> HasPosted {
         if self.attempts.contains(&attempt) {
             HasPosted::Yes
         } else if prepared_at > self.forgotten {
@@ -786,6 +789,7 @@ fn to_row(value: &[u8]) -> Option<Row> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::numbers::RowPlace;
     use crate::sim::MemDirectory;
 
     /// None of these can happen live. Reading them back must fail, not panic or go unnoticed.
@@ -793,17 +797,17 @@ mod tests {
     fn a_log_that_contradicts_itself_is_refused() {
         // Rows with an even place are on this shard.
         let key = |place| RowKey {
-            table: 0,
-            place,
+            table: TableNumber::new(0),
+            place: RowPlace::new(place),
             key: [1].into(),
         };
         let insert = |place| Write::InsertRow {
             key: key(place),
             value: [1].into(),
         };
-        let change = |expected, value: Option<Arc<[u8]>>| Write::ChangeRow {
+        let change = |expected: Option<u64>, value: Option<Arc<[u8]>>| Write::ChangeRow {
             key: key(0),
-            expected,
+            expected: expected.map(Time::new),
             value,
         };
         let table = || Write::CreateTable {
@@ -821,18 +825,22 @@ mod tests {
         let held = |coordinator| Record::Held {
             attempt: Attempt {
                 coordinator: ShardId(coordinator),
-                number: 1,
+                number: AttemptNumber::new(1),
             },
-            prepared_at: 1,
+            prepared_at: Time::new(1),
             writes: Vec::new(),
         };
-        let decided = |attempt, writes| Record::Decided { attempt, writes };
+        let decided = |attempt, writes| Record::Decided {
+            attempt: AttemptNumber::new(attempt),
+            writes,
+        };
         let released = Record::Released {
             attempt: Attempt {
                 coordinator: ShardId(1),
-                number: 9,
+                number: AttemptNumber::new(9),
             },
         };
+        let hold = AttemptNumber::new(9);
         let bad = [
             (
                 "decided twice",
@@ -866,21 +874,27 @@ mod tests {
             ("another shard", vec![applied(insert(1))]),
             ("held twice", vec![prepared(insert(0)), prepared(insert(0))]),
             ("held twice", vec![held(1), held(1)]),
-            ("no open", vec![Record::Committed { hold: 9 }]),
-            ("no open", vec![Record::Aborted { hold: 9 }]),
+            ("no open", vec![Record::Committed { hold }]),
+            ("no open", vec![Record::Aborted { hold }]),
             ("no open", vec![released]),
         ];
         for (reason, records) in bad {
             let identity = LogIdentity {
                 database: 1,
                 shard: ShardId(0),
-                shard_count: 2,
+                shard_count: ShardCount::new(2).unwrap(),
             };
             let directory = Box::new(MemDirectory::default());
             let (mut state, _) = State::open(directory, &identity, 1 << 20).unwrap();
             let last = records.len() as u64;
             for (at, record) in (1..).zip(records) {
-                let result = state.record(at, &Entry { at, record });
+                let result = state.record(
+                    Lsn::new(at),
+                    &Entry {
+                        at: Time::new(at),
+                        record,
+                    },
+                );
                 match result {
                     Ok(()) => assert!(at < last, "nobody noticed: {reason}"),
                     Err(e) => {

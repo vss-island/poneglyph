@@ -39,6 +39,7 @@ use self::frames::Frames;
 use self::vote::Vote;
 pub(crate) use self::vote::VoteFile;
 use crate::log::{Chain, Log, LogIdentity, MAX_PAYLOAD};
+use crate::numbers::Time;
 use crate::pace::Pace;
 use crate::shard::{Input, Output, Shard};
 use crate::state::State;
@@ -242,7 +243,7 @@ impl<S: Storage, T> Replica<S, T> {
     pub fn handle(
         &mut self,
         inputs: impl IntoIterator<Item = Input<T>>,
-        now: u64,
+        now: Time,
     ) -> Result<(), StorageError> {
         let shard = self.shard().expect("it leads and has time");
         shard.handle(inputs, now)?;
@@ -251,7 +252,7 @@ impl<S: Storage, T> Replica<S, T> {
     }
 
     /// Like [`Shard::remind`], under the same conditions as [`Self::handle`].
-    pub fn remind(&mut self, now: u64) -> Result<(), StorageError> {
+    pub fn remind(&mut self, now: Time) -> Result<(), StorageError> {
         let shard = self.shard().expect("it leads and has time");
         shard.remind(now)?;
         self.propose();

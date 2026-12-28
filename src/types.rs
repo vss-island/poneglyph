@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::numbers::{RowPlace, StepNumber, TableNumber, Time};
 use crate::sql::change::Step;
 use crate::store::Direction;
 
@@ -19,9 +20,8 @@ pub struct ShardId(pub u16);
 /// Names a row of a table. The SQL layer decides what the bytes mean.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct RowKey {
-    pub table: u32,
-    /// Decides the shard, which is this modulo the number of shards.
-    pub place: u16,
+    pub table: TableNumber,
+    pub place: RowPlace,
     pub key: Arc<[u8]>,
 }
 
@@ -62,7 +62,7 @@ pub(crate) enum Write {
     ChangeRow {
         key: RowKey,
         /// The posting time of the row that is there now, or `None` if there is no row.
-        expected: Option<u64>,
+        expected: Option<Time>,
         /// `None` if there is no row afterwards.
         value: Option<Arc<[u8]>>,
     },
@@ -73,7 +73,7 @@ pub(crate) enum Write {
         key: RowKey,
         /// What to do with the row, one after another. The numbers are those in
         /// [`Transaction::steps`].
-        steps: Vec<u32>,
+        steps: Vec<StepNumber>,
     },
     /// Shard 0 keeps all tables, and numbers them from 0 in the order they were made.
     CreateTable {
@@ -83,7 +83,7 @@ pub(crate) enum Write {
 }
 
 /// What the [`Write::Update`]s of a transaction do. Many rows can share a step.
-pub(crate) type Steps = BTreeMap<u32, Arc<Step>>;
+pub(crate) type Steps = BTreeMap<StepNumber, Arc<Step>>;
 
 /// Changes that all take effect at the same moment, or not at all.
 ///
@@ -95,7 +95,7 @@ pub(crate) struct Transaction {
     pub(crate) must_be_new: std::collections::BTreeSet<usize>,
     pub(crate) steps: Steps,
     /// The transaction gets a later time than this one. [`crate::ledger::Ledger`] fills it in.
-    pub(crate) after: u64,
+    pub(crate) after: Time,
 }
 
 impl Transaction {
@@ -116,7 +116,7 @@ impl Transaction {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CommitReceipt {
     /// Nanoseconds since the Unix epoch. If everything was a duplicate, the latest of their times.
-    pub posted_at: u64,
+    pub posted_at: Time,
     /// The changes that were already in the database, in order. They were not made again.
     pub duplicates: Vec<Duplicate>,
 }
@@ -126,7 +126,7 @@ pub(crate) struct Duplicate {
     /// Position in the transaction, from 0.
     pub index: usize,
     /// When the change was first made.
-    pub posted_at: u64,
+    pub posted_at: Time,
 }
 
 /// Why a transaction was refused. Then it has changed nothing.

@@ -20,7 +20,7 @@ impl Cluster {
     }
 
     /// Shards of a new database with what these ones had at a time.
-    pub fn restored(&self, until: u64) -> Vec<Shard<MemDisk, Token>> {
+    pub fn restored(&self, until: Time) -> Vec<Shard<MemDisk, Token>> {
         let shards = (0..self.disks.len()).map(|i| {
             let identity = LogIdentity {
                 database: 8,
@@ -49,7 +49,7 @@ impl Cluster {
     }
 
     /// Any time in the history of these shards.
-    pub fn any_time(&mut self) -> u64 {
+    pub fn any_time(&mut self) -> Time {
         let shard = self.rng.below(self.disks.len() as u64) as usize;
         let records = self.records(shard);
         records[self.rng.below(records.len() as u64) as usize].at
@@ -89,9 +89,9 @@ impl Cluster {
     /// `end` is what a shard has said about the end of its log at some time. All records up to that time
     /// must be before it, even if the shard has restarted since. Only the first record of a new leader may
     /// come later, because it changes nothing.
-    pub fn check_end(&self, shard: usize, at: u64, end: LogPosition) {
+    pub fn check_end(&self, shard: usize, at: Time, end: LogPosition) {
         assert!(end.offset <= self.disks[shard].bytes().len() as u64);
-        for (lsn, entry) in (1..).zip(self.records(shard)) {
+        for (lsn, entry) in (1..).map(Lsn::new).zip(self.records(shard)) {
             assert!(
                 lsn < end.next_lsn || entry.at > at || entry.record == Record::Leader,
                 "record {lsn} of shard {shard} came after the end at {at}: {entry:?}"

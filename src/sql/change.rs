@@ -24,6 +24,7 @@ use super::plan::{Change, MAX_CHANGED};
 use super::select;
 use super::value::Value;
 use super::{Database, ledger_error};
+use crate::numbers::{RowPlace, Time};
 use crate::types::{Reject, RowKey, RowRange};
 
 /// A row that an UPDATE or DELETE has found.
@@ -32,7 +33,7 @@ pub(crate) struct Found {
     /// `None` if it is to be deleted.
     pub new: Option<Vec<Value>>,
     /// The posting time of the row, or `None` if this transaction has written it.
-    pub posted_at: Option<u64>,
+    pub posted_at: Option<Time>,
 }
 
 /// Finds the rows that a statement changes. `own` has the earlier changes of the transaction.
@@ -51,7 +52,7 @@ pub(crate) fn find(
     let found = rows.into_iter().map(|mut old| {
         let mut values = old.split_off(columns.len()).into_iter();
         let posted_at = match values.next() {
-            Some(Value::Int(at)) => Some(at as u64),
+            Some(Value::Int(at)) => Some(Time::new(at as u64)),
             _ => None,
         };
         let mut new = None;
@@ -116,6 +117,7 @@ impl Step {
     pub fn adding(columns: usize, amounts: &[(usize, i64)], at_least: (usize, i64)) -> Self {
         use super::expr::{ArithOp, CompareOp};
         use super::value::Type::Int8;
+        use crate::numbers::TableNumber;
         let number = |n| Box::new(Expr::Const(Value::Int(n)));
         let column = |index| Box::new(Expr::Column(index));
         let sum = |index, n| Expr::Arith(ArithOp::Add, column(index), number(n), Int8);
@@ -123,7 +125,7 @@ impl Step {
         let (index, limit) = at_least;
         let filter = Expr::Compare(CompareOp::GreaterOrEqual, column(index), number(limit));
         Self {
-            table: Arc::new(Table::of_numbers(4, columns)),
+            table: Arc::new(Table::of_numbers(TableNumber::new(4), columns)),
             filter: Some(filter),
             set: Some(set.collect()),
         }
@@ -131,10 +133,10 @@ impl Step {
 
     /// The new values of a row, or `None` within if the row goes away. `None` if the change is not
     /// about this row or would fail.
-    fn apply(&self, old: &[Value], posted_at: Option<u64>) -> Option<Option<Vec<Value>>> {
+    fn apply(&self, old: &[Value], posted_at: Option<Time>) -> Option<Option<Vec<Value>>> {
         let row = |index: usize| match old.get(index) {
             Some(value) => value.clone(),
-            None => posted_at.map_or(Value::Null, |at| Value::Int(at as i64)),
+            None => posted_at.map_or(Value::Null, |at| Value::Int(at.get() as i64)),
         };
         if let Some(filter) = &self.filter
             && !filter.holds(&row).ok()?
@@ -159,7 +161,7 @@ impl Step {
 pub(crate) fn work_out<'a>(
     steps: impl Iterator<Item = Option<&'a Step>>,
     stored: &[u8],
-    posted_at: u64,
+    posted_at: Time,
 ) -> Option<Option<Arc<[u8]>>> {
     let work = || {
         let mut posted_at = Some(posted_at);
@@ -217,7 +219,7 @@ pub(crate) struct OwnRow {
     /// shard will change whichever version it has, so the client must not get to know this one.
     ///
     /// [`Write::Update`]: crate::types::Write::Update
-    pub open: Option<u64>,
+    pub open: Option<Time>,
 }
 
 impl OwnRows {
@@ -258,7 +260,7 @@ impl OwnRows {
     pub fn of<'a>(
         &'a self,
         table: &Table,
-        place: Option<u16>,
+        place: Option<RowPlace>,
         range: &'a RowRange,
     ) -> impl Iterator<Item = (&'a RowKey, &'a OwnRow)> {
         let first = |table, place, key: &[u8]| RowKey {
@@ -267,10 +269,9 @@ impl OwnRows {
             key: key.into(),
         };
         let rows = match (table.id, place) {
-            (TableId::User(number), None) => Some(
-                self.rows
-                    .range(first(number, 0, &[])..first(number + 1, 0, &[])),
-            ),
+            (TableId::User(number), None) => Some(self.rows.range(
+                first(number, RowPlace::new(0), &[])..first(number.next(), RowPlace::new(0), &[]),
+            )),
             // There can be many small ranges.
             (TableId::User(number), Some(place)) => {
                 Some(self.rows.range(first(number, place, &range.start)..))

@@ -1,5 +1,6 @@
 //! SQL types and values, with their text, binary and stored forms.
 
+use crate::numbers::Time;
 use std::cmp::Ordering;
 use std::fmt::{self, Write as _};
 
@@ -97,9 +98,9 @@ impl Value {
         *self == Self::Null
     }
 
-    /// A timestamp from a shard, which counts nanoseconds.
-    pub(crate) fn from_nanos(nanos: u64) -> Self {
-        Self::Timestamptz((nanos / 1_000) as i64)
+    /// A timestamp from a shard, without what is less than a microsecond.
+    pub(crate) fn from_time(time: Time) -> Self {
+        Self::Timestamptz((time.get() / 1_000) as i64)
     }
 
     /// Orders two values of the same type. Nulls come last. Text is ordered by its bytes.

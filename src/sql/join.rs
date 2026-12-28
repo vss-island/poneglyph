@@ -6,6 +6,7 @@
 //! So `orders JOIN payments ON payments.id = orders.payment WHERE orders.id = …` reads two rows,
 //! however many there are.
 
+use crate::numbers::Time;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -226,7 +227,7 @@ struct Table {
 struct Join<'a> {
     db: &'a Database,
     /// The time at which all tables are read.
-    at: u64,
+    at: Time,
     /// The rows that the transaction has changed itself.
     own: &'a OwnRows,
     reading: Reading,

@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::actor::read_scan;
 use crate::log::{Log, LogIdentity};
+use crate::numbers::{AttemptNumber, Lsn, RowPlace, ShardCount, StepNumber, TableNumber, Time};
 use crate::pace::Pace;
 use crate::question::Answer;
 use crate::record::{Attempt, Entry, Key, Record};
@@ -384,13 +385,13 @@ impl Rng {
 type Token = usize;
 
 /// Rows that are only made, never changed.
-pub(crate) const ROWS: u32 = 0;
+pub(crate) const ROWS: TableNumber = TableNumber::new(0);
 /// One row for each account, which every payment replaces.
-const BALANCES: u32 = 1;
+const BALANCES: TableNumber = TableNumber::new(1);
 /// One row for each payment and account.
-const ENTRIES: u32 = 2;
+const ENTRIES: TableNumber = TableNumber::new(2);
 /// Rows that a [`network::Payer`] moves around.
-const WALLETS: u32 = 3;
+const WALLETS: TableNumber = TableNumber::new(3);
 
 /// Whole numbers, as they are in a row.
 fn numbers(numbers: &[i64]) -> Arc<[u8]> {
@@ -413,7 +414,7 @@ fn int_values(values: &[Value]) -> Vec<i64> {
 pub(crate) fn row_key(shard: usize, local: u64) -> RowKey {
     RowKey {
         table: ROWS,
-        place: shard as u16,
+        place: RowPlace::new(shard as u16),
         key: local.to_be_bytes().into(),
     }
 }
@@ -482,14 +483,14 @@ impl Balance {
 }
 
 /// The rows of a table that a shard has, by key.
-fn rows_of(state: &State, table: u32) -> BTreeMap<Arc<[u8]>, Row> {
+fn rows_of(state: &State, table: TableNumber) -> BTreeMap<Arc<[u8]>, Row> {
     let all = RowRange::default();
     let rows = state.rows(table, &all, Direction::Ascending);
     rows.unwrap().map(Result::unwrap).collect()
 }
 
 /// What the entries on a shard add up to that were posted up to a time, by account.
-fn totals_at(state: &State, at: u64) -> BTreeMap<Account, Balance> {
+fn totals_at(state: &State, at: Time) -> BTreeMap<Account, Balance> {
     let mut totals = BTreeMap::<Account, Balance>::new();
     for row in rows_of(state, ENTRIES).values() {
         let [shard, local, _, amount] = to_numbers(&row.value, 4)[..] else {
@@ -505,7 +506,7 @@ fn totals_at(state: &State, at: u64) -> BTreeMap<Account, Balance> {
 }
 
 /// The balances that a shard has now, with the times when they were written.
-fn balances(state: &State) -> BTreeMap<Account, (u64, Balance)> {
+fn balances(state: &State) -> BTreeMap<Account, (Time, Balance)> {
     let rows = rows_of(state, BALANCES);
     let balances = rows.values().map(|row| {
         let (account, balance) = Balance::load(&to_numbers(&row.value, 4));
@@ -525,7 +526,7 @@ fn unless_failed<T>(result: Result<T, StorageError>) -> Option<T> {
 
 struct Cluster {
     rng: Rng,
-    now: u64,
+    now: Time,
     disks: Vec<MemDisk>,
     /// The directories of the shards' stores.
     directories: Vec<MemDirectory>,
@@ -540,26 +541,30 @@ struct Cluster {
     unanswered: HashMap<Token, Transaction>,
     answers: HashMap<Token, Result<CommitReceipt, Reject>>,
     /// Rows that a client was told are there for good, with the time it was given.
-    acknowledged: BTreeMap<RowKey, u64>,
+    acknowledged: BTreeMap<RowKey, Time>,
     /// The newest balances that the clients know, with the times when they were written.
-    known: Arc<Mutex<BTreeMap<Account, (u64, Balance)>>>,
+    known: Arc<Mutex<BTreeMap<Account, (Time, Balance)>>>,
     payments: usize,
     rejected: usize,
     /// Reads that ran and saw everything they should.
     reads: Arc<AtomicUsize>,
     /// What reads of the past have returned. It must stay true.
-    past: Arc<Mutex<Vec<(Account, u64, Balance)>>>,
+    past: Arc<Mutex<Vec<(Account, Time, Balance)>>>,
     crashes: usize,
 }
 
 const ACCOUNTS_PER_SHARD: u64 = 4;
 
 impl Cluster {
+    fn shard_count(&self) -> ShardCount {
+        ShardCount::new(self.disks.len() as u16).unwrap()
+    }
+
     fn identity(&self, shard: usize) -> LogIdentity {
         LogIdentity {
             database: 7,
             shard: ShardId(shard as u16),
-            shard_count: self.disks.len() as u16,
+            shard_count: self.shard_count(),
         }
     }
 
@@ -571,7 +576,7 @@ impl Cluster {
     fn with_memory(seed: u64, shard_count: usize, memory: usize) -> Self {
         let mut c = Self {
             rng: Rng(seed),
-            now: 1_000,
+            now: Time::new(1_000),
             disks: (0..shard_count).map(|_| MemDisk::default()).collect(),
             directories: (0..shard_count).map(|_| MemDirectory::default()).collect(),
             memory,
@@ -603,7 +608,7 @@ impl Cluster {
                 reply_to: usize::MAX,
                 transaction: all_of((0..ACCOUNTS_PER_SHARD).map(open).collect::<Vec<_>>()),
             };
-            shard.step([input], 0).unwrap();
+            shard.step([input], Time::ZERO).unwrap();
             lock(&c.known).extend(balances(shard.state()));
         }
         c
@@ -706,7 +711,7 @@ impl Cluster {
         let token = self.sent.len();
         self.sent.push(transaction.clone());
         self.unanswered.insert(token, transaction.clone());
-        let shard = transaction.coordinator(self.disks.len() as u16);
+        let shard = transaction.coordinator(self.shard_count());
         self.inboxes[shard.0 as usize].push_back(Input::Commit {
             reply_to: token,
             transaction,
@@ -723,7 +728,7 @@ impl Cluster {
             let i = self.rng.below(self.acknowledged.len() as u64) as usize;
             let (key, at) = self.acknowledged.iter().nth(i).unwrap();
             let (key, at) = (key.clone(), *at);
-            self.inboxes[key.place as usize].push_back(Input::Read {
+            self.inboxes[usize::from(key.place.get())].push_back(Input::Read {
                 scope: Scope::Row(key.clone()),
                 run: Box::new(move |state: Result<&State, ShardId>, _: &Pace| {
                     let Ok(state) = state else { return None }; // It needed a shard that has stopped.
@@ -823,7 +828,7 @@ impl Cluster {
             let key = made(&self.sent[i]).map(|(_, key, _)| key);
             if let Some(key) = key.into_iter().find(|key| key.table == ROWS) {
                 let local = u64::from_be_bytes((*key.key).try_into().unwrap());
-                return insert(key.place.into(), local, n);
+                return insert(key.place.get().into(), local, n);
             }
         }
         insert(self.random_shard(), unique, n)
@@ -848,10 +853,10 @@ impl Cluster {
                 // The shard works this out from what is there, which doesn't have to be what the client knows.
                 let step = Step::adding(4, &[(2, amount), (3, 1)], (3, 0));
                 let number = steps.len() as u32;
-                steps.insert(number, Arc::new(step));
+                steps.insert(StepNumber::new(number), Arc::new(step));
                 Write::Update {
                     key,
-                    steps: vec![number],
+                    steps: vec![StepNumber::new(number)],
                 }
             } else {
                 Write::ChangeRow {
@@ -864,7 +869,7 @@ impl Cluster {
             writes.push(Write::InsertRow {
                 key: RowKey {
                     table: ENTRIES,
-                    place: shard as u16,
+                    place: RowPlace::new(shard as u16),
                     key: [local.to_be_bytes(), id.to_be_bytes()].concat().into(),
                 },
                 value: numbers(&[shard as i64, local as i64, id as i64, amount]),
@@ -992,14 +997,14 @@ impl Cluster {
     /// A transaction across shards must become final after all of its holds, or a consistent read
     /// between them could miss it.
     fn check_timestamps(&self) {
-        let mut held = HashMap::<Attempt, u64>::new();
+        let mut held = HashMap::<Attempt, Time>::new();
         let mut posted = Vec::new();
         for (i, disk) in self.disks.iter().enumerate() {
             let own = |number| Attempt {
                 coordinator: ShardId(i as u16),
                 number,
             };
-            let mut note_hold = |attempt, at: u64| {
+            let mut note_hold = |attempt, at: Time| {
                 let latest = held.entry(attempt).or_default();
                 *latest = at.max(*latest);
             };
@@ -1037,7 +1042,14 @@ impl Cluster {
                 let rows = rows_of(shard.state(), table).into_iter();
                 found.extend(rows.map(|(key, row)| {
                     let place = i as u16;
-                    (RowKey { table, place, key }, row)
+                    (
+                        RowKey {
+                            table,
+                            place: RowPlace::new(place),
+                            key,
+                        },
+                        row,
+                    )
                 }));
             }
         }
@@ -1052,12 +1064,12 @@ impl Cluster {
         }
         self.check_whole(&found);
         self.check_balances();
-        self.check_wallets(&self.shards, u64::MAX);
+        self.check_wallets(&self.shards, Time::MAX);
     }
 
     /// The money of each [`network::Payer`] must be in exactly one place on these shards, which have
     /// everything up to a time. Otherwise a payment was made only in part, or got lost.
-    fn check_wallets(&self, shards: &[Shard<MemDisk, Token>], until: u64) {
+    fn check_wallets(&self, shards: &[Shard<MemDisk, Token>], until: Time) {
         let mut next = HashMap::<&RowKey, &RowKey>::new();
         let (mut starts, mut confirmed) = (BTreeSet::new(), BTreeSet::new());
         for (token, transaction) in self.sent.iter().enumerate() {
@@ -1085,7 +1097,7 @@ impl Cluster {
             let wallets: Vec<_> = wallets.collect();
             let mut found = wallets.clone();
             found.retain(|key| {
-                let state = shards[usize::from(key.place)].state();
+                let state = shards[usize::from(key.place.get())].state();
                 state.row(key).unwrap().is_some()
             });
             assert!(
@@ -1109,7 +1121,7 @@ impl Cluster {
     fn check_balances(&self) {
         let mut sum = 0;
         for (i, shard) in self.shards.iter().enumerate() {
-            let mut totals = totals_at(shard.state(), u64::MAX);
+            let mut totals = totals_at(shard.state(), Time::MAX);
             let balances = balances(shard.state());
             assert_eq!(balances.len() as u64, ACCOUNTS_PER_SHARD);
             for (account, (at, balance)) in balances {
@@ -1167,7 +1179,7 @@ impl Cluster {
             // If a key is also in another transaction, that one may have made the row.
             let own = made(transaction).filter(|(_, key, _)| users[key].len() == 1);
             let times = own.map(|(_, key, _)| found.get(key).map(|r| r.posted_at));
-            let times: BTreeSet<Option<u64>> = times.collect();
+            let times: BTreeSet<Option<Time>> = times.collect();
             if times.is_empty() {
                 continue;
             }
@@ -1180,7 +1192,7 @@ impl Cluster {
 }
 
 /// Remembers a balance, unless a newer one is known.
-fn learn(known: &Mutex<BTreeMap<Account, (u64, Balance)>>, at: u64, row: &[i64]) {
+fn learn(known: &Mutex<BTreeMap<Account, (Time, Balance)>>, at: Time, row: &[i64]) {
     let (account, balance) = Balance::load(row);
     let mut known = lock(known);
     if known.get(&account).is_none_or(|(newest, _)| *newest < at) {
@@ -1254,7 +1266,7 @@ fn random_crashes_never_lose_or_repeat_a_change() {
 }
 
 fn place(write: &Write) -> ShardId {
-    write.key().shard(u16::MAX)
+    write.key().shard(ShardCount::new(u16::MAX).unwrap())
 }
 
 /// Crashes one transaction across shards at every disk operation, with every mix of what survives.
@@ -1366,7 +1378,7 @@ fn a_stopped_peer_calls_off_undecided_transactions() {
             ..
         }
     ));
-    c.shards[1].step([prepare], 0).unwrap();
+    c.shards[1].step([prepare], Time::ZERO).unwrap();
     c.inboxes[0].push_back(Input::PeerStopped(ShardId(1)));
     c.submit(transaction(2));
     while !c.inboxes[0].is_empty() {
@@ -1382,11 +1394,13 @@ fn a_stopped_peer_calls_off_undecided_transactions() {
             lock(&result).push(state.err());
             None
         });
-        c.shards[1].step([Input::Read { scope, run }], 0).unwrap();
+        c.shards[1]
+            .step([Input::Read { scope, run }], Time::ZERO)
+            .unwrap();
     }
     assert_eq!(*lock(&result), [None]);
     let stopped = Input::PeerStopped(ShardId(0));
-    c.shards[1].step([stopped], 0).unwrap();
+    c.shards[1].step([stopped], Time::ZERO).unwrap();
     assert_eq!(*lock(&result), [None, Some(ShardId(0)), Some(ShardId(0))]);
     // After a restart, shard 1 asks about its hold and releases it.
     assert!(c.shards[1].state().has_holds());
@@ -1418,10 +1432,12 @@ fn a_question_about_an_old_attempt_gets_its_own_answer() {
     for (hold, posted) in [(1, false), (2, true)] {
         let question = Input::Peer {
             from: ShardId(1),
-            at: 0,
-            message: PeerMessage::Query { hold },
+            at: Time::ZERO,
+            message: PeerMessage::Query {
+                hold: AttemptNumber::new(hold),
+            },
         };
-        let outputs = c.shards[0].step([question], 0).unwrap();
+        let outputs = c.shards[0].step([question], Time::ZERO).unwrap();
         let [
             Output::Send {
                 message: PeerMessage::Resolve { posted_at, .. },
@@ -1475,7 +1491,7 @@ fn a_forgotten_attempt_is_not_mistaken_for_a_later_one() {
 fn a_hold_in_the_log_of_an_older_version_is_called_off() {
     let mut c = Cluster::new(1, 2);
     let parts = [insert(0, 1, 10), insert(1, 1, 10)];
-    let hold = c.shards[0].position().next_lsn;
+    let hold = AttemptNumber::of_record(c.shards[0].position().next_lsn);
     let attempt = Attempt {
         coordinator: ShardId(0),
         number: hold,
@@ -1487,7 +1503,7 @@ fn a_hold_in_the_log_of_an_older_version_is_called_off() {
         },
         Record::Held {
             attempt,
-            prepared_at: 5_000,
+            prepared_at: Time::new(5_000),
             writes: vec![parts[1].clone()],
         },
     ];
@@ -1496,7 +1512,11 @@ fn a_hold_in_the_log_of_an_older_version_is_called_off() {
         let disk = c.disks[i].clone();
         let mut log = Log::open(disk, &c.identity(i), end, &mut |_, _: &Entry| {}).unwrap();
         let at = 5_000 + i as u64;
-        log.append(&[Entry { at, record }]).unwrap();
+        log.append(&[Entry {
+            at: Time::new(at),
+            record,
+        }])
+        .unwrap();
     }
 
     c.start().unwrap();
@@ -1543,12 +1563,14 @@ fn a_shard_that_asked_hears_about_an_abort() {
     let hold = 1;
     let question = Input::Peer {
         from: ShardId(1),
-        at: 0,
-        message: PeerMessage::Query { hold },
+        at: Time::ZERO,
+        message: PeerMessage::Query {
+            hold: AttemptNumber::new(hold),
+        },
     };
-    assert!(c.shards[0].step([question], 0).unwrap().is_empty());
+    assert!(c.shards[0].step([question], Time::ZERO).unwrap().is_empty());
     let outputs = c.shards[0]
-        .step([Input::PeerStopped(ShardId(1))], 0)
+        .step([Input::PeerStopped(ShardId(1))], Time::ZERO)
         .unwrap();
     assert!(outputs.iter().any(|o| matches!(
         o,
@@ -1625,7 +1647,7 @@ impl Cluster {
         for inbox in &mut self.inboxes {
             inbox.push_back(Input::PeerStopped(stopped));
         }
-        let shard_count = self.disks.len() as u16;
+        let shard_count = self.shard_count();
         self.unanswered
             .retain(|_, t| t.coordinator(shard_count) != stopped);
     }
@@ -1716,7 +1738,7 @@ fn a_shard_that_stops_at_any_time_hangs_nobody() {
                         0 => c.random_transaction(),
                         _ => c.contended_transaction(),
                     };
-                    let coordinator = transaction.coordinator(shards as u16);
+                    let coordinator = transaction.coordinator(c.shard_count());
                     if live(coordinator.0 as usize) {
                         c.submit(transaction);
                     }

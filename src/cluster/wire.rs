@@ -10,6 +10,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 
 use super::node_file::{LogEnd, Start};
+use crate::numbers::{ShardCount, Time};
 use crate::question::{Answer, Question};
 use crate::shard::{CommitResult, PeerMessage};
 use crate::types::{ShardId, Transaction};
@@ -33,15 +34,15 @@ pub(super) const OPERATOR: u16 = 0;
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct Hello {
     pub database: u128,
-    pub shard_count: u16,
+    pub shard_count: ShardCount,
     pub node: u16,
     pub start: Start,
     /// The shards that only this node has, whether or not they run, and their epochs.
     pub shards: Vec<(ShardId, u64)>,
     /// The shards that the node has a copy of, and the nodes with all copies.
     pub copies: Vec<(ShardId, Vec<u16>)>,
-    /// The sender's wall clock, in nanoseconds since the Unix epoch.
-    pub now: u64,
+    /// The sender's wall clock.
+    pub now: Time,
 }
 
 /// The second message, from both sides: whether the other one's [`Hello`] is fine, or why not.
@@ -74,7 +75,7 @@ pub(crate) enum Frame {
     Peer {
         from: ShardId,
         to: ShardId,
-        at: u64,
+        at: Time,
         message: PeerMessage,
     },
     /// From one copy of a shard to another, in the format of the library `raft`.
@@ -91,8 +92,8 @@ pub(crate) enum Frame {
         id: u64,
         response: Response,
     },
-    /// Has the sender's wall clock, in nanoseconds since the Unix epoch.
-    Ping(u64),
+    /// Has the sender's wall clock.
+    Ping(Time),
 }
 
 /// What a client on one node wants from a shard on another.
@@ -102,7 +103,7 @@ pub(crate) enum Request {
     Read(Question),
     Clock,
     /// For a backup: where the log ends once it has every record up to this time.
-    End(u64),
+    End(Time),
     /// Not for the shard itself, but for the node that has its files.
     Move(MoveRequest),
     /// Where all shards are. The shard doesn't matter.
@@ -138,7 +139,7 @@ pub(crate) enum MoveResponse {
 pub(crate) enum Response {
     Commit(CommitResult),
     Read(Result<Answer, ReadError>),
-    Clock(u64),
+    Clock(Time),
     End(LogEnd),
     Move(MoveResponse),
     /// The node of each shard, if it is known, and whether the shard runs.

@@ -18,6 +18,7 @@ use crate::cluster::link::{self, Link, Network};
 use crate::cluster::moving::MoverThreads;
 use crate::cluster::node_file::{self, LogEnd, NodeFile, OwnFile};
 use crate::log::{FILE_HEADER_LEN, FIRST_EPOCH, Log, LogIdentity};
+use crate::numbers::{ShardCount, Time};
 use crate::question::{Answer, Question};
 use crate::replica::{Replica, Settings, VoteFile};
 use crate::shard::{Shard, recover_all};
@@ -64,9 +65,7 @@ impl Ledger {
     /// Creates a ledger in `dir`. The number of shards can't be changed later, so choose more than
     /// you have machines: shards can move between machines but not split.
     pub fn create(dir: impl AsRef<Path>, shard_count: u16) -> Result<Self, Error> {
-        if shard_count == 0 {
-            return Err(Error::InvalidShardCount);
-        }
+        let shard_count = ShardCount::new(shard_count).ok_or(Error::InvalidShardCount)?;
         let mut database = [0; 16];
         getrandom::fill(&mut database).map_err(io::Error::other)?;
         let manifest = LogIdentity {
@@ -130,7 +129,7 @@ impl Ledger {
         }
         let shards: Vec<_> = match &node {
             Some(node) => node.shards.iter().map(|h| h.shard).collect(),
-            None => (0..identity.shard_count).map(ShardId).collect(),
+            None => identity.shard_count.shards().collect(),
         };
         make_logs(dir, identity, &shards)?;
         if let Some(node) = node {
@@ -198,7 +197,7 @@ impl Ledger {
             .map_err(|_| "it has the wrong size".to_string())
             .and_then(LogIdentity::decode)
             .and_then(|m| {
-                if m.shard == MANIFEST_SHARD && m.shard_count > 0 {
+                if m.shard == MANIFEST_SHARD {
                     Ok(m)
                 } else {
                     Err("it is not a ledger's manifest".into())
@@ -209,9 +208,10 @@ impl Ledger {
         let node_file = own_node_file(dir, &manifest, node.as_ref())?;
         let own_shards = match &node_file {
             Some(file) => file.running(),
-            None => (0..manifest.shard_count)
-                .map(|n| (ShardId(n), FIRST_EPOCH))
-                .collect(),
+            None => {
+                let shards = manifest.shard_count.shards();
+                shards.map(|shard| (shard, FIRST_EPOCH)).collect()
+            }
         };
 
         // Open every log before starting any thread, so a damaged one leaves nothing running.
@@ -266,17 +266,17 @@ impl Ledger {
         self.actors.places()
     }
 
-    pub fn shard_count(&self) -> u16 {
+    pub fn shard_count(&self) -> ShardCount {
         self.identity.shard_count
     }
 
     /// Notes a time that somebody may know of from now on.
-    fn saw(&self, at: u64) {
-        self.seen.fetch_max(at, Ordering::SeqCst);
+    fn saw(&self, at: Time) {
+        self.seen.fetch_max(at.get(), Ordering::SeqCst);
     }
 
     fn send(&self, shard: ShardId, mut transaction: Transaction, reply_to: ReplyTo) {
-        transaction.after = self.seen.load(Ordering::SeqCst);
+        transaction.after = Time::new(self.seen.load(Ordering::SeqCst));
         self.places().commit(shard, transaction, reply_to);
     }
 
@@ -371,13 +371,13 @@ impl Ledger {
 
     /// The time of now for a snapshot of all shards. It is not before anything that was
     /// confirmed until now.
-    pub(crate) fn snapshot(&self) -> Result<u64, Error> {
-        self.latest_clock((0..self.shard_count()).map(ShardId), None)
+    pub(crate) fn snapshot(&self) -> Result<Time, Error> {
+        self.latest_clock(self.shard_count().shards(), None)
     }
 
     /// Like [`Self::snapshot`], but fails if a shard doesn't answer by `deadline`.
-    pub(crate) fn snapshot_before(&self, deadline: Instant) -> Result<u64, Error> {
-        self.latest_clock((0..self.shard_count()).map(ShardId), Some(deadline))
+    pub(crate) fn snapshot_before(&self, deadline: Instant) -> Result<Time, Error> {
+        self.latest_clock(self.shard_count().shards(), Some(deadline))
     }
 
     /// Makes sure that whatever this node sends from now on happens after all that one shard has done.
@@ -390,13 +390,13 @@ impl Ledger {
         &self,
         shards: impl IntoIterator<Item = ShardId>,
         deadline: Option<Instant>,
-    ) -> Result<u64, Error> {
+    ) -> Result<Time, Error> {
         let clocks = self.collect(shards, deadline, |shard, channel| {
             self.places().clock(shard, move |clock| {
                 let _ = channel.send((shard, clock));
             });
         })?;
-        Ok(clocks.into_values().max().unwrap_or(0))
+        Ok(clocks.into_values().max().unwrap_or(Time::ZERO))
     }
 
     /// Where the logs of these shards end once they have every record up to a time. See
@@ -404,7 +404,7 @@ impl Ledger {
     pub(crate) fn ends(
         &self,
         shards: impl IntoIterator<Item = ShardId>,
-        at: u64,
+        at: Time,
         deadline: Instant,
     ) -> Result<BTreeMap<ShardId, LogEnd>, Error> {
         self.collect(shards, Some(deadline), |shard, channel| {
@@ -456,9 +456,11 @@ impl Ledger {
 
     /// Whether that row is there.
     pub(crate) fn has_row(&self, place: u16, local: u64) -> Result<bool, Error> {
-        let scan = crate::sql::select::Scan::rows(crate::sim::ROWS, 3, None, u64::MAX);
+        let scan = crate::sql::select::Scan::rows(crate::sim::ROWS, 3, None, Time::MAX);
         let question = Question::Scan(Arc::new(scan));
-        let shard = ShardId(place % self.shard_count());
+        let shard = self
+            .shard_count()
+            .shard_of(crate::numbers::RowPlace::new(place));
         let answers = self.ask_each([(shard, question)])?;
         let [Answer::Scan(Ok(_))] = &answers[..] else {
             panic!("{answers:?} is no answer to a scan");
