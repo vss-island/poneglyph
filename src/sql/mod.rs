@@ -12,9 +12,11 @@ mod expr;
 mod insert;
 mod join;
 mod memory;
-mod plan;
+pub(crate) mod plan;
 pub(crate) mod select;
 pub(crate) mod session;
+#[cfg(test)]
+mod testing;
 pub(crate) mod value;
 
 use std::net::TcpListener;
@@ -262,5 +264,40 @@ mod tests {
         let error = Database::new(ledger, false).err().unwrap().to_string();
         assert!(error.contains("shard 0 gave no answer"), "{error}");
         assert!(error.contains("hit a bug"), "{error}");
+    }
+
+    /// Clients decide by the code whether to try again, so each cause needs the right one.
+    #[test]
+    fn errors_have_the_code_that_clients_look_for() {
+        let shard = ShardId(3);
+        let io = || std::io::Error::other("disk");
+        let unavailable = |cause: Option<&str>| Error::Unavailable {
+            shard,
+            cause: cause.map(Into::into),
+        };
+        for (error, expected) in [
+            (Reject::AlreadyExists(0).into(), code::UNIQUE),
+            (Reject::RowChanged(0).into(), code::SERIALIZATION),
+            (Reject::TransactionTooLarge.into(), code::TOO_LARGE),
+            (Reject::ShardUnavailable(shard).into(), code::UNAVAILABLE),
+            (unavailable(None), code::OUTCOME_UNKNOWN),
+            (Error::Backup("no".into()), code::NOT_POSSIBLE_NOW),
+            (Error::Io(io()), code::IO),
+        ] {
+            let text = error.to_string();
+            assert_eq!(ledger_error(error).code, expected, "{text}");
+        }
+        // A read has no outcome, so it can just be sent again.
+        let read = read_error(unavailable(Some("no disk")));
+        assert_eq!(read.code, code::UNAVAILABLE);
+        assert_eq!(read.message, "shard 3 is unavailable: no disk");
+        assert_eq!(read_error(Error::Io(io())).code, code::IO);
+        assert!(
+            ledger_error(Reject::TransactionTooLarge.into())
+                .hint
+                .is_some()
+        );
+        let corrupt = crate::storage::StorageError::Corrupt("x".into());
+        assert_eq!(SqlError::from(corrupt).code, code::CORRUPT);
     }
 }

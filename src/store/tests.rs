@@ -284,3 +284,93 @@ fn another_version_starts_from_nothing() {
     assert!(store.checkpoint.is_none() && store.get(&key(1)).unwrap().is_none());
     assert!(directory.contents().is_empty());
 }
+
+#[test]
+fn a_prefix_covers_its_keys_and_no_others() {
+    for (prefix, end) in [
+        (&[1, 2][..], &[1, 3][..]),
+        (&[1, 255], &[2]),
+        (&[0], &[1]),
+        (&[254, 255, 255], &[255]),
+    ] {
+        let keys = Keys::with_prefix(prefix);
+        assert_eq!((&*keys.start, &*keys.end), (prefix, end));
+        let longer = [prefix, &[255; 9]].concat();
+        assert!(*longer < *keys.end);
+    }
+}
+
+/// Short keys are kept in another form than long ones, and must sort and compare the same.
+#[test]
+fn a_memtable_keeps_keys_of_any_length_in_order() {
+    let mut table = memtable::Memtable::default();
+    let mut model = Model::new();
+    let mut rng = 3;
+    for len in [0, 1, 29, 30, 31, 32, 100] {
+        for byte in [0, 7, 255] {
+            let key = vec![byte; len];
+            let value = vec![len as u8; random(&mut rng) % 9];
+            let is_new = model.insert(key.clone(), value.clone()).is_none();
+            assert_eq!(table.put(&key, Some(&value)), !is_new);
+        }
+    }
+    assert_eq!(table.len(), model.len());
+    let all = (std::ops::Bound::Unbounded, std::ops::Bound::Unbounded);
+    let found = table.range(all).map(|(key, slot)| {
+        let value = table.value(*slot).unwrap();
+        (key.bytes().to_vec(), value.to_vec())
+    });
+    assert!(found.eq(model.clone()));
+
+    // A deleted key is still there, to hide older values.
+    let size = table.size();
+    assert!(table.put(&[7; 30], None) && !table.put(&[7; 30], None));
+    assert_eq!(table.get(&[7; 30]), Some(None));
+    assert_eq!(table.get(&[8; 30]), None);
+    assert!(!table.put(&[7; 30], Some(&[])));
+    assert_eq!(table.get(&[7; 30]), Some(Some(&[][..])));
+    assert_eq!(table.len(), model.len());
+    assert!(table.size() > size, "the space of old values counts");
+}
+
+#[test]
+fn a_manifest_can_be_read_back_but_not_a_part_of_it() {
+    use manifest::{Loaded, Manifest, NAME, RunEntry};
+    let run = |number| RunEntry {
+        number,
+        level: number as u8,
+        len: number * 1_000,
+    };
+    let names = [NAME.to_string()];
+    for runs in [Vec::new(), vec![run(3), run(7)]] {
+        let saved = Manifest {
+            checkpoint: checkpoint(14),
+            runs,
+        };
+        let directory = MemDirectory::default();
+        saved.save(&directory, &IDENTITY).unwrap();
+        let load = |directory: &MemDirectory, identity: &LogIdentity| match Manifest::load(
+            directory, identity, &names,
+        ) {
+            Ok(Loaded::Found(manifest)) => Ok(manifest),
+            Ok(Loaded::Unusable) => Err("unusable".to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        assert_eq!(load(&directory, &IDENTITY), Ok(saved));
+        let files = directory.contents();
+        assert_eq!(files.keys().collect::<Vec<_>>(), [NAME]);
+        for shard in [0, 2] {
+            let shard = ShardId(shard);
+            let error = load(&directory, &LogIdentity { shard, ..IDENTITY });
+            assert!(error.unwrap_err().contains("another shard"));
+        }
+        for len in 0..files[NAME].len() {
+            let part = [(NAME.to_string(), files[NAME][..len].to_vec())];
+            let part = MemDirectory::with_contents(part.into());
+            let error = load(&part, &IDENTITY).unwrap_err();
+            assert!(error.contains(NAME), "{len} bytes: {error}");
+        }
+        let nothing = Manifest::load(&directory, &IDENTITY, &[]);
+        assert!(matches!(nothing, Ok(Loaded::Unusable)));
+    }
+}

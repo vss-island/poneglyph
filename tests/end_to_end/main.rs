@@ -1,0 +1,427 @@
+//! The whole product as its users have it: the program, started from a terminal, and the clients that
+//! they have already. Nothing here uses the library.
+//!
+//! These tests need other programs, so they only run when asked:
+//!
+//! ```sh
+//! python3 -m venv /tmp/clients
+//! /tmp/clients/bin/pip install -r tests/end_to_end/requirements.txt
+//! PONEGLYPH_TEST_PYTHON=/tmp/clients/bin/python cargo test --test end_to_end -- --ignored
+//! ```
+
+use std::fs::File;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use tempfile::TempDir;
+
+/// How long anything may take before a test gives up.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+fn poneglyph() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_poneglyph"))
+}
+
+/// Runs a program to its end, which must be a success, and returns what it says.
+fn succeed(command: &mut Command) -> String {
+    let Output {
+        status,
+        stdout,
+        stderr,
+    } = command.output().unwrap();
+    let (out, err) = (String::from_utf8(stdout), String::from_utf8(stderr));
+    let (out, err) = (out.unwrap(), err.unwrap());
+    assert!(status.success(), "{command:?}: {status}\n{out}\n{err}");
+    out
+}
+
+struct Server {
+    process: Child,
+    port: u16,
+}
+
+impl Server {
+    /// Starts a server and waits until it says that it is ready.
+    fn start(command: &mut Command) -> Self {
+        let command = command.args(["--listen", "127.0.0.1:0"]);
+        let mut process = command.stdout(Stdio::piped()).spawn().unwrap();
+        let output = BufReader::new(process.stdout.take().unwrap());
+        // From here on, it is killed if something goes wrong.
+        let mut server = Self { process, port: 0 };
+        for line in output.lines().map_while(Result::ok) {
+            if let Some(address) = line.strip_prefix("ready on 127.0.0.1:") {
+                server.port = address.parse().unwrap();
+                return server;
+            }
+        }
+        panic!("{command:?} ended before it was ready");
+    }
+
+    fn open(dir: &Path) -> Self {
+        Self::start(poneglyph().arg(dir))
+    }
+
+    fn psql(&self) -> Command {
+        let mut command = Command::new("psql");
+        // -X: without the settings of whoever runs the test. -qAt: only the values.
+        command.args(["-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1"]);
+        command.args(["-U", "test", "-p", &self.port.to_string(), "test"]);
+        command.env_remove("PGOPTIONS").env_remove("PGSERVICE");
+        command
+    }
+
+    fn sql(&self, sql: &str) -> String {
+        let out = succeed(self.psql().args(["-c", sql]));
+        out.trim_end().to_string()
+    }
+
+    /// Tries again until there is an answer, for when other nodes come and go.
+    fn sql_soon(&self, sql: &str) -> String {
+        let start = Instant::now();
+        loop {
+            let output = self.psql().args(["-c", sql]).output().unwrap();
+            if output.status.success() {
+                return String::from_utf8(output.stdout).unwrap().trim_end().into();
+            }
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(start.elapsed() < PATIENCE, "{error} for {sql}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Pulls the plug. There is no other way to stop it.
+    fn kill(self) {}
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+fn readme() -> String {
+    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md")).unwrap()
+}
+
+/// The code of one language in a chapter of the README.
+fn examples(chapter: &str, language: &str) -> String {
+    let readme = readme();
+    let start = readme.find(&format!("\n## {chapter}\n")).unwrap() + 1;
+    let chapter = &readme[start..];
+    let chapter = &chapter[..chapter[2..].find("\n## ").unwrap() + 2];
+    let mut code = String::new();
+    let mut is_code = false;
+    for line in chapter.lines() {
+        match line {
+            "```" => is_code = false,
+            line if line == format!("```{language}") => is_code = true,
+            line if is_code => code += &format!("{line}\n"),
+            _ => {}
+        }
+    }
+    assert!(!code.is_empty());
+    code
+}
+
+const BALANCES: &str = "SELECT name, balance FROM accounts ORDER BY name";
+/// Accounts whose balance isn't the sum of their entries.
+const WRONG: &str = "SELECT a.name FROM accounts a LEFT JOIN entries e ON e.account = a.id \
+                     GROUP BY a.id, a.name, a.balance HAVING coalesce(sum(e.amount), 0) <> a.balance";
+
+/// Whoever tries Poneglyph copies this first.
+#[test]
+#[ignore = "needs psql"]
+fn the_first_steps_of_the_readme_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("ledger");
+    let server = Server::open(&data);
+    let file = dir.path().join("start.sql");
+    std::fs::write(&file, examples("Start it", "sql")).unwrap();
+    succeed(server.psql().arg("-f").arg(&file));
+    assert_eq!(server.sql(BALANCES), "Alice|1550\nthe shop|950");
+    assert_eq!(server.sql(WRONG), "");
+    assert_eq!(server.sql("SELECT note FROM payments"), "coffee");
+
+    // The payment can't be made twice.
+    let again = examples("Start it", "sql");
+    let again = again.split_once("BEGIN;").unwrap().1;
+    let mut psql = server.psql();
+    let output = psql.args(["-c", &format!("BEGIN;{again}")]).output();
+    let output = output.unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("duplicate key"), "{error}");
+    server.kill();
+    let server = Server::open(&data);
+    assert_eq!(server.sql(BALANCES), "Alice|1550\nthe shop|950");
+}
+
+#[test]
+#[ignore = "needs psql"]
+fn psql_shows_errors_and_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::open(dir.path());
+    let mut psql = server.psql();
+    psql.args(["-v", "ON_ERROR_STOP=0", "-v", "VERBOSITY=verbose"]);
+    psql.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut psql = psql.spawn().unwrap();
+    let script = "CREATE TABLE t (id int PRIMARY KEY, s text);
+        INSERT INTO t VALUES (1, 'ä'), (2, NULL), (3, '');
+        SELECT id / 0 FROM t;
+        \\d
+        \\pset null '(null)'
+        BEGIN;
+        DELETE FROM t WHERE id = 3;
+        SELEC;
+        SELECT 1;
+        COMMIT;
+        SELECT * FROM t ORDER BY id;
+        \\echo :ROW_COUNT rows, :SERVER_VERSION_NAME
+        SELECT s FROM t WHERE id = $1 \\bind 1 \\g
+        \\q\n";
+    let mut stdin = psql.stdin.take().unwrap();
+    stdin.write_all(script.as_bytes()).unwrap();
+    drop(stdin);
+    let output = psql.wait_with_output().unwrap();
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    let (out, err) = (text(output.stdout), text(output.stderr));
+    assert!(output.status.success(), "{err}");
+    // What failed in the transaction took the DELETE with it.
+    assert!(out.contains("1|ä\n2|(null)\n3|\n"), "{out}");
+    assert!(out.contains("3 rows, 16.0"), "{out}");
+    assert!(out.ends_with("ä\n"), "{out}");
+    for expected in ["22012", "information_schema.tables", "42601", "25P02"] {
+        assert!(err.contains(expected), "{expected}: {err}");
+    }
+}
+
+/// Makes payments between Alice and the shop, as many as asked, each in one transaction.
+fn pay(server: &Server, count: usize) {
+    let mut script = String::new();
+    for _ in 0..count {
+        script += "BEGIN;
+            UPDATE accounts SET balance = balance - 1 WHERE name = 'Alice';
+            UPDATE accounts SET balance = balance + 1 WHERE name = 'the shop';
+            INSERT INTO entries SELECT_IDS;
+            COMMIT;\n";
+    }
+    let entries = "VALUES ('0194d3c0-0000-7000-8000-00000000000b', now(), uuidv7(), -1), \
+                   ('0194d3c0-0000-7000-8000-00000000000a', now(), uuidv7(), 1)";
+    let script = script.replace("SELECT_IDS", entries);
+    let mut psql = server.psql().stdin(Stdio::piped()).spawn().unwrap();
+    let mut stdin = psql.stdin.take().unwrap();
+    stdin.write_all(script.as_bytes()).unwrap();
+    drop(stdin);
+    assert!(psql.wait().unwrap().success());
+}
+
+/// A bad day of an operator: a backup, a mistake, a crash, and going back to before the mistake.
+#[test]
+#[ignore = "needs psql"]
+fn a_mistake_can_be_undone_from_a_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, backup) = (dir.path().join("data"), dir.path().join("backup"));
+    let server = Server::start(poneglyph().args(["--shards", "5"]).arg(&data));
+    server.sql(&examples("Start it", "sql"));
+    pay(&server, 10);
+    let make_backup = format!("BACKUP TO '{}'", backup.display());
+    let first = server.sql(&make_backup);
+    pay(&server, 10);
+    let good = server.sql(BALANCES);
+    assert_eq!(good, "Alice|1530\nthe shop|970");
+    // The backup only knows times that it has seen, so there has to be one after the mistake.
+    let time = server.sql("SELECT now()");
+    std::thread::sleep(Duration::from_millis(10));
+    server.sql("UPDATE accounts SET balance = 0");
+    server.kill();
+    let server = Server::open(&data);
+    assert_ne!(server.sql(WRONG), "");
+    let second = server.sql(&make_backup);
+    assert!(second > first, "{first} and {second}");
+    server.kill();
+
+    let restore = |args: &[&str], name: &str| {
+        let new = dir.path().join(name);
+        succeed(
+            poneglyph()
+                .arg("--restore")
+                .arg(&backup)
+                .args(args)
+                .arg(&new),
+        );
+        Server::open(&new)
+    };
+    let all = restore(&[], "all");
+    assert_eq!(all.sql(BALANCES), "Alice|0\nthe shop|0");
+    let before = restore(&["--until", &time], "before");
+    assert_eq!(before.sql(BALANCES), good);
+    assert_eq!(before.sql(WRONG), "");
+    pay(&before, 1);
+    assert_eq!(before.sql(BALANCES), "Alice|1529\nthe shop|971");
+}
+
+/// The nodes of a database, all on this machine.
+struct Cluster {
+    dir: TempDir,
+    nodes: Vec<Option<Server>>,
+}
+
+impl Cluster {
+    fn new(count: usize, options: &[&str]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        // The file needs the ports before the nodes run. All are held until each is known.
+        let held: Vec<_> = (0..count)
+            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let addresses = held.iter().map(|l| l.local_addr().unwrap().to_string());
+        let addresses = addresses.collect::<Vec<_>>().join(",");
+        drop(held);
+        let mut cluster = Self {
+            dir,
+            nodes: Vec::new(),
+        };
+        let mut make = poneglyph();
+        make.arg("--new-cluster").arg(cluster.file());
+        succeed(make.args(["--nodes", &addresses]).args(options));
+        // A node is only ready once it has reached the first one, so all have to start together.
+        let starting = (0..count).map(|node| cluster.command(node, &["--create"]));
+        let starting = starting.collect::<Vec<_>>().into_iter();
+        let starting =
+            starting.map(|mut command| std::thread::spawn(move || Server::start(&mut command)));
+        let starting: Vec<_> = starting.collect();
+        for node in starting {
+            cluster.nodes.push(Some(node.join().unwrap()));
+        }
+        cluster
+    }
+
+    fn file(&self) -> PathBuf {
+        self.dir.path().join("cluster.txt")
+    }
+
+    fn command(&self, node: usize, options: &[&str]) -> Command {
+        let mut command = poneglyph();
+        command.arg("--cluster").arg(self.file());
+        command
+            .args(["--node", &(node + 1).to_string()])
+            .args(options);
+        command.arg(self.dir.path().join(format!("data{node}")));
+        let log = File::create(self.dir.path().join(format!("log{node}")));
+        command.stderr(log.unwrap());
+        command
+    }
+
+    fn node(&self, node: usize) -> &Server {
+        self.nodes[node].as_ref().unwrap()
+    }
+
+    fn kill(&mut self, node: usize) {
+        self.nodes[node] = None;
+    }
+
+    fn start(&mut self, node: usize) {
+        self.nodes[node] = Some(Server::start(&mut self.command(node, &[])));
+    }
+
+    fn operate(&self, options: &[&str]) -> String {
+        succeed(poneglyph().arg("--cluster").arg(self.file()).args(options))
+    }
+}
+
+#[test]
+#[ignore = "needs psql"]
+fn shards_move_between_nodes_while_clients_go_on() {
+    let mut cluster = Cluster::new(3, &["--shards", "6"]);
+    let places = cluster.operate(&["--show-shards"]);
+    assert_eq!(places, "node 1: 0-1\nnode 2: 2-3\nnode 3: 4-5\n");
+    let script = examples("Start it", "sql");
+    cluster.node(1).sql(&script);
+    std::thread::scope(|scope| {
+        let paying = scope.spawn(|| pay(cluster.node(0), 200));
+        for (shard, to) in [("4", "2"), ("5", "1"), ("2", "1")] {
+            let said = cluster.operate(&["--move-shard", shard, "--to", to]);
+            assert_eq!(said, format!("shard {shard} is on node {to}\n"));
+        }
+        // A transaction can be hit by a move, and then psql stops at the error.
+        let _ = paying.join();
+    });
+    let start = Instant::now();
+    // The node that answers may hear of the last move a little later.
+    while cluster.operate(&["--show-shards"]) != "node 1: 0-2 5\nnode 2: 3-4\n" {
+        assert!(start.elapsed() < PATIENCE);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // The third node has nothing left, so nobody misses it.
+    cluster.kill(2);
+    for node in [0, 1] {
+        assert_eq!(cluster.node(node).sql_soon(WRONG), "");
+        assert_eq!(
+            cluster
+                .node(node)
+                .sql_soon("SELECT sum(balance) FROM accounts"),
+            "2500"
+        );
+    }
+    let mut wrong = poneglyph();
+    wrong.arg("--cluster").arg(cluster.file());
+    let wrong = wrong.args(["--move-shard", "6", "--to", "1"]).output();
+    let wrong = wrong.unwrap();
+    assert_eq!(wrong.status.code(), Some(1));
+    assert!(!wrong.stderr.is_empty());
+}
+
+#[test]
+#[ignore = "needs psql"]
+fn any_node_can_be_lost_if_there_are_copies() {
+    let mut cluster = Cluster::new(3, &["--shards", "4", "--copies", "3"]);
+    // The copies of each shard first have to choose a leader. The script itself can't be sent twice,
+    // because its tables are made at once.
+    let node = cluster.node(0);
+    node.sql_soon("CREATE TABLE IF NOT EXISTS ready (id int PRIMARY KEY)");
+    node.sql_soon("SELECT count(*) FROM ready");
+    node.sql(&examples("Start it", "sql"));
+    let change = "UPDATE accounts SET balance = balance + 1 WHERE name = 'Alice' RETURNING balance";
+    let mut balance = 1_550;
+    for lost in 0..3 {
+        cluster.kill(lost);
+        for other in (0..3).filter(|node| *node != lost) {
+            // One that failed may still have been made, but never undone.
+            let found: i64 = cluster.node(other).sql_soon(change).parse().unwrap();
+            assert!(found > balance, "{found} after {balance}");
+            balance = found;
+        }
+        cluster.start(lost);
+        let read = "SELECT balance FROM accounts WHERE name = 'Alice'";
+        assert_eq!(cluster.node(lost).sql_soon(read), balance.to_string());
+    }
+}
+
+/// Each has a protocol implementation of its own, and does more than a statement at a time.
+#[test]
+#[ignore = "needs Python with the packages in requirements.txt"]
+fn drivers_of_python_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(
+        poneglyph()
+            .args(["--shards", "3"])
+            .arg(dir.path().join("db")),
+    );
+    let python = std::env::var("PONEGLYPH_TEST_PYTHON").unwrap_or("python3".into());
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/end_to_end/drivers.py");
+    let out = succeed(
+        Command::new(python)
+            .arg(script)
+            .arg(server.port.to_string()),
+    );
+    assert_eq!(
+        out.lines().filter(|line| line.ends_with(" works")).count(),
+        3,
+        "{out}"
+    );
+}
