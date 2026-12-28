@@ -754,6 +754,8 @@ impl Binder<'_> {
             ("current_database" | "current_catalog", 0) => text(super::catalog::DATABASE_NAME),
             ("current_schema", 0) => text("public"),
             ("current_user" | "session_user" | "user", 0) => text(super::USER),
+            // There are no such locks. Connection pools call this before they use a connection again.
+            ("pg_advisory_unlock_all", 0) => text(""),
             _ => Err(no_function()),
         }
     }

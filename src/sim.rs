@@ -19,7 +19,7 @@ use crate::log::{Log, LogIdentity};
 use crate::numbers::{AttemptNumber, Lsn, RowPlace, ShardCount, StepNumber, TableNumber, Time};
 use crate::pace::Pace;
 use crate::question::Ask;
-use crate::record::{Attempt, Entry, Key, Record};
+use crate::record::{Attempt, Entry, Key, LoggedWrite, Record};
 use crate::shard::{Input, Output, PeerMessage, Scope, Shard};
 use crate::sql::catalog::{decode_row, encode_row};
 use crate::sql::change::Step;
@@ -1526,7 +1526,10 @@ fn a_forgotten_attempt_is_not_mistaken_for_a_later_one() {
 #[test]
 fn a_hold_in_the_log_of_an_older_version_is_called_off() {
     let mut c = Cluster::new(1, 2);
-    let parts = [insert(0, 1, 10), insert(1, 1, 10)];
+    let part = |shard: usize| LoggedWrite::InsertRow {
+        key: row_key(shard, 1),
+        value: numbers(&[shard as i64, 1, 10]),
+    };
     let hold = AttemptNumber::of_record(c.shards[0].position().next_lsn);
     let attempt = Attempt {
         coordinator: ShardId(0),
@@ -1535,12 +1538,12 @@ fn a_hold_in_the_log_of_an_older_version_is_called_off() {
     let records = [
         Record::Prepared {
             participants: vec![ShardId(1)],
-            writes: vec![parts[0].clone()],
+            writes: vec![part(0)],
         },
         Record::Held {
             attempt,
             prepared_at: Time::new(5_000),
-            writes: vec![parts[1].clone()],
+            writes: vec![part(1)],
         },
     ];
     for (i, record) in records.into_iter().enumerate() {
@@ -1563,7 +1566,7 @@ fn a_hold_in_the_log_of_an_older_version_is_called_off() {
         assert_eq!(shard.state().row(&row_key(i, 1)).unwrap(), None);
     }
     // A new attempt has another number.
-    c.submit(all_of(parts));
+    c.submit(all_of([insert(0, 1, 10), insert(1, 1, 10)]));
     c.drain();
     c.check_settled();
     assert_eq!(c.shards[0].state().committed(hold).unwrap(), None);
