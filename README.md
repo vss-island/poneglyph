@@ -75,7 +75,7 @@ after another, and start the new one with `--create`. It has no shards until you
 - **Without `--create`, a node never starts empty.** If its disk wasn't mounted, that would look like a
   new node, and its money would seem to be gone.
 - **Never run a node twice.** The other nodes remember the newest start of each node, and refuse older
-  copies and nodes that were created a second time. Those then stop. But a copy that can't reach any
+  copies and nodes that were created a second time. Those then stop, and can't be started again. But a copy that can't reach any
   other node doesn't find out, and still answers clients on its own machine.
 - **Let only the nodes reach the port for nodes,** for example with a firewall. Strangers can't read or
   change anything there, but they can keep nodes from connecting again.

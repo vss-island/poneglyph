@@ -613,6 +613,13 @@ fn own_node_file(
         (Some(file), Some((_, own, _))) if file.node != *own => {
             format!("{place} belongs to node {}, not to node {own}", file.node)
         }
+        (Some(file), Some(_)) if file.is_refused => {
+            format!(
+                "another node has said that {place} isn't the newest directory of node {}, so what it \
+                 has can't be used",
+                file.node
+            )
+        }
         (Some(file), Some((cluster, ..)))
             if file
                 .shards

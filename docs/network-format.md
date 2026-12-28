@@ -43,6 +43,7 @@ It is in the directory of a node, next to the logs of its shards. Integers are l
 | 40 | its last start |
 | 2 | number of its shards |
 | 26 or more for each shard | see below |
+| 1 | 1 if another node has refused this one because these are not its newest files, otherwise 0 |
 | 2 | number of shards that have left this node |
 | 10 for each of them | the shard (2) and the epoch that it had after that (8) |
 | 2 | number of other nodes that it has met |
@@ -64,7 +65,7 @@ and a random number made for this start (16).
 
 With copies, the epoch here doesn't count. The epochs of the frames are the terms of Raft then, and the node
 has a [vote file](log-format.md#the-vote-file) for the shard. Version 2 of the file, from before there were
-copies, ends each shard after the epoch. It can still be read.
+copies, ends each shard after the epoch, and doesn't say whether the node was refused. It can still be read.
 
 A node takes a shard only if the epoch is higher than all that it has had. So a node that was cut off for
 a while can't bring back what it once gave away.
@@ -87,10 +88,11 @@ accept the other one, or why not. They refuse
 - another cluster, or a node that isn't in their cluster file,
 - a clock that differs from theirs by more than ten seconds,
 - a node with a shard that they have themselves or that they know on a third node, with the same epoch,
-- a node that names other nodes with the copies of a shard than they do, because then two leaders could each
+- a node that names other nodes with the copies of a shard than they do, or that should have one and doesn't, because then two leaders could each
   count a majority,
 - a node that was created again, or a copy that isn't the newest start of the node that they know. They
-  write down each new start before they accept it. The one that is refused stops its shards.
+  write down each new start before they accept it. The one that is refused stops its shards, and writes
+  down that it can't be started again. Otherwise its count would become higher than the one they know.
 
 At most 64 connections at a time may be at this stage. More of them wait. So a stranger can keep nodes from
 connecting again, but can't use up the memory or files of a node. Let only the nodes reach the port.

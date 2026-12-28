@@ -225,8 +225,8 @@ impl Local {
             let is_single = |shards: &[(ShardId, u64)]| shards.iter().any(|(s, _)| s == shard);
             match (nodes(&own_copies), nodes(&hello.copies)) {
                 (Some(own), Some(other)) => own != other,
-                (Some(_), None) => is_single(&hello.shards),
-                (None, Some(_)) => is_single(&own),
+                (Some(copies), None) => copies.contains(&node) || is_single(&hello.shards),
+                (None, Some(copies)) => copies.contains(&self.node) || is_single(&own),
                 (None, None) => false,
             }
         };
@@ -404,6 +404,13 @@ async fn greet(
     if let Err(Refusal::NotTheNode(reason)) = &theirs {
         // The real one may be running, and then its shards must not run here too.
         local.places.stop(reason);
+        let refused = local.file.change(|file| {
+            file.is_refused = true;
+            Ok(())
+        });
+        if let Err(e) = refused {
+            eprintln!("can't write the file NODE: {e}");
+        }
     }
     verdict.and(theirs).map_err(|e| refuse(e.reason()))?;
     if hello.node != OPERATOR {
@@ -662,6 +669,12 @@ mod tests {
             h.shards = vec![(ShardId(0), 1)];
         };
         assert!(answer(&local, &hello(&alone)).await.is_err());
+        // It should have a copy, but doesn't know that.
+        let none = |h: &mut Hello| {
+            h.copies.clear();
+            h.shards.clear();
+        };
+        assert!(answer(&local, &hello(&none)).await.is_err());
         local.file.read().shards.clear();
         local.file.read().known.clear();
 

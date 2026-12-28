@@ -906,16 +906,19 @@ async fn a_copy_of_a_node_and_a_node_made_again_are_refused() {
             "node 1 was created a second time",
         ),
     ] {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_poneglyph"));
-        command
-            .args(["--listen", "127.0.0.1:0", "--node-listen", "127.0.0.1:0"])
-            .args(["--node", "1", "--cluster"])
-            .arg(servers.cluster_file(0))
-            .args(option)
-            .arg(data)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut process = command.spawn().unwrap();
+        let start = |option: Option<&str>| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_poneglyph"));
+            command
+                .args(["--listen", "127.0.0.1:0", "--node-listen", "127.0.0.1:0"])
+                .args(["--node", "1", "--cluster"])
+                .arg(servers.cluster_file(0))
+                .args(option)
+                .arg(data)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            command.spawn().unwrap()
+        };
+        let mut process = start(option);
         let errors = BufReader::new(process.stderr.take().unwrap());
         let first = errors.lines().next().unwrap().unwrap();
         assert!(first.contains(reason), "{first}");
@@ -938,6 +941,13 @@ async fn a_copy_of_a_node_and_a_node_made_again_are_refused() {
         }
         process.kill().unwrap();
         process.wait().unwrap();
+        // Each start counts, so without a note of that, the others would accept it at some point.
+        let mut process = start(None);
+        let errors = BufReader::new(process.stderr.take().unwrap());
+        let first = errors.lines().next().unwrap().unwrap();
+        let _ = process.kill();
+        process.wait().unwrap();
+        assert!(first.contains("isn't the newest directory"), "{first}");
     }
     let sum = "SELECT sum(balance), max(balance) FROM accounts";
     let two = servers.connect(1).await;

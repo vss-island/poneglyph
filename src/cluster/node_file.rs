@@ -60,6 +60,9 @@ pub(crate) struct NodeFile {
     /// The epochs with which other nodes got shards that used to be here. A node that has been away
     /// since before that may still offer an older copy.
     pub left: BTreeMap<ShardId, u64>,
+    /// Set once another node has said that these are not the newest files of this node. They never get
+    /// newer, but each start counts, so the others would accept them at some point.
+    pub is_refused: bool,
     /// The other nodes that this one has met.
     pub known: BTreeMap<u16, Start>,
 }
@@ -132,6 +135,7 @@ impl NodeFile {
             start,
             shards: shards.collect(),
             left: BTreeMap::new(),
+            is_refused: false,
             known: BTreeMap::new(),
         })
     }
@@ -228,6 +232,7 @@ impl NodeFile {
                 out.extend(node.to_le_bytes());
             }
         }
+        out.push(self.is_refused.into());
         out.extend((self.left.len() as u16).to_le_bytes());
         for (shard, epoch) in &self.left {
             out.extend(shard.0.to_le_bytes());
@@ -264,6 +269,14 @@ impl NodeFile {
         let start = take_start(input)?;
         let shards = (0..take_u16(input)?).map(|_| take_holding(input, version));
         let shards = shards.collect::<Option<_>>()?;
+        let is_refused = match version {
+            OLD_VERSION => false,
+            _ => match take(input)? {
+                [0] => false,
+                [1] => true,
+                _ => return None,
+            },
+        };
         let left = (0..take_u16(input)?)
             .map(|_| Some((ShardId(take_u16(input)?), u64::from_le_bytes(take(input)?))));
         let left = left.collect::<Option<_>>()?;
@@ -274,6 +287,7 @@ impl NodeFile {
             start,
             shards,
             left,
+            is_refused,
             known,
         })
     }
@@ -398,9 +412,10 @@ mod tests {
         let mut file = NodeFile::new(3, vec![(ShardId(5), Vec::new())]).unwrap();
         file.left.insert(ShardId(9), 7);
         let mut bytes = file.encode();
-        // Behind the magic, version, number, start, count and the one shard.
-        let copies = 8 + 4 + 2 + 40 + 2 + 24;
-        bytes.drain(copies..copies + 2);
+        // Behind the magic, version, number, start, count and the one shard are the number of its copies
+        // and whether the node was refused.
+        let new = 8 + 4 + 2 + 40 + 2 + 24;
+        bytes.drain(new..new + 3);
         bytes[8] = 2;
         bytes.truncate(bytes.len() - 4);
         bytes.extend(crc32fast::hash(&bytes).to_le_bytes());
