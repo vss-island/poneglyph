@@ -22,6 +22,10 @@
 //! - **Copies come and go one at a time,** see [`Replica::change`]. A frame says who has them, and each copy
 //!   counts by the last such frame in its log, confirmed or not. A new copy only gets a vote of its own after
 //!   it has the frame with which it joined, and a node remembers its votes after its copy has gone.
+//! - **A copy whose files are damaged goes on with what is left.** It remembers how far its log went (`end.rs`), and
+//!   until it is there again, it neither elects somebody who may lack more nor wants to lead. Then nothing that it
+//!   has confirmed gets lost. `repair.rs` makes the files usable again. If a vote may be forgotten, the copy has to
+//!   start as a new one ([`Change::Rejoin`]).
 //!
 //! Taking over is the same as opening a shard after a crash: see [`Shard::recover`]. The term is the epoch
 //! of the frames.
@@ -29,17 +33,22 @@
 //! There are no threads, clocks or connections here. Whoever has a copy must bring it the messages of
 //! the others and call [`Replica::tick`] at regular intervals, and then [`Replica::run`].
 
+mod end;
 mod frames;
+mod repair;
 mod vote;
 
 use std::io;
 use std::mem;
+use std::sync::Arc;
 
 use raft::prelude::{ConfChangeSingle, ConfChangeType, ConfChangeV2, Entry, Message, MessageType};
 use raft::{Config, RawNode, StateRole};
 use serde::{Deserialize, Serialize};
 
+use self::end::End;
 use self::frames::Frames;
+pub(crate) use self::repair::{Files, Remedy, forget_log};
 pub(crate) use self::vote::{Members, Vote, VoteFile};
 use crate::log::{Chain, Log, LogIdentity, MAX_PAYLOAD};
 use crate::numbers::Time;
@@ -61,9 +70,14 @@ const MAX_ON_THE_WAY: usize = 4;
 /// to wait for it.
 const MAX_MISSING: u64 = 64;
 
-/// Opens the directory of the store again and again.
-pub(crate) type OpenDirectory = Box<dyn Fn() -> io::Result<Box<dyn Directory>> + Send>;
+/// The context of a message with which a copy says that it doesn't have frames any more that it had
+/// confirmed. Raft has no such message.
+const LOST: &[u8] = b"lost";
 
+/// Opens the directory of the store again and again.
+pub(crate) type OpenDirectory = Arc<dyn Fn() -> io::Result<Box<dyn Directory>> + Send + Sync>;
+
+#[derive(Clone)]
 pub(crate) struct Settings {
     pub identity: LogIdentity,
     /// The number of this copy, from 1.
@@ -87,6 +101,11 @@ pub(crate) enum Change {
     Leave { node: u16, instead: Option<u16> },
     /// This node leads.
     Lead(u16),
+    /// The copy of this node has lost what it needs to take part, so it starts again as if the node had just
+    /// joined. The same condition holds as for `Join`. Whoever asks must know that a majority has agreed to
+    /// this after the loss, so it only counts if a later frame than `after` says so. If that is `None`, there
+    /// will be a new one.
+    Rejoin { node: u16, after: Option<u64> },
 }
 
 /// How far a [`Change`] is.
@@ -126,6 +145,8 @@ pub(crate) struct Replica<S: Storage, T> {
     batches: u64,
     /// Those that Raft counts.
     copies: Copies,
+    /// Messages about lost frames that have to be sent.
+    lost: Vec<Message>,
 }
 
 enum Role<T> {
@@ -187,8 +208,9 @@ fn corrupt(e: raft::Error) -> StorageError {
 }
 
 impl<S: Storage, T> Replica<S, T> {
-    /// Opens the files of a copy. It follows until it hears of the others.
-    pub fn open(
+    /// Opens the files of a copy. It follows until it hears of the others. Use [`Files::open`], which can
+    /// also repair them.
+    fn open(
         settings: Settings,
         storage: S,
         vote: VoteFile,
@@ -199,6 +221,8 @@ impl<S: Storage, T> Replica<S, T> {
         let frames = Frames::open(storage, identity, position, vote)?;
         let copies = frames.copies().clone();
         let confirmed = frames.confirmed();
+        let voters = copies.voters.iter().map(|n| u64::from(*n));
+        let is_alone = voters.eq([settings.id]);
         let (min, max) = match settings.patience {
             Some(ticks) => (ticks, ticks + 1),
             None => (PATIENCE, 2 * PATIENCE),
@@ -221,13 +245,10 @@ impl<S: Storage, T> Replica<S, T> {
         };
         let logger = slog::Logger::root(slog::Discard, slog::o!());
         let mut raft = RawNode::new(&config, frames, &logger).map_err(corrupt)?;
-        if copies
-            .voters
-            .iter()
-            .map(|n| u64::from(*n))
-            .eq([settings.id])
-        {
-            raft.campaign().map_err(corrupt)?; // There is nobody to wait for.
+        if is_alone {
+            // There is nobody to wait for. If something was lost, nobody else can have it. Its first frame
+            // has a later term, so then that no longer counts.
+            raft.campaign().map_err(corrupt)?;
         }
         Ok(Self {
             raft,
@@ -240,6 +261,7 @@ impl<S: Storage, T> Replica<S, T> {
             confirmed,
             batches: 0,
             copies,
+            lost: Vec::new(),
         })
     }
 
@@ -260,19 +282,29 @@ impl<S: Storage, T> Replica<S, T> {
     /// Takes a message of another copy. They can get lost, arrive twice or overtake each other.
     ///
     /// After an error the copy must be dropped.
-    pub fn receive(&mut self, message: Message) -> Result<(), StorageError> {
-        // A leader only calls frames confirmed that this copy has told it are on disk. If one is
-        // missing, the log was damaged since, and Raft would panic.
-        let last = self.raft.raft.raft_log.last_index();
-        if message.get_msg_type() == MessageType::MsgHeartbeat
-            && message.term >= self.raft.raft.term
-            && message.commit > last
-        {
-            return Err(StorageError::Corrupt(format!(
-                "the log ends with frame {last}, but this copy has confirmed frame {}",
-                message.commit
-            )));
+    pub fn receive(&mut self, mut message: Message) -> Result<(), StorageError> {
+        if message.context == LOST {
+            self.send_again(&message);
+            return Ok(());
         }
+        let last = self.raft.raft.raft_log.last_index();
+        let is_from_leader = message.get_msg_type() == MessageType::MsgHeartbeat
+            && message.term >= self.raft.raft.term;
+        // A leader only calls frames confirmed that this copy has told it are on disk. If one is missing,
+        // the log was damaged since. Raft would panic, because it doesn't expect that.
+        if is_from_leader && message.commit > last {
+            self.raft.mut_store().set_lost(End {
+                term: message.term,
+                frames: message.commit,
+            })?;
+            message.commit = last;
+        }
+        // One that has lost frames goes on as if it had them, and only elects those who do.
+        let lost = self.raft.store().lost();
+        let end = End {
+            term: message.log_term,
+            frames: message.index,
+        };
         // A new copy doesn't have what an earlier one on this node may have confirmed. A candidate that
         // lacks that too must not win because of it. The frame with which the node joined is later than
         // that. Whoever has it can't have missed the end of the earlier copy.
@@ -281,8 +313,10 @@ impl<S: Storage, T> Replica<S, T> {
             MessageType::MsgRequestPreVote,
             MessageType::MsgTimeoutNow,
         ];
+        let once_had = lost.map_or(last, |lost| lost.frames.max(last));
+        let is_new = once_had < self.raft.store().confirmed_members().since;
         if elects.contains(&message.get_msg_type())
-            && last < self.raft.store().confirmed_members().since
+            && (is_new || lost.is_some_and(|lost| end < lost))
         {
             return Ok(());
         }
@@ -290,8 +324,43 @@ impl<S: Storage, T> Replica<S, T> {
             return Ok(()); // The leader gives up soon, and may ask again.
         }
         // It may be too old, or from somebody who isn't a copy. Then there is nothing to do.
+        let leader = message.from;
         let _ = self.raft.step(message);
+        if is_from_leader && self.raft.store().lost().is_some() {
+            let raft = &self.raft.raft;
+            let mut message = Message {
+                from: raft.id,
+                to: leader,
+                term: raft.term,
+                reject: true,
+                reject_hint: raft.raft_log.last_index(),
+                context: LOST.into(),
+                ..Message::default()
+            };
+            message.set_msg_type(MessageType::MsgAppendResponse);
+            self.lost.push(message);
+        }
         Ok(())
+    }
+
+    /// Another copy says that it has lost frames that this leader may count on. Raft would take that for an
+    /// old message, and never send them again. What is confirmed stays confirmed, because the other
+    /// copy only elects somebody who has it.
+    fn send_again(&mut self, message: &Message) {
+        let raft = &mut self.raft.raft;
+        if raft.state != StateRole::Leader || raft.term != message.term {
+            return;
+        }
+        let Some(progress) = raft.mut_prs().get_mut(message.from) else {
+            return;
+        };
+        // Otherwise the leader knows it already.
+        if progress.matched > message.reject_hint {
+            progress.matched = 0;
+            progress.become_probe();
+            progress.next_idx = message.reject_hint + 1;
+            raft.send_append(message.from);
+        }
     }
 
     /// The shard, if this copy leads and nothing waits to be confirmed. It may only be used to read and
@@ -355,6 +424,25 @@ impl<S: Storage, T> Replica<S, T> {
                     let detail = format!("node {node} should have a copy already");
                     return Ok(Progress::Impossible(detail));
                 }
+                copies.joining.push(node);
+            }
+            Change::Rejoin { node, after } => {
+                if !copies.has(node) || node == own {
+                    let detail = format!("node {node} has no copy that could start again");
+                    return Ok(Progress::Impossible(detail));
+                }
+                if copies.joining.contains(&node)
+                    && after.is_some_and(|after| self.members().since > after)
+                {
+                    // Raft may still count on what the copy had before.
+                    if let Some(progress) = self.raft.raft.mut_prs().get_mut(node.into()) {
+                        progress.matched = 0;
+                        progress.become_probe();
+                    }
+                    return Ok(Progress::Done);
+                }
+                copies.voters.retain(|n| *n != node);
+                copies.joining.retain(|n| *n != node);
                 copies.joining.push(node);
             }
             Change::Vote(node) => {
@@ -471,6 +559,7 @@ impl<S: Storage, T> Replica<S, T> {
     /// copies.
     pub fn run(&mut self, mut send: impl FnMut(Message)) -> Result<Vec<Event<T>>, StorageError> {
         let mut events = Vec::new();
+        self.lost.drain(..).for_each(&mut send);
         loop {
             if let Some(failure) = self.raft.store().take_failure() {
                 return Err(failure);
@@ -482,7 +571,11 @@ impl<S: Storage, T> Replica<S, T> {
             let mut ready = self.raft.ready();
             // A leader sends new entries before it writes them, so that all copies do that at the same
             // time. These messages promise nothing about its own disk.
-            ready.take_messages().into_iter().for_each(&mut send);
+            // One that has lost frames can't have the vote of everybody, because its own would not count.
+            let has_lost = self.raft.store().lost().is_some();
+            let messages = ready.take_messages().into_iter();
+            let messages = messages.filter(|message| !(has_lost && asks_for_votes(message)));
+            messages.for_each(&mut send);
             let confirmations = ready.take_read_states();
             if let Some(state) = ready.hs() {
                 let vote = Vote {
@@ -499,7 +592,9 @@ impl<S: Storage, T> Replica<S, T> {
                 self.count(copies)?;
             }
             let promises = ready.take_persisted_messages();
-            promises.into_iter().for_each(&mut send);
+            let promises = promises.into_iter();
+            let promises = promises.filter(|message| !(has_lost && asks_for_votes(message)));
+            promises.for_each(&mut send);
             let mut confirmed = ready.take_committed_entries();
             let mut rest = self.raft.advance_append(ready);
             rest.take_messages().into_iter().for_each(&mut send);
@@ -647,6 +742,26 @@ impl<S: Storage, T> Replica<S, T> {
         shard.maintain()
     }
 
+    /// Fails if a read has found that the store is damaged, and other copies can do the work until this one
+    /// is repaired. Without them, it goes on with what can still be read.
+    pub fn check_store(&self) -> Result<(), StorageError> {
+        let state = match &self.role {
+            Role::Follows { state, .. } => state,
+            Role::Leads { shard, .. } => shard.state(),
+            Role::Between => return Ok(()),
+        };
+        if state.is_damaged() && self.has_others() {
+            return Err(StorageError::Corrupt("its store is damaged".into()));
+        }
+        Ok(())
+    }
+
+    /// Whether other copies count, too.
+    pub fn has_others(&self) -> bool {
+        let voters = &self.copies.voters;
+        voters.iter().any(|n| u64::from(*n) != self.settings.id)
+    }
+
     /// Whether there is work that can be done while nothing else is waiting.
     pub fn has_work(&self) -> bool {
         match &self.role {
@@ -670,6 +785,12 @@ impl<S: Storage, T> Replica<S, T> {
         self.shard().expect("it leads and has time").read_on(pace);
     }
 
+    /// Whether frames are missing that this copy once had.
+    #[cfg(test)]
+    pub fn has_lost(&self) -> bool {
+        self.raft.store().lost().is_some()
+    }
+
     #[cfg(test)]
     pub fn confirmed(&self) -> u64 {
         self.confirmed
@@ -682,8 +803,8 @@ impl<S: Storage, T> Replica<S, T> {
     }
 
     #[cfg(test)]
-    pub fn frame(&self, index: u64) -> Vec<u8> {
-        self.raft.store().frame(index).unwrap()
+    pub fn frame(&self, index: u64) -> Result<Vec<u8>, StorageError> {
+        self.raft.store().frame(index)
     }
 
     #[cfg(test)]
@@ -691,6 +812,11 @@ impl<S: Storage, T> Replica<S, T> {
         let vote = self.raft.store().vote();
         (vote.term, vote.to)
     }
+}
+
+fn asks_for_votes(message: &Message) -> bool {
+    let kind = message.get_msg_type();
+    [MessageType::MsgRequestVote, MessageType::MsgRequestPreVote].contains(&kind)
 }
 
 /// Adds a frame to the state. The store writes some of it to disk now and then.

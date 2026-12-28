@@ -149,6 +149,11 @@ impl State {
         Ok((state, Some(checkpoint.position)))
     }
 
+    /// Whether a read has found that the store is damaged.
+    pub fn is_damaged(&self) -> bool {
+        self.store.is_damaged()
+    }
+
     /// Everything that is not in the store as entries: the ceiling, the numbers of attempts, the tables
     /// and the logged holds.
     fn extra(&self) -> Vec<u8> {

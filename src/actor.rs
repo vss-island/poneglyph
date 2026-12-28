@@ -27,7 +27,7 @@ use crate::log::LogPosition;
 use crate::numbers::{ShardCount, Time};
 use crate::pace::Pace;
 use crate::question::{Answer, Ask, Question, ReadFailure, Tables};
-use crate::replica::{Change, Members};
+use crate::replica::{Change, Members, Remedy};
 use crate::shard::{CommitResult, Input, Output, PeerMessage, READING_TIME, Shard, is_too_large};
 use crate::storage::{Storage, StorageError};
 use crate::types::{Reject, ShardId, Transaction};
@@ -94,6 +94,8 @@ struct Place {
     epoch: u64,
     /// Why it stopped, if it was on this node. Set just before its clients notice.
     failure: Option<String>,
+    /// What this node can do about the failure of its copy.
+    remedy: Option<Remedy>,
     /// The mailbox of the copy on this node, if there are others on other nodes. Then the shard is where
     /// the leader is.
     copy: Option<Sender<Mail>>,
@@ -603,6 +605,7 @@ impl ActorSystem {
             is_running: false,
             epoch: 0,
             failure: None,
+            remedy: None,
             copy: None,
             members: None,
         });
@@ -664,6 +667,7 @@ impl ActorSystem {
             is_running: true,
             epoch,
             failure: None,
+            remedy: None,
             copy: None,
             members: None,
         };

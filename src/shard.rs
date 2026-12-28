@@ -1241,7 +1241,6 @@ impl<S: Storage, T> Shard<S, T> {
         self.log.position()
     }
 
-    #[cfg(test)]
     pub fn state(&self) -> &State {
         &self.state
     }

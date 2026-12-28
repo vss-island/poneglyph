@@ -39,7 +39,8 @@ pub(crate) trait Storage {
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
     /// Adds bytes at the end. They may be lost or torn by a crash until `sync` returns.
     fn append(&mut self, bytes: &[u8]) -> io::Result<()>;
-    /// Writes bytes again that are already there, so that the next `sync` writes them too.
+    /// Writes bytes where there are already as many. If they are the same as before, this makes the next
+    /// `sync` write them again.
     fn rewrite(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()>;
     fn sync(&mut self) -> io::Result<()>;
     fn truncate(&mut self, len: u64) -> io::Result<()>;
@@ -128,7 +129,10 @@ impl Directory for FsDirectory {
     }
 
     fn open(&self, name: &str) -> io::Result<StoredFile> {
-        Ok(Box::new(File::open(self.0.join(name))?))
+        let mut options = OpenOptions::new();
+        Ok(Box::new(
+            options.read(true).write(true).open(self.0.join(name))?,
+        ))
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
