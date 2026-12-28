@@ -155,6 +155,12 @@ fn a_script_is_one_transaction_unless_it_says_otherwise() {
 fn changes_of_one_row_become_one_write() {
     let mut client = Client::new();
     client.ok("BEGIN; UPDATE t SET n = 11 WHERE id = 1; UPDATE t SET n = n + 1 WHERE id = 1");
+    let [Write::Update { steps, .. }] = &*client.open().writes.writes else {
+        panic!("{:?}", client.open().writes);
+    };
+    assert_eq!(steps, &[0, 1]);
+    // Now the client has seen the row, so it must still be the same one at the commit.
+    assert_eq!(client.rows(), "1 12, 2 20, 3 30");
     let [
         Write::ChangeRow {
             expected, value, ..

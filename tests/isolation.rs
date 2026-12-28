@@ -22,6 +22,8 @@ enum Step {
     Read,
     /// Adds to the value of a row.
     Add(i64, i64),
+    /// The same, and shows the new row to the client.
+    AddAndShow(i64, i64),
     /// Takes from the value of a row, if there is enough.
     Take(i64, i64),
     Insert(i64, i64),
@@ -39,6 +41,7 @@ impl Step {
         match self {
             Read => "SELECT id, n FROM t ORDER BY id".into(),
             Add(id, n) => format!("UPDATE t SET n = n + {n} WHERE id = {id}"),
+            AddAndShow(id, n) => format!("{} RETURNING id, n", Add(id, n).sql()),
             Take(id, n) => format!("UPDATE t SET n = n - {n} WHERE id = {id} AND n >= {n}"),
             Insert(id, n) => format!("INSERT INTO t VALUES ({id}, {n})"),
             Delete(id) => format!("DELETE FROM t WHERE id = {id}"),
@@ -62,19 +65,29 @@ enum Answer {
 }
 
 /// A row that a transaction has written.
-#[derive(Clone, Copy)]
 struct Own {
     value: Option<i64>,
     expects: Expects,
 }
 
 /// What must be there at the commit.
-#[derive(Clone, Copy, PartialEq)]
 enum Expects {
     /// Inserted, so nothing.
     Nothing,
-    /// The row as it was then.
+    /// The row as it was then, because the client has seen what the transaction made of it.
     Version(u64),
+    /// Any row that all of these can change again. The version is the one that they have changed so far.
+    Changeable(u64, Vec<Step>),
+}
+
+/// What an UPDATE or DELETE makes of a row, or `None` if its condition doesn't hold.
+fn changed(step: Step, n: i64) -> Option<Option<i64>> {
+    match step {
+        Add(_, by) | AddAndShow(_, by) => Some(Some(n + by)),
+        Take(_, by) => (n >= by).then_some(Some(n - by)),
+        Delete(_) => Some(None),
+        _ => unreachable!("{step:?} is no such change"),
+    }
 }
 
 #[derive(Default)]
@@ -116,23 +129,42 @@ impl Model {
         rows
     }
 
-    fn write(&mut self, who: usize, id: i64, value: Option<i64>) {
-        let now = self.rows.get(&id).map(|(_, version)| *version);
-        let new = Own {
-            value,
-            expects: now.map_or(Expects::Nothing, Expects::Version),
+    /// The transaction has used what it made of this row, so now it needs exactly that version.
+    fn pin(&mut self, who: usize, id: i64) {
+        if let Some(own) = self.transactions[who].own.get_mut(&id)
+            && let Expects::Changeable(version, _) = own.expects
+        {
+            own.expects = Expects::Version(version);
+        }
+    }
+
+    /// An UPDATE or DELETE of one row, which keeps its key. Returns what comes out, if it was found.
+    fn change(&mut self, who: usize, id: i64, step: Step) -> Option<Option<i64>> {
+        let found = self.seen(who).get(&id).and_then(|n| changed(step, *n));
+        let Some(value) = found else {
+            // The condition could hold for another version.
+            self.pin(who, id);
+            return None;
         };
-        let own = self.transactions[who].own.entry(id).or_insert(new);
+        let version = self.rows.get(&id).map(|(_, version)| *version);
+        let own = self.transactions[who].own.entry(id).or_insert_with(|| Own {
+            value,
+            expects: Expects::Changeable(version.expect("it was found"), Vec::new()),
+        });
         own.value = value;
+        if let Expects::Changeable(_, steps) = &mut own.expects {
+            steps.push(step);
+        }
+        found
     }
 
     /// Returns false if the transaction itself has such a row already.
     fn insert(&mut self, who: usize, id: i64, n: i64) -> bool {
-        let new = Own {
+        self.pin(who, id);
+        let own = self.transactions[who].own.entry(id).or_insert(Own {
             value: None,
             expects: Expects::Nothing,
-        };
-        let own = self.transactions[who].own.entry(id).or_insert(new);
+        });
         if own.value.is_some() {
             return false;
         }
@@ -145,26 +177,31 @@ impl Model {
             return Answer::Error(vec![ABORTED]);
         }
         let seen = self.seen(who);
-        let mut change = |id, new: &dyn Fn(i64) -> Option<Option<i64>>| {
-            let new = seen.get(&id).and_then(|n| new(*n));
-            if let Some(value) = new {
-                self.write(who, id, value);
-            }
-            Answer::Changed(new.iter().count())
-        };
         match step {
-            Read => Answer::Rows(seen),
-            Add(id, by) => change(id, &|n| Some(Some(n + by))),
-            Take(id, by) => change(id, &|n| (n >= by).then_some(Some(n - by))),
-            Delete(id) => change(id, &|_| Some(None)),
+            Read => {
+                for id in 1..=4 {
+                    self.pin(who, id);
+                }
+                Answer::Rows(seen)
+            }
+            Add(id, _) | Take(id, _) | Delete(id) => {
+                Answer::Changed(self.change(who, id, step).iter().count())
+            }
+            AddAndShow(id, _) => {
+                let found = self.change(who, id, step).flatten();
+                self.pin(who, id);
+                Answer::Rows(found.map(|n| (id, n)).into_iter().collect())
+            }
             Insert(..) | Move(..) => {
                 let (to, n) = match step {
                     Insert(id, n) => (id, n),
                     Move(from, to) => {
-                        let Some(n) = seen.get(&from) else {
+                        let found = self.change(who, from, Delete(from));
+                        self.pin(who, from);
+                        if found.is_none() {
                             return Answer::Changed(0);
-                        };
-                        self.write(who, from, None);
+                        }
+                        let n = &seen[&from];
                         (to, *n)
                     }
                     _ => unreachable!(),
@@ -184,16 +221,29 @@ impl Model {
     }
 
     fn commit(&mut self, who: usize) -> Answer {
-        let Transaction { own, failed } = std::mem::take(&mut self.transactions[who]);
+        let Transaction { mut own, failed } = std::mem::take(&mut self.transactions[who]);
         if failed {
             return Answer::Changed(0);
         }
         let mut problems = Vec::new();
-        for (id, own) in &own {
-            let now = self.rows.get(id).map(|(_, version)| *version);
-            match (own.expects, now) {
-                (Expects::Nothing, Some(_)) => problems.push(DUPLICATE),
-                (Expects::Version(v), now) if now != Some(v) => problems.push(CONFLICT),
+        for (id, own) in &mut own {
+            let now = self.rows.get(id);
+            match &own.expects {
+                Expects::Nothing if now.is_some() => problems.push(DUPLICATE),
+                Expects::Version(v) if now.is_none_or(|(_, now)| now != v) => {
+                    problems.push(CONFLICT);
+                }
+                Expects::Changeable(_, steps) => {
+                    let start = now.map(|(n, _)| *n);
+                    // Outside, whether all worked so far, and inside, whether there still is a row.
+                    let end = steps
+                        .iter()
+                        .try_fold(start, |row, step| changed(*step, row?));
+                    match end {
+                        Some(value) => own.value = value,
+                        None => problems.push(CONFLICT),
+                    }
+                }
                 _ => {}
             }
         }
@@ -290,12 +340,15 @@ fn orders(a: usize, b: usize) -> Vec<Vec<usize>> {
     all
 }
 
-const TRANSACTIONS: [&[Step]; 10] = [
+const TRANSACTIONS: [&[Step]; 12] = [
     &[Read, Read, Commit],
     // A payment, which changes two rows.
     &[Take(1, 8), Add(2, 8), Commit],
     &[Take(2, 15), Add(1, 15), Commit],
     &[Add(1, 1), Read, Commit],
+    &[AddAndShow(2, 1), Add(1, 1), Commit],
+    // Each of these goes on with what the one before has made.
+    &[Add(1, 3), Take(1, 12), Delete(2), Commit],
     &[Add(1, 5), Add(2, 5), Rollback],
     &[Insert(3, 30), Read, Commit],
     &[Insert(3, 33), Delete(3), Commit],
@@ -333,12 +386,13 @@ fn three_random_transactions_in_random_orders() {
             for _ in 0..1 + rng.below(4) {
                 let id = 1 + rng.below(4) as i64;
                 let n = 1 + rng.below(15) as i64;
-                steps.push(match rng.below(7) {
+                steps.push(match rng.below(8) {
                     0 => Read,
                     1 | 2 => Add(id, n),
                     3 => Take(id, n),
                     4 => Insert(id, n),
                     5 => Delete(id),
+                    6 => AddAndShow(id, n),
                     // To another row, because one that stays isn't new.
                     _ => Move(id, id % 4 + 1),
                 });
@@ -365,12 +419,14 @@ fn only_the_condition_of_a_change_holds_at_the_commit() {
     let mut setup = Setup::new(2, false, 2);
     let unchecked: &[Step] = &[Read, Add(2, -15), Commit];
     let checked: &[Step] = &[Read, Take(2, 15), Commit];
-    // Both have looked before either of them writes.
-    let order = [0, 1, 0, 0, 1, 1];
-    for (steps, left) in [(unchecked, -10), (checked, 5)] {
-        setup.run(&[steps, steps], &order);
-        let found = setup.judge.run("SELECT n FROM t WHERE id = 2").unwrap();
-        assert_eq!(found.rows, [[Value::Int(left)]]);
+    // Both have looked before either of them writes. The second one changes the row after the first one has
+    // committed, or before that.
+    for order in [[0, 1, 0, 0, 1, 1], [0, 1, 0, 1, 0, 1]] {
+        for (steps, left) in [(unchecked, -10), (checked, 5)] {
+            setup.run(&[steps, steps], &order);
+            let found = setup.judge.run("SELECT n FROM t WHERE id = 2").unwrap();
+            assert_eq!(found.rows, [[Value::Int(left)]]);
+        }
     }
 }
 
