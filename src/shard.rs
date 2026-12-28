@@ -28,6 +28,28 @@
 //! After a crash, a coordinator aborts every hold it had not decided. A participant asks the
 //! coordinator about each hold it still has, and hears "aborted" unless the log says otherwise.
 //!
+//! # Lost messages
+//!
+//! Messages can get lost, arrive twice or overtake each other, and shards can restart one by one.
+//! [`Shard::remind`] is called now and then. It sends `Prepare` again to shards that have not voted,
+//! and asks again about holds of other shards. Repeats do no harm:
+//!
+//! - A participant that already holds its part votes yes again.
+//! - A `Prepare` that arrives after its attempt has ended makes a new hold only if the attempt was
+//!   aborted, because otherwise its writes are there already. The participant then asks about it
+//!   like about any other.
+//! - Only the coordinator's log says what the outcome is, and it never changes.
+//!
+//! # Refusals
+//!
+//! A client can see money arrive before the account's shard has heard that the transfer was
+//! committed. So a write that the shard would refuse for lack of money, or because the account
+//! doesn't exist, first waits for the holds of other shards on that account. Only those that were
+//! there when the transaction first reached the shard can matter. A coordinator remembers when that
+//! was. A participant waits for holds of earlier attempts. If there are later ones, it sends a new
+//! transaction back to start again, which puts it after them. It does so only once, so that new
+//! holds can't delay an answer forever.
+//!
 //! # Reads
 //!
 //! A client can have its answer before a participant has heard the decision. So a read first waits
@@ -69,12 +91,21 @@ pub(crate) enum No {
     StartAgain,
 }
 
+/// What a coordinator asks another shard to hold.
+#[derive(Clone, Debug)]
+pub(crate) struct Prepared {
+    /// The timestamp of the coordinator's record.
+    prepared_at: u64,
+    /// The shard has not voted on this transaction before, in this attempt or an earlier one.
+    is_first: bool,
+    part: Part,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum PeerMessage {
     Prepare {
         hold: Lsn,
-        prepared_at: u64,
-        part: Part,
+        prepared: Prepared,
     },
     Vote {
         hold: Lsn,
@@ -125,8 +156,14 @@ pub(crate) enum Input<T> {
         at: u64,
         message: PeerMessage,
     },
-    /// Another shard stopped and won't answer until the ledger is reopened.
+    /// Another shard stopped and won't answer until [`Input::PeerStarted`].
     PeerStopped(ShardId),
+    /// A shard that had stopped is back.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "needs shards in other processes")
+    )]
+    PeerStarted(ShardId),
 }
 
 #[derive(Debug)]
@@ -167,8 +204,10 @@ pub(crate) struct Shard<S, T> {
     /// Reads that wait, with the number of holds left.
     waiting_reads: HashMap<u64, (usize, ReadFn)>,
     next_read: u64,
-    /// Parts of other shards' attempts that wait, with the time those were prepared.
-    waiting_parts: BTreeMap<Attempt, (u64, Part)>,
+    /// Parts of other shards' attempts that wait.
+    waiting_parts: BTreeMap<Attempt, Prepared>,
+    /// Attempts that were waiting for a message at the last [`Shard::remind`].
+    overdue: BTreeSet<Attempt>,
     stopped_peers: HashSet<ShardId>,
     /// The highest timestamp this shard has used or received.
     clock: u64,
@@ -192,6 +231,11 @@ struct Pending<T> {
     repeated: Vec<(usize, usize)>,
     must_be_new: BTreeSet<usize>,
     votes: Votes,
+    /// The shards that have voted in this attempt or an earlier one.
+    voted: BTreeSet<ShardId>,
+    /// When the transaction was first refused for a reason that a hold may take away. Only holds
+    /// that were made up to then can matter.
+    in_doubt: Option<u64>,
 }
 
 #[derive(Default)]
@@ -278,7 +322,22 @@ impl<T> Pending<T> {
             repeated,
             must_be_new: transaction.must_be_new,
             votes: Votes::default(),
+            voted: BTreeSet::new(),
+            in_doubt: None,
         })
+    }
+
+    /// The writes that each shard has a part in.
+    fn parts(&self, shard_count: u16) -> BTreeMap<ShardId, Part> {
+        let mut parts = BTreeMap::<ShardId, Part>::new();
+        for (index, write) in &self.writes {
+            let shards: BTreeSet<_> = write.shards(shard_count).collect();
+            for shard in shards {
+                let part = parts.entry(shard).or_default();
+                part.push((*index, write.clone()));
+            }
+        }
+        parts
     }
 
     /// Leaves out writes that were already made, unless they had to be new.
@@ -341,6 +400,7 @@ impl<S: Storage, T> Shard<S, T> {
             waiting_reads: HashMap::new(),
             next_read: 0,
             waiting_parts: BTreeMap::new(),
+            overdue: BTreeSet::new(),
             stopped_peers: HashSet::new(),
         })
     }
@@ -384,6 +444,16 @@ impl<S: Storage, T> Shard<S, T> {
                     self.on_message(from, message)?;
                 }
                 Input::PeerStopped(peer) => self.on_peer_stopped(peer)?,
+                Input::PeerStarted(peer) => {
+                    self.stopped_peers.remove(&peer);
+                    let holds: Vec<Attempt> = self.state.holds().into_keys().collect();
+                    for attempt in holds {
+                        if attempt.coordinator == peer {
+                            let hold = attempt.lsn;
+                            self.send(peer, PeerMessage::Query { hold });
+                        }
+                    }
+                }
             }
         }
         self.flush()
@@ -453,41 +523,39 @@ impl<S: Storage, T> Shard<S, T> {
     /// Checks this shard's part and asks the others to check theirs.
     fn start(&mut self, mut pending: Pending<T>) -> Result<(), StorageError> {
         let (own_part, others, checked) = loop {
-            let mut parts = BTreeMap::<ShardId, Part>::new();
-            for (index, write) in &pending.writes {
-                let shards: BTreeSet<_> = write.shards(self.shard_count).collect();
-                for shard in shards {
-                    parts
-                        .entry(shard)
-                        .or_default()
-                        .push((*index, write.clone()));
-                }
-            }
+            let mut parts = pending.parts(self.shard_count);
             let own_part = parts.remove(&self.id).unwrap_or_default();
-            match self.state.check(&own_part)? {
+            let wait_for = match self.state.check(&own_part)? {
                 Ok(checked) if checked.duplicates.is_empty() => break (own_part, parts, checked),
                 Ok(checked) => {
                     if let Err(reject) = pending.leave_out(checked.duplicates) {
                         self.finish(pending, Err(reject));
                         return Ok(());
                     }
+                    continue;
                 }
                 Err(Problem::Rejected(_, reject)) => {
-                    self.finish(pending, Err(reject));
-                    return Ok(());
-                }
-                Err(Problem::HeldBy(other)) => {
-                    let coordinator = other.coordinator;
-                    if self.stopped_peers.contains(&coordinator) {
-                        let reject = Reject::ShardUnavailable(coordinator);
+                    let in_doubt = *pending.in_doubt.get_or_insert(self.clock);
+                    let holds = self.holds_behind(reject);
+                    let was_there =
+                        |a: &Attempt| self.state.hold(*a).expect("it is open").held_at <= in_doubt;
+                    let Some(hold) = holds.into_iter().rev().find(was_there) else {
                         self.finish(pending, Err(reject));
                         return Ok(());
-                    }
-                    let waiters = self.waiting.entry(other).or_default();
-                    waiters.push(Waiter::Commit(Box::new(pending)));
-                    return Ok(());
+                    };
+                    hold
                 }
+                Err(Problem::HeldBy(other)) => other,
+            };
+            let coordinator = wait_for.coordinator;
+            if self.stopped_peers.contains(&coordinator) {
+                let reject = Reject::ShardUnavailable(coordinator);
+                self.finish(pending, Err(reject));
+                return Ok(());
             }
+            let waiters = self.waiting.entry(wait_for).or_default();
+            waiters.push(Waiter::Commit(Box::new(pending)));
+            return Ok(());
         };
         if pending.writes.is_empty() {
             self.finish(pending, Ok(None));
@@ -514,12 +582,12 @@ impl<S: Storage, T> Shard<S, T> {
             writes,
         })?;
         for (shard, part) in others {
-            let message = PeerMessage::Prepare {
-                hold,
+            let prepared = Prepared {
                 prepared_at,
+                is_first: !pending.voted.contains(&shard),
                 part,
             };
-            self.send(shard, message);
+            self.send(shard, PeerMessage::Prepare { hold, prepared });
         }
         self.pending.insert(hold, pending);
         Ok(())
@@ -533,21 +601,18 @@ impl<S: Storage, T> Shard<S, T> {
 
     fn on_message(&mut self, from: ShardId, message: PeerMessage) -> Result<(), StorageError> {
         match message {
-            PeerMessage::Prepare {
-                hold,
-                prepared_at,
-                part,
-            } => {
+            PeerMessage::Prepare { hold, prepared } => {
                 let attempt = Attempt {
                     coordinator: from,
                     lsn: hold,
                 };
-                self.hold_part(attempt, prepared_at, part)?;
+                self.hold_part(attempt, prepared)?;
             }
             PeerMessage::Vote { hold, vote } => {
                 let Some(pending) = self.pending.get_mut(&hold) else {
-                    return Ok(()); // Already decided.
+                    return Ok(()); // Already decided. If the shard missed that, it will ask.
                 };
+                pending.voted.insert(from);
                 if pending.votes.missing.remove(&from) {
                     pending.votes.add(vote);
                     if pending.votes.missing.is_empty() {
@@ -581,43 +646,122 @@ impl<S: Storage, T> Shard<S, T> {
     }
 
     /// Holds this shard's part and votes, now or after an earlier attempt has ended.
-    fn hold_part(
-        &mut self,
-        attempt: Attempt,
-        prepared_at: u64,
-        part: Part,
-    ) -> Result<(), StorageError> {
-        let vote = match self.state.check(&part)? {
-            Ok(checked) => {
-                if checked.duplicates.is_empty() {
-                    self.write(Record::Held {
-                        attempt,
-                        prepared_at,
-                        writes: part.into_iter().map(|(_, w)| w).collect(),
-                    })?;
+    fn hold_part(&mut self, attempt: Attempt, prepared: Prepared) -> Result<(), StorageError> {
+        if self.waiting_parts.contains_key(&attempt) {
+            return Ok(()); // This is a repeat.
+        }
+        let vote = if self.state.hold(attempt).is_some() {
+            Ok(Checked {
+                duplicates: Vec::new(),
+                ledgers: self.state.ledgers(&prepared.part),
+            })
+        } else {
+            match self.state.check(&prepared.part)? {
+                Ok(checked) => {
+                    if checked.duplicates.is_empty() {
+                        self.write(Record::Held {
+                            attempt,
+                            prepared_at: prepared.prepared_at,
+                            writes: prepared.part.into_iter().map(|(_, w)| w).collect(),
+                        })?;
+                    }
+                    Ok(checked)
                 }
-                Ok(checked)
-            }
-            Err(Problem::Rejected(index, reject)) => Err(No::Rejected(index, reject)),
-            Err(Problem::HeldBy(other)) => {
-                let coordinator = other.coordinator;
-                let held = self.state.hold(other).expect("it holds the key");
-                if self.stopped_peers.contains(&coordinator) {
-                    Err(No::Rejected(0, Reject::ShardUnavailable(coordinator)))
-                } else if (held.prepared_at, coordinator) < (prepared_at, attempt.coordinator) {
-                    let waiters = self.waiting.entry(other).or_default();
-                    waiters.push(Waiter::Part(attempt));
-                    self.waiting_parts.insert(attempt, (prepared_at, part));
-                    return Ok(());
-                } else {
-                    // Its clock is now past the other attempt, so its next one is later.
-                    Err(No::StartAgain)
-                }
+                Err(problem) => match self.wait_or_refuse(attempt, &prepared, problem) {
+                    Ok(other) => {
+                        let waiters = self.waiting.entry(other).or_default();
+                        waiters.push(Waiter::Part(attempt));
+                        self.waiting_parts.insert(attempt, prepared);
+                        return Ok(());
+                    }
+                    Err(no) => Err(no),
+                },
             }
         };
         let hold = attempt.lsn;
         self.send(attempt.coordinator, PeerMessage::Vote { hold, vote });
         Ok(())
+    }
+
+    /// What to do about a part that can't be held now: the attempt to wait for, or the vote.
+    fn wait_or_refuse(
+        &self,
+        attempt: Attempt,
+        prepared: &Prepared,
+        problem: Problem,
+    ) -> Result<Attempt, No> {
+        let is_earlier = |other: &Attempt| {
+            let held = self.state.hold(*other).expect("it is open");
+            (held.prepared_at, other.coordinator) < (prepared.prepared_at, attempt.coordinator)
+        };
+        let holds = match problem {
+            Problem::HeldBy(other) => vec![other],
+            Problem::Rejected(index, reject) => {
+                let mut holds = self.holds_behind(reject);
+                holds.retain(|other| prepared.is_first || is_earlier(other));
+                if holds.is_empty() {
+                    return Err(No::Rejected(index, reject));
+                }
+                holds
+            }
+        };
+        let mut coordinators = holds.iter().map(|other| other.coordinator);
+        if let Some(stopped) = coordinators.find(|c| self.stopped_peers.contains(c)) {
+            return Err(No::Rejected(0, Reject::ShardUnavailable(stopped)));
+        }
+        // If all are later, this shard's clock is past them, so the next attempt will be too.
+        let earlier = holds.into_iter().rev().find(is_earlier);
+        earlier.ok_or(No::StartAgain)
+    }
+
+    /// Holds of other shards whose end may take away the reason for a refusal, oldest first.
+    ///
+    /// Wait for the newest one that matters. By then the others have usually ended too. Checking
+    /// again after each of them would block the shard for minutes if a busy account has thousands
+    /// of holds and as many payments that it can't make.
+    fn holds_behind(&self, reject: Reject) -> Vec<Attempt> {
+        match reject {
+            Reject::AccountNotFound(id)
+            | Reject::LimitExceeded(id)
+            | Reject::BalanceOverflow(id) => self.unsettled(Scope::Account(id)),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Sends messages again that may have been lost. Call this now and then while
+    /// [`Self::is_waiting`]. It only does something about what was already waiting at the last call.
+    pub fn remind(&mut self) -> Vec<Output<T>> {
+        let undecided = self.pending.keys().map(|hold| self.own(*hold));
+        let holds = self.state.holds();
+        let foreign = holds.into_keys().filter(|a| a.coordinator != self.id);
+        let waiting: BTreeSet<Attempt> = undecided.chain(foreign).collect();
+        let overdue = std::mem::replace(&mut self.overdue, waiting);
+        for attempt in &overdue & &self.overdue {
+            let hold = attempt.lsn;
+            if attempt.coordinator != self.id {
+                self.send(attempt.coordinator, PeerMessage::Query { hold });
+                continue;
+            }
+            let prepared_at = self.state.hold(attempt).expect("undecided").prepared_at;
+            let pending = &self.pending[&hold];
+            let mut parts = pending.parts(self.shard_count);
+            parts.retain(|shard, _| pending.votes.missing.contains(shard));
+            let voted = pending.voted.clone();
+            for (shard, part) in parts {
+                let prepared = Prepared {
+                    prepared_at,
+                    is_first: !voted.contains(&shard),
+                    part,
+                };
+                self.send(shard, PeerMessage::Prepare { hold, prepared });
+            }
+        }
+        std::mem::take(&mut self.outputs)
+    }
+
+    /// Whether this shard waits for a message from another one.
+    pub fn is_waiting(&self) -> bool {
+        self.state.has_holds()
     }
 
     /// Ends an attempt once every vote is in, or once a missing vote can't come any more.
@@ -723,7 +867,7 @@ impl<S: Storage, T> Shard<S, T> {
         waiters.sort_by_key(|waiter| match waiter {
             Waiter::Read(_) => (0, None),
             Waiter::Part(attempt) => {
-                let prepared_at = self.waiting_parts.get(attempt).map(|(at, _)| *at);
+                let prepared_at = self.waiting_parts.get(attempt).map(|p| p.prepared_at);
                 (1, Some((prepared_at, attempt.coordinator)))
             }
             Waiter::Commit(_) => (2, None),
@@ -742,8 +886,8 @@ impl<S: Storage, T> Shard<S, T> {
                 }
                 Waiter::Part(attempt) => {
                     // It is gone if its coordinator has called it off.
-                    if let Some((prepared_at, part)) = self.waiting_parts.remove(&attempt) {
-                        self.hold_part(attempt, prepared_at, part)?;
+                    if let Some(prepared) = self.waiting_parts.remove(&attempt) {
+                        self.hold_part(attempt, prepared)?;
                     }
                 }
                 Waiter::Commit(pending) => self.start(*pending)?,

@@ -131,7 +131,9 @@ each transfer id belongs to, which keeps that id unique. If that is more than on
 each other messages, and each holds its part until one of them logs the decision. `src/shard.rs`
 describes that protocol.
 
-A read sees every transaction that was confirmed before the read was sent.
+A read sees every transaction that was confirmed before the read was sent. So does a transfer: money
+that any client has seen arrive can be spent at once. Money that another payment holds counts as
+spent until that payment is decided.
 
 The log is the truth, and each shard also has a store, which is a small log-structured merge tree.
 New transfers, rows and account history collect in memory, go to disk as sorted files when there are
@@ -155,7 +157,7 @@ the shard that has the answer. The transfers of one account come from its histor
 | `src/log.rs`, `src/record.rs` | The log, described in [docs/log-format.md](docs/log-format.md) |
 | `src/sql/` | SQL: `plan.rs` and `bind.rs` resolve names and types, `session.rs` runs statements |
 | `src/server.rs`, `src/main.rs` | The Postgres protocol and the server program |
-| `src/sim.rs` | Crash tests on a simulated disk |
+| `src/sim.rs`, `src/sim/` | Crash tests on a simulated disk, and on a bad network |
 
 ## Current limits
 
@@ -189,9 +191,6 @@ the shard that has the answer. The transfers of one account come from its histor
 - A transaction can write 768 KiB, which is about 12,000 transfers.
 - Reads on different shards don't look at the same instant, so sums over many accounts are only exact
   while nothing is being posted.
-- A transfer can be refused for lack of money that another client has already seen arrive, if the
-  account's shard hasn't heard of it yet. Sending it again is safe. Inside one process, the client
-  that sent the money never sees this, because the shards hear before it gets its answer.
 - If a shard's disk fails, that shard stops until the ledger is reopened. The others carry on.
 - If the last frame of a log is damaged, it looks the same as a write that a crash cut short, so it
   is dropped. Keeping copies on other machines is the planned answer.
@@ -204,6 +203,7 @@ things going wrong. The tests here copy that:
 | Tests | What they do |
 | --- | --- |
 | `src/sim.rs` | Stops the shards inside random disk operations, then loses or damages whatever was not synced. Compares balances, histories and stores with the transfers that were sent |
+| `src/sim/network.rs` | Also loses, repeats and reorders the messages between shards, and restarts single shards while the others carry on |
 | `tests/kill.rs` | Kills a real process with `SIGKILL`, over and over |
 | `tests/damage.rs` | Damages, cuts, swaps and extends the files, and fills up the disk |
 | `tests/model.rs` | Does random work on a ledger, and compares every answer with a simple model |

@@ -4,6 +4,8 @@
 //! them in the middle of a random disk operation, then loses or damages whatever was not synced.
 //! That covers power loss, which killing a real process can't. A failure prints its seed.
 
+mod network;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -307,6 +309,7 @@ struct Cluster {
     recovered: Vec<bool>,
     sent: Vec<Transaction>,
     unanswered: HashMap<Token, Transaction>,
+    answers: HashMap<Token, Result<CommitReceipt, Reject>>,
     /// Transfers that a client was told are final, with the time it was given.
     acknowledged: HashMap<TransferId, (Transfer, u64)>,
     rejected: usize,
@@ -362,6 +365,7 @@ impl Cluster {
             recovered: Vec::new(),
             sent: Vec::new(),
             unanswered: HashMap::new(),
+            answers: HashMap::new(),
             acknowledged: HashMap::new(),
             rejected: 0,
             reads: Arc::default(),
@@ -418,6 +422,7 @@ impl Cluster {
                 }
                 Output::Reply { to, result } => {
                     let sent = self.unanswered.remove(&to).expect("one reply per request");
+                    self.answers.insert(to, result.clone());
                     self.on_reply(&sent, result);
                 }
             }
@@ -866,6 +871,9 @@ impl Cluster {
                 .map(|t| posted.get(&t.id).map(|p| p.1))
                 .collect();
             assert!(times.len() <= 1, "{transaction:?} is only partly posted");
+            if times.is_empty() {
+                continue; // It has no transfers to compare with.
+            }
             for write in &transaction.writes {
                 let made_at = match write {
                     Write::OpenAccount(a) => {
@@ -884,15 +892,18 @@ impl Cluster {
     }
 }
 
+/// The seeds to try. Follows the same variables as `tests/common`.
+fn seeds(count: u64) -> std::ops::Range<u64> {
+    let number = |name| std::env::var(name).ok().map(|n| n.parse::<u64>().unwrap());
+    let first = number("PONEGLYPH_TEST_SEED").unwrap_or(0);
+    first..first + count * number("PONEGLYPH_TEST_SCALE").unwrap_or(1)
+}
+
 #[test]
 fn random_crashes_never_lose_or_repeat_a_transfer() {
     let (mut acknowledged, mut cross_shard, mut rejected, mut crashes) = (0, 0, 0, 0);
     let (mut several, mut reads, mut rows, mut runs) = (0, 0, 0, 0);
-    // The same variables as in `tests/common`
-    let number = |name| std::env::var(name).ok().map(|n| n.parse::<u64>().unwrap());
-    let first = number("PONEGLYPH_TEST_SEED").unwrap_or(0);
-    let count = 400 * number("PONEGLYPH_TEST_SCALE").unwrap_or(1);
-    for seed in first..first + count {
+    for seed in seeds(400) {
         let shards = 1 + seed as usize % 4;
         println!("seed {seed}"); // Shown only if the test fails.
         // From a few transfers to a few hundred.
