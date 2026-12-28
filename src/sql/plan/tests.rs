@@ -1,0 +1,628 @@
+use super::super::testing::{catalog, insert, plan, plan_with, refusal, select, shop};
+use super::*;
+
+#[test]
+fn comments_before_a_statement_are_skipped() {
+    for (sql, rest) in [
+        ("SELECT", "SELECT"),
+        (" \n\tSELECT", "SELECT"),
+        ("-- a\n-- b\nSELECT -- c", "SELECT -- c"),
+        ("-- only a comment", ""),
+        ("/* a */SELECT", "SELECT"),
+        ("/* a /* b */ c */ SELECT", "SELECT"),
+        ("/* a */ -- b\n /* c */ SELECT", "SELECT"),
+        ("/* ☃ */ SELECT", "SELECT"),
+        ("/* never closed /* */", ""),
+        ("- 1", "- 1"),
+        ("", ""),
+    ] {
+        assert_eq!(after_comments(sql), rest, "{sql}");
+    }
+}
+
+#[test]
+fn a_backup_needs_an_absolute_folder_and_nothing_else() {
+    for sql in [
+        "BACKUP TO '/a b'",
+        "backup to '/a b';;",
+        "/* x */ Backup\nTo -- y\n '/a b' ;",
+    ] {
+        match backup(sql) {
+            Some(Ok(Plan::Backup(folder))) => assert_eq!(folder, PathBuf::from("/a b"), "{sql}"),
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+    for (sql, code) in [
+        ("BACKUP TO 'a'", code::INVALID_PARAMETER),
+        ("BACKUP TO ''", code::INVALID_PARAMETER),
+        ("BACKUP", code::SYNTAX),
+        ("BACKUP '/a'", code::SYNTAX),
+        ("BACKUP TO /a", code::SYNTAX),
+        ("BACKUP TO \"/a\"", code::SYNTAX),
+        ("BACKUP \"to\" '/a'", code::SYNTAX),
+        ("BACKUP TO '/a'; SELECT 1", code::SYNTAX),
+        ("BACKUPS TO '/a'", code::SYNTAX),
+    ] {
+        match backup(sql) {
+            Some(Err(e)) => assert_eq!(e.code, code, "{sql}"),
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+    for sql in ["", "SELECT 1", "☃☃☃", "SELECT 'BACKUP TO'", "BACKUP TO '/a"] {
+        assert!(backup(sql).is_none(), "{sql}");
+    }
+}
+
+/// Everything here would take a level of the stack for each part, or doesn't although it is long.
+#[test]
+fn only_deep_nesting_is_refused() {
+    let depth = |sql: &str| parse(sql).map(|_| ()).map_err(|e| e.code);
+    let too_complex = Err(code::TOO_COMPLEX.into());
+    let sum = |terms: usize| vec!["1"; terms].join("+");
+    assert_eq!(depth(&format!("SELECT {}", sum(900))), Ok(()));
+    assert_eq!(depth(&format!("SELECT {}", sum(1_100))), too_complex);
+    // Parts of a list are next to each other, but a deep one counts for what comes after the list.
+    let list = vec![sum(200); 50].join(", ");
+    assert_eq!(depth(&format!("SELECT {list}")), Ok(()));
+    assert_eq!(depth(&format!("SELECT 1 IN ({list})")), Ok(()));
+    let deep = sum(700);
+    assert_eq!(
+        depth(&format!("SELECT coalesce({deep}, 1) + {deep}")),
+        too_complex
+    );
+    assert_eq!(
+        depth(&format!("SELECT coalesce({deep}, 1), {deep}")),
+        Ok(())
+    );
+    // Statements are separate.
+    assert_eq!(depth(&vec!["SELECT 1+1"; 1_000].join(";")), Ok(()));
+    let unions = |count| vec!["SELECT 1"; count].join(" UNION ");
+    assert_eq!(depth(&unions(100)), Ok(()));
+    assert_eq!(depth(&unions(101)), too_complex);
+}
+
+#[test]
+fn columns_are_named_as_in_postgres() {
+    let shop = shop();
+    for (list, names) in [
+        ("id, items.name, \"id\"", "id name id"),
+        (
+            "1, 'a', id + 1, NOT true",
+            "?column? ?column? ?column? ?column?",
+        ),
+        ("id AS \"Id\", id AS ID, id one", "Id id one"),
+        ("lower(name), pg_catalog.upper(name)", "lower upper"),
+        (
+            "1::int, 1::bigint, 1::int2, '1'::bool",
+            "int4 int8 int2 bool",
+        ),
+        ("1::text, 1::varchar, 1::numeric", "text varchar numeric"),
+        ("id::text, (id)::text, lower(name)::text", "id id lower"),
+        ("CASE WHEN true THEN 1 END", "case"),
+        ("CASE WHEN true THEN 1 ELSE id END", "id"),
+        (
+            "now()::timestamptz, timestamptz '2026-01-01'",
+            "now timestamptz",
+        ),
+        ("*, id", "id name price stock id"),
+        ("items.*", "id name price stock"),
+    ] {
+        let select = select(&format!("SELECT {list} FROM items"), &shop);
+        let found: Vec<_> = select.columns.iter().map(|c| &*c.name).collect();
+        assert_eq!(found.join(" "), names, "{list}");
+    }
+}
+
+#[test]
+fn a_star_shows_merged_columns_once_and_first() {
+    let shop = shop();
+    for (from, names) in [
+        (
+            "items i, sales s",
+            "id name price stock shop day id item count",
+        ),
+        (
+            "sales JOIN items USING (id)",
+            "id shop day item count name price stock",
+        ),
+        (
+            "items JOIN items b USING (stock, id)",
+            "stock id name price name price",
+        ),
+        ("items JOIN sales USING (id) JOIN people USING (id)", ""),
+    ] {
+        let sql = format!("SELECT * FROM {from}");
+        if names.is_empty() {
+            // An integer and a uuid.
+            assert_eq!(refusal(&sql, &shop).0, code::TYPE_MISMATCH);
+            continue;
+        }
+        let select = select(&sql, &shop);
+        let found: Vec<_> = select.columns.iter().map(|c| &*c.name).collect();
+        assert_eq!(found.join(" "), names, "{from}");
+    }
+}
+
+#[test]
+fn the_order_uses_what_the_output_has_already() {
+    let shop = shop();
+    let order = |sql: &str| -> Vec<String> {
+        let order = select(sql, &shop).order.into_iter();
+        let order = order.map(|o| {
+            let by = match o.by {
+                SortKey::Output(i) => format!("output {i}"),
+                SortKey::Expr(e) => format!("{e:?}"),
+            };
+            let direction = if o.descending { "down" } else { "up" };
+            let nulls = if o.nulls_first { "first" } else { "last" };
+            format!("{by} {direction} {nulls}")
+        });
+        order.collect()
+    };
+    assert_eq!(
+        order("SELECT name, id FROM items ORDER BY id, 1 DESC, stock"),
+        [
+            "output 1 up last",
+            "output 0 down first",
+            "Column(3) up last"
+        ]
+    );
+    assert_eq!(
+        order("SELECT id FROM items ORDER BY id NULLS FIRST, id DESC NULLS LAST"),
+        ["output 0 up first", "output 0 down last"]
+    );
+    // An alias goes before a column, but only if it stands alone.
+    assert_eq!(
+        order("SELECT stock AS id FROM items ORDER BY id, id + 0"),
+        [
+            "output 0 up last",
+            "Arith(Add, Column(0), Const(Int(0)), Int4) up last"
+        ]
+    );
+    assert_eq!(
+        refusal("SELECT id AS a, stock AS a FROM items ORDER BY a", &shop).0,
+        code::AMBIGUOUS
+    );
+    // The same column twice is no question.
+    order("SELECT id AS a, id AS a FROM items ORDER BY a");
+    for position in ["0", "2", "99999999999999999999"] {
+        let sql = format!("SELECT id FROM items ORDER BY {position}");
+        assert_eq!(refusal(&sql, &shop).0, code::BAD_REFERENCE, "{sql}");
+    }
+}
+
+#[test]
+fn groups_can_be_named_in_several_ways() {
+    let shop = shop();
+    let keys = |sql: &str| select(sql, &shop).grouping.map(|g| g.keys);
+    let column = |i| Some(vec![Expr::Column(i)]);
+    assert_eq!(keys("SELECT id FROM items"), None);
+    assert_eq!(keys("SELECT count(*) FROM items"), Some(Vec::new()));
+    assert_eq!(keys("SELECT 1 FROM items HAVING true"), Some(Vec::new()));
+    assert_eq!(
+        keys("SELECT 1 FROM items ORDER BY count(*)"),
+        Some(Vec::new())
+    );
+    assert_eq!(keys("SELECT name, 1 FROM items GROUP BY 1"), column(1));
+    assert_eq!(keys("SELECT name AS n FROM items GROUP BY n"), column(1));
+    // Unlike in ORDER BY, a column of the table goes before an alias.
+    assert_eq!(
+        keys("SELECT count(*) AS stock FROM items GROUP BY stock"),
+        column(3)
+    );
+    assert_eq!(
+        refusal("SELECT name FROM items GROUP BY id", &shop).0,
+        code::GROUPING
+    );
+}
+
+/// Nothing may be ignored, because the answer would be wrong.
+#[test]
+fn what_is_not_understood_is_refused() {
+    let shop = shop();
+    for sql in [
+        "SELECT DISTINCT id FROM items",
+        "SELECT id FROM items UNION SELECT 1",
+        "WITH a AS (SELECT 1) SELECT 1",
+        "SELECT id FROM items FOR UPDATE",
+        "SELECT id FROM items FETCH FIRST 1 ROW ONLY",
+        "SELECT id FROM items TABLESAMPLE SYSTEM (1)",
+        "SELECT id FROM items WINDOW w AS ()",
+        "SELECT id FROM ONLY items",
+        "SELECT id FROM items GROUP BY ROLLUP (id)",
+        "SELECT count(*) FILTER (WHERE true) FROM items",
+        "SELECT count(DISTINCT id) FROM items",
+        "SELECT sum(id) OVER () FROM items",
+        "SELECT (SELECT 1)",
+        "SELECT id FROM (SELECT 1 AS id) t",
+        "SELECT id FROM items NATURAL JOIN sales",
+        "SELECT 1 FROM items i (a)",
+        "VALUES (1)",
+        "INSERT INTO items SELECT 1",
+        "INSERT INTO items DEFAULT VALUES",
+        "INSERT INTO items VALUES (1) ON CONFLICT (id) DO UPDATE SET stock = 1",
+        "WITH a AS (SELECT 1) INSERT INTO items VALUES (1)",
+        "UPDATE items SET stock = 1 FROM sales",
+        "UPDATE items SET (stock, id) = (1, 2)",
+        "UPDATE items SET items.stock = 1",
+        "DELETE FROM items USING sales",
+        "DELETE FROM information_schema.tables",
+        "INSERT INTO information_schema.tables VALUES ('a')",
+        "CREATE TEMPORARY TABLE t (id int PRIMARY KEY)",
+        "CREATE TABLE t (id int PRIMARY KEY) WITH (a = 1)",
+        "CREATE TABLE t (id int PRIMARY KEY, a int UNIQUE)",
+        "CREATE TABLE t (id int PRIMARY KEY, a int CHECK (a > 0))",
+        "CREATE TABLE t (id int PRIMARY KEY, a int REFERENCES items)",
+        "CREATE TABLE t (id int PRIMARY KEY, a int, UNIQUE (a))",
+        "CREATE TABLE t (id int PRIMARY KEY) PARTITION BY RANGE (id)",
+        "CREATE TABLE t (id int PRIMARY KEY, a uuid DEFAULT uuidv7_beside(uuidv7()))",
+        "CREATE TABLE other.t (id int PRIMARY KEY)",
+        "CREATE TABLE t AS SELECT 1",
+        "CREATE INDEX i ON items (id)",
+        "DROP TABLE items",
+        "TRUNCATE items",
+        "SAVEPOINT a",
+        "ROLLBACK TO a",
+        "COMMIT AND CHAIN",
+        "ROLLBACK AND CHAIN",
+        "BEGIN ISOLATION LEVEL SERIALIZABLE",
+        "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
+        "EXPLAIN SELECT 1",
+    ] {
+        let (code, message) = refusal(sql, &shop);
+        assert_eq!(code, code::UNSUPPORTED, "{sql}: {message}");
+        assert!(
+            message.ends_with("is not supported") || message.starts_with("cannot "),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn joins_keep_their_shape() {
+    fn shape(joined: &Joined) -> String {
+        match joined {
+            Joined::Table(index) => index.to_string(),
+            Joined::Join {
+                kind,
+                left,
+                right,
+                on,
+            } => {
+                let on = if on.is_some() { " on" } else { "" };
+                format!("({} {kind:?}{on} {})", shape(left), shape(right))
+            }
+        }
+    }
+    let shop = shop();
+    for (from, expected) in [
+        ("items", "0"),
+        ("items, sales", "(0 Inner 1)"),
+        ("items a CROSS JOIN items b", "(0 Inner 1)"),
+        (
+            "items a JOIN items b ON true LEFT JOIN items c ON a.id = c.id, items d",
+            "(((0 Inner on 1) Left on 2) Inner 3)",
+        ),
+        (
+            "items a RIGHT JOIN items b USING (id) FULL JOIN items c USING (id)",
+            "((0 Right on 1) Full on 2)",
+        ),
+    ] {
+        let joined = select(&format!("SELECT 1 FROM {from}"), &shop).joined;
+        assert_eq!(shape(&joined.unwrap()), expected, "{from}");
+    }
+    for (from, code) in [
+        ("items, items", code::DUPLICATE_ALIAS),
+        ("items a JOIN items b", code::SYNTAX),
+        ("items a JOIN items b USING (nope)", code::NO_COLUMN),
+        (
+            "items a JOIN items b USING (id, id)",
+            code::DUPLICATE_COLUMN,
+        ),
+        (
+            "items a JOIN items b ON true JOIN items c USING (id)",
+            code::AMBIGUOUS,
+        ),
+        // The comma binds less than JOIN.
+        (
+            "items a, items b JOIN items c ON a.id = c.id",
+            code::NO_TABLE,
+        ),
+        ("nope", code::NO_TABLE),
+        ("pg_class", code::NO_TABLE),
+        ("generate_series(1, 2)", code::NO_FUNCTION),
+    ] {
+        assert_eq!(
+            refusal(&format!("SELECT 1 FROM {from}"), &shop).0,
+            code,
+            "{from}"
+        );
+    }
+    let many = |count| {
+        let tables: Vec<_> = (0..count).map(|i| format!("items t{i}")).collect();
+        plan(&format!("SELECT 1 FROM {}", tables.join(", ")), &shop)
+    };
+    assert!(many(MAX_TABLES).is_ok());
+    assert_eq!(many(MAX_TABLES + 1).unwrap_err().code, code::TOO_COMPLEX);
+}
+
+#[test]
+fn an_insert_fills_in_the_other_columns() {
+    let shop = shop();
+    let null = Expr::Const(Value::Null);
+    let int = |n| Expr::Const(Value::Int(n));
+    let new = insert("INSERT INTO items (stock, id) VALUES (5, 1), (6, 2)", &shop);
+    assert_eq!(
+        new.rows,
+        [1, 2].map(|id| vec![int(id), null.clone(), null.clone(), int(id + 4)])
+    );
+    let new = insert("INSERT INTO people (name) VALUES (DEFAULT)", &shop);
+    let call = |f| Expr::Call(f, Vec::new());
+    assert_eq!(
+        new.rows,
+        [vec![
+            call(Function::UuidV7),
+            null,
+            call(Function::Now),
+            Expr::Const(Value::Bool(false)),
+        ]]
+    );
+    // Without a list of columns, the last ones can be left out.
+    assert_eq!(
+        insert("INSERT INTO items VALUES (1)", &shop).rows[0].len(),
+        4
+    );
+    for (sql, code) in [
+        ("INSERT INTO items VALUES (1, 'a', 2, 3, 4)", code::SYNTAX),
+        ("INSERT INTO items (id, name) VALUES (1)", code::SYNTAX),
+        (
+            "INSERT INTO items (id, id) VALUES (1, 1)",
+            code::DUPLICATE_COLUMN,
+        ),
+        ("INSERT INTO items (nope) VALUES (1)", code::NO_COLUMN),
+        ("INSERT INTO items (id) VALUES (true)", code::TYPE_MISMATCH),
+        ("INSERT INTO items (id) VALUES (stock)", code::NO_COLUMN),
+        ("INSERT INTO nope VALUES (1)", code::NO_TABLE),
+        (
+            "INSERT INTO items VALUES (1) ON CONFLICT (name) DO NOTHING",
+            code::BAD_REFERENCE,
+        ),
+    ] {
+        assert_eq!(refusal(sql, &shop).0, code, "{sql}");
+    }
+    for conflict in ["", "(id, shop, day)", "(shop, day, id)"] {
+        let sql = format!("INSERT INTO sales VALUES (1, 2, 3) ON CONFLICT {conflict} DO NOTHING");
+        assert!(insert(&sql, &shop).skip_existing);
+    }
+}
+
+#[test]
+fn a_change_reads_whole_rows_and_then_the_new_values() {
+    let shop = shop();
+    let change = |sql: &str| match plan(sql, &shop) {
+        Ok(Plan::Change(change)) => Change::clone(&change),
+        other => panic!("{sql}: {other:?}"),
+    };
+    let update = change("UPDATE items i SET stock = i.stock - 1, name = DEFAULT WHERE id = 1");
+    assert_eq!(
+        (update.command(), &update.set),
+        ("UPDATE", &Some(vec![3, 1]))
+    );
+    // The column after the last one is the posting time.
+    let all: Vec<_> = (0..=4).map(Expr::Column).collect();
+    assert_eq!(update.rows.output[..5], all);
+    assert_eq!(update.rows.output.len(), 7);
+    assert!(update.rows.filter.is_some());
+    let delete = change("DELETE FROM items RETURNING *, 1 AS one");
+    assert_eq!((delete.command(), &delete.set), ("DELETE", &None));
+    assert_eq!(delete.rows.output, all);
+    assert_eq!(delete.returning.unwrap().columns.len(), 5);
+    for (sql, code) in [
+        ("UPDATE items SET nope = 1", code::NO_COLUMN),
+        ("UPDATE items SET id = 1, id = 2", code::SYNTAX),
+        ("UPDATE items SET id = 'x'", code::INVALID_TEXT),
+        ("UPDATE items SET id = false", code::TYPE_MISMATCH),
+        ("UPDATE items SET id = count(*)", code::GROUPING),
+        ("UPDATE items SET id = 1 WHERE id", code::TYPE_MISMATCH),
+        ("DELETE FROM items WHERE sales.id = 1", code::NO_TABLE),
+        ("DELETE FROM items a WHERE items.id = 1", code::NO_TABLE),
+    ] {
+        assert_eq!(refusal(sql, &shop).0, code, "{sql}");
+    }
+}
+
+#[test]
+fn a_table_gets_its_key_and_its_place() {
+    let shape = |rest: &str| {
+        let catalog = catalog(&[&format!(
+            "CREATE TABLE t (a int, b int, c int NOT NULL, {rest}"
+        )]);
+        let table = catalog.table("t").unwrap();
+        let not_null = table.columns.iter().map(|c| c.not_null).collect::<Vec<_>>();
+        (
+            table.key.clone(),
+            table.placed_by.clone().unwrap(),
+            not_null,
+        )
+    };
+    assert_eq!(
+        shape("PRIMARY KEY (b, a))"),
+        (vec![1, 0], vec![1], vec![true, true, true])
+    );
+    assert_eq!(
+        shape("d int PRIMARY KEY)"),
+        (vec![3], vec![3], vec![false, false, true, true])
+    );
+    assert_eq!(
+        shape("PRIMARY KEY (b, a, c)) PARTITION BY HASH (c, b, c)").1,
+        [2, 1]
+    );
+    let none = Catalog::new([]);
+    for (sql, code) in [
+        ("CREATE TABLE t (a int)", code::BAD_TABLE),
+        (
+            "CREATE TABLE t (a int PRIMARY KEY, b int PRIMARY KEY)",
+            code::BAD_TABLE,
+        ),
+        (
+            "CREATE TABLE t (a int PRIMARY KEY, PRIMARY KEY (a))",
+            code::BAD_TABLE,
+        ),
+        ("CREATE TABLE t (a int, PRIMARY KEY (b))", code::NO_COLUMN),
+        (
+            "CREATE TABLE t (a int, PRIMARY KEY (a, a))",
+            code::DUPLICATE_COLUMN,
+        ),
+        (
+            "CREATE TABLE t (a int PRIMARY KEY, A int)",
+            code::DUPLICATE_COLUMN,
+        ),
+        ("CREATE TABLE t (a int NULL PRIMARY KEY)", code::SYNTAX),
+        (
+            "CREATE TABLE t (a int PRIMARY KEY DEFAULT 1 DEFAULT 2)",
+            code::SYNTAX,
+        ),
+        (
+            "CREATE TABLE t (a int PRIMARY KEY DEFAULT 'x')",
+            code::INVALID_TEXT,
+        ),
+        (
+            "CREATE TABLE t (a int2 PRIMARY KEY DEFAULT 40000)",
+            code::OUT_OF_RANGE,
+        ),
+        (
+            "CREATE TABLE t (a varchar(2) PRIMARY KEY DEFAULT 'abc')",
+            code::TOO_LONG,
+        ),
+        ("CREATE TABLE \"\" (a int PRIMARY KEY)", "42622"),
+        (
+            "CREATE TABLE t (a int PRIMARY KEY, b int) PARTITION BY HASH (b)",
+            code::UNSUPPORTED,
+        ),
+        (
+            "CREATE TABLE t (a int PRIMARY KEY) PARTITION BY HASH (b)",
+            code::NO_COLUMN,
+        ),
+        (
+            "CREATE TABLE t (a int PRIMARY KEY) PARTITION BY HASH ()",
+            code::UNSUPPORTED,
+        ),
+    ] {
+        assert_eq!(refusal(sql, &none).0, code, "{sql}");
+    }
+    // Names are counted in bytes.
+    let named = |name: &str| plan(&format!("CREATE TABLE {name} (a int PRIMARY KEY)"), &none);
+    assert!(named(&"n".repeat(63)).is_ok());
+    assert!(named(&"n".repeat(64)).is_err());
+    assert!(named(&format!("\"{}\"", "é".repeat(32))).is_err());
+}
+
+#[test]
+fn settings_only_take_the_value_that_they_have() {
+    let none = Catalog::new([]);
+    for sql in [
+        "SET client_encoding TO 'UTF8'",
+        "SET client_encoding = unicode",
+        "SET NAMES 'utf-8'",
+        "SET timezone = 'UTC'",
+        "SET TIME ZONE 'Etc/UTC'",
+        "SET application_name = 'anything'",
+        "SET extra_float_digits = 3",
+        "SET datestyle = 'ISO, DMY'",
+        "SET search_path = \"$user\", public",
+        "SET search_path TO DEFAULT",
+        "SET standard_conforming_strings = on",
+        "SET transaction_isolation = 'read committed'",
+        "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
+    ] {
+        assert!(
+            matches!(plan(sql, &none), Ok(Plan::Accepted("SET"))),
+            "{sql}"
+        );
+    }
+    for (sql, code) in [
+        ("SET client_encoding = latin1", code::UNSUPPORTED),
+        ("SET NAMES 'latin1'", code::UNSUPPORTED),
+        ("SET timezone = 'Europe/Berlin'", code::UNSUPPORTED),
+        ("SET datestyle = 'German'", code::UNSUPPORTED),
+        ("SET search_path = other", code::UNSUPPORTED),
+        ("SET search_path = public, other", code::UNSUPPORTED),
+        ("SET standard_conforming_strings = off", code::UNSUPPORTED),
+        (
+            "SET transaction_isolation = 'serializable'",
+            code::UNSUPPORTED,
+        ),
+        ("SET nope = 1", code::NO_SETTING),
+        ("SET a.b = 1", code::NO_SETTING),
+        ("SHOW nope", code::NO_SETTING),
+    ] {
+        assert_eq!(refusal(sql, &none).0, code, "{sql}");
+    }
+    for (sql, expected) in [
+        ("SHOW server_version", super::super::SERVER_VERSION),
+        ("SHOW TIME ZONE", "UTC"),
+        ("SHOW TRANSACTION ISOLATION LEVEL", "read committed"),
+        ("SHOW search_path", "public"),
+    ] {
+        match plan(sql, &none) {
+            Ok(Plan::Show { value, .. }) => assert_eq!(value, expected, "{sql}"),
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_transaction_can_be_read_only() {
+    let none = Catalog::new([]);
+    for (sql, expected) in [
+        ("BEGIN", false),
+        ("START TRANSACTION READ ONLY", true),
+        ("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY", true),
+        ("BEGIN READ ONLY, READ WRITE", false),
+        ("BEGIN ISOLATION LEVEL READ UNCOMMITTED", false),
+    ] {
+        match plan(sql, &none) {
+            Ok(Plan::Begin { read_only }) => assert_eq!(read_only, expected, "{sql}"),
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+    for (sql, expected) in [
+        ("SET TRANSACTION READ ONLY", Some(true)),
+        ("SET TRANSACTION READ WRITE", Some(false)),
+        ("SET TRANSACTION ISOLATION LEVEL READ COMMITTED", None),
+    ] {
+        match plan(sql, &none) {
+            Ok(Plan::SetTransaction { read_only }) => assert_eq!(read_only, expected, "{sql}"),
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_limit_is_a_number_of_its_own() {
+    let shop = shop();
+    let mut params = Vec::new();
+    let sql = "SELECT id FROM items LIMIT $2 OFFSET $1";
+    plan_with(sql, &shop, &mut params).unwrap();
+    assert_eq!(params, [Some(Type::Int8); 2]);
+    let limit = |text: &str| select(&format!("SELECT 1 FROM items LIMIT {text}"), &shop).limit;
+    assert_eq!(limit("ALL"), None);
+    assert_eq!(limit("NULL"), Some(Expr::Const(Value::Null)));
+    assert_eq!(limit("2.5"), Some(Expr::Const(Value::Int(3))));
+    let (code, _) = refusal("SELECT id FROM items LIMIT id", &shop);
+    assert_eq!(code, code::NO_COLUMN);
+}
+
+#[test]
+fn a_result_has_at_most_as_many_columns_as_the_protocol_can_count() {
+    let shop = shop();
+    let stars = |count| {
+        let list = vec!["*"; count].join(", ");
+        plan(&format!("SELECT {list} FROM items"), &shop)
+    };
+    assert!(stars(MAX_OUTPUT / 4).is_ok());
+    assert_eq!(
+        stars(MAX_OUTPUT / 4 + 1).unwrap_err().code,
+        code::TOO_MANY_COLUMNS
+    );
+}

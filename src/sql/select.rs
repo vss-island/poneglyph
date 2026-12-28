@@ -1153,3 +1153,6 @@ impl Total {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

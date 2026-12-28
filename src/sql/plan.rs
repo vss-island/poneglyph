@@ -1645,3 +1645,6 @@ fn plan_default(e: &Ast, column: &Column) -> Result<Option<Default>, SqlError> {
         },
     }))
 }
+
+#[cfg(test)]
+mod tests;
