@@ -923,3 +923,6 @@ pub(crate) fn column_type(ty: &DataType) -> Result<(Type, Limit), SqlError> {
         }
     })
 }
+
+#[cfg(test)]
+mod tests;

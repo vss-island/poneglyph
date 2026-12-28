@@ -1,0 +1,461 @@
+//! Finding rows and putting results together, without shards. `Everything` is always right but slow,
+//! so these say which places a query may leave out.
+
+use std::cell::Cell;
+
+use super::super::catalog::{Catalog, encode_row};
+use super::super::expr::ArithOp;
+use super::super::testing::{catalog, line, select, shop};
+use super::*;
+
+/// The first table that a query reads.
+fn table_of(select: &Select) -> &Arc<Table> {
+    let Relation::Table(table) = &select.tables[0] else {
+        panic!("it reads from information_schema");
+    };
+    table
+}
+
+fn places(sql: &str, catalog: &Catalog) -> Vec<Access> {
+    let select = select(sql, catalog);
+    choose_accesses(table_of(&select), select.filter.as_ref(), None)
+}
+
+/// How many single rows and ranges, and how many of the ranges are on one shard.
+fn count(sql: &str) -> (usize, usize, usize) {
+    let found = places(sql, &shop());
+    if found == [Access::Everything] {
+        return (0, usize::MAX, 0);
+    }
+    let rows = found.iter().filter(|a| !a.is_large()).count();
+    let placed = found
+        .iter()
+        .filter(|a| a.is_large() && a.shard(ShardCount::new(7).unwrap()).is_some());
+    (rows, found.len() - rows, placed.count())
+}
+
+#[test]
+fn conditions_on_the_key_leave_out_the_rest() {
+    const ALL: (usize, usize, usize) = (0, usize::MAX, 0);
+    for (condition, expected) in [
+        ("shop = 1 AND day = 2 AND id = 3", (1, 0, 0)),
+        ("3 = id AND 2 = day AND 1 = shop", (1, 0, 0)),
+        ("shop IN (1, 2) AND day = 2 AND id IN (3, 4, 4)", (4, 0, 0)),
+        ("shop = 1", (0, 1, 1)),
+        ("shop = 1 AND day = 2", (0, 1, 1)),
+        ("shop = 1 AND id = 3", (0, 1, 1)),
+        ("shop IN (1, 2, 3) AND day < 5", (0, 3, 3)),
+        ("shop > 1", (0, 1, 0)),
+        ("shop BETWEEN 1 AND 3 AND day = 1", (0, 1, 0)),
+        // Nothing can match.
+        ("shop = 1 AND day > 5 AND day < 5", (0, 0, 0)),
+        ("shop IN (NULL)", (0, 0, 0)),
+        // Nothing is known about the first column.
+        ("day = 2 AND id = 3", ALL),
+        ("shop <> 1", ALL),
+        ("shop = 1 OR shop = 2", ALL),
+        ("NOT shop = 1", ALL),
+        ("shop = day", ALL),
+        ("shop + 0 = 1", ALL),
+        ("shop = 1 / 0", ALL),
+        ("shop = NULL", ALL),
+        ("count = 1", ALL),
+        // A smaller type has the same order.
+        ("shop = 3000000000", (0, 1, 1)),
+    ] {
+        let sql = format!("SELECT 1 FROM sales WHERE {condition}");
+        assert_eq!(count(&sql), expected, "{condition}");
+    }
+    assert_eq!(count("SELECT 1 FROM sales"), ALL);
+}
+
+#[test]
+fn too_many_places_are_worse_than_the_whole_table() {
+    let ids = |count: usize| {
+        let list: Vec<_> = (0..count).map(|i| i.to_string()).collect();
+        format!("SELECT 1 FROM items WHERE id IN ({})", list.join(", "))
+    };
+    assert_eq!(count(&ids(MAX_ACCESSES)).0, MAX_ACCESSES);
+    assert_eq!(count(&ids(MAX_ACCESSES + 1)).1, usize::MAX);
+}
+
+/// Compares the places with a look at every row, for conditions of every kind.
+#[test]
+fn no_row_that_matches_is_left_out() {
+    let mut found = 0;
+    for partition in ["", " PARTITION BY HASH (c)", " PARTITION BY HASH (b, a)"] {
+        let table = "CREATE TABLE t (a int, b bigint, c text, d int, PRIMARY KEY (a, b, c))";
+        let catalog = catalog(&[&format!("{table}{partition}")]);
+        let table = catalog.table("t").unwrap().clone();
+        let mut rows = Vec::new();
+        for n in 0..5 * 5 * 4 {
+            let row = [
+                Value::Int(n % 5 - 2),
+                Value::Int(n / 5 % 5 - 2),
+                Value::Text(["", "a", "a\0", "b"][n as usize / 25].into()),
+                Value::Int(n % 3),
+            ];
+            rows.push((table.row_key(&row), row));
+        }
+        let mut seed = 1u64;
+        let mut random = |n: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 40) as usize % n
+        };
+        for _ in 0..3_000 {
+            let mut conditions = Vec::new();
+            for _ in 0..1 + random(4) {
+                let column = ["a", "b", "c", "d"][random(4)];
+                let mut value = || match column {
+                    "c" => ["''", "'a'", "'b'", "'aa'"][random(4)].to_string(),
+                    _ => (random(7) as i64 - 3).to_string(),
+                };
+                let (x, y) = (value(), value());
+                conditions.push(match random(8) {
+                    0 => format!("{column} IN ({x}, {y}, NULL)"),
+                    1 => format!("{column} BETWEEN {x} AND {y}"),
+                    2 => format!("({column} = {x} OR {column} = {y})"),
+                    n => {
+                        let op = ["=", "=", "<", "<=", ">", ">="][n - 2 - usize::from(n > 7)];
+                        match random(4) {
+                            0 => format!("{x} {op} {column}"),
+                            _ => format!("{column} {op} {x}"),
+                        }
+                    }
+                });
+            }
+            let sql = format!("SELECT 1 FROM t WHERE {}", conditions.join(" AND "));
+            let select = select(&sql, &catalog);
+            let filter = select.filter.unwrap();
+            let places = choose_accesses(&table, Some(&filter), None);
+            for (key, row) in &rows {
+                let times = places.iter().filter(|place| match place {
+                    Access::Row(k) => k == key,
+                    Access::Rows { place, range } => {
+                        place.is_none_or(|p| p == key.place) && range.contains(&key.key)
+                    }
+                    Access::Everything => true,
+                });
+                let times = times.count();
+                assert!(times <= 1, "{sql}{partition} reads {row:?} {times} times");
+                if filter.holds(&|i| row[i].clone()).unwrap() {
+                    assert_eq!(times, 1, "{sql}{partition} misses {row:?}");
+                    found += 1;
+                }
+            }
+        }
+    }
+    assert!(found > 10_000, "only {found} rows matched");
+}
+
+#[test]
+fn a_join_looks_up_only_the_keys_that_it_needs() {
+    let shop = shop();
+    let table = shop.table("sales").unwrap();
+    let look_up = |filter: &str, columns: &[usize], keys: &[&[i64]]| {
+        let select = select(&format!("SELECT 1 FROM sales WHERE {filter}"), &shop);
+        let to_values = |key: &&[i64]| key.iter().map(|n| Value::Int(*n)).collect();
+        let lookup = Lookup {
+            columns: columns.into(),
+            keys: keys.iter().map(to_values).collect(),
+            _memory: Meter::default().reserve(0).unwrap(),
+        };
+        choose_accesses(table, select.filter.as_ref(), Some(&lookup))
+    };
+    // Each row once, although two keys lead to the same one.
+    let found = look_up("day = 1", &[0, 2], &[&[1, 1], &[1, 2], &[1, 1]]);
+    assert_eq!(found.len(), 2);
+    assert!(found.iter().all(|a| matches!(a, Access::Row(_))));
+    // Without the first column, a lookup is no help.
+    assert_eq!(look_up("true", &[1], &[&[1]]), [Access::Everything]);
+    // The filter finds a single row by itself.
+    let found = look_up("shop = 1 AND day = 1 AND id = 1", &[0], &[&[7]]);
+    let row = [1, 1, 1].map(Value::Int);
+    assert_eq!(found, [Access::Row(table.row_key(&row))]);
+    assert!(look_up("true", &[0], &[]).is_empty());
+
+    let can = |filter: Option<&str>, columns: &[usize]| {
+        let filter = filter.map(|f| format!("SELECT 1 FROM sales WHERE {f}"));
+        let filter = filter.and_then(|sql| select(&sql, &shop).filter);
+        can_look_up(&Relation::Table(table.clone()), filter.as_ref(), columns)
+    };
+    assert!(can(None, &[0]) && can(None, &[0, 3]) && can(Some("shop = 1"), &[1]));
+    assert!(!can(None, &[1, 2]) && !can(None, &[3]));
+    // The column has to be next to those that are known.
+    assert!(!can(Some("shop = 1"), &[2]) && !can(Some("shop > 1"), &[1]));
+}
+
+#[test]
+fn a_better_place_to_look_costs_less() {
+    let shop = shop();
+    let costs = [
+        "shop = 1 AND day = 1 AND id = 1",
+        "shop = 1 AND day > 1",
+        "shop > 1",
+        "count = 1",
+    ]
+    .map(|condition| {
+        let select = select(&format!("SELECT 1 FROM sales WHERE {condition}"), &shop);
+        cost(&select.tables[0], select.filter.as_ref())
+    });
+    let all = cost(&shop.find(None, "sales").unwrap(), None);
+    assert!(
+        costs.is_sorted_by(|a, b| a < b) && costs[3] < all,
+        "{costs:?}"
+    );
+}
+
+#[test]
+fn a_range_ends_after_its_prefix() {
+    assert_eq!(after_all(vec![1, 2]), Some(vec![1, 3]));
+    assert_eq!(after_all(vec![1, 255, 255]), Some(vec![2]));
+    assert_eq!(after_all(vec![255, 255]), None);
+    assert_eq!(after_all(Vec::new()), None);
+}
+
+#[test]
+fn rows_in_the_order_of_the_key_need_no_sorting() {
+    let shop = shop();
+    let direction =
+        |rest: &str| key_direction(&select(&format!("SELECT * FROM sales {rest}"), &shop));
+    use Direction::*;
+    for (rest, expected) in [
+        ("", None),
+        ("ORDER BY shop", Some(Ascending)),
+        ("ORDER BY 1, day, id", Some(Ascending)),
+        ("ORDER BY shop DESC, day DESC", Some(Descending)),
+        ("ORDER BY shop, day DESC", None),
+        ("ORDER BY day", None),
+        ("ORDER BY shop + 0", None),
+        ("ORDER BY shop::bigint", Some(Ascending)),
+        ("ORDER BY shop::text", None),
+        ("ORDER BY count", None),
+        // Nothing after a whole key matters.
+        ("ORDER BY shop, day, id, count DESC", Some(Ascending)),
+        // A column with a single value doesn't matter either.
+        ("WHERE shop = 1 ORDER BY day DESC", Some(Descending)),
+        ("WHERE shop = 1 ORDER BY shop, day DESC", Some(Descending)),
+        ("WHERE shop IN (1, 2) ORDER BY day", None),
+        (
+            "WHERE shop = 1 AND day = 1 AND id = 1 ORDER BY id",
+            Some(Ascending),
+        ),
+    ] {
+        assert_eq!(direction(rest), expected, "{rest}");
+    }
+    let grouped = select("SELECT shop FROM sales GROUP BY shop ORDER BY shop", &shop);
+    assert_eq!(key_direction(&grouped), None);
+}
+
+const ITEMS: [(i64, Option<&str>, Option<&str>, i64); 7] = [
+    (1, Some("a"), Some("1.50"), 5),
+    (2, Some("b"), None, 6),
+    (3, None, Some("1.5"), 7),
+    (4, Some("a"), Some("-2"), 8),
+    (5, Some("c"), Some("100"), i64::MAX),
+    (6, None, None, 1),
+    (7, Some("b"), Some("0.001"), -3),
+];
+
+/// Computes a query on [`ITEMS`] as so many shards would. Goes through bytes, as between nodes.
+fn answer(sql: &str, shards: usize) -> Result<Vec<String>, SqlError> {
+    let select = Arc::new(select(sql, &shop()));
+    let number = |e: &Option<Expr>| match e {
+        Some(Expr::Const(Value::Int(n))) => Some(*n as usize),
+        _ => None,
+    };
+    let needed = number(&select.limit);
+    let mut parts: Vec<_> = (0..shards)
+        .map(|_| Part::new(select.clone(), needed, None))
+        .collect();
+    for (id, name, price, stock) in ITEMS {
+        let row = [
+            Value::Int(id),
+            name.map_or(Value::Null, |n| Value::Text(n.into())),
+            price.map_or(Value::Null, |p| Value::parse(p, Type::Numeric).unwrap()),
+            Value::Int(stock),
+        ];
+        let part = &mut parts[id as usize * 5 % shards];
+        part.add_stored(table_of(&select), &encode_row(&row), Some(Time::new(9)))?;
+    }
+    let parts = parts.into_iter().map(|part| {
+        let bytes = postcard::to_stdvec(&part.finish()).unwrap();
+        postcard::from_bytes(&bytes).unwrap()
+    });
+    let rows = merge(&select, parts.collect(), needed)?;
+    Ok(rows.iter().map(|row| line(row)).collect())
+}
+
+#[test]
+fn the_number_of_shards_changes_no_answer() {
+    for (sql, expected) in [
+        (
+            "SELECT id FROM items ORDER BY id DESC LIMIT 3",
+            &["7", "6", "5"][..],
+        ),
+        (
+            "SELECT name, id FROM items ORDER BY name, id DESC",
+            &["a 4", "a 1", "b 7", "b 2", "c 5", "NULL 6", "NULL 3"],
+        ),
+        (
+            "SELECT id FROM items ORDER BY price DESC NULLS LAST, stock DESC",
+            &["5", "3", "1", "7", "4", "2", "6"],
+        ),
+        (
+            "SELECT id FROM items WHERE stock > 6 ORDER BY 1",
+            &["3", "4", "5"],
+        ),
+        // Null is neither true nor false.
+        (
+            "SELECT id FROM items WHERE price > 0 ORDER BY 1",
+            &["1", "3", "5", "7"],
+        ),
+        ("SELECT id FROM items WHERE NOT price > 0", &["4"]),
+        (
+            "SELECT count(*), count(price), min(price), max(name) FROM items",
+            &["7 5 -2 c"],
+        ),
+        // Decimal places come from all of the values, on whatever shard they are.
+        ("SELECT sum(price) FROM items", &["101.001"]),
+        ("SELECT avg(id) FROM items", &["4.0000000000000000"]),
+        (
+            "SELECT name, count(*), sum(id) FROM items GROUP BY name ORDER BY name",
+            &["a 2 5", "b 2 9", "c 1 5", "NULL 2 9"],
+        ),
+        (
+            "SELECT name FROM items GROUP BY name HAVING sum(id) = 5 ORDER BY 1 LIMIT 1",
+            &["a"],
+        ),
+        // Without rows there is one group, unless there is a key.
+        (
+            "SELECT count(*), sum(id), min(name), avg(id) FROM items WHERE false",
+            &["0 NULL NULL NULL"],
+        ),
+        ("SELECT count(*) FROM items WHERE false GROUP BY id", &[]),
+        // The sum doesn't fit in a bigint on the way, and does in the end.
+        ("SELECT sum(stock) FROM items", &["9223372036854775831"]),
+        ("SELECT id FROM items LIMIT 0", &[]),
+    ] {
+        for shards in 1..=8 {
+            let found = answer(sql, shards).unwrap();
+            assert_eq!(found, expected, "{sql} on {shards} shards");
+        }
+    }
+}
+
+#[test]
+fn an_error_counts_only_if_its_row_is_in_the_result() {
+    let good = "SELECT 1 / (id - 1) FROM items ORDER BY id DESC LIMIT 6";
+    let bad = "SELECT 1 / (id - 1) FROM items ORDER BY id DESC LIMIT 7";
+    let filtered = "SELECT 1 / (id - 1) FROM items WHERE id > 1 ORDER BY id";
+    for shards in 1..=8 {
+        assert_eq!(answer(good, shards).unwrap().len(), 6);
+        assert_eq!(answer(filtered, shards).unwrap().len(), 6);
+        assert_eq!(
+            answer(bad, shards).unwrap_err().code,
+            code::DIVISION_BY_ZERO
+        );
+    }
+}
+
+/// Once there are twice as many rows as needed, the last ones are dropped, and never a wrong one.
+#[test]
+fn a_part_keeps_the_first_rows_of_many() {
+    let select = Arc::new(select(
+        "SELECT id FROM items ORDER BY id LIMIT 1500",
+        &shop(),
+    ));
+    let mut part = Part::new(select.clone(), Some(1_500), None);
+    let mut most = 0;
+    for n in 0..20_000i64 {
+        // Every number from 0 to 19,999, in some order.
+        let id = n * 7_919 % 20_000;
+        assert!(!part.add(&|_| Value::Int(id)).unwrap().is_full());
+        most = most.max(part.len());
+    }
+    assert!(most <= 3_002, "{most}");
+    let part = part.finish();
+    assert_eq!(part.rows.len(), 1_500);
+    let rows = merge(&select, vec![part], Some(1_500)).unwrap();
+    let want = (0..1_500).map(|id| vec![Value::Int(id)]);
+    assert!(rows.into_iter().eq(want));
+}
+
+#[test]
+fn rows_that_come_in_order_stop_the_scan() {
+    let select = Arc::new(select("SELECT id FROM items ORDER BY id LIMIT 2", &shop()));
+    let mut part = Part::new(select, Some(2), None);
+    part.is_ordered = true;
+    assert!(!part.add(&|_| Value::Int(1)).unwrap().is_full());
+    assert!(part.add(&|_| Value::Int(2)).unwrap().is_full());
+    assert!(part.add(&|_| Value::Int(3)).unwrap().is_full());
+    assert_eq!(part.len(), 2);
+}
+
+#[test]
+fn a_filter_is_checked_before_anything_else_is_computed() {
+    let select = Arc::new(select("SELECT name FROM items WHERE id = 1", &shop()));
+    let mut part = Part::new(select, None, None);
+    let asked = Cell::new(0);
+    let row = |id| {
+        let asked = &asked;
+        move |i| {
+            asked.set(asked.get() | 1 << i);
+            Value::Int(id)
+        }
+    };
+    part.add(&row(2)).unwrap();
+    assert_eq!((part.len(), asked.take()), (0, 0b01));
+    part.add(&row(1)).unwrap();
+    assert_eq!((part.len(), asked.take()), (1, 0b11));
+}
+
+#[test]
+fn a_stored_row_that_is_cut_off_is_refused() {
+    let select = Arc::new(select("SELECT id FROM items", &shop()));
+    let table = table_of(&select);
+    let row = [1, 2, 3, 4].map(Value::Int);
+    let bytes = encode_row(&row);
+    for len in 0..bytes.len() {
+        let mut part = Part::new(select.clone(), None, None);
+        let result = part.add_stored(table, &bytes[..len], None);
+        assert_eq!(result.err().unwrap().code, code::CORRUPT, "{len} bytes");
+    }
+}
+
+#[test]
+fn a_join_counts_the_memory_of_its_groups() {
+    let meter = Meter::default();
+    // Another join uses all of the GiB but 4 MiB.
+    let _other = meter.reserve((1 << 30) - (4 << 20)).unwrap();
+    let grouped = "SELECT name, max(name) FROM items GROUP BY name";
+    let select = Arc::new(select(grouped, &shop()));
+    let memory = meter.reserve(0).unwrap();
+    let mut part = Part::new(select, None, Some(memory));
+    let mut failed = None;
+    for n in 0..5_000 {
+        let name = format!("{n:0>10000}");
+        if let Err(e) = part.add(&|_| Value::Text(name.clone())) {
+            failed = Some((n, e.code));
+            break;
+        }
+    }
+    // Twice 10,000 bytes for each group.
+    let (groups, code) = failed.expect("it has no limit");
+    assert_eq!(code, code::OUT_OF_MEMORY);
+    assert!((150..250).contains(&groups), "{groups}");
+}
+
+#[test]
+fn columns_are_only_compared_by_value_if_their_order_stays() {
+    let column = || Box::new(Expr::Column(3));
+    let cast = |from, to| Expr::Cast(column(), from, to);
+    assert_eq!(column_of(&cast(Type::Int2, Type::Int8)), Some(3));
+    assert_eq!(column_of(&cast(Type::Int4, Type::Int8)), Some(3));
+    assert_eq!(column_of(&cast(Type::Int2, Type::Int4)), Some(3));
+    assert_eq!(column_of(&cast(Type::Int8, Type::Int4)), None);
+    assert_eq!(column_of(&cast(Type::Int8, Type::Numeric)), None);
+    let one = Box::new(Expr::Const(Value::Int(1)));
+    let sum = Expr::Arith(ArithOp::Add, column(), one, Type::Int4);
+    assert_eq!(column_of(&sum), None);
+}

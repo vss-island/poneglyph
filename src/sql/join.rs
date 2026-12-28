@@ -826,3 +826,6 @@ fn take(conditions: &mut Vec<Condition>, f: impl Fn(&Condition) -> bool) -> Vec<
     *conditions = kept;
     taken
 }
+
+#[cfg(test)]
+mod tests;

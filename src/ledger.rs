@@ -50,7 +50,7 @@ pub(crate) struct Ledger {
     /// even if the clock of the next shard is behind. So a backup, which ends at some time, can't have
     /// a row without having the table that it was meant for.
     seen: AtomicU64,
-    _lock: File,
+    _lock: DirectoryLock,
 }
 
 impl Drop for Ledger {
@@ -114,7 +114,7 @@ impl Ledger {
         identity: &LogIdentity,
         node: Option<NodeFile>,
         make_logs: impl FnOnce(&Path, &LogIdentity, &[ShardId]) -> Result<(), Error>,
-    ) -> Result<File, Error> {
+    ) -> Result<DirectoryLock, Error> {
         fs::create_dir_all(dir)?;
         let lock = lock(dir)?;
         let manifest = manifest_path(dir);
@@ -191,7 +191,7 @@ impl Ledger {
 
     fn start(
         dir: &Path,
-        lock: File,
+        lock: DirectoryLock,
         memory: Option<usize>,
         node: Option<OwnNode>,
     ) -> Result<Self, Error> {
@@ -674,14 +674,26 @@ pub(crate) fn store_path(dir: &Path, shard: ShardId) -> PathBuf {
     dir.join(format!("shard-{:05}", shard.0))
 }
 
-pub(crate) fn lock(dir: &Path) -> Result<File, Error> {
+/// Keeps other processes out of a directory until it is dropped.
+pub(crate) struct DirectoryLock(File);
+
+impl Drop for DirectoryLock {
+    /// Closing the file isn't enough. When this process starts another one, that one has the file open
+    /// too for a moment, and the lock would stay until then.
+    fn drop(&mut self) {
+        // If this fails, closing the file still gives the lock back.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(crate) fn lock(dir: &Path) -> Result<DirectoryLock, Error> {
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(dir.join("LOCK"))?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(DirectoryLock(file)),
         Err(TryLockError::WouldBlock) => Err(Error::Locked(dir.into())),
         Err(TryLockError::Error(e)) => Err(e.into()),
     }

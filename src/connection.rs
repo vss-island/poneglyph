@@ -13,7 +13,7 @@ use crate::actor::STACK_SIZE;
 use crate::sql::Database;
 use crate::sql::error::{SqlError, code};
 use crate::sql::session::{Outcome, Session};
-use crate::sql::value::{Type, Value, check_numeric, integer, out_of_range};
+use crate::sql::value::{Type, Value, check_numeric, integer};
 use crate::types::Error;
 
 /// Runs one statement after another. It can have one open transaction, like the connection of a client.
@@ -141,7 +141,10 @@ fn convert(value: &Value, ty: Type) -> Result<Value, SqlError> {
         (Value::Numeric(n), Type::Numeric) => check_numeric(n.clone()).map(Value::Numeric),
         (Value::Timestamptz(t), Type::Timestamptz) => match DateTime::from_timestamp_micros(*t) {
             Some(_) => Ok(value.clone()),
-            None => Err(out_of_range(ty)),
+            None => {
+                let message = format!("{ty} out of range");
+                Err(SqlError::new(code::DATETIME_OUT_OF_RANGE, message))
+            }
         },
         (Value::Int(n), Type::Int2 | Type::Int4 | Type::Int8) => integer(*n, ty),
         (Value::Int(n), Type::Numeric) => Ok(Value::Numeric(BigDecimal::from(*n))),
@@ -166,6 +169,52 @@ impl From<Outcome> for Rows {
                 ..Self::default()
             },
             Outcome::Done(_) | Outcome::Empty => Self::default(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Uuid;
+
+    #[test]
+    fn a_program_can_pass_any_value_that_fits() {
+        let text = |t: &str| Value::Text(t.into());
+        let number = |t: &str| Value::Numeric(t.parse().unwrap());
+        let id = Uuid::from_u128(1);
+        for (value, ty, expected) in [
+            (Value::Null, Type::Uuid, Value::Null),
+            (Value::Int(5), Type::Int2, Value::Int(5)),
+            (Value::Int(5), Type::Numeric, number("5")),
+            (number("1.50"), Type::Numeric, number("1.50")),
+            (Value::Uuid(id), Type::Uuid, Value::Uuid(id)),
+            (text(&id.to_string()), Type::Uuid, Value::Uuid(id)),
+            (text("5"), Type::Int8, Value::Int(5)),
+            (text("5"), Type::Text, text("5")),
+            (
+                Value::Timestamptz(0),
+                Type::Timestamptz,
+                Value::Timestamptz(0),
+            ),
+        ] {
+            assert_eq!(convert(&value, ty), Ok(expected), "{value:?} as {ty}");
+        }
+        for (value, ty, expected) in [
+            (Value::Int(40_000), Type::Int2, code::OUT_OF_RANGE),
+            (Value::Int(5), Type::Text, code::TYPE_MISMATCH),
+            (Value::Int(1), Type::Bool, code::TYPE_MISMATCH),
+            (number("5"), Type::Int8, code::TYPE_MISMATCH),
+            (Value::Uuid(id), Type::Text, code::TYPE_MISMATCH),
+            (text("five"), Type::Int8, code::INVALID_TEXT),
+            (
+                Value::Timestamptz(i64::MAX),
+                Type::Timestamptz,
+                code::DATETIME_OUT_OF_RANGE,
+            ),
+        ] {
+            let error = convert(&value, ty).unwrap_err();
+            assert_eq!(error.code, expected, "{value:?} as {ty}");
         }
     }
 }

@@ -837,3 +837,6 @@ fn failed_transaction() -> SqlError {
     let message = "current transaction is aborted, commands ignored until end of transaction block";
     SqlError::new(code::FAILED_TRANSACTION, message)
 }
+
+#[cfg(test)]
+mod tests;
