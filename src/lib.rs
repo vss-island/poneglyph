@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod actor;
+mod entry;
 mod ledger;
 mod log;
 mod record;
@@ -12,6 +13,7 @@ mod sim;
 mod sql;
 mod state;
 mod storage;
+mod store;
 mod types;
 
 pub use ledger::Ledger;

@@ -226,7 +226,7 @@ impl Record {
     }
 }
 
-fn put_writes(out: &mut Vec<u8>, writes: &[Write]) {
+pub(crate) fn put_writes(out: &mut Vec<u8>, writes: &[Write]) {
     out.extend((writes.len() as u32).to_le_bytes());
     for write in writes {
         match write {
@@ -234,11 +234,7 @@ fn put_writes(out: &mut Vec<u8>, writes: &[Write]) {
                 out.push(1);
                 out.extend(account.id.0.to_le_bytes());
                 out.extend(account.ledger.0.to_le_bytes());
-                out.push(match account.limit {
-                    BalanceLimit::None => 0,
-                    BalanceLimit::DebitsWithinCredits => 1,
-                    BalanceLimit::CreditsWithinDebits => 2,
-                });
+                out.push(limit_code(account.limit));
             }
             Write::Transfer(t) => {
                 out.push(2);
@@ -263,7 +259,7 @@ fn put_writes(out: &mut Vec<u8>, writes: &[Write]) {
     }
 }
 
-fn take_writes(input: &mut &[u8]) -> Option<Vec<Write>> {
+pub(crate) fn take_writes(input: &mut &[u8]) -> Option<Vec<Write>> {
     let count = u32::from_le_bytes(take(input)?);
     // A wrong count runs out of input before it can use much memory.
     let mut writes = Vec::new();
@@ -272,12 +268,7 @@ fn take_writes(input: &mut &[u8]) -> Option<Vec<Write>> {
             [1] => Write::OpenAccount(Account {
                 id: AccountId(u128::from_le_bytes(take(input)?)),
                 ledger: LedgerCode(u32::from_le_bytes(take(input)?)),
-                limit: match take(input)? {
-                    [0] => BalanceLimit::None,
-                    [1] => BalanceLimit::DebitsWithinCredits,
-                    [2] => BalanceLimit::CreditsWithinDebits,
-                    _ => return None,
-                },
+                limit: take_limit(input)?,
             }),
             [2] => Write::Transfer(Transfer {
                 id: TransferId(u128::from_le_bytes(take(input)?)),
@@ -303,30 +294,47 @@ fn take_writes(input: &mut &[u8]) -> Option<Vec<Write>> {
     Some(writes)
 }
 
-fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(crate) fn limit_code(limit: BalanceLimit) -> u8 {
+    match limit {
+        BalanceLimit::None => 0,
+        BalanceLimit::DebitsWithinCredits => 1,
+        BalanceLimit::CreditsWithinDebits => 2,
+    }
+}
+
+pub(crate) fn take_limit(input: &mut &[u8]) -> Option<BalanceLimit> {
+    Some(match take(input)? {
+        [0] => BalanceLimit::None,
+        [1] => BalanceLimit::DebitsWithinCredits,
+        [2] => BalanceLimit::CreditsWithinDebits,
+        _ => return None,
+    })
+}
+
+pub(crate) fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend((bytes.len() as u32).to_le_bytes());
     out.extend(bytes);
 }
 
-fn take_bytes<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
+pub(crate) fn take_bytes<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
     let len = u32::from_le_bytes(take(input)?);
     let (head, rest) = input.split_at_checked(len as usize)?;
     *input = rest;
     Some(head)
 }
 
-fn put_attempt(out: &mut Vec<u8>, a: Attempt) {
+pub(crate) fn put_attempt(out: &mut Vec<u8>, a: Attempt) {
     out.extend(a.coordinator.0.to_le_bytes());
     out.extend(a.lsn.to_le_bytes());
 }
 
-fn take<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
+pub(crate) fn take<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
     let (head, rest) = input.split_first_chunk::<N>()?;
     *input = rest;
     Some(*head)
 }
 
-fn take_attempt(input: &mut &[u8]) -> Option<Attempt> {
+pub(crate) fn take_attempt(input: &mut &[u8]) -> Option<Attempt> {
     Some(Attempt {
         coordinator: ShardId(u16::from_le_bytes(take(input)?)),
         lsn: u64::from_le_bytes(take(input)?),

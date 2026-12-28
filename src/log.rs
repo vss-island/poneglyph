@@ -4,11 +4,10 @@
 //! crash can only damage the last frame, and nobody has been told about that frame yet. Recovery
 //! drops a damaged last frame and refuses to open a log that is damaged anywhere else.
 
-use std::fmt;
 use std::io;
 
 use crate::record::{Entry, Lsn};
-use crate::storage::Storage;
+use crate::storage::{Storage, StorageError};
 use crate::types::ShardId;
 
 const FILE_MAGIC: [u8; 8] = *b"PONEGLYF";
@@ -24,27 +23,6 @@ pub(crate) const MAX_PAYLOAD: usize = 1 << 20;
 
 /// The leader's term, once shards are replicated. Until then there is only ever one.
 const EPOCH: u64 = 1;
-
-#[derive(Debug)]
-pub(crate) enum LogError {
-    Io(io::Error),
-    Corrupt(String),
-}
-
-impl fmt::Display for LogError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "I/O error: {e}"),
-            Self::Corrupt(detail) => write!(f, "corrupt log: {detail}"),
-        }
-    }
-}
-
-impl From<io::Error> for LogError {
-    fn from(e: io::Error) -> Self {
-        Self::Io(e)
-    }
-}
 
 /// Written once at the start of the file, so a log can't be opened as another shard's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,14 +91,44 @@ impl FrameHeader {
     }
 }
 
+/// A place between two frames of a log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LogPosition {
+    /// The byte where the next frame starts.
+    pub offset: u64,
+    /// The byte where the last frame starts, or 0 before the first frame.
+    pub last_frame: u64,
+    pub next_lsn: Lsn,
+    /// Checksum of the last frame, or of the file header. Each frame stores its predecessor's, which
+    /// chains them.
+    pub last_crc: u32,
+    /// Timestamp of the last record, or 0 for an empty log.
+    pub last_at: u64,
+}
+
+/// Takes in the records of a log while it is being opened.
+pub(crate) trait Replay {
+    fn record(&mut self, lsn: Lsn, entry: &Entry) -> Result<(), StorageError>;
+
+    /// Called after each frame.
+    fn end_frame(&mut self, _position: LogPosition) -> Result<(), StorageError> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl<F: FnMut(Lsn, &Entry)> Replay for F {
+    fn record(&mut self, lsn: Lsn, entry: &Entry) -> Result<(), StorageError> {
+        self(lsn, entry);
+        Ok(())
+    }
+}
+
 pub(crate) struct Log<S> {
     storage: S,
     database: u128,
     shard: ShardId,
-    next_lsn: Lsn,
-    /// Checksum of the last frame. Each frame stores its predecessor's, which chains them.
-    last_crc: u32,
-    last_at: u64,
+    position: LogPosition,
 }
 
 impl<S: Storage> Log<S> {
@@ -129,21 +137,24 @@ impl<S: Storage> Log<S> {
         storage.sync()
     }
 
-    /// Checks the whole log, hands every record to `replay` in order, and drops a torn last frame.
+    /// Hands every record after `start` to `replay` in order, and drops a torn last frame. Without
+    /// `start`, that is the whole log. What comes before `start` is not checked, except for its last
+    /// frame, which shows that the position belongs to this log.
     pub fn open(
         mut storage: S,
         expected: &LogIdentity,
-        mut replay: impl FnMut(Lsn, &Entry) -> Result<(), String>,
-    ) -> Result<Self, LogError> {
+        start: Option<LogPosition>,
+        replay: &mut impl Replay,
+    ) -> Result<Self, StorageError> {
         let len = storage.len()?;
         if len < FILE_HEADER_LEN as u64 {
-            return Err(LogError::Corrupt("the file header is missing".into()));
+            return Err(StorageError::Corrupt("the file header is missing".into()));
         }
         let mut header = [0; FILE_HEADER_LEN];
         storage.read_exact_at(0, &mut header)?;
-        let identity = LogIdentity::decode(&header).map_err(LogError::Corrupt)?;
+        let identity = LogIdentity::decode(&header).map_err(StorageError::Corrupt)?;
         if identity != *expected {
-            return Err(LogError::Corrupt(format!(
+            return Err(StorageError::Corrupt(format!(
                 "the log belongs to {identity:?}, not {expected:?}"
             )));
         }
@@ -152,23 +163,43 @@ impl<S: Storage> Log<S> {
         // on it, or a later power loss could take back something this run has already reported.
         storage.sync()?;
 
-        let mut log = Self {
-            storage,
-            database: identity.database,
-            shard: identity.shard,
+        let beginning = LogPosition {
+            offset: FILE_HEADER_LEN as u64,
+            last_frame: 0,
             next_lsn: 1,
             last_crc: u32_at(&header, 32),
             last_at: 0,
         };
-        let mut offset = FILE_HEADER_LEN as u64;
+        let mut log = Self {
+            storage,
+            database: identity.database,
+            shard: identity.shard,
+            position: start.unwrap_or(beginning),
+        };
         let mut frame = Vec::new();
-        while offset < len {
+        if log.position != beginning {
+            let LogPosition {
+                offset, last_frame, ..
+            } = log.position;
+            let last = if offset <= len {
+                log.read_frame(last_frame, offset, &mut frame)?
+            } else {
+                None
+            };
+            if last.is_none_or(|header| header.crc != log.position.last_crc) {
+                return Err(StorageError::Corrupt(format!(
+                    "it doesn't have the frame at byte {last_frame} that the store was made from"
+                )));
+            }
+        }
+        while log.position.offset < len {
+            let offset = log.position.offset;
             let Some(header) = log.read_frame(offset, len, &mut frame)? else {
                 log.drop_torn_frame(offset, len)?;
                 break;
             };
-            log.replay_frame(offset, &header, &frame[FRAME_HEADER_LEN..], &mut replay)?;
-            offset += frame.len() as u64;
+            log.replay_frame(&header, &frame, replay)?;
+            replay.end_frame(log.position)?;
         }
         Ok(log)
     }
@@ -203,44 +234,55 @@ impl<S: Storage> Log<S> {
 
     fn replay_frame(
         &mut self,
-        offset: u64,
         header: &FrameHeader,
-        mut payload: &[u8],
-        replay: &mut impl FnMut(Lsn, &Entry) -> Result<(), String>,
-    ) -> Result<(), LogError> {
-        let corrupt = |what: String| LogError::Corrupt(format!("frame at byte {offset}: {what}"));
+        frame: &[u8],
+        replay: &mut impl Replay,
+    ) -> Result<(), StorageError> {
+        let offset = self.position.offset;
+        let corrupt =
+            |what: String| StorageError::Corrupt(format!("frame at byte {offset}: {what}"));
         if header.epoch != EPOCH || header.reserved != 0 || header.count == 0 {
             return Err(corrupt("its header has unsupported values".into()));
         }
         if header.shard != self.shard {
             return Err(corrupt("it belongs to another shard".into()));
         }
-        if header.prev_crc != self.last_crc || header.first_lsn != self.next_lsn {
+        let mut position = self.position;
+        if header.prev_crc != position.last_crc || header.first_lsn != position.next_lsn {
             return Err(corrupt("it does not follow the frame before it".into()));
         }
+        let mut payload = &frame[FRAME_HEADER_LEN..];
         for _ in 0..header.count {
             let entry = Entry::decode(&mut payload)
                 .ok_or_else(|| corrupt("it holds an unknown record".into()))?;
-            if entry.at <= self.last_at {
+            if entry.at <= position.last_at {
                 return Err(corrupt("its timestamps go back".into()));
             }
-            self.last_at = entry.at;
-            replay(self.next_lsn, &entry)
-                .map_err(|e| corrupt(format!("record {}: {e}", self.next_lsn)))?;
-            self.next_lsn += 1;
+            position.last_at = entry.at;
+            let lsn = position.next_lsn;
+            replay.record(lsn, &entry).map_err(|e| match e {
+                StorageError::Corrupt(e) => corrupt(format!("record {lsn}: {e}")),
+                e => e,
+            })?;
+            position.next_lsn += 1;
         }
         if !payload.is_empty() {
             return Err(corrupt("it has extra bytes".into()));
         }
-        self.last_crc = header.crc;
+        self.position = LogPosition {
+            offset: offset + frame.len() as u64,
+            last_frame: offset,
+            last_crc: header.crc,
+            ..position
+        };
         Ok(())
     }
 
     /// Cuts off a damaged frame at `offset`, unless something after it shows that it was not the
     /// last one. In that case it had been synced, so cutting it would lose real history.
-    fn drop_torn_frame(&mut self, offset: u64, len: u64) -> Result<(), LogError> {
+    fn drop_torn_frame(&mut self, offset: u64, len: u64) -> Result<(), StorageError> {
         let tail_len = len - offset;
-        let corrupt = || LogError::Corrupt(format!("the frame at byte {offset} is damaged"));
+        let corrupt = || StorageError::Corrupt(format!("the frame at byte {offset} is damaged"));
         if tail_len > (FRAME_HEADER_LEN + MAX_PAYLOAD) as u64 {
             return Err(corrupt());
         }
@@ -255,7 +297,7 @@ impl<S: Storage> Log<S> {
                 && let Some(frame) = rest.get(..FRAME_HEADER_LEN + header.payload_len)
                 && self.frame_crc(frame) == header.crc
                 && header.shard == self.shard
-                && header.first_lsn > self.next_lsn
+                && header.first_lsn > self.position.next_lsn
                 && header.count > 0
             {
                 return Err(corrupt());
@@ -266,13 +308,8 @@ impl<S: Storage> Log<S> {
         Ok(())
     }
 
-    /// Timestamp of the last record, or 0 for an empty log.
-    pub fn last_at(&self) -> u64 {
-        self.last_at
-    }
-
-    pub fn next_lsn(&self) -> Lsn {
-        self.next_lsn
+    pub fn position(&self) -> LogPosition {
+        self.position
     }
 
     /// Writes the records and returns once they are on disk.
@@ -301,9 +338,9 @@ impl<S: Storage> Log<S> {
             frame[0..4].copy_from_slice(&FRAME_MAGIC);
             frame[4..8].copy_from_slice(&payload_len.to_le_bytes());
             frame[8..16].copy_from_slice(&EPOCH.to_le_bytes());
-            frame[16..24].copy_from_slice(&self.next_lsn.to_le_bytes());
+            frame[16..24].copy_from_slice(&self.position.next_lsn.to_le_bytes());
             frame[24..28].copy_from_slice(&(chunk.len() as u32).to_le_bytes());
-            frame[28..32].copy_from_slice(&self.last_crc.to_le_bytes());
+            frame[28..32].copy_from_slice(&self.position.last_crc.to_le_bytes());
             // Names the owner of the frame, so that shards can share one log later.
             frame[32..34].copy_from_slice(&self.shard.0.to_le_bytes());
             let crc = self.frame_crc(&frame);
@@ -311,9 +348,16 @@ impl<S: Storage> Log<S> {
 
             self.storage.append(&frame)?;
             self.storage.sync()?;
-            self.next_lsn += chunk.len() as u64;
-            self.last_crc = crc;
-            self.last_at = chunk.last().map_or(self.last_at, |e| e.at);
+            let LogPosition {
+                offset, next_lsn, ..
+            } = self.position;
+            self.position = LogPosition {
+                offset: offset + frame.len() as u64,
+                last_frame: offset,
+                next_lsn: next_lsn + chunk.len() as u64,
+                last_crc: crc,
+                last_at: chunk.last().expect("it is not empty").at,
+            };
         }
         Ok(())
     }
@@ -351,6 +395,8 @@ mod tests {
         shard_count: 4,
     };
 
+    fn ignore(_: Lsn, _: &Entry) {}
+
     fn entry(n: u64) -> Entry {
         Entry {
             at: n,
@@ -358,12 +404,11 @@ mod tests {
         }
     }
 
-    fn open(bytes: Vec<u8>) -> Result<(Vec<Entry>, MemDisk), LogError> {
+    fn open(bytes: Vec<u8>) -> Result<(Vec<Entry>, MemDisk), StorageError> {
         let disk = MemDisk::with_bytes(bytes);
         let mut seen = Vec::new();
-        Log::open(disk.clone(), &ID, |_, r| {
+        Log::open(disk.clone(), &ID, None, &mut |_, r: &Entry| {
             seen.push(r.clone());
-            Ok(())
         })?;
         Ok((seen, disk))
     }
@@ -372,7 +417,7 @@ mod tests {
     fn sample() -> (Vec<u8>, Vec<usize>) {
         let mut disk = MemDisk::default();
         Log::create(&mut disk, &ID).unwrap();
-        let mut log = Log::open(disk.clone(), &ID, |_, _| Ok(())).unwrap();
+        let mut log = Log::open(disk.clone(), &ID, None, &mut ignore).unwrap();
         let mut ends = vec![disk.bytes().len()];
         for hold in 1..=3 {
             log.append(&[entry(hold)]).unwrap();
@@ -396,7 +441,7 @@ mod tests {
     fn appending_works_after_a_torn_frame_is_dropped() {
         let (bytes, _) = sample();
         let disk = MemDisk::with_bytes(bytes[..bytes.len() - 1].to_vec());
-        let mut log = Log::open(disk.clone(), &ID, |_, _| Ok(())).unwrap();
+        let mut log = Log::open(disk.clone(), &ID, None, &mut ignore).unwrap();
         log.append(&[entry(77)]).unwrap();
         let (seen, _) = open(disk.bytes()).unwrap();
         assert_eq!(seen.len(), 3);
@@ -410,7 +455,7 @@ mod tests {
             let mut edited = bytes.clone();
             edited[at] ^= 0x10;
             let result = open(edited);
-            assert!(matches!(result, Err(LogError::Corrupt(_))), "byte {at}");
+            assert!(matches!(result, Err(StorageError::Corrupt(_))), "byte {at}");
         }
     }
 
@@ -418,7 +463,7 @@ mod tests {
     fn removing_a_frame_from_the_middle_is_refused() {
         let (mut bytes, ends) = sample();
         bytes.drain(ends[1]..ends[2]);
-        assert!(matches!(open(bytes), Err(LogError::Corrupt(_))));
+        assert!(matches!(open(bytes), Err(StorageError::Corrupt(_))));
     }
 
     #[test]
@@ -428,8 +473,8 @@ mod tests {
             shard: ShardId(2),
             ..ID
         };
-        let result = Log::open(MemDisk::with_bytes(bytes), &other, |_, _| Ok(()));
-        assert!(matches!(result, Err(LogError::Corrupt(_))));
+        let result = Log::open(MemDisk::with_bytes(bytes), &other, None, &mut ignore);
+        assert!(matches!(result, Err(StorageError::Corrupt(_))));
     }
 
     #[test]
@@ -453,7 +498,7 @@ mod tests {
             .collect();
         let mut disk = MemDisk::default();
         Log::create(&mut disk, &ID).unwrap();
-        let mut log = Log::open(disk.clone(), &ID, |_, _| Ok(())).unwrap();
+        let mut log = Log::open(disk.clone(), &ID, None, &mut ignore).unwrap();
         log.append(&entries).unwrap();
         assert!(open(disk.bytes()).unwrap().0 == entries);
     }
@@ -463,7 +508,7 @@ mod tests {
         let (mut bytes, ends) = sample();
         let start = ends[2];
         bytes[start + at..start + at + value.len()].copy_from_slice(value);
-        let log = Log::open(MemDisk::with_bytes(sample().0), &ID, |_, _| Ok(())).unwrap();
+        let log = Log::open(MemDisk::with_bytes(sample().0), &ID, None, &mut ignore).unwrap();
         let crc = log.frame_crc(&bytes[start..]);
         bytes[start + CRC_AT..start + FRAME_HEADER_LEN].copy_from_slice(&crc.to_le_bytes());
         bytes
@@ -478,7 +523,7 @@ mod tests {
             with_last_header(24, &0u32.to_le_bytes()),
             with_last_header(34, &1u16.to_le_bytes()),
         ] {
-            assert!(matches!(open(bytes), Err(LogError::Corrupt(_))));
+            assert!(matches!(open(bytes), Err(StorageError::Corrupt(_))));
         }
     }
 
@@ -513,7 +558,7 @@ mod tests {
             };
             let (bytes, _) = sample();
             let disk = MemDisk::with_bytes(bytes);
-            let mut log = Log::open(disk.clone(), &ID, |_, _| Ok(())).unwrap();
+            let mut log = Log::open(disk.clone(), &ID, None, &mut ignore).unwrap();
             let record = Record::Applied {
                 writes: vec![crate::types::Write::Transfer(transfer)],
             };

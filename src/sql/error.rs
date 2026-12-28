@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use crate::storage::StorageError;
+
 /// See <https://www.postgresql.org/docs/current/errcodes-appendix.html>.
 pub(crate) mod code {
     pub const UNSUPPORTED: &str = "0A000";
@@ -40,6 +42,7 @@ pub(crate) mod code {
     pub const TOO_MANY_COLUMNS: &str = "54011";
     pub const TOO_COMPLEX: &str = "54001";
     pub const UNAVAILABLE: &str = "57P03";
+    pub const IO: &str = "58030";
     pub const INTERNAL: &str = "XX000";
     pub const CORRUPT: &str = "XX001";
 }
@@ -69,6 +72,16 @@ impl SqlError {
     pub(crate) fn hint(mut self, hint: &'static str) -> Self {
         self.hint = Some(hint);
         self
+    }
+}
+
+impl From<StorageError> for SqlError {
+    fn from(e: StorageError) -> Self {
+        let code = match e {
+            StorageError::Io(_) => code::IO,
+            StorageError::Corrupt(_) | StorageError::CorruptStore { .. } => code::CORRUPT,
+        };
+        Self::new(code, e.to_string())
     }
 }
 

@@ -335,6 +335,9 @@ fn files_that_are_wrong_are_refused_and_left_alone() {
         let copy = tempfile::tempdir().unwrap();
         for file in fs::read_dir(path).unwrap() {
             let file = file.unwrap();
+            if file.file_type().unwrap().is_dir() {
+                continue; // The stores are empty, and are made again.
+            }
             fs::copy(file.path(), copy.path().join(file.file_name())).unwrap();
         }
         damage(copy.path());
@@ -365,6 +368,103 @@ fn files_that_are_wrong_are_refused_and_left_alone() {
         let result = Ledger::create(path, shard_count);
         assert!(matches!(result, Err(Error::Corrupt { .. })));
         assert_eq!([read(0), read(1)], before);
+    }
+}
+
+/// The names and sizes of a shard's runs.
+fn runs(store: &Path) -> Vec<(String, u64)> {
+    let files = fs::read_dir(store).unwrap().map(Result::unwrap);
+    let mut runs: Vec<_> = files
+        .map(|f| {
+            let name = f.file_name().into_string().unwrap();
+            (name, f.metadata().unwrap().len())
+        })
+        .filter(|(name, _)| name.ends_with(".run"))
+        .collect();
+    runs.sort();
+    runs
+}
+
+/// More than fits in memory at once, so that most of it has to come from the store.
+#[test]
+fn history_and_past_balances_come_from_disk() {
+    const COUNT: u128 = 150_000;
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Ledger::create(dir.path(), 1).unwrap();
+    let before = ledger.totals_at(id(0, 1), u64::MAX).unwrap();
+    assert_eq!(before, None);
+    for n in 0..10 {
+        open_account(&ledger, id(0, n), EUR, BalanceLimit::None);
+    }
+    let make = |n: u128| transfer(n, id(0, n % 10), id(0, (n / 10 + n + 1) % 10), n % 7 + 1);
+    // Some have the same account twice.
+    let all: Vec<_> = (0..COUNT)
+        .map(make)
+        .filter(|t| t.debit != t.credit)
+        .collect();
+    let mut expected = vec![Totals::default(); 10];
+    let mut checkpoints = Vec::new();
+    for batch in all.chunks(5_000) {
+        let receipts = ledger.transfer_many(batch);
+        for t in batch {
+            expected[(t.debit.0 >> 16) as usize].debits_posted += t.amount;
+            expected[(t.credit.0 >> 16) as usize].credits_posted += t.amount;
+        }
+        let last = receipts.last().unwrap().as_ref().unwrap().posted_at;
+        checkpoints.push((last, expected.clone()));
+    }
+    let check = |ledger: &Ledger| {
+        for (at, expected) in &checkpoints {
+            for (n, totals) in expected.iter().enumerate() {
+                let found = ledger.totals_at(id(0, n as u128), *at).unwrap();
+                assert_eq!(found, Some(*totals));
+            }
+        }
+        assert_eq!(ledger.totals_at(id(0, 1), 1_000).unwrap(), None);
+        for t in all.iter().step_by(1_009) {
+            let found = ledger.posted_transfer(t.id).unwrap().unwrap();
+            assert_eq!(found.transfer, *t);
+            assert!(ledger.transfer(*t).unwrap().duplicate);
+        }
+        let count = ledger.summary(ShardId(0)).unwrap().posted_transfers;
+        assert_eq!(count, all.len());
+        check_balanced(ledger);
+    };
+    check(&ledger);
+    drop(ledger);
+    let store = dir.path().join("shard-00000");
+    assert!(!runs(&store).is_empty());
+    check(&Ledger::open(dir.path()).unwrap());
+
+    // The store can always be made again from the log.
+    fs::remove_dir_all(&store).unwrap();
+    let ledger = Ledger::open(dir.path()).unwrap();
+    check(&ledger);
+    drop(ledger);
+
+    // A damaged one is noticed, and the error says what to do.
+    let (name, _) = runs(&store).pop().unwrap();
+    let mut bytes = fs::read(store.join(&name)).unwrap();
+    let end = bytes.len() - 10;
+    bytes[end] ^= 1;
+    fs::write(store.join(&name), bytes).unwrap();
+    match Ledger::open(dir.path()).map(drop) {
+        Err(Error::Corrupt { path, detail }) => {
+            assert_eq!(path, store);
+            assert!(detail.contains(&name) && detail.contains("from the log"));
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // A log that lost its end doesn't match the store any more.
+    fs::remove_dir_all(&store).unwrap();
+    drop(Ledger::open(dir.path()).unwrap());
+    let log = dir.path().join("shard-00000.log");
+    let file = fs::OpenOptions::new().write(true).open(&log).unwrap();
+    file.set_len(5_000).unwrap();
+    match Ledger::open(dir.path()).map(drop) {
+        Err(Error::Corrupt { path, .. }) => assert_eq!(path, log),
+        other => panic!("{other:?}"),
     }
 }
 

@@ -7,19 +7,26 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
 
 use crate::actor::{ActorSystem, ReplyTo};
-use crate::log::{FILE_HEADER_LEN, Log, LogError, LogIdentity};
+use crate::log::{FILE_HEADER_LEN, Log, LogIdentity};
 use crate::shard::{Input, Scope, Shard, recover_all};
 use crate::state::State;
-use crate::storage::sync_dir;
+use crate::storage::{FsDirectory, StorageError, sync_dir};
 use crate::types::{
     Account, AccountBalance, AccountId, CommitReceipt, Error, PostedTransfer, Receipt, Reject,
-    ShardId, ShardSummary, Transaction, Transfer, TransferId,
+    ShardId, ShardSummary, Totals, Transaction, Transfer, TransferId,
 };
 
 /// The manifest is a log header under this shard number. It is written last, so its presence
 /// means that every shard's log was created. No shard can have this number, because the count is a
 /// `u16` and numbering starts at zero.
 const MANIFEST_SHARD: ShardId = ShardId(u16::MAX);
+
+/// How much new data all shards together keep in memory before it goes to their stores, roughly. One
+/// shard needs up to twice its part, because it takes in more while it writes.
+const MEMORY: usize = 256 << 20;
+/// A shard with more than this would take too long to restart, and to prepare what it writes.
+const MAX_MEMORY_PER_SHARD: usize = 16 << 20;
+const MIN_MEMORY_PER_SHARD: usize = 1 << 20;
 
 /// An open ledger. Share it between threads by reference or in an `Arc`.
 ///
@@ -29,6 +36,7 @@ const MANIFEST_SHARD: ShardId = ShardId(u16::MAX);
 pub struct Ledger {
     /// Declared before the lock, so the actors stop before another process can get in.
     actors: ActorSystem,
+    dir: PathBuf,
     _lock: File,
 }
 
@@ -113,6 +121,8 @@ impl Ledger {
 
         // Open every log before starting any thread, so a damaged one leaves nothing running.
         let mut shards = Vec::new();
+        let memory = MEMORY / usize::from(manifest.shard_count);
+        let memory = memory.clamp(MIN_MEMORY_PER_SHARD, MAX_MEMORY_PER_SHARD);
         for shard in 0..manifest.shard_count {
             let path = log_path(dir, ShardId(shard));
             let identity = LogIdentity {
@@ -128,13 +138,15 @@ impl Ledger {
                 }
                 other => other?,
             };
-            shards.push(Shard::open(file, &identity).map_err(|e| log_error(path, e))?);
+            let directory = FsDirectory::open(store_path(dir, identity.shard))?;
+            let shard = Shard::open(file, Box::new(directory), &identity, memory);
+            shards.push(shard.map_err(|e| storage_error(dir, identity.shard, e))?);
         }
-        recover_all(&mut shards)
-            .map_err(|(i, e)| log_error(log_path(dir, ShardId(i as u16)), e))?;
+        recover_all(&mut shards).map_err(|(i, e)| storage_error(dir, ShardId(i as u16), e))?;
 
         Ok(Self {
             actors: ActorSystem::start(shards)?,
+            dir: dir.into(),
             _lock: lock,
         })
     }
@@ -221,21 +233,30 @@ impl Ledger {
     /// An account with its balance, which includes every transfer confirmed before this call.
     pub fn account(&self, id: AccountId) -> Result<Option<AccountBalance>, Error> {
         self.read(self.shard_of(id), Scope::Account(id), move |state| {
-            state.account(id).copied()
+            Ok(state.account(id).copied())
+        })
+    }
+
+    /// What an account had received and spent at a time in the past, in nanoseconds since the Unix
+    /// epoch. `None` if it wasn't open yet. A time in the future gives the totals of now.
+    ///
+    /// This is one lookup, however long the account's history is. The answer for a time in the past
+    /// never changes, as long as the machine's clock isn't set back.
+    pub fn totals_at(&self, id: AccountId, at: u64) -> Result<Option<Totals>, Error> {
+        self.read(self.shard_of(id), Scope::Past(id, at), move |state| {
+            state.totals_at(id, at)
         })
     }
 
     pub fn posted_transfer(&self, id: TransferId) -> Result<Option<PostedTransfer>, Error> {
         let shard = id.shard(self.shard_count());
-        self.read(shard, Scope::Transfer(id), move |state| {
-            state.transfer(id).copied()
-        })
+        self.read(shard, Scope::Transfer(id), move |state| state.transfer(id))
     }
 
     /// Totals for one shard as it is now. Summaries of different shards are not taken at the same
     /// instant, so they only add up while no transaction across shards is running.
     pub fn summary(&self, shard: ShardId) -> Result<ShardSummary, Error> {
-        self.read(shard, Scope::Unsettled, State::summary)
+        self.read(shard, Scope::Unsettled, |state| Ok(state.summary()))
     }
 
     /// Runs `f` on a shard's own thread.
@@ -243,7 +264,7 @@ impl Ledger {
         &self,
         shard: ShardId,
         scope: Scope,
-        f: impl FnOnce(&State) -> R + Send + 'static,
+        f: impl FnOnce(&State) -> Result<R, StorageError> + Send + 'static,
     ) -> Result<R, Error> {
         if shard.0 >= self.shard_count() {
             return Err(Reject::UnknownShard(shard).into());
@@ -254,7 +275,10 @@ impl Ledger {
         });
         self.actors.send(shard, Input::Read { scope, run });
         match replies.recv() {
-            Ok(result) => result.map_err(|stopped| self.unavailable(stopped)),
+            Ok(result) => {
+                let result = result.map_err(|stopped| self.unavailable(stopped))?;
+                result.map_err(|e| storage_error(&self.dir, shard, e))
+            }
             Err(_) => Err(self.unavailable(shard)),
         }
     }
@@ -299,7 +323,7 @@ impl Ledger {
 
 /// Checks every log in `dir` before a new ledger touches any of them.
 ///
-/// Logs without records are left over from a crash during creation. Anything more is history whose
+/// A store is only made once there is a manifest. Logs without records are left over from a crash during creation. Anything more is history whose
 /// manifest went missing.
 fn refuse_existing_history(dir: &Path) -> Result<(), Error> {
     for file in fs::read_dir(dir)? {
@@ -307,8 +331,8 @@ fn refuse_existing_history(dir: &Path) -> Result<(), Error> {
         let name = file.file_name();
         let name = name.to_string_lossy();
         if name.starts_with("shard-")
-            && name.ends_with(".log")
-            && file.metadata()?.len() > FILE_HEADER_LEN as u64
+            && (file.file_type()?.is_dir()
+                || name.ends_with(".log") && file.metadata()?.len() > FILE_HEADER_LEN as u64)
         {
             return Err(Error::Corrupt {
                 path: file.path(),
@@ -319,10 +343,20 @@ fn refuse_existing_history(dir: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-fn log_error(path: PathBuf, e: LogError) -> Error {
+fn storage_error(dir: &Path, shard: ShardId, e: StorageError) -> Error {
     match e {
-        LogError::Io(e) => Error::Io(e),
-        LogError::Corrupt(detail) => Error::Corrupt { path, detail },
+        StorageError::Io(e) => Error::Io(e),
+        StorageError::Corrupt(detail) => Error::Corrupt {
+            path: log_path(dir, shard),
+            detail,
+        },
+        StorageError::CorruptStore { file, detail } => Error::Corrupt {
+            path: store_path(dir, shard),
+            detail: format!(
+                "{file}: {detail}. Everything in this directory can be made again from the log. \
+                 Move the directory away while the database is stopped, and start it again"
+            ),
+        },
     }
 }
 
@@ -332,6 +366,11 @@ fn manifest_path(dir: &Path) -> PathBuf {
 
 fn log_path(dir: &Path, shard: ShardId) -> PathBuf {
     dir.join(format!("shard-{:05}.log", shard.0))
+}
+
+/// The directory of a shard's store.
+fn store_path(dir: &Path, shard: ShardId) -> PathBuf {
+    dir.join(format!("shard-{:05}", shard.0))
 }
 
 fn lock(dir: &Path) -> Result<File, Error> {

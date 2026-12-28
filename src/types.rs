@@ -257,9 +257,9 @@ pub struct PostedTransfer {
     pub posted_at: u64,
 }
 
-/// Totals of one ledger code on one shard.
+/// Posted debits and credits, of one account or of all accounts with one ledger code on one shard.
 ///
-/// Added over all shards with [`u128::wrapping_add`], `debits_posted` equals `credits_posted`
+/// For a ledger code, added over all shards with [`u128::wrapping_add`], `debits_posted` equals `credits_posted`
 /// whenever `pending_holds` is zero everywhere. The totals wrap around at 2^128.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Totals {

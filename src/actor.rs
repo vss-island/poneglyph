@@ -9,14 +9,13 @@
 //! between shards will need a sync that doesn't block.
 
 use std::io;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::log::LogError;
 use crate::shard::{CommitResult, Input, Output, Shard};
-use crate::storage::Storage;
+use crate::storage::{Storage, StorageError};
 use crate::types::ShardId;
 
 /// The most messages an actor handles with one disk sync.
@@ -148,8 +147,20 @@ fn handle_mail<S: Storage>(
     shard: &mut Shard<S, ReplyTo>,
     inbox: &Receiver<Mail>,
     peers: &Peers,
-) -> Result<(), LogError> {
-    while let Ok(first) = inbox.recv() {
+) -> Result<(), StorageError> {
+    loop {
+        let first = match inbox.try_recv() {
+            Ok(mail) => mail,
+            // Use the time for work that would otherwise get in the way of later requests.
+            Err(TryRecvError::Empty) if shard.has_work() => {
+                shard.work()?;
+                continue;
+            }
+            Err(_) => match inbox.recv() {
+                Ok(mail) => mail,
+                Err(_) => break,
+            },
+        };
         // Whatever arrived during the last sync becomes the next batch.
         let mut inputs = Vec::new();
         let mut stopping = false;
@@ -166,6 +177,7 @@ fn handle_mail<S: Storage>(
             }
         }
         peers.deliver(shard.step(inputs, now())?);
+        shard.maintain()?;
         if stopping {
             break;
         }
@@ -188,6 +200,7 @@ mod tests {
     use super::*;
     use crate::log::{Log, LogIdentity};
     use crate::shard::Scope;
+    use crate::sim::MemDirectory;
     use crate::state::State;
     use crate::types::*;
     use std::fs::File;
@@ -196,11 +209,11 @@ mod tests {
     struct FailingFile(File, std::sync::Arc<std::sync::atomic::AtomicBool>);
 
     impl Storage for FailingFile {
-        fn len(&mut self) -> io::Result<u64> {
-            Storage::len(&mut self.0)
+        fn len(&self) -> io::Result<u64> {
+            Storage::len(&self.0)
         }
-        fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-            Storage::read_exact_at(&mut self.0, offset, buf)
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            Storage::read_exact_at(&self.0, offset, buf)
         }
         fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
             self.0.append(bytes)
@@ -229,7 +242,8 @@ mod tests {
                 let file = tempfile::tempfile().unwrap();
                 let mut storage = FailingFile(file, std::sync::Arc::clone(&switches[i as usize]));
                 Log::create(&mut storage, &identity).unwrap();
-                Shard::open(storage, &identity).unwrap()
+                let directory = Box::new(MemDirectory::default());
+                Shard::open(storage, directory, &identity, 1 << 20).unwrap()
             })
             .collect();
         let system = ActorSystem::start(shards).unwrap();
