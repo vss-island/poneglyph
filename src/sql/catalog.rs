@@ -14,6 +14,8 @@ use crate::types::RowKey;
 pub(crate) enum TableId {
     Accounts,
     Transfers,
+    /// `accounts_at(…)`: the accounts as they were at a time.
+    AccountsAt,
     /// A table made with `CREATE TABLE`.
     User(u32),
     /// `information_schema.tables` and `information_schema.columns`.
@@ -113,7 +115,9 @@ impl Table {
     pub fn schema(&self) -> &'static str {
         match self.id {
             TableId::SchemaTables | TableId::SchemaColumns => "information_schema",
-            TableId::Accounts | TableId::Transfers | TableId::User(_) => "public",
+            TableId::Accounts | TableId::AccountsAt | TableId::Transfers | TableId::User(_) => {
+                "public"
+            }
         }
     }
 
@@ -138,6 +142,18 @@ impl Table {
                 Column::generated("credits_pending", Type::Numeric),
                 Column::generated("opened_at", Type::Timestamptz),
             ],
+            key: vec![0],
+        }
+    }
+
+    /// Without the pending amounts, because those of the past aren't kept.
+    fn accounts_at() -> Self {
+        let mut columns = Self::accounts().columns;
+        columns.retain(|c| !c.name.ends_with("_pending"));
+        Self {
+            id: TableId::AccountsAt,
+            name: "accounts_at".into(),
+            columns,
             key: vec![0],
         }
     }
@@ -310,6 +326,7 @@ pub(crate) fn decode_row(mut bytes: &[u8], columns: usize) -> Option<Vec<Value>>
 #[derive(Clone, Debug)]
 pub(crate) struct Catalog {
     tables: HashMap<String, Arc<Table>>,
+    accounts_at: Arc<Table>,
     schema_tables: Arc<Table>,
     schema_columns: Arc<Table>,
 }
@@ -324,6 +341,7 @@ impl Catalog {
         let text = |name| (name, Type::Text);
         Self {
             tables,
+            accounts_at: Arc::new(Table::accounts_at()),
             schema_tables: Arc::new(Table::schema_table(
                 TableId::SchemaTables,
                 "tables",
@@ -378,6 +396,12 @@ impl Catalog {
             }
             error
         })
+    }
+
+    /// Finds a function that is used like a table.
+    pub fn function(&self, schema: Option<&str>, name: &str) -> Option<Arc<Table>> {
+        let found = matches!((schema, name), (None | Some("public"), "accounts_at"));
+        found.then(|| self.accounts_at.clone())
     }
 
     /// The rows of `information_schema.tables` or `information_schema.columns`.

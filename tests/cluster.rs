@@ -403,13 +403,14 @@ async fn audit(servers: Arc<Servers>, end: Instant) -> usize {
             continue;
         };
         let balance = text(&client, "SELECT sum(balance) FROM accounts").await;
+        let past = text(&client, "SELECT sum(balance) FROM accounts_at(now())").await;
         let count = text(&client, "SELECT count(*) FROM transfers").await;
-        for result in [&balance, &count] {
+        for result in [&balance, &past, &count] {
             if let Err(e) = result {
                 assert!(is_outage(e), "{e:?}");
             }
         }
-        if let Ok(balance) = balance {
+        for balance in [balance, past].into_iter().flatten() {
             assert_eq!(balance, "0");
             answers += 1;
         }
