@@ -8,19 +8,22 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use poneglyph::{Cluster, Database, Error, ShardId, ShardPlace};
+use poneglyph::{Backup, Cluster, Database, Error, ShardId, ShardPlace};
 
 const HELP: &str = "\
 Usage: poneglyph [options] <directory>
        poneglyph --cluster <file> --node <number> [--create] [options] <directory>
        poneglyph --new-cluster <file> --nodes <addresses> [--shards <number>]
+       poneglyph --restore <backup> [--until <time>] <directory>
+       poneglyph --restore <backup> [--until <time>] --new-cluster <file> --nodes <addresses>
+       poneglyph --restore <backup> --cluster <file> --node <number> <directory>
        poneglyph --cluster <file> --show-shards
        poneglyph --cluster <file> --move-shard <number> --to <node>
 
 The first form serves the database in <directory> to Postgres clients, and creates it if there is
 none. The second does the same for one node of a database on several machines. The third makes the
-file that describes such a database. The last two ask its running nodes where the shards are, and
-move one of them to another node.
+file that describes such a database. The next three make a new database from a backup, as explained
+below. The last two ask the running nodes where the shards are, and move one of them to another node.
 
 Options:
   --listen <address>  Where to accept connections (default 127.0.0.1:5432). It has to be an address
@@ -39,6 +42,13 @@ Options for several machines:
   --node-listen <address>  Where to accept connections of other nodes, if that isn't the node's
                            address in the file, for example 0.0.0.0:5433
 
+Options for backups. The SQL statement BACKUP TO '/a/folder' makes one while the database runs.
+  --restore <backup>  Make a new database in <directory> with what is in this folder, and end. Start
+                      it without this option afterwards. For several machines, first make a cluster
+                      file with this option, and then use it on every machine with that file. Each
+                      one needs the folder, or a copy.
+  --until <time>      Leave out everything after this time, such as '2026-12-28 13:30:00+00'.
+
   --help              Show this text.";
 
 enum Command {
@@ -54,7 +64,14 @@ enum Command {
     NewCluster {
         file: PathBuf,
         nodes: Vec<String>,
-        shards: u16,
+        shards: Option<u16>,
+        restore: Option<RestoreOptions>,
+    },
+    Restore {
+        directory: PathBuf,
+        backup: RestoreOptions,
+        /// The cluster file and the number of the node.
+        node: Option<(PathBuf, u16)>,
     },
     Serve {
         directory: PathBuf,
@@ -71,6 +88,11 @@ struct NodeOptions {
     listen: Option<String>,
 }
 
+struct RestoreOptions {
+    backup: PathBuf,
+    until: Option<String>,
+}
+
 /// The value of an option, which may be given only once.
 fn set<T>(option: &mut Option<T>, name: &str, value: T) -> Result<(), String> {
     match option.replace(value) {
@@ -84,6 +106,7 @@ fn command() -> Result<Command, String> {
     let (mut listen, mut shards, mut new_cluster, mut nodes) = (None, None, None, None);
     let (mut cluster, mut node, mut create, mut node_listen) = (None, None, false, None);
     let (mut show_shards, mut move_shard, mut to) = (false, None, None);
+    let (mut restore, mut until) = (None, None);
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         let Some(name) = arg.to_str().filter(|a| a.starts_with('-')) else {
@@ -108,8 +131,9 @@ fn command() -> Result<Command, String> {
         match name {
             "--cluster" => set(&mut cluster, name, PathBuf::from(path()?))?,
             "--new-cluster" => set(&mut new_cluster, name, PathBuf::from(path()?))?,
+            "--restore" => set(&mut restore, name, PathBuf::from(path()?))?,
             "--listen" | "--shards" | "--nodes" | "--node" | "--node-listen" | "--move-shard"
-            | "--to" => {
+            | "--to" | "--until" => {
                 let value = path()?.into_string();
                 let value = value.map_err(|_| format!("the value of {name} is not text"))?;
                 match name {
@@ -140,6 +164,7 @@ fn command() -> Result<Command, String> {
                         };
                         set(option, name, number)?;
                     }
+                    "--until" => set(&mut until, name, value)?,
                     _ => set(&mut node_listen, name, value)?,
                 }
             }
@@ -157,6 +182,8 @@ fn command() -> Result<Command, String> {
             node.is_some(),
             node_listen.is_some(),
             create,
+            restore.is_some(),
+            until.is_some(),
         ];
         return match (cluster, show_shards, move_shard, to) {
             _ if others.contains(&true) => {
@@ -169,22 +196,47 @@ fn command() -> Result<Command, String> {
             _ => Err("use --cluster with either --show-shards, or --move-shard and --to".into()),
         };
     }
+    let restore = match (restore, until) {
+        (Some(backup), until) => Some(RestoreOptions { backup, until }),
+        (None, None) => None,
+        (None, Some(_)) => return Err("--until only goes with --restore".into()),
+    };
     if let Some(file) = new_cluster {
         let is_alone = directory.is_none() && listen.is_none() && cluster.is_none();
         if !is_alone || node.is_some() || create || node_listen.is_some() {
-            return Err("--new-cluster only goes with --nodes and --shards".into());
+            return Err("--new-cluster only goes with --nodes, --shards and --restore".into());
         }
         let nodes = nodes.ok_or("--new-cluster needs --nodes")?;
-        // Shards can move to other machines but not split, so there should be some to spare.
-        let shards = shards.unwrap_or(nodes.len().saturating_mul(8).min(1_024) as u16);
+        if restore.is_some() && shards.is_some() {
+            return Err("the number of shards is that of the backup".into());
+        }
         return Ok(Command::NewCluster {
             file,
             nodes,
             shards,
+            restore,
         });
     }
     if nodes.is_some() {
         return Err("--nodes only goes with --new-cluster".into());
+    }
+    if let Some(backup) = restore {
+        if listen.is_some() || shards.is_some() || create || node_listen.is_some() {
+            return Err("--restore ends when the files are there, and has no other options".into());
+        }
+        let node = match (cluster, node) {
+            (Some(cluster), Some(number)) => Some((cluster, number)),
+            (None, None) => None,
+            _ => return Err("a node needs both --cluster and --node".into()),
+        };
+        if node.is_some() && backup.until.is_some() {
+            return Err("--until is for making the cluster file, which then has the time".into());
+        }
+        return Ok(Command::Restore {
+            directory: directory.ok_or("the directory is missing")?,
+            backup,
+            node,
+        });
     }
     let node = match (cluster, node) {
         (Some(cluster), Some(number)) => Some(NodeOptions {
@@ -215,8 +267,22 @@ fn command() -> Result<Command, String> {
 
 /// Makes a cluster file that only its owner can read. Never replaces one, because the database would
 /// be lost with its key.
-fn new_cluster(path: &Path, nodes: &[String], shards: u16) -> Result<(), Error> {
-    let content = Cluster::generate(nodes, shards)?;
+fn new_cluster(
+    path: &Path,
+    nodes: &[String],
+    shards: Option<u16>,
+    restore: Option<&RestoreOptions>,
+) -> Result<(), Error> {
+    let backup = restore.map(open_backup).transpose()?;
+    // Shards can move to other machines but not split, so there should be some to spare.
+    let default = nodes.len().saturating_mul(8).min(1_024) as u16;
+    let (content, shards) = match &backup {
+        Some(backup) => (backup.generate_cluster(nodes)?, backup.shard_count()),
+        None => {
+            let shards = shards.unwrap_or(default);
+            (Cluster::generate(nodes, shards)?, shards)
+        }
+    };
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -231,6 +297,35 @@ fn new_cluster(path: &Path, nodes: &[String], shards: u16) -> Result<(), Error> 
         path.display(),
         nodes.len()
     );
+    Ok(())
+}
+
+fn open_backup(options: &RestoreOptions) -> Result<Backup, Error> {
+    let backup = Backup::open(&options.backup)?;
+    match &options.until {
+        Some(time) => backup.until_text(time),
+        None => Ok(backup),
+    }
+}
+
+fn restore(
+    directory: &Path,
+    options: &RestoreOptions,
+    node: Option<&(PathBuf, u16)>,
+) -> Result<(), Error> {
+    let backup = open_backup(options)?;
+    let directory_name = directory.display();
+    match node {
+        Some((cluster, node)) => {
+            let time = backup.restore_node(directory, &read_cluster(cluster)?, *node)?;
+            println!("restored node {node} in {directory_name}, as of {time}");
+        }
+        None => {
+            backup.restore(directory)?;
+            let time = backup.as_of_text();
+            println!("restored {directory_name}, as of {time}");
+        }
+    }
     Ok(())
 }
 
@@ -329,7 +424,13 @@ fn run(command: Command) -> Result<(), Error> {
             file,
             nodes,
             shards,
-        } => new_cluster(&file, &nodes, shards)?,
+            restore,
+        } => new_cluster(&file, &nodes, shards, restore.as_ref())?,
+        Command::Restore {
+            directory,
+            backup,
+            node,
+        } => restore(&directory, &backup, node.as_ref())?,
         Command::Serve {
             directory,
             listen,

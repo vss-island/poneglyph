@@ -13,4 +13,5 @@ mod operator;
 pub(crate) mod wire;
 
 pub use config::Cluster;
+pub(crate) use config::RestorePoint;
 pub use operator::ShardPlace;

@@ -4,6 +4,7 @@
 //! them in the middle of a random disk operation, then loses or damages whatever was not synced.
 //! That covers power loss, which killing a real process can't. A failure prints its seed.
 
+mod cuts;
 mod network;
 mod rows;
 
@@ -1032,6 +1033,7 @@ fn random_crashes_never_lose_or_repeat_a_transfer() {
         }
         c.drain();
         c.check_settled();
+        c.check_cuts();
 
         // Opening the store, or making it again from the log, must give exactly the state that the
         // live shards built.

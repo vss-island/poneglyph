@@ -31,8 +31,20 @@ pub struct Cluster {
     pub(crate) database: u128,
     pub(crate) shard_count: u16,
     pub(crate) nodes: Vec<Node>,
+    /// Set if the database starts with what a backup has.
+    pub(crate) restored: Option<RestorePoint>,
     pub(super) server: Arc<ServerConfig>,
     pub(super) client: Arc<ClientConfig>,
+}
+
+/// What the shards of a new database begin with. All nodes must use the same, or else some would have a
+/// payment that others don't.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RestorePoint {
+    /// The database that the backup was made of.
+    pub database: u128,
+    /// The last time that counts.
+    pub until: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +74,14 @@ impl Cluster {
     ///
     /// It contains a new private key.
     pub fn generate(addresses: &[String], shard_count: u16) -> Result<String, Error> {
+        Self::generate_with(addresses, shard_count, None)
+    }
+
+    pub(crate) fn generate_with(
+        addresses: &[String],
+        shard_count: u16,
+        restored: Option<RestorePoint>,
+    ) -> Result<String, Error> {
         if shard_count == 0 || shard_count == u16::MAX {
             return Err(Error::InvalidShardCount);
         }
@@ -72,6 +92,9 @@ impl Cluster {
         let mut line = |text: String| writeln!(file, "{text}").expect("it is a string");
         line(format!("database {}", Uuid::now_v7()));
         line(format!("shards {shard_count}"));
+        if let Some(RestorePoint { database, until }) = restored {
+            line(format!("restored {} {until}", Uuid::from_u128(database)));
+        }
         let count = addresses.len() as u32;
         let start = |node: u32| node * u32::from(shard_count) / count;
         for (i, address) in (0..).zip(addresses) {
@@ -89,7 +112,7 @@ impl Cluster {
     /// Reads the content of a cluster file.
     pub fn parse(file: &str) -> Result<Self, Error> {
         let (settings, pem) = file.split_at(file.find("-----BEGIN").unwrap_or(file.len()));
-        let (mut database, mut shard_count) = (None, None);
+        let (mut database, mut shard_count, mut restored) = (None, None, None);
         let mut nodes = Vec::<Node>::new();
         for (number, line) in (1..).zip(settings.lines()) {
             let words: Vec<_> = line.split_whitespace().collect();
@@ -107,6 +130,15 @@ impl Cluster {
                     let count = count.parse().ok();
                     shard_count = count.filter(|n| (1..u16::MAX).contains(n));
                     is_first && shard_count.is_some()
+                }
+                ["restored", database, until] => {
+                    let is_first = restored.is_none();
+                    let point = database.parse::<Uuid>().ok().zip(until.parse().ok());
+                    restored = point.map(|(database, until)| RestorePoint {
+                        database: database.as_u128(),
+                        until,
+                    });
+                    is_first && restored.is_some()
                 }
                 ["node", number, address, ref shards @ ..] => {
                     let node = Self::parse_node(number, address, shards);
@@ -135,6 +167,7 @@ impl Cluster {
             database,
             shard_count,
             nodes,
+            restored,
             server: Arc::new(server),
             client: Arc::new(client),
         })

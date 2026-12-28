@@ -18,6 +18,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -26,7 +27,7 @@ use std::time::Duration;
 use super::link::{Link, Responder};
 use super::node_file::{Given, Holding, LogEnd, NodeFile, OwnFile};
 use super::wire::{Frame, MoveRequest, MoveResponse, Request, Response};
-use crate::actor::{ActorSystem, STACK_SIZE};
+use crate::actor::{ActorSystem, Places, STACK_SIZE};
 use crate::ledger::{log_path, memory_per_shard, open_shard, store_path};
 use crate::log::LogIdentity;
 use crate::shard::recover_all;
@@ -395,15 +396,9 @@ impl Files {
         if self.node.read().get(shard).is_none() {
             return Err(format!("shard {} isn't on this node", shard.0));
         }
-        let read = || {
-            let mut file = File::open(log_path(self.node.dir(), shard))?;
-            let len = file.metadata()?.len();
-            file.seek(SeekFrom::Start(offset))?;
-            let mut bytes = Vec::new();
-            file.take(CHUNK).read_to_end(&mut bytes)?;
-            io::Result::Ok(MoveResponse::Log { bytes, len })
-        };
-        read().map_err(|e| format!("can't read the log: {e}"))
+        let read = read_log(&log_path(self.node.dir(), shard), offset);
+        let (bytes, len) = read.map_err(|e| format!("can't read the log: {e}"))?;
+        Ok(MoveResponse::Log { bytes, len })
     }
 
     fn give(&self, shard: ShardId, to: u16) -> Result<MoveResponse, String> {
@@ -466,6 +461,14 @@ enum Problem {
     Other(String),
 }
 
+impl From<Problem> for String {
+    fn from(problem: Problem) -> Self {
+        match problem {
+            Problem::WrongCopy(message) | Problem::Other(message) => message,
+        }
+    }
+}
+
 impl From<io::Error> for Problem {
     fn from(e: io::Error) -> Self {
         Self::Other(e.to_string())
@@ -488,6 +491,39 @@ fn unexpected(response: MoveResponse) -> Problem {
         MoveResponse::Failed(message) => message,
         _ => "the other node gave a wrong answer".into(),
     })
+}
+
+/// Reads a part of a log from a byte on, and how long the whole file is.
+fn read_log(path: &Path, offset: u64) -> io::Result<(Vec<u8>, u64)> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = Vec::new();
+    file.take(CHUNK).read_to_end(&mut bytes)?;
+    Ok((bytes, len))
+}
+
+/// Reads a part of a shard's log from a byte on, on whatever node the shard is. The end may not be
+/// synced yet. On failure, says why.
+///
+/// The shard may be moving. So this can fail now and work a moment later.
+pub(crate) fn read_log_anywhere(
+    places: &Places,
+    dir: &Path,
+    shard: ShardId,
+    offset: u64,
+) -> Result<Vec<u8>, String> {
+    if places.has(shard) {
+        let read = read_log(&log_path(dir, shard), offset);
+        return Ok(read.map_err(|e| format!("can't read the log: {e}"))?.0);
+    }
+    let from = places.node_of(shard);
+    let from = from.ok_or("no node that can be reached has it")?;
+    match ask(&from, shard, MoveRequest::Log(offset)) {
+        Ok(MoveResponse::Log { bytes, .. }) => Ok(bytes),
+        Ok(other) => Err(unexpected(other).into()),
+        Err(problem) => Err(problem.into()),
+    }
 }
 
 /// Asks another node, and waits for the answer.
@@ -534,7 +570,7 @@ fn copy_log(
 #[cfg(test)]
 mod tests {
     use std::net::TcpListener;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::time::Instant;
 
     use super::*;

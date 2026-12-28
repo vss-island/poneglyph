@@ -25,6 +25,7 @@ use std::time::Duration;
 use crate::cluster::Cluster;
 use crate::ledger::Ledger;
 use crate::question::{Answer, Question};
+use crate::record::TABLES_SHARD;
 use crate::types::{Error, Reject};
 use catalog::{Catalog, Table};
 use error::{SqlError, code};
@@ -133,6 +134,8 @@ fn load_catalog(ledger: &Ledger) -> Result<Catalog, Error> {
     let Answer::Tables(tables) = ledger.ask(Question::Tables)? else {
         unreachable!("it asked for tables");
     };
+    // A row must get a later time than the table that it is for, or a backup could end between them.
+    ledger.catch_up_with(TABLES_SHARD)?;
     let tables = tables.iter().zip(0..).map(|(t, number)| {
         Table::decode(number, &t.name, &t.definition)
             .ok_or_else(|| Error::UnknownTableFormat(t.name.to_string()))
@@ -160,6 +163,9 @@ fn ledger_error(e: Error) -> SqlError {
             Reject::UnknownShard(_) | Reject::EmptyTransaction => code::INTERNAL,
         },
         Error::Unavailable { .. } => code::OUTCOME_UNKNOWN,
+        Error::Backup(_) => code::NOT_POSSIBLE_NOW,
+        Error::Corrupt { .. } => code::CORRUPT,
+        Error::Io(_) => code::IO,
         _ => code::INTERNAL,
     };
     match e {

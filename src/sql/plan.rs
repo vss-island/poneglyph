@@ -5,6 +5,7 @@
 //! compared with the original.
 
 use std::ops::ControlFlow;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,44 @@ pub(crate) enum Plan {
         name: String,
         value: String,
     },
+    /// Makes a backup in this folder of the server.
+    Backup(PathBuf),
+}
+
+/// Reads `BACKUP TO '<folder>'`, which only Poneglyph has. `None` if the text is anything else.
+pub(crate) fn backup(sql: &str) -> Option<Result<Plan, SqlError>> {
+    let start = sql.trim_start();
+    let is_backup = start.get(..6)?.eq_ignore_ascii_case("backup");
+    if !is_backup {
+        return None;
+    }
+    // If the parser of all other statements can't read it, that has the better message.
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize().ok()?;
+    let mut tokens: Vec<_> = tokens
+        .into_iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_)))
+        .collect();
+    while tokens.last() == Some(&Token::SemiColon) {
+        tokens.pop();
+    }
+    let is_word = |token: &Token, word: &str| matches!(token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word));
+    Some(match &tokens[..] {
+        [first, to, Token::SingleQuotedString(folder)]
+            if is_word(first, "backup") && is_word(to, "to") =>
+        {
+            match PathBuf::from(folder) {
+                folder if folder.is_absolute() => Ok(Plan::Backup(folder)),
+                _ => Err(SqlError::new(
+                    code::INVALID_PARAMETER,
+                    "the folder for a backup must be an absolute path, such as '/backups/ledger'",
+                )),
+            }
+        }
+        _ => Err(SqlError::new(
+            code::SYNTAX,
+            "a backup is made with BACKUP TO '/a/folder', without other statements",
+        )),
+    })
 }
 
 /// A column of a result.

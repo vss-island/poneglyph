@@ -63,6 +63,14 @@
 //! Then each shard answers as of that time. It moves its own clock there, so that it posts nothing
 //! before it any more, and waits for the holds that it had already. [`Record::Ceiling`] keeps that
 //! promise over a restart.
+//!
+//! # Backups
+//!
+//! Every message has the sender's clock, and the receiver moves past it before it writes anything. So
+//! if one record is the reason for another, on any shard, it has an earlier timestamp. If all logs are
+//! cut at the same time, each of them has the reasons for everything that is in the others. That is
+//! what the shards could also have found on their disks after a crash, with all messages lost, and
+//! [`Shard::recover`] finishes it. `src/backup.rs` makes use of that, and [`Input::End`] is for it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -158,6 +166,9 @@ pub(crate) enum Scope {
 /// Looks at a shard's state. Gets an error if it had to wait for a shard that has stopped.
 pub(crate) type ReadFn = Box<dyn FnOnce(Result<&State, ShardId>) + Send>;
 
+/// Gets the end of a shard's log.
+pub(crate) type TellEnd = Box<dyn FnOnce(LogPosition) + Send>;
+
 /// `T` says where a reply goes. The shard only stores it and hands it back.
 pub(crate) enum Input<T> {
     /// Must be sent to [`Transaction::coordinator`].
@@ -171,6 +182,12 @@ pub(crate) enum Input<T> {
     },
     /// Asks for the time of this shard. Whatever was confirmed before is not later.
     Clock(Box<dyn FnOnce(u64) + Send>),
+    /// Asks where the log ends once it has every record up to this time. All later records get later
+    /// timestamps, also after a restart. The time must be one that the clock of a shard has reached.
+    End {
+        at: u64,
+        tell: TellEnd,
+    },
     Peer {
         from: ShardId,
         /// The sender's clock.
@@ -216,6 +233,8 @@ pub(crate) struct Shard<S, T> {
     pending: HashMap<Lsn, Pending<T>>,
     /// Reads that run after the next flush, because they may see records that are not on disk yet.
     ready: Vec<ReadFn>,
+    /// Who wants to know where the log ends after the next flush.
+    ends: Vec<TellEnd>,
     /// What waits for each hold to end.
     waiting: BTreeMap<Attempt, Vec<Waiter<T>>>,
     /// Reads that wait, with the number of holds left.
@@ -420,6 +439,7 @@ impl<S: Storage, T> Shard<S, T> {
             outputs: Vec::new(),
             pending: HashMap::new(),
             ready: Vec::new(),
+            ends: Vec::new(),
             waiting: BTreeMap::new(),
             waiting_reads: HashMap::new(),
             next_read: 0,
@@ -458,12 +478,19 @@ impl<S: Storage, T> Shard<S, T> {
                 Input::Commit {
                     reply_to,
                     transaction,
-                } => match Pending::new(reply_to, transaction) {
-                    Ok(pending) => self.start(pending)?,
-                    Err((to, reject)) => self.reply(to, Err(reject)),
-                },
+                } => {
+                    self.clock = self.clock.max(transaction.after);
+                    match Pending::new(reply_to, transaction) {
+                        Ok(pending) => self.start(pending)?,
+                        Err((to, reject)) => self.reply(to, Err(reject)),
+                    }
+                }
                 Input::Read { scope, run } => self.on_read(scope, run, now)?,
                 Input::Clock(tell) => tell(self.clock),
+                Input::End { at, tell } => {
+                    self.close(at)?;
+                    self.ends.push(tell);
+                }
                 Input::Peer { from, at, message } => {
                     self.clock = self.clock.max(at);
                     self.on_message(from, message)?;
@@ -503,6 +530,9 @@ impl<S: Storage, T> Shard<S, T> {
     fn flush(&mut self) -> Result<Vec<Output<T>>, StorageError> {
         self.log.append(&self.unwritten)?;
         self.unwritten.clear();
+        for tell in std::mem::take(&mut self.ends) {
+            tell(self.log.position());
+        }
         for read in std::mem::take(&mut self.ready) {
             // A read changes nothing, so if one panics, the shard is still good. The caller sees
             // that its answer never comes.
