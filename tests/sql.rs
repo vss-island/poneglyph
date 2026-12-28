@@ -1115,18 +1115,28 @@ struct RawClient(TcpStream);
 
 impl RawClient {
     fn connect(address: SocketAddr) -> Self {
-        let mut client = Self(TcpStream::connect(address).unwrap());
+        Self::try_connect(address).unwrap()
+    }
+
+    /// Fails if the server has gone, or goes in the meantime.
+    fn try_connect(address: SocketAddr) -> io::Result<Self> {
+        let mut client = Self(TcpStream::connect(address)?);
         // Version 3.0
-        client.send(None, b"\0\x03\0\0user\0test\0\0");
-        assert_eq!(client.answer(), ("".into(), 'I'));
-        client
+        client.try_send(None, b"\0\x03\0\0user\0test\0\0")?;
+        let (_, code, state) = client.read_answer()?;
+        assert_eq!((&*code, state), ("", 'I'));
+        Ok(client)
     }
 
     fn send(&mut self, kind: Option<u8>, body: &[u8]) {
+        self.try_send(kind, body).unwrap();
+    }
+
+    fn try_send(&mut self, kind: Option<u8>, body: &[u8]) -> io::Result<()> {
         let mut message: Vec<u8> = kind.into_iter().collect();
         message.extend((body.len() as u32 + 4).to_be_bytes());
         message.extend(body);
-        self.0.write_all(&message).unwrap();
+        self.0.write_all(&message)
     }
 
     /// Reads everything up to "ready for query". Returns the error code, if there is one, and the
@@ -1347,8 +1357,8 @@ fn answers_belong_to_their_statements_and_are_true_after_a_crash() {
             }
             if batch % 5 == 4 {
                 // Hangs up. Whether these were posted stays unknown.
-                match TcpStream::connect(address) {
-                    Ok(_) => client = RawClient::connect(address),
+                match RawClient::try_connect(address) {
+                    Ok(new) => client = new,
                     Err(_) => return confirmed,
                 }
                 continue;

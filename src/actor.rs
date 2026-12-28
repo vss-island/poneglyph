@@ -455,7 +455,6 @@ impl Places {
     }
 
     /// Whether a shard is on this node.
-    #[cfg(test)]
     pub fn has(&self, shard: ShardId) -> bool {
         let places = self.read();
         let place = places.get(usize::from(shard.0));

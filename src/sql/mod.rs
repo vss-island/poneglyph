@@ -222,21 +222,25 @@ mod tests {
         places.running_on(&link, &outgoing, &[(ShardId(0), 1)]);
         let node_1 = std::thread::spawn(move || {
             let mut answers = vec![
-                Ok(Answer::Tables(Vec::new())),
-                Err(ReadError::Stopped(ShardId(1))),
+                Response::Clock(1),
+                Response::Read(Ok(Answer::Tables(Vec::new()))),
+                Response::Read(Err(ReadError::Stopped(ShardId(1)))),
             ];
             while let Some(answer) = answers.pop() {
                 let id = loop {
                     match frames.blocking_recv() {
                         Some(Frame::Request { id, request, .. }) => {
-                            assert!(matches!(request, Request::Read(Question::Tables)));
+                            assert!(match answer {
+                                Response::Clock(_) => matches!(request, Request::Clock),
+                                _ => matches!(request, Request::Read(Question::Tables)),
+                            });
                             break id;
                         }
                         Some(_) => {}
                         None => return false,
                     }
                 };
-                link.on_response(&outgoing, id, Response::Read(answer));
+                link.on_response(&outgoing, id, answer);
             }
             true
         });
