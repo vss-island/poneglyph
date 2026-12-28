@@ -418,10 +418,18 @@ async fn audit(servers: Arc<Servers>, end: Instant) -> usize {
         let balance = text(&client, "SELECT sum(balance) FROM accounts").await;
         let past = text(&client, "SELECT sum(balance) FROM accounts_at(now())").await;
         let count = text(&client, "SELECT count(*) FROM transfers").await;
-        for result in [&balance, &past, &count] {
+        // Two tables, read on all nodes at the same time.
+        let sql = "SELECT count(*) FROM accounts a
+                   JOIN transfers t ON t.debit_account = a.id
+                   GROUP BY a.id, a.debits_posted HAVING sum(t.amount) <> a.debits_posted";
+        let wrong = text(&client, sql).await;
+        for result in [&balance, &past, &wrong, &count] {
             if let Err(e) = result {
                 assert!(is_outage(e), "{e:?}");
             }
+        }
+        if let Ok(wrong) = wrong {
+            assert_eq!(wrong, "");
         }
         for balance in [balance, past].into_iter().flatten() {
             assert_eq!(balance, "0");

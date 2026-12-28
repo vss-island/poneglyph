@@ -1,0 +1,656 @@
+# Joins: which rows they give, and which names can be used.
+statement ok
+CREATE TABLE a (k integer PRIMARY KEY, x integer, s text)
+
+statement ok
+CREATE TABLE b (k bigint PRIMARY KEY, x integer, y integer, "Up" text)
+
+statement ok
+CREATE TABLE c (y integer, z text, PRIMARY KEY (y, z))
+
+statement ok
+CREATE TABLE empty (k integer PRIMARY KEY)
+
+statement ok
+INSERT INTO a VALUES (1, 10, 'one'), (2, 20, 'two'), (3, NULL, 'three'), (4, 10, 'four')
+
+statement ok
+INSERT INTO b VALUES (1, 10, 1, 'p'), (2, 10, 2, 'q'), (5, NULL, 2, 'r'), (6, 30, NULL, 's')
+
+statement ok
+INSERT INTO c VALUES (1, 'm'), (2, 'm'), (2, 'n'), (9, 'n')
+
+# Nulls never match, not even each other.
+query ?
+SELECT a.k, b.k FROM a JOIN b ON a.x = b.x ORDER BY 1, 2
+----
+1 1
+1 2
+4 1
+4 2
+
+query ?
+SELECT a.k, b.k FROM a INNER JOIN b ON a.x = b.x ORDER BY 1, 2
+----
+1 1
+1 2
+4 1
+4 2
+
+query ?
+SELECT a.k, b.k FROM a LEFT JOIN b ON a.x = b.x ORDER BY 1, 2
+----
+1 1
+1 2
+2 NULL
+3 NULL
+4 1
+4 2
+
+query ?
+SELECT a.k, b.k FROM a LEFT OUTER JOIN b ON a.x = b.x ORDER BY 1, 2
+----
+1 1
+1 2
+2 NULL
+3 NULL
+4 1
+4 2
+
+query ?
+SELECT a.k, b.k FROM a RIGHT JOIN b ON a.x = b.x ORDER BY 1, 2
+----
+1 1
+1 2
+4 1
+4 2
+NULL 5
+NULL 6
+
+query ?
+SELECT a.k, b.k FROM a FULL JOIN b ON a.x = b.x ORDER BY 1, 2
+----
+1 1
+1 2
+2 NULL
+3 NULL
+4 1
+4 2
+NULL 5
+NULL 6
+
+query ?
+SELECT a.k, b.k FROM a CROSS JOIN b ORDER BY 1, 2
+----
+1 1
+1 2
+1 5
+1 6
+2 1
+2 2
+2 5
+2 6
+3 1
+3 2
+3 5
+3 6
+4 1
+4 2
+4 5
+4 6
+
+query ?
+SELECT a.k, b.k FROM a, b WHERE a.k = b.k ORDER BY 1
+----
+1 1
+2 2
+
+query ?
+SELECT count(*) FROM a, b, c
+----
+64
+
+query ?
+SELECT a.k FROM a JOIN b ON true ORDER BY 1 LIMIT 3
+----
+1
+1
+1
+
+query ?
+SELECT a.k, b.k FROM a LEFT JOIN b ON false ORDER BY 1
+----
+1 NULL
+2 NULL
+3 NULL
+4 NULL
+
+query ?
+SELECT a.k, b.k FROM a JOIN b ON NULL
+----
+
+query ?
+SELECT a.k, b.k FROM a FULL JOIN b ON a.k = b.k AND a.x = b.x ORDER BY 1, 2
+----
+1 1
+2 NULL
+3 NULL
+4 NULL
+NULL 2
+NULL 5
+NULL 6
+
+# A condition in ON decides what matches, and one in WHERE what stays.
+query ?
+SELECT a.k, b.k FROM a LEFT JOIN b ON a.k = b.k AND a.k > 1 ORDER BY 1
+----
+1 NULL
+2 2
+3 NULL
+4 NULL
+
+query ?
+SELECT a.k, b.k FROM a LEFT JOIN b ON a.k = b.k AND b.y = 1 ORDER BY 1
+----
+1 1
+2 NULL
+3 NULL
+4 NULL
+
+query ?
+SELECT a.k, b.k FROM a LEFT JOIN b ON a.k = b.k WHERE b.y = 1 ORDER BY 1
+----
+1 1
+
+query ?
+SELECT a.k, b.k FROM a LEFT JOIN b ON a.k = b.k WHERE b.k IS NULL ORDER BY 1
+----
+3 NULL
+4 NULL
+
+query ?
+SELECT a.k, b.k FROM a RIGHT JOIN b ON a.k = b.k AND b.y = 1 ORDER BY 2
+----
+1 1
+NULL 2
+NULL 5
+NULL 6
+
+query ?
+SELECT a.k, b.k FROM a RIGHT JOIN b ON a.k = b.k WHERE a.k = 1
+----
+1 1
+
+query ?
+SELECT a.k, b.k FROM a FULL JOIN b ON a.k = b.k WHERE a.k = 1 OR b.k = 6 ORDER BY 1, 2
+----
+1 1
+NULL 6
+
+query ?
+SELECT a.k, b.k FROM a JOIN b ON a.k < b.k ORDER BY 1, 2
+----
+1 2
+1 5
+1 6
+2 5
+2 6
+3 5
+3 6
+4 5
+4 6
+
+# Several joins, in the order in which they are written.
+query ?
+SELECT a.k, b.k, c.z FROM a JOIN b ON a.x = b.x JOIN c ON c.y = b.y ORDER BY 1, 2, 3
+----
+1 1 m
+1 2 m
+1 2 n
+4 1 m
+4 2 m
+4 2 n
+
+query ?
+SELECT a.k, b.k, c.z FROM a LEFT JOIN b ON a.x = b.x LEFT JOIN c ON c.y = b.y ORDER BY 1, 2, 3
+----
+1 1 m
+1 2 m
+1 2 n
+2 NULL NULL
+3 NULL NULL
+4 1 m
+4 2 m
+4 2 n
+
+query ?
+SELECT a.k, b.k, c.z FROM a LEFT JOIN b ON a.x = b.x JOIN c ON c.y = b.y ORDER BY 1, 2, 3
+----
+1 1 m
+1 2 m
+1 2 n
+4 1 m
+4 2 m
+4 2 n
+
+query ?
+SELECT a.k, b.k, c.z, c.y FROM a LEFT JOIN b ON a.x = b.x RIGHT JOIN c ON c.y = b.y ORDER BY 1, 2, 3, 4
+----
+1 1 m 1
+1 2 m 2
+1 2 n 2
+4 1 m 1
+4 2 m 2
+4 2 n 2
+NULL NULL n 9
+
+query ?
+SELECT a.k, b.k, c.z, c.y FROM a FULL JOIN b ON a.x = b.x FULL JOIN c ON c.y = b.y ORDER BY 1, 2, 3, 4
+----
+1 1 m 1
+1 2 m 2
+1 2 n 2
+2 NULL NULL NULL
+3 NULL NULL NULL
+4 1 m 1
+4 2 m 2
+4 2 n 2
+NULL 5 m 2
+NULL 5 n 2
+NULL 6 NULL NULL
+NULL NULL n 9
+
+query ?
+SELECT a.k, b.k, c.z FROM a, b LEFT JOIN c ON c.y = b.y WHERE a.k = b.k ORDER BY 1, 2, 3
+----
+1 1 m
+2 2 m
+2 2 n
+
+query ?
+SELECT a.k, b.k, c.z FROM a, b RIGHT JOIN c ON c.y = b.y WHERE a.k < 3 ORDER BY 1, 2, 3
+----
+1 1 m
+1 2 m
+1 2 n
+1 5 m
+1 5 n
+1 NULL n
+2 1 m
+2 2 m
+2 2 n
+2 5 m
+2 5 n
+2 NULL n
+
+query ?
+SELECT p.k, q.k, r.k FROM a p JOIN a q ON q.k = p.k + 1 JOIN a r ON r.k = q.k + 1 ORDER BY 1
+----
+1 2 3
+2 3 4
+
+query ?
+SELECT a.k, c.z FROM c, a, b WHERE a.k = b.k AND c.y = b.y AND c.z = 'm' ORDER BY 1
+----
+1 m
+2 m
+
+# Tables without rows.
+query ?
+SELECT a.k, empty.k FROM a JOIN empty ON a.k = empty.k ORDER BY 1
+----
+
+query ?
+SELECT a.k, empty.k FROM a LEFT JOIN empty ON a.k = empty.k ORDER BY 1
+----
+1 NULL
+2 NULL
+3 NULL
+4 NULL
+
+query ?
+SELECT a.k, empty.k FROM a RIGHT JOIN empty ON a.k = empty.k ORDER BY 1
+----
+
+query ?
+SELECT a.k, empty.k FROM a FULL JOIN empty ON a.k = empty.k ORDER BY 1
+----
+1 NULL
+2 NULL
+3 NULL
+4 NULL
+
+query ?
+SELECT count(*), sum(a.k) FROM empty JOIN a ON a.k = empty.k
+----
+0 NULL
+
+query ?
+SELECT empty.k, a.k, b.k FROM empty JOIN a ON a.k = empty.k FULL JOIN b ON b.k = a.k ORDER BY 3
+----
+NULL NULL 1
+NULL NULL 2
+NULL NULL 5
+NULL NULL 6
+
+query ?
+SELECT count(*) FROM empty LEFT JOIN a ON a.k = empty.k JOIN b ON b.k = a.k
+----
+0
+
+# USING makes one column of two.
+query ?
+SELECT * FROM a JOIN b USING (k) ORDER BY 1
+----
+1 10 one 10 1 p
+2 20 two 10 2 q
+
+query ?
+SELECT * FROM a JOIN b USING (x) ORDER BY 1, 2, 4
+----
+10 1 one 1 1 p
+10 1 one 2 2 q
+10 4 four 1 1 p
+10 4 four 2 2 q
+
+query ?
+SELECT * FROM a JOIN b USING (x, k)
+----
+10 1 one 1 p
+
+query ?
+SELECT * FROM a LEFT JOIN b USING (k) ORDER BY k
+----
+1 10 one 10 1 p
+2 20 two 10 2 q
+3 NULL three NULL NULL NULL
+4 10 four NULL NULL NULL
+
+query ?
+SELECT * FROM a RIGHT JOIN b USING (k) ORDER BY k
+----
+1 10 one 10 1 p
+2 20 two 10 2 q
+5 NULL NULL NULL 2 r
+6 NULL NULL 30 NULL s
+
+query ?
+SELECT * FROM a FULL JOIN b USING (k) ORDER BY k
+----
+1 10 one 10 1 p
+2 20 two 10 2 q
+3 NULL three NULL NULL NULL
+4 10 four NULL NULL NULL
+5 NULL NULL NULL 2 r
+6 NULL NULL 30 NULL s
+
+query error (42702)
+SELECT k, a.k, b.k FROM a FULL JOIN b USING (k) ORDER BY k
+
+query error (42702)
+SELECT a.*, b.k FROM a JOIN b USING (k) ORDER BY k
+
+query ?
+SELECT * FROM a FULL JOIN b USING (k) JOIN c USING (y) ORDER BY 1, 2, z
+----
+1 1 10 one 10 p m
+2 2 20 two 10 q m
+2 2 20 two 10 q n
+2 5 NULL NULL NULL r m
+2 5 NULL NULL NULL r n
+
+query ?
+SELECT * FROM a FULL JOIN b USING (k) FULL JOIN empty USING (k) ORDER BY k
+----
+1 10 one 10 1 p
+2 20 two 10 2 q
+3 NULL three NULL NULL NULL
+4 10 four NULL NULL NULL
+5 NULL NULL NULL 2 r
+6 NULL NULL 30 NULL s
+
+query ?
+SELECT k, count(*) FROM a FULL JOIN b USING (k) GROUP BY k ORDER BY k
+----
+1 1
+2 1
+3 1
+4 1
+5 1
+6 1
+
+query ?
+SELECT x, count(b.k) FROM a LEFT JOIN b USING (x) GROUP BY x ORDER BY x
+----
+10 4
+20 0
+NULL 0
+
+query ?
+SELECT max(k) FROM a LEFT JOIN b USING (k)
+----
+4
+
+query ?
+SELECT k FROM a JOIN b USING (k) WHERE k > 1
+----
+2
+
+statement error (42703)
+SELECT * FROM a JOIN b USING (s)
+
+statement error (42703)
+SELECT * FROM a JOIN b USING (y)
+
+statement error (42703)
+SELECT * FROM a JOIN b USING (nothing)
+
+statement error (42701)
+SELECT * FROM a JOIN b USING (k, k)
+
+statement error (42702)
+SELECT * FROM a JOIN b ON a.x = b.x JOIN empty USING (k)
+
+statement error (42702)
+SELECT x FROM a JOIN b USING (k)
+
+# Names.
+query ?
+SELECT * FROM a, empty
+----
+
+query ?
+SELECT * FROM a JOIN b ON a.k = b.k ORDER BY a.k
+----
+1 10 one 1 10 1 p
+2 20 two 2 10 2 q
+
+query ?
+SELECT b.*, a.s FROM a JOIN b ON a.k = b.k ORDER BY a.k
+----
+1 10 1 p one
+2 10 2 q two
+
+query ?
+SELECT s, y FROM a JOIN b ON a.k = b.k ORDER BY s
+----
+one 1
+two 2
+
+query ?
+SELECT "Up" FROM a JOIN b ON s = 'one' AND a.k = b.k
+----
+p
+
+query ?
+SELECT a.k AS x FROM a JOIN b ON a.k = b.k ORDER BY x DESC
+----
+2
+1
+
+statement error (42702)
+SELECT k FROM a JOIN b ON a.k = b.k
+
+statement error (42702)
+SELECT a.k FROM a JOIN b ON k = 1
+
+statement error (42702)
+SELECT a.k FROM a JOIN b ON a.k = b.k WHERE x = 10
+
+statement error (42702)
+SELECT a.k FROM a JOIN b ON a.k = b.k ORDER BY x
+
+statement error (42P01)
+SELECT a.k FROM a JOIN b ON a.k = c.y
+
+statement error (42P01)
+SELECT a.k FROM a JOIN b ON a.k = c.y JOIN c ON true
+
+statement error (42P01)
+SELECT a.k FROM a, b JOIN c ON a.k = c.y
+
+statement error (42712)
+SELECT a.k FROM a, a
+
+statement error (42712)
+SELECT 1 FROM a JOIN b AS a ON true
+
+statement error (42P01)
+SELECT p.k FROM a AS p JOIN b ON a.k = b.k
+
+statement error (42703)
+SELECT a.nothing FROM a JOIN b ON true
+
+statement error (42703)
+SELECT nothing FROM a JOIN b ON true
+
+statement error (42P01)
+SELECT z.* FROM a JOIN b ON true
+
+statement error (42804)
+SELECT a.k FROM a JOIN b ON a.k
+
+statement error (42883)
+SELECT a.k FROM a JOIN b ON a.s = b.k
+
+statement error (42803)
+SELECT a.k FROM a JOIN b ON count(*) > 1
+
+statement error (42P01)
+SELECT a.k FROM a JOIN nothing ON true
+
+statement error (42803)
+SELECT a.k, b.k FROM a JOIN b ON true GROUP BY a.k
+
+# Groups, orders and limits see the joined rows.
+query ?
+SELECT a.x, count(*), count(b.k), sum(b.y) FROM a LEFT JOIN b ON a.x = b.x GROUP BY a.x ORDER BY 1
+----
+10 4 4 6
+20 1 0 NULL
+NULL 1 0 NULL
+
+query ?
+SELECT a.s, b.y FROM a LEFT JOIN b ON a.k = b.k ORDER BY b.y DESC NULLS LAST, a.s DESC LIMIT 3
+----
+two 2
+one 1
+three NULL
+
+query ?
+SELECT a.s FROM a JOIN b ON a.x = b.x ORDER BY b.k, a.k OFFSET 1 LIMIT 2
+----
+four
+one
+
+query ?
+SELECT a.x + b.y FROM a JOIN b ON a.x = b.x GROUP BY a.x + b.y HAVING count(*) > 1 ORDER BY 1
+----
+11
+12
+
+query ?
+SELECT count(*) FROM a JOIN b ON a.k = b.k WHERE a.k = 1 AND a.k = 2
+----
+0
+
+query ?
+SELECT coalesce(b.y, 0) FROM a LEFT JOIN b ON a.k = b.k ORDER BY a.k
+----
+1
+2
+0
+0
+
+# Numbers of different types.
+query ?
+SELECT a.k, b.k FROM a JOIN b ON a.k = b.k * 1.0 ORDER BY 1
+----
+1 1
+2 2
+
+query ?
+SELECT a.k, b.k FROM a JOIN b ON a.k + 1 = b.k ORDER BY 1
+----
+1 2
+4 5
+
+# An error in a row counts only if there is such a row.
+statement error (22012)
+SELECT 1 / (a.k - b.k) FROM a JOIN b ON a.k = b.k
+
+query ?
+SELECT 1 / (a.k - b.k) FROM a JOIN b ON a.k = b.k WHERE a.k > 10
+----
+
+# A side without any rows still has columns, which are null for the conditions of the next join.
+query ?
+SELECT b.k, a.k, empty.k, c.y, c.z FROM empty LEFT JOIN a ON empty.k = a.k RIGHT JOIN b ON b.k = empty.k JOIN c ON coalesce(a.x, 9) = c.y ORDER BY 1
+----
+1 NULL NULL 9 n
+2 NULL NULL 9 n
+5 NULL NULL 9 n
+6 NULL NULL 9 n
+
+query ?
+SELECT b.k, c.z FROM empty LEFT JOIN a ON empty.k = a.k RIGHT JOIN b ON b.k = empty.k, c WHERE a.x = c.y
+
+query ?
+SELECT b.k, c.z FROM empty LEFT JOIN a ON empty.k = a.k RIGHT JOIN b ON b.k = empty.k JOIN c ON a.x IS NOT NULL AND c.y = b.y
+
+statement ok
+CREATE TABLE n (k numeric PRIMARY KEY)
+
+statement ok
+INSERT INTO n VALUES (1.00), (7.0)
+
+# Equal numbers of two types can look different. An inner join shows the one that has the common type.
+query ?
+SELECT k FROM a JOIN n USING (k)
+----
+1.00
+
+query ?
+SELECT k FROM n JOIN a USING (k)
+----
+1.00
+
+query ?
+SELECT k FROM a LEFT JOIN n USING (k) WHERE a.k = 1
+----
+1
+
+query ?
+SELECT k FROM a RIGHT JOIN n USING (k) ORDER BY k
+----
+1.00
+7.0
+
+query ?
+SELECT k FROM a FULL JOIN n USING (k) ORDER BY k
+----
+1
+2
+3
+4
+7.0
