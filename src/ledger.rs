@@ -446,7 +446,6 @@ impl Ledger {
     }
 }
 
-/// What arrives until the channel is closed or `deadline` is over.
 #[cfg(test)]
 impl Ledger {
     /// Makes a row in the table of the simulation.
@@ -473,6 +472,7 @@ impl Ledger {
     }
 }
 
+/// What arrives until the channel is closed or `deadline` is over.
 fn until<T>(replies: &Receiver<T>, deadline: Option<Instant>) -> impl Iterator<Item = T> {
     std::iter::from_fn(move || match deadline {
         None => replies.recv().ok(),

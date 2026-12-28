@@ -24,6 +24,9 @@ pub(crate) const MAX_PAYLOAD: usize = 1 << 20;
 /// The first epoch of a shard. It gets a higher one whenever it goes to another node.
 pub(crate) const FIRST_EPOCH: u64 = 1;
 
+const UNKNOWN_RECORD: &str = "it holds a record that this version doesn't know. If the database has the \
+    built-in accounts and transfers of older versions, only those can read it. Nothing in it was changed";
+
 /// Written once at the start of the file, so a log can't be opened as another shard's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LogIdentity {
@@ -228,8 +231,8 @@ impl Chain {
         }
         let mut payload = &frame[FRAME_HEADER_LEN..];
         for _ in 0..header.count {
-            let entry = Entry::decode(&mut payload)
-                .ok_or_else(|| corrupt("it holds an unknown record. Only older versions can read logs with the built-in accounts and transfers that they had".into()))?;
+            let entry =
+                Entry::decode(&mut payload).ok_or_else(|| corrupt(UNKNOWN_RECORD.into()))?;
             if entry.at <= position.last_at {
                 return Err(corrupt("its timestamps go back".into()));
             }

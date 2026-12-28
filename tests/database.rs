@@ -69,6 +69,16 @@ fn a_connection_runs_scripts_and_statements() {
     let large = [Value::Int(1), Value::Int(1 << 40)];
     assert_eq!(code(a.query(update, &large)), "22003");
     assert_eq!(code(a.query(update, &["x".into(), "1".into()])), "22P02");
+    // Neither are values that SQL doesn't have.
+    let huge = Value::Numeric("1e1000000".parse().unwrap());
+    assert_eq!(code(a.query(update, &[huge, Value::Int(1)])), "22003");
+    let zero = "UPDATE t SET s = $1";
+    assert_eq!(code(a.query(zero, &["a\0b".into()])), "22P02");
+    let time = "SELECT 1 WHERE $1 < now()";
+    assert_eq!(
+        code(a.query(time, &[Value::Timestamptz(i64::MAX)])),
+        "22003"
+    );
     // A parameter is never SQL.
     let evil = Value::from("x'; DELETE FROM t; --");
     assert_eq!(

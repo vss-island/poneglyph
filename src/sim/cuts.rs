@@ -5,6 +5,10 @@ use super::*;
 use crate::log::LogPosition;
 use crate::shard::recover_all;
 
+fn is_balance(write: &Write) -> bool {
+    matches!(write.key(), Key::Row(key) if key.table == BALANCES)
+}
+
 impl Cluster {
     /// The records in the log of a shard.
     fn records(&self, shard: usize) -> Vec<Entry> {
@@ -51,12 +55,14 @@ impl Cluster {
         records[self.rng.below(records.len() as u64) as usize].at
     }
 
-    /// Restores a few times, and compares the rows. Must only be called when nothing is on
-    /// its way.
+    /// Restores a few times, and compares the rows. Must only be called when nothing is on its
+    /// way.
     pub fn check_cuts(&mut self) {
         for _ in 0..3 {
             let at = self.any_time();
-            for (old, new) in self.shards.iter().zip(self.restored(at)) {
+            let restored = self.restored(at);
+            self.check_wallets(&restored, at);
+            for (i, (old, new)) in self.shards.iter().zip(&restored).enumerate() {
                 let (old, new) = (old.state(), new.state());
                 assert!(!new.has_holds());
                 for table in [ROWS, ENTRIES] {
@@ -64,8 +70,15 @@ impl Cluster {
                     before.retain(|_, row| row.posted_at <= at);
                     assert_eq!(rows_of(new, table), before, "table {table} at {at}");
                 }
+                // One record of each shard opens all of its accounts.
+                let mut records = self.records(i).into_iter();
+                let opened = records.find(|e| e.record.writes().iter().any(is_balance));
+                let is_open = opened.is_some_and(|e| e.at <= at);
+                let accounts = if is_open { ACCOUNTS_PER_SHARD } else { 0 };
+                let balances = balances(new);
+                assert_eq!(balances.len() as u64, accounts, "accounts at {at}");
                 let totals = totals_at(old, at);
-                for (account, (_, balance)) in balances(new) {
+                for (account, (_, balance)) in balances {
                     let total = totals.get(&account).copied().unwrap_or_default();
                     assert_eq!(balance, total, "{account:?} at {at}");
                 }

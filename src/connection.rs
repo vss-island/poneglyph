@@ -6,13 +6,14 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{self, JoinHandle};
 
 use bigdecimal::BigDecimal;
+use chrono::DateTime;
 use futures::executor::block_on;
 
 use crate::actor::STACK_SIZE;
 use crate::sql::Database;
 use crate::sql::error::{SqlError, code};
 use crate::sql::session::{Outcome, Session};
-use crate::sql::value::{Type, Value, integer};
+use crate::sql::value::{Type, Value, check_numeric, integer, out_of_range};
 use crate::types::Error;
 
 /// Runs one statement after another. It can have one open transaction, like the connection of a client.
@@ -131,12 +132,15 @@ fn query(session: &mut Session, sql: &str, params: &[Value]) -> Result<Rows, Sql
 
 fn convert(value: &Value, ty: Type) -> Result<Value, SqlError> {
     match (value, ty) {
-        (Value::Null, _)
-        | (Value::Bool(_), Type::Bool)
-        | (Value::Numeric(_), Type::Numeric)
-        | (Value::Text(_), Type::Text)
-        | (Value::Uuid(_), Type::Uuid)
-        | (Value::Timestamptz(_), Type::Timestamptz) => Ok(value.clone()),
+        (Value::Null, _) | (Value::Bool(_), Type::Bool) | (Value::Uuid(_), Type::Uuid) => {
+            Ok(value.clone())
+        }
+        // A program can make values that SQL can't.
+        (Value::Numeric(n), Type::Numeric) => check_numeric(n.clone()).map(Value::Numeric),
+        (Value::Timestamptz(t), Type::Timestamptz) => match DateTime::from_timestamp_micros(*t) {
+            Some(_) => Ok(value.clone()),
+            None => Err(out_of_range(ty)),
+        },
         (Value::Int(n), Type::Int2 | Type::Int4 | Type::Int8) => integer(*n, ty),
         (Value::Int(n), Type::Numeric) => Ok(Value::Numeric(BigDecimal::from(*n))),
         (Value::Text(text), _) => Value::parse(text, ty),

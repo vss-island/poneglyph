@@ -1028,6 +1028,56 @@ impl Cluster {
         }
         self.check_whole(&found);
         self.check_balances();
+        self.check_wallets(&self.shards, u64::MAX);
+    }
+
+    /// The money of each [`network::Payer`] must be in exactly one place on these shards, which have
+    /// everything up to a time. Otherwise a payment was made only in part, or got lost.
+    fn check_wallets(&self, shards: &[Shard<MemDisk, Token>], until: u64) {
+        let mut next = HashMap::<&RowKey, &RowKey>::new();
+        let (mut starts, mut confirmed) = (BTreeSet::new(), BTreeSet::new());
+        for (token, transaction) in self.sent.iter().enumerate() {
+            let (mut from, mut to) = (None, None);
+            for write in &transaction.writes {
+                if let Write::ChangeRow { key, value, .. } = write
+                    && key.table == WALLETS
+                {
+                    *(if value.is_some() { &mut to } else { &mut from }) = Some(key);
+                }
+            }
+            let Some(to) = to else { continue };
+            match from {
+                Some(from) => assert!(next.insert(from, to).is_none_or(|other| other == to)),
+                None => _ = starts.insert(to),
+            }
+            if let Some(Ok(receipt)) = self.answers.get(&token)
+                && receipt.posted_at <= until
+            {
+                confirmed.insert(to);
+            }
+        }
+        for start in starts {
+            let wallets = std::iter::successors(Some(start), |key| next.get(key).copied());
+            let wallets: Vec<_> = wallets.collect();
+            let mut found = wallets.clone();
+            found.retain(|key| {
+                let state = shards[usize::from(key.place)].state();
+                state.row(key).unwrap().is_some()
+            });
+            assert!(
+                found.len() <= 1,
+                "the same money is in {found:?} at {until}"
+            );
+            // The money can only have moved on from the last one that the client knows of.
+            if let Some(last) = wallets.iter().rposition(|key| confirmed.contains(key)) {
+                let is_there = found.iter().any(|key| wallets[last..].contains(key));
+                assert!(
+                    is_there,
+                    "the money in {:?} is gone at {until}",
+                    wallets[last]
+                );
+            }
+        }
     }
 
     /// Each balance must be what its entries add up to. So no payment was lost, made twice or made only

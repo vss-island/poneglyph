@@ -133,7 +133,6 @@ pub struct OutputColumn {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Select {
     /// The tables in FROM. Their columns are numbered one after another.
-    /// Those in FROM.
     pub tables: Vec<Arc<Table>>,
     /// How the tables are joined, if there are several.
     pub joined: Option<Joined>,
