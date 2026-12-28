@@ -20,11 +20,11 @@ Transfers per second, Postgres / **Poneglyph**. The last column is the time that
 | `batch-random-ids` | 30,700 / **45,600** | 65,800 / **181,400** | 50,100 / **161,800** | 1160.59 ms / **259.72 ms** |
 
 Measured on 2026-12-28 on a cloud machine with 4 CPUs (Xeon, 2.1 GHz), 16 GB and ext4, with 4 shards and
-100,000 accounts, for 5 seconds per number. Repeated runs differed by up to 20%, so smaller differences
+100,000 accounts, for 5 seconds per number. Repeated runs differed by up to about 20%, so smaller differences
 mean nothing.
 
-- **With many clients Poneglyph is two to three times as fast,** and with few very busy accounts ten times or
-  more. Postgres locks a row until its transaction is on disk, so payments of one account wait in line for
+- **With 128 clients Poneglyph is two to three times as fast,** and with few very busy accounts ten times or
+  more. With 32 it is between even and twice as fast, and three to six times with busy accounts. Postgres locks a row until its transaction is on disk, so payments of one account wait in line for
   the disk. A shard puts all of them into one sync.
 - **With one client Postgres is faster,** by up to four times if the transfers are across shards. Those need
   three disk syncs one after another, on up to three shards. Postgres needs one.
