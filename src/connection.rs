@@ -73,7 +73,9 @@ impl Database {
 impl Connection {
     /// Runs all statements in the text and returns the result of the last one.
     ///
-    /// Several statements are one transaction, unless they contain BEGIN or COMMIT.
+    /// Several statements are one transaction, unless they contain BEGIN or COMMIT. But without BEGIN, a
+    /// CREATE TABLE is made at once, together with what comes before it, and stays if a later statement
+    /// fails.
     pub fn run(&mut self, sql: &str) -> Result<Rows, SqlError> {
         self.ask(Request::Script(sql.into()))
     }

@@ -766,10 +766,11 @@ async fn many_clients_at_once_keep_the_books_balanced() {
                 assert!(count >= last);
                 last = count;
                 // Both tables are read at the same time, on all shards.
-                let sql = "SELECT a.id, a.entries, count(*), a.balance, sum(e.amount)
-                           FROM accounts a JOIN entries e ON e.account = a.id
+                let sql = "SELECT a.id, a.entries, count(e.id), a.balance, sum(e.amount)
+                           FROM accounts a LEFT JOIN entries e ON e.account = a.id
                            GROUP BY a.id, a.entries, a.balance
-                           HAVING count(*) <> a.entries OR sum(e.amount) + 20 <> a.balance";
+                           HAVING count(e.id) <> a.entries
+                               OR coalesce(sum(e.amount), 0) + 20 <> a.balance";
                 assert_eq!(text(&client, sql).await.unwrap(), "");
                 audits += 1;
             }

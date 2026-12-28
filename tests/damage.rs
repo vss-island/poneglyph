@@ -119,8 +119,13 @@ impl Damaged {
         fs::write(copy.path().join(file), bytes).unwrap();
         let result = read(copy.path());
         // The damage must not be in the way of being found again.
+        let is_damage = |e: &(dyn StdError + 'static)| {
+            matches!(e.downcast_ref(), Some(Error::Corrupt { .. }))
+                || e.downcast_ref()
+                    .is_some_and(|e: &SqlError| e.code == "XX001")
+        };
         if let Err(e) = &result
-            && let Some(Error::Corrupt { .. }) = e.downcast_ref()
+            && is_damage(&**e)
         {
             assert!(read(copy.path()).is_err(), "the second time, it opened");
         }
@@ -134,7 +139,7 @@ impl Damaged {
         }
         for (id, (debits, credits)) in &found.balances {
             let all = self.contents.balances[id];
-            assert!(*debits <= all.0 && *credits <= all.1);
+            assert!((0..=all.0).contains(debits) && (0..=all.1).contains(credits));
         }
     }
 }

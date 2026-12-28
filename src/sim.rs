@@ -1141,11 +1141,12 @@ impl Cluster {
                 }
             }
             // If a key is also in another transaction, that one may have made the row.
-            if made(transaction).any(|(_, key, _)| users[key].len() > 1) {
+            let own = made(transaction).filter(|(_, key, _)| users[key].len() == 1);
+            let times = own.map(|(_, key, _)| found.get(key).map(|r| r.posted_at));
+            let times: BTreeSet<Option<u64>> = times.collect();
+            if times.is_empty() {
                 continue;
             }
-            let times = made(transaction).map(|(_, key, _)| found.get(key).map(|r| r.posted_at));
-            let times: BTreeSet<Option<u64>> = times.collect();
             assert_eq!(times.len(), 1, "{transaction:?} is only partly made");
             if answers().all(|a| matches!(a, Some(Err(_)))) {
                 assert!(times.contains(&None), "it was refused: {transaction:?}");

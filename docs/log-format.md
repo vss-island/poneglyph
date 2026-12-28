@@ -92,7 +92,9 @@ the Unix epoch and strictly increase within a shard.
 | 5, change a row | table (4), place (2), key length (4), key, what is there before, what is there afterwards |
 
 - Types 1 and 2 opened accounts and posted transfers, which older versions had built in. A log with one of them
-  is refused, and only those older versions can read it.
+  is refused, and only those older versions can read it. Its database doesn't open, or if it is part of a cluster
+  with copies, the shard is unavailable. That doesn't change this log. Those of other shards can lose an
+  incomplete frame at their end, as after any crash.
 - Shard 0 stores all tables. They are numbered from 0, in the order of their records that take
   effect.
 - What is there before a change is 1 (1) and the posting time of that row (8), or only 0 (1) if there is

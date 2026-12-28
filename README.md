@@ -28,6 +28,9 @@ CREATE TABLE entries (
 INSERT INTO accounts VALUES
     ('0194d3c0-0000-7000-8000-00000000000a', 'the shop', 0),
     ('0194d3c0-0000-7000-8000-00000000000b', 'Alice', 2500);
+-- What Alice starts with is an entry too.
+INSERT INTO entries VALUES
+    ('0194d3c0-0000-7000-8000-00000000000b', now(), '0194d3c0-0000-7000-8000-0000000000fe', 2500);
 ```
 
 A payment changes both balances and has an entry on each side, all in one transaction:
@@ -181,8 +184,9 @@ make changes on the shard, without reading the row first.
   happen twice.
 - **Damaged data is refused, never used.**
 
-`SELECT`s in a transaction aren't checked again at the `COMMIT`. If a change depends on a row that was read, let it
-change that row too, or put the condition into the `WHERE` of an `UPDATE`.
+`SELECT`s in a transaction aren't checked again at the `COMMIT`. If a change depends on a row that was read,
+change that row with an `UPDATE` that has the condition in its `WHERE`, and look whether it changed one. An
+`UPDATE` without the condition isn't enough, because it reads the row again.
 
 ## SQL
 

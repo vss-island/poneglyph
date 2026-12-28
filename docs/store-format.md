@@ -6,7 +6,8 @@ it can be looked up without reading the log.
 **Everything here can be made again from the log.** If the directory is missing, or was written by
 another version of this format, that happens when the database is opened. If a file is damaged, the
 database says so and doesn't open or answer. Moving the directory away while the database is stopped
-then repairs it.
+then repairs it. The only logs that can't be read any more are those with the accounts and transfers that
+older versions had built in. See the [log format](log-format.md).
 
 | File | Contents |
 | --- | --- |

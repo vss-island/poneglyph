@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::log::LogPosition;
+use crate::sql::error::code;
 
 /// A client that passes the same money on from wallet to wallet, each of which is a row that it makes
 /// and later deletes. It sends each transaction only after the one before was confirmed, so there is
@@ -162,7 +163,10 @@ impl Auditor {
                         direction,
                         rows: part.into_values().iter().map(|r| int_values(r)).collect(),
                     }),
-                    Ok(Answer::Scan(Err(_))) => _ = too_late.fetch_add(1, Ordering::Relaxed),
+                    Ok(Answer::Scan(Err(e))) => {
+                        assert_eq!(e.code, code::SERIALIZATION, "{e:?}");
+                        too_late.fetch_add(1, Ordering::Relaxed);
+                    }
                     Ok(other) => panic!("{other:?} is no answer to a scan"),
                     Err(_) => {} // It waited for a shard that is away.
                 });
