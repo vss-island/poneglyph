@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::bind::Aggregate;
+use super::catalog::Relation;
 use super::change::OwnRows;
 use super::error::{SqlError, code};
 use super::expr::{CompareOp, Expr};
@@ -215,7 +216,7 @@ enum Kind {
 }
 
 struct Table {
-    source: Arc<super::catalog::Table>,
+    source: Relation,
     /// The position of its first column among those of all tables.
     first: usize,
     /// For each column its position in `rows`, if the query needs it.
@@ -241,7 +242,7 @@ struct Join<'a> {
 impl<'a> Join<'a> {
     fn new(
         db: &'a Database,
-        sources: Vec<Arc<super::catalog::Table>>,
+        sources: Vec<Relation>,
         own: &'a OwnRows,
         reading: Reading,
     ) -> Result<Self, SqlError> {
@@ -249,7 +250,7 @@ impl<'a> Join<'a> {
         let mut owners = Vec::new();
         let mut tables = Vec::new();
         for (index, source) in sources.into_iter().enumerate() {
-            let count = source.columns.len();
+            let count = source.columns().len();
             let first = owners.len();
             owners.extend(std::iter::repeat_n(index, count));
             tables.push(Table {
@@ -661,7 +662,7 @@ impl<'a> Join<'a> {
             table.rows.extend(rows);
             table.memory.push(memory);
             if table.rows.len() > MAX_ROWS {
-                let name = &table.source.name;
+                let name = table.source.name();
                 let message = format!("a join would read more than {MAX_ROWS} rows of \"{name}\"");
                 return Err(SqlError::new(code::TOO_LARGE, message)
                     .hint("Add conditions on that table which leave out more rows."));

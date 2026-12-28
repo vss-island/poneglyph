@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use tokio::task::block_in_place;
 
-use super::catalog::{Table, TableId, encode_row};
+use super::catalog::{Relation, Table, encode_row};
 use super::change::{self, Found, OwnRow, OwnRows, Step};
 use super::error::{SqlError, code};
 use super::insert::{self, NewRow};
@@ -20,7 +20,7 @@ use super::plan::{self, Change, Insert, OutputColumn, Plan, Returning, plan};
 use super::value::{Type, Value};
 use super::{Database, ledger_error, read_error, select};
 use crate::actor::now;
-use crate::numbers::{StepNumber, Time};
+use crate::numbers::{StepNumber, TableNumber, Time};
 use crate::types::{CommitReceipt, Error, Reject, RowKey, Transaction, Write};
 
 /// How long an UPDATE or DELETE without BEGIN tries again when others change the same rows.
@@ -42,7 +42,7 @@ struct Open {
     /// What each write is for, for error messages.
     sources: Vec<Source>,
     /// The tables that it can't read any more, because the result of its writes isn't known yet.
-    written: HashSet<TableId>,
+    written: HashSet<TableNumber>,
     /// Its rows in all tables.
     own: OwnRows,
 }
@@ -360,7 +360,9 @@ impl Session {
             }
             Plan::Select(select) => {
                 for table in &select.tables {
-                    self.check_readable(table)?;
+                    if let Relation::Table(table) = table {
+                        self.check_readable(table)?;
+                    }
                 }
                 let own = self.transaction.as_ref().map(|open| &open.own);
                 let nothing = OwnRows::default();
@@ -386,7 +388,7 @@ impl Session {
     /// Whether the transaction can still read a table.
     fn check_readable(&self, table: &Table) -> Result<(), SqlError> {
         let open = self.transaction.as_ref();
-        if open.is_none_or(|open| !open.written.contains(&table.id)) {
+        if open.is_none_or(|open| !open.written.contains(&table.number)) {
             return Ok(());
         }
         let what = format!("reading \"{}\" after writing to it", table.name);
@@ -483,7 +485,7 @@ impl Session {
                 open.insert_row(key, stored, source)?;
                 continue;
             }
-            open.written.insert(insert.table.id);
+            open.written.insert(insert.table.number);
             open.writes
                 .writes
                 .push(Write::InsertRow { key, value: stored });
@@ -643,9 +645,6 @@ impl Open {
         found: Vec<Found>,
         step: Option<Step>,
     ) -> Result<(), SqlError> {
-        let TableId::User(number) = table.id else {
-            unreachable!("only ordinary tables can be changed");
-        };
         // A row that it has left alone could need the change by the time of the commit.
         let mut looked_at = self.own.take_looked_at();
         let step = step.and_then(|step| Some((step.len()?, Arc::new(step))));
@@ -657,13 +656,11 @@ impl Open {
             posted_at,
         } in found
         {
-            let key = table.row_key(number, &old);
+            let key = table.row_key(&old);
             let work = step
                 .as_ref()
                 .map(|(len, step)| len + step.work(&old, new.as_deref()));
-            let stays = new
-                .as_ref()
-                .is_some_and(|new| table.row_key(number, new) == key);
+            let stays = new.as_ref().is_some_and(|new| table.row_key(new) == key);
             let (value, new) = match new {
                 Some(new) if stays => (Some(encode_row(&new)), None),
                 new => (None, new),
@@ -685,7 +682,7 @@ impl Open {
         self.pin(looked_at);
         // Only now are all keys free that this statement gives up.
         for new in moved {
-            let (key, value) = (table.row_key(number, &new), encode_row(&new));
+            let (key, value) = (table.row_key(&new), encode_row(&new));
             self.insert_row(key, value, Source::Row(table.clone(), new))?;
         }
         Ok(())

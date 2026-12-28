@@ -22,7 +22,7 @@ use super::bind::{
     Aggregate, Binder, Found, Grouping, Item, Merged, NamedTable, Scope, aggregate_kind,
     column_type, name_of, split_name,
 };
-use super::catalog::{Catalog, Column, Default, Table, TableId};
+use super::catalog::{Catalog, Column, Default, Relation, Table};
 use super::error::{SqlError, code};
 use super::expr::{CompareOp, Expr, Function};
 use super::value::{Type, Value};
@@ -134,7 +134,7 @@ pub struct OutputColumn {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Select {
     /// The tables in FROM. Their columns are numbered one after another.
-    pub tables: Vec<Arc<Table>>,
+    pub tables: Vec<Relation>,
     /// How the tables are joined, if there are several.
     pub joined: Option<Joined>,
     pub filter: Option<Expr>,
@@ -701,7 +701,7 @@ fn plan_query(
 const MAX_TABLES: usize = 100;
 
 /// The tables in FROM, how they are joined, and the names of their columns.
-type Tables = (Vec<Arc<Table>>, Option<Joined>, Scope);
+type Tables = (Vec<Relation>, Option<Joined>, Scope);
 
 /// Finds the tables in FROM, how they are joined, and the names of their columns.
 fn plan_from(
@@ -709,7 +709,7 @@ fn plan_from(
     catalog: &Catalog,
     params: &mut Vec<Option<Type>>,
 ) -> Result<Tables, SqlError> {
-    let mut tables: Vec<Arc<Table>> = Vec::new();
+    let mut tables: Vec<Relation> = Vec::new();
     let mut names: Vec<String> = Vec::new();
     let mut first = 0;
     let mut add = |relation: &TableFactor| {
@@ -729,7 +729,7 @@ fn plan_from(
             table: table.clone(),
             first,
         };
-        first += table.columns.len();
+        first += table.columns().len();
         tables.push(table);
         Ok((Joined::Table(index), named))
     };
@@ -931,7 +931,7 @@ fn coalesce(a: Ast, b: Ast) -> Ast {
 }
 
 /// Finds a table, and the name that its columns can be qualified with.
-fn plan_table(from: &TableFactor, catalog: &Catalog) -> Result<(Arc<Table>, String), SqlError> {
+fn plan_table(from: &TableFactor, catalog: &Catalog) -> Result<(Relation, String), SqlError> {
     let TableFactor::Table {
         name, alias, args, ..
     } = from
@@ -1010,7 +1010,7 @@ fn expand_wildcards(items: &[SelectItem], binder: &Binder) -> Result<Vec<(Ast, S
             return Err(SqlError::unsupported(item));
         }
         let add = |result: &mut Vec<_>, t: &NamedTable, item: Option<&Item>| {
-            for (c, position) in t.table.columns.iter().zip(t.first..) {
+            for (c, position) in t.table.columns().iter().zip(t.first..) {
                 if item.is_none_or(|item| !item.is_hidden(position)) {
                     result.push((qualified(&t.name, &c.name), c.name.clone()));
                 }
@@ -1141,11 +1141,10 @@ fn plan_insert(
         return Err(unsupported_clause(insert));
     };
     let (schema, name) = split_name(name)?;
-    let table = catalog.find(schema.as_deref(), &name)?;
-    if matches!(table.id, TableId::SchemaTables | TableId::SchemaColumns) {
+    let Relation::Table(table) = catalog.find(schema.as_deref(), &name)? else {
         let message = format!("cannot insert into \"{name}\"");
         return Err(SqlError::new(code::UNSUPPORTED, message));
-    }
+    };
 
     // The table's column for each value of a row.
     let mut targets = Vec::new();
@@ -1341,11 +1340,11 @@ fn plan_change(
     if !from.joins.is_empty() {
         return Err(unsupported_clause(from));
     }
-    let (table, name) = plan_table(&from.relation, catalog)?;
-    if !matches!(table.id, TableId::User(_)) {
-        let message = format!("cannot change \"{}\"", table.name);
+    let (relation, name) = plan_table(&from.relation, catalog)?;
+    let Relation::Table(table) = relation else {
+        let message = format!("cannot change \"{}\"", relation.name());
         return Err(SqlError::new(code::UNSUPPORTED, message));
-    }
+    };
     let mut binder = Binder {
         params,
         scope: Scope::of(&name, &table),
@@ -1388,7 +1387,7 @@ fn plan_change(
     Ok(Change {
         table: table.clone(),
         rows: Select {
-            tables: vec![table],
+            tables: vec![Relation::Table(table)],
             joined: None,
             filter,
             grouping: None,
@@ -1539,7 +1538,7 @@ fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlError> {
     };
     Ok(Plan::CreateTable {
         table: Arc::new(Table {
-            id: TableId::User(TableNumber::new(0)), // The number is known once the table has been made.
+            number: TableNumber::new(0), // The number is known once the table has been made.
             name,
             columns,
             key,

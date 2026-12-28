@@ -11,7 +11,7 @@ use sqlparser::ast::{
     FunctionArguments, Ident, ObjectName, TimezoneInfo, UnaryOperator,
 };
 
-use super::catalog::{Limit, Table};
+use super::catalog::{Limit, Relation, Table};
 use super::error::{SqlError, code};
 use super::expr::{ArithOp, CompareOp, Expr, Function};
 use super::value::{Type, Value};
@@ -79,7 +79,7 @@ pub(crate) struct Item {
 pub(crate) struct NamedTable {
     /// The name that qualifies columns, which is the alias if there is one.
     pub name: String,
-    pub table: Arc<Table>,
+    pub table: Relation,
     /// The position of the first column among those of all tables.
     pub first: usize,
 }
@@ -103,7 +103,7 @@ impl Scope {
     pub fn of(name: &str, table: &Arc<Table>) -> Self {
         let table = NamedTable {
             name: name.into(),
-            table: table.clone(),
+            table: Relation::Table(table.clone()),
             first: 0,
         };
         Self::new(vec![Item {
@@ -560,7 +560,7 @@ impl Binder<'_> {
             );
             return Err(SqlError::new(code::GROUPING, message));
         }
-        let ty = table.table.columns[index].ty;
+        let ty = table.table.columns()[index].ty;
         Ok(Typed::new(Expr::Column(table.first + index), ty))
     }
 

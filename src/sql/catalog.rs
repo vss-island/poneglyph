@@ -11,18 +11,19 @@ use super::value::{Type, Value, out_of_range};
 use crate::numbers::{RowPlace, TableNumber};
 use crate::types::RowKey;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub(crate) enum TableId {
-    /// A table made with `CREATE TABLE`.
-    User(TableNumber),
-    /// `information_schema.tables` and `information_schema.columns`.
-    SchemaTables,
-    SchemaColumns,
+/// Whatever a query can read from.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) enum Relation {
+    Table(Arc<Table>),
+    /// Every node knows its rows itself, so it is never in a message.
+    #[serde(skip)]
+    Schema(Arc<SchemaTable>),
 }
 
+/// A table made with `CREATE TABLE`. The shards have its rows.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Table {
-    pub id: TableId,
+    pub number: TableNumber,
     pub name: String,
     pub columns: Vec<Column>,
     /// The columns of the primary key.
@@ -32,6 +33,21 @@ pub(crate) struct Table {
     ///
     /// `None` for tables from before there was such an order. All columns of their keys decide.
     pub placed_by: Option<Vec<usize>>,
+}
+
+/// A table of the `information_schema`. Its rows come from the [`Catalog`], and nobody can change them.
+#[derive(Debug)]
+pub(crate) struct SchemaTable {
+    lists: Listed,
+    name: &'static str,
+    columns: Vec<Column>,
+}
+
+/// What has a row in a [`SchemaTable`].
+#[derive(Clone, Copy, Debug)]
+enum Listed {
+    Tables,
+    Columns,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -99,6 +115,44 @@ impl Column {
     }
 }
 
+impl Relation {
+    pub fn schema(&self) -> &'static str {
+        match self {
+            Self::Table(_) => "public",
+            Self::Schema(_) => "information_schema",
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Table(table) => &table.name,
+            Self::Schema(table) => table.name,
+        }
+    }
+
+    pub fn columns(&self) -> &[Column] {
+        match self {
+            Self::Table(table) => &table.columns,
+            Self::Schema(table) => &table.columns,
+        }
+    }
+
+    pub fn column(&self, name: &str) -> Option<usize> {
+        self.columns().iter().position(|c| c.name == name)
+    }
+}
+
+impl SchemaTable {
+    fn new(lists: Listed, name: &'static str, columns: &[(&str, Type)]) -> Self {
+        let columns = columns.iter().map(|(name, ty)| Column::new(name, *ty));
+        Self {
+            lists,
+            name,
+            columns: columns.collect(),
+        }
+    }
+}
+
 impl Table {
     pub fn column(&self, name: &str) -> Option<usize> {
         self.columns.iter().position(|c| c.name == name)
@@ -109,7 +163,7 @@ impl Table {
     pub fn of_numbers(number: TableNumber, columns: usize) -> Self {
         let column = |i| Column::new(&format!("c{i}"), Type::Int8);
         Self {
-            id: TableId::User(number),
+            number,
             name: "test".into(),
             columns: (0..columns).map(column).collect(),
             key: vec![0],
@@ -131,46 +185,26 @@ impl Table {
         Ok(value)
     }
 
-    pub fn schema(&self) -> &'static str {
-        match self.id {
-            TableId::SchemaTables | TableId::SchemaColumns => "information_schema",
-            TableId::User(_) => "public",
-        }
-    }
-
-    fn schema_table(id: TableId, name: &str, columns: &[(&str, Type)]) -> Self {
-        Self {
-            id,
-            name: name.into(),
-            columns: columns
-                .iter()
-                .map(|(name, ty)| Column::new(name, *ty))
-                .collect(),
-            key: Vec::new(),
-            placed_by: None,
-        }
-    }
-
     /// Where a row with this primary key is stored.
     ///
     /// If one UUID decides, that is its last 16 bits, so that `uuidv7_beside` can choose the shard.
     /// Otherwise it is a checksum. Both rules are part of the storage format.
-    pub fn row_key(&self, table: TableNumber, values: &[Value]) -> RowKey {
+    pub fn row_key(&self, values: &[Value]) -> RowKey {
         let Some(placed_by) = &self.placed_by else {
-            return self.unsorted_row_key(table, values);
+            return self.unsorted_row_key(values);
         };
         let mut key = Vec::new();
         for index in &self.key {
             values[*index].store_sorted(&mut key);
         }
         RowKey {
-            table,
+            table: self.number,
             place: place_of(placed_by.iter().map(|index| &values[*index])),
             key: key.into(),
         }
     }
 
-    fn unsorted_row_key(&self, table: TableNumber, values: &[Value]) -> RowKey {
+    fn unsorted_row_key(&self, values: &[Value]) -> RowKey {
         let mut key = Vec::new();
         for index in &self.key {
             match &values[*index] {
@@ -187,7 +221,7 @@ impl Table {
             _ => None,
         };
         RowKey {
-            table,
+            table: self.number,
             place: place.unwrap_or_else(|| RowPlace::new(crc32fast::hash(&key) as u16)),
             key: key.into(),
         }
@@ -293,7 +327,7 @@ impl Table {
                 .as_ref()
                 .is_none_or(|p| !p.is_empty() && p.iter().all(|i| key.contains(i)));
         valid.then(|| Self {
-            id: TableId::User(number),
+            number,
             name: name.into(),
             columns,
             key,
@@ -333,8 +367,8 @@ pub(crate) fn decode_row(mut bytes: &[u8], columns: usize) -> Option<Vec<Value>>
 #[derive(Clone, Debug)]
 pub(crate) struct Catalog {
     tables: HashMap<String, Arc<Table>>,
-    schema_tables: Arc<Table>,
-    schema_columns: Arc<Table>,
+    schema_tables: Arc<SchemaTable>,
+    schema_columns: Arc<SchemaTable>,
 }
 
 impl Catalog {
@@ -346,8 +380,8 @@ impl Catalog {
         let text = |name| (name, Type::Text);
         Self {
             tables,
-            schema_tables: Arc::new(Table::schema_table(
-                TableId::SchemaTables,
+            schema_tables: Arc::new(SchemaTable::new(
+                Listed::Tables,
                 "tables",
                 &[
                     text("table_catalog"),
@@ -356,8 +390,8 @@ impl Catalog {
                     text("table_type"),
                 ],
             )),
-            schema_columns: Arc::new(Table::schema_table(
-                TableId::SchemaColumns,
+            schema_columns: Arc::new(SchemaTable::new(
+                Listed::Columns,
                 "columns",
                 &[
                     text("table_catalog"),
@@ -381,15 +415,19 @@ impl Catalog {
     }
 
     /// Finds a table by its name with an optional schema.
-    pub fn find(&self, schema: Option<&str>, name: &str) -> Result<Arc<Table>, SqlError> {
+    pub fn find(&self, schema: Option<&str>, name: &str) -> Result<Relation, SqlError> {
         let found = match (schema, name) {
-            (None | Some("public"), name) => self.table(name),
-            (Some("information_schema"), "tables") => Some(&self.schema_tables),
-            (Some("information_schema"), "columns") => Some(&self.schema_columns),
+            (None | Some("public"), name) => self.table(name).cloned().map(Relation::Table),
+            (Some("information_schema"), "tables") => {
+                Some(Relation::Schema(self.schema_tables.clone()))
+            }
+            (Some("information_schema"), "columns") => {
+                Some(Relation::Schema(self.schema_columns.clone()))
+            }
             _ => None,
         };
         let schema_prefix = schema.map(|s| format!("{s}.")).unwrap_or_default();
-        found.cloned().ok_or_else(|| {
+        found.ok_or_else(|| {
             let message = format!("relation \"{schema_prefix}{name}\" does not exist");
             let error = SqlError::new(code::NO_TABLE, message);
             if schema == Some("pg_catalog") || name.starts_with("pg_") {
@@ -402,27 +440,29 @@ impl Catalog {
         })
     }
 
-    /// The rows of `information_schema.tables` or `information_schema.columns`.
-    pub fn schema_rows(&self, id: TableId) -> Vec<Vec<Value>> {
+    pub fn schema_rows(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
         let text = |s: &str| Value::Text(s.into());
         let mut tables: Vec<_> = self.tables.values().collect();
         tables.sort_by(|a, b| a.name.cmp(&b.name));
         let mut rows = Vec::new();
-        for table in tables {
-            let start = [text(DATABASE_NAME), text("public"), text(&table.name)];
-            if id == TableId::SchemaTables {
-                rows.push(start.into_iter().chain([text("BASE TABLE")]).collect());
-                continue;
-            }
-            for (i, c) in table.columns.iter().enumerate() {
-                let nullable = text(if c.not_null { "NO" } else { "YES" });
-                let rest = [
-                    text(&c.name),
-                    Value::Int(i as i64 + 1),
-                    nullable,
-                    text(c.ty.name()),
-                ];
-                rows.push(start.iter().cloned().chain(rest).collect());
+        for listed in tables {
+            let start = [text(DATABASE_NAME), text("public"), text(&listed.name)];
+            match table.lists {
+                Listed::Tables => {
+                    rows.push(start.into_iter().chain([text("BASE TABLE")]).collect());
+                }
+                Listed::Columns => {
+                    for (i, c) in listed.columns.iter().enumerate() {
+                        let nullable = text(if c.not_null { "NO" } else { "YES" });
+                        let rest = [
+                            text(&c.name),
+                            Value::Int(i as i64 + 1),
+                            nullable,
+                            text(c.ty.name()),
+                        ];
+                        rows.push(start.iter().cloned().chain(rest).collect());
+                    }
+                }
             }
         }
         rows
@@ -443,8 +483,13 @@ mod tests {
             ("made_at", Type::Timestamptz),
             ("token", Type::Uuid),
         ];
-        let mut table = Table::schema_table(TableId::User(TableNumber::new(3)), "orders", &columns);
-        table.key = vec![0];
+        let mut table = Table {
+            number: TableNumber::new(3),
+            name: "orders".into(),
+            columns: columns.map(|(name, ty)| Column::new(name, ty)).into(),
+            key: vec![0],
+            placed_by: None,
+        };
         table.columns[0].default = Some(Default::UuidV7);
         table.columns[2].default = Some(Default::Constant(Value::Text("none".into())));
         table
@@ -489,25 +534,16 @@ mod tests {
         let mut table = orders();
         let id = "01941f29-7c00-7aaa-bfff-00000000fffe".parse().unwrap();
         let values = [Value::Uuid(id), Value::Int(42), Value::Text("x".into())];
-        assert_eq!(
-            table.row_key(TableNumber::new(0), &values).place,
-            RowPlace::new(0xfffe)
-        );
+        assert_eq!(table.row_key(&values).place, RowPlace::new(0xfffe));
         table.key = vec![1];
-        assert_eq!(
-            table.row_key(TableNumber::new(0), &values).place,
-            RowPlace::new(17_078)
-        );
+        assert_eq!(table.row_key(&values).place, RowPlace::new(17_078));
         table.key = vec![2, 1];
-        assert_eq!(
-            table.row_key(TableNumber::new(0), &values).place,
-            RowPlace::new(5_254)
-        );
+        assert_eq!(table.row_key(&values).place, RowPlace::new(5_254));
 
         table.key = vec![0];
         let key = |text| {
             let n = Value::parse(text, Type::Numeric).unwrap();
-            table.row_key(TableNumber::new(0), &[n])
+            table.row_key(&[n])
         };
         assert_eq!(key("1.0"), key("1.00"));
         assert_ne!(key("1.0"), key("10"));
@@ -515,19 +551,10 @@ mod tests {
         // Tables with sorted keys.
         table.key = vec![0, 1];
         table.placed_by = Some(vec![0]);
-        assert_eq!(
-            table.row_key(TableNumber::new(0), &values).place,
-            RowPlace::new(0xfffe)
-        );
+        assert_eq!(table.row_key(&values).place, RowPlace::new(0xfffe));
         table.placed_by = Some(vec![1]);
-        assert_eq!(
-            table.row_key(TableNumber::new(0), &values).place,
-            RowPlace::new(37_733)
-        );
+        assert_eq!(table.row_key(&values).place, RowPlace::new(37_733));
         table.placed_by = Some(vec![0, 1]);
-        assert_eq!(
-            table.row_key(TableNumber::new(0), &values).place,
-            RowPlace::new(62_305)
-        );
+        assert_eq!(table.row_key(&values).place, RowPlace::new(62_305));
     }
 }
