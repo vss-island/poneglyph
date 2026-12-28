@@ -4,11 +4,12 @@
 use std::fmt::Debug;
 use std::io;
 use std::net::TcpListener;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::{BufMut, BytesMut};
-use futures::{Sink, SinkExt, stream};
+use futures::{FutureExt, Sink, SinkExt, stream};
 use pgwire::api::auth::{
     DefaultServerParameterProvider, StartupHandler, finish_authentication, protocol_negotiation,
     save_startup_parameters_to_metadata,
@@ -19,16 +20,22 @@ use pgwire::api::query::{
     send_ready_for_query,
 };
 use pgwire::api::results::{FieldFormat, FieldInfo, QueryResponse, Response, Tag};
-use pgwire::api::stmt::QueryParser;
-use pgwire::api::store::PortalStore;
+use pgwire::api::stmt::{QueryParser, StoredStatement};
+use pgwire::api::store::{Entry, PortalStore};
 use pgwire::api::{
-    ClientInfo, ClientPortalStore, PgWireConnectionState, PgWireServerHandlers, Type as PgType,
+    ClientInfo, ClientPortalStore, DEFAULT_NAME, PgWireConnectionState, PgWireServerHandlers,
+    Type as PgType,
 };
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::data::DataRow;
+use pgwire::messages::extendedquery::{Bind, BindComplete, Parse, ParseComplete};
 use pgwire::messages::response::{EmptyQueryResponse, TransactionStatus};
 use pgwire::messages::simplequery::Query;
 use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
+
+use tokio::runtime::Handle;
+use tokio::sync::{Mutex, MutexGuard};
+use tokio::task::block_in_place;
 
 use crate::actor::STACK_SIZE;
 use crate::sql::error::{SqlError, code};
@@ -91,34 +98,52 @@ struct Connection {
 }
 
 impl Connection {
-    /// Runs `f` on a thread that may block. Also returns the state of the transaction afterwards.
+    /// The session, for one statement.
     ///
     /// The library reports some errors by itself, such as an unknown portal. `client_status` tells
     /// the session about them.
-    async fn run<T: Send + 'static>(
-        &self,
-        client_status: TransactionStatus,
-        f: impl FnOnce(&mut Session) -> T + Send + 'static,
-    ) -> PgWireResult<(T, TransactionStatus)> {
-        let session = self.session.clone();
-        let task = tokio::task::spawn_blocking(move || {
-            let mut session = session.lock().unwrap_or_else(PoisonError::into_inner);
-            if client_status == TransactionStatus::Error {
-                session.fail();
-            }
-            let result = f(&mut session);
-            let status = match session.status() {
-                Status::Idle => TransactionStatus::Idle,
-                Status::InTransaction => TransactionStatus::Transaction,
-                Status::Failed => TransactionStatus::Error,
-            };
-            (result, status)
-        });
-        task.await.map_err(|_| {
-            let message = "the statement hit a bug, so its outcome is unknown";
-            let error = ErrorInfo::new("FATAL".into(), code::INTERNAL.into(), message.into());
-            PgWireError::UserError(Box::new(error))
-        })
+    async fn session(&self, client_status: TransactionStatus) -> MutexGuard<'_, Session> {
+        let mut session = self.session.lock().await;
+        if client_status == TransactionStatus::Error {
+            session.fail();
+        }
+        session
+    }
+}
+
+/// A prepared statement, and the length of its text.
+#[derive(Clone)]
+struct Statement {
+    prepared: Arc<Prepared>,
+    len: usize,
+}
+
+/// Statements with more bytes than this get a thread of their own. Reading this many takes a few
+/// milliseconds, and other clients of the thread wait that long.
+const LARGE_STATEMENT: usize = 8 << 10;
+
+/// Runs a statement whose text has `len` bytes. If it panics, only this connection ends.
+async fn run<T>(len: usize, statement: impl Future<Output = T>) -> PgWireResult<T> {
+    let statement = async {
+        if len > LARGE_STATEMENT {
+            block_in_place(|| Handle::current().block_on(statement))
+        } else {
+            statement.await
+        }
+    };
+    let result = AssertUnwindSafe(statement).catch_unwind().await;
+    result.map_err(|_| {
+        let message = "the statement hit a bug, so its outcome is unknown";
+        let error = ErrorInfo::new("FATAL".into(), code::INTERNAL.into(), message.into());
+        PgWireError::UserError(Box::new(error))
+    })
+}
+
+fn transaction_status(session: &Session) -> TransactionStatus {
+    match session.status() {
+        Status::Idle => TransactionStatus::Idle,
+        Status::InTransaction => TransactionStatus::Transaction,
+        Status::Failed => TransactionStatus::Error,
     }
 }
 
@@ -170,8 +195,9 @@ impl SimpleQueryHandler for Connection {
             return Err(PgWireError::NotReadyForQuery);
         }
         client.set_state(PgWireConnectionState::QueryInProgress);
-        let run = move |session: &mut Session| session.run_script(&query.query);
-        let ((outcomes, error), status) = self.run(client.transaction_status(), run).await?;
+        let mut session = self.session(client.transaction_status()).await;
+        let (outcomes, error) = run(query.query.len(), session.run_script(&query.query)).await?;
+        let status = transaction_status(&session);
         for outcome in outcomes {
             match response(outcome, &Format::UnifiedText)? {
                 Response::Query(rows) => send_query_response(client, rows, true).await?,
@@ -206,13 +232,60 @@ impl SimpleQueryHandler for Connection {
 
 #[async_trait]
 impl ExtendedQueryHandler for Connection {
-    type Statement = Arc<Prepared>;
+    type Statement = Statement;
     type QueryParser = Self;
 
     fn query_parser(&self) -> Arc<Self> {
         Arc::new(Self {
             session: self.session.clone(),
         })
+    }
+
+    // The next two do the same as the library's own. But that sends each of these answers in a packet
+    // of its own, and here they wait for the end of the statement or for `Flush`.
+
+    async fn on_parse<C>(&self, client: &mut C, message: Parse) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let name = message.name.as_deref().unwrap_or(DEFAULT_NAME);
+        match StoredStatement::parse(client, &message, self.query_parser()).await? {
+            Some(statement) => client.portal_store().put_statement(Arc::new(statement)),
+            None => client.portal_store().put_empty_statement(name),
+        }
+        let done = PgWireBackendMessage::ParseComplete(ParseComplete::new());
+        Ok(client.feed(done).await?)
+    }
+
+    async fn on_bind<C>(&self, client: &mut C, message: Bind) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let statement = message.statement_name.as_deref().unwrap_or(DEFAULT_NAME);
+        match client.portal_store().get_statement(statement) {
+            Some(Entry::Value(statement)) => {
+                let portal = Portal::try_new(&message, statement)?;
+                client.portal_store().put_portal(Arc::new(portal));
+            }
+            Some(Entry::Empty) if message.parameters.is_empty() => {
+                let portal = message.portal_name.as_deref().unwrap_or(DEFAULT_NAME);
+                client.portal_store().put_empty_portal(portal);
+            }
+            Some(Entry::Empty) => {
+                let count = message.parameters.len();
+                let message = format!("the statement needs 0 parameters, but got {count}");
+                return Err(user_error(SqlError::new(code::PROTOCOL, message)));
+            }
+            None => return Err(PgWireError::StatementNotFound(statement.to_owned())),
+        }
+        let done = PgWireBackendMessage::BindComplete(BindComplete::new());
+        Ok(client.feed(done).await?)
     }
 
     async fn do_query<C>(
@@ -227,21 +300,23 @@ impl ExtendedQueryHandler for Connection {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        let prepared = portal.statement.statement.clone();
-        let params = parameters(portal);
-        let run = move |session: &mut Session| match params {
-            Ok(params) => session.execute(&prepared, &params),
-            Err(e) => {
-                session.fail();
-                Err(e)
+        let mut session = self.session(client.transaction_status()).await;
+        let statement = &portal.statement.statement;
+        let execute = async {
+            match parameters(portal) {
+                Ok(params) => session.execute(&statement.prepared, &params).await,
+                Err(e) => {
+                    session.fail();
+                    Err(e)
+                }
             }
         };
-        let (outcome, status) = self.run(client.transaction_status(), run).await?;
+        let outcome = run(statement.len, execute).await?;
         match outcome {
             Ok(outcome) => response(outcome, &portal.result_column_format),
             Err(e) => {
                 // A failed COMMIT ends the transaction, which the library can't know.
-                client.set_transaction_status(status);
+                client.set_transaction_status(transaction_status(&session));
                 Err(user_error(e))
             }
         }
@@ -250,7 +325,7 @@ impl ExtendedQueryHandler for Connection {
 
 #[async_trait]
 impl QueryParser for Connection {
-    type Statement = Arc<Prepared>;
+    type Statement = Statement;
 
     async fn parse_sql<C>(
         &self,
@@ -261,29 +336,39 @@ impl QueryParser for Connection {
     where
         C: ClientInfo + Unpin + Send + Sync,
     {
-        let sql = sql.to_string();
         let types: Result<Vec<_>, _> = types.iter().map(|t| parameter_type(t.as_ref())).collect();
-        let run = move |session: &mut Session| match types {
-            Ok(types) => session.prepare(&sql, &types),
-            Err(e) => {
-                session.fail();
-                Err(e)
+        let mut session = self.session(client.transaction_status()).await;
+        let prepare = async {
+            match types {
+                Ok(types) => session.prepare(sql, &types),
+                Err(e) => {
+                    session.fail();
+                    Err(e)
+                }
             }
         };
-        let (prepared, _) = self.run(client.transaction_status(), run).await?;
-        Ok(Some(Arc::new(prepared.map_err(user_error)?)))
+        let prepared = run(sql.len(), prepare).await?;
+        Ok(Some(Statement {
+            prepared: Arc::new(prepared.map_err(user_error)?),
+            len: sql.len(),
+        }))
     }
 
-    fn get_parameter_types(&self, prepared: &Self::Statement) -> PgWireResult<Vec<PgType>> {
-        Ok(prepared.params.iter().map(|ty| pg_type(*ty)).collect())
+    fn get_parameter_types(&self, statement: &Self::Statement) -> PgWireResult<Vec<PgType>> {
+        Ok(statement
+            .prepared
+            .params
+            .iter()
+            .map(|ty| pg_type(*ty))
+            .collect())
     }
 
     fn get_result_schema(
         &self,
-        prepared: &Self::Statement,
+        statement: &Self::Statement,
         format: Option<&Format>,
     ) -> PgWireResult<Vec<FieldInfo>> {
-        let columns = prepared.columns().unwrap_or_default();
+        let columns = statement.prepared.columns().unwrap_or_default();
         let columns = columns.into_iter().map(|c| (c.name, c.ty));
         fields(columns, format.unwrap_or(&Format::UnifiedText)).map_err(user_error)
     }
@@ -332,8 +417,8 @@ fn formats(format: &Format, count: usize) -> Result<Vec<FieldFormat>, SqlError> 
     Ok((0..count).map(|i| format.format_for(i)).collect())
 }
 
-fn parameters(portal: &Portal<Arc<Prepared>>) -> Result<Vec<Value>, SqlError> {
-    let types = &portal.statement.statement.params;
+fn parameters(portal: &Portal<Statement>) -> Result<Vec<Value>, SqlError> {
+    let types = &portal.statement.statement.prepared.params;
     let count = portal.parameters.len();
     if count != types.len() {
         let expected = types.len();
