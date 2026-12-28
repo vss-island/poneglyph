@@ -64,11 +64,12 @@ The shards of one database can be on several machines, which are called nodes. E
 shards and can answer every query.
 
 ```sh
-poneglyph --new-cluster cluster.txt --nodes db1:5433,db2:5433,db3:5433 --shards 24 --copies 3
+poneglyph --new-cluster cluster.txt --nodes db1:5433,db2:5433,db3:5433 --shards 24
 ```
 
-With `--copies 3`, every shard is on three nodes, and any one of them can be lost without losing a confirmed
-transaction. Without it, each shard is only on one.
+Every shard is on three nodes, and any one of them can be lost without losing a confirmed transaction. With
+`--copies 5`, that goes for any two of five nodes. With `--copies 1`, or if there are only two nodes, each shard
+is only on one.
 
 Copy that file to every machine, and start each node there with its own number:
 
@@ -77,15 +78,24 @@ poneglyph --cluster cluster.txt --node 1 --create /var/lib/poneglyph   # on db1,
 poneglyph --cluster cluster.txt --node 1 /var/lib/poneglyph            # on db1, from then on
 ```
 
-Shards without copies can move while the database runs, for example to a machine that was added:
+If a machine is lost, add another one and give it everything that the lost one had. The database stays in use
+meanwhile. Add a line such as `node 4 db4:5433` to the file on every machine, restart the nodes one after
+another, and start the new one with `--create`. Then:
+
+```sh
+poneglyph --cluster cluster.txt --replace-node 1 --with 4
+```
+
+Other commands show where the shards are, and change it:
 
 ```sh
 poneglyph --cluster cluster.txt --show-shards
-poneglyph --cluster cluster.txt --move-shard 5 --to 3
+poneglyph --cluster cluster.txt --move-shard 5 --to 3            # lets node 3 lead shard 5
+poneglyph --cluster cluster.txt --move-shard 5 --from 2 --to 4   # moves the copy of node 2
+poneglyph --cluster cluster.txt --set-copies 3                   # if there was only one of each shard
 ```
 
-To add a machine, add a line such as `node 4 db4:5433` to the file on every machine, restart the nodes one
-after another, and start the new one with `--create`. It has no shards until you move some there.
+If one of them fails, for example because a machine is restarted at that moment, run it again.
 
 - **Keep the file secret.** It has the private key that protects the connections between the nodes.
   Whoever has it can read and change everything. Clients still connect without passwords, so each node
@@ -97,21 +107,23 @@ after another, and start the new one with `--create`. It has no shards until you
   other node doesn't find out, and still answers clients on its own machine.
 - **Let only the nodes reach the port for nodes,** for example with a firewall. Strangers can't read or
   change anything there, but they can keep nodes from connecting again.
-- **Moving a shard** copies it while it is in use, and stops it only for the last part. That is about a
+- **Moving a shard** that only one node can have copies it while it is in use, and stops it only for the last part. That is about a
   MiB, or more if new data arrives faster than it can be copied. Transactions that it is working on at
   that moment may be reported with an unknown outcome. If a machine fails before the shard has stopped,
   the shard stays where it was, and you have to ask for the move again. After that, the move goes on by
   itself when both machines are back.
-- **Copies** (`--copies 3` or `5`) agree through Raft. One of them leads and does the work, and a
+- **Copies** agree through Raft. One of them leads and does the work, and a
   transaction is confirmed once more than half of them have it on disk. If the leader is lost, another copy
   takes over, usually within two seconds, and has everything that was confirmed. A node that comes back catches
   up by itself. While half of the copies or more can't be reached, the shard doesn't answer at all.
-- **A lost node can't be replaced yet.** The others go on without it, but with three copies they stop if
-  a second one is lost before that. Nor can copies move to other nodes or be added to an existing
-  database, except by restoring a backup into a new one with `--copies 3`.
-- **Without copies,** the shards of a node are away while it is. Transactions and queries on
+- **Replace a lost node soon.** The others go on without it, but with three copies they stop if a second one is
+  lost before that. This doesn't happen by itself. The new node needs a number of its own, because the
+  others would refuse an empty node with the old one. The line of the lost node has to stay in the file.
+- **Moving a copy** stops nothing. The new one gets the whole log and counts once it has almost
+  everything, and only then the old one goes. So a shard never has fewer copies than before.
+- **With one copy,** the shards of a node are away while it is. Transactions and queries on
   other shards carry on, but a query over all shards fails.
-- **When a node is lost**, with or without copies, a transaction that was running may be
+- **When a node is lost**, however many copies there are, a transaction that was running may be
   reported with an unknown outcome (`08007`). Send it again with the same ids. If it had an `UPDATE` or
   `DELETE`, look first whether it was made, because those would do their work a second time. A new row
   with an id of its own in the same transaction tells you, and stops a second time too.
@@ -319,10 +331,8 @@ on the node that got the query. If the conditions name the columns that decide t
   move the `shard-…` directories away while the database is stopped, and open it again.
 - Each shard needs up to about 20 open files. With very many shards, raise the limit of the process.
 - The server only accepts clients from its own machine, because there are no passwords yet.
-- A node can't be taken out of the cluster file, but all its shards can move away if they have no copies.
-  Shards don't move by themselves.
-- Which nodes have the copies of a shard is decided when the database is made. A node that starts again
-  doesn't get back the shards that it led.
+- A node can't be taken out of the cluster file, but all its shards can move away. Shards don't move by
+  themselves, and a node that starts again doesn't get back the shards that it led.
 - Subqueries, `NATURAL JOIN`, joins in parentheses, indexes, savepoints and `REPEATABLE READ` don't exist yet. Neither do the system
   tables of Postgres, so `\d` in psql and tools such as SQLAlchemy don't work.
   `information_schema.tables` and `information_schema.columns` do.
@@ -350,7 +360,8 @@ on the node that got the query. If the conditions name the columns that decide t
 - If the last frame of a log is damaged, it looks the same as a write that a crash cut short, so it
   is dropped. That goes for a copy too, which doesn't know then that it may have confirmed the frame. If
   the other node that confirmed it is lost before the copy has caught up, the frame is lost. A damaged frame before the
-  last one only stops this copy, which can't be repaired yet.
+  last one only stops this copy, which can't be repaired yet. Move it to another node with `--move-shard`,
+  and back if you like.
 - A backup is about as large as the logs, and isn't compressed. A new one can't replace parts of an old one,
   so a folder has one backup, which can be restored to any time before it.
 
@@ -364,11 +375,11 @@ things going wrong. The tests here copy that:
 | `src/sim.rs` | Stops the shards inside random disk operations, then loses or damages whatever was not synced. Compares balances, entries and stores with the payments that were sent |
 | `src/sim/network.rs` | Also loses, repeats and reorders the messages between shards, and restarts single shards while the others carry on |
 | `src/sim/rows.rs` | Moves amounts between rows on such a network, which must keep their sum, also for those who read in the meantime |
-| `src/sim/copies.rs` | Keeps three copies of each shard, on machines that crash, get cut off or are lost for good. No confirmed transaction may get lost, and a leader that was replaced must not say anything |
+| `src/sim/copies.rs` | Keeps three copies of each shard, on machines that crash, get cut off or are lost for good. No confirmed transaction may get lost, and a leader that was replaced must not say anything. Copies also come and go, on five machines |
 | `src/sim/cuts.rs` | Cuts the logs of these simulations at random times, as restoring a backup does, and compares the result with the past of the original |
 | `src/sim/faults.rs` | Makes reads, writes and syncs fail, and fills up the disk, before it cuts the power |
 | `tests/kill.rs` | Kills a real process with `SIGKILL`, over and over |
-| `tests/cluster.rs` | Runs three servers as one database, kills them, and cuts or stalls the connections between them while clients make payments, shards move and backups are made. The same with three copies of each shard, and one of the machines lost for good |
+| `tests/cluster.rs` | Runs three servers as one database, kills them, and cuts or stalls the connections between them while clients make payments, shards move and backups are made. The same with three copies of each shard, which also move, and with machines that are lost for good and replaced |
 | `tests/backup.rs` | Makes backups while clients make payments, restores them to different times, and damages them |
 | `tests/damage.rs` | Damages, cuts, swaps and extends the files, and fills up the disk |
 | `tests/model.rs` | Does random work on tables, and compares every answer with a simple model |

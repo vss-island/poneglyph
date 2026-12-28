@@ -19,7 +19,8 @@ use crate::cluster::moving::MoverThreads;
 use crate::cluster::node_file::{self, LogEnd, NodeFile, OwnFile};
 use crate::log::{FILE_HEADER_LEN, FIRST_EPOCH, Log, LogIdentity};
 use crate::question::{Answer, Question};
-use crate::replica::{Replica, Settings, VoteFile};
+use crate::record::Copies;
+use crate::replica::{Members, Replica, Settings, Vote, VoteFile};
 use crate::shard::{Shard, recover_all};
 use crate::storage::{Directory, FsDirectory, StorageError, sync_dir};
 use crate::types::{CommitReceipt, Error, ShardId, Transaction};
@@ -134,9 +135,12 @@ impl Ledger {
         };
         make_logs(dir, identity, &shards)?;
         if let Some(node) = node {
-            for (shard, _) in node.copies() {
+            for (shard, voters) in node.copies() {
                 let identity = LogIdentity { shard, ..*identity };
-                let created = VoteFile::create(vote_directory(dir)?, identity);
+                let copies = Copies::only(&voters);
+                let members = Members { since: 0, copies };
+                let directory = vote_directory(dir)?;
+                let created = VoteFile::create(directory, identity, Vote::default(), members);
                 created.map_err(|e| storage_error(dir, shard, e))?;
             }
             node.write(dir)?;
@@ -235,6 +239,9 @@ impl Ledger {
         let shards = shards.map(|(shard, (_, epoch))| (shard, epoch));
         let actors = ActorSystem::start(shards.collect(), manifest.shard_count, links.collect())?;
         let actors = Arc::new(actors);
+        if let Some(file) = &node_file {
+            learn_members(dir, &manifest, file, actors.places())?;
+        }
         for (shard, copies) in copies {
             let own = node_file.as_ref().expect("it has the copies").node;
             let replica = open_copy(dir, &manifest, shard, (own, &copies), part);
@@ -247,6 +254,8 @@ impl Ledger {
             let file = Arc::new(OwnFile::new(dir.into(), file));
             let threads = MoverThreads::start(file.clone(), manifest, memory, actors.clone())?;
             let mover = threads.mover.clone();
+            // A crash may have come before a copy that isn't needed any more was deleted.
+            mover.members_changed((0..manifest.shard_count).map(ShardId).collect());
             movers = Some(threads);
             let places = actors.places().clone();
             network = Some(link::start(cluster.clone(), listener, places, file, mover)?);
@@ -518,14 +527,6 @@ fn own_node_file(
                 file.node
             )
         }
-        (Some(file), Some((cluster, ..)))
-            if file
-                .shards
-                .iter()
-                .any(|h| h.copies.len().max(1) != usize::from(cluster.copies)) =>
-        {
-            format!("{place} was created with another number of copies, which can't be changed yet")
-        }
         (Some(file), Some((cluster, own, _))) => {
             cluster.node(*own)?;
             return Ok(Some(file));
@@ -565,13 +566,13 @@ pub(crate) fn open_shard(
     opened.map_err(|e| storage_error(dir, shard, e))
 }
 
-/// Opens the files of a copy of a shard. `node` has the number of this node and those of all nodes with
-/// a copy.
-fn open_copy(
+/// Opens the files of a copy of a shard. `own` is the number of this node, and `first` is
+/// [`Holding::copies`](node_file::Holding).
+pub(crate) fn open_copy(
     dir: &Path,
     identity: &LogIdentity,
     shard: ShardId,
-    (own, copies): (u16, &[u16]),
+    (own, first): (u16, &[u16]),
     memory: usize,
 ) -> Result<Replica<File, ReplyTo>, Error> {
     let file = open_log(dir, shard)?;
@@ -579,7 +580,6 @@ fn open_copy(
     let settings = Settings {
         identity,
         id: own.into(),
-        copies: copies.iter().map(|node| u64::from(*node)).collect(),
         memory,
         patience: None,
     };
@@ -588,13 +588,44 @@ fn open_copy(
         let directory = FsDirectory::open(store.clone())?;
         Ok(Box::new(directory) as Box<dyn Directory>)
     };
-    let vote = VoteFile::open(vote_directory(dir)?, identity);
+    let vote = VoteFile::open(vote_directory(dir)?, identity, first);
     let opened = vote.and_then(|vote| Replica::open(settings, file, vote, Box::new(open_store)));
     opened.map_err(|e| storage_error(dir, shard, e))
 }
 
+/// Lets `places` know what the files on this node say about who has the copies. This includes shards
+/// whose copy here was deleted, because other nodes may not have heard of that yet.
+fn learn_members(
+    dir: &Path,
+    identity: &LogIdentity,
+    node: &NodeFile,
+    places: &Places,
+) -> Result<(), Error> {
+    for shard in (0..identity.shard_count).map(ShardId) {
+        let first = node.get(shard).map_or(&[][..], |h| &h.copies);
+        let shard_identity = LogIdentity { shard, ..*identity };
+        let known = VoteFile::known_members(vote_directory(dir)?, shard_identity, first);
+        let known = known.unwrap_or_else(|e| {
+            eprintln!("can't tell who has the copies of shard {}: {e}", shard.0);
+            None
+        });
+        let is_first = !first.is_empty();
+        // Without a copy here, the first ones can only be from an attempt to share the shard that a crash
+        // ended, so they don't count. The shard may even have moved to another node since.
+        let known = known.filter(|members| is_first || members.since > 0);
+        let first = || Members {
+            since: 0,
+            copies: Copies::only(first),
+        };
+        if let Some(members) = known.or_else(|| is_first.then(first)) {
+            places.learn_members(shard, members);
+        }
+    }
+    Ok(())
+}
+
 /// Where the votes of the copies are.
-fn vote_directory(dir: &Path) -> io::Result<Box<dyn Directory>> {
+pub(crate) fn vote_directory(dir: &Path) -> io::Result<Box<dyn Directory>> {
     Ok(Box::new(FsDirectory::open(dir.into())?))
 }
 
@@ -671,5 +702,41 @@ pub(crate) fn lock(dir: &Path) -> Result<File, Error> {
         Ok(()) => Ok(file),
         Err(TryLockError::WouldBlock) => Err(Error::Locked(dir.into())),
         Err(TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copies_that_never_came_to_be_do_not_count() {
+        let identity = LogIdentity {
+            database: 42,
+            shard: ShardId(0),
+            shard_count: 1,
+        };
+        // What the file with the vote says since which frame, and whether the node has a copy.
+        for (since, has_copy, counts) in [
+            (0, false, false), // From a crash while the shard was being shared.
+            (0, true, true),
+            (5, false, true), // The copy was deleted.
+            (5, true, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let copies = Copies::only(&[1]);
+            let members = Members { since, copies };
+            let votes = vote_directory(dir.path()).unwrap();
+            VoteFile::create(votes, identity, Vote::default(), members.clone()).unwrap();
+            let shards = match has_copy {
+                true => vec![(ShardId(0), vec![1])],
+                false => Vec::new(),
+            };
+            let node = NodeFile::new(1, shards).unwrap();
+            let actors = ActorSystem::start::<File>(Vec::new(), 1, Vec::new()).unwrap();
+            learn_members(dir.path(), &identity, &node, actors.places()).unwrap();
+            let known = actors.places().members(ShardId(0));
+            assert_eq!(known, counts.then_some(members));
+        }
     }
 }

@@ -9,6 +9,7 @@ use prost::Message as _;
 use raft::prelude::Message;
 
 use super::*;
+use crate::cluster::wire::Changed;
 use crate::replica::{Event, Replica};
 
 /// How often a copy notices that time goes on. A leader that is lost gets replaced after 10 to 20 of
@@ -44,6 +45,42 @@ impl Places {
         Ok(())
     }
 
+    /// Which nodes have the copies of which shards, as far as this node knows.
+    pub fn all_members(&self) -> Vec<(ShardId, Members)> {
+        known_members(&self.read())
+    }
+
+    /// Whether a copy of a shard runs on this node.
+    pub fn has_copy(&self, shard: ShardId) -> bool {
+        let places = self.read();
+        let place = places.get(usize::from(shard.0));
+        place.is_some_and(|p| p.copy.is_some())
+    }
+
+    pub fn members(&self, shard: ShardId) -> Option<Members> {
+        self.read().get(usize::from(shard.0))?.members.clone()
+    }
+
+    /// Somebody has said which nodes have the copies of a shard. This may be old news.
+    pub fn learn_members(&self, shard: ShardId, members: Members) {
+        let mut places = self.write();
+        let Some(place) = places.get_mut(usize::from(shard.0)) else {
+            return;
+        };
+        let known = place.members.as_ref();
+        if known.is_none_or(|known| known.since < members.since) {
+            place.members = Some(members);
+        }
+    }
+
+    /// The copy on this node knows which nodes have the copies.
+    fn members_changed(&self, shard: ShardId, members: Members) {
+        self.learn_members(shard, members.clone());
+        for link in &self.links {
+            link.send(Frame::Members(vec![(shard, members.clone())]));
+        }
+    }
+
     /// The copy on this node leads from now on, unless there is already a later leader.
     fn leads(&self, shard: ShardId, term: u64) {
         let mut places = self.write();
@@ -71,8 +108,13 @@ impl Places {
         place.at = At::Here(mailbox);
         place.is_running = true;
         place.epoch = term;
+        let members = place.members.clone();
         for link in &self.links {
             link.send(Frame::Running(vec![(shard, term)]));
+            // The leader before this one may have been lost before it said so.
+            if let Some(members) = members.clone() {
+                link.send(Frame::Members(vec![(shard, members)]));
+            }
         }
     }
 
@@ -117,7 +159,13 @@ impl ActorSystem {
             }
         };
         let (mailbox, inbox) = channel();
-        self.places.write()[usize::from(shard.0)].copy = Some(mailbox);
+        {
+            let place = &mut self.places.write()[usize::from(shard.0)];
+            place.copy = Some(mailbox);
+            place.failure = None;
+        }
+        self.places
+            .members_changed(shard, replica.members().clone());
         let copy = Copy {
             shard,
             leads: None,
@@ -132,6 +180,20 @@ impl ActorSystem {
             })?;
         self.threads().insert(shard, thread);
         Ok(())
+    }
+
+    /// Stops the copy of a shard, if there is one, and waits until it has let go of its files.
+    pub fn stop_copy(&self, shard: ShardId) {
+        let thread = {
+            let mut places = self.places.write();
+            if let Some(mailbox) = places[usize::from(shard.0)].copy.take() {
+                let _ = mailbox.send(Mail::Stop);
+            }
+            self.threads().remove(&shard)
+        };
+        if let Some(thread) = thread {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -177,6 +239,7 @@ fn handle_mail<S: Storage>(
 ) -> Result<(), StorageError> {
     // Everything that arrives while a batch isn't confirmed yet becomes the next batch.
     let mut waiting = VecDeque::new();
+    let mut changes = VecDeque::<(Change, Responder)>::new();
     let mut last_tick = Instant::now();
     let mut last_reminder = Instant::now();
     let mut last_batch = Instant::now();
@@ -187,7 +250,15 @@ fn handle_mail<S: Storage>(
             last_tick = Instant::now();
             replica.tick();
         }
-        if let Some(shard) = replica.shard() {
+        let has_time = replica.shard().is_some();
+        if has_time && let Some((change, responder)) = changes.pop_front() {
+            let progress = replica.change(change, now())?;
+            responder.respond(Response::Changed(Changed {
+                progress,
+                term: copy.leads.expect("it has a shard"),
+                members: replica.members().clone(),
+            }));
+        } else if let Some(shard) = replica.shard() {
             if last_reminder.elapsed() >= REMIND && shard.is_waiting() {
                 last_reminder = Instant::now();
                 last_batch = last_reminder;
@@ -210,7 +281,12 @@ fn handle_mail<S: Storage>(
                     copy.follow();
                     // Nothing of this has happened, but those who asked can't know that.
                     waiting.clear();
+                    changes.clear();
                 }
+                Event::Copies(members) if copy.leads.is_some() => {
+                    places.members_changed(shard, members);
+                }
+                Event::Copies(members) => places.learn_members(shard, members),
                 Event::Says(outputs) => {
                     if !outputs.is_empty() {
                         places.deliver(shard, outputs);
@@ -225,7 +301,8 @@ fn handle_mail<S: Storage>(
         }
 
         let is_reading = replica.shard().is_some_and(|shard| shard.is_reading());
-        let first = if replica.shard().is_some() && !waiting.is_empty() {
+        let is_busy = !waiting.is_empty() || !changes.is_empty();
+        let first = if replica.shard().is_some() && is_busy {
             inbox.try_recv().ok()
         } else if is_reading || replica.has_work() {
             let mail = inbox.try_recv().ok();
@@ -250,6 +327,10 @@ fn handle_mail<S: Storage>(
                 Mail::Input(input) if copy.leads.is_some() => waiting.push_back(input),
                 // It was sent before others heard that this copy doesn't lead any more.
                 Mail::Input(_) => {}
+                Mail::Change(change, responder) if copy.leads.is_some() => {
+                    changes.push_back((change, responder));
+                }
+                Mail::Change(..) => {}
                 Mail::Stop => return Ok(()),
             }
         }
@@ -288,7 +369,10 @@ mod tests {
         for (link, connection) in links.iter().zip(&connections) {
             places.connected(link, connection.clone(), oneshot::channel().0);
         }
-        let on = |shard| places.list(1)[shard];
+        let on = |shard: usize| {
+            let place = &places.list(1)[shard];
+            (place.node, place.is_running)
+        };
         let (zero, one) = (ShardId(0), ShardId(1));
         places.leads(one, 1);
         // It hears about the others only now.
@@ -299,6 +383,11 @@ mod tests {
         places.leads(zero, 2); // It was elected before that, and doesn't know that it was replaced.
         assert_eq!(on(0), (Some(2), true));
         assert_eq!(news(&watched), [(0, true)]);
+        let members = Members {
+            since: 7,
+            copies: crate::record::Copies::only(&[1, 2, 4]),
+        };
+        places.learn_members(zero, members.clone());
         places.leads(zero, 4);
         assert_eq!(on(0), (Some(1), true));
         assert_eq!(news(&watched), [(0, false), (0, true)]);
@@ -328,9 +417,21 @@ mod tests {
             .filter_map(|frame| match frame {
                 Frame::Running(shards) => shards.first().copied(),
                 Frame::Stopped(shard) => Some((shard, 0)),
+                Frame::Members(shards) => {
+                    assert_eq!(shards, [(zero, members.clone())]);
+                    Some((zero, 7))
+                }
                 frame => panic!("{frame:?}"),
             })
             .collect();
-        assert_eq!(said, [(one, 1), (zero, 4), (zero, 6), (zero, 0)]);
+        let expected = [
+            (one, 1),
+            (zero, 4),
+            (zero, 7),
+            (zero, 6),
+            (zero, 7),
+            (zero, 0),
+        ];
+        assert_eq!(said, expected);
     }
 }
