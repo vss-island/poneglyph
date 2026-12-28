@@ -8,6 +8,7 @@ mod network;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -19,18 +20,70 @@ use crate::storage::{Directory, Storage, StorageError, StoredFile};
 use crate::store::Direction;
 use crate::types::*;
 
-type Fuse = Option<Arc<AtomicU64>>;
+mod faults;
 
-/// Counts one operation, and fails if it is the last one.
-fn burn(fuse: &Fuse) -> io::Result<()> {
-    if let Some(fuse) = fuse {
-        let left = fuse.load(Ordering::Relaxed).saturating_sub(1);
-        fuse.store(left, Ordering::Relaxed);
-        if left == 0 {
-            return Err(io::Error::other("crash"));
-        }
+type Fuse = Option<Arc<Countdown>>;
+
+/// What fails when a [`Countdown`] ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    /// Everything, because the machine stops.
+    Crash,
+    /// One read
+    Read,
+    /// One change of a file or of the directory, or one sync
+    Write,
+    /// All new data, but syncs still work.
+    FullDisk,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    Read,
+    Write,
+    Sync,
+}
+
+struct Countdown {
+    fault: Fault,
+    /// How many operations are left until the first one that fails. Only those count that can fail.
+    left: AtomicU64,
+}
+
+impl Countdown {
+    fn new(fault: Fault, operations: u64) -> Fuse {
+        let left = AtomicU64::new(operations);
+        Some(Arc::new(Self { fault, left }))
     }
-    Ok(())
+
+    fn has_ended(&self) -> bool {
+        self.left.load(Ordering::Relaxed) == 0
+    }
+}
+
+/// Counts one operation, and fails if its time has come.
+fn burn(fuse: &Fuse, operation: Operation) -> io::Result<()> {
+    let Some(fuse) = fuse else {
+        return Ok(());
+    };
+    let counts = match fuse.fault {
+        Fault::Crash | Fault::Write => operation != Operation::Read,
+        Fault::Read => operation == Operation::Read,
+        Fault::FullDisk => operation == Operation::Write,
+    };
+    let left = fuse.left.load(Ordering::Relaxed);
+    let only_once = matches!(fuse.fault, Fault::Read | Fault::Write);
+    if !counts || left == 0 && only_once {
+        return Ok(());
+    }
+    fuse.left.store(left.saturating_sub(1), Ordering::Relaxed);
+    if left > 1 {
+        return Ok(());
+    }
+    Err(match fuse.fault {
+        Fault::FullDisk => io::ErrorKind::StorageFull.into(),
+        fault => io::Error::other(format!("{fault:?}")),
+    })
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -41,7 +94,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Disk {
     bytes: Vec<u8>,
     synced: usize,
-    /// Shared by every disk of a machine: how many more writes and syncs succeed.
+    /// What a failed sync did not write. The operating system forgets that these bytes are not on
+    /// disk, so later syncs succeed without them. Reads still find them, until the power is lost.
+    forgotten: Range<usize>,
+    /// Shared by every disk of a machine.
     fuse: Fuse,
 }
 
@@ -54,7 +110,7 @@ impl MemDisk {
         Self(Arc::new(Mutex::new(Disk {
             bytes,
             synced,
-            fuse: None,
+            ..Disk::default()
         })))
     }
 
@@ -65,6 +121,10 @@ impl MemDisk {
     /// Keeps a random part of the unsynced bytes and may damage it.
     fn lose_power(&self, rng: &mut Rng) {
         let mut disk = lock(&self.0);
+        let forgotten = std::mem::take(&mut disk.forgotten);
+        if rng.below(4) > 0 {
+            disk.bytes[forgotten].fill(0);
+        }
         let synced = disk.synced;
         let unsynced = disk.bytes.len() - synced;
         let keep = match rng.below(3) {
@@ -87,28 +147,64 @@ impl Storage for MemDisk {
     }
 
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let disk = lock(&self.0);
+        burn(&disk.fuse, Operation::Read)?;
         let offset = offset as usize;
-        buf.copy_from_slice(&lock(&self.0).bytes[offset..offset + buf.len()]);
+        buf.copy_from_slice(&disk.bytes[offset..offset + buf.len()]);
         Ok(())
     }
 
     fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
         let mut disk = lock(&self.0);
-        disk.bytes.extend(bytes);
-        burn(&disk.fuse)
+        let result = burn(&disk.fuse, Operation::Write);
+        let written = match &disk.fuse {
+            // A part of it still fits. How much is as good as random.
+            Some(fuse) if result.is_err() && fuse.fault != Fault::Crash => {
+                crc32fast::hash(bytes) as usize % (bytes.len() + 1)
+            }
+            _ => bytes.len(),
+        };
+        disk.bytes.extend(&bytes[..written]);
+        result
+    }
+
+    fn rewrite(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        let mut disk = lock(&self.0);
+        let range = offset as usize..offset as usize + bytes.len();
+        assert_eq!(disk.bytes[range.clone()], *bytes);
+        burn(&disk.fuse, Operation::Write)?;
+        if !disk.forgotten.is_empty() {
+            // Now they are like any other bytes that were not synced.
+            assert!(range.start <= disk.forgotten.start && disk.forgotten.end <= range.end);
+            disk.synced = disk.synced.min(disk.forgotten.start);
+            disk.forgotten = 0..0;
+        }
+        Ok(())
     }
 
     fn sync(&mut self) -> io::Result<()> {
         let mut disk = lock(&self.0);
-        burn(&disk.fuse)?;
+        let result = burn(&disk.fuse, Operation::Sync);
+        if result.is_err() {
+            if disk.fuse.as_ref().is_some_and(|f| f.fault == Fault::Crash) {
+                return result;
+            }
+            let start = match disk.forgotten.is_empty() {
+                true => disk.synced,
+                false => disk.forgotten.start.min(disk.synced),
+            };
+            disk.forgotten = start..disk.bytes.len();
+        }
         disk.synced = disk.bytes.len();
-        Ok(())
+        result
     }
 
     fn truncate(&mut self, len: u64) -> io::Result<()> {
         let mut disk = lock(&self.0);
         disk.bytes.truncate(len as usize);
         disk.synced = disk.synced.min(len as usize);
+        disk.forgotten.end = disk.forgotten.end.min(len as usize);
+        disk.forgotten.start = disk.forgotten.start.min(len as usize);
         Ok(())
     }
 }
@@ -159,7 +255,7 @@ pub(crate) struct MemDirectory(Arc<Mutex<Names>>);
 impl MemDirectory {
     fn change(&self, change: Change) -> io::Result<()> {
         let mut names = lock(&self.0);
-        burn(&names.fuse)?;
+        burn(&names.fuse, Operation::Write)?;
         names.unsynced.push(change.clone());
         if change.apply(&mut names.files) {
             Ok(())
@@ -194,7 +290,7 @@ impl MemDirectory {
 
     /// Lets this many operations succeed. For tests of the store alone.
     pub fn fail_after(&self, operations: Option<u64>) {
-        self.set_fuse(&operations.map(|n| Arc::new(AtomicU64::new(n))));
+        self.set_fuse(&operations.and_then(|n| Countdown::new(Fault::Crash, n)));
     }
 
     pub fn lose_power_with(&self, seed: u64) {
@@ -247,7 +343,7 @@ impl Directory for MemDirectory {
 
     fn sync(&self) -> io::Result<()> {
         let mut names = lock(&self.0);
-        burn(&names.fuse)?;
+        burn(&names.fuse, Operation::Sync)?;
         names.synced = names.files.clone();
         names.unsynced.clear();
         Ok(())
@@ -294,6 +390,15 @@ fn transfers(transaction: &Transaction) -> impl Iterator<Item = &Transfer> {
         Write::Transfer(t) => Some(t),
         _ => None,
     })
+}
+
+/// What a read returned, or `None` if the disk failed. No other error is possible.
+fn unless_failed<T>(result: Result<T, StorageError>) -> Option<T> {
+    match result {
+        Ok(found) => Some(found),
+        Err(StorageError::Io(_)) => None,
+        Err(e) => panic!("{e}"),
+    }
 }
 
 struct Cluster {
@@ -487,7 +592,10 @@ impl Cluster {
             self.inboxes[shard_of(AccountId(transfer.id.0)).0 as usize].push_back(Input::Read {
                 scope: Scope::Transfer(transfer.id),
                 run: Box::new(move |state: Result<&State, ShardId>| {
-                    let found = state.unwrap().transfer(transfer.id).unwrap();
+                    let Ok(state) = state else { return }; // It needed a shard that has stopped.
+                    let Some(found) = unless_failed(state.transfer(transfer.id)) else {
+                        return;
+                    };
                     assert_eq!(found.unwrap().transfer, transfer, "a read missed it");
                     reads.fetch_add(1, Ordering::Relaxed);
                 }),
@@ -502,8 +610,11 @@ impl Cluster {
             self.inboxes[shard_of(id).0 as usize].push_back(Input::Read {
                 scope: Scope::Past(id, at),
                 run: Box::new(move |state: Result<&State, ShardId>| {
-                    let totals = state.unwrap().totals_at(id, at).unwrap().unwrap();
-                    lock(&past).push((id, at, totals));
+                    let Ok(state) = state else { return }; // It needed a shard that has stopped.
+                    let Some(totals) = unless_failed(state.totals_at(id, at)) else {
+                        return;
+                    };
+                    lock(&past).push((id, at, totals.unwrap()));
                     reads.fetch_add(1, Ordering::Relaxed);
                 }),
             });
@@ -518,7 +629,8 @@ impl Cluster {
         self.inboxes[shard_of(id).0 as usize].push_back(Input::Read {
             scope: Scope::Account(id),
             run: Box::new(move |state: Result<&State, ShardId>| {
-                let a = state.unwrap().account(id).unwrap();
+                let Ok(state) = state else { return }; // It needed a shard that has stopped.
+                let a = state.account(id).unwrap();
                 assert!(a.credits_posted >= confirmed, "a read missed a transfer");
                 reads.fetch_add(1, Ordering::Relaxed);
             }),
@@ -645,7 +757,7 @@ impl Cluster {
     }
 
     fn set_fuse(&mut self, operations: Option<u64>) {
-        let fuse = operations.map(|n| Arc::new(AtomicU64::new(n)));
+        let fuse = operations.and_then(|n| Countdown::new(Fault::Crash, n));
         for shard in 0..self.disks.len() {
             self.set_shard_fuse(shard, &fuse);
         }
@@ -893,7 +1005,7 @@ impl Cluster {
 }
 
 /// The seeds to try. Follows the same variables as `tests/common`.
-fn seeds(count: u64) -> std::ops::Range<u64> {
+fn seeds(count: u64) -> Range<u64> {
     let number = |name| std::env::var(name).ok().map(|n| n.parse::<u64>().unwrap());
     let first = number("PONEGLYPH_TEST_SEED").unwrap_or(0);
     first..first + count * number("PONEGLYPH_TEST_SCALE").unwrap_or(1)
@@ -1365,7 +1477,7 @@ fn a_shard_that_stops_at_any_time_hangs_nobody() {
         let mut c = Cluster::new(seed, shards);
         let failing = c.rng.below(shards as u64) as usize;
         let operations = 1 + c.rng.below(40);
-        c.set_shard_fuse(failing, &Some(Arc::new(AtomicU64::new(operations))));
+        c.set_shard_fuse(failing, &Countdown::new(Fault::Crash, operations));
         let answered = Arc::new(AtomicUsize::new(0));
         let (mut asked, mut stopped) = (0, false);
         let mut steps = 0;

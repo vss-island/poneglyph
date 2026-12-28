@@ -135,6 +135,11 @@ intact, there are two cases:
   a crash interrupted. Nobody was told about its records, so it is cut off.
 - **Anything else.** Synced history is damaged, and the log is refused without being changed.
 
+If the last frame is intact, it is written again in the same place and synced before it is used. It may
+come from a run that was killed before its sync, or whose sync failed. After a failed sync, Linux
+[treats the data as written](https://wiki.postgresql.org/wiki/Fsync_Errors), so another sync alone
+would succeed without writing it.
+
 ## Prepared for replication
 
 Replicas can copy frames unchanged and compare the checksum chain to find where two logs differ. The

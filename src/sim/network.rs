@@ -203,7 +203,7 @@ fn a_bad_network_and_single_restarts_do_no_harm() {
                 10 => c.remind(shard),
                 11 if c.rng.below(3) == 0 => {
                     let operations = 1 + c.rng.below(20);
-                    c.set_shard_fuse(shard, &Some(Arc::new(AtomicU64::new(operations))));
+                    c.set_shard_fuse(shard, &Countdown::new(Fault::Crash, operations));
                 }
                 12 if notices && shard != other => {
                     // The other shard may well be running, and may not notice anything.

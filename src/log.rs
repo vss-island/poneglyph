@@ -141,7 +141,7 @@ impl<S: Storage> Log<S> {
     /// `start`, that is the whole log. What comes before `start` is not checked, except for its last
     /// frame, which shows that the position belongs to this log.
     pub fn open(
-        mut storage: S,
+        storage: S,
         expected: &LogIdentity,
         start: Option<LogPosition>,
         replay: &mut impl Replay,
@@ -158,10 +158,6 @@ impl<S: Storage> Log<S> {
                 "the log belongs to {identity:?}, not {expected:?}"
             )));
         }
-
-        // A killed process can leave a frame that was written but never synced. Sync before relying
-        // on it, or a later power loss could take back something this run has already reported.
-        storage.sync()?;
 
         let beginning = LogPosition {
             offset: FILE_HEADER_LEN as u64,
@@ -198,6 +194,14 @@ impl<S: Storage> Log<S> {
                 log.drop_torn_frame(offset, len)?;
                 break;
             };
+            if offset + frame.len() as u64 == len {
+                // A killed process or a failed sync can leave a last frame that isn't on disk.
+                // Make sure of it before relying on it, or a later power loss could take back
+                // something this run has already reported. A sync alone is not enough: after one
+                // has failed, the operating system believes that there is nothing left to write.
+                log.storage.rewrite(offset, &frame)?;
+                log.storage.sync()?;
+            }
             log.replay_frame(&header, &frame, replay)?;
             replay.end_frame(log.position)?;
         }
