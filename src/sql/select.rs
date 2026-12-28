@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::bind::{Aggregate, AggregateKind};
 #[cfg(test)]
 use super::catalog::{Catalog, Column};
-use super::catalog::{Table, TableId, decode_row};
+use super::catalog::{Table, TableId, decode_row, place_of};
 use super::change::OwnRows;
 use super::error::{SqlError, code};
 use super::expr::{CompareOp, Expr, Row, add, divide};
@@ -24,9 +24,11 @@ use super::{Database, join, read_error};
 use crate::pace::Pace;
 use crate::question::{Answer, Question};
 use crate::shard::Scope;
-use crate::state::{Row as StoredRow, State};
+use crate::state::State;
 use crate::store::Direction;
-use crate::types::{AccountBalance, AccountId, PostedTransfer, RowKey, ShardId, TransferId};
+use crate::types::{
+    AccountBalance, AccountId, PostedTransfer, RowKey, RowRange, ShardId, TransferId,
+};
 
 /// Where the rows that can match are.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -42,6 +44,11 @@ enum Access {
         last: u64,
     },
     Row(RowKey),
+    /// The rows of an ordinary table with these keys, on the shard of `place` if that is known.
+    Rows {
+        place: Option<u16>,
+        range: RowRange,
+    },
     Everything,
 }
 
@@ -52,13 +59,17 @@ impl Access {
             Self::Account(id) | Self::TransfersOf { account: id, .. } => id.shard(count),
             Self::Transfer(id) => id.shard(count),
             Self::Row(key) => key.shard(count),
+            Self::Rows { place, .. } => ShardId((*place)? % count),
             Self::Everything => return None,
         })
     }
 
     /// Whether it can be more than one row.
     fn is_large(&self) -> bool {
-        matches!(self, Self::TransfersOf { .. } | Self::Everything)
+        matches!(
+            self,
+            Self::TransfersOf { .. } | Self::Rows { .. } | Self::Everything
+        )
     }
 }
 
@@ -85,6 +96,9 @@ pub(crate) struct Scan {
     /// Where it counts. A scan from another node has none, and is limited by itself.
     #[serde(skip)]
     memory: Option<Meter>,
+    /// The direction in which the keys of an ordinary table have to be read so that its rows come in
+    /// the order of the result, or `None` if they have to be sorted.
+    direction: Option<Direction>,
     /// The keys of rows that the transaction has changed itself, so that these are out of date.
     hidden: HashSet<Arc<[u8]>>,
     /// Must not pause, however long it takes.
@@ -231,8 +245,14 @@ pub(super) fn fetch(
             }
             continue;
         }
-        if access == Access::Everything {
-            for (key, row) in own.of(table) {
+        let everything = RowRange::default();
+        let rows = match &access {
+            Access::Everything => Some((None, &everything)),
+            Access::Rows { place, range } => Some((*place, range)),
+            _ => None,
+        };
+        if let Some((place, range)) = rows {
+            for (key, row) in own.of(table, place, range) {
                 let keys = hidden.entry(key.shard(count)).or_default();
                 keys.insert(key.key.clone());
                 if let Some(value) = &row.value {
@@ -243,9 +263,9 @@ pub(super) fn fetch(
         match access.shard(count) {
             Some(shard) => shards.entry(shard).or_default().push(access),
             None => {
-                shards = (0..count)
-                    .map(|n| (ShardId(n), vec![access.clone()]))
-                    .collect()
+                for shard in (0..count).map(ShardId) {
+                    shards.entry(shard).or_default().push(access.clone());
+                }
             }
         }
     }
@@ -265,6 +285,7 @@ pub(super) fn fetch(
         // Nothing was there at an unknown time.
         Some(_) => 0,
     };
+    let direction = key_direction(select);
     let questions = shards.into_iter().map(|(shard, accesses)| {
         let scan = Scan {
             select: select.clone(),
@@ -273,6 +294,7 @@ pub(super) fn fetch(
             at: read_at,
             is_limited: memory.is_some(),
             memory: memory.cloned(),
+            direction,
             hidden: hidden.remove(&shard).unwrap_or_default(),
             is_whole: reading == Reading::Whole,
         };
@@ -339,23 +361,24 @@ impl Select {
 /// can match.
 fn choose_accesses(table: &Table, filter: Option<&Expr>, lookup: Option<&Lookup>) -> Vec<Access> {
     let mut known = Known::new(table, filter);
-    let own = known.access(table);
-    let lookup = lookup.filter(|_| own.is_large());
+    let own = known.accesses(table);
+    let lookup = lookup.filter(|_| own.iter().any(Access::is_large));
     let Some(Lookup { columns, keys, .. }) = lookup else {
-        return vec![own];
+        return own;
     };
     let mut accesses = Vec::new();
     let mut seen = HashSet::new();
     for key in keys {
         for (column, value) in columns.iter().zip(key) {
-            known.values[*column] = Some(value.clone());
+            known.choices[*column] = Some(vec![value.clone()]);
         }
-        let access = known.access(table);
-        if access == Access::Everything {
-            return vec![own];
-        }
-        if seen.insert(access.clone()) {
-            accesses.push(access);
+        for access in known.accesses(table) {
+            if access == Access::Everything || accesses.len() == MAX_ACCESSES {
+                return own;
+            }
+            if seen.insert(access.clone()) {
+                accesses.push(access);
+            }
         }
     }
     accesses
@@ -364,14 +387,16 @@ fn choose_accesses(table: &Table, filter: Option<&Expr>, lookup: Option<&Lookup>
 /// How many rows of a table a query has to read, as far as one can tell without looking. Lower is
 /// better.
 pub(super) fn cost(table: &Table, filter: Option<&Expr>) -> usize {
-    let access = Known::new(table, filter).access(table);
     let is_long = table.id == TableId::Transfers;
-    match (access, filter) {
-        (Access::Account(_) | Access::Transfer(_) | Access::Row(_), _) => 0,
-        (Access::TransfersOf { .. }, _) => 1,
-        (Access::Everything, Some(_)) => 2 + usize::from(is_long),
-        (Access::Everything, None) => 4 + usize::from(is_long),
-    }
+    let of_one = |access| match access {
+        Access::Account(_) | Access::Transfer(_) | Access::Row(_) => 0,
+        Access::TransfersOf { .. } | Access::Rows { place: Some(_), .. } => 1,
+        Access::Rows { place: None, .. } => 2,
+        Access::Everything if filter.is_some() => 3 + usize::from(is_long),
+        Access::Everything => 5 + usize::from(is_long),
+    };
+    let accesses = Known::new(table, filter).accesses(table);
+    accesses.into_iter().map(of_one).max().unwrap_or(0)
 }
 
 /// Whether rows can be found by the values of these columns, and those that the filter gives.
@@ -382,16 +407,32 @@ pub(super) fn can_look_up(table: &Table, filter: Option<&Expr>, columns: &[usize
         TableId::Transfers => has("id") || has("debit_account") || has("credit_account"),
         TableId::User(_) => {
             let known = Known::new(table, filter);
-            let mut key = table.key.iter();
-            key.all(|i| columns.contains(i) || known.values[*i].is_some())
+            let is_known = |i: &usize| columns.contains(i) || known.choices[*i].is_some();
+            match &table.placed_by {
+                None => table.key.iter().all(is_known),
+                // Otherwise every shard would have to look for every value.
+                Some(placed_by) => {
+                    let mut found = table.key.iter().take_while(|i| is_known(i));
+                    placed_by.iter().all(is_known) && found.any(|i| columns.contains(i))
+                }
+            }
         }
         TableId::SchemaTables | TableId::SchemaColumns => false,
     }
 }
 
+/// The most places where a query looks up something. With more, it reads the whole table.
+const MAX_ACCESSES: usize = 10_000;
+/// The most values that finding these places can keep in memory.
+const MAX_CELLS: usize = 1_000_000;
+
 /// What a filter says about the columns of all rows that can match.
 struct Known {
-    values: Vec<Option<Value>>,
+    /// The only values that a column can have. None of them is null.
+    choices: Vec<Option<Vec<Value>>>,
+    /// The lowest and highest value of a column, and whether it can have that value itself.
+    low: Vec<Option<(Value, bool)>>,
+    high: Vec<Option<(Value, bool)>>,
     /// The range of `posted_at`.
     first: u64,
     last: u64,
@@ -399,8 +440,11 @@ struct Known {
 
 impl Known {
     fn new(table: &Table, filter: Option<&Expr>) -> Self {
+        let count = table.columns.len();
         let mut known = Self {
-            values: vec![None; table.columns.len()],
+            choices: vec![None; count],
+            low: vec![None; count],
+            high: vec![None; count],
             first: 0,
             last: u64::MAX,
         };
@@ -416,62 +460,228 @@ impl Known {
                     known.compare(table, value, CompareOp::GreaterOrEqual, low);
                     known.compare(table, value, CompareOp::LessOrEqual, high);
                 }
+                Expr::In(value, list) => {
+                    let list = list.iter().map(|e| e.constant()?.ok());
+                    if let (Some(column), Some(mut list)) =
+                        (column_of(value), list.collect::<Option<Vec<_>>>())
+                    {
+                        list.retain(|value| !value.is_null());
+                        known.choose(column, list);
+                    }
+                }
                 _ => {}
             }
         }
         known
     }
 
+    fn choose(&mut self, column: usize, values: Vec<Value>) {
+        let choices = &mut self.choices[column];
+        if choices.as_ref().is_none_or(|c| values.len() < c.len()) {
+            *choices = Some(values);
+        }
+    }
+
     fn compare(&mut self, table: &Table, column: &Expr, op: CompareOp, value: &Expr) {
-        let Expr::Column(index) = *column else {
+        let Some(index) = column_of(column) else {
             return;
         };
         let Some(Ok(value)) = value.constant() else {
             return;
         };
+        if value.is_null() {
+            return;
+        }
         if let (TableId::Transfers, Value::Timestamptz(at)) = (table.id, &value) {
             let (from, to) = nanos_that_match(op, *at);
             (self.first, self.last) = (self.first.max(from), self.last.min(to));
         }
-        if op == CompareOp::Equal && !value.is_null() {
-            self.values[index] = Some(value);
+        // The first one is as good as any other. Whatever it lets through is checked again.
+        let bound = |bound: &mut Option<_>, includes| {
+            bound.get_or_insert((value.clone(), includes));
+        };
+        match op {
+            CompareOp::Equal => self.choose(index, vec![value]),
+            CompareOp::NotEqual => {}
+            CompareOp::Greater => bound(&mut self.low[index], false),
+            CompareOp::GreaterOrEqual => bound(&mut self.low[index], true),
+            CompareOp::Less => bound(&mut self.high[index], false),
+            CompareOp::LessOrEqual => bound(&mut self.high[index], true),
         }
     }
 
-    fn access(&self, table: &Table) -> Access {
-        let id = |column: &str| match &self.values[table.column(column)?] {
-            Some(Value::Uuid(id)) => Some(*id),
-            _ => None,
+    /// No row is in two of them.
+    fn accesses(&self, table: &Table) -> Vec<Access> {
+        let ids = |column: &str| {
+            let choices = self.choices[table.column(column)?].as_ref()?;
+            let ids = choices.iter().filter_map(|value| match value {
+                Value::Uuid(id) => Some(*id),
+                _ => None,
+            });
+            Some(ids.collect::<HashSet<_>>())
         };
-        let found = match table.id {
-            TableId::Accounts | TableId::AccountsAt => {
-                id("id").map(|id| Access::Account(id.into()))
-            }
+        let found: Option<Vec<_>> = match table.id {
+            TableId::Accounts | TableId::AccountsAt => ids("id").map(|ids| {
+                let accesses = ids.into_iter().map(|id| Access::Account(id.into()));
+                accesses.collect()
+            }),
             TableId::Transfers => {
                 let of = |column, is_debit| {
-                    id(column).map(|id| Access::TransfersOf {
+                    let of_one = |id: uuid::Uuid| Access::TransfersOf {
                         account: id.into(),
                         is_debit,
                         first: self.first,
                         last: self.last,
-                    })
+                    };
+                    ids(column).map(|ids| ids.into_iter().map(of_one).collect())
                 };
-                id("id")
-                    .map(|id| Access::Transfer(id.into()))
+                let by_id = ids("id").map(|ids| {
+                    let accesses = ids.into_iter().map(|id| Access::Transfer(id.into()));
+                    accesses.collect()
+                });
+                by_id
                     .or_else(|| of("debit_account", true))
                     .or_else(|| of("credit_account", false))
             }
-            TableId::User(number) => {
-                let complete = table.key.iter().all(|i| self.values[*i].is_some());
-                complete.then(|| {
-                    let values = self.values.iter().map(|v| v.clone().unwrap_or(Value::Null));
-                    Access::Row(table.row_key(number, &values.collect::<Vec<_>>()))
-                })
-            }
+            TableId::User(number) => self.row_accesses(table, number),
             TableId::SchemaTables | TableId::SchemaColumns => None,
         };
-        found.unwrap_or(Access::Everything)
+        found
+            .filter(|accesses| accesses.len() <= MAX_ACCESSES)
+            .unwrap_or_else(|| vec![Access::Everything])
     }
+
+    fn row_accesses(&self, table: &Table, number: u32) -> Option<Vec<Access>> {
+        // Every combination of values for the first columns of the key.
+        let mut rows = vec![vec![Value::Null; table.columns.len()]];
+        let mut found = 0;
+        for column in &table.key {
+            let Some(choices) = &self.choices[*column] else {
+                break;
+            };
+            let count = rows.len() * choices.len();
+            if count > MAX_ACCESSES || count * table.columns.len() > MAX_CELLS {
+                break;
+            }
+            let more = rows.iter().flat_map(|row| {
+                choices.iter().map(|value| {
+                    let mut row = row.clone();
+                    row[*column] = value.clone();
+                    row
+                })
+            });
+            rows = more.collect();
+            found += 1;
+        }
+        let accesses: HashSet<_> = if found == table.key.len() {
+            let keys = rows.iter().map(|row| table.row_key(number, row));
+            keys.map(Access::Row).collect()
+        } else {
+            let placed_by = table.placed_by.as_ref()?;
+            let (known, rest) = table.key.split_at(found);
+            let (low, high) = (&self.low[rest[0]], &self.high[rest[0]]);
+            if known.is_empty() && low.is_none() && high.is_none() {
+                return None;
+            }
+            let has_place = placed_by.iter().all(|i| known.contains(i));
+            let ranges = rows.iter().map(|row| Access::Rows {
+                place: has_place.then(|| place_of(placed_by.iter().map(|i| &row[*i]))),
+                range: range_of(known.iter().map(|i| &row[*i]), low, high),
+            });
+            ranges.collect()
+        };
+        let is_empty = |access: &Access| match access {
+            Access::Rows { range, .. } => range.end.as_ref().is_some_and(|e| *e <= range.start),
+            _ => false,
+        };
+        Some(accesses.into_iter().filter(|a| !is_empty(a)).collect())
+    }
+}
+
+/// The keys that begin with these values, and go on with one from `low` to `high`.
+fn range_of<'a>(
+    values: impl Iterator<Item = &'a Value>,
+    low: &Option<(Value, bool)>,
+    high: &Option<(Value, bool)>,
+) -> RowRange {
+    let mut prefix = Vec::new();
+    values.for_each(|value| value.store_sorted(&mut prefix));
+    let with = |value: &Value| {
+        let mut key = prefix.clone();
+        value.store_sorted(&mut key);
+        key
+    };
+    let start = match low {
+        None => Some(prefix.clone()),
+        Some((value, true)) => Some(with(value)),
+        Some((value, false)) => after_all(with(value)),
+    };
+    let end = match high {
+        None => after_all(prefix.clone()),
+        Some((value, true)) => after_all(with(value)),
+        Some((value, false)) => Some(with(value)),
+    };
+    match start {
+        Some(start) => RowRange { start, end },
+        // No key is that high.
+        None => RowRange {
+            start: Vec::new(),
+            end: Some(Vec::new()),
+        },
+    }
+}
+
+/// The first key after all those that begin with `prefix`.
+fn after_all(mut prefix: Vec<u8>) -> Option<Vec<u8>> {
+    while prefix.pop_if(|b| *b == u8::MAX).is_some() {}
+    *prefix.last_mut()? += 1;
+    Some(prefix)
+}
+
+/// The column that an expression has the value of.
+fn column_of(e: &Expr) -> Option<usize> {
+    match e {
+        Expr::Column(index) => Some(*index),
+        // A number stays the same if its type has room for all numbers of the other one.
+        Expr::Cast(e, Type::Int2 | Type::Int4, Type::Int8)
+        | Expr::Cast(e, Type::Int2, Type::Int4) => column_of(e),
+        _ => None,
+    }
+}
+
+/// See [`Scan::direction`].
+fn key_direction(select: &Select) -> Option<Direction> {
+    let [Source { table, .. }] = &*select.tables else {
+        return None;
+    };
+    if select.grouping.is_some() || select.order.is_empty() || table.placed_by.is_none() {
+        return None;
+    }
+    let known = Known::new(table, select.filter.as_ref());
+    let is_fixed = |i: &usize| known.choices[*i].as_ref().is_some_and(|c| c.len() == 1);
+    let mut key = table.key.iter().filter(|i| !is_fixed(i)).peekable();
+    let mut direction = None;
+    for order in &select.order {
+        let by = match &order.by {
+            SortKey::Expr(e) => e,
+            SortKey::Output(index) => &select.output[*index],
+        };
+        let column = column_of(by)?;
+        if is_fixed(&column) {
+            continue;
+        }
+        // No two rows have the same key, so nothing after it matters.
+        let Some(next) = key.next() else { break };
+        let this = if order.descending {
+            Direction::Descending
+        } else {
+            Direction::Ascending
+        };
+        if *next != column || *direction.get_or_insert(this) != this {
+            return None;
+        }
+    }
+    Some(direction.unwrap_or(Direction::Ascending))
 }
 
 /// The first nanosecond of a microsecond. Nothing in a ledger is from before 1970.
@@ -534,6 +744,7 @@ impl Scan {
             at,
             is_limited: false,
             memory: None,
+            direction: None,
             hidden: HashSet::new(),
             is_whole: false,
         }
@@ -569,15 +780,19 @@ impl Scan {
     }
 
     /// A table with so many whole numbers in each row.
-    pub fn rows(number: u32, columns: usize, at: u64) -> Self {
+    pub fn rows(number: u32, columns: usize, direction: Option<Direction>, at: u64) -> Self {
         let column = |i| Column::new(&format!("c{i}"), Type::Int8);
         let table = Table {
             id: TableId::User(number),
             name: "test".into(),
             columns: (0..columns).map(column).collect(),
             key: vec![0],
+            placed_by: None,
         };
-        Self::all_columns(Arc::new(table), Access::Everything, at)
+        Self {
+            direction,
+            ..Self::all_columns(Arc::new(table), Access::Everything, at)
+        }
     }
 }
 
@@ -802,36 +1017,29 @@ impl Scan {
                 None => false,
             },
             (TableId::User(number), _) => {
-                let after = match seen {
-                    Seen::Rows(key) => Some(&**key),
-                    _ => None,
+                let direction = self.direction.filter(|_| self.accesses.len() == 1);
+                part.is_ordered = direction.is_some();
+                let direction = direction.unwrap_or(Direction::Ascending);
+                let mut range = match access {
+                    Access::Rows { range, .. } => range.clone(),
+                    _ => RowRange::default(),
                 };
-                let mut add = |key: &Arc<[u8]>, row: &StoredRow| {
-                    if row.posted_at > at || self.hidden.contains(key) {
-                        return Ok(false);
-                    }
-                    let added = part.add_stored(table, &row.value, Some(row.posted_at));
-                    added.map(|progress| progress.is_full())
-                };
-                let mut last = None;
-                for found in state.rows(number, after)? {
+                if let Seen::Rows(key) = seen {
+                    range = range.beyond(key, direction);
+                }
+                for found in state.rows_at(number, at, &range, direction)? {
                     let (key, row) = found?;
-                    if add(&key, &row)? {
+                    if let Some(row) = row
+                        && !self.hidden.contains(&key)
+                        && part
+                            .add_stored(table, &row.value, Some(row.posted_at))?
+                            .is_full()
+                    {
                         return Ok(Step::Full);
                     }
                     if pace.is_over() {
-                        last = Some(key);
-                        break;
+                        return Ok(Step::Pause(Seen::Rows(key)));
                     }
-                }
-                // The next step has a later state, so this one must finish all keys that it passes.
-                for (key, row) in state.replaced_rows(number, at, after, last.as_deref()) {
-                    if add(&key, row)? {
-                        return Ok(Step::Full);
-                    }
-                }
-                if let Some(last) = last {
-                    return Ok(Step::Pause(Seen::Rows(last)));
                 }
                 false
             }

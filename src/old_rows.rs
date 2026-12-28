@@ -8,11 +8,10 @@
 //! None of this is on disk. Reads don't survive a restart either.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Bound;
 use std::sync::Arc;
 
 use crate::state::Row;
-use crate::types::RowKey;
+use crate::types::{RowKey, RowRange};
 
 pub(crate) struct OldRows {
     /// What each change replaced, by its posting time.
@@ -78,24 +77,23 @@ impl OldRows {
         at >= self.forgotten
     }
 
-    /// The rows of a table that were there at a time, but have changed since. Only those with a key
-    /// after `after` and up to `last`, if these are given.
+    /// The rows of a table that were there at a time, but have changed since, in the order of their
+    /// keys.
     pub fn at(
         &self,
         table: u32,
         at: u64,
-        after: Option<&[u8]>,
-        last: Option<&[u8]>,
-    ) -> impl Iterator<Item = (Arc<[u8]>, &Row)> {
-        let end_of = |key: &[u8]| Bound::Excluded(((table, key.into(), u16::MAX), u64::MAX));
-        let start = Bound::Included(((table, [].into(), 0), 0));
-        let end = Bound::Included(((table + 1, [].into(), 0), 0));
-        let times = self
-            .times
-            .range((after.map_or(start, end_of), last.map_or(end, end_of)));
+        range: &RowRange,
+    ) -> impl DoubleEndedIterator<Item = (Arc<[u8]>, &Row)> {
+        let from = |table: u32, key: &[u8]| ((table, key.into(), 0), 0);
+        let end = match &range.end {
+            Some(end) => from(table, end),
+            None => from(table + 1, &[]),
+        };
+        let times = self.times.range(from(table, &range.start)..end);
         // A row was there from its posting time until it was replaced.
         times.filter_map(move |(key, changed_at)| {
-            if key.0 != table || *changed_at <= at {
+            if *changed_at <= at {
                 return None;
             }
             let row = &self.changes[&(*changed_at, row_key(key))].row;
@@ -158,15 +156,20 @@ mod tests {
         old.add(&a, row(30), 40, false);
         old.add(&b, row(2), 15, false);
         let at = |at| -> Vec<_> {
-            old.at(1, at, None, None)
+            old.at(1, at, &RowRange::default())
                 .map(|(k, r)| (k[0], r.posted_at))
                 .collect()
         };
         // Parts of it.
-        assert_eq!(old.at(1, 9, Some(&[1]), None).count(), 1);
-        assert_eq!(old.at(1, 9, None, Some(&[1])).count(), 1);
-        assert_eq!(old.at(1, 9, Some(&[0]), Some(&[1])).count(), 1);
-        assert_eq!(old.at(1, 9, Some(&[2]), Some(&[3])).count(), 0);
+        let part = |start: &[u8], end: Option<&[u8]>| {
+            let (start, end) = (start.into(), end.map(<[u8]>::to_vec));
+            old.at(1, 9, &RowRange { start, end }).count()
+        };
+        assert_eq!(part(&[2], None), 1);
+        assert_eq!(part(&[], Some(&[2])), 1);
+        assert_eq!(part(&[1], Some(&[1, 0])), 1);
+        assert_eq!(part(&[3], Some(&[4])), 0);
+        assert_eq!(part(&[2], Some(&[2])), 0);
         assert_eq!(at(4), [(2, 2)]);
         assert_eq!(at(9), [(1, 5), (2, 2)]);
         assert_eq!(at(10), [(1, 10), (2, 2)]);
@@ -177,7 +180,7 @@ mod tests {
         for time in 3..50 {
             for key in [&a, &b] {
                 let one = |(k, row)| (k == key.key).then_some(row);
-                let found = old.at(1, time, None, None).find_map(one);
+                let found = old.at(1, time, &RowRange::default()).find_map(one);
                 assert_eq!(old.row_at(key, time), found);
             }
         }

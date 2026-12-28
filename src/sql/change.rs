@@ -13,7 +13,7 @@ use super::plan::{Change, MAX_CHANGED};
 use super::select;
 use super::value::Value;
 use super::{Database, ledger_error};
-use crate::types::{Reject, RowKey};
+use crate::types::{Reject, RowKey, RowRange};
 
 /// A row that an UPDATE or DELETE has found.
 pub(crate) struct Found {
@@ -79,17 +79,36 @@ impl OwnRows {
         self.0.insert(key, row);
     }
 
-    /// The rows of one table.
-    pub fn of<'a>(&'a self, table: &Table) -> impl Iterator<Item = (&'a RowKey, &'a OwnRow)> {
-        let first = |table| RowKey {
+    /// The rows of one table whose keys are in a range, and only those at `place` if it is given.
+    pub fn of<'a>(
+        &'a self,
+        table: &Table,
+        place: Option<u16>,
+        range: &'a RowRange,
+    ) -> impl Iterator<Item = (&'a RowKey, &'a OwnRow)> {
+        let first = |table, place, key: &[u8]| RowKey {
             table,
-            place: 0,
-            key: Arc::from([]),
+            place,
+            key: key.into(),
         };
-        let rows = match table.id {
-            TableId::User(number) => Some(self.0.range(first(number)..first(number + 1))),
+        let rows = match (table.id, place) {
+            (TableId::User(number), None) => Some(
+                self.0
+                    .range(first(number, 0, &[])..first(number + 1, 0, &[])),
+            ),
+            // There can be many small ranges.
+            (TableId::User(number), Some(place)) => {
+                Some(self.0.range(first(number, place, &range.start)..))
+            }
             _ => None,
         };
-        rows.into_iter().flatten()
+        let end = place.map(|place| (table.id, place));
+        let rows = rows.into_iter().flatten().take_while(move |(key, _)| {
+            end.is_none_or(|end| {
+                (TableId::User(key.table), key.place) == end
+                    && range.end.as_ref().is_none_or(|end| *key.key < **end)
+            })
+        });
+        rows.filter(|(key, _)| range.contains(&key.key))
     }
 }

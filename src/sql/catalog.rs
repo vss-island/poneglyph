@@ -30,6 +30,11 @@ pub(crate) struct Table {
     pub columns: Vec<Column>,
     /// The columns of the primary key.
     pub key: Vec<usize>,
+    /// The columns of the key that decide the shard of a row. In such a table the bytes of the keys
+    /// have the order of their values.
+    ///
+    /// `None` for tables from before there was such an order. All columns of their keys decide.
+    pub placed_by: Option<Vec<usize>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -157,6 +162,7 @@ impl Table {
                 Column::generated("opened_at", Type::Timestamptz),
             ],
             key: vec![0],
+            placed_by: None,
         }
     }
 
@@ -169,6 +175,7 @@ impl Table {
             name: "accounts_at".into(),
             columns,
             key: vec![0],
+            placed_by: None,
         }
     }
 
@@ -184,6 +191,7 @@ impl Table {
                 Column::generated("posted_at", Type::Timestamptz),
             ],
             key: vec![0],
+            placed_by: None,
         }
     }
 
@@ -196,15 +204,30 @@ impl Table {
                 .map(|(name, ty)| Column::generated(name, *ty))
                 .collect(),
             key: Vec::new(),
+            placed_by: None,
         }
     }
 
     /// Where a row with this primary key is stored.
     ///
-    /// A key that is one UUID follows the rule for account and transfer ids, so a row can share a
-    /// shard with them. Other keys are spread by a checksum. Both rules are part of the storage
-    /// format.
+    /// If one UUID decides, it follows the rule for account and transfer ids, so a row can share a
+    /// shard with them. Otherwise it is a checksum. Both rules are part of the storage format.
     pub fn row_key(&self, table: u32, values: &[Value]) -> RowKey {
+        let Some(placed_by) = &self.placed_by else {
+            return self.unsorted_row_key(table, values);
+        };
+        let mut key = Vec::new();
+        for index in &self.key {
+            values[*index].store_sorted(&mut key);
+        }
+        RowKey {
+            table,
+            place: place_of(placed_by.iter().map(|index| &values[*index])),
+            key: key.into(),
+        }
+    }
+
+    fn unsorted_row_key(&self, table: u32, values: &[Value]) -> RowKey {
         let mut key = Vec::new();
         for index in &self.key {
             match &values[*index] {
@@ -229,10 +252,9 @@ impl Table {
 
     /// The stored form of everything except the id and the name.
     pub fn encode(&self) -> Arc<[u8]> {
-        const VERSION: i64 = 1;
         let mut out = Vec::new();
         let mut put = |value: Value| value.store(&mut out);
-        put(Value::Int(VERSION));
+        put(Value::Int(if self.placed_by.is_some() { 2 } else { 1 }));
         put(Value::Int(self.columns.len() as i64));
         for c in &self.columns {
             put(Value::Text(c.name.clone()));
@@ -257,9 +279,12 @@ impl Table {
             put(Value::Int(kind));
             put(constant);
         }
-        put(Value::Int(self.key.len() as i64));
-        for index in &self.key {
-            put(Value::Int(*index as i64));
+        for columns in [Some(&self.key), self.placed_by.as_ref()] {
+            let Some(columns) = columns else { continue };
+            put(Value::Int(columns.len() as i64));
+            for index in columns {
+                put(Value::Int(*index as i64));
+            }
         }
         out.into()
     }
@@ -272,7 +297,8 @@ impl Table {
                 _ => None,
             }
         }
-        if int(input)? != 1 {
+        let version = int(input)?;
+        if !matches!(version, 1 | 2) {
             return None;
         }
         let mut columns = Vec::new();
@@ -308,19 +334,44 @@ impl Table {
                 generated: false,
             });
         }
-        let mut key = Vec::new();
-        for _ in 0..int(input)? {
-            let index = usize::try_from(int(input)?).ok()?;
-            key.push(index);
-        }
-        let valid = input.is_empty() && !key.is_empty() && key.iter().all(|i| *i < columns.len());
+        let mut positions = || {
+            let count = int(input)?;
+            let positions = (0..count).map(|_| usize::try_from(int(input)?).ok());
+            positions.collect::<Option<Vec<_>>>()
+        };
+        let key = positions()?;
+        let placed_by = match version {
+            1 => None,
+            _ => Some(positions()?),
+        };
+        let valid = input.is_empty()
+            && !key.is_empty()
+            && key.iter().all(|i| *i < columns.len())
+            && placed_by
+                .as_ref()
+                .is_none_or(|p| !p.is_empty() && p.iter().all(|i| key.contains(i)));
         valid.then(|| Self {
             id: TableId::User(number),
             name: name.into(),
             columns,
             key,
+            placed_by,
         })
     }
+}
+
+/// The place of a row that these values decide about.
+pub(crate) fn place_of<'a>(values: impl Iterator<Item = &'a Value>) -> u16 {
+    let mut values = values.peekable();
+    let first = values.next();
+    if let (Some(Value::Uuid(id)), None) = (first, values.peek()) {
+        return id.as_u128() as u16;
+    }
+    let mut bytes = Vec::new();
+    for value in first.into_iter().chain(values) {
+        value.store_sorted(&mut bytes);
+    }
+    crc32fast::hash(&bytes) as u16
 }
 
 pub(crate) fn encode_row(values: &[Value]) -> Arc<[u8]> {
@@ -463,10 +514,18 @@ mod tests {
         table.columns[3].default = Some(Default::Now);
         table.columns[4].default = Some(Default::UuidV4);
         table.key = vec![2, 0];
-        let bytes = table.encode();
-        assert_eq!(Table::decode(3, "accounts", &bytes), Some(table));
-        for len in 0..bytes.len() {
-            assert_eq!(Table::decode(3, "accounts", &bytes[..len]), None);
+        for placed_by in [None, Some(vec![0]), Some(vec![2, 0])] {
+            table.placed_by = placed_by;
+            let bytes = table.encode();
+            assert_eq!(Table::decode(3, "accounts", &bytes), Some(table.clone()));
+            for len in 0..bytes.len() {
+                assert_eq!(Table::decode(3, "accounts", &bytes[..len]), None);
+            }
+        }
+        // Only the key can decide about the place.
+        for wrong in [vec![], vec![1]] {
+            table.placed_by = Some(wrong);
+            assert_eq!(Table::decode(3, "accounts", &table.encode()), None);
         }
     }
 
@@ -489,5 +548,14 @@ mod tests {
         };
         assert_eq!(key("1.0"), key("1.00"));
         assert_ne!(key("1.0"), key("10"));
+
+        // Tables with sorted keys.
+        table.key = vec![0, 1];
+        table.placed_by = Some(vec![0]);
+        assert_eq!(table.row_key(0, &values).place, 0xfffe);
+        table.placed_by = Some(vec![1]);
+        assert_eq!(table.row_key(0, &values).place, 37_733);
+        table.placed_by = Some(vec![0, 1]);
+        assert_eq!(table.row_key(0, &values).place, 62_305);
     }
 }

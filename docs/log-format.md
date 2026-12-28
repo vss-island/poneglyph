@@ -127,15 +127,31 @@ Each value is a type (1) and its bytes. The type of the column is not needed to 
 | 5 | UUID | in the usual UUID order (16) |
 | 6 | timestamptz | microseconds since the Unix epoch, signed (8) |
 
-A row holds the values of all its columns in order. Its key holds the columns of the primary key.
-Numerics in a key have no zeros at the end, so that 1.0 and 1.00 are the same.
+A row holds the values of all its columns in order. Its key holds the columns of the primary key, in
+another form, in which the bytes of keys have the same order as their values. It has no types:
 
-The place of a row, modulo the shard count, is its shard. If the key is a single UUID, the place is
-its last two bytes, as for accounts and transfers. Otherwise it is the lowest 16 bits of the key's
-checksum.
+| Value | Bytes |
+| --- | --- |
+| boolean | 0 or 1 (1) |
+| integer, timestamptz | big-endian, with the highest bit flipped (8) |
+| numeric | see below |
+| text | UTF-8, with 255 after each zero byte, then two zero bytes |
+| UUID | in the usual UUID order (16) |
 
-A definition holds these values: 1 (its version), the number of columns, the columns, the number of
-columns in the primary key, and their positions from 0. A column is:
+A numeric begins with 0 if it is negative, 1 if it is zero and 2 if it is positive. Zero has nothing more.
+Otherwise the number is 0.DIGITS times a power of ten, where the first digit isn't zero. The exponent
+follows, written like an integer, then a byte for each two digits, which is one more than their number, and a
+zero byte. Zeros at the end of the digits are left out, so that 1.0 and 1.00 are the same. If the number of
+digits is odd, the last one counts as a ten. For a negative number, all bits after the first byte are flipped.
+
+The place of a row, modulo the shard count, is its shard. The definition of the table says which columns
+of the key decide it. If that is a single UUID, the place is its last two bytes, as for accounts and
+transfers. Otherwise it is the lowest 16 bits of the checksum of these columns, in the form that they have in
+a key.
+
+A definition holds these values: 2 (its version), the number of columns, the columns, the number of
+columns in the primary key, their positions from 0, the number of columns that decide the place, and their
+positions. A column is:
 
 - its name
 - its type, from 0: boolean, smallint, integer, bigint, numeric, text, uuid, timestamptz
@@ -143,6 +159,11 @@ columns in the primary key, and their positions from 0. A column is:
 - whether it is "not null"
 - its default as an integer and a value: 0 for none, 1 for the value, 2 for `now()`, 3 for
   `uuidv7()`, 4 for `gen_random_uuid()`
+
+A definition with version 1 is from before there were sorted keys. It ends after the primary key. The keys of
+such a table hold values in the form of the first table above, where numerics have no zeros at the end. The
+place is the last two bytes of the key's UUID if the key is a single one, and otherwise the lowest 16 bits of
+the checksum of the whole key.
 
 ## Recovery
 

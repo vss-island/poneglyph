@@ -1103,7 +1103,11 @@ fn random_crashes_never_lose_or_repeat_a_transfer() {
         reads += c.reads.load(Ordering::Relaxed);
         let states = c.shards.iter().map(|s| s.state());
         rows += states
-            .map(|s| s.rows(0, None).unwrap().count())
+            .map(|s| {
+                s.rows(0, &RowRange::default(), Direction::Ascending)
+                    .unwrap()
+                    .count()
+            })
             .sum::<usize>();
         several += c
             .sent

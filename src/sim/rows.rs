@@ -58,7 +58,8 @@ fn key(n: u8) -> RowKey {
 
 /// What a shard has now.
 fn purses(state: &State) -> Purse {
-    let rows = state.rows(TABLE, None).unwrap();
+    let all = RowRange::default();
+    let rows = state.rows(TABLE, &all, Direction::Ascending).unwrap();
     rows.map(|row| Purse::load(&row.unwrap().1.value)).sum()
 }
 
@@ -179,9 +180,15 @@ fn rows_change_as_a_whole_and_no_change_gets_lost() {
                 }
                 9 if lock(&clocks).len() >= shards => {
                     let at = lock(&clocks).drain(..).max().unwrap();
+                    let directions = [
+                        None,
+                        Some(Direction::Ascending),
+                        Some(Direction::Descending),
+                    ];
+                    let direction = directions[c.rng.below(3) as usize];
                     for inbox in &mut c.inboxes {
                         let found = Arc::clone(&found);
-                        let scan = Running::new(Arc::new(Scan::rows(TABLE, 2, at)));
+                        let scan = Running::new(Arc::new(Scan::rows(TABLE, 2, direction, at)));
                         let run = read_scan(scan, move |answer| {
                             let Ok(Answer::Scan(part)) = answer else {
                                 panic!("no shard is away");

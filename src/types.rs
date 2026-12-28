@@ -8,6 +8,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::store::Direction;
+
 /// Identifies one shard. The number of shards is fixed when a ledger is created.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ShardId(pub u16);
@@ -173,6 +175,32 @@ pub(crate) struct RowKey {
     /// Decides the shard, in the same way as the lowest 16 bits of an id.
     pub place: u16,
     pub key: Arc<[u8]>,
+}
+
+/// The rows of a table whose keys lie between two others, in the order of their bytes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) struct RowRange {
+    pub start: Vec<u8>,
+    /// The first key that doesn't belong to it any more, or `None` if there is no such key.
+    pub end: Option<Vec<u8>>,
+}
+
+impl RowRange {
+    pub fn contains(&self, key: &[u8]) -> bool {
+        key >= &*self.start && self.end.as_ref().is_none_or(|end| key < &**end)
+    }
+
+    /// What is left for a read that has come to `key`, which must be in the range.
+    pub fn beyond(mut self, key: &[u8], direction: Direction) -> Self {
+        match direction {
+            Direction::Ascending => {
+                self.start = key.to_vec();
+                self.start.push(0);
+            }
+            Direction::Descending => self.end = Some(key.to_vec()),
+        }
+        self
+    }
 }
 
 /// One change in a [`Transaction`].

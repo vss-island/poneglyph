@@ -1522,6 +1522,7 @@ fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlError> {
     understood.name.clone_from(&create.name);
     understood.columns.clone_from(&create.columns);
     understood.constraints.clone_from(&create.constraints);
+    understood.partition_by.clone_from(&create.partition_by);
     understood.if_not_exists = create.if_not_exists;
     if understood != *create {
         return Err(unsupported_clause(create));
@@ -1626,15 +1627,69 @@ fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlError> {
     for index in &key {
         columns[*index].not_null = true;
     }
+    let placed_by = match &create.partition_by {
+        Some(e) => plan_partition(e, &columns, &key)?,
+        // So the rows with the same first column are together.
+        None => vec![key[0]],
+    };
     Ok(Plan::CreateTable {
         table: Arc::new(Table {
             id: TableId::User(0), // The number is known once the table has been made.
             name,
             columns,
             key,
+            placed_by: Some(placed_by),
         }),
         if_not_exists: create.if_not_exists,
     })
+}
+
+/// The columns of `PARTITION BY HASH (…)`.
+fn plan_partition(e: &Ast, columns: &[Column], key: &[usize]) -> Result<Vec<usize>, SqlError> {
+    let other = || {
+        SqlError::unsupported(format!("PARTITION BY {e}"))
+            .hint("Use PARTITION BY HASH with columns of the primary key.")
+    };
+    let Ast::Function(f) = e else {
+        return Err(other());
+    };
+    let ast::FunctionArguments::List(list) = &f.args else {
+        return Err(other());
+    };
+    if !f.name.to_string().eq_ignore_ascii_case("hash") || list.args.is_empty() {
+        return Err(other());
+    }
+    let mut found = Vec::new();
+    for arg in &list.args {
+        let ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(Ast::Identifier(name))) = arg
+        else {
+            return Err(other());
+        };
+        let name = name_of(name);
+        let index = columns.iter().position(|c| c.name == name).ok_or_else(|| {
+            let message = format!("column \"{name}\" named in partition key does not exist");
+            SqlError::new(code::NO_COLUMN, message)
+        })?;
+        if !key.contains(&index) {
+            let message = "the primary key must include all columns of PARTITION BY";
+            return Err(SqlError::new(code::UNSUPPORTED, message));
+        }
+        if !found.contains(&index) {
+            found.push(index);
+        }
+    }
+    let mut plain = f.clone();
+    plain.args = ast::FunctionArguments::List(ast::FunctionArgumentList {
+        duplicate_treatment: None,
+        args: list.args.clone(),
+        clauses: Vec::new(),
+    });
+    (plain.over, plain.filter, plain.null_treatment) = (None, None, None);
+    plain.within_group.clear();
+    if plain != *f {
+        return Err(other());
+    }
+    Ok(found)
 }
 
 fn check_name(name: &str) -> Result<(), SqlError> {
