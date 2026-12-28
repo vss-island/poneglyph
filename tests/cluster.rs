@@ -366,7 +366,22 @@ async fn pay(servers: Arc<Servers>, accounts: Vec<Uuid>, seed: u64, end: Instant
                 }
             }
         }
-        // Every node knows about it from now on.
+        // Nobody knows whether this happened if it fails, but it must not happen in part.
+        let (from, to) = (random.below(6), random.below(6));
+        if let (Some(connection), true) = (&client, from != to) {
+            let sql = format!(
+                "UPDATE purses SET n = n + CASE id WHEN {to} THEN 1 ELSE -1 END
+                 WHERE id IN ({from}, {to})"
+            );
+            match connection.execute(&sql, &[]).await {
+                Ok(count) => assert_eq!(count, 2),
+                Err(e) => {
+                    assert!(is_outage(&e), "{e:?}");
+                    client = None;
+                }
+            }
+        }
+        // Every node knows about the payment from now on.
         if let Some(reader) = connect_anywhere(&servers, &mut random).await {
             let ids: Vec<_> = payment.iter().map(|p| format!("'{}'", p.0)).collect();
             let sql = format!(
@@ -405,15 +420,19 @@ async fn audit(servers: Arc<Servers>, end: Instant) -> usize {
         let balance = text(&client, "SELECT sum(balance) FROM accounts").await;
         let past = text(&client, "SELECT sum(balance) FROM accounts_at(now())").await;
         let count = text(&client, "SELECT count(*) FROM transfers").await;
+        let purses = text(&client, "SELECT sum(n) FROM purses").await;
         // Two tables, read on all nodes at the same time.
         let sql = "SELECT count(*) FROM accounts a
                    JOIN transfers t ON t.debit_account = a.id
                    GROUP BY a.id, a.debits_posted HAVING sum(t.amount) <> a.debits_posted";
         let wrong = text(&client, sql).await;
-        for result in [&balance, &past, &wrong, &count] {
+        for result in [&balance, &past, &wrong, &count, &purses] {
             if let Err(e) = result {
                 assert!(is_outage(e), "{e:?}");
             }
+        }
+        if let Ok(purses) = purses {
+            assert_eq!(purses, "600");
         }
         if let Ok(wrong) = wrong {
             assert_eq!(wrong, "");
@@ -445,7 +464,11 @@ async fn moving_shards_lose_no_money() {
 async fn make_trouble(with_moves: bool) {
     let servers = Arc::new(Servers::start(3).await);
     let accounts: Vec<_> = (0..6).map(|n| account(n % SHARDS)).collect();
-    open_accounts(&servers.connect(0).await, &accounts).await;
+    let client = servers.connect(0).await;
+    open_accounts(&client, &accounts).await;
+    let sql = "CREATE TABLE purses (id int PRIMARY KEY, n int);
+               INSERT INTO purses VALUES (0, 100), (1, 100), (2, 100), (3, 100), (4, 100), (5, 100)";
+    client.batch_execute(sql).await.unwrap();
 
     let scale = std::env::var("PONEGLYPH_TEST_SCALE").map_or(1, |s| s.parse().unwrap());
     let end = Instant::now() + Duration::from_secs(25) * scale;

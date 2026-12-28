@@ -112,6 +112,20 @@ impl Table {
         self.columns.iter().position(|c| c.name == name)
     }
 
+    /// Checks a new value for a column, and applies the column's limits.
+    pub fn check(&self, column: usize, value: Value) -> Result<Value, SqlError> {
+        let column = &self.columns[column];
+        let value = column.check(value)?;
+        if column.not_null && value.is_null() {
+            let message = format!(
+                "null value in column \"{}\" of relation \"{}\" violates not-null constraint",
+                column.name, self.name
+            );
+            return Err(SqlError::new(code::NOT_NULL, message));
+        }
+        Ok(value)
+    }
+
     pub fn schema(&self) -> &'static str {
         match self.id {
             TableId::SchemaTables | TableId::SchemaColumns => "information_schema",

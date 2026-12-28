@@ -460,7 +460,7 @@ fn response(outcome: Outcome, format: &Format) -> PgWireResult<Response> {
             "COMMIT" | "ROLLBACK" => Response::TransactionEnd(Tag::new(tag)),
             tag => Response::Execution(Tag::new(tag)),
         },
-        Outcome::Inserted(count) => Response::Execution(Tag::new("INSERT 0").with_rows(count)),
+        Outcome::Changed { tag, count } => Response::Execution(Tag::new(tag).with_rows(count)),
         Outcome::Rows { tag, columns, rows } => {
             let types: Vec<_> = columns.iter().map(|c| c.ty).collect();
             let columns = columns.into_iter().map(|c| (c.name, c.ty));

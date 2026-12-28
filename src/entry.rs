@@ -211,6 +211,11 @@ pub(crate) fn row_key(row: &RowKey) -> Vec<u8> {
     out
 }
 
+/// The key of the row as in its [`RowKey`].
+pub(crate) fn decode_row_key(key: &[u8]) -> Option<&[u8]> {
+    key.get(5..).filter(|_| key[0] == ROW)
+}
+
 pub(crate) fn all_rows(table: u32) -> Keys {
     Keys::with_prefix(&key(ROW, table.to_be_bytes()))
 }

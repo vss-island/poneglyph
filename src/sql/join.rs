@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::bind::Aggregate;
+use super::change::OwnRows;
 use super::error::{SqlError, code};
 use super::expr::{CompareOp, Expr};
 use super::memory::{Reserved, size_of_values};
@@ -33,8 +34,9 @@ pub(super) fn run(
     select: &mut Select,
     joined: Joined,
     needed: Option<usize>,
+    own: &OwnRows,
 ) -> Result<PartResult, SqlError> {
-    let mut join = Join::new(db, std::mem::take(&mut select.tables))?;
+    let mut join = Join::new(db, std::mem::take(&mut select.tables), own)?;
     let mut conditions = Vec::new();
     if let Some(filter) = select.filter.take() {
         join.split(filter, &mut conditions);
@@ -224,6 +226,8 @@ struct Join<'a> {
     db: &'a Database,
     /// The time at which all tables are read.
     at: u64,
+    /// The rows that the transaction has changed itself.
+    own: &'a OwnRows,
     tables: Vec<Table>,
     /// The table of each column.
     owners: Vec<usize>,
@@ -232,7 +236,7 @@ struct Join<'a> {
 }
 
 impl<'a> Join<'a> {
-    fn new(db: &'a Database, sources: Vec<Source>) -> Result<Self, SqlError> {
+    fn new(db: &'a Database, sources: Vec<Source>, own: &'a OwnRows) -> Result<Self, SqlError> {
         let at = db.ledger.snapshot().map_err(read_error)?;
         let mut owners = Vec::new();
         let mut tables = Vec::new();
@@ -251,6 +255,7 @@ impl<'a> Join<'a> {
         Ok(Self {
             db,
             at,
+            own,
             tables,
             owners,
             pairs: Cell::new(0),
@@ -640,6 +645,7 @@ impl<'a> Join<'a> {
             needed,
             lookup.as_ref(),
             Some((self.at, &self.db.join_memory)),
+            self.own,
         )?;
         for part in parts {
             let (rows, memory) = part.into_rows(&self.db.join_memory)?;

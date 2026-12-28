@@ -27,6 +27,7 @@ pub(crate) mod code {
     pub const READ_ONLY: &str = "25006";
     pub const FAILED_TRANSACTION: &str = "25P02";
     pub const GENERATED: &str = "428C9";
+    pub const SERIALIZATION: &str = "40001";
     pub const SYNTAX: &str = "42601";
     pub const NO_COLUMN: &str = "42703";
     pub const NO_FUNCTION: &str = "42883";

@@ -80,7 +80,8 @@ pub(super) struct Memtable {
 pub(super) type Range<'a> = btree_map::Range<'a, Key, Slot>;
 
 impl Memtable {
-    /// Writes a value, or deletes the key with `None`. Returns whether the key was in this table.
+    /// Writes a value, or deletes the key with `None`. Returns whether it replaced a value in this
+    /// table.
     pub fn put(&mut self, key: &[u8], value: Option<&[u8]>) -> bool {
         let slot = match value {
             None => Slot {
@@ -99,7 +100,8 @@ impl Memtable {
         if key.len() > INLINE {
             self.size += key.len();
         }
-        self.entries.insert(Key::new(key), slot).is_some()
+        let replaced = self.entries.insert(Key::new(key), slot);
+        replaced.is_some_and(|old| old.len != DELETED)
     }
 
     /// `Some(None)` is a deleted key.
