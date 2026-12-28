@@ -1,0 +1,294 @@
+//! Rows that change and get deleted, on a network that loses and repeats messages.
+//!
+//! The rows are purses on all shards. Every transaction takes an amount out of one and puts it into
+//! another, so together they always have the same. It also makes them count it, so that a change that
+//! got lost can be noticed.
+
+use super::*;
+
+const PURSES: u8 = 8;
+const TOTAL: u64 = 1_000;
+const TABLE: u32 = 1;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Purse {
+    amount: u64,
+    /// How many transactions this amount has been through, together with all it was mixed with.
+    moves: u64,
+}
+
+impl Purse {
+    fn store(self) -> Option<Arc<[u8]>> {
+        let bytes = [self.amount.to_le_bytes(), self.moves.to_le_bytes()];
+        Some(bytes.concat().into())
+    }
+
+    fn load(value: &[u8]) -> Self {
+        let (amount, moves) = value.split_at(8);
+        Self {
+            amount: u64::from_le_bytes(amount.try_into().unwrap()),
+            moves: u64::from_le_bytes(moves.try_into().unwrap()),
+        }
+    }
+}
+
+impl std::iter::Sum for Purse {
+    fn sum<I: Iterator<Item = Self>>(purses: I) -> Self {
+        purses.fold(Self::default(), |a, b| Self {
+            amount: a.amount + b.amount,
+            moves: a.moves + b.moves,
+        })
+    }
+}
+
+fn key(n: u8) -> RowKey {
+    RowKey {
+        table: TABLE,
+        place: n.into(),
+        key: [n].into(),
+    }
+}
+
+/// What a shard has at a time, or `None` if it doesn't know that any more.
+fn purses(state: &State, at: u64) -> Option<Purse> {
+    let hidden = HashSet::new();
+    state.has_rows_at(at).then(|| {
+        let rows = state.rows_at(TABLE, at, &hidden).unwrap();
+        let purses = rows.map(|row| {
+            let row = row.unwrap();
+            assert!(row.posted_at <= at);
+            Purse::load(&row.value)
+        });
+        purses.sum()
+    })
+}
+
+impl Cluster {
+    /// A purse with its posting time, as a client would have read it.
+    fn purse(&self, n: u8) -> (Option<u64>, Purse) {
+        let shard = &self.shards[key(n).shard(self.disks.len() as u16).0 as usize];
+        match shard.state().row(&key(n)).unwrap() {
+            Some(row) => (Some(row.posted_at), Purse::load(&row.value)),
+            None => (None, Purse::default()),
+        }
+    }
+
+    /// When a row was written, or `None` if it isn't there.
+    fn purse_time(&self, n: u8) -> Option<u64> {
+        let shard = &self.shards[key(n).shard(self.disks.len() as u16).0 as usize];
+        shard.state().row(&key(n)).unwrap().map(|row| row.posted_at)
+    }
+
+    fn move_between_purses(&mut self) -> Option<Token> {
+        let from = self.rng.below(PURSES.into()) as u8;
+        let to = (from + 1 + self.rng.below(u64::from(PURSES) - 1) as u8) % PURSES;
+        let (from_at, mut a) = self.purse(from);
+        let (to_at, mut b) = self.purse(to);
+        from_at?;
+        let is_all = self.rng.below(3) == 0;
+        let amount = if is_all {
+            a.amount
+        } else {
+            self.rng.below(a.amount + 1)
+        };
+        a.amount -= amount;
+        b.amount += amount;
+        b.moves += 1;
+        if is_all {
+            b.moves += a.moves;
+        }
+        let change = |n, expected, value| Write::ChangeRow {
+            key: key(n),
+            expected,
+            value,
+        };
+        let mut writes = vec![
+            change(from, from_at, if is_all { None } else { a.store() }),
+            change(to, to_at, b.store()),
+        ];
+        if self.rng.below(2) == 0 {
+            writes.reverse();
+        }
+        let token = self.sent.len();
+        let must_be_new = BTreeSet::new();
+        self.submit(Transaction {
+            writes,
+            must_be_new,
+        });
+        Some(token)
+    }
+}
+
+#[test]
+fn rows_change_as_a_whole_and_no_change_gets_lost() {
+    let (mut made, mut refused, mut restarts) = (0, 0, 0);
+    let (mut snapshots, mut too_late) = (0, 0);
+    for seed in seeds(400) {
+        println!("seed {seed}"); // Shown only if the test fails.
+        let shards = 1 + seed as usize % 4;
+        let mut c = Cluster::with_memory(seed, shards, 600 << (seed % 6));
+        let mut start = Transaction::new();
+        for n in 0..4 {
+            let purse = Purse {
+                amount: TOTAL / 4,
+                moves: 0,
+            };
+            start.writes.push(Write::InsertRow {
+                key: key(n),
+                value: purse.store().unwrap(),
+            });
+        }
+        c.submit(start);
+        c.settle();
+
+        let mut moves = Vec::new();
+        // Messages that will arrive once more, much later.
+        let mut late = Vec::new();
+        let clocks = Arc::new(Mutex::new(Vec::new()));
+        // What each snapshot has found so far, by its time.
+        type Found = BTreeMap<(u64, usize), Vec<Option<Purse>>>;
+        let found = Arc::new(Mutex::new(Found::new()));
+        for round in 0..500 {
+            let shard = c.rng.below(shards as u64) as usize;
+            match c.rng.below(20) {
+                0..3 => moves.extend(c.move_between_purses()),
+                3 => {
+                    let transfer = c.random_transfer(1_000 + round);
+                    c.submit(one(transfer));
+                }
+                4 => c.disturb(shard),
+                5 => c.remind(shard),
+                6 => {
+                    for input in &c.inboxes[shard] {
+                        if let Input::Peer { from, at, message } = input {
+                            late.push((shard, *from, *at, message.clone()));
+                        }
+                    }
+                }
+                7 if !late.is_empty() => {
+                    let i = c.rng.below(late.len() as u64) as usize;
+                    let (shard, from, at, message) = late.swap_remove(i);
+                    c.inboxes[shard].push_back(Input::Peer { from, at, message });
+                }
+                8 => {
+                    lock(&clocks).clear();
+                    for inbox in &mut c.inboxes {
+                        let clocks = Arc::clone(&clocks);
+                        let tell = move |at| lock(&clocks).push(at);
+                        inbox.push_back(Input::Clock(Box::new(tell)));
+                    }
+                }
+                9 if lock(&clocks).len() >= shards => {
+                    let at = lock(&clocks).drain(..).max().unwrap();
+                    for inbox in &mut c.inboxes {
+                        let found = Arc::clone(&found);
+                        let run = move |state: Result<&State, ShardId>| {
+                            let purses = purses(state.unwrap(), at);
+                            let mut found = lock(&found);
+                            found.entry((at, round as usize)).or_default().push(purses);
+                        };
+                        inbox.push_back(Input::Read {
+                            scope: Scope::Snapshot(at),
+                            run: Box::new(run),
+                        });
+                    }
+                }
+                10 if c.rng.below(6) == 0 => {
+                    let operations = 1 + c.rng.below(20);
+                    c.set_shard_fuse(shard, &Countdown::new(Fault::Crash, operations));
+                }
+                _ => {
+                    if c.step(shard, 5).is_err() {
+                        c.restart(shard);
+                        restarts += 1;
+                    }
+                }
+            }
+        }
+        for shard in 0..shards {
+            c.set_shard_fuse(shard, &None);
+        }
+        c.settle();
+        c.check_settled();
+
+        for parts in lock(&found).values().filter(|parts| parts.len() == shards) {
+            match parts.iter().copied().sum::<Option<Purse>>() {
+                Some(all) => {
+                    assert_eq!(all.amount, TOTAL, "a snapshot saw only a part of a change");
+                    snapshots += 1;
+                }
+                None => too_late += 1,
+            }
+        }
+        let states = c
+            .shards
+            .iter()
+            .map(|s| purses(s.state(), u64::MAX).unwrap());
+        let all: Purse = states.sum();
+        assert_eq!(all.amount, TOTAL, "a change was made only in part");
+        let answers = moves.iter().map(|token| c.answers.get(token));
+        let confirmed = answers.clone().filter(|a| matches!(a, Some(Ok(_)))).count() as u64;
+        let unknown = answers.filter(Option::is_none).count() as u64;
+        assert!(
+            (confirmed..=confirmed + unknown).contains(&all.moves),
+            "{confirmed} changes were confirmed, {unknown} have no answer, and {} were made",
+            all.moves
+        );
+        made += all.moves;
+        refused += moves.len() as u64 - confirmed - unknown;
+
+        // What the log says is the same as what the store has.
+        for (i, live) in c.shards.iter().enumerate() {
+            let log = MemDisk::with_bytes(c.disks[i].bytes());
+            let directory = Box::new(MemDirectory::default());
+            let again = Shard::<_, Token>::open(log, directory, &c.identity(i), c.memory);
+            assert!(again.unwrap().state().contents() == live.state().contents());
+        }
+    }
+    println!("{made} changes, {refused} refused, {restarts} restarts");
+    println!("{snapshots} snapshots, {too_late} came too late");
+    assert!(made > 10_000 && refused > 1_000 && restarts > 500);
+    assert!(snapshots > 2_000 && too_late > 10);
+}
+
+/// A client can hear that a row is gone before the row's shard does.
+#[test]
+fn a_key_is_free_as_soon_as_a_client_knows_that_its_row_is_gone() {
+    let mut c = Cluster::new(1, 2);
+    let value: Arc<[u8]> = [1].into();
+    let insert = |n| Write::InsertRow {
+        key: key(n),
+        value: value.clone(),
+    };
+    let submit = |c: &mut Cluster, writes: Vec<Write>| {
+        let must_be_new = (0..writes.len()).collect();
+        c.submit(Transaction {
+            writes,
+            must_be_new,
+        });
+        c.sent.len() - 1
+    };
+    submit(&mut c, vec![insert(1)]);
+    c.settle();
+    let delete = Write::ChangeRow {
+        key: key(1),
+        expected: c.purse_time(1),
+        value: None,
+    };
+    // Shard 0 decides.
+    let deleted = submit(&mut c, vec![insert(0), delete]);
+    while !c.answers.contains_key(&deleted) {
+        let shard = usize::from(c.inboxes[0].is_empty());
+        c.step(shard, 1).unwrap();
+    }
+    assert!(c.answers[&deleted].is_ok());
+    assert!(c.purse_time(1).is_some(), "the shard should not know yet");
+    // This overtakes the message about the decision.
+    let resolve = std::mem::take(&mut c.inboxes[1]);
+    let again = submit(&mut c, vec![insert(1)]);
+    c.step(1, 1).unwrap();
+    c.inboxes[1].extend(resolve);
+    c.settle();
+    assert_eq!(c.answers[&again].as_ref().err(), None);
+    assert!(c.purse_time(1).is_some());
+}

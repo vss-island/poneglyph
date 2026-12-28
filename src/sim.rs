@@ -5,8 +5,9 @@
 //! That covers power loss, which killing a real process can't. A failure prints its seed.
 
 mod network;
+mod rows;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -532,8 +533,8 @@ impl Cluster {
     fn on_reply(&mut self, sent: &Transaction, result: Result<CommitReceipt, Reject>) {
         let receipt = match result {
             Ok(receipt) => receipt,
-            // Says nothing about an earlier request with the same transfers.
-            Err(Reject::ShardUnavailable(_)) => {
+            // Says nothing about an earlier request with the same transfers or changes.
+            Err(Reject::ShardUnavailable(_) | Reject::RowChanged(_) | Reject::AlreadyExists(_)) => {
                 self.rejected += 1;
                 return;
             }
@@ -1055,7 +1056,9 @@ fn random_crashes_never_lose_or_repeat_a_transfer() {
         crashes += c.crashes;
         reads += c.reads.load(Ordering::Relaxed);
         let states = c.shards.iter().map(|s| s.state());
-        rows += states.map(|s| s.rows(0).unwrap().count()).sum::<usize>();
+        rows += states
+            .map(|s| s.rows_at(0, u64::MAX, &HashSet::new()).unwrap().count())
+            .sum::<usize>();
         several += c
             .sent
             .iter()

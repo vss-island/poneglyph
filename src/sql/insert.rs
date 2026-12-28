@@ -35,7 +35,7 @@ pub(crate) fn rows(
     let mut rows = Vec::new();
     for exprs in &insert.rows {
         let mut values = Vec::new();
-        for (expr, column) in exprs.iter().zip(&table.columns) {
+        for expr in exprs {
             let Some(expr) = expr else {
                 values.push(Value::Null);
                 continue;
@@ -43,22 +43,17 @@ pub(crate) fn rows(
             let mut expr = expr.clone();
             expr.fill(params, now);
             let value = expr.eval(&|_| unreachable!("VALUES has no columns"))?;
-            let value = column.check(value)?;
-            if column.not_null && value.is_null() {
-                let message = format!(
-                    "null value in column \"{}\" of relation \"{}\" violates not-null constraint",
-                    column.name, table.name
-                );
-                let error = SqlError::new(code::NOT_NULL, message);
-                return Err(if table.id == TableId::Transfers && column.name == "id" {
-                    error.hint(
+            let value = table.check(values.len(), value).map_err(|e| {
+                let is_id = table.id == TableId::Transfers && values.is_empty();
+                if is_id && e.code == code::NOT_NULL {
+                    e.hint(
                         "Make the id in your application, so that sending the transfer again can't \
                          post it twice. Or use uuidv7().",
                     )
                 } else {
-                    error
-                });
-            }
+                    e
+                }
+            })?;
             values.push(value);
         }
         rows.push(NewRow {
@@ -128,9 +123,10 @@ fn amount_of(amount: &BigDecimal) -> Result<u128, SqlError> {
     amount.to_u128().ok_or_else(|| out_of_range(Type::Numeric))
 }
 
-/// Describes the row of a write for an error message, like Postgres does.
+/// Describes a row for an error message, by its table and key.
 pub(crate) fn describe_key(table: &Table, values: &[Value]) -> String {
     let names: Vec<_> = table.key.iter().map(|i| &*table.columns[*i].name).collect();
     let values: Vec<_> = table.key.iter().map(|i| values[*i].to_string()).collect();
-    format!("({})=({})", names.join(", "), values.join(", "))
+    let (names, values) = (names.join(", "), values.join(", "));
+    format!("\"{}\" ({names})=({values})", table.name)
 }

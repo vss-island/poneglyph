@@ -25,11 +25,13 @@ use super::catalog::{Catalog, Column, Default, Table, TableId};
 use super::error::{SqlError, code};
 use super::expr::{CompareOp, Expr, Function};
 use super::value::{Type, Value};
+use crate::shard::MAX_TRANSACTION;
 
 #[derive(Clone, Debug)]
 pub(crate) enum Plan {
     Select(Arc<Select>),
     Insert(Arc<Insert>),
+    Change(Arc<Change>),
     CreateTable {
         table: Arc<Table>,
         if_not_exists: bool,
@@ -132,6 +134,31 @@ pub(crate) struct Insert {
     pub returning: Option<Returning>,
 }
 
+/// More rows than a transaction has room for if it changes or deletes them. Each one takes at least 13
+/// bytes and its key, see `Write::encoded_len`.
+pub(crate) const MAX_CHANGED: usize = MAX_TRANSACTION / 14;
+
+/// An UPDATE or DELETE.
+#[derive(Clone, Debug)]
+pub(crate) struct Change {
+    pub table: Arc<Table>,
+    /// Finds the rows. Its output has all columns, the posting time, and the new values of the
+    /// columns in `set`.
+    pub rows: Select,
+    /// The columns that UPDATE sets, or `None` for DELETE.
+    pub set: Option<Vec<usize>>,
+    pub returning: Option<Returning>,
+}
+
+impl Change {
+    pub fn command(&self) -> &'static str {
+        match self.set {
+            Some(_) => "UPDATE",
+            None => "DELETE",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Returning {
     pub output: Vec<Expr>,
@@ -213,8 +240,8 @@ pub(crate) fn plan(
     catalog: &Catalog,
     params: &mut Vec<Option<Type>>,
 ) -> Result<Plan, SqlError> {
-    // Accounts and transfers will never support this, but other tables could.
-    let change = |command: &str| {
+    // Accounts and transfers will never support this.
+    let check_ledger = |command: &str| {
         let ledger = ast::visit_relations(sql, |name| match split_name(name) {
             Ok((_, name)) if name == "accounts" || name == "transfers" => ControlFlow::Break(name),
             _ => ControlFlow::Continue(()),
@@ -222,12 +249,12 @@ pub(crate) fn plan(
         match ledger {
             ControlFlow::Break(table) => {
                 let message = format!("{command} is not possible on \"{table}\"");
-                SqlError::new(code::UNSUPPORTED, message).hint(
+                Err(SqlError::new(code::UNSUPPORTED, message).hint(
                     "The ledger only ever grows. Correct a mistake with a new transfer in the \
                      other direction.",
-                )
+                ))
             }
-            ControlFlow::Continue(()) => SqlError::unsupported(command),
+            ControlFlow::Continue(()) => Ok(()),
         }
     };
     // Commands of psql such as \d ask for tables of Postgres itself, in complicated queries. Tell
@@ -252,9 +279,22 @@ pub(crate) fn plan(
             insert, catalog, params,
         )?))),
         Sql::CreateTable(create) => plan_create_table(create),
-        Sql::Update(_) => Err(change("UPDATE")),
-        Sql::Delete(_) => Err(change("DELETE")),
-        Sql::Truncate { .. } => Err(change("TRUNCATE")),
+        Sql::Update(update) => {
+            check_ledger("UPDATE")?;
+            Ok(Plan::Change(Arc::new(plan_update(
+                update, catalog, params,
+            )?)))
+        }
+        Sql::Delete(delete) => {
+            check_ledger("DELETE")?;
+            Ok(Plan::Change(Arc::new(plan_delete(
+                delete, catalog, params,
+            )?)))
+        }
+        Sql::Truncate { .. } => {
+            check_ledger("TRUNCATE")?;
+            Err(SqlError::unsupported("TRUNCATE").hint("Use DELETE."))
+        }
         Sql::Drop { .. } => Err(SqlError::unsupported("DROP")),
         Sql::StartTransaction {
             modes,
@@ -1154,15 +1194,7 @@ fn plan_insert(
             if is_default(value) {
                 continue;
             }
-            let column = &table.columns[*index];
-            let bound = binder.bind(value)?;
-            let expr = binder.convert(bound, column.ty, true).map_err(|mut e| {
-                if e.code == code::TYPE_MISMATCH {
-                    e.message = format!("column \"{}\": {}", column.name, e.message);
-                }
-                e
-            })?;
-            row[*index] = Some(expr);
+            row[*index] = Some(bind_new_value(&mut binder, value, &table.columns[*index])?);
         }
         rows.push(row);
     }
@@ -1200,15 +1232,7 @@ fn plan_insert(
         None => None,
         Some(items) => {
             binder.scope = Scope::of(&name, &table);
-            let mut returning = Returning {
-                output: Vec::new(),
-                columns: Vec::new(),
-            };
-            for (e, name) in expand_wildcards(items, &binder)? {
-                let (expr, ty) = binder.bind_output(&e)?;
-                returning.output.push(expr);
-                returning.columns.push(OutputColumn { name, ty });
-            }
+            let returning = plan_returning(items, &mut binder)?;
             // The database only knows these after the commit, which can be much later.
             let generated = ast::visit_expressions(items, |e| match e {
                 Ast::Identifier(name) => check_generated(&table, name),
@@ -1237,6 +1261,160 @@ fn plan_insert(
         table,
         rows,
         skip_existing,
+        returning,
+    })
+}
+
+fn plan_returning(items: &[SelectItem], binder: &mut Binder) -> Result<Returning, SqlError> {
+    let mut returning = Returning {
+        output: Vec::new(),
+        columns: Vec::new(),
+    };
+    for (e, name) in expand_wildcards(items, binder)? {
+        let (expr, ty) = binder.bind_output(&e)?;
+        returning.output.push(expr);
+        returning.columns.push(OutputColumn { name, ty });
+    }
+    Ok(returning)
+}
+
+/// Resolves an expression whose value goes into a column.
+fn bind_new_value(binder: &mut Binder, value: &Ast, column: &Column) -> Result<Expr, SqlError> {
+    let bound = binder.bind(value)?;
+    binder.convert(bound, column.ty, true).map_err(|mut e| {
+        if e.code == code::TYPE_MISMATCH {
+            e.message = format!("column \"{}\": {}", column.name, e.message);
+        }
+        e
+    })
+}
+
+fn plan_update(
+    update: &ast::Update,
+    catalog: &Catalog,
+    params: &mut Vec<Option<Type>>,
+) -> Result<Change, SqlError> {
+    let mut understood = match parse("UPDATE t SET a = 1").map(|mut s| s.pop()) {
+        Ok(Some(Sql::Update(update))) => update,
+        other => unreachable!("{other:?}"),
+    };
+    understood.table.clone_from(&update.table);
+    understood.assignments.clone_from(&update.assignments);
+    understood.selection.clone_from(&update.selection);
+    understood.returning.clone_from(&update.returning);
+    if understood != *update {
+        return Err(match update.from {
+            Some(_) => SqlError::unsupported("UPDATE … FROM"),
+            None => unsupported_clause(update),
+        });
+    }
+    let set = Some(update.assignments.as_slice());
+    let (condition, returning) = (update.selection.as_ref(), update.returning.as_deref());
+    plan_change(&update.table, set, condition, returning, catalog, params)
+}
+
+fn plan_delete(
+    delete: &ast::Delete,
+    catalog: &Catalog,
+    params: &mut Vec<Option<Type>>,
+) -> Result<Change, SqlError> {
+    let mut understood = match parse("DELETE FROM t").map(|mut s| s.pop()) {
+        Ok(Some(Sql::Delete(delete))) => delete,
+        other => unreachable!("{other:?}"),
+    };
+    understood.from.clone_from(&delete.from);
+    understood.selection.clone_from(&delete.selection);
+    understood.returning.clone_from(&delete.returning);
+    if understood != *delete {
+        return Err(match delete.using {
+            Some(_) => SqlError::unsupported("DELETE … USING"),
+            None => unsupported_clause(delete),
+        });
+    }
+    let ast::FromTable::WithFromKeyword(from) = &delete.from else {
+        return Err(unsupported_clause(delete));
+    };
+    let [from] = from.as_slice() else {
+        return Err(unsupported_clause(delete));
+    };
+    let (condition, returning) = (delete.selection.as_ref(), delete.returning.as_deref());
+    plan_change(from, None, condition, returning, catalog, params)
+}
+
+/// Resolves an UPDATE, or a DELETE if there is nothing to set.
+fn plan_change(
+    from: &ast::TableWithJoins,
+    set: Option<&[ast::Assignment]>,
+    condition: Option<&Ast>,
+    returning: Option<&[SelectItem]>,
+    catalog: &Catalog,
+    params: &mut Vec<Option<Type>>,
+) -> Result<Change, SqlError> {
+    if !from.joins.is_empty() {
+        return Err(unsupported_clause(from));
+    }
+    let (source, name) = plan_table(&from.relation, catalog, params)?;
+    let table = source.table.clone();
+    if !matches!(table.id, TableId::User(_)) {
+        let message = format!("cannot change \"{}\"", table.name);
+        return Err(SqlError::new(code::UNSUPPORTED, message));
+    }
+    let mut binder = Binder {
+        params,
+        scope: Scope::of(&name, &table),
+        grouping: None,
+    };
+    let count = table.columns.len();
+    let mut output: Vec<Expr> = (0..=count).map(Expr::Column).collect();
+    let mut targets = Vec::new();
+    for assignment in set.unwrap_or_default() {
+        let ast::AssignmentTarget::ColumnName(column) = &assignment.target else {
+            return Err(SqlError::unsupported("SET with several columns at once"));
+        };
+        let (None, column) = split_name(column)? else {
+            return Err(SqlError::unsupported(format!("the column name {column}"))
+                .hint("Name the column without its table."));
+        };
+        let index = table.column(&column).ok_or_else(|| {
+            let message = format!(
+                "column \"{column}\" of relation \"{}\" does not exist",
+                table.name
+            );
+            SqlError::new(code::NO_COLUMN, message)
+        })?;
+        if targets.contains(&index) {
+            let message = format!("multiple assignments to same column \"{column}\"");
+            return Err(SqlError::new(code::SYNTAX, message));
+        }
+        targets.push(index);
+        let column = &table.columns[index];
+        output.push(if is_default(&assignment.value) {
+            default_value(column).expect("only the ledger's tables have generated columns")
+        } else {
+            bind_new_value(&mut binder, &assignment.value, column)?
+        });
+    }
+    let filter = condition.map(|e| binder.bind_condition(e, "WHERE"));
+    let filter = filter.transpose()?;
+    let returning = returning.map(|items| plan_returning(items, &mut binder));
+    let returning = returning.transpose()?;
+    Ok(Change {
+        table,
+        rows: Select {
+            tables: vec![source],
+            joined: None,
+            filter,
+            grouping: None,
+            having: None,
+            output,
+            columns: Vec::new(),
+            order: Vec::new(),
+            // With more rows the commit would be refused anyway, and all of them might not fit in
+            // memory.
+            limit: Some(Expr::Const(Value::Int(MAX_CHANGED as i64 + 1))),
+            offset: None,
+        },
+        set: set.map(|_| targets),
         returning,
     })
 }

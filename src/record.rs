@@ -53,7 +53,7 @@ impl Write {
         match self {
             Self::OpenAccount(account) => Key::Account(account.id),
             Self::Transfer(transfer) => Key::Transfer(transfer.id),
-            Self::InsertRow { key, .. } => Key::Row(key.clone()),
+            Self::InsertRow { key, .. } | Self::ChangeRow { key, .. } => Key::Row(key.clone()),
             Self::CreateTable { name, .. } => Key::Table(name.clone()),
         }
     }
@@ -75,6 +75,14 @@ impl Write {
             Self::OpenAccount(_) => 21,
             Self::Transfer(_) => 64,
             Self::InsertRow { key, value } => 14 + key.key.len() + value.len(),
+            Self::ChangeRow {
+                key,
+                expected,
+                value,
+            } => {
+                let value = value.as_ref().map_or(0, |value| 4 + value.len());
+                12 + key.key.len() + expected.map_or(0, |_| 8) + value
+            }
             Self::CreateTable { name, definition } => 8 + name.len() + definition.len(),
         }
     }
@@ -254,15 +262,27 @@ pub(crate) fn put_writes(out: &mut Vec<u8>, writes: &[Write]) {
             }
             Write::InsertRow { key, value } => {
                 out.push(3);
-                out.extend(key.table.to_le_bytes());
-                out.extend(key.place.to_le_bytes());
-                put_bytes(out, &key.key);
+                put_row_key(out, key);
                 put_bytes(out, value);
             }
             Write::CreateTable { name, definition } => {
                 out.push(4);
                 put_bytes(out, name.as_bytes());
                 put_bytes(out, definition);
+            }
+            Write::ChangeRow {
+                key,
+                expected,
+                value,
+            } => {
+                out.push(5);
+                put_row_key(out, key);
+                out.push(expected.is_some().into());
+                out.extend(expected.iter().flat_map(|at| at.to_le_bytes()));
+                out.push(value.is_some().into());
+                if let Some(value) = value {
+                    put_bytes(out, value);
+                }
             }
         }
     }
@@ -286,16 +306,25 @@ pub(crate) fn take_writes(input: &mut &[u8]) -> Option<Vec<Write>> {
                 amount: u128::from_le_bytes(take(input)?),
             }),
             [3] => Write::InsertRow {
-                key: RowKey {
-                    table: u32::from_le_bytes(take(input)?),
-                    place: u16::from_le_bytes(take(input)?),
-                    key: take_bytes(input)?.into(),
-                },
+                key: take_row_key(input)?,
                 value: take_bytes(input)?.into(),
             },
             [4] => Write::CreateTable {
                 name: std::str::from_utf8(take_bytes(input)?).ok()?.into(),
                 definition: take_bytes(input)?.into(),
+            },
+            [5] => Write::ChangeRow {
+                key: take_row_key(input)?,
+                expected: match take(input)? {
+                    [0] => None,
+                    [1] => Some(u64::from_le_bytes(take(input)?)),
+                    _ => return None,
+                },
+                value: match take(input)? {
+                    [0] => None,
+                    [1] => Some(take_bytes(input)?.into()),
+                    _ => return None,
+                },
             },
             _ => return None,
         });
@@ -323,6 +352,20 @@ pub(crate) fn take_limit(input: &mut &[u8]) -> Option<BalanceLimit> {
 pub(crate) fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend((bytes.len() as u32).to_le_bytes());
     out.extend(bytes);
+}
+
+fn put_row_key(out: &mut Vec<u8>, key: &RowKey) {
+    out.extend(key.table.to_le_bytes());
+    out.extend(key.place.to_le_bytes());
+    put_bytes(out, &key.key);
+}
+
+fn take_row_key(input: &mut &[u8]) -> Option<RowKey> {
+    Some(RowKey {
+        table: u32::from_le_bytes(take(input)?),
+        place: u16::from_le_bytes(take(input)?),
+        key: take_bytes(input)?.into(),
+    })
 }
 
 pub(crate) fn take_bytes<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
@@ -373,17 +416,27 @@ mod tests {
                 limit,
             })
         };
+        let key = RowKey {
+            table: 7,
+            place: 65_535,
+            key: [1, 2, 3].into(),
+        };
+        let changed = |expected, value| Write::ChangeRow {
+            key: key.clone(),
+            expected,
+            value,
+        };
         let writes = vec![
+            changed(Some(1 << 60), Some([5; 9].into())),
+            changed(Some(1), None),
+            changed(None, Some([].into())),
+            changed(None, None),
             opened(BalanceLimit::None),
             opened(BalanceLimit::DebitsWithinCredits),
             opened(BalanceLimit::CreditsWithinDebits),
             Write::Transfer(transfer),
             Write::InsertRow {
-                key: RowKey {
-                    table: 7,
-                    place: 65_535,
-                    key: [1, 2, 3].into(),
-                },
+                key: key.clone(),
                 value: [].into(),
             },
             Write::CreateTable {

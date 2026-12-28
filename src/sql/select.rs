@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::bind::{Aggregate, AggregateKind};
 use super::catalog::{Table, TableId, decode_row};
+use super::change::OwnRows;
 use super::error::{SqlError, code};
 use super::expr::{CompareOp, Expr, Row, add, divide};
 use super::memory::{Meter, Reserved, size_of_values};
@@ -80,14 +81,41 @@ pub(crate) struct Scan {
     /// Where it counts. A scan from another node has none, and is limited by itself.
     #[serde(skip)]
     memory: Option<Meter>,
+    /// The keys of rows that the transaction has changed itself, so that these are out of date.
+    hidden: HashSet<Arc<[u8]>>,
 }
 
-/// `now` is the time at which the transaction started.
+/// `now` is the time at which the transaction started. `own` has the rows that it has changed.
 pub(crate) fn run(
     db: &Database,
     select: &Select,
     params: &[Value],
     now: &Value,
+    own: &OwnRows,
+) -> Result<Vec<Vec<Value>>, SqlError> {
+    // A shard remembers what was replaced in the last seconds, so this rarely takes a second try.
+    const TRIES: usize = 10;
+    let mut result = Err(too_old());
+    for _ in 0..TRIES {
+        result = run_once(db, select, params, now, own);
+        if !matches!(&result, Err(e) if e.code == code::SERIALIZATION) {
+            break;
+        }
+    }
+    result
+}
+
+fn too_old() -> SqlError {
+    let message = "the rows changed too fast to read them all as of one time";
+    SqlError::new(code::SERIALIZATION, message).hint("Try again.")
+}
+
+fn run_once(
+    db: &Database,
+    select: &Select,
+    params: &[Value],
+    now: &Value,
+    own: &OwnRows,
 ) -> Result<Vec<Vec<Value>>, SqlError> {
     let mut select = select.clone();
     select.fill(params, now);
@@ -112,7 +140,7 @@ pub(crate) fn run(
 
     let parts = match select.joined.take() {
         Some(joined) if select.tables.len() > 1 => {
-            vec![join::run(db, &mut select, joined, needed)?]
+            vec![join::run(db, &mut select, joined, needed, own)?]
         }
         _ if select.tables.is_empty() => {
             let mut part = Part::new(&select, needed, None);
@@ -121,7 +149,7 @@ pub(crate) fn run(
         }
         _ => {
             let shared = Arc::new(select);
-            let parts = fetch(db, &shared, needed, None, None)?;
+            let parts = fetch(db, &shared, needed, None, None, own)?;
             select = Arc::unwrap_or_clone(shared);
             parts
         }
@@ -143,6 +171,7 @@ pub(super) fn fetch(
     needed: Option<usize>,
     lookup: Option<&Lookup>,
     join: Option<(u64, &Meter)>,
+    own: &OwnRows,
 ) -> Result<Vec<PartResult>, SqlError> {
     let (at, memory) = join.unzip();
     let Source { table, at: past } = &select.tables[0];
@@ -162,8 +191,28 @@ pub(super) fn fetch(
 
     let past = past.as_ref().map(|e| e.eval(&no_columns)).transpose()?;
     let count = db.ledger.shard_count();
+    let reserved = memory.map(|m| m.reserve(0)).transpose()?;
+    let mut own_part = Part::new(select, needed, reserved);
     let mut shards = BTreeMap::<ShardId, Vec<Access>>::new();
+    let mut hidden = HashMap::<ShardId, HashSet<Arc<[u8]>>>::new();
     for access in choose_accesses(table, select.filter.as_ref(), lookup) {
+        if let Access::Row(key) = &access
+            && let Some(row) = own.get(key)
+        {
+            if let Some(value) = &row.value {
+                own_part.add_stored(table, value, None)?;
+            }
+            continue;
+        }
+        if access == Access::Everything {
+            for (key, row) in own.of(table) {
+                let keys = hidden.entry(key.shard(count)).or_default();
+                keys.insert(key.key.clone());
+                if let Some(value) = &row.value {
+                    own_part.add_stored(table, value, None)?;
+                }
+            }
+        }
         match access.shard(count) {
             Some(shard) => shards.entry(shard).or_default().push(access),
             None => {
@@ -173,8 +222,9 @@ pub(super) fn fetch(
             }
         }
     }
+    let own_part = own_part.finish();
     if shards.is_empty() {
-        return Ok(Vec::new());
+        return Ok(vec![own_part]);
     }
     let now = || match at {
         Some(at) => Ok(at),
@@ -196,6 +246,7 @@ pub(super) fn fetch(
             at: read_at,
             is_limited: memory.is_some(),
             memory: memory.cloned(),
+            hidden: hidden.remove(&shard).unwrap_or_default(),
         };
         (shard, Question::Scan(Arc::new(scan)))
     });
@@ -204,7 +255,7 @@ pub(super) fn fetch(
         Answer::Scan(part) => part,
         _ => unreachable!("{answer:?} doesn't answer a scan"),
     });
-    parts.collect()
+    std::iter::once(Ok(own_part)).chain(parts).collect()
 }
 
 /// The last nanosecond that counts for `accounts_at(past)`, or now if that is in the future.
@@ -526,18 +577,17 @@ impl Scan {
                     }
                 }
             }
+            (TableId::User(_), _) if !state.has_rows_at(at) => return Err(too_old()),
             (TableId::User(_), Access::Row(key)) => {
-                if let Some(row) = state.row(key)?.filter(|row| row.posted_at <= at) {
-                    return part.add_stored(table, &row.value);
+                if let Some(row) = state.row_at(key, at)? {
+                    return part.add_stored(table, &row.value, Some(row.posted_at));
                 }
             }
             (TableId::User(number), _) => {
-                for row in state.rows(number)? {
+                for row in state.rows_at(number, at, &self.hidden)? {
                     let row = row?;
-                    if row.posted_at > at {
-                        continue;
-                    }
-                    if part.add_stored(table, &row.value)?.is_full() {
+                    let posted_at = Some(row.posted_at);
+                    if part.add_stored(table, &row.value, posted_at)?.is_full() {
                         return Ok(Progress::Full);
                     }
                 }
@@ -627,12 +677,21 @@ impl<'a> Part<'a> {
         }
     }
 
-    fn add_stored(&mut self, table: &Table, stored: &[u8]) -> Result<Progress, SqlError> {
+    /// Adds the stored form of a row. The column after the last one is its posting time.
+    fn add_stored(
+        &mut self,
+        table: &Table,
+        stored: &[u8],
+        posted_at: Option<u64>,
+    ) -> Result<Progress, SqlError> {
         let row = decode_row(stored, table.columns.len()).ok_or_else(|| {
             let message = format!("a stored row of \"{}\" can't be read", table.name);
             SqlError::new(code::CORRUPT, message)
         })?;
-        self.add(&|i| row[i].clone())
+        self.add(&|i| match row.get(i) {
+            Some(value) => value.clone(),
+            None => posted_at.map_or(Value::Null, |at| Value::Int(at as i64)),
+        })
     }
 
     pub fn add(&mut self, row: Row) -> Result<Progress, SqlError> {

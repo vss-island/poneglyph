@@ -184,6 +184,14 @@ pub(crate) enum Write {
         key: RowKey,
         value: Arc<[u8]>,
     },
+    /// Replaces a row, deletes it, or makes a new one. Fails if the row is not as expected any more.
+    ChangeRow {
+        key: RowKey,
+        /// The posting time of the row that is there now, or `None` if there is no row.
+        expected: Option<u64>,
+        /// `None` if there is no row afterwards.
+        value: Option<Arc<[u8]>>,
+    },
     /// Shard 0 keeps all tables, and numbers them from 0 in the order they were made.
     CreateTable {
         name: Arc<str>,
@@ -297,6 +305,9 @@ pub enum Reject {
     /// The change with this index was already made, and the transaction needed it to be new. Only
     /// SQL statements ask for that.
     AlreadyExists(usize),
+    /// Somebody else has changed the row that the change with this index is about, after it was
+    /// read. Only SQL statements change rows.
+    RowChanged(usize),
     EmptyTransaction,
     TransactionTooLarge,
     /// A shard that the transaction needs has stopped, so it was called off.
@@ -320,6 +331,9 @@ impl fmt::Display for Reject {
             Self::LimitExceeded(a) => write!(f, "account {a} would exceed its balance limit"),
             Self::BalanceOverflow(a) => write!(f, "the balance of account {a} would overflow"),
             Self::AlreadyExists(index) => write!(f, "change {index} was already made"),
+            Self::RowChanged(index) => {
+                write!(f, "the row of change {index} has changed in the meantime")
+            }
             Self::EmptyTransaction => write!(f, "the transaction is empty"),
             Self::TransactionTooLarge => write!(f, "the transaction is too large"),
             Self::ShardUnavailable(s) => write!(f, "shard {} is unavailable", s.0),

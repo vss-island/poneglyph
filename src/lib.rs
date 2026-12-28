@@ -6,6 +6,7 @@ mod cluster;
 mod entry;
 mod ledger;
 mod log;
+mod old_rows;
 mod question;
 mod record;
 mod server;
