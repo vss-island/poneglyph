@@ -48,10 +48,9 @@ COMMIT;
 ```
 
 - **If the first `UPDATE` changes no row, Alice has too little.** Then send `ROLLBACK`. The condition still
-  holds at the `COMMIT`, because that fails if somebody has changed the row in the meantime. A `SELECT` before
-  the payment doesn't give you that.
-- **If `COMMIT` fails with 40001,** another payment has changed one of the accounts. Send the whole
-  transaction again.
+  holds at the `COMMIT`, because it is checked there again. A `SELECT` before the payment doesn't give you that.
+- **If `COMMIT` fails with 40001,** another payment has just spent Alice's money. Send the whole transaction again,
+  and the `UPDATE` will tell you. Payments that only meet at the same account don't fail.
 - **The id of the payment comes from your application.** After a lost connection, look for it in `payments` to
   know whether the payment was made. If you send it all again anyway, it can't be made twice, because `COMMIT` fails
   with 23505.
@@ -165,10 +164,9 @@ On one machine with 4 CPUs, a backup of 496 MiB took one second.
 ## Speed
 
 Payments are still slower than in Postgres 16 with the same durability. On one machine with 4 CPUs and 32 or 128
-clients, Postgres posts two to four times as many per second, and up to thirty times as many if many large
-transactions change the same accounts. [docs/benchmarks.md](docs/benchmarks.md) has the numbers and the reasons, and `cargo
-bench` measures them again. What would help most is to
-make changes on the shard, without reading the row first.
+clients, Postgres posts two to four times as many per second, and up to seven times as many in large transactions.
+If most payments change the same few accounts, both are about equally fast.
+[docs/benchmarks.md](docs/benchmarks.md) has the numbers and the reasons, and `cargo bench` measures them again.
 
 ## What it guarantees
 
@@ -178,8 +176,8 @@ make changes on the shard, without reading the row first.
 - **A `SELECT` sees one instant,** on all shards and in all of its tables. It sees every transaction
   that was confirmed before it was sent. So if payments only move money, the sum of all balances never changes, no
   matter how many payments are being made.
-- **Changes don't get lost.** If two transactions change the same row, the second one fails or runs again
-  with the new row.
+- **Changes don't get lost.** If two transactions change the same row, the second one changes what the first
+  one has made of it, or fails.
 - **A primary key is there once** in the whole database, so a request with an id of its own can't
   happen twice.
 - **Damaged data is refused, never used.**
@@ -223,10 +221,17 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
   those values are read. So follow ids where you can:
   `orders JOIN payments ON payments.id = orders.payment WHERE orders.id = 7` reads two rows.
 - **`UPDATE … FROM` and `DELETE … USING`** don't exist yet.
-- **A changed row can make `COMMIT` fail.** If somebody else changes a row after your transaction has
-  updated or deleted it and before its `COMMIT`, then `COMMIT` fails with the error 40001 and writes
-  nothing. Run the whole transaction again. In Postgres the second transaction would have waited
-  instead. An `UPDATE` or `DELETE` without `BEGIN` tries again by itself, for up to 10 seconds.
+- **An `UPDATE` or `DELETE` runs twice.** First it tells you how many rows it has found. At the `COMMIT` each of
+  these rows is changed again, as it is then. So others can change the same rows in between, and nobody waits.
+- **`COMMIT` fails with the error 40001** and writes nothing if that isn't what you were told. Then run the
+  whole transaction again. It happens if somebody else has changed a row in between, and
+  - the row doesn't match the `WHERE` any more, is gone, or can't be changed like this any more,
+  - or your transaction has seen the new row, through `RETURNING` or by reading it after the change,
+  - or it has changed the primary key of the row, or deleted the row and made a new one with that key,
+  - or it has very long or very many `UPDATE`s, with more than 64 KiB for one or 4 MiB of work for all.
+
+  In Postgres the second transaction would have waited instead. An `UPDATE` or `DELETE` without `BEGIN` tries
+  again by itself, for up to 10 seconds.
 - **A transaction sees its own changes.** But reading a table after `ON CONFLICT DO NOTHING` in the same
   transaction is an error, and so is using a table that the transaction has created.
 - Anything else that isn't supported is an error too, and never ignored.
@@ -336,8 +341,8 @@ on the node that got the query. If the conditions name the columns that decide t
 - Several statements in one message are one transaction, as in Postgres, except that a
   `CREATE TABLE` at the start takes effect at once. Statements that a driver sends in a pipeline
   without `BEGIN` commit one by one.
-- Many transactions that change the same row at the same time get in each other's way, because only one of
-  them can win and the others have to start again.
+- Transactions across shards that change the same row are made one after another, because each keeps the row until all of
+  its shards have agreed.
 - The number of shards is fixed when a database is created.
 - A transaction across shards needs two disk syncs, one after another, before the caller gets its
   answer. Within a shard it needs one.

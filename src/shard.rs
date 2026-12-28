@@ -53,10 +53,10 @@
 //!
 //! - A participant that already holds its part votes yes again.
 //! - A `Prepare` that arrives after its attempt has ended makes a new hold only if the attempt was
-//!   aborted, because otherwise its writes are there already. The participant then asks about it
-//!   like about any other. A row that the attempt made can be gone again, though. So an attempt to
-//!   make a row must have started after the last deletion of a row with that key. If it hasn't, it
-//!   has to start again, which does nothing if it has ended.
+//!   aborted. The participant then asks about it like about any other. If the attempt was posted, the
+//!   participant remembers that and does nothing. It must not go by its rows, because the one that the
+//!   attempt made can be gone again, and an amount could be added to a row twice. For attempts from
+//!   so long ago that it doesn't remember, it votes "start again", which does nothing if they have ended.
 //! - Only the coordinator's log says what the outcome is, and it never changes.
 //!
 //! # Refusals
@@ -64,6 +64,13 @@
 //! A client can see a row before the row's shard has heard that it was committed. So a write of a row
 //! that a transaction holds waits for the end of the hold, and only then can it be refused because the
 //! row isn't what it expects.
+//!
+//! # Updates
+//!
+//! A [`Write::Update`] says how to change a row instead of what comes out. The shard works that out
+//! when it holds or makes the change, from the row that is there then. So many transactions can
+//! change the same row one after another, and none of them has to start again because of the others. The
+//! hold and the log have only the result. If an attempt starts again, so does this.
 //!
 //! # Reads
 //!
@@ -99,9 +106,9 @@ use serde::{Deserialize, Serialize};
 use crate::log::{Log, LogIdentity, LogPosition, MAX_PAYLOAD};
 use crate::pace::Pace;
 use crate::record::{Attempt, Entry, Key, Lsn, Record};
-use crate::state::{Checked, Hold, Problem, State};
+use crate::state::{Checked, HasPosted, Hold, Part, Problem, State};
 use crate::storage::{Directory, Storage, StorageError};
-use crate::types::{CommitReceipt, Duplicate, Reject, RowKey, ShardId, Transaction, Write};
+use crate::types::{CommitReceipt, Duplicate, Reject, RowKey, ShardId, Steps, Transaction, Write};
 
 /// The most bytes that the writes of one transaction can take. A shard's part must fit in one
 /// record, next to a list of up to 65,534 participants.
@@ -124,9 +131,6 @@ pub(crate) const READING_TIME: Duration = Duration::from_micros(250);
 
 pub(crate) type CommitResult = Result<CommitReceipt, Reject>;
 
-/// A shard's part of a transaction: writes with their index in the whole.
-type Part = Vec<(usize, Write)>;
-
 /// Yes if there are no duplicates. Otherwise why the shard can't hold its part.
 type Vote = Result<Checked, No>;
 
@@ -143,6 +147,24 @@ pub(crate) struct Prepared {
     /// When the coordinator started the attempt, by its clock.
     prepared_at: u64,
     part: Part,
+    /// What the updates in the part do.
+    steps: Steps,
+}
+
+impl Prepared {
+    /// `steps` can have others than those that the part needs.
+    fn new(prepared_at: u64, part: Part, steps: &Steps) -> Self {
+        let needed = part.iter().flat_map(|(_, write)| match write {
+            Write::Update { steps, .. } => &steps[..],
+            _ => &[],
+        });
+        let step = |number: &u32| Some((*number, steps.get(number)?.clone()));
+        Self {
+            prepared_at,
+            steps: needed.filter_map(step).collect(),
+            part,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -303,6 +325,7 @@ struct Pending<T> {
     reply_to: T,
     /// The writes that are still to be made.
     writes: Part,
+    steps: Steps,
     duplicates: Vec<Duplicate>,
     /// Writes that appear twice in the transaction, with the index of the first one.
     repeated: Vec<(usize, usize)>,
@@ -362,7 +385,8 @@ impl<T> Pending<T> {
                 if transaction.must_be_new.contains(&index) {
                     refused = refused.or(Some(Reject::AlreadyExists(index)));
                 } else if match (&transaction.writes[*earlier], write) {
-                    (Write::ChangeRow { .. }, _) | (_, Write::ChangeRow { .. }) => false,
+                    (Write::ChangeRow { .. } | Write::Update { .. }, _)
+                    | (_, Write::ChangeRow { .. } | Write::Update { .. }) => false,
                     (_, Write::InsertRow { .. }) => true,
                     (earlier, write) => earlier == write,
                 } {
@@ -384,6 +408,7 @@ impl<T> Pending<T> {
             duplicates: Vec::new(),
             repeated,
             must_be_new: transaction.must_be_new,
+            steps: transaction.steps,
             votes: Votes::default(),
             sent_back: 0,
         })
@@ -702,12 +727,14 @@ impl<S: Storage, T> Shard<S, T> {
 
     /// Checks this shard's part and asks the others to check theirs.
     fn start(&mut self, mut pending: Pending<T>) -> Result<(), StorageError> {
-        let (own_part, others, checked) = loop {
+        let (writes, others, checked) = loop {
             let mut parts = pending.parts(self.shard_count);
             let own_part = parts.remove(&self.id).unwrap_or_default();
-            let wait_for = match self.state.check(&own_part)? {
-                Ok(checked) if checked.duplicates.is_empty() => break (own_part, parts, checked),
-                Ok(checked) => {
+            let wait_for = match self.state.check(&own_part, &pending.steps)? {
+                Ok((checked, writes)) if checked.duplicates.is_empty() => {
+                    break (writes, parts, checked);
+                }
+                Ok((checked, _)) => {
                     if let Err(reject) = pending.leave_out(checked.duplicates) {
                         self.finish(pending, Err(reject));
                         return Ok(());
@@ -734,7 +761,6 @@ impl<S: Storage, T> Shard<S, T> {
             self.finish(pending, Ok(None));
             return Ok(());
         }
-        let writes = own_part.into_iter().map(|(_, w)| w).collect();
         if others.is_empty() {
             let (_, posted_at) = self.write(Record::Applied { writes })?;
             self.finish(pending, Ok(Some(posted_at)));
@@ -753,7 +779,7 @@ impl<S: Storage, T> Shard<S, T> {
         let participants = others.keys().copied().collect();
         let (hold, prepared_at) = self.hold_own(participants, writes)?;
         for (shard, part) in others {
-            let prepared = Prepared { prepared_at, part };
+            let prepared = Prepared::new(prepared_at, part, &pending.steps);
             self.send(shard, PeerMessage::Prepare { hold, prepared });
         }
         self.pending.insert(hold, pending);
@@ -819,23 +845,23 @@ impl<S: Storage, T> Shard<S, T> {
         let vote = if self.state.hold(attempt).is_some() {
             Ok(Checked::default())
         } else {
-            match self.state.check(&prepared.part)? {
-                // The attempt may have been posted long ago, and its rows deleted since. The next
-                // one will be later than that.
-                Ok(checked)
-                    if checked.duplicates.is_empty()
-                        && self
-                            .state
-                            .may_be_deleted_since(&prepared.part, prepared.prepared_at) =>
-                {
-                    Err(No::StartAgain)
+            match self.state.has_posted(attempt, prepared.prepared_at) {
+                HasPosted::Yes => return Ok(()), // Its coordinator has decided long ago.
+                HasPosted::No => {}
+                // The next attempt will be later than what this shard remembers.
+                HasPosted::Unknown => {
+                    let (hold, vote) = (attempt.number, Err(No::StartAgain));
+                    self.send(attempt.coordinator, PeerMessage::Vote { hold, vote });
+                    return Ok(());
                 }
-                Ok(checked) => {
+            }
+            match self.state.check(&prepared.part, &prepared.steps)? {
+                Ok((checked, writes)) => {
                     if checked.duplicates.is_empty() {
                         self.write(Record::Held {
                             attempt,
                             prepared_at: prepared.prepared_at,
-                            writes: prepared.part.into_iter().map(|(_, w)| w).collect(),
+                            writes,
                         })?;
                     }
                     Ok(checked)
@@ -907,8 +933,11 @@ impl<S: Storage, T> Shard<S, T> {
             let pending = &self.pending[&hold];
             let mut parts = pending.parts(self.shard_count);
             parts.retain(|shard, _| pending.votes.missing.contains(shard));
-            for (shard, part) in parts {
-                let prepared = Prepared { prepared_at, part };
+            let prepared = parts.into_iter().map(|(shard, part)| {
+                let prepared = Prepared::new(prepared_at, part, &pending.steps);
+                (shard, prepared)
+            });
+            for (shard, prepared) in prepared.collect::<Vec<_>>() {
                 self.send(shard, PeerMessage::Prepare { hold, prepared });
             }
         }

@@ -45,12 +45,15 @@ impl Key {
 impl Write {
     pub fn key(&self) -> Key {
         match self {
-            Self::InsertRow { key, .. } | Self::ChangeRow { key, .. } => Key::Row(key.clone()),
+            Self::InsertRow { key, .. }
+            | Self::ChangeRow { key, .. }
+            | Self::Update { key, .. } => Key::Row(key.clone()),
             Self::CreateTable { name, .. } => Key::Table(name.clone()),
         }
     }
 
-    /// The bytes that the write takes in a record.
+    /// The bytes that the write takes in a record. For a [`Write::Update`], which is never in one, only
+    /// about what it takes in a message.
     pub fn encoded_len(&self) -> usize {
         1 + match self {
             Self::InsertRow { key, value } => 14 + key.key.len() + value.len(),
@@ -62,6 +65,7 @@ impl Write {
                 let value = value.as_ref().map_or(0, |value| 4 + value.len());
                 12 + key.key.len() + expected.map_or(0, |_| 8) + value
             }
+            Self::Update { key, steps } => 14 + key.key.len() + 4 * steps.len(),
             Self::CreateTable { name, definition } => 8 + name.len() + definition.len(),
         }
     }
@@ -284,6 +288,7 @@ pub(crate) fn put_writes(out: &mut Vec<u8>, writes: &[Write]) {
                 put_bytes(out, name.as_bytes());
                 put_bytes(out, definition);
             }
+            Write::Update { .. } => unreachable!("the shard has worked it out"),
             Write::ChangeRow {
                 key,
                 expected,

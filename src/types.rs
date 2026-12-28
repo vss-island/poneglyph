@@ -1,6 +1,7 @@
 //! The vocabulary that everything else shares: shards, rows, transactions and the reasons a request can
 //! fail.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
@@ -8,6 +9,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::sql::change::Step;
 use crate::store::Direction;
 
 /// Identifies one shard. The number of shards is fixed when a database is created.
@@ -64,6 +66,15 @@ pub(crate) enum Write {
         /// `None` if there is no row afterwards.
         value: Option<Arc<[u8]>>,
     },
+    /// Changes the row that is there at the commit, whichever version that is. The shard turns this into a
+    /// [`Self::ChangeRow`] before it writes or holds anything, so no log ever has it. Fails if a step
+    /// doesn't apply to the row any more, or if there is no row.
+    Update {
+        key: RowKey,
+        /// What to do with the row, one after another. The numbers are those in
+        /// [`Transaction::steps`].
+        steps: Vec<u32>,
+    },
     /// Shard 0 keeps all tables, and numbers them from 0 in the order they were made.
     CreateTable {
         name: Arc<str>,
@@ -71,14 +82,18 @@ pub(crate) enum Write {
     },
 }
 
+/// What the [`Write::Update`]s of a transaction do. Many rows can share a step.
+pub(crate) type Steps = BTreeMap<u32, Arc<Step>>;
+
 /// Changes that all take effect at the same moment, or not at all.
 ///
 /// The writes are checked in their order, and the first one with a problem is the reason for a refusal.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Transaction {
     pub(crate) writes: Vec<Write>,
     /// The writes with these indexes must be new. A duplicate rejects the transaction.
     pub(crate) must_be_new: std::collections::BTreeSet<usize>,
+    pub(crate) steps: Steps,
     /// The transaction gets a later time than this one. [`crate::ledger::Ledger`] fills it in.
     pub(crate) after: u64,
 }

@@ -1,14 +1,25 @@
 //! UPDATE and DELETE, and the rows that a transaction has changed so far.
 //!
-//! A statement first reads the rows that it changes. Each write then says which version of the row
-//! it is about, and the shards refuse the transaction if there is another one by the time it
-//! commits.
+//! A statement first reads the rows that it changes, because the client wants to know how many there
+//! are. At the commit, the shards do the same again with the rows that are there then. So the
+//! transaction has the same effect as if all its statements had run at that moment, and changes of
+//! others in the meantime do no harm. If a row doesn't meet the condition any more, the client has heard
+//! a wrong number of rows, and the transaction is refused.
+//!
+//! That is only right as long as the client knows nothing else about the new rows. Once a statement has
+//! returned them or could have, the write says which version of the row it is about, and is refused
+//! if there is another one.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use super::catalog::{Table, TableId};
+use serde::{Deserialize, Serialize};
+
+use super::catalog::{Table, TableId, decode_row, encode_row};
 use super::error::SqlError;
+use super::expr::Expr;
+use super::memory::size_of_values;
 use super::plan::{Change, MAX_CHANGED};
 use super::select;
 use super::value::Value;
@@ -59,24 +70,188 @@ pub(crate) fn find(
     found.collect()
 }
 
+/// What an UPDATE or DELETE does to each of its rows.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Step {
+    table: Arc<Table>,
+    filter: Option<Expr>,
+    /// The columns that it sets, or `None` if it deletes the row.
+    set: Option<Vec<(usize, Expr)>>,
+}
+
+impl Step {
+    /// `None` if it can move a row to another key, which a shard can't do alone.
+    pub fn new(change: &Change, params: &[Value], now: &Value) -> Option<Self> {
+        let table = &change.table;
+        let set = match &change.set {
+            None => None,
+            Some(targets) if targets.iter().any(|index| table.key.contains(index)) => return None,
+            Some(targets) => {
+                let values = change.rows.output[table.columns.len() + 1..]
+                    .iter()
+                    .cloned();
+                Some(targets.iter().copied().zip(values).collect::<Vec<_>>())
+            }
+        };
+        let mut step = Self {
+            table: table.clone(),
+            filter: change.rows.filter.clone(),
+            set,
+        };
+        let values = step.set.iter_mut().flatten().map(|(_, value)| value);
+        for expr in step.filter.iter_mut().chain(values) {
+            expr.fill(params, now);
+        }
+        Some(step)
+    }
+
+    /// The bytes that it takes in a message, or `None` if it is too large to send along.
+    pub fn len(&self) -> Option<usize> {
+        let len = postcard::to_stdvec(self).ok()?.len();
+        (len <= MAX_STEP).then_some(len)
+    }
+
+    /// Adds these amounts to whole numbers in a row, if one of them isn't less than a limit.
+    #[cfg(test)]
+    pub fn adding(columns: usize, amounts: &[(usize, i64)], at_least: (usize, i64)) -> Self {
+        use super::expr::{ArithOp, CompareOp};
+        use super::value::Type::Int8;
+        let number = |n| Box::new(Expr::Const(Value::Int(n)));
+        let column = |index| Box::new(Expr::Column(index));
+        let sum = |index, n| Expr::Arith(ArithOp::Add, column(index), number(n), Int8);
+        let set = amounts.iter().map(|(index, n)| (*index, sum(*index, *n)));
+        let (index, limit) = at_least;
+        let filter = Expr::Compare(CompareOp::GreaterOrEqual, column(index), number(limit));
+        Self {
+            table: Arc::new(Table::of_numbers(4, columns)),
+            filter: Some(filter),
+            set: Some(set.collect()),
+        }
+    }
+
+    /// The new values of a row, or `None` within if the row goes away. `None` if the change is not
+    /// about this row or would fail.
+    fn apply(&self, old: &[Value], posted_at: Option<u64>) -> Option<Option<Vec<Value>>> {
+        let row = |index: usize| match old.get(index) {
+            Some(value) => value.clone(),
+            None => posted_at.map_or(Value::Null, |at| Value::Int(at as i64)),
+        };
+        if let Some(filter) = &self.filter
+            && !filter.holds(&row).ok()?
+        {
+            return None;
+        }
+        let Some(set) = &self.set else {
+            return Some(None);
+        };
+        let mut new = old.to_vec();
+        for (index, value) in set {
+            new[*index] = self.table.check(*index, value.eval(&row).ok()?).ok()?;
+        }
+        Some(Some(new))
+    }
+}
+
+/// Changes a stored row in several steps, and returns its new stored form, or `None` within if it
+/// is deleted. Returns `None` if not all of the steps can be made.
+///
+/// Shards call this, so it must not take long and must not panic.
+pub(crate) fn work_out<'a>(
+    steps: impl Iterator<Item = Option<&'a Step>>,
+    stored: &[u8],
+    posted_at: u64,
+) -> Option<Option<Arc<[u8]>>> {
+    let work = || {
+        let mut posted_at = Some(posted_at);
+        let mut row: Option<Vec<Value>> = None;
+        let mut done = 0;
+        for step in steps {
+            let step = step?;
+            let old = match row.take() {
+                Some(row) => row,
+                // Only the first step sees the time. After that, the row is the transaction's own.
+                None => decode_row(stored, step.table.columns.len())?,
+            };
+            match step.apply(&old, posted_at.take())? {
+                Some(new) => {
+                    // The row can be much larger than when the transaction read it.
+                    done += size_of_values(&new);
+                    if done > MAX_WORK {
+                        return None;
+                    }
+                    row = Some(new);
+                }
+                // Nothing can change a deleted row, so this was the last step.
+                None => return Some(None),
+            }
+        }
+        Some(Some(encode_row(&row?)))
+    };
+    // The client can still find out what is wrong by running the statement again.
+    catch_unwind(AssertUnwindSafe(work)).ok().flatten()
+}
+
+/// The most bytes that a [`Step`] can take in a message.
+const MAX_STEP: usize = 64 << 10;
+
+/// The most work that a transaction can leave to the shards, as the bytes of the steps and rows that
+/// they have to go through. More than that would hold up others.
+const MAX_WORK: usize = 4 << 20;
+
 /// The rows of ordinary tables that a transaction has written and not committed yet.
 #[derive(Default)]
-pub(crate) struct OwnRows(BTreeMap<RowKey, OwnRow>);
+pub(crate) struct OwnRows {
+    rows: BTreeMap<RowKey, OwnRow>,
+    /// The open rows that the current statement has looked at.
+    looked_at: Mutex<Vec<RowKey>>,
+    /// How much work it has left to the shards so far, see [`MAX_WORK`].
+    work: usize,
+}
 
 pub(crate) struct OwnRow {
     /// The place of its write in the transaction.
     pub write: usize,
     /// The stored form of the row as it is now, or `None` if it is deleted.
     pub value: Option<Arc<[u8]>>,
+    /// If its write is a [`Write::Update`], when the version was posted that `value` comes from. The
+    /// shard will change whichever version it has, so the client must not get to know this one.
+    ///
+    /// [`Write::Update`]: crate::types::Write::Update
+    pub open: Option<u64>,
 }
 
 impl OwnRows {
     pub fn get(&self, key: &RowKey) -> Option<&OwnRow> {
-        self.0.get(key)
+        self.rows.get(key)
     }
 
     pub fn put(&mut self, key: RowKey, row: OwnRow) {
-        self.0.insert(key, row);
+        self.rows.insert(key, row);
+    }
+
+    /// Notes that a statement has used the contents of a row.
+    pub fn look_at(&self, key: &RowKey, row: &OwnRow) {
+        if row.open.is_some() {
+            let looked_at = self.looked_at.lock();
+            let mut looked_at = looked_at.unwrap_or_else(PoisonError::into_inner);
+            looked_at.push(key.clone());
+        }
+    }
+
+    /// The open rows that were looked at since the last call.
+    pub fn take_looked_at(&mut self) -> HashSet<RowKey> {
+        let looked_at = self.looked_at.get_mut();
+        let looked_at = looked_at.unwrap_or_else(PoisonError::into_inner);
+        looked_at.drain(..).collect()
+    }
+
+    /// Whether a shard can do this much more at the commit. If so, that counts.
+    pub fn leave_to_shard(&mut self, work: usize) -> bool {
+        let fits = self.work + work <= MAX_WORK;
+        if fits {
+            self.work += work;
+        }
+        fits
     }
 
     /// The rows of one table whose keys are in a range, and only those at `place` if it is given.
@@ -93,12 +268,12 @@ impl OwnRows {
         };
         let rows = match (table.id, place) {
             (TableId::User(number), None) => Some(
-                self.0
+                self.rows
                     .range(first(number, 0, &[])..first(number + 1, 0, &[])),
             ),
             // There can be many small ranges.
             (TableId::User(number), Some(place)) => {
-                Some(self.0.range(first(number, place, &range.start)..))
+                Some(self.rows.range(first(number, place, &range.start)..))
             }
             _ => None,
         };

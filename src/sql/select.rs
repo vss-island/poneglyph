@@ -11,8 +11,6 @@ use bigdecimal::BigDecimal;
 use serde::{Deserialize, Serialize};
 
 use super::bind::{Aggregate, AggregateKind};
-#[cfg(test)]
-use super::catalog::Column;
 use super::catalog::{Table, TableId, decode_row, place_of};
 use super::change::OwnRows;
 use super::error::{SqlError, code};
@@ -222,6 +220,7 @@ pub(super) fn fetch(
         if let Access::Row(key) = &access
             && let Some(row) = own.get(key)
         {
+            own.look_at(key, row);
             if let Some(value) = &row.value {
                 own_part.add_stored(table, value, None)?;
             }
@@ -237,6 +236,7 @@ pub(super) fn fetch(
             for (key, row) in own.of(table, place, range) {
                 let keys = hidden.entry(key.shard(count)).or_default();
                 keys.insert(key.key.clone());
+                own.look_at(key, row);
                 if let Some(value) = &row.value {
                     own_part.add_stored(table, value, None)?;
                 }
@@ -631,19 +631,12 @@ impl Scan {
         }
     }
 
-    /// A table with so many whole numbers in each row.
+    /// Reads a [`Table::of_numbers`].
     pub fn rows(number: u32, columns: usize, direction: Option<Direction>, at: u64) -> Self {
-        let column = |i| Column::new(&format!("c{i}"), Type::Int8);
-        let table = Table {
-            id: TableId::User(number),
-            name: "test".into(),
-            columns: (0..columns).map(column).collect(),
-            key: vec![0],
-            placed_by: None,
-        };
+        let table = Arc::new(Table::of_numbers(number, columns));
         Self {
             direction,
-            ..Self::all_columns(Arc::new(table), Access::Everything, at)
+            ..Self::all_columns(table, Access::Everything, at)
         }
     }
 }
