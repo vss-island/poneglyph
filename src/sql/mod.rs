@@ -10,7 +10,7 @@ pub(crate) mod error;
 mod expr;
 mod insert;
 mod plan;
-mod select;
+pub(crate) mod select;
 pub(crate) mod session;
 pub(crate) mod value;
 
@@ -18,8 +18,7 @@ use std::path::Path;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use crate::ledger::Ledger;
-use crate::record::TABLES_SHARD;
-use crate::shard::Scope;
+use crate::question::{Answer, Question};
 use crate::types::{Error, Reject};
 use catalog::{Catalog, Table};
 use error::{SqlError, code};
@@ -85,16 +84,14 @@ impl Database {
 }
 
 fn load_catalog(ledger: &Ledger) -> Result<Catalog, Error> {
-    let tables = ledger.read_all([TABLES_SHARD], &Scope::All, |state| {
-        let tables = state.tables().iter().zip(0..);
-        let tables = tables.map(|(t, number)| {
-            Table::decode(number, &t.name, &t.definition).ok_or_else(|| t.name.clone())
-        });
-        tables.collect::<Result<Vec<_>, _>>()
-    })?;
-    let tables = tables.into_iter().collect::<Result<Vec<_>, _>>();
-    let tables = tables.map_err(|name| Error::UnknownTableFormat(name.to_string()))?;
-    Ok(Catalog::new(tables.into_iter().flatten()))
+    let Answer::Tables(tables) = ledger.ask(Question::Tables)? else {
+        unreachable!("it asked for tables");
+    };
+    let tables = tables.iter().zip(0..).map(|(t, number)| {
+        Table::decode(number, &t.name, &t.definition)
+            .ok_or_else(|| Error::UnknownTableFormat(t.name.to_string()))
+    });
+    Ok(Catalog::new(tables.collect::<Result<Vec<_>, _>>()?))
 }
 
 /// Translates an error from committing. Errors about one write are translated by `session`, which

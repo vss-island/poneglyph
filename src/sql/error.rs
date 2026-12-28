@@ -1,6 +1,9 @@
 //! Errors as Postgres clients expect them: a five-letter SQLSTATE code and a message.
 
+use std::borrow::Cow;
 use std::fmt;
+
+use serde::{Deserialize, Serialize};
 
 use crate::storage::StorageError;
 
@@ -49,18 +52,18 @@ pub(crate) mod code {
 }
 
 /// Why a SQL statement failed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SqlError {
     /// The SQLSTATE code.
-    pub code: &'static str,
+    pub code: Cow<'static, str>,
     pub message: String,
-    pub hint: Option<&'static str>,
+    pub hint: Option<Cow<'static, str>>,
 }
 
 impl SqlError {
     pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
-            code,
+            code: code.into(),
             message: message.into(),
             hint: None,
         }
@@ -71,7 +74,7 @@ impl SqlError {
     }
 
     pub(crate) fn hint(mut self, hint: &'static str) -> Self {
-        self.hint = Some(hint);
+        self.hint = Some(hint.into());
         self
     }
 }

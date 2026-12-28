@@ -5,6 +5,7 @@ mod actor;
 mod entry;
 mod ledger;
 mod log;
+mod question;
 mod record;
 mod server;
 mod shard;

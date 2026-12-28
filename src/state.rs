@@ -21,6 +21,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map, hash_map};
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use crate::entry::{self, HistoryEntry, Place};
 use crate::log::{LogIdentity, LogPosition, Replay};
 use crate::record::{
@@ -78,7 +80,7 @@ pub(crate) struct Row {
 }
 
 /// A table definition. Its position in [`State::tables`] is its number.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Table {
     pub name: Arc<str>,
     pub definition: Arc<[u8]>,

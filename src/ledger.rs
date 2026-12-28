@@ -8,7 +8,8 @@ use std::sync::mpsc::channel;
 
 use crate::actor::{ActorSystem, ReplyTo};
 use crate::log::{FILE_HEADER_LEN, Log, LogIdentity};
-use crate::shard::{Input, Scope, Shard, recover_all};
+use crate::question::{Answer, Question};
+use crate::shard::{Input, Shard, recover_all};
 use crate::state::State;
 use crate::storage::{FsDirectory, StorageError, sync_dir};
 use crate::types::{
@@ -243,9 +244,10 @@ impl Ledger {
 
     /// An account with its balance, which includes every transfer confirmed before this call.
     pub fn account(&self, id: AccountId) -> Result<Option<AccountBalance>, Error> {
-        self.read(self.shard_of(id), Scope::Account(id), move |state| {
-            Ok(state.account(id).copied())
-        })
+        match self.ask(Question::Account(id))? {
+            Answer::Account(account) => Ok(account),
+            other => unreachable!("{other:?} is not about an account"),
+        }
     }
 
     /// What an account had received and spent at a time in the past, in nanoseconds since the Unix
@@ -254,47 +256,70 @@ impl Ledger {
     /// This is one lookup, however long the account's history is. The answer for a time in the past
     /// never changes.
     pub fn totals_at(&self, id: AccountId, at: u64) -> Result<Option<Totals>, Error> {
-        self.read(self.shard_of(id), Scope::Past(id, at), move |state| {
-            state.totals_at(id, at)
-        })
+        match self.ask(Question::TotalsAt(id, at))? {
+            Answer::TotalsAt(totals) => Ok(totals),
+            other => unreachable!("{other:?} is not about the past"),
+        }
     }
 
     pub fn posted_transfer(&self, id: TransferId) -> Result<Option<PostedTransfer>, Error> {
-        let shard = id.shard(self.shard_count());
-        self.read(shard, Scope::Transfer(id), move |state| state.transfer(id))
+        match self.ask(Question::Transfer(id))? {
+            Answer::Transfer(transfer) => Ok(transfer),
+            other => unreachable!("{other:?} is not about a transfer"),
+        }
     }
 
     /// Totals for one shard as it is now. Summaries of different shards are not taken at the same
     /// instant, so they only add up while no transaction across shards is running.
     pub fn summary(&self, shard: ShardId) -> Result<ShardSummary, Error> {
-        self.read(shard, Scope::Unsettled, |state| Ok(state.summary()))
-    }
-
-    /// Runs `f` on a shard's own thread.
-    fn read<R: Send + 'static>(
-        &self,
-        shard: ShardId,
-        scope: Scope,
-        f: impl FnOnce(&State) -> Result<R, StorageError> + Send + 'static,
-    ) -> Result<R, Error> {
         if shard.0 >= self.shard_count() {
             return Err(Reject::UnknownShard(shard).into());
         }
-        let (channel, replies) = channel();
-        let run = Box::new(move |state: Result<&State, ShardId>| {
-            let _ = channel.send(state.map(f));
-        });
-        self.actors.send(shard, Input::Read { scope, run });
-        match replies.recv() {
-            Ok(result) => {
-                let result = result.map_err(|stopped| self.unavailable(stopped))?;
-                result.map_err(|e| storage_error(&self.dir, shard, e))
-            }
-            Err(_) => Err(self.unavailable(shard)),
+        match self.ask_all([shard], &Question::Summary)?.pop() {
+            Some(Answer::Summary(summary)) => Ok(summary),
+            other => unreachable!("{other:?} is not a summary"),
         }
     }
 
-    /// The time of now for a [`Scope::Snapshot`] of all shards. It is not before anything that was
+    /// Asks the one shard that knows the answer.
+    pub(crate) fn ask(&self, question: Question) -> Result<Answer, Error> {
+        let shard = question.shard(self.shard_count());
+        let shard = shard.expect("only one shard has the answer");
+        let mut answers = self.ask_all([shard], &question)?;
+        Ok(answers.pop().expect("one answer per shard"))
+    }
+
+    /// Asks each of these shards at the same time. The answers come in any order.
+    pub(crate) fn ask_all(
+        &self,
+        shards: impl IntoIterator<Item = ShardId>,
+        question: &Question,
+    ) -> Result<Vec<Answer>, Error> {
+        let (channel, replies) = channel();
+        let mut waiting = BTreeSet::new();
+        for shard in shards {
+            waiting.insert(shard);
+            let (channel, asked) = (channel.clone(), question.clone());
+            let run = Box::new(move |state: Result<&State, ShardId>| {
+                let _ = channel.send((shard, state.map(|state| asked.answer(state))));
+            });
+            let scope = question.scope();
+            self.actors.send(shard, Input::Read { scope, run });
+        }
+        drop(channel);
+        let mut answers = Vec::new();
+        for (shard, result) in replies {
+            waiting.remove(&shard);
+            let result = result.map_err(|stopped| self.unavailable(stopped))?;
+            answers.push(result.map_err(|e| storage_error(&self.dir, shard, e))?);
+        }
+        match waiting.first() {
+            Some(shard) => Err(self.unavailable(*shard)),
+            None => Ok(answers),
+        }
+    }
+
+    /// The time of now for a snapshot of all shards. It is not before anything that was
     /// confirmed until now.
     pub(crate) fn snapshot(&self) -> Result<u64, Error> {
         let (channel, replies) = channel();
@@ -315,36 +340,6 @@ impl Ledger {
         match waiting.first() {
             Some(shard) => Err(self.unavailable(*shard)),
             None => Ok(latest),
-        }
-    }
-
-    /// Runs `f` on each of these shards at the same time.
-    pub(crate) fn read_all<R: Send + 'static>(
-        &self,
-        shards: impl IntoIterator<Item = ShardId>,
-        scope: &Scope,
-        f: impl Fn(&State) -> R + Clone + Send + 'static,
-    ) -> Result<Vec<R>, Error> {
-        let (channel, replies) = channel();
-        let mut waiting = BTreeSet::new();
-        for shard in shards {
-            waiting.insert(shard);
-            let (channel, f) = (channel.clone(), f.clone());
-            let run = Box::new(move |state: Result<&State, ShardId>| {
-                let _ = channel.send((shard, state.map(f)));
-            });
-            let scope = scope.clone();
-            self.actors.send(shard, Input::Read { scope, run });
-        }
-        drop(channel);
-        let mut results = Vec::new();
-        for (shard, result) in replies {
-            waiting.remove(&shard);
-            results.push(result.map_err(|stopped| self.unavailable(stopped))?);
-        }
-        match waiting.first() {
-            Some(shard) => Err(self.unavailable(*shard)),
-            None => Ok(results),
         }
     }
 

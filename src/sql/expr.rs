@@ -3,13 +3,14 @@
 use std::cmp::Ordering;
 
 use bigdecimal::{BigDecimal, RoundingMode, Zero};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::error::{SqlError, code};
 use super::value::{MAX_SCALE, Type, Value, check_numeric, integer};
 use crate::types::{AccountId, TransferId};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Expr {
     Const(Value),
     /// A statement parameter, from 0. [`Expr::fill`] replaces it before anything is computed.
@@ -41,7 +42,7 @@ pub(crate) enum Expr {
     Call(Function, Vec<Expr>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ArithOp {
     Add,
     Subtract,
@@ -50,7 +51,7 @@ pub(crate) enum ArithOp {
     Modulo,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum CompareOp {
     Equal,
     NotEqual,
@@ -73,7 +74,7 @@ impl CompareOp {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Function {
     /// The start of the transaction. [`Expr::fill`] replaces it.
     Now,

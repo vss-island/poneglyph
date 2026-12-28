@@ -7,6 +7,7 @@
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use sqlparser::ast::{
     self, ColumnOption, Expr as Ast, Ident, SelectItem, SetExpr, Statement as Sql, TableConstraint,
     TableFactor, TransactionAccessMode, TransactionIsolationLevel, TransactionMode,
@@ -47,13 +48,13 @@ pub(crate) enum Plan {
 }
 
 /// A column of a result.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputColumn {
     pub name: String,
     pub ty: Type,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Select {
     pub table: Option<Arc<Table>>,
     pub filter: Option<Expr>,
@@ -67,20 +68,20 @@ pub(crate) struct Select {
     pub offset: Option<Expr>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct GroupPlan {
     pub keys: Vec<Expr>,
     pub aggregates: Vec<Aggregate>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Order {
     pub by: SortKey,
     pub descending: bool,
     pub nulls_first: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum SortKey {
     /// A column of the result. It isn't computed again, because `uuidv7()` would differ.
     Output(usize),
