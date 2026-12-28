@@ -12,6 +12,7 @@ pub(crate) mod code {
     pub const TOO_LONG: &str = "22001";
     pub const INVALID_TEXT: &str = "22P02";
     pub const INVALID_DATETIME: &str = "22007";
+    pub const DATETIME_OUT_OF_RANGE: &str = "22008";
     pub const INVALID_LIMIT: &str = "2201W";
     pub const INVALID_BINARY: &str = "22P03";
     pub const INVALID_PARAMETER: &str = "22023";

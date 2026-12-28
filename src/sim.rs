@@ -888,7 +888,11 @@ impl Cluster {
 fn random_crashes_never_lose_or_repeat_a_transfer() {
     let (mut acknowledged, mut cross_shard, mut rejected, mut crashes) = (0, 0, 0, 0);
     let (mut several, mut reads, mut rows, mut runs) = (0, 0, 0, 0);
-    for seed in 0..400 {
+    // The same variables as in `tests/common`
+    let number = |name| std::env::var(name).ok().map(|n| n.parse::<u64>().unwrap());
+    let first = number("PONEGLYPH_TEST_SEED").unwrap_or(0);
+    let count = 400 * number("PONEGLYPH_TEST_SCALE").unwrap_or(1);
+    for seed in first..first + count {
         let shards = 1 + seed as usize % 4;
         println!("seed {seed}"); // Shown only if the test fails.
         // From a few transfers to a few hundred.

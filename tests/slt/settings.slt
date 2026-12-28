@@ -1,0 +1,114 @@
+# Settings that drivers send when they connect, and things that a client can ask about itself.
+statement ok
+SET client_encoding = 'UTF8'
+
+statement ok
+SET client_encoding TO 'unicode'
+
+statement ok
+SET NAMES 'utf8'
+
+statement ok
+SET DateStyle = 'ISO'
+
+statement ok
+SET standard_conforming_strings = on
+
+statement ok
+SET extra_float_digits = 3
+
+statement ok
+SET application_name = 'x'
+
+statement ok
+SET TIME ZONE 'UTC'
+
+statement ok
+SET timezone = 'UTC'
+
+query ?
+SHOW timezone
+----
+UTC
+
+query ?
+SHOW TIME ZONE
+----
+UTC
+
+query ?
+SHOW client_encoding
+----
+UTF8
+
+query ?
+SHOW server_encoding
+----
+UTF8
+
+query ?
+SHOW standard_conforming_strings
+----
+on
+
+query ?
+SHOW integer_datetimes
+----
+on
+
+query ?
+SHOW transaction_isolation
+----
+"read committed"
+
+query ?
+SHOW DateStyle
+----
+"ISO, MDY"
+
+statement error (42704)
+SHOW nope
+
+statement error (42704)
+SET nope = 1
+
+statement ok
+SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE
+
+statement ok
+RESET ALL
+
+statement ok
+DISCARD ALL
+
+statement ok
+DEALLOCATE ALL
+
+statement ok
+BEGIN READ WRITE
+
+statement ok
+SET TRANSACTION READ ONLY
+
+query ?
+SELECT 1
+----
+1
+
+statement error (25001)
+SET TRANSACTION READ WRITE
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN ISOLATION LEVEL READ COMMITTED, READ ONLY
+
+statement ok
+COMMIT
+
+statement ok
+BEGIN ISOLATION LEVEL READ UNCOMMITTED
+
+statement ok
+COMMIT

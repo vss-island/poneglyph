@@ -1,0 +1,743 @@
+# Aggregates over extreme values, equal values, nulls and nothing at all.
+# Made by tests/postgres/matrix.rs with the answers of Postgres. Don't edit it.
+
+statement ok
+CREATE TABLE agg_boolean (k integer PRIMARY KEY, g integer, v boolean)
+
+statement ok
+INSERT INTO agg_boolean VALUES (0, 1, CAST('false' AS boolean)), (1, 1, CAST('true' AS boolean)), (2, 1, CAST(NULL AS boolean)), (100, 2, CAST('true' AS boolean)), (101, 2, CAST('true' AS boolean)), (102, 2, CAST('true' AS boolean)), (200, 3, NULL), (201, 3, NULL), (300, NULL, CAST('true' AS boolean)), (301, NULL, NULL)
+
+query error (42883)
+SELECT sum(v) FROM agg_boolean
+
+query ?
+SELECT count(*), count(v) FROM agg_boolean
+----
+10 6
+
+query ?
+SELECT g, count(*), count(v) FROM agg_boolean  GROUP BY g ORDER BY g
+----
+1 3 2
+2 3 3
+3 2 0
+NULL 2 1
+
+query ?
+SELECT count(*), count(v) FROM agg_boolean WHERE g = 2
+----
+3 3
+
+query ?
+SELECT g, count(*), count(v) FROM agg_boolean WHERE g = 2 GROUP BY g ORDER BY g
+----
+2 3 3
+
+query ?
+SELECT count(*), count(v) FROM agg_boolean WHERE g = 3
+----
+2 0
+
+query ?
+SELECT g, count(*), count(v) FROM agg_boolean WHERE g = 3 GROUP BY g ORDER BY g
+----
+3 2 0
+
+query ?
+SELECT count(*), count(v) FROM agg_boolean WHERE g = 4
+----
+0 0
+
+query ?
+SELECT g, count(*), count(v) FROM agg_boolean WHERE g = 4 GROUP BY g ORDER BY g
+----
+
+query ?
+SELECT count(*), count(v) FROM agg_boolean WHERE v IS NOT NULL
+----
+6 6
+
+query ?
+SELECT g, count(*), count(v) FROM agg_boolean WHERE v IS NOT NULL GROUP BY g ORDER BY g
+----
+1 2 2
+2 3 3
+NULL 1 1
+
+query ?
+SELECT g IS NULL, count(v) FROM agg_boolean GROUP BY g IS NULL ORDER BY 1
+----
+f 5
+t 1
+
+query ?
+SELECT v, count(*) FROM agg_boolean GROUP BY v ORDER BY v
+----
+f 1
+t 5
+NULL 4
+
+query ?
+SELECT g FROM agg_boolean GROUP BY g HAVING count(v) > 1 ORDER BY g
+----
+1
+2
+
+statement ok
+CREATE TABLE agg_smallint (k integer PRIMARY KEY, g integer, v smallint)
+
+statement ok
+INSERT INTO agg_smallint VALUES (0, 1, CAST('-32768' AS smallint)), (1, 1, CAST('-32767' AS smallint)), (2, 1, CAST('-1' AS smallint)), (3, 1, CAST('0' AS smallint)), (4, 1, CAST('1' AS smallint)), (5, 1, CAST('2' AS smallint)), (6, 1, CAST('32767' AS smallint)), (7, 1, CAST(NULL AS smallint)), (100, 2, CAST('-32767' AS smallint)), (101, 2, CAST('-32767' AS smallint)), (102, 2, CAST('-32767' AS smallint)), (200, 3, NULL), (201, 3, NULL), (300, NULL, CAST('-32767' AS smallint)), (301, NULL, NULL)
+
+query ?
+SELECT count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_smallint
+----
+15 11 -32768 32767 -163834 -14894.000000000000
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_smallint  GROUP BY g ORDER BY g
+----
+1 8 7 -32768 32767 -32766 -4680.8571428571428571
+2 3 3 -32767 -32767 -98301 -32767.000000000000
+3 2 0 NULL NULL NULL NULL
+NULL 2 1 -32767 -32767 -32767 -32767.000000000000
+
+query ?
+SELECT count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_smallint WHERE g = 2
+----
+3 3 -32767 -32767 -98301 -32767.000000000000
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_smallint WHERE g = 2 GROUP BY g ORDER BY g
+----
+2 3 3 -32767 -32767 -98301 -32767.000000000000
+
+query ?
+SELECT count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_smallint WHERE g = 3
+----
+2 0 NULL NULL NULL NULL
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_smallint WHERE g = 3 GROUP BY g ORDER BY g
+----
+3 2 0 NULL NULL NULL NULL
+
+query ?
+SELECT count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_smallint WHERE g = 4
+----
+0 0 NULL NULL NULL NULL
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_smallint WHERE g = 4 GROUP BY g ORDER BY g
+----
+
+query ?
+SELECT count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_smallint WHERE v IS NOT NULL
+----
+11 11 -32768 32767 -163834 -14894.000000000000
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_smallint WHERE v IS NOT NULL GROUP BY g ORDER BY g
+----
+1 7 7 -32768 32767 -32766 -4680.8571428571428571
+2 3 3 -32767 -32767 -98301 -32767.000000000000
+NULL 1 1 -32767 -32767 -32767 -32767.000000000000
+
+query ?
+SELECT g IS NULL, count(v) FROM agg_smallint GROUP BY g IS NULL ORDER BY 1
+----
+f 10
+t 1
+
+query ?
+SELECT v, count(*) FROM agg_smallint GROUP BY v ORDER BY v
+----
+-32768 1
+-32767 5
+-1 1
+0 1
+1 1
+2 1
+32767 1
+NULL 4
+
+query ?
+SELECT g FROM agg_smallint GROUP BY g HAVING count(v) > 1 ORDER BY g
+----
+1
+2
+
+statement ok
+CREATE TABLE agg_integer (k integer PRIMARY KEY, g integer, v integer)
+
+statement ok
+INSERT INTO agg_integer VALUES (0, 1, CAST('-2147483648' AS integer)), (1, 1, CAST('-2147483647' AS integer)), (2, 1, CAST('-1' AS integer)), (3, 1, CAST('0' AS integer)), (4, 1, CAST('1' AS integer)), (5, 1, CAST('3' AS integer)), (6, 1, CAST('2147483647' AS integer)), (7, 1, CAST(NULL AS integer)), (100, 2, CAST('-2147483647' AS integer)), (101, 2, CAST('-2147483647' AS integer)), (102, 2, CAST('-2147483647' AS integer)), (200, 3, NULL), (201, 3, NULL), (300, NULL, CAST('-2147483647' AS integer)), (301, NULL, NULL)
+
+query ?
+SELECT count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_integer
+----
+15 11 -2147483648 2147483647 -10737418233 -976128930.27272727
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_integer  GROUP BY g ORDER BY g
+----
+1 8 7 -2147483648 2147483647 -2147483645 -306783377.85714286
+2 3 3 -2147483647 -2147483647 -6442450941 -2147483647.00000000
+3 2 0 NULL NULL NULL NULL
+NULL 2 1 -2147483647 -2147483647 -2147483647 -2147483647.00000000
+
+query ?
+SELECT count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_integer WHERE g = 2
+----
+3 3 -2147483647 -2147483647 -6442450941 -2147483647.00000000
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_integer WHERE g = 2 GROUP BY g ORDER BY g
+----
+2 3 3 -2147483647 -2147483647 -6442450941 -2147483647.00000000
+
+query ?
+SELECT count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_integer WHERE g = 3
+----
+2 0 NULL NULL NULL NULL
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_integer WHERE g = 3 GROUP BY g ORDER BY g
+----
+3 2 0 NULL NULL NULL NULL
+
+query ?
+SELECT count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_integer WHERE g = 4
+----
+0 0 NULL NULL NULL NULL
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_integer WHERE g = 4 GROUP BY g ORDER BY g
+----
+
+query ?
+SELECT count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_integer WHERE v IS NOT NULL
+----
+11 11 -2147483648 2147483647 -10737418233 -976128930.27272727
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_integer WHERE v IS NOT NULL GROUP BY g ORDER BY g
+----
+1 7 7 -2147483648 2147483647 -2147483645 -306783377.85714286
+2 3 3 -2147483647 -2147483647 -6442450941 -2147483647.00000000
+NULL 1 1 -2147483647 -2147483647 -2147483647 -2147483647.00000000
+
+query ?
+SELECT g IS NULL, count(v) FROM agg_integer GROUP BY g IS NULL ORDER BY 1
+----
+f 10
+t 1
+
+query ?
+SELECT v, count(*) FROM agg_integer GROUP BY v ORDER BY v
+----
+-2147483648 1
+-2147483647 5
+-1 1
+0 1
+1 1
+3 1
+2147483647 1
+NULL 4
+
+query ?
+SELECT g FROM agg_integer GROUP BY g HAVING count(v) > 1 ORDER BY g
+----
+1
+2
+
+statement ok
+CREATE TABLE agg_bigint (k integer PRIMARY KEY, g integer, v bigint)
+
+statement ok
+INSERT INTO agg_bigint VALUES (0, 1, CAST('-9223372036854775808' AS bigint)), (1, 1, CAST('-9223372036854775807' AS bigint)), (2, 1, CAST('-1' AS bigint)), (3, 1, CAST('0' AS bigint)), (4, 1, CAST('1' AS bigint)), (5, 1, CAST('10' AS bigint)), (6, 1, CAST('3037000500' AS bigint)), (7, 1, CAST('9223372036854775807' AS bigint)), (8, 1, CAST(NULL AS bigint)), (100, 2, CAST('-9223372036854775807' AS bigint)), (101, 2, CAST('-9223372036854775807' AS bigint)), (102, 2, CAST('-9223372036854775807' AS bigint)), (200, 3, NULL), (201, 3, NULL), (300, NULL, CAST('-9223372036854775807' AS bigint)), (301, NULL, NULL)
+
+query ?
+SELECT count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_bigint
+----
+16 12 -9223372036854775808 9223372036854775807 -46116860181236878526 -3843071681769739877
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_bigint  GROUP BY g ORDER BY g
+----
+1 9 8 -9223372036854775808 9223372036854775807 -9223372033817775298 -1152921504227221912
+2 3 3 -9223372036854775807 -9223372036854775807 -27670116110564327421 -9223372036854775807
+3 2 0 NULL NULL NULL NULL
+NULL 2 1 -9223372036854775807 -9223372036854775807 -9223372036854775807 -9223372036854775807
+
+query ?
+SELECT count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_bigint WHERE g = 2
+----
+3 3 -9223372036854775807 -9223372036854775807 -27670116110564327421 -9223372036854775807
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_bigint WHERE g = 2 GROUP BY g ORDER BY g
+----
+2 3 3 -9223372036854775807 -9223372036854775807 -27670116110564327421 -9223372036854775807
+
+query ?
+SELECT count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_bigint WHERE g = 3
+----
+2 0 NULL NULL NULL NULL
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_bigint WHERE g = 3 GROUP BY g ORDER BY g
+----
+3 2 0 NULL NULL NULL NULL
+
+query ?
+SELECT count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_bigint WHERE g = 4
+----
+0 0 NULL NULL NULL NULL
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_bigint WHERE g = 4 GROUP BY g ORDER BY g
+----
+
+query ?
+SELECT count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_bigint WHERE v IS NOT NULL
+----
+12 12 -9223372036854775808 9223372036854775807 -46116860181236878526 -3843071681769739877
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_bigint WHERE v IS NOT NULL GROUP BY g ORDER BY g
+----
+1 8 8 -9223372036854775808 9223372036854775807 -9223372033817775298 -1152921504227221912
+2 3 3 -9223372036854775807 -9223372036854775807 -27670116110564327421 -9223372036854775807
+NULL 1 1 -9223372036854775807 -9223372036854775807 -9223372036854775807 -9223372036854775807
+
+query ?
+SELECT g IS NULL, count(v) FROM agg_bigint GROUP BY g IS NULL ORDER BY 1
+----
+f 11
+t 1
+
+query ?
+SELECT v, count(*) FROM agg_bigint GROUP BY v ORDER BY v
+----
+-9223372036854775808 1
+-9223372036854775807 5
+-1 1
+0 1
+1 1
+10 1
+3037000500 1
+9223372036854775807 1
+NULL 4
+
+query ?
+SELECT g FROM agg_bigint GROUP BY g HAVING count(v) > 1 ORDER BY g
+----
+1
+2
+
+statement ok
+CREATE TABLE agg_numeric (k integer PRIMARY KEY, g integer, v numeric)
+
+statement ok
+INSERT INTO agg_numeric VALUES (0, 1, CAST('-9223372036854775809' AS numeric)), (1, 1, CAST('-1.50' AS numeric)), (2, 1, CAST('-1' AS numeric)), (3, 1, CAST('-0.0001' AS numeric)), (4, 1, CAST('0' AS numeric)), (5, 1, CAST('0.000' AS numeric)), (6, 1, CAST('0.00000000000000000001' AS numeric)), (7, 1, CAST('0.5' AS numeric)), (8, 1, CAST('1' AS numeric)), (9, 1, CAST('1.000' AS numeric)), (10, 1, CAST('3' AS numeric)), (11, 1, CAST('9999' AS numeric)), (12, 1, CAST('10000' AS numeric)), (13, 1, CAST('99999999.99999999' AS numeric)), (14, 1, CAST('340282366920938463463374607431768211455' AS numeric)), (15, 1, CAST(NULL AS numeric)), (100, 2, CAST('-1.50' AS numeric)), (101, 2, CAST('-1.50' AS numeric)), (102, 2, CAST('-1.50' AS numeric)), (200, 3, NULL), (201, 3, NULL), (300, NULL, CAST('-1.50' AS numeric)), (301, NULL, NULL)
+
+query ?
+SELECT count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_numeric
+----
+23 19 -9223372036854775809 340282366920938463463374607431768211455 340282366920938463454151235395013455641.99989999000000000001 17909598258996761234429012389211234507.47367894684210526316
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_numeric  GROUP BY g ORDER BY g
+----
+1 16 15 -9223372036854775809 340282366920938463463374607431768211455 340282366920938463454151235395013455647.99989999000000000001 22685491128062564230276749026334230376.53332666600000000000
+2 3 3 -1.50 -1.50 -4.50 -1.5000000000000000
+3 2 0 NULL NULL NULL NULL
+NULL 2 1 -1.50 -1.50 -1.50 -1.50000000000000000000
+
+query ?
+SELECT count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_numeric WHERE g = 2
+----
+3 3 -1.50 -1.50 -4.50 -1.5000000000000000
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_numeric WHERE g = 2 GROUP BY g ORDER BY g
+----
+2 3 3 -1.50 -1.50 -4.50 -1.5000000000000000
+
+query ?
+SELECT count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_numeric WHERE g = 3
+----
+2 0 NULL NULL NULL NULL
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_numeric WHERE g = 3 GROUP BY g ORDER BY g
+----
+3 2 0 NULL NULL NULL NULL
+
+query ?
+SELECT count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_numeric WHERE g = 4
+----
+0 0 NULL NULL NULL NULL
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_numeric WHERE g = 4 GROUP BY g ORDER BY g
+----
+
+query ?
+SELECT count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_numeric WHERE v IS NOT NULL
+----
+19 19 -9223372036854775809 340282366920938463463374607431768211455 340282366920938463454151235395013455641.99989999000000000001 17909598258996761234429012389211234507.47367894684210526316
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_numeric WHERE v IS NOT NULL GROUP BY g ORDER BY g
+----
+1 15 15 -9223372036854775809 340282366920938463463374607431768211455 340282366920938463454151235395013455647.99989999000000000001 22685491128062564230276749026334230376.53332666600000000000
+2 3 3 -1.50 -1.50 -4.50 -1.5000000000000000
+NULL 1 1 -1.50 -1.50 -1.50 -1.50000000000000000000
+
+query ?
+SELECT g IS NULL, count(v) FROM agg_numeric GROUP BY g IS NULL ORDER BY 1
+----
+f 18
+t 1
+
+query ?
+SELECT v + 0.00000000000000000000, count(*) FROM agg_numeric GROUP BY v + 0.00000000000000000000 ORDER BY v + 0.00000000000000000000
+----
+-9223372036854775809.00000000000000000000 1
+-1.50000000000000000000 5
+-1.00000000000000000000 1
+-0.00010000000000000000 1
+0.00000000000000000000 2
+0.00000000000000000001 1
+0.50000000000000000000 1
+1.00000000000000000000 2
+3.00000000000000000000 1
+9999.00000000000000000000 1
+10000.00000000000000000000 1
+99999999.99999999000000000000 1
+340282366920938463463374607431768211455.00000000000000000000 1
+NULL 4
+
+query ?
+SELECT g FROM agg_numeric GROUP BY g HAVING count(v) > 1 ORDER BY g
+----
+1
+2
+
+statement ok
+CREATE TABLE agg_text (k integer PRIMARY KEY, g integer, v text)
+
+statement ok
+INSERT INTO agg_text VALUES (0, 1, CAST('' AS text)), (1, 1, CAST(' ' AS text)), (2, 1, CAST('A' AS text)), (3, 1, CAST('a' AS text)), (4, 1, CAST('a ' AS text)), (5, 1, CAST('ab' AS text)), (6, 1, CAST('b' AS text)), (7, 1, CAST('Z' AS text)), (8, 1, CAST('é' AS text)), (9, 1, CAST('É' AS text)), (10, 1, CAST('z' AS text)), (11, 1, CAST('☃' AS text)), (12, 1, CAST('10' AS text)), (13, 1, CAST('9' AS text)), (14, 1, CAST(NULL AS text)), (100, 2, CAST(' ' AS text)), (101, 2, CAST(' ' AS text)), (102, 2, CAST(' ' AS text)), (200, 3, NULL), (201, 3, NULL), (300, NULL, CAST(' ' AS text)), (301, NULL, NULL)
+
+query ?
+SELECT count(*), count(v), min(v), max(v) FROM agg_text
+----
+22 18 "" ☃
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_text  GROUP BY g ORDER BY g
+----
+1 15 14 "" ☃
+2 3 3 " " " "
+3 2 0 NULL NULL
+NULL 2 1 " " " "
+
+query ?
+SELECT count(*), count(v), min(v), max(v) FROM agg_text WHERE g = 2
+----
+3 3 " " " "
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_text WHERE g = 2 GROUP BY g ORDER BY g
+----
+2 3 3 " " " "
+
+query ?
+SELECT count(*), count(v), min(v), max(v) FROM agg_text WHERE g = 3
+----
+2 0 NULL NULL
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_text WHERE g = 3 GROUP BY g ORDER BY g
+----
+3 2 0 NULL NULL
+
+query ?
+SELECT count(*), count(v), min(v), max(v) FROM agg_text WHERE g = 4
+----
+0 0 NULL NULL
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_text WHERE g = 4 GROUP BY g ORDER BY g
+----
+
+query ?
+SELECT count(*), count(v), min(v), max(v) FROM agg_text WHERE v IS NOT NULL
+----
+18 18 "" ☃
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_text WHERE v IS NOT NULL GROUP BY g ORDER BY g
+----
+1 14 14 "" ☃
+2 3 3 " " " "
+NULL 1 1 " " " "
+
+query ?
+SELECT g IS NULL, count(v) FROM agg_text GROUP BY g IS NULL ORDER BY 1
+----
+f 17
+t 1
+
+query ?
+SELECT v, count(*) FROM agg_text GROUP BY v ORDER BY v
+----
+"" 1
+" " 5
+10 1
+9 1
+A 1
+Z 1
+a 1
+"a " 1
+ab 1
+b 1
+z 1
+É 1
+é 1
+☃ 1
+NULL 4
+
+query ?
+SELECT g FROM agg_text GROUP BY g HAVING count(v) > 1 ORDER BY g
+----
+1
+2
+
+statement ok
+CREATE TABLE agg_uuid (k integer PRIMARY KEY, g integer, v uuid)
+
+statement ok
+INSERT INTO agg_uuid VALUES (0, 1, CAST('00000000-0000-0000-0000-000000000000' AS uuid)), (1, 1, CAST('00000000-0000-0000-0000-000000000001' AS uuid)), (2, 1, CAST('01941f29-7c00-7aaa-bfff-ffffffffffff' AS uuid)), (3, 1, CAST('80000000-0000-0000-0000-000000000000' AS uuid)), (4, 1, CAST('ffffffff-ffff-ffff-ffff-ffffffffffff' AS uuid)), (5, 1, CAST(NULL AS uuid)), (100, 2, CAST('00000000-0000-0000-0000-000000000001' AS uuid)), (101, 2, CAST('00000000-0000-0000-0000-000000000001' AS uuid)), (102, 2, CAST('00000000-0000-0000-0000-000000000001' AS uuid)), (200, 3, NULL), (201, 3, NULL), (300, NULL, CAST('00000000-0000-0000-0000-000000000001' AS uuid)), (301, NULL, NULL)
+
+query error (42883)
+SELECT sum(v) FROM agg_uuid
+
+query ?
+SELECT count(*), count(v) FROM agg_uuid
+----
+13 9
+
+query ?
+SELECT g, count(*), count(v) FROM agg_uuid  GROUP BY g ORDER BY g
+----
+1 6 5
+2 3 3
+3 2 0
+NULL 2 1
+
+query ?
+SELECT count(*), count(v) FROM agg_uuid WHERE g = 2
+----
+3 3
+
+query ?
+SELECT g, count(*), count(v) FROM agg_uuid WHERE g = 2 GROUP BY g ORDER BY g
+----
+2 3 3
+
+query ?
+SELECT count(*), count(v) FROM agg_uuid WHERE g = 3
+----
+2 0
+
+query ?
+SELECT g, count(*), count(v) FROM agg_uuid WHERE g = 3 GROUP BY g ORDER BY g
+----
+3 2 0
+
+query ?
+SELECT count(*), count(v) FROM agg_uuid WHERE g = 4
+----
+0 0
+
+query ?
+SELECT g, count(*), count(v) FROM agg_uuid WHERE g = 4 GROUP BY g ORDER BY g
+----
+
+query ?
+SELECT count(*), count(v) FROM agg_uuid WHERE v IS NOT NULL
+----
+9 9
+
+query ?
+SELECT g, count(*), count(v) FROM agg_uuid WHERE v IS NOT NULL GROUP BY g ORDER BY g
+----
+1 5 5
+2 3 3
+NULL 1 1
+
+query ?
+SELECT g IS NULL, count(v) FROM agg_uuid GROUP BY g IS NULL ORDER BY 1
+----
+f 8
+t 1
+
+query ?
+SELECT v, count(*) FROM agg_uuid GROUP BY v ORDER BY v
+----
+00000000-0000-0000-0000-000000000000 1
+00000000-0000-0000-0000-000000000001 5
+01941f29-7c00-7aaa-bfff-ffffffffffff 1
+80000000-0000-0000-0000-000000000000 1
+ffffffff-ffff-ffff-ffff-ffffffffffff 1
+NULL 4
+
+query ?
+SELECT g FROM agg_uuid GROUP BY g HAVING count(v) > 1 ORDER BY g
+----
+1
+2
+
+statement ok
+CREATE TABLE agg_timestamptz (k integer PRIMARY KEY, g integer, v timestamptz)
+
+statement ok
+INSERT INTO agg_timestamptz VALUES (0, 1, CAST('1969-12-31 23:59:59.999999+00' AS timestamptz)), (1, 1, CAST('1970-01-01 00:00:00+00' AS timestamptz)), (2, 1, CAST('2000-01-01 00:00:00+00' AS timestamptz)), (3, 1, CAST('2000-02-29 12:00:00.5+00' AS timestamptz)), (4, 1, CAST('9999-12-31 23:59:59.999999+00' AS timestamptz)), (5, 1, CAST(NULL AS timestamptz)), (100, 2, CAST('1970-01-01 00:00:00+00' AS timestamptz)), (101, 2, CAST('1970-01-01 00:00:00+00' AS timestamptz)), (102, 2, CAST('1970-01-01 00:00:00+00' AS timestamptz)), (200, 3, NULL), (201, 3, NULL), (300, NULL, CAST('1970-01-01 00:00:00+00' AS timestamptz)), (301, NULL, NULL)
+
+query ?
+SELECT count(*), count(v), min(v), max(v) FROM agg_timestamptz
+----
+13 9 1969-12-31 23:59:59.999999+00 9999-12-31 23:59:59.999999+00
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_timestamptz  GROUP BY g ORDER BY g
+----
+1 6 5 1969-12-31 23:59:59.999999+00 9999-12-31 23:59:59.999999+00
+2 3 3 1970-01-01 00:00:00+00 1970-01-01 00:00:00+00
+3 2 0 NULL NULL
+NULL 2 1 1970-01-01 00:00:00+00 1970-01-01 00:00:00+00
+
+query ?
+SELECT count(*), count(v), min(v), max(v) FROM agg_timestamptz WHERE g = 2
+----
+3 3 1970-01-01 00:00:00+00 1970-01-01 00:00:00+00
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_timestamptz WHERE g = 2 GROUP BY g ORDER BY g
+----
+2 3 3 1970-01-01 00:00:00+00 1970-01-01 00:00:00+00
+
+query ?
+SELECT count(*), count(v), min(v), max(v) FROM agg_timestamptz WHERE g = 3
+----
+2 0 NULL NULL
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_timestamptz WHERE g = 3 GROUP BY g ORDER BY g
+----
+3 2 0 NULL NULL
+
+query ?
+SELECT count(*), count(v), min(v), max(v) FROM agg_timestamptz WHERE g = 4
+----
+0 0 NULL NULL
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_timestamptz WHERE g = 4 GROUP BY g ORDER BY g
+----
+
+query ?
+SELECT count(*), count(v), min(v), max(v) FROM agg_timestamptz WHERE v IS NOT NULL
+----
+9 9 1969-12-31 23:59:59.999999+00 9999-12-31 23:59:59.999999+00
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_timestamptz WHERE v IS NOT NULL GROUP BY g ORDER BY g
+----
+1 5 5 1969-12-31 23:59:59.999999+00 9999-12-31 23:59:59.999999+00
+2 3 3 1970-01-01 00:00:00+00 1970-01-01 00:00:00+00
+NULL 1 1 1970-01-01 00:00:00+00 1970-01-01 00:00:00+00
+
+query ?
+SELECT g IS NULL, count(v) FROM agg_timestamptz GROUP BY g IS NULL ORDER BY 1
+----
+f 8
+t 1
+
+query ?
+SELECT v, count(*) FROM agg_timestamptz GROUP BY v ORDER BY v
+----
+1969-12-31 23:59:59.999999+00 1
+1970-01-01 00:00:00+00 5
+2000-01-01 00:00:00+00 1
+2000-02-29 12:00:00.5+00 1
+9999-12-31 23:59:59.999999+00 1
+NULL 4
+
+query ?
+SELECT g FROM agg_timestamptz GROUP BY g HAVING count(v) > 1 ORDER BY g
+----
+1
+2
+
+query ?
+SELECT count(*), sum(v) FROM agg_integer HAVING count(*) > 1000
+----
+
+query error (22003)
+SELECT sum(v) + 1, -min(v), max(g) FROM agg_smallint
+
+query ?
+SELECT sum(v + 1) FROM agg_smallint WHERE k < 3
+----
+-65533
+
+query ?
+SELECT g + 1, count(*) FROM agg_text GROUP BY g + 1 ORDER BY g + 1
+----
+2 15
+3 3
+4 2
+NULL 2
+
+query ?
+SELECT g AS x, count(*) FROM agg_text GROUP BY x ORDER BY x DESC
+----
+NULL 2
+3 2
+2 3
+1 15
+
+query ?
+SELECT g, count(*) FROM agg_text GROUP BY 1 ORDER BY 2, 1
+----
+3 2
+NULL 2
+2 3
+1 15
+
+query error (42803)
+SELECT v FROM agg_text GROUP BY g
+
+query error (42803)
+SELECT g FROM agg_text HAVING count(*) > 1
+
+query error (42803)
+SELECT count(count(*)) FROM agg_text
+
+query error (42803)
+SELECT g FROM agg_text WHERE count(*) > 1
+
+query ?
+SELECT count(*)
+----
+1
+
+query ?
+SELECT sum(1), max('a')
+----
+1 a

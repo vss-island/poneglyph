@@ -191,6 +191,37 @@ impl tokio_postgres::types::ToSql for Decimal {
     tokio_postgres::types::to_sql_checked!();
 }
 
+/// Without a type, `$1` would be text here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_can_choose_the_types_of_parameters() {
+    let server = Server::start(1);
+    let client = server.connect().await;
+    let supported = [
+        (Type::BOOL, Type::BOOL),
+        (Type::INT2, Type::INT2),
+        (Type::INT4, Type::INT4),
+        (Type::INT8, Type::INT8),
+        (Type::NUMERIC, Type::NUMERIC),
+        (Type::TEXT, Type::TEXT),
+        (Type::VARCHAR, Type::TEXT),
+        (Type::BPCHAR, Type::TEXT),
+        (Type::NAME, Type::TEXT),
+        (Type::UUID, Type::UUID),
+        (Type::TIMESTAMPTZ, Type::TIMESTAMPTZ),
+        (Type::UNKNOWN, Type::TEXT),
+    ];
+    for (chosen, result) in supported {
+        let statement = client
+            .prepare_typed("SELECT $1", std::slice::from_ref(&chosen))
+            .await
+            .unwrap();
+        assert_eq!(statement.columns()[0].type_(), &result, "{chosen}");
+    }
+    let refused = client.prepare_typed("SELECT $1", &[Type::JSON]).await;
+    let error = refused.unwrap_err();
+    assert_eq!(error.code(), Some(&SqlState::FEATURE_NOT_SUPPORTED));
+}
+
 #[tokio::test]
 async fn a_transaction_moves_money_or_does_nothing() {
     let server = Server::start(4);

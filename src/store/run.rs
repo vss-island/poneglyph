@@ -545,3 +545,19 @@ impl Cursor {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With another hash, the filters of existing files would hide keys that are there. These
+    /// numbers were computed by a separate program.
+    #[test]
+    fn the_hash_of_a_key_never_changes() {
+        assert_eq!(Filter::hash(b""), 0x229c_42b1_a4d2_1b68);
+        assert_eq!(Filter::hash(b"a"), 0x3166_e23a_c86f_dc0d);
+        assert_eq!(Filter::hash(b"poneglyph"), 0xf884_72de_d559_1a29);
+        let sixteen: Vec<u8> = (0..16).collect();
+        assert_eq!(Filter::hash(&sixteen), 0x69dc_e19d_fb81_487e);
+    }
+}

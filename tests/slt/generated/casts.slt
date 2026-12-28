@@ -1,0 +1,2300 @@
+# Every value cast to every type.
+# Made by tests/postgres/matrix.rs with the answers of Postgres. Don't edit it.
+
+query ?
+SELECT CAST(CAST('false' AS boolean) AS boolean)
+----
+f
+
+query ?
+SELECT CAST(CAST('true' AS boolean) AS boolean)
+----
+t
+
+query ?
+SELECT CAST(CAST(NULL AS boolean) AS boolean)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('false' AS boolean) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('true' AS boolean) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS boolean) AS smallint)
+
+query ?
+SELECT CAST(CAST('false' AS boolean) AS integer)
+----
+0
+
+query ?
+SELECT CAST(CAST('true' AS boolean) AS integer)
+----
+1
+
+query ?
+SELECT CAST(CAST(NULL AS boolean) AS integer)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('false' AS boolean) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('true' AS boolean) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS boolean) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('false' AS boolean) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('true' AS boolean) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS boolean) AS numeric)
+
+query ?
+SELECT CAST(CAST('false' AS boolean) AS text)
+----
+false
+
+query ?
+SELECT CAST(CAST('true' AS boolean) AS text)
+----
+true
+
+query ?
+SELECT CAST(CAST(NULL AS boolean) AS text)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('false' AS boolean) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('true' AS boolean) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS boolean) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('false' AS boolean) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('true' AS boolean) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS boolean) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('-32768' AS smallint) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('-32767' AS smallint) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS smallint) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('0' AS smallint) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('1' AS smallint) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('2' AS smallint) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('32767' AS smallint) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS smallint) AS boolean)
+
+query ?
+SELECT CAST(CAST('-32768' AS smallint) AS smallint)
+----
+-32768
+
+query ?
+SELECT CAST(CAST('-32767' AS smallint) AS smallint)
+----
+-32767
+
+query ?
+SELECT CAST(CAST('-1' AS smallint) AS smallint)
+----
+-1
+
+query ?
+SELECT CAST(CAST('0' AS smallint) AS smallint)
+----
+0
+
+query ?
+SELECT CAST(CAST('1' AS smallint) AS smallint)
+----
+1
+
+query ?
+SELECT CAST(CAST('2' AS smallint) AS smallint)
+----
+2
+
+query ?
+SELECT CAST(CAST('32767' AS smallint) AS smallint)
+----
+32767
+
+query ?
+SELECT CAST(CAST(NULL AS smallint) AS smallint)
+----
+NULL
+
+query ?
+SELECT CAST(CAST('-32768' AS smallint) AS integer)
+----
+-32768
+
+query ?
+SELECT CAST(CAST('-32767' AS smallint) AS integer)
+----
+-32767
+
+query ?
+SELECT CAST(CAST('-1' AS smallint) AS integer)
+----
+-1
+
+query ?
+SELECT CAST(CAST('0' AS smallint) AS integer)
+----
+0
+
+query ?
+SELECT CAST(CAST('1' AS smallint) AS integer)
+----
+1
+
+query ?
+SELECT CAST(CAST('2' AS smallint) AS integer)
+----
+2
+
+query ?
+SELECT CAST(CAST('32767' AS smallint) AS integer)
+----
+32767
+
+query ?
+SELECT CAST(CAST(NULL AS smallint) AS integer)
+----
+NULL
+
+query ?
+SELECT CAST(CAST('-32768' AS smallint) AS bigint)
+----
+-32768
+
+query ?
+SELECT CAST(CAST('-32767' AS smallint) AS bigint)
+----
+-32767
+
+query ?
+SELECT CAST(CAST('-1' AS smallint) AS bigint)
+----
+-1
+
+query ?
+SELECT CAST(CAST('0' AS smallint) AS bigint)
+----
+0
+
+query ?
+SELECT CAST(CAST('1' AS smallint) AS bigint)
+----
+1
+
+query ?
+SELECT CAST(CAST('2' AS smallint) AS bigint)
+----
+2
+
+query ?
+SELECT CAST(CAST('32767' AS smallint) AS bigint)
+----
+32767
+
+query ?
+SELECT CAST(CAST(NULL AS smallint) AS bigint)
+----
+NULL
+
+query ?
+SELECT CAST(CAST('-32768' AS smallint) AS numeric)
+----
+-32768
+
+query ?
+SELECT CAST(CAST('-32767' AS smallint) AS numeric)
+----
+-32767
+
+query ?
+SELECT CAST(CAST('-1' AS smallint) AS numeric)
+----
+-1
+
+query ?
+SELECT CAST(CAST('0' AS smallint) AS numeric)
+----
+0
+
+query ?
+SELECT CAST(CAST('1' AS smallint) AS numeric)
+----
+1
+
+query ?
+SELECT CAST(CAST('2' AS smallint) AS numeric)
+----
+2
+
+query ?
+SELECT CAST(CAST('32767' AS smallint) AS numeric)
+----
+32767
+
+query ?
+SELECT CAST(CAST(NULL AS smallint) AS numeric)
+----
+NULL
+
+query ?
+SELECT CAST(CAST('-32768' AS smallint) AS text)
+----
+-32768
+
+query ?
+SELECT CAST(CAST('-32767' AS smallint) AS text)
+----
+-32767
+
+query ?
+SELECT CAST(CAST('-1' AS smallint) AS text)
+----
+-1
+
+query ?
+SELECT CAST(CAST('0' AS smallint) AS text)
+----
+0
+
+query ?
+SELECT CAST(CAST('1' AS smallint) AS text)
+----
+1
+
+query ?
+SELECT CAST(CAST('2' AS smallint) AS text)
+----
+2
+
+query ?
+SELECT CAST(CAST('32767' AS smallint) AS text)
+----
+32767
+
+query ?
+SELECT CAST(CAST(NULL AS smallint) AS text)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('-32768' AS smallint) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('-32767' AS smallint) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS smallint) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('0' AS smallint) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('1' AS smallint) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('2' AS smallint) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('32767' AS smallint) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS smallint) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('-32768' AS smallint) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('-32767' AS smallint) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS smallint) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('0' AS smallint) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('1' AS smallint) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('2' AS smallint) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('32767' AS smallint) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS smallint) AS timestamptz)
+
+query ?
+SELECT CAST(CAST('-2147483648' AS integer) AS boolean)
+----
+t
+
+query ?
+SELECT CAST(CAST('-2147483647' AS integer) AS boolean)
+----
+t
+
+query ?
+SELECT CAST(CAST('-1' AS integer) AS boolean)
+----
+t
+
+query ?
+SELECT CAST(CAST('0' AS integer) AS boolean)
+----
+f
+
+query ?
+SELECT CAST(CAST('1' AS integer) AS boolean)
+----
+t
+
+query ?
+SELECT CAST(CAST('3' AS integer) AS boolean)
+----
+t
+
+query ?
+SELECT CAST(CAST('2147483647' AS integer) AS boolean)
+----
+t
+
+query ?
+SELECT CAST(CAST(NULL AS integer) AS boolean)
+----
+NULL
+
+query error (22003)
+SELECT CAST(CAST('-2147483648' AS integer) AS smallint)
+
+query error (22003)
+SELECT CAST(CAST('-2147483647' AS integer) AS smallint)
+
+query ?
+SELECT CAST(CAST('-1' AS integer) AS smallint)
+----
+-1
+
+query ?
+SELECT CAST(CAST('0' AS integer) AS smallint)
+----
+0
+
+query ?
+SELECT CAST(CAST('1' AS integer) AS smallint)
+----
+1
+
+query ?
+SELECT CAST(CAST('3' AS integer) AS smallint)
+----
+3
+
+query error (22003)
+SELECT CAST(CAST('2147483647' AS integer) AS smallint)
+
+query ?
+SELECT CAST(CAST(NULL AS integer) AS smallint)
+----
+NULL
+
+query ?
+SELECT CAST(CAST('-2147483648' AS integer) AS integer)
+----
+-2147483648
+
+query ?
+SELECT CAST(CAST('-2147483647' AS integer) AS integer)
+----
+-2147483647
+
+query ?
+SELECT CAST(CAST('-1' AS integer) AS integer)
+----
+-1
+
+query ?
+SELECT CAST(CAST('0' AS integer) AS integer)
+----
+0
+
+query ?
+SELECT CAST(CAST('1' AS integer) AS integer)
+----
+1
+
+query ?
+SELECT CAST(CAST('3' AS integer) AS integer)
+----
+3
+
+query ?
+SELECT CAST(CAST('2147483647' AS integer) AS integer)
+----
+2147483647
+
+query ?
+SELECT CAST(CAST(NULL AS integer) AS integer)
+----
+NULL
+
+query ?
+SELECT CAST(CAST('-2147483648' AS integer) AS bigint)
+----
+-2147483648
+
+query ?
+SELECT CAST(CAST('-2147483647' AS integer) AS bigint)
+----
+-2147483647
+
+query ?
+SELECT CAST(CAST('-1' AS integer) AS bigint)
+----
+-1
+
+query ?
+SELECT CAST(CAST('0' AS integer) AS bigint)
+----
+0
+
+query ?
+SELECT CAST(CAST('1' AS integer) AS bigint)
+----
+1
+
+query ?
+SELECT CAST(CAST('3' AS integer) AS bigint)
+----
+3
+
+query ?
+SELECT CAST(CAST('2147483647' AS integer) AS bigint)
+----
+2147483647
+
+query ?
+SELECT CAST(CAST(NULL AS integer) AS bigint)
+----
+NULL
+
+query ?
+SELECT CAST(CAST('-2147483648' AS integer) AS numeric)
+----
+-2147483648
+
+query ?
+SELECT CAST(CAST('-2147483647' AS integer) AS numeric)
+----
+-2147483647
+
+query ?
+SELECT CAST(CAST('-1' AS integer) AS numeric)
+----
+-1
+
+query ?
+SELECT CAST(CAST('0' AS integer) AS numeric)
+----
+0
+
+query ?
+SELECT CAST(CAST('1' AS integer) AS numeric)
+----
+1
+
+query ?
+SELECT CAST(CAST('3' AS integer) AS numeric)
+----
+3
+
+query ?
+SELECT CAST(CAST('2147483647' AS integer) AS numeric)
+----
+2147483647
+
+query ?
+SELECT CAST(CAST(NULL AS integer) AS numeric)
+----
+NULL
+
+query ?
+SELECT CAST(CAST('-2147483648' AS integer) AS text)
+----
+-2147483648
+
+query ?
+SELECT CAST(CAST('-2147483647' AS integer) AS text)
+----
+-2147483647
+
+query ?
+SELECT CAST(CAST('-1' AS integer) AS text)
+----
+-1
+
+query ?
+SELECT CAST(CAST('0' AS integer) AS text)
+----
+0
+
+query ?
+SELECT CAST(CAST('1' AS integer) AS text)
+----
+1
+
+query ?
+SELECT CAST(CAST('3' AS integer) AS text)
+----
+3
+
+query ?
+SELECT CAST(CAST('2147483647' AS integer) AS text)
+----
+2147483647
+
+query ?
+SELECT CAST(CAST(NULL AS integer) AS text)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('-2147483648' AS integer) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('-2147483647' AS integer) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS integer) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('0' AS integer) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('1' AS integer) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('3' AS integer) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('2147483647' AS integer) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS integer) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('-2147483648' AS integer) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('-2147483647' AS integer) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS integer) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('0' AS integer) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('1' AS integer) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('3' AS integer) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('2147483647' AS integer) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS integer) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('-9223372036854775808' AS bigint) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('-9223372036854775807' AS bigint) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS bigint) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('0' AS bigint) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('1' AS bigint) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('10' AS bigint) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('3037000500' AS bigint) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('9223372036854775807' AS bigint) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS bigint) AS boolean)
+
+query error (22003)
+SELECT CAST(CAST('-9223372036854775808' AS bigint) AS smallint)
+
+query error (22003)
+SELECT CAST(CAST('-9223372036854775807' AS bigint) AS smallint)
+
+query ?
+SELECT CAST(CAST('-1' AS bigint) AS smallint)
+----
+-1
+
+query ?
+SELECT CAST(CAST('0' AS bigint) AS smallint)
+----
+0
+
+query ?
+SELECT CAST(CAST('1' AS bigint) AS smallint)
+----
+1
+
+query ?
+SELECT CAST(CAST('10' AS bigint) AS smallint)
+----
+10
+
+query error (22003)
+SELECT CAST(CAST('3037000500' AS bigint) AS smallint)
+
+query error (22003)
+SELECT CAST(CAST('9223372036854775807' AS bigint) AS smallint)
+
+query ?
+SELECT CAST(CAST(NULL AS bigint) AS smallint)
+----
+NULL
+
+query error (22003)
+SELECT CAST(CAST('-9223372036854775808' AS bigint) AS integer)
+
+query error (22003)
+SELECT CAST(CAST('-9223372036854775807' AS bigint) AS integer)
+
+query ?
+SELECT CAST(CAST('-1' AS bigint) AS integer)
+----
+-1
+
+query ?
+SELECT CAST(CAST('0' AS bigint) AS integer)
+----
+0
+
+query ?
+SELECT CAST(CAST('1' AS bigint) AS integer)
+----
+1
+
+query ?
+SELECT CAST(CAST('10' AS bigint) AS integer)
+----
+10
+
+query error (22003)
+SELECT CAST(CAST('3037000500' AS bigint) AS integer)
+
+query error (22003)
+SELECT CAST(CAST('9223372036854775807' AS bigint) AS integer)
+
+query ?
+SELECT CAST(CAST(NULL AS bigint) AS integer)
+----
+NULL
+
+query ?
+SELECT CAST(CAST('-9223372036854775808' AS bigint) AS bigint)
+----
+-9223372036854775808
+
+query ?
+SELECT CAST(CAST('-9223372036854775807' AS bigint) AS bigint)
+----
+-9223372036854775807
+
+query ?
+SELECT CAST(CAST('-1' AS bigint) AS bigint)
+----
+-1
+
+query ?
+SELECT CAST(CAST('0' AS bigint) AS bigint)
+----
+0
+
+query ?
+SELECT CAST(CAST('1' AS bigint) AS bigint)
+----
+1
+
+query ?
+SELECT CAST(CAST('10' AS bigint) AS bigint)
+----
+10
+
+query ?
+SELECT CAST(CAST('3037000500' AS bigint) AS bigint)
+----
+3037000500
+
+query ?
+SELECT CAST(CAST('9223372036854775807' AS bigint) AS bigint)
+----
+9223372036854775807
+
+query ?
+SELECT CAST(CAST(NULL AS bigint) AS bigint)
+----
+NULL
+
+query ?
+SELECT CAST(CAST('-9223372036854775808' AS bigint) AS numeric)
+----
+-9223372036854775808
+
+query ?
+SELECT CAST(CAST('-9223372036854775807' AS bigint) AS numeric)
+----
+-9223372036854775807
+
+query ?
+SELECT CAST(CAST('-1' AS bigint) AS numeric)
+----
+-1
+
+query ?
+SELECT CAST(CAST('0' AS bigint) AS numeric)
+----
+0
+
+query ?
+SELECT CAST(CAST('1' AS bigint) AS numeric)
+----
+1
+
+query ?
+SELECT CAST(CAST('10' AS bigint) AS numeric)
+----
+10
+
+query ?
+SELECT CAST(CAST('3037000500' AS bigint) AS numeric)
+----
+3037000500
+
+query ?
+SELECT CAST(CAST('9223372036854775807' AS bigint) AS numeric)
+----
+9223372036854775807
+
+query ?
+SELECT CAST(CAST(NULL AS bigint) AS numeric)
+----
+NULL
+
+query ?
+SELECT CAST(CAST('-9223372036854775808' AS bigint) AS text)
+----
+-9223372036854775808
+
+query ?
+SELECT CAST(CAST('-9223372036854775807' AS bigint) AS text)
+----
+-9223372036854775807
+
+query ?
+SELECT CAST(CAST('-1' AS bigint) AS text)
+----
+-1
+
+query ?
+SELECT CAST(CAST('0' AS bigint) AS text)
+----
+0
+
+query ?
+SELECT CAST(CAST('1' AS bigint) AS text)
+----
+1
+
+query ?
+SELECT CAST(CAST('10' AS bigint) AS text)
+----
+10
+
+query ?
+SELECT CAST(CAST('3037000500' AS bigint) AS text)
+----
+3037000500
+
+query ?
+SELECT CAST(CAST('9223372036854775807' AS bigint) AS text)
+----
+9223372036854775807
+
+query ?
+SELECT CAST(CAST(NULL AS bigint) AS text)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('-9223372036854775808' AS bigint) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('-9223372036854775807' AS bigint) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS bigint) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('0' AS bigint) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('1' AS bigint) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('10' AS bigint) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('3037000500' AS bigint) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('9223372036854775807' AS bigint) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS bigint) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('-9223372036854775808' AS bigint) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('-9223372036854775807' AS bigint) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS bigint) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('0' AS bigint) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('1' AS bigint) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('10' AS bigint) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('3037000500' AS bigint) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('9223372036854775807' AS bigint) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS bigint) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('-9223372036854775809' AS numeric) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('-1.50' AS numeric) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS numeric) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('-0.0001' AS numeric) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('0' AS numeric) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('0.000' AS numeric) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('0.00000000000000000001' AS numeric) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('0.5' AS numeric) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('1' AS numeric) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('1.000' AS numeric) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('3' AS numeric) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('9999' AS numeric) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('10000' AS numeric) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('99999999.99999999' AS numeric) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('340282366920938463463374607431768211455' AS numeric) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS numeric) AS boolean)
+
+query error (22003)
+SELECT CAST(CAST('-9223372036854775809' AS numeric) AS smallint)
+
+query ?
+SELECT CAST(CAST('-1.50' AS numeric) AS smallint)
+----
+-2
+
+query ?
+SELECT CAST(CAST('-1' AS numeric) AS smallint)
+----
+-1
+
+query ?
+SELECT CAST(CAST('-0.0001' AS numeric) AS smallint)
+----
+0
+
+query ?
+SELECT CAST(CAST('0' AS numeric) AS smallint)
+----
+0
+
+query ?
+SELECT CAST(CAST('0.000' AS numeric) AS smallint)
+----
+0
+
+query ?
+SELECT CAST(CAST('0.00000000000000000001' AS numeric) AS smallint)
+----
+0
+
+query ?
+SELECT CAST(CAST('0.5' AS numeric) AS smallint)
+----
+1
+
+query ?
+SELECT CAST(CAST('1' AS numeric) AS smallint)
+----
+1
+
+query ?
+SELECT CAST(CAST('1.000' AS numeric) AS smallint)
+----
+1
+
+query ?
+SELECT CAST(CAST('3' AS numeric) AS smallint)
+----
+3
+
+query ?
+SELECT CAST(CAST('9999' AS numeric) AS smallint)
+----
+9999
+
+query ?
+SELECT CAST(CAST('10000' AS numeric) AS smallint)
+----
+10000
+
+query error (22003)
+SELECT CAST(CAST('99999999.99999999' AS numeric) AS smallint)
+
+query error (22003)
+SELECT CAST(CAST('340282366920938463463374607431768211455' AS numeric) AS smallint)
+
+query ?
+SELECT CAST(CAST(NULL AS numeric) AS smallint)
+----
+NULL
+
+query error (22003)
+SELECT CAST(CAST('-9223372036854775809' AS numeric) AS integer)
+
+query ?
+SELECT CAST(CAST('-1.50' AS numeric) AS integer)
+----
+-2
+
+query ?
+SELECT CAST(CAST('-1' AS numeric) AS integer)
+----
+-1
+
+query ?
+SELECT CAST(CAST('-0.0001' AS numeric) AS integer)
+----
+0
+
+query ?
+SELECT CAST(CAST('0' AS numeric) AS integer)
+----
+0
+
+query ?
+SELECT CAST(CAST('0.000' AS numeric) AS integer)
+----
+0
+
+query ?
+SELECT CAST(CAST('0.00000000000000000001' AS numeric) AS integer)
+----
+0
+
+query ?
+SELECT CAST(CAST('0.5' AS numeric) AS integer)
+----
+1
+
+query ?
+SELECT CAST(CAST('1' AS numeric) AS integer)
+----
+1
+
+query ?
+SELECT CAST(CAST('1.000' AS numeric) AS integer)
+----
+1
+
+query ?
+SELECT CAST(CAST('3' AS numeric) AS integer)
+----
+3
+
+query ?
+SELECT CAST(CAST('9999' AS numeric) AS integer)
+----
+9999
+
+query ?
+SELECT CAST(CAST('10000' AS numeric) AS integer)
+----
+10000
+
+query ?
+SELECT CAST(CAST('99999999.99999999' AS numeric) AS integer)
+----
+100000000
+
+query error (22003)
+SELECT CAST(CAST('340282366920938463463374607431768211455' AS numeric) AS integer)
+
+query ?
+SELECT CAST(CAST(NULL AS numeric) AS integer)
+----
+NULL
+
+query error (22003)
+SELECT CAST(CAST('-9223372036854775809' AS numeric) AS bigint)
+
+query ?
+SELECT CAST(CAST('-1.50' AS numeric) AS bigint)
+----
+-2
+
+query ?
+SELECT CAST(CAST('-1' AS numeric) AS bigint)
+----
+-1
+
+query ?
+SELECT CAST(CAST('-0.0001' AS numeric) AS bigint)
+----
+0
+
+query ?
+SELECT CAST(CAST('0' AS numeric) AS bigint)
+----
+0
+
+query ?
+SELECT CAST(CAST('0.000' AS numeric) AS bigint)
+----
+0
+
+query ?
+SELECT CAST(CAST('0.00000000000000000001' AS numeric) AS bigint)
+----
+0
+
+query ?
+SELECT CAST(CAST('0.5' AS numeric) AS bigint)
+----
+1
+
+query ?
+SELECT CAST(CAST('1' AS numeric) AS bigint)
+----
+1
+
+query ?
+SELECT CAST(CAST('1.000' AS numeric) AS bigint)
+----
+1
+
+query ?
+SELECT CAST(CAST('3' AS numeric) AS bigint)
+----
+3
+
+query ?
+SELECT CAST(CAST('9999' AS numeric) AS bigint)
+----
+9999
+
+query ?
+SELECT CAST(CAST('10000' AS numeric) AS bigint)
+----
+10000
+
+query ?
+SELECT CAST(CAST('99999999.99999999' AS numeric) AS bigint)
+----
+100000000
+
+query error (22003)
+SELECT CAST(CAST('340282366920938463463374607431768211455' AS numeric) AS bigint)
+
+query ?
+SELECT CAST(CAST(NULL AS numeric) AS bigint)
+----
+NULL
+
+query ?
+SELECT CAST(CAST('-9223372036854775809' AS numeric) AS numeric)
+----
+-9223372036854775809
+
+query ?
+SELECT CAST(CAST('-1.50' AS numeric) AS numeric)
+----
+-1.50
+
+query ?
+SELECT CAST(CAST('-1' AS numeric) AS numeric)
+----
+-1
+
+query ?
+SELECT CAST(CAST('-0.0001' AS numeric) AS numeric)
+----
+-0.0001
+
+query ?
+SELECT CAST(CAST('0' AS numeric) AS numeric)
+----
+0
+
+query ?
+SELECT CAST(CAST('0.000' AS numeric) AS numeric)
+----
+0.000
+
+query ?
+SELECT CAST(CAST('0.00000000000000000001' AS numeric) AS numeric)
+----
+0.00000000000000000001
+
+query ?
+SELECT CAST(CAST('0.5' AS numeric) AS numeric)
+----
+0.5
+
+query ?
+SELECT CAST(CAST('1' AS numeric) AS numeric)
+----
+1
+
+query ?
+SELECT CAST(CAST('1.000' AS numeric) AS numeric)
+----
+1.000
+
+query ?
+SELECT CAST(CAST('3' AS numeric) AS numeric)
+----
+3
+
+query ?
+SELECT CAST(CAST('9999' AS numeric) AS numeric)
+----
+9999
+
+query ?
+SELECT CAST(CAST('10000' AS numeric) AS numeric)
+----
+10000
+
+query ?
+SELECT CAST(CAST('99999999.99999999' AS numeric) AS numeric)
+----
+99999999.99999999
+
+query ?
+SELECT CAST(CAST('340282366920938463463374607431768211455' AS numeric) AS numeric)
+----
+340282366920938463463374607431768211455
+
+query ?
+SELECT CAST(CAST(NULL AS numeric) AS numeric)
+----
+NULL
+
+query ?
+SELECT CAST(CAST('-9223372036854775809' AS numeric) AS text)
+----
+-9223372036854775809
+
+query ?
+SELECT CAST(CAST('-1.50' AS numeric) AS text)
+----
+-1.50
+
+query ?
+SELECT CAST(CAST('-1' AS numeric) AS text)
+----
+-1
+
+query ?
+SELECT CAST(CAST('-0.0001' AS numeric) AS text)
+----
+-0.0001
+
+query ?
+SELECT CAST(CAST('0' AS numeric) AS text)
+----
+0
+
+query ?
+SELECT CAST(CAST('0.000' AS numeric) AS text)
+----
+0.000
+
+query ?
+SELECT CAST(CAST('0.00000000000000000001' AS numeric) AS text)
+----
+0.00000000000000000001
+
+query ?
+SELECT CAST(CAST('0.5' AS numeric) AS text)
+----
+0.5
+
+query ?
+SELECT CAST(CAST('1' AS numeric) AS text)
+----
+1
+
+query ?
+SELECT CAST(CAST('1.000' AS numeric) AS text)
+----
+1.000
+
+query ?
+SELECT CAST(CAST('3' AS numeric) AS text)
+----
+3
+
+query ?
+SELECT CAST(CAST('9999' AS numeric) AS text)
+----
+9999
+
+query ?
+SELECT CAST(CAST('10000' AS numeric) AS text)
+----
+10000
+
+query ?
+SELECT CAST(CAST('99999999.99999999' AS numeric) AS text)
+----
+99999999.99999999
+
+query ?
+SELECT CAST(CAST('340282366920938463463374607431768211455' AS numeric) AS text)
+----
+340282366920938463463374607431768211455
+
+query ?
+SELECT CAST(CAST(NULL AS numeric) AS text)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('-9223372036854775809' AS numeric) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('-1.50' AS numeric) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS numeric) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('-0.0001' AS numeric) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('0' AS numeric) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('0.000' AS numeric) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('0.00000000000000000001' AS numeric) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('0.5' AS numeric) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('1' AS numeric) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('1.000' AS numeric) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('3' AS numeric) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('9999' AS numeric) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('10000' AS numeric) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('99999999.99999999' AS numeric) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('340282366920938463463374607431768211455' AS numeric) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS numeric) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('-9223372036854775809' AS numeric) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('-1.50' AS numeric) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS numeric) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('-0.0001' AS numeric) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('0' AS numeric) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('0.000' AS numeric) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('0.00000000000000000001' AS numeric) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('0.5' AS numeric) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('1' AS numeric) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('1.000' AS numeric) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('3' AS numeric) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('9999' AS numeric) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('10000' AS numeric) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('99999999.99999999' AS numeric) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('340282366920938463463374607431768211455' AS numeric) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS numeric) AS timestamptz)
+
+query error (22P02)
+SELECT CAST(CAST('' AS text) AS boolean)
+
+query error (22P02)
+SELECT CAST(CAST(' ' AS text) AS boolean)
+
+query error (22P02)
+SELECT CAST(CAST('A' AS text) AS boolean)
+
+query error (22P02)
+SELECT CAST(CAST('a' AS text) AS boolean)
+
+query error (22P02)
+SELECT CAST(CAST('a ' AS text) AS boolean)
+
+query error (22P02)
+SELECT CAST(CAST('ab' AS text) AS boolean)
+
+query error (22P02)
+SELECT CAST(CAST('b' AS text) AS boolean)
+
+query error (22P02)
+SELECT CAST(CAST('Z' AS text) AS boolean)
+
+query error (22P02)
+SELECT CAST(CAST('é' AS text) AS boolean)
+
+query error (22P02)
+SELECT CAST(CAST('É' AS text) AS boolean)
+
+query error (22P02)
+SELECT CAST(CAST('z' AS text) AS boolean)
+
+query error (22P02)
+SELECT CAST(CAST('☃' AS text) AS boolean)
+
+query error (22P02)
+SELECT CAST(CAST('10' AS text) AS boolean)
+
+query error (22P02)
+SELECT CAST(CAST('9' AS text) AS boolean)
+
+query ?
+SELECT CAST(CAST(NULL AS text) AS boolean)
+----
+NULL
+
+query error (22P02)
+SELECT CAST(CAST('' AS text) AS smallint)
+
+query error (22P02)
+SELECT CAST(CAST(' ' AS text) AS smallint)
+
+query error (22P02)
+SELECT CAST(CAST('A' AS text) AS smallint)
+
+query error (22P02)
+SELECT CAST(CAST('a' AS text) AS smallint)
+
+query error (22P02)
+SELECT CAST(CAST('a ' AS text) AS smallint)
+
+query error (22P02)
+SELECT CAST(CAST('ab' AS text) AS smallint)
+
+query error (22P02)
+SELECT CAST(CAST('b' AS text) AS smallint)
+
+query error (22P02)
+SELECT CAST(CAST('Z' AS text) AS smallint)
+
+query error (22P02)
+SELECT CAST(CAST('é' AS text) AS smallint)
+
+query error (22P02)
+SELECT CAST(CAST('É' AS text) AS smallint)
+
+query error (22P02)
+SELECT CAST(CAST('z' AS text) AS smallint)
+
+query error (22P02)
+SELECT CAST(CAST('☃' AS text) AS smallint)
+
+query ?
+SELECT CAST(CAST('10' AS text) AS smallint)
+----
+10
+
+query ?
+SELECT CAST(CAST('9' AS text) AS smallint)
+----
+9
+
+query ?
+SELECT CAST(CAST(NULL AS text) AS smallint)
+----
+NULL
+
+query error (22P02)
+SELECT CAST(CAST('' AS text) AS integer)
+
+query error (22P02)
+SELECT CAST(CAST(' ' AS text) AS integer)
+
+query error (22P02)
+SELECT CAST(CAST('A' AS text) AS integer)
+
+query error (22P02)
+SELECT CAST(CAST('a' AS text) AS integer)
+
+query error (22P02)
+SELECT CAST(CAST('a ' AS text) AS integer)
+
+query error (22P02)
+SELECT CAST(CAST('ab' AS text) AS integer)
+
+query error (22P02)
+SELECT CAST(CAST('b' AS text) AS integer)
+
+query error (22P02)
+SELECT CAST(CAST('Z' AS text) AS integer)
+
+query error (22P02)
+SELECT CAST(CAST('é' AS text) AS integer)
+
+query error (22P02)
+SELECT CAST(CAST('É' AS text) AS integer)
+
+query error (22P02)
+SELECT CAST(CAST('z' AS text) AS integer)
+
+query error (22P02)
+SELECT CAST(CAST('☃' AS text) AS integer)
+
+query ?
+SELECT CAST(CAST('10' AS text) AS integer)
+----
+10
+
+query ?
+SELECT CAST(CAST('9' AS text) AS integer)
+----
+9
+
+query ?
+SELECT CAST(CAST(NULL AS text) AS integer)
+----
+NULL
+
+query error (22P02)
+SELECT CAST(CAST('' AS text) AS bigint)
+
+query error (22P02)
+SELECT CAST(CAST(' ' AS text) AS bigint)
+
+query error (22P02)
+SELECT CAST(CAST('A' AS text) AS bigint)
+
+query error (22P02)
+SELECT CAST(CAST('a' AS text) AS bigint)
+
+query error (22P02)
+SELECT CAST(CAST('a ' AS text) AS bigint)
+
+query error (22P02)
+SELECT CAST(CAST('ab' AS text) AS bigint)
+
+query error (22P02)
+SELECT CAST(CAST('b' AS text) AS bigint)
+
+query error (22P02)
+SELECT CAST(CAST('Z' AS text) AS bigint)
+
+query error (22P02)
+SELECT CAST(CAST('é' AS text) AS bigint)
+
+query error (22P02)
+SELECT CAST(CAST('É' AS text) AS bigint)
+
+query error (22P02)
+SELECT CAST(CAST('z' AS text) AS bigint)
+
+query error (22P02)
+SELECT CAST(CAST('☃' AS text) AS bigint)
+
+query ?
+SELECT CAST(CAST('10' AS text) AS bigint)
+----
+10
+
+query ?
+SELECT CAST(CAST('9' AS text) AS bigint)
+----
+9
+
+query ?
+SELECT CAST(CAST(NULL AS text) AS bigint)
+----
+NULL
+
+query error (22P02)
+SELECT CAST(CAST('' AS text) AS numeric)
+
+query error (22P02)
+SELECT CAST(CAST(' ' AS text) AS numeric)
+
+query error (22P02)
+SELECT CAST(CAST('A' AS text) AS numeric)
+
+query error (22P02)
+SELECT CAST(CAST('a' AS text) AS numeric)
+
+query error (22P02)
+SELECT CAST(CAST('a ' AS text) AS numeric)
+
+query error (22P02)
+SELECT CAST(CAST('ab' AS text) AS numeric)
+
+query error (22P02)
+SELECT CAST(CAST('b' AS text) AS numeric)
+
+query error (22P02)
+SELECT CAST(CAST('Z' AS text) AS numeric)
+
+query error (22P02)
+SELECT CAST(CAST('é' AS text) AS numeric)
+
+query error (22P02)
+SELECT CAST(CAST('É' AS text) AS numeric)
+
+query error (22P02)
+SELECT CAST(CAST('z' AS text) AS numeric)
+
+query error (22P02)
+SELECT CAST(CAST('☃' AS text) AS numeric)
+
+query ?
+SELECT CAST(CAST('10' AS text) AS numeric)
+----
+10
+
+query ?
+SELECT CAST(CAST('9' AS text) AS numeric)
+----
+9
+
+query ?
+SELECT CAST(CAST(NULL AS text) AS numeric)
+----
+NULL
+
+query ?
+SELECT CAST(CAST('' AS text) AS text)
+----
+""
+
+query ?
+SELECT CAST(CAST(' ' AS text) AS text)
+----
+" "
+
+query ?
+SELECT CAST(CAST('A' AS text) AS text)
+----
+A
+
+query ?
+SELECT CAST(CAST('a' AS text) AS text)
+----
+a
+
+query ?
+SELECT CAST(CAST('a ' AS text) AS text)
+----
+"a "
+
+query ?
+SELECT CAST(CAST('ab' AS text) AS text)
+----
+ab
+
+query ?
+SELECT CAST(CAST('b' AS text) AS text)
+----
+b
+
+query ?
+SELECT CAST(CAST('Z' AS text) AS text)
+----
+Z
+
+query ?
+SELECT CAST(CAST('é' AS text) AS text)
+----
+é
+
+query ?
+SELECT CAST(CAST('É' AS text) AS text)
+----
+É
+
+query ?
+SELECT CAST(CAST('z' AS text) AS text)
+----
+z
+
+query ?
+SELECT CAST(CAST('☃' AS text) AS text)
+----
+☃
+
+query ?
+SELECT CAST(CAST('10' AS text) AS text)
+----
+10
+
+query ?
+SELECT CAST(CAST('9' AS text) AS text)
+----
+9
+
+query ?
+SELECT CAST(CAST(NULL AS text) AS text)
+----
+NULL
+
+query error (22P02)
+SELECT CAST(CAST('' AS text) AS uuid)
+
+query error (22P02)
+SELECT CAST(CAST(' ' AS text) AS uuid)
+
+query error (22P02)
+SELECT CAST(CAST('A' AS text) AS uuid)
+
+query error (22P02)
+SELECT CAST(CAST('a' AS text) AS uuid)
+
+query error (22P02)
+SELECT CAST(CAST('a ' AS text) AS uuid)
+
+query error (22P02)
+SELECT CAST(CAST('ab' AS text) AS uuid)
+
+query error (22P02)
+SELECT CAST(CAST('b' AS text) AS uuid)
+
+query error (22P02)
+SELECT CAST(CAST('Z' AS text) AS uuid)
+
+query error (22P02)
+SELECT CAST(CAST('é' AS text) AS uuid)
+
+query error (22P02)
+SELECT CAST(CAST('É' AS text) AS uuid)
+
+query error (22P02)
+SELECT CAST(CAST('z' AS text) AS uuid)
+
+query error (22P02)
+SELECT CAST(CAST('☃' AS text) AS uuid)
+
+query error (22P02)
+SELECT CAST(CAST('10' AS text) AS uuid)
+
+query error (22P02)
+SELECT CAST(CAST('9' AS text) AS uuid)
+
+query ?
+SELECT CAST(CAST(NULL AS text) AS uuid)
+----
+NULL
+
+query error (22007)
+SELECT CAST(CAST('' AS text) AS timestamptz)
+
+query error (22007)
+SELECT CAST(CAST(' ' AS text) AS timestamptz)
+
+query error (22007)
+SELECT CAST(CAST('A' AS text) AS timestamptz)
+
+query error (22007)
+SELECT CAST(CAST('a' AS text) AS timestamptz)
+
+query error (22007)
+SELECT CAST(CAST('a ' AS text) AS timestamptz)
+
+query error (22007)
+SELECT CAST(CAST('ab' AS text) AS timestamptz)
+
+query error (22007)
+SELECT CAST(CAST('b' AS text) AS timestamptz)
+
+query error (22007)
+SELECT CAST(CAST('Z' AS text) AS timestamptz)
+
+query error (22007)
+SELECT CAST(CAST('é' AS text) AS timestamptz)
+
+query error (22007)
+SELECT CAST(CAST('É' AS text) AS timestamptz)
+
+query error (22007)
+SELECT CAST(CAST('z' AS text) AS timestamptz)
+
+query error (22007)
+SELECT CAST(CAST('☃' AS text) AS timestamptz)
+
+query error (22007)
+SELECT CAST(CAST('10' AS text) AS timestamptz)
+
+query error (22007)
+SELECT CAST(CAST('9' AS text) AS timestamptz)
+
+query ?
+SELECT CAST(CAST(NULL AS text) AS timestamptz)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('00000000-0000-0000-0000-000000000000' AS uuid) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('00000000-0000-0000-0000-000000000001' AS uuid) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('01941f29-7c00-7aaa-bfff-ffffffffffff' AS uuid) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('80000000-0000-0000-0000-000000000000' AS uuid) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('ffffffff-ffff-ffff-ffff-ffffffffffff' AS uuid) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS uuid) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('00000000-0000-0000-0000-000000000000' AS uuid) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('00000000-0000-0000-0000-000000000001' AS uuid) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('01941f29-7c00-7aaa-bfff-ffffffffffff' AS uuid) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('80000000-0000-0000-0000-000000000000' AS uuid) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('ffffffff-ffff-ffff-ffff-ffffffffffff' AS uuid) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS uuid) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('00000000-0000-0000-0000-000000000000' AS uuid) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('00000000-0000-0000-0000-000000000001' AS uuid) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('01941f29-7c00-7aaa-bfff-ffffffffffff' AS uuid) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('80000000-0000-0000-0000-000000000000' AS uuid) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('ffffffff-ffff-ffff-ffff-ffffffffffff' AS uuid) AS integer)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS uuid) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('00000000-0000-0000-0000-000000000000' AS uuid) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('00000000-0000-0000-0000-000000000001' AS uuid) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('01941f29-7c00-7aaa-bfff-ffffffffffff' AS uuid) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('80000000-0000-0000-0000-000000000000' AS uuid) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('ffffffff-ffff-ffff-ffff-ffffffffffff' AS uuid) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS uuid) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('00000000-0000-0000-0000-000000000000' AS uuid) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('00000000-0000-0000-0000-000000000001' AS uuid) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('01941f29-7c00-7aaa-bfff-ffffffffffff' AS uuid) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('80000000-0000-0000-0000-000000000000' AS uuid) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('ffffffff-ffff-ffff-ffff-ffffffffffff' AS uuid) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS uuid) AS numeric)
+
+query ?
+SELECT CAST(CAST('00000000-0000-0000-0000-000000000000' AS uuid) AS text)
+----
+00000000-0000-0000-0000-000000000000
+
+query ?
+SELECT CAST(CAST('00000000-0000-0000-0000-000000000001' AS uuid) AS text)
+----
+00000000-0000-0000-0000-000000000001
+
+query ?
+SELECT CAST(CAST('01941f29-7c00-7aaa-bfff-ffffffffffff' AS uuid) AS text)
+----
+01941f29-7c00-7aaa-bfff-ffffffffffff
+
+query ?
+SELECT CAST(CAST('80000000-0000-0000-0000-000000000000' AS uuid) AS text)
+----
+80000000-0000-0000-0000-000000000000
+
+query ?
+SELECT CAST(CAST('ffffffff-ffff-ffff-ffff-ffffffffffff' AS uuid) AS text)
+----
+ffffffff-ffff-ffff-ffff-ffffffffffff
+
+query ?
+SELECT CAST(CAST(NULL AS uuid) AS text)
+----
+NULL
+
+query ?
+SELECT CAST(CAST('00000000-0000-0000-0000-000000000000' AS uuid) AS uuid)
+----
+00000000-0000-0000-0000-000000000000
+
+query ?
+SELECT CAST(CAST('00000000-0000-0000-0000-000000000001' AS uuid) AS uuid)
+----
+00000000-0000-0000-0000-000000000001
+
+query ?
+SELECT CAST(CAST('01941f29-7c00-7aaa-bfff-ffffffffffff' AS uuid) AS uuid)
+----
+01941f29-7c00-7aaa-bfff-ffffffffffff
+
+query ?
+SELECT CAST(CAST('80000000-0000-0000-0000-000000000000' AS uuid) AS uuid)
+----
+80000000-0000-0000-0000-000000000000
+
+query ?
+SELECT CAST(CAST('ffffffff-ffff-ffff-ffff-ffffffffffff' AS uuid) AS uuid)
+----
+ffffffff-ffff-ffff-ffff-ffffffffffff
+
+query ?
+SELECT CAST(CAST(NULL AS uuid) AS uuid)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('00000000-0000-0000-0000-000000000000' AS uuid) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('00000000-0000-0000-0000-000000000001' AS uuid) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('01941f29-7c00-7aaa-bfff-ffffffffffff' AS uuid) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('80000000-0000-0000-0000-000000000000' AS uuid) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('ffffffff-ffff-ffff-ffff-ffffffffffff' AS uuid) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS uuid) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31 23:59:59.999999+00' AS timestamptz) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01 00:00:00+00' AS timestamptz) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('2000-01-01 00:00:00+00' AS timestamptz) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29 12:00:00.5+00' AS timestamptz) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31 23:59:59.999999+00' AS timestamptz) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS timestamptz) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31 23:59:59.999999+00' AS timestamptz) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01 00:00:00+00' AS timestamptz) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('2000-01-01 00:00:00+00' AS timestamptz) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29 12:00:00.5+00' AS timestamptz) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31 23:59:59.999999+00' AS timestamptz) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS timestamptz) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31 23:59:59.999999+00' AS timestamptz) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01 00:00:00+00' AS timestamptz) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('2000-01-01 00:00:00+00' AS timestamptz) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29 12:00:00.5+00' AS timestamptz) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31 23:59:59.999999+00' AS timestamptz) AS integer)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS timestamptz) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31 23:59:59.999999+00' AS timestamptz) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01 00:00:00+00' AS timestamptz) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('2000-01-01 00:00:00+00' AS timestamptz) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29 12:00:00.5+00' AS timestamptz) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31 23:59:59.999999+00' AS timestamptz) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS timestamptz) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31 23:59:59.999999+00' AS timestamptz) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01 00:00:00+00' AS timestamptz) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('2000-01-01 00:00:00+00' AS timestamptz) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29 12:00:00.5+00' AS timestamptz) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31 23:59:59.999999+00' AS timestamptz) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS timestamptz) AS numeric)
+
+query ?
+SELECT CAST(CAST('1969-12-31 23:59:59.999999+00' AS timestamptz) AS text)
+----
+1969-12-31 23:59:59.999999+00
+
+query ?
+SELECT CAST(CAST('1970-01-01 00:00:00+00' AS timestamptz) AS text)
+----
+1970-01-01 00:00:00+00
+
+query ?
+SELECT CAST(CAST('2000-01-01 00:00:00+00' AS timestamptz) AS text)
+----
+2000-01-01 00:00:00+00
+
+query ?
+SELECT CAST(CAST('2000-02-29 12:00:00.5+00' AS timestamptz) AS text)
+----
+2000-02-29 12:00:00.5+00
+
+query ?
+SELECT CAST(CAST('9999-12-31 23:59:59.999999+00' AS timestamptz) AS text)
+----
+9999-12-31 23:59:59.999999+00
+
+query ?
+SELECT CAST(CAST(NULL AS timestamptz) AS text)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31 23:59:59.999999+00' AS timestamptz) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01 00:00:00+00' AS timestamptz) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('2000-01-01 00:00:00+00' AS timestamptz) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29 12:00:00.5+00' AS timestamptz) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31 23:59:59.999999+00' AS timestamptz) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS timestamptz) AS uuid)
+
+query ?
+SELECT CAST(CAST('1969-12-31 23:59:59.999999+00' AS timestamptz) AS timestamptz)
+----
+1969-12-31 23:59:59.999999+00
+
+query ?
+SELECT CAST(CAST('1970-01-01 00:00:00+00' AS timestamptz) AS timestamptz)
+----
+1970-01-01 00:00:00+00
+
+query ?
+SELECT CAST(CAST('2000-01-01 00:00:00+00' AS timestamptz) AS timestamptz)
+----
+2000-01-01 00:00:00+00
+
+query ?
+SELECT CAST(CAST('2000-02-29 12:00:00.5+00' AS timestamptz) AS timestamptz)
+----
+2000-02-29 12:00:00.5+00
+
+query ?
+SELECT CAST(CAST('9999-12-31 23:59:59.999999+00' AS timestamptz) AS timestamptz)
+----
+9999-12-31 23:59:59.999999+00
+
+query ?
+SELECT CAST(CAST(NULL AS timestamptz) AS timestamptz)
+----
+NULL
+
+query ?
+SELECT CAST(0.4 AS integer)
+----
+0
+
+query ?
+SELECT CAST(0.5 AS integer)
+----
+1
+
+query ?
+SELECT CAST(1.5 AS integer)
+----
+2
+
+query ?
+SELECT CAST(2.5 AS integer)
+----
+3
+
+query ?
+SELECT CAST(-0.4 AS integer)
+----
+0
+
+query ?
+SELECT CAST(-0.5 AS integer)
+----
+-1
+
+query ?
+SELECT CAST(-1.5 AS integer)
+----
+-2
+
+query ?
+SELECT CAST(-2.5 AS integer)
+----
+-3
+
+query ?
+SELECT CAST(32767.4 AS smallint)
+----
+32767
+
+query error (22003)
+SELECT CAST(32767.5 AS smallint)
+
+query ?
+SELECT CAST(-32768.4 AS smallint)
+----
+-32768
+
+query error (22003)
+SELECT CAST(-32768.5 AS smallint)
+
+query ?
+SELECT CAST(2147483647.4 AS integer)
+----
+2147483647
+
+query error (22003)
+SELECT CAST(2147483647.5 AS integer)
+
+query error (22003)
+SELECT CAST(-2147483648.5 AS integer)
+
+query ?
+SELECT CAST(9223372036854775807.4 AS bigint)
+----
+9223372036854775807
+
+query error (22003)
+SELECT CAST(9223372036854775807.5 AS bigint)
+
+query error (22003)
+SELECT CAST(-9223372036854775808.5 AS bigint)

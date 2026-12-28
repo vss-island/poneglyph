@@ -52,7 +52,8 @@ fn child() {
         return;
     };
     let dir = Path::new(&dir);
-    let ledger = Ledger::open(dir.join("db")).unwrap();
+    // So little memory that the stores on disk are always being written.
+    let ledger = Ledger::open_with_memory(dir.join("db"), 1000).unwrap();
     thread::scope(|s| {
         for client in 0..CLIENTS {
             let ledger = &ledger;

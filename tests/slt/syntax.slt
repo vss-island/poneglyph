@@ -1,0 +1,223 @@
+# Less common ways to write things.
+statement ok
+CREATE TABLE t (a integer NULL DEFAULT 4, b text PRIMARY KEY, c numeric DEFAULT NULL)
+
+statement ok
+INSERT INTO t (b) VALUES ('x')
+
+statement ok
+INSERT INTO t VALUES (-5, 'y', 1.5), (NULL, 'z', 2)
+
+query ?
+SELECT ALL a, b FROM t ORDER BY b
+----
+4 x
+-5 y
+NULL z
+
+query ?
+SELECT $$it's$$, E'a\tb' = 'a' || E'\t' || 'b', 'it''s', E'\\x'
+----
+it's t it's \x
+
+query ?
+SELECT smallint '5', boolean 'yes', timestamptz '2026-12-28', uuid '01941f297c007aaabfffffffffffffff'
+----
+5 t 2026-12-28 00:00:00+00 01941f29-7c00-7aaa-bfff-ffffffffffff
+
+query ?
+SELECT 5::smallint + 1::bigint, '7'::integer, 'x'::varchar || 'y'
+----
+6 7 xy
+
+query ?
+SELECT +a, - - a, -(-a), a - -1 FROM t WHERE a < 0
+----
+-5 -5 -5 -4
+
+query ?
+SELECT 10 - 4 - 3, 2 + 3 * 4, (2 + 3) * 4, 7 / 2 * 2, -7 / 2, -7 % 3, 7 % -3
+----
+3 14 20 6 -3 -1 1
+
+query ?
+SELECT NOT true = false, NOT (true AND false) OR false
+----
+t t
+
+query ?
+SELECT 1 = 1 AND 2 != 3, 1 <> 1 OR NULL IS NULL
+----
+t t
+
+query ?
+SELECT count(*) AS "Total", count(a) total FROM t
+----
+3 2
+
+query ?
+SELECT count(*) FROM t HAVING count(*) = 3
+----
+3
+
+query ?
+SELECT a IS NULL AS missing, count(*) FROM t GROUP BY missing ORDER BY missing
+----
+f 2
+t 1
+
+query ?
+SELECT a FROM t GROUP BY t.a ORDER BY t.a
+----
+-5
+4
+NULL
+
+query ?
+SELECT a + 1, a + 1 FROM t GROUP BY a ORDER BY a + 1
+----
+-4 -4
+5 5
+NULL NULL
+
+query ?
+SELECT max(a) - min(a) FROM t GROUP BY 1 + 1 - 2 = 0
+----
+9
+
+statement error (42803)
+SELECT a, count(*) FROM t
+
+statement error (42803)
+SELECT * FROM t GROUP BY a
+
+statement error (42803)
+SELECT c FROM t GROUP BY a HAVING c > 1
+
+statement error (42803)
+SELECT b FROM t ORDER BY count(*)
+
+statement error (42804)
+SELECT a FROM t WHERE a
+
+statement error (42804)
+SELECT a FROM t GROUP BY a HAVING 'x' || 'y'
+
+statement error (42804)
+SELECT a FROM t WHERE NOT a
+
+statement error (42804)
+SELECT true AND 1
+
+statement error (42883)
+SELECT true + 1
+
+statement error (42883)
+SELECT -true
+
+statement error (42883)
+SELECT +true
+
+statement error (22P02)
+SELECT 'a' || 'b' + 1
+
+statement error (42883)
+SELECT 1 || 2
+
+statement error (42883)
+SELECT a = b FROM t
+
+statement error (42883)
+SELECT 1 LIKE 2
+
+statement error (42846)
+SELECT CAST(true AS timestamptz)
+
+statement error (42601)
+SELECT *
+
+statement error (42601)
+SELECT FROM WHERE
+
+statement error (42601)
+SELECT 'open
+
+statement error (42601)
+INSERT INTO t
+
+statement error (42P02)
+SELECT $0
+
+query ?
+SELECT 1 /* a /* nested */ comment */ + 1 -- and another
+----
+2
+
+query ?
+SELECT coalesce(NULL, 'a'), coalesce(NULL, NULL) IS NULL, coalesce(NULL, 1, 2.5)
+----
+a t 1
+
+query ?
+SELECT CASE WHEN a < 0 THEN 'low' WHEN a > 0 THEN 'high' END, CASE a WHEN 4 THEN b ELSE '-' END FROM t ORDER BY b
+----
+high x
+low -
+NULL -
+
+query ?
+SELECT '2026-12-28 01:00:00+00' < timestamptz '2026-12-28 02:00:00+02', timestamptz '2026-12-28 23:59:59-12'
+----
+f 2026-12-29 11:59:59+00
+
+query ?
+SELECT now() = now(), now() = current_timestamp, now() > '2020-01-01'
+----
+t t t
+
+query ?
+SELECT now() IS NULL, length(CAST(gen_random_uuid() AS text)), gen_random_uuid() = gen_random_uuid()
+----
+f 36 f
+
+query ?
+SELECT current_schema() IS NULL, current_user IS NULL, version() LIKE 'PostgreSQL 16.%'
+----
+f f t
+
+statement ok
+CREATE TABLE d (k integer PRIMARY KEY, at timestamptz DEFAULT now(), id uuid DEFAULT gen_random_uuid(), n integer DEFAULT 2 + 3)
+
+statement ok
+INSERT INTO d (k) VALUES (1), (2)
+
+query ?
+SELECT count(at), min(at) = max(at), count(id), sum(n) FROM d
+----
+2 t 2 10
+
+query ?
+SELECT count(*) FROM d GROUP BY id
+----
+1
+1
+
+query ?
+SELECT pg_catalog.lower('A'), pg_catalog.count(*) FROM t
+----
+a 3
+
+statement error (42883)
+SELECT information_schema.lower('A')
+
+statement error (42804)
+SELECT coalesce(1, true)
+
+statement error (42804)
+SELECT coalesce('a'::text, 1)
+
+statement error (42804)
+SELECT CASE WHEN true THEN 1 ELSE true END
+
+statement error (42804)
+SELECT CASE WHEN true THEN 'a'::text ELSE 1 END

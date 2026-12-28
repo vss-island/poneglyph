@@ -1,0 +1,242 @@
+# Truth tables with null.
+# Made by tests/postgres/matrix.rs with the answers of Postgres. Don't edit it.
+
+query ?
+SELECT NOT true, true IS TRUE, true IS NOT TRUE, true IS FALSE, true IS NOT FALSE, true IS NULL, true IS NOT NULL
+----
+f t f f t f t
+
+query ?
+SELECT true AND true, true OR true
+----
+t t
+
+query ?
+SELECT NOT (true AND true), NOT true OR NOT true
+----
+f f
+
+query ?
+SELECT true AND true OR true, true OR true AND true, (true OR true) AND true, CASE WHEN true THEN true ELSE true END, CASE WHEN true THEN true WHEN true THEN true END
+----
+t t t t t
+
+query ?
+SELECT true AND true OR false, true OR true AND false, (true OR true) AND false, CASE WHEN true THEN true ELSE false END, CASE WHEN true THEN true WHEN true THEN false END
+----
+t t f t t
+
+query ?
+SELECT true AND true OR CAST(NULL AS boolean), true OR true AND CAST(NULL AS boolean), (true OR true) AND CAST(NULL AS boolean), CASE WHEN true THEN true ELSE CAST(NULL AS boolean) END, CASE WHEN true THEN true WHEN true THEN CAST(NULL AS boolean) END
+----
+t t NULL t t
+
+query ?
+SELECT true AND false, true OR false
+----
+f t
+
+query ?
+SELECT NOT (true AND false), NOT true OR NOT false
+----
+t t
+
+query ?
+SELECT true AND false OR true, true OR false AND true, (true OR false) AND true, CASE WHEN true THEN false ELSE true END, CASE WHEN true THEN false WHEN false THEN true END
+----
+t t t f f
+
+query ?
+SELECT true AND false OR false, true OR false AND false, (true OR false) AND false, CASE WHEN true THEN false ELSE false END, CASE WHEN true THEN false WHEN false THEN false END
+----
+f t f f f
+
+query ?
+SELECT true AND false OR CAST(NULL AS boolean), true OR false AND CAST(NULL AS boolean), (true OR false) AND CAST(NULL AS boolean), CASE WHEN true THEN false ELSE CAST(NULL AS boolean) END, CASE WHEN true THEN false WHEN false THEN CAST(NULL AS boolean) END
+----
+NULL t NULL f f
+
+query ?
+SELECT true AND CAST(NULL AS boolean), true OR CAST(NULL AS boolean)
+----
+NULL t
+
+query ?
+SELECT NOT (true AND CAST(NULL AS boolean)), NOT true OR NOT CAST(NULL AS boolean)
+----
+NULL NULL
+
+query ?
+SELECT true AND CAST(NULL AS boolean) OR true, true OR CAST(NULL AS boolean) AND true, (true OR CAST(NULL AS boolean)) AND true, CASE WHEN true THEN CAST(NULL AS boolean) ELSE true END, CASE WHEN true THEN CAST(NULL AS boolean) WHEN CAST(NULL AS boolean) THEN true END
+----
+t t t NULL NULL
+
+query ?
+SELECT true AND CAST(NULL AS boolean) OR false, true OR CAST(NULL AS boolean) AND false, (true OR CAST(NULL AS boolean)) AND false, CASE WHEN true THEN CAST(NULL AS boolean) ELSE false END, CASE WHEN true THEN CAST(NULL AS boolean) WHEN CAST(NULL AS boolean) THEN false END
+----
+NULL t f NULL NULL
+
+query ?
+SELECT true AND CAST(NULL AS boolean) OR CAST(NULL AS boolean), true OR CAST(NULL AS boolean) AND CAST(NULL AS boolean), (true OR CAST(NULL AS boolean)) AND CAST(NULL AS boolean), CASE WHEN true THEN CAST(NULL AS boolean) ELSE CAST(NULL AS boolean) END, CASE WHEN true THEN CAST(NULL AS boolean) WHEN CAST(NULL AS boolean) THEN CAST(NULL AS boolean) END
+----
+NULL t NULL NULL NULL
+
+query ?
+SELECT NOT false, false IS TRUE, false IS NOT TRUE, false IS FALSE, false IS NOT FALSE, false IS NULL, false IS NOT NULL
+----
+t f t t f f t
+
+query ?
+SELECT false AND true, false OR true
+----
+f t
+
+query ?
+SELECT NOT (false AND true), NOT false OR NOT true
+----
+t t
+
+query ?
+SELECT false AND true OR true, false OR true AND true, (false OR true) AND true, CASE WHEN false THEN true ELSE true END, CASE WHEN false THEN true WHEN true THEN true END
+----
+t t t t t
+
+query ?
+SELECT false AND true OR false, false OR true AND false, (false OR true) AND false, CASE WHEN false THEN true ELSE false END, CASE WHEN false THEN true WHEN true THEN false END
+----
+f f f f f
+
+query ?
+SELECT false AND true OR CAST(NULL AS boolean), false OR true AND CAST(NULL AS boolean), (false OR true) AND CAST(NULL AS boolean), CASE WHEN false THEN true ELSE CAST(NULL AS boolean) END, CASE WHEN false THEN true WHEN true THEN CAST(NULL AS boolean) END
+----
+NULL NULL NULL NULL NULL
+
+query ?
+SELECT false AND false, false OR false
+----
+f f
+
+query ?
+SELECT NOT (false AND false), NOT false OR NOT false
+----
+t t
+
+query ?
+SELECT false AND false OR true, false OR false AND true, (false OR false) AND true, CASE WHEN false THEN false ELSE true END, CASE WHEN false THEN false WHEN false THEN true END
+----
+t f f t NULL
+
+query ?
+SELECT false AND false OR false, false OR false AND false, (false OR false) AND false, CASE WHEN false THEN false ELSE false END, CASE WHEN false THEN false WHEN false THEN false END
+----
+f f f f NULL
+
+query ?
+SELECT false AND false OR CAST(NULL AS boolean), false OR false AND CAST(NULL AS boolean), (false OR false) AND CAST(NULL AS boolean), CASE WHEN false THEN false ELSE CAST(NULL AS boolean) END, CASE WHEN false THEN false WHEN false THEN CAST(NULL AS boolean) END
+----
+NULL f f NULL NULL
+
+query ?
+SELECT false AND CAST(NULL AS boolean), false OR CAST(NULL AS boolean)
+----
+f NULL
+
+query ?
+SELECT NOT (false AND CAST(NULL AS boolean)), NOT false OR NOT CAST(NULL AS boolean)
+----
+t t
+
+query ?
+SELECT false AND CAST(NULL AS boolean) OR true, false OR CAST(NULL AS boolean) AND true, (false OR CAST(NULL AS boolean)) AND true, CASE WHEN false THEN CAST(NULL AS boolean) ELSE true END, CASE WHEN false THEN CAST(NULL AS boolean) WHEN CAST(NULL AS boolean) THEN true END
+----
+t NULL NULL t NULL
+
+query ?
+SELECT false AND CAST(NULL AS boolean) OR false, false OR CAST(NULL AS boolean) AND false, (false OR CAST(NULL AS boolean)) AND false, CASE WHEN false THEN CAST(NULL AS boolean) ELSE false END, CASE WHEN false THEN CAST(NULL AS boolean) WHEN CAST(NULL AS boolean) THEN false END
+----
+f f f f NULL
+
+query ?
+SELECT false AND CAST(NULL AS boolean) OR CAST(NULL AS boolean), false OR CAST(NULL AS boolean) AND CAST(NULL AS boolean), (false OR CAST(NULL AS boolean)) AND CAST(NULL AS boolean), CASE WHEN false THEN CAST(NULL AS boolean) ELSE CAST(NULL AS boolean) END, CASE WHEN false THEN CAST(NULL AS boolean) WHEN CAST(NULL AS boolean) THEN CAST(NULL AS boolean) END
+----
+NULL NULL NULL NULL NULL
+
+query ?
+SELECT NOT CAST(NULL AS boolean), CAST(NULL AS boolean) IS TRUE, CAST(NULL AS boolean) IS NOT TRUE, CAST(NULL AS boolean) IS FALSE, CAST(NULL AS boolean) IS NOT FALSE, CAST(NULL AS boolean) IS NULL, CAST(NULL AS boolean) IS NOT NULL
+----
+NULL f t f t t f
+
+query ?
+SELECT CAST(NULL AS boolean) AND true, CAST(NULL AS boolean) OR true
+----
+NULL t
+
+query ?
+SELECT NOT (CAST(NULL AS boolean) AND true), NOT CAST(NULL AS boolean) OR NOT true
+----
+NULL NULL
+
+query ?
+SELECT CAST(NULL AS boolean) AND true OR true, CAST(NULL AS boolean) OR true AND true, (CAST(NULL AS boolean) OR true) AND true, CASE WHEN CAST(NULL AS boolean) THEN true ELSE true END, CASE WHEN CAST(NULL AS boolean) THEN true WHEN true THEN true END
+----
+t t t t t
+
+query ?
+SELECT CAST(NULL AS boolean) AND true OR false, CAST(NULL AS boolean) OR true AND false, (CAST(NULL AS boolean) OR true) AND false, CASE WHEN CAST(NULL AS boolean) THEN true ELSE false END, CASE WHEN CAST(NULL AS boolean) THEN true WHEN true THEN false END
+----
+NULL NULL f f f
+
+query ?
+SELECT CAST(NULL AS boolean) AND true OR CAST(NULL AS boolean), CAST(NULL AS boolean) OR true AND CAST(NULL AS boolean), (CAST(NULL AS boolean) OR true) AND CAST(NULL AS boolean), CASE WHEN CAST(NULL AS boolean) THEN true ELSE CAST(NULL AS boolean) END, CASE WHEN CAST(NULL AS boolean) THEN true WHEN true THEN CAST(NULL AS boolean) END
+----
+NULL NULL NULL NULL NULL
+
+query ?
+SELECT CAST(NULL AS boolean) AND false, CAST(NULL AS boolean) OR false
+----
+f NULL
+
+query ?
+SELECT NOT (CAST(NULL AS boolean) AND false), NOT CAST(NULL AS boolean) OR NOT false
+----
+t t
+
+query ?
+SELECT CAST(NULL AS boolean) AND false OR true, CAST(NULL AS boolean) OR false AND true, (CAST(NULL AS boolean) OR false) AND true, CASE WHEN CAST(NULL AS boolean) THEN false ELSE true END, CASE WHEN CAST(NULL AS boolean) THEN false WHEN false THEN true END
+----
+t NULL NULL t NULL
+
+query ?
+SELECT CAST(NULL AS boolean) AND false OR false, CAST(NULL AS boolean) OR false AND false, (CAST(NULL AS boolean) OR false) AND false, CASE WHEN CAST(NULL AS boolean) THEN false ELSE false END, CASE WHEN CAST(NULL AS boolean) THEN false WHEN false THEN false END
+----
+f NULL f f NULL
+
+query ?
+SELECT CAST(NULL AS boolean) AND false OR CAST(NULL AS boolean), CAST(NULL AS boolean) OR false AND CAST(NULL AS boolean), (CAST(NULL AS boolean) OR false) AND CAST(NULL AS boolean), CASE WHEN CAST(NULL AS boolean) THEN false ELSE CAST(NULL AS boolean) END, CASE WHEN CAST(NULL AS boolean) THEN false WHEN false THEN CAST(NULL AS boolean) END
+----
+NULL NULL NULL NULL NULL
+
+query ?
+SELECT CAST(NULL AS boolean) AND CAST(NULL AS boolean), CAST(NULL AS boolean) OR CAST(NULL AS boolean)
+----
+NULL NULL
+
+query ?
+SELECT NOT (CAST(NULL AS boolean) AND CAST(NULL AS boolean)), NOT CAST(NULL AS boolean) OR NOT CAST(NULL AS boolean)
+----
+NULL NULL
+
+query ?
+SELECT CAST(NULL AS boolean) AND CAST(NULL AS boolean) OR true, CAST(NULL AS boolean) OR CAST(NULL AS boolean) AND true, (CAST(NULL AS boolean) OR CAST(NULL AS boolean)) AND true, CASE WHEN CAST(NULL AS boolean) THEN CAST(NULL AS boolean) ELSE true END, CASE WHEN CAST(NULL AS boolean) THEN CAST(NULL AS boolean) WHEN CAST(NULL AS boolean) THEN true END
+----
+t NULL NULL t NULL
+
+query ?
+SELECT CAST(NULL AS boolean) AND CAST(NULL AS boolean) OR false, CAST(NULL AS boolean) OR CAST(NULL AS boolean) AND false, (CAST(NULL AS boolean) OR CAST(NULL AS boolean)) AND false, CASE WHEN CAST(NULL AS boolean) THEN CAST(NULL AS boolean) ELSE false END, CASE WHEN CAST(NULL AS boolean) THEN CAST(NULL AS boolean) WHEN CAST(NULL AS boolean) THEN false END
+----
+NULL NULL f f NULL
+
+query ?
+SELECT CAST(NULL AS boolean) AND CAST(NULL AS boolean) OR CAST(NULL AS boolean), CAST(NULL AS boolean) OR CAST(NULL AS boolean) AND CAST(NULL AS boolean), (CAST(NULL AS boolean) OR CAST(NULL AS boolean)) AND CAST(NULL AS boolean), CASE WHEN CAST(NULL AS boolean) THEN CAST(NULL AS boolean) ELSE CAST(NULL AS boolean) END, CASE WHEN CAST(NULL AS boolean) THEN CAST(NULL AS boolean) WHEN CAST(NULL AS boolean) THEN CAST(NULL AS boolean) END
+----
+NULL NULL NULL NULL NULL
