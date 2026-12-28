@@ -83,12 +83,13 @@ impl Cluster {
     }
 
     /// `end` is what a shard has said about the end of its log at some time. All records up to that time
-    /// must be before it, even if the shard has restarted since.
+    /// must be before it, even if the shard has restarted since. Only the first record of a new leader may
+    /// come later, because it says nothing about money.
     pub fn check_end(&self, shard: usize, at: u64, end: LogPosition) {
         assert!(end.offset <= self.disks[shard].bytes().len() as u64);
         for (lsn, entry) in (1..).zip(self.records(shard)) {
             assert!(
-                lsn < end.next_lsn || entry.at > at,
+                lsn < end.next_lsn || entry.at > at || entry.record == Record::Leader,
                 "record {lsn} of shard {shard} came after the end at {at}: {entry:?}"
             );
         }

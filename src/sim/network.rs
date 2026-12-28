@@ -6,7 +6,7 @@ use crate::log::LogPosition;
 
 /// A client that passes the same money on from account to account. It sends each transaction only
 /// after the one before was confirmed, so the ledger never has a reason to refuse one.
-struct Payer {
+pub struct Payer {
     /// Has exactly [`Payer::AMOUNT`], and nobody else uses it. `None` at the start.
     wallet: Option<AccountId>,
     /// Transactions still to be sent for the current payment, the next one last.
@@ -15,13 +15,13 @@ struct Payer {
     sent: Option<Token>,
     /// How often it has made a plan, which makes its ids unique.
     plans: u128,
-    payments: usize,
+    pub payments: usize,
 }
 
 impl Payer {
     const AMOUNT: u128 = 7;
 
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             wallet: None,
             planned: Vec::new(),
@@ -59,7 +59,7 @@ impl Payer {
     }
 
     /// Sends the next transaction, or the same one again if there was no answer.
-    fn act(&mut self, c: &mut Cluster, number: usize) {
+    pub fn act(&mut self, c: &mut Cluster, number: usize) {
         if let Some(token) = self.sent {
             if c.unanswered.contains_key(&token) {
                 return;
@@ -121,7 +121,7 @@ fn number(value: &Value) -> u128 {
 
 /// A client that looks at all shards at one time, again and again.
 #[derive(Default)]
-struct Auditor {
+pub struct Auditor {
     clocks: Arc<Mutex<Vec<u64>>>,
     /// Whether the clocks have been asked for, and how often it has looked since then.
     asked: Option<usize>,
@@ -133,7 +133,7 @@ struct Auditor {
 }
 
 impl Auditor {
-    fn act(&mut self, c: &mut Cluster) {
+    pub fn act(&mut self, c: &mut Cluster) {
         let shards = c.disks.len();
         let Some(waited) = &mut self.asked else {
             self.clocks = Arc::default();
@@ -226,7 +226,7 @@ impl Auditor {
 
     /// Compares what it saw with what the shards say about the past in the end. Returns how much
     /// that was.
-    fn check(&self, c: &Cluster) -> usize {
+    pub fn check(&self, c: &Cluster) -> usize {
         let seen = lock(&self.seen);
         for (at, shard, found) in seen.iter() {
             let state = c.shards[*shard].state();

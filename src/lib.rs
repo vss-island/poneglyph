@@ -11,6 +11,9 @@ mod old_rows;
 mod pace;
 mod question;
 mod record;
+// The server doesn't use it yet, only the simulation.
+#[allow(dead_code)]
+mod replica;
 mod server;
 mod shard;
 #[cfg(test)]

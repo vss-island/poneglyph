@@ -4,6 +4,7 @@
 //! them in the middle of a random disk operation, then loses or damages whatever was not synced.
 //! That covers power loss, which killing a real process can't. A failure prints its seed.
 
+mod copies;
 mod cuts;
 mod network;
 mod rows;

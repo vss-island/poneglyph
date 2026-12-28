@@ -156,6 +156,10 @@ pub(crate) enum Record {
     /// Attempts of this shard may have had any number below `until`. After a restart it goes on from
     /// there. A number that was used twice could make a participant post the wrong transaction.
     Attempts { until: u64 },
+    /// Another copy of the shard has become the leader. This is the first record of each leader, and
+    /// it changes nothing. All copies make it on their own, so its timestamp is just one more than the
+    /// one before, even if there is a higher [`Record::Ceiling`].
+    Leader,
 }
 
 impl Record {
@@ -171,7 +175,8 @@ impl Record {
             | Self::Posted { .. }
             | Self::Released { .. }
             | Self::Ceiling { .. }
-            | Self::Attempts { .. } => &[],
+            | Self::Attempts { .. }
+            | Self::Leader => &[],
         }
     }
 
@@ -232,6 +237,7 @@ impl Record {
                 out.push(10);
                 out.extend(until.to_le_bytes());
             }
+            Self::Leader => out.push(11),
         }
     }
 
@@ -279,6 +285,7 @@ impl Record {
             10 => Self::Attempts {
                 until: u64::from_le_bytes(take(input)?),
             },
+            11 => Self::Leader,
             _ => return None,
         })
     }

@@ -317,6 +317,7 @@ the shard that has the answer. The transfers of one account come from its histor
 | `src/backup.rs` | Backups and restoring them, described in [docs/backup-format.md](docs/backup-format.md) |
 | `src/store/`, `src/entry.rs` | The store and what is in it, described in [docs/store-format.md](docs/store-format.md) |
 | `src/log.rs`, `src/record.rs` | The log, described in [docs/log-format.md](docs/log-format.md) |
+| `src/replica/` | One of several copies of a shard, which agree through Raft. The server doesn't use it yet |
 | `src/sql/` | SQL: `plan.rs` and `bind.rs` resolve names and types, `session.rs` runs statements |
 | `src/server.rs`, `src/main.rs` | The Postgres protocol and the server program |
 | `src/sim.rs`, `src/sim/` | Crash tests on a simulated disk, and on a bad network |
@@ -378,6 +379,7 @@ things going wrong. The tests here copy that:
 | `src/sim.rs` | Stops the shards inside random disk operations, then loses or damages whatever was not synced. Compares balances, histories and stores with the transfers that were sent |
 | `src/sim/network.rs` | Also loses, repeats and reorders the messages between shards, and restarts single shards while the others carry on |
 | `src/sim/rows.rs` | Moves amounts between rows on such a network, which must keep their sum, also for those who read in the meantime |
+| `src/sim/copies.rs` | Keeps three copies of each shard, on machines that crash, get cut off or are lost for good. No confirmed transfer may get lost, and a leader that was replaced must not say anything |
 | `src/sim/cuts.rs` | Cuts the logs of these simulations at random times, as restoring a backup does, and compares the result with the past of the original |
 | `src/sim/faults.rs` | Makes reads, writes and syncs fail, and fills up the disk, before it cuts the power |
 | `tests/kill.rs` | Kills a real process with `SIGKILL`, over and over |
