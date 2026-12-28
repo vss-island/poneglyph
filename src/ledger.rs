@@ -19,8 +19,9 @@ use crate::cluster::moving::MoverThreads;
 use crate::cluster::node_file::{self, LogEnd, NodeFile, OwnFile};
 use crate::log::{FILE_HEADER_LEN, FIRST_EPOCH, Log, LogIdentity};
 use crate::question::{Answer, Question};
+use crate::replica::{Replica, Settings, VoteFile};
 use crate::shard::{Shard, recover_all};
-use crate::storage::{FsDirectory, StorageError, sync_dir};
+use crate::storage::{Directory, FsDirectory, StorageError, sync_dir};
 use crate::types::{
     Account, AccountBalance, AccountId, CommitReceipt, Error, PostedTransfer, Receipt, Reject,
     ShardId, ShardSummary, Totals, Transaction, Transfer, TransferId,
@@ -101,7 +102,7 @@ impl Ledger {
             shard: MANIFEST_SHARD,
             shard_count: cluster.shard_count,
         };
-        let file = NodeFile::new(node, cluster.node(node)?.first_shards())?;
+        let file = NodeFile::new(node, cluster.first_shards(node)?)?;
         if cluster.restored.is_some() && !file.shards.is_empty() {
             return Err(Error::Cluster(format!(
                 "this cluster is restored from a backup, so node {node} needs the backup too"
@@ -140,6 +141,11 @@ impl Ledger {
         };
         make_logs(dir, identity, &shards)?;
         if let Some(node) = node {
+            for (shard, _) in node.copies() {
+                let identity = LogIdentity { shard, ..*identity };
+                let created = VoteFile::create(vote_directory(dir)?, identity);
+                created.map_err(|e| storage_error(dir, shard, e))?;
+            }
             node.write(dir)?;
         }
         sync_dir(dir)?;
@@ -216,7 +222,9 @@ impl Ledger {
         };
 
         // Open every log before starting any thread, so a damaged one leaves nothing running.
-        let part = memory.unwrap_or_else(|| memory_per_shard(own_shards.len()));
+        let copies = node_file.as_ref().map_or(Vec::new(), NodeFile::copies);
+        let count = own_shards.len() + copies.len();
+        let part = memory.unwrap_or_else(|| memory_per_shard(count));
         let shards = own_shards.iter().map(|(id, epoch)| {
             let mut shard = open_shard(dir, &manifest, *id, part)?;
             let set = shard.set_epoch(*epoch);
@@ -234,6 +242,11 @@ impl Ledger {
         let shards = shards.map(|(shard, (_, epoch))| (shard, epoch));
         let actors = ActorSystem::start(shards.collect(), manifest.shard_count, links.collect())?;
         let actors = Arc::new(actors);
+        for (shard, copies) in copies {
+            let own = node_file.as_ref().expect("it has the copies").node;
+            let replica = open_copy(dir, &manifest, shard, (own, &copies), part);
+            actors.add_copy(shard, replica.map_err(|e| e.to_string()))?;
+        }
         let (mut movers, mut network) = (None, None);
         if let (Some((cluster, _, listener)), Some(mut file)) = (node, node_file) {
             file.count_start()?;
@@ -600,6 +613,14 @@ fn own_node_file(
         (Some(file), Some((_, own, _))) if file.node != *own => {
             format!("{place} belongs to node {}, not to node {own}", file.node)
         }
+        (Some(file), Some((cluster, ..)))
+            if file
+                .shards
+                .iter()
+                .any(|h| h.copies.len().max(1) != usize::from(cluster.copies)) =>
+        {
+            format!("{place} was created with another number of copies, which can't be changed yet")
+        }
         (Some(file), Some((cluster, own, _))) => {
             cluster.node(*own)?;
             return Ok(Some(file));
@@ -632,20 +653,55 @@ pub(crate) fn open_shard(
     shard: ShardId,
     memory: usize,
 ) -> Result<FileShard, Error> {
-    let path = log_path(dir, shard);
+    let file = open_log(dir, shard)?;
     let identity = LogIdentity { shard, ..*identity };
-    let file = match OpenOptions::new().read(true).write(true).open(&path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Err(Error::Corrupt {
-                path,
-                detail: "the shard's log is missing".into(),
-            });
-        }
-        other => other?,
-    };
     let directory = FsDirectory::open(store_path(dir, shard))?;
     let opened = Shard::open(file, Box::new(directory), &identity, memory);
     opened.map_err(|e| storage_error(dir, shard, e))
+}
+
+/// Opens the files of a copy of a shard. `node` has the number of this node and those of all nodes with
+/// a copy.
+fn open_copy(
+    dir: &Path,
+    identity: &LogIdentity,
+    shard: ShardId,
+    (own, copies): (u16, &[u16]),
+    memory: usize,
+) -> Result<Replica<File, ReplyTo>, Error> {
+    let file = open_log(dir, shard)?;
+    let identity = LogIdentity { shard, ..*identity };
+    let settings = Settings {
+        identity,
+        id: own.into(),
+        copies: copies.iter().map(|node| u64::from(*node)).collect(),
+        memory,
+        patience: None,
+    };
+    let store = store_path(dir, shard);
+    let open_store = move || {
+        let directory = FsDirectory::open(store.clone())?;
+        Ok(Box::new(directory) as Box<dyn Directory>)
+    };
+    let vote = VoteFile::open(vote_directory(dir)?, identity);
+    let opened = vote.and_then(|vote| Replica::open(settings, file, vote, Box::new(open_store)));
+    opened.map_err(|e| storage_error(dir, shard, e))
+}
+
+/// Where the votes of the copies are.
+fn vote_directory(dir: &Path) -> io::Result<Box<dyn Directory>> {
+    Ok(Box::new(FsDirectory::open(dir.into())?))
+}
+
+fn open_log(dir: &Path, shard: ShardId) -> Result<File, Error> {
+    let path = log_path(dir, shard);
+    match OpenOptions::new().read(true).write(true).open(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(Error::Corrupt {
+            path,
+            detail: "the shard's log is missing".into(),
+        }),
+        other => Ok(other?),
+    }
 }
 
 /// Checks every log in `dir` before a new ledger touches any of them.

@@ -77,6 +77,7 @@ impl<S: Storage> Frames<S> {
         }
     }
 
+    #[cfg(test)]
     pub fn count(&self) -> u64 {
         self.count
     }

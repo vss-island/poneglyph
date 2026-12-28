@@ -18,6 +18,7 @@ getrandom = { version = "0.3", features = ["std"] }
 indexmap = { version = "2", default-features = false, features = ["std"] }
 pgwire = { version = "0.44", default-features = false, features = ["server-api"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
+prost = "0.14"
 # The last release needs `protoc` to build. This commit brings its own.
 raft = { git = "https://github.com/tikv/raft-rs", rev = "b7a2521ac2fb5a68fab382eb62145f29ae1f4163", default-features = false, features = ["prost-codec"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }

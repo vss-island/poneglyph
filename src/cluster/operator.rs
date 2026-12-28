@@ -101,6 +101,7 @@ impl Cluster {
                 node: OPERATOR,
                 start: Start::default(),
                 shards: Vec::new(),
+                copies: Vec::new(),
                 now: now(),
             };
             let hello = wire::greet(&mut stream, &own).await?;

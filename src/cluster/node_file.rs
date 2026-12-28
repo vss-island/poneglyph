@@ -17,7 +17,9 @@ use crate::types::{Error, ShardId};
 pub(crate) const NAME: &str = "NODE";
 
 const MAGIC: [u8; 8] = *b"PONEGNOD";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
+/// Without copies.
+const OLD_VERSION: u32 = 2;
 
 /// One start of a node's program. The other nodes remember the last one that they have met.
 ///
@@ -63,7 +65,7 @@ pub(crate) struct NodeFile {
 }
 
 /// A shard whose log is in the same directory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Holding {
     pub shard: ShardId,
     /// How often the shard has moved, plus one. The node with the highest number has the shard.
@@ -71,6 +73,10 @@ pub(crate) struct Holding {
     /// Set if the shard was given to another node, which has the shard from this epoch on. The files
     /// only stay until that node has them all.
     pub given: Option<Given>,
+    /// The numbers of all nodes with a copy, this one included. Empty if there is only this one, and
+    /// then nothing here is about Raft. Otherwise the epoch doesn't count, because the log has the
+    /// terms, and the shard is never given away.
+    pub copies: Vec<u16>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,16 +115,17 @@ fn random() -> io::Result<u128> {
 
 impl NodeFile {
     /// For a new node, which has not been started yet.
-    pub fn new(node: u16, shards: Vec<ShardId>) -> io::Result<Self> {
+    pub fn new(node: u16, shards: Vec<(ShardId, Vec<u16>)>) -> io::Result<Self> {
         let start = Start {
             id: random()?,
             count: 0,
             run: random()?,
         };
-        let shards = shards.into_iter().map(|shard| Holding {
+        let shards = shards.into_iter().map(|(shard, copies)| Holding {
             shard,
             epoch: 1,
             given: None,
+            copies,
         });
         Ok(Self {
             node,
@@ -183,10 +190,17 @@ impl NodeFile {
             || self.get(shard).is_some_and(|h| h.epoch >= epoch)
     }
 
-    /// The shards that run on this node, and their epochs.
+    /// The shards that run only on this node, and their epochs.
     pub fn running(&self) -> Vec<(ShardId, u64)> {
-        let shards = self.shards.iter().filter(|h| h.given.is_none());
+        let shards = self.shards.iter();
+        let shards = shards.filter(|h| h.given.is_none() && h.copies.is_empty());
         shards.map(|h| (h.shard, h.epoch)).collect()
+    }
+
+    /// The shards that this node has a copy of, and the nodes with all copies.
+    pub fn copies(&self) -> Vec<(ShardId, Vec<u16>)> {
+        let shards = self.shards.iter().filter(|h| !h.copies.is_empty());
+        shards.map(|h| (h.shard, h.copies.clone())).collect()
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -209,6 +223,10 @@ impl NodeFile {
             out.extend(given.end.last_crc.to_le_bytes());
             out.extend(given.end.len.to_le_bytes());
             out.extend(holding.epoch.to_le_bytes());
+            out.extend((holding.copies.len() as u16).to_le_bytes());
+            for node in &holding.copies {
+                out.extend(node.to_le_bytes());
+            }
         }
         out.extend((self.left.len() as u16).to_le_bytes());
         for (shard, epoch) in &self.left {
@@ -233,17 +251,18 @@ impl NodeFile {
         let mut input = bytes;
         let magic: [u8; 8] = take(&mut input).ok_or(damaged)?;
         let version = take(&mut input).ok_or(damaged)?;
-        if magic != MAGIC || u32::from_le_bytes(version) != VERSION {
+        let version = u32::from_le_bytes(version);
+        if magic != MAGIC || ![OLD_VERSION, VERSION].contains(&version) {
             return Err("its format is not supported");
         }
-        let file = Self::decode_content(&mut input);
+        let file = Self::decode_content(&mut input, version);
         file.filter(|_| input.is_empty()).ok_or(damaged)
     }
 
-    fn decode_content(input: &mut &[u8]) -> Option<Self> {
+    fn decode_content(input: &mut &[u8], version: u32) -> Option<Self> {
         let node = take_u16(input)?;
         let start = take_start(input)?;
-        let shards = (0..take_u16(input)?).map(|_| take_holding(input));
+        let shards = (0..take_u16(input)?).map(|_| take_holding(input, version));
         let shards = shards.collect::<Option<_>>()?;
         let left = (0..take_u16(input)?)
             .map(|_| Some((ShardId(take_u16(input)?), u64::from_le_bytes(take(input)?))));
@@ -276,17 +295,23 @@ fn take_u16(input: &mut &[u8]) -> Option<u16> {
     take(input).map(u16::from_le_bytes)
 }
 
-fn take_holding(input: &mut &[u8]) -> Option<Holding> {
+fn take_holding(input: &mut &[u8], version: u32) -> Option<Holding> {
     let shard = ShardId(take_u16(input)?);
     let to = take_u16(input)?;
     let last_crc = u32::from_le_bytes(take(input)?);
     let len = u64::from_le_bytes(take(input)?);
     let epoch = u64::from_le_bytes(take(input)?);
     let end = LogEnd { len, last_crc };
+    let copies = match version {
+        OLD_VERSION => 0,
+        _ => take_u16(input)?,
+    };
+    let copies = (0..copies).map(|_| take_u16(input));
     Some(Holding {
         shard,
         epoch,
         given: (to != 0).then_some(Given { to, end }),
+        copies: copies.collect::<Option<_>>()?,
     })
 }
 
@@ -341,7 +366,11 @@ mod tests {
     fn a_damaged_file_is_noticed() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(NodeFile::read(dir.path()).unwrap(), None);
-        let mut file = NodeFile::new(3, vec![ShardId(0), ShardId(700)]).unwrap();
+        let mut file = NodeFile::new(
+            3,
+            vec![(ShardId(0), vec![1, 3, 4]), (ShardId(700), Vec::new())],
+        )
+        .unwrap();
         let other = NodeFile::new(4, Vec::new()).unwrap();
         file.known.insert(4, other.start);
         file.left.insert(ShardId(9), 1 << 33);
@@ -362,6 +391,20 @@ mod tests {
             assert!(NodeFile::decode(&bad).is_err());
             assert!(NodeFile::decode(&good[..i]).is_err());
         }
+    }
+
+    #[test]
+    fn a_file_from_before_there_were_copies_can_be_read() {
+        let mut file = NodeFile::new(3, vec![(ShardId(5), Vec::new())]).unwrap();
+        file.left.insert(ShardId(9), 7);
+        let mut bytes = file.encode();
+        // Behind the magic, version, number, start, count and the one shard.
+        let copies = 8 + 4 + 2 + 40 + 2 + 24;
+        bytes.drain(copies..copies + 2);
+        bytes[8] = 2;
+        bytes.truncate(bytes.len() - 4);
+        bytes.extend(crc32fast::hash(&bytes).to_le_bytes());
+        assert_eq!(NodeFile::decode(&bytes), Ok(file));
     }
 
     #[test]

@@ -523,11 +523,21 @@ impl Backup {
     /// Makes a cluster file for a new database with what is in this backup. See [`Cluster::generate`].
     /// Each node has to be made with [`Self::restore_node`].
     pub fn generate_cluster(&self, addresses: &[String]) -> Result<String, Error> {
+        self.generate_cluster_with_copies(addresses, 1)
+    }
+
+    /// Like [`Self::generate_cluster`], but with several copies of each shard. See
+    /// [`Cluster::generate_with_copies`].
+    pub fn generate_cluster_with_copies(
+        &self,
+        addresses: &[String],
+        copies: u16,
+    ) -> Result<String, Error> {
         let point = RestorePoint {
             database: self.contents.database,
             until: self.until,
         };
-        Cluster::generate_with(addresses, self.shard_count(), Some(point))
+        Cluster::generate_with(addresses, self.shard_count(), copies, Some(point))
     }
 
     /// Makes one node of a cluster in `dir`, which [`Ledger::open_node`] can open then. It gets the
@@ -550,7 +560,7 @@ impl Backup {
             return Err(fail("the cluster file was made from another backup"));
         }
         let backup = self.clone().until(point.until)?;
-        let file = NodeFile::new(node, cluster.node(node)?.first_shards())?;
+        let file = NodeFile::new(node, cluster.first_shards(node)?)?;
         backup.make_files(dir.as_ref(), cluster.database, Some(file))?;
         Ok(backup.as_of_text())
     }

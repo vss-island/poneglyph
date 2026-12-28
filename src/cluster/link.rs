@@ -183,6 +183,7 @@ impl Local {
             node: self.node,
             start: file.start,
             shards: file.running(),
+            copies: file.copies(),
             now: now(),
         }
     }
@@ -211,6 +212,30 @@ impl Local {
         }
         let is_known = self.file.read().check(node, &hello.start);
         is_known.map_err(Refusal::NotTheNode)?;
+        // Each side must count the same votes. Whoever has the only copy counts none.
+        let (own, own_copies) = {
+            let file = self.file.read();
+            (file.running(), file.copies())
+        };
+        let is_wrong = |shard: &ShardId| {
+            let nodes = |copies: &[(ShardId, Vec<u16>)]| {
+                let copies = copies.iter().find(|(s, _)| s == shard);
+                copies.map(|(_, nodes)| nodes.clone())
+            };
+            let is_single = |shards: &[(ShardId, u64)]| shards.iter().any(|(s, _)| s == shard);
+            match (nodes(&own_copies), nodes(&hello.copies)) {
+                (Some(own), Some(other)) => own != other,
+                (Some(_), None) => is_single(&hello.shards),
+                (None, Some(_)) => is_single(&own),
+                (None, None) => false,
+            }
+        };
+        if let Some(shard) = (0..self.cluster.shard_count).map(ShardId).find(is_wrong) {
+            let shard = shard.0;
+            return refuse(format!(
+                "the nodes disagree about where the copies of shard {shard} are"
+            ));
+        }
         if let Some(shard) = self.places.conflict(node, &hello.shards) {
             return refuse(format!(
                 "node {node} has shard {}, but so has another node",
@@ -476,6 +501,11 @@ async fn receive(
                 local.mover.running_on(shards);
             }
             Frame::Given(shards) => local.mover.given(link, shards),
+            Frame::Copy { shard, message } => {
+                let places = &local.places;
+                let result = places.message_from_copy(link, outgoing, shard, &message);
+                result.map_err(io::Error::other)?;
+            }
             Frame::Stopped(shard) => local.places.stopped_on(link, outgoing, shard),
             Frame::Peer {
                 from,
@@ -603,7 +633,7 @@ mod tests {
     async fn a_node_that_does_not_fit_is_refused() {
         let (_actors, local, dir) = local();
         let link = local.places.link(2).unwrap();
-        let mut file = NodeFile::new(2, vec![ShardId(1)]).unwrap();
+        let mut file = NodeFile::new(2, vec![(ShardId(1), Vec::new())]).unwrap();
         file.count_start().unwrap();
         let hello = |change: &dyn Fn(&mut Hello)| {
             let mut hello = Hello {
@@ -615,6 +645,26 @@ mod tests {
             change(&mut hello);
             hello
         };
+        // It has a copy of the shard that the other node has alone.
+        let own = NodeFile::new(1, vec![(ShardId(0), vec![1, 2, 3])]).unwrap();
+        local.file.read().shards = own.shards;
+        for (copies, fits) in [(vec![1, 2, 3], true), (vec![2, 3, 4], false)] {
+            let change = |h: &mut Hello| h.copies = vec![(ShardId(0), copies.clone())];
+            let answer = answer(&local, &hello(&change)).await;
+            let refusal = "disagree about where the copies of shard 0 are";
+            assert!(match answer {
+                Ok(()) => fits,
+                Err(e) => !fits && e.contains(refusal),
+            });
+        }
+        let alone = |h: &mut Hello| {
+            h.copies.clear();
+            h.shards = vec![(ShardId(0), 1)];
+        };
+        assert!(answer(&local, &hello(&alone)).await.is_err());
+        local.file.read().shards.clear();
+        local.file.read().known.clear();
+
         let hour = 3_600_000_000_000;
         type Change<'a> = &'a dyn Fn(&mut Hello);
         let wrong: [(Change, &str); 6] = [
