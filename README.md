@@ -86,6 +86,9 @@ A read sees every transaction that was confirmed before the read was sent.
 - A transaction can hold about 12,000 transfers.
 - Reads on different shards don't look at the same instant, so sums over many accounts are only exact
   while nothing is being posted.
+- A transfer can be refused for lack of money that another client has already seen arrive, if the
+  account's shard hasn't heard of it yet. Sending it again is safe. Inside one process, the client
+  that sent the money never sees this, because the shards hear before it gets its answer.
 - If a shard's disk fails, that shard stops until the ledger is reopened. The others carry on.
 - If the last frame of a log is damaged, it looks the same as a write that a crash cut short, so it
   is dropped. Keeping copies on other machines is the planned answer.

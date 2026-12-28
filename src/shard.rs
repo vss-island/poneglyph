@@ -21,7 +21,9 @@
 //! Two undecided transactions can want the same id, for example when a client sends one twice. A
 //! coordinator waits for the other transaction before it holds anything. A participant makes a
 //! later attempt wait for an earlier one. It refuses the opposite, and that coordinator then lets
-//! go of its holds and starts again as the later one. So nobody waits in a circle.
+//! go of its holds and starts again as the later one. So nobody waits in a circle. When a hold ends,
+//! the parts of other shards that wait for it go before new transactions, so that starting again
+//! comes to an end too.
 //!
 //! After a crash, a coordinator aborts every hold it had not decided. A participant asks the
 //! coordinator about each hold it still has, and hears "aborted" unless the log says otherwise.
@@ -631,8 +633,21 @@ impl<S: Storage, T> Shard<S, T> {
     }
 
     /// Carries on with whatever waited for a hold that has just ended.
+    ///
+    /// Parts go first, in the order of their attempts, because those already hold something on other
+    /// shards. If a waiting commit took the key instead, it would be the later attempt and send the
+    /// part back to start again. Two shards could do that to each other forever.
     fn wake(&mut self, ended: Attempt) {
-        for waiter in self.waiting.remove(&ended).into_iter().flatten() {
+        let mut waiters = self.waiting.remove(&ended).unwrap_or_default();
+        waiters.sort_by_key(|waiter| match waiter {
+            Waiter::Read(_) => (0, None),
+            Waiter::Part(attempt) => {
+                let prepared_at = self.waiting_parts.get(attempt).map(|(at, _)| *at);
+                (1, Some((prepared_at, attempt.coordinator)))
+            }
+            Waiter::Commit(_) => (2, None),
+        });
+        for waiter in waiters {
             match waiter {
                 Waiter::Read(id) => {
                     // It is gone if it failed because of another hold.

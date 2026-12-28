@@ -264,6 +264,11 @@ impl Cluster {
     fn on_reply(&mut self, sent: &Transaction, result: Result<CommitReceipt, Reject>) {
         let receipt = match result {
             Ok(receipt) => receipt,
+            // Says nothing about an earlier request with the same transfers.
+            Err(Reject::ShardUnavailable(_)) => {
+                self.rejected += 1;
+                return;
+            }
             Err(e) => {
                 let known = transfers(sent)
                     .filter(|t| self.acknowledged.get(&t.id).is_some_and(|(a, _)| a == *t));
@@ -995,4 +1000,132 @@ fn a_part_that_waits_is_dropped_when_its_attempt_ends() {
     }
     assert_eq!(c.rejected, 2);
     assert_eq!(c.shards[1].state().summary().pending_holds, 0);
+}
+
+impl Cluster {
+    /// Transactions that mostly want the same few transfer ids, in any order and combination.
+    fn contended_transaction(&mut self) -> Transaction {
+        let shards = self.disks.len();
+        let mut transaction = Transaction::new();
+        for _ in 0..1 + self.rng.below(4) {
+            let n = self.rng.below(6) as usize;
+            transaction.transfer(Transfer {
+                id: transfer_id(n % shards, 500 + n as u128),
+                debit: account((n + 1) % shards, 0),
+                credit: account((n / 2) % shards, 1),
+                // Sometimes another transfer with the same id, of which only one can win.
+                amount: 10 + u128::from(self.rng.below(8) == 0),
+            });
+        }
+        if self.rng.below(3) == 0 {
+            let transfer = self.random_transfer(1_000 + 10 * self.sent.len() as u128);
+            transaction.transfer(transfer);
+        }
+        transaction
+    }
+
+    /// Tells the others that a shard has stopped, and forgets the clients that only it could answer.
+    fn stop(&mut self, stopped: usize) {
+        let stopped = ShardId(stopped as u16);
+        for inbox in &mut self.inboxes {
+            inbox.push_back(Input::PeerStopped(stopped));
+        }
+        let shard_count = self.disks.len() as u16;
+        self.unanswered
+            .retain(|_, t| t.coordinator(shard_count) != stopped);
+    }
+}
+
+/// Transactions that share ids send each other back to the start. That must come to an end.
+#[test]
+fn contended_ids_do_not_keep_transactions_going_in_circles() {
+    for seed in 0..300 {
+        println!("seed {seed}"); // Shown only if the test fails.
+        let mut c = Cluster::new(seed, 2 + seed as usize % 6);
+        for _ in 0..100 {
+            let transaction = c.contended_transaction();
+            c.submit(transaction);
+        }
+        let mut steps = 0;
+        while c.inboxes.iter().any(|i| !i.is_empty()) {
+            let shard = c.rng.below(c.shards.len() as u64) as usize;
+            c.step(shard, 3).unwrap();
+            steps += 1;
+            assert!(steps < 20_000, "the shards never finish");
+        }
+        c.check_settled();
+    }
+}
+
+/// One shard fails at a random disk operation while the others carry on. No client of theirs may be
+/// left waiting, and everything must be whole after a restart.
+#[test]
+fn a_shard_that_stops_at_any_time_hangs_nobody() {
+    let (mut stops, mut posted) = (0, 0);
+    for seed in 0..500 {
+        println!("seed {seed}"); // Shown only if the test fails.
+        let shards = 2 + seed as usize % 3;
+        let mut c = Cluster::new(seed, shards);
+        let failing = c.rng.below(shards as u64) as usize;
+        let operations = 1 + c.rng.below(40);
+        c.disks[failing].0.borrow_mut().fuse = Some(Rc::new(RefCell::new(operations)));
+        let answered = Arc::new(AtomicUsize::new(0));
+        let (mut asked, mut stopped) = (0, false);
+        let mut steps = 0;
+        loop {
+            steps += 1;
+            assert!(steps < 20_000, "the shards never finish");
+            let live = |i: usize| !(stopped && i == failing);
+            if steps > 250 && (0..shards).all(|i| !live(i) || c.inboxes[i].is_empty()) {
+                break;
+            }
+            let shard = c.rng.below(shards as u64) as usize;
+            if !live(shard) {
+                continue;
+            }
+            match c.rng.below(6) {
+                0 | 1 if steps <= 250 => {
+                    let transaction = match c.rng.below(3) {
+                        0 => c.random_transaction(),
+                        _ => c.contended_transaction(),
+                    };
+                    let coordinator = transaction.coordinator(shards as u16);
+                    if live(coordinator.0 as usize) {
+                        c.submit(transaction);
+                    }
+                }
+                2 if steps <= 250 && shard != failing => {
+                    let local = c.rng.below(ACCOUNTS_PER_SHARD as u64);
+                    let answered = Arc::clone(&answered);
+                    asked += 1;
+                    c.inboxes[shard].push_back(Input::Read {
+                        scope: Scope::Account(account(shard, local.into())),
+                        run: Box::new(move |_| {
+                            answered.fetch_add(1, Ordering::Relaxed);
+                        }),
+                    });
+                }
+                _ => {
+                    if c.step(shard, 4).is_err() {
+                        assert_eq!(shard, failing);
+                        stopped = true;
+                        c.stop(failing);
+                    }
+                }
+            }
+        }
+        assert!(c.unanswered.is_empty(), "a client never got its answer");
+        assert_eq!(answered.load(Ordering::Relaxed), asked, "a read never ran");
+
+        c.disks[failing].0.borrow_mut().fuse = None;
+        c.disks[failing].clone().lose_power(&mut c.rng);
+        c.start().unwrap();
+        c.drain();
+        c.check_settled();
+        stops += usize::from(stopped);
+        posted += c.acknowledged.len();
+    }
+    // Guards against a change that quietly stops this from testing anything.
+    println!("{stops} stopped, {posted} transfers");
+    assert!(stops > 400 && posted > 3_000);
 }
