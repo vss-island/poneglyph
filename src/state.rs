@@ -572,8 +572,13 @@ impl State {
             };
             Some((entry::decode_row_key(key)?.into(), row))
         });
-        let entries =
-            self.with_old_rows(index.number, now.peekable(), at, range.clone(), direction);
+        let entries = self.with_old_rows(
+            index.old_table(),
+            now.peekable(),
+            at,
+            range.clone(),
+            direction,
+        );
         Ok(entries.map(move |found| {
             let (entry, value): KeyAndPastRow = found?;
             let Some(value) = value else {

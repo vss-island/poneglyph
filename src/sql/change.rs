@@ -93,6 +93,8 @@ impl Step {
     pub fn new(change: &Change, params: &[Value], now: &Value) -> Option<Self> {
         let table = &change.table;
         let set = match &change.set {
+            // The entries of the row have to go as well, and they depend on its values.
+            None if table.uniques().next().is_some() => return None,
             None => None,
             Some(targets) if targets.iter().any(|index| table.is_special(*index)) => return None,
             Some(targets) => {
@@ -105,6 +107,11 @@ impl Step {
         Some(Self::with(table, change.rows.filter.clone(), set, |expr| {
             expr.fill(params, now);
         }))
+    }
+
+    /// Sets columns, or deletes the row, whatever is in it.
+    pub fn unconditional(table: &Arc<Table>, set: Option<Vec<(usize, Expr)>>) -> Self {
+        Self::with(table, None, set, |_| ())
     }
 
     /// What `ON CONFLICT DO UPDATE` does if `new` is in conflict with a row.

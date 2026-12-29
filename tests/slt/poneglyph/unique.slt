@@ -1,0 +1,64 @@
+# UNIQUE is only checked at the COMMIT.
+
+statement ok
+CREATE TABLE t (id int PRIMARY KEY, name text UNIQUE)
+
+statement ok
+INSERT INTO t VALUES (1, 'a'), (2, 'b')
+
+# Two rows can swap their values.
+statement ok
+UPDATE t SET name = CASE name WHEN 'a' THEN 'b' ELSE 'a' END
+
+query IT
+SELECT id, name FROM t ORDER BY id
+----
+1 b
+2 a
+
+# For a while, two rows have the same.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (3, 'a')
+
+statement ok
+UPDATE t SET name = 'c' WHERE id = 2
+
+statement ok
+COMMIT
+
+query IT
+SELECT id, name FROM t ORDER BY name
+----
+3 a
+1 b
+2 c
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (4, 'a')
+
+statement error (23505)
+COMMIT
+
+query I
+SELECT count(*) FROM t
+----
+3
+
+statement error (0A000)
+CREATE UNIQUE INDEX ON t (name)
+
+statement error (0A000)
+CREATE TABLE u (id int PRIMARY KEY, name text UNIQUE DEFERRABLE)
+
+statement error (0A000)
+CREATE TABLE u (id int PRIMARY KEY, name text, UNIQUE NULLS NOT DISTINCT (name))
+
+# Only a primary key can be referred to.
+statement error (0A000)
+CREATE TABLE u (id int PRIMARY KEY, name text REFERENCES t (name))

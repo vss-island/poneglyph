@@ -185,6 +185,11 @@ of the other table's primary key.
 Version 5 is the definition of an index: 5, the name of its table, the number of columns, and their positions in the
 table. Older versions of Poneglyph can't open a database with an index.
 
+Version 6 is the same for a `UNIQUE` constraint, whose name is that of the index. It was made in the same transaction as its
+table. Its number is not only that of the index, but also that of a table without a definition of its own. That table has a
+row for each row of the other one in which no value of the constraint is null: first these values, and then the primary key of the other
+row. Its key and its place are made from the values.
+
 A definition with version 1 is from before there were sorted keys. It ends after the primary key. The keys of
 such a table hold values in the form of the first table above, where numerics have no zeros at the end. The
 place is the last two bytes of the key's UUID if the key is a single one, and otherwise the lowest 16 bits of

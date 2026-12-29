@@ -211,7 +211,7 @@ it changed one. An `UPDATE` without the condition isn't enough, because it reads
 | | |
 | --- | --- |
 | Statements | `CREATE TABLE`, `CREATE INDEX`, `INSERT` with `RETURNING` and `ON CONFLICT` with `DO NOTHING` or `DO UPDATE`, `UPDATE` and `DELETE` with `WHERE` and `RETURNING`, `SELECT` with `JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT` and `FOR UPDATE`, `BEGIN`, `COMMIT`, `ROLLBACK`, `BACKUP TO` |
-| Constraints | `PRIMARY KEY`, which every table needs, `NOT NULL`, `CHECK`, `REFERENCES` |
+| Constraints | `PRIMARY KEY`, which every table needs, `NOT NULL`, `CHECK`, `UNIQUE`, `REFERENCES` |
 | Types | `boolean`, `smallint`, `integer`, `bigint`, `numeric`, `text`, `varchar`, `uuid`, `timestamptz` |
 | Functions | `count`, `sum`, `avg`, `min`, `max`, `uuidv7`, `uuidv7_beside`, `gen_random_uuid`, `now`, `coalesce`, `abs`, `lower`, `upper`, `length` |
 
@@ -240,7 +240,8 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
     that it finds. If that is most of the table, it is slower than without an index.
   - Many transactions can't add to a row at once if the column that they change is in an index. So don't index a
     balance.
-  - Indexes with `UNIQUE`, `WHERE`, `INCLUDE`, `DESC` or expressions don't exist, and neither does `DROP INDEX`.
+  - `CREATE UNIQUE INDEX` doesn't exist, see `UNIQUE` below. Indexes with `WHERE`, `INCLUDE`, `DESC` or expressions don't
+    exist, and neither does `DROP INDEX`.
 - **`PARTITION BY HASH (…)`** after the columns chooses others from the primary key to decide the shard. Use it
   if the first column has few different values, such as a country, because all rows of one country would be on
   the same shard: `CREATE TABLE … (…) PARTITION BY HASH (country, id)`. A search for one country
@@ -257,6 +258,15 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
 - **`UPDATE … FROM` and `DELETE … USING`** don't exist yet.
 - **A `CHECK`** can be about several columns of a row, such as `CHECK (balance - held >= 0)`, but not about the time or
   about other rows. As in Postgres, a condition that comes out as null is met.
+- **`UNIQUE`** can be about one or more columns, as in `reference text UNIQUE` or `UNIQUE (account, number)`. It has to
+  be in the `CREATE TABLE`. As in Postgres, any number of rows can have a null there, and it makes an index.
+  - Whether a value is free is checked at the `COMMIT`, which fails with the error 23505 if it isn't. So
+    what a transaction has inside doesn't matter, and two rows can swap their values.
+  - Which row has a value is on a shard that depends on the value. So a transaction that sets or frees one usually has
+    one more shard for each constraint. If what has to be unique can be the primary key, that is faster.
+  - `ON CONFLICT` can name the columns of a `UNIQUE` constraint. Without `BEGIN`, it tries again by itself if
+    somebody else takes the value first, and otherwise the `COMMIT` fails with the error 40001.
+  - `DEFERRABLE`, `NULLS NOT DISTINCT` and foreign keys to a `UNIQUE` constraint don't exist.
 - **`REFERENCES`** and `FOREIGN KEY` refer to the primary key of another table, or of the same one. The row that a new row
   refers to can change at the same time, so an entry can refer to a busy account.
   - Whether that row is there is checked at the `COMMIT`, which fails with the error 23503 if it isn't.
@@ -387,7 +397,7 @@ on the node that got the query. If the conditions name the columns that decide t
 - The server only accepts clients from its own machine, because there are no passwords yet.
 - A node can't be taken out of the cluster file, but all its shards can move away. Shards don't move by
   themselves, and a node that starts again doesn't get back the shards that it led.
-- Subqueries, `NATURAL JOIN`, joins in parentheses, `UNIQUE`, `DROP`, `ALTER TABLE`, savepoints and `REPEATABLE READ` don't exist yet. Neither do the system
+- Subqueries, `NATURAL JOIN`, joins in parentheses, `DROP`, `ALTER TABLE`, savepoints and `REPEATABLE READ` don't exist yet. Neither do the system
   tables of Postgres, so `\d` in psql and tools such as SQLAlchemy don't work.
   `information_schema.tables` and `information_schema.columns` do.
 - A search without a condition on the first columns of the primary key or an index looks at every row. It takes turns

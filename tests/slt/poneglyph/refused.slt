@@ -105,7 +105,7 @@ statement error (0A000)
 BEGIN ISOLATION LEVEL REPEATABLE READ
 
 statement error (0A000)
-CREATE TABLE u (a integer PRIMARY KEY, b integer UNIQUE)
+CREATE TABLE u (a integer PRIMARY KEY, b integer UNIQUE DEFERRABLE)
 
 statement error (0A000)
 CREATE TABLE u (a integer PRIMARY KEY, b timestamptz CHECK (b < now()))
