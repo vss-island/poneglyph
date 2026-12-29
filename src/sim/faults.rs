@@ -65,11 +65,7 @@ impl Cluster {
             }
         }
         assert!(self.unanswered.is_empty(), "a client never got its answer");
-        let ended = lock(&self.disks[failing].0)
-            .fuse
-            .as_ref()
-            .unwrap()
-            .has_ended();
+        let ended = self.disks[failing].fuse().unwrap().has_ended();
         assert!(ended || !stopped);
         if stopped {
             *seen.stopped.entry(format!("{fault:?}")).or_default() += 1;
@@ -106,7 +102,7 @@ fn a_failing_disk_loses_nothing_that_was_confirmed() {
                     Err(e) => panic!("{e}"),
                 }
             }
-            if lock(&c.disks[failing].0).fuse.is_some() {
+            if c.disks[failing].fuse().is_some() {
                 c.run_with_faults(failing, fault, &mut seen);
             }
             // A full disk stays full until someone notices, so it may fail to open as well.

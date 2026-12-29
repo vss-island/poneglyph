@@ -168,7 +168,7 @@ impl Machines {
 
     fn set_fuse(&self, shard: usize, i: usize, fuse: &Fuse) {
         let copy = &self.groups[shard].copies[i];
-        lock(&copy.disk.0).fuse = fuse.clone();
+        copy.disk.set_fuse(fuse);
         copy.directory.set_fuse(fuse);
         copy.votes.set_fuse(fuse);
     }
@@ -1207,4 +1207,69 @@ fn a_node_starts_again_only_if_the_others_have_agreed_since() {
     m.ask_for(rejoin(Some(before)), |p| matches!(p, Progress::Done));
     let (progress, _) = m.ask_for(rejoin(Some(u64::MAX)), any);
     assert!(matches!(progress, Progress::Started), "{progress:?}");
+}
+
+/// The fourth machine has a copy with everything, which doesn't count yet. Also returns who leads.
+fn with_a_joining_copy() -> (Machines, usize) {
+    let mut m = Machines::new(1, 1, 1 << 20);
+    m.ask_for(Change::Join(4), |p| matches!(p, Progress::Done));
+    while !m.groups[0].copies[3].exists {
+        m.elect(0, &[0, 1, 2], None);
+        m.hear(0, 3);
+    }
+    let leader = m.elect(0, &[0, 1, 2], None);
+    while !m.is_settled() {
+        m.elect(0, &[0, 1, 2, 3], None);
+    }
+    (m, leader)
+}
+
+/// Otherwise it could be the only one that has them. It can't lead, and wouldn't vote for the others.
+#[test]
+fn a_joining_copy_gets_only_what_is_confirmed() {
+    let (mut m, leader) = with_a_joining_copy();
+    // Only the new copy hears of these rows.
+    let frames = |m: &Machines, i: usize| {
+        let replica = m.groups[0].copies[i].replica.as_ref().unwrap();
+        (replica.frame_count(), replica.confirmed())
+    };
+    let (before, _) = frames(&m, 3);
+    m.c.submit(all_of([insert(0, 9, 10)]));
+    for _ in 0..10 {
+        for i in [leader, 3] {
+            m.step(0, i);
+        }
+    }
+    assert_eq!(frames(&m, leader), (before + 1, before));
+    assert_eq!(frames(&m, 3), (before, before));
+    // Once the others have them, it gets them right away.
+    for _ in 0..10 {
+        for i in 0..4 {
+            m.step(0, i);
+        }
+    }
+    assert_eq!(frames(&m, 3).0, frames(&m, leader).1);
+    assert!(frames(&m, 3).0 > before);
+    m.settle();
+}
+
+/// All of them are in the memory of the leader until they have been sent.
+#[test]
+fn a_joining_copy_that_does_not_answer_gets_few_messages() {
+    let (mut m, leader) = with_a_joining_copy();
+    let confirmed = |m: &Machines| {
+        let replica = m.groups[0].copies[leader].replica.as_ref();
+        replica.unwrap().confirmed()
+    };
+    for id in 0..30 {
+        let before = confirmed(&m);
+        m.c.submit(all_of([insert(0, id, 10)]));
+        while confirmed(&m) == before {
+            m.elect(0, &[0, 1, 2], None);
+        }
+    }
+    let messages = &m.groups[0].copies[3].messages;
+    let with_frames = messages.iter().filter(|m| !m.entries.is_empty()).count();
+    assert!((1..=4).contains(&with_frames), "{with_frames} messages");
+    m.settle();
 }
