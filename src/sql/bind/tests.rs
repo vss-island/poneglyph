@@ -81,6 +81,11 @@ fn parameters_take_the_type_of_their_surroundings() {
         ("$1 - date '2026-01-01'", vec![Date]),
         ("date '2026-01-01' < $1", vec![Date]),
         ("now() < $1", vec![Timestamptz]),
+        ("current_date BETWEEN $1 AND now()", vec![Date]),
+        (
+            "CASE current_date WHEN now() THEN 1 WHEN $1 THEN 2 END",
+            vec![Date],
+        ),
         ("$1", vec![Text]),
         ("$1 = $2", vec![Text, Text]),
         // The first use decides, if the other one can take that type too.

@@ -521,8 +521,10 @@ fn parse_numeric(text: &str) -> Option<Result<BigDecimal, SqlError>> {
 /// neither does its offset.
 fn parse_date(text: &str) -> Result<i32, ParseErrorKind> {
     let day = match text.split_once([' ', 'T', 't']) {
-        Some((day, _)) => {
-            parse_timestamp(text)?;
+        Some((day, time)) => {
+            // Not with the day itself, because 24:00 or an offset can lead from the last one to the
+            // next, which is out of range.
+            parse_timestamp(&format!("2000-01-01 {time}"))?;
             day
         }
         None => text,

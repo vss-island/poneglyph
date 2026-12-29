@@ -303,6 +303,20 @@ impl Binder<'_> {
         Ok((list.collect::<Result<_, _>>()?, ty))
     }
 
+    /// Gives what has no type yet the type of the first expression. It is for expressions that are each
+    /// compared with the first one, so that the types of the others don't matter: a date is compared
+    /// with a day, even if another one of them is a time.
+    fn type_as_first(&mut self, list: Vec<Typed>) -> Result<Vec<Typed>, SqlError> {
+        let Some(ty) = list.first().and_then(|e| e.ty) else {
+            return Ok(list);
+        };
+        let list = list.into_iter().map(|e| match e.ty {
+            None => Ok(Typed::new(self.convert(e, ty, false)?, ty)),
+            Some(_) => Ok(e),
+        });
+        list.collect()
+    }
+
     /// Binds two expressions that are compared with each other.
     fn pair(&mut self, op: &str, a: Typed, b: Typed) -> Result<(Box<Expr>, Box<Expr>), SqlError> {
         if let (Some(x), Some(y)) = (a.ty, b.ty)
@@ -412,6 +426,7 @@ impl Binder<'_> {
             } => {
                 let value = self.bind(expr)?;
                 let list = vec![value, self.bind(low)?, self.bind(high)?];
+                let list = self.type_as_first(list)?;
                 let (list, _) = self.unify(list, "BETWEEN")?;
                 let [value, low, high] = <[Expr; 3]>::try_from(list)
                     .expect("three went in")
@@ -511,6 +526,9 @@ impl Binder<'_> {
                 });
                 let (mut results, ty) = self.unify(results, "CASE")?;
                 let otherwise = Box::new(results.pop().expect("the else was just added"));
+                if operand.is_some() {
+                    tests = self.type_as_first(tests)?;
+                }
                 let (mut tests, _) = self.unify(tests, "CASE/WHEN")?;
                 let operand = operand.as_ref().map(|_| Box::new(tests.remove(0)));
                 let branches = tests.into_iter().zip(results).collect();

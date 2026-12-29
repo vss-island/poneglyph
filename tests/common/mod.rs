@@ -334,7 +334,7 @@ fn numeric(raw: &[u8]) -> String {
     format!("{sign}{whole}{point}{fraction}")
 }
 
-/// Microseconds since 2000-01-01.
+/// Days since 2000-01-01.
 fn date(days: i32) -> String {
     let first = chrono::NaiveDate::from_ymd_opt(2000, 1, 1).unwrap();
     let day = first + chrono::TimeDelta::days(days.into());
@@ -342,6 +342,7 @@ fn date(days: i32) -> String {
     text.trim_start_matches('+').into()
 }
 
+/// Microseconds since 2000-01-01.
 fn timestamp(micros: i64) -> String {
     let t = chrono::DateTime::from_timestamp_micros(micros + 946_684_800_000_000).unwrap();
     let text = t.format("%Y-%m-%d %H:%M:%S.%6f").to_string();

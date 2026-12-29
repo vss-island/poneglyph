@@ -703,3 +703,23 @@ query ?
 SELECT current_date = CAST(now() AS date)
 ----
 t
+
+query ?
+SELECT CAST('2026-01-31' AS date) BETWEEN '2026-01-31 12:00' AND timestamptz '2026-02-01 00:00:00+00'
+----
+t
+
+query ?
+SELECT CAST('2026-01-31' AS date) BETWEEN timestamptz '2026-01-01 00:00:00+00' AND '2026-01-31 12:00'
+----
+t
+
+query ?
+SELECT CASE CAST('2026-01-31' AS date) WHEN '2026-01-31 12:00' THEN 1 WHEN timestamptz '2026-02-01 00:00:00+00' THEN 2 END
+----
+1
+
+query ?
+SELECT CAST('2026-01-31' AS date) IN ('2026-01-31 12:00', timestamptz '2026-02-01 00:00:00+00')
+----
+f

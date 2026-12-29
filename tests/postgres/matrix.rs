@@ -228,6 +228,11 @@ fn dates() -> Group {
         "abs({})",
         "current_date - current_date",
         "current_date = CAST(now() AS date)",
+        // Each is compared with the first one alone, so this text is a day and not a time.
+        "{} BETWEEN '2026-01-31 12:00' AND timestamptz '2026-02-01 00:00:00+00'",
+        "{} BETWEEN timestamptz '2026-01-01 00:00:00+00' AND '2026-01-31 12:00'",
+        "CASE {} WHEN '2026-01-31 12:00' THEN 1 WHEN timestamptz '2026-02-01 00:00:00+00' THEN 2 END",
+        "{} IN ('2026-01-31 12:00', timestamptz '2026-02-01 00:00:00+00')",
     ] {
         statements.push(format!("SELECT {}", sql.replace("{}", &day)));
     }
@@ -400,6 +405,12 @@ fn text_to_value() -> Group {
         "2026-12-28T23:55:38-08",
         "2026-12-28 05:55",
         "2026-12-28 05:55:38 foo",
+        "2026-12-28 24:00",
+        "2026-02-30 24:00:01",
+        "262142-12-31 24:00:00",
+        "262142-12-31 23:00:00-05",
+        "0001-01-01 00:00:00+05",
+        "262142-12-31 24:00:01",
         "2026-12-28x",
         "2026-02-29x",
         "2026-12",
