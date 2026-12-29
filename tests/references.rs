@@ -43,7 +43,7 @@ fn contents(connection: &mut Connection) -> [Vec<Vec<Value>>; 2] {
 }
 
 /// None of them can miss a row that another one adds.
-const TRANSACTIONS: [&[&str]; 16] = [
+const TRANSACTIONS: [&[&str]; 17] = [
     &["INSERT INTO children VALUES (11, 2, 0)"],
     &["INSERT INTO children VALUES (12, 1, 0), (13, 3, 0)"],
     &[
@@ -75,6 +75,11 @@ const TRANSACTIONS: [&[&str]; 16] = [
     &["INSERT INTO children VALUES (10, 3, 5) ON CONFLICT (id) DO UPDATE SET n = excluded.n"],
     &["INSERT INTO children VALUES (18, 2, 5) ON CONFLICT (id) DO UPDATE SET parent = 3"],
     &["DELETE FROM parents WHERE id IN (2, 3)"],
+    // By the time of the DELETE, the child can have got another parent, which this one doesn't see.
+    &[
+        "UPDATE children SET n = n + 1 WHERE id = 10",
+        "DELETE FROM parents WHERE id = 2",
+    ],
 ];
 
 /// Whether a row that refers to the old one is there while it is gone doesn't matter in the end.

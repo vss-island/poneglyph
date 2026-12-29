@@ -933,9 +933,11 @@ impl Open {
                     return Err(SqlError::new(code::REFERENCE, message));
                 }
             }
-            // It doesn't matter if its own rows are others at the commit, because what they refer to then was
-            // needed after `until`.
-            self.own.take_looked_at();
+            // The search has seen its own version of these rows instead of the one that is there now. That can
+            // refer to something else since before `until`. It doesn't matter for those that it deletes.
+            let mut looked_at = self.own.take_looked_at();
+            looked_at.retain(|key| self.own.get(key).is_some_and(|own| own.value.is_some()));
+            self.pin(looked_at);
         }
         let known = self.writes.unreferenced.entry(table.number);
         known.and_modify(|at| *at = until.min(*at)).or_insert(until);
