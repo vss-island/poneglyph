@@ -2,7 +2,9 @@
 
 use sqlparser::ast::{self, Expr as Ast, Ident, SetExpr, TableFactor};
 
-use super::{JoinKind, Joined, blank_query, unsupported_clause};
+use std::sync::Arc;
+
+use super::{Derived, JoinKind, Joined, blank_query, plan_subquery, unsupported_clause};
 use crate::sql::bind::{Binder, Found, Item, Merged, NamedTable, Scope, name_of, split_name};
 use crate::sql::catalog::{Catalog, Relation};
 use crate::sql::error::{SqlError, code};
@@ -12,20 +14,25 @@ use crate::sql::value::Type;
 /// More tables than this can't be joined, because handling a join takes stack space for each.
 pub(super) const MAX_TABLES: usize = 100;
 
-/// The tables in FROM, how they are joined, and the names of their columns.
-type Tables = (Vec<Relation>, Option<Joined>, Scope);
-
-/// Finds the tables in FROM, how they are joined, and the names of their columns.
+/// Finds the tables in FROM and how they are joined, and lets the binder use the names of their columns.
 pub(super) fn plan_from(
     from: &[ast::TableWithJoins],
     catalog: &Catalog,
-    params: &mut Vec<Option<Type>>,
-) -> Result<Tables, SqlError> {
+    binder: &mut Binder,
+) -> Result<(Vec<Relation>, Option<Joined>), SqlError> {
     let mut tables: Vec<Relation> = Vec::new();
     let mut names: Vec<String> = Vec::new();
     let mut first = 0;
-    let mut add = |relation: &TableFactor| {
-        let (table, name) = plan_table(relation, catalog)?;
+    let mut add = |relation: &TableFactor, binder: &mut Binder| {
+        let (table, name) = match relation {
+            TableFactor::Derived { .. } => {
+                let (query, name) = plan_derived(relation, catalog, binder.params)?;
+                // Several can be without a name, and nothing can be qualified with it.
+                let name = name.unwrap_or_else(|| format!("\0{}", tables.len()));
+                (Relation::Query(Arc::new(query)), name)
+            }
+            _ => plan_table(relation, catalog)?,
+        };
         if names.contains(&name) {
             let message = format!("table name \"{name}\" specified more than once");
             return Err(SqlError::new(code::DUPLICATE_ALIAS, message));
@@ -48,14 +55,14 @@ pub(super) fn plan_from(
     let mut items = Vec::new();
     let mut all: Option<Joined> = None;
     for item in from {
-        let (mut joined, table) = add(&item.relation)?;
+        let (mut joined, table) = add(&item.relation, binder)?;
         let mut names = Item {
             tables: vec![table],
             merged: Vec::new(),
         };
         for join in &item.joins {
-            let (right, table) = add(&join.relation)?;
-            let (kind, on) = plan_join(join, &mut names, table, params)?;
+            let (right, table) = add(&join.relation, binder)?;
+            let (kind, on) = plan_join(join, &mut names, table, binder)?;
             joined = Joined::Join {
                 kind,
                 left: Box::new(joined),
@@ -74,7 +81,8 @@ pub(super) fn plan_from(
             },
         });
     }
-    Ok((tables, all, Scope::new(items)))
+    binder.scope = Scope::new(items);
+    Ok((tables, all))
 }
 
 /// Adds a table to those that it is joined with. Returns the condition.
@@ -82,7 +90,7 @@ fn plan_join(
     join: &ast::Join,
     names: &mut Item,
     table: NamedTable,
-    params: &mut Vec<Option<Type>>,
+    binder: &mut Binder,
 ) -> Result<(JoinKind, Option<Expr>), SqlError> {
     use ast::JoinOperator as Op;
     let (kind, constraint) = match &join.join_operator {
@@ -103,11 +111,7 @@ fn plan_join(
         ast::JoinConstraint::On(condition) => {
             names.tables.push(table);
             // It can use the tables that are joined here, but not others in FROM.
-            let mut binder = Binder {
-                params,
-                scope: Scope::new(vec![names.clone()]),
-                grouping: None,
-            };
+            binder.scope = Scope::new(vec![names.clone()]);
             let on = binder.bind_condition(condition, "JOIN/ON")?;
             return Ok((kind, Some(on)));
         }
@@ -148,7 +152,14 @@ fn plan_join(
             return Err(SqlError::new(code::AMBIGUOUS, message));
         }
         drop(found);
-        let index = table.table.column(&name).ok_or_else(|| missing("right"))?;
+        let mut found = table.table.positions(&name);
+        let index = found.next().ok_or_else(|| missing("right"))?;
+        if found.next().is_some() {
+            let message =
+                format!("common column name \"{name}\" appears more than once in right table");
+            return Err(SqlError::new(code::AMBIGUOUS, message));
+        }
+        drop(found);
         hidden.push(table.first + index);
         // What an earlier USING has merged is part of the new column.
         hidden.extend(
@@ -162,11 +173,7 @@ fn plan_join(
 
         let mut both = names.clone();
         both.tables.push(table.clone());
-        let mut binder = Binder {
-            params,
-            scope: Scope::new(vec![both]),
-            grouping: None,
-        };
+        binder.scope = Scope::new(vec![both]);
         let sides = vec![binder.bind(&left)?, binder.bind(&right)?];
         let types = [sides[0].ty, sides[1].ty];
         let (sides, ty) = binder.unify(sides, "JOIN/USING")?;
@@ -243,6 +250,34 @@ fn coalesce(a: Ast, b: Ast) -> Ast {
     })
 }
 
+/// Resolves a query in FROM. Also returns its name, if it has one.
+fn plan_derived(
+    from: &TableFactor,
+    catalog: &Catalog,
+    params: &mut Vec<Option<Type>>,
+) -> Result<(Derived, Option<String>), SqlError> {
+    let TableFactor::Derived {
+        lateral: false,
+        subquery,
+        alias,
+        sample: None,
+    } = from
+    else {
+        return Err(unsupported_clause(from));
+    };
+    let mut names = Vec::new();
+    if let Some(alias) = alias {
+        if alias.at.is_some() || alias.columns.iter().any(|c| c.data_type.is_some()) {
+            return Err(unsupported_clause(from));
+        }
+        names.extend(alias.columns.iter().map(|c| name_of(&c.name)));
+    }
+    let alias = alias.as_ref().map(|alias| name_of(&alias.name));
+    let select = plan_subquery(subquery, catalog, params)?;
+    let name = alias.clone().unwrap_or("unnamed_subquery".into());
+    Ok((Derived::new(name, select, names)?, alias))
+}
+
 /// Finds a table, and the name that its columns can be qualified with.
 pub(super) fn plan_table(
     from: &TableFactor,
@@ -254,7 +289,10 @@ pub(super) fn plan_table(
     else {
         return Err(match from {
             TableFactor::NestedJoin { .. } => SqlError::unsupported("a join in parentheses"),
-            _ => SqlError::unsupported("a subquery"),
+            TableFactor::Derived { .. } => {
+                SqlError::new(code::SYNTAX, "this needs a table and not a query")
+            }
+            _ => unsupported_clause(from),
         });
     };
     let mut understood = blank_query("SELECT 1 FROM t");

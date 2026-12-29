@@ -3,7 +3,7 @@
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use sqlparser::ast::{self, Expr as Ast, SelectItem, SetExpr};
+use sqlparser::ast::{self, Expr as Ast, SelectItem, SetExpr, Visit};
 
 use super::from::{plan_from, plan_table, qualified};
 use super::{
@@ -11,7 +11,8 @@ use super::{
     unsupported_clause,
 };
 use crate::sql::bind::{
-    Binder, Grouping, Item, NamedTable, Scope, aggregate_kind, column_type, name_of, split_name,
+    Binder, Grouping, Item, NamedTable, Scope, Typed, aggregate_kind, column_type, name_of,
+    split_name,
 };
 use crate::sql::catalog::{Catalog, Relation};
 use crate::sql::error::{SqlError, code};
@@ -25,6 +26,15 @@ pub(super) fn plan_query(
 ) -> Result<Select, SqlError> {
     let select = match &*query.body {
         SetExpr::Select(select) => select,
+        SetExpr::Query(inner) if inner.locks.is_empty() => {
+            // Only parentheses around it.
+            let mut understood = blank_query("SELECT 1");
+            understood.body.clone_from(&query.body);
+            if understood != *query {
+                return Err(unsupported_clause(query));
+            }
+            return plan_query(inner, catalog, params);
+        }
         SetExpr::Values(_) => return Err(SqlError::unsupported("VALUES outside INSERT")),
         SetExpr::SetOperation { op, .. } => return Err(SqlError::unsupported(op)),
         _ => return Err(unsupported_clause(query)),
@@ -52,12 +62,8 @@ pub(super) fn plan_query(
         return Err(unsupported_clause(query));
     }
 
-    let (tables, joined, scope) = plan_from(&select.from, catalog, params)?;
-    let mut binder = Binder {
-        params,
-        scope,
-        grouping: None,
-    };
+    let mut binder = Binder::new(params, Scope::default(), Some(catalog));
+    let (tables, joined) = plan_from(&select.from, catalog, &mut binder)?;
     let filter = select.selection.as_ref();
     let filter = filter
         .map(|e| binder.bind_condition(e, "WHERE"))
@@ -84,19 +90,23 @@ pub(super) fn plan_query(
         || order.iter().any(|o| has_aggregate(&o.expr));
     if grouped {
         let mut keys = Vec::new();
+        let mut with_subqueries = Vec::new();
         for e in group_by {
             let e = match position(e, items.len(), "GROUP BY")? {
                 Some(index) => &items[index].0,
                 None => output_alias(e, &items, &binder).unwrap_or(e),
             };
-            let mut key = binder.bind(e)?;
+            let before = binder.subqueries.len();
             let (expr, ty) = binder.bind_output(e)?;
-            (key.expr, key.ty) = (expr, Some(ty));
-            keys.push(key);
+            if binder.subqueries.len() > before {
+                with_subqueries.push((e.clone(), keys.len()));
+            }
+            keys.push(Typed { expr, ty: Some(ty) });
         }
         binder.grouping = Some(Grouping {
             keys,
             aggregates: Vec::new(),
+            with_subqueries,
         });
     }
 
@@ -191,6 +201,7 @@ pub(super) fn plan_query(
         order: orders,
         limit,
         offset,
+        subqueries: binder.subqueries,
     })
 }
 
@@ -292,9 +303,10 @@ pub(super) fn expand_wildcards(
             return Err(SqlError::unsupported(item));
         }
         let add = |result: &mut Vec<_>, t: &NamedTable, item: Option<&Item>| {
-            for (c, position) in t.table.columns().iter().zip(t.first..) {
-                if !c.is_dropped() && item.is_none_or(|item| !item.is_hidden(position)) {
-                    result.push((qualified(&t.name, &c.name), c.name.clone()));
+            for (index, c) in t.table.columns().iter().enumerate() {
+                if !c.is_dropped() && item.is_none_or(|item| !item.is_hidden(t.first + index)) {
+                    let name = t.table.name_of_position(index);
+                    result.push((qualified(&t.name, &name), c.name.clone()));
                 }
             }
         };
@@ -340,6 +352,16 @@ fn own_name(e: &Ast) -> Option<String> {
         Ast::Function(f) => split_name(&f.name).ok().map(|(_, name)| name),
         Ast::Nested(e) | Ast::Cast { expr: e, .. } => own_name(e),
         Ast::Case { else_result, .. } => own_name(else_result.as_ref()?),
+        Ast::Exists { negated: false, .. } => Some("exists".into()),
+        // It has the name of its column.
+        Ast::Subquery(query) => match &*query.body {
+            SetExpr::Select(select) => match select.projection.first()? {
+                SelectItem::UnnamedExpr(e) => Some(column_name(e)),
+                SelectItem::ExprWithAlias { alias, .. } => Some(name_of(alias)),
+                _ => None,
+            },
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -365,12 +387,33 @@ fn weak_name(e: &Ast) -> Option<String> {
     Some(name.into())
 }
 
+/// Whether an expression has an aggregate function. Those of its subqueries are their own.
 fn has_aggregate(e: &Ast) -> bool {
-    let found = ast::visit_expressions(e, |e| match e {
-        Ast::Function(f) if aggregate_kind(&f.name).is_some() => ControlFlow::Break(()),
-        _ => ControlFlow::Continue(()),
-    });
-    found.is_break()
+    /// How many queries it is in.
+    struct Search(usize);
+    impl ast::Visitor for Search {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
+            self.0 += 1;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
+            self.0 -= 1;
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, e: &Ast) -> ControlFlow<()> {
+            match e {
+                Ast::Function(f) if self.0 == 0 && aggregate_kind(&f.name).is_some() => {
+                    ControlFlow::Break(())
+                }
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+    e.visit(&mut Search(0)).is_break()
 }
 
 /// Reads the number of an output column, such as in `ORDER BY 2`. Returns its index.

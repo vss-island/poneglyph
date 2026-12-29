@@ -52,6 +52,7 @@ impl Scan {
             order: Vec::new(),
             limit: None,
             offset: None,
+            subqueries: Vec::new(),
         };
         Self {
             select: Arc::new(select),
@@ -254,7 +255,7 @@ impl Scan {
     fn table(&self) -> &Table {
         match &self.select.tables[0] {
             Relation::Table(table) => table,
-            Relation::Schema(_) => unreachable!("a shard has only ordinary tables"),
+            _ => unreachable!("a shard has only ordinary tables"),
         }
     }
 

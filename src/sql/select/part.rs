@@ -74,16 +74,12 @@ impl<S: Deref<Target = Select>> Part<S> {
             return Ok(Progress::More);
         }
         if let Some(grouping) = &self.select.grouping {
-            let key = grouping.keys.iter().map(|e| e.eval(row));
-            let key = key.collect::<Result<Vec<_>, _>>()?;
+            let key = compute(&grouping.keys, row)?;
             let totals = match self.groups.entry(key) {
                 Entry::Occupied(e) => e.into_mut(),
                 Entry::Vacant(e) => {
                     if let Some(memory) = &mut self.memory {
-                        // The table of groups can be half empty.
-                        let entry = 2 * size_of::<(Vec<Value>, Vec<Total>)>();
-                        let totals = grouping.aggregates.len() * size_of::<Total>();
-                        memory.grow(entry + size_of_values(e.key()) + totals)?;
+                        memory.grow(size_of_group(e.key(), grouping.aggregates.len()))?;
                     }
                     e.insert(grouping.aggregates.iter().map(Total::new).collect())
                 }
@@ -92,10 +88,12 @@ impl<S: Deref<Target = Select>> Part<S> {
                 match &aggregate.arg {
                     None => total.add(Value::Bool(true))?,
                     Some(arg) => {
-                        let before = total.size_of_best();
+                        let before = total.size_of_values();
                         total.add(arg.eval(row)?)?;
                         if let Some(memory) = &mut self.memory {
-                            memory.grow(total.size_of_best().saturating_sub(before))?;
+                            let after = total.size_of_values();
+                            memory.grow(after.saturating_sub(before))?;
+                            memory.reuse(before.saturating_sub(after));
                         }
                     }
                 }
@@ -170,6 +168,15 @@ impl PartResult {
         self.rows.len() + self.groups.len()
     }
 
+    /// The memory that it takes.
+    fn size(&self) -> usize {
+        let groups = self.groups.iter().map(|(key, totals)| {
+            let values = totals.iter().map(Total::size_of_values).sum::<usize>();
+            size_of_group(key, totals.len()) + values
+        });
+        self.rows.iter().map(size_of_row).sum::<usize>() + groups.sum::<usize>()
+    }
+
     #[cfg(test)]
     pub fn into_values(self) -> Vec<Vec<Value>> {
         self.rows.into_iter().map(|(_, row)| row.unwrap()).collect()
@@ -186,9 +193,27 @@ impl PartResult {
     }
 }
 
+/// The most bytes of text in a computed row. A short query can name a long text in many columns.
+const MAX_ROW: usize = 256 << 20;
+
+fn compute(exprs: &[Expr], row: Row) -> Result<Vec<Value>, SqlError> {
+    let mut size = 0;
+    let values = exprs.iter().map(|e| {
+        let value = e.eval(row)?;
+        if let Value::Text(text) = &value {
+            size += text.len();
+        }
+        if size > MAX_ROW {
+            let message = format!("a row can't have more than {} MiB", MAX_ROW >> 20);
+            return Err(SqlError::new(code::TOO_LARGE, message));
+        }
+        Ok(value)
+    });
+    values.collect()
+}
+
 fn sortable(select: &Select, row: Row) -> Result<Sortable, SqlError> {
-    let output = select.output.iter().map(|e| e.eval(row));
-    let output: Result<Vec<_>, _> = output.collect();
+    let output = compute(&select.output, row);
     let order = select.order.iter().map(|o| match (&o.by, &output) {
         (SortKey::Expr(e), _) => e.eval(row),
         (SortKey::Output(index), Ok(output)) => Ok(output[*index].clone()),
@@ -196,6 +221,12 @@ fn sortable(select: &Select, row: Row) -> Result<Sortable, SqlError> {
         (SortKey::Output(index), Err(_)) => select.output[*index].eval(row),
     });
     Ok((order.collect::<Result<_, _>>()?, output))
+}
+
+/// The memory of a group without the values of its aggregates. The table of groups can be half empty.
+fn size_of_group(key: &[Value], aggregates: usize) -> usize {
+    let entry = 2 * size_of::<(Vec<Value>, Vec<Total>)>();
+    entry + size_of_values(key) + aggregates * size_of::<Total>()
 }
 
 /// The memory of a row in a list, which can be half empty.
@@ -233,11 +264,28 @@ pub(super) fn merge(
     parts: Vec<PartResult>,
     needed: Option<usize>,
 ) -> Result<Vec<Vec<Value>>, SqlError> {
+    Ok(merge_counted(select, parts, needed, None)?.0)
+}
+
+/// The same, with the memory that the rows take. What came from another node counts only with a meter.
+pub(super) fn merge_counted(
+    select: &Select,
+    parts: Vec<PartResult>,
+    needed: Option<usize>,
+    meter: Option<&Meter>,
+) -> Result<(Vec<Vec<Value>>, Option<Reserved>), SqlError> {
     let mut rows = Vec::new();
     let mut groups = Groups::new();
-    let mut memory = None; // A join has only one part.
+    let mut memory: Option<Reserved> = None;
     for part in parts {
-        memory = memory.or(part.memory);
+        let counted = match (part.memory.is_some(), meter) {
+            (false, Some(meter)) => Some(meter.reserve(part.size())?),
+            _ => part.memory,
+        };
+        match (&mut memory, counted) {
+            (Some(memory), Some(more)) => memory.add(more),
+            (memory, more) => *memory = memory.take().or(more),
+        }
         rows.extend(part.rows);
         for (key, totals) in part.groups {
             match groups.entry(key) {
@@ -276,7 +324,8 @@ pub(super) fn merge(
         }
     }
     sort(&select.order, &mut rows, needed);
-    rows.into_iter().map(|(_, output)| output).collect()
+    let rows = rows.into_iter().map(|(_, output)| output);
+    Ok((rows.collect::<Result<_, _>>()?, memory))
 }
 
 /// An aggregate that is being computed.
@@ -354,10 +403,11 @@ impl Total {
         }
     }
 
-    fn size_of_best(&self) -> usize {
-        self.best
-            .as_ref()
-            .map_or(0, |v| size_of_values(std::slice::from_ref(v)))
+    /// The memory of the values that it holds, which can be long.
+    fn size_of_values(&self) -> usize {
+        let best = self.best.as_ref();
+        let best = best.map_or(0, |v| size_of_values(std::slice::from_ref(v)));
+        best + self.numeric.as_bigint_and_scale().0.bits() as usize / 8
     }
 
     fn merge(&mut self, other: Self) -> Result<(), SqlError> {

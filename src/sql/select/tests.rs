@@ -9,6 +9,7 @@ use super::super::catalog::{Catalog, NewIndex, encode_row};
 use super::super::expr::ArithOp;
 use super::super::testing::{catalog, line, select, shop};
 use super::access::*;
+use super::subquery::Answer;
 use super::*;
 use crate::indexes::{self, Index};
 
@@ -71,6 +72,28 @@ fn conditions_on_the_key_leave_out_the_rest() {
         assert_eq!(count(&sql), expected, "{condition}");
     }
     assert_eq!(count("SELECT 1 FROM sales"), ALL);
+}
+
+#[test]
+fn the_values_of_a_subquery_leave_out_the_rest() {
+    let select = select(
+        "SELECT 1 FROM items WHERE id IN (SELECT item FROM sales) AND price > 1",
+        &shop(),
+    );
+    let rows = |values: Vec<Value>| {
+        let mut select = select.clone();
+        let set = Answer::Set(Arc::new(values.into_iter().collect()));
+        let answers = Answers::of(vec![set]);
+        select.visit(|e| e.answer(&answers));
+        let found = choose_places(table_of(&select), &select, None, None).accesses;
+        (found != [Access::Everything]).then_some(found.len())
+    };
+    let numbers = |count: usize| (0..count).map(|n| Value::Int(n as i64)).collect::<Vec<_>>();
+    assert_eq!(rows(Vec::new()), Some(0));
+    assert_eq!(rows(vec![Value::Null]), Some(0));
+    assert_eq!(rows([numbers(3), numbers(2)].concat()), Some(3));
+    assert_eq!(rows(numbers(MAX_ACCESSES)), Some(MAX_ACCESSES));
+    assert_eq!(rows(numbers(MAX_ACCESSES + 1)), None);
 }
 
 #[test]
@@ -484,6 +507,33 @@ fn a_join_counts_the_memory_of_its_groups() {
     let (groups, code) = failed.expect("it has no limit");
     assert_eq!(code, code::OUT_OF_MEMORY);
     assert!((150..250).contains(&groups), "{groups}");
+}
+
+#[test]
+fn the_long_numbers_of_sums_count() {
+    let meter = Meter::default();
+    let _other = meter.reserve((1 << 30) - (4 << 20)).unwrap();
+    let grouped = "SELECT id, sum(price) FROM items GROUP BY id";
+    let select = Arc::new(select(grouped, &shop()));
+    let mut part = Part::new(select, None, Some(meter.reserve(0).unwrap()));
+    let long = |sign: &str| Value::parse(&format!("{sign}1e30000"), Type::Numeric).unwrap();
+    let (more, less) = (long(""), long("-"));
+    let mut add = |id: i64, n: &Value| {
+        part.add(&|i| match i {
+            0 => Value::Int(id),
+            _ => n.clone(),
+        })
+    };
+    // One sum that grows and shrinks takes no more than its largest value.
+    for _ in 0..500 {
+        add(0, &more).unwrap();
+        add(0, &less).unwrap();
+    }
+    // Each of these has about 12,500 bytes.
+    let failed = (1..2_000).find_map(|id| Some((id, add(id, &more).err()?.code)));
+    let (groups, code) = failed.expect("it has no limit");
+    assert_eq!(code, code::OUT_OF_MEMORY);
+    assert!((250..350).contains(&groups), "{groups}");
 }
 
 #[test]

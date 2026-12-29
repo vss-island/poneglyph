@@ -221,15 +221,19 @@ impl<'a> Generator<'a> {
         let table = self.table.unwrap();
         self.joined = 1;
         if !self.rng.one_in(2) {
-            return table.into();
+            return match self.source() {
+                source if source == table => source,
+                source => format!("{source} AS t"),
+            };
         }
-        let mut from = format!("{table} AS t0");
+        let mut from = format!("{} AS t0", self.source());
         // Four tables without equal values between them would be too many rows.
         let more = match self.rng.one_in(4) {
             true => 3,
             false => 1 + self.rng.below(2),
         };
         for n in 1..=more {
+            let table = self.source();
             let kind = self
                 .rng
                 .pick(&["JOIN", "JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"]);
@@ -273,6 +277,82 @@ impl<'a> Generator<'a> {
         from
     }
 
+    /// What a query within another one reads. Its columns hide those of the query around it.
+    fn inner_rows(&mut self) -> String {
+        let table = self.table.unwrap();
+        let mut sql = format!(" FROM {table}");
+        if self.rng.one_in(2) {
+            sql += &format!(" WHERE {}", self.condition(1));
+        }
+        sql
+    }
+
+    /// Makes a query within another one.
+    fn within(&mut self, make: impl FnOnce(&mut Self) -> String) -> String {
+        let joined = std::mem::replace(&mut self.joined, 1);
+        let sql = make(self);
+        self.joined = joined;
+        format!("({sql})")
+    }
+
+    /// One value from a query.
+    fn value_of_query(&mut self, ty: Ty) -> String {
+        self.within(|g| {
+            let can_compare = !matches!(ty, Bool | Uuid | Numeric);
+            if can_compare && g.rng.one_in(2) {
+                let f = g.rng.pick(&["min", "max"]);
+                let of = g.sensible(ty, 1);
+                return format!("SELECT {f}({of}){}", g.inner_rows());
+            }
+            let (e, k) = (g.sensible(ty, 1), g.rng.below(ROWS));
+            let table = g.table.unwrap();
+            match g.rng.below(3) {
+                0 => format!("SELECT {e} FROM {table} WHERE k = {k}"),
+                1 => format!("SELECT {e} FROM {table} ORDER BY k LIMIT 1 OFFSET {k}"),
+                _ => format!("SELECT {e}{} ORDER BY k DESC LIMIT 1", g.inner_rows()),
+            }
+        })
+    }
+
+    /// The values to look for with `IN`.
+    fn values_of_query(&mut self, ty: Ty) -> String {
+        self.within(|g| {
+            if ty != Numeric && g.rng.one_in(4) {
+                let (column, rows) = (ty.column(), g.inner_rows());
+                return format!("SELECT {column}{rows} GROUP BY {column} HAVING count(*) > 1");
+            }
+            let e = g.sensible(ty, 1);
+            let rows = g.inner_rows();
+            match g.rng.one_in(3) {
+                true => format!("SELECT {e}{rows} ORDER BY k LIMIT {}", g.rng.below(5)),
+                false => format!("SELECT {e}{rows}"),
+            }
+        })
+    }
+
+    /// The table, or a query that has all of its columns.
+    fn source(&mut self) -> String {
+        let table = self.table.unwrap();
+        if !self.rng.one_in(6) {
+            return table.into();
+        }
+        self.within(|g| {
+            let rows = g.inner_rows();
+            match g.rng.below(3) {
+                0 => {
+                    let (limit, offset) = (g.rng.below(ROWS), g.rng.below(3));
+                    format!("SELECT *{rows} ORDER BY k LIMIT {limit} OFFSET {offset}")
+                }
+                1 => {
+                    let columns: Vec<_> = TYPES.iter().map(|ty| ty.column()).collect();
+                    let columns = columns.join(", ");
+                    format!("SELECT k, {columns}{rows} GROUP BY k, {columns}")
+                }
+                _ => format!("SELECT *{rows}"),
+            }
+        })
+    }
+
     fn leaf(&mut self, ty: Ty) -> String {
         if self.table.is_some() && !self.rng.one_in(3) {
             return self.column(ty.column());
@@ -308,6 +388,9 @@ impl<'a> Generator<'a> {
             return self.leaf(ty);
         }
         let depth = depth - 1;
+        if self.table.is_some() && self.rng.one_in(25) {
+            return self.value_of_query(ty);
+        }
         match self.rng.below(10) {
             0 => {
                 let c = self.expression(Bool, depth);
@@ -421,6 +504,10 @@ impl<'a> Generator<'a> {
     }
 
     pub fn condition(&mut self, depth: usize) -> String {
+        if self.table.is_some() && self.rng.one_in(30) {
+            let rows = self.within(|g| format!("SELECT 1{}", g.inner_rows()));
+            return format!("EXISTS {rows}");
+        }
         match self.rng.below(12) {
             0 | 1 => {
                 let (a, b) = (self.expression(Bool, depth), self.expression(Bool, depth));
@@ -450,6 +537,9 @@ impl<'a> Generator<'a> {
                 let ty = self.rng.pick(&TYPES);
                 let not = self.rng.pick(&["", "NOT "]);
                 let value = self.expression(ty, depth);
+                if self.table.is_some() && self.rng.one_in(3) {
+                    return format!("({value} {not}IN {})", self.values_of_query(ty));
+                }
                 let count = 1 + self.rng.below(3);
                 let list: Vec<_> = (0..count).map(|_| self.expression(ty, depth)).collect();
                 format!("({value} {not}IN ({}))", list.join(", "))

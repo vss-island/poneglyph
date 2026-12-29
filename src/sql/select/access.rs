@@ -116,7 +116,7 @@ pub(in crate::sql) fn cost(relation: &Relation, filter: Option<&Expr>) -> usize 
             let accesses = known.accesses(table, index);
             accesses.into_iter().map(of_one).max().unwrap_or(0)
         }
-        Relation::Schema(_) => of_one(Access::Everything),
+        Relation::Schema(_) | Relation::Query(_) => of_one(Access::Everything),
     }
 }
 
@@ -144,6 +144,7 @@ pub(in crate::sql) fn can_look_up(
             }
         }
         Relation::Schema(_) => false,
+        Relation::Query(query) => columns.iter().any(|i| query.origin(*i).is_some()),
     }
 }
 
@@ -202,6 +203,14 @@ impl Known {
                     {
                         list.retain(|value| !value.is_null());
                         known.choose(column, list);
+                    }
+                }
+                Expr::InSet(value, set) => {
+                    let values = set.values();
+                    if let Some(column) = column_of(value)
+                        && values.len() <= MAX_ACCESSES
+                    {
+                        known.choose(column, values.iter().cloned().collect());
                     }
                 }
                 _ => {}

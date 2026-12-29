@@ -9,6 +9,8 @@
 //! That is only right as long as the client knows nothing else about the new rows. Once a statement has
 //! returned them or could have, the write says which version of the row it is about, and is refused
 //! if there is another one.
+//!
+//! Only the results of subqueries stay as they were when the statement ran.
 
 use std::collections::{BTreeMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -20,7 +22,7 @@ use super::catalog::{Catalog, Pending, Reference, Table, encode_row};
 use super::error::SqlError;
 use super::expr::Expr;
 use super::plan::{Change, MAX_CHANGED};
-use super::select;
+use super::select::{self, subquery::Answers};
 use super::value::Value;
 use super::{Database, ledger_error};
 use crate::numbers::{RowPlace, Time};
@@ -39,16 +41,17 @@ pub(crate) struct Found {
     pub otherwise: Option<Arc<[u8]>>,
 }
 
-/// Finds the rows that a statement changes. `own` has the earlier changes of the transaction.
+/// Finds the rows that a statement changes. `own` has the earlier changes of the transaction. Also returns the
+/// results of the subqueries.
 pub(crate) fn find(
     db: &Database,
     change: &Change,
     params: &[Value],
     now: &Value,
     own: &OwnRows,
-) -> Result<Vec<Found>, SqlError> {
+) -> Result<(Vec<Found>, Answers), SqlError> {
     let columns = &change.table.columns;
-    let rows = select::run(db, &change.rows, params, now, own)?;
+    let (rows, answers) = select::run_with_answers(db, &change.rows, params, now, own)?;
     if rows.len() > MAX_CHANGED {
         return Err(ledger_error(Reject::TransactionTooLarge.into()));
     }
@@ -74,7 +77,7 @@ pub(crate) fn find(
             otherwise: None,
         })
     });
-    found.collect()
+    Ok((found.collect::<Result<_, SqlError>>()?, answers))
 }
 
 /// What an UPDATE or DELETE does to each of its rows.
@@ -90,7 +93,7 @@ pub(crate) struct Step {
 
 impl Step {
     /// `None` if it can move a row to another key or set a foreign key, which a shard can't do alone.
-    pub fn new(change: &Change, params: &[Value], now: &Value) -> Option<Self> {
+    pub fn new(change: &Change, params: &[Value], now: &Value, answers: &Answers) -> Option<Self> {
         let table = &change.table;
         let set = match &change.set {
             // The entries of the row have to go as well, and they depend on its values.
@@ -106,6 +109,7 @@ impl Step {
         };
         Some(Self::with(table, change.rows.filter.clone(), set, |expr| {
             expr.fill(params, now);
+            expr.answer(answers);
         }))
     }
 
@@ -129,14 +133,14 @@ impl Step {
         table: &Arc<Table>,
         set: &[(usize, Expr)],
         filter: Option<&Expr>,
-        params: &[Value],
-        now: &Value,
+        (params, now, answers): (&[Value], &Value, &Answers),
         new: &[Value],
     ) -> Self {
         let first = table.columns.len() + 1;
         let set = Some(set.to_vec());
         Self::with(table, filter.cloned(), set, |expr| {
             expr.fill(params, now);
+            expr.answer(answers);
             expr.visit(&mut |e| {
                 if let Expr::Column(index) = e
                     && let Some(index) = index.checked_sub(first)
@@ -176,8 +180,7 @@ impl Step {
 
     /// The bytes that it takes in a message, or `None` if it is too large to send along.
     pub fn len(&self) -> Option<usize> {
-        let len = postcard::to_stdvec(self).ok()?.len();
-        (len <= MAX_STEP).then_some(len)
+        postcard::serialize_with_flavor(self, Length(0)).ok()
     }
 
     /// The work of computing the change of a row, see [`MAX_WORK`]. An expression can name a long text
@@ -273,6 +276,30 @@ impl Step {
     }
 }
 
+/// Counts the bytes of a message up to [`MAX_STEP`], so that the values of a large subquery aren't all gone
+/// through for every row.
+struct Length(usize);
+
+impl postcard::ser_flavors::Flavor for Length {
+    type Output = usize;
+
+    fn try_extend(&mut self, data: &[u8]) -> postcard::Result<()> {
+        self.0 += data.len();
+        match self.0 <= MAX_STEP {
+            true => Ok(()),
+            false => Err(postcard::Error::SerializeBufferFull),
+        }
+    }
+
+    fn try_push(&mut self, byte: u8) -> postcard::Result<()> {
+        self.try_extend(&[byte])
+    }
+
+    fn finalize(self) -> postcard::Result<usize> {
+        Ok(self.0)
+    }
+}
+
 /// Changes a stored row in several steps, and returns its new stored form, or `None` within if it
 /// is deleted. Returns `None` if not all of the steps can be made.
 ///
@@ -339,6 +366,8 @@ pub(crate) struct OwnRows {
     changed: Option<(Pending, Arc<Catalog>)>,
     /// The open rows that the current statement has looked at.
     looked_at: Mutex<Vec<RowKey>>,
+    /// Those that its subqueries have looked at.
+    kept: Mutex<Vec<RowKey>>,
     /// How much work it has left to the shards so far, see [`MAX_WORK`].
     work: usize,
     /// The size of all rows that were put here, also of those that later ones have replaced.
@@ -458,6 +487,22 @@ impl OwnRows {
         looked_at.drain(..).collect()
     }
 
+    /// Notes that all rows that were looked at so far matter for more than their own change.
+    pub fn keep_looked_at(&self) {
+        let mut looked_at = self
+            .looked_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.append(&mut looked_at);
+    }
+
+    /// The rows that [`Self::keep_looked_at`] was about since the last call.
+    pub fn take_kept(&mut self) -> HashSet<RowKey> {
+        let kept = self.kept.get_mut().unwrap_or_else(PoisonError::into_inner);
+        kept.drain(..).collect()
+    }
+
     /// Whether a shard can do this much more at the commit. If so, that counts.
     pub fn leave_to_shard(&mut self, work: usize) -> bool {
         let fits = self.work + work <= MAX_WORK;
@@ -494,5 +539,26 @@ impl OwnRows {
             })
         });
         rows.filter(|(key, _)| range.contains(&key.key))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_length_of_a_step_is_known_up_to_the_limit() {
+        let table = Arc::new(Table::of_numbers(crate::numbers::TableNumber::new(4), 1));
+        let step = |bytes: usize| {
+            let text = Expr::Const(Value::Text("x".repeat(bytes)));
+            Step::unconditional(&table, Some(vec![(0, text)]))
+        };
+        let encoded = |step: &Step| postcard::to_stdvec(step).unwrap().len();
+        let rest = encoded(&step(MAX_STEP)) - MAX_STEP;
+        for bytes in [0, 1_000, MAX_STEP - rest] {
+            let step = step(bytes);
+            assert_eq!(step.len(), Some(encoded(&step)));
+        }
+        assert_eq!(step(MAX_STEP - rest + 1).len(), None);
     }
 }

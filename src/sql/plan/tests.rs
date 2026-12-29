@@ -239,8 +239,8 @@ fn what_is_not_understood_is_refused() {
         "SELECT count(*) FILTER (WHERE true) FROM items",
         "SELECT count(DISTINCT id) FROM items",
         "SELECT sum(id) OVER () FROM items",
-        "SELECT (SELECT 1)",
-        "SELECT id FROM (SELECT 1 AS id) t",
+        "SELECT (SELECT id FROM items FOR UPDATE)",
+        "SELECT id FROM LATERAL (SELECT 1 AS id) t",
         "SELECT id FROM items NATURAL JOIN sales",
         "SELECT 1 FROM items i (a)",
         "VALUES (1)",
@@ -697,4 +697,83 @@ fn a_result_has_at_most_as_many_columns_as_the_protocol_can_count() {
         stars(MAX_OUTPUT / 4 + 1).unwrap_err().code,
         code::TOO_MANY_COLUMNS
     );
+}
+
+/// What the query in FROM keeps from its table, with the conditions of the query around it.
+#[test]
+fn conditions_go_into_a_query_only_if_that_changes_nothing() {
+    for (within, condition, inside) in [
+        ("SELECT id, name FROM items", "id = 1", 1),
+        (
+            "SELECT id, name FROM items",
+            "id = 1 AND name > 'a' AND id < 5",
+            3,
+        ),
+        ("SELECT id AS name, name AS id FROM items", "id = 'a'", 1),
+        ("SELECT id FROM items ORDER BY name", "id = 1", 1),
+        (
+            "SELECT id FROM items WHERE stock = 1",
+            "id = 1 OR id IS NULL",
+            2,
+        ),
+        (
+            "SELECT item, sum(count) AS sum FROM sales GROUP BY item",
+            "item = 1",
+            1,
+        ),
+        (
+            "SELECT item, sum(count) AS sum FROM sales GROUP BY item",
+            "sum = 1",
+            0,
+        ),
+        (
+            "SELECT item, sum(count) AS sum FROM sales GROUP BY item",
+            "sum = item",
+            0,
+        ),
+        (
+            "SELECT item, sum(count) AS sum FROM sales GROUP BY item",
+            "item = 1 AND sum = 1",
+            1,
+        ),
+        ("SELECT a.item FROM sales a, sales b", "item = 1", 1),
+        // These would find other rows.
+        ("SELECT id FROM items ORDER BY name LIMIT 5", "id = 1", 0),
+        ("SELECT id FROM items ORDER BY name OFFSET 5", "id = 1", 0),
+        ("SELECT id FROM people", "id > uuidv4()", 0),
+        (
+            "SELECT id FROM people",
+            "'01941f29-7c00-7aaa-bfff-ffffffffffff' > uuidv4()",
+            0,
+        ),
+        // Repeating what a column is made of could get very long.
+        ("SELECT id + 1 AS id FROM items", "id = 1", 0),
+    ] {
+        let sql = format!("SELECT 1 FROM ({within}) x WHERE {condition}");
+        let select = select(&sql, &shop());
+        let Relation::Query(query) = &select.tables[0] else {
+            panic!("{sql}");
+        };
+        let mut conditions: Vec<_> = query
+            .with_conditions(select.filter.as_ref())
+            .filter
+            .into_iter()
+            .collect();
+        let mut count = 0;
+        while let Some(condition) = conditions.pop() {
+            match condition {
+                Expr::And(a, b) => conditions.extend([*a, *b]),
+                _ => count += 1,
+            }
+        }
+        assert_eq!(count, inside, "{sql}");
+    }
+}
+
+#[test]
+fn a_subquery_that_needs_the_row_around_it_says_so() {
+    let sql = "SELECT id FROM items WHERE EXISTS (SELECT 1 FROM sales WHERE item = items.id)";
+    let e = plan(sql, &shop()).unwrap_err();
+    assert_eq!(e.code, code::NO_TABLE);
+    assert!(e.hint.unwrap().contains("the query around it"));
 }

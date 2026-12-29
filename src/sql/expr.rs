@@ -2,13 +2,19 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use bigdecimal::{BigDecimal, RoundingMode, Zero};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::error::{SqlError, code};
+use super::select::subquery::{Answer, Answers, ValueSet};
 use super::value::{MAX_SCALE, Type, Value, check_numeric, date, integer};
+
+/// The most bytes that `||` makes. Queries within queries can double a text at every level, and running out of
+/// memory would end the whole process. No row that is stored can have as much.
+const MAX_TEXT: usize = 16 << 20;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Expr {
@@ -40,6 +46,13 @@ pub(crate) enum Expr {
     Switch(Box<Expr>, Vec<(Expr, Expr)>, Box<Expr>),
     Coalesce(Vec<Expr>),
     Call(Function, Vec<Expr>),
+    /// The value of a subquery. [`Expr::answer`] replaces it before anything is computed.
+    Subquery(usize),
+    /// Whether a subquery has a value. [`Expr::answer`] replaces it too.
+    InSubquery(Box<Expr>, usize),
+    InSet(Box<Expr>, Arc<ValueSet>),
+    /// A subquery that has failed, which only matters if its value is needed.
+    Failed(Box<SqlError>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,8 +121,16 @@ impl Expr {
     /// Calls `f` on this expression and everything in it, innermost first.
     pub fn visit(&mut self, f: &mut impl FnMut(&mut Self)) {
         match self {
-            Self::Const(_) | Self::Param(_) | Self::Column(_) => {}
-            Self::Cast(e, _, _) | Self::Not(e) | Self::IsNull(e) => e.visit(f),
+            Self::Const(_)
+            | Self::Param(_)
+            | Self::Column(_)
+            | Self::Subquery(_)
+            | Self::Failed(_) => {}
+            Self::Cast(e, _, _)
+            | Self::Not(e)
+            | Self::IsNull(e)
+            | Self::InSubquery(e, _)
+            | Self::InSet(e, _) => e.visit(f),
             Self::Arith(_, a, b, _)
             | Self::Compare(_, a, b)
             | Self::And(a, b)
@@ -155,9 +176,13 @@ impl Expr {
     /// Whether every column in this is one of those that `f` accepts.
     pub fn has_only(&self, f: &impl Fn(usize) -> bool) -> bool {
         match self {
-            Self::Const(_) | Self::Param(_) => true,
+            Self::Const(_) | Self::Param(_) | Self::Subquery(_) | Self::Failed(_) => true,
             Self::Column(index) => f(*index),
-            Self::Cast(e, _, _) | Self::Not(e) | Self::IsNull(e) => e.has_only(f),
+            Self::Cast(e, _, _)
+            | Self::Not(e)
+            | Self::IsNull(e)
+            | Self::InSubquery(e, _)
+            | Self::InSet(e, _) => e.has_only(f),
             Self::Arith(_, a, b, _)
             | Self::Compare(_, a, b)
             | Self::And(a, b)
@@ -203,6 +228,29 @@ impl Expr {
         });
     }
 
+    /// Puts in the results of the subqueries.
+    pub fn answer(&mut self, answers: &Answers) {
+        if answers.is_empty() {
+            return;
+        }
+        self.visit(&mut |e| {
+            let index = match e {
+                Self::Subquery(index) | Self::InSubquery(_, index) => *index,
+                _ => return,
+            };
+            let new = match (answers.get(index), &mut *e) {
+                (Answer::Failed(e), _) => Self::Failed(e.clone()),
+                (Answer::Set(set), Self::InSubquery(e, _)) => {
+                    let value = std::mem::replace(&mut **e, Self::Const(Value::Null));
+                    Self::InSet(value.into(), set.clone())
+                }
+                (Answer::Value(value), Self::Subquery(_)) => Self::Const(value.clone()),
+                _ => unreachable!("a subquery has the answer that it was planned for"),
+            };
+            *e = new;
+        });
+    }
+
     /// Computes an expression that is the same for every row, or returns `None`.
     pub fn constant(&self) -> Option<Result<Value, SqlError>> {
         let mut varies = false;
@@ -211,6 +259,8 @@ impl Expr {
                 e,
                 Self::Column(_)
                     | Self::Param(_)
+                    | Self::Subquery(_)
+                    | Self::InSubquery(..)
                     | Self::Call(
                         Function::Now
                             | Function::UuidV7
@@ -227,6 +277,11 @@ impl Expr {
         Ok(match self {
             Self::Const(value) => value.clone(),
             Self::Param(_) => unreachable!("parameters were filled in"),
+            Self::Subquery(_) | Self::InSubquery(..) => {
+                unreachable!("subqueries were answered")
+            }
+            Self::InSet(e, set) => set.contains(&e.eval(row)?),
+            Self::Failed(e) => return Err((**e).clone()),
             Self::Column(index) => row(*index),
             Self::Cast(e, from, to) => e.eval(row)?.cast(*from, *to)?,
             Self::Arith(op, a, b, ty) => arith(*op, a.eval(row)?, b.eval(row)?, *ty)?,
@@ -453,7 +508,13 @@ fn call(function: Function, args: Vec<Value>) -> Result<Value, SqlError> {
         (Function::Lower, [Value::Text(text)]) => Value::Text(text.to_lowercase()),
         (Function::Upper, [Value::Text(text)]) => Value::Text(text.to_uppercase()),
         (Function::Length, [Value::Text(text)]) => Value::Int(text.chars().count() as i64),
-        (Function::Concat, [Value::Text(a), Value::Text(b)]) => Value::Text(format!("{a}{b}")),
+        (Function::Concat, [Value::Text(a), Value::Text(b)]) => {
+            if a.len() + b.len() > MAX_TEXT {
+                let message = format!("a text can't be longer than {} MiB", MAX_TEXT >> 20);
+                return Err(SqlError::new(code::TOO_LARGE, message));
+            }
+            Value::Text(format!("{a}{b}"))
+        }
         (Function::AddDays, [Value::Date(day), Value::Int(n)]) => date(i64::from(*day) + n)?,
         (Function::SubtractDays, [Value::Date(day), Value::Int(n)]) => date(i64::from(*day) - n)?,
         (Function::DaysBetween, [Value::Date(a), Value::Date(b)]) => {

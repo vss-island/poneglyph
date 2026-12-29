@@ -328,6 +328,49 @@ fn a_row_can_be_inserted_or_changed() {
     assert_eq!(client.ok(&format!("{} RETURNING n", add(8, 1))), "2");
 }
 
+/// What a statement has made of the result of a subquery must be right at the commit too.
+#[test]
+fn a_row_that_a_subquery_has_read_must_stay() {
+    for statement in [
+        "INSERT INTO t VALUES ((SELECT n FROM t WHERE id = 1), 0)",
+        "INSERT INTO t VALUES (9, 0) ON CONFLICT (id) DO UPDATE SET n = (SELECT n FROM t WHERE id = 1)",
+        "UPDATE t SET n = n + (SELECT n FROM t WHERE id = 1) WHERE id = 2",
+        "UPDATE t SET n = n + (SELECT n FROM t WHERE id = 1) WHERE id = 1",
+        "DELETE FROM t WHERE id = 1 AND n IN (SELECT n FROM t)",
+        "SELECT (SELECT n FROM t WHERE id = 1)",
+        "SELECT * FROM (SELECT n FROM t WHERE id = 1) x",
+    ] {
+        let mut client = Client::new();
+        let mut other = client.other();
+        client.ok("BEGIN; UPDATE t SET n = n + 1 WHERE id = 1");
+        client.ok(statement);
+        other.ok("UPDATE t SET n = 100 WHERE id = 1");
+        assert_eq!(client.run("COMMIT"), Err("40001".into()), "{statement}");
+        // By itself, the change of the row fits whatever comes before it.
+        client.ok("BEGIN; UPDATE t SET n = n + 1 WHERE id = 1");
+        other.ok("UPDATE t SET n = 200 WHERE id = 1");
+        client.ok("COMMIT");
+        assert_eq!(client.ok("SELECT n FROM t WHERE id = 1"), "201");
+    }
+}
+
+#[test]
+fn a_subquery_reads_only_what_can_be_read() {
+    let mut client = Client::new();
+    client.ok("CREATE TABLE u (id int PRIMARY KEY)");
+    client.ok("BEGIN; INSERT INTO t VALUES (1, 1) ON CONFLICT DO NOTHING");
+    for statement in [
+        "INSERT INTO u VALUES ((SELECT max(id) FROM t))",
+        "DELETE FROM u WHERE id IN (SELECT id FROM t)",
+        "SELECT (SELECT max(id) FROM t)",
+        "SELECT * FROM (SELECT 1 WHERE EXISTS (SELECT id FROM t)) x",
+    ] {
+        let prepared = client.session.prepare(statement, &[]).unwrap();
+        let result = block_on(client.session.run(&prepared, &[]));
+        assert_eq!(result.unwrap_err().code, code::UNSUPPORTED, "{statement}");
+    }
+}
+
 #[test]
 fn a_read_only_transaction_writes_nothing() {
     let refused = Err(code::READ_ONLY.to_string());
@@ -435,7 +478,7 @@ fn new_rows_are_checked_against_their_columns() {
     let shop = shop();
     let rows = |sql: &str, params: &[Value]| {
         let insert = super::super::testing::insert(sql, &shop);
-        let rows = insert::rows(&insert, params, &Value::Timestamptz(5));
+        let rows = insert::rows(&insert, params, &Value::Timestamptz(5), &Answers::default());
         rows.map(|rows| rows.iter().map(|r| line(&r.values)).collect::<Vec<_>>())
             .map_err(|e| e.code.to_string())
     };

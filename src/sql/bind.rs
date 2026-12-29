@@ -11,9 +11,10 @@ use sqlparser::ast::{
     FunctionArguments, Ident, ObjectName, TimezoneInfo, UnaryOperator,
 };
 
-use super::catalog::{Limit, Relation, Table};
+use super::catalog::{Catalog, Limit, Relation, Table};
 use super::error::{SqlError, code};
 use super::expr::{ArithOp, CompareOp, Expr, Function};
+use super::plan::{Select, Subquery, SubqueryKind, plan_subquery};
 use super::value::{Type, Value};
 
 /// An expression with its type, if it has one yet.
@@ -66,6 +67,8 @@ pub(crate) enum AggregateKind {
 pub(crate) struct Grouping {
     pub keys: Vec<Typed>,
     pub aggregates: Vec<Aggregate>,
+    /// The text of the keys with subqueries, and which ones they are. These can't be compared in another way.
+    pub with_subqueries: Vec<(ast::Expr, usize)>,
 }
 
 /// The names that an expression can use.
@@ -139,11 +142,15 @@ impl Scope {
         let mut found = self.items.iter().flat_map(|item| item.find(name));
         let first = found.next();
         if found.next().is_some() {
-            let message = format!("column reference \"{name}\" is ambiguous");
-            return Err(SqlError::new(code::AMBIGUOUS, message));
+            return Err(ambiguous(name));
         }
         Ok(first)
     }
+}
+
+fn ambiguous(column: &str) -> SqlError {
+    let message = format!("column reference \"{column}\" is ambiguous");
+    SqlError::new(code::AMBIGUOUS, message)
 }
 
 pub(crate) enum Found<'a> {
@@ -159,9 +166,10 @@ impl Item {
 
     pub fn find(&self, name: &str) -> impl Iterator<Item = Found<'_>> {
         let merged = self.merged.iter().filter(move |m| m.name == name);
-        let columns = self.tables.iter().filter_map(move |t| {
-            let index = t.table.column(name)?;
-            (!self.is_hidden(t.first + index)).then_some(Found::Column(t, index))
+        let columns = self.tables.iter().flat_map(move |t| {
+            let found = t.table.positions(name);
+            let found = found.filter(|index| !self.is_hidden(t.first + index));
+            found.map(move |index| Found::Column(t, index))
         });
         merged.map(Found::Merged).chain(columns)
     }
@@ -172,6 +180,12 @@ pub(crate) struct Binder<'a> {
     pub scope: Scope,
     /// Set while binding expressions that see groups instead of rows.
     pub grouping: Option<Grouping>,
+    /// The tables that subqueries can use, or `None` if there can't be any subqueries.
+    pub catalog: Option<&'a Catalog>,
+    /// Those that were found so far.
+    pub subqueries: Vec<Subquery>,
+    /// Whether this only looks for an expression among those of GROUP BY.
+    pub is_searching: bool,
 }
 
 pub(crate) fn name_of(ident: &Ident) -> String {
@@ -211,7 +225,22 @@ fn function_name(name: &ObjectName) -> Option<String> {
     }
 }
 
-impl Binder<'_> {
+impl<'a> Binder<'a> {
+    pub fn new(
+        params: &'a mut Vec<Option<Type>>,
+        scope: Scope,
+        catalog: Option<&'a Catalog>,
+    ) -> Self {
+        Self {
+            params,
+            scope,
+            grouping: None,
+            catalog,
+            subqueries: Vec::new(),
+            is_searching: false,
+        }
+    }
+
     /// Binds an expression whose type is only needed for output, so text is good enough.
     pub fn bind_output(&mut self, ast: &ast::Expr) -> Result<(Expr, Type), SqlError> {
         let bound = self.bind(ast)?;
@@ -332,9 +361,19 @@ impl Binder<'_> {
     }
 
     pub fn bind(&mut self, ast: &ast::Expr) -> Result<Typed, SqlError> {
+        if let Some(grouping) = &self.grouping {
+            let mut keys = grouping.with_subqueries.iter();
+            if let Some((_, index)) = keys.find(|(key, _)| key == ast) {
+                let ty = grouping.keys[*index].ty;
+                let expr = Expr::Column(*index);
+                return Ok(Typed { expr, ty });
+            }
+        }
         if let Some(grouping) = self.grouping.take() {
             // An expression that is also in GROUP BY stands for that key.
+            self.is_searching = true;
             let as_row = self.bind_row(ast);
+            self.is_searching = false;
             let found = as_row
                 .ok()
                 .and_then(|e| grouping.keys.iter().position(|key| key.is_identical(&e)));
@@ -539,14 +578,72 @@ impl Binder<'_> {
                 Ok(Typed::new(case, ty))
             }
             ast::Expr::Function(function) => self.bind_function(function),
-            ast::Expr::Subquery(_)
-            | ast::Expr::Exists { .. }
-            | ast::Expr::In {
-                target: ast::InTarget::Subquery(_),
-                ..
-            } => Err(SqlError::unsupported("a subquery")),
+            ast::Expr::Subquery(query) => {
+                let select = self.plan_subquery(query)?;
+                let [column] = &select.columns[..] else {
+                    let message = "subquery must return only one column";
+                    return Err(SqlError::new(code::SYNTAX, message));
+                };
+                let ty = column.ty;
+                let index = self.add_subquery(select, SubqueryKind::Value);
+                Ok(Typed::new(Expr::Subquery(index), ty))
+            }
+            ast::Expr::Exists { subquery, negated } => {
+                let mut select = self.plan_subquery(subquery)?;
+                // Nobody sees these.
+                select.output.clear();
+                select.columns.clear();
+                select.order.clear();
+                let index = self.add_subquery(select, SubqueryKind::Exists);
+                boolean(negate(Expr::Subquery(index), *negated))
+            }
+            ast::Expr::In {
+                expr,
+                target: ast::InTarget::Subquery(query),
+                negated,
+                global: false,
+            } => {
+                let value = self.bind(expr)?;
+                let mut select = self.plan_subquery(query)?;
+                let [column] = &select.columns[..] else {
+                    let message = match select.columns.len() {
+                        0 => "subquery has too few columns",
+                        _ => "subquery has too many columns",
+                    };
+                    return Err(SqlError::new(code::SYNTAX, message));
+                };
+                let column = Typed::new(select.output.remove(0), column.ty);
+                let (value, column) = self.pair("=", value, column)?;
+                select.output.push(*column);
+                let index = self.add_subquery(select, SubqueryKind::Set);
+                boolean(negate(Expr::InSubquery(value, index), *negated))
+            }
             _ => Err(SqlError::unsupported(format!("the expression {ast}"))),
         }
+    }
+
+    fn plan_subquery(&mut self, query: &ast::Query) -> Result<Select, SqlError> {
+        let Some(catalog) = self.catalog else {
+            return Err(SqlError::unsupported("a subquery here"));
+        };
+        if self.is_searching {
+            // Whatever comes of it is not used. Without this, every query within others would double the work.
+            return Err(SqlError::unsupported("a subquery in GROUP BY"));
+        }
+        plan_subquery(query, catalog, self.params).map_err(|e| match &*e.code {
+            code::NO_COLUMN | code::NO_TABLE
+                if e.hint.is_none() && !self.scope.items.is_empty() =>
+            {
+                e.hint("A subquery can't use the columns of the query around it yet.")
+            }
+            _ => e,
+        })
+    }
+
+    /// Returns the number that stands for the subquery in expressions.
+    fn add_subquery(&mut self, select: Select, kind: SubqueryKind) -> usize {
+        self.subqueries.push(Subquery { select, kind });
+        self.subqueries.len() - 1
     }
 
     /// Finds a table by the name in front of a column, such as `accounts` or `public.accounts`.
@@ -570,8 +667,13 @@ impl Binder<'_> {
             Some((schema, table)) => {
                 let schema = schema.map(name_of);
                 let table = self.table(schema.as_deref(), &name_of(table))?;
-                let index = table.table.column(&name);
-                index.map(|index| Found::Column(table, index))
+                let mut found = table.table.positions(&name);
+                let first = found.next();
+                if found.next().is_some() {
+                    return Err(ambiguous(&name));
+                }
+                drop(found);
+                first.map(|index| Found::Column(table, index))
             }
             None => self.scope.find(&name)?,
         };
@@ -589,10 +691,14 @@ impl Binder<'_> {
             return Err(SqlError::new(code::NO_COLUMN, message));
         };
         if self.grouping.is_some() {
+            let of = match &table.table {
+                Relation::Query(query) => &query.name,
+                _ => &table.name,
+            };
             let message = format!(
-                "column \"{}.{name}\" must appear in the GROUP BY clause or be used in an \
+                "column \"{of}.{}\" must appear in the GROUP BY clause or be used in an \
                  aggregate function",
-                table.name
+                table.table.columns()[index].name
             );
             return Err(SqlError::new(code::GROUPING, message));
         }

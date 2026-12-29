@@ -1,6 +1,6 @@
-//! Limits the memory of joins, because running out of it would end the whole process.
+//! Limits the memory of joins and subqueries, because running out of it would end the whole process.
 //!
-//! The sizes are estimates that rather are too high. Every join of a node counts, not each by itself.
+//! The sizes are estimates that rather are too high. All of a node count together.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::error::{SqlError, code};
 use super::value::Value;
 
-/// The most bytes that all joins of a node can use together.
+/// The most bytes that all joins and subqueries of a node can use together.
 const LIMIT: usize = 1 << 30;
 /// Reserving this much at a time keeps threads from getting in each other's way.
 const CHUNK: usize = 64 << 10;
@@ -53,7 +53,7 @@ impl Reserved {
                 .is_err()
             {
                 let message = format!(
-                    "the joins that are running would need more than {} MiB of memory",
+                    "the joins and subqueries that are running would need more than {} MiB of memory",
                     LIMIT >> 20
                 );
                 return Err(SqlError::new(code::OUT_OF_MEMORY, message)
@@ -63,6 +63,17 @@ impl Reserved {
         }
         self.used = used;
         Ok(())
+    }
+
+    /// Notes that this much isn't used any more, but keeps it for later.
+    pub fn reuse(&mut self, bytes: usize) {
+        self.used = self.used.saturating_sub(bytes);
+    }
+
+    /// Takes over what another one has reserved of the same meter.
+    pub fn add(&mut self, mut other: Self) {
+        self.reserved += std::mem::take(&mut other.reserved);
+        self.used += std::mem::take(&mut other.used);
     }
 
     /// Gives back what is above `bytes`.
@@ -96,6 +107,17 @@ pub(super) fn size_of_values(values: &[Value]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_not_used_any_more_is_used_first() {
+        let mut memory = Meter::default().reserve(0).unwrap();
+        for _ in 0..10 {
+            memory.grow(LIMIT / 2).unwrap();
+            memory.reuse(LIMIT / 2);
+        }
+        memory.grow(LIMIT / 2).unwrap();
+        assert_eq!(memory.grow(LIMIT).unwrap_err().code, code::OUT_OF_MEMORY);
+    }
 
     #[test]
     fn everything_reserved_is_given_back() {
