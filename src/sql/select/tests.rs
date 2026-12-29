@@ -405,6 +405,8 @@ fn rows_in_the_order_of_the_key_need_no_sorting() {
         ("ORDER BY day", None),
         ("ORDER BY shop + 0", None),
         ("ORDER BY shop::bigint", Some(Ascending)),
+        ("ORDER BY shop::numeric, day DESC", None),
+        ("ORDER BY shop::numeric, day", Some(Ascending)),
         ("ORDER BY shop::text", None),
         ("ORDER BY count", None),
         // Nothing after a whole key matters.

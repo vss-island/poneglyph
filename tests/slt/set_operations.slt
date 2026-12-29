@@ -617,3 +617,48 @@ SELECT count(*) FROM entries
 
 statement error (42804)
 INSERT INTO entries (account, id, amount) SELECT '4', 9, 5 UNION ALL SELECT '5', 9, 5
+
+# Rows without columns are equal, but no rows stay none.
+
+query I
+SELECT count(*) FROM (SELECT FROM accounts UNION SELECT FROM entries) x
+----
+1
+
+query I
+SELECT count(*) FROM (SELECT FROM accounts WHERE false UNION SELECT FROM entries WHERE false) x
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT FROM accounts EXCEPT SELECT FROM entries) x
+----
+0
+
+# LIMIT and OFFSET can stand on different sides of the parentheses.
+
+query ?
+(SELECT 1 AS n UNION ALL SELECT 2 UNION ALL SELECT 3 ORDER BY n LIMIT 2) OFFSET 1
+----
+2
+3
+
+query ?
+(SELECT 1 AS n UNION ALL SELECT 2 UNION ALL SELECT 3 ORDER BY n OFFSET 1) LIMIT 1
+----
+2
+
+statement error (42601)
+(SELECT 1 AS n LIMIT 2 OFFSET 1) OFFSET 1
+
+statement error (42601)
+(SELECT 1 AS n LIMIT 2) LIMIT 1 OFFSET 1
+
+# The order of an integer is also that of the numeric that it becomes.
+
+query ?
+(SELECT id FROM accounts ORDER BY id DESC LIMIT 2) UNION ALL SELECT 0.5 ORDER BY 1
+----
+0.5
+4
+5

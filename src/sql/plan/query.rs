@@ -81,11 +81,20 @@ pub(super) fn plan_body(
             {
                 return twice("ORDER BY");
             }
-            if query.limit_clause.is_some()
-                && std::mem::replace(&mut inner.limit_clause, understood.limit_clause).is_some()
-            {
-                return twice("LIMIT or OFFSET");
+            // One of these can be inside and the other one behind.
+            let (limit, offset) = limits_of(query)?;
+            let (inner_limit, inner_offset) = limits_of(&inner)?;
+            if offset.is_some() && inner_offset.is_some() {
+                return twice("OFFSET");
             }
+            if limit.is_some() && inner_limit.is_some() {
+                return twice("LIMIT");
+            }
+            inner.limit_clause = Some(ast::LimitClause::LimitOffset {
+                limit: limit.or(inner_limit).cloned(),
+                offset: offset.or(inner_offset).cloned(),
+                limit_by: Vec::new(),
+            });
             return plan_query(&inner, tables, params, around, untyped);
         }
         SetExpr::Values(_) => return Err(SqlError::unsupported("VALUES outside INSERT")),
@@ -361,20 +370,24 @@ pub(super) fn plan_order(
     Ok(orders)
 }
 
+fn limits_of(query: &ast::Query) -> Result<(Option<&Ast>, Option<&ast::Offset>), SqlError> {
+    match &query.limit_clause {
+        None => Ok((None, None)),
+        Some(ast::LimitClause::LimitOffset {
+            limit,
+            offset,
+            limit_by,
+        }) if limit_by.is_empty() => Ok((limit.as_ref(), offset.as_ref())),
+        Some(limit) => Err(SqlError::unsupported(limit)),
+    }
+}
+
 /// Resolves `LIMIT` and `OFFSET`.
 pub(super) fn plan_limits(
     query: &ast::Query,
     binder: &mut Binder,
 ) -> Result<(Option<Expr>, Option<Expr>), SqlError> {
-    let (limit, offset) = match &query.limit_clause {
-        None => (None, None),
-        Some(ast::LimitClause::LimitOffset {
-            limit,
-            offset,
-            limit_by,
-        }) if limit_by.is_empty() => (limit.as_ref(), offset.as_ref().map(|o| &o.value)),
-        Some(limit) => return Err(SqlError::unsupported(limit)),
-    };
+    let (limit, offset) = limits_of(query)?;
     let mut count = |e, clause: &str| {
         let before = binder.subqueries.len();
         let bound = binder.bind(e)?;
@@ -385,7 +398,7 @@ pub(super) fn plan_limits(
         binder.convert(bound, Type::Int8, true) // Rounds, as Postgres does.
     };
     let limit = limit.map(|e| count(e, "LIMIT")).transpose()?;
-    let offset = offset.map(|e| count(e, "OFFSET")).transpose()?;
+    let offset = offset.map(|o| count(&o.value, "OFFSET")).transpose()?;
     Ok((limit, offset))
 }
 

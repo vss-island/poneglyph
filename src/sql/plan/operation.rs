@@ -13,7 +13,7 @@ use crate::sql::bind::{Around, Binder, Scope, Typed};
 use crate::sql::catalog::{Column, Relation};
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::Expr;
-use crate::sql::value::Type;
+use crate::sql::value::{Type, Value};
 
 /// Queries whose rows are put together. All have columns of the same types.
 #[derive(Clone, Debug)]
@@ -244,8 +244,13 @@ impl Select {
     /// Leaves out rows that are there twice. It must not have groups or an end yet.
     pub fn make_distinct(&mut self) {
         let output = (0..self.output.len()).map(Expr::Column).collect();
+        let mut keys = std::mem::replace(&mut self.output, output);
+        if keys.is_empty() {
+            // Without a key there would be a group even without rows.
+            keys.push(Expr::Const(Value::Null));
+        }
         self.grouping = Some(GroupPlan {
-            keys: std::mem::replace(&mut self.output, output),
+            keys,
             aggregates: Vec::new(),
         });
     }
