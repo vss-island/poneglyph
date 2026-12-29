@@ -11,6 +11,7 @@ mod cuts;
 mod disk;
 mod faults;
 mod network;
+mod references;
 mod rows;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -355,6 +356,11 @@ impl Cluster {
                         Write::Unchanged { .. } => true,
                         _ => false,
                     },
+                    Reject::Missing(i) => matches!(&sent.writes[i], Write::Exists { .. }),
+                    Reject::Referenced(i) => match &sent.writes[i] {
+                        Write::ChangeRow { value, .. } => value.is_none(),
+                        write => matches!(write, Write::Update { .. }),
+                    },
                     Reject::AlreadyExists(i) => match &sent.writes[i] {
                         Write::ChangeRow { expected, .. } => expected.is_none(),
                         _ => sent.must_be_new.contains(&i),
@@ -391,7 +397,17 @@ impl Cluster {
         }
     }
 
-    fn submit(&mut self, transaction: Transaction) {
+    fn submit(&mut self, mut transaction: Transaction) {
+        for write in &transaction.writes {
+            if let Write::ChangeRow {
+                key, value: None, ..
+            } = write
+            {
+                // Only the tables whose tests say otherwise have rows that others refer to.
+                let until = transaction.unreferenced.entry(key.table);
+                until.or_insert(Time::MAX);
+            }
+        }
         let token = self.sent.len();
         self.sent.push(transaction.clone());
         self.unanswered.insert(token, transaction.clone());

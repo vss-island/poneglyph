@@ -14,6 +14,7 @@ mod old_rows;
 mod pace;
 mod question;
 mod record;
+mod references;
 mod replica;
 mod server;
 mod shard;

@@ -89,12 +89,12 @@ pub(crate) struct Step {
 }
 
 impl Step {
-    /// `None` if it can move a row to another key, which a shard can't do alone.
+    /// `None` if it can move a row to another key or set a foreign key, which a shard can't do alone.
     pub fn new(change: &Change, params: &[Value], now: &Value) -> Option<Self> {
         let table = &change.table;
         let set = match &change.set {
             None => None,
-            Some(targets) if targets.iter().any(|index| table.key.contains(index)) => return None,
+            Some(targets) if targets.iter().any(|index| table.is_special(*index)) => return None,
             Some(targets) => {
                 let values = change.rows.output[table.columns.len() + 1..]
                     .iter()
@@ -151,10 +151,10 @@ impl Step {
         step
     }
 
-    /// Whether it can move a row to another key.
-    pub fn sets_key(&self) -> bool {
+    /// Whether it can move a row to another key or set a foreign key.
+    pub fn sets_keys(&self) -> bool {
         let mut targets = self.set.iter().flatten().map(|(target, _)| target);
-        targets.any(|target| self.table.key.contains(target))
+        targets.any(|target| self.table.is_special(*target))
     }
 
     /// The bytes that it takes in a message, or `None` if it is too large to send along.

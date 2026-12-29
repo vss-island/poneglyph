@@ -1,12 +1,13 @@
-//! The undecided transactions that need a row to stay as it is.
+//! The undecided transactions that need a row to stay as it is, or just to stay there.
 //!
-//! They only look at the row, so any number of them can do that at once. Whoever wants to change it waits
-//! until all have ended.
+//! They only look at the row, so any number of them can do that at once. Whoever wants to change or delete it
+//! waits until all have ended.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::numbers::Time;
 use crate::record::Attempt;
+use crate::types::RowKey;
 
 #[derive(Default)]
 pub(crate) struct Watchers {
@@ -23,12 +24,19 @@ impl Watchers {
         self.attempts.insert((prepared_at, attempt))
     }
 
-    pub fn remove(&mut self, prepared_at: Time, attempt: Attempt) {
-        self.attempts.remove(&(prepared_at, attempt));
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.attempts.is_empty()
+    /// Removes an attempt from those of a row, and the row if it was the last one.
+    pub fn end(
+        rows: &mut HashMap<RowKey, Self>,
+        key: &RowKey,
+        prepared_at: Time,
+        attempt: Attempt,
+    ) {
+        if let Some(watchers) = rows.get_mut(key) {
+            watchers.attempts.remove(&(prepared_at, attempt));
+            if watchers.attempts.is_empty() {
+                rows.remove(key);
+            }
+        }
     }
 
     #[cfg(test)]

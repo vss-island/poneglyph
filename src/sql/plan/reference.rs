@@ -1,0 +1,146 @@
+//! `REFERENCES` and `FOREIGN KEY`.
+
+use sqlparser::ast::{self, Ident, ReferentialAction};
+
+use super::check::constraint_name;
+use super::create_table::{check_name, unsupported_constraint};
+use crate::sql::bind::{name_of, split_name};
+use crate::sql::catalog::{Reference, Table};
+use crate::sql::error::{SqlError, code};
+use crate::sql::value::Type;
+
+/// A foreign key of a new table. Whether it fits the other table is only known when the statement runs,
+/// because that one can be new as well.
+#[derive(Clone, Debug)]
+pub(crate) struct NewReference {
+    name: String,
+    /// The columns of the new table.
+    columns: Vec<usize>,
+    /// The name of the other table.
+    pub table: String,
+    /// The columns there. If there are none, they are those of the primary key.
+    referred: Vec<String>,
+}
+
+/// Resolves the foreign keys of a new table as far as possible, and gives names to those without one.
+pub(super) fn plan_references(
+    table: &Table,
+    constraints: &[(Option<&Ident>, Vec<Ident>, &ast::ForeignKeyConstraint)],
+) -> Result<Vec<NewReference>, SqlError> {
+    let mut references: Vec<NewReference> = Vec::new();
+    for (name, columns, constraint) in constraints {
+        let is_checked_only = |action: Option<ReferentialAction>, restrict| match action {
+            None | Some(ReferentialAction::NoAction) => true,
+            // Nothing can come between a deletion and the check, so it is the same.
+            Some(ReferentialAction::Restrict) => restrict,
+            _ => false,
+        };
+        let is_simple = constraint.index_name.is_none()
+            && constraint.characteristics.is_none()
+            && is_checked_only(constraint.on_delete, true)
+            && is_checked_only(constraint.on_update, false)
+            && matches!(
+                constraint.match_kind,
+                None | Some(ast::ConstraintReferenceMatchKind::Simple)
+            );
+        let (schema, other) = split_name(&constraint.foreign_table)?;
+        if !is_simple || schema.is_some_and(|s| s != "public") {
+            return Err(unsupported_constraint(*constraint));
+        }
+        let indexes = columns.iter().map(|column| {
+            let column = name_of(column);
+            table.column(&column).ok_or_else(|| {
+                let message = format!(
+                    "column \"{column}\" referenced in foreign key constraint does not exist"
+                );
+                SqlError::new(code::NO_COLUMN, message)
+            })
+        });
+        let columns = indexes.collect::<Result<Vec<_>, _>>()?;
+        let is_taken = |name: &str| {
+            table.checks.iter().any(|check| check.name == name)
+                || references.iter().any(|r| r.name == name)
+        };
+        let name = match name {
+            Some(name) => {
+                let name = name_of(name);
+                check_name(&name)?;
+                if is_taken(&name) {
+                    let message = format!(
+                        "constraint \"{name}\" for relation \"{}\" already exists",
+                        table.name
+                    );
+                    return Err(SqlError::new(code::DUPLICATE_OBJECT, message));
+                }
+                name
+            }
+            None => {
+                let names: Vec<_> = columns.iter().map(|i| &*table.columns[*i].name).collect();
+                constraint_name(&table.name, Some(&names.join("_")), "fkey", is_taken)
+            }
+        };
+        references.push(NewReference {
+            name,
+            columns,
+            table: other,
+            referred: constraint.referred_columns.iter().map(name_of).collect(),
+        });
+    }
+    Ok(references)
+}
+
+impl NewReference {
+    /// `table` is the new table, and `other` the one that this refers to.
+    pub fn resolve(&self, table: &Table, other: &Table) -> Result<Reference, SqlError> {
+        let bad = |message: String| SqlError::new(code::BAD_FOREIGN_KEY, message);
+        let mut referred = Vec::new();
+        for column in &self.referred {
+            referred.push(other.column(column).ok_or_else(|| {
+                let message = format!(
+                    "column \"{column}\" referenced in foreign key constraint does not exist"
+                );
+                SqlError::new(code::NO_COLUMN, message)
+            })?);
+        }
+        if self.referred.is_empty() {
+            referred.clone_from(&other.key);
+        }
+        if referred.len() != self.columns.len() {
+            let message =
+                "number of referencing and referenced columns for foreign key disagree".into();
+            return Err(bad(message));
+        }
+        let mut columns = Vec::new();
+        for of_key in &other.key {
+            let position = referred.iter().position(|index| index == of_key);
+            columns.extend(position.map(|position| self.columns[position]));
+        }
+        if columns.len() != other.key.len() || referred.len() != other.key.len() {
+            let message = format!(
+                "there is no unique constraint matching given keys for referenced table \"{}\"",
+                other.name
+            );
+            return Err(bad(message).hint("A foreign key can only refer to a primary key."));
+        }
+        for (index, of_key) in columns.iter().zip(&other.key) {
+            let (column, of_key) = (&table.columns[*index], &other.columns[*of_key]);
+            let is_whole = |ty| matches!(ty, Type::Int2 | Type::Int4 | Type::Int8);
+            if column.ty != of_key.ty && !(is_whole(column.ty) && is_whole(of_key.ty)) {
+                let message = format!(
+                    "foreign key constraint \"{}\" cannot be implemented, because \"{}\" is {} and \"{}\" is {}",
+                    self.name,
+                    column.name,
+                    column.ty.name(),
+                    of_key.name,
+                    of_key.ty.name()
+                );
+                return Err(SqlError::new(code::TYPE_MISMATCH, message));
+            }
+        }
+        Ok(Reference {
+            name: self.name.clone(),
+            columns,
+            table: other.name.clone(),
+        })
+    }
+}

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::numbers::Time;
 use crate::shard::{ReadFn, Rest, Scope};
 use crate::sql::error::SqlError;
 use crate::sql::select::{PartResult, Running, Scan};
@@ -41,13 +42,17 @@ pub(crate) trait Ask {
 
 /// All tables, in the order of their numbers. Only [`TABLES_SHARD`](crate::record::TABLES_SHARD) knows
 /// them all.
-pub(crate) struct Tables;
+pub(crate) struct Tables {
+    /// If given, the shard makes no more tables with an earlier time than this one. It must be one that a
+    /// clock has reached.
+    pub until: Option<Time>,
+}
 
 impl Ask for Tables {
     type Answer = Vec<Table>;
 
     fn scope(&self) -> Scope {
-        Scope::All
+        self.until.map_or(Scope::All, Scope::Snapshot)
     }
 
     fn read(
@@ -64,7 +69,7 @@ impl Ask for Tables {
     }
 
     fn into_question(self) -> Question {
-        Question::Tables
+        Question::Tables(self.until)
     }
 
     fn from_answer(answer: Answer) -> Option<Self::Answer> {
@@ -125,7 +130,7 @@ fn go_on(
 /// Any [`Ask`], in a message to another node.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum Question {
-    Tables,
+    Tables(Option<Time>),
     Scan(Arc<Scan>),
 }
 

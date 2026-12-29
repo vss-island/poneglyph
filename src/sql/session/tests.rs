@@ -4,6 +4,7 @@ use futures::executor::block_on;
 
 use super::super::testing::{line, shop};
 use super::*;
+use crate::ledger::Ledger;
 
 struct Client {
     session: Session,
@@ -532,4 +533,82 @@ fn a_select_with_much_work_gets_a_thread_of_its_own() {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
         assert!(result.is_err(), "{own:.30}: {sql:.60}");
     }
+}
+
+/// Shards can have clocks that are ahead of others. A row that is made after somebody has looked for such rows
+/// must still get a later time, also in a table that is new.
+#[test]
+fn a_new_table_has_no_rows_from_before_a_search() {
+    for has_other_nodes in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let open = |ledger| Arc::new(Database::new(ledger, has_other_nodes).unwrap());
+        let db = open(Ledger::create(&path, 4).unwrap());
+        let mut session = Session::new(db.clone());
+        let run = |session: &mut Session, sql: &str| block_on(session.run_script(sql)).1;
+        let sql = "CREATE TABLE parents (id int PRIMARY KEY)";
+        assert!(run(&mut session, sql).is_none());
+        let parents = db.catalog().table("parents").unwrap().clone();
+        let key = |id| parents.row_key(&[Value::Int(id)]);
+        let shard = |id: &i64| key(*id).shard(db.ledger.shard_count()).0;
+        let ahead = (0..).find(|id| shard(id) == 3).unwrap();
+        // The child has the same key, so it is on the same shard.
+        let parent = (0..).find(|id| shard(id) == 1).unwrap();
+        let sql = format!("INSERT INTO parents VALUES ({parent})");
+        assert!(run(&mut session, &sql).is_none());
+        // Only the clock of this shard is an hour ahead after the restart.
+        let hour = Duration::from_secs(3_600);
+        db.ledger
+            .saw(db.ledger.snapshot().unwrap().saturating_add(hour));
+        let sql = format!("INSERT INTO parents VALUES ({ahead})");
+        assert!(run(&mut session, &sql).is_none());
+        drop((session, db));
+
+        let db = open(Ledger::open(&path).unwrap());
+        let mut session = Session::new(db.clone());
+        let (until, catalog) = db.time_and_catalog().unwrap();
+        assert_eq!(catalog.referrers("parents").count(), 0);
+        let sql = format!(
+            "CREATE TABLE children (id int PRIMARY KEY REFERENCES parents); \
+             INSERT INTO children VALUES ({parent})"
+        );
+        assert!(run(&mut session, &sql).is_none());
+        // Making the row once more says when it was made.
+        let again = Write::InsertRow {
+            key: key(parent),
+            value: encode_row(&[Value::Int(parent)]),
+        };
+        let again = Transaction {
+            writes: vec![again],
+            ..Transaction::new()
+        };
+        let receipt = block_on(db.ledger.commit(again)).unwrap();
+        let expected = Some(receipt.duplicates[0].posted_at);
+        let deletion = Transaction {
+            writes: vec![Write::ChangeRow {
+                key: key(parent),
+                expected,
+                value: None,
+            }],
+            unreferenced: [(parents.number, until)].into(),
+            ..Transaction::new()
+        };
+        let result = block_on(db.ledger.commit(deletion));
+        assert!(
+            matches!(result, Err(Error::Rejected(Reject::Referenced(0)))),
+            "{has_other_nodes}: {result:?}"
+        );
+    }
+}
+
+/// Otherwise the foreign key would be about the key of another table than the one that is there.
+#[test]
+fn a_new_table_does_not_refer_to_one_that_somebody_else_made() {
+    let mut a = Client::new();
+    let mut b = a.other();
+    a.ok("BEGIN; CREATE TABLE IF NOT EXISTS firms (id int PRIMARY KEY)");
+    a.ok("CREATE TABLE staff (id int PRIMARY KEY, firm int REFERENCES firms)");
+    b.ok("CREATE TABLE firms (country int, id int, PRIMARY KEY (country, id))");
+    assert_eq!(a.run("COMMIT"), Err(code::DUPLICATE_TABLE.into()));
+    assert_eq!(a.run("SELECT * FROM staff"), Err(code::NO_TABLE.into()));
 }

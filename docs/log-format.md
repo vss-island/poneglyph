@@ -95,6 +95,7 @@ the Unix epoch and strictly increase within a shard.
 | 5, change a row | table (4), place (2), key length (4), key, what is there before, what is there afterwards |
 | 6, add to a row | table (4), place (2), key length (4), key, number of columns (4), and for each its position in the row from 0 (2), amount, lowest and highest number that it can be added to |
 | 7, leave a row as it is | table (4), place (2), key length (4), key, posting time of the row (8) |
+| 8, need a row | table (4), place (2), key length (4), key |
 
 - Types 1 and 2 opened accounts and posted transfers, which older versions had built in. A log with one of them
   is refused, and only those older versions can read it. Its database doesn't open, or if it is part of a cluster
@@ -114,6 +115,9 @@ the Unix epoch and strictly increase within a shard.
   gets that of the addition.
 - "Leave a row as it is" changes nothing. While a hold has it, the row can't change. Several holds can have it for
   the same row. A log where the row is another one is refused.
+- "Need a row" changes nothing either. It is there because another row refers to this one. While a hold has it, the
+  row can change, but not go away. The row can also be a new one from an earlier write of the same record. A log
+  without the row is refused.
 - Keys, rows and definitions are lists of SQL values, described below.
 
 New kinds of record and write get new type numbers. A reader refuses a type it doesn't know.
@@ -156,7 +160,7 @@ of the key decide it. If that is a single UUID, the place is its last two bytes,
 random in a UUIDv7. The first ones are a timestamp. Otherwise it is the lowest 16 bits of the checksum of these columns, in the form that they have in
 a key. This rule can't change once a table exists.
 
-A definition holds these values: 2 or 3 (its version), the number of columns, the columns, the number of
+A definition holds these values: 2, 3 or 4 (its version), the number of columns, the columns, the number of
 columns in the primary key, their positions from 0, the number of columns that decide the place, and their
 positions. A column is:
 
@@ -169,6 +173,10 @@ positions. A column is:
 
 Version 3 is for tables with a `CHECK`. After the rest it has the number of checks, and for each its name and its
 condition as SQL text. They are in the order of their names. Older versions of Poneglyph can't open a database with such a table.
+
+Version 4 is for tables with a foreign key, and also has the checks. After them it has the number of foreign keys, and for
+each its name, the name of the other table, the number of columns, and their positions in this table, in the order
+of the other table's primary key.
 
 A definition with version 1 is from before there were sorted keys. It ends after the primary key. The keys of
 such a table hold values in the form of the first table above, where numerics have no zeros at the end. The

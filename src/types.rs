@@ -85,6 +85,12 @@ pub(crate) enum Write {
         /// The posting time of the row.
         version: Time,
     },
+    /// Changes nothing, but fails if there is no row, unless the same transaction makes it. Until the
+    /// transaction is decided, nobody can delete the row, but it can change. Another write can have the
+    /// same key.
+    Exists {
+        key: RowKey,
+    },
     /// Shard 0 keeps all tables, and numbers them from 0 in the order they were made.
     CreateTable {
         name: Arc<str>,
@@ -95,6 +101,10 @@ pub(crate) enum Write {
 /// What the [`Write::Update`]s of a transaction do. Many rows can share a step.
 pub(crate) type Steps = BTreeMap<StepNumber, Arc<Step>>;
 
+/// Until when it is known that no row refers to those that a transaction deletes, by their table. If one can
+/// have been made later, the deletion is refused.
+pub(crate) type Unreferenced = BTreeMap<TableNumber, Time>;
+
 /// Changes that all take effect at the same moment, or not at all.
 ///
 /// The writes are checked in their order, and the first one with a problem is the reason for a refusal.
@@ -104,6 +114,8 @@ pub(crate) struct Transaction {
     /// The writes with these indexes must be new. A duplicate rejects the transaction.
     pub(crate) must_be_new: std::collections::BTreeSet<usize>,
     pub(crate) steps: Steps,
+    /// Must have the table of every row that is deleted.
+    pub(crate) unreferenced: Unreferenced,
     /// The transaction gets a later time than this one. [`crate::ledger::Ledger`] fills it in.
     pub(crate) after: Time,
 }
@@ -147,6 +159,11 @@ pub enum Reject {
     /// Somebody else has changed the row that the change with this index is about, after it was
     /// read.
     RowChanged(usize),
+    /// The row that the change with this index needs isn't there.
+    Missing(usize),
+    /// Another row may refer to the one that the change with this index deletes, and was made after the
+    /// client has looked for such rows.
+    Referenced(usize),
     EmptyTransaction,
     TransactionTooLarge,
     /// A shard that the transaction needs has stopped, so it was called off.
@@ -160,6 +177,11 @@ impl fmt::Display for Reject {
             Self::RowChanged(index) => {
                 write!(f, "the row of change {index} has changed in the meantime")
             }
+            Self::Missing(index) => write!(f, "the row that change {index} needs is missing"),
+            Self::Referenced(index) => write!(
+                f,
+                "another row may refer to that of change {index} in the meantime"
+            ),
             Self::EmptyTransaction => write!(f, "the transaction is empty"),
             Self::TransactionTooLarge => write!(f, "the transaction is too large"),
             Self::ShardUnavailable(s) => write!(f, "shard {} is unavailable", s.0),

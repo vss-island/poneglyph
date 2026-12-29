@@ -166,7 +166,7 @@ impl Cluster {
             writes,
             must_be_new,
             steps,
-            after: Time::ZERO,
+            ..Transaction::new()
         });
         Some(token)
     }

@@ -22,11 +22,17 @@ pub(crate) struct Prepared {
     pub(super) part: Part,
     /// What the updates in the part do.
     pub(super) steps: Steps,
+    pub(super) unreferenced: Unreferenced,
 }
 
 impl Prepared {
     /// `steps` can have others than those that the part needs.
-    pub(super) fn new(prepared_at: Time, part: Part, steps: &Steps) -> Self {
+    pub(super) fn new(
+        prepared_at: Time,
+        part: Part,
+        steps: &Steps,
+        unreferenced: &Unreferenced,
+    ) -> Self {
         let needed = part.iter().flat_map(|(_, write)| match write {
             Write::Update { steps, .. } => &steps[..],
             _ => &[],
@@ -35,6 +41,7 @@ impl Prepared {
         Self {
             prepared_at,
             steps: needed.filter_map(step).collect(),
+            unreferenced: unreferenced.clone(),
             part,
         }
     }

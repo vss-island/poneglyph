@@ -13,14 +13,14 @@ use std::time::{Duration, Instant};
 use tokio::task::block_in_place;
 
 use super::addition::load_row;
-use super::catalog::{Relation, Table, encode_row};
+use super::catalog::{Catalog, Relation, Table, decode_row, encode_row};
 use super::change::{self, Found, OwnRow, OwnRows, Step, Version};
 use super::error::{SqlError, code};
 use super::expr::Expr;
 use super::insert::{self, NewRow};
 use super::plan::{
-    self, Change, Insert, MAX_CHANGED, OnConflict, OutputColumn, Plan, Returning, Select,
-    SelectForUpdate, plan,
+    self, Change, Insert, MAX_CHANGED, NewReference, OnConflict, OutputColumn, Plan, Returning,
+    Select, SelectForUpdate, plan,
 };
 use super::value::{Type, Value};
 use super::{Database, ledger_error, read_error, select};
@@ -65,6 +65,12 @@ enum Source {
     Row(Arc<Table>, Vec<Value>),
     /// The name of a new table.
     Table(String),
+    /// A row that another one refers to.
+    Referred {
+        row: String,
+        /// The table of the other one, and the name of the foreign key.
+        by: (Arc<Table>, String),
+    },
 }
 
 impl Source {
@@ -72,6 +78,7 @@ impl Source {
         match self {
             Self::Row(table, values) => insert::describe_key(table, values),
             Self::Table(name) => format!("\"{name}\""),
+            Self::Referred { row, .. } => row.clone(),
         }
     }
 }
@@ -368,9 +375,10 @@ impl Session {
             }
             Plan::CreateTable {
                 table,
+                references,
                 if_not_exists,
             } => {
-                self.create_table(table, *if_not_exists).await?;
+                self.create_table(table, references, *if_not_exists).await?;
                 Ok(Outcome::Done("CREATE TABLE"))
             }
             Plan::Select(select) => {
@@ -460,7 +468,12 @@ impl Session {
         Ok(())
     }
 
-    async fn create_table(&mut self, table: &Table, if_not_exists: bool) -> Result<(), SqlError> {
+    async fn create_table(
+        &mut self,
+        table: &Table,
+        references: &[NewReference],
+        if_not_exists: bool,
+    ) -> Result<(), SqlError> {
         self.check_writable("CREATE TABLE")?;
         let name = &table.name;
         let alone = self.transaction.is_none();
@@ -473,6 +486,15 @@ impl Session {
                 self.transaction = None;
             }
             return Ok(());
+        }
+        let mut table = table.clone();
+        for reference in references {
+            let other = if reference.table == *name {
+                Arc::new(table.clone())
+            } else {
+                open.table(&self.db, &reference.table)?
+            };
+            table.references.push(reference.resolve(&table, &other)?);
         }
         if !if_not_exists {
             open.writes.must_be_new.insert(open.writes.len());
@@ -649,7 +671,7 @@ impl Session {
                 Some(_) => None,
                 None => Step::new(change, params, now),
             };
-            open.change_rows(&change.table, found, vec![step])?;
+            open.change_rows(&self.db, &change.table, found, vec![step])?;
             Ok::<_, SqlError>((count, output))
         })?;
         if alone {
@@ -678,6 +700,7 @@ impl Session {
             return Ok(nothing);
         };
         open.keep_fixed_rows()?;
+        open.need_referred_rows(&self.db.catalog())?;
         if open.writes.is_empty() {
             return Ok(nothing);
         }
@@ -697,7 +720,17 @@ impl Session {
                 }
                 row @ Source::Row(..) => row_exists(&row.describe()),
                 Source::Table(name) => table_exists(name),
+                Source::Referred { .. } => unreachable!("it isn't written"),
             },
+            Error::Rejected(Reject::Missing(index)) => match &sources[*index] {
+                Source::Referred { row, by } => row_missing(row, by),
+                other => unreachable!("{} isn't needed", other.describe()),
+            },
+            Error::Rejected(Reject::Referenced(index)) => {
+                // The node may not know a new table yet. The next try will.
+                let _ = block_in_place(|| self.db.refresh_catalog());
+                row_changed(&sources[*index].describe())
+            }
             Error::Rejected(Reject::RowChanged(index)) => row_changed(&sources[*index].describe()),
             // An UPDATE such as `n = n + 1` would do its work twice.
             Error::Unavailable { .. } if has_changes => ledger_error(e).hint(
@@ -796,6 +829,124 @@ impl Open {
         Ok(())
     }
 
+    /// A table that a new one refers to. It can be new as well.
+    fn table(&mut self, db: &Database, name: &str) -> Result<Arc<Table>, SqlError> {
+        for (index, write) in self.writes.writes.iter().enumerate() {
+            if let Write::CreateTable {
+                name: new,
+                definition,
+            } = write
+                && **new == *name
+            {
+                // With IF NOT EXISTS, it could turn out at the commit that somebody else has made another one
+                // with this name, whose key may be a different one.
+                self.writes.must_be_new.insert(index);
+                // Its number isn't known yet, and doesn't matter.
+                let table = Table::decode(TableNumber::new(0), name, definition);
+                return Ok(Arc::new(table.expect("it was just encoded")));
+            }
+        }
+        let found = db.catalog().find(None, name);
+        let found = match found {
+            Err(_) if db.has_other_nodes => {
+                block_in_place(|| db.reload_catalog()).map_err(read_error)?;
+                db.catalog().find(None, name)
+            }
+            found => found,
+        };
+        match found? {
+            Relation::Table(table) => Ok(table),
+            Relation::Schema(_) => unreachable!("those have a schema"),
+        }
+    }
+
+    /// Makes the commit depend on the rows that new values of foreign keys refer to.
+    fn need_referred_rows(&mut self, catalog: &Catalog) -> Result<(), SqlError> {
+        let mut needed = BTreeMap::new();
+        for (write, source) in self.writes.writes.iter().zip(&self.sources) {
+            let (Source::Row(table, _), Some(row)) = (source, new_row(write)) else {
+                continue;
+            };
+            if table.references.is_empty() {
+                continue;
+            }
+            let values = decode_row(row, table.columns.len()).expect("it was just encoded");
+            for reference in &table.references {
+                let other = catalog.table(&reference.table);
+                let other = other.expect("tables are never deleted");
+                let Some(key) = Table::referred(reference, other, &values) else {
+                    continue;
+                };
+                if needed.contains_key(&key) {
+                    continue;
+                }
+                let mut row = vec![Value::Null; other.columns.len()];
+                for (index, column) in other.key.iter().zip(&reference.columns) {
+                    row[*index] = values[*column].clone();
+                }
+                let row = insert::describe_key(other, &row);
+                let by = (table.clone(), reference.name.clone());
+                if self.own.get(&key).is_some_and(|own| own.value.is_none()) {
+                    return Err(row_missing(&row, &by));
+                }
+                needed.insert(key, Source::Referred { row, by });
+            }
+        }
+        for (key, source) in needed {
+            self.writes.writes.push(Write::Exists { key });
+            self.sources.push(source);
+        }
+        Ok(())
+    }
+
+    /// Makes sure that nothing refers to rows that a statement has deleted or moved. Each comes with the
+    /// values of its primary key.
+    fn check_deleted(
+        &mut self,
+        db: &Database,
+        table: &Arc<Table>,
+        mut deleted: Vec<(RowKey, Vec<Value>)>,
+    ) -> Result<(), SqlError> {
+        // Another row can have moved there.
+        deleted.retain(|(key, _)| self.own.get(key).is_some_and(|own| own.value.is_none()));
+        if deleted.is_empty() {
+            return Ok(());
+        }
+        let mut catalog = db.catalog();
+        let mut until = catalog.as_of;
+        if catalog.referrers(&table.name).next().is_some() {
+            // Whatever is made later refers to rows after this time, and the shard notices.
+            (until, catalog) = db.time_and_catalog().map_err(read_error)?;
+            let keys: Vec<_> = deleted.into_iter().map(|(_, values)| values).collect();
+            for (referrer, reference) in catalog.referrers(&table.name) {
+                let columns = (referrer, &*reference.columns);
+                let found = select::find_referrer(db, columns, (table, &keys), &self.own)?;
+                if let Some(key) = found {
+                    let mut row = vec![Value::Null; table.columns.len()];
+                    for (index, value) in table.key.iter().zip(key) {
+                        row[*index] = value;
+                    }
+                    let message = format!(
+                        "update or delete on table \"{}\" violates foreign key constraint \"{}\" on table \"{}\", which refers to {}",
+                        table.name,
+                        reference.name,
+                        referrer.name,
+                        insert::describe_key(table, &row)
+                    );
+                    return Err(SqlError::new(code::REFERENCE, message));
+                }
+            }
+            // The search has seen its own version of these rows instead of the one that is there now. That can
+            // refer to something else since before `until`. It doesn't matter for those that it deletes.
+            let mut looked_at = self.own.take_looked_at();
+            looked_at.retain(|key| self.own.get(key).is_some_and(|own| own.value.is_some()));
+            self.pin(looked_at);
+        }
+        let known = self.writes.unreferenced.entry(table.number);
+        known.and_modify(|at| *at = until.min(*at)).or_insert(until);
+        Ok(())
+    }
+
     /// Inserts these rows, or changes those that are there already. Returns the new and changed rows.
     fn insert_or_update(
         &mut self,
@@ -824,6 +975,7 @@ impl Open {
             };
             old_rows.insert(table.row_key(&old), (old, posted_at));
         }
+        let is_free = table.references.is_empty();
         let mut written = HashSet::new();
         let mut output = Vec::new();
         let (mut changed, mut inserted, mut steps) = (Vec::new(), Vec::new(), Vec::new());
@@ -845,7 +997,7 @@ impl Open {
             written.insert(row.key.clone());
             output.push(new.clone());
             // If the client sees the new rows, they have to be exactly these.
-            let can_repeat = insert.returning.is_none() && !step.sets_key();
+            let can_repeat = insert.returning.is_none() && !step.sets_keys();
             let step = can_repeat.then_some(step);
             match old {
                 Some((old, posted_at)) => {
@@ -854,14 +1006,15 @@ impl Open {
                         new: Some(new),
                         posted_at: *posted_at,
                         step: steps.len(),
-                        otherwise: Some(row.stored.clone()),
+                        // The row that this one refers to matters only if there really is none.
+                        otherwise: is_free.then(|| row.stored.clone()),
                     });
                     steps.push(step);
                 }
                 None => inserted.push((row, step)),
             }
         }
-        self.change_rows(table, changed, steps)?;
+        self.change_rows(db, table, changed, steps)?;
         for (row, step) in inserted {
             self.insert_missing(table, row, step)?;
         }
@@ -918,6 +1071,7 @@ impl Open {
     /// can do it again at the commit.
     fn change_rows(
         &mut self,
+        db: &Database,
         table: &Arc<Table>,
         found: Vec<Found>,
         steps: Vec<Option<Step>>,
@@ -931,7 +1085,7 @@ impl Open {
             step
         });
         let steps: Vec<_> = steps.collect();
-        let mut moved = Vec::new();
+        let (mut moved, mut deleted) = (Vec::new(), Vec::new());
         for Found {
             old,
             new,
@@ -951,6 +1105,10 @@ impl Open {
                 Some(new) if stays => (Some(encode_row(&new)), None),
                 new => (None, new),
             };
+            if value.is_none() {
+                let values = table.key.iter().map(|index| old[*index].clone());
+                deleted.push((key.clone(), values.collect()));
+            }
             let mut source = Source::Row(table.clone(), old);
             if let (Some((_, step, number)), Some(work)) = (step, work) {
                 let change = NewChange {
@@ -978,7 +1136,7 @@ impl Open {
             let (key, value) = (table.row_key(&new), encode_row(&new));
             self.insert_row(key, value, Source::Row(table.clone(), new))?;
         }
-        Ok(())
+        self.check_deleted(db, table, deleted)
     }
 
     /// Adds a row that must not exist yet.
@@ -1140,6 +1298,24 @@ impl Open {
 /// Whether a statement without BEGIN runs again after this error.
 fn can_try_again(e: &SqlError, started: Instant) -> bool {
     e.code == code::SERIALIZATION && started.elapsed() < MAX_RETRY
+}
+
+/// The row that is there after a write if there was none before, or if the transaction knows it.
+fn new_row(write: &Write) -> Option<&[u8]> {
+    match write {
+        Write::InsertRow { value, .. } => Some(value),
+        Write::ChangeRow { value, .. } => value.as_deref(),
+        Write::Update { otherwise, .. } => otherwise.as_deref(),
+        Write::Unchanged { .. } | Write::Exists { .. } | Write::CreateTable { .. } => None,
+    }
+}
+
+fn row_missing(row: &str, (table, name): &(Arc<Table>, String)) -> SqlError {
+    let message = format!(
+        "insert or update on table \"{}\" violates foreign key constraint \"{name}\", because there is no {row}",
+        table.name
+    );
+    SqlError::new(code::REFERENCE, message)
 }
 
 fn row_changed(row: &str) -> SqlError {

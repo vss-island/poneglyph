@@ -17,7 +17,7 @@ use super::change::OwnRows;
 use super::error::{SqlError, code};
 use super::expr::{CompareOp, Expr, Row, add, divide};
 use super::memory::{Meter, Reserved, size_of_values};
-use super::plan::{Order, Select, SortKey};
+use super::plan::{GroupPlan, Order, Select, SortKey};
 use super::value::{Type, Value, check_numeric, integer, out_of_range};
 use super::{Database, join, read_error};
 use crate::numbers::{RowPlace, ShardCount, Time};
@@ -130,16 +130,15 @@ async fn run_quickly(
     rows.map(Quick::Done)
 }
 
-/// Leaves out the ways of reading that come before `first`.
 fn try_readings<T>(
     first: Reading,
     read: impl Fn(Reading) -> Result<T, SqlError>,
 ) -> Result<T, SqlError> {
     // A shard remembers what was replaced in the last seconds, so this rarely takes many tries.
-    let mut tries = vec![Reading::Now, Reading::AsOfOneTime, Reading::AsOfOneTime];
+    let mut tries = vec![first, Reading::AsOfOneTime, Reading::AsOfOneTime];
     tries.extend([Reading::Whole; 7]);
     let mut result = Err(too_old());
-    for reading in tries.into_iter().skip_while(|r| *r != first) {
+    for reading in tries {
         result = read(reading);
         if !matches!(&result, Err(e) if e.code == code::SERIALIZATION) {
             break;
@@ -156,18 +155,8 @@ pub(super) fn rows_with_keys(
     keys: Vec<Vec<Value>>,
     own: &OwnRows,
 ) -> Result<Vec<Vec<Value>>, SqlError> {
-    let select = Arc::new(Select {
-        tables: vec![Relation::Table(table.clone())],
-        joined: None,
-        filter: None,
-        grouping: None,
-        having: None,
-        output: (0..=table.columns.len()).map(Expr::Column).collect(),
-        columns: Vec::new(),
-        order: Vec::new(),
-        limit: None,
-        offset: None,
-    });
+    let output = (0..=table.columns.len()).map(Expr::Column).collect();
+    let select = Arc::new(Select::simple(table, output));
     let mut found = Vec::new();
     // With more keys at once it would read the whole table.
     for keys in keys.chunks(MAX_ACCESSES) {
@@ -183,6 +172,60 @@ pub(super) fn rows_with_keys(
         found.extend(rows?);
     }
     Ok(found)
+}
+
+/// With more keys than this, [`find_referrer`] doesn't compare each row with each of them.
+const MAX_COMPARED: usize = if cfg!(test) { 2 } else { 100 };
+
+/// Looks for a row of `table` that has one of these keys of another table in `columns`, at a time after the
+/// start of this call. Returns the key.
+pub(super) fn find_referrer(
+    db: &Database,
+    (table, columns): (&Arc<Table>, &[usize]),
+    (other, keys): (&Table, &[Vec<Value>]),
+    own: &OwnRows,
+) -> Result<Option<Vec<Value>>, SqlError> {
+    let output: Vec<_> = columns.iter().copied().map(Expr::Column).collect();
+    let mut select = Select::simple(table, output.clone());
+    let is_short = keys.len() <= MAX_COMPARED;
+    if is_short {
+        let conditions = keys.iter().map(|key| {
+            let equal = output.iter().zip(key).map(|(column, value)| {
+                let value = Box::new(Expr::Const(value.clone()));
+                Expr::Compare(CompareOp::Equal, Box::new(column.clone()), value)
+            });
+            equal.reduce(|a, b| Expr::And(Box::new(a), Box::new(b)))
+        });
+        let any = |a, b| Expr::Or(Box::new(a), Box::new(b));
+        select.filter = conditions.flatten().reduce(any);
+    } else {
+        select.output = (0..columns.len()).map(Expr::Column).collect();
+        select.grouping = Some(GroupPlan {
+            keys: output,
+            aggregates: Vec::new(),
+        });
+    }
+    let select = Arc::new(select);
+    let lookup = Lookup {
+        columns: columns.to_vec(),
+        keys: keys.to_vec(),
+        _memory: None,
+    };
+    let needed = is_short.then_some(1);
+    // What is there now could be from before the start of this call by the clock of another shard.
+    let rows = try_readings(Reading::AsOfOneTime, |reading| {
+        let parts = fetch(db, &select, needed, Some(&lookup), None, own, reading)?;
+        merge(&select, parts, needed)
+    })?;
+    if is_short {
+        return Ok(rows.into_iter().next());
+    }
+    let keys: HashSet<_> = keys.iter().map(|key| other.key_of(key.iter())).collect();
+    let mut rows = rows.into_iter();
+    Ok(rows.find(|row| {
+        let key = other.key_of(row.iter());
+        key.is_some() && keys.contains(&key)
+    }))
 }
 
 /// How a SELECT reads the shards.
@@ -427,6 +470,22 @@ fn no_columns(_: usize) -> Value {
 }
 
 impl Select {
+    /// All rows of a table.
+    fn simple(table: &Arc<Table>, output: Vec<Expr>) -> Self {
+        Self {
+            tables: vec![Relation::Table(table.clone())],
+            joined: None,
+            filter: None,
+            grouping: None,
+            having: None,
+            output,
+            columns: Vec::new(),
+            order: Vec::new(),
+            limit: None,
+            offset: None,
+        }
+    }
+
     fn fill(&mut self, params: &[Value], now: &Value) {
         let grouping = self.grouping.iter_mut().flat_map(|g| {
             let args = g.aggregates.iter_mut().filter_map(|a| a.arg.as_mut());

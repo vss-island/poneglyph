@@ -281,7 +281,7 @@ impl Ledger {
     }
 
     /// Notes a time that somebody may know of from now on.
-    fn saw(&self, at: Time) {
+    pub(crate) fn saw(&self, at: Time) {
         self.seen.fetch_max(at.get(), Ordering::SeqCst);
     }
 
@@ -319,9 +319,14 @@ impl Ledger {
         }
     }
 
-    /// All tables. Fails if there is no answer by `deadline`.
-    pub(crate) fn tables(&self, deadline: Option<Instant>) -> Result<Vec<Table>, Error> {
-        let mut answers = self.ask_each_until([(TABLES_SHARD, Tables)], deadline)?;
+    /// All tables. If there is `until`, all later calls return no others from before that time, which must be
+    /// one that a clock has reached. Fails if there is no answer by `deadline`.
+    pub(crate) fn tables(
+        &self,
+        until: Option<Time>,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<Table>, Error> {
+        let mut answers = self.ask_each_until([(TABLES_SHARD, Tables { until })], deadline)?;
         Ok(answers.pop().expect("one answer per shard"))
     }
 
@@ -388,9 +393,11 @@ impl Ledger {
     }
 
     /// Makes sure that whatever this node sends from now on happens after all that one shard has done.
-    pub(crate) fn catch_up_with(&self, shard: ShardId) -> Result<(), Error> {
-        self.saw(self.latest_clock([shard], None)?);
-        Ok(())
+    /// Returns the time of that shard.
+    pub(crate) fn catch_up_with(&self, shard: ShardId) -> Result<Time, Error> {
+        let at = self.latest_clock([shard], None)?;
+        self.saw(at);
+        Ok(at)
     }
 
     fn latest_clock(

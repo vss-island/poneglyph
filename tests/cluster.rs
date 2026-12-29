@@ -7,6 +7,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream as StdStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -859,6 +860,46 @@ async fn a_node_that_is_away_only_stops_its_own_shards() {
         .unwrap();
 }
 
+/// A node can hear of a new table only when it needs it. So it has to notice in time that a new one refers to
+/// a row that it deletes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_stays_if_a_table_of_another_node_refers_to_it() {
+    let servers = Servers::start(3).await;
+    let (one, two) = (servers.connect(0).await, servers.connect(1).await);
+    let rows = "(1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0)";
+    let sql = format!(
+        "CREATE TABLE owners (id int PRIMARY KEY, n int); INSERT INTO owners VALUES {rows}"
+    );
+    text(&two, &sql).await.unwrap();
+    text(&one, "DELETE FROM owners WHERE id = 6").await.unwrap();
+    // The first of these is also the first one that refers to anything.
+    for id in 1..=4 {
+        let sql = format!(
+            "CREATE TABLE items_{id} (id int PRIMARY KEY, owner int REFERENCES owners);
+             INSERT INTO items_{id} VALUES (1, {id})"
+        );
+        text(&two, &sql).await.unwrap();
+        let delete = format!("DELETE FROM owners WHERE id = {id}");
+        let e = text(&one, &delete).await.unwrap_err();
+        assert_eq!(e.code(), Some(&SqlState::FOREIGN_KEY_VIOLATION), "{e:?}");
+        assert!(message(&e).contains(&format!("items_{id}")), "{e:?}");
+    }
+    text(&one, "DELETE FROM owners WHERE id = 5").await.unwrap();
+    let left = text(&two, "SELECT id FROM owners ORDER BY id").await;
+    assert_eq!(left.unwrap(), "1 2 3 4");
+    // The other way round, the parent is new.
+    let sql = "CREATE TABLE firms (id int PRIMARY KEY); INSERT INTO firms VALUES (1)";
+    text(&two, sql).await.unwrap();
+    let sql = "CREATE TABLE staff (id int PRIMARY KEY, firm int REFERENCES firms)";
+    text(&one, sql).await.unwrap();
+    text(&one, "INSERT INTO staff VALUES (1, 1)").await.unwrap();
+    let e = text(&one, "INSERT INTO staff VALUES (2, 2)").await;
+    assert_eq!(
+        e.unwrap_err().code(),
+        Some(&SqlState::FOREIGN_KEY_VIOLATION)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn strangers_get_no_answer() {
     let servers = Servers::start(2).await;
@@ -1303,10 +1344,11 @@ async fn places(servers: &Servers) -> Vec<Option<usize>> {
 }
 
 /// Adds rows one by one through any node, as long as `end` is not set. Returns those that were
-/// confirmed, and the longest time that one took.
+/// confirmed, and the longest time that one took. `added` counts them for all writers.
 async fn add_rows(
     servers: Arc<Servers>,
     writer: usize,
+    added: Arc<AtomicUsize>,
     end: watch::Receiver<bool>,
 ) -> (Vec<usize>, Duration) {
     let mut random = Random(writer as u64);
@@ -1330,6 +1372,7 @@ async fn add_rows(
         }
         longest = longest.max(start.elapsed());
         rows.push(row);
+        added.fetch_add(1, Ordering::Relaxed);
         row += 10;
     }
     (rows, longest)
@@ -1350,7 +1393,8 @@ async fn a_lost_machine_loses_nothing_and_the_others_go_on() {
         let writers: Vec<_> = (0..4)
             .map(|n| {
                 let writer = n + 10_000 * lost;
-                tokio::spawn(add_rows(servers.clone(), writer, is_over.clone()))
+                let added = Arc::default();
+                tokio::spawn(add_rows(servers.clone(), writer, added, is_over.clone()))
             })
             .collect();
         sleep(Duration::from_millis(500)).await;
@@ -1621,10 +1665,20 @@ async fn copies(servers: &Servers) -> Vec<Vec<usize>> {
 /// Lets clients add rows until `work` is done, and checks that all rows are still there after that.
 async fn while_adding_rows(servers: &Arc<Servers>, first: usize, work: impl Future<Output = ()>) {
     let (end, is_over) = watch::channel(false);
-    let writers = (0..4).map(|n| add_rows(servers.clone(), first + n, is_over.clone()));
+    let added = Arc::new(AtomicUsize::new(0));
+    let writers = (0..4).map(|n| {
+        let added = added.clone();
+        add_rows(servers.clone(), first + n, added, is_over.clone())
+    });
     let writers: Vec<_> = writers.map(tokio::spawn).collect();
     work.await;
     sleep(Duration::from_millis(200)).await;
+    // On a busy machine, it can take seconds until another node leads.
+    let start = Instant::now();
+    while added.load(Ordering::Relaxed) <= 20 {
+        assert!(start.elapsed() < PATIENCE, "hardly any rows go in");
+        sleep(Duration::from_millis(50)).await;
+    }
     end.send_replace(true);
     let mut expected = Vec::new();
     for writer in writers {
@@ -1642,7 +1696,6 @@ async fn while_adding_rows(servers: &Arc<Servers>, first: usize, work: impl Futu
     wait_for(&client, sql).await;
     let found = text(&client, sql).await.unwrap();
     let found: BTreeSet<usize> = found.split(' ').map(|id| id.parse().unwrap()).collect();
-    assert!(expected.len() > 20);
     assert!(expected.iter().all(|row| found.contains(row)));
 }
 
