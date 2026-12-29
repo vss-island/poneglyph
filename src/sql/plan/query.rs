@@ -11,7 +11,7 @@ use super::{
     unsupported_clause,
 };
 use crate::sql::bind::{
-    Binder, Grouping, Item, NamedTable, Scope, Typed, aggregate_kind, column_type, name_of,
+    Around, Binder, Grouping, Item, NamedTable, Scope, Typed, aggregate_kind, column_type, name_of,
     split_name,
 };
 use crate::sql::catalog::{Catalog, Relation};
@@ -23,6 +23,7 @@ pub(super) fn plan_query(
     query: &ast::Query,
     catalog: &Catalog,
     params: &mut Vec<Option<Type>>,
+    around: &mut Vec<Around>,
 ) -> Result<Select, SqlError> {
     let select = match &*query.body {
         SetExpr::Select(select) => select,
@@ -33,7 +34,7 @@ pub(super) fn plan_query(
             if understood != *query {
                 return Err(unsupported_clause(query));
             }
-            return plan_query(inner, catalog, params);
+            return plan_query(inner, catalog, params, around);
         }
         SetExpr::Values(_) => return Err(SqlError::unsupported("VALUES outside INSERT")),
         SetExpr::SetOperation { op, .. } => return Err(SqlError::unsupported(op)),
@@ -62,7 +63,7 @@ pub(super) fn plan_query(
         return Err(unsupported_clause(query));
     }
 
-    let mut binder = Binder::new(params, Scope::default(), Some(catalog));
+    let mut binder = Binder::new(params, around, Scope::default(), Some(catalog));
     let (tables, joined) = plan_from(&select.from, catalog, &mut binder)?;
     let filter = select.selection.as_ref();
     let filter = filter
@@ -183,13 +184,17 @@ pub(super) fn plan_query(
         }) if limit_by.is_empty() => (limit.as_ref(), offset.as_ref().map(|o| &o.value)),
         Some(limit) => return Err(SqlError::unsupported(limit)),
     };
-    binder.scope = Scope::default(); // A limit can't depend on a row.
-    let mut count = |e| {
+    let mut count = |e, clause: &str| {
+        let before = binder.subqueries.len();
         let bound = binder.bind(e)?;
+        if !bound.expr.columns().is_empty() || binder.has_dependent(before) {
+            let message = format!("argument of {clause} must not contain variables");
+            return Err(SqlError::new(code::BAD_REFERENCE, message));
+        }
         binder.convert(bound, Type::Int8, true) // Rounds, as Postgres does.
     };
-    let limit = limit.map(&mut count).transpose()?;
-    let offset = offset.map(&mut count).transpose()?;
+    let limit = limit.map(|e| count(e, "LIMIT")).transpose()?;
+    let offset = offset.map(|e| count(e, "OFFSET")).transpose()?;
     Ok(Select {
         tables,
         joined,
@@ -211,7 +216,7 @@ pub(super) fn plan_for_update(
     catalog: &Catalog,
     params: &mut Vec<Option<Type>>,
 ) -> Result<Plan, SqlError> {
-    let mut rows = plan_query(query, catalog, params)?;
+    let mut rows = plan_query(query, catalog, params, &mut Vec::new())?;
     let refuse = |what: &str| {
         let lock = &query.locks[0].lock_type;
         SqlError::new(

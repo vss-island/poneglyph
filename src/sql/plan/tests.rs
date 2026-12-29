@@ -681,8 +681,10 @@ fn a_limit_is_a_number_of_its_own() {
     assert_eq!(limit("ALL"), None);
     assert_eq!(limit("NULL"), Some(Expr::Const(Value::Null)));
     assert_eq!(limit("2.5"), Some(Expr::Const(Value::Int(3))));
-    let (code, _) = refusal("SELECT id FROM items LIMIT id", &shop);
-    assert_eq!(code, code::NO_COLUMN);
+    for text in ["id", "(SELECT items.id)"] {
+        let (code, _) = refusal(&format!("SELECT id FROM items LIMIT {text}"), &shop);
+        assert_eq!(code, code::BAD_REFERENCE);
+    }
 }
 
 #[test]
@@ -770,10 +772,25 @@ fn conditions_go_into_a_query_only_if_that_changes_nothing() {
     }
 }
 
+/// The numbers of the columns that each query hands to the one within it.
 #[test]
-fn a_subquery_that_needs_the_row_around_it_says_so() {
-    let sql = "SELECT id FROM items WHERE EXISTS (SELECT 1 FROM sales WHERE item = items.id)";
-    let e = plan(sql, &shop()).unwrap_err();
-    assert_eq!(e.code, code::NO_TABLE);
-    assert!(e.hint.unwrap().contains("the query around it"));
+fn a_query_gets_only_what_it_needs_from_the_row_around_it() {
+    let args = |select: &Select| -> Vec<Expr> {
+        let args = select.subqueries.iter().flat_map(|s| s.args.clone());
+        args.collect()
+    };
+    let sql = "SELECT id FROM items WHERE EXISTS (SELECT 1 FROM sales WHERE item = items.id AND count > items.price
+               AND EXISTS (SELECT 1 FROM people WHERE items.id = items.id AND sales.count > 1))";
+    let outer = select(sql, &shop());
+    let place = |select: &Select, name: &str| {
+        let mut columns = select.tables[0].columns().iter();
+        columns.position(|c| c.name == name).unwrap()
+    };
+    let expected = ["id", "price"]
+        .map(|name| place(&outer, name))
+        .map(Expr::Column);
+    assert_eq!(args(&outer), expected);
+    let within = &outer.subqueries[0].select;
+    let count = place(within, "count");
+    assert_eq!(args(within), [Expr::Outer(0), Expr::Column(count)]);
 }

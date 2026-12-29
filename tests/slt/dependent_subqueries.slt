@@ -1,0 +1,709 @@
+# Queries within other statements that use the columns of these.
+
+statement ok
+CREATE TABLE accounts (id int PRIMARY KEY, owner text, kind text, credit numeric)
+
+statement ok
+CREATE TABLE entries (account int, id int, amount int NOT NULL, day date, PRIMARY KEY (account, id))
+
+statement ok
+INSERT INTO accounts VALUES (1, 'ann', 'cash', 5), (2, 'bob', 'cash', 1.50), (3, 'ann', 'card', NULL), (4, 'cid', NULL, 0), (5, 'dan', 'card', 1.5), (6, NULL, 'cash', 15.0), (7, 'eve', NULL, 7)
+
+statement ok
+INSERT INTO entries VALUES (1, 1, 100, '2026-01-01'), (1, 2, -30, '2026-01-02'), (2, 1, 30, '2026-01-02'), (3, 1, 7, NULL), (3, 2, 8, '2026-02-01'), (6, 1, 5, '2026-02-01'), (6, 2, 6, '2026-02-02'), (6, 3, 7, '2026-02-03'), (7, 1, 7, NULL)
+
+# As a value
+
+query ?
+SELECT id, (SELECT sum(amount) FROM entries WHERE account = accounts.id) FROM accounts ORDER BY id
+----
+1 70
+2 30
+3 15
+4 NULL
+5 NULL
+6 18
+7 7
+
+query ?
+SELECT id, (SELECT count(*) FROM entries e WHERE e.account = a.id) AS n FROM accounts a ORDER BY n DESC, id
+----
+6 3
+1 2
+3 2
+2 1
+7 1
+4 0
+5 0
+
+query ?
+SELECT id, (SELECT count(*) FROM entries e WHERE e.account = a.id AND amount > a.credit) FROM accounts a ORDER BY id
+----
+1 1
+2 1
+3 0
+4 0
+5 0
+6 0
+7 0
+
+query ?
+SELECT id, (SELECT amount FROM entries WHERE account = a.id ORDER BY id DESC LIMIT 1) AS last FROM accounts a ORDER BY id
+----
+1 -30
+2 30
+3 8
+4 NULL
+5 NULL
+6 7
+7 7
+
+query ?
+SELECT id, (SELECT amount FROM entries WHERE account = a.id ORDER BY id DESC LIMIT 1 OFFSET 1) AS last FROM accounts a ORDER BY last NULLS FIRST, id LIMIT 4 OFFSET 2
+----
+5 NULL
+7 NULL
+6 6
+3 7
+
+query ?
+SELECT id, (SELECT a.owner || '!') FROM accounts a WHERE id < 4 ORDER BY id
+----
+1 ann!
+2 bob!
+3 ann!
+
+query ?
+SELECT id, (SELECT a.credit + max(amount) FROM entries WHERE account = a.id) FROM accounts a ORDER BY id
+----
+1 105
+2 31.50
+3 NULL
+4 NULL
+5 NULL
+6 22.0
+7 14
+
+query ?
+SELECT id, (SELECT a.credit + count(*) FROM entries) FROM accounts a ORDER BY id
+----
+1 14
+2 10.50
+3 NULL
+4 9
+5 10.5
+6 24.0
+7 16
+
+# The empty group has a row as well, unless HAVING leaves it out.
+query ?
+SELECT id, (SELECT 'none' FROM entries WHERE account = a.id HAVING count(*) = 0), (SELECT count(*) FROM entries WHERE account = a.id HAVING count(*) > a.id - 4) FROM accounts a ORDER BY id
+----
+1 NULL 2
+2 NULL 1
+3 NULL 2
+4 none NULL
+5 none NULL
+6 NULL 3
+7 NULL NULL
+
+query ?
+SELECT id, (SELECT sum(amount) FROM entries WHERE account = a.id LIMIT 0), (SELECT sum(amount) FROM entries WHERE account = a.id OFFSET 1) FROM accounts a ORDER BY id LIMIT 5
+----
+1 NULL NULL
+2 NULL NULL
+3 NULL NULL
+4 NULL NULL
+5 NULL NULL
+
+query ?
+SELECT id, (SELECT count(*) FROM entries WHERE account = a.id GROUP BY account), (SELECT max(n) FROM (SELECT count(*) AS n FROM entries GROUP BY account, day HAVING account < a.id) x) FROM accounts a ORDER BY id
+----
+1 2 NULL
+2 1 1
+3 2 1
+4 NULL 1
+5 NULL 1
+6 3 1
+7 1 1
+
+# The first of the rows in some order, and a running total.
+query ?
+SELECT account, id, (SELECT sum(amount) FROM entries x WHERE x.account = e.account AND x.id <= e.id) AS total FROM entries e ORDER BY account, id
+----
+1 1 100
+1 2 70
+2 1 30
+3 1 7
+3 2 15
+6 1 5
+6 2 11
+6 3 18
+7 1 7
+
+query ?
+SELECT account, id, (SELECT x.day FROM entries x WHERE x.account = e.account AND x.id < e.id ORDER BY x.id DESC LIMIT 1) FROM entries e ORDER BY account, id
+----
+1 1 NULL
+1 2 2026-01-01
+2 1 NULL
+3 1 NULL
+3 2 NULL
+6 1 NULL
+6 2 2026-02-01
+6 3 2026-02-02
+7 1 NULL
+
+# How a number is written counts, although 1.5 and 1.50 are equal.
+query ?
+SELECT id, (SELECT a.credit), (SELECT a.credit::text || max(id) FROM entries) FROM accounts a ORDER BY id
+----
+1 5 53
+2 1.50 1.503
+3 NULL NULL
+4 0 03
+5 1.5 1.53
+6 15.0 15.03
+7 7 73
+
+query ?
+SELECT id FROM accounts a WHERE credit = (SELECT max(credit) FROM accounts WHERE kind = a.kind) ORDER BY id
+----
+5
+6
+
+statement error (21000)
+SELECT id, (SELECT amount FROM entries WHERE account = a.id) FROM accounts a
+
+statement error (21000)
+SELECT id, (SELECT amount FROM entries WHERE account = a.id) FROM accounts a WHERE id < 3
+
+# An error counts only where the value is needed.
+
+query ?
+SELECT id, CASE WHEN id IN (2, 4, 5, 7) THEN (SELECT amount FROM entries WHERE account = a.id) END FROM accounts a ORDER BY id
+----
+1 NULL
+2 30
+3 NULL
+4 NULL
+5 NULL
+6 NULL
+7 7
+
+query ?
+SELECT id, CASE WHEN id <> 4 THEN (SELECT 10 / (a.id - 4)) END FROM accounts a ORDER BY id
+----
+1 -3
+2 -5
+3 -10
+4 NULL
+5 10
+6 5
+7 3
+
+query ?
+SELECT id, CASE WHEN id <> 4 THEN (SELECT max(amount / (a.id - 4)) FROM entries WHERE account = a.id) END FROM accounts a ORDER BY id
+----
+1 10
+2 -15
+3 -7
+4 NULL
+5 NULL
+6 3
+7 2
+
+statement error (22012)
+SELECT id, (SELECT 10 / (a.id - 4)) FROM accounts a
+
+query ?
+SELECT id, (SELECT 1 / (a.id - 4) WHERE a.id <> 4) FROM accounts a ORDER BY id LIMIT 4
+----
+1 0
+2 0
+3 -1
+4 NULL
+
+# EXISTS
+
+query ?
+SELECT id FROM accounts a WHERE EXISTS (SELECT 1 FROM entries WHERE account = a.id) ORDER BY id
+----
+1
+2
+3
+6
+7
+
+query ?
+SELECT id FROM accounts a WHERE NOT EXISTS (SELECT FROM entries WHERE account = a.id) ORDER BY id
+----
+4
+5
+
+query ?
+SELECT id FROM accounts a WHERE NOT EXISTS (SELECT * FROM entries WHERE account = a.id AND amount > a.credit) AND id > 1 ORDER BY id DESC LIMIT 3
+----
+7
+6
+5
+
+query ?
+SELECT id FROM accounts a WHERE EXISTS (SELECT 1 FROM entries WHERE amount = a.credit) OR owner = 'bob' ORDER BY id
+----
+1
+2
+7
+
+query ?
+SELECT id, EXISTS (SELECT 1 FROM accounts b WHERE b.owner = a.owner AND b.id <> a.id) FROM accounts a ORDER BY id
+----
+1 t
+2 f
+3 t
+4 f
+5 f
+6 f
+7 f
+
+query ?
+SELECT id FROM accounts a WHERE EXISTS (SELECT 1 FROM entries WHERE account = a.id LIMIT 0) OR EXISTS (SELECT 1 FROM entries WHERE account = a.id OFFSET 2) ORDER BY id
+----
+6
+
+query ?
+SELECT id FROM accounts a WHERE EXISTS (SELECT account FROM entries WHERE account = a.id GROUP BY account HAVING sum(amount) > 20) ORDER BY id
+----
+1
+2
+
+query ?
+SELECT count(*) FROM accounts a WHERE EXISTS (SELECT 1 FROM entries WHERE account = a.id)
+----
+5
+
+# Conditions and values that are only about the row around it still need a row within.
+
+query ?
+SELECT id FROM accounts a WHERE EXISTS (SELECT 1 FROM entries WHERE a.id > 3 AND amount > 1000) OR EXISTS (SELECT 1 FROM entries WHERE a.id > 5 AND amount = 100) ORDER BY id
+----
+6
+7
+
+query ?
+SELECT id, a.id IN (SELECT a.id FROM entries WHERE amount > 1000), a.id NOT IN (SELECT a.id + 1 FROM entries WHERE amount > 99) FROM accounts a ORDER BY id
+----
+1 f t
+2 f t
+3 f t
+4 f t
+5 f t
+6 f t
+7 f t
+
+# IN
+
+query ?
+SELECT id FROM accounts a WHERE 7 IN (SELECT amount FROM entries WHERE account = a.id) ORDER BY id
+----
+3
+6
+7
+
+query ?
+SELECT id, 'cash' IN (SELECT kind FROM accounts b WHERE b.owner = a.owner), 'cash' NOT IN (SELECT kind FROM accounts b WHERE b.id >= a.id) FROM accounts a ORDER BY id
+----
+1 t f
+2 t f
+3 t f
+4 NULL f
+5 f f
+6 f f
+7 NULL NULL
+
+query ?
+SELECT id FROM accounts a WHERE credit IN (SELECT amount FROM entries WHERE account = a.id ORDER BY id LIMIT 1) ORDER BY id
+----
+7
+
+query ?
+SELECT id, '1.50' IN (SELECT credit::text FROM accounts b WHERE b.credit = a.credit) FROM accounts a ORDER BY id
+----
+1 f
+2 t
+3 f
+4 f
+5 t
+6 f
+7 f
+
+query ?
+SELECT id, id + 1 IN (SELECT b.id + a.id FROM accounts b WHERE b.kind = a.kind) FROM accounts a ORDER BY id
+----
+1 t
+2 t
+3 f
+4 f
+5 f
+6 t
+7 f
+
+# With groups
+
+query ?
+SELECT kind, count(*), (SELECT count(*) FROM accounts b WHERE b.kind = a.kind AND b.credit IS NULL) FROM accounts a GROUP BY kind ORDER BY kind
+----
+card 2 1
+cash 3 0
+NULL 2 0
+
+query ?
+SELECT kind, max(id) FROM accounts a GROUP BY kind HAVING max(id) > (SELECT min(id) FROM accounts b WHERE b.kind = a.kind) ORDER BY kind
+----
+card 5
+cash 6
+
+query ?
+SELECT kind FROM accounts a GROUP BY kind ORDER BY (SELECT count(*) FROM accounts b WHERE b.kind = a.kind) DESC, kind LIMIT 2
+----
+cash
+card
+
+query ?
+SELECT kind, sum((SELECT count(*) FROM entries WHERE account = a.id)), count(*) FROM accounts a GROUP BY kind HAVING count(*) > 1 ORDER BY 2 DESC, kind
+----
+cash 6 3
+card 2 2
+NULL 1 2
+
+query ?
+SELECT (SELECT count(*) FROM entries WHERE account = a.id) AS n, count(*), min(id) FROM accounts a GROUP BY n ORDER BY n
+----
+0 2 4
+1 2 2
+2 2 1
+3 1 6
+
+query ?
+SELECT count(*), sum(id) FROM accounts a WHERE EXISTS (SELECT 1 FROM entries WHERE account = a.id) GROUP BY kind HAVING sum(id) > 3 ORDER BY 1, 2
+----
+1 7
+3 9
+
+query ?
+SELECT sum((SELECT max(amount) FROM entries WHERE account = a.id)) FROM accounts a WHERE id > 100
+----
+NULL
+
+query ?
+SELECT (SELECT count(*) FROM entries e WHERE e.account = a.id GROUP BY a.id) FROM accounts a ORDER BY id
+----
+2
+1
+2
+NULL
+NULL
+3
+1
+
+statement error (42803)
+SELECT (SELECT count(*) FROM entries WHERE account = a.id) FROM accounts a GROUP BY kind
+
+# With joins and queries in FROM
+
+query ?
+SELECT a.id, e.id FROM accounts a JOIN entries e ON e.account = a.id WHERE e.amount = (SELECT max(amount) FROM entries x WHERE x.account = a.id) ORDER BY 1
+----
+1 1
+2 1
+3 2
+6 3
+7 1
+
+query ?
+SELECT a.id, e.id FROM accounts a JOIN entries e ON e.account = a.id AND e.id = (SELECT max(id) FROM entries x WHERE x.account = e.account) ORDER BY 1
+----
+1 2
+2 1
+3 2
+6 3
+7 1
+
+query ?
+SELECT a.id, e.id, b.id FROM accounts a JOIN entries e ON e.account = a.id AND e.id = (SELECT max(id) FROM entries x WHERE x.account = e.account) LEFT JOIN accounts b ON b.id = a.id + 1 AND b.id < 4 ORDER BY 1
+----
+1 2 2
+2 1 3
+3 2 NULL
+6 3 NULL
+7 1 NULL
+
+# The second item in FROM is a join itself.
+query ?
+SELECT x.id, a.id, e.id FROM accounts x, accounts a JOIN entries e ON e.account = a.id AND e.id = (SELECT max(id) FROM entries y WHERE y.account = e.account) WHERE x.id < 3 AND a.id < 4 ORDER BY 1, 2
+----
+1 1 2
+1 2 1
+1 3 2
+2 1 2
+2 2 1
+2 3 2
+
+query ?
+SELECT id, (SELECT count(*) FROM entries e JOIN accounts b ON b.id = e.account WHERE b.owner = a.owner) FROM accounts a ORDER BY id
+----
+1 4
+2 1
+3 4
+4 0
+5 0
+6 0
+7 1
+
+query ?
+SELECT id, (SELECT count(*) FROM entries e LEFT JOIN accounts b ON b.id = e.account AND b.id = a.id WHERE b.id IS NULL) FROM accounts a ORDER BY id
+----
+1 7
+2 8
+3 7
+4 9
+5 9
+6 6
+7 8
+
+query ?
+SELECT id, (SELECT count(b.id) FROM entries e JOIN accounts b ON b.id = e.account AND b.id = a.id) FROM accounts a ORDER BY id
+----
+1 2
+2 1
+3 2
+4 0
+5 0
+6 3
+7 1
+
+query ?
+SELECT id, (SELECT max(total) FROM (SELECT sum(amount) AS total FROM entries WHERE account <= a.id GROUP BY account) x) FROM accounts a ORDER BY id
+----
+1 70
+2 70
+3 70
+4 70
+5 70
+6 70
+7 70
+
+query ?
+SELECT * FROM (SELECT id, (SELECT count(*) FROM entries WHERE account = a.id) AS n FROM accounts a) x WHERE n > 1 AND id > 1 ORDER BY id
+----
+3 2
+6 3
+
+query ?
+SELECT id, (SELECT sum(amount) FROM entries WHERE account = id) FROM accounts JOIN (SELECT 3 AS id) x USING (id)
+----
+3 100
+
+query ?
+SELECT (SELECT count(*) FROM entries WHERE account = id_of) FROM (SELECT id AS id_of FROM accounts) x ORDER BY id_of
+----
+2
+1
+2
+0
+0
+3
+1
+
+# The nearest query with a name counts.
+
+query ?
+SELECT id FROM accounts WHERE id = (SELECT max(id) FROM entries WHERE account = 6) ORDER BY id
+----
+3
+
+query ?
+SELECT id FROM accounts WHERE EXISTS (SELECT 1 FROM accounts WHERE id = 1 AND accounts.owner = 'ann') ORDER BY id LIMIT 2
+----
+1
+2
+
+query ?
+SELECT id, (SELECT count(*) FROM entries WHERE owner = 'ann' AND account = accounts.id) FROM accounts ORDER BY id
+----
+1 2
+2 0
+3 2
+4 0
+5 0
+6 0
+7 0
+
+query ?
+SELECT id, (SELECT max((SELECT count(*) FROM entries WHERE account = x.id)) FROM accounts x WHERE x.owner = 'bob') FROM accounts x WHERE id < 3 ORDER BY id
+----
+1 1
+2 1
+
+query ?
+SELECT x.id FROM accounts x WHERE EXISTS (SELECT 1 FROM accounts y WHERE y.id = 6 AND EXISTS (SELECT 1 FROM entries WHERE account = x.id AND owner IS NULL)) ORDER BY id
+----
+1
+2
+3
+6
+7
+
+statement error (42702)
+SELECT (SELECT count(*) FROM entries WHERE kind = 'cash') FROM accounts a JOIN accounts b ON a.id = b.id
+
+statement error (42703)
+SELECT (SELECT count(*) FROM entries WHERE nothing = 1) FROM accounts a
+
+statement error (42703)
+SELECT (SELECT a.nothing FROM entries) FROM accounts a
+
+statement error (42P01)
+SELECT (SELECT b.id FROM entries) FROM accounts a
+
+statement error (42P01)
+SELECT * FROM accounts a, (SELECT a.id FROM entries) b
+
+statement error (42P10)
+SELECT id FROM accounts a LIMIT id
+
+statement error (42P10)
+SELECT id FROM accounts a LIMIT (SELECT a.id)
+
+query ?
+SELECT id, (SELECT count(*) FROM (SELECT 1 FROM entries LIMIT a.id) x) FROM accounts a ORDER BY id
+----
+1 1
+2 2
+3 3
+4 4
+5 5
+6 6
+7 7
+
+# Within each other
+
+query ?
+SELECT id, (SELECT count(*) FROM entries e WHERE e.account = a.id AND e.amount > (SELECT avg(amount) FROM entries x WHERE x.account = e.account)) FROM accounts a ORDER BY id
+----
+1 1
+2 0
+3 1
+4 0
+5 0
+6 1
+7 0
+
+query ?
+SELECT id FROM accounts a WHERE EXISTS (SELECT 1 FROM accounts b WHERE b.kind = a.kind AND EXISTS (SELECT 1 FROM entries WHERE account = b.id AND amount < a.credit)) ORDER BY id
+----
+1
+2
+6
+
+query ?
+SELECT id, (SELECT (SELECT a.id + 1)) FROM accounts a WHERE id IN (SELECT account FROM entries WHERE account = a.id) ORDER BY id
+----
+1 2
+2 3
+3 4
+6 7
+7 8
+
+query ?
+SELECT id, (SELECT count(*) FROM entries WHERE account = a.id AND amount > (SELECT avg(amount) FROM entries)) FROM accounts a ORDER BY id
+----
+1 1
+2 1
+3 0
+4 0
+5 0
+6 0
+7 0
+
+query ?
+SELECT id, (SELECT sum(n) FROM (SELECT (SELECT count(*) FROM entries e WHERE e.account = b.id AND e.id <= a.id) AS n FROM accounts b WHERE b.kind = a.kind) x) FROM accounts a ORDER BY id
+----
+1 3
+2 5
+3 2
+4 NULL
+5 2
+6 6
+7 NULL
+
+# In what changes rows
+
+statement count 7
+UPDATE accounts SET credit = (SELECT sum(amount) FROM entries WHERE account = accounts.id)
+
+query ?
+SELECT id, credit FROM accounts ORDER BY id
+----
+1 70
+2 30
+3 15
+4 NULL
+5 NULL
+6 18
+7 7
+
+statement count 3
+UPDATE accounts a SET kind = 'empty' WHERE NOT EXISTS (SELECT 1 FROM entries e WHERE e.account = a.id) OR id = (SELECT min(id) FROM accounts b WHERE b.owner = a.owner) AND credit < 20
+
+query ? rowsort
+UPDATE accounts a SET credit = credit + (SELECT count(*) FROM entries e WHERE e.account = a.id) WHERE id < 4 RETURNING id, credit
+----
+1 72
+2 31
+3 17
+
+statement count 4
+DELETE FROM entries e WHERE id < (SELECT max(id) - 1 FROM entries x WHERE x.account = e.account) OR NOT EXISTS (SELECT 1 FROM accounts WHERE id = account AND owner <> 'eve')
+
+query ?
+SELECT account, id FROM entries ORDER BY account, id
+----
+1 1
+1 2
+2 1
+3 1
+3 2
+
+statement ok
+BEGIN
+
+statement count 1
+DELETE FROM entries WHERE account = 2
+
+statement count 1
+INSERT INTO entries VALUES (4, 1, 44)
+
+query ?
+SELECT id, (SELECT sum(amount) FROM entries WHERE account = a.id) FROM accounts a ORDER BY id
+----
+1 70
+2 NULL
+3 15
+4 44
+5 NULL
+6 NULL
+7 NULL
+
+statement count 4
+DELETE FROM accounts a WHERE NOT EXISTS (SELECT 1 FROM entries WHERE account = a.id)
+
+statement ok
+COMMIT
+
+query ?
+SELECT id FROM accounts ORDER BY id
+----
+1
+3
+4

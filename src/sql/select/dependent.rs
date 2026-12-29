@@ -1,0 +1,779 @@
+//! Runs subqueries that depend on the row around them.
+//!
+//! The rows of the query around them come here first, with what doesn't need these subqueries done before. Then
+//! each subquery gets its results for all of these rows at once, one for every different list of values that it
+//! needs from them ([`Subquery::args`]). For more than a few of these lists, it reads what it needs of its tables
+//! only once, if it compares something with a value of the row around it by `=`. That is a [`Batch`].
+
+use std::time::{Duration, Instant};
+
+use super::subquery::{Answer, answer_alone, answer_one, is_of_values, to_answer};
+use super::*;
+use crate::sql::catalog::encode_row;
+use crate::sql::plan::{Joined, Subquery, SubqueryKind};
+
+/// Up to this many lists of values, a subquery runs for each by itself. So it can use indexes for all of its
+/// conditions, and reads no more than it needs.
+const MAX_ALONE: usize = 3;
+/// With more values than this, a [`Batch`] doesn't tell the shards which ones it looks for.
+const MAX_KEYS: usize = if cfg!(test) { 20 } else { 10_000 };
+/// Up to this many lists of values, a subquery also runs for each by itself if that finds its rows faster than
+/// a [`Batch`] could, see [`finds_faster_alone`].
+const MAX_FINDING: usize = if cfg!(test) { 5 } else { 100 };
+/// If that is so for more lists, each of them can still have this many rows in a [`Batch`]. To look at more takes
+/// longer than to find the right ones in the table.
+const MAX_LOOKED_AT: usize = if cfg!(test) { 20 } else { 2_000 };
+/// Nobody can stop a query that takes for ever.
+const MAX_TIME: Duration = Duration::from_secs(300);
+
+type Values = Vec<Value>;
+
+/// Runs a SELECT whose subqueries all depend on its rows.
+pub(super) fn run(
+    db: &Database,
+    mut select: Select,
+    mut bounds: Bounds,
+    memory: Option<&Meter>,
+    own: &OwnRows,
+    reading: Reading,
+) -> Result<(Vec<Values>, Option<Reserved>), SqlError> {
+    let mut run = Run::new(db, std::mem::take(&mut select.subqueries), own, reading)?;
+    let depends = |e: &Expr| !e.subqueries().is_empty();
+    let split = |e: Option<Expr>| -> (Vec<_>, Vec<_>) {
+        let conditions = e.into_iter().flat_map(Expr::conditions);
+        conditions.partition(|e| !depends(e))
+    };
+
+    let (alone, mut conditions) = split(select.filter.take());
+    if let Some(joined) = &mut select.joined {
+        hoist(joined, &mut conditions);
+    }
+    let mut base = Select {
+        filter: Expr::all(alone),
+        tables: std::mem::take(&mut select.tables),
+        joined: select.joined.take(),
+        ..Select::nothing()
+    };
+    // The groups are made here only if they depend on the subqueries.
+    let mut grouping = select.grouping.take();
+    let by_row = |g: &mut GroupPlan| !conditions.is_empty() || exprs_of(g).any(|e| depends(e));
+    if grouping.as_mut().is_some_and(by_row) {
+        let mut plan = grouping.take().expect("it was just there");
+        let mut exprs: Vec<_> = conditions.iter_mut().chain(exprs_of(&mut plan)).collect();
+        let columns = run.renumber(&mut exprs);
+        base.output = columns;
+        let mut rows = run.fetch(base)?;
+        run.keep(&conditions, &mut rows)?;
+        for e in exprs_of(&mut plan).filter(|e| depends(e)) {
+            run.append(e, &mut rows)?;
+        }
+        let (mut rows, of_groups) = group(db, plan, rows)?;
+        run.memory.add(of_groups);
+        let having: Vec<_> = select.having.into_iter().collect();
+        let having = having.into_iter().flat_map(Expr::conditions);
+        run.keep(&having.collect::<Vec<_>>(), &mut rows)?;
+        return run.finish((select.output, select.order), rows, &bounds, memory);
+    }
+    if grouping.is_some() {
+        base.grouping = grouping;
+        // These see the groups.
+        let (alone, dependent) = split(select.having.take());
+        base.having = Expr::all(alone);
+        conditions = dependent;
+    }
+
+    let (mut output, mut order) = (select.output, select.order);
+    let can_sort = |o: &Order| match &o.by {
+        SortKey::Output(index) => !depends(&output[*index]),
+        SortKey::Expr(e) => !depends(e),
+    };
+    // Where the output has the values that it is sorted by.
+    let mut sorted_by = HashMap::new();
+    if conditions.is_empty() && order.iter().all(can_sort) {
+        // So only the rows of the result come here.
+        for mut o in std::mem::take(&mut order) {
+            if let SortKey::Output(index) = o.by {
+                let place = *sorted_by.entry(index).or_insert_with(|| {
+                    let e = std::mem::replace(&mut output[index], Expr::Const(Value::Null));
+                    base.output.push(e);
+                    base.output.len() - 1
+                });
+                o.by = SortKey::Output(place);
+            }
+            base.order.push(o);
+        }
+        let count = |n: usize| Expr::Const(Value::Int(i64::try_from(n).unwrap_or(i64::MAX)));
+        base.limit = bounds.limit.take().map(count);
+        base.offset = Some(count(std::mem::take(&mut bounds.offset)));
+    }
+    let by = order.iter_mut().filter_map(|o| match &mut o.by {
+        SortKey::Output(_) => None,
+        SortKey::Expr(e) => Some(e),
+    });
+    let mut exprs: Vec<_> = conditions.iter_mut().chain(&mut output).chain(by).collect();
+    let first = base.output.len();
+    let columns = run.renumber_from(first, &mut exprs);
+    base.output.extend(columns);
+    for (index, place) in sorted_by {
+        output[index] = Expr::Column(place);
+    }
+    let mut rows = run.fetch(base)?;
+    run.keep(&conditions, &mut rows)?;
+    run.finish((output, order), rows, &bounds, memory)
+}
+
+/// Takes the conditions with subqueries out of joins where they can as well be checked afterwards. There are no
+/// others, see `plan_from`.
+fn hoist(joined: &mut Joined, conditions: &mut Vec<Expr>) {
+    let Joined::Join {
+        left, right, on, ..
+    } = joined
+    else {
+        return;
+    };
+    let on_both = on.take().into_iter().flat_map(Expr::conditions);
+    let (dependent, alone): (Vec<_>, Vec<_>) = on_both.partition(|e| !e.subqueries().is_empty());
+    *on = Expr::all(alone);
+    conditions.extend(dependent);
+    hoist(left, conditions);
+    // With `FROM a, b JOIN c`, this is the second join.
+    hoist(right, conditions);
+}
+
+/// What a grouping computes for every row.
+fn exprs_of(plan: &mut GroupPlan) -> impl Iterator<Item = &mut Expr> {
+    let args = plan.aggregates.iter_mut().filter_map(|a| a.arg.as_mut());
+    plan.keys.iter_mut().chain(args)
+}
+
+/// Groups these rows. What comes out are the keys and then the aggregates.
+fn group(
+    db: &Database,
+    plan: GroupPlan,
+    rows: Vec<Values>,
+) -> Result<(Vec<Values>, Reserved), SqlError> {
+    let count = plan.keys.len() + plan.aggregates.len();
+    let select = Select {
+        grouping: Some(plan),
+        output: (0..count).map(Expr::Column).collect(),
+        ..Select::nothing()
+    };
+    let mut part = Part::new(&select, None, Some(db.join_memory.reserve(0)?));
+    for row in rows {
+        part.add(&|i| row[i].clone())?;
+    }
+    let (rows, memory) = merge_counted(&select, vec![part.finish()], None, None)?;
+    Ok((rows, memory.expect("the part had some")))
+}
+
+/// Puts in the values of the row around a subquery. Returns the memory that they take, because a long text can
+/// be in there many times.
+fn fill(db: &Database, select: &mut Select, args: &[Value]) -> Result<Reserved, SqlError> {
+    let sizes: Vec<_> = args
+        .iter()
+        .map(|arg| size_of_values(std::slice::from_ref(arg)))
+        .collect();
+    let memory = db.join_memory.reserve(size_of_outer(select, &sizes))?;
+    select.fill_outer(args);
+    Ok(memory)
+}
+
+/// What the values of the row around it take in a query, if they have these sizes.
+fn size_of_outer(select: &mut Select, sizes: &[usize]) -> usize {
+    let mut size = 0;
+    select.visit(|e| {
+        e.visit(&mut |e| {
+            if let Expr::Outer(index) = e {
+                size += sizes[*index];
+            }
+        });
+    });
+    for relation in &mut select.tables {
+        if let Relation::Query(query) = relation {
+            size += size_of_outer(&mut Arc::make_mut(query).select, sizes);
+        }
+    }
+    size
+}
+
+struct Run<'a> {
+    db: &'a Database,
+    own: &'a OwnRows,
+    reading: Reading,
+    subqueries: Vec<Dependent>,
+    /// Of the rows and the results that are here.
+    memory: Reserved,
+    started: Instant,
+    /// Those that don't depend on the row, whose memory counts until the end.
+    answers: Vec<Answers>,
+}
+
+/// A subquery with its results so far.
+struct Dependent {
+    query: Subquery,
+    /// Whether everything in it that doesn't depend on the row was done.
+    is_ready: bool,
+    /// Has a new result every time, also for the same values.
+    is_random: bool,
+    /// The number of the result for these values. Their stored form also tells 1 from 1.0.
+    known: HashMap<Arc<[u8]>, usize>,
+    results: Vec<Answer>,
+}
+
+impl<'a> Run<'a> {
+    fn new(
+        db: &'a Database,
+        subqueries: Vec<Subquery>,
+        own: &'a OwnRows,
+        reading: Reading,
+    ) -> Result<Self, SqlError> {
+        let subqueries = subqueries.into_iter().map(|mut query| Dependent {
+            is_ready: false,
+            is_random: is_random(&mut query.select),
+            query,
+            known: HashMap::new(),
+            results: Vec::new(),
+        });
+        Ok(Self {
+            db,
+            own,
+            reading,
+            subqueries: subqueries.collect(),
+            memory: db.join_memory.reserve(0)?,
+            started: Instant::now(),
+            answers: Vec::new(),
+        })
+    }
+
+    /// Changes the columns in these expressions, and in what their subqueries need, to those of a query that
+    /// returns only these. Returns its output.
+    fn renumber(&mut self, exprs: &mut [&mut Expr]) -> Vec<Expr> {
+        self.renumber_from(0, exprs)
+    }
+
+    /// The same, if there are already so many other columns.
+    fn renumber_from(&mut self, first: usize, exprs: &mut [&mut Expr]) -> Vec<Expr> {
+        let mut columns = Columns {
+            first,
+            found: Vec::new(),
+        };
+        for e in exprs {
+            columns.renumber(e);
+            for index in e.subqueries() {
+                let args = &mut self.subqueries[index].query.args;
+                args.iter_mut().for_each(|e| columns.renumber(e));
+            }
+        }
+        columns.output()
+    }
+
+    fn fetch(&mut self, select: Select) -> Result<Vec<Values>, SqlError> {
+        let meter = Some(&self.db.join_memory);
+        let output = run_filled(self.db, select, None, meter, self.own, self.reading)?;
+        if let Some(memory) = output.memory {
+            self.memory.add(memory);
+        }
+        Ok(output.rows)
+    }
+
+    /// Leaves out the rows that don't meet these conditions.
+    fn keep(&mut self, conditions: &[Expr], rows: &mut Vec<Values>) -> Result<(), SqlError> {
+        for condition in conditions {
+            let values = self.values(condition, rows)?;
+            let mut values = values.into_iter();
+            rows.retain(|_| values.next() == Some(Value::Bool(true)));
+        }
+        Ok(())
+    }
+
+    /// Adds a column with the values of an expression, which then stands for that column.
+    fn append(&mut self, e: &mut Expr, rows: &mut [Values]) -> Result<(), SqlError> {
+        let values = self.values(e, rows)?;
+        // Without rows, nobody looks at the column.
+        *e = Expr::Column(rows.first().map_or(0, Vec::len));
+        for (row, value) in rows.iter_mut().zip(values) {
+            row.push(value);
+        }
+        Ok(())
+    }
+
+    /// Computes an expression for each of these rows.
+    fn values(&mut self, e: &Expr, rows: &[Values]) -> Result<Values, SqlError> {
+        let subqueries = e.subqueries();
+        let mut results = HashMap::new();
+        for index in subqueries {
+            results.insert(index, self.results(index, rows)?);
+        }
+        let mut values = Vec::with_capacity(rows.len());
+        for (number, row) in rows.iter().enumerate() {
+            let row = |i: usize| row[i].clone();
+            let value = if results.is_empty() {
+                e.eval(&row)?
+            } else {
+                let mut e = e.clone();
+                e.answer_with(|index| {
+                    let result = results.get(&index)?[number];
+                    Some(&self.subqueries[index].results[result])
+                });
+                e.eval(&row)?
+            };
+            self.memory
+                .grow(size_of_values(std::slice::from_ref(&value)))?;
+            values.push(value);
+        }
+        Ok(values)
+    }
+
+    /// Runs a subquery for each of these rows. Returns the numbers of the results.
+    fn results(&mut self, index: usize, rows: &[Values]) -> Result<Vec<usize>, SqlError> {
+        let dependent = &mut self.subqueries[index];
+        let mut numbers = Vec::with_capacity(rows.len());
+        let mut new = Vec::new();
+        for row in rows {
+            let args = dependent.query.args.iter();
+            let args = args.map(|e| e.eval(&|i| row[i].clone()));
+            let args = args.collect::<Result<Values, _>>()?;
+            let next = dependent.results.len() + new.len();
+            if dependent.is_random {
+                self.memory.grow(size_of_values(&args))?;
+                numbers.push(next);
+                new.push(args);
+                continue;
+            }
+            let number = match dependent.known.entry(encode_row(&args)) {
+                Entry::Occupied(e) => *e.get(),
+                Entry::Vacant(e) => {
+                    let entry = 2 * size_of::<(Arc<[u8]>, usize)>() + size_of::<Answer>();
+                    let size = entry + e.key().len() + size_of_values(&args);
+                    self.memory.grow(size)?;
+                    new.push(args);
+                    *e.insert(next)
+                }
+            };
+            numbers.push(number);
+        }
+        let results = self.run(index, &new)?;
+        // What the result depends on isn't only the rows that the statement itself has found.
+        self.own.keep_looked_at();
+        self.subqueries[index].results.extend(results);
+        Ok(numbers)
+    }
+
+    /// Runs a subquery for each of these lists of values.
+    fn run(&mut self, index: usize, args: &[Values]) -> Result<Vec<Answer>, SqlError> {
+        if args.is_empty() {
+            return Ok(Vec::new());
+        }
+        let dependent = &mut self.subqueries[index];
+        if !std::mem::replace(&mut dependent.is_ready, true) && !dependent.is_random {
+            let select = &mut dependent.query.select;
+            let answers = answer_alone(self.db, select, self.own, self.reading)?;
+            self.answers.push(answers);
+        }
+        let Subquery { select, kind, .. } = &dependent.query;
+        if args.len() > MAX_ALONE
+            && !dependent.is_random
+            && let Some(mut batch) = Batch::of(select, *kind)
+            && {
+                batch.is_slow_to_find = finds_faster_alone(self.db, select, args)?;
+                !batch.is_slow_to_find || args.len() > MAX_FINDING
+            }
+        {
+            match batch.run(self.db, args, (self.own, self.reading, self.started)) {
+                Ok(Some((answers, memory))) => {
+                    self.memory.add(memory);
+                    return Ok(answers);
+                }
+                Ok(None) => {}
+                // It fails for more values than the rows need, or needs too much memory at once.
+                Err(e)
+                    if is_of_values(&e)
+                        || [code::OUT_OF_MEMORY, code::TOO_LARGE].contains(&&*e.code) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let mut answers = Vec::with_capacity(args.len());
+        for args in args {
+            check_time(self.started)?;
+            let mut select = select.clone();
+            let _filled = fill(self.db, &mut select, args)?;
+            let (answer, memory) = answer_one(self.db, select, *kind, self.own, self.reading)?;
+            if let Some(mut memory) = memory {
+                // It has reserved more than it uses, and there can be many of them.
+                memory.shrink_to(usize::MAX);
+                self.memory.add(memory);
+            }
+            if let Answer::Failed(_) = answer {
+                self.memory.grow(answer.size())?;
+            }
+            answers.push(answer);
+        }
+        Ok(answers)
+    }
+
+    /// Sorts the rows, and computes the output for those that are in the result.
+    fn finish(
+        mut self,
+        (mut output, order): (Vec<Expr>, Vec<Order>),
+        mut rows: Vec<Values>,
+        bounds: &Bounds,
+        meter: Option<&Meter>,
+    ) -> Result<(Vec<Values>, Option<Reserved>), SqlError> {
+        if !order.is_empty() {
+            let mut keys = vec![Vec::with_capacity(order.len()); rows.len()];
+            for o in &order {
+                let values = match &o.by {
+                    SortKey::Output(index) => {
+                        let e = &mut output[*index];
+                        self.append(e, &mut rows)?;
+                        self.values(e, &rows)?
+                    }
+                    SortKey::Expr(e) => self.values(e, &rows)?,
+                };
+                for (key, value) in keys.iter_mut().zip(values) {
+                    key.push(value);
+                }
+            }
+            let mut sorted = keys.into_iter().zip(rows.into_iter().map(Ok)).collect();
+            sort(&order, &mut sorted, bounds.needed());
+            let sorted = sorted.into_iter().map(|(_, row)| row);
+            rows = sorted.collect::<Result<_, _>>()?;
+        }
+        rows.drain(..bounds.offset.min(rows.len()));
+        rows.truncate(bounds.limit.unwrap_or(usize::MAX));
+        let mut result = vec![Vec::with_capacity(output.len()); rows.len()];
+        let mut sizes = vec![0; rows.len()];
+        for e in &output {
+            let values = self.values(e, &rows)?;
+            for ((row, size), value) in result.iter_mut().zip(&mut sizes).zip(values) {
+                if let Value::Text(text) = &value {
+                    *size += text.len();
+                }
+                check_row_size(*size)?;
+                row.push(value);
+            }
+        }
+        // What is only needed here counts until now, but the result may have to count for longer.
+        let size = || result.iter().map(|row| size_of_values(row)).sum();
+        let memory = meter.map(|m| m.reserve(size())).transpose()?;
+        Ok((result, memory))
+    }
+}
+
+fn check_time(started: Instant) -> Result<(), SqlError> {
+    if started.elapsed() < MAX_TIME {
+        return Ok(());
+    }
+    let minutes = MAX_TIME.as_secs() / 60;
+    let message = format!("a subquery for each row took more than {minutes} minutes");
+    Err(SqlError::new(code::CANCELED, message)
+        .hint("Add conditions that leave out more rows, or compare the columns with `=`."))
+}
+
+/// Whether a query, or one within it, has something new every time.
+fn is_random(select: &mut Select) -> bool {
+    let mut found = false;
+    select.visit(|e| found |= e.has(Expr::is_random));
+    select.visit_inner(|select| found |= is_random(select));
+    found
+}
+
+/// Whether a query in FROM needs something from the row around the query that it is in.
+fn needs_outer(select: &mut Select) -> bool {
+    let mut found = false;
+    select.visit(|e| found |= e.has(|e| matches!(e, Expr::Outer(_))));
+    for relation in &mut select.tables {
+        if let Relation::Query(query) = relation {
+            found |= needs_outer(&mut Arc::make_mut(query).select);
+        }
+    }
+    found
+}
+
+/// Whether an index or the primary key finds fewer rows of a subquery's table when it runs for one list of
+/// values, because of conditions other than `=` or its order. The last price before a day is an example.
+fn finds_faster_alone(db: &Database, select: &Select, args: &[Values]) -> Result<bool, SqlError> {
+    let [Relation::Table(table)] = &select.tables[..] else {
+        return Ok(false);
+    };
+    // Nothing is found by null, so that says nothing about the others.
+    let Some(args) = args.iter().find(|args| !args.iter().any(Value::is_null)) else {
+        return Ok(false);
+    };
+    let mut alone = select.clone();
+    let _filled = fill(db, &mut alone, args)?;
+    let mut by_key = select.clone();
+    let conditions = by_key.filter.take().into_iter().flat_map(Expr::conditions);
+    by_key.filter = Expr::all(conditions.filter(|e| {
+        matches!(e, Expr::Compare(CompareOp::Equal, ..)) || !e.has(|e| matches!(e, Expr::Outer(_)))
+    }));
+    let _filled = fill(db, &mut by_key, args)?;
+    // The number doesn't matter here, only whether there is one.
+    let needed = select.limit.as_ref().map(|_| 1);
+    let alone = choose_places(table, &alone, needed, None);
+    let by_key = choose_places(table, &by_key, None, None);
+    Ok(alone.accesses != by_key.accesses || alone.direction.is_some())
+}
+
+/// Gives numbers to the columns that expressions need.
+struct Columns {
+    /// The number of the first.
+    first: usize,
+    found: Vec<usize>,
+}
+
+impl Columns {
+    fn renumber(&mut self, e: &mut Expr) {
+        e.visit(&mut |e| {
+            if let Expr::Column(index) = e {
+                let known = self.found.iter().position(|i| i == index);
+                let number = known.unwrap_or_else(|| {
+                    self.found.push(*index);
+                    self.found.len() - 1
+                });
+                *index = self.first + number;
+            }
+        });
+    }
+
+    fn output(self) -> Vec<Expr> {
+        self.found.into_iter().map(Expr::Column).collect()
+    }
+}
+
+/// A subquery that reads its tables once for many rows around it.
+struct Batch {
+    /// Its output is first the values to compare, and then what `rest` needs.
+    rows: Select,
+    /// What is compared with what [`Batch::rows`] begins with. It has no columns of the subquery.
+    keys: Vec<Expr>,
+    /// What is left to do with the rows for one row around the subquery.
+    rest: Select,
+    /// Whether [`Batch::rows`] has the aggregates already, so that there is one row for each key.
+    is_grouped: bool,
+    /// See [`finds_faster_alone`].
+    is_slow_to_find: bool,
+    kind: SubqueryKind,
+}
+
+/// Runs a subquery for one row around it, with the rows that it has read.
+fn run_on(
+    db: &Database,
+    mut select: Select,
+    rows: &[Values],
+    kind: SubqueryKind,
+) -> Result<Answer, SqlError> {
+    let mut run = || {
+        let Some(mut bounds) = Bounds::of(db, &mut select)? else {
+            return Ok(Vec::new());
+        };
+        bounds.need_at_most(kind.most());
+        let mut part = Part::new(&select, bounds.needed(), Some(db.join_memory.reserve(0)?));
+        for row in rows {
+            if part.add(&|i| row[i].clone())?.is_full() {
+                break;
+            }
+        }
+        let parts = vec![part.finish()];
+        Ok(bounds.finish(&select, parts, None)?.0)
+    };
+    to_answer(run(), kind)
+}
+
+impl Batch {
+    /// `None` if it has to run for every row.
+    fn of(select: &Select, kind: SubqueryKind) -> Option<Self> {
+        let is_outer = |e: &Expr| e.has(|e| matches!(e, Expr::Outer(_)));
+        let mut select = select.clone();
+        if !select.subqueries.is_empty() || select.tables.is_empty() {
+            return None;
+        }
+        // What its FROM needs from the row can't be separated.
+        let mut has_outer = false;
+        if let Some(joined) = &mut select.joined {
+            joined.visit(&mut |e| has_outer |= is_outer(e));
+        }
+        select.visit_inner(|inner| has_outer |= needs_outer(inner));
+        if has_outer {
+            return None;
+        }
+
+        let (mut alone, mut compared, mut keys, mut others) = (vec![], vec![], vec![], vec![]);
+        for condition in select.filter.take().into_iter().flat_map(Expr::conditions) {
+            if !is_outer(&condition) {
+                alone.push(condition);
+                continue;
+            }
+            let is_own = |e: &Expr| !is_outer(e) && !e.columns().is_empty();
+            match condition {
+                Expr::Compare(CompareOp::Equal, a, b) if is_own(&a) && b.columns().is_empty() => {
+                    compared.push(*a);
+                    keys.push(*b);
+                }
+                Expr::Compare(CompareOp::Equal, a, b) if is_own(&b) && a.columns().is_empty() => {
+                    compared.push(*b);
+                    keys.push(*a);
+                }
+                condition => others.push(condition),
+            }
+        }
+        let types: Vec<_> = select.tables.iter().flat_map(|t| t.columns()).collect();
+        let types: Vec<_> = types.iter().map(|column| column.ty).collect();
+        let mut rows = Select {
+            tables: std::mem::take(&mut select.tables),
+            joined: select.joined.take(),
+            filter: Expr::all(alone),
+            ..Select::nothing()
+        };
+        let mut rest = select;
+        let count = compared.len();
+
+        // The shards can sum up what belongs to a key.
+        let is_grouped = others.is_empty()
+            && rest
+                .grouping
+                .as_mut()
+                .is_some_and(|g| g.keys.is_empty() && exprs_of(g).all(|e| !is_outer(e)));
+        if is_grouped {
+            let aggregates = rest.grouping.take().expect("it was just there").aggregates;
+            rows.output = (0..count + aggregates.len()).map(Expr::Column).collect();
+            rows.grouping = Some(GroupPlan {
+                keys: compared,
+                aggregates,
+            });
+            rest.filter = rest.having.take();
+            return Some(Self {
+                rows,
+                keys,
+                rest,
+                is_grouped,
+                is_slow_to_find: false,
+                kind,
+            });
+        }
+
+        rest.filter = Expr::all(others);
+        let is_cut = rest.limit.is_some() || rest.offset.is_some();
+        if kind != SubqueryKind::Value && !is_cut {
+            rest.order.clear();
+        }
+        let mut columns = Columns {
+            first: 0,
+            found: Vec::new(),
+        };
+        rest.filter.iter_mut().for_each(|e| columns.renumber(e));
+        match &mut rest.grouping {
+            // The others see the groups.
+            Some(grouping) => exprs_of(grouping).for_each(|e| columns.renumber(e)),
+            None => {
+                rest.output.iter_mut().for_each(|e| columns.renumber(e));
+                for o in &mut rest.order {
+                    if let SortKey::Expr(e) = &mut o.by {
+                        columns.renumber(e);
+                    }
+                }
+            }
+        }
+        // For these, equal rows say nothing new. But 1 and 1.0 are equal and can lead to different texts.
+        let is_exact = columns
+            .found
+            .iter()
+            .all(|i| types.get(*i) != Some(&Type::Numeric));
+        rows.output = compared;
+        rows.output.extend(columns.output());
+        if kind == SubqueryKind::Value || rest.grouping.is_some() || is_cut || !is_exact {
+            // Every row counts.
+        } else if rows.output.is_empty() {
+            // Without anything to group by, there would be a group even without rows.
+            rows.limit = Some(Expr::Const(Value::Int(1)));
+        } else {
+            let output = (0..rows.output.len()).map(Expr::Column).collect();
+            rows.grouping = Some(GroupPlan {
+                keys: std::mem::replace(&mut rows.output, output),
+                aggregates: Vec::new(),
+            });
+        }
+        Some(Self {
+            rows,
+            keys,
+            rest,
+            is_grouped,
+            is_slow_to_find: false,
+            kind,
+        })
+    }
+
+    /// Returns a result for each of these lists of values. `None` if it is faster to run for each.
+    fn run(
+        mut self,
+        db: &Database,
+        args: &[Values],
+        (own, reading, started): (&OwnRows, Reading, Instant),
+    ) -> Result<Option<(Vec<Answer>, Reserved)>, SqlError> {
+        let mut memory = db.join_memory.reserve(0)?;
+        let mut keys = Vec::with_capacity(args.len());
+        for args in args {
+            let key = self.keys.iter().map(|e| {
+                let mut e = e.clone();
+                e.fill_outer(args);
+                e.eval(&no_columns)
+            });
+            let key = key.collect::<Result<Values, _>>()?;
+            // The shards may get a copy.
+            memory.grow(2 * size_of_values(&key))?;
+            keys.push(key);
+        }
+        if args.len() <= MAX_KEYS {
+            let compared = match &self.rows.grouping {
+                Some(grouping) => &grouping.keys,
+                None => &self.rows.output,
+            };
+            let compared = compared[..self.keys.len()].to_vec();
+            for (index, e) in compared.into_iter().enumerate() {
+                let values = keys.iter().map(|key| key[index].clone());
+                let values = Arc::new(values.filter(|v| !v.is_null()).collect());
+                self.rows.add_condition(Expr::InSet(e.into(), values));
+            }
+        }
+        let nothing = match &self.rows.grouping {
+            Some(grouping) if self.is_grouped => {
+                let plan = GroupPlan {
+                    keys: Vec::new(),
+                    aggregates: grouping.aggregates.clone(),
+                };
+                group(db, plan, Vec::new())?.0
+            }
+            _ => Vec::new(),
+        };
+
+        let output = run_filled(db, self.rows, None, Some(&db.join_memory), own, reading)?;
+        if let Some(of_rows) = output.memory {
+            memory.add(of_rows);
+        }
+        let mut found = HashMap::<Values, Vec<Values>>::new();
+        for mut row in output.rows {
+            let rest = row.split_off(self.keys.len());
+            memory.grow(4 * size_of::<Values>() + size_of_values(&[]))?;
+            found.entry(row).or_default().push(rest);
+        }
+        if self.is_slow_to_find {
+            let looked_at = keys.iter().filter_map(|key| found.get(key)).map(Vec::len);
+            if looked_at.sum::<usize>() / args.len() > MAX_LOOKED_AT {
+                return Ok(None);
+            }
+        }
+        let mut answers = Vec::with_capacity(args.len());
+        for (args, key) in args.iter().zip(keys) {
+            check_time(started)?;
+            let mut rest = self.rest.clone();
+            let _filled = fill(db, &mut rest, args)?;
+            // Null equals nothing.
+            let rows = found.get(&key).filter(|_| !key.iter().any(Value::is_null));
+            let rows = rows.unwrap_or(&nothing);
+            let answer = run_on(db, rest, rows, self.kind)?;
+            memory.grow(answer.size())?;
+            answers.push(answer);
+        }
+        Ok(Some((answers, memory)))
+    }
+}

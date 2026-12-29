@@ -26,7 +26,7 @@ pub(super) fn plan_from(
     let mut add = |relation: &TableFactor, binder: &mut Binder| {
         let (table, name) = match relation {
             TableFactor::Derived { .. } => {
-                let (query, name) = plan_derived(relation, catalog, binder.params)?;
+                let (query, name) = plan_derived(relation, catalog, binder)?;
                 // Several can be without a name, and nothing can be qualified with it.
                 let name = name.unwrap_or_else(|| format!("\0{}", tables.len()));
                 (Relation::Query(Arc::new(query)), name)
@@ -60,9 +60,21 @@ pub(super) fn plan_from(
             tables: vec![table],
             merged: Vec::new(),
         };
+        // Whether a condition of a join has a subquery that needs the row.
+        let mut has_dependent = false;
         for join in &item.joins {
             let (right, table) = add(&join.relation, binder)?;
+            let before = binder.subqueries.len();
             let (kind, on) = plan_join(join, &mut names, table, binder)?;
+            has_dependent |= binder.has_dependent(before);
+            // Such a condition is checked when all tables are joined, which must not change the result.
+            if has_dependent && !matches!(kind, JoinKind::Inner | JoinKind::Left)
+                || kind == JoinKind::Left && binder.has_dependent(before)
+            {
+                let what = "a subquery in the ON of an outer join, or before RIGHT or FULL JOIN, that uses columns of the joined tables";
+                return Err(SqlError::unsupported(what)
+                    .hint("Compute it in a query in FROM, and join that."));
+            }
             joined = Joined::Join {
                 kind,
                 left: Box::new(joined),
@@ -254,7 +266,7 @@ fn coalesce(a: Ast, b: Ast) -> Ast {
 fn plan_derived(
     from: &TableFactor,
     catalog: &Catalog,
-    params: &mut Vec<Option<Type>>,
+    binder: &mut Binder,
 ) -> Result<(Derived, Option<String>), SqlError> {
     let TableFactor::Derived {
         lateral: false,
@@ -273,7 +285,7 @@ fn plan_derived(
         names.extend(alias.columns.iter().map(|c| name_of(&c.name)));
     }
     let alias = alias.as_ref().map(|alias| name_of(&alias.name));
-    let select = plan_subquery(subquery, catalog, params)?;
+    let select = plan_subquery(subquery, catalog, binder.params, binder.around)?;
     let name = alias.clone().unwrap_or("unnamed_subquery".into());
     Ok((Derived::new(name, select, names)?, alias))
 }

@@ -6,7 +6,8 @@ use crate::sql::plan::{Subquery, SubqueryKind};
 /// The results of all subqueries of a query.
 #[derive(Default)]
 pub(crate) struct Answers {
-    list: Vec<Answer>,
+    /// `None` for those that depend on the row, which have a result for each.
+    list: Vec<Option<Answer>>,
     /// What the values and sets take.
     _memory: Vec<Reserved>,
 }
@@ -22,7 +23,7 @@ impl Answers {
     #[cfg(test)]
     pub fn of(list: Vec<Answer>) -> Self {
         Self {
-            list,
+            list: list.into_iter().map(Some).collect(),
             _memory: Vec::new(),
         }
     }
@@ -31,8 +32,27 @@ impl Answers {
         self.list.is_empty()
     }
 
-    pub fn get(&self, index: usize) -> &Answer {
-        &self.list[index]
+    pub fn get(&self, index: usize) -> Option<&Answer> {
+        self.list[index].as_ref()
+    }
+}
+
+impl Answer {
+    /// The memory that it takes.
+    pub fn size(&self) -> usize {
+        let elsewhere = match self {
+            Self::Value(value) => size_of_values(std::slice::from_ref(value)),
+            // The table can be half empty.
+            Self::Set(set) => {
+                let values = set.values.iter();
+                values
+                    .map(|v| 2 * size_of_values(std::slice::from_ref(v)))
+                    .sum()
+            }
+            // It can name a long text.
+            Self::Failed(e) => size_of::<SqlError>() + e.message.len(),
+        };
+        size_of::<Self>() + elsewhere
     }
 }
 
@@ -85,61 +105,112 @@ pub(in crate::sql) fn answer(
         return Ok(Answers::default());
     }
     try_readings(db, Kind::AsOfOneTime, |reading| {
-        let mut subqueries = subqueries.to_vec();
-        for subquery in &mut subqueries {
-            subquery.select.fill(params, now);
-        }
-        answer_at(db, subqueries, own, reading)
+        let mut select = Select {
+            subqueries: subqueries.to_vec(),
+            ..Select::nothing()
+        };
+        select.fill(params, now);
+        answer_alone(db, &mut select, own, reading)
     })
 }
 
-pub(super) fn answer_at(
+/// Runs the subqueries of a query that don't depend on its rows, and puts in their results. The others stay in
+/// it, with new numbers.
+pub(super) fn answer_alone(
     db: &Database,
-    subqueries: Vec<Subquery>,
+    select: &mut Select,
     own: &OwnRows,
     reading: Reading,
 ) -> Result<Answers, SqlError> {
     let mut answers = Answers::default();
-    let is_empty = subqueries.is_empty();
-    for Subquery { select, kind } in subqueries {
-        // One row more shows that there are too many.
-        let most = match kind {
-            SubqueryKind::Value => Some(2),
-            SubqueryKind::Exists => Some(1),
-            SubqueryKind::Set => None,
-        };
-        let output = run_filled(db, select, most, Some(&db.join_memory), own, reading);
-        let answer = output.and_then(|output| {
-            let mut values = output.rows.into_iter().map(|mut row| row.pop());
-            Ok(match kind {
-                SubqueryKind::Exists => Answer::Value(Value::Bool(values.next().is_some())),
-                SubqueryKind::Value => {
-                    let value = values.next().flatten().unwrap_or(Value::Null);
-                    if values.next().is_some() {
-                        let message =
-                            "more than one row returned by a subquery used as an expression";
-                        return Err(SqlError::new(code::CARDINALITY, message));
-                    }
-                    answers._memory.extend(output.memory);
-                    Answer::Value(value)
-                }
-                SubqueryKind::Set => {
-                    answers._memory.extend(output.memory);
-                    Answer::Set(Arc::new(values.flatten().collect()))
-                }
-            })
-        });
-        answers.list.push(match answer {
-            // Something is wrong with the values, and not with the database.
-            Err(e) if e.code.starts_with("21") || e.code.starts_with("22") => {
-                Answer::Failed(Box::new(e))
+    let mut numbers = Vec::new();
+    for mut query in std::mem::take(&mut select.subqueries) {
+        numbers.push(select.subqueries.len());
+        // A value of the row around `select` may not be known yet either.
+        let is_unknown = |e: &Expr| e.has(|e| matches!(e, Expr::Column(_) | Expr::Outer(_)));
+        if query.args.iter().any(is_unknown) {
+            select.subqueries.push(query);
+            answers.list.push(None);
+            continue;
+        }
+        let args = query.args.iter().map(|e| e.eval(&no_columns));
+        let args = args.collect::<Result<Vec<_>, _>>()?;
+        query.select.fill_outer(&args);
+        let (answer, memory) = answer_one(db, query.select, query.kind, own, reading)?;
+        answers._memory.extend(memory);
+        answers.list.push(Some(answer));
+    }
+    if answers.is_empty() {
+        return Ok(answers);
+    }
+    // What the result depends on isn't only the rows that the statement itself has found.
+    own.keep_looked_at();
+    select.visit(|e| {
+        e.answer(&answers);
+        e.visit(&mut |e| {
+            if let Expr::Subquery(index) | Expr::InSubquery(_, index) = e {
+                *index = numbers[*index];
             }
-            answer => answer?,
         });
-    }
-    if !is_empty {
-        // What the result depends on isn't only the rows that the statement itself has found.
-        own.keep_looked_at();
-    }
+    });
     Ok(answers)
+}
+
+/// Runs one subquery. Also returns the memory of the result.
+pub(super) fn answer_one(
+    db: &Database,
+    select: Select,
+    kind: SubqueryKind,
+    own: &OwnRows,
+    reading: Reading,
+) -> Result<(Answer, Option<Reserved>), SqlError> {
+    let output = run_filled(db, select, kind.most(), Some(&db.join_memory), own, reading);
+    let (rows, memory) = match output {
+        Ok(output) => (Ok(output.rows), output.memory),
+        Err(e) => (Err(e), None),
+    };
+    Ok((to_answer(rows, kind)?, memory))
+}
+
+/// Whether something is wrong with the values, and not with the database.
+pub(super) fn is_of_values(e: &SqlError) -> bool {
+    e.code.starts_with("21") || e.code.starts_with("22")
+}
+
+/// Turns the rows of a subquery into its result.
+pub(super) fn to_answer(
+    rows: Result<Vec<Vec<Value>>, SqlError>,
+    kind: SubqueryKind,
+) -> Result<Answer, SqlError> {
+    let rows = match rows {
+        Err(e) if is_of_values(&e) => return Ok(Answer::Failed(Box::new(e))),
+        rows => rows?,
+    };
+    let mut values = rows.into_iter().map(|mut row| row.pop());
+    Ok(match kind {
+        SubqueryKind::Exists => Answer::Value(Value::Bool(values.next().is_some())),
+        SubqueryKind::Value => {
+            let value = values.next().flatten().unwrap_or(Value::Null);
+            if values.next().is_some() {
+                let message = "more than one row returned by a subquery used as an expression";
+                return Ok(Answer::Failed(Box::new(SqlError::new(
+                    code::CARDINALITY,
+                    message,
+                ))));
+            }
+            Answer::Value(value)
+        }
+        SubqueryKind::Set => Answer::Set(Arc::new(values.flatten().collect())),
+    })
+}
+
+impl SubqueryKind {
+    /// How many rows are enough to know the result. One row more shows that there are too many.
+    pub(super) fn most(self) -> Option<usize> {
+        match self {
+            Self::Value => Some(2),
+            Self::Exists => Some(1),
+            Self::Set => None,
+        }
+    }
 }

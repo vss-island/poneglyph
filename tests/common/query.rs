@@ -163,6 +163,14 @@ pub struct Generator<'a> {
     /// How many times the table is in the query. The first is `t0`. With only one, names have no
     /// table in front.
     joined: usize,
+    /// What its only table is called.
+    name: String,
+    /// The tables of the queries around this one, whose columns it can use.
+    around: Vec<String>,
+    /// Whether queries within this one can use its columns.
+    can_look_around: bool,
+    /// How many queries this one is in.
+    depth: usize,
 }
 
 /// How deep expressions are nested.
@@ -180,6 +188,10 @@ impl<'a> Generator<'a> {
             nonsense: false,
             table: Some(table),
             joined: 1,
+            name: table.into(),
+            around: Vec::new(),
+            can_look_around: true,
+            depth: 0,
         }
     }
 
@@ -210,6 +222,9 @@ impl<'a> Generator<'a> {
     }
 
     fn column(&mut self, name: &str) -> String {
+        if !self.around.is_empty() && self.rng.one_in(4) {
+            return format!("{}.{name}", self.rng.pick(&self.around));
+        }
         match self.joined {
             1 => name.into(),
             n => format!("t{}.{name}", self.rng.below(n)),
@@ -222,8 +237,14 @@ impl<'a> Generator<'a> {
         self.joined = 1;
         if !self.rng.one_in(2) {
             return match self.source() {
-                source if source == table => source,
-                source => format!("{source} AS t"),
+                source if source == table => {
+                    self.name = source.clone();
+                    source
+                }
+                source => {
+                    self.name = "t".into();
+                    format!("{source} AS t")
+                }
             };
         }
         let mut from = format!("{} AS t0", self.source());
@@ -263,7 +284,8 @@ impl<'a> Generator<'a> {
                 }
                 // Postgres can only do full joins on equal values.
                 2 | 3 if kind != "FULL JOIN" => {
-                    let condition = self.condition(1);
+                    // Poneglyph can't check a condition of an outer join with a subquery for each row.
+                    let condition = self.alone(|g| g.condition(1));
                     // Once in a while without any equal values.
                     if more < 3 && self.rng.one_in(4) {
                         on.clear();
@@ -279,20 +301,70 @@ impl<'a> Generator<'a> {
 
     /// What a query within another one reads. Its columns hide those of the query around it.
     fn inner_rows(&mut self) -> String {
-        let table = self.table.unwrap();
-        let mut sql = format!(" FROM {table}");
+        let mut sql = format!(" FROM {}", self.inner_table());
+        let mut conditions = Vec::new();
+        if !self.around.is_empty() && self.rng.one_in(2) {
+            // This is what most of them compare in practice.
+            let column = self.rng.pick(&["k", "k", "i4", "i2", "s", "u", "n", "b"]);
+            let other = match column {
+                "k" => self.rng.pick(&["k", "i4", "i2"]),
+                "i4" | "i2" => self.rng.pick(&["k", "i4"]),
+                other => other,
+            };
+            let around = self.rng.pick(&self.around);
+            conditions.push(match self.rng.one_in(2) {
+                true => format!("{column} = {around}.{other}"),
+                false => format!("{around}.{other} = {column}"),
+            });
+        }
         if self.rng.one_in(2) {
-            sql += &format!(" WHERE {}", self.condition(1));
+            conditions.push(self.condition(1));
+        }
+        if !conditions.is_empty() {
+            sql += &format!(" WHERE {}", conditions.join(" AND "));
         }
         sql
     }
 
-    /// Makes a query within another one.
+    fn inner_table(&self) -> String {
+        format!("{} AS q{}", self.table.unwrap(), self.depth)
+    }
+
+    /// Makes a query within another one, which can use the columns of that one.
     fn within(&mut self, make: impl FnOnce(&mut Self) -> String) -> String {
+        let count = self.around.len();
+        // Without any, this one can't use them either.
+        if self.can_look_around {
+            match self.joined {
+                1 => self.around.push(self.name.clone()),
+                n => self.around.extend((0..n).map(|n| format!("t{n}"))),
+            }
+        }
+        let sql = self.within_from(make);
+        self.around.truncate(count);
+        sql
+    }
+
+    /// Makes a query for FROM, which can't use what stands beside it.
+    fn within_from(&mut self, make: impl FnOnce(&mut Self) -> String) -> String {
+        self.depth += 1;
         let joined = std::mem::replace(&mut self.joined, 1);
+        let name = std::mem::replace(&mut self.name, format!("q{}", self.depth));
         let sql = make(self);
+        self.name = name;
         self.joined = joined;
+        self.depth -= 1;
         format!("({sql})")
+    }
+
+    /// Makes something without columns of the queries around it.
+    fn alone<T>(&mut self, make: impl FnOnce(&mut Self) -> T) -> T {
+        let around = std::mem::take(&mut self.around);
+        let could = std::mem::replace(&mut self.can_look_around, false);
+        let made = make(self);
+        self.can_look_around = could;
+        self.around = around;
+        made
     }
 
     /// One value from a query.
@@ -301,11 +373,12 @@ impl<'a> Generator<'a> {
             let can_compare = !matches!(ty, Bool | Uuid | Numeric);
             if can_compare && g.rng.one_in(2) {
                 let f = g.rng.pick(&["min", "max"]);
-                let of = g.sensible(ty, 1);
+                // An aggregate of only such columns would be one of the query around it.
+                let of = g.alone(|g| g.sensible(ty, 1));
                 return format!("SELECT {f}({of}){}", g.inner_rows());
             }
             let (e, k) = (g.sensible(ty, 1), g.rng.below(ROWS));
-            let table = g.table.unwrap();
+            let table = g.inner_table();
             match g.rng.below(3) {
                 0 => format!("SELECT {e} FROM {table} WHERE k = {k}"),
                 1 => format!("SELECT {e} FROM {table} ORDER BY k LIMIT 1 OFFSET {k}"),
@@ -336,7 +409,7 @@ impl<'a> Generator<'a> {
         if !self.rng.one_in(6) {
             return table.into();
         }
-        self.within(|g| {
+        self.within_from(|g| {
             let rows = g.inner_rows();
             match g.rng.below(3) {
                 0 => {
@@ -731,6 +804,7 @@ impl<'a> Generator<'a> {
     pub fn change(&mut self, alone: bool) -> Query {
         let table = self.table.unwrap();
         self.joined = 1;
+        self.name = table.into();
         let mut sql = match self.rng.below(5) {
             0 => {
                 let k = self.rng.below(ROWS + 10);
@@ -792,11 +866,15 @@ impl<'a> Generator<'a> {
         }
         // Its expressions name `t0` and `t1`, so the row that is there has to be one of them.
         self.joined = 2;
-        let set = self.assignments().join(", ");
-        let filter = match self.rng.one_in(2) {
-            true => format!(" WHERE {}", self.filter()),
-            false => String::new(),
-        };
+        // Poneglyph can't run a subquery for each of these rows.
+        let (set, filter) = self.alone(|g| {
+            let set = g.assignments().join(", ");
+            let filter = match g.rng.one_in(2) {
+                true => format!(" WHERE {}", g.filter()),
+                false => String::new(),
+            };
+            (set, filter)
+        });
         let update = format!("{set}{filter}").replace("t1.", "excluded.");
         let returning = self.rng.pick(&["", " RETURNING *"]);
         let sql = format!(

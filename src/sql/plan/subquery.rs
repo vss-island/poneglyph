@@ -7,16 +7,27 @@ use sqlparser::ast;
 
 use super::query::plan_query;
 use super::{Joined, OutputColumn, Select, SortKey};
+use crate::sql::bind::Around;
 use crate::sql::catalog::{Catalog, Column, Relation, Table};
 use crate::sql::error::{SqlError, code};
-use crate::sql::expr::{Expr, Function};
-use crate::sql::value::Type;
+use crate::sql::expr::Expr;
+use crate::sql::value::{Type, Value};
 
-/// A query in an expression. It doesn't depend on the rows around it, so it runs once, before them.
+/// A query in an expression.
 #[derive(Clone, Debug)]
 pub(crate) struct Subquery {
     pub select: Select,
     pub kind: SubqueryKind,
+    /// What it needs from the row around it. Its own expressions have [`Expr::Outer`] for these. Without any
+    /// columns here, it runs once, before everything else.
+    pub args: Vec<Expr>,
+}
+
+impl Subquery {
+    /// Whether it can have another result for every row.
+    pub fn is_dependent(&self) -> bool {
+        self.args.iter().any(|arg| !arg.columns().is_empty())
+    }
 }
 
 /// What an expression needs from a [`Subquery`].
@@ -44,12 +55,13 @@ pub(in crate::sql) fn plan_subquery(
     query: &ast::Query,
     catalog: &Catalog,
     params: &mut Vec<Option<Type>>,
+    around: &mut Vec<Around>,
 ) -> Result<Select, SqlError> {
     if let Some(lock) = query.locks.first() {
         let what = format!("FOR {} in a subquery", lock.lock_type);
         return Err(SqlError::unsupported(what));
     }
-    plan_query(query, catalog, params)
+    plan_query(query, catalog, params, around)
 }
 
 impl Derived {
@@ -107,15 +119,12 @@ impl Derived {
                 continue;
             }
             let mut condition = condition.clone();
-            let mut is_random = false;
-            condition.visit(&mut |e| match e {
-                Expr::Column(index) => *index = self.origin(*index).expect("it has one"),
-                Expr::Call(Function::UuidV7 | Function::UuidV4 | Function::UuidV7Beside, _) => {
-                    is_random = true;
+            condition.visit(&mut |e| {
+                if let Expr::Column(index) = e {
+                    *index = self.origin(*index).expect("it has one");
                 }
-                _ => {}
             });
-            if !is_random {
+            if !condition.has(Expr::is_random) {
                 select.add_condition(condition);
             }
         }
@@ -133,7 +142,8 @@ impl Select {
         });
     }
 
-    /// Calls `f` on every expression, but not on those of other queries within.
+    /// Calls `f` on every expression, also on what the subqueries need from the rows, but not on those of
+    /// other queries within.
     pub fn visit(&mut self, mut f: impl FnMut(&mut Expr)) {
         if let Some(grouping) = &mut self.grouping {
             grouping.keys.iter_mut().for_each(&mut f);
@@ -155,6 +165,8 @@ impl Select {
         if let Some(joined) = &mut self.joined {
             joined.visit(&mut f);
         }
+        let args = self.subqueries.iter_mut().flat_map(|s| &mut s.args);
+        args.for_each(&mut f);
     }
 
     /// Calls `f` on every query within this one, but not on those within these.
@@ -166,6 +178,17 @@ impl Select {
         }
         for subquery in &mut self.subqueries {
             f(&mut subquery.select);
+        }
+    }
+
+    /// Puts in the values of the row around this query.
+    pub fn fill_outer(&mut self, values: &[Value]) {
+        self.visit(|e| e.fill_outer(values));
+        // For a query in FROM, it is the same row.
+        for relation in &mut self.tables {
+            if let Relation::Query(query) = relation {
+                Arc::make_mut(query).select.fill_outer(values);
+            }
         }
     }
 
@@ -190,7 +213,7 @@ impl Select {
 
 impl Joined {
     /// Calls `f` on every condition.
-    fn visit(&mut self, f: &mut impl FnMut(&mut Expr)) {
+    pub fn visit(&mut self, f: &mut impl FnMut(&mut Expr)) {
         if let Self::Join {
             left, right, on, ..
         } = self

@@ -389,7 +389,8 @@ pub(super) fn unsupported_constraint(constraint: &impl std::fmt::Display) -> Sql
 
 pub(super) fn plan_default(e: &Ast, column: &Column) -> Result<Option<Default>, SqlError> {
     let mut params = Vec::new();
-    let mut binder = Binder::new(&mut params, Scope::default(), None);
+    let mut around = Vec::new();
+    let mut binder = Binder::new(&mut params, &mut around, Scope::default(), None);
     let bound = binder.bind(e).map_err(|error| match &*error.code {
         code::NO_COLUMN => SqlError::unsupported("a column in a DEFAULT"),
         _ => error,

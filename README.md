@@ -335,9 +335,22 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
   without `BEGIN` tries again by itself, for up to 10 seconds.
 - **Subqueries** can be a value, such as `(SELECT max(day) FROM entries)`, or stand after `IN`, `NOT IN`, `EXISTS` or `FROM`.
   They work in every statement that reads or changes rows.
-  - A statement and all of its subqueries see the same instant. Each subquery runs once, before the query
-    around it. So it can't use the columns of that one yet, as in `WHERE EXISTS (SELECT 1 FROM entries WHERE entries.account = accounts.id)`.
-    `WHERE id IN (SELECT account FROM entries)` finds the same rows, and so does a `JOIN`.
+  - A statement and all of its subqueries see the same instant. A subquery that doesn't use columns of the query around
+    it runs once, before that one.
+  - A subquery can use these columns, as in `SELECT id, (SELECT sum(amount) FROM entries WHERE account = accounts.id) FROM accounts`
+    or `WHERE NOT EXISTS (SELECT 1 FROM entries WHERE account = accounts.id)`. It has one result for each different list
+    of the values that it uses. For up to 3 of these, it runs for each. For more, it reads its tables only once, and looks
+    up up to 10,000 values by the primary key or an index. That needs memory for what it reads, or only for the sums if all
+    it does with the columns around it is to compare them by `=`.
+  - It also runs for each of these lists if the primary key or an index finds the rows of each one faster by its order or by
+    a condition other than `=`, as for the last price before a day.
+  - It still runs for each of these lists if there isn't enough memory for that, if it has another such subquery within
+    it, or if a query in its `FROM` or the `ON` of a join in it uses these columns. That can take long if it has to read
+    many rows every time. After 5 minutes it fails, but it only looks at the clock between two runs.
+  - An `UPDATE` or `DELETE` with such a subquery only fits the version of the row that it has seen. If another
+    transaction has changed that row, the `COMMIT` fails with the error 40001.
+  - Such a subquery can't stand in `RETURNING`, in `ON CONFLICT`, or in the `ON` of an outer join, and an aggregate function
+    in it can't be about columns of the query around it alone. `(SELECT accounts.*)` can't name a table of the query around it.
   - `WHERE id IN (SELECT …)` looks up up to 10,000 values by the primary key or an index. With more, it reads every row.
   - In `SELECT * FROM (SELECT account, sum(amount) FROM entries GROUP BY account) AS totals WHERE account = 7`, only the
     entries of one account are read. That works for columns that the inner query shows as they are, if it has no `LIMIT`.
@@ -449,7 +462,7 @@ on the node that got the query. If the conditions name the columns that decide t
 - The server only accepts clients from its own machine, because there are no passwords yet.
 - A node can't be taken out of the cluster file, but all its shards can move away. Shards don't move by
   themselves, and a node that starts again doesn't get back the shards that it led.
-- Subqueries that use columns of the query around them, `WITH`, `INSERT … SELECT`, `UNION`, `DISTINCT`, `NATURAL JOIN`, joins in parentheses, savepoints and `REPEATABLE READ` don't exist yet. Neither do the system
+- `WITH`, `INSERT … SELECT`, `UNION`, `DISTINCT`, `NATURAL JOIN`, joins in parentheses, savepoints and `REPEATABLE READ` don't exist yet. Neither do the system
   tables of Postgres, so `\d` in psql and tools such as SQLAlchemy don't work.
   `information_schema.tables` and `information_schema.columns` do.
 - A search without a condition on the first columns of the primary key or an index looks at every row. It takes turns

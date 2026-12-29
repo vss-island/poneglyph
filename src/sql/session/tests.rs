@@ -339,6 +339,9 @@ fn a_row_that_a_subquery_has_read_must_stay() {
         "DELETE FROM t WHERE id = 1 AND n IN (SELECT n FROM t)",
         "SELECT (SELECT n FROM t WHERE id = 1)",
         "SELECT * FROM (SELECT n FROM t WHERE id = 1) x",
+        "SELECT (SELECT max(n) FROM t x WHERE x.id < t.id) FROM t WHERE id > 1",
+        "UPDATE t SET n = (SELECT n FROM t x WHERE x.id = t.id - 1) WHERE id = 2",
+        "DELETE FROM t WHERE EXISTS (SELECT 1 FROM t x WHERE x.id = t.id - 1 AND n > 0) AND id = 2",
     ] {
         let mut client = Client::new();
         let mut other = client.other();
@@ -351,6 +354,127 @@ fn a_row_that_a_subquery_has_read_must_stay() {
         other.ok("UPDATE t SET n = 200 WHERE id = 1");
         client.ok("COMMIT");
         assert_eq!(client.ok("SELECT n FROM t WHERE id = 1"), "201");
+    }
+}
+
+/// The shards can't work out such a change again, so it is only right for the row that the statement has seen.
+#[test]
+fn a_change_with_a_subquery_for_each_row_needs_the_same_row() {
+    for statement in [
+        "UPDATE t SET n = n + (SELECT max(id) FROM t x WHERE x.id = t.id) WHERE id = 1",
+        "DELETE FROM t WHERE id = 1 AND EXISTS (SELECT 1 FROM t x WHERE x.id = t.id + 1)",
+    ] {
+        let mut client = Client::new();
+        client.ok("BEGIN");
+        client.ok(statement);
+        client.other().ok("UPDATE t SET n = 100 WHERE id = 1");
+        assert_eq!(client.run("COMMIT"), Err("40001".into()), "{statement}");
+        client.ok(statement);
+    }
+}
+
+/// For a few rows, a subquery runs for each by itself. For more, it reads its tables only once.
+#[test]
+fn a_subquery_for_each_row_has_the_same_result_for_many_rows() {
+    const ROWS: usize = 40;
+    let mut client = Client::new();
+    client.ok("CREATE TABLE a (id int PRIMARY KEY, x int, y numeric)");
+    client.ok("CREATE TABLE b (id int PRIMARY KEY, x int, y numeric, z text)");
+    for id in 0..ROWS {
+        let x = match id % 9 {
+            0 => "NULL".into(),
+            n => (n * id % 31).to_string(),
+        };
+        let y = ["1", "1.0", "2.50", "NULL", "-3"][id % 5];
+        client.ok(&format!("INSERT INTO a VALUES ({id}, {x}, {y})"));
+        client.ok(&format!(
+            "INSERT INTO b VALUES ({id}, {x}, {y}, 'z{}')",
+            id % 4
+        ));
+    }
+    for within in [
+        // With `=`, and what is left to do for each row.
+        "SELECT count(*) FROM b WHERE b.x = a.x",
+        "SELECT sum(b.y) FROM b WHERE b.x = a.x AND b.y = a.y",
+        "SELECT a.y + count(*) FROM b WHERE b.x = a.x HAVING count(*) <> a.id % 3",
+        "SELECT count(*) FROM b WHERE b.x = a.x AND b.id < a.id",
+        "SELECT z FROM b WHERE b.x = a.x ORDER BY id DESC LIMIT 1",
+        "SELECT z FROM b WHERE b.x = a.x ORDER BY b.id = a.id DESC, id LIMIT 1 OFFSET 1",
+        "SELECT max(z) FROM b WHERE a.id = b.id + 1 GROUP BY y",
+        "SELECT count(*) FROM b JOIN t ON t.id = b.id WHERE b.x = a.x",
+        "SELECT count(*) FROM (SELECT * FROM b WHERE id > 5) b WHERE b.x = a.x",
+        // Several rows, which is an error only for some.
+        "SELECT z FROM b WHERE b.x = a.x",
+        "SELECT 1 / (b.id - 20) FROM b WHERE b.id = a.id",
+        "SELECT b.id FROM b WHERE b.id = 10 / (a.id - 20)",
+        // Where the primary key finds the rows of each one faster.
+        "SELECT z FROM b WHERE b.id <= a.id - 2 ORDER BY id DESC LIMIT 1",
+        "SELECT sum(y) FROM b WHERE b.id BETWEEN a.id - 2 AND a.x",
+        // Without any `=`, or where it can't be separated.
+        "SELECT count(*) FROM b WHERE b.id < a.id",
+        "SELECT max(z) FROM b WHERE a.x > 20",
+        "SELECT count(*) FROM b JOIN t ON t.id = b.id AND b.x < a.x",
+        "SELECT count(*) FROM (SELECT * FROM b WHERE b.x = a.x) b",
+        "SELECT count(*) FROM b WHERE b.x = a.x AND EXISTS (SELECT 1 FROM t WHERE t.id = b.id)",
+        "SELECT count(*) FROM b WHERE b.x = a.x AND b.id > (SELECT min(id) FROM t WHERE id < a.id)",
+    ] {
+        for what in [
+            format!("({within})"),
+            format!("EXISTS ({within})"),
+            format!("'z1' IN (SELECT q::text FROM ({within}) q (q))"),
+            format!("('z' || a.id % 4) IN (SELECT z FROM b WHERE b.x = a.x AND EXISTS ({within}))"),
+        ] {
+            let each: Vec<_> = (0..ROWS)
+                .map(|id| client.run(&format!("SELECT {what} FROM a WHERE id = {id}")))
+                .collect();
+            let all = client.run(&format!("SELECT {what} FROM a ORDER BY id"));
+            match each.iter().find(|result| result.is_err()) {
+                Some(error) => assert_eq!(&all, error, "{what}"),
+                None => {
+                    let each: Vec<_> = each.into_iter().map(Result::unwrap).collect();
+                    assert_eq!(all, Ok(each.join(", ")), "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// Every place that names a long text gets a copy of it. Too many would end the whole process.
+#[test]
+fn a_long_value_of_the_row_around_a_subquery_counts_wherever_it_is() {
+    let mut client = Client::new();
+    client.ok("CREATE TABLE a (id int PRIMARY KEY, s text)");
+    let text = "x".repeat(512 << 10);
+    for id in 0..5 {
+        client.ok(&format!("INSERT INTO a VALUES ({id}, '{text}')"));
+    }
+    for (count, result) in [(10, Ok("0".to_string())), (5_000, Err("53200".into()))] {
+        let list = vec!["a.s"; count].join(", ");
+        for (rows, condition) in [("id = 0", ""), ("true", ""), ("true", "t.id = a.id AND ")] {
+            let within = format!("SELECT count(*) FROM t WHERE {condition}'y' IN ({list})");
+            let sql = format!("SELECT max(n) FROM (SELECT ({within}) n FROM a WHERE {rows}) x");
+            assert_eq!(client.run(&sql), result, "{count} {rows}");
+        }
+    }
+}
+
+/// It isn't shown if nobody needs the value, but it is kept until then.
+#[test]
+fn the_long_messages_of_failed_subqueries_count() {
+    let mut client = Client::new();
+    client.ok("CREATE TABLE a (id int PRIMARY KEY)");
+    let rows: Vec<_> = (0..200).map(|id| format!("({id})")).collect();
+    client.ok(&format!("INSERT INTO a VALUES {}", rows.join(", ")));
+    // 8 MiB.
+    let long = (0..19).fold("SELECT 'xxxxxxxxxxxxxxxx' s".to_string(), |query, _| {
+        format!("SELECT x.s || x.s s FROM ({query}) x")
+    });
+    let within = format!("SELECT (x.s || a.id)::int FROM ({long}) x");
+    for (rows, result) in [(5, Ok("5".to_string())), (200, Err("53200".into()))] {
+        let sql = format!(
+            "SELECT count(*) FROM a WHERE id < {rows} AND CASE WHEN id < 0 THEN ({within}) = 1 ELSE true END"
+        );
+        assert_eq!(client.run(&sql), result, "{rows}");
     }
 }
 
