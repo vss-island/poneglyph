@@ -406,17 +406,32 @@ impl Ledger {
         Ok(at)
     }
 
+    /// Like [`Self::snapshot`], but without the shards that have stopped. So those can have confirmed something
+    /// later. Fails only if none is left.
+    pub(crate) fn latest_known_clock(&self) -> Result<Time, Error> {
+        let (clocks, stopped) = self.collect_known(self.shard_count().shards(), None, self.clock());
+        match (clocks.into_values().max(), stopped.first()) {
+            (None, Some(shard)) => Err(self.unavailable(*shard)),
+            (latest, _) => Ok(latest.unwrap_or(Time::ZERO)),
+        }
+    }
+
     fn latest_clock(
         &self,
         shards: impl IntoIterator<Item = ShardId>,
         deadline: Option<Instant>,
     ) -> Result<Time, Error> {
-        let clocks = self.collect(shards, deadline, |shard, channel| {
+        let clocks = self.collect(shards, deadline, self.clock())?;
+        Ok(clocks.into_values().max().unwrap_or(Time::ZERO))
+    }
+
+    /// Asks a shard for its clock, for [`Self::collect`].
+    fn clock(&self) -> impl Fn(ShardId, Sender<(ShardId, Time)>) {
+        |shard, channel| {
             self.places().clock(shard, move |clock| {
                 let _ = channel.send((shard, clock));
             });
-        })?;
-        Ok(clocks.into_values().max().unwrap_or(Time::ZERO))
+        }
     }
 
     /// Where the logs of these shards end once they have every record up to a time. See
@@ -441,6 +456,20 @@ impl Ledger {
         deadline: Option<Instant>,
         ask: impl Fn(ShardId, Sender<(ShardId, T)>),
     ) -> Result<BTreeMap<ShardId, T>, Error> {
+        let (answers, waiting) = self.collect_known(shards, deadline, ask);
+        match waiting.first() {
+            Some(shard) => Err(self.unavailable(*shard)),
+            None => Ok(answers),
+        }
+    }
+
+    /// The same, but also returns the shards that gave no answer instead of failing.
+    fn collect_known<T>(
+        &self,
+        shards: impl IntoIterator<Item = ShardId>,
+        deadline: Option<Instant>,
+        ask: impl Fn(ShardId, Sender<(ShardId, T)>),
+    ) -> (BTreeMap<ShardId, T>, BTreeSet<ShardId>) {
         let (channel, replies) = channel();
         let mut waiting: BTreeSet<_> = shards.into_iter().collect();
         for shard in &waiting {
@@ -452,10 +481,7 @@ impl Ledger {
             waiting.remove(&shard);
             answers.insert(shard, answer);
         }
-        match waiting.first() {
-            Some(shard) => Err(self.unavailable(*shard)),
-            None => Ok(answers),
-        }
+        (answers, waiting)
     }
 
     fn read_failed(&self, shard: ShardId, failure: ReadFailure) -> Error {

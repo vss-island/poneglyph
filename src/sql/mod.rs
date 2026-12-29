@@ -104,7 +104,7 @@ impl Database {
     /// answer, unless one of the shards here has failed, because that doesn't get better.
     fn new(ledger: Ledger, has_other_nodes: bool) -> Result<Self, Error> {
         let catalog = loop {
-            match load_catalog(&ledger, None) {
+            match load_catalog(&ledger, None, has_other_nodes) {
                 // Without a cause, the shard has failed just now, and the next try says why.
                 Err(Error::Unavailable { shard, cause })
                     if cause.is_none() || !ledger.has_failed(shard) =>
@@ -171,9 +171,10 @@ impl Database {
         self.reload_catalog_at(None)
     }
 
-    /// Makes sure that the catalog has all tables from before now, by the clock that is ahead of all others.
+    /// Makes sure that the catalog has all tables from before now, by the clock that is ahead of all others. A
+    /// shard that has stopped doesn't count, or a deletion that needs a newer catalog would always fail.
     fn refresh_catalog(&self) -> Result<(), Error> {
-        self.reload_catalog_at(Some(self.ledger.snapshot()?))
+        self.reload_catalog_at(Some(self.ledger.latest_known_clock()?))
     }
 
     /// A time that a clock has reached, and a catalog with every table that can ever have a row from before it.
@@ -191,7 +192,7 @@ impl Database {
     }
 
     fn reload_catalog_at(&self, as_of: Option<Time>) -> Result<(), Error> {
-        let new = load_catalog(&self.ledger, as_of)?;
+        let new = load_catalog(&self.ledger, as_of, self.has_other_nodes)?;
         let mut catalog = self.catalog.write().unwrap_or_else(PoisonError::into_inner);
         // Another connection may have loaded a newer one in the meantime.
         if (new.changes, new.as_of) > (catalog.changes, catalog.as_of) {
@@ -201,12 +202,21 @@ impl Database {
     }
 }
 
-/// Loads all tables from before `as_of`, or from before now by the clock of the shard that has them. There
-/// can be later ones too.
-fn load_catalog(ledger: &Ledger, as_of: Option<Time>) -> Result<Catalog, Error> {
+/// Loads all tables from before `as_of`, or from before now. There can be later ones too.
+///
+/// Now is by the clock that is ahead of all others. After a restart, a shard refuses to delete rows for a
+/// catalog from before its last records. With other nodes it is by the clock of the shard that has the tables,
+/// because the others can be away.
+fn load_catalog(
+    ledger: &Ledger,
+    as_of: Option<Time>,
+    has_other_nodes: bool,
+) -> Result<Catalog, Error> {
     let as_of = match as_of {
         Some(as_of) => as_of,
-        None => ledger.catch_up_with(TABLES_SHARD)?,
+        None if has_other_nodes => ledger.catch_up_with(TABLES_SHARD)?,
+        // A shard that has failed must not keep the others from getting new tables.
+        None => ledger.latest_known_clock()?,
     };
     let tables = ledger.tables(Some(as_of), None)?;
     // A row must get a later time than the table that it is for, or a backup could end between them.
