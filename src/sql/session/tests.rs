@@ -2,6 +2,7 @@
 
 use futures::executor::block_on;
 
+use super::super::memory::Meter;
 use super::super::testing::{line, shop};
 use super::*;
 use crate::ledger::Ledger;
@@ -500,8 +501,9 @@ fn many_queries_can_read_each_other() {
             let first = from.split(' ').nth(1).map_or("n", |_| "a.n");
             sql += &format!(", x{i} AS (SELECT {first} FROM {from})");
         }
-        sql += " SELECT n FROM x97";
-        assert_eq!(client.ok(&sql), result);
+        assert_eq!(client.ok(&format!("{sql} SELECT n FROM x97")), result);
+        // Also if nobody reads the last one.
+        assert_eq!(client.ok(&format!("{sql} SELECT 5")), "5");
     }
 }
 
@@ -553,6 +555,56 @@ fn a_query_cannot_insert_more_than_a_transaction_can_have() {
     assert_eq!(client.ok("SELECT count(*) FROM a"), "4");
     client.ok(&format!("{copy} WHERE b.id = 0 AND c.id = 0"));
     assert_eq!(client.ok("SELECT count(*) FROM a"), "8");
+}
+
+/// What `ON CONFLICT` doesn't write needs no room in the transaction. But there has to be memory for it.
+#[test]
+fn rows_that_are_there_can_be_larger_than_a_transaction() {
+    let mut client = Client::new();
+    client.ok("CREATE TABLE a (id int PRIMARY KEY, x int UNIQUE, n int, s text)");
+    let text = "x".repeat(1 << 18);
+    let rows: Vec<_> = (0..4).map(|id| format!("({id}, {id}, 0, 'a')")).collect();
+    client.ok(&format!("INSERT INTO a VALUES {}", rows.join(", ")));
+    let rows: Vec<_> = (0..4)
+        .map(|id| format!("({id}, {id}, 0, '{text}')"))
+        .collect();
+    for new in [
+        format!("VALUES {}", rows.join(", ")),
+        format!("SELECT id, x, 0, '{text}' FROM a"),
+    ] {
+        let taken = client.session.db.join_memory.reserve(1023 << 20).unwrap();
+        for (action, n) in [("NOTHING", 0), ("UPDATE SET n = a.n + 1", 1)] {
+            let on = if n == 0 { "" } else { "(id)" };
+            let insert = format!("INSERT INTO a {new} ON CONFLICT {on} DO {action}");
+            assert_eq!(client.run(&insert), Err("53200".into()));
+        }
+        drop(taken);
+        for (action, n) in [("NOTHING", 0), ("UPDATE SET n = a.n + 1", 1)] {
+            let on = if n == 0 { "" } else { "(id)" };
+            client.ok(&format!("INSERT INTO a {new} ON CONFLICT {on} DO {action}"));
+            assert_eq!(client.ok("SELECT max(n), max(s) FROM a"), format!("{n} a"));
+        }
+        client.ok("UPDATE a SET n = 0");
+        let too_large =
+            format!("INSERT INTO a {new} ON CONFLICT (id) DO UPDATE SET s = excluded.s");
+        assert_eq!(client.run(&too_large), Err("54000".into()));
+    }
+}
+
+/// The query stops after a number of rows, which must not look like all of them.
+#[test]
+fn a_query_that_finds_too_many_rows_inserts_none() {
+    let mut client = Client::new();
+    client.ok("CREATE TABLE a (id int PRIMARY KEY, x int UNIQUE)");
+    let rows: Vec<_> = (0..40).map(|id| format!("({id}, {id})")).collect();
+    client.ok(&format!("INSERT INTO a VALUES {}", rows.join(", ")));
+    let from = "FROM a, a b, a c WHERE a.id >= 0";
+    for on in ["DO NOTHING", "(id) DO UPDATE SET x = 0 WHERE false"] {
+        let insert =
+            |more: &str| format!("INSERT INTO a SELECT a.id, a.x {from} {more} ON CONFLICT {on}");
+        assert_eq!(client.run(&insert("")), Err("54000".into()));
+        client.ok(&insert("AND c.id < 30"));
+    }
 }
 
 #[test]
@@ -689,6 +741,7 @@ fn new_rows_are_checked_against_their_columns() {
             &Value::Timestamptz(5),
             Vec::new(),
             &Answers::default(),
+            &mut Meter::default().reserve(0).unwrap(),
         );
         rows.map(|rows| rows.iter().map(|r| line(&r.values)).collect::<Vec<_>>())
             .map_err(|e| e.code.to_string())

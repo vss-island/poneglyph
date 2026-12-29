@@ -801,7 +801,7 @@ fn a_query_with_a_name_runs_once_if_it_has_to() {
             true,
         ),
         (
-            "WITH a AS (SELECT id FROM items), b AS (SELECT id FROM a) SELECT 1 FROM a",
+            "WITH a AS (SELECT id FROM items), b AS (SELECT id FROM a) SELECT 1 FROM a, b",
             true,
         ),
         ("WITH a AS (SELECT id FROM items) SELECT 1", false),
@@ -812,6 +812,28 @@ fn a_query_with_a_name_runs_once_if_it_has_to() {
         (
             "WITH a AS (SELECT id FROM items) SELECT 1 FROM public.items, a",
             false,
+        ),
+        // Only `a` itself is read, or not even that.
+        (
+            "WITH a AS MATERIALIZED (SELECT id FROM items), b AS (SELECT id FROM a) SELECT 1",
+            false,
+        ),
+        (
+            "WITH a AS (SELECT id FROM items), b AS (SELECT id FROM a) SELECT id FROM a",
+            false,
+        ),
+        // Another query has the same name.
+        (
+            "WITH a AS (SELECT id FROM items) SELECT 1 FROM a WHERE EXISTS (WITH a AS (SELECT 1) SELECT 1 FROM a, a b)",
+            false,
+        ),
+        (
+            "WITH a AS (SELECT id FROM items) SELECT 1 FROM a WHERE EXISTS (WITH a AS (SELECT 1 FROM a) SELECT 1 FROM a)",
+            true,
+        ),
+        (
+            "WITH a AS (SELECT id FROM items) SELECT 1 FROM a WHERE EXISTS (WITH b AS (SELECT 1 FROM a), a AS (SELECT 1) SELECT 1 FROM b)",
+            true,
         ),
         (
             "WITH a AS MATERIALIZED (SELECT id FROM items) SELECT id FROM a",

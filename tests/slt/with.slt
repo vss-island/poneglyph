@@ -413,3 +413,18 @@ SELECT id, owner, kind FROM accounts ORDER BY id
 16 eve NULL
 17 flo NULL
 40 gus NULL
+
+# A name that hides another one, and names that nobody reads
+
+query ?
+WITH x AS (SELECT id, 10 / (id - 1) AS n FROM accounts) SELECT n FROM x WHERE id = 3 AND EXISTS (WITH x AS (SELECT 1 AS q) SELECT q FROM x)
+----
+5
+
+query ?
+WITH x AS (SELECT id FROM accounts), y AS (SELECT a.id FROM x a, x b), z AS (SELECT id FROM y) SELECT 1
+----
+1
+
+statement error (42703)
+WITH x AS (SELECT id FROM accounts), y AS (SELECT nothing FROM x) SELECT 1

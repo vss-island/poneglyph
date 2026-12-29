@@ -3,7 +3,8 @@
 use super::catalog::{Table, encode_row};
 use super::error::SqlError;
 use super::ledger_error;
-use super::plan::Insert;
+use super::memory::{Reserved, size_of_values};
+use super::plan::{Insert, MAX_CHANGED, OnConflict};
 use super::select::subquery::Answers;
 use super::value::Value;
 use crate::shard::MAX_TRANSACTION;
@@ -18,15 +19,24 @@ pub(crate) struct NewRow {
     pub values: Vec<Value>,
 }
 
-/// `found` has the rows of the query of `INSERT … SELECT`.
+/// `found` has the rows of the query of `INSERT … SELECT`. What is kept of the new rows counts in `memory`, unless all
+/// of them have to fit into the transaction.
 pub(crate) fn rows(
     insert: &Insert,
     params: &[Value],
     now: &Value,
     found: Vec<Vec<Value>>,
     answers: &Answers,
+    memory: &mut Reserved,
 ) -> Result<Vec<NewRow>, SqlError> {
     let table = &insert.table;
+    let too_large = || ledger_error(Reject::TransactionTooLarge.into());
+    // The query stops there, so there may be more.
+    if found.len() > MAX_CHANGED {
+        return Err(too_large());
+    }
+    // With ON CONFLICT, those that are there already may not be written.
+    let writes_all = matches!(insert.on_conflict, OnConflict::Fail);
     let mut rows = Vec::new();
     // What their writes take at least.
     let mut size = 0;
@@ -40,10 +50,13 @@ pub(crate) fn rows(
             stored: encode_row(&values),
             values,
         };
-        size += row.key.key.len() + row.stored.len();
         // A query can find far more than there is memory for.
-        if size > MAX_TRANSACTION {
-            return Err(ledger_error(Reject::TransactionTooLarge.into()));
+        let stored = row.key.key.len() + row.stored.len();
+        size += stored;
+        if !writes_all {
+            memory.grow(size_of::<NewRow>() + stored + size_of_values(&row.values))?;
+        } else if size > MAX_TRANSACTION {
+            return Err(too_large());
         }
         rows.push(row);
         Ok(())

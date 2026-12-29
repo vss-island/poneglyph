@@ -90,7 +90,18 @@ pub(super) fn plan_with<'a>(
     let mut tables = tables.clone();
     let mut kept: Vec<With> = Vec::new();
     let mut names: Vec<String> = Vec::new();
-    for (index, cte) in with.cte_tables.iter().enumerate() {
+    // Only what is read itself counts as a reader, so this begins with the last.
+    let mut all_uses = vec![0; with.cte_tables.len()];
+    for (index, cte) in with.cte_tables.iter().enumerate().rev() {
+        let name = name_of(&cte.alias.name);
+        let later = with.cte_tables.iter().zip(&all_uses).skip(index + 1);
+        let later = later.filter(|(_, count)| **count > 0);
+        all_uses[index] = later
+            .map(|(cte, _)| uses(&*cte.query, &name))
+            .sum::<usize>()
+            + count(&name);
+    }
+    for (cte, uses) in with.cte_tables.iter().zip(all_uses) {
         let ast::TableAlias { columns, at, .. } = &cte.alias;
         if cte.from.is_some() || at.is_some() || columns.iter().any(|c| c.data_type.is_some()) {
             return Err(super::unsupported_clause(cte));
@@ -105,10 +116,10 @@ pub(super) fn plan_with<'a>(
         let columns = columns.iter().map(|c| name_of(&c.name)).collect();
         let mut query = Derived::new(name.clone(), select, columns)?;
 
-        let later = with.cte_tables[index + 1..].iter();
-        let uses = later.map(|cte| uses(&*cte.query, &name)).sum::<usize>() + count(&name);
         if uses == 0 {
-            continue; // Nobody would see its rows. It only had to be checked.
+            // Nobody would see its rows. It and the others that name it only have to be checked.
+            tables.with.push((name, Relation::Query(Arc::new(query))));
+            continue;
         }
         let select = &mut query.select;
         // The one that reads it can be in another query, where the row around it is another one, or run for many
@@ -139,18 +150,58 @@ pub(super) fn plan_with<'a>(
     Ok((tables, kept))
 }
 
-/// How often a part of a statement names a table, or more if some of these mean another one.
+/// How often a part of a statement names a table, without where a `WITH` within it gives the name to something else.
 pub(super) fn uses(part: &impl ast::Visit, name: &str) -> usize {
-    let mut count = 0;
-    let _ = ast::visit_relations(part, |found| {
-        if let Ok((None, found)) = split_name(found)
-            && found == name
+    let mut uses = Uses {
+        name,
+        count: 0,
+        hidden_by: Vec::new(),
+    };
+    let _ = part.visit(&mut uses);
+    uses.count
+}
+
+struct Uses<'a> {
+    name: &'a str,
+    count: usize,
+    /// For each query around this place, whether its `WITH` has the name.
+    hidden_by: Vec<bool>,
+}
+
+impl ast::Visitor for Uses<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &ast::Query) -> ControlFlow<()> {
+        let names = query.with.iter().flat_map(|with| &with.cte_tables);
+        let hides = |cte: &ast::Cte| name_of(&cte.alias.name) == self.name;
+        let first = names.clone().position(hides);
+        if let Some(first) = first
+            && !self.hidden_by.contains(&true)
         {
-            count += 1;
+            // These don't know the new one yet.
+            let before = names.take(first + 1);
+            self.count += before
+                .map(|cte| uses(&*cte.query, self.name))
+                .sum::<usize>();
         }
-        ControlFlow::<()>::Continue(())
-    });
-    count
+        self.hidden_by.push(first.is_some());
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
+        self.hidden_by.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_relation(&mut self, found: &ast::ObjectName) -> ControlFlow<()> {
+        if !self.hidden_by.contains(&true)
+            && let Ok((None, found)) = split_name(found)
+            && found == self.name
+        {
+            self.count += 1;
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 impl Select {

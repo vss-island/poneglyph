@@ -364,10 +364,13 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
   - A query that is read once does the same as in `FROM`, so this one only reads the entries of one account. One that is
     read more often, or has something random such as `uuidv7()`, runs once, and its rows are kept in memory. With
     `MATERIALIZED` that is always so. `NOT MATERIALIZED` changes nothing.
+  - A query that is kept, or that stands in `FROM`, runs as a whole. So a division by zero in one of its rows can also fail a
+    statement that wouldn't need that row, for example because of its `LIMIT`. Postgres may stop before that.
   - `WITH RECURSIVE` doesn't exist, and `INSERT`, `UPDATE` and `DELETE` can't stand in the parentheses.
 - **`INSERT … SELECT`** first runs the whole query, which doesn't see the new rows. `ON CONFLICT` and `RETURNING` work as with
   `VALUES`. What the query has read isn't checked again at the `COMMIT`, as for subqueries. The new rows have to fit into one
-  transaction, so copy a large table in parts.
+  transaction, and the query can't return more than 56,173 rows, also if `ON CONFLICT` would skip them. So copy a large
+  table in parts.
 - **`SELECT … FOR UPDATE`** is for one table, without `GROUP BY`. It makes nobody wait, not even another one for the
   same row. Instead, the `COMMIT` fails with the error 40001 if another transaction has changed or deleted a row that it
   returned. It says nothing about rows that it didn't find, so new ones can appear. `FOR SHARE` does the same.

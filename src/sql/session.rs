@@ -20,6 +20,7 @@ use super::change::{self, Found, MAX_WORK, OwnRow, OwnRows, Step, Version};
 use super::error::{SqlError, code};
 use super::expr::Expr;
 use super::insert::{self, NewRow};
+use super::memory::Reserved;
 use super::plan::{
     self, AlterPlan, Altered, Change, Conflict, Constraint, DropKind, DropPlan, IndexPlan, Insert,
     MAX_CHANGED, NewReference, NewUnique, OnConflict, OutputColumn, Plan, Returning, Select,
@@ -644,30 +645,32 @@ impl Session {
         tables.try_for_each(|table| self.check_readable(table))
     }
 
-    /// The rows of an INSERT, and the results of its subqueries.
+    /// The rows of an INSERT, the results of its subqueries, and the memory of the rows.
     fn new_rows(
         &mut self,
         insert: &Insert,
         params: &[Value],
         now: &Value,
-    ) -> Result<(Vec<NewRow>, Answers), SqlError> {
+    ) -> Result<(Vec<NewRow>, Answers, Reserved), SqlError> {
         let query = &insert.query;
+        let mut memory = self.db.join_memory.reserve(0)?;
         if insert.values.is_some() && query.subqueries.is_empty() {
             let answers = Answers::default();
-            let rows = insert::rows(insert, params, now, Vec::new(), &answers)?;
-            return Ok((rows, answers));
+            let rows = insert::rows(insert, params, now, Vec::new(), &answers, &mut memory)?;
+            return Ok((rows, answers, memory));
         }
         self.check_all_readable(query)?;
         let own = self.transaction.as_ref().map(|open| &open.own);
         let nothing = OwnRows::default();
         let own = own.unwrap_or(&nothing);
         let result = block_in_place(|| {
-            let memory = Some(&self.db.join_memory);
-            let output = select::run_with_answers(&self.db, query, params, now, memory, own)?;
+            let meter = Some(&self.db.join_memory);
+            let output = select::run_with_answers(&self.db, query, params, now, meter, own)?;
             // The new rows depend on what it has read.
             own.keep_looked_at();
-            let rows = insert::rows(insert, params, now, output.rows, &output.answers)?;
-            Ok((rows, output.answers))
+            let (found, answers) = (output.rows, output.answers);
+            let rows = insert::rows(insert, params, now, found, &answers, &mut memory)?;
+            Ok((rows, answers, memory))
         });
         if let Some(open) = &mut self.transaction {
             open.pin_kept();
@@ -1063,7 +1066,7 @@ impl Session {
             }
         };
         let now = self.now();
-        let (rows, answers) = self.new_rows(insert, params, &now)?;
+        let (rows, answers, _memory) = self.new_rows(insert, params, &now)?;
         let alone = self.transaction.is_none();
         if !alone && skips && insert.returning.is_some() {
             // The rows that will be skipped are only known at COMMIT.
@@ -1138,7 +1141,7 @@ impl Session {
         self.check_readable(&insert.table)?;
         let now = self.now();
         let alone = self.transaction.is_none();
-        let (rows, answers) = self.new_rows(insert, params, &now)?;
+        let (rows, answers, _memory) = self.new_rows(insert, params, &now)?;
         let started = Instant::now();
         loop {
             let open = self.transaction.get_or_insert_with(|| Open::new(true));
