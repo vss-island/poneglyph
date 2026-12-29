@@ -7,6 +7,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
+use super::scan::Keys;
 use crate::log::LogIdentity;
 use crate::storage::{Directory, StorageError, StoredFile};
 
@@ -423,6 +424,24 @@ impl Run {
     /// False if no entry has this filter key.
     pub fn may_contain(&self, filter_key: &[u8]) -> bool {
         self.filter.may_contain(Filter::hash(filter_key))
+    }
+
+    /// The size of the blocks that have no other keys than these.
+    pub fn bytes_in(&self, keys: &Keys) -> u64 {
+        let index = &self.index;
+        let first = match index.find(&keys.start) {
+            block if index.separator(block) >= &*keys.start => block,
+            block => block + 1,
+        };
+        // The keys of a block come before the separator of the next one. The last block has none, so it never counts.
+        let end = match index.find(&keys.end) {
+            block if index.separator(block) <= &*keys.end => block,
+            block => block.saturating_sub(1),
+        };
+        match first < end {
+            true => index.offsets[end] - index.offsets[first],
+            false => 0,
+        }
     }
 
     pub fn is_damaged(&self) -> bool {

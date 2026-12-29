@@ -30,6 +30,7 @@ use crate::cluster::Cluster;
 use crate::ledger::Ledger;
 use crate::numbers::{TableNumber, Time};
 use crate::record::TABLES_SHARD;
+use crate::state::changes;
 use crate::types::{Error, Reject, Transaction, Write};
 use catalog::{Catalog, Listing, Table, TableIndex};
 use error::{SqlError, code};
@@ -165,7 +166,7 @@ impl Database {
         }
     }
 
-    /// Must be called after a commit that made tables.
+    /// Must be called after a commit that made or dropped tables.
     fn reload_catalog(&self) -> Result<(), Error> {
         self.reload_catalog_at(None)
     }
@@ -193,7 +194,7 @@ impl Database {
         let new = load_catalog(&self.ledger, as_of)?;
         let mut catalog = self.catalog.write().unwrap_or_else(PoisonError::into_inner);
         // Another connection may have loaded a newer one in the meantime.
-        if (new.len(), new.as_of) > (catalog.len(), catalog.as_of) {
+        if (new.changes, new.as_of) > (catalog.changes, catalog.as_of) {
             *catalog = Arc::new(new);
         }
         Ok(())
@@ -210,12 +211,16 @@ fn load_catalog(ledger: &Ledger, as_of: Option<Time>) -> Result<Catalog, Error> 
     let tables = ledger.tables(Some(as_of), None)?;
     // A row must get a later time than the table that it is for, or a backup could end between them.
     ledger.catch_up_with(TABLES_SHARD)?;
-    let tables = tables.iter().zip(0..).map(|(t, number)| {
+    let changes = changes(&tables);
+    let tables = tables.iter().zip(0..);
+    let tables = tables.filter(|(table, _)| !table.is_dropped());
+    let tables = tables.map(|(t, number)| {
         Listing::decode(TableNumber::new(number), &t.name, &t.definition)
             .ok_or_else(|| Error::UnknownTableFormat(t.name.to_string()))
     });
     let tables = tables.collect::<Result<Vec<_>, _>>()?;
-    Catalog::of(tables, as_of).ok_or_else(|| Error::UnknownTableFormat("of an index".into()))
+    Catalog::of(tables, changes, as_of)
+        .ok_or_else(|| Error::UnknownTableFormat("of an index".into()))
 }
 
 /// Translates an error from committing. Errors about one write are translated by `session`, which
@@ -228,6 +233,8 @@ fn ledger_error(e: Error) -> SqlError {
             Reject::Missing(_) => code::REFERENCE,
             Reject::TransactionTooLarge => code::TOO_LARGE,
             Reject::ShardUnavailable(_) => code::UNAVAILABLE,
+            Reject::Dropped(_) => code::NO_TABLE,
+            Reject::TablesChanged(_) => code::SERIALIZATION,
             Reject::EmptyTransaction => code::INTERNAL,
         },
         Error::Unavailable { .. } => code::OUTCOME_UNKNOWN,
@@ -342,6 +349,8 @@ mod tests {
             (Reject::RowChanged(0).into(), code::SERIALIZATION),
             (Reject::Referenced(0).into(), code::SERIALIZATION),
             (Reject::Missing(0).into(), code::REFERENCE),
+            (Reject::Dropped(0).into(), code::NO_TABLE),
+            (Reject::TablesChanged(0).into(), code::SERIALIZATION),
             (Reject::TransactionTooLarge.into(), code::TOO_LARGE),
             (Reject::ShardUnavailable(shard).into(), code::UNAVAILABLE),
             (unavailable(None), code::OUTCOME_UNKNOWN),

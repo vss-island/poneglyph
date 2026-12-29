@@ -93,7 +93,7 @@ statement error (0A000)
 TRUNCATE t
 
 statement error (0A000)
-DROP TABLE t
+DROP VIEW t
 
 statement error (0A000)
 SAVEPOINT s

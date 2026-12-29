@@ -1,0 +1,106 @@
+# What DROP doesn't do yet, and names with a schema, because Postgres runs the other scripts in one of its own.
+statement ok
+CREATE TABLE parents (id int PRIMARY KEY)
+
+statement ok
+CREATE TABLE children (id int PRIMARY KEY, parent int REFERENCES parents)
+
+# The children would stay, without their foreign key.
+statement error (0A000)
+DROP TABLE parents CASCADE
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE new (id int PRIMARY KEY)
+
+statement error (0A000)
+DROP TABLE new
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE new (id int PRIMARY KEY)
+
+statement error (0A000)
+DROP TABLE IF EXISTS new
+
+statement ok
+ROLLBACK
+
+statement error (0A000)
+DROP TABLE other.parents
+
+statement ok
+DROP TABLE public.children, public.parents CASCADE
+
+statement ok
+CREATE TABLE parents (id int PRIMARY KEY)
+
+# The primary key has no index of its own.
+statement error (42704)
+DROP INDEX parents_pkey
+
+# What the same transaction has made can't depend on something that it drops.
+statement ok
+CREATE TABLE busy (id int PRIMARY KEY, a int, name text UNIQUE)
+
+statement ok
+BEGIN
+
+statement ok
+CREATE INDEX busy_a ON busy (a)
+
+statement error (0A000)
+DROP TABLE busy
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE lazy (id int PRIMARY KEY, busy int REFERENCES busy)
+
+statement error (0A000)
+DROP TABLE busy
+
+statement ok
+ROLLBACK
+
+# Also if it has dropped something else before.
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE parents
+
+statement ok
+CREATE TABLE lazy (id int PRIMARY KEY, busy int REFERENCES busy)
+
+statement error (0A000)
+DROP TABLE busy
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement count 1
+INSERT INTO busy VALUES (1, 1, 'one')
+
+statement ok
+DROP TABLE busy
+
+statement ok
+COMMIT
+
+statement error (42P01)
+SELECT * FROM busy

@@ -50,6 +50,20 @@ pub(crate) fn index_keys(index: TableNumber, range: &RowRange) -> Keys {
     keys_in(INDEX, index, range)
 }
 
+/// Everything about a table or an index.
+pub(crate) fn all_keys(number: TableNumber) -> [Keys; 2] {
+    [ROW, INDEX].map(|tag| Keys::with_prefix(&key(tag, number.get().to_be_bytes())))
+}
+
+/// The number of the table of a row or the index of an entry.
+#[cfg(test)]
+pub(crate) fn number_of(key: &[u8]) -> Option<TableNumber> {
+    let number = key.get(1..5).filter(|_| matches!(key[0], ROW | INDEX))?;
+    Some(TableNumber::new(u32::from_be_bytes(
+        number.try_into().ok()?,
+    )))
+}
+
 /// Whether this is an entry of an index.
 #[cfg(test)]
 pub(crate) fn is_of_index(key: &[u8]) -> bool {

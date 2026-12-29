@@ -91,6 +91,14 @@
 //! than what the row has already, the state also changes what the row was in between. No read has seen
 //! that yet, see [`State::latest_time`].
 //!
+//! # Dropped tables
+//!
+//! A drop is one transaction with a [`Write::DropTables`] for every shard, so a table is gone everywhere or nowhere.
+//! While it is undecided, whatever comes for the table waits, and afterwards it is refused for ever, because each shard
+//! keeps the numbers of all that was dropped. The drop itself doesn't wait for holds that were there before. If their
+//! transactions are posted later, they do nothing to the table. Shard 0 knows all tables, and refuses the drop if others
+//! were made or dropped since the client looked for what depends on them.
+//!
 //! # Reads
 //!
 //! A client can have its answer before a participant has heard the decision. So a read first waits

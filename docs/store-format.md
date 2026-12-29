@@ -45,13 +45,15 @@ The state outside the runs is:
 
 - the highest ceiling in the log, or 0 (8)
 - the end of the highest range of attempts in the log, or 0 (8)
-- the tables: a count (4), then for each its name and definition as in the log, and its time (8)
+- the tables: a count (4), then for each its name and definition as in the log, and the time when it was made (8). If it
+  was dropped, name and definition are empty
 - the undecided transactions of which the log has a hold: a count (4), then for each its attempt (10),
   the number of participants (2), the participants (2 each), the time when the coordinator started it
   (8), the time when this shard held it (8), and its writes as in the log
-- the indexes, unless there is none: a count (4), then for each its number (4), its table (4), the number of
+- the indexes, unless there is none and nothing was dropped: a count (4), then for each its number (4), its table (4), the number of
   columns (2), their positions (2 each), the time from which on it can be used (8), and 1 (1) if it has all entries. If
   it hasn't, 0 (1), length (4) and the first key of the table whose row may have no entry yet
+- the numbers of all tables and indexes that were dropped, unless there is none: a count (4), then the numbers (4 each)
 
 ## Run
 
@@ -91,8 +93,13 @@ The filter has the keys of rows, and not those of entries of an index.
 If several runs have the same key, the newest one counts. Rows are written again when SQL changes them. A deleted row is an entry without a
 value, until no older run is left that could have the row. Everything else is written once.
 
+What dropped tables and indexes had is left out of every new run. It can stay in the old ones, and nobody asks for it.
+
 ## Levels
 
 Four neighbouring runs of the same level are merged into one. It goes to the next level, unless it is
 still small enough for this one. Only neighbours are merged, so that each run covers one stretch of
 the log.
+
+If a quarter or more of a run is left over from dropped tables and indexes, it is written again without that, and
+keeps its place and level.

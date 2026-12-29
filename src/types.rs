@@ -95,6 +95,17 @@ pub(crate) enum Write {
     CreateTable {
         name: Arc<str>,
         definition: Arc<[u8]>,
+        /// The numbers of the tables that the definition is about, except for new ones. Fails if one of them
+        /// has been dropped.
+        needs: Vec<TableNumber>,
+    },
+    /// Drops tables and indexes on one shard. A transaction must do that on all shards.
+    DropTables {
+        shard: ShardId,
+        numbers: Vec<TableNumber>,
+        /// How often the list of tables had changed when the client looked for what depends on them. Shard 0 fails if it
+        /// has changed since.
+        changes: u64,
     },
     /// Tells one shard that there is an index. It must be in the list of tables already, because its number comes
     /// from there.
@@ -105,6 +116,16 @@ pub(crate) enum Write {
         /// Their positions.
         columns: Arc<[u16]>,
     },
+}
+
+impl Write {
+    /// Whether it changes the list of tables, or what a shard knows of it.
+    pub fn is_about_tables(&self) -> bool {
+        matches!(
+            self,
+            Self::CreateTable { .. } | Self::DropTables { .. } | Self::BuildIndex { .. }
+        )
+    }
 }
 
 /// What the [`Write::Update`]s of a transaction do. Many rows can share a step.
@@ -173,6 +194,10 @@ pub enum Reject {
     /// Another row may refer to the one that the change with this index deletes, and was made after the
     /// client has looked for such rows.
     Referenced(usize),
+    /// The table that the change with this index is about has been dropped.
+    Dropped(usize),
+    /// The list of tables has changed since the client has read it for the change with this index.
+    TablesChanged(usize),
     EmptyTransaction,
     TransactionTooLarge,
     /// A shard that the transaction needs has stopped, so it was called off.
@@ -191,6 +216,10 @@ impl fmt::Display for Reject {
                 f,
                 "another row may refer to that of change {index} in the meantime"
             ),
+            Self::Dropped(index) => write!(f, "the table of change {index} was dropped"),
+            Self::TablesChanged(index) => {
+                write!(f, "other tables were made or dropped before change {index}")
+            }
             Self::EmptyTransaction => write!(f, "the transaction is empty"),
             Self::TransactionTooLarge => write!(f, "the transaction is too large"),
             Self::ShardUnavailable(s) => write!(f, "shard {} is unavailable", s.0),

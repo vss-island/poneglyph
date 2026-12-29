@@ -1,0 +1,58 @@
+//! `DROP TABLE` and `DROP INDEX`.
+
+use sqlparser::ast::{ObjectType, Statement as Sql};
+
+use super::Plan;
+use crate::sql::bind::split_name;
+use crate::sql::error::SqlError;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DropKind {
+    Table,
+    Index,
+}
+
+/// Tables or indexes to drop. Whether they are there is only looked up when the statement runs.
+#[derive(Clone, Debug)]
+pub(crate) struct DropPlan {
+    pub kind: DropKind,
+    pub names: Vec<String>,
+    pub if_exists: bool,
+    /// Also drops what depends on them.
+    pub cascade: bool,
+}
+
+pub(super) fn plan_drop(sql: &Sql) -> Result<Plan, SqlError> {
+    let Sql::Drop {
+        object_type,
+        if_exists,
+        names,
+        cascade,
+        restrict: _,
+        purge,
+        temporary,
+        table,
+    } = sql
+    else {
+        unreachable!("this is only for DROP");
+    };
+    let kind = match object_type {
+        ObjectType::Table => DropKind::Table,
+        ObjectType::Index => DropKind::Index,
+        other => return Err(SqlError::unsupported(format!("DROP {other}"))),
+    };
+    if *purge || *temporary || table.is_some() {
+        return Err(super::unsupported_clause(sql));
+    }
+    let names = names.iter().map(|name| match split_name(name)? {
+        (None, name) => Ok(name),
+        (Some(schema), name) if schema == "public" => Ok(name),
+        _ => Err(SqlError::unsupported("a schema other than public")),
+    });
+    Ok(Plan::Drop(DropPlan {
+        kind,
+        names: names.collect::<Result<_, _>>()?,
+        if_exists: *if_exists,
+        cascade: *cascade,
+    }))
+}
