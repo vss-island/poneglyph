@@ -17,6 +17,12 @@ use crate::sql::plan::{Joined, Subquery, SubqueryKind};
 const MAX_ALONE: usize = 3;
 /// With more values than this, a [`Batch`] doesn't tell the shards which ones it looks for.
 const MAX_KEYS: usize = if cfg!(test) { 20 } else { 10_000 };
+/// Up to this many lists of values, a subquery also runs for each by itself if that finds its rows faster than
+/// a [`Batch`] could, see [`finds_faster_alone`].
+const MAX_FINDING: usize = if cfg!(test) { 5 } else { 100 };
+/// If that is so for more lists, each of them can still have this many rows in a [`Batch`]. To look at more takes
+/// longer than to find the right ones in the table.
+const MAX_LOOKED_AT: usize = if cfg!(test) { 20 } else { 2_000 };
 /// Nobody can stop a query that takes for ever.
 const MAX_TIME: Duration = Duration::from_secs(300);
 
@@ -119,7 +125,10 @@ pub(super) fn run(
 /// Takes the conditions with subqueries out of joins where they can as well be checked afterwards. There are no
 /// others, see `plan_from`.
 fn hoist(joined: &mut Joined, conditions: &mut Vec<Expr>) {
-    let Joined::Join { left, on, .. } = joined else {
+    let Joined::Join {
+        left, right, on, ..
+    } = joined
+    else {
         return;
     };
     let on_both = on.take().into_iter().flat_map(Expr::conditions);
@@ -127,6 +136,8 @@ fn hoist(joined: &mut Joined, conditions: &mut Vec<Expr>) {
     *on = Expr::all(alone);
     conditions.extend(dependent);
     hoist(left, conditions);
+    // With `FROM a, b JOIN c`, this is the second join.
+    hoist(right, conditions);
 }
 
 /// What a grouping computes for every row.
@@ -362,13 +373,18 @@ impl<'a> Run<'a> {
         let Subquery { select, kind, .. } = &dependent.query;
         if args.len() > MAX_ALONE
             && !dependent.is_random
-            && let Some(batch) = Batch::of(select, *kind)
+            && let Some(mut batch) = Batch::of(select, *kind)
+            && {
+                batch.is_slow_to_find = finds_faster_alone(self.db, select, args)?;
+                !batch.is_slow_to_find || args.len() > MAX_FINDING
+            }
         {
             match batch.run(self.db, args, (self.own, self.reading, self.started)) {
-                Ok((answers, memory)) => {
+                Ok(Some((answers, memory))) => {
                     self.memory.add(memory);
                     return Ok(answers);
                 }
+                Ok(None) => {}
                 // It fails for more values than the rows need, or needs too much memory at once.
                 Err(e)
                     if is_of_values(&e)
@@ -386,6 +402,9 @@ impl<'a> Run<'a> {
                 // It has reserved more than it uses, and there can be many of them.
                 memory.shrink_to(usize::MAX);
                 self.memory.add(memory);
+            }
+            if let Answer::Failed(_) = answer {
+                self.memory.grow(answer.size())?;
             }
             answers.push(answer);
         }
@@ -423,9 +442,14 @@ impl<'a> Run<'a> {
         rows.drain(..bounds.offset.min(rows.len()));
         rows.truncate(bounds.limit.unwrap_or(usize::MAX));
         let mut result = vec![Vec::with_capacity(output.len()); rows.len()];
+        let mut sizes = vec![0; rows.len()];
         for e in &output {
             let values = self.values(e, &rows)?;
-            for (row, value) in result.iter_mut().zip(values) {
+            for ((row, size), value) in result.iter_mut().zip(&mut sizes).zip(values) {
+                if let Value::Text(text) = &value {
+                    *size += text.len();
+                }
+                check_row_size(*size)?;
                 row.push(value);
             }
         }
@@ -466,6 +490,31 @@ fn needs_outer(select: &mut Select) -> bool {
     found
 }
 
+/// Whether an index or the primary key finds fewer rows of a subquery's table when it runs for one list of
+/// values, because of conditions other than `=` or its order. The last price before a day is an example.
+fn finds_faster_alone(db: &Database, select: &Select, args: &[Values]) -> Result<bool, SqlError> {
+    let [Relation::Table(table)] = &select.tables[..] else {
+        return Ok(false);
+    };
+    // Nothing is found by null, so that says nothing about the others.
+    let Some(args) = args.iter().find(|args| !args.iter().any(Value::is_null)) else {
+        return Ok(false);
+    };
+    let mut alone = select.clone();
+    let _filled = fill(db, &mut alone, args)?;
+    let mut by_key = select.clone();
+    let conditions = by_key.filter.take().into_iter().flat_map(Expr::conditions);
+    by_key.filter = Expr::all(conditions.filter(|e| {
+        matches!(e, Expr::Compare(CompareOp::Equal, ..)) || !e.has(|e| matches!(e, Expr::Outer(_)))
+    }));
+    let _filled = fill(db, &mut by_key, args)?;
+    // The number doesn't matter here, only whether there is one.
+    let needed = select.limit.as_ref().map(|_| 1);
+    let alone = choose_places(table, &alone, needed, None);
+    let by_key = choose_places(table, &by_key, None, None);
+    Ok(alone.accesses != by_key.accesses || alone.direction.is_some())
+}
+
 /// Gives numbers to the columns that expressions need.
 struct Columns {
     /// The number of the first.
@@ -502,6 +551,8 @@ struct Batch {
     rest: Select,
     /// Whether [`Batch::rows`] has the aggregates already, so that there is one row for each key.
     is_grouped: bool,
+    /// See [`finds_faster_alone`].
+    is_slow_to_find: bool,
     kind: SubqueryKind,
 }
 
@@ -596,6 +647,7 @@ impl Batch {
                 keys,
                 rest,
                 is_grouped,
+                is_slow_to_find: false,
                 kind,
             });
         }
@@ -646,17 +698,18 @@ impl Batch {
             keys,
             rest,
             is_grouped,
+            is_slow_to_find: false,
             kind,
         })
     }
 
-    /// Returns a result for each of these lists of values.
+    /// Returns a result for each of these lists of values. `None` if it is faster to run for each.
     fn run(
         mut self,
         db: &Database,
         args: &[Values],
         (own, reading, started): (&OwnRows, Reading, Instant),
-    ) -> Result<(Vec<Answer>, Reserved), SqlError> {
+    ) -> Result<Option<(Vec<Answer>, Reserved)>, SqlError> {
         let mut memory = db.join_memory.reserve(0)?;
         let mut keys = Vec::with_capacity(args.len());
         for args in args {
@@ -666,7 +719,8 @@ impl Batch {
                 e.eval(&no_columns)
             });
             let key = key.collect::<Result<Values, _>>()?;
-            memory.grow(size_of_values(&key))?;
+            // The shards may get a copy.
+            memory.grow(2 * size_of_values(&key))?;
             keys.push(key);
         }
         if args.len() <= MAX_KEYS {
@@ -702,6 +756,12 @@ impl Batch {
             memory.grow(4 * size_of::<Values>() + size_of_values(&[]))?;
             found.entry(row).or_default().push(rest);
         }
+        if self.is_slow_to_find {
+            let looked_at = keys.iter().filter_map(|key| found.get(key)).map(Vec::len);
+            if looked_at.sum::<usize>() / args.len() > MAX_LOOKED_AT {
+                return Ok(None);
+            }
+        }
         let mut answers = Vec::with_capacity(args.len());
         for (args, key) in args.iter().zip(keys) {
             check_time(started)?;
@@ -714,6 +774,6 @@ impl Batch {
             memory.grow(answer.size())?;
             answers.push(answer);
         }
-        Ok((answers, memory))
+        Ok(Some((answers, memory)))
     }
 }

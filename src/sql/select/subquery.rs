@@ -49,7 +49,8 @@ impl Answer {
                     .map(|v| 2 * size_of_values(std::slice::from_ref(v)))
                     .sum()
             }
-            Self::Failed(_) => size_of::<SqlError>(),
+            // It can name a long text.
+            Self::Failed(e) => size_of::<SqlError>() + e.message.len(),
         };
         size_of::<Self>() + elsewhere
     }

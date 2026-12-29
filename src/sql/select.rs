@@ -38,7 +38,7 @@ use access::{Access, Choice, MAX_ACCESSES, choose_places, key_cells};
 pub(super) use access::{Lookup, can_look_up, cost};
 pub(crate) use part::PartResult;
 pub(super) use part::{Part, Progress};
-use part::{merge, merge_counted, sort};
+use part::{check_row_size, merge, merge_counted, sort};
 pub(crate) use scan::{ReadAt, Running, Scan};
 pub(super) use subquery::answer;
 use subquery::{Answers, answer_alone};

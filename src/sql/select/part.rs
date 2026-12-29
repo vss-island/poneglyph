@@ -203,13 +203,19 @@ fn compute(exprs: &[Expr], row: Row) -> Result<Vec<Value>, SqlError> {
         if let Value::Text(text) = &value {
             size += text.len();
         }
-        if size > MAX_ROW {
-            let message = format!("a row can't have more than {} MiB", MAX_ROW >> 20);
-            return Err(SqlError::new(code::TOO_LARGE, message));
-        }
+        check_row_size(size)?;
         Ok(value)
     });
     values.collect()
+}
+
+/// Refuses a computed row with that many bytes of text if they are too many.
+pub(super) fn check_row_size(size: usize) -> Result<(), SqlError> {
+    if size <= MAX_ROW {
+        return Ok(());
+    }
+    let message = format!("a row can't have more than {} MiB", MAX_ROW >> 20);
+    Err(SqlError::new(code::TOO_LARGE, message))
 }
 
 fn sortable(select: &Select, row: Row) -> Result<Sortable, SqlError> {

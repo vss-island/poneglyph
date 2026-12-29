@@ -407,6 +407,9 @@ fn a_subquery_for_each_row_has_the_same_result_for_many_rows() {
         "SELECT z FROM b WHERE b.x = a.x",
         "SELECT 1 / (b.id - 20) FROM b WHERE b.id = a.id",
         "SELECT b.id FROM b WHERE b.id = 10 / (a.id - 20)",
+        // Where the primary key finds the rows of each one faster.
+        "SELECT z FROM b WHERE b.id <= a.id - 2 ORDER BY id DESC LIMIT 1",
+        "SELECT sum(y) FROM b WHERE b.id BETWEEN a.id - 2 AND a.x",
         // Without any `=`, or where it can't be separated.
         "SELECT count(*) FROM b WHERE b.id < a.id",
         "SELECT max(z) FROM b WHERE a.x > 20",
@@ -452,6 +455,26 @@ fn a_long_value_of_the_row_around_a_subquery_counts_wherever_it_is() {
             let sql = format!("SELECT max(n) FROM (SELECT ({within}) n FROM a WHERE {rows}) x");
             assert_eq!(client.run(&sql), result, "{count} {rows}");
         }
+    }
+}
+
+/// It isn't shown if nobody needs the value, but it is kept until then.
+#[test]
+fn the_long_messages_of_failed_subqueries_count() {
+    let mut client = Client::new();
+    client.ok("CREATE TABLE a (id int PRIMARY KEY)");
+    let rows: Vec<_> = (0..200).map(|id| format!("({id})")).collect();
+    client.ok(&format!("INSERT INTO a VALUES {}", rows.join(", ")));
+    // 8 MiB.
+    let long = (0..19).fold("SELECT 'xxxxxxxxxxxxxxxx' s".to_string(), |query, _| {
+        format!("SELECT x.s || x.s s FROM ({query}) x")
+    });
+    let within = format!("SELECT (x.s || a.id)::int FROM ({long}) x");
+    for (rows, result) in [(5, Ok("5".to_string())), (200, Err("53200".into()))] {
+        let sql = format!(
+            "SELECT count(*) FROM a WHERE id < {rows} AND CASE WHEN id < 0 THEN ({within}) = 1 ELSE true END"
+        );
+        assert_eq!(client.run(&sql), result, "{rows}");
     }
 }
 

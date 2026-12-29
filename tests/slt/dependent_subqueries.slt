@@ -438,6 +438,17 @@ SELECT a.id, e.id, b.id FROM accounts a JOIN entries e ON e.account = a.id AND e
 6 3 NULL
 7 1 NULL
 
+# The second item in FROM is a join itself.
+query ?
+SELECT x.id, a.id, e.id FROM accounts x, accounts a JOIN entries e ON e.account = a.id AND e.id = (SELECT max(id) FROM entries y WHERE y.account = e.account) WHERE x.id < 3 AND a.id < 4 ORDER BY 1, 2
+----
+1 1 2
+1 2 1
+1 3 2
+2 1 2
+2 2 1
+2 3 2
+
 query ?
 SELECT id, (SELECT count(*) FROM entries e JOIN accounts b ON b.id = e.account WHERE b.owner = a.owner) FROM accounts a ORDER BY id
 ----

@@ -342,13 +342,15 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
     of the values that it uses. For up to 3 of these, it runs for each. For more, it reads its tables only once, and looks
     up up to 10,000 values by the primary key or an index. That needs memory for what it reads, or only for the sums if all
     it does with the columns around it is to compare them by `=`.
+  - It also runs for each of these lists if the primary key or an index finds the rows of each one faster by its order or by
+    a condition other than `=`, as for the last price before a day.
   - It still runs for each of these lists if there isn't enough memory for that, if it has another such subquery within
     it, or if a query in its `FROM` or the `ON` of a join in it uses these columns. That can take long if it has to read
-    many rows every time. After 5 minutes it fails.
+    many rows every time. After 5 minutes it fails, but it only looks at the clock between two runs.
   - An `UPDATE` or `DELETE` with such a subquery only fits the version of the row that it has seen. If another
     transaction has changed that row, the `COMMIT` fails with the error 40001.
   - Such a subquery can't stand in `RETURNING`, in `ON CONFLICT`, or in the `ON` of an outer join, and an aggregate function
-    in it can't be about columns of the query around it alone.
+    in it can't be about columns of the query around it alone. `(SELECT accounts.*)` can't name a table of the query around it.
   - `WHERE id IN (SELECT …)` looks up up to 10,000 values by the primary key or an index. With more, it reads every row.
   - In `SELECT * FROM (SELECT account, sum(amount) FROM entries GROUP BY account) AS totals WHERE account = 7`, only the
     entries of one account are read. That works for columns that the inner query shows as they are, if it has no `LIMIT`.
