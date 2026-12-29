@@ -1491,8 +1491,8 @@ fn a_race_that_on_conflict_loses_can_be_run_again() {
         let insert = format!("INSERT INTO u VALUES (1, 1) ON CONFLICT ({on})");
         client.ok(&format!("BEGIN; SAVEPOINT a; {insert} DO NOTHING"));
         other.ok(&format!("INSERT INTO u VALUES {taken}"));
-        let update = format!("{insert} DO UPDATE SET n = u.n");
-        assert_eq!(client.run(&update), Err("40001".into()), "{on}");
+        let update = "UPDATE u SET n = 2 WHERE id = 1; UPDATE u SET n = 1 WHERE id = 1";
+        assert_eq!(client.run(update), Err("40001".into()), "{on}");
         // An INSERT that expects the row to be new isn't right the next time either.
         client.ok("ROLLBACK TO a");
         let insert = "INSERT INTO u VALUES (1, 1)";
