@@ -27,11 +27,26 @@ pub enum Type {
     Uuid,
     Timestamptz,
     Date,
-    /// Only in queries. No column of a table can have one.
+    /// The number of a table, a type or something else in the system tables. Like all that follow, only in queries: no
+    /// column of a table can have one. The values are `Int`.
+    Oid,
+    /// The same, but shown and written as a name.
+    Named(Named),
     Array(Element),
 }
 
-/// The type of what is in an array, by its place in [`Type::ALL`].
+/// What the number of a [`Type::Named`] is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Named {
+    /// `regclass`, which is a table or an index.
+    Relation,
+    /// `regtype`
+    Type,
+    /// `regnamespace`
+    Schema,
+}
+
+/// The type of what is in an array, by its place in [`Type::ELEMENTS`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "u8")]
 pub struct Element(u8);
@@ -40,14 +55,14 @@ impl TryFrom<u8> for Element {
     type Error = &'static str;
 
     fn try_from(index: u8) -> Result<Self, Self::Error> {
-        let is_known = usize::from(index) < Type::ALL.len();
+        let is_known = usize::from(index) < Type::ELEMENTS.len();
         is_known.then_some(Self(index)).ok_or("not a type")
     }
 }
 
 impl Element {
     pub(crate) fn ty(self) -> Type {
-        Type::ALL[usize::from(self.0)]
+        Type::ELEMENTS[usize::from(self.0)]
     }
 }
 
@@ -65,6 +80,20 @@ impl Type {
         Self::Date,
     ];
 
+    /// Those that the items of an array can have.
+    pub(crate) const ELEMENTS: [Self; 10] = [
+        Self::Bool,
+        Self::Int2,
+        Self::Int4,
+        Self::Int8,
+        Self::Numeric,
+        Self::Text,
+        Self::Uuid,
+        Self::Timestamptz,
+        Self::Date,
+        Self::Oid,
+    ];
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Bool => "boolean",
@@ -76,6 +105,10 @@ impl Type {
             Self::Uuid => "uuid",
             Self::Timestamptz => "timestamp with time zone",
             Self::Date => "date",
+            Self::Oid => "oid",
+            Self::Named(Named::Relation) => "regclass",
+            Self::Named(Named::Type) => "regtype",
+            Self::Named(Named::Schema) => "regnamespace",
             Self::Array(element) => match element.ty() {
                 Self::Bool => "boolean[]",
                 Self::Int2 => "smallint[]",
@@ -86,7 +119,8 @@ impl Type {
                 Self::Uuid => "uuid[]",
                 Self::Timestamptz => "timestamp with time zone[]",
                 Self::Date => "date[]",
-                Self::Array(_) => unreachable!("an array has no arrays in it"),
+                Self::Oid => "oid[]",
+                Self::Named(_) | Self::Array(_) => unreachable!("no array has these in it"),
             },
         }
     }
@@ -103,6 +137,10 @@ impl Type {
             Self::Uuid => (2950, 2951),
             Self::Timestamptz => (1184, 1185),
             Self::Date => (1082, 1182),
+            Self::Oid => (26, 1028),
+            Self::Named(Named::Relation) => (2205, 2210),
+            Self::Named(Named::Type) => (2206, 2211),
+            Self::Named(Named::Schema) => (4089, 4090),
             Self::Array(_) => (0, 0),
         }
     }
@@ -116,13 +154,14 @@ impl Type {
     }
 
     pub(crate) fn from_oid(oid: u32) -> Option<Self> {
-        // Other types of Postgres for text: varchar, char and name.
+        // Other types of Postgres for text: varchar, char, name and "char".
         match oid {
-            1043 | 1042 | 19 => return Some(Self::Text),
-            1015 | 1014 | 1003 => return Self::Text.array(),
+            1043 | 1042 | 19 | 18 => return Some(Self::Text),
+            1015 | 1014 | 1003 | 1002 => return Self::Text.array(),
             _ => {}
         }
-        let mut types = Self::ALL.into_iter();
+        let named = [Named::Relation, Named::Type, Named::Schema].map(Self::Named);
+        let mut types = Self::ELEMENTS.into_iter().chain(named);
         types.find_map(|ty| match ty.numbers() {
             (own, _) if own == oid => Some(ty),
             (_, array) if array == oid => ty.array(),
@@ -132,7 +171,7 @@ impl Type {
 
     /// The type of arrays of this one, or `None` if it is an array itself.
     pub(crate) fn array(self) -> Option<Self> {
-        let index = Self::ALL.iter().position(|ty| *ty == self)?;
+        let index = Self::ELEMENTS.iter().position(|ty| *ty == self)?;
         Some(Self::Array(Element(index as u8)))
     }
 
@@ -155,6 +194,11 @@ impl Type {
 
     pub(crate) fn is_number(self) -> bool {
         self.is_integer() || self == Self::Numeric
+    }
+
+    /// Whether it is a number in the system tables.
+    pub(crate) fn is_oid(self) -> bool {
+        matches!(self, Self::Oid | Self::Named(_))
     }
 
     /// The lowest and highest number of an integer type.
@@ -260,6 +304,23 @@ impl Value {
                 let n = trimmed.parse().map_err(|_| out_of_range(ty))?;
                 integer(n, ty)?
             }
+            // Names are looked up by the functions in `system.rs`.
+            // Postgres takes the bits.
+            Type::Oid
+                if trimmed.starts_with('-')
+                    && trimmed[1..].bytes().all(|b| b.is_ascii_digit())
+                    && trimmed.len() > 1 =>
+            {
+                let n = trimmed.parse::<i32>().map_err(|_| out_of_range(ty))?;
+                Self::Int((n as u32).into())
+            }
+            Type::Oid | Type::Named(_) => match trimmed.parse::<u32>() {
+                Ok(n) => Self::Int(n.into()),
+                Err(_) if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) => {
+                    return Err(out_of_range(ty));
+                }
+                Err(_) => return Err(invalid()),
+            },
             Type::Numeric => Self::Numeric(parse_numeric(trimmed).ok_or_else(invalid)??),
             // The library also knows a form that starts with `urn:uuid:`, but Postgres doesn't.
             Type::Uuid if trimmed.starts_with(['u', 'U']) => return Err(invalid()),
@@ -295,8 +356,16 @@ impl Value {
             (value, _) if from == to => value,
             (Self::Int(n), Type::Numeric) => Self::Numeric(n.into()),
             (Self::Int(n), Type::Bool) if from == Type::Int4 => Self::Bool(n != 0),
+            // Postgres only looks at the bits here.
+            (Self::Int(n), Type::Int4) if from.is_oid() => Self::Int((n as i32).into()),
             (Self::Int(n), to) if to.is_integer() => integer(n, to)?,
             (Self::Bool(b), Type::Int4) => Self::Int(b.into()),
+            (Self::Int(n), to) if to.is_oid() => match u32::try_from(n) {
+                Ok(n) => Self::Int(n.into()),
+                // Postgres takes the bits of a smaller number.
+                Err(_) if from != Type::Int8 && n < 0 => Self::Int(n + (1 << 32)),
+                Err(_) => return Err(out_of_range(to)),
+            },
             (Self::Numeric(n), to) if to.is_integer() => {
                 let n = n.with_scale_round(0, RoundingMode::HalfUp);
                 integer(n.to_i64().ok_or_else(|| out_of_range(to))?, to)?
@@ -332,6 +401,8 @@ impl Value {
             || from == Type::Text
             || to == Type::Text
             || from.is_number() && to.is_number()
+            || from.is_oid() && (to.is_oid() || matches!(to, Type::Int4 | Type::Int8))
+            || from.is_integer() && to.is_oid()
             || matches!(
                 (from, to),
                 (Type::Int4, Type::Bool)
@@ -349,6 +420,7 @@ impl Value {
             Self::Int(n) => match ty {
                 Type::Int2 => out.extend((*n as i16).to_be_bytes()),
                 Type::Int4 => out.extend((*n as i32).to_be_bytes()),
+                ty if ty.is_oid() => out.extend((*n as u32).to_be_bytes()),
                 _ => out.extend(n.to_be_bytes()),
             },
             Self::Numeric(n) => numeric_to_binary(n, out),
@@ -395,6 +467,10 @@ impl Value {
                 .try_into()
                 .ok()
                 .map(|b| Self::Int(i32::from_be_bytes(b).into())),
+            Type::Oid | Type::Named(_) => bytes
+                .try_into()
+                .ok()
+                .map(|b| Self::Int(u32::from_be_bytes(b).into())),
             Type::Int8 => bytes
                 .try_into()
                 .ok()

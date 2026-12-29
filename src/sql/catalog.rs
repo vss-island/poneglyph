@@ -1,7 +1,7 @@
 //! What tables exist, their columns, and how their rows are stored.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bigdecimal::{BigDecimal, RoundingMode};
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,7 @@ use super::addition::load_row;
 use super::error::{SqlError, code};
 use super::expr::Expr;
 use super::plan::{self, Computed, Derived, Operation, Reader, Windowed};
+use super::system::{SchemaTable, System};
 use super::value::{Type, Value, out_of_range};
 use crate::numbers::{RowPlace, TableNumber, Time};
 use crate::state;
@@ -253,21 +254,6 @@ pub(crate) struct Check {
     pub is_valid: bool,
 }
 
-/// A table of the `information_schema`. Its rows come from the [`Catalog`], and nobody can change them.
-#[derive(Debug)]
-pub(crate) struct SchemaTable {
-    lists: Listed,
-    name: &'static str,
-    columns: Vec<Column>,
-}
-
-/// What has a row in a [`SchemaTable`].
-#[derive(Clone, Copy, Debug)]
-enum Listed {
-    Tables,
-    Columns,
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Column {
     pub name: String,
@@ -380,7 +366,7 @@ impl Relation {
     pub fn schema(&self) -> &'static str {
         match self {
             Self::Table(_) => "public",
-            Self::Schema(_) => "information_schema",
+            Self::Schema(table) => table.schema,
             Self::Query(_)
             | Self::With(_)
             | Self::Operation(_)
@@ -429,17 +415,6 @@ impl Relation {
         match self {
             Self::Table(_) | Self::Schema(_) => self.columns()[index].name.clone(),
             _ => format!("{POSITION}{index}"),
-        }
-    }
-}
-
-impl SchemaTable {
-    fn new(lists: Listed, name: &'static str, columns: &[(&str, Type)]) -> Self {
-        let columns = columns.iter().map(|(name, ty)| Column::new(name, *ty));
-        Self {
-            lists,
-            name,
-            columns: columns.collect(),
         }
     }
 }
@@ -843,8 +818,8 @@ pub(crate) struct Catalog {
     tables: HashMap<String, Arc<Table>>,
     /// The names of all indexes, with those of their tables.
     indexes: HashMap<String, (String, TableNumber)>,
-    schema_tables: Arc<SchemaTable>,
-    schema_columns: Arc<SchemaTable>,
+    /// What the system tables show of it, once somebody has asked.
+    system: OnceLock<Arc<System>>,
     /// The tables that refer to the one with this name, and which of their references do.
     referrers: HashMap<String, Vec<(Arc<Table>, usize)>>,
     /// How often the list of tables had changed, see [`changes`](crate::state::changes).
@@ -914,7 +889,6 @@ impl Catalog {
             .into_iter()
             .map(|(name, table)| (name, Arc::new(table)))
             .collect();
-        let text = |name| (name, Type::Text);
         Some(Self {
             referrers: referrers(&tables),
             tables,
@@ -923,29 +897,7 @@ impl Catalog {
             edition,
             list: [].into(),
             as_of,
-            schema_tables: Arc::new(SchemaTable::new(
-                Listed::Tables,
-                "tables",
-                &[
-                    text("table_catalog"),
-                    text("table_schema"),
-                    text("table_name"),
-                    text("table_type"),
-                ],
-            )),
-            schema_columns: Arc::new(SchemaTable::new(
-                Listed::Columns,
-                "columns",
-                &[
-                    text("table_catalog"),
-                    text("table_schema"),
-                    text("table_name"),
-                    text("column_name"),
-                    ("ordinal_position", Type::Int4),
-                    text("is_nullable"),
-                    text("data_type"),
-                ],
-            )),
+            system: OnceLock::new(),
         })
     }
 
@@ -1015,6 +967,13 @@ impl Catalog {
         Some((table, index))
     }
 
+    /// The names of the indexes of all tables.
+    pub fn names_of_indexes(&self) -> HashMap<TableNumber, &str> {
+        let indexes = self.indexes.iter();
+        let names = indexes.map(|(name, (_, number))| (*number, name.as_str()));
+        names.collect()
+    }
+
     /// The indexes of a table, with their names.
     pub fn indexes_of(&self, table: &Table) -> Vec<(String, TableIndex)> {
         let indexes = table.indexes.iter().filter_map(|index| {
@@ -1033,14 +992,11 @@ impl Catalog {
 
     /// Finds a table by its name with an optional schema.
     pub fn find(&self, schema: Option<&str>, name: &str) -> Result<Relation, SqlError> {
-        let found = match (schema, name) {
-            (None | Some("public"), name) => self.table(name).cloned().map(Relation::Table),
-            (Some("information_schema"), "tables") => {
-                Some(Relation::Schema(self.schema_tables.clone()))
-            }
-            (Some("information_schema"), "columns") => {
-                Some(Relation::Schema(self.schema_columns.clone()))
-            }
+        if let Some(table) = SchemaTable::find(schema, name) {
+            return Ok(Relation::Schema(table.clone()));
+        }
+        let found = match schema {
+            None | Some("public") => self.table(name).cloned().map(Relation::Table),
             _ => None,
         };
         let schema_prefix = schema.map(|s| format!("{s}.")).unwrap_or_default();
@@ -1051,42 +1007,19 @@ impl Catalog {
             }
             let error = SqlError::no_table(&format!("{schema_prefix}{name}"));
             if schema == Some("pg_catalog") || name.starts_with("pg_") {
-                return error.hint(
-                    "Poneglyph has no Postgres system tables, which commands such as \\d use. \
-                     Query information_schema.tables or information_schema.columns instead.",
-                );
+                return error.hint("Poneglyph has only some of the system tables of Postgres.");
             }
             error
         })
     }
 
-    /// The rows of a table about all tables.
-    pub fn schema_rows(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
-        let text = |s: &str| Value::Text(s.into());
-        let mut tables: Vec<_> = self.tables.values().collect();
-        tables.sort_by(|a, b| a.name.cmp(&b.name));
-        let mut rows = Vec::new();
-        for listed in tables {
-            let start = [text(DATABASE_NAME), text("public"), text(&listed.name)];
-            match table.lists {
-                Listed::Tables => {
-                    rows.push(start.into_iter().chain([text("BASE TABLE")]).collect());
-                }
-                Listed::Columns => {
-                    for (i, c) in listed.visible_columns() {
-                        let nullable = text(if c.never_null() { "NO" } else { "YES" });
-                        let rest = [
-                            text(&c.name),
-                            Value::Int(i as i64 + 1),
-                            nullable,
-                            text(c.ty.name()),
-                        ];
-                        rows.push(start.iter().cloned().chain(rest).collect());
-                    }
-                }
-            }
-        }
-        rows
+    pub fn all_tables(&self) -> impl Iterator<Item = &Arc<Table>> {
+        self.tables.values()
+    }
+
+    /// What the system tables show.
+    pub fn system(&self) -> &Arc<System> {
+        self.system.get_or_init(|| Arc::new(System::new(self)))
     }
 }
 

@@ -4,7 +4,6 @@
 //! give wrong results. So each statement is rebuilt from only the parts that are understood, and
 //! compared with the original.
 
-use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -32,11 +31,12 @@ pub(crate) use with::{Kept, Reader, Tables, With};
 use with::{plan_with, uses};
 use write::{plan_delete, plan_insert, plan_update};
 
-use super::bind::{Aggregate, name_of, set_function, split_name};
+use super::bind::{Aggregate, cast, name_of};
 use super::catalog::{Catalog, Relation, Table};
 use super::error::SqlError;
 use super::expr::Expr;
-use super::value::Type;
+use super::system::{Known, System};
+use super::value::{Type, Value};
 use crate::numbers::TableNumber;
 use crate::shard::MAX_TRANSACTION;
 
@@ -183,6 +183,44 @@ pub(crate) struct Insert {
     pub query: Select,
     pub on_conflict: OnConflict,
     pub returning: Option<Returning>,
+    /// Whether something besides `query` needs to know the tables, see [`Expr::Catalog`].
+    pub looks_up: bool,
+}
+
+impl Insert {
+    /// Goes through everything but `query`.
+    fn visit(&mut self, f: &mut impl FnMut(&mut Expr)) {
+        let values = self.values.iter_mut().flatten().flatten();
+        values.for_each(|e| e.visit(f));
+        if let OnConflict::Update { set, filter, .. } = &mut self.on_conflict {
+            let set = set.iter_mut().map(|(_, value)| value);
+            set.chain(filter).for_each(|e| e.visit(f));
+        }
+        let returning = self.returning.iter_mut().flat_map(|r| &mut r.output);
+        returning.for_each(|e| e.visit(f));
+    }
+
+    /// The same with what is known about all tables, or `None` if it doesn't need that.
+    pub fn knowing(&self, system: impl FnOnce() -> Result<Arc<System>, SqlError>) -> Option<Self> {
+        self.looks_up.then(|| {
+            let mut insert = self.clone();
+            insert.visit(&mut knowing(system()));
+            insert
+        })
+    }
+}
+
+fn knowing(system: Result<Arc<System>, SqlError>) -> impl FnMut(&mut Expr) {
+    move |e| {
+        if let Expr::Catalog(_, _, known) = e {
+            *known = Known(Some(system.clone()));
+        }
+    }
+}
+
+/// Notes in `found` whether something needs to know the tables.
+fn looks_up(found: &mut bool) -> impl FnMut(&mut Expr) {
+    |e| *found |= matches!(e, Expr::Catalog(..))
 }
 
 /// What happens to a new row whose key is there already.
@@ -231,9 +269,27 @@ pub(crate) struct Change {
     /// The columns that UPDATE sets, or `None` for DELETE.
     pub set: Option<Vec<usize>>,
     pub returning: Option<Returning>,
+    /// Whether something needs to know the tables, see [`Expr::Catalog`].
+    pub looks_up: bool,
 }
 
 impl Change {
+    /// Goes through everything but the subqueries.
+    fn visit(&mut self, f: &mut impl FnMut(&mut Expr)) {
+        self.rows.visit(&mut *f);
+        let returning = self.returning.iter_mut().flat_map(|r| &mut r.output);
+        returning.for_each(|e| e.visit(f));
+    }
+
+    /// The same with what is known about all tables, or `None` if it doesn't need that.
+    pub fn knowing(&self, system: impl FnOnce() -> Result<Arc<System>, SqlError>) -> Option<Self> {
+        self.looks_up.then(|| {
+            let mut change = self.clone();
+            change.visit(&mut knowing(system()));
+            change
+        })
+    }
+
     pub fn command(&self) -> &'static str {
         match self.set {
             Some(_) => "UPDATE",
@@ -248,32 +304,39 @@ pub(crate) struct Returning {
     pub columns: Vec<OutputColumn>,
 }
 
+impl Select {
+    /// Makes texts of the numbers that clients see as names, such as `'accounts'::regclass`. They are still sorted by
+    /// the numbers.
+    fn show_names(&mut self) {
+        for (index, column) in self.columns.iter_mut().enumerate() {
+            if !matches!(column.ty, Type::Named(_)) {
+                continue;
+            }
+            for order in &mut self.order {
+                if matches!(order.by, SortKey::Output(by) if by == index) {
+                    order.by = SortKey::Expr(self.output[index].clone());
+                }
+            }
+            let number = std::mem::replace(&mut self.output[index], Expr::Const(Value::Null));
+            (self.output[index], column.ty) = shown((number, column.ty));
+        }
+    }
+}
+
+/// What clients see of a value. It is a text if the value is the number of something with a name.
+fn shown((expr, ty): (Expr, Type)) -> (Expr, Type) {
+    match ty {
+        Type::Named(_) => (cast(expr, ty, Type::Text), Type::Text),
+        ty => (expr, ty),
+    }
+}
+
 /// Resolves one statement. `params` starts with the types that the client gave, and gets the rest.
 pub(crate) fn plan(
     sql: &Sql,
     catalog: &Catalog,
     params: &mut Vec<Option<Type>>,
 ) -> Result<Plan, SqlError> {
-    // Commands of psql such as \d ask for tables of Postgres itself, in complicated queries. Tell
-    // the user about the tables instead of the first clause that isn't supported.
-    let system_table = ast::visit_relations(sql, |name| match split_name(name) {
-        // A function in FROM. If it isn't called, it is still not found later.
-        Ok((Some(schema), name)) if schema == "pg_catalog" && set_function(&name).is_some() => {
-            ControlFlow::Continue(())
-        }
-        Ok((schema, name))
-            if schema.as_deref() == Some("pg_catalog") || name.starts_with("pg_") =>
-        {
-            match catalog.find(schema.as_deref(), &name) {
-                Ok(_) => ControlFlow::Continue(()),
-                Err(e) => ControlFlow::Break(e),
-            }
-        }
-        _ => ControlFlow::Continue(()),
-    });
-    if let ControlFlow::Break(e) = system_table {
-        return Err(e);
-    }
     match sql {
         Sql::Query(query) => match &*query.body {
             SetExpr::Insert(change) | SetExpr::Update(change) | SetExpr::Delete(change) => {
@@ -289,8 +352,9 @@ pub(crate) fn plan(
             }
             _ if query.locks.is_empty() => {
                 let tables = Tables::new(catalog);
-                let select =
+                let mut select =
                     plan_query(query, &tables, params, &mut Vec::new(), Untyped::Gets(&[]))?;
+                select.show_names();
                 Ok(Plan::Select(Arc::new(select)))
             }
             _ => plan_for_update(query, catalog, params),
@@ -372,10 +436,13 @@ fn plan_write(
         let count = |name: &str| uses(sql, name);
         (tables, kept) = plan_with(with, count, &tables, params, &mut Vec::new())?;
     }
+    let mut found = false;
     let mut change = match sql {
         Sql::Insert(insert) => {
             let mut insert = plan_insert(insert, &tables, params)?;
             insert.query.with = kept;
+            insert.visit(&mut looks_up(&mut found));
+            insert.looks_up = found;
             return Ok(Plan::Insert(Arc::new(insert)));
         }
         Sql::Update(update) => plan_update(update, &tables, params)?,
@@ -383,6 +450,8 @@ fn plan_write(
         _ => return Err(unsupported_clause(sql)),
     };
     change.rows.with = kept;
+    change.visit(&mut looks_up(&mut found));
+    change.looks_up = found;
     Ok(Plan::Change(Arc::new(change)))
 }
 

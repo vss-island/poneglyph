@@ -11,6 +11,7 @@ use uuid::Uuid;
 use super::error::{SqlError, code};
 use super::pattern;
 use super::select::subquery::{Answer, Answers, ValueSet};
+use super::system::{CatalogFunction, Known, System};
 use super::value::{MAX_SCALE, Type, Value, check_numeric, date, integer};
 
 /// The most bytes that `||` makes. Queries within queries can double a text at every level, and running out of
@@ -62,6 +63,9 @@ pub(crate) enum Expr {
     Switch(Box<Expr>, Vec<(Expr, Expr)>, Box<Expr>),
     Coalesce(Vec<Expr>),
     Call(Function, Vec<Expr>),
+    /// A function that says something about tables and the like. No shard of another node gets one, because it doesn't
+    /// know them.
+    Catalog(CatalogFunction, Vec<Expr>, #[serde(skip)] Known),
     /// The value of a subquery. [`Expr::answer`] replaces it before anything is computed.
     Subquery(usize),
     /// Whether a subquery has a value. [`Expr::answer`] replaces it too.
@@ -213,7 +217,10 @@ impl Expr {
                 }
                 otherwise.visit(f);
             }
-            Self::Coalesce(list) | Self::Call(_, list) | Self::Array(list) => {
+            Self::Coalesce(list)
+            | Self::Call(_, list)
+            | Self::Array(list)
+            | Self::Catalog(_, list, _) => {
                 list.iter_mut().for_each(|e| e.visit(f));
             }
         }
@@ -222,18 +229,31 @@ impl Expr {
 
     /// Whether every column in this is one of those that `f` accepts.
     pub fn has_only(&self, f: &impl Fn(usize) -> bool) -> bool {
+        self.needs_only(&|e| match e {
+            Self::Column(index) => f(*index),
+            _ => true,
+        })
+    }
+
+    /// Whether it needs to know all tables, which shards don't.
+    pub fn looks_up(&self) -> bool {
+        !self.needs_only(&|e| !matches!(e, Self::Catalog(..)))
+    }
+
+    /// Whether `f` accepts every [`Expr::Column`] and [`Expr::Catalog`] in this.
+    fn needs_only(&self, f: &impl Fn(&Self) -> bool) -> bool {
         match self {
             Self::Const(_)
             | Self::Param(_)
             | Self::Subquery(_)
             | Self::Failed(_)
             | Self::Outer(_) => true,
-            Self::Column(index) => f(*index),
+            Self::Column(_) => f(self),
             Self::Cast(e, _, _)
             | Self::Not(e)
             | Self::IsNull(e)
             | Self::InSubquery(e, _)
-            | Self::InSet(e, _) => e.has_only(f),
+            | Self::InSet(e, _) => e.needs_only(f),
             Self::Arith(_, a, b, _)
             | Self::Compare(_, a, b)
             | Self::And(a, b)
@@ -251,21 +271,22 @@ impl Expr {
             }
             | Self::Quantified {
                 value: a, array: b, ..
-            } => a.has_only(f) && b.has_only(f),
-            Self::In(e, list) => e.has_only(f) && list.iter().all(|e| e.has_only(f)),
-            Self::Between(e, low, high) => [e, low, high].iter().all(|e| e.has_only(f)),
+            } => a.needs_only(f) && b.needs_only(f),
+            Self::In(e, list) => e.needs_only(f) && list.iter().all(|e| e.needs_only(f)),
+            Self::Between(e, low, high) => [e, low, high].iter().all(|e| e.needs_only(f)),
             Self::Switch(operand, branches, otherwise) => {
                 let mut branches = branches.iter();
-                operand.has_only(f)
-                    && branches.all(|(a, b)| a.has_only(f) && b.has_only(f))
-                    && otherwise.has_only(f)
+                operand.needs_only(f)
+                    && branches.all(|(a, b)| a.needs_only(f) && b.needs_only(f))
+                    && otherwise.needs_only(f)
             }
             Self::Case(branches, otherwise) => {
                 let mut branches = branches.iter();
-                branches.all(|(a, b)| a.has_only(f) && b.has_only(f)) && otherwise.has_only(f)
+                branches.all(|(a, b)| a.needs_only(f) && b.needs_only(f)) && otherwise.needs_only(f)
             }
+            Self::Catalog(_, list, _) => f(self) && list.iter().all(|e| e.needs_only(f)),
             Self::Coalesce(list) | Self::Call(_, list) | Self::Array(list) => {
-                list.iter().all(|e| e.has_only(f))
+                list.iter().all(|e| e.needs_only(f))
             }
         }
     }
@@ -282,9 +303,25 @@ impl Expr {
 
     /// Puts in the parameters and the time of the statement.
     pub fn fill(&mut self, params: &[Value], now: &Value) {
+        self.fill_with(params, now, None);
+    }
+
+    /// The same, and also puts in what is known about all tables.
+    pub fn fill_with(
+        &mut self,
+        params: &[Value],
+        now: &Value,
+        system: Option<&dyn Fn() -> Result<Arc<System>, SqlError>>,
+    ) {
         self.visit(&mut |e| match e {
             Self::Param(index) => *e = Self::Const(params[*index].clone()),
             Self::Call(Function::Now, _) => *e = Self::Const(now.clone()),
+            Self::Catalog(_, _, known) => {
+                if let Some(system) = system {
+                    *known = Known(Some(system()));
+                }
+                e.simplify();
+            }
             e => e.simplify(),
         });
     }
@@ -296,6 +333,7 @@ impl Expr {
         match self {
             Self::Array(list) if list.iter().all(is_const) => {}
             Self::Cast(e, _, Type::Array(_)) if is_const(e) => {}
+            Self::Catalog(_, list, _) if list.iter().all(is_const) => {}
             Self::Quantified {
                 op: op @ (CompareOp::Equal | CompareOp::NotEqual),
                 is_all,
@@ -410,7 +448,8 @@ impl Expr {
         self.clone().visit(&mut |e| {
             varies |= matches!(
                 e,
-                Self::Column(_)
+                Self::Catalog(_, _, Known(None))
+                    | Self::Column(_)
                     | Self::Param(_)
                     | Self::Subquery(_)
                     | Self::InSubquery(..)
@@ -566,6 +605,10 @@ impl Expr {
                     }
                 }
                 Value::Null
+            }
+            Self::Catalog(function, args, known) => {
+                let args = args.iter().map(|e| e.eval(row));
+                function.call(known, &args.collect::<Result<Vec<_>, _>>()?)?
             }
             Self::Call(function, args) => {
                 let args = args.iter().map(|e| e.eval(row));

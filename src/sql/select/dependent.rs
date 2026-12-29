@@ -276,9 +276,15 @@ impl<'a> Run<'a> {
             first,
             found: Vec::new(),
         };
+        // One can stand in several expressions.
+        let mut seen = HashSet::new();
         for e in exprs {
             columns.renumber(e);
-            for index in e.subqueries() {
+            for index in e
+                .subqueries()
+                .into_iter()
+                .filter(|index| seen.insert(*index))
+            {
                 let args = &mut self.subqueries[index].query.args;
                 args.iter_mut().for_each(|e| columns.renumber(e));
             }

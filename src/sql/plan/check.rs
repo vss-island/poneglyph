@@ -157,6 +157,10 @@ fn bind_check(table: &Arc<Table>, condition: &Ast) -> Result<Expr, SqlError> {
             )
         );
     });
+    if bound.looks_up() {
+        let what = "a CHECK that looks at the system tables";
+        return Err(SqlError::unsupported(what));
+    }
     if varies {
         let what = "a CHECK with the time or random values";
         return Err(SqlError::unsupported(what));

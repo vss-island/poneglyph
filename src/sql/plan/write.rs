@@ -11,7 +11,7 @@ use super::query::expand_wildcards;
 use super::subquery::plan_source;
 use super::{
     Change, Conflict, Derived, Insert, MAX_CHANGED, OnConflict, OutputColumn, Returning, Select,
-    Tables, blank_query, unsupported_clause,
+    Tables, blank_query, shown, unsupported_clause,
 };
 use crate::sql::bind::{Binder, Scope, Typed, name_of, split_name};
 use crate::sql::catalog::{Column, Default, Relation, Table};
@@ -198,6 +198,7 @@ pub(super) fn plan_insert(
         query,
         on_conflict,
         returning,
+        looks_up: false,
     })
 }
 
@@ -271,7 +272,7 @@ fn plan_returning(items: &[SelectItem], binder: &mut Binder) -> Result<Returning
     };
     let before = binder.subqueries.len();
     for (e, name) in expand_wildcards(items, binder)? {
-        let (expr, ty) = binder.bind_output(&e)?;
+        let (expr, ty) = shown(binder.bind_output(&e)?);
         returning.output.push(expr);
         returning.columns.push(OutputColumn { name, ty });
     }
@@ -395,6 +396,7 @@ fn plan_change(
         },
         set: set.map(|set| set.into_iter().map(|(target, _)| target).collect()),
         returning,
+        looks_up: false,
     })
 }
 

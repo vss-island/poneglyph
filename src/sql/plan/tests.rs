@@ -495,7 +495,7 @@ fn joins_keep_their_shape() {
             code::NO_TABLE,
         ),
         ("nope", code::NO_TABLE),
-        ("pg_class", code::NO_TABLE),
+        ("pg_nope", code::NO_TABLE),
         ("generate_series(1)", code::NO_FUNCTION),
     ] {
         assert_eq!(

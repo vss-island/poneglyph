@@ -236,7 +236,7 @@ pub(super) fn qualified(table: &str, column: &str) -> Ast {
     Ast::CompoundIdentifier(names.into())
 }
 
-/// Different types only fit together if they are numbers, or a date and a time.
+/// Different types only fit together if they are numbers, or a date and a time. An oid is a number too.
 fn cast_to(e: Ast, ty: Type) -> Ast {
     Ast::Cast {
         kind: ast::CastKind::Cast,
@@ -246,6 +246,7 @@ fn cast_to(e: Ast, ty: Type) -> Ast {
             Type::Int8 => ast::DataType::BigInt(None),
             Type::Numeric => ast::DataType::Numeric(ast::ExactNumberInfo::None),
             Type::Timestamptz => ast::DataType::Timestamp(None, ast::TimezoneInfo::Tz),
+            Type::Oid => ast::DataType::Custom(vec![Ident::new("oid")].into(), Vec::new()),
             ty => unreachable!("nothing is converted to {ty}"),
         },
         format: None,

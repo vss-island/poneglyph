@@ -1,9 +1,10 @@
 //! Runs a SELECT. Each shard filters its rows and does as much of the sorting and summing as it
 //! can on its own, and the results are then put together.
 
+use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -18,6 +19,7 @@ use super::error::{SqlError, code};
 use super::expr::{CompareOp, Expr, Row, add, check_text_len, divide};
 use super::memory::{Meter, Reserved, size_of_values};
 use super::plan::{GroupPlan, Order, Select, SortKey};
+use super::system::System;
 use super::value::{Type, Value, check_numeric, integer, out_of_range};
 use super::{Database, join, read_error};
 use crate::indexes::{Usable, after_all, put_value, shortened};
@@ -67,7 +69,7 @@ pub(super) fn run_with_answers(
 ) -> Result<Output, SqlError> {
     try_readings(db, Kind::Now, |reading| {
         let mut select = select.clone();
-        select.fill(params, now);
+        select.fill(params, now, &|| system(db, Some(own)));
         run_filled(db, select, None, memory, own, reading)
     })
 }
@@ -99,7 +101,7 @@ pub(crate) async fn run_on_runtime(
     // This waits for the shards, and may have many rows to sort.
     let read = |reading| {
         let mut select = select.clone();
-        select.fill(params, now);
+        select.fill(params, now, &|| system(db, Some(own)));
         let memory = makes_lists(&select).then_some(&db.join_memory);
         Ok(run_filled(db, select, None, memory, own, reading)?.rows)
     };
@@ -140,13 +142,16 @@ async fn run_quickly(
         return Ok(Quick::NotTried);
     }
     let mut select = select.clone();
-    select.fill(params, now);
+    select.fill(params, now, &|| system(db, Some(own)));
     let Some(bounds) = Bounds::of(db, &mut select)? else {
         return Ok(Quick::Done(Vec::new()));
     };
     let Relation::Table(table) = &select.tables[0] else {
         unreachable!("it was one before");
     };
+    if db.has_other_nodes && select.looks_up() {
+        return Ok(Quick::NotTried);
+    }
     let table = &table.clone();
     if key_cells(table, select.filter.as_ref()) > MAX_QUICK_CELLS {
         return Ok(Quick::NotTried);
@@ -539,14 +544,14 @@ pub(super) fn fetch(
     reading: Reading,
 ) -> Result<Vec<PartResult>, SqlError> {
     let table = match &select.tables[0] {
+        Relation::Table(_) if db.has_other_nodes && select.looks_up() => {
+            return fetch_for_names(db, select, needed, lookup, memory, own, reading);
+        }
         Relation::Table(table) => table,
         Relation::Schema(table) => {
             let reserved = memory.map(|m| m.reserve(0)).transpose()?;
             let mut part = Part::new(&**select, needed, reserved);
-            if db.has_other_nodes {
-                db.reload_catalog().map_err(read_error)?;
-            }
-            for row in own.catalog(db).schema_rows(table) {
+            for row in system(db, Some(own))?.rows(table) {
                 if part.add(&|i| row[i].clone())?.is_full() {
                     break;
                 }
@@ -623,6 +628,65 @@ pub(super) fn fetch(
     let parts = parts.into_iter().collect::<Result<Vec<_>, _>>()?;
     learn_of_indexes(db, table, &parts);
     Ok(std::iter::once(places.own_part).chain(parts).collect())
+}
+
+/// Does the same as [`fetch`] for a SELECT that looks something up in the system tables for each row. Other nodes don't
+/// get what is known about these, so this reads the columns, and does the rest here.
+fn fetch_for_names(
+    db: &Database,
+    select: &Select,
+    needed: Option<usize>,
+    lookup: Option<&Lookup>,
+    memory: Option<&Meter>,
+    own: &OwnRows,
+    reading: Reading,
+) -> Result<Vec<PartResult>, SqlError> {
+    let mut rest = select.clone();
+    let conditions = rest.filter.take().into_iter().flat_map(Expr::conditions);
+    let (here, there): (Vec<_>, Vec<_>) = conditions.partition(Expr::looks_up);
+    rest.filter = Expr::all(here);
+    let of_rows = rest.of_rows();
+    let columns: BTreeSet<_> = of_rows.into_iter().flat_map(Expr::columns).collect();
+    let mut base = Select {
+        tables: vec![rest.tables[0].clone()],
+        filter: Expr::all(there),
+        output: columns.iter().copied().map(Expr::Column).collect(),
+        ..Select::nothing()
+    };
+    // If the shards can sort the rows and leave out none that are needed, only those of the result come here.
+    let mut most = None;
+    if rest.filter.is_none() && rest.grouping.is_none() && rest.distinct_on == 0 {
+        let order = rest.order.iter().map(|o| {
+            let by = match &o.by {
+                SortKey::Output(index) => &rest.output[*index],
+                SortKey::Expr(e) => e,
+            };
+            // Another one would be made here.
+            let is_same = !by.looks_up() && !by.has(Expr::is_random);
+            is_same.then(|| Order {
+                by: SortKey::Expr(by.clone()),
+                ..o.clone()
+            })
+        });
+        if let Some(order) = order.collect() {
+            base.order = order;
+            most = needed;
+        }
+    }
+
+    let meter = Some(memory.unwrap_or(&db.join_memory));
+    let base = Arc::new(base);
+    let parts = fetch(db, &base, most, lookup, meter, own, reading)?;
+    let (rows, _memory) = merge_counted(&base, parts, most, meter)?;
+    let places: HashMap<_, _> = columns.into_iter().zip(0..).collect();
+    let reserved = memory.map(|m| m.reserve(0)).transpose()?;
+    let mut part = Part::new(&rest, needed, reserved);
+    for row in rows {
+        if part.add(&|i| row[places[&i]].clone())?.is_full() {
+            break;
+        }
+    }
+    Ok(vec![part.finish()])
 }
 
 /// Makes sure that the next query can use an index that this one couldn't. This only blocks the thread if
@@ -799,11 +863,56 @@ impl Select {
         }
     }
 
-    /// Puts in the parameters and the time of the statement, also in the queries within.
-    fn fill(&mut self, params: &[Value], now: &Value) {
-        self.visit(|e| e.fill(params, now));
-        self.visit_inner(|select| select.fill(params, now));
+    /// The expressions that see the rows in FROM, for a query without subqueries. With a grouping, the others see the
+    /// groups.
+    fn of_rows(&self) -> Vec<&Expr> {
+        let mut found: Vec<_> = self.filter.iter().collect();
+        match &self.grouping {
+            Some(grouping) => {
+                found.extend(&grouping.keys);
+                found.extend(grouping.aggregates.iter().flat_map(Aggregate::all_exprs));
+            }
+            None => found.extend(self.of_result()),
+        }
+        found
     }
+
+    /// Those that see the rows in FROM, or the groups if there are any.
+    fn of_result(&self) -> impl Iterator<Item = &Expr> {
+        let order = self.order.iter().filter_map(|o| match &o.by {
+            SortKey::Output(_) => None,
+            SortKey::Expr(e) => Some(e),
+        });
+        self.output.iter().chain(&self.having).chain(order)
+    }
+
+    /// Whether something in it needs to know all tables.
+    fn looks_up(&self) -> bool {
+        self.of_rows().into_iter().any(Expr::looks_up) || self.of_result().any(Expr::looks_up)
+    }
+
+    /// Puts in the parameters and the time of the statement, also in the queries within.
+    fn fill(
+        &mut self,
+        params: &[Value],
+        now: &Value,
+        system: &dyn Fn() -> Result<Arc<System>, SqlError>,
+    ) {
+        // It is looked up once for all.
+        let known = OnceCell::new();
+        let system = || known.get_or_init(system).clone();
+        self.visit(|e| e.fill_with(params, now, Some(&system)));
+        self.visit_inner(|select| select.fill(params, now, &system));
+    }
+}
+
+/// What a transaction sees in the system tables, also of what other nodes did before now.
+pub(super) fn system(db: &Database, own: Option<&OwnRows>) -> Result<Arc<System>, SqlError> {
+    if db.has_other_nodes {
+        block_in_place(|| db.reload_catalog()).map_err(read_error)?;
+    }
+    let catalog = own.map_or_else(|| db.catalog(), |own| own.catalog(db));
+    Ok(catalog.system().clone())
 }
 
 #[cfg(test)]

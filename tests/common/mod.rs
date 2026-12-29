@@ -289,6 +289,7 @@ impl<'a> FromSql<'a> for Text {
             Type::INT2 => i16::from_sql(ty, raw)?.to_string(),
             Type::INT4 => i32::from_sql(ty, raw)?.to_string(),
             Type::INT8 => i64::from_sql(ty, raw)?.to_string(),
+            Type::OID => u32::from_sql(ty, raw)?.to_string(),
             Type::NUMERIC => numeric(raw),
             Type::UUID => Uuid::from_sql(ty, raw)?.to_string(),
             Type::TIMESTAMPTZ => timestamp(i64::from_be_bytes(raw.try_into()?)),

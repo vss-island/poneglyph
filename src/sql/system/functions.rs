@@ -1,0 +1,373 @@
+//! The functions of Postgres that say something about tables, types and the like.
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use super::{
+    Constraint, Listed, OWNER, PG_CATALOG, PUBLIC, SCHEMAS, System, TYPES, names_of, quoted,
+};
+use crate::sql::USER;
+use crate::sql::error::{SqlError, code};
+use crate::sql::value::Value;
+
+/// What Postgres calls the encoding.
+pub(super) const UTF8: i64 = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) enum CatalogFunction {
+    /// The name of a table or an index with this oid.
+    RelationName,
+    /// The oid of a table or an index with this name.
+    Relation,
+    /// The same, but null if there is none. `to_regclass`
+    RelationOrNull,
+    TypeName,
+    TypeNamed,
+    SchemaName,
+    SchemaNamed,
+    /// Whether a table or an index is found without its schema. `pg_table_is_visible`
+    IsVisible,
+    /// `pg_get_indexdef`, also with the number of a column.
+    IndexDefinition,
+    /// `pg_get_constraintdef`
+    ConstraintDefinition,
+    /// `format_type`
+    FormatType,
+    /// `pg_get_userbyid`
+    RoleName,
+    /// `pg_encoding_to_char`
+    EncodingName,
+    /// `pg_size_pretty`
+    PrettySize,
+}
+
+/// What such a function knows. It is filled in before a query runs, and never sent to a shard.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Known(pub Option<Result<Arc<System>, SqlError>>);
+
+/// Expressions are equal if they compute the same.
+impl PartialEq for Known {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl CatalogFunction {
+    pub fn call(self, known: &Known, args: &[Value]) -> Result<Value, SqlError> {
+        // Only this one can do without its last argument.
+        if self != Self::FormatType && args.iter().any(Value::is_null) {
+            return Ok(Value::Null);
+        }
+        let text = |text: String| Ok(Value::Text(text));
+        let number = |oid: &i64| text(oid.to_string());
+        let system = || {
+            let what = "a function that looks at the system tables in this place";
+            match &known.0 {
+                Some(Ok(system)) => Ok(system),
+                Some(Err(e)) => Err(e.clone()),
+                None => Err(SqlError::unsupported(what)),
+            }
+        };
+        match (self, args) {
+            // This is how Postgres shows that there is nothing.
+            (Self::RelationName | Self::TypeName | Self::SchemaName, [Value::Int(0)]) => {
+                text("-".into())
+            }
+            (Self::RelationName, [Value::Int(oid)]) => match system()?.relations.get(oid) {
+                Some(listed) => text(listed.shown_name()),
+                None => number(oid),
+            },
+            (Self::Relation | Self::RelationOrNull, [Value::Text(name)]) => {
+                if let Some(oid) = oid_in(name) {
+                    return Ok(Value::Int(oid));
+                }
+                match system()?.find(name) {
+                    Ok(Some(oid)) => Ok(Value::Int(oid)),
+                    _ if self == Self::RelationOrNull => Ok(Value::Null),
+                    Ok(None) => Err(SqlError::no_table(name)),
+                    Err(e) => Err(e),
+                }
+            }
+            (Self::TypeName, [Value::Int(oid)]) => match type_title(*oid) {
+                Some(title) => text(title),
+                None => number(oid),
+            },
+            (Self::TypeNamed, [Value::Text(name)]) => {
+                if let Some(oid) = oid_in(name) {
+                    return Ok(Value::Int(oid));
+                }
+                let found = type_oid(name.trim());
+                let message = || format!("type \"{name}\" does not exist");
+                let found = found.ok_or_else(|| SqlError::new(code::NO_SETTING, message()));
+                Ok(Value::Int(found?))
+            }
+            (Self::SchemaName, [Value::Int(oid)]) => {
+                match SCHEMAS.iter().find(|(known, _)| known == oid) {
+                    Some((_, name)) => text((*name).into()),
+                    None => number(oid),
+                }
+            }
+            (Self::SchemaNamed, [Value::Text(name)]) => {
+                if let Some(oid) = oid_in(name) {
+                    return Ok(Value::Int(oid));
+                }
+                let parts = split_names(name).unwrap_or_default();
+                let found = SCHEMAS.iter().find(|(_, known)| parts == [*known]);
+                let message = || format!("schema \"{name}\" does not exist");
+                let (oid, _) = found.ok_or_else(|| SqlError::new("3F000", message()))?;
+                Ok(Value::Int(*oid))
+            }
+            (Self::IsVisible, [Value::Int(oid)]) => {
+                let listed = system()?.relations.get(oid);
+                Ok(listed.map_or(Value::Null, |l| Value::Bool(l.is_visible())))
+            }
+            (Self::IndexDefinition, [Value::Int(oid), rest @ ..]) => {
+                let Some(index) = system()?.index(*oid) else {
+                    return Ok(Value::Null);
+                };
+                let column = match rest {
+                    [Value::Int(n), ..] => usize::try_from(*n).unwrap_or(usize::MAX),
+                    _ => 0,
+                };
+                if column == 0 {
+                    let is_pretty = matches!(rest, [_, Value::Bool(true)]);
+                    return text(index.definition(!is_pretty));
+                }
+                let column = index.columns.get(column - 1);
+                text(column.map_or(String::new(), |c| names_of(&index.table, &[*c])))
+            }
+            (Self::ConstraintDefinition, [Value::Int(oid), ..]) => {
+                match system()?.constraints.get(oid) {
+                    Some(constraint) => text(system()?.constraint_sql(constraint)),
+                    None => Ok(Value::Null),
+                }
+            }
+            (Self::FormatType, [Value::Null, ..]) => Ok(Value::Null),
+            (Self::FormatType, [Value::Int(oid), modifier]) => {
+                let limit = match (oid, modifier) {
+                    (1043, Value::Int(n)) if *n >= 4 => format!("({})", n - 4),
+                    (1700, Value::Int(n)) if *n >= 4 => {
+                        let n = n - 4;
+                        format!("({},{})", n >> 16, n & 0x7ff)
+                    }
+                    _ => String::new(),
+                };
+                text(match type_title(*oid) {
+                    _ if *oid == 0 => "-".into(),
+                    Some(title) => title + &limit,
+                    None => "???".into(),
+                })
+            }
+            (Self::RoleName, [Value::Int(OWNER)]) => text(USER.into()),
+            (Self::RoleName, [Value::Int(oid)]) => text(format!("unknown (OID={oid})")),
+            (Self::EncodingName, [Value::Int(UTF8)]) => text("UTF8".into()),
+            (Self::EncodingName, [Value::Int(_)]) => text(String::new()),
+            (Self::PrettySize, [Value::Int(size)]) => text(pretty_size(*size)),
+            (function, args) => unreachable!("{function:?} of {args:?}"),
+        }
+    }
+}
+
+impl Listed {
+    /// Whether it is found without its schema.
+    fn is_visible(&self) -> bool {
+        [PUBLIC, PG_CATALOG].contains(&self.schema())
+    }
+
+    /// The name as Postgres shows it, with the schema if it is needed.
+    fn shown_name(&self) -> String {
+        let name = quoted(self.name());
+        match self.is_visible() {
+            true => name,
+            false => format!("{}.{name}", super::schema_name(self.schema())),
+        }
+    }
+}
+
+impl System {
+    /// The oid of a table or an index by its name as in SQL, such as `public."Orders"`.
+    fn find(&self, name: &str) -> Result<Option<i64>, SqlError> {
+        let invalid = || SqlError::new("42602", "invalid name syntax");
+        let mut parts = split_names(name).ok_or_else(invalid)?;
+        let table = parts.pop().ok_or_else(invalid)?;
+        let schemas = match &parts[..] {
+            // Those of Postgres come first there too.
+            [] => vec![PG_CATALOG, PUBLIC],
+            [schema] => {
+                let known = SCHEMAS.iter().filter(|(_, name)| name == schema);
+                known.map(|(oid, _)| *oid).collect()
+            }
+            _ => return Err(SqlError::unsupported(format!("the name {name}"))),
+        };
+        let mut found = schemas.into_iter();
+        Ok(found.find_map(|schema| self.names.get(&(schema, table.clone())).copied()))
+    }
+
+    fn constraint_sql(&self, constraint: &Constraint) -> String {
+        let end = |is_valid| if is_valid { "" } else { " NOT VALID" };
+        match constraint {
+            Constraint::Key(index) => match self.index(*index) {
+                Some(index) => {
+                    let kind = match index.is_primary {
+                        true => "PRIMARY KEY",
+                        false => "UNIQUE",
+                    };
+                    format!("{kind} ({})", names_of(&index.table, &index.columns))
+                }
+                None => String::new(),
+            },
+            Constraint::Check(_, check) => {
+                format!("CHECK ({}){}", check.sql, end(check.is_valid))
+            }
+            Constraint::Reference(table, reference) => {
+                let key = self.table(&reference.table);
+                let key = key.map(|(_, table)| names_of(table, &table.key));
+                format!(
+                    "FOREIGN KEY ({}) REFERENCES {}({}){}",
+                    names_of(table, &reference.columns),
+                    quoted(&reference.table),
+                    key.unwrap_or_default(),
+                    end(reference.is_valid)
+                )
+            }
+        }
+    }
+}
+
+/// An oid that is written where a name could be.
+fn oid_in(text: &str) -> Option<i64> {
+    if text == "-" {
+        return Some(0);
+    }
+    let is_number = !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let number = is_number.then(|| text.parse::<u32>().ok());
+    number.flatten().map(i64::from)
+}
+
+/// The parts of a name such as `public."Orders"`. `None` if it can't be one.
+fn split_names(text: &str) -> Option<Vec<String>> {
+    let mut parts = Vec::new();
+    let mut rest = text.trim();
+    loop {
+        let mut name = String::new();
+        if let Some(quoted) = rest.strip_prefix('"') {
+            rest = quoted;
+            loop {
+                let (part, after) = rest.split_once('"')?;
+                name.push_str(part);
+                rest = after;
+                match rest.strip_prefix('"') {
+                    Some(after) => {
+                        name.push('"');
+                        rest = after;
+                    }
+                    None => break,
+                }
+            }
+        } else {
+            let end = rest.find(|c: char| c == '.' || c.is_whitespace());
+            let (part, after) = rest.split_at(end.unwrap_or(rest.len()));
+            name = part.to_lowercase();
+            rest = after;
+        }
+        if name.is_empty() {
+            return None;
+        }
+        parts.push(name);
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return Some(parts);
+        }
+        rest = rest.strip_prefix('.')?.trim_start();
+    }
+}
+
+/// How a type is written in SQL.
+fn type_title(oid: i64) -> Option<String> {
+    TYPES.iter().find_map(|ty| match oid {
+        _ if ty.oid == oid => Some(ty.title.into()),
+        _ if ty.array == oid => Some(format!("{}[]", ty.title)),
+        _ => None,
+    })
+}
+
+/// The oid of a type by its name in Postgres or in SQL.
+fn type_oid(name: &str) -> Option<i64> {
+    // In quotes, it can only be the name that it has in Postgres.
+    if name.contains('"') && TYPES.iter().all(|ty| ty.title != name) {
+        let parts = split_names(name)?;
+        let (own, schemas) = parts.split_last()?;
+        let ty = TYPES.iter().find(|ty| ty.name == own)?;
+        return (schemas.is_empty() || schemas == ["pg_catalog"]).then_some(ty.oid);
+    }
+    let name = name.strip_prefix("pg_catalog.").unwrap_or(name);
+    let (own, is_array) = match (name.strip_suffix("[]"), name.strip_prefix('_')) {
+        (Some(element), _) | (None, Some(element)) => (element, true),
+        _ => (name, false),
+    };
+    let own = own.to_lowercase();
+    let own = match own.as_str() {
+        "int" => "integer",
+        "decimal" => "numeric",
+        own => own,
+    };
+    let ty = TYPES.iter().find(|ty| ty.name == own || ty.title == own)?;
+    Some(if is_array { ty.array } else { ty.oid })
+}
+
+/// As `pg_size_pretty` writes a number of bytes.
+fn pretty_size(size: i64) -> String {
+    let mut size = i128::from(size);
+    let units = ["bytes", "kB", "MB", "GB", "TB", "PB"];
+    for (index, unit) in units.iter().enumerate() {
+        // Up to here, sizes are counted in halves, so that they can be rounded.
+        let limit = if index == 0 { 10 * 1024 } else { 20 * 1024 };
+        if size.abs() < limit - i128::from(index > 0) || index == units.len() - 1 {
+            if index > 0 {
+                size = (size + size.signum()) / 2;
+            }
+            return format!("{size} {unit}");
+        }
+        size /= if index == 0 { 512 } else { 1024 };
+    }
+    unreachable!("the last unit has no limit")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_split_like_in_sql() {
+        let split = |text| split_names(text).map(|names| names.join("|"));
+        for (text, expected) in [
+            ("a", "a"),
+            (" A.b ", "a|b"),
+            ("\"A.b\" . c", "A.b|c"),
+            ("\"a\"\"b\"", "a\"b"),
+        ] {
+            assert_eq!(split(text).as_deref(), Some(expected), "{text}");
+        }
+        for text in ["", " ", "a.", ".a", "a b", "\"a", "\"\"", "a..b", "\"a\"b"] {
+            assert_eq!(split(text), None, "{text}");
+        }
+    }
+
+    /// As in Postgres 16.
+    #[test]
+    fn sizes_are_rounded() {
+        for (size, expected) in [
+            (0, "0 bytes"),
+            (10_239, "10239 bytes"),
+            (10_240, "10 kB"),
+            (-10_240, "-10 kB"),
+            (10_485_247, "10239 kB"),
+            (10_485_248, "10 MB"),
+            (i64::MAX, "8192 PB"),
+            (i64::MIN, "-8192 PB"),
+        ] {
+            assert_eq!(pretty_size(size), expected, "{size}");
+        }
+    }
+}

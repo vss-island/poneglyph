@@ -39,6 +39,8 @@ pub(crate) enum SetFunction {
     Series,
     /// The items of arrays, with a column for each array.
     Unnest,
+    /// `pg_partition_ancestors`, because no table has any.
+    Nothing,
 }
 
 impl Computed {

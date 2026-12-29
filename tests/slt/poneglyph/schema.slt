@@ -11,7 +11,7 @@ query ?
 SELECT column_name, ordinal_position, is_nullable, data_type FROM information_schema.columns WHERE table_name = 't' ORDER BY ordinal_position
 ----
 a 1 NO integer
-b 2 YES text
+b 2 YES "character varying"
 c 3 NO numeric
 
 query ?
@@ -38,10 +38,10 @@ statement error (42P01)
 SELECT 1 FROM tables
 
 statement error (42P01)
-SELECT 1 FROM pg_catalog.pg_class
+SELECT 1 FROM pg_catalog.pg_nope
 
-statement error (42P01)
-SELECT 1 FROM pg_class
+statement error (0A000)
+DELETE FROM pg_class
 
 query ?
 SELECT a FROM public.t

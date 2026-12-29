@@ -1,0 +1,466 @@
+# The system tables, and the functions and types for them
+
+statement ok
+CREATE TABLE books (id int PRIMARY KEY, title varchar(80) NOT NULL DEFAULT 'it''s', price numeric(10, 2) DEFAULT 5.25, isbn uuid DEFAULT gen_random_uuid(), "Added" timestamptz NOT NULL DEFAULT now(), printed date DEFAULT '2026-01-02', sold boolean DEFAULT false, pages smallint DEFAULT -1, copies bigint, UNIQUE (title, isbn))
+
+statement ok
+CREATE TABLE loans (book int NOT NULL REFERENCES books, day date, "Who" text, back boolean, PRIMARY KEY (day, book), CONSTRAINT "one Who" UNIQUE ("Who"))
+
+statement ok
+CREATE INDEX loans_day ON loans (day, "Who")
+
+statement ok
+INSERT INTO books (id) VALUES (1), (2)
+
+query ?
+SELECT relname, relkind, relnatts, relhasindex, relpersistence, relreplident FROM pg_class WHERE oid IN ('books'::regclass, 'loans'::regclass, 'loans_day'::regclass, 'books_pkey'::regclass) ORDER BY 1
+----
+books r 9 t p d
+books_pkey i 1 f p n
+loans r 4 t p d
+loans_day i 2 f p n
+
+query ?
+SELECT c.relname, n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid IN (1259, 1247, 2610) ORDER BY 1
+----
+pg_class pg_catalog
+pg_index pg_catalog
+pg_type pg_catalog
+
+query ?
+SELECT 'books'::regclass, 'books'::regclass::text, 'pg_class'::regclass, 'pg_catalog.pg_class'::regclass, '1259'::regclass, 0::regclass, 123::regclass, NULL::regclass
+----
+books books pg_class pg_class pg_class - 123 NULL
+
+query ?
+SELECT 'pg_class'::regclass::oid, 'pg_class'::regclass::int, 1259::oid, '1259'::oid::regclass, 1259::bigint::oid, 'pg_type'::regclass = 1247, 1247 = 'pg_type'::regclass
+----
+1259 1259 1259 pg_class 1259 t t
+
+query ?
+SELECT ' "books" '::regclass, 'BOOKS'::regclass, '"books"'::regclass::text
+----
+books books books
+
+statement error (42P01)
+SELECT 'nope'::regclass
+
+statement error (42P01)
+SELECT '"BOOKS"'::regclass
+
+statement error (42P01)
+SELECT 'nope.books'::regclass
+
+statement error (42602)
+SELECT ''::regclass
+
+statement error (42602)
+SELECT 'a b'::regclass
+
+statement error (22P02)
+SELECT 'x'::oid
+
+statement error (42704)
+SELECT 'nope'::regtype
+
+statement error (22003)
+SELECT 5000000000::oid
+
+query ?
+SELECT to_regclass('books'), to_regclass('nope'), to_regclass('nope.books'), to_regclass('pg_catalog.pg_class')
+----
+books NULL NULL pg_class
+
+query ?
+SELECT to_regclass('a b'), to_regclass('1259'), '-'::regclass::oid, reltuples FROM pg_class WHERE relname = 'books'
+----
+NULL pg_class 0 -1
+
+query error (42883)
+SELECT -1::oid, (-1)::oid, 4294967295::oid::int, 7::oid::text, 3::smallint::oid
+
+query ?
+SELECT 'int4'::regtype, 'integer'::regtype::oid, 23::regtype, '_text'::regtype, 'bigint[]'::regtype, 'timestamp with time zone'::regtype::text, 1043::regtype::text, 0::regtype
+----
+integer 23 integer text[] bigint[] "timestamp with time zone" "character varying" -
+
+query ?
+SELECT 'pg_catalog'::regnamespace, 11::regnamespace::text, 'public'::regnamespace::oid
+----
+pg_catalog pg_catalog 2200
+
+query ?
+SELECT ' "public" '::regnamespace, 'PUBLIC'::regnamespace
+----
+public public
+
+statement error (3F000)
+SELECT 'nope'::regnamespace
+
+query ?
+SELECT '-1'::oid, '-2147483648'::oid, '"int4"'::regtype, '"pg_catalog"."int4"'::regtype, '"char"'::regtype
+----
+4294967295 2147483648 integer integer "char"
+
+statement error (22003)
+SELECT '-2147483649'::oid
+
+statement error (42704)
+SELECT '"integer"'::regtype
+
+query ?
+SELECT c.relname, v.oid FROM (VALUES (1259), (5)) v (oid) JOIN pg_class c USING (oid)
+----
+pg_class 1259
+
+query ?
+SELECT oid, relname FROM (VALUES (1259::bigint)) v (oid) LEFT JOIN pg_class USING (oid)
+----
+1259 pg_class
+
+query ?
+SELECT oid, relname FROM pg_class FULL JOIN (VALUES (1259), (5)) v (oid) USING (oid) WHERE oid IN (5, 1259) ORDER BY 1
+----
+5 NULL
+1259 pg_class
+
+query ?
+SELECT pg_type_is_visible(NULL), pg_type_is_visible(23), pg_relation_is_publishable(NULL::regclass)
+----
+NULL t NULL
+
+statement error (42P01)
+SELECT pg_relation_size('nope')
+
+query ?
+SELECT tablename, hastriggers FROM pg_tables WHERE tablename IN ('books', 'loans') ORDER BY 1
+----
+books t
+loans t
+
+query ?
+SELECT regclass 'books', regtype 'int4', regnamespace 'public', oid '5'
+----
+books integer public 5
+
+query ?
+SELECT relname, relreplident FROM pg_class WHERE oid IN (1259, 'books'::regclass) ORDER BY 1
+----
+books d
+pg_class n
+
+query ?
+SELECT oid::regclass FROM pg_class WHERE oid IN (1259, 1249, 1255) ORDER BY 1
+----
+pg_attribute
+pg_proc
+pg_class
+
+query ?
+SELECT oid::regclass AS name FROM pg_class WHERE oid IN (1259, 1249, 1255) ORDER BY name DESC LIMIT 2
+----
+pg_class
+pg_proc
+
+query ?
+SELECT oid::regclass::text FROM pg_class WHERE oid IN (1259, 1249, 1255) ORDER BY 1
+----
+pg_attribute
+pg_class
+pg_proc
+
+query ?
+SELECT DISTINCT oid::regclass, relkind FROM pg_class WHERE oid IN (1259, 1249, 1255) ORDER BY 1
+----
+pg_attribute r
+pg_proc r
+pg_class r
+
+query ?
+SELECT typelem::regtype, count(*) FROM pg_type WHERE oid IN (1007, 1009) GROUP BY typelem ORDER BY typelem
+----
+integer 1
+text 1
+
+query ?
+SELECT 1259::oid::regclass UNION ALL VALUES ('pg_type'::regclass) ORDER BY 1
+----
+pg_type
+pg_class
+
+query ?
+SELECT min(oid), max(oid) FROM pg_type WHERE typname IN ('int4', 'text', 'bool')
+----
+16 25
+
+statement error (42883)
+SELECT sum(oid) FROM pg_type
+
+statement error (42883)
+SELECT 1::oid + 1
+
+statement error (42883)
+SELECT 1::oid = 'a'::text
+
+statement error (42883)
+SELECT 1::oid = 1.5
+
+query ?
+SELECT 26 = ANY (ARRAY[25, 26]::oid[]), ARRAY[1::oid, 2], '{1,2}'::oid[], 23::oid IN (SELECT oid FROM pg_type), 1::oid < 2
+----
+t {1,2} {1,2} t t
+
+query ?
+SELECT array_agg(oid ORDER BY oid) FROM pg_type WHERE typname IN ('int4', 'text', 'bool')
+----
+{16,23,25}
+
+query ?
+SELECT format_type(23, NULL), format_type(1043, 54), format_type(1043, -1), format_type(1700, 1310726), format_type(1700, -1), format_type(1009, -1), format_type(1184, NULL), format_type(NULL, 5), format_type(0, NULL), format_type(99999, NULL)
+----
+integer "character varying(50)" "character varying" numeric(20,2) numeric text[] "timestamp with time zone" NULL - ???
+
+query ?
+SELECT attname, attnum, format_type(atttypid, atttypmod), attnotnull, atthasdef, attlen, attbyval, attalign, attstorage, attndims, attisdropped, attidentity, attgenerated FROM pg_attribute WHERE attrelid = 'books'::regclass AND attnum > 0 ORDER BY attnum
+----
+id 1 integer t f 4 t i p 0 f "" ""
+title 2 "character varying(80)" t t -1 f i x 0 f "" ""
+price 3 numeric(10,2) f t -1 f i m 0 f "" ""
+isbn 4 uuid f t 16 f c p 0 f "" ""
+Added 5 "timestamp with time zone" t t 8 t d p 0 f "" ""
+printed 6 date f t 4 t i p 0 f "" ""
+sold 7 boolean f t 1 t c p 0 f "" ""
+pages 8 smallint f t 2 t s p 0 f "" ""
+copies 9 bigint f f 8 t d p 0 f "" ""
+
+query ?
+SELECT attname, attnum, atttypid::regtype, atttypmod, attnotnull, atthasdef, attcollation FROM pg_attribute WHERE attrelid = 'loans'::regclass AND attnum > 0 ORDER BY attnum
+----
+book 1 integer -1 t f 0
+day 2 date -1 t f 0
+Who 3 text -1 f f 100
+back 4 boolean -1 f f 0
+
+query ?
+SELECT attname, attnum, atttypid::regtype, attnotnull FROM pg_attribute WHERE attrelid = 'loans_day'::regclass ORDER BY attnum
+----
+day 1 date f
+Who 2 text f
+
+query ?
+SELECT a.attname, pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum WHERE d.adrelid = 'books'::regclass ORDER BY a.attnum
+----
+title "'it''s'::character varying"
+price 5.25
+isbn gen_random_uuid()
+Added now()
+printed '2026-01-02'::date
+sold false
+pages '-1'::integer
+
+query ?
+SELECT i.indexrelid::regclass::text, i.indrelid::regclass, indnatts, indnkeyatts, indisunique, indisprimary, indisvalid, indisready, indislive, indimmediate, indnullsnotdistinct, indisclustered, indexprs, indpred FROM pg_index i WHERE indrelid = 'loans'::regclass ORDER BY 1
+----
+"\"one Who\"" loans 1 1 t f t t t t f f NULL NULL
+loans_day loans 2 2 f f t t t t f f NULL NULL
+loans_pkey loans 2 2 t t t t t t f f NULL NULL
+
+query ?
+SELECT pg_get_indexdef(indexrelid, 0, true), pg_get_indexdef(indexrelid, 1, true), pg_get_indexdef(indexrelid, 2, false), pg_get_indexdef(indexrelid, 9, false) FROM pg_index WHERE indrelid = 'loans'::regclass ORDER BY 1
+----
+"CREATE INDEX loans_day ON loans USING btree (day, \"Who\")" day "Who" ""
+"CREATE UNIQUE INDEX \"one Who\" ON loans USING btree (\"Who\")" "Who" "" ""
+"CREATE UNIQUE INDEX loans_pkey ON loans USING btree (day, book)" day book ""
+
+query ?
+SELECT pg_get_indexdef(1259), pg_get_indexdef(NULL), pg_get_constraintdef(5)
+----
+NULL NULL NULL
+
+query ?
+SELECT conname, contype, conrelid::regclass, confrelid::regclass, conindid::regclass, conkey, confkey, confupdtype, confdeltype, confmatchtype, convalidated, condeferrable, condeferred, connoinherit, conislocal, conparentid FROM pg_constraint WHERE conrelid IN ('books'::regclass, 'loans'::regclass) ORDER BY conname
+----
+books_pkey p books - books_pkey {1} NULL " " " " " " t f f t t 0
+books_title_isbn_key u books - books_title_isbn_key {2,4} NULL " " " " " " t f f t t 0
+loans_book_fkey f loans books books_pkey {1} {1} a a s t f f t t 0
+loans_pkey p loans - loans_pkey {2,1} NULL " " " " " " t f f t t 0
+"one Who" u loans - "\"one Who\"" {3} NULL " " " " " " t f f t t 0
+
+query ?
+SELECT conname, pg_get_constraintdef(oid), pg_get_constraintdef(oid, true) FROM pg_constraint WHERE conrelid = 'loans'::regclass ORDER BY 1
+----
+loans_book_fkey "FOREIGN KEY (book) REFERENCES books(id)" "FOREIGN KEY (book) REFERENCES books(id)"
+loans_pkey "PRIMARY KEY (day, book)" "PRIMARY KEY (day, book)"
+"one Who" "UNIQUE (\"Who\")" "UNIQUE (\"Who\")"
+
+query ?
+SELECT conname FROM pg_constraint WHERE confrelid = 'books'::regclass
+----
+loans_book_fkey
+
+query ?
+SELECT typname, typlen, typbyval, typtype, typcategory, typispreferred, typelem::regtype, typarray::regtype, typalign, typstorage, typbasetype, typtypmod, typcollation, typrelid, typdelim, typisdefined, typnotnull, typndims FROM pg_type WHERE typname IN ('bool', 'char', 'name', 'int8', 'int2', 'int4', 'text', 'oid', 'varchar', 'date', 'timestamptz', 'numeric', 'regclass', 'regtype', 'uuid', 'regnamespace') AND typnamespace = 11 ORDER BY typname
+----
+bool 1 t b B t - boolean[] c p 0 -1 0 0 , t f 0
+char 1 t b Z f - "char"[] c p 0 -1 0 0 , t f 0
+date 4 t b D f - date[] i p 0 -1 0 0 , t f 0
+int2 2 t b N f - smallint[] s p 0 -1 0 0 , t f 0
+int4 4 t b N f - integer[] i p 0 -1 0 0 , t f 0
+int8 8 t b N f - bigint[] d p 0 -1 0 0 , t f 0
+name 64 f b S f "char" name[] c p 0 -1 950 0 , t f 0
+numeric -1 f b N f - numeric[] i m 0 -1 0 0 , t f 0
+oid 4 t b N t - oid[] i p 0 -1 0 0 , t f 0
+regclass 4 t b N f - regclass[] i p 0 -1 0 0 , t f 0
+regnamespace 4 t b N f - regnamespace[] i p 0 -1 0 0 , t f 0
+regtype 4 t b N f - regtype[] i p 0 -1 0 0 , t f 0
+text -1 f b S t - text[] i x 0 -1 100 0 , t f 0
+timestamptz 8 t b D t - "timestamp with time zone[]" d p 0 -1 0 0 , t f 0
+uuid 16 f b U f - uuid[] c p 0 -1 0 0 , t f 0
+varchar -1 f b S f - "character varying[]" i x 0 -1 100 0 , t f 0
+
+query ?
+SELECT typname, typlen, typbyval, typcategory, typelem::regtype, typarray, typalign, typstorage, typcollation FROM pg_type WHERE typname IN ('_bool', '_char', '_name', '_int8', '_int2', '_int4', '_text', '_oid', '_varchar', '_date', '_timestamptz', '_numeric', '_regclass', '_regtype', '_uuid', '_regnamespace') AND typnamespace = 11 ORDER BY typname
+----
+_bool -1 f A boolean 0 i x 0
+_char -1 f A "char" 0 i x 0
+_date -1 f A date 0 i x 0
+_int2 -1 f A smallint 0 i x 0
+_int4 -1 f A integer 0 i x 0
+_int8 -1 f A bigint 0 d x 0
+_name -1 f A name 0 i x 950
+_numeric -1 f A numeric 0 i x 0
+_oid -1 f A oid 0 i x 0
+_regclass -1 f A regclass 0 i x 0
+_regnamespace -1 f A regnamespace 0 i x 0
+_regtype -1 f A regtype 0 i x 0
+_text -1 f A text 0 i x 100
+_timestamptz -1 f A "timestamp with time zone" 0 d x 0
+_uuid -1 f A uuid 0 i x 0
+_varchar -1 f A "character varying" 0 i x 100
+
+query ?
+SELECT amname, amtype FROM pg_am WHERE oid IN (2, 403) ORDER BY 1
+----
+btree i
+heap t
+
+query ?
+SELECT collname, collprovider, collnamespace FROM pg_collation WHERE oid IN (100) ORDER BY 1
+----
+default d 11
+
+query ?
+SELECT tablename, hasindexes, hasrules, rowsecurity FROM pg_tables WHERE tablename IN ('books', 'loans') ORDER BY 1
+----
+books t f f
+loans t f f
+
+query ?
+SELECT tablename, indexname FROM pg_indexes WHERE tablename IN ('books', 'loans') ORDER BY 2
+----
+books books_pkey
+books books_title_isbn_key
+loans loans_day
+loans loans_pkey
+loans "one Who"
+
+query ?
+SELECT pg_table_is_visible('books'::regclass), pg_table_is_visible(1259), pg_table_is_visible(5), pg_type_is_visible(23), pg_table_is_visible((SELECT oid FROM pg_class WHERE relname = 'columns' AND relkind = 'v'))
+----
+t t NULL t f
+
+query ?
+SELECT pg_get_userbyid(5), pg_encoding_to_char(6), pg_encoding_to_char(-5), obj_description('books'::regclass, 'pg_class'), col_description('books'::regclass, 1)
+----
+"unknown (OID=5)" UTF8 "" NULL NULL
+
+query ?
+SELECT pg_size_pretty(0::bigint), pg_size_pretty(10239::bigint), pg_size_pretty(10240::bigint), pg_size_pretty(-10240::bigint), pg_size_pretty(1048575::bigint), pg_size_pretty(20971520::bigint), pg_size_pretty(5000000000), pg_size_pretty(9223372036854775807)
+----
+"0 bytes" "10239 bytes" "10 kB" "-10 kB" "1024 kB" "20 MB" "4768 MB" "8192 PB"
+
+query ?
+SELECT count(*) FROM pg_trigger t WHERE NOT t.tgisinternal
+----
+0
+
+query ?
+SELECT count(*) FROM pg_inherits
+----
+0
+
+query ?
+SELECT count(*) FROM pg_policy WHERE polroles = '{0}'
+----
+0
+
+query ?
+SELECT pg_partition_ancestors('books')
+----
+
+query ?
+SELECT * FROM pg_partition_ancestors('books'::regclass) WITH ORDINALITY AS a (relid, depth)
+----
+
+query ?
+SELECT c.relname FROM pg_class c LEFT JOIN pg_index i ON i.indexrelid = c.oid WHERE i.indrelid = 'loans'::regclass ORDER BY 1
+----
+loans_day
+loans_pkey
+"one Who"
+
+query ?
+SELECT c.relname, (SELECT count(*) FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0) FROM pg_class c WHERE c.oid IN ('books'::regclass, 'loans'::regclass) ORDER BY 1
+----
+books 9
+loans 4
+
+query ?
+SELECT 'x' || 'books'::regclass || 5::oid
+----
+xbooks5
+
+query ?
+SELECT CASE WHEN true THEN 'books'::regclass END, coalesce(NULL, 'books'::regclass), ('books'::regclass)::text
+----
+books books books
+
+query ?
+SELECT id, 'loans'::regclass FROM books ORDER BY id
+----
+1 loans
+2 loans
+
+query ?
+INSERT INTO books (id, copies, title) SELECT oid, oid, oid::regclass FROM pg_class WHERE relname = 'pg_type' RETURNING id, copies, title, id::oid::regclass
+----
+1247 1247 pg_type pg_type
+
+query ?
+UPDATE books SET copies = 'pg_class'::regclass, title = 'pg_class'::regclass WHERE id = 'pg_type'::regclass RETURNING copies, title
+----
+1259 pg_class
+
+statement error (42804)
+UPDATE books SET pages = 5::oid
+
+statement error (42804)
+UPDATE books SET price = 5::oid
+
+statement error (42846)
+SELECT 5::oid::smallint
+
+statement error (42846)
+SELECT 1.5::oid
+
+statement error (42846)
+SELECT true::oid
+
+query ?
+SELECT id FROM books WHERE id::oid = 'pg_type'::regclass OR id = ANY (ARRAY[1::oid]) ORDER BY id
+----
+1
+1247
+
+statement error (42804)
+SELECT coalesce('books'::regclass, 'a'::text)

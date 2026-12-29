@@ -113,10 +113,11 @@ impl Step {
                 Some(targets.iter().copied().zip(values).collect::<Vec<_>>())
             }
         };
-        Some(Self::with(table, change.rows.filter.clone(), set, |expr| {
+        let step = Self::with(table, change.rows.filter.clone(), set, |expr| {
             expr.fill(params, now);
             expr.answer(answers);
-        }))
+        });
+        (!step.looks_up()).then_some(step)
     }
 
     /// Sets columns, or deletes the row, whatever is in it.
@@ -176,6 +177,13 @@ impl Step {
             step.reads.extend(expr.columns());
         }
         step
+    }
+
+    /// Whether it needs to know all tables, which shards don't.
+    pub fn looks_up(&self) -> bool {
+        let values = self.set.iter().flatten().map(|(_, value)| value);
+        let mut exprs = self.filter.iter().chain(values);
+        exprs.any(Expr::looks_up)
     }
 
     /// Whether it can move a row to another key or set a foreign key.
