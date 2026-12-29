@@ -452,6 +452,89 @@ fn new_rows_are_checked_against_their_columns() {
     assert_eq!(key, Err(code::NOT_NULL.into()));
 }
 
+/// Reading a few rows of one shard must leave its thread to other clients. This kind of runtime has only
+/// one, and `block_in_place` panics there.
+#[test]
+fn a_small_select_does_not_block_the_thread() {
+    let mut client = Client::new();
+    client.ok("CREATE TABLE lines (page int, line int, n int, PRIMARY KEY (page, line))");
+    client.ok("INSERT INTO lines VALUES (1, 1, 7), (1, 2, 5), (1, 3, 6)");
+    client.ok("BEGIN; INSERT INTO lines VALUES (1, 4, 4)");
+    let runtime = tokio::runtime::Builder::new_current_thread().build();
+    let runtime = runtime.unwrap();
+    for (sql, expected) in [
+        ("SELECT n FROM t WHERE id = 2", vec!["20"]),
+        ("SELECT n FROM t WHERE id = 4", vec![]),
+        ("SELECT n FROM t WHERE id = 2 LIMIT 0", vec![]),
+        (
+            "SELECT n FROM lines WHERE page = 1 ORDER BY n LIMIT 2 OFFSET 1",
+            vec!["5", "6"],
+        ),
+        ("SELECT sum(n) FROM lines WHERE page = 1", vec!["22"]),
+    ] {
+        let (outcomes, error) = runtime.block_on(client.session.run_script(sql));
+        assert!(error.is_none(), "{sql}: {error:?}");
+        let Some(Outcome::Rows { rows, .. }) = outcomes.last() else {
+            panic!("{sql} returned no rows");
+        };
+        let rows: Vec<_> = rows.iter().map(|r| line(r)).collect();
+        assert_eq!(rows, expected, "{sql}");
+    }
+}
+
+#[test]
+fn a_select_with_many_rows_of_one_shard_is_complete() {
+    let mut client = Client::new();
+    client.ok("CREATE TABLE lines (page int, line int, n int, PRIMARY KEY (page, line))");
+    let rows = |from: i32| (from..from + 1_500).map(|i| format!("(1, {i}, {})", -i));
+    let insert = |from| {
+        let rows = rows(from).collect::<Vec<_>>().join(", ");
+        format!("INSERT INTO lines VALUES {rows}")
+    };
+    client.ok(&insert(0));
+    let sql = "SELECT line FROM lines WHERE page = 1 ORDER BY n";
+    let expected = |count: i32| (0..count).rev().map(|i| i.to_string()).collect::<Vec<_>>();
+    assert_eq!(client.ok(sql), expected(1_500).join(", "));
+    // Now with as many of its own.
+    client.ok("BEGIN");
+    client.ok(&insert(1_500));
+    assert_eq!(client.ok(sql), expected(3_000).join(", "));
+}
+
+/// These read one shard, but could take their thread too long. On a runtime with one thread,
+/// `block_in_place` panics, which shows that they use it.
+#[test]
+fn a_select_with_much_work_gets_a_thread_of_its_own() {
+    let list = (1..=100).map(|i| i.to_string()).collect::<Vec<_>>();
+    let list = list.join(", ");
+    let in_lists =
+        format!("SELECT n FROM lines WHERE page = 1 AND line IN ({list}) AND n IN ({list})");
+    let large = format!("INSERT INTO texts VALUES (1, 1, '{}')", "x".repeat(100_000));
+    let many = (0..101)
+        .map(|i| format!("(1, {i}, '')"))
+        .collect::<Vec<_>>();
+    let many = format!("INSERT INTO texts VALUES {}", many.join(", "));
+    let count = "SELECT count(*) FROM texts WHERE page = 1 AND line >= 0";
+    for (own, sql, expected) in [
+        ("SELECT 1", in_lists.as_str(), "7"),
+        (&large, count, "1"),
+        (&many, count, "101"),
+    ] {
+        let mut client = Client::new();
+        client.ok("CREATE TABLE lines (page int, line int, n int, PRIMARY KEY (page, line, n))");
+        client.ok("CREATE TABLE texts (page int, line int, s text, PRIMARY KEY (page, line))");
+        client.ok("INSERT INTO lines VALUES (1, 1, 7)");
+        client.ok("BEGIN");
+        client.ok(own);
+        assert_eq!(client.ok(sql), expected);
+        let runtime = tokio::runtime::Builder::new_current_thread().build();
+        let runtime = runtime.unwrap();
+        let run = || runtime.block_on(client.session.run_script(sql));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+        assert!(result.is_err(), "{own:.30}: {sql:.60}");
+    }
+}
+
 /// Shards can have clocks that are ahead of others. A row that is made after somebody has looked for such rows
 /// must still get a later time, also in a table that is new.
 #[test]

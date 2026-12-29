@@ -115,6 +115,15 @@ pub(in crate::sql) fn can_look_up(
     }
 }
 
+/// How many values it takes to write down the keys that [`choose_accesses`] looks for, with one for each
+/// column of the table.
+pub(super) fn key_cells(table: &Table, filter: Option<&Expr>) -> usize {
+    let known = Known::new(table, filter);
+    let choices = table.key.iter().map_while(|i| known.choices[*i].as_ref());
+    let keys = choices.fold(1, |keys: usize, c| keys.saturating_mul(c.len()));
+    keys.saturating_mul(table.columns.len())
+}
+
 /// The most places where a query looks up something. With more, it reads the whole table.
 pub(super) const MAX_ACCESSES: usize = 10_000;
 /// The most values that finding these places can keep in memory.
