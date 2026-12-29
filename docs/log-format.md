@@ -141,6 +141,7 @@ Each value is a type (1) and its bytes. The type of the column is not needed to 
 | 4 | text | length (4), UTF-8 |
 | 5 | UUID | in the usual UUID order (16) |
 | 6 | timestamptz | microseconds since the Unix epoch, signed (8) |
+| 7 | date | days since the Unix epoch, signed (4) |
 
 A row holds the values of all its columns in order. Its key holds the columns of the primary key, in
 another form, in which the bytes of keys have the same order as their values. It has no types:
@@ -149,6 +150,7 @@ another form, in which the bytes of keys have the same order as their values. It
 | --- | --- |
 | boolean | 0 or 1 (1) |
 | integer, timestamptz | big-endian, with the highest bit flipped (8) |
+| date | big-endian, with the highest bit flipped (4) |
 | numeric | see below |
 | text | UTF-8, with 255 after each zero byte, then two zero bytes |
 | UUID | in the usual UUID order (16) |
@@ -169,10 +171,10 @@ columns in the primary key, their positions from 0, the number of columns that d
 positions. A column is:
 
 - its name
-- its type, from 0: boolean, smallint, integer, bigint, numeric, text, uuid, timestamptz
+- its type, from 0: boolean, smallint, integer, bigint, numeric, text, uuid, timestamptz, date
 - its limit as three integers: 0, 0, 0 for none, 1, length, 0 for `varchar`, or 2, precision, scale
 - whether it is "not null"
-- its default as an integer and a value: 0 for none, 1 for the value, 2 for `now()`, 3 for
+- its default as an integer and a value: 0 for none, 1 for the value, 2 for `now()` or its day, 3 for
   `uuidv7()`, 4 for `gen_random_uuid()`
 
 Version 3 is for tables with a `CHECK`. After the rest it has the number of checks, and for each its name and its

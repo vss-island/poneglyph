@@ -170,7 +170,7 @@ async fn a_condition_splits_a_table_into_three() {
 /// indexes.
 #[tokio::test]
 async fn ways_to_find_rows_agree() {
-    const VALUES: [(&str, &[&str]); 8] = [
+    const VALUES: [(&str, &[&str]); 9] = [
         ("smallint", &["-300", "-1", "0", "1", "2", "255", "256"]),
         ("integer", &["-70000", "-1", "0", "1", "2", "255", "256"]),
         (
@@ -201,6 +201,16 @@ async fn ways_to_find_rows_agree() {
                 "1970-01-01 00:00:00+00",
                 "2026-12-28 12:00:00+00",
                 "2026-12-28 12:00:00.000001+00",
+            ],
+        ),
+        (
+            "date",
+            &[
+                "0001-01-01",
+                "1969-12-31",
+                "1970-01-01",
+                "2026-12-28",
+                "10000-01-01",
             ],
         ),
     ];

@@ -13,7 +13,7 @@ use crate::actor::STACK_SIZE;
 use crate::sql::Database;
 use crate::sql::error::{SqlError, code};
 use crate::sql::session::{Outcome, Session};
-use crate::sql::value::{Type, Value, check_numeric, integer};
+use crate::sql::value::{Type, Value, check_numeric, date, integer};
 use crate::types::Error;
 
 /// Runs one statement after another. It can have one open transaction, like the connection of a client.
@@ -146,6 +146,7 @@ fn convert(value: &Value, ty: Type) -> Result<Value, SqlError> {
                 Err(SqlError::new(code::DATETIME_OUT_OF_RANGE, message))
             }
         },
+        (Value::Date(day), Type::Date) => date(i64::from(*day)),
         (Value::Int(n), Type::Int2 | Type::Int4 | Type::Int8) => integer(*n, ty),
         (Value::Int(n), Type::Numeric) => Ok(Value::Numeric(BigDecimal::from(*n))),
         (Value::Text(text), _) => Value::parse(text, ty),
@@ -197,6 +198,8 @@ mod tests {
                 Type::Timestamptz,
                 Value::Timestamptz(0),
             ),
+            (Value::Date(0), Type::Date, Value::Date(0)),
+            (text("1970-01-02"), Type::Date, Value::Date(1)),
         ] {
             assert_eq!(convert(&value, ty), Ok(expected), "{value:?} as {ty}");
         }
@@ -212,6 +215,12 @@ mod tests {
                 Type::Timestamptz,
                 code::DATETIME_OUT_OF_RANGE,
             ),
+            (
+                Value::Date(i32::MAX),
+                Type::Date,
+                code::DATETIME_OUT_OF_RANGE,
+            ),
+            (Value::Date(0), Type::Timestamptz, code::TYPE_MISMATCH),
         ] {
             let error = convert(&value, ty).unwrap_err();
             assert_eq!(error.code, expected, "{value:?} as {ty}");

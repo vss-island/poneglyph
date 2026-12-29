@@ -212,8 +212,8 @@ it changed one. An `UPDATE` without the condition isn't enough, because it reads
 | --- | --- |
 | Statements | `CREATE TABLE`, `CREATE INDEX`, `INSERT` with `RETURNING` and `ON CONFLICT` with `DO NOTHING` or `DO UPDATE`, `UPDATE` and `DELETE` with `WHERE` and `RETURNING`, `SELECT` with `JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT` and `FOR UPDATE`, `BEGIN`, `COMMIT`, `ROLLBACK`, `BACKUP TO` |
 | Constraints | `PRIMARY KEY`, which every table needs, `NOT NULL`, `CHECK`, `UNIQUE`, `REFERENCES` |
-| Types | `boolean`, `smallint`, `integer`, `bigint`, `numeric`, `text`, `varchar`, `uuid`, `timestamptz` |
-| Functions | `count`, `sum`, `avg`, `min`, `max`, `uuidv7`, `uuidv7_beside`, `gen_random_uuid`, `now`, `coalesce`, `abs`, `lower`, `upper`, `length` |
+| Types | `boolean`, `smallint`, `integer`, `bigint`, `numeric`, `text`, `varchar`, `uuid`, `timestamptz`, `date` |
+| Functions | `count`, `sum`, `avg`, `min`, `max`, `uuidv7`, `uuidv7_beside`, `gen_random_uuid`, `now`, `current_date`, `coalesce`, `abs`, `lower`, `upper`, `length` |
 
 The primary key and the indexes decide how fast a table can be searched. That of `entries` above begins with the account and the
 date:
@@ -302,6 +302,9 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
   returned. It says nothing about rows that it didn't find, so new ones can appear. `FOR SHARE` does the same.
 - **A transaction sees its own changes.** But reading a table after `ON CONFLICT DO NOTHING` in the same
   transaction is an error, and so is using a table that the transaction has created.
+- **Times and dates are in UTC.** `current_date` and a cast from `timestamptz` to `date` give the day in UTC. A `date` can
+  be from the year 1 to 262142. A number of days can be added and subtracted, and the difference of two dates is a
+  number of days. There is no `interval`.
 - Anything else that isn't supported is an error too, and never ignored.
 
 `uuidv7_beside(id)` makes an id on the same shard as another one. A transaction within one shard needs one disk sync

@@ -76,6 +76,11 @@ fn parameters_take_the_type_of_their_surroundings() {
         ("CASE id WHEN $1 THEN $2 ELSE 1.5 END", vec![Int4, Numeric]),
         ("uuidv7_beside($1)", vec![Uuid]),
         ("lower($1)", vec![Text]),
+        ("date '2026-01-01' + $1::int", vec![Int4]),
+        ("date '2026-01-01' - $1", vec![Date]),
+        ("$1 - date '2026-01-01'", vec![Date]),
+        ("date '2026-01-01' < $1", vec![Date]),
+        ("now() < $1", vec![Timestamptz]),
         ("$1", vec![Text]),
         ("$1 = $2", vec![Text, Text]),
         // The first use decides, if the other one can take that type too.

@@ -1534,3 +1534,357 @@ SELECT CAST('not a date' AS timestamptz)
 
 query error (22007)
 SELECT CAST(CAST('not a date' AS text) AS timestamptz)
+
+query error (22007)
+SELECT CAST('' AS date)
+
+query error (22007)
+SELECT CAST(CAST('' AS text) AS date)
+
+query ?
+SELECT CAST('2026-12-28' AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST(CAST('2026-12-28' AS text) AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST('2026-12-28 05:55' AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST(CAST('2026-12-28 05:55' AS text) AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST('2026-12-28 05:55:38' AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST(CAST('2026-12-28 05:55:38' AS text) AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST('2026-12-28T05:55:38Z' AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST(CAST('2026-12-28T05:55:38Z' AS text) AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST('2026-12-28 05:55:38.123456+00' AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST(CAST('2026-12-28 05:55:38.123456+00' AS text) AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST('2026-12-28 05:55:38.1234564+00' AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST(CAST('2026-12-28 05:55:38.1234564+00' AS text) AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST('2026-12-28 05:55:38.1234565+00' AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST(CAST('2026-12-28 05:55:38.1234565+00' AS text) AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST('2026-12-28 05:55:38.1234567+00' AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST(CAST('2026-12-28 05:55:38.1234567+00' AS text) AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST('2026-12-28 05:55:38.9999999+00' AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST(CAST('2026-12-28 05:55:38.9999999+00' AS text) AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST('2026-12-28 05:55:38+05:30' AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST(CAST('2026-12-28 05:55:38+05:30' AS text) AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST('2026-12-28 05:55:38-08' AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST(CAST('2026-12-28 05:55:38-08' AS text) AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST('2026-12-28 05:55:38 +02:00' AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST(CAST('2026-12-28 05:55:38 +02:00' AS text) AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST('2026-12-28 05:55:60' AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST(CAST('2026-12-28 05:55:60' AS text) AS date)
+----
+2026-12-28
+
+query error (22008)
+SELECT CAST('2026-12-28 05:60:00' AS date)
+
+query error (22008)
+SELECT CAST(CAST('2026-12-28 05:60:00' AS text) AS date)
+
+query ?
+SELECT CAST('2026-12-28 24:00:00' AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST(CAST('2026-12-28 24:00:00' AS text) AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST('2026-12-28 24:00:00+05:30' AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST(CAST('2026-12-28 24:00:00+05:30' AS text) AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST('2026-12-28 24:00:00-08' AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST(CAST('2026-12-28 24:00:00-08' AS text) AS date)
+----
+2026-12-28
+
+query error (22008)
+SELECT CAST('2026-12-28 24:00:01' AS date)
+
+query error (22008)
+SELECT CAST(CAST('2026-12-28 24:00:01' AS text) AS date)
+
+query error (22008)
+SELECT CAST('2026-12-28 24:01:00+00' AS date)
+
+query error (22008)
+SELECT CAST(CAST('2026-12-28 24:01:00+00' AS text) AS date)
+
+query error (22008)
+SELECT CAST('2026-12-28 25:00:00' AS date)
+
+query error (22008)
+SELECT CAST(CAST('2026-12-28 25:00:00' AS text) AS date)
+
+query error (22008)
+SELECT CAST('2026-02-29' AS date)
+
+query error (22008)
+SELECT CAST(CAST('2026-02-29' AS text) AS date)
+
+query ?
+SELECT CAST('2024-02-29' AS date)
+----
+2024-02-29
+
+query ?
+SELECT CAST(CAST('2024-02-29' AS text) AS date)
+----
+2024-02-29
+
+query error (22008)
+SELECT CAST('1900-02-29' AS date)
+
+query error (22008)
+SELECT CAST(CAST('1900-02-29' AS text) AS date)
+
+query ?
+SELECT CAST('2000-02-29' AS date)
+----
+2000-02-29
+
+query ?
+SELECT CAST(CAST('2000-02-29' AS text) AS date)
+----
+2000-02-29
+
+query error (22008)
+SELECT CAST('2026-13-01' AS date)
+
+query error (22008)
+SELECT CAST(CAST('2026-13-01' AS text) AS date)
+
+query error (22008)
+SELECT CAST('2026-00-01' AS date)
+
+query error (22008)
+SELECT CAST(CAST('2026-00-01' AS text) AS date)
+
+query error (22008)
+SELECT CAST('2026-01-32' AS date)
+
+query error (22008)
+SELECT CAST(CAST('2026-01-32' AS text) AS date)
+
+query error (22008)
+SELECT CAST('2026-01-00' AS date)
+
+query error (22008)
+SELECT CAST(CAST('2026-01-00' AS text) AS date)
+
+query ?
+SELECT CAST('0001-01-01' AS date)
+----
+0001-01-01
+
+query ?
+SELECT CAST(CAST('0001-01-01' AS text) AS date)
+----
+0001-01-01
+
+query error (22008)
+SELECT CAST('0000-01-01' AS date)
+
+query error (22008)
+SELECT CAST(CAST('0000-01-01' AS text) AS date)
+
+query error (22007)
+SELECT CAST('not a date' AS date)
+
+query error (22007)
+SELECT CAST(CAST('not a date' AS text) AS date)
+
+query ?
+SELECT CAST(' 2026-12-28 ' AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST(CAST(' 2026-12-28 ' AS text) AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST('2026-1-5' AS date)
+----
+2026-01-05
+
+query ?
+SELECT CAST(CAST('2026-1-5' AS text) AS date)
+----
+2026-01-05
+
+query ?
+SELECT CAST('2026-12-28T23:55:38-08' AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST(CAST('2026-12-28T23:55:38-08' AS text) AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST('2026-12-28 05:55' AS date)
+----
+2026-12-28
+
+query ?
+SELECT CAST(CAST('2026-12-28 05:55' AS text) AS date)
+----
+2026-12-28
+
+query error (22007)
+SELECT CAST('2026-12-28 05:55:38 foo' AS date)
+
+query error (22007)
+SELECT CAST(CAST('2026-12-28 05:55:38 foo' AS text) AS date)
+
+query error (22007)
+SELECT CAST('2026-12-28x' AS date)
+
+query error (22007)
+SELECT CAST(CAST('2026-12-28x' AS text) AS date)
+
+query error (22007)
+SELECT CAST('2026-02-29x' AS date)
+
+query error (22007)
+SELECT CAST(CAST('2026-02-29x' AS text) AS date)
+
+query error (22007)
+SELECT CAST('2026-12' AS date)
+
+query error (22007)
+SELECT CAST(CAST('2026-12' AS text) AS date)
+
+query error (22008)
+SELECT CAST('26-12-28' AS date)
+
+query error (22008)
+SELECT CAST(CAST('26-12-28' AS text) AS date)
+
+query ?
+SELECT CAST('10000-02-29' AS date)
+----
+10000-02-29
+
+query ?
+SELECT CAST(CAST('10000-02-29' AS text) AS date)
+----
+10000-02-29
+
+query error (22007)
+SELECT CAST('' AS date)
+
+query error (22007)
+SELECT CAST(CAST('' AS text) AS date)

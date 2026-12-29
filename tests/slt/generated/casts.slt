@@ -92,6 +92,15 @@ query error (42846)
 SELECT CAST(CAST(NULL AS boolean) AS timestamptz)
 
 query error (42846)
+SELECT CAST(CAST('false' AS boolean) AS date)
+
+query error (42846)
+SELECT CAST(CAST('true' AS boolean) AS date)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS boolean) AS date)
+
+query error (42846)
 SELECT CAST(CAST('-32768' AS smallint) AS boolean)
 
 query error (42846)
@@ -362,6 +371,30 @@ SELECT CAST(CAST('32767' AS smallint) AS timestamptz)
 
 query error (42846)
 SELECT CAST(CAST(NULL AS smallint) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('-32768' AS smallint) AS date)
+
+query error (42846)
+SELECT CAST(CAST('-32767' AS smallint) AS date)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS smallint) AS date)
+
+query error (42846)
+SELECT CAST(CAST('0' AS smallint) AS date)
+
+query error (42846)
+SELECT CAST(CAST('1' AS smallint) AS date)
+
+query error (42846)
+SELECT CAST(CAST('2' AS smallint) AS date)
+
+query error (42846)
+SELECT CAST(CAST('32767' AS smallint) AS date)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS smallint) AS date)
 
 query ?
 SELECT CAST(CAST('-2147483648' AS integer) AS boolean)
@@ -644,6 +677,30 @@ SELECT CAST(CAST('2147483647' AS integer) AS timestamptz)
 
 query error (42846)
 SELECT CAST(CAST(NULL AS integer) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('-2147483648' AS integer) AS date)
+
+query error (42846)
+SELECT CAST(CAST('-2147483647' AS integer) AS date)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS integer) AS date)
+
+query error (42846)
+SELECT CAST(CAST('0' AS integer) AS date)
+
+query error (42846)
+SELECT CAST(CAST('1' AS integer) AS date)
+
+query error (42846)
+SELECT CAST(CAST('3' AS integer) AS date)
+
+query error (42846)
+SELECT CAST(CAST('2147483647' AS integer) AS date)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS integer) AS date)
 
 query error (42846)
 SELECT CAST(CAST('-9223372036854775808' AS bigint) AS boolean)
@@ -934,6 +991,33 @@ SELECT CAST(CAST('9223372036854775807' AS bigint) AS timestamptz)
 
 query error (42846)
 SELECT CAST(CAST(NULL AS bigint) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('-9223372036854775808' AS bigint) AS date)
+
+query error (42846)
+SELECT CAST(CAST('-9223372036854775807' AS bigint) AS date)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS bigint) AS date)
+
+query error (42846)
+SELECT CAST(CAST('0' AS bigint) AS date)
+
+query error (42846)
+SELECT CAST(CAST('1' AS bigint) AS date)
+
+query error (42846)
+SELECT CAST(CAST('10' AS bigint) AS date)
+
+query error (42846)
+SELECT CAST(CAST('3037000500' AS bigint) AS date)
+
+query error (42846)
+SELECT CAST(CAST('9223372036854775807' AS bigint) AS date)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS bigint) AS date)
 
 query error (42846)
 SELECT CAST(CAST('-9223372036854775809' AS numeric) AS boolean)
@@ -1465,6 +1549,54 @@ SELECT CAST(CAST('340282366920938463463374607431768211455' AS numeric) AS timest
 query error (42846)
 SELECT CAST(CAST(NULL AS numeric) AS timestamptz)
 
+query error (42846)
+SELECT CAST(CAST('-9223372036854775809' AS numeric) AS date)
+
+query error (42846)
+SELECT CAST(CAST('-1.50' AS numeric) AS date)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS numeric) AS date)
+
+query error (42846)
+SELECT CAST(CAST('-0.0001' AS numeric) AS date)
+
+query error (42846)
+SELECT CAST(CAST('0' AS numeric) AS date)
+
+query error (42846)
+SELECT CAST(CAST('0.000' AS numeric) AS date)
+
+query error (42846)
+SELECT CAST(CAST('0.00000000000000000001' AS numeric) AS date)
+
+query error (42846)
+SELECT CAST(CAST('0.5' AS numeric) AS date)
+
+query error (42846)
+SELECT CAST(CAST('1' AS numeric) AS date)
+
+query error (42846)
+SELECT CAST(CAST('1.000' AS numeric) AS date)
+
+query error (42846)
+SELECT CAST(CAST('3' AS numeric) AS date)
+
+query error (42846)
+SELECT CAST(CAST('9999' AS numeric) AS date)
+
+query error (42846)
+SELECT CAST(CAST('10000' AS numeric) AS date)
+
+query error (42846)
+SELECT CAST(CAST('99999999.99999999' AS numeric) AS date)
+
+query error (42846)
+SELECT CAST(CAST('340282366920938463463374607431768211455' AS numeric) AS date)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS numeric) AS date)
+
 query error (22P02)
 SELECT CAST(CAST('' AS text) AS boolean)
 
@@ -1885,6 +2017,53 @@ SELECT CAST(CAST(NULL AS text) AS timestamptz)
 ----
 NULL
 
+query error (22007)
+SELECT CAST(CAST('' AS text) AS date)
+
+query error (22007)
+SELECT CAST(CAST(' ' AS text) AS date)
+
+query error (22007)
+SELECT CAST(CAST('A' AS text) AS date)
+
+query error (22007)
+SELECT CAST(CAST('a' AS text) AS date)
+
+query error (22007)
+SELECT CAST(CAST('a ' AS text) AS date)
+
+query error (22007)
+SELECT CAST(CAST('ab' AS text) AS date)
+
+query error (22007)
+SELECT CAST(CAST('b' AS text) AS date)
+
+query error (22007)
+SELECT CAST(CAST('Z' AS text) AS date)
+
+query error (22007)
+SELECT CAST(CAST('é' AS text) AS date)
+
+query error (22007)
+SELECT CAST(CAST('É' AS text) AS date)
+
+query error (22007)
+SELECT CAST(CAST('z' AS text) AS date)
+
+query error (22007)
+SELECT CAST(CAST('☃' AS text) AS date)
+
+query error (22007)
+SELECT CAST(CAST('10' AS text) AS date)
+
+query error (22007)
+SELECT CAST(CAST('9' AS text) AS date)
+
+query ?
+SELECT CAST(CAST(NULL AS text) AS date)
+----
+NULL
+
 query error (42846)
 SELECT CAST(CAST('00000000-0000-0000-0000-000000000000' AS uuid) AS boolean)
 
@@ -2054,6 +2233,24 @@ query error (42846)
 SELECT CAST(CAST(NULL AS uuid) AS timestamptz)
 
 query error (42846)
+SELECT CAST(CAST('00000000-0000-0000-0000-000000000000' AS uuid) AS date)
+
+query error (42846)
+SELECT CAST(CAST('00000000-0000-0000-0000-000000000001' AS uuid) AS date)
+
+query error (42846)
+SELECT CAST(CAST('01941f29-7c00-7aaa-bfff-ffffffffffff' AS uuid) AS date)
+
+query error (42846)
+SELECT CAST(CAST('80000000-0000-0000-0000-000000000000' AS uuid) AS date)
+
+query error (42846)
+SELECT CAST(CAST('ffffffff-ffff-ffff-ffff-ffffffffffff' AS uuid) AS date)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS uuid) AS date)
+
+query error (42846)
 SELECT CAST(CAST('1969-12-31 23:59:59.999999+00' AS timestamptz) AS boolean)
 
 query error (42846)
@@ -2218,6 +2415,267 @@ SELECT CAST(CAST('9999-12-31 23:59:59.999999+00' AS timestamptz) AS timestamptz)
 
 query ?
 SELECT CAST(CAST(NULL AS timestamptz) AS timestamptz)
+----
+NULL
+
+query ?
+SELECT CAST(CAST('1969-12-31 23:59:59.999999+00' AS timestamptz) AS date)
+----
+1969-12-31
+
+query ?
+SELECT CAST(CAST('1970-01-01 00:00:00+00' AS timestamptz) AS date)
+----
+1970-01-01
+
+query ?
+SELECT CAST(CAST('2000-01-01 00:00:00+00' AS timestamptz) AS date)
+----
+2000-01-01
+
+query ?
+SELECT CAST(CAST('2000-02-29 12:00:00.5+00' AS timestamptz) AS date)
+----
+2000-02-29
+
+query ?
+SELECT CAST(CAST('9999-12-31 23:59:59.999999+00' AS timestamptz) AS date)
+----
+9999-12-31
+
+query ?
+SELECT CAST(CAST(NULL AS timestamptz) AS date)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('0001-01-01' AS date) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31' AS date) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01' AS date) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29' AS date) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31' AS date) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('10000-01-01' AS date) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS date) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('0001-01-01' AS date) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31' AS date) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01' AS date) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29' AS date) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31' AS date) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('10000-01-01' AS date) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS date) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('0001-01-01' AS date) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31' AS date) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01' AS date) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29' AS date) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31' AS date) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('10000-01-01' AS date) AS integer)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS date) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('0001-01-01' AS date) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31' AS date) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01' AS date) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29' AS date) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31' AS date) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('10000-01-01' AS date) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS date) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('0001-01-01' AS date) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31' AS date) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01' AS date) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29' AS date) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31' AS date) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('10000-01-01' AS date) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS date) AS numeric)
+
+query ?
+SELECT CAST(CAST('0001-01-01' AS date) AS text)
+----
+0001-01-01
+
+query ?
+SELECT CAST(CAST('1969-12-31' AS date) AS text)
+----
+1969-12-31
+
+query ?
+SELECT CAST(CAST('1970-01-01' AS date) AS text)
+----
+1970-01-01
+
+query ?
+SELECT CAST(CAST('2000-02-29' AS date) AS text)
+----
+2000-02-29
+
+query ?
+SELECT CAST(CAST('9999-12-31' AS date) AS text)
+----
+9999-12-31
+
+query ?
+SELECT CAST(CAST('10000-01-01' AS date) AS text)
+----
+10000-01-01
+
+query ?
+SELECT CAST(CAST(NULL AS date) AS text)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('0001-01-01' AS date) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31' AS date) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01' AS date) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29' AS date) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31' AS date) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('10000-01-01' AS date) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS date) AS uuid)
+
+query ?
+SELECT CAST(CAST('0001-01-01' AS date) AS timestamptz)
+----
+0001-01-01 00:00:00+00
+
+query ?
+SELECT CAST(CAST('1969-12-31' AS date) AS timestamptz)
+----
+1969-12-31 00:00:00+00
+
+query ?
+SELECT CAST(CAST('1970-01-01' AS date) AS timestamptz)
+----
+1970-01-01 00:00:00+00
+
+query ?
+SELECT CAST(CAST('2000-02-29' AS date) AS timestamptz)
+----
+2000-02-29 00:00:00+00
+
+query ?
+SELECT CAST(CAST('9999-12-31' AS date) AS timestamptz)
+----
+9999-12-31 00:00:00+00
+
+query ?
+SELECT CAST(CAST('10000-01-01' AS date) AS timestamptz)
+----
+"10000-01-01 00:00:00+00"
+
+query ?
+SELECT CAST(CAST(NULL AS date) AS timestamptz)
+----
+NULL
+
+query ?
+SELECT CAST(CAST('0001-01-01' AS date) AS date)
+----
+0001-01-01
+
+query ?
+SELECT CAST(CAST('1969-12-31' AS date) AS date)
+----
+1969-12-31
+
+query ?
+SELECT CAST(CAST('1970-01-01' AS date) AS date)
+----
+1970-01-01
+
+query ?
+SELECT CAST(CAST('2000-02-29' AS date) AS date)
+----
+2000-02-29
+
+query ?
+SELECT CAST(CAST('9999-12-31' AS date) AS date)
+----
+9999-12-31
+
+query ?
+SELECT CAST(CAST('10000-01-01' AS date) AS date)
+----
+10000-01-01
+
+query ?
+SELECT CAST(CAST(NULL AS date) AS date)
 ----
 NULL
 

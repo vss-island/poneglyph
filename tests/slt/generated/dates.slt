@@ -1,0 +1,705 @@
+# Dates with numbers of days, with each other and with times.
+# Made by tests/postgres/matrix.rs with the answers of Postgres. Don't edit it.
+
+query ?
+SELECT CAST('0001-01-01' AS date) - 0, CAST('0001-01-01' AS date) - CAST(-1 AS smallint)
+----
+0001-01-01 0001-01-02
+
+query ?
+SELECT CAST('0001-01-01' AS date) - CAST('0001-01-01' AS date)
+----
+0
+
+query ?
+SELECT CAST('0001-01-01' AS date) - CAST('1969-12-31' AS date)
+----
+-719161
+
+query ?
+SELECT CAST('0001-01-01' AS date) - CAST('1970-01-01' AS date)
+----
+-719162
+
+query ?
+SELECT CAST('0001-01-01' AS date) - CAST('2000-02-29' AS date)
+----
+-730178
+
+query ?
+SELECT CAST('0001-01-01' AS date) - CAST('9999-12-31' AS date)
+----
+-3652058
+
+query ?
+SELECT CAST('0001-01-01' AS date) - CAST('10000-01-01' AS date)
+----
+-3652059
+
+query ?
+SELECT CAST('0001-01-01' AS date) - CAST(NULL AS date)
+----
+NULL
+
+query ?
+SELECT CAST('0001-01-01' AS date) < CAST('1969-12-31 23:59:59.999999+00' AS timestamptz), CAST('0001-01-01' AS date) = CAST('1969-12-31 23:59:59.999999+00' AS timestamptz), CAST('1969-12-31 23:59:59.999999+00' AS timestamptz) <= CAST('0001-01-01' AS date), coalesce(CAST('0001-01-01' AS date), CAST('1969-12-31 23:59:59.999999+00' AS timestamptz))
+----
+t f f 0001-01-01 00:00:00+00
+
+query ?
+SELECT CAST('0001-01-01' AS date) < CAST('1970-01-01 00:00:00+00' AS timestamptz), CAST('0001-01-01' AS date) = CAST('1970-01-01 00:00:00+00' AS timestamptz), CAST('1970-01-01 00:00:00+00' AS timestamptz) <= CAST('0001-01-01' AS date), coalesce(CAST('0001-01-01' AS date), CAST('1970-01-01 00:00:00+00' AS timestamptz))
+----
+t f f 0001-01-01 00:00:00+00
+
+query ?
+SELECT CAST('0001-01-01' AS date) < CAST('2000-01-01 00:00:00+00' AS timestamptz), CAST('0001-01-01' AS date) = CAST('2000-01-01 00:00:00+00' AS timestamptz), CAST('2000-01-01 00:00:00+00' AS timestamptz) <= CAST('0001-01-01' AS date), coalesce(CAST('0001-01-01' AS date), CAST('2000-01-01 00:00:00+00' AS timestamptz))
+----
+t f f 0001-01-01 00:00:00+00
+
+query ?
+SELECT CAST('0001-01-01' AS date) < CAST('2000-02-29 12:00:00.5+00' AS timestamptz), CAST('0001-01-01' AS date) = CAST('2000-02-29 12:00:00.5+00' AS timestamptz), CAST('2000-02-29 12:00:00.5+00' AS timestamptz) <= CAST('0001-01-01' AS date), coalesce(CAST('0001-01-01' AS date), CAST('2000-02-29 12:00:00.5+00' AS timestamptz))
+----
+t f f 0001-01-01 00:00:00+00
+
+query ?
+SELECT CAST('0001-01-01' AS date) < CAST('9999-12-31 23:59:59.999999+00' AS timestamptz), CAST('0001-01-01' AS date) = CAST('9999-12-31 23:59:59.999999+00' AS timestamptz), CAST('9999-12-31 23:59:59.999999+00' AS timestamptz) <= CAST('0001-01-01' AS date), coalesce(CAST('0001-01-01' AS date), CAST('9999-12-31 23:59:59.999999+00' AS timestamptz))
+----
+t f f 0001-01-01 00:00:00+00
+
+query ?
+SELECT CAST('0001-01-01' AS date) < CAST(NULL AS timestamptz), CAST('0001-01-01' AS date) = CAST(NULL AS timestamptz), CAST(NULL AS timestamptz) <= CAST('0001-01-01' AS date), coalesce(CAST('0001-01-01' AS date), CAST(NULL AS timestamptz))
+----
+NULL NULL NULL 0001-01-01 00:00:00+00
+
+query ?
+SELECT CAST('1969-12-31' AS date) + CAST('0' AS integer), CAST('0' AS integer) + CAST('1969-12-31' AS date)
+----
+1969-12-31 1969-12-31
+
+query ?
+SELECT CAST('1969-12-31' AS date) + CAST('1' AS integer), CAST('1' AS integer) + CAST('1969-12-31' AS date)
+----
+1970-01-01 1970-01-01
+
+query ?
+SELECT CAST('1969-12-31' AS date) + CAST('-1' AS integer), CAST('-1' AS integer) + CAST('1969-12-31' AS date)
+----
+1969-12-30 1969-12-30
+
+query ?
+SELECT CAST('1969-12-31' AS date) + CAST('31' AS integer), CAST('31' AS integer) + CAST('1969-12-31' AS date)
+----
+1970-01-31 1970-01-31
+
+query error (22008)
+SELECT CAST('1969-12-31' AS date) + CAST('2147483647' AS integer), CAST('2147483647' AS integer) + CAST('1969-12-31' AS date)
+
+query ?
+SELECT CAST('1969-12-31' AS date) - 0, CAST('1969-12-31' AS date) - CAST(-1 AS smallint)
+----
+1969-12-31 1970-01-01
+
+query ?
+SELECT CAST('1969-12-31' AS date) - CAST('0001-01-01' AS date)
+----
+719161
+
+query ?
+SELECT CAST('1969-12-31' AS date) - CAST('1969-12-31' AS date)
+----
+0
+
+query ?
+SELECT CAST('1969-12-31' AS date) - CAST('1970-01-01' AS date)
+----
+-1
+
+query ?
+SELECT CAST('1969-12-31' AS date) - CAST('2000-02-29' AS date)
+----
+-11017
+
+query ?
+SELECT CAST('1969-12-31' AS date) - CAST('9999-12-31' AS date)
+----
+-2932897
+
+query ?
+SELECT CAST('1969-12-31' AS date) - CAST('10000-01-01' AS date)
+----
+-2932898
+
+query ?
+SELECT CAST('1969-12-31' AS date) - CAST(NULL AS date)
+----
+NULL
+
+query ?
+SELECT CAST('1969-12-31' AS date) < CAST('1969-12-31 23:59:59.999999+00' AS timestamptz), CAST('1969-12-31' AS date) = CAST('1969-12-31 23:59:59.999999+00' AS timestamptz), CAST('1969-12-31 23:59:59.999999+00' AS timestamptz) <= CAST('1969-12-31' AS date), coalesce(CAST('1969-12-31' AS date), CAST('1969-12-31 23:59:59.999999+00' AS timestamptz))
+----
+t f f 1969-12-31 00:00:00+00
+
+query ?
+SELECT CAST('1969-12-31' AS date) < CAST('1970-01-01 00:00:00+00' AS timestamptz), CAST('1969-12-31' AS date) = CAST('1970-01-01 00:00:00+00' AS timestamptz), CAST('1970-01-01 00:00:00+00' AS timestamptz) <= CAST('1969-12-31' AS date), coalesce(CAST('1969-12-31' AS date), CAST('1970-01-01 00:00:00+00' AS timestamptz))
+----
+t f f 1969-12-31 00:00:00+00
+
+query ?
+SELECT CAST('1969-12-31' AS date) < CAST('2000-01-01 00:00:00+00' AS timestamptz), CAST('1969-12-31' AS date) = CAST('2000-01-01 00:00:00+00' AS timestamptz), CAST('2000-01-01 00:00:00+00' AS timestamptz) <= CAST('1969-12-31' AS date), coalesce(CAST('1969-12-31' AS date), CAST('2000-01-01 00:00:00+00' AS timestamptz))
+----
+t f f 1969-12-31 00:00:00+00
+
+query ?
+SELECT CAST('1969-12-31' AS date) < CAST('2000-02-29 12:00:00.5+00' AS timestamptz), CAST('1969-12-31' AS date) = CAST('2000-02-29 12:00:00.5+00' AS timestamptz), CAST('2000-02-29 12:00:00.5+00' AS timestamptz) <= CAST('1969-12-31' AS date), coalesce(CAST('1969-12-31' AS date), CAST('2000-02-29 12:00:00.5+00' AS timestamptz))
+----
+t f f 1969-12-31 00:00:00+00
+
+query ?
+SELECT CAST('1969-12-31' AS date) < CAST('9999-12-31 23:59:59.999999+00' AS timestamptz), CAST('1969-12-31' AS date) = CAST('9999-12-31 23:59:59.999999+00' AS timestamptz), CAST('9999-12-31 23:59:59.999999+00' AS timestamptz) <= CAST('1969-12-31' AS date), coalesce(CAST('1969-12-31' AS date), CAST('9999-12-31 23:59:59.999999+00' AS timestamptz))
+----
+t f f 1969-12-31 00:00:00+00
+
+query ?
+SELECT CAST('1969-12-31' AS date) < CAST(NULL AS timestamptz), CAST('1969-12-31' AS date) = CAST(NULL AS timestamptz), CAST(NULL AS timestamptz) <= CAST('1969-12-31' AS date), coalesce(CAST('1969-12-31' AS date), CAST(NULL AS timestamptz))
+----
+NULL NULL NULL 1969-12-31 00:00:00+00
+
+query ?
+SELECT CAST('1970-01-01' AS date) + CAST('0' AS integer), CAST('0' AS integer) + CAST('1970-01-01' AS date)
+----
+1970-01-01 1970-01-01
+
+query ?
+SELECT CAST('1970-01-01' AS date) + CAST('1' AS integer), CAST('1' AS integer) + CAST('1970-01-01' AS date)
+----
+1970-01-02 1970-01-02
+
+query ?
+SELECT CAST('1970-01-01' AS date) + CAST('-1' AS integer), CAST('-1' AS integer) + CAST('1970-01-01' AS date)
+----
+1969-12-31 1969-12-31
+
+query ?
+SELECT CAST('1970-01-01' AS date) + CAST('31' AS integer), CAST('31' AS integer) + CAST('1970-01-01' AS date)
+----
+1970-02-01 1970-02-01
+
+query error (22008)
+SELECT CAST('1970-01-01' AS date) + CAST('2147483647' AS integer), CAST('2147483647' AS integer) + CAST('1970-01-01' AS date)
+
+query ?
+SELECT CAST('1970-01-01' AS date) - 0, CAST('1970-01-01' AS date) - CAST(-1 AS smallint)
+----
+1970-01-01 1970-01-02
+
+query ?
+SELECT CAST('1970-01-01' AS date) - CAST('0001-01-01' AS date)
+----
+719162
+
+query ?
+SELECT CAST('1970-01-01' AS date) - CAST('1969-12-31' AS date)
+----
+1
+
+query ?
+SELECT CAST('1970-01-01' AS date) - CAST('1970-01-01' AS date)
+----
+0
+
+query ?
+SELECT CAST('1970-01-01' AS date) - CAST('2000-02-29' AS date)
+----
+-11016
+
+query ?
+SELECT CAST('1970-01-01' AS date) - CAST('9999-12-31' AS date)
+----
+-2932896
+
+query ?
+SELECT CAST('1970-01-01' AS date) - CAST('10000-01-01' AS date)
+----
+-2932897
+
+query ?
+SELECT CAST('1970-01-01' AS date) - CAST(NULL AS date)
+----
+NULL
+
+query ?
+SELECT CAST('1970-01-01' AS date) < CAST('1969-12-31 23:59:59.999999+00' AS timestamptz), CAST('1970-01-01' AS date) = CAST('1969-12-31 23:59:59.999999+00' AS timestamptz), CAST('1969-12-31 23:59:59.999999+00' AS timestamptz) <= CAST('1970-01-01' AS date), coalesce(CAST('1970-01-01' AS date), CAST('1969-12-31 23:59:59.999999+00' AS timestamptz))
+----
+f f t 1970-01-01 00:00:00+00
+
+query ?
+SELECT CAST('1970-01-01' AS date) < CAST('1970-01-01 00:00:00+00' AS timestamptz), CAST('1970-01-01' AS date) = CAST('1970-01-01 00:00:00+00' AS timestamptz), CAST('1970-01-01 00:00:00+00' AS timestamptz) <= CAST('1970-01-01' AS date), coalesce(CAST('1970-01-01' AS date), CAST('1970-01-01 00:00:00+00' AS timestamptz))
+----
+f t t 1970-01-01 00:00:00+00
+
+query ?
+SELECT CAST('1970-01-01' AS date) < CAST('2000-01-01 00:00:00+00' AS timestamptz), CAST('1970-01-01' AS date) = CAST('2000-01-01 00:00:00+00' AS timestamptz), CAST('2000-01-01 00:00:00+00' AS timestamptz) <= CAST('1970-01-01' AS date), coalesce(CAST('1970-01-01' AS date), CAST('2000-01-01 00:00:00+00' AS timestamptz))
+----
+t f f 1970-01-01 00:00:00+00
+
+query ?
+SELECT CAST('1970-01-01' AS date) < CAST('2000-02-29 12:00:00.5+00' AS timestamptz), CAST('1970-01-01' AS date) = CAST('2000-02-29 12:00:00.5+00' AS timestamptz), CAST('2000-02-29 12:00:00.5+00' AS timestamptz) <= CAST('1970-01-01' AS date), coalesce(CAST('1970-01-01' AS date), CAST('2000-02-29 12:00:00.5+00' AS timestamptz))
+----
+t f f 1970-01-01 00:00:00+00
+
+query ?
+SELECT CAST('1970-01-01' AS date) < CAST('9999-12-31 23:59:59.999999+00' AS timestamptz), CAST('1970-01-01' AS date) = CAST('9999-12-31 23:59:59.999999+00' AS timestamptz), CAST('9999-12-31 23:59:59.999999+00' AS timestamptz) <= CAST('1970-01-01' AS date), coalesce(CAST('1970-01-01' AS date), CAST('9999-12-31 23:59:59.999999+00' AS timestamptz))
+----
+t f f 1970-01-01 00:00:00+00
+
+query ?
+SELECT CAST('1970-01-01' AS date) < CAST(NULL AS timestamptz), CAST('1970-01-01' AS date) = CAST(NULL AS timestamptz), CAST(NULL AS timestamptz) <= CAST('1970-01-01' AS date), coalesce(CAST('1970-01-01' AS date), CAST(NULL AS timestamptz))
+----
+NULL NULL NULL 1970-01-01 00:00:00+00
+
+query ?
+SELECT CAST('2000-02-29' AS date) + CAST('0' AS integer), CAST('0' AS integer) + CAST('2000-02-29' AS date)
+----
+2000-02-29 2000-02-29
+
+query ?
+SELECT CAST('2000-02-29' AS date) + CAST('1' AS integer), CAST('1' AS integer) + CAST('2000-02-29' AS date)
+----
+2000-03-01 2000-03-01
+
+query ?
+SELECT CAST('2000-02-29' AS date) + CAST('-1' AS integer), CAST('-1' AS integer) + CAST('2000-02-29' AS date)
+----
+2000-02-28 2000-02-28
+
+query ?
+SELECT CAST('2000-02-29' AS date) + CAST('31' AS integer), CAST('31' AS integer) + CAST('2000-02-29' AS date)
+----
+2000-03-31 2000-03-31
+
+query error (22008)
+SELECT CAST('2000-02-29' AS date) + CAST('2147483647' AS integer), CAST('2147483647' AS integer) + CAST('2000-02-29' AS date)
+
+query ?
+SELECT CAST('2000-02-29' AS date) - 0, CAST('2000-02-29' AS date) - CAST(-1 AS smallint)
+----
+2000-02-29 2000-03-01
+
+query ?
+SELECT CAST('2000-02-29' AS date) - CAST('0001-01-01' AS date)
+----
+730178
+
+query ?
+SELECT CAST('2000-02-29' AS date) - CAST('1969-12-31' AS date)
+----
+11017
+
+query ?
+SELECT CAST('2000-02-29' AS date) - CAST('1970-01-01' AS date)
+----
+11016
+
+query ?
+SELECT CAST('2000-02-29' AS date) - CAST('2000-02-29' AS date)
+----
+0
+
+query ?
+SELECT CAST('2000-02-29' AS date) - CAST('9999-12-31' AS date)
+----
+-2921880
+
+query ?
+SELECT CAST('2000-02-29' AS date) - CAST('10000-01-01' AS date)
+----
+-2921881
+
+query ?
+SELECT CAST('2000-02-29' AS date) - CAST(NULL AS date)
+----
+NULL
+
+query ?
+SELECT CAST('2000-02-29' AS date) < CAST('1969-12-31 23:59:59.999999+00' AS timestamptz), CAST('2000-02-29' AS date) = CAST('1969-12-31 23:59:59.999999+00' AS timestamptz), CAST('1969-12-31 23:59:59.999999+00' AS timestamptz) <= CAST('2000-02-29' AS date), coalesce(CAST('2000-02-29' AS date), CAST('1969-12-31 23:59:59.999999+00' AS timestamptz))
+----
+f f t 2000-02-29 00:00:00+00
+
+query ?
+SELECT CAST('2000-02-29' AS date) < CAST('1970-01-01 00:00:00+00' AS timestamptz), CAST('2000-02-29' AS date) = CAST('1970-01-01 00:00:00+00' AS timestamptz), CAST('1970-01-01 00:00:00+00' AS timestamptz) <= CAST('2000-02-29' AS date), coalesce(CAST('2000-02-29' AS date), CAST('1970-01-01 00:00:00+00' AS timestamptz))
+----
+f f t 2000-02-29 00:00:00+00
+
+query ?
+SELECT CAST('2000-02-29' AS date) < CAST('2000-01-01 00:00:00+00' AS timestamptz), CAST('2000-02-29' AS date) = CAST('2000-01-01 00:00:00+00' AS timestamptz), CAST('2000-01-01 00:00:00+00' AS timestamptz) <= CAST('2000-02-29' AS date), coalesce(CAST('2000-02-29' AS date), CAST('2000-01-01 00:00:00+00' AS timestamptz))
+----
+f f t 2000-02-29 00:00:00+00
+
+query ?
+SELECT CAST('2000-02-29' AS date) < CAST('2000-02-29 12:00:00.5+00' AS timestamptz), CAST('2000-02-29' AS date) = CAST('2000-02-29 12:00:00.5+00' AS timestamptz), CAST('2000-02-29 12:00:00.5+00' AS timestamptz) <= CAST('2000-02-29' AS date), coalesce(CAST('2000-02-29' AS date), CAST('2000-02-29 12:00:00.5+00' AS timestamptz))
+----
+t f f 2000-02-29 00:00:00+00
+
+query ?
+SELECT CAST('2000-02-29' AS date) < CAST('9999-12-31 23:59:59.999999+00' AS timestamptz), CAST('2000-02-29' AS date) = CAST('9999-12-31 23:59:59.999999+00' AS timestamptz), CAST('9999-12-31 23:59:59.999999+00' AS timestamptz) <= CAST('2000-02-29' AS date), coalesce(CAST('2000-02-29' AS date), CAST('9999-12-31 23:59:59.999999+00' AS timestamptz))
+----
+t f f 2000-02-29 00:00:00+00
+
+query ?
+SELECT CAST('2000-02-29' AS date) < CAST(NULL AS timestamptz), CAST('2000-02-29' AS date) = CAST(NULL AS timestamptz), CAST(NULL AS timestamptz) <= CAST('2000-02-29' AS date), coalesce(CAST('2000-02-29' AS date), CAST(NULL AS timestamptz))
+----
+NULL NULL NULL 2000-02-29 00:00:00+00
+
+query ?
+SELECT CAST('9999-12-31' AS date) + CAST('0' AS integer), CAST('0' AS integer) + CAST('9999-12-31' AS date)
+----
+9999-12-31 9999-12-31
+
+query ?
+SELECT CAST('9999-12-31' AS date) + CAST('1' AS integer), CAST('1' AS integer) + CAST('9999-12-31' AS date)
+----
+10000-01-01 10000-01-01
+
+query ?
+SELECT CAST('9999-12-31' AS date) + CAST('-1' AS integer), CAST('-1' AS integer) + CAST('9999-12-31' AS date)
+----
+9999-12-30 9999-12-30
+
+query ?
+SELECT CAST('9999-12-31' AS date) + CAST('31' AS integer), CAST('31' AS integer) + CAST('9999-12-31' AS date)
+----
+10000-01-31 10000-01-31
+
+query error (22008)
+SELECT CAST('9999-12-31' AS date) + CAST('2147483647' AS integer), CAST('2147483647' AS integer) + CAST('9999-12-31' AS date)
+
+query ?
+SELECT CAST('9999-12-31' AS date) - 0, CAST('9999-12-31' AS date) - CAST(-1 AS smallint)
+----
+9999-12-31 10000-01-01
+
+query ?
+SELECT CAST('9999-12-31' AS date) - CAST('0001-01-01' AS date)
+----
+3652058
+
+query ?
+SELECT CAST('9999-12-31' AS date) - CAST('1969-12-31' AS date)
+----
+2932897
+
+query ?
+SELECT CAST('9999-12-31' AS date) - CAST('1970-01-01' AS date)
+----
+2932896
+
+query ?
+SELECT CAST('9999-12-31' AS date) - CAST('2000-02-29' AS date)
+----
+2921880
+
+query ?
+SELECT CAST('9999-12-31' AS date) - CAST('9999-12-31' AS date)
+----
+0
+
+query ?
+SELECT CAST('9999-12-31' AS date) - CAST('10000-01-01' AS date)
+----
+-1
+
+query ?
+SELECT CAST('9999-12-31' AS date) - CAST(NULL AS date)
+----
+NULL
+
+query ?
+SELECT CAST('9999-12-31' AS date) < CAST('1969-12-31 23:59:59.999999+00' AS timestamptz), CAST('9999-12-31' AS date) = CAST('1969-12-31 23:59:59.999999+00' AS timestamptz), CAST('1969-12-31 23:59:59.999999+00' AS timestamptz) <= CAST('9999-12-31' AS date), coalesce(CAST('9999-12-31' AS date), CAST('1969-12-31 23:59:59.999999+00' AS timestamptz))
+----
+f f t 9999-12-31 00:00:00+00
+
+query ?
+SELECT CAST('9999-12-31' AS date) < CAST('1970-01-01 00:00:00+00' AS timestamptz), CAST('9999-12-31' AS date) = CAST('1970-01-01 00:00:00+00' AS timestamptz), CAST('1970-01-01 00:00:00+00' AS timestamptz) <= CAST('9999-12-31' AS date), coalesce(CAST('9999-12-31' AS date), CAST('1970-01-01 00:00:00+00' AS timestamptz))
+----
+f f t 9999-12-31 00:00:00+00
+
+query ?
+SELECT CAST('9999-12-31' AS date) < CAST('2000-01-01 00:00:00+00' AS timestamptz), CAST('9999-12-31' AS date) = CAST('2000-01-01 00:00:00+00' AS timestamptz), CAST('2000-01-01 00:00:00+00' AS timestamptz) <= CAST('9999-12-31' AS date), coalesce(CAST('9999-12-31' AS date), CAST('2000-01-01 00:00:00+00' AS timestamptz))
+----
+f f t 9999-12-31 00:00:00+00
+
+query ?
+SELECT CAST('9999-12-31' AS date) < CAST('2000-02-29 12:00:00.5+00' AS timestamptz), CAST('9999-12-31' AS date) = CAST('2000-02-29 12:00:00.5+00' AS timestamptz), CAST('2000-02-29 12:00:00.5+00' AS timestamptz) <= CAST('9999-12-31' AS date), coalesce(CAST('9999-12-31' AS date), CAST('2000-02-29 12:00:00.5+00' AS timestamptz))
+----
+f f t 9999-12-31 00:00:00+00
+
+query ?
+SELECT CAST('9999-12-31' AS date) < CAST('9999-12-31 23:59:59.999999+00' AS timestamptz), CAST('9999-12-31' AS date) = CAST('9999-12-31 23:59:59.999999+00' AS timestamptz), CAST('9999-12-31 23:59:59.999999+00' AS timestamptz) <= CAST('9999-12-31' AS date), coalesce(CAST('9999-12-31' AS date), CAST('9999-12-31 23:59:59.999999+00' AS timestamptz))
+----
+t f f 9999-12-31 00:00:00+00
+
+query ?
+SELECT CAST('9999-12-31' AS date) < CAST(NULL AS timestamptz), CAST('9999-12-31' AS date) = CAST(NULL AS timestamptz), CAST(NULL AS timestamptz) <= CAST('9999-12-31' AS date), coalesce(CAST('9999-12-31' AS date), CAST(NULL AS timestamptz))
+----
+NULL NULL NULL 9999-12-31 00:00:00+00
+
+query ?
+SELECT CAST('10000-01-01' AS date) + CAST('0' AS integer), CAST('0' AS integer) + CAST('10000-01-01' AS date)
+----
+10000-01-01 10000-01-01
+
+query ?
+SELECT CAST('10000-01-01' AS date) + CAST('1' AS integer), CAST('1' AS integer) + CAST('10000-01-01' AS date)
+----
+10000-01-02 10000-01-02
+
+query ?
+SELECT CAST('10000-01-01' AS date) + CAST('-1' AS integer), CAST('-1' AS integer) + CAST('10000-01-01' AS date)
+----
+9999-12-31 9999-12-31
+
+query ?
+SELECT CAST('10000-01-01' AS date) + CAST('31' AS integer), CAST('31' AS integer) + CAST('10000-01-01' AS date)
+----
+10000-02-01 10000-02-01
+
+query error (22008)
+SELECT CAST('10000-01-01' AS date) + CAST('2147483647' AS integer), CAST('2147483647' AS integer) + CAST('10000-01-01' AS date)
+
+query ?
+SELECT CAST('10000-01-01' AS date) - 0, CAST('10000-01-01' AS date) - CAST(-1 AS smallint)
+----
+10000-01-01 10000-01-02
+
+query ?
+SELECT CAST('10000-01-01' AS date) - CAST('0001-01-01' AS date)
+----
+3652059
+
+query ?
+SELECT CAST('10000-01-01' AS date) - CAST('1969-12-31' AS date)
+----
+2932898
+
+query ?
+SELECT CAST('10000-01-01' AS date) - CAST('1970-01-01' AS date)
+----
+2932897
+
+query ?
+SELECT CAST('10000-01-01' AS date) - CAST('2000-02-29' AS date)
+----
+2921881
+
+query ?
+SELECT CAST('10000-01-01' AS date) - CAST('9999-12-31' AS date)
+----
+1
+
+query ?
+SELECT CAST('10000-01-01' AS date) - CAST('10000-01-01' AS date)
+----
+0
+
+query ?
+SELECT CAST('10000-01-01' AS date) - CAST(NULL AS date)
+----
+NULL
+
+query ?
+SELECT CAST('10000-01-01' AS date) < CAST('1969-12-31 23:59:59.999999+00' AS timestamptz), CAST('10000-01-01' AS date) = CAST('1969-12-31 23:59:59.999999+00' AS timestamptz), CAST('1969-12-31 23:59:59.999999+00' AS timestamptz) <= CAST('10000-01-01' AS date), coalesce(CAST('10000-01-01' AS date), CAST('1969-12-31 23:59:59.999999+00' AS timestamptz))
+----
+f f t "10000-01-01 00:00:00+00"
+
+query ?
+SELECT CAST('10000-01-01' AS date) < CAST('1970-01-01 00:00:00+00' AS timestamptz), CAST('10000-01-01' AS date) = CAST('1970-01-01 00:00:00+00' AS timestamptz), CAST('1970-01-01 00:00:00+00' AS timestamptz) <= CAST('10000-01-01' AS date), coalesce(CAST('10000-01-01' AS date), CAST('1970-01-01 00:00:00+00' AS timestamptz))
+----
+f f t "10000-01-01 00:00:00+00"
+
+query ?
+SELECT CAST('10000-01-01' AS date) < CAST('2000-01-01 00:00:00+00' AS timestamptz), CAST('10000-01-01' AS date) = CAST('2000-01-01 00:00:00+00' AS timestamptz), CAST('2000-01-01 00:00:00+00' AS timestamptz) <= CAST('10000-01-01' AS date), coalesce(CAST('10000-01-01' AS date), CAST('2000-01-01 00:00:00+00' AS timestamptz))
+----
+f f t "10000-01-01 00:00:00+00"
+
+query ?
+SELECT CAST('10000-01-01' AS date) < CAST('2000-02-29 12:00:00.5+00' AS timestamptz), CAST('10000-01-01' AS date) = CAST('2000-02-29 12:00:00.5+00' AS timestamptz), CAST('2000-02-29 12:00:00.5+00' AS timestamptz) <= CAST('10000-01-01' AS date), coalesce(CAST('10000-01-01' AS date), CAST('2000-02-29 12:00:00.5+00' AS timestamptz))
+----
+f f t "10000-01-01 00:00:00+00"
+
+query ?
+SELECT CAST('10000-01-01' AS date) < CAST('9999-12-31 23:59:59.999999+00' AS timestamptz), CAST('10000-01-01' AS date) = CAST('9999-12-31 23:59:59.999999+00' AS timestamptz), CAST('9999-12-31 23:59:59.999999+00' AS timestamptz) <= CAST('10000-01-01' AS date), coalesce(CAST('10000-01-01' AS date), CAST('9999-12-31 23:59:59.999999+00' AS timestamptz))
+----
+f f t "10000-01-01 00:00:00+00"
+
+query ?
+SELECT CAST('10000-01-01' AS date) < CAST(NULL AS timestamptz), CAST('10000-01-01' AS date) = CAST(NULL AS timestamptz), CAST(NULL AS timestamptz) <= CAST('10000-01-01' AS date), coalesce(CAST('10000-01-01' AS date), CAST(NULL AS timestamptz))
+----
+NULL NULL NULL "10000-01-01 00:00:00+00"
+
+query ?
+SELECT CAST(NULL AS date) + CAST('0' AS integer), CAST('0' AS integer) + CAST(NULL AS date)
+----
+NULL NULL
+
+query ?
+SELECT CAST(NULL AS date) + CAST('1' AS integer), CAST('1' AS integer) + CAST(NULL AS date)
+----
+NULL NULL
+
+query ?
+SELECT CAST(NULL AS date) + CAST('-1' AS integer), CAST('-1' AS integer) + CAST(NULL AS date)
+----
+NULL NULL
+
+query ?
+SELECT CAST(NULL AS date) + CAST('31' AS integer), CAST('31' AS integer) + CAST(NULL AS date)
+----
+NULL NULL
+
+query ?
+SELECT CAST(NULL AS date) + CAST('2147483647' AS integer), CAST('2147483647' AS integer) + CAST(NULL AS date)
+----
+NULL NULL
+
+query ?
+SELECT CAST(NULL AS date) - 0, CAST(NULL AS date) - CAST(-1 AS smallint)
+----
+NULL NULL
+
+query ?
+SELECT CAST(NULL AS date) - CAST('0001-01-01' AS date)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS date) - CAST('1969-12-31' AS date)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS date) - CAST('1970-01-01' AS date)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS date) - CAST('2000-02-29' AS date)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS date) - CAST('9999-12-31' AS date)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS date) - CAST('10000-01-01' AS date)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS date) - CAST(NULL AS date)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS date) < CAST('1969-12-31 23:59:59.999999+00' AS timestamptz), CAST(NULL AS date) = CAST('1969-12-31 23:59:59.999999+00' AS timestamptz), CAST('1969-12-31 23:59:59.999999+00' AS timestamptz) <= CAST(NULL AS date), coalesce(CAST(NULL AS date), CAST('1969-12-31 23:59:59.999999+00' AS timestamptz))
+----
+NULL NULL NULL 1969-12-31 23:59:59.999999+00
+
+query ?
+SELECT CAST(NULL AS date) < CAST('1970-01-01 00:00:00+00' AS timestamptz), CAST(NULL AS date) = CAST('1970-01-01 00:00:00+00' AS timestamptz), CAST('1970-01-01 00:00:00+00' AS timestamptz) <= CAST(NULL AS date), coalesce(CAST(NULL AS date), CAST('1970-01-01 00:00:00+00' AS timestamptz))
+----
+NULL NULL NULL 1970-01-01 00:00:00+00
+
+query ?
+SELECT CAST(NULL AS date) < CAST('2000-01-01 00:00:00+00' AS timestamptz), CAST(NULL AS date) = CAST('2000-01-01 00:00:00+00' AS timestamptz), CAST('2000-01-01 00:00:00+00' AS timestamptz) <= CAST(NULL AS date), coalesce(CAST(NULL AS date), CAST('2000-01-01 00:00:00+00' AS timestamptz))
+----
+NULL NULL NULL 2000-01-01 00:00:00+00
+
+query ?
+SELECT CAST(NULL AS date) < CAST('2000-02-29 12:00:00.5+00' AS timestamptz), CAST(NULL AS date) = CAST('2000-02-29 12:00:00.5+00' AS timestamptz), CAST('2000-02-29 12:00:00.5+00' AS timestamptz) <= CAST(NULL AS date), coalesce(CAST(NULL AS date), CAST('2000-02-29 12:00:00.5+00' AS timestamptz))
+----
+NULL NULL NULL 2000-02-29 12:00:00.5+00
+
+query ?
+SELECT CAST(NULL AS date) < CAST('9999-12-31 23:59:59.999999+00' AS timestamptz), CAST(NULL AS date) = CAST('9999-12-31 23:59:59.999999+00' AS timestamptz), CAST('9999-12-31 23:59:59.999999+00' AS timestamptz) <= CAST(NULL AS date), coalesce(CAST(NULL AS date), CAST('9999-12-31 23:59:59.999999+00' AS timestamptz))
+----
+NULL NULL NULL 9999-12-31 23:59:59.999999+00
+
+query ?
+SELECT CAST(NULL AS date) < CAST(NULL AS timestamptz), CAST(NULL AS date) = CAST(NULL AS timestamptz), CAST(NULL AS timestamptz) <= CAST(NULL AS date), coalesce(CAST(NULL AS date), CAST(NULL AS timestamptz))
+----
+NULL NULL NULL NULL
+
+query ?
+SELECT CAST('2026-01-31' AS date) - '2026-01-01'
+----
+30
+
+query ?
+SELECT '2026-03-01' - CAST('2026-01-31' AS date)
+----
+29
+
+query ?
+SELECT CAST('2026-01-31' AS date) - NULL
+----
+NULL
+
+query error (42725)
+SELECT CAST('2026-01-31' AS date) + '1'
+
+query error (42725)
+SELECT '1' + CAST('2026-01-31' AS date)
+
+query error (42725)
+SELECT CAST('2026-01-31' AS date) + NULL
+
+query error (42883)
+SELECT CAST('2026-01-31' AS date) + CAST(1 AS bigint)
+
+query error (42883)
+SELECT CAST('2026-01-31' AS date) + 1.0
+
+query error (42883)
+SELECT 1 - CAST('2026-01-31' AS date)
+
+query error (42883)
+SELECT CAST('2026-01-31' AS date) + CAST('2026-01-31' AS date)
+
+query error (42883)
+SELECT CAST('2026-01-31' AS date) * 2
+
+query error (42883)
+SELECT CAST('2026-01-31' AS date) / 2
+
+query error (42883)
+SELECT CAST('2026-01-31' AS date) % 2
+
+query error (42883)
+SELECT - CAST('2026-01-31' AS date)
+
+query error (42883)
+SELECT + CAST('2026-01-31' AS date)
+
+query error (42883)
+SELECT CAST('2026-01-31' AS date) = 5
+
+query error (22007)
+SELECT CAST('2026-01-31' AS date) = 'x'
+
+query error (42883)
+SELECT CAST('2026-01-31' AS date) LIKE '2026%'
+
+query error (42883)
+SELECT abs(CAST('2026-01-31' AS date))
+
+query ?
+SELECT current_date - current_date
+----
+0
+
+query ?
+SELECT current_date = CAST(now() AS date)
+----
+t

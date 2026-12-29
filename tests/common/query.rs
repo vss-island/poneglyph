@@ -15,11 +15,22 @@ pub enum Ty {
     Text,
     Uuid,
     Timestamptz,
+    Date,
 }
 
 use Ty::*;
 
-const TYPES: [Ty; 8] = [Bool, Int2, Int4, Int8, Numeric, Text, Uuid, Timestamptz];
+const TYPES: [Ty; 9] = [
+    Bool,
+    Int2,
+    Int4,
+    Int8,
+    Numeric,
+    Text,
+    Uuid,
+    Timestamptz,
+    Date,
+];
 const INTEGERS: [Ty; 3] = [Int2, Int4, Int8];
 
 impl Ty {
@@ -33,6 +44,7 @@ impl Ty {
             Text => "text",
             Uuid => "uuid",
             Timestamptz => "timestamptz",
+            Date => "date",
         }
     }
 
@@ -47,6 +59,7 @@ impl Ty {
             Text => "s",
             Uuid => "u",
             Timestamptz => "ts",
+            Date => "d",
         }
     }
 
@@ -105,6 +118,13 @@ impl Ty {
                 "2026-12-28 05:55:38.5+00",
                 "2026-12-28 05:55:39+00",
                 "9999-12-31 23:59:59.999999+00",
+            ],
+            Date => &[
+                "1969-12-31",
+                "1970-01-01",
+                "2024-02-29",
+                "2026-12-28",
+                "9999-12-31",
             ],
         }
     }
@@ -324,14 +344,29 @@ impl<'a> Generator<'a> {
                     format!("({a} || {b})")
                 }
             },
-            Uuid | Timestamptz => self.leaf(ty),
+            Uuid => self.leaf(ty),
+            Timestamptz => match self.rng.below(2) {
+                0 => format!("CAST({} AS timestamptz)", self.expression(Date, depth)),
+                _ => self.leaf(ty),
+            },
+            // Small numbers of days, so that this can't fail.
+            Date => match self.rng.below(4) {
+                0 => format!("CAST({} AS date)", self.expression(Timestamptz, depth)),
+                1 => format!("({} + {})", self.leaf(ty), self.rng.below(400)),
+                2 => format!("({} - {})", self.leaf(ty), self.rng.below(400)),
+                _ => self.leaf(ty),
+            },
         }
     }
 
     fn integer(&mut self, ty: Ty, depth: usize) -> String {
         if ty == Int4 && self.rng.one_in(3) {
-            return match self.rng.below(2) {
-                0 => format!("length({})", self.expression(Text, depth)),
+            return match self.rng.below(3) {
+                0 => {
+                    let (a, b) = (self.expression(Date, depth), self.expression(Date, depth));
+                    format!("({a} - {b})")
+                }
+                1 => format!("length({})", self.expression(Text, depth)),
                 _ => format!("CAST({} AS integer)", self.expression(Bool, depth)),
             };
         }
@@ -586,7 +621,7 @@ impl<'a> Generator<'a> {
             }
             _ => {
                 let f = self.rng.pick(&["min", "max"]);
-                let ty = self.rng.pick(&[Int2, Int4, Int8, Text, Timestamptz]);
+                let ty = self.rng.pick(&[Int2, Int4, Int8, Text, Timestamptz, Date]);
                 format!("{f}({})", self.sensible(ty, 2))
             }
         }

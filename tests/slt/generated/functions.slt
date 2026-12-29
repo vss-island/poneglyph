@@ -681,6 +681,33 @@ SELECT length(CAST('1970-01-01 00:00:00+00' AS timestamptz))
 query error (42883)
 SELECT abs(CAST('1970-01-01 00:00:00+00' AS timestamptz))
 
+query ?
+SELECT coalesce(CAST('1969-12-31' AS date)), coalesce(CAST(NULL AS date), CAST('1969-12-31' AS date)), coalesce(CAST(NULL AS date), CAST(NULL AS date))
+----
+1969-12-31 1969-12-31 NULL
+
+query ?
+SELECT coalesce(CAST('1969-12-31' AS date), CAST(NULL AS date)) IS NULL
+----
+f
+
+query ?
+SELECT CAST('1969-12-31' AS date) || 'x'
+----
+1969-12-31x
+
+query error (42883)
+SELECT lower(CAST('1969-12-31' AS date))
+
+query error (42883)
+SELECT upper(CAST('1969-12-31' AS date))
+
+query error (42883)
+SELECT length(CAST('1969-12-31' AS date))
+
+query error (42883)
+SELECT abs(CAST('1969-12-31' AS date))
+
 query error (42883)
 SELECT abs()
 

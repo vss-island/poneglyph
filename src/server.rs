@@ -389,6 +389,7 @@ fn parameter_type(ty: Option<&PgType>) -> Result<Option<Type>, SqlError> {
         PgType::TEXT | PgType::VARCHAR | PgType::BPCHAR | PgType::NAME => Type::Text,
         PgType::UUID => Type::Uuid,
         PgType::TIMESTAMPTZ => Type::Timestamptz,
+        PgType::DATE => Type::Date,
         _ => return Err(SqlError::unsupported(format!("a parameter of type {ty}"))),
     }))
 }
@@ -403,6 +404,7 @@ fn pg_type(ty: Type) -> PgType {
         Type::Text => PgType::TEXT,
         Type::Uuid => PgType::UUID,
         Type::Timestamptz => PgType::TIMESTAMPTZ,
+        Type::Date => PgType::DATE,
     }
 }
 
