@@ -33,6 +33,7 @@ use crate::indexes::missing_values;
 use crate::ledger::Ledger;
 use crate::numbers::Time;
 use crate::record::TABLES_SHARD;
+use crate::state;
 use crate::types::{Error, Reject, Transaction, Write};
 use catalog::{Catalog, Table, TableIndex};
 use error::{SqlError, code};
@@ -192,8 +193,13 @@ impl Database {
         if self.has_other_nodes {
             self.reload_catalog_at(Some(at))?;
         } else {
-            // Whoever writes to a table that isn't in the catalog yet does that after this.
+            // Whoever writes later to a table that isn't in the catalog yet does that after this.
             self.ledger.saw(at);
+            // But a transaction can have made a table together with rows, and not have told the catalog yet.
+            let tables = self.ledger.tables(Some(at), None)?;
+            if state::changes(&tables) > self.catalog().changes {
+                self.reload_catalog_at(Some(at))?;
+            }
         }
         Ok((at, self.catalog()))
     }

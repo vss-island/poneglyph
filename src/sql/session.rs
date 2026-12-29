@@ -1457,16 +1457,16 @@ impl Session {
         let has_numbers = writes.writes.iter().any(has_number);
         let result = self.db.ledger.commit(writes).await;
         let result = result.map_err(|e| match &e {
+            // Somebody else has made a table with that number, or with the name that IF NOT EXISTS was about.
+            Error::Rejected(Reject::AlreadyExists(index)) if relied_on.contains(index) => {
+                tables_changed()
+            }
             Error::Rejected(Reject::AlreadyExists(index)) => match &sources[*index] {
                 // ON CONFLICT DO UPDATE has not found it.
                 row @ Source::Row(..) if !must_be_new.contains(index) => {
                     row_changed(&row.describe())
                 }
                 row @ Source::Row(..) => row_exists(&row.describe()),
-                // With IF NOT EXISTS, the transaction has used its own one.
-                Source::Table(_) | Source::Index(_) if relied_on.contains(index) => {
-                    tables_changed()
-                }
                 Source::Table(name) | Source::Index(name) => table_exists(name),
                 Source::Unique {
                     values,
@@ -1969,12 +1969,18 @@ impl Open {
         if catalog.referrers(&table.name).next().is_some() {
             // Whatever is made later refers to rows after this time, and the shard notices.
             (until, catalog) = db.time_and_catalog().map_err(read_error)?;
+            let nothing = OwnRows::default();
             for (referrer, reference) in catalog.referrers(&table.name) {
                 let Some((name, constraint)) = self.own.still_refers(referrer, reference) else {
                     continue;
                 };
+                // If it has the number of a new table, rows with that number aren't about it.
+                let own = match own_catalog.place_among_new(referrer.number) {
+                    Some(_) => &nothing,
+                    None => &self.own,
+                };
                 let columns = (referrer, &*reference.columns);
-                let found = select::find_referrer(db, columns, (table, &keys), &self.own)?;
+                let found = select::find_referrer(db, columns, (table, &keys), own)?;
                 if let Some(key) = found {
                     return Err(still_referred(table, key, (&name, &constraint)));
                 }

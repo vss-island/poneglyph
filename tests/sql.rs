@@ -759,6 +759,57 @@ async fn a_table_with_rows_can_not_take_the_number_of_another_one() {
     assert_eq!(failure(&a, "COMMIT").await.0, "23503");
 }
 
+/// A transaction's own rows in a new table are not about somebody else's table with the same number.
+#[tokio::test]
+async fn a_deletion_finds_references_from_a_table_with_the_number_of_a_new_one() {
+    let server = Server::start(3);
+    let (a, b) = (server.connect().await, server.connect().await);
+    let run = async |client: &Client, sql: &str| client.batch_execute(sql).await.unwrap();
+    run(&a, "CREATE TABLE old (id int PRIMARY KEY)").await;
+    run(&a, "INSERT INTO old VALUES (1), (2), (3)").await;
+    for (new, row) in [
+        ("n int", "(1, 7), (2, 3)"),
+        ("n text", "(1, 'x'), (2, 'y')"),
+    ] {
+        run(&a, "BEGIN").await;
+        run(&a, &format!("CREATE TABLE new (id int PRIMARY KEY, {new})")).await;
+        run(&a, &format!("INSERT INTO new VALUES {row}")).await;
+        run(
+            &b,
+            "CREATE TABLE child (id int PRIMARY KEY, old int REFERENCES old)",
+        )
+        .await;
+        run(&b, "INSERT INTO child VALUES (1, 1), (2, 2)").await;
+        // Nothing refers to this one, although a new row has the number in the same place.
+        run(&a, "DELETE FROM old WHERE id = 3").await;
+        assert_eq!(failure(&a, "DELETE FROM old WHERE id = 1").await.0, "23503");
+        run(&a, "ROLLBACK").await;
+        run(&b, "DROP TABLE child").await;
+    }
+}
+
+/// Clients only try again if the code says that others were in the way.
+#[tokio::test]
+async fn a_row_of_another_table_with_the_same_number_is_not_a_duplicate() {
+    let server = Server::start(4);
+    let (a, b) = (server.connect().await, server.connect().await);
+    let run = async |client: &Client, sql: &str| client.batch_execute(sql).await.unwrap();
+    run(&a, "CREATE TABLE old (id int PRIMARY KEY)").await;
+    for i in 0..16 {
+        // The shard of the first write decides, so it may hear of the rows before the first shard has looked at the
+        // numbers.
+        run(&a, &format!("BEGIN; INSERT INTO old VALUES ({i})")).await;
+        for (client, name) in [(&a, "a"), (&b, "b")] {
+            let sql = format!(
+                "CREATE TABLE {name}{i} (id int PRIMARY KEY, n int UNIQUE); \
+                 INSERT INTO {name}{i} VALUES (1, 1), (2, 2), (3, 3)"
+            );
+            run(client, &sql).await;
+        }
+        assert_eq!(failure(&a, "COMMIT").await.0, "40001", "{i}");
+    }
+}
+
 #[tokio::test]
 async fn a_failed_returning_inserts_nothing() {
     let server = Server::start(2);

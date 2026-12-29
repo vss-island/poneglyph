@@ -141,8 +141,9 @@ impl Open {
         self.retain_writes(|index, _| !is_gone[index]);
     }
 
-    /// If there are rows of new tables, says which numbers these must get. Returns the writes that make a table which
-    /// may not be somebody else's for this reason, although it wouldn't matter otherwise.
+    /// If there are rows of new tables, says which numbers these must get. Returns the writes that can only be there
+    /// already because of this: the rows, if another table has got the number, and tables that may not be somebody
+    /// else's, although it wouldn't matter otherwise.
     pub(super) fn number_new_tables(&mut self, db: &Database) -> BTreeSet<usize> {
         let catalog = self.own.catalog(db);
         let mut relied_on = BTreeSet::new();
@@ -165,6 +166,8 @@ impl Open {
                 if self.writes.must_be_new.insert(index) {
                     relied_on.insert(index);
                 }
+            } else if is_new(write) {
+                relied_on.insert(index);
             }
         }
         relied_on

@@ -894,8 +894,9 @@ impl State {
         self.posted.has(attempt, prepared_at)
     }
 
-    /// Checks this shard's part of a transaction, in order, but what it drops and redefines comes first. Each write comes with its index in the
-    /// transaction, and each key appears once, except in [`Write::Exists`]. An error is about the first write with a problem.
+    /// Checks this shard's part of a transaction, in order, but what it drops and redefines comes first. Each write comes
+    /// with its index in the transaction, and each key appears once, except in [`Write::Exists`]. An error is about the
+    /// first write with a problem.
     ///
     /// Also returns the writes as the log can have them, without duplicates. If an undecided transaction is
     /// in the way of a write, nobody else can add to that row until all that do so have ended.
