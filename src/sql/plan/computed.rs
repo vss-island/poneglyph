@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use sqlparser::ast::{self, Expr as Ast, SelectItem, SetExpr, TableFactor};
+use sqlparser::ast::{self, SetExpr, TableFactor};
 
 use super::query::{NotInOutput, check_output, plan_limits, plan_order};
 use super::{OutputColumn, Select, Tables, blank_query, unsupported_clause};
@@ -39,6 +39,8 @@ pub(crate) enum SetFunction {
     Series,
     /// The items of arrays, with a column for each array.
     Unnest,
+    /// The numbers of the items of an array. It becomes a [`Series`](Self::Series).
+    Subscripts,
     /// `pg_partition_ancestors`, because no table has any.
     Nothing,
 }
@@ -195,7 +197,7 @@ pub(super) fn plan_function(
         let what = "a function in FROM that uses columns of other tables there";
         return Err(SqlError::unsupported(what));
     }
-    let (args, types) = binder.bind_set_function(&name, function, args)?;
+    let (function, args, types) = binder.bind_set_function(&name, function, args)?;
 
     // A function with one column gives it the name of the table.
     let table = alias.as_ref().map(|alias| name_of(&alias.name));
@@ -236,69 +238,4 @@ pub(super) fn plan_function(
         },
     };
     Ok(Some((computed, table)))
-}
-
-/// `SELECT f(…)` with a function that returns rows is the same as `SELECT … FROM f(…)`, if there is nothing else.
-pub(super) fn with_function_in_from(select: &ast::Select) -> Option<ast::Select> {
-    let ([item], []) = (&select.projection[..], &select.from[..]) else {
-        return None;
-    };
-    let (e, alias) = match item {
-        SelectItem::UnnamedExpr(e) => (e, None),
-        SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias)),
-        _ => return None,
-    };
-    let Ast::Function(function) = e else {
-        return None;
-    };
-    let name = function_name(&function.name)?;
-    set_function(&name)?;
-    let ast::FunctionArguments::List(list) = &function.args else {
-        return None;
-    };
-    let mut plain = function.clone();
-    plain.args = ast::FunctionArguments::None;
-    let is_plain = plain
-        == ast::Function {
-            name: function.name.clone(),
-            uses_odbc_syntax: false,
-            parameters: ast::FunctionArguments::None,
-            args: ast::FunctionArguments::None,
-            filter: None,
-            null_treatment: None,
-            over: None,
-            within_group: Vec::new(),
-        };
-    if !is_plain || !list.clauses.is_empty() || list.duplicate_treatment.is_some() {
-        return None;
-    }
-    let mut blank = blank_query("SELECT 1 FROM f() AS f (f)");
-    let SetExpr::Select(from) = &mut *blank.body else {
-        return None;
-    };
-    let mut from = from.from.remove(0);
-    // WHERE can't use the column, and the name may mean one of a query around this one.
-    let hidden = ast::Ident::with_quote('"', "\0");
-    if let TableFactor::Table {
-        name, args, alias, ..
-    } = &mut from.relation
-    {
-        name.clone_from(&function.name);
-        if let Some(alias) = alias {
-            alias.name = hidden.clone();
-            alias.columns[0].name = hidden.clone();
-        }
-        if let Some(args) = args {
-            args.args.clone_from(&list.args);
-        }
-    }
-    let mut select = select.clone();
-    let column = ast::Ident::with_quote('"', name);
-    let alias = alias.unwrap_or(&column).clone();
-    select.projection = vec![SelectItem::ExprWithAlias {
-        expr: Ast::Identifier(hidden),
-        alias,
-    }];
-    select.from = vec![from];
-    Some(select)
 }

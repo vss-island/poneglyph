@@ -459,7 +459,15 @@ impl<'a> Generator<'a> {
     fn all_columns(&mut self) -> String {
         self.within_from(|g| {
             let rows = g.inner_rows();
-            match g.rng.below(8) {
+            match g.rng.below(9) {
+                8 => {
+                    let columns: Vec<_> = TYPES.iter().map(|ty| ty.column()).collect();
+                    let columns = columns.join(", ");
+                    let sets = "unnest(ARRAY[k, i2, NULL, -1]) AS item, generate_series(1, 6) AS nth";
+                    let n = 1 + g.rng.below(6);
+                    let sets = format!("SELECT *, {sets}{rows}");
+                    format!("SELECT k, {columns} FROM ({sets}) AS sets WHERE nth = {n} AND (item = k OR item IS NULL)")
+                }
                 6 => {
                     let column = g.rng.pick(&["k", "b", "i4", "s", "d"]);
                     let direction = g.direction();
@@ -858,6 +866,17 @@ impl<'a> Generator<'a> {
                 self.expression(ty, DEPTH)
             })
             .collect();
+        let mut output = output;
+        let has_sets = self.joined == 1 && self.rng.one_in(6);
+        if has_sets {
+            for _ in 0..1 + self.rng.below(2) {
+                let set = self.set_call();
+                output.insert(self.rng.below(output.len() + 1), set);
+            }
+            // No array has more items, so this numbers the rows of each key.
+            output.push(format!("generate_series(1, {ROWS})"));
+        }
+        let last = keys.len() + output.len();
         let mut sql = format!(
             "SELECT {}, {} FROM {from}",
             keys.join(", "),
@@ -885,6 +904,9 @@ impl<'a> Generator<'a> {
             .map(|k| format!("{k}{}", self.direction()))
             .collect();
         sql += &keys.join(", ");
+        if has_sets {
+            sql += &format!(", {last}{}", self.direction());
+        }
         if self.rng.one_in(3) {
             sql += &format!(" LIMIT {}", self.rng.below(ROWS + 3));
         }
@@ -892,6 +914,24 @@ impl<'a> Generator<'a> {
             sql += &format!(" OFFSET {}", self.rng.below(ROWS + 3));
         }
         self.finish(sql, false)
+    }
+
+    /// A function that returns rows, for the output of a query.
+    fn set_call(&mut self) -> String {
+        let ty = self.rng.pick(&TYPES);
+        let set = match self.rng.below(4) {
+            0 => format!(
+                "generate_series({}, {})",
+                self.rng.below(4),
+                self.rng.below(8)
+            ),
+            1 => format!("generate_subscripts({}, 1)", self.array(ty, 1)),
+            _ => format!("unnest({})", self.array(ty, 1)),
+        };
+        match self.rng.one_in(4) {
+            true => format!("CAST({set} AS text) || {}", self.sensible(Text, 1)),
+            false => set,
+        }
     }
 
     fn direction(&mut self) -> String {
@@ -923,6 +963,14 @@ impl<'a> Generator<'a> {
         if self.rng.one_in(4) {
             output.push(self.window_of_groups(&keys));
         }
+        let has_sets = self.rng.one_in(8);
+        if has_sets {
+            let (value, n) = (self.sensible(Int4, 1), self.rng.below(4));
+            output.push(match self.rng.one_in(2) {
+                true => format!("unnest(array_agg({value} ORDER BY {value}))"),
+                false => format!("generate_series({n}, count({value}))"),
+            });
+        }
         let mut sql = format!("SELECT {} FROM {from}", output.join(", "));
         if self.rng.one_in(2) {
             sql += &format!(" WHERE {}", self.filter());
@@ -936,7 +984,7 @@ impl<'a> Generator<'a> {
             let n = self.rng.below(5);
             sql += &format!(" HAVING count({of}) > {n}");
         }
-        let unordered = keys.is_empty() || self.rng.one_in(2);
+        let unordered = keys.is_empty() || has_sets || self.rng.one_in(2);
         if !unordered {
             let positions: Vec<_> = (1..=keys.len())
                 .map(|n| format!("{n}{}", self.direction()))

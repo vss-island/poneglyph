@@ -32,6 +32,9 @@ pub(crate) mod code {
     pub const ACTIVE_TRANSACTION: &str = "25001";
     pub const READ_ONLY: &str = "25006";
     pub const FAILED_TRANSACTION: &str = "25P02";
+    /// For what works only between BEGIN and COMMIT.
+    pub const NO_TRANSACTION: &str = "25P01";
+    pub const NO_SAVEPOINT: &str = "3B001";
     pub const SERIALIZATION: &str = "40001";
     pub const SYNTAX: &str = "42601";
     pub const NO_COLUMN: &str = "42703";

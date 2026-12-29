@@ -210,14 +210,14 @@ it changed one. An `UPDATE` without the condition isn't enough, because it reads
 
 | | |
 | --- | --- |
-| Statements | `CREATE TABLE`, `CREATE INDEX`, `ALTER TABLE`, `ALTER INDEX … RENAME`, `DROP TABLE`, `DROP INDEX`, `INSERT` with `VALUES` or `SELECT`, `RETURNING` and `ON CONFLICT` with `DO NOTHING` or `DO UPDATE`, `UPDATE` and `DELETE` with `WHERE` and `RETURNING`, `SELECT` with `DISTINCT`, `DISTINCT ON`, `JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `WINDOW`, `ORDER BY`, `LIMIT`, `FOR UPDATE` and subqueries, `UNION`, `INTERSECT` and `EXCEPT`, `VALUES` as a query, `WITH` before each of these, `BEGIN`, `COMMIT`, `ROLLBACK`, `BACKUP TO` |
+| Statements | `CREATE TABLE`, `CREATE INDEX`, `ALTER TABLE`, `ALTER INDEX … RENAME`, `DROP TABLE`, `DROP INDEX`, `INSERT` with `VALUES` or `SELECT`, `RETURNING` and `ON CONFLICT` with `DO NOTHING` or `DO UPDATE`, `UPDATE` and `DELETE` with `WHERE` and `RETURNING`, `SELECT` with `DISTINCT`, `DISTINCT ON`, `JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `WINDOW`, `ORDER BY`, `LIMIT`, `FOR UPDATE` and subqueries, `UNION`, `INTERSECT` and `EXCEPT`, `VALUES` as a query, `WITH` before each of these, `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`, `ROLLBACK TO`, `BACKUP TO` |
 | Constraints | `PRIMARY KEY`, which every table needs, `NOT NULL`, `CHECK`, `UNIQUE`, `REFERENCES` |
 | Types | `boolean`, `smallint`, `integer`, `bigint`, `numeric`, `text`, `varchar`, `uuid`, `timestamptz`, `date`, and in queries also arrays of these |
 | Operators for arrays and patterns | `= ANY`, `<> ALL` and the like with an array or a subquery, `ARRAY[…]`, `ARRAY(SELECT …)`, `[1]`, `\|\|`, `LIKE` and `ILIKE` with `ESCAPE`, `~`, `~*`, `!~`, `!~*` |
 | Aggregate functions | `count`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or`, `every`, `array_agg` and `string_agg` with `ORDER BY`, each also with `DISTINCT` and `FILTER` |
 | Window functions | `row_number`, `rank`, `dense_rank`, `ntile`, `lag`, `lead`, `first_value`, `last_value`, `nth_value`, and the aggregate functions with `OVER` |
-| Other functions | `uuidv7`, `uuidv7_beside`, `gen_random_uuid`, `now`, `current_date`, `coalesce`, `abs`, `lower`, `upper`, `length`, `cardinality`, `array_length`, `array_lower`, `array_upper`, `array_to_string` |
-| Functions that return rows | `unnest`, also of several arrays, and `generate_series` of numbers, both in `FROM` and with `WITH ORDINALITY` |
+| Other functions | `uuidv7`, `uuidv7_beside`, `gen_random_uuid`, `now`, `current_date`, `coalesce`, `abs`, `lower`, `upper`, `length`, `cardinality`, `array_length`, `array_lower`, `array_upper`, `array_to_string`, `json_build_object` with a `text` as its result, `current_setting` |
+| Functions that return rows | `unnest`, also of several arrays, `generate_series` of numbers and `generate_subscripts`, in `FROM`, with `WITH ORDINALITY`, or next to other columns in the output |
 
 The primary key and the indexes decide how fast a table can be searched. That of `entries` above begins with the account and the
 date:
@@ -255,6 +255,16 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
 
 - **Conflicts show up at `COMMIT`.** A duplicate key inside `BEGIN` is an error of `COMMIT`.
   `ON CONFLICT DO NOTHING` counts its rows before it knows which ones will be skipped.
+- **`SAVEPOINT`** lets an application go back to a point in a transaction, also after an error. While there is one, each
+  `INSERT` and `UPDATE` looks at once whether a key or a `UNIQUE` value is taken and whether the row that a `REFERENCES`
+  asks for is there. So an application can catch that error, go back and do something else. The `COMMIT` checks it again,
+  because others can be faster.
+  - Only the `COMMIT` can tell whether a row is missing that an `INSERT … ON CONFLICT DO NOTHING` from before the first
+    savepoint may have made.
+  - That is one more read per statement. Each savepoint also makes a list of all rows that the transaction has written
+    so far, and together these can have about 70,000 to 100,000 rows. `RELEASE` those that aren't needed any more.
+  - So a savepoint for each row gets slow in a long transaction: 1,000 rows take well under a second more, but 10,000
+    rows take about half a minute. `COMMIT` now and then, or use `ON CONFLICT` instead.
 - **Joins** can be inner, left, right, full or cross joins, with `ON`, `USING` or commas. All tables are
   read as of the same instant. If a join asks for the first columns of a primary key or an index, only the rows with
   those values are read. So follow ids where you can:
@@ -410,14 +420,17 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
   - After a table was made in a transaction, they show it only after the `COMMIT`.
   - With several nodes, a query such as `SELECT id::regclass FROM t` brings the columns that it needs to the node that got
     it, because the shards can't look up names.
+- **SQLAlchemy** works with psycopg2, psycopg and pg8000. It can make tables, read which ones there are, and use nested
+  transactions. There are no sequences, so an integer key needs `autoincrement=False` and numbers of your own. A `uuid`
+  key works with `default=uuid.uuid4`.
 - **Arrays** save round trips: `WHERE id = ANY ($1)` finds many rows with one prepared statement, and uses the primary key
   or an index like `IN`. `INSERT INTO entries SELECT * FROM unnest($1::int[], $2::bigint[], …)` inserts many.
   - asyncpg for Python looks up array types other than `text[]` in the system tables with a `WITH RECURSIVE`, which
     doesn't exist yet. So write `= ANY ($1::text[]::uuid[])` there.
   - They exist only while a query runs, with one dimension and up to 64 MiB. A column of a table can't have an array.
   - `array_agg` and `string_agg` bring all of their values to the node that got the query. They can't have `OVER`.
-  - `unnest` and `generate_series` can't use columns of other tables in the same `FROM`, and can't stand in the
-    output of a query that has a `FROM`. `generate_series` makes up to 10 million numbers.
+  - `unnest` and `generate_series` can't use columns of other tables in the same `FROM`. In the output of a query
+    they can use its columns, but not each other or window functions. `generate_series` makes up to 10 million numbers.
 - **Regular expressions** (`~`) always take a time in proportion to the text, so no pattern can block a shard. What can't work
   that way is refused, which is mainly `\1` and `(?=…)`. Classes such as `\w` and `[[:alpha:]]` have all of Unicode, and
   `\d` has only `0` to `9`, as in Postgres with the locale C.UTF-8.
@@ -524,8 +537,7 @@ on the node that got the query. If the conditions name the columns that decide t
 - The server only accepts clients from its own machine, because there are no passwords yet.
 - A node can't be taken out of the cluster file, but all its shards can move away. Shards don't move by
   themselves, and a node that starts again doesn't get back the shards that it led.
-- `NATURAL JOIN`, joins in parentheses, savepoints and `REPEATABLE READ` don't exist yet. Tools such as
-  SQLAlchemy can run SQL, but can't read which tables there are yet.
+- `NATURAL JOIN`, joins in parentheses and `REPEATABLE READ` don't exist yet.
 - A search without a condition on the first columns of the primary key or an index looks at every row. It takes turns
   with transactions, and slows them down meanwhile. The whole result is built in memory.
 - A join keeps what it needs of its tables in memory. It is refused if that is more than 5 million rows

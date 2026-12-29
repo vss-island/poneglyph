@@ -9,6 +9,7 @@ use std::ops::Range;
 
 use bigdecimal::num_bigint::Sign;
 
+use super::computed::{Items, check_series};
 use super::*;
 use crate::sql::bind::{Bound, Frame, Units, Window, WindowCall, WindowFunction, WindowOrder};
 use crate::sql::plan::Windowed;
@@ -46,15 +47,27 @@ pub(super) fn run(
             results[index] = sorted.results(&windowed.calls[index], &mut memory)?;
         }
     }
-    let count = results.len();
+    let (first_set, first_column) = (results.len(), results.len() + windowed.sets.len());
     // Nobody should rely on an order without `ORDER BY`, but this one is the easiest to read.
-    for row in sorted.iter().flat_map(|sorted| &sorted.places) {
-        let column = |index: usize| match index.checked_sub(count) {
-            None => results[index][*row].clone(),
-            Some(index) => rows[*row][index].clone(),
-        };
-        if part.add(&column)?.is_full() {
-            break;
+    let places = sorted.as_ref().map(|sorted| &sorted.places[..]);
+    for place in 0..rows.len() {
+        let row = places.map_or(place, |places| places[place]);
+        let sets = windowed.sets.iter().map(|call| {
+            let args: Vec<_> = call.args.iter().map(|index| &rows[row][*index]).collect();
+            Items::of(call.function, &args)
+        });
+        let sets = sets.collect::<Result<Vec<_>, _>>()?;
+        let count = sets.iter().map(Items::len).max().unwrap_or(1);
+        for item in 0..count {
+            check_series(item)?;
+            let column = |index: usize| match index {
+                _ if index >= first_column => rows[row][index - first_column].clone(),
+                _ if index >= first_set => sets[index - first_set].get(item),
+                _ => results[index][row].clone(),
+            };
+            if part.add(&column)?.is_full() {
+                return Ok(part.finish());
+            }
         }
     }
     Ok(part.finish())

@@ -24,6 +24,8 @@ pub(crate) enum CatalogFunction {
     RelationOrNull,
     TypeName,
     TypeNamed,
+    /// `to_regtype`
+    TypeOrNull,
     SchemaName,
     SchemaNamed,
     /// Whether a table or an index is found without its schema. `pg_table_is_visible`
@@ -93,6 +95,10 @@ impl CatalogFunction {
                 Some(title) => text(title),
                 None => number(oid),
             },
+            (Self::TypeOrNull, [Value::Text(name)]) => {
+                let found = oid_in(name).or_else(|| type_oid(name.trim()));
+                Ok(found.map_or(Value::Null, Value::Int))
+            }
             (Self::TypeNamed, [Value::Text(name)]) => {
                 if let Some(oid) = oid_in(name) {
                     return Ok(Value::Int(oid));

@@ -140,9 +140,11 @@ const TYPES: &[TypeRow] = &[
     type_row((19, 1003), ("name", "name"), 64, "S", "c"),
     type_row((20, 1016), ("int8", "bigint"), 8, "N", "d"),
     type_row((21, 1005), ("int2", "smallint"), 2, "N", "s"),
+    type_row((22, 1006), ("int2vector", "int2vector"), -1, "A", "i"),
     type_row((23, 1007), ("int4", "integer"), 4, "N", "i"),
     type_row((25, 1009), ("text", "text"), -1, "S", "i"),
     type_row((26, 1028), ("oid", "oid"), 4, "N", "i"),
+    type_row((30, 1013), ("oidvector", "oidvector"), -1, "A", "i"),
     type_row((1043, 1015), ("varchar", "character varying"), -1, "S", "i"),
     type_row((1082, 1182), ("date", "date"), 4, "D", "i"),
     type_row(
@@ -407,6 +409,22 @@ impl System {
                 });
                 rows.into()
             }
+            (_, "pg_opclass") => {
+                let rows = CLASSES.iter().map(|(name, oid, family)| {
+                    let ty = TYPES.iter().find(|ty| ty.name == *name);
+                    table.row([
+                        ("oid", Value::Int(*oid)),
+                        ("opcname", text(&format!("{name}_ops"))),
+                        ("opcmethod", Value::Int(BTREE)),
+                        ("opcnamespace", Value::Int(PG_CATALOG)),
+                        ("opcowner", Value::Int(OWNER)),
+                        ("opcfamily", Value::Int(*family)),
+                        ("opcintype", Value::Int(ty.map_or(0, |ty| ty.oid))),
+                        ("opcdefault", Value::Bool(true)),
+                    ])
+                });
+                rows.collect()
+            }
             (_, "pg_collation") => {
                 let rows = [(DEFAULT_COLLATION, "default", "d"), (C_COLLATION, "C", "c")];
                 let rows = rows.map(|(oid, name, provider)| {
@@ -561,7 +579,7 @@ impl System {
                     false => &column.name,
                 };
                 let (ty, type_oid) = (type_of(column), oid_of_type(column));
-                let is_array = column.ty.element().is_some();
+                let is_array = matches!(column.ty, Type::Array(_));
                 let has_default = !is_index && column.default.is_some();
                 rows.push(table.row([
                     ("attrelid", Value::Int(*oid)),
@@ -574,7 +592,7 @@ impl System {
                     ("attnum", number(index + 1)),
                     ("attcacheoff", Value::Int(-1)),
                     ("atttypmod", Value::Int(modifier(column.limit))),
-                    ("attndims", Value::Int(is_array.into())),
+                    ("attndims", Value::Int(column.ty.element().is_some().into())),
                     ("attbyval", Value::Bool(!is_array && is_by_value(ty))),
                     ("attalign", text(if is_array { "i" } else { ty.align })),
                     ("attstorage", text(if is_array { "x" } else { storage(ty) })),
@@ -592,6 +610,11 @@ impl System {
 
     fn index_rows(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
         let rows = self.indexes().map(|(oid, index)| {
+            let list = |of: &dyn Fn(&Column) -> i64| {
+                let columns = index.columns.iter();
+                let of = columns.map(|c| Value::Int(of(&index.table.columns[*c])));
+                Value::Array(of.collect())
+            };
             table.row([
                 ("indexrelid", Value::Int(oid)),
                 ("indrelid", Value::Int(oid_of(index.table.number))),
@@ -603,6 +626,14 @@ impl System {
                 ("indisvalid", Value::Bool(true)),
                 ("indisready", Value::Bool(true)),
                 ("indislive", Value::Bool(true)),
+                ("indkey", numbers(&index.columns)),
+                (
+                    "indclass",
+                    list(&|c| class_of(type_of(c)).unwrap_or_default()),
+                ),
+                ("indcollation", list(&|c| collation(type_of(c)))),
+                // Everything ascends, with nulls last.
+                ("indoption", list(&|_| 0)),
             ])
         });
         rows.collect()
@@ -776,7 +807,12 @@ fn types(table: &SchemaTable) -> Vec<Vec<Value>> {
             ])
         };
         // Postgres says that a name consists of `"char"`.
-        let element = if ty.name == "name" { 18 } else { 0 };
+        let element = match ty.name {
+            "name" => 18,
+            "int2vector" => 21,
+            "oidvector" => 26,
+            _ => 0,
+        };
         rows.push(of_both(
             ty.oid,
             ty.name,
@@ -811,7 +847,10 @@ fn schema_name(oid: i64) -> &'static str {
 
 /// The type of a column, or that of its items.
 fn type_of(column: &Column) -> &'static TypeRow {
-    let own = column.ty.element().unwrap_or(column.ty);
+    let own = match column.ty {
+        Type::Array(element) => element.ty(),
+        ty => ty,
+    };
     let oid = match (own, column.limit) {
         (Type::Text, Limit::Length(_)) => 1043,
         (ty, _) => i64::from(ty.oid()),
@@ -822,9 +861,9 @@ fn type_of(column: &Column) -> &'static TypeRow {
 
 fn oid_of_type(column: &Column) -> i64 {
     let ty = type_of(column);
-    match column.ty.element() {
-        Some(_) => ty.array,
-        None => ty.oid,
+    match column.ty {
+        Type::Array(_) => ty.array,
+        _ => ty.oid,
     }
 }
 
@@ -841,9 +880,33 @@ fn is_by_value(ty: &TypeRow) -> bool {
     (1..=8).contains(&ty.len)
 }
 
+/// How indexes compare this type, as in `pg_opclass`. Each has its name, its number and that of its family.
+const CLASSES: [(&str, i64, i64); 9] = [
+    ("int4", 1978, 1976),
+    ("int2", 1979, 1976),
+    ("date", 3122, 434),
+    ("int8", 3124, 1976),
+    ("numeric", 3125, 1988),
+    ("text", 3126, 1994),
+    ("timestamptz", 3127, 434),
+    ("bool", 10003, 424),
+    ("uuid", 10065, 2968),
+];
+
+fn class_of(ty: &TypeRow) -> Option<i64> {
+    let name = if ty.name == "varchar" {
+        "text"
+    } else {
+        ty.name
+    };
+    let class = CLASSES.iter().find(|(known, _, _)| *known == name);
+    class.map(|(_, oid, _)| *oid)
+}
+
 fn storage(ty: &TypeRow) -> &'static str {
     match ty.name {
         "numeric" => "m",
+        "int2vector" | "oidvector" => "p",
         _ if ty.len == -1 => "x",
         _ => "p",
     }
@@ -951,7 +1014,7 @@ mod tests {
                         _ if value.is_null() => !column.not_null,
                         Type::Bool => matches!(value, Value::Bool(_)),
                         Type::Text => matches!(value, Value::Text(_)),
-                        Type::Array(_) => matches!(value, Value::Array(_)),
+                        Type::Array(_) | Type::Vector(_) => matches!(value, Value::Array(_)),
                         Type::Numeric => matches!(value, Value::Numeric(_)),
                         _ => matches!(value, Value::Int(_)),
                     };

@@ -176,7 +176,8 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         columns: "indexrelid oid, indrelid oid, indnatts int2, indnkeyatts int2, indisunique bool, \
                   indnullsnotdistinct bool, indisprimary bool, indisexclusion bool, indimmediate bool, \
                   indisclustered bool, indisvalid bool, indcheckxmin bool, indisready bool, indislive \
-                  bool, indisreplident bool, indexprs? text, indpred? text",
+                  bool, indisreplident bool, indkey int2vector, indcollation oidvector, indclass \
+                  oidvector, indoption int2vector, indexprs? text, indpred? text",
     },
     Definition {
         name: "pg_inherits",
@@ -235,8 +236,8 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         name: "pg_partitioned_table",
         oid: 3350,
         is_view: false,
-        columns: "partrelid oid, partstrat text, partnatts int2, partdefid oid, partattrs int2[], \
-                  partclass oid[], partcollation oid[], partexprs? text",
+        columns: "partrelid oid, partstrat text, partnatts int2, partdefid oid, partattrs int2vector, \
+                  partclass oidvector, partcollation oidvector, partexprs? text",
     },
     Definition {
         name: "pg_policy",
@@ -252,9 +253,10 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         columns: "oid oid, proname text, pronamespace oid, proowner oid, prolang oid, procost numeric, \
                   prorows numeric, provariadic oid, prosupport oid, prokind text, prosecdef bool, \
                   proleakproof bool, proisstrict bool, proretset bool, provolatile text, proparallel text, \
-                  pronargs int2, pronargdefaults int2, prorettype oid, proargtypes oid[], proallargtypes? \
-                  oid[], proargmodes? text[], proargnames? text[], proargdefaults? text, protrftypes? \
-                  oid[], prosrc text, probin? text, prosqlbody? text, proconfig? text[], proacl? text[]",
+                  pronargs int2, pronargdefaults int2, prorettype oid, proargtypes oidvector, \
+                  proallargtypes? oid[], proargmodes? text[], proargnames? text[], proargdefaults? text, \
+                  protrftypes? oid[], prosrc text, probin? text, prosqlbody? text, proconfig? text[], \
+                  proacl? text[]",
     },
     Definition {
         name: "pg_publication_namespace",
@@ -266,7 +268,7 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         name: "pg_publication_rel",
         oid: 6106,
         is_view: false,
-        columns: "oid oid, prpubid oid, prrelid oid, prqual? text, prattrs? int2[]",
+        columns: "oid oid, prpubid oid, prrelid oid, prqual? text, prattrs? int2vector",
     },
     Definition {
         name: "pg_publication",
@@ -330,7 +332,7 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         oid: 3381,
         is_view: false,
         columns: "oid oid, stxrelid oid, stxname text, stxnamespace oid, stxowner oid, stxstattarget int4, \
-                  stxkeys int2[], stxkind text[], stxexprs? text",
+                  stxkeys int2vector, stxkind text[], stxexprs? text",
     },
     Definition {
         name: "pg_subscription",
@@ -360,7 +362,7 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         is_view: false,
         columns: "oid oid, tgrelid oid, tgparentid oid, tgname text, tgfoid oid, tgtype int2, tgenabled \
                   text, tgisinternal bool, tgconstrrelid oid, tgconstrindid oid, tgconstraint oid, \
-                  tgdeferrable bool, tginitdeferred bool, tgnargs int2, tgattr int2[], tgqual? text, \
+                  tgdeferrable bool, tginitdeferred bool, tgnargs int2, tgattr int2vector, tgqual? text, \
                   tgoldtable? text, tgnewtable? text",
     },
     Definition {

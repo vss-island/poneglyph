@@ -473,7 +473,7 @@ fn data_row(row: &[Value], types: &[Type], formats: &[FieldFormat]) -> DataRow {
         bytes.clear();
         match format {
             FieldFormat::Binary => value.to_binary(*ty, &mut bytes),
-            FieldFormat::Text => bytes.extend(value.to_string().as_bytes()),
+            FieldFormat::Text => bytes.extend(value.to_text(*ty).as_bytes()),
         }
         data.put_i32(bytes.len() as i32);
         data.put_slice(&bytes);

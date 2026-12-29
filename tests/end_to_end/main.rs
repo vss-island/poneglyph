@@ -526,6 +526,18 @@ fn any_node_can_be_lost_if_there_are_copies() {
 #[test]
 #[ignore = "needs Python with the packages in requirements.txt"]
 fn drivers_of_python_work() {
+    works_three_times("drivers.py");
+}
+
+/// It asks the system tables which tables there are, and uses savepoints.
+#[test]
+#[ignore = "needs Python with the packages in requirements.txt"]
+fn sqlalchemy_works() {
+    works_three_times("with_sqlalchemy.py");
+}
+
+/// Runs a script with the port of a new server. It says of three drivers that they work.
+fn works_three_times(script: &str) {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(
         poneglyph()
@@ -533,7 +545,8 @@ fn drivers_of_python_work() {
             .arg(dir.path().join("db")),
     );
     let python = std::env::var("PONEGLYPH_TEST_PYTHON").unwrap_or("python3".into());
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/end_to_end/drivers.py");
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/end_to_end");
+    let script = tests.join(script);
     let out = succeed(
         Command::new(python)
             .arg(script)

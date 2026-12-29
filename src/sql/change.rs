@@ -388,6 +388,23 @@ pub(crate) struct OwnRows {
     bytes: usize,
 }
 
+impl Clone for OwnRows {
+    fn clone(&self) -> Self {
+        let list = |rows: &Mutex<Vec<RowKey>>| {
+            let rows = rows.lock().unwrap_or_else(PoisonError::into_inner);
+            Mutex::new(rows.clone())
+        };
+        Self {
+            rows: self.rows.clone(),
+            changed: self.changed.clone(),
+            looked_at: list(&self.looked_at),
+            kept: list(&self.kept),
+            work: self.work,
+            bytes: self.bytes,
+        }
+    }
+}
+
 /// What a transaction has found with a key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Version {
@@ -407,6 +424,7 @@ impl Version {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct OwnRow {
     /// The place of its write in the transaction.
     pub write: usize,
@@ -473,6 +491,12 @@ impl OwnRows {
 
     pub fn get(&self, key: &RowKey) -> Option<&OwnRow> {
         self.rows.get(key)
+    }
+
+    /// The rows with an [`OwnRow::open`].
+    pub fn open_rows(&self) -> impl Iterator<Item = &RowKey> {
+        let open = self.rows.iter().filter(|(_, row)| row.open.is_some());
+        open.map(|(key, _)| key)
     }
 
     /// About how much there is to read, or more.

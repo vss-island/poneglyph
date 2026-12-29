@@ -3,6 +3,7 @@
 //! String literals, nulls and parameters start without a type, and take the one that their
 //! surroundings need. That is how `id = $1` or `id = '0194…'` compares UUIDs.
 
+use std::iter;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -274,6 +275,8 @@ pub(crate) struct Binder<'a> {
     pub is_searching: bool,
     /// The window functions that were found so far, or `None` where there can't be any.
     pub windows: Option<Vec<WindowCall<Typed>>>,
+    /// The functions that return rows in the output, or `None` where there can't be any.
+    pub sets: Option<Vec<SetCall<Typed>>>,
     /// What the `WINDOW` clause defines, with everything that they take from each other.
     pub named_windows: Vec<(String, ast::WindowSpec)>,
 }
@@ -335,6 +338,7 @@ impl<'a> Binder<'a> {
             subqueries: Vec::new(),
             is_searching: false,
             windows: None,
+            sets: None,
             named_windows: Vec::new(),
         }
     }
@@ -487,7 +491,10 @@ impl<'a> Binder<'a> {
         if let Some(grouping) = self.grouping.take() {
             // An expression that is also in GROUP BY stands for that key.
             self.is_searching = true;
+            // No key has one of these.
+            let sets = self.sets.take();
             let as_row = self.bind_row(ast);
+            self.sets = sets;
             self.is_searching = false;
             let found = as_row
                 .ok()
@@ -636,9 +643,6 @@ impl<'a> Binder<'a> {
                 format: None,
             } => {
                 let (ty, limit) = column_type(data_type)?;
-                if limit != Limit::None {
-                    return Err(SqlError::unsupported(format!("a cast to {data_type}")));
-                }
                 let mut inner = &**expr;
                 while let ast::Expr::Nested(e) = inner {
                     inner = e;
@@ -653,7 +657,11 @@ impl<'a> Binder<'a> {
                     return Ok(Typed::new(Expr::Array(items), ty));
                 }
                 let e = self.bind(expr)?;
-                Ok(Typed::new(self.cast(e, ty)?, ty))
+                let mut e = self.cast(e, ty)?;
+                if limit != Limit::None {
+                    e = Expr::Call(Function::Fit(limit), vec![e]);
+                }
+                Ok(Typed::new(e, ty))
             }
             // Text is sorted by its bytes, whatever the name for that is.
             ast::Expr::Collate { expr, collation } => {
@@ -696,12 +704,18 @@ impl<'a> Binder<'a> {
                 right,
             } => self.bind_quantified(left, compare_op, right, true),
             ast::Expr::CompoundFieldAccess { root, access_chain } => {
-                let [ast::AccessExpr::Subscript(ast::Subscript::Index { index })] =
-                    &access_chain[..]
+                let unsupported = || SqlError::unsupported(format!("the expression {ast}"));
+                let Some((ast::AccessExpr::Subscript(ast::Subscript::Index { index }), names)) =
+                    access_chain.split_last()
                 else {
-                    return Err(SqlError::unsupported(format!("the expression {ast}")));
+                    return Err(unsupported());
                 };
-                let array = self.bind(root)?;
+                let array = if names.is_empty() {
+                    self.bind(root)?
+                } else {
+                    let name = name_with_dots(root, names).ok_or_else(unsupported)?;
+                    self.bind(&ast::Expr::CompoundIdentifier(name))?
+                };
                 let Some(element) = array.ty.and_then(Type::element) else {
                     let ty = type_name(array.ty);
                     let message = format!(
@@ -710,7 +724,11 @@ impl<'a> Binder<'a> {
                     return Err(SqlError::new(code::TYPE_MISMATCH, message));
                 };
                 let index = self.bind(index)?;
-                let index = self.convert(index, Type::Int4, true)?;
+                let mut index = self.convert(index, Type::Int4, true)?;
+                if matches!(array.ty, Some(Type::Vector(_))) {
+                    // The largest index fits only into the next type.
+                    index = plus(index, 1, Type::Int8);
+                }
                 let item = Expr::Call(Function::Item, vec![array.expr, index]);
                 Ok(Typed::new(item, element))
             }
@@ -740,6 +758,8 @@ impl<'a> Binder<'a> {
                     Some(e) => self.bind(e)?,
                     None => null(),
                 });
+                refuse_sets(&results, "CASE")?;
+                refuse_sets(&tests, "CASE")?;
                 let (mut results, ty) = self.unify(results, "CASE")?;
                 let otherwise = Box::new(results.pop().expect("the else was just added"));
                 if operand.is_some() {
@@ -1304,6 +1324,11 @@ impl<'a> Binder<'a> {
             let message = format!("{what} specified, but {name} is not an aggregate function");
             return Err(SqlError::new(code::WRONG_OBJECT, message));
         }
+        let name = function_name(&function.name).unwrap_or_default();
+        let sets = match set_function(&name) {
+            Some(_) => self.sets.take(),
+            None => None,
+        };
         let mut bound = Vec::new();
         for arg in args {
             let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = arg else {
@@ -1311,7 +1336,9 @@ impl<'a> Binder<'a> {
             };
             bound.push(self.bind(e)?);
         }
-        let name = function_name(&function.name).unwrap_or_default();
+        if let Some(sets) = sets {
+            return self.bind_set_in_output(&name, bound, sets);
+        }
         if let Some(call) = self.bind_array_function(&name, &bound)? {
             return Ok(call);
         }
@@ -1356,14 +1383,44 @@ impl<'a> Binder<'a> {
             ("uuidv7_beside", 1) => call(bound, Function::UuidV7Beside, &[Type::Uuid], Type::Uuid),
             ("lower", 1) => call(bound, Function::Lower, &[Type::Text], Type::Text),
             ("upper", 1) => call(bound, Function::Upper, &[Type::Text], Type::Text),
+            ("current_setting", 1) => call(bound, Function::Setting, &[Type::Text], Type::Text),
+            ("current_setting", 2) => {
+                let types = [Type::Text, Type::Bool];
+                call(bound, Function::Setting, &types, Type::Text)
+            }
             ("length", 1) => call(bound, Function::Length, &[Type::Text], Type::Int4),
             ("abs", 1) if bound[0].ty.is_some_and(Type::is_number) => {
                 let ty = bound[0].ty.expect("just checked");
                 call(bound, Function::Abs(ty), &[ty], ty)
             }
             ("coalesce", 1..) => {
+                refuse_sets(&bound, "COALESCE")?;
                 let (list, ty) = self.unify(bound, "COALESCE")?;
                 Ok(Typed::new(Expr::Coalesce(list), ty))
+            }
+            ("json_build_object", _) => {
+                if !bound.len().is_multiple_of(2) {
+                    let message = "argument list must have even number of elements";
+                    return Err(SqlError::new(code::INVALID_PARAMETER, message));
+                }
+                let args = bound.into_iter().enumerate().map(|(index, e)| {
+                    let ty = e.ty.unwrap_or(Type::Text);
+                    if ty == Type::Timestamptz || ty.element().is_some() {
+                        return Err(SqlError::unsupported(format!("{ty} in json_build_object")));
+                    }
+                    let e = self.convert(e, ty, false)?;
+                    let is_name = index.is_multiple_of(2);
+                    let is_literal = ty.is_number() || ty == Type::Bool;
+                    Ok(match is_literal && !is_name {
+                        true => e,
+                        false => cast(e, ty, Type::Text),
+                    })
+                });
+                let args = args.collect::<Result<_, SqlError>>()?;
+                Ok(Typed::new(
+                    Expr::Call(Function::JsonObject, args),
+                    Type::Text,
+                ))
             }
             ("version", 0) => text(super::VERSION),
             ("current_database" | "current_catalog", 0) => text(super::catalog::DATABASE_NAME),
@@ -1444,7 +1501,13 @@ impl<'a> Binder<'a> {
             }
             converted.push(self.convert(arg.clone(), *ty, false)?);
         }
-        Ok(Some(Typed::new(Expr::Call(function, converted), result)))
+        let mut call = Expr::Call(function, converted);
+        if matches!(args[0].ty, Some(Type::Vector(_)))
+            && ["array_lower", "array_upper"].contains(&name)
+        {
+            call = plus(call, -1, Type::Int4);
+        }
+        Ok(Some(Typed::new(call, result)))
     }
 
     /// Resolves a function that says something about the tables. `None` if it isn't one, or doesn't take these.
@@ -1457,6 +1520,7 @@ impl<'a> Binder<'a> {
         const OID: Type = Type::Oid;
         const TEXT: Type = Type::Text;
         const RELATION: Type = Type::Named(Named::Relation);
+        const TYPE: Type = Type::Named(Named::Type);
         /// What a call becomes.
         enum Call {
             Of(CatalogFunction),
@@ -1466,11 +1530,16 @@ impl<'a> Binder<'a> {
         }
         let nothing = || Call::Always(Value::Null);
         let (call, types, result) = match (name, args.len()) {
+            ("to_regtype", 1) => (Call::Of(F::TypeOrNull), &[TEXT][..], TYPE),
             ("to_regclass", 1) => (Call::Of(F::RelationOrNull), &[TEXT][..], RELATION),
             ("pg_table_is_visible", 1) => (Call::Of(F::IsVisible), &[OID][..], Type::Bool),
-            ("pg_type_is_visible" | "pg_function_is_visible", 1) => {
-                (Call::Always(Value::Bool(true)), &[OID][..], Type::Bool)
-            }
+            (
+                "pg_type_is_visible"
+                | "pg_function_is_visible"
+                | "pg_collation_is_visible"
+                | "pg_opclass_is_visible",
+                1,
+            ) => (Call::Always(Value::Bool(true)), &[OID][..], Type::Bool),
             ("pg_get_indexdef", 1 | 3) => {
                 let types = &[OID, Type::Int4, Type::Bool][..args.len()];
                 (Call::Of(F::IndexDefinition), types, TEXT)
@@ -1487,6 +1556,8 @@ impl<'a> Binder<'a> {
             ("pg_get_expr", 2 | 3) => (Call::First, &[TEXT, OID, Type::Bool][..args.len()], TEXT),
             // Nothing has comments, and the shards don't say how large a table is.
             ("obj_description" | "shobj_description", 2) => (nothing(), &[OID, TEXT][..], TEXT),
+            // No column has a sequence.
+            ("pg_get_serial_sequence", 2) => (nothing(), &[TEXT, TEXT][..], TEXT),
             ("obj_description", 1) => (nothing(), &[OID][..], TEXT),
             ("col_description", 2) => (nothing(), &[OID, Type::Int4][..], TEXT),
             (
@@ -1545,13 +1616,46 @@ impl<'a> Binder<'a> {
         Ok(Some(Typed::new(expr, result)))
     }
 
+    /// Resolves a function that returns rows in the output of a query, where `found` are those before it.
+    fn bind_set_in_output(
+        &mut self,
+        name: &str,
+        args: Vec<Typed>,
+        mut found: Vec<SetCall<Typed>>,
+    ) -> Result<Typed, SqlError> {
+        let of_window = |e: &Expr| e.columns().iter().any(|index| *index >= FIRST_WINDOW);
+        if args.iter().any(|e| of_window(&e.expr)) {
+            let what = format!("{name} with the result of a window function");
+            return Err(SqlError::unsupported(what));
+        }
+        let function = set_function(name).expect("the caller has looked");
+        let (function, args, types) = self.bind_set_function(name, function, args)?;
+        let [ty] = types[..] else {
+            let what = format!("{name} with several arguments outside of FROM");
+            return Err(SqlError::unsupported(what));
+        };
+        let args = args.into_iter().map(|expr| Typed { expr, ty: None });
+        let call = SetCall {
+            function,
+            args: args.collect(),
+            ty,
+        };
+        let known = found.iter().position(|c| c.is_identical(&call));
+        let index = known.unwrap_or(found.len());
+        if known.is_none() {
+            found.push(call);
+        }
+        self.sets = Some(found);
+        Ok(Typed::new(Expr::Column(FIRST_SET + index), ty))
+    }
+
     /// Checks the arguments of a function that returns rows. Also returns the types of its columns.
     pub fn bind_set_function(
         &mut self,
         name: &str,
         function: SetFunction,
         mut args: Vec<Typed>,
-    ) -> Result<(Vec<Expr>, Vec<Type>), SqlError> {
+    ) -> Result<(SetFunction, Vec<Expr>, Vec<Type>), SqlError> {
         let types: Vec<_> = args.iter().map(|e| e.ty).collect();
         let no_function = || {
             let types: Vec<_> = types.iter().map(|ty| type_name(*ty)).collect();
@@ -1572,19 +1676,46 @@ impl<'a> Binder<'a> {
                     false => Type::Int4,
                 };
                 let args = args.into_iter().map(|e| self.convert(e, ty, false));
-                Ok((args.collect::<Result<_, _>>()?, vec![ty]))
+                Ok((function, args.collect::<Result<_, _>>()?, vec![ty]))
             }
             SetFunction::Nothing => {
                 let relation = Type::Named(Named::Relation);
                 let [arg] = <[Typed; 1]>::try_from(args).map_err(|_| no_function())?;
-                Ok((vec![self.convert(arg, relation, false)?], vec![relation]))
+                let args = vec![self.convert(arg, relation, false)?];
+                Ok((function, args, vec![relation]))
             }
             SetFunction::Unnest => {
                 let elements = types.iter().map(|ty| ty.and_then(Type::element));
                 let elements = elements.collect::<Option<Vec<_>>>();
                 let elements = elements.filter(|list| !list.is_empty());
                 let elements = elements.ok_or_else(no_function)?;
-                Ok((args.into_iter().map(|e| e.expr).collect(), elements))
+                let args = args.into_iter().map(|e| e.expr).collect();
+                Ok((function, args, elements))
+            }
+            // They are the numbers from the first to the last one.
+            SetFunction::Subscripts => {
+                if args.len() > 3 {
+                    return Err(no_function());
+                }
+                let is_reverse = match args.get(2).map(|e| &e.expr) {
+                    None | Some(Expr::Const(Value::Bool(false))) => false,
+                    Some(Expr::Const(Value::Bool(true))) => true,
+                    Some(_) => {
+                        let what = "generate_subscripts with an expression for the direction";
+                        return Err(SqlError::unsupported(what));
+                    }
+                };
+                args.truncate(2);
+                let mut bound = |name| {
+                    self.bind_array_function(name, &args)?
+                        .ok_or_else(no_function)
+                };
+                let mut ends = vec![bound("array_lower")?.expr, bound("array_upper")?.expr];
+                if is_reverse {
+                    ends.reverse();
+                }
+                ends.push(Expr::Const(Value::Int(if is_reverse { -1 } else { 1 })));
+                Ok((SetFunction::Series, ends, vec![Type::Int4]))
             }
         }
     }
@@ -1616,8 +1747,10 @@ impl<'a> Binder<'a> {
             return Err(SqlError::new(code::GROUPING, message));
         };
         let windows = self.windows.take();
+        let sets = self.sets.take();
         let aggregate = self.aggregate_of(name, call);
         self.windows = windows;
+        self.sets = sets;
         let aggregate = aggregate.map_err(|e| match &*e.code {
             code::WINDOWING if call.filter.is_none() => {
                 let message = "aggregate function calls cannot contain window function calls";
@@ -1819,10 +1952,45 @@ fn no_aggregate(name: AggregateName, types: &[Option<Type>]) -> SqlError {
     SqlError::new(code::NO_FUNCTION, message)
 }
 
+/// A call of a function that returns rows in the output of a query. `E` is how it finds its arguments in a row.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SetCall<E> {
+    pub function: SetFunction,
+    pub args: Vec<E>,
+    pub ty: Type,
+}
+
+impl SetCall<Typed> {
+    /// Whether one can stand for the other.
+    fn is_identical(&self, other: &Self) -> bool {
+        self == other
+            && self
+                .args
+                .iter()
+                .zip(&other.args)
+                .all(|(a, b)| a.is_identical(b))
+            && !self.args.iter().any(|e| e.expr.has(Expr::is_random))
+    }
+}
+
+/// Postgres doesn't have them where not all expressions are computed.
+fn refuse_sets(list: &[Typed], what: &str) -> Result<(), SqlError> {
+    let is_set = |e: &Expr| e.columns().iter().any(|index| *index >= FIRST_SET);
+    if list.iter().any(|e| is_set(&e.expr)) {
+        let message = format!("set-returning functions are not allowed in {what}");
+        return Err(SqlError::new(code::UNSUPPORTED, message));
+    }
+    Ok(())
+}
+
+/// The columns from this one on stand for the results of [`SetCall`]s.
+pub(crate) const FIRST_SET: usize = FIRST_WINDOW + usize::MAX / 4;
+
 /// The functions that return rows, by their names.
 pub(crate) fn set_function(name: &str) -> Option<SetFunction> {
     Some(match name {
         "generate_series" => SetFunction::Series,
+        "generate_subscripts" => SetFunction::Subscripts,
         "unnest" => SetFunction::Unnest,
         "pg_partition_ancestors" => SetFunction::Nothing,
         _ => return None,
@@ -1840,6 +2008,11 @@ fn null() -> Typed {
         expr: Expr::Const(Value::Null),
         ty: None,
     }
+}
+
+fn plus(e: Expr, n: i64, ty: Type) -> Expr {
+    let n = Expr::Const(Value::Int(n));
+    Expr::Arith(ArithOp::Add, e.into(), n.into(), ty)
 }
 
 pub(crate) fn cast(expr: Expr, from: Type, to: Type) -> Expr {
@@ -2071,6 +2244,18 @@ pub(crate) fn column_type(ty: &DataType) -> Result<(Type, Limit), SqlError> {
             ));
         }
     })
+}
+
+/// The parser takes the name in `t.a[1]` apart into `t` and `.a`. This puts it together again.
+fn name_with_dots(root: &ast::Expr, names: &[ast::AccessExpr]) -> Option<Vec<ast::Ident>> {
+    let ast::Expr::Identifier(first) = root else {
+        return None;
+    };
+    let rest = names.iter().map(|name| match name {
+        ast::AccessExpr::Dot(ast::Expr::Identifier(name)) => Some(name.clone()),
+        _ => None,
+    });
+    iter::once(Some(first.clone())).chain(rest).collect()
 }
 
 #[cfg(test)]

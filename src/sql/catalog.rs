@@ -273,7 +273,7 @@ const POSITION: &str = "\0#";
 /// The name of all dropped columns. No other name can have such a character.
 const DROPPED: &str = "\0dropped";
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Limit {
     None,
     /// `varchar(n)`, in characters.
@@ -324,7 +324,23 @@ impl Column {
 
     /// Applies the limits of the column to a value of its type.
     pub fn check(&self, value: Value) -> Result<Value, SqlError> {
-        Ok(match (self.limit, value) {
+        self.limit.check(value)
+    }
+}
+
+impl Limit {
+    /// What a cast makes of a value: it shortens a text that is too long.
+    pub fn fit(self, value: Value) -> Result<Value, SqlError> {
+        match (self, value) {
+            (Self::Length(max), Value::Text(text)) => {
+                Ok(Value::Text(text.chars().take(max as usize).collect()))
+            }
+            (limit, value) => limit.check(value),
+        }
+    }
+
+    fn check(self, value: Value) -> Result<Value, SqlError> {
+        Ok(match (self, value) {
             (Limit::Length(max), Value::Text(text)) if text.chars().count() > max as usize => {
                 // Like Postgres, ignore spaces that are too many.
                 let (kept, rest) = match text.char_indices().nth(max as usize) {

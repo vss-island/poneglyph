@@ -47,8 +47,14 @@ pub(crate) struct Session {
     transaction: Option<Open>,
 }
 
+/// How many rows and other things the savepoints of a transaction can keep, all of them together. Each takes some 100
+/// bytes. The values in the rows can be long, so savepoints share them.
+const MAX_SAVED: usize = 200_000;
+
 /// A transaction that has not ended.
 struct Open {
+    /// The transaction as it was at its savepoints, with their names. These have no savepoints themselves.
+    savepoints: Vec<(String, Open)>,
     /// Started by several statements in one message, instead of BEGIN.
     implicit: bool,
     failed: bool,
@@ -66,23 +72,28 @@ struct Open {
     fixed: BTreeMap<RowKey, FixedRow>,
     /// What `ON CONFLICT` didn't find in tables with `UNIQUE` constraints: entries of these, and rows. Each has its table
     /// and the values of its key. If one is there at the commit, the statement has to look again.
-    expects_free: HashMap<RowKey, (Arc<Table>, Vec<Value>)>,
+    expects_free: HashMap<RowKey, (Arc<Table>, Arc<[Value]>)>,
     /// Which of its own rows have the values of a `UNIQUE` constraint now, by the key of their entry. Until the
     /// commit, there can be several.
     holders: HashMap<RowKey, BTreeSet<RowKey>>,
 }
 
+#[derive(Clone)]
 struct FixedRow {
     version: Time,
     source: Source,
 }
 
+/// What a row was before a statement, if it isn't new, and what it is afterwards.
+type ChangedRow = (Option<Vec<Value>>, Vec<Value>);
+
 /// The number of a table, and how often it was altered.
 type KnownTable = (TableNumber, TableVersion);
 
+#[derive(Clone)]
 enum Source {
     /// A row, with the values of all its columns.
-    Row(Arc<Table>, Vec<Value>),
+    Row(Arc<Table>, Arc<[Value]>),
     /// The name of a new table.
     Table(String),
     /// The same for an index.
@@ -241,6 +252,7 @@ fn backup_columns() -> Vec<OutputColumn> {
 impl Open {
     fn new(implicit: bool) -> Self {
         Self {
+            savepoints: Vec::new(),
             implicit,
             failed: false,
             read_only: false,
@@ -253,6 +265,85 @@ impl Open {
             expects_free: HashMap::new(),
             holders: HashMap::new(),
         }
+    }
+
+    /// The same without its savepoints.
+    fn copy(&self) -> Self {
+        Self {
+            savepoints: Vec::new(),
+            implicit: self.implicit,
+            failed: self.failed,
+            read_only: self.read_only,
+            started_at: self.started_at.clone(),
+            writes: self.writes.clone(),
+            sources: self.sources.clone(),
+            written: self.written.clone(),
+            own: self.own.clone(),
+            fixed: self.fixed.clone(),
+            expects_free: self.expects_free.clone(),
+            holders: self.holders.clone(),
+        }
+    }
+
+    /// Whether the application can go back after an error.
+    fn has_savepoints(&self) -> bool {
+        !self.savepoints.is_empty()
+    }
+
+    /// How much a copy has to keep, see [`MAX_SAVED`].
+    fn len(&self) -> usize {
+        let steps = self.writes.writes.iter().map(|write| match write {
+            Write::Update { steps, .. } => steps.len(),
+            _ => 0,
+        });
+        let all = [
+            self.writes.len(),
+            self.writes.steps.len(),
+            steps.sum(),
+            self.own.len(),
+            self.fixed.len(),
+            self.expects_free.len(),
+            self.holders.len(),
+        ];
+        1 + all.iter().sum::<usize>()
+    }
+
+    /// Nothing is sent to the shards before the commit, so it is enough to remember how everything is now.
+    fn save(&mut self, name: &str) -> Result<(), SqlError> {
+        let saved: usize = self.savepoints.iter().map(|(_, open)| open.len()).sum();
+        if saved + self.len() > MAX_SAVED {
+            let message = "the savepoints of the transaction take too much memory";
+            return Err(SqlError::new(code::OUT_OF_MEMORY, message)
+                .hint("Release those that aren't needed any more."));
+        }
+        let copy = self.copy();
+        self.savepoints.push((name.into(), copy));
+        Ok(())
+    }
+
+    /// The latest savepoint with this name. It hides earlier ones.
+    fn savepoint(&self, name: &str) -> Result<usize, SqlError> {
+        let index = self.savepoints.iter().rposition(|(known, _)| known == name);
+        index.ok_or_else(|| {
+            let message = format!("savepoint \"{name}\" does not exist");
+            SqlError::new(code::NO_SAVEPOINT, message)
+        })
+    }
+
+    /// Makes everything as it was at a savepoint, which stays. Later ones are gone.
+    fn restore(&mut self, name: &str) -> Result<(), SqlError> {
+        let index = self.savepoint(name)?;
+        self.savepoints.truncate(index + 1);
+        let mut copy = self.savepoints[index].1.copy();
+        // The client may have read rows since that were changed before the savepoint. These have to be what it has seen,
+        // because in Postgres nobody else could change them meanwhile.
+        let is_open = |key: &RowKey| self.own.get(key).is_some_and(|own| own.open.is_some());
+        let mut seen: HashSet<_> = copy.own.open_rows().cloned().collect();
+        seen.retain(|key| !is_open(key));
+        copy.pin(seen);
+        let savepoints = std::mem::take(&mut self.savepoints);
+        *self = Self { savepoints, ..copy };
+        Ok(())
     }
 }
 
@@ -373,7 +464,11 @@ impl Session {
                 planned = Some(plan(statement, &catalog, &mut params));
             }
         }
-        let ends = matches!(planned, Some(Ok(Plan::Commit | Plan::Rollback)) | None);
+        let ends = match &planned {
+            Some(Ok(plan)) => plan.can_end_failure(),
+            Some(Err(_)) => false,
+            None => true,
+        };
         if self.status() == Status::Failed && !ends {
             return Err(failed_transaction());
         }
@@ -429,7 +524,7 @@ impl Session {
             return Ok(Outcome::Empty);
         };
         let failed = self.status() == Status::Failed;
-        if failed && !matches!(plan, Plan::Commit | Plan::Rollback) {
+        if failed && !plan.can_end_failure() {
             return Err(failed_transaction());
         }
         let alone = self.transaction.is_none();
@@ -488,6 +583,15 @@ impl Session {
         }
     }
 
+    /// The transaction that BEGIN has started.
+    fn block(&mut self, what: &str) -> Result<&mut Open, SqlError> {
+        let open = self.transaction.as_mut().filter(|open| !open.implicit);
+        open.ok_or_else(|| {
+            let message = format!("{what} can only be used in transaction blocks");
+            SqlError::new(code::NO_TRANSACTION, message)
+        })
+    }
+
     async fn run_plan(&mut self, plan: &Plan, params: &[Value]) -> Result<Outcome, SqlError> {
         let failed = self.status() == Status::Failed;
         match plan {
@@ -510,6 +614,20 @@ impl Session {
             Plan::Commit => {
                 self.commit().await?;
                 Ok(Outcome::Done("COMMIT"))
+            }
+            Plan::Savepoint(name) => {
+                self.block("SAVEPOINT")?.save(name)?;
+                Ok(Outcome::Done("SAVEPOINT"))
+            }
+            Plan::Release(name) => {
+                let open = self.block("RELEASE SAVEPOINT")?;
+                let index = open.savepoint(name)?;
+                open.savepoints.truncate(index);
+                Ok(Outcome::Done("RELEASE"))
+            }
+            Plan::RollbackTo(name) => {
+                self.block("ROLLBACK TO SAVEPOINT")?.restore(name)?;
+                Ok(Outcome::Done("ROLLBACK"))
             }
             Plan::Accepted(tag) => Ok(Outcome::Done(tag)),
             Plan::SetTransaction { read_only } => {
@@ -1078,9 +1196,16 @@ impl Session {
     async fn insert(&mut self, insert: &Insert, params: &[Value]) -> Result<Outcome, SqlError> {
         self.check_writable("INSERT")?;
         self.check_not_altered(&insert.table)?;
+        // With a savepoint, the checks need to know which rows are new. That can't be found out if an earlier
+        // statement has left it to the commit.
+        let open = self.transaction.as_ref();
+        let looks = open.is_some_and(|open| {
+            open.has_savepoints() && !open.written.contains(&insert.table.number)
+        });
+        let has_uniques = insert.table.uniques().next().is_some();
         let skips = match &insert.on_conflict {
             OnConflict::Fail => false,
-            OnConflict::Skip(_) if insert.table.uniques().next().is_none() => true,
+            OnConflict::Skip(_) if !has_uniques && !looks => true,
             OnConflict::Skip(_) | OnConflict::Update { .. } => {
                 return self.insert_or_look(insert, params).await;
             }
@@ -1106,13 +1231,17 @@ impl Session {
         // Without a transaction, the statement is one by itself.
         let open = self.transaction.get_or_insert_with(|| Open::new(true));
         let mut count = rows.len();
+        let mut changed = Vec::new();
         for NewRow {
             key,
             stored,
             values,
         } in rows
         {
-            let source = Source::Row(insert.table.clone(), values);
+            if open.has_savepoints() && !skips {
+                changed.push((None, values.clone()));
+            }
+            let source = Source::Row(insert.table.clone(), values.into());
             let own = open.own.get(&key);
             let is_there = match own {
                 Some(own) => own.value.is_some(),
@@ -1131,6 +1260,9 @@ impl Session {
                 .writes
                 .push(Write::InsertRow { key, value: stored });
             open.sources.push(source);
+        }
+        if !changed.is_empty() {
+            block_in_place(|| open.check_now(&self.db, &insert.table, &changed))?;
         }
         let mut skipped = HashSet::new();
         if alone {
@@ -1169,14 +1301,19 @@ impl Session {
             let result = block_in_place(|| {
                 let new = match &insert.on_conflict {
                     OnConflict::Skip(on) => {
-                        open.insert_unless_there(&self.db, &insert.table, *on, &rows)?
+                        let new = open.insert_unless_there(&self.db, &insert.table, *on, &rows)?;
+                        new.into_iter().map(|row| (None, row)).collect()
                     }
                     _ => {
                         open.insert_or_update(&self.db, insert, &rows, (params, &now, &answers))?
                     }
                 };
+                if open.has_savepoints() {
+                    open.check_now(&self.db, &insert.table, &new)?;
+                }
                 let returning = insert.returning.as_ref();
-                let output = returning.map(|r| returned(r, new.iter(), params, &now, &answers));
+                let output = returning
+                    .map(|r| returned(r, new.iter().map(|(_, row)| row), params, &now, &answers));
                 Ok::<_, SqlError>((new.len(), output.transpose()?))
             });
             let result = match result {
@@ -1240,7 +1377,15 @@ impl Session {
                 Some(_) => None,
                 None => Step::new(change, params, now, &answers),
             };
+            let changed: Vec<_> = match open.has_savepoints() {
+                true => found
+                    .iter()
+                    .filter_map(|row| Some((Some(row.old.clone()), row.new.clone()?)))
+                    .collect(),
+                false => Vec::new(),
+            };
             open.change_rows(&self.db, &change.table, found, vec![step])?;
+            open.check_now(&self.db, &change.table, &changed)?;
             Ok::<_, SqlError>((count, output))
         })?;
         if alone {
@@ -1421,7 +1566,7 @@ impl Open {
             values[*index] = value;
         }
         let key = table.row_key(&values);
-        let source = Source::Row(table.clone(), values);
+        let source = Source::Row(table.clone(), values.into());
         let row = FixedRow { version, source };
         let row = self.fixed.entry(key).or_insert(row);
         if row.version != version {
@@ -1819,14 +1964,14 @@ impl Open {
         Ok(())
     }
 
-    /// Inserts these rows, or changes those that are there already. Returns the new and changed rows.
+    /// Inserts these rows, or changes those that are there already. Returns them, each with what it was before.
     fn insert_or_update(
         &mut self,
         db: &Database,
         insert: &Insert,
         rows: &[NewRow],
         inputs: (&[Value], &Value, &Answers),
-    ) -> Result<Vec<Vec<Value>>, SqlError> {
+    ) -> Result<Vec<ChangedRow>, SqlError> {
         let table = &insert.table;
         let OnConflict::Update { on, set, filter } = &insert.on_conflict else {
             unreachable!("nothing is updated");
@@ -1900,7 +2045,7 @@ impl Open {
                 None => row.values.clone(),
             };
             written.extend(key);
-            output.push(new.clone());
+            output.push((old.map(|(old, _)| old.clone()), new.clone()));
             // If the client sees the new rows, they have to be exactly these.
             // And if they are found by other values than the primary key, a shard can't find them again.
             let can_repeat = insert.returning.is_none()
@@ -1948,7 +2093,7 @@ impl Open {
         row: &NewRow,
         step: Option<Step>,
     ) -> Result<(), SqlError> {
-        let source = Source::Row(table.clone(), row.values.clone());
+        let source = Source::Row(table.clone(), row.values.as_slice().into());
         let (key, value) = (row.key.clone(), row.stored.clone());
         if self.own.get(&key).is_some() {
             return self.insert_row(key, value, source);
@@ -2028,7 +2173,7 @@ impl Open {
                 let values = table.key.iter().map(|index| old[*index].clone());
                 deleted.push((key.clone(), values.collect()));
             }
-            let mut source = Source::Row(table.clone(), old);
+            let mut source = Source::Row(table.clone(), old.into());
             if let (Some((_, step, number)), Some(work)) = (step, work) {
                 let change = NewChange {
                     value: &value,
@@ -2053,7 +2198,7 @@ impl Open {
         // Only now are all keys free that this statement gives up.
         for new in moved {
             let (key, value) = (table.row_key(&new), encode_row(&new));
-            self.insert_row(key, value, Source::Row(table.clone(), new))?;
+            self.insert_row(key, value, Source::Row(table.clone(), new.into()))?;
         }
         self.check_deleted(db, table, deleted)
     }

@@ -303,19 +303,19 @@ impl Open {
                 && let Some((key, mut entry)) = index.unique_entry(table, &row.values)
             {
                 entry.truncate(index.columns.len());
-                let expected = (unique.entries.clone(), entry);
+                let expected = (unique.entries.clone(), entry.into());
                 self.expects_free.insert(key, expected);
             }
         }
         if on == Conflict::Any || on == Conflict::Key {
             // If an earlier statement has written this row, that one was about whether it is there.
             if self.own.get(&row.key).is_none() {
-                let expected = (table.clone(), values_of(&table.key, &row.values));
+                let expected = (table.clone(), values_of(&table.key, &row.values).into());
                 self.expects_free.insert(row.key.clone(), expected);
             }
             return self.insert_missing(table, row, None);
         }
-        let source = Source::Row(table.clone(), row.values.clone());
+        let source = Source::Row(table.clone(), row.values.as_slice().into());
         self.insert_row(row.key.clone(), row.stored.clone(), source)
     }
 
@@ -371,6 +371,108 @@ impl Open {
             there.insert(key, values_of(&table.key, &decode_own(table, own)));
         }
         Ok(there)
+    }
+}
+
+/// Checks that otherwise only the commit makes. An application with a savepoint wants to know now, while it can still go
+/// back and do something else.
+impl Open {
+    /// Looks whether the rows that a statement has just written go with those that are there now. Each comes with what
+    /// it was before, if it isn't new. This finds some errors early, but the commit still checks everything.
+    pub(super) fn check_now(
+        &self,
+        db: &Database,
+        table: &Arc<Table>,
+        rows: &[ChangedRow],
+    ) -> Result<(), SqlError> {
+        // Not those that the transaction has found or freed itself.
+        let must_be_free = |row: &Vec<Value>| {
+            let own = self.own.get(&table.row_key(row));
+            own.is_some_and(|own| needed_free(&self.writes.writes[own.write]).is_some())
+        };
+        let new = rows.iter().map(|(_, new)| new);
+        let keys = distinct(
+            new.filter(|row| must_be_free(row))
+                .map(|row| values_of(&table.key, row)),
+        );
+        let nothing = OwnRows::default();
+        if let Some(row) = select::rows_with_keys(db, table, keys, &nothing)?.first() {
+            let error = match self.expects_free.contains_key(&table.row_key(row)) {
+                true => row_changed,
+                false => row_exists,
+            };
+            return Err(error(&insert::describe_key(table, row)));
+        }
+        for (index, unique) in table.uniques() {
+            let entries = rows.iter().filter_map(|(old, new)| {
+                let (key, entry) = index.unique_entry(table, new)?;
+                let old = old.as_ref().and_then(|old| index.unique_entry(table, old));
+                old.is_none_or(|(old, _)| old != key)
+                    .then_some((key, entry))
+            });
+            let entries: BTreeMap<_, _> = entries.collect();
+            let count = index.columns.len();
+            let values = entries.values().map(|entry| entry[..count].to_vec());
+            let there = find_entries(db, unique, values)?;
+            for (key, entry) in &entries {
+                let holders = self.holders.get(key).map_or(0, |holders| holders.len());
+                // A row that the transaction has written is among the holders if it still has the values.
+                let is_taken = there
+                    .get(key)
+                    .is_some_and(|(row, _)| self.own.get(&row_key(table, row)).is_none());
+                // `ON CONFLICT` hasn't found it, so somebody else was faster. It will the next time.
+                if holders <= 1 && is_taken && self.expects_free.contains_key(key) {
+                    return Err(row_changed(&describe(unique, entry)));
+                }
+                if holders > 1 || is_taken {
+                    return Err(not_unique(&unique.name, &describe(unique, entry)));
+                }
+            }
+        }
+        self.check_references_now(db, table, rows)
+    }
+
+    fn check_references_now(
+        &self,
+        db: &Database,
+        table: &Arc<Table>,
+        rows: &[ChangedRow],
+    ) -> Result<(), SqlError> {
+        let catalog = self.own.catalog(db);
+        for reference in &table.references {
+            // If it is gone, the commit fails.
+            let Some(other) = catalog.table(&reference.table) else {
+                continue;
+            };
+            // Only the commit knows which rows `ON CONFLICT DO NOTHING` has inserted there.
+            if self.written.contains(&other.number) {
+                continue;
+            }
+            let mut wanted = BTreeMap::new();
+            for (old, new) in rows {
+                let old = old.as_ref();
+                let old = old.and_then(|old| Table::referred(reference, other, old));
+                match Table::referred(reference, other, new) {
+                    Some(key) if old.as_ref() != Some(&key) => {
+                        wanted.insert(key, values_of(&reference.columns, new));
+                    }
+                    _ => {}
+                }
+            }
+            // Those of the transaction itself are there, unless it has deleted them. A search would note that it has
+            // looked at them, and the commit would depend on what is in them.
+            let is_own = |key: &RowKey| self.own.get(key).is_some_and(|own| own.value.is_some());
+            wanted.retain(|key, _| !is_own(key));
+            let values = wanted.values().cloned().collect();
+            for row in select::rows_with_keys(db, other, values, &self.own)? {
+                wanted.remove(&other.row_key(&row));
+            }
+            if let Some(key) = wanted.into_values().next() {
+                let row = insert::describe_key(other, &row_with(other, &key));
+                return Err(row_missing(&row, &(table.clone(), reference.name.clone())));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -470,7 +572,7 @@ impl Session {
                 }
             };
             open.writes.writes.push(guard);
-            open.sources.push(Source::Row(table.clone(), row));
+            open.sources.push(Source::Row(table.clone(), row.into()));
             open.writes.must_be_new.insert(open.writes.len());
             open.writes.writes.push(Write::InsertRow {
                 key: entry_key,
@@ -533,14 +635,14 @@ pub(super) fn needed_free(write: &Write) -> Option<&RowKey> {
 /// run it again.
 pub(super) fn find_taken(
     db: &Database,
-    expects_free: HashMap<RowKey, (Arc<Table>, Vec<Value>)>,
+    expects_free: HashMap<RowKey, (Arc<Table>, Arc<[Value]>)>,
 ) -> Option<SqlError> {
     let mut tables = BTreeMap::new();
     for (table, key) in expects_free.into_values() {
         let (_, keys) = tables
             .entry(table.number)
             .or_insert_with(|| (table, Vec::new()));
-        keys.push(key);
+        keys.push(key.to_vec());
     }
     tables.into_values().find_map(|(table, keys)| {
         let found = select::rows_with_keys(db, &table, keys, &OwnRows::default());

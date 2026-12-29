@@ -23,7 +23,8 @@ pub(crate) use operation::{Operation, OperationKind};
 pub(crate) use parse::{backup, parse};
 use query::{Untyped, plan_for_update, plan_query};
 pub(crate) use reference::NewReference;
-use settings::{no_setting, plan_set, setting, transaction_modes};
+pub(super) use settings::{no_setting, setting};
+use settings::{plan_set, transaction_modes};
 pub(super) use subquery::plan_subquery;
 pub(crate) use subquery::{Derived, Subquery, SubqueryKind};
 pub(crate) use window::Windowed;
@@ -78,6 +79,11 @@ pub(crate) enum Plan {
     },
     Commit,
     Rollback,
+    Savepoint(String),
+    /// `RELEASE SAVEPOINT`
+    Release(String),
+    /// `ROLLBACK TO SAVEPOINT`
+    RollbackTo(String),
     /// Commands such as `SET` that are accepted and change nothing. Holds the command's name.
     Accepted(&'static str),
     SetTransaction {
@@ -89,6 +95,13 @@ pub(crate) enum Plan {
     },
     /// Makes a backup in this folder of the server.
     Backup(PathBuf),
+}
+
+impl Plan {
+    /// Whether it can run in a transaction in which something has failed.
+    pub fn can_end_failure(&self) -> bool {
+        matches!(self, Self::Commit | Self::Rollback | Self::RollbackTo(_))
+    }
 }
 
 /// `SELECT … FOR UPDATE` or `FOR SHARE`, whose rows must not change until the commit.
@@ -385,11 +398,12 @@ pub(crate) fn plan(
             chain: false,
             savepoint: None,
         } => Ok(Plan::Rollback),
-        Sql::Savepoint { .. }
-        | Sql::ReleaseSavepoint { .. }
-        | Sql::Rollback {
-            savepoint: Some(_), ..
-        } => Err(SqlError::unsupported("SAVEPOINT")),
+        Sql::Savepoint { name } => Ok(Plan::Savepoint(name_of(name))),
+        Sql::ReleaseSavepoint { name } => Ok(Plan::Release(name_of(name))),
+        Sql::Rollback {
+            chain: false,
+            savepoint: Some(name),
+        } => Ok(Plan::RollbackTo(name_of(name))),
         Sql::Set(set) => plan_set(set),
         // Settings never change. Prepared statements stay, which does no harm, because preparing
         // one with the same name replaces it.
