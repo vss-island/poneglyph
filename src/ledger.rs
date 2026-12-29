@@ -325,6 +325,22 @@ impl Ledger {
         Ok(answers.pop().expect("one answer per shard"))
     }
 
+    /// Asks one shard, without blocking the thread until it answers.
+    pub(crate) async fn ask<Q: Ask>(
+        &self,
+        shard: ShardId,
+        question: Q,
+    ) -> Result<Q::Answer, Error> {
+        let (channel, reply) = oneshot::channel();
+        self.places().ask(shard, question, move |answer| {
+            let _ = channel.send(answer);
+        });
+        match reply.await {
+            Ok(result) => result.map_err(|e| self.read_failed(shard, e)),
+            Err(_) => Err(self.unavailable(shard)),
+        }
+    }
+
     /// Asks each of these shards at the same time. The answers come in any order.
     pub(crate) fn ask_each<Q: Ask>(
         &self,
@@ -352,10 +368,7 @@ impl Ledger {
         // Without the limit, this would sleep once more until the channel is closed.
         for (shard, result) in until(&replies, deadline).take(waiting.len()) {
             waiting.remove(&shard);
-            answers.push(result.map_err(|e| match e {
-                ReadFailure::Stopped(stopped) => self.unavailable(stopped),
-                ReadFailure::Remote(detail) => Error::Remote { shard, detail },
-            })?);
+            answers.push(result.map_err(|e| self.read_failed(shard, e))?);
         }
         match waiting.first() {
             Some(shard) => Err(self.unavailable(*shard)),
@@ -429,6 +442,13 @@ impl Ledger {
         match waiting.first() {
             Some(shard) => Err(self.unavailable(*shard)),
             None => Ok(answers),
+        }
+    }
+
+    fn read_failed(&self, shard: ShardId, failure: ReadFailure) -> Error {
+        match failure {
+            ReadFailure::Stopped(stopped) => self.unavailable(stopped),
+            ReadFailure::Remote(detail) => Error::Remote { shard, detail },
         }
     }
 

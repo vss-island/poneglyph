@@ -141,3 +141,15 @@ These were measured with the built-in transfers of older versions.
 - **jemalloc and mimalloc** made up to 10% difference, and mostly less. Neither seemed worth a dependency.
 - **compio** (io_uring) was not measured. The library for the Postgres protocol only works with Tokio's
   sockets, so it would have to be replaced first.
+
+These were measured on 2026-12-29 with ordinary tables, 4 shards and `pgbench -M prepared`, which read one row
+at a time by its key:
+
+- **Waiting for a shard without blocking the thread** in a `SELECT` that reads one shard. Reads per second, as the
+  middle one of three runs: 9,000 before and 9,400 now with one client, 39,300 and 47,200 with 8, and 55,700 and
+  71,700 with 64. Doing the same for the reads of an `UPDATE` made `one-shard` 10% to 25% slower, so those still block.
+- **Other locks instead of `RwLock`**, such as left-right or arc-swap. If four threads do nothing but read, one read
+  takes about 350 ns with `RwLock` and 20 to 35 ns with those. But a server that took no lock at all for these reads, which
+  is less than any of them can cost, was not measurably faster: 57,300 instead of 57,500 reads per second, and 8,800
+  instead of 8,700 transfers of `random-ids`. Besides, the lock around where the shards are also keeps messages in order, and
+  left-right would not do that. A machine with many more CPUs may give another answer.

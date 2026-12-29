@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use bigdecimal::BigDecimal;
 use serde::{Deserialize, Serialize};
+use tokio::task::block_in_place;
 
 use super::bind::{Aggregate, AggregateKind};
 use super::catalog::{Relation, Table, decode_row, place_of};
@@ -46,6 +47,52 @@ pub(crate) fn run(
     own: &OwnRows,
 ) -> Result<Vec<Vec<Value>>, SqlError> {
     try_readings(|reading| run_once(db, select, params, now, own, reading))
+}
+
+/// With more rows than this, a SELECT gets a thread of its own.
+const MAX_QUICK_ROWS: usize = 1_000;
+
+/// Does the same as [`run`] for a SELECT that reads a few rows of one shard. While it waits for the
+/// shard, the thread can do something else. Returns `None` if this isn't such a SELECT.
+pub(crate) async fn run_quickly(
+    db: &Database,
+    select: &Select,
+    params: &[Value],
+    now: &Value,
+    own: &OwnRows,
+) -> Result<Option<Vec<Vec<Value>>>, SqlError> {
+    let [Relation::Table(table)] = &select.tables[..] else {
+        return Ok(None);
+    };
+    if own.len() > MAX_QUICK_ROWS {
+        return Ok(None);
+    }
+    let mut select = select.clone();
+    let Some(bounds) = Bounds::fill(&mut select, params, now)? else {
+        return Ok(Some(Vec::new()));
+    };
+    let count = db.ledger.shard_count();
+    let select = Arc::new(select);
+    let mut places = Places::find(table, &select, bounds.needed(), None, None, own, count)?;
+    if places.shards.len() > 1 {
+        return Ok(None);
+    }
+    let scan = places.scans(&select, bounds.needed(), ReadAt::Latest, None, false);
+    let scan = scan.into_iter().next();
+    let mut parts = vec![places.own_part];
+    if let Some((shard, scan)) = scan {
+        match db.ledger.ask(shard, scan).await.map_err(read_error)? {
+            // The shard has to pause while it reads this.
+            Err(e) if e.code == code::SERIALIZATION => return Ok(None),
+            part => parts.push(part?),
+        }
+    }
+    let rows = if parts.iter().map(PartResult::len).sum::<usize>() > MAX_QUICK_ROWS {
+        block_in_place(|| bounds.finish(&select, parts))
+    } else {
+        bounds.finish(&select, parts)
+    };
+    rows.map(Some)
 }
 
 fn try_readings<T>(read: impl Fn(Reading) -> Result<T, SqlError>) -> Result<T, SqlError> {
@@ -131,25 +178,10 @@ fn run_once(
     reading: Reading,
 ) -> Result<Vec<Vec<Value>>, SqlError> {
     let mut select = select.clone();
-    select.fill(params, now);
-    let bound = |e: &Option<Expr>, what: &str, code| match e {
-        None => Ok(None),
-        Some(e) => match e.eval(&no_columns)? {
-            Value::Null => Ok(None),
-            Value::Int(n) => match usize::try_from(n) {
-                Ok(n) => Ok(Some(n)),
-                Err(_) => Err(SqlError::new(code, format!("{what} must not be negative"))),
-            },
-            other => unreachable!("{other:?} is not a number"),
-        },
-    };
-    let offset = bound(&select.offset, "OFFSET", "2201X")?.unwrap_or(0);
-    let limit = bound(&select.limit, "LIMIT", code::INVALID_LIMIT)?;
-    if limit == Some(0) {
+    let Some(bounds) = Bounds::fill(&mut select, params, now)? else {
         return Ok(Vec::new());
-    }
-    // No more than these are needed from any shard.
-    let needed = limit.map(|n| n.saturating_add(offset));
+    };
+    let needed = bounds.needed();
 
     let parts = match select.joined.take() {
         Some(joined) if select.tables.len() > 1 => {
@@ -167,12 +199,48 @@ fn run_once(
             parts
         }
     };
-    let mut rows = merge(&select, parts, needed)?;
-    rows.drain(..offset.min(rows.len()));
-    if let Some(limit) = limit {
-        rows.truncate(limit);
+    bounds.finish(&select, parts)
+}
+
+/// Which rows of the result a SELECT returns.
+struct Bounds {
+    offset: usize,
+    limit: Option<usize>,
+}
+
+impl Bounds {
+    /// Puts the values into the SELECT. Returns `None` if it returns no rows at all.
+    fn fill(select: &mut Select, params: &[Value], now: &Value) -> Result<Option<Self>, SqlError> {
+        select.fill(params, now);
+        let bound = |e: &Option<Expr>, what: &str, code| match e {
+            None => Ok(None),
+            Some(e) => match e.eval(&no_columns)? {
+                Value::Null => Ok(None),
+                Value::Int(n) => match usize::try_from(n) {
+                    Ok(n) => Ok(Some(n)),
+                    Err(_) => Err(SqlError::new(code, format!("{what} must not be negative"))),
+                },
+                other => unreachable!("{other:?} is not a number"),
+            },
+        };
+        let offset = bound(&select.offset, "OFFSET", "2201X")?.unwrap_or(0);
+        let limit = bound(&select.limit, "LIMIT", code::INVALID_LIMIT)?;
+        Ok((limit != Some(0)).then_some(Self { offset, limit }))
     }
-    Ok(rows)
+
+    /// No more rows than these are needed from any shard.
+    fn needed(&self) -> Option<usize> {
+        self.limit.map(|n| n.saturating_add(self.offset))
+    }
+
+    fn finish(&self, select: &Select, parts: Vec<PartResult>) -> Result<Vec<Vec<Value>>, SqlError> {
+        let mut rows = merge(select, parts, self.needed())?;
+        rows.drain(..self.offset.min(rows.len()));
+        if let Some(limit) = self.limit {
+            rows.truncate(limit);
+        }
+        Ok(rows)
+    }
 }
 
 /// Runs a SELECT from one table on the shards that have its rows, and returns their parts.
@@ -206,72 +274,113 @@ pub(super) fn fetch(
     };
 
     let count = db.ledger.shard_count();
-    let reserved = memory.map(|m| m.reserve(0)).transpose()?;
-    let mut own_part = Part::new(&**select, needed, reserved);
-    let mut shards = BTreeMap::<ShardId, Vec<Access>>::new();
-    let mut hidden = HashMap::<ShardId, HashSet<Arc<[u8]>>>::new();
-    for access in choose_accesses(table, select.filter.as_ref(), lookup) {
-        if let Access::Row(key) = &access
-            && let Some(row) = own.get(key)
-        {
-            own.look_at(key, row);
-            if let Some(value) = &row.value {
-                own_part.add_stored(table, value, None)?;
-            }
-            continue;
-        }
-        let everything = RowRange::default();
-        let rows = match &access {
-            Access::Everything => Some((None, &everything)),
-            Access::Rows { place, range } => Some((*place, range)),
-            _ => None,
-        };
-        if let Some((place, range)) = rows {
-            for (key, row) in own.of(table, place, range) {
-                let keys = hidden.entry(key.shard(count)).or_default();
-                keys.insert(key.key.clone());
-                own.look_at(key, row);
-                if let Some(value) = &row.value {
-                    own_part.add_stored(table, value, None)?;
-                }
-            }
-        }
-        match access.shard(count) {
-            Some(shard) => shards.entry(shard).or_default().push(access),
-            None => {
-                for shard in count.shards() {
-                    shards.entry(shard).or_default().push(access.clone());
-                }
-            }
-        }
-    }
-    let own_part = own_part.finish();
-    if shards.is_empty() {
-        return Ok(vec![own_part]);
+    let mut places = Places::find(table, select, needed, lookup, memory, own, count)?;
+    if places.shards.is_empty() {
+        return Ok(vec![places.own_part]);
     }
     let read_at = match at {
         Some(at) => ReadAt::AsOf(at),
         // One shard is at one time anyway.
-        None if shards.len() == 1 && reading == Reading::Now => ReadAt::Latest,
+        None if places.shards.len() == 1 && reading == Reading::Now => ReadAt::Latest,
         None => ReadAt::AsOf(db.ledger.snapshot().map_err(read_error)?),
     };
-    let direction = key_direction(select);
-    let questions = shards.into_iter().map(|(shard, accesses)| {
-        let scan = Scan {
-            select: select.clone(),
-            accesses,
-            needed,
-            at: read_at,
-            is_limited: memory.is_some(),
-            memory: memory.cloned(),
-            direction,
-            hidden: hidden.remove(&shard).unwrap_or_default(),
-            is_whole: reading == Reading::Whole,
-        };
-        (shard, Arc::new(scan))
-    });
-    let parts = db.ledger.ask_each(questions).map_err(read_error)?;
-    std::iter::once(Ok(own_part)).chain(parts).collect()
+    let scans = places.scans(select, needed, read_at, memory, reading == Reading::Whole);
+    let parts = db.ledger.ask_each(scans).map_err(read_error)?;
+    std::iter::once(Ok(places.own_part)).chain(parts).collect()
+}
+
+/// Where the rows of a SELECT from one table are.
+struct Places {
+    /// What the transaction has written itself.
+    own_part: PartResult,
+    shards: BTreeMap<ShardId, Vec<Access>>,
+    /// See [`Scan::hidden`].
+    hidden: HashMap<ShardId, HashSet<Arc<[u8]>>>,
+}
+
+impl Places {
+    fn find(
+        table: &Table,
+        select: &Arc<Select>,
+        needed: Option<usize>,
+        lookup: Option<&Lookup>,
+        memory: Option<&Meter>,
+        own: &OwnRows,
+        count: ShardCount,
+    ) -> Result<Self, SqlError> {
+        let reserved = memory.map(|m| m.reserve(0)).transpose()?;
+        let mut own_part = Part::new(&**select, needed, reserved);
+        let mut shards = BTreeMap::<ShardId, Vec<Access>>::new();
+        let mut hidden = HashMap::<ShardId, HashSet<Arc<[u8]>>>::new();
+        for access in choose_accesses(table, select.filter.as_ref(), lookup) {
+            if let Access::Row(key) = &access
+                && let Some(row) = own.get(key)
+            {
+                own.look_at(key, row);
+                if let Some(value) = &row.value {
+                    own_part.add_stored(table, value, None)?;
+                }
+                continue;
+            }
+            let everything = RowRange::default();
+            let rows = match &access {
+                Access::Everything => Some((None, &everything)),
+                Access::Rows { place, range } => Some((*place, range)),
+                _ => None,
+            };
+            if let Some((place, range)) = rows {
+                for (key, row) in own.of(table, place, range) {
+                    let keys = hidden.entry(key.shard(count)).or_default();
+                    keys.insert(key.key.clone());
+                    own.look_at(key, row);
+                    if let Some(value) = &row.value {
+                        own_part.add_stored(table, value, None)?;
+                    }
+                }
+            }
+            match access.shard(count) {
+                Some(shard) => shards.entry(shard).or_default().push(access),
+                None => {
+                    for shard in count.shards() {
+                        shards.entry(shard).or_default().push(access.clone());
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            own_part: own_part.finish(),
+            shards,
+            hidden,
+        })
+    }
+
+    /// What to ask each shard.
+    fn scans(
+        &mut self,
+        select: &Arc<Select>,
+        needed: Option<usize>,
+        at: ReadAt,
+        memory: Option<&Meter>,
+        is_whole: bool,
+    ) -> Vec<(ShardId, Arc<Scan>)> {
+        let direction = key_direction(select);
+        let scans = std::mem::take(&mut self.shards).into_iter();
+        let scans = scans.map(|(shard, accesses)| {
+            let scan = Scan {
+                select: select.clone(),
+                accesses,
+                needed,
+                at,
+                is_limited: memory.is_some(),
+                memory: memory.cloned(),
+                direction,
+                hidden: self.hidden.remove(&shard).unwrap_or_default(),
+                is_whole,
+            };
+            (shard, Arc::new(scan))
+        });
+        scans.collect()
+    }
 }
 
 fn no_columns(_: usize) -> Value {

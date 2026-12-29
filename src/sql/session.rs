@@ -382,26 +382,33 @@ impl Session {
                 Ok(Outcome::Rows {
                     tag: "SELECT",
                     columns: select.columns.clone(),
-                    rows: self.select(select, params)?,
+                    rows: self.select(select, params).await?,
                 })
             }
             Plan::SelectForUpdate(select) => Ok(Outcome::Rows {
                 tag: "SELECT",
                 columns: select.columns.clone(),
-                rows: self.select_for_update(select, params)?,
+                rows: self.select_for_update(select, params).await?,
             }),
             Plan::Insert(insert) => self.insert(insert, params).await,
             Plan::Change(change) => self.change(change, params).await,
         }
     }
 
-    fn select(&mut self, select: &Select, params: &[Value]) -> Result<Vec<Vec<Value>>, SqlError> {
+    async fn select(
+        &mut self,
+        select: &Select,
+        params: &[Value],
+    ) -> Result<Vec<Vec<Value>>, SqlError> {
         let own = self.transaction.as_ref().map(|open| &open.own);
         let nothing = OwnRows::default();
         let own = own.unwrap_or(&nothing);
         let now = self.now();
-        // This waits for the shards, and may have many rows to sort.
-        let rows = block_in_place(|| select::run(&self.db, select, params, &now, own))?;
+        let rows = match select::run_quickly(&self.db, select, params, &now, own).await? {
+            Some(rows) => rows,
+            // This waits for the shards, and may have many rows to sort.
+            None => block_in_place(|| select::run(&self.db, select, params, &now, own))?,
+        };
         if let Some(open) = &mut self.transaction {
             let looked_at = open.own.take_looked_at();
             open.pin(looked_at);
@@ -409,14 +416,14 @@ impl Session {
         Ok(rows)
     }
 
-    fn select_for_update(
+    async fn select_for_update(
         &mut self,
         select: &SelectForUpdate,
         params: &[Value],
     ) -> Result<Vec<Vec<Value>>, SqlError> {
         self.check_writable("SELECT FOR UPDATE")?;
         self.check_readable(&select.table)?;
-        let mut rows = self.select(&select.rows, params)?;
+        let mut rows = self.select(&select.rows, params).await?;
         for row in &mut rows {
             let hidden = row.split_off(select.columns.len());
             // A statement by itself has nothing to protect.

@@ -153,6 +153,11 @@ pub(crate) struct PartResult {
 }
 
 impl PartResult {
+    /// The number of rows and groups that it holds.
+    pub fn len(&self) -> usize {
+        self.rows.len() + self.groups.len()
+    }
+
     #[cfg(test)]
     pub fn into_values(self) -> Vec<Vec<Value>> {
         self.rows.into_iter().map(|(_, row)| row.unwrap()).collect()

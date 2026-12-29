@@ -356,6 +356,10 @@ pub(crate) struct OwnRow {
 }
 
 impl OwnRows {
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
     pub fn get(&self, key: &RowKey) -> Option<&OwnRow> {
         self.rows.get(key)
     }
