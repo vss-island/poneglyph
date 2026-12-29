@@ -6,6 +6,7 @@ use std::sync::Arc;
 use bigdecimal::{BigDecimal, RoundingMode};
 use serde::{Deserialize, Serialize};
 
+use super::addition::load_row;
 use super::error::{SqlError, code};
 use super::expr::Expr;
 use super::plan;
@@ -39,6 +40,78 @@ pub(crate) struct Table {
     pub checks: Vec<Check>,
     /// The foreign keys.
     pub references: Vec<Reference>,
+    /// In the order in which they were made.
+    pub indexes: Vec<TableIndex>,
+}
+
+/// An index of a table. The shards keep it up to date, see `src/indexes.rs`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct TableIndex {
+    /// Shard 0 numbers it like a table.
+    pub number: TableNumber,
+    pub columns: Vec<usize>,
+}
+
+/// What is stored about an index, in the list of tables.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NewIndex {
+    /// The name of the table.
+    pub table: String,
+    pub columns: Vec<usize>,
+}
+
+/// An entry in the list of tables.
+pub(crate) enum Listing {
+    Table(Table),
+    Index(TableNumber, String, NewIndex),
+}
+
+impl Listing {
+    pub fn decode(number: TableNumber, name: &str, definition: &[u8]) -> Option<Self> {
+        let version = Value::load(&mut &*definition)?;
+        Some(if version == Value::Int(INDEX_VERSION) {
+            Self::Index(number, name.into(), NewIndex::decode(definition)?)
+        } else {
+            Self::Table(Table::decode(number, name, definition)?)
+        })
+    }
+}
+
+/// Says that a definition is one of an index. Those of tables have lower ones.
+const INDEX_VERSION: i64 = 5;
+
+impl NewIndex {
+    pub fn encode(&self) -> Arc<[u8]> {
+        let start = [
+            Value::Int(INDEX_VERSION),
+            Value::Text(self.table.clone()),
+            Value::Int(self.columns.len() as i64),
+        ];
+        let columns = self.columns.iter().map(|index| Value::Int(*index as i64));
+        encode_row(&start.into_iter().chain(columns).collect::<Vec<_>>())
+    }
+
+    fn decode(definition: &[u8]) -> Option<Self> {
+        let values = load_row(definition)?;
+        let [
+            Value::Int(INDEX_VERSION),
+            Value::Text(table),
+            Value::Int(count),
+            columns @ ..,
+        ] = &*values
+        else {
+            return None;
+        };
+        let columns = columns.iter().map(|value| match value {
+            Value::Int(index) => usize::try_from(*index).ok(),
+            _ => None,
+        });
+        let columns = columns.collect::<Option<Vec<_>>>()?;
+        (!columns.is_empty() && columns.len() as i64 == *count).then(|| Self {
+            table: table.clone(),
+            columns,
+        })
+    }
 }
 
 /// Columns of a table that name a row of another one, or of the same one. If none of them is null, that row is
@@ -210,6 +283,7 @@ impl Table {
             placed_by: None,
             checks: Vec::new(),
             references: Vec::new(),
+            indexes: Vec::new(),
         }
     }
 
@@ -470,6 +544,7 @@ impl Table {
             placed_by,
             checks: Vec::new(),
             references,
+            indexes: Vec::new(),
         });
         let checks = checks.into_iter().map(|(name, sql)| {
             let condition = plan::check_condition(&table, &sql).ok()?;
@@ -508,10 +583,12 @@ pub(crate) fn decode_row(mut bytes: &[u8], columns: usize) -> Option<Vec<Value>>
     if bytes.is_empty() { row } else { None }
 }
 
-/// All tables at one moment. Tables are only ever added.
+/// All tables and indexes at one moment. They are only ever added.
 #[derive(Clone, Debug)]
 pub(crate) struct Catalog {
     tables: HashMap<String, Arc<Table>>,
+    /// The names of all indexes, with those of their tables.
+    indexes: HashMap<String, (String, TableNumber)>,
     schema_tables: Arc<SchemaTable>,
     schema_columns: Arc<SchemaTable>,
     /// The tables that refer to the one with this name, and which of their references do.
@@ -521,10 +598,28 @@ pub(crate) struct Catalog {
 }
 
 impl Catalog {
-    pub fn new(user_tables: impl IntoIterator<Item = Table>, as_of: Time) -> Self {
-        let tables: HashMap<_, _> = user_tables
+    /// `None` if an index can't be one of its table.
+    pub fn of(listings: impl IntoIterator<Item = Listing>, as_of: Time) -> Option<Self> {
+        let mut tables = HashMap::new();
+        let mut indexes = HashMap::new();
+        for listing in listings {
+            match listing {
+                Listing::Table(table) => {
+                    tables.insert(table.name.clone(), table);
+                }
+                Listing::Index(number, name, NewIndex { table, columns }) => {
+                    let of = tables.get_mut(&table)?;
+                    if columns.iter().any(|index| *index >= of.columns.len()) {
+                        return None;
+                    }
+                    of.indexes.push(TableIndex { number, columns });
+                    indexes.insert(name, (table, number));
+                }
+            }
+        }
+        let tables: HashMap<_, _> = tables
             .into_iter()
-            .map(|t| (t.name.clone(), Arc::new(t)))
+            .map(|(name, table)| (name, Arc::new(table)))
             .collect();
         let mut referrers = HashMap::<_, Vec<_>>::new();
         for table in tables.values() {
@@ -538,8 +633,9 @@ impl Catalog {
             referrers.sort_by(|(a, i), (b, j)| (&a.name, i).cmp(&(&b.name, j)));
         }
         let text = |name| (name, Type::Text);
-        Self {
+        Some(Self {
             tables,
+            indexes,
             referrers,
             as_of,
             schema_tables: Arc::new(SchemaTable::new(
@@ -565,15 +661,28 @@ impl Catalog {
                     text("data_type"),
                 ],
             )),
-        }
+        })
     }
 
+    /// The number of tables and indexes.
     pub fn len(&self) -> usize {
-        self.tables.len()
+        self.tables.len() + self.indexes.len()
+    }
+
+    /// Whether there is a table or an index with this name.
+    pub fn has(&self, name: &str) -> bool {
+        self.tables.contains_key(name) || self.indexes.contains_key(name)
     }
 
     pub fn table(&self, name: &str) -> Option<&Arc<Table>> {
         self.tables.get(name)
+    }
+
+    pub fn index(&self, name: &str) -> Option<(&Arc<Table>, &TableIndex)> {
+        let (table, number) = self.indexes.get(name)?;
+        let table = self.table(table)?;
+        let index = table.indexes.iter().find(|i| i.number == *number)?;
+        Some((table, index))
     }
 
     /// The tables that refer to this one, with their references to it.
@@ -596,6 +705,10 @@ impl Catalog {
         };
         let schema_prefix = schema.map(|s| format!("{s}.")).unwrap_or_default();
         found.ok_or_else(|| {
+            if schema.is_none_or(|s| s == "public") && self.indexes.contains_key(name) {
+                let message = format!("\"{name}\" is an index, not a table");
+                return SqlError::new(code::WRONG_OBJECT, message);
+            }
             let message = format!("relation \"{schema_prefix}{name}\" does not exist");
             let error = SqlError::new(code::NO_TABLE, message);
             if schema == Some("pg_catalog") || name.starts_with("pg_") {
@@ -659,10 +772,52 @@ mod tests {
             placed_by: None,
             checks: Vec::new(),
             references: Vec::new(),
+            indexes: Vec::new(),
         };
         table.columns[0].default = Some(Default::UuidV7);
         table.columns[2].default = Some(Default::Constant(Value::Text("none".into())));
         table
+    }
+
+    #[test]
+    fn an_index_can_be_read_back_and_fits_its_table() {
+        let number = TableNumber::new(9);
+        let index = NewIndex {
+            table: "orders".into(),
+            columns: vec![4, 1],
+        };
+        let bytes = index.encode();
+        let listing = Listing::decode(number, "i", &bytes);
+        assert!(matches!(&listing, Some(Listing::Index(n, name, found))
+            if *n == number && name == "i" && *found == index));
+        for len in 0..bytes.len() {
+            assert!(Listing::decode(number, "i", &bytes[..len]).is_none());
+        }
+        let catalog = |columns: &[usize]| {
+            let index = NewIndex {
+                columns: columns.into(),
+                ..index.clone()
+            };
+            let listings = [
+                Listing::Table(orders()),
+                Listing::Index(number, "i".into(), index),
+            ];
+            Catalog::of(listings, Time::ZERO)
+        };
+        let found = catalog(&[4, 1]).unwrap();
+        let (table, index) = found.index("i").unwrap();
+        assert_eq!((&*table.name, &*index.columns), ("orders", &[4, 1][..]));
+        assert!(found.has("i") && found.table("i").is_none() && found.len() == 2);
+        assert!(catalog(&[5]).is_none());
+        let alone = Listing::Index(number, "i".into(), index_of_nothing());
+        assert!(Catalog::of([alone], Time::ZERO).is_none());
+    }
+
+    fn index_of_nothing() -> NewIndex {
+        NewIndex {
+            table: "nothing".into(),
+            columns: vec![0],
+        }
     }
 
     #[test]

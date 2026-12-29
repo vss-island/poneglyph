@@ -1,23 +1,38 @@
 //! What the unit tests of SQL share: tables that exist only in a catalog, without any shard.
 
-use super::catalog::{Catalog, Table};
+use super::catalog::{Catalog, Listing, Table};
 use super::error::SqlError;
 use super::plan::{self, Insert, Plan, Select};
 use super::value::{Type, Value};
 use crate::numbers::{TableNumber, Time};
 
-/// A catalog with the tables of these `CREATE TABLE` statements, numbered from 0.
+/// A catalog with the tables and indexes of these `CREATE` statements, numbered from 0.
 pub(super) fn catalog(definitions: &[&str]) -> Catalog {
-    let tables = definitions.iter().zip(0..).map(|(sql, number)| {
-        let Ok(Plan::CreateTable { table, .. }) = plan(sql, &Catalog::new([], Time::ZERO)) else {
-            panic!("{sql} makes no table");
-        };
-        Table {
-            number: TableNumber::new(number),
-            ..Table::clone(&table)
+    let mut tables = Vec::<Table>::new();
+    let mut listings = Vec::new();
+    for (sql, number) in definitions.iter().zip((0..).map(TableNumber::new)) {
+        match plan(sql, &no_tables()) {
+            Ok(Plan::CreateTable { table, .. }) => {
+                let table = Table {
+                    number,
+                    ..Table::clone(&table)
+                };
+                tables.push(table.clone());
+                listings.push(Listing::Table(table));
+            }
+            Ok(Plan::CreateIndex(index)) => {
+                let table = tables.iter().find(|t| t.name == index.table).unwrap();
+                let (name, index) = index.resolve(table, |_| false).unwrap();
+                listings.push(Listing::Index(number, name, index));
+            }
+            other => panic!("{sql} makes nothing: {other:?}"),
         }
-    });
-    Catalog::new(tables, Time::ZERO)
+    }
+    Catalog::of(listings, Time::ZERO).unwrap()
+}
+
+pub(super) fn no_tables() -> Catalog {
+    Catalog::of([], Time::ZERO).unwrap()
 }
 
 /// The tables that most tests use.

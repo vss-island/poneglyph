@@ -459,6 +459,7 @@ fn a_small_select_does_not_block_the_thread() {
     let mut client = Client::new();
     client.ok("CREATE TABLE lines (page int, line int, n int, PRIMARY KEY (page, line))");
     client.ok("INSERT INTO lines VALUES (1, 1, 7), (1, 2, 5), (1, 3, 6)");
+    client.ok("CREATE INDEX ON lines (page, n)");
     client.ok("BEGIN; INSERT INTO lines VALUES (1, 4, 4)");
     let runtime = tokio::runtime::Builder::new_current_thread().build();
     let runtime = runtime.unwrap();
@@ -471,6 +472,10 @@ fn a_small_select_does_not_block_the_thread() {
             vec!["5", "6"],
         ),
         ("SELECT sum(n) FROM lines WHERE page = 1", vec!["22"]),
+        (
+            "SELECT line FROM lines WHERE page = 1 AND n < 6",
+            vec!["4", "2"],
+        ),
     ] {
         let (outcomes, error) = runtime.block_on(client.session.run_script(sql));
         assert!(error.is_none(), "{sql}: {error:?}");
@@ -509,6 +514,8 @@ fn a_select_with_much_work_gets_a_thread_of_its_own() {
     let list = list.join(", ");
     let in_lists =
         format!("SELECT n FROM lines WHERE page = 1 AND line IN ({list}) AND n IN ({list})");
+    let by_index =
+        format!("SELECT a FROM indexed WHERE page = 1 AND a IN ({list}) AND b IN ({list})");
     let large = format!("INSERT INTO texts VALUES (1, 1, '{}')", "x".repeat(100_000));
     let many = (0..101)
         .map(|i| format!("(1, {i}, '')"))
@@ -517,13 +524,17 @@ fn a_select_with_much_work_gets_a_thread_of_its_own() {
     let count = "SELECT count(*) FROM texts WHERE page = 1 AND line >= 0";
     for (own, sql, expected) in [
         ("SELECT 1", in_lists.as_str(), "7"),
+        ("SELECT 1", by_index.as_str(), "7"),
         (&large, count, "1"),
         (&many, count, "101"),
     ] {
         let mut client = Client::new();
         client.ok("CREATE TABLE lines (page int, line int, n int, PRIMARY KEY (page, line, n))");
         client.ok("CREATE TABLE texts (page int, line int, s text, PRIMARY KEY (page, line))");
+        client.ok("CREATE TABLE indexed (page int, id int, a int, b int, PRIMARY KEY (page, id))");
+        client.ok("CREATE INDEX ON indexed (page, a, b)");
         client.ok("INSERT INTO lines VALUES (1, 1, 7)");
+        client.ok("INSERT INTO indexed VALUES (1, 1, 7, 8)");
         client.ok("BEGIN");
         client.ok(own);
         assert_eq!(client.ok(sql), expected);

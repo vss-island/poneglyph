@@ -12,8 +12,10 @@ use crate::types::{RowKey, RowRange};
 // 1 to 3 were for accounts and transfers, which older versions had built in.
 const ROW: u8 = 4;
 const DECISION: u8 = 5;
+const INDEX: u8 = 6;
 
-/// What the Bloom filters know: rows. Decisions are hardly ever looked up.
+/// What the Bloom filters know: rows. Decisions are hardly ever looked up, and entries of indexes are only
+/// read in their order.
 pub(crate) fn filter_key(key: &[u8]) -> Option<&[u8]> {
     (key[0] == ROW).then_some(key)
 }
@@ -28,13 +30,34 @@ pub(crate) fn row_key(row: &RowKey) -> Vec<u8> {
     out
 }
 
-/// The key of the row as in its [`RowKey`].
+/// The key of the row as in its [`RowKey`], or that of an entry of an index.
 pub(crate) fn decode_row_key(key: &[u8]) -> Option<&[u8]> {
-    key.get(5..).filter(|_| key[0] == ROW)
+    key.get(5..).filter(|_| matches!(key[0], ROW | INDEX))
 }
 
 pub(crate) fn row_keys(table: TableNumber, range: &RowRange) -> Keys {
-    let mut keys = Keys::with_prefix(&key(ROW, table.get().to_be_bytes()));
+    keys_in(ROW, table, range)
+}
+
+/// The key of an entry of an index.
+pub(crate) fn index_key(index: TableNumber, entry: &[u8]) -> Vec<u8> {
+    let mut out = key(INDEX, index.get().to_be_bytes());
+    out.extend(entry);
+    out
+}
+
+pub(crate) fn index_keys(index: TableNumber, range: &RowRange) -> Keys {
+    keys_in(INDEX, index, range)
+}
+
+/// Whether this is an entry of an index.
+#[cfg(test)]
+pub(crate) fn is_of_index(key: &[u8]) -> bool {
+    key[0] == INDEX
+}
+
+fn keys_in(tag: u8, table: TableNumber, range: &RowRange) -> Keys {
+    let mut keys = Keys::with_prefix(&key(tag, table.get().to_be_bytes()));
     if let Some(end) = &range.end {
         keys.end = [&keys.start, &**end].concat();
     }

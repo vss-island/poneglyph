@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use tokio::task::block_in_place;
 
 use super::bind::{Aggregate, AggregateKind};
-use super::catalog::{Relation, Table, decode_row, place_of};
+use super::catalog::{Relation, Table, TableIndex, decode_row, place_of};
 use super::change::OwnRows;
 use super::error::{SqlError, code};
 use super::expr::{CompareOp, Expr, Row, add, divide};
@@ -20,7 +20,8 @@ use super::memory::{Meter, Reserved, size_of_values};
 use super::plan::{GroupPlan, Order, Select, SortKey};
 use super::value::{Type, Value, check_numeric, integer, out_of_range};
 use super::{Database, join, read_error};
-use crate::numbers::{RowPlace, ShardCount, Time};
+use crate::indexes::{Usable, after_all, put_value, shortened};
+use crate::numbers::{RowPlace, ShardCount, TableNumber, Time};
 use crate::pace::Pace;
 use crate::shard::Scope;
 use crate::state::State;
@@ -31,7 +32,7 @@ mod access;
 mod part;
 mod scan;
 
-use access::{Access, MAX_ACCESSES, choose_accesses, key_cells, key_direction};
+use access::{Access, Choice, MAX_ACCESSES, choose_places, key_cells};
 pub(super) use access::{Lookup, can_look_up, cost};
 pub(crate) use part::PartResult;
 use part::merge;
@@ -95,16 +96,20 @@ async fn run_quickly(
     now: &Value,
     own: &OwnRows,
 ) -> Result<Quick, SqlError> {
-    let [Relation::Table(table)] = &select.tables[..] else {
+    let [Relation::Table(_)] = &select.tables[..] else {
         return Ok(Quick::NotTried);
     };
     if own.len() > MAX_QUICK_ROWS || own.bytes() > MAX_QUICK_BYTES {
         return Ok(Quick::NotTried);
     }
     let mut select = select.clone();
-    let Some(bounds) = Bounds::fill(&mut select, params, now)? else {
+    let Some(bounds) = Bounds::fill(db, &mut select, params, now)? else {
         return Ok(Quick::Done(Vec::new()));
     };
+    let Relation::Table(table) = &select.tables[0] else {
+        unreachable!("it was one before");
+    };
+    let table = &table.clone();
     if key_cells(table, select.filter.as_ref()) > MAX_QUICK_CELLS {
         return Ok(Quick::NotTried);
     }
@@ -120,6 +125,11 @@ async fn run_quickly(
         match db.ledger.ask(shard, scan).await.map_err(read_error)? {
             Err(e) if e.code == code::SERIALIZATION => return Ok(Quick::NeedsPause),
             part => parts.push(part?),
+        }
+        if parts.iter().any(|part| part.has_new_index) {
+            block_in_place(|| learn_of_indexes(db, table, &parts));
+        } else {
+            learn_of_indexes(db, table, &parts);
         }
     }
     let rows = if parts.iter().map(PartResult::len).sum::<usize>() > MAX_QUICK_ROWS {
@@ -260,7 +270,7 @@ fn run_once(
     reading: Reading,
 ) -> Result<Vec<Vec<Value>>, SqlError> {
     let mut select = select.clone();
-    let Some(bounds) = Bounds::fill(&mut select, params, now)? else {
+    let Some(bounds) = Bounds::fill(db, &mut select, params, now)? else {
         return Ok(Vec::new());
     };
     let needed = bounds.needed();
@@ -292,8 +302,22 @@ struct Bounds {
 
 impl Bounds {
     /// Puts the values into the SELECT. Returns `None` if it returns no rows at all.
-    fn fill(select: &mut Select, params: &[Value], now: &Value) -> Result<Option<Self>, SqlError> {
+    fn fill(
+        db: &Database,
+        select: &mut Select,
+        params: &[Value],
+        now: &Value,
+    ) -> Result<Option<Self>, SqlError> {
         select.fill(params, now);
+        // A prepared statement can be older than an index.
+        let catalog = db.catalog();
+        for relation in &mut select.tables {
+            if let Relation::Table(table) = relation
+                && let Some(newest) = catalog.table(&table.name)
+            {
+                *table = newest.clone();
+            }
+        }
         let bound = |e: &Option<Expr>, what: &str, code| match e {
             None => Ok(None),
             Some(e) => match e.eval(&no_columns)? {
@@ -368,11 +392,33 @@ pub(super) fn fetch(
     };
     let scans = places.scans(select, needed, read_at, memory, reading == Reading::Whole);
     let parts = db.ledger.ask_each(scans).map_err(read_error)?;
-    std::iter::once(Ok(places.own_part)).chain(parts).collect()
+    let parts = parts.into_iter().collect::<Result<Vec<_>, _>>()?;
+    learn_of_indexes(db, table, &parts);
+    Ok(std::iter::once(places.own_part).chain(parts).collect())
+}
+
+/// Makes sure that the next query can use an index that this one couldn't. This only blocks the thread if
+/// another node has made an index.
+fn learn_of_indexes(db: &Database, table: &Table, parts: &[PartResult]) {
+    if parts.iter().any(|part| part.lacks_index) {
+        db.build_again(table);
+    }
+    // A prepared statement can have an old table although the catalog has the index by now.
+    let is_newest = || {
+        let catalog = db.catalog();
+        let newest = catalog.table(&table.name);
+        newest.is_none_or(|newest| newest.indexes.len() <= table.indexes.len())
+    };
+    if db.has_other_nodes && parts.iter().any(|part| part.has_new_index) && is_newest() {
+        // The answer is right without the index, also if the shard with the tables is away.
+        let _ = db.reload_catalog();
+    }
 }
 
 /// Where the rows of a SELECT from one table are.
 struct Places {
+    /// See [`Scan::direction`].
+    direction: Option<Direction>,
     /// What the transaction has written itself.
     own_part: PartResult,
     shards: BTreeMap<ShardId, Vec<Access>>,
@@ -394,7 +440,13 @@ impl Places {
         let mut own_part = Part::new(&**select, needed, reserved);
         let mut shards = BTreeMap::<ShardId, Vec<Access>>::new();
         let mut hidden = HashMap::<ShardId, HashSet<Arc<[u8]>>>::new();
-        for access in choose_accesses(table, select.filter.as_ref(), lookup) {
+        let Choice {
+            accesses,
+            direction,
+        } = choose_places(table, select, needed, lookup);
+        let mut has_all_own = false;
+        let mut in_index = HashSet::new();
+        for access in accesses {
             if let Access::Row(key) = &access
                 && let Some(row) = own.get(key)
             {
@@ -408,7 +460,12 @@ impl Places {
             let rows = match &access {
                 Access::Everything => Some((None, &everything)),
                 Access::Rows { place, range } => Some((*place, range)),
-                _ => None,
+                // A shard that can't use the index looks at everything.
+                Access::Index { .. } if !has_all_own => {
+                    has_all_own = true;
+                    Some((None, &everything))
+                }
+                Access::Index { .. } | Access::Row(_) => None,
             };
             if let Some((place, range)) = rows {
                 for (key, row) in own.of(table, place, range) {
@@ -421,7 +478,16 @@ impl Places {
                 }
             }
             match access.shard(count) {
-                Some(shard) => shards.entry(shard).or_default().push(access),
+                // Different places can have the same entries to look at, because an entry doesn't always say
+                // what its place is. On one shard, that would find each row twice.
+                Some(shard) => {
+                    if let Access::Index { range, .. } = &access
+                        && !in_index.insert((shard, range.clone()))
+                    {
+                        continue;
+                    }
+                    shards.entry(shard).or_default().push(access);
+                }
                 None => {
                     for shard in count.shards() {
                         shards.entry(shard).or_default().push(access.clone());
@@ -430,6 +496,7 @@ impl Places {
             }
         }
         Ok(Self {
+            direction,
             own_part: own_part.finish(),
             shards,
             hidden,
@@ -445,7 +512,7 @@ impl Places {
         memory: Option<&Meter>,
         is_whole: bool,
     ) -> Vec<(ShardId, Arc<Scan>)> {
-        let direction = key_direction(select);
+        let direction = self.direction;
         let scans = std::mem::take(&mut self.shards).into_iter();
         let scans = scans.map(|(shard, accesses)| {
             let scan = Scan {

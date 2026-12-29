@@ -38,6 +38,7 @@ pub(crate) mod code {
     pub const DUPLICATE_TABLE: &str = "42P07";
     pub const DUPLICATE_OBJECT: &str = "42710";
     pub const GROUPING: &str = "42803";
+    pub const WRONG_OBJECT: &str = "42809";
     pub const TYPE_MISMATCH: &str = "42804";
     pub const BAD_TABLE: &str = "42P16";
     pub const BAD_FOREIGN_KEY: &str = "42830";

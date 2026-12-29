@@ -161,6 +161,7 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
         placed_by: Some(placed_by),
         checks: Vec::new(),
         references: Vec::new(),
+        indexes: Vec::new(),
     };
     let mut table = Arc::new(table);
     if !checks.is_empty() {

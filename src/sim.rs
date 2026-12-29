@@ -234,6 +234,8 @@ struct Cluster {
     crashes: usize,
     /// Whether the test damages files. Then a read can fail because of that.
     is_damaging: bool,
+    /// Whether random transactions make indexes.
+    has_indexes: bool,
 }
 
 const ACCOUNTS_PER_SHARD: u64 = 4;
@@ -278,6 +280,7 @@ impl Cluster {
             past: Arc::default(),
             crashes: 0,
             is_damaging: false,
+            has_indexes: seed.is_multiple_of(3),
         };
         for i in 0..shard_count {
             Log::<MemDisk>::create(&mut c.disks[i].clone(), &c.identity(i)).unwrap();
@@ -513,6 +516,9 @@ impl Cluster {
                 return self.sent[i].clone();
             }
         }
+        if self.has_indexes && self.rng.below(20) == 0 {
+            return self.random_index();
+        }
         let unique = 1_000 + 10 * self.sent.len() as u64;
         if self.rng.below(5) < 2 {
             return self.random_payment(unique);
@@ -523,6 +529,32 @@ impl Cluster {
             0 => all_new(writes),
             _ => all_of(writes),
         }
+    }
+
+    /// Tells all shards, or one of them, about an index that they may know already.
+    fn random_index(&mut self) -> Transaction {
+        let indexes = [
+            (ROWS, &[2][..]),
+            (ENTRIES, &[3, 1]),
+            (BALANCES, &[2]),
+            (BALANCES, &[3, 2]),
+        ];
+        let i = self.rng.below(indexes.len() as u64) as usize;
+        let shards = match self.rng.below(2) {
+            0 => 0..self.disks.len(),
+            _ => {
+                let shard = self.random_shard();
+                shard..shard + 1
+            }
+        };
+        let (table, columns) = indexes[i];
+        let writes = shards.map(|shard| Write::BuildIndex {
+            shard: ShardId(shard as u16),
+            index: TableNumber::new(100 + i as u32),
+            table,
+            columns: columns.into(),
+        });
+        all_of(writes.collect::<Vec<_>>())
     }
 
     /// Makes a row, which mostly has a new key.

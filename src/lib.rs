@@ -7,6 +7,7 @@ mod backup;
 mod cluster;
 mod connection;
 mod entry;
+mod indexes;
 mod ledger;
 mod log;
 mod numbers;

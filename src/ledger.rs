@@ -319,6 +319,12 @@ impl Ledger {
         }
     }
 
+    /// The same, but nobody hears of the outcome.
+    pub(crate) fn commit_unseen(&self, transaction: Transaction) {
+        let shard = transaction.coordinator(self.shard_count());
+        self.send(shard, transaction, ReplyTo::Client(oneshot::channel().0));
+    }
+
     /// All tables. If there is `until`, all later calls return no others from before that time, which must be
     /// one that a clock has reached. Fails if there is no answer by `deadline`.
     pub(crate) fn tables(

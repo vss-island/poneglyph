@@ -3,11 +3,14 @@
 
 use std::cell::Cell;
 
-use super::super::catalog::{Catalog, encode_row};
+use futures::executor::block_on;
+
+use super::super::catalog::{Catalog, NewIndex, encode_row};
 use super::super::expr::ArithOp;
 use super::super::testing::{catalog, line, select, shop};
 use super::access::*;
 use super::*;
+use crate::indexes::{self, Index};
 
 /// The first table that a query reads.
 fn table_of(select: &Select) -> &Arc<Table> {
@@ -19,7 +22,7 @@ fn table_of(select: &Select) -> &Arc<Table> {
 
 fn places(sql: &str, catalog: &Catalog) -> Vec<Access> {
     let select = select(sql, catalog);
-    choose_accesses(table_of(&select), select.filter.as_ref(), None)
+    choose_places(table_of(&select), &select, None, None).accesses
 }
 
 /// How many single rows and ranges, and how many of the ranges are on one shard.
@@ -83,10 +86,20 @@ fn too_many_places_are_worse_than_the_whole_table() {
 /// Compares the places with a look at every row, for conditions of every kind.
 #[test]
 fn no_row_that_matches_is_left_out() {
-    let mut found = 0;
-    for partition in ["", " PARTITION BY HASH (c)", " PARTITION BY HASH (b, a)"] {
+    let (mut found, mut by_index) = (0, 0);
+    for (partition, indexes) in [
+        ("", &[][..]),
+        (" PARTITION BY HASH (c)", &[]),
+        (" PARTITION BY HASH (b, a)", &[]),
+        ("", &["d", "b, d"]),
+        (" PARTITION BY HASH (c)", &["d, c"]),
+        (" PARTITION BY HASH (b, a)", &["c, b", "d, a, b"]),
+    ] {
         let table = "CREATE TABLE t (a int, b bigint, c text, d int, PRIMARY KEY (a, b, c))";
-        let catalog = catalog(&[&format!("{table}{partition}")]);
+        let mut definitions = vec![format!("{table}{partition}")];
+        definitions.extend(indexes.iter().map(|i| format!("CREATE INDEX ON t ({i})")));
+        let definitions: Vec<_> = definitions.iter().map(|d| &**d).collect();
+        let catalog = catalog(&definitions);
         let table = catalog.table("t").unwrap().clone();
         let mut rows = Vec::new();
         for n in 0..5 * 5 * 4 {
@@ -94,7 +107,10 @@ fn no_row_that_matches_is_left_out() {
                 Value::Int(n % 5 - 2),
                 Value::Int(n / 5 % 5 - 2),
                 Value::Text(["", "a", "a\0", "b"][n as usize / 25].into()),
-                Value::Int(n % 3),
+                match n % 7 {
+                    0 => Value::Null,
+                    _ => Value::Int(n % 3),
+                },
             ];
             rows.push((table.row_key(&row), row));
         }
@@ -127,8 +143,8 @@ fn no_row_that_matches_is_left_out() {
             }
             let sql = format!("SELECT 1 FROM t WHERE {}", conditions.join(" AND "));
             let select = select(&sql, &catalog);
+            let places = choose_places(&table, &select, None, None).accesses;
             let filter = select.filter.unwrap();
-            let places = choose_accesses(&table, Some(&filter), None);
             for (key, row) in &rows {
                 let times = places.iter().filter(|place| match place {
                     Access::Row(k) => k == key,
@@ -136,6 +152,24 @@ fn no_row_that_matches_is_left_out() {
                         place.is_none_or(|p| p == key.place) && range.contains(&key.key)
                     }
                     Access::Everything => true,
+                    Access::Index {
+                        index: number,
+                        place,
+                        range,
+                    } => {
+                        by_index += 1;
+                        let index = table.indexes.iter().find(|i| i.number == *number).unwrap();
+                        let columns = index.columns.iter().map(|i| *i as u16);
+                        let index = Index {
+                            number: *number,
+                            table: table.number,
+                            columns: columns.collect(),
+                            usable_from: Time::ZERO,
+                            progress: indexes::Progress::Ready,
+                        };
+                        let entry = index.entry(&key.key, &encode_row(row)).unwrap();
+                        place.is_none_or(|p| p == key.place) && range.contains(&entry.key)
+                    }
                 });
                 let times = times.count();
                 assert!(times <= 1, "{sql}{partition} reads {row:?} {times} times");
@@ -147,6 +181,7 @@ fn no_row_that_matches_is_left_out() {
         }
     }
     assert!(found > 10_000, "only {found} rows matched");
+    assert!(by_index > 10_000, "{by_index} looks at an entry");
 }
 
 #[test]
@@ -161,7 +196,7 @@ fn a_join_looks_up_only_the_keys_that_it_needs() {
             keys: keys.iter().map(to_values).collect(),
             _memory: None,
         };
-        choose_accesses(table, select.filter.as_ref(), Some(&lookup))
+        choose_places(table, &select, None, Some(&lookup)).accesses
     };
     // Each row once, although two keys lead to the same one.
     let found = look_up("day = 1", &[0, 2], &[&[1, 1], &[1, 2], &[1, 1]]);
@@ -217,8 +252,10 @@ fn a_range_ends_after_its_prefix() {
 #[test]
 fn rows_in_the_order_of_the_key_need_no_sorting() {
     let shop = shop();
-    let direction =
-        |rest: &str| key_direction(&select(&format!("SELECT * FROM sales {rest}"), &shop));
+    let direction = |rest: &str| {
+        let select = select(&format!("SELECT * FROM sales {rest}"), &shop);
+        choose_places(table_of(&select), &select, None, None).direction
+    };
     use Direction::*;
     for (rest, expected) in [
         ("", None),
@@ -245,7 +282,8 @@ fn rows_in_the_order_of_the_key_need_no_sorting() {
         assert_eq!(direction(rest), expected, "{rest}");
     }
     let grouped = select("SELECT shop FROM sales GROUP BY shop ORDER BY shop", &shop);
-    assert_eq!(key_direction(&grouped), None);
+    let places = choose_places(table_of(&grouped), &grouped, None, None);
+    assert_eq!(places.direction, None);
 }
 
 const ITEMS: [(i64, Option<&str>, Option<&str>, i64); 7] = [
@@ -459,4 +497,136 @@ fn columns_are_only_compared_by_value_if_their_order_stays() {
     let one = Box::new(Expr::Const(Value::Int(1)));
     let sum = Expr::Arith(ArithOp::Add, column(), one, Type::Int4);
     assert_eq!(column_of(&sum), None);
+}
+
+/// A node can stop after it has made an index and before all shards know it.
+#[test]
+fn a_shard_that_has_not_heard_of_an_index_is_told_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::create(dir.path(), 3).unwrap());
+    let mut connection = db.connect().unwrap();
+    let rows = (0..100).map(|id| format!("({id}, {})", id % 5));
+    let rows = rows.collect::<Vec<_>>().join(", ");
+    let sql = format!("CREATE TABLE t (id int PRIMARY KEY, a int); INSERT INTO t VALUES {rows}");
+    connection.run(&sql).unwrap();
+    let index = NewIndex {
+        table: "t".into(),
+        columns: vec![1],
+    };
+    let write = crate::types::Write::CreateTable {
+        name: "i".into(),
+        definition: index.encode(),
+    };
+    let transaction = crate::types::Transaction {
+        writes: vec![write],
+        ..crate::types::Transaction::new()
+    };
+    block_on(db.ledger.commit(transaction)).unwrap();
+    db.reload_catalog().unwrap();
+
+    let query = "SELECT id FROM t WHERE a = 3";
+    let query = Arc::new(select(query, &db.catalog()));
+    let parts = || {
+        let own = OwnRows::default();
+        let parts = fetch(&db, &query, None, None, None, &own, Reading::Now).unwrap();
+        assert_eq!(parts.iter().map(|p| p.rows.len()).sum::<usize>(), 20);
+        parts.iter().filter(|p| p.lacks_index).count()
+    };
+    assert_eq!(parts(), 3);
+    let start = std::time::Instant::now();
+    while parts() > 0 {
+        assert!(start.elapsed().as_secs() < 30);
+    }
+}
+
+/// The columns that decide the shard don't have to be in an index, or can be cut off in it. Then rows with
+/// different places have the same entries to look at.
+#[test]
+fn a_shard_reads_the_same_part_of_an_index_only_once() {
+    let catalog = catalog(&[
+        "CREATE TABLE t (id int, b int, a int, s text, PRIMARY KEY (id, b)) PARTITION BY HASH (b)",
+        "CREATE INDEX by_a ON t (a)",
+        "CREATE INDEX by_s ON t (s, b)",
+    ]);
+    let looked_at = |sql: &str, lookup: Option<&Lookup>, shards| {
+        let query = Arc::new(select(sql, &catalog));
+        let count = ShardCount::new(shards).unwrap();
+        let own = OwnRows::default();
+        let table = table_of(&query);
+        let places = Places::find(table, &query, None, lookup, None, &own, count).unwrap();
+        for accesses in places.shards.values() {
+            let ranges = accesses.iter().map(|access| match access {
+                Access::Index { range, .. } => range,
+                other => panic!("{other:?}"),
+            });
+            assert_eq!(ranges.collect::<HashSet<_>>().len(), accesses.len());
+        }
+        (places.shards.len(), places.shards[&ShardId(0)].len())
+    };
+    let keys = |values: &[i64]| Lookup {
+        columns: vec![2, 1],
+        keys: (0..50)
+            .flat_map(|b| {
+                values
+                    .iter()
+                    .map(move |a| vec![Value::Int(*a), Value::Int(b)])
+            })
+            .collect(),
+        _memory: None,
+    };
+    for shards in [1, 3] {
+        let of_all = usize::from(shards);
+        let found = looked_at("SELECT id FROM t", Some(&keys(&[7])), shards);
+        assert_eq!(found, (of_all, 1));
+        let found = looked_at("SELECT id FROM t", Some(&keys(&[7, 8])), shards);
+        assert_eq!(found, (of_all, 2));
+        let list = (0..50)
+            .map(|b| b.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let long = "x".repeat(2 * indexes::MAX_VALUES);
+        let sql = format!("SELECT id FROM t WHERE s = '{long}' AND b IN ({list})");
+        assert_eq!(looked_at(&sql, None, shards), (of_all, 1));
+    }
+}
+
+/// Entries of an index are cut off, and then their order says nothing about the rows.
+#[test]
+fn long_values_come_in_their_order_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::create(dir.path(), 2).unwrap());
+    let mut connection = db.connect().unwrap();
+    let start = "x".repeat(2 * indexes::MAX_VALUES);
+    // The keys have the opposite order of the texts.
+    let rows = (0..60).map(|id| match id % 3 {
+        0 => format!("({id}, 'a{:02}')", 60 - id),
+        _ => format!("({id}, '{start}{:02}')", 60 - id),
+    });
+    let rows = rows.collect::<Vec<_>>().join(", ");
+    let sql = "CREATE TABLE t (id int PRIMARY KEY, a text); CREATE INDEX i ON t (a)";
+    connection.run(sql).unwrap();
+    let sql = format!("INSERT INTO t VALUES {rows}");
+    connection.run(&sql).unwrap();
+    let query = "SELECT id FROM t WHERE a < 'b'";
+    let query = Arc::new(select(query, &db.catalog()));
+    let is_ready = || {
+        let own = OwnRows::default();
+        let parts = fetch(&db, &query, None, None, None, &own, Reading::Now).unwrap();
+        parts.iter().all(|part| !part.lacks_index)
+    };
+    let started = std::time::Instant::now();
+    while !is_ready() {
+        assert!(started.elapsed().as_secs() < 30);
+    }
+    for (direction, limit) in [("", 3), ("", 25), ("DESC", 5), ("DESC", 45)] {
+        // Only the first one can use the index.
+        let answers = ["a", "coalesce(a, '')"].map(|value| {
+            let sql = format!("SELECT id FROM t ORDER BY {value} {direction} LIMIT {limit}");
+            let query = select(&sql, &db.catalog());
+            let access = choose_places(table_of(&query), &query, Some(limit), None).accesses;
+            assert_eq!(matches!(access[..], [Access::Index { .. }]), value == "a");
+            format!("{:?}", connection.run(&sql).unwrap())
+        });
+        assert_eq!(answers[0], answers[1], "{direction} {limit}");
+    }
 }

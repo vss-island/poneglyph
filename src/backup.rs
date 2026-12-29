@@ -699,9 +699,14 @@ impl Replay for Kept {
             self.bytes += write.encoded_len();
             // Programs from before there were backups could give a row an earlier time than its table, if
             // the clocks of two shards differed. The next table would get the same number.
-            if let LoggedWrite::InsertRow { key, .. } | LoggedWrite::ChangeRow { key, .. } = write
-                && key.table.get() as usize >= self.tables
-            {
+            let table = match write {
+                LoggedWrite::InsertRow { key, .. } | LoggedWrite::ChangeRow { key, .. } => {
+                    Some(key.table)
+                }
+                LoggedWrite::BuildIndex { index, .. } => Some(*index),
+                _ => None,
+            };
+            if table.is_some_and(|table| table.get() as usize >= self.tables) {
                 return Err(StorageError::Corrupt(format!(
                     "record {lsn} is about a table that didn't exist at that time. Restore to a time \
                      a little later or earlier"

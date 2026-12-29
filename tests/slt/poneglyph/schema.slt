@@ -175,7 +175,7 @@ statement error (0A000)
 CREATE TABLE v (a integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY)
 
 statement error (0A000)
-CREATE INDEX i ON t (a)
+CREATE UNIQUE INDEX i ON t (a)
 
 statement error (0A000)
 ALTER TABLE t ADD COLUMN z integer

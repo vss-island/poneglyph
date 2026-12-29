@@ -12,7 +12,9 @@ const TABLES: &str = "
     );
     CREATE TABLE transfers (
         id uuid PRIMARY KEY, debit uuid NOT NULL, credit uuid NOT NULL, amount bigint NOT NULL
-    )";
+    );
+    CREATE INDEX ON transfers (credit, amount);
+    CREATE INDEX ON accounts (lowest)";
 
 /// The last 16 bits decide the shard.
 pub fn id(shard: u16, local: u64) -> Uuid {
@@ -119,10 +121,12 @@ impl Book {
     }
 
     pub fn transfers(&mut self) -> Result<BTreeMap<Uuid, Transfer>, SqlError> {
-        let rows = self
-            .0
-            .run("SELECT id, debit, credit, amount FROM transfers")?
-            .rows;
+        self.transfers_where("true")
+    }
+
+    fn transfers_where(&mut self, filter: &str) -> Result<BTreeMap<Uuid, Transfer>, SqlError> {
+        let sql = format!("SELECT id, debit, credit, amount FROM transfers WHERE {filter}");
+        let rows = self.0.run(&sql)?.rows;
         let transfers = rows.iter().map(|row| match row[..] {
             [
                 Value::Uuid(id),
@@ -147,7 +151,12 @@ impl Book {
     pub fn check(&mut self) {
         let found = self.balances().unwrap();
         let mut balances: Balances = found.keys().map(|id| (*id, (0, 0))).collect();
-        for t in self.transfers().unwrap().values() {
+        let transfers = self.transfers().unwrap();
+        // All of them again, but found with an index.
+        let lowest = Uuid::nil();
+        let by_index = self.transfers_where(&format!("credit >= '{lowest}'"));
+        assert_eq!(by_index.unwrap(), transfers);
+        for t in transfers.values() {
             balances.get_mut(&t.debit).unwrap().0 += t.amount;
             balances.get_mut(&t.credit).unwrap().1 += t.amount;
         }

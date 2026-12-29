@@ -19,8 +19,8 @@ use super::error::{SqlError, code};
 use super::expr::Expr;
 use super::insert::{self, NewRow};
 use super::plan::{
-    self, Change, Insert, MAX_CHANGED, NewReference, OnConflict, OutputColumn, Plan, Returning,
-    Select, SelectForUpdate, plan,
+    self, Change, IndexPlan, Insert, MAX_CHANGED, NewReference, OnConflict, OutputColumn, Plan,
+    Returning, Select, SelectForUpdate, plan,
 };
 use super::value::{Type, Value};
 use super::{Database, ledger_error, read_error, select};
@@ -65,6 +65,8 @@ enum Source {
     Row(Arc<Table>, Vec<Value>),
     /// The name of a new table.
     Table(String),
+    /// The same for an index.
+    Index(String),
     /// A row that another one refers to.
     Referred {
         row: String,
@@ -77,7 +79,7 @@ impl Source {
     fn describe(&self) -> String {
         match self {
             Self::Row(table, values) => insert::describe_key(table, values),
-            Self::Table(name) => format!("\"{name}\""),
+            Self::Table(name) | Self::Index(name) => format!("\"{name}\""),
             Self::Referred { row, .. } => row.clone(),
         }
     }
@@ -381,6 +383,10 @@ impl Session {
                 self.create_table(table, references, *if_not_exists).await?;
                 Ok(Outcome::Done("CREATE TABLE"))
             }
+            Plan::CreateIndex(index) => {
+                self.create_index(index).await?;
+                Ok(Outcome::Done("CREATE INDEX"))
+            }
             Plan::Select(select) => {
                 for table in &select.tables {
                     if let Relation::Table(table) = table {
@@ -478,7 +484,7 @@ impl Session {
         let name = &table.name;
         let alone = self.transaction.is_none();
         let open = self.transaction.get_or_insert_with(|| Open::new(true));
-        if self.db.catalog().table(name).is_some() || open.creates(name) {
+        if self.db.catalog().has(name) || open.creates(name) {
             if !if_not_exists {
                 return Err(table_exists(name));
             }
@@ -507,6 +513,38 @@ impl Session {
         open.sources.push(Source::Table(name.clone()));
         // A script that creates tables usually goes on to fill them, which takes a table that
         // exists. So unless the script has BEGIN, the table is made at once.
+        if open.implicit && first {
+            self.commit().await?;
+        }
+        Ok(())
+    }
+
+    async fn create_index(&mut self, new: &IndexPlan) -> Result<(), SqlError> {
+        self.check_writable("CREATE INDEX")?;
+        let alone = self.transaction.is_none();
+        let open = self.transaction.get_or_insert_with(|| Open::new(true));
+        let table = open.table(&self.db, &new.table)?;
+        let catalog = self.db.catalog();
+        let is_taken = |name: &str| catalog.has(name) || open.creates(name);
+        let (name, index) = new.resolve(&table, is_taken)?;
+        if is_taken(&name) {
+            if !new.if_not_exists {
+                return Err(table_exists(&name));
+            }
+            if alone {
+                self.transaction = None;
+            }
+            return Ok(());
+        }
+        if !new.if_not_exists {
+            open.writes.must_be_new.insert(open.writes.len());
+        }
+        let first = open.writes.is_empty();
+        open.writes.writes.push(Write::CreateTable {
+            name: name.as_str().into(),
+            definition: index.encode(),
+        });
+        open.sources.push(Source::Index(name));
         if open.implicit && first {
             self.commit().await?;
         }
@@ -719,7 +757,7 @@ impl Session {
                     row_changed(&row.describe())
                 }
                 row @ Source::Row(..) => row_exists(&row.describe()),
-                Source::Table(name) => table_exists(name),
+                Source::Table(name) | Source::Index(name) => table_exists(name),
                 Source::Referred { .. } => unreachable!("it isn't written"),
             },
             Error::Rejected(Reject::Missing(index)) => match &sources[*index] {
@@ -741,10 +779,19 @@ impl Session {
                 .hint("When the shard is back, send the same rows with the same keys again."),
             _ => ledger_error(e),
         });
-        if result.is_ok() && sources.iter().any(|s| matches!(s, Source::Table(_))) {
+        let is_new = |source: &Source| matches!(source, Source::Table(_) | Source::Index(_));
+        if result.is_ok() && sources.iter().any(is_new) {
             // If this fails, the shard has stopped. The commit still counts, and the next
             // statement will notice.
             let _ = block_in_place(|| self.db.reload_catalog());
+            for source in sources {
+                let Source::Index(name) = source else {
+                    continue;
+                };
+                if let Some((table, index)) = self.db.catalog().index(&name) {
+                    self.db.build_index(table, index);
+                }
+            }
         }
         result
     }
@@ -843,7 +890,9 @@ impl Open {
                 self.writes.must_be_new.insert(index);
                 // Its number isn't known yet, and doesn't matter.
                 let table = Table::decode(TableNumber::new(0), name, definition);
-                return Ok(Arc::new(table.expect("it was just encoded")));
+                if let Some(table) = table {
+                    return Ok(Arc::new(table));
+                }
             }
         }
         let found = db.catalog().find(None, name);
@@ -1291,7 +1340,7 @@ impl Open {
 
     fn creates(&self, name: &str) -> bool {
         let mut sources = self.sources.iter();
-        sources.any(|s| matches!(s, Source::Table(table) if table == name))
+        sources.any(|s| matches!(s, Source::Table(new) | Source::Index(new) if new == name))
     }
 }
 
@@ -1306,7 +1355,10 @@ fn new_row(write: &Write) -> Option<&[u8]> {
         Write::InsertRow { value, .. } => Some(value),
         Write::ChangeRow { value, .. } => value.as_deref(),
         Write::Update { otherwise, .. } => otherwise.as_deref(),
-        Write::Unchanged { .. } | Write::Exists { .. } | Write::CreateTable { .. } => None,
+        Write::Unchanged { .. }
+        | Write::Exists { .. }
+        | Write::CreateTable { .. }
+        | Write::BuildIndex { .. } => None,
     }
 }
 

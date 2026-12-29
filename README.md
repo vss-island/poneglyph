@@ -210,12 +210,12 @@ it changed one. An `UPDATE` without the condition isn't enough, because it reads
 
 | | |
 | --- | --- |
-| Statements | `CREATE TABLE`, `INSERT` with `RETURNING` and `ON CONFLICT` with `DO NOTHING` or `DO UPDATE`, `UPDATE` and `DELETE` with `WHERE` and `RETURNING`, `SELECT` with `JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT` and `FOR UPDATE`, `BEGIN`, `COMMIT`, `ROLLBACK`, `BACKUP TO` |
+| Statements | `CREATE TABLE`, `CREATE INDEX`, `INSERT` with `RETURNING` and `ON CONFLICT` with `DO NOTHING` or `DO UPDATE`, `UPDATE` and `DELETE` with `WHERE` and `RETURNING`, `SELECT` with `JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT` and `FOR UPDATE`, `BEGIN`, `COMMIT`, `ROLLBACK`, `BACKUP TO` |
 | Constraints | `PRIMARY KEY`, which every table needs, `NOT NULL`, `CHECK`, `REFERENCES` |
 | Types | `boolean`, `smallint`, `integer`, `bigint`, `numeric`, `text`, `varchar`, `uuid`, `timestamptz` |
 | Functions | `count`, `sum`, `avg`, `min`, `max`, `uuidv7`, `uuidv7_beside`, `gen_random_uuid`, `now`, `coalesce`, `abs`, `lower`, `upper`, `length` |
 
-The primary key decides how fast a table can be searched. That of `entries` above begins with the account and the
+The primary key and the indexes decide how fast a table can be searched. That of `entries` above begins with the account and the
 date:
 
 ```sql
@@ -227,7 +227,20 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
   shard. So both queries go to one shard. The first reads only the entries that it adds up, and the
   second only one.
 - **What helps** are conditions on the first columns of the key: `=` and `IN` on any number of them, and then
-  `<`, `<=`, `>`, `>=` or `BETWEEN` on the next one. Other searches look at every row.
+  `<`, `<=`, `>`, `>=` or `BETWEEN` on the next one. The same goes for the columns of an index. Other searches look
+  at every row.
+- **`CREATE INDEX ON payments (reference)`** finds rows by other columns than the primary key. It also makes
+  `ORDER BY … LIMIT` read only the first rows, in both directions, and speeds up joins, and deletions of rows that others
+  refer to.
+  - An index is on the same shard as its rows. So a search with it asks all shards, unless it has the columns
+    that decide the shard too.
+  - It never makes anybody wait. `CREATE INDEX` returns at once, and the shards fill the index beside
+    their other work. Until that is done, searches look at every row, as before.
+  - If several indexes help, the one that has the most columns with a condition is used, whatever the number of rows
+    that it finds. If that is most of the table, it is slower than without an index.
+  - Many transactions can't add to a row at once if the column that they change is in an index. So don't index a
+    balance.
+  - Indexes with `UNIQUE`, `WHERE`, `INCLUDE`, `DESC` or expressions don't exist, and neither does `DROP INDEX`.
 - **`PARTITION BY HASH (…)`** after the columns chooses others from the primary key to decide the shard. Use it
   if the first column has few different values, such as a country, because all rows of one country would be on
   the same shard: `CREATE TABLE … (…) PARTITION BY HASH (country, id)`. A search for one country
@@ -238,7 +251,7 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
 - **Conflicts show up at `COMMIT`.** A duplicate key inside `BEGIN` is an error of `COMMIT`.
   `ON CONFLICT DO NOTHING` counts its rows before it knows which ones will be skipped.
 - **Joins** can be inner, left, right, full or cross joins, with `ON`, `USING` or commas. All tables are
-  read as of the same instant. If a join asks for the first columns of a primary key, only the rows with
+  read as of the same instant. If a join asks for the first columns of a primary key or an index, only the rows with
   those values are read. So follow ids where you can:
   `orders JOIN payments ON payments.id = orders.payment WHERE orders.id = 7` reads two rows.
 - **`UPDATE … FROM` and `DELETE … USING`** don't exist yet.
@@ -249,7 +262,7 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
   - Whether that row is there is checked at the `COMMIT`, which fails with the error 23503 if it isn't.
     `INSERT … ON CONFLICT DO NOTHING` needs it also for a row that is skipped.
   - A `DELETE` fails at once if there are rows that refer to one of its rows. To find them, it reads the whole
-    other table, unless the foreign key is at the start of its primary key.
+    other table, unless the foreign key is at the start of its primary key or of an index.
   - `ON DELETE CASCADE`, `SET NULL` and `SET DEFAULT` don't exist, and neither does `DEFERRABLE`. Delete the other rows
     first, which can be in the same transaction.
 - **`ON CONFLICT (…) DO UPDATE`** adds to a total, or makes it if it isn't there. Many transactions can do this
@@ -353,6 +366,7 @@ on the node that got the query. If the conditions name the columns that decide t
 | `src/cluster/` | The connections to other nodes, and the files that describe a cluster, described in [docs/network-format.md](docs/network-format.md) |
 | `src/shard.rs`, `src/shard/` | One shard's rules and the cross-shard protocol, without threads or files |
 | `src/state.rs` | What a shard knows: undecided transactions in memory, the rest in its store |
+| `src/indexes.rs` | What is in an index. Each shard makes those of its own rows |
 | `src/backup.rs` | Backups and restoring them, described in [docs/backup-format.md](docs/backup-format.md) |
 | `src/store/`, `src/entry.rs` | The store and what is in it, described in [docs/store-format.md](docs/store-format.md) |
 | `src/log.rs`, `src/record.rs` | The log, described in [docs/log-format.md](docs/log-format.md) |
@@ -373,10 +387,10 @@ on the node that got the query. If the conditions name the columns that decide t
 - The server only accepts clients from its own machine, because there are no passwords yet.
 - A node can't be taken out of the cluster file, but all its shards can move away. Shards don't move by
   themselves, and a node that starts again doesn't get back the shards that it led.
-- Subqueries, `NATURAL JOIN`, joins in parentheses, indexes, savepoints and `REPEATABLE READ` don't exist yet. Neither do the system
+- Subqueries, `NATURAL JOIN`, joins in parentheses, `UNIQUE`, `DROP`, `ALTER TABLE`, savepoints and `REPEATABLE READ` don't exist yet. Neither do the system
   tables of Postgres, so `\d` in psql and tools such as SQLAlchemy don't work.
   `information_schema.tables` and `information_schema.columns` do.
-- A search without a condition on the first columns of the primary key looks at every row. It takes turns
+- A search without a condition on the first columns of the primary key or an index looks at every row. It takes turns
   with transactions, and slows them down meanwhile. The whole result is built in memory.
 - A join keeps what it needs of its tables in memory. It is refused if that is more than 5 million rows
   from one table, if it has more rows than that, or if it would compare more than a billion pairs. All
