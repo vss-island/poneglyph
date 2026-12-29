@@ -136,6 +136,11 @@ impl Type {
         Some(Self::Array(Element(index as u8)))
     }
 
+    /// Whether equal values can look different, as 1 and 1.0 do.
+    pub(crate) fn has_equal_forms(self) -> bool {
+        self.element().unwrap_or(self) == Self::Numeric
+    }
+
     /// The type of what is in the array, if it is one.
     pub(crate) fn element(self) -> Option<Self> {
         match self {
@@ -528,8 +533,8 @@ impl Value {
             [8] => {
                 let count = u32::from_le_bytes(take(input)?);
                 let items = (0..count).map(|_| {
-                    let item = Self::load(input)?;
-                    (!matches!(item, Self::Array(_))).then_some(item)
+                    // Looked at first, because arrays in arrays could need any depth of the stack.
+                    (input.first() != Some(&8)).then(|| Self::load(input))?
                 });
                 Self::Array(items.collect::<Option<_>>()?)
             }
@@ -640,6 +645,7 @@ fn split_array(text: &str) -> Result<Vec<Option<String>>, SqlError> {
         // The length up to the last character that isn't a space without quotes.
         let mut len = 0;
         let mut is_quoted = false;
+        let mut is_escaped = false;
         let end = loop {
             match chars.next().ok_or_else(malformed)? {
                 '{' => {
@@ -668,6 +674,7 @@ fn split_array(text: &str) -> Result<Vec<Option<String>>, SqlError> {
                 }
                 _ if is_quoted => return Err(malformed()),
                 '\\' => {
+                    is_escaped = true;
                     item.push(chars.next().ok_or_else(malformed)?);
                     len = item.len();
                 }
@@ -684,7 +691,7 @@ fn split_array(text: &str) -> Result<Vec<Option<String>>, SqlError> {
             }
             return Err(malformed());
         }
-        let is_null = !is_quoted && item.eq_ignore_ascii_case("null");
+        let is_null = !is_quoted && !is_escaped && item.eq_ignore_ascii_case("null");
         items.push((!is_null).then_some(item));
         if end == '}' {
             break;
@@ -717,8 +724,13 @@ fn array_items(bytes: &[u8]) -> Result<Option<Vec<Option<&[u8]>>>, SqlError> {
             return Err(SqlError::unsupported(what));
         }
     }
+    let (Some(count), Some(first)) = (number(&mut rest), number(&mut rest)) else {
+        return Ok(None);
+    };
+    if first != 1 {
+        return Err(SqlError::unsupported("an array with its own numbering"));
+    }
     let mut read = || {
-        let (count, _first) = (number(&mut rest)?, number(&mut rest)?);
         let count = u32::try_from(count).ok()?;
         let items = (0..count).map(|_| {
             let len = number(&mut rest)?;
@@ -1235,12 +1247,16 @@ mod tests {
             &[1, 0, 23, 1, 1, 4, 5, 6],
             &[2, 0, 23, 1, 1, 1, 1, 4, 5],
             &[-1, 0, 23],
+            &[1, 0, 23, 1, 0, 4, 5],
         ] {
             assert!(read(bad).is_err(), "{bad:?}");
         }
         let mut stored = vec![8];
         stored.extend(u32::MAX.to_le_bytes());
         assert_eq!(Value::load(&mut &stored[..]), None);
+        // An array in an array in an array …
+        let nested = [8, 1, 0, 0, 0].repeat(1_000_000);
+        assert_eq!(Value::load(&mut &nested[..]), None);
     }
 
     #[test]

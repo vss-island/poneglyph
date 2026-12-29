@@ -861,6 +861,12 @@ fn a_result_has_at_most_as_many_columns_as_the_protocol_can_count() {
         stars(MAX_OUTPUT / 4 + 1).unwrap_err().code,
         code::TOO_MANY_COLUMNS
     );
+    let values = |count| plan(&format!("VALUES ({})", vec!["1"; count].join(", ")), &shop);
+    assert!(values(MAX_OUTPUT).is_ok());
+    assert_eq!(
+        values(MAX_OUTPUT + 1).unwrap_err().code,
+        code::TOO_MANY_COLUMNS
+    );
 }
 
 /// What the query in FROM keeps from its table, with the conditions of the query around it.

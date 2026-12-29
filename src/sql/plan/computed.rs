@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use sqlparser::ast::{self, Expr as Ast, SelectItem, SetExpr, TableFactor};
 
-use super::query::{NotInOutput, plan_limits, plan_order};
+use super::query::{NotInOutput, check_output, plan_limits, plan_order};
 use super::{OutputColumn, Select, Tables, blank_query, unsupported_clause};
 use crate::sql::bind::{Around, Binder, Scope, Typed, function_name, name_of, set_function};
 use crate::sql::catalog::{Column, Relation};
@@ -72,6 +72,7 @@ pub(super) fn plan_values(
         return Err(unsupported_clause(query));
     }
     let count = values.rows.first().map_or(0, |row| row.len());
+    check_output(count)?;
     if values.rows.iter().any(|row| row.len() != count) {
         let message = "VALUES lists must all be the same length";
         return Err(SqlError::new(code::SYNTAX, message));
@@ -269,13 +270,22 @@ pub(super) fn with_function_in_from(select: &ast::Select) -> Option<ast::Select>
     if !is_plain || !list.clauses.is_empty() || list.duplicate_treatment.is_some() {
         return None;
     }
-    let mut blank = blank_query("SELECT 1 FROM f()");
+    let mut blank = blank_query("SELECT 1 FROM f() AS f (f)");
     let SetExpr::Select(from) = &mut *blank.body else {
         return None;
     };
     let mut from = from.from.remove(0);
-    if let TableFactor::Table { name, args, .. } = &mut from.relation {
+    // WHERE can't use the column, and the name may mean one of a query around this one.
+    let hidden = ast::Ident::with_quote('"', "\0");
+    if let TableFactor::Table {
+        name, args, alias, ..
+    } = &mut from.relation
+    {
         name.clone_from(&function.name);
+        if let Some(alias) = alias {
+            alias.name = hidden.clone();
+            alias.columns[0].name = hidden.clone();
+        }
         if let Some(args) = args {
             args.args.clone_from(&list.args);
         }
@@ -284,7 +294,7 @@ pub(super) fn with_function_in_from(select: &ast::Select) -> Option<ast::Select>
     let column = ast::Ident::with_quote('"', name);
     let alias = alias.unwrap_or(&column).clone();
     select.projection = vec![SelectItem::ExprWithAlias {
-        expr: Ast::Identifier(column),
+        expr: Ast::Identifier(hidden),
         alias,
     }];
     select.from = vec![from];

@@ -1,0 +1,5 @@
+# Postgres checks this condition before the DISTINCT ON, and so returns an array that isn't the first of the equal ones
+
+query ?
+SELECT a::text FROM (SELECT DISTINCT ON (a) a FROM (VALUES (ARRAY[1.0], 1), (ARRAY[1.00], 2)) AS t (a, k) ORDER BY a, k) AS s WHERE a::text = '{1.00}'
+----

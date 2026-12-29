@@ -446,3 +446,27 @@ query ?
 DELETE FROM entries WHERE id <> ALL (ARRAY[1, 2, 3]) AND account = 'cid' RETURNING id
 ----
 5
+
+# What is escaped is a text
+
+query ?
+SELECT '{\NULL,N\ULL,NULL}'::text[]
+----
+{"NULL","NULL",NULL}
+
+query ?
+SELECT (ARRAY[])::int[], array_cat(NULL, ARRAY[1]), array_append(NULL, 1), array_prepend(1, NULL)
+----
+{} {1} {1} {1}
+
+# Equal arrays of numbers can look different
+
+query ?
+SELECT g, '{1.0}' IN (SELECT a::text FROM (VALUES (1, ARRAY[1.0]), (1, ARRAY[1.00])) AS t (k, a) WHERE k = 1 AND g > 0) AS x, '{1.00}' IN (SELECT a::text FROM (VALUES (1, ARRAY[1.0]), (1, ARRAY[1.00])) AS t (k, a) WHERE k = 1 AND g > 0) AS y FROM generate_series(1, 6) AS g ORDER BY g
+----
+1 t t
+2 t t
+3 t t
+4 t t
+5 t t
+6 t t

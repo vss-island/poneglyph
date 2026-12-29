@@ -64,6 +64,22 @@ pub(super) fn run(
         base.output = columns;
         let mut rows = run.fetch(base)?;
         run.keep(&conditions, &mut rows)?;
+        // An error in a row that a FILTER leaves out doesn't count.
+        for aggregate in &mut plan.aggregates {
+            let Some(mut filter) = aggregate.listing.as_mut().and_then(|l| l.filter.take()) else {
+                continue;
+            };
+            if depends(&filter) {
+                run.append(&mut filter, &mut rows)?;
+            }
+            for e in aggregate.exprs().filter(|e| depends(e)) {
+                let value = std::mem::replace(e, Expr::Const(Value::Null));
+                *e = Expr::Case(vec![(filter.clone(), value)], Box::new(e.clone()));
+            }
+            if let Some(list) = &mut aggregate.listing {
+                list.filter = Some(filter);
+            }
+        }
         for e in exprs_of(&mut plan).filter(|e| depends(e)) {
             run.append(e, &mut rows)?;
         }
@@ -663,7 +679,7 @@ impl Batch {
         let is_exact = columns
             .found
             .iter()
-            .all(|i| types.get(*i) != Some(&Type::Numeric));
+            .all(|i| types.get(*i).is_none_or(|ty| !ty.has_equal_forms()));
         rows.output = compared;
         rows.output.extend(columns.output());
         let counts = matches!(kind, SubqueryKind::Value | SubqueryKind::Array);

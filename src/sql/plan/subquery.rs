@@ -114,7 +114,7 @@ impl Select {
             SortKey::Expr(by) => matches!(by, Expr::Column(i) if i == index),
         };
         if self.distinct_on > 0
-            && (self.columns[column].ty == Type::Numeric
+            && (self.columns[column].ty.has_equal_forms()
                 || !self.order[..self.distinct_on].iter().any(decides))
         {
             return None;

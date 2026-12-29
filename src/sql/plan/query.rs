@@ -637,11 +637,17 @@ pub(super) fn expand_wildcards(
             }
         }
     }
-    if result.len() > MAX_OUTPUT {
-        let message = format!("a result can have at most {MAX_OUTPUT} columns");
-        return Err(SqlError::new(code::TOO_MANY_COLUMNS, message));
-    }
+    check_output(result.len())?;
     Ok(result)
+}
+
+/// Refuses a result with that many columns if they are too many.
+pub(super) fn check_output(count: usize) -> Result<(), SqlError> {
+    if count <= MAX_OUTPUT {
+        return Ok(());
+    }
+    let message = format!("a result can have at most {MAX_OUTPUT} columns");
+    Err(SqlError::new(code::TOO_MANY_COLUMNS, message))
 }
 
 /// The name that Postgres gives to a column without an alias.

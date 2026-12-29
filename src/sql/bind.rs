@@ -617,7 +617,11 @@ impl<'a> Binder<'a> {
                 if limit != Limit::None {
                     return Err(SqlError::unsupported(format!("a cast to {data_type}")));
                 }
-                if let (ast::Expr::Array(array), Some(element)) = (&**expr, ty.element()) {
+                let mut inner = &**expr;
+                while let ast::Expr::Nested(e) = inner {
+                    inner = e;
+                }
+                if let (ast::Expr::Array(array), Some(element)) = (inner, ty.element()) {
                     // The items are converted, so there can be none, or some of different types.
                     let items = array.elem.iter().map(|e| {
                         let e = self.bind(e)?;
@@ -1376,7 +1380,15 @@ impl<'a> Binder<'a> {
                     "array_prepend" => (&args[1], &args[0]),
                     _ => (&args[0], &args[1]),
                 };
-                let Some(element) = array.ty.and_then(Type::element) else {
+                let of_item = match name {
+                    "array_cat" => item.ty.and_then(Type::element),
+                    _ => item.ty,
+                };
+                let element = match array.ty {
+                    Some(ty) => ty.element(),
+                    None => of_item,
+                };
+                let Some(element) = element else {
                     return Ok(None);
                 };
                 let ty = array_of(element)?;
@@ -1388,7 +1400,7 @@ impl<'a> Binder<'a> {
                 if name != "array_cat" {
                     more = Expr::Array(vec![more]);
                 }
-                let mut args = vec![array.expr.clone(), more];
+                let mut args = vec![self.convert(array.clone(), ty, false)?, more];
                 if name == "array_prepend" {
                     args.reverse();
                 }
@@ -1449,17 +1461,18 @@ impl<'a> Binder<'a> {
         }
     }
 
-    /// Whether an expression has columns, but only of queries around this one. An aggregate of it belongs to
-    /// one of those.
-    fn is_of_rows_around(&self, e: &Expr) -> bool {
+    /// Whether an aggregate has columns, but only of queries around this one. Then it belongs to one of those.
+    fn is_of_rows_around(&self, aggregate: &mut Aggregate) -> bool {
         let (mut has_own, mut has_outer) = (false, false);
         let mut look = |e: &Expr| {
             has_own |= !e.columns().is_empty();
             has_outer |= e.has(|e| matches!(e, Expr::Outer(_)));
         };
-        look(e);
-        for index in e.subqueries() {
-            self.subqueries[index].args.iter().for_each(&mut look);
+        for e in aggregate.exprs() {
+            look(e);
+            for index in e.subqueries() {
+                self.subqueries[index].args.iter().for_each(&mut look);
+            }
         }
         has_outer && !has_own
     }
@@ -1485,7 +1498,7 @@ impl<'a> Binder<'a> {
             _ => e,
         });
         let aggregate = aggregate.and_then(|(mut aggregate, _)| {
-            if aggregate.exprs().any(|e| self.is_of_rows_around(e)) {
+            if self.is_of_rows_around(&mut aggregate) {
                 return Err(SqlError::unsupported(
                     "an aggregate function of the rows of the query around it",
                 ));
