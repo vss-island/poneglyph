@@ -153,7 +153,7 @@ impl Auditor {
                     Some(Direction::Descending),
                 ];
                 let direction = directions[c.rng.below(3) as usize];
-                let scan = Scan::rows(table, columns, direction, at);
+                let scan = Scan::rows(table, columns, direction, ReadAt::AsOf(at));
                 let (seen, too_late) = (Arc::clone(&self.seen), Arc::clone(&self.too_late));
                 let is_damaging = c.is_damaging;
                 let run = Arc::new(scan).read(move |answer| match answer {
@@ -455,7 +455,7 @@ fn a_scan_also_pauses_between_rows_that_do_not_count() {
         c.submit(all_of([insert(0, local, 1)]));
     }
     c.drain();
-    let mut scan = Running::new(Arc::new(Scan::rows(ROWS, 3, None, at)));
+    let mut scan = Running::new(Arc::new(Scan::rows(ROWS, 3, None, ReadAt::AsOf(at))));
     let mut pauses = 0;
     let part = loop {
         match scan.run(c.shards[0].state(), &Pace::rows(1)) {

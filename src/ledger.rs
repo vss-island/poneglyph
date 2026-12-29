@@ -450,7 +450,8 @@ impl Ledger {
 
     /// Whether that row is there.
     pub(crate) fn has_row(&self, place: u16, local: u64) -> Result<bool, Error> {
-        let scan = crate::sql::select::Scan::rows(crate::sim::ROWS, 3, None, Time::MAX);
+        let latest = crate::sql::select::ReadAt::Latest;
+        let scan = crate::sql::select::Scan::rows(crate::sim::ROWS, 3, None, latest);
         let shard = self
             .shard_count()
             .shard_of(crate::numbers::RowPlace::new(place));

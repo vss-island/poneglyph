@@ -61,6 +61,16 @@ pub(super) struct Lookup {
     pub _memory: Reserved,
 }
 
+/// Which rows a [`Scan`] looks at.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub(crate) enum ReadAt {
+    /// What the shard has when it runs. It can't pause, because what it has read has no time, and later
+    /// rows may not fit to that.
+    Latest,
+    /// Leaves out what was posted after this time.
+    AsOf(Time),
+}
+
 /// A shard's part of a SELECT.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Scan {
@@ -70,8 +80,7 @@ pub(crate) struct Scan {
     accesses: Vec<Access>,
     /// The number of rows that the whole result needs.
     needed: Option<usize>,
-    /// Leaves out what was posted after this time.
-    at: Time,
+    at: ReadAt,
     /// Whether the result counts as memory of a join.
     is_limited: bool,
     /// Where it counts. A scan from another node has none, and is limited by itself.
@@ -258,10 +267,10 @@ pub(super) fn fetch(
         return Ok(vec![own_part]);
     }
     let read_at = match at {
-        Some(at) => at,
+        Some(at) => ReadAt::AsOf(at),
         // One shard is at one time anyway.
-        None if shards.len() == 1 && reading == Reading::Now => Time::MAX,
-        None => db.ledger.snapshot().map_err(read_error)?,
+        None if shards.len() == 1 && reading == Reading::Now => ReadAt::Latest,
+        None => ReadAt::AsOf(db.ledger.snapshot().map_err(read_error)?),
     };
     let direction = key_direction(select);
     let questions = shards.into_iter().map(|(shard, accesses)| {
@@ -603,7 +612,7 @@ fn key_direction(select: &Select) -> Option<Direction> {
 /// Scans for the simulation, which doesn't speak SQL. They return all columns.
 #[cfg(test)]
 impl Scan {
-    fn all_columns(table: Arc<Table>, access: Access, at: Time) -> Self {
+    fn all_columns(table: Arc<Table>, access: Access, at: ReadAt) -> Self {
         let output = (0..table.columns.len()).map(Expr::Column);
         let select = Select {
             output: output.collect(),
@@ -635,7 +644,7 @@ impl Scan {
         number: crate::numbers::TableNumber,
         columns: usize,
         direction: Option<Direction>,
-        at: Time,
+        at: ReadAt,
     ) -> Self {
         let table = Arc::new(Table::of_numbers(number, columns));
         Self {
@@ -654,10 +663,10 @@ impl Scan {
     }
 
     pub fn scope(&self) -> Scope {
-        match self.accesses.as_slice() {
-            _ if self.at != Time::MAX => Scope::Snapshot(self.at),
-            [Access::Row(key)] => Scope::Row(key.clone()),
-            _ => Scope::All,
+        match (self.at, self.accesses.as_slice()) {
+            (ReadAt::AsOf(time), _) => Scope::Snapshot(time),
+            (ReadAt::Latest, [Access::Row(key)]) => Scope::Row(key.clone()),
+            (ReadAt::Latest, _) => Scope::All,
         }
     }
 }
@@ -702,17 +711,18 @@ impl Running {
     pub fn run(&mut self, state: &State, pace: &Pace) -> Option<Result<PartResult, SqlError>> {
         let whole = Pace::to_the_end();
         let pace = if self.scan.is_whole { &whole } else { pace };
-        let at = match self.scan.at {
-            Time::MAX => state.latest_time(match self.scan.accesses.as_slice() {
+        let time = match self.scan.at {
+            ReadAt::AsOf(time) => time,
+            ReadAt::Latest => state.latest_time(match self.scan.accesses.as_slice() {
                 [Access::Row(key)] => Some(key),
                 _ => None,
             }),
-            at => at,
         };
-        match self.step(state, at, pace) {
-            // What was read has no time, so later rows may not fit to it.
-            Ok(false) if self.scan.at == Time::MAX => Some(Err(took_too_long())),
-            Ok(false) => None,
+        match self.step(state, time, pace) {
+            Ok(false) => match self.scan.at {
+                ReadAt::Latest => Some(Err(took_too_long())),
+                ReadAt::AsOf(_) => None,
+            },
             Ok(true) => self.part.take().map(|part| Ok(part.finish())),
             Err(e) => Some(Err(e)),
         }
