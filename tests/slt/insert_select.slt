@@ -1,0 +1,256 @@
+# INSERT … SELECT
+
+statement ok
+CREATE TABLE a (id int PRIMARY KEY, name text, n bigint DEFAULT 7, day date)
+
+statement ok
+CREATE TABLE b (id int PRIMARY KEY, name varchar(5) NOT NULL, n smallint CHECK (n < 100), price numeric(10, 2))
+
+statement ok
+INSERT INTO a VALUES (1, 'one', 1, '2026-01-01'), (2, 'two', 2, NULL), (3, 'three', 3, '2026-01-03'), (4, NULL, 4, NULL)
+
+statement count 3
+INSERT INTO b SELECT id, name, n, n / 3.0 FROM a WHERE name IS NOT NULL
+
+query ?
+SELECT * FROM b ORDER BY id
+----
+1 one 1 0.33
+2 two 2 0.67
+3 three 3 1.00
+
+query ?
+INSERT INTO a (day, id) SELECT max(day), max(id) + 1 FROM a RETURNING *
+----
+5 NULL 7 2026-01-03
+
+query ?
+INSERT INTO a SELECT id + 10, name FROM a WHERE id < 3 ORDER BY 1 RETURNING id, name, n, day
+----
+11 one 7 NULL
+12 two 7 NULL
+
+query ?
+INSERT INTO a (id) SELECT id + 20 FROM a WHERE id < 0 RETURNING *
+----
+
+statement count 0
+INSERT INTO a (id) SELECT id + 20 FROM a WHERE id < 0
+
+query ?
+INSERT INTO a (SELECT id + 20, name, n, day FROM a WHERE id = 1) RETURNING *
+----
+21 one 1 2026-01-01
+
+# Its own rows aren't there yet.
+
+statement count 8
+INSERT INTO a (id, n) SELECT id + 100, n FROM a
+
+query ?
+SELECT count(*), sum(id), sum(n) FROM a
+----
+16 918 64
+
+# Literals take the type of their column.
+
+query ?
+INSERT INTO a SELECT 50, 'x', '8', '2026-05-05' RETURNING *
+----
+50 x 8 2026-05-05
+
+query ?
+INSERT INTO a (day, id, n) SELECT '2026-05-06', '51', NULL RETURNING *
+----
+51 NULL NULL 2026-05-06
+
+query ?
+INSERT INTO a SELECT 52, 'only once' WHERE NOT EXISTS (SELECT 1 FROM a WHERE name = 'only once') RETURNING id
+----
+52
+
+query ?
+INSERT INTO a SELECT 53, 'only once' WHERE NOT EXISTS (SELECT 1 FROM a WHERE name = 'only once') RETURNING id
+----
+
+statement error (22P02)
+INSERT INTO a SELECT 54, 'x', 'eight'
+
+statement error (42804)
+INSERT INTO a SELECT 54, 'x', name FROM a
+
+statement error (42804)
+INSERT INTO a SELECT x.a, x.b, x.c FROM (SELECT 54 AS a, 'x' AS b, '8' AS c) x
+
+query ?
+INSERT INTO a SELECT 54, 5, 6.5 RETURNING *
+----
+54 5 7 NULL
+
+# Too many or too few
+
+statement error (42601)
+INSERT INTO a SELECT 1, 'x', 1, NULL, 5
+
+statement error (42601)
+INSERT INTO a (id, name) SELECT 60
+
+statement error (42601)
+INSERT INTO a (id) SELECT 60, 'x'
+
+query ?
+INSERT INTO a SELECT 60 RETURNING *
+----
+60 NULL 7 NULL
+
+# Rows that aren't allowed
+
+statement error (23505)
+INSERT INTO a SELECT 1
+
+statement error (23505)
+INSERT INTO a SELECT 61 FROM a
+
+statement error (23502)
+INSERT INTO b SELECT 10, NULL
+
+statement error (22001)
+INSERT INTO b SELECT 10, 'too long'
+
+statement error (23514)
+INSERT INTO b SELECT 10, 'x', 100
+
+statement error (22003)
+INSERT INTO b SELECT 10, 'x', 100000
+
+statement error (23505)
+INSERT INTO b (id, name) SELECT id, name FROM a WHERE id = 2
+
+statement error (22012)
+INSERT INTO a SELECT 1 / (id - 1) FROM a
+
+statement error (42703)
+INSERT INTO a SELECT nobody FROM a
+
+query ?
+SELECT count(*) FROM a
+----
+21
+
+query ?
+SELECT count(*) FROM b
+----
+3
+
+# ON CONFLICT
+
+statement count 2
+INSERT INTO b SELECT id, 'new', 5 FROM a WHERE id < 6 ON CONFLICT DO NOTHING
+
+statement count 5
+INSERT INTO b SELECT id, 'again', n FROM a WHERE id < 6 ON CONFLICT (id) DO UPDATE SET name = excluded.name, n = b.n + excluded.n
+
+query ?
+SELECT * FROM b ORDER BY id
+----
+1 again 2 0.33
+2 again 4 0.67
+3 again 6 1.00
+4 again 9 NULL
+5 again 12 NULL
+
+query ?
+INSERT INTO b SELECT id, 'x', 90 FROM a WHERE id < 13 ORDER BY id ON CONFLICT (id) DO UPDATE SET name = 'c' WHERE b.id = (SELECT min(id) FROM a) RETURNING id, name, (SELECT count(*) FROM b)
+----
+1 c 5
+11 x 5
+12 x 5
+
+statement error (21000)
+INSERT INTO b SELECT 1, 'x' FROM a WHERE id < 3 ON CONFLICT (id) DO UPDATE SET name = 'y'
+
+# Sorted, grouped and joined
+
+query ?
+INSERT INTO a (id, n) SELECT id + 200, id FROM b ORDER BY id DESC LIMIT 2 RETURNING id, n
+----
+212 12
+211 11
+
+query ?
+INSERT INTO a (id, n, name) SELECT 300 + n % 2, sum(id), min(name) FROM b GROUP BY n % 2 HAVING count(*) > 1 ORDER BY 1 RETURNING *
+----
+300 again 34 NULL
+
+query ?
+INSERT INTO a (id, name) SELECT a.id + 400, b.name FROM a JOIN b USING (id) WHERE a.id < 4 ORDER BY 1 RETURNING id, name
+----
+401 c
+402 again
+403 again
+
+query ?
+INSERT INTO a (id, n) SELECT id + 500, (SELECT count(*) FROM b WHERE b.id < a.id) FROM a WHERE id < 5 ORDER BY 1 RETURNING id, n
+----
+501 0
+502 1
+503 2
+504 3
+
+# In a transaction
+
+statement ok
+BEGIN
+
+statement ok
+UPDATE a SET n = n + 1 WHERE id = 1
+
+statement ok
+INSERT INTO a (id, n) VALUES (600, 60)
+
+query ?
+INSERT INTO a (id, n) SELECT id + 1000, n FROM a WHERE id IN (1, 600) ORDER BY 1 RETURNING id, n
+----
+1001 2
+1600 60
+
+statement ok
+DELETE FROM a WHERE id = 600
+
+statement count 0
+INSERT INTO a (id, n) SELECT 601, n FROM a WHERE id = 600
+
+statement ok
+COMMIT
+
+query ?
+SELECT id, n FROM a WHERE id = 1 OR id >= 600 ORDER BY id
+----
+1 2
+1001 2
+1600 60
+
+# Unique values and references
+
+statement ok
+CREATE TABLE c (id int PRIMARY KEY, a int REFERENCES a, name text UNIQUE)
+
+statement count 3
+INSERT INTO c SELECT id, id, name FROM a WHERE id < 4
+
+statement error (23505)
+INSERT INTO c SELECT id + 10, id, name FROM a WHERE id < 4
+
+statement error (23503)
+INSERT INTO c SELECT id + 10, id + 5000, NULL FROM a WHERE id < 4
+
+statement count 1
+INSERT INTO c SELECT id, id, name FROM a WHERE id < 5 ON CONFLICT (name) DO NOTHING
+
+query ?
+SELECT * FROM c ORDER BY id
+----
+1 1 one
+2 2 two
+3 3 three
+4 4 NULL

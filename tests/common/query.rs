@@ -171,6 +171,10 @@ pub struct Generator<'a> {
     can_look_around: bool,
     /// How many queries this one is in.
     depth: usize,
+    /// The names from `WITH` that it can use. Each has all columns of the table.
+    with: Vec<String>,
+    /// How many of these there were so far.
+    named: usize,
 }
 
 /// How deep expressions are nested.
@@ -192,6 +196,8 @@ impl<'a> Generator<'a> {
             around: Vec::new(),
             can_look_around: true,
             depth: 0,
+            with: Vec::new(),
+            named: 0,
         }
     }
 
@@ -326,8 +332,40 @@ impl<'a> Generator<'a> {
         sql
     }
 
-    fn inner_table(&self) -> String {
-        format!("{} AS q{}", self.table.unwrap(), self.depth)
+    fn inner_table(&mut self) -> String {
+        format!("{} AS q{}", self.any_table(), self.depth)
+    }
+
+    /// The table, or a name from `WITH`.
+    fn any_table(&mut self) -> String {
+        match self.with.is_empty() || self.rng.one_in(3) {
+            true => self.table.unwrap().into(),
+            false => self.rng.pick(&self.with),
+        }
+    }
+
+    /// Puts a `WITH` before a query once in a while.
+    fn with(&mut self, make: impl FnOnce(&mut Self) -> String) -> String {
+        let count = self.with.len();
+        let mut names = Vec::new();
+        if self.table.is_some() && self.rng.one_in(5) {
+            for _ in 0..1 + self.rng.below(2) {
+                let query = self.all_columns();
+                let hint = self
+                    .rng
+                    .pick(&["", "", "MATERIALIZED ", "NOT MATERIALIZED "]);
+                let name = format!("c{}", self.named);
+                self.named += 1;
+                names.push(format!("{name} AS {hint}{query}"));
+                self.with.push(name);
+            }
+        }
+        let sql = make(self);
+        self.with.truncate(count);
+        match names.is_empty() {
+            true => sql,
+            false => format!("WITH {} {sql}", names.join(", ")),
+        }
     }
 
     /// Makes a query within another one, which can use the columns of that one.
@@ -350,7 +388,7 @@ impl<'a> Generator<'a> {
         self.depth += 1;
         let joined = std::mem::replace(&mut self.joined, 1);
         let name = std::mem::replace(&mut self.name, format!("q{}", self.depth));
-        let sql = make(self);
+        let sql = self.with(make);
         self.name = name;
         self.joined = joined;
         self.depth -= 1;
@@ -405,10 +443,14 @@ impl<'a> Generator<'a> {
 
     /// The table, or a query that has all of its columns.
     fn source(&mut self) -> String {
-        let table = self.table.unwrap();
         if !self.rng.one_in(6) {
-            return table.into();
+            return self.any_table();
         }
+        self.all_columns()
+    }
+
+    /// A query that has all columns of the table.
+    fn all_columns(&mut self) -> String {
         self.within_from(|g| {
             let rows = g.inner_rows();
             match g.rng.below(3) {
@@ -805,7 +847,8 @@ impl<'a> Generator<'a> {
         let table = self.table.unwrap();
         self.joined = 1;
         self.name = table.into();
-        let mut sql = match self.rng.below(5) {
+        let mut sql = match self.rng.below(6) {
+            5 => return self.copy(table, alone),
             0 => {
                 let k = self.rng.below(ROWS + 10);
                 let row = random_row(self.rng, k);
@@ -840,6 +883,32 @@ impl<'a> Generator<'a> {
         self.finish(sql, true)
     }
 
+    /// Inserts rows that a query has found.
+    fn copy(&mut self, table: &str, alone: bool) -> Query {
+        let source = self.source();
+        self.name = "t".into();
+        let mut output = vec![format!("k + {}", self.rng.pick(&[1, 20, 60]))];
+        for ty in TYPES {
+            output.push(match self.rng.one_in(3) {
+                true => self.expression(ty, 2),
+                false => ty.column().into(),
+            });
+        }
+        let k = self.rng.below(ROWS);
+        let filter = self.filter();
+        let sql = format!(
+            "INSERT INTO {table} AS t0 SELECT {} FROM {source} AS t WHERE {filter} AND k BETWEEN {k} AND {}",
+            output.join(", "),
+            k + 5
+        );
+        let end = match self.rng.below(3) {
+            0 if alone => " ON CONFLICT DO NOTHING".into(),
+            1 => self.on_conflict(),
+            _ => String::new(),
+        };
+        self.finish(format!("{sql}{end} RETURNING *"), true)
+    }
+
     /// What comes after `SET`.
     fn assignments(&mut self) -> Vec<String> {
         let mut types = TYPES.to_vec();
@@ -864,6 +933,14 @@ impl<'a> Generator<'a> {
             let other = (k + self.rng.below(ROWS)) % (ROWS + 10);
             rows += &format!(", {}", random_row(self.rng, other));
         }
+        let update = self.on_conflict();
+        let returning = self.rng.pick(&["", " RETURNING *"]);
+        let sql = format!("INSERT INTO {table} AS t0 VALUES {rows}{update}{returning}");
+        self.finish(sql, true)
+    }
+
+    /// Changes the rows that are there. The table has to be called `t0`.
+    fn on_conflict(&mut self) -> String {
         // Its expressions name `t0` and `t1`, so the row that is there has to be one of them.
         self.joined = 2;
         // Poneglyph can't run a subquery for each of these rows.
@@ -876,18 +953,29 @@ impl<'a> Generator<'a> {
             (set, filter)
         });
         let update = format!("{set}{filter}").replace("t1.", "excluded.");
-        let returning = self.rng.pick(&["", " RETURNING *"]);
-        let sql = format!(
-            "INSERT INTO {table} AS t0 VALUES {rows} ON CONFLICT (k) DO UPDATE SET {update}{returning}"
-        );
-        self.finish(sql, true)
+        format!(" ON CONFLICT (k) DO UPDATE SET {update}")
     }
 
     pub fn query(&mut self) -> Query {
-        match self.rng.below(5) {
-            0 => self.plain_query(),
-            1 | 2 => self.groups_query(),
-            _ => self.rows_query(),
+        if self.rng.one_in(5) {
+            return self.plain_query();
+        }
+        self.whole(|g| match g.rng.one_in(2) {
+            true => g.groups_query(),
+            false => g.rows_query(),
+        })
+    }
+
+    /// Puts a `WITH` before a whole statement once in a while.
+    fn whole(&mut self, make: impl FnOnce(&mut Self) -> Query) -> Query {
+        let mut query = None;
+        let sql = self.with(|g| {
+            let made = query.insert(make(g));
+            std::mem::take(&mut made.sql)
+        });
+        Query {
+            sql,
+            ..query.expect("it was just made")
         }
     }
 }
@@ -946,7 +1034,7 @@ pub fn random_transaction(rng: &mut Rng, table: &str) -> Vec<Query> {
         let mut generator = Generator::new(rng, table, Constants::Literals);
         match wants_query {
             true => generator.query(),
-            false => generator.change(count == 1),
+            false => generator.whole(|g| g.change(count == 1)),
         }
     });
     statements.collect()

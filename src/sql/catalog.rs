@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::addition::load_row;
 use super::error::{SqlError, code};
 use super::expr::Expr;
-use super::plan::{self, Derived};
+use super::plan::{self, Derived, Reader};
 use super::value::{Type, Value, out_of_range};
 use crate::numbers::{RowPlace, TableNumber, Time};
 use crate::state;
@@ -25,6 +25,9 @@ pub(crate) enum Relation {
     /// The result of a query in FROM, which the node that got the statement runs.
     #[serde(skip)]
     Query(Arc<Derived>),
+    /// The rows of a query in `WITH`, which it has run before.
+    #[serde(skip)]
+    With(Reader),
 }
 
 /// A table made with `CREATE TABLE`. The shards have its rows.
@@ -369,7 +372,7 @@ impl Relation {
         match self {
             Self::Table(_) => "public",
             Self::Schema(_) => "information_schema",
-            Self::Query(_) => "",
+            Self::Query(_) | Self::With(_) => "",
         }
     }
 
@@ -378,6 +381,7 @@ impl Relation {
             Self::Table(table) => &table.name,
             Self::Schema(table) => table.name,
             Self::Query(query) => &query.name,
+            Self::With(reader) => &reader.of.name,
         }
     }
 
@@ -386,6 +390,7 @@ impl Relation {
             Self::Table(table) => &table.columns,
             Self::Schema(table) => &table.columns,
             Self::Query(query) => &query.columns,
+            Self::With(reader) => &reader.of.columns,
         }
     }
 
@@ -404,7 +409,7 @@ impl Relation {
     /// A name that only this column has.
     pub fn name_of_position(&self, index: usize) -> String {
         match self {
-            Self::Query(_) => format!("{POSITION}{index}"),
+            Self::Query(_) | Self::With(_) => format!("{POSITION}{index}"),
             _ => self.columns()[index].name.clone(),
         }
     }

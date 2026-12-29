@@ -7,8 +7,8 @@ use sqlparser::ast::{self, Expr as Ast, SelectItem, SetExpr, Visit};
 
 use super::from::{plan_from, plan_table, qualified};
 use super::{
-    GroupPlan, Order, OutputColumn, Plan, Select, SelectForUpdate, SortKey, blank_query,
-    unsupported_clause,
+    GroupPlan, Order, OutputColumn, Plan, Select, SelectForUpdate, SortKey, Tables, blank_query,
+    plan_with, unsupported_clause, uses,
 };
 use crate::sql::bind::{
     Around, Binder, Grouping, Item, NamedTable, Scope, Typed, aggregate_kind, column_type, name_of,
@@ -19,35 +19,63 @@ use crate::sql::error::{SqlError, code};
 use crate::sql::expr::Expr;
 use crate::sql::value::Type;
 
+/// Resolves a SELECT. In INSERT, `types` are those of the columns that its values go into. Literals and parameters
+/// take them, as in Postgres, if they have no other.
 pub(super) fn plan_query(
     query: &ast::Query,
-    catalog: &Catalog,
+    tables: &Tables,
     params: &mut Vec<Option<Type>>,
     around: &mut Vec<Around>,
+    types: &[Type],
+) -> Result<Select, SqlError> {
+    let Some(with) = &query.with else {
+        return plan_body(query, tables, params, around, types);
+    };
+    let count = |name: &str| {
+        uses(&query.body, name) + uses(&query.order_by, name) + uses(&query.limit_clause, name)
+    };
+    let (tables, with) = plan_with(with, count, tables, params, around)?;
+    let select = plan_body(query, &tables, params, around, types)?;
+    Ok(Select { with, ..select })
+}
+
+/// Resolves a query without its `WITH`.
+fn plan_body(
+    query: &ast::Query,
+    tables: &Tables,
+    params: &mut Vec<Option<Type>>,
+    around: &mut Vec<Around>,
+    types: &[Type],
 ) -> Result<Select, SqlError> {
     let select = match &*query.body {
         SetExpr::Select(select) => select,
         SetExpr::Query(inner) if inner.locks.is_empty() => {
             // Only parentheses around it.
             let mut understood = blank_query("SELECT 1");
+            understood.with.clone_from(&query.with);
+            if query.with.is_some() && inner.with.is_some() {
+                let message = "multiple WITH clauses not allowed";
+                return Err(SqlError::new(code::SYNTAX, message));
+            }
             understood.body.clone_from(&query.body);
             if understood != *query {
                 return Err(unsupported_clause(query));
             }
-            return plan_query(inner, catalog, params, around);
+            return plan_query(inner, tables, params, around, types);
         }
         SetExpr::Values(_) => return Err(SqlError::unsupported("VALUES outside INSERT")),
         SetExpr::SetOperation { op, .. } => return Err(SqlError::unsupported(op)),
+        SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) => {
+            return Err(SqlError::unsupported("INSERT, UPDATE or DELETE in WITH"));
+        }
         _ => return Err(unsupported_clause(query)),
     };
-    if query.with.is_some() {
-        return Err(SqlError::unsupported("WITH"));
-    }
     // ALL is what happens without DISTINCT.
     if !matches!(select.distinct, None | Some(ast::Distinct::All)) {
         return Err(SqlError::unsupported("SELECT DISTINCT").hint("Use GROUP BY."));
     }
     let mut understood = blank_query("SELECT 1");
+    understood.with.clone_from(&query.with);
     understood.order_by.clone_from(&query.order_by);
     understood.limit_clause.clone_from(&query.limit_clause);
     understood.locks.clone_from(&query.locks); // For `plan_for_update`.
@@ -63,8 +91,8 @@ pub(super) fn plan_query(
         return Err(unsupported_clause(query));
     }
 
-    let mut binder = Binder::new(params, around, Scope::default(), Some(catalog));
-    let (tables, joined) = plan_from(&select.from, catalog, &mut binder)?;
+    let mut binder = Binder::new(params, around, Scope::default(), Some(tables));
+    let (tables, joined) = plan_from(&select.from, tables, &mut binder)?;
     let filter = select.selection.as_ref();
     let filter = filter
         .map(|e| binder.bind_condition(e, "WHERE"))
@@ -114,8 +142,10 @@ pub(super) fn plan_query(
     let mut output = Vec::new();
     let mut columns = Vec::new();
     for (e, name) in &items {
-        let (expr, ty) = binder.bind_output(e)?;
-        output.push(expr);
+        let bound = binder.bind(e)?;
+        let ty = bound.ty.or(types.get(output.len()).copied());
+        let ty = ty.unwrap_or(Type::Text);
+        output.push(binder.convert(bound, ty, false)?);
         columns.push(OutputColumn {
             name: name.clone(),
             ty,
@@ -196,6 +226,7 @@ pub(super) fn plan_query(
     let limit = limit.map(|e| count(e, "LIMIT")).transpose()?;
     let offset = offset.map(|e| count(e, "OFFSET")).transpose()?;
     Ok(Select {
+        with: Vec::new(),
         tables,
         joined,
         filter,
@@ -216,7 +247,8 @@ pub(super) fn plan_for_update(
     catalog: &Catalog,
     params: &mut Vec<Option<Type>>,
 ) -> Result<Plan, SqlError> {
-    let mut rows = plan_query(query, catalog, params, &mut Vec::new())?;
+    let tables = Tables::new(catalog);
+    let mut rows = plan_query(query, &tables, params, &mut Vec::new(), &[])?;
     let refuse = |what: &str| {
         let lock = &query.locks[0].lock_type;
         SqlError::new(
@@ -258,7 +290,7 @@ pub(super) fn plan_for_update(
     let SetExpr::Select(select) = &*query.body else {
         unreachable!("it was planned");
     };
-    let (_, name) = plan_table(&select.from[0].relation, catalog)?;
+    let (_, name) = plan_table(&select.from[0].relation, &tables)?;
     for of in named {
         if split_name(of)? != (None, name.clone()) {
             return Err(not_found(of));

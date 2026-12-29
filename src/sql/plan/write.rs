@@ -1,5 +1,6 @@
 //! INSERT, UPDATE and DELETE.
 
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use sqlparser::ast::{self, Expr as Ast, SelectItem, SetExpr, Statement as Sql};
@@ -7,19 +8,20 @@ use sqlparser::ast::{self, Expr as Ast, SelectItem, SetExpr, Statement as Sql};
 use super::from::plan_table;
 use super::parse::parse;
 use super::query::expand_wildcards;
+use super::subquery::plan_source;
 use super::{
-    Change, Conflict, Insert, MAX_CHANGED, OnConflict, OutputColumn, Returning, Select,
-    blank_query, unsupported_clause,
+    Change, Conflict, Derived, Insert, MAX_CHANGED, OnConflict, OutputColumn, Returning, Select,
+    Tables, blank_query, unsupported_clause,
 };
-use crate::sql::bind::{Binder, Scope, name_of, split_name};
-use crate::sql::catalog::{Catalog, Column, Default, Relation, Table};
+use crate::sql::bind::{Binder, Scope, Typed, name_of, split_name};
+use crate::sql::catalog::{Column, Default, Relation, Table};
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::{Expr, Function};
 use crate::sql::value::{Type, Value};
 
 pub(super) fn plan_insert(
     insert: &ast::Insert,
-    catalog: &Catalog,
+    tables: &Tables,
     params: &mut Vec<Option<Type>>,
 ) -> Result<Insert, SqlError> {
     let mut understood = match parse("INSERT INTO t VALUES (1)").map(|mut s| s.pop()) {
@@ -39,7 +41,7 @@ pub(super) fn plan_insert(
         return Err(unsupported_clause(insert));
     };
     let (schema, name) = split_name(name)?;
-    let Relation::Table(table) = catalog.find(schema.as_deref(), &name)? else {
+    let Relation::Table(table) = tables.catalog.find(schema.as_deref(), &name)? else {
         let message = format!("cannot insert into \"{name}\"");
         return Err(SqlError::new(code::UNSUPPORTED, message));
     };
@@ -72,40 +74,57 @@ pub(super) fn plan_insert(
     }
 
     let Some(source) = &insert.source else {
-        return Err(SqlError::unsupported("INSERT without VALUES"));
+        return Err(SqlError::unsupported("INSERT … DEFAULT VALUES"));
     };
-    let SetExpr::Values(values) = &*source.body else {
-        return Err(SqlError::unsupported("INSERT … SELECT"));
+    let check_count = |count: usize| {
+        let more = match count.cmp(&targets.len()) {
+            Ordering::Greater => "expressions than target columns",
+            Ordering::Less if !all_columns => "target columns than expressions",
+            _ => return Ok(()),
+        };
+        let message = format!("INSERT has more {more}");
+        Err(SqlError::new(code::SYNTAX, message))
     };
-    let mut blank = blank_query("VALUES (1)");
-    blank.body.clone_from(&source.body);
-    if blank != **source {
-        return Err(unsupported_clause(insert));
-    }
     let mut around = Vec::new();
-    let mut binder = Binder::new(params, &mut around, Scope::default(), Some(catalog));
-    let mut rows = Vec::new();
-    for values in &values.rows {
-        let values = &values.content;
-        if values.len() > targets.len() || values.len() < targets.len() && !all_columns {
-            let more = if values.len() > targets.len() {
-                "expressions than target columns"
-            } else {
-                "target columns than expressions"
-            };
-            return Err(SqlError::new(
-                code::SYNTAX,
-                format!("INSERT has more {more}"),
-            ));
+    let mut binder = Binder::new(params, &mut around, Scope::default(), Some(tables));
+    let defaults: Vec<Expr> = table.columns.iter().map(default_value).collect();
+    let mut query = Select::nothing();
+    let mut rows = None;
+    if let SetExpr::Values(values) = &*source.body {
+        let mut blank = blank_query("VALUES (1)");
+        blank.body.clone_from(&source.body);
+        if blank != **source {
+            return Err(unsupported_clause(insert));
         }
-        let mut row: Vec<Expr> = table.columns.iter().map(default_value).collect();
-        for (value, index) in values.iter().zip(&targets) {
-            if is_default(value) {
-                continue;
+        let rows = rows.insert(Vec::new());
+        for values in &values.rows {
+            let values = &values.content;
+            check_count(values.len())?;
+            let mut row = defaults.clone();
+            for (value, index) in values.iter().zip(&targets) {
+                if is_default(value) {
+                    continue;
+                }
+                row[*index] = bind_new_value(&mut binder, value, &table.columns[*index])?;
             }
-            row[*index] = bind_new_value(&mut binder, value, &table.columns[*index])?;
+            rows.push(row);
         }
-        rows.push(row);
+    } else {
+        let types: Vec<_> = targets.iter().map(|i| table.columns[*i].ty).collect();
+        let source = plan_source(source, tables, binder.params, binder.around, &types)?;
+        check_count(source.columns.len())?;
+        query.output = defaults;
+        for (position, (from, index)) in source.columns.iter().zip(&targets).enumerate() {
+            let value = Typed {
+                expr: Expr::Column(position),
+                ty: Some(from.ty),
+            };
+            query.output[*index] = convert_new_value(&mut binder, value, &table.columns[*index])?;
+        }
+        // With more, the commit would be refused anyway.
+        query.limit = Some(Expr::Const(Value::Int(MAX_CHANGED as i64 + 1)));
+        let source = Derived::new(name.clone(), source, Vec::new())?;
+        query.tables = vec![Relation::Query(Arc::new(source))];
     }
 
     let on_conflict = match &insert.on {
@@ -172,12 +191,13 @@ pub(super) fn plan_insert(
             Some(returning)
         }
     };
+    query.subqueries = binder.subqueries;
     Ok(Insert {
         table,
-        rows,
+        values: rows,
+        query,
         on_conflict,
         returning,
-        subqueries: binder.subqueries,
     })
 }
 
@@ -262,6 +282,10 @@ fn plan_returning(items: &[SelectItem], binder: &mut Binder) -> Result<Returning
 /// Resolves an expression whose value goes into a column.
 fn bind_new_value(binder: &mut Binder, value: &Ast, column: &Column) -> Result<Expr, SqlError> {
     let bound = binder.bind(value)?;
+    convert_new_value(binder, bound, column)
+}
+
+fn convert_new_value(binder: &mut Binder, bound: Typed, column: &Column) -> Result<Expr, SqlError> {
     binder.convert(bound, column.ty, true).map_err(|mut e| {
         if e.code == code::TYPE_MISMATCH {
             e.message = format!("column \"{}\": {}", column.name, e.message);
@@ -272,7 +296,7 @@ fn bind_new_value(binder: &mut Binder, value: &Ast, column: &Column) -> Result<E
 
 pub(super) fn plan_update(
     update: &ast::Update,
-    catalog: &Catalog,
+    tables: &Tables,
     params: &mut Vec<Option<Type>>,
 ) -> Result<Change, SqlError> {
     let mut understood = match parse("UPDATE t SET a = 1").map(|mut s| s.pop()) {
@@ -291,12 +315,12 @@ pub(super) fn plan_update(
     }
     let set = Some(update.assignments.as_slice());
     let (condition, returning) = (update.selection.as_ref(), update.returning.as_deref());
-    plan_change(&update.table, set, condition, returning, catalog, params)
+    plan_change(&update.table, set, condition, returning, tables, params)
 }
 
 pub(super) fn plan_delete(
     delete: &ast::Delete,
-    catalog: &Catalog,
+    tables: &Tables,
     params: &mut Vec<Option<Type>>,
 ) -> Result<Change, SqlError> {
     let mut understood = match parse("DELETE FROM t").map(|mut s| s.pop()) {
@@ -319,7 +343,7 @@ pub(super) fn plan_delete(
         return Err(unsupported_clause(delete));
     };
     let (condition, returning) = (delete.selection.as_ref(), delete.returning.as_deref());
-    plan_change(from, None, condition, returning, catalog, params)
+    plan_change(from, None, condition, returning, tables, params)
 }
 
 /// Resolves an UPDATE, or a DELETE if there is nothing to set.
@@ -328,19 +352,19 @@ fn plan_change(
     set: Option<&[ast::Assignment]>,
     condition: Option<&Ast>,
     returning: Option<&[SelectItem]>,
-    catalog: &Catalog,
+    tables: &Tables,
     params: &mut Vec<Option<Type>>,
 ) -> Result<Change, SqlError> {
     if !from.joins.is_empty() {
         return Err(unsupported_clause(from));
     }
-    let (relation, name) = plan_table(&from.relation, catalog)?;
+    let (relation, name) = plan_table(&from.relation, &Tables::new(tables.catalog))?;
     let Relation::Table(table) = relation else {
         let message = format!("cannot change \"{}\"", relation.name());
         return Err(SqlError::new(code::UNSUPPORTED, message));
     };
     let mut around = Vec::new();
-    let mut binder = Binder::new(params, &mut around, Scope::of(&name, &table), Some(catalog));
+    let mut binder = Binder::new(params, &mut around, Scope::of(&name, &table), Some(tables));
     let count = table.columns.len();
     let mut output: Vec<Expr> = (0..=count).map(Expr::Column).collect();
     let set = set.map(|assignments| bind_assignments(&mut binder, &table, assignments));
@@ -353,6 +377,7 @@ fn plan_change(
     Ok(Change {
         table: table.clone(),
         rows: Select {
+            with: Vec::new(),
             tables: vec![Relation::Table(table)],
             joined: None,
             filter,

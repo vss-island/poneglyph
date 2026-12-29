@@ -628,6 +628,7 @@ impl<'a> Join<'a> {
             limit: None,
             offset: None,
             subqueries: Vec::new(),
+            with: Vec::new(),
         };
         // One more shows that there are too many.
         let needed = Some(MAX_ROWS + 1);

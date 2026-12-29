@@ -1,7 +1,9 @@
 //! Runs the subqueries of a statement and puts their results together.
 
+use std::collections::VecDeque;
+
 use super::*;
-use crate::sql::plan::{Subquery, SubqueryKind};
+use crate::sql::plan::{Kept, SubqueryKind, With};
 
 /// The results of all subqueries of a query.
 #[derive(Default)]
@@ -93,25 +95,52 @@ impl ValueSet {
     }
 }
 
-/// Runs the subqueries of a statement that isn't a SELECT itself. All of them see the same moment.
-pub(in crate::sql) fn answer(
+/// Runs the queries in the `WITH` of a query, and puts in their rows. Those that need something that isn't known
+/// yet stay in it.
+pub(super) fn run_with(
     db: &Database,
-    subqueries: &[Subquery],
-    params: &[Value],
-    now: &Value,
+    select: &mut Select,
     own: &OwnRows,
-) -> Result<Answers, SqlError> {
-    if subqueries.is_empty() {
-        return Ok(Answers::default());
-    }
-    try_readings(db, Kind::AsOfOneTime, |reading| {
-        let mut select = Select {
-            subqueries: subqueries.to_vec(),
-            ..Select::nothing()
+    reading: Reading,
+) -> Result<(), SqlError> {
+    let mut rest = VecDeque::from(std::mem::take(&mut select.with));
+    while let Some(With {
+        result,
+        select: mut query,
+    }) = rest.pop_front()
+    {
+        // It can also read one before it that has to wait.
+        if query.needs_outer() || query.waits_for_with() {
+            select.with.push(With {
+                result,
+                select: query,
+            });
+            continue;
+        }
+        let output = run_filled(db, query, None, Some(&db.join_memory), own, reading);
+        let kept = match output {
+            Ok(mut output) => {
+                if let Some(memory) = &mut output.memory {
+                    memory.shrink_to(usize::MAX);
+                }
+                Kept {
+                    rows: Ok(output.rows),
+                    _memory: output.memory,
+                }
+            }
+            Err(e) if is_of_values(&e) => Kept {
+                rows: Err(e),
+                _memory: None,
+            },
+            Err(e) => return Err(e),
         };
-        select.fill(params, now);
-        answer_alone(db, &mut select, own, reading)
-    })
+        let kept = Arc::new(kept);
+        select.fill_with(&result, &kept);
+        for later in &mut rest {
+            later.select.fill_with(&result, &kept);
+        }
+    }
+    Ok(())
 }
 
 /// Runs the subqueries of a query that don't depend on its rows, and puts in their results. The others stay in
@@ -128,7 +157,7 @@ pub(super) fn answer_alone(
         numbers.push(select.subqueries.len());
         // A value of the row around `select` may not be known yet either.
         let is_unknown = |e: &Expr| e.has(|e| matches!(e, Expr::Column(_) | Expr::Outer(_)));
-        if query.args.iter().any(is_unknown) {
+        if query.args.iter().any(is_unknown) || query.select.waits_for_with() {
             select.subqueries.push(query);
             answers.list.push(None);
             continue;

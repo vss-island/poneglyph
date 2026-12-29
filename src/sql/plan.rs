@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use sqlparser::ast::{self, Statement as Sql};
+use sqlparser::ast::{self, SetExpr, Statement as Sql};
 
 pub(crate) use alter::{AlterPlan, Altered, Constraint, Unchecked};
 use alter::{plan_alter_index, plan_alter_table};
@@ -25,6 +25,8 @@ pub(crate) use reference::NewReference;
 use settings::{no_setting, plan_set, setting, transaction_modes};
 pub(super) use subquery::plan_subquery;
 pub(crate) use subquery::{Derived, Subquery, SubqueryKind};
+pub(crate) use with::{Kept, Reader, Tables, With};
+use with::{plan_with, uses};
 use write::{plan_delete, plan_insert, plan_update};
 
 use super::bind::{Aggregate, name_of, split_name};
@@ -46,6 +48,7 @@ mod query;
 mod reference;
 mod settings;
 mod subquery;
+mod with;
 mod write;
 
 #[derive(Clone, Debug)]
@@ -100,6 +103,9 @@ pub struct OutputColumn {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Select {
+    /// The queries that run before this one and those within it. Each can read those before it.
+    #[serde(skip)]
+    pub with: Vec<With>,
     /// The tables in FROM. Their columns are numbered one after another.
     pub tables: Vec<Relation>,
     /// How the tables are joined, if there are several.
@@ -162,11 +168,13 @@ pub(crate) enum SortKey {
 #[derive(Clone, Debug)]
 pub(crate) struct Insert {
     pub table: Arc<Table>,
-    /// One expression for each column of the table.
-    pub rows: Vec<Vec<Expr>>,
+    /// The rows of `VALUES`, with one expression for each column of the table. `None` for `INSERT … SELECT`.
+    pub values: Option<Vec<Vec<Expr>>>,
+    /// The query of `INSERT … SELECT`, whose output has all columns of the table. Without one, it is empty. It also has
+    /// the `WITH` and the subqueries of the rest of the statement.
+    pub query: Select,
     pub on_conflict: OnConflict,
     pub returning: Option<Returning>,
-    pub subqueries: Vec<Subquery>,
 }
 
 /// What happens to a new row whose key is there already.
@@ -255,24 +263,28 @@ pub(crate) fn plan(
         return Err(e);
     }
     match sql {
-        Sql::Query(query) if query.locks.is_empty() => Ok(Plan::Select(Arc::new(plan_query(
-            query,
-            catalog,
-            params,
-            &mut Vec::new(),
-        )?))),
-        Sql::Query(query) => plan_for_update(query, catalog, params),
-        Sql::Insert(insert) => Ok(Plan::Insert(Arc::new(plan_insert(
-            insert, catalog, params,
-        )?))),
+        Sql::Query(query) => match &*query.body {
+            SetExpr::Insert(change) | SetExpr::Update(change) | SetExpr::Delete(change) => {
+                let mut blank = blank_query("SELECT 1");
+                blank.with.clone_from(&query.with);
+                blank.body.clone_from(&query.body);
+                match &query.with {
+                    Some(with) if blank == **query => {
+                        plan_write(change, Some(with), catalog, params)
+                    }
+                    _ => Err(unsupported_clause(query)),
+                }
+            }
+            _ if query.locks.is_empty() => {
+                let tables = Tables::new(catalog);
+                let select = plan_query(query, &tables, params, &mut Vec::new(), &[])?;
+                Ok(Plan::Select(Arc::new(select)))
+            }
+            _ => plan_for_update(query, catalog, params),
+        },
+        Sql::Insert(_) | Sql::Update(_) | Sql::Delete(_) => plan_write(sql, None, catalog, params),
         Sql::CreateTable(create) => plan_create_table(create),
         Sql::CreateIndex(create) => plan_create_index(create),
-        Sql::Update(update) => Ok(Plan::Change(Arc::new(plan_update(
-            update, catalog, params,
-        )?))),
-        Sql::Delete(delete) => Ok(Plan::Change(Arc::new(plan_delete(
-            delete, catalog, params,
-        )?))),
         Sql::Truncate { .. } => Err(SqlError::unsupported("TRUNCATE").hint("Use DELETE.")),
         Sql::Drop { .. } => plan_drop(sql),
         Sql::AlterTable(alter) => plan_alter_table(alter),
@@ -332,6 +344,33 @@ pub(crate) fn plan(
             Err(SqlError::unsupported(words.join(" ")))
         }
     }
+}
+
+/// Resolves an INSERT, UPDATE or DELETE, maybe with a `WITH` before it.
+fn plan_write(
+    sql: &Sql,
+    with: Option<&ast::With>,
+    catalog: &Catalog,
+    params: &mut Vec<Option<Type>>,
+) -> Result<Plan, SqlError> {
+    let mut tables = Tables::new(catalog);
+    let mut kept = Vec::new();
+    if let Some(with) = with {
+        let count = |name: &str| uses(sql, name);
+        (tables, kept) = plan_with(with, count, &tables, params, &mut Vec::new())?;
+    }
+    let mut change = match sql {
+        Sql::Insert(insert) => {
+            let mut insert = plan_insert(insert, &tables, params)?;
+            insert.query.with = kept;
+            return Ok(Plan::Insert(Arc::new(insert)));
+        }
+        Sql::Update(update) => plan_update(update, &tables, params)?,
+        Sql::Delete(delete) => plan_delete(delete, &tables, params)?,
+        _ => return Err(unsupported_clause(sql)),
+    };
+    change.rows.with = kept;
+    Ok(Plan::Change(Arc::new(change)))
 }
 
 /// Parses a statement to fill with the parts that are understood.

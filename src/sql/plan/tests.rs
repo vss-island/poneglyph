@@ -229,7 +229,9 @@ fn what_is_not_understood_is_refused() {
     for sql in [
         "SELECT DISTINCT id FROM items",
         "SELECT id FROM items UNION SELECT 1",
-        "WITH a AS (SELECT 1) SELECT 1",
+        "WITH RECURSIVE a AS (SELECT 1) SELECT 1",
+        "WITH a AS (DELETE FROM items RETURNING id) SELECT id FROM a",
+        "WITH a AS (SELECT 1) SELECT 1 FETCH FIRST 1 ROW ONLY",
         "SELECT id FROM items FOR UPDATE NOWAIT",
         "SELECT id FROM items FETCH FIRST 1 ROW ONLY",
         "SELECT id FROM items TABLESAMPLE SYSTEM (1)",
@@ -244,10 +246,12 @@ fn what_is_not_understood_is_refused() {
         "SELECT id FROM items NATURAL JOIN sales",
         "SELECT 1 FROM items i (a)",
         "VALUES (1)",
-        "INSERT INTO items SELECT 1",
+        "INSERT INTO items SELECT 1 UNION SELECT 2",
+        "INSERT INTO items SELECT id FROM items FOR UPDATE",
         "INSERT INTO items DEFAULT VALUES",
         "INSERT INTO items VALUES (1) ON CONFLICT ON CONSTRAINT items_pkey DO UPDATE SET stock = 1",
-        "WITH a AS (SELECT 1) INSERT INTO items VALUES (1)",
+        "WITH RECURSIVE a AS (SELECT 1) INSERT INTO items VALUES (1)",
+        "WITH a AS (SELECT 1) DELETE FROM items USING a",
         "UPDATE items SET stock = 1 FROM sales",
         "UPDATE items SET (stock, id) = (1, 2)",
         "UPDATE items SET items.stock = 1",
@@ -360,13 +364,13 @@ fn an_insert_fills_in_the_other_columns() {
     let int = |n| Expr::Const(Value::Int(n));
     let new = insert("INSERT INTO items (stock, id) VALUES (5, 1), (6, 2)", &shop);
     assert_eq!(
-        new.rows,
+        new.values.unwrap(),
         [1, 2].map(|id| vec![int(id), null.clone(), null.clone(), int(id + 4)])
     );
     let new = insert("INSERT INTO people (name) VALUES (DEFAULT)", &shop);
     let call = |f| Expr::Call(f, Vec::new());
     assert_eq!(
-        new.rows,
+        new.values.unwrap(),
         [vec![
             call(Function::UuidV7),
             null,
@@ -376,7 +380,10 @@ fn an_insert_fills_in_the_other_columns() {
     );
     // Without a list of columns, the last ones can be left out.
     assert_eq!(
-        insert("INSERT INTO items VALUES (1)", &shop).rows[0].len(),
+        insert("INSERT INTO items VALUES (1)", &shop)
+            .values
+            .unwrap()[0]
+            .len(),
         4
     );
     for (sql, code) in [
@@ -769,6 +776,123 @@ fn conditions_go_into_a_query_only_if_that_changes_nothing() {
             }
         }
         assert_eq!(count, inside, "{sql}");
+    }
+}
+
+/// Only those that are read once become a part of what reads them.
+#[test]
+fn a_query_with_a_name_runs_once_if_it_has_to() {
+    for (sql, once) in [
+        ("WITH a AS (SELECT id FROM items) SELECT id FROM a", false),
+        (
+            "WITH a AS (SELECT id FROM items) SELECT 1 FROM a, a b",
+            true,
+        ),
+        (
+            "WITH a AS (SELECT id FROM items) SELECT 1 FROM a WHERE id = (SELECT max(id) FROM a)",
+            true,
+        ),
+        (
+            "WITH a AS (SELECT id FROM items) SELECT 1 FROM a ORDER BY (SELECT max(id) FROM a)",
+            true,
+        ),
+        (
+            "WITH a AS (SELECT id FROM items) SELECT 1 FROM a LIMIT (SELECT max(id) FROM a)",
+            true,
+        ),
+        (
+            "WITH a AS (SELECT id FROM items), b AS (SELECT id FROM a) SELECT 1 FROM a, b",
+            true,
+        ),
+        ("WITH a AS (SELECT id FROM items) SELECT 1", false),
+        (
+            "WITH items AS (SELECT id FROM items) SELECT 1 FROM items",
+            false,
+        ),
+        (
+            "WITH a AS (SELECT id FROM items) SELECT 1 FROM public.items, a",
+            false,
+        ),
+        // Only `a` itself is read, or not even that.
+        (
+            "WITH a AS MATERIALIZED (SELECT id FROM items), b AS (SELECT id FROM a) SELECT 1",
+            false,
+        ),
+        (
+            "WITH a AS (SELECT id FROM items), b AS (SELECT id FROM a) SELECT id FROM a",
+            false,
+        ),
+        // Another query has the same name.
+        (
+            "WITH a AS (SELECT id FROM items) SELECT 1 FROM a WHERE EXISTS (WITH a AS (SELECT 1) SELECT 1 FROM a, a b)",
+            false,
+        ),
+        (
+            "WITH a AS (SELECT id FROM items) SELECT 1 FROM a WHERE EXISTS (WITH a AS (SELECT 1 FROM a) SELECT 1 FROM a)",
+            true,
+        ),
+        (
+            "WITH a AS (SELECT id FROM items) SELECT 1 FROM a WHERE EXISTS (WITH b AS (SELECT 1 FROM a), a AS (SELECT 1) SELECT 1 FROM b)",
+            true,
+        ),
+        (
+            "WITH a AS MATERIALIZED (SELECT id FROM items) SELECT id FROM a",
+            true,
+        ),
+        (
+            "WITH a AS NOT MATERIALIZED (SELECT id FROM items) SELECT id FROM a",
+            false,
+        ),
+        (
+            "WITH a AS (SELECT uuidv7() FROM items) SELECT 1 FROM a",
+            true,
+        ),
+        (
+            "WITH a AS (SELECT id FROM items WHERE id = (SELECT 1 WHERE uuidv4() IS NULL)) SELECT 1 FROM a",
+            true,
+        ),
+    ] {
+        assert_eq!(!select(sql, &shop()).with.is_empty(), once, "{sql}");
+    }
+    // Not too many within each other.
+    for (count, once) in [(7, 0), (8, 1), (16, 1), (17, 2)] {
+        let next = |i| format!(", a{i} AS (SELECT n FROM a{})", i - 1);
+        let names: String = (1..=count).map(next).collect();
+        let sql = format!("WITH a0 AS (SELECT 1 AS n){names} SELECT n FROM a{count}");
+        assert_eq!(select(&sql, &shop()).with.len(), once, "{count}");
+    }
+    let sql = "SELECT (WITH a AS (SELECT items.id) SELECT 1 FROM a) FROM items";
+    assert_eq!(select(sql, &shop()).subqueries[0].select.with.len(), 1);
+}
+
+/// `INSERT … SELECT` gives them to columns, and everything else has no better type than text.
+#[test]
+fn a_parameter_takes_the_type_of_its_column() {
+    for (sql, expected) in [
+        (
+            "INSERT INTO items SELECT $1, $2, $3",
+            vec![Type::Int4, Type::Text, Type::Numeric],
+        ),
+        (
+            "INSERT INTO items (stock, id) SELECT $1, $2 WHERE $2 > 0",
+            vec![Type::Int8, Type::Int4],
+        ),
+        (
+            "INSERT INTO items (stock, id) (SELECT $1, $2)",
+            vec![Type::Int8, Type::Int4],
+        ),
+        (
+            "WITH a AS (SELECT $1 AS a) INSERT INTO items (name, id) SELECT a, $2 FROM a",
+            vec![Type::Text, Type::Int4],
+        ),
+    ] {
+        let mut params = Vec::new();
+        plan_with(sql, &shop(), &mut params).unwrap();
+        assert_eq!(
+            params,
+            expected.into_iter().map(Some).collect::<Vec<_>>(),
+            "{sql}"
+        );
     }
 }
 

@@ -2,10 +2,13 @@
 
 use super::catalog::{Table, encode_row};
 use super::error::SqlError;
-use super::plan::Insert;
+use super::ledger_error;
+use super::memory::{Reserved, size_of_values};
+use super::plan::{Insert, MAX_CHANGED, OnConflict};
 use super::select::subquery::Answers;
 use super::value::Value;
-use crate::types::RowKey;
+use crate::shard::MAX_TRANSACTION;
+use crate::types::{Reject, RowKey};
 use std::sync::Arc;
 
 pub(crate) struct NewRow {
@@ -16,30 +19,62 @@ pub(crate) struct NewRow {
     pub values: Vec<Value>,
 }
 
+/// `found` has the rows of the query of `INSERT … SELECT`. What is kept of the new rows counts in `memory`, unless all
+/// of them have to fit into the transaction.
 pub(crate) fn rows(
     insert: &Insert,
     params: &[Value],
     now: &Value,
+    found: Vec<Vec<Value>>,
     answers: &Answers,
+    memory: &mut Reserved,
 ) -> Result<Vec<NewRow>, SqlError> {
     let table = &insert.table;
+    let too_large = || ledger_error(Reject::TransactionTooLarge.into());
+    // The query stops there, so there may be more.
+    if found.len() > MAX_CHANGED {
+        return Err(too_large());
+    }
+    // With ON CONFLICT, those that are there already may not be written.
+    let writes_all = matches!(insert.on_conflict, OnConflict::Fail);
     let mut rows = Vec::new();
-    for exprs in &insert.rows {
-        let mut values = Vec::new();
-        for expr in exprs {
-            let mut expr = expr.clone();
-            expr.fill(params, now);
-            expr.answer(answers);
-            let value = expr.eval(&|_| unreachable!("VALUES has no columns"))?;
-            let value = table.check(values.len(), value)?;
-            values.push(value);
-        }
+    // What their writes take at least.
+    let mut size = 0;
+    let mut add = |values: Vec<Result<Value, SqlError>>| {
+        let values = values.into_iter().enumerate();
+        let values = values.map(|(index, value)| table.check(index, value?));
+        let values = values.collect::<Result<Vec<_>, _>>()?;
         table.check_row(&values)?;
-        rows.push(NewRow {
+        let row = NewRow {
             key: table.row_key(&values),
             stored: encode_row(&values),
             values,
+        };
+        // A query can find far more than there is memory for.
+        let stored = row.key.key.len() + row.stored.len();
+        size += stored;
+        if !writes_all {
+            memory.grow(size_of::<NewRow>() + stored + size_of_values(&row.values))?;
+        } else if size > MAX_TRANSACTION {
+            return Err(too_large());
+        }
+        rows.push(row);
+        Ok(())
+    };
+    let Some(exprs) = &insert.values else {
+        for row in found {
+            add(row.into_iter().map(Ok).collect())?;
+        }
+        return Ok(rows);
+    };
+    for exprs in exprs {
+        let values = exprs.iter().map(|expr| {
+            let mut expr = expr.clone();
+            expr.fill(params, now);
+            expr.answer(answers);
+            expr.eval(&|_| unreachable!("VALUES has no columns"))
         });
+        add(values.collect())?;
     }
     Ok(rows)
 }

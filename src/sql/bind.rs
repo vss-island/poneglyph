@@ -11,10 +11,10 @@ use sqlparser::ast::{
     FunctionArguments, Ident, ObjectName, TimezoneInfo, UnaryOperator,
 };
 
-use super::catalog::{Catalog, Limit, Relation, Table};
+use super::catalog::{Limit, Relation, Table};
 use super::error::{SqlError, code};
 use super::expr::{ArithOp, CompareOp, Expr, Function};
-use super::plan::{Select, Subquery, SubqueryKind, plan_subquery};
+use super::plan::{Select, Subquery, SubqueryKind, Tables, plan_subquery};
 use super::value::{Type, Value};
 
 /// An expression with its type, if it has one yet.
@@ -191,7 +191,7 @@ pub(crate) struct Binder<'a> {
     /// Set while binding expressions that see groups instead of rows.
     pub grouping: Option<Grouping>,
     /// The tables that subqueries can use, or `None` if there can't be any subqueries.
-    pub catalog: Option<&'a Catalog>,
+    pub tables: Option<&'a Tables<'a>>,
     /// Those that were found so far.
     pub subqueries: Vec<Subquery>,
     /// Whether this only looks for an expression among those of GROUP BY.
@@ -240,14 +240,14 @@ impl<'a> Binder<'a> {
         params: &'a mut Vec<Option<Type>>,
         around: &'a mut Vec<Around>,
         scope: Scope,
-        catalog: Option<&'a Catalog>,
+        tables: Option<&'a Tables<'a>>,
     ) -> Self {
         Self {
             params,
             around,
             scope,
             grouping: None,
-            catalog,
+            tables,
             subqueries: Vec::new(),
             is_searching: false,
         }
@@ -636,7 +636,7 @@ impl<'a> Binder<'a> {
 
     /// Also returns what the query needs from the rows around it.
     fn plan_subquery(&mut self, query: &ast::Query) -> Result<(Select, Vec<Expr>), SqlError> {
-        let Some(catalog) = self.catalog else {
+        let Some(tables) = self.tables else {
             return Err(SqlError::unsupported("a subquery here"));
         };
         if self.is_searching {
@@ -648,7 +648,7 @@ impl<'a> Binder<'a> {
             grouping: self.grouping.take(),
             args: Vec::new(),
         });
-        let select = plan_subquery(query, catalog, self.params, self.around);
+        let select = plan_subquery(query, tables, self.params, self.around);
         let this = self.around.pop().expect("it was just pushed");
         self.scope = this.scope;
         self.grouping = this.grouping;
@@ -774,7 +774,8 @@ impl<'a> Binder<'a> {
         };
         if self.grouping.is_some() {
             let of = match &table.table {
-                Relation::Query(query) => &query.name,
+                // Without a name of its own.
+                Relation::Query(query) if table.name.starts_with('\0') => &query.name,
                 _ => &table.name,
             };
             let message = format!(
