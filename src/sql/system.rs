@@ -1,0 +1,975 @@
+//! The tables that describe all others: those of `information_schema`, and the system tables of Postgres, which
+//! commands such as `\d` in psql and many libraries read.
+//!
+//! No shard has them. Their rows are made from the [`Catalog`] whenever a query reads them, so they are always right.
+//! What Poneglyph doesn't have, such as triggers, has a table without rows.
+
+mod functions;
+mod tables;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, LazyLock};
+
+pub(crate) use functions::{CatalogFunction, Known};
+
+use super::USER;
+use super::catalog::{Catalog, Check, Column, DATABASE_NAME, Default, Limit, Reference, Table};
+use super::value::{Type, Value};
+use crate::numbers::TableNumber;
+
+/// Such a table. Nobody can change it.
+#[derive(Debug)]
+pub(crate) struct SchemaTable {
+    pub schema: &'static str,
+    pub name: &'static str,
+    oid: i64,
+    is_view: bool,
+    pub columns: Vec<Column>,
+}
+
+struct Definition {
+    name: &'static str,
+    oid: i64,
+    is_view: bool,
+    /// Each column with its type. A question mark means that it can be null.
+    columns: &'static str,
+}
+
+/// They have no fixed oids in Postgres.
+const INFORMATION_SCHEMA: [Definition; 2] = [
+    Definition {
+        name: "tables",
+        oid: 13_001,
+        is_view: true,
+        columns: "table_catalog text, table_schema text, table_name text, table_type text",
+    },
+    Definition {
+        name: "columns",
+        oid: 13_002,
+        is_view: true,
+        columns: "table_catalog text, table_schema text, table_name text, column_name text, \
+                  ordinal_position int4, is_nullable text, data_type text",
+    },
+];
+
+static TABLES: LazyLock<Vec<Arc<SchemaTable>>> = LazyLock::new(|| {
+    let system = tables::DEFINITIONS.iter().map(|d| ("pg_catalog", d));
+    let information = INFORMATION_SCHEMA.iter().map(|d| ("information_schema", d));
+    let all = system.chain(information);
+    all.map(|(schema, d)| Arc::new(SchemaTable::new(schema, d)))
+        .collect()
+});
+
+impl SchemaTable {
+    fn new(schema: &'static str, definition: &Definition) -> Self {
+        let columns = definition.columns.split(',').map(|column| {
+            let (name, ty) = column.trim().split_once(' ').expect("a name and a type");
+            let known = name.trim_end_matches('?');
+            Column {
+                not_null: known == name,
+                ..Column::new(known, type_named(ty).expect("a known type"))
+            }
+        });
+        Self {
+            schema,
+            name: definition.name,
+            oid: definition.oid,
+            is_view: definition.is_view,
+            columns: columns.collect(),
+        }
+    }
+
+    /// A table by its name. Those of Postgres are also found without a schema.
+    pub fn find(schema: Option<&str>, name: &str) -> Option<&'static Arc<Self>> {
+        let schema = schema.unwrap_or("pg_catalog");
+        TABLES.iter().find(|t| t.schema == schema && t.name == name)
+    }
+
+    /// A row with these values. The other columns are null if they can be, and otherwise false, 0 or empty.
+    fn row<const N: usize>(&self, values: [(&str, Value); N]) -> Vec<Value> {
+        let nothing = |column: &Column| match column.ty {
+            _ if !column.not_null => Value::Null,
+            Type::Bool => Value::Bool(false),
+            Type::Text => text(""),
+            Type::Numeric => Value::Numeric(0.into()),
+            _ => Value::Int(0),
+        };
+        let mut row: Vec<_> = self.columns.iter().map(nothing).collect();
+        for (name, value) in values {
+            let index = self.columns.iter().position(|c| c.name == name);
+            row[index.unwrap_or_else(|| panic!("{} has no {name}", self.name))] = value;
+        }
+        row
+    }
+}
+
+/// A type of Postgres. Its number is that of its place in `pg_type` there.
+struct TypeRow {
+    oid: i64,
+    /// Of arrays of it.
+    array: i64,
+    name: &'static str,
+    /// How it is written in SQL.
+    title: &'static str,
+    len: i64,
+    category: &'static str,
+    align: &'static str,
+}
+
+const fn type_row(
+    (oid, array): (i64, i64),
+    (name, title): (&'static str, &'static str),
+    len: i64,
+    category: &'static str,
+    align: &'static str,
+) -> TypeRow {
+    TypeRow {
+        oid,
+        array,
+        name,
+        title,
+        len,
+        category,
+        align,
+    }
+}
+
+const TYPES: &[TypeRow] = &[
+    type_row((16, 1000), ("bool", "boolean"), 1, "B", "c"),
+    type_row((18, 1002), ("char", "\"char\""), 1, "Z", "c"),
+    type_row((19, 1003), ("name", "name"), 64, "S", "c"),
+    type_row((20, 1016), ("int8", "bigint"), 8, "N", "d"),
+    type_row((21, 1005), ("int2", "smallint"), 2, "N", "s"),
+    type_row((23, 1007), ("int4", "integer"), 4, "N", "i"),
+    type_row((25, 1009), ("text", "text"), -1, "S", "i"),
+    type_row((26, 1028), ("oid", "oid"), 4, "N", "i"),
+    type_row((1043, 1015), ("varchar", "character varying"), -1, "S", "i"),
+    type_row((1082, 1182), ("date", "date"), 4, "D", "i"),
+    type_row(
+        (1184, 1185),
+        ("timestamptz", "timestamp with time zone"),
+        8,
+        "D",
+        "d",
+    ),
+    type_row((1700, 1231), ("numeric", "numeric"), -1, "N", "i"),
+    type_row((2205, 2210), ("regclass", "regclass"), 4, "N", "i"),
+    type_row((2206, 2211), ("regtype", "regtype"), 4, "N", "i"),
+    type_row((2950, 2951), ("uuid", "uuid"), 16, "U", "c"),
+    type_row((4089, 4090), ("regnamespace", "regnamespace"), 4, "N", "i"),
+];
+
+/// The type that a name of Postgres stands for here.
+pub(crate) fn type_named(name: &str) -> Option<Type> {
+    if let Some(element) = name.strip_suffix("[]") {
+        return type_named(element)?.array();
+    }
+    let row = TYPES.iter().find(|row| row.name == name)?;
+    Type::from_oid(row.oid as u32)
+}
+
+/// The oids of the schemas.
+const PG_CATALOG: i64 = 11;
+const PUBLIC: i64 = 2200;
+const INFORMATION: i64 = 13_000;
+const SCHEMAS: [(i64, &str); 3] = [
+    (PG_CATALOG, "pg_catalog"),
+    (PUBLIC, "public"),
+    (INFORMATION, "information_schema"),
+];
+
+/// Of the only user.
+const OWNER: i64 = 10;
+/// Of the only database.
+const DATABASE: i64 = 5;
+/// The ways in which tables and indexes are stored.
+const HEAP: i64 = 2;
+const BTREE: i64 = 403;
+/// The collations.
+const DEFAULT_COLLATION: i64 = 100;
+const C_COLLATION: i64 = 950;
+/// The first number that Postgres itself gives to what a user makes.
+const FIRST_OID: i64 = 16_384;
+
+/// The oid of a table or an index.
+fn oid_of(number: TableNumber) -> i64 {
+    FIRST_OID + 2 * i64::from(number.get())
+}
+
+/// The oid of the index of a primary key. It exists only in these tables, because the rows themselves have that order.
+fn oid_of_key(table: &Table) -> i64 {
+    oid_of(table.number) + 1
+}
+
+/// Everything of the [`Catalog`] by its oid.
+#[derive(Debug)]
+pub(crate) struct System {
+    /// In the order of their oids.
+    relations: BTreeMap<i64, Listed>,
+    /// The tables, indexes and views by their schemas and names.
+    names: HashMap<(i64, String), i64>,
+    constraints: BTreeMap<i64, Constraint>,
+    /// The names of the tables that foreign keys refer to.
+    referred: HashSet<String>,
+}
+
+/// A row of `pg_class`.
+#[derive(Debug)]
+enum Listed {
+    Table(Arc<Table>),
+    Index(Index),
+    Schema(Arc<SchemaTable>),
+}
+
+#[derive(Debug)]
+struct Index {
+    name: String,
+    table: Arc<Table>,
+    columns: Vec<usize>,
+    is_unique: bool,
+    is_primary: bool,
+}
+
+/// A row of `pg_constraint`.
+#[derive(Debug)]
+enum Constraint {
+    /// A primary key or `UNIQUE`, with the oid of its index.
+    Key(i64),
+    Check(Arc<Table>, Check),
+    Reference(Arc<Table>, Reference),
+}
+
+impl Listed {
+    fn name(&self) -> &str {
+        match self {
+            Self::Table(table) => &table.name,
+            Self::Index(index) => &index.name,
+            Self::Schema(table) => table.name,
+        }
+    }
+
+    fn schema(&self) -> i64 {
+        match self {
+            Self::Table(_) | Self::Index(_) => PUBLIC,
+            Self::Schema(table) if table.schema == "pg_catalog" => PG_CATALOG,
+            Self::Schema(_) => INFORMATION,
+        }
+    }
+}
+
+impl Index {
+    /// The names of its columns, as in SQL.
+    fn columns(&self) -> String {
+        names_of(&self.table, &self.columns)
+    }
+
+    fn definition(&self, with_schema: bool) -> String {
+        format!(
+            "CREATE {}INDEX {} ON {}{} USING btree ({})",
+            if self.is_unique { "UNIQUE " } else { "" },
+            quoted(&self.name),
+            if with_schema { "public." } else { "" },
+            quoted(&self.table.name),
+            self.columns()
+        )
+    }
+}
+
+impl System {
+    pub fn new(catalog: &Catalog) -> Self {
+        let mut relations = BTreeMap::new();
+        let mut constraints = BTreeMap::new();
+        for table in TABLES.iter() {
+            relations.insert(table.oid, Listed::Schema(table.clone()));
+        }
+        let mut tables: Vec<_> = catalog.all_tables().collect();
+        tables.sort_by_key(|table| table.number);
+        let mut others = Vec::new();
+        let mut referred = HashSet::new();
+        for table in tables {
+            relations.insert(oid_of(table.number), Listed::Table(table.clone()));
+            let key = Index {
+                name: format!("{}_pkey", table.name),
+                table: table.clone(),
+                columns: table.key.clone(),
+                is_unique: true,
+                is_primary: true,
+            };
+            relations.insert(oid_of_key(table), Listed::Index(key));
+            constraints.insert(oid_of_key(table), Constraint::Key(oid_of_key(table)));
+            for (name, index) in catalog.indexes_of(table) {
+                let oid = oid_of(index.number);
+                let is_unique = index.unique.is_some();
+                if is_unique {
+                    constraints.insert(oid, Constraint::Key(oid));
+                }
+                let index = Index {
+                    name,
+                    table: table.clone(),
+                    columns: index.columns,
+                    is_unique,
+                    is_primary: false,
+                };
+                relations.insert(oid, Listed::Index(index));
+            }
+            for check in &table.checks {
+                let constraint = Constraint::Check(table.clone(), check.clone());
+                others.push((&check.name, table.number, constraint));
+            }
+            for reference in &table.references {
+                let constraint = Constraint::Reference(table.clone(), reference.clone());
+                referred.insert(reference.table.clone());
+                others.push((&reference.name, table.number, constraint));
+            }
+        }
+        // Nothing has a number for these, so it is made from the name. It stays the same as long as the constraint
+        // is there, except in the rare case that two of them would have the same.
+        let mut taken = HashSet::new();
+        for (name, number, constraint) in others {
+            let mut hash = 0x811c_9dc5_u32;
+            for byte in number.get().to_le_bytes().into_iter().chain(name.bytes()) {
+                hash = (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
+            }
+            let mut oid = i64::from(hash | 1 << 31);
+            while !taken.insert(oid) {
+                oid = if oid == i64::from(u32::MAX) {
+                    1 << 31
+                } else {
+                    oid + 1
+                };
+            }
+            constraints.insert(oid, constraint);
+        }
+        let names = relations.iter();
+        let names = names.map(|(oid, r)| ((r.schema(), r.name().into()), *oid));
+        Self {
+            names: names.collect(),
+            relations,
+            constraints,
+            referred,
+        }
+    }
+
+    /// The indexes, in the order of their oids.
+    fn indexes(&self) -> impl Iterator<Item = (i64, &Index)> {
+        self.relations.iter().filter_map(|(oid, r)| match r {
+            Listed::Index(index) => Some((*oid, index)),
+            _ => None,
+        })
+    }
+
+    /// The tables that a user made, with their oids.
+    fn tables(&self) -> impl Iterator<Item = (i64, &Arc<Table>)> {
+        self.relations.iter().filter_map(|(oid, r)| match r {
+            Listed::Table(table) => Some((*oid, table)),
+            _ => None,
+        })
+    }
+
+    /// All rows of such a table.
+    pub fn rows(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
+        match (table.schema, table.name) {
+            ("information_schema", "tables") => self.information_tables(table),
+            ("information_schema", _) => self.information_columns(table),
+            (_, "pg_class") => self.classes(table),
+            (_, "pg_attribute") => self.attributes(table),
+            (_, "pg_index") => self.index_rows(table),
+            (_, "pg_constraint") => self.constraint_rows(table),
+            (_, "pg_attrdef") => self.defaults(table),
+            (_, "pg_tables") => self.tables_view(table),
+            (_, "pg_indexes") => self.indexes_view(table),
+            (_, "pg_type") => types(table),
+            (_, "pg_namespace") => {
+                let rows = SCHEMAS.map(|(oid, name)| {
+                    table.row([
+                        ("oid", Value::Int(oid)),
+                        ("nspname", text(name)),
+                        ("nspowner", Value::Int(OWNER)),
+                    ])
+                });
+                rows.into()
+            }
+            (_, "pg_am") => {
+                let rows = [(HEAP, "heap", "t"), (BTREE, "btree", "i")];
+                let rows = rows.map(|(oid, name, ty)| {
+                    table.row([
+                        ("oid", Value::Int(oid)),
+                        ("amname", text(name)),
+                        ("amtype", text(ty)),
+                    ])
+                });
+                rows.into()
+            }
+            (_, "pg_collation") => {
+                let rows = [(DEFAULT_COLLATION, "default", "d"), (C_COLLATION, "C", "c")];
+                let rows = rows.map(|(oid, name, provider)| {
+                    table.row([
+                        ("oid", Value::Int(oid)),
+                        ("collname", text(name)),
+                        ("collnamespace", Value::Int(PG_CATALOG)),
+                        ("collowner", Value::Int(OWNER)),
+                        ("collprovider", text(provider)),
+                        ("collisdeterministic", Value::Bool(true)),
+                        ("collencoding", Value::Int(-1)),
+                        ("collcollate", text("C")),
+                        ("collctype", text("C.UTF-8")),
+                    ])
+                });
+                rows.into()
+            }
+            (_, "pg_database") => vec![table.row([
+                ("oid", Value::Int(DATABASE)),
+                ("datname", text(DATABASE_NAME)),
+                ("datdba", Value::Int(OWNER)),
+                ("encoding", Value::Int(functions::UTF8)),
+                ("datlocprovider", text("c")),
+                ("datallowconn", Value::Bool(true)),
+                ("datconnlimit", Value::Int(-1)),
+                // Text is sorted by its bytes.
+                ("datcollate", text("C")),
+                ("datctype", text("C.UTF-8")),
+            ])],
+            (_, "pg_roles") => vec![table.row([
+                ("oid", Value::Int(OWNER)),
+                ("rolname", text(USER)),
+                ("rolsuper", Value::Bool(true)),
+                ("rolinherit", Value::Bool(true)),
+                ("rolcreaterole", Value::Bool(false)),
+                ("rolcreatedb", Value::Bool(false)),
+                ("rolcanlogin", Value::Bool(true)),
+                ("rolreplication", Value::Bool(false)),
+                ("rolconnlimit", Value::Int(-1)),
+                ("rolbypassrls", Value::Bool(true)),
+            ])],
+            _ => Vec::new(),
+        }
+    }
+
+    /// The tables that a user made, in the order of their names.
+    fn tables_by_name(&self) -> Vec<&Arc<Table>> {
+        let mut tables: Vec<_> = self.tables().map(|(_, table)| table).collect();
+        tables.sort_by(|a, b| a.name.cmp(&b.name));
+        tables
+    }
+
+    fn information_tables(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
+        let rows = self.tables_by_name().into_iter().map(|listed| {
+            table.row([
+                ("table_catalog", text(DATABASE_NAME)),
+                ("table_schema", text("public")),
+                ("table_name", text(&listed.name)),
+                ("table_type", text("BASE TABLE")),
+            ])
+        });
+        rows.collect()
+    }
+
+    fn information_columns(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
+        let mut rows = Vec::new();
+        for listed in self.tables_by_name() {
+            for (index, column) in listed.visible_columns() {
+                let nullable = if column.never_null() { "NO" } else { "YES" };
+                rows.push(table.row([
+                    ("table_catalog", text(DATABASE_NAME)),
+                    ("table_schema", text("public")),
+                    ("table_name", text(&listed.name)),
+                    ("column_name", text(&column.name)),
+                    ("ordinal_position", number(index + 1)),
+                    ("is_nullable", text(nullable)),
+                    ("data_type", text(type_of(column).title)),
+                ]));
+            }
+        }
+        rows
+    }
+
+    fn classes(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
+        let rows = self.relations.iter().map(|(oid, listed)| {
+            let (kind, columns, checks, method) = match listed {
+                Listed::Table(table) => ("r", table.columns.len(), table.checks.len(), HEAP),
+                Listed::Index(index) => ("i", index.columns.len(), 0, BTREE),
+                Listed::Schema(table) if table.is_view => ("v", table.columns.len(), 0, 0),
+                Listed::Schema(table) => ("r", table.columns.len(), 0, HEAP),
+            };
+            table.row([
+                ("oid", Value::Int(*oid)),
+                ("relname", text(listed.name())),
+                ("relnamespace", Value::Int(listed.schema())),
+                ("relowner", Value::Int(OWNER)),
+                ("relam", Value::Int(method)),
+                (
+                    "relfilenode",
+                    Value::Int(if kind == "v" { 0 } else { *oid }),
+                ),
+                // Nobody has counted the rows.
+                ("reltuples", Value::Numeric((-1).into())),
+                (
+                    "relhasindex",
+                    Value::Bool(matches!(listed, Listed::Table(_))),
+                ),
+                ("relpersistence", text("p")),
+                ("relkind", text(kind)),
+                ("relnatts", number(columns)),
+                ("relchecks", number(checks)),
+                // Postgres checks foreign keys with triggers, and psql only looks for foreign keys if there are any.
+                ("relhastriggers", Value::Bool(self.has_references(listed))),
+                ("relispopulated", Value::Bool(true)),
+                ("relreplident", text(if kind == "r" { "d" } else { "n" })),
+            ])
+        });
+        rows.collect()
+    }
+
+    /// Whether a table refers to another one, or another one to it.
+    fn has_references(&self, listed: &Listed) -> bool {
+        let Listed::Table(table) = listed else {
+            return false;
+        };
+        !table.references.is_empty() || self.referred.contains(&table.name)
+    }
+
+    fn attributes(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
+        let mut rows = Vec::new();
+        for (oid, listed) in &self.relations {
+            let (columns, is_index): (Vec<&Column>, _) = match listed {
+                Listed::Table(table) => (table.columns.iter().collect(), false),
+                Listed::Schema(table) => (table.columns.iter().collect(), false),
+                Listed::Index(index) => {
+                    let columns = index.columns.iter();
+                    let columns = columns.map(|column| &index.table.columns[*column]);
+                    (columns.collect(), true)
+                }
+            };
+            for (index, column) in columns.into_iter().enumerate() {
+                let dropped = format!("........pg.dropped.{}........", index + 1);
+                let name = match column.is_dropped() {
+                    true => &dropped,
+                    false => &column.name,
+                };
+                let (ty, type_oid) = (type_of(column), oid_of_type(column));
+                let is_array = column.ty.element().is_some();
+                let has_default = !is_index && column.default.is_some();
+                rows.push(table.row([
+                    ("attrelid", Value::Int(*oid)),
+                    ("attname", text(name)),
+                    (
+                        "atttypid",
+                        Value::Int(if column.is_dropped() { 0 } else { type_oid }),
+                    ),
+                    ("attlen", Value::Int(if is_array { -1 } else { ty.len })),
+                    ("attnum", number(index + 1)),
+                    ("attcacheoff", Value::Int(-1)),
+                    ("atttypmod", Value::Int(modifier(column.limit))),
+                    ("attndims", Value::Int(is_array.into())),
+                    ("attbyval", Value::Bool(!is_array && is_by_value(ty))),
+                    ("attalign", text(if is_array { "i" } else { ty.align })),
+                    ("attstorage", text(if is_array { "x" } else { storage(ty) })),
+                    ("attnotnull", Value::Bool(!is_index && column.never_null())),
+                    ("atthasdef", Value::Bool(has_default)),
+                    ("attisdropped", Value::Bool(column.is_dropped())),
+                    ("attislocal", Value::Bool(true)),
+                    ("attstattarget", Value::Int(-1)),
+                    ("attcollation", Value::Int(collation(ty))),
+                ]));
+            }
+        }
+        rows
+    }
+
+    fn index_rows(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
+        let rows = self.indexes().map(|(oid, index)| {
+            table.row([
+                ("indexrelid", Value::Int(oid)),
+                ("indrelid", Value::Int(oid_of(index.table.number))),
+                ("indnatts", number(index.columns.len())),
+                ("indnkeyatts", number(index.columns.len())),
+                ("indisunique", Value::Bool(index.is_unique)),
+                ("indisprimary", Value::Bool(index.is_primary)),
+                ("indimmediate", Value::Bool(true)),
+                ("indisvalid", Value::Bool(true)),
+                ("indisready", Value::Bool(true)),
+                ("indislive", Value::Bool(true)),
+            ])
+        });
+        rows.collect()
+    }
+
+    fn constraint_rows(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
+        let rows = self.constraints.iter().filter_map(|(oid, constraint)| {
+            let common = |of: &Table, name: &str, kind, columns: &[usize], is_valid, index| {
+                table.row([
+                    ("oid", Value::Int(*oid)),
+                    ("conname", text(name)),
+                    ("connamespace", Value::Int(PUBLIC)),
+                    ("contype", text(kind)),
+                    ("convalidated", Value::Bool(is_valid)),
+                    ("conrelid", Value::Int(oid_of(of.number))),
+                    ("conindid", Value::Int(index)),
+                    ("confupdtype", text(if kind == "f" { "a" } else { " " })),
+                    ("confdeltype", text(if kind == "f" { "a" } else { " " })),
+                    ("confmatchtype", text(if kind == "f" { "s" } else { " " })),
+                    ("conislocal", Value::Bool(true)),
+                    ("connoinherit", Value::Bool(kind != "c")),
+                    ("conkey", numbers(columns)),
+                ])
+            };
+            Some(match constraint {
+                Constraint::Key(index) => {
+                    let index = self.index(*index)?;
+                    let kind = if index.is_primary { "p" } else { "u" };
+                    common(&index.table, &index.name, kind, &index.columns, true, *oid)
+                }
+                Constraint::Check(of, check) => {
+                    let mut columns = check.reads.clone();
+                    columns.sort_unstable();
+                    columns.dedup();
+                    let mut row = common(of, &check.name, "c", &columns, check.is_valid, 0);
+                    table.set(&mut row, "conbin", text(&check.sql));
+                    row
+                }
+                Constraint::Reference(of, reference) => {
+                    let (other, key) = self.table(&reference.table)?;
+                    let columns = &reference.columns;
+                    let index = oid_of_key(key);
+                    let mut row =
+                        common(of, &reference.name, "f", columns, reference.is_valid, index);
+                    table.set(&mut row, "confrelid", Value::Int(other));
+                    table.set(&mut row, "confkey", numbers(&key.key));
+                    row
+                }
+            })
+        });
+        rows.collect()
+    }
+
+    fn defaults(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
+        let mut rows = Vec::new();
+        for (oid, listed) in self.tables() {
+            for (index, column) in listed.visible_columns() {
+                let Some(default) = &column.default else {
+                    continue;
+                };
+                rows.push(table.row([
+                    // A column has only one, so any number will do that no other one has.
+                    (
+                        "oid",
+                        Value::Int((oid << 11 | index as i64) & i64::from(u32::MAX)),
+                    ),
+                    ("adrelid", Value::Int(oid)),
+                    ("adnum", number(index + 1)),
+                    ("adbin", text(&default_sql(column, default))),
+                ]));
+            }
+        }
+        rows
+    }
+
+    fn tables_view(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
+        let all = self.relations.values();
+        let tables = all.filter(|listed| match listed {
+            Listed::Table(_) => true,
+            Listed::Schema(table) => !table.is_view,
+            Listed::Index(_) => false,
+        });
+        let rows = tables.map(|listed| {
+            table.row([
+                ("schemaname", text(schema_name(listed.schema()))),
+                ("tablename", text(listed.name())),
+                ("tableowner", text(USER)),
+                (
+                    "hasindexes",
+                    Value::Bool(matches!(listed, Listed::Table(_))),
+                ),
+                ("hasrules", Value::Bool(false)),
+                ("hastriggers", Value::Bool(false)),
+                ("rowsecurity", Value::Bool(false)),
+            ])
+        });
+        rows.collect()
+    }
+
+    fn indexes_view(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
+        let rows = self.indexes().map(|(_, index)| {
+            table.row([
+                ("schemaname", text("public")),
+                ("tablename", text(&index.table.name)),
+                ("indexname", text(&index.name)),
+                ("indexdef", text(&index.definition(true))),
+            ])
+        });
+        rows.collect()
+    }
+
+    fn index(&self, oid: i64) -> Option<&Index> {
+        match self.relations.get(&oid)? {
+            Listed::Index(index) => Some(index),
+            _ => None,
+        }
+    }
+
+    /// A table that a user made, with its oid.
+    fn table(&self, name: &str) -> Option<(i64, &Arc<Table>)> {
+        let oid = self.names.get(&(PUBLIC, name.into()))?;
+        match self.relations.get(oid)? {
+            Listed::Table(table) => Some((*oid, table)),
+            _ => None,
+        }
+    }
+}
+
+impl SchemaTable {
+    fn set(&self, row: &mut [Value], name: &str, value: Value) {
+        let index = self.columns.iter().position(|c| c.name == name);
+        row[index.expect("it has this column")] = value;
+    }
+}
+
+fn types(table: &SchemaTable) -> Vec<Vec<Value>> {
+    let mut rows = Vec::new();
+    for ty in TYPES {
+        let of_both = |oid, name: &str, len, category, element, array| {
+            let is_array = array == 0;
+            table.row([
+                ("oid", Value::Int(oid)),
+                ("typname", text(name)),
+                ("typnamespace", Value::Int(PG_CATALOG)),
+                ("typowner", Value::Int(OWNER)),
+                ("typlen", Value::Int(len)),
+                ("typbyval", Value::Bool(!is_array && is_by_value(ty))),
+                ("typtype", text("b")),
+                ("typcategory", text(category)),
+                (
+                    "typispreferred",
+                    Value::Bool(
+                        !is_array && ["bool", "text", "oid", "timestamptz"].contains(&name),
+                    ),
+                ),
+                ("typisdefined", Value::Bool(true)),
+                ("typdelim", text(",")),
+                ("typelem", Value::Int(element)),
+                ("typarray", Value::Int(array)),
+                (
+                    "typalign",
+                    text(if is_array && ty.align != "d" {
+                        "i"
+                    } else {
+                        ty.align
+                    }),
+                ),
+                ("typstorage", text(if is_array { "x" } else { storage(ty) })),
+                ("typtypmod", Value::Int(-1)),
+                ("typcollation", Value::Int(collation(ty))),
+            ])
+        };
+        // Postgres says that a name consists of `"char"`.
+        let element = if ty.name == "name" { 18 } else { 0 };
+        rows.push(of_both(
+            ty.oid,
+            ty.name,
+            ty.len,
+            ty.category,
+            element,
+            ty.array,
+        ));
+        let array = format!("_{}", ty.name);
+        rows.push(of_both(ty.array, &array, -1, "A", ty.oid, 0));
+    }
+    rows
+}
+
+fn text(text: &str) -> Value {
+    Value::Text(text.into())
+}
+
+fn number(n: usize) -> Value {
+    Value::Int(n as i64)
+}
+
+/// Numbers of columns, as in `pg_constraint`.
+fn numbers(columns: &[usize]) -> Value {
+    Value::Array(columns.iter().map(|index| number(index + 1)).collect())
+}
+
+fn schema_name(oid: i64) -> &'static str {
+    let schema = SCHEMAS.iter().find(|(known, _)| *known == oid);
+    schema.map_or("", |(_, name)| name)
+}
+
+/// The type of a column, or that of its items.
+fn type_of(column: &Column) -> &'static TypeRow {
+    let own = column.ty.element().unwrap_or(column.ty);
+    let oid = match (own, column.limit) {
+        (Type::Text, Limit::Length(_)) => 1043,
+        (ty, _) => i64::from(ty.oid()),
+    };
+    let row = TYPES.iter().find(|row| row.oid == oid);
+    row.expect("every type is there")
+}
+
+fn oid_of_type(column: &Column) -> i64 {
+    let ty = type_of(column);
+    match column.ty.element() {
+        Some(_) => ty.array,
+        None => ty.oid,
+    }
+}
+
+/// What Postgres calls the type modifier.
+fn modifier(limit: Limit) -> i64 {
+    match limit {
+        Limit::None => -1,
+        Limit::Length(n) => i64::from(n) + 4,
+        Limit::Digits(precision, scale) => i64::from(precision << 16 | scale) + 4,
+    }
+}
+
+fn is_by_value(ty: &TypeRow) -> bool {
+    (1..=8).contains(&ty.len)
+}
+
+fn storage(ty: &TypeRow) -> &'static str {
+    match ty.name {
+        "numeric" => "m",
+        _ if ty.len == -1 => "x",
+        _ => "p",
+    }
+}
+
+fn collation(ty: &TypeRow) -> i64 {
+    match ty.name {
+        "text" | "varchar" => DEFAULT_COLLATION,
+        "name" => C_COLLATION,
+        _ => 0,
+    }
+}
+
+/// A default as Postgres writes it.
+fn default_sql(column: &Column, default: &Default) -> String {
+    let ty = type_of(column).title;
+    let quoted = |value: &Value| format!("'{}'::{ty}", value.to_string().replace('\'', "''"));
+    match default {
+        Default::Now => "now()".into(),
+        Default::UuidV4 => "gen_random_uuid()".into(),
+        Default::UuidV7 => "uuidv7()".into(),
+        Default::Constant(value) => match value {
+            Value::Null => format!("NULL::{ty}"),
+            Value::Bool(b) => b.to_string(),
+            // A whole number is a constant of its own type, whatever the column has.
+            Value::Int(_) | Value::Numeric(_) => match value.to_string() {
+                number if !number.starts_with('-') => number,
+                number if number.parse::<i32>().is_ok() => format!("'{number}'::integer"),
+                number if number.parse::<i64>().is_ok() => format!("'{number}'::bigint"),
+                number => format!("'{number}'::numeric"),
+            },
+            value => quoted(value),
+        },
+    }
+}
+
+/// The names of some columns, as in SQL.
+fn names_of(table: &Table, columns: &[usize]) -> String {
+    let names = columns
+        .iter()
+        .map(|index| quoted(&table.columns[*index].name));
+    names.collect::<Vec<_>>().join(", ")
+}
+
+/// A name as it has to be written in SQL.
+fn quoted(name: &str) -> String {
+    let is_plain = name
+        .chars()
+        .all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_'))
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && !name.is_empty()
+        && !is_reserved(name);
+    match is_plain {
+        true => name.into(),
+        false => format!("\"{}\"", name.replace('"', "\"\"")),
+    }
+}
+
+/// Whether Postgres puts the name in quotes because it is a key word.
+fn is_reserved(name: &str) -> bool {
+    RESERVED.split_ascii_whitespace().any(|word| word == name)
+}
+
+/// The key words of Postgres 16 that it puts in quotes when it writes a name.
+const RESERVED: &str = "\
+    all analyse analyze and any array as asc asymmetric authorization between bigint \
+    binary bit boolean both case cast char character check coalesce collate collation \
+    column concurrently constraint create cross current_catalog current_date \
+    current_role current_schema current_time current_timestamp current_user dec decimal \
+    default deferrable desc distinct do else end except exists extract false fetch \
+    float for foreign freeze from full grant greatest group grouping having ilike in \
+    initially inner inout int integer intersect interval into is isnull join json_array \
+    json_arrayagg json_object json_objectagg lateral leading least left like limit \
+    localtime localtimestamp national natural nchar none normalize not notnull null \
+    nullif numeric offset on only or order out outer overlaps overlay placing position \
+    precision primary real references returning right row select session_user setof \
+    similar smallint some substring symmetric system_user table tablesample then time \
+    timestamp to trailing treat trim true union unique user using values varchar \
+    variadic verbose when where window with xmlattributes xmlconcat xmlelement \
+    xmlexists xmlforest xmlnamespaces xmlparse xmlpi xmlroot xmlserialize xmltable";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sql::plan::parse;
+    use crate::sql::testing;
+
+    fn text_of(table: &str, column: &str, system: &System) -> Vec<String> {
+        let table = SchemaTable::find(None, table).unwrap();
+        let index = table.columns.iter().position(|c| c.name == column).unwrap();
+        let rows = system.rows(table);
+        rows.iter().map(|row| row[index].to_string()).collect()
+    }
+
+    #[test]
+    fn every_table_has_rows_that_fit_its_columns() {
+        let catalog = testing::shop();
+        let mut oids = HashSet::new();
+        for table in TABLES.iter() {
+            for row in catalog.system().rows(table) {
+                assert_eq!(row.len(), table.columns.len(), "{}", table.name);
+                for (value, column) in row.iter().zip(&table.columns) {
+                    let name = format!("{}.{}", table.name, column.name);
+                    let fits = match column.ty {
+                        _ if value.is_null() => !column.not_null,
+                        Type::Bool => matches!(value, Value::Bool(_)),
+                        Type::Text => matches!(value, Value::Text(_)),
+                        Type::Array(_) => matches!(value, Value::Array(_)),
+                        Type::Numeric => matches!(value, Value::Numeric(_)),
+                        _ => matches!(value, Value::Int(_)),
+                    };
+                    assert!(fits, "{name}: {value}");
+                }
+            }
+            assert!(oids.insert((table.schema, table.oid)), "{}", table.name);
+        }
+    }
+
+    #[test]
+    fn definitions_of_indexes_can_be_run_again() {
+        let catalog = testing::catalog(&[
+            r#"CREATE TABLE "order" (id int PRIMARY KEY, "a""b" int, "Aä" text)"#,
+            r#"CREATE INDEX "1st" ON "order" ("a""b", id)"#,
+            r#"CREATE INDEX "Select" ON "order" ("Aä")"#,
+        ]);
+        let sql = text_of("pg_indexes", "indexdef", catalog.system());
+        assert_eq!(sql.len(), 3);
+        for sql in sql {
+            parse(&sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        }
+    }
+
+    #[test]
+    fn names_are_quoted_only_if_they_must_be() {
+        for name in ["a", "_a1", "name", "key", "type"] {
+            assert_eq!(quoted(name), name);
+        }
+        for name in ["A", "1a", "a b", "ä", "", "order", "user", "select"] {
+            assert_eq!(quoted(name), format!("\"{name}\""));
+        }
+        assert_eq!(quoted("a\"b"), "\"a\"\"b\"");
+    }
+}

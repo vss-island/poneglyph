@@ -1,6 +1,7 @@
 //! Runs a SELECT. Each shard filters its rows and does as much of the sorting and summing as it
 //! can on its own, and the results are then put together.
 
+use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -18,6 +19,7 @@ use super::error::{SqlError, code};
 use super::expr::{CompareOp, Expr, Row, add, check_text_len, divide};
 use super::memory::{Meter, Reserved, size_of_values};
 use super::plan::{GroupPlan, Order, Select, SortKey};
+use super::system::System;
 use super::value::{Type, Value, check_numeric, integer, out_of_range};
 use super::{Database, join, read_error};
 use crate::indexes::{Usable, after_all, put_value, shortened};
@@ -67,7 +69,7 @@ pub(super) fn run_with_answers(
 ) -> Result<Output, SqlError> {
     try_readings(db, Kind::Now, |reading| {
         let mut select = select.clone();
-        select.fill(params, now);
+        select.fill(params, now, &|| system(db, Some(own)));
         run_filled(db, select, None, memory, own, reading)
     })
 }
@@ -99,7 +101,7 @@ pub(crate) async fn run_on_runtime(
     // This waits for the shards, and may have many rows to sort.
     let read = |reading| {
         let mut select = select.clone();
-        select.fill(params, now);
+        select.fill(params, now, &|| system(db, Some(own)));
         let memory = makes_lists(&select).then_some(&db.join_memory);
         Ok(run_filled(db, select, None, memory, own, reading)?.rows)
     };
@@ -140,7 +142,7 @@ async fn run_quickly(
         return Ok(Quick::NotTried);
     }
     let mut select = select.clone();
-    select.fill(params, now);
+    select.fill(params, now, &|| system(db, Some(own)));
     let Some(bounds) = Bounds::of(db, &mut select)? else {
         return Ok(Quick::Done(Vec::new()));
     };
@@ -543,10 +545,7 @@ pub(super) fn fetch(
         Relation::Schema(table) => {
             let reserved = memory.map(|m| m.reserve(0)).transpose()?;
             let mut part = Part::new(&**select, needed, reserved);
-            if db.has_other_nodes {
-                db.reload_catalog().map_err(read_error)?;
-            }
-            for row in own.catalog(db).schema_rows(table) {
+            for row in system(db, Some(own))?.rows(table) {
                 if part.add(&|i| row[i].clone())?.is_full() {
                     break;
                 }
@@ -800,10 +799,27 @@ impl Select {
     }
 
     /// Puts in the parameters and the time of the statement, also in the queries within.
-    fn fill(&mut self, params: &[Value], now: &Value) {
-        self.visit(|e| e.fill(params, now));
-        self.visit_inner(|select| select.fill(params, now));
+    fn fill(
+        &mut self,
+        params: &[Value],
+        now: &Value,
+        system: &dyn Fn() -> Result<Arc<System>, SqlError>,
+    ) {
+        // It is looked up once for all.
+        let known = OnceCell::new();
+        let system = || known.get_or_init(system).clone();
+        self.visit(|e| e.fill_with(params, now, Some(&system)));
+        self.visit_inner(|select| select.fill(params, now, &system));
     }
+}
+
+/// What a transaction sees in the system tables, also of what other nodes did before now.
+pub(super) fn system(db: &Database, own: Option<&OwnRows>) -> Result<Arc<System>, SqlError> {
+    if db.has_other_nodes {
+        block_in_place(|| db.reload_catalog()).map_err(read_error)?;
+    }
+    let catalog = own.map_or_else(|| db.catalog(), |own| own.catalog(db));
+    Ok(catalog.system().clone())
 }
 
 #[cfg(test)]

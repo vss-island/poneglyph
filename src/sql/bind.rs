@@ -15,7 +15,8 @@ use super::catalog::{Limit, Relation, Table};
 use super::error::{SqlError, code};
 use super::expr::{ArithOp, CompareOp, Expr, Function};
 use super::plan::{Select, SetFunction, Subquery, SubqueryKind, Tables, plan_subquery};
-use super::value::{Type, Value};
+use super::system::{CatalogFunction, Known, type_named};
+use super::value::{Named, Type, Value};
 
 mod window;
 
@@ -365,6 +366,8 @@ impl<'a> Binder<'a> {
             (Some(from), Some(to)) => assign || from < to,
             _ if (from, to) == (Type::Date, Type::Timestamptz) => true,
             _ if (from, to) == (Type::Timestamptz, Type::Date) => assign,
+            _ if to.is_oid() => from.is_oid() || from.is_integer(),
+            _ if from.is_oid() && matches!(to, Type::Int4 | Type::Int8) => assign,
             _ => assign && to == Type::Text,
         };
         if !allowed {
@@ -378,7 +381,15 @@ impl<'a> Binder<'a> {
     /// Gives a type to a string literal, a null or a parameter.
     fn give_type(&mut self, expr: Expr, ty: Type) -> Result<Expr, SqlError> {
         match expr {
+            Expr::Const(Value::Text(_)) if matches!(ty, Type::Named(_)) => {
+                Ok(cast(expr, Type::Text, ty))
+            }
             Expr::Const(Value::Text(text)) => Ok(Expr::Const(Value::parse(&text, ty)?)),
+            // The client sends a name, or the number as text.
+            Expr::Param(index) if self.params[index].is_none() && matches!(ty, Type::Named(_)) => {
+                self.params[index] = Some(Type::Text);
+                Ok(cast(expr, Type::Text, ty))
+            }
             Expr::Param(index) => match self.params[index] {
                 None => {
                     self.params[index] = Some(ty);
@@ -402,6 +413,7 @@ impl<'a> Binder<'a> {
                 None => ty,
                 Some(c) if c == ty => c,
                 Some(c) if are_times(c, ty) => Type::Timestamptz,
+                Some(c) if are_oids(c, ty) => Type::Oid,
                 Some(c) if c.is_number() && ty.is_number() => {
                     let wider = [Type::Numeric, Type::Int8, Type::Int4]
                         .into_iter()
@@ -1293,6 +1305,9 @@ impl<'a> Binder<'a> {
         if let Some(call) = self.bind_array_function(&name, &bound)? {
             return Ok(call);
         }
+        if let Some(call) = self.bind_catalog_function(&name, &bound)? {
+            return Ok(call);
+        }
         let count = bound.len();
         let types: Vec<_> = bound.iter().map(|e| type_name(e.ty)).collect();
         let no_function = || {
@@ -1422,6 +1437,89 @@ impl<'a> Binder<'a> {
         Ok(Some(Typed::new(Expr::Call(function, converted), result)))
     }
 
+    /// Resolves a function that says something about the tables. `None` if it isn't one, or doesn't take these.
+    fn bind_catalog_function(
+        &mut self,
+        name: &str,
+        args: &[Typed],
+    ) -> Result<Option<Typed>, SqlError> {
+        use CatalogFunction as F;
+        const OID: Type = Type::Oid;
+        const TEXT: Type = Type::Text;
+        const RELATION: Type = Type::Named(Named::Relation);
+        /// What a call becomes.
+        enum Call {
+            Of(CatalogFunction),
+            /// The same for all arguments, because there is nothing of the kind.
+            Always(Value),
+            First,
+        }
+        let nothing = || Call::Always(Value::Null);
+        let (call, types, result) = match (name, args.len()) {
+            ("to_regclass", 1) => (Call::Of(F::RelationOrNull), &[TEXT][..], RELATION),
+            ("pg_table_is_visible", 1) => (Call::Of(F::IsVisible), &[OID][..], Type::Bool),
+            ("pg_type_is_visible" | "pg_function_is_visible", 1) => {
+                (Call::Always(Value::Bool(true)), &[OID][..], Type::Bool)
+            }
+            ("pg_get_indexdef", 1 | 3) => {
+                let types = &[OID, Type::Int4, Type::Bool][..args.len()];
+                (Call::Of(F::IndexDefinition), types, TEXT)
+            }
+            ("pg_get_constraintdef", 1 | 2) => {
+                let types = &[OID, Type::Bool][..args.len()];
+                (Call::Of(F::ConstraintDefinition), types, TEXT)
+            }
+            ("format_type", 2) => (Call::Of(F::FormatType), &[OID, Type::Int4][..], TEXT),
+            ("pg_get_userbyid", 1) => (Call::Of(F::RoleName), &[OID][..], TEXT),
+            ("pg_encoding_to_char", 1) => (Call::Of(F::EncodingName), &[Type::Int4][..], TEXT),
+            ("pg_size_pretty", 1) => (Call::Of(F::PrettySize), &[Type::Int8][..], TEXT),
+            // The system tables have the text already.
+            ("pg_get_expr", 2 | 3) => (Call::First, &[TEXT, OID, Type::Bool][..args.len()], TEXT),
+            // Nothing has comments, and the shards don't say how large a table is.
+            ("obj_description" | "shobj_description", 2) => (nothing(), &[OID, TEXT][..], TEXT),
+            ("obj_description", 1) => (nothing(), &[OID][..], TEXT),
+            ("col_description", 2) => (nothing(), &[OID, Type::Int4][..], TEXT),
+            (
+                "pg_table_size" | "pg_relation_size" | "pg_total_relation_size" | "pg_indexes_size",
+                1,
+            ) => (nothing(), &[RELATION][..], Type::Int8),
+            // There are no triggers, views and so on.
+            ("pg_get_triggerdef" | "pg_get_viewdef" | "pg_get_ruledef", 1 | 2) => {
+                (nothing(), &[OID, Type::Bool][..args.len()], TEXT)
+            }
+            (
+                "pg_get_functiondef"
+                | "pg_get_function_result"
+                | "pg_get_function_arguments"
+                | "pg_get_function_identity_arguments"
+                | "pg_get_statisticsobjdef_columns"
+                | "pg_get_partkeydef"
+                | "pg_tablespace_location",
+                1,
+            ) => (nothing(), &[OID][..], TEXT),
+            ("pg_relation_is_publishable", 1) => (
+                Call::Always(Value::Bool(false)),
+                &[RELATION][..],
+                Type::Bool,
+            ),
+            _ => return Ok(None),
+        };
+        let mut converted = Vec::new();
+        for (arg, ty) in args.iter().zip(types) {
+            match self.convert(arg.clone(), *ty, false) {
+                Ok(arg) => converted.push(arg),
+                Err(e) if e.code == code::TYPE_MISMATCH => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
+        let expr = match call {
+            Call::Of(function) => Expr::Catalog(function, converted, Known::default()),
+            Call::Always(value) => Expr::Const(value),
+            Call::First => converted.swap_remove(0),
+        };
+        Ok(Some(Typed::new(expr, result)))
+    }
+
     /// Checks the arguments of a function that returns rows. Also returns the types of its columns.
     pub fn bind_set_function(
         &mut self,
@@ -1450,6 +1548,11 @@ impl<'a> Binder<'a> {
                 };
                 let args = args.into_iter().map(|e| self.convert(e, ty, false));
                 Ok((args.collect::<Result<_, _>>()?, vec![ty]))
+            }
+            SetFunction::Nothing => {
+                let relation = Type::Named(Named::Relation);
+                let [arg] = <[Typed; 1]>::try_from(args).map_err(|_| no_function())?;
+                Ok((vec![self.convert(arg, relation, false)?], vec![relation]))
             }
             SetFunction::Unnest => {
                 let elements = types.iter().map(|ty| ty.and_then(Type::element));
@@ -1696,6 +1799,7 @@ pub(crate) fn set_function(name: &str) -> Option<SetFunction> {
     Some(match name {
         "generate_series" => SetFunction::Series,
         "unnest" => SetFunction::Unnest,
+        "pg_partition_ancestors" => SetFunction::Nothing,
         _ => return None,
     })
 }
@@ -1713,9 +1817,26 @@ fn null() -> Typed {
     }
 }
 
-fn cast(expr: Expr, from: Type, to: Type) -> Expr {
+pub(crate) fn cast(expr: Expr, from: Type, to: Type) -> Expr {
     if from == to {
         return expr;
+    }
+    // Only the system tables know the names.
+    let by_name = match (from, to) {
+        (Type::Named(of), Type::Text) => Some(match of {
+            Named::Relation => CatalogFunction::RelationName,
+            Named::Type => CatalogFunction::TypeName,
+            Named::Schema => CatalogFunction::SchemaName,
+        }),
+        (Type::Text, Type::Named(of)) => Some(match of {
+            Named::Relation => CatalogFunction::Relation,
+            Named::Type => CatalogFunction::TypeNamed,
+            Named::Schema => CatalogFunction::SchemaNamed,
+        }),
+        _ => None,
+    };
+    if let Some(function) = by_name {
+        return Expr::Catalog(function, vec![expr], Known::default());
     }
     let cast = Expr::Cast(Box::new(expr), from, to);
     fold(Typed::new(cast, to)).expr
@@ -1751,9 +1872,15 @@ fn are_times(a: Type, b: Type) -> bool {
     )
 }
 
+/// Whether both are numbers in the system tables, or one is and the other an integer.
+fn are_oids(a: Type, b: Type) -> bool {
+    let fits = |ty: Type| ty.is_oid() || ty.is_integer();
+    (a.is_oid() || b.is_oid()) && fits(a) && fits(b)
+}
+
 /// Whether values of these types can be compared with each other.
 fn are_comparable(a: Type, b: Type) -> bool {
-    a == b || a.is_number() && b.is_number() || are_times(a, b)
+    a == b || a.is_number() && b.is_number() || are_times(a, b) || are_oids(a, b)
 }
 
 /// The type of arrays with items of this type.
@@ -1821,9 +1948,18 @@ fn no_operator(op: &str, a: Option<Type>, b: Option<Type>) -> SqlError {
 /// The type of a new column of a table.
 pub(crate) fn stored_type(ty: &DataType) -> Result<(Type, Limit), SqlError> {
     let (known, limit) = column_type(ty)?;
+    let refusal = || SqlError::unsupported(format!("a column of type {ty}"));
     if known.element().is_some() {
-        return Err(SqlError::unsupported(format!("a column of type {ty}"))
-            .hint("Put the items in the rows of another table."));
+        return Err(refusal().hint("Put the items in the rows of another table."));
+    }
+    let of_system = ["name", "char"].map(String::from).map(Some);
+    if let DataType::Custom(name, _) = ty
+        && of_system.contains(&function_name(name))
+    {
+        return Err(refusal().hint("Use text."));
+    }
+    if known.is_oid() {
+        return Err(refusal().hint("It is only for system tables. Use bigint."));
     }
     Ok((known, limit))
 }
@@ -1879,13 +2015,12 @@ pub(crate) fn column_type(ty: &DataType) -> Result<(Type, Limit), SqlError> {
             }
             (array_of(element)?, Limit::None)
         }
-        // `pg_catalog.int4` and the like.
+        DataType::Regclass => (Type::Named(Named::Relation), Limit::None),
+        // `pg_catalog.int4`, `oid` and the like.
         DataType::Custom(name, modifiers)
             if modifiers.is_empty()
-                && matches!(split_name(name), Ok((Some(schema), _)) if schema == "pg_catalog") =>
+                && let Some(known) = function_name(name).and_then(|name| type_named(&name)) =>
         {
-            let known = function_name(name).and_then(|name| catalog_type(&name));
-            let known = known.ok_or_else(|| SqlError::unsupported(format!("type {ty}")))?;
             (known, Limit::None)
         }
         DataType::Real
@@ -1907,22 +2042,6 @@ pub(crate) fn column_type(ty: &DataType) -> Result<(Type, Limit), SqlError> {
                  timestamptz and date.",
             ));
         }
-    })
-}
-
-/// The types by the names that they have in `pg_catalog`.
-fn catalog_type(name: &str) -> Option<Type> {
-    Some(match name {
-        "bool" => Type::Bool,
-        "int2" => Type::Int2,
-        "int4" => Type::Int4,
-        "int8" => Type::Int8,
-        "numeric" => Type::Numeric,
-        "text" | "varchar" | "name" => Type::Text,
-        "uuid" => Type::Uuid,
-        "timestamptz" => Type::Timestamptz,
-        "date" => Type::Date,
-        _ => return None,
     })
 }
 

@@ -17,6 +17,7 @@ mod pattern;
 pub(crate) mod plan;
 pub(crate) mod select;
 pub(crate) mod session;
+mod system;
 #[cfg(test)]
 mod testing;
 pub(crate) mod value;

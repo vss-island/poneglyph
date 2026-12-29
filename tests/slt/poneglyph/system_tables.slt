@@ -1,0 +1,192 @@
+# What the system tables show of things that only Poneglyph has or does otherwise
+
+statement ok
+CREATE TABLE a (id int PRIMARY KEY, x int, CHECK (x > 0))
+
+statement ok
+CREATE TABLE b (id uuid PRIMARY KEY DEFAULT uuidv7(), a int REFERENCES a)
+
+statement ok
+CREATE INDEX b_a ON b (a)
+
+query T
+SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'b'::regclass
+----
+uuidv7()
+
+query T
+SELECT datname FROM pg_database
+----
+poneglyph
+
+query TB
+SELECT pg_get_userbyid(relowner), relhastriggers FROM pg_class WHERE oid = 'a'::regclass
+----
+poneglyph t
+
+# Everything has a number of its own.
+query B
+SELECT count(*) = count(DISTINCT oid) FROM pg_class
+----
+t
+
+query B
+SELECT count(*) = count(DISTINCT oid) FROM pg_type
+----
+t
+
+query I
+SELECT count(*) FROM pg_attribute a LEFT JOIN pg_type t ON t.oid = a.atttypid LEFT JOIN pg_class c ON c.oid = a.attrelid WHERE t.oid IS NULL OR c.oid IS NULL
+----
+0
+
+query I
+SELECT count(*) FROM pg_class c WHERE relnatts <> (SELECT count(*) FROM pg_attribute a WHERE a.attrelid = c.oid AND attnum > 0)
+----
+0
+
+# The number stays the same when a table is altered.
+statement ok
+ALTER TABLE a ADD COLUMN was bigint
+
+statement ok
+INSERT INTO a (id, was) SELECT 1, oid FROM pg_class WHERE relname = 'a'
+
+statement ok
+ALTER TABLE a RENAME TO aa
+
+statement ok
+ALTER TABLE aa RENAME COLUMN x TO "Y"
+
+query TB
+SELECT was::oid::regclass, was = 'aa'::regclass::bigint FROM aa
+----
+aa t
+
+query T
+SELECT to_regclass('a')
+----
+NULL
+
+query TT
+SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid IN ('aa'::regclass, 'b'::regclass) ORDER BY 1
+----
+a_x_check "CHECK (\"Y\" > 0)"
+aa_pkey "PRIMARY KEY (id)"
+b_a_fkey "FOREIGN KEY (a) REFERENCES aa(id)"
+b_pkey "PRIMARY KEY (id)"
+
+statement ok
+ALTER TABLE aa ADD CONSTRAINT late CHECK ("Y" < 100) NOT VALID
+
+query TB
+SELECT pg_get_constraintdef(oid, true), convalidated FROM pg_constraint WHERE conname = 'late'
+----
+"CHECK (\"Y\" < 100) NOT VALID" f
+
+statement ok
+DROP TABLE b
+
+query I
+SELECT count(*) FROM pg_class WHERE relname LIKE 'b%' AND relnamespace = 'public'::regnamespace
+----
+0
+
+# A transaction sees what it does to a table, but not one that it makes.
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE aa RENAME TO z
+
+query T
+SELECT relname FROM pg_class WHERE oid = 'z'::regclass
+----
+z
+
+statement ok
+CREATE TABLE new (id int PRIMARY KEY)
+
+query I
+SELECT count(*) FROM pg_class WHERE relname = 'new'
+----
+0
+
+statement error (42P01)
+SELECT 'new'::regclass
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement error (42P01)
+SELECT 'nope'::regclass
+
+statement ok
+ROLLBACK
+
+# Nobody can write to them, or make something that depends on them.
+statement error (0A000)
+INSERT INTO pg_class (relname) VALUES ('x')
+
+statement error (0A000)
+UPDATE pg_class SET relname = 'x'
+
+statement error (42809)
+CREATE INDEX ON pg_class (relname)
+
+statement error (42809)
+CREATE TABLE c (id int PRIMARY KEY REFERENCES pg_class)
+
+statement error (0A000)
+CREATE TABLE c (id int PRIMARY KEY, CHECK (id::regclass::text <> 'aa'))
+
+statement error (0A000)
+ALTER TABLE aa ADD CHECK (format_type(id, 0) <> 'text')
+
+statement error (0A000)
+CREATE TABLE c (id regclass PRIMARY KEY)
+
+statement error (0A000)
+CREATE TABLE c (id int PRIMARY KEY, n name)
+
+statement error (0A000)
+CREATE TABLE c (id int PRIMARY KEY DEFAULT 'aa'::regclass::int)
+
+statement count 1
+INSERT INTO aa VALUES (1) ON CONFLICT (id) DO UPDATE SET "Y" = length(aa.was::oid::regclass::text)
+
+# In conditions and results of other statements names work.
+statement count 1
+UPDATE aa SET "Y" = length('aa'::regclass::text) WHERE was = 'aa'::regclass
+
+query IT
+DELETE FROM aa WHERE was::oid::regclass::text = 'aa' RETURNING "Y", was::oid::regclass
+----
+2 aa
+
+statement ok
+INSERT INTO aa (id) VALUES (1259)
+
+query TI
+SELECT id::regclass, "Y" FROM aa ORDER BY id::regclass LIMIT 1 FOR UPDATE
+----
+pg_class NULL
+
+statement count 1
+INSERT INTO aa (id, was) VALUES ('pg_type'::regclass::int, to_regclass('aa'))
+
+query T
+UPDATE aa SET "Y" = length(id::oid::regclass::text) WHERE id = 1247 RETURNING was::oid::regclass
+----
+aa
+
+statement count 1
+UPDATE aa SET was = length(id::oid::regclass::text) + 1 WHERE id = 1247
+
+query II
+SELECT "Y", was FROM aa WHERE id = 1247
+----
+7 8

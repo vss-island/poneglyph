@@ -377,12 +377,7 @@ impl Session {
         if self.status() == Status::Failed && !ends {
             return Err(failed_transaction());
         }
-        let plan = planned.transpose().map_err(|e| match &self.transaction {
-            Some(open) if e.code == code::NO_TABLE && open.creates_any() => e.hint(
-                "A table can only be used after the transaction that creates it has committed.",
-            ),
-            _ => e,
-        })?;
+        let plan = planned.transpose().map_err(|e| self.with_hint(e))?;
         Ok(Prepared {
             plan,
             params: params
@@ -401,6 +396,15 @@ impl Session {
         // Those of a value, a constraint, and a name or type.
         let classes = ["22", "23", "42"];
         self.db.has_other_nodes && classes.iter().any(|class| e.code.starts_with(class))
+    }
+
+    fn with_hint(&self, e: SqlError) -> SqlError {
+        match &self.transaction {
+            Some(open) if e.code == code::NO_TABLE && open.creates_any() => e.hint(
+                "A table can only be used after the transaction that creates it has committed.",
+            ),
+            _ => e,
+        }
     }
 
     /// All tables as the transaction sees them.
@@ -460,6 +464,12 @@ impl Session {
                 }
                 result => return result,
             };
+            // If it knew the newest tables, only a name in a text can be missing, as in `'a'::regclass`. But a COMMIT
+            // fails because of what was written before.
+            let knew_all = self.db.catalog().changes == catalog.changes;
+            if !alone && knew_all && !matches!(plan, Plan::Commit) {
+                return Err(self.with_hint(error));
+            }
             if !alone {
                 // It is either gone, or there is another one with its name.
                 prepared.plan_again(&self.catalog())?;
@@ -590,8 +600,18 @@ impl Session {
                 columns: select.columns.clone(),
                 rows: self.select_for_update(select, params).await?,
             }),
-            Plan::Insert(insert) => self.insert(insert, params).await,
-            Plan::Change(change) => self.change(change, params).await,
+            Plan::Insert(insert) => {
+                let known = insert.knowing(|| {
+                    select::system(&self.db, self.transaction.as_ref().map(|open| &open.own))
+                });
+                self.insert(known.as_ref().unwrap_or(insert), params).await
+            }
+            Plan::Change(change) => {
+                let known = change.knowing(|| {
+                    select::system(&self.db, self.transaction.as_ref().map(|open| &open.own))
+                });
+                self.change(known.as_ref().unwrap_or(change), params).await
+            }
         }
     }
 
@@ -1685,7 +1705,10 @@ impl Open {
                 let known = (table.number, table.version);
                 Ok((table, Some(known)))
             }
-            _ => unreachable!("those have a schema"),
+            _ => {
+                let message = format!("\"{name}\" is a system table");
+                Err(SqlError::new(code::WRONG_OBJECT, message))
+            }
         }
     }
 
@@ -1880,7 +1903,10 @@ impl Open {
             output.push(new.clone());
             // If the client sees the new rows, they have to be exactly these.
             // And if they are found by other values than the primary key, a shard can't find them again.
-            let can_repeat = insert.returning.is_none() && !step.sets_keys() && index.is_none();
+            let can_repeat = insert.returning.is_none()
+                && !step.sets_keys()
+                && !step.looks_up()
+                && index.is_none();
             let step = can_repeat.then_some(step);
             // Each has its own copy of what the subqueries returned, and shards don't take more than this.
             let step = step.filter(|step| {

@@ -1067,6 +1067,23 @@ fn a_new_table_does_not_refer_to_one_that_somebody_else_made() {
     assert_eq!(a.run("SELECT * FROM staff"), Err(code::NO_TABLE.into()));
 }
 
+/// Clients only try again if the code says that others were in the way.
+#[test]
+fn a_table_that_changes_before_the_commit_is_not_missing() {
+    let mut a = Client::new();
+    let mut b = a.other();
+    a.ok("CREATE TABLE firms (id int PRIMARY KEY, n int, CONSTRAINT one UNIQUE (n))");
+    a.ok("INSERT INTO firms VALUES (1, 1)");
+    // The COMMIT looks for the value.
+    a.ok("BEGIN; UPDATE firms SET n = NULL WHERE id = 1; INSERT INTO firms VALUES (2, 1)");
+    b.ok("ALTER TABLE firms DROP CONSTRAINT one");
+    assert_eq!(a.run("COMMIT"), Err(code::SERIALIZATION.into()));
+    // This name is really missing, also after others have changed something.
+    a.ok("BEGIN");
+    assert_eq!(a.run("SELECT 'nope'::regclass"), Err(code::NO_TABLE.into()));
+    a.ok("ROLLBACK");
+}
+
 /// A transaction from before the constraint can write a row just after a deletion has searched for such rows. The
 /// shards don't know that this row needs the deleted one.
 #[test]

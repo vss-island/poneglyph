@@ -399,10 +399,19 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
   `VALUES`. What the query has read isn't checked again at the `COMMIT`, as for subqueries. The new rows have to fit into one
   transaction, and the query can't return more than 56,173 rows, also if `ON CONFLICT` would skip them. So copy a large
   table in parts.
+- **System tables** such as `pg_class`, `pg_attribute` and `pg_constraint` show the tables like in Postgres, so `\d` and the
+  other commands of `psql` for looking around work. `'entries'::regclass`, `to_regclass`, `format_type`, `pg_get_indexdef`
+  and `pg_get_constraintdef` work too.
+  - Tables that exist only for features that Poneglyph doesn't have, such as `pg_trigger`, are empty. `pg_proc` is empty
+    too. Of `information_schema`, there are only `tables` and `columns`.
+  - The sizes of tables aren't known, so `\dt+` leaves them out. Names in system tables have the type `text`.
+  - `oid` and `regclass` exist only in queries. A column of a table can be a `bigint` instead, and a `CHECK` can't
+    look at the system tables.
+  - After a table was made in a transaction, they show it only after the `COMMIT`.
 - **Arrays** save round trips: `WHERE id = ANY ($1)` finds many rows with one prepared statement, and uses the primary key
   or an index like `IN`. `INSERT INTO entries SELECT * FROM unnest($1::int[], $2::bigint[], …)` inserts many.
-  - asyncpg for Python looks up array types other than `text[]` in the system tables of Postgres, which don't exist yet. So
-    write `= ANY ($1::text[]::uuid[])` there.
+  - asyncpg for Python looks up array types other than `text[]` in the system tables with a `WITH RECURSIVE`, which
+    doesn't exist yet. So write `= ANY ($1::text[]::uuid[])` there.
   - They exist only while a query runs, with one dimension and up to 64 MiB. A column of a table can't have an array.
   - `array_agg` and `string_agg` bring all of their values to the node that got the query. They can't have `OVER`.
   - `unnest` and `generate_series` can't use columns of other tables in the same `FROM`, and can't stand in the
@@ -513,9 +522,8 @@ on the node that got the query. If the conditions name the columns that decide t
 - The server only accepts clients from its own machine, because there are no passwords yet.
 - A node can't be taken out of the cluster file, but all its shards can move away. Shards don't move by
   themselves, and a node that starts again doesn't get back the shards that it led.
-- `NATURAL JOIN`, joins in parentheses, savepoints and `REPEATABLE READ` don't exist yet. Neither do the system
-  tables of Postgres, so `\d` in psql and tools such as SQLAlchemy don't work.
-  `information_schema.tables` and `information_schema.columns` do.
+- `NATURAL JOIN`, joins in parentheses, savepoints and `REPEATABLE READ` don't exist yet. Tools such as
+  SQLAlchemy can run SQL, but can't read which tables there are yet.
 - A search without a condition on the first columns of the primary key or an index looks at every row. It takes turns
   with transactions, and slows them down meanwhile. The whole result is built in memory.
 - A join keeps what it needs of its tables in memory. It is refused if that is more than 5 million rows

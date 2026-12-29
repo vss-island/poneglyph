@@ -209,6 +209,79 @@ fn the_first_steps_of_the_readme_work() {
 
 #[test]
 #[ignore = "needs psql"]
+fn psql_describes_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::open(dir.path());
+    let run = |sql: &str| {
+        let output = finish(
+            server
+                .psql()
+                .args(["-P", "format=aligned", "-P", "tuples_only=off", "-c", sql])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let err = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success() && err.is_empty(), "{sql}: {err}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    run(
+        "CREATE TABLE accounts (id int PRIMARY KEY, owner varchar(40) NOT NULL, balance numeric(20, 2) DEFAULT 1.50, CHECK (id > 0), UNIQUE (owner))",
+    );
+    run(
+        "CREATE TABLE entries (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), account int NOT NULL REFERENCES accounts, at timestamptz DEFAULT now())",
+    );
+    run("CREATE INDEX entries_account ON entries (account, at)");
+    // Each line as Postgres shows it.
+    let expected = r#"                     Table "public.accounts"
+ Column  |         Type          | Collation | Nullable | Default 
+---------+-----------------------+-----------+----------+---------
+ id      | integer               |           | not null | 
+ owner   | character varying(40) |           | not null | 
+ balance | numeric(20,2)         |           |          | 1.50
+Indexes:
+    "accounts_pkey" PRIMARY KEY, btree (id)
+    "accounts_owner_key" UNIQUE CONSTRAINT, btree (owner)
+Check constraints:
+    "accounts_id_check" CHECK (id > 0)
+Referenced by:
+    TABLE "entries" CONSTRAINT "entries_account_fkey" FOREIGN KEY (account) REFERENCES accounts(id)
+"#;
+    assert_eq!(run("\\d accounts").trim_end(), expected.trim_end());
+    let entries = run("\\d+ entries");
+    for line in [
+        " id      | uuid                     |           | not null | gen_random_uuid() | plain   |             |              | ",
+        "    \"entries_account\" btree (account, at)",
+        "    \"entries_account_fkey\" FOREIGN KEY (account) REFERENCES accounts(id)",
+    ] {
+        assert!(entries.lines().any(|l| l == line), "{line}: {entries}");
+    }
+    // These have to work, whatever they show.
+    for command in [
+        "\\d",
+        "\\d+",
+        "\\dt",
+        "\\dt+",
+        "\\di",
+        "\\d entries_account",
+        "\\l",
+        "\\dn",
+        "\\du",
+        "\\df",
+        "\\dv",
+        "\\dT",
+        "\\dx",
+        "\\ds",
+        "\\dp",
+        "\\d pg_class",
+    ] {
+        run(command);
+    }
+}
+
+#[test]
+#[ignore = "needs psql"]
 fn psql_shows_errors_and_goes_on() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::open(dir.path());
@@ -243,7 +316,8 @@ fn psql_shows_errors_and_goes_on() {
     assert!(out.contains("1|ä\n2|(null)\n3|\n"), "{out}");
     assert!(out.contains("3 rows, 16.0"), "{out}");
     assert!(out.ends_with("ä\n"), "{out}");
-    for expected in ["22012", "information_schema.tables", "42601", "25P02"] {
+    assert!(out.contains("public|t|table|poneglyph\n"), "{out}");
+    for expected in ["22012", "42601", "25P02"] {
         assert!(err.contains(expected), "{expected}: {err}");
     }
 }

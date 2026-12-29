@@ -539,6 +539,7 @@ pub(super) fn plan_for_update(
         let message = format!("relation \"{name}\" in FOR UPDATE clause not found in FROM clause");
         SqlError::new(code::NO_TABLE, message)
     };
+    rows.show_names();
     let mut named = query.locks.iter().filter_map(|lock| lock.of.as_ref());
     let table = match rows.tables.as_slice() {
         [] => {

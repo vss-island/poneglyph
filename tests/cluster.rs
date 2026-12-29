@@ -822,6 +822,34 @@ async fn a_node_that_is_away_only_stops_its_own_shards() {
         .unwrap();
     let sql = "SELECT count(*) FROM information_schema.tables WHERE table_name = 'more'";
     assert_eq!(text(&two, sql).await.unwrap(), "1");
+    // Also by its name, although nobody has used it on the other node yet.
+    let steps = [
+        (&one, "CREATE TABLE named (id int PRIMARY KEY)"),
+        (&two, "SELECT to_regclass('named')"),
+        (&one, "ALTER TABLE named RENAME TO renamed"),
+        (
+            &two,
+            "INSERT INTO notes VALUES (4, to_regclass('named')) RETURNING note",
+        ),
+        (
+            &two,
+            "INSERT INTO notes VALUES (5, to_regclass('renamed')) RETURNING note",
+        ),
+        (&one, "DROP TABLE renamed"),
+        (
+            &two,
+            "UPDATE notes SET note = to_regclass('renamed') WHERE id = 5 RETURNING note",
+        ),
+        (&two, "DELETE FROM notes WHERE id > 3"),
+    ];
+    let mut answers = Vec::new();
+    for (node, sql) in steps {
+        answers.push(text(node, sql).await.unwrap());
+    }
+    assert_eq!(
+        answers,
+        ["", "named", "", "null", "renamed", "", "null", ""]
+    );
     let sql = "SELECT note FROM notes ORDER BY id";
     assert_eq!(text(&two, sql).await.unwrap(), "one two three");
 

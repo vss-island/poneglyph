@@ -31,6 +31,7 @@ pub(super) fn run<S: Deref<Target = Select>>(
     let args = args.iter().map(|e| e.eval(&no_columns));
     let args = args.collect::<Result<Vec<_>, _>>()?;
     match function {
+        SetFunction::Nothing => {}
         SetFunction::Series => {
             let [Value::Int(first), Value::Int(last), Value::Int(step)] = args[..] else {
                 return Ok(()); // One of them is null.
