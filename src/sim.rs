@@ -16,7 +16,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::log::{Log, LogIdentity};
-use crate::numbers::{AttemptNumber, Lsn, RowPlace, ShardCount, StepNumber, TableNumber, Time};
+use crate::numbers::{
+    AttemptNumber, Epoch, Lsn, RowPlace, ShardCount, StepNumber, TableNumber, Time,
+};
 use crate::pace::Pace;
 use crate::question::Ask;
 use crate::record::{Attempt, Entry, Key, LoggedWrite, Record};
@@ -563,7 +565,7 @@ struct Cluster {
     inboxes: Vec<VecDeque<Input<Token>>>,
     recovered: Vec<bool>,
     /// Goes up when a shard is replaced.
-    epochs: Vec<u64>,
+    epochs: Vec<Epoch>,
     sent: Vec<Transaction>,
     unanswered: HashMap<Token, Transaction>,
     answers: HashMap<Token, Result<CommitReceipt, Reject>>,
@@ -612,7 +614,7 @@ impl Cluster {
             shards: Vec::new(),
             inboxes: Vec::new(),
             recovered: Vec::new(),
-            epochs: vec![1; shard_count],
+            epochs: vec![Epoch::FIRST; shard_count],
             sent: Vec::new(),
             unanswered: HashMap::new(),
             answers: HashMap::new(),

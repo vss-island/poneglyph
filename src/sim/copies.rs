@@ -45,7 +45,7 @@ struct Copy {
 struct Group {
     copies: Vec<Copy>,
     /// Who has led in which term.
-    leaders: BTreeMap<u64, usize>,
+    leaders: BTreeMap<Epoch, usize>,
     /// What some copy has said is confirmed.
     confirmed: Vec<Vec<u8>>,
     /// Who has the copies, as the last copy that heard of it said.
@@ -388,7 +388,7 @@ impl Machines {
         is_repaired
     }
 
-    fn vote(&self, shard: usize, i: usize) -> Option<(u64, u64)> {
+    fn vote(&self, shard: usize, i: usize) -> Option<(Epoch, u64)> {
         let replica = self.groups[shard].copies[i].replica.as_ref();
         replica.map(|r| r.term_and_vote())
     }
