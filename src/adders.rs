@@ -276,6 +276,7 @@ mod tests {
                         let update = Write::Update {
                             key: key(),
                             steps: vec![first],
+                            otherwise: None,
                         };
                         let checked = t.state.check(&[(0, update)], &steps).unwrap();
                         let writes = match checked {

@@ -246,7 +246,7 @@ fn what_is_not_understood_is_refused() {
         "VALUES (1)",
         "INSERT INTO items SELECT 1",
         "INSERT INTO items DEFAULT VALUES",
-        "INSERT INTO items VALUES (1) ON CONFLICT (id) DO UPDATE SET stock = 1",
+        "INSERT INTO items VALUES (1) ON CONFLICT ON CONSTRAINT items_pkey DO UPDATE SET stock = 1",
         "WITH a AS (SELECT 1) INSERT INTO items VALUES (1)",
         "UPDATE items SET stock = 1 FROM sales",
         "UPDATE items SET (stock, id) = (1, 2)",
@@ -397,7 +397,7 @@ fn an_insert_fills_in_the_other_columns() {
     }
     for conflict in ["", "(id, shop, day)", "(shop, day, id)"] {
         let sql = format!("INSERT INTO sales VALUES (1, 2, 3) ON CONFLICT {conflict} DO NOTHING");
-        assert!(insert(&sql, &shop).skip_existing);
+        assert!(matches!(insert(&sql, &shop).on_conflict, OnConflict::Skip));
     }
 }
 

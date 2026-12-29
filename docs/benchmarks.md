@@ -54,6 +54,18 @@ than that between two runs.
 Before both, an `UPDATE` failed if somebody else had changed the row since it was read, and clients had to send each
 transfer of `busy-random-ids` about five times. Now no transfer is sent again.
 
+### Totals that may not be there yet
+
+A payment that is stored, and added to a daily total with `ON CONFLICT DO UPDATE`, sent as four statements by 128 clients of
+`pgbench -M prepared` for 3 seconds. This isn't part of `cargo bench`. Payments per second:
+
+| Totals | Postgres | Poneglyph |
+| --- | ---: | ---: |
+| 4 | 4,200 | **23,400** to **24,100** |
+| 100,000 | 21,900 | **23,600** to **24,700** |
+
+It is as fast as an `UPDATE` of totals that are there.
+
 ### While somebody reads
 
 One more client runs the same large query again and again. The numbers are transfers per second, and for the

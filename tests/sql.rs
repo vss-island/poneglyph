@@ -477,7 +477,7 @@ async fn what_is_not_supported_is_refused() {
         "SELECT row_number() OVER () FROM t",
         "SELECT * INTO u FROM t",
         "INSERT INTO t SELECT 1, 'x'",
-        "INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'y'",
+        "INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET (a, b) = (2, 'y')",
         "CREATE TABLE u (a int PRIMARY KEY, b float)",
         "CREATE TABLE u (a int PRIMARY KEY, b int UNIQUE)",
         "CREATE TABLE u (a int PRIMARY KEY, b timestamptz CHECK (b < now()))",
@@ -1688,6 +1688,95 @@ async fn a_check_holds_whatever_many_clients_do() {
     assert_eq!(text(&client, sql).await.unwrap(), expected);
     let sql = "SELECT sum(b) FROM t WHERE a > 1";
     assert_eq!(text(&client, sql).await.unwrap(), spent.to_string());
+}
+
+/// Many clients book payments and add them to totals that may not be there yet, on several shards.
+#[tokio::test(flavor = "multi_thread")]
+async fn totals_are_made_and_added_to_by_many_clients() {
+    const ROUNDS: i64 = 60;
+    const CLIENTS: i64 = 12;
+    let server = Server::start(4);
+    let client = server.connect().await;
+    let sql = "CREATE TABLE payments (id bigint PRIMARY KEY, account int, day int, amount bigint);
+               CREATE TABLE totals (account int, day int, total bigint NOT NULL,
+                   payments int NOT NULL DEFAULT 1, note text, PRIMARY KEY (account, day))";
+    client.batch_execute(sql).await.unwrap();
+    let work = (0..CLIENTS).map(async |n| {
+        let client = server.connect().await;
+        for round in 0..ROUNDS {
+            // All of them come to a new day at about the same time.
+            let (id, day, amount) = (n * ROUNDS + round, round / 4, n + 1);
+            let total = |account, amount, more: &str| {
+                format!(
+                    "INSERT INTO totals VALUES ({account}, {day}, {amount})
+                     ON CONFLICT (account, day) DO UPDATE SET total = totals.total + excluded.total,
+                     payments = totals.payments + 1{more}"
+                )
+            };
+            // The last one isn't only an addition.
+            let note = if n % 4 == 0 { ", note = 'again'" } else { "" };
+            let sql = format!(
+                "BEGIN; INSERT INTO payments VALUES ({id}, 1, {day}, {amount}); {}; {}; COMMIT",
+                total(1, amount, note),
+                total(2 + n % 3, -amount, ""),
+            );
+            // None of them has to try again.
+            client.batch_execute(&sql).await.unwrap();
+            // Neither has a statement by itself, even if it needs the row that it has seen.
+            let sql = total(9, 1, "") + " RETURNING total";
+            let mine: i64 = client.query_one(&sql, &[]).await.unwrap().get(0);
+            assert!((1..=4 * CLIENTS).contains(&mine), "{mine}");
+        }
+    });
+    futures::future::join_all(work).await;
+    let ask = async |sql: &str| text(&client, sql).await.unwrap();
+    let totals =
+        ask("SELECT day, total, payments FROM totals WHERE account = 1 ORDER BY day").await;
+    let sql = "SELECT day, sum(amount), count(*) FROM payments GROUP BY day ORDER BY day";
+    assert_eq!(totals, ask(sql).await);
+    let sql = "SELECT sum(total), sum(payments) FROM totals WHERE account < 9";
+    assert_eq!(ask(sql).await, format!("0|{}", 2 * CLIENTS * ROUNDS));
+    let sql = "SELECT min(total), max(total), count(*) FROM totals WHERE account = 9";
+    let each = 4 * CLIENTS;
+    assert_eq!(ask(sql).await, format!("{each}|{each}|{}", ROUNDS / 4));
+}
+
+/// Others delete a row and make it again, while many add to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_that_comes_and_goes_can_be_added_to() {
+    const ROUNDS: i64 = 200;
+    let server = Server::start(3);
+    let client = server.connect().await;
+    let sql = "CREATE TABLE t (a int PRIMARY KEY, n bigint NOT NULL); INSERT INTO t VALUES (0, 0)";
+    client.batch_execute(sql).await.unwrap();
+    let add = (0..6).map(async |_| {
+        let client = server.connect().await;
+        for round in 0..ROUNDS {
+            let a = 1 + round % 3;
+            let sql = format!(
+                "INSERT INTO t VALUES ({a}, 1), (0, 1) ON CONFLICT (a) DO UPDATE SET n = t.n + excluded.n"
+            );
+            assert_eq!(client.execute(&sql, &[]).await.unwrap(), 2);
+        }
+    });
+    // Moves what has come together elsewhere.
+    let take = async || {
+        let client = server.connect().await;
+        let mut taken = 0;
+        for round in 0..ROUNDS {
+            let sql = format!("DELETE FROM t WHERE a = {} RETURNING n", 1 + round % 3);
+            let row = client.query_opt(&sql, &[]).await.unwrap();
+            taken += row.map_or(0, |row| row.get::<_, i64>(0));
+        }
+        taken
+    };
+    let (_, taken) = futures::join!(futures::future::join_all(add), take());
+    assert!(taken > 0);
+    let sql = "SELECT coalesce(sum(n), 0) FROM t WHERE a > 0";
+    let left: i64 = text(&client, sql).await.unwrap().parse().unwrap();
+    assert_eq!(taken + left, 6 * ROUNDS);
+    let all = text(&client, "SELECT n FROM t WHERE a = 0").await.unwrap();
+    assert_eq!(all, (6 * ROUNDS).to_string());
 }
 
 /// The rule was met when the statement ran, but not any more at the COMMIT.

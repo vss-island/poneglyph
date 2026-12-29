@@ -895,6 +895,7 @@ impl Cluster {
                 Write::Update {
                     key,
                     steps: vec![StepNumber::new(number)],
+                    otherwise: None,
                 }
             } else {
                 Write::ChangeRow {
