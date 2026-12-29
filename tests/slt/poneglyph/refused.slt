@@ -29,12 +29,24 @@ SELECT * FROM t(1)
 statement error (0A000)
 SELECT x.a FROM t x JOIN LATERAL (SELECT a FROM t) y ON true
 
-# Subqueries that depend on the row around them.
-statement error (42P01)
-SELECT a FROM t WHERE EXISTS (SELECT 1 FROM t u WHERE u.b = t.a)
+# Subqueries. This sum is one of the rows of the query around it.
+statement error (0A000)
+SELECT (SELECT sum(t.a) FROM t u) FROM t
 
-statement error (42703)
-SELECT a FROM t WHERE 1 = (SELECT count(*) FROM (SELECT 1 AS c) u WHERE c = b)
+statement error (0A000)
+SELECT (SELECT sum((SELECT t.a)) FROM t u) FROM t
+
+statement error (0A000)
+SELECT x.a FROM t x LEFT JOIN t y ON EXISTS (SELECT 1 FROM t WHERE a = x.a)
+
+statement error (0A000)
+SELECT x.a FROM t x JOIN t y ON EXISTS (SELECT 1 FROM t WHERE a = x.a) RIGHT JOIN t z ON x.a = z.a
+
+statement error (0A000)
+DELETE FROM t RETURNING (SELECT count(*) FROM t u WHERE u.a = t.a)
+
+statement error (0A000)
+INSERT INTO t VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET b = (SELECT max(b) FROM t u WHERE u.a = excluded.a)
 
 statement error (0A000)
 SELECT a FROM t WHERE (a, b) IN (SELECT a, b FROM t)
@@ -86,9 +98,6 @@ UPDATE t SET (a, b) = (1, 5)
 
 statement error (0A000)
 UPDATE t SET b = 5 LIMIT 1
-
-statement error (42P01)
-UPDATE t SET b = (SELECT count(*) FROM t u WHERE u.b = t.a)
 
 statement error (0A000)
 DELETE FROM t USING t x

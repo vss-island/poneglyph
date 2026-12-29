@@ -53,6 +53,11 @@ pub(crate) enum Expr {
     InSet(Box<Expr>, Arc<ValueSet>),
     /// A subquery that has failed, which only matters if its value is needed.
     Failed(Box<SqlError>),
+    /// A value of the row around a subquery, by its number in [`Subquery::args`]. [`Expr::fill_outer`]
+    /// replaces it.
+    ///
+    /// [`Subquery::args`]: super::plan::Subquery::args
+    Outer(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,7 +130,8 @@ impl Expr {
             | Self::Param(_)
             | Self::Column(_)
             | Self::Subquery(_)
-            | Self::Failed(_) => {}
+            | Self::Failed(_)
+            | Self::Outer(_) => {}
             Self::Cast(e, _, _)
             | Self::Not(e)
             | Self::IsNull(e)
@@ -176,7 +182,11 @@ impl Expr {
     /// Whether every column in this is one of those that `f` accepts.
     pub fn has_only(&self, f: &impl Fn(usize) -> bool) -> bool {
         match self {
-            Self::Const(_) | Self::Param(_) | Self::Subquery(_) | Self::Failed(_) => true,
+            Self::Const(_)
+            | Self::Param(_)
+            | Self::Subquery(_)
+            | Self::Failed(_)
+            | Self::Outer(_) => true,
             Self::Column(index) => f(*index),
             Self::Cast(e, _, _)
             | Self::Not(e)
@@ -228,17 +238,76 @@ impl Expr {
         });
     }
 
-    /// Puts in the results of the subqueries.
-    pub fn answer(&mut self, answers: &Answers) {
-        if answers.is_empty() {
-            return;
+    /// Whether it is a function that returns something else every time.
+    pub fn is_random(&self) -> bool {
+        use Function::{UuidV4, UuidV7, UuidV7Beside};
+        matches!(self, Self::Call(UuidV7 | UuidV4 | UuidV7Beside, _))
+    }
+
+    /// Whether this or something in it is what `f` looks for.
+    pub fn has(&self, f: impl Fn(&Self) -> bool) -> bool {
+        let mut found = false;
+        self.clone().visit(&mut |e| found |= f(e));
+        found
+    }
+
+    /// The numbers of the subqueries in this.
+    pub fn subqueries(&self) -> Vec<usize> {
+        let mut found = Vec::new();
+        self.clone().visit(&mut |e| {
+            if let Self::Subquery(index) | Self::InSubquery(_, index) = e {
+                found.push(*index);
+            }
+        });
+        found
+    }
+
+    /// Splits a condition into those that all have to be true, in their order.
+    pub fn conditions(self) -> Vec<Self> {
+        let mut found = Vec::new();
+        let mut rest = vec![self];
+        while let Some(e) = rest.pop() {
+            match e {
+                Self::And(a, b) => rest.extend([*b, *a]),
+                e => found.push(e),
+            }
         }
+        found
+    }
+
+    /// The condition that all of these are true.
+    pub fn all(conditions: impl IntoIterator<Item = Self>) -> Option<Self> {
+        let both = |a, b| Self::And(Box::new(a), Box::new(b));
+        conditions.into_iter().reduce(both)
+    }
+
+    /// Puts in the values of the row around the query.
+    pub fn fill_outer(&mut self, values: &[Value]) {
+        self.visit(&mut |e| {
+            if let Self::Outer(index) = e {
+                *e = Self::Const(values[*index].clone());
+            }
+        });
+    }
+
+    /// Puts in the results of the subqueries. Those that depend on the row stay.
+    pub fn answer(&mut self, answers: &Answers) {
+        if !answers.is_empty() {
+            self.answer_with(|index| answers.get(index));
+        }
+    }
+
+    /// The same, with a function that finds the results.
+    pub fn answer_with<'a>(&mut self, find: impl Fn(usize) -> Option<&'a Answer>) {
         self.visit(&mut |e| {
             let index = match e {
                 Self::Subquery(index) | Self::InSubquery(_, index) => *index,
                 _ => return,
             };
-            let new = match (answers.get(index), &mut *e) {
+            let Some(answer) = find(index) else {
+                return;
+            };
+            let new = match (answer, &mut *e) {
                 (Answer::Failed(e), _) => Self::Failed(e.clone()),
                 (Answer::Set(set), Self::InSubquery(e, _)) => {
                     let value = std::mem::replace(&mut **e, Self::Const(Value::Null));
@@ -261,6 +330,7 @@ impl Expr {
                     | Self::Param(_)
                     | Self::Subquery(_)
                     | Self::InSubquery(..)
+                    | Self::Outer(_)
                     | Self::Call(
                         Function::Now
                             | Function::UuidV7
@@ -282,6 +352,7 @@ impl Expr {
             }
             Self::InSet(e, set) => set.contains(&e.eval(row)?),
             Self::Failed(e) => return Err((**e).clone()),
+            Self::Outer(_) => unreachable!("the values of the row around it were filled in"),
             Self::Column(index) => row(*index),
             Self::Cast(e, from, to) => e.eval(row)?.cast(*from, *to)?,
             Self::Arith(op, a, b, ty) => arith(*op, a.eval(row)?, b.eval(row)?, *ty)?,

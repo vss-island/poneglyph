@@ -175,8 +175,18 @@ impl Item {
     }
 }
 
+/// A query around the one that is being resolved.
+pub(crate) struct Around {
+    scope: Scope,
+    grouping: Option<Grouping>,
+    /// What the query directly within it needs from its rows. There, [`Expr::Outer`] stands for these.
+    args: Vec<Typed>,
+}
+
 pub(crate) struct Binder<'a> {
     pub params: &'a mut Vec<Option<Type>>,
+    /// The queries around this one whose columns it can use, the outermost first.
+    pub around: &'a mut Vec<Around>,
     pub scope: Scope,
     /// Set while binding expressions that see groups instead of rows.
     pub grouping: Option<Grouping>,
@@ -228,11 +238,13 @@ fn function_name(name: &ObjectName) -> Option<String> {
 impl<'a> Binder<'a> {
     pub fn new(
         params: &'a mut Vec<Option<Type>>,
+        around: &'a mut Vec<Around>,
         scope: Scope,
         catalog: Option<&'a Catalog>,
     ) -> Self {
         Self {
             params,
+            around,
             scope,
             grouping: None,
             catalog,
@@ -397,10 +409,10 @@ impl<'a> Binder<'a> {
         };
         match ast {
             ast::Expr::Nested(e) => self.bind(e),
-            ast::Expr::Identifier(name) => self.bind_column(None, name),
+            ast::Expr::Identifier(name) => self.bind_column(ast, None, name),
             ast::Expr::CompoundIdentifier(parts) => match parts.as_slice() {
-                [table, name] => self.bind_column(Some((None, table)), name),
-                [schema, table, name] => self.bind_column(Some((Some(schema), table)), name),
+                [table, name] => self.bind_column(ast, Some((None, table)), name),
+                [schema, table, name] => self.bind_column(ast, Some((Some(schema), table)), name),
                 _ => Err(SqlError::unsupported(ast)),
             },
             ast::Expr::Value(value) => self.bind_literal(&value.value),
@@ -579,22 +591,22 @@ impl<'a> Binder<'a> {
             }
             ast::Expr::Function(function) => self.bind_function(function),
             ast::Expr::Subquery(query) => {
-                let select = self.plan_subquery(query)?;
+                let (select, args) = self.plan_subquery(query)?;
                 let [column] = &select.columns[..] else {
                     let message = "subquery must return only one column";
                     return Err(SqlError::new(code::SYNTAX, message));
                 };
                 let ty = column.ty;
-                let index = self.add_subquery(select, SubqueryKind::Value);
+                let index = self.add_subquery(select, SubqueryKind::Value, args);
                 Ok(Typed::new(Expr::Subquery(index), ty))
             }
             ast::Expr::Exists { subquery, negated } => {
-                let mut select = self.plan_subquery(subquery)?;
+                let (mut select, args) = self.plan_subquery(subquery)?;
                 // Nobody sees these.
                 select.output.clear();
                 select.columns.clear();
                 select.order.clear();
-                let index = self.add_subquery(select, SubqueryKind::Exists);
+                let index = self.add_subquery(select, SubqueryKind::Exists, args);
                 boolean(negate(Expr::Subquery(index), *negated))
             }
             ast::Expr::In {
@@ -604,7 +616,7 @@ impl<'a> Binder<'a> {
                 global: false,
             } => {
                 let value = self.bind(expr)?;
-                let mut select = self.plan_subquery(query)?;
+                let (mut select, args) = self.plan_subquery(query)?;
                 let [column] = &select.columns[..] else {
                     let message = match select.columns.len() {
                         0 => "subquery has too few columns",
@@ -615,14 +627,15 @@ impl<'a> Binder<'a> {
                 let column = Typed::new(select.output.remove(0), column.ty);
                 let (value, column) = self.pair("=", value, column)?;
                 select.output.push(*column);
-                let index = self.add_subquery(select, SubqueryKind::Set);
+                let index = self.add_subquery(select, SubqueryKind::Set, args);
                 boolean(negate(Expr::InSubquery(value, index), *negated))
             }
             _ => Err(SqlError::unsupported(format!("the expression {ast}"))),
         }
     }
 
-    fn plan_subquery(&mut self, query: &ast::Query) -> Result<Select, SqlError> {
+    /// Also returns what the query needs from the rows around it.
+    fn plan_subquery(&mut self, query: &ast::Query) -> Result<(Select, Vec<Expr>), SqlError> {
         let Some(catalog) = self.catalog else {
             return Err(SqlError::unsupported("a subquery here"));
         };
@@ -630,27 +643,91 @@ impl<'a> Binder<'a> {
             // Whatever comes of it is not used. Without this, every query within others would double the work.
             return Err(SqlError::unsupported("a subquery in GROUP BY"));
         }
-        plan_subquery(query, catalog, self.params).map_err(|e| match &*e.code {
-            code::NO_COLUMN | code::NO_TABLE
-                if e.hint.is_none() && !self.scope.items.is_empty() =>
-            {
-                e.hint("A subquery can't use the columns of the query around it yet.")
-            }
-            _ => e,
-        })
+        self.around.push(Around {
+            scope: std::mem::take(&mut self.scope),
+            grouping: self.grouping.take(),
+            args: Vec::new(),
+        });
+        let select = plan_subquery(query, catalog, self.params, self.around);
+        let this = self.around.pop().expect("it was just pushed");
+        self.scope = this.scope;
+        self.grouping = this.grouping;
+        let args = this.args.into_iter().map(|arg| arg.expr);
+        Ok((select?, args.collect()))
     }
 
     /// Returns the number that stands for the subquery in expressions.
-    fn add_subquery(&mut self, select: Select, kind: SubqueryKind) -> usize {
-        self.subqueries.push(Subquery { select, kind });
+    fn add_subquery(&mut self, select: Select, kind: SubqueryKind, args: Vec<Expr>) -> usize {
+        self.subqueries.push(Subquery { select, kind, args });
         self.subqueries.len() - 1
+    }
+
+    /// Whether one of the subqueries from this one on needs the row around it.
+    pub fn has_dependent(&self, first: usize) -> bool {
+        self.subqueries[first..].iter().any(Subquery::is_dependent)
+    }
+
+    /// The query around this one whose column a name stands for, if this one has nothing with that name. As
+    /// in Postgres, that is the nearest one with such a table, or with such a column if no table is named.
+    fn find_around(
+        &self,
+        table: Option<(Option<&str>, &str)>,
+        name: &str,
+    ) -> Result<Option<usize>, SqlError> {
+        let has = |scope: &Scope| match table {
+            Some((schema, table)) => Ok(find_table(scope, schema, table).is_some()),
+            None => Ok::<_, SqlError>(scope.find(name)?.is_some()),
+        };
+        if has(&self.scope)? {
+            return Ok(None);
+        }
+        for (index, around) in self.around.iter().enumerate().rev() {
+            if has(&around.scope)? {
+                return Ok(Some(index));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolves a column of the query around this one with that index.
+    fn bind_around(&mut self, ast: &ast::Expr, index: usize) -> Result<Typed, SqlError> {
+        let mut inner = self.around.split_off(index);
+        let around = &mut inner[0];
+        let mut binder = Binder::new(
+            self.params,
+            self.around,
+            std::mem::take(&mut around.scope),
+            None,
+        );
+        binder.grouping = around.grouping.take();
+        let bound = binder.bind(ast);
+        around.scope = binder.scope;
+        around.grouping = binder.grouping;
+        self.around.append(&mut inner);
+        let mut bound = bound.map_err(|e| match &*e.code {
+            code::GROUPING => {
+                let message = format!("subquery uses ungrouped column \"{ast}\" from outer query");
+                SqlError::new(code::GROUPING, message)
+            }
+            _ => e,
+        })?;
+        // Every query on the way hands it on to the one within.
+        for around in &mut self.around[index..] {
+            let known = around.args.iter().position(|arg| arg.is_identical(&bound));
+            let ty = bound.ty;
+            let arg = known.unwrap_or_else(|| {
+                around.args.push(bound);
+                around.args.len() - 1
+            });
+            let expr = Expr::Outer(arg);
+            bound = Typed { expr, ty };
+        }
+        Ok(bound)
     }
 
     /// Finds a table by the name in front of a column, such as `accounts` or `public.accounts`.
     pub fn table(&self, schema: Option<&str>, name: &str) -> Result<&NamedTable, SqlError> {
-        let found = self.scope.table(name);
-        let found = found.filter(|t| schema.is_none_or(|s| s == t.table.schema()));
-        found.ok_or_else(|| {
+        find_table(&self.scope, schema, name).ok_or_else(|| {
             let schema = schema.map(|s| format!("{s}.")).unwrap_or_default();
             let message = format!("missing FROM-clause entry for table \"{schema}{name}\"");
             SqlError::new(code::NO_TABLE, message)
@@ -659,14 +736,19 @@ impl<'a> Binder<'a> {
 
     fn bind_column(
         &mut self,
+        ast: &ast::Expr,
         table: Option<(Option<&Ident>, &Ident)>,
         name: &Ident,
     ) -> Result<Typed, SqlError> {
         let name = name_of(name);
+        let table = table.map(|(schema, table)| (schema.map(name_of), name_of(table)));
+        let table = table.as_ref().map(|(schema, t)| (schema.as_deref(), &**t));
+        if let Some(index) = self.find_around(table, &name)? {
+            return self.bind_around(ast, index);
+        }
         let found = match table {
             Some((schema, table)) => {
-                let schema = schema.map(name_of);
-                let table = self.table(schema.as_deref(), &name_of(table))?;
+                let table = self.table(schema, table)?;
                 let mut found = table.table.positions(&name);
                 let first = found.next();
                 if found.next().is_some() {
@@ -955,6 +1037,21 @@ impl<'a> Binder<'a> {
         }
     }
 
+    /// Whether an expression has columns, but only of queries around this one. An aggregate of it belongs to
+    /// one of those.
+    fn is_of_rows_around(&self, e: &Expr) -> bool {
+        let (mut has_own, mut has_outer) = (false, false);
+        let mut look = |e: &Expr| {
+            has_own |= !e.columns().is_empty();
+            has_outer |= e.has(|e| matches!(e, Expr::Outer(_)));
+        };
+        look(e);
+        for index in e.subqueries() {
+            self.subqueries[index].args.iter().for_each(&mut look);
+        }
+        has_outer && !has_own
+    }
+
     fn bind_aggregate(
         &mut self,
         kind: AggregateKind,
@@ -976,6 +1073,13 @@ impl<'a> Binder<'a> {
             )),
         };
         let aggregate = arg.and_then(|arg| {
+            if let Some((e, _)) = &arg
+                && self.is_of_rows_around(e)
+            {
+                return Err(SqlError::unsupported(
+                    "an aggregate function of the rows of the query around it",
+                ));
+            }
             let arg_ty = arg.as_ref().map(|(_, ty)| *ty);
             let ty = match (kind, arg_ty) {
                 (AggregateKind::Count, _) => Type::Int8,
@@ -1014,6 +1118,12 @@ impl<'a> Binder<'a> {
         self.grouping = Some(grouping);
         result
     }
+}
+
+/// Finds a table by the name in front of a column.
+fn find_table<'s>(scope: &'s Scope, schema: Option<&str>, name: &str) -> Option<&'s NamedTable> {
+    let found = scope.table(name);
+    found.filter(|t| schema.is_none_or(|s| s == t.table.schema()))
 }
 
 fn null() -> Typed {

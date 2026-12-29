@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use super::catalog::{Catalog, Pending, Reference, Table, encode_row};
 use super::error::SqlError;
 use super::expr::Expr;
-use super::plan::{Change, MAX_CHANGED};
+use super::plan::{Change, MAX_CHANGED, Subquery};
 use super::select::{self, subquery::Answers};
 use super::value::Value;
 use super::{Database, ledger_error};
@@ -92,8 +92,13 @@ pub(crate) struct Step {
 }
 
 impl Step {
-    /// `None` if it can move a row to another key or set a foreign key, which a shard can't do alone.
+    /// `None` if a shard can't do it alone: if it can move a row to another key or set a foreign key, or if it
+    /// has subqueries that depend on the row.
     pub fn new(change: &Change, params: &[Value], now: &Value, answers: &Answers) -> Option<Self> {
+        // Shards can't run them.
+        if change.rows.subqueries.iter().any(Subquery::is_dependent) {
+            return None;
+        }
         let table = &change.table;
         let set = match &change.set {
             // The entries of the row have to go as well, and they depend on its values.

@@ -29,6 +29,7 @@ use crate::store::Direction;
 use crate::types::{RowKey, RowRange, ShardId};
 
 mod access;
+mod dependent;
 mod part;
 mod scan;
 pub(super) mod subquery;
@@ -37,10 +38,10 @@ use access::{Access, Choice, MAX_ACCESSES, choose_places, key_cells};
 pub(super) use access::{Lookup, can_look_up, cost};
 pub(crate) use part::PartResult;
 pub(super) use part::{Part, Progress};
-use part::{merge, merge_counted};
+use part::{merge, merge_counted, sort};
 pub(crate) use scan::{ReadAt, Running, Scan};
 pub(super) use subquery::answer;
-use subquery::{Answers, answer_at};
+use subquery::{Answers, answer_alone};
 
 /// `now` is the time at which the transaction started. `own` has the rows that it has changed.
 pub(crate) fn run(
@@ -403,20 +404,25 @@ fn run_filled(
     own: &OwnRows,
     mut reading: Reading,
 ) -> Result<Output, SqlError> {
-    let subqueries = std::mem::take(&mut select.subqueries);
-    if !subqueries.is_empty() {
+    let mut answers = Answers::default();
+    if !select.subqueries.is_empty() {
         reading = reading.at_one_time(db)?;
+        answers = answer_alone(db, &mut select, own, reading)?;
     }
-    let answers = answer_at(db, subqueries, own, reading)?;
-    select.visit(|e| e.answer(&answers));
     let Some(mut bounds) = Bounds::of(db, &mut select)? else {
         return Ok(Output {
             answers,
             ..Output::default()
         });
     };
-    if let Some(most) = most {
-        bounds.limit = Some(bounds.limit.map_or(most, |limit| limit.min(most)));
+    bounds.need_at_most(most);
+    if !select.subqueries.is_empty() {
+        let (rows, memory) = dependent::run(db, select, bounds, memory, own, reading)?;
+        return Ok(Output {
+            rows,
+            memory,
+            answers,
+        });
     }
     let needed = bounds.needed();
 
@@ -477,6 +483,12 @@ impl Bounds {
         let offset = bound(&select.offset, "OFFSET", "2201X")?.unwrap_or(0);
         let limit = bound(&select.limit, "LIMIT", code::INVALID_LIMIT)?;
         Ok((limit != Some(0)).then_some(Self { offset, limit }))
+    }
+
+    fn need_at_most(&mut self, most: Option<usize>) {
+        if let Some(most) = most {
+            self.limit = Some(self.limit.map_or(most, |limit| limit.min(most)));
+        }
     }
 
     /// No more rows than these are needed from any shard.
@@ -719,11 +731,20 @@ impl Select {
     fn simple(table: &Arc<Table>, output: Vec<Expr>) -> Self {
         Self {
             tables: vec![Relation::Table(table.clone())],
+            output,
+            ..Self::nothing()
+        }
+    }
+
+    /// Without tables and output, for others to begin with.
+    fn nothing() -> Self {
+        Self {
+            tables: Vec::new(),
             joined: None,
             filter: None,
             grouping: None,
             having: None,
-            output,
+            output: Vec::new(),
             columns: Vec::new(),
             order: Vec::new(),
             limit: None,

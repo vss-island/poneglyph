@@ -255,9 +255,12 @@ pub(crate) fn plan(
         return Err(e);
     }
     match sql {
-        Sql::Query(query) if query.locks.is_empty() => {
-            Ok(Plan::Select(Arc::new(plan_query(query, catalog, params)?)))
-        }
+        Sql::Query(query) if query.locks.is_empty() => Ok(Plan::Select(Arc::new(plan_query(
+            query,
+            catalog,
+            params,
+            &mut Vec::new(),
+        )?))),
         Sql::Query(query) => plan_for_update(query, catalog, params),
         Sql::Insert(insert) => Ok(Plan::Insert(Arc::new(plan_insert(
             insert, catalog, params,

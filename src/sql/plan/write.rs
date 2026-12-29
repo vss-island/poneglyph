@@ -82,7 +82,8 @@ pub(super) fn plan_insert(
     if blank != **source {
         return Err(unsupported_clause(insert));
     }
-    let mut binder = Binder::new(params, Scope::default(), Some(catalog));
+    let mut around = Vec::new();
+    let mut binder = Binder::new(params, &mut around, Scope::default(), Some(catalog));
     let mut rows = Vec::new();
     for values in &values.rows {
         let values = &values.content;
@@ -147,9 +148,11 @@ pub(super) fn plan_insert(
                 ast::OnConflictAction::DoNothing => OnConflict::Skip(on),
                 ast::OnConflictAction::DoUpdate(update) => {
                     binder.scope = conflict_scope(&alias, &table)?;
+                    let before = binder.subqueries.len();
                     let set = bind_assignments(&mut binder, &table, &update.assignments)?;
                     let filter = update.selection.as_ref();
                     let filter = filter.map(|e| binder.bind_condition(e, "WHERE"));
+                    refuse_dependent(&binder, before, "ON CONFLICT")?;
                     OnConflict::Update {
                         on,
                         set,
@@ -230,16 +233,29 @@ fn bind_assignments(
     Ok(set)
 }
 
+/// Refuses subqueries from this one on that need the row around them.
+fn refuse_dependent(binder: &Binder, first: usize, clause: &str) -> Result<(), SqlError> {
+    match binder.has_dependent(first) {
+        false => Ok(()),
+        true => {
+            let what = format!("a subquery in {clause} that uses columns of the changed row");
+            Err(SqlError::unsupported(what))
+        }
+    }
+}
+
 fn plan_returning(items: &[SelectItem], binder: &mut Binder) -> Result<Returning, SqlError> {
     let mut returning = Returning {
         output: Vec::new(),
         columns: Vec::new(),
     };
+    let before = binder.subqueries.len();
     for (e, name) in expand_wildcards(items, binder)? {
         let (expr, ty) = binder.bind_output(&e)?;
         returning.output.push(expr);
         returning.columns.push(OutputColumn { name, ty });
     }
+    refuse_dependent(binder, before, "RETURNING")?;
     Ok(returning)
 }
 
@@ -323,7 +339,8 @@ fn plan_change(
         let message = format!("cannot change \"{}\"", relation.name());
         return Err(SqlError::new(code::UNSUPPORTED, message));
     };
-    let mut binder = Binder::new(params, Scope::of(&name, &table), Some(catalog));
+    let mut around = Vec::new();
+    let mut binder = Binder::new(params, &mut around, Scope::of(&name, &table), Some(catalog));
     let count = table.columns.len();
     let mut output: Vec<Expr> = (0..=count).map(Expr::Column).collect();
     let set = set.map(|assignments| bind_assignments(&mut binder, &table, assignments));

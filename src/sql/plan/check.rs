@@ -134,7 +134,13 @@ pub(super) fn renamed_condition(
 
 fn bind_check(table: &Arc<Table>, condition: &Ast) -> Result<Expr, SqlError> {
     let mut params = Vec::new();
-    let mut binder = Binder::new(&mut params, Scope::of(&table.name, table), None);
+    let mut around = Vec::new();
+    let mut binder = Binder::new(
+        &mut params,
+        &mut around,
+        Scope::of(&table.name, table),
+        None,
+    );
     let mut bound = binder.bind_condition(condition, "CHECK")?;
     if !params.is_empty() {
         let message = format!("there is no parameter ${}", params.len());

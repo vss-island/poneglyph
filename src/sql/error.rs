@@ -55,6 +55,7 @@ pub(crate) mod code {
     pub const TOO_LARGE: &str = "54000";
     pub const TOO_MANY_COLUMNS: &str = "54011";
     pub const TOO_COMPLEX: &str = "54001";
+    pub const CANCELED: &str = "57014";
     pub const UNAVAILABLE: &str = "57P03";
     pub const IO: &str = "58030";
     pub const INTERNAL: &str = "XX000";

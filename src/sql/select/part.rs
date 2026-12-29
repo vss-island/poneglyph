@@ -235,7 +235,7 @@ fn size_of_row((order, output): &Sortable) -> usize {
     2 * size_of::<Sortable>() + size_of_values(order) + output
 }
 
-fn sort(order: &[Order], rows: &mut Vec<Sortable>, needed: Option<usize>) {
+pub(super) fn sort(order: &[Order], rows: &mut Vec<Sortable>, needed: Option<usize>) {
     if !order.is_empty() {
         rows.sort_by(|(a, _), (b, _)| {
             let values = a.iter().zip(b).zip(order);
