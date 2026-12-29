@@ -556,6 +556,7 @@ mod tests {
         };
         Arc::new(Table {
             number: TableNumber::new(1),
+            version: 0,
             name: "t".into(),
             columns: vec![
                 column("id", Type::Int8, Limit::None),

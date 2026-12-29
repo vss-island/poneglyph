@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use tokio::task::block_in_place;
 
 use super::bind::{Aggregate, AggregateKind};
-use super::catalog::{Relation, Table, TableIndex, decode_row, place_of};
+use super::catalog::{Relation, Table, TableIndex, place_of};
 use super::change::OwnRows;
 use super::error::{SqlError, code};
 use super::expr::{CompareOp, Expr, Row, add, divide};
@@ -373,7 +373,7 @@ pub(super) fn fetch(
             if db.has_other_nodes {
                 db.reload_catalog().map_err(read_error)?;
             }
-            for row in db.catalog().schema_rows(table, own.dropped()) {
+            for row in own.catalog(db).schema_rows(table) {
                 if part.add(&|i| row[i].clone())?.is_full() {
                     break;
                 }

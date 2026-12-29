@@ -82,6 +82,19 @@ impl Scan {
 }
 
 impl Scan {
+    /// The same for a table that was altered so many times.
+    #[cfg(test)]
+    pub fn for_version(mut self, version: crate::types::Version) -> Self {
+        let mut select = Select::clone(&self.select);
+        for table in &mut select.tables {
+            if let Relation::Table(table) = table {
+                Arc::make_mut(table).version = version;
+            }
+        }
+        self.select = Arc::new(select);
+        self
+    }
+
     /// The same by all entries of an index.
     #[cfg(test)]
     pub fn by_index(self, index: TableNumber) -> Self {
@@ -176,7 +189,7 @@ impl Running {
     fn step(&mut self, state: &State, at: Time, pace: &Pace) -> Result<bool, SqlError> {
         let scan = &self.scan;
         let table = scan.table();
-        if state.is_dropped(table.number) {
+        if state.is_dropped(table.number) || state.version(table.number) > table.version {
             return Err(SqlError::no_table(&table.name));
         }
         if let (Some(_), false, Some(Access::Index { index, .. })) =

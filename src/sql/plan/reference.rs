@@ -1,9 +1,9 @@
 //! `REFERENCES` and `FOREIGN KEY`.
 
-use sqlparser::ast::{self, Ident, ReferentialAction};
+use sqlparser::ast::{self, ReferentialAction};
 
 use super::check::constraint_name;
-use super::create_table::{check_name, unsupported_constraint};
+use super::create_table::{NamedKey, check_name, unsupported_constraint};
 use crate::sql::bind::{name_of, split_name};
 use crate::sql::catalog::{Reference, Table};
 use crate::sql::error::{SqlError, code};
@@ -22,10 +22,10 @@ pub(crate) struct NewReference {
     referred: Vec<String>,
 }
 
-/// Resolves the foreign keys of a new table as far as possible, and gives names to those without one.
+/// Resolves new foreign keys of a table as far as possible, and gives names to those without one.
 pub(super) fn plan_references(
     table: &Table,
-    constraints: &[(Option<&Ident>, Vec<Ident>, &ast::ForeignKeyConstraint)],
+    constraints: &[NamedKey<'_>],
 ) -> Result<Vec<NewReference>, SqlError> {
     let mut references: Vec<NewReference> = Vec::new();
     for (name, columns, constraint) in constraints {
@@ -59,6 +59,7 @@ pub(super) fn plan_references(
         let columns = indexes.collect::<Result<Vec<_>, _>>()?;
         let is_taken = |name: &str| {
             table.checks.iter().any(|check| check.name == name)
+                || table.references.iter().any(|r| r.name == name)
                 || references.iter().any(|r| r.name == name)
         };
         let name = match name {

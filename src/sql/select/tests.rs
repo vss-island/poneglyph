@@ -164,6 +164,7 @@ fn no_row_that_matches_is_left_out() {
                             number: *number,
                             table: table.number,
                             columns: columns.collect(),
+                            missing: [].into(),
                             usable_from: Time::ZERO,
                             progress: indexes::Progress::Ready,
                         };

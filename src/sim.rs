@@ -347,12 +347,17 @@ impl Cluster {
         }
     }
 
-    /// Whether somebody has tried to drop what a write is about.
-    fn may_be_dropped(&self, write: &Write) -> bool {
+    /// Whether somebody has tried to drop or alter what a write is about.
+    fn may_be_changed(&self, write: &Write) -> bool {
         let used = match write {
-            Write::CreateTable { needs, .. } => needs.clone(),
+            Write::CreateTable { needs, .. } => needs.iter().map(|(table, _)| *table).collect(),
             Write::BuildIndex { index, table, .. } => vec![*index, *table],
-            Write::DropTables { numbers, .. } => numbers.clone(),
+            Write::ChangeTables {
+                dropped, redefined, ..
+            } => {
+                let redefined = redefined.iter().map(|table| table.number);
+                dropped.iter().copied().chain(redefined).collect()
+            }
             write => match write.key() {
                 Key::Row(key) => vec![key.table],
                 other => panic!("{other:?} is no row"),
@@ -360,8 +365,9 @@ impl Cluster {
         };
         let mut writes = self.sent.iter().flat_map(|sent| &sent.writes);
         writes.any(|write| {
-            matches!(write, Write::DropTables { numbers, .. }
-                if numbers.iter().any(|number| used.contains(number)))
+            matches!(write, Write::ChangeTables { dropped, redefined, .. }
+                if dropped.iter().any(|number| used.contains(number))
+                    || redefined.iter().any(|table| used.contains(&table.number)))
         })
     }
 
@@ -387,9 +393,9 @@ impl Cluster {
                         Write::ChangeRow { expected, .. } => expected.is_none(),
                         _ => sent.must_be_new.contains(&i),
                     },
-                    Reject::Dropped(i) => self.may_be_dropped(&sent.writes[i]),
+                    Reject::Outdated(i) => self.may_be_changed(&sent.writes[i]),
                     Reject::TablesChanged(i) => {
-                        matches!(&sent.writes[i], Write::DropTables { .. })
+                        matches!(&sent.writes[i], Write::ChangeTables { .. })
                     }
                     _ => false,
                 };
@@ -576,6 +582,7 @@ impl Cluster {
             index: TableNumber::new(100 + i as u32),
             table,
             columns: columns.into(),
+            missing: [].into(),
         });
         all_of(writes.collect::<Vec<_>>())
     }

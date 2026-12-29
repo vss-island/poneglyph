@@ -96,8 +96,9 @@ the Unix epoch and strictly increase within a shard.
 | 6, add to a row | table (4), place (2), key length (4), key, number of columns (4), and for each its position in the row from 0 (2), amount, lowest and highest number that it can be added to |
 | 7, leave a row as it is | table (4), place (2), key length (4), key, posting time of the row (8) |
 | 8, need a row | table (4), place (2), key length (4), key |
-| 9, make an index | shard (2), number of the index (4), table (4), number of columns (2), and for each its position in the row from 0 (2) |
+| 9, make an index | shard (2), number of the index (4), table (4), number of columns (2), and for each its position in the row from 0 (2). If the highest bit of the number of columns is set: length (4) and the values that short rows have |
 | 10, drop tables and indexes | shard (2), how many (4), and their numbers (4 each) |
+| 11, change tables and indexes | the same as in 10 for those that are dropped. Then how many others get a new definition (4), and for each its number (4), name length (4), name, definition length (4), definition |
 
 - Types 1 and 2 opened accounts and posted transfers, which older versions had built in. A log with one of them
   is refused, and only those older versions can read it. Its database doesn't open, or if it is part of a cluster
@@ -125,6 +126,11 @@ the Unix epoch and strictly increase within a shard.
   write more than once, and then only the first one counts.
 - "Drop tables and indexes" is in the logs of all shards, as one transaction. The numbers of a table's indexes are there
   too. Numbers are never used again, but on shard 0 the names are free from then on.
+- "Change tables and indexes" is in the logs of all shards too. Only shard 0 has names and definitions there, and all others have
+  empty ones. Each shard counts how often a table or an index has got a new definition.
+- The rows that are there don't change with the definition of their table. A row can be shorter than its table has columns now,
+  also if it is posted later than the change. So if an index has a column that short rows lack, its record also has their values: for
+  each column that isn't null there its position in the row from 0 (2) and the value.
 - A transaction that a shard held before a drop can be posted after it. Whatever it writes to the dropped tables then
   has no effect and isn't checked, because their rows can already be gone from the store. No later hold can have
   such a write.
@@ -149,7 +155,8 @@ Each value is a type (1) and its bytes. The type of the column is not needed to 
 | 6 | timestamptz | microseconds since the Unix epoch, signed (8) |
 | 7 | date | days since the Unix epoch, signed (4) |
 
-A row holds the values of all its columns in order. Its key holds the columns of the primary key, in
+A row holds the values of all its columns in order. If its table got more columns later, the definition of the table says what the
+row has there, and dropped ones stay. Its key holds the columns of the primary key, in
 another form, in which the bytes of keys have the same order as their values. It has no types:
 
 | Value | Bytes |
@@ -172,7 +179,7 @@ of the key decide it. If that is a single UUID, the place is its last two bytes,
 random in a UUIDv7. The first ones are a timestamp. Otherwise it is the lowest 16 bits of the checksum of these columns, in the form that they have in
 a key. This rule can't change once a table exists.
 
-A definition holds these values: 2, 3 or 4 (its version), the number of columns, the columns, the number of
+A definition holds these values: 2, 3, 4 or 7 (its version), the number of columns, the columns, the number of
 columns in the primary key, their positions from 0, the number of columns that decide the place, and their
 positions. A column is:
 
@@ -197,6 +204,9 @@ Version 6 is the same for a `UNIQUE` constraint, whose name is that of the index
 table. Its number is not only that of the index, but also that of a table without a definition of its own. That table has a
 row for each row of the other one in which no value of the constraint is null: first these values, and then the primary key of the other
 row. Its key and its place are made from the values.
+
+Version 7 is for tables that got columns by `ALTER TABLE`. It has all that version 4 has, and then two values for each column: whether
+rows can lack it, and the value that it has in those, or null. A column that was dropped has a zero byte and `dropped` as its name.
 
 A definition with version 1 is from before there were sorted keys. It ends after the primary key. The keys of
 such a table hold values in the form of the first table above, where numerics have no zeros at the end. The

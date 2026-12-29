@@ -23,6 +23,7 @@ pub(crate) struct Prepared {
     /// What the updates in the part do.
     pub(super) steps: Steps,
     pub(super) unreferenced: Unreferenced,
+    pub(super) versions: Versions,
 }
 
 impl Prepared {
@@ -32,6 +33,7 @@ impl Prepared {
         part: Part,
         steps: &Steps,
         unreferenced: &Unreferenced,
+        versions: &Versions,
     ) -> Self {
         let needed = part.iter().flat_map(|(_, write)| match write {
             Write::Update { steps, .. } => &steps[..],
@@ -42,6 +44,7 @@ impl Prepared {
             prepared_at,
             steps: needed.filter_map(step).collect(),
             unreferenced: unreferenced.clone(),
+            versions: versions.clone(),
             part,
         }
     }

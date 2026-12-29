@@ -1020,6 +1020,97 @@ async fn a_table_that_another_node_drops_is_gone() {
     }
 }
 
+/// The same for a table that another node alters.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_that_another_node_alters_is_new_for_all() {
+    let servers = Servers::start(3).await;
+    let (one, two) = (servers.connect(0).await, servers.connect(1).await);
+    let sql = "CREATE TABLE notes (id int PRIMARY KEY, a int, n int DEFAULT 0, name text UNIQUE)";
+    text(&one, sql).await.unwrap();
+    for n in 1..8 {
+        // Only the first node hears of each change by itself.
+        let last = n - 1;
+        for sql in [
+            format!("ALTER TABLE notes ALTER n SET DEFAULT {n}"),
+            format!("ALTER TABLE notes DROP a, ADD a int DEFAULT {n}"),
+            format!("ALTER TABLE notes RENAME id TO id{n}"),
+            format!("ALTER TABLE notes RENAME id{n} TO id"),
+        ] {
+            text(&one, &sql).await.unwrap();
+        }
+        let insert = format!("INSERT INTO notes (id, name) VALUES ({n}, '{n}'), (-{n}, '-{n}')");
+        text(&two, &insert).await.unwrap();
+        let search = format!("SELECT count(*), min(a), max(a) FROM notes WHERE n = {n}");
+        assert_eq!(text(&two, &search).await.unwrap(), format!("2|{n}|{n}"));
+        let search = format!("SELECT count(*), min(a), max(a) FROM notes WHERE n = {last}");
+        if last > 0 {
+            assert_eq!(text(&two, &search).await.unwrap(), format!("2|{n}|{n}"));
+        }
+
+        let sql = format!("BEGIN; UPDATE notes SET a = 0 WHERE id = {n}");
+        text(&two, &sql).await.unwrap();
+        text(&one, "ALTER TABLE notes ALTER a DROP DEFAULT")
+            .await
+            .unwrap();
+        let e = text(&two, "COMMIT").await.unwrap_err();
+        let expected = Some(&SqlState::T_R_SERIALIZATION_FAILURE);
+        assert_eq!(e.code(), expected, "{e:?}");
+        // Both alter it at once, and none of the changes is lost.
+        let (x, y) = (format!("x{n}"), format!("y{n}"));
+        let add = |name: &str| format!("ALTER TABLE notes ADD {name} int DEFAULT {n}");
+        let (add_x, add_y) = (add(&x), add(&y));
+        let (a, b) = tokio::join!(text(&one, &add_x), text(&two, &add_y));
+        a.unwrap();
+        b.unwrap();
+        let sql = format!("SELECT count(*), min({x}), min({y}) FROM notes");
+        let expected = format!("{}|{n}|{n}", 2 * n);
+        assert_eq!(text(&two, &sql).await.unwrap(), expected);
+        assert_eq!(text(&one, &sql).await.unwrap(), expected);
+    }
+    // What the second node takes for a mistake can be right by now.
+    text(
+        &one,
+        "CREATE TABLE few (id int PRIMARY KEY, a smallint NOT NULL CHECK (a < 5))",
+    )
+    .await
+    .unwrap();
+    text(&two, "INSERT INTO few VALUES (1, 1)").await.unwrap();
+    for (change, insert) in [
+        ("ALTER a DROP NOT NULL", "INSERT INTO few VALUES (2, NULL)"),
+        (
+            "DROP CONSTRAINT few_a_check",
+            "INSERT INTO few VALUES (3, 5)",
+        ),
+        ("ALTER a TYPE int", "INSERT INTO few VALUES (4, 40000)"),
+        ("ALTER a TYPE bigint", "UPDATE few SET a = 3000000000"),
+        ("RENAME a TO b", "UPDATE few SET b = 1"),
+    ] {
+        text(&one, &format!("ALTER TABLE few {change}"))
+            .await
+            .unwrap();
+        text(&two, insert).await.unwrap();
+    }
+    text(&one, "ALTER TABLE few ADD c smallint").await.unwrap();
+    text(&two, "UPDATE few SET c = 1").await.unwrap();
+    text(&one, "ALTER TABLE few ALTER c TYPE int")
+        .await
+        .unwrap();
+    let sql = "BEGIN; UPDATE few SET c = 40000";
+    let e = text(&two, sql).await.unwrap_err();
+    let expected = Some(&SqlState::T_R_SERIALIZATION_FAILURE);
+    assert_eq!(e.code(), expected, "{e:?}");
+    text(&two, "ROLLBACK").await.unwrap();
+    text(&two, sql).await.unwrap();
+    text(&two, "COMMIT").await.unwrap();
+    text(&one, "ALTER TABLE notes RENAME TO texts")
+        .await
+        .unwrap();
+    let e = text(&two, "INSERT INTO notes (id) VALUES (100)").await;
+    assert_eq!(e.unwrap_err().code(), Some(&SqlState::UNDEFINED_TABLE));
+    let e = text(&two, "INSERT INTO texts (id, name) VALUES (100, '1')").await;
+    assert_eq!(e.unwrap_err().code(), Some(&SqlState::UNIQUE_VIOLATION));
+}
+
 /// A node can hear of a new table only when it needs it. So it has to notice in time that a new one refers to
 /// a row that it deletes.
 #[tokio::test(flavor = "multi_thread")]

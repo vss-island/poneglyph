@@ -293,6 +293,7 @@ fn rows_change_as_a_whole_and_no_change_gets_lost() {
                         index,
                         table: TABLE,
                         columns: columns.into(),
+                        missing: [].into(),
                     });
                     c.submit(all_of(writes.collect::<Vec<_>>()));
                 }

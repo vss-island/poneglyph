@@ -9,6 +9,7 @@ pub(super) struct Pending<T> {
     pub(super) writes: Part,
     pub(super) steps: Steps,
     pub(super) unreferenced: Unreferenced,
+    pub(super) versions: Versions,
     pub(super) duplicates: Vec<Duplicate>,
     /// Writes that appear twice in the transaction, with the index of the first one.
     repeated: Vec<(usize, usize)>,
@@ -103,6 +104,7 @@ impl<T> Pending<T> {
             must_be_new: transaction.must_be_new,
             steps: transaction.steps,
             unreferenced: transaction.unreferenced,
+            versions: transaction.versions,
             votes: Votes::default(),
             sent_back: 0,
         })
