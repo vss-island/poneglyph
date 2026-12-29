@@ -120,3 +120,9 @@ SELECT a FROM t AS x FOR UPDATE OF t
 
 statement error (42P01)
 SELECT a FROM t FOR UPDATE OF nothing
+
+statement error (42P01)
+SELECT a FROM t FOR UPDATE OF "T"
+
+statement error (42P01)
+SELECT 1 AS one FOR UPDATE OF t

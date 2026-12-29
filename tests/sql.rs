@@ -1794,16 +1794,15 @@ async fn what_was_read_for_update_is_still_so_at_the_commit() {
             let (one, other) = (2 * (round + 100 * i), 2 * (round + 100 * i) + 1);
             let sql = format!("INSERT INTO t VALUES ({one}, 50), ({other}, 50)");
             client.batch_execute(&sql).await.unwrap();
+            let both_have_read = tokio::sync::Barrier::new(2);
             let take = async |from: usize| {
                 let client = server.connect().await;
                 client.batch_execute("BEGIN").await.unwrap();
                 let sql = format!("SELECT b FROM t WHERE a IN ({one}, {other}){lock}");
                 let rows = client.query(&sql, &[]).await.unwrap();
                 let there: i32 = rows.iter().map(|row| row.get::<_, i32>(0)).sum();
-                if there < 80 {
-                    client.batch_execute("ROLLBACK").await.unwrap();
-                    return;
-                }
+                assert_eq!(there, 100);
+                both_have_read.wait().await;
                 let sql = format!("UPDATE t SET b = b - 80 WHERE a = {from}; COMMIT");
                 if let Err(e) = client.batch_execute(&sql).await {
                     assert_eq!(e.code().unwrap().code(), "40001", "{e}");
@@ -1819,7 +1818,7 @@ async fn what_was_read_for_update_is_still_so_at_the_commit() {
             }
         }
     }
-    assert!(both_made[0] > 0 && both_made[1] == 0, "{both_made:?}");
+    assert_eq!(both_made, [100, 0]);
 }
 
 /// The rule was met when the statement ran, but not any more at the COMMIT.

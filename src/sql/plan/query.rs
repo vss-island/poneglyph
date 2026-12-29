@@ -211,8 +211,20 @@ pub(super) fn plan_for_update(
             return Err(SqlError::unsupported(message));
         }
     }
+    let not_found = |of: &ast::ObjectName| {
+        let name = of.to_string();
+        let name = name.trim_matches('"');
+        let message = format!("relation \"{name}\" in FOR UPDATE clause not found in FROM clause");
+        SqlError::new(code::NO_TABLE, message)
+    };
+    let mut named = query.locks.iter().filter_map(|lock| lock.of.as_ref());
     let table = match rows.tables.as_slice() {
-        [] => return Ok(Plan::Select(Arc::new(rows))),
+        [] => {
+            return match named.next() {
+                Some(of) => Err(not_found(of)),
+                None => Ok(Plan::Select(Arc::new(rows))),
+            };
+        }
         [Relation::Table(table)] => table.clone(),
         [table] => return Err(refuse(&format!("\"{}\"", table.name()))),
         _ => {
@@ -225,11 +237,9 @@ pub(super) fn plan_for_update(
         unreachable!("it was planned");
     };
     let (_, name) = plan_table(&select.from[0].relation, catalog)?;
-    for of in query.locks.iter().filter_map(|lock| lock.of.as_ref()) {
+    for of in named {
         if split_name(of)? != (None, name.clone()) {
-            let message =
-                format!("relation \"{of}\" in FOR UPDATE clause not found in FROM clause");
-            return Err(SqlError::new(code::NO_TABLE, message));
+            return Err(not_found(of));
         }
     }
     let columns = std::mem::take(&mut rows.columns);
