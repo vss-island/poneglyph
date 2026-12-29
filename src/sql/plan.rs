@@ -32,7 +32,7 @@ pub(crate) use with::{Kept, Reader, Tables, With};
 use with::{plan_with, uses};
 use write::{plan_delete, plan_insert, plan_update};
 
-use super::bind::{Aggregate, name_of, split_name};
+use super::bind::{Aggregate, name_of, set_function, split_name};
 use super::catalog::{Catalog, Relation, Table};
 use super::error::SqlError;
 use super::expr::Expr;
@@ -257,6 +257,10 @@ pub(crate) fn plan(
     // Commands of psql such as \d ask for tables of Postgres itself, in complicated queries. Tell
     // the user about the tables instead of the first clause that isn't supported.
     let system_table = ast::visit_relations(sql, |name| match split_name(name) {
+        // A function in FROM. If it isn't called, it is still not found later.
+        Ok((Some(schema), name)) if schema == "pg_catalog" && set_function(&name).is_some() => {
+            ControlFlow::Continue(())
+        }
         Ok((schema, name))
             if schema.as_deref() == Some("pg_catalog") || name.starts_with("pg_") =>
         {

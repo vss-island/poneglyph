@@ -113,3 +113,41 @@ query ?
 SELECT '1'::pg_catalog.int4, 5::pg_catalog.text, '{1}'::pg_catalog.int2[], 'true'::pg_catalog.bool
 ----
 1 5 {1} t
+
+# Classes of characters have more than ASCII, but digits don't
+
+query ?
+SELECT 'é' ~ '^[[:alpha:]]$', 'É' ~ '^[[:upper:]]$', 'É' ~ '^[[:lower:]]$', 'É' ~* '^[[:lower:]]$', '٣' ~ '^\d$', '٣' ~ '^\w$', '¿' ~ '^[[:punct:]]$', 'é' ~ '^[[:print:]]$'
+----
+t t f t f t t t
+
+# Braces without a number mean themselves
+
+query ?
+SELECT 'a{,3}' ~ '^a{,3}$', 'aa' ~ '^a{,3}$', 'aa' ~ '^a{ 2 }$', 'a{b}' ~ 'a{b}', 'aa' ~ '^a{2}?$', 'john_doe.12' ~ '^[\w.-]{1,64}$'
+----
+t f f t t t
+
+statement error (2201B)
+SELECT 'a' ~ 'a**'
+
+statement error (2201B)
+SELECT 'a' ~ 'a{256}'
+
+statement error (2201B)
+SELECT 'a' ~ '[a-c-e]'
+
+statement error (2201B)
+SELECT 'a' ~ '[[:foo:]]'
+
+statement ok
+CREATE TABLE names (id int PRIMARY KEY, name text CHECK (name ~ '^[[:alpha:]]+$'), kind text CHECK (kind = ANY (ARRAY['x', 'y'])))
+
+statement ok
+INSERT INTO names VALUES (1, 'Zoé', 'x'), (2, NULL, NULL)
+
+statement error (23514)
+INSERT INTO names VALUES (3, 'Zoé1', 'x')
+
+statement error (23514)
+UPDATE names SET kind = 'z' WHERE id = ANY ('{1}')

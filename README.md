@@ -408,7 +408,8 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
   - `unnest` and `generate_series` can't use columns of other tables in the same `FROM`, and can't stand in the
     output of a query that has a `FROM`. `generate_series` makes up to 10 million numbers.
 - **Regular expressions** (`~`) always take a time in proportion to the text, so no pattern can block a shard. What can't work
-  that way is refused, which is mainly `\1` and `(?=…)`.
+  that way is refused, which is mainly `\1` and `(?=…)`. Classes such as `\w` and `[[:alpha:]]` have all of Unicode, and
+  `\d` has only `0` to `9`, as in Postgres with the locale C.UTF-8.
 - **`SELECT … FOR UPDATE`** is for one table, without `GROUP BY`. It makes nobody wait, not even another one for the
   same row. Instead, the `COMMIT` fails with the error 40001 if another transaction has changed or deleted a row that it
   returned. It says nothing about rows that it didn't find, so new ones can appear. `FOR SHARE` does the same.

@@ -405,3 +405,8 @@ SELECT day + n, count(*) FROM entries, generate_series(0, 1) AS s (n) WHERE id <
 2026-01-01 2
 2026-01-02 4
 2026-01-03 2
+
+query ?
+SELECT * FROM pg_catalog.generate_series(1, 2) AS n JOIN pg_catalog.unnest(ARRAY[2, 3]) AS m ON n = m
+----
+2 2
