@@ -1,4 +1,4 @@
-//! Limits the memory of joins and subqueries, because running out of it would end the whole process.
+//! Limits the memory of joins, subqueries and window functions, because running out of it would end the whole process.
 //!
 //! The sizes are estimates that rather are too high. All of a node count together.
 
@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::error::{SqlError, code};
 use super::value::Value;
 
-/// The most bytes that all joins and subqueries of a node can use together.
+/// The most bytes that all joins, subqueries and window functions of a node can use together.
 const LIMIT: usize = 1 << 30;
 /// Reserving this much at a time keeps threads from getting in each other's way.
 const CHUNK: usize = 64 << 10;
@@ -53,7 +53,7 @@ impl Reserved {
                 .is_err()
             {
                 let message = format!(
-                    "the joins and subqueries that are running would need more than {} MiB of memory",
+                    "the joins, subqueries and window functions that are running would need more than {} MiB of memory",
                     LIMIT >> 20
                 );
                 return Err(SqlError::new(code::OUT_OF_MEMORY, message)

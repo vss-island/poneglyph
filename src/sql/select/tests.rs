@@ -97,6 +97,7 @@ fn only_what_can_have_equal_rows_is_made_distinct() {
         ("SELECT id + 1 FROM items", true),
         ("SELECT id FROM items LIMIT 3", false),
         ("SELECT stock FROM items GROUP BY stock", false),
+        ("SELECT DISTINCT ON (id) stock FROM items", false),
         ("SELECT 1", false),
     ] {
         let select = select(sql, &shop());
@@ -624,6 +625,62 @@ fn a_join_counts_the_memory_of_its_groups() {
     let (groups, code) = failed.expect("it has no limit");
     assert_eq!(code, code::OUT_OF_MEMORY);
     assert!((150..250).contains(&groups), "{groups}");
+}
+
+#[test]
+fn values_with_distinct_count_as_memory() {
+    let meter = Meter::default();
+    let _other = meter.reserve((1 << 30) - (4 << 20)).unwrap();
+    let select = Arc::new(select("SELECT count(DISTINCT name) FROM items", &shop()));
+    let mut part = Part::new(select, None, Some(meter.reserve(0).unwrap()));
+    let mut add = |n: usize| part.add(&|_| Value::Text(format!("{n:0>10000}")));
+    // Equal ones are only there once.
+    for n in 0..2_000 {
+        add(n % 7).unwrap();
+    }
+    let failed = (0..2_000).find_map(|n| Some((n, add(n).err()?.code)));
+    let (values, code) = failed.expect("it has no limit");
+    assert_eq!(code, code::OUT_OF_MEMORY);
+    assert!((350..450).contains(&values), "{values}");
+}
+
+#[test]
+fn distinct_on_keeps_one_row_for_each_value() {
+    let meter = Meter::default();
+    let sql = "SELECT DISTINCT ON (stock) stock, id FROM items ORDER BY stock DESC, id";
+    let select = select(sql, &shop());
+    for is_ordered in [false, true] {
+        let mut part = Part::new(&select, None, Some(meter.reserve(0).unwrap()));
+        part.is_ordered = is_ordered;
+        for n in 0..60 {
+            // In order, the stock goes down and the id up.
+            let (stock, id) = match is_ordered {
+                true => (2 - n / 20, n),
+                false => (n % 3, (n * 7) % 60),
+            };
+            let progress = part.add(&|i| Value::Int(if i == 3 { stock } else { id }));
+            assert!(!progress.unwrap().is_full());
+        }
+        let part = part.finish();
+        assert_eq!(part.len(), 3, "{is_ordered}");
+        let rows = merge(&select, vec![part], None).unwrap();
+        let ids = match is_ordered {
+            true => [0, 20, 40],
+            false => [2, 1, 0],
+        };
+        let expected: Vec<_> = (0..3)
+            .map(|n| vec![Value::Int(2 - n), Value::Int(ids[n as usize])])
+            .collect();
+        assert_eq!(rows, expected);
+    }
+    // With an order, it can stop at the first row that isn't needed.
+    let mut part = Part::new(&select, Some(2), None);
+    part.is_ordered = true;
+    let mut add = |stock: i64, id: i64| {
+        let progress = part.add(&|i| Value::Int(if i == 3 { stock } else { id }));
+        progress.unwrap().is_full()
+    };
+    assert!(!add(5, 1) && !add(5, 2) && add(4, 3));
 }
 
 #[test]

@@ -143,7 +143,10 @@ pub(in crate::sql) fn can_look_up(
                 Some(placed_by) => placed_by.iter().all(is_known) && leads_there(&table.key),
             }
         }
-        Relation::Schema(_) | Relation::With(_) | Relation::Operation(_) => false,
+        Relation::Schema(_)
+        | Relation::With(_)
+        | Relation::Operation(_)
+        | Relation::Windowed(_) => false,
         Relation::Query(query) => columns.iter().any(|i| query.select.origin(*i).is_some()),
     }
 }

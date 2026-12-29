@@ -386,6 +386,7 @@ fn plan_change(
             output,
             columns: Vec::new(),
             order: Vec::new(),
+            distinct_on: 0,
             // With more rows the commit would be refused anyway, and all of them might not fit in
             // memory.
             limit: Some(Expr::Const(Value::Int(MAX_CHANGED as i64 + 1))),

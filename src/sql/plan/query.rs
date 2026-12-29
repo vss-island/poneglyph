@@ -13,7 +13,7 @@ use super::{
 };
 use crate::sql::bind::{
     Around, Binder, Grouping, Item, NamedTable, Scope, Typed, aggregate_kind, column_type, name_of,
-    split_name,
+    order_options, split_name,
 };
 use crate::sql::catalog::{Catalog, Relation};
 use crate::sql::error::{SqlError, code};
@@ -104,10 +104,10 @@ pub(super) fn plan_body(
         }
         _ => return Err(unsupported_clause(query)),
     };
-    let is_distinct = match &select.distinct {
-        None | Some(ast::Distinct::All) => false,
-        Some(ast::Distinct::Distinct) => true,
-        Some(ast::Distinct::On(_)) => return Err(SqlError::unsupported("SELECT DISTINCT ON")),
+    let (is_distinct, distinct_on) = match &select.distinct {
+        None | Some(ast::Distinct::All) => (false, &[][..]),
+        Some(ast::Distinct::Distinct) => (true, &[][..]),
+        Some(ast::Distinct::On(list)) => (false, &list[..]),
     };
     let mut understood = blank_query("SELECT 1");
     understood.with.clone_from(&query.with);
@@ -121,6 +121,8 @@ pub(super) fn plan_body(
         s.selection.clone_from(&select.selection);
         s.group_by.clone_from(&select.group_by);
         s.having.clone_from(&select.having);
+        s.named_window.clone_from(&select.named_window);
+        s.window_before_qualify = select.window_before_qualify;
     }
     if understood != *query {
         return Err(unsupported_clause(query));
@@ -144,7 +146,9 @@ pub(super) fn plan_body(
     let grouped = !group_by.is_empty()
         || select.having.is_some()
         || items.iter().any(|(e, _)| has_aggregate(e))
-        || order.iter().any(|o| has_aggregate(&o.expr));
+        || order.iter().any(|o| has_aggregate(&o.expr))
+        || distinct_on.iter().any(has_aggregate)
+        || has_aggregate(&select.named_window);
     if grouped {
         let mut keys = Vec::new();
         let mut with_subqueries = Vec::new();
@@ -167,6 +171,9 @@ pub(super) fn plan_body(
         });
     }
 
+    binder.name_windows(&select.named_window)?;
+
+    binder.windows = Some(Vec::new());
     let mut output = Vec::new();
     let mut columns = Vec::new();
     let types = match &untyped {
@@ -191,13 +198,28 @@ pub(super) fn plan_body(
     }
     let having = select.having.as_ref();
     let having = having
-        .map(|e| binder.bind_condition(e, "HAVING"))
+        .map(|e| {
+            let windows = binder.windows.take();
+            let having = binder.bind_condition(e, "HAVING");
+            binder.windows = windows;
+            having
+        })
         .transpose()?;
     let rule = match is_distinct {
         true => NotInOutput::OfDistinct,
         false => NotInOutput::IsComputed,
     };
-    let order = plan_order(query, &mut binder, &items, &columns, &output, rule)?;
+    let mut order = plan_order(query, &mut binder, &items, &columns, &output, rule)?;
+    let on = plan_distinct_on(
+        (distinct_on, query),
+        &order,
+        &mut binder,
+        &items,
+        &columns,
+        &output,
+    )?;
+    let distinct_on = order_for_distinct_on(on, &mut order, &output)?;
+    let windows = binder.windows.take().unwrap_or_default();
     if let Untyped::Stays(result) = untyped {
         for o in &order {
             if let SortKey::Output(index) = o.by
@@ -209,12 +231,23 @@ pub(super) fn plan_body(
         }
         *result = stays;
     }
+    // Of the columns that the output can use.
+    let types: Vec<_> = match &binder.grouping {
+        None => {
+            let columns = tables.iter().flat_map(|t| t.columns());
+            columns.map(|column| column.ty).collect()
+        }
+        Some(grouping) => {
+            let keys = grouping.keys.iter().map(|k| k.ty.unwrap_or(Type::Text));
+            keys.chain(grouping.aggregates.iter().map(|a| a.ty))
+                .collect()
+        }
+    };
     let grouping = binder.grouping.take().map(|g| GroupPlan {
         keys: g.keys.into_iter().map(|k| k.expr).collect(),
         aggregates: g.aggregates,
     });
 
-    let before_limits = binder.subqueries.len();
     let (limit, offset) = plan_limits(query, &mut binder)?;
     let mut planned = Select {
         with: Vec::new(),
@@ -226,38 +259,31 @@ pub(super) fn plan_body(
         output,
         columns,
         order,
+        distinct_on,
         limit,
         offset,
         subqueries: binder.subqueries,
     };
+    if !windows.is_empty() {
+        let subqueries = std::mem::take(&mut planned.subqueries);
+        planned = planned.with_windows(windows, &types, &subqueries);
+    }
     if is_distinct && planned.grouping.is_none() {
         planned.make_distinct();
     } else if is_distinct {
-        planned = planned.distinct_groups(before_limits)?;
+        planned = planned.distinct_groups()?;
     }
     Ok(planned)
 }
 
 impl Select {
-    /// Leaves out equal rows of a query with groups, before its order and limits are applied. Those of its subqueries
-    /// from `first_of_limits` on are for these.
-    fn distinct_groups(mut self, first_of_limits: usize) -> Result<Self, SqlError> {
-        let mut subqueries = self.subqueries.split_off(first_of_limits);
-        // None of them needs a row, but one can need another one.
-        let mut renumber = |e: &mut Expr| {
-            e.visit(&mut |e| {
-                if let Expr::Subquery(index) | Expr::InSubquery(_, index) = e {
-                    *index -= first_of_limits;
-                }
-            });
-        };
-        let (mut limit, mut offset) = (self.limit.take(), self.offset.take());
-        limit.iter_mut().chain(&mut offset).for_each(&mut renumber);
-        for subquery in &mut subqueries {
-            subquery.args.iter_mut().for_each(&mut renumber);
-        }
+    /// Leaves out equal rows of a query with groups, before its order and limits are applied.
+    fn distinct_groups(mut self) -> Result<Self, SqlError> {
+        let subqueries = std::mem::take(&mut self.subqueries);
+        let (limit, offset) = (self.limit.take(), self.offset.take());
         let columns = self.columns.clone();
         let order = std::mem::take(&mut self.order);
+        self.take_subqueries(&subqueries);
         let groups = Derived::new("unnamed_subquery".into(), self, Vec::new())?;
         let mut select = Self {
             tables: vec![Relation::Query(Arc::new(groups))],
@@ -266,9 +292,9 @@ impl Select {
             order,
             limit,
             offset,
-            subqueries,
             ..Self::nothing()
         };
+        select.take_subqueries(&subqueries);
         select.make_distinct();
         Ok(select)
     }
@@ -307,67 +333,131 @@ pub(super) fn plan_order(
 ) -> Result<Vec<Order>, SqlError> {
     let mut orders = Vec::new();
     for o in order_of(query)? {
-        let alias = match &o.expr {
-            Ast::Identifier(name) => {
-                let name = name_of(name);
-                let mut same = (0..columns.len()).filter(|i| columns[*i].name == name);
-                let first = same.next();
-                let differs = |first: usize| {
-                    same.any(|i| {
-                        columns[i].ty != columns[first].ty
-                            || !output[i].is_identical(&output[first])
-                    })
-                };
-                if first.is_some_and(differs) {
-                    let message = format!("ORDER BY \"{name}\" is ambiguous");
-                    return Err(SqlError::new(code::AMBIGUOUS, message));
-                }
-                first
-            }
-            _ => None,
-        };
-        let by = match alias.or(position(&o.expr, output.len(), "ORDER BY")?) {
-            Some(index) => SortKey::Output(index),
-            None => {
-                // Two subqueries are only known to be the same by how they are written.
-                let same = || items.iter().position(|(e, _)| *e == o.expr);
-                let same = (rule == NotInOutput::OfDistinct).then(same).flatten();
-                let expr = match same {
-                    Some(_) => None,
-                    None => Some(binder.bind_output(&o.expr)?.0),
-                };
-                let is_it = |e: &Expr| expr.as_ref().is_some_and(|expr| e.is_identical(expr));
-                match (same.or_else(|| output.iter().position(is_it)), rule) {
-                    (Some(index), _) => SortKey::Output(index),
-                    (None, NotInOutput::IsComputed) => SortKey::Expr(expr.expect("it was bound")),
-                    (None, NotInOutput::OfDistinct) => {
-                        let message =
-                            "for SELECT DISTINCT, ORDER BY expressions must appear in select list";
-                        return Err(SqlError::new(code::BAD_REFERENCE, message));
-                    }
-                    (None, NotInOutput::OfOperation) => {
-                        let message = "invalid UNION/INTERSECT/EXCEPT ORDER BY clause";
-                        let hint = "Only names and positions of result columns can be used. Put the query in FROM to sort by an expression.";
-                        return Err(SqlError::new(code::UNSUPPORTED, message).hint(hint));
-                    }
-                }
-            }
-        };
-        let descending = match &o.options.sort {
-            None | Some(ast::OrderBySort::Asc) => false,
-            Some(ast::OrderBySort::Desc) => true,
-            Some(_) => return Err(SqlError::unsupported(o)),
-        };
-        if o.with_fill.is_some() {
-            return Err(SqlError::unsupported(o));
-        }
+        let by = sort_key(&o.expr, "ORDER BY", binder, items, columns, output, rule)?;
+        let (descending, nulls_first) = order_options(o)?;
         orders.push(Order {
             by,
             descending,
-            nulls_first: o.options.nulls_first.unwrap_or(descending),
+            nulls_first,
         });
     }
     Ok(orders)
+}
+
+/// Resolves an expression in `ORDER BY`, or one in the clause that is called so and follows the same rules.
+fn sort_key(
+    e: &Ast,
+    clause: &str,
+    binder: &mut Binder,
+    items: &[(Ast, String)],
+    columns: &[OutputColumn],
+    output: &[Expr],
+    rule: NotInOutput,
+) -> Result<SortKey, SqlError> {
+    let alias = match e {
+        Ast::Identifier(name) => {
+            let name = name_of(name);
+            let mut same = (0..columns.len()).filter(|i| columns[*i].name == name);
+            let first = same.next();
+            let differs = |first: usize| {
+                same.any(|i| {
+                    columns[i].ty != columns[first].ty || !output[i].is_identical(&output[first])
+                })
+            };
+            if first.is_some_and(differs) {
+                let message = format!("{clause} \"{name}\" is ambiguous");
+                return Err(SqlError::new(code::AMBIGUOUS, message));
+            }
+            first
+        }
+        _ => None,
+    };
+    Ok(match alias.or(position(e, output.len(), clause)?) {
+        Some(index) => SortKey::Output(index),
+        None => {
+            // Two subqueries are only known to be the same by how they are written.
+            let same = || items.iter().position(|(item, _)| item == e);
+            let same = (rule == NotInOutput::OfDistinct).then(same).flatten();
+            let expr = match same {
+                Some(_) => None,
+                None => Some(binder.bind_output(e)?.0),
+            };
+            let is_it = |e: &Expr| expr.as_ref().is_some_and(|expr| e.is_identical(expr));
+            match (same.or_else(|| output.iter().position(is_it)), rule) {
+                (Some(index), _) => SortKey::Output(index),
+                (None, NotInOutput::IsComputed) => SortKey::Expr(expr.expect("it was bound")),
+                (None, NotInOutput::OfDistinct) => {
+                    let message =
+                        "for SELECT DISTINCT, ORDER BY expressions must appear in select list";
+                    return Err(SqlError::new(code::BAD_REFERENCE, message));
+                }
+                (None, NotInOutput::OfOperation) => {
+                    let message = "invalid UNION/INTERSECT/EXCEPT ORDER BY clause";
+                    let hint = "Only names and positions of result columns can be used. Put the query in FROM to sort by an expression.";
+                    return Err(SqlError::new(code::UNSUPPORTED, message).hint(hint));
+                }
+            }
+        }
+    })
+}
+
+/// Resolves the expressions of `DISTINCT ON` in a query that has this order.
+fn plan_distinct_on(
+    (on, query): (&[Ast], &ast::Query),
+    order: &[Order],
+    binder: &mut Binder,
+    items: &[(Ast, String)],
+    columns: &[OutputColumn],
+    output: &[Expr],
+) -> Result<Vec<SortKey>, SqlError> {
+    let rule = NotInOutput::IsComputed;
+    let sorted_by = order_of(query)?;
+    let key = |e: &Ast| {
+        // Two subqueries are only known to be the same by how they are written.
+        let same = sorted_by.iter().position(|o| o.expr == *e);
+        match same {
+            Some(index) => Ok(order[index].by.clone()),
+            None => sort_key(e, "DISTINCT ON", binder, items, columns, output, rule),
+        }
+    };
+    on.iter().map(key).collect()
+}
+
+/// Makes the order begin with what `DISTINCT ON` names, so that rows which are the same for it are next to each other.
+/// Returns how many items that are.
+fn order_for_distinct_on(
+    on: Vec<SortKey>,
+    order: &mut Vec<Order>,
+    output: &[Expr],
+) -> Result<usize, SqlError> {
+    let expr = |key: &SortKey| match key {
+        SortKey::Output(index) => output[*index].clone(),
+        SortKey::Expr(e) => e.clone(),
+    };
+    let on: Vec<_> = on.into_iter().map(|key| (expr(&key), key)).collect();
+    let is_on = |o: &Order| on.iter().any(|(e, _)| e.is_identical(&expr(&o.by)));
+    let count = order.iter().take_while(|o| is_on(o)).count();
+    let is_there = |e: &Expr| {
+        let mut before = order[..count].iter();
+        before.any(|o| expr(&o.by).is_identical(e))
+    };
+    let mut missing = Vec::<(Expr, SortKey)>::new();
+    for (e, key) in &on {
+        if !is_there(e) && !missing.iter().any(|(known, _)| known.is_identical(e)) {
+            missing.push((e.clone(), key.clone()));
+        }
+    }
+    if !missing.is_empty() && count < order.len() {
+        let message = "SELECT DISTINCT ON expressions must match initial ORDER BY expressions";
+        return Err(SqlError::new(code::BAD_REFERENCE, message));
+    }
+    let count = count + missing.len();
+    order.extend(missing.into_iter().map(|(_, by)| Order {
+        by,
+        descending: false,
+        nulls_first: false,
+    }));
+    Ok(count)
 }
 
 fn limits_of(query: &ast::Query) -> Result<(Option<&Ast>, Option<&ast::Offset>), SqlError> {
@@ -419,7 +509,7 @@ pub(super) fn plan_for_update(
     };
     match &*query.body {
         SetExpr::SetOperation { .. } => return Err(refuse("UNION, INTERSECT or EXCEPT")),
-        SetExpr::Select(select) if matches!(select.distinct, Some(ast::Distinct::Distinct)) => {
+        SetExpr::Select(select) if !matches!(select.distinct, None | Some(ast::Distinct::All)) => {
             return Err(refuse("DISTINCT"));
         }
         _ => {}
@@ -448,6 +538,7 @@ pub(super) fn plan_for_update(
             };
         }
         [Relation::Table(table)] => table.clone(),
+        [Relation::Windowed(_)] => return Err(refuse("window functions")),
         [table] => return Err(refuse(&format!("\"{}\"", table.name()))),
         _ => {
             let hint = "Ask for the rows of each table in a statement of its own.";
@@ -603,7 +694,7 @@ fn weak_name(e: &Ast) -> Option<String> {
 }
 
 /// Whether an expression has an aggregate function. Those of its subqueries are their own.
-fn has_aggregate(e: &Ast) -> bool {
+fn has_aggregate(e: &impl Visit) -> bool {
     /// How many queries it is in.
     struct Search(usize);
     impl ast::Visitor for Search {
@@ -621,7 +712,9 @@ fn has_aggregate(e: &Ast) -> bool {
 
         fn pre_visit_expr(&mut self, e: &Ast) -> ControlFlow<()> {
             match e {
-                Ast::Function(f) if self.0 == 0 && aggregate_kind(&f.name).is_some() => {
+                Ast::Function(f)
+                    if self.0 == 0 && f.over.is_none() && aggregate_kind(&f.name).is_some() =>
+                {
                     ControlFlow::Break(())
                 }
                 _ => ControlFlow::Continue(()),

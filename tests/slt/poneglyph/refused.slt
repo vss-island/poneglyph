@@ -6,7 +6,7 @@ statement ok
 INSERT INTO t VALUES (1, 1), (2, 1)
 
 statement error (0A000)
-SELECT DISTINCT ON (b) a, b FROM t ORDER BY b, a
+SELECT lag(a) IGNORE NULLS OVER (ORDER BY a) FROM t
 
 statement error (0A000)
 SELECT a FROM t UNION VALUES (1)
@@ -79,13 +79,13 @@ statement error (0A000)
 SELECT a FROM t FOR UPDATE SKIP LOCKED
 
 statement error (0A000)
-SELECT count(DISTINCT b) FROM t
+SELECT sum(b ORDER BY a) FROM t
 
 statement error (0A000)
-SELECT count(*) FILTER (WHERE a > 1) FROM t
+SELECT percent_rank() OVER (ORDER BY a) FROM t
 
 statement error (0A000)
-SELECT sum(a) OVER () FROM t
+SELECT a FROM t QUALIFY row_number() OVER (ORDER BY a) = 1
 
 statement error (0A000)
 SELECT b FROM t GROUP BY ROLLUP (b)

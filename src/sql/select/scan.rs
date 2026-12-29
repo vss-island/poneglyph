@@ -51,6 +51,7 @@ impl Scan {
             having: None,
             columns: Vec::new(),
             order: Vec::new(),
+            distinct_on: 0,
             limit: None,
             offset: None,
             subqueries: Vec::new(),

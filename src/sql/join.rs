@@ -625,6 +625,7 @@ impl<'a> Join<'a> {
             output,
             columns: Vec::<OutputColumn>::new(),
             order: Vec::new(),
+            distinct_on: 0,
             limit: None,
             offset: None,
             subqueries: Vec::new(),

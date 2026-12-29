@@ -227,7 +227,6 @@ fn groups_can_be_named_in_several_ways() {
 fn what_is_not_understood_is_refused() {
     let shop = shop();
     for sql in [
-        "SELECT DISTINCT ON (id) id FROM items",
         "SELECT id FROM items UNION BY NAME SELECT id FROM items",
         "(SELECT id FROM items FOR UPDATE) UNION SELECT 1",
         "SELECT id FROM items UNION VALUES (1)",
@@ -238,12 +237,16 @@ fn what_is_not_understood_is_refused() {
         "SELECT id FROM items FOR UPDATE NOWAIT",
         "SELECT id FROM items FETCH FIRST 1 ROW ONLY",
         "SELECT id FROM items TABLESAMPLE SYSTEM (1)",
-        "SELECT id FROM items WINDOW w AS ()",
+        "SELECT id FROM items QUALIFY rank() OVER () = 1",
         "SELECT id FROM ONLY items",
         "SELECT id FROM items GROUP BY ROLLUP (id)",
-        "SELECT count(*) FILTER (WHERE true) FROM items",
-        "SELECT count(DISTINCT id) FROM items",
-        "SELECT sum(id) OVER () FROM items",
+        "SELECT sum(id ORDER BY id) FROM items",
+        "SELECT min(id) WITHIN GROUP (ORDER BY id) FROM items",
+        "SELECT rank() FILTER (WHERE true) OVER () FROM items",
+        "SELECT count(DISTINCT id) OVER () FROM items",
+        "SELECT lag(id) IGNORE NULLS OVER () FROM items",
+        "SELECT cume_dist() OVER () FROM items",
+        "SELECT sum(id) OVER (ORDER BY name RANGE 1 PRECEDING) FROM items",
         "SELECT (SELECT id FROM items FOR UPDATE)",
         "SELECT id FROM LATERAL (SELECT 1 AS id) t",
         "SELECT id FROM items NATURAL JOIN sales",
@@ -288,6 +291,91 @@ fn what_is_not_understood_is_refused() {
             message.ends_with("is not supported") || message.starts_with("cannot "),
             "{message}"
         );
+    }
+}
+
+fn windowed_of(select: &Select) -> &Windowed {
+    let [Relation::Windowed(windowed)] = &select.tables[..] else {
+        panic!("{select:?}");
+    };
+    windowed
+}
+
+/// A condition on what every window function divides the rows by leaves out whole partitions. Every other one would
+/// change what the functions see.
+#[test]
+fn only_conditions_on_partitions_go_below_window_functions() {
+    let shop = shop();
+    let by = |partition: &str| format!("count(*) OVER (PARTITION BY {partition})");
+    for (functions, condition, goes) in [
+        (by("stock"), "stock = 1", true),
+        (by("stock"), "id = 1", false),
+        (by("stock"), "stock = 1 AND id = 1", true),
+        (by("stock"), "stock = 1 OR id = 1", false),
+        (by("stock, id"), "id = 1", true),
+        (format!("{}, {}", by("stock"), by("id")), "id = 1", false),
+        (
+            format!("{}, {}", by("stock"), by("id, stock")),
+            "stock = 1",
+            true,
+        ),
+        (
+            format!("{}, row_number() OVER ()", by("stock")),
+            "stock = 1",
+            false,
+        ),
+        // Some of the equal numbers would be left out.
+        (by("price"), "price::text = '1.0'", false),
+        (by("stock"), "true", false),
+    ] {
+        let sql = format!("SELECT stock, id, price, {functions} FROM items");
+        let mut planned = select(&sql, &shop);
+        let names = ["stock", "id", "price"];
+        let mut condition = condition.to_string();
+        for (index, name) in names.iter().enumerate() {
+            condition = condition.replace(name, &format!("c{index}"));
+        }
+        let outer = format!("SELECT 1 FROM ({sql}) x (c0, c1, c2) WHERE {condition}");
+        let outer = select(&outer, &shop);
+        planned.add_conditions(outer.filter.as_ref());
+        let rows = windowed_of(&planned).rows_for(planned.filter.as_ref());
+        assert_eq!(rows.filter.is_some(), goes, "{functions}: {condition}");
+        if goes {
+            assert_eq!(rows.filter.unwrap().conditions().len(), 1, "{condition}");
+        }
+    }
+}
+
+/// The same for the values of `DISTINCT ON`.
+#[test]
+fn only_conditions_on_its_values_go_into_distinct_on() {
+    let shop = shop();
+    for (sql, columns) in [
+        (
+            "SELECT DISTINCT ON (stock) stock, id FROM items",
+            vec![true, false],
+        ),
+        (
+            "SELECT DISTINCT ON (stock) stock, id FROM items ORDER BY stock, id",
+            vec![true, false],
+        ),
+        (
+            "SELECT DISTINCT ON (2, name) name, stock, id FROM items",
+            vec![true, true, false],
+        ),
+        ("SELECT DISTINCT ON (price) price FROM items", vec![false]),
+        (
+            "SELECT DISTINCT ON (stock) stock FROM items LIMIT 1",
+            vec![false],
+        ),
+        (
+            "SELECT DISTINCT ON (stock + 1) stock FROM items",
+            vec![false],
+        ),
+    ] {
+        let select = select(sql, &shop);
+        let goes = (0..columns.len()).map(|column| select.origin(column).is_some());
+        assert_eq!(goes.collect::<Vec<_>>(), columns, "{sql}");
     }
 }
 

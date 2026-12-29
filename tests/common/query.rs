@@ -458,7 +458,23 @@ impl<'a> Generator<'a> {
     fn all_columns(&mut self) -> String {
         self.within_from(|g| {
             let rows = g.inner_rows();
-            match g.rng.below(6) {
+            match g.rng.below(8) {
+                6 => {
+                    let column = g.rng.pick(&["k", "b", "i4", "s", "d"]);
+                    let direction = g.direction();
+                    format!("SELECT DISTINCT ON ({column}) *{rows} ORDER BY {column}, k{direction}")
+                }
+                7 => {
+                    let columns: Vec<_> = TYPES.iter().map(|ty| ty.column()).collect();
+                    let columns = columns.join(", ");
+                    let f = g.rng.pick(&["row_number()", "count(*)", "lag(k)"]);
+                    let by = g.rng.pick(&["b", "s", "i2", "n"]);
+                    let (direction, n) = (g.direction(), g.rng.below(4));
+                    let windows = format!(
+                        "SELECT *, {f} OVER (PARTITION BY {by} ORDER BY k{direction}) AS w{rows}"
+                    );
+                    format!("SELECT k, {columns} FROM ({windows}) AS w WHERE w > {n}")
+                }
                 3 => format!("SELECT DISTINCT *{rows}"),
                 4 => {
                     // Each `k` is still there only once.
@@ -752,6 +768,9 @@ impl<'a> Generator<'a> {
         let count = 1 + self.rng.below(3);
         let output: Vec<_> = (0..count)
             .map(|_| {
+                if self.rng.one_in(5) {
+                    return self.window_call(&keys);
+                }
                 let ty = self.rng.pick(&TYPES);
                 self.expression(ty, DEPTH)
             })
@@ -818,6 +837,9 @@ impl<'a> Generator<'a> {
         for _ in 0..1 + self.rng.below(3) {
             output.push(self.aggregate());
         }
+        if self.rng.one_in(4) {
+            output.push(self.window_of_groups(&keys));
+        }
         let mut sql = format!("SELECT {} FROM {from}", output.join(", "));
         if self.rng.one_in(2) {
             sql += &format!(" WHERE {}", self.filter());
@@ -882,6 +904,60 @@ impl<'a> Generator<'a> {
             sql += &format!(" OFFSET {}", self.rng.below(10));
         }
         sql
+    }
+
+    /// The first row for each value of something.
+    pub fn distinct_on_query(&mut self) -> Query {
+        let from = self.from();
+        let keys: Vec<_> = match self.joined {
+            1 => vec!["k".into()],
+            n => (0..n).map(|n| format!("t{n}.k")).collect(),
+        };
+        let mut on: Vec<_> = (0..1 + self.rng.below(2))
+            .map(|_| {
+                let ty = self.rng.pick(&TYPES);
+                match self.rng.one_in(3) {
+                    // Constants are something else in ORDER BY, and a subquery is only the same as itself.
+                    true => format!("(coalesce({0}, {0}) IS NULL)", self.column(ty.column())),
+                    false => self.column(ty.column()),
+                }
+            })
+            .collect();
+        let ty = self.rng.pick(&TYPES);
+        let mut output = keys.clone();
+        output.push(match self.rng.one_in(4) {
+            true => self.window_call(&keys),
+            false => self.expression(ty, 2),
+        });
+        let mut sql = format!(
+            "SELECT DISTINCT ON ({}) {}",
+            on.join(", "),
+            output.join(", ")
+        );
+        sql += &format!(" FROM {from}");
+        if self.rng.one_in(2) {
+            sql += &format!(" WHERE {}", self.filter());
+        }
+        if self.rng.one_in(2) {
+            on.reverse();
+        }
+        let mut order = on;
+        if self.rng.one_in(2) {
+            order.push(self.expression(ty, 1));
+        }
+        order.extend(keys);
+        let order = order
+            .iter()
+            .map(|by| format!("{by}{}", self.direction()))
+            .collect::<Vec<_>>();
+        sql += &format!(" ORDER BY {}", order.join(", "));
+        if self.rng.one_in(3) {
+            sql += &format!(" LIMIT {}", self.rng.below(10));
+        }
+        if self.rng.one_in(4) {
+            sql += &format!(" OFFSET {}", self.rng.below(5));
+        }
+        self.finish(sql, false)
     }
 
     /// Different rows, or different results of groups.
@@ -964,6 +1040,147 @@ impl<'a> Generator<'a> {
     }
 
     fn aggregate(&mut self) -> String {
+        let aggregate = match self.rng.one_in(6) {
+            true => {
+                let (f, ty) = match self.rng.below(3) {
+                    0 => (self.rng.pick(&["sum", "avg"]), self.rng.pick(&INTEGERS)),
+                    1 => ("max", self.rng.pick(&INTEGERS)),
+                    _ => ("count", self.rng.pick(&TYPES)),
+                };
+                format!("{f}(DISTINCT {})", self.sensible(ty, 1))
+            }
+            false => self.aggregate_of_all(),
+        };
+        match self.rng.one_in(8) {
+            true => format!("{aggregate} FILTER (WHERE {})", self.condition(1)),
+            false => aggregate,
+        }
+    }
+
+    /// A window function of the rows with these keys.
+    fn window_call(&mut self, keys: &[String]) -> String {
+        let ty = self.rng.pick(&TYPES);
+        // Without all keys in its order, only these are well defined.
+        let is_whole = self.rng.one_in(2);
+        let call = match self.rng.below(if is_whole { 8 } else { 3 }) {
+            0 => self.rng.pick(&["rank()", "dense_rank()"]).into(),
+            1 | 2 => {
+                let aggregate = self.aggregate_of_all();
+                match self.rng.one_in(6) {
+                    true => format!("{aggregate} FILTER (WHERE {})", self.condition(1)),
+                    false => aggregate,
+                }
+            }
+            3 => "row_number()".into(),
+            4 => format!("ntile({})", 1 + self.rng.below(5)),
+            5 => {
+                let f = self.rng.pick(&["lag", "lead"]);
+                let value = self.sensible(ty, 1);
+                match self.rng.below(3) {
+                    0 => format!("{f}({value})"),
+                    1 => format!("{f}({value}, {})", self.rng.below(4)),
+                    _ => {
+                        let (away, other) = (self.sensible(Int2, 0), self.sensible(ty, 1));
+                        format!("{f}({value}, {away}, {other})")
+                    }
+                }
+            }
+            6 => {
+                let f = self.rng.pick(&["first_value", "last_value"]);
+                format!("{f}({})", self.sensible(ty, 1))
+            }
+            _ => {
+                let n = 1 + self.rng.below(4);
+                format!("nth_value({}, {n})", self.sensible(ty, 1))
+            }
+        };
+        let mut over = Vec::new();
+        if self.rng.one_in(2) {
+            let ty = self.rng.pick(&[Bool, Int2, Int4, Text, Date, Numeric]);
+            let by = match self.rng.one_in(3) {
+                true => self.sensible(ty, 1),
+                false => self.column(ty.column()),
+            };
+            over.push(format!("PARTITION BY {by}"));
+        }
+        let mut order = Vec::new();
+        if !is_whole && self.rng.one_in(4) {
+            let ty = self.rng.pick(&[Int2, Int4, Int8, Numeric]);
+            order.push(format!("{}{}", self.column(ty.column()), self.direction()));
+            over.push(format!("ORDER BY {}", order.join(", ")));
+            over.push(self.frame("RANGE"));
+            return format!("{call} OVER ({})", over.join(" "));
+        }
+        for _ in 0..self.rng.below(3) {
+            let ty = self.rng.pick(&TYPES);
+            let by = match self.rng.one_in(3) {
+                true => self.sensible(ty, 1),
+                false => self.column(ty.column()),
+            };
+            order.push(format!("{by}{}", self.direction()));
+        }
+        if is_whole {
+            order.extend_from_slice(keys);
+        }
+        if !order.is_empty() {
+            over.push(format!("ORDER BY {}", order.join(", ")));
+        }
+        if self.rng.one_in(2) {
+            match self.rng.one_in(2) {
+                true if is_whole => over.push(self.frame("ROWS")),
+                _ if !order.is_empty() => over.push(self.frame("GROUPS")),
+                _ => {}
+            }
+        }
+        format!("{call} OVER ({})", over.join(" "))
+    }
+
+    fn frame(&mut self, units: &str) -> String {
+        let far = "9223372036854775807";
+        let distance = |g: &mut Self| match g.rng.one_in(12) {
+            true => far.to_string(),
+            false => g.rng.below(5).to_string(),
+        };
+        let (a, b) = (distance(self), distance(self));
+        let frames = [
+            format!("{a} PRECEDING"),
+            format!("BETWEEN {a} PRECEDING AND {b} FOLLOWING"),
+            format!("BETWEEN {a} PRECEDING AND {b} PRECEDING"),
+            format!("BETWEEN {a} FOLLOWING AND {b} FOLLOWING"),
+            format!("BETWEEN {a} PRECEDING AND UNBOUNDED FOLLOWING"),
+            format!("BETWEEN UNBOUNDED PRECEDING AND {b} FOLLOWING"),
+            format!("BETWEEN UNBOUNDED PRECEDING AND {b} PRECEDING"),
+            "BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING".into(),
+            "UNBOUNDED PRECEDING".into(),
+            "CURRENT ROW".into(),
+        ];
+        format!("{units} {}", self.rng.pick(&frames.each_ref()))
+    }
+
+    /// A window function of the groups with these keys.
+    fn window_of_groups(&mut self, keys: &[String]) -> String {
+        let ty = self.rng.pick(&[Int4, Text, Date]);
+        let value = match self.rng.one_in(2) {
+            true => "count(*)".into(),
+            false => format!("max({})", self.sensible(ty, 1)),
+        };
+        let call = match self.rng.below(5) {
+            0 => "row_number()".into(),
+            1 => "rank()".into(),
+            2 => format!("lag({value})"),
+            3 => format!("first_value({value})"),
+            _ => "sum(count(*))".into(),
+        };
+        let mut order = vec![format!("{value}{}", self.direction())];
+        order.extend_from_slice(keys);
+        let partition = match keys.first() {
+            Some(key) if self.rng.one_in(3) => format!("PARTITION BY {key} "),
+            _ => String::new(),
+        };
+        format!("{call} OVER ({partition}ORDER BY {})", order.join(", "))
+    }
+
+    fn aggregate_of_all(&mut self) -> String {
         match self.rng.below(5) {
             0 => "count(*)".into(),
             1 => {
@@ -1113,6 +1330,7 @@ impl<'a> Generator<'a> {
         }
         self.whole(|g| match g.rng.below(6) {
             0 | 1 => g.groups_query(),
+            2 if g.rng.one_in(3) => g.distinct_on_query(),
             2 => g.distinct_query(),
             3 => g.operation_query(),
             _ => g.rows_query(),

@@ -210,10 +210,12 @@ it changed one. An `UPDATE` without the condition isn't enough, because it reads
 
 | | |
 | --- | --- |
-| Statements | `CREATE TABLE`, `CREATE INDEX`, `ALTER TABLE`, `ALTER INDEX … RENAME`, `DROP TABLE`, `DROP INDEX`, `INSERT` with `VALUES` or `SELECT`, `RETURNING` and `ON CONFLICT` with `DO NOTHING` or `DO UPDATE`, `UPDATE` and `DELETE` with `WHERE` and `RETURNING`, `SELECT` with `DISTINCT`, `JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, `FOR UPDATE` and subqueries, `UNION`, `INTERSECT` and `EXCEPT`, `WITH` before each of these, `BEGIN`, `COMMIT`, `ROLLBACK`, `BACKUP TO` |
+| Statements | `CREATE TABLE`, `CREATE INDEX`, `ALTER TABLE`, `ALTER INDEX … RENAME`, `DROP TABLE`, `DROP INDEX`, `INSERT` with `VALUES` or `SELECT`, `RETURNING` and `ON CONFLICT` with `DO NOTHING` or `DO UPDATE`, `UPDATE` and `DELETE` with `WHERE` and `RETURNING`, `SELECT` with `DISTINCT`, `DISTINCT ON`, `JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `WINDOW`, `ORDER BY`, `LIMIT`, `FOR UPDATE` and subqueries, `UNION`, `INTERSECT` and `EXCEPT`, `WITH` before each of these, `BEGIN`, `COMMIT`, `ROLLBACK`, `BACKUP TO` |
 | Constraints | `PRIMARY KEY`, which every table needs, `NOT NULL`, `CHECK`, `UNIQUE`, `REFERENCES` |
 | Types | `boolean`, `smallint`, `integer`, `bigint`, `numeric`, `text`, `varchar`, `uuid`, `timestamptz`, `date` |
-| Functions | `count`, `sum`, `avg`, `min`, `max`, `uuidv7`, `uuidv7_beside`, `gen_random_uuid`, `now`, `current_date`, `coalesce`, `abs`, `lower`, `upper`, `length` |
+| Aggregate functions | `count`, `sum`, `avg`, `min`, `max`, each also with `DISTINCT` and `FILTER` |
+| Window functions | `row_number`, `rank`, `dense_rank`, `ntile`, `lag`, `lead`, `first_value`, `last_value`, `nth_value`, and the aggregate functions with `OVER` |
+| Other functions | `uuidv7`, `uuidv7_beside`, `gen_random_uuid`, `now`, `current_date`, `coalesce`, `abs`, `lower`, `upper`, `length` |
 
 The primary key and the indexes decide how fast a table can be searched. That of `entries` above begins with the account and the
 date:
@@ -368,7 +370,21 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
     statement that wouldn't need that row, for example because of its `LIMIT`. Postgres may stop before that.
   - `WITH RECURSIVE` doesn't exist, and `INSERT`, `UPDATE` and `DELETE` can't stand in the parentheses.
 - **`SELECT DISTINCT`** does the same as `GROUP BY` with all columns of the result, so the shards already leave out most
-  of the equal rows. `DISTINCT ON` and `count(DISTINCT …)` don't exist.
+  of the equal rows. With `DISTINCT ON`, each shard only keeps the first row for each value, as in
+  `SELECT DISTINCT ON (account) * FROM entries ORDER BY account, id DESC` for the last entry of every account. For
+  `count(DISTINCT …)` they send every different value once for each group, so that needs memory for all of them.
+- **Window functions** compute something for each row from others, such as a balance after every entry with
+  `sum(amount) OVER (PARTITION BY account ORDER BY id)`.
+  - All rows that the query reads come to the node that got it, and stay in memory while it sorts them and computes the
+    functions. A `LIMIT` doesn't change that. So for the last row of each account, `DISTINCT ON` is faster than `row_number()`.
+  - In `SELECT * FROM (SELECT account, id, sum(amount) OVER (PARTITION BY account ORDER BY id) FROM entries) AS x WHERE account = 7`,
+    only the entries of one account are read. That works for columns that every function in the inner query has in its
+    `PARTITION BY`, except for those of type `numeric`.
+  - Frames can be `ROWS`, `GROUPS` or `RANGE`. How far a `RANGE` goes can be given for numbers, but not for dates, because
+    there is no `interval`.
+  - What the functions need is computed for every row, even where a function doesn't look at it. So
+    `lag(amount, 1, 1 / (id - 1))` fails if there is a row 1, although only the first row needs the third value.
+  - `percent_rank`, `cume_dist`, `EXCLUDE` and `DISTINCT` in a function with `OVER` don't exist.
 - **`UNION`, `INTERSECT` and `EXCEPT`**, each also with `ALL`, read all of their queries at the same instant, but one after
   another.
   - `SELECT … UNION ALL SELECT … ORDER BY day DESC LIMIT 20` reads no more than 20 rows for each of the queries, if an
@@ -492,7 +508,7 @@ on the node that got the query. If the conditions name the columns that decide t
   with transactions, and slows them down meanwhile. The whole result is built in memory.
 - A join keeps what it needs of its tables in memory. It is refused if that is more than 5 million rows
   from one table, if it has more rows than that, or if it would compare more than a billion pairs. All
-  joins and subqueries that run on a node can use about 1 GiB together, and one that needs more is refused. A join needs
+  joins, subqueries and window functions that run on a node can use about 1 GiB together, and one that needs more is refused. A join needs
   all nodes, even if its rows are on one.
 - Text is sorted by its bytes.
 - `||` makes texts of up to 16 MiB, and a row that a query computes can have up to 256 MiB of text.
