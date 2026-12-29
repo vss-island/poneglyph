@@ -80,10 +80,7 @@ impl<S: Deref<Target = Select>> Part<S> {
                 Entry::Occupied(e) => e.into_mut(),
                 Entry::Vacant(e) => {
                     if let Some(memory) = &mut self.memory {
-                        // The table of groups can be half empty.
-                        let entry = 2 * size_of::<(Vec<Value>, Vec<Total>)>();
-                        let totals = grouping.aggregates.len() * size_of::<Total>();
-                        memory.grow(entry + size_of_values(e.key()) + totals)?;
+                        memory.grow(size_of_group(e.key(), grouping.aggregates.len()))?;
                     }
                     e.insert(grouping.aggregates.iter().map(Total::new).collect())
                 }
@@ -170,6 +167,15 @@ impl PartResult {
         self.rows.len() + self.groups.len()
     }
 
+    /// The memory that it takes.
+    fn size(&self) -> usize {
+        let groups = self.groups.iter().map(|(key, totals)| {
+            let best = totals.iter().map(Total::size_of_best).sum::<usize>();
+            size_of_group(key, totals.len()) + best
+        });
+        self.rows.iter().map(size_of_row).sum::<usize>() + groups.sum::<usize>()
+    }
+
     #[cfg(test)]
     pub fn into_values(self) -> Vec<Vec<Value>> {
         self.rows.into_iter().map(|(_, row)| row.unwrap()).collect()
@@ -196,6 +202,12 @@ fn sortable(select: &Select, row: Row) -> Result<Sortable, SqlError> {
         (SortKey::Output(index), Err(_)) => select.output[*index].eval(row),
     });
     Ok((order.collect::<Result<_, _>>()?, output))
+}
+
+/// The memory of a group without the values of `min` and `max`. The table of groups can be half empty.
+fn size_of_group(key: &[Value], aggregates: usize) -> usize {
+    let entry = 2 * size_of::<(Vec<Value>, Vec<Total>)>();
+    entry + size_of_values(key) + aggregates * size_of::<Total>()
 }
 
 /// The memory of a row in a list, which can be half empty.
@@ -233,11 +245,28 @@ pub(super) fn merge(
     parts: Vec<PartResult>,
     needed: Option<usize>,
 ) -> Result<Vec<Vec<Value>>, SqlError> {
+    Ok(merge_counted(select, parts, needed, None)?.0)
+}
+
+/// The same, with the memory that the rows take. What came from another node counts only with a meter.
+pub(super) fn merge_counted(
+    select: &Select,
+    parts: Vec<PartResult>,
+    needed: Option<usize>,
+    meter: Option<&Meter>,
+) -> Result<(Vec<Vec<Value>>, Option<Reserved>), SqlError> {
     let mut rows = Vec::new();
     let mut groups = Groups::new();
-    let mut memory = None; // A join has only one part.
+    let mut memory: Option<Reserved> = None;
     for part in parts {
-        memory = memory.or(part.memory);
+        let counted = match (part.memory.is_some(), meter) {
+            (false, Some(meter)) => Some(meter.reserve(part.size())?),
+            _ => part.memory,
+        };
+        match (&mut memory, counted) {
+            (Some(memory), Some(more)) => memory.add(more),
+            (memory, more) => *memory = memory.take().or(more),
+        }
         rows.extend(part.rows);
         for (key, totals) in part.groups {
             match groups.entry(key) {
@@ -276,7 +305,8 @@ pub(super) fn merge(
         }
     }
     sort(&select.order, &mut rows, needed);
-    rows.into_iter().map(|(_, output)| output).collect()
+    let rows = rows.into_iter().map(|(_, output)| output);
+    Ok((rows.collect::<Result<_, _>>()?, memory))
 }
 
 /// An aggregate that is being computed.

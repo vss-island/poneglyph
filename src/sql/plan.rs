@@ -23,6 +23,8 @@ pub(crate) use parse::{backup, parse};
 use query::{plan_for_update, plan_query};
 pub(crate) use reference::NewReference;
 use settings::{no_setting, plan_set, setting, transaction_modes};
+pub(super) use subquery::plan_subquery;
+pub(crate) use subquery::{Derived, Subquery, SubqueryKind};
 use write::{plan_delete, plan_insert, plan_update};
 
 use super::bind::{Aggregate, name_of, split_name};
@@ -43,6 +45,7 @@ mod parse;
 mod query;
 mod reference;
 mod settings;
+mod subquery;
 mod write;
 
 #[derive(Clone, Debug)]
@@ -110,6 +113,10 @@ pub(crate) struct Select {
     pub order: Vec<Order>,
     pub limit: Option<Expr>,
     pub offset: Option<Expr>,
+    /// The subqueries in all of these expressions. They are replaced by their results before a shard gets
+    /// the rest.
+    #[serde(skip)]
+    pub subqueries: Vec<Subquery>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -159,6 +166,7 @@ pub(crate) struct Insert {
     pub rows: Vec<Vec<Expr>>,
     pub on_conflict: OnConflict,
     pub returning: Option<Returning>,
+    pub subqueries: Vec<Subquery>,
 }
 
 /// What happens to a new row whose key is there already.
@@ -202,7 +210,7 @@ pub(crate) const MAX_CHANGED: usize = MAX_TRANSACTION / 14;
 pub(crate) struct Change {
     pub table: Arc<Table>,
     /// Finds the rows. Its output has all columns, the posting time, and the new values of the
-    /// columns in `set`.
+    /// columns in `set`. Its subqueries are also those of `returning`.
     pub rows: Select,
     /// The columns that UPDATE sets, or `None` for DELETE.
     pub set: Option<Vec<usize>>,

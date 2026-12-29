@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::addition::load_row;
 use super::error::{SqlError, code};
 use super::expr::Expr;
-use super::plan;
+use super::plan::{self, Derived};
 use super::value::{Type, Value, out_of_range};
 use crate::numbers::{RowPlace, TableNumber, Time};
 use crate::state;
@@ -22,6 +22,9 @@ pub(crate) enum Relation {
     /// Every node knows its rows itself, so it is never in a message.
     #[serde(skip)]
     Schema(Arc<SchemaTable>),
+    /// The result of a query in FROM, which the node that got the statement runs.
+    #[serde(skip)]
+    Query(Arc<Derived>),
 }
 
 /// A table made with `CREATE TABLE`. The shards have its rows.
@@ -267,6 +270,8 @@ pub(crate) struct Column {
     pub missing: Option<Value>,
 }
 
+/// Comes before the position of a column that is named by it. No other name can have such a character.
+const POSITION: &str = "\0#";
 /// The name of all dropped columns. No other name can have such a character.
 const DROPPED: &str = "\0dropped";
 
@@ -364,6 +369,7 @@ impl Relation {
         match self {
             Self::Table(_) => "public",
             Self::Schema(_) => "information_schema",
+            Self::Query(_) => "",
         }
     }
 
@@ -371,6 +377,7 @@ impl Relation {
         match self {
             Self::Table(table) => &table.name,
             Self::Schema(table) => table.name,
+            Self::Query(query) => &query.name,
         }
     }
 
@@ -378,12 +385,28 @@ impl Relation {
         match self {
             Self::Table(table) => &table.columns,
             Self::Schema(table) => &table.columns,
+            Self::Query(query) => &query.columns,
         }
     }
 
-    pub fn column(&self, name: &str) -> Option<usize> {
-        let mut columns = self.columns().iter();
-        columns.position(|c| c.name == name && !c.is_dropped())
+    /// The columns with this name, or the one that [`Self::name_of_position`] has given it to. Only a query
+    /// can have several.
+    pub fn positions(&self, name: &str) -> impl Iterator<Item = usize> {
+        let position = name.strip_prefix(POSITION).and_then(|n| n.parse().ok());
+        let columns = self.columns().iter().enumerate();
+        let found = columns.filter(move |(index, c)| match position {
+            Some(position) => *index == position,
+            None => c.name == name && !c.is_dropped(),
+        });
+        found.map(|(index, _)| index)
+    }
+
+    /// A name that only this column has.
+    pub fn name_of_position(&self, index: usize) -> String {
+        match self {
+            Self::Query(_) => format!("{POSITION}{index}"),
+            _ => self.columns()[index].name.clone(),
+        }
     }
 }
 

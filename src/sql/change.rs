@@ -9,6 +9,8 @@
 //! That is only right as long as the client knows nothing else about the new rows. Once a statement has
 //! returned them or could have, the write says which version of the row it is about, and is refused
 //! if there is another one.
+//!
+//! Only the results of subqueries stay as they were when the statement ran.
 
 use std::collections::{BTreeMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -20,7 +22,7 @@ use super::catalog::{Catalog, Pending, Reference, Table, encode_row};
 use super::error::SqlError;
 use super::expr::Expr;
 use super::plan::{Change, MAX_CHANGED};
-use super::select;
+use super::select::{self, subquery::Answers};
 use super::value::Value;
 use super::{Database, ledger_error};
 use crate::numbers::{RowPlace, Time};
@@ -39,16 +41,17 @@ pub(crate) struct Found {
     pub otherwise: Option<Arc<[u8]>>,
 }
 
-/// Finds the rows that a statement changes. `own` has the earlier changes of the transaction.
+/// Finds the rows that a statement changes. `own` has the earlier changes of the transaction. Also returns the
+/// results of the subqueries.
 pub(crate) fn find(
     db: &Database,
     change: &Change,
     params: &[Value],
     now: &Value,
     own: &OwnRows,
-) -> Result<Vec<Found>, SqlError> {
+) -> Result<(Vec<Found>, Answers), SqlError> {
     let columns = &change.table.columns;
-    let rows = select::run(db, &change.rows, params, now, own)?;
+    let (rows, answers) = select::run_with_answers(db, &change.rows, params, now, own)?;
     if rows.len() > MAX_CHANGED {
         return Err(ledger_error(Reject::TransactionTooLarge.into()));
     }
@@ -74,7 +77,7 @@ pub(crate) fn find(
             otherwise: None,
         })
     });
-    found.collect()
+    Ok((found.collect::<Result<_, SqlError>>()?, answers))
 }
 
 /// What an UPDATE or DELETE does to each of its rows.
@@ -90,7 +93,7 @@ pub(crate) struct Step {
 
 impl Step {
     /// `None` if it can move a row to another key or set a foreign key, which a shard can't do alone.
-    pub fn new(change: &Change, params: &[Value], now: &Value) -> Option<Self> {
+    pub fn new(change: &Change, params: &[Value], now: &Value, answers: &Answers) -> Option<Self> {
         let table = &change.table;
         let set = match &change.set {
             // The entries of the row have to go as well, and they depend on its values.
@@ -106,6 +109,7 @@ impl Step {
         };
         Some(Self::with(table, change.rows.filter.clone(), set, |expr| {
             expr.fill(params, now);
+            expr.answer(answers);
         }))
     }
 
@@ -129,14 +133,14 @@ impl Step {
         table: &Arc<Table>,
         set: &[(usize, Expr)],
         filter: Option<&Expr>,
-        params: &[Value],
-        now: &Value,
+        (params, now, answers): (&[Value], &Value, &Answers),
         new: &[Value],
     ) -> Self {
         let first = table.columns.len() + 1;
         let set = Some(set.to_vec());
         Self::with(table, filter.cloned(), set, |expr| {
             expr.fill(params, now);
+            expr.answer(answers);
             expr.visit(&mut |e| {
                 if let Expr::Column(index) = e
                     && let Some(index) = index.checked_sub(first)
@@ -339,6 +343,8 @@ pub(crate) struct OwnRows {
     changed: Option<(Pending, Arc<Catalog>)>,
     /// The open rows that the current statement has looked at.
     looked_at: Mutex<Vec<RowKey>>,
+    /// Those that its subqueries have looked at.
+    kept: Mutex<Vec<RowKey>>,
     /// How much work it has left to the shards so far, see [`MAX_WORK`].
     work: usize,
     /// The size of all rows that were put here, also of those that later ones have replaced.
@@ -456,6 +462,22 @@ impl OwnRows {
         let looked_at = self.looked_at.get_mut();
         let looked_at = looked_at.unwrap_or_else(PoisonError::into_inner);
         looked_at.drain(..).collect()
+    }
+
+    /// Notes that all rows that were looked at so far matter for more than their own change.
+    pub fn keep_looked_at(&self) {
+        let mut looked_at = self
+            .looked_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.append(&mut looked_at);
+    }
+
+    /// The rows that [`Self::keep_looked_at`] was about since the last call.
+    pub fn take_kept(&mut self) -> HashSet<RowKey> {
+        let kept = self.kept.get_mut().unwrap_or_else(PoisonError::into_inner);
+        kept.drain(..).collect()
     }
 
     /// Whether a shard can do this much more at the commit. If so, that counts.

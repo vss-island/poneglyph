@@ -27,19 +27,29 @@ statement error (42883)
 SELECT * FROM t(1)
 
 statement error (0A000)
-SELECT x.a FROM t x JOIN (SELECT a FROM t) y ON x.a = y.a
-
-statement error (0A000)
 SELECT x.a FROM t x JOIN LATERAL (SELECT a FROM t) y ON true
 
-statement error (0A000)
-SELECT a FROM (SELECT a FROM t) x
+# Subqueries that depend on the row around them.
+statement error (42P01)
+SELECT a FROM t WHERE EXISTS (SELECT 1 FROM t u WHERE u.b = t.a)
+
+statement error (42703)
+SELECT a FROM t WHERE 1 = (SELECT count(*) FROM (SELECT 1 AS c) u WHERE c = b)
 
 statement error (0A000)
-SELECT a FROM t WHERE a IN (SELECT b FROM t)
+SELECT a FROM t WHERE (a, b) IN (SELECT a, b FROM t)
 
 statement error (0A000)
-SELECT a FROM t WHERE EXISTS (SELECT 1)
+SELECT a FROM t WHERE a = ANY (SELECT b FROM t)
+
+statement error (0A000)
+SELECT a FROM t WHERE a IN (SELECT b FROM t FOR UPDATE)
+
+statement error (0A000)
+SELECT a FROM (SELECT a FROM t) x FOR UPDATE
+
+statement error (0A000)
+SELECT a + (SELECT 1), count(*) FROM t GROUP BY (SELECT count(a) FROM t UNION SELECT 1)
 
 statement error (0A000)
 WITH x AS (SELECT 1) SELECT 1
@@ -77,8 +87,8 @@ UPDATE t SET (a, b) = (1, 5)
 statement error (0A000)
 UPDATE t SET b = 5 LIMIT 1
 
-statement error (0A000)
-UPDATE t SET b = (SELECT 5)
+statement error (42P01)
+UPDATE t SET b = (SELECT count(*) FROM t u WHERE u.b = t.a)
 
 statement error (0A000)
 DELETE FROM t USING t x

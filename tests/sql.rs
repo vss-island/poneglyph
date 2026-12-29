@@ -464,9 +464,8 @@ async fn what_is_not_supported_is_refused() {
     for sql in [
         "SELECT DISTINCT b FROM t",
         "SELECT * FROM t NATURAL JOIN t x",
-        "SELECT * FROM (SELECT 1) x",
-        "SELECT (SELECT 1)",
-        "SELECT * FROM t WHERE a IN (SELECT 1)",
+        "SELECT * FROM t WHERE a = ANY (SELECT 1)",
+        "SELECT * FROM t WHERE (a, 1) IN (SELECT 1, 1)",
         "WITH x AS (SELECT 1) SELECT * FROM t",
         "SELECT 1 UNION SELECT 2",
         "SELECT * FROM t FOR UPDATE SKIP LOCKED",
@@ -705,6 +704,26 @@ async fn huge_expressions_do_not_stop_the_server() {
     );
     let case = nest(20, "CASE", &branches);
     assert_eq!(text(&client, &case).await.unwrap(), "t");
+    // Queries within queries take more of the stack than expressions do.
+    for (before, after) in [
+        ("SELECT (", ")"),
+        ("SELECT * FROM (", ") x"),
+        ("SELECT 1 WHERE 1 IN (", ")"),
+        ("SELECT count(*) FROM (", ") x GROUP BY 1 + (SELECT 1)"),
+        ("SELECT 1 + 1 WHERE EXISTS (", ")"),
+    ] {
+        for levels in [20, 25, 30, 50, 100, 1_000] {
+            let sql = format!("{}SELECT 1{}", before.repeat(levels), after.repeat(levels));
+            match client.simple_query(&sql).await {
+                Ok(_) => {}
+                Err(e) => {
+                    let code = e.code().unwrap().code();
+                    assert!(["54001", "42601"].contains(&code), "{before}: {code}");
+                    assert!(levels > 20, "{before}");
+                }
+            }
+        }
+    }
     // A shard computes this one.
     client
         .batch_execute("CREATE TABLE t (a int PRIMARY KEY); INSERT INTO t VALUES (1)")
@@ -858,6 +877,10 @@ async fn joins_that_are_too_large_are_refused() {
         "SELECT s FROM t, big ORDER BY lower(s), a",
         "SELECT a, min(s), max(s) FROM t, big GROUP BY a",
         "SELECT count(*) FROM t, big GROUP BY a, s, lower(s)",
+        // So can the results of queries within others.
+        "SELECT count(*) FROM (SELECT s, s FROM t, big) x",
+        "SELECT 'x' IN (SELECT s || s || a FROM t, big)",
+        "UPDATE t SET a = a WHERE 'x' IN (SELECT s || s || a FROM t, big)",
     ] {
         let state = failure(&client, sql).await.0;
         assert_eq!(state, "53200", "{sql}");
@@ -1245,6 +1268,12 @@ async fn columns_have_the_names_of_postgres() {
             "SELECT uuid '01941f29-7c00-7aaa-bfff-ffffffffffff', timestamptz '2026-12-28', \
              now()::text, null::uuid, (CASE WHEN true THEN 1 END)::int8, *, t.* FROM t",
             "uuid|timestamptz|now|uuid|int8|a|b|c|a|b|c",
+        ),
+        (
+            "SELECT (SELECT 1 AS one), (SELECT max(a) FROM t), (SELECT 1), EXISTS (SELECT 1), \
+             NOT EXISTS (SELECT 1), 1 IN (SELECT 1), (SELECT a FROM t)::text, x.* \
+             FROM (SELECT 1, a, a AS b, 2, a FROM t) x",
+            "one|max|?column?|exists|?column?|?column?|a|?column?|a|b|?column?|a",
         ),
         (
             "INSERT INTO t VALUES (5, 'x', 2) RETURNING a, a + 1, t.b::varchar",
@@ -1982,6 +2011,10 @@ async fn readers_see_all_of_a_change_or_nothing() {
             assert_eq!(text(&client, sql).await.unwrap(), "12|1200");
             let sql = "SELECT count(*), sum(y.b) FROM t x JOIN t y ON x.a = y.a AND x.b = y.b";
             assert_eq!(text(&client, sql).await.unwrap(), "12|1200");
+            let sql = "SELECT count(*), (SELECT sum(b) FROM t), sum(y.b) = (SELECT sum(b) FROM t)
+                       FROM (SELECT a, b FROM t ORDER BY b LIMIT 100) y
+                       WHERE b IN (SELECT b FROM t)";
+            assert_eq!(text(&client, sql).await.unwrap(), "12|1200|t");
             count += 1;
         }
         count

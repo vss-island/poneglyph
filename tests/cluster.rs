@@ -913,6 +913,16 @@ async fn a_node_uses_the_index_that_another_node_makes() {
         }
         best
     };
+    // The other node looks for these values in its rows, by their keys or in all rows.
+    for count in [200, 15_000] {
+        let sql = format!(
+            "SELECT count(*), (SELECT max(n) FROM notes) FROM notes
+             WHERE id IN (SELECT n FROM notes WHERE id < {})",
+            2 * count
+        );
+        let expected = format!("{count}|24999");
+        assert_eq!(text(&one, &sql).await.unwrap(), expected);
+    }
     let before = time().await;
     text(&two, "CREATE INDEX ON notes (n)").await.unwrap();
     let start = Instant::now();

@@ -82,11 +82,7 @@ pub(super) fn plan_insert(
     if blank != **source {
         return Err(unsupported_clause(insert));
     }
-    let mut binder = Binder {
-        params,
-        scope: Scope::default(),
-        grouping: None,
-    };
+    let mut binder = Binder::new(params, Scope::default(), Some(catalog));
     let mut rows = Vec::new();
     for values in &values.rows {
         let values = &values.content;
@@ -178,6 +174,7 @@ pub(super) fn plan_insert(
         rows,
         on_conflict,
         returning,
+        subqueries: binder.subqueries,
     })
 }
 
@@ -326,11 +323,7 @@ fn plan_change(
         let message = format!("cannot change \"{}\"", relation.name());
         return Err(SqlError::new(code::UNSUPPORTED, message));
     };
-    let mut binder = Binder {
-        params,
-        scope: Scope::of(&name, &table),
-        grouping: None,
-    };
+    let mut binder = Binder::new(params, Scope::of(&name, &table), Some(catalog));
     let count = table.columns.len();
     let mut output: Vec<Expr> = (0..=count).map(Expr::Column).collect();
     let set = set.map(|assignments| bind_assignments(&mut binder, &table, assignments));
@@ -355,6 +348,7 @@ fn plan_change(
             // memory.
             limit: Some(Expr::Const(Value::Int(MAX_CHANGED as i64 + 1))),
             offset: None,
+            subqueries: binder.subqueries,
         },
         set: set.map(|set| set.into_iter().map(|(target, _)| target).collect()),
         returning,

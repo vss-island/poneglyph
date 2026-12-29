@@ -3,6 +3,7 @@
 use super::catalog::{Table, encode_row};
 use super::error::SqlError;
 use super::plan::Insert;
+use super::select::subquery::Answers;
 use super::value::Value;
 use crate::types::RowKey;
 use std::sync::Arc;
@@ -19,6 +20,7 @@ pub(crate) fn rows(
     insert: &Insert,
     params: &[Value],
     now: &Value,
+    answers: &Answers,
 ) -> Result<Vec<NewRow>, SqlError> {
     let table = &insert.table;
     let mut rows = Vec::new();
@@ -27,6 +29,7 @@ pub(crate) fn rows(
         for expr in exprs {
             let mut expr = expr.clone();
             expr.fill(params, now);
+            expr.answer(answers);
             let value = expr.eval(&|_| unreachable!("VALUES has no columns"))?;
             let value = table.check(values.len(), value)?;
             values.push(value);

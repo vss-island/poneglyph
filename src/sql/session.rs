@@ -23,8 +23,9 @@ use super::insert::{self, NewRow};
 use super::plan::{
     self, AlterPlan, Altered, Change, Conflict, Constraint, DropKind, DropPlan, IndexPlan, Insert,
     MAX_CHANGED, NewReference, NewUnique, OnConflict, OutputColumn, Plan, Returning, Select,
-    SelectForUpdate, Unchecked, plan,
+    SelectForUpdate, Subquery, Unchecked, plan,
 };
+use super::select::subquery::Answers;
 use super::value::{Type, Value};
 use super::{Database, ledger_error, read_error, select};
 use crate::actor::now;
@@ -576,11 +577,7 @@ impl Session {
                 Ok(Outcome::Done(tag))
             }
             Plan::Select(select) => {
-                for table in &select.tables {
-                    if let Relation::Table(table) = table {
-                        self.check_readable(table)?;
-                    }
-                }
+                self.check_all_readable(select)?;
                 Ok(Outcome::Rows {
                     tag: "SELECT",
                     columns: select.columns.clone(),
@@ -610,6 +607,7 @@ impl Session {
         if let Some(open) = &mut self.transaction {
             let looked_at = open.own.take_looked_at();
             open.pin(looked_at);
+            open.pin_kept();
         }
         Ok(rows)
     }
@@ -620,7 +618,7 @@ impl Session {
         params: &[Value],
     ) -> Result<Vec<Vec<Value>>, SqlError> {
         self.check_writable("SELECT FOR UPDATE")?;
-        self.check_readable(&select.table)?;
+        self.check_all_readable(&select.rows)?;
         let mut rows = self.select(&select.rows, params).await?;
         for row in &mut rows {
             let hidden = row.split_off(select.columns.len());
@@ -638,6 +636,35 @@ impl Session {
             Some(open) => open.check_not_altered(table),
             None => Ok(()),
         }
+    }
+
+    /// Whether the transaction can still read all tables of a query.
+    fn check_all_readable(&self, select: &Select) -> Result<(), SqlError> {
+        let mut tables = select.all_tables().into_iter();
+        tables.try_for_each(|table| self.check_readable(table))
+    }
+
+    /// Runs the subqueries of an INSERT.
+    fn answer(
+        &mut self,
+        subqueries: &[Subquery],
+        params: &[Value],
+        now: &Value,
+    ) -> Result<Answers, SqlError> {
+        if subqueries.is_empty() {
+            return Ok(Answers::default());
+        }
+        for subquery in subqueries {
+            self.check_all_readable(&subquery.select)?;
+        }
+        let own = self.transaction.as_ref().map(|open| &open.own);
+        let nothing = OwnRows::default();
+        let own = own.unwrap_or(&nothing);
+        let answers = block_in_place(|| select::answer(&self.db, subqueries, params, now, own))?;
+        if let Some(open) = &mut self.transaction {
+            open.pin_kept();
+        }
+        Ok(answers)
     }
 
     /// Whether the transaction can still read a table.
@@ -1028,7 +1055,8 @@ impl Session {
             }
         };
         let now = self.now();
-        let rows = insert::rows(insert, params, &now)?;
+        let answers = self.answer(&insert.subqueries, params, &now)?;
+        let rows = insert::rows(insert, params, &now, &answers)?;
         let alone = self.transaction.is_none();
         if !alone && skips && insert.returning.is_some() {
             // The rows that will be skipped are only known at COMMIT.
@@ -1041,7 +1069,7 @@ impl Session {
         let mut output = match &insert.returning {
             Some(returning) => {
                 let rows = rows.iter().map(|row| &row.values);
-                returned(returning, rows, params, &now)?
+                returned(returning, rows, params, &now, &answers)?
             }
             None => Vec::new(),
         };
@@ -1103,7 +1131,8 @@ impl Session {
         self.check_readable(&insert.table)?;
         let now = self.now();
         let alone = self.transaction.is_none();
-        let rows = insert::rows(insert, params, &now)?;
+        let answers = self.answer(&insert.subqueries, params, &now)?;
+        let rows = insert::rows(insert, params, &now, &answers)?;
         let started = Instant::now();
         loop {
             let open = self.transaction.get_or_insert_with(|| Open::new(true));
@@ -1113,10 +1142,12 @@ impl Session {
                     OnConflict::Skip(on) => {
                         open.insert_unless_there(&self.db, &insert.table, *on, &rows)?
                     }
-                    _ => open.insert_or_update(&self.db, insert, &rows, params, &now)?,
+                    _ => {
+                        open.insert_or_update(&self.db, insert, &rows, (params, &now, &answers))?
+                    }
                 };
                 let returning = insert.returning.as_ref();
-                let output = returning.map(|r| returned(r, new.iter(), params, &now));
+                let output = returning.map(|r| returned(r, new.iter(), params, &now, &answers));
                 Ok::<_, SqlError>((new.len(), output.transpose()?))
             });
             let result = match result {
@@ -1143,7 +1174,7 @@ impl Session {
 
     async fn change(&mut self, change: &Change, params: &[Value]) -> Result<Outcome, SqlError> {
         self.check_writable(change.command())?;
-        self.check_readable(&change.table)?;
+        self.check_all_readable(&change.rows)?;
         let now = self.now();
         let alone = self.transaction.is_none();
         let started = Instant::now();
@@ -1167,17 +1198,18 @@ impl Session {
         let returning = change.returning.as_ref();
         // This waits for the shards, and there may be many rows.
         let (count, output) = block_in_place(|| {
-            let found = change::find(&self.db, change, params, now, &open.own)?;
+            let (found, answers) = change::find(&self.db, change, params, now, &open.own)?;
+            open.pin_kept();
             let count = found.len();
             let output = returning.map(|returning| {
                 let rows = found.iter().map(|row| row.new.as_ref().unwrap_or(&row.old));
-                returned(returning, rows, params, now)
+                returned(returning, rows, params, now, &answers)
             });
             let output = output.transpose()?;
             // If the client sees the new rows, they have to be exactly these.
             let step = match returning {
                 Some(_) => None,
-                None => Step::new(change, params, now),
+                None => Step::new(change, params, now, &answers),
             };
             open.change_rows(&self.db, &change.table, found, vec![step])?;
             Ok::<_, SqlError>((count, output))
@@ -1312,9 +1344,13 @@ fn returned<'a>(
     rows: impl Iterator<Item = &'a Vec<Value>>,
     params: &[Value],
     now: &Value,
+    answers: &Answers,
 ) -> Result<Vec<Vec<Value>>, SqlError> {
     let mut exprs = returning.output.clone();
-    exprs.iter_mut().for_each(|e| e.fill(params, now));
+    for e in &mut exprs {
+        e.fill(params, now);
+        e.answer(answers);
+    }
     let rows = rows.map(|values| {
         let row = exprs.iter().map(|e| e.eval(&|i| values[i].clone()));
         row.collect()
@@ -1640,7 +1676,7 @@ impl Open {
                 let known = (table.number, table.version);
                 Ok((table, Some(known)))
             }
-            Relation::Schema(_) => unreachable!("those have a schema"),
+            _ => unreachable!("those have a schema"),
         }
     }
 
@@ -1757,8 +1793,7 @@ impl Open {
         db: &Database,
         insert: &Insert,
         rows: &[NewRow],
-        params: &[Value],
-        now: &Value,
+        inputs: (&[Value], &Value, &Answers),
     ) -> Result<Vec<Vec<Value>>, SqlError> {
         let table = &insert.table;
         let OnConflict::Update { on, set, filter } = &insert.on_conflict else {
@@ -1822,7 +1857,7 @@ impl Open {
                     None => "Two rows of the statement have the same primary key.",
                 }));
             }
-            let step = Step::on_conflict(table, set, filter, params, now, &row.values);
+            let step = Step::on_conflict(table, set, filter, inputs, &row.values);
             let old = key.as_ref().and_then(|key| old_rows.get(key));
             let new = match old {
                 Some((old, posted_at)) => match step.apply(old, *posted_at)? {
@@ -2065,6 +2100,12 @@ impl Open {
             }
         }
         Ok(())
+    }
+
+    /// Makes the transaction depend on the versions of the rows that the subqueries of a statement have read.
+    fn pin_kept(&mut self) {
+        let kept = self.own.take_kept();
+        self.pin(kept);
     }
 
     /// Makes the transaction depend on the versions of these rows that it has read.

@@ -45,8 +45,12 @@ async fn change(a: &Client, b: &Client, seed: u64) {
             let (x, y) = both(&query.sql).await;
             if x.is_ok() != y.is_ok() {
                 // Only a query can leave out rows that it doesn't need.
-                assert!(query.can_fail && query.sql.starts_with("SELECT"));
+                assert!(query.can_fail && query.sql.contains("SELECT"));
                 end = "ROLLBACK";
+                if is_alone && !query.sql.starts_with("SELECT") {
+                    // Only one of them has changed its rows.
+                    both(&format!("DELETE FROM {table}")).await.0.unwrap();
+                }
                 break;
             }
             if x.is_ok() {

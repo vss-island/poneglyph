@@ -210,7 +210,7 @@ it changed one. An `UPDATE` without the condition isn't enough, because it reads
 
 | | |
 | --- | --- |
-| Statements | `CREATE TABLE`, `CREATE INDEX`, `ALTER TABLE`, `ALTER INDEX … RENAME`, `DROP TABLE`, `DROP INDEX`, `INSERT` with `RETURNING` and `ON CONFLICT` with `DO NOTHING` or `DO UPDATE`, `UPDATE` and `DELETE` with `WHERE` and `RETURNING`, `SELECT` with `JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT` and `FOR UPDATE`, `BEGIN`, `COMMIT`, `ROLLBACK`, `BACKUP TO` |
+| Statements | `CREATE TABLE`, `CREATE INDEX`, `ALTER TABLE`, `ALTER INDEX … RENAME`, `DROP TABLE`, `DROP INDEX`, `INSERT` with `RETURNING` and `ON CONFLICT` with `DO NOTHING` or `DO UPDATE`, `UPDATE` and `DELETE` with `WHERE` and `RETURNING`, `SELECT` with `JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, `FOR UPDATE` and subqueries, `BEGIN`, `COMMIT`, `ROLLBACK`, `BACKUP TO` |
 | Constraints | `PRIMARY KEY`, which every table needs, `NOT NULL`, `CHECK`, `UNIQUE`, `REFERENCES` |
 | Types | `boolean`, `smallint`, `integer`, `bigint`, `numeric`, `text`, `varchar`, `uuid`, `timestamptz`, `date` |
 | Functions | `count`, `sum`, `avg`, `min`, `max`, `uuidv7`, `uuidv7_beside`, `gen_random_uuid`, `now`, `current_date`, `coalesce`, `abs`, `lower`, `upper`, `length` |
@@ -333,6 +333,17 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
 
   In Postgres the second transaction would have waited instead. An `UPDATE`, `DELETE` or `ON CONFLICT DO UPDATE`
   without `BEGIN` tries again by itself, for up to 10 seconds.
+- **Subqueries** can be a value, such as `(SELECT max(day) FROM entries)`, or stand after `IN`, `NOT IN`, `EXISTS` or `FROM`.
+  They work in every statement that reads or changes rows.
+  - A statement and all of its subqueries see the same instant. Each subquery runs once, before the query
+    around it. So it can't use the columns of that one yet, as in `WHERE EXISTS (SELECT 1 FROM entries WHERE entries.account = accounts.id)`.
+    `WHERE id IN (SELECT account FROM entries)` finds the same rows, and so does a `JOIN`.
+  - `WHERE id IN (SELECT …)` looks up up to 10,000 values by the primary key or an index. With more, it reads every row.
+  - In `SELECT * FROM (SELECT account, sum(amount) FROM entries GROUP BY account) AS totals WHERE account = 7`, only the
+    entries of one account are read. That works for columns that the inner query shows as they are, if it has no `LIMIT`.
+  - What a subquery has read isn't checked again at the `COMMIT`. If two clients run
+    `UPDATE accounts SET balance = (SELECT sum(amount) FROM entries WHERE …)` while entries are added, the older sum can
+    stay. `balance = balance + …` can't get lost in this way.
 - **`SELECT … FOR UPDATE`** is for one table, without `GROUP BY`. It makes nobody wait, not even another one for the
   same row. Instead, the `COMMIT` fails with the error 40001 if another transaction has changed or deleted a row that it
   returned. It says nothing about rows that it didn't find, so new ones can appear. `FOR SHARE` does the same.
@@ -436,14 +447,14 @@ on the node that got the query. If the conditions name the columns that decide t
 - The server only accepts clients from its own machine, because there are no passwords yet.
 - A node can't be taken out of the cluster file, but all its shards can move away. Shards don't move by
   themselves, and a node that starts again doesn't get back the shards that it led.
-- Subqueries, `NATURAL JOIN`, joins in parentheses, savepoints and `REPEATABLE READ` don't exist yet. Neither do the system
+- Subqueries that use columns of the query around them, `WITH`, `INSERT … SELECT`, `UNION`, `DISTINCT`, `NATURAL JOIN`, joins in parentheses, savepoints and `REPEATABLE READ` don't exist yet. Neither do the system
   tables of Postgres, so `\d` in psql and tools such as SQLAlchemy don't work.
   `information_schema.tables` and `information_schema.columns` do.
 - A search without a condition on the first columns of the primary key or an index looks at every row. It takes turns
   with transactions, and slows them down meanwhile. The whole result is built in memory.
 - A join keeps what it needs of its tables in memory. It is refused if that is more than 5 million rows
   from one table, if it has more rows than that, or if it would compare more than a billion pairs. All
-  joins that run on a node can use about 1 GiB together, and one that needs more is refused. A join needs
+  joins and subqueries that run on a node can use about 1 GiB together, and one that needs more is refused. A join needs
   all nodes, even if its rows are on one.
 - Text is sorted by its bytes.
 - Several statements in one message are one transaction, as in Postgres, except that a

@@ -10,6 +10,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use super::Database;
 use super::bind::Aggregate;
 use super::catalog::Relation;
 use super::change::OwnRows;
@@ -19,8 +20,6 @@ use super::memory::{Reserved, size_of_values};
 use super::plan::{JoinKind, Joined, OutputColumn, Select, SortKey};
 use super::select::{self, Lookup, Part, PartResult, Progress, Reading};
 use super::value::Value;
-use super::{Database, read_error};
-use crate::numbers::Time;
 
 /// The most rows that a join reads from one table, puts together on the way, or returns. Wide rows
 /// reach the limit in `memory.rs` before.
@@ -79,21 +78,6 @@ pub(super) fn run(
 fn too_many_rows() -> SqlError {
     let message = format!("a join can't have more than {MAX_ROWS} rows");
     SqlError::new(code::TOO_LARGE, message).hint("Add conditions that leave out more rows.")
-}
-
-impl Joined {
-    pub fn fill(&mut self, params: &[Value], now: &Value) {
-        if let Self::Join {
-            left, right, on, ..
-        } = self
-        {
-            left.fill(params, now);
-            right.fill(params, now);
-            if let Some(on) = on {
-                on.fill(params, now);
-            }
-        }
-    }
 }
 
 /// A set of tables, with one bit for each.
@@ -227,10 +211,9 @@ struct Table {
 
 struct Join<'a> {
     db: &'a Database,
-    /// The time at which all tables are read.
-    at: Time,
     /// The rows that the transaction has changed itself.
     own: &'a OwnRows,
+    /// All tables are read at the same time.
     reading: Reading,
     tables: Vec<Table>,
     /// The table of each column.
@@ -246,7 +229,7 @@ impl<'a> Join<'a> {
         own: &'a OwnRows,
         reading: Reading,
     ) -> Result<Self, SqlError> {
-        let at = db.ledger.snapshot().map_err(read_error)?;
+        let reading = reading.at_one_time(db)?;
         let mut owners = Vec::new();
         let mut tables = Vec::new();
         for (index, source) in sources.into_iter().enumerate() {
@@ -263,7 +246,6 @@ impl<'a> Join<'a> {
         }
         Ok(Self {
             db,
-            at,
             own,
             reading,
             tables,
@@ -645,6 +627,7 @@ impl<'a> Join<'a> {
             order: Vec::new(),
             limit: None,
             offset: None,
+            subqueries: Vec::new(),
         };
         // One more shows that there are too many.
         let needed = Some(MAX_ROWS + 1);
@@ -653,7 +636,7 @@ impl<'a> Join<'a> {
             &Arc::new(select),
             needed,
             lookup.as_ref(),
-            Some((self.at, &self.db.join_memory)),
+            Some(&self.db.join_memory),
             self.own,
             self.reading,
         )?;

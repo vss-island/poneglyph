@@ -31,13 +31,16 @@ use crate::types::{RowKey, RowRange, ShardId};
 mod access;
 mod part;
 mod scan;
+pub(super) mod subquery;
 
 use access::{Access, Choice, MAX_ACCESSES, choose_places, key_cells};
 pub(super) use access::{Lookup, can_look_up, cost};
 pub(crate) use part::PartResult;
-use part::merge;
 pub(super) use part::{Part, Progress};
+use part::{merge, merge_counted};
 pub(crate) use scan::{ReadAt, Running, Scan};
+pub(super) use subquery::answer;
+use subquery::{Answers, answer_at};
 
 /// `now` is the time at which the transaction started. `own` has the rows that it has changed.
 pub(crate) fn run(
@@ -47,8 +50,23 @@ pub(crate) fn run(
     now: &Value,
     own: &OwnRows,
 ) -> Result<Vec<Vec<Value>>, SqlError> {
-    let read = |reading| run_once(db, select, params, now, own, reading);
-    try_readings(Reading::Now, read)
+    Ok(run_with_answers(db, select, params, now, own)?.0)
+}
+
+/// The same, and what came out of the subqueries.
+pub(super) fn run_with_answers(
+    db: &Database,
+    select: &Select,
+    params: &[Value],
+    now: &Value,
+    own: &OwnRows,
+) -> Result<(Vec<Vec<Value>>, Answers), SqlError> {
+    try_readings(db, Kind::Now, |reading| {
+        let mut select = select.clone();
+        select.fill(params, now);
+        let output = run_filled(db, select, None, None, own, reading)?;
+        Ok((output.rows, output.answers))
+    })
 }
 
 // With more than any of these, a SELECT gets a thread of its own, because other clients of the thread
@@ -72,12 +90,16 @@ pub(crate) async fn run_on_runtime(
 ) -> Result<Vec<Vec<Value>>, SqlError> {
     let first = match run_quickly(db, select, params, now, own).await? {
         Quick::Done(rows) => return Ok(rows),
-        Quick::NotTried => Reading::Now,
-        Quick::NeedsPause => Reading::AsOfOneTime,
+        Quick::NotTried => Kind::Now,
+        Quick::NeedsPause => Kind::AsOfOneTime,
     };
     // This waits for the shards, and may have many rows to sort.
-    let read = |reading| run_once(db, select, params, now, own, reading);
-    block_in_place(|| try_readings(first, read))
+    let read = |reading| {
+        let mut select = select.clone();
+        select.fill(params, now);
+        Ok(run_filled(db, select, None, None, own, reading)?.rows)
+    };
+    block_in_place(|| try_readings(db, first, read))
 }
 
 enum Quick {
@@ -99,11 +121,15 @@ async fn run_quickly(
     let [Relation::Table(_)] = &select.tables[..] else {
         return Ok(Quick::NotTried);
     };
+    if !select.subqueries.is_empty() {
+        return Ok(Quick::NotTried);
+    }
     if own.len() > MAX_QUICK_ROWS || own.bytes() > MAX_QUICK_BYTES {
         return Ok(Quick::NotTried);
     }
     let mut select = select.clone();
-    let Some(bounds) = Bounds::fill(db, &mut select, params, now)? else {
+    select.fill(params, now);
+    let Some(bounds) = Bounds::of(db, &mut select)? else {
         return Ok(Quick::Done(Vec::new()));
     };
     let Relation::Table(table) = &select.tables[0] else {
@@ -136,23 +162,24 @@ async fn run_quickly(
         }
     }
     let rows = if parts.iter().map(PartResult::len).sum::<usize>() > MAX_QUICK_ROWS {
-        block_in_place(|| bounds.finish(&select, parts))
+        block_in_place(|| bounds.finish(&select, parts, None))
     } else {
-        bounds.finish(&select, parts)
+        bounds.finish(&select, parts, None)
     };
-    rows.map(Quick::Done)
+    rows.map(|(rows, _)| Quick::Done(rows))
 }
 
 fn try_readings<T>(
-    first: Reading,
+    db: &Database,
+    first: Kind,
     read: impl Fn(Reading) -> Result<T, SqlError>,
 ) -> Result<T, SqlError> {
     // A shard remembers what was replaced in the last seconds, so this rarely takes many tries.
-    let mut tries = vec![first, Reading::AsOfOneTime, Reading::AsOfOneTime];
-    tries.extend([Reading::Whole; 7]);
+    let mut tries = vec![first, Kind::AsOfOneTime, Kind::AsOfOneTime];
+    tries.extend([Kind::Whole; 7]);
     let mut result = Err(too_old());
-    for reading in tries {
-        result = read(reading);
+    for kind in tries {
+        result = Reading::new(db, kind).and_then(&read);
         if !matches!(&result, Err(e) if e.code == code::SERIALIZATION) {
             break;
         }
@@ -178,7 +205,7 @@ pub(super) fn rows_with_keys(
             keys: keys.to_vec(),
             _memory: None,
         };
-        let rows = try_readings(Reading::Now, |reading| {
+        let rows = try_readings(db, Kind::Now, |reading| {
             let parts = fetch(db, &select, None, Some(&lookup), None, own, reading)?;
             merge(&select, parts, None)
         });
@@ -293,7 +320,7 @@ pub(super) fn find_referrer(
     };
     let needed = is_short.then_some(1);
     // What is there now could be from before the start of this call by the clock of another shard.
-    let rows = try_readings(Reading::AsOfOneTime, |reading| {
+    let rows = try_readings(db, Kind::AsOfOneTime, |reading| {
         let parts = fetch(db, &select, needed, Some(&lookup), None, own, reading)?;
         merge(&select, parts, needed)
     })?;
@@ -308,15 +335,42 @@ pub(super) fn find_referrer(
     }))
 }
 
-/// How a SELECT reads the shards.
+/// How to try a SELECT.
+#[derive(Clone, Copy)]
+enum Kind {
+    Now,
+    AsOfOneTime,
+    Whole,
+}
+
+/// How a SELECT reads the shards. Everything in it is read in the same way.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reading {
     /// One shard doesn't need a time if it is quick.
     Now,
     /// So that it can pause.
-    AsOfOneTime,
+    AsOf(Time),
     /// The same without a pause, for rows that change faster than it can read them.
-    Whole,
+    Whole(Time),
+}
+
+impl Reading {
+    fn new(db: &Database, kind: Kind) -> Result<Self, SqlError> {
+        let snapshot = || db.ledger.snapshot().map_err(read_error);
+        Ok(match kind {
+            Kind::Now => Self::Now,
+            Kind::AsOfOneTime => Self::AsOf(snapshot()?),
+            Kind::Whole => Self::Whole(snapshot()?),
+        })
+    }
+
+    /// The same for several things that have to be read at one time.
+    pub fn at_one_time(self, db: &Database) -> Result<Self, SqlError> {
+        match self {
+            Self::Now => Self::new(db, Kind::AsOfOneTime),
+            _ => Ok(self),
+        }
+    }
 }
 
 fn took_too_long() -> SqlError {
@@ -331,18 +385,39 @@ fn too_old() -> SqlError {
     SqlError::new(code::SERIALIZATION, message).hint("Try again.")
 }
 
-fn run_once(
+/// What comes out of a query.
+#[derive(Default)]
+struct Output {
+    rows: Vec<Vec<Value>>,
+    /// That of the rows, if it counts.
+    memory: Option<Reserved>,
+    answers: Answers,
+}
+
+/// Runs a SELECT whose parameters are filled in, up to `most` rows. With `memory`, its result counts there.
+fn run_filled(
     db: &Database,
-    select: &Select,
-    params: &[Value],
-    now: &Value,
+    mut select: Select,
+    most: Option<usize>,
+    memory: Option<&Meter>,
     own: &OwnRows,
-    reading: Reading,
-) -> Result<Vec<Vec<Value>>, SqlError> {
-    let mut select = select.clone();
-    let Some(bounds) = Bounds::fill(db, &mut select, params, now)? else {
-        return Ok(Vec::new());
+    mut reading: Reading,
+) -> Result<Output, SqlError> {
+    let subqueries = std::mem::take(&mut select.subqueries);
+    if !subqueries.is_empty() {
+        reading = reading.at_one_time(db)?;
+    }
+    let answers = answer_at(db, subqueries, own, reading)?;
+    select.visit(|e| e.answer(&answers));
+    let Some(mut bounds) = Bounds::of(db, &mut select)? else {
+        return Ok(Output {
+            answers,
+            ..Output::default()
+        });
     };
+    if let Some(most) = most {
+        bounds.limit = Some(bounds.limit.map_or(most, |limit| limit.min(most)));
+    }
     let needed = bounds.needed();
 
     let parts = match select.joined.take() {
@@ -350,18 +425,24 @@ fn run_once(
             vec![join::run(db, &mut select, joined, needed, own, reading)?]
         }
         _ if select.tables.is_empty() => {
-            let mut part = Part::new(&select, needed, None);
+            let reserved = memory.map(|m| m.reserve(0)).transpose()?;
+            let mut part = Part::new(&select, needed, reserved);
             part.add(&no_columns)?;
             vec![part.finish()]
         }
         _ => {
             let shared = Arc::new(select);
-            let parts = fetch(db, &shared, needed, None, None, own, reading)?;
+            let parts = fetch(db, &shared, needed, None, memory, own, reading)?;
             select = Arc::unwrap_or_clone(shared);
             parts
         }
     };
-    bounds.finish(&select, parts)
+    let (rows, memory) = bounds.finish(&select, parts, memory)?;
+    Ok(Output {
+        rows,
+        memory,
+        answers,
+    })
 }
 
 /// Which rows of the result a SELECT returns.
@@ -371,14 +452,8 @@ struct Bounds {
 }
 
 impl Bounds {
-    /// Puts the values into the SELECT. Returns `None` if it returns no rows at all.
-    fn fill(
-        db: &Database,
-        select: &mut Select,
-        params: &[Value],
-        now: &Value,
-    ) -> Result<Option<Self>, SqlError> {
-        select.fill(params, now);
+    /// Returns `None` if the SELECT returns no rows at all. Also makes it use the newest indexes.
+    fn of(db: &Database, select: &mut Select) -> Result<Option<Self>, SqlError> {
         // A prepared statement can be older than an index.
         let catalog = db.catalog();
         for relation in &mut select.tables {
@@ -409,29 +484,33 @@ impl Bounds {
         self.limit.map(|n| n.saturating_add(self.offset))
     }
 
-    fn finish(&self, select: &Select, parts: Vec<PartResult>) -> Result<Vec<Vec<Value>>, SqlError> {
-        let mut rows = merge(select, parts, self.needed())?;
+    fn finish(
+        &self,
+        select: &Select,
+        parts: Vec<PartResult>,
+        meter: Option<&Meter>,
+    ) -> Result<(Vec<Vec<Value>>, Option<Reserved>), SqlError> {
+        let (mut rows, memory) = merge_counted(select, parts, self.needed(), meter)?;
         rows.drain(..self.offset.min(rows.len()));
         if let Some(limit) = self.limit {
             rows.truncate(limit);
         }
-        Ok(rows)
+        Ok((rows, memory))
     }
 }
 
 /// Runs a SELECT from one table on the shards that have its rows, and returns their parts.
 ///
-/// A join reads all its tables at one time, and counts the memory that they need.
+/// With `memory`, the rows count there, as for a join.
 pub(super) fn fetch(
     db: &Database,
     select: &Arc<Select>,
     needed: Option<usize>,
     lookup: Option<&Lookup>,
-    join: Option<(Time, &Meter)>,
+    memory: Option<&Meter>,
     own: &OwnRows,
     reading: Reading,
 ) -> Result<Vec<PartResult>, SqlError> {
-    let (at, memory) = join.unzip();
     let table = match &select.tables[0] {
         Relation::Table(table) => table,
         Relation::Schema(table) => {
@@ -447,6 +526,28 @@ pub(super) fn fetch(
             }
             return Ok(vec![part.finish()]);
         }
+        Relation::Query(query) => {
+            let mut inner = query.with_conditions(select.filter.as_ref());
+            if let Some(lookup) = lookup {
+                for (index, column) in lookup.columns.iter().enumerate() {
+                    if let Some(origin) = query.origin(*column) {
+                        let values = lookup.keys.iter().map(|key| key[index].clone());
+                        let set = Arc::new(values.collect());
+                        inner.add_condition(Expr::InSet(Expr::Column(origin).into(), set));
+                    }
+                }
+            }
+            // All of its rows are here at once, so they count although the rows of a table don't.
+            let output = run_filled(db, inner, None, Some(&db.join_memory), own, reading)?;
+            let reserved = memory.map(|m| m.reserve(0)).transpose()?;
+            let mut part = Part::new(&**select, needed, reserved);
+            for row in output.rows {
+                if part.add(&|i| row[i].clone())?.is_full() {
+                    break;
+                }
+            }
+            return Ok(vec![part.finish()]);
+        }
     };
 
     let count = db.ledger.shard_count();
@@ -454,13 +555,14 @@ pub(super) fn fetch(
     if places.shards.is_empty() {
         return Ok(vec![places.own_part]);
     }
-    let read_at = match at {
-        Some(at) => ReadAt::AsOf(at),
+    let read_at = match reading {
         // One shard is at one time anyway.
-        None if places.shards.len() == 1 && reading == Reading::Now => ReadAt::Latest,
-        None => ReadAt::AsOf(db.ledger.snapshot().map_err(read_error)?),
+        Reading::Now if places.shards.len() == 1 => ReadAt::Latest,
+        Reading::Now => ReadAt::AsOf(db.ledger.snapshot().map_err(read_error)?),
+        Reading::AsOf(at) | Reading::Whole(at) => ReadAt::AsOf(at),
     };
-    let scans = places.scans(select, needed, read_at, memory, reading == Reading::Whole);
+    let is_whole = matches!(reading, Reading::Whole(_));
+    let scans = places.scans(select, needed, read_at, memory, is_whole);
     let parts = db.ledger.ask_each(scans).map_err(read_error)?;
     let parts = parts.into_iter().collect::<Result<Vec<_>, _>>()?;
     learn_of_indexes(db, table, &parts);
@@ -626,30 +728,14 @@ impl Select {
             order: Vec::new(),
             limit: None,
             offset: None,
+            subqueries: Vec::new(),
         }
     }
 
+    /// Puts in the parameters and the time of the statement, also in the queries within.
     fn fill(&mut self, params: &[Value], now: &Value) {
-        let grouping = self.grouping.iter_mut().flat_map(|g| {
-            let args = g.aggregates.iter_mut().filter_map(|a| a.arg.as_mut());
-            g.keys.iter_mut().chain(args)
-        });
-        let all = self
-            .output
-            .iter_mut()
-            .chain(&mut self.filter)
-            .chain(&mut self.having)
-            .chain(&mut self.limit)
-            .chain(&mut self.offset)
-            .chain(self.order.iter_mut().filter_map(|o| match &mut o.by {
-                SortKey::Output(_) => None,
-                SortKey::Expr(e) => Some(e),
-            }))
-            .chain(grouping);
-        all.for_each(|e| e.fill(params, now));
-        if let Some(joined) = &mut self.joined {
-            joined.fill(params, now);
-        }
+        self.visit(|e| e.fill(params, now));
+        self.visit_inner(|select| select.fill(params, now));
     }
 }
 

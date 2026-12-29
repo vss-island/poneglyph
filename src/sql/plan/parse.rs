@@ -113,7 +113,7 @@ fn parse_with<T>(
 /// running out would end the whole process. It limits parentheses itself, but not this.
 fn check_depth<'a>(tokens: impl Iterator<Item = &'a Token>) -> Result<(), SqlError> {
     const MAX_DEPTH: usize = 2_000;
-    // One level of these takes far more stack space, and none of them can run yet anyway.
+    // One level of these takes far more stack space.
     // `SELECT 1, 1 UNION SELECT 1, 1 UNION …` nests too, and commas don't end that.
     const MAX_SELECTS: usize = 100;
 
@@ -153,7 +153,11 @@ fn check_depth<'a>(tokens: impl Iterator<Item = &'a Token>) -> Result<(), SqlErr
         }
         open.last_mut().expect("never empty").item += levels;
         depth += levels;
-        if depth > MAX_DEPTH || selects > MAX_SELECTS {
+        if selects > MAX_SELECTS {
+            let message = format!("a statement has more than {MAX_SELECTS} queries");
+            return Err(SqlError::new(code::TOO_COMPLEX, message));
+        }
+        if depth > MAX_DEPTH {
             let message = format!("an expression has more than {MAX_DEPTH} parts");
             return Err(SqlError::new(code::TOO_COMPLEX, message)
                 .hint("Use IN with a list instead of many conditions with OR."));
