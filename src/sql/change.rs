@@ -60,6 +60,7 @@ pub(crate) fn find(
             for (index, value) in targets.iter().zip(values) {
                 new[*index] = change.table.check(*index, value)?;
             }
+            change.table.check_row(new)?;
         }
         Ok(Found {
             old,
@@ -127,13 +128,20 @@ impl Step {
     }
 
     /// The work of making a row with these values.
-    fn work_after(new: &[Value]) -> usize {
-        new.iter().map(|value| 8 + length(value)).sum()
+    fn work_after(&self, new: &[Value]) -> usize {
+        let values: usize = new.iter().map(|value| 8 + length(value)).sum();
+        values + self.work_of_checks(new)
+    }
+
+    /// The work of looking whether a row meets the conditions of its table.
+    pub(super) fn work_of_checks(&self, new: &[Value]) -> usize {
+        let read = self.table.checks.iter().flat_map(|check| &check.reads);
+        read.filter_map(|index| new.get(*index)).map(length).sum()
     }
 
     /// All the work with a row that a shard does for this step.
     pub fn work(&self, old: &[Value], new: Option<&[Value]>) -> usize {
-        self.work_before(old) + new.map_or(0, Self::work_after)
+        self.work_before(old) + new.map_or(0, |new| self.work_after(new))
     }
 
     #[cfg(test)]
@@ -166,6 +174,17 @@ impl Step {
         }
     }
 
+    /// The same step in a table with a `CHECK`.
+    #[cfg(test)]
+    pub fn with_check(mut self, sql: &str) -> Self {
+        use super::catalog::Check;
+        use super::plan::check_condition;
+        let condition = check_condition(&self.table, sql).unwrap();
+        let check = Check::new("c".into(), sql.into(), condition);
+        Arc::make_mut(&mut self.table).checks.push(check);
+        self
+    }
+
     /// The new values of a row, or `None` within if the row goes away. `None` if the change is not
     /// about this row or would fail.
     fn apply(&self, old: &[Value], posted_at: Option<Time>) -> Option<Option<Vec<Value>>> {
@@ -185,6 +204,7 @@ impl Step {
         for (index, value) in set {
             new[*index] = self.table.check(*index, value.eval(&row).ok()?).ok()?;
         }
+        self.table.check_row(&new).ok()?;
         Some(Some(new))
     }
 }
@@ -217,7 +237,7 @@ pub(crate) fn work_out<'a>(
             }
             match step.apply(&old, posted_at.take())? {
                 Some(new) => {
-                    done += Step::work_after(&new);
+                    done += step.work_after(&new);
                     row = Some(new);
                 }
                 // Nothing can change a deleted row, so this was the last step.

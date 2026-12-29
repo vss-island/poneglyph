@@ -11,6 +11,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sqlparser::ast::{self, Statement as Sql};
 
+pub(crate) use check::check_condition;
 use create_table::plan_create_table;
 pub(crate) use parse::{backup, parse};
 use query::plan_query;
@@ -24,6 +25,7 @@ use super::expr::Expr;
 use super::value::Type;
 use crate::shard::MAX_TRANSACTION;
 
+mod check;
 mod create_table;
 mod from;
 mod parse;

@@ -18,7 +18,9 @@ psql -h 127.0.0.1
 A ledger can be three tables:
 
 ```sql
-CREATE TABLE accounts (id uuid PRIMARY KEY, name text NOT NULL, balance bigint NOT NULL DEFAULT 0);
+CREATE TABLE accounts (
+    id uuid PRIMARY KEY, name text NOT NULL, balance bigint NOT NULL DEFAULT 0 CHECK (balance >= 0)
+);
 CREATE TABLE payments (id uuid PRIMARY KEY, effective_at timestamptz NOT NULL, note text);
 CREATE TABLE entries (
     account uuid, effective_at timestamptz, payment uuid, amount bigint NOT NULL,
@@ -38,8 +40,7 @@ A payment changes both balances and has an entry on each side, all in one transa
 ```sql
 BEGIN;
 INSERT INTO payments VALUES ('0194d3c0-0000-7000-8000-0000000000ff', now(), 'coffee');
-UPDATE accounts SET balance = balance - 950
-    WHERE id = '0194d3c0-0000-7000-8000-00000000000b' AND balance >= 950;
+UPDATE accounts SET balance = balance - 950 WHERE id = '0194d3c0-0000-7000-8000-00000000000b';
 UPDATE accounts SET balance = balance + 950 WHERE id = '0194d3c0-0000-7000-8000-00000000000a';
 INSERT INTO entries VALUES
     ('0194d3c0-0000-7000-8000-00000000000b', now(), '0194d3c0-0000-7000-8000-0000000000ff', -950),
@@ -47,8 +48,9 @@ INSERT INTO entries VALUES
 COMMIT;
 ```
 
-- **If the first `UPDATE` changes no row, Alice has too little.** Then send `ROLLBACK`. The condition still
-  holds at the `COMMIT`, because it is checked there again. A `SELECT` before the payment doesn't give you that.
+- **If the first `UPDATE` fails with 23514, Alice has too little.** Then send `ROLLBACK`. The `CHECK` also holds at
+  the `COMMIT`, because it is made there again. A `SELECT` before the payment doesn't give you that. For a limit
+  that only some payments have, add it to the `UPDATE`, such as `AND balance >= 950`, and look whether it has changed a row.
 - **If `COMMIT` fails with 40001,** another payment has just spent Alice's money. Send the whole transaction again,
   and the `UPDATE` will tell you. Payments that only meet at the same account don't fail.
 - **The id of the payment comes from your application.** After a lost connection, look for it in `payments` to
@@ -208,6 +210,7 @@ change that row with an `UPDATE` that has the condition in its `WHERE`, and look
 | | |
 | --- | --- |
 | Statements | `CREATE TABLE`, `INSERT` with `RETURNING` and `ON CONFLICT DO NOTHING`, `UPDATE` and `DELETE` with `WHERE` and `RETURNING`, `SELECT` with `JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY` and `LIMIT`, `BEGIN`, `COMMIT`, `ROLLBACK`, `BACKUP TO` |
+| Constraints | `PRIMARY KEY`, which every table needs, `NOT NULL`, `CHECK` |
 | Types | `boolean`, `smallint`, `integer`, `bigint`, `numeric`, `text`, `varchar`, `uuid`, `timestamptz` |
 | Functions | `count`, `sum`, `avg`, `min`, `max`, `uuidv7`, `uuidv7_beside`, `gen_random_uuid`, `now`, `coalesce`, `abs`, `lower`, `upper`, `length` |
 
@@ -238,11 +241,14 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
   those values are read. So follow ids where you can:
   `orders JOIN payments ON payments.id = orders.payment WHERE orders.id = 7` reads two rows.
 - **`UPDATE … FROM` and `DELETE … USING`** don't exist yet.
+- **A `CHECK`** can be about several columns of a row, such as `CHECK (balance - held >= 0)`, but not about the time or
+  about other rows. As in Postgres, a condition that comes out as null is met.
 - **An `UPDATE` or `DELETE` runs twice.** First it tells you how many rows it has found. At the `COMMIT` each of
   these rows is changed again, as it is then. So others can change the same rows in between, and nobody waits.
 - **`COMMIT` fails with the error 40001** and writes nothing if that isn't what you were told. Then run the
   whole transaction again. It happens if somebody else has changed a row in between, and
-  - the row doesn't match the `WHERE` any more, is gone, or can't be changed like this any more,
+  - the row doesn't match the `WHERE` any more, is gone, or can't be changed like this any more, for example
+    because of a `CHECK`,
   - or your transaction has seen the new row, through `RETURNING` or by reading it after the change,
   - or it has changed the primary key of the row, or deleted the row and made a new one with that key,
   - or it has very long or very many `UPDATE`s, with more than 64 KiB for one or 4 MiB of work for all.
@@ -363,6 +369,11 @@ on the node that got the query. If the conditions name the columns that decide t
   - each column gets itself plus or minus a value that doesn't depend on other numbers in the row,
   - and the conditions on numbers compare one column with such a value, by `=`, `<`, `<=`, `>`, `>=` or
     `BETWEEN`. For a `numeric` without precision and scale, `<` and `>` don't count.
+  - The same goes for each `CHECK` with a column that they change, except that `OR` with a condition on other
+    columns is fine too, such as `CHECK (may_be_negative OR balance >= 0)`.
+  - If a condition has a second number that the transaction doesn't change, such as `held` in
+    `balance - held >= 0`, that number stays as it is until the transaction is decided. So payments don't wait for
+    each other, but they take turns with what changes `held`. It must be a whole number or have a fixed scale.
 
   If there may not be enough for all of them, some wait until others are done. All other changes of a row across
   shards take turns, because each keeps the row until all of its shards have agreed. So `updated_at = now()` in

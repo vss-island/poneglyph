@@ -257,7 +257,6 @@ fn what_is_not_understood_is_refused() {
         "CREATE TEMPORARY TABLE t (id int PRIMARY KEY)",
         "CREATE TABLE t (id int PRIMARY KEY) WITH (a = 1)",
         "CREATE TABLE t (id int PRIMARY KEY, a int UNIQUE)",
-        "CREATE TABLE t (id int PRIMARY KEY, a int CHECK (a > 0))",
         "CREATE TABLE t (id int PRIMARY KEY, a int REFERENCES items)",
         "CREATE TABLE t (id int PRIMARY KEY, a int, UNIQUE (a))",
         "CREATE TABLE t (id int PRIMARY KEY) PARTITION BY RANGE (id)",
@@ -521,6 +520,68 @@ fn a_table_gets_its_key_and_its_place() {
     assert!(named(&"n".repeat(63)).is_ok());
     assert!(named(&"n".repeat(64)).is_err());
     assert!(named(&format!("\"{}\"", "é".repeat(32))).is_err());
+}
+
+/// A real Postgres has given all of these names.
+#[test]
+fn checks_have_the_names_of_postgres() {
+    let names = |sql: &str| {
+        let catalog = catalog(&[sql]);
+        let table = catalog.table(sql.split(' ').nth(2).unwrap()).unwrap();
+        let checks = table.checks.iter();
+        let checks = checks.map(|check| format!("{}: {}", check.name, check.sql));
+        checks.collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names(
+            "CREATE TABLE t (a int PRIMARY KEY CHECK (a > 0) CHECK (a < 9), \
+             b int CONSTRAINT t_a_check2 CHECK (b > a), CHECK (a < 10), CHECK (a <> b), \
+             CHECK (1 > 0), CONSTRAINT \"Z\" CHECK (b = b), CHECK (b > 1 AND b < 100))"
+        ),
+        [
+            "Z: b = b",
+            "t_a_check: a > 0",
+            "t_a_check1: a < 9",
+            "t_a_check2: b > a",
+            "t_a_check3: a < 10",
+            "t_b_check: b > 1 AND b < 100",
+            "t_check: a <> b",
+            "t_check1: 1 > 0",
+        ]
+    );
+    let table = "a23456789012345678901234567890123456789é";
+    let column = "b234567890123456789012345678901234567890123456789é";
+    assert_eq!(
+        names(&format!(
+            "CREATE TABLE {table} (id int PRIMARY KEY, {column} int CHECK ({column} > 0), \
+             CHECK (id > {column}))"
+        )),
+        [
+            format!("{table}_check: id > {column}"),
+            format!("{}_{}_check: {column} > 0", &table[..28], &column[..28]),
+        ]
+    );
+}
+
+/// What a check can't have, because its result would not depend on the row alone.
+#[test]
+fn a_check_is_only_about_the_row() {
+    let none = Catalog::new([]);
+    for (condition, code) in [
+        ("a = $1", code::NO_PARAMETER),
+        ("b < now()", code::UNSUPPORTED),
+        ("(b < now()) IS NULL", code::UNSUPPORTED),
+        ("c <> uuidv7()", code::UNSUPPORTED),
+        ("c <> gen_random_uuid()", code::UNSUPPORTED),
+        ("uuidv7_beside(c) <> c", code::UNSUPPORTED),
+        ("count(*) > 0", code::GROUPING),
+        ("a + 1", code::TYPE_MISMATCH),
+    ] {
+        let sql = format!(
+            "CREATE TABLE t (a int PRIMARY KEY, b timestamptz, c uuid, CHECK ({condition}))"
+        );
+        assert_eq!(refusal(&sql, &none).0, code, "{sql}");
+    }
 }
 
 #[test]

@@ -31,6 +31,7 @@ pub(crate) fn rows(
             let value = table.check(values.len(), value)?;
             values.push(value);
         }
+        table.check_row(&values)?;
         rows.push(NewRow {
             key: table.row_key(&values),
             stored: encode_row(&values),

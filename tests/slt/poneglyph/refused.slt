@@ -108,7 +108,10 @@ statement error (0A000)
 CREATE TABLE u (a integer PRIMARY KEY, b integer UNIQUE)
 
 statement error (0A000)
-CREATE TABLE u (a integer PRIMARY KEY, b integer CHECK (b > 0))
+CREATE TABLE u (a integer PRIMARY KEY, b timestamptz CHECK (b < now()))
+
+statement error (0A000)
+CREATE TABLE u (a integer PRIMARY KEY, CHECK (a > 0) NO INHERIT)
 
 statement error (0A000)
 CREATE TABLE u (a integer PRIMARY KEY, b integer REFERENCES t (a))
