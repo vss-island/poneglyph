@@ -23,7 +23,7 @@ use crate::record::{Attempt, Entry, Key, LoggedWrite, Record};
 use crate::shard::{Input, Output, PeerMessage, Scope, Shard};
 use crate::sql::catalog::{decode_row, encode_row};
 use crate::sql::change::Step;
-use crate::sql::select::{Running, Scan};
+use crate::sql::select::{ReadAt, Running, Scan};
 use crate::sql::value::Value;
 use crate::state::{Row, State};
 use crate::storage::{Directory, Storage, StorageError, StoredFile};
