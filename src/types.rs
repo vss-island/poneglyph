@@ -78,6 +78,13 @@ pub(crate) enum Write {
         /// The row to insert if there is none.
         otherwise: Option<Arc<[u8]>>,
     },
+    /// Changes nothing, but fails if the row is another version than this one, or gone. Nobody can change it
+    /// until the transaction is decided.
+    Unchanged {
+        key: RowKey,
+        /// The posting time of the row.
+        version: Time,
+    },
     /// Shard 0 keeps all tables, and numbers them from 0 in the order they were made.
     CreateTable {
         name: Arc<str>,

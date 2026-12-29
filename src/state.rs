@@ -27,6 +27,7 @@ use crate::sql::change::{Step, work_out};
 use crate::storage::{Directory, StorageError};
 use crate::store::{Checkpoint, Direction, Scan, Store};
 use crate::types::{Duplicate, Reject, RowKey, RowRange, ShardId, Steps, Write};
+use crate::watchers::Watchers;
 
 /// One shard's part of an undecided transaction.
 #[derive(Debug, PartialEq, Eq)]
@@ -86,10 +87,12 @@ pub(crate) struct State {
     shard_count: ShardCount,
     tables: Vec<Table>,
     holds: HashMap<Attempt, Hold>,
-    /// The keys that the holds are about to write, except for those that they only add to.
+    /// The keys that the holds are about to write, except for those that they only add to or watch.
     held_keys: HashMap<Key, Attempt>,
     /// The rows that the holds are about to add to.
     adders: HashMap<RowKey, Adders>,
+    /// The rows that must stay as they are until the holds end.
+    watchers: HashMap<RowKey, Watchers>,
     /// The holds of other shards that add to rows, by [`Hold::held_at`].
     adding: BTreeSet<(Time, Attempt)>,
     /// Has the rows, and the posting time of every transaction that this shard coordinated, for shards
@@ -130,6 +133,7 @@ impl State {
             holds: HashMap::new(),
             held_keys: HashMap::new(),
             adders: HashMap::new(),
+            watchers: HashMap::new(),
             adding: BTreeSet::new(),
             store,
             old_rows: OldRows::new(memory, last_at),
@@ -419,7 +423,10 @@ impl State {
         let adders = self.adders.iter();
         let adders = adders.map(|(key, a)| (key.clone(), a.attempts().collect::<Vec<_>>()));
         let adders: BTreeMap<_, _> = adders.collect();
-        (self.extra(), held_keys, adders, entries)
+        let watchers = self.watchers.iter();
+        let watchers = watchers.map(|(key, w)| (key.clone(), w.attempts().collect::<Vec<_>>()));
+        let watchers: BTreeMap<_, _> = watchers.collect();
+        (self.extra(), held_keys, adders, watchers, entries)
     }
 
     /// Whether this shard has posted its part of an attempt that another one coordinates.
@@ -447,6 +454,9 @@ impl State {
             let holder = self.held_keys.get(&write.key()).copied();
             // A hold on a row can be about to change or delete the one that is there.
             if let (Key::Row(_), Some(attempt)) = (write.key(), holder) {
+                return Ok(Err(Problem::HeldBy(attempt)));
+            }
+            if let Some(attempt) = self.wait_for_watchers(write) {
                 return Ok(Err(Problem::HeldBy(attempt)));
             }
             let write = match write {
@@ -483,6 +493,10 @@ impl State {
                     key: key.clone(),
                     expected: *expected,
                     value: value.clone(),
+                },
+                Write::Unchanged { key, version } => LoggedWrite::Unchanged {
+                    key: key.clone(),
+                    version: *version,
                 },
                 Write::CreateTable { name, definition } => LoggedWrite::CreateTable {
                     name: name.clone(),
@@ -568,6 +582,20 @@ impl State {
         adders.latest()
     }
 
+    /// The last of the holds that need the row of this write to stay as it is, if there are any and the
+    /// write can't go together with them. If it is about to change the row, makes sure that there won't
+    /// be more.
+    fn wait_for_watchers(&mut self, write: &Write) -> Option<Attempt> {
+        let Key::Row(key) = write.key() else {
+            return None;
+        };
+        let watchers = self.watchers.get_mut(&key)?;
+        if !matches!(write, Write::Unchanged { .. }) {
+            watchers.close();
+        }
+        watchers.is_closed().then(|| watchers.latest())?
+    }
+
     /// When the same write was made before, or an error if it can't be made any more. `index` is its
     /// place in the transaction.
     fn existing(
@@ -588,6 +616,10 @@ impl State {
             LoggedWrite::Add { key, .. } => match self.row(key)? {
                 Some(_) => Ok(None),
                 None => Err(Reject::RowChanged(index)),
+            },
+            LoggedWrite::Unchanged { key, version } => match self.row(key)? {
+                Some(row) if row.posted_at == *version => Ok(None),
+                _ => Err(Reject::RowChanged(index)),
             },
             LoggedWrite::CreateTable { name, .. } => {
                 let table = self.tables.iter().find(|t| t.name == *name);
@@ -716,6 +748,7 @@ impl State {
                     self.add(key, additions, at)?;
                     false
                 }
+                LoggedWrite::Unchanged { .. } => false,
                 LoggedWrite::CreateTable { name, definition } => {
                     let known = self.tables.iter().any(|t| t.name == *name);
                     self.tables.push(Table {
@@ -758,8 +791,14 @@ impl State {
 
     fn add_hold(&mut self, attempt: Attempt, hold: Hold) -> Result<(), String> {
         for write in &hold.writes {
-            let is_new = if let LoggedWrite::Add { key, additions } = write {
-                let is_free = !self.held_keys.contains_key(&write.key());
+            let is_new = if let LoggedWrite::Unchanged { key, .. } = write {
+                let is_free =
+                    !self.held_keys.contains_key(&write.key()) && !self.adders.contains_key(key);
+                let watchers = self.watchers.entry(key.clone()).or_default();
+                is_free && watchers.add(hold.prepared_at, attempt)
+            } else if let LoggedWrite::Add { key, additions } = write {
+                let is_free =
+                    !self.held_keys.contains_key(&write.key()) && !self.watchers.contains_key(key);
                 let adders = self.adders.entry(key.clone()).or_default();
                 if attempt.coordinator != self.shard {
                     self.adding.insert((hold.held_at, attempt));
@@ -767,7 +806,9 @@ impl State {
                 is_free && adders.add(hold.prepared_at, attempt, additions)
             } else {
                 let is_free = match write.key() {
-                    Key::Row(key) => !self.adders.contains_key(&key),
+                    Key::Row(key) => {
+                        !self.adders.contains_key(&key) && !self.watchers.contains_key(&key)
+                    }
                     Key::Table(_) => true,
                 };
                 is_free && self.held_keys.insert(write.key(), attempt).is_none()
@@ -789,14 +830,25 @@ impl State {
             .ok_or_else(|| format!("there is no open hold for {attempt:?}"))?;
         self.adding.remove(&(hold.held_at, attempt));
         for write in &hold.writes {
-            let LoggedWrite::Add { key, additions } = write else {
-                self.held_keys.remove(&write.key());
-                continue;
-            };
-            if let Some(adders) = self.adders.get_mut(key) {
-                adders.remove(hold.prepared_at, attempt, additions);
-                if adders.is_empty() {
-                    self.adders.remove(key);
+            match write {
+                LoggedWrite::Add { key, additions } => {
+                    if let Some(adders) = self.adders.get_mut(key) {
+                        adders.remove(hold.prepared_at, attempt, additions);
+                        if adders.is_empty() {
+                            self.adders.remove(key);
+                        }
+                    }
+                }
+                LoggedWrite::Unchanged { key, .. } => {
+                    if let Some(watchers) = self.watchers.get_mut(key) {
+                        watchers.remove(hold.prepared_at, attempt);
+                        if watchers.is_empty() {
+                            self.watchers.remove(key);
+                        }
+                    }
+                }
+                _ => {
+                    self.held_keys.remove(&write.key());
                 }
             }
         }
@@ -895,7 +947,9 @@ impl Replay for State {
         for write in writes {
             if !matches!(self.existing(0, write)?, Ok(None)) {
                 let problem = match write {
-                    LoggedWrite::ChangeRow { .. } => "is not what a change of it expects",
+                    LoggedWrite::ChangeRow { .. } | LoggedWrite::Unchanged { .. } => {
+                        "is not what a change of it expects"
+                    }
                     _ => "was written twice",
                 };
                 let message = format!("{:?} {problem}", write.key());

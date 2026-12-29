@@ -20,6 +20,8 @@ const START: [(i64, i64); 2] = [(1, 10), (2, 20)];
 #[derive(Clone, Copy, Debug)]
 enum Step {
     Read,
+    /// Reads a row that must not change until the commit.
+    ReadForUpdate(i64),
     /// Adds to the value of a row.
     Add(i64, i64),
     /// The same, and shows the new row to the client.
@@ -46,6 +48,7 @@ impl Step {
     fn sql(self) -> String {
         match self {
             Read => "SELECT id, n FROM t ORDER BY id".into(),
+            ReadForUpdate(id) => format!("SELECT id, n FROM t WHERE id = {id} FOR UPDATE"),
             Add(id, n) => format!("UPDATE t SET n = n + {n} WHERE id = {id}"),
             AddAndShow(id, n) => format!("{} RETURNING id, n", Add(id, n).sql()),
             Take(id, n) => format!("UPDATE t SET n = n - {n} WHERE id = {id} AND n >= {n}"),
@@ -117,6 +120,8 @@ fn changed(step: Step, n: i64) -> Option<Option<i64>> {
 #[derive(Default)]
 struct Transaction {
     own: BTreeMap<i64, Own>,
+    /// The versions of rows that must still be there at the commit.
+    fixed: BTreeMap<i64, u64>,
     failed: bool,
 }
 
@@ -212,9 +217,15 @@ impl Model {
                 }
             }
         }
-        if !can_repeat {
+        if !can_repeat || self.transactions[who].fixed.contains_key(&id) {
             self.pin(who, id);
         }
+    }
+
+    /// Whether the transaction has not written this row, but relies on it.
+    fn has_only_fixed(&self, who: usize, id: i64) -> bool {
+        let Transaction { own, fixed, .. } = &self.transactions[who];
+        fixed.contains_key(&id) && !own.contains_key(&id)
     }
 
     /// Returns how many rows it has inserted or changed.
@@ -233,6 +244,9 @@ impl Model {
 
     /// Returns false if the transaction itself has such a row already.
     fn insert(&mut self, who: usize, id: i64, n: i64) -> bool {
+        if self.has_only_fixed(who, id) {
+            return false;
+        }
         self.pin(who, id);
         let own = self.transactions[who].own.entry(id).or_insert(Own {
             value: None,
@@ -256,6 +270,28 @@ impl Model {
                     self.pin(who, id);
                 }
                 Answer::Rows(seen)
+            }
+            ReadForUpdate(id) => {
+                self.pin(who, id);
+                let mut found = Rows::new();
+                if let Some(n) = seen.get(&id) {
+                    found.insert(id, *n);
+                    if !self.transactions[who].own.contains_key(&id) {
+                        let version = self.rows[&id].1;
+                        let fixed = &mut self.transactions[who].fixed;
+                        if *fixed.entry(id).or_insert(version) != version {
+                            self.transactions[who].failed = true;
+                            return Answer::Error(vec![CONFLICT]);
+                        }
+                    }
+                }
+                Answer::Rows(found)
+            }
+            Upsert(id, _) | UpsertAndShow(id, _) | UpsertTake(id, _)
+                if self.has_only_fixed(who, id) && !seen.contains_key(&id) =>
+            {
+                self.transactions[who].failed = true;
+                Answer::Error(vec![CONFLICT])
             }
             Add(id, _) | Take(id, _) | Delete(id) => {
                 Answer::Changed(self.change(who, id, step).iter().count())
@@ -300,11 +336,20 @@ impl Model {
     }
 
     fn commit(&mut self, who: usize) -> Answer {
-        let Transaction { mut own, failed } = std::mem::take(&mut self.transactions[who]);
+        let Transaction {
+            mut own,
+            fixed,
+            failed,
+        } = std::mem::take(&mut self.transactions[who]);
         if failed {
             return Answer::Changed(0);
         }
         let mut problems = Vec::new();
+        for (id, version) in fixed {
+            if self.rows.get(&id).is_none_or(|(_, now)| *now != version) {
+                problems.push(CONFLICT);
+            }
+        }
         for (id, own) in &mut own {
             let now = self.rows.get(id);
             match &own.expects {
@@ -424,7 +469,7 @@ fn orders(a: usize, b: usize) -> Vec<Vec<usize>> {
     all
 }
 
-const TRANSACTIONS: [&[Step]; 17] = [
+const TRANSACTIONS: [&[Step]; 21] = [
     &[Read, Read, Commit],
     // A payment, which changes two rows.
     &[Take(1, 8), Add(2, 8), Commit],
@@ -444,6 +489,11 @@ const TRANSACTIONS: [&[Step]; 17] = [
     &[UpsertTake(3, 6), Take(3, 2), Add(3, 1), Commit],
     &[Upsert(2, 9), Take(2, 12), Commit],
     &[Upsert(3, 7), Delete(3), Upsert(3, 2), Commit],
+    // The first two would both succeed without FOR UPDATE.
+    &[ReadForUpdate(1), Take(2, 15), Commit],
+    &[ReadForUpdate(2), Take(1, 8), Commit],
+    &[ReadForUpdate(1), Upsert(1, 1), ReadForUpdate(1), Commit],
+    &[ReadForUpdate(2), Read, Insert(2, 5), Commit],
 ];
 
 #[test]
@@ -460,7 +510,7 @@ fn two_transactions_in_every_order() {
             }
         }
     }
-    assert!(count > 4_000, "only {count}");
+    assert!(count > 6_000, "only {count}");
 }
 
 /// Three transactions have too many orders to try them all.
@@ -475,7 +525,7 @@ fn three_random_transactions_in_random_orders() {
             for _ in 0..1 + rng.below(4) {
                 let id = 1 + rng.below(4) as i64;
                 let n = 1 + rng.below(15) as i64;
-                steps.push(match rng.below(12) {
+                steps.push(match rng.below(15) {
                     0 => Read,
                     1 | 2 => Add(id, n),
                     3 => Take(id, n),
@@ -485,6 +535,7 @@ fn three_random_transactions_in_random_orders() {
                     7 | 8 => Upsert(id, n),
                     9 => UpsertAndShow(id, n),
                     10 => UpsertTake(id, n),
+                    11..14 => ReadForUpdate(id),
                     // To another row, because one that stays isn't new.
                     _ => Move(id, id % 4 + 1),
                 });

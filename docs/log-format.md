@@ -94,6 +94,7 @@ the Unix epoch and strictly increase within a shard.
 | 4, create a table | name length (4), name, definition length (4), definition |
 | 5, change a row | table (4), place (2), key length (4), key, what is there before, what is there afterwards |
 | 6, add to a row | table (4), place (2), key length (4), key, number of columns (4), and for each its position in the row from 0 (2), amount, lowest and highest number that it can be added to |
+| 7, leave a row as it is | table (4), place (2), key length (4), key, posting time of the row (8) |
 
 - Types 1 and 2 opened accounts and posted transfers, which older versions had built in. A log with one of them
   is refused, and only those older versions can read it. Its database doesn't open, or if it is part of a cluster
@@ -111,6 +112,8 @@ the Unix epoch and strictly increase within a shard.
   amount.
 - If an addition is posted with an earlier time than the row has, the row keeps its time. Otherwise it
   gets that of the addition.
+- "Leave a row as it is" changes nothing. While a hold has it, the row can't change. Several holds can have it for
+  the same row. A log where the row is another one is refused.
 - Keys, rows and definitions are lists of SQL values, described below.
 
 New kinds of record and write get new type numbers. A reader refuses a type it doesn't know.

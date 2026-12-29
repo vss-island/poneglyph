@@ -352,6 +352,7 @@ impl Cluster {
                         Write::ChangeRow { expected, .. } => expected.is_some(),
                         // Nothing can keep a payment from adding to a balance.
                         Write::Update { key, .. } => key.table != BALANCES,
+                        Write::Unchanged { .. } => true,
                         _ => false,
                     },
                     Reject::AlreadyExists(i) => match &sent.writes[i] {

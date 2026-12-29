@@ -67,8 +67,14 @@ impl<T> Pending<T> {
                 if transaction.must_be_new.contains(&index) {
                     refused = refused.or(Some(Reject::AlreadyExists(index)));
                 } else if match (&transaction.writes[*earlier], write) {
-                    (Write::ChangeRow { .. } | Write::Update { .. }, _)
-                    | (_, Write::ChangeRow { .. } | Write::Update { .. }) => false,
+                    (
+                        Write::ChangeRow { .. } | Write::Update { .. } | Write::Unchanged { .. },
+                        _,
+                    )
+                    | (
+                        _,
+                        Write::ChangeRow { .. } | Write::Update { .. } | Write::Unchanged { .. },
+                    ) => false,
                     (_, Write::InsertRow { .. }) => true,
                     (earlier, write) => earlier == write,
                 } {

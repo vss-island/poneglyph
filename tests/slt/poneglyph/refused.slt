@@ -45,7 +45,7 @@ statement error (0A000)
 WITH x AS (SELECT 1) SELECT 1
 
 statement error (0A000)
-SELECT a FROM t FOR UPDATE
+SELECT a FROM t FOR UPDATE SKIP LOCKED
 
 statement error (0A000)
 SELECT count(DISTINCT b) FROM t

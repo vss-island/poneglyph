@@ -230,7 +230,7 @@ fn what_is_not_understood_is_refused() {
         "SELECT DISTINCT id FROM items",
         "SELECT id FROM items UNION SELECT 1",
         "WITH a AS (SELECT 1) SELECT 1",
-        "SELECT id FROM items FOR UPDATE",
+        "SELECT id FROM items FOR UPDATE NOWAIT",
         "SELECT id FROM items FETCH FIRST 1 ROW ONLY",
         "SELECT id FROM items TABLESAMPLE SYSTEM (1)",
         "SELECT id FROM items WINDOW w AS ()",
