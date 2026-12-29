@@ -46,6 +46,10 @@ pub(crate) struct Table {
     pub number: TableNumber,
     /// How often it was redefined. A shard that knows a later version refuses to use this one.
     pub version: Version,
+    /// Whether the transaction that uses it also makes it, so that the shards have none of its rows. Its number can
+    /// still go to another table, if somebody else is faster. Then the commit fails.
+    #[serde(skip)]
+    pub is_new: bool,
     pub name: String,
     /// Also those that were dropped, because the rows still have them.
     pub columns: Vec<Column>,
@@ -90,6 +94,29 @@ pub(crate) struct Unique {
 }
 
 impl TableIndex {
+    /// `None` if it can't be an index of this table.
+    fn of(
+        name: &str,
+        number: (TableNumber, Version),
+        table: &Table,
+        index: &NewIndex,
+    ) -> Option<Self> {
+        let is_there = |i: &usize| table.columns.get(*i).is_some_and(|c| !c.is_dropped());
+        let unique = || Arc::new(Unique::new(name, number, table, index));
+        index.columns.iter().all(is_there).then(|| Self {
+            number: number.0,
+            columns: index.columns.clone(),
+            unique: index.is_unique.then(unique),
+        })
+    }
+
+    /// The transaction that uses it also makes it, see [`Table::is_new`].
+    fn set_new(&mut self) {
+        if let Some(unique) = &mut self.unique {
+            Arc::make_mut(&mut Arc::make_mut(unique).entries).is_new = true;
+        }
+    }
+
     /// The row that a row of the table has in [`Unique::entries`], and its key. There is none if one of the
     /// values is null, because null isn't the same as anything.
     pub fn unique_entry(&self, table: &Table, row: &[Value]) -> Option<(RowKey, Vec<Value>)> {
@@ -121,6 +148,7 @@ impl Unique {
         let entries = Table {
             number,
             version,
+            is_new: false,
             name: table.name.clone(),
             columns: all.collect(),
             placed_by: Some(key.clone()),
@@ -448,6 +476,7 @@ impl Table {
         Self {
             number,
             version: 0,
+            is_new: false,
             name: "test".into(),
             columns: (0..columns).map(column).collect(),
             key: Vec::new(),
@@ -778,6 +807,7 @@ impl Table {
         let mut table = Arc::new(Self {
             number,
             version: 0,
+            is_new: false,
             name: name.into(),
             columns,
             key,
@@ -831,6 +861,8 @@ pub(crate) fn decode_row(mut bytes: &[u8], columns: usize) -> Option<Vec<Value>>
 pub(crate) struct Catalog {
     /// What shard 0 has said. Empty in some tests.
     list: Arc<[state::Table]>,
+    /// Tables and indexes from this number on are new, see [`Table::is_new`]. `None` if there are none.
+    first_new: Option<TableNumber>,
     tables: HashMap<String, Arc<Table>>,
     /// The names of all indexes, with those of their tables.
     indexes: HashMap<String, (String, TableNumber)>,
@@ -858,7 +890,7 @@ pub(crate) struct Pending {
 pub(crate) struct Edition {
     /// Counts whatever was dropped or redefined.
     changes: u64,
-    /// Not 0 if a transaction is about to change more.
+    /// Not 0 if a transaction makes tables or is about to change more.
     view: u64,
 }
 
@@ -885,18 +917,7 @@ impl Catalog {
                 }
                 Listing::Index(number, name, index) => {
                     let of = tables.get_mut(&index.table)?;
-                    let is_there = |i: &usize| of.columns.get(*i).is_some_and(|c| !c.is_dropped());
-                    if !index.columns.iter().all(is_there) {
-                        return None;
-                    }
-                    let unique = index
-                        .is_unique
-                        .then(|| Arc::new(Unique::new(&name, number, of, &index)));
-                    of.indexes.push(TableIndex {
-                        number: number.0,
-                        columns: index.columns,
-                        unique,
-                    });
+                    of.indexes.push(TableIndex::of(&name, number, of, &index)?);
                     indexes.insert(name, (index.table, number.0));
                 }
             }
@@ -912,6 +933,7 @@ impl Catalog {
             changes,
             edition,
             list: [].into(),
+            first_new: None,
             as_of,
             system: OnceLock::new(),
         })
@@ -951,10 +973,73 @@ impl Catalog {
             table.name = "".into();
             table.definition = [].into();
         }
+        self.with_list(list, view)
+    }
+
+    /// The same with a table or an index that a transaction makes. `view` must be a number that is only used for this.
+    ///
+    /// There can be thousands of tables, so this only looks at the new one.
+    pub fn with(&self, name: Arc<str>, definition: Arc<[u8]>, view: u64) -> Result<Self, Error> {
+        let unknown = || Error::UnknownTableFormat(name.to_string());
+        let number = TableNumber::new(self.list.len() as u32);
+        let mut new = self.clone();
+        match Listing::decode(number, 0, &name, &definition).ok_or_else(unknown)? {
+            Listing::Table(mut table) => {
+                table.is_new = true;
+                new.tables.insert(table.name.clone(), Arc::new(table));
+            }
+            Listing::Index(numbers, name, index) => {
+                let table = new.tables.get_mut(&index.table).ok_or_else(unknown)?;
+                let made = TableIndex::of(&name, numbers, table, &index);
+                let mut made = made.ok_or_else(unknown)?;
+                made.set_new();
+                Arc::make_mut(table).indexes.push(made);
+                new.indexes.insert(name, (index.table, number));
+            }
+        }
+        new.referrers = referrers(&new.tables);
+        let entry = state::Table {
+            name,
+            definition,
+            posted_at: self.as_of,
+            version: 0,
+        };
+        new.list = self.list.iter().cloned().chain([entry]).collect();
+        new.first_new = self.first_new.or(Some(number));
+        new.edition.view = view;
+        new.system = OnceLock::new();
+        Ok(new)
+    }
+
+    fn with_list(&self, list: Vec<state::Table>, view: u64) -> Result<Self, Error> {
         let mut new = Self::load(list, self.as_of)?;
         new.changes = self.changes;
         new.edition.view = view;
+        new.first_new = self.first_new;
+        let is_new = |number: TableNumber| self.first_new.is_some_and(|first| number >= first);
+        for table in new.tables.values_mut() {
+            if is_new(table.number) || table.indexes.iter().any(|i| is_new(i.number)) {
+                let table = Arc::make_mut(table);
+                table.is_new = is_new(table.number);
+                let indexes = table.indexes.iter_mut();
+                indexes
+                    .filter(|index| is_new(index.number))
+                    .for_each(TableIndex::set_new);
+            }
+        }
+        new.referrers = referrers(&new.tables);
         Ok(new)
+    }
+
+    /// Which of the new tables and indexes this is, from 0, or `None` if it isn't new.
+    pub fn place_among_new(&self, number: TableNumber) -> Option<usize> {
+        let place = number.get().checked_sub(self.first_new?.get())?;
+        Some(place as usize)
+    }
+
+    /// The number of a new table or index with this place, see [`Self::place_among_new`].
+    pub fn new_number(&self, place: usize) -> Option<TableNumber> {
+        Some(TableNumber::new(self.first_new?.get() + place as u32))
     }
 
     /// A table as it is now, or `None` if it was dropped.
@@ -1070,6 +1155,7 @@ mod tests {
             ("token", Type::Uuid),
         ];
         let mut table = Table {
+            is_new: false,
             number: TableNumber::new(3),
             version: 0,
             name: "orders".into(),

@@ -572,10 +572,12 @@ async fn tables_can_be_made_in_a_transaction() {
         .batch_execute("CREATE TABLE IF NOT EXISTS three (a int PRIMARY KEY)")
         .await
         .unwrap();
-    assert_eq!(
-        failure(&client, "INSERT INTO three VALUES (1)").await.0,
-        "42P01"
-    );
+    client
+        .batch_execute("INSERT INTO three VALUES (1)")
+        .await
+        .unwrap();
+    let other = server.connect().await;
+    assert_eq!(failure(&other, "SELECT * FROM three").await.0, "42P01");
     client.batch_execute("ROLLBACK").await.unwrap();
     assert_eq!(failure(&client, "SELECT * FROM three").await.0, "42P01");
 
@@ -608,6 +610,153 @@ async fn tables_can_be_made_in_a_transaction() {
         text(&other, "SELECT count(*) FROM three").await.unwrap(),
         "2"
     );
+}
+
+#[tokio::test]
+async fn a_table_with_rows_can_not_take_the_number_of_another_one() {
+    let server = Server::start(3);
+    let (a, b) = (server.connect().await, server.connect().await);
+    let run = async |client: &Client, sql: &str| client.batch_execute(sql).await.unwrap();
+    run(&a, "CREATE TABLE old (id int PRIMARY KEY, n int)").await;
+    run(&a, "INSERT INTO old VALUES (1, 1), (2, 2)").await;
+
+    // Without rows, the numbers don't matter.
+    run(&a, "BEGIN; CREATE TABLE a1 (id int PRIMARY KEY)").await;
+    run(&b, "BEGIN; CREATE TABLE b1 (id int PRIMARY KEY)").await;
+    run(&a, "CREATE INDEX a1_i ON a1 (id); COMMIT").await;
+    run(
+        &b,
+        "CREATE TABLE b2 (id int PRIMARY KEY, b1 int REFERENCES b1); DROP TABLE b1 CASCADE; COMMIT",
+    )
+    .await;
+    run(&b, "INSERT INTO b2 VALUES (1, 5)").await;
+
+    // With rows they do, and nobody ever sees the rows of the other one.
+    for (sql, rows) in [
+        (
+            "CREATE TABLE b3 (id text PRIMARY KEY)",
+            "INSERT INTO b3 VALUES ('b')",
+        ),
+        ("CREATE INDEX b4 ON old (n)", "SELECT 1"),
+        (
+            "CREATE TABLE b5 (id int PRIMARY KEY, n int UNIQUE)",
+            "INSERT INTO b5 VALUES (1, 1)",
+        ),
+    ] {
+        run(
+            &a,
+            "BEGIN; CREATE TABLE a3 (id int PRIMARY KEY, n int UNIQUE)",
+        )
+        .await;
+        run(&a, "INSERT INTO a3 VALUES (1, 1), (2, 2), (3, 3)").await;
+        run(&b, "BEGIN").await;
+        run(&b, sql).await;
+        run(&b, rows).await;
+        run(&b, "COMMIT").await;
+        let sum = "SELECT sum(id) FROM a3 WHERE n > 0";
+        assert_eq!(text(&a, sum).await.unwrap(), "6");
+        run(&a, "INSERT INTO a3 VALUES (7, 7) ON CONFLICT DO NOTHING").await;
+        assert_eq!(
+            text(&a, "SELECT id FROM a3 WHERE n = 7").await.unwrap(),
+            "7"
+        );
+        assert_eq!(failure(&a, "COMMIT").await.0, "40001");
+        assert_eq!(failure(&a, "SELECT * FROM a3").await.0, "42P01");
+    }
+    assert_eq!(text(&b, "SELECT id FROM b3").await.unwrap(), "b");
+    assert_eq!(
+        text(&b, "SELECT id FROM b5 WHERE n = 1").await.unwrap(),
+        "1"
+    );
+
+    // An index that a transaction makes isn't on the shards yet, and another one can get its number there.
+    run(&b, "CREATE TABLE more (id int PRIMARY KEY, n int)").await;
+    run(&b, "INSERT INTO more VALUES (1, 1); DROP INDEX b4").await;
+    run(&a, "BEGIN; CREATE INDEX a_n ON old (n)").await;
+    run(&b, "CREATE INDEX b_n ON more (n)").await;
+    for _ in 0..50 {
+        let sql = "SELECT id FROM old WHERE n = 2";
+        assert_eq!(text(&a, sql).await.unwrap(), "2");
+        // Until the shards have made the index, they look at all rows anyway.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    run(&a, "COMMIT").await;
+    assert_eq!(
+        text(&a, "SELECT id FROM old WHERE n = 2").await.unwrap(),
+        "2"
+    );
+
+    // Somebody else's table can have the same name and the same number.
+    run(
+        &a,
+        "BEGIN; CREATE TABLE same (id int PRIMARY KEY, n int UNIQUE)",
+    )
+    .await;
+    run(&a, "INSERT INTO same VALUES (1, 1), (2, 2)").await;
+    run(
+        &b,
+        "CREATE TABLE same (id int PRIMARY KEY, n int UNIQUE, more text)",
+    )
+    .await;
+    run(&b, "INSERT INTO same VALUES (1, 3, 'b'), (5, 5, 'b')").await;
+    assert_eq!(text(&a, "SELECT sum(id) FROM same").await.unwrap(), "3");
+    assert_eq!(
+        text(&a, "SELECT n FROM same WHERE id = 1").await.unwrap(),
+        "1"
+    );
+    let own = "SELECT count(*) FROM same x JOIN same y ON x.id = y.n WHERE x.n > 0";
+    assert_eq!(text(&a, own).await.unwrap(), "2");
+    run(
+        &a,
+        "UPDATE same SET n = n + 10; DELETE FROM same WHERE id = 5",
+    )
+    .await;
+    assert_eq!(text(&a, "SELECT sum(n) FROM same").await.unwrap(), "23");
+    assert_eq!(failure(&a, "COMMIT").await.0, "40001");
+    assert_eq!(text(&a, "SELECT sum(n) FROM same").await.unwrap(), "8");
+
+    // Somebody else's table with the number of one that is gone again can still refer to rows.
+    run(
+        &a,
+        "BEGIN; CREATE TABLE gone (id int PRIMARY KEY); DROP TABLE gone",
+    )
+    .await;
+    run(
+        &b,
+        "CREATE TABLE child (id int PRIMARY KEY, old int REFERENCES old)",
+    )
+    .await;
+    run(&b, "INSERT INTO child VALUES (1, 2)").await;
+    assert_eq!(failure(&a, "DELETE FROM old WHERE id = 2").await.0, "23503");
+    run(&a, "ROLLBACK").await;
+    run(&b, "DROP TABLE child").await;
+
+    // The name is free until somebody else takes it.
+    run(
+        &a,
+        "BEGIN; CREATE TABLE IF NOT EXISTS c (id int PRIMARY KEY)",
+    )
+    .await;
+    run(&a, "INSERT INTO c VALUES (1)").await;
+    run(&b, "CREATE TABLE c (id text PRIMARY KEY)").await;
+    assert_eq!(failure(&a, "COMMIT").await.0, "40001");
+    run(
+        &a,
+        "BEGIN; CREATE TABLE IF NOT EXISTS d (id int PRIMARY KEY)",
+    )
+    .await;
+    run(&b, "CREATE TABLE d (id text PRIMARY KEY)").await;
+    run(&a, "COMMIT").await;
+    // A new table refers to one that somebody else alters or drops.
+    run(&a, "BEGIN; CREATE TABLE e (id int PRIMARY KEY, o int)").await;
+    run(&a, "ALTER TABLE e ADD FOREIGN KEY (o) REFERENCES old").await;
+    run(&b, "ALTER TABLE old ADD COLUMN x int").await;
+    assert_eq!(failure(&a, "COMMIT").await.0, "40001");
+    run(&a, "BEGIN; CREATE TABLE e (id int PRIMARY KEY, o int)").await;
+    run(&a, "INSERT INTO e VALUES (1, 2)").await;
+    run(&a, "ALTER TABLE e ADD FOREIGN KEY (o) REFERENCES old").await;
+    run(&b, "DELETE FROM old WHERE id = 2").await;
+    assert_eq!(failure(&a, "COMMIT").await.0, "23503");
 }
 
 #[tokio::test]
@@ -1368,14 +1517,7 @@ async fn messages_say_what_is_wrong() {
             "Use timestamptz",
         ),
         ("CREATE TABLE u (a json PRIMARY KEY)", "The types are"),
-        (
-            "BEGIN; CREATE TABLE u (a int PRIMARY KEY); INSERT INTO u VALUES (1)",
-            "has committed",
-        ),
-        (
-            "ROLLBACK; BEGIN; SELECT * FROM u",
-            "relation \"u\" does not exist",
-        ),
+        ("BEGIN; SELECT * FROM u", "relation \"u\" does not exist"),
     ] {
         let error = client.batch_execute(sql).await.unwrap_err();
         let error = error.as_db_error().unwrap();

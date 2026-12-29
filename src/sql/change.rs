@@ -464,9 +464,11 @@ impl OwnRows {
     /// The names that a table and its foreign key have after what the transaction has done to them, or `None` if it has
     /// dropped one of them. The table must be as it was before.
     pub fn still_refers(&self, table: &Table, reference: &Reference) -> Option<(String, String)> {
-        let changed = self.changed.as_ref().filter(|(pending, _)| {
+        let changed = self.changed.as_ref().filter(|(pending, catalog)| {
             let number = &table.number;
-            pending.dropped.contains(number) || pending.redefined.contains_key(number)
+            // A new table of the transaction can have the same number as this one.
+            catalog.place_among_new(*number).is_none()
+                && (pending.dropped.contains(number) || pending.redefined.contains_key(number))
         });
         let Some((_, catalog)) = changed else {
             return Some((table.name.clone(), reference.name.clone()));

@@ -222,7 +222,7 @@ BEGIN
 statement ok
 CREATE TABLE u (a integer PRIMARY KEY)
 
-statement error (42P01)
+statement count 1
 INSERT INTO u VALUES (1)
 
 statement ok

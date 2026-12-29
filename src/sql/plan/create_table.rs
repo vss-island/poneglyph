@@ -135,6 +135,7 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
         None => vec![key[0]],
     };
     let table = Table {
+        is_new: false,
         version: 0,
         number: TableNumber::new(0), // The number is known once the table has been made.
         name,

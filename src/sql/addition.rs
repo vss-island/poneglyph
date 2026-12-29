@@ -558,6 +558,7 @@ mod tests {
             ..Column::new(name, ty)
         };
         Arc::new(Table {
+            is_new: false,
             number: TableNumber::new(1),
             version: 0,
             name: "t".into(),

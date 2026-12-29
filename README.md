@@ -294,8 +294,7 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
     the `DROP TABLE` would have waited for it.
   - The disk space of the stores is freed soon after that, but the logs keep everything. So a table that was dropped by
     mistake is still in a backup, even in one that was made later: restore it to the time before.
-  - Inside `BEGIN`, a new table can take the place of the old one with the same name. A table can't be dropped by the
-    transaction that has created it, or that has created an index or a foreign key for it.
+  - Inside `BEGIN`, a new table can take the place of the old one with the same name.
   - With `CASCADE`, tables that refer to the dropped one stay, and lose their foreign key.
 - **`ALTER TABLE`** takes as long for a huge table as for an empty one, except for new constraints, because no row is written again. It waits for nobody, happens on
   all shards at the same moment, and can have several changes, or several of them inside `BEGIN`:
@@ -309,22 +308,24 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
   - `DROP CONSTRAINT`, but not for the primary key.
   - `ADD CONSTRAINT` with `CHECK` or `FOREIGN KEY`, and `SET NOT NULL`. These have to read the whole table, while others go on
     writing. The constraint holds for new rows from the start, and goes away again if an old row breaks it.
-    - They need an `ALTER TABLE` without `BEGIN` and without other kinds of changes. With `NOT VALID`, a constraint is only for
-      new rows, and can be added in a transaction. `VALIDATE CONSTRAINT` checks the old rows later.
+    - They need an `ALTER TABLE` without `BEGIN` and without other kinds of changes, unless the transaction has created the
+      table. With `NOT VALID`, a constraint is only for new rows, and can be added in a transaction. `VALIDATE CONSTRAINT` checks the
+      old rows later.
     - If the server stops in between, the constraint stays as `NOT VALID`. Run `VALIDATE CONSTRAINT`, or `SET NOT NULL` again.
     - For a foreign key, neither table can have more than 5 million rows, the limit for a join. Without a check it can.
     - Transactions that have deleted rows of the table that a new foreign key refers to, and aren't done yet, fail at the
       `COMMIT` with the error 40001. `VALIDATE CONSTRAINT` does the same.
   - `ADD UNIQUE`, also for several columns. The values of the old rows are filled in a bit at a time, about 130,000 rows per
     second in a small trial, while others go on writing. If two rows have the same values, the constraint goes away again.
-    - It needs an `ALTER TABLE` without `BEGIN`, and so does `ADD COLUMN … UNIQUE`, which can't have a default.
+    - It needs an `ALTER TABLE` without `BEGIN`, unless the transaction has created the table. So does
+      `ADD COLUMN … UNIQUE`, which can't have a default.
     - Transactions with `BEGIN` that change the same rows meanwhile can fail at the `COMMIT` with the error 40001.
     - Meanwhile the constraint already holds for new rows and those that have been filled in, but `ON CONFLICT` can't name it
       yet. If the server stops in between, it stays like that. `VALIDATE CONSTRAINT` fills in the rest, which is not so in Postgres.
     - `ADD CONSTRAINT … USING INDEX` doesn't exist.
   - A transaction can't use the rows of a table any more once it has altered it, and can't alter a table whose rows it
-    has changed. Other transactions that have changed rows of the table and aren't done yet fail at the `COMMIT` with
-    the error 40001, as with `DROP TABLE`.
+    has changed. That doesn't go for a table that it has created itself. Other transactions that have changed rows of
+    the table and aren't done yet fail at the `COMMIT` with the error 40001, as with `DROP TABLE`.
 - **`ON CONFLICT (…) DO UPDATE`** adds to a total, or makes it if it isn't there. Many transactions can do this
   with the same total at once, and none of them has to try again:
 
@@ -417,12 +418,13 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
   - The sizes of tables aren't known, so `\dt+` leaves them out. Names in system tables have the type `text`.
   - `oid` and `regclass` exist only in queries. A column of a table can be a `bigint` instead, and a `CHECK` can't
     look at the system tables.
-  - After a table was made in a transaction, they show it only after the `COMMIT`.
   - With several nodes, a query such as `SELECT id::regclass FROM t` brings the columns that it needs to the node that got
     it, because the shards can't look up names.
 - **SQLAlchemy** works with psycopg2, psycopg and pg8000. It can make tables, read which ones there are, and use nested
   transactions. There are no sequences, so an integer key needs `autoincrement=False` and numbers of your own. A `uuid`
   key works with `default=uuid.uuid4`.
+- **Alembic** works too, also if it runs many migrations in one transaction. A constraint for a table that had rows before
+  that needs `with op.get_context().autocommit_block():`.
 - **Arrays** save round trips: `WHERE id = ANY ($1)` finds many rows with one prepared statement, and uses the primary key
   or an index like `IN`. `INSERT INTO entries SELECT * FROM unnest($1::int[], $2::bigint[], …)` inserts many.
   - asyncpg for Python looks up array types other than `text[]` in the system tables with a `WITH RECURSIVE`, which
@@ -438,7 +440,10 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
   same row. Instead, the `COMMIT` fails with the error 40001 if another transaction has changed or deleted a row that it
   returned. It says nothing about rows that it didn't find, so new ones can appear. `FOR SHARE` does the same.
 - **A transaction sees its own changes.** But reading a table after `ON CONFLICT DO NOTHING` in the same
-  transaction is an error, and so is using a table that the transaction has created.
+  transaction is an error, unless the transaction has created that table.
+- **`CREATE TABLE` in a transaction** makes a table that the transaction can fill, read, alter and drop at once. If somebody else
+  has made a table or an index before the `COMMIT`, that fails with the error 40001, but only if the transaction has
+  written rows to its new tables.
 - **Times and dates are in UTC.** `current_date` and a cast from `timestamptz` to `date` give the day in UTC. A `date` can
   be from the year 1 to 262142. A number of days can be added and subtracted, and the difference of two dates is a
   number of days. There is no `interval`.

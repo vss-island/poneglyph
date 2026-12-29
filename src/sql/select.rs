@@ -483,7 +483,10 @@ impl Bounds {
         // A prepared statement can be older than an index.
         let catalog = db.catalog();
         for relation in &mut select.tables {
+            // Nor does it use indexes that the transaction makes itself, because the shards don't have them. But
+            // somebody else can have made another table with the name and the number of a new one.
             if let Relation::Table(table) = relation
+                && !table.is_new
                 && let Some(newest) = catalog.newest(table)
             {
                 *table = newest.clone();
@@ -738,12 +741,12 @@ impl Places {
         let mut own_part = Part::new(&**select, needed, reserved);
         let mut shards = BTreeMap::<ShardId, Vec<Access>>::new();
         let mut hidden = HashMap::<ShardId, HashSet<Arc<[u8]>>>::new();
+        let mut has_all_own = false;
+        let mut in_index = HashSet::new();
         let Choice {
             accesses,
             direction,
         } = choose_places(table, select, needed, lookup);
-        let mut has_all_own = false;
-        let mut in_index = HashSet::new();
         for access in accesses {
             if let Access::Row(key) = &access
                 && let Some(row) = own.get(key)
@@ -774,6 +777,9 @@ impl Places {
                         own_part.add_stored(table, value, None)?;
                     }
                 }
+            }
+            if table.is_new {
+                continue;
             }
             match access.shard(count) {
                 // Different places can have the same entries to look at, because an entry doesn't always say

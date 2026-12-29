@@ -7,7 +7,6 @@
 //! so that thousands of clients can wait for the same disk sync at little cost.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -35,6 +34,7 @@ use crate::record::{Key, TABLES_SHARD};
 use crate::types::{
     CommitReceipt, Error, Redefined, Reject, RowKey, Transaction, Version as TableVersion, Write,
 };
+use new_tables::next_view;
 use unique::{not_unique, values_of};
 
 /// How long an UPDATE or DELETE without BEGIN tries again when others change the same rows.
@@ -472,7 +472,7 @@ impl Session {
         if self.status() == Status::Failed && !ends {
             return Err(failed_transaction());
         }
-        let plan = planned.transpose().map_err(|e| self.with_hint(e))?;
+        let plan = planned.transpose()?;
         Ok(Prepared {
             plan,
             params: params
@@ -491,15 +491,6 @@ impl Session {
         // Those of a value, a constraint, and a name or type.
         let classes = ["22", "23", "42"];
         self.db.has_other_nodes && classes.iter().any(|class| e.code.starts_with(class))
-    }
-
-    fn with_hint(&self, e: SqlError) -> SqlError {
-        match &self.transaction {
-            Some(open) if e.code == code::NO_TABLE && open.creates_any() => e.hint(
-                "A table can only be used after the transaction that creates it has committed.",
-            ),
-            _ => e,
-        }
     }
 
     /// All tables as the transaction sees them.
@@ -563,7 +554,7 @@ impl Session {
             // fails because of what was written before.
             let knew_all = self.db.catalog().changes == catalog.changes;
             if !alone && knew_all && !matches!(plan, Plan::Commit) {
-                return Err(self.with_hint(error));
+                return Err(error);
             }
             if !alone {
                 // It is either gone, or there is another one with its name.
@@ -700,8 +691,12 @@ impl Session {
                 };
                 self.change_tables(tag, change).await?;
                 if let Some(unchecked) = unchecked {
-                    // It runs other statements.
-                    Box::pin(self.check_old_rows(unchecked)).await?;
+                    // They run other statements.
+                    if self.catalog().place_among_new(unchecked.table).is_some() {
+                        Box::pin(self.check_own_rows(unchecked)).await?;
+                    } else {
+                        Box::pin(self.check_old_rows(unchecked)).await?;
+                    }
                 }
                 Ok(Outcome::Done(tag))
             }
@@ -862,8 +857,7 @@ impl Session {
         }
         let alone = self.transaction.is_none();
         let open = self.transaction.get_or_insert_with(|| Open::new(true));
-        let catalog = open.own.catalog(&self.db);
-        if catalog.has(name) || open.creates(name) {
+        if open.own.catalog(&self.db).has(name) {
             if !if_not_exists {
                 return Err(table_exists(name));
             }
@@ -889,15 +883,11 @@ impl Session {
             open.writes.must_be_new.insert(open.writes.len());
         }
         let first = open.writes.is_empty();
-        open.writes.writes.push(Write::CreateTable {
-            name: name.as_str().into(),
-            definition: table.encode(),
-            needs,
-        });
-        open.sources.push(Source::Table(name.clone()));
+        let source = Source::Table(name.clone());
+        open.make(&self.db, source, table.encode(), needs)?;
         for unique in uniques {
-            let is_taken = |name: &str| catalog.has(name) || open.creates(name);
-            let name = unique.name(&table, is_taken)?;
+            let catalog = open.own.catalog(&self.db);
+            let name = unique.name(&table, |name| catalog.has(name))?;
             let index = NewIndex {
                 table: table.name.clone(),
                 columns: unique.columns.clone(),
@@ -905,12 +895,7 @@ impl Session {
                 is_filled: true,
             };
             open.writes.must_be_new.insert(open.writes.len());
-            open.writes.writes.push(Write::CreateTable {
-                name: name.as_str().into(),
-                definition: index.encode(),
-                needs: Vec::new(),
-            });
-            open.sources.push(Source::Index(name));
+            open.make(&self.db, Source::Index(name), index.encode(), Vec::new())?;
         }
         // A script that creates tables usually goes on to fill them, which takes a table that
         // exists. So unless the script has BEGIN, the table is made at once.
@@ -941,7 +926,7 @@ impl Session {
         }
         let (table, number) = open.table(&self.db, &new.table)?;
         let catalog = open.own.catalog(&self.db);
-        let is_taken = |name: &str| catalog.has(name) || open.creates(name);
+        let is_taken = |name: &str| catalog.has(name);
         let (name, index) = new.resolve(&table, is_taken)?;
         if is_taken(&name) {
             if !new.if_not_exists {
@@ -956,12 +941,8 @@ impl Session {
             open.writes.must_be_new.insert(open.writes.len());
         }
         let first = open.writes.is_empty();
-        open.writes.writes.push(Write::CreateTable {
-            name: name.as_str().into(),
-            definition: index.encode(),
-            needs: number.into_iter().collect(),
-        });
-        open.sources.push(Source::Index(name));
+        let needs = number.into_iter().collect();
+        open.make(&self.db, Source::Index(name), index.encode(), needs)?;
         if open.implicit && first {
             self.commit().await?;
         }
@@ -1024,6 +1005,29 @@ impl Session {
                  VALIDATE CONSTRAINT or SET NOT NULL.",
             )),
         }
+    }
+
+    /// Does the same as [`Self::check_old_rows`] for a table that the transaction makes, which has only its own rows.
+    /// After an error, the transaction can't go on anyway.
+    async fn check_own_rows(&mut self, unchecked: Unchecked) -> Result<(), SqlError> {
+        for (constraint, _) in &unchecked.constraints {
+            let catalog = self.catalog();
+            let table = catalog.table_with(unchecked.table);
+            let table = table.expect("it was just altered");
+            if let Some(search) = constraint.search(table, &catalog)
+                && self.finds_a_row(&search).await?
+            {
+                return Err(constraint.broken(table));
+            }
+            let mut new = Table::clone(table);
+            let mut change = Pending::default();
+            constraint.settle(&mut new, true, &mut change);
+            let new = (new.name.as_str().into(), new.encode());
+            change.redefined.insert(table.number, new);
+            let open = self.transaction.as_mut().expect("it makes the table");
+            open.change_tables(&self.db, &catalog, change)?;
+        }
+        Ok(())
     }
 
     async fn look_at_old_rows(&mut self, unchecked: &Unchecked) -> Result<(), SqlError> {
@@ -1205,7 +1209,8 @@ impl Session {
         let has_uniques = insert.table.uniques().next().is_some();
         let skips = match &insert.on_conflict {
             OnConflict::Fail => false,
-            OnConflict::Skip(_) if !has_uniques && !looks => true,
+            // The transaction knows all rows of a table that it makes.
+            OnConflict::Skip(_) if !has_uniques && !looks && !insert.table.is_new => true,
             OnConflict::Skip(_) | OnConflict::Update { .. } => {
                 return self.insert_or_look(insert, params).await;
             }
@@ -1414,9 +1419,11 @@ impl Session {
             return Ok(nothing);
         };
         open.keep_fixed_rows()?;
+        open.finish_new_tables(&self.db);
         open.keep_unique_values(&self.db)?;
         open.need_referred_rows(&self.db)?;
         open.name_versions();
+        let relied_on = open.number_new_tables(&self.db);
         if open.writes.is_empty() {
             return Ok(nothing);
         }
@@ -1437,6 +1444,17 @@ impl Session {
             |write: &Write| matches!(write, Write::ChangeRow { .. } | Write::Update { .. });
         let has_changes = writes.writes.iter().any(is_change);
         let must_be_new = writes.must_be_new.clone();
+        // Then a row can be refused because its table has got another number.
+        let has_number = |write: &Write| {
+            matches!(
+                write,
+                Write::CreateTable {
+                    number: Some(_),
+                    ..
+                }
+            )
+        };
+        let has_numbers = writes.writes.iter().any(has_number);
         let result = self.db.ledger.commit(writes).await;
         let result = result.map_err(|e| match &e {
             Error::Rejected(Reject::AlreadyExists(index)) => match &sources[*index] {
@@ -1445,6 +1463,10 @@ impl Session {
                     row_changed(&row.describe())
                 }
                 row @ Source::Row(..) => row_exists(&row.describe()),
+                // With IF NOT EXISTS, the transaction has used its own one.
+                Source::Table(_) | Source::Index(_) if relied_on.contains(index) => {
+                    tables_changed()
+                }
                 Source::Table(name) | Source::Index(name) => table_exists(name),
                 Source::Unique {
                     values,
@@ -1469,7 +1491,9 @@ impl Session {
                 match &e {
                     // Without BEGIN, the statement can look again whether there is one.
                     Error::Rejected(Reject::Outdated(index))
-                        if implicit && !matches!(sources[*index], Source::Tables) =>
+                        if implicit
+                            && !has_numbers
+                            && !matches!(sources[*index], Source::Tables) =>
                     {
                         SqlError::no_table(sources[*index].table_name())
                     }
@@ -1601,10 +1625,6 @@ impl Open {
         let mut tables = BTreeMap::new();
         let mut numbers = BTreeSet::new();
         for name in &drop.names {
-            if self.creates(name) {
-                let what = format!("dropping \"{name}\" in the transaction that creates it");
-                return Err(SqlError::unsupported(what).hint("Drop it after the COMMIT."));
-            }
             let (table, index) = (catalog.table(name), catalog.index(name));
             let (what, wrong, found) = match drop.kind {
                 DropKind::Table => ("table", index.is_some(), table.is_some()),
@@ -1678,46 +1698,51 @@ impl Open {
         db: &Database,
         alter: &AlterPlan,
     ) -> Result<(bool, Option<Unchecked>), SqlError> {
-        let (AlterPlan::Table { name, .. } | AlterPlan::RenameIndex { name, .. }) = alter;
-        if self.creates(name) {
-            let what = format!("altering \"{name}\" in the transaction that creates it");
-            return Err(SqlError::unsupported(what).hint("Alter it after the COMMIT."));
-        }
         let catalog = self.own.catalog(db);
         let now = self.started_at.clone();
-        let new = alter.resolve(&catalog, &|name| self.creates(name), &now)?;
         let Some(Altered {
-            change,
-            indexes,
-            unchecked,
-        }) = new
+            mut change,
+            mut indexes,
+            mut unchecked,
+        }) = alter.resolve(&catalog, &now)?
         else {
             return Ok((false, None));
         };
+        let is_new = catalog.place_among_new(unchecked.table).is_some();
+        if is_new {
+            // Only the transaction has rows, so the UNIQUE constraints can have all of their entries at once.
+            for (_, index) in &mut indexes {
+                index.is_filled = true;
+            }
+            let is_unique =
+                |constraint: &Constraint| matches!(constraint, Constraint::Unique { .. });
+            unchecked.constraints.retain(|(c, _)| !is_unique(c));
+            // Nobody else can have used an old version of the table. The commit looks whether those that it refers to
+            // are still the same.
+            change.redefined.retain(|number, (name, definition)| {
+                let old = catalog.table_with(*number);
+                let is_same = |old: &Arc<Table>| *old.name == **name && old.encode() == *definition;
+                *number == unchecked.table || !old.is_some_and(is_same)
+            });
+        }
         let is_first = self.implicit && self.writes.is_empty();
         let unchecked = (!unchecked.constraints.is_empty()).then_some(unchecked);
-        if unchecked.is_some() && !is_first {
+        if unchecked.is_some() && !is_first && !is_new {
             let what = "checking old rows for a constraint in a transaction";
             return Err(SqlError::unsupported(what).hint(
                 "Run it without BEGIN. Or add the constraint with NOT VALID here, and use VALIDATE CONSTRAINT after \
                  the COMMIT.",
             ));
         }
-        if !indexes.is_empty() && !is_first {
-            // Later statements of the transaction wouldn't know of the index.
-            let what = "a new UNIQUE constraint for a table in a transaction";
-            return Err(SqlError::unsupported(what).hint("Run it without BEGIN."));
-        }
         let is_changed = self.change_tables(db, &catalog, change)?;
         for (name, index) in indexes {
             self.writes.must_be_new.insert(self.writes.len());
-            self.writes.writes.push(Write::CreateTable {
-                name: name.as_str().into(),
-                definition: index.encode(),
-                // The change of the table fails too if it isn't the same any more.
-                needs: Vec::new(),
-            });
-            self.sources.push(Source::Index(name));
+            // The change of the table fails too if it isn't the same any more.
+            let source = Source::Index(name.clone());
+            self.make(db, source, index.encode(), Vec::new())?;
+            if is_new {
+                self.enter_own_rows(db, &name)?;
+            }
         }
         Ok((is_changed, unchecked))
     }
@@ -1744,20 +1769,6 @@ impl Open {
         if new.dropped.is_empty() && new.redefined.is_empty() {
             return Ok(false);
         }
-        // The catalog doesn't have what this transaction makes, and no shard would notice.
-        let is_changed = |number: &TableNumber| {
-            new.dropped.contains(number) || new.redefined.contains_key(number)
-        };
-        for write in &self.writes.writes {
-            if let Write::CreateTable { name, needs, .. } = write
-                && needs.iter().any(|(number, _)| is_changed(number))
-            {
-                let what = format!(
-                    "dropping or altering what \"{name}\" needs in the transaction that creates it"
-                );
-                return Err(SqlError::unsupported(what).hint("Do it after the COMMIT."));
-            }
-        }
         // The shards refuse rows for a definition that isn't there any more, whatever comes first in the transaction.
         for source in self
             .sources
@@ -1765,6 +1776,7 @@ impl Open {
             .chain(self.fixed.values().map(|f| &f.source))
         {
             if let Source::Row(table, _) = source
+                && !table.is_new
                 && new.redefined.contains_key(&table.number)
             {
                 let what = format!("altering \"{}\" after using its rows", table.name);
@@ -1774,17 +1786,35 @@ impl Open {
                 );
             }
         }
-        static VIEWS: AtomicU64 = AtomicU64::new(1);
-        let view = VIEWS.fetch_add(1, Ordering::Relaxed);
-        let catalog = before.after(&new, view).map_err(ledger_error)?;
+        let catalog = before.after(&new, next_view()).map_err(ledger_error)?;
         let mut pending = self.own.pending();
-        pending.redefined.extend(new.redefined);
-        pending.dropped.extend(new.dropped);
+        let is_old = |number: &TableNumber| before.place_among_new(*number).is_none();
+        let changes_old = new.dropped.iter().chain(new.redefined.keys()).any(is_old);
+        for (number, (name, definition)) in new.redefined {
+            match before.place_among_new(number) {
+                Some(place) => self.make_differently(place, name, definition, &catalog, &pending),
+                None => {
+                    pending.redefined.insert(number, (name, definition));
+                }
+            }
+        }
+        for number in new.dropped {
+            if let Some(place) = before.place_among_new(number) {
+                // No table can have such a name.
+                let name = format!("\0{number}").into();
+                self.make_differently(place, name, [].into(), &catalog, &pending);
+            }
+            pending.dropped.insert(number);
+        }
         let dropped = &pending.dropped;
         pending
             .redefined
             .retain(|number, _| !dropped.contains(number));
 
+        if !changes_old {
+            self.own.change_tables(pending, Arc::new(catalog));
+            return Ok(true);
+        }
         let changes = before.changes;
         let writes = db.ledger.shard_count().shards().map(|shard| {
             let redefined = pending.redefined.iter().map(|(number, new)| {
@@ -1801,7 +1831,7 @@ impl Open {
             });
             Write::ChangeTables {
                 shard,
-                dropped: pending.dropped.iter().copied().collect(),
+                dropped: pending.dropped.iter().copied().filter(is_old).collect(),
                 redefined: redefined.collect(),
                 changes,
             }
@@ -1825,30 +1855,21 @@ impl Open {
         db: &Database,
         name: &str,
     ) -> Result<(Arc<Table>, Option<KnownTable>), SqlError> {
-        for (index, write) in self.writes.writes.iter().enumerate() {
-            if let Write::CreateTable {
-                name: new,
-                definition,
-                ..
-            } = write
-                && **new == *name
-            {
-                // With IF NOT EXISTS, it could turn out at the commit that somebody else has made another one
-                // with this name, whose key may be a different one.
-                self.writes.must_be_new.insert(index);
-                // Its number isn't known yet, and doesn't matter.
-                let table = Table::decode(TableNumber::new(0), name, definition);
-                if let Some(table) = table {
-                    return Ok((Arc::new(table), None));
-                }
-            }
-        }
         // The caller has loaded the newest catalog.
-        match self.own.catalog(db).find(None, name)? {
+        let catalog = self.own.catalog(db);
+        match catalog.find(None, name)? {
             Relation::Table(table) => {
-                self.check_not_altered(&table)?;
+                if let Some(place) = catalog.place_among_new(table.number) {
+                    // With IF NOT EXISTS, it could turn out at the commit that somebody else has made another one
+                    // with this name, whose key may be a different one.
+                    let write = self.write_that_makes(place);
+                    self.writes.must_be_new.insert(write);
+                    return Ok((table, None));
+                }
+                // If the transaction changes it, the commit fails anyway if somebody else has changed any table.
                 let known = (table.number, table.version);
-                Ok((table, Some(known)))
+                let is_altered = self.own.has_altered(&table);
+                Ok((table, (!is_altered).then_some(known)))
             }
             _ => {
                 let message = format!("\"{name}\" is a system table");
@@ -1926,12 +1947,28 @@ impl Open {
         if deleted.is_empty() {
             return Ok(());
         }
+        let own_catalog = self.own.catalog(db);
+        let keys = deleted.iter().map(|(_, values)| values.clone());
+        let keys: Vec<_> = keys.collect();
+        for (referrer, reference) in own_catalog.referrers(&table.name) {
+            if referrer.is_new {
+                let columns = (referrer, &*reference.columns);
+                if let Some(key) = select::find_referrer(db, columns, (table, &keys), &self.own)? {
+                    let names = (&*referrer.name, &*reference.name);
+                    return Err(still_referred(table, key, names));
+                }
+            }
+        }
+        if table.is_new {
+            // Nobody else can refer to it.
+            self.writes.unreferenced.insert(table.number, Time::MAX);
+            return Ok(());
+        }
         let mut catalog = db.catalog();
         let mut until = catalog.as_of;
         if catalog.referrers(&table.name).next().is_some() {
             // Whatever is made later refers to rows after this time, and the shard notices.
             (until, catalog) = db.time_and_catalog().map_err(read_error)?;
-            let keys: Vec<_> = deleted.into_iter().map(|(_, values)| values).collect();
             for (referrer, reference) in catalog.referrers(&table.name) {
                 let Some((name, constraint)) = self.own.still_refers(referrer, reference) else {
                     continue;
@@ -1939,18 +1976,7 @@ impl Open {
                 let columns = (referrer, &*reference.columns);
                 let found = select::find_referrer(db, columns, (table, &keys), &self.own)?;
                 if let Some(key) = found {
-                    let mut row = vec![Value::Null; table.columns.len()];
-                    for (index, value) in table.key.iter().zip(key) {
-                        row[*index] = value;
-                    }
-                    let message = format!(
-                        "update or delete on table \"{}\" violates foreign key constraint \"{}\" on table \"{}\", which refers to {}",
-                        table.name,
-                        constraint,
-                        name,
-                        insert::describe_key(table, &row)
-                    );
-                    return Err(SqlError::new(code::REFERENCE, message));
+                    return Err(still_referred(table, key, (&name, &constraint)));
                 }
             }
             // The search has seen its own version of these rows instead of the one that is there now. That can
@@ -2101,6 +2127,8 @@ impl Open {
         if self.fixed.contains_key(&key) {
             return Err(row_changed(&source.describe()));
         }
+        // Nobody else can have made it in a new table.
+        let step = step.filter(|_| !table.is_new);
         let step = step.and_then(|step| {
             let work = step.len()? + step.work(&row.values, Some(&row.values));
             self.own.leave_to_shard(work).then(|| Arc::new(step))
@@ -2353,16 +2381,25 @@ impl Open {
             self.sources.push(source);
         }
     }
+}
 
-    fn creates_any(&self) -> bool {
-        let mut sources = self.sources.iter();
-        sources.any(|s| matches!(s, Source::Table(_)))
+/// The error for a row that was deleted or moved although a row of another table refers to it. `names` are those of
+/// that table and of its foreign key.
+fn still_referred(
+    table: &Table,
+    key: Vec<Value>,
+    (referrer, constraint): (&str, &str),
+) -> SqlError {
+    let mut row = vec![Value::Null; table.columns.len()];
+    for (index, value) in table.key.iter().zip(key) {
+        row[*index] = value;
     }
-
-    fn creates(&self, name: &str) -> bool {
-        let mut sources = self.sources.iter();
-        sources.any(|s| matches!(s, Source::Table(new) | Source::Index(new) if new == name))
-    }
+    let message = format!(
+        "update or delete on table \"{}\" violates foreign key constraint \"{constraint}\" on table \"{referrer}\", which refers to {}",
+        table.name,
+        insert::describe_key(table, &row)
+    );
+    SqlError::new(code::REFERENCE, message)
 }
 
 /// Whether a statement without BEGIN runs again after this error.
@@ -2426,6 +2463,7 @@ fn failed_transaction() -> SqlError {
     SqlError::new(code::FAILED_TRANSACTION, message)
 }
 
+mod new_tables;
 mod unique;
 
 #[cfg(test)]

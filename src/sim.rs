@@ -393,9 +393,22 @@ impl Cluster {
                         Write::ChangeRow { expected, .. } => expected.is_none(),
                         _ => sent.must_be_new.contains(&i),
                     },
-                    Reject::Outdated(i) => self.may_be_changed(&sent.writes[i]),
+                    Reject::Outdated(i) => {
+                        // Somebody else can also have got the number, and have dropped or altered that table.
+                        let is_new = sent.writes.iter().any(|write| {
+                            matches!((write, sent.writes[i].key()),
+                                (Write::CreateTable { number, .. }, Key::Row(key)) if *number == Some(key.table))
+                        });
+                        is_new || self.may_be_changed(&sent.writes[i])
+                    }
                     Reject::TablesChanged(i) => {
+                        // A table can only have got another number if somebody has tried to make one too.
+                        let number = |write: &Write| match write {
+                            Write::CreateTable { number, .. } => *number,
+                            _ => None,
+                        };
                         matches!(&sent.writes[i], Write::ChangeTables { .. })
+                            || number(&sent.writes[i]).is_some()
                     }
                     _ => false,
                 };

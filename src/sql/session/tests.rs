@@ -695,11 +695,11 @@ fn a_new_table_is_there_after_the_commit() {
     assert_eq!(client.run("CREATE TABLE u (id int PRIMARY KEY)"), exists);
     client.ok("ROLLBACK; BEGIN; CREATE TABLE u (id int PRIMARY KEY)");
     client.ok("CREATE TABLE IF NOT EXISTS u (id int PRIMARY KEY)");
-    let prepared = client.session.prepare("SELECT 1 FROM u", &[]);
-    let error = prepared.unwrap_err();
-    assert_eq!(error.code, code::NO_TABLE);
-    assert!(error.hint.unwrap().contains("after the transaction"));
+    // Nobody else can see it yet.
+    client.ok("SELECT 1 FROM u");
+    assert_eq!(other.run("SELECT 1 FROM u"), Err(code::NO_TABLE.into()));
     client.ok("ROLLBACK");
+    assert_eq!(client.run("SELECT 1 FROM u"), Err(code::NO_TABLE.into()));
     other.ok("BEGIN; CREATE TABLE u (id int PRIMARY KEY)");
     client.ok("CREATE TABLE u (id int PRIMARY KEY); INSERT INTO u VALUES (1)");
     assert_eq!(other.run("COMMIT"), exists);

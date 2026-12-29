@@ -536,6 +536,13 @@ fn sqlalchemy_works() {
     works_three_times("with_sqlalchemy.py");
 }
 
+/// Its migrations change tables that others in the same transaction have made.
+#[test]
+#[ignore = "needs Python with the packages in requirements.txt"]
+fn alembic_works() {
+    works_three_times("with_alembic.py");
+}
+
 /// Runs a script with the port of a new server. It says of three drivers that they work.
 fn works_three_times(script: &str) {
     let dir = tempfile::tempdir().unwrap();
