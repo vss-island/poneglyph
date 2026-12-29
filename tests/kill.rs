@@ -1,7 +1,7 @@
 //! Kills a real process with SIGKILL while it makes payments, over and over on the same database.
 //!
 //! This covers the real files, threads and restart path. The operating system keeps running, so it
-//! can't show whether data was synced. The simulated disk in `src/sim.rs` covers that.
+//! can't show whether data was synced. The simulated disk in `src/sim/disk.rs` covers that.
 
 mod common;
 
