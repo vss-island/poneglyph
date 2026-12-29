@@ -406,6 +406,12 @@ impl<S: Storage, T> Replica<S, T> {
             let next = progress.next_idx.min(confirmed + 1);
             progress.next_idx = next.max(progress.matched + 1);
             progress.ins.reset();
+            // Raft has counted this message as on its way, and doesn't say which others are. So if there may be
+            // any, the node has to answer the last one first. Otherwise they could pile up without limit.
+            let last_sent = progress.next_idx - 1;
+            while last_sent > progress.matched && !progress.ins.full() {
+                progress.ins.add(last_sent);
+            }
         }
         let keep = confirmed.checked_sub(message.index)?;
         message.entries.truncate(keep as usize);
