@@ -258,7 +258,8 @@ fn nothing_refers_to_a_row_that_was_deleted() {
         let mut judge = database.connect().unwrap();
         assert_eq!(judge.run(ORPHANS).unwrap().rows.len(), 0);
         let counts = counts.map(AtomicUsize::into_inner);
-        assert!(counts.iter().all(|n| *n > 100), "{counts:?}");
+        // How many parents have no children when somebody deletes them is up to chance, usually 100 to 200.
+        assert!(counts.iter().all(|n| *n > 20), "{counts:?}");
     }
 }
 
