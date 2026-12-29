@@ -11,6 +11,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sqlparser::ast::{self, Statement as Sql};
 
+pub(crate) use alter::AlterPlan;
+use alter::{plan_alter_index, plan_alter_table};
 pub(crate) use check::check_condition;
 use create_table::plan_create_table;
 use drop::plan_drop;
@@ -31,6 +33,7 @@ use super::value::Type;
 use crate::numbers::TableNumber;
 use crate::shard::MAX_TRANSACTION;
 
+mod alter;
 mod check;
 mod create_table;
 mod drop;
@@ -57,6 +60,7 @@ pub(crate) enum Plan {
     },
     CreateIndex(IndexPlan),
     Drop(DropPlan),
+    Alter(AlterPlan),
     Begin {
         read_only: bool,
     },
@@ -260,6 +264,8 @@ pub(crate) fn plan(
         )?))),
         Sql::Truncate { .. } => Err(SqlError::unsupported("TRUNCATE").hint("Use DELETE.")),
         Sql::Drop { .. } => plan_drop(sql),
+        Sql::AlterTable(alter) => plan_alter_table(alter),
+        Sql::AlterIndex { name, operation } => plan_alter_index(name, operation),
         Sql::StartTransaction {
             modes,
             modifier: None,

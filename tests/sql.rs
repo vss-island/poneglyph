@@ -488,7 +488,7 @@ async fn what_is_not_supported_is_refused() {
         "CREATE UNIQUE INDEX i ON t (b)",
         "SELECT varchar(1) 'abc'",
         "INSERT INTO t (other.a) VALUES (1)",
-        "ALTER TABLE t ADD COLUMN c int",
+        "ALTER TABLE t OWNER TO somebody",
         "SAVEPOINT x",
         "SET TIME ZONE 'Asia/Kolkata'",
         "COPY t FROM STDIN",

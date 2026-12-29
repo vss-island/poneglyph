@@ -293,7 +293,7 @@ pub(super) fn expand_wildcards(
         }
         let add = |result: &mut Vec<_>, t: &NamedTable, item: Option<&Item>| {
             for (c, position) in t.table.columns().iter().zip(t.first..) {
-                if item.is_none_or(|item| !item.is_hidden(position)) {
+                if !c.is_dropped() && item.is_none_or(|item| !item.is_hidden(position)) {
                     result.push((qualified(&t.name, &c.name), c.name.clone()));
                 }
             }

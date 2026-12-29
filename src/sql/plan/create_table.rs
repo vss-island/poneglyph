@@ -17,7 +17,7 @@ use crate::sql::expr::{Expr, Function};
 use crate::sql::value::{Type, Value};
 
 /// The most columns of a table, as in Postgres.
-const MAX_COLUMNS: usize = 1_600;
+pub(super) const MAX_COLUMNS: usize = 1_600;
 
 pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlError> {
     let mut understood = match parse("CREATE TABLE t (a int)").map(|mut s| s.pop()) {
@@ -50,60 +50,25 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
     let mut uniques: Vec<NewUnique> = Vec::new();
     for def in &create.columns {
         let column = name_of(&def.name);
-        check_name(&column)?;
         if columns.iter().any(|c| c.name == column) {
             let message = format!("column \"{column}\" specified more than once");
             return Err(SqlError::new(code::DUPLICATE_COLUMN, message));
         }
-        let (ty, limit) = column_type(&def.data_type)?;
-        let mut new = Column {
-            name: column,
-            ty,
-            limit,
-            not_null: false,
-            default: None,
-        };
-        let has = |wanted: fn(&ColumnOption) -> bool| {
-            def.options.iter().filter(|o| wanted(&o.option)).count()
-        };
-        let nulls = has(|o| matches!(o, ColumnOption::Null));
-        let not_nulls = has(|o| matches!(o, ColumnOption::NotNull | ColumnOption::PrimaryKey(_)));
-        if nulls > 0 && not_nulls > 0 {
-            let message = format!("conflicting NULL/NOT NULL for column \"{}\"", new.name);
-            return Err(SqlError::new(code::SYNTAX, message));
-        }
-        if has(|o| matches!(o, ColumnOption::Default(_))) > 1 {
-            let message = format!("multiple default values for column \"{}\"", new.name);
-            return Err(SqlError::new(code::SYNTAX, message));
-        }
-        for option in &def.options {
-            match &option.option {
-                ColumnOption::Null => {}
-                ColumnOption::NotNull => new.not_null = true,
-                ColumnOption::Default(e) => new.default = plan_default(e, &new)?,
-                ColumnOption::PrimaryKey(key) => {
-                    check_key(key)?;
-                    keys.push(vec![columns.len()]);
-                }
-                ColumnOption::Check(check) => {
-                    checks.push((option.name.as_ref().or(check.name.as_ref()), check));
-                }
-                ColumnOption::ForeignKey(key) => {
-                    let name = option.name.as_ref().or(key.name.as_ref());
-                    references.push((name, vec![def.name.clone()], key));
-                }
-                ColumnOption::Unique(unique) => {
-                    check_unique(unique)?;
-                    let name = option.name.as_ref().or(unique.name.as_ref());
-                    uniques.push(NewUnique {
-                        name: name.map(name_of),
-                        columns: vec![columns.len()],
-                    });
-                }
-                option => return Err(unsupported_constraint(option)),
-            }
-        }
-        columns.push(new);
+        let NewColumn {
+            column,
+            is_key,
+            is_unique,
+            checks: of_column,
+            references: referring,
+        } = plan_column(def)?;
+        keys.extend(is_key.then(|| vec![columns.len()]));
+        uniques.extend(is_unique.into_iter().map(|name| NewUnique {
+            name,
+            columns: vec![columns.len()],
+        }));
+        checks.extend(of_column);
+        references.extend(referring);
+        columns.push(column);
     }
     for constraint in &create.constraints {
         let of_key = match constraint {
@@ -195,6 +160,7 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
         None => vec![key[0]],
     };
     let table = Table {
+        version: 0,
         number: TableNumber::new(0), // The number is known once the table has been made.
         name,
         columns,
@@ -216,6 +182,87 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
         uniques: different,
         if_not_exists: create.if_not_exists,
     })
+}
+
+/// The name of a constraint and what it is.
+pub(super) type Named<'a, T> = (Option<&'a Ident>, &'a T);
+
+/// The name of a foreign key, its columns, and the rest.
+pub(super) type NamedKey<'a> = (Option<&'a Ident>, Vec<Ident>, &'a ast::ForeignKeyConstraint);
+
+/// A column with its constraints.
+pub(super) struct NewColumn<'a> {
+    pub column: Column,
+    /// Whether it is the whole primary key.
+    pub is_key: bool,
+    /// The names of its `UNIQUE` constraints, if they have some.
+    pub is_unique: Vec<Option<String>>,
+    pub checks: Vec<Named<'a, ast::CheckConstraint>>,
+    pub references: Vec<NamedKey<'a>>,
+}
+
+pub(super) fn plan_column(def: &ast::ColumnDef) -> Result<NewColumn<'_>, SqlError> {
+    let name = name_of(&def.name);
+    check_name(&name)?;
+    let (ty, limit) = column_type(&def.data_type)?;
+    let mut new = NewColumn {
+        column: Column {
+            name,
+            ty,
+            limit,
+            not_null: false,
+            default: None,
+            missing: None,
+        },
+        is_key: false,
+        is_unique: Vec::new(),
+        checks: Vec::new(),
+        references: Vec::new(),
+    };
+    let has = |wanted: fn(&ColumnOption) -> bool| {
+        def.options.iter().filter(|o| wanted(&o.option)).count()
+    };
+    let nulls = has(|o| matches!(o, ColumnOption::Null));
+    let not_nulls = has(|o| matches!(o, ColumnOption::NotNull | ColumnOption::PrimaryKey(_)));
+    let name = &new.column.name;
+    if nulls > 0 && not_nulls > 0 {
+        let message = format!("conflicting NULL/NOT NULL for column \"{name}\"");
+        return Err(SqlError::new(code::SYNTAX, message));
+    }
+    if has(|o| matches!(o, ColumnOption::Default(_))) > 1 {
+        let message = format!("multiple default values for column \"{name}\"");
+        return Err(SqlError::new(code::SYNTAX, message));
+    }
+    if has(|o| matches!(o, ColumnOption::PrimaryKey(_))) > 1 {
+        let message = "multiple primary keys for a table are not allowed";
+        return Err(SqlError::new(code::BAD_TABLE, message));
+    }
+    for option in &def.options {
+        match &option.option {
+            ColumnOption::Null => {}
+            ColumnOption::NotNull => new.column.not_null = true,
+            ColumnOption::Default(e) => new.column.default = plan_default(e, &new.column)?,
+            ColumnOption::PrimaryKey(key) => {
+                check_key(key)?;
+                new.is_key = true;
+            }
+            ColumnOption::Check(check) => {
+                let name = option.name.as_ref().or(check.name.as_ref());
+                new.checks.push((name, check));
+            }
+            ColumnOption::ForeignKey(key) => {
+                let name = option.name.as_ref().or(key.name.as_ref());
+                new.references.push((name, vec![def.name.clone()], key));
+            }
+            ColumnOption::Unique(unique) => {
+                check_unique(unique)?;
+                let name = option.name.as_ref().or(unique.name.as_ref());
+                new.is_unique.push(name.map(name_of));
+            }
+            option => return Err(unsupported_constraint(option)),
+        }
+    }
+    Ok(new)
 }
 
 /// The columns of `PARTITION BY HASH (…)`.
@@ -307,14 +354,17 @@ pub(super) fn unsupported_constraint(constraint: &impl std::fmt::Display) -> Sql
         .hint("The constraints are PRIMARY KEY, UNIQUE, NOT NULL, CHECK, REFERENCES and DEFAULT.")
 }
 
-fn plan_default(e: &Ast, column: &Column) -> Result<Option<Default>, SqlError> {
+pub(super) fn plan_default(e: &Ast, column: &Column) -> Result<Option<Default>, SqlError> {
     let mut params = Vec::new();
     let mut binder = Binder {
         params: &mut params,
         scope: Scope::default(),
         grouping: None,
     };
-    let bound = binder.bind(e)?;
+    let bound = binder.bind(e).map_err(|error| match &*error.code {
+        code::NO_COLUMN => SqlError::unsupported("a column in a DEFAULT"),
+        _ => error,
+    })?;
     let expr = binder.convert(bound, column.ty, true)?;
     Ok(Some(match expr {
         Expr::Call(Function::Now, _) => Default::Now,

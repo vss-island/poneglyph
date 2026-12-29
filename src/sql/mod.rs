@@ -27,12 +27,12 @@ use std::time::Duration;
 
 use crate::backup::BackupReceipt;
 use crate::cluster::Cluster;
+use crate::indexes::missing_values;
 use crate::ledger::Ledger;
-use crate::numbers::{TableNumber, Time};
+use crate::numbers::Time;
 use crate::record::TABLES_SHARD;
-use crate::state::changes;
 use crate::types::{Error, Reject, Transaction, Write};
-use catalog::{Catalog, Listing, Table, TableIndex};
+use catalog::{Catalog, Table, TableIndex};
 use error::{SqlError, code};
 
 /// Drivers read the leading number to decide which features they can use.
@@ -144,12 +144,17 @@ impl Database {
     /// Each shard has a transaction of its own, so that one that is away doesn't keep the others from the index.
     fn build_index(&self, table: &Table, index: &TableIndex) {
         let columns: Arc<[u16]> = index.columns.iter().map(|i| *i as u16).collect();
+        let missing = index.columns.iter();
+        let missing =
+            missing.filter_map(|i| Some((*i as u16, table.columns[*i].missing.as_ref()?)));
+        let missing = missing_values(missing);
         for shard in self.ledger.shard_count().shards() {
             let write = Write::BuildIndex {
                 shard,
                 index: index.number,
                 table: table.number,
                 columns: columns.clone(),
+                missing: missing.clone(),
             };
             self.ledger.commit_unseen(Transaction {
                 writes: vec![write],
@@ -221,16 +226,7 @@ fn load_catalog(
     let tables = ledger.tables(Some(as_of), None)?;
     // A row must get a later time than the table that it is for, or a backup could end between them.
     ledger.catch_up_with(TABLES_SHARD)?;
-    let changes = changes(&tables);
-    let tables = tables.iter().zip(0..);
-    let tables = tables.filter(|(table, _)| !table.is_dropped());
-    let tables = tables.map(|(t, number)| {
-        Listing::decode(TableNumber::new(number), &t.name, &t.definition)
-            .ok_or_else(|| Error::UnknownTableFormat(t.name.to_string()))
-    });
-    let tables = tables.collect::<Result<Vec<_>, _>>()?;
-    Catalog::of(tables, changes, as_of)
-        .ok_or_else(|| Error::UnknownTableFormat("of an index".into()))
+    Catalog::load(tables, as_of)
 }
 
 /// Translates an error from committing. Errors about one write are translated by `session`, which
@@ -243,7 +239,7 @@ fn ledger_error(e: Error) -> SqlError {
             Reject::Missing(_) => code::REFERENCE,
             Reject::TransactionTooLarge => code::TOO_LARGE,
             Reject::ShardUnavailable(_) => code::UNAVAILABLE,
-            Reject::Dropped(_) => code::NO_TABLE,
+            Reject::Outdated(_) => code::NO_TABLE,
             Reject::TablesChanged(_) => code::SERIALIZATION,
             Reject::EmptyTransaction => code::INTERNAL,
         },
@@ -359,7 +355,7 @@ mod tests {
             (Reject::RowChanged(0).into(), code::SERIALIZATION),
             (Reject::Referenced(0).into(), code::SERIALIZATION),
             (Reject::Missing(0).into(), code::REFERENCE),
-            (Reject::Dropped(0).into(), code::NO_TABLE),
+            (Reject::Outdated(0).into(), code::NO_TABLE),
             (Reject::TablesChanged(0).into(), code::SERIALIZATION),
             (Reject::TransactionTooLarge.into(), code::TOO_LARGE),
             (Reject::ShardUnavailable(shard).into(), code::UNAVAILABLE),

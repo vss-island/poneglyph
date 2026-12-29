@@ -210,7 +210,7 @@ it changed one. An `UPDATE` without the condition isn't enough, because it reads
 
 | | |
 | --- | --- |
-| Statements | `CREATE TABLE`, `CREATE INDEX`, `DROP TABLE`, `DROP INDEX`, `INSERT` with `RETURNING` and `ON CONFLICT` with `DO NOTHING` or `DO UPDATE`, `UPDATE` and `DELETE` with `WHERE` and `RETURNING`, `SELECT` with `JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT` and `FOR UPDATE`, `BEGIN`, `COMMIT`, `ROLLBACK`, `BACKUP TO` |
+| Statements | `CREATE TABLE`, `CREATE INDEX`, `ALTER TABLE`, `ALTER INDEX … RENAME`, `DROP TABLE`, `DROP INDEX`, `INSERT` with `RETURNING` and `ON CONFLICT` with `DO NOTHING` or `DO UPDATE`, `UPDATE` and `DELETE` with `WHERE` and `RETURNING`, `SELECT` with `JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT` and `FOR UPDATE`, `BEGIN`, `COMMIT`, `ROLLBACK`, `BACKUP TO` |
 | Constraints | `PRIMARY KEY`, which every table needs, `NOT NULL`, `CHECK`, `UNIQUE`, `REFERENCES` |
 | Types | `boolean`, `smallint`, `integer`, `bigint`, `numeric`, `text`, `varchar`, `uuid`, `timestamptz`, `date` |
 | Functions | `count`, `sum`, `avg`, `min`, `max`, `uuidv7`, `uuidv7_beside`, `gen_random_uuid`, `now`, `current_date`, `coalesce`, `abs`, `lower`, `upper`, `length` |
@@ -282,7 +282,21 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
     mistake is still in a backup, even in one that was made later: restore it to the time before.
   - Inside `BEGIN`, a new table can take the place of the old one with the same name. A table can't be dropped by the
     transaction that has created it, or that has created an index or a foreign key for it.
-  - `CASCADE` can't drop a table that others refer to, unless these are dropped by the same statement.
+  - With `CASCADE`, tables that refer to the dropped one stay, and lose their foreign key.
+- **`ALTER TABLE`** takes as long for a huge table as for an empty one, because no row is written again. It waits for nobody, happens on
+  all shards at the same moment, and can have several changes, or several of them inside `BEGIN`:
+  - `ADD COLUMN`, also with `DEFAULT`, `CHECK` and `REFERENCES`. The rows that are there have the default, and `now()` is the
+    time of the `ALTER TABLE` for them. `NOT NULL` needs a default, and `uuidv7()` can only become the default afterwards.
+  - `DROP COLUMN`, with the indexes and constraints that it is in. Its values keep their space until a row changes.
+  - `RENAME` of a table, a column or a constraint, and `ALTER INDEX … RENAME TO …`.
+  - `ALTER COLUMN` with `SET DEFAULT`, `DROP DEFAULT` and `DROP NOT NULL`.
+  - `ALTER COLUMN … TYPE` for types that have all values of the old one: from `smallint` to `integer` to `bigint`, a longer
+    `varchar` or `text`, and a `numeric` with more digits before the point, or without a limit.
+  - `DROP CONSTRAINT`, but not for the primary key.
+  - New constraints for columns that are there already don't exist yet: `ADD CONSTRAINT`, `SET NOT NULL`, and `ADD COLUMN … UNIQUE`.
+  - A transaction can't use the rows of a table any more once it has altered it, and can't alter a table whose rows it
+    has changed. Other transactions that have changed rows of the table and aren't done yet fail at the `COMMIT` with
+    the error 40001, as with `DROP TABLE`.
 - **`ON CONFLICT (…) DO UPDATE`** adds to a total, or makes it if it isn't there. Many transactions can do this
   with the same total at once, and none of them has to try again:
 
@@ -408,7 +422,7 @@ on the node that got the query. If the conditions name the columns that decide t
 - The server only accepts clients from its own machine, because there are no passwords yet.
 - A node can't be taken out of the cluster file, but all its shards can move away. Shards don't move by
   themselves, and a node that starts again doesn't get back the shards that it led.
-- Subqueries, `NATURAL JOIN`, joins in parentheses, `ALTER TABLE`, savepoints and `REPEATABLE READ` don't exist yet. Neither do the system
+- Subqueries, `NATURAL JOIN`, joins in parentheses, savepoints and `REPEATABLE READ` don't exist yet. Neither do the system
   tables of Postgres, so `\d` in psql and tools such as SQLAlchemy don't work.
   `information_schema.tables` and `information_schema.columns` do.
 - A search without a condition on the first columns of the primary key or an index looks at every row. It takes turns
@@ -419,7 +433,7 @@ on the node that got the query. If the conditions name the columns that decide t
   all nodes, even if its rows are on one.
 - Text is sorted by its bytes.
 - Several statements in one message are one transaction, as in Postgres, except that a
-  `CREATE TABLE`, `CREATE INDEX`, `DROP TABLE` or `DROP INDEX` at the start takes effect at once, and stays if a
+  `CREATE TABLE`, `CREATE INDEX`, `ALTER TABLE`, `DROP TABLE` or `DROP INDEX` at the start takes effect at once, and stays if a
   later one fails. With `BEGIN` it doesn't. Statements that a driver sends in a pipeline
   without `BEGIN` commit one by one.
 - Many transactions can add to the same row at once, across shards too, if their `UPDATE`s of it look like
@@ -477,7 +491,7 @@ catalog (`src/sql/testing.rs`), so most of them need no database.
 | `src/sim/rows.rs` | Moves amounts between rows on such a network, which must keep their sum, also for those who read in the meantime |
 | `src/sim/copies.rs` | Keeps three copies of each shard, on machines that crash, get cut off or are lost for good. No confirmed transaction may get lost, and a leader that was replaced must not say anything. Copies also come and go, on five machines, and files get damaged |
 | `src/sim/cuts.rs` | Cuts the logs of these simulations at random times, as restoring a backup does, and compares the result with the past of the original |
-| `src/sim/drops.rs` | Drops tables while others write to them, on a bad network with crashes. They must be gone on all shards or none, and take no more rows |
+| `src/sim/drops.rs` | Drops and alters tables while others write to them, on a bad network with crashes. All shards or none must know of it, and take no more rows for the old ones |
 | `src/sim/faults.rs` | Makes reads, writes and syncs fail, and fills up the disk, before it cuts the power |
 
 **Integration tests** use the library, or a server, on real files:
@@ -491,9 +505,10 @@ catalog (`src/sql/testing.rs`), so most of them need no database.
 | `tests/model.rs` | Does random work on tables, and compares every answer with a simple model |
 | `tests/isolation.rs` | Runs two transactions at the same time in every order that their statements can have, and three in random ones |
 | `tests/drops.rs` | Drops tables and indexes and makes others with the same names while clients use them |
+| `tests/alters.rs` | Alters tables while clients use them, restarts, and brings a dropped column back from a backup |
 | `tests/slt.rs` | Runs the thousands of SQL statements in [tests/slt](tests/slt/README.md) in five setups |
 | `tests/random_sql.rs` | Asks random questions in several ways that must agree, such as with and without a lookup by key |
-| `tests/postgres/` | Compares random queries, and the answers in the scripts, with a real Postgres |
+| `tests/postgres/` | Compares random queries, random changes of tables, and the answers in the scripts, with a real Postgres |
 | `tests/garbage.rs` | Sends broken SQL and broken messages |
 | `tests/sql.rs`, `tests/database.rs`, `tests/command_line.rs` | Use the server, the library and the program like an application would |
 

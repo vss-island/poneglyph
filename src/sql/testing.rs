@@ -23,7 +23,7 @@ pub(super) fn catalog(definitions: &[&str]) -> Catalog {
             Ok(Plan::CreateIndex(index)) => {
                 let table = tables.iter().find(|t| t.name == index.table).unwrap();
                 let (name, index) = index.resolve(table, |_| false).unwrap();
-                listings.push(Listing::Index(number, name, index));
+                listings.push(Listing::Index((number, 0), name, index));
             }
             other => panic!("{sql} makes nothing: {other:?}"),
         }

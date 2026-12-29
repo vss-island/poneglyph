@@ -35,27 +35,28 @@ impl<S: Storage, T> Shard<S, T> {
         let (writes, others, checked) = loop {
             let mut parts = pending.parts(self.shard_count);
             let own_part = parts.remove(&self.id).unwrap_or_default();
-            let wait_for =
-                match self
-                    .state
-                    .check(&own_part, &pending.steps, &pending.unreferenced)?
-                {
-                    Ok((checked, writes)) if checked.duplicates.is_empty() => {
-                        break (writes, parts, checked);
-                    }
-                    Ok((checked, _)) => {
-                        if let Err(reject) = pending.leave_out(checked.duplicates) {
-                            self.finish(pending, Err(reject));
-                            return Ok(());
-                        }
-                        continue;
-                    }
-                    Err(Problem::Rejected(_, reject)) => {
+            let wait_for = match self.state.check(
+                &own_part,
+                &pending.steps,
+                &pending.unreferenced,
+                &pending.versions,
+            )? {
+                Ok((checked, writes)) if checked.duplicates.is_empty() => {
+                    break (writes, parts, checked);
+                }
+                Ok((checked, _)) => {
+                    if let Err(reject) = pending.leave_out(checked.duplicates) {
                         self.finish(pending, Err(reject));
                         return Ok(());
                     }
-                    Err(Problem::HeldBy(other)) => other,
-                };
+                    continue;
+                }
+                Err(Problem::Rejected(_, reject)) => {
+                    self.finish(pending, Err(reject));
+                    return Ok(());
+                }
+                Err(Problem::HeldBy(other)) => other,
+            };
             let coordinator = wait_for.coordinator;
             if self.stopped_peers.contains(&coordinator) {
                 let reject = Reject::ShardUnavailable(coordinator);
@@ -88,7 +89,13 @@ impl<S: Storage, T> Shard<S, T> {
         let participants = others.keys().copied().collect();
         let (hold, prepared_at) = self.hold_own(participants, writes)?;
         for (shard, part) in others {
-            let prepared = Prepared::new(prepared_at, part, &pending.steps, &pending.unreferenced);
+            let prepared = Prepared::new(
+                prepared_at,
+                part,
+                &pending.steps,
+                &pending.unreferenced,
+                &pending.versions,
+            );
             self.send(shard, PeerMessage::Prepare { hold, prepared });
         }
         self.pending.insert(hold, pending);
@@ -172,9 +179,10 @@ impl<S: Storage, T> Shard<S, T> {
                 part,
                 steps,
                 unreferenced,
+                versions,
                 ..
             } = &prepared;
-            match self.state.check(part, steps, unreferenced)? {
+            match self.state.check(part, steps, unreferenced, versions)? {
                 Ok((checked, writes)) => {
                     if checked.duplicates.is_empty() {
                         self.write(Record::Held {

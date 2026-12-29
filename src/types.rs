@@ -95,14 +95,15 @@ pub(crate) enum Write {
     CreateTable {
         name: Arc<str>,
         definition: Arc<[u8]>,
-        /// The numbers of the tables that the definition is about, except for new ones. Fails if one of them
-        /// has been dropped.
-        needs: Vec<TableNumber>,
+        /// The tables that the definition is about, except for new ones. Fails if one of them has been
+        /// dropped or redefined.
+        needs: Vec<(TableNumber, Version)>,
     },
-    /// Drops tables and indexes on one shard. A transaction must do that on all shards.
-    DropTables {
+    /// Drops and redefines tables and indexes on one shard. A transaction must do that on all shards.
+    ChangeTables {
         shard: ShardId,
-        numbers: Vec<TableNumber>,
+        dropped: Vec<TableNumber>,
+        redefined: Vec<Redefined>,
         /// How often the list of tables had changed when the client looked for what depends on them. Shard 0 fails if it
         /// has changed since.
         changes: u64,
@@ -115,6 +116,8 @@ pub(crate) enum Write {
         table: TableNumber,
         /// Their positions.
         columns: Arc<[u16]>,
+        /// See [`missing_values`](crate::indexes::missing_values).
+        missing: Arc<[u8]>,
     },
 }
 
@@ -123,10 +126,27 @@ impl Write {
     pub fn is_about_tables(&self) -> bool {
         matches!(
             self,
-            Self::CreateTable { .. } | Self::DropTables { .. } | Self::BuildIndex { .. }
+            Self::CreateTable { .. } | Self::ChangeTables { .. } | Self::BuildIndex { .. }
         )
     }
 }
+
+/// A table or an index that gets another definition, and keeps its number and its rows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Redefined {
+    pub number: TableNumber,
+    /// This and the definition are only there for shard 0. The others just refuse what was planned for the old
+    /// definition.
+    pub name: Arc<str>,
+    pub definition: Arc<[u8]>,
+}
+
+/// How often a table was redefined.
+pub(crate) type Version = u32;
+
+/// The versions of the tables that a transaction writes to, as its client knows them. Those that were never
+/// redefined can be left out.
+pub(crate) type Versions = BTreeMap<TableNumber, Version>;
 
 /// What the [`Write::Update`]s of a transaction do. Many rows can share a step.
 pub(crate) type Steps = BTreeMap<StepNumber, Arc<Step>>;
@@ -146,6 +166,8 @@ pub(crate) struct Transaction {
     pub(crate) steps: Steps,
     /// Must have the table of every row that is deleted.
     pub(crate) unreferenced: Unreferenced,
+    /// Fails if one of these tables has been redefined since.
+    pub(crate) versions: Versions,
     /// The transaction gets a later time than this one. [`crate::ledger::Ledger`] fills it in.
     pub(crate) after: Time,
 }
@@ -194,8 +216,8 @@ pub enum Reject {
     /// Another row may refer to the one that the change with this index deletes, and was made after the
     /// client has looked for such rows.
     Referenced(usize),
-    /// The table that the change with this index is about has been dropped.
-    Dropped(usize),
+    /// The table that the change with this index is about has been dropped or redefined.
+    Outdated(usize),
     /// The list of tables has changed since the client has read it for the change with this index.
     TablesChanged(usize),
     EmptyTransaction,
@@ -216,9 +238,14 @@ impl fmt::Display for Reject {
                 f,
                 "another row may refer to that of change {index} in the meantime"
             ),
-            Self::Dropped(index) => write!(f, "the table of change {index} was dropped"),
+            Self::Outdated(index) => {
+                write!(f, "the table of change {index} was dropped or altered")
+            }
             Self::TablesChanged(index) => {
-                write!(f, "other tables were made or dropped before change {index}")
+                write!(
+                    f,
+                    "other tables were made, altered or dropped before change {index}"
+                )
             }
             Self::EmptyTransaction => write!(f, "the transaction is empty"),
             Self::TransactionTooLarge => write!(f, "the transaction is too large"),

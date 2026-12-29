@@ -1,0 +1,250 @@
+# What ALTER doesn't do yet, or does in another way than Postgres.
+statement ok
+CREATE TABLE t (id int PRIMARY KEY, a int, b text, m numeric(4, 2), CHECK (a < id))
+
+statement ok
+INSERT INTO t VALUES (10, 1, 'x', 1)
+
+statement error (0A000)
+ALTER TABLE t ADD c nonsense
+
+statement error (0A000)
+ALTER TABLE t ADD c int UNIQUE
+
+statement error (0A000)
+ALTER TABLE t ADD c int NOT NULL
+
+statement error (0A000)
+ALTER TABLE t ADD c uuid DEFAULT uuidv7()
+
+statement error (0A000)
+ALTER TABLE t ADD c int CHECK (c < id)
+
+statement error (0A000)
+ALTER TABLE t ADD c int DEFAULT 10 REFERENCES t
+
+statement error (0A000)
+ALTER TABLE t DROP id
+
+statement error (0A000)
+ALTER TABLE t DROP CONSTRAINT t_pkey
+
+statement error (0A000)
+ALTER TABLE t RENAME CONSTRAINT t_pkey TO key
+
+statement error (0A000)
+ALTER TABLE t ALTER a SET NOT NULL
+
+statement error (0A000)
+ALTER TABLE t ADD CHECK (a > 0)
+
+statement error (0A000)
+ALTER TABLE t ADD CONSTRAINT u UNIQUE (a)
+
+statement error (0A000)
+ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES t
+
+statement error (0A000)
+ALTER TABLE t ALTER a TYPE smallint
+
+statement error (0A000)
+ALTER TABLE t ALTER a TYPE text
+
+statement error (0A000)
+ALTER TABLE t ALTER a TYPE bigint USING a + 1
+
+statement error (0A000)
+ALTER TABLE t ALTER b TYPE varchar(5)
+
+statement error (0A000)
+ALTER TABLE t ALTER m TYPE numeric(4, 3)
+
+statement error (0A000)
+ALTER TABLE t ALTER m TYPE numeric(4, 1)
+
+statement error (42601)
+ALTER TABLE t RENAME TO poneglyph.t
+
+statement error (0A000)
+ALTER TABLE other.t ADD c int
+
+statement error (42601)
+ALTER TABLE t ADD c int FIRST
+
+query IITT
+SELECT * FROM t
+----
+10 1 x 1.00
+
+# The table can only be used once the change is committed.
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ADD c int
+
+statement ok
+ALTER TABLE t RENAME b TO d
+
+statement error (0A000)
+SELECT * FROM t
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ADD c int
+
+statement error (0A000)
+INSERT INTO t VALUES (11, 1, 'x', 1, 2)
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ADD c int
+
+statement error (0A000)
+UPDATE t SET c = 1
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ADD c int
+
+statement error (0A000)
+CREATE INDEX t_c ON t (c)
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ADD c int
+
+statement error (0A000)
+CREATE TABLE u (id int PRIMARY KEY, t int REFERENCES t)
+
+statement ok
+ROLLBACK
+
+# The other way round.
+statement ok
+BEGIN
+
+statement ok
+CREATE INDEX t_b ON t (b)
+
+statement error (0A000)
+ALTER TABLE t DROP b
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE u (id int PRIMARY KEY, t int REFERENCES t)
+
+statement error (0A000)
+ALTER TABLE t RENAME TO v
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement count 1
+INSERT INTO t VALUES (12, 1, 'x', 1)
+
+statement error (0A000)
+ALTER TABLE t ADD c int
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE u (id int PRIMARY KEY)
+
+statement error (0A000)
+ALTER TABLE u ADD c int
+
+statement ok
+ROLLBACK
+
+# Reading first is fine.
+statement ok
+BEGIN
+
+query I
+SELECT id FROM t
+----
+10
+
+statement ok
+ALTER TABLE t ADD c int DEFAULT 5
+
+statement ok
+COMMIT
+
+query IITTI
+SELECT * FROM t
+----
+10 1 x 1.00 5
+
+# Altered and dropped.
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t DROP c
+
+statement ok
+DROP TABLE t
+
+statement error (42P01)
+ALTER TABLE t ADD c int
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t RENAME TO w
+
+statement ok
+DROP TABLE w
+
+statement ok
+COMMIT
+
+statement error (42P01)
+SELECT * FROM t
+
+statement ok
+BEGIN READ ONLY
+
+statement error (25006)
+ALTER TABLE t ADD c int
+
+statement ok
+ROLLBACK

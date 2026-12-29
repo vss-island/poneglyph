@@ -15,20 +15,24 @@ use sqlparser::ast::Statement;
 use tokio::task::block_in_place;
 
 use super::addition::load_row;
-use super::catalog::{Catalog, Edition, NewIndex, Relation, Table, decode_row, encode_row};
+use super::catalog::{Catalog, Edition, NewIndex, Pending, Reference, Relation, Table, encode_row};
 use super::change::{self, Found, OwnRow, OwnRows, Step, Version};
 use super::error::{SqlError, code};
 use super::expr::Expr;
 use super::insert::{self, NewRow};
 use super::plan::{
-    self, Change, Conflict, DropKind, DropPlan, IndexPlan, Insert, MAX_CHANGED, NewReference,
-    NewUnique, OnConflict, OutputColumn, Plan, Returning, Select, SelectForUpdate, plan,
+    self, AlterPlan, Change, Conflict, DropKind, DropPlan, IndexPlan, Insert, MAX_CHANGED,
+    NewReference, NewUnique, OnConflict, OutputColumn, Plan, Returning, Select, SelectForUpdate,
+    plan,
 };
 use super::value::{Type, Value};
 use super::{Database, ledger_error, read_error, select};
 use crate::actor::now;
 use crate::numbers::{StepNumber, TableNumber, Time};
-use crate::types::{CommitReceipt, Error, Reject, RowKey, Transaction, Write};
+use crate::record::{Key, TABLES_SHARD};
+use crate::types::{
+    CommitReceipt, Error, Redefined, Reject, RowKey, Transaction, Version as TableVersion, Write,
+};
 use unique::{not_unique, values_of};
 
 /// How long an UPDATE or DELETE without BEGIN tries again when others change the same rows.
@@ -62,14 +66,15 @@ struct Open {
     /// Which of its own rows have the values of a `UNIQUE` constraint now, by the key of their entry. Until the
     /// commit, there can be several.
     holders: HashMap<RowKey, BTreeSet<RowKey>>,
-    /// A number for the tables that it has not dropped, see [`Catalog::without`]. 0 if it hasn't dropped any.
-    view: u64,
 }
 
 struct FixedRow {
     version: Time,
     source: Source,
 }
+
+/// The number of a table, and how often it was altered.
+type KnownTable = (TableNumber, TableVersion);
 
 enum Source {
     /// A row, with the values of all its columns.
@@ -78,14 +83,16 @@ enum Source {
     Table(String),
     /// The same for an index.
     Index(String),
-    /// Tables and indexes that are dropped.
-    Drop,
+    /// Tables and indexes that are dropped or altered.
+    Tables,
     /// The entry of a `UNIQUE` constraint.
     Unique {
         name: String,
         values: String,
         /// `ON CONFLICT` hasn't found it.
         was_free: bool,
+        /// The version of the constraint's index.
+        version: TableVersion,
     },
     /// A row that another one refers to.
     Referred {
@@ -102,7 +109,7 @@ impl Source {
             Self::Row(table, _) => &table.name,
             Self::Table(name) | Self::Index(name) | Self::Unique { name, .. } => name,
             Self::Referred { by: (table, _), .. } => &table.name,
-            Self::Drop => "",
+            Self::Tables => "",
         }
     }
 
@@ -110,7 +117,7 @@ impl Source {
         match self {
             Self::Row(table, values) => insert::describe_key(table, values),
             Self::Table(name) | Self::Index(name) => format!("\"{name}\""),
-            Self::Drop => "a table".into(),
+            Self::Tables => "a table".into(),
             Self::Unique { values, .. } => values.clone(),
             Self::Referred { row, .. } => row.clone(),
         }
@@ -130,7 +137,7 @@ pub(crate) struct Prepared {
     /// `None` if there was no statement in the text.
     plan: Option<Plan>,
     pub params: Vec<Type>,
-    /// To plan it again when a table has been dropped. `None` if it needs no tables.
+    /// To plan it again when a table has been dropped or altered. `None` if it needs no tables.
     statement: Option<Arc<Statement>>,
     /// The tables that `plan` is for.
     edition: Option<Edition>,
@@ -241,7 +248,6 @@ impl Open {
             fixed: BTreeMap::new(),
             expects_free: HashMap::new(),
             holders: HashMap::new(),
-            view: 0,
         }
     }
 }
@@ -349,14 +355,19 @@ impl Session {
         let mut catalog = self.catalog();
         let mut planned = statement.map(|s| plan(s, &catalog, &mut params));
         if let (Some(statement), Some(Err(e))) = (statement, &planned)
-            && e.code == code::NO_TABLE
-            && self.db.has_other_nodes
+            && self.may_be_old(e)
         {
-            // It may have been made on another node.
-            block_in_place(|| self.db.reload_catalog()).map_err(read_error)?;
-            params = types.to_vec();
-            catalog = self.catalog();
-            planned = Some(plan(statement, &catalog, &mut params));
+            // Another node may have made or altered the table.
+            let result = block_in_place(|| self.db.reload_catalog());
+            if e.code == code::NO_TABLE {
+                result.map_err(read_error)?;
+            }
+            let newer = self.catalog();
+            if newer.changes != catalog.changes {
+                params = types.to_vec();
+                catalog = newer;
+                planned = Some(plan(statement, &catalog, &mut params));
+            }
         }
         let ends = matches!(planned, Some(Ok(Plan::Commit | Plan::Rollback)) | None);
         if self.status() == Status::Failed && !ends {
@@ -380,10 +391,18 @@ impl Session {
         })
     }
 
-    /// All tables, without those that the transaction has dropped.
+    /// Whether a statement can have failed only because this node hasn't heard yet of what another one did to the
+    /// tables.
+    fn may_be_old(&self, e: &SqlError) -> bool {
+        // Those of a value, a constraint, and a name or type.
+        let classes = ["22", "23", "42"];
+        self.db.has_other_nodes && classes.iter().any(|class| e.code.starts_with(class))
+    }
+
+    /// All tables as the transaction sees them.
     fn catalog(&self) -> Arc<Catalog> {
         match &self.transaction {
-            Some(open) => open.catalog(&self.db),
+            Some(open) => open.own.catalog(&self.db),
             None => self.db.catalog(),
         }
     }
@@ -408,24 +427,42 @@ impl Session {
         let alone = self.transaction.is_none();
         let started = Instant::now();
         loop {
-            // It can be older than the last table that was dropped.
+            // It can be older than the last change of a table.
             let catalog = self.catalog();
             let newer = match prepared.edition {
-                Some(edition) if edition != catalog.edition => prepared.plan_again(&catalog)?,
-                _ => None,
+                Some(edition) if edition != catalog.edition => prepared.plan_again(&catalog),
+                _ => Ok(None),
             };
-            let result = self.run_plan(newer.as_deref().unwrap_or(plan), params);
-            let error = match result.await {
-                Err(e) if e.code == code::NO_TABLE => e,
+            let result = match newer {
+                Ok(newer) => {
+                    let plan = newer.as_deref().unwrap_or(plan);
+                    self.run_plan(plan, params).await
+                }
+                Err(e) => Err(e),
+            };
+            let error = match result {
+                // Somebody has dropped or altered one of the tables since.
+                Err(e) if e.code == code::NO_TABLE => {
+                    block_in_place(|| self.db.reload_catalog()).map_err(read_error)?;
+                    e
+                }
+                Err(e) if self.may_be_old(&e) => {
+                    let result = block_in_place(|| self.db.reload_catalog());
+                    if result.is_err() || self.db.catalog().edition == catalog.edition {
+                        return Err(e);
+                    }
+                    e
+                }
                 result => return result,
             };
-            // Somebody has dropped one of the tables since.
-            block_in_place(|| self.db.reload_catalog()).map_err(read_error)?;
             if !alone {
                 // It is either gone, or there is another one with its name.
                 prepared.plan_again(&self.catalog())?;
                 return Err(match plan {
-                    Plan::Drop(_) | Plan::CreateTable { .. } | Plan::CreateIndex(_) => error,
+                    Plan::Drop(_)
+                    | Plan::Alter(_)
+                    | Plan::CreateTable { .. }
+                    | Plan::CreateIndex(_) => error,
                     _ => tables_changed(),
                 });
             }
@@ -509,11 +546,22 @@ impl Session {
                 Ok(Outcome::Done("CREATE INDEX"))
             }
             Plan::Drop(drop) => {
-                self.drop_tables(drop).await?;
-                Ok(Outcome::Done(match drop.kind {
+                let tag = match drop.kind {
                     DropKind::Table => "DROP TABLE",
                     DropKind::Index => "DROP INDEX",
-                }))
+                };
+                self.change_tables(tag, |open, db| open.drop_tables(db, drop))
+                    .await?;
+                Ok(Outcome::Done(tag))
+            }
+            Plan::Alter(alter) => {
+                let tag = match alter {
+                    AlterPlan::Table { .. } => "ALTER TABLE",
+                    AlterPlan::RenameIndex { .. } => "ALTER INDEX",
+                };
+                self.change_tables(tag, |open, db| open.alter_table(db, alter))
+                    .await?;
+                Ok(Outcome::Done(tag))
             }
             Plan::Select(select) => {
                 for table in &select.tables {
@@ -572,8 +620,17 @@ impl Session {
         Ok(rows)
     }
 
+    /// Fails if the transaction has altered a table, because the shards can only use the old one until the commit.
+    fn check_not_altered(&self, table: &Table) -> Result<(), SqlError> {
+        match &self.transaction {
+            Some(open) => open.check_not_altered(table),
+            None => Ok(()),
+        }
+    }
+
     /// Whether the transaction can still read a table.
     fn check_readable(&self, table: &Table) -> Result<(), SqlError> {
+        self.check_not_altered(table)?;
         let open = self.transaction.as_ref();
         if open.is_none_or(|open| !open.written.contains(&table.number)) {
             return Ok(());
@@ -617,7 +674,7 @@ impl Session {
         }
         let alone = self.transaction.is_none();
         let open = self.transaction.get_or_insert_with(|| Open::new(true));
-        let catalog = open.catalog(&self.db);
+        let catalog = open.own.catalog(&self.db);
         if catalog.has(name) || open.creates(name) {
             if !if_not_exists {
                 return Err(table_exists(name));
@@ -694,7 +751,7 @@ impl Session {
             block_in_place(|| self.db.reload_catalog()).map_err(read_error)?;
         }
         let (table, number) = open.table(&self.db, &new.table)?;
-        let catalog = open.catalog(&self.db);
+        let catalog = open.own.catalog(&self.db);
         let is_taken = |name: &str| catalog.has(name) || open.creates(name);
         let (name, index) = new.resolve(&table, is_taken)?;
         if is_taken(&name) {
@@ -722,11 +779,13 @@ impl Session {
         Ok(())
     }
 
-    async fn drop_tables(&mut self, drop: &DropPlan) -> Result<(), SqlError> {
-        self.check_writable(match drop.kind {
-            DropKind::Table => "DROP TABLE",
-            DropKind::Index => "DROP INDEX",
-        })?;
+    /// Runs a statement that changes tables. `change` returns `false` if there is nothing to do.
+    async fn change_tables(
+        &mut self,
+        command: &str,
+        change: impl Fn(&mut Open, &Database) -> Result<bool, SqlError>,
+    ) -> Result<(), SqlError> {
+        self.check_writable(command)?;
         let alone = self.transaction.is_none();
         let started = Instant::now();
         loop {
@@ -735,18 +794,18 @@ impl Session {
             }
             let open = self.transaction.get_or_insert_with(|| Open::new(true));
             let first = open.writes.is_empty();
-            if !open.drop_tables(&self.db, drop)? {
+            if !change(open, &self.db)? {
                 if alone {
                     self.transaction = None;
                 }
                 return Ok(());
             }
-            // Like CREATE TABLE, because what comes next in a script is often that with the same name.
+            // Like CREATE TABLE, because what comes next in a script often needs it.
             if !open.implicit || !first {
                 return Ok(());
             }
             match self.commit().await {
-                // Somebody else has made or dropped a table meanwhile.
+                // Somebody else has changed a table meanwhile.
                 Err(e) if can_try_again(&e, started) => {
                     self.transaction = (!alone).then(|| Open::new(true));
                 }
@@ -757,6 +816,7 @@ impl Session {
 
     async fn insert(&mut self, insert: &Insert, params: &[Value]) -> Result<Outcome, SqlError> {
         self.check_writable("INSERT")?;
+        self.check_not_altered(&insert.table)?;
         let skips = match &insert.on_conflict {
             OnConflict::Fail => false,
             OnConflict::Skip(_) if insert.table.uniques().next().is_none() => true,
@@ -947,6 +1007,7 @@ impl Session {
         open.keep_fixed_rows()?;
         open.keep_unique_values()?;
         open.need_referred_rows(&self.db)?;
+        open.name_versions();
         if open.writes.is_empty() {
             return Ok(nothing);
         }
@@ -982,7 +1043,7 @@ impl Session {
                     ..
                 } => row_changed(values),
                 Source::Unique { name, values, .. } => not_unique(name, values),
-                Source::Referred { .. } | Source::Drop => unreachable!("it isn't new"),
+                Source::Referred { .. } | Source::Tables => unreachable!("it isn't new"),
             },
             Error::Rejected(Reject::Missing(index)) => match &sources[*index] {
                 Source::Referred { row, by } => row_missing(row, by),
@@ -993,13 +1054,13 @@ impl Session {
                 let _ = block_in_place(|| self.db.refresh_catalog());
                 row_changed(&sources[*index].describe())
             }
-            Error::Rejected(Reject::Dropped(_) | Reject::TablesChanged(_)) => {
+            Error::Rejected(Reject::Outdated(_) | Reject::TablesChanged(_)) => {
                 // If this fails, the next statement will notice.
                 let _ = block_in_place(|| self.db.reload_catalog());
                 match &e {
                     // Without BEGIN, the statement can look again whether there is one.
-                    Error::Rejected(Reject::Dropped(index))
-                        if implicit && !matches!(sources[*index], Source::Drop) =>
+                    Error::Rejected(Reject::Outdated(index))
+                        if implicit && !matches!(sources[*index], Source::Tables) =>
                     {
                         SqlError::no_table(sources[*index].table_name())
                     }
@@ -1022,8 +1083,9 @@ impl Session {
             true => block_in_place(|| unique::find_taken(&self.db, expects_free)).unwrap_or(e),
             false => e,
         });
-        let is_change =
-            |source: &Source| matches!(source, Source::Table(_) | Source::Index(_) | Source::Drop);
+        let is_change = |source: &Source| {
+            matches!(source, Source::Table(_) | Source::Index(_) | Source::Tables)
+        };
         if result.is_ok() && sources.iter().any(is_change) {
             // If this fails, the shard has stopped. The commit still counts, and the next
             // statement will notice.
@@ -1120,18 +1182,9 @@ impl Open {
         Ok(())
     }
 
-    /// All tables, without those that it has dropped.
-    fn catalog(&self, db: &Database) -> Arc<Catalog> {
-        let catalog = db.catalog();
-        match self.view {
-            0 => catalog,
-            view => Arc::new(catalog.without(self.own.dropped(), view)),
-        }
-    }
-
     /// Adds the writes that drop these. Returns `false` if there is nothing to drop.
     fn drop_tables(&mut self, db: &Database, drop: &DropPlan) -> Result<bool, SqlError> {
-        let catalog = self.catalog(db);
+        let catalog = self.own.catalog(db);
         let mut tables = BTreeMap::new();
         let mut numbers = BTreeSet::new();
         for name in &drop.names {
@@ -1178,69 +1231,150 @@ impl Open {
                 _ => unreachable!("one of them was found"),
             }
         }
+        let mut change = Pending::default();
         for name in tables.keys() {
-            let mut referrers = catalog.referrers(name);
-            let Some((other, reference)) =
-                referrers.find(|(other, _)| !tables.contains_key(&other.name))
-            else {
-                continue;
-            };
-            if drop.cascade {
-                let what = "DROP TABLE … CASCADE with a foreign key of another table";
-                return Err(SqlError::unsupported(what).hint(format!(
-                    "The table \"{}\" would keep its rows without the constraint \"{}\". Name both tables in \
-                     the DROP TABLE to drop both.",
-                    other.name, reference.name
-                )));
+            for (other, reference) in catalog.referrers(name) {
+                if tables.contains_key(&other.name) {
+                    continue;
+                }
+                if !drop.cascade {
+                    let message =
+                        format!("cannot drop table {name} because other objects depend on it");
+                    return Err(SqlError::new(code::NEEDED, message).hint(format!(
+                        "Constraint {} on table {} depends on it.",
+                        reference.name, other.name
+                    )));
+                }
+                // The other table only loses the constraint.
+                let mut other = Table::clone(other);
+                let is_left = |r: &Reference| !tables.contains_key(&r.table);
+                other.references.retain(is_left);
+                let new = (other.name.as_str().into(), other.encode());
+                change.redefined.insert(other.number, new);
             }
-            let message = format!("cannot drop table {name} because other objects depend on it");
-            return Err(SqlError::new(code::NEEDED, message).hint(format!(
-                "Constraint {} on table {} depends on it.",
-                reference.name, other.name
-            )));
         }
-        if numbers.is_empty() {
+        change.dropped = numbers;
+        self.change_tables(db, &catalog, change)
+    }
+
+    /// Adds the writes that alter a table. Returns `false` if nothing changes.
+    fn alter_table(&mut self, db: &Database, alter: &AlterPlan) -> Result<bool, SqlError> {
+        let (AlterPlan::Table { name, .. } | AlterPlan::RenameIndex { name, .. }) = alter;
+        if self.creates(name) {
+            let what = format!("altering \"{name}\" in the transaction that creates it");
+            return Err(SqlError::unsupported(what).hint("Alter it after the COMMIT."));
+        }
+        let catalog = self.own.catalog(db);
+        let now = self.started_at.clone();
+        match alter.resolve(&catalog, &|name| self.creates(name), &now)? {
+            Some(change) => self.change_tables(db, &catalog, change),
+            None => Ok(false),
+        }
+    }
+
+    /// See [`Session::check_not_altered`].
+    fn check_not_altered(&self, table: &Table) -> Result<(), SqlError> {
+        if !self.own.has_altered(table) {
+            return Ok(());
+        }
+        let what = format!("using \"{}\" in the transaction that alters it", table.name);
+        Err(SqlError::unsupported(what).hint("Use it after the COMMIT."))
+    }
+
+    /// Adds to what the transaction changes about tables. Returns `false` if this is nothing.
+    ///
+    /// `before` must be the catalog that it was worked out with. There may already be a newer one, and the commit has to
+    /// fail then.
+    fn change_tables(
+        &mut self,
+        db: &Database,
+        before: &Catalog,
+        new: Pending,
+    ) -> Result<bool, SqlError> {
+        if new.dropped.is_empty() && new.redefined.is_empty() {
             return Ok(false);
         }
         // The catalog doesn't have what this transaction makes, and no shard would notice.
+        let is_changed = |number: &TableNumber| {
+            new.dropped.contains(number) || new.redefined.contains_key(number)
+        };
         for write in &self.writes.writes {
             if let Write::CreateTable { name, needs, .. } = write
-                && needs.iter().any(|number| numbers.contains(number))
+                && needs.iter().any(|(number, _)| is_changed(number))
             {
-                let what =
-                    format!("dropping what \"{name}\" needs in the transaction that creates it");
-                return Err(SqlError::unsupported(what).hint("Drop it after the COMMIT."));
+                let what = format!(
+                    "dropping or altering what \"{name}\" needs in the transaction that creates it"
+                );
+                return Err(SqlError::unsupported(what).hint("Do it after the COMMIT."));
+            }
+        }
+        // The shards refuse rows for a definition that isn't there any more, whatever comes first in the transaction.
+        for source in self
+            .sources
+            .iter()
+            .chain(self.fixed.values().map(|f| &f.source))
+        {
+            if let Source::Row(table, _) = source
+                && new.redefined.contains_key(&table.number)
+            {
+                let what = format!("altering \"{}\" after using its rows", table.name);
+                return Err(
+                    SqlError::unsupported(format!("{what} in the same transaction"))
+                        .hint("Alter it before that, in a transaction of its own."),
+                );
             }
         }
         static VIEWS: AtomicU64 = AtomicU64::new(1);
-        self.view = VIEWS.fetch_add(1, Ordering::Relaxed);
-        self.own.drop_tables(numbers.iter().copied());
-        let mut is_first = true;
-        for write in &mut self.writes.writes {
-            if let Write::DropTables { numbers: all, .. } = write {
-                all.extend(&numbers);
-                is_first = false;
+        let view = VIEWS.fetch_add(1, Ordering::Relaxed);
+        let catalog = before.after(&new, view).map_err(ledger_error)?;
+        let mut pending = self.own.pending();
+        pending.redefined.extend(new.redefined);
+        pending.dropped.extend(new.dropped);
+        let dropped = &pending.dropped;
+        pending
+            .redefined
+            .retain(|number, _| !dropped.contains(number));
+
+        let changes = before.changes;
+        let writes = db.ledger.shard_count().shards().map(|shard| {
+            let redefined = pending.redefined.iter().map(|(number, new)| {
+                // Only this shard has the list of tables.
+                let (name, definition) = match shard == TABLES_SHARD {
+                    true => new.clone(),
+                    false => ("".into(), [].into()),
+                };
+                Redefined {
+                    number: *number,
+                    name,
+                    definition,
+                }
+            });
+            Write::ChangeTables {
+                shard,
+                dropped: pending.dropped.iter().copied().collect(),
+                redefined: redefined.collect(),
+                changes,
             }
+        });
+        let mut writes = writes.collect::<Vec<_>>().into_iter();
+        let earlier = self.writes.writes.iter_mut();
+        for write in earlier.filter(|write| matches!(write, Write::ChangeTables { .. })) {
+            *write = writes.next().expect("there is one for each shard");
         }
-        if is_first {
-            for shard in db.ledger.shard_count().shards() {
-                self.writes.writes.push(Write::DropTables {
-                    shard,
-                    numbers: numbers.iter().copied().collect(),
-                    changes: catalog.changes,
-                });
-                self.sources.push(Source::Drop);
-            }
+        for write in writes {
+            self.writes.writes.push(write);
+            self.sources.push(Source::Tables);
         }
+        self.own.change_tables(pending, Arc::new(catalog));
         Ok(true)
     }
 
-    /// A table that a new one refers to, and its number, unless it is new as well.
+    /// A table that a new one refers to, with its number and version, unless it is new as well.
     fn table(
         &mut self,
         db: &Database,
         name: &str,
-    ) -> Result<(Arc<Table>, Option<TableNumber>), SqlError> {
+    ) -> Result<(Arc<Table>, Option<KnownTable>), SqlError> {
         for (index, write) in self.writes.writes.iter().enumerate() {
             if let Write::CreateTable {
                 name: new,
@@ -1260,27 +1394,43 @@ impl Open {
             }
         }
         // The caller has loaded the newest catalog.
-        match self.catalog(db).find(None, name)? {
+        match self.own.catalog(db).find(None, name)? {
             Relation::Table(table) => {
-                let number = table.number;
-                Ok((table, Some(number)))
+                self.check_not_altered(&table)?;
+                let known = (table.number, table.version);
+                Ok((table, Some(known)))
             }
             Relation::Schema(_) => unreachable!("those have a schema"),
         }
     }
 
+    /// Tells the shards which definitions its rows are for.
+    fn name_versions(&mut self) {
+        for (write, source) in self.writes.writes.iter().zip(&self.sources) {
+            let version = match source {
+                Source::Row(table, _) => table.version,
+                Source::Unique { version, .. } => *version,
+                _ => continue,
+            };
+            let Key::Row(key) = write.key() else { continue };
+            // If the transaction has used two, one of them is outdated.
+            let known = self.writes.versions.entry(key.table).or_insert(version);
+            *known = version.min(*known);
+        }
+    }
+
     /// Makes the commit depend on the rows that new values of foreign keys refer to.
     fn need_referred_rows(&mut self, db: &Database) -> Result<(), SqlError> {
-        let catalog = self.catalog(db);
+        let catalog = self.own.catalog(db);
         let mut needed = BTreeMap::new();
         for (write, source) in self.writes.writes.iter().zip(&self.sources) {
             let (Source::Row(table, _), Some(row)) = (source, new_row(write)) else {
                 continue;
             };
-            if table.references.is_empty() || self.own.dropped().contains(&table.number) {
+            if table.references.is_empty() || self.own.has_dropped(table) {
                 continue;
             }
-            let values = decode_row(row, table.columns.len()).expect("it was just encoded");
+            let values = table.decode_row(row).expect("it was just encoded");
             for reference in &table.references {
                 let other = catalog.table(&reference.table);
                 // Then this table is gone as well.
@@ -1330,9 +1480,9 @@ impl Open {
             (until, catalog) = db.time_and_catalog().map_err(read_error)?;
             let keys: Vec<_> = deleted.into_iter().map(|(_, values)| values).collect();
             for (referrer, reference) in catalog.referrers(&table.name) {
-                if self.own.dropped().contains(&referrer.number) {
+                let Some((name, constraint)) = self.own.still_refers(referrer, reference) else {
                     continue;
-                }
+                };
                 let columns = (referrer, &*reference.columns);
                 let found = select::find_referrer(db, columns, (table, &keys), &self.own)?;
                 if let Some(key) = found {
@@ -1343,8 +1493,8 @@ impl Open {
                     let message = format!(
                         "update or delete on table \"{}\" violates foreign key constraint \"{}\" on table \"{}\", which refers to {}",
                         table.name,
-                        reference.name,
-                        referrer.name,
+                        constraint,
+                        name,
                         insert::describe_key(table, &row)
                     );
                     return Err(SqlError::new(code::REFERENCE, message));
@@ -1760,7 +1910,7 @@ fn new_row(write: &Write) -> Option<&[u8]> {
         Write::Unchanged { .. }
         | Write::Exists { .. }
         | Write::CreateTable { .. }
-        | Write::DropTables { .. }
+        | Write::ChangeTables { .. }
         | Write::BuildIndex { .. } => None,
     }
 }
@@ -1773,7 +1923,7 @@ fn article(what: &str) -> String {
 }
 
 fn tables_changed() -> SqlError {
-    let message = "a table was made or dropped meanwhile";
+    let message = "a table was made, altered or dropped meanwhile";
     SqlError::new(code::SERIALIZATION, message)
         .hint("Nothing was written. Run the whole transaction again.")
 }

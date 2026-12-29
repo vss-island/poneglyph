@@ -1,5 +1,6 @@
 //! The conditions of `CHECK`.
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use sqlparser::ast::{self, Expr as Ast, Ident};
@@ -11,12 +12,13 @@ use crate::sql::catalog::{Check, Table};
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::{Expr, Function};
 
-/// Resolves the `CHECK`s of a new table, and gives names to those without one.
+/// Resolves new `CHECK`s of a table, and gives names to those without one. Returns them with those that it has
+/// already.
 pub(super) fn plan_checks(
     table: &Arc<Table>,
     constraints: &[(Option<&Ident>, &ast::CheckConstraint)],
 ) -> Result<Vec<Check>, SqlError> {
-    let mut checks: Vec<Check> = Vec::new();
+    let mut checks = table.checks.clone();
     for (name, constraint) in constraints {
         if constraint.no_inherit || constraint.enforced.is_some() {
             return Err(unsupported_constraint(*constraint));
@@ -95,6 +97,39 @@ fn short_name(table: &str, column: Option<&str>, label: &str) -> String {
 pub(crate) fn check_condition(table: &Arc<Table>, sql: &str) -> Result<Expr, SqlError> {
     let condition = parse_expression(sql)?;
     bind_check(table, &condition)
+}
+
+/// The text of a condition after a column or its table got another name.
+pub(super) fn renamed_condition(
+    sql: &str,
+    column: Option<(&str, &str)>,
+    table: Option<&str>,
+) -> Result<String, SqlError> {
+    let mut condition = parse_expression(sql)?;
+    let new = |name: &str| Ident::with_quote('"', name);
+    let rename = |ident: &mut Ident| {
+        if let Some((from, to)) = column
+            && name_of(ident) == from
+        {
+            *ident = new(to);
+        }
+    };
+    let _ = ast::visit_expressions_mut(&mut condition, |e| {
+        match e {
+            Ast::Identifier(name) => rename(name),
+            Ast::CompoundIdentifier(names) => {
+                if let [.., of, name] = &mut names[..] {
+                    rename(name);
+                    if let Some(table) = table {
+                        *of = new(table);
+                    }
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    Ok(condition.to_string())
 }
 
 fn bind_check(table: &Arc<Table>, condition: &Ast) -> Result<Expr, SqlError> {

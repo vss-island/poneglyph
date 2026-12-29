@@ -57,7 +57,7 @@ impl<S: Deref<Target = Select>> Part<S> {
         stored: &[u8],
         posted_at: Option<Time>,
     ) -> Result<Progress, SqlError> {
-        let row = decode_row(stored, table.columns.len()).ok_or_else(|| {
+        let row = table.decode_row(stored).ok_or_else(|| {
             let message = format!("a stored row of \"{}\" can't be read", table.name);
             SqlError::new(code::CORRUPT, message)
         })?;

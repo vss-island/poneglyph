@@ -1,6 +1,6 @@
 //! What tables exist, their columns, and how their rows are stored.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use bigdecimal::{BigDecimal, RoundingMode};
@@ -12,7 +12,8 @@ use super::expr::Expr;
 use super::plan;
 use super::value::{Type, Value, out_of_range};
 use crate::numbers::{RowPlace, TableNumber, Time};
-use crate::types::RowKey;
+use crate::state;
+use crate::types::{Error, RowKey, Version};
 
 /// Whatever a query can read from.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -27,7 +28,10 @@ pub(crate) enum Relation {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Table {
     pub number: TableNumber,
+    /// How often it was redefined. A shard that knows a later version refuses to use this one.
+    pub version: Version,
     pub name: String,
+    /// Also those that were dropped, because the rows still have them.
     pub columns: Vec<Column>,
     /// The columns of the primary key.
     pub key: Vec<usize>,
@@ -81,15 +85,22 @@ impl TableIndex {
 }
 
 impl Unique {
-    fn new(name: &str, number: TableNumber, table: &Table, columns: &[usize]) -> Self {
+    fn new(
+        name: &str,
+        (number, version): (TableNumber, Version),
+        table: &Table,
+        columns: &[usize],
+    ) -> Self {
         let all = columns.iter().chain(&table.key).map(|index| Column {
             default: None,
             not_null: true,
+            missing: None,
             ..table.columns[*index].clone()
         });
         let key: Vec<_> = (0..columns.len()).collect();
         let entries = Table {
             number,
+            version,
             name: table.name.clone(),
             columns: all.collect(),
             placed_by: Some(key.clone()),
@@ -118,20 +129,29 @@ pub(crate) struct NewIndex {
 /// An entry in the list of tables.
 pub(crate) enum Listing {
     Table(Table),
-    Index(TableNumber, String, NewIndex),
+    Index((TableNumber, Version), String, NewIndex),
 }
 
 impl Listing {
-    pub fn decode(number: TableNumber, name: &str, definition: &[u8]) -> Option<Self> {
+    pub fn decode(
+        number: TableNumber,
+        redefined: Version,
+        name: &str,
+        definition: &[u8],
+    ) -> Option<Self> {
         let version = Value::load(&mut &*definition)?;
         let is_index = [INDEX_VERSION, UNIQUE_VERSION].contains(&match version {
             Value::Int(version) => version,
             _ => return None,
         });
         Some(if is_index {
-            Self::Index(number, name.into(), NewIndex::decode(definition)?)
+            let index = NewIndex::decode(definition)?;
+            Self::Index((number, redefined), name.into(), index)
         } else {
-            Self::Table(Table::decode(number, name, definition)?)
+            Self::Table(Table {
+                version: redefined,
+                ..Table::decode(number, name, definition)?
+            })
         })
     }
 }
@@ -225,7 +245,12 @@ pub(crate) struct Column {
     pub limit: Limit,
     pub not_null: bool,
     pub default: Option<Default>,
+    /// If the column was added to the table later, the value of the rows that were there before.
+    pub missing: Option<Value>,
 }
+
+/// The name of all dropped columns. No other name can have such a character.
+const DROPPED: &str = "\0dropped";
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Limit {
@@ -252,7 +277,21 @@ impl Column {
             limit: Limit::None,
             not_null: true,
             default: None,
+            missing: None,
         }
+    }
+
+    /// Makes this a column that nobody can see any more. New rows have a null there.
+    pub fn drop(&mut self) {
+        self.name = DROPPED.into();
+        self.not_null = false;
+        self.default = None;
+        // So that a value of any type can stay.
+        self.limit = Limit::None;
+    }
+
+    pub fn is_dropped(&self) -> bool {
+        self.name == DROPPED
     }
 
     /// Applies the limits of the column to a value of its type.
@@ -317,7 +356,8 @@ impl Relation {
     }
 
     pub fn column(&self, name: &str) -> Option<usize> {
-        self.columns().iter().position(|c| c.name == name)
+        let mut columns = self.columns().iter();
+        columns.position(|c| c.name == name && !c.is_dropped())
     }
 }
 
@@ -334,7 +374,8 @@ impl SchemaTable {
 
 impl Table {
     pub fn column(&self, name: &str) -> Option<usize> {
-        self.columns.iter().position(|c| c.name == name)
+        let mut columns = self.visible_columns();
+        Some(columns.find(|(_, c)| c.name == name)?.0)
     }
 
     /// A table with so many whole numbers in each row.
@@ -343,6 +384,7 @@ impl Table {
         let column = |i| Column::new(&format!("c{i}"), Type::Int8);
         Self {
             number,
+            version: 0,
             name: "test".into(),
             columns: (0..columns).map(column).collect(),
             key: Vec::new(),
@@ -351,6 +393,25 @@ impl Table {
             references: Vec::new(),
             indexes: Vec::new(),
         }
+    }
+
+    /// The columns that were not dropped, with their positions.
+    pub fn visible_columns(&self) -> impl Iterator<Item = (usize, &Column)> {
+        let columns = self.columns.iter().enumerate();
+        columns.filter(|(_, column)| !column.is_dropped())
+    }
+
+    /// Reads a stored row, which can be from before some of the columns were added. `None` if it isn't one of this
+    /// table.
+    pub fn decode_row(&self, mut bytes: &[u8]) -> Option<Vec<Value>> {
+        let mut row = Vec::with_capacity(self.columns.len());
+        for column in &self.columns {
+            row.push(match &column.missing {
+                Some(value) if bytes.is_empty() => value.clone(),
+                _ => Value::load(&mut bytes)?,
+            });
+        }
+        bytes.is_empty().then_some(row)
     }
 
     /// Whether a new value of this column means more than a new row at the same place.
@@ -463,6 +524,7 @@ impl Table {
         let mut out = Vec::new();
         let mut put = |value: Value| value.store(&mut out);
         let version = match &self.placed_by {
+            Some(_) if self.columns.iter().any(|c| c.missing.is_some()) => 7,
             None => 1, // Nobody makes such tables any more, so they have none of the rest.
             Some(_) if !self.references.is_empty() => 4,
             Some(_) if !self.checks.is_empty() => 3,
@@ -507,7 +569,7 @@ impl Table {
                 put(Value::Text(check.sql.clone()));
             }
         }
-        if version == 4 {
+        if version >= 4 {
             put(Value::Int(self.references.len() as i64));
             for reference in &self.references {
                 put(Value::Text(reference.name.clone()));
@@ -516,6 +578,12 @@ impl Table {
                 for index in &reference.columns {
                     put(Value::Int(*index as i64));
                 }
+            }
+        }
+        if version == 7 {
+            for column in &self.columns {
+                put(Value::Bool(column.missing.is_some()));
+                put(column.missing.clone().unwrap_or(Value::Null));
             }
         }
         out.into()
@@ -530,7 +598,7 @@ impl Table {
             }
         }
         let version = int(input)?;
-        if !matches!(version, 1..=4) {
+        if !matches!(version, 1..=4 | 7) {
             return None;
         }
         let mut columns = Vec::new();
@@ -563,6 +631,7 @@ impl Table {
                 limit,
                 not_null,
                 default,
+                missing: None,
             });
         }
         let positions = |input: &mut &[u8]| {
@@ -589,7 +658,7 @@ impl Table {
             }
         }
         let mut references = Vec::new();
-        if version == 4 {
+        if version >= 4 {
             for _ in 0..int(input)? {
                 let (Value::Text(name), Value::Text(table)) =
                     (Value::load(input)?, Value::load(input)?)
@@ -604,6 +673,13 @@ impl Table {
                 });
             }
         }
+        if version == 7 {
+            for column in &mut columns {
+                let has_value = Value::load(input)? == Value::Bool(true);
+                let value = Value::load(input)?;
+                column.missing = has_value.then_some(value);
+            }
+        }
         let valid = input.is_empty()
             && placed_by
                 .as_ref()
@@ -613,6 +689,7 @@ impl Table {
         }
         let mut table = Arc::new(Self {
             number,
+            version: 0,
             name: name.into(),
             columns,
             key,
@@ -653,6 +730,7 @@ pub(crate) fn encode_row(values: &[Value]) -> Arc<[u8]> {
     out.into()
 }
 
+#[cfg(test)]
 pub(crate) fn decode_row(mut bytes: &[u8], columns: usize) -> Option<Vec<Value>> {
     let row = (0..columns).map(|_| Value::load(&mut bytes)).collect();
     if bytes.is_empty() { row } else { None }
@@ -661,6 +739,8 @@ pub(crate) fn decode_row(mut bytes: &[u8], columns: usize) -> Option<Vec<Value>>
 /// All tables and indexes at one moment.
 #[derive(Clone, Debug)]
 pub(crate) struct Catalog {
+    /// What shard 0 has said. Empty in some tests.
+    list: Arc<[state::Table]>,
     tables: HashMap<String, Arc<Table>>,
     /// The names of all indexes, with those of their tables.
     indexes: HashMap<String, (String, TableNumber)>,
@@ -675,12 +755,20 @@ pub(crate) struct Catalog {
     pub as_of: Time,
 }
 
-/// Two catalogs with the same one lack the same tables. So what was planned with one is still right with the other.
+/// What a transaction will change about the tables.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Pending {
+    pub dropped: BTreeSet<TableNumber>,
+    /// The new names and definitions.
+    pub redefined: BTreeMap<TableNumber, (Arc<str>, Arc<[u8]>)>,
+}
+
+/// Two catalogs with the same one only differ in tables that are new. So what was planned with one is still right with the other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Edition {
-    /// The number of tables that were dropped.
-    dropped: u64,
-    /// Not 0 if a transaction is about to drop more.
+    /// Counts whatever was dropped or redefined.
+    changes: u64,
+    /// Not 0 if a transaction is about to change more.
     view: u64,
 }
 
@@ -693,8 +781,11 @@ impl Catalog {
         as_of: Time,
     ) -> Option<Self> {
         let listings: Vec<_> = listings.into_iter().collect();
-        // Each one was made, and the others were made and dropped.
-        let dropped = (changes - listings.len() as u64) / 2;
+        // Each one was made. What others were made doesn't matter, because they are gone.
+        let edition = Edition {
+            changes: changes - listings.len() as u64,
+            view: 0,
+        };
         let mut tables = HashMap::new();
         let mut indexes = HashMap::new();
         for listing in listings {
@@ -709,17 +800,18 @@ impl Catalog {
                         is_unique,
                     } = index;
                     let of = tables.get_mut(&table)?;
-                    if columns.iter().any(|index| *index >= of.columns.len()) {
+                    let is_there = |i: &usize| of.columns.get(*i).is_some_and(|c| !c.is_dropped());
+                    if !columns.iter().all(is_there) {
                         return None;
                     }
                     let unique =
                         is_unique.then(|| Arc::new(Unique::new(&name, number, of, &columns)));
                     of.indexes.push(TableIndex {
-                        number,
+                        number: number.0,
                         columns,
                         unique,
                     });
-                    indexes.insert(name, (table, number));
+                    indexes.insert(name, (table, number.0));
                 }
             }
         }
@@ -733,7 +825,8 @@ impl Catalog {
             tables,
             indexes,
             changes,
-            edition: Edition { dropped, view: 0 },
+            edition,
+            list: [].into(),
             as_of,
             schema_tables: Arc::new(SchemaTable::new(
                 Listed::Tables,
@@ -761,22 +854,44 @@ impl Catalog {
         })
     }
 
-    /// The same without some tables and indexes. `view` must be a number that is only used for these.
-    pub fn without(&self, dropped: &HashSet<TableNumber>, view: u64) -> Self {
-        let mut new = self.clone();
-        new.edition.view = view;
-        new.tables
-            .retain(|_, table| !dropped.contains(&table.number));
-        for table in new.tables.values_mut() {
-            if table.indexes.iter().any(|i| dropped.contains(&i.number)) {
-                let table = Arc::make_mut(table);
-                table.indexes.retain(|i| !dropped.contains(&i.number));
+    /// Reads the list of tables. `None` if it is damaged or from a later version.
+    pub fn load(list: Vec<state::Table>, as_of: Time) -> Result<Self, Error> {
+        let numbered = (0..).map(TableNumber::new).zip(&list);
+        let live = numbered.filter(|(_, table)| !table.is_dropped());
+        let listings = live.map(|(number, t)| {
+            let listing = Listing::decode(number, t.version, &t.name, &t.definition);
+            listing.ok_or_else(|| Error::UnknownTableFormat(t.name.to_string()))
+        });
+        let listings = listings.collect::<Result<Vec<_>, _>>()?;
+        let catalog = Self::of(listings, state::changes(&list), as_of);
+        let catalog = catalog.ok_or_else(|| Error::UnknownTableFormat("of an index".into()))?;
+        Ok(Self {
+            list: list.into(),
+            ..catalog
+        })
+    }
+
+    /// The same after some changes. `view` must be a number that is only used for these.
+    pub fn after(&self, pending: &Pending, view: u64) -> Result<Self, Error> {
+        let mut list = self.list.to_vec();
+        for (number, (name, definition)) in &pending.redefined {
+            let table = &mut list[number.get() as usize];
+            if table.is_dropped() {
+                continue; // By somebody else, so the commit will fail.
             }
+            table.name = name.clone();
+            table.definition = definition.clone();
+            table.version += 1;
         }
-        new.indexes
-            .retain(|_, (_, number)| !dropped.contains(number));
-        new.referrers = referrers(&new.tables);
-        new
+        for number in &pending.dropped {
+            let table = &mut list[number.get() as usize];
+            table.name = "".into();
+            table.definition = [].into();
+        }
+        let mut new = Self::load(list, self.as_of)?;
+        new.changes = self.changes;
+        new.edition.view = view;
+        Ok(new)
     }
 
     /// A table as it is now, or `None` if it was dropped.
@@ -799,6 +914,16 @@ impl Catalog {
         let table = self.table(table)?;
         let index = table.indexes.iter().find(|i| i.number == *number)?;
         Some((table, index))
+    }
+
+    /// The indexes of a table, with their names.
+    pub fn indexes_of(&self, table: &Table) -> Vec<(String, TableIndex)> {
+        let indexes = table.indexes.iter().filter_map(|index| {
+            let mut names = self.indexes.iter();
+            let (name, _) = names.find(|(_, (_, number))| *number == index.number)?;
+            Some((name.clone(), index.clone()))
+        });
+        indexes.collect()
     }
 
     /// The tables that refer to this one, with their references to it.
@@ -836,15 +961,10 @@ impl Catalog {
         })
     }
 
-    /// The rows of a table about all tables, except for some.
-    pub fn schema_rows(
-        &self,
-        table: &SchemaTable,
-        except: &HashSet<TableNumber>,
-    ) -> Vec<Vec<Value>> {
+    /// The rows of a table about all tables.
+    pub fn schema_rows(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
         let text = |s: &str| Value::Text(s.into());
         let mut tables: Vec<_> = self.tables.values().collect();
-        tables.retain(|table| !except.contains(&table.number));
         tables.sort_by(|a, b| a.name.cmp(&b.name));
         let mut rows = Vec::new();
         for listed in tables {
@@ -854,7 +974,7 @@ impl Catalog {
                     rows.push(start.into_iter().chain([text("BASE TABLE")]).collect());
                 }
                 Listed::Columns => {
-                    for (i, c) in listed.columns.iter().enumerate() {
+                    for (i, c) in listed.visible_columns() {
                         let nullable = text(if c.not_null { "NO" } else { "YES" });
                         let rest = [
                             text(&c.name),
@@ -903,6 +1023,7 @@ mod tests {
         ];
         let mut table = Table {
             number: TableNumber::new(3),
+            version: 0,
             name: "orders".into(),
             columns: columns.map(|(name, ty)| Column::new(name, ty)).into(),
             key: vec![0],
@@ -926,11 +1047,11 @@ mod tests {
                 is_unique,
             };
             let bytes = index.encode();
-            let listing = Listing::decode(number, "i", &bytes);
+            let listing = Listing::decode(number, 4, "i", &bytes);
             assert!(matches!(&listing, Some(Listing::Index(n, name, found))
-            if *n == number && name == "i" && *found == index));
+            if *n == (number, 4) && name == "i" && *found == index));
             for len in 0..bytes.len() {
-                assert!(Listing::decode(number, "i", &bytes[..len]).is_none());
+                assert!(Listing::decode(number, 0, "i", &bytes[..len]).is_none());
             }
             let catalog = |columns: &[usize]| {
                 let index = NewIndex {
@@ -939,7 +1060,7 @@ mod tests {
                 };
                 let listings = [
                     Listing::Table(orders()),
-                    Listing::Index(number, "i".into(), index),
+                    Listing::Index((number, 0), "i".into(), index),
                 ];
                 Catalog::of(listings, 2, Time::ZERO)
             };
@@ -949,7 +1070,7 @@ mod tests {
             assert!(found.has("i") && found.table("i").is_none() && found.changes == 2);
             assert!(catalog(&[5]).is_none());
             assert_eq!(index.unique.is_some(), is_unique);
-            let alone = Listing::Index(number, "i".into(), index_of_nothing());
+            let alone = Listing::Index((number, 0), "i".into(), index_of_nothing());
             assert!(Catalog::of([alone], 1, Time::ZERO).is_none());
         }
     }
@@ -1030,6 +1151,38 @@ mod tests {
     }
 
     /// The mapping is part of the storage format, so these results must never change.
+    #[test]
+    fn rows_from_before_a_column_was_added_can_be_read() {
+        let mut table = orders();
+        table.placed_by = Some(vec![0]);
+        let old = vec![Value::Int(1); table.columns.len()];
+        let bytes = encode_row(&old);
+        assert_eq!(table.decode_row(&bytes), Some(old.clone()));
+        for (name, missing) in [("a", Value::Null), ("b", Value::Int(7))] {
+            table.columns.push(Column {
+                missing: Some(missing),
+                ..Column::new(name, Type::Int8)
+            });
+        }
+        let last = table.columns.len() - 1;
+        for _ in 0..2 {
+            let row = table.decode_row(&bytes).unwrap();
+            assert_eq!(row[..last - 1], old);
+            assert_eq!(row[last - 1..], [Value::Null, Value::Int(7)]);
+            // One that lacks a column which every row has is damaged.
+            assert_eq!(table.decode_row(&encode_row(&old[1..])), None);
+            let bytes = table.encode();
+            let read = Table::decode(table.number, &table.name, &bytes);
+            assert_eq!(read.as_ref(), Some(&table));
+            for len in 0..bytes.len() {
+                let part = Table::decode(table.number, &table.name, &bytes[..len]);
+                assert_eq!(part, None);
+            }
+            table.columns[last - 1].drop();
+            assert_eq!(table.column("a"), None);
+        }
+    }
+
     #[test]
     fn the_place_of_a_row_is_fixed() {
         let mut table = orders();

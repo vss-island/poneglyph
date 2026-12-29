@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::numbers::{AttemptNumber, RowPlace, ShardCount, TableNumber, Time};
 use crate::sql::addition::Addition;
 use crate::sql::value::Value;
-use crate::types::{RowKey, ShardId, Write};
+use crate::types::{Redefined, RowKey, ShardId, Write};
 
 /// Names one try at a transaction across shards: the coordinating shard, and a number that this shard
 /// never uses twice, not even after a crash (see [`Record::Attempts`]). A refused transaction that is
@@ -26,7 +26,7 @@ pub(crate) enum Key {
     /// An index on one shard.
     Index(ShardId, TableNumber),
     /// Everything that a transaction drops on one shard. So only one at a time can do that.
-    Drop(ShardId),
+    Tables(ShardId),
 }
 
 /// The shard that keeps the table definitions.
@@ -44,7 +44,7 @@ impl Key {
         match self {
             Self::Row(key) => key.shard(shard_count),
             Self::Table(_) => TABLES_SHARD,
-            Self::Index(shard, _) | Self::Drop(shard) => *shard,
+            Self::Index(shard, _) | Self::Tables(shard) => *shard,
         }
     }
 }
@@ -82,11 +82,13 @@ pub(crate) enum LoggedWrite {
         index: TableNumber,
         table: TableNumber,
         columns: Arc<[u16]>,
+        missing: Arc<[u8]>,
     },
-    /// See [`Write::DropTables`].
-    DropTables {
+    /// See [`Write::ChangeTables`].
+    ChangeTables {
         shard: ShardId,
-        numbers: Vec<TableNumber>,
+        dropped: Vec<TableNumber>,
+        redefined: Vec<Redefined>,
     },
 }
 
@@ -100,7 +102,7 @@ impl Write {
             | Self::Exists { key } => Key::Row(key.clone()),
             Self::CreateTable { name, .. } => Key::Table(name.clone()),
             Self::BuildIndex { shard, index, .. } => Key::Index(*shard, *index),
-            Self::DropTables { shard, .. } => Key::Drop(*shard),
+            Self::ChangeTables { shard, .. } => Key::Tables(*shard),
         }
     }
 
@@ -127,8 +129,12 @@ impl Write {
             Self::CreateTable {
                 name, definition, ..
             } => len_of_table(name, definition),
-            Self::BuildIndex { columns, .. } => 13 + 2 * columns.len(),
-            Self::DropTables { numbers, .. } => 7 + 4 * numbers.len(),
+            Self::BuildIndex {
+                columns, missing, ..
+            } => len_of_index(columns, missing),
+            Self::ChangeTables {
+                dropped, redefined, ..
+            } => len_of_changes(dropped, redefined),
         }
     }
 }
@@ -143,7 +149,7 @@ impl LoggedWrite {
             | Self::Exists { key } => Key::Row(key.clone()),
             Self::CreateTable { name, .. } => Key::Table(name.clone()),
             Self::BuildIndex { shard, index, .. } => Key::Index(*shard, *index),
-            Self::DropTables { shard, .. } => Key::Drop(*shard),
+            Self::ChangeTables { shard, .. } => Key::Tables(*shard),
         }
     }
 
@@ -166,10 +172,29 @@ impl LoggedWrite {
             Self::Unchanged { key, .. } => len_of_unchanged(key),
             Self::Exists { key } => len_of_exists(key),
             Self::CreateTable { name, definition } => len_of_table(name, definition),
-            Self::BuildIndex { columns, .. } => 13 + 2 * columns.len(),
-            Self::DropTables { numbers, .. } => 7 + 4 * numbers.len(),
+            Self::BuildIndex {
+                columns, missing, ..
+            } => len_of_index(columns, missing),
+            Self::ChangeTables {
+                dropped, redefined, ..
+            } => len_of_changes(dropped, redefined),
         }
     }
+}
+
+fn len_of_index(columns: &[u16], missing: &[u8]) -> usize {
+    let missing = match missing.len() {
+        0 => 0,
+        len => 4 + len,
+    };
+    13 + 2 * columns.len() + missing
+}
+
+fn len_of_changes(dropped: &[TableNumber], redefined: &[Redefined]) -> usize {
+    let tables = redefined.iter();
+    let tables = tables.map(|t| 12 + t.name.len() + t.definition.len());
+    let count = if redefined.is_empty() { 0 } else { 4 };
+    7 + 4 * dropped.len() + count + tables.sum::<usize>()
 }
 
 fn len_of_insert(key: &RowKey, value: &[u8]) -> usize {
@@ -492,15 +517,28 @@ pub(crate) fn put_writes(out: &mut Vec<u8>, writes: &[LoggedWrite]) {
                 index,
                 table,
                 columns,
+                missing,
             } => {
                 out.push(9);
                 out.extend(shard.0.to_le_bytes());
-                put_index(out, *index, *table, columns);
+                put_index(out, *index, *table, columns, missing);
             }
-            LoggedWrite::DropTables { shard, numbers } => {
-                out.push(10);
+            LoggedWrite::ChangeTables {
+                shard,
+                dropped,
+                redefined,
+            } => {
+                out.push(if redefined.is_empty() { 10 } else { 11 });
                 out.extend(shard.0.to_le_bytes());
-                put_numbers(out, numbers.iter().copied());
+                put_numbers(out, dropped.iter().copied());
+                if !redefined.is_empty() {
+                    out.extend((redefined.len() as u32).to_le_bytes());
+                }
+                for table in redefined {
+                    out.extend(table.number.to_le_bytes());
+                    put_bytes(out, table.name.as_bytes());
+                    put_bytes(out, &table.definition);
+                }
             }
             LoggedWrite::ChangeRow {
                 key,
@@ -566,22 +604,39 @@ pub(crate) fn take_writes(input: &mut &[u8]) -> Option<Vec<LoggedWrite>> {
             },
             [9] => {
                 let shard = ShardId(u16::from_le_bytes(take(input)?));
-                let (index, table, columns) = take_index(input)?;
+                let (index, table, columns, missing) = take_index(input)?;
                 LoggedWrite::BuildIndex {
                     shard,
                     index,
                     table,
                     columns,
+                    missing,
                 }
             }
-            [10] => LoggedWrite::DropTables {
+            [kind @ (10 | 11)] => LoggedWrite::ChangeTables {
                 shard: ShardId(u16::from_le_bytes(take(input)?)),
-                numbers: take_numbers(input)?,
+                dropped: take_numbers(input)?,
+                redefined: match kind {
+                    10 => Vec::new(),
+                    _ => take_redefined(input)?,
+                },
             },
             _ => return None,
         });
     }
     Some(writes)
+}
+
+fn take_redefined(input: &mut &[u8]) -> Option<Vec<Redefined>> {
+    let count = u32::from_le_bytes(take(input)?);
+    let tables = (0..count).map(|_| {
+        Some(Redefined {
+            number: TableNumber::from_le_bytes(take(input)?),
+            name: std::str::from_utf8(take_bytes(input)?).ok()?.into(),
+            definition: take_bytes(input)?.into(),
+        })
+    });
+    tables.collect()
 }
 
 pub(crate) fn put_numbers(out: &mut Vec<u8>, numbers: impl ExactSizeIterator<Item = TableNumber>) {
@@ -595,24 +650,40 @@ pub(crate) fn take_numbers(input: &mut &[u8]) -> Option<Vec<TableNumber>> {
     numbers.collect()
 }
 
+/// Added to the number of columns of an index if values follow for rows that lack some of them.
+const HAS_MISSING: u16 = 1 << 15;
+
 pub(crate) fn put_index(
     out: &mut Vec<u8>,
     index: TableNumber,
     table: TableNumber,
     columns: &[u16],
+    missing: &[u8],
 ) {
     out.extend(index.to_le_bytes());
     out.extend(table.to_le_bytes());
-    out.extend((columns.len() as u16).to_le_bytes());
+    let flag = if missing.is_empty() { 0 } else { HAS_MISSING };
+    out.extend((columns.len() as u16 | flag).to_le_bytes());
     out.extend(columns.iter().flat_map(|c| c.to_le_bytes()));
+    if !missing.is_empty() {
+        put_bytes(out, missing);
+    }
 }
 
-pub(crate) fn take_index(input: &mut &[u8]) -> Option<(TableNumber, TableNumber, Arc<[u16]>)> {
+/// The number of an index, that of its table, its columns, and the values for rows that lack them.
+type StoredIndex = (TableNumber, TableNumber, Arc<[u16]>, Arc<[u8]>);
+
+pub(crate) fn take_index(input: &mut &[u8]) -> Option<StoredIndex> {
     let index = TableNumber::from_le_bytes(take(input)?);
     let table = TableNumber::from_le_bytes(take(input)?);
     let count = u16::from_le_bytes(take(input)?);
-    let columns = (0..count).map(|_| Some(u16::from_le_bytes(take(input)?)));
-    Some((index, table, columns.collect::<Option<_>>()?))
+    let columns = (0..count & !HAS_MISSING).map(|_| Some(u16::from_le_bytes(take(input)?)));
+    let columns = columns.collect::<Option<_>>()?;
+    let missing = match count & HAS_MISSING {
+        0 => [].into(),
+        _ => take_bytes(input)?.into(),
+    };
+    Some((index, table, columns, missing))
 }
 
 fn put_addition(out: &mut Vec<u8>, addition: &Addition) {
@@ -733,10 +804,28 @@ mod tests {
                 index: TableNumber::new(9),
                 table: TableNumber::new(7),
                 columns: [4, 0].into(),
+                missing: [].into(),
             },
-            LoggedWrite::DropTables {
+            LoggedWrite::BuildIndex {
                 shard: ShardId(3),
-                numbers: vec![TableNumber::new(7), TableNumber::new(9)],
+                index: TableNumber::new(9),
+                table: TableNumber::new(7),
+                columns: [4].into(),
+                missing: [4, 0, 1, 1].into(),
+            },
+            LoggedWrite::ChangeTables {
+                shard: ShardId(3),
+                dropped: vec![TableNumber::new(7), TableNumber::new(9)],
+                redefined: Vec::new(),
+            },
+            LoggedWrite::ChangeTables {
+                shard: ShardId(0),
+                dropped: vec![TableNumber::new(8)],
+                redefined: vec![Redefined {
+                    number: TableNumber::new(7),
+                    name: "other".into(),
+                    definition: [1, 2].into(),
+                }],
             },
             LoggedWrite::InsertRow {
                 key: key.clone(),

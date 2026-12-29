@@ -30,7 +30,10 @@ use crate::sql::catalog::TableIndex;
 use crate::sql::change::{Step, work_out};
 use crate::storage::{Directory, StorageError};
 use crate::store::{Checkpoint, Direction, Keys, Scan, Store};
-use crate::types::{Duplicate, Reject, RowKey, RowRange, ShardId, Steps, Unreferenced, Write};
+use crate::types::{
+    Duplicate, Redefined, Reject, RowKey, RowRange, ShardId, Steps, Unreferenced, Version,
+    Versions, Write,
+};
 use crate::watchers::Watchers;
 
 /// One shard's part of an undecided transaction.
@@ -97,6 +100,7 @@ pub(crate) struct Table {
     pub definition: Arc<[u8]>,
     /// When it was made, also if it was dropped. A backup counts with it which numbers existed at a time.
     pub posted_at: Time,
+    pub version: Version,
 }
 
 impl Table {
@@ -105,10 +109,13 @@ impl Table {
     }
 }
 
-/// How often this list has changed: once for each table that was made, and once for each that was dropped.
+/// How often this list has changed: once for each table that was made, each that was dropped, and each new definition.
 pub(crate) fn changes(tables: &[Table]) -> u64 {
-    let dropped = tables.iter().filter(|table| table.is_dropped());
-    (tables.len() + dropped.count()) as u64
+    let changes = tables.iter().map(|table| {
+        let dropped = u64::from(table.is_dropped());
+        1 + dropped + u64::from(table.version)
+    });
+    changes.sum()
 }
 
 /// The undecided transaction that is about to write a key.
@@ -145,8 +152,10 @@ pub(crate) struct State {
     /// The numbers of all tables and indexes that were dropped. Nobody can write to them, and
     /// what they had goes away over time.
     dropped: BTreeSet<TableNumber>,
-    /// The undecided transaction that is about to drop these.
-    dropping: Option<(Attempt, Vec<TableNumber>)>,
+    /// How often each table and index was redefined, if it ever was. That stays when it is dropped.
+    versions: Versions,
+    /// The undecided transaction that is about to drop or redefine these.
+    changing: Option<(Attempt, Vec<TableNumber>)>,
     /// The store has not heard yet of all that was dropped.
     has_garbage: bool,
     /// The end of the log at the last [`Self::maintain`], if nothing was applied since.
@@ -192,7 +201,8 @@ impl State {
             old_rows: OldRows::new(memory, last_at),
             indexes: BTreeMap::new(),
             dropped: BTreeSet::new(),
-            dropping: None,
+            versions: Versions::new(),
+            changing: None,
             has_garbage: false,
             unchanged_since: None,
             posted: Posted::new(last_at),
@@ -222,11 +232,18 @@ impl State {
     fn extra(&self) -> Vec<u8> {
         let mut out = self.extra_without_indexes();
         // Older versions can still read this if there is none.
-        if !self.indexes.is_empty() || !self.dropped.is_empty() {
+        let has_versions = !self.versions.is_empty();
+        if !self.indexes.is_empty() || !self.dropped.is_empty() || has_versions {
             let indexes = self.indexes.values().flatten();
             out.extend((indexes.clone().count() as u32).to_le_bytes());
             for index in indexes {
-                put_index(&mut out, index.number, index.table, &index.columns);
+                put_index(
+                    &mut out,
+                    index.number,
+                    index.table,
+                    &index.columns,
+                    &index.missing,
+                );
                 out.extend(index.usable_from.to_le_bytes());
                 match &index.progress {
                     Progress::Building(from) => {
@@ -237,8 +254,15 @@ impl State {
                 }
             }
         }
-        if !self.dropped.is_empty() {
+        if !self.dropped.is_empty() || has_versions {
             put_numbers(&mut out, self.dropped.iter().copied());
+        }
+        if has_versions {
+            out.extend((self.versions.len() as u32).to_le_bytes());
+            for (number, version) in &self.versions {
+                out.extend(number.to_le_bytes());
+                out.extend(version.to_le_bytes());
+            }
         }
         out
     }
@@ -278,6 +302,7 @@ impl State {
                 name: std::str::from_utf8(take_bytes(input)?).ok()?.into(),
                 definition: take_bytes(input)?.into(),
                 posted_at: Time::from_le_bytes(take(input)?),
+                version: 0,
             });
         }
         for _ in 0..u32::from_le_bytes(take(input)?) {
@@ -296,7 +321,7 @@ impl State {
         }
         if !input.is_empty() {
             for _ in 0..u32::from_le_bytes(take(input)?) {
-                let (number, table, columns) = take_index(input)?;
+                let (number, table, columns, missing) = take_index(input)?;
                 let usable_from = Time::from_le_bytes(take(input)?);
                 let progress = match take(input)? {
                     [0] => Progress::Building(take_bytes(input)?.into()),
@@ -307,6 +332,7 @@ impl State {
                     number,
                     table,
                     columns,
+                    missing,
                     usable_from,
                     progress,
                 });
@@ -314,6 +340,16 @@ impl State {
         }
         if !input.is_empty() {
             self.dropped = take_numbers(input)?.into_iter().collect();
+        }
+        if !input.is_empty() {
+            for _ in 0..u32::from_le_bytes(take(input)?) {
+                let number = TableNumber::from_le_bytes(take(input)?);
+                let version = Version::from_le_bytes(take(input)?);
+                self.versions.insert(number, version);
+                if self.shard == TABLES_SHARD {
+                    self.tables.get_mut(number.get() as usize)?.version = version;
+                }
+            }
         }
         input.is_empty().then_some(())
     }
@@ -512,15 +548,15 @@ impl State {
     pub fn holders(&self, key: &Key) -> Vec<Attempt> {
         let adders = match key {
             Key::Row(key) => self.adders.get(key),
-            Key::Table(_) | Key::Index(..) | Key::Drop(_) => None,
+            Key::Table(_) | Key::Index(..) | Key::Tables(_) => None,
         };
         let adders = adders.into_iter().flat_map(Adders::attempts);
         let holder = self.held_keys.get(key).map(|h| h.attempt);
-        let dropping = match key {
-            Key::Row(key) => self.dropping(key.table),
-            Key::Table(_) | Key::Index(..) | Key::Drop(_) => None,
+        let changing = match key {
+            Key::Row(key) => self.changing(key.table),
+            Key::Table(_) | Key::Index(..) | Key::Tables(_) => None,
         };
-        adders.chain(holder).chain(dropping).collect()
+        adders.chain(holder).chain(changing).collect()
     }
 
     /// Whether a table or an index was dropped.
@@ -528,9 +564,14 @@ impl State {
         self.dropped.contains(&number)
     }
 
-    /// The undecided transaction that is about to drop a table or an index.
-    fn dropping(&self, number: TableNumber) -> Option<Attempt> {
-        let (attempt, numbers) = self.dropping.as_ref()?;
+    /// How often a table or an index was redefined.
+    pub fn version(&self, number: TableNumber) -> Version {
+        self.versions.get(&number).copied().unwrap_or(0)
+    }
+
+    /// The undecided transaction that is about to drop or redefine a table or an index.
+    fn changing(&self, number: TableNumber) -> Option<Attempt> {
+        let (attempt, numbers) = self.changing.as_ref()?;
         numbers.contains(&number).then_some(*attempt)
     }
 
@@ -812,6 +853,7 @@ impl State {
             self.extra_without_indexes(),
             indexes,
             self.dropped.clone(),
+            self.versions.clone(),
             held_keys,
             adders,
             watchers,
@@ -855,6 +897,7 @@ impl State {
         part: &[(usize, Write)],
         steps: &Steps,
         unreferenced: &Unreferenced,
+        versions: &Versions,
     ) -> Result<Result<(Checked, Vec<LoggedWrite>), Problem>, StorageError> {
         let mut checked = Checked::default();
         let mut writes = Vec::with_capacity(part.len());
@@ -862,7 +905,7 @@ impl State {
         let mut new_rows = None;
         for (index, write) in part {
             let index = *index;
-            if let Err(problem) = self.check_tables(index, write) {
+            if let Err(problem) = self.check_tables(index, write, versions) {
                 return Ok(Err(problem));
             }
             let holder = self.held_keys.get(&write.key()).copied();
@@ -939,15 +982,23 @@ impl State {
                     index,
                     table,
                     columns,
+                    missing,
                 } => LoggedWrite::BuildIndex {
                     shard: *shard,
                     index: *index,
                     table: *table,
                     columns: columns.clone(),
+                    missing: missing.clone(),
                 },
-                Write::DropTables { shard, numbers, .. } => LoggedWrite::DropTables {
+                Write::ChangeTables {
+                    shard,
+                    dropped,
+                    redefined,
+                    ..
+                } => LoggedWrite::ChangeTables {
                     shard: *shard,
-                    numbers: numbers.clone(),
+                    dropped: dropped.clone(),
+                    redefined: redefined.clone(),
                 },
                 Write::Exists { .. } => unreachable!("that was handled above"),
             };
@@ -980,38 +1031,53 @@ impl State {
         Ok(Ok((checked, writes)))
     }
 
-    /// Checks that the tables of a write are still there.
+    /// Checks that the tables of a write are still there, and as the client knows them.
     ///
-    /// A client can know of a drop before this shard does. So whatever uses a table that is about to be dropped waits
-    /// for the decision. The drop doesn't wait for transactions that were here first. If these are posted later,
-    /// it is as if they had come before it, and [`Self::apply`] leaves out what they write to the table.
-    fn check_tables(&self, index: usize, write: &Write) -> Result<(), Problem> {
-        if self.dropped.is_empty() && self.dropping.is_none() && !write.is_about_tables() {
+    /// A client can know of a change before this shard does. So whatever uses a table that is about to be dropped or
+    /// redefined waits for the decision. The change doesn't wait for transactions that were here first. If these are
+    /// posted later, it is as if they had come before it: [`Self::apply`] leaves out what they write to a dropped table,
+    /// and rows in the form of an older definition can still be read.
+    fn check_tables(
+        &self,
+        index: usize,
+        write: &Write,
+        versions: &Versions,
+    ) -> Result<(), Problem> {
+        let is_changed = !self.dropped.is_empty() || !self.versions.is_empty();
+        if !is_changed && self.changing.is_none() && !write.is_about_tables() {
             return Ok(());
         }
         let refuse = |reject: fn(usize) -> Reject| Err(Problem::Rejected(index, reject(index)));
-        let used = match write {
+        let known = |table: &TableNumber| versions.get(table).copied().unwrap_or(0);
+        let used: Vec<(TableNumber, Version)> = match write {
             Write::InsertRow { key, .. }
             | Write::ChangeRow { key, .. }
             | Write::Update { key, .. }
-            | Write::Unchanged { key, .. }
-            | Write::Exists { key } => std::slice::from_ref(&key.table),
+            | Write::Unchanged { key, .. } => vec![(key.table, known(&key.table))],
+            // The primary key always stays the same.
+            Write::Exists { key } => vec![(key.table, Version::MAX)],
             Write::CreateTable { needs, .. } => {
                 // It may be about to free the name.
-                if let Some((attempt, _)) = &self.dropping {
+                if let Some((attempt, _)) = &self.changing {
                     return Err(Problem::HeldBy(*attempt));
                 }
-                &needs[..]
+                needs.clone()
             }
-            Write::BuildIndex { index, table, .. } => &[*index, *table],
-            Write::DropTables {
-                numbers, changes, ..
+            // The positions of columns never change.
+            Write::BuildIndex { index, table, .. } => {
+                vec![(*index, Version::MAX), (*table, Version::MAX)]
+            }
+            Write::ChangeTables {
+                dropped,
+                redefined,
+                changes,
+                ..
             } => {
-                if let Some((attempt, _)) = &self.dropping {
+                if let Some((attempt, _)) = &self.changing {
                     return Err(Problem::HeldBy(*attempt));
                 }
                 if self.shard == TABLES_SHARD {
-                    // A new table can depend on those that this drops.
+                    // A new table can depend on those that this changes.
                     let new = self.holds.iter().filter(|(_, hold)| {
                         let mut writes = hold.writes.iter();
                         writes.any(|write| matches!(write, LoggedWrite::CreateTable { .. }))
@@ -1023,14 +1089,18 @@ impl State {
                         return refuse(Reject::TablesChanged);
                     }
                 }
-                &numbers[..]
+                let redefined = redefined.iter().map(|table| table.number);
+                let changed = dropped.iter().copied().chain(redefined);
+                changed.map(|number| (number, Version::MAX)).collect()
             }
         };
-        if let Some(attempt) = used.iter().find_map(|number| self.dropping(*number)) {
+        if let Some(attempt) = used.iter().find_map(|(number, _)| self.changing(*number)) {
             return Err(Problem::HeldBy(attempt));
         }
-        match used.iter().any(|number| self.is_dropped(*number)) {
-            true => refuse(Reject::Dropped),
+        let is_outdated =
+            |(number, known): &(_, _)| self.is_dropped(*number) || self.version(*number) > *known;
+        match used.iter().any(is_outdated) {
+            true => refuse(Reject::Outdated),
             false => Ok(()),
         }
     }
@@ -1178,16 +1248,28 @@ impl State {
                 None => Err(Reject::Missing(index)),
             },
             LoggedWrite::CreateTable { name, .. } => {
-                let table = self.table_with_name(name).filter(|(number, _)| {
-                    !earlier.iter().any(|write| match write {
-                        LoggedWrite::DropTables { numbers, .. } => numbers.contains(number),
-                        _ => false,
-                    })
+                // The transaction may have freed the name, or given it to another table.
+                let changes = earlier.iter().find_map(|write| match write {
+                    LoggedWrite::ChangeTables {
+                        dropped, redefined, ..
+                    } => Some((dropped, redefined)),
+                    _ => None,
+                });
+                let table = self.table_with_name(name);
+                let Some((dropped, redefined)) = changes else {
+                    return Ok(Ok(table.map(|(_, table)| table.posted_at)));
+                };
+                if let Some(renamed) = redefined.iter().find(|table| table.name == *name) {
+                    let table = self.tables.get(renamed.number.get() as usize);
+                    return Ok(Ok(table.map(|table| table.posted_at)));
+                }
+                let table = table.filter(|(number, _)| {
+                    !dropped.contains(number) && redefined.iter().all(|t| t.number != *number)
                 });
                 Ok(table.map(|(_, table)| table.posted_at))
             }
             // Whether they are still there was checked before.
-            LoggedWrite::DropTables { .. } => Ok(None),
+            LoggedWrite::ChangeTables { .. } => Ok(None),
             LoggedWrite::BuildIndex { index, .. } => {
                 Ok(self.find_index(*index).map(|i| i.usable_from))
             }
@@ -1333,6 +1415,7 @@ impl State {
                         name: name.clone(),
                         definition: definition.clone(),
                         posted_at: at,
+                        version: 0,
                     });
                     known
                 }
@@ -1340,6 +1423,7 @@ impl State {
                     index: number,
                     table,
                     columns,
+                    missing,
                     ..
                 } => {
                     let known = self.find_index(*number).is_some();
@@ -1347,13 +1431,17 @@ impl State {
                         number: *number,
                         table: *table,
                         columns: columns.clone(),
+                        missing: missing.clone(),
                         usable_from: now,
                         progress: Progress::Building(Vec::new()),
                     });
                     known
                 }
-                LoggedWrite::DropTables { numbers, .. } => {
-                    self.drop_tables(numbers)?;
+                LoggedWrite::ChangeTables {
+                    dropped, redefined, ..
+                } => {
+                    self.drop_tables(dropped)?;
+                    self.redefine_tables(redefined)?;
                     false
                 }
             };
@@ -1371,7 +1459,7 @@ impl State {
             && match write.key() {
                 Key::Row(key) => self.is_dropped(key.table),
                 Key::Index(_, number) => self.is_dropped(number),
-                Key::Table(_) | Key::Drop(_) => false,
+                Key::Table(_) | Key::Tables(_) => false,
             }
     }
 
@@ -1392,7 +1480,31 @@ impl State {
             indexes.retain(|index| !self.dropped.contains(&index.number));
         }
         self.indexes.retain(|_, indexes| !indexes.is_empty());
-        self.has_garbage = true;
+        self.has_garbage |= !numbers.is_empty();
+        Ok(())
+    }
+
+    fn redefine_tables(&mut self, tables: &[Redefined]) -> Result<(), Wrong> {
+        for new in tables {
+            let Redefined {
+                number,
+                name,
+                definition,
+            } = new;
+            if self.is_dropped(*number) {
+                return Err(format!("table {number} was dropped before it was redefined").into());
+            }
+            let version = self.versions.entry(*number).or_insert(0);
+            *version += 1;
+            if self.shard == TABLES_SHARD {
+                let table = self.tables.get_mut(number.get() as usize);
+                let table =
+                    table.ok_or_else(|| format!("there is no table {number} to redefine"))?;
+                table.name = name.clone();
+                table.definition = definition.clone();
+                table.version = *version;
+            }
+        }
         Ok(())
     }
 
@@ -1462,10 +1574,15 @@ impl State {
                             && !self.watchers.contains_key(&key)
                             && (keeps_row || !self.needed.contains_key(&key))
                     }
-                    Key::Table(_) | Key::Index(..) | Key::Drop(_) => true,
+                    Key::Table(_) | Key::Index(..) | Key::Tables(_) => true,
                 };
-                if let LoggedWrite::DropTables { numbers, .. } = write {
-                    self.dropping = Some((attempt, numbers.clone()));
+                if let LoggedWrite::ChangeTables {
+                    dropped, redefined, ..
+                } = write
+                {
+                    let redefined = redefined.iter().map(|table| table.number);
+                    let numbers = dropped.iter().copied().chain(redefined);
+                    self.changing = Some((attempt, numbers.collect()));
                 }
                 let holder = Holder { attempt, keeps_row };
                 is_free && self.held_keys.insert(write.key(), holder).is_none()
@@ -1503,8 +1620,8 @@ impl State {
                     Watchers::end(&mut self.needed, key, hold.prepared_at, attempt);
                 }
                 _ => {
-                    if let LoggedWrite::DropTables { .. } = write {
-                        self.dropping = None;
+                    if let LoggedWrite::ChangeTables { .. } = write {
+                        self.changing = None;
                     }
                     self.held_keys.remove(&write.key());
                 }
@@ -1734,9 +1851,10 @@ mod tests {
             writes: vec![write],
         };
         let drop = |number| {
-            applied(LoggedWrite::DropTables {
+            applied(LoggedWrite::ChangeTables {
                 shard: ShardId(0),
-                numbers: vec![TableNumber::new(number)],
+                redefined: Vec::new(),
+                dropped: vec![TableNumber::new(number)],
             })
         };
         let prepared = |write: LoggedWrite| Record::Prepared {
@@ -1869,9 +1987,10 @@ mod tests {
                     })
                     .collect(),
             },
-            applied(LoggedWrite::DropTables {
+            applied(LoggedWrite::ChangeTables {
                 shard: ShardId(0),
-                numbers: vec![number],
+                redefined: Vec::new(),
+                dropped: vec![number],
             }),
             // This was held before the drop.
             Record::Decided {
@@ -1954,6 +2073,7 @@ mod tests {
             index: number,
             table,
             columns: [0].into(),
+            missing: [].into(),
         };
         let records = [
             (10, applied(insert)),

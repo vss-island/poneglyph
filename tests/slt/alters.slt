@@ -1,0 +1,899 @@
+# ALTER TABLE and ALTER INDEX. The rows that are there keep their values.
+statement ok
+CREATE TABLE accounts (id int PRIMARY KEY, owner varchar(5), cents int NOT NULL)
+
+statement ok
+INSERT INTO accounts VALUES (1, 'ann', 100), (2, 'bob', 200), (3, NULL, 300)
+
+# New columns come last. Rows from before have the default, or null.
+statement ok
+ALTER TABLE accounts ADD COLUMN note text
+
+query ITIT rowsort
+SELECT * FROM accounts
+----
+1 ann 100 NULL
+2 bob 200 NULL
+3 NULL 300 NULL
+
+statement ok
+ALTER TABLE accounts ADD currency text NOT NULL DEFAULT 'EUR'
+
+query ITITT rowsort
+SELECT * FROM accounts
+----
+1 ann 100 NULL EUR
+2 bob 200 NULL EUR
+3 NULL 300 NULL EUR
+
+statement ok
+INSERT INTO accounts (id, cents) VALUES (4, 400)
+
+statement ok
+INSERT INTO accounts VALUES (5, 'eve', 500, 'new', 'USD')
+
+query ITITT rowsort
+SELECT * FROM accounts
+----
+1 ann 100 NULL EUR
+2 bob 200 NULL EUR
+3 NULL 300 NULL EUR
+4 NULL 400 NULL EUR
+5 eve 500 new USD
+
+query IT rowsort
+SELECT id, currency FROM accounts WHERE currency = 'EUR'
+----
+1 EUR
+2 EUR
+3 EUR
+4 EUR
+
+query TI rowsort
+SELECT currency, sum(cents) FROM accounts GROUP BY currency
+----
+EUR 1000
+USD 500
+
+# The default can change later, and old rows keep the first one.
+statement ok
+ALTER TABLE accounts ALTER COLUMN currency SET DEFAULT 'GBP'
+
+statement ok
+INSERT INTO accounts (id, cents) VALUES (6, 600)
+
+query IT rowsort
+SELECT id, currency FROM accounts
+----
+1 EUR
+2 EUR
+3 EUR
+4 EUR
+5 USD
+6 GBP
+
+statement ok
+ALTER TABLE accounts ALTER currency DROP DEFAULT
+
+statement error (23502)
+INSERT INTO accounts (id, cents) VALUES (7, 700)
+
+statement ok
+ALTER TABLE accounts ALTER currency DROP NOT NULL
+
+statement ok
+INSERT INTO accounts (id, cents) VALUES (7, 700)
+
+query IT rowsort
+SELECT id, currency FROM accounts WHERE id >= 6
+----
+6 GBP
+7 NULL
+
+# Rows from before can be changed, added to and deleted.
+statement ok
+UPDATE accounts SET cents = cents + 1 WHERE id = 1
+
+statement ok
+UPDATE accounts SET note = currency WHERE id = 2
+
+statement ok
+DELETE FROM accounts WHERE currency = 'EUR' AND id = 3
+
+statement ok
+INSERT INTO accounts (id, cents) VALUES (2, 5) ON CONFLICT (id) DO UPDATE SET cents = accounts.cents + excluded.cents
+
+query ITITT rowsort
+SELECT * FROM accounts
+----
+1 ann 101 NULL EUR
+2 bob 205 EUR EUR
+4 NULL 400 NULL EUR
+5 eve 500 new USD
+6 NULL 600 NULL GBP
+7 NULL 700 NULL NULL
+
+# All kinds of defaults.
+statement ok
+ALTER TABLE accounts ADD small smallint DEFAULT 1 + 1, ADD big bigint DEFAULT -5, ADD money numeric(6, 2) DEFAULT 1.005, ADD yes boolean DEFAULT true, ADD day date DEFAULT '2026-12-28', ADD at timestamptz DEFAULT '2026-12-28 10:00:00+00', ADD nothing int DEFAULT NULL, ADD short varchar(3) DEFAULT 'abc'
+
+query IIITTTIT rowsort
+SELECT id, small, big, money, yes, day, nothing, short FROM accounts
+----
+1 2 -5 1.01 t 2026-12-28 NULL abc
+2 2 -5 1.01 t 2026-12-28 NULL abc
+4 2 -5 1.01 t 2026-12-28 NULL abc
+5 2 -5 1.01 t 2026-12-28 NULL abc
+6 2 -5 1.01 t 2026-12-28 NULL abc
+7 2 -5 1.01 t 2026-12-28 NULL abc
+
+query I
+SELECT count(*) FROM accounts WHERE at = '2026-12-28 10:00:00+00'
+----
+6
+
+statement ok
+ALTER TABLE accounts ADD made timestamptz DEFAULT now()
+
+query T
+SELECT min(made) = max(made) FROM accounts
+----
+t
+
+query I
+SELECT count(*) FROM accounts WHERE made <= now()
+----
+6
+
+statement error (22001)
+ALTER TABLE accounts ADD bad varchar(2) DEFAULT 'abc'
+
+statement error (22P02)
+ALTER TABLE accounts ADD bad int DEFAULT 'abc'
+
+statement error (0A000)
+ALTER TABLE accounts ADD bad int DEFAULT cents
+
+statement error (22003)
+ALTER TABLE accounts ADD bad smallint DEFAULT 100000
+
+statement error (42701)
+ALTER TABLE accounts ADD note int
+
+statement ok
+ALTER TABLE accounts ADD COLUMN IF NOT EXISTS note int
+
+statement error (42P16)
+ALTER TABLE accounts ADD other int PRIMARY KEY
+
+statement error (42601)
+ALTER TABLE accounts ADD other int NULL NOT NULL
+
+statement error (42P01)
+ALTER TABLE nowhere ADD other int
+
+statement ok
+ALTER TABLE IF EXISTS nowhere ADD other int
+
+# If one of several changes fails, there is none of them.
+statement error (42701)
+ALTER TABLE accounts ADD other int, ADD other int
+
+statement error (42703)
+ALTER TABLE accounts ADD other int, DROP COLUMN nowhere
+
+statement error (42703)
+SELECT other FROM accounts
+
+# Dropped columns are gone, and their names are free again.
+statement ok
+ALTER TABLE accounts DROP COLUMN small, DROP big, DROP money, DROP yes, DROP day, DROP at, DROP nothing, DROP short, DROP made
+
+query ITITT rowsort
+SELECT * FROM accounts
+----
+1 ann 101 NULL EUR
+2 bob 205 EUR EUR
+4 NULL 400 NULL EUR
+5 eve 500 new USD
+6 NULL 600 NULL GBP
+7 NULL 700 NULL NULL
+
+statement error (42703)
+SELECT big FROM accounts
+
+statement error (42703)
+INSERT INTO accounts (id, cents, big) VALUES (8, 1, 1)
+
+statement error (42703)
+UPDATE accounts SET big = 1
+
+statement error (42703)
+ALTER TABLE accounts DROP COLUMN big
+
+statement ok
+ALTER TABLE accounts DROP COLUMN IF EXISTS big
+
+statement error (42703)
+ALTER TABLE accounts ALTER big SET DEFAULT 1
+
+statement error (42703)
+ALTER TABLE accounts RENAME big TO large
+
+statement ok
+ALTER TABLE accounts ADD big text DEFAULT 'again'
+
+query IT rowsort
+SELECT id, big FROM accounts
+----
+1 again
+2 again
+4 again
+5 again
+6 again
+7 again
+
+statement ok
+INSERT INTO accounts VALUES (8, 'hal', 800, 'n', 'CHF', 'b')
+
+statement error (42601)
+INSERT INTO accounts VALUES (9, 'hal', 800, 'n', 'CHF', 'b', 'too many')
+
+query ITITTT rowsort
+SELECT * FROM accounts WHERE id >= 7
+----
+7 NULL 700 NULL NULL again
+8 hal 800 n CHF b
+
+query ITITTT
+SELECT a.* FROM accounts a JOIN accounts b ON a.id = b.id WHERE b.big = 'b'
+----
+8 hal 800 n CHF b
+
+statement ok
+UPDATE accounts SET big = 'c' WHERE id = 8
+
+query T
+DELETE FROM accounts WHERE id = 8 RETURNING big
+----
+c
+
+# A NOT NULL column can go too.
+statement ok
+ALTER TABLE accounts DROP cents
+
+statement ok
+INSERT INTO accounts VALUES (9, 'ivy')
+
+query ITTTT rowsort
+SELECT * FROM accounts
+----
+1 ann NULL EUR again
+2 bob EUR EUR again
+4 NULL NULL EUR again
+5 eve new USD again
+6 NULL NULL GBP again
+7 NULL NULL NULL again
+9 ivy NULL NULL again
+
+# Names.
+statement ok
+ALTER TABLE accounts RENAME COLUMN owner TO "Holder"
+
+statement ok
+ALTER TABLE accounts RENAME note TO owner
+
+query ITT rowsort
+SELECT id, "Holder", owner FROM accounts
+----
+1 ann NULL
+2 bob EUR
+4 NULL NULL
+5 eve new
+6 NULL NULL
+7 NULL NULL
+9 ivy NULL
+
+statement error (42703)
+SELECT note FROM accounts
+
+statement error (42703)
+ALTER TABLE accounts RENAME nowhere TO somewhere
+
+statement error (42701)
+ALTER TABLE accounts RENAME owner TO "Holder"
+
+statement error (42701)
+ALTER TABLE accounts RENAME owner TO owner
+
+statement ok
+ALTER TABLE accounts RENAME id TO number
+
+statement ok
+UPDATE accounts SET owner = 'x' WHERE number = 1
+
+query T
+SELECT owner FROM accounts WHERE number = 1
+----
+x
+
+statement ok
+ALTER TABLE accounts RENAME TO holders
+
+statement error (42P01)
+SELECT * FROM accounts
+
+query I
+SELECT count(*) FROM holders
+----
+7
+
+statement ok
+CREATE TABLE accounts (id int PRIMARY KEY)
+
+statement error (42P07)
+ALTER TABLE accounts RENAME TO holders
+
+statement error (42P07)
+ALTER TABLE accounts RENAME TO accounts
+
+statement error (42P01)
+ALTER TABLE nowhere RENAME TO somewhere
+
+statement ok
+ALTER TABLE IF EXISTS nowhere RENAME TO somewhere
+
+query I
+SELECT count(*) FROM accounts
+----
+0
+
+# Types that have all values of the old one.
+statement ok
+CREATE TABLE types (id smallint PRIMARY KEY, n smallint, i int, v varchar(3), m numeric(4, 2), t text)
+
+statement ok
+INSERT INTO types VALUES (1, 32767, 2147483647, 'abc', 99.99, 'text')
+
+statement error (22003)
+UPDATE types SET n = n + 1
+
+statement ok
+ALTER TABLE types ALTER n TYPE int, ALTER i SET DATA TYPE bigint, ALTER v TYPE varchar(5), ALTER m TYPE numeric(6, 2)
+
+statement ok
+UPDATE types SET n = n + 1, i = i + 1, v = 'abcde', m = m + 1
+
+query IIITTT
+SELECT * FROM types
+----
+1 32768 2147483648 abcde 100.99 text
+
+statement ok
+ALTER TABLE types ALTER v TYPE text, ALTER m TYPE numeric, ALTER t TYPE varchar, ALTER id TYPE bigint, ALTER n TYPE bigint
+
+statement ok
+UPDATE types SET v = 'abcdefgh', m = m / 8, n = n * 1000000
+
+query IIITTT
+SELECT * FROM types WHERE id = 1
+----
+1 32768000000 2147483648 abcdefgh 12.6237500000000000 text
+
+statement ok
+INSERT INTO types (id) VALUES (3000000000)
+
+query I rowsort
+SELECT id FROM types
+----
+1
+3000000000
+
+statement error (42703)
+ALTER TABLE types ALTER nowhere TYPE int
+
+# CHECK constraints follow the names, and go with their columns.
+statement ok
+CREATE TABLE limits (id int PRIMARY KEY, low int, high int, CHECK (low < high), CONSTRAINT small CHECK (limits.high < 100), CONSTRAINT positive CHECK (id > 0))
+
+statement ok
+INSERT INTO limits VALUES (1, 2, 3)
+
+statement ok
+ALTER TABLE limits RENAME low TO "Lowest"
+
+statement ok
+ALTER TABLE limits RENAME TO bounds
+
+statement error (23514)
+INSERT INTO bounds VALUES (2, 3, 2)
+
+statement error (23514)
+INSERT INTO bounds VALUES (2, 3, 200)
+
+statement error (23514)
+UPDATE bounds SET "Lowest" = 5
+
+statement error (42704)
+ALTER TABLE bounds DROP CONSTRAINT nowhere
+
+statement ok
+ALTER TABLE bounds DROP CONSTRAINT IF EXISTS nowhere
+
+statement ok
+ALTER TABLE bounds DROP CONSTRAINT small
+
+statement ok
+INSERT INTO bounds VALUES (2, 3, 200)
+
+statement error (42704)
+ALTER TABLE bounds RENAME CONSTRAINT nowhere TO somewhere
+
+statement error (42710)
+ALTER TABLE bounds RENAME CONSTRAINT positive TO limits_check
+
+statement ok
+ALTER TABLE bounds RENAME CONSTRAINT positive TO above_zero
+
+statement error (23514)
+INSERT INTO bounds VALUES (0, 3, 4)
+
+statement error (42704)
+ALTER TABLE bounds DROP CONSTRAINT positive
+
+statement ok
+ALTER TABLE bounds DROP "Lowest"
+
+statement ok
+INSERT INTO bounds VALUES (3, -1)
+
+query II rowsort
+SELECT * FROM bounds
+----
+1 3
+2 200
+3 -1
+
+statement ok
+ALTER TABLE bounds ADD state text DEFAULT 'open' CHECK (state IN ('open', 'closed'))
+
+statement error (23514)
+INSERT INTO bounds VALUES (4, 1, 'other')
+
+statement ok
+INSERT INTO bounds VALUES (4, 1, 'closed')
+
+statement error (23514)
+ALTER TABLE bounds ADD bad int DEFAULT 5 CHECK (bad > 5)
+
+statement ok
+ALTER TABLE bounds ADD good int CHECK (good > 5)
+
+statement error (23514)
+INSERT INTO bounds VALUES (5, 1, 'closed', 5)
+
+query IITI rowsort
+SELECT * FROM bounds
+----
+1 3 open NULL
+2 200 open NULL
+3 -1 open NULL
+4 1 closed NULL
+
+# Foreign keys follow names too.
+statement ok
+CREATE TABLE parents (id int PRIMARY KEY, name text)
+
+statement ok
+CREATE TABLE children (id int PRIMARY KEY, parent int REFERENCES parents, other int CONSTRAINT other_parent REFERENCES parents (id))
+
+statement ok
+INSERT INTO parents VALUES (1, 'one'), (2, 'two')
+
+statement ok
+INSERT INTO children VALUES (1, 1, 1), (2, NULL, 2)
+
+statement ok
+ALTER TABLE parents RENAME TO elders
+
+statement ok
+ALTER TABLE elders RENAME id TO number
+
+statement ok
+ALTER TABLE children RENAME parent TO elder
+
+statement error (23503)
+INSERT INTO children VALUES (3, 3, 1)
+
+statement error (23503)
+DELETE FROM elders WHERE number = 1
+
+statement error (2BP01)
+DROP TABLE elders
+
+statement ok
+ALTER TABLE children DROP other
+
+statement ok
+DELETE FROM elders WHERE number = 2
+
+statement ok
+ALTER TABLE children DROP CONSTRAINT children_parent_fkey
+
+statement ok
+DELETE FROM elders WHERE number = 1
+
+statement ok
+INSERT INTO children VALUES (3, 3)
+
+statement ok
+INSERT INTO elders VALUES (1, 'one')
+
+statement ok
+ALTER TABLE children ADD friend int REFERENCES elders, ADD mate int REFERENCES children
+
+statement error (23503)
+INSERT INTO children VALUES (4, 4, 7, NULL)
+
+statement error (23503)
+INSERT INTO children VALUES (4, 4, 1, 9)
+
+statement ok
+INSERT INTO children VALUES (4, 4, 1, 1)
+
+statement error (23503)
+DELETE FROM elders
+
+statement error (23503)
+DELETE FROM children WHERE id = 1
+
+statement ok
+ALTER TABLE children RENAME TO offspring
+
+statement error (23503)
+DELETE FROM offspring WHERE id = 1
+
+query IIII rowsort
+SELECT * FROM offspring
+----
+1 1 NULL NULL
+2 NULL NULL NULL
+3 3 NULL NULL
+4 4 1 1
+
+statement error (42P01)
+ALTER TABLE offspring ADD bad int REFERENCES nowhere
+
+# Without CASCADE the table stays. With it, only the foreign key goes.
+statement ok
+DROP TABLE elders CASCADE
+
+statement ok
+INSERT INTO offspring VALUES (5, 5, 77, 1)
+
+statement error (23503)
+INSERT INTO offspring VALUES (6, 6, 77, 99)
+
+# Indexes and unique constraints.
+statement ok
+CREATE TABLE people (id int PRIMARY KEY, name text, age int, CONSTRAINT one_name UNIQUE (name))
+
+statement ok
+CREATE INDEX by_age ON people (age)
+
+statement ok
+INSERT INTO people VALUES (1, 'ann', 30)
+
+statement ok
+INSERT INTO people VALUES (2, 'bob', 40), (3, NULL, 50)
+
+statement ok
+ALTER INDEX by_age RENAME TO people_by_age
+
+statement error (42704)
+DROP INDEX by_age
+
+statement error (42P01)
+ALTER INDEX nowhere RENAME TO somewhere
+
+statement error (42P07)
+ALTER INDEX people_by_age RENAME TO people
+
+statement ok
+ALTER TABLE people RENAME name TO first_name
+
+statement ok
+ALTER TABLE people RENAME TO persons
+
+statement error (23505)
+INSERT INTO persons VALUES (4, 'ann', 1)
+
+query I
+SELECT id FROM persons WHERE age = 40
+----
+2
+
+query I
+SELECT id FROM persons WHERE first_name = 'ann'
+----
+1
+
+statement ok
+INSERT INTO persons VALUES (4, 'bob', 1) ON CONFLICT (first_name) DO UPDATE SET age = 41
+
+query ITI rowsort
+SELECT * FROM persons
+----
+1 ann 30
+2 bob 41
+3 NULL 50
+
+statement ok
+ALTER TABLE persons ADD city text DEFAULT 'Bern'
+
+statement ok
+CREATE INDEX by_city ON persons (city, age)
+
+query I rowsort
+SELECT id FROM persons WHERE city = 'Bern'
+----
+1
+2
+3
+
+statement ok
+UPDATE persons SET city = 'Rome' WHERE id = 1
+
+statement ok
+INSERT INTO persons (id, age) VALUES (5, 50)
+
+query I rowsort
+SELECT id FROM persons WHERE city = 'Bern'
+----
+2
+3
+5
+
+query I rowsort
+SELECT id FROM persons WHERE city = 'Bern' AND age = 50
+----
+3
+5
+
+query I
+SELECT id FROM persons WHERE city = 'Rome'
+----
+1
+
+statement ok
+ALTER TABLE persons ALTER age TYPE bigint
+
+query I rowsort
+SELECT id FROM persons WHERE city = 'Bern' AND age = 50
+----
+3
+5
+
+statement ok
+UPDATE persons SET age = 5000000000 WHERE id = 1
+
+query I
+SELECT id FROM persons WHERE age = 5000000000
+----
+1
+
+statement ok
+ALTER TABLE persons RENAME CONSTRAINT one_name TO single_name
+
+statement error (23505)
+INSERT INTO persons VALUES (6, 'ann', 1)
+
+statement error (42704)
+ALTER TABLE persons DROP CONSTRAINT one_name
+
+statement error (42704)
+ALTER TABLE persons DROP CONSTRAINT by_city
+
+statement ok
+ALTER TABLE persons DROP CONSTRAINT single_name
+
+statement ok
+INSERT INTO persons VALUES (6, 'ann', 1)
+
+query I rowsort
+SELECT id FROM persons WHERE first_name = 'ann'
+----
+1
+6
+
+# An index goes with its columns.
+statement ok
+ALTER TABLE persons DROP COLUMN age
+
+statement error (42704)
+DROP INDEX by_city
+
+query ITT rowsort
+SELECT * FROM persons
+----
+1 ann Rome
+2 bob Bern
+3 NULL Bern
+5 NULL Bern
+6 ann Bern
+
+# SET NOT NULL where it is there already, and the key.
+statement ok
+ALTER TABLE persons ALTER id SET NOT NULL
+
+statement error (42P16)
+ALTER TABLE persons ALTER id DROP NOT NULL
+
+statement error (42P01)
+ALTER TABLE people_by_age ADD a int
+
+statement error (42703)
+ALTER TABLE persons ALTER nowhere SET NOT NULL
+
+# In a transaction.
+statement ok
+CREATE TABLE things (id int PRIMARY KEY, a int, b int)
+
+statement ok
+CREATE TABLE others (id int PRIMARY KEY, a int)
+
+statement ok
+INSERT INTO things VALUES (1, 2, 3)
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE things RENAME a TO c
+
+statement ok
+ALTER TABLE things DROP b
+
+statement ok
+ALTER TABLE things ADD d int DEFAULT 7
+
+statement ok
+ALTER TABLE things RENAME TO objects
+
+statement ok
+ALTER TABLE others RENAME TO things
+
+statement ok
+ROLLBACK
+
+query III
+SELECT * FROM things
+----
+1 2 3
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE things RENAME a TO c
+
+statement ok
+ALTER TABLE things DROP b
+
+statement ok
+ALTER TABLE things ADD d int DEFAULT 7
+
+statement ok
+ALTER TABLE things RENAME TO objects
+
+statement ok
+ALTER TABLE others RENAME TO things
+
+statement ok
+CREATE TABLE others (id int PRIMARY KEY, z text)
+
+statement ok
+COMMIT
+
+statement ok
+INSERT INTO others VALUES (1, 'z')
+
+query III
+SELECT * FROM objects
+----
+1 2 7
+
+query II
+SELECT * FROM things
+----
+
+query IT
+SELECT * FROM others
+----
+1 z
+
+query TTT rowsort
+SELECT table_name, column_name, is_nullable FROM information_schema.columns WHERE table_name IN ('objects', 'others', 'offspring', 'persons')
+----
+objects c YES
+objects d YES
+objects id NO
+offspring elder YES
+offspring friend YES
+offspring id NO
+offspring mate YES
+others id NO
+others z YES
+persons city YES
+persons first_name YES
+persons id NO
+
+# A row can be deleted once the transaction has removed the foreign key that kept it there.
+statement ok
+CREATE TABLE kept (id int PRIMARY KEY)
+
+statement ok
+CREATE TABLE keeper (id int PRIMARY KEY, a int CONSTRAINT keeps REFERENCES kept, b int REFERENCES kept)
+
+statement count 3
+INSERT INTO kept VALUES (1), (2), (3)
+
+statement count 2
+INSERT INTO keeper VALUES (1, 1, NULL), (2, NULL, 2)
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE keeper DROP CONSTRAINT keeps
+
+statement count 1
+DELETE FROM kept WHERE id = 1
+
+statement ok
+COMMIT
+
+query III
+SELECT * FROM keeper ORDER BY id
+----
+1 1 NULL
+2 NULL 2
+
+# The other one is still there, whatever it is called.
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE keeper RENAME TO holder
+
+statement ok
+ALTER TABLE holder RENAME b TO c
+
+statement error (23503)
+DELETE FROM kept WHERE id = 2
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE keeper DROP b
+
+statement count 2
+DELETE FROM kept
+
+statement ok
+COMMIT
+
+query II
+SELECT * FROM keeper ORDER BY id
+----
+1 1
+2 NULL
+
+query I
+SELECT count(*) FROM kept
+----
+0

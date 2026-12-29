@@ -68,7 +68,7 @@ pub(super) fn plan_insert(
     }
     let all_columns = targets.is_empty();
     if all_columns {
-        targets = (0..table.columns.len()).collect();
+        targets = table.visible_columns().map(|(index, _)| index).collect();
     }
 
     let Some(source) = &insert.source else {
@@ -364,7 +364,7 @@ fn is_default(e: &Ast) -> bool {
     matches!(e, Ast::Identifier(name) if name.quote_style.is_none() && name_of(name) == "default")
 }
 
-fn default_value(column: &Column) -> Expr {
+pub(super) fn default_value(column: &Column) -> Expr {
     match &column.default {
         None => Expr::Const(Value::Null),
         Some(Default::Constant(value)) => Expr::Const(value.clone()),

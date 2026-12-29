@@ -16,14 +16,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
-use super::catalog::{Table, decode_row, encode_row};
+use super::catalog::{Catalog, Pending, Reference, Table, encode_row};
 use super::error::SqlError;
 use super::expr::Expr;
 use super::plan::{Change, MAX_CHANGED};
 use super::select;
 use super::value::Value;
 use super::{Database, ledger_error};
-use crate::numbers::{RowPlace, TableNumber, Time};
+use crate::numbers::{RowPlace, Time};
 use crate::types::{Reject, RowKey, RowRange};
 
 /// A row that a statement has found, and what becomes of it.
@@ -281,7 +281,7 @@ pub(crate) fn work_out<'a>(
             let old = match row.take() {
                 Some(row) => row,
                 // Only the first step sees the time. After that, the row is the transaction's own.
-                None => decode_row(stored, step.table.columns.len())?,
+                None => step.table.decode_row(stored)?,
             };
             // The row can be much larger than when the transaction read it. If it isn't, this must not
             // refuse what the session has allowed, because that would happen again every time.
@@ -325,8 +325,8 @@ fn length(value: &Value) -> usize {
 #[derive(Default)]
 pub(crate) struct OwnRows {
     rows: BTreeMap<RowKey, OwnRow>,
-    /// The tables and indexes that it drops at the commit.
-    dropped: HashSet<TableNumber>,
+    /// What it changes about the tables at the commit, and the tables as they are after that.
+    changed: Option<(Pending, Arc<Catalog>)>,
     /// The open rows that the current statement has looked at.
     looked_at: Mutex<Vec<RowKey>>,
     /// How much work it has left to the shards so far, see [`MAX_WORK`].
@@ -371,12 +371,51 @@ impl OwnRows {
         self.rows.len()
     }
 
-    pub fn dropped(&self) -> &HashSet<TableNumber> {
-        &self.dropped
+    /// All tables as the transaction sees them.
+    pub fn catalog(&self, db: &Database) -> Arc<Catalog> {
+        match &self.changed {
+            Some((_, catalog)) => catalog.clone(),
+            None => db.catalog(),
+        }
     }
 
-    pub fn drop_tables(&mut self, numbers: impl IntoIterator<Item = TableNumber>) {
-        self.dropped.extend(numbers);
+    pub fn has_dropped(&self, table: &Table) -> bool {
+        let changed = self.changed.as_ref();
+        changed.is_some_and(|(pending, _)| pending.dropped.contains(&table.number))
+    }
+
+    /// Whether it gives the table another definition.
+    pub fn has_altered(&self, table: &Table) -> bool {
+        let changed = self.changed.as_ref();
+        changed.is_some_and(|(pending, _)| pending.redefined.contains_key(&table.number))
+    }
+
+    /// The names that a table and its foreign key have after what the transaction has done to them, or `None` if it has
+    /// dropped one of them. The table must be as it was before.
+    pub fn still_refers(&self, table: &Table, reference: &Reference) -> Option<(String, String)> {
+        let changed = self.changed.as_ref().filter(|(pending, _)| {
+            let number = &table.number;
+            pending.dropped.contains(number) || pending.redefined.contains_key(number)
+        });
+        let Some((_, catalog)) = changed else {
+            return Some((table.name.clone(), reference.name.clone()));
+        };
+        // The other table can't have got another name, because the transaction has changed its rows.
+        let mut referrers = catalog.referrers(&reference.table);
+        let (table, reference) =
+            referrers.find(|(t, r)| t.number == table.number && r.columns == reference.columns)?;
+        Some((table.name.clone(), reference.name.clone()))
+    }
+
+    /// What it changes about the tables so far.
+    pub fn pending(&self) -> Pending {
+        let changed = self.changed.as_ref();
+        changed.map_or_else(Pending::default, |(pending, _)| pending.clone())
+    }
+
+    /// `catalog` has the tables after all of `pending`.
+    pub fn change_tables(&mut self, pending: Pending, catalog: Arc<Catalog>) {
+        self.changed = Some((pending, catalog));
     }
 
     pub fn get(&self, key: &RowKey) -> Option<&OwnRow> {

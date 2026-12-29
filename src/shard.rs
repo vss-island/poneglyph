@@ -91,13 +91,18 @@
 //! than what the row has already, the state also changes what the row was in between. No read has seen
 //! that yet, see [`State::latest_time`].
 //!
-//! # Dropped tables
+//! # Dropped and altered tables
 //!
-//! A drop is one transaction with a [`Write::DropTables`] for every shard, so a table is gone everywhere or nowhere.
+//! A drop is one transaction with a [`Write::ChangeTables`] for every shard, so a table is gone everywhere or nowhere.
 //! While it is undecided, whatever comes for the table waits, and afterwards it is refused for ever, because each shard
 //! keeps the numbers of all that was dropped. The drop itself doesn't wait for holds that were there before. If their
 //! transactions are posted later, they do nothing to the table. Shard 0 knows all tables, and refuses the drop if others
-//! were made or dropped since the client looked for what depends on them.
+//! were changed since the client looked for what depends on them.
+//!
+//! A table gets a new definition in the same way. Only shard 0 has the definition, and all count how often a table got a
+//! new one. A transaction says which count its client knows, and is refused if there has been another since, and so is a
+//! read. Rows never change with the definition: those that are there, or are posted later by a transaction that was
+//! held before, can have fewer columns than the table. The session and the indexes know what these have instead.
 //!
 //! # Reads
 //!
@@ -138,7 +143,8 @@ use crate::record::{Attempt, Copies, Entry, Key, LoggedWrite, Record};
 use crate::state::{Checked, HasPosted, Hold, Part, Problem, State};
 use crate::storage::{Directory, Storage, StorageError};
 use crate::types::{
-    CommitReceipt, Duplicate, Reject, RowKey, ShardId, Steps, Transaction, Unreferenced, Write,
+    CommitReceipt, Duplicate, Reject, RowKey, ShardId, Steps, Transaction, Unreferenced, Versions,
+    Write,
 };
 
 mod attempts;
@@ -457,8 +463,13 @@ impl<S: Storage, T> Shard<S, T> {
             let mut parts = pending.parts(self.shard_count);
             parts.retain(|shard, _| pending.votes.missing.contains(shard));
             let prepared = parts.into_iter().map(|(shard, part)| {
-                let prepared =
-                    Prepared::new(prepared_at, part, &pending.steps, &pending.unreferenced);
+                let prepared = Prepared::new(
+                    prepared_at,
+                    part,
+                    &pending.steps,
+                    &pending.unreferenced,
+                    &pending.versions,
+                );
                 (shard, prepared)
             });
             for (shard, prepared) in prepared.collect::<Vec<_>>() {

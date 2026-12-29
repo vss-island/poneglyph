@@ -25,6 +25,8 @@ pub(crate) struct Index {
     pub number: TableNumber,
     pub table: TableNumber,
     pub columns: Arc<[u16]>,
+    /// See [`missing_values`].
+    pub missing: Arc<[u8]>,
     /// Reads of an earlier time can't use it. That is when the shard logged that there is this index, because what
     /// was removed before that isn't known. If additions from before the index are posted later, it is the time of the last
     /// one. They can come in another order, and then the entries that a row had between two of them aren't known.
@@ -61,7 +63,20 @@ pub(crate) struct IndexEntry {
 impl Index {
     /// The entry for a row with its key as in its [`RowKey`], or `None` if that can't be read.
     pub fn entry(&self, key: &[u8], row: &[u8]) -> Option<IndexEntry> {
-        Some(self.entry_of(key, &load_row(row)?))
+        let mut row = load_row(row)?;
+        if !self.missing.is_empty() {
+            let count = row.len();
+            let mut missing = &*self.missing;
+            while !missing.is_empty() {
+                let column = usize::from(u16::from_le_bytes(take(&mut missing)?));
+                let value = Value::load(&mut missing)?;
+                if column >= count {
+                    row.resize(row.len().max(column + 1), Value::Null);
+                    row[column] = value;
+                }
+            }
+        }
+        Some(self.entry_of(key, &row))
     }
 
     fn entry_of(&self, key: &[u8], row: &[Value]) -> IndexEntry {
@@ -113,6 +128,17 @@ impl IndexEntry {
     }
 }
 
+/// What an index knows of columns that were added to a table when it had rows. These rows don't have the columns, and
+/// mean the given values. Nulls can be left out.
+pub(crate) fn missing_values<'a>(columns: impl Iterator<Item = (u16, &'a Value)>) -> Arc<[u8]> {
+    let mut out = Vec::new();
+    for (column, value) in columns.filter(|(_, value)| !value.is_null()) {
+        out.extend(column.to_le_bytes());
+        value.store(&mut out);
+    }
+    out.into()
+}
+
 /// Adds the form that a value has in an entry. The order is that of the values, and null is the last.
 pub(crate) fn put_value(value: Option<&Value>, out: &mut Vec<u8>) {
     match value {
@@ -152,6 +178,7 @@ mod tests {
             number: TableNumber::new(9),
             table: TableNumber::new(1),
             columns: [2, 0].into(),
+            missing: [].into(),
             usable_from: Time::ZERO,
             progress: Progress::Ready,
         }
@@ -180,6 +207,22 @@ mod tests {
         });
         assert!(entries.is_sorted());
         assert!(entries[5].len() == MAX_VALUES + 4 && entries[4].len() < MAX_VALUES);
+    }
+
+    #[test]
+    fn a_row_from_before_a_column_was_added_has_an_entry_with_its_value() {
+        let values = [Value::Int(8), Value::Int(9), Value::Null];
+        let missing = missing_values((1..).zip(&values));
+        let index = Index { missing, ..index() };
+        let entry = |row: &[Value]| {
+            let stored = crate::sql::catalog::encode_row(row);
+            index.entry(b"row", &stored).unwrap()
+        };
+        let full = |third| index.entry_of(b"row", &[Value::Int(1), Value::Int(8), third]);
+        assert_eq!(entry(&[Value::Int(1)]), full(Value::Int(9)));
+        assert_eq!(entry(&[Value::Int(1), Value::Int(8)]), full(Value::Int(9)));
+        let with_null = [Value::Int(1), Value::Int(8), Value::Null];
+        assert_eq!(entry(&with_null), full(Value::Null));
     }
 
     #[test]

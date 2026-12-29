@@ -119,6 +119,7 @@ impl Open {
                 name: unique.name.clone(),
                 values: describe(unique, row),
                 was_free: self.expects_free.contains_key(&key),
+                version: table.version,
             };
             let (row, step) = match (old, new) {
                 (None, None) => continue,
@@ -328,7 +329,7 @@ fn entry_keys(table: &Table, row: Option<&[u8]>) -> impl Iterator<Item = RowKey>
 }
 
 fn decode_own(table: &Table, row: &[u8]) -> Vec<Value> {
-    decode_row(row, table.columns.len()).expect("it was just encoded")
+    table.decode_row(row).expect("it was just encoded")
 }
 
 /// The key of the row with these values of the primary key.

@@ -6,6 +6,7 @@
 //! PONEGLYPH_TEST_POSTGRES="host=127.0.0.1 user=postgres" cargo test --test postgres -- --ignored
 //! ```
 
+mod alters;
 #[path = "../common/mod.rs"]
 mod common;
 mod matrix;

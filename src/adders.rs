@@ -161,7 +161,7 @@ mod tests {
     use crate::sql::catalog::encode_row;
     use crate::sql::change::{Step, work_out};
     use crate::state::{Hold, Problem, State};
-    use crate::types::{RowKey, ShardId, Steps, Unreferenced, Write};
+    use crate::types::{RowKey, ShardId, Steps, Unreferenced, Versions, Write};
 
     const START: i64 = 100;
 
@@ -280,7 +280,12 @@ mod tests {
                         };
                         let checked = t
                             .state
-                            .check(&[(0, update)], &steps, &Unreferenced::new())
+                            .check(
+                                &[(0, update)],
+                                &steps,
+                                &Unreferenced::new(),
+                                &Versions::new(),
+                            )
                             .unwrap();
                         let writes = match checked {
                             Ok((_, writes)) => writes,
@@ -355,7 +360,12 @@ mod tests {
                         };
                         let checked = t
                             .state
-                            .check(&[(0, change)], &Steps::new(), &Unreferenced::new())
+                            .check(
+                                &[(0, change)],
+                                &Steps::new(),
+                                &Unreferenced::new(),
+                                &Versions::new(),
+                            )
                             .unwrap();
                         if let Ok((_, writes)) = checked {
                             let at = t.write(Record::Applied { writes });

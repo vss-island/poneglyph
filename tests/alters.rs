@@ -1,0 +1,339 @@
+//! Tables that are altered while others use them. What each statement answers is in `tests/slt/alters.slt`,
+//! random changes are compared with Postgres in `tests/postgres/alters.rs`, and crashes in the middle of a change
+//! are in `src/sim/drops.rs`.
+
+mod common;
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use common::{LITTLE_MEMORY, Rng, Server, simple, state};
+use poneglyph::{Backup, Connection, Database, Value};
+
+const TABLES: usize = 2;
+
+/// Runs statements up to the first error, and returns its code, or the rows of the last one.
+fn run<S: AsRef<str>>(
+    connection: &mut Connection,
+    statements: &[S],
+) -> Result<Vec<Vec<Value>>, String> {
+    let mut rows = Vec::new();
+    for sql in statements {
+        match connection.run(sql.as_ref()) {
+            Ok(result) => rows = result.rows,
+            Err(e) => {
+                let _ = connection.run("ROLLBACK");
+                assert!(!e.code.starts_with("XX"), "{sql}: {e}", sql = sql.as_ref());
+                return Err(e.code.to_string());
+            }
+        }
+    }
+    Ok(rows)
+}
+
+fn int(value: &Value) -> i64 {
+    match value {
+        Value::Int(n) => *n,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// How many times the default of each table was changed, or somebody has begun to.
+#[derive(Default)]
+struct Defaults {
+    confirmed: [AtomicI64; TABLES],
+    begun: [AtomicI64; TABLES],
+    changing: [Mutex<()>; TABLES],
+}
+
+impl Defaults {
+    fn change(&self, connection: &mut Connection, n: usize) -> Result<(), String> {
+        let _guard = self.changing[n].lock().unwrap();
+        let new = self.begun[n].fetch_add(1, Ordering::SeqCst) + 1;
+        loop {
+            let sql = format!("ALTER TABLE t{n} ALTER made_by SET DEFAULT {new}");
+            match run(connection, &[sql]) {
+                Ok(_) => break,
+                Err(code) => assert_eq!(code, "40001"),
+            }
+        }
+        self.confirmed[n].store(new, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// The tables swap their names, and the names keep their defaults. Nobody else sees a state in between.
+    fn swap(&self, connection: &mut Connection) {
+        let _guards = [0, 1].map(|n| self.changing[n].lock().unwrap());
+        let new = [0, 1].map(|n| self.begun[n].fetch_add(1, Ordering::SeqCst) + 1);
+        let sql = [
+            "BEGIN".into(),
+            "ALTER TABLE t0 RENAME TO t".into(),
+            "ALTER TABLE t1 RENAME TO t0".into(),
+            "ALTER TABLE t RENAME TO t1".into(),
+            format!("ALTER TABLE t0 ALTER made_by SET DEFAULT {}", new[0]),
+            format!("ALTER TABLE t1 ALTER made_by SET DEFAULT {}", new[1]),
+            "COMMIT".into(),
+        ];
+        while let Err(code) = run(connection, &sql) {
+            assert_eq!(code, "40001");
+        }
+        for (confirmed, new) in self.confirmed.iter().zip(new) {
+            confirmed.store(new, Ordering::SeqCst);
+        }
+    }
+
+    /// A row must have a default that the table had while it was inserted.
+    fn insert(&self, connection: &mut Connection, n: usize, id: usize) -> Result<(), String> {
+        let first = self.confirmed[n].load(Ordering::SeqCst);
+        let sql = format!(
+            "INSERT INTO t{n} (id, name) VALUES ({id}, 'name {id}'), ({0}, 'name {0}') RETURNING made_by",
+            id + 1
+        );
+        let rows = run(connection, &[sql])?;
+        let last = self.begun[n].load(Ordering::SeqCst);
+        for row in rows {
+            let found = int(&row[0]);
+            assert!((first..=last).contains(&found), "{first} {found} {last}");
+        }
+        Ok(())
+    }
+}
+
+/// Everything about a table, found by reading it all and by its indexes.
+fn check(connection: &mut Connection, n: usize) -> Result<i64, String> {
+    let sql = format!(
+        "SELECT count(*), count(b.id) FROM t{n} a
+         LEFT JOIN t{n} b ON b.made_by = a.made_by AND b.id = a.id"
+    );
+    let rows = run(connection, &[&sql])?;
+    assert_eq!(rows[0][0], rows[0][1], "{sql}");
+    let sql = format!("SELECT name FROM t{n} GROUP BY name HAVING count(*) > 1");
+    assert_eq!(run(connection, &[&sql])?, [] as [Vec<Value>; 0], "{sql}");
+    // Every row has the column, or none.
+    let sql = format!("SELECT count(*), count(extra), min(extra), max(extra) FROM t{n}");
+    if let Ok(rows) = run(connection, &[&sql]) {
+        assert_eq!(rows[0][0], rows[0][1], "{sql}");
+        assert_eq!(rows[0][2], rows[0][3], "{sql}");
+    }
+    Ok(int(&rows[0][0]))
+}
+
+/// What a client that knows nothing of the others does. It must be an answer that makes sense.
+fn step(connection: &mut Connection, rng: &mut Rng, defaults: &Defaults) -> bool {
+    let (n, id) = (rng.below(TABLES), rng.below(200));
+    let one = |sql: String| vec![sql];
+    let kind = rng.below(40);
+    let sql = match kind {
+        0 | 1 => return defaults.change(connection, n).is_ok(),
+        2 | 3 => one(format!(
+            "ALTER TABLE t{n} ADD COLUMN extra int NOT NULL DEFAULT {id} CHECK (extra = {id})"
+        )),
+        4 | 5 => one(format!("ALTER TABLE t{n} DROP COLUMN extra")),
+        6 => one(format!("ALTER TABLE t{n} RENAME note TO remark")),
+        7 => one(format!("ALTER TABLE t{n} RENAME remark TO note")),
+        8 => one(format!(
+            "CREATE INDEX IF NOT EXISTS i{n} ON t{n} (made_by, id)"
+        )),
+        9 => one(format!("DROP INDEX IF EXISTS i{n}")),
+        10 => one(format!(
+            "ALTER TABLE t{n} RENAME CONSTRAINT one{n} TO other{n}"
+        )),
+        11 => one(format!("ALTER INDEX other{n} RENAME TO one{n}")),
+        12 => {
+            defaults.swap(connection);
+            return true;
+        }
+        13..=16 => one(format!(
+            "UPDATE t{n} SET name = name || '+', note = 'changed' WHERE id = {id}"
+        )),
+        17..=19 => one(format!("DELETE FROM t{n} WHERE id = {id}")),
+        20..=25 => {
+            check(connection, n).unwrap();
+            return false;
+        }
+        _ => {
+            if let Err(code) = defaults.insert(connection, n, id) {
+                assert!(["23505", "40001"].contains(&&*code), "{code}");
+            }
+            return false;
+        }
+    };
+    match run(connection, &sql) {
+        Ok(_) => kind < 12,
+        Err(code) => {
+            let known = ["40001", "42701", "42703", "42704", "42P01"];
+            assert!(known.contains(&&*code), "{code}: {sql:?}");
+            false
+        }
+    }
+}
+
+#[test]
+fn tables_change_while_clients_use_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let open = |path: &Path| Arc::new(Database::open_with_memory(path, LITTLE_MEMORY).unwrap());
+    let database = Arc::new(Database::create(&path, 4).unwrap());
+    for n in 0..TABLES {
+        let sql = format!(
+            "CREATE TABLE t{n} (id int PRIMARY KEY, made_by int NOT NULL DEFAULT 0, note text,
+             name text CONSTRAINT one{n} UNIQUE)"
+        );
+        run(&mut database.connect().unwrap(), &[sql]).unwrap();
+    }
+    drop(database);
+    let defaults = Defaults::default();
+    let altered = AtomicUsize::new(0);
+    let contents = |database: &Arc<Database>| {
+        let mut connection = database.connect().unwrap();
+        (0..TABLES)
+            .map(|n| {
+                let count = check(&mut connection, n).unwrap();
+                let columns = format!(
+                    "SELECT column_name, is_nullable FROM information_schema.columns WHERE table_name = 't{n}'"
+                );
+                let columns = run(&mut connection, &[columns]).unwrap();
+                let rows = run(&mut connection, &[format!("SELECT * FROM t{n} ORDER BY id")]);
+                (count, columns, rows.unwrap())
+            })
+            .collect::<Vec<_>>()
+    };
+    for round in 0..5 * common::scale() {
+        let database = open(&path);
+        let is_over = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for client in 0..4 {
+                let mut connection = database.connect().unwrap();
+                let (is_over, altered, defaults) = (&is_over, &altered, &defaults);
+                scope.spawn(move || {
+                    let mut rng = Rng(common::first_seed() + round * 10 + client);
+                    while !is_over.load(Ordering::Relaxed) {
+                        let is_changed = step(&mut connection, &mut rng, defaults);
+                        altered.fetch_add(is_changed as usize, Ordering::Relaxed);
+                    }
+                });
+            }
+            std::thread::sleep(Duration::from_millis(600));
+            is_over.store(true, Ordering::Relaxed);
+        });
+        let before = contents(&database);
+        assert!(before.iter().any(|(count, ..)| *count > 0));
+        drop(database);
+        assert_eq!(contents(&open(&path)), before);
+    }
+    let altered = altered.into_inner();
+    println!("{altered} changes of tables");
+    assert!(altered > 50);
+
+    let database = open(&path);
+    database.back_up(dir.path().join("backup")).unwrap();
+    let copy = dir.path().join("copy");
+    let backup = Backup::open(dir.path().join("backup")).unwrap();
+    backup.restore(&copy).unwrap();
+    assert_eq!(contents(&open(&copy)), contents(&database));
+}
+
+/// Somebody drops the wrong column, and gets it back from a backup that was made after that.
+#[test]
+fn a_backup_brings_a_dropped_column_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = Arc::new(Database::create(dir.path().join("db"), 3).unwrap());
+    let mut connection = database.connect().unwrap();
+    let rows = (0..500).map(|id| format!("({id}, {id} * 2)"));
+    let rows = rows.collect::<Vec<_>>().join(", ");
+    run(
+        &mut connection,
+        &[
+            "CREATE TABLE t (id int PRIMARY KEY, a int)",
+            "CREATE INDEX i ON t (a)",
+            &format!("INSERT INTO t VALUES {rows}"),
+        ],
+    )
+    .unwrap();
+    let backup = dir.path().join("backup");
+    let before = database.back_up(&backup).unwrap().as_of;
+    run(
+        &mut connection,
+        &[
+            "ALTER TABLE t DROP a, ADD b text DEFAULT 'new'",
+            "CREATE INDEX i ON t (b)",
+            "ALTER TABLE t RENAME TO u",
+            "INSERT INTO u VALUES (500, 'newer')",
+        ],
+    )
+    .unwrap();
+    database.back_up(&backup).unwrap();
+
+    let backup = Backup::open(&backup).unwrap();
+    let restore = |backup: Backup, name: &str, sql: &str| {
+        let path = dir.path().join(name);
+        backup.restore(&path).unwrap();
+        let database = Arc::new(Database::open(path).unwrap());
+        let mut connection = database.connect().unwrap();
+        run(&mut connection, &[sql])
+    };
+    let count = |n: i64| Ok(vec![vec![Value::Int(n)]]);
+    let sql = "SELECT count(*) FROM u WHERE b = 'new'";
+    assert_eq!(restore(backup.clone(), "after", sql), count(500));
+    let earlier = backup.until(before).unwrap();
+    let sql = "SELECT id FROM t WHERE a = 84";
+    assert_eq!(restore(earlier.clone(), "before", sql), count(42));
+    let sql = "SELECT count(a) FROM t";
+    assert_eq!(restore(earlier, "all", sql), count(500));
+}
+
+/// Drivers keep prepared statements for as long as a connection lives.
+#[tokio::test(flavor = "multi_thread")]
+async fn prepared_statements_use_the_new_definition() {
+    let server = Server::start(3);
+    let (one, two) = (server.connect().await, server.connect().await);
+    let run = async |sql: &str| two.batch_execute(sql).await.unwrap();
+    run("CREATE TABLE t (id int PRIMARY KEY, a int, b int DEFAULT 1)").await;
+    let insert = one.prepare("INSERT INTO t (id, a) VALUES ($1, $2)");
+    let insert = insert.await.unwrap();
+    let select = one.prepare("SELECT a FROM t WHERE id = $1").await.unwrap();
+    let find = async |id: i32| {
+        let row = one.query_one(&select, &[&id]).await;
+        row.map(|row| row.get::<_, Option<i32>>(0))
+            .map_err(|e| state(&e))
+    };
+    one.execute(&insert, &[&1, &10]).await.unwrap();
+    // The columns stay where they are for the statements, whatever happens to others.
+    run("ALTER TABLE t DROP b, ADD c int DEFAULT 5").await;
+    one.execute(&insert, &[&2, &20]).await.unwrap();
+    assert_eq!((find(1).await, find(2).await), (Ok(Some(10)), Ok(Some(20))));
+    let rows = simple(&one, "SELECT * FROM t ORDER BY id").await.unwrap().0;
+    assert_eq!(rows, [["1", "10", "5"], ["2", "20", "5"]]);
+
+    // Another column has the name now.
+    run("ALTER TABLE t RENAME a TO b").await;
+    assert_eq!(find(1).await, Err("42703".into()));
+    run("ALTER TABLE t RENAME c TO a").await;
+    assert_eq!(find(1).await, Ok(Some(5)));
+    one.execute(&insert, &[&3, &30]).await.unwrap();
+    let rows = simple(&one, "SELECT * FROM t WHERE id = 3").await.unwrap();
+    assert_eq!(rows.0, [["3", "NULL", "30"]]);
+
+    // Now the driver would misread the rows.
+    run("ALTER TABLE t ALTER a TYPE bigint").await;
+    assert_eq!(find(1).await, Err("0A000".into()));
+
+    // A transaction that has begun to change the old table can't go on with the new one.
+    for (n, sql) in [
+        "INSERT INTO t VALUES (4)",
+        "UPDATE t SET b = 1 WHERE id = 1",
+        "DELETE FROM t WHERE id = 1",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        one.batch_execute(&format!("BEGIN; {sql}")).await.unwrap();
+        run(&format!("ALTER TABLE t ALTER b SET DEFAULT {n}")).await;
+        let error = one.batch_execute("COMMIT").await.unwrap_err();
+        assert_eq!(state(&error), "40001", "{sql}");
+    }
+    let rows = simple(&one, "SELECT id FROM t ORDER BY id").await.unwrap();
+    assert_eq!(rows.0, [["1"], ["2"], ["3"]]);
+}
