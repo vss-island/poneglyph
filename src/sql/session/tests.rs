@@ -583,6 +583,58 @@ fn a_restart_does_not_get_in_the_way_of_deletions() {
     }
 }
 
+/// The same if a shard is away, whose clock nobody can know then.
+#[test]
+fn a_lost_shard_does_not_get_in_the_way_of_deletions_from_others() {
+    for has_other_nodes in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let db = Arc::new(Database::create(&path, 4).unwrap());
+        let mut session = Session::new(db.clone());
+        let run = |session: &mut Session, sql: &str| block_on(session.run_script(sql)).1;
+        let sql = "CREATE TABLE items (id int PRIMARY KEY)";
+        assert!(run(&mut session, sql).is_none());
+        let items = db.catalog().table("items").unwrap().clone();
+        let shard = |id: &i64| {
+            items
+                .row_key(&[Value::Int(*id)])
+                .shard(db.ledger.shard_count())
+        };
+        let ids: Vec<_> = (0..).filter(|id| shard(id).0 == 1).take(20).collect();
+        let lost = crate::types::ShardId(2);
+        drop((session, db));
+        // With so little memory, the shards don't read their logs from the beginning.
+        let db = Arc::new(Database::open_with_memory(&path, 1).unwrap());
+        let mut session = Session::new(db.clone());
+        let hour = Duration::from_secs(3_600);
+        for id in &ids {
+            // This brings the clock of only one shard further ahead.
+            db.ledger
+                .saw(db.ledger.snapshot().unwrap().saturating_add(hour));
+            let sql = format!("INSERT INTO items VALUES ({id})");
+            assert!(run(&mut session, &sql).is_none());
+        }
+        drop((session, db));
+
+        let ledger = Ledger::open_with_memory(&path, 1).unwrap();
+        let question = crate::question::Tables { until: None };
+        ledger
+            .actors
+            .places()
+            .ask(lost, question, |_| panic!("a bug"));
+        while !ledger.has_failed(lost) {
+            std::thread::yield_now();
+        }
+        let db = Arc::new(Database::new(ledger, has_other_nodes).unwrap());
+        let mut session = Session::new(db);
+        let sql = format!("BEGIN; DELETE FROM items WHERE id = {}; COMMIT", ids[0]);
+        // With other nodes, the first try can fail.
+        let errors: Vec<_> = (0..2).map(|_| run(&mut session, &sql)).collect();
+        assert!(errors[1].is_none(), "{has_other_nodes}: {errors:?}");
+        assert!(has_other_nodes || errors[0].is_none(), "{errors:?}");
+    }
+}
+
 /// Shards can have clocks that are ahead of others. A row that is made after somebody has looked for such rows
 /// must still get a later time, also in a table that is new.
 #[test]

@@ -171,9 +171,10 @@ impl Database {
         self.reload_catalog_at(None)
     }
 
-    /// Makes sure that the catalog has all tables from before now, by the clock that is ahead of all others.
+    /// Makes sure that the catalog has all tables from before now, by the clock that is ahead of all others. A
+    /// shard that has stopped doesn't count, or a deletion that needs a newer catalog would always fail.
     fn refresh_catalog(&self) -> Result<(), Error> {
-        self.reload_catalog_at(Some(self.ledger.snapshot()?))
+        self.reload_catalog_at(Some(self.ledger.latest_known_clock()?))
     }
 
     /// A time that a clock has reached, and a catalog with every table that can ever have a row from before it.
@@ -215,10 +216,7 @@ fn load_catalog(
         Some(as_of) => as_of,
         None if has_other_nodes => ledger.catch_up_with(TABLES_SHARD)?,
         // A shard that has failed must not keep the others from getting new tables.
-        None => match ledger.snapshot() {
-            Ok(now) => now,
-            Err(_) => ledger.catch_up_with(TABLES_SHARD)?,
-        },
+        None => ledger.latest_known_clock()?,
     };
     let tables = ledger.tables(Some(as_of), None)?;
     // A row must get a later time than the table that it is for, or a backup could end between them.
