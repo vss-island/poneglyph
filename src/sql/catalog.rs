@@ -1,6 +1,6 @@
 //! What tables exist, their columns, and how their rows are stored.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use bigdecimal::{BigDecimal, RoundingMode};
@@ -658,7 +658,7 @@ pub(crate) fn decode_row(mut bytes: &[u8], columns: usize) -> Option<Vec<Value>>
     if bytes.is_empty() { row } else { None }
 }
 
-/// All tables and indexes at one moment. They are only ever added.
+/// All tables and indexes at one moment.
 #[derive(Clone, Debug)]
 pub(crate) struct Catalog {
     tables: HashMap<String, Arc<Table>>,
@@ -668,13 +668,33 @@ pub(crate) struct Catalog {
     schema_columns: Arc<SchemaTable>,
     /// The tables that refer to the one with this name, and which of their references do.
     referrers: HashMap<String, Vec<(Arc<Table>, usize)>>,
+    /// How often the list of tables had changed, see [`changes`](crate::state::changes).
+    pub changes: u64,
+    pub edition: Edition,
     /// All tables with an earlier time than this one are here.
     pub as_of: Time,
 }
 
+/// Two catalogs with the same one lack the same tables. So what was planned with one is still right with the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Edition {
+    /// The number of tables that were dropped.
+    dropped: u64,
+    /// Not 0 if a transaction is about to drop more.
+    view: u64,
+}
+
 impl Catalog {
-    /// `None` if an index can't be one of its table.
-    pub fn of(listings: impl IntoIterator<Item = Listing>, as_of: Time) -> Option<Self> {
+    /// `changes` counts those of the list that `listings` is from, without the dropped ones. `None` if an index can't
+    /// be one of its table.
+    pub fn of(
+        listings: impl IntoIterator<Item = Listing>,
+        changes: u64,
+        as_of: Time,
+    ) -> Option<Self> {
+        let listings: Vec<_> = listings.into_iter().collect();
+        // Each one was made, and the others were made and dropped.
+        let dropped = (changes - listings.len() as u64) / 2;
         let mut tables = HashMap::new();
         let mut indexes = HashMap::new();
         for listing in listings {
@@ -707,22 +727,13 @@ impl Catalog {
             .into_iter()
             .map(|(name, table)| (name, Arc::new(table)))
             .collect();
-        let mut referrers = HashMap::<_, Vec<_>>::new();
-        for table in tables.values() {
-            for (index, reference) in table.references.iter().enumerate() {
-                let referrers = referrers.entry(reference.table.clone()).or_default();
-                referrers.push((table.clone(), index));
-            }
-        }
-        // Like in Postgres, the error is about the first one.
-        for referrers in referrers.values_mut() {
-            referrers.sort_by(|(a, i), (b, j)| (&a.name, i).cmp(&(&b.name, j)));
-        }
         let text = |name| (name, Type::Text);
         Some(Self {
+            referrers: referrers(&tables),
             tables,
             indexes,
-            referrers,
+            changes,
+            edition: Edition { dropped, view: 0 },
             as_of,
             schema_tables: Arc::new(SchemaTable::new(
                 Listed::Tables,
@@ -750,9 +761,28 @@ impl Catalog {
         })
     }
 
-    /// The number of tables and indexes.
-    pub fn len(&self) -> usize {
-        self.tables.len() + self.indexes.len()
+    /// The same without some tables and indexes. `view` must be a number that is only used for these.
+    pub fn without(&self, dropped: &HashSet<TableNumber>, view: u64) -> Self {
+        let mut new = self.clone();
+        new.edition.view = view;
+        new.tables
+            .retain(|_, table| !dropped.contains(&table.number));
+        for table in new.tables.values_mut() {
+            if table.indexes.iter().any(|i| dropped.contains(&i.number)) {
+                let table = Arc::make_mut(table);
+                table.indexes.retain(|i| !dropped.contains(&i.number));
+            }
+        }
+        new.indexes
+            .retain(|_, (_, number)| !dropped.contains(number));
+        new.referrers = referrers(&new.tables);
+        new
+    }
+
+    /// A table as it is now, or `None` if it was dropped.
+    pub fn newest(&self, table: &Table) -> Option<&Arc<Table>> {
+        let newest = self.table(&table.name);
+        newest.filter(|newest| newest.number == table.number)
     }
 
     /// Whether there is a table or an index with this name.
@@ -795,8 +825,7 @@ impl Catalog {
                 let message = format!("\"{name}\" is an index, not a table");
                 return SqlError::new(code::WRONG_OBJECT, message);
             }
-            let message = format!("relation \"{schema_prefix}{name}\" does not exist");
-            let error = SqlError::new(code::NO_TABLE, message);
+            let error = SqlError::no_table(&format!("{schema_prefix}{name}"));
             if schema == Some("pg_catalog") || name.starts_with("pg_") {
                 return error.hint(
                     "Poneglyph has no Postgres system tables, which commands such as \\d use. \
@@ -807,9 +836,15 @@ impl Catalog {
         })
     }
 
-    pub fn schema_rows(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
+    /// The rows of a table about all tables, except for some.
+    pub fn schema_rows(
+        &self,
+        table: &SchemaTable,
+        except: &HashSet<TableNumber>,
+    ) -> Vec<Vec<Value>> {
         let text = |s: &str| Value::Text(s.into());
         let mut tables: Vec<_> = self.tables.values().collect();
+        tables.retain(|table| !except.contains(&table.number));
         tables.sort_by(|a, b| a.name.cmp(&b.name));
         let mut rows = Vec::new();
         for listed in tables {
@@ -834,6 +869,22 @@ impl Catalog {
         }
         rows
     }
+}
+
+/// See [`Catalog::referrers`].
+fn referrers(tables: &HashMap<String, Arc<Table>>) -> HashMap<String, Vec<(Arc<Table>, usize)>> {
+    let mut referrers = HashMap::<_, Vec<_>>::new();
+    for table in tables.values() {
+        for (index, reference) in table.references.iter().enumerate() {
+            let referrers = referrers.entry(reference.table.clone()).or_default();
+            referrers.push((table.clone(), index));
+        }
+    }
+    // Like in Postgres, the error is about the first one.
+    for referrers in referrers.values_mut() {
+        referrers.sort_by(|(a, i), (b, j)| (&a.name, i).cmp(&(&b.name, j)));
+    }
+    referrers
 }
 
 pub(crate) const DATABASE_NAME: &str = "poneglyph";
@@ -890,16 +941,16 @@ mod tests {
                     Listing::Table(orders()),
                     Listing::Index(number, "i".into(), index),
                 ];
-                Catalog::of(listings, Time::ZERO)
+                Catalog::of(listings, 2, Time::ZERO)
             };
             let found = catalog(&[4, 1]).unwrap();
             let (table, index) = found.index("i").unwrap();
             assert_eq!((&*table.name, &*index.columns), ("orders", &[4, 1][..]));
-            assert!(found.has("i") && found.table("i").is_none() && found.len() == 2);
+            assert!(found.has("i") && found.table("i").is_none() && found.changes == 2);
             assert!(catalog(&[5]).is_none());
             assert_eq!(index.unique.is_some(), is_unique);
             let alone = Listing::Index(number, "i".into(), index_of_nothing());
-            assert!(Catalog::of([alone], Time::ZERO).is_none());
+            assert!(Catalog::of([alone], 1, Time::ZERO).is_none());
         }
     }
 

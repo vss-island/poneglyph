@@ -3855,3 +3855,248 @@ query ?
 SELECT CAST(NULL AS timestamptz) = CAST(NULL AS timestamptz), CAST(NULL AS timestamptz) <> CAST(NULL AS timestamptz), CAST(NULL AS timestamptz) < CAST(NULL AS timestamptz), CAST(NULL AS timestamptz) <= CAST(NULL AS timestamptz), CAST(NULL AS timestamptz) > CAST(NULL AS timestamptz), CAST(NULL AS timestamptz) >= CAST(NULL AS timestamptz), CAST(NULL AS timestamptz) IS DISTINCT FROM CAST(NULL AS timestamptz), CAST(NULL AS timestamptz) IS NOT DISTINCT FROM CAST(NULL AS timestamptz)
 ----
 NULL NULL NULL NULL NULL NULL f t
+
+query ?
+SELECT CAST('0001-01-01' AS date) = CAST('0001-01-01' AS date), CAST('0001-01-01' AS date) <> CAST('0001-01-01' AS date), CAST('0001-01-01' AS date) < CAST('0001-01-01' AS date), CAST('0001-01-01' AS date) <= CAST('0001-01-01' AS date), CAST('0001-01-01' AS date) > CAST('0001-01-01' AS date), CAST('0001-01-01' AS date) >= CAST('0001-01-01' AS date), CAST('0001-01-01' AS date) IS DISTINCT FROM CAST('0001-01-01' AS date), CAST('0001-01-01' AS date) IS NOT DISTINCT FROM CAST('0001-01-01' AS date)
+----
+t f f t f t f t
+
+query ?
+SELECT CAST('0001-01-01' AS date) = CAST('1969-12-31' AS date), CAST('0001-01-01' AS date) <> CAST('1969-12-31' AS date), CAST('0001-01-01' AS date) < CAST('1969-12-31' AS date), CAST('0001-01-01' AS date) <= CAST('1969-12-31' AS date), CAST('0001-01-01' AS date) > CAST('1969-12-31' AS date), CAST('0001-01-01' AS date) >= CAST('1969-12-31' AS date), CAST('0001-01-01' AS date) IS DISTINCT FROM CAST('1969-12-31' AS date), CAST('0001-01-01' AS date) IS NOT DISTINCT FROM CAST('1969-12-31' AS date)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('0001-01-01' AS date) = CAST('1970-01-01' AS date), CAST('0001-01-01' AS date) <> CAST('1970-01-01' AS date), CAST('0001-01-01' AS date) < CAST('1970-01-01' AS date), CAST('0001-01-01' AS date) <= CAST('1970-01-01' AS date), CAST('0001-01-01' AS date) > CAST('1970-01-01' AS date), CAST('0001-01-01' AS date) >= CAST('1970-01-01' AS date), CAST('0001-01-01' AS date) IS DISTINCT FROM CAST('1970-01-01' AS date), CAST('0001-01-01' AS date) IS NOT DISTINCT FROM CAST('1970-01-01' AS date)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('0001-01-01' AS date) = CAST('2000-02-29' AS date), CAST('0001-01-01' AS date) <> CAST('2000-02-29' AS date), CAST('0001-01-01' AS date) < CAST('2000-02-29' AS date), CAST('0001-01-01' AS date) <= CAST('2000-02-29' AS date), CAST('0001-01-01' AS date) > CAST('2000-02-29' AS date), CAST('0001-01-01' AS date) >= CAST('2000-02-29' AS date), CAST('0001-01-01' AS date) IS DISTINCT FROM CAST('2000-02-29' AS date), CAST('0001-01-01' AS date) IS NOT DISTINCT FROM CAST('2000-02-29' AS date)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('0001-01-01' AS date) = CAST('9999-12-31' AS date), CAST('0001-01-01' AS date) <> CAST('9999-12-31' AS date), CAST('0001-01-01' AS date) < CAST('9999-12-31' AS date), CAST('0001-01-01' AS date) <= CAST('9999-12-31' AS date), CAST('0001-01-01' AS date) > CAST('9999-12-31' AS date), CAST('0001-01-01' AS date) >= CAST('9999-12-31' AS date), CAST('0001-01-01' AS date) IS DISTINCT FROM CAST('9999-12-31' AS date), CAST('0001-01-01' AS date) IS NOT DISTINCT FROM CAST('9999-12-31' AS date)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('0001-01-01' AS date) = CAST('10000-01-01' AS date), CAST('0001-01-01' AS date) <> CAST('10000-01-01' AS date), CAST('0001-01-01' AS date) < CAST('10000-01-01' AS date), CAST('0001-01-01' AS date) <= CAST('10000-01-01' AS date), CAST('0001-01-01' AS date) > CAST('10000-01-01' AS date), CAST('0001-01-01' AS date) >= CAST('10000-01-01' AS date), CAST('0001-01-01' AS date) IS DISTINCT FROM CAST('10000-01-01' AS date), CAST('0001-01-01' AS date) IS NOT DISTINCT FROM CAST('10000-01-01' AS date)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('0001-01-01' AS date) = CAST(NULL AS date), CAST('0001-01-01' AS date) <> CAST(NULL AS date), CAST('0001-01-01' AS date) < CAST(NULL AS date), CAST('0001-01-01' AS date) <= CAST(NULL AS date), CAST('0001-01-01' AS date) > CAST(NULL AS date), CAST('0001-01-01' AS date) >= CAST(NULL AS date), CAST('0001-01-01' AS date) IS DISTINCT FROM CAST(NULL AS date), CAST('0001-01-01' AS date) IS NOT DISTINCT FROM CAST(NULL AS date)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST('1969-12-31' AS date) = CAST('0001-01-01' AS date), CAST('1969-12-31' AS date) <> CAST('0001-01-01' AS date), CAST('1969-12-31' AS date) < CAST('0001-01-01' AS date), CAST('1969-12-31' AS date) <= CAST('0001-01-01' AS date), CAST('1969-12-31' AS date) > CAST('0001-01-01' AS date), CAST('1969-12-31' AS date) >= CAST('0001-01-01' AS date), CAST('1969-12-31' AS date) IS DISTINCT FROM CAST('0001-01-01' AS date), CAST('1969-12-31' AS date) IS NOT DISTINCT FROM CAST('0001-01-01' AS date)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('1969-12-31' AS date) = CAST('1969-12-31' AS date), CAST('1969-12-31' AS date) <> CAST('1969-12-31' AS date), CAST('1969-12-31' AS date) < CAST('1969-12-31' AS date), CAST('1969-12-31' AS date) <= CAST('1969-12-31' AS date), CAST('1969-12-31' AS date) > CAST('1969-12-31' AS date), CAST('1969-12-31' AS date) >= CAST('1969-12-31' AS date), CAST('1969-12-31' AS date) IS DISTINCT FROM CAST('1969-12-31' AS date), CAST('1969-12-31' AS date) IS NOT DISTINCT FROM CAST('1969-12-31' AS date)
+----
+t f f t f t f t
+
+query ?
+SELECT CAST('1969-12-31' AS date) = CAST('1970-01-01' AS date), CAST('1969-12-31' AS date) <> CAST('1970-01-01' AS date), CAST('1969-12-31' AS date) < CAST('1970-01-01' AS date), CAST('1969-12-31' AS date) <= CAST('1970-01-01' AS date), CAST('1969-12-31' AS date) > CAST('1970-01-01' AS date), CAST('1969-12-31' AS date) >= CAST('1970-01-01' AS date), CAST('1969-12-31' AS date) IS DISTINCT FROM CAST('1970-01-01' AS date), CAST('1969-12-31' AS date) IS NOT DISTINCT FROM CAST('1970-01-01' AS date)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('1969-12-31' AS date) = CAST('2000-02-29' AS date), CAST('1969-12-31' AS date) <> CAST('2000-02-29' AS date), CAST('1969-12-31' AS date) < CAST('2000-02-29' AS date), CAST('1969-12-31' AS date) <= CAST('2000-02-29' AS date), CAST('1969-12-31' AS date) > CAST('2000-02-29' AS date), CAST('1969-12-31' AS date) >= CAST('2000-02-29' AS date), CAST('1969-12-31' AS date) IS DISTINCT FROM CAST('2000-02-29' AS date), CAST('1969-12-31' AS date) IS NOT DISTINCT FROM CAST('2000-02-29' AS date)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('1969-12-31' AS date) = CAST('9999-12-31' AS date), CAST('1969-12-31' AS date) <> CAST('9999-12-31' AS date), CAST('1969-12-31' AS date) < CAST('9999-12-31' AS date), CAST('1969-12-31' AS date) <= CAST('9999-12-31' AS date), CAST('1969-12-31' AS date) > CAST('9999-12-31' AS date), CAST('1969-12-31' AS date) >= CAST('9999-12-31' AS date), CAST('1969-12-31' AS date) IS DISTINCT FROM CAST('9999-12-31' AS date), CAST('1969-12-31' AS date) IS NOT DISTINCT FROM CAST('9999-12-31' AS date)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('1969-12-31' AS date) = CAST('10000-01-01' AS date), CAST('1969-12-31' AS date) <> CAST('10000-01-01' AS date), CAST('1969-12-31' AS date) < CAST('10000-01-01' AS date), CAST('1969-12-31' AS date) <= CAST('10000-01-01' AS date), CAST('1969-12-31' AS date) > CAST('10000-01-01' AS date), CAST('1969-12-31' AS date) >= CAST('10000-01-01' AS date), CAST('1969-12-31' AS date) IS DISTINCT FROM CAST('10000-01-01' AS date), CAST('1969-12-31' AS date) IS NOT DISTINCT FROM CAST('10000-01-01' AS date)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('1969-12-31' AS date) = CAST(NULL AS date), CAST('1969-12-31' AS date) <> CAST(NULL AS date), CAST('1969-12-31' AS date) < CAST(NULL AS date), CAST('1969-12-31' AS date) <= CAST(NULL AS date), CAST('1969-12-31' AS date) > CAST(NULL AS date), CAST('1969-12-31' AS date) >= CAST(NULL AS date), CAST('1969-12-31' AS date) IS DISTINCT FROM CAST(NULL AS date), CAST('1969-12-31' AS date) IS NOT DISTINCT FROM CAST(NULL AS date)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST('1970-01-01' AS date) = CAST('0001-01-01' AS date), CAST('1970-01-01' AS date) <> CAST('0001-01-01' AS date), CAST('1970-01-01' AS date) < CAST('0001-01-01' AS date), CAST('1970-01-01' AS date) <= CAST('0001-01-01' AS date), CAST('1970-01-01' AS date) > CAST('0001-01-01' AS date), CAST('1970-01-01' AS date) >= CAST('0001-01-01' AS date), CAST('1970-01-01' AS date) IS DISTINCT FROM CAST('0001-01-01' AS date), CAST('1970-01-01' AS date) IS NOT DISTINCT FROM CAST('0001-01-01' AS date)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('1970-01-01' AS date) = CAST('1969-12-31' AS date), CAST('1970-01-01' AS date) <> CAST('1969-12-31' AS date), CAST('1970-01-01' AS date) < CAST('1969-12-31' AS date), CAST('1970-01-01' AS date) <= CAST('1969-12-31' AS date), CAST('1970-01-01' AS date) > CAST('1969-12-31' AS date), CAST('1970-01-01' AS date) >= CAST('1969-12-31' AS date), CAST('1970-01-01' AS date) IS DISTINCT FROM CAST('1969-12-31' AS date), CAST('1970-01-01' AS date) IS NOT DISTINCT FROM CAST('1969-12-31' AS date)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('1970-01-01' AS date) = CAST('1970-01-01' AS date), CAST('1970-01-01' AS date) <> CAST('1970-01-01' AS date), CAST('1970-01-01' AS date) < CAST('1970-01-01' AS date), CAST('1970-01-01' AS date) <= CAST('1970-01-01' AS date), CAST('1970-01-01' AS date) > CAST('1970-01-01' AS date), CAST('1970-01-01' AS date) >= CAST('1970-01-01' AS date), CAST('1970-01-01' AS date) IS DISTINCT FROM CAST('1970-01-01' AS date), CAST('1970-01-01' AS date) IS NOT DISTINCT FROM CAST('1970-01-01' AS date)
+----
+t f f t f t f t
+
+query ?
+SELECT CAST('1970-01-01' AS date) = CAST('2000-02-29' AS date), CAST('1970-01-01' AS date) <> CAST('2000-02-29' AS date), CAST('1970-01-01' AS date) < CAST('2000-02-29' AS date), CAST('1970-01-01' AS date) <= CAST('2000-02-29' AS date), CAST('1970-01-01' AS date) > CAST('2000-02-29' AS date), CAST('1970-01-01' AS date) >= CAST('2000-02-29' AS date), CAST('1970-01-01' AS date) IS DISTINCT FROM CAST('2000-02-29' AS date), CAST('1970-01-01' AS date) IS NOT DISTINCT FROM CAST('2000-02-29' AS date)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('1970-01-01' AS date) = CAST('9999-12-31' AS date), CAST('1970-01-01' AS date) <> CAST('9999-12-31' AS date), CAST('1970-01-01' AS date) < CAST('9999-12-31' AS date), CAST('1970-01-01' AS date) <= CAST('9999-12-31' AS date), CAST('1970-01-01' AS date) > CAST('9999-12-31' AS date), CAST('1970-01-01' AS date) >= CAST('9999-12-31' AS date), CAST('1970-01-01' AS date) IS DISTINCT FROM CAST('9999-12-31' AS date), CAST('1970-01-01' AS date) IS NOT DISTINCT FROM CAST('9999-12-31' AS date)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('1970-01-01' AS date) = CAST('10000-01-01' AS date), CAST('1970-01-01' AS date) <> CAST('10000-01-01' AS date), CAST('1970-01-01' AS date) < CAST('10000-01-01' AS date), CAST('1970-01-01' AS date) <= CAST('10000-01-01' AS date), CAST('1970-01-01' AS date) > CAST('10000-01-01' AS date), CAST('1970-01-01' AS date) >= CAST('10000-01-01' AS date), CAST('1970-01-01' AS date) IS DISTINCT FROM CAST('10000-01-01' AS date), CAST('1970-01-01' AS date) IS NOT DISTINCT FROM CAST('10000-01-01' AS date)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('1970-01-01' AS date) = CAST(NULL AS date), CAST('1970-01-01' AS date) <> CAST(NULL AS date), CAST('1970-01-01' AS date) < CAST(NULL AS date), CAST('1970-01-01' AS date) <= CAST(NULL AS date), CAST('1970-01-01' AS date) > CAST(NULL AS date), CAST('1970-01-01' AS date) >= CAST(NULL AS date), CAST('1970-01-01' AS date) IS DISTINCT FROM CAST(NULL AS date), CAST('1970-01-01' AS date) IS NOT DISTINCT FROM CAST(NULL AS date)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST('2000-02-29' AS date) = CAST('0001-01-01' AS date), CAST('2000-02-29' AS date) <> CAST('0001-01-01' AS date), CAST('2000-02-29' AS date) < CAST('0001-01-01' AS date), CAST('2000-02-29' AS date) <= CAST('0001-01-01' AS date), CAST('2000-02-29' AS date) > CAST('0001-01-01' AS date), CAST('2000-02-29' AS date) >= CAST('0001-01-01' AS date), CAST('2000-02-29' AS date) IS DISTINCT FROM CAST('0001-01-01' AS date), CAST('2000-02-29' AS date) IS NOT DISTINCT FROM CAST('0001-01-01' AS date)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('2000-02-29' AS date) = CAST('1969-12-31' AS date), CAST('2000-02-29' AS date) <> CAST('1969-12-31' AS date), CAST('2000-02-29' AS date) < CAST('1969-12-31' AS date), CAST('2000-02-29' AS date) <= CAST('1969-12-31' AS date), CAST('2000-02-29' AS date) > CAST('1969-12-31' AS date), CAST('2000-02-29' AS date) >= CAST('1969-12-31' AS date), CAST('2000-02-29' AS date) IS DISTINCT FROM CAST('1969-12-31' AS date), CAST('2000-02-29' AS date) IS NOT DISTINCT FROM CAST('1969-12-31' AS date)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('2000-02-29' AS date) = CAST('1970-01-01' AS date), CAST('2000-02-29' AS date) <> CAST('1970-01-01' AS date), CAST('2000-02-29' AS date) < CAST('1970-01-01' AS date), CAST('2000-02-29' AS date) <= CAST('1970-01-01' AS date), CAST('2000-02-29' AS date) > CAST('1970-01-01' AS date), CAST('2000-02-29' AS date) >= CAST('1970-01-01' AS date), CAST('2000-02-29' AS date) IS DISTINCT FROM CAST('1970-01-01' AS date), CAST('2000-02-29' AS date) IS NOT DISTINCT FROM CAST('1970-01-01' AS date)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('2000-02-29' AS date) = CAST('2000-02-29' AS date), CAST('2000-02-29' AS date) <> CAST('2000-02-29' AS date), CAST('2000-02-29' AS date) < CAST('2000-02-29' AS date), CAST('2000-02-29' AS date) <= CAST('2000-02-29' AS date), CAST('2000-02-29' AS date) > CAST('2000-02-29' AS date), CAST('2000-02-29' AS date) >= CAST('2000-02-29' AS date), CAST('2000-02-29' AS date) IS DISTINCT FROM CAST('2000-02-29' AS date), CAST('2000-02-29' AS date) IS NOT DISTINCT FROM CAST('2000-02-29' AS date)
+----
+t f f t f t f t
+
+query ?
+SELECT CAST('2000-02-29' AS date) = CAST('9999-12-31' AS date), CAST('2000-02-29' AS date) <> CAST('9999-12-31' AS date), CAST('2000-02-29' AS date) < CAST('9999-12-31' AS date), CAST('2000-02-29' AS date) <= CAST('9999-12-31' AS date), CAST('2000-02-29' AS date) > CAST('9999-12-31' AS date), CAST('2000-02-29' AS date) >= CAST('9999-12-31' AS date), CAST('2000-02-29' AS date) IS DISTINCT FROM CAST('9999-12-31' AS date), CAST('2000-02-29' AS date) IS NOT DISTINCT FROM CAST('9999-12-31' AS date)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('2000-02-29' AS date) = CAST('10000-01-01' AS date), CAST('2000-02-29' AS date) <> CAST('10000-01-01' AS date), CAST('2000-02-29' AS date) < CAST('10000-01-01' AS date), CAST('2000-02-29' AS date) <= CAST('10000-01-01' AS date), CAST('2000-02-29' AS date) > CAST('10000-01-01' AS date), CAST('2000-02-29' AS date) >= CAST('10000-01-01' AS date), CAST('2000-02-29' AS date) IS DISTINCT FROM CAST('10000-01-01' AS date), CAST('2000-02-29' AS date) IS NOT DISTINCT FROM CAST('10000-01-01' AS date)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('2000-02-29' AS date) = CAST(NULL AS date), CAST('2000-02-29' AS date) <> CAST(NULL AS date), CAST('2000-02-29' AS date) < CAST(NULL AS date), CAST('2000-02-29' AS date) <= CAST(NULL AS date), CAST('2000-02-29' AS date) > CAST(NULL AS date), CAST('2000-02-29' AS date) >= CAST(NULL AS date), CAST('2000-02-29' AS date) IS DISTINCT FROM CAST(NULL AS date), CAST('2000-02-29' AS date) IS NOT DISTINCT FROM CAST(NULL AS date)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST('9999-12-31' AS date) = CAST('0001-01-01' AS date), CAST('9999-12-31' AS date) <> CAST('0001-01-01' AS date), CAST('9999-12-31' AS date) < CAST('0001-01-01' AS date), CAST('9999-12-31' AS date) <= CAST('0001-01-01' AS date), CAST('9999-12-31' AS date) > CAST('0001-01-01' AS date), CAST('9999-12-31' AS date) >= CAST('0001-01-01' AS date), CAST('9999-12-31' AS date) IS DISTINCT FROM CAST('0001-01-01' AS date), CAST('9999-12-31' AS date) IS NOT DISTINCT FROM CAST('0001-01-01' AS date)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('9999-12-31' AS date) = CAST('1969-12-31' AS date), CAST('9999-12-31' AS date) <> CAST('1969-12-31' AS date), CAST('9999-12-31' AS date) < CAST('1969-12-31' AS date), CAST('9999-12-31' AS date) <= CAST('1969-12-31' AS date), CAST('9999-12-31' AS date) > CAST('1969-12-31' AS date), CAST('9999-12-31' AS date) >= CAST('1969-12-31' AS date), CAST('9999-12-31' AS date) IS DISTINCT FROM CAST('1969-12-31' AS date), CAST('9999-12-31' AS date) IS NOT DISTINCT FROM CAST('1969-12-31' AS date)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('9999-12-31' AS date) = CAST('1970-01-01' AS date), CAST('9999-12-31' AS date) <> CAST('1970-01-01' AS date), CAST('9999-12-31' AS date) < CAST('1970-01-01' AS date), CAST('9999-12-31' AS date) <= CAST('1970-01-01' AS date), CAST('9999-12-31' AS date) > CAST('1970-01-01' AS date), CAST('9999-12-31' AS date) >= CAST('1970-01-01' AS date), CAST('9999-12-31' AS date) IS DISTINCT FROM CAST('1970-01-01' AS date), CAST('9999-12-31' AS date) IS NOT DISTINCT FROM CAST('1970-01-01' AS date)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('9999-12-31' AS date) = CAST('2000-02-29' AS date), CAST('9999-12-31' AS date) <> CAST('2000-02-29' AS date), CAST('9999-12-31' AS date) < CAST('2000-02-29' AS date), CAST('9999-12-31' AS date) <= CAST('2000-02-29' AS date), CAST('9999-12-31' AS date) > CAST('2000-02-29' AS date), CAST('9999-12-31' AS date) >= CAST('2000-02-29' AS date), CAST('9999-12-31' AS date) IS DISTINCT FROM CAST('2000-02-29' AS date), CAST('9999-12-31' AS date) IS NOT DISTINCT FROM CAST('2000-02-29' AS date)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('9999-12-31' AS date) = CAST('9999-12-31' AS date), CAST('9999-12-31' AS date) <> CAST('9999-12-31' AS date), CAST('9999-12-31' AS date) < CAST('9999-12-31' AS date), CAST('9999-12-31' AS date) <= CAST('9999-12-31' AS date), CAST('9999-12-31' AS date) > CAST('9999-12-31' AS date), CAST('9999-12-31' AS date) >= CAST('9999-12-31' AS date), CAST('9999-12-31' AS date) IS DISTINCT FROM CAST('9999-12-31' AS date), CAST('9999-12-31' AS date) IS NOT DISTINCT FROM CAST('9999-12-31' AS date)
+----
+t f f t f t f t
+
+query ?
+SELECT CAST('9999-12-31' AS date) = CAST('10000-01-01' AS date), CAST('9999-12-31' AS date) <> CAST('10000-01-01' AS date), CAST('9999-12-31' AS date) < CAST('10000-01-01' AS date), CAST('9999-12-31' AS date) <= CAST('10000-01-01' AS date), CAST('9999-12-31' AS date) > CAST('10000-01-01' AS date), CAST('9999-12-31' AS date) >= CAST('10000-01-01' AS date), CAST('9999-12-31' AS date) IS DISTINCT FROM CAST('10000-01-01' AS date), CAST('9999-12-31' AS date) IS NOT DISTINCT FROM CAST('10000-01-01' AS date)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('9999-12-31' AS date) = CAST(NULL AS date), CAST('9999-12-31' AS date) <> CAST(NULL AS date), CAST('9999-12-31' AS date) < CAST(NULL AS date), CAST('9999-12-31' AS date) <= CAST(NULL AS date), CAST('9999-12-31' AS date) > CAST(NULL AS date), CAST('9999-12-31' AS date) >= CAST(NULL AS date), CAST('9999-12-31' AS date) IS DISTINCT FROM CAST(NULL AS date), CAST('9999-12-31' AS date) IS NOT DISTINCT FROM CAST(NULL AS date)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST('10000-01-01' AS date) = CAST('0001-01-01' AS date), CAST('10000-01-01' AS date) <> CAST('0001-01-01' AS date), CAST('10000-01-01' AS date) < CAST('0001-01-01' AS date), CAST('10000-01-01' AS date) <= CAST('0001-01-01' AS date), CAST('10000-01-01' AS date) > CAST('0001-01-01' AS date), CAST('10000-01-01' AS date) >= CAST('0001-01-01' AS date), CAST('10000-01-01' AS date) IS DISTINCT FROM CAST('0001-01-01' AS date), CAST('10000-01-01' AS date) IS NOT DISTINCT FROM CAST('0001-01-01' AS date)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('10000-01-01' AS date) = CAST('1969-12-31' AS date), CAST('10000-01-01' AS date) <> CAST('1969-12-31' AS date), CAST('10000-01-01' AS date) < CAST('1969-12-31' AS date), CAST('10000-01-01' AS date) <= CAST('1969-12-31' AS date), CAST('10000-01-01' AS date) > CAST('1969-12-31' AS date), CAST('10000-01-01' AS date) >= CAST('1969-12-31' AS date), CAST('10000-01-01' AS date) IS DISTINCT FROM CAST('1969-12-31' AS date), CAST('10000-01-01' AS date) IS NOT DISTINCT FROM CAST('1969-12-31' AS date)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('10000-01-01' AS date) = CAST('1970-01-01' AS date), CAST('10000-01-01' AS date) <> CAST('1970-01-01' AS date), CAST('10000-01-01' AS date) < CAST('1970-01-01' AS date), CAST('10000-01-01' AS date) <= CAST('1970-01-01' AS date), CAST('10000-01-01' AS date) > CAST('1970-01-01' AS date), CAST('10000-01-01' AS date) >= CAST('1970-01-01' AS date), CAST('10000-01-01' AS date) IS DISTINCT FROM CAST('1970-01-01' AS date), CAST('10000-01-01' AS date) IS NOT DISTINCT FROM CAST('1970-01-01' AS date)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('10000-01-01' AS date) = CAST('2000-02-29' AS date), CAST('10000-01-01' AS date) <> CAST('2000-02-29' AS date), CAST('10000-01-01' AS date) < CAST('2000-02-29' AS date), CAST('10000-01-01' AS date) <= CAST('2000-02-29' AS date), CAST('10000-01-01' AS date) > CAST('2000-02-29' AS date), CAST('10000-01-01' AS date) >= CAST('2000-02-29' AS date), CAST('10000-01-01' AS date) IS DISTINCT FROM CAST('2000-02-29' AS date), CAST('10000-01-01' AS date) IS NOT DISTINCT FROM CAST('2000-02-29' AS date)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('10000-01-01' AS date) = CAST('9999-12-31' AS date), CAST('10000-01-01' AS date) <> CAST('9999-12-31' AS date), CAST('10000-01-01' AS date) < CAST('9999-12-31' AS date), CAST('10000-01-01' AS date) <= CAST('9999-12-31' AS date), CAST('10000-01-01' AS date) > CAST('9999-12-31' AS date), CAST('10000-01-01' AS date) >= CAST('9999-12-31' AS date), CAST('10000-01-01' AS date) IS DISTINCT FROM CAST('9999-12-31' AS date), CAST('10000-01-01' AS date) IS NOT DISTINCT FROM CAST('9999-12-31' AS date)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('10000-01-01' AS date) = CAST('10000-01-01' AS date), CAST('10000-01-01' AS date) <> CAST('10000-01-01' AS date), CAST('10000-01-01' AS date) < CAST('10000-01-01' AS date), CAST('10000-01-01' AS date) <= CAST('10000-01-01' AS date), CAST('10000-01-01' AS date) > CAST('10000-01-01' AS date), CAST('10000-01-01' AS date) >= CAST('10000-01-01' AS date), CAST('10000-01-01' AS date) IS DISTINCT FROM CAST('10000-01-01' AS date), CAST('10000-01-01' AS date) IS NOT DISTINCT FROM CAST('10000-01-01' AS date)
+----
+t f f t f t f t
+
+query ?
+SELECT CAST('10000-01-01' AS date) = CAST(NULL AS date), CAST('10000-01-01' AS date) <> CAST(NULL AS date), CAST('10000-01-01' AS date) < CAST(NULL AS date), CAST('10000-01-01' AS date) <= CAST(NULL AS date), CAST('10000-01-01' AS date) > CAST(NULL AS date), CAST('10000-01-01' AS date) >= CAST(NULL AS date), CAST('10000-01-01' AS date) IS DISTINCT FROM CAST(NULL AS date), CAST('10000-01-01' AS date) IS NOT DISTINCT FROM CAST(NULL AS date)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST(NULL AS date) = CAST('0001-01-01' AS date), CAST(NULL AS date) <> CAST('0001-01-01' AS date), CAST(NULL AS date) < CAST('0001-01-01' AS date), CAST(NULL AS date) <= CAST('0001-01-01' AS date), CAST(NULL AS date) > CAST('0001-01-01' AS date), CAST(NULL AS date) >= CAST('0001-01-01' AS date), CAST(NULL AS date) IS DISTINCT FROM CAST('0001-01-01' AS date), CAST(NULL AS date) IS NOT DISTINCT FROM CAST('0001-01-01' AS date)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST(NULL AS date) = CAST('1969-12-31' AS date), CAST(NULL AS date) <> CAST('1969-12-31' AS date), CAST(NULL AS date) < CAST('1969-12-31' AS date), CAST(NULL AS date) <= CAST('1969-12-31' AS date), CAST(NULL AS date) > CAST('1969-12-31' AS date), CAST(NULL AS date) >= CAST('1969-12-31' AS date), CAST(NULL AS date) IS DISTINCT FROM CAST('1969-12-31' AS date), CAST(NULL AS date) IS NOT DISTINCT FROM CAST('1969-12-31' AS date)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST(NULL AS date) = CAST('1970-01-01' AS date), CAST(NULL AS date) <> CAST('1970-01-01' AS date), CAST(NULL AS date) < CAST('1970-01-01' AS date), CAST(NULL AS date) <= CAST('1970-01-01' AS date), CAST(NULL AS date) > CAST('1970-01-01' AS date), CAST(NULL AS date) >= CAST('1970-01-01' AS date), CAST(NULL AS date) IS DISTINCT FROM CAST('1970-01-01' AS date), CAST(NULL AS date) IS NOT DISTINCT FROM CAST('1970-01-01' AS date)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST(NULL AS date) = CAST('2000-02-29' AS date), CAST(NULL AS date) <> CAST('2000-02-29' AS date), CAST(NULL AS date) < CAST('2000-02-29' AS date), CAST(NULL AS date) <= CAST('2000-02-29' AS date), CAST(NULL AS date) > CAST('2000-02-29' AS date), CAST(NULL AS date) >= CAST('2000-02-29' AS date), CAST(NULL AS date) IS DISTINCT FROM CAST('2000-02-29' AS date), CAST(NULL AS date) IS NOT DISTINCT FROM CAST('2000-02-29' AS date)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST(NULL AS date) = CAST('9999-12-31' AS date), CAST(NULL AS date) <> CAST('9999-12-31' AS date), CAST(NULL AS date) < CAST('9999-12-31' AS date), CAST(NULL AS date) <= CAST('9999-12-31' AS date), CAST(NULL AS date) > CAST('9999-12-31' AS date), CAST(NULL AS date) >= CAST('9999-12-31' AS date), CAST(NULL AS date) IS DISTINCT FROM CAST('9999-12-31' AS date), CAST(NULL AS date) IS NOT DISTINCT FROM CAST('9999-12-31' AS date)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST(NULL AS date) = CAST('10000-01-01' AS date), CAST(NULL AS date) <> CAST('10000-01-01' AS date), CAST(NULL AS date) < CAST('10000-01-01' AS date), CAST(NULL AS date) <= CAST('10000-01-01' AS date), CAST(NULL AS date) > CAST('10000-01-01' AS date), CAST(NULL AS date) >= CAST('10000-01-01' AS date), CAST(NULL AS date) IS DISTINCT FROM CAST('10000-01-01' AS date), CAST(NULL AS date) IS NOT DISTINCT FROM CAST('10000-01-01' AS date)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST(NULL AS date) = CAST(NULL AS date), CAST(NULL AS date) <> CAST(NULL AS date), CAST(NULL AS date) < CAST(NULL AS date), CAST(NULL AS date) <= CAST(NULL AS date), CAST(NULL AS date) > CAST(NULL AS date), CAST(NULL AS date) >= CAST(NULL AS date), CAST(NULL AS date) IS DISTINCT FROM CAST(NULL AS date), CAST(NULL AS date) IS NOT DISTINCT FROM CAST(NULL AS date)
+----
+NULL NULL NULL NULL NULL NULL f t

@@ -23,7 +23,7 @@ use super::plan::{Change, MAX_CHANGED};
 use super::select;
 use super::value::Value;
 use super::{Database, ledger_error};
-use crate::numbers::{RowPlace, Time};
+use crate::numbers::{RowPlace, TableNumber, Time};
 use crate::types::{Reject, RowKey, RowRange};
 
 /// A row that a statement has found, and what becomes of it.
@@ -325,6 +325,8 @@ fn length(value: &Value) -> usize {
 #[derive(Default)]
 pub(crate) struct OwnRows {
     rows: BTreeMap<RowKey, OwnRow>,
+    /// The tables and indexes that it drops at the commit.
+    dropped: HashSet<TableNumber>,
     /// The open rows that the current statement has looked at.
     looked_at: Mutex<Vec<RowKey>>,
     /// How much work it has left to the shards so far, see [`MAX_WORK`].
@@ -367,6 +369,14 @@ pub(crate) struct OwnRow {
 impl OwnRows {
     pub fn len(&self) -> usize {
         self.rows.len()
+    }
+
+    pub fn dropped(&self) -> &HashSet<TableNumber> {
+        &self.dropped
+    }
+
+    pub fn drop_tables(&mut self, numbers: impl IntoIterator<Item = TableNumber>) {
+        self.dropped.extend(numbers);
     }
 
     pub fn get(&self, key: &RowKey) -> Option<&OwnRow> {

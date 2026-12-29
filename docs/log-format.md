@@ -97,6 +97,7 @@ the Unix epoch and strictly increase within a shard.
 | 7, leave a row as it is | table (4), place (2), key length (4), key, posting time of the row (8) |
 | 8, need a row | table (4), place (2), key length (4), key |
 | 9, make an index | shard (2), number of the index (4), table (4), number of columns (2), and for each its position in the row from 0 (2) |
+| 10, drop tables and indexes | shard (2), how many (4), and their numbers (4 each) |
 
 - Types 1 and 2 opened accounts and posted transfers, which older versions had built in. A log with one of them
   is refused, and only those older versions can read it. Its database doesn't open, or if it is part of a cluster
@@ -122,6 +123,11 @@ the Unix epoch and strictly increase within a shard.
 - "Make an index" is in the log of every shard, after "create a table" with the definition of the index in that of shard 0.
   The log doesn't have the entries of an index, because a shard makes them from its rows. A shard may get this
   write more than once, and then only the first one counts.
+- "Drop tables and indexes" is in the logs of all shards, as one transaction. The numbers of a table's indexes are there
+  too. Numbers are never used again, but on shard 0 the names are free from then on.
+- A transaction that a shard held before a drop can be posted after it. Whatever it writes to the dropped tables then
+  has no effect and isn't checked, because their rows can already be gone from the store. No later hold can have
+  such a write.
 - Keys, rows and definitions are lists of SQL values, described below.
 
 New kinds of record and write get new type numbers. A reader refuses a type it doesn't know.
@@ -141,6 +147,7 @@ Each value is a type (1) and its bytes. The type of the column is not needed to 
 | 4 | text | length (4), UTF-8 |
 | 5 | UUID | in the usual UUID order (16) |
 | 6 | timestamptz | microseconds since the Unix epoch, signed (8) |
+| 7 | date | days since the Unix epoch, signed (4) |
 
 A row holds the values of all its columns in order. Its key holds the columns of the primary key, in
 another form, in which the bytes of keys have the same order as their values. It has no types:
@@ -149,6 +156,7 @@ another form, in which the bytes of keys have the same order as their values. It
 | --- | --- |
 | boolean | 0 or 1 (1) |
 | integer, timestamptz | big-endian, with the highest bit flipped (8) |
+| date | big-endian, with the highest bit flipped (4) |
 | numeric | see below |
 | text | UTF-8, with 255 after each zero byte, then two zero bytes |
 | UUID | in the usual UUID order (16) |
@@ -169,10 +177,10 @@ columns in the primary key, their positions from 0, the number of columns that d
 positions. A column is:
 
 - its name
-- its type, from 0: boolean, smallint, integer, bigint, numeric, text, uuid, timestamptz
+- its type, from 0: boolean, smallint, integer, bigint, numeric, text, uuid, timestamptz, date
 - its limit as three integers: 0, 0, 0 for none, 1, length, 0 for `varchar`, or 2, precision, scale
 - whether it is "not null"
-- its default as an integer and a value: 0 for none, 1 for the value, 2 for `now()`, 3 for
+- its default as an integer and a value: 0 for none, 1 for the value, 2 for `now()` or its day, 3 for
   `uuidv7()`, 4 for `gen_random_uuid()`
 
 Version 3 is for tables with a `CHECK`. After the rest it has the number of checks, and for each its name and its

@@ -209,7 +209,7 @@ pub(super) fn qualified(table: &str, column: &str) -> Ast {
     Ast::CompoundIdentifier(names.into())
 }
 
-/// Different types only fit together if they are numbers.
+/// Different types only fit together if they are numbers, or a date and a time.
 fn cast_to(e: Ast, ty: Type) -> Ast {
     Ast::Cast {
         kind: ast::CastKind::Cast,
@@ -218,6 +218,7 @@ fn cast_to(e: Ast, ty: Type) -> Ast {
             Type::Int4 => ast::DataType::Integer(None),
             Type::Int8 => ast::DataType::BigInt(None),
             Type::Numeric => ast::DataType::Numeric(ast::ExactNumberInfo::None),
+            Type::Timestamptz => ast::DataType::Timestamp(None, ast::TimezoneInfo::Tz),
             ty => unreachable!("nothing is converted to {ty}"),
         },
         format: None,

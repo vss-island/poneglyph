@@ -9,6 +9,7 @@ mod contention;
 mod copies;
 mod cuts;
 mod disk;
+mod drops;
 mod faults;
 mod network;
 mod references;
@@ -346,6 +347,24 @@ impl Cluster {
         }
     }
 
+    /// Whether somebody has tried to drop what a write is about.
+    fn may_be_dropped(&self, write: &Write) -> bool {
+        let used = match write {
+            Write::CreateTable { needs, .. } => needs.clone(),
+            Write::BuildIndex { index, table, .. } => vec![*index, *table],
+            Write::DropTables { numbers, .. } => numbers.clone(),
+            write => match write.key() {
+                Key::Row(key) => vec![key.table],
+                other => panic!("{other:?} is no row"),
+            },
+        };
+        let mut writes = self.sent.iter().flat_map(|sent| &sent.writes);
+        writes.any(|write| {
+            matches!(write, Write::DropTables { numbers, .. }
+                if numbers.iter().any(|number| used.contains(number)))
+        })
+    }
+
     fn on_reply(&mut self, sent: &Transaction, result: Result<CommitReceipt, Reject>) {
         let receipt = match result {
             Ok(receipt) => receipt,
@@ -368,6 +387,10 @@ impl Cluster {
                         Write::ChangeRow { expected, .. } => expected.is_none(),
                         _ => sent.must_be_new.contains(&i),
                     },
+                    Reject::Dropped(i) => self.may_be_dropped(&sent.writes[i]),
+                    Reject::TablesChanged(i) => {
+                        matches!(&sent.writes[i], Write::DropTables { .. })
+                    }
                     _ => false,
                 };
                 assert!(is_right, "{e} is no reason to refuse {sent:?}");

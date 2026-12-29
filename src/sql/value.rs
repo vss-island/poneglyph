@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::fmt::{self, Write as _};
+use std::ops::RangeInclusive;
 
 use bigdecimal::num_bigint::{BigInt, Sign};
 use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive, Zero};
@@ -23,10 +24,11 @@ pub enum Type {
     Text,
     Uuid,
     Timestamptz,
+    Date,
 }
 
 impl Type {
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 9] = [
         Self::Bool,
         Self::Int2,
         Self::Int4,
@@ -35,6 +37,7 @@ impl Type {
         Self::Text,
         Self::Uuid,
         Self::Timestamptz,
+        Self::Date,
     ];
 
     pub fn name(self) -> &'static str {
@@ -47,6 +50,7 @@ impl Type {
             Self::Text => "text",
             Self::Uuid => "uuid",
             Self::Timestamptz => "timestamp with time zone",
+            Self::Date => "date",
         }
     }
 
@@ -86,6 +90,8 @@ pub enum Value {
     Uuid(Uuid),
     /// Microseconds since the Unix epoch.
     Timestamptz(i64),
+    /// Days since the Unix epoch.
+    Date(i32),
 }
 
 impl From<&str> for Value {
@@ -116,6 +122,7 @@ impl Value {
             (Self::Text(a), Self::Text(b)) => a.cmp(b),
             (Self::Uuid(a), Self::Uuid(b)) => a.cmp(b),
             (Self::Timestamptz(a), Self::Timestamptz(b)) => a.cmp(b),
+            (Self::Date(a), Self::Date(b)) => a.cmp(b),
             _ => unreachable!("{self:?} and {other:?} have different types"),
         }
     }
@@ -146,14 +153,18 @@ impl Value {
             // The library also knows a form that starts with `urn:uuid:`, but Postgres doesn't.
             Type::Uuid if trimmed.starts_with(['u', 'U']) => return Err(invalid()),
             Type::Uuid => Self::Uuid(trimmed.parse().map_err(|_| invalid())?),
-            Type::Timestamptz => {
-                Self::Timestamptz(parse_timestamp(trimmed).map_err(|kind| match kind {
+            Type::Timestamptz | Type::Date => {
+                let parsed = match ty {
+                    Type::Date => parse_date(trimmed).map(Self::Date),
+                    _ => parse_timestamp(trimmed).map(Self::Timestamptz),
+                };
+                parsed.map_err(|kind| match kind {
                     ParseErrorKind::OutOfRange => {
                         let message = format!("date/time field value out of range: \"{text}\"");
                         SqlError::new(code::DATETIME_OUT_OF_RANGE, message)
                     }
                     _ => SqlError::new(code::INVALID_DATETIME, invalid().message),
-                })?)
+                })?
             }
         })
     }
@@ -172,6 +183,11 @@ impl Value {
                 integer(n.to_i64().ok_or_else(|| out_of_range(to))?, to)?
             }
             (Self::Text(text), to) => Self::parse(&text, to)?,
+            // Days are those of UTC, like everything that shows a time.
+            (Self::Date(day), Type::Timestamptz) => {
+                Self::Timestamptz(i64::from(day) * MICROS_PER_DAY)
+            }
+            (Self::Timestamptz(t), Type::Date) => date(t.div_euclid(MICROS_PER_DAY))?,
             (value, Type::Text) => Self::Text(match value {
                 Self::Bool(b) => b.to_string(),
                 value => value.to_string(),
@@ -191,7 +207,10 @@ impl Value {
             || from.is_number() && to.is_number()
             || matches!(
                 (from, to),
-                (Type::Int4, Type::Bool) | (Type::Bool, Type::Int4)
+                (Type::Int4, Type::Bool)
+                    | (Type::Bool, Type::Int4)
+                    | (Type::Date, Type::Timestamptz)
+                    | (Type::Timestamptz, Type::Date)
             )
     }
 
@@ -209,6 +228,7 @@ impl Value {
             Self::Text(text) => out.extend(text.as_bytes()),
             Self::Uuid(id) => out.extend(id.as_bytes()),
             Self::Timestamptz(t) => out.extend((t - POSTGRES_EPOCH).to_be_bytes()),
+            Self::Date(day) => out.extend((day - POSTGRES_EPOCH_DAY).to_be_bytes()),
         }
     }
 
@@ -245,6 +265,11 @@ impl Value {
                 .and_then(|b| i64::from_be_bytes(b).checked_add(POSTGRES_EPOCH))
                 .filter(|t| DateTime::from_timestamp_micros(*t).is_some())
                 .map(Self::Timestamptz),
+            Type::Date => bytes
+                .try_into()
+                .ok()
+                .map(|b| i64::from(i32::from_be_bytes(b)) + i64::from(POSTGRES_EPOCH_DAY))
+                .and_then(|day| date(day).ok()),
         };
         value.ok_or_else(|| {
             let message = format!("invalid binary value for type {ty}");
@@ -281,6 +306,10 @@ impl Value {
                 out.push(6);
                 out.extend(t.to_le_bytes());
             }
+            Self::Date(day) => {
+                out.push(7);
+                out.extend(day.to_le_bytes());
+            }
         }
     }
 
@@ -294,6 +323,7 @@ impl Value {
             Self::Null => unreachable!("a key has no nulls"),
             Self::Bool(b) => out.push((*b).into()),
             Self::Int(n) | Self::Timestamptz(n) => out.extend(of_int(*n)),
+            Self::Date(day) => out.extend((*day as u32 ^ 1 << 31).to_be_bytes()),
             Self::Numeric(n) => store_sorted_numeric(n, out),
             Self::Text(text) => {
                 for byte in text.bytes() {
@@ -334,6 +364,7 @@ impl Value {
             [4] => Self::Text(std::str::from_utf8(bytes(input)?).ok()?.into()),
             [5] => Self::Uuid(Uuid::from_bytes(take(input)?)),
             [6] => Self::Timestamptz(i64::from_le_bytes(take(input)?)),
+            [7] => Self::Date(i32::from_le_bytes(take(input)?)),
             _ => return None,
         })
     }
@@ -371,7 +402,8 @@ impl fmt::Display for Value {
                 let Some(t) = DateTime::from_timestamp_micros(*t) else {
                     return f.write_str("out of range");
                 };
-                write!(f, "{}", t.format("%Y-%m-%d %H:%M:%S"))?;
+                write_date(t.date_naive(), f)?;
+                write!(f, " {}", t.format("%H:%M:%S"))?;
                 let micros = t.nanosecond() / 1_000;
                 if micros != 0 {
                     let digits = format!("{micros:06}");
@@ -379,12 +411,33 @@ impl fmt::Display for Value {
                 }
                 f.write_str("+00")
             }
+            Self::Date(day) => match NaiveDate::from_epoch_days(*day) {
+                Some(day) => write_date(day, f),
+                None => f.write_str("out of range"),
+            },
         }
     }
 }
 
 /// 2000-01-01, from which the binary protocol counts.
-const POSTGRES_EPOCH: i64 = 946_684_800_000_000;
+const POSTGRES_EPOCH: i64 = POSTGRES_EPOCH_DAY as i64 * MICROS_PER_DAY;
+const POSTGRES_EPOCH_DAY: i32 = 10_957;
+
+const MICROS_PER_DAY: i64 = 86_400_000_000;
+
+/// Not with `%Y`, which puts a plus before a year with more than four digits.
+fn write_date(day: NaiveDate, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "{:04}-{:02}-{:02}", day.year(), day.month(), day.day())
+}
+
+/// Checks that a day since the Unix epoch is one that can be shown and read back.
+pub(crate) fn date(day: i64) -> Result<Value, SqlError> {
+    let day = i32::try_from(day).ok();
+    let is_known = |day: &i32| NaiveDate::from_epoch_days(*day).is_some_and(|d| d.year() >= 1);
+    day.filter(is_known)
+        .map(Value::Date)
+        .ok_or_else(|| SqlError::new(code::DATETIME_OUT_OF_RANGE, "date out of range"))
+}
 
 pub(crate) fn out_of_range(ty: Type) -> SqlError {
     SqlError::new(code::OUT_OF_RANGE, format!("{ty} out of range"))
@@ -464,12 +517,59 @@ fn parse_numeric(text: &str) -> Option<Result<BigDecimal, SqlError>> {
     Some(check_numeric(text.parse().ok()?))
 }
 
+/// Reads a date as days since the Unix epoch. A time after it must be right, but doesn't count, and
+/// neither does its offset.
+fn parse_date(text: &str) -> Result<i32, ParseErrorKind> {
+    let day = match text.split_once([' ', 'T', 't']) {
+        Some((day, time)) => {
+            // Not with the day itself, because 24:00 or an offset can lead from the last one to the
+            // next, which is out of range.
+            parse_timestamp(&format!("2000-01-01 {time}"))?;
+            day
+        }
+        None => text,
+    };
+    let mut parts = day.split('-');
+    let mut part = |lengths: RangeInclusive<usize>| {
+        let digits = parts
+            .next()
+            .filter(|p| p.bytes().all(|b| b.is_ascii_digit()));
+        let digits = digits
+            .filter(|p| !p.is_empty())
+            .ok_or(ParseErrorKind::Invalid)?;
+        let is_known = lengths.contains(&digits.len());
+        let number = is_known.then(|| digits.parse::<u32>().expect("a few digits"));
+        number.ok_or(ParseErrorKind::OutOfRange)
+    };
+    // Postgres takes the first of three short numbers for a month, so this isn't taken for a year.
+    let (year, month, day) = (part(3..=6), part(1..=2), part(1..=2));
+    if parts.next().is_some() {
+        return Err(ParseErrorKind::Invalid);
+    }
+    // What isn't a date at all matters more than a part that is out of range.
+    let all = [year, month, day];
+    if all.contains(&Err(ParseErrorKind::Invalid)) {
+        return Err(ParseErrorKind::Invalid);
+    }
+    let [year, month, day] = all;
+    let day = NaiveDate::from_ymd_opt(year? as i32, month?, day?);
+    let day = day
+        .filter(|d| d.year() >= 1)
+        .ok_or(ParseErrorKind::OutOfRange)?;
+    Ok(day.to_epoch_days())
+}
+
 /// Reads a time as microseconds since the Unix epoch.
 ///
 /// The error is `OutOfRange` if the text looks like a time but there is no such day, hour or minute.
 fn parse_timestamp(text: &str) -> Result<i64, ParseErrorKind> {
     // `Z` and offsets without minutes, such as `+00`, need a form that chrono reads.
     let text = text.replacen(['T', 't'], " ", 1);
+    // It also wants a plus before a year with more than four digits.
+    let text = match text.bytes().take_while(u8::is_ascii_digit).count() {
+        5.. => format!("+{text}"),
+        _ => text,
+    };
     let text = text
         .strip_suffix(['Z', 'z'])
         .map_or(text.clone(), |t| format!("{}+00", t.trim()));
@@ -640,6 +740,9 @@ mod tests {
             vec![Value::Bool(true), Value::Bool(false)],
             integers.map(Value::Int).to_vec(),
             integers.map(Value::Timestamptz).to_vec(),
+            [i32::MIN, -256, -1, 0, 1, 255, 256, i32::MAX]
+                .map(Value::Date)
+                .to_vec(),
             texts.map(|t| Value::Text(t.into())).to_vec(),
             ids.map(|id| Value::Uuid(Uuid::from_u128(id))).to_vec(),
             numbers
@@ -715,6 +818,17 @@ mod tests {
                     "2026-12-28 05:55:38+00",
                     "1969-12-31 23:59:59.5+00",
                     "2026-12-28 05:55:38.000001+00",
+                    "10000-01-01 00:00:00+00",
+                ],
+            ),
+            (
+                Type::Date,
+                vec![
+                    "2026-12-28",
+                    "1969-12-31",
+                    "0001-01-01",
+                    "10000-01-01",
+                    "262142-12-31",
                 ],
             ),
         ];
@@ -786,6 +900,11 @@ mod tests {
             ("123", Type::Uuid, code::INVALID_TEXT),
             ("yesterday", Type::Timestamptz, code::INVALID_DATETIME),
             ("a\0b", Type::Text, code::INVALID_TEXT),
+            ("262143-01-01", Type::Date, code::DATETIME_OUT_OF_RANGE),
+            ("99999999999-01-01", Type::Date, code::DATETIME_OUT_OF_RANGE),
+            ("2026-01-02-03", Type::Date, code::INVALID_DATETIME),
+            ("+2026-01-02", Type::Date, code::INVALID_DATETIME),
+            ("infinity", Type::Date, code::INVALID_DATETIME),
         ] {
             assert_eq!(Value::parse(text, ty).unwrap_err().code, code, "{text}");
         }
@@ -794,5 +913,13 @@ mod tests {
                 assert!(Value::from_binary(&[1, 2, 3], ty).is_err());
             }
         }
+        // The first two mean infinity to Postgres, and the last one is in the year before 1.
+        for day in [i32::MIN, i32::MAX, -730_120] {
+            assert!(
+                Value::from_binary(&day.to_be_bytes(), Type::Date).is_err(),
+                "{day}"
+            );
+        }
+        assert!(Value::from_binary(&(-730_119i32).to_be_bytes(), Type::Date).is_ok());
     }
 }

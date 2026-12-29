@@ -368,7 +368,13 @@ fn default_value(column: &Column) -> Expr {
     match &column.default {
         None => Expr::Const(Value::Null),
         Some(Default::Constant(value)) => Expr::Const(value.clone()),
-        Some(Default::Now) => Expr::Call(Function::Now, Vec::new()),
+        Some(Default::Now) => {
+            let now = Expr::Call(Function::Now, Vec::new());
+            match column.ty {
+                Type::Date => Expr::Cast(now.into(), Type::Timestamptz, Type::Date),
+                _ => now,
+            }
+        }
         Some(Default::UuidV7) => Expr::Call(Function::UuidV7, Vec::new()),
         Some(Default::UuidV4) => Expr::Call(Function::UuidV4, Vec::new()),
     }

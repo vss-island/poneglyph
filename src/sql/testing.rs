@@ -28,11 +28,12 @@ pub(super) fn catalog(definitions: &[&str]) -> Catalog {
             other => panic!("{sql} makes nothing: {other:?}"),
         }
     }
-    Catalog::of(listings, Time::ZERO).unwrap()
+    let changes = listings.len() as u64;
+    Catalog::of(listings, changes, Time::ZERO).unwrap()
 }
 
 pub(super) fn no_tables() -> Catalog {
-    Catalog::of([], Time::ZERO).unwrap()
+    Catalog::of([], 0, Time::ZERO).unwrap()
 }
 
 /// The tables that most tests use.

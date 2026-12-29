@@ -89,7 +89,7 @@ fn a_store_that_was_opened_after_a_kill_survives_a_power_loss() {
         let mut store = open(directory, 1_000)?;
         for round in 1..=FANOUT {
             store.put(&key(round), &[1; 50]);
-            store.freeze(checkpoint(round as u64))?;
+            store.freeze(checkpoint(round as u64), Vec::new())?;
             while store.has_work() {
                 store.step()?;
             }
@@ -138,7 +138,7 @@ fn replaced_and_deleted_keys_stay_that_way() {
             }
         }
         if store.is_full() {
-            store.freeze(checkpoint(round)).unwrap();
+            store.freeze(checkpoint(round), Vec::new()).unwrap();
         }
         while store.has_work() && !random(&mut rng).is_multiple_of(5) {
             store.step().unwrap();
@@ -149,7 +149,7 @@ fn replaced_and_deleted_keys_stay_that_way() {
         }
     }
     assert!(most_runs < 20, "{most_runs} runs");
-    store.freeze(checkpoint(777)).unwrap();
+    store.freeze(checkpoint(777), Vec::new()).unwrap();
     while store.has_work() {
         store.step().unwrap();
     }
@@ -178,7 +178,7 @@ fn deleted_and_replaced_entries_leave_the_disk() {
             store.put(&key(n), &[1; 100]);
             store.delete(&key(n));
         }
-        store.freeze(checkpoint(round)).unwrap();
+        store.freeze(checkpoint(round), Vec::new()).unwrap();
         while store.has_work() {
             store.step().unwrap();
         }
@@ -198,7 +198,7 @@ fn a_scan_works_in_both_directions() {
         store.put(&key(n % 3, n), &[0; 40]);
         if n % 100 == 99 && n < 2_900 {
             rounds += 1;
-            store.freeze(checkpoint(rounds)).unwrap();
+            store.freeze(checkpoint(rounds), Vec::new()).unwrap();
             store.step().unwrap();
         }
     }
@@ -232,7 +232,7 @@ fn damage_is_noticed() {
     for n in 0..300 {
         store.put(&key(n), &[3; 50]);
     }
-    store.freeze(checkpoint(9)).unwrap();
+    store.freeze(checkpoint(9), Vec::new()).unwrap();
     while store.has_work() {
         store.step().unwrap();
     }
@@ -271,7 +271,7 @@ fn another_version_starts_from_nothing() {
     let directory = MemDirectory::default();
     let mut store = open(&directory, 1 << 20).unwrap();
     store.put(&key(1), &[1]);
-    store.freeze(checkpoint(9)).unwrap();
+    store.freeze(checkpoint(9), Vec::new()).unwrap();
     store.step().unwrap();
     drop(store);
     let mut files = directory.contents();
@@ -374,4 +374,64 @@ fn a_manifest_can_be_read_back_but_not_a_part_of_it() {
         let nothing = Manifest::load(&directory, &IDENTITY, &[]);
         assert!(matches!(nothing, Ok(Loaded::Unusable)));
     }
+}
+
+/// Nobody reads forgotten keys, so it is enough that their space comes back and all others stay.
+#[test]
+fn forgotten_keys_go_away_and_all_others_stay() {
+    let directory = MemDirectory::default();
+    let mut store = open(&directory, 20_000).unwrap();
+    let mut model = Model::new();
+    let gone = |k: &[u8]| (key(600)..key(2_400)).contains(&k.to_vec());
+    // More runs than one, and what is forgotten is in all of them.
+    for round in 1..=3 {
+        for n in (0..3_000).step_by(2).map(|n| n + round % 2) {
+            let value = vec![round as u8; 40];
+            store.put(&key(n), &value);
+            model.insert(key(n), value);
+        }
+        store.freeze(checkpoint(round as u64), Vec::new()).unwrap();
+        while store.has_work() {
+            store.step().unwrap();
+        }
+    }
+    let size = |store: &Store| store.runs.iter().map(|r| r.run.len).sum::<u64>();
+    let before = size(&store);
+    let levels_of = |store: &Store| -> Vec<_> { store.runs.iter().map(|r| r.level).collect() };
+    let levels = levels_of(&store);
+    let forgotten = || {
+        vec![Keys {
+            start: key(600),
+            end: key(2_400),
+        }]
+    };
+    // Also what is still in memory.
+    store.put(&key(1_500), &[9; 5_000]);
+    store.freeze(checkpoint(4), forgotten()).unwrap();
+    while store.has_work() {
+        store.step().unwrap();
+    }
+    model.retain(|key, _| !gone(key));
+    let check_it = |store: &Store| {
+        let everything = Keys {
+            start: Vec::new(),
+            end: vec![255],
+        };
+        let found = read(store, everything);
+        assert!(
+            model
+                .iter()
+                .all(|(key, value)| found.get(key) == Some(value))
+        );
+        assert!(found.len() == model.len(), "{} are left", found.len());
+    };
+    check_it(&store);
+    assert_eq!(levels_of(&store), levels);
+    let after = size(&store);
+    assert!(after < before / 2, "{after} of {before} bytes are left");
+    drop(store);
+    let mut store = open(&directory, 20_000).unwrap();
+    store.forget(forgotten());
+    assert!(!store.has_work(), "it is done");
+    check_it(&store);
 }

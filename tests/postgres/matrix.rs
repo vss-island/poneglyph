@@ -64,6 +64,14 @@ const TIMESTAMPTZ: &[&str] = &[
     "2000-02-29 12:00:00.5+00",
     "9999-12-31 23:59:59.999999+00",
 ];
+const DATE: &[&str] = &[
+    "0001-01-01",
+    "1969-12-31",
+    "1970-01-01",
+    "2000-02-29",
+    "9999-12-31",
+    "10000-01-01",
+];
 
 const TYPES: &[(&str, &[&str])] = &[
     ("boolean", &["false", "true"]),
@@ -74,6 +82,7 @@ const TYPES: &[(&str, &[&str])] = &[
     ("text", TEXT),
     ("uuid", UUID),
     ("timestamptz", TIMESTAMPTZ),
+    ("date", DATE),
 ];
 
 fn numbers() -> impl Iterator<Item = &'static (&'static str, &'static [&'static str])> {
@@ -101,6 +110,7 @@ pub fn groups() -> Vec<Group> {
     vec![
         arithmetic(),
         mixed_arithmetic(),
+        dates(),
         comparison(),
         text_to_value(),
         casts(),
@@ -170,6 +180,65 @@ fn mixed_arithmetic() -> Group {
     Group {
         name: "mixed_arithmetic",
         about: "Operations on two different number types, and the types of plain numbers.",
+        statements,
+    }
+}
+
+/// Dates with numbers of days, with each other and with times.
+fn dates() -> Group {
+    let mut statements = Vec::new();
+    for a in all("date", DATE) {
+        for n in ["0", "1", "-1", "31", "2147483647", "-2147483648"] {
+            let n = cast(n, "integer");
+            // Postgres has the years before 1, which are for another test.
+            if !a.contains("0001") && !n.contains("-2147483648") {
+                statements.push(format!("SELECT {a} + {n}, {n} + {a}"));
+            }
+        }
+        statements.push(format!("SELECT {a} - 0, {a} - CAST(-1 AS smallint)"));
+        for b in all("date", DATE) {
+            statements.push(format!("SELECT {a} - {b}"));
+        }
+        for time in all("timestamptz", TIMESTAMPTZ) {
+            statements.push(format!(
+                "SELECT {a} < {time}, {a} = {time}, {time} <= {a}, coalesce({a}, {time})"
+            ));
+        }
+    }
+    let day = cast("2026-01-31", "date");
+    for sql in [
+        "{} - '2026-01-01'",
+        "'2026-03-01' - {}",
+        "{} - NULL",
+        "{} + '1'",
+        "'1' + {}",
+        "{} + NULL",
+        "{} + CAST(1 AS bigint)",
+        "{} + 1.0",
+        "1 - {}",
+        "{} + {}",
+        "{} * 2",
+        "{} / 2",
+        "{} % 2",
+        "- {}",
+        "+ {}",
+        "{} = 5",
+        "{} = 'x'",
+        "{} LIKE '2026%'",
+        "abs({})",
+        "current_date - current_date",
+        "current_date = CAST(now() AS date)",
+        // Each is compared with the first one alone, so this text is a day and not a time.
+        "{} BETWEEN '2026-01-31 12:00' AND timestamptz '2026-02-01 00:00:00+00'",
+        "{} BETWEEN timestamptz '2026-01-01 00:00:00+00' AND '2026-01-31 12:00'",
+        "CASE {} WHEN '2026-01-31 12:00' THEN 1 WHEN timestamptz '2026-02-01 00:00:00+00' THEN 2 END",
+        "{} IN ('2026-01-31 12:00', timestamptz '2026-02-01 00:00:00+00')",
+    ] {
+        statements.push(format!("SELECT {}", sql.replace("{}", &day)));
+    }
+    Group {
+        name: "dates",
+        about: "Dates with numbers of days, with each other and with times.",
         statements,
     }
 }
@@ -329,6 +398,27 @@ fn text_to_value() -> Group {
     add("boolean", &booleans);
     add("uuid", &uuids);
     add("timestamptz", &timestamps);
+    add("date", &timestamps);
+    let dates = [
+        " 2026-12-28 ",
+        "2026-1-5",
+        "2026-12-28T23:55:38-08",
+        "2026-12-28 05:55",
+        "2026-12-28 05:55:38 foo",
+        "2026-12-28 24:00",
+        "2026-02-30 24:00:01",
+        "262142-12-31 24:00:00",
+        "262142-12-31 23:00:00-05",
+        "0001-01-01 00:00:00+05",
+        "262142-12-31 24:00:01",
+        "2026-12-28x",
+        "2026-02-29x",
+        "2026-12",
+        "26-12-28",
+        "10000-02-29",
+        "",
+    ];
+    add("date", &dates);
     Group {
         name: "text_to_value",
         about: "Text that is, almost is, or isn't a value of each type.",

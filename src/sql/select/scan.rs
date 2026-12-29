@@ -175,6 +175,20 @@ impl Running {
     /// Returns whether it is done.
     fn step(&mut self, state: &State, at: Time, pace: &Pace) -> Result<bool, SqlError> {
         let scan = &self.scan;
+        let table = scan.table();
+        if state.is_dropped(table.number) {
+            return Err(SqlError::no_table(&table.name));
+        }
+        if let (Some(_), false, Some(Access::Index { index, .. })) =
+            (&self.part, self.without_index, scan.accesses.first())
+            && state.is_dropped(*index)
+        {
+            // This has paused in the middle of an index that is gone now, so it starts again without it.
+            self.part = None;
+            self.access = 0;
+            self.seen = Seen::Nothing;
+            self.is_cut = false;
+        }
         let part = match &mut self.part {
             Some(part) => part,
             none => {
@@ -184,7 +198,6 @@ impl Running {
                     None
                 };
                 let part = none.insert(Part::new(scan.select.clone(), scan.needed, memory));
-                let table = scan.table();
                 part.has_new_index = state.has_other_indexes(table.number, &table.indexes);
                 if let Some(Access::Index { index, .. }) = scan.accesses.first() {
                     let usable = state.usable(*index, at);

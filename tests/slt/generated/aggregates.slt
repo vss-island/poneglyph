@@ -684,6 +684,92 @@ SELECT g FROM agg_timestamptz GROUP BY g HAVING count(v) > 1 ORDER BY g
 1
 2
 
+statement ok
+CREATE TABLE agg_date (k integer PRIMARY KEY, g integer, v date)
+
+statement ok
+INSERT INTO agg_date VALUES (0, 1, CAST('0001-01-01' AS date)), (1, 1, CAST('1969-12-31' AS date)), (2, 1, CAST('1970-01-01' AS date)), (3, 1, CAST('2000-02-29' AS date)), (4, 1, CAST('9999-12-31' AS date)), (5, 1, CAST('10000-01-01' AS date)), (6, 1, CAST(NULL AS date)), (100, 2, CAST('1969-12-31' AS date)), (101, 2, CAST('1969-12-31' AS date)), (102, 2, CAST('1969-12-31' AS date)), (200, 3, NULL), (201, 3, NULL), (300, NULL, CAST('1969-12-31' AS date)), (301, NULL, NULL)
+
+query error (42883)
+SELECT sum(v) FROM agg_date
+
+query ?
+SELECT count(*), count(v), min(v), max(v) FROM agg_date
+----
+14 10 0001-01-01 10000-01-01
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_date  GROUP BY g ORDER BY g
+----
+1 7 6 0001-01-01 10000-01-01
+2 3 3 1969-12-31 1969-12-31
+3 2 0 NULL NULL
+NULL 2 1 1969-12-31 1969-12-31
+
+query ?
+SELECT count(*), count(v), min(v), max(v) FROM agg_date WHERE g = 2
+----
+3 3 1969-12-31 1969-12-31
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_date WHERE g = 2 GROUP BY g ORDER BY g
+----
+2 3 3 1969-12-31 1969-12-31
+
+query ?
+SELECT count(*), count(v), min(v), max(v) FROM agg_date WHERE g = 3
+----
+2 0 NULL NULL
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_date WHERE g = 3 GROUP BY g ORDER BY g
+----
+3 2 0 NULL NULL
+
+query ?
+SELECT count(*), count(v), min(v), max(v) FROM agg_date WHERE g = 4
+----
+0 0 NULL NULL
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_date WHERE g = 4 GROUP BY g ORDER BY g
+----
+
+query ?
+SELECT count(*), count(v), min(v), max(v) FROM agg_date WHERE v IS NOT NULL
+----
+10 10 0001-01-01 10000-01-01
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_date WHERE v IS NOT NULL GROUP BY g ORDER BY g
+----
+1 6 6 0001-01-01 10000-01-01
+2 3 3 1969-12-31 1969-12-31
+NULL 1 1 1969-12-31 1969-12-31
+
+query ?
+SELECT g IS NULL, count(v) FROM agg_date GROUP BY g IS NULL ORDER BY 1
+----
+f 9
+t 1
+
+query ?
+SELECT v, count(*) FROM agg_date GROUP BY v ORDER BY v
+----
+0001-01-01 1
+1969-12-31 5
+1970-01-01 1
+2000-02-29 1
+9999-12-31 1
+10000-01-01 1
+NULL 4
+
+query ?
+SELECT g FROM agg_date GROUP BY g HAVING count(v) > 1 ORDER BY g
+----
+1
+2
+
 query ?
 SELECT count(*), sum(v) FROM agg_integer HAVING count(*) > 1000
 ----
