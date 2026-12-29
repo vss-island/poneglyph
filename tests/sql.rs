@@ -788,6 +788,30 @@ async fn a_deletion_finds_references_from_a_table_with_the_number_of_a_new_one()
     }
 }
 
+/// A row that was there before a foreign key with NOT VALID has to refer to something once it is written again.
+#[tokio::test]
+async fn a_new_foreign_key_is_about_rows_that_are_written_later() {
+    let server = Server::start(3);
+    let client = server.connect().await;
+    let start = "BEGIN; CREATE TABLE p (id int PRIMARY KEY); CREATE TABLE c (id int PRIMARY KEY, p int, n int); \
+                 INSERT INTO c VALUES (1, 9, 0), (2, 8, 0); \
+                 ALTER TABLE c ADD CONSTRAINT fk FOREIGN KEY (p) REFERENCES p NOT VALID";
+    for sql in [
+        "UPDATE c SET n = 1 WHERE id = 1",
+        "INSERT INTO c VALUES (3, 7, 0)",
+        "DELETE FROM c WHERE id = 2; INSERT INTO c VALUES (2, 5, 0)",
+        "INSERT INTO c VALUES (1, 5, 0) ON CONFLICT (id) DO UPDATE SET p = excluded.p",
+        "UPDATE c SET n = 1 WHERE id = 2; ALTER TABLE c RENAME COLUMN p TO q; ALTER TABLE p RENAME TO r",
+    ] {
+        client.batch_execute(start).await.unwrap();
+        client.batch_execute(sql).await.unwrap();
+        assert_eq!(failure(&client, "COMMIT").await.0, "23503", "{sql}");
+    }
+    client.batch_execute(start).await.unwrap();
+    client.batch_execute("COMMIT").await.unwrap();
+    assert_eq!(text(&client, "SELECT count(*) FROM c").await.unwrap(), "2");
+}
+
 /// Clients only try again if the code says that others were in the way.
 #[tokio::test]
 async fn a_row_of_another_table_with_the_same_number_is_not_a_duplicate() {

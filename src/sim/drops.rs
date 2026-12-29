@@ -510,7 +510,10 @@ fn check(c: &Cluster, clients: &Clients) {
             }
         }
     }
-    let sent = c.sent.iter().flat_map(|transaction| &transaction.writes);
+    // Those that may have been made. The others can have named a number that went to another table.
+    let sent = c.sent.iter().enumerate();
+    let sent = sent.filter(|(token, _)| !matches!(c.answers.get(token), Some(Err(_))));
+    let sent = sent.flat_map(|(_, transaction)| &transaction.writes);
     let never_there = sent.filter_map(|write| match write {
         Write::CreateTable {
             number, definition, ..

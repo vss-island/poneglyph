@@ -126,6 +126,13 @@ impl Open {
                 }
             }
         }
+        // The commit has to know which constraints a new table had when the row was written last.
+        if let Source::Row(table, _) = source
+            && table.is_new
+            && let Some(Source::Row(of, _)) = self.sources.get_mut(row.write)
+        {
+            *of = table.clone();
+        }
         self.own.put(key, row);
     }
 

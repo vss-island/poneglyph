@@ -317,8 +317,8 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
       `COMMIT` with the error 40001. `VALIDATE CONSTRAINT` does the same.
   - `ADD UNIQUE`, also for several columns. The values of the old rows are filled in a bit at a time, about 130,000 rows per
     second in a small trial, while others go on writing. If two rows have the same values, the constraint goes away again.
-    - It needs an `ALTER TABLE` without `BEGIN`, unless the transaction has created the table. So does
-      `ADD COLUMN … UNIQUE`, which can't have a default.
+    - It needs an `ALTER TABLE` without `BEGIN`, unless the transaction has created the table.
+    - `ADD COLUMN … UNIQUE` works inside `BEGIN` for every table, but can't have a default.
     - Transactions with `BEGIN` that change the same rows meanwhile can fail at the `COMMIT` with the error 40001.
     - Meanwhile the constraint already holds for new rows and those that have been filled in, but `ON CONFLICT` can't name it
       yet. If the server stops in between, it stays like that. `VALIDATE CONSTRAINT` fills in the rest, which is not so in Postgres.

@@ -1951,7 +1951,8 @@ impl Open {
         let keys = deleted.iter().map(|(_, values)| values.clone());
         let keys: Vec<_> = keys.collect();
         for (referrer, reference) in own_catalog.referrers(&table.name) {
-            if referrer.is_new {
+            // The committed tables, which are looked at below, don't have a foreign key that the transaction has added.
+            if referrer.is_new || (table.is_new && self.own.has_altered(referrer)) {
                 let columns = (referrer, &*reference.columns);
                 if let Some(key) = select::find_referrer(db, columns, (table, &keys), &self.own)? {
                     let names = (&*referrer.name, &*reference.name);

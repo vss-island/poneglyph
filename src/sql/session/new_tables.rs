@@ -9,12 +9,28 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
+use crate::sql::catalog::Reference;
 use crate::types::RowRange;
 
 /// A number for a catalog that only this transaction has.
 pub(super) fn next_view() -> u64 {
     static VIEWS: AtomicU64 = AtomicU64::new(1);
     VIEWS.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The newest definition of a table for rows that were written with an `old` one. A foreign key that was added after that
+/// with `NOT VALID` isn't about them.
+fn for_rows_of(old: &Table, newest: &Arc<Table>) -> Arc<Table> {
+    // The names can have changed since.
+    let is_known = |columns: &[usize]| old.references.iter().any(|r| r.columns == columns);
+    let mut references = newest.references.iter();
+    if references.all(|r| r.is_valid || is_known(&r.columns)) {
+        return newest.clone();
+    }
+    let mut table = Table::clone(newest);
+    let is_about_them = |r: &Reference| r.is_valid || is_known(&r.columns);
+    table.references.retain(is_about_them);
+    Arc::new(table)
 }
 
 impl Open {
@@ -119,7 +135,8 @@ impl Open {
     }
 
     /// Forgets the rows of new tables that were dropped again, and gives the others the newest definition of their
-    /// table. Must be called before the commit works out what these rows need.
+    /// table, without the foreign keys that are only for rows written later. Must be called before the commit works out
+    /// what these rows need.
     pub(super) fn finish_new_tables(&mut self, db: &Database) {
         let catalog = self.own.catalog(db);
         if catalog.new_number(0).is_none() {
@@ -128,12 +145,20 @@ impl Open {
         let tables = catalog.all_tables().filter(|table| table.is_new);
         let tables: HashMap<_, _> = tables.map(|table| (table.number, table)).collect();
         let mut is_gone = vec![false; self.writes.len()];
+        // Many rows have the same definition.
+        let mut last: Option<(Arc<Table>, Arc<Table>)> = None;
         for (source, is_gone) in self.sources.iter_mut().zip(&mut is_gone) {
             if let Source::Row(table, _) = source
                 && table.is_new
             {
                 match tables.get(&table.number) {
-                    Some(newest) => *table = (*newest).clone(),
+                    Some(newest) => {
+                        let known = last.take().filter(|(old, _)| Arc::ptr_eq(old, table));
+                        let (old, new) =
+                            known.unwrap_or_else(|| (table.clone(), for_rows_of(table, newest)));
+                        *table = new.clone();
+                        last = Some((old, new));
+                    }
                     None => *is_gone = true,
                 }
             }

@@ -1209,3 +1209,81 @@ SELECT * FROM u ORDER BY id
 ----
 1
 2
+
+# With NOT VALID, a foreign key is only about rows that are written later.
+statement ok
+CREATE TABLE nv_old (id int PRIMARY KEY, p int)
+
+statement ok
+INSERT INTO nv_old VALUES (1, 1)
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE nv_p (id int PRIMARY KEY)
+
+statement ok
+CREATE TABLE nv_c (id int PRIMARY KEY, p int, n int)
+
+statement ok
+INSERT INTO nv_c VALUES (1, 999, 0), (2, 998, 0)
+
+statement ok
+ALTER TABLE nv_c ADD CONSTRAINT nv_fk FOREIGN KEY (p) REFERENCES nv_p NOT VALID
+
+statement ok
+INSERT INTO nv_p VALUES (1), (2), (5)
+
+statement ok
+INSERT INTO nv_c VALUES (3, 5, 0)
+
+statement ok
+UPDATE nv_c SET p = 5 WHERE id = 2
+
+statement ok
+ALTER TABLE nv_c RENAME CONSTRAINT nv_fk TO nv_fk2
+
+statement ok
+COMMIT
+
+query III
+SELECT * FROM nv_c ORDER BY id
+----
+1 999 0
+2 5 0
+3 5 0
+
+query error (23503)
+INSERT INTO nv_c VALUES (4, 6, 0)
+
+statement ok
+DROP TABLE nv_c
+
+statement ok
+DROP TABLE nv_p
+
+# The rows of a table from before count when a row of a new one is deleted.
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE nv_p (id int PRIMARY KEY)
+
+statement ok
+INSERT INTO nv_p VALUES (1), (2)
+
+statement ok
+ALTER TABLE nv_old ADD COLUMN more int, ADD FOREIGN KEY (p) REFERENCES nv_p NOT VALID
+
+statement ok
+DELETE FROM nv_p WHERE id = 2
+
+query error (23503)
+DELETE FROM nv_p WHERE id = 1
+
+statement ok
+ROLLBACK
+
+statement ok
+DROP TABLE nv_old
