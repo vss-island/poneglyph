@@ -212,7 +212,9 @@ after it off. A confirmed frame can't be cut off, because a majority of the copi
 A "copies" record is always alone in its frame. Each of its two lists is a count (2) and the numbers of the
 nodes (2 each). The new list counts as soon as the frame is in the log of a copy, and the one before it
 counts again if the frame is cut off. Only one node is different from the list before, and the next change
-has to wait until this one is confirmed. So any two majorities have a copy in common. A log that is restored
+has to wait until this one is confirmed. So any two majorities have a copy in common. The leader sends a node that
+is joining only confirmed frames. Otherwise that node could have the newest log although it can't lead, and
+refuse its vote to those who can. A log that is restored
 from a backup has "leader" records instead, because the new database is on other nodes.
 
 ### The vote file

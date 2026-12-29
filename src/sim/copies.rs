@@ -1208,3 +1208,41 @@ fn a_node_starts_again_only_if_the_others_have_agreed_since() {
     let (progress, _) = m.ask_for(rejoin(Some(u64::MAX)), any);
     assert!(matches!(progress, Progress::Started), "{progress:?}");
 }
+
+/// Otherwise it could be the only one that has them. It can't lead, and wouldn't vote for the others.
+#[test]
+fn a_joining_copy_gets_only_what_is_confirmed() {
+    let mut m = Machines::new(1, 1, 1 << 20);
+    m.ask_for(Change::Join(4), |p| matches!(p, Progress::Done));
+    while !m.groups[0].copies[3].exists {
+        m.elect(0, &[0, 1, 2], None);
+        m.hear(0, 3);
+    }
+    let leader = m.elect(0, &[0, 1, 2], None);
+    while !m.is_settled() {
+        m.elect(0, &[0, 1, 2, 3], None);
+    }
+    // Only the new copy hears of these rows.
+    let frames = |m: &Machines, i: usize| {
+        let replica = m.groups[0].copies[i].replica.as_ref().unwrap();
+        (replica.frame_count(), replica.confirmed())
+    };
+    let (before, _) = frames(&m, 3);
+    m.c.submit(all_of([insert(0, 9, 10)]));
+    for _ in 0..10 {
+        for i in [leader, 3] {
+            m.step(0, i);
+        }
+    }
+    assert_eq!(frames(&m, leader), (before + 1, before));
+    assert_eq!(frames(&m, 3), (before, before));
+    // Once the others have them, it gets them right away.
+    for _ in 0..10 {
+        for i in 0..4 {
+            m.step(0, i);
+        }
+    }
+    assert_eq!(frames(&m, 3).0, frames(&m, leader).1);
+    assert!(frames(&m, 3).0 > before);
+    m.settle();
+}

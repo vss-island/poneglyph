@@ -383,6 +383,35 @@ impl<S: Storage, T> Replica<S, T> {
         Ok(())
     }
 
+    /// Takes frames that aren't confirmed out of a message to a node that is still joining.
+    ///
+    /// If this leader was then lost for good, that node could be the only one that has these frames. It can't
+    /// lead, and wouldn't vote for anybody else. A shard whose next leader needs its vote would wait forever,
+    /// because a voter may already have the frame that makes it count. What is confirmed doesn't do
+    /// this harm, because enough of the others have it too.
+    fn hold_back(&mut self, mut message: Message) -> Option<Message> {
+        let is_joining = |node: &u16| u64::from(*node) == message.to;
+        if message.get_msg_type() != MessageType::MsgAppend
+            || !self.copies.joining.iter().any(is_joining)
+        {
+            return Some(message);
+        }
+        let confirmed = message.commit;
+        let last = message.index + message.entries.len() as u64;
+        if last <= confirmed {
+            return Some(message);
+        }
+        // They go out once they are confirmed.
+        if let Some(progress) = self.raft.raft.mut_prs().get_mut(message.to) {
+            let next = progress.next_idx.min(confirmed + 1);
+            progress.next_idx = next.max(progress.matched + 1);
+            progress.ins.reset();
+        }
+        let keep = confirmed.checked_sub(message.index)?;
+        message.entries.truncate(keep as usize);
+        Some(message)
+    }
+
     /// Another copy says that it has lost frames that this leader may count on. Raft would take that for an
     /// old message, and never send them again. What is confirmed stays confirmed, because the other
     /// copy only elects somebody who has it.
@@ -656,7 +685,9 @@ impl<S: Storage, T> Replica<S, T> {
             let has_lost = self.raft.store().lost().is_some();
             let messages = ready.take_messages().into_iter();
             let messages = messages.filter(|message| !(has_lost && asks_for_votes(message)));
-            messages.for_each(&mut send);
+            for message in messages {
+                self.hold_back(message).into_iter().for_each(&mut send);
+            }
             let confirmations = ready.take_read_states();
             if let Some(state) = ready.hs() {
                 let vote = Vote {
@@ -675,10 +706,14 @@ impl<S: Storage, T> Replica<S, T> {
             let promises = ready.take_persisted_messages();
             let promises = promises.into_iter();
             let promises = promises.filter(|message| !(has_lost && asks_for_votes(message)));
-            promises.for_each(&mut send);
+            for message in promises {
+                self.hold_back(message).into_iter().for_each(&mut send);
+            }
             let mut confirmed = ready.take_committed_entries();
             let mut rest = self.raft.advance_append(ready);
-            rest.take_messages().into_iter().for_each(&mut send);
+            for message in rest.take_messages() {
+                self.hold_back(message).into_iter().for_each(&mut send);
+            }
             confirmed.extend(rest.take_committed_entries());
 
             // If somebody else leads now, the new frames may not be those that this shard has.
