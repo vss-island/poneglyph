@@ -92,6 +92,29 @@ SELECT count(*) FROM pg_class WHERE relname LIKE 'b%' AND relnamespace = 'public
 ----
 0
 
+# The index of a primary key can have the name of something else. Then the name stands for that.
+statement ok
+CREATE TABLE a_pkey (id int PRIMARY KEY)
+
+statement ok
+CREATE TABLE a (id int PRIMARY KEY, r int REFERENCES a_pkey)
+
+query TT
+SELECT relname, relkind FROM pg_class WHERE oid = 'a_pkey'::regclass
+----
+a_pkey r
+
+query TTT
+SELECT conname, confrelid::regclass, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'a'::regclass AND contype = 'f'
+----
+a_r_fkey a_pkey "FOREIGN KEY (r) REFERENCES a_pkey(id)"
+
+statement ok
+DROP TABLE a
+
+statement ok
+DROP TABLE a_pkey
+
 # A transaction sees what it does to a table, but not one that it makes.
 statement ok
 BEGIN
@@ -190,3 +213,6 @@ query II
 SELECT "Y", was FROM aa WHERE id = 1247
 ----
 7 8
+
+statement error (0A000)
+SELECT array_agg(id::regclass) FROM aa

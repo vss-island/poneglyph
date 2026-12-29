@@ -74,7 +74,16 @@ impl Aggregate {
         self == other && a.exprs().zip(b.exprs()).all(|(a, b)| a.is_identical(b))
     }
 
-    /// Every expression that it computes for a row.
+    /// Every expression that it computes for a row, to look at.
+    pub fn all_exprs(&self) -> impl Iterator<Item = &Expr> {
+        let of_list = self.listing.iter().flat_map(|list| {
+            let order = list.order.iter().map(|(e, _, _)| e);
+            order.chain(&list.delimiter).chain(&list.filter)
+        });
+        self.arg.iter().chain(of_list)
+    }
+
+    /// The same, to change them.
     pub fn exprs(&mut self) -> impl Iterator<Item = &mut Expr> {
         let of_list = self.listing.iter_mut().flat_map(|list| {
             let order = list.order.iter_mut().map(|(e, _, _)| e);
@@ -518,7 +527,8 @@ impl<'a> Binder<'a> {
                     let what = format!("a literal of type {}", s.data_type);
                     return Err(SqlError::unsupported(what));
                 }
-                Ok(Typed::new(Expr::Const(Value::parse(&text, ty)?), ty))
+                let literal = Expr::Const(Value::Text(text));
+                Ok(Typed::new(self.give_type(literal, ty)?, ty))
             }
             ast::Expr::UnaryOp { op, expr } => match op {
                 UnaryOperator::Not => {
@@ -1514,8 +1524,23 @@ impl<'a> Binder<'a> {
         }
         let expr = match call {
             Call::Of(function) => Expr::Catalog(function, converted, Known::default()),
-            Call::Always(value) => Expr::Const(value),
-            Call::First => converted.swap_remove(0),
+            Call::Always(_) | Call::First => {
+                // Null if one of them is, which also looks for a table that isn't there.
+                let mut has_null = Expr::Const(Value::Bool(false));
+                for arg in &converted {
+                    has_null = Expr::Or(has_null.into(), Expr::IsNull(arg.clone().into()).into());
+                }
+                let otherwise = match call {
+                    Call::Always(value) => Expr::Const(value),
+                    _ => converted.swap_remove(0),
+                };
+                let null = Expr::Const(Value::Null);
+                fold(Typed::new(
+                    Expr::Case(vec![(has_null, null)], otherwise.into()),
+                    result,
+                ))
+                .expr
+            }
         };
         Ok(Some(Typed::new(expr, result)))
     }
@@ -1885,8 +1910,11 @@ fn are_comparable(a: Type, b: Type) -> bool {
 
 /// The type of arrays with items of this type.
 fn array_of(ty: Type) -> Result<Type, SqlError> {
-    let array = ty.array();
-    array.ok_or_else(|| SqlError::unsupported("an array with more than one dimension"))
+    ty.array().ok_or_else(|| match ty {
+        Type::Named(_) => SqlError::unsupported(format!("an array of {ty}"))
+            .hint("Make a text or an oid of each item."),
+        _ => SqlError::unsupported("an array with more than one dimension"),
+    })
 }
 
 /// The type of the only column of a subquery.

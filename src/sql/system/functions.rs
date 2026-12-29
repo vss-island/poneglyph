@@ -112,7 +112,8 @@ impl CatalogFunction {
                 if let Some(oid) = oid_in(name) {
                     return Ok(Value::Int(oid));
                 }
-                let found = SCHEMAS.iter().find(|(_, known)| known == name);
+                let parts = split_names(name).unwrap_or_default();
+                let found = SCHEMAS.iter().find(|(_, known)| parts == [*known]);
                 let message = || format!("schema \"{name}\" does not exist");
                 let (oid, _) = found.ok_or_else(|| SqlError::new("3F000", message()))?;
                 Ok(Value::Int(*oid))
@@ -293,6 +294,13 @@ fn type_title(oid: i64) -> Option<String> {
 
 /// The oid of a type by its name in Postgres or in SQL.
 fn type_oid(name: &str) -> Option<i64> {
+    // In quotes, it can only be the name that it has in Postgres.
+    if name.contains('"') && TYPES.iter().all(|ty| ty.title != name) {
+        let parts = split_names(name)?;
+        let (own, schemas) = parts.split_last()?;
+        let ty = TYPES.iter().find(|ty| ty.name == own)?;
+        return (schemas.is_empty() || schemas == ["pg_catalog"]).then_some(ty.oid);
+    }
     let name = name.strip_prefix("pg_catalog.").unwrap_or(name);
     let (own, is_array) = match (name.strip_suffix("[]"), name.strip_prefix('_')) {
         (Some(element), _) | (None, Some(element)) => (element, true),

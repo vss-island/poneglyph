@@ -850,6 +850,61 @@ async fn a_node_that_is_away_only_stops_its_own_shards() {
         answers,
         ["", "named", "", "null", "renamed", "", "null", ""]
     );
+    // The shards of the other node can't look up names for the rows that they have.
+    let sql = "CREATE TABLE numbers (id int PRIMARY KEY, n bigint)";
+    text(&one, sql).await.unwrap();
+    let sql = "INSERT INTO numbers SELECT i, 1259 FROM generate_series(1, 40) i";
+    text(&one, sql).await.unwrap();
+    for (sql, expected) in [
+        (
+            "SELECT n::oid::regclass FROM numbers ORDER BY id LIMIT 2",
+            "pg_class pg_class",
+        ),
+        (
+            "SELECT n::oid::regclass FROM numbers WHERE id IN (7, 8, 9) AND id > 7",
+            "pg_class pg_class",
+        ),
+        (
+            "SELECT id FROM numbers ORDER BY n::oid::regclass::text, id DESC LIMIT 3",
+            "40 39 38",
+        ),
+        (
+            "SELECT id FROM numbers WHERE id = n::oid::regclass::oid::int + id - 1259 AND id < 3 ORDER BY 1",
+            "1 2",
+        ),
+        (
+            "SELECT count(*) FROM numbers WHERE n::oid::regclass::text = 'pg_class'",
+            "40",
+        ),
+        (
+            "SELECT max(n::oid::regclass::text) FROM numbers WHERE id % 2 = 0 HAVING count(*) = 20",
+            "pg_class",
+        ),
+        (
+            "SELECT n::oid::regclass::text, sum(id) FROM numbers GROUP BY 1 ORDER BY 1",
+            "pg_class|820",
+        ),
+        (
+            "SELECT DISTINCT ON (n) n::oid::regclass, id FROM numbers ORDER BY n, id DESC",
+            "pg_class|40",
+        ),
+        (
+            "SELECT a.id FROM numbers a LEFT JOIN numbers b ON a.id = b.id AND b.n::oid::regclass::text = 'x' WHERE b.id IS NULL AND a.id < 3 ORDER BY 1",
+            "1 2",
+        ),
+        (
+            "UPDATE numbers SET n = id WHERE n::oid::regclass::text = 'pg_class' AND id = 5 RETURNING n",
+            "5",
+        ),
+        (
+            "DELETE FROM numbers WHERE n::oid::regclass::text = 'pg_class' AND id > 5",
+            "",
+        ),
+        ("SELECT count(*) FROM numbers", "5"),
+        ("DROP TABLE numbers", ""),
+    ] {
+        assert_eq!(text(&two, sql).await.unwrap(), expected, "{sql}");
+    }
     let sql = "SELECT note FROM notes ORDER BY id";
     assert_eq!(text(&two, sql).await.unwrap(), "one two three");
 

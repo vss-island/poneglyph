@@ -967,6 +967,13 @@ impl Catalog {
         Some((table, index))
     }
 
+    /// The names of the indexes of all tables.
+    pub fn names_of_indexes(&self) -> HashMap<TableNumber, &str> {
+        let indexes = self.indexes.iter();
+        let names = indexes.map(|(name, (_, number))| (*number, name.as_str()));
+        names.collect()
+    }
+
     /// The indexes of a table, with their names.
     pub fn indexes_of(&self, table: &Table) -> Vec<(String, TableIndex)> {
         let indexes = table.indexes.iter().filter_map(|index| {

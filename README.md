@@ -399,8 +399,8 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
   `VALUES`. What the query has read isn't checked again at the `COMMIT`, as for subqueries. The new rows have to fit into one
   transaction, and the query can't return more than 56,173 rows, also if `ON CONFLICT` would skip them. So copy a large
   table in parts.
-- **System tables** such as `pg_class`, `pg_attribute` and `pg_constraint` show the tables like in Postgres, so `\d` and the
-  other commands of `psql` for looking around work. `'entries'::regclass`, `to_regclass`, `format_type`, `pg_get_indexdef`
+- **System tables** such as `pg_class`, `pg_attribute` and `pg_constraint` show the tables like in Postgres, so `\d` and
+  most other commands of `psql` for looking around work. `'entries'::regclass`, `to_regclass`, `format_type`, `pg_get_indexdef`
   and `pg_get_constraintdef` work too.
   - Tables that exist only for features that Poneglyph doesn't have, such as `pg_trigger`, are empty. `pg_proc` is empty
     too. Of `information_schema`, there are only `tables` and `columns`.
@@ -408,6 +408,8 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
   - `oid` and `regclass` exist only in queries. A column of a table can be a `bigint` instead, and a `CHECK` can't
     look at the system tables.
   - After a table was made in a transaction, they show it only after the `COMMIT`.
+  - With several nodes, a query such as `SELECT id::regclass FROM t` brings the columns that it needs to the node that got
+    it, because the shards can't look up names.
 - **Arrays** save round trips: `WHERE id = ANY ($1)` finds many rows with one prepared statement, and uses the primary key
   or an index like `IN`. `INSERT INTO entries SELECT * FROM unnest($1::int[], $2::bigint[], …)` inserts many.
   - asyncpg for Python looks up array types other than `text[]` in the system tables with a `WITH RECURSIVE`, which

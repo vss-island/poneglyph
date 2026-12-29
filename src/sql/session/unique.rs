@@ -85,7 +85,10 @@ impl Open {
             };
             // The values are those from before the first change of the row.
             let old = was_there.then(|| index.unique_entry(table, values));
-            let new = new.map(|new| index.unique_entry(table, &decode_own(table, new)));
+            // A later statement can have written a row that is too new for `table`, if somebody has altered it since.
+            let new = new.map(|new| table.decode_row(new).ok_or_else(tables_changed));
+            let new = new.transpose()?;
+            let new = new.map(|new| index.unique_entry(table, &new));
             let (old, new) = (old.flatten(), new.flatten());
             if !unique.is_filled && old == new {
                 // It may have no entry, and others may have the same values. This changes neither.

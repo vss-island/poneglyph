@@ -63,7 +63,8 @@ pub(crate) enum Expr {
     Switch(Box<Expr>, Vec<(Expr, Expr)>, Box<Expr>),
     Coalesce(Vec<Expr>),
     Call(Function, Vec<Expr>),
-    /// A function that says something about tables and the like.
+    /// A function that says something about tables and the like. No shard of another node gets one, because it doesn't
+    /// know them.
     Catalog(CatalogFunction, Vec<Expr>, #[serde(skip)] Known),
     /// The value of a subquery. [`Expr::answer`] replaces it before anything is computed.
     Subquery(usize),
@@ -228,18 +229,31 @@ impl Expr {
 
     /// Whether every column in this is one of those that `f` accepts.
     pub fn has_only(&self, f: &impl Fn(usize) -> bool) -> bool {
+        self.needs_only(&|e| match e {
+            Self::Column(index) => f(*index),
+            _ => true,
+        })
+    }
+
+    /// Whether it needs to know all tables, which shards don't.
+    pub fn looks_up(&self) -> bool {
+        !self.needs_only(&|e| !matches!(e, Self::Catalog(..)))
+    }
+
+    /// Whether `f` accepts every [`Expr::Column`] and [`Expr::Catalog`] in this.
+    fn needs_only(&self, f: &impl Fn(&Self) -> bool) -> bool {
         match self {
             Self::Const(_)
             | Self::Param(_)
             | Self::Subquery(_)
             | Self::Failed(_)
             | Self::Outer(_) => true,
-            Self::Column(index) => f(*index),
+            Self::Column(_) => f(self),
             Self::Cast(e, _, _)
             | Self::Not(e)
             | Self::IsNull(e)
             | Self::InSubquery(e, _)
-            | Self::InSet(e, _) => e.has_only(f),
+            | Self::InSet(e, _) => e.needs_only(f),
             Self::Arith(_, a, b, _)
             | Self::Compare(_, a, b)
             | Self::And(a, b)
@@ -257,23 +271,23 @@ impl Expr {
             }
             | Self::Quantified {
                 value: a, array: b, ..
-            } => a.has_only(f) && b.has_only(f),
-            Self::In(e, list) => e.has_only(f) && list.iter().all(|e| e.has_only(f)),
-            Self::Between(e, low, high) => [e, low, high].iter().all(|e| e.has_only(f)),
+            } => a.needs_only(f) && b.needs_only(f),
+            Self::In(e, list) => e.needs_only(f) && list.iter().all(|e| e.needs_only(f)),
+            Self::Between(e, low, high) => [e, low, high].iter().all(|e| e.needs_only(f)),
             Self::Switch(operand, branches, otherwise) => {
                 let mut branches = branches.iter();
-                operand.has_only(f)
-                    && branches.all(|(a, b)| a.has_only(f) && b.has_only(f))
-                    && otherwise.has_only(f)
+                operand.needs_only(f)
+                    && branches.all(|(a, b)| a.needs_only(f) && b.needs_only(f))
+                    && otherwise.needs_only(f)
             }
             Self::Case(branches, otherwise) => {
                 let mut branches = branches.iter();
-                branches.all(|(a, b)| a.has_only(f) && b.has_only(f)) && otherwise.has_only(f)
+                branches.all(|(a, b)| a.needs_only(f) && b.needs_only(f)) && otherwise.needs_only(f)
             }
-            Self::Coalesce(list)
-            | Self::Call(_, list)
-            | Self::Array(list)
-            | Self::Catalog(_, list, _) => list.iter().all(|e| e.has_only(f)),
+            Self::Catalog(_, list, _) => f(self) && list.iter().all(|e| e.needs_only(f)),
+            Self::Coalesce(list) | Self::Call(_, list) | Self::Array(list) => {
+                list.iter().all(|e| e.needs_only(f))
+            }
         }
     }
 

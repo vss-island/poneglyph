@@ -157,9 +157,7 @@ fn bind_check(table: &Arc<Table>, condition: &Ast) -> Result<Expr, SqlError> {
             )
         );
     });
-    let mut looks_up = false;
-    bound.visit(&mut |e| looks_up |= matches!(e, Expr::Catalog(..)));
-    if looks_up {
+    if bound.looks_up() {
         let what = "a CHECK that looks at the system tables";
         return Err(SqlError::unsupported(what));
     }

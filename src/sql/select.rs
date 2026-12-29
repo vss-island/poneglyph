@@ -4,7 +4,7 @@
 use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -149,6 +149,9 @@ async fn run_quickly(
     let Relation::Table(table) = &select.tables[0] else {
         unreachable!("it was one before");
     };
+    if db.has_other_nodes && select.looks_up() {
+        return Ok(Quick::NotTried);
+    }
     let table = &table.clone();
     if key_cells(table, select.filter.as_ref()) > MAX_QUICK_CELLS {
         return Ok(Quick::NotTried);
@@ -541,6 +544,9 @@ pub(super) fn fetch(
     reading: Reading,
 ) -> Result<Vec<PartResult>, SqlError> {
     let table = match &select.tables[0] {
+        Relation::Table(_) if db.has_other_nodes && select.looks_up() => {
+            return fetch_for_names(db, select, needed, lookup, memory, own, reading);
+        }
         Relation::Table(table) => table,
         Relation::Schema(table) => {
             let reserved = memory.map(|m| m.reserve(0)).transpose()?;
@@ -622,6 +628,65 @@ pub(super) fn fetch(
     let parts = parts.into_iter().collect::<Result<Vec<_>, _>>()?;
     learn_of_indexes(db, table, &parts);
     Ok(std::iter::once(places.own_part).chain(parts).collect())
+}
+
+/// Does the same as [`fetch`] for a SELECT that looks something up in the system tables for each row. Other nodes don't
+/// get what is known about these, so this reads the columns, and does the rest here.
+fn fetch_for_names(
+    db: &Database,
+    select: &Select,
+    needed: Option<usize>,
+    lookup: Option<&Lookup>,
+    memory: Option<&Meter>,
+    own: &OwnRows,
+    reading: Reading,
+) -> Result<Vec<PartResult>, SqlError> {
+    let mut rest = select.clone();
+    let conditions = rest.filter.take().into_iter().flat_map(Expr::conditions);
+    let (here, there): (Vec<_>, Vec<_>) = conditions.partition(Expr::looks_up);
+    rest.filter = Expr::all(here);
+    let of_rows = rest.of_rows();
+    let columns: BTreeSet<_> = of_rows.into_iter().flat_map(Expr::columns).collect();
+    let mut base = Select {
+        tables: vec![rest.tables[0].clone()],
+        filter: Expr::all(there),
+        output: columns.iter().copied().map(Expr::Column).collect(),
+        ..Select::nothing()
+    };
+    // If the shards can sort the rows and leave out none that are needed, only those of the result come here.
+    let mut most = None;
+    if rest.filter.is_none() && rest.grouping.is_none() && rest.distinct_on == 0 {
+        let order = rest.order.iter().map(|o| {
+            let by = match &o.by {
+                SortKey::Output(index) => &rest.output[*index],
+                SortKey::Expr(e) => e,
+            };
+            // Another one would be made here.
+            let is_same = !by.looks_up() && !by.has(Expr::is_random);
+            is_same.then(|| Order {
+                by: SortKey::Expr(by.clone()),
+                ..o.clone()
+            })
+        });
+        if let Some(order) = order.collect() {
+            base.order = order;
+            most = needed;
+        }
+    }
+
+    let meter = Some(memory.unwrap_or(&db.join_memory));
+    let base = Arc::new(base);
+    let parts = fetch(db, &base, most, lookup, meter, own, reading)?;
+    let (rows, _memory) = merge_counted(&base, parts, most, meter)?;
+    let places: HashMap<_, _> = columns.into_iter().zip(0..).collect();
+    let reserved = memory.map(|m| m.reserve(0)).transpose()?;
+    let mut part = Part::new(&rest, needed, reserved);
+    for row in rows {
+        if part.add(&|i| row[places[&i]].clone())?.is_full() {
+            break;
+        }
+    }
+    Ok(vec![part.finish()])
 }
 
 /// Makes sure that the next query can use an index that this one couldn't. This only blocks the thread if
@@ -796,6 +861,34 @@ impl Select {
             offset: None,
             subqueries: Vec::new(),
         }
+    }
+
+    /// The expressions that see the rows in FROM, for a query without subqueries. With a grouping, the others see the
+    /// groups.
+    fn of_rows(&self) -> Vec<&Expr> {
+        let mut found: Vec<_> = self.filter.iter().collect();
+        match &self.grouping {
+            Some(grouping) => {
+                found.extend(&grouping.keys);
+                found.extend(grouping.aggregates.iter().flat_map(Aggregate::all_exprs));
+            }
+            None => found.extend(self.of_result()),
+        }
+        found
+    }
+
+    /// Those that see the rows in FROM, or the groups if there are any.
+    fn of_result(&self) -> impl Iterator<Item = &Expr> {
+        let order = self.order.iter().filter_map(|o| match &o.by {
+            SortKey::Output(_) => None,
+            SortKey::Expr(e) => Some(e),
+        });
+        self.output.iter().chain(&self.having).chain(order)
+    }
+
+    /// Whether something in it needs to know all tables.
+    fn looks_up(&self) -> bool {
+        self.of_rows().into_iter().any(Expr::looks_up) || self.of_result().any(Expr::looks_up)
     }
 
     /// Puts in the parameters and the time of the statement, also in the queries within.

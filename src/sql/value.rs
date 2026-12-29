@@ -305,6 +305,15 @@ impl Value {
                 integer(n, ty)?
             }
             // Names are looked up by the functions in `system.rs`.
+            // Postgres takes the bits.
+            Type::Oid
+                if trimmed.starts_with('-')
+                    && trimmed[1..].bytes().all(|b| b.is_ascii_digit())
+                    && trimmed.len() > 1 =>
+            {
+                let n = trimmed.parse::<i32>().map_err(|_| out_of_range(ty))?;
+                Self::Int((n as u32).into())
+            }
             Type::Oid | Type::Named(_) => match trimmed.parse::<u32>() {
                 Ok(n) => Self::Int(n.into()),
                 Err(_) if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) => {

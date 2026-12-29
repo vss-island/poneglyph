@@ -183,7 +183,7 @@ impl Step {
     pub fn looks_up(&self) -> bool {
         let values = self.set.iter().flatten().map(|(_, value)| value);
         let mut exprs = self.filter.iter().chain(values);
-        exprs.any(|e| e.has(|e| matches!(e, Expr::Catalog(..))))
+        exprs.any(Expr::looks_up)
     }
 
     /// Whether it can move a row to another key or set a foreign key.

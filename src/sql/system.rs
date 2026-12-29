@@ -284,6 +284,7 @@ impl System {
         }
         let mut tables: Vec<_> = catalog.all_tables().collect();
         tables.sort_by_key(|table| table.number);
+        let names_of_indexes = catalog.names_of_indexes();
         let mut others = Vec::new();
         let mut referred = HashSet::new();
         for table in tables {
@@ -297,16 +298,19 @@ impl System {
             };
             relations.insert(oid_of_key(table), Listed::Index(key));
             constraints.insert(oid_of_key(table), Constraint::Key(oid_of_key(table)));
-            for (name, index) in catalog.indexes_of(table) {
+            for index in &table.indexes {
+                let Some(name) = names_of_indexes.get(&index.number) else {
+                    continue;
+                };
                 let oid = oid_of(index.number);
                 let is_unique = index.unique.is_some();
                 if is_unique {
                     constraints.insert(oid, Constraint::Key(oid));
                 }
                 let index = Index {
-                    name,
+                    name: name.to_string(),
                     table: table.clone(),
-                    columns: index.columns,
+                    columns: index.columns.clone(),
                     is_unique,
                     is_primary: false,
                 };
@@ -340,7 +344,10 @@ impl System {
             }
             constraints.insert(oid, constraint);
         }
-        let names = relations.iter();
+        // The name of a primary key's index isn't reserved, so something else can have it too. That one wins.
+        let is_key = |r: &Listed| matches!(r, Listed::Index(index) if index.is_primary);
+        let (keys, rest): (Vec<_>, Vec<_>) = relations.iter().partition(|(_, r)| is_key(r));
+        let names = keys.into_iter().chain(rest);
         let names = names.map(|(oid, r)| ((r.schema(), r.name().into()), *oid));
         Self {
             names: names.collect(),
@@ -514,7 +521,14 @@ impl System {
                 // Postgres checks foreign keys with triggers, and psql only looks for foreign keys if there are any.
                 ("relhastriggers", Value::Bool(self.has_references(listed))),
                 ("relispopulated", Value::Bool(true)),
-                ("relreplident", text(if kind == "r" { "d" } else { "n" })),
+                // psql says something about it if it isn't this for a table of the system.
+                (
+                    "relreplident",
+                    text(match listed {
+                        Listed::Table(_) => "d",
+                        _ => "n",
+                    }),
+                ),
             ])
         });
         rows.collect()
@@ -681,7 +695,7 @@ impl System {
                     Value::Bool(matches!(listed, Listed::Table(_))),
                 ),
                 ("hasrules", Value::Bool(false)),
-                ("hastriggers", Value::Bool(false)),
+                ("hastriggers", Value::Bool(self.has_references(listed))),
                 ("rowsecurity", Value::Bool(false)),
             ])
         });
