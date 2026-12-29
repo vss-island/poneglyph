@@ -62,6 +62,8 @@ pub(crate) enum LoggedWrite {
         key: RowKey,
         additions: Vec<Addition>,
     },
+    /// See [`Write::Unchanged`].
+    Unchanged { key: RowKey, version: Time },
     /// See [`Write::CreateTable`].
     CreateTable {
         name: Arc<str>,
@@ -74,7 +76,8 @@ impl Write {
         match self {
             Self::InsertRow { key, .. }
             | Self::ChangeRow { key, .. }
-            | Self::Update { key, .. } => Key::Row(key.clone()),
+            | Self::Update { key, .. }
+            | Self::Unchanged { key, .. } => Key::Row(key.clone()),
             Self::CreateTable { name, .. } => Key::Table(name.clone()),
         }
     }
@@ -97,6 +100,7 @@ impl Write {
                 let row = otherwise.as_ref().map_or(0, |row| row.len());
                 15 + key.key.len() + 4 * steps.len() + row
             }
+            Self::Unchanged { key, .. } => len_of_unchanged(key),
             Self::CreateTable { name, definition } => len_of_table(name, definition),
         }
     }
@@ -105,9 +109,10 @@ impl Write {
 impl LoggedWrite {
     pub fn key(&self) -> Key {
         match self {
-            Self::InsertRow { key, .. } | Self::ChangeRow { key, .. } | Self::Add { key, .. } => {
-                Key::Row(key.clone())
-            }
+            Self::InsertRow { key, .. }
+            | Self::ChangeRow { key, .. }
+            | Self::Add { key, .. }
+            | Self::Unchanged { key, .. } => Key::Row(key.clone()),
             Self::CreateTable { name, .. } => Key::Table(name.clone()),
         }
     }
@@ -128,6 +133,7 @@ impl LoggedWrite {
                 }
                 15 + key.key.len() + values.len()
             }
+            Self::Unchanged { key, .. } => len_of_unchanged(key),
             Self::CreateTable { name, definition } => len_of_table(name, definition),
         }
     }
@@ -140,6 +146,10 @@ fn len_of_insert(key: &RowKey, value: &[u8]) -> usize {
 fn len_of_change(key: &RowKey, expected: Option<Time>, value: Option<&[u8]>) -> usize {
     let value = value.map_or(0, |value| 4 + value.len());
     13 + key.key.len() + expected.map_or(0, |_| 8) + value
+}
+
+fn len_of_unchanged(key: &RowKey) -> usize {
+    19 + key.key.len()
 }
 
 fn len_of_table(name: &str, definition: &[u8]) -> usize {
@@ -431,6 +441,11 @@ pub(crate) fn put_writes(out: &mut Vec<u8>, writes: &[LoggedWrite]) {
                     put_addition(out, addition);
                 }
             }
+            LoggedWrite::Unchanged { key, version } => {
+                out.push(7);
+                put_row_key(out, key);
+                out.extend(version.to_le_bytes());
+            }
             LoggedWrite::ChangeRow {
                 key,
                 expected,
@@ -486,6 +501,10 @@ pub(crate) fn take_writes(input: &mut &[u8]) -> Option<Vec<LoggedWrite>> {
                     additions: additions.collect::<Option<_>>()?,
                 }
             }
+            [7] => LoggedWrite::Unchanged {
+                key: take_row_key(input)?,
+                version: Time::from_le_bytes(take(input)?),
+            },
             _ => return None,
         });
     }
@@ -599,6 +618,10 @@ mod tests {
                         at_most: Value::Numeric("99.49".parse().unwrap()),
                     },
                 ],
+            },
+            LoggedWrite::Unchanged {
+                key: key.clone(),
+                version: Time::new(1 << 60),
             },
             LoggedWrite::InsertRow {
                 key: key.clone(),

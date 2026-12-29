@@ -1,16 +1,21 @@
 //! SELECT: its output, grouping and order.
 
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use sqlparser::ast::{self, Expr as Ast, SelectItem, SetExpr};
 
-use super::from::{plan_from, qualified};
-use super::{GroupPlan, Order, OutputColumn, Select, SortKey, blank_query, unsupported_clause};
+use super::from::{plan_from, plan_table, qualified};
+use super::{
+    GroupPlan, Order, OutputColumn, Plan, Select, SelectForUpdate, SortKey, blank_query,
+    unsupported_clause,
+};
 use crate::sql::bind::{
     Binder, Grouping, Item, NamedTable, Scope, aggregate_kind, column_type, name_of, split_name,
 };
-use crate::sql::catalog::Catalog;
+use crate::sql::catalog::{Catalog, Relation};
 use crate::sql::error::{SqlError, code};
+use crate::sql::expr::Expr;
 use crate::sql::value::Type;
 
 pub(super) fn plan_query(
@@ -27,12 +32,6 @@ pub(super) fn plan_query(
     if query.with.is_some() {
         return Err(SqlError::unsupported("WITH"));
     }
-    if let Some(lock) = query.locks.first() {
-        return Err(SqlError::unsupported(format!("SELECT {lock}")).hint(
-            "Rows are never locked. If one that a transaction changes has changed since it was read, \
-             COMMIT fails.",
-        ));
-    }
     // ALL is what happens without DISTINCT.
     if !matches!(select.distinct, None | Some(ast::Distinct::All)) {
         return Err(SqlError::unsupported("SELECT DISTINCT").hint("Use GROUP BY."));
@@ -40,6 +39,7 @@ pub(super) fn plan_query(
     let mut understood = blank_query("SELECT 1");
     understood.order_by.clone_from(&query.order_by);
     understood.limit_clause.clone_from(&query.limit_clause);
+    understood.locks.clone_from(&query.locks); // For `plan_for_update`.
     if let SetExpr::Select(s) = &mut *understood.body {
         s.distinct.clone_from(&select.distinct);
         s.projection.clone_from(&select.projection);
@@ -186,6 +186,61 @@ pub(super) fn plan_query(
         limit,
         offset,
     })
+}
+
+/// Plans a query with `FOR UPDATE` or `FOR SHARE` at its end.
+pub(super) fn plan_for_update(
+    query: &ast::Query,
+    catalog: &Catalog,
+    params: &mut Vec<Option<Type>>,
+) -> Result<Plan, SqlError> {
+    let mut rows = plan_query(query, catalog, params)?;
+    let refuse = |what: &str| {
+        let lock = &query.locks[0].lock_type;
+        SqlError::new(
+            code::UNSUPPORTED,
+            format!("FOR {lock} is not allowed with {what}"),
+        )
+    };
+    if rows.grouping.is_some() {
+        return Err(refuse("GROUP BY, HAVING or aggregate functions"));
+    }
+    for lock in &query.locks {
+        if let Some(nonblock) = &lock.nonblock {
+            let message = format!("FOR {} {nonblock}", lock.lock_type);
+            return Err(SqlError::unsupported(message));
+        }
+    }
+    let table = match rows.tables.as_slice() {
+        [] => return Ok(Plan::Select(Arc::new(rows))),
+        [Relation::Table(table)] => table.clone(),
+        [table] => return Err(refuse(&format!("\"{}\"", table.name()))),
+        _ => {
+            let hint = "Ask for the rows of each table in a statement of its own.";
+            return Err(SqlError::unsupported("FOR UPDATE with a join").hint(hint));
+        }
+    };
+    // What the query calls the table.
+    let SetExpr::Select(select) = &*query.body else {
+        unreachable!("it was planned");
+    };
+    let (_, name) = plan_table(&select.from[0].relation, catalog)?;
+    for of in query.locks.iter().filter_map(|lock| lock.of.as_ref()) {
+        if split_name(of)? != (None, name.clone()) {
+            let message =
+                format!("relation \"{of}\" in FOR UPDATE clause not found in FROM clause");
+            return Err(SqlError::new(code::NO_TABLE, message));
+        }
+    }
+    let columns = std::mem::take(&mut rows.columns);
+    rows.output
+        .extend(table.key.iter().map(|i| Expr::Column(*i)));
+    rows.output.push(Expr::Column(table.columns.len()));
+    Ok(Plan::SelectForUpdate(Arc::new(SelectForUpdate {
+        table,
+        rows,
+        columns,
+    })))
 }
 
 /// The most columns of a result, as in Postgres. The protocol counts them in 16 bits.

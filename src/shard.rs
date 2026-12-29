@@ -80,7 +80,10 @@
 //! of the others. Everything else that wants the row waits until all of these have ended. If something
 //! does wait, no others may join, or it could wait forever.
 //!
-//! These can be posted in another order than that of their posting times. If one comes that is earlier
+//! A [`Write::Unchanged`] is for a row that a transaction has read and relies on. Any number of undecided
+//! transactions can hold a row for that, and whoever wants to change it waits for them.
+//!
+//! The additions can be posted in another order than that of their posting times. If one comes that is earlier
 //! than what the row has already, the state also changes what the row was in between. No read has seen
 //! that yet, see [`State::latest_time`].
 //!
@@ -407,8 +410,14 @@ impl<T> Pending<T> {
                 if transaction.must_be_new.contains(&index) {
                     refused = refused.or(Some(Reject::AlreadyExists(index)));
                 } else if match (&transaction.writes[*earlier], write) {
-                    (Write::ChangeRow { .. } | Write::Update { .. }, _)
-                    | (_, Write::ChangeRow { .. } | Write::Update { .. }) => false,
+                    (
+                        Write::ChangeRow { .. } | Write::Update { .. } | Write::Unchanged { .. },
+                        _,
+                    )
+                    | (
+                        _,
+                        Write::ChangeRow { .. } | Write::Update { .. } | Write::Unchanged { .. },
+                    ) => false,
                     (_, Write::InsertRow { .. }) => true,
                     (earlier, write) => earlier == write,
                 } {

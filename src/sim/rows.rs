@@ -5,6 +5,7 @@
 //! got lost can be noticed.
 
 use super::*;
+use crate::log::{LogPosition, Replay};
 
 const PURSES: u8 = 8;
 const TOTAL: u64 = 1_000;
@@ -147,6 +148,15 @@ impl Cluster {
                 ),
             ];
         }
+        // Some rely on another purse, which others may change at the same time.
+        let other = self.rng.below(PURSES.into()) as u8;
+        if self.rng.below(3) == 0
+            && ![from, to].contains(&other)
+            && let (Some(version), _) = self.purse(other, alone)
+        {
+            let key = key(other);
+            writes.push(Write::Unchanged { key, version });
+        }
         if self.rng.below(2) == 0 {
             writes.reverse();
         }
@@ -162,8 +172,73 @@ impl Cluster {
     }
 }
 
+/// Collects from a shard's log when each row was changed, and which versions transactions relied on.
+#[derive(Default)]
+struct History {
+    held: HashMap<Attempt, Vec<LoggedWrite>>,
+    changes: HashMap<RowKey, BTreeSet<Time>>,
+    /// A row, its version, and the posting time of the transaction.
+    relied_on: Vec<(RowKey, Time, Time)>,
+}
+
+impl History {
+    fn add(&mut self, writes: &[LoggedWrite], at: Time) {
+        for write in writes {
+            match (write, write.key()) {
+                (LoggedWrite::Unchanged { key, version }, _) => {
+                    self.relied_on.push((key.clone(), *version, at));
+                }
+                (_, Key::Row(key)) => {
+                    self.changes.entry(key).or_default().insert(at);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Returns how many versions were relied on.
+    fn check(&self) -> usize {
+        for (key, version, at) in &self.relied_on {
+            let changes = &self.changes[key];
+            assert!(changes.contains(version), "{key:?} never was that version");
+            let later = changes.range(version.next()..=*at).next();
+            assert_eq!(
+                later, None,
+                "{key:?} changed after {version:?}, before {at:?}"
+            );
+        }
+        self.relied_on.len()
+    }
+}
+
+impl Replay for History {
+    fn record(&mut self, _: Lsn, entry: &Entry) -> Result<(), StorageError> {
+        match &entry.record {
+            Record::Applied { writes } | Record::Decided { writes, .. } => {
+                self.add(writes, entry.at);
+            }
+            Record::Held {
+                attempt, writes, ..
+            } => {
+                self.held.insert(*attempt, writes.clone());
+            }
+            Record::Posted { attempt, posted_at } => {
+                let writes = self.held.remove(attempt).unwrap();
+                self.add(&writes, *posted_at);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn end_frame(&mut self, _: LogPosition) -> Result<(), StorageError> {
+        Ok(())
+    }
+}
+
 #[test]
 fn rows_change_as_a_whole_and_no_change_gets_lost() {
+    let mut relied_on = 0;
     let (mut made, mut refused, mut restarts) = (0, 0, 0);
     let (mut snapshots, mut too_late) = (0, 0);
     for seed in seeds(400) {
@@ -303,6 +378,10 @@ fn rows_change_as_a_whole_and_no_change_gets_lost() {
 
         // What the log says is the same as what the store has.
         for (i, live) in c.shards.iter().enumerate() {
+            let mut history = History::default();
+            let log = MemDisk::with_bytes(c.disks[i].bytes());
+            Log::open(log, &c.identity(i), None, &mut history).unwrap();
+            relied_on += history.check();
             let log = MemDisk::with_bytes(c.disks[i].bytes());
             let directory = Box::new(MemDirectory::default());
             let again = Shard::<_, Token>::open(log, directory, &c.identity(i), c.memory);
@@ -312,7 +391,9 @@ fn rows_change_as_a_whole_and_no_change_gets_lost() {
     println!("{made} changes, {refused} refused, {restarts} restarts");
     println!("{snapshots} snapshots, {too_late} came too late");
     assert!(made > 10_000 && refused > 1_000 && restarts > 500);
+    println!("{relied_on} rows that had to stay the same");
     assert!(snapshots > 2_000 && too_late > 10);
+    assert!(relied_on > 1_000);
 }
 
 /// A client can hear that a row is gone before the row's shard does.

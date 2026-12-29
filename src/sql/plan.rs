@@ -14,7 +14,7 @@ use sqlparser::ast::{self, Statement as Sql};
 pub(crate) use check::check_condition;
 use create_table::plan_create_table;
 pub(crate) use parse::{backup, parse};
-use query::plan_query;
+use query::{plan_for_update, plan_query};
 use settings::{no_setting, plan_set, setting, transaction_modes};
 use write::{plan_delete, plan_insert, plan_update};
 
@@ -36,6 +36,7 @@ mod write;
 #[derive(Clone, Debug)]
 pub(crate) enum Plan {
     Select(Arc<Select>),
+    SelectForUpdate(Arc<SelectForUpdate>),
     Insert(Arc<Insert>),
     Change(Arc<Change>),
     CreateTable {
@@ -58,6 +59,15 @@ pub(crate) enum Plan {
     },
     /// Makes a backup in this folder of the server.
     Backup(PathBuf),
+}
+
+/// `SELECT … FOR UPDATE` or `FOR SHARE`, whose rows must not change until the commit.
+#[derive(Clone, Debug)]
+pub(crate) struct SelectForUpdate {
+    pub table: Arc<Table>,
+    /// After the columns that the client gets, its output has those of the primary key and the posting time.
+    pub rows: Select,
+    pub columns: Vec<OutputColumn>,
 }
 
 /// A column of a result.
@@ -201,7 +211,10 @@ pub(crate) fn plan(
         return Err(e);
     }
     match sql {
-        Sql::Query(query) => Ok(Plan::Select(Arc::new(plan_query(query, catalog, params)?))),
+        Sql::Query(query) if query.locks.is_empty() => {
+            Ok(Plan::Select(Arc::new(plan_query(query, catalog, params)?)))
+        }
+        Sql::Query(query) => plan_for_update(query, catalog, params),
         Sql::Insert(insert) => Ok(Plan::Insert(Arc::new(plan_insert(
             insert, catalog, params,
         )?))),

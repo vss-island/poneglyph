@@ -201,15 +201,16 @@ If most payments change the same few accounts, both are about equally fast.
   happen twice.
 - **Damaged data is refused, never used.** If there are other copies, it is replaced by theirs.
 
-`SELECT`s in a transaction aren't checked again at the `COMMIT`. If a change depends on a row that was read,
-change that row with an `UPDATE` that has the condition in its `WHERE`, and look whether it changed one. An
-`UPDATE` without the condition isn't enough, because it reads the row again.
+`SELECT`s in a transaction aren't checked again at the `COMMIT`. If a change depends on rows that were read, read them
+with `FOR UPDATE` at the end of the `SELECT`. Then the `COMMIT` fails if one of them has changed since. For a condition on
+the changed row itself, an `UPDATE` that has it in its `WHERE` is faster if many change the same row. Look whether
+it changed one. An `UPDATE` without the condition isn't enough, because it reads the row again.
 
 ## SQL
 
 | | |
 | --- | --- |
-| Statements | `CREATE TABLE`, `INSERT` with `RETURNING` and `ON CONFLICT` with `DO NOTHING` or `DO UPDATE`, `UPDATE` and `DELETE` with `WHERE` and `RETURNING`, `SELECT` with `JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY` and `LIMIT`, `BEGIN`, `COMMIT`, `ROLLBACK`, `BACKUP TO` |
+| Statements | `CREATE TABLE`, `INSERT` with `RETURNING` and `ON CONFLICT` with `DO NOTHING` or `DO UPDATE`, `UPDATE` and `DELETE` with `WHERE` and `RETURNING`, `SELECT` with `JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT` and `FOR UPDATE`, `BEGIN`, `COMMIT`, `ROLLBACK`, `BACKUP TO` |
 | Constraints | `PRIMARY KEY`, which every table needs, `NOT NULL`, `CHECK` |
 | Types | `boolean`, `smallint`, `integer`, `bigint`, `numeric`, `text`, `varchar`, `uuid`, `timestamptz` |
 | Functions | `count`, `sum`, `avg`, `min`, `max`, `uuidv7`, `uuidv7_beside`, `gen_random_uuid`, `now`, `coalesce`, `abs`, `lower`, `upper`, `length` |
@@ -264,6 +265,9 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
 
   In Postgres the second transaction would have waited instead. An `UPDATE`, `DELETE` or `ON CONFLICT DO UPDATE`
   without `BEGIN` tries again by itself, for up to 10 seconds.
+- **`SELECT … FOR UPDATE`** is for one table, without `GROUP BY`. It makes nobody wait, not even another one for the
+  same row. Instead, the `COMMIT` fails with the error 40001 if another transaction has changed or deleted a row that it
+  returned. It says nothing about rows that it didn't find, so new ones can appear. `FOR SHARE` does the same.
 - **A transaction sees its own changes.** But reading a table after `ON CONFLICT DO NOTHING` in the same
   transaction is an error, and so is using a table that the transaction has created.
 - Anything else that isn't supported is an error too, and never ignored.

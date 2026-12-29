@@ -6,7 +6,7 @@
 //! A session runs on the threads of the server's runtime. Waiting for a commit blocks none of them,
 //! so that thousands of clients can wait for the same disk sync at little cost.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,7 +18,10 @@ use super::change::{self, Found, OwnRow, OwnRows, Step, Version};
 use super::error::{SqlError, code};
 use super::expr::Expr;
 use super::insert::{self, NewRow};
-use super::plan::{self, Change, Insert, OnConflict, OutputColumn, Plan, Returning, plan};
+use super::plan::{
+    self, Change, Insert, MAX_CHANGED, OnConflict, OutputColumn, Plan, Returning, Select,
+    SelectForUpdate, plan,
+};
 use super::value::{Type, Value};
 use super::{Database, ledger_error, read_error, select};
 use crate::actor::now;
@@ -47,6 +50,14 @@ struct Open {
     written: HashSet<TableNumber>,
     /// Its rows in all tables.
     own: OwnRows,
+    /// The rows that must be the same at the commit, because of `SELECT … FOR UPDATE`. It can have changed
+    /// some of them itself since.
+    fixed: BTreeMap<RowKey, FixedRow>,
+}
+
+struct FixedRow {
+    version: Time,
+    source: Source,
 }
 
 enum Source {
@@ -109,6 +120,7 @@ impl Prepared {
     pub fn columns(&self) -> Option<Vec<OutputColumn>> {
         match self.plan.as_ref()? {
             Plan::Select(select) => Some(select.columns.clone()),
+            Plan::SelectForUpdate(select) => Some(select.columns.clone()),
             Plan::Insert(insert) => Some(insert.returning.as_ref()?.columns.clone()),
             Plan::Change(change) => Some(change.returning.as_ref()?.columns.clone()),
             Plan::Show { name, .. } => Some(show_columns(name)),
@@ -149,6 +161,7 @@ impl Open {
             sources: Vec::new(),
             written: HashSet::new(),
             own: OwnRows::default(),
+            fixed: BTreeMap::new(),
         }
     }
 }
@@ -366,25 +379,52 @@ impl Session {
                         self.check_readable(table)?;
                     }
                 }
-                let own = self.transaction.as_ref().map(|open| &open.own);
-                let nothing = OwnRows::default();
-                let own = own.unwrap_or(&nothing);
-                let now = self.now();
-                // This waits for the shards, and may have many rows to sort.
-                let rows = block_in_place(|| select::run(&self.db, select, params, &now, own))?;
-                if let Some(open) = &mut self.transaction {
-                    let looked_at = open.own.take_looked_at();
-                    open.pin(looked_at);
-                }
                 Ok(Outcome::Rows {
                     tag: "SELECT",
                     columns: select.columns.clone(),
-                    rows,
+                    rows: self.select(select, params)?,
                 })
             }
+            Plan::SelectForUpdate(select) => Ok(Outcome::Rows {
+                tag: "SELECT",
+                columns: select.columns.clone(),
+                rows: self.select_for_update(select, params)?,
+            }),
             Plan::Insert(insert) => self.insert(insert, params).await,
             Plan::Change(change) => self.change(change, params).await,
         }
+    }
+
+    fn select(&mut self, select: &Select, params: &[Value]) -> Result<Vec<Vec<Value>>, SqlError> {
+        let own = self.transaction.as_ref().map(|open| &open.own);
+        let nothing = OwnRows::default();
+        let own = own.unwrap_or(&nothing);
+        let now = self.now();
+        // This waits for the shards, and may have many rows to sort.
+        let rows = block_in_place(|| select::run(&self.db, select, params, &now, own))?;
+        if let Some(open) = &mut self.transaction {
+            let looked_at = open.own.take_looked_at();
+            open.pin(looked_at);
+        }
+        Ok(rows)
+    }
+
+    fn select_for_update(
+        &mut self,
+        select: &SelectForUpdate,
+        params: &[Value],
+    ) -> Result<Vec<Vec<Value>>, SqlError> {
+        self.check_writable("SELECT FOR UPDATE")?;
+        self.check_readable(&select.table)?;
+        let mut rows = self.select(&select.rows, params)?;
+        for row in &mut rows {
+            let hidden = row.split_off(select.columns.len());
+            // A statement by itself has nothing to protect.
+            if let Some(open) = &mut self.transaction {
+                open.fix(&select.table, hidden)?;
+            }
+        }
+        Ok(rows)
     }
 
     /// Whether the transaction can still read a table.
@@ -487,7 +527,11 @@ impl Session {
         {
             let source = Source::Row(insert.table.clone(), values);
             let own = open.own.get(&key);
-            if skips && own.is_some_and(|own| own.value.is_some()) {
+            let is_there = match own {
+                Some(own) => own.value.is_some(),
+                None => open.fixed.contains_key(&key),
+            };
+            if skips && is_there {
                 count -= 1;
                 continue;
             }
@@ -627,9 +671,10 @@ impl Session {
             posted_at: Time::ZERO,
             duplicates: Vec::new(),
         };
-        let Some(open) = self.transaction.take() else {
+        let Some(mut open) = self.transaction.take() else {
             return Ok(nothing);
         };
+        open.keep_fixed_rows()?;
         if open.writes.is_empty() {
             return Ok(nothing);
         }
@@ -707,6 +752,47 @@ impl NewChange<'_> {
 }
 
 impl Open {
+    /// Makes the commit depend on a row being the same then. `hidden` has its primary key and the posting
+    /// time, or null if the transaction has written the row.
+    fn fix(&mut self, table: &Arc<Table>, mut hidden: Vec<Value>) -> Result<(), SqlError> {
+        let Some(Value::Int(version)) = hidden.pop() else {
+            return Ok(());
+        };
+        let version = Time::new(version as u64);
+        let mut values = vec![Value::Null; table.columns.len()];
+        for (index, value) in table.key.iter().zip(hidden) {
+            values[*index] = value;
+        }
+        let key = table.row_key(&values);
+        let source = Source::Row(table.clone(), values);
+        let row = FixedRow { version, source };
+        let row = self.fixed.entry(key).or_insert(row);
+        if row.version != version {
+            return Err(row_changed(&row.source.describe()));
+        }
+        if self.fixed.len() > MAX_CHANGED {
+            return Err(ledger_error(Reject::TransactionTooLarge.into()));
+        }
+        Ok(())
+    }
+
+    /// Adds what the commit has to check because of [`Self::fix`].
+    fn keep_fixed_rows(&mut self) -> Result<(), SqlError> {
+        for (key, FixedRow { version, source }) in std::mem::take(&mut self.fixed) {
+            let Some(own) = self.own.get(&key) else {
+                self.writes.writes.push(Write::Unchanged { key, version });
+                self.sources.push(source);
+                continue;
+            };
+            // The transaction can have changed another version than the one that it has seen first.
+            match &self.writes.writes[own.write] {
+                Write::ChangeRow { expected, .. } if *expected == Some(version) => {}
+                _ => return Err(row_changed(&source.describe())),
+            }
+        }
+        Ok(())
+    }
+
     /// Inserts these rows, or changes those that are there already. Returns the new and changed rows.
     fn insert_or_update(
         &mut self,
@@ -792,6 +878,9 @@ impl Open {
         if self.own.get(&key).is_some() {
             return self.insert_row(key, value, source);
         }
+        if self.fixed.contains_key(&key) {
+            return Err(row_changed(&source.describe()));
+        }
         let step = step.and_then(|step| {
             let work = step.len()? + step.work(&row.values, Some(&row.values));
             self.own.leave_to_shard(work).then(|| Arc::new(step))
@@ -849,7 +938,10 @@ impl Open {
         } in found
         {
             let key = table.row_key(&old);
-            let step = steps[step].as_ref();
+            // The shard would change whichever version it has.
+            let step = steps[step]
+                .as_ref()
+                .filter(|_| !self.fixed.contains_key(&key));
             let work = step.map(|(len, step, _)| len + step.work(&old, new.as_deref()));
             let stays = new.as_ref().is_some_and(|new| table.row_key(new) == key);
             let (value, new) = match new {
@@ -898,6 +990,9 @@ impl Open {
                 return Err(row_exists(&source.describe()));
             }
             Some(_) => self.write_row(key, None, Some(value), source),
+            None if self.fixed.contains_key(&key) => {
+                return Err(row_exists(&source.describe()));
+            }
             None => {
                 let write = self.writes.len();
                 let own = OwnRow {

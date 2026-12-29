@@ -469,7 +469,8 @@ async fn what_is_not_supported_is_refused() {
         "SELECT * FROM t WHERE a IN (SELECT 1)",
         "WITH x AS (SELECT 1) SELECT * FROM t",
         "SELECT 1 UNION SELECT 2",
-        "SELECT * FROM t FOR UPDATE",
+        "SELECT * FROM t FOR UPDATE SKIP LOCKED",
+        "SELECT * FROM t, t x FOR UPDATE",
         "SELECT * FROM t TABLESAMPLE BERNOULLI (1)",
         "SELECT * FROM t FETCH FIRST 1 ROWS ONLY",
         "SELECT count(DISTINCT b) FROM t",
@@ -1280,7 +1281,7 @@ async fn messages_say_what_is_wrong() {
             "SELECT * FROM t(1, 'x')",
             "function t(1, 'x') does not exist",
         ),
-        ("SELECT * FROM t FOR UPDATE", "Rows are never locked"),
+        ("SELECT * FROM t, t x FOR UPDATE", "a statement of its own"),
         ("SELECT lower(NULL, 1.5)", "lower(unknown, numeric)"),
         ("TRUNCATE t", "Use DELETE"),
         ("UPDATE t SET a = 'x'", "integer"),
@@ -1777,6 +1778,48 @@ async fn a_row_that_comes_and_goes_can_be_added_to() {
     assert_eq!(taken + left, 6 * ROUNDS);
     let all = text(&client, "SELECT n FROM t WHERE a = 0").await.unwrap();
     assert_eq!(all, (6 * ROUNDS).to_string());
+}
+
+/// Two clients may take from either of two rows as long as there is enough on both together. Each of them
+/// changes only one row and relies on the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_read_for_update_is_still_so_at_the_commit() {
+    let server = Server::start(3);
+    let client = server.connect().await;
+    let sql = "CREATE TABLE t (a int PRIMARY KEY, b int NOT NULL)";
+    client.batch_execute(sql).await.unwrap();
+    let mut both_made = [0; 2];
+    for (i, lock) in ["", " FOR UPDATE"].into_iter().enumerate() {
+        for round in 0..100 {
+            let (one, other) = (2 * (round + 100 * i), 2 * (round + 100 * i) + 1);
+            let sql = format!("INSERT INTO t VALUES ({one}, 50), ({other}, 50)");
+            client.batch_execute(&sql).await.unwrap();
+            let take = async |from: usize| {
+                let client = server.connect().await;
+                client.batch_execute("BEGIN").await.unwrap();
+                let sql = format!("SELECT b FROM t WHERE a IN ({one}, {other}){lock}");
+                let rows = client.query(&sql, &[]).await.unwrap();
+                let there: i32 = rows.iter().map(|row| row.get::<_, i32>(0)).sum();
+                if there < 80 {
+                    client.batch_execute("ROLLBACK").await.unwrap();
+                    return;
+                }
+                let sql = format!("UPDATE t SET b = b - 80 WHERE a = {from}; COMMIT");
+                if let Err(e) = client.batch_execute(&sql).await {
+                    assert_eq!(e.code().unwrap().code(), "40001", "{e}");
+                }
+            };
+            tokio::join!(take(one), take(other));
+            let sql = format!("SELECT sum(b) FROM t WHERE a IN ({one}, {other})");
+            match &*text(&client, &sql).await.unwrap() {
+                "20" => {}
+                "-60" => both_made[i] += 1,
+                "100" => assert_eq!(i, 1, "nobody had a reason to fail"),
+                other => panic!("{other} are left"),
+            }
+        }
+    }
+    assert!(both_made[0] > 0 && both_made[1] == 0, "{both_made:?}");
 }
 
 /// The rule was met when the statement ran, but not any more at the COMMIT.

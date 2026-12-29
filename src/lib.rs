@@ -24,6 +24,7 @@ mod state;
 mod storage;
 mod store;
 mod types;
+mod watchers;
 
 pub use backup::{Backup, BackupReceipt};
 pub use cluster::{Cluster, ShardPlace};
