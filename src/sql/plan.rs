@@ -13,6 +13,8 @@ use sqlparser::ast::{self, Statement as Sql};
 
 pub(crate) use check::check_condition;
 use create_table::plan_create_table;
+use drop::plan_drop;
+pub(crate) use drop::{DropKind, DropPlan};
 pub(crate) use index::IndexPlan;
 use index::plan_create_index;
 pub(crate) use parse::{backup, parse};
@@ -31,6 +33,7 @@ use crate::shard::MAX_TRANSACTION;
 
 mod check;
 mod create_table;
+mod drop;
 mod from;
 mod index;
 mod parse;
@@ -53,6 +56,7 @@ pub(crate) enum Plan {
         if_not_exists: bool,
     },
     CreateIndex(IndexPlan),
+    Drop(DropPlan),
     Begin {
         read_only: bool,
     },
@@ -255,7 +259,7 @@ pub(crate) fn plan(
             delete, catalog, params,
         )?))),
         Sql::Truncate { .. } => Err(SqlError::unsupported("TRUNCATE").hint("Use DELETE.")),
-        Sql::Drop { .. } => Err(SqlError::unsupported("DROP")),
+        Sql::Drop { .. } => plan_drop(sql),
         Sql::StartTransaction {
             modes,
             modifier: None,

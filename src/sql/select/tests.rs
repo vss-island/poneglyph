@@ -517,6 +517,7 @@ fn a_shard_that_has_not_heard_of_an_index_is_told_again() {
     let write = crate::types::Write::CreateTable {
         name: "i".into(),
         definition: index.encode(),
+        needs: Vec::new(),
     };
     let transaction = crate::types::Transaction {
         writes: vec![write],

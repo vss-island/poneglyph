@@ -9,6 +9,7 @@ mod contention;
 mod copies;
 mod cuts;
 mod disk;
+mod drops;
 mod faults;
 mod network;
 mod references;
@@ -368,6 +369,11 @@ impl Cluster {
                         Write::ChangeRow { expected, .. } => expected.is_none(),
                         _ => sent.must_be_new.contains(&i),
                     },
+                    // Only the test of drops has tables that go away.
+                    Reject::Dropped(_) => true,
+                    Reject::TablesChanged(i) => {
+                        matches!(&sent.writes[i], Write::DropTables { .. })
+                    }
                     _ => false,
                 };
                 assert!(is_right, "{e} is no reason to refuse {sent:?}");

@@ -25,6 +25,8 @@ pub(crate) enum Key {
     Table(Arc<str>),
     /// An index on one shard.
     Index(ShardId, TableNumber),
+    /// Everything that a transaction drops on one shard. So only one at a time can do that.
+    Drop(ShardId),
 }
 
 /// The shard that keeps the table definitions.
@@ -42,7 +44,7 @@ impl Key {
         match self {
             Self::Row(key) => key.shard(shard_count),
             Self::Table(_) => TABLES_SHARD,
-            Self::Index(shard, _) => *shard,
+            Self::Index(shard, _) | Self::Drop(shard) => *shard,
         }
     }
 }
@@ -81,6 +83,11 @@ pub(crate) enum LoggedWrite {
         table: TableNumber,
         columns: Arc<[u16]>,
     },
+    /// See [`Write::DropTables`].
+    DropTables {
+        shard: ShardId,
+        numbers: Vec<TableNumber>,
+    },
 }
 
 impl Write {
@@ -93,6 +100,7 @@ impl Write {
             | Self::Exists { key } => Key::Row(key.clone()),
             Self::CreateTable { name, .. } => Key::Table(name.clone()),
             Self::BuildIndex { shard, index, .. } => Key::Index(*shard, *index),
+            Self::DropTables { shard, .. } => Key::Drop(*shard),
         }
     }
 
@@ -116,8 +124,11 @@ impl Write {
             }
             Self::Unchanged { key, .. } => len_of_unchanged(key),
             Self::Exists { key } => len_of_exists(key),
-            Self::CreateTable { name, definition } => len_of_table(name, definition),
+            Self::CreateTable {
+                name, definition, ..
+            } => len_of_table(name, definition),
             Self::BuildIndex { columns, .. } => 13 + 2 * columns.len(),
+            Self::DropTables { numbers, .. } => 7 + 4 * numbers.len(),
         }
     }
 }
@@ -132,6 +143,7 @@ impl LoggedWrite {
             | Self::Exists { key } => Key::Row(key.clone()),
             Self::CreateTable { name, .. } => Key::Table(name.clone()),
             Self::BuildIndex { shard, index, .. } => Key::Index(*shard, *index),
+            Self::DropTables { shard, .. } => Key::Drop(*shard),
         }
     }
 
@@ -155,6 +167,7 @@ impl LoggedWrite {
             Self::Exists { key } => len_of_exists(key),
             Self::CreateTable { name, definition } => len_of_table(name, definition),
             Self::BuildIndex { columns, .. } => 13 + 2 * columns.len(),
+            Self::DropTables { numbers, .. } => 7 + 4 * numbers.len(),
         }
     }
 }
@@ -484,6 +497,11 @@ pub(crate) fn put_writes(out: &mut Vec<u8>, writes: &[LoggedWrite]) {
                 out.extend(shard.0.to_le_bytes());
                 put_index(out, *index, *table, columns);
             }
+            LoggedWrite::DropTables { shard, numbers } => {
+                out.push(10);
+                out.extend(shard.0.to_le_bytes());
+                put_numbers(out, numbers.iter().copied());
+            }
             LoggedWrite::ChangeRow {
                 key,
                 expected,
@@ -556,10 +574,25 @@ pub(crate) fn take_writes(input: &mut &[u8]) -> Option<Vec<LoggedWrite>> {
                     columns,
                 }
             }
+            [10] => LoggedWrite::DropTables {
+                shard: ShardId(u16::from_le_bytes(take(input)?)),
+                numbers: take_numbers(input)?,
+            },
             _ => return None,
         });
     }
     Some(writes)
+}
+
+pub(crate) fn put_numbers(out: &mut Vec<u8>, numbers: impl ExactSizeIterator<Item = TableNumber>) {
+    out.extend((numbers.len() as u32).to_le_bytes());
+    out.extend(numbers.flat_map(TableNumber::to_le_bytes));
+}
+
+pub(crate) fn take_numbers(input: &mut &[u8]) -> Option<Vec<TableNumber>> {
+    let count = u32::from_le_bytes(take(input)?);
+    let numbers = (0..count).map(|_| Some(TableNumber::from_le_bytes(take(input)?)));
+    numbers.collect()
 }
 
 pub(crate) fn put_index(
@@ -700,6 +733,10 @@ mod tests {
                 index: TableNumber::new(9),
                 table: TableNumber::new(7),
                 columns: [4, 0].into(),
+            },
+            LoggedWrite::DropTables {
+                shard: ShardId(3),
+                numbers: vec![TableNumber::new(7), TableNumber::new(9)],
             },
             LoggedWrite::InsertRow {
                 key: key.clone(),

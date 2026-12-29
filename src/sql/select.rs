@@ -126,7 +126,10 @@ async fn run_quickly(
             Err(e) if e.code == code::SERIALIZATION => return Ok(Quick::NeedsPause),
             part => parts.push(part?),
         }
-        if parts.iter().any(|part| part.has_new_index) {
+        if parts
+            .iter()
+            .any(|part| part.has_new_index || part.lacks_index)
+        {
             block_in_place(|| learn_of_indexes(db, table, &parts));
         } else {
             learn_of_indexes(db, table, &parts);
@@ -313,7 +316,7 @@ impl Bounds {
         let catalog = db.catalog();
         for relation in &mut select.tables {
             if let Relation::Table(table) = relation
-                && let Some(newest) = catalog.table(&table.name)
+                && let Some(newest) = catalog.newest(table)
             {
                 *table = newest.clone();
             }
@@ -370,7 +373,7 @@ pub(super) fn fetch(
             if db.has_other_nodes {
                 db.reload_catalog().map_err(read_error)?;
             }
-            for row in db.catalog().schema_rows(table) {
+            for row in db.catalog().schema_rows(table, own.dropped()) {
                 if part.add(&|i| row[i].clone())?.is_full() {
                     break;
                 }
@@ -398,15 +401,21 @@ pub(super) fn fetch(
 }
 
 /// Makes sure that the next query can use an index that this one couldn't. This only blocks the thread if
-/// another node has made an index.
+/// another node has made or dropped an index.
 fn learn_of_indexes(db: &Database, table: &Table, parts: &[PartResult]) {
     if parts.iter().any(|part| part.lacks_index) {
-        db.build_again(table);
+        // Another node can have dropped the index.
+        if db.has_other_nodes {
+            let _ = db.reload_catalog();
+        }
+        if let Some(newest) = db.catalog().newest(table) {
+            db.build_again(newest);
+        }
     }
     // A prepared statement can have an old table although the catalog has the index by now.
     let is_newest = || {
         let catalog = db.catalog();
-        let newest = catalog.table(&table.name);
+        let newest = catalog.newest(table);
         newest.is_none_or(|newest| newest.indexes.len() <= table.indexes.len())
     };
     if db.has_other_nodes && parts.iter().any(|part| part.has_new_index) && is_newest() {

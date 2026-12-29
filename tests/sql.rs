@@ -1318,7 +1318,7 @@ async fn messages_say_what_is_wrong() {
     let error = error.await.unwrap_err();
     assert_eq!(error.as_db_error().unwrap().hint(), None);
     client.batch_execute("ROLLBACK").await.unwrap();
-    let error = client.batch_execute("DROP TABLE t").await.unwrap_err();
+    let error = client.batch_execute("DROP VIEW t").await.unwrap_err();
     assert_eq!(error.as_db_error().unwrap().hint(), None);
 }
 

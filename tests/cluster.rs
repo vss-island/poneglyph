@@ -954,6 +954,72 @@ async fn a_value_is_unique_on_all_nodes() {
     );
 }
 
+/// A node that hasn't heard that a table is gone mustn't use what it knows of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_that_another_node_drops_is_gone() {
+    let servers = Servers::start(3).await;
+    let (one, two) = (servers.connect(0).await, servers.connect(1).await);
+    for n in 0..5 {
+        let sql = format!(
+            "CREATE TABLE notes (id int PRIMARY KEY, n int DEFAULT {n}, name text UNIQUE);
+             CREATE INDEX by_n ON notes (n)"
+        );
+        text(&one, &sql).await.unwrap();
+        let rows = (0..30).map(|id| format!("({id}, 'name {id}')"));
+        let rows = rows.collect::<Vec<_>>().join(", ");
+        let insert = format!("INSERT INTO notes (id, name) VALUES {rows}");
+        let count = "SELECT count(*), min(n), max(n) FROM notes";
+        let search = format!("SELECT count(*) FROM notes WHERE n = {n}");
+        // Since the last round, this node only knows the old table with the same name.
+        text(&two, &insert).await.unwrap();
+        assert_eq!(text(&two, count).await.unwrap(), format!("30|{n}|{n}"));
+        assert_eq!(text(&two, &search).await.unwrap(), "30");
+        text(&one, "DROP INDEX by_n").await.unwrap();
+        assert_eq!(text(&two, &search).await.unwrap(), "30");
+        let e = text(&two, "DROP INDEX by_n").await.unwrap_err();
+        assert_eq!(e.code(), Some(&SqlState::UNDEFINED_OBJECT), "{e:?}");
+
+        text(&two, "BEGIN; INSERT INTO notes (id) VALUES (100)")
+            .await
+            .unwrap();
+        text(&one, "DROP TABLE notes").await.unwrap();
+        let e = text(&two, "COMMIT").await.unwrap_err();
+        assert_eq!(
+            e.code(),
+            Some(&SqlState::T_R_SERIALIZATION_FAILURE),
+            "{e:?}"
+        );
+        if n % 2 == 0 {
+            for sql in [count, &insert, "DROP TABLE notes"] {
+                let e = text(&two, sql).await.unwrap_err();
+                assert_eq!(e.code(), Some(&SqlState::UNDEFINED_TABLE), "{e:?}");
+            }
+        }
+    }
+    // It refers to a table that is gone, or keeps it.
+    for _ in 0..20 {
+        text(&one, "CREATE TABLE owners (id int PRIMARY KEY)")
+            .await
+            .unwrap();
+        let sql = "CREATE TABLE items (id int PRIMARY KEY, owner int REFERENCES owners)";
+        let results = tokio::join!(text(&one, "DROP TABLE owners"), text(&two, sql));
+        let (gone, code) = match &results {
+            (Ok(_), Err(e)) => ("owners", e.code()),
+            (Err(e), Ok(_)) => ("items, owners", e.code()),
+            other => panic!("{other:?}"),
+        };
+        let known = [
+            SqlState::UNDEFINED_TABLE,
+            SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+            SqlState::T_R_SERIALIZATION_FAILURE,
+        ];
+        assert!(known.iter().any(|k| Some(k) == code), "{code:?}");
+        if gone == "items, owners" {
+            text(&two, "DROP TABLE items, owners").await.unwrap();
+        }
+    }
+}
+
 /// A node can hear of a new table only when it needs it. So it has to notice in time that a new one refers to
 /// a row that it deletes.
 #[tokio::test(flavor = "multi_thread")]

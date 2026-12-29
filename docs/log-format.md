@@ -97,6 +97,7 @@ the Unix epoch and strictly increase within a shard.
 | 7, leave a row as it is | table (4), place (2), key length (4), key, posting time of the row (8) |
 | 8, need a row | table (4), place (2), key length (4), key |
 | 9, make an index | shard (2), number of the index (4), table (4), number of columns (2), and for each its position in the row from 0 (2) |
+| 10, drop tables and indexes | shard (2), how many (4), and their numbers (4 each) |
 
 - Types 1 and 2 opened accounts and posted transfers, which older versions had built in. A log with one of them
   is refused, and only those older versions can read it. Its database doesn't open, or if it is part of a cluster
@@ -122,6 +123,11 @@ the Unix epoch and strictly increase within a shard.
 - "Make an index" is in the log of every shard, after "create a table" with the definition of the index in that of shard 0.
   The log doesn't have the entries of an index, because a shard makes them from its rows. A shard may get this
   write more than once, and then only the first one counts.
+- "Drop tables and indexes" is in the logs of all shards, as one transaction. The numbers of a table's indexes are there
+  too. Numbers are never used again, but on shard 0 the names are free from then on.
+- A transaction that a shard held before a drop can be posted after it. Whatever it writes to the dropped tables then
+  has no effect and isn't checked, because their rows can already be gone from the store. No later hold can have
+  such a write.
 - Keys, rows and definitions are lists of SQL values, described below.
 
 New kinds of record and write get new type numbers. A reader refuses a type it doesn't know.

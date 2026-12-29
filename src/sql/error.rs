@@ -45,7 +45,9 @@ pub(crate) mod code {
     pub const BAD_FOREIGN_KEY: &str = "42830";
     pub const BAD_REFERENCE: &str = "42P10";
     pub const NO_PARAMETER: &str = "42P02";
+    /// Also an index.
     pub const NO_SETTING: &str = "42704";
+    pub const NEEDED: &str = "2BP01";
     pub const PROTOCOL: &str = "08P01";
     pub const OUTCOME_UNKNOWN: &str = "08007";
     pub const OUT_OF_MEMORY: &str = "53200";
@@ -77,11 +79,17 @@ impl SqlError {
         }
     }
 
+    /// Also from a shard, if the table has been dropped since the statement was planned.
+    pub(crate) fn no_table(name: &str) -> Self {
+        let message = format!("relation \"{name}\" does not exist");
+        Self::new(code::NO_TABLE, message)
+    }
+
     pub(crate) fn unsupported(what: impl fmt::Display) -> Self {
         Self::new(code::UNSUPPORTED, format!("{what} is not supported"))
     }
 
-    pub(crate) fn hint(mut self, hint: &'static str) -> Self {
+    pub(crate) fn hint(mut self, hint: impl Into<Cow<'static, str>>) -> Self {
         self.hint = Some(hint.into());
         self
     }

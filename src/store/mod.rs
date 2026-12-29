@@ -39,6 +39,9 @@ const STEP: usize = 256 << 10;
 /// passes through, so this is enough for about as many levels.
 const WORK_PER_BYTE: usize = 8;
 
+/// A run is written again if this part of it is forgotten: a quarter.
+const WASTE: u64 = 4;
+
 pub(crate) struct Store {
     directory: Box<dyn Directory>,
     identity: LogIdentity,
@@ -58,11 +61,18 @@ pub(crate) struct Store {
     merges: Vec<Merge>,
     /// Bytes that still have to be written for the entries that came in.
     owed: usize,
+    /// Keys that nobody reads any more, and nothing after the checkpoint needs. Their entries go away when the
+    /// runs that have them are written again.
+    forgotten: Arc<[Keys]>,
+    /// The runs with so many of these that they are written again for that alone.
+    wasteful: Vec<u64>,
 }
 
 struct Frozen {
     table: Memtable,
     checkpoint: Checkpoint,
+    /// See [`Store::forgotten`].
+    forgotten: Arc<[Keys]>,
 }
 
 #[derive(Clone)]
@@ -74,6 +84,7 @@ struct LeveledRun {
 struct Flush {
     writer: RunWriter,
     last_key: Vec<u8>,
+    forgotten: Forgetter,
 }
 
 struct Merge {
@@ -83,6 +94,34 @@ struct Merge {
     writer: RunWriter,
     /// Nothing older is left that a deleted key would have to hide.
     drop_deleted: bool,
+    /// See [`Store::forgotten`].
+    forgotten: Forgetter,
+}
+
+/// Leaves out the forgotten keys from entries that come in their order.
+struct Forgetter {
+    /// In their order. They don't overlap.
+    ranges: Arc<[Keys]>,
+    next: usize,
+}
+
+impl Forgetter {
+    fn new(ranges: &Arc<[Keys]>) -> Self {
+        Self {
+            ranges: ranges.clone(),
+            next: 0,
+        }
+    }
+
+    fn forgets(&mut self, key: &[u8]) -> bool {
+        while let Some(range) = self.ranges.get(self.next) {
+            if key < &*range.end {
+                return key >= &*range.start;
+            }
+            self.next += 1;
+        }
+        false
+    }
 }
 
 impl Store {
@@ -139,6 +178,8 @@ impl Store {
             flush: None,
             merges: Vec::new(),
             owed: 0,
+            forgotten: Arc::new([]),
+            wasteful: Vec::new(),
         };
         Ok((store, checkpoint))
     }
@@ -206,6 +247,12 @@ impl Store {
         Scan::merged(self.origins(None).collect(), keys, direction)
     }
 
+    /// Must be called after [`Self::open`] with the keys that the checkpoint says are forgotten.
+    pub fn forget(&mut self, keys: Vec<Keys>) {
+        self.forgotten = sorted(keys);
+        self.find_wasteful();
+    }
+
     /// Whether the shard should [freeze](Self::freeze) the store soon.
     pub fn is_full(&self) -> bool {
         self.table.size() >= self.limit
@@ -213,15 +260,28 @@ impl Store {
 
     /// Makes everything that came in so far ready to be written. It has to be exactly what the log
     /// has up to its position, and that part of the log has to be on disk.
-    pub fn freeze(&mut self, checkpoint: Checkpoint) -> Result<(), StorageError> {
+    ///
+    /// Nobody may read a key in `forgotten` any more, or write it, not even when the log is replayed from there on.
+    /// Later calls must have the same ones again.
+    pub fn freeze(
+        &mut self,
+        checkpoint: Checkpoint,
+        forgotten: Vec<Keys>,
+    ) -> Result<(), StorageError> {
         while self.frozen.is_some() {
             self.step()?;
         }
         self.frozen = Some(Frozen {
             table: std::mem::take(&mut self.table),
             checkpoint,
+            forgotten: sorted(forgotten),
         });
         Ok(())
+    }
+
+    /// Whether a table waits to be written, so that [`Self::freeze`] would have to wait.
+    pub fn is_frozen(&self) -> bool {
+        self.frozen.is_some()
     }
 
     /// Whether there is something to write or merge.
@@ -278,6 +338,7 @@ impl Store {
                         self.filter_key,
                     )?,
                     last_key: Vec::new(),
+                    forgotten: Forgetter::new(&frozen.forgotten),
                 }
             }
         };
@@ -285,7 +346,9 @@ impl Store {
         let mut written = 0;
         let mut last = None;
         for (key, slot) in frozen.table.range((start, std::ops::Bound::Unbounded)) {
-            written += flush.writer.add(key.bytes(), frozen.table.value(*slot))?;
+            if !flush.forgotten.forgets(key.bytes()) {
+                written += flush.writer.add(key.bytes(), frozen.table.value(*slot))?;
+            }
             last = Some(key.bytes());
             if written >= STEP {
                 break;
@@ -297,10 +360,11 @@ impl Store {
             return Ok(());
         }
         let checkpoint = frozen.checkpoint.clone();
+        let forgotten = frozen.forgotten.clone();
         let new = self.finish_run(flush.writer)?;
         let new = new.map(|run| LeveledRun { level: 0, run });
         let runs = self.runs.iter().cloned().chain(new).collect();
-        self.install(runs, checkpoint)?;
+        self.install(runs, checkpoint, forgotten)?;
         self.frozen = None;
         Ok(())
     }
@@ -314,7 +378,8 @@ impl Store {
         Ok(Some(Arc::new(writer.finish()?)))
     }
 
-    /// The oldest runs of the lowest level that has enough of them and no merge yet.
+    /// The oldest runs of the lowest level that has enough of them and no merge yet, or a run of that level that
+    /// is to be written again.
     fn next_merge(&self) -> Option<(u8, Vec<Arc<Run>>)> {
         let mut end = self.runs.len();
         while end > 0 {
@@ -323,6 +388,14 @@ impl Store {
             if end - start >= FANOUT && self.merges.iter().all(|m| m.level != level) {
                 let inputs = &self.runs[start..start + FANOUT];
                 return Some((level, inputs.iter().map(|r| Arc::clone(&r.run)).collect()));
+            }
+            // Otherwise what is forgotten could stay until as much again has come in.
+            let is_wasteful = |r: &&LeveledRun| self.wasteful.contains(&r.run.number);
+            if !self.wasteful.is_empty()
+                && self.merges.iter().all(|m| m.level != level)
+                && let Some(found) = self.runs[start..end].iter().find(is_wasteful)
+            {
+                return Some((level, vec![found.run.clone()]));
             }
             end = start;
         }
@@ -351,6 +424,7 @@ impl Store {
             inputs: numbers,
             scan: Scan::merged(origins, everything, Direction::Ascending)?,
             writer,
+            forgotten: Forgetter::new(&self.forgotten),
         });
         self.merges.sort_by_key(|m| m.level);
         Ok(())
@@ -366,7 +440,7 @@ impl Store {
             let (key, value) = (merge.scan.key(), merge.scan.value());
             // Counts what was read, so that a merge that drops much is not slower.
             done += key.len() + value.map_or(0, <[u8]>::len);
-            if value.is_some() || !merge.drop_deleted {
+            if (value.is_some() || !merge.drop_deleted) && !merge.forgotten.forgets(key) {
                 merge.writer.add(key, value)?;
             }
         }
@@ -384,14 +458,16 @@ impl Store {
         let output = self.finish_run(merge.writer)?.map(|run| {
             // If much was replaced, the result is no bigger than its inputs were and stays with them.
             let full = (self.limit as u64 / 4) << (2 * merge.level);
-            let level = merge.level + u8::from(run.len > full);
+            // A run that was only written again keeps its place among its neighbours.
+            let is_merged = merge.inputs.len() > 1;
+            let level = merge.level + u8::from(is_merged && run.len > full);
             LeveledRun { level, run }
         });
         runs.splice(start..start + merge.inputs.len(), output);
         // Ends the scan, which has the old files open.
         drop(merge.scan);
         let checkpoint = self.checkpoint.clone().expect("there were runs");
-        self.install(runs, checkpoint)?;
+        self.install(runs, checkpoint, self.forgotten.clone())?;
         for number in merge.inputs {
             self.directory.remove(&run::file_name(number))?;
         }
@@ -403,6 +479,7 @@ impl Store {
         &mut self,
         runs: Vec<LeveledRun>,
         checkpoint: Checkpoint,
+        forgotten: Arc<[Keys]>,
     ) -> Result<(), StorageError> {
         let entries = runs.iter().map(|LeveledRun { level, run }| RunEntry {
             number: run.number,
@@ -416,8 +493,24 @@ impl Store {
         manifest.save(&*self.directory, &self.identity)?;
         self.runs = runs;
         self.checkpoint = Some(manifest.checkpoint);
+        self.forgotten = forgotten;
+        self.find_wasteful();
         Ok(())
     }
+
+    fn find_wasteful(&mut self) {
+        let runs = self.runs.iter().map(|r| &r.run);
+        let wasteful = runs.filter(|run| {
+            let bytes: u64 = self.forgotten.iter().map(|keys| run.bytes_in(keys)).sum();
+            bytes > 0 && bytes >= run.len / WASTE
+        });
+        self.wasteful = wasteful.map(|run| run.number).collect();
+    }
+}
+
+fn sorted(mut keys: Vec<Keys>) -> Arc<[Keys]> {
+    keys.sort_by(|a, b| a.start.cmp(&b.start));
+    keys.into()
 }
 
 #[cfg(test)]
