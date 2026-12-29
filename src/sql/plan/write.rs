@@ -8,8 +8,8 @@ use super::from::plan_table;
 use super::parse::parse;
 use super::query::expand_wildcards;
 use super::{
-    Change, Insert, MAX_CHANGED, OnConflict, OutputColumn, Returning, Select, blank_query,
-    unsupported_clause,
+    Change, Conflict, Insert, MAX_CHANGED, OnConflict, OutputColumn, Returning, Select,
+    blank_query, unsupported_clause,
 };
 use crate::sql::bind::{Binder, Scope, name_of, split_name};
 use crate::sql::catalog::{Catalog, Column, Default, Relation, Table};
@@ -114,38 +114,47 @@ pub(super) fn plan_insert(
     let on_conflict = match &insert.on {
         None => OnConflict::Fail,
         Some(ast::OnInsert::OnConflict(conflict)) => {
-            match &conflict.conflict_target {
+            let on = match &conflict.conflict_target {
                 None if conflict.action != ast::OnConflictAction::DoNothing => {
-                    let message = "ON CONFLICT DO UPDATE must name the columns of the primary key";
+                    let message = "ON CONFLICT DO UPDATE must name the columns of the primary key or of a UNIQUE constraint";
                     return Err(SqlError::new(code::SYNTAX, message)
                         .hint("For example, ON CONFLICT (id) DO UPDATE."));
                 }
-                None => {}
+                None => Conflict::Any,
                 Some(ast::ConflictTarget::Columns {
                     columns,
                     predicate: None,
                 }) => {
                     let mut named: Vec<_> =
                         columns.iter().map(|c| table.column(&name_of(c))).collect();
-                    let mut key: Vec<_> = table.key.iter().map(|i| Some(*i)).collect();
                     named.sort();
                     named.dedup();
-                    key.sort();
-                    if named != key {
-                        let message = "ON CONFLICT must name the columns of the primary key";
+                    let is_same = |columns: &[usize]| {
+                        let mut columns: Vec<_> = columns.iter().map(|i| Some(*i)).collect();
+                        columns.sort();
+                        columns == named
+                    };
+                    let mut uniques = table.uniques().map(|(index, _)| index);
+                    if is_same(&table.key) {
+                        Conflict::Key
+                    } else if let Some(index) = uniques.find(|i| is_same(&i.columns)) {
+                        Conflict::Unique(index.number)
+                    } else {
+                        let message = "ON CONFLICT must name the columns of the primary key or of a UNIQUE constraint";
                         return Err(SqlError::new(code::BAD_REFERENCE, message));
                     }
                 }
                 Some(_) => return Err(unsupported_clause(insert)),
-            }
+            };
             match &conflict.action {
-                ast::OnConflictAction::DoNothing => OnConflict::Skip,
+                ast::OnConflictAction::DoNothing => OnConflict::Skip(on),
                 ast::OnConflictAction::DoUpdate(update) => {
                     binder.scope = conflict_scope(&alias, &table)?;
                     let set = bind_assignments(&mut binder, &table, &update.assignments)?;
                     let filter = update.selection.as_ref();
                     let filter = filter.map(|e| binder.bind_condition(e, "WHERE"));
                     OnConflict::Update {
+                        on,
                         set,
                         filter: filter.transpose()?,
                     }

@@ -13,20 +13,21 @@ use std::time::{Duration, Instant};
 use tokio::task::block_in_place;
 
 use super::addition::load_row;
-use super::catalog::{Catalog, Relation, Table, decode_row, encode_row};
+use super::catalog::{Catalog, NewIndex, Relation, Table, decode_row, encode_row};
 use super::change::{self, Found, OwnRow, OwnRows, Step, Version};
 use super::error::{SqlError, code};
 use super::expr::Expr;
 use super::insert::{self, NewRow};
 use super::plan::{
-    self, Change, IndexPlan, Insert, MAX_CHANGED, NewReference, OnConflict, OutputColumn, Plan,
-    Returning, Select, SelectForUpdate, plan,
+    self, Change, Conflict, IndexPlan, Insert, MAX_CHANGED, NewReference, NewUnique, OnConflict,
+    OutputColumn, Plan, Returning, Select, SelectForUpdate, plan,
 };
 use super::value::{Type, Value};
 use super::{Database, ledger_error, read_error, select};
 use crate::actor::now;
 use crate::numbers::{StepNumber, TableNumber, Time};
 use crate::types::{CommitReceipt, Error, Reject, RowKey, Transaction, Write};
+use unique::{not_unique, values_of};
 
 /// How long an UPDATE or DELETE without BEGIN tries again when others change the same rows.
 const MAX_RETRY: Duration = Duration::from_secs(10);
@@ -53,6 +54,9 @@ struct Open {
     /// The rows that must be the same at the commit, because of `SELECT … FOR UPDATE`. It can have changed
     /// some of them itself since.
     fixed: BTreeMap<RowKey, FixedRow>,
+    /// The entries of `UNIQUE` constraints that `ON CONFLICT` didn't find. If they are there at the commit, the
+    /// statement has to look again.
+    expects_free: HashSet<RowKey>,
 }
 
 struct FixedRow {
@@ -67,6 +71,13 @@ enum Source {
     Table(String),
     /// The same for an index.
     Index(String),
+    /// The entry of a `UNIQUE` constraint.
+    Unique {
+        name: String,
+        values: String,
+        /// `ON CONFLICT` hasn't found it.
+        was_free: bool,
+    },
     /// A row that another one refers to.
     Referred {
         row: String,
@@ -80,6 +91,7 @@ impl Source {
         match self {
             Self::Row(table, values) => insert::describe_key(table, values),
             Self::Table(name) | Self::Index(name) => format!("\"{name}\""),
+            Self::Unique { values, .. } => values.clone(),
             Self::Referred { row, .. } => row.clone(),
         }
     }
@@ -171,6 +183,7 @@ impl Open {
             written: HashSet::new(),
             own: OwnRows::default(),
             fixed: BTreeMap::new(),
+            expects_free: HashSet::new(),
         }
     }
 }
@@ -378,9 +391,11 @@ impl Session {
             Plan::CreateTable {
                 table,
                 references,
+                uniques,
                 if_not_exists,
             } => {
-                self.create_table(table, references, *if_not_exists).await?;
+                self.create_table(table, references, uniques, *if_not_exists)
+                    .await?;
                 Ok(Outcome::Done("CREATE TABLE"))
             }
             Plan::CreateIndex(index) => {
@@ -478,6 +493,7 @@ impl Session {
         &mut self,
         table: &Table,
         references: &[NewReference],
+        uniques: &[NewUnique],
         if_not_exists: bool,
     ) -> Result<(), SqlError> {
         self.check_writable("CREATE TABLE")?;
@@ -502,7 +518,8 @@ impl Session {
             };
             table.references.push(reference.resolve(&table, &other)?);
         }
-        if !if_not_exists {
+        // Otherwise its constraints could end up at a table with this name that somebody else has just made.
+        if !if_not_exists || !uniques.is_empty() {
             open.writes.must_be_new.insert(open.writes.len());
         }
         let first = open.writes.is_empty();
@@ -511,6 +528,22 @@ impl Session {
             definition: table.encode(),
         });
         open.sources.push(Source::Table(name.clone()));
+        let catalog = self.db.catalog();
+        for unique in uniques {
+            let is_taken = |name: &str| catalog.has(name) || open.creates(name);
+            let name = unique.name(&table, is_taken)?;
+            let index = NewIndex {
+                table: table.name.clone(),
+                columns: unique.columns.clone(),
+                is_unique: true,
+            };
+            open.writes.must_be_new.insert(open.writes.len());
+            open.writes.writes.push(Write::CreateTable {
+                name: name.as_str().into(),
+                definition: index.encode(),
+            });
+            open.sources.push(Source::Index(name));
+        }
         // A script that creates tables usually goes on to fill them, which takes a table that
         // exists. So unless the script has BEGIN, the table is made at once.
         if open.implicit && first {
@@ -555,10 +588,9 @@ impl Session {
         self.check_writable("INSERT")?;
         let skips = match &insert.on_conflict {
             OnConflict::Fail => false,
-            OnConflict::Skip => true,
-            OnConflict::Update { set, filter } => {
-                let update = (set.as_slice(), filter.as_ref());
-                return self.insert_or_update(insert, update, params).await;
+            OnConflict::Skip(_) if insert.table.uniques().next().is_none() => true,
+            OnConflict::Skip(_) | OnConflict::Update { .. } => {
+                return self.insert_or_look(insert, params).await;
             }
         };
         let now = self.now();
@@ -628,11 +660,10 @@ impl Session {
         })
     }
 
-    /// `INSERT … ON CONFLICT DO UPDATE`, where `update` has what to set and the condition.
-    async fn insert_or_update(
+    /// `INSERT … ON CONFLICT` that first has to look which rows are there.
+    async fn insert_or_look(
         &mut self,
         insert: &Insert,
-        update: (&[(usize, Expr)], Option<&Expr>),
         params: &[Value],
     ) -> Result<Outcome, SqlError> {
         self.check_readable(&insert.table)?;
@@ -640,11 +671,19 @@ impl Session {
         let alone = self.transaction.is_none();
         let rows = insert::rows(insert, params, &now)?;
         let started = Instant::now();
+        // Somebody else can have inserted the same row, and then it is a matter of luck which of its values the
+        // commit complains about.
+        let mut has_failed = false;
         loop {
             let open = self.transaction.get_or_insert_with(|| Open::new(true));
             // This waits for the shards, and there may be many rows.
             let result = block_in_place(|| {
-                let new = open.insert_or_update(&self.db, insert, update, &rows, params, &now)?;
+                let new = match &insert.on_conflict {
+                    OnConflict::Skip(on) => {
+                        open.insert_unless_there(&self.db, &insert.table, *on, &rows)?
+                    }
+                    _ => open.insert_or_update(&self.db, insert, &rows, params, &now)?,
+                };
                 let returning = insert.returning.as_ref();
                 let output = returning.map(|r| returned(r, new.iter(), params, &now));
                 Ok::<_, SqlError>((new.len(), output.transpose()?))
@@ -655,6 +694,10 @@ impl Session {
             };
             match result {
                 Err(e) if alone && can_try_again(&e, started) => self.transaction = None,
+                Err(e) if alone && e.code == code::UNIQUE && !has_failed => {
+                    has_failed = true;
+                    self.transaction = None;
+                }
                 Err(e) => return Err(e),
                 Ok((count, output)) => {
                     let tag = "INSERT 0";
@@ -738,6 +781,7 @@ impl Session {
             return Ok(nothing);
         };
         open.keep_fixed_rows()?;
+        open.keep_unique_values()?;
         open.need_referred_rows(&self.db.catalog())?;
         if open.writes.is_empty() {
             return Ok(nothing);
@@ -758,6 +802,12 @@ impl Session {
                 }
                 row @ Source::Row(..) => row_exists(&row.describe()),
                 Source::Table(name) | Source::Index(name) => table_exists(name),
+                Source::Unique {
+                    values,
+                    was_free: true,
+                    ..
+                } => row_changed(values),
+                Source::Unique { name, values, .. } => not_unique(name, values),
                 Source::Referred { .. } => unreachable!("it isn't written"),
             },
             Error::Rejected(Reject::Missing(index)) => match &sources[*index] {
@@ -1001,41 +1051,74 @@ impl Open {
         &mut self,
         db: &Database,
         insert: &Insert,
-        (set, filter): (&[(usize, Expr)], Option<&Expr>),
         rows: &[NewRow],
         params: &[Value],
         now: &Value,
     ) -> Result<Vec<Vec<Value>>, SqlError> {
         let table = &insert.table;
+        let OnConflict::Update { on, set, filter } = &insert.on_conflict else {
+            unreachable!("nothing is updated");
+        };
+        let filter = filter.as_ref();
+        let mut uniques = table.uniques().map(|(index, _)| index);
+        let index = uniques.find(|index| *on == Conflict::Unique(index.number));
+        // The key of the values that can be in conflict, which none is if one of them is null.
+        let key_of = |row: &[Value]| match index {
+            Some(index) => index.unique_entry(table, row).map(|(key, _)| key),
+            None => Some(table.row_key(row)),
+        };
         let mut keys = HashSet::new();
-        let new_keys = rows.iter().filter(|row| keys.insert(&row.key));
-        let new_keys = new_keys.map(|row| table.key.iter().map(|i| row.values[*i].clone()));
-        let found = select::rows_with_keys(
-            db,
-            table,
-            new_keys.map(Iterator::collect).collect(),
-            &self.own,
-        )?;
+        let mut expected = HashSet::new();
+        let new_keys: Vec<_> = match index {
+            Some(index) => {
+                let found = self.find_unique(db, table, index, rows)?.into_iter();
+                let wanted: HashSet<_> = rows.iter().filter_map(|r| key_of(&r.values)).collect();
+                let found = found.filter(|(key, _)| wanted.contains(key));
+                let (found, keys): (HashSet<_>, _) = found.unzip();
+                expected = found;
+                keys
+            }
+            None => {
+                let new = rows.iter().filter(|row| keys.insert(&row.key));
+                new.map(|row| values_of(&table.key, &row.values)).collect()
+            }
+        };
+        let found = select::rows_with_keys(db, table, new_keys, &self.own)?;
         let mut old_rows = HashMap::new();
         for mut old in found {
             let posted_at = match old.pop() {
                 Some(Value::Int(at)) => Some(Time::new(at as u64)),
                 _ => None,
             };
-            old_rows.insert(table.row_key(&old), (old, posted_at));
+            if let Some(key) = key_of(&old) {
+                old_rows.insert(key, (old, posted_at));
+            }
         }
-        let is_free = table.references.is_empty();
+        // The rows were read a little later than which of them have the values.
+        if index.is_some()
+            && let Some(row) = rows.iter().find(|row| {
+                let key = key_of(&row.values);
+                key.is_some_and(|key| expected.contains(&key) && !old_rows.contains_key(&key))
+            })
+        {
+            return Err(row_changed(&insert::describe_key(table, &row.values)));
+        }
+        let has_uniques = table.uniques().next().is_some();
+        let is_free = table.references.is_empty() && !has_uniques;
         let mut written = HashSet::new();
         let mut output = Vec::new();
         let (mut changed, mut inserted, mut steps) = (Vec::new(), Vec::new(), Vec::new());
         for row in rows {
-            if written.contains(&row.key) {
+            let key = key_of(&row.values);
+            if key.as_ref().is_some_and(|key| written.contains(key)) {
                 let message = "ON CONFLICT DO UPDATE command cannot affect row a second time";
-                return Err(SqlError::new(code::CARDINALITY, message)
-                    .hint("Two rows of the statement have the same primary key."));
+                return Err(SqlError::new(code::CARDINALITY, message).hint(match index {
+                    Some(_) => "Two rows of the statement have the same values in these columns.",
+                    None => "Two rows of the statement have the same primary key.",
+                }));
             }
             let step = Step::on_conflict(table, set, filter, params, now, &row.values);
-            let old = old_rows.get(&row.key);
+            let old = key.as_ref().and_then(|key| old_rows.get(key));
             let new = match old {
                 Some((old, posted_at)) => match step.apply(old, *posted_at)? {
                     Some(Some(new)) => new,
@@ -1043,10 +1126,11 @@ impl Open {
                 },
                 None => row.values.clone(),
             };
-            written.insert(row.key.clone());
+            written.extend(key);
             output.push(new.clone());
             // If the client sees the new rows, they have to be exactly these.
-            let can_repeat = insert.returning.is_none() && !step.sets_keys();
+            // And if they are found by other values than the primary key, a shard can't find them again.
+            let can_repeat = insert.returning.is_none() && !step.sets_keys() && index.is_none();
             let step = can_repeat.then_some(step);
             match old {
                 Some((old, posted_at)) => {
@@ -1065,7 +1149,13 @@ impl Open {
         }
         self.change_rows(db, table, changed, steps)?;
         for (row, step) in inserted {
-            self.insert_missing(table, row, step)?;
+            match index {
+                None => self.insert_missing(table, row, step.filter(|_| !has_uniques))?,
+                Some(_) => {
+                    self.expects_free.extend(key_of(&row.values));
+                    self.insert_new(table, row, *on)?;
+                }
+            }
         }
         Ok(output)
     }
@@ -1390,6 +1480,8 @@ fn failed_transaction() -> SqlError {
     let message = "current transaction is aborted, commands ignored until end of transaction block";
     SqlError::new(code::FAILED_TRANSACTION, message)
 }
+
+mod unique;
 
 #[cfg(test)]
 mod tests;

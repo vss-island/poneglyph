@@ -26,6 +26,7 @@ use super::catalog::{Catalog, Relation, Table};
 use super::error::SqlError;
 use super::expr::Expr;
 use super::value::Type;
+use crate::numbers::TableNumber;
 use crate::shard::MAX_TRANSACTION;
 
 mod check;
@@ -48,6 +49,7 @@ pub(crate) enum Plan {
         /// Without its references.
         table: Arc<Table>,
         references: Vec<NewReference>,
+        uniques: Vec<NewUnique>,
         if_not_exists: bool,
     },
     CreateIndex(IndexPlan),
@@ -156,13 +158,31 @@ pub(crate) struct Insert {
 pub(crate) enum OnConflict {
     Fail,
     /// `DO NOTHING`
-    Skip,
+    Skip(Conflict),
     /// `DO UPDATE`, which changes the row that is there. The columns of the new row come after those of the
     /// table and the posting time.
     Update {
+        on: Conflict,
         set: Vec<(usize, Expr)>,
         filter: Option<Expr>,
     },
+}
+
+/// Which values of a new row may be there already.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Conflict {
+    /// Those of the primary key or of any `UNIQUE` constraint.
+    Any,
+    Key,
+    /// Those of the `UNIQUE` constraint with this index.
+    Unique(TableNumber),
+}
+
+/// A `UNIQUE` constraint of a new table.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NewUnique {
+    pub name: Option<String>,
+    pub columns: Vec<usize>,
 }
 
 /// More rows than a transaction has room for if it changes or deletes them. Each one takes at least 13

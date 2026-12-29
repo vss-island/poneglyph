@@ -454,9 +454,10 @@ async fn pay(servers: Arc<Servers>, accounts: Vec<Uuid>, seed: u64, end: Instant
         if let (Some(connection), true) = (&client, from != to) {
             // The new row says whether the UPDATE was made, and it must not be made twice.
             let sql = format!(
-                "INSERT INTO passed VALUES ('{}', {from}, {to});
+                "INSERT INTO passed VALUES ('{}', {from}, {to}, '{}');
                  UPDATE purses SET n = n + CASE id WHEN {to} THEN 1 ELSE -1 END
                  WHERE id IN ({from}, {to})",
+                Uuid::now_v7(),
                 Uuid::now_v7()
             );
             match connection.batch_execute(&sql).await {
@@ -632,7 +633,7 @@ async fn make_trouble(count: usize, copies: u16, with_moves: bool) {
     let servers = Arc::new(Servers::start_with_copies(count, copies).await);
     let accounts: Vec<_> = (0..6).map(|n| on_shard(n % SHARDS)).collect();
     let client = servers.connect(0).await;
-    let sql = "CREATE TABLE passed (id uuid PRIMARY KEY, giver int, taker int);
+    let sql = "CREATE TABLE passed (id uuid PRIMARY KEY, giver int, taker int, code uuid UNIQUE);
                CREATE TABLE purses (id int PRIMARY KEY, n int);
                INSERT INTO purses VALUES (0, 100), (1, 100), (2, 100), (3, 100), (4, 100), (5, 100)";
     client.batch_execute(sql).await.unwrap();
@@ -783,6 +784,17 @@ async fn make_trouble(count: usize, copies: u16, with_moves: bool) {
             purses[giver.parse::<usize>().unwrap()] -= 1;
             purses[taker.parse::<usize>().unwrap()] += 1;
         }
+        // Every code is taken.
+        let codes = text(&client, "SELECT code FROM passed").await.unwrap();
+        let codes = codes.split(' ');
+        let rows: Vec<_> = codes
+            .map(|code| format!("('{}', 0, 0, '{code}')", Uuid::now_v7()))
+            .collect();
+        let again = format!(
+            "INSERT INTO passed VALUES {} ON CONFLICT (code) DO NOTHING RETURNING code",
+            rows.join(", ")
+        );
+        assert_eq!(text(&client, &again).await.unwrap(), "");
         let sql = "SELECT n FROM purses ORDER BY id";
         let expected = purses.map(|n| n.to_string()).join(" ");
         assert_eq!(text(&client, sql).await.unwrap(), expected);
@@ -911,6 +923,33 @@ async fn a_node_uses_the_index_that_another_node_makes() {
         }
         assert!(start.elapsed() < PATIENCE, "{before:?}, {after:?}");
     }
+}
+
+/// Two nodes can't give the same value to two rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_is_unique_on_all_nodes() {
+    let servers = Servers::start(2).await;
+    let (one, two) = (servers.connect(0).await, servers.connect(1).await);
+    let sql = "CREATE TABLE people (id int PRIMARY KEY, name text UNIQUE)";
+    text(&one, sql).await.unwrap();
+    for n in 0..100 {
+        let insert = |id: i32| format!("INSERT INTO people VALUES ({id}, 'name {n}')");
+        let (first, second) = (insert(2 * n), insert(2 * n + 1));
+        let results = tokio::join!(text(&one, &first), text(&two, &second));
+        let failed = match results {
+            (Ok(_), Err(e)) | (Err(e), Ok(_)) => e,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            failed.code(),
+            Some(&SqlState::UNIQUE_VIOLATION),
+            "{failed:?}"
+        );
+    }
+    assert_eq!(
+        text(&two, "SELECT count(*) FROM people").await.unwrap(),
+        "100"
+    );
 }
 
 /// A node can hear of a new table only when it needs it. So it has to notice in time that a new one refers to

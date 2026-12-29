@@ -2,15 +2,15 @@
 
 use sqlparser::ast::{self, Expr as Ast, IndexType};
 
-use super::Plan;
 use super::check::constraint_name;
 use super::create_table::check_name;
+use super::{NewUnique, Plan};
 use crate::sql::bind::{name_of, split_name};
 use crate::sql::catalog::{NewIndex, Table};
 use crate::sql::error::{SqlError, code};
 
 /// The most columns of an index, as in Postgres.
-const MAX_COLUMNS: usize = 32;
+pub(super) const MAX_INDEX_COLUMNS: usize = 32;
 
 pub(super) fn plan_create_index(create: &ast::CreateIndex) -> Result<Plan, SqlError> {
     let no = |what: &str| Err(SqlError::unsupported(what));
@@ -32,7 +32,8 @@ pub(super) fn plan_create_index(create: &ast::CreateIndex) -> Result<Plan, SqlEr
         alter_options,
     } = create;
     if *unique {
-        return no("CREATE UNIQUE INDEX");
+        let hint = "Use the constraint UNIQUE in CREATE TABLE.";
+        return Err(SqlError::unsupported("CREATE UNIQUE INDEX").hint(hint));
     }
     if *concurrently {
         let hint = "Leave it out. An index never keeps anybody from writing.";
@@ -96,8 +97,8 @@ pub(super) fn plan_create_index(create: &ast::CreateIndex) -> Result<Plan, SqlEr
         }
         names.push(name_of(name));
     }
-    if names.len() > MAX_COLUMNS {
-        let message = format!("cannot use more than {MAX_COLUMNS} columns in an index");
+    if names.len() > MAX_INDEX_COLUMNS {
+        let message = format!("cannot use more than {MAX_INDEX_COLUMNS} columns in an index");
         return Err(SqlError::new(code::TOO_MANY_COLUMNS, message));
     }
     Ok(Plan::CreateIndex(IndexPlan {
@@ -106,6 +107,33 @@ pub(super) fn plan_create_index(create: &ast::CreateIndex) -> Result<Plan, SqlEr
         columns: names,
         if_not_exists: *if_not_exists,
     }))
+}
+
+impl NewUnique {
+    /// Its name, which is also that of its index. Without one, it gets the same as in Postgres.
+    pub fn name(&self, table: &Table, is_taken: impl Fn(&str) -> bool) -> Result<String, SqlError> {
+        if let Some(name) = &self.name {
+            return match is_taken(name) {
+                false => Ok(name.clone()),
+                true => {
+                    let message = format!("relation \"{name}\" already exists");
+                    Err(SqlError::new(code::DUPLICATE_TABLE, message))
+                }
+            };
+        }
+        let columns: Vec<_> = self
+            .columns
+            .iter()
+            .map(|index| &*table.columns[*index].name)
+            .collect();
+        let columns = columns.join("_");
+        Ok(constraint_name(
+            &table.name,
+            Some(&columns),
+            "key",
+            is_taken,
+        ))
+    }
 }
 
 /// An index whose table isn't known yet, because it can be one that the same transaction makes.
@@ -133,6 +161,7 @@ impl IndexPlan {
         let index = NewIndex {
             table: table.name.clone(),
             columns: columns.collect::<Result<_, _>>()?,
+            is_unique: false,
         };
         let name = match &self.name {
             Some(name) => name.clone(),

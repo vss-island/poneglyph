@@ -83,11 +83,17 @@ impl Index {
         self.entry(key, row).is_some_and(|e| e.key == entry)
     }
 
+    /// The table that the entries are in among the old rows. The number of an index can also be that of a table, see
+    /// [`Unique`](crate::sql::catalog::Unique).
+    pub fn old_table(&self) -> TableNumber {
+        TableNumber::new(self.number.get() | 1 << 31)
+    }
+
     /// The key of an entry among the old rows. All have the same place, because the store doesn't know those of the
     /// rows.
     pub fn old_key(&self, entry: &IndexEntry) -> RowKey {
         RowKey {
-            table: self.number,
+            table: self.old_table(),
             place: RowPlace::new(0),
             key: entry.key.as_slice().into(),
         }

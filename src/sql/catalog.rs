@@ -50,6 +50,59 @@ pub(crate) struct TableIndex {
     /// Shard 0 numbers it like a table.
     pub number: TableNumber,
     pub columns: Vec<usize>,
+    /// Not there on the shards, which don't need it.
+    #[serde(skip)]
+    pub unique: Option<Arc<Unique>>,
+}
+
+/// A `UNIQUE` constraint. The entries of its index are where the rows are, and so on all shards. To notice that two
+/// rows have the same values, there is also a table of these values, and whoever changes them in a row also
+/// changes that table, in the same transaction. Nobody can read it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Unique {
+    pub name: String,
+    /// Has the number of the index. The columns of the constraint are its primary key, and then come those of the
+    /// table's primary key.
+    pub entries: Arc<Table>,
+}
+
+impl TableIndex {
+    /// The row that a row of the table has in [`Unique::entries`], and its key. There is none if one of the
+    /// values is null, because null isn't the same as anything.
+    pub fn unique_entry(&self, table: &Table, row: &[Value]) -> Option<(RowKey, Vec<Value>)> {
+        let unique = self.unique.as_ref()?;
+        let columns = self.columns.iter().chain(&table.key);
+        let entry: Vec<_> = columns.map(|index| row[*index].clone()).collect();
+        if entry[..self.columns.len()].iter().any(Value::is_null) {
+            return None;
+        }
+        Some((unique.entries.row_key(&entry), entry))
+    }
+}
+
+impl Unique {
+    fn new(name: &str, number: TableNumber, table: &Table, columns: &[usize]) -> Self {
+        let all = columns.iter().chain(&table.key).map(|index| Column {
+            default: None,
+            not_null: true,
+            ..table.columns[*index].clone()
+        });
+        let key: Vec<_> = (0..columns.len()).collect();
+        let entries = Table {
+            number,
+            name: table.name.clone(),
+            columns: all.collect(),
+            placed_by: Some(key.clone()),
+            key,
+            checks: Vec::new(),
+            references: Vec::new(),
+            indexes: Vec::new(),
+        };
+        Self {
+            name: name.into(),
+            entries: Arc::new(entries),
+        }
+    }
 }
 
 /// What is stored about an index, in the list of tables.
@@ -58,6 +111,8 @@ pub(crate) struct NewIndex {
     /// The name of the table.
     pub table: String,
     pub columns: Vec<usize>,
+    /// Whether it is that of a `UNIQUE` constraint. Then it was made together with the table.
+    pub is_unique: bool,
 }
 
 /// An entry in the list of tables.
@@ -69,7 +124,11 @@ pub(crate) enum Listing {
 impl Listing {
     pub fn decode(number: TableNumber, name: &str, definition: &[u8]) -> Option<Self> {
         let version = Value::load(&mut &*definition)?;
-        Some(if version == Value::Int(INDEX_VERSION) {
+        let is_index = [INDEX_VERSION, UNIQUE_VERSION].contains(&match version {
+            Value::Int(version) => version,
+            _ => return None,
+        });
+        Some(if is_index {
             Self::Index(number, name.into(), NewIndex::decode(definition)?)
         } else {
             Self::Table(Table::decode(number, name, definition)?)
@@ -79,11 +138,17 @@ impl Listing {
 
 /// Says that a definition is one of an index. Those of tables have lower ones.
 const INDEX_VERSION: i64 = 5;
+/// The same for a `UNIQUE` constraint.
+const UNIQUE_VERSION: i64 = 6;
 
 impl NewIndex {
     pub fn encode(&self) -> Arc<[u8]> {
+        let version = match self.is_unique {
+            false => INDEX_VERSION,
+            true => UNIQUE_VERSION,
+        };
         let start = [
-            Value::Int(INDEX_VERSION),
+            Value::Int(version),
             Value::Text(self.table.clone()),
             Value::Int(self.columns.len() as i64),
         ];
@@ -94,7 +159,7 @@ impl NewIndex {
     fn decode(definition: &[u8]) -> Option<Self> {
         let values = load_row(definition)?;
         let [
-            Value::Int(INDEX_VERSION),
+            Value::Int(version @ (INDEX_VERSION | UNIQUE_VERSION)),
             Value::Text(table),
             Value::Int(count),
             columns @ ..,
@@ -110,6 +175,7 @@ impl NewIndex {
         (!columns.is_empty() && columns.len() as i64 == *count).then(|| Self {
             table: table.clone(),
             columns,
+            is_unique: *version == UNIQUE_VERSION,
         })
     }
 }
@@ -290,7 +356,16 @@ impl Table {
     /// Whether a new value of this column means more than a new row at the same place.
     pub fn is_special(&self, column: usize) -> bool {
         let mut references = self.references.iter();
-        self.key.contains(&column) || references.any(|r| r.columns.contains(&column))
+        let mut uniques = self.uniques();
+        self.key.contains(&column)
+            || references.any(|r| r.columns.contains(&column))
+            || uniques.any(|(index, _)| index.columns.contains(&column))
+    }
+
+    /// The `UNIQUE` constraints, each with its index.
+    pub fn uniques(&self) -> impl Iterator<Item = (&TableIndex, &Unique)> {
+        let uniques = self.indexes.iter();
+        uniques.filter_map(|index| Some((index, &**index.unique.as_ref()?)))
     }
 
     /// The key of the row in `other` that these values refer to, or `None` if one of them is null.
@@ -607,12 +682,23 @@ impl Catalog {
                 Listing::Table(table) => {
                     tables.insert(table.name.clone(), table);
                 }
-                Listing::Index(number, name, NewIndex { table, columns }) => {
+                Listing::Index(number, name, index) => {
+                    let NewIndex {
+                        table,
+                        columns,
+                        is_unique,
+                    } = index;
                     let of = tables.get_mut(&table)?;
                     if columns.iter().any(|index| *index >= of.columns.len()) {
                         return None;
                     }
-                    of.indexes.push(TableIndex { number, columns });
+                    let unique =
+                        is_unique.then(|| Arc::new(Unique::new(&name, number, of, &columns)));
+                    of.indexes.push(TableIndex {
+                        number,
+                        columns,
+                        unique,
+                    });
                     indexes.insert(name, (table, number));
                 }
             }
@@ -781,42 +867,47 @@ mod tests {
 
     #[test]
     fn an_index_can_be_read_back_and_fits_its_table() {
-        let number = TableNumber::new(9);
-        let index = NewIndex {
-            table: "orders".into(),
-            columns: vec![4, 1],
-        };
-        let bytes = index.encode();
-        let listing = Listing::decode(number, "i", &bytes);
-        assert!(matches!(&listing, Some(Listing::Index(n, name, found))
-            if *n == number && name == "i" && *found == index));
-        for len in 0..bytes.len() {
-            assert!(Listing::decode(number, "i", &bytes[..len]).is_none());
-        }
-        let catalog = |columns: &[usize]| {
+        for is_unique in [false, true] {
+            let number = TableNumber::new(9);
             let index = NewIndex {
-                columns: columns.into(),
-                ..index.clone()
+                table: "orders".into(),
+                columns: vec![4, 1],
+                is_unique,
             };
-            let listings = [
-                Listing::Table(orders()),
-                Listing::Index(number, "i".into(), index),
-            ];
-            Catalog::of(listings, Time::ZERO)
-        };
-        let found = catalog(&[4, 1]).unwrap();
-        let (table, index) = found.index("i").unwrap();
-        assert_eq!((&*table.name, &*index.columns), ("orders", &[4, 1][..]));
-        assert!(found.has("i") && found.table("i").is_none() && found.len() == 2);
-        assert!(catalog(&[5]).is_none());
-        let alone = Listing::Index(number, "i".into(), index_of_nothing());
-        assert!(Catalog::of([alone], Time::ZERO).is_none());
+            let bytes = index.encode();
+            let listing = Listing::decode(number, "i", &bytes);
+            assert!(matches!(&listing, Some(Listing::Index(n, name, found))
+            if *n == number && name == "i" && *found == index));
+            for len in 0..bytes.len() {
+                assert!(Listing::decode(number, "i", &bytes[..len]).is_none());
+            }
+            let catalog = |columns: &[usize]| {
+                let index = NewIndex {
+                    columns: columns.into(),
+                    ..index.clone()
+                };
+                let listings = [
+                    Listing::Table(orders()),
+                    Listing::Index(number, "i".into(), index),
+                ];
+                Catalog::of(listings, Time::ZERO)
+            };
+            let found = catalog(&[4, 1]).unwrap();
+            let (table, index) = found.index("i").unwrap();
+            assert_eq!((&*table.name, &*index.columns), ("orders", &[4, 1][..]));
+            assert!(found.has("i") && found.table("i").is_none() && found.len() == 2);
+            assert!(catalog(&[5]).is_none());
+            assert_eq!(index.unique.is_some(), is_unique);
+            let alone = Listing::Index(number, "i".into(), index_of_nothing());
+            assert!(Catalog::of([alone], Time::ZERO).is_none());
+        }
     }
 
     fn index_of_nothing() -> NewIndex {
         NewIndex {
             table: "nothing".into(),
             columns: vec![0],
+            is_unique: false,
         }
     }
 

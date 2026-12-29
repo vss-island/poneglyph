@@ -116,6 +116,15 @@ impl NewReference {
             columns.extend(position.map(|position| self.columns[position]));
         }
         if columns.len() != other.key.len() || referred.len() != other.key.len() {
+            let fits = |columns: &[usize]| {
+                columns.len() == referred.len() && columns.iter().all(|i| referred.contains(i))
+            };
+            if other.uniques().any(|(index, _)| fits(&index.columns)) {
+                return Err(SqlError::new(
+                    code::UNSUPPORTED,
+                    "a foreign key can only refer to a primary key",
+                ));
+            }
             let message = format!(
                 "there is no unique constraint matching given keys for referenced table \"{}\"",
                 other.name

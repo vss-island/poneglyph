@@ -169,7 +169,7 @@ statement error (0A000)
 CREATE TABLE v (a integer PRIMARY KEY DEFERRABLE)
 
 statement error (0A000)
-CREATE TABLE v (a integer, UNIQUE (a))
+CREATE TABLE v (a integer PRIMARY KEY, b integer, UNIQUE NULLS NOT DISTINCT (b))
 
 statement error (0A000)
 CREATE TABLE v (a integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY)

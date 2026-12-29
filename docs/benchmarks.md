@@ -134,6 +134,16 @@ cache. `cargo bench` doesn't have this.
 - `CREATE INDEX` on 2 million rows took about one second on an idle database. With 16 clients that insert rows, it took two,
   and in these the inserts went down from 27,000 to about 10,000 per second.
 
+What `UNIQUE` costs, with an empty table whose id is a random UUID, and a text column `ref`:
+
+| Statement | Poneglyph | Postgres |
+| --- | ---: | ---: |
+| `INSERT` | 4,300 / 51,000 | 9,500 / 45,000 |
+| `INSERT` with `ref text UNIQUE` | 2,100 / 28,000 | 8,300 / 40,000 |
+
+- The row and its value of `ref` are usually on two shards, so this is a transaction across shards, with two disk
+  syncs in a row instead of one.
+
 ## Workloads
 
 | Name | Transfers |

@@ -5,9 +5,10 @@ use std::sync::Arc;
 use sqlparser::ast::{self, ColumnOption, Expr as Ast, Ident, Statement as Sql, TableConstraint};
 
 use super::check::plan_checks;
+use super::index::MAX_INDEX_COLUMNS;
 use super::parse::parse;
 use super::reference::plan_references;
-use super::{Plan, unsupported_clause};
+use super::{NewUnique, Plan, unsupported_clause};
 use crate::numbers::TableNumber;
 use crate::sql::bind::{Binder, Scope, column_type, name_of, split_name};
 use crate::sql::catalog::{Column, Default, Table};
@@ -46,6 +47,7 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
     let mut keys: Vec<Vec<usize>> = Vec::new();
     let mut checks: Vec<(Option<&Ident>, &ast::CheckConstraint)> = Vec::new();
     let mut references = Vec::new();
+    let mut uniques: Vec<NewUnique> = Vec::new();
     for def in &create.columns {
         let column = name_of(&def.name);
         check_name(&column)?;
@@ -90,14 +92,29 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
                     let name = option.name.as_ref().or(key.name.as_ref());
                     references.push((name, vec![def.name.clone()], key));
                 }
+                ColumnOption::Unique(unique) => {
+                    check_unique(unique)?;
+                    let name = option.name.as_ref().or(unique.name.as_ref());
+                    uniques.push(NewUnique {
+                        name: name.map(name_of),
+                        columns: vec![columns.len()],
+                    });
+                }
                 option => return Err(unsupported_constraint(option)),
             }
         }
         columns.push(new);
     }
     for constraint in &create.constraints {
-        let key = match constraint {
-            TableConstraint::PrimaryKey(key) => key,
+        let of_key = match constraint {
+            TableConstraint::PrimaryKey(key) => {
+                check_key(key)?;
+                &key.columns
+            }
+            TableConstraint::Unique(unique) => {
+                check_unique(unique)?;
+                &unique.columns
+            }
             TableConstraint::Check(check) => {
                 checks.push((check.name.as_ref(), check));
                 continue;
@@ -108,9 +125,12 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
             }
             _ => return Err(unsupported_constraint(constraint)),
         };
-        check_key(key)?;
+        let what = match constraint {
+            TableConstraint::Unique(_) => "unique",
+            _ => "primary key",
+        };
         let mut indexes = Vec::new();
-        for column in &key.columns {
+        for column in of_key {
             let Ast::Identifier(name) = &column.column.expr else {
                 return Err(unsupported_constraint(constraint));
             };
@@ -126,12 +146,18 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
                 SqlError::new(code::NO_COLUMN, message)
             })?;
             if indexes.contains(&index) {
-                let message = format!("column \"{name}\" appears twice in primary key constraint");
+                let message = format!("column \"{name}\" appears twice in {what} constraint");
                 return Err(SqlError::new(code::DUPLICATE_COLUMN, message));
             }
             indexes.push(index);
         }
-        keys.push(indexes);
+        match constraint {
+            TableConstraint::Unique(unique) => uniques.push(NewUnique {
+                name: unique.name.as_ref().map(name_of),
+                columns: indexes,
+            }),
+            _ => keys.push(indexes),
+        }
     }
     let key = match keys.as_slice() {
         [key] => key.clone(),
@@ -145,6 +171,20 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
             )));
         }
     };
+    // As in Postgres, a second constraint that says the same is left out.
+    let mut seen = vec![key.clone()];
+    uniques.retain(|unique| {
+        let is_new = !seen.contains(&unique.columns);
+        seen.push(unique.columns.clone());
+        is_new
+    });
+    for unique in &uniques {
+        unique.name.as_deref().map_or(Ok(()), check_name)?;
+        if unique.columns.len() > MAX_INDEX_COLUMNS {
+            let message = format!("cannot have more than {MAX_INDEX_COLUMNS} keys in an index");
+            return Err(SqlError::new(code::TOO_MANY_COLUMNS, message));
+        }
+    }
     for index in &key {
         columns[*index].not_null = true;
     }
@@ -172,6 +212,7 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
     Ok(Plan::CreateTable {
         table,
         references,
+        uniques,
         if_not_exists: create.if_not_exists,
     })
 }
@@ -232,6 +273,21 @@ pub(super) fn check_name(name: &str) -> Result<(), SqlError> {
     Ok(())
 }
 
+fn check_unique(unique: &ast::UniqueConstraint) -> Result<(), SqlError> {
+    let is_plain = unique.index_name.is_none()
+        && unique.index_type_display == ast::KeyOrIndexDisplay::None
+        && unique.index_type.is_none()
+        && unique.include.is_empty()
+        && unique.index_options.is_empty()
+        && unique.characteristics.is_none()
+        && unique.nulls_distinct != ast::NullsDistinctOption::NotDistinct;
+    if is_plain {
+        Ok(())
+    } else {
+        Err(unsupported_constraint(unique))
+    }
+}
+
 fn check_key(key: &ast::PrimaryKeyConstraint) -> Result<(), SqlError> {
     let plain = key.index_name.is_none()
         && key.index_type.is_none()
@@ -247,7 +303,7 @@ fn check_key(key: &ast::PrimaryKeyConstraint) -> Result<(), SqlError> {
 
 pub(super) fn unsupported_constraint(constraint: &impl std::fmt::Display) -> SqlError {
     SqlError::unsupported(format!("the constraint {constraint}"))
-        .hint("The constraints are PRIMARY KEY, NOT NULL, CHECK, REFERENCES and DEFAULT.")
+        .hint("The constraints are PRIMARY KEY, UNIQUE, NOT NULL, CHECK, REFERENCES and DEFAULT.")
 }
 
 fn plan_default(e: &Ast, column: &Column) -> Result<Option<Default>, SqlError> {

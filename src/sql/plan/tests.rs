@@ -256,9 +256,9 @@ fn what_is_not_understood_is_refused() {
         "INSERT INTO information_schema.tables VALUES ('a')",
         "CREATE TEMPORARY TABLE t (id int PRIMARY KEY)",
         "CREATE TABLE t (id int PRIMARY KEY) WITH (a = 1)",
-        "CREATE TABLE t (id int PRIMARY KEY, a int UNIQUE)",
+        "CREATE TABLE t (id int PRIMARY KEY, a int UNIQUE DEFERRABLE)",
         "CREATE TABLE t (id int PRIMARY KEY, a int REFERENCES items ON DELETE SET NULL)",
-        "CREATE TABLE t (id int PRIMARY KEY, a int, UNIQUE (a))",
+        "CREATE TABLE t (id int PRIMARY KEY, a int, UNIQUE NULLS NOT DISTINCT (a))",
         "CREATE TABLE t (id int PRIMARY KEY) PARTITION BY RANGE (id)",
         "CREATE TABLE t (id int PRIMARY KEY, a uuid DEFAULT uuidv7_beside(uuidv7()))",
         "CREATE TABLE other.t (id int PRIMARY KEY)",
@@ -397,7 +397,10 @@ fn an_insert_fills_in_the_other_columns() {
     }
     for conflict in ["", "(id, shop, day)", "(shop, day, id)"] {
         let sql = format!("INSERT INTO sales VALUES (1, 2, 3) ON CONFLICT {conflict} DO NOTHING");
-        assert!(matches!(insert(&sql, &shop).on_conflict, OnConflict::Skip));
+        assert!(matches!(
+            insert(&sql, &shop).on_conflict,
+            OnConflict::Skip(_)
+        ));
     }
 }
 

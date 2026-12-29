@@ -1,0 +1,311 @@
+# Values that only one row can have.
+statement ok
+CREATE TABLE t (id int PRIMARY KEY, email text UNIQUE, a int, b numeric, CONSTRAINT pair UNIQUE (a, b), UNIQUE (email), UNIQUE (id))
+
+statement error (42P07)
+CREATE INDEX pair ON t (a)
+
+statement error (42P07)
+CREATE INDEX t_email_key ON t (a)
+
+statement ok
+CREATE INDEX t_id_key ON t (a)
+
+statement error (42P07)
+CREATE TABLE u (id int PRIMARY KEY, a int, CONSTRAINT pair UNIQUE (a))
+
+statement error (42701)
+CREATE TABLE u (id int PRIMARY KEY, a int, UNIQUE (a, a))
+
+statement error (42703)
+CREATE TABLE u (id int PRIMARY KEY, a int, UNIQUE (c))
+
+statement count 3
+INSERT INTO t VALUES (1, 'x', 1, 1.0), (2, 'y', 1, 2), (3, NULL, NULL, 1)
+
+statement error (23505)
+INSERT INTO t VALUES (4, 'x')
+
+statement error (23505)
+INSERT INTO t VALUES (4, 'z', 1, 1.00)
+
+statement error (23505)
+INSERT INTO t VALUES (4, 'z'), (5, 'z')
+
+# Null is not the same as null.
+statement count 3
+INSERT INTO t VALUES (4, NULL, NULL, 1), (5, NULL, 1, NULL), (6, NULL, 1, NULL)
+
+statement error (23505)
+UPDATE t SET email = 'x' WHERE id = 3
+
+statement error (23505)
+UPDATE t SET email = 'w' WHERE id > 3
+
+statement count 1
+UPDATE t SET email = 'x' WHERE id = 1
+
+statement count 1
+UPDATE t SET email = 'v', b = 1.000 WHERE id = 1
+
+statement count 1
+UPDATE t SET email = 'x' WHERE id = 3
+
+query ITIR
+SELECT * FROM t ORDER BY id
+----
+1 v 1 1.000
+2 y 1 2
+3 x NULL 1
+4 NULL NULL 1
+5 NULL 1 NULL
+6 NULL 1 NULL
+
+query I
+SELECT id FROM t WHERE email = 'x'
+----
+3
+
+query I
+SELECT id FROM t WHERE a = 1 AND b = 2
+----
+2
+
+query I
+SELECT id FROM t WHERE email > 'v' ORDER BY email DESC
+----
+2
+3
+
+# A row that is gone gives its values back.
+statement count 1
+DELETE FROM t WHERE id = 3
+
+statement count 1
+INSERT INTO t VALUES (7, 'x', 1, 1.5)
+
+# The key can change, and the values stay with the row.
+statement count 1
+UPDATE t SET id = 8 WHERE id = 7
+
+statement error (23505)
+INSERT INTO t VALUES (9, 'x')
+
+statement count 1
+DELETE FROM t WHERE id = 8
+
+statement count 1
+INSERT INTO t VALUES (9, 'x')
+
+# In a transaction.
+statement ok
+BEGIN
+
+statement count 1
+DELETE FROM t WHERE email = 'x'
+
+statement count 1
+INSERT INTO t VALUES (10, 'x', 5, 5)
+
+statement count 1
+UPDATE t SET email = 'q' WHERE id = 10
+
+statement count 1
+INSERT INTO t VALUES (11, 'x', 6, 6)
+
+statement count 1
+UPDATE t SET email = 'r', a = 7 WHERE id = 11
+
+statement count 1
+UPDATE t SET email = 'x', a = 6 WHERE id = 11
+
+statement ok
+COMMIT
+
+query ITIR
+SELECT * FROM t WHERE id >= 9 ORDER BY id
+----
+10 q 5 5
+11 x 6 6
+
+statement error (23505)
+INSERT INTO t VALUES (12, 'q')
+
+statement count 1
+INSERT INTO t VALUES (12, 'r', 7, 6)
+
+# ON CONFLICT.
+statement count 1
+INSERT INTO t VALUES (13, 'x'), (14, 's'), (15, 's'), (1, 'new') ON CONFLICT DO NOTHING
+
+statement count 1
+INSERT INTO t VALUES (16, 'x'), (17, 'u'), (18, 'u') ON CONFLICT (email) DO NOTHING
+
+statement error (23505)
+INSERT INTO t VALUES (1, 'fresh') ON CONFLICT (email) DO NOTHING
+
+statement error (23505)
+INSERT INTO t VALUES (19, 'x') ON CONFLICT (id) DO NOTHING
+
+statement count 0
+INSERT INTO t VALUES (19, 'fresh', 6, 6) ON CONFLICT (b, a) DO NOTHING
+
+statement count 2
+INSERT INTO t VALUES (19), (20) ON CONFLICT (email) DO NOTHING
+
+statement error (42P10)
+INSERT INTO t VALUES (19, 'x') ON CONFLICT (a) DO NOTHING
+
+query ITIR
+INSERT INTO t VALUES (21, 'x', 100, 1), (22, 'fresh', 100, 2) ON CONFLICT (email) DO UPDATE SET a = t.a + excluded.a, b = excluded.b RETURNING *
+----
+11 x 106 1
+22 fresh 100 2
+
+query ITIR rowsort
+SELECT * FROM t
+----
+1 v 1 1.000
+10 q 5 5
+11 x 106 1
+12 r 7 6
+14 s NULL NULL
+17 u NULL NULL
+19 NULL NULL NULL
+2 y 1 2
+20 NULL NULL NULL
+22 fresh 100 2
+4 NULL NULL 1
+5 NULL 1 NULL
+6 NULL 1 NULL
+
+statement error (23505)
+INSERT INTO t VALUES (23, 'x', 100, 2) ON CONFLICT (email) DO UPDATE SET a = excluded.a, b = excluded.b
+
+statement error (23505)
+INSERT INTO t VALUES (22, 'other') ON CONFLICT (email) DO UPDATE SET a = 0
+
+statement error (23505)
+INSERT INTO t VALUES (22, 'x') ON CONFLICT (id) DO UPDATE SET email = excluded.email
+
+statement error (21000)
+INSERT INTO t VALUES (30, 'twice'), (31, 'twice') ON CONFLICT (email) DO UPDATE SET a = 0
+
+statement count 1
+INSERT INTO t VALUES (30, 'x') ON CONFLICT (email) DO UPDATE SET email = 'moved'
+
+statement count 1
+INSERT INTO t VALUES (30, 'x') ON CONFLICT (email) DO UPDATE SET email = 'moved'
+
+statement count 0
+INSERT INTO t VALUES (32, 'x') ON CONFLICT (email) DO UPDATE SET a = 0 WHERE t.id = 32
+
+statement count 2
+INSERT INTO t VALUES (33), (34) ON CONFLICT (email) DO UPDATE SET a = 0
+
+# The same in a transaction, which sees its own rows.
+statement ok
+BEGIN
+
+statement count 1
+INSERT INTO t VALUES (40, 'mine') ON CONFLICT DO NOTHING
+
+statement count 0
+INSERT INTO t VALUES (41, 'mine') ON CONFLICT DO NOTHING
+
+statement count 1
+INSERT INTO t VALUES (41, 'mine', 41) ON CONFLICT (email) DO UPDATE SET a = excluded.a
+
+statement count 1
+UPDATE t SET email = 'yours' WHERE id = 40
+
+statement count 1
+INSERT INTO t VALUES (41, 'mine') ON CONFLICT (email) DO UPDATE SET a = excluded.a
+
+query IT
+SELECT id, email, a FROM t WHERE id >= 40 ORDER BY id
+----
+40 yours 41
+41 mine NULL
+
+statement ok
+COMMIT
+
+query IT
+SELECT id, email, a FROM t WHERE id >= 40 ORDER BY id
+----
+40 yours 41
+41 mine NULL
+
+# A value that the transaction has freed is free for ON CONFLICT too.
+statement ok
+BEGIN
+
+statement count 1
+UPDATE t SET email = 'others' WHERE id = 40
+
+statement count 1
+INSERT INTO t VALUES (42, 'yours') ON CONFLICT DO NOTHING
+
+statement count 1
+DELETE FROM t WHERE id = 41
+
+statement count 1
+INSERT INTO t VALUES (43, 'mine', 1) ON CONFLICT (email) DO UPDATE SET a = 2
+
+statement ok
+COMMIT
+
+query IT
+SELECT id, email, a FROM t WHERE id >= 40 ORDER BY id
+----
+40 others 41
+42 yours NULL
+43 mine 1
+
+# With a table that refers to it.
+statement ok
+CREATE TABLE r (id int PRIMARY KEY, t int UNIQUE REFERENCES t)
+
+statement count 1
+INSERT INTO r VALUES (1, 40)
+
+statement error (23505)
+INSERT INTO r VALUES (2, 40)
+
+statement error (23503)
+INSERT INTO r VALUES (2, 99)
+
+statement error (23503)
+DELETE FROM t WHERE id = 40
+
+statement count 1
+DELETE FROM r
+
+statement count 1
+DELETE FROM t WHERE id = 40
+
+# Together with its table in one transaction.
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE w (id int PRIMARY KEY, a boolean UNIQUE, b timestamptz UNIQUE, c varchar(3) UNIQUE)
+
+statement ok
+CREATE INDEX ON w (a)
+
+statement ok
+COMMIT
+
+statement count 2
+INSERT INTO w VALUES (1, true, '2026-01-01 00:00:00+00', 'abc'), (2, false, '2026-01-02 00:00:00+00', 'ab')
+
+statement error (23505)
+INSERT INTO w VALUES (3, true)
+
+statement error (23505)
+INSERT INTO w VALUES (3, NULL, '2026-01-01 01:00:00+01')
+
+statement error (23505)
+UPDATE w SET c = 'abc'
