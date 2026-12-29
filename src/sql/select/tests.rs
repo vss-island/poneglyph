@@ -6,6 +6,7 @@ use std::cell::Cell;
 use super::super::catalog::{Catalog, encode_row};
 use super::super::expr::ArithOp;
 use super::super::testing::{catalog, line, select, shop};
+use super::access::*;
 use super::*;
 
 /// The first table that a query reads.

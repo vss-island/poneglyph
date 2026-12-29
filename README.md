@@ -338,7 +338,7 @@ on the node that got the query. If the conditions name the columns that decide t
 | `src/ledger.rs` | The shards of a node, and the files on disk |
 | `src/actor.rs` | Mailboxes and threads |
 | `src/cluster/` | The connections to other nodes, and the files that describe a cluster, described in [docs/network-format.md](docs/network-format.md) |
-| `src/shard.rs` | One shard's rules and the cross-shard protocol, without threads or files |
+| `src/shard.rs`, `src/shard/` | One shard's rules and the cross-shard protocol, without threads or files |
 | `src/state.rs` | What a shard knows: undecided transactions in memory, the rest in its store |
 | `src/backup.rs` | Backups and restoring them, described in [docs/backup-format.md](docs/backup-format.md) |
 | `src/store/`, `src/entry.rs` | The store and what is in it, described in [docs/store-format.md](docs/store-format.md) |
