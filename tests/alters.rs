@@ -362,7 +362,9 @@ fn a_new_unique_constraint_knows_all_rows() {
     run(&mut connection, &sql).unwrap();
     let is_over = AtomicBool::new(false);
     let used = Mutex::new((0..3_000).collect::<BTreeSet<usize>>());
-    let (mut added, mut refused) = (0, 0);
+    let add = "ALTER TABLE c ADD CONSTRAINT one UNIQUE (u)";
+    let twice = "SELECT u FROM c WHERE u IS NOT NULL GROUP BY u HAVING count(*) > 1";
+    let (mut added, mut refused, mut is_there) = (0, 0, false);
     std::thread::scope(|scope| {
         for client in 0..6 {
             let mut connection = database.connect().unwrap();
@@ -405,12 +407,10 @@ fn a_new_unique_constraint_knows_all_rows() {
                 }
             });
         }
-        let twice = "SELECT u FROM c WHERE u IS NOT NULL GROUP BY u HAVING count(*) > 1";
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let rounds = 30 * common::scale();
             for round in 1..=rounds {
-                let sql = "ALTER TABLE c ADD CONSTRAINT one UNIQUE (u)";
-                if let Err(code) = run(&mut connection, &[sql]) {
+                if let Err(code) = run(&mut connection, &[add]) {
                     assert_eq!(code, "23505");
                     refused += 1;
                     let rows = run(&mut connection, &[twice]).unwrap();
@@ -425,6 +425,8 @@ fn a_new_unique_constraint_knows_all_rows() {
                 if round < rounds {
                     let sql = "ALTER TABLE c DROP CONSTRAINT one";
                     run(&mut connection, &[sql]).unwrap();
+                } else {
+                    is_there = true;
                 }
             }
         }));
@@ -435,14 +437,14 @@ fn a_new_unique_constraint_knows_all_rows() {
     });
     println!("added {added} times, refused {refused} times");
     assert!(added > 5);
-    // If the last one was refused, nobody is in the way now.
-    let _ = run(
-        &mut connection,
-        &[
-            "DELETE FROM c WHERE id >= 3000",
-            "ALTER TABLE c ADD CONSTRAINT one UNIQUE (u)",
-        ],
-    );
+    if !is_there {
+        // Nobody is in the way now.
+        for row in run(&mut connection, &[twice]).unwrap() {
+            let sql = format!("DELETE FROM c WHERE u = {}", int(&row[0]));
+            run(&mut connection, &[sql]).unwrap();
+        }
+        run(&mut connection, &[add]).unwrap();
+    }
     let rows = run(&mut connection, &["SELECT u FROM c WHERE u IS NOT NULL"]).unwrap();
     assert!(rows.len() > 500);
     let all: Vec<_> = rows.iter().map(|row| int(&row[0])).collect();

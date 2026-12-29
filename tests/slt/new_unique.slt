@@ -186,3 +186,19 @@ DROP TABLE things
 
 statement ok
 DROP TABLE people
+
+# A name of its own must differ from those of other constraints.
+statement ok
+CREATE TABLE named (id int PRIMARY KEY, u int, CONSTRAINT named_u_key CHECK (u > 0))
+
+statement ok
+ALTER TABLE named ADD UNIQUE (u)
+
+statement error (42710)
+ALTER TABLE named ADD CONSTRAINT named_u_key UNIQUE (id, u)
+
+statement ok
+ALTER TABLE named DROP CONSTRAINT named_u_key1
+
+statement ok
+DROP TABLE named

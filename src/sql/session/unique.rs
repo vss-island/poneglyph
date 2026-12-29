@@ -18,8 +18,9 @@ use crate::types::ShardId;
 /// What a transaction does to the row that a `UNIQUE` constraint has for certain values.
 #[derive(Default)]
 struct Entry {
-    /// As it was before, if a row that the transaction changes had the values.
-    old: Option<Vec<Value>>,
+    /// As it was before, or would have been, for each row that had the values and that the transaction changes. More
+    /// than one row can only have them if the constraint isn't filled yet.
+    old: Vec<Vec<Value>>,
     /// As it is afterwards.
     new: Option<Vec<Value>>,
 }
@@ -50,7 +51,7 @@ impl Open {
         let mut work = 0;
         for table in tables.values() {
             for (index, unique) in table.uniques() {
-                let mut entries = self.unique_entries(table, index)?;
+                let mut entries = self.unique_entries(table, (index, unique))?;
                 if !unique.is_filled {
                     block_in_place(|| self.write_first_entries(db, unique, &mut entries))?;
                 }
@@ -61,7 +62,11 @@ impl Open {
     }
 
     /// Works out what the writes so far mean for the entries of a constraint.
-    fn unique_entries(&self, table: &Table, index: &TableIndex) -> Result<Entries, SqlError> {
+    fn unique_entries(
+        &self,
+        table: &Table,
+        (index, unique): (&TableIndex, &Unique),
+    ) -> Result<Entries, SqlError> {
         let mut entries = Entries::new();
         for (write, source) in self.writes.writes.iter().zip(&self.sources) {
             let Source::Row(of, values) = source else {
@@ -79,20 +84,22 @@ impl Open {
                 _ => continue,
             };
             // The values are those from before the first change of the row.
-            if was_there && let Some((key, old)) = index.unique_entry(table, values) {
-                entries.entry(key).or_default().old = Some(old);
+            let old = was_there.then(|| index.unique_entry(table, values));
+            let new = new.map(|new| index.unique_entry(table, &decode_own(table, new)));
+            let (old, new) = (old.flatten(), new.flatten());
+            if !unique.is_filled && old == new {
+                // It may have no entry, and others may have the same values. This changes neither.
+                continue;
             }
-            if let Some(new) = new {
-                let new = decode_own(table, new);
-                if let Some((key, new)) = index.unique_entry(table, &new) {
-                    let entry = entries.entry(key).or_default();
-                    if let Some(unique) = &index.unique
-                        && entry.new.is_some()
-                    {
-                        return Err(not_unique(&unique.name, &describe(unique, &new)));
-                    }
-                    entry.new = Some(new);
+            if let Some((key, old)) = old {
+                entries.entry(key).or_default().old.push(old);
+            }
+            if let Some((key, new)) = new {
+                let entry = entries.entry(key).or_default();
+                if entry.new.is_some() {
+                    return Err(not_unique(&unique.name, &describe(unique, &new)));
                 }
+                entry.new = Some(new);
             }
         }
         Ok(entries)
@@ -132,37 +139,32 @@ impl Open {
     ) -> Result<(), SqlError> {
         let table = &unique.entries;
         let first = table.key.len();
-        let is_about_earlier = |entry: &Entry| match (&entry.old, &entry.new) {
-            (Some(old), Some(new)) => old[first..] != new[first..],
-            (old, None) => old.is_some(),
-            (None, Some(_)) => false,
-        };
         let all = std::mem::take(entries).into_iter();
-        let (changed, others): (Vec<_>, Vec<_>) =
-            all.partition(|(_, entry)| is_about_earlier(entry));
+        let (changed, others): (Vec<_>, Vec<_>) = all.partition(|(_, e)| !e.old.is_empty());
         entries.extend(others);
-        let old = changed.iter().filter_map(|(_, entry)| entry.old.as_ref());
+        let old = changed.iter().map(|(_, entry)| &entry.old[0]);
         let there = find_entries(db, unique, old.map(|old| old[..first].to_vec()))?;
         // As in `write_entries`.
         self.writes.unreferenced.insert(table.number, Time::MAX);
         for (key, entry) in changed {
-            let old = entry.old.expect("only those were taken out");
             let found = there.get(&key);
             let source = Source::Unique {
                 name: unique.name.clone(),
-                values: describe(unique, &old),
+                values: describe(unique, &entry.old[0]),
                 // If something is there by now, the transaction has to look again.
                 was_free: found.is_none(),
                 version: table.version,
             };
             let value = entry.new.map(|new| encode_row(&new));
+            // Any of the rows can be the one that has the entry.
+            let is_old = |holder: &[Value]| entry.old.iter().any(|old| *holder == old[first..]);
             let write = match (found, value) {
-                (Some((holder, at)), value) if *holder == old[first..] => Write::ChangeRow {
+                (Some((holder, at)), value) if is_old(holder) => Write::ChangeRow {
                     key,
                     expected: Some(*at),
                     value,
                 },
-                // Another row has the same value. So the constraint can't become valid, unless that one goes too.
+                // A row that stays has the same value. So the constraint can't become valid, unless that one goes too.
                 (Some((_, at)), None) => Write::Unchanged { key, version: *at },
                 (None, None) => Write::ChangeRow {
                     key,
@@ -195,14 +197,14 @@ impl Open {
         let mut deletion_number = None;
         // No foreign key can refer to this table.
         self.writes.unreferenced.insert(table.number, Time::MAX);
-        for (key, Entry { old, new }) in entries {
+        for (key, Entry { mut old, new }) in entries {
             let source = |row: &[Value]| Source::Unique {
                 name: unique.name.clone(),
                 values: describe(unique, row),
                 was_free: self.expects_free.contains_key(&key),
                 version: table.version,
             };
-            let (row, step) = match (old, new) {
+            let (row, step) = match (old.pop(), new) {
                 (None, None) => continue,
                 (Some(old), Some(new)) if old[first..] == new[first..] => continue,
                 (None, Some(new)) => {

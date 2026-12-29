@@ -893,7 +893,10 @@ fn an_entry_that_is_made_meanwhile_is_noticed() {
         open.keep_unique_values(&b.session.db).unwrap();
         open.name_versions();
         a.ok("DELETE FROM t WHERE id = 9");
-        let constraint = Constraint::Unique("one".into());
+        let constraint = Constraint::Unique {
+            name: "one".into(),
+            index: None,
+        };
         let table = a.session.db.catalog().table("t").unwrap().number;
         assert!(block_on(a.session.fill_unique(table, &constraint)).unwrap());
         let e = block_on(b.session.db.ledger.commit(open.writes)).unwrap_err();
@@ -907,5 +910,173 @@ fn an_entry_that_is_made_meanwhile_is_noticed() {
         a.ok("ALTER TABLE t VALIDATE CONSTRAINT one");
         a.ok("DELETE FROM t");
         a.ok("INSERT INTO t VALUES (1, 10), (2, 11), (3, 20), (4, 30)");
+    }
+}
+
+/// Two old rows can have the same value, and one transaction can change both of them.
+#[test]
+fn an_entry_goes_with_its_row_also_if_others_had_the_value() {
+    for sql in [
+        "DELETE FROM t WHERE n = 10",
+        "UPDATE t SET n = NULL WHERE n = 10",
+        "BEGIN; DELETE FROM t WHERE id = 9; DELETE FROM t WHERE id = 1; COMMIT",
+        "BEGIN; DELETE FROM t WHERE id = 1; DELETE FROM t WHERE id = 9; COMMIT",
+        "BEGIN; DELETE FROM t WHERE id = 9; DELETE FROM t WHERE id = 0; DELETE FROM t WHERE id = 1; COMMIT",
+        // One of them stays, or a new one gets the value.
+        "BEGIN; UPDATE t SET id = 11 WHERE id = 1; DELETE FROM t WHERE id = 9; COMMIT",
+        "BEGIN; UPDATE t SET id = 19 WHERE id = 9; DELETE FROM t WHERE id = 1; COMMIT",
+        "BEGIN; DELETE FROM t WHERE id = 1; DELETE FROM t WHERE id = 9; INSERT INTO t VALUES (5, 10); COMMIT",
+        "BEGIN; UPDATE t SET n = 10 WHERE id = 1; DELETE FROM t WHERE id = 9; COMMIT",
+        "BEGIN; UPDATE t SET n = 10 WHERE id = 9; DELETE FROM t WHERE id = 1; COMMIT",
+        "BEGIN; SELECT * FROM t WHERE id = 1 FOR UPDATE; UPDATE t SET n = 10 WHERE id = 1; DELETE FROM t WHERE id = 9; COMMIT",
+    ] {
+        for has_entry in [1, 9] {
+            let mut a = Client::new();
+            a.ok("INSERT INTO t VALUES (9, 10)");
+            a.begin_to_alter("ALTER TABLE t ADD CONSTRAINT one UNIQUE (n)");
+            // Only this one gets an entry.
+            a.ok(&format!("UPDATE t SET n = 77 WHERE id = {has_entry}"));
+            a.ok(&format!("UPDATE t SET n = 10 WHERE id = {has_entry}"));
+            a.ok(sql);
+            a.ok("ALTER TABLE t VALIDATE CONSTRAINT one");
+            let left = a.ok("SELECT count(*) FROM t WHERE n = 10");
+            let again = a.run("INSERT INTO t VALUES (50, 10)");
+            assert_eq!(
+                again.is_ok(),
+                left == "0",
+                "{sql}, {has_entry}: {left} left"
+            );
+        }
+    }
+}
+
+/// Random changes by transactions while some rows have no entry. Every entry is that of a row, and in the end every row
+/// has one.
+#[test]
+fn entries_are_right_while_a_constraint_is_not_filled() {
+    let scale = std::env::var("PONEGLYPH_TEST_SCALE").map_or(1, |n| n.parse::<u64>().unwrap());
+    for seed in 0..60 * scale {
+        let mut state = seed * 7919 + 1;
+        let mut below = move |n: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % n
+        };
+        let mut a = Client::new();
+        a.ok("DELETE FROM t");
+        let rows = (0..8).map(|id: u64| format!("({id}, {})", below(5)));
+        let rows: Vec<_> = rows.collect();
+        a.ok(&format!("INSERT INTO t VALUES {}", rows.join(", ")));
+        a.begin_to_alter("ALTER TABLE t ADD CONSTRAINT one UNIQUE (n)");
+        let mut done = Vec::new();
+        for _ in 0..15 {
+            let count = 1 + below(4);
+            let mut sql = String::from("BEGIN; ");
+            for _ in 0..count {
+                let (id, other, n) = (below(8), below(8), below(5));
+                sql += &match below(8) {
+                    0 => format!("DELETE FROM t WHERE id = {id}; "),
+                    1 => format!("DELETE FROM t WHERE n = {n}; "),
+                    2 => format!("UPDATE t SET n = {n} WHERE id = {id}; "),
+                    3 => format!("UPDATE t SET n = NULL WHERE n = {n}; "),
+                    4 => format!("INSERT INTO t VALUES ({id}, {n}) ON CONFLICT DO NOTHING; "),
+                    5 => format!("UPDATE t SET id = {} WHERE id = {id}; ", other + 8),
+                    6 => format!("SELECT * FROM t WHERE id = {id} FOR UPDATE; "),
+                    _ => format!("INSERT INTO t VALUES ({id}, {n}); "),
+                };
+            }
+            sql += "COMMIT";
+            let result = a.run(&sql);
+            if let Err(code) = &result {
+                a.ok("ROLLBACK");
+                // Nobody else is there, so running it again would not help.
+                assert_eq!(code, code::UNIQUE, "seed {seed}: {sql}");
+            }
+            done.push(format!("{sql}: {result:?}"));
+            let is_right = entries(&a).iter().all(|(n, id)| {
+                a.ok(&format!(
+                    "SELECT count(*) FROM t WHERE id = {id} AND n = {n}"
+                )) == "1"
+            });
+            assert!(
+                is_right,
+                "seed {seed}: {:?} after\n{}",
+                entries(&a),
+                done.join("\n")
+            );
+        }
+        let twice = "SELECT n FROM t WHERE n IS NOT NULL GROUP BY n HAVING count(*) > 1";
+        let twice = a.ok(twice);
+        let result = a.run("ALTER TABLE t VALIDATE CONSTRAINT one");
+        match twice.is_empty() {
+            true => result.unwrap(),
+            false => result.unwrap_err(),
+        };
+        if twice.is_empty() {
+            let rows = a.ok("SELECT n, id FROM t WHERE n IS NOT NULL ORDER BY n");
+            let all = entries(&a);
+            let all: Vec<_> = all.iter().map(|(n, id)| format!("{n} {id}")).collect();
+            assert_eq!(rows, all.join(", "), "seed {seed}");
+        }
+    }
+}
+
+/// The values that the first `UNIQUE` constraint of the table has entries for, each with the key of its row.
+fn entries(client: &Client) -> Vec<(String, String)> {
+    let db = &client.session.db;
+    let catalog = db.catalog();
+    let (_, unique) = catalog.table("t").unwrap().uniques().next().unwrap();
+    let values = (0..30).map(|n| vec![Value::Int(n)]).collect();
+    let nothing = OwnRows::default();
+    let found = select::rows_with_keys(db, &unique.entries, values, &nothing).unwrap();
+    let text = |value: &Value| match value {
+        Value::Int(n) => n.to_string(),
+        other => unreachable!("{other:?}"),
+    };
+    let mut found: Vec<_> = found
+        .iter()
+        .map(|row| (text(&row[0]), text(&row[1])))
+        .collect();
+    found.sort();
+    found
+}
+
+/// Somebody gives the names of two constraints to each other, after one has got its entries.
+#[test]
+fn a_constraint_is_known_by_its_index_and_not_by_its_name() {
+    for is_met in [true, false] {
+        let mut a = Client::new();
+        a.ok("ALTER TABLE t ADD m int");
+        a.ok("UPDATE t SET m = 5");
+        a.begin_to_alter("ALTER TABLE t ADD CONSTRAINT one UNIQUE (n)");
+        a.begin_to_alter("ALTER TABLE t ADD CONSTRAINT two UNIQUE (m)");
+        let table = a.session.db.catalog().table("t").unwrap().clone();
+        let constraint = Constraint::Unique {
+            name: "one".into(),
+            index: None,
+        };
+        let unchecked = Unchecked {
+            table: table.number,
+            constraints: vec![(constraint, true)],
+        };
+        let unchecked = unchecked.with_indexes(&table);
+        let constraint = unchecked.constraints[0].0.clone();
+        assert!(block_on(a.session.fill_unique(table.number, &constraint)).unwrap());
+        for (name, to) in [("one", "other"), ("two", "one"), ("other", "two")] {
+            a.ok(&format!("ALTER TABLE t RENAME CONSTRAINT {name} TO {to}"));
+        }
+        let constraints = [constraint];
+        let settled = a.session.settle(table.number, None, &constraints, is_met);
+        assert!(block_on(settled).unwrap());
+        let catalog = a.session.db.catalog();
+        let uniques = catalog.table("t").unwrap().uniques();
+        let found: Vec<_> = uniques
+            .map(|(index, unique)| (&*unique.name, index.columns[0], unique.is_filled))
+            .collect();
+        match is_met {
+            true => assert_eq!(found, [("two", 1, true), ("one", 2, false)]),
+            false => assert_eq!(found, [("one", 2, false)]),
+        }
     }
 }

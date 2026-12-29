@@ -571,7 +571,7 @@ impl Session {
                 self.change_tables(tag, change).await?;
                 if let Some(unchecked) = unchecked {
                     // It runs other statements.
-                    Box::pin(self.check_old_rows(&unchecked)).await?;
+                    Box::pin(self.check_old_rows(unchecked)).await?;
                 }
                 Ok(Outcome::Done(tag))
             }
@@ -829,10 +829,14 @@ impl Session {
 
     /// Finds out whether the rows of a table meet its new constraints, which its new rows do already. If not, or if that
     /// can't be found out, the constraints go away again.
-    async fn check_old_rows(&mut self, unchecked: &Unchecked) -> Result<(), SqlError> {
+    async fn check_old_rows(&mut self, mut unchecked: Unchecked) -> Result<(), SqlError> {
         // Nothing is in it. That was a condition.
         self.transaction = None;
-        let Err(error) = self.look_at_old_rows(unchecked).await else {
+        // If this fails, so does the next step.
+        if let Ok(Some(table)) = self.newest(unchecked.table) {
+            unchecked = unchecked.with_indexes(&table);
+        }
+        let Err(error) = self.look_at_old_rows(&unchecked).await else {
             return Ok(());
         };
         let new = unchecked.constraints.iter().filter(|(_, is_new)| *is_new);
@@ -860,7 +864,7 @@ impl Session {
             let mut result = Ok(());
             for (constraint, _) in &unchecked.constraints {
                 let is_valid = constraint.is_valid(&table).ok_or_else(tables_changed)?;
-                if let (false, Constraint::Unique(_)) = (is_valid, constraint) {
+                if let (false, Constraint::Unique { .. }) = (is_valid, constraint) {
                     result = match self.fill_unique(table.number, constraint).await {
                         Ok(true) => continue,
                         Ok(false) => Err(constraint.broken(&table)),
