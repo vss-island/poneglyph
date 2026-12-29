@@ -6,6 +6,7 @@ use sqlparser::ast::{self, ColumnOption, Expr as Ast, Ident, Statement as Sql, T
 
 use super::check::plan_checks;
 use super::parse::parse;
+use super::reference::plan_references;
 use super::{Plan, unsupported_clause};
 use crate::numbers::TableNumber;
 use crate::sql::bind::{Binder, Scope, column_type, name_of, split_name};
@@ -44,6 +45,7 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
     let mut columns: Vec<Column> = Vec::new();
     let mut keys: Vec<Vec<usize>> = Vec::new();
     let mut checks: Vec<(Option<&Ident>, &ast::CheckConstraint)> = Vec::new();
+    let mut references = Vec::new();
     for def in &create.columns {
         let column = name_of(&def.name);
         check_name(&column)?;
@@ -84,6 +86,10 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
                 ColumnOption::Check(check) => {
                     checks.push((option.name.as_ref().or(check.name.as_ref()), check));
                 }
+                ColumnOption::ForeignKey(key) => {
+                    let name = option.name.as_ref().or(key.name.as_ref());
+                    references.push((name, vec![def.name.clone()], key));
+                }
                 option => return Err(unsupported_constraint(option)),
             }
         }
@@ -94,6 +100,10 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
             TableConstraint::PrimaryKey(key) => key,
             TableConstraint::Check(check) => {
                 checks.push((check.name.as_ref(), check));
+                continue;
+            }
+            TableConstraint::ForeignKey(key) => {
+                references.push((key.name.as_ref(), key.columns.clone(), key));
                 continue;
             }
             _ => return Err(unsupported_constraint(constraint)),
@@ -150,14 +160,17 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
         key,
         placed_by: Some(placed_by),
         checks: Vec::new(),
+        references: Vec::new(),
     };
     let mut table = Arc::new(table);
     if !checks.is_empty() {
         let checks = plan_checks(&table, &checks)?;
         Arc::make_mut(&mut table).checks = checks;
     }
+    let references = plan_references(&table, &references)?;
     Ok(Plan::CreateTable {
         table,
+        references,
         if_not_exists: create.if_not_exists,
     })
 }
@@ -233,7 +246,7 @@ fn check_key(key: &ast::PrimaryKeyConstraint) -> Result<(), SqlError> {
 
 pub(super) fn unsupported_constraint(constraint: &impl std::fmt::Display) -> SqlError {
     SqlError::unsupported(format!("the constraint {constraint}"))
-        .hint("The constraints are PRIMARY KEY, NOT NULL, CHECK and DEFAULT.")
+        .hint("The constraints are PRIMARY KEY, NOT NULL, CHECK, REFERENCES and DEFAULT.")
 }
 
 fn plan_default(e: &Ast, column: &Column) -> Result<Option<Default>, SqlError> {

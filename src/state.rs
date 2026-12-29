@@ -21,12 +21,13 @@ use crate::record::{
     Attempt, Entry, Key, LoggedWrite, Record, put_attempt, put_bytes, put_writes, take,
     take_attempt, take_bytes, take_writes,
 };
+use crate::references::References;
 use crate::shard::MAX_TRANSACTION;
 use crate::sql::addition::{Addition, add_to, additions, load_row};
 use crate::sql::change::{Step, work_out};
 use crate::storage::{Directory, StorageError};
 use crate::store::{Checkpoint, Direction, Scan, Store};
-use crate::types::{Duplicate, Reject, RowKey, RowRange, ShardId, Steps, Write};
+use crate::types::{Duplicate, Reject, RowKey, RowRange, ShardId, Steps, Unreferenced, Write};
 use crate::watchers::Watchers;
 
 /// One shard's part of an undecided transaction.
@@ -82,17 +83,28 @@ pub(crate) struct Table {
     pub posted_at: Time,
 }
 
+/// The undecided transaction that is about to write a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Holder {
+    attempt: Attempt,
+    /// It changes a row that is there both before and afterwards.
+    keeps_row: bool,
+}
+
 pub(crate) struct State {
     shard: ShardId,
     shard_count: ShardCount,
     tables: Vec<Table>,
     holds: HashMap<Attempt, Hold>,
     /// The keys that the holds are about to write, except for those that they only add to or watch.
-    held_keys: HashMap<Key, Attempt>,
+    held_keys: HashMap<Key, Holder>,
     /// The rows that the holds are about to add to.
     adders: HashMap<RowKey, Adders>,
     /// The rows that must stay as they are until the holds end.
     watchers: HashMap<RowKey, Watchers>,
+    /// The rows that must be there until the holds end. They can change.
+    needed: HashMap<RowKey, Watchers>,
+    references: References,
     /// The holds of other shards that add to rows, by [`Hold::held_at`].
     adding: BTreeSet<(Time, Attempt)>,
     /// Has the rows, and the posting time of every transaction that this shard coordinated, for shards
@@ -134,6 +146,8 @@ impl State {
             held_keys: HashMap::new(),
             adders: HashMap::new(),
             watchers: HashMap::new(),
+            needed: HashMap::new(),
+            references: References::new(last_at),
             adding: BTreeSet::new(),
             store,
             old_rows: OldRows::new(memory, last_at),
@@ -280,7 +294,8 @@ impl State {
             Key::Table(_) => None,
         };
         let adders = adders.into_iter().flat_map(Adders::attempts);
-        adders.chain(self.held_keys.get(key).copied()).collect()
+        let holder = self.held_keys.get(key).map(|h| h.attempt);
+        adders.chain(holder).collect()
     }
 
     /// Undecided transactions. The order is fixed, so that a simulation can be repeated.
@@ -426,7 +441,10 @@ impl State {
         let watchers = self.watchers.iter();
         let watchers = watchers.map(|(key, w)| (key.clone(), w.attempts().collect::<Vec<_>>()));
         let watchers: BTreeMap<_, _> = watchers.collect();
-        (self.extra(), held_keys, adders, watchers, entries)
+        let needed = self.needed.iter();
+        let needed = needed.map(|(key, w)| (key.clone(), w.attempts().collect::<Vec<_>>()));
+        let needed: BTreeMap<_, _> = needed.collect();
+        (self.extra(), held_keys, adders, watchers, needed, entries)
     }
 
     /// Whether this shard has posted its part of an attempt that another one coordinates.
@@ -435,7 +453,7 @@ impl State {
     }
 
     /// Checks this shard's part of a transaction, in order. Each write comes with its index in the
-    /// transaction, and each key appears once. An error is about the first write with a problem.
+    /// transaction, and each key appears once, except in [`Write::Exists`]. An error is about the first write with a problem.
     ///
     /// Also returns the writes as the log can have them, without duplicates. If an undecided transaction is
     /// in the way of a write, nobody else can add to that row until all that do so have ended.
@@ -445,13 +463,28 @@ impl State {
         &mut self,
         part: &[(usize, Write)],
         steps: &Steps,
+        unreferenced: &Unreferenced,
     ) -> Result<Result<(Checked, Vec<LoggedWrite>), Problem>, StorageError> {
         let mut checked = Checked::default();
         let mut writes = Vec::with_capacity(part.len());
         let mut size = 0;
+        let mut new_rows = None;
         for (index, write) in part {
             let index = *index;
             let holder = self.held_keys.get(&write.key()).copied();
+            if let Write::Exists { key } = write {
+                if let Some(attempt) = self.wait_to_need(key, holder) {
+                    return Ok(Err(Problem::HeldBy(attempt)));
+                }
+                let write = LoggedWrite::Exists { key: key.clone() };
+                if self.row(key)?.is_none() && !makes_row_of(&writes, &mut new_rows, &write) {
+                    return Ok(Err(Problem::Rejected(index, Reject::Missing(index))));
+                }
+                size += write.encoded_len();
+                writes.push(write);
+                continue;
+            }
+            let holder = holder.map(|h| h.attempt);
             // A hold on a row can be about to change or delete the one that is there.
             if let (Key::Row(_), Some(attempt)) = (write.key(), holder) {
                 return Ok(Err(Problem::HeldBy(attempt)));
@@ -472,6 +505,9 @@ impl State {
                         Ok(change) => change,
                         Err(problem) => return Ok(Err(problem)),
                     };
+                    if let Err(problem) = self.check_deletion(index, &change, unreferenced) {
+                        return Ok(Err(problem));
+                    }
                     // Only here is it known how large the row gets.
                     size += change.encoded_len();
                     if size > MAX_TRANSACTION {
@@ -502,6 +538,7 @@ impl State {
                     name: name.clone(),
                     definition: definition.clone(),
                 },
+                Write::Exists { .. } => unreachable!("that was handled above"),
             };
             if let Key::Row(key) = &write.key()
                 && let Some(attempt) = self.wait_for_adders(key)
@@ -518,6 +555,9 @@ impl State {
             }
             if let Some(attempt) = holder {
                 return Ok(Err(Problem::HeldBy(attempt)));
+            }
+            if let Err(problem) = self.check_deletion(index, &write, unreferenced) {
+                return Ok(Err(problem));
             }
             size += write.encoded_len();
             writes.push(write);
@@ -596,6 +636,45 @@ impl State {
         watchers.is_closed().then(|| watchers.latest())?
     }
 
+    /// The hold that can delete a row or is about to make it, or the last of those that need it if another one
+    /// waits to delete it.
+    fn wait_to_need(&self, key: &RowKey, holder: Option<Holder>) -> Option<Attempt> {
+        if let Some(holder) = holder.filter(|h| !h.keeps_row) {
+            return Some(holder.attempt);
+        }
+        let needed = self.needed.get(key)?;
+        needed.is_closed().then(|| needed.latest())?
+    }
+
+    /// If a write deletes a row, checks that nothing refers to it. If undecided transactions need the row,
+    /// makes sure that there won't be more.
+    fn check_deletion(
+        &mut self,
+        index: usize,
+        write: &LoggedWrite,
+        unreferenced: &Unreferenced,
+    ) -> Result<(), Problem> {
+        let LoggedWrite::ChangeRow {
+            key,
+            expected: Some(_),
+            value: None,
+        } = write
+        else {
+            return Ok(());
+        };
+        if let Some(needed) = self.needed.get_mut(key) {
+            needed.close();
+            if let Some(attempt) = needed.latest() {
+                return Err(Problem::HeldBy(attempt));
+            }
+        }
+        let known = unreferenced.get(&key.table).copied();
+        if self.references.last(key) > known.unwrap_or(Time::ZERO) {
+            return Err(Problem::Rejected(index, Reject::Referenced(index)));
+        }
+        Ok(())
+    }
+
     /// When the same write was made before, or an error if it can't be made any more. `index` is its
     /// place in the transaction.
     fn existing(
@@ -620,6 +699,10 @@ impl State {
             LoggedWrite::Unchanged { key, version } => match self.row(key)? {
                 Some(row) if row.posted_at == *version => Ok(None),
                 _ => Err(Reject::RowChanged(index)),
+            },
+            LoggedWrite::Exists { key } => match self.row(key)? {
+                Some(_) => Ok(None),
+                None => Err(Reject::Missing(index)),
             },
             LoggedWrite::CreateTable { name, .. } => {
                 let table = self.tables.iter().find(|t| t.name == *name);
@@ -749,6 +832,10 @@ impl State {
                     false
                 }
                 LoggedWrite::Unchanged { .. } => false,
+                LoggedWrite::Exists { key } => {
+                    self.references.add(key, at);
+                    false
+                }
                 LoggedWrite::CreateTable { name, definition } => {
                     let known = self.tables.iter().any(|t| t.name == *name);
                     self.tables.push(Table {
@@ -796,6 +883,12 @@ impl State {
                     !self.held_keys.contains_key(&write.key()) && !self.adders.contains_key(key);
                 let watchers = self.watchers.entry(key.clone()).or_default();
                 is_free && watchers.add(hold.prepared_at, attempt)
+            } else if let LoggedWrite::Exists { key } = write {
+                let holder = self.held_keys.get(&write.key());
+                // The same transaction can make the row.
+                let is_free = holder.is_none_or(|h| h.keeps_row || h.attempt == attempt);
+                let needed = self.needed.entry(key.clone()).or_default();
+                is_free && needed.add(hold.prepared_at, attempt)
             } else if let LoggedWrite::Add { key, additions } = write {
                 let is_free =
                     !self.held_keys.contains_key(&write.key()) && !self.watchers.contains_key(key);
@@ -805,13 +898,24 @@ impl State {
                 }
                 is_free && adders.add(hold.prepared_at, attempt, additions)
             } else {
+                let keeps_row = matches!(
+                    write,
+                    LoggedWrite::ChangeRow {
+                        expected: Some(_),
+                        value: Some(_),
+                        ..
+                    }
+                );
                 let is_free = match write.key() {
                     Key::Row(key) => {
-                        !self.adders.contains_key(&key) && !self.watchers.contains_key(&key)
+                        !self.adders.contains_key(&key)
+                            && !self.watchers.contains_key(&key)
+                            && (keeps_row || !self.needed.contains_key(&key))
                     }
                     Key::Table(_) => true,
                 };
-                is_free && self.held_keys.insert(write.key(), attempt).is_none()
+                let holder = Holder { attempt, keeps_row };
+                is_free && self.held_keys.insert(write.key(), holder).is_none()
             };
             if !is_new {
                 return Err(format!("{:?} was held twice", write.key()));
@@ -840,12 +944,10 @@ impl State {
                     }
                 }
                 LoggedWrite::Unchanged { key, .. } => {
-                    if let Some(watchers) = self.watchers.get_mut(key) {
-                        watchers.remove(hold.prepared_at, attempt);
-                        if watchers.is_empty() {
-                            self.watchers.remove(key);
-                        }
-                    }
+                    Watchers::end(&mut self.watchers, key, hold.prepared_at, attempt);
+                }
+                LoggedWrite::Exists { key } => {
+                    Watchers::end(&mut self.needed, key, hold.prepared_at, attempt);
                 }
                 _ => {
                     self.held_keys.remove(&write.key());
@@ -944,12 +1046,17 @@ impl Replay for State {
             | Record::Decided { writes, .. } => &writes[..],
             _ => &[],
         };
-        for write in writes {
-            if !matches!(self.existing(0, write)?, Ok(None)) {
+        let mut new_rows = None;
+        for (index, write) in writes.iter().enumerate() {
+            if !matches!(self.existing(0, write)?, Ok(None))
+                && !(matches!(write, LoggedWrite::Exists { .. })
+                    && makes_row_of(&writes[..index], &mut new_rows, write))
+            {
                 let problem = match write {
                     LoggedWrite::ChangeRow { .. } | LoggedWrite::Unchanged { .. } => {
                         "is not what a change of it expects"
                     }
+                    LoggedWrite::Exists { .. } => "is missing",
                     _ => "was written twice",
                 };
                 let message = format!("{:?} {problem}", write.key());
@@ -962,6 +1069,34 @@ impl Replay for State {
     fn end_frame(&mut self, position: LogPosition) -> Result<(), StorageError> {
         self.maintain(position)
     }
+}
+
+/// Whether a row is there after this write that may not have been there before.
+fn makes_row(write: &LoggedWrite) -> bool {
+    use LoggedWrite::{ChangeRow, InsertRow};
+    matches!(
+        write,
+        InsertRow { .. }
+            | ChangeRow {
+                expected: None,
+                value: Some(_),
+                ..
+            }
+    )
+}
+
+/// Whether one of the writes before a [`LoggedWrite::Exists`] makes the row that it needs. All writes of that
+/// kind come last in a transaction, so `new_rows` can keep what the first one has found for the others.
+fn makes_row_of(
+    earlier: &[LoggedWrite],
+    new_rows: &mut Option<HashSet<Key>>,
+    needs: &LoggedWrite,
+) -> bool {
+    let new_rows = new_rows.get_or_insert_with(|| {
+        let new = earlier.iter().filter(|write| makes_row(write));
+        new.map(LoggedWrite::key).collect()
+    });
+    new_rows.contains(&needs.key())
 }
 
 /// An item of the store, or why it can't be read.

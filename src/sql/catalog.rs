@@ -10,7 +10,7 @@ use super::error::{SqlError, code};
 use super::expr::Expr;
 use super::plan;
 use super::value::{Type, Value, out_of_range};
-use crate::numbers::{RowPlace, TableNumber};
+use crate::numbers::{RowPlace, TableNumber, Time};
 use crate::types::RowKey;
 
 /// Whatever a query can read from.
@@ -37,6 +37,19 @@ pub(crate) struct Table {
     pub placed_by: Option<Vec<usize>>,
     /// In the order of their names, which is the one in which Postgres looks at them.
     pub checks: Vec<Check>,
+    /// The foreign keys.
+    pub references: Vec<Reference>,
+}
+
+/// Columns of a table that name a row of another one, or of the same one. If none of them is null, that row is
+/// there.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Reference {
+    pub name: String,
+    /// One for each column of the other table's primary key, in the same order.
+    pub columns: Vec<usize>,
+    /// The name of the other table.
+    pub table: String,
 }
 
 /// A condition that all rows of a table meet. The result depends on nothing but the row.
@@ -196,7 +209,33 @@ impl Table {
             key: Vec::new(),
             placed_by: None,
             checks: Vec::new(),
+            references: Vec::new(),
         }
+    }
+
+    /// Whether a new value of this column means more than a new row at the same place.
+    pub fn is_special(&self, column: usize) -> bool {
+        let mut references = self.references.iter();
+        self.key.contains(&column) || references.any(|r| r.columns.contains(&column))
+    }
+
+    /// The key of the row in `other` that these values refer to, or `None` if one of them is null.
+    pub fn referred(reference: &Reference, other: &Self, values: &[Value]) -> Option<RowKey> {
+        let values = reference.columns.iter().map(|index| &values[*index]);
+        other.key_of(values)
+    }
+
+    /// The key of a row with these values in the columns of the primary key, or `None` if one of them is
+    /// null.
+    pub fn key_of<'a>(&self, of_key: impl Iterator<Item = &'a Value>) -> Option<RowKey> {
+        let mut row = vec![Value::Null; self.columns.len()];
+        for (index, value) in self.key.iter().zip(of_key) {
+            if value.is_null() {
+                return None;
+            }
+            row[*index] = value.clone();
+        }
+        Some(self.row_key(&row))
     }
 
     /// Checks a new value for a column, and applies the column's limits.
@@ -274,10 +313,11 @@ impl Table {
     pub fn encode(&self) -> Arc<[u8]> {
         let mut out = Vec::new();
         let mut put = |value: Value| value.store(&mut out);
-        let version = match (&self.placed_by, self.checks.is_empty()) {
-            (None, _) => 1, // Nobody makes such tables any more, so they have no checks.
-            (Some(_), true) => 2,
-            (Some(_), false) => 3,
+        let version = match &self.placed_by {
+            None => 1, // Nobody makes such tables any more, so they have none of the rest.
+            Some(_) if !self.references.is_empty() => 4,
+            Some(_) if !self.checks.is_empty() => 3,
+            Some(_) => 2,
         };
         put(Value::Int(version));
         put(Value::Int(self.columns.len() as i64));
@@ -311,11 +351,22 @@ impl Table {
                 put(Value::Int(*index as i64));
             }
         }
-        if version == 3 {
+        if version >= 3 {
             put(Value::Int(self.checks.len() as i64));
             for check in &self.checks {
                 put(Value::Text(check.name.clone()));
                 put(Value::Text(check.sql.clone()));
+            }
+        }
+        if version == 4 {
+            put(Value::Int(self.references.len() as i64));
+            for reference in &self.references {
+                put(Value::Text(reference.name.clone()));
+                put(Value::Text(reference.table.clone()));
+                put(Value::Int(reference.columns.len() as i64));
+                for index in &reference.columns {
+                    put(Value::Int(*index as i64));
+                }
             }
         }
         out.into()
@@ -330,7 +381,7 @@ impl Table {
             }
         }
         let version = int(input)?;
-        if !matches!(version, 1..=3) {
+        if !matches!(version, 1..=4) {
             return None;
         }
         let mut columns = Vec::new();
@@ -365,18 +416,20 @@ impl Table {
                 default,
             });
         }
-        let mut positions = || {
+        let positions = |input: &mut &[u8]| {
             let count = int(input)?;
             let positions = (0..count).map(|_| usize::try_from(int(input)?).ok());
-            positions.collect::<Option<Vec<_>>>()
+            let positions = positions.collect::<Option<Vec<_>>>()?;
+            let is_valid = !positions.is_empty() && positions.iter().all(|i| *i < columns.len());
+            is_valid.then_some(positions)
         };
-        let key = positions()?;
+        let key = positions(input)?;
         let placed_by = match version {
             1 => None,
-            _ => Some(positions()?),
+            _ => Some(positions(input)?),
         };
         let mut checks = Vec::new();
-        if version == 3 {
+        if version >= 3 {
             for _ in 0..int(input)? {
                 let (Value::Text(name), Value::Text(sql)) =
                     (Value::load(input)?, Value::load(input)?)
@@ -386,12 +439,26 @@ impl Table {
                 checks.push((name, sql));
             }
         }
+        let mut references = Vec::new();
+        if version == 4 {
+            for _ in 0..int(input)? {
+                let (Value::Text(name), Value::Text(table)) =
+                    (Value::load(input)?, Value::load(input)?)
+                else {
+                    return None;
+                };
+                let columns = positions(input)?;
+                references.push(Reference {
+                    name,
+                    columns,
+                    table,
+                });
+            }
+        }
         let valid = input.is_empty()
-            && !key.is_empty()
-            && key.iter().all(|i| *i < columns.len())
             && placed_by
                 .as_ref()
-                .is_none_or(|p| !p.is_empty() && p.iter().all(|i| key.contains(i)));
+                .is_none_or(|p| p.iter().all(|i| key.contains(i)));
         if !valid {
             return None;
         }
@@ -402,6 +469,7 @@ impl Table {
             key,
             placed_by,
             checks: Vec::new(),
+            references,
         });
         let checks = checks.into_iter().map(|(name, sql)| {
             let condition = plan::check_condition(&table, &sql).ok()?;
@@ -446,17 +514,34 @@ pub(crate) struct Catalog {
     tables: HashMap<String, Arc<Table>>,
     schema_tables: Arc<SchemaTable>,
     schema_columns: Arc<SchemaTable>,
+    /// The tables that refer to the one with this name, and which of their references do.
+    referrers: HashMap<String, Vec<(Arc<Table>, usize)>>,
+    /// All tables with an earlier time than this one are here.
+    pub as_of: Time,
 }
 
 impl Catalog {
-    pub fn new(user_tables: impl IntoIterator<Item = Table>) -> Self {
-        let tables = user_tables
+    pub fn new(user_tables: impl IntoIterator<Item = Table>, as_of: Time) -> Self {
+        let tables: HashMap<_, _> = user_tables
             .into_iter()
             .map(|t| (t.name.clone(), Arc::new(t)))
             .collect();
+        let mut referrers = HashMap::<_, Vec<_>>::new();
+        for table in tables.values() {
+            for (index, reference) in table.references.iter().enumerate() {
+                let referrers = referrers.entry(reference.table.clone()).or_default();
+                referrers.push((table.clone(), index));
+            }
+        }
+        // Like in Postgres, the error is about the first one.
+        for referrers in referrers.values_mut() {
+            referrers.sort_by(|(a, i), (b, j)| (&a.name, i).cmp(&(&b.name, j)));
+        }
         let text = |name| (name, Type::Text);
         Self {
             tables,
+            referrers,
+            as_of,
             schema_tables: Arc::new(SchemaTable::new(
                 Listed::Tables,
                 "tables",
@@ -489,6 +574,12 @@ impl Catalog {
 
     pub fn table(&self, name: &str) -> Option<&Arc<Table>> {
         self.tables.get(name)
+    }
+
+    /// The tables that refer to this one, with their references to it.
+    pub fn referrers(&self, name: &str) -> impl Iterator<Item = (&Arc<Table>, &Reference)> {
+        let referrers = self.referrers.get(name).into_iter().flatten();
+        referrers.map(|(table, index)| (table, &table.references[*index]))
     }
 
     /// Finds a table by its name with an optional schema.
@@ -567,6 +658,7 @@ mod tests {
             key: vec![0],
             placed_by: None,
             checks: Vec::new(),
+            references: Vec::new(),
         };
         table.columns[0].default = Some(Default::UuidV7);
         table.columns[2].default = Some(Default::Constant(Value::Text("none".into())));
@@ -610,6 +702,23 @@ mod tests {
         for len in 0..bytes.len() {
             assert_eq!(decode(&bytes[..len]), None);
         }
+        // With foreign keys, also without checks.
+        let mut other = table.clone();
+        for name in ["a", "b"] {
+            other.references.push(Reference {
+                name: name.into(),
+                columns: vec![1, 0],
+                table: "customers".into(),
+            });
+            let bytes = other.encode();
+            assert_eq!(decode(&bytes), Some(other.clone()));
+            for len in 0..bytes.len() {
+                assert_eq!(decode(&bytes[..len]), None);
+            }
+            other.checks.clear();
+        }
+        other.references[0].columns = vec![table.columns.len()];
+        assert_eq!(decode(&other.encode()), None);
         table.checks[1].sql = "gone < 5".into();
         assert_eq!(decode(&table.encode()), None);
         table.checks.clear();

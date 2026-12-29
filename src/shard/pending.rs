@@ -8,6 +8,7 @@ pub(super) struct Pending<T> {
     /// The writes that are still to be made.
     pub(super) writes: Part,
     pub(super) steps: Steps,
+    pub(super) unreferenced: Unreferenced,
     pub(super) duplicates: Vec<Duplicate>,
     /// Writes that appear twice in the transaction, with the index of the first one.
     repeated: Vec<(usize, usize)>,
@@ -63,6 +64,10 @@ impl<T> Pending<T> {
             return Err((reply_to, Reject::TransactionTooLarge));
         }
         for (index, write) in transaction.writes.iter().enumerate() {
+            if let Write::Exists { .. } = write {
+                writes.push((index, write.clone()));
+                continue;
+            }
             if let Some(earlier) = first.get(&write.key()) {
                 if transaction.must_be_new.contains(&index) {
                     refused = refused.or(Some(Reject::AlreadyExists(index)));
@@ -97,6 +102,7 @@ impl<T> Pending<T> {
             repeated,
             must_be_new: transaction.must_be_new,
             steps: transaction.steps,
+            unreferenced: transaction.unreferenced,
             votes: Votes::default(),
             sent_back: 0,
         })

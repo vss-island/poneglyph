@@ -46,12 +46,7 @@ pub(super) fn plan_checks(
                     [index] => Some(&*table.columns[index].name),
                     _ => None,
                 };
-                let labels = (0..).map(|n| match n {
-                    0 => "check".into(),
-                    n => format!("check{n}"),
-                });
-                let mut names = labels.map(|label| constraint_name(&table.name, column, &label));
-                names.find(|name| !is_taken(name)).expect("endless")
+                constraint_name(&table.name, column, "check", is_taken)
             }
         };
         checks.push(Check::new(name, sql, condition));
@@ -60,9 +55,24 @@ pub(super) fn plan_checks(
     Ok(checks)
 }
 
-/// The name that Postgres gives to a constraint. It has at most 63 bytes, so the longer one of the two other
+/// The name that Postgres gives to a constraint. If it is taken, it gets a number.
+pub(super) fn constraint_name(
+    table: &str,
+    column: Option<&str>,
+    label: &str,
+    is_taken: impl Fn(&str) -> bool,
+) -> String {
+    let labels = (0..).map(|n| match n {
+        0 => label.into(),
+        n => format!("{label}{n}"),
+    });
+    let mut names = labels.map(|label| short_name(table, column, &label));
+    names.find(|name| !is_taken(name)).expect("endless")
+}
+
+/// The name of a constraint. It has at most 63 bytes, so the longer one of the two other
 /// names is cut.
-fn constraint_name(table: &str, column: Option<&str>, label: &str) -> String {
+fn short_name(table: &str, column: Option<&str>, label: &str) -> String {
     let room = 63 - 1 - label.len() - usize::from(column.is_some());
     let mut lengths = [table.len(), column.map_or(0, str::len)];
     while lengths[0] + lengths[1] > room {

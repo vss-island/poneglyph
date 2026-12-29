@@ -15,6 +15,7 @@ pub(crate) use check::check_condition;
 use create_table::plan_create_table;
 pub(crate) use parse::{backup, parse};
 use query::{plan_for_update, plan_query};
+pub(crate) use reference::NewReference;
 use settings::{no_setting, plan_set, setting, transaction_modes};
 use write::{plan_delete, plan_insert, plan_update};
 
@@ -30,6 +31,7 @@ mod create_table;
 mod from;
 mod parse;
 mod query;
+mod reference;
 mod settings;
 mod write;
 
@@ -40,7 +42,9 @@ pub(crate) enum Plan {
     Insert(Arc<Insert>),
     Change(Arc<Change>),
     CreateTable {
+        /// Without its references.
         table: Arc<Table>,
+        references: Vec<NewReference>,
         if_not_exists: bool,
     },
     Begin {

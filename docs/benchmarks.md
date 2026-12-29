@@ -82,6 +82,20 @@ last column how often the query ran per second.
   each step of a transfer can meet a shard that is reading.
 - **The queries are four to six times as slow as in Postgres.**
 
+### Foreign keys
+
+The same with a column that has `REFERENCES accounts`, with 64 clients, 20,000 accounts and four shards, for 6 seconds.
+Statements or payments per second, as the middle one of three runs, and one run of Postgres:
+
+| | Postgres, without | Postgres, with | Poneglyph, without | Poneglyph, with |
+| --- | ---: | ---: | ---: | ---: |
+| `INSERT` of a row for a random account | 52,200 | 46,600 | 81,900 | 50,800 |
+| The same, and an `UPDATE` of its account | 23,400 | 22,200 | 20,200 | 19,000 |
+| Rows for four accounts, and an `UPDATE` of one of four others | 7,600 | 7,200 | 20,600 | 17,900 |
+
+The new row and its account are often on different shards. Then the foreign key turns an `INSERT` on one shard into a
+transaction across two.
+
 ### With several nodes and copies
 
 Transfers per second of Poneglyph only, with 1 / 32 / 128 clients. The clients are spread over the nodes. These were measured

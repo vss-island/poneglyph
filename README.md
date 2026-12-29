@@ -211,7 +211,7 @@ it changed one. An `UPDATE` without the condition isn't enough, because it reads
 | | |
 | --- | --- |
 | Statements | `CREATE TABLE`, `INSERT` with `RETURNING` and `ON CONFLICT` with `DO NOTHING` or `DO UPDATE`, `UPDATE` and `DELETE` with `WHERE` and `RETURNING`, `SELECT` with `JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT` and `FOR UPDATE`, `BEGIN`, `COMMIT`, `ROLLBACK`, `BACKUP TO` |
-| Constraints | `PRIMARY KEY`, which every table needs, `NOT NULL`, `CHECK` |
+| Constraints | `PRIMARY KEY`, which every table needs, `NOT NULL`, `CHECK`, `REFERENCES` |
 | Types | `boolean`, `smallint`, `integer`, `bigint`, `numeric`, `text`, `varchar`, `uuid`, `timestamptz` |
 | Functions | `count`, `sum`, `avg`, `min`, `max`, `uuidv7`, `uuidv7_beside`, `gen_random_uuid`, `now`, `coalesce`, `abs`, `lower`, `upper`, `length` |
 
@@ -244,6 +244,14 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
 - **`UPDATE … FROM` and `DELETE … USING`** don't exist yet.
 - **A `CHECK`** can be about several columns of a row, such as `CHECK (balance - held >= 0)`, but not about the time or
   about other rows. As in Postgres, a condition that comes out as null is met.
+- **`REFERENCES`** and `FOREIGN KEY` refer to the primary key of another table, or of the same one. The row that a new row
+  refers to can change at the same time, so an entry can refer to a busy account.
+  - Whether that row is there is checked at the `COMMIT`, which fails with the error 23503 if it isn't.
+    `INSERT … ON CONFLICT DO NOTHING` needs it also for a row that is skipped.
+  - A `DELETE` fails at once if there are rows that refer to one of its rows. To find them, it reads the whole
+    other table, unless the foreign key is at the start of its primary key.
+  - `ON DELETE CASCADE`, `SET NULL` and `SET DEFAULT` don't exist, and neither does `DEFERRABLE`. Delete the other rows
+    first, which can be in the same transaction.
 - **`ON CONFLICT (…) DO UPDATE`** adds to a total, or makes it if it isn't there. Many transactions can do this
   with the same total at once, and none of them has to try again:
 
@@ -261,6 +269,7 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
     because of a `CHECK`,
   - or your transaction has seen the new row, through `RETURNING` or by reading it after the change,
   - or it has changed the primary key of the row, or deleted the row and made a new one with that key,
+  - or it has deleted a row, and another transaction has made one that may refer to it,
   - or it has very long or very many `UPDATE`s, with more than 64 KiB for one or 4 MiB of work for all.
 
   In Postgres the second transaction would have waited instead. An `UPDATE`, `DELETE` or `ON CONFLICT DO UPDATE`

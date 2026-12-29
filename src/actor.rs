@@ -351,7 +351,9 @@ impl Places {
                 reply_to: ReplyTo::Node(responder),
                 transaction,
             },
-            Request::Read(Question::Tables) => respond_to(Tables, Answer::Tables, responder),
+            Request::Read(Question::Tables(until)) => {
+                respond_to(Tables { until }, Answer::Tables, responder)
+            }
             Request::Read(Question::Scan(scan)) => respond_to(scan, Answer::Scan, responder),
             Request::Clock => {
                 Input::Clock(Box::new(move |at| responder.respond(Response::Clock(at))))

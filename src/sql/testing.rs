@@ -4,12 +4,12 @@ use super::catalog::{Catalog, Table};
 use super::error::SqlError;
 use super::plan::{self, Insert, Plan, Select};
 use super::value::{Type, Value};
-use crate::numbers::TableNumber;
+use crate::numbers::{TableNumber, Time};
 
 /// A catalog with the tables of these `CREATE TABLE` statements, numbered from 0.
 pub(super) fn catalog(definitions: &[&str]) -> Catalog {
     let tables = definitions.iter().zip(0..).map(|(sql, number)| {
-        let Ok(Plan::CreateTable { table, .. }) = plan(sql, &Catalog::new([])) else {
+        let Ok(Plan::CreateTable { table, .. }) = plan(sql, &Catalog::new([], Time::ZERO)) else {
             panic!("{sql} makes no table");
         };
         Table {
@@ -17,7 +17,7 @@ pub(super) fn catalog(definitions: &[&str]) -> Catalog {
             ..Table::clone(&table)
         }
     });
-    Catalog::new(tables)
+    Catalog::new(tables, Time::ZERO)
 }
 
 /// The tables that most tests use.

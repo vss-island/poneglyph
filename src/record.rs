@@ -64,6 +64,8 @@ pub(crate) enum LoggedWrite {
     },
     /// See [`Write::Unchanged`].
     Unchanged { key: RowKey, version: Time },
+    /// See [`Write::Exists`].
+    Exists { key: RowKey },
     /// See [`Write::CreateTable`].
     CreateTable {
         name: Arc<str>,
@@ -77,7 +79,8 @@ impl Write {
             Self::InsertRow { key, .. }
             | Self::ChangeRow { key, .. }
             | Self::Update { key, .. }
-            | Self::Unchanged { key, .. } => Key::Row(key.clone()),
+            | Self::Unchanged { key, .. }
+            | Self::Exists { key } => Key::Row(key.clone()),
             Self::CreateTable { name, .. } => Key::Table(name.clone()),
         }
     }
@@ -101,6 +104,7 @@ impl Write {
                 15 + key.key.len() + 4 * steps.len() + row
             }
             Self::Unchanged { key, .. } => len_of_unchanged(key),
+            Self::Exists { key } => len_of_exists(key),
             Self::CreateTable { name, definition } => len_of_table(name, definition),
         }
     }
@@ -112,7 +116,8 @@ impl LoggedWrite {
             Self::InsertRow { key, .. }
             | Self::ChangeRow { key, .. }
             | Self::Add { key, .. }
-            | Self::Unchanged { key, .. } => Key::Row(key.clone()),
+            | Self::Unchanged { key, .. }
+            | Self::Exists { key } => Key::Row(key.clone()),
             Self::CreateTable { name, .. } => Key::Table(name.clone()),
         }
     }
@@ -134,6 +139,7 @@ impl LoggedWrite {
                 15 + key.key.len() + values.len()
             }
             Self::Unchanged { key, .. } => len_of_unchanged(key),
+            Self::Exists { key } => len_of_exists(key),
             Self::CreateTable { name, definition } => len_of_table(name, definition),
         }
     }
@@ -150,6 +156,10 @@ fn len_of_change(key: &RowKey, expected: Option<Time>, value: Option<&[u8]>) -> 
 
 fn len_of_unchanged(key: &RowKey) -> usize {
     19 + key.key.len()
+}
+
+fn len_of_exists(key: &RowKey) -> usize {
+    11 + key.key.len()
 }
 
 fn len_of_table(name: &str, definition: &[u8]) -> usize {
@@ -446,6 +456,10 @@ pub(crate) fn put_writes(out: &mut Vec<u8>, writes: &[LoggedWrite]) {
                 put_row_key(out, key);
                 out.extend(version.to_le_bytes());
             }
+            LoggedWrite::Exists { key } => {
+                out.push(8);
+                put_row_key(out, key);
+            }
             LoggedWrite::ChangeRow {
                 key,
                 expected,
@@ -504,6 +518,9 @@ pub(crate) fn take_writes(input: &mut &[u8]) -> Option<Vec<LoggedWrite>> {
             [7] => LoggedWrite::Unchanged {
                 key: take_row_key(input)?,
                 version: Time::from_le_bytes(take(input)?),
+            },
+            [8] => LoggedWrite::Exists {
+                key: take_row_key(input)?,
             },
             _ => return None,
         });
@@ -623,6 +640,7 @@ mod tests {
                 key: key.clone(),
                 version: Time::new(1 << 60),
             },
+            LoggedWrite::Exists { key: key.clone() },
             LoggedWrite::InsertRow {
                 key: key.clone(),
                 value: [].into(),
