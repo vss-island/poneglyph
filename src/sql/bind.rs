@@ -246,6 +246,8 @@ impl Binder<'_> {
         let allowed = match (rank(from), rank(to)) {
             _ if from == to => return Ok(e.expr),
             (Some(from), Some(to)) => assign || from < to,
+            _ if (from, to) == (Type::Date, Type::Timestamptz) => true,
+            _ if (from, to) == (Type::Timestamptz, Type::Date) => assign,
             _ => assign && to == Type::Text,
         };
         if !allowed {
@@ -279,6 +281,7 @@ impl Binder<'_> {
             common = Some(match common {
                 None => ty,
                 Some(c) if c == ty => c,
+                Some(c) if are_times(c, ty) => Type::Timestamptz,
                 Some(c) if c.is_number() && ty.is_number() => {
                     let wider = [Type::Numeric, Type::Int8, Type::Int4]
                         .into_iter()
@@ -300,11 +303,26 @@ impl Binder<'_> {
         Ok((list.collect::<Result<_, _>>()?, ty))
     }
 
+    /// Gives what has no type yet the type of the first expression. It is for expressions that are each
+    /// compared with the first one, so that the types of the others don't matter: a date is compared
+    /// with a day, even if another one of them is a time.
+    fn type_as_first(&mut self, list: Vec<Typed>) -> Result<Vec<Typed>, SqlError> {
+        let Some(ty) = list.first().and_then(|e| e.ty) else {
+            return Ok(list);
+        };
+        let list = list.into_iter().map(|e| match e.ty {
+            None => Ok(Typed::new(self.convert(e, ty, false)?, ty)),
+            Some(_) => Ok(e),
+        });
+        list.collect()
+    }
+
     /// Binds two expressions that are compared with each other.
     fn pair(&mut self, op: &str, a: Typed, b: Typed) -> Result<(Box<Expr>, Box<Expr>), SqlError> {
         if let (Some(x), Some(y)) = (a.ty, b.ty)
             && x != y
             && !(x.is_number() && y.is_number())
+            && !are_times(x, y)
         {
             return Err(no_operator(op, Some(x), Some(y)));
         }
@@ -408,6 +426,7 @@ impl Binder<'_> {
             } => {
                 let value = self.bind(expr)?;
                 let list = vec![value, self.bind(low)?, self.bind(high)?];
+                let list = self.type_as_first(list)?;
                 let (list, _) = self.unify(list, "BETWEEN")?;
                 let [value, low, high] = <[Expr; 3]>::try_from(list)
                     .expect("three went in")
@@ -507,6 +526,9 @@ impl Binder<'_> {
                 });
                 let (mut results, ty) = self.unify(results, "CASE")?;
                 let otherwise = Box::new(results.pop().expect("the else was just added"));
+                if operand.is_some() {
+                    tests = self.type_as_first(tests)?;
+                }
                 let (mut tests, _) = self.unify(tests, "CASE/WHEN")?;
                 let operand = operand.as_ref().map(|_| Box::new(tests.remove(0)));
                 let branches = tests.into_iter().zip(results).collect();
@@ -682,6 +704,9 @@ impl Binder<'_> {
 
     fn arith(&mut self, op: ArithOp, name: &str, a: Typed, b: Typed) -> Result<Typed, SqlError> {
         let types = (a.ty, b.ty);
+        if [a.ty, b.ty].contains(&Some(Type::Date)) {
+            return self.arith_with_date(op, name, a, b);
+        }
         let known = a.ty.or(b.ty);
         if known.is_none() || [a.ty, b.ty].iter().flatten().any(|t| !t.is_number()) {
             return Err(no_operator(name, types.0, types.1));
@@ -692,6 +717,49 @@ impl Binder<'_> {
             Expr::Arith(op, Box::new(a), Box::new(b), ty),
             ty,
         ))
+    }
+
+    /// Dates know days as whole numbers, so that there are only a few things to compute.
+    fn arith_with_date(
+        &mut self,
+        op: ArithOp,
+        name: &str,
+        a: Typed,
+        b: Typed,
+    ) -> Result<Typed, SqlError> {
+        let is_days = |ty| matches!(ty, Some(Type::Int2 | Type::Int4));
+        let day = Some(Type::Date);
+        let (function, args, ty) = match (op, a.ty, b.ty) {
+            (ArithOp::Add, _, days) if a.ty == day && is_days(days) => (
+                Function::AddDays,
+                [(a, Type::Date), (b, Type::Int4)],
+                Type::Date,
+            ),
+            (ArithOp::Add, days, _) if b.ty == day && is_days(days) => (
+                Function::AddDays,
+                [(b, Type::Date), (a, Type::Int4)],
+                Type::Date,
+            ),
+            (ArithOp::Subtract, _, days) if a.ty == day && is_days(days) => {
+                let args = [(a, Type::Date), (b, Type::Int4)];
+                (Function::SubtractDays, args, Type::Date)
+            }
+            // What has no type yet is taken for a date too.
+            (ArithOp::Subtract, Some(Type::Date) | None, Some(Type::Date) | None) => {
+                let args = [(a, Type::Date), (b, Type::Date)];
+                (Function::DaysBetween, args, Type::Int4)
+            }
+            (ArithOp::Add, _, None) | (ArithOp::Add, None, _) => {
+                let (a, b) = (type_name(a.ty), type_name(b.ty));
+                let message = format!("operator is not unique: {a} {name} {b}");
+                return Err(SqlError::new(code::AMBIGUOUS_FUNCTION, message)
+                    .hint("Write a cast to integer, such as CAST($1 AS integer)."));
+            }
+            _ => return Err(no_operator(name, a.ty, b.ty)),
+        };
+        let args = args.map(|(e, ty)| self.convert(e, ty, false));
+        let args = args.into_iter().collect::<Result<_, _>>()?;
+        Ok(Typed::new(Expr::Call(function, args), ty))
     }
 
     fn bind_function(&mut self, function: &ast::Function) -> Result<Typed, SqlError> {
@@ -749,6 +817,13 @@ impl Binder<'_> {
         match (name.as_str(), count) {
             ("now" | "current_timestamp" | "transaction_timestamp", 0) => {
                 call(bound, Function::Now, &[], Type::Timestamptz)
+            }
+            ("current_date", 0) => {
+                let now = Expr::Call(Function::Now, Vec::new());
+                Ok(Typed::new(
+                    cast(now, Type::Timestamptz, Type::Date),
+                    Type::Date,
+                ))
             }
             ("uuidv7", 0) => call(bound, Function::UuidV7, &[], Type::Uuid),
             ("gen_random_uuid" | "uuidv4", 0) => call(bound, Function::UuidV4, &[], Type::Uuid),
@@ -872,6 +947,14 @@ fn type_name(ty: Option<Type>) -> &'static str {
     ty.map_or("unknown", Type::name)
 }
 
+/// Whether these are a date and a time. They are compared as times.
+fn are_times(a: Type, b: Type) -> bool {
+    matches!(
+        (a, b),
+        (Type::Date, Type::Timestamptz) | (Type::Timestamptz, Type::Date)
+    )
+}
+
 fn no_operator(op: &str, a: Option<Type>, b: Option<Type>) -> SqlError {
     let (a, b) = (type_name(a), type_name(b));
     let message = format!("operator does not exist: {a} {op} {b}");
@@ -921,6 +1004,7 @@ pub(crate) fn column_type(ty: &DataType) -> Result<(Type, Limit), SqlError> {
         DataType::Timestamp(None, TimezoneInfo::WithTimeZone | TimezoneInfo::Tz) => {
             (Type::Timestamptz, Limit::None)
         }
+        DataType::Date => (Type::Date, Limit::None),
         DataType::Real
         | DataType::Float(_)
         | DataType::Float4
@@ -936,8 +1020,8 @@ pub(crate) fn column_type(ty: &DataType) -> Result<(Type, Limit), SqlError> {
         }
         _ => {
             return Err(SqlError::unsupported(format!("type {ty}")).hint(
-                "The types are boolean, smallint, integer, bigint, numeric, text, varchar, uuid \
-                 and timestamptz.",
+                "The types are boolean, smallint, integer, bigint, numeric, text, varchar, uuid, \
+                 timestamptz and date.",
             ));
         }
     })

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::error::{SqlError, code};
-use super::value::{MAX_SCALE, Type, Value, check_numeric, integer};
+use super::value::{MAX_SCALE, Type, Value, check_numeric, date, integer};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Expr {
@@ -87,6 +87,11 @@ pub(crate) enum Function {
     Upper,
     Length,
     Concat,
+    /// The day so many days after another one.
+    AddDays,
+    SubtractDays,
+    /// How many days the first one is after the second.
+    DaysBetween,
 }
 
 /// Where the columns of a row come from. Rows compute only the columns that are asked for.
@@ -449,6 +454,11 @@ fn call(function: Function, args: Vec<Value>) -> Result<Value, SqlError> {
         (Function::Upper, [Value::Text(text)]) => Value::Text(text.to_uppercase()),
         (Function::Length, [Value::Text(text)]) => Value::Int(text.chars().count() as i64),
         (Function::Concat, [Value::Text(a), Value::Text(b)]) => Value::Text(format!("{a}{b}")),
+        (Function::AddDays, [Value::Date(day), Value::Int(n)]) => date(i64::from(*day) + n)?,
+        (Function::SubtractDays, [Value::Date(day), Value::Int(n)]) => date(i64::from(*day) - n)?,
+        (Function::DaysBetween, [Value::Date(a), Value::Date(b)]) => {
+            Value::Int(i64::from(*a) - i64::from(*b))
+        }
         (function, args) => unreachable!("{function:?} of {args:?}"),
     })
 }

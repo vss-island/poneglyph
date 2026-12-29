@@ -292,6 +292,7 @@ impl<'a> FromSql<'a> for Text {
             Type::NUMERIC => numeric(raw),
             Type::UUID => Uuid::from_sql(ty, raw)?.to_string(),
             Type::TIMESTAMPTZ => timestamp(i64::from_be_bytes(raw.try_into()?)),
+            Type::DATE => date(i32::from_be_bytes(raw.try_into()?)),
             _ => String::from_sql(ty, raw)?,
         }))
     }
@@ -333,11 +334,19 @@ fn numeric(raw: &[u8]) -> String {
     format!("{sign}{whole}{point}{fraction}")
 }
 
+/// Days since 2000-01-01.
+fn date(days: i32) -> String {
+    let first = chrono::NaiveDate::from_ymd_opt(2000, 1, 1).unwrap();
+    let day = first + chrono::TimeDelta::days(days.into());
+    let text = day.format("%Y-%m-%d").to_string();
+    text.trim_start_matches('+').into()
+}
+
 /// Microseconds since 2000-01-01.
 fn timestamp(micros: i64) -> String {
     let t = chrono::DateTime::from_timestamp_micros(micros + 946_684_800_000_000).unwrap();
     let text = t.format("%Y-%m-%d %H:%M:%S.%6f").to_string();
-    let text = text.trim_end_matches('0');
+    let text = text.trim_start_matches('+').trim_end_matches('0');
     format!("{}+00", text.strip_suffix('.').unwrap_or(text))
 }
 

@@ -1,0 +1,144 @@
+# Dates as columns, keys, defaults and in conditions. How they are written and computed is in generated/.
+
+statement ok
+CREATE TABLE account (id integer PRIMARY KEY, balance bigint NOT NULL DEFAULT 0, opened date NOT NULL DEFAULT current_date, since date DEFAULT now(), CHECK (opened >= '2000-01-01'))
+
+statement ok
+CREATE TABLE entry (account integer REFERENCES account, effective_on date, id integer, amount bigint NOT NULL, PRIMARY KEY (account, effective_on, id))
+
+statement ok
+CREATE TABLE daily (account integer, effective_on date, total bigint NOT NULL, PRIMARY KEY (account, effective_on))
+
+query ?
+INSERT INTO account (id) VALUES (1), (2) RETURNING opened = current_date, since = CAST(now() AS date)
+----
+t t
+t t
+
+statement error (23514)
+INSERT INTO account (id, opened) VALUES (3, '1999-12-31')
+
+statement error (42804)
+INSERT INTO account (id, opened) VALUES (3, 5)
+
+statement error (22008)
+INSERT INTO account (id, opened) VALUES (3, '2026-02-30')
+
+statement ok
+INSERT INTO entry VALUES (1, '2026-06-30', 1, 100), (1, '2026-07-01', 2, 50), (1, '1969-12-31', 3, 7), (1, '10000-01-01', 4, 9), (2, '2026-06-30', 5, 1000), (1, timestamptz '2026-06-30 23:59:59+00', 6, 20)
+
+statement error (23505)
+INSERT INTO entry VALUES (1, timestamptz '2026-06-30 01:00:00+00', 1, 5)
+
+# Backdated entries come back in the order of their dates.
+query ?
+SELECT effective_on, id, amount FROM entry WHERE account = 1 ORDER BY effective_on, id
+----
+1969-12-31 3 7
+2026-06-30 1 100
+2026-06-30 6 20
+2026-07-01 2 50
+10000-01-01 4 9
+
+query ?
+SELECT sum(amount) FROM entry WHERE account = 1 AND effective_on <= '2026-06-30'
+----
+127
+
+query ?
+SELECT id FROM entry WHERE account = 1 AND effective_on BETWEEN date '2026-07-01' - 1 AND '2026-07-01' ORDER BY id
+----
+1
+2
+6
+
+query ?
+SELECT id FROM entry WHERE account = 1 AND effective_on < timestamptz '2026-06-30 00:00:01+00' ORDER BY id
+----
+1
+3
+6
+
+query ?
+SELECT id FROM entry WHERE account = 1 AND effective_on IN ('2026-07-01', '1969-12-31', '2020-01-01') ORDER BY effective_on
+----
+3
+2
+
+query ?
+SELECT effective_on, count(*), min(effective_on), max(effective_on) FROM entry GROUP BY effective_on ORDER BY effective_on DESC
+----
+10000-01-01 1 10000-01-01 10000-01-01
+2026-07-01 1 2026-07-01 2026-07-01
+2026-06-30 3 2026-06-30 2026-06-30
+1969-12-31 1 1969-12-31 1969-12-31
+
+statement ok
+INSERT INTO daily VALUES (1, '2026-06-30', 100) ON CONFLICT (account, effective_on) DO UPDATE SET total = daily.total + excluded.total
+
+statement ok
+INSERT INTO daily VALUES (1, date '2026-06-29' + 1, 20), (1, '2026-07-01', 50) ON CONFLICT (account, effective_on) DO UPDATE SET total = daily.total + excluded.total
+
+query ?
+SELECT * FROM daily ORDER BY effective_on
+----
+1 2026-06-30 120
+1 2026-07-01 50
+
+query ?
+SELECT e.id, d.total FROM entry e JOIN daily d ON d.account = e.account AND d.effective_on = e.effective_on ORDER BY e.id
+----
+1 120
+2 50
+6 120
+
+statement ok
+CREATE TABLE payment (id integer PRIMARY KEY, day date UNIQUE, at timestamptz, note text)
+
+statement ok
+CREATE INDEX ON payment (at)
+
+statement ok
+INSERT INTO payment VALUES (1, '2026-06-30', date '2026-06-30', date '2026-06-30'), (2, NULL, '2026-07-01', NULL)
+
+statement error (23505)
+INSERT INTO payment VALUES (3, '2026-06-30')
+
+query ?
+UPDATE payment SET day = coalesce(day, date '2026-01-01') + 31 WHERE id = 1 RETURNING id, day
+----
+1 2026-07-31
+
+query ?
+SELECT id FROM payment WHERE day = '2026-07-31'
+----
+1
+
+query ?
+SELECT id, at, note FROM payment WHERE at = date '2026-06-30'
+----
+1 2026-06-30 00:00:00+00 2026-06-30
+
+# A date and a time in one column of USING are a time.
+statement ok
+CREATE TABLE days (at date PRIMARY KEY, name text)
+
+statement ok
+INSERT INTO days VALUES ('2026-07-01', 'first'), ('2026-07-02', 'second')
+
+query ?
+SELECT at, name, id FROM days FULL JOIN payment USING (at) ORDER BY at
+----
+2026-06-30 00:00:00+00 NULL 1
+2026-07-01 00:00:00+00 first 2
+2026-07-02 00:00:00+00 second NULL
+
+query ?
+SELECT at, name, id FROM days JOIN payment USING (at)
+----
+2026-07-01 00:00:00+00 first 2
+
+query ?
+SELECT current_date = CAST(current_timestamp AS date), date '2026-06-30' AS day
+----
+t 2026-06-30

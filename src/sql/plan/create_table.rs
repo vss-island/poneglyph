@@ -14,7 +14,7 @@ use crate::sql::bind::{Binder, Scope, column_type, name_of, split_name};
 use crate::sql::catalog::{Column, Default, Table};
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::{Expr, Function};
-use crate::sql::value::Value;
+use crate::sql::value::{Type, Value};
 
 /// The most columns of a table, as in Postgres.
 const MAX_COLUMNS: usize = 1_600;
@@ -318,6 +318,8 @@ fn plan_default(e: &Ast, column: &Column) -> Result<Option<Default>, SqlError> {
     let expr = binder.convert(bound, column.ty, true)?;
     Ok(Some(match expr {
         Expr::Call(Function::Now, _) => Default::Now,
+        // For a date, this is the day of that time.
+        Expr::Cast(e, _, Type::Date) if matches!(*e, Expr::Call(Function::Now, _)) => Default::Now,
         Expr::Call(Function::UuidV7, _) => Default::UuidV7,
         Expr::Call(Function::UuidV4, _) => Default::UuidV4,
         expr => match expr.constant() {

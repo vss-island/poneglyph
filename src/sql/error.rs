@@ -33,6 +33,7 @@ pub(crate) mod code {
     pub const NO_FUNCTION: &str = "42883";
     pub const NO_TABLE: &str = "42P01";
     pub const AMBIGUOUS: &str = "42702";
+    pub const AMBIGUOUS_FUNCTION: &str = "42725";
     pub const DUPLICATE_COLUMN: &str = "42701";
     pub const DUPLICATE_ALIAS: &str = "42712";
     pub const DUPLICATE_TABLE: &str = "42P07";
