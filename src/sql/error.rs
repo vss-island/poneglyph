@@ -21,6 +21,7 @@ pub(crate) mod code {
     pub const INVALID_PARAMETER: &str = "22023";
     pub const CARDINALITY: &str = "21000";
     pub const NOT_NULL: &str = "23502";
+    pub const REFERENCE: &str = "23503";
     pub const UNIQUE: &str = "23505";
     pub const CHECK: &str = "23514";
     pub const ACTIVE_TRANSACTION: &str = "25001";
@@ -39,6 +40,7 @@ pub(crate) mod code {
     pub const GROUPING: &str = "42803";
     pub const TYPE_MISMATCH: &str = "42804";
     pub const BAD_TABLE: &str = "42P16";
+    pub const BAD_FOREIGN_KEY: &str = "42830";
     pub const BAD_REFERENCE: &str = "42P10";
     pub const NO_PARAMETER: &str = "42P02";
     pub const NO_SETTING: &str = "42704";

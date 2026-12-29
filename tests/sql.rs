@@ -482,7 +482,7 @@ async fn what_is_not_supported_is_refused() {
         "CREATE TABLE u (a int PRIMARY KEY, b float)",
         "CREATE TABLE u (a int PRIMARY KEY, b int UNIQUE)",
         "CREATE TABLE u (a int PRIMARY KEY, b timestamptz CHECK (b < now()))",
-        "CREATE TABLE u (a int PRIMARY KEY REFERENCES t (a))",
+        "CREATE TABLE u (a int PRIMARY KEY REFERENCES t (a) ON DELETE CASCADE)",
         "CREATE TEMPORARY TABLE u (a int PRIMARY KEY)",
         "CREATE TABLE u AS SELECT 1",
         "CREATE INDEX i ON t (b)",

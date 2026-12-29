@@ -318,7 +318,7 @@ impl Ledger {
         }
         let ends = with_patience(|deadline| self.ends(shards(), as_of, deadline))?;
         // Shard 0 has made all of them that count, or knows that it has to.
-        let tables = with_patience(|deadline| self.tables(Some(deadline)))?;
+        let tables = with_patience(|deadline| self.tables(None, Some(deadline)))?;
         let tables = tables.iter().map(|t| t.posted_at);
         let mut contents = Contents {
             database: self.identity.database,

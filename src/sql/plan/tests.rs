@@ -6,6 +6,7 @@ use super::from::MAX_TABLES;
 use super::parse::after_comments;
 use super::query::MAX_OUTPUT;
 use super::*;
+use crate::numbers::Time;
 
 #[test]
 fn comments_before_a_statement_are_skipped() {
@@ -257,7 +258,7 @@ fn what_is_not_understood_is_refused() {
         "CREATE TEMPORARY TABLE t (id int PRIMARY KEY)",
         "CREATE TABLE t (id int PRIMARY KEY) WITH (a = 1)",
         "CREATE TABLE t (id int PRIMARY KEY, a int UNIQUE)",
-        "CREATE TABLE t (id int PRIMARY KEY, a int REFERENCES items)",
+        "CREATE TABLE t (id int PRIMARY KEY, a int REFERENCES items ON DELETE SET NULL)",
         "CREATE TABLE t (id int PRIMARY KEY, a int, UNIQUE (a))",
         "CREATE TABLE t (id int PRIMARY KEY) PARTITION BY RANGE (id)",
         "CREATE TABLE t (id int PRIMARY KEY, a uuid DEFAULT uuidv7_beside(uuidv7()))",
@@ -462,7 +463,7 @@ fn a_table_gets_its_key_and_its_place() {
         shape("PRIMARY KEY (b, a, c)) PARTITION BY HASH (c, b, c)").1,
         [2, 1]
     );
-    let none = Catalog::new([]);
+    let none = Catalog::new([], Time::ZERO);
     for (sql, code) in [
         ("CREATE TABLE t (a int)", code::BAD_TABLE),
         (
@@ -566,7 +567,7 @@ fn checks_have_the_names_of_postgres() {
 /// What a check can't have, because its result would not depend on the row alone.
 #[test]
 fn a_check_is_only_about_the_row() {
-    let none = Catalog::new([]);
+    let none = Catalog::new([], Time::ZERO);
     for (condition, code) in [
         ("a = $1", code::NO_PARAMETER),
         ("b < now()", code::UNSUPPORTED),
@@ -586,7 +587,7 @@ fn a_check_is_only_about_the_row() {
 
 #[test]
 fn settings_only_take_the_value_that_they_have() {
-    let none = Catalog::new([]);
+    let none = Catalog::new([], Time::ZERO);
     for sql in [
         "SET client_encoding TO 'UTF8'",
         "SET client_encoding = unicode",
@@ -640,7 +641,7 @@ fn settings_only_take_the_value_that_they_have() {
 
 #[test]
 fn a_transaction_can_be_read_only() {
-    let none = Catalog::new([]);
+    let none = Catalog::new([], Time::ZERO);
     for (sql, expected) in [
         ("BEGIN", false),
         ("START TRANSACTION READ ONLY", true),

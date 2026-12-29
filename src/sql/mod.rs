@@ -28,7 +28,7 @@ use std::time::Duration;
 use crate::backup::BackupReceipt;
 use crate::cluster::Cluster;
 use crate::ledger::Ledger;
-use crate::numbers::TableNumber;
+use crate::numbers::{TableNumber, Time};
 use crate::record::TABLES_SHARD;
 use crate::types::{Error, Reject};
 use catalog::{Catalog, Table};
@@ -103,7 +103,7 @@ impl Database {
     /// answer, unless one of the shards here has failed, because that doesn't get better.
     fn new(ledger: Ledger, has_other_nodes: bool) -> Result<Self, Error> {
         let catalog = loop {
-            match load_catalog(&ledger) {
+            match load_catalog(&ledger, None) {
                 // Without a cause, the shard has failed just now, and the next try says why.
                 Err(Error::Unavailable { shard, cause })
                     if cause.is_none() || !ledger.has_failed(shard) =>
@@ -139,25 +139,41 @@ impl Database {
 
     /// Must be called after a commit that made tables.
     fn reload_catalog(&self) -> Result<(), Error> {
-        let new = load_catalog(&self.ledger)?;
+        self.reload_catalog_at(None)
+    }
+
+    /// Makes sure that the catalog has all tables from before now, by the clock that is ahead of all others.
+    fn refresh_catalog(&self) -> Result<(), Error> {
+        self.reload_catalog_at(Some(self.ledger.snapshot()?))
+    }
+
+    fn reload_catalog_at(&self, as_of: Option<Time>) -> Result<(), Error> {
+        let new = load_catalog(&self.ledger, as_of)?;
         let mut catalog = self.catalog.write().unwrap_or_else(PoisonError::into_inner);
         // Another connection may have loaded a newer one in the meantime.
-        if new.len() > catalog.len() {
+        if (new.len(), new.as_of) > (catalog.len(), catalog.as_of) {
             *catalog = Arc::new(new);
         }
         Ok(())
     }
 }
 
-fn load_catalog(ledger: &Ledger) -> Result<Catalog, Error> {
-    let tables = ledger.tables(None)?;
+/// Loads all tables from before `as_of`, or from before now by the clock of the shard that has them. There
+/// can be later ones too.
+fn load_catalog(ledger: &Ledger, as_of: Option<Time>) -> Result<Catalog, Error> {
+    let as_of = match as_of {
+        Some(as_of) => as_of,
+        None => ledger.catch_up_with(TABLES_SHARD)?,
+    };
+    let tables = ledger.tables(Some(as_of), None)?;
     // A row must get a later time than the table that it is for, or a backup could end between them.
     ledger.catch_up_with(TABLES_SHARD)?;
     let tables = tables.iter().zip(0..).map(|(t, number)| {
         Table::decode(TableNumber::new(number), &t.name, &t.definition)
             .ok_or_else(|| Error::UnknownTableFormat(t.name.to_string()))
     });
-    Ok(Catalog::new(tables.collect::<Result<Vec<_>, _>>()?))
+    let tables = tables.collect::<Result<Vec<_>, _>>()?;
+    Ok(Catalog::new(tables, as_of))
 }
 
 /// Translates an error from committing. Errors about one write are translated by `session`, which
@@ -166,7 +182,8 @@ fn ledger_error(e: Error) -> SqlError {
     let code = match &e {
         Error::Rejected(reject) => match reject {
             Reject::AlreadyExists(_) => code::UNIQUE,
-            Reject::RowChanged(_) => code::SERIALIZATION,
+            Reject::RowChanged(_) | Reject::Referenced(_) => code::SERIALIZATION,
+            Reject::Missing(_) => code::REFERENCE,
             Reject::TransactionTooLarge => code::TOO_LARGE,
             Reject::ShardUnavailable(_) => code::UNAVAILABLE,
             Reject::EmptyTransaction => code::INTERNAL,
@@ -202,7 +219,7 @@ fn read_error(e: Error) -> SqlError {
 mod tests {
     use super::*;
     use crate::cluster::wire::{Frame, ReadError, Request, Response};
-    use crate::numbers::{Epoch, Time};
+    use crate::numbers::Epoch;
     use crate::question::{Answer, Question, Tables};
     use crate::types::ShardId;
 
@@ -230,7 +247,9 @@ mod tests {
             let mut answers = vec![
                 Response::Clock(Time::new(1)),
                 Response::Read(Ok(Answer::Tables(Vec::new()))),
+                Response::Clock(Time::new(1)),
                 Response::Read(Err(ReadError::Stopped(ShardId(1)))),
+                Response::Clock(Time::new(1)),
             ];
             while let Some(answer) = answers.pop() {
                 let id = loop {
@@ -238,7 +257,7 @@ mod tests {
                         Some(Frame::Request { id, request, .. }) => {
                             assert!(match answer {
                                 Response::Clock(_) => matches!(request, Request::Clock),
-                                _ => matches!(request, Request::Read(Question::Tables)),
+                                _ => matches!(request, Request::Read(Question::Tables(_))),
                             });
                             break id;
                         }
@@ -261,7 +280,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ledger = Ledger::create(dir.path(), 1).unwrap();
         let places = ledger.actors.places();
-        places.ask(ShardId(0), Tables, |_| panic!("a bug"));
+        places.ask(ShardId(0), Tables { until: None }, |_| panic!("a bug"));
         let error = Database::new(ledger, false).err().unwrap().to_string();
         assert!(error.contains("shard 0 gave no answer"), "{error}");
         assert!(error.contains("hit a bug"), "{error}");
@@ -279,6 +298,8 @@ mod tests {
         for (error, expected) in [
             (Reject::AlreadyExists(0).into(), code::UNIQUE),
             (Reject::RowChanged(0).into(), code::SERIALIZATION),
+            (Reject::Referenced(0).into(), code::SERIALIZATION),
+            (Reject::Missing(0).into(), code::REFERENCE),
             (Reject::TransactionTooLarge.into(), code::TOO_LARGE),
             (Reject::ShardUnavailable(shard).into(), code::UNAVAILABLE),
             (unavailable(None), code::OUTCOME_UNKNOWN),

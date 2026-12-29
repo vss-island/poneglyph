@@ -83,6 +83,10 @@
 //! A [`Write::Unchanged`] is for a row that a transaction has read and relies on. Any number of undecided
 //! transactions can hold a row for that, and whoever wants to change it waits for them.
 //!
+//! A [`Write::Exists`] is for a row that another one refers to. Such a hold only keeps the row from being
+//! deleted. Whoever deletes a row has looked for others that refer to it, as of some time. The shard remembers when a
+//! row was last needed, and refuses the deletion if that was later, see `src/references.rs`.
+//!
 //! The additions can be posted in another order than that of their posting times. If one comes that is earlier
 //! than what the row has already, the state also changes what the row was in between. No read has seen
 //! that yet, see [`State::latest_time`].
@@ -125,7 +129,9 @@ use crate::pace::Pace;
 use crate::record::{Attempt, Copies, Entry, Key, LoggedWrite, Record};
 use crate::state::{Checked, HasPosted, Hold, Part, Problem, State};
 use crate::storage::{Directory, Storage, StorageError};
-use crate::types::{CommitReceipt, Duplicate, Reject, RowKey, ShardId, Steps, Transaction, Write};
+use crate::types::{
+    CommitReceipt, Duplicate, Reject, RowKey, ShardId, Steps, Transaction, Unreferenced, Write,
+};
 
 mod attempts;
 mod message;
@@ -443,7 +449,8 @@ impl<S: Storage, T> Shard<S, T> {
             let mut parts = pending.parts(self.shard_count);
             parts.retain(|shard, _| pending.votes.missing.contains(shard));
             let prepared = parts.into_iter().map(|(shard, part)| {
-                let prepared = Prepared::new(prepared_at, part, &pending.steps);
+                let prepared =
+                    Prepared::new(prepared_at, part, &pending.steps, &pending.unreferenced);
                 (shard, prepared)
             });
             for (shard, prepared) in prepared.collect::<Vec<_>>() {
