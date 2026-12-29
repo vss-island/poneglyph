@@ -6,21 +6,29 @@
 //! - A new column has a value for the rows that lack it, see [`Column::missing`].
 //! - A dropped column stays where it is, and nobody can see it any more.
 //! - A column can only get a type that has all values of the old one, stored in the same way.
+//!
+//! A new constraint is first only for new rows, or `NOT VALID`. Once nobody writes rows any more without knowing it,
+//! the session looks for old rows that break it, see [`Unchecked`]. Then it becomes valid, or goes away again.
 
 use std::sync::Arc;
 
 use sqlparser::ast::{
     self, AlterColumnOperation, AlterIndexOperation, AlterTableOperation as Operation, ColumnDef,
-    Expr as Ast, ObjectName, RenameTableNameKind,
+    Expr as Ast, Ident, ObjectName, RenameTableNameKind, TableConstraint,
 };
 
 use super::Plan;
 use super::check::{plan_checks, renamed_condition};
-use super::create_table::{MAX_COLUMNS, NewColumn, check_name, plan_column, plan_default};
+use super::create_table::{
+    MAX_COLUMNS, NewColumn, check_name, plan_column, plan_default, unsupported_constraint,
+};
 use super::reference::plan_references;
 use super::write::default_value;
+use crate::numbers::TableNumber;
 use crate::sql::bind::{column_type, name_of, split_name};
-use crate::sql::catalog::{Catalog, Column, Default, Limit, NewIndex, Pending, Table, TableIndex};
+use crate::sql::catalog::{
+    Catalog, Check, Column, Default, Limit, NewIndex, Pending, Table, TableIndex,
+};
 use crate::sql::error::{SqlError, code};
 use crate::sql::value::{Type, Value};
 
@@ -59,6 +67,14 @@ pub(crate) enum TableChange {
     },
     SetNotNull {
         column: String,
+    },
+    AddConstraint {
+        constraint: Box<TableConstraint>,
+        /// `NOT VALID`, so nobody has to look at the old rows.
+        is_unchecked: bool,
+    },
+    ValidateConstraint {
+        name: String,
     },
     DropNotNull {
         column: String,
@@ -137,7 +153,8 @@ pub(super) fn plan_alter_table(alter: &ast::AlterTable) -> Result<Plan, SqlError
         TableChange::SetType { .. } => 1,
         TableChange::AddColumn { .. } => 2,
         TableChange::SetNotNull { .. } => 3,
-        _ => 4,
+        TableChange::SetDefault { .. } | TableChange::AddConstraint { .. } => 4,
+        _ => 5,
     });
     Ok(Plan::Alter(AlterPlan::Table {
         name: public_name(name)?,
@@ -212,6 +229,16 @@ fn plan_change(operation: &Operation) -> Result<TableChange, SqlError> {
                 to,
             }
         }
+        Operation::AddConstraint {
+            constraint,
+            not_valid,
+        } => TableChange::AddConstraint {
+            constraint: Box::new(constraint.clone()),
+            is_unchecked: *not_valid,
+        },
+        Operation::ValidateConstraint { name } => TableChange::ValidateConstraint {
+            name: name_of(name),
+        },
         // Nothing can depend on a constraint. Foreign keys only refer to primary keys.
         Operation::DropConstraint {
             if_exists,
@@ -260,16 +287,146 @@ struct Draft<'a> {
     indexes: Vec<(String, TableIndex)>,
     /// The time of the statement.
     now: &'a Value,
+    /// The constraints that the old rows have to be checked for, and whether they are new.
+    unchecked: Vec<(Constraint, bool)>,
+    /// Tables that a new foreign key refers to.
+    referred: Vec<Arc<Table>>,
+}
+
+/// Constraints that new rows of a table have to meet already. Whether the others do is yet to be found out.
+#[derive(Clone, Debug)]
+pub(crate) struct Unchecked {
+    pub table: TableNumber,
+    /// Those that the same statement has added have a `true`.
+    pub constraints: Vec<(Constraint, bool)>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Constraint {
+    /// The name of a `CHECK`.
+    Check(String),
+    /// The name of a foreign key.
+    Reference(String),
+    /// The position of a column.
+    NotNull(usize),
+}
+
+impl Constraint {
+    /// Whether all rows of the table are known to meet it. `None` if it isn't there any more.
+    pub fn is_valid(&self, table: &Table) -> Option<bool> {
+        match self {
+            Self::Check(name) => {
+                let check = table.checks.iter().find(|check| check.name == *name);
+                check.map(|check| check.is_valid)
+            }
+            Self::Reference(name) => {
+                let reference = table.references.iter().find(|r| r.name == *name);
+                reference.map(|r| r.is_valid)
+            }
+            Self::NotNull(index) => {
+                let column = &table.columns[*index];
+                column.not_null.then_some(!column.may_have_nulls)
+            }
+        }
+    }
+
+    /// Makes it valid, or takes it away. A valid one stays.
+    pub fn settle(&self, table: &mut Table, is_met: bool) {
+        if self.is_valid(table) != Some(false) {
+            return;
+        }
+        match self {
+            Self::Check(name) => {
+                table.checks.retain(|check| is_met || check.name != *name);
+                let mut checks = table.checks.iter_mut();
+                if let Some(check) = checks.find(|check| check.name == *name) {
+                    check.is_valid = true;
+                }
+            }
+            Self::Reference(name) => {
+                table.references.retain(|r| is_met || r.name != *name);
+                let mut references = table.references.iter_mut();
+                if let Some(reference) = references.find(|r| r.name == *name) {
+                    reference.is_valid = true;
+                }
+            }
+            Self::NotNull(index) => {
+                let column = &mut table.columns[*index];
+                column.not_null = is_met;
+                column.may_have_nulls = false;
+            }
+        }
+    }
+
+    /// A query that finds a row if one breaks the constraint. `None` if it isn't there any more.
+    pub fn search(&self, table: &Table, catalog: &Catalog) -> Option<String> {
+        let quoted = |name: &str| Ident::with_quote('"', name).to_string();
+        let name = quoted(&table.name);
+        Some(match self {
+            Self::Check(check) => {
+                let check = table.checks.iter().find(|c| c.name == *check)?;
+                format!("SELECT 1 FROM {name} WHERE NOT ({}) LIMIT 1", check.sql)
+            }
+            Self::NotNull(index) => {
+                let column = quoted(&table.columns[*index].name);
+                format!("SELECT 1 FROM {name} WHERE {column} IS NULL LIMIT 1")
+            }
+            Self::Reference(reference) => {
+                let reference = table.references.iter().find(|r| r.name == *reference)?;
+                let other = catalog.table(&reference.table)?;
+                let pairs = reference.columns.iter().zip(&other.key);
+                let pairs = pairs.map(|(column, of_key)| {
+                    let column = quoted(&table.columns[*column].name);
+                    (column, quoted(&other.columns[*of_key].name))
+                });
+                let pairs: Vec<_> = pairs.collect();
+                let same = pairs.iter().map(|(a, b)| format!("x.{a} = y.{b}"));
+                let set = pairs.iter().map(|(a, _)| format!("x.{a} IS NOT NULL"));
+                format!(
+                    "SELECT 1 FROM {name} AS x LEFT JOIN {} AS y ON {} WHERE {} AND y.{} IS NULL LIMIT 1",
+                    quoted(&other.name),
+                    same.collect::<Vec<_>>().join(" AND "),
+                    set.collect::<Vec<_>>().join(" AND "),
+                    pairs[0].1
+                )
+            }
+        })
+    }
+
+    /// The error if a row breaks it.
+    pub fn broken(&self, table: &Table) -> SqlError {
+        let of = &table.name;
+        let (code, message) = match self {
+            Self::Check(name) => (
+                code::CHECK,
+                format!("check constraint \"{name}\" of relation \"{of}\" is violated by some row"),
+            ),
+            Self::Reference(name) => (
+                code::REFERENCE,
+                format!(
+                    "insert or update on table \"{of}\" violates foreign key constraint \"{name}\""
+                ),
+            ),
+            Self::NotNull(index) => (
+                code::NOT_NULL,
+                format!(
+                    "column \"{}\" of relation \"{of}\" contains null values",
+                    table.columns[*index].name
+                ),
+            ),
+        };
+        SqlError::new(code, message)
+    }
 }
 
 impl AlterPlan {
-    /// Works out the new definitions. `None` if there is nothing to change.
+    /// Works out the new definitions, and what is left to do after that. `None` if there is no such table.
     pub fn resolve(
         &self,
         catalog: &Catalog,
         is_new: &dyn Fn(&str) -> bool,
         now: &Value,
-    ) -> Result<Option<Pending>, SqlError> {
+    ) -> Result<Option<(Pending, Unchecked)>, SqlError> {
         let (table, changes) = match self {
             Self::Table {
                 name,
@@ -305,6 +462,18 @@ impl AlterPlan {
         for change in changes {
             draft.change(change)?;
         }
+        let is_constraint = |change: &TableChange| {
+            use TableChange::{AddConstraint, SetNotNull, ValidateConstraint};
+            matches!(
+                change,
+                AddConstraint { .. } | SetNotNull { .. } | ValidateConstraint { .. }
+            )
+        };
+        if !draft.unchecked.is_empty() && !changes.iter().all(is_constraint) {
+            // If a row breaks it, the others would have to be undone.
+            let what = "a constraint for old rows together with other changes";
+            return Err(SqlError::unsupported(what).hint("Use an ALTER TABLE for each."));
+        }
         draft.finish(table).map(Some)
     }
 }
@@ -322,6 +491,8 @@ impl<'a> Draft<'a> {
             table: table.clone(),
             indexes: catalog.indexes_of(table),
             now,
+            unchecked: Vec::new(),
+            referred: Vec::new(),
         }
     }
 
@@ -382,10 +553,37 @@ impl<'a> Draft<'a> {
             }
             TableChange::SetNotNull { column } => {
                 let index = self.column(column)?;
-                if self.table.columns[index].not_null {
+                if self.table.columns[index].never_null() {
                     return Ok(());
                 }
-                Err(SqlError::unsupported("ALTER COLUMN … SET NOT NULL"))
+                let column = &mut self.table().columns[index];
+                (column.not_null, column.may_have_nulls) = (true, true);
+                self.unchecked.push((Constraint::NotNull(index), true));
+                Ok(())
+            }
+            TableChange::AddConstraint {
+                constraint,
+                is_unchecked,
+            } => self.add_constraint(constraint, *is_unchecked),
+            TableChange::ValidateConstraint { name } => {
+                let of_reference = Constraint::Reference(name.clone());
+                let of_check = Constraint::Check(name.clone());
+                for constraint in [of_check, of_reference] {
+                    match constraint.is_valid(&self.table) {
+                        None => continue,
+                        Some(true) => {}
+                        Some(false) => self.unchecked.push((constraint, false)),
+                    }
+                    return Ok(());
+                }
+                if self.has_constraint(name) {
+                    let message = format!(
+                        "constraint \"{name}\" of relation \"{}\" is not a foreign key or check constraint",
+                        self.table.name
+                    );
+                    return Err(SqlError::new(code::WRONG_OBJECT, message));
+                }
+                Err(self.no_constraint(name))
             }
             TableChange::DropNotNull { column } => {
                 let index = self.column(column)?;
@@ -393,7 +591,8 @@ impl<'a> Draft<'a> {
                     let message = format!("column \"{column}\" is in a primary key");
                     return Err(SqlError::new(code::BAD_TABLE, message));
                 }
-                self.table().columns[index].not_null = false;
+                let column = &mut self.table().columns[index];
+                (column.not_null, column.may_have_nulls) = (false, false);
                 Ok(())
             }
             TableChange::SetType { column, ty, limit } => {
@@ -520,15 +719,82 @@ impl<'a> Draft<'a> {
         }
         self.table().checks = checks;
         for reference in plan_references(&self.table, &references)? {
-            let other = match reference.table == self.table.name {
-                true => &self.table,
-                false => match self.catalog.table(&reference.table) {
-                    Some(other) => other,
-                    None => return Err(SqlError::no_table(&reference.table)),
-                },
-            };
-            let reference = reference.resolve(&self.table, other)?;
+            let other = self.referred(&reference.table)?;
+            let reference = reference.resolve(&self.table, &other)?;
             self.table().references.push(reference);
+        }
+        Ok(())
+    }
+
+    /// The table that a new foreign key refers to.
+    fn referred(&self, name: &str) -> Result<Arc<Table>, SqlError> {
+        if name == self.table.name {
+            return Ok(self.table.clone());
+        }
+        let other = self.catalog.table(name);
+        other.cloned().ok_or_else(|| SqlError::no_table(name))
+    }
+
+    fn has_constraint(&self, name: &str) -> bool {
+        let mut indexes = self.indexes.iter();
+        self.table.checks.iter().any(|check| check.name == name)
+            || self.table.references.iter().any(|r| r.name == name)
+            || indexes.any(|(index, i)| i.unique.is_some() && index == name)
+            || name == format!("{}_pkey", self.table.name)
+    }
+
+    fn add_constraint(
+        &mut self,
+        constraint: &TableConstraint,
+        is_unchecked: bool,
+    ) -> Result<(), SqlError> {
+        let name = match constraint {
+            TableConstraint::Check(check) => check.name.as_ref(),
+            TableConstraint::ForeignKey(key) => key.name.as_ref(),
+            TableConstraint::PrimaryKey(_) => {
+                let table = &self.table.name;
+                let message =
+                    format!("multiple primary keys for table \"{table}\" are not allowed");
+                return Err(SqlError::new(code::BAD_TABLE, message));
+            }
+            _ => return Err(unsupported_constraint(constraint)),
+        };
+        if let Some(name) = name.map(name_of)
+            && self.has_constraint(&name)
+        {
+            let table = &self.table.name;
+            let message = format!("constraint \"{name}\" for relation \"{table}\" already exists");
+            return Err(SqlError::new(code::DUPLICATE_OBJECT, message));
+        }
+        let added = match constraint {
+            TableConstraint::Check(check) => {
+                let mut checks = plan_checks(&self.table, &[(name, check)])?;
+                let old = &self.table.checks;
+                let is_new = |check: &&mut Check| old.iter().all(|c| c.name != check.name);
+                let new = checks.iter_mut().find(is_new).expect("just added");
+                new.is_valid = false;
+                let added = Constraint::Check(new.name.clone());
+                self.table().checks = checks;
+                added
+            }
+            TableConstraint::ForeignKey(key) => {
+                let references = [(name, key.columns.clone(), key)];
+                let mut references = plan_references(&self.table, &references)?;
+                let new = references.pop().expect("there is one");
+                let other = self.referred(&new.table)?;
+                let mut new = new.resolve(&self.table, &other)?;
+                new.is_valid = false;
+                let added = Constraint::Reference(new.name.clone());
+                self.table().references.push(new);
+                if other.number != self.table.number {
+                    self.referred.push(other);
+                }
+                added
+            }
+            _ => unreachable!("refused above"),
+        };
+        if !is_unchecked {
+            self.unchecked.push((added, true));
         }
         Ok(())
     }
@@ -604,7 +870,7 @@ impl<'a> Draft<'a> {
     }
 
     /// Compares it with the table as it was.
-    fn finish(self, old: &Arc<Table>) -> Result<Pending, SqlError> {
+    fn finish(self, old: &Arc<Table>) -> Result<(Pending, Unchecked), SqlError> {
         let mut pending = Pending::default();
         let table = &self.table;
         let is_renamed = table.name != old.name;
@@ -651,7 +917,16 @@ impl<'a> Draft<'a> {
             let new = (table.name.as_str().into(), definition);
             pending.redefined.insert(table.number, new);
         }
-        Ok(pending)
+        // Whoever deletes rows there has to know of the new foreign key, so nobody may use the table as it was.
+        for other in self.referred {
+            let new = (other.name.as_str().into(), other.encode());
+            pending.redefined.insert(other.number, new);
+        }
+        let unchecked = Unchecked {
+            table: old.number,
+            constraints: self.unchecked,
+        };
+        Ok((pending, unchecked))
     }
 }
 

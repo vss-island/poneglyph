@@ -4,6 +4,7 @@
 //! row is on two shards, so a transaction that was made only in part can be noticed.
 
 use super::*;
+use crate::question::HoldsHaveEnded;
 use crate::sql::error::code;
 use crate::state::{Table, changes};
 use crate::types::{Redefined, Version, Versions};
@@ -80,6 +81,18 @@ struct Clients {
     hopeless: Vec<Token>,
     /// Those that drop or alter something and have no answer yet.
     changes: Vec<Token>,
+    /// Those who wait until nobody uses an old definition any more.
+    waits: Vec<Wait>,
+}
+
+/// Waits on all shards for what they held after a table was altered.
+struct Wait {
+    table: TableNumber,
+    version: Version,
+    /// The shards that haven't answered. After a crash, one never does.
+    left: Arc<AtomicUsize>,
+    /// The clocks of the shards once all had answered.
+    clocks: Option<Vec<Time>>,
 }
 
 impl Clients {
@@ -343,7 +356,13 @@ impl Clients {
     }
 
     /// Learns from the answers so far.
-    fn learn(&mut self, c: &Cluster) {
+    fn learn(&mut self, c: &mut Cluster) {
+        for wait in &mut self.waits {
+            if wait.clocks.is_none() && wait.left.load(Ordering::Relaxed) == 0 {
+                wait.clocks = Some(c.shards.iter().map(|shard| shard.clock()).collect());
+            }
+        }
+        let before = self.altered.clone();
         self.changes.retain(|token| {
             let answer = c.answers.get(token);
             if let Some(Ok(_)) = answer
@@ -358,6 +377,28 @@ impl Clients {
             }
             answer.is_none()
         });
+        for (table, version) in &self.altered {
+            if before.get(table) == Some(version) {
+                continue;
+            }
+            let left = Arc::new(AtomicUsize::new(c.shards.len()));
+            for inbox in &mut c.inboxes {
+                let left = left.clone();
+                let run = HoldsHaveEnded.read(move |answer| {
+                    if answer.is_ok() {
+                        left.fetch_sub(1, Ordering::Relaxed);
+                    }
+                });
+                let scope = HoldsHaveEnded.scope();
+                inbox.push_back(Input::Read { scope, run });
+            }
+            self.waits.push(Wait {
+                table: *table,
+                version: *version,
+                left,
+                clocks: None,
+            });
+        }
     }
 }
 
@@ -370,6 +411,22 @@ fn check(c: &Cluster, clients: &Clients) {
             "{:?} came after the change",
             c.sent[*token]
         );
+    }
+    for wait in &clients.waits {
+        let Some(clocks) = &wait.clocks else { continue };
+        for (token, answer) in &c.answers {
+            let transaction = &c.sent[*token];
+            let used = transaction.versions.get(&wait.table);
+            if let (Ok(receipt), Some(used)) = (answer, used)
+                && *used < wait.version
+            {
+                let shard = transaction.coordinator(c.shard_count());
+                assert!(
+                    receipt.posted_at <= clocks[usize::from(shard.0)],
+                    "{transaction:?} came later than all that was held"
+                );
+            }
+        }
     }
     let tables = c.shards[0].state().tables();
     let left = live(tables);
@@ -445,7 +502,7 @@ fn check(c: &Cluster, clients: &Clients) {
 fn a_changed_table_changes_on_all_shards_and_takes_no_more_old_rows() {
     let (mut dropped, mut altered, mut hopeless, mut restarts) = (0, 0, 0, 0);
     let (mut tables, mut void, mut garbage, mut kept) = (0, 0, 0, 0);
-    let mut refused = [0; 2];
+    let (mut waited, mut refused) = (0, [0; 2]);
     let reads = Arc::new([const { AtomicUsize::new(0) }; 2]);
     for seed in seeds(400) {
         println!("seed {seed}"); // Shown only if the test fails.
@@ -462,7 +519,7 @@ fn a_changed_table_changes_on_all_shards_and_takes_no_more_old_rows() {
         let mut made = 0;
         for _ in 0..600 {
             let shard = c.rng.below(shards as u64) as usize;
-            clients.learn(&c);
+            clients.learn(&mut c);
             match c.rng.below(24) {
                 0 => {
                     let name = NAMES[c.rng.below(3) as usize];
@@ -516,12 +573,13 @@ fn a_changed_table_changes_on_all_shards_and_takes_no_more_old_rows() {
             c.set_shard_fuse(shard, &None);
         }
         c.settle();
-        clients.learn(&c);
+        clients.learn(&mut c);
         c.check_settled();
         check(&c, &clients);
         dropped += clients.dropped.len();
         altered += clients.altered.values().sum::<Version>();
         hopeless += clients.hopeless.len();
+        waited += clients.waits.iter().filter(|w| w.clocks.is_some()).count();
         for answer in c.answers.values() {
             match answer {
                 Err(Reject::Outdated(_)) => refused[0] += 1,
@@ -555,7 +613,8 @@ fn a_changed_table_changes_on_all_shards_and_takes_no_more_old_rows() {
     );
     println!("refused: {refused:?}, reads: {reads:?}, {void} writes came too late");
     println!("{garbage} entries of dropped tables are left, and {kept} others");
-    assert!(altered > 1_000);
+    println!("{waited} times all holds had ended");
+    assert!(altered > 1_000 && waited > 500);
     assert!(dropped > 1_000 && restarts > 500 && hopeless > 500 && void > 20);
     assert!(refused.iter().chain(&reads).all(|count| *count > 200));
     assert!(garbage < kept / 3, "their space doesn't come back");

@@ -461,7 +461,7 @@ impl Known {
             };
             // Null is the last in an index, and the primary key has none.
             let has_nulls_there =
-                table.columns[column].not_null || order.nulls_first == order.descending;
+                table.columns[column].never_null() || order.nulls_first == order.descending;
             if *next != column || *direction.get_or_insert(this) != this || !has_nulls_there {
                 return None;
             }

@@ -235,6 +235,115 @@ fn tables_change_while_clients_use_them() {
     assert_eq!(contents(&open(&copy)), contents(&database));
 }
 
+/// Once a constraint is there, no row breaks it, whatever others were doing when it was added.
+#[test]
+fn a_new_constraint_holds_for_all_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = Database::create(dir.path().join("db"), 5).unwrap();
+    let database = Arc::new(database);
+    let mut connection = database.connect().unwrap();
+    run(
+        &mut connection,
+        &[
+            "CREATE TABLE p (id int PRIMARY KEY)",
+            "CREATE TABLE c (id int PRIMARY KEY, p int, n int)",
+            "INSERT INTO p VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)",
+        ],
+    )
+    .unwrap();
+    let is_over = AtomicBool::new(false);
+    let (mut added, mut refused) = ([0; 3], [0; 3]);
+    std::thread::scope(|scope| {
+        for client in 0..6 {
+            let mut connection = database.connect().unwrap();
+            let is_over = &is_over;
+            scope.spawn(move || {
+                let mut rng = Rng(common::first_seed() + client);
+                while !is_over.load(Ordering::Relaxed) {
+                    // Few of them break a constraint, or none could ever be added.
+                    let is_bad = rng.one_in(40);
+                    let (id, p) = (rng.below(300), rng.below(10));
+                    let p = if is_bad { 50 } else { p };
+                    let n = match (is_bad, rng.one_in(2)) {
+                        (true, true) => "NULL".into(),
+                        (true, false) => "-1".into(),
+                        _ => rng.below(100).to_string(),
+                    };
+                    let sql = match rng.below(10) {
+                        0 | 1 => vec![format!("DELETE FROM c WHERE id = {id}")],
+                        2 => vec![format!("UPDATE c SET n = {n} WHERE id = {id}")],
+                        3 => vec![format!("DELETE FROM p WHERE id = {p}")],
+                        4 | 5 => vec![format!("INSERT INTO p VALUES ({p}) ON CONFLICT DO NOTHING")],
+                        // On several shards.
+                        _ => {
+                            let row = |id| format!("INSERT INTO c VALUES ({id}, {p}, {n})");
+                            let rows = [row(id), row(id + 1000), row(id + 2000)];
+                            let start = ["BEGIN".to_string()].into_iter();
+                            start.chain(rows).chain(["COMMIT".into()]).collect()
+                        }
+                    };
+                    if let Err(code) = run(&mut connection, &sql) {
+                        let known = ["23502", "23503", "23505", "23514", "40001"];
+                        assert!(known.contains(&&*code), "{code}: {sql:?}");
+                    }
+                }
+            });
+        }
+        let kinds = [
+            (
+                "DELETE FROM c WHERE n < 0",
+                "ADD CONSTRAINT new CHECK (n >= 0)",
+                "DROP CONSTRAINT new",
+                "SELECT count(*) FROM c WHERE n < 0",
+            ),
+            (
+                "DELETE FROM c WHERE n IS NULL",
+                "ALTER n SET NOT NULL",
+                "ALTER n DROP NOT NULL",
+                "SELECT count(*) FROM c WHERE n IS NULL",
+            ),
+            (
+                "DELETE FROM c",
+                "ADD CONSTRAINT new FOREIGN KEY (p) REFERENCES p",
+                "DROP CONSTRAINT new",
+                "SELECT count(*) FROM c LEFT JOIN p ON p.id = c.p WHERE p.id IS NULL",
+            ),
+        ];
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for round in 0..90 * common::scale() as usize {
+                let kind = round % 3;
+                let (clean, add, drop, search) = kinds[kind];
+                let _ = run(&mut connection, &[clean]);
+                match run(&mut connection, &[format!("ALTER TABLE c {add}")]) {
+                    Ok(_) => {
+                        for _ in 0..5 {
+                            let rows = run(&mut connection, &[search]).unwrap();
+                            assert_eq!(int(&rows[0][0]), 0, "{add}");
+                        }
+                        added[kind] += 1;
+                        run(&mut connection, &[format!("ALTER TABLE c {drop}")]).unwrap();
+                    }
+                    Err(code) => {
+                        assert!(["23502", "23503", "23514"].contains(&&*code), "{code}");
+                        refused[kind] += 1;
+                    }
+                }
+                // Nothing of it is left.
+                let columns = "SELECT count(*) FROM information_schema.columns
+                               WHERE is_nullable = 'NO' AND table_name = 'c'";
+                let rows = run(&mut connection, &[columns]).unwrap();
+                assert_eq!(int(&rows[0][0]), 1);
+            }
+        }));
+        is_over.store(true, Ordering::Relaxed);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    });
+    println!("added {added:?}, refused {refused:?}");
+    assert!(added.iter().all(|n| *n > 2), "{added:?}");
+}
+
 /// Somebody drops the wrong column, and gets it back from a backup that was made after that.
 #[test]
 fn a_backup_brings_a_dropped_column_back() {

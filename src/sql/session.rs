@@ -21,9 +21,9 @@ use super::error::{SqlError, code};
 use super::expr::Expr;
 use super::insert::{self, NewRow};
 use super::plan::{
-    self, AlterPlan, Change, Conflict, DropKind, DropPlan, IndexPlan, Insert, MAX_CHANGED,
-    NewReference, NewUnique, OnConflict, OutputColumn, Plan, Returning, Select, SelectForUpdate,
-    plan,
+    self, AlterPlan, Change, Conflict, Constraint, DropKind, DropPlan, IndexPlan, Insert,
+    MAX_CHANGED, NewReference, NewUnique, OnConflict, OutputColumn, Plan, Returning, Select,
+    SelectForUpdate, Unchecked, plan,
 };
 use super::value::{Type, Value};
 use super::{Database, ledger_error, read_error, select};
@@ -37,6 +37,8 @@ use unique::{not_unique, values_of};
 
 /// How long an UPDATE or DELETE without BEGIN tries again when others change the same rows.
 const MAX_RETRY: Duration = Duration::from_secs(10);
+/// How often to look at the old rows for a new constraint while others keep altering the table.
+const MAX_CHECKS: usize = 10;
 
 pub(crate) struct Session {
     db: Arc<Database>,
@@ -446,7 +448,8 @@ impl Session {
                     block_in_place(|| self.db.reload_catalog()).map_err(read_error)?;
                     e
                 }
-                Err(e) if self.may_be_old(&e) => {
+                // An ALTER TABLE looks at the newest tables anyway, and changes them itself.
+                Err(e) if self.may_be_old(&e) && !matches!(plan, Plan::Alter(_)) => {
                     let result = block_in_place(|| self.db.reload_catalog());
                     if result.is_err() || self.db.catalog().edition == catalog.edition {
                         return Err(e);
@@ -559,8 +562,17 @@ impl Session {
                     AlterPlan::Table { .. } => "ALTER TABLE",
                     AlterPlan::RenameIndex { .. } => "ALTER INDEX",
                 };
-                self.change_tables(tag, |open, db| open.alter_table(db, alter))
-                    .await?;
+                let mut unchecked = None;
+                let change = |open: &mut Open, db: &Database| {
+                    let (is_changed, left) = open.alter_table(db, alter)?;
+                    unchecked = left;
+                    Ok(is_changed)
+                };
+                self.change_tables(tag, change).await?;
+                if let Some(unchecked) = unchecked {
+                    // It runs other statements.
+                    Box::pin(self.check_old_rows(&unchecked)).await?;
+                }
                 Ok(Outcome::Done(tag))
             }
             Plan::Select(select) => {
@@ -783,7 +795,7 @@ impl Session {
     async fn change_tables(
         &mut self,
         command: &str,
-        change: impl Fn(&mut Open, &Database) -> Result<bool, SqlError>,
+        mut change: impl FnMut(&mut Open, &Database) -> Result<bool, SqlError>,
     ) -> Result<(), SqlError> {
         self.check_writable(command)?;
         let alone = self.transaction.is_none();
@@ -810,6 +822,120 @@ impl Session {
                     self.transaction = (!alone).then(|| Open::new(true));
                 }
                 result => return result.map(|_| ()),
+            }
+        }
+    }
+
+    /// Finds out whether the rows of a table meet its new constraints, which its new rows do already. If not, or if that
+    /// can't be found out, the constraints go away again.
+    async fn check_old_rows(&mut self, unchecked: &Unchecked) -> Result<(), SqlError> {
+        // Nothing is in it. That was a condition.
+        self.transaction = None;
+        let Err(error) = self.look_at_old_rows(unchecked).await else {
+            return Ok(());
+        };
+        let new = unchecked.constraints.iter().filter(|(_, is_new)| *is_new);
+        let new: Vec<_> = new.map(|(constraint, _)| constraint.clone()).collect();
+        match self.settle(unchecked.table, None, &new, false).await {
+            Ok(_) => Err(error),
+            Err(_) => Err(error.hint(
+                "The new constraint is still there for new rows. Drop it, or check the old ones again with \
+                 VALIDATE CONSTRAINT or SET NOT NULL.",
+            )),
+        }
+    }
+
+    async fn look_at_old_rows(&mut self, unchecked: &Unchecked) -> Result<(), SqlError> {
+        for _ in 0..MAX_CHECKS {
+            let table = self.newest(unchecked.table)?.ok_or_else(tables_changed)?;
+            // Whoever began before the constraint was there may still write rows that break it, or delete what they
+            // refer to. Whoever comes later is refused.
+            block_in_place(|| self.db.ledger.wait_for_holds()).map_err(read_error)?;
+            let mut result = Ok(());
+            for (constraint, _) in &unchecked.constraints {
+                let is_valid = constraint.is_valid(&table).ok_or_else(tables_changed)?;
+                let search = constraint.search(&table, &self.db.catalog());
+                if let (false, Some(search)) = (is_valid, search) {
+                    result = match self.finds_a_row(&search).await {
+                        Ok(false) => continue,
+                        Ok(true) => Err(constraint.broken(&table)),
+                        Err(e) => Err(e),
+                    };
+                    break;
+                }
+            }
+            // If somebody has altered the table meanwhile, this says nothing.
+            let newest = self.newest(unchecked.table)?;
+            if newest.is_none_or(|newest| newest.version != table.version) {
+                continue;
+            }
+            result?;
+            let constraints = unchecked.constraints.iter().map(|(c, _)| c.clone());
+            let constraints: Vec<_> = constraints.collect();
+            let version = Some(table.version);
+            if self
+                .settle(table.number, version, &constraints, true)
+                .await?
+            {
+                return Ok(());
+            }
+        }
+        Err(tables_changed())
+    }
+
+    /// A table as it is now.
+    fn newest(&self, number: TableNumber) -> Result<Option<Arc<Table>>, SqlError> {
+        if self.db.has_other_nodes {
+            block_in_place(|| self.db.reload_catalog()).map_err(read_error)?;
+        }
+        Ok(self.db.catalog().table_with(number).cloned())
+    }
+
+    async fn finds_a_row(&mut self, sql: &str) -> Result<bool, SqlError> {
+        let search = self.prepare(sql, &[])?;
+        match self.run(&search, &[]).await? {
+            Outcome::Rows { rows, .. } => Ok(!rows.is_empty()),
+            _ => unreachable!("it is a SELECT"),
+        }
+    }
+
+    /// Makes constraints valid, or drops them. Returns `false` if the table has another version than this one.
+    async fn settle(
+        &mut self,
+        number: TableNumber,
+        version: Option<TableVersion>,
+        constraints: &[Constraint],
+        is_met: bool,
+    ) -> Result<bool, SqlError> {
+        let started = Instant::now();
+        loop {
+            if self.db.has_other_nodes {
+                block_in_place(|| self.db.reload_catalog()).map_err(read_error)?;
+            }
+            let catalog = self.db.catalog();
+            let Some(table) = catalog.table_with(number) else {
+                return Ok(version.is_none());
+            };
+            if version.is_some_and(|version| version != table.version) {
+                return Ok(false);
+            }
+            let mut new = Table::clone(table);
+            for constraint in constraints {
+                constraint.settle(&mut new, is_met);
+            }
+            let mut change = Pending::default();
+            if new.encode() != table.encode() {
+                let new = (new.name.as_str().into(), new.encode());
+                change.redefined.insert(number, new);
+            }
+            let mut open = Open::new(true);
+            if !open.change_tables(&self.db, &catalog, change)? {
+                return Ok(true);
+            }
+            self.transaction = Some(open);
+            match self.commit().await {
+                Err(e) if can_try_again(&e, started) => {}
+                result => return result.map(|_| true),
             }
         }
     }
@@ -1258,7 +1384,13 @@ impl Open {
     }
 
     /// Adds the writes that alter a table. Returns `false` if nothing changes.
-    fn alter_table(&mut self, db: &Database, alter: &AlterPlan) -> Result<bool, SqlError> {
+    ///
+    /// It can also return constraints that the old rows have to be checked for after the commit.
+    fn alter_table(
+        &mut self,
+        db: &Database,
+        alter: &AlterPlan,
+    ) -> Result<(bool, Option<Unchecked>), SqlError> {
         let (AlterPlan::Table { name, .. } | AlterPlan::RenameIndex { name, .. }) = alter;
         if self.creates(name) {
             let what = format!("altering \"{name}\" in the transaction that creates it");
@@ -1266,10 +1398,20 @@ impl Open {
         }
         let catalog = self.own.catalog(db);
         let now = self.started_at.clone();
-        match alter.resolve(&catalog, &|name| self.creates(name), &now)? {
-            Some(change) => self.change_tables(db, &catalog, change),
-            None => Ok(false),
+        let new = alter.resolve(&catalog, &|name| self.creates(name), &now)?;
+        let Some((change, unchecked)) = new else {
+            return Ok((false, None));
+        };
+        let unchecked = (!unchecked.constraints.is_empty()).then_some(unchecked);
+        if unchecked.is_some() && !(self.implicit && self.writes.is_empty()) {
+            let what = "checking old rows for a constraint in a transaction";
+            return Err(SqlError::unsupported(what).hint(
+                "Run it without BEGIN. Or add the constraint with NOT VALID here, and use VALIDATE CONSTRAINT after \
+                 the COMMIT.",
+            ));
         }
+        let is_changed = self.change_tables(db, &catalog, change)?;
+        Ok((is_changed, unchecked))
     }
 
     /// See [`Session::check_not_altered`].

@@ -151,6 +151,7 @@ impl NewReference {
             name: self.name.clone(),
             columns,
             table: other.name.clone(),
+            is_valid: true,
         })
     }
 }

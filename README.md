@@ -283,7 +283,7 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
   - Inside `BEGIN`, a new table can take the place of the old one with the same name. A table can't be dropped by the
     transaction that has created it, or that has created an index or a foreign key for it.
   - With `CASCADE`, tables that refer to the dropped one stay, and lose their foreign key.
-- **`ALTER TABLE`** takes as long for a huge table as for an empty one, because no row is written again. It waits for nobody, happens on
+- **`ALTER TABLE`** takes as long for a huge table as for an empty one, except for new constraints, because no row is written again. It waits for nobody, happens on
   all shards at the same moment, and can have several changes, or several of them inside `BEGIN`:
   - `ADD COLUMN`, also with `DEFAULT`, `CHECK` and `REFERENCES`. The rows that are there have the default, and `now()` is the
     time of the `ALTER TABLE` for them. `NOT NULL` needs a default, and `uuidv7()` can only become the default afterwards.
@@ -293,7 +293,13 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
   - `ALTER COLUMN … TYPE` for types that have all values of the old one: from `smallint` to `integer` to `bigint`, a longer
     `varchar` or `text`, and a `numeric` with more digits before the point, or without a limit.
   - `DROP CONSTRAINT`, but not for the primary key.
-  - New constraints for columns that are there already don't exist yet: `ADD CONSTRAINT`, `SET NOT NULL`, and `ADD COLUMN … UNIQUE`.
+  - `ADD CONSTRAINT` with `CHECK` or `FOREIGN KEY`, and `SET NOT NULL`. These have to read the whole table, while others go on
+    writing. The constraint holds for new rows from the start, and goes away again if an old row breaks it.
+    - They need an `ALTER TABLE` without `BEGIN` and without other kinds of changes. With `NOT VALID`, a constraint is only for
+      new rows, and can be added in a transaction. `VALIDATE CONSTRAINT` checks the old rows later.
+    - If the server stops in between, the constraint stays as `NOT VALID`. Run `VALIDATE CONSTRAINT`, or `SET NOT NULL` again.
+    - For a foreign key, neither table can have more than 5 million rows, the limit for a join. Without a check it can.
+  - `ADD UNIQUE`, `ADD COLUMN … UNIQUE` and `ADD CONSTRAINT … USING INDEX` don't exist yet.
   - A transaction can't use the rows of a table any more once it has altered it, and can't alter a table whose rows it
     has changed. Other transactions that have changed rows of the table and aren't done yet fail at the `COMMIT` with
     the error 40001, as with `DROP TABLE`.

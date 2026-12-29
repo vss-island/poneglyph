@@ -211,6 +211,7 @@ pub(super) fn plan_column(def: &ast::ColumnDef) -> Result<NewColumn<'_>, SqlErro
             ty,
             limit,
             not_null: false,
+            may_have_nulls: false,
             default: None,
             missing: None,
         },

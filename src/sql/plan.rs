@@ -11,7 +11,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sqlparser::ast::{self, Statement as Sql};
 
-pub(crate) use alter::AlterPlan;
+pub(crate) use alter::{AlterPlan, Constraint, Unchecked};
 use alter::{plan_alter_index, plan_alter_table};
 pub(crate) use check::check_condition;
 use create_table::plan_create_table;

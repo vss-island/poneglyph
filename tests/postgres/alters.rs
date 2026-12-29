@@ -121,6 +121,27 @@ fn alter(rng: &mut Rng) -> String {
     if let Some(rename) = rename {
         return format!("ALTER TABLE {table} {rename}");
     }
+    if rng.one_in(3) {
+        let column = column(rng);
+        let name = match rng.one_in(2) {
+            true => format!("CONSTRAINT {} ", constraint(rng, table)),
+            false => String::new(),
+        };
+        let unchecked = rng.pick(&["", "", " NOT VALID"]);
+        let change = match rng.below(8) {
+            0 | 1 => format!("ALTER {column} SET NOT NULL"),
+            2..=4 => {
+                let condition = condition(rng, table, column);
+                format!("ADD {name}CHECK ({condition}){unchecked}")
+            }
+            5 | 6 => {
+                let other = rng.pick(&TABLES);
+                format!("ADD {name}FOREIGN KEY ({column}) REFERENCES {other}{unchecked}")
+            }
+            _ => format!("VALIDATE CONSTRAINT {}", constraint(rng, table)),
+        };
+        return format!("ALTER TABLE {table} {change}");
+    }
     let count = 1 + rng.below(3) / 2 * (1 + rng.below(2));
     let changes = (0..count).map(|_| {
         let name = column(rng);
@@ -263,6 +284,10 @@ async fn altered_tables_are_like_those_of_postgres() {
                     (Err(a), Err(b)) => is_mistake(a) && is_mistake(b),
                     // A new column can't break its CHECK in a table without rows, but Poneglyph doesn't look.
                     (Err(code), Ok(_)) if code == "23514" => is_change && sql.contains("CHECK"),
+                    // Poneglyph can look at a foreign key again that isn't valid yet.
+                    (Err(code), Ok(_)) if code == "23503" => {
+                        !is_change && !sql.starts_with("DELETE")
+                    }
                     (Err(code), Ok(_)) => is_early && code.starts_with("22"),
                     // Postgres computes constants also if it finds no row to put them into.
                     (Ok(_), Err(code)) => sql.starts_with("UPDATE") && code.starts_with("22"),

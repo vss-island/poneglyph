@@ -75,8 +75,42 @@ impl Ask for Tables {
     fn from_answer(answer: Answer) -> Option<Self::Answer> {
         match answer {
             Answer::Tables(tables) => Some(tables),
-            Answer::Scan(_) => None,
+            Answer::Scan(_) | Answer::HoldsHaveEnded => None,
         }
+    }
+}
+
+/// Not really a question: the answer comes once all transactions of other shards have ended that the shard held
+/// something for when this arrived.
+///
+/// If all shards have answered, that goes for those that they coordinate too, because each of these is held on another
+/// shard before it can be made. So after a change of a table, whoever knew only the old one is done then. Those that
+/// were held nowhere else yet will be refused.
+pub(crate) struct HoldsHaveEnded;
+
+impl Ask for HoldsHaveEnded {
+    type Answer = ();
+
+    fn scope(&self) -> Scope {
+        Scope::All
+    }
+
+    fn read(
+        self,
+        on_answer: impl FnOnce(Result<Self::Answer, ReadFailure>) + Send + 'static,
+    ) -> ReadFn {
+        Box::new(move |state, _| {
+            on_answer(state.map(drop).map_err(ReadFailure::Stopped));
+            None
+        })
+    }
+
+    fn into_question(self) -> Question {
+        Question::HoldsHaveEnded
+    }
+
+    fn from_answer(answer: Answer) -> Option<Self::Answer> {
+        matches!(answer, Answer::HoldsHaveEnded).then_some(())
     }
 }
 
@@ -102,7 +136,7 @@ impl Ask for Arc<Scan> {
     fn from_answer(answer: Answer) -> Option<Self::Answer> {
         match answer {
             Answer::Scan(part) => Some(part),
-            Answer::Tables(_) => None,
+            Answer::Tables(_) | Answer::HoldsHaveEnded => None,
         }
     }
 }
@@ -132,6 +166,7 @@ fn go_on(
 pub(crate) enum Question {
     Tables(Option<Time>),
     Scan(Arc<Scan>),
+    HoldsHaveEnded,
 }
 
 /// Each variant answers the question with the same name.
@@ -139,6 +174,7 @@ pub(crate) enum Question {
 pub(crate) enum Answer {
     Tables(Vec<Table>),
     Scan(Result<PartResult, SqlError>),
+    HoldsHaveEnded,
 }
 
 #[cfg(test)]

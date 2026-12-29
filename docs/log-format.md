@@ -179,7 +179,7 @@ of the key decide it. If that is a single UUID, the place is its last two bytes,
 random in a UUIDv7. The first ones are a timestamp. Otherwise it is the lowest 16 bits of the checksum of these columns, in the form that they have in
 a key. This rule can't change once a table exists.
 
-A definition holds these values: 2, 3, 4 or 7 (its version), the number of columns, the columns, the number of
+A definition holds these values: 2, 3, 4, 7 or 8 (its version), the number of columns, the columns, the number of
 columns in the primary key, their positions from 0, the number of columns that decide the place, and their
 positions. A column is:
 
@@ -207,6 +207,10 @@ row. Its key and its place are made from the values.
 
 Version 7 is for tables that got columns by `ALTER TABLE`. It has all that version 4 has, and then two values for each column: whether
 rows can lack it, and the value that it has in those, or null. A column that was dropped has a zero byte and `dropped` as its name.
+
+Version 8 is for tables with a constraint that the old rows may break, because nobody has checked them yet. New rows have to meet
+it. It has all that version 7 has, and then a boolean for each column, for each check and for each foreign key, which is true
+if it is such a constraint. For a column, that is its "not null". Once all are checked, the table gets one of the other versions again.
 
 A definition with version 1 is from before there were sorted keys. It ends after the primary key. The keys of
 such a table hold values in the form of the first table above, where numerics have no zeros at the end. The

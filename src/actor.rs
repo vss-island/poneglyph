@@ -26,7 +26,7 @@ use crate::cluster::wire::{Frame, ReadError, Request, Response, Whereabouts};
 use crate::log::LogPosition;
 use crate::numbers::{Epoch, ShardCount, Time};
 use crate::pace::Pace;
-use crate::question::{Answer, Ask, Question, ReadFailure, Tables};
+use crate::question::{Answer, Ask, HoldsHaveEnded, Question, ReadFailure, Tables};
 use crate::replica::{Change, Members, Remedy};
 use crate::shard::{CommitResult, Input, Output, PeerMessage, READING_TIME, Shard, is_too_large};
 use crate::storage::{Storage, StorageError};
@@ -353,6 +353,9 @@ impl Places {
             },
             Request::Read(Question::Tables(until)) => {
                 respond_to(Tables { until }, Answer::Tables, responder)
+            }
+            Request::Read(Question::HoldsHaveEnded) => {
+                respond_to(HoldsHaveEnded, |()| Answer::HoldsHaveEnded, responder)
             }
             Request::Read(Question::Scan(scan)) => respond_to(scan, Answer::Scan, responder),
             Request::Clock => {

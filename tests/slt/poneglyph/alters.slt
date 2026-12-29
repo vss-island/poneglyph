@@ -32,17 +32,15 @@ ALTER TABLE t DROP CONSTRAINT t_pkey
 statement error (0A000)
 ALTER TABLE t RENAME CONSTRAINT t_pkey TO key
 
+# This would have to be undone together with the others.
 statement error (0A000)
-ALTER TABLE t ALTER a SET NOT NULL
+ALTER TABLE t ALTER a SET NOT NULL, ALTER a SET DEFAULT 1
 
 statement error (0A000)
-ALTER TABLE t ADD CHECK (a > 0)
+ALTER TABLE t ADD CHECK (a > 0), ADD c int
 
 statement error (0A000)
 ALTER TABLE t ADD CONSTRAINT u UNIQUE (a)
-
-statement error (0A000)
-ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES t
 
 statement error (0A000)
 ALTER TABLE t ALTER a TYPE smallint
@@ -75,6 +73,46 @@ query IITT
 SELECT * FROM t
 ----
 10 1 x 1.00
+
+# The old rows can't be checked before the change is committed.
+statement ok
+BEGIN
+
+statement error (0A000)
+ALTER TABLE t ADD CHECK (a > 0)
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ADD CONSTRAINT small CHECK (a < 0) NOT VALID
+
+statement error (0A000)
+ALTER TABLE t VALIDATE CONSTRAINT small
+
+statement ok
+ROLLBACK
+
+statement ok
+CREATE TABLE other (id int PRIMARY KEY)
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES other NOT VALID
+
+statement error (0A000)
+DELETE FROM other
+
+statement ok
+ROLLBACK
+
+statement ok
+DROP TABLE other
 
 # The table can only be used once the change is committed.
 statement ok
@@ -248,3 +286,25 @@ ALTER TABLE t ADD c int
 
 statement ok
 ROLLBACK
+
+# If an UPDATE changes one foreign key, it checks the others of the row too, even if they aren't valid yet.
+statement ok
+CREATE TABLE nodes (id int PRIMARY KEY, up int, down int REFERENCES nodes, n int)
+
+statement ok
+INSERT INTO nodes VALUES (1, 9, NULL, 0)
+
+statement ok
+ALTER TABLE nodes ADD FOREIGN KEY (up) REFERENCES nodes NOT VALID
+
+statement ok
+UPDATE nodes SET n = 1
+
+statement error (23503)
+UPDATE nodes SET down = 1
+
+statement ok
+UPDATE nodes SET down = 1, up = 1
+
+statement ok
+ALTER TABLE nodes VALIDATE CONSTRAINT nodes_up_fkey
