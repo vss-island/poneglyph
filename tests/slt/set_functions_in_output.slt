@@ -393,3 +393,19 @@ SELECT id FROM entries LIMIT generate_series(1, 2)
 
 statement error (0A000)
 INSERT INTO entries (id) VALUES (generate_series(100, 101)) RETURNING generate_series(1, 2)
+
+# Only the rows that are needed are made, and the largest numbers are fine
+
+query ?
+SELECT generate_series(1, 9223372036854775807) LIMIT 2
+----
+1
+2
+
+query ?
+SELECT generate_series((-9223372036854775807)::bigint, 9223372036854775807, 4611686018427387904)
+----
+-9223372036854775807
+-4611686018427387903
+1
+4611686018427387905

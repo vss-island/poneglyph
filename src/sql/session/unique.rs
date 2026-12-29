@@ -315,7 +315,7 @@ impl Open {
             }
             return self.insert_missing(table, row, None);
         }
-        let source = Source::Row(table.clone(), row.values.clone());
+        let source = Source::Row(table.clone(), row.values.as_slice().into());
         self.insert_row(row.key.clone(), row.stored.clone(), source)
     }
 
@@ -397,7 +397,11 @@ impl Open {
         );
         let nothing = OwnRows::default();
         if let Some(row) = select::rows_with_keys(db, table, keys, &nothing)?.first() {
-            return Err(row_exists(&insert::describe_key(table, row)));
+            let error = match self.expects_free.contains_key(&table.row_key(row)) {
+                true => row_changed,
+                false => row_exists,
+            };
+            return Err(error(&insert::describe_key(table, row)));
         }
         for (index, unique) in table.uniques() {
             let entries = rows.iter().filter_map(|(old, new)| {
@@ -416,6 +420,10 @@ impl Open {
                 let is_taken = there
                     .get(key)
                     .is_some_and(|(row, _)| self.own.get(&row_key(table, row)).is_none());
+                // `ON CONFLICT` hasn't found it, so somebody else was faster. It will the next time.
+                if holders <= 1 && is_taken && self.expects_free.contains_key(key) {
+                    return Err(row_changed(&describe(unique, entry)));
+                }
                 if holders > 1 || is_taken {
                     return Err(not_unique(&unique.name, &describe(unique, entry)));
                 }
@@ -436,6 +444,10 @@ impl Open {
             let Some(other) = catalog.table(&reference.table) else {
                 continue;
             };
+            // Only the commit knows which rows `ON CONFLICT DO NOTHING` has inserted there.
+            if self.written.contains(&other.number) {
+                continue;
+            }
             let mut wanted = BTreeMap::new();
             for (old, new) in rows {
                 let old = old.as_ref();
@@ -560,7 +572,7 @@ impl Session {
                 }
             };
             open.writes.writes.push(guard);
-            open.sources.push(Source::Row(table.clone(), row));
+            open.sources.push(Source::Row(table.clone(), row.into()));
             open.writes.must_be_new.insert(open.writes.len());
             open.writes.writes.push(Write::InsertRow {
                 key: entry_key,

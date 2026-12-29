@@ -1451,3 +1451,67 @@ fn a_constraint_is_known_by_its_index_and_not_by_its_name() {
         }
     }
 }
+
+/// In Postgres, nobody else could change these rows after the `UPDATE`.
+#[test]
+fn what_was_read_after_a_savepoint_is_still_so_after_going_back() {
+    let mut client = Client::new();
+    let mut other = client.other();
+    for (read, expected) in [
+        ("SELECT n FROM t WHERE id = 1", Err("40001".into())),
+        (
+            "UPDATE t SET n = n WHERE id = 1 RETURNING n",
+            Err("40001".into()),
+        ),
+        // Nobody has seen anything, so both additions count.
+        ("UPDATE t SET n = n + 5 WHERE id = 2", Ok("COMMIT".into())),
+        ("SELECT nope", Ok("COMMIT".into())),
+    ] {
+        client.ok("UPDATE t SET n = 10; BEGIN; UPDATE t SET n = n + 1 WHERE id = 1; SAVEPOINT a");
+        // Also after going back twice, and to an earlier savepoint than the last one.
+        client.ok("SAVEPOINT b");
+        let _ = client.run(read);
+        client.ok("ROLLBACK TO b; ROLLBACK TO b; ROLLBACK TO a");
+        other.ok("UPDATE t SET n = n + 100 WHERE id = 1");
+        assert_eq!(client.run("COMMIT"), expected, "{read}");
+        let n = if expected.is_ok() { "111" } else { "110" };
+        assert_eq!(client.ok("SELECT n FROM t WHERE id = 1"), n, "{read}");
+    }
+}
+
+/// If `ON CONFLICT` found nothing, but somebody else was faster, it helps to run the transaction again. The check after
+/// a savepoint has to say so too.
+#[test]
+fn a_race_that_on_conflict_loses_can_be_run_again() {
+    let mut client = Client::new();
+    let mut other = client.other();
+    client.ok("CREATE TABLE u (id int PRIMARY KEY, n int UNIQUE)");
+    for (on, taken) in [("n", "(8, 1)"), ("id", "(1, 9)")] {
+        let insert = format!("INSERT INTO u VALUES (1, 1) ON CONFLICT ({on})");
+        client.ok(&format!("BEGIN; SAVEPOINT a; {insert} DO NOTHING"));
+        other.ok(&format!("INSERT INTO u VALUES {taken}"));
+        let update = format!("{insert} DO UPDATE SET n = u.n");
+        assert_eq!(client.run(&update), Err("40001".into()), "{on}");
+        // An INSERT that expects the row to be new isn't right the next time either.
+        client.ok("ROLLBACK TO a");
+        let insert = "INSERT INTO u VALUES (1, 1)";
+        assert_eq!(client.run(insert), Err("23505".into()), "{on}");
+        client.ok("ROLLBACK; DELETE FROM u");
+    }
+}
+
+/// There can be thousands of savepoints, and a row can have hundreds of kilobytes.
+#[test]
+fn savepoints_share_the_values_of_rows() {
+    let mut client = Client::new();
+    client.ok("BEGIN; INSERT INTO t VALUES (4, 40); UPDATE t SET n = 0; SAVEPOINT a");
+    let open = client.open();
+    let saved = &open.savepoints[0].1;
+    assert_eq!(open.sources.len(), 4);
+    for (source, saved) in open.sources.iter().zip(&saved.sources) {
+        let (Source::Row(_, values), Source::Row(_, saved)) = (source, saved) else {
+            panic!("these are rows");
+        };
+        assert!(Arc::ptr_eq(values, saved));
+    }
+}

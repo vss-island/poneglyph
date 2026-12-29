@@ -259,8 +259,10 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
   `INSERT` and `UPDATE` looks at once whether a key or a `UNIQUE` value is taken and whether the row that a `REFERENCES`
   asks for is there. So an application can catch that error, go back and do something else. The `COMMIT` checks it again,
   because others can be faster.
-  - That is one more read per statement. Savepoints also keep a copy of what the transaction has written, up to 200,000
-    rows for all of them together. `RELEASE` those that aren't needed any more.
+  - That is one more read per statement. Each savepoint also makes a list of all rows that the transaction has written
+    so far, and together these can have about 70,000 to 100,000 rows. `RELEASE` those that aren't needed any more.
+  - So a savepoint for each row gets slow in a long transaction: 1,000 rows take well under a second more, but 10,000
+    rows take about half a minute. `COMMIT` now and then, or use `ON CONFLICT` instead.
 - **Joins** can be inner, left, right, full or cross joins, with `ON`, `USING` or commas. All tables are
   read as of the same instant. If a join asks for the first columns of a primary key or an index, only the rows with
   those values are read. So follow ids where you can:

@@ -48,7 +48,7 @@ pub(crate) struct Session {
 }
 
 /// How many rows and other things the savepoints of a transaction can keep, all of them together. Each takes some 100
-/// bytes, and values are not copied.
+/// bytes. The values in the rows can be long, so savepoints share them.
 const MAX_SAVED: usize = 200_000;
 
 /// A transaction that has not ended.
@@ -90,7 +90,7 @@ type KnownTable = (TableNumber, TableVersion);
 #[derive(Clone)]
 enum Source {
     /// A row, with the values of all its columns.
-    Row(Arc<Table>, Vec<Value>),
+    Row(Arc<Table>, Arc<[Value]>),
     /// The name of a new table.
     Table(String),
     /// The same for an index.
@@ -325,7 +325,13 @@ impl Open {
     fn restore(&mut self, name: &str) -> Result<(), SqlError> {
         let index = self.savepoint(name)?;
         self.savepoints.truncate(index + 1);
-        let copy = self.savepoints[index].1.copy();
+        let mut copy = self.savepoints[index].1.copy();
+        // The client may have read rows since that were changed before the savepoint. These have to be what it has seen,
+        // because in Postgres nobody else could change them meanwhile.
+        let is_open = |key: &RowKey| self.own.get(key).is_some_and(|own| own.open.is_some());
+        let mut seen: HashSet<_> = copy.own.open_rows().cloned().collect();
+        seen.retain(|key| !is_open(key));
+        copy.pin(seen);
         let savepoints = std::mem::take(&mut self.savepoints);
         *self = Self { savepoints, ..copy };
         Ok(())
@@ -1219,7 +1225,7 @@ impl Session {
             if open.has_savepoints() && !skips {
                 changed.push((None, values.clone()));
             }
-            let source = Source::Row(insert.table.clone(), values);
+            let source = Source::Row(insert.table.clone(), values.into());
             let own = open.own.get(&key);
             let is_there = match own {
                 Some(own) => own.value.is_some(),
@@ -1239,7 +1245,9 @@ impl Session {
                 .push(Write::InsertRow { key, value: stored });
             open.sources.push(source);
         }
-        block_in_place(|| open.check_now(&self.db, &insert.table, &changed))?;
+        if !changed.is_empty() {
+            block_in_place(|| open.check_now(&self.db, &insert.table, &changed))?;
+        }
         let mut skipped = HashSet::new();
         if alone {
             let receipt = self.commit().await?;
@@ -1541,7 +1549,7 @@ impl Open {
             values[*index] = value;
         }
         let key = table.row_key(&values);
-        let source = Source::Row(table.clone(), values);
+        let source = Source::Row(table.clone(), values.into());
         let row = FixedRow { version, source };
         let row = self.fixed.entry(key).or_insert(row);
         if row.version != version {
@@ -2068,7 +2076,7 @@ impl Open {
         row: &NewRow,
         step: Option<Step>,
     ) -> Result<(), SqlError> {
-        let source = Source::Row(table.clone(), row.values.clone());
+        let source = Source::Row(table.clone(), row.values.as_slice().into());
         let (key, value) = (row.key.clone(), row.stored.clone());
         if self.own.get(&key).is_some() {
             return self.insert_row(key, value, source);
@@ -2148,7 +2156,7 @@ impl Open {
                 let values = table.key.iter().map(|index| old[*index].clone());
                 deleted.push((key.clone(), values.collect()));
             }
-            let mut source = Source::Row(table.clone(), old);
+            let mut source = Source::Row(table.clone(), old.into());
             if let (Some((_, step, number)), Some(work)) = (step, work) {
                 let change = NewChange {
                     value: &value,
@@ -2173,7 +2181,7 @@ impl Open {
         // Only now are all keys free that this statement gives up.
         for new in moved {
             let (key, value) = (table.row_key(&new), encode_row(&new));
-            self.insert_row(key, value, Source::Row(table.clone(), new))?;
+            self.insert_row(key, value, Source::Row(table.clone(), new.into()))?;
         }
         self.check_deleted(db, table, deleted)
     }

@@ -493,6 +493,12 @@ impl OwnRows {
         self.rows.get(key)
     }
 
+    /// The rows with an [`OwnRow::open`].
+    pub fn open_rows(&self) -> impl Iterator<Item = &RowKey> {
+        let open = self.rows.iter().filter(|(_, row)| row.open.is_some());
+        open.map(|(key, _)| key)
+    }
+
     /// About how much there is to read, or more.
     pub fn bytes(&self) -> usize {
         self.bytes

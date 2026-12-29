@@ -4,7 +4,7 @@ use super::*;
 use crate::sql::plan::{Computed, SetFunction, Source};
 
 /// The most numbers that `generate_series` counts, because nothing can stop it.
-const MAX_SERIES: i128 = 10_000_000;
+const MAX_SERIES: usize = 10_000_000;
 
 /// Adds the rows to the part until it has enough.
 pub(super) fn run<S: Deref<Target = Select>>(
@@ -44,6 +44,7 @@ pub(super) fn run<S: Deref<Target = Select>>(
     let sets: Vec<_> = sets?;
     let count = sets.iter().map(Items::len).max().unwrap_or(0);
     for index in 0..count {
+        check_series(index)?;
         let row = |i: usize| match sets.get(i) {
             Some(items) => items.get(index),
             None => Value::Int(index as i64 + 1),
@@ -54,6 +55,15 @@ pub(super) fn run<S: Deref<Target = Select>>(
         }
     }
     Ok(())
+}
+
+/// Must be called before each row that functions return.
+pub(super) fn check_series(index: usize) -> Result<(), SqlError> {
+    if index < MAX_SERIES {
+        return Ok(());
+    }
+    let message = format!("generate_series can't return more than {MAX_SERIES} numbers");
+    Err(SqlError::new(code::TOO_LARGE, message))
 }
 
 /// What a function returns.
@@ -77,11 +87,8 @@ impl<'a> Items<'a> {
                 // The sign is lost if there is less than one step.
                 let is_empty = distance != 0 && (distance < 0) != (*step < 0);
                 let count = if is_empty { 0 } else { steps + 1 };
-                if count > MAX_SERIES {
-                    let message =
-                        format!("generate_series can't return more than {MAX_SERIES} numbers");
-                    return Err(SqlError::new(code::TOO_LARGE, message));
-                }
+                // Nobody gets further than to the one that is too many, but a LIMIT can come before that.
+                let count = count.min(MAX_SERIES as i128 + 1);
                 Self::Numbers(*first, *step, count as usize)
             }
             // One of the arguments is null, or there is never anything.
@@ -101,7 +108,8 @@ impl<'a> Items<'a> {
         match self {
             Self::List(items) => items.get(index).cloned().unwrap_or(Value::Null),
             Self::Numbers(first, step, count) if index < *count => {
-                Value::Int(first + step * index as i64)
+                // The product can be too large for the type, but the sum isn't, so this comes out right.
+                Value::Int(first.wrapping_add(step.wrapping_mul(index as i64)))
             }
             Self::Numbers(..) => Value::Null,
         }

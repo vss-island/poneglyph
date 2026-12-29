@@ -332,3 +332,38 @@ SELECT * FROM s ORDER BY id
 2 2 2
 3 3 NULL
 12 0 12
+
+# Which rows DO NOTHING inserts is only known at the COMMIT, so nothing can say before that that one is missing
+
+statement ok
+CREATE TABLE parent (id int PRIMARY KEY)
+
+statement ok
+CREATE TABLE child (id int PRIMARY KEY, parent int REFERENCES parent)
+
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT a
+
+statement ok
+INSERT INTO parent VALUES (1), (2) ON CONFLICT DO NOTHING
+
+statement ok
+INSERT INTO child VALUES (1, 1), (2, 2)
+
+statement ok
+UPDATE child SET parent = 2 WHERE id = 1
+
+statement ok
+RELEASE a
+
+statement ok
+COMMIT
+
+query ?
+SELECT * FROM child ORDER BY id
+----
+1 2
+2 2

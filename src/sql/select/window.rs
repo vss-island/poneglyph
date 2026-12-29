@@ -9,7 +9,7 @@ use std::ops::Range;
 
 use bigdecimal::num_bigint::Sign;
 
-use super::computed::Items;
+use super::computed::{Items, check_series};
 use super::*;
 use crate::sql::bind::{Bound, Frame, Units, Window, WindowCall, WindowFunction, WindowOrder};
 use crate::sql::plan::Windowed;
@@ -59,6 +59,7 @@ pub(super) fn run(
         let sets = sets.collect::<Result<Vec<_>, _>>()?;
         let count = sets.iter().map(Items::len).max().unwrap_or(1);
         for item in 0..count {
+            check_series(item)?;
             let column = |index: usize| match index {
                 _ if index >= first_column => rows[row][index - first_column].clone(),
                 _ if index >= first_set => sets[index - first_set].get(item),
