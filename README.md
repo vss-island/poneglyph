@@ -414,6 +414,7 @@ catalog (`src/sql/testing.rs`), so most of them need no database.
 | Tests | What they do |
 | --- | --- |
 | `src/sim.rs` | Stops the shards inside random disk operations, then loses or damages whatever was not synced. Compares balances, entries and stores with the payments that were sent |
+| `src/sim/attempts.rs`, `src/sim/contention.rs` | Single cases that are hard to hit at random, such as late questions about old attempts, and many transactions that want the same keys |
 | `src/sim/network.rs` | Also loses, repeats and reorders the messages between shards, and restarts single shards while the others carry on |
 | `src/sim/rows.rs` | Moves amounts between rows on such a network, which must keep their sum, also for those who read in the meantime |
 | `src/sim/copies.rs` | Keeps three copies of each shard, on machines that crash, get cut off or are lost for good. No confirmed transaction may get lost, and a leader that was replaced must not say anything. Copies also come and go, on five machines, and files get damaged |
