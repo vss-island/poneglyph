@@ -10,7 +10,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 
 use super::node_file::{LogEnd, Start};
-use crate::numbers::{ShardCount, Time};
+use crate::numbers::{Epoch, ShardCount, Time};
 use crate::question::{Answer, Question};
 use crate::record::Copies;
 use crate::replica::{Change, Members, Progress};
@@ -40,7 +40,7 @@ pub(super) struct Hello {
     pub node: u16,
     pub start: Start,
     /// The shards that only this node has, whether or not they run, and their epochs.
-    pub shards: Vec<(ShardId, u64)>,
+    pub shards: Vec<(ShardId, Epoch)>,
     /// Which nodes have the copies of which shards, as far as the node knows.
     pub copies: Vec<(ShardId, Members)>,
     /// The sender's wall clock.
@@ -68,11 +68,11 @@ impl Refusal {
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum Frame {
     /// These shards run on the sender's node, with these epochs.
-    Running(Vec<(ShardId, u64)>),
+    Running(Vec<(ShardId, Epoch)>),
     /// Which nodes have the copies of these shards, as far as the sender knows.
     Members(Vec<(ShardId, Members)>),
     /// The sender has given these shards to the other node, which should take them.
-    Given(Vec<(ShardId, u64)>),
+    Given(Vec<(ShardId, Epoch)>),
     /// A shard of the sender's node has stopped.
     Stopped(ShardId),
     /// From one shard to another.
@@ -142,7 +142,7 @@ pub(crate) enum MoveResponse {
         len: u64,
     },
     /// The new epoch, and where the log ends.
-    Given(u64, LogEnd),
+    Given(Epoch, LogEnd),
     Failed(String),
 }
 
@@ -164,7 +164,7 @@ pub(crate) enum Response {
 pub(crate) struct Changed {
     pub progress: Progress,
     /// That of the leader.
-    pub term: u64,
+    pub term: Epoch,
     /// Who has the copies now.
     pub members: Members,
 }

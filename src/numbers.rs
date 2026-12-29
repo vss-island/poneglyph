@@ -88,6 +88,25 @@ number! {
     RowPlace(u16)
 }
 
+number! {
+    /// Counts the leaders of a shard. Without copies, it goes up whenever the shard moves to another node.
+    /// With copies, it is the term of Raft. Each frame of a log has the one that it was written in.
+    #[derive(Default)]
+    Epoch(u64)
+}
+
+impl Epoch {
+    /// Before a shard has run anywhere. No frame has it.
+    pub const ZERO: Self = Self(0);
+    /// The one that a shard starts with.
+    pub const FIRST: Self = Self(1);
+
+    /// The one after the shard has moved.
+    pub fn next(self) -> Self {
+        Self(self.0 + 1)
+    }
+}
+
 /// Tests can count nanoseconds.
 #[cfg(test)]
 impl std::ops::Add<u64> for Time {

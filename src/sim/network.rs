@@ -324,7 +324,7 @@ impl Cluster {
             "it answered before the confirmation"
         );
         self.disks[shard].cut(len);
-        self.epochs[shard] += 1;
+        self.epochs[shard] = self.epochs[shard].next();
         self.restart(shard);
         has_records
     }

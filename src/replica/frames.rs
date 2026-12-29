@@ -13,7 +13,7 @@ use super::end::{End, EndFile};
 use super::repair::forget_saved;
 use super::vote::{Members, Vote, VoteFile};
 use crate::log::{FILE_HEADER_LEN, Log, LogIdentity, LogPosition, Replay};
-use crate::numbers::Lsn;
+use crate::numbers::{Epoch, Lsn};
 use crate::record::{Copies, Record};
 use crate::storage::{Storage, StorageError};
 
@@ -32,7 +32,7 @@ pub(super) struct Frames<S> {
     /// Where frame 1 starts, and every [`MARK_EVERY`]-th after it.
     marks: Vec<u64>,
     /// Each term that has a frame, with its first one.
-    terms: Vec<(u64, u64)>,
+    terms: Vec<(Epoch, u64)>,
     count: u64,
     /// How many frames were certainly confirmed when the log was opened.
     confirmed: u64,
@@ -184,7 +184,7 @@ impl<S: Storage> Frames<S> {
         Ok(())
     }
 
-    fn note(&mut self, offset: u64, term: u64) {
+    fn note(&mut self, offset: u64, term: Epoch) {
         if self.count.is_multiple_of(MARK_EVERY) {
             self.marks.push(offset);
         }
@@ -202,8 +202,8 @@ impl<S: Storage> Frames<S> {
         self.confirmed
     }
 
-    pub fn last_term(&self) -> u64 {
-        self.terms.last().map_or(0, |(term, _)| *term)
+    pub fn last_term(&self) -> Epoch {
+        self.terms.last().map_or(Epoch::ZERO, |(term, _)| *term)
     }
 
     pub fn vote(&self) -> Vote {
@@ -260,7 +260,7 @@ impl<S: Storage> Frames<S> {
             let frame = match &entry.data[..] {
                 // Raft begins each term with an entry that has nothing in it.
                 [] => {
-                    own = self.log.leader_frame(entry.term);
+                    own = self.log.leader_frame(Epoch::new(entry.term));
                     &own
                 }
                 frame => frame,
@@ -268,7 +268,7 @@ impl<S: Storage> Frames<S> {
             let offset = self.log.position().offset;
             let mut found = Changes::default();
             self.log.append_frame(frame, &mut found)?;
-            self.note(offset, entry.term);
+            self.note(offset, Epoch::new(entry.term));
             if let Some((_, copies)) = found.changes.pop()
                 && entry.index > self.confirmed_members().since
             {
@@ -331,7 +331,7 @@ impl<S: Storage> Frames<S> {
             offset += data.len() as u64;
             entries.push(Entry {
                 index,
-                term: self.term_of(index),
+                term: self.term_of(index).get(),
                 data,
                 ..Entry::default()
             });
@@ -339,9 +339,11 @@ impl<S: Storage> Frames<S> {
         Ok(entries)
     }
 
-    pub fn term_of(&self, index: u64) -> u64 {
+    pub fn term_of(&self, index: u64) -> Epoch {
         let after = self.terms.partition_point(|(_, first)| *first <= index);
-        after.checked_sub(1).map_or(0, |i| self.terms[i].0)
+        after
+            .checked_sub(1)
+            .map_or(Epoch::ZERO, |i| self.terms[i].0)
     }
 }
 
@@ -352,7 +354,7 @@ impl<S: Storage> raft::Storage for Frames<S> {
         // lost. This copy must not begin a term again that it had frames of.
         let known = self.own_end().max(self.end.end()).term;
         let hard_state = HardState {
-            term: vote.term.max(known),
+            term: vote.term.max(known).get(),
             vote: if vote.term < known { 0 } else { vote.to },
             commit: self.confirmed,
         };
@@ -378,7 +380,7 @@ impl<S: Storage> raft::Storage for Frames<S> {
         if !context.can_async() {
             let entry = |index| Entry {
                 index,
-                term: self.term_of(index),
+                term: self.term_of(index).get(),
                 ..Entry::default()
             };
             return Ok((low..high).map(entry).collect());
@@ -394,7 +396,7 @@ impl<S: Storage> raft::Storage for Frames<S> {
         if index > self.count {
             return Err(raft::Error::Store(raft::StorageError::Unavailable));
         }
-        Ok(self.term_of(index))
+        Ok(self.term_of(index).get())
     }
 
     fn first_index(&self) -> raft::Result<u64> {
@@ -472,7 +474,13 @@ mod tests {
         disk.cut(frames.offset(1).unwrap() as usize);
         let mut frames = open();
         assert_eq!(frames.count(), 0);
-        assert_eq!(frames.lost(), Some(End { term: 1, frames: 2 }));
+        assert_eq!(
+            frames.lost(),
+            Some(End {
+                term: Epoch::FIRST,
+                frames: 2
+            })
+        );
         // Another leader never had them.
         frames.append(&[entry(1, 2)]).unwrap();
         assert_eq!(frames.lost(), None);
@@ -498,7 +506,7 @@ mod tests {
             let mut other = open(&copy, None);
             for frames in [&frames, &reopened] {
                 assert_eq!(frames.last_index().unwrap(), terms.len() as u64);
-                assert_eq!(frames.last_term(), *terms.last().unwrap());
+                assert_eq!(frames.last_term().get(), *terms.last().unwrap());
                 assert_eq!(frames.term(0).unwrap(), 0);
                 for (index, term) in (1..).zip(&terms) {
                     assert_eq!(frames.term(index).unwrap(), *term);

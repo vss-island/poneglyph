@@ -27,6 +27,7 @@ use super::wire::{
     SILENCE, Verdict,
 };
 use crate::actor::{Places, STACK_SIZE, now};
+use crate::numbers::Epoch;
 use crate::replica::{Change, Members};
 use crate::types::{Error, ShardId};
 
@@ -222,8 +223,8 @@ impl Local {
             found.map(|(_, members)| members.clone())
         };
         let is_wrong = |shard: &ShardId| {
-            let is_single = |shards: &[(ShardId, u64)]| shards.iter().any(|(s, _)| s == shard);
-            let is_unknown = |to: u16, members: Members, single: &[(ShardId, u64)]| {
+            let is_single = |shards: &[(ShardId, Epoch)]| shards.iter().any(|(s, _)| s == shard);
+            let is_unknown = |to: u16, members: Members, single: &[(ShardId, Epoch)]| {
                 members.copies.voters.contains(&to) || is_single(single)
             };
             match (find(&own_members, *shard), find(&hello.copies, *shard)) {
@@ -695,7 +696,7 @@ mod tests {
         }
         let alone = |h: &mut Hello| {
             h.copies.clear();
-            h.shards = vec![(ShardId(0), 1)];
+            h.shards = vec![(ShardId(0), Epoch::FIRST)];
         };
         assert!(answer(&local, &hello(&alone)).await.is_err());
         // It should have a copy, but was created without.
@@ -721,7 +722,10 @@ mod tests {
             (&|h| h.node = 3, "node 3 is not in the cluster file"),
             (&|h| h.now = h.now + hour, "clocks of the nodes differ"),
             (&|h| h.now = h.now - hour, "clocks of the nodes differ"),
-            (&|h| h.shards.push((ShardId(2), 1)), "has shard 2"),
+            (
+                &|h| h.shards.push((ShardId(2), Epoch::FIRST)),
+                "has shard 2",
+            ),
         ];
         for (change, expected) in wrong {
             let error = answer(&local, &hello(change)).await.unwrap_err();
@@ -748,12 +752,25 @@ mod tests {
         let keep = oneshot::channel().0;
         local.places.connected(link, outgoing.clone(), keep);
         let shard = ShardId(1);
-        local.places.running_on(link, &outgoing, &[(shard, 5)]);
-        assert_eq!(local.places.conflict(2, &[(shard, 5)]), None);
-        assert_eq!(local.places.conflict(3, &[(shard, 5)]), Some(shard));
-        assert_eq!(local.places.conflict(3, &[(ShardId(0), 1)]), None);
+        local
+            .places
+            .running_on(link, &outgoing, &[(shard, Epoch::new(5))]);
+        assert_eq!(local.places.conflict(2, &[(shard, Epoch::new(5))]), None);
+        assert_eq!(
+            local.places.conflict(3, &[(shard, Epoch::new(5))]),
+            Some(shard)
+        );
+        assert_eq!(
+            local.places.conflict(3, &[(ShardId(0), Epoch::FIRST)]),
+            None
+        );
         // It has moved, and one of them doesn't know that yet.
-        assert_eq!(local.places.conflict(3, &[(shard, 4), (shard, 6)]), None);
+        assert_eq!(
+            local
+                .places
+                .conflict(3, &[(shard, Epoch::new(4)), (shard, Epoch::new(6))]),
+            None
+        );
     }
 
     #[test]
