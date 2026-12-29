@@ -546,6 +546,43 @@ fn a_select_with_much_work_gets_a_thread_of_its_own() {
     }
 }
 
+/// After a restart, a shard doesn't know what needed its rows before. If its clock was ahead of the others, that
+/// must not look like something that came after the deletion.
+#[test]
+fn a_restart_does_not_get_in_the_way_of_deletions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    drop(Database::create(&path, 4).unwrap());
+    // With so little memory, the shards don't read their logs from the beginning.
+    let open = || Arc::new(Database::open_with_memory(&path, 1).unwrap());
+    let run = |session: &mut Session, sql: &str| block_on(session.run_script(sql)).1;
+    let db = open();
+    let mut session = Session::new(db.clone());
+    let sql = "CREATE TABLE items (id int PRIMARY KEY)";
+    assert!(run(&mut session, sql).is_none());
+    let hour = Duration::from_secs(3_600);
+    for id in 0..20 {
+        // Each of these brings the clock of only one shard further ahead.
+        db.ledger
+            .saw(db.ledger.snapshot().unwrap().saturating_add(hour));
+        let sql = format!("INSERT INTO items VALUES ({id})");
+        assert!(run(&mut session, &sql).is_none());
+    }
+    drop((session, db));
+
+    let mut session = Session::new(open());
+    for id in 0..20 {
+        if id == 10 {
+            // This loads the tables again.
+            let sql = "CREATE TABLE more (id int PRIMARY KEY)";
+            assert!(run(&mut session, sql).is_none());
+        }
+        let sql = format!("BEGIN; DELETE FROM items WHERE id = {id}; COMMIT");
+        let error = run(&mut session, &sql);
+        assert!(error.is_none(), "{id}: {error:?}");
+    }
+}
+
 /// Shards can have clocks that are ahead of others. A row that is made after somebody has looked for such rows
 /// must still get a later time, also in a table that is new.
 #[test]
