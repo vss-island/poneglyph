@@ -316,7 +316,7 @@ impl<S: Storage, T> Replica<S, T> {
 
     /// Whether [`Self::run`] has yet to write frames that Raft has. They may change who has the copies, so
     /// this copy must not try to win an election yet.
-    fn is_behind(&self) -> bool {
+    pub(crate) fn is_behind(&self) -> bool {
         !self.raft.raft.raft_log.unstable_entries().is_empty()
     }
 

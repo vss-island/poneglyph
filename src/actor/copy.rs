@@ -246,14 +246,19 @@ fn run<S: Storage>(mut replica: Replica<S, ReplyTo>, inbox: Receiver<Mail>, mut 
     if let Err(e) = handle_mail(&mut replica, &inbox, &mut copy) {
         // Clients see the failure when `replica` and `inbox` are dropped, which is after this.
         copy.follow();
-        // If it is alone, repairing it would throw away what nobody else has.
-        let is_damaged = !matches!(e, StorageError::Io(_));
         let failure = CopyFailure {
             reason: e.to_string(),
-            remedy: (is_damaged && replica.has_others()).then_some(Remedy::Check),
+            remedy: remedy(&e, replica.has_others()),
         };
         copy.places.copy_failed(copy.shard, failure);
     }
+}
+
+/// What can help a copy that has stopped because of this error.
+fn remedy(e: &StorageError, has_others: bool) -> Option<Remedy> {
+    let is_damaged = !matches!(e, StorageError::Io(_));
+    // If it is alone, repairing it would throw away what nobody else has.
+    (is_damaged && has_others).then_some(Remedy::Check)
 }
 
 fn handle_mail<S: Storage>(
@@ -366,6 +371,24 @@ fn handle_mail<S: Storage>(
 mod tests {
     use super::*;
     use std::fs::File;
+
+    #[test]
+    fn only_damaged_copies_with_others_get_repaired() {
+        let damaged = [
+            StorageError::Corrupt("a frame".into()),
+            StorageError::CorruptStore {
+                file: "a file".into(),
+                detail: "a block".into(),
+            },
+        ];
+        for e in damaged {
+            assert_eq!(remedy(&e, true), Some(Remedy::Check));
+            assert_eq!(remedy(&e, false), None);
+        }
+        // A check doesn't help against a full disk.
+        let full = StorageError::Io(std::io::ErrorKind::StorageFull.into());
+        assert_eq!(remedy(&full, true), None);
+    }
 
     #[test]
     fn only_the_newest_leader_counts() {
