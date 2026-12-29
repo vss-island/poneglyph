@@ -1,5 +1,6 @@
 //! Expressions after their names and types have been resolved, and how to compute them.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 
 use bigdecimal::{BigDecimal, RoundingMode, Zero};
@@ -169,6 +170,16 @@ impl Expr {
             }
             Self::Coalesce(list) | Self::Call(_, list) => list.iter().all(|e| e.has_only(f)),
         }
+    }
+
+    /// The columns in this, as often as it names them.
+    pub fn columns(&self) -> Vec<usize> {
+        let columns = RefCell::new(Vec::new());
+        self.has_only(&|index| {
+            columns.borrow_mut().push(index);
+            true
+        });
+        columns.into_inner()
     }
 
     /// Puts in the parameters and the time of the statement.

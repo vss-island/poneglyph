@@ -2,10 +2,10 @@
 
 use std::path::PathBuf;
 
-use sqlparser::ast::Statement as Sql;
+use sqlparser::ast::{Expr as Ast, Statement as Sql};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::keywords::Keyword;
-use sqlparser::parser::Parser;
+use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::{Token, Tokenizer};
 
 use super::Plan;
@@ -81,16 +81,30 @@ pub(crate) fn backup(sql: &str) -> Option<Result<Plan, SqlError>> {
 
 /// Parses SQL text into statements.
 pub(crate) fn parse(sql: &str) -> Result<Vec<Sql>, SqlError> {
+    parse_with(sql, |parser| parser.parse_statements())
+}
+
+/// Parses an expression that is stored by itself.
+pub(super) fn parse_expression(sql: &str) -> Result<Ast, SqlError> {
+    parse_with(sql, |parser| {
+        let expression = parser.parse_expr()?;
+        parser.expect_token(&Token::EOF)?;
+        Ok(expression)
+    })
+}
+
+fn parse_with<T>(
+    sql: &str,
+    read: impl FnOnce(&mut Parser) -> Result<T, ParserError>,
+) -> Result<T, SqlError> {
     let syntax = |message: String| SqlError::new(code::SYNTAX, message);
     let dialect = PostgreSqlDialect {};
     let tokens = Tokenizer::new(&dialect, sql)
         .tokenize_with_location()
         .map_err(|e| syntax(e.to_string()))?;
     check_depth(tokens.iter().map(|t| &t.token))?;
-    Parser::new(&dialect)
-        .with_tokens_with_locations(tokens)
-        .parse_statements()
-        .map_err(|e| syntax(e.to_string().replacen("sql parser error: ", "", 1)))
+    let mut parser = Parser::new(&dialect).with_tokens_with_locations(tokens);
+    read(&mut parser).map_err(|e| syntax(e.to_string().replacen("sql parser error: ", "", 1)))
 }
 
 /// Refuses expressions such as `1+1+1+…` with thousands of terms.

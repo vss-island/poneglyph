@@ -21,6 +21,7 @@ pub(crate) mod code {
     pub const INVALID_PARAMETER: &str = "22023";
     pub const NOT_NULL: &str = "23502";
     pub const UNIQUE: &str = "23505";
+    pub const CHECK: &str = "23514";
     pub const ACTIVE_TRANSACTION: &str = "25001";
     pub const READ_ONLY: &str = "25006";
     pub const FAILED_TRANSACTION: &str = "25P02";
@@ -33,6 +34,7 @@ pub(crate) mod code {
     pub const DUPLICATE_COLUMN: &str = "42701";
     pub const DUPLICATE_ALIAS: &str = "42712";
     pub const DUPLICATE_TABLE: &str = "42P07";
+    pub const DUPLICATE_OBJECT: &str = "42710";
     pub const GROUPING: &str = "42803";
     pub const TYPE_MISMATCH: &str = "42804";
     pub const BAD_TABLE: &str = "42P16";

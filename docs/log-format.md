@@ -153,7 +153,7 @@ of the key decide it. If that is a single UUID, the place is its last two bytes,
 random in a UUIDv7. The first ones are a timestamp. Otherwise it is the lowest 16 bits of the checksum of these columns, in the form that they have in
 a key. This rule can't change once a table exists.
 
-A definition holds these values: 2 (its version), the number of columns, the columns, the number of
+A definition holds these values: 2 or 3 (its version), the number of columns, the columns, the number of
 columns in the primary key, their positions from 0, the number of columns that decide the place, and their
 positions. A column is:
 
@@ -163,6 +163,9 @@ positions. A column is:
 - whether it is "not null"
 - its default as an integer and a value: 0 for none, 1 for the value, 2 for `now()`, 3 for
   `uuidv7()`, 4 for `gen_random_uuid()`
+
+Version 3 is for tables with a `CHECK`. After the rest it has the number of checks, and for each its name and its
+condition as SQL text. They are in the order of their names. Older versions of Poneglyph can't open a database with such a table.
 
 A definition with version 1 is from before there were sorted keys. It ends after the primary key. The keys of
 such a table hold values in the form of the first table above, where numerics have no zeros at the end. The

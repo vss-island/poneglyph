@@ -2,8 +2,9 @@
 
 use std::sync::Arc;
 
-use sqlparser::ast::{self, ColumnOption, Expr as Ast, Statement as Sql, TableConstraint};
+use sqlparser::ast::{self, ColumnOption, Expr as Ast, Ident, Statement as Sql, TableConstraint};
 
+use super::check::plan_checks;
 use super::parse::parse;
 use super::{Plan, unsupported_clause};
 use crate::numbers::TableNumber;
@@ -42,6 +43,7 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
     }
     let mut columns: Vec<Column> = Vec::new();
     let mut keys: Vec<Vec<usize>> = Vec::new();
+    let mut checks: Vec<(Option<&Ident>, &ast::CheckConstraint)> = Vec::new();
     for def in &create.columns {
         let column = name_of(&def.name);
         check_name(&column)?;
@@ -79,14 +81,22 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
                     check_key(key)?;
                     keys.push(vec![columns.len()]);
                 }
+                ColumnOption::Check(check) => {
+                    checks.push((option.name.as_ref().or(check.name.as_ref()), check));
+                }
                 option => return Err(unsupported_constraint(option)),
             }
         }
         columns.push(new);
     }
     for constraint in &create.constraints {
-        let TableConstraint::PrimaryKey(key) = constraint else {
-            return Err(unsupported_constraint(constraint));
+        let key = match constraint {
+            TableConstraint::PrimaryKey(key) => key,
+            TableConstraint::Check(check) => {
+                checks.push((check.name.as_ref(), check));
+                continue;
+            }
+            _ => return Err(unsupported_constraint(constraint)),
         };
         check_key(key)?;
         let mut indexes = Vec::new();
@@ -133,14 +143,21 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
         // So the rows with the same first column are together.
         None => vec![key[0]],
     };
+    let table = Table {
+        number: TableNumber::new(0), // The number is known once the table has been made.
+        name,
+        columns,
+        key,
+        placed_by: Some(placed_by),
+        checks: Vec::new(),
+    };
+    let mut table = Arc::new(table);
+    if !checks.is_empty() {
+        let checks = plan_checks(&table, &checks)?;
+        Arc::make_mut(&mut table).checks = checks;
+    }
     Ok(Plan::CreateTable {
-        table: Arc::new(Table {
-            number: TableNumber::new(0), // The number is known once the table has been made.
-            name,
-            columns,
-            key,
-            placed_by: Some(placed_by),
-        }),
+        table,
         if_not_exists: create.if_not_exists,
     })
 }
@@ -193,7 +210,7 @@ fn plan_partition(e: &Ast, columns: &[Column], key: &[usize]) -> Result<Vec<usiz
     Ok(found)
 }
 
-fn check_name(name: &str) -> Result<(), SqlError> {
+pub(super) fn check_name(name: &str) -> Result<(), SqlError> {
     if name.is_empty() || name.len() > 63 || name.contains('\0') {
         let message = format!("the name \"{name}\" must have 1 to 63 bytes");
         return Err(SqlError::new("42622", message));
@@ -214,9 +231,9 @@ fn check_key(key: &ast::PrimaryKeyConstraint) -> Result<(), SqlError> {
     }
 }
 
-fn unsupported_constraint(constraint: &impl std::fmt::Display) -> SqlError {
+pub(super) fn unsupported_constraint(constraint: &impl std::fmt::Display) -> SqlError {
     SqlError::unsupported(format!("the constraint {constraint}"))
-        .hint("The constraints are PRIMARY KEY, NOT NULL and DEFAULT.")
+        .hint("The constraints are PRIMARY KEY, NOT NULL, CHECK and DEFAULT.")
 }
 
 fn plan_default(e: &Ast, column: &Column) -> Result<Option<Default>, SqlError> {

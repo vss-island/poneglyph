@@ -1,0 +1,118 @@
+//! The conditions of `CHECK`.
+
+use std::sync::Arc;
+
+use sqlparser::ast::{self, Expr as Ast, Ident};
+
+use super::create_table::{check_name, unsupported_constraint};
+use super::parse::parse_expression;
+use crate::sql::bind::{Binder, Scope, name_of};
+use crate::sql::catalog::{Check, Table};
+use crate::sql::error::{SqlError, code};
+use crate::sql::expr::{Expr, Function};
+
+/// Resolves the `CHECK`s of a new table, and gives names to those without one.
+pub(super) fn plan_checks(
+    table: &Arc<Table>,
+    constraints: &[(Option<&Ident>, &ast::CheckConstraint)],
+) -> Result<Vec<Check>, SqlError> {
+    let mut checks: Vec<Check> = Vec::new();
+    for (name, constraint) in constraints {
+        if constraint.no_inherit || constraint.enforced.is_some() {
+            return Err(unsupported_constraint(*constraint));
+        }
+        let condition = bind_check(table, &constraint.expr)?;
+        let sql = constraint.expr.to_string();
+        // Only the text is stored, so it must mean the same when it is read again.
+        if check_condition(table, &sql).ok().as_ref() != Some(&condition) {
+            return Err(unsupported_constraint(*constraint));
+        }
+        let is_taken = |name: &str| checks.iter().any(|check| check.name == name);
+        let name = match name {
+            Some(name) => {
+                let name = name_of(name);
+                check_name(&name)?;
+                if is_taken(&name) {
+                    let message = format!("check constraint \"{name}\" already exists");
+                    return Err(SqlError::new(code::DUPLICATE_OBJECT, message));
+                }
+                name
+            }
+            None => {
+                let mut columns = condition.columns();
+                columns.sort_unstable();
+                columns.dedup();
+                let column = match *columns {
+                    [index] => Some(&*table.columns[index].name),
+                    _ => None,
+                };
+                let labels = (0..).map(|n| match n {
+                    0 => "check".into(),
+                    n => format!("check{n}"),
+                });
+                let mut names = labels.map(|label| constraint_name(&table.name, column, &label));
+                names.find(|name| !is_taken(name)).expect("endless")
+            }
+        };
+        checks.push(Check::new(name, sql, condition));
+    }
+    checks.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(checks)
+}
+
+/// The name that Postgres gives to a constraint. It has at most 63 bytes, so the longer one of the two other
+/// names is cut.
+fn constraint_name(table: &str, column: Option<&str>, label: &str) -> String {
+    let room = 63 - 1 - label.len() - usize::from(column.is_some());
+    let mut lengths = [table.len(), column.map_or(0, str::len)];
+    while lengths[0] + lengths[1] > room {
+        let longer = usize::from(lengths[0] <= lengths[1]);
+        lengths[longer] -= 1;
+    }
+    let start = |name: &str, length: usize| {
+        let ends = name.char_indices().map(|(at, c)| at + c.len_utf8());
+        let end = ends.take_while(|end| *end <= length).last();
+        name[..end.unwrap_or(0)].to_string()
+    };
+    let table = start(table, lengths[0]);
+    match column {
+        Some(column) => format!("{table}_{}_{label}", start(column, lengths[1])),
+        None => format!("{table}_{label}"),
+    }
+}
+
+/// Reads the stored condition of a `CHECK`.
+pub(crate) fn check_condition(table: &Arc<Table>, sql: &str) -> Result<Expr, SqlError> {
+    let condition = parse_expression(sql)?;
+    bind_check(table, &condition)
+}
+
+fn bind_check(table: &Arc<Table>, condition: &Ast) -> Result<Expr, SqlError> {
+    let mut params = Vec::new();
+    let mut binder = Binder {
+        params: &mut params,
+        scope: Scope::of(&table.name, table),
+        grouping: None,
+    };
+    let mut bound = binder.bind_condition(condition, "CHECK")?;
+    if !params.is_empty() {
+        let message = format!("there is no parameter ${}", params.len());
+        return Err(SqlError::new(code::NO_PARAMETER, message));
+    }
+    // A row that is there must stay right, and all shards and copies must agree about it.
+    let mut varies = false;
+    bound.visit(&mut |e| {
+        varies |= matches!(
+            e,
+            Expr::Call(
+                Function::Now | Function::UuidV7 | Function::UuidV4 | Function::UuidV7Beside,
+                _
+            )
+        );
+    });
+    if varies {
+        let what = "a CHECK with the time or random values";
+        return Err(SqlError::unsupported(what));
+    }
+    Ok(bound)
+}
