@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::sql::catalog::{TableIndex, Unique};
+use crate::sql::change::MAX_WORK;
 use crate::sql::insert::NewRow;
 use crate::sql::plan::Conflict;
 
@@ -28,10 +29,12 @@ impl Open {
                 tables.insert(table.number, table.clone());
             }
         }
+        // What the statements have left to the shards doesn't count, because they could do without that.
+        let mut work = 0;
         for table in tables.values() {
             for (index, unique) in table.uniques() {
                 let entries = self.unique_entries(table, index)?;
-                self.write_entries(unique, entries)?;
+                self.write_entries(unique, entries, &mut work)?;
             }
         }
         Ok(())
@@ -60,7 +63,7 @@ impl Open {
                 entries.entry(key).or_default().old = Some(old);
             }
             if let Some(new) = new {
-                let new = decode_row(new, table.columns.len()).expect("it was just encoded");
+                let new = decode_own(table, new);
                 if let Some((key, new)) = index.unique_entry(table, &new) {
                     let entry = entries.entry(key).or_default();
                     if let Some(unique) = &index.unique
@@ -75,7 +78,34 @@ impl Open {
         Ok(entries)
     }
 
-    fn write_entries(&mut self, unique: &Unique, entries: Entries) -> Result<(), SqlError> {
+    /// Notes a row as it is now. `source` says which table it is in.
+    pub(super) fn put_own(&mut self, key: RowKey, row: OwnRow, source: &Source) {
+        if let Source::Row(table, _) = source
+            && table.uniques().next().is_some()
+        {
+            let old = self.own.get(&key).and_then(|own| own.value.as_deref());
+            for (entry, is_new) in entry_keys(table, old)
+                .map(|entry| (entry, false))
+                .chain(entry_keys(table, row.value.as_deref()).map(|entry| (entry, true)))
+            {
+                let holders = self.holders.entry(entry).or_default();
+                if is_new {
+                    holders.insert(key.clone());
+                } else {
+                    holders.remove(&key);
+                }
+            }
+        }
+        self.own.put(key, row);
+    }
+
+    /// Makes the changes. `work` is how much of it there is for the shards, see [`MAX_WORK`].
+    fn write_entries(
+        &mut self,
+        unique: &Unique,
+        entries: Entries,
+        work: &mut usize,
+    ) -> Result<(), SqlError> {
         let table = &unique.entries;
         // The first columns are the values, and the others say which row has them.
         let first = table.key.len();
@@ -88,7 +118,7 @@ impl Open {
             let source = |row: &[Value]| Source::Unique {
                 name: unique.name.clone(),
                 values: describe(unique, row),
-                was_free: self.expects_free.contains(&key),
+                was_free: self.expects_free.contains_key(&key),
             };
             let (row, step) = match (old, new) {
                 (None, None) => continue,
@@ -114,8 +144,11 @@ impl Open {
                 }
             };
             let (number, step) = step;
-            let work = step.len().map(|len| len + step.work(&row, Some(&row)));
-            if !work.is_some_and(|work| self.own.leave_to_shard(work)) {
+            let len = step.len().unwrap_or(usize::MAX);
+            *work = work
+                .saturating_add(len)
+                .saturating_add(step.work(&row, Some(&row)));
+            if *work > MAX_WORK {
                 return Err(ledger_error(Reject::TransactionTooLarge.into()));
             }
             let source = source(&row);
@@ -165,7 +198,6 @@ impl Open {
                 continue;
             }
             there.extend(entries.iter().chain(key).cloned());
-            self.expects_free.extend(entries);
             self.insert_new(table, row, on)?;
             inserted.push(row.values.clone());
         }
@@ -179,7 +211,21 @@ impl Open {
         row: &NewRow,
         on: Conflict,
     ) -> Result<(), SqlError> {
+        for (index, unique) in table.uniques() {
+            if (on == Conflict::Any || on == Conflict::Unique(index.number))
+                && let Some((key, mut entry)) = index.unique_entry(table, &row.values)
+            {
+                entry.truncate(index.columns.len());
+                let expected = (unique.entries.clone(), entry);
+                self.expects_free.insert(key, expected);
+            }
+        }
         if on == Conflict::Any || on == Conflict::Key {
+            // If an earlier statement has written this row, that one was about whether it is there.
+            if self.own.get(&row.key).is_none() {
+                let expected = (table.clone(), values_of(&table.key, &row.values));
+                self.expects_free.insert(row.key.clone(), expected);
+            }
             return self.insert_missing(table, row, None);
         }
         let source = Source::Row(table.clone(), row.values.clone());
@@ -207,16 +253,91 @@ impl Open {
         for mut entry in found {
             entry.pop(); // The time.
             let key = unique.entries.row_key(&entry);
-            there.insert(key, entry.split_off(count));
-        }
-        for (key, Entry { new, .. }) in self.unique_entries(table, index)? {
-            match new {
-                Some(mut new) => there.insert(key, new.split_off(count)),
-                None => there.remove(&key),
+            let holder = entry.split_off(count);
+            // The transaction can have deleted that row, or given it other values.
+            let Some(own) = self.own.get(&row_key(table, &holder)) else {
+                there.insert(key, holder);
+                continue;
             };
+            // It has inserted a row whose key is taken, and that would only show at the commit.
+            if needed_free(&self.writes.writes[own.write]).is_some() {
+                let row = self.sources[own.write].describe();
+                return Err(match self.writes.must_be_new.contains(&own.write) {
+                    true => row_exists(&row),
+                    false => row_changed(&row),
+                });
+            }
+        }
+        for row in rows {
+            let Some((key, entry)) = index.unique_entry(table, &row.values) else {
+                continue;
+            };
+            let mut holders = self.holders.get(&key).into_iter().flatten();
+            let Some(holder) = holders.next() else {
+                continue;
+            };
+            if holders.next().is_some() {
+                return Err(not_unique(&unique.name, &describe(unique, &entry)));
+            }
+            let own = self.own.get(holder).and_then(|own| own.value.as_deref());
+            let own = own.expect("rows without a value hold nothing");
+            there.insert(key, values_of(&table.key, &decode_own(table, own)));
         }
         Ok(there)
     }
+}
+
+/// The key of a write that is only possible if there is no row with it.
+pub(super) fn needed_free(write: &Write) -> Option<&RowKey> {
+    match write {
+        Write::InsertRow { key, .. }
+        | Write::ChangeRow {
+            key,
+            expected: None,
+            ..
+        } => Some(key),
+        _ => None,
+    }
+}
+
+/// Looks whether something is there now that `ON CONFLICT` hasn't found. If so, returns the error that makes the client
+/// run it again.
+pub(super) fn find_taken(
+    db: &Database,
+    expects_free: HashMap<RowKey, (Arc<Table>, Vec<Value>)>,
+) -> Option<SqlError> {
+    let mut tables = BTreeMap::new();
+    for (table, key) in expects_free.into_values() {
+        let (_, keys) = tables
+            .entry(table.number)
+            .or_insert_with(|| (table, Vec::new()));
+        keys.push(key);
+    }
+    tables.into_values().find_map(|(table, keys)| {
+        let found = select::rows_with_keys(db, &table, keys, &OwnRows::default());
+        let row = found.ok()?.pop()?;
+        Some(row_changed(&insert::describe_key(&table, &row)))
+    })
+}
+
+/// The keys of the entries that a stored row has.
+fn entry_keys(table: &Table, row: Option<&[u8]>) -> impl Iterator<Item = RowKey> {
+    let row = row.map(|row| decode_own(table, row));
+    let uniques = table.uniques();
+    uniques.filter_map(move |(index, _)| Some(index.unique_entry(table, row.as_ref()?)?.0))
+}
+
+fn decode_own(table: &Table, row: &[u8]) -> Vec<Value> {
+    decode_row(row, table.columns.len()).expect("it was just encoded")
+}
+
+/// The key of the row with these values of the primary key.
+fn row_key(table: &Table, key: &[Value]) -> RowKey {
+    let mut row = vec![Value::Null; table.columns.len()];
+    for (index, value) in table.key.iter().zip(key) {
+        row[*index] = value.clone();
+    }
+    table.row_key(&row)
 }
 
 /// The values of these columns.

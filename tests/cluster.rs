@@ -930,8 +930,10 @@ async fn a_node_uses_the_index_that_another_node_makes() {
 async fn a_value_is_unique_on_all_nodes() {
     let servers = Servers::start(2).await;
     let (one, two) = (servers.connect(0).await, servers.connect(1).await);
-    let sql = "CREATE TABLE people (id int PRIMARY KEY, name text UNIQUE)";
+    // The second node hasn't heard of the table yet.
+    let sql = "CREATE TABLE IF NOT EXISTS people (id int PRIMARY KEY, name text UNIQUE)";
     text(&one, sql).await.unwrap();
+    text(&two, sql).await.unwrap();
     for n in 0..100 {
         let insert = |id: i32| format!("INSERT INTO people VALUES ({id}, 'name {n}')");
         let (first, second) = (insert(2 * n), insert(2 * n + 1));

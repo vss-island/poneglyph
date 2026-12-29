@@ -6,7 +6,7 @@
 //! A session runs on the threads of the server's runtime. Waiting for a commit blocks none of them,
 //! so that thousands of clients can wait for the same disk sync at little cost.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -54,9 +54,12 @@ struct Open {
     /// The rows that must be the same at the commit, because of `SELECT … FOR UPDATE`. It can have changed
     /// some of them itself since.
     fixed: BTreeMap<RowKey, FixedRow>,
-    /// The entries of `UNIQUE` constraints that `ON CONFLICT` didn't find. If they are there at the commit, the
-    /// statement has to look again.
-    expects_free: HashSet<RowKey>,
+    /// What `ON CONFLICT` didn't find in tables with `UNIQUE` constraints: entries of these, and rows. Each has its table
+    /// and the values of its key. If one is there at the commit, the statement has to look again.
+    expects_free: HashMap<RowKey, (Arc<Table>, Vec<Value>)>,
+    /// Which of its own rows have the values of a `UNIQUE` constraint now, by the key of their entry. Until the
+    /// commit, there can be several.
+    holders: HashMap<RowKey, BTreeSet<RowKey>>,
 }
 
 struct FixedRow {
@@ -183,7 +186,8 @@ impl Open {
             written: HashSet::new(),
             own: OwnRows::default(),
             fixed: BTreeMap::new(),
-            expects_free: HashSet::new(),
+            expects_free: HashMap::new(),
+            holders: HashMap::new(),
         }
     }
 }
@@ -498,6 +502,10 @@ impl Session {
     ) -> Result<(), SqlError> {
         self.check_writable("CREATE TABLE")?;
         let name = &table.name;
+        if self.db.has_other_nodes && !self.db.catalog().has(name) {
+            // It, or something with the name of a constraint, may have been made on another node.
+            block_in_place(|| self.db.reload_catalog()).map_err(read_error)?;
+        }
         let alone = self.transaction.is_none();
         let open = self.transaction.get_or_insert_with(|| Open::new(true));
         if self.db.catalog().has(name) || open.creates(name) {
@@ -547,7 +555,18 @@ impl Session {
         // A script that creates tables usually goes on to fill them, which takes a table that
         // exists. So unless the script has BEGIN, the table is made at once.
         if open.implicit && first {
-            self.commit().await?;
+            match self.commit().await {
+                // Somebody else was faster.
+                Err(e) if if_not_exists && e.code == code::DUPLICATE_TABLE => {
+                    block_in_place(|| self.db.refresh_catalog()).map_err(read_error)?;
+                    if !self.db.catalog().has(name) {
+                        return Err(e); // This is about the name of a constraint.
+                    }
+                }
+                result => {
+                    result?;
+                }
+            }
         }
         Ok(())
     }
@@ -671,9 +690,6 @@ impl Session {
         let alone = self.transaction.is_none();
         let rows = insert::rows(insert, params, &now)?;
         let started = Instant::now();
-        // Somebody else can have inserted the same row, and then it is a matter of luck which of its values the
-        // commit complains about.
-        let mut has_failed = false;
         loop {
             let open = self.transaction.get_or_insert_with(|| Open::new(true));
             // This waits for the shards, and there may be many rows.
@@ -694,10 +710,6 @@ impl Session {
             };
             match result {
                 Err(e) if alone && can_try_again(&e, started) => self.transaction = None,
-                Err(e) if alone && e.code == code::UNIQUE && !has_failed => {
-                    has_failed = true;
-                    self.transaction = None;
-                }
                 Err(e) => return Err(e),
                 Ok((count, output)) => {
                     let tag = "INSERT 0";
@@ -787,8 +799,17 @@ impl Session {
             return Ok(nothing);
         }
         let Open {
-            writes, sources, ..
+            writes,
+            sources,
+            mut expects_free,
+            ..
         } = open;
+        if !expects_free.is_empty() {
+            // Not what was only free because the transaction itself has deleted it.
+            let new = writes.writes.iter().filter_map(unique::needed_free);
+            let new: HashSet<_> = new.collect();
+            expects_free.retain(|key, _| new.contains(key));
+        }
         let is_change =
             |write: &Write| matches!(write, Write::ChangeRow { .. } | Write::Update { .. });
         let has_changes = writes.writes.iter().any(is_change);
@@ -828,6 +849,12 @@ impl Session {
             Error::Unavailable { .. } => ledger_error(e)
                 .hint("When the shard is back, send the same rows with the same keys again."),
             _ => ledger_error(e),
+        });
+        // Somebody else can have inserted the same row, and then it is a matter of luck which of its values the
+        // shards complain about.
+        let result = result.map_err(|e| match e.code == code::UNIQUE {
+            true => block_in_place(|| unique::find_taken(&self.db, expects_free)).unwrap_or(e),
+            false => e,
         });
         let is_new = |source: &Source| matches!(source, Source::Table(_) | Source::Index(_));
         if result.is_ok() && sources.iter().any(is_new) {
@@ -1150,11 +1177,8 @@ impl Open {
         self.change_rows(db, table, changed, steps)?;
         for (row, step) in inserted {
             match index {
-                None => self.insert_missing(table, row, step.filter(|_| !has_uniques))?,
-                Some(_) => {
-                    self.expects_free.extend(key_of(&row.values));
-                    self.insert_new(table, row, *on)?;
-                }
+                None if !has_uniques => self.insert_missing(table, row, step)?,
+                _ => self.insert_new(table, row, *on)?,
             }
         }
         Ok(output)
@@ -1191,7 +1215,7 @@ impl Open {
             value: Some(value.clone()),
             open: Some(Version::Missing),
         };
-        self.own.put(key.clone(), own);
+        self.put_own(key.clone(), own, &source);
         self.writes.writes.push(Write::Update {
             key,
             steps: vec![number],
@@ -1300,7 +1324,7 @@ impl Open {
                     value: Some(value.clone()),
                     open: None,
                 };
-                self.own.put(key.clone(), own);
+                self.put_own(key.clone(), own, &source);
                 self.writes.must_be_new.insert(write);
                 self.writes.writes.push(Write::InsertRow { key, value });
                 self.sources.push(source);
@@ -1339,6 +1363,12 @@ impl Open {
         if !self.own.leave_to_shard(change.work) {
             return Err(source);
         }
+        let own = OwnRow {
+            write,
+            value: change.value.clone(),
+            open,
+        };
+        self.put_own(key.clone(), own, &source);
         match self.writes.writes.get_mut(write) {
             Some(Write::Update {
                 steps, otherwise, ..
@@ -1356,12 +1386,6 @@ impl Open {
                 self.sources.push(source);
             }
         }
-        let own = OwnRow {
-            write,
-            value: change.value.clone(),
-            open,
-        };
-        self.own.put(key.clone(), own);
         Ok(())
     }
 
@@ -1409,7 +1433,7 @@ impl Open {
             value: value.clone(),
             open: None,
         };
-        self.own.put(key.clone(), own);
+        self.put_own(key.clone(), own, &source);
         let change = Write::ChangeRow {
             key,
             expected,

@@ -309,3 +309,19 @@ INSERT INTO w VALUES (3, NULL, '2026-01-01 01:00:00+01')
 
 statement error (23505)
 UPDATE w SET c = 'abc'
+
+# The one that stays gets the name of the one that says the same.
+statement ok
+CREATE TABLE names (id int PRIMARY KEY, a int UNIQUE, b int UNIQUE, CONSTRAINT uq UNIQUE (a), CONSTRAINT uq2 UNIQUE (a))
+
+statement error (42P07)
+CREATE TABLE uq (id int PRIMARY KEY)
+
+statement error (42P07)
+CREATE TABLE names_b_key (id int PRIMARY KEY)
+
+statement ok
+CREATE TABLE uq2 (id int PRIMARY KEY)
+
+statement ok
+CREATE TABLE names_a_key (id int PRIMARY KEY)

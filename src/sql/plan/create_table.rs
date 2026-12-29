@@ -171,18 +171,19 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
             )));
         }
     };
-    // As in Postgres, a second constraint that says the same is left out.
-    let mut seen = vec![key.clone()];
-    uniques.retain(|unique| {
-        let is_new = !seen.contains(&unique.columns);
-        seen.push(unique.columns.clone());
-        is_new
-    });
-    for unique in &uniques {
+    // As in Postgres, a second constraint that says the same is left out, but the first gets its name if it has none.
+    let mut different: Vec<NewUnique> = Vec::new();
+    for unique in uniques {
         unique.name.as_deref().map_or(Ok(()), check_name)?;
         if unique.columns.len() > MAX_INDEX_COLUMNS {
             let message = format!("cannot have more than {MAX_INDEX_COLUMNS} keys in an index");
             return Err(SqlError::new(code::TOO_MANY_COLUMNS, message));
+        }
+        let mut earlier = different.iter_mut();
+        if let Some(earlier) = earlier.find(|earlier| earlier.columns == unique.columns) {
+            earlier.name = earlier.name.take().or(unique.name);
+        } else if unique.columns != key {
+            different.push(unique);
         }
     }
     for index in &key {
@@ -212,7 +213,7 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
     Ok(Plan::CreateTable {
         table,
         references,
-        uniques,
+        uniques: different,
         if_not_exists: create.if_not_exists,
     })
 }
