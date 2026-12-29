@@ -9,6 +9,7 @@
 //!
 //! A new constraint is first only for new rows, or `NOT VALID`. Once nobody writes rows any more without knowing it,
 //! the session looks for old rows that break it, see [`Unchecked`]. Then it becomes valid, or goes away again.
+//! For `UNIQUE`, this means to fill in the entries of the old rows, see `src/sql/session/unique.rs`.
 
 use std::sync::Arc;
 
@@ -17,17 +18,18 @@ use sqlparser::ast::{
     Expr as Ast, Ident, ObjectName, RenameTableNameKind, TableConstraint,
 };
 
-use super::Plan;
 use super::check::{plan_checks, renamed_condition};
 use super::create_table::{
-    MAX_COLUMNS, NewColumn, check_name, plan_column, plan_default, unsupported_constraint,
+    MAX_COLUMNS, NewColumn, check_name, plan_column, plan_default, plan_unique,
+    unsupported_constraint,
 };
 use super::reference::plan_references;
 use super::write::default_value;
+use super::{NewUnique, Plan};
 use crate::numbers::TableNumber;
 use crate::sql::bind::{column_type, name_of, split_name};
 use crate::sql::catalog::{
-    Catalog, Check, Column, Default, Limit, NewIndex, Pending, Reference, Table, TableIndex,
+    Catalog, Check, Column, Default, Limit, NewIndex, Pending, Reference, Table, TableIndex, Unique,
 };
 use crate::sql::error::{SqlError, code};
 use crate::sql::value::{Type, Value};
@@ -287,6 +289,10 @@ struct Draft<'a> {
     indexes: Vec<(String, TableIndex)>,
     /// The time of the statement.
     now: &'a Value,
+    /// How many columns the table had before.
+    old_columns: usize,
+    /// The indexes of new `UNIQUE` constraints with their names and columns, and whether they have all rows.
+    uniques: Vec<(String, Vec<usize>, bool)>,
     /// The constraints that the old rows have to be checked for, and whether they are new.
     unchecked: Vec<(Constraint, bool)>,
     /// Tables that a new foreign key refers to.
@@ -309,6 +315,21 @@ pub(crate) enum Constraint {
     Reference(String),
     /// The position of a column.
     NotNull(usize),
+    /// A `UNIQUE` constraint. Old rows get their entries, instead of being checked.
+    Unique {
+        name: String,
+        /// Its index, or `None` as long as that is still to be made. Others can rename it, and give the name to another.
+        index: Option<TableNumber>,
+    },
+}
+
+/// What an `ALTER TABLE` comes to.
+pub(crate) struct Altered {
+    pub change: Pending,
+    /// The indexes to make, with their names.
+    pub indexes: Vec<(String, NewIndex)>,
+    /// What is left to do after the commit.
+    pub unchecked: Unchecked,
 }
 
 impl Unchecked {
@@ -322,6 +343,14 @@ impl Unchecked {
         let tables = unchecked.filter_map(|r| catalog.table(&r.table).cloned());
         tables.collect()
     }
+
+    /// The same with the indexes that new `UNIQUE` constraints have got.
+    pub fn with_indexes(mut self, table: &Table) -> Self {
+        let constraints = self.constraints.into_iter();
+        let found = constraints.map(|(constraint, is_new)| (constraint.with_index(table), is_new));
+        self.constraints = found.collect();
+        self
+    }
 }
 
 impl Constraint {
@@ -331,6 +360,26 @@ impl Constraint {
             return None;
         };
         table.references.iter().find(|r| r.name == *name)
+    }
+
+    /// The same with the index that a new `UNIQUE` constraint has got.
+    fn with_index(self, table: &Table) -> Self {
+        let made = self.unique(table).map(|(index, _)| index.number);
+        match self {
+            Self::Unique { name, index: None } => Self::Unique { name, index: made },
+            other => other,
+        }
+    }
+
+    /// The `UNIQUE` constraint with its index, if it is one and is still there.
+    pub fn unique<'a>(&self, table: &'a Table) -> Option<(&'a TableIndex, &'a Unique)> {
+        let Self::Unique { name, index } = self else {
+            return None;
+        };
+        table.uniques().find(|(found, unique)| match index {
+            Some(number) => found.number == *number,
+            None => unique.name == *name,
+        })
     }
 
     /// Whether all rows of the table are known to meet it. `None` if it isn't there any more.
@@ -345,11 +394,12 @@ impl Constraint {
                 let column = &table.columns[*index];
                 column.not_null.then_some(!column.may_have_nulls)
             }
+            Self::Unique { .. } => self.unique(table).map(|(_, unique)| unique.is_filled),
         }
     }
 
-    /// Makes it valid, or takes it away. A valid one stays.
-    pub fn settle(&self, table: &mut Table, is_met: bool) {
+    /// Makes it valid, or takes it away. A valid one stays. What this means for an index goes to `change`.
+    pub fn settle(&self, table: &mut Table, is_met: bool, change: &mut Pending) {
         if self.is_valid(table) != Some(false) {
             return;
         }
@@ -373,14 +423,30 @@ impl Constraint {
                 column.not_null = is_met;
                 column.may_have_nulls = false;
             }
+            Self::Unique { .. } => {
+                let (index, unique) = self.unique(table).expect("it isn't valid yet");
+                if is_met {
+                    let filled = NewIndex {
+                        table: table.name.clone(),
+                        columns: index.columns.clone(),
+                        is_unique: true,
+                        is_filled: true,
+                    };
+                    let new = (unique.name.as_str().into(), filled.encode());
+                    change.redefined.insert(index.number, new);
+                } else {
+                    change.dropped.insert(index.number);
+                }
+            }
         }
     }
 
-    /// A query that finds a row if one breaks the constraint. `None` if it isn't there any more.
+    /// A query that finds a row if one breaks the constraint. `None` if it isn't there any more, or is `UNIQUE`.
     pub fn search(&self, table: &Table, catalog: &Catalog) -> Option<String> {
         let quoted = |name: &str| Ident::with_quote('"', name).to_string();
         let name = quoted(&table.name);
         Some(match self {
+            Self::Unique { .. } => return None,
             Self::Check(check) => {
                 let check = table.checks.iter().find(|c| c.name == *check)?;
                 format!("SELECT 1 FROM {name} WHERE NOT ({}) LIMIT 1", check.sql)
@@ -432,6 +498,12 @@ impl Constraint {
                     table.columns[*index].name
                 ),
             ),
+            Self::Unique { name, .. } => (
+                code::UNIQUE,
+                format!(
+                    "could not create unique index \"{name}\", because rows have the same values"
+                ),
+            ),
         };
         SqlError::new(code, message)
     }
@@ -444,7 +516,7 @@ impl AlterPlan {
         catalog: &Catalog,
         is_new: &dyn Fn(&str) -> bool,
         now: &Value,
-    ) -> Result<Option<(Pending, Unchecked)>, SqlError> {
+    ) -> Result<Option<Altered>, SqlError> {
         let (table, changes) = match self {
             Self::Table {
                 name,
@@ -506,9 +578,11 @@ impl<'a> Draft<'a> {
         Self {
             catalog,
             is_new,
+            old_columns: table.columns.len(),
             table: table.clone(),
             indexes: catalog.indexes_of(table),
             now,
+            uniques: Vec::new(),
             unchecked: Vec::new(),
             referred: Vec::new(),
         }
@@ -586,6 +660,15 @@ impl<'a> Draft<'a> {
             TableChange::ValidateConstraint { name } => {
                 let of_reference = Constraint::Reference(name.clone());
                 let of_check = Constraint::Check(name.clone());
+                let of_unique = Constraint::Unique {
+                    name: name.clone(),
+                    index: None,
+                };
+                if of_unique.is_valid(&self.table) == Some(false) {
+                    let of_unique = of_unique.with_index(&self.table);
+                    self.unchecked.push((of_unique, false));
+                    return Ok(());
+                }
                 for constraint in [of_check, of_reference] {
                     match constraint.is_valid(&self.table) {
                         None => continue,
@@ -672,9 +755,14 @@ impl<'a> Draft<'a> {
         SqlError::new(code::NO_SETTING, message)
     }
 
+    fn is_taken(&self, name: &str) -> bool {
+        let mut uniques = self.uniques.iter();
+        self.catalog.has(name) || (self.is_new)(name) || uniques.any(|(new, ..)| new == name)
+    }
+
     /// Checks the new name of a table or an index.
     fn check_new_name(&self, name: &str) -> Result<(), SqlError> {
-        if self.catalog.has(name) || (self.is_new)(name) {
+        if self.is_taken(name) {
             let message = format!("relation \"{name}\" already exists");
             return Err(SqlError::new(code::DUPLICATE_TABLE, message));
         }
@@ -699,9 +787,6 @@ impl<'a> Draft<'a> {
             let table = &self.table.name;
             let message = format!("multiple primary keys for table \"{table}\" are not allowed");
             return Err(SqlError::new(code::BAD_TABLE, message));
-        }
-        if !is_unique.is_empty() {
-            return Err(SqlError::unsupported("ADD COLUMN with UNIQUE"));
         }
         let missing = self.value_for_old_rows(&column)?;
         if missing.is_null() && column.not_null {
@@ -741,6 +826,36 @@ impl<'a> Draft<'a> {
             let reference = reference.resolve(&self.table, &other)?;
             self.table().references.push(reference);
         }
+        let columns = vec![index];
+        // More of them would say the same.
+        let name = is_unique.iter().flatten().next().cloned();
+        match is_unique.is_empty() {
+            true => Ok(()),
+            false => self.add_unique(NewUnique { name, columns }),
+        }
+    }
+
+    fn add_unique(&mut self, new: NewUnique) -> Result<(), SqlError> {
+        new.check()?;
+        let has_name = new.name.is_some();
+        let name = new.name(&self.table, |name| {
+            self.is_taken(name) || (!has_name && self.has_constraint(name))
+        })?;
+        self.check_new_constraint(&name)?;
+        // Rows without a value have no entry.
+        let has_none = |index: &usize| {
+            let is_new = *index >= self.old_columns;
+            is_new && self.table.columns[*index].missing == Some(Value::Null)
+        };
+        let is_filled = new.columns.iter().any(has_none);
+        if !is_filled {
+            let constraint = Constraint::Unique {
+                name: name.clone(),
+                index: None,
+            };
+            self.unchecked.push((constraint, true));
+        }
+        self.uniques.push((name, new.columns, is_filled));
         Ok(())
     }
 
@@ -758,7 +873,17 @@ impl<'a> Draft<'a> {
         self.table.checks.iter().any(|check| check.name == name)
             || self.table.references.iter().any(|r| r.name == name)
             || indexes.any(|(index, i)| i.unique.is_some() && index == name)
+            || self.uniques.iter().any(|(new, ..)| new == name)
             || name == format!("{}_pkey", self.table.name)
+    }
+
+    fn check_new_constraint(&self, name: &str) -> Result<(), SqlError> {
+        if !self.has_constraint(name) {
+            return Ok(());
+        }
+        let table = &self.table.name;
+        let message = format!("constraint \"{name}\" for relation \"{table}\" already exists");
+        Err(SqlError::new(code::DUPLICATE_OBJECT, message))
     }
 
     fn add_constraint(
@@ -775,14 +900,18 @@ impl<'a> Draft<'a> {
                     format!("multiple primary keys for table \"{table}\" are not allowed");
                 return Err(SqlError::new(code::BAD_TABLE, message));
             }
+            TableConstraint::Unique(unique) => {
+                let new = plan_unique(constraint, unique, &self.table)?;
+                if is_unchecked {
+                    let message = "UNIQUE constraints cannot be marked NOT VALID";
+                    return Err(SqlError::new(code::UNSUPPORTED, message));
+                }
+                return self.add_unique(new);
+            }
             _ => return Err(unsupported_constraint(constraint)),
         };
-        if let Some(name) = name.map(name_of)
-            && self.has_constraint(&name)
-        {
-            let table = &self.table.name;
-            let message = format!("constraint \"{name}\" for relation \"{table}\" already exists");
-            return Err(SqlError::new(code::DUPLICATE_OBJECT, message));
+        if let Some(name) = name {
+            self.check_new_constraint(&name_of(name))?;
         }
         let added = match constraint {
             TableConstraint::Check(check) => {
@@ -888,7 +1017,7 @@ impl<'a> Draft<'a> {
     }
 
     /// Compares it with the table as it was.
-    fn finish(self, old: &Arc<Table>) -> Result<(Pending, Unchecked), SqlError> {
+    fn finish(self, old: &Arc<Table>) -> Result<Altered, SqlError> {
         let mut pending = Pending::default();
         let table = &self.table;
         let is_renamed = table.name != old.name;
@@ -904,6 +1033,7 @@ impl<'a> Draft<'a> {
                     table: table.name.clone(),
                     columns: index.columns.clone(),
                     is_unique: index.unique.is_some(),
+                    is_filled: index.unique.as_ref().is_none_or(|unique| unique.is_filled),
                 };
                 let new = (new_name.as_str().into(), definition.encode());
                 pending.redefined.insert(index.number, new);
@@ -923,10 +1053,10 @@ impl<'a> Draft<'a> {
                 }
             }
         }
-        // Also if only a unique constraint is gone, or else others would still write its entries.
-        let has_lost_index = !pending.dropped.is_empty();
+        // Also if only a unique constraint is gone or new, or else others would still write its entries, or not yet.
+        let has_other_indexes = !pending.dropped.is_empty() || !self.uniques.is_empty();
         let definition = table.encode();
-        if definition != old.encode() || is_renamed || has_lost_index {
+        if definition != old.encode() || is_renamed || has_other_indexes {
             // The conditions of its CHECKs have to mean something with the new names and types.
             if Table::decode(table.number, &table.name, &definition).is_none() {
                 let message = "a CHECK of the table doesn't fit the change";
@@ -944,7 +1074,20 @@ impl<'a> Draft<'a> {
             table: old.number,
             constraints: self.unchecked,
         };
-        Ok((pending, unchecked))
+        let indexes = self.uniques.into_iter().map(|(name, columns, is_filled)| {
+            let index = NewIndex {
+                table: table.name.clone(),
+                columns,
+                is_unique: true,
+                is_filled,
+            };
+            (name, index)
+        });
+        Ok(Altered {
+            indexes: indexes.collect(),
+            change: pending,
+            unchecked,
+        })
     }
 }
 

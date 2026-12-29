@@ -200,10 +200,12 @@ of the other table's primary key.
 Version 5 is the definition of an index: 5, the name of its table, the number of columns, and their positions in the
 table. Older versions of Poneglyph can't open a database with an index.
 
-Version 6 is the same for a `UNIQUE` constraint, whose name is that of the index. It was made in the same transaction as its
-table. Its number is not only that of the index, but also that of a table without a definition of its own. That table has a
+Version 6 is the same for a `UNIQUE` constraint, whose name is that of the index. Its number is not only that of the index, but also that of a table without a definition of its own. That table has a
 row for each row of the other one in which no value of the constraint is null: first these values, and then the primary key of the other
 row. Its key and its place are made from the values.
+
+Version 9 is the same for a `UNIQUE` constraint that was added to a table with rows, as long as some of these may not have
+their row in the other table. Whoever changes a row then has to look whether it has one. Once all have theirs, the definition gets version 6.
 
 Version 7 is for tables that got columns by `ALTER TABLE`. It has all that version 4 has, and then two values for each column: whether
 rows can lack it, and the value that it has in those, or null. A column that was dropped has a zero byte and `dropped` as its name.

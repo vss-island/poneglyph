@@ -4,6 +4,7 @@
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -342,6 +343,123 @@ fn a_new_constraint_holds_for_all_rows() {
     });
     println!("added {added:?}, refused {refused:?}");
     assert!(added.iter().all(|n| *n > 2), "{added:?}");
+}
+
+/// While a `UNIQUE` constraint is added, others go on writing. Then it knows the values of all rows, and no others.
+#[test]
+fn a_new_unique_constraint_knows_all_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let database = Arc::new(Database::create(&path, 5).unwrap());
+    let mut connection = database.connect().unwrap();
+    let rows = |start: u64| {
+        let rows = (start..start + 1_000).map(|id| format!("({id}, {id})"));
+        rows.collect::<Vec<_>>().join(", ")
+    };
+    let mut sql =
+        vec!["CREATE TABLE c (id int PRIMARY KEY, u int, n int NOT NULL DEFAULT 0)".to_string()];
+    sql.extend((0..3).map(|n| format!("INSERT INTO c (id, u) VALUES {}", rows(n * 1_000))));
+    run(&mut connection, &sql).unwrap();
+    let is_over = AtomicBool::new(false);
+    let used = Mutex::new((0..3_000).collect::<BTreeSet<usize>>());
+    let add = "ALTER TABLE c ADD CONSTRAINT one UNIQUE (u)";
+    let twice = "SELECT u FROM c WHERE u IS NOT NULL GROUP BY u HAVING count(*) > 1";
+    let (mut added, mut refused, mut is_there) = (0, 0, false);
+    std::thread::scope(|scope| {
+        for client in 0..6 {
+            let mut connection = database.connect().unwrap();
+            let (is_over, used) = (&is_over, &used);
+            scope.spawn(move || {
+                let mut rng = Rng(common::first_seed() + client);
+                while !is_over.load(Ordering::Relaxed) {
+                    let id = rng.below(3_000);
+                    // Few of them can be the same as others.
+                    let u = match rng.one_in(300) {
+                        true => rng.below(3_000),
+                        false => 10_000 + rng.below(1_000_000_000),
+                    };
+                    used.lock().unwrap().insert(u);
+                    let one = |sql: String| vec![sql];
+                    let sql = match rng.below(12) {
+                        0 => one(format!("DELETE FROM c WHERE id = {id}")),
+                        1 | 2 => one(format!("INSERT INTO c VALUES ({id}, {u})")),
+                        3 | 4 => one(format!("UPDATE c SET u = {u} WHERE id = {id}")),
+                        5 => one(format!("UPDATE c SET u = NULL WHERE id = {id}")),
+                        // The value goes on to another row.
+                        6 => vec![
+                            "BEGIN".into(),
+                            format!("UPDATE c SET u = NULL WHERE id = {id}"),
+                            format!("INSERT INTO c VALUES ({}, {id})", id + 3_000),
+                            "COMMIT".into(),
+                        ],
+                        7 => one(format!("UPDATE c SET id = {} WHERE id = {id}", id + 3_000)),
+                        8 => one(format!("DELETE FROM c WHERE id = {}", id + 3_000)),
+                        9 => one(format!(
+                            "INSERT INTO c VALUES ({id}, {u}) ON CONFLICT DO NOTHING"
+                        )),
+                        // Everybody uses these all the time.
+                        _ => one(format!("UPDATE c SET n = n + 1 WHERE id = {}", id % 3)),
+                    };
+                    if let Err(code) = run(&mut connection, &sql) {
+                        let known = ["23505", "40001"];
+                        assert!(known.contains(&&*code), "{code}: {sql:?}");
+                    }
+                }
+            });
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let rounds = 30 * common::scale();
+            for round in 1..=rounds {
+                if let Err(code) = run(&mut connection, &[add]) {
+                    assert_eq!(code, "23505");
+                    refused += 1;
+                    let rows = run(&mut connection, &[twice]).unwrap();
+                    for row in rows {
+                        let sql = format!("DELETE FROM c WHERE u = {}", int(&row[0]));
+                        let _ = run(&mut connection, &[sql]);
+                    }
+                    continue;
+                }
+                added += 1;
+                assert!(run(&mut connection, &[twice]).unwrap().is_empty());
+                if round < rounds {
+                    let sql = "ALTER TABLE c DROP CONSTRAINT one";
+                    run(&mut connection, &[sql]).unwrap();
+                } else {
+                    is_there = true;
+                }
+            }
+        }));
+        is_over.store(true, Ordering::Relaxed);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    });
+    println!("added {added} times, refused {refused} times");
+    assert!(added > 5);
+    if !is_there {
+        // Nobody is in the way now.
+        for row in run(&mut connection, &[twice]).unwrap() {
+            let sql = format!("DELETE FROM c WHERE u = {}", int(&row[0]));
+            run(&mut connection, &[sql]).unwrap();
+        }
+        run(&mut connection, &[add]).unwrap();
+    }
+    let rows = run(&mut connection, &["SELECT u FROM c WHERE u IS NOT NULL"]).unwrap();
+    assert!(rows.len() > 500);
+    let all: Vec<_> = rows.iter().map(|row| int(&row[0])).collect();
+    for u in all.iter().step_by(7) {
+        let sql = format!("INSERT INTO c VALUES (-1, {u})");
+        assert_eq!(run(&mut connection, &[sql]).unwrap_err(), "23505");
+    }
+    // No value is taken by a row that is gone.
+    run(&mut connection, &["DELETE FROM c"]).unwrap();
+    let values = used.into_inner().unwrap();
+    let values: Vec<_> = values.iter().map(|u| format!("({u}, {u})")).collect();
+    for values in values.chunks(1_000) {
+        let sql = format!("INSERT INTO c (id, u) VALUES {}", values.join(", "));
+        run(&mut connection, &[sql]).unwrap();
+    }
 }
 
 /// Somebody drops the wrong column, and gets it back from a backup that was made after that.

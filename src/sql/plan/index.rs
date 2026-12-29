@@ -32,7 +32,7 @@ pub(super) fn plan_create_index(create: &ast::CreateIndex) -> Result<Plan, SqlEr
         alter_options,
     } = create;
     if *unique {
-        let hint = "Use the constraint UNIQUE in CREATE TABLE.";
+        let hint = "Use ALTER TABLE … ADD UNIQUE, or the constraint UNIQUE in CREATE TABLE.";
         return Err(SqlError::unsupported("CREATE UNIQUE INDEX").hint(hint));
     }
     if *concurrently {
@@ -162,6 +162,7 @@ impl IndexPlan {
             table: table.name.clone(),
             columns: columns.collect::<Result<_, _>>()?,
             is_unique: false,
+            is_filled: true,
         };
         let name = match &self.name {
             Some(name) => name.clone(),

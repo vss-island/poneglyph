@@ -1,0 +1,204 @@
+# UNIQUE constraints for tables that have rows already.
+
+statement ok
+CREATE TABLE people (id int PRIMARY KEY, name text, age int, n numeric(6, 2))
+
+statement ok
+INSERT INTO people VALUES (1, 'ada', 30, 1), (2, 'bob', 30, 2), (3, NULL, 40, 2), (4, NULL, 50, 4), (5, 'eve', 50, 5)
+
+statement ok
+ALTER TABLE people ADD UNIQUE (name)
+
+statement error (23505)
+INSERT INTO people VALUES (6, 'ada', 1, 1)
+
+statement error (23505)
+UPDATE people SET name = 'bob' WHERE id = 5
+
+statement ok
+INSERT INTO people VALUES (6, NULL, 1, 1)
+
+# Two rows have the same value, so nothing is there afterwards.
+statement error (23505)
+ALTER TABLE people ADD UNIQUE (age)
+
+statement ok
+INSERT INTO people VALUES (7, 'gil', 30, 7)
+
+statement error (42704)
+ALTER TABLE people DROP CONSTRAINT people_age_key
+
+statement error (23505)
+ALTER TABLE people ADD CONSTRAINT one_n UNIQUE (n)
+
+# Both together are different, and nulls are always.
+statement ok
+ALTER TABLE people ADD CONSTRAINT both_of_them UNIQUE (age, name)
+
+statement ok
+ALTER TABLE people DROP CONSTRAINT people_name_key
+
+statement ok
+INSERT INTO people VALUES (8, 'ada', 31, 8)
+
+statement error (23505)
+INSERT INTO people VALUES (9, 'ada', 30, 8)
+
+statement ok
+INSERT INTO people VALUES (9, NULL, 30, 8), (10, NULL, 30, 8)
+
+statement ok
+INSERT INTO people VALUES (11, 'ada', 30, 8) ON CONFLICT (name, age) DO UPDATE SET n = people.n + 100
+
+query ITIR rowsort
+SELECT * FROM people
+----
+1 ada 30 101.00
+10 NULL 30 8.00
+2 bob 30 2.00
+3 NULL 40 2.00
+4 NULL 50 4.00
+5 eve 50 5.00
+6 NULL 1 1.00
+7 gil 30 7.00
+8 ada 31 8.00
+9 NULL 30 8.00
+
+# The values move on with the rows.
+statement error (23505)
+UPDATE people SET name = 'bob' WHERE id = 1
+
+statement error (23505)
+UPDATE people SET name = 'bob', age = 30 WHERE id = 8
+
+statement ok
+DELETE FROM people WHERE id = 2
+
+statement error (23505)
+INSERT INTO people VALUES (2, 'ada', 30, 0)
+
+# Names and columns
+statement error (42P07)
+ALTER TABLE people ADD CONSTRAINT both_of_them UNIQUE (id, n)
+
+statement error (42P07)
+ALTER TABLE people ADD CONSTRAINT people UNIQUE (id, n)
+
+statement error (42703)
+ALTER TABLE people ADD UNIQUE (missing)
+
+statement error (42701)
+ALTER TABLE people ADD UNIQUE (id, id)
+
+statement error (42809)
+ALTER TABLE people VALIDATE CONSTRAINT both_of_them
+
+statement error (0A000)
+ALTER TABLE people ADD UNIQUE (id, n) NOT VALID
+
+statement ok
+ALTER TABLE people ADD CHECK (age > 0), ADD UNIQUE (id, name), ADD CONSTRAINT second UNIQUE (id, name), ALTER id SET NOT NULL
+
+statement ok
+ALTER TABLE people DROP CONSTRAINT people_id_name_key, DROP CONSTRAINT second
+
+statement error (23505)
+ALTER TABLE people ADD CONSTRAINT good UNIQUE (id, n), ADD UNIQUE (age)
+
+statement error (42704)
+ALTER TABLE people DROP CONSTRAINT good
+
+statement error (23514)
+ALTER TABLE people ADD CONSTRAINT good UNIQUE (id, n), ADD CHECK (age < 50)
+
+statement ok
+ALTER TABLE people ADD CONSTRAINT good UNIQUE (id, n)
+
+# New columns
+statement ok
+ALTER TABLE people ADD mail text UNIQUE, ADD phone text CONSTRAINT one_phone UNIQUE
+
+statement ok
+UPDATE people SET mail = 'a@x', phone = '1' WHERE id = 1
+
+statement ok
+UPDATE people SET mail = 'a@x' WHERE id = 2
+
+statement error (23505)
+INSERT INTO people VALUES (20, 'x', 1, 20, 'b@x', '1')
+
+statement ok
+INSERT INTO people VALUES (20, 'x', 1, 20, 'b@x', '2')
+
+statement ok
+ALTER TABLE people ADD a int, ADD b int, ADD UNIQUE (a, b)
+
+statement ok
+ALTER TABLE people RENAME CONSTRAINT one_phone TO only_phone
+
+statement ok
+ALTER TABLE people DROP COLUMN phone
+
+statement error (42704)
+ALTER TABLE people DROP CONSTRAINT only_phone
+
+query ITT rowsort
+SELECT id, name, mail FROM people
+----
+1 ada a@x
+10 NULL NULL
+20 x b@x
+3 NULL NULL
+4 NULL NULL
+5 eve NULL
+6 NULL NULL
+7 gil NULL
+8 ada NULL
+9 NULL NULL
+
+# Rows from before a column was there have its default.
+statement ok
+CREATE TABLE things (id int PRIMARY KEY)
+
+statement ok
+INSERT INTO things VALUES (1)
+
+statement ok
+ALTER TABLE things ADD code int DEFAULT 7
+
+statement ok
+ALTER TABLE things ADD UNIQUE (code)
+
+statement error (23505)
+INSERT INTO things VALUES (2)
+
+statement ok
+INSERT INTO things VALUES (2, 8)
+
+statement ok
+ALTER TABLE things ADD kind int DEFAULT 1
+
+statement error (23505)
+ALTER TABLE things ADD UNIQUE (kind)
+
+statement ok
+DROP TABLE things
+
+statement ok
+DROP TABLE people
+
+# A name of its own must differ from those of other constraints.
+statement ok
+CREATE TABLE named (id int PRIMARY KEY, u int, CONSTRAINT named_u_key CHECK (u > 0))
+
+statement ok
+ALTER TABLE named ADD UNIQUE (u)
+
+statement error (42710)
+ALTER TABLE named ADD CONSTRAINT named_u_key UNIQUE (id, u)
+
+statement ok
+ALTER TABLE named DROP CONSTRAINT named_u_key1
+
+statement ok
+DROP TABLE named

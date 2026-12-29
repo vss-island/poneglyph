@@ -134,10 +134,11 @@ pub(super) fn plan_insert(
                         columns.sort();
                         columns == named
                     };
-                    let mut uniques = table.uniques().map(|(index, _)| index);
+                    // Until then, it isn't there yet.
+                    let mut uniques = table.uniques().filter(|(_, unique)| unique.is_filled);
                     if is_same(&table.key) {
                         Conflict::Key
-                    } else if let Some(index) = uniques.find(|i| is_same(&i.columns)) {
+                    } else if let Some((index, _)) = uniques.find(|(i, _)| is_same(&i.columns)) {
                         Conflict::Unique(index.number)
                     } else {
                         let message = "ON CONFLICT must name the columns of the primary key or of a UNIQUE constraint";

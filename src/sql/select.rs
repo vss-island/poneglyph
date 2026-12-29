@@ -187,6 +187,73 @@ pub(super) fn rows_with_keys(
     Ok(found)
 }
 
+/// Reads some columns of the next rows on a shard, in the order of their keys, beginning with `start`. Leaves out rows
+/// with a null in one of the first `not_null` columns. After the columns comes the posting time.
+///
+/// If there are fewer than `count`, these were the last.
+pub(super) fn next_rows(
+    db: &Database,
+    table: &Arc<Table>,
+    (shard, start): (ShardId, Vec<u8>),
+    (columns, not_null): (&[usize], usize),
+    count: usize,
+) -> Result<Vec<Vec<Value>>, SqlError> {
+    let columns = columns.iter().copied().chain([table.columns.len()]);
+    let output: Vec<_> = columns.map(Expr::Column).collect();
+    let is_set = |e: &Expr| Expr::Not(Box::new(Expr::IsNull(Box::new(e.clone()))));
+    let filter = output[..not_null].iter().map(is_set);
+    let filter = filter.reduce(|a, b| Expr::And(Box::new(a), Box::new(b)));
+    let select = Select {
+        filter,
+        ..Select::simple(table, output)
+    };
+    let scan = Scan {
+        select: Arc::new(select),
+        accesses: vec![Access::Rows {
+            place: None,
+            range: RowRange { start, end: None },
+        }],
+        needed: Some(count),
+        at: ReadAt::AsOf(db.ledger.snapshot().map_err(read_error)?),
+        is_limited: false,
+        memory: None,
+        direction: Some(Direction::Ascending),
+        hidden: HashSet::new(),
+        is_whole: false,
+    };
+    let parts = db.ledger.ask_each(vec![(shard, Arc::new(scan))]);
+    let mut rows = Vec::new();
+    for part in parts.map_err(read_error)? {
+        for (_, row) in part?.rows {
+            rows.push(row?);
+        }
+    }
+    Ok(rows)
+}
+
+/// Whether more than one row has these values in these columns now.
+pub(super) fn is_there_twice(
+    db: &Database,
+    table: &Arc<Table>,
+    columns: &[usize],
+    values: &[Value],
+) -> Result<bool, SqlError> {
+    let mut select = Select::simple(table, vec![Expr::Const(Value::Bool(true))]);
+    select.filter = has_values(columns, values);
+    select.limit = Some(Expr::Const(Value::Int(2)));
+    let rows = run(db, &select, &[], &Value::Null, &OwnRows::default())?;
+    Ok(rows.len() == 2)
+}
+
+/// The condition that a row has these values in these columns.
+pub(super) fn has_values(columns: &[usize], values: &[Value]) -> Option<Expr> {
+    let equal = columns.iter().zip(values).map(|(column, value)| {
+        let value = Box::new(Expr::Const(value.clone()));
+        Expr::Compare(CompareOp::Equal, Box::new(Expr::Column(*column)), value)
+    });
+    equal.reduce(|a, b| Expr::And(Box::new(a), Box::new(b)))
+}
+
 /// With more keys than this, [`find_referrer`] doesn't compare each row with each of them.
 const MAX_COMPARED: usize = if cfg!(test) { 2 } else { 100 };
 

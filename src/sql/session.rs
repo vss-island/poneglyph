@@ -21,7 +21,7 @@ use super::error::{SqlError, code};
 use super::expr::Expr;
 use super::insert::{self, NewRow};
 use super::plan::{
-    self, AlterPlan, Change, Conflict, Constraint, DropKind, DropPlan, IndexPlan, Insert,
+    self, AlterPlan, Altered, Change, Conflict, Constraint, DropKind, DropPlan, IndexPlan, Insert,
     MAX_CHANGED, NewReference, NewUnique, OnConflict, OutputColumn, Plan, Returning, Select,
     SelectForUpdate, Unchecked, plan,
 };
@@ -571,7 +571,7 @@ impl Session {
                 self.change_tables(tag, change).await?;
                 if let Some(unchecked) = unchecked {
                     // It runs other statements.
-                    Box::pin(self.check_old_rows(&unchecked)).await?;
+                    Box::pin(self.check_old_rows(unchecked)).await?;
                 }
                 Ok(Outcome::Done(tag))
             }
@@ -726,6 +726,7 @@ impl Session {
                 table: table.name.clone(),
                 columns: unique.columns.clone(),
                 is_unique: true,
+                is_filled: true,
             };
             open.writes.must_be_new.insert(open.writes.len());
             open.writes.writes.push(Write::CreateTable {
@@ -828,10 +829,14 @@ impl Session {
 
     /// Finds out whether the rows of a table meet its new constraints, which its new rows do already. If not, or if that
     /// can't be found out, the constraints go away again.
-    async fn check_old_rows(&mut self, unchecked: &Unchecked) -> Result<(), SqlError> {
+    async fn check_old_rows(&mut self, mut unchecked: Unchecked) -> Result<(), SqlError> {
         // Nothing is in it. That was a condition.
         self.transaction = None;
-        let Err(error) = self.look_at_old_rows(unchecked).await else {
+        // If this fails, so does the next step.
+        if let Ok(Some(table)) = self.newest(unchecked.table) {
+            unchecked = unchecked.with_indexes(&table);
+        }
+        let Err(error) = self.look_at_old_rows(&unchecked).await else {
             return Ok(());
         };
         let new = unchecked.constraints.iter().filter(|(_, is_new)| *is_new);
@@ -859,6 +864,14 @@ impl Session {
             let mut result = Ok(());
             for (constraint, _) in &unchecked.constraints {
                 let is_valid = constraint.is_valid(&table).ok_or_else(tables_changed)?;
+                if let (false, Constraint::Unique { .. }) = (is_valid, constraint) {
+                    result = match self.fill_unique(table.number, constraint).await {
+                        Ok(true) => continue,
+                        Ok(false) => Err(constraint.broken(&table)),
+                        Err(e) => Err(e),
+                    };
+                    break;
+                }
                 let search = constraint.search(&table, &catalog);
                 if let (false, Some(search)) = (is_valid, search) {
                     result = match self.finds_a_row(&search).await {
@@ -958,11 +971,12 @@ impl Session {
     ) -> Result<bool, SqlError> {
         let change = |table: &Arc<Table>, _: &Catalog| {
             let mut new = Table::clone(table);
-            for constraint in constraints {
-                constraint.settle(&mut new, is_met);
-            }
             let mut change = Pending::default();
-            if new.encode() != table.encode() {
+            for constraint in constraints {
+                constraint.settle(&mut new, is_met, &mut change);
+            }
+            // Nobody may go on writing the entries of a UNIQUE constraint that is gone.
+            if new.encode() != table.encode() || !change.dropped.is_empty() {
                 let new = (new.name.as_str().into(), new.encode());
                 change.redefined.insert(number, new);
             }
@@ -1194,7 +1208,7 @@ impl Session {
             return Ok(nothing);
         };
         open.keep_fixed_rows()?;
-        open.keep_unique_values()?;
+        open.keep_unique_values(&self.db)?;
         open.need_referred_rows(&self.db)?;
         open.name_versions();
         if open.writes.is_empty() {
@@ -1462,18 +1476,39 @@ impl Open {
         let catalog = self.own.catalog(db);
         let now = self.started_at.clone();
         let new = alter.resolve(&catalog, &|name| self.creates(name), &now)?;
-        let Some((change, unchecked)) = new else {
+        let Some(Altered {
+            change,
+            indexes,
+            unchecked,
+        }) = new
+        else {
             return Ok((false, None));
         };
+        let is_first = self.implicit && self.writes.is_empty();
         let unchecked = (!unchecked.constraints.is_empty()).then_some(unchecked);
-        if unchecked.is_some() && !(self.implicit && self.writes.is_empty()) {
+        if unchecked.is_some() && !is_first {
             let what = "checking old rows for a constraint in a transaction";
             return Err(SqlError::unsupported(what).hint(
                 "Run it without BEGIN. Or add the constraint with NOT VALID here, and use VALIDATE CONSTRAINT after \
                  the COMMIT.",
             ));
         }
+        if !indexes.is_empty() && !is_first {
+            // Later statements of the transaction wouldn't know of the index.
+            let what = "a new UNIQUE constraint for a table in a transaction";
+            return Err(SqlError::unsupported(what).hint("Run it without BEGIN."));
+        }
         let is_changed = self.change_tables(db, &catalog, change)?;
+        for (name, index) in indexes {
+            self.writes.must_be_new.insert(self.writes.len());
+            self.writes.writes.push(Write::CreateTable {
+                name: name.as_str().into(),
+                definition: index.encode(),
+                // The change of the table fails too if it isn't the same any more.
+                needs: Vec::new(),
+            });
+            self.sources.push(Source::Index(name));
+        }
         Ok((is_changed, unchecked))
     }
 
