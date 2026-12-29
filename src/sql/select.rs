@@ -31,7 +31,7 @@ mod access;
 mod part;
 mod scan;
 
-use access::{Access, MAX_ACCESSES, choose_accesses, key_direction};
+use access::{Access, MAX_ACCESSES, choose_accesses, key_cells, key_direction};
 pub(super) use access::{Lookup, can_look_up, cost};
 pub(crate) use part::PartResult;
 use part::merge;
@@ -46,44 +46,79 @@ pub(crate) fn run(
     now: &Value,
     own: &OwnRows,
 ) -> Result<Vec<Vec<Value>>, SqlError> {
-    try_readings(|reading| run_once(db, select, params, now, own, reading))
+    let read = |reading| run_once(db, select, params, now, own, reading);
+    try_readings(Reading::Now, read)
 }
 
-/// With more rows than this, a SELECT gets a thread of its own.
-const MAX_QUICK_ROWS: usize = 1_000;
+// With more than any of these, a SELECT gets a thread of its own, because other clients of the thread
+// would wait too long.
 
-/// Does the same as [`run`] for a SELECT that reads a few rows of one shard. While it waits for the
-/// shard, the thread can do something else. Returns `None` if this isn't such a SELECT.
-pub(crate) async fn run_quickly(
+/// Rows to look at, sort or compute here, and not on the shard.
+const MAX_QUICK_ROWS: usize = 100;
+/// The size of the rows that the transaction has written.
+const MAX_QUICK_BYTES: usize = 64 << 10;
+/// See [`key_cells`].
+const MAX_QUICK_CELLS: usize = 10_000;
+
+/// Does the same as [`run`], but on the threads of the server's runtime. It only blocks its thread if this
+/// isn't a SELECT that reads a few rows of one shard.
+pub(crate) async fn run_on_runtime(
     db: &Database,
     select: &Select,
     params: &[Value],
     now: &Value,
     own: &OwnRows,
-) -> Result<Option<Vec<Vec<Value>>>, SqlError> {
-    let [Relation::Table(table)] = &select.tables[..] else {
-        return Ok(None);
+) -> Result<Vec<Vec<Value>>, SqlError> {
+    let first = match run_quickly(db, select, params, now, own).await? {
+        Quick::Done(rows) => return Ok(rows),
+        Quick::NotTried => Reading::Now,
+        Quick::NeedsPause => Reading::AsOfOneTime,
     };
-    if own.len() > MAX_QUICK_ROWS {
-        return Ok(None);
+    // This waits for the shards, and may have many rows to sort.
+    let read = |reading| run_once(db, select, params, now, own, reading);
+    block_in_place(|| try_readings(first, read))
+}
+
+enum Quick {
+    Done(Vec<Vec<Value>>),
+    /// It reads several shards, or could be much work for this thread.
+    NotTried,
+    /// The shard has too much to read for [`Reading::Now`].
+    NeedsPause,
+}
+
+/// While this waits for the shard, the thread can do something else.
+async fn run_quickly(
+    db: &Database,
+    select: &Select,
+    params: &[Value],
+    now: &Value,
+    own: &OwnRows,
+) -> Result<Quick, SqlError> {
+    let [Relation::Table(table)] = &select.tables[..] else {
+        return Ok(Quick::NotTried);
+    };
+    if own.len() > MAX_QUICK_ROWS || own.bytes() > MAX_QUICK_BYTES {
+        return Ok(Quick::NotTried);
     }
     let mut select = select.clone();
     let Some(bounds) = Bounds::fill(&mut select, params, now)? else {
-        return Ok(Some(Vec::new()));
+        return Ok(Quick::Done(Vec::new()));
     };
+    if key_cells(table, select.filter.as_ref()) > MAX_QUICK_CELLS {
+        return Ok(Quick::NotTried);
+    }
     let count = db.ledger.shard_count();
     let select = Arc::new(select);
     let mut places = Places::find(table, &select, bounds.needed(), None, None, own, count)?;
     if places.shards.len() > 1 {
-        return Ok(None);
+        return Ok(Quick::NotTried);
     }
-    let scan = places.scans(&select, bounds.needed(), ReadAt::Latest, None, false);
-    let scan = scan.into_iter().next();
+    let scans = places.scans(&select, bounds.needed(), ReadAt::Latest, None, false);
     let mut parts = vec![places.own_part];
-    if let Some((shard, scan)) = scan {
+    if let Some((shard, scan)) = scans.into_iter().next() {
         match db.ledger.ask(shard, scan).await.map_err(read_error)? {
-            // The shard has to pause while it reads this.
-            Err(e) if e.code == code::SERIALIZATION => return Ok(None),
+            Err(e) if e.code == code::SERIALIZATION => return Ok(Quick::NeedsPause),
             part => parts.push(part?),
         }
     }
@@ -92,15 +127,19 @@ pub(crate) async fn run_quickly(
     } else {
         bounds.finish(&select, parts)
     };
-    rows.map(Some)
+    rows.map(Quick::Done)
 }
 
-fn try_readings<T>(read: impl Fn(Reading) -> Result<T, SqlError>) -> Result<T, SqlError> {
+/// Leaves out the ways of reading that come before `first`.
+fn try_readings<T>(
+    first: Reading,
+    read: impl Fn(Reading) -> Result<T, SqlError>,
+) -> Result<T, SqlError> {
     // A shard remembers what was replaced in the last seconds, so this rarely takes many tries.
     let mut tries = vec![Reading::Now, Reading::AsOfOneTime, Reading::AsOfOneTime];
     tries.extend([Reading::Whole; 7]);
     let mut result = Err(too_old());
-    for reading in tries {
+    for reading in tries.into_iter().skip_while(|r| *r != first) {
         result = read(reading);
         if !matches!(&result, Err(e) if e.code == code::SERIALIZATION) {
             break;
@@ -137,7 +176,7 @@ pub(super) fn rows_with_keys(
             keys: keys.to_vec(),
             _memory: None,
         };
-        let rows = try_readings(|reading| {
+        let rows = try_readings(Reading::Now, |reading| {
             let parts = fetch(db, &select, None, Some(&lookup), None, own, reading)?;
             merge(&select, parts, None)
         });

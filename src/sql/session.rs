@@ -404,11 +404,7 @@ impl Session {
         let nothing = OwnRows::default();
         let own = own.unwrap_or(&nothing);
         let now = self.now();
-        let rows = match select::run_quickly(&self.db, select, params, &now, own).await? {
-            Some(rows) => rows,
-            // This waits for the shards, and may have many rows to sort.
-            None => block_in_place(|| select::run(&self.db, select, params, &now, own))?,
-        };
+        let rows = select::run_on_runtime(&self.db, select, params, &now, own).await?;
         if let Some(open) = &mut self.transaction {
             let looked_at = open.own.take_looked_at();
             open.pin(looked_at);

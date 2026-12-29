@@ -322,6 +322,8 @@ pub(crate) struct OwnRows {
     looked_at: Mutex<Vec<RowKey>>,
     /// How much work it has left to the shards so far, see [`MAX_WORK`].
     work: usize,
+    /// The size of all rows that were put here, also of those that later ones have replaced.
+    bytes: usize,
 }
 
 /// What a transaction has found with a key.
@@ -364,7 +366,13 @@ impl OwnRows {
         self.rows.get(key)
     }
 
+    /// About how much there is to read, or more.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     pub fn put(&mut self, key: RowKey, row: OwnRow) {
+        self.bytes += key.key.len() + row.value.as_ref().map_or(0, |value| value.len());
         self.rows.insert(key, row);
     }
 
