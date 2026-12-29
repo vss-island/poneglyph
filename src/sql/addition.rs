@@ -259,11 +259,10 @@ impl Sums<'_> {
             sum.limit(Some(low), Some(high));
         }
         for check in &self.table.checks {
-            // The others were right before, and their columns are still the same.
-            if amounts
-                .iter()
-                .any(|(column, _)| check.reads.contains(column))
-            {
+            // The others were right before, and their columns are still the same. Nobody knows that of one that isn't
+            // valid.
+            let is_touched = |(column, _): &(usize, _)| check.reads.contains(column);
+            if !check.is_valid || amounts.iter().any(is_touched) {
                 self.demand(&check.condition, true)?;
             }
         }
@@ -827,6 +826,30 @@ mod tests {
         // Using what is reserved changes both.
         let both = [(1, "balance - 5"), (2, "held - 5")];
         assert_eq!(found(&both, false, ten()), "none");
+    }
+
+    /// Nobody knows whether it was right before.
+    #[test]
+    fn a_check_that_is_not_valid_is_always_computed() {
+        let sql = "CREATE TABLE t (id int PRIMARY KEY, n bigint, state text)";
+        let mut table = testing::catalog(&[sql]).table("t").unwrap().clone();
+        for is_valid in [true, false] {
+            let sql = "state <> 'bad'";
+            let check = Check::new("c".into(), sql.into(), condition(&table, sql));
+            Arc::make_mut(&mut table).checks = vec![Check { is_valid, ..check }];
+            let sum = Expr::Arith(
+                ArithOp::Add,
+                Expr::Column(1).into(),
+                Expr::Const(Value::Int(1)).into(),
+                Type::Int8,
+            );
+            let step = Step::of(table.clone(), None, Some(vec![(1, sum)]));
+            for (state, is_met) in [("good", true), ("bad", false)] {
+                let row = [Value::Int(1), Value::Int(5), Value::Text(state.into())];
+                let added = additions([Some(&step)].into_iter(), &row);
+                assert_eq!(added.is_some(), is_valid || is_met, "{is_valid} {state}");
+            }
+        }
     }
 
     /// A null decides about an `OR` only if nothing goes wrong on its other side.

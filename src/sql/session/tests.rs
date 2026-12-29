@@ -712,3 +712,92 @@ fn a_new_table_does_not_refer_to_one_that_somebody_else_made() {
     assert_eq!(a.run("COMMIT"), Err(code::DUPLICATE_TABLE.into()));
     assert_eq!(a.run("SELECT * FROM staff"), Err(code::NO_TABLE.into()));
 }
+
+/// A transaction from before the constraint can write a row just after a deletion has searched for such rows. The
+/// shards don't know that this row needs the deleted one.
+#[test]
+fn a_foreign_key_is_not_valid_while_older_deletions_can_come() {
+    for (refers_to, sql) in [
+        ("p", "CREATE TABLE p (id int PRIMARY KEY, n int)"),
+        ("c", ""),
+    ] {
+        let mut a = Client::new();
+        a.ok("CREATE TABLE c (id int PRIMARY KEY, p int)");
+        if !sql.is_empty() {
+            a.ok(sql);
+        }
+        a.ok(&format!("INSERT INTO {refers_to} VALUES (7)"));
+        a.ok(&format!(
+            "ALTER TABLE c ADD CONSTRAINT f FOREIGN KEY (p) REFERENCES {refers_to} NOT VALID"
+        ));
+        let mut b = a.other();
+        b.ok(&format!("BEGIN; DELETE FROM {refers_to} WHERE id = 7"));
+        // This is how it arrives: without a word about the row that it refers to.
+        let db = a.session.db.clone();
+        let table = db.catalog().table("c").unwrap().clone();
+        let row = [Value::Int(1), Value::Int(7)];
+        let old = Transaction {
+            writes: vec![Write::InsertRow {
+                key: table.row_key(&row),
+                value: encode_row(&row),
+            }],
+            versions: [(table.number, table.version)].into(),
+            ..Transaction::new()
+        };
+        block_on(db.ledger.commit(old)).unwrap();
+        a.ok("ALTER TABLE c VALIDATE CONSTRAINT f");
+        assert_eq!(b.run("COMMIT"), Err(code::SERIALIZATION.into()));
+        let sql = format!("DELETE FROM {refers_to} WHERE id = 7");
+        assert_eq!(b.run(&sql), Err(code::REFERENCE.into()));
+    }
+}
+
+/// The server can stop after the new definition is there, and before anybody has looked at the old rows.
+#[test]
+fn a_constraint_that_nobody_has_checked_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let client = |db| Client {
+        session: Session::new(Arc::new(db)),
+        _dir: None,
+    };
+    let mut a = client(Database::create(&path, 2).unwrap());
+    a.ok("CREATE TABLE p (id int PRIMARY KEY)");
+    a.ok("CREATE TABLE c (id int PRIMARY KEY, p int, n int)");
+    a.ok("INSERT INTO c VALUES (1, 5, NULL), (2, NULL, -1)");
+    // Only the first of the steps.
+    for sql in [
+        "ALTER TABLE c ALTER n SET NOT NULL",
+        "ALTER TABLE c ADD CONSTRAINT above CHECK (n > 0)",
+        "ALTER TABLE c ADD CONSTRAINT f FOREIGN KEY (p) REFERENCES p",
+    ] {
+        let prepared = a.session.prepare(sql, &[]).unwrap();
+        let Some(Plan::Alter(alter)) = &prepared.plan else {
+            panic!("{sql}");
+        };
+        let mut open = Open::new(true);
+        let (_, unchecked) = open.alter_table(&a.session.db, alter).unwrap();
+        assert_eq!(unchecked.unwrap().constraints.len(), 1);
+        a.session.transaction = Some(open);
+        block_on(a.session.commit()).unwrap();
+    }
+    drop(a);
+
+    let mut a = client(Database::open(&path).unwrap());
+    let nullable = "SELECT is_nullable FROM information_schema.columns \
+                    WHERE table_name = 'c' AND column_name = 'n'";
+    assert_eq!(a.ok(nullable), "YES");
+    for (sql, error) in [
+        ("INSERT INTO c VALUES (3, NULL, NULL)", code::NOT_NULL),
+        ("INSERT INTO c VALUES (3, NULL, 0)", code::CHECK),
+        ("INSERT INTO c VALUES (3, 5, 1)", code::REFERENCE),
+        ("ALTER TABLE c VALIDATE CONSTRAINT above", code::CHECK),
+        ("ALTER TABLE c VALIDATE CONSTRAINT f", code::REFERENCE),
+    ] {
+        assert_eq!(a.run(sql), Err(error.into()), "{sql}");
+    }
+    a.ok("DELETE FROM c");
+    a.ok("INSERT INTO c VALUES (1, NULL, 1)");
+    a.ok("ALTER TABLE c VALIDATE CONSTRAINT above, VALIDATE CONSTRAINT f, ALTER n SET NOT NULL");
+    assert_eq!(a.ok(nullable), "NO");
+}

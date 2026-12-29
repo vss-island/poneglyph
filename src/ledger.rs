@@ -19,7 +19,7 @@ use crate::cluster::moving::MoverThreads;
 use crate::cluster::node_file::{self, LogEnd, NodeFile, OwnFile};
 use crate::log::{FILE_HEADER_LEN, Log, LogIdentity};
 use crate::numbers::{Epoch, ShardCount, Time};
-use crate::question::{Ask, ReadFailure, Tables};
+use crate::question::{Ask, HoldsHaveEnded, ReadFailure, Tables};
 use crate::record::{Copies, TABLES_SHARD};
 use crate::replica::{Files, Members, OpenDirectory, Remedy, Replica, Settings, Vote, VoteFile};
 use crate::shard::{Shard, recover_all};
@@ -385,6 +385,13 @@ impl Ledger {
             Some(shard) => Err(self.unavailable(*shard)),
             None => Ok(answers),
         }
+    }
+
+    /// Waits until all transactions have ended that hold something on any shard now.
+    pub(crate) fn wait_for_holds(&self) -> Result<(), Error> {
+        let shards = self.shard_count().shards();
+        self.ask_each(shards.map(|shard| (shard, HoldsHaveEnded)))?;
+        Ok(())
     }
 
     /// The time of now for a snapshot of all shards. It is not before anything that was

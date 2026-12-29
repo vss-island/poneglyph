@@ -1090,6 +1090,37 @@ async fn a_table_that_another_node_alters_is_new_for_all() {
             .unwrap();
         text(&two, insert).await.unwrap();
     }
+    // A constraint for the old rows, which are on all nodes.
+    let sql = "ALTER TABLE few ADD CONSTRAINT small CHECK (b < 1)";
+    let e = text(&one, sql).await.unwrap_err();
+    assert_eq!(e.code(), Some(&SqlState::CHECK_VIOLATION), "{e:?}");
+    text(&two, "INSERT INTO few VALUES (5, 2)").await.unwrap();
+    text(&two, "ALTER TABLE few ADD CONSTRAINT small CHECK (b < 3)")
+        .await
+        .unwrap();
+    let e = text(&one, "INSERT INTO few VALUES (6, 3)")
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Some(&SqlState::CHECK_VIOLATION), "{e:?}");
+    // The second node doesn't know yet that a row of the other table can be needed now.
+    text(&two, "CREATE TABLE numbers (id int PRIMARY KEY)")
+        .await
+        .unwrap();
+    text(&two, "INSERT INTO numbers VALUES (1), (2), (3)")
+        .await
+        .unwrap();
+    text(
+        &one,
+        "ALTER TABLE few ADD FOREIGN KEY (b) REFERENCES numbers",
+    )
+    .await
+    .unwrap();
+    let e = text(&two, "DELETE FROM numbers WHERE id = 2").await;
+    let expected = Some(&SqlState::FOREIGN_KEY_VIOLATION);
+    assert_eq!(e.unwrap_err().code(), expected);
+    text(&two, "DELETE FROM numbers WHERE id = 3")
+        .await
+        .unwrap();
     text(&one, "ALTER TABLE few ADD c smallint").await.unwrap();
     text(&two, "UPDATE few SET c = 1").await.unwrap();
     text(&one, "ALTER TABLE few ALTER c TYPE int")

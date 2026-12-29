@@ -104,6 +104,10 @@
 //! read. Rows never change with the definition: those that are there, or are posted later by a transaction that was
 //! held before, can have fewer columns than the table. The session and the indexes know what these have instead.
 //!
+//! A new constraint has to hold for those rows too. So before the session looks at all rows, it waits until everything
+//! has ended that the shards held when the new definition was there, see `HoldsHaveEnded`. Then nobody is left who
+//! could still write a row without knowing the constraint.
+//!
 //! # Reads
 //!
 //! A client can have its answer before a participant has heard the decision. So a read first waits
@@ -511,6 +515,12 @@ impl<S: Storage, T> Shard<S, T> {
 
     pub fn state(&self) -> &State {
         &self.state
+    }
+
+    /// Whatever it decides from now on gets a later time.
+    #[cfg(test)]
+    pub fn clock(&self) -> Time {
+        self.clock
     }
 }
 

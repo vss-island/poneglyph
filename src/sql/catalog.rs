@@ -209,9 +209,11 @@ pub(crate) struct Reference {
     pub columns: Vec<usize>,
     /// The name of the other table.
     pub table: String,
+    /// See [`Check::is_valid`].
+    pub is_valid: bool,
 }
 
-/// A condition that all rows of a table meet. The result depends on nothing but the row.
+/// A condition that the rows of a table meet. The result depends on nothing but the row.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Check {
     pub name: String,
@@ -221,6 +223,8 @@ pub(crate) struct Check {
     pub condition: Expr,
     /// The columns that the condition names, as often as it does.
     pub reads: Vec<usize>,
+    /// False if it was added to a table with rows, and nobody has looked yet whether these meet it. New ones have to.
+    pub is_valid: bool,
 }
 
 /// A table of the `information_schema`. Its rows come from the [`Catalog`], and nobody can change them.
@@ -243,7 +247,10 @@ pub(crate) struct Column {
     pub name: String,
     pub ty: Type,
     pub limit: Limit,
+    /// Whether new rows must have a value there.
     pub not_null: bool,
+    /// Whether older rows can still have a null there. Nobody has looked yet.
+    pub may_have_nulls: bool,
     pub default: Option<Default>,
     /// If the column was added to the table later, the value of the rows that were there before.
     pub missing: Option<Value>,
@@ -276,6 +283,7 @@ impl Column {
             ty,
             limit: Limit::None,
             not_null: true,
+            may_have_nulls: false,
             default: None,
             missing: None,
         }
@@ -285,6 +293,7 @@ impl Column {
     pub fn drop(&mut self) {
         self.name = DROPPED.into();
         self.not_null = false;
+        self.may_have_nulls = false;
         self.default = None;
         // So that a value of any type can stay.
         self.limit = Limit::None;
@@ -292,6 +301,11 @@ impl Column {
 
     pub fn is_dropped(&self) -> bool {
         self.name == DROPPED
+    }
+
+    /// Whether no row has a null there.
+    pub fn never_null(&self) -> bool {
+        self.not_null && !self.may_have_nulls
     }
 
     /// Applies the limits of the column to a value of its type.
@@ -329,6 +343,7 @@ impl Check {
             sql,
             reads: condition.columns(),
             condition,
+            is_valid: true,
         }
     }
 }
@@ -523,7 +538,11 @@ impl Table {
     pub fn encode(&self) -> Arc<[u8]> {
         let mut out = Vec::new();
         let mut put = |value: Value| value.store(&mut out);
+        let has_unchecked = self.columns.iter().any(|c| c.may_have_nulls)
+            || self.checks.iter().any(|check| !check.is_valid)
+            || self.references.iter().any(|r| !r.is_valid);
         let version = match &self.placed_by {
+            Some(_) if has_unchecked => 8,
             Some(_) if self.columns.iter().any(|c| c.missing.is_some()) => 7,
             None => 1, // Nobody makes such tables any more, so they have none of the rest.
             Some(_) if !self.references.is_empty() => 4,
@@ -580,10 +599,18 @@ impl Table {
                 }
             }
         }
-        if version == 7 {
+        if version >= 7 {
             for column in &self.columns {
                 put(Value::Bool(column.missing.is_some()));
                 put(column.missing.clone().unwrap_or(Value::Null));
+            }
+        }
+        if version == 8 {
+            let columns = self.columns.iter().map(|c| c.may_have_nulls);
+            let checks = self.checks.iter().map(|check| !check.is_valid);
+            let references = self.references.iter().map(|r| !r.is_valid);
+            for is_unchecked in columns.chain(checks).chain(references) {
+                put(Value::Bool(is_unchecked));
             }
         }
         out.into()
@@ -598,7 +625,7 @@ impl Table {
             }
         }
         let version = int(input)?;
-        if !matches!(version, 1..=4 | 7) {
+        if !matches!(version, 1..=4 | 7 | 8) {
             return None;
         }
         let mut columns = Vec::new();
@@ -630,6 +657,7 @@ impl Table {
                 ty,
                 limit,
                 not_null,
+                may_have_nulls: false,
                 default,
                 missing: None,
             });
@@ -670,14 +698,26 @@ impl Table {
                     name,
                     columns,
                     table,
+                    is_valid: true,
                 });
             }
         }
-        if version == 7 {
+        if version >= 7 {
             for column in &mut columns {
                 let has_value = Value::load(input)? == Value::Bool(true);
                 let value = Value::load(input)?;
                 column.missing = has_value.then_some(value);
+            }
+        }
+        let mut are_checks_valid = vec![true; checks.len()];
+        if version == 8 {
+            let columns = columns.iter_mut().map(|c| &mut c.may_have_nulls);
+            for may_have_nulls in columns {
+                *may_have_nulls = Value::load(input)? == Value::Bool(true);
+            }
+            let references = references.iter_mut().map(|r| &mut r.is_valid);
+            for is_valid in are_checks_valid.iter_mut().chain(references) {
+                *is_valid = Value::load(input)? != Value::Bool(true);
             }
         }
         let valid = input.is_empty()
@@ -698,9 +738,11 @@ impl Table {
             references,
             indexes: Vec::new(),
         });
-        let checks = checks.into_iter().map(|(name, sql)| {
+        let checks = checks.into_iter().zip(are_checks_valid);
+        let checks = checks.map(|((name, sql), is_valid)| {
             let condition = plan::check_condition(&table, &sql).ok()?;
-            Some(Check::new(name, sql, condition))
+            let check = Check::new(name, sql, condition);
+            Some(Check { is_valid, ..check })
         });
         let checks = checks.collect::<Option<_>>()?;
         Arc::make_mut(&mut table).checks = checks;
@@ -900,6 +942,10 @@ impl Catalog {
         newest.filter(|newest| newest.number == table.number)
     }
 
+    pub fn table_with(&self, number: TableNumber) -> Option<&Arc<Table>> {
+        self.tables.values().find(|table| table.number == number)
+    }
+
     /// Whether there is a table or an index with this name.
     pub fn has(&self, name: &str) -> bool {
         self.tables.contains_key(name) || self.indexes.contains_key(name)
@@ -975,7 +1021,7 @@ impl Catalog {
                 }
                 Listed::Columns => {
                     for (i, c) in listed.visible_columns() {
-                        let nullable = text(if c.not_null { "NO" } else { "YES" });
+                        let nullable = text(if c.never_null() { "NO" } else { "YES" });
                         let rest = [
                             text(&c.name),
                             Value::Int(i as i64 + 1),
@@ -1127,6 +1173,7 @@ mod tests {
                 name: name.into(),
                 columns: vec![1, 0],
                 table: "customers".into(),
+                is_valid: name == "a",
             });
             let bytes = other.encode();
             assert_eq!(decode(&bytes), Some(other.clone()));
@@ -1179,6 +1226,7 @@ mod tests {
                 assert_eq!(part, None);
             }
             table.columns[last - 1].drop();
+            table.columns[last].may_have_nulls = true;
             assert_eq!(table.column("a"), None);
         }
     }
