@@ -827,14 +827,17 @@ impl Open {
     }
 
     /// A table that a new one refers to. It can be new as well.
-    fn table(&self, db: &Database, name: &str) -> Result<Arc<Table>, SqlError> {
-        for write in &self.writes.writes {
+    fn table(&mut self, db: &Database, name: &str) -> Result<Arc<Table>, SqlError> {
+        for (index, write) in self.writes.writes.iter().enumerate() {
             if let Write::CreateTable {
                 name: new,
                 definition,
             } = write
                 && **new == *name
             {
+                // With IF NOT EXISTS, it could turn out at the commit that somebody else has made another one
+                // with this name, whose key may be a different one.
+                self.writes.must_be_new.insert(index);
                 // Its number isn't known yet, and doesn't matter.
                 let table = Table::decode(TableNumber::new(0), name, definition);
                 return Ok(Arc::new(table.expect("it was just encoded")));
@@ -910,11 +913,7 @@ impl Open {
         let mut until = catalog.as_of;
         if catalog.referrers(&table.name).next().is_some() {
             // Whatever is made later refers to rows after this time, and the shard notices.
-            until = db.ledger.snapshot().map_err(read_error)?;
-            if db.has_other_nodes {
-                db.reload_catalog().map_err(read_error)?;
-            }
-            catalog = db.catalog();
+            (until, catalog) = db.time_and_catalog().map_err(read_error)?;
             let keys: Vec<_> = deleted.into_iter().map(|(_, values)| values).collect();
             for (referrer, reference) in catalog.referrers(&table.name) {
                 let columns = (referrer, &*reference.columns);

@@ -247,6 +247,7 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
 - **`REFERENCES`** and `FOREIGN KEY` refer to the primary key of another table, or of the same one. The row that a new row
   refers to can change at the same time, so an entry can refer to a busy account.
   - Whether that row is there is checked at the `COMMIT`, which fails with the error 23503 if it isn't.
+    `INSERT … ON CONFLICT DO NOTHING` needs it also for a row that is skipped.
   - A `DELETE` fails at once if there are rows that refer to one of its rows. To find them, it reads the whole
     other table, unless the foreign key is at the start of its primary key.
   - `ON DELETE CASCADE`, `SET NULL` and `SET DEFAULT` don't exist, and neither does `DEFERRABLE`. Delete the other rows

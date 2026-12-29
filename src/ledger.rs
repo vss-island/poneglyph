@@ -281,7 +281,7 @@ impl Ledger {
     }
 
     /// Notes a time that somebody may know of from now on.
-    fn saw(&self, at: Time) {
+    pub(crate) fn saw(&self, at: Time) {
         self.seen.fetch_max(at.get(), Ordering::SeqCst);
     }
 

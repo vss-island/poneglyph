@@ -147,6 +147,20 @@ impl Database {
         self.reload_catalog_at(Some(self.ledger.snapshot()?))
     }
 
+    /// A time that a clock has reached, and a catalog with every table that can ever have a row from before it.
+    fn time_and_catalog(&self) -> Result<(Time, Arc<Catalog>), Error> {
+        let at = self.ledger.snapshot()?;
+        // The clocks of some shards can be behind that time. So a table that somebody makes from now on could
+        // still get rows with an earlier one.
+        if self.has_other_nodes {
+            self.reload_catalog_at(Some(at))?;
+        } else {
+            // Whoever writes to a table that isn't in the catalog yet does that after this.
+            self.ledger.saw(at);
+        }
+        Ok((at, self.catalog()))
+    }
+
     fn reload_catalog_at(&self, as_of: Option<Time>) -> Result<(), Error> {
         let new = load_catalog(&self.ledger, as_of)?;
         let mut catalog = self.catalog.write().unwrap_or_else(PoisonError::into_inner);

@@ -468,8 +468,7 @@ impl State {
         let mut checked = Checked::default();
         let mut writes = Vec::with_capacity(part.len());
         let mut size = 0;
-        // The keys of new rows in `writes`, as soon as they matter.
-        let mut new_rows: Option<HashSet<Key>> = None;
+        let mut new_rows = None;
         for (index, write) in part {
             let index = *index;
             let holder = self.held_keys.get(&write.key()).copied();
@@ -478,14 +477,8 @@ impl State {
                     return Ok(Err(Problem::HeldBy(attempt)));
                 }
                 let write = LoggedWrite::Exists { key: key.clone() };
-                if self.row(key)?.is_none() {
-                    let new_rows = new_rows.get_or_insert_with(|| {
-                        let new = writes.iter().filter(|w| makes_row(w));
-                        new.map(LoggedWrite::key).collect()
-                    });
-                    if !new_rows.contains(&write.key()) {
-                        return Ok(Err(Problem::Rejected(index, Reject::Missing(index))));
-                    }
+                if self.row(key)?.is_none() && !makes_row_of(&writes, &mut new_rows, &write) {
+                    return Ok(Err(Problem::Rejected(index, Reject::Missing(index))));
                 }
                 size += write.encoded_len();
                 writes.push(write);
@@ -1053,11 +1046,11 @@ impl Replay for State {
             | Record::Decided { writes, .. } => &writes[..],
             _ => &[],
         };
+        let mut new_rows = None;
         for (index, write) in writes.iter().enumerate() {
-            let is_new = |earlier: &LoggedWrite| makes_row(earlier) && earlier.key() == write.key();
             if !matches!(self.existing(0, write)?, Ok(None))
                 && !(matches!(write, LoggedWrite::Exists { .. })
-                    && writes[..index].iter().any(is_new))
+                    && makes_row_of(&writes[..index], &mut new_rows, write))
             {
                 let problem = match write {
                     LoggedWrite::ChangeRow { .. } | LoggedWrite::Unchanged { .. } => {
@@ -1090,6 +1083,20 @@ fn makes_row(write: &LoggedWrite) -> bool {
                 ..
             }
     )
+}
+
+/// Whether one of the writes before a [`LoggedWrite::Exists`] makes the row that it needs. All writes of that
+/// kind come last in a transaction, so `new_rows` can keep what the first one has found for the others.
+fn makes_row_of(
+    earlier: &[LoggedWrite],
+    new_rows: &mut Option<HashSet<Key>>,
+    needs: &LoggedWrite,
+) -> bool {
+    let new_rows = new_rows.get_or_insert_with(|| {
+        let new = earlier.iter().filter(|write| makes_row(write));
+        new.map(LoggedWrite::key).collect()
+    });
+    new_rows.contains(&needs.key())
 }
 
 /// An item of the store, or why it can't be read.
