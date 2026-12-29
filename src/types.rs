@@ -69,12 +69,14 @@ pub(crate) enum Write {
     },
     /// Changes the row that is there at the commit, whichever version that is. The shard works out what
     /// comes of it before it writes or holds anything. Fails if a step doesn't apply to the row any more,
-    /// or if there is no row.
+    /// or if there is no row and none to insert.
     Update {
         key: RowKey,
         /// What to do with the row, one after another. The numbers are those in
         /// [`Transaction::steps`].
         steps: Vec<StepNumber>,
+        /// The row to insert if there is none.
+        otherwise: Option<Arc<[u8]>>,
     },
     /// Shard 0 keeps all tables, and numbers them from 0 in the order they were made.
     CreateTable {

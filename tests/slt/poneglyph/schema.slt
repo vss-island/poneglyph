@@ -157,9 +157,6 @@ statement error (0A000)
 INSERT INTO t DEFAULT VALUES
 
 statement error (0A000)
-INSERT INTO t AS x VALUES (1, 'a', 1)
-
-statement error (0A000)
 INSERT INTO t VALUES (1, 'a', 1) ORDER BY 1
 
 statement error (0A000)

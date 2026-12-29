@@ -27,6 +27,12 @@ enum Step {
     /// Takes from the value of a row, if there is enough.
     Take(i64, i64),
     Insert(i64, i64),
+    /// Inserts a row, or adds to the value of the one that is there.
+    Upsert(i64, i64),
+    /// The same, and shows the new row to the client.
+    UpsertAndShow(i64, i64),
+    /// Inserts a row, or takes from the value of the one that is there, if there is enough.
+    UpsertTake(i64, i64),
     Delete(i64),
     /// Gives a row another key.
     Move(i64, i64),
@@ -44,6 +50,15 @@ impl Step {
             AddAndShow(id, n) => format!("{} RETURNING id, n", Add(id, n).sql()),
             Take(id, n) => format!("UPDATE t SET n = n - {n} WHERE id = {id} AND n >= {n}"),
             Insert(id, n) => format!("INSERT INTO t VALUES ({id}, {n})"),
+            Upsert(id, n) => format!(
+                "{} ON CONFLICT (id) DO UPDATE SET n = t.n + excluded.n",
+                Insert(id, n).sql()
+            ),
+            UpsertAndShow(id, n) => format!("{} RETURNING id, n", Upsert(id, n).sql()),
+            UpsertTake(id, n) => format!(
+                "{} ON CONFLICT (id) DO UPDATE SET n = t.n - excluded.n WHERE t.n >= excluded.n",
+                Insert(id, n).sql()
+            ),
             Delete(id) => format!("DELETE FROM t WHERE id = {id}"),
             Move(from, to) => format!("UPDATE t SET id = {to} WHERE id = {from}"),
             Commit => "COMMIT".into(),
@@ -74,17 +89,26 @@ struct Own {
 enum Expects {
     /// Inserted, so nothing.
     Nothing,
-    /// The row as it was then, because the client has seen what the transaction made of it.
-    Version(u64),
-    /// Any row that all of these can change again. The version is the one that they have changed so far.
-    Changeable(u64, Vec<Step>),
+    /// The row as it was then, or none if there was none, because the client has seen what the transaction
+    /// made of it.
+    Version(Option<u64>),
+    Changeable(Changeable),
+}
+
+/// Any row that all of these steps can change again.
+struct Changeable {
+    /// The row that they have changed so far, if there was one.
+    version: Option<u64>,
+    steps: Vec<Step>,
+    /// What is inserted if there is no row at the commit.
+    otherwise: Option<i64>,
 }
 
 /// What an UPDATE or DELETE makes of a row, or `None` if its condition doesn't hold.
 fn changed(step: Step, n: i64) -> Option<Option<i64>> {
     match step {
-        Add(_, by) | AddAndShow(_, by) => Some(Some(n + by)),
-        Take(_, by) => (n >= by).then_some(Some(n - by)),
+        Add(_, by) | AddAndShow(_, by) | Upsert(_, by) | UpsertAndShow(_, by) => Some(Some(n + by)),
+        Take(_, by) | UpsertTake(_, by) => (n >= by).then_some(Some(n - by)),
         Delete(_) => Some(None),
         _ => unreachable!("{step:?} is no such change"),
     }
@@ -132,9 +156,9 @@ impl Model {
     /// The transaction has used what it made of this row, so now it needs exactly that version.
     fn pin(&mut self, who: usize, id: i64) {
         if let Some(own) = self.transactions[who].own.get_mut(&id)
-            && let Expects::Changeable(version, _) = own.expects
+            && let Expects::Changeable(changeable) = &own.expects
         {
-            own.expects = Expects::Version(version);
+            own.expects = Expects::Version(changeable.version);
         }
     }
 
@@ -146,16 +170,65 @@ impl Model {
             self.pin(who, id);
             return None;
         };
-        let version = self.rows.get(&id).map(|(_, version)| *version);
-        let own = self.transactions[who].own.entry(id).or_insert_with(|| Own {
-            value,
-            expects: Expects::Changeable(version.expect("it was found"), Vec::new()),
-        });
-        own.value = value;
-        if let Expects::Changeable(_, steps) = &mut own.expects {
-            steps.push(step);
-        }
+        let otherwise = match step {
+            Upsert(_, n) | UpsertAndShow(_, n) | UpsertTake(_, n) => Some(n),
+            _ => None,
+        };
+        self.leave_open(who, id, value, step, otherwise);
         found
+    }
+
+    /// Notes a change that can be made again at the commit.
+    fn leave_open(
+        &mut self,
+        who: usize,
+        id: i64,
+        value: Option<i64>,
+        step: Step,
+        otherwise: Option<i64>,
+    ) {
+        let version = self.rows.get(&id).map(|(_, version)| *version);
+        let mut can_repeat = true;
+        match self.transactions[who].own.get_mut(&id) {
+            None => {
+                let changeable = Changeable {
+                    version,
+                    steps: vec![step],
+                    otherwise,
+                };
+                let expects = Expects::Changeable(changeable);
+                let own = Own { value, expects };
+                self.transactions[who].own.insert(id, own);
+            }
+            Some(own) => {
+                own.value = value;
+                if let Expects::Changeable(changeable) = &mut own.expects {
+                    changeable.steps.push(step);
+                    // The row that an earlier statement would insert is changed by this one.
+                    if let Some(n) = changeable.otherwise {
+                        changeable.otherwise = changed(step, n).flatten();
+                        can_repeat = changeable.otherwise.is_some();
+                    }
+                }
+            }
+        }
+        if !can_repeat {
+            self.pin(who, id);
+        }
+    }
+
+    /// Returns how many rows it has inserted or changed.
+    fn upsert(&mut self, who: usize, id: i64, n: i64, step: Step) -> usize {
+        if self.seen(who).contains_key(&id) {
+            return self.change(who, id, step).iter().count();
+        }
+        if self.transactions[who].own.contains_key(&id) {
+            // The transaction has deleted it.
+            assert!(self.insert(who, id, n));
+        } else {
+            self.leave_open(who, id, Some(n), step, Some(n));
+        }
+        1
     }
 
     /// Returns false if the transaction itself has such a row already.
@@ -191,6 +264,12 @@ impl Model {
                 let found = self.change(who, id, step).flatten();
                 self.pin(who, id);
                 Answer::Rows(found.map(|n| (id, n)).into_iter().collect())
+            }
+            Upsert(id, n) | UpsertTake(id, n) => Answer::Changed(self.upsert(who, id, n, step)),
+            UpsertAndShow(id, n) => {
+                self.upsert(who, id, n, step);
+                self.pin(who, id);
+                Answer::Rows([(id, self.seen(who)[&id])].into())
             }
             Insert(..) | Move(..) => {
                 let (to, n) = match step {
@@ -230,10 +309,13 @@ impl Model {
             let now = self.rows.get(id);
             match &own.expects {
                 Expects::Nothing if now.is_some() => problems.push(DUPLICATE),
-                Expects::Version(v) if now.is_none_or(|(_, now)| now != v) => {
+                Expects::Version(v) if now.map(|(_, now)| *now) != *v => {
                     problems.push(CONFLICT);
                 }
-                Expects::Changeable(_, steps) => {
+                Expects::Changeable(Changeable {
+                    otherwise: Some(n), ..
+                }) if now.is_none() => own.value = Some(*n),
+                Expects::Changeable(Changeable { steps, .. }) => {
                     let start = now.map(|(n, _)| *n);
                     // Outside, whether all worked so far, and inside, whether there still is a row.
                     let end = steps
@@ -342,7 +424,7 @@ fn orders(a: usize, b: usize) -> Vec<Vec<usize>> {
     all
 }
 
-const TRANSACTIONS: [&[Step]; 12] = [
+const TRANSACTIONS: [&[Step]; 17] = [
     &[Read, Read, Commit],
     // A payment, which changes two rows.
     &[Take(1, 8), Add(2, 8), Commit],
@@ -357,6 +439,11 @@ const TRANSACTIONS: [&[Step]; 12] = [
     &[Delete(1), Insert(1, 11), Commit],
     &[Move(1, 3), Read, Commit],
     &[Delete(2), Commit],
+    &[Upsert(3, 4), Upsert(1, 4), Commit],
+    &[UpsertAndShow(3, 5), Commit],
+    &[UpsertTake(3, 6), Take(3, 2), Add(3, 1), Commit],
+    &[Upsert(2, 9), Take(2, 12), Commit],
+    &[Upsert(3, 7), Delete(3), Upsert(3, 2), Commit],
 ];
 
 #[test]
@@ -373,7 +460,7 @@ fn two_transactions_in_every_order() {
             }
         }
     }
-    assert!(count > 1_900, "only {count}");
+    assert!(count > 4_000, "only {count}");
 }
 
 /// Three transactions have too many orders to try them all.
@@ -388,13 +475,16 @@ fn three_random_transactions_in_random_orders() {
             for _ in 0..1 + rng.below(4) {
                 let id = 1 + rng.below(4) as i64;
                 let n = 1 + rng.below(15) as i64;
-                steps.push(match rng.below(8) {
+                steps.push(match rng.below(12) {
                     0 => Read,
                     1 | 2 => Add(id, n),
                     3 => Take(id, n),
                     4 => Insert(id, n),
                     5 => Delete(id),
                     6 => AddAndShow(id, n),
+                    7 | 8 => Upsert(id, n),
+                    9 => UpsertAndShow(id, n),
+                    10 => UpsertTake(id, n),
                     // To another row, because one that stays isn't new.
                     _ => Move(id, id % 4 + 1),
                 });
