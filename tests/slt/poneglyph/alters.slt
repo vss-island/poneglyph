@@ -308,3 +308,49 @@ UPDATE nodes SET down = 1, up = 1
 
 statement ok
 ALTER TABLE nodes VALIDATE CONSTRAINT nodes_up_fkey
+
+# A new foreign key and other changes of both tables in one transaction.
+statement ok
+CREATE TABLE above (id int PRIMARY KEY)
+
+statement ok
+CREATE TABLE below (id int PRIMARY KEY, a int)
+
+statement ok
+INSERT INTO below VALUES (1, 5)
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE above ADD n int
+
+statement ok
+ALTER TABLE below ADD CONSTRAINT f FOREIGN KEY (a) REFERENCES above NOT VALID
+
+statement ok
+ALTER TABLE above RENAME TO over
+
+statement ok
+ALTER TABLE below RENAME a TO b
+
+statement ok
+COMMIT
+
+statement ok
+INSERT INTO over VALUES (1, 2)
+
+statement error (23503)
+INSERT INTO below VALUES (2, 2)
+
+statement error (23503)
+ALTER TABLE below VALIDATE CONSTRAINT f
+
+statement ok
+INSERT INTO over VALUES (5, 2)
+
+statement ok
+ALTER TABLE below VALIDATE CONSTRAINT f
+
+statement error (23503)
+DELETE FROM over WHERE id = 5

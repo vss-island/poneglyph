@@ -27,7 +27,7 @@ use super::write::default_value;
 use crate::numbers::TableNumber;
 use crate::sql::bind::{column_type, name_of, split_name};
 use crate::sql::catalog::{
-    Catalog, Check, Column, Default, Limit, NewIndex, Pending, Table, TableIndex,
+    Catalog, Check, Column, Default, Limit, NewIndex, Pending, Reference, Table, TableIndex,
 };
 use crate::sql::error::{SqlError, code};
 use crate::sql::value::{Type, Value};
@@ -311,7 +311,28 @@ pub(crate) enum Constraint {
     NotNull(usize),
 }
 
+impl Unchecked {
+    /// The tables that its foreign keys refer to, unless they are valid by now.
+    pub fn referred(&self, table: &Table, catalog: &Catalog) -> Vec<Arc<Table>> {
+        let references = self
+            .constraints
+            .iter()
+            .filter_map(|(c, _)| c.reference(table));
+        let unchecked = references.filter(|r| !r.is_valid);
+        let tables = unchecked.filter_map(|r| catalog.table(&r.table).cloned());
+        tables.collect()
+    }
+}
+
 impl Constraint {
+    /// The foreign key, if it is one and is still there.
+    pub fn reference<'a>(&self, table: &'a Table) -> Option<&'a Reference> {
+        let Self::Reference(name) = self else {
+            return None;
+        };
+        table.references.iter().find(|r| r.name == *name)
+    }
+
     /// Whether all rows of the table are known to meet it. `None` if it isn't there any more.
     pub fn is_valid(&self, table: &Table) -> Option<bool> {
         match self {
@@ -319,10 +340,7 @@ impl Constraint {
                 let check = table.checks.iter().find(|check| check.name == *name);
                 check.map(|check| check.is_valid)
             }
-            Self::Reference(name) => {
-                let reference = table.references.iter().find(|r| r.name == *name);
-                reference.map(|r| r.is_valid)
-            }
+            Self::Reference(_) => self.reference(table).map(|r| r.is_valid),
             Self::NotNull(index) => {
                 let column = &table.columns[*index];
                 column.not_null.then_some(!column.may_have_nulls)
@@ -371,8 +389,8 @@ impl Constraint {
                 let column = quoted(&table.columns[*index].name);
                 format!("SELECT 1 FROM {name} WHERE {column} IS NULL LIMIT 1")
             }
-            Self::Reference(reference) => {
-                let reference = table.references.iter().find(|r| r.name == *reference)?;
+            Self::Reference(_) => {
+                let reference = self.reference(table)?;
                 let other = catalog.table(&reference.table)?;
                 let pairs = reference.columns.iter().zip(&other.key);
                 let pairs = pairs.map(|(column, of_key)| {

@@ -848,13 +848,18 @@ impl Session {
     async fn look_at_old_rows(&mut self, unchecked: &Unchecked) -> Result<(), SqlError> {
         for _ in 0..MAX_CHECKS {
             let table = self.newest(unchecked.table)?.ok_or_else(tables_changed)?;
-            // Whoever began before the constraint was there may still write rows that break it, or delete what they
-            // refer to. Whoever comes later is refused.
+            // Whoever began before the constraint was there may still write rows that break it. Whoever comes later is
+            // refused.
             block_in_place(|| self.db.ledger.wait_for_holds()).map_err(read_error)?;
+            let Some(table) = self.refuse_old_deletions(table, unchecked).await? else {
+                continue;
+            };
+            let catalog = self.db.catalog();
+            let referred = unchecked.referred(&table, &catalog);
             let mut result = Ok(());
             for (constraint, _) in &unchecked.constraints {
                 let is_valid = constraint.is_valid(&table).ok_or_else(tables_changed)?;
-                let search = constraint.search(&table, &self.db.catalog());
+                let search = constraint.search(&table, &catalog);
                 if let (false, Some(search)) = (is_valid, search) {
                     result = match self.finds_a_row(&search).await {
                         Ok(false) => continue,
@@ -864,9 +869,14 @@ impl Session {
                     break;
                 }
             }
-            // If somebody has altered the table meanwhile, this says nothing.
+            // If somebody has altered the tables meanwhile, this says nothing.
             let newest = self.newest(unchecked.table)?;
-            if newest.is_none_or(|newest| newest.version != table.version) {
+            let catalog = self.db.catalog();
+            let is_same = |old: &Arc<Table>| {
+                let new = catalog.table_with(old.number);
+                new.is_some_and(|new| new.version == old.version)
+            };
+            if newest.is_none() || !is_same(&table) || !referred.iter().all(is_same) {
                 continue;
             }
             result?;
@@ -881,6 +891,45 @@ impl Session {
             }
         }
         Err(tables_changed())
+    }
+
+    /// Makes sure that nobody deletes a row any more without knowing all rows that refer to it by an unchecked foreign
+    /// key. Returns the table as it is then, or `None` if somebody else has altered it.
+    ///
+    /// Everything that was held when the foreign key was made must have ended. Such a transaction can have written a
+    /// row that refers to another one without telling the shard of that one. A deletion that knows the foreign key,
+    /// but has searched before that row was there, would be accepted at any time after this. So the tables that are
+    /// referred to are redefined once more, as they are. Then deletions have to search again.
+    async fn refuse_old_deletions(
+        &mut self,
+        table: Arc<Table>,
+        unchecked: &Unchecked,
+    ) -> Result<Option<Arc<Table>>, SqlError> {
+        if unchecked.referred(&table, &self.db.catalog()).is_empty() {
+            return Ok(Some(table));
+        }
+        let change = |table: &Arc<Table>, catalog: &Catalog| {
+            let mut change = Pending::default();
+            for other in unchecked.referred(table, catalog) {
+                let same = (other.name.as_str().into(), other.encode());
+                change.redefined.insert(other.number, same);
+            }
+            change
+        };
+        let version = Some(table.version);
+        if !self.redefine(table.number, version, change).await? {
+            return Ok(None);
+        }
+        // Those that are still held will be seen.
+        block_in_place(|| self.db.ledger.wait_for_holds()).map_err(read_error)?;
+        let refers_to_itself = |r: &Reference| !r.is_valid && r.table == table.name;
+        let is_redefined = unchecked.constraints.iter().any(|(constraint, _)| {
+            let reference = constraint.reference(&table);
+            reference.is_some_and(refers_to_itself)
+        });
+        let expected = table.version + TableVersion::from(is_redefined);
+        let newest = self.newest(table.number)?;
+        Ok(newest.filter(|newest| newest.version == expected))
     }
 
     /// A table as it is now.
@@ -907,6 +956,29 @@ impl Session {
         constraints: &[Constraint],
         is_met: bool,
     ) -> Result<bool, SqlError> {
+        let change = |table: &Arc<Table>, _: &Catalog| {
+            let mut new = Table::clone(table);
+            for constraint in constraints {
+                constraint.settle(&mut new, is_met);
+            }
+            let mut change = Pending::default();
+            if new.encode() != table.encode() {
+                let new = (new.name.as_str().into(), new.encode());
+                change.redefined.insert(number, new);
+            }
+            change
+        };
+        self.redefine(number, version, change).await
+    }
+
+    /// Commits a change that is worked out from a table as it is now. Returns `false` if the table has another version
+    /// than this one.
+    async fn redefine(
+        &mut self,
+        number: TableNumber,
+        version: Option<TableVersion>,
+        change: impl Fn(&Arc<Table>, &Catalog) -> Pending,
+    ) -> Result<bool, SqlError> {
         let started = Instant::now();
         loop {
             if self.db.has_other_nodes {
@@ -919,17 +991,8 @@ impl Session {
             if version.is_some_and(|version| version != table.version) {
                 return Ok(false);
             }
-            let mut new = Table::clone(table);
-            for constraint in constraints {
-                constraint.settle(&mut new, is_met);
-            }
-            let mut change = Pending::default();
-            if new.encode() != table.encode() {
-                let new = (new.name.as_str().into(), new.encode());
-                change.redefined.insert(number, new);
-            }
             let mut open = Open::new(true);
-            if !open.change_tables(&self.db, &catalog, change)? {
+            if !open.change_tables(&self.db, &catalog, change(table, &catalog))? {
                 return Ok(true);
             }
             self.transaction = Some(open);

@@ -299,6 +299,8 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
       new rows, and can be added in a transaction. `VALIDATE CONSTRAINT` checks the old rows later.
     - If the server stops in between, the constraint stays as `NOT VALID`. Run `VALIDATE CONSTRAINT`, or `SET NOT NULL` again.
     - For a foreign key, neither table can have more than 5 million rows, the limit for a join. Without a check it can.
+    - Transactions that have deleted rows of the table that a new foreign key refers to, and aren't done yet, fail at the
+      `COMMIT` with the error 40001. `VALIDATE CONSTRAINT` does the same.
   - `ADD UNIQUE`, `ADD COLUMN … UNIQUE` and `ADD CONSTRAINT … USING INDEX` don't exist yet.
   - A transaction can't use the rows of a table any more once it has altered it, and can't alter a table whose rows it
     has changed. Other transactions that have changed rows of the table and aren't done yet fail at the `COMMIT` with
