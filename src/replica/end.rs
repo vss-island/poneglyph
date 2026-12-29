@@ -12,6 +12,7 @@ use std::io;
 
 use super::vote::file_name;
 use crate::log::LogIdentity;
+use crate::numbers::Epoch;
 use crate::record::take;
 use crate::storage::{Directory, StoredFile};
 
@@ -23,7 +24,7 @@ const LEN: usize = 54;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct End {
     /// The term of the last frame.
-    pub term: u64,
+    pub term: Epoch,
     pub frames: u64,
 }
 
@@ -107,7 +108,7 @@ fn encode(end: End, offset: u64, identity: &LogIdentity) -> Vec<u8> {
 fn decode(bytes: &[u8], identity: &LogIdentity) -> Option<(End, u64)> {
     let mut input = bytes.get(MAGIC.len() + 18..)?;
     let end = End {
-        term: u64::from_le_bytes(take(&mut input)?),
+        term: Epoch::from_le_bytes(take(&mut input)?),
         frames: u64::from_le_bytes(take(&mut input)?),
     };
     let offset = u64::from_le_bytes(take(&mut input)?);
@@ -135,7 +136,10 @@ mod tests {
             (file.end(), file.offset())
         };
         assert_eq!(open(&directory), (End::default(), 0));
-        let end = End { term: 3, frames: 9 };
+        let end = End {
+            term: Epoch::new(3),
+            frames: 9,
+        };
         let mut file = EndFile::open(&directory, ID).unwrap();
         file.set_now(end, 1000).unwrap();
         assert_eq!(open(&directory), (end, 1000));

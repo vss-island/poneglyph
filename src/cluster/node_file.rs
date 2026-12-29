@@ -10,6 +10,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use serde::{Deserialize, Serialize};
 
 use crate::log::LogPosition;
+use crate::numbers::Epoch;
 use crate::storage::sync_dir;
 use crate::types::{Error, ShardId};
 
@@ -59,7 +60,7 @@ pub(crate) struct NodeFile {
     pub shards: Vec<Holding>,
     /// The epochs with which other nodes got shards that used to be here. A node that has been away
     /// since before that may still offer an older copy.
-    pub left: BTreeMap<ShardId, u64>,
+    pub left: BTreeMap<ShardId, Epoch>,
     /// Set once another node has said that these are not the newest files of this node. They never get
     /// newer, but each start counts, so the others would accept them at some point.
     pub is_refused: bool,
@@ -72,7 +73,7 @@ pub(crate) struct NodeFile {
 pub(crate) struct Holding {
     pub shard: ShardId,
     /// How often the shard has moved, plus one. The node with the highest number has the shard.
-    pub epoch: u64,
+    pub epoch: Epoch,
     /// Set if the shard was given to another node, which has the shard from this epoch on. The files
     /// only stay until that node has them all.
     pub given: Option<Given>,
@@ -127,7 +128,7 @@ impl NodeFile {
         };
         let shards = shards.into_iter().map(|(shard, copies)| Holding {
             shard,
-            epoch: 1,
+            epoch: Epoch::FIRST,
             given: None,
             copies,
         });
@@ -184,19 +185,19 @@ impl NodeFile {
     }
 
     /// Forgets a shard, which another node has with a higher epoch.
-    pub fn remove(&mut self, shard: ShardId, epoch: u64) {
+    pub fn remove(&mut self, shard: ShardId, epoch: Epoch) {
         self.shards.retain(|h| h.shard != shard);
         self.left.insert(shard, epoch);
     }
 
     /// Whether a shard has already been here with this epoch or a later one, or still is.
-    pub fn is_past(&self, shard: ShardId, epoch: u64) -> bool {
+    pub fn is_past(&self, shard: ShardId, epoch: Epoch) -> bool {
         self.left.get(&shard).is_some_and(|left| *left >= epoch)
             || self.get(shard).is_some_and(|h| h.epoch >= epoch)
     }
 
     /// The shards that run only on this node, and their epochs.
-    pub fn running(&self) -> Vec<(ShardId, u64)> {
+    pub fn running(&self) -> Vec<(ShardId, Epoch)> {
         let shards = self.shards.iter();
         let shards = shards.filter(|h| h.given.is_none() && h.copies.is_empty());
         shards.map(|h| (h.shard, h.epoch)).collect()
@@ -278,8 +279,12 @@ impl NodeFile {
                 _ => return None,
             },
         };
-        let left = (0..take_u16(input)?)
-            .map(|_| Some((ShardId(take_u16(input)?), u64::from_le_bytes(take(input)?))));
+        let left = (0..take_u16(input)?).map(|_| {
+            Some((
+                ShardId(take_u16(input)?),
+                Epoch::from_le_bytes(take(input)?),
+            ))
+        });
         let left = left.collect::<Option<_>>()?;
         let known = (0..take_u16(input)?).map(|_| Some((take_u16(input)?, take_start(input)?)));
         let known = known.collect::<Option<_>>()?;
@@ -315,7 +320,7 @@ fn take_holding(input: &mut &[u8], version: u32) -> Option<Holding> {
     let to = take_u16(input)?;
     let last_crc = u32::from_le_bytes(take(input)?);
     let len = u64::from_le_bytes(take(input)?);
-    let epoch = u64::from_le_bytes(take(input)?);
+    let epoch = Epoch::from_le_bytes(take(input)?);
     let end = LogEnd { len, last_crc };
     let copies = match version {
         OLD_VERSION => 0,
@@ -388,8 +393,8 @@ mod tests {
         .unwrap();
         let other = NodeFile::new(4, Vec::new()).unwrap();
         file.known.insert(4, other.start);
-        file.left.insert(ShardId(9), 1 << 33);
-        file.shards[1].epoch = 5;
+        file.left.insert(ShardId(9), Epoch::new(1 << 33));
+        file.shards[1].epoch = Epoch::new(5);
         file.shards[1].given = Some(Given {
             to: 2,
             end: LogEnd {
@@ -411,7 +416,7 @@ mod tests {
     #[test]
     fn a_file_from_before_there_were_copies_can_be_read() {
         let mut file = NodeFile::new(3, vec![(ShardId(5), Vec::new())]).unwrap();
-        file.left.insert(ShardId(9), 7);
+        file.left.insert(ShardId(9), Epoch::new(7));
         let mut bytes = file.encode();
         // Behind the magic, version, number, start, count and the one shard are the number of its copies
         // and whether the node was refused.

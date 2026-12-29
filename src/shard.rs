@@ -116,7 +116,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::log::{Log, LogIdentity, LogPosition, MAX_PAYLOAD};
-use crate::numbers::{AttemptNumber, Lsn, ShardCount, StepNumber, Time};
+use crate::numbers::{AttemptNumber, Epoch, Lsn, ShardCount, StepNumber, Time};
 use crate::pace::Pace;
 use crate::record::{Attempt, Copies, Entry, Key, LoggedWrite, Record};
 use crate::state::{Checked, HasPosted, Hold, Part, Problem, State};
@@ -529,7 +529,7 @@ impl<S: Storage, T> Shard<S, T> {
     }
 
     /// Sets the epoch with which this node has the shard. See [`Log::set_epoch`].
-    pub fn set_epoch(&mut self, epoch: u64) -> Result<(), StorageError> {
+    pub fn set_epoch(&mut self, epoch: Epoch) -> Result<(), StorageError> {
         self.log.set_epoch(epoch)
     }
 

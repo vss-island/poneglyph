@@ -202,7 +202,7 @@ fn read_error(e: Error) -> SqlError {
 mod tests {
     use super::*;
     use crate::cluster::wire::{Frame, ReadError, Request, Response};
-    use crate::numbers::Time;
+    use crate::numbers::{Epoch, Time};
     use crate::question::{Answer, Question, Tables};
     use crate::types::ShardId;
 
@@ -225,7 +225,7 @@ mod tests {
         let (outgoing, mut frames) = tokio::sync::mpsc::unbounded_channel();
         let (keep, _kept) = tokio::sync::oneshot::channel();
         places.connected(&link, outgoing.clone(), keep);
-        places.running_on(&link, &outgoing, &[(ShardId(0), 1)]);
+        places.running_on(&link, &outgoing, &[(ShardId(0), Epoch::FIRST)]);
         let node_1 = std::thread::spawn(move || {
             let mut answers = vec![
                 Response::Clock(Time::new(1)),
