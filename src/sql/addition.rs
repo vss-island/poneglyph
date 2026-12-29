@@ -569,6 +569,7 @@ mod tests {
             placed_by: Some(vec![0]),
             checks: Vec::new(),
             references: Vec::new(),
+            indexes: Vec::new(),
         })
     }
 

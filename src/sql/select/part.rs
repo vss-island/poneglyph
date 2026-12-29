@@ -13,6 +13,10 @@ pub(in crate::sql) struct Part<S> {
     needed: Option<usize>,
     /// The rows come in the order of the result.
     pub(super) is_ordered: bool,
+    /// The shard hasn't heard of the index that the scan asked for.
+    pub(super) lacks_index: bool,
+    /// The shard has an index that the node which asks doesn't know, because another node has made it.
+    pub(super) has_new_index: bool,
     pub(super) rows: Vec<Sortable>,
     groups: Groups,
     /// For joins, the size of the result.
@@ -38,6 +42,8 @@ impl<S: Deref<Target = Select>> Part<S> {
             select,
             needed,
             is_ordered: false,
+            lacks_index: false,
+            has_new_index: false,
             rows: Vec::new(),
             groups: HashMap::new(),
             memory,
@@ -137,6 +143,8 @@ impl<S: Deref<Target = Select>> Part<S> {
         PartResult {
             rows: self.rows,
             groups: self.groups,
+            lacks_index: self.lacks_index,
+            has_new_index: self.has_new_index,
             memory: self.memory,
         }
     }
@@ -147,6 +155,10 @@ impl<S: Deref<Target = Select>> Part<S> {
 pub(crate) struct PartResult {
     pub(super) rows: Vec<Sortable>,
     groups: Groups,
+    /// See [`Part::lacks_index`].
+    pub(super) lacks_index: bool,
+    /// See [`Part::has_new_index`].
+    pub(super) has_new_index: bool,
     /// Not set for what another node has sent.
     #[serde(skip)]
     pub(super) memory: Option<Reserved>,

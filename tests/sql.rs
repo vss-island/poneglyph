@@ -485,7 +485,7 @@ async fn what_is_not_supported_is_refused() {
         "CREATE TABLE u (a int PRIMARY KEY REFERENCES t (a) ON DELETE CASCADE)",
         "CREATE TEMPORARY TABLE u (a int PRIMARY KEY)",
         "CREATE TABLE u AS SELECT 1",
-        "CREATE INDEX i ON t (b)",
+        "CREATE UNIQUE INDEX i ON t (b)",
         "SELECT varchar(1) 'abc'",
         "INSERT INTO t (other.a) VALUES (1)",
         "ALTER TABLE t ADD COLUMN c int",

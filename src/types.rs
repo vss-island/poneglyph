@@ -96,6 +96,15 @@ pub(crate) enum Write {
         name: Arc<str>,
         definition: Arc<[u8]>,
     },
+    /// Tells one shard that there is an index. It must be in the list of tables already, because its number comes
+    /// from there.
+    BuildIndex {
+        shard: ShardId,
+        index: TableNumber,
+        table: TableNumber,
+        /// Their positions.
+        columns: Arc<[u16]>,
+    },
 }
 
 /// What the [`Write::Update`]s of a transaction do. Many rows can share a step.

@@ -23,6 +23,8 @@ pub(crate) struct Attempt {
 pub(crate) enum Key {
     Row(RowKey),
     Table(Arc<str>),
+    /// An index on one shard.
+    Index(ShardId, TableNumber),
 }
 
 /// The shard that keeps the table definitions.
@@ -40,6 +42,7 @@ impl Key {
         match self {
             Self::Row(key) => key.shard(shard_count),
             Self::Table(_) => TABLES_SHARD,
+            Self::Index(shard, _) => *shard,
         }
     }
 }
@@ -71,6 +74,13 @@ pub(crate) enum LoggedWrite {
         name: Arc<str>,
         definition: Arc<[u8]>,
     },
+    /// See [`Write::BuildIndex`].
+    BuildIndex {
+        shard: ShardId,
+        index: TableNumber,
+        table: TableNumber,
+        columns: Arc<[u16]>,
+    },
 }
 
 impl Write {
@@ -82,6 +92,7 @@ impl Write {
             | Self::Unchanged { key, .. }
             | Self::Exists { key } => Key::Row(key.clone()),
             Self::CreateTable { name, .. } => Key::Table(name.clone()),
+            Self::BuildIndex { shard, index, .. } => Key::Index(*shard, *index),
         }
     }
 
@@ -106,6 +117,7 @@ impl Write {
             Self::Unchanged { key, .. } => len_of_unchanged(key),
             Self::Exists { key } => len_of_exists(key),
             Self::CreateTable { name, definition } => len_of_table(name, definition),
+            Self::BuildIndex { columns, .. } => 13 + 2 * columns.len(),
         }
     }
 }
@@ -119,6 +131,7 @@ impl LoggedWrite {
             | Self::Unchanged { key, .. }
             | Self::Exists { key } => Key::Row(key.clone()),
             Self::CreateTable { name, .. } => Key::Table(name.clone()),
+            Self::BuildIndex { shard, index, .. } => Key::Index(*shard, *index),
         }
     }
 
@@ -141,6 +154,7 @@ impl LoggedWrite {
             Self::Unchanged { key, .. } => len_of_unchanged(key),
             Self::Exists { key } => len_of_exists(key),
             Self::CreateTable { name, definition } => len_of_table(name, definition),
+            Self::BuildIndex { columns, .. } => 13 + 2 * columns.len(),
         }
     }
 }
@@ -460,6 +474,16 @@ pub(crate) fn put_writes(out: &mut Vec<u8>, writes: &[LoggedWrite]) {
                 out.push(8);
                 put_row_key(out, key);
             }
+            LoggedWrite::BuildIndex {
+                shard,
+                index,
+                table,
+                columns,
+            } => {
+                out.push(9);
+                out.extend(shard.0.to_le_bytes());
+                put_index(out, *index, *table, columns);
+            }
             LoggedWrite::ChangeRow {
                 key,
                 expected,
@@ -522,10 +546,40 @@ pub(crate) fn take_writes(input: &mut &[u8]) -> Option<Vec<LoggedWrite>> {
             [8] => LoggedWrite::Exists {
                 key: take_row_key(input)?,
             },
+            [9] => {
+                let shard = ShardId(u16::from_le_bytes(take(input)?));
+                let (index, table, columns) = take_index(input)?;
+                LoggedWrite::BuildIndex {
+                    shard,
+                    index,
+                    table,
+                    columns,
+                }
+            }
             _ => return None,
         });
     }
     Some(writes)
+}
+
+pub(crate) fn put_index(
+    out: &mut Vec<u8>,
+    index: TableNumber,
+    table: TableNumber,
+    columns: &[u16],
+) {
+    out.extend(index.to_le_bytes());
+    out.extend(table.to_le_bytes());
+    out.extend((columns.len() as u16).to_le_bytes());
+    out.extend(columns.iter().flat_map(|c| c.to_le_bytes()));
+}
+
+pub(crate) fn take_index(input: &mut &[u8]) -> Option<(TableNumber, TableNumber, Arc<[u16]>)> {
+    let index = TableNumber::from_le_bytes(take(input)?);
+    let table = TableNumber::from_le_bytes(take(input)?);
+    let count = u16::from_le_bytes(take(input)?);
+    let columns = (0..count).map(|_| Some(u16::from_le_bytes(take(input)?)));
+    Some((index, table, columns.collect::<Option<_>>()?))
 }
 
 fn put_addition(out: &mut Vec<u8>, addition: &Addition) {
@@ -641,6 +695,12 @@ mod tests {
                 version: Time::new(1 << 60),
             },
             LoggedWrite::Exists { key: key.clone() },
+            LoggedWrite::BuildIndex {
+                shard: ShardId(3),
+                index: TableNumber::new(9),
+                table: TableNumber::new(7),
+                columns: [4, 0].into(),
+            },
             LoggedWrite::InsertRow {
                 key: key.clone(),
                 value: [].into(),

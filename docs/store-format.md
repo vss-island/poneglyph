@@ -49,6 +49,9 @@ The state outside the runs is:
 - the undecided transactions of which the log has a hold: a count (4), then for each its attempt (10),
   the number of participants (2), the participants (2 each), the time when the coordinator started it
   (8), the time when this shard held it (8), and its writes as in the log
+- the indexes, unless there is none: a count (4), then for each its number (4), its table (4), the number of
+  columns (2), their positions (2 each), the time from which on it can be used (8), and 1 (1) if it has all entries. If
+  it hasn't, 0 (1), length (4) and the first key of the table whose row may have no entry yet
 
 ## Run
 
@@ -76,10 +79,14 @@ The first byte of a key is its kind. Numbers in keys are big-endian, so that the
 | --- | --- | --- |
 | 4, row | table (4), key of the row as in the log | posting time (8), row as in the log |
 | 5, decision | number of the attempt (8) | posting time (8) |
+| 6, entry of an index | number of the index (4), values, key of the row as in the log | length of the values (2) |
 
 Kinds 1 to 3 were for the accounts and transfers that older versions had built in.
 
-The filter has the keys of rows.
+The values in an entry are those of the columns of the index. Null is a 1, and any other value is a 0 and then
+its bytes as in a key. If they take more than 1,000 bytes, the rest is cut off.
+
+The filter has the keys of rows, and not those of entries of an index.
 
 If several runs have the same key, the newest one counts. Rows are written again when SQL changes them. A deleted row is an entry without a
 value, until no older run is left that could have the row. Everything else is written once.

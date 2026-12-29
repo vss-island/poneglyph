@@ -13,6 +13,8 @@ use sqlparser::ast::{self, Statement as Sql};
 
 pub(crate) use check::check_condition;
 use create_table::plan_create_table;
+pub(crate) use index::IndexPlan;
+use index::plan_create_index;
 pub(crate) use parse::{backup, parse};
 use query::{plan_for_update, plan_query};
 pub(crate) use reference::NewReference;
@@ -29,6 +31,7 @@ use crate::shard::MAX_TRANSACTION;
 mod check;
 mod create_table;
 mod from;
+mod index;
 mod parse;
 mod query;
 mod reference;
@@ -47,6 +50,7 @@ pub(crate) enum Plan {
         references: Vec<NewReference>,
         if_not_exists: bool,
     },
+    CreateIndex(IndexPlan),
     Begin {
         read_only: bool,
     },
@@ -223,6 +227,7 @@ pub(crate) fn plan(
             insert, catalog, params,
         )?))),
         Sql::CreateTable(create) => plan_create_table(create),
+        Sql::CreateIndex(create) => plan_create_index(create),
         Sql::Update(update) => Ok(Plan::Change(Arc::new(plan_update(
             update, catalog, params,
         )?))),

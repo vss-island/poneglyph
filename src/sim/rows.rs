@@ -5,11 +5,15 @@
 //! got lost can be noticed.
 
 use super::*;
+use crate::indexes::Usable;
 use crate::log::{LogPosition, Replay};
 
 const PURSES: u8 = 8;
 const TOTAL: u64 = 1_000;
 const TABLE: TableNumber = TableNumber::new(4);
+/// An index of the amounts, and one of the moves and the amounts.
+const INDEXES: [(TableNumber, &[u16]); 2] =
+    [(TableNumber::new(5), &[0]), (TableNumber::new(6), &[1, 0])];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Purse {
@@ -241,6 +245,8 @@ fn rows_change_as_a_whole_and_no_change_gets_lost() {
     let mut relied_on = 0;
     let (mut made, mut refused, mut restarts) = (0, 0, 0);
     let (mut snapshots, mut too_late) = (0, 0);
+    let by_index = Arc::new(AtomicUsize::new(0));
+    let mut compared = 0;
     for seed in seeds(400) {
         println!("seed {seed}"); // Shown only if the test fails.
         let shards = 1 + seed as usize % 4;
@@ -266,6 +272,9 @@ fn rows_change_as_a_whole_and_no_change_gets_lost() {
         // What each snapshot has found so far, by its time.
         type Found = BTreeMap<(Time, usize), Vec<Option<Purse>>>;
         let found = Arc::new(Mutex::new(Found::new()));
+        // The same rows without and with an index, for each shard.
+        type Pairs = BTreeMap<(usize, usize), Vec<Vec<Vec<Value>>>>;
+        let pairs = Arc::new(Mutex::new(Pairs::new()));
         for round in 0..500 {
             let shard = c.rng.below(shards as u64) as usize;
             match c.rng.below(20) {
@@ -275,6 +284,18 @@ fn rows_change_as_a_whole_and_no_change_gets_lost() {
                     c.submit(transaction);
                 }
                 4 => c.disturb(shard),
+                // Only some runs have indexes, because these keep additions from sharing a row.
+                11 if seed % 2 == 0 && c.rng.below(10) == 0 => {
+                    let (index, columns) = INDEXES[c.rng.below(2) as usize];
+                    let shards = (0..shards as u16).map(ShardId);
+                    let writes = shards.map(|shard| Write::BuildIndex {
+                        shard,
+                        index,
+                        table: TABLE,
+                        columns: columns.into(),
+                    });
+                    c.submit(all_of(writes.collect::<Vec<_>>()));
+                }
                 6 => {
                     for input in &c.inboxes[shard] {
                         if let Input::Peer { from, at, message } = input {
@@ -303,7 +324,35 @@ fn rows_change_as_a_whole_and_no_change_gets_lost() {
                         Some(Direction::Descending),
                     ];
                     let direction = directions[c.rng.below(3) as usize];
-                    for inbox in &mut c.inboxes {
+                    let (index, _) = INDEXES[c.rng.below(2) as usize];
+                    for (shard, inbox) in c.inboxes.iter_mut().enumerate() {
+                        for way in 0..2 {
+                            let scan = Scan::rows(TABLE, 2, direction, ReadAt::AsOf(at));
+                            let scan = match way {
+                                0 => scan,
+                                _ => scan.by_index(index),
+                            };
+                            let (pairs, by_index) = (Arc::clone(&pairs), Arc::clone(&by_index));
+                            let run = Arc::new(scan).read(move |answer| {
+                                let Ok(Ok(part)) = answer else { return };
+                                let mut rows = part.into_values();
+                                rows.sort_by_key(|row| Purse::from_values(row).moves);
+                                rows.sort_by_key(|row| Purse::from_values(row).amount);
+                                lock(&pairs).entry((round, shard)).or_default().push(rows);
+                            });
+                            inbox.push_back(Input::Read {
+                                scope: Scope::Snapshot(at),
+                                run: Box::new(move |state, pace| {
+                                    if let Ok(state) = state
+                                        && way == 1
+                                        && state.usable(index, at) == Usable::Yes
+                                    {
+                                        by_index.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    run(state, pace)
+                                }),
+                            });
+                        }
                         let found = Arc::clone(&found);
                         let scan = Arc::new(Scan::rows(TABLE, 2, direction, ReadAt::AsOf(at)));
                         let run = scan.read(move |answer| {
@@ -315,7 +364,7 @@ fn rows_change_as_a_whole_and_no_change_gets_lost() {
                             let purses =
                                 rows.map(|rows| rows.iter().map(|r| Purse::from_values(r)).sum());
                             let mut found = lock(&found);
-                            found.entry((at, round as usize)).or_default().push(purses);
+                            found.entry((at, round)).or_default().push(purses);
                         });
                         inbox.push_back(Input::Read {
                             scope: Scope::Snapshot(at),
@@ -354,6 +403,10 @@ fn rows_change_as_a_whole_and_no_change_gets_lost() {
                 None => too_late += 1,
             }
         }
+        for pair in lock(&pairs).values().filter(|pair| pair.len() == 2) {
+            assert_eq!(pair[0], pair[1], "an index has other rows");
+            compared += 1;
+        }
         let states = c.shards.iter().map(|s| purses(s.state()));
         let all: Purse = states.sum();
         assert_eq!(all.amount, TOTAL, "a change was made only in part");
@@ -391,6 +444,9 @@ fn rows_change_as_a_whole_and_no_change_gets_lost() {
     println!("{made} changes, {refused} refused, {restarts} restarts");
     println!("{snapshots} snapshots, {too_late} came too late");
     assert!(made > 10_000 && refused > 1_000 && restarts > 500);
+    let by_index = by_index.load(Ordering::Relaxed);
+    println!("{by_index} reads used an index, and {compared} were compared");
+    assert!(by_index > 1_000 && compared > 2_000);
     println!("{relied_on} rows that had to stay the same");
     assert!(snapshots > 2_000 && too_late > 10);
     assert!(relied_on > 1_000);

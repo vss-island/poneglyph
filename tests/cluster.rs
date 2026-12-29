@@ -31,9 +31,13 @@ const TABLES: &str = "
     );
     CREATE TABLE IF NOT EXISTS entries (
         account uuid, id uuid, amount bigint, PRIMARY KEY (account, id)
-    )";
+    );
+    CREATE INDEX IF NOT EXISTS entries_by_amount ON entries (amount, account);
+    CREATE INDEX IF NOT EXISTS transfers_by_amount ON transfers (amount)";
 /// This asks every shard.
 const SUM: &str = "SELECT sum(amount) FROM entries";
+/// The same rows, but found with an index.
+const SUM_BY_INDEX: &str = "SELECT sum(amount) FROM entries WHERE amount > -1000000000";
 
 /// What a proxy does with the connection between two nodes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -499,7 +503,7 @@ async fn audit(servers: Arc<Servers>, seed: u64, end: Instant) -> usize {
         let Some(client) = connect_anywhere(&servers, &mut random).await else {
             continue;
         };
-        let balance = text(&client, SUM).await;
+        let balance = text(&client, [SUM, SUM_BY_INDEX][answers % 2]).await;
         let count = text(&client, "SELECT count(*) FROM transfers").await;
         let purses = text(&client, "SELECT sum(n) FROM purses").await;
         // Two tables, read on all nodes at the same time.
@@ -765,11 +769,13 @@ async fn make_trouble(count: usize, copies: u16, with_moves: bool) {
             }
         }
         let client = servers.connect(node).await;
-        let sql = "SELECT id, debit_account, credit_account, amount FROM transfers";
-        let rows = text(&client, sql).await.unwrap();
-        let mut rows: Vec<_> = rows.split(' ').collect();
-        rows.sort();
-        assert!(rows == transfers, "node {} has other transfers", node + 1);
+        for filter in ["", " WHERE amount > -1000000000"] {
+            let sql = "SELECT id, debit_account, credit_account, amount FROM transfers";
+            let rows = text(&client, &format!("{sql}{filter}")).await.unwrap();
+            let mut rows: Vec<_> = rows.split(' ').collect();
+            rows.sort();
+            assert!(rows == transfers, "node {} has other transfers", node + 1);
+        }
         let mut purses = [100; 6];
         let passed = text(&client, "SELECT giver, taker FROM passed").await;
         for row in passed.unwrap().split(' ') {
@@ -858,6 +864,47 @@ async fn a_node_that_is_away_only_stops_its_own_shards() {
     text(&two, &insert(&vec![(on_shard(5), a, far, 1)]))
         .await
         .unwrap();
+}
+
+/// A shard tells a node of an index that another node has made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_uses_the_index_that_another_node_makes() {
+    let servers = Servers::start(2).await;
+    let (one, two) = (servers.connect(0).await, servers.connect(1).await);
+    text(&one, "CREATE TABLE notes (id int PRIMARY KEY, n int)")
+        .await
+        .unwrap();
+    for part in 0..10 {
+        let rows = (0..5_000).map(|i| part * 5_000 + i);
+        let rows = rows.map(|id| format!("({id}, {})", id / 2));
+        let rows = rows.collect::<Vec<_>>().join(", ");
+        let sql = format!("INSERT INTO notes VALUES {rows}");
+        text(&one, &sql).await.unwrap();
+    }
+    // It was prepared before there is an index.
+    let sql = "SELECT id FROM notes WHERE n = $1 ORDER BY id";
+    let query = one.prepare(sql).await.unwrap();
+    let time = async || {
+        let mut best = PATIENCE;
+        for n in 1000..1010 {
+            let start = Instant::now();
+            let rows = one.query(&query, &[&n]).await.unwrap();
+            best = best.min(start.elapsed());
+            let ids: Vec<i32> = rows.iter().map(|row| row.get(0)).collect();
+            assert_eq!(ids, [2 * n, 2 * n + 1]);
+        }
+        best
+    };
+    let before = time().await;
+    text(&two, "CREATE INDEX ON notes (n)").await.unwrap();
+    let start = Instant::now();
+    loop {
+        let after = time().await;
+        if after * 4 < before {
+            break;
+        }
+        assert!(start.elapsed() < PATIENCE, "{before:?}, {after:?}");
+    }
 }
 
 /// A node can hear of a new table only when it needs it. So it has to notice in time that a new one refers to

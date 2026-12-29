@@ -82,6 +82,17 @@ impl Scan {
 }
 
 impl Scan {
+    /// The same by all entries of an index.
+    #[cfg(test)]
+    pub fn by_index(self, index: TableNumber) -> Self {
+        let accesses = vec![Access::Index {
+            index,
+            place: None,
+            range: RowRange::default(),
+        }];
+        Self { accesses, ..self }
+    }
+
     /// The same for one row.
     #[cfg(test)]
     pub fn of_row(self, key: RowKey) -> Self {
@@ -106,13 +117,17 @@ pub(crate) struct Running {
     /// The access that is being read, and how far.
     access: usize,
     seen: Seen,
+    /// The shard can't use the index, so this looks at everything.
+    without_index: bool,
+    /// Whether the values of an entry were cut off, so that the order of the entries says nothing.
+    is_cut: bool,
 }
 
 /// How far a scan has come in one access.
 #[derive(Clone)]
 enum Seen {
     Nothing,
-    /// Up to the one with this key.
+    /// Up to the one with this key, or up to this entry of an index.
     Rows(Arc<[u8]>),
 }
 
@@ -131,6 +146,8 @@ impl Running {
             part: None,
             access: 0,
             seen: Seen::Nothing,
+            without_index: false,
+            is_cut: false,
         }
     }
 
@@ -166,11 +183,29 @@ impl Running {
                 } else {
                     None
                 };
-                none.insert(Part::new(scan.select.clone(), scan.needed, memory))
+                let part = none.insert(Part::new(scan.select.clone(), scan.needed, memory));
+                let table = scan.table();
+                part.has_new_index = state.has_other_indexes(table.number, &table.indexes);
+                if let Some(Access::Index { index, .. }) = scan.accesses.first() {
+                    let usable = state.usable(*index, at);
+                    self.without_index = usable != Usable::Yes;
+                    part.lacks_index = usable == Usable::Unknown;
+                }
+                part
             }
         };
-        while let Some(access) = scan.accesses.get(self.access) {
-            match scan.add(state, at, access, &self.seen, part, pace)? {
+        let accesses = match self.without_index {
+            true => &[Access::Everything],
+            false => &scan.accesses[..],
+        };
+        let direction = scan
+            .direction
+            .filter(|_| accesses.len() == 1 && !self.without_index);
+        while let Some(access) = accesses.get(self.access) {
+            part.is_ordered = direction.is_some() && !self.is_cut;
+            let direction = direction.unwrap_or(Direction::Ascending);
+            let place = (access, direction, &self.seen);
+            match scan.add(state, at, place, part, &mut self.is_cut, pace)? {
                 Step::Done => {
                     self.access += 1;
                     self.seen = Seen::Nothing;
@@ -181,7 +216,7 @@ impl Running {
                     return Ok(false);
                 }
             }
-            if self.access < scan.accesses.len() && pace.is_over() {
+            if self.access < accesses.len() && pace.is_over() {
                 return Ok(false);
             }
         }
@@ -190,19 +225,24 @@ impl Running {
 }
 
 impl Scan {
+    fn table(&self) -> &Table {
+        match &self.select.tables[0] {
+            Relation::Table(table) => table,
+            Relation::Schema(_) => unreachable!("a shard has only ordinary tables"),
+        }
+    }
+
     /// Adds the rows that were in one place at a time, except for those that it has seen.
     fn add(
         &self,
         state: &State,
         at: Time,
-        access: &Access,
-        seen: &Seen,
+        (access, direction, seen): (&Access, Direction, &Seen),
         part: &mut Part<Arc<Select>>,
+        is_cut: &mut bool,
         pace: &Pace,
     ) -> Result<Step, SqlError> {
-        let Relation::Table(table) = &self.select.tables[0] else {
-            unreachable!("a shard has only ordinary tables");
-        };
+        let table = self.table();
         let is_full = match access {
             _ if !state.has_rows_at(at) => return Err(too_old()),
             Access::Row(key) => match state.row_at(key, at)? {
@@ -211,10 +251,32 @@ impl Scan {
                     .is_full(),
                 None => false,
             },
+            Access::Index { index, range, .. } => {
+                let mut range = range.clone();
+                if let Seen::Rows(entry) = seen {
+                    range = range.beyond(entry, direction);
+                }
+                for found in state.rows_by_index(*index, at, &range, direction)? {
+                    let found = found?;
+                    if found.is_cut {
+                        *is_cut = true;
+                        part.is_ordered = false;
+                    }
+                    if let Some((key, row)) = found.row
+                        && !self.hidden.contains(&key)
+                        && part
+                            .add_stored(table, &row.value, Some(row.posted_at))?
+                            .is_full()
+                    {
+                        return Ok(Step::Full);
+                    }
+                    if pace.is_over() {
+                        return Ok(Step::Pause(Seen::Rows(found.entry)));
+                    }
+                }
+                false
+            }
             _ => {
-                let direction = self.direction.filter(|_| self.accesses.len() == 1);
-                part.is_ordered = direction.is_some();
-                let direction = direction.unwrap_or(Direction::Ascending);
                 let mut range = match access {
                     Access::Rows { range, .. } => range.clone(),
                     _ => RowRange::default(),

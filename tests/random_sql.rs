@@ -166,7 +166,8 @@ async fn a_condition_splits_a_table_into_three() {
 }
 
 /// A condition on the first columns of a key reads only a part of the table, in order. `(…) IS TRUE`
-/// hides it from the planner, so the database looks at every row and sorts them.
+/// hides it from the planner, so the database looks at every row and sorts them. The same goes for
+/// indexes.
 #[tokio::test]
 async fn ways_to_find_rows_agree() {
     const VALUES: [(&str, &[&str]); 8] = [
@@ -236,7 +237,17 @@ async fn ways_to_find_rows_agree() {
             let values: Vec<_> = (0..count).map(|i| constant(rng, i)).collect();
             format!("INSERT INTO t VALUES ({}, {v})", values.join(", "))
         };
+        let indexes = rng.below(4);
+        let indexed_at: Vec<_> = (0..indexes).map(|_| rng.below(81)).collect();
         for v in 0..80 {
+            for _ in indexed_at.iter().filter(|at| **at == v) {
+                let mut columns: Vec<_> = (0..count).map(|i| format!("c{i}")).collect();
+                columns.insert(rng.below(count + 1), "v".into());
+                columns.rotate_left(rng.below(count + 1));
+                columns.truncate(1 + rng.below(count + 1));
+                let index = format!("CREATE INDEX ON t ({})", columns.join(", "));
+                load(&client, &[index]).await;
+            }
             // Many of these are there already.
             let _ = ask(&client, &insert(&mut rng, v), Protocol::Simple).await;
         }
@@ -310,6 +321,7 @@ async fn ways_to_find_rows_agree() {
                             let columns = (0..count).fold(order.clone(), |order, i| {
                                 order.replace(&format!("c{i}"), &format!("coalesce(c{i}, NULL)"))
                             });
+                            let columns = columns.replace('v', "coalesce(v, NULL)");
                             hidden.replace('@', &columns)
                         }
                     };

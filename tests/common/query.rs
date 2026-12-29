@@ -692,7 +692,7 @@ impl<'a> Generator<'a> {
 const ROWS: usize = 40;
 
 /// The statements that make and fill a random table. Its key is `k`, and one value in five of its
-/// other columns is null.
+/// other columns is null. It can have indexes, which must not change any answer.
 pub fn random_table(rng: &mut Rng, name: &str) -> Vec<String> {
     let columns: Vec<_> = TYPES
         .iter()
@@ -708,6 +708,16 @@ pub fn random_table(rng: &mut Rng, name: &str) -> Vec<String> {
     // Several statements, so that the rows are in several transactions.
     for part in rows.chunks(7) {
         statements.push(format!("INSERT INTO {name} VALUES {}", part.join(", ")));
+    }
+    for _ in 0..rng.below(4) {
+        let columns = (0..1 + rng.below(3)).map(|_| match rng.one_in(6) {
+            true => "k",
+            false => rng.pick(&TYPES).column(),
+        });
+        let columns = columns.collect::<Vec<_>>().join(", ");
+        let index = format!("CREATE INDEX ON {name} ({columns})");
+        // Before the rows, between them or after them.
+        statements.insert(1 + rng.below(statements.len()), index);
     }
     statements
 }

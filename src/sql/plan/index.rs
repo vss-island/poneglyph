@@ -1,0 +1,146 @@
+//! CREATE INDEX.
+
+use sqlparser::ast::{self, Expr as Ast, IndexType};
+
+use super::Plan;
+use super::check::constraint_name;
+use super::create_table::check_name;
+use crate::sql::bind::{name_of, split_name};
+use crate::sql::catalog::{NewIndex, Table};
+use crate::sql::error::{SqlError, code};
+
+/// The most columns of an index, as in Postgres.
+const MAX_COLUMNS: usize = 32;
+
+pub(super) fn plan_create_index(create: &ast::CreateIndex) -> Result<Plan, SqlError> {
+    let no = |what: &str| Err(SqlError::unsupported(what));
+    // Every field is here, so that none can be ignored.
+    let ast::CreateIndex {
+        name,
+        table_name,
+        using,
+        columns,
+        unique,
+        concurrently,
+        r#async,
+        if_not_exists,
+        include,
+        nulls_distinct,
+        with,
+        predicate,
+        index_options,
+        alter_options,
+    } = create;
+    if *unique {
+        return no("CREATE UNIQUE INDEX");
+    }
+    if *concurrently {
+        let hint = "Leave it out. An index never keeps anybody from writing.";
+        return Err(SqlError::unsupported("CREATE INDEX CONCURRENTLY").hint(hint));
+    }
+    if !matches!(using, None | Some(IndexType::BTree)) {
+        return no("an index that is not a btree");
+    }
+    if predicate.is_some() {
+        return no("an index with WHERE");
+    }
+    let has_more = *r#async
+        || !include.is_empty()
+        || nulls_distinct.is_some()
+        || !with.is_empty()
+        || !index_options.is_empty()
+        || !alter_options.is_empty();
+    if has_more {
+        return Err(super::unsupported_clause(create));
+    }
+    let public = |schema: Option<String>| match schema.as_deref() {
+        None | Some("public") => Ok(()),
+        _ => Err(SqlError::unsupported("a schema other than public")),
+    };
+    let name = match name {
+        Some(name) => {
+            let (schema, name) = split_name(name)?;
+            // Postgres doesn't allow it at all, because it is always that of the table.
+            if schema.is_some() {
+                return Err(super::unsupported_clause(create));
+            }
+            check_name(&name)?;
+            Some(name)
+        }
+        None if *if_not_exists => {
+            let message = "IF NOT EXISTS needs a name for the index";
+            return Err(SqlError::new(code::SYNTAX, message));
+        }
+        None => None,
+    };
+    let (schema, table) = split_name(table_name)?;
+    public(schema)?;
+    let mut names = Vec::new();
+    for column in columns {
+        let Ast::Identifier(name) = &column.column.expr else {
+            return no("an index on an expression");
+        };
+        let ast::OrderByOptions { sort, nulls_first } = &column.column.options;
+        // This is the order that it has.
+        let is_plain =
+            matches!(sort, None | Some(ast::OrderBySort::Asc)) && *nulls_first != Some(true);
+        if !is_plain {
+            return Err(
+                SqlError::unsupported("the order of a column in an index").hint(
+                    "Leave it out. An index can be read in both directions, so it also helps with ORDER BY … DESC.",
+                ),
+            );
+        }
+        if column.operator_class.is_some() || column.column.with_fill.is_some() {
+            return Err(super::unsupported_clause(create));
+        }
+        names.push(name_of(name));
+    }
+    if names.len() > MAX_COLUMNS {
+        let message = format!("cannot use more than {MAX_COLUMNS} columns in an index");
+        return Err(SqlError::new(code::TOO_MANY_COLUMNS, message));
+    }
+    Ok(Plan::CreateIndex(IndexPlan {
+        name,
+        table,
+        columns: names,
+        if_not_exists: *if_not_exists,
+    }))
+}
+
+/// An index whose table isn't known yet, because it can be one that the same transaction makes.
+#[derive(Clone, Debug)]
+pub(crate) struct IndexPlan {
+    pub name: Option<String>,
+    pub table: String,
+    pub columns: Vec<String>,
+    pub if_not_exists: bool,
+}
+
+impl IndexPlan {
+    /// The index and its name. Without a name, it gets the same as in Postgres.
+    pub fn resolve(
+        &self,
+        table: &Table,
+        is_taken: impl Fn(&str) -> bool,
+    ) -> Result<(String, NewIndex), SqlError> {
+        let columns = self.columns.iter().map(|name| {
+            table.column(name).ok_or_else(|| {
+                let message = format!("column \"{name}\" does not exist");
+                SqlError::new(code::NO_COLUMN, message)
+            })
+        });
+        let index = NewIndex {
+            table: table.name.clone(),
+            columns: columns.collect::<Result<_, _>>()?,
+        };
+        let name = match &self.name {
+            Some(name) => name.clone(),
+            None => {
+                let columns = self.columns.join("_");
+                constraint_name(&table.name, Some(&columns), "idx", is_taken)
+            }
+        };
+        Ok((name, index))
+    }
+}

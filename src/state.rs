@@ -8,22 +8,25 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::iter::Peekable;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::adders::{Adders, fits};
 use crate::entry;
+use crate::indexes::{Index, IndexEntry, Progress, Usable};
 use crate::log::{LogIdentity, LogPosition, Replay};
-use crate::numbers::{AttemptNumber, Lsn, ShardCount, TableNumber, Time};
+use crate::numbers::{AttemptNumber, Lsn, RowPlace, ShardCount, TableNumber, Time};
 use crate::old_rows::OldRows;
 use crate::record::{
-    Attempt, Entry, Key, LoggedWrite, Record, put_attempt, put_bytes, put_writes, take,
-    take_attempt, take_bytes, take_writes,
+    Attempt, Entry, Key, LoggedWrite, Record, put_attempt, put_bytes, put_index, put_writes, take,
+    take_attempt, take_bytes, take_index, take_writes,
 };
 use crate::references::References;
 use crate::shard::MAX_TRANSACTION;
 use crate::sql::addition::{Addition, add_to, additions, load_row};
+use crate::sql::catalog::TableIndex;
 use crate::sql::change::{Step, work_out};
 use crate::storage::{Directory, StorageError};
 use crate::store::{Checkpoint, Direction, Scan, Store};
@@ -75,6 +78,17 @@ type KeyAndRow = (Arc<[u8]>, Row);
 /// The same for a time at which the row may not have been there.
 type KeyAndPastRow = (Arc<[u8]>, Option<Row>);
 
+/// See [`State::rows_by_index`].
+pub(crate) struct Indexed {
+    pub entry: Arc<[u8]>,
+    pub is_cut: bool,
+    /// With its key as in its [`RowKey`].
+    pub row: Option<(Arc<[u8]>, Row)>,
+}
+
+/// Bytes of rows that get their entries in one go, roughly.
+const BUILD_STEP: usize = if cfg!(test) { 300 } else { 64 << 10 };
+
 /// A table definition. Its position in [`State::tables`] is its number.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Table {
@@ -112,6 +126,10 @@ pub(crate) struct State {
     store: Store,
     /// What the last changes of rows replaced.
     old_rows: OldRows,
+    /// By their table.
+    indexes: BTreeMap<TableNumber, Vec<Index>>,
+    /// The end of the log at the last [`Self::maintain`], if nothing was applied since.
+    unchanged_since: Option<LogPosition>,
     /// The attempts of other shards that this one has posted lately.
     posted: Posted,
     /// The highest [`Record::Ceiling`].
@@ -151,6 +169,8 @@ impl State {
             adding: BTreeSet::new(),
             store,
             old_rows: OldRows::new(memory, last_at),
+            indexes: BTreeMap::new(),
+            unchanged_since: None,
             posted: Posted::new(last_at),
             ceiling: Time::ZERO,
             attempts: AttemptNumber::new(0),
@@ -173,8 +193,29 @@ impl State {
     }
 
     /// Everything that is not in the store as entries: the ceiling, the numbers of attempts, the tables
-    /// and the logged holds.
+    /// the logged holds, and the indexes.
     fn extra(&self) -> Vec<u8> {
+        let mut out = self.extra_without_indexes();
+        // Older versions can still read this if there is none.
+        if !self.indexes.is_empty() {
+            let indexes = self.indexes.values().flatten();
+            out.extend((indexes.clone().count() as u32).to_le_bytes());
+            for index in indexes {
+                put_index(&mut out, index.number, index.table, &index.columns);
+                out.extend(index.usable_from.to_le_bytes());
+                match &index.progress {
+                    Progress::Building(from) => {
+                        out.push(0);
+                        put_bytes(&mut out, from);
+                    }
+                    Progress::Ready => out.push(1),
+                }
+            }
+        }
+        out
+    }
+
+    fn extra_without_indexes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend(self.ceiling.to_le_bytes());
         out.extend(self.attempts.to_le_bytes());
@@ -225,6 +266,24 @@ impl State {
             };
             self.add_hold(attempt, hold).ok()?;
         }
+        if !input.is_empty() {
+            for _ in 0..u32::from_le_bytes(take(input)?) {
+                let (number, table, columns) = take_index(input)?;
+                let usable_from = Time::from_le_bytes(take(input)?);
+                let progress = match take(input)? {
+                    [0] => Progress::Building(take_bytes(input)?.into()),
+                    [1] => Progress::Ready,
+                    _ => return None,
+                };
+                self.indexes.entry(table).or_default().push(Index {
+                    number,
+                    table,
+                    columns,
+                    usable_from,
+                    progress,
+                });
+            }
+        }
         input.is_empty().then_some(())
     }
 
@@ -234,16 +293,19 @@ impl State {
         if self.store.is_full() || position.offset - self.saved >= self.max_replay {
             self.save(position)?;
         }
+        self.unchanged_since = Some(position);
+        self.build_indexes()?;
         self.store.keep_up()
     }
 
     /// Whether [`Self::work`] has something to do.
     pub fn has_work(&self) -> bool {
-        self.store.has_work()
+        self.store.has_work() || self.can_build()
     }
 
     /// Does a small piece of the work on disk that [`Self::maintain`] would do later.
     pub fn work(&mut self) -> Result<(), StorageError> {
+        self.build_indexes()?;
         self.store.step()
     }
 
@@ -251,6 +313,110 @@ impl State {
         self.saved = position.offset;
         let extra = self.extra();
         self.store.freeze(Checkpoint { position, extra })
+    }
+
+    /// Whether an index lacks entries, and the store has room for them.
+    fn can_build(&self) -> bool {
+        let mut indexes = self.indexes.values().flatten();
+        indexes.any(|i| matches!(i.progress, Progress::Building(_)))
+            && (self.unchanged_since.is_some() || !self.store.is_full())
+    }
+
+    /// Makes the entries of an index for some more rows, if there is one that lacks them.
+    fn build_indexes(&mut self) -> Result<(), StorageError> {
+        if !self.can_build() {
+            return Ok(());
+        }
+        if let Some(position) = self.unchanged_since
+            && self.store.is_full()
+        {
+            self.save(position)?;
+        }
+        let mut indexes = self.indexes.values().flatten();
+        let next = indexes.find_map(|index| match &index.progress {
+            Progress::Building(from) => Some((index.clone(), from.clone())),
+            _ => None,
+        });
+        let Some((index, start)) = next else {
+            return Ok(());
+        };
+        let range = RowRange { start, end: None };
+        let mut entries = Vec::new();
+        let mut size = 0;
+        let mut progress = Progress::Ready;
+        for found in self.rows(index.table, &range, Direction::Ascending)? {
+            let (key, row) = found?;
+            size += 100 + key.len() + row.value.len();
+            let entry = index.entry(&key, &row.value);
+            entries.push(entry.ok_or_else(|| unreadable("a row"))?);
+            if size >= BUILD_STEP {
+                progress = Progress::Building([&key, &[0][..]].concat());
+                break;
+            }
+        }
+        for entry in entries {
+            let key = entry::index_key(index.number, &entry.key);
+            self.store.put(&key, &entry.value());
+        }
+        let mut indexes = self.indexes.values_mut().flatten();
+        if let Some(index) = indexes.find(|i| i.number == index.number) {
+            index.progress = progress;
+        }
+        Ok(())
+    }
+
+    /// Changes the entries of a row whose value changes at a time.
+    fn index(
+        &mut self,
+        key: &RowKey,
+        old: Option<&[u8]>,
+        new: Option<&[u8]>,
+        at: Time,
+    ) -> Result<(), Wrong> {
+        for index in self.indexes.get(&key.table).into_iter().flatten() {
+            let entry = |row: &[u8]| {
+                let entry = index.entry(&key.key, row);
+                entry.ok_or_else(|| format!("{key:?} has a value that can't be read"))
+            };
+            let old = old.map(entry).transpose()?;
+            let new = new.map(entry).transpose()?;
+            if old == new {
+                continue;
+            }
+            if let Some(old) = old {
+                self.store.delete(&entry::index_key(index.number, &old.key));
+                let row = Row {
+                    value: old.value().into(),
+                    // Whoever finds it looks whether the row had it then.
+                    posted_at: Time::ZERO,
+                };
+                self.old_rows.add(&index.old_key(&old), row, at);
+            }
+            if let Some(new) = new {
+                let key = entry::index_key(index.number, &new.key);
+                self.store.put(&key, &new.value());
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the table has an index that isn't in this list.
+    pub fn has_other_indexes(&self, table: TableNumber, known: &[TableIndex]) -> bool {
+        let mut indexes = self.indexes.get(&table).into_iter().flatten();
+        indexes.any(|i| known.iter().all(|known| known.number != i.number))
+    }
+
+    fn find_index(&self, number: TableNumber) -> Option<&Index> {
+        self.indexes.values().flatten().find(|i| i.number == number)
+    }
+
+    /// Whether a read can use an index to find all rows that were there at a time.
+    pub fn usable(&self, index: TableNumber, at: Time) -> Usable {
+        match self.find_index(index) {
+            None => Usable::Unknown,
+            Some(i) if i.progress == Progress::Ready && at >= i.usable_from => Usable::Yes,
+            Some(_) => Usable::NotYet,
+        }
     }
 
     /// The shard has promised to post nothing up to this time, not even after a restart.
@@ -291,7 +457,7 @@ impl State {
     pub fn holders(&self, key: &Key) -> Vec<Attempt> {
         let adders = match key {
             Key::Row(key) => self.adders.get(key),
-            Key::Table(_) => None,
+            Key::Table(_) | Key::Index(..) => None,
         };
         let adders = adders.into_iter().flat_map(Adders::attempts);
         let holder = self.held_keys.get(key).map(|h| h.attempt);
@@ -353,12 +519,12 @@ impl State {
     }
 
     /// The rows of a table with their keys, in the order of these.
-    pub fn rows(
-        &self,
+    pub fn rows<'a>(
+        &'a self,
         table: TableNumber,
         range: &RowRange,
         direction: Direction,
-    ) -> Result<impl Iterator<Item = Stored<KeyAndRow>>, StorageError> {
+    ) -> Result<impl Iterator<Item = Stored<KeyAndRow>> + use<'a>, StorageError> {
         let keys = entry::row_keys(table, range);
         let scan = self.store.scan_in(keys, direction)?;
         Ok(decoded(scan, |key, value| {
@@ -371,17 +537,101 @@ impl State {
     ///
     /// A key without a row at that time can give `None`. So a read can stop at any key and go on
     /// [beyond](RowRange::beyond) it later, also if rows have changed in between.
-    pub fn rows_at(
-        &self,
+    pub fn rows_at<'a>(
+        &'a self,
         table: TableNumber,
         at: Time,
         range: &RowRange,
         direction: Direction,
-    ) -> Result<impl Iterator<Item = Stored<KeyAndPastRow>>, StorageError> {
-        let mut now = self.rows(table, range, direction)?.peekable();
+    ) -> Result<impl Iterator<Item = Stored<KeyAndPastRow>> + use<'a>, StorageError> {
+        let now = self.rows(table, range, direction)?.peekable();
+        Ok(self.with_old_rows(table, now, at, range.clone(), direction))
+    }
+
+    /// Finds rows that were there at a time by the entries of an index, in the order of these. The index must be
+    /// [usable](Self::usable) for that time.
+    ///
+    /// Gives the key of the entry, whether its values were cut off, and the row if it had this entry then.
+    /// So a read can go on after any entry, as in [`Self::rows_at`].
+    pub fn rows_by_index<'a>(
+        &'a self,
+        index: TableNumber,
+        at: Time,
+        range: &RowRange,
+        direction: Direction,
+    ) -> Result<impl Iterator<Item = Stored<Indexed>> + use<'a>, StorageError> {
+        let found = self.find_index(index);
+        let index = found.ok_or_else(|| unreadable("an unknown index"))?;
+        let scan = self
+            .store
+            .scan_in(entry::index_keys(index.number, range), direction)?;
+        let now = decoded(scan, |key, value| {
+            let row = Row {
+                value: value.into(),
+                posted_at: Time::ZERO,
+            };
+            Some((entry::decode_row_key(key)?.into(), row))
+        });
+        let entries =
+            self.with_old_rows(index.number, now.peekable(), at, range.clone(), direction);
+        Ok(entries.map(move |found| {
+            let (entry, value): KeyAndPastRow = found?;
+            let Some(value) = value else {
+                return Ok(Indexed {
+                    entry,
+                    is_cut: false,
+                    row: None,
+                });
+            };
+            let (key, is_cut) = IndexEntry::row_key(&entry, &value.value)
+                .ok_or_else(|| unreadable("an entry of an index"))?;
+            let row = self.row_with_key(index.table, key, at)?;
+            let row = row.filter(|row| index.fits(&entry, key, &row.value));
+            let row = row.map(|row| (key.into(), row));
+            Ok(Indexed { entry, is_cut, row })
+        }))
+    }
+
+    /// Like [`Self::row_at`], without the place of the row.
+    fn row_with_key(
+        &self,
+        table: TableNumber,
+        key: &[u8],
+        at: Time,
+    ) -> Result<Option<Row>, StorageError> {
+        let mut row_key = RowKey {
+            table,
+            place: RowPlace::new(0),
+            key: key.into(),
+        };
+        if let Some(row) = self.row(&row_key)?
+            && row.posted_at <= at
+        {
+            return Ok(Some(row));
+        }
+        let only = RowRange {
+            start: key.to_vec(),
+            end: Some([key, &[0]].concat()),
+        };
+        let Some(old) = self.old_rows.next_key(table, &only, Direction::Ascending) else {
+            return Ok(None);
+        };
+        row_key.place = old.place;
+        Ok(self.old_rows.row_at(&row_key, at).cloned())
+    }
+
+    /// Puts what is there now together with what was replaced since a time.
+    fn with_old_rows<'a>(
+        &'a self,
+        table: TableNumber,
+        mut now: Peekable<impl Iterator<Item = Stored<KeyAndRow>> + 'a>,
+        at: Time,
+        range: RowRange,
+        direction: Direction,
+    ) -> impl Iterator<Item = Stored<KeyAndPastRow>> + 'a {
         // This goes from key to key, however many old rows each has. All of them count for the pace of
         // a read, because there can be many that changed before `at` and don't matter to it.
-        let mut rest = Some(range.clone());
+        let mut rest = Some(range);
         let replaced = std::iter::from_fn(move || {
             let range = rest.take()?;
             let key = self.old_rows.next_key(table, &range, direction)?;
@@ -389,7 +639,7 @@ impl State {
             Some(key)
         });
         let mut replaced = replaced.peekable();
-        Ok(std::iter::from_fn(move || {
+        std::iter::from_fn(move || {
             let order = match (now.peek(), replaced.peek()) {
                 (None, None) => return None,
                 (Some(Err(_)), _) | (_, None) => Ordering::Less,
@@ -412,7 +662,7 @@ impl State {
                 (Some(Ok((key, _))), None) => Ok((key, None)),
                 (None, None) => unreachable!("one of them has the next key"),
             })
-        }))
+        })
     }
 
     /// All tables, on shard 0. Other shards have none.
@@ -421,8 +671,39 @@ impl State {
     }
 
     /// Everything that matters, in a form that doesn't depend on how the store has arranged it.
+    ///
+    /// Also checks that each index that can be used has exactly the entries of the rows. How far the others
+    /// have come is up to the store.
     #[cfg(test)]
     pub fn contents(&self) -> impl PartialEq + std::fmt::Debug + use<> {
+        let mut indexes = Vec::new();
+        for index in self.indexes.values().flatten() {
+            indexes.push((
+                index.number,
+                index.table,
+                index.columns.clone(),
+                index.usable_from,
+            ));
+            if index.progress != Progress::Ready {
+                continue;
+            }
+            let all = RowRange::default();
+            let rows = self.rows(index.table, &all, Direction::Ascending).unwrap();
+            let expected = rows.map(|row| {
+                let (key, row) = row.unwrap();
+                index.entry(&key, &row.value).unwrap().key
+            });
+            let expected: BTreeSet<Vec<u8>> = expected.collect();
+            let keys = entry::index_keys(index.number, &all);
+            let mut found = Vec::new();
+            let mut scan = self.store.scan(keys).unwrap();
+            while scan.next().unwrap() {
+                if scan.value().is_some() {
+                    found.push(entry::decode_row_key(scan.key()).unwrap().to_vec());
+                }
+            }
+            assert!(found.iter().eq(&expected), "{index:?} is wrong");
+        }
         let everything = crate::store::Keys {
             start: Vec::new(),
             end: vec![u8::MAX],
@@ -430,7 +711,9 @@ impl State {
         let mut entries = Vec::new();
         let mut scan = self.store.scan(everything).unwrap();
         while scan.next().unwrap() {
-            if let Some(value) = scan.value() {
+            if let Some(value) = scan.value()
+                && !entry::is_of_index(scan.key())
+            {
                 entries.push((scan.key().to_vec(), value.to_vec()));
             }
         }
@@ -444,7 +727,15 @@ impl State {
         let needed = self.needed.iter();
         let needed = needed.map(|(key, w)| (key.clone(), w.attempts().collect::<Vec<_>>()));
         let needed: BTreeMap<_, _> = needed.collect();
-        (self.extra(), held_keys, adders, watchers, needed, entries)
+        (
+            self.extra_without_indexes(),
+            indexes,
+            held_keys,
+            adders,
+            watchers,
+            needed,
+            entries,
+        )
     }
 
     /// Whether this shard has posted its part of an attempt that another one coordinates.
@@ -538,6 +829,17 @@ impl State {
                     name: name.clone(),
                     definition: definition.clone(),
                 },
+                Write::BuildIndex {
+                    shard,
+                    index,
+                    table,
+                    columns,
+                } => LoggedWrite::BuildIndex {
+                    shard: *shard,
+                    index: *index,
+                    table: *table,
+                    columns: columns.clone(),
+                },
                 Write::Exists { .. } => unreachable!("that was handled above"),
             };
             if let Key::Row(key) = &write.key()
@@ -590,6 +892,12 @@ impl State {
         let additions = found.as_ref().and_then(|row| {
             let row = load_row(&row.value)?;
             let additions = additions(steps.clone(), &row)?;
+            // These are posted in any order, but the entries of an index need one.
+            let mut indexes = self.indexes.get(&key.table).into_iter().flatten();
+            let is_in = |i: &Index| additions.iter().any(|a| i.columns.contains(&a.column));
+            if indexes.any(is_in) {
+                return None;
+            }
             let adders = self.adders.get(key);
             let fits = !adders.is_some_and(Adders::is_closed) && fits(adders, &row, &additions);
             fits.then_some(additions)
@@ -708,6 +1016,9 @@ impl State {
                 let table = self.tables.iter().find(|t| t.name == *name);
                 Ok(table.map(|t| t.posted_at))
             }
+            LoggedWrite::BuildIndex { index, .. } => {
+                Ok(self.find_index(*index).map(|i| i.usable_from))
+            }
         })
     }
 
@@ -720,8 +1031,9 @@ impl State {
     }
 
     fn change(&mut self, lsn: Lsn, entry: &Entry) -> Result<(), Wrong> {
+        self.unchanged_since = None;
         match &entry.record {
-            Record::Applied { writes } => self.write_all(writes, entry.at),
+            Record::Applied { writes } => self.write_all(writes, entry.at, entry.at),
             Record::Prepared {
                 participants,
                 writes,
@@ -756,7 +1068,7 @@ impl State {
                 let ended = self.end_hold(self.own(*hold))?;
                 let key = entry::decision_key(*hold);
                 self.store.put(&key, &entry.at.to_le_bytes());
-                self.write_all(&ended.writes, entry.at)
+                self.write_all(&ended.writes, entry.at, entry.at)
             }
             Record::Aborted { hold } => {
                 self.end_hold(self.own(*hold))?;
@@ -765,7 +1077,7 @@ impl State {
             Record::Posted { attempt, posted_at } => {
                 let ended = self.end_hold(*attempt)?;
                 self.posted.add(*attempt, entry.at);
-                self.write_all(&ended.writes, *posted_at)
+                self.write_all(&ended.writes, *posted_at, entry.at)
             }
             Record::Released { attempt } => {
                 self.end_hold(*attempt)?;
@@ -784,7 +1096,7 @@ impl State {
                 if self.store.put(&key, &entry.at.to_le_bytes()) {
                     return Err(format!("attempt {attempt} was decided twice").into());
                 }
-                self.write_all(writes, entry.at)
+                self.write_all(writes, entry.at, entry.at)
             }
             Record::Attempts { until } => {
                 self.attempts = self.attempts.max(*until);
@@ -794,13 +1106,15 @@ impl State {
         }
     }
 
-    fn write_all(&mut self, writes: &[LoggedWrite], at: Time) -> Result<(), Wrong> {
+    /// `now` is the time of the record, and `at` the posting time.
+    fn write_all(&mut self, writes: &[LoggedWrite], at: Time, now: Time) -> Result<(), Wrong> {
         for write in writes {
             if write.key().shard(self.shard_count) != self.shard {
                 return Err(format!("{:?} belongs to another shard", write.key()).into());
             }
             let replaced = match write {
                 LoggedWrite::InsertRow { key, value } => {
+                    self.index(key, None, Some(value), at)?;
                     let value = entry::encode_row(at, value);
                     self.store.put(&entry::row_key(key), &value)
                 }
@@ -814,6 +1128,8 @@ impl State {
                         let message = format!("{key:?} is not what a change of it expects");
                         return Err(message.into());
                     }
+                    let old = found.as_ref().map(|row| &*row.value);
+                    self.index(key, old, value.as_deref(), at)?;
                     match value {
                         Some(value) => {
                             let value = entry::encode_row(at, value);
@@ -845,6 +1161,22 @@ impl State {
                     });
                     known
                 }
+                LoggedWrite::BuildIndex {
+                    index: number,
+                    table,
+                    columns,
+                    ..
+                } => {
+                    let known = self.find_index(*number).is_some();
+                    self.indexes.entry(*table).or_default().push(Index {
+                        number: *number,
+                        table: *table,
+                        columns: columns.clone(),
+                        usable_from: now,
+                        progress: Progress::Building(Vec::new()),
+                    });
+                    known
+                }
             };
             if replaced {
                 return Err(format!("{:?} was written twice", write.key()).into());
@@ -858,6 +1190,7 @@ impl State {
         let wrong = || format!("nothing can be added to {key:?} like this");
         let old = self.row(key)?.ok_or_else(wrong)?;
         let add = |value: &[u8]| add_to(value, additions);
+        let before = old.value.clone();
         let new = if at >= old.posted_at {
             let value = add(&old.value).ok_or_else(wrong)?;
             if at > old.posted_at {
@@ -871,6 +1204,12 @@ impl State {
             let new = self.old_rows.change_past(key, old, at, add);
             new.ok_or_else(wrong)?
         };
+        self.index(key, Some(&before), Some(&new.value), at)?;
+        for index in self.indexes.get_mut(&key.table).into_iter().flatten() {
+            if additions.iter().any(|a| index.columns.contains(&a.column)) {
+                index.usable_from = index.usable_from.max(new.posted_at);
+            }
+        }
         let value = entry::encode_row(new.posted_at, &new.value);
         self.store.put(&entry::row_key(key), &value);
         Ok(())
@@ -912,7 +1251,7 @@ impl State {
                             && !self.watchers.contains_key(&key)
                             && (keeps_row || !self.needed.contains_key(&key))
                     }
-                    Key::Table(_) => true,
+                    Key::Table(_) | Key::Index(..) => true,
                 };
                 let holder = Holder { attempt, keeps_row };
                 is_free && self.held_keys.insert(write.key(), holder).is_none()
@@ -1144,8 +1483,9 @@ fn to_row(value: &[u8]) -> Option<Row> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::numbers::RowPlace;
     use crate::sim::MemDirectory;
+    use crate::sql::catalog::encode_row;
+    use crate::sql::value::Value;
 
     /// None of these can happen live. Reading them back must fail, not panic or go unnoticed.
     #[test]
@@ -1259,5 +1599,88 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// An addition that is posted late changes what a row was before, and an index knows nothing of that.
+    #[test]
+    fn a_late_addition_keeps_reads_of_the_past_from_an_index() {
+        let (table, number) = (TableNumber::new(0), TableNumber::new(1));
+        let key = RowKey {
+            table,
+            place: RowPlace::new(0),
+            key: [1].into(),
+        };
+        let identity = LogIdentity {
+            database: 1,
+            shard: ShardId(0),
+            shard_count: ShardCount::new(2).unwrap(),
+        };
+        let directory = Box::new(MemDirectory::default());
+        let (mut state, _) = State::open(directory, &identity, 1 << 20).unwrap();
+        let attempt = |number| Attempt {
+            coordinator: ShardId(1),
+            number: AttemptNumber::new(number),
+        };
+        let add = |number, amount| Record::Held {
+            attempt: attempt(number),
+            prepared_at: Time::new(20),
+            writes: vec![LoggedWrite::Add {
+                key: key.clone(),
+                additions: vec![Addition {
+                    column: 0,
+                    amount: Value::Int(amount),
+                    at_least: Value::Int(0),
+                    at_most: Value::Int(1_000),
+                }],
+            }],
+        };
+        let post = |number, at| Record::Posted {
+            attempt: attempt(number),
+            posted_at: Time::new(at),
+        };
+        let applied = |write| Record::Applied {
+            writes: vec![write],
+        };
+        let insert = LoggedWrite::InsertRow {
+            key: key.clone(),
+            value: encode_row(&[Value::Int(5)]),
+        };
+        let index = LoggedWrite::BuildIndex {
+            shard: ShardId(0),
+            index: number,
+            table,
+            columns: [0].into(),
+        };
+        let records = [
+            (10, applied(insert)),
+            (21, add(1, 1)),
+            (22, add(2, 100)),
+            (45, applied(index)),
+            (60, post(1, 60)),
+            (70, post(2, 30)),
+        ];
+        for (lsn, (at, record)) in (1..).zip(records) {
+            let at = Time::new(at);
+            state.record(Lsn::new(lsn), &Entry { at, record }).unwrap();
+            while state.can_build() {
+                state.build_indexes().unwrap();
+            }
+        }
+        let usable = |at| state.usable(number, Time::new(at)) == Usable::Yes;
+        assert_eq!(
+            [44, 50, 59, 60, 70].map(usable),
+            [false, false, false, true, true]
+        );
+        let row = state.row_at(&key, Time::new(50)).unwrap().unwrap();
+        assert_eq!(row.value, encode_row(&[Value::Int(105)]));
+        let everything = RowRange::default();
+        let direction = Direction::Ascending;
+        let found = state.rows_by_index(number, Time::new(60), &everything, direction);
+        let found: Vec<_> = found
+            .unwrap()
+            .filter_map(|f| Some(f.unwrap().row?.1))
+            .collect();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].value, encode_row(&[Value::Int(106)]));
     }
 }

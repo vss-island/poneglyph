@@ -96,12 +96,13 @@ the Unix epoch and strictly increase within a shard.
 | 6, add to a row | table (4), place (2), key length (4), key, number of columns (4), and for each its position in the row from 0 (2), amount, lowest and highest number that it can be added to |
 | 7, leave a row as it is | table (4), place (2), key length (4), key, posting time of the row (8) |
 | 8, need a row | table (4), place (2), key length (4), key |
+| 9, make an index | shard (2), number of the index (4), table (4), number of columns (2), and for each its position in the row from 0 (2) |
 
 - Types 1 and 2 opened accounts and posted transfers, which older versions had built in. A log with one of them
   is refused, and only those older versions can read it. Its database doesn't open, or if it is part of a cluster
   with copies, the shard is unavailable. That doesn't change this log. Those of other shards can lose an
   incomplete frame at their end, as after any crash.
-- Shard 0 stores all tables. They are numbered from 0, in the order of their records that take
+- Shard 0 stores all tables and indexes. They are numbered from 0, in the order of their records that take
   effect.
 - What is there before a change is 1 (1) and the posting time of that row (8), or only 0 (1) if there is
   no row. What is there afterwards is 1 (1), length (4) and the row, or only 0 (1) if there is no row.
@@ -118,6 +119,9 @@ the Unix epoch and strictly increase within a shard.
 - "Need a row" changes nothing either. It is there because another row refers to this one. While a hold has it, the
   row can change, but not go away. The row can also be a new one from an earlier write of the same record. A log
   without the row is refused.
+- "Make an index" is in the log of every shard, after "create a table" with the definition of the index in that of shard 0.
+  The log doesn't have the entries of an index, because a shard makes them from its rows. A shard may get this
+  write more than once, and then only the first one counts.
 - Keys, rows and definitions are lists of SQL values, described below.
 
 New kinds of record and write get new type numbers. A reader refuses a type it doesn't know.
@@ -177,6 +181,9 @@ condition as SQL text. They are in the order of their names. Older versions of P
 Version 4 is for tables with a foreign key, and also has the checks. After them it has the number of foreign keys, and for
 each its name, the name of the other table, the number of columns, and their positions in this table, in the order
 of the other table's primary key.
+
+Version 5 is the definition of an index: 5, the name of its table, the number of columns, and their positions in the
+table. Older versions of Poneglyph can't open a database with an index.
 
 A definition with version 1 is from before there were sorted keys. It ends after the primary key. The keys of
 such a table hold values in the form of the first table above, where numerics have no zeros at the end. The

@@ -112,6 +112,28 @@ All nodes and the clients share one machine with 4 CPUs, one disk and no real ne
 in CPU time, but not how nodes on machines of their own would do. There, each commit also waits for
 the network, and three nodes have three times the CPUs. Try it with `--nodes 3 --copies 3`.
 
+## Indexes
+
+Statements per second with 1 / 32 clients, on a table with 500,000 rows and an index of its column `ref`. Each statement is
+prepared and was run for a second with `pgbench`, on the same machine as above. Everything is in memory or in the page
+cache. `cargo bench` doesn't have this.
+
+| Statement | Poneglyph | Postgres |
+| --- | ---: | ---: |
+| `SELECT … WHERE ref = $1`, which finds one row | 3,000 / 15,800 | 18,600 / 94,500 |
+| The same without the index | 27 / 29 | 64 / 133 |
+| `SELECT … WHERE id = $1`, by the primary key | 5,900 / 41,300 | 17,100 / 95,500 |
+| `SELECT count(*) … WHERE ref BETWEEN $1 AND $1 + 99`, which counts 100 rows | 1,900 / 4,400 | 11,400 / 52,300 |
+| `SELECT … ORDER BY ref DESC LIMIT 10` | 3,300 / 7,800 | 19,200 / 104,900 |
+| `INSERT` | 3,700 / 46,900 | 8,200 / 40,900 |
+| `INSERT` with the index | 3,600 / 46,000 | 7,700 / 39,300 |
+
+- A search by an index asks all four shards, and that by the primary key only one.
+- A shard reads the row for every entry that it finds. Each of these reads a block of 8 KiB from the page cache and
+  checks it, because the store has no cache of its own. Postgres has one, and answers the `count(*)` from the index alone.
+- `CREATE INDEX` on 2 million rows took about one second on an idle database. With 16 clients that insert rows, it took two,
+  and in these the inserts went down from 27,000 to about 10,000 per second.
+
 ## Workloads
 
 | Name | Transfers |
