@@ -241,3 +241,26 @@ SELECT n + 1.0, max(1.0), max(1.00) FROM places GROUP BY n + 1.0
 
 statement error (42803)
 SELECT n + 1.00 FROM places GROUP BY n + 1.0
+
+statement ok
+INSERT INTO places VALUES (3, 10), (4, 9)
+
+# The order comes from the text of n * 1.00, which is one longer than that of n * 1.0.
+query ?
+SELECT k, length((n * 1.0)::text) = 4 FROM places ORDER BY length((n * 1.00)::text) = 4, k
+----
+3 t
+1 f
+2 f
+4 f
+
+statement error (42702)
+SELECT 1.0 AS a, 1.00 AS a FROM places ORDER BY a
+
+statement error (42702)
+SELECT 1::int AS a, 1::bigint AS a FROM places ORDER BY a
+
+query ?
+SELECT 1.0 AS a, 1.0 AS a FROM places WHERE k = 1 ORDER BY a
+----
+1.0 1.0
