@@ -382,6 +382,8 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
     `PARTITION BY`, except for those of type `numeric`.
   - Frames can be `ROWS`, `GROUPS` or `RANGE`. How far a `RANGE` goes can be given for numbers, but not for dates, because
     there is no `interval`.
+  - What the functions need is computed for every row, even where a function doesn't look at it. So
+    `lag(amount, 1, 1 / (id - 1))` fails if there is a row 1, although only the first row needs the third value.
   - `percent_rank`, `cume_dist`, `EXCLUDE` and `DISTINCT` in a function with `OVER` don't exist.
 - **`UNION`, `INTERSECT` and `EXCEPT`**, each also with `ALL`, read all of their queries at the same instant, but one after
   another.

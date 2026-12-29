@@ -210,7 +210,14 @@ pub(super) fn plan_body(
         false => NotInOutput::IsComputed,
     };
     let mut order = plan_order(query, &mut binder, &items, &columns, &output, rule)?;
-    let on = plan_distinct_on(distinct_on, &mut binder, &items, &columns, &output)?;
+    let on = plan_distinct_on(
+        (distinct_on, query),
+        &order,
+        &mut binder,
+        &items,
+        &columns,
+        &output,
+    )?;
     let distinct_on = order_for_distinct_on(on, &mut order, &output)?;
     let windows = binder.windows.take().unwrap_or_default();
     if let Untyped::Stays(result) = untyped {
@@ -394,17 +401,26 @@ fn sort_key(
     })
 }
 
-/// Resolves the expressions of `DISTINCT ON`.
+/// Resolves the expressions of `DISTINCT ON` in a query that has this order.
 fn plan_distinct_on(
-    on: &[Ast],
+    (on, query): (&[Ast], &ast::Query),
+    order: &[Order],
     binder: &mut Binder,
     items: &[(Ast, String)],
     columns: &[OutputColumn],
     output: &[Expr],
 ) -> Result<Vec<SortKey>, SqlError> {
     let rule = NotInOutput::IsComputed;
-    let mut key = |e| sort_key(e, "DISTINCT ON", binder, items, columns, output, rule);
-    on.iter().map(&mut key).collect()
+    let sorted_by = order_of(query)?;
+    let key = |e: &Ast| {
+        // Two subqueries are only known to be the same by how they are written.
+        let same = sorted_by.iter().position(|o| o.expr == *e);
+        match same {
+            Some(index) => Ok(order[index].by.clone()),
+            None => sort_key(e, "DISTINCT ON", binder, items, columns, output, rule),
+        }
+    };
+    on.iter().map(key).collect()
 }
 
 /// Makes the order begin with what `DISTINCT ON` names, so that rows which are the same for it are next to each other.

@@ -285,9 +285,8 @@ impl Binder<'_> {
         let filter = call.filter.as_deref();
         let (args, ty) = match kind {
             Some(kind) => {
-                let aggregate = self.aggregate_of(kind, args, false, filter)?;
-                // Only the type of the result matters from here on.
-                let args = aggregate.arg.map(|e| Typed::new(e, aggregate.ty));
+                let (aggregate, arg_ty) = self.aggregate_of(kind, args, false, filter)?;
+                let args = aggregate.arg.map(|expr| Typed { expr, ty: arg_ty });
                 (args.into_iter().collect(), aggregate.ty)
             }
             None if filter.is_some() => {

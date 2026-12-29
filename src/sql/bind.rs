@@ -1122,7 +1122,7 @@ impl<'a> Binder<'a> {
             }
             _ => e,
         });
-        let aggregate = aggregate.and_then(|aggregate| {
+        let aggregate = aggregate.and_then(|(aggregate, _)| {
             if let Some(e) = &aggregate.arg
                 && self.is_of_rows_around(e)
             {
@@ -1148,14 +1148,15 @@ impl<'a> Binder<'a> {
         result
     }
 
-    /// Resolves what is in the parentheses of an aggregate function, and in `FILTER` behind it.
+    /// Resolves what is in the parentheses of an aggregate function, and in `FILTER` behind it. Also returns the type
+    /// of its argument.
     fn aggregate_of(
         &mut self,
         kind: AggregateKind,
         args: &[FunctionArg],
         distinct: bool,
         filter: Option<&ast::Expr>,
-    ) -> Result<Aggregate, SqlError> {
+    ) -> Result<(Aggregate, Option<Type>), SqlError> {
         let arg = match args {
             [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]
                 if kind == AggregateKind::Count && !distinct =>
@@ -1187,12 +1188,12 @@ impl<'a> Binder<'a> {
             }
         };
         let is_best = matches!(kind, AggregateKind::Min | AggregateKind::Max);
-        let mut arg = match arg {
+        let (mut arg, mut arg_ty) = match arg {
             // Sums are computed in the type of the result.
             Some((e, from)) if matches!(kind, AggregateKind::Sum | AggregateKind::Avg) => {
-                Some(cast(e, from, ty))
+                (Some(cast(e, from, ty)), Some(ty))
             }
-            other => other.map(|(e, _)| e),
+            other => (other.map(|(e, _)| e), arg_ty),
         };
         if let Some(filter) = filter {
             // No aggregate function counts nulls.
@@ -1200,13 +1201,15 @@ impl<'a> Binder<'a> {
             let condition = self.bind_condition(filter, "FILTER")?;
             let null = Box::new(Expr::Const(Value::Null));
             arg = Some(Expr::Case(vec![(condition, value)], null));
+            arg_ty = arg_ty.or(Some(Type::Bool));
         }
-        Ok(Aggregate {
+        let aggregate = Aggregate {
             kind,
             arg,
             distinct: distinct && !is_best, // Equal values don't matter for these.
             ty,
-        })
+        };
+        Ok((aggregate, arg_ty))
     }
 }
 
