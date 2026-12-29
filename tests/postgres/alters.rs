@@ -128,7 +128,7 @@ fn alter(rng: &mut Rng) -> String {
             false => String::new(),
         };
         let unchecked = rng.pick(&["", "", " NOT VALID"]);
-        let change = match rng.below(8) {
+        let change = match rng.below(12) {
             0 | 1 => format!("ALTER {column} SET NOT NULL"),
             2..=4 => {
                 let condition = condition(rng, table, column);
@@ -138,7 +138,10 @@ fn alter(rng: &mut Rng) -> String {
                 let other = rng.pick(&TABLES);
                 format!("ADD {name}FOREIGN KEY ({column}) REFERENCES {other}{unchecked}")
             }
-            _ => format!("VALIDATE CONSTRAINT {}", constraint(rng, table)),
+            7 => format!("VALIDATE CONSTRAINT {}", constraint(rng, table)),
+            8 => format!("ADD {name}UNIQUE ({column}, {})", self::column(rng)),
+            9 => format!("ADD {} {} {name}UNIQUE", self::column(rng), data_type(rng)),
+            _ => format!("ADD {name}UNIQUE ({column})"),
         };
         return format!("ALTER TABLE {table} {change}");
     }

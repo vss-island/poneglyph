@@ -68,6 +68,9 @@ pub(crate) struct Unique {
     /// Has the number of the index. The columns of the constraint are its primary key, and then come those of the
     /// table's primary key.
     pub entries: Arc<Table>,
+    /// False if it was added to a table with rows, and some of these may not have their entries yet. Whoever changes
+    /// such a row must look. Those that are there are always right.
+    pub is_filled: bool,
 }
 
 impl TableIndex {
@@ -89,8 +92,9 @@ impl Unique {
         name: &str,
         (number, version): (TableNumber, Version),
         table: &Table,
-        columns: &[usize],
+        index: &NewIndex,
     ) -> Self {
+        let columns = &index.columns;
         let all = columns.iter().chain(&table.key).map(|index| Column {
             default: None,
             not_null: true,
@@ -112,6 +116,7 @@ impl Unique {
         Self {
             name: name.into(),
             entries: Arc::new(entries),
+            is_filled: index.is_filled,
         }
     }
 }
@@ -122,8 +127,10 @@ pub(crate) struct NewIndex {
     /// The name of the table.
     pub table: String,
     pub columns: Vec<usize>,
-    /// Whether it is that of a `UNIQUE` constraint. Then it was made together with the table.
+    /// Whether it is that of a `UNIQUE` constraint.
     pub is_unique: bool,
+    /// See [`Unique::is_filled`]. True for other indexes.
+    pub is_filled: bool,
 }
 
 /// An entry in the list of tables.
@@ -140,7 +147,7 @@ impl Listing {
         definition: &[u8],
     ) -> Option<Self> {
         let version = Value::load(&mut &*definition)?;
-        let is_index = [INDEX_VERSION, UNIQUE_VERSION].contains(&match version {
+        let is_index = [INDEX_VERSION, UNIQUE_VERSION, UNFILLED_VERSION].contains(&match version {
             Value::Int(version) => version,
             _ => return None,
         });
@@ -160,12 +167,15 @@ impl Listing {
 const INDEX_VERSION: i64 = 5;
 /// The same for a `UNIQUE` constraint.
 const UNIQUE_VERSION: i64 = 6;
+/// The same as long as some rows can be without their entries.
+const UNFILLED_VERSION: i64 = 9;
 
 impl NewIndex {
     pub fn encode(&self) -> Arc<[u8]> {
-        let version = match self.is_unique {
-            false => INDEX_VERSION,
-            true => UNIQUE_VERSION,
+        let version = match (self.is_unique, self.is_filled) {
+            (false, _) => INDEX_VERSION,
+            (true, true) => UNIQUE_VERSION,
+            (true, false) => UNFILLED_VERSION,
         };
         let start = [
             Value::Int(version),
@@ -179,7 +189,7 @@ impl NewIndex {
     fn decode(definition: &[u8]) -> Option<Self> {
         let values = load_row(definition)?;
         let [
-            Value::Int(version @ (INDEX_VERSION | UNIQUE_VERSION)),
+            Value::Int(version @ (INDEX_VERSION | UNIQUE_VERSION | UNFILLED_VERSION)),
             Value::Text(table),
             Value::Int(count),
             columns @ ..,
@@ -195,7 +205,8 @@ impl NewIndex {
         (!columns.is_empty() && columns.len() as i64 == *count).then(|| Self {
             table: table.clone(),
             columns,
-            is_unique: *version == UNIQUE_VERSION,
+            is_unique: *version != INDEX_VERSION,
+            is_filled: *version != UNFILLED_VERSION,
         })
     }
 }
@@ -836,24 +847,20 @@ impl Catalog {
                     tables.insert(table.name.clone(), table);
                 }
                 Listing::Index(number, name, index) => {
-                    let NewIndex {
-                        table,
-                        columns,
-                        is_unique,
-                    } = index;
-                    let of = tables.get_mut(&table)?;
+                    let of = tables.get_mut(&index.table)?;
                     let is_there = |i: &usize| of.columns.get(*i).is_some_and(|c| !c.is_dropped());
-                    if !columns.iter().all(is_there) {
+                    if !index.columns.iter().all(is_there) {
                         return None;
                     }
-                    let unique =
-                        is_unique.then(|| Arc::new(Unique::new(&name, number, of, &columns)));
+                    let unique = index
+                        .is_unique
+                        .then(|| Arc::new(Unique::new(&name, number, of, &index)));
                     of.indexes.push(TableIndex {
                         number: number.0,
-                        columns,
+                        columns: index.columns,
                         unique,
                     });
-                    indexes.insert(name, (table, number.0));
+                    indexes.insert(name, (index.table, number.0));
                 }
             }
         }
@@ -1085,12 +1092,13 @@ mod tests {
 
     #[test]
     fn an_index_can_be_read_back_and_fits_its_table() {
-        for is_unique in [false, true] {
+        for (is_unique, is_filled) in [(false, true), (true, true), (true, false)] {
             let number = TableNumber::new(9);
             let index = NewIndex {
                 table: "orders".into(),
                 columns: vec![4, 1],
                 is_unique,
+                is_filled,
             };
             let bytes = index.encode();
             let listing = Listing::decode(number, 4, "i", &bytes);
@@ -1115,7 +1123,8 @@ mod tests {
             assert_eq!((&*table.name, &*index.columns), ("orders", &[4, 1][..]));
             assert!(found.has("i") && found.table("i").is_none() && found.changes == 2);
             assert!(catalog(&[5]).is_none());
-            assert_eq!(index.unique.is_some(), is_unique);
+            let unique = index.unique.as_ref().map(|unique| unique.is_filled);
+            assert_eq!(unique, is_unique.then_some(is_filled));
             let alone = Listing::Index((number, 0), "i".into(), index_of_nothing());
             assert!(Catalog::of([alone], 1, Time::ZERO).is_none());
         }
@@ -1126,6 +1135,7 @@ mod tests {
             table: "nothing".into(),
             columns: vec![0],
             is_unique: false,
+            is_filled: true,
         }
     }
 

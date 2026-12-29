@@ -258,8 +258,8 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
 - **`UPDATE … FROM` and `DELETE … USING`** don't exist yet.
 - **A `CHECK`** can be about several columns of a row, such as `CHECK (balance - held >= 0)`, but not about the time or
   about other rows. As in Postgres, a condition that comes out as null is met.
-- **`UNIQUE`** can be about one or more columns, as in `reference text UNIQUE` or `UNIQUE (account, number)`. It has to
-  be in the `CREATE TABLE`. As in Postgres, any number of rows can have a null there, and it makes an index.
+- **`UNIQUE`** can be about one or more columns, as in `reference text UNIQUE` or `UNIQUE (account, number)`. It can
+  also be added later with `ALTER TABLE`. As in Postgres, any number of rows can have a null there, and it makes an index.
   - Whether a value is free is checked at the `COMMIT`, which fails with the error 23505 if it isn't. So
     what a transaction has inside doesn't matter, and two rows can swap their values.
   - Which row has a value is on a shard that depends on the value. So a transaction that sets or frees one usually has
@@ -301,7 +301,13 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
     - For a foreign key, neither table can have more than 5 million rows, the limit for a join. Without a check it can.
     - Transactions that have deleted rows of the table that a new foreign key refers to, and aren't done yet, fail at the
       `COMMIT` with the error 40001. `VALIDATE CONSTRAINT` does the same.
-  - `ADD UNIQUE`, `ADD COLUMN … UNIQUE` and `ADD CONSTRAINT … USING INDEX` don't exist yet.
+  - `ADD UNIQUE`, also for several columns. The values of the old rows are filled in a bit at a time, about 130,000 rows per
+    second in a small trial, while others go on writing. If two rows have the same values, the constraint goes away again.
+    - It needs an `ALTER TABLE` without `BEGIN`, and so does `ADD COLUMN … UNIQUE`, which can't have a default.
+    - Transactions with `BEGIN` that change the same rows meanwhile can fail at the `COMMIT` with the error 40001.
+    - Meanwhile the constraint already holds for new rows and those that have been filled in, but `ON CONFLICT` can't name it
+      yet. If the server stops in between, it stays like that. `VALIDATE CONSTRAINT` fills in the rest, which is not so in Postgres.
+    - `ADD CONSTRAINT … USING INDEX` doesn't exist.
   - A transaction can't use the rows of a table any more once it has altered it, and can't alter a table whose rows it
     has changed. Other transactions that have changed rows of the table and aren't done yet fail at the `COMMIT` with
     the error 40001, as with `DROP TABLE`.

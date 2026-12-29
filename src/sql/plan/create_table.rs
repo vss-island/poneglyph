@@ -94,28 +94,7 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
             TableConstraint::Unique(_) => "unique",
             _ => "primary key",
         };
-        let mut indexes = Vec::new();
-        for column in of_key {
-            let Ast::Identifier(name) = &column.column.expr else {
-                return Err(unsupported_constraint(constraint));
-            };
-            let plain = column.operator_class.is_none()
-                && column.column.options == ast::OrderByOptions::default()
-                && column.column.with_fill.is_none();
-            if !plain {
-                return Err(unsupported_constraint(constraint));
-            }
-            let name = name_of(name);
-            let index = columns.iter().position(|c| c.name == name).ok_or_else(|| {
-                let message = format!("column \"{name}\" named in key does not exist");
-                SqlError::new(code::NO_COLUMN, message)
-            })?;
-            if indexes.contains(&index) {
-                let message = format!("column \"{name}\" appears twice in {what} constraint");
-                return Err(SqlError::new(code::DUPLICATE_COLUMN, message));
-            }
-            indexes.push(index);
-        }
+        let indexes = key_columns(constraint, of_key, &columns, what)?;
         match constraint {
             TableConstraint::Unique(unique) => uniques.push(NewUnique {
                 name: unique.name.as_ref().map(name_of),
@@ -139,11 +118,7 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
     // As in Postgres, a second constraint that says the same is left out, but the first gets its name if it has none.
     let mut different: Vec<NewUnique> = Vec::new();
     for unique in uniques {
-        unique.name.as_deref().map_or(Ok(()), check_name)?;
-        if unique.columns.len() > MAX_INDEX_COLUMNS {
-            let message = format!("cannot have more than {MAX_INDEX_COLUMNS} keys in an index");
-            return Err(SqlError::new(code::TOO_MANY_COLUMNS, message));
-        }
+        unique.check()?;
         let mut earlier = different.iter_mut();
         if let Some(earlier) = earlier.find(|earlier| earlier.columns == unique.columns) {
             earlier.name = earlier.name.take().or(unique.name);
@@ -182,6 +157,63 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
         uniques: different,
         if_not_exists: create.if_not_exists,
     })
+}
+
+/// The columns of a primary key or a `UNIQUE` constraint, which is `what`.
+fn key_columns(
+    constraint: &TableConstraint,
+    named: &[ast::IndexColumn],
+    columns: &[Column],
+    what: &str,
+) -> Result<Vec<usize>, SqlError> {
+    let mut indexes = Vec::new();
+    for column in named {
+        let Ast::Identifier(name) = &column.column.expr else {
+            return Err(unsupported_constraint(constraint));
+        };
+        let plain = column.operator_class.is_none()
+            && column.column.options == ast::OrderByOptions::default()
+            && column.column.with_fill.is_none();
+        if !plain {
+            return Err(unsupported_constraint(constraint));
+        }
+        let name = name_of(name);
+        let is_it = |c: &Column| !c.is_dropped() && c.name == name;
+        let index = columns.iter().position(is_it).ok_or_else(|| {
+            let message = format!("column \"{name}\" named in key does not exist");
+            SqlError::new(code::NO_COLUMN, message)
+        })?;
+        if indexes.contains(&index) {
+            let message = format!("column \"{name}\" appears twice in {what} constraint");
+            return Err(SqlError::new(code::DUPLICATE_COLUMN, message));
+        }
+        indexes.push(index);
+    }
+    Ok(indexes)
+}
+
+/// A `UNIQUE` constraint for a table that is there.
+pub(super) fn plan_unique(
+    constraint: &TableConstraint,
+    unique: &ast::UniqueConstraint,
+    table: &Table,
+) -> Result<NewUnique, SqlError> {
+    check_unique(unique)?;
+    Ok(NewUnique {
+        name: unique.name.as_ref().map(name_of),
+        columns: key_columns(constraint, &unique.columns, &table.columns, "unique")?,
+    })
+}
+
+impl NewUnique {
+    pub(super) fn check(&self) -> Result<(), SqlError> {
+        self.name.as_deref().map_or(Ok(()), check_name)?;
+        if self.columns.len() > MAX_INDEX_COLUMNS {
+            let message = format!("cannot have more than {MAX_INDEX_COLUMNS} keys in an index");
+            return Err(SqlError::new(code::TOO_MANY_COLUMNS, message));
+        }
+        Ok(())
+    }
 }
 
 /// The name of a constraint and what it is.

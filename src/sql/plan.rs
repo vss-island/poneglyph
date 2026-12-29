@@ -11,7 +11,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sqlparser::ast::{self, Statement as Sql};
 
-pub(crate) use alter::{AlterPlan, Constraint, Unchecked};
+pub(crate) use alter::{AlterPlan, Altered, Constraint, Unchecked};
 use alter::{plan_alter_index, plan_alter_table};
 pub(crate) use check::check_condition;
 use create_table::plan_create_table;
@@ -186,7 +186,7 @@ pub(crate) enum Conflict {
     Unique(TableNumber),
 }
 
-/// A `UNIQUE` constraint of a new table.
+/// A new `UNIQUE` constraint.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct NewUnique {
     pub name: Option<String>,

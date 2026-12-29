@@ -1121,6 +1121,38 @@ async fn a_table_that_another_node_alters_is_new_for_all() {
     text(&two, "DELETE FROM numbers WHERE id = 3")
         .await
         .unwrap();
+    // The values of the old rows are on all nodes too.
+    text(&two, "INSERT INTO few VALUES (8, 1), (9, 1)")
+        .await
+        .unwrap();
+    let sql = "ALTER TABLE few ADD CONSTRAINT one UNIQUE (b)";
+    let e = text(&one, sql).await.unwrap_err();
+    assert_eq!(e.code(), Some(&SqlState::UNIQUE_VIOLATION), "{e:?}");
+    text(&two, "UPDATE few SET b = NULL").await.unwrap();
+    text(&two, "UPDATE few SET b = 1 WHERE id = 8")
+        .await
+        .unwrap();
+    text(&one, sql).await.unwrap();
+    let e = text(&two, "UPDATE few SET b = 1 WHERE id = 9")
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Some(&SqlState::UNIQUE_VIOLATION), "{e:?}");
+    text(&two, "ALTER TABLE few DROP CONSTRAINT one")
+        .await
+        .unwrap();
+    text(&one, "UPDATE few SET b = 1 WHERE id = 9")
+        .await
+        .unwrap();
+    text(&two, "ALTER TABLE few ADD word text UNIQUE")
+        .await
+        .unwrap();
+    text(&one, "UPDATE few SET word = 'a' WHERE id = 8")
+        .await
+        .unwrap();
+    let e = text(&one, "UPDATE few SET word = 'a' WHERE id = 9").await;
+    let expected = Some(&SqlState::UNIQUE_VIOLATION);
+    assert_eq!(e.unwrap_err().code(), expected);
+    text(&two, "ALTER TABLE few DROP word").await.unwrap();
     text(&one, "ALTER TABLE few ADD c smallint").await.unwrap();
     text(&two, "UPDATE few SET c = 1").await.unwrap();
     text(&one, "ALTER TABLE few ALTER c TYPE int")

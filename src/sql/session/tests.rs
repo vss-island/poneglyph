@@ -52,6 +52,19 @@ impl Client {
         self.run(sql).unwrap_or_else(|code| panic!("{sql}: {code}"))
     }
 
+    /// Makes only the first step of an ALTER TABLE, as if the server had stopped then.
+    fn begin_to_alter(&mut self, sql: &str) {
+        let prepared = self.session.prepare(sql, &[]).unwrap();
+        let Some(Plan::Alter(alter)) = &prepared.plan else {
+            panic!("{sql}");
+        };
+        let mut open = Open::new(true);
+        let (_, unchecked) = open.alter_table(&self.session.db, alter).unwrap();
+        assert_eq!(unchecked.unwrap().constraints.len(), 1);
+        self.session.transaction = Some(open);
+        block_on(self.session.commit()).unwrap();
+    }
+
     fn rows(&mut self) -> String {
         self.ok("SELECT id, n FROM t ORDER BY id")
     }
@@ -765,21 +778,12 @@ fn a_constraint_that_nobody_has_checked_survives_a_restart() {
     a.ok("CREATE TABLE p (id int PRIMARY KEY)");
     a.ok("CREATE TABLE c (id int PRIMARY KEY, p int, n int)");
     a.ok("INSERT INTO c VALUES (1, 5, NULL), (2, NULL, -1)");
-    // Only the first of the steps.
     for sql in [
         "ALTER TABLE c ALTER n SET NOT NULL",
         "ALTER TABLE c ADD CONSTRAINT above CHECK (n > 0)",
         "ALTER TABLE c ADD CONSTRAINT f FOREIGN KEY (p) REFERENCES p",
     ] {
-        let prepared = a.session.prepare(sql, &[]).unwrap();
-        let Some(Plan::Alter(alter)) = &prepared.plan else {
-            panic!("{sql}");
-        };
-        let mut open = Open::new(true);
-        let (_, unchecked) = open.alter_table(&a.session.db, alter).unwrap();
-        assert_eq!(unchecked.unwrap().constraints.len(), 1);
-        a.session.transaction = Some(open);
-        block_on(a.session.commit()).unwrap();
+        a.begin_to_alter(sql);
     }
     drop(a);
 
@@ -800,4 +804,108 @@ fn a_constraint_that_nobody_has_checked_survives_a_restart() {
     a.ok("INSERT INTO c VALUES (1, NULL, 1)");
     a.ok("ALTER TABLE c VALIDATE CONSTRAINT above, VALIDATE CONSTRAINT f, ALTER n SET NOT NULL");
     assert_eq!(a.ok(nullable), "NO");
+}
+
+/// As long as some rows can be without their entries, whoever changes a row has to find out whether it has one.
+#[test]
+fn a_unique_constraint_that_is_not_filled_can_be_used_and_filled_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let client = |db| Client {
+        session: Session::new(Arc::new(db)),
+        _dir: None,
+    };
+    let mut a = client(Database::create(&path, 3).unwrap());
+    a.ok("CREATE TABLE c (id int PRIMARY KEY, u int)");
+    a.ok("INSERT INTO c VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7)");
+    a.begin_to_alter("ALTER TABLE c ADD CONSTRAINT one UNIQUE (u)");
+    drop(a);
+
+    let mut a = client(Database::open(&path).unwrap());
+    let not_unique = Err(code::UNIQUE.to_string());
+    a.ok("INSERT INTO c VALUES (11, 11), (12, 12), (13, 13), (14, 14)");
+    assert_eq!(a.run("INSERT INTO c VALUES (20, 11)"), not_unique);
+    // It isn't there yet for this.
+    assert_eq!(
+        a.run("INSERT INTO c VALUES (20, 11) ON CONFLICT (u) DO NOTHING"),
+        Err(code::BAD_REFERENCE.into())
+    );
+    assert_eq!(
+        a.ok("INSERT INTO c VALUES (20, 11) ON CONFLICT DO NOTHING"),
+        "INSERT 0 0"
+    );
+    // Nobody knows yet that there are others with these values.
+    a.ok("INSERT INTO c VALUES (21, 1), (22, 2), (23, 3)");
+    assert_eq!(a.run("ALTER TABLE c VALIDATE CONSTRAINT one"), not_unique);
+    // These have no entry, or that of another row.
+    a.ok("DELETE FROM c WHERE id = 1");
+    assert_eq!(a.run("INSERT INTO c VALUES (30, 1)"), not_unique);
+    a.ok("UPDATE c SET u = NULL WHERE id = 2");
+    assert_eq!(a.run("INSERT INTO c VALUES (30, 2)"), not_unique);
+    a.ok("UPDATE c SET u = 104 WHERE id = 4");
+    a.ok("INSERT INTO c VALUES (24, 4)");
+    a.ok("UPDATE c SET id = 105 WHERE id = 5");
+    assert_eq!(a.run("INSERT INTO c VALUES (30, 5)"), not_unique);
+    assert_eq!(a.run("UPDATE c SET id = 103 WHERE id = 3"), not_unique);
+    a.ok("DELETE FROM c WHERE id = 23");
+    // These have one.
+    a.ok("DELETE FROM c WHERE id = 11");
+    a.ok("INSERT INTO c VALUES (31, 11)");
+    a.ok("UPDATE c SET id = 112 WHERE id = 12");
+    assert_eq!(a.run("INSERT INTO c VALUES (30, 12)"), not_unique);
+    a.ok("UPDATE c SET u = 113 WHERE id = 13");
+    a.ok("INSERT INTO c VALUES (30, 13)");
+
+    a.ok("ALTER TABLE c VALIDATE CONSTRAINT one");
+    let values = a.ok("SELECT u FROM c WHERE u IS NOT NULL");
+    for u in values.split(", ") {
+        assert_eq!(
+            a.run(&format!("INSERT INTO c VALUES (50, {u})")),
+            not_unique
+        );
+        let sql = format!("INSERT INTO c VALUES (50, {u}) ON CONFLICT (u) DO NOTHING");
+        assert_eq!(a.ok(&sql), "INSERT 0 0");
+    }
+    a.ok("DELETE FROM c");
+    for u in 0..200 {
+        a.ok(&format!("INSERT INTO c VALUES ({u}, {u})"));
+    }
+}
+
+/// Somebody changes a row and has looked whether it has an entry. Before that is committed, the row gets one.
+#[test]
+fn an_entry_that_is_made_meanwhile_is_noticed() {
+    for (sql, others) in [
+        ("DELETE FROM t WHERE id = 1", ""),
+        ("UPDATE t SET n = 11 WHERE id = 1", ""),
+        ("UPDATE t SET id = 4 WHERE id = 1", ""),
+        // Another row has the value, until it gives way.
+        ("DELETE FROM t WHERE id = 1", "INSERT INTO t VALUES (9, 10)"),
+    ] {
+        let mut a = Client::new();
+        let mut b = a.other();
+        a.begin_to_alter("ALTER TABLE t ADD CONSTRAINT one UNIQUE (n)");
+        if !others.is_empty() {
+            a.ok(others);
+        }
+        b.ok(&format!("BEGIN; {sql}"));
+        let mut open = b.session.transaction.take().unwrap();
+        open.keep_unique_values(&b.session.db).unwrap();
+        open.name_versions();
+        a.ok("DELETE FROM t WHERE id = 9");
+        let constraint = Constraint::Unique("one".into());
+        let table = a.session.db.catalog().table("t").unwrap().number;
+        assert!(block_on(a.session.fill_unique(table, &constraint)).unwrap());
+        let e = block_on(b.session.db.ledger.commit(open.writes)).unwrap_err();
+        let is_noticed = matches!(
+            e,
+            Error::Rejected(Reject::AlreadyExists(_) | Reject::RowChanged(_))
+        );
+        assert!(is_noticed, "{sql}: {e:?}");
+        // Without BEGIN, it is tried again.
+        b.ok(sql);
+        a.ok("ALTER TABLE t VALIDATE CONSTRAINT one");
+        a.ok("DELETE FROM t");
+        a.ok("INSERT INTO t VALUES (1, 10), (2, 11), (3, 20), (4, 30)");
+    }
 }

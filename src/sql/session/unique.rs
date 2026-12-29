@@ -1,10 +1,19 @@
 //! `UNIQUE` constraints. Their values are rows of tables of their own, see [`Unique`], which this keeps up to date.
+//!
+//! # Tables with rows
+//!
+//! If a constraint is added to a table that has rows, the first step is that everybody knows it. From then on, whoever
+//! writes a row also writes its entry. [`Session::fill_unique`] gives the others theirs, some rows at a time, each time in
+//! one transaction that depends on the values of these rows. Whoever changes a row that may have no entry yet has to
+//! look. The commit then depends on what was found, also if that is nothing. So every entry is right at any time,
+//! and once the last row has been filled in, none is missing.
 
 use super::*;
 use crate::sql::catalog::{TableIndex, Unique};
 use crate::sql::change::MAX_WORK;
 use crate::sql::insert::NewRow;
 use crate::sql::plan::Conflict;
+use crate::types::ShardId;
 
 /// What a transaction does to the row that a `UNIQUE` constraint has for certain values.
 #[derive(Default)]
@@ -18,9 +27,17 @@ struct Entry {
 /// The changes of the entries of a constraint by their keys.
 type Entries = BTreeMap<RowKey, Entry>;
 
+/// Which entries a constraint has for certain values, if not all of its rows have theirs: the primary key of the row
+/// that has the values, and the posting time of the entry.
+type There = HashMap<RowKey, (Vec<Value>, Time)>;
+
+/// How many rows get their entries in one transaction. If others change the rows meanwhile, it goes on with the next
+/// number.
+const FILLED_AT_ONCE: [usize; 3] = [1_000, 50, 1];
+
 impl Open {
     /// Changes the entries of all rows with new values for `UNIQUE` columns. Must be called before the commit.
-    pub(super) fn keep_unique_values(&mut self) -> Result<(), SqlError> {
+    pub(super) fn keep_unique_values(&mut self, db: &Database) -> Result<(), SqlError> {
         let mut tables = BTreeMap::new();
         for source in &self.sources {
             if let Source::Row(table, _) = source
@@ -33,7 +50,10 @@ impl Open {
         let mut work = 0;
         for table in tables.values() {
             for (index, unique) in table.uniques() {
-                let entries = self.unique_entries(table, index)?;
+                let mut entries = self.unique_entries(table, index)?;
+                if !unique.is_filled {
+                    block_in_place(|| self.write_first_entries(db, unique, &mut entries))?;
+                }
                 self.write_entries(unique, entries, &mut work)?;
             }
         }
@@ -97,6 +117,67 @@ impl Open {
             }
         }
         self.own.put(key, row);
+    }
+
+    /// Makes those changes that are about an earlier entry, for a constraint that isn't filled yet. So that entry can
+    /// be missing. Leaves the others in `entries`.
+    ///
+    /// Whoever fills it can't have done so with the row as it was, or this commit fails. That also goes for
+    /// an entry that is only made after this has looked.
+    fn write_first_entries(
+        &mut self,
+        db: &Database,
+        unique: &Unique,
+        entries: &mut Entries,
+    ) -> Result<(), SqlError> {
+        let table = &unique.entries;
+        let first = table.key.len();
+        let is_about_earlier = |entry: &Entry| match (&entry.old, &entry.new) {
+            (Some(old), Some(new)) => old[first..] != new[first..],
+            (old, None) => old.is_some(),
+            (None, Some(_)) => false,
+        };
+        let all = std::mem::take(entries).into_iter();
+        let (changed, others): (Vec<_>, Vec<_>) =
+            all.partition(|(_, entry)| is_about_earlier(entry));
+        entries.extend(others);
+        let old = changed.iter().filter_map(|(_, entry)| entry.old.as_ref());
+        let there = find_entries(db, unique, old.map(|old| old[..first].to_vec()))?;
+        // As in `write_entries`.
+        self.writes.unreferenced.insert(table.number, Time::MAX);
+        for (key, entry) in changed {
+            let old = entry.old.expect("only those were taken out");
+            let found = there.get(&key);
+            let source = Source::Unique {
+                name: unique.name.clone(),
+                values: describe(unique, &old),
+                // If something is there by now, the transaction has to look again.
+                was_free: found.is_none(),
+                version: table.version,
+            };
+            let value = entry.new.map(|new| encode_row(&new));
+            let write = match (found, value) {
+                (Some((holder, at)), value) if *holder == old[first..] => Write::ChangeRow {
+                    key,
+                    expected: Some(*at),
+                    value,
+                },
+                // Another row has the same value. So the constraint can't become valid, unless that one goes too.
+                (Some((_, at)), None) => Write::Unchanged { key, version: *at },
+                (None, None) => Write::ChangeRow {
+                    key,
+                    expected: None,
+                    value: None,
+                },
+                (_, Some(value)) => {
+                    self.writes.must_be_new.insert(self.writes.len());
+                    Write::InsertRow { key, value }
+                }
+            };
+            self.writes.writes.push(write);
+            self.sources.push(source);
+        }
+        Ok(())
     }
 
     /// Makes the changes. `work` is how much of it there is for the shards, see [`MAX_WORK`].
@@ -288,6 +369,148 @@ impl Open {
     }
 }
 
+impl Session {
+    /// Gives all rows of a table their entries in a `UNIQUE` constraint, while others go on writing. All of these must
+    /// know the constraint. Returns `false` if two rows have the same values.
+    pub(super) async fn fill_unique(
+        &mut self,
+        table: TableNumber,
+        constraint: &Constraint,
+    ) -> Result<bool, SqlError> {
+        for shard in self.db.ledger.shard_count().shards() {
+            let mut start = Vec::new();
+            let mut tries = 0;
+            let mut started = Instant::now();
+            loop {
+                let count = *FILLED_AT_ONCE.get(tries).unwrap_or(&1);
+                let place = (shard, start.clone());
+                match self.fill_some(table, constraint, place, count).await {
+                    Ok(Filled::UpTo(key)) => {
+                        start = key;
+                        start.push(0);
+                        (tries, started) = (0, Instant::now());
+                    }
+                    Ok(Filled::All) => break,
+                    Ok(Filled::Twice) => return Ok(false),
+                    // Somebody has changed the rows or the table, or the rows are large.
+                    Err(e)
+                        if [code::SERIALIZATION, code::NO_TABLE, code::TOO_LARGE]
+                            .contains(&&*e.code)
+                            && started.elapsed() < MAX_RETRY =>
+                    {
+                        tries += 1;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Does this for the next rows on a shard, beginning with a key.
+    async fn fill_some(
+        &mut self,
+        number: TableNumber,
+        constraint: &Constraint,
+        place: (ShardId, Vec<u8>),
+        count: usize,
+    ) -> Result<Filled, SqlError> {
+        let table = self.newest(number)?.ok_or_else(tables_changed)?;
+        let (index, unique) = constraint.unique(&table).ok_or_else(tables_changed)?;
+        let first = index.columns.len();
+        let columns = [&index.columns[..], &table.key].concat();
+        let is_twice = |values: &[Value]| {
+            block_in_place(|| select::is_there_twice(&self.db, &table, &index.columns, values))
+        };
+        let (rows, there) = block_in_place(|| {
+            let rows = select::next_rows(&self.db, &table, place, (&columns, first), count)?;
+            let values = rows.iter().map(|row| row[..first].to_vec());
+            let there = find_entries(&self.db, unique, values)?;
+            Ok::<_, SqlError>((rows, there))
+        })?;
+        let last = rows.last().filter(|_| rows.len() == count);
+        let last = last.map(|row| table.row_key(&row_with(&table, &row[first..])).key);
+        let mut open = Open::new(false);
+        let mut filled = HashSet::new();
+        for mut entry in rows {
+            let Some(Value::Int(at)) = entry.pop() else {
+                unreachable!("the last one is the posting time");
+            };
+            let version = Time::new(at as u64);
+            let entry_key = unique.entries.row_key(&entry);
+            let holder = there.get(&entry_key).map(|(holder, _)| holder);
+            if holder.is_some_and(|holder| *holder == entry[first..]) {
+                continue;
+            }
+            if holder.is_some() || !filled.insert(entry_key.clone()) {
+                return match is_twice(&entry[..first])? {
+                    true => Ok(Filled::Twice),
+                    // One of them has changed in the meantime.
+                    false => Err(row_changed(&describe(unique, &entry))),
+                };
+            }
+            let row = row_with(&table, &entry[first..]);
+            let key = table.row_key(&row);
+            let guard = if count == FILLED_AT_ONCE[0] {
+                Write::Unchanged { key, version }
+            } else {
+                // Others can add to the row all the time, which doesn't matter here.
+                let step = Step::nothing_if(&table, &index.columns, &entry[..first]);
+                let number = open.next_step();
+                open.writes.steps.insert(number, Arc::new(step));
+                Write::Update {
+                    key,
+                    steps: vec![number],
+                    otherwise: None,
+                }
+            };
+            open.writes.writes.push(guard);
+            open.sources.push(Source::Row(table.clone(), row));
+            open.writes.must_be_new.insert(open.writes.len());
+            open.writes.writes.push(Write::InsertRow {
+                key: entry_key,
+                value: encode_row(&entry),
+            });
+            open.sources.push(Source::Unique {
+                name: unique.name.clone(),
+                values: describe(unique, &entry),
+                was_free: true,
+                version: unique.entries.version,
+            });
+        }
+        self.transaction = Some(open);
+        self.commit().await?;
+        Ok(last.map_or(Filled::All, |key| Filled::UpTo(key.to_vec())))
+    }
+}
+
+/// How far a constraint is filled on a shard.
+enum Filled {
+    /// The key of the last row that has its entry.
+    UpTo(Vec<u8>),
+    All,
+    /// Two rows have the same values.
+    Twice,
+}
+
+fn find_entries(
+    db: &Database,
+    unique: &Unique,
+    values: impl Iterator<Item = Vec<Value>>,
+) -> Result<There, SqlError> {
+    let table = &unique.entries;
+    let found = select::rows_with_keys(db, table, distinct(values), &OwnRows::default())?;
+    let found = found.into_iter().map(|mut entry| {
+        let Some(Value::Int(at)) = entry.pop() else {
+            unreachable!("the last one is the posting time");
+        };
+        let key = table.row_key(&entry);
+        let holder = entry.split_off(table.key.len());
+        (key, (holder, Time::new(at as u64)))
+    });
+    Ok(found.collect())
+}
+
 /// The key of a write that is only possible if there is no row with it.
 pub(super) fn needed_free(write: &Write) -> Option<&RowKey> {
     match write {
@@ -334,11 +557,16 @@ fn decode_own(table: &Table, row: &[u8]) -> Vec<Value> {
 
 /// The key of the row with these values of the primary key.
 fn row_key(table: &Table, key: &[Value]) -> RowKey {
+    table.row_key(&row_with(table, key))
+}
+
+/// A row with these values of the primary key, and nothing else.
+fn row_with(table: &Table, key: &[Value]) -> Vec<Value> {
     let mut row = vec![Value::Null; table.columns.len()];
     for (index, value) in table.key.iter().zip(key) {
         row[*index] = value.clone();
     }
-    table.row_key(&row)
+    row
 }
 
 /// The values of these columns.

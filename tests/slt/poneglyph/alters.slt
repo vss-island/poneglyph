@@ -9,7 +9,10 @@ statement error (0A000)
 ALTER TABLE t ADD c nonsense
 
 statement error (0A000)
-ALTER TABLE t ADD c int UNIQUE
+ALTER TABLE t ADD c int DEFAULT 1 UNIQUE
+
+statement error (0A000)
+ALTER TABLE t ADD UNIQUE (a), ADD c int
 
 statement error (0A000)
 ALTER TABLE t ADD c int NOT NULL
@@ -38,9 +41,6 @@ ALTER TABLE t ALTER a SET NOT NULL, ALTER a SET DEFAULT 1
 
 statement error (0A000)
 ALTER TABLE t ADD CHECK (a > 0), ADD c int
-
-statement error (0A000)
-ALTER TABLE t ADD CONSTRAINT u UNIQUE (a)
 
 statement error (0A000)
 ALTER TABLE t ALTER a TYPE smallint
@@ -354,3 +354,22 @@ ALTER TABLE below VALIDATE CONSTRAINT f
 
 statement error (23503)
 DELETE FROM over WHERE id = 5
+
+# This has to be alone, because the transaction couldn't use the constraint.
+statement ok
+BEGIN
+
+statement error (0A000)
+ALTER TABLE nodes ADD UNIQUE (n)
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement error (0A000)
+ALTER TABLE nodes ADD word text UNIQUE
+
+statement ok
+ROLLBACK

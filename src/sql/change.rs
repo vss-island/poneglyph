@@ -114,6 +114,16 @@ impl Step {
         Self::with(table, None, set, |_| ())
     }
 
+    /// Leaves the row as it is, if it has these values in these columns.
+    ///
+    /// It isn't about the constraints of the table, which an old row may break as long as they are new.
+    pub fn nothing_if(table: &Table, columns: &[usize], values: &[Value]) -> Self {
+        let mut table = table.clone();
+        table.checks.clear();
+        let filter = select::has_values(columns, values);
+        Self::with(&Arc::new(table), filter, Some(Vec::new()), |_| ())
+    }
+
     /// What `ON CONFLICT DO UPDATE` does if `new` is in conflict with a row.
     pub fn on_conflict(
         table: &Arc<Table>,
