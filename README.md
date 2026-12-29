@@ -210,7 +210,7 @@ it changed one. An `UPDATE` without the condition isn't enough, because it reads
 
 | | |
 | --- | --- |
-| Statements | `CREATE TABLE`, `CREATE INDEX`, `ALTER TABLE`, `ALTER INDEX … RENAME`, `DROP TABLE`, `DROP INDEX`, `INSERT` with `RETURNING` and `ON CONFLICT` with `DO NOTHING` or `DO UPDATE`, `UPDATE` and `DELETE` with `WHERE` and `RETURNING`, `SELECT` with `JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, `FOR UPDATE` and subqueries, `BEGIN`, `COMMIT`, `ROLLBACK`, `BACKUP TO` |
+| Statements | `CREATE TABLE`, `CREATE INDEX`, `ALTER TABLE`, `ALTER INDEX … RENAME`, `DROP TABLE`, `DROP INDEX`, `INSERT` with `VALUES` or `SELECT`, `RETURNING` and `ON CONFLICT` with `DO NOTHING` or `DO UPDATE`, `UPDATE` and `DELETE` with `WHERE` and `RETURNING`, `SELECT` with `JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, `FOR UPDATE` and subqueries, `WITH` before each of these, `BEGIN`, `COMMIT`, `ROLLBACK`, `BACKUP TO` |
 | Constraints | `PRIMARY KEY`, which every table needs, `NOT NULL`, `CHECK`, `UNIQUE`, `REFERENCES` |
 | Types | `boolean`, `smallint`, `integer`, `bigint`, `numeric`, `text`, `varchar`, `uuid`, `timestamptz`, `date` |
 | Functions | `count`, `sum`, `avg`, `min`, `max`, `uuidv7`, `uuidv7_beside`, `gen_random_uuid`, `now`, `current_date`, `coalesce`, `abs`, `lower`, `upper`, `length` |
@@ -359,6 +359,15 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
   - What a subquery has read isn't checked again at the `COMMIT`. If two clients run
     `UPDATE accounts SET balance = (SELECT sum(amount) FROM entries WHERE …)` while entries are added, the older sum can
     stay. `balance = balance + …` can't get lost in this way.
+- **`WITH`** gives names to queries, as in
+  `WITH totals AS (SELECT account, sum(amount) AS total FROM entries GROUP BY account) SELECT * FROM totals WHERE account = 7`.
+  - A query that is read once does the same as in `FROM`, so this one only reads the entries of one account. One that is
+    read more often, or has something random such as `uuidv7()`, runs once, and its rows are kept in memory. With
+    `MATERIALIZED` that is always so. `NOT MATERIALIZED` changes nothing.
+  - `WITH RECURSIVE` doesn't exist, and `INSERT`, `UPDATE` and `DELETE` can't stand in the parentheses.
+- **`INSERT … SELECT`** first runs the whole query, which doesn't see the new rows. `ON CONFLICT` and `RETURNING` work as with
+  `VALUES`. What the query has read isn't checked again at the `COMMIT`, as for subqueries. The new rows have to fit into one
+  transaction, so copy a large table in parts.
 - **`SELECT … FOR UPDATE`** is for one table, without `GROUP BY`. It makes nobody wait, not even another one for the
   same row. Instead, the `COMMIT` fails with the error 40001 if another transaction has changed or deleted a row that it
   returned. It says nothing about rows that it didn't find, so new ones can appear. `FOR SHARE` does the same.

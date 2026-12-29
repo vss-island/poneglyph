@@ -42,6 +42,7 @@ impl Scan {
     fn all_columns(table: Arc<Table>, access: Access, at: ReadAt) -> Self {
         let output = (0..table.columns.len()).map(Expr::Column);
         let select = Select {
+            with: Vec::new(),
             output: output.collect(),
             tables: vec![Relation::Table(table)],
             joined: None,

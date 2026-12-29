@@ -188,11 +188,7 @@ fn size_of_outer(select: &mut Select, sizes: &[usize]) -> usize {
             }
         });
     });
-    for relation in &mut select.tables {
-        if let Relation::Query(query) = relation {
-            size += size_of_outer(&mut Arc::make_mut(query).select, sizes);
-        }
-    }
+    select.visit_sources(|select| size += size_of_outer(select, sizes));
     size
 }
 
@@ -229,7 +225,7 @@ impl<'a> Run<'a> {
     ) -> Result<Self, SqlError> {
         let subqueries = subqueries.into_iter().map(|mut query| Dependent {
             is_ready: false,
-            is_random: is_random(&mut query.select),
+            is_random: query.select.is_random(),
             query,
             known: HashMap::new(),
             results: Vec::new(),
@@ -367,6 +363,7 @@ impl<'a> Run<'a> {
         let dependent = &mut self.subqueries[index];
         if !std::mem::replace(&mut dependent.is_ready, true) && !dependent.is_random {
             let select = &mut dependent.query.select;
+            run_with(self.db, select, self.own, self.reading)?;
             let answers = answer_alone(self.db, select, self.own, self.reading)?;
             self.answers.push(answers);
         }
@@ -470,26 +467,6 @@ fn check_time(started: Instant) -> Result<(), SqlError> {
         .hint("Add conditions that leave out more rows, or compare the columns with `=`."))
 }
 
-/// Whether a query, or one within it, has something new every time.
-fn is_random(select: &mut Select) -> bool {
-    let mut found = false;
-    select.visit(|e| found |= e.has(Expr::is_random));
-    select.visit_inner(|select| found |= is_random(select));
-    found
-}
-
-/// Whether a query in FROM needs something from the row around the query that it is in.
-fn needs_outer(select: &mut Select) -> bool {
-    let mut found = false;
-    select.visit(|e| found |= e.has(|e| matches!(e, Expr::Outer(_))));
-    for relation in &mut select.tables {
-        if let Relation::Query(query) = relation {
-            found |= needs_outer(&mut Arc::make_mut(query).select);
-        }
-    }
-    found
-}
-
 /// Whether an index or the primary key finds fewer rows of a subquery's table when it runs for one list of
 /// values, because of conditions other than `=` or its order. The last price before a day is an example.
 fn finds_faster_alone(db: &Database, select: &Select, args: &[Values]) -> Result<bool, SqlError> {
@@ -588,12 +565,12 @@ impl Batch {
         if !select.subqueries.is_empty() || select.tables.is_empty() {
             return None;
         }
-        // What its FROM needs from the row can't be separated.
+        // What its FROM needs from the row can't be separated. That goes for `WITH` too, where nothing else is left.
         let mut has_outer = false;
         if let Some(joined) = &mut select.joined {
             joined.visit(&mut |e| has_outer |= is_outer(e));
         }
-        select.visit_inner(|inner| has_outer |= needs_outer(inner));
+        select.visit_inner(|inner| has_outer |= inner.needs_outer());
         if has_outer {
             return None;
         }

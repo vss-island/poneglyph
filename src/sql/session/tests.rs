@@ -342,6 +342,12 @@ fn a_row_that_a_subquery_has_read_must_stay() {
         "SELECT (SELECT max(n) FROM t x WHERE x.id < t.id) FROM t WHERE id > 1",
         "UPDATE t SET n = (SELECT n FROM t x WHERE x.id = t.id - 1) WHERE id = 2",
         "DELETE FROM t WHERE EXISTS (SELECT 1 FROM t x WHERE x.id = t.id - 1 AND n > 0) AND id = 2",
+        "INSERT INTO t SELECT 9, n FROM t WHERE id = 1",
+        "INSERT INTO t SELECT id + 7, n FROM t ON CONFLICT DO NOTHING",
+        "INSERT INTO t SELECT id, 5 FROM t ON CONFLICT (id) DO UPDATE SET n = excluded.n",
+        "WITH x AS (SELECT n FROM t) SELECT a.n FROM x a, x b",
+        "WITH x AS MATERIALIZED (SELECT n FROM t) INSERT INTO t VALUES (9, (SELECT max(n) FROM x))",
+        "WITH x AS MATERIALIZED (SELECT n FROM t) UPDATE t SET n = (SELECT max(n) FROM x) WHERE id = 2",
     ] {
         let mut client = Client::new();
         let mut other = client.other();
@@ -417,6 +423,11 @@ fn a_subquery_for_each_row_has_the_same_result_for_many_rows() {
         "SELECT count(*) FROM (SELECT * FROM b WHERE b.x = a.x) b",
         "SELECT count(*) FROM b WHERE b.x = a.x AND EXISTS (SELECT 1 FROM t WHERE t.id = b.id)",
         "SELECT count(*) FROM b WHERE b.x = a.x AND b.id > (SELECT min(id) FROM t WHERE id < a.id)",
+        // With names for queries, which need the row or don't.
+        "WITH w AS (SELECT * FROM b WHERE id > 5) SELECT count(*) FROM w JOIN w v ON w.id = v.id WHERE w.x = a.x",
+        "WITH w AS (SELECT * FROM b WHERE b.x = a.x) SELECT count(*) FROM w JOIN w v ON w.id < v.id",
+        "WITH w AS (SELECT * FROM b), v AS (SELECT * FROM w WHERE w.x = a.x) SELECT count(*) FROM v, v u, w WHERE w.id = 1",
+        "WITH w AS (SELECT a.id n) SELECT count(*) FROM b WHERE b.x = a.x AND EXISTS (SELECT 1 FROM w, w v WHERE w.n > b.id)",
     ] {
         for what in [
             format!("({within})"),
@@ -478,6 +489,72 @@ fn the_long_messages_of_failed_subqueries_count() {
     }
 }
 
+/// So a chain of them takes no more stack space than the parser allows.
+#[test]
+fn many_queries_can_read_each_other() {
+    let mut client = Client::new();
+    for (from, result) in [("x{}", "1"), ("x{} a, x{} b", "1")] {
+        let mut sql = "WITH x0 AS (SELECT 1 AS n)".to_string();
+        for i in 1..98 {
+            let from = from.replace("{}", &(i - 1).to_string());
+            let first = from.split(' ').nth(1).map_or("n", |_| "a.n");
+            sql += &format!(", x{i} AS (SELECT {first} FROM {from})");
+        }
+        sql += " SELECT n FROM x97";
+        assert_eq!(client.ok(&sql), result);
+    }
+}
+
+/// It counts as long as somebody can read it.
+#[test]
+fn the_rows_of_a_query_with_a_name_count_once() {
+    let mut client = Client::new();
+    client.ok("CREATE TABLE a (id int PRIMARY KEY, s text)");
+    let text = "x".repeat(1 << 19);
+    for id in 0..20 {
+        client.ok(&format!("INSERT INTO a VALUES ({id}, '{text}')"));
+    }
+    // 10 MiB for each, of 100 MiB.
+    let db = client.session.db.clone();
+    let _taken = db.join_memory.reserve(924 << 20).unwrap();
+    let with = |count: usize| {
+        let names: Vec<_> = (0..count)
+            .map(|i| format!("x{i} AS MATERIALIZED (SELECT s FROM a)"))
+            .collect();
+        let last = count - 1;
+        format!(
+            "WITH {} SELECT (SELECT count(*) FROM x0) + (SELECT count(*) FROM x0) + (SELECT count(*) FROM x{last})",
+            names.join(", ")
+        )
+    };
+    assert_eq!(client.ok(&with(2)), "60");
+    let all = |count: usize| {
+        let reads: Vec<_> = (0..count)
+            .map(|i| format!("(SELECT count(*) FROM x{i})"))
+            .collect();
+        let sql = with(count);
+        format!("{} + {}", sql, reads.join(" + "))
+    };
+    assert_eq!(client.run(&all(20)), Err("53200".into()));
+    // Nothing of it counts any more.
+    assert_eq!(client.ok(&with(2)), "60");
+}
+
+#[test]
+fn a_query_cannot_insert_more_than_a_transaction_can_have() {
+    let mut client = Client::new();
+    client.ok("CREATE TABLE a (id int PRIMARY KEY, s text)");
+    let text = "x".repeat(1 << 15);
+    client.ok(&format!(
+        "INSERT INTO a VALUES (0, '{text}'), (1, '{text}'), (2, '{text}'), (3, '{text}')"
+    ));
+    let copy = "INSERT INTO a SELECT 100 * (1 + a.id) + 10 * b.id + c.id, a.s FROM a, a b, a c";
+    assert_eq!(client.run(copy), Err("54000".into()));
+    assert_eq!(client.ok("SELECT count(*) FROM a"), "4");
+    client.ok(&format!("{copy} WHERE b.id = 0 AND c.id = 0"));
+    assert_eq!(client.ok("SELECT count(*) FROM a"), "8");
+}
+
 #[test]
 fn a_subquery_reads_only_what_can_be_read() {
     let mut client = Client::new();
@@ -488,6 +565,10 @@ fn a_subquery_reads_only_what_can_be_read() {
         "DELETE FROM u WHERE id IN (SELECT id FROM t)",
         "SELECT (SELECT max(id) FROM t)",
         "SELECT * FROM (SELECT 1 WHERE EXISTS (SELECT id FROM t)) x",
+        "INSERT INTO u SELECT id FROM t",
+        "WITH x AS (SELECT id FROM t) SELECT 1 FROM x, x y",
+        "WITH x AS (SELECT id FROM t) INSERT INTO u SELECT x.id FROM x, x y",
+        "WITH x AS (SELECT id FROM t) DELETE FROM u WHERE id IN (SELECT x.id FROM x, x y)",
     ] {
         let prepared = client.session.prepare(statement, &[]).unwrap();
         let result = block_on(client.session.run(&prepared, &[]));
@@ -602,7 +683,13 @@ fn new_rows_are_checked_against_their_columns() {
     let shop = shop();
     let rows = |sql: &str, params: &[Value]| {
         let insert = super::super::testing::insert(sql, &shop);
-        let rows = insert::rows(&insert, params, &Value::Timestamptz(5), &Answers::default());
+        let rows = insert::rows(
+            &insert,
+            params,
+            &Value::Timestamptz(5),
+            Vec::new(),
+            &Answers::default(),
+        );
         rows.map(|rows| rows.iter().map(|r| line(&r.values)).collect::<Vec<_>>())
             .map_err(|e| e.code.to_string())
     };

@@ -4,9 +4,9 @@ use sqlparser::ast::{self, Expr as Ast, Ident, SetExpr, TableFactor};
 
 use std::sync::Arc;
 
-use super::{Derived, JoinKind, Joined, blank_query, plan_subquery, unsupported_clause};
+use super::{Derived, JoinKind, Joined, Tables, blank_query, plan_subquery, unsupported_clause};
 use crate::sql::bind::{Binder, Found, Item, Merged, NamedTable, Scope, name_of, split_name};
-use crate::sql::catalog::{Catalog, Relation};
+use crate::sql::catalog::Relation;
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::{CompareOp, Expr};
 use crate::sql::value::Type;
@@ -17,7 +17,7 @@ pub(super) const MAX_TABLES: usize = 100;
 /// Finds the tables in FROM and how they are joined, and lets the binder use the names of their columns.
 pub(super) fn plan_from(
     from: &[ast::TableWithJoins],
-    catalog: &Catalog,
+    known: &Tables,
     binder: &mut Binder,
 ) -> Result<(Vec<Relation>, Option<Joined>), SqlError> {
     let mut tables: Vec<Relation> = Vec::new();
@@ -26,12 +26,12 @@ pub(super) fn plan_from(
     let mut add = |relation: &TableFactor, binder: &mut Binder| {
         let (table, name) = match relation {
             TableFactor::Derived { .. } => {
-                let (query, name) = plan_derived(relation, catalog, binder)?;
+                let (query, name) = plan_derived(relation, known, binder)?;
                 // Several can be without a name, and nothing can be qualified with it.
                 let name = name.unwrap_or_else(|| format!("\0{}", tables.len()));
                 (Relation::Query(Arc::new(query)), name)
             }
-            _ => plan_table(relation, catalog)?,
+            _ => plan_table(relation, known)?,
         };
         if names.contains(&name) {
             let message = format!("table name \"{name}\" specified more than once");
@@ -265,7 +265,7 @@ fn coalesce(a: Ast, b: Ast) -> Ast {
 /// Resolves a query in FROM. Also returns its name, if it has one.
 fn plan_derived(
     from: &TableFactor,
-    catalog: &Catalog,
+    known: &Tables,
     binder: &mut Binder,
 ) -> Result<(Derived, Option<String>), SqlError> {
     let TableFactor::Derived {
@@ -285,7 +285,7 @@ fn plan_derived(
         names.extend(alias.columns.iter().map(|c| name_of(&c.name)));
     }
     let alias = alias.as_ref().map(|alias| name_of(&alias.name));
-    let select = plan_subquery(subquery, catalog, binder.params, binder.around)?;
+    let select = plan_subquery(subquery, known, binder.params, binder.around)?;
     let name = alias.clone().unwrap_or("unnamed_subquery".into());
     Ok((Derived::new(name, select, names)?, alias))
 }
@@ -293,7 +293,7 @@ fn plan_derived(
 /// Finds a table, and the name that its columns can be qualified with.
 pub(super) fn plan_table(
     from: &TableFactor,
-    catalog: &Catalog,
+    known: &Tables,
 ) -> Result<(Relation, String), SqlError> {
     let TableFactor::Table {
         name, alias, args, ..
@@ -340,6 +340,6 @@ pub(super) fn plan_table(
             format!("function {call} does not exist"),
         ));
     }
-    let table = catalog.find(schema.as_deref(), &name)?;
+    let table = known.find(schema.as_deref(), &name)?;
     Ok((table, table_alias.unwrap_or(name)))
 }

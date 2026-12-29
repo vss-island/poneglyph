@@ -40,8 +40,7 @@ pub(crate) use part::PartResult;
 pub(super) use part::{Part, Progress};
 use part::{check_row_size, merge, merge_counted, sort};
 pub(crate) use scan::{ReadAt, Running, Scan};
-pub(super) use subquery::answer;
-use subquery::{Answers, answer_alone};
+use subquery::{Answers, answer_alone, run_with};
 
 /// `now` is the time at which the transaction started. `own` has the rows that it has changed.
 pub(crate) fn run(
@@ -51,22 +50,22 @@ pub(crate) fn run(
     now: &Value,
     own: &OwnRows,
 ) -> Result<Vec<Vec<Value>>, SqlError> {
-    Ok(run_with_answers(db, select, params, now, own)?.0)
+    Ok(run_with_answers(db, select, params, now, None, own)?.rows)
 }
 
-/// The same, and what came out of the subqueries.
+/// The same, and what came out of the subqueries. With `memory`, its result counts there.
 pub(super) fn run_with_answers(
     db: &Database,
     select: &Select,
     params: &[Value],
     now: &Value,
+    memory: Option<&Meter>,
     own: &OwnRows,
-) -> Result<(Vec<Vec<Value>>, Answers), SqlError> {
+) -> Result<Output, SqlError> {
     try_readings(db, Kind::Now, |reading| {
         let mut select = select.clone();
         select.fill(params, now);
-        let output = run_filled(db, select, None, None, own, reading)?;
-        Ok((output.rows, output.answers))
+        run_filled(db, select, None, memory, own, reading)
     })
 }
 
@@ -122,7 +121,7 @@ async fn run_quickly(
     let [Relation::Table(_)] = &select.tables[..] else {
         return Ok(Quick::NotTried);
     };
-    if !select.subqueries.is_empty() {
+    if !select.subqueries.is_empty() || !select.with.is_empty() {
         return Ok(Quick::NotTried);
     }
     if own.len() > MAX_QUICK_ROWS || own.bytes() > MAX_QUICK_BYTES {
@@ -388,11 +387,11 @@ fn too_old() -> SqlError {
 
 /// What comes out of a query.
 #[derive(Default)]
-struct Output {
-    rows: Vec<Vec<Value>>,
+pub(super) struct Output {
+    pub rows: Vec<Vec<Value>>,
     /// That of the rows, if it counts.
-    memory: Option<Reserved>,
-    answers: Answers,
+    pub memory: Option<Reserved>,
+    pub answers: Answers,
 }
 
 /// Runs a SELECT whose parameters are filled in, up to `most` rows. With `memory`, its result counts there.
@@ -405,6 +404,10 @@ fn run_filled(
     mut reading: Reading,
 ) -> Result<Output, SqlError> {
     let mut answers = Answers::default();
+    if !select.with.is_empty() {
+        reading = reading.at_one_time(db)?;
+        run_with(db, &mut select, own, reading)?;
+    }
     if !select.subqueries.is_empty() {
         reading = reading.at_one_time(db)?;
         answers = answer_alone(db, &mut select, own, reading)?;
@@ -554,6 +557,17 @@ pub(super) fn fetch(
             let reserved = memory.map(|m| m.reserve(0)).transpose()?;
             let mut part = Part::new(&**select, needed, reserved);
             for row in output.rows {
+                if part.add(&|i| row[i].clone())?.is_full() {
+                    break;
+                }
+            }
+            return Ok(vec![part.finish()]);
+        }
+        Relation::With(reader) => {
+            let kept = reader.rows.as_ref().expect("it runs before its readers");
+            let reserved = memory.map(|m| m.reserve(0)).transpose()?;
+            let mut part = Part::new(&**select, needed, reserved);
+            for row in kept.rows.as_ref().map_err(SqlError::clone)? {
                 if part.add(&|i| row[i].clone())?.is_full() {
                     break;
                 }
@@ -737,8 +751,9 @@ impl Select {
     }
 
     /// Without tables and output, for others to begin with.
-    fn nothing() -> Self {
+    pub(super) fn nothing() -> Self {
         Self {
+            with: Vec::new(),
             tables: Vec::new(),
             joined: None,
             filter: None,

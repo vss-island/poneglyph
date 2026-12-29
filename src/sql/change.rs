@@ -51,7 +51,8 @@ pub(crate) fn find(
     own: &OwnRows,
 ) -> Result<(Vec<Found>, Answers), SqlError> {
     let columns = &change.table.columns;
-    let (rows, answers) = select::run_with_answers(db, &change.rows, params, now, own)?;
+    let output = select::run_with_answers(db, &change.rows, params, now, None, own)?;
+    let (rows, answers) = (output.rows, output.answers);
     if rows.len() > MAX_CHANGED {
         return Err(ledger_error(Reject::TransactionTooLarge.into()));
     }

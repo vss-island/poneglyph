@@ -6,9 +6,9 @@ use std::sync::Arc;
 use sqlparser::ast;
 
 use super::query::plan_query;
-use super::{Joined, OutputColumn, Select, SortKey};
+use super::{Joined, OutputColumn, Select, SortKey, Tables};
 use crate::sql::bind::Around;
-use crate::sql::catalog::{Catalog, Column, Relation, Table};
+use crate::sql::catalog::{Column, Relation, Table};
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::Expr;
 use crate::sql::value::{Type, Value};
@@ -53,15 +53,26 @@ pub(crate) struct Derived {
 /// Resolves a query within another statement.
 pub(in crate::sql) fn plan_subquery(
     query: &ast::Query,
-    catalog: &Catalog,
+    tables: &Tables,
     params: &mut Vec<Option<Type>>,
     around: &mut Vec<Around>,
+) -> Result<Select, SqlError> {
+    plan_source(query, tables, params, around, &[])
+}
+
+/// The same for a query whose rows go into columns of these types, see [`plan_query`].
+pub(super) fn plan_source(
+    query: &ast::Query,
+    tables: &Tables,
+    params: &mut Vec<Option<Type>>,
+    around: &mut Vec<Around>,
+    types: &[Type],
 ) -> Result<Select, SqlError> {
     if let Some(lock) = query.locks.first() {
         let what = format!("FOR {} in a subquery", lock.lock_type);
         return Err(SqlError::unsupported(what));
     }
-    plan_query(query, catalog, params, around)
+    plan_query(query, tables, params, around, types)
 }
 
 impl Derived {
@@ -171,25 +182,44 @@ impl Select {
 
     /// Calls `f` on every query within this one, but not on those within these.
     pub fn visit_inner(&mut self, mut f: impl FnMut(&mut Self)) {
+        self.visit_sources(&mut f);
+        for subquery in &mut self.subqueries {
+            f(&mut subquery.select);
+        }
+    }
+
+    /// Calls `f` on every query in FROM and in `WITH`. For these, the row around them is that around this query.
+    pub fn visit_sources(&mut self, mut f: impl FnMut(&mut Self)) {
         for relation in &mut self.tables {
             if let Relation::Query(query) = relation {
                 f(&mut Arc::make_mut(query).select);
             }
         }
-        for subquery in &mut self.subqueries {
-            f(&mut subquery.select);
+        for with in &mut self.with {
+            f(&mut with.select);
         }
     }
 
     /// Puts in the values of the row around this query.
     pub fn fill_outer(&mut self, values: &[Value]) {
         self.visit(|e| e.fill_outer(values));
-        // For a query in FROM, it is the same row.
-        for relation in &mut self.tables {
-            if let Relation::Query(query) = relation {
-                Arc::make_mut(query).select.fill_outer(values);
-            }
-        }
+        self.visit_sources(|select| select.fill_outer(values));
+    }
+
+    /// Whether this needs something from the row around it.
+    pub fn needs_outer(&mut self) -> bool {
+        let mut found = false;
+        self.visit(|e| found |= e.has(|e| matches!(e, Expr::Outer(_))));
+        self.visit_sources(|select| found |= select.needs_outer());
+        found
+    }
+
+    /// Whether this, or a query within it, has something new every time.
+    pub fn is_random(&mut self) -> bool {
+        let mut found = false;
+        self.visit(|e| found |= e.has(Expr::is_random));
+        self.visit_inner(|select| found |= select.is_random());
+        found
     }
 
     /// Every table that this reads, also in queries within.
@@ -202,10 +232,11 @@ impl Select {
                 match relation {
                     Relation::Table(table) if seen.insert(table.number) => tables.push(table),
                     Relation::Query(query) => rest.push(&query.select),
-                    Relation::Table(_) | Relation::Schema(_) => {}
+                    Relation::Table(_) | Relation::Schema(_) | Relation::With(_) => {}
                 }
             }
             rest.extend(select.subqueries.iter().map(|s| &s.select));
+            rest.extend(select.with.iter().map(|w| &w.select));
         }
         tables
     }
