@@ -158,7 +158,7 @@ fn a_join_looks_up_only_the_keys_that_it_needs() {
         let lookup = Lookup {
             columns: columns.into(),
             keys: keys.iter().map(to_values).collect(),
-            _memory: Meter::default().reserve(0).unwrap(),
+            _memory: None,
         };
         choose_accesses(table, select.filter.as_ref(), Some(&lookup))
     };

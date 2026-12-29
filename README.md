@@ -209,7 +209,7 @@ change that row with an `UPDATE` that has the condition in its `WHERE`, and look
 
 | | |
 | --- | --- |
-| Statements | `CREATE TABLE`, `INSERT` with `RETURNING` and `ON CONFLICT DO NOTHING`, `UPDATE` and `DELETE` with `WHERE` and `RETURNING`, `SELECT` with `JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY` and `LIMIT`, `BEGIN`, `COMMIT`, `ROLLBACK`, `BACKUP TO` |
+| Statements | `CREATE TABLE`, `INSERT` with `RETURNING` and `ON CONFLICT` with `DO NOTHING` or `DO UPDATE`, `UPDATE` and `DELETE` with `WHERE` and `RETURNING`, `SELECT` with `JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY` and `LIMIT`, `BEGIN`, `COMMIT`, `ROLLBACK`, `BACKUP TO` |
 | Constraints | `PRIMARY KEY`, which every table needs, `NOT NULL`, `CHECK` |
 | Types | `boolean`, `smallint`, `integer`, `bigint`, `numeric`, `text`, `varchar`, `uuid`, `timestamptz` |
 | Functions | `count`, `sum`, `avg`, `min`, `max`, `uuidv7`, `uuidv7_beside`, `gen_random_uuid`, `now`, `coalesce`, `abs`, `lower`, `upper`, `length` |
@@ -243,8 +243,17 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
 - **`UPDATE … FROM` and `DELETE … USING`** don't exist yet.
 - **A `CHECK`** can be about several columns of a row, such as `CHECK (balance - held >= 0)`, but not about the time or
   about other rows. As in Postgres, a condition that comes out as null is met.
+- **`ON CONFLICT (…) DO UPDATE`** adds to a total, or makes it if it isn't there. Many transactions can do this
+  with the same total at once, and none of them has to try again:
+
+  ```sql
+  INSERT INTO totals (account, day, total) VALUES ($1, $2, $3)
+  ON CONFLICT (account, day) DO UPDATE SET total = totals.total + excluded.total;
+  ```
+
 - **An `UPDATE` or `DELETE` runs twice.** First it tells you how many rows it has found. At the `COMMIT` each of
   these rows is changed again, as it is then. So others can change the same rows in between, and nobody waits.
+  `ON CONFLICT DO UPDATE` does the same, and also decides again whether to insert or to change the row.
 - **`COMMIT` fails with the error 40001** and writes nothing if that isn't what you were told. Then run the
   whole transaction again. It happens if somebody else has changed a row in between, and
   - the row doesn't match the `WHERE` any more, is gone, or can't be changed like this any more, for example
@@ -253,8 +262,8 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
   - or it has changed the primary key of the row, or deleted the row and made a new one with that key,
   - or it has very long or very many `UPDATE`s, with more than 64 KiB for one or 4 MiB of work for all.
 
-  In Postgres the second transaction would have waited instead. An `UPDATE` or `DELETE` without `BEGIN` tries
-  again by itself, for up to 10 seconds.
+  In Postgres the second transaction would have waited instead. An `UPDATE`, `DELETE` or `ON CONFLICT DO UPDATE`
+  without `BEGIN` tries again by itself, for up to 10 seconds.
 - **A transaction sees its own changes.** But reading a table after `ON CONFLICT DO NOTHING` in the same
   transaction is an error, and so is using a table that the transaction has created.
 - Anything else that isn't supported is an error too, and never ignored.

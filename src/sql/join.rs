@@ -616,7 +616,7 @@ impl<'a> Join<'a> {
         Ok(Some(Lookup {
             columns,
             keys,
-            _memory: memory,
+            _memory: Some(memory),
         }))
     }
 

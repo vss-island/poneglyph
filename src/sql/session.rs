@@ -6,17 +6,19 @@
 //! A session runs on the threads of the server's runtime. Waiting for a commit blocks none of them,
 //! so that thousands of clients can wait for the same disk sync at little cost.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::task::block_in_place;
 
+use super::addition::load_row;
 use super::catalog::{Relation, Table, encode_row};
-use super::change::{self, Found, OwnRow, OwnRows, Step};
+use super::change::{self, Found, OwnRow, OwnRows, Step, Version};
 use super::error::{SqlError, code};
+use super::expr::Expr;
 use super::insert::{self, NewRow};
-use super::plan::{self, Change, Insert, OutputColumn, Plan, Returning, plan};
+use super::plan::{self, Change, Insert, OnConflict, OutputColumn, Plan, Returning, plan};
 use super::value::{Type, Value};
 use super::{Database, ledger_error, read_error, select};
 use crate::actor::now;
@@ -448,10 +450,18 @@ impl Session {
 
     async fn insert(&mut self, insert: &Insert, params: &[Value]) -> Result<Outcome, SqlError> {
         self.check_writable("INSERT")?;
+        let skips = match &insert.on_conflict {
+            OnConflict::Fail => false,
+            OnConflict::Skip => true,
+            OnConflict::Update { set, filter } => {
+                let update = (set.as_slice(), filter.as_ref());
+                return self.insert_or_update(insert, update, params).await;
+            }
+        };
         let now = self.now();
         let rows = insert::rows(insert, params, &now)?;
         let alone = self.transaction.is_none();
-        if !alone && insert.skip_existing && insert.returning.is_some() {
+        if !alone && skips && insert.returning.is_some() {
             // The rows that will be skipped are only known at COMMIT.
             return Err(SqlError::unsupported(
                 "ON CONFLICT DO NOTHING with RETURNING in a transaction",
@@ -477,11 +487,11 @@ impl Session {
         {
             let source = Source::Row(insert.table.clone(), values);
             let own = open.own.get(&key);
-            if insert.skip_existing && own.is_some_and(|own| own.value.is_some()) {
+            if skips && own.is_some_and(|own| own.value.is_some()) {
                 count -= 1;
                 continue;
             }
-            if own.is_some() || !insert.skip_existing {
+            if own.is_some() || !skips {
                 open.insert_row(key, stored, source)?;
                 continue;
             }
@@ -511,6 +521,49 @@ impl Session {
         })
     }
 
+    /// `INSERT … ON CONFLICT DO UPDATE`, where `update` has what to set and the condition.
+    async fn insert_or_update(
+        &mut self,
+        insert: &Insert,
+        update: (&[(usize, Expr)], Option<&Expr>),
+        params: &[Value],
+    ) -> Result<Outcome, SqlError> {
+        self.check_readable(&insert.table)?;
+        let now = self.now();
+        let alone = self.transaction.is_none();
+        let rows = insert::rows(insert, params, &now)?;
+        let started = Instant::now();
+        loop {
+            let open = self.transaction.get_or_insert_with(|| Open::new(true));
+            // This waits for the shards, and there may be many rows.
+            let result = block_in_place(|| {
+                let new = open.insert_or_update(&self.db, insert, update, &rows, params, &now)?;
+                let returning = insert.returning.as_ref();
+                let output = returning.map(|r| returned(r, new.iter(), params, &now));
+                Ok::<_, SqlError>((new.len(), output.transpose()?))
+            });
+            let result = match result {
+                Ok(result) if alone => self.commit().await.map(|_| result),
+                result => result,
+            };
+            match result {
+                Err(e) if alone && can_try_again(&e, started) => self.transaction = None,
+                Err(e) => return Err(e),
+                Ok((count, output)) => {
+                    let tag = "INSERT 0";
+                    return Ok(match (&insert.returning, output) {
+                        (Some(returning), Some(rows)) => Outcome::Rows {
+                            tag,
+                            columns: returning.columns.clone(),
+                            rows,
+                        },
+                        _ => Outcome::Changed { tag, count },
+                    });
+                }
+            }
+        }
+    }
+
     async fn change(&mut self, change: &Change, params: &[Value]) -> Result<Outcome, SqlError> {
         self.check_writable(change.command())?;
         self.check_readable(&change.table)?;
@@ -520,11 +573,7 @@ impl Session {
         loop {
             // Like Postgres, a statement by itself then changes the rows that are there now.
             match self.try_change(change, params, &now, alone).await {
-                Err(e)
-                    if alone && e.code == code::SERIALIZATION && started.elapsed() < MAX_RETRY =>
-                {
-                    self.transaction = None;
-                }
+                Err(e) if alone && can_try_again(&e, started) => self.transaction = None,
                 result => return result,
             }
         }
@@ -553,7 +602,7 @@ impl Session {
                 Some(_) => None,
                 None => Step::new(change, params, now),
             };
-            open.change_rows(&change.table, found, step)?;
+            open.change_rows(&change.table, found, vec![step])?;
             Ok::<_, SqlError>((count, output))
         })?;
         if alone {
@@ -590,18 +639,18 @@ impl Session {
         let is_change =
             |write: &Write| matches!(write, Write::ChangeRow { .. } | Write::Update { .. });
         let has_changes = writes.writes.iter().any(is_change);
+        let must_be_new = writes.must_be_new.clone();
         let result = self.db.ledger.commit(writes).await;
         let result = result.map_err(|e| match &e {
             Error::Rejected(Reject::AlreadyExists(index)) => match &sources[*index] {
+                // ON CONFLICT DO UPDATE has not found it.
+                row @ Source::Row(..) if !must_be_new.contains(index) => {
+                    row_changed(&row.describe())
+                }
                 row @ Source::Row(..) => row_exists(&row.describe()),
                 Source::Table(name) => table_exists(name),
             },
-            Error::Rejected(Reject::RowChanged(index)) => {
-                let row = sources[*index].describe();
-                let message = format!("another transaction has changed {row}");
-                SqlError::new(code::SERIALIZATION, message)
-                    .hint("Nothing was written. Run the whole transaction again.")
-            }
+            Error::Rejected(Reject::RowChanged(index)) => row_changed(&sources[*index].describe()),
             // An UPDATE such as `n = n + 1` would do its work twice.
             Error::Unavailable { .. } if has_changes => ledger_error(e).hint(
                 "All of the transaction was made, or nothing. When the shard is back, look which \
@@ -636,41 +685,190 @@ fn returned<'a>(
     rows.collect()
 }
 
+/// A change of a row that a shard can make again.
+struct NewChange<'a> {
+    /// The stored form of what comes out as far as is known now, or `None` if the row is deleted.
+    value: &'a Option<Arc<[u8]>>,
+    step: &'a Step,
+    number: StepNumber,
+    /// How much work it is for the shard.
+    work: usize,
+    /// What to insert if there is no row.
+    otherwise: Option<Arc<[u8]>>,
+}
+
+impl NewChange<'_> {
+    /// The stored form of a row after the step, if it can be made and leaves a row.
+    fn after(&self, row: &[u8]) -> Option<Arc<[u8]>> {
+        let row = load_row(row)?;
+        let new = self.step.apply(&row, None).ok()???;
+        Some(encode_row(&new))
+    }
+}
+
 impl Open {
-    /// Notes what an UPDATE or DELETE does to the rows that it has found. With a `step`, the shards can
-    /// do it again at the commit.
+    /// Inserts these rows, or changes those that are there already. Returns the new and changed rows.
+    fn insert_or_update(
+        &mut self,
+        db: &Database,
+        insert: &Insert,
+        (set, filter): (&[(usize, Expr)], Option<&Expr>),
+        rows: &[NewRow],
+        params: &[Value],
+        now: &Value,
+    ) -> Result<Vec<Vec<Value>>, SqlError> {
+        let table = &insert.table;
+        let mut keys = HashSet::new();
+        let new_keys = rows.iter().filter(|row| keys.insert(&row.key));
+        let new_keys = new_keys.map(|row| table.key.iter().map(|i| row.values[*i].clone()));
+        let found = select::rows_with_keys(
+            db,
+            table,
+            new_keys.map(Iterator::collect).collect(),
+            &self.own,
+        )?;
+        let mut old_rows = HashMap::new();
+        for mut old in found {
+            let posted_at = match old.pop() {
+                Some(Value::Int(at)) => Some(Time::new(at as u64)),
+                _ => None,
+            };
+            old_rows.insert(table.row_key(&old), (old, posted_at));
+        }
+        let mut written = HashSet::new();
+        let mut output = Vec::new();
+        let (mut changed, mut inserted, mut steps) = (Vec::new(), Vec::new(), Vec::new());
+        for row in rows {
+            if written.contains(&row.key) {
+                let message = "ON CONFLICT DO UPDATE command cannot affect row a second time";
+                return Err(SqlError::new(code::CARDINALITY, message)
+                    .hint("Two rows of the statement have the same primary key."));
+            }
+            let step = Step::on_conflict(table, set, filter, params, now, &row.values);
+            let old = old_rows.get(&row.key);
+            let new = match old {
+                Some((old, posted_at)) => match step.apply(old, *posted_at)? {
+                    Some(Some(new)) => new,
+                    _ => continue, // The condition isn't met.
+                },
+                None => row.values.clone(),
+            };
+            written.insert(row.key.clone());
+            output.push(new.clone());
+            // If the client sees the new rows, they have to be exactly these.
+            let can_repeat = insert.returning.is_none() && !step.sets_key();
+            let step = can_repeat.then_some(step);
+            match old {
+                Some((old, posted_at)) => {
+                    changed.push(Found {
+                        old: old.clone(),
+                        new: Some(new),
+                        posted_at: *posted_at,
+                        step: steps.len(),
+                        otherwise: Some(row.stored.clone()),
+                    });
+                    steps.push(step);
+                }
+                None => inserted.push((row, step)),
+            }
+        }
+        self.change_rows(table, changed, steps)?;
+        for (row, step) in inserted {
+            self.insert_missing(table, row, step)?;
+        }
+        Ok(output)
+    }
+
+    /// Writes a row that wasn't there when `ON CONFLICT DO UPDATE` looked. If it is at the commit, the shard
+    /// makes the step.
+    fn insert_missing(
+        &mut self,
+        table: &Arc<Table>,
+        row: &NewRow,
+        step: Option<Step>,
+    ) -> Result<(), SqlError> {
+        let source = Source::Row(table.clone(), row.values.clone());
+        let (key, value) = (row.key.clone(), row.stored.clone());
+        if self.own.get(&key).is_some() {
+            return self.insert_row(key, value, source);
+        }
+        let step = step.and_then(|step| {
+            let work = step.len()? + step.work(&row.values, Some(&row.values));
+            self.own.leave_to_shard(work).then(|| Arc::new(step))
+        });
+        let Some(step) = step else {
+            self.write_row(key, None, Some(value), source);
+            return Ok(());
+        };
+        let number = self.next_step();
+        self.writes.steps.insert(number, step);
+        let own = OwnRow {
+            write: self.writes.len(),
+            value: Some(value.clone()),
+            open: Some(Version::Missing),
+        };
+        self.own.put(key.clone(), own);
+        self.writes.writes.push(Write::Update {
+            key,
+            steps: vec![number],
+            otherwise: Some(value),
+        });
+        self.sources.push(source);
+        Ok(())
+    }
+
+    fn next_step(&self) -> StepNumber {
+        let last = self.writes.steps.last_key_value();
+        last.map_or(StepNumber::new(0), |(number, _)| number.next())
+    }
+
+    /// Notes what a statement does to the rows that it has found. If a row has a step among `steps`, the shards
+    /// can do it again at the commit.
     fn change_rows(
         &mut self,
         table: &Arc<Table>,
         found: Vec<Found>,
-        step: Option<Step>,
+        steps: Vec<Option<Step>>,
     ) -> Result<(), SqlError> {
         // A row that it has left alone could need the change by the time of the commit.
         let mut looked_at = self.own.take_looked_at();
-        let step = step.and_then(|step| Some((step.len()?, Arc::new(step))));
-        let number_of_step = StepNumber::new(self.writes.steps.len() as u32);
+        let mut number = self.next_step();
+        let steps = steps.into_iter().map(|step| {
+            let step = step.and_then(|step| Some((step.len()?, Arc::new(step), number)));
+            number = number.next();
+            step
+        });
+        let steps: Vec<_> = steps.collect();
         let mut moved = Vec::new();
         for Found {
             old,
             new,
             posted_at,
+            step,
+            otherwise,
         } in found
         {
             let key = table.row_key(&old);
-            let work = step
-                .as_ref()
-                .map(|(len, step)| len + step.work(&old, new.as_deref()));
+            let step = steps[step].as_ref();
+            let work = step.map(|(len, step, _)| len + step.work(&old, new.as_deref()));
             let stays = new.as_ref().is_some_and(|new| table.row_key(new) == key);
             let (value, new) = match new {
                 Some(new) if stays => (Some(encode_row(&new)), None),
                 new => (None, new),
             };
             let mut source = Source::Row(table.clone(), old);
-            if let (Some((_, step)), Some(work)) = (&step, work) {
-                match self.update_row(&key, posted_at, &value, (number_of_step, work), source) {
+            if let (Some((_, step, number)), Some(work)) = (step, work) {
+                let change = NewChange {
+                    value: &value,
+                    step,
+                    number: *number,
+                    work,
+                    otherwise,
+                };
+                match self.update_row(&key, posted_at, change, source) {
                     Ok(()) => {
                         looked_at.remove(&key);
-                        self.writes.steps.insert(number_of_step, step.clone());
+                        self.writes.steps.insert(*number, step.clone());
                         continue;
                     }
                     Err(unused) => source = unused,
@@ -716,38 +914,56 @@ impl Open {
         Ok(())
     }
 
-    /// Lets the shard change a row at the commit. `value` is what comes out as far as is known now, and the
-    /// step comes with the work that it is for the shard. Gives back `source` if this row has to be written with
+    /// Lets the shard change a row at the commit. Gives back `source` if this row has to be written with
     /// [`Self::write_row`] instead.
     fn update_row(
         &mut self,
         key: &RowKey,
         posted_at: Option<Time>,
-        value: &Option<Arc<[u8]>>,
-        (step, work): (StepNumber, usize),
+        change: NewChange,
         source: Source,
     ) -> Result<(), Source> {
         let (write, open) = match self.own.get(key) {
-            None => (self.writes.len(), posted_at),
+            None => (self.writes.len(), posted_at.map(Version::PostedAt)),
             Some(own) => (own.write, own.open),
         };
-        if open.is_none() || !self.own.leave_to_shard(work) {
+        if open.is_none() {
+            return Err(source);
+        }
+        // A row that an earlier statement would insert is then changed by this one.
+        let inserted = match self.writes.writes.get(write) {
+            Some(Write::Update {
+                otherwise: Some(row),
+                ..
+            }) => match change.after(row) {
+                Some(row) => Some(row),
+                None => return Err(source),
+            },
+            _ => None,
+        };
+        if !self.own.leave_to_shard(change.work) {
             return Err(source);
         }
         match self.writes.writes.get_mut(write) {
-            Some(Write::Update { steps, .. }) => steps.push(step),
+            Some(Write::Update {
+                steps, otherwise, ..
+            }) => {
+                steps.push(change.number);
+                *otherwise = inserted;
+            }
             Some(other) => unreachable!("{other:?} is not open"),
             None => {
                 self.writes.writes.push(Write::Update {
                     key: key.clone(),
-                    steps: vec![step],
+                    steps: vec![change.number],
+                    otherwise: change.otherwise,
                 });
                 self.sources.push(source);
             }
         }
         let own = OwnRow {
             write,
-            value: value.clone(),
+            value: change.value.clone(),
             open,
         };
         self.own.put(key.clone(), own);
@@ -759,9 +975,9 @@ impl Open {
         for key in rows {
             let own = self.own.get(&key).expect("it was looked at");
             // The same statement can have replaced it since.
-            if own.open.is_none() {
+            let Some(version) = own.open else {
                 continue;
-            }
+            };
             let row = OwnRow {
                 write: own.write,
                 value: own.value.clone(),
@@ -769,7 +985,7 @@ impl Open {
             };
             self.writes.writes[row.write] = Write::ChangeRow {
                 key: key.clone(),
-                expected: own.open,
+                expected: version.expected(),
                 value: row.value.clone(),
             };
             self.own.put(key, row);
@@ -789,7 +1005,7 @@ impl Open {
         let (write, expected) = match self.own.get(&key) {
             Some(own) => match &self.writes.writes[own.write] {
                 Write::ChangeRow { expected, .. } => (own.write, *expected),
-                _ => (own.write, own.open),
+                _ => (own.write, own.open.and_then(Version::expected)),
             },
             None => (self.writes.len(), expected),
         };
@@ -821,6 +1037,17 @@ impl Open {
         let mut sources = self.sources.iter();
         sources.any(|s| matches!(s, Source::Table(table) if table == name))
     }
+}
+
+/// Whether a statement without BEGIN runs again after this error.
+fn can_try_again(e: &SqlError, started: Instant) -> bool {
+    e.code == code::SERIALIZATION && started.elapsed() < MAX_RETRY
+}
+
+fn row_changed(row: &str) -> SqlError {
+    let message = format!("another transaction has changed {row}");
+    SqlError::new(code::SERIALIZATION, message)
+        .hint("Nothing was written. Run the whole transaction again.")
 }
 
 fn row_exists(row: &str) -> SqlError {

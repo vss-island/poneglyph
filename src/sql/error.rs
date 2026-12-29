@@ -19,6 +19,7 @@ pub(crate) mod code {
     pub const INVALID_LIMIT: &str = "2201W";
     pub const INVALID_BINARY: &str = "22P03";
     pub const INVALID_PARAMETER: &str = "22023";
+    pub const CARDINALITY: &str = "21000";
     pub const NOT_NULL: &str = "23502";
     pub const UNIQUE: &str = "23505";
     pub const CHECK: &str = "23514";
