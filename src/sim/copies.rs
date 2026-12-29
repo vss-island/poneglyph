@@ -1173,7 +1173,11 @@ fn lost_frames_come_back_without_a_leader() {
                 |m| m.log_term += 1,
                 |m| m.index += 1,
                 |m| m.entries.last_mut().unwrap().term += 1,
-                |m| m.entries.clear(),
+                |m| {
+                    let mut extra = m.entries.last().unwrap().clone();
+                    extra.index += 1;
+                    m.entries.push(extra);
+                },
             ];
             for change in wrong {
                 let mut message = answer.clone();
