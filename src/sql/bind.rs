@@ -27,6 +27,10 @@ impl Typed {
     fn new(expr: Expr, ty: Type) -> Self {
         Self { expr, ty: Some(ty) }
     }
+
+    fn is_identical(&self, other: &Self) -> bool {
+        self.ty == other.ty && self.expr.is_identical(&other.expr)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -36,6 +40,16 @@ pub(crate) struct Aggregate {
     pub arg: Option<Expr>,
     /// The type of the result.
     pub ty: Type,
+}
+
+impl Aggregate {
+    fn is_identical(&self, other: &Self) -> bool {
+        let has_same_arg = match (&self.arg, &other.arg) {
+            (Some(a), Some(b)) => a.is_identical(b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        self.kind == other.kind && self.ty == other.ty && has_same_arg
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,7 +319,7 @@ impl Binder<'_> {
             let as_row = self.bind_row(ast);
             let found = as_row
                 .ok()
-                .and_then(|e| grouping.keys.iter().position(|key| *key == e));
+                .and_then(|e| grouping.keys.iter().position(|key| key.is_identical(&e)));
             let ty = found.and_then(|index| grouping.keys[index].ty);
             self.grouping = Some(grouping);
             if let (Some(index), Some(ty)) = (found, ty) {
@@ -805,7 +819,10 @@ impl Binder<'_> {
             Ok(Aggregate { kind, arg, ty })
         });
         let result = aggregate.map(|aggregate| {
-            let known = grouping.aggregates.iter().position(|a| *a == aggregate);
+            let known = grouping
+                .aggregates
+                .iter()
+                .position(|a| a.is_identical(&aggregate));
             let index = known.unwrap_or(grouping.aggregates.len());
             let ty = aggregate.ty;
             if known.is_none() {

@@ -121,7 +121,13 @@ pub(super) fn plan_query(
                 let name = name_of(name);
                 let mut same = (0..columns.len()).filter(|i| columns[*i].name == name);
                 let first = same.next();
-                if first.is_some_and(|first| same.any(|i| output[i] != output[first])) {
+                let differs = |first: usize| {
+                    same.any(|i| {
+                        columns[i].ty != columns[first].ty
+                            || !output[i].is_identical(&output[first])
+                    })
+                };
+                if first.is_some_and(differs) {
                     let message = format!("ORDER BY \"{name}\" is ambiguous");
                     return Err(SqlError::new(code::AMBIGUOUS, message));
                 }
@@ -133,7 +139,7 @@ pub(super) fn plan_query(
             Some(index) => SortKey::Output(index),
             None => {
                 let expr = binder.bind_output(&o.expr)?.0;
-                match output.iter().position(|e| *e == expr) {
+                match output.iter().position(|e| e.is_identical(&expr)) {
                     Some(index) => SortKey::Output(index),
                     None => SortKey::Expr(expr),
                 }

@@ -93,6 +93,13 @@ pub(crate) enum Function {
 pub(crate) type Row<'a> = &'a dyn Fn(usize) -> Value;
 
 impl Expr {
+    /// Whether one can stand for the other. Unlike for `==`, 1 and 1.0 are different, because
+    /// their sums look different.
+    pub fn is_identical(&self, other: &Self) -> bool {
+        // The stored form of a number has its decimal places.
+        self == other && postcard::to_stdvec(self).ok() == postcard::to_stdvec(other).ok()
+    }
+
     /// Calls `f` on this expression and everything in it, innermost first.
     pub fn visit(&mut self, f: &mut impl FnMut(&mut Self)) {
         match self {
