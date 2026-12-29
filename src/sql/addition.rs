@@ -520,7 +520,7 @@ mod tests {
     }
 
     /// Conditions about more than one number, and other things that only `CHECK`s can have.
-    const CONDITIONS: [&str; 21] = [
+    const CONDITIONS: [&str; 24] = [
         "big - small >= 0",
         "small <= big",
         "small - big < 3",
@@ -542,6 +542,10 @@ mod tests {
         "NOT small < 0",
         "coalesce(money, 0) >= 0",
         "length(state) + id + small < 100",
+        // These round.
+        "money::bigint < 5",
+        "money::bigint + 1 >= 3",
+        "free::int <= 4",
     ];
 
     fn condition(table: &Arc<Table>, sql: &str) -> Expr {

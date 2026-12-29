@@ -1151,6 +1151,7 @@ fn lost_frames_come_back_without_a_leader() {
     m.start(0, leader);
     let replica = m.groups[0].copies[leader].replica.as_ref().unwrap();
     assert!(replica.has_lost() && replica.frame_count() < all.len() as u64);
+    let mut answers = 0;
     for _ in 0..100 {
         for i in [leader, 3] {
             m.start(0, i);
@@ -1158,7 +1159,35 @@ fn lost_frames_come_back_without_a_leader() {
             m.step(0, i);
             assert!(!m.groups[0].copies[i].leads);
         }
+        let copy = &mut m.groups[0].copies[leader];
+        let replica = copy.replica.as_mut().unwrap();
+        if !replica.has_lost() || replica.is_behind() {
+            continue;
+        }
+        let gives_back =
+            |m: &&Message| m.context == b"lost"[..] && m.get_msg_type() == MessageType::MsgAppend;
+        if let Some(answer) = copy.messages.iter().find(gives_back) {
+            answers += 1;
+            // It only takes what fits to its own frames, and what it had before.
+            let wrong: [fn(&mut Message); 4] = [
+                |m| m.log_term += 1,
+                |m| m.index += 1,
+                |m| m.entries.last_mut().unwrap().term += 1,
+                |m| {
+                    let mut extra = m.entries.last().unwrap().clone();
+                    extra.index += 1;
+                    m.entries.push(extra);
+                },
+            ];
+            for change in wrong {
+                let mut message = answer.clone();
+                change(&mut message);
+                replica.receive(message.clone()).unwrap();
+                assert!(!replica.is_behind(), "{message:?}");
+            }
+        }
     }
+    assert!(answers > 0);
     assert!(
         !m.groups[0].copies[leader]
             .replica
