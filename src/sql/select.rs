@@ -34,12 +34,13 @@ mod operation;
 mod part;
 mod scan;
 pub(super) mod subquery;
+mod window;
 
 use access::{Access, Choice, MAX_ACCESSES, choose_places, key_cells};
 pub(super) use access::{Lookup, can_look_up, cost};
 pub(crate) use part::PartResult;
 pub(super) use part::{Part, Progress};
-use part::{check_row_size, merge, merge_counted, sort};
+use part::{check_row_size, compare, merge, merge_counted, sort_by};
 pub(crate) use scan::{ReadAt, Running, Scan};
 use subquery::{Answers, answer_alone, run_with};
 
@@ -582,6 +583,11 @@ pub(super) fn fetch(
             let part = Part::new(&**select, needed, Some(reserved));
             return Ok(vec![operation::run(db, operation, part, own, reading)?]);
         }
+        Relation::Windowed(windowed) => {
+            let reserved = memory.unwrap_or(&db.join_memory).reserve(0)?;
+            let part = Part::new(&**select, needed, Some(reserved));
+            return Ok(vec![window::run(db, windowed, part, own, reading)?]);
+        }
     };
 
     let count = db.ledger.shard_count();
@@ -770,6 +776,7 @@ impl Select {
             output: Vec::new(),
             columns: Vec::new(),
             order: Vec::new(),
+            distinct_on: 0,
             limit: None,
             offset: None,
             subqueries: Vec::new(),

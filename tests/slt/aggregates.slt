@@ -1,0 +1,143 @@
+# Aggregate functions with DISTINCT and FILTER
+
+statement ok
+CREATE TABLE entries (id int PRIMARY KEY, account text, day date, amount bigint, fee numeric)
+
+statement ok
+INSERT INTO entries VALUES (1, 'ann', '2026-01-01', 100, 1.5), (2, 'bob', '2026-01-01', 30, 2), (3, 'ann', '2026-01-02', -30, NULL), (4, 'ann', '2026-01-02', 8, 0.25), (5, 'cid', NULL, NULL, 7.10), (6, 'bob', '2026-01-05', 8, NULL), (7, 'ann', '2026-01-04', 8, 3), (8, NULL, '2026-01-03', 5, 1.50), (9, NULL, '2026-01-01', 6, 2)
+
+query ?
+SELECT count(DISTINCT account), count(DISTINCT amount), count(account), sum(DISTINCT amount), sum(amount), avg(DISTINCT amount), min(DISTINCT amount), max(DISTINCT day) FROM entries
+----
+3 6 7 119 135 19.8333333333333333 -30 2026-01-05
+
+query ?
+SELECT count(DISTINCT fee), sum(DISTINCT id % 3), count(DISTINCT id > 4), count(DISTINCT 1), count(DISTINCT NULL) FROM entries
+----
+5 3 2 1 0
+
+query ?
+SELECT account, count(DISTINCT amount), count(amount), sum(DISTINCT amount) FROM entries GROUP BY account ORDER BY account
+----
+ann 3 4 78
+bob 2 2 38
+cid 0 0 NULL
+NULL 2 2 11
+
+query ?
+SELECT account FROM entries GROUP BY account HAVING count(DISTINCT day) > 2 ORDER BY count(DISTINCT day)
+----
+ann
+
+query ?
+SELECT count(DISTINCT account), sum(DISTINCT amount), avg(DISTINCT fee) FROM entries WHERE id > 100
+----
+0 NULL NULL
+
+query ?
+SELECT count(ALL account), sum(ALL amount) FROM entries
+----
+7 135
+
+query ?
+SELECT count(DISTINCT upper(a.account)) FROM entries a JOIN entries b ON a.account = b.account
+----
+3
+
+query ?
+SELECT id, (SELECT count(DISTINCT day) FROM entries i WHERE i.account = e.account) FROM entries e ORDER BY id
+----
+1 3
+2 2
+3 3
+4 3
+5 0
+6 2
+7 3
+8 0
+9 0
+
+query ?
+SELECT id, (SELECT count(DISTINCT day) FROM entries i WHERE i.id < e.id) FROM entries e ORDER BY id
+----
+1 0
+2 1
+3 1
+4 2
+5 2
+6 2
+7 3
+8 4
+9 5
+
+query ?
+SELECT count(DISTINCT (SELECT count(*) FROM entries i WHERE i.account = e.account)) FROM entries e
+----
+4
+
+query ?
+SELECT count(DISTINCT account) + 1 AS n FROM entries UNION SELECT count(DISTINCT id) FROM entries ORDER BY n
+----
+4
+9
+
+query ?
+SELECT account, count(DISTINCT day), sum(count(DISTINCT day)) OVER (ORDER BY account) FROM entries GROUP BY account ORDER BY account
+----
+ann 3 3
+bob 2 5
+cid 0 5
+NULL 2 7
+
+query ?
+SELECT count(*) FILTER (WHERE amount > 7), sum(amount) FILTER (WHERE account = 'ann'), sum(amount) FILTER (WHERE false), count(fee) FILTER (WHERE NULL), min(id) FILTER (WHERE id > 3), avg(fee) FILTER (WHERE fee > 1) FROM entries
+----
+5 86 NULL 0 4 2.8500000000000000
+
+query ?
+SELECT account, count(*) FILTER (WHERE amount > 7), count(DISTINCT amount) FILTER (WHERE id < 7), count(*) FROM entries GROUP BY account ORDER BY account
+----
+ann 3 3 4
+bob 2 2 2
+cid 0 0 1
+NULL 0 0 2
+
+query ?
+SELECT id, (SELECT count(*) FILTER (WHERE i.id < e.id) FROM entries i) FROM entries e ORDER BY id
+----
+1 0
+2 1
+3 2
+4 3
+5 4
+6 5
+7 6
+8 7
+9 8
+
+statement error (42601)
+SELECT count(DISTINCT *) FROM entries
+
+statement error (42883)
+SELECT sum(DISTINCT account) FROM entries
+
+statement error (42809)
+SELECT lower(DISTINCT account) FROM entries
+
+statement error (42809)
+SELECT lower(account) FILTER (WHERE true) FROM entries
+
+statement error (42804)
+SELECT count(*) FILTER (WHERE 1) FROM entries
+
+statement error (42803)
+SELECT count(*) FILTER (WHERE count(*) > 1) FROM entries
+
+statement error (42P20)
+SELECT count(*) FILTER (WHERE row_number() OVER () > 1) FROM entries
+
+statement error (42883)
+SELECT count(DISTINCT account, day) FROM entries
+
+statement error (42803)
+SELECT count(DISTINCT id) FROM entries WHERE count(DISTINCT id) > 1

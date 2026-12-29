@@ -26,6 +26,7 @@ pub(crate) use reference::NewReference;
 use settings::{no_setting, plan_set, setting, transaction_modes};
 pub(super) use subquery::plan_subquery;
 pub(crate) use subquery::{Derived, Subquery, SubqueryKind};
+pub(crate) use window::Windowed;
 pub(crate) use with::{Kept, Reader, Tables, With};
 use with::{plan_with, uses};
 use write::{plan_delete, plan_insert, plan_update};
@@ -50,6 +51,7 @@ mod query;
 mod reference;
 mod settings;
 mod subquery;
+mod window;
 mod with;
 mod write;
 
@@ -119,6 +121,8 @@ pub(crate) struct Select {
     pub output: Vec<Expr>,
     pub columns: Vec<OutputColumn>,
     pub order: Vec<Order>,
+    /// With `DISTINCT ON`, only the first row stays of those that are the same in this many of `order`.
+    pub distinct_on: usize,
     pub limit: Option<Expr>,
     pub offset: Option<Expr>,
     /// The subqueries in all of these expressions. They are replaced by their results before a shard gets

@@ -1,0 +1,172 @@
+//! Queries with window functions.
+//!
+//! Such a query becomes two. One reads the rows, and groups them if it has to. The other one reads these rows together
+//! with the results of the functions from a [`Windowed`], and does what comes after that: `DISTINCT`, `ORDER BY` and
+//! `LIMIT`.
+
+use std::sync::Arc;
+
+use super::{OutputColumn, Select, Subquery};
+use crate::sql::bind::{FIRST_WINDOW, Typed, WindowCall};
+use crate::sql::catalog::{Column, Relation};
+use crate::sql::expr::Expr;
+use crate::sql::value::Type;
+
+/// The rows of a query with the results of window functions.
+#[derive(Clone, Debug)]
+pub(crate) struct Windowed {
+    /// First the results of the functions, and then the columns of `rows`.
+    pub columns: Vec<Column>,
+    pub rows: Select,
+    /// These find what they need in the columns of `rows`.
+    pub calls: Vec<WindowCall<usize>>,
+    /// The columns of `rows` by which every function divides them. A condition on only these leaves out whole
+    /// partitions, so it can as well be checked before.
+    pub divided_by: Vec<usize>,
+}
+
+impl Windowed {
+    /// The query for the rows, if only those of the result that meet `filter` are needed.
+    pub fn rows_for(&self, filter: Option<&Expr>) -> Select {
+        let mut rows = self.rows.clone();
+        let first = self.calls.len();
+        let is_whole = |column: usize| {
+            let column = column.checked_sub(first);
+            column.is_some_and(|column| self.divided_by.contains(&column))
+        };
+        for mut condition in filter.cloned().into_iter().flat_map(Expr::conditions) {
+            if condition.has_only(&is_whole) {
+                condition.visit(&mut |e| {
+                    if let Expr::Column(index) = e {
+                        *index -= first;
+                    }
+                });
+                rows.add_conditions(Some(&condition));
+            }
+        }
+        rows
+    }
+}
+
+/// The columns that the first of the two queries returns.
+struct Needed<'a> {
+    /// The types of the columns that it can use.
+    types: &'a [Type],
+    output: Vec<Expr>,
+    columns: Vec<OutputColumn>,
+}
+
+impl Needed<'_> {
+    /// Returns the place of the column with this expression.
+    fn place(&mut self, e: Typed) -> usize {
+        let is_same = |known: &Expr| known.is_identical(&e.expr) && !known.has(Expr::is_random);
+        if let Some(index) = self.output.iter().position(is_same) {
+            return index;
+        }
+        let ty = match e.expr {
+            Expr::Column(index) => Some(self.types[index]),
+            _ => e.ty,
+        };
+        self.output.push(e.expr);
+        self.columns.push(OutputColumn {
+            name: "?column?".into(),
+            ty: ty.unwrap_or(Type::Text),
+        });
+        self.output.len() - 1
+    }
+}
+
+impl Select {
+    /// Divides a query whose output and order use the results of these window functions. `types` are those of the
+    /// columns that both can use, and `subqueries` those of both.
+    pub(super) fn with_windows(
+        self,
+        calls: Vec<WindowCall<Typed>>,
+        types: &[Type],
+        subqueries: &[Subquery],
+    ) -> Self {
+        let mut rows = Self {
+            tables: self.tables,
+            joined: self.joined,
+            filter: self.filter,
+            grouping: self.grouping,
+            having: self.having,
+            ..Self::nothing()
+        };
+        let mut result = Self {
+            output: self.output,
+            columns: self.columns,
+            order: self.order,
+            distinct_on: self.distinct_on,
+            limit: self.limit,
+            offset: self.offset,
+            ..Self::nothing()
+        };
+        result.take_subqueries(subqueries);
+        let mut needed = Needed {
+            types,
+            output: Vec::new(),
+            columns: Vec::new(),
+        };
+        let calls: Vec<_> = calls
+            .into_iter()
+            .map(|call| call.map(&mut |e| needed.place(e)))
+            .collect();
+        result.visit(|e| {
+            e.visit(&mut |e| {
+                if let Expr::Column(index) = e {
+                    *index = match index.checked_sub(FIRST_WINDOW) {
+                        Some(call) => call,
+                        None => {
+                            let (expr, ty) = (Expr::Column(*index), None);
+                            calls.len() + needed.place(Typed { expr, ty })
+                        }
+                    };
+                }
+            });
+        });
+        let of_calls = calls.iter().map(|call| Column::new("?column?", call.ty));
+        let of_rows = needed.columns.iter().map(|c| Column::new(&c.name, c.ty));
+        let columns = of_calls.chain(of_rows).collect();
+        let divides = |index: &usize| {
+            // Equal numbers can look different, and a condition can tell.
+            needed.columns[*index].ty != Type::Numeric
+                && calls.iter().all(|c| c.window.partition.contains(index))
+        };
+        let divided_by = (0..needed.output.len()).filter(divides).collect();
+        rows.output = needed.output;
+        rows.columns = needed.columns;
+        rows.take_subqueries(subqueries);
+        result.tables = vec![Relation::Windowed(Arc::new(Windowed {
+            columns,
+            rows,
+            calls,
+            divided_by,
+        }))];
+        result
+    }
+
+    /// Takes those of these subqueries that its expressions use, and gives them new numbers. It has none yet.
+    pub(super) fn take_subqueries(&mut self, all: &[Subquery]) {
+        let mut used = Vec::new();
+        self.visit(|e| used.extend(e.subqueries()));
+        let mut next = 0;
+        while let Some(index) = used.get(next) {
+            // What one needs from the row can have another one.
+            let args = all[*index].args.iter();
+            let more: Vec<_> = args.flat_map(Expr::subqueries).collect();
+            used.extend(more);
+            next += 1;
+        }
+        used.sort_unstable();
+        used.dedup();
+        self.subqueries = used.iter().map(|index| all[*index].clone()).collect();
+        self.visit(|e| {
+            e.visit(&mut |e| {
+                if let Expr::Subquery(index) | Expr::InSubquery(_, index) = e {
+                    *index = used.binary_search(index).expect("it was found above");
+                }
+            });
+        });
+    }
+}

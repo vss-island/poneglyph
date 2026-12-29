@@ -72,7 +72,12 @@ pub(super) fn run(
         let having: Vec<_> = select.having.into_iter().collect();
         let having = having.into_iter().flat_map(Expr::conditions);
         run.keep(&having.collect::<Vec<_>>(), &mut rows)?;
-        return run.finish((select.output, select.order), rows, &bounds, memory);
+        return run.finish(
+            (select.output, select.order, select.distinct_on),
+            rows,
+            &bounds,
+            memory,
+        );
     }
     if grouping.is_some() {
         base.grouping = grouping;
@@ -83,6 +88,7 @@ pub(super) fn run(
     }
 
     let (mut output, mut order) = (select.output, select.order);
+    let mut distinct = select.distinct_on;
     let can_sort = |o: &Order| match &o.by {
         SortKey::Output(index) => !depends(&output[*index]),
         SortKey::Expr(e) => !depends(e),
@@ -102,6 +108,7 @@ pub(super) fn run(
             }
             base.order.push(o);
         }
+        base.distinct_on = std::mem::take(&mut distinct);
         let count = |n: usize| Expr::Const(Value::Int(i64::try_from(n).unwrap_or(i64::MAX)));
         base.limit = bounds.limit.take().map(count);
         base.offset = Some(count(std::mem::take(&mut bounds.offset)));
@@ -119,7 +126,7 @@ pub(super) fn run(
     }
     let mut rows = run.fetch(base)?;
     run.keep(&conditions, &mut rows)?;
-    run.finish((output, order), rows, &bounds, memory)
+    run.finish((output, order, distinct), rows, &bounds, memory)
 }
 
 /// Takes the conditions with subqueries out of joins where they can as well be checked afterwards. There are no
@@ -411,7 +418,7 @@ impl<'a> Run<'a> {
     /// Sorts the rows, and computes the output for those that are in the result.
     fn finish(
         mut self,
-        (mut output, order): (Vec<Expr>, Vec<Order>),
+        (mut output, order, distinct): (Vec<Expr>, Vec<Order>, usize),
         mut rows: Vec<Values>,
         bounds: &Bounds,
         meter: Option<&Meter>,
@@ -432,7 +439,7 @@ impl<'a> Run<'a> {
                 }
             }
             let mut sorted = keys.into_iter().zip(rows.into_iter().map(Ok)).collect();
-            sort(&order, &mut sorted, bounds.needed());
+            sort_by(&order, distinct, &mut sorted, bounds.needed());
             let sorted = sorted.into_iter().map(|(_, row)| row);
             rows = sorted.collect::<Result<_, _>>()?;
         }
@@ -630,7 +637,7 @@ impl Batch {
         }
 
         rest.filter = Expr::all(others);
-        let is_cut = rest.limit.is_some() || rest.offset.is_some();
+        let is_cut = rest.limit.is_some() || rest.offset.is_some() || rest.distinct_on > 0;
         if kind != SubqueryKind::Value && !is_cut {
             rest.order.clear();
         }

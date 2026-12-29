@@ -18,6 +18,8 @@ pub(in crate::sql) struct Part<S> {
     /// The shard has an index that the node which asks doesn't know, because another node has made it.
     pub(super) has_new_index: bool,
     pub(super) rows: Vec<Sortable>,
+    /// The first row for each value of `DISTINCT ON`, if the rows don't come in order.
+    firsts: HashMap<Vec<Value>, Sortable>,
     groups: Groups,
     /// For joins, the size of the result.
     memory: Option<Reserved>,
@@ -45,6 +47,7 @@ impl<S: Deref<Target = Select>> Part<S> {
             lacks_index: false,
             has_new_index: false,
             rows: Vec::new(),
+            firsts: HashMap::new(),
             groups: HashMap::new(),
             memory,
         }
@@ -113,6 +116,17 @@ impl<S: Deref<Target = Select>> Part<S> {
             return Ok(Progress::Full); // For LIMIT 0
         }
         let row = sortable(&self.select, row)?;
+        let (order, distinct) = (&self.select.order, self.select.distinct_on);
+        if distinct > 0 && sorted {
+            self.keep_first(row)?;
+            return Ok(Progress::More);
+        }
+        if distinct > 0
+            && let Some(last) = self.rows.last()
+            && compare_rows(&order[..distinct], last, &row).is_eq()
+        {
+            return Ok(Progress::More);
+        }
         if let Some(memory) = &mut self.memory {
             memory.grow(size_of_row(&row))?;
         }
@@ -123,7 +137,7 @@ impl<S: Deref<Target = Select>> Part<S> {
                 .needed
                 .is_some_and(|n| self.rows.len() / 2 > n.max(1_000))
         {
-            sort(&self.select.order, &mut self.rows, self.needed);
+            sort(&self.select, &mut self.rows, self.needed);
             if let Some(memory) = &mut self.memory {
                 memory.shrink_to(self.rows.iter().map(size_of_row).sum());
             }
@@ -135,15 +149,40 @@ impl<S: Deref<Target = Select>> Part<S> {
         })
     }
 
+    /// Keeps a row if none with the same values of `DISTINCT ON` goes before it.
+    fn keep_first(&mut self, row: Sortable) -> Result<(), SqlError> {
+        let entry = |row: &Sortable| size_of_row(row) + size_of_values(&row.0);
+        let key = row.0[..self.select.distinct_on].to_vec();
+        match self.firsts.entry(key) {
+            Entry::Vacant(e) => {
+                if let Some(memory) = &mut self.memory {
+                    memory.grow(entry(&row))?;
+                }
+                e.insert(row);
+            }
+            Entry::Occupied(mut e) => {
+                if compare_rows(&self.select.order, &row, e.get()).is_lt() {
+                    if let Some(memory) = &mut self.memory {
+                        memory.grow(entry(&row))?;
+                        memory.reuse(entry(e.get()));
+                    }
+                    *e.get_mut() = row;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The number of rows that it holds.
     pub fn len(&self) -> usize {
-        self.rows.len()
+        self.rows.len() + self.firsts.len()
     }
 
     /// The rows are in no order yet. [`merge`] sorts them, because a shard can't pause meanwhile.
     pub fn finish(mut self) -> PartResult {
+        self.rows.extend(self.firsts.into_values());
         if self.needed.is_some_and(|n| self.rows.len() > n) {
-            sort(&self.select.order, &mut self.rows, self.needed);
+            sort(&self.select, &mut self.rows, self.needed);
         }
         PartResult {
             rows: self.rows,
@@ -248,25 +287,44 @@ fn size_of_row((order, output): &Sortable) -> usize {
     2 * size_of::<Sortable>() + size_of_values(order) + output
 }
 
-pub(super) fn sort(order: &[Order], rows: &mut Vec<Sortable>, needed: Option<usize>) {
+/// Puts rows in order, and leaves out what isn't in the result because of `DISTINCT ON` or because there are enough.
+fn sort(select: &Select, rows: &mut Vec<Sortable>, needed: Option<usize>) {
+    sort_by(&select.order, select.distinct_on, rows, needed);
+}
+
+/// The same with these values of [`Select::order`] and [`Select::distinct_on`].
+pub(super) fn sort_by(
+    order: &[Order],
+    distinct: usize,
+    rows: &mut Vec<Sortable>,
+    needed: Option<usize>,
+) {
     if !order.is_empty() {
-        rows.sort_by(|(a, _), (b, _)| {
-            let values = a.iter().zip(b).zip(order);
-            let compared = values.map(|((a, b), order)| compare(a, b, order));
-            compared.fold(Ordering::Equal, Ordering::then)
-        });
+        rows.sort_by(|a, b| compare_rows(order, a, b));
+    }
+    if distinct > 0 {
+        rows.dedup_by(|b, a| compare_rows(&order[..distinct], a, b).is_eq());
     }
     if let Some(needed) = needed {
         rows.truncate(needed);
     }
 }
 
-fn compare(a: &Value, b: &Value, order: &Order) -> Ordering {
+fn compare_rows(order: &[Order], (a, _): &Sortable, (b, _): &Sortable) -> Ordering {
+    let mut values = a.iter().zip(b).zip(order);
+    let differ = values.find_map(|((a, b), order)| {
+        let compared = compare(a, b, order.descending, order.nulls_first);
+        compared.is_ne().then_some(compared)
+    });
+    differ.unwrap_or(Ordering::Equal)
+}
+
+pub(super) fn compare(a: &Value, b: &Value, descending: bool, nulls_first: bool) -> Ordering {
     match (a.is_null(), b.is_null()) {
-        (false, false) if order.descending => b.order(a),
+        (false, false) if descending => b.order(a),
         (false, false) => a.order(b),
         (true, true) => Ordering::Equal,
-        (a_is_null, _) if a_is_null == order.nulls_first => Ordering::Less,
+        (a_is_null, _) if a_is_null == nulls_first => Ordering::Less,
         _ => Ordering::Greater,
     }
 }
@@ -336,7 +394,7 @@ pub(super) fn merge_counted(
             rows.push(row);
         }
     }
-    sort(&select.order, &mut rows, needed);
+    sort(select, &mut rows, needed);
     let rows = rows.into_iter().map(|(_, output)| output);
     Ok((rows.collect::<Result<_, _>>()?, memory))
 }
@@ -353,6 +411,10 @@ struct Total {
     numeric: BigDecimal,
     /// The smallest or largest value.
     best: Option<Value>,
+    /// With `DISTINCT`, all values so far. They are only added up at the end.
+    values: Option<HashSet<Value>>,
+    /// The memory that these take.
+    size: usize,
 }
 
 /// Sends a [`BigDecimal`] as a [`Value`].
@@ -379,11 +441,21 @@ impl Total {
             integer: 0,
             numeric: BigDecimal::default(),
             best: None,
+            values: aggregate.distinct.then(HashSet::new),
+            size: 0,
         }
     }
 
     fn add(&mut self, value: Value) -> Result<(), SqlError> {
         if value.is_null() {
+            return Ok(());
+        }
+        if let Some(values) = &mut self.values {
+            // The set can be half empty.
+            let size = size_of::<Value>() + size_of_values(std::slice::from_ref(&value));
+            if values.insert(value) {
+                self.size += size;
+            }
             return Ok(());
         }
         self.count += 1;
@@ -420,10 +492,13 @@ impl Total {
     fn size_of_values(&self) -> usize {
         let best = self.best.as_ref();
         let best = best.map_or(0, |v| size_of_values(std::slice::from_ref(v)));
-        best + self.numeric.as_bigint_and_scale().0.bits() as usize / 8
+        self.size + best + self.numeric.as_bigint_and_scale().0.bits() as usize / 8
     }
 
     fn merge(&mut self, other: Self) -> Result<(), SqlError> {
+        for value in other.values.into_iter().flatten() {
+            self.add(value)?;
+        }
         self.count += other.count;
         self.integer += other.integer;
         self.numeric = check_numeric(add(std::mem::take(&mut self.numeric), other.numeric))?;
@@ -433,7 +508,10 @@ impl Total {
         Ok(())
     }
 
-    fn result(self, aggregate: &Aggregate) -> Result<Value, SqlError> {
+    fn result(mut self, aggregate: &Aggregate) -> Result<Value, SqlError> {
+        for value in self.values.take().into_iter().flatten() {
+            self.add(value)?;
+        }
         Ok(match self.kind {
             AggregateKind::Count => Value::Int(self.count as i64),
             _ if self.count == 0 => Value::Null,

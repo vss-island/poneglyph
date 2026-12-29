@@ -6,7 +6,7 @@ use std::sync::Arc;
 use sqlparser::ast;
 
 use super::query::{Untyped, plan_query};
-use super::{Joined, OutputColumn, Select, SortKey, Tables};
+use super::{Joined, Order, OutputColumn, Select, SortKey, Tables};
 use crate::sql::bind::Around;
 use crate::sql::catalog::{Column, Relation, Table};
 use crate::sql::error::{SqlError, code};
@@ -106,6 +106,17 @@ impl Select {
         let Expr::Column(index) = self.output.get(column)? else {
             return None;
         };
+        // Another condition would change which row is the first. Equal numbers can look different.
+        let decides = |o: &Order| match &o.by {
+            SortKey::Output(by) => matches!(self.output[*by], Expr::Column(i) if i == *index),
+            SortKey::Expr(by) => matches!(by, Expr::Column(i) if i == index),
+        };
+        if self.distinct_on > 0
+            && (self.columns[column].ty == Type::Numeric
+                || !self.order[..self.distinct_on].iter().any(decides))
+        {
+            return None;
+        }
         match &self.grouping {
             None => Some(*index),
             Some(grouping) => match grouping.keys.get(*index)? {
@@ -185,7 +196,8 @@ impl Select {
         }
     }
 
-    /// Calls `f` on every query in FROM, in `WITH` and in an operation such as `UNION`. For these, the row around them is that around this query.
+    /// Calls `f` on every query in FROM, in `WITH` and in an operation such as `UNION`, and on the one that window functions
+    /// see. For these, the row around them is that around this query.
     pub fn visit_sources(&mut self, mut f: impl FnMut(&mut Self)) {
         for relation in &mut self.tables {
             match relation {
@@ -194,6 +206,7 @@ impl Select {
                     let inputs = &mut Arc::make_mut(operation).inputs;
                     inputs.iter_mut().for_each(&mut f);
                 }
+                Relation::Windowed(windowed) => f(&mut Arc::make_mut(windowed).rows),
                 Relation::Table(_) | Relation::Schema(_) | Relation::With(_) => {}
             }
         }
@@ -235,6 +248,7 @@ impl Select {
                     Relation::Table(table) if seen.insert(table.number) => tables.push(table),
                     Relation::Query(query) => rest.push(&query.select),
                     Relation::Operation(operation) => rest.extend(&operation.inputs),
+                    Relation::Windowed(windowed) => rest.push(&windowed.rows),
                     Relation::Table(_) | Relation::Schema(_) | Relation::With(_) => {}
                 }
             }

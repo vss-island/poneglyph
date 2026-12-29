@@ -462,7 +462,6 @@ async fn what_is_not_supported_is_refused() {
         .await
         .unwrap();
     for sql in [
-        "SELECT DISTINCT ON (b) b FROM t",
         "SELECT * FROM t NATURAL JOIN t x",
         "SELECT * FROM t WHERE a = ANY (SELECT 1)",
         "SELECT * FROM t WHERE (a, 1) IN (SELECT 1, 1)",
@@ -472,9 +471,9 @@ async fn what_is_not_supported_is_refused() {
         "SELECT * FROM t, t x FOR UPDATE",
         "SELECT * FROM t TABLESAMPLE BERNOULLI (1)",
         "SELECT * FROM t FETCH FIRST 1 ROWS ONLY",
-        "SELECT count(DISTINCT b) FROM t",
-        "SELECT sum(a) FILTER (WHERE a > 1) FROM t",
-        "SELECT row_number() OVER () FROM t",
+        "SELECT sum(a ORDER BY b) FROM t",
+        "SELECT count(DISTINCT b) OVER () FROM t",
+        "SELECT percent_rank() OVER () FROM t",
         "SELECT * INTO u FROM t",
         "INSERT INTO t DEFAULT VALUES",
         "INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET (a, b) = (2, 'y')",
@@ -905,6 +904,11 @@ async fn joins_that_are_too_large_are_refused() {
         "SELECT count(*) FROM (SELECT s, s FROM t, big) x",
         "SELECT 'x' IN (SELECT s || s || a FROM t, big)",
         "UPDATE t SET a = a WHERE 'x' IN (SELECT s || s || a FROM t, big)",
+        // And what comes out of each row or group.
+        "SELECT count(DISTINCT s || s || a) FROM t, big",
+        "SELECT DISTINCT ON (a) s, s FROM t, big",
+        "SELECT count(x) FROM (SELECT max(s || s || a) OVER (ORDER BY a) AS x FROM t, big) x",
+        "SELECT rank() OVER (ORDER BY s || s || a) FROM t, big",
     ] {
         let state = failure(&client, sql).await.0;
         assert_eq!(state, "53200", "{sql}");

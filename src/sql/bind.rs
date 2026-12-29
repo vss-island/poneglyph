@@ -17,6 +17,13 @@ use super::expr::{ArithOp, CompareOp, Expr, Function};
 use super::plan::{Select, Subquery, SubqueryKind, Tables, plan_subquery};
 use super::value::{Type, Value};
 
+mod window;
+
+pub(crate) use window::{
+    Bound, FIRST_WINDOW, Frame, Units, Window, WindowCall, WindowFunction, WindowOrder,
+    order_options,
+};
+
 /// An expression with its type, if it has one yet.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Typed {
@@ -39,6 +46,8 @@ pub(crate) struct Aggregate {
     pub kind: AggregateKind,
     /// `None` for `count(*)`.
     pub arg: Option<Expr>,
+    /// Whether equal values count once.
+    pub distinct: bool,
     /// The type of the result.
     pub ty: Type,
 }
@@ -49,7 +58,10 @@ impl Aggregate {
             (Some(a), Some(b)) => a.is_identical(b),
             (a, b) => a.is_none() && b.is_none(),
         };
-        self.kind == other.kind && self.ty == other.ty && has_same_arg
+        self.kind == other.kind
+            && self.distinct == other.distinct
+            && self.ty == other.ty
+            && has_same_arg
     }
 }
 
@@ -200,6 +212,10 @@ pub(crate) struct Binder<'a> {
     pub subqueries: Vec<Subquery>,
     /// Whether this only looks for an expression among those of GROUP BY.
     pub is_searching: bool,
+    /// The window functions that were found so far, or `None` where there can't be any.
+    pub windows: Option<Vec<WindowCall<Typed>>>,
+    /// What the `WINDOW` clause defines, with everything that they take from each other.
+    pub named_windows: Vec<(String, ast::WindowSpec)>,
 }
 
 pub(crate) fn name_of(ident: &Ident) -> String {
@@ -254,6 +270,8 @@ impl<'a> Binder<'a> {
             tables,
             subqueries: Vec::new(),
             is_searching: false,
+            windows: None,
+            named_windows: Vec::new(),
         }
     }
 
@@ -614,10 +632,12 @@ impl<'a> Binder<'a> {
             }
             ast::Expr::Exists { subquery, negated } => {
                 let (mut select, args) = self.plan_subquery(subquery)?;
-                // Nobody sees these.
-                select.output.clear();
-                select.columns.clear();
-                select.order.clear();
+                // Nobody sees these. But with an OFFSET, `DISTINCT ON` can matter.
+                if select.distinct_on == 0 {
+                    select.output.clear();
+                    select.columns.clear();
+                    select.order.clear();
+                }
                 let index = self.add_subquery(select, SubqueryKind::Exists, args);
                 boolean(negate(Expr::Subquery(index), *negated))
             }
@@ -965,25 +985,36 @@ impl<'a> Binder<'a> {
 
     fn bind_function(&mut self, function: &ast::Function) -> Result<Typed, SqlError> {
         let plain = function.within_group.is_empty()
-            && function.filter.is_none()
             && function.null_treatment.is_none()
-            && function.over.is_none()
             && !function.uses_odbc_syntax
             && matches!(function.parameters, FunctionArguments::None);
-        let args = match &function.args {
-            FunctionArguments::None => &[][..],
-            FunctionArguments::List(list)
-                if list.clauses.is_empty() && list.duplicate_treatment.is_none() =>
-            {
-                &list.args
+        let (args, distinct) = match &function.args {
+            FunctionArguments::None => (&[][..], false),
+            FunctionArguments::List(list) if list.clauses.is_empty() => {
+                let distinct = list.duplicate_treatment == Some(ast::DuplicateTreatment::Distinct);
+                (&list.args[..], distinct)
             }
             _ => return Err(SqlError::unsupported(format!("the call {function}"))),
         };
         if !plain {
             return Err(SqlError::unsupported(format!("the call {function}")));
         }
+        let filter = function.filter.as_deref();
+        if let Some(over) = &function.over {
+            return self.bind_window_function(function, over, args, distinct);
+        }
         if let Some(kind) = aggregate_kind(&function.name) {
-            return self.bind_aggregate(kind, args);
+            return self.bind_aggregate(kind, args, distinct, filter);
+        }
+        let only_for_aggregates = match (distinct, filter) {
+            (true, _) => Some("DISTINCT"),
+            (_, Some(_)) => Some("FILTER"),
+            _ => None,
+        };
+        if let Some(what) = only_for_aggregates {
+            let name = &function.name;
+            let message = format!("{what} specified, but {name} is not an aggregate function");
+            return Err(SqlError::new(code::WRONG_OBJECT, message));
         }
         let mut bound = Vec::new();
         for arg in args {
@@ -1046,6 +1077,10 @@ impl<'a> Binder<'a> {
             ("current_user" | "session_user" | "user", 0) => text(super::USER),
             // There are no such locks. Connection pools call this before they use a connection again.
             ("pg_advisory_unlock_all", 0) => text(""),
+            (name, _) if window::is_window_function(name) => {
+                let message = format!("window function {name} requires an OVER clause");
+                Err(SqlError::new(code::WRONG_OBJECT, message))
+            }
             _ => Err(no_function()),
         }
     }
@@ -1069,52 +1104,33 @@ impl<'a> Binder<'a> {
         &mut self,
         kind: AggregateKind,
         args: &[FunctionArg],
+        distinct: bool,
+        filter: Option<&ast::Expr>,
     ) -> Result<Typed, SqlError> {
         // Inside the call, names mean rows again.
         let Some(mut grouping) = self.grouping.take() else {
             let message = "aggregate functions are not allowed here";
             return Err(SqlError::new(code::GROUPING, message));
         };
-        let arg = match args {
-            [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)] if kind == AggregateKind::Count => {
-                Ok(None)
+        let windows = self.windows.take();
+        let aggregate = self.aggregate_of(kind, args, distinct, filter);
+        self.windows = windows;
+        let aggregate = aggregate.map_err(|e| match &*e.code {
+            code::WINDOWING if filter.is_none() => {
+                let message = "aggregate function calls cannot contain window function calls";
+                SqlError::new(code::GROUPING, message)
             }
-            [FunctionArg::Unnamed(FunctionArgExpr::Expr(e))] => self.bind_output(e).map(Some),
-            _ => Err(SqlError::new(
-                code::NO_FUNCTION,
-                "an aggregate function takes one argument",
-            )),
-        };
-        let aggregate = arg.and_then(|arg| {
-            if let Some((e, _)) = &arg
+            _ => e,
+        });
+        let aggregate = aggregate.and_then(|aggregate| {
+            if let Some(e) = &aggregate.arg
                 && self.is_of_rows_around(e)
             {
                 return Err(SqlError::unsupported(
                     "an aggregate function of the rows of the query around it",
                 ));
             }
-            let arg_ty = arg.as_ref().map(|(_, ty)| *ty);
-            let ty = match (kind, arg_ty) {
-                (AggregateKind::Count, _) => Type::Int8,
-                (AggregateKind::Sum, Some(Type::Int2 | Type::Int4)) => Type::Int8,
-                (AggregateKind::Sum | AggregateKind::Avg, Some(ty)) if ty.is_number() => {
-                    Type::Numeric
-                }
-                (AggregateKind::Min | AggregateKind::Max, Some(ty)) => ty,
-                _ => {
-                    let name = format!("{kind:?}").to_lowercase();
-                    let message = format!("function {name}({}) does not exist", type_name(arg_ty));
-                    return Err(SqlError::new(code::NO_FUNCTION, message));
-                }
-            };
-            let arg = match arg {
-                // Sums are computed in the type of the result.
-                Some((e, from)) if matches!(kind, AggregateKind::Sum | AggregateKind::Avg) => {
-                    Some(cast(e, from, ty))
-                }
-                other => other.map(|(e, _)| e),
-            };
-            Ok(Aggregate { kind, arg, ty })
+            Ok(aggregate)
         });
         let result = aggregate.map(|aggregate| {
             let known = grouping
@@ -1130,6 +1146,67 @@ impl<'a> Binder<'a> {
         });
         self.grouping = Some(grouping);
         result
+    }
+
+    /// Resolves what is in the parentheses of an aggregate function, and in `FILTER` behind it.
+    fn aggregate_of(
+        &mut self,
+        kind: AggregateKind,
+        args: &[FunctionArg],
+        distinct: bool,
+        filter: Option<&ast::Expr>,
+    ) -> Result<Aggregate, SqlError> {
+        let arg = match args {
+            [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]
+                if kind == AggregateKind::Count && !distinct =>
+            {
+                None
+            }
+            [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)] if distinct => {
+                return Err(SqlError::new(
+                    code::SYNTAX,
+                    "DISTINCT needs an expression, not *",
+                ));
+            }
+            [FunctionArg::Unnamed(FunctionArgExpr::Expr(e))] => Some(self.bind_output(e)?),
+            _ => {
+                let message = "an aggregate function takes one argument";
+                return Err(SqlError::new(code::NO_FUNCTION, message));
+            }
+        };
+        let arg_ty = arg.as_ref().map(|(_, ty)| *ty);
+        let ty = match (kind, arg_ty) {
+            (AggregateKind::Count, _) => Type::Int8,
+            (AggregateKind::Sum, Some(Type::Int2 | Type::Int4)) => Type::Int8,
+            (AggregateKind::Sum | AggregateKind::Avg, Some(ty)) if ty.is_number() => Type::Numeric,
+            (AggregateKind::Min | AggregateKind::Max, Some(ty)) => ty,
+            _ => {
+                let name = format!("{kind:?}").to_lowercase();
+                let message = format!("function {name}({}) does not exist", type_name(arg_ty));
+                return Err(SqlError::new(code::NO_FUNCTION, message));
+            }
+        };
+        let is_best = matches!(kind, AggregateKind::Min | AggregateKind::Max);
+        let mut arg = match arg {
+            // Sums are computed in the type of the result.
+            Some((e, from)) if matches!(kind, AggregateKind::Sum | AggregateKind::Avg) => {
+                Some(cast(e, from, ty))
+            }
+            other => other.map(|(e, _)| e),
+        };
+        if let Some(filter) = filter {
+            // No aggregate function counts nulls.
+            let value = arg.unwrap_or(Expr::Const(Value::Bool(true)));
+            let condition = self.bind_condition(filter, "FILTER")?;
+            let null = Box::new(Expr::Const(Value::Null));
+            arg = Some(Expr::Case(vec![(condition, value)], null));
+        }
+        Ok(Aggregate {
+            kind,
+            arg,
+            distinct: distinct && !is_best, // Equal values don't matter for these.
+            ty,
+        })
     }
 }
 

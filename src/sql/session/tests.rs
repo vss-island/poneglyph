@@ -651,6 +651,7 @@ fn a_subquery_reads_only_what_can_be_read() {
         "SELECT * FROM (SELECT 1 WHERE EXISTS (SELECT id FROM t)) x",
         "INSERT INTO u SELECT id FROM t",
         "SELECT 1 UNION SELECT id FROM t",
+        "SELECT rank() OVER (ORDER BY id) FROM t",
         "WITH x AS (SELECT id FROM t) SELECT 1 FROM x, x y",
         "WITH x AS (SELECT id FROM t) INSERT INTO u SELECT x.id FROM x, x y",
         "WITH x AS (SELECT id FROM t) DELETE FROM u WHERE id IN (SELECT x.id FROM x, x y)",

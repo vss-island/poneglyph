@@ -92,7 +92,7 @@ pub(super) fn most_of(part: &Part<&Select>, input: &mut Select) -> Option<usize>
     if select.order.is_empty() {
         return Some(needed - part.len().min(needed));
     }
-    if input.limit.is_some() || input.offset.is_some() {
+    if input.limit.is_some() || input.offset.is_some() || input.distinct_on > 0 {
         return None; // It has an order already, which decides what its rows are.
     }
     let order = select.order.iter().map(|o| {
@@ -120,6 +120,7 @@ impl Select {
             && self.subqueries.is_empty()
             && self.limit.is_none()
             && self.offset.is_none()
+            && self.distinct_on == 0
             && !self.has_key()
     }
 

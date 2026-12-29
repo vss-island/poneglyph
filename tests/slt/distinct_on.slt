@@ -1,0 +1,302 @@
+# DISTINCT ON
+
+statement ok
+CREATE TABLE entries (id int PRIMARY KEY, account text, day date, amount bigint, fee numeric)
+
+statement ok
+INSERT INTO entries VALUES (1, 'ann', '2026-01-01', 100, 1.5), (2, 'bob', '2026-01-01', 30, 2), (3, 'ann', '2026-01-02', -30, NULL), (4, 'ann', '2026-01-02', 8, 0.25), (5, 'cid', NULL, NULL, 7.10), (6, 'bob', '2026-01-05', 8, NULL), (7, 'ann', '2026-01-04', 8, 3), (8, NULL, '2026-01-03', 5, 1.50), (9, NULL, '2026-01-01', 6, 2)
+
+query ?
+SELECT DISTINCT ON (account) id, account, day FROM entries ORDER BY account, id
+----
+1 ann 2026-01-01
+2 bob 2026-01-01
+5 cid NULL
+8 NULL 2026-01-03
+
+query ?
+SELECT DISTINCT ON (account) id, account FROM entries ORDER BY account DESC, day DESC NULLS LAST, id DESC
+----
+8 NULL
+5 cid
+6 bob
+7 ann
+
+query ?
+SELECT DISTINCT ON (account) account FROM entries
+----
+ann
+bob
+cid
+NULL
+
+query ?
+SELECT DISTINCT ON (account) id FROM entries ORDER BY account, id LIMIT 2
+----
+1
+2
+
+query ?
+SELECT DISTINCT ON (account) id FROM entries ORDER BY account NULLS FIRST, id OFFSET 1
+----
+1
+2
+5
+
+query ?
+SELECT DISTINCT ON (account, day) id FROM entries ORDER BY day, account, id DESC
+----
+1
+2
+9
+4
+8
+7
+6
+5
+
+query ?
+SELECT DISTINCT ON (account, day) account, day FROM entries ORDER BY day
+----
+ann 2026-01-01
+bob 2026-01-01
+NULL 2026-01-01
+ann 2026-01-02
+NULL 2026-01-03
+ann 2026-01-04
+bob 2026-01-05
+cid NULL
+
+query ?
+SELECT DISTINCT ON (2) id, account AS a FROM entries ORDER BY a, id
+----
+1 ann
+2 bob
+5 cid
+8 NULL
+
+query ?
+SELECT DISTINCT ON (a) id, account AS a FROM entries ORDER BY 2, 1
+----
+1 ann
+2 bob
+5 cid
+8 NULL
+
+query ?
+SELECT DISTINCT ON (amount > 7) id FROM entries ORDER BY amount > 7, id
+----
+3
+1
+5
+
+query ?
+SELECT DISTINCT ON (account, account) id FROM entries ORDER BY account, account, id
+----
+1
+2
+5
+8
+
+query ?
+SELECT DISTINCT ON (fee) fee, id FROM entries ORDER BY fee, id
+----
+0.25 4
+1.5 1
+2 2
+3 7
+7.10 5
+NULL 3
+
+query ?
+SELECT DISTINCT ON (1) id FROM entries ORDER BY id DESC LIMIT 3
+----
+9
+8
+7
+
+query ?
+SELECT DISTINCT ON (id) id, amount FROM entries ORDER BY id LIMIT 3
+----
+1 100
+2 30
+3 -30
+
+query ?
+SELECT DISTINCT ON (id) id FROM entries ORDER BY id DESC, amount LIMIT 3
+----
+9
+8
+7
+
+query ?
+SELECT DISTINCT ON (account) id FROM entries WHERE id > 100
+----
+
+# With groups, joins, window functions and subqueries
+
+query ?
+SELECT DISTINCT ON (account) account, day, count(*) FROM entries GROUP BY account, day ORDER BY account, day DESC
+----
+ann 2026-01-04 1
+bob 2026-01-05 1
+cid NULL 1
+NULL 2026-01-03 1
+
+query ?
+SELECT DISTINCT ON (count(*)) count(*), account FROM entries GROUP BY account ORDER BY count(*), account
+----
+1 cid
+2 bob
+4 ann
+
+query ?
+SELECT DISTINCT ON (count(*)) 1 FROM entries
+----
+1
+
+query ?
+SELECT DISTINCT ON (a.account) a.account, a.id, b.id FROM entries a JOIN entries b ON a.account = b.account AND a.id < b.id ORDER BY a.account, b.id DESC, a.id
+----
+ann 1 7
+bob 2 6
+
+query ?
+SELECT DISTINCT ON (account) account, row_number() OVER (ORDER BY id) FROM entries ORDER BY account, id DESC
+----
+ann 7
+bob 6
+cid 5
+NULL 9
+
+query ?
+SELECT DISTINCT ON (count(*) OVER (PARTITION BY account)) id FROM entries ORDER BY count(*) OVER (PARTITION BY account), id
+----
+5
+2
+1
+
+query ?
+SELECT DISTINCT ON (account) account, (SELECT count(*) FROM entries i WHERE i.id < e.id) FROM entries e ORDER BY account, id DESC
+----
+ann 6
+bob 5
+cid 4
+NULL 8
+
+query ?
+SELECT DISTINCT ON (account) account, id FROM entries e ORDER BY account, (SELECT count(*) FROM entries i WHERE i.id < e.id) DESC LIMIT 2
+----
+ann 7
+bob 6
+
+query ?
+SELECT id, (SELECT DISTINCT ON (account) i.id FROM entries i WHERE i.account = e.account ORDER BY account, i.id DESC) AS last FROM entries e ORDER BY id
+----
+1 7
+2 6
+3 7
+4 7
+5 5
+6 6
+7 7
+8 NULL
+9 NULL
+
+query ?
+SELECT id FROM entries WHERE id IN (SELECT DISTINCT ON (account) id FROM entries ORDER BY account, id DESC) ORDER BY id
+----
+5
+6
+7
+9
+
+query ?
+SELECT id FROM entries e WHERE id IN (SELECT DISTINCT ON (account) id FROM entries i WHERE i.day <= e.day ORDER BY account, id) ORDER BY id
+----
+1
+2
+8
+9
+
+query ?
+SELECT id FROM entries e WHERE EXISTS (SELECT DISTINCT ON (account) id FROM entries i WHERE i.id < e.id OFFSET 2) ORDER BY id
+----
+6
+7
+8
+9
+
+query ?
+SELECT * FROM (SELECT DISTINCT ON (account) account, id FROM entries ORDER BY account, id) x WHERE account = 'bob' AND id = 2
+----
+bob 2
+
+query ?
+SELECT * FROM (SELECT DISTINCT ON (account) account, id FROM entries ORDER BY account, id) x WHERE id > 1 ORDER BY id
+----
+bob 2
+cid 5
+NULL 8
+
+query ?
+SELECT * FROM (SELECT DISTINCT ON (account) account, id FROM entries ORDER BY account, id) x JOIN entries e ON e.id = x.id AND e.account = x.account ORDER BY e.id
+----
+ann 1 1 ann 2026-01-01 100 1.5
+bob 2 2 bob 2026-01-01 30 2
+cid 5 5 cid NULL NULL 7.10
+
+query ?
+SELECT * FROM (SELECT DISTINCT ON (account) id FROM entries ORDER BY account, id) x UNION SELECT 1 ORDER BY 1
+----
+1
+2
+5
+8
+
+query ?
+(SELECT DISTINCT ON (account) id FROM entries ORDER BY account, id DESC) UNION ALL (SELECT DISTINCT ON (day) id FROM entries ORDER BY day, id) ORDER BY 1 LIMIT 5
+----
+1
+3
+5
+5
+6
+
+query ?
+SELECT count(*) FROM (SELECT DISTINCT ON (account) * FROM entries) x
+----
+4
+
+query ?
+(SELECT DISTINCT ON (account) id, amount FROM entries ORDER BY account, id DESC) UNION SELECT 1, 1 ORDER BY 1
+----
+1 1
+5 NULL
+6 8
+7 8
+9 6
+
+statement error (42P10)
+SELECT DISTINCT ON (account) id FROM entries ORDER BY id
+
+statement error (42P10)
+SELECT DISTINCT ON (account, day) id FROM entries ORDER BY account, id
+
+statement error (42P10)
+SELECT DISTINCT ON (account, day) id FROM entries ORDER BY account, id, day
+
+statement error (42P10)
+SELECT DISTINCT ON (4) id FROM entries
+
+statement error (42703)
+SELECT DISTINCT ON (nothing) id FROM entries
+
+statement error (42803)
+SELECT DISTINCT ON (day) account FROM entries GROUP BY account
+
+statement error (0A000)
+SELECT DISTINCT ON (account) id FROM entries FOR UPDATE
+
+statement error (22012)
+SELECT DISTINCT ON (account) id, amount / (id - 1) FROM entries ORDER BY account, id

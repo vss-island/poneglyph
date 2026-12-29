@@ -19,6 +19,10 @@ pub(crate) mod code {
     pub const INVALID_LIMIT: &str = "2201W";
     pub const INVALID_BINARY: &str = "22P03";
     pub const INVALID_PARAMETER: &str = "22023";
+    pub const INVALID_FRAME: &str = "22013";
+    pub const INVALID_NTILE: &str = "22014";
+    pub const INVALID_NTH_VALUE: &str = "22016";
+    pub const NULL_NOT_ALLOWED: &str = "22004";
     pub const CARDINALITY: &str = "21000";
     pub const NOT_NULL: &str = "23502";
     pub const REFERENCE: &str = "23503";
@@ -39,6 +43,7 @@ pub(crate) mod code {
     pub const DUPLICATE_TABLE: &str = "42P07";
     pub const DUPLICATE_OBJECT: &str = "42710";
     pub const GROUPING: &str = "42803";
+    pub const WINDOWING: &str = "42P20";
     pub const WRONG_OBJECT: &str = "42809";
     pub const TYPE_MISMATCH: &str = "42804";
     pub const BAD_TABLE: &str = "42P16";
