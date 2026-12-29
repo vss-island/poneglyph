@@ -827,3 +827,73 @@ others z YES
 persons city YES
 persons first_name YES
 persons id NO
+
+# A row can be deleted once the transaction has removed the foreign key that kept it there.
+statement ok
+CREATE TABLE kept (id int PRIMARY KEY)
+
+statement ok
+CREATE TABLE keeper (id int PRIMARY KEY, a int CONSTRAINT keeps REFERENCES kept, b int REFERENCES kept)
+
+statement count 3
+INSERT INTO kept VALUES (1), (2), (3)
+
+statement count 2
+INSERT INTO keeper VALUES (1, 1, NULL), (2, NULL, 2)
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE keeper DROP CONSTRAINT keeps
+
+statement count 1
+DELETE FROM kept WHERE id = 1
+
+statement ok
+COMMIT
+
+query III
+SELECT * FROM keeper ORDER BY id
+----
+1 1 NULL
+2 NULL 2
+
+# The other one is still there, whatever it is called.
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE keeper RENAME TO holder
+
+statement ok
+ALTER TABLE holder RENAME b TO c
+
+statement error (23503)
+DELETE FROM kept WHERE id = 2
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE keeper DROP b
+
+statement count 2
+DELETE FROM kept
+
+statement ok
+COMMIT
+
+query II
+SELECT * FROM keeper ORDER BY id
+----
+1 1
+2 NULL
+
+query I
+SELECT count(*) FROM kept
+----
+0

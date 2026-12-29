@@ -1480,9 +1480,9 @@ impl Open {
             (until, catalog) = db.time_and_catalog().map_err(read_error)?;
             let keys: Vec<_> = deleted.into_iter().map(|(_, values)| values).collect();
             for (referrer, reference) in catalog.referrers(&table.name) {
-                if self.own.has_dropped(referrer) {
+                let Some((name, constraint)) = self.own.still_refers(referrer, reference) else {
                     continue;
-                }
+                };
                 let columns = (referrer, &*reference.columns);
                 let found = select::find_referrer(db, columns, (table, &keys), &self.own)?;
                 if let Some(key) = found {
@@ -1493,8 +1493,8 @@ impl Open {
                     let message = format!(
                         "update or delete on table \"{}\" violates foreign key constraint \"{}\" on table \"{}\", which refers to {}",
                         table.name,
-                        reference.name,
-                        referrer.name,
+                        constraint,
+                        name,
                         insert::describe_key(table, &row)
                     );
                     return Err(SqlError::new(code::REFERENCE, message));

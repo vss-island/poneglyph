@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
-use super::catalog::{Catalog, Pending, Table, encode_row};
+use super::catalog::{Catalog, Pending, Reference, Table, encode_row};
 use super::error::SqlError;
 use super::expr::Expr;
 use super::plan::{Change, MAX_CHANGED};
@@ -388,6 +388,23 @@ impl OwnRows {
     pub fn has_altered(&self, table: &Table) -> bool {
         let changed = self.changed.as_ref();
         changed.is_some_and(|(pending, _)| pending.redefined.contains_key(&table.number))
+    }
+
+    /// The names that a table and its foreign key have after what the transaction has done to them, or `None` if it has
+    /// dropped one of them. The table must be as it was before.
+    pub fn still_refers(&self, table: &Table, reference: &Reference) -> Option<(String, String)> {
+        let changed = self.changed.as_ref().filter(|(pending, _)| {
+            let number = &table.number;
+            pending.dropped.contains(number) || pending.redefined.contains_key(number)
+        });
+        let Some((_, catalog)) = changed else {
+            return Some((table.name.clone(), reference.name.clone()));
+        };
+        // The other table can't have got another name, because the transaction has changed its rows.
+        let mut referrers = catalog.referrers(&reference.table);
+        let (table, reference) =
+            referrers.find(|(t, r)| t.number == table.number && r.columns == reference.columns)?;
+        Some((table.name.clone(), reference.name.clone()))
     }
 
     /// What it changes about the tables so far.
