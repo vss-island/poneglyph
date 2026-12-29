@@ -127,9 +127,9 @@ async fn run_quickly(
             part => parts.push(part?),
         }
         if parts.iter().any(|part| part.has_new_index) {
-            block_in_place(|| learn_of_indexes(db, table, &parts))?;
+            block_in_place(|| learn_of_indexes(db, table, &parts));
         } else {
-            learn_of_indexes(db, table, &parts)?;
+            learn_of_indexes(db, table, &parts);
         }
     }
     let rows = if parts.iter().map(PartResult::len).sum::<usize>() > MAX_QUICK_ROWS {
@@ -393,20 +393,26 @@ pub(super) fn fetch(
     let scans = places.scans(select, needed, read_at, memory, reading == Reading::Whole);
     let parts = db.ledger.ask_each(scans).map_err(read_error)?;
     let parts = parts.into_iter().collect::<Result<Vec<_>, _>>()?;
-    learn_of_indexes(db, table, &parts)?;
+    learn_of_indexes(db, table, &parts);
     Ok(std::iter::once(places.own_part).chain(parts).collect())
 }
 
 /// Makes sure that the next query can use an index that this one couldn't. This only blocks the thread if
 /// another node has made an index.
-fn learn_of_indexes(db: &Database, table: &Table, parts: &[PartResult]) -> Result<(), SqlError> {
+fn learn_of_indexes(db: &Database, table: &Table, parts: &[PartResult]) {
     if parts.iter().any(|part| part.lacks_index) {
         db.build_again(table);
     }
-    if db.has_other_nodes && parts.iter().any(|part| part.has_new_index) {
-        db.reload_catalog().map_err(read_error)?;
+    // A prepared statement can have an old table although the catalog has the index by now.
+    let is_newest = || {
+        let catalog = db.catalog();
+        let newest = catalog.table(&table.name);
+        newest.is_none_or(|newest| newest.indexes.len() <= table.indexes.len())
+    };
+    if db.has_other_nodes && parts.iter().any(|part| part.has_new_index) && is_newest() {
+        // The answer is right without the index, also if the shard with the tables is away.
+        let _ = db.reload_catalog();
     }
-    Ok(())
 }
 
 /// Where the rows of a SELECT from one table are.
@@ -439,6 +445,7 @@ impl Places {
             direction,
         } = choose_places(table, select, needed, lookup);
         let mut has_all_own = false;
+        let mut in_index = HashSet::new();
         for access in accesses {
             if let Access::Row(key) = &access
                 && let Some(row) = own.get(key)
@@ -471,7 +478,16 @@ impl Places {
                 }
             }
             match access.shard(count) {
-                Some(shard) => shards.entry(shard).or_default().push(access),
+                // Different places can have the same entries to look at, because an entry doesn't always say
+                // what its place is. On one shard, that would find each row twice.
+                Some(shard) => {
+                    if let Access::Index { range, .. } = &access
+                        && !in_index.insert((shard, range.clone()))
+                    {
+                        continue;
+                    }
+                    shards.entry(shard).or_default().push(access);
+                }
                 None => {
                     for shard in count.shards() {
                         shards.entry(shard).or_default().push(access.clone());

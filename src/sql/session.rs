@@ -788,14 +788,8 @@ impl Session {
                 let Source::Index(name) = source else {
                     continue;
                 };
-                let build = self
-                    .db
-                    .catalog()
-                    .index(&name)
-                    .map(|(table, index)| self.db.build_index(table, index));
-                if let Some(build) = build {
-                    // A shard that doesn't get this is told by the first query that needs the index.
-                    let _ = self.db.ledger.commit(build).await;
+                if let Some((table, index)) = self.db.catalog().index(&name) {
+                    self.db.build_index(table, index);
                 }
             }
         }

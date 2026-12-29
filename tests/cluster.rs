@@ -847,6 +847,12 @@ async fn a_node_that_is_away_only_stops_its_own_shards() {
     let error = text(&one, SUM).await;
     let error = message(&error.unwrap_err());
     assert!(error.contains("node 2 can't be reached"), "{error}");
+    // Nobody waits for the shards that are away to hear of an index.
+    let sql = "CREATE INDEX ON entries (account, amount)";
+    let answer = timeout(PATIENCE / 2, text(&one, sql)).await;
+    answer.unwrap().unwrap();
+    let sql = format!("SELECT amount FROM entries WHERE account = '{b}' AND amount > 0");
+    assert_eq!(text(&one, &sql).await.unwrap(), "5");
 
     servers.launch(1, &[]);
     let two = servers.connect(1).await;

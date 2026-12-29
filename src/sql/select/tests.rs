@@ -538,6 +538,58 @@ fn a_shard_that_has_not_heard_of_an_index_is_told_again() {
         assert!(start.elapsed().as_secs() < 30);
     }
 }
+
+/// The columns that decide the shard don't have to be in an index, or can be cut off in it. Then rows with
+/// different places have the same entries to look at.
+#[test]
+fn a_shard_reads_the_same_part_of_an_index_only_once() {
+    let catalog = catalog(&[
+        "CREATE TABLE t (id int, b int, a int, s text, PRIMARY KEY (id, b)) PARTITION BY HASH (b)",
+        "CREATE INDEX by_a ON t (a)",
+        "CREATE INDEX by_s ON t (s, b)",
+    ]);
+    let looked_at = |sql: &str, lookup: Option<&Lookup>, shards| {
+        let query = Arc::new(select(sql, &catalog));
+        let count = ShardCount::new(shards).unwrap();
+        let own = OwnRows::default();
+        let table = table_of(&query);
+        let places = Places::find(table, &query, None, lookup, None, &own, count).unwrap();
+        for accesses in places.shards.values() {
+            let ranges = accesses.iter().map(|access| match access {
+                Access::Index { range, .. } => range,
+                other => panic!("{other:?}"),
+            });
+            assert_eq!(ranges.collect::<HashSet<_>>().len(), accesses.len());
+        }
+        (places.shards.len(), places.shards[&ShardId(0)].len())
+    };
+    let keys = |values: &[i64]| Lookup {
+        columns: vec![2, 1],
+        keys: (0..50)
+            .flat_map(|b| {
+                values
+                    .iter()
+                    .map(move |a| vec![Value::Int(*a), Value::Int(b)])
+            })
+            .collect(),
+        _memory: None,
+    };
+    for shards in [1, 3] {
+        let of_all = usize::from(shards);
+        let found = looked_at("SELECT id FROM t", Some(&keys(&[7])), shards);
+        assert_eq!(found, (of_all, 1));
+        let found = looked_at("SELECT id FROM t", Some(&keys(&[7, 8])), shards);
+        assert_eq!(found, (of_all, 2));
+        let list = (0..50)
+            .map(|b| b.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let long = "x".repeat(2 * indexes::MAX_VALUES);
+        let sql = format!("SELECT id FROM t WHERE s = '{long}' AND b IN ({list})");
+        assert_eq!(looked_at(&sql, None, shards), (of_all, 1));
+    }
+}
+
 /// Entries of an index are cut off, and then their order says nothing about the rows.
 #[test]
 fn long_values_come_in_their_order_too() {

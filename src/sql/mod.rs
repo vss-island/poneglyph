@@ -137,27 +137,31 @@ impl Database {
         catalog.unwrap_or_else(PoisonError::into_inner).clone()
     }
 
-    /// Tells all shards about an index. Those that know it already ignore that.
-    fn build_index(&self, table: &Table, index: &TableIndex) -> Transaction {
-        let shards = self.ledger.shard_count().shards();
+    /// Tells all shards about an index. Those that know it already ignore that. Nobody waits for it, and a
+    /// shard that doesn't get it is told again by the first query that needs the index.
+    ///
+    /// Each shard has a transaction of its own, so that one that is away doesn't keep the others from the index.
+    fn build_index(&self, table: &Table, index: &TableIndex) {
         let columns: Arc<[u16]> = index.columns.iter().map(|i| *i as u16).collect();
-        let writes = shards.map(|shard| Write::BuildIndex {
-            shard,
-            index: index.number,
-            table: table.number,
-            columns: columns.clone(),
-        });
-        Transaction {
-            writes: writes.collect(),
-            ..Transaction::new()
+        for shard in self.ledger.shard_count().shards() {
+            let write = Write::BuildIndex {
+                shard,
+                index: index.number,
+                table: table.number,
+                columns: columns.clone(),
+            };
+            self.ledger.commit_unseen(Transaction {
+                writes: vec![write],
+                ..Transaction::new()
+            });
         }
     }
 
     /// Tells the shards about the indexes of a table again, because one of them doesn't know them all. This
-    /// happens if a node stops just after it has made an index. Nobody waits for it.
+    /// happens if a node stops just after it has made an index, or if the shard was away then.
     fn build_again(&self, table: &Table) {
         for index in &table.indexes {
-            self.ledger.commit_unseen(self.build_index(table, index));
+            self.build_index(table, index);
         }
     }
 
