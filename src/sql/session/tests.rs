@@ -1467,7 +1467,8 @@ fn what_was_read_after_a_savepoint_is_still_so_after_going_back() {
         ("UPDATE t SET n = n + 5 WHERE id = 2", Ok("COMMIT".into())),
         ("SELECT nope", Ok("COMMIT".into())),
     ] {
-        client.ok("UPDATE t SET n = 10; BEGIN; UPDATE t SET n = n + 1 WHERE id = 1; SAVEPOINT a");
+        client.ok("UPDATE t SET n = 10");
+        client.ok("BEGIN; UPDATE t SET n = n + 1 WHERE id = 1; SAVEPOINT a");
         // Also after going back twice, and to an earlier savepoint than the last one.
         client.ok("SAVEPOINT b");
         let _ = client.run(read);
