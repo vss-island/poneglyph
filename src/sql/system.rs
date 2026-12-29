@@ -579,7 +579,7 @@ impl System {
                     false => &column.name,
                 };
                 let (ty, type_oid) = (type_of(column), oid_of_type(column));
-                let is_array = column.ty.element().is_some();
+                let is_array = matches!(column.ty, Type::Array(_));
                 let has_default = !is_index && column.default.is_some();
                 rows.push(table.row([
                     ("attrelid", Value::Int(*oid)),
@@ -592,7 +592,7 @@ impl System {
                     ("attnum", number(index + 1)),
                     ("attcacheoff", Value::Int(-1)),
                     ("atttypmod", Value::Int(modifier(column.limit))),
-                    ("attndims", Value::Int(is_array.into())),
+                    ("attndims", Value::Int(column.ty.element().is_some().into())),
                     ("attbyval", Value::Bool(!is_array && is_by_value(ty))),
                     ("attalign", text(if is_array { "i" } else { ty.align })),
                     ("attstorage", text(if is_array { "x" } else { storage(ty) })),
@@ -847,7 +847,10 @@ fn schema_name(oid: i64) -> &'static str {
 
 /// The type of a column, or that of its items.
 fn type_of(column: &Column) -> &'static TypeRow {
-    let own = column.ty.element().unwrap_or(column.ty);
+    let own = match column.ty {
+        Type::Array(element) => element.ty(),
+        ty => ty,
+    };
     let oid = match (own, column.limit) {
         (Type::Text, Limit::Length(_)) => 1043,
         (ty, _) => i64::from(ty.oid()),
@@ -858,9 +861,9 @@ fn type_of(column: &Column) -> &'static TypeRow {
 
 fn oid_of_type(column: &Column) -> i64 {
     let ty = type_of(column);
-    match column.ty.element() {
-        Some(_) => ty.array,
-        None => ty.oid,
+    match column.ty {
+        Type::Array(_) => ty.array,
+        _ => ty.oid,
     }
 }
 

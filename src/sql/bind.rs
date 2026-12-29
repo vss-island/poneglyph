@@ -726,7 +726,8 @@ impl<'a> Binder<'a> {
                 let index = self.bind(index)?;
                 let mut index = self.convert(index, Type::Int4, true)?;
                 if matches!(array.ty, Some(Type::Vector(_))) {
-                    index = plus(index, 1);
+                    // The largest index fits only into the next type.
+                    index = plus(index, 1, Type::Int8);
                 }
                 let item = Expr::Call(Function::Item, vec![array.expr, index]);
                 Ok(Typed::new(item, element))
@@ -1504,7 +1505,7 @@ impl<'a> Binder<'a> {
         if matches!(args[0].ty, Some(Type::Vector(_)))
             && ["array_lower", "array_upper"].contains(&name)
         {
-            call = plus(call, -1);
+            call = plus(call, -1, Type::Int4);
         }
         Ok(Some(Typed::new(call, result)))
     }
@@ -1693,6 +1694,9 @@ impl<'a> Binder<'a> {
             }
             // They are the numbers from the first to the last one.
             SetFunction::Subscripts => {
+                if args.len() > 3 {
+                    return Err(no_function());
+                }
                 let is_reverse = match args.get(2).map(|e| &e.expr) {
                     None | Some(Expr::Const(Value::Bool(false))) => false,
                     Some(Expr::Const(Value::Bool(true))) => true,
@@ -2006,9 +2010,9 @@ fn null() -> Typed {
     }
 }
 
-fn plus(e: Expr, n: i64) -> Expr {
+fn plus(e: Expr, n: i64, ty: Type) -> Expr {
     let n = Expr::Const(Value::Int(n));
-    Expr::Arith(ArithOp::Add, e.into(), n.into(), Type::Int4)
+    Expr::Arith(ArithOp::Add, e.into(), n.into(), ty)
 }
 
 pub(crate) fn cast(expr: Expr, from: Type, to: Type) -> Expr {

@@ -259,6 +259,8 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
   `INSERT` and `UPDATE` looks at once whether a key or a `UNIQUE` value is taken and whether the row that a `REFERENCES`
   asks for is there. So an application can catch that error, go back and do something else. The `COMMIT` checks it again,
   because others can be faster.
+  - Only the `COMMIT` can tell whether a row is missing that an `INSERT … ON CONFLICT DO NOTHING` from before the first
+    savepoint may have made.
   - That is one more read per statement. Each savepoint also makes a list of all rows that the transaction has written
     so far, and together these can have about 70,000 to 100,000 rows. `RELEASE` those that aren't needed any more.
   - So a savepoint for each row gets slow in a long transaction: 1,000 rows take well under a second more, but 10,000
@@ -420,7 +422,7 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
     it, because the shards can't look up names.
 - **SQLAlchemy** works with psycopg2, psycopg and pg8000. It can make tables, read which ones there are, and use nested
   transactions. There are no sequences, so an integer key needs `autoincrement=False` and numbers of your own. A `uuid`
-  needs neither.
+  key works with `default=uuid.uuid4`.
 - **Arrays** save round trips: `WHERE id = ANY ($1)` finds many rows with one prepared statement, and uses the primary key
   or an index like `IN`. `INSERT INTO entries SELECT * FROM unnest($1::int[], $2::bigint[], …)` inserts many.
   - asyncpg for Python looks up array types other than `text[]` in the system tables with a `WITH RECURSIVE`, which

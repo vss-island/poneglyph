@@ -367,3 +367,53 @@ SELECT * FROM child ORDER BY id
 ----
 1 2
 2 2
+
+# With a savepoint, DO NOTHING looks at once which rows are new
+
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT a
+
+statement error (23503)
+INSERT INTO child VALUES (9, 9) ON CONFLICT DO NOTHING
+
+statement ok
+ROLLBACK TO a
+
+query ?
+INSERT INTO child VALUES (1, 9), (3, 1) ON CONFLICT DO NOTHING RETURNING id
+----
+3
+
+statement ok
+COMMIT
+
+# What ON CONFLICT DO UPDATE leaves alone isn't checked again
+
+statement ok
+CREATE TABLE orphan (id int PRIMARY KEY, parent int, n int)
+
+statement ok
+INSERT INTO orphan VALUES (1, 77, 0)
+
+statement ok
+ALTER TABLE orphan ADD FOREIGN KEY (parent) REFERENCES parent NOT VALID
+
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT a
+
+statement ok
+INSERT INTO orphan VALUES (1, 1, 5) ON CONFLICT (id) DO UPDATE SET n = excluded.n
+
+statement ok
+COMMIT
+
+query ?
+SELECT * FROM orphan
+----
+1 77 5

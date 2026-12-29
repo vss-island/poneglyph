@@ -72,7 +72,7 @@ struct Open {
     fixed: BTreeMap<RowKey, FixedRow>,
     /// What `ON CONFLICT` didn't find in tables with `UNIQUE` constraints: entries of these, and rows. Each has its table
     /// and the values of its key. If one is there at the commit, the statement has to look again.
-    expects_free: HashMap<RowKey, (Arc<Table>, Vec<Value>)>,
+    expects_free: HashMap<RowKey, (Arc<Table>, Arc<[Value]>)>,
     /// Which of its own rows have the values of a `UNIQUE` constraint now, by the key of their entry. Until the
     /// commit, there can be several.
     holders: HashMap<RowKey, BTreeSet<RowKey>>,
@@ -83,6 +83,9 @@ struct FixedRow {
     version: Time,
     source: Source,
 }
+
+/// What a row was before a statement, if it isn't new, and what it is afterwards.
+type ChangedRow = (Option<Vec<Value>>, Vec<Value>);
 
 /// The number of a table, and how often it was altered.
 type KnownTable = (TableNumber, TableVersion);
@@ -289,8 +292,14 @@ impl Open {
 
     /// How much a copy has to keep, see [`MAX_SAVED`].
     fn len(&self) -> usize {
+        let steps = self.writes.writes.iter().map(|write| match write {
+            Write::Update { steps, .. } => steps.len(),
+            _ => 0,
+        });
         let all = [
             self.writes.len(),
+            self.writes.steps.len(),
+            steps.sum(),
             self.own.len(),
             self.fixed.len(),
             self.expects_free.len(),
@@ -1187,9 +1196,16 @@ impl Session {
     async fn insert(&mut self, insert: &Insert, params: &[Value]) -> Result<Outcome, SqlError> {
         self.check_writable("INSERT")?;
         self.check_not_altered(&insert.table)?;
+        // With a savepoint, the checks need to know which rows are new. That can't be found out if an earlier
+        // statement has left it to the commit.
+        let open = self.transaction.as_ref();
+        let looks = open.is_some_and(|open| {
+            open.has_savepoints() && !open.written.contains(&insert.table.number)
+        });
+        let has_uniques = insert.table.uniques().next().is_some();
         let skips = match &insert.on_conflict {
             OnConflict::Fail => false,
-            OnConflict::Skip(_) if insert.table.uniques().next().is_none() => true,
+            OnConflict::Skip(_) if !has_uniques && !looks => true,
             OnConflict::Skip(_) | OnConflict::Update { .. } => {
                 return self.insert_or_look(insert, params).await;
             }
@@ -1285,18 +1301,19 @@ impl Session {
             let result = block_in_place(|| {
                 let new = match &insert.on_conflict {
                     OnConflict::Skip(on) => {
-                        open.insert_unless_there(&self.db, &insert.table, *on, &rows)?
+                        let new = open.insert_unless_there(&self.db, &insert.table, *on, &rows)?;
+                        new.into_iter().map(|row| (None, row)).collect()
                     }
                     _ => {
                         open.insert_or_update(&self.db, insert, &rows, (params, &now, &answers))?
                     }
                 };
                 if open.has_savepoints() {
-                    let changed: Vec<_> = new.iter().map(|row| (None, row.clone())).collect();
-                    open.check_now(&self.db, &insert.table, &changed)?;
+                    open.check_now(&self.db, &insert.table, &new)?;
                 }
                 let returning = insert.returning.as_ref();
-                let output = returning.map(|r| returned(r, new.iter(), params, &now, &answers));
+                let output = returning
+                    .map(|r| returned(r, new.iter().map(|(_, row)| row), params, &now, &answers));
                 Ok::<_, SqlError>((new.len(), output.transpose()?))
             });
             let result = match result {
@@ -1947,14 +1964,14 @@ impl Open {
         Ok(())
     }
 
-    /// Inserts these rows, or changes those that are there already. Returns the new and changed rows.
+    /// Inserts these rows, or changes those that are there already. Returns them, each with what it was before.
     fn insert_or_update(
         &mut self,
         db: &Database,
         insert: &Insert,
         rows: &[NewRow],
         inputs: (&[Value], &Value, &Answers),
-    ) -> Result<Vec<Vec<Value>>, SqlError> {
+    ) -> Result<Vec<ChangedRow>, SqlError> {
         let table = &insert.table;
         let OnConflict::Update { on, set, filter } = &insert.on_conflict else {
             unreachable!("nothing is updated");
@@ -2028,7 +2045,7 @@ impl Open {
                 None => row.values.clone(),
             };
             written.extend(key);
-            output.push(new.clone());
+            output.push((old.map(|(old, _)| old.clone()), new.clone()));
             // If the client sees the new rows, they have to be exactly these.
             // And if they are found by other values than the primary key, a shard can't find them again.
             let can_repeat = insert.returning.is_none()

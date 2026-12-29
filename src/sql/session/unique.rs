@@ -303,14 +303,14 @@ impl Open {
                 && let Some((key, mut entry)) = index.unique_entry(table, &row.values)
             {
                 entry.truncate(index.columns.len());
-                let expected = (unique.entries.clone(), entry);
+                let expected = (unique.entries.clone(), entry.into());
                 self.expects_free.insert(key, expected);
             }
         }
         if on == Conflict::Any || on == Conflict::Key {
             // If an earlier statement has written this row, that one was about whether it is there.
             if self.own.get(&row.key).is_none() {
-                let expected = (table.clone(), values_of(&table.key, &row.values));
+                let expected = (table.clone(), values_of(&table.key, &row.values).into());
                 self.expects_free.insert(row.key.clone(), expected);
             }
             return self.insert_missing(table, row, None);
@@ -383,7 +383,7 @@ impl Open {
         &self,
         db: &Database,
         table: &Arc<Table>,
-        rows: &[(Option<Vec<Value>>, Vec<Value>)],
+        rows: &[ChangedRow],
     ) -> Result<(), SqlError> {
         // Not those that the transaction has found or freed itself.
         let must_be_free = |row: &Vec<Value>| {
@@ -436,7 +436,7 @@ impl Open {
         &self,
         db: &Database,
         table: &Arc<Table>,
-        rows: &[(Option<Vec<Value>>, Vec<Value>)],
+        rows: &[ChangedRow],
     ) -> Result<(), SqlError> {
         let catalog = self.own.catalog(db);
         for reference in &table.references {
@@ -635,14 +635,14 @@ pub(super) fn needed_free(write: &Write) -> Option<&RowKey> {
 /// run it again.
 pub(super) fn find_taken(
     db: &Database,
-    expects_free: HashMap<RowKey, (Arc<Table>, Vec<Value>)>,
+    expects_free: HashMap<RowKey, (Arc<Table>, Arc<[Value]>)>,
 ) -> Option<SqlError> {
     let mut tables = BTreeMap::new();
     for (table, key) in expects_free.into_values() {
         let (_, keys) = tables
             .entry(table.number)
             .or_insert_with(|| (table, Vec::new()));
-        keys.push(key);
+        keys.push(key.to_vec());
     }
     tables.into_values().find_map(|(table, keys)| {
         let found = select::rows_with_keys(db, &table, keys, &OwnRows::default());

@@ -173,3 +173,17 @@ query ?
 SELECT pg_get_serial_sequence('pairs', 'a'), pg_collation_is_visible(100)
 ----
 NULL t
+
+query ?
+SELECT ('1 2'::int2vector)[2147483647]
+----
+NULL
+
+query ?
+SELECT attname, atttypid, attndims, attstorage FROM pg_attribute WHERE attrelid = 'pg_index'::regclass AND attname IN ('indkey', 'indclass') ORDER BY 1
+----
+indclass 30 1 p
+indkey 22 1 p
+
+statement error (42883)
+SELECT generate_subscripts(ARRAY[1, 2], 1, false, 9)
