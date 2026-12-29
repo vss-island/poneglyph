@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::error::{SqlError, code};
+use super::pattern;
 use super::select::subquery::{Answer, Answers, ValueSet};
 use super::value::{MAX_SCALE, Type, Value, check_numeric, date, integer};
 
@@ -38,6 +39,21 @@ pub(crate) enum Expr {
         text: Box<Expr>,
         pattern: Box<Expr>,
         ignore_case: bool,
+    },
+    /// Whether a text has a part that a regular expression describes.
+    Matches {
+        text: Box<Expr>,
+        pattern: Box<Expr>,
+        ignore_case: bool,
+    },
+    /// An array of these.
+    Array(Vec<Expr>),
+    /// `value op ANY (array)`, or with `ALL`.
+    Quantified {
+        op: CompareOp,
+        is_all: bool,
+        value: Box<Expr>,
+        array: Box<Expr>,
     },
     /// Whether a value lies between two others. It is computed only once.
     Between(Box<Expr>, Box<Expr>, Box<Expr>),
@@ -110,6 +126,21 @@ pub(crate) enum Function {
     SubtractDays,
     /// How many days the first one is after the second.
     DaysBetween,
+    /// Turns a pattern for `LIKE` with this escape character into one with a backslash.
+    LikeEscape,
+    /// The item of an array with this number.
+    Item,
+    /// How many items an array has. `cardinality`
+    Cardinality,
+    /// The same for the dimension with this number. It is null if there is none. `array_length`
+    ArrayLength,
+    /// The number of the first item in that dimension.
+    ArrayLower,
+    /// The items of two arrays. One that is null has none, unless both are.
+    ArrayConcat,
+    /// `array_to_string(array, delimiter, null)`. Nulls are left out if there is nothing to show for them. The type is
+    /// that of the items.
+    ArrayToText,
 }
 
 /// Where the columns of a row come from. Rows compute only the columns that are asked for.
@@ -146,6 +177,14 @@ impl Expr {
                 text: a,
                 pattern: b,
                 ..
+            }
+            | Self::Matches {
+                text: a,
+                pattern: b,
+                ..
+            }
+            | Self::Quantified {
+                value: a, array: b, ..
             } => {
                 a.visit(f);
                 b.visit(f);
@@ -174,7 +213,9 @@ impl Expr {
                 }
                 otherwise.visit(f);
             }
-            Self::Coalesce(list) | Self::Call(_, list) => list.iter_mut().for_each(|e| e.visit(f)),
+            Self::Coalesce(list) | Self::Call(_, list) | Self::Array(list) => {
+                list.iter_mut().for_each(|e| e.visit(f));
+            }
         }
         f(self);
     }
@@ -202,6 +243,14 @@ impl Expr {
                 text: a,
                 pattern: b,
                 ..
+            }
+            | Self::Matches {
+                text: a,
+                pattern: b,
+                ..
+            }
+            | Self::Quantified {
+                value: a, array: b, ..
             } => a.has_only(f) && b.has_only(f),
             Self::In(e, list) => e.has_only(f) && list.iter().all(|e| e.has_only(f)),
             Self::Between(e, low, high) => [e, low, high].iter().all(|e| e.has_only(f)),
@@ -215,7 +264,9 @@ impl Expr {
                 let mut branches = branches.iter();
                 branches.all(|(a, b)| a.has_only(f) && b.has_only(f)) && otherwise.has_only(f)
             }
-            Self::Coalesce(list) | Self::Call(_, list) => list.iter().all(|e| e.has_only(f)),
+            Self::Coalesce(list) | Self::Call(_, list) | Self::Array(list) => {
+                list.iter().all(|e| e.has_only(f))
+            }
         }
     }
 
@@ -234,8 +285,41 @@ impl Expr {
         self.visit(&mut |e| match e {
             Self::Param(index) => *e = Self::Const(params[*index].clone()),
             Self::Call(Function::Now, _) => *e = Self::Const(now.clone()),
-            _ => {}
+            e => e.simplify(),
         });
+    }
+
+    /// Computes an array once and not for every row, and looks for a value in it like for one in a set, which an
+    /// index can help with. What this is made of must be as simple as possible already.
+    fn simplify(&mut self) {
+        let is_const = |e: &Self| matches!(e, Self::Const(_));
+        match self {
+            Self::Array(list) if list.iter().all(is_const) => {}
+            Self::Cast(e, _, Type::Array(_)) if is_const(e) => {}
+            Self::Quantified {
+                op: op @ (CompareOp::Equal | CompareOp::NotEqual),
+                is_all,
+                value,
+                array,
+            } if *is_all == (*op == CompareOp::NotEqual) => {
+                if let Self::Const(Value::Array(items)) = &**array {
+                    let set = Arc::new(items.iter().cloned().collect());
+                    let value = std::mem::replace(&mut **value, Self::Const(Value::Null));
+                    let found = Self::InSet(value.into(), set);
+                    *self = if *is_all {
+                        Self::Not(found.into())
+                    } else {
+                        found
+                    };
+                }
+                return;
+            }
+            _ => return,
+        }
+        // An error only matters if a row needs the value.
+        if let Some(Ok(value)) = self.constant() {
+            *self = Self::Const(value);
+        }
     }
 
     /// Whether it is a function that returns something else every time.
@@ -420,6 +504,42 @@ impl Expr {
                 }
                 _ => Value::Null,
             },
+            Self::Matches {
+                text,
+                pattern,
+                ignore_case,
+            } => match (text.eval(row)?, pattern.eval(row)?) {
+                (Value::Text(text), Value::Text(pattern)) => {
+                    Value::Bool(pattern::matches(&text, &pattern, *ignore_case)?)
+                }
+                _ => Value::Null,
+            },
+            Self::Array(list) => {
+                let items = list.iter().map(|e| e.eval(row));
+                Value::array(items.collect::<Result<_, _>>()?)?
+            }
+            Self::Quantified {
+                op,
+                is_all,
+                value,
+                array,
+            } => match (value.eval(row)?, array.eval(row)?) {
+                (value, Value::Array(items)) => {
+                    let mut unknown = false;
+                    for item in &*items {
+                        match op.compare(&value, item) {
+                            Value::Bool(b) if b != *is_all => return Ok(Value::Bool(b)),
+                            result => unknown |= result.is_null(),
+                        }
+                    }
+                    if unknown {
+                        Value::Null
+                    } else {
+                        Value::Bool(*is_all)
+                    }
+                }
+                _ => Value::Null,
+            },
             Self::Case(branches, otherwise) => {
                 for (condition, result) in branches {
                     if condition.holds(row)? {
@@ -558,7 +678,17 @@ pub(crate) fn divide(a: &BigDecimal, b: &BigDecimal) -> BigDecimal {
     BigDecimal::new(quotient, scale + 1).with_scale_round(scale, RoundingMode::HalfUp)
 }
 
-fn call(function: Function, args: Vec<Value>) -> Result<Value, SqlError> {
+fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
+    match (function, args.as_mut_slice()) {
+        (Function::ArrayConcat, [Value::Null, array] | [array, Value::Null]) => {
+            return Ok(std::mem::replace(array, Value::Null));
+        }
+        // Nothing to show for nulls is not the same as nothing to show at all.
+        (Function::ArrayToText, [_, _, Value::Null]) => {
+            args.pop();
+        }
+        _ => {}
+    }
     if args.iter().any(Value::is_null) {
         return Ok(Value::Null);
     }
@@ -580,10 +710,7 @@ fn call(function: Function, args: Vec<Value>) -> Result<Value, SqlError> {
         (Function::Upper, [Value::Text(text)]) => Value::Text(text.to_uppercase()),
         (Function::Length, [Value::Text(text)]) => Value::Int(text.chars().count() as i64),
         (Function::Concat, [Value::Text(a), Value::Text(b)]) => {
-            if a.len() + b.len() > MAX_TEXT {
-                let message = format!("a text can't be longer than {} MiB", MAX_TEXT >> 20);
-                return Err(SqlError::new(code::TOO_LARGE, message));
-            }
+            check_text_len(a.len() + b.len())?;
             Value::Text(format!("{a}{b}"))
         }
         (Function::AddDays, [Value::Date(day), Value::Int(n)]) => date(i64::from(*day) + n)?,
@@ -591,8 +718,78 @@ fn call(function: Function, args: Vec<Value>) -> Result<Value, SqlError> {
         (Function::DaysBetween, [Value::Date(a), Value::Date(b)]) => {
             Value::Int(i64::from(*a) - i64::from(*b))
         }
+        (Function::LikeEscape, [Value::Text(pattern), Value::Text(escape)]) => {
+            Value::Text(like_escape(pattern, escape)?)
+        }
+        (Function::Item, [Value::Array(items), Value::Int(n)]) => {
+            let index = usize::try_from(*n).ok().and_then(|n| n.checked_sub(1));
+            let item = index.and_then(|index| items.get(index));
+            item.cloned().unwrap_or(Value::Null)
+        }
+        (Function::Cardinality, [Value::Array(items)]) => Value::Int(items.len() as i64),
+        (Function::ArrayLength | Function::ArrayLower, [Value::Array(items), Value::Int(n)]) => {
+            match function {
+                _ if *n != 1 || items.is_empty() => Value::Null,
+                Function::ArrayLength => Value::Int(items.len() as i64),
+                _ => Value::Int(1),
+            }
+        }
+        (Function::ArrayConcat, [Value::Array(a), Value::Array(b)]) => {
+            Value::array(a.iter().chain(&**b).cloned().collect())?
+        }
+        (Function::ArrayToText, [Value::Array(items), Value::Text(delimiter), null @ ..]) => {
+            let mut text = String::new();
+            let mut is_first = true;
+            for item in &**items {
+                let item = match (item, null) {
+                    (Value::Null, [Value::Text(null)]) => null.clone(),
+                    (Value::Null, _) => continue,
+                    (item, _) => item.to_string(),
+                };
+                if !std::mem::take(&mut is_first) {
+                    text.push_str(delimiter);
+                }
+                text.push_str(&item);
+                check_text_len(text.len())?;
+            }
+            Value::Text(text)
+        }
         (function, args) => unreachable!("{function:?} of {args:?}"),
     })
+}
+
+/// Refuses to make a text of that many bytes if they are too many.
+pub(crate) fn check_text_len(len: usize) -> Result<(), SqlError> {
+    if len <= MAX_TEXT {
+        return Ok(());
+    }
+    let message = format!("a text can't be longer than {} MiB", MAX_TEXT >> 20);
+    Err(SqlError::new(code::TOO_LARGE, message))
+}
+
+/// Makes a pattern for [`like`] from one with another escape character. An empty one means that there is none.
+fn like_escape(pattern: &str, escape: &str) -> Result<String, SqlError> {
+    let mut chars = escape.chars();
+    let escape = chars.next();
+    if chars.next().is_some() {
+        return Err(SqlError::new("22025", "invalid escape string")
+            .hint("Escape string must be empty or one character."));
+    }
+    let mut result = String::with_capacity(pattern.len());
+    let mut is_escaped = false;
+    for c in pattern.chars() {
+        if Some(c) == escape && !is_escaped {
+            result.push('\\');
+            is_escaped = true;
+            continue;
+        }
+        if c == '\\' && !is_escaped {
+            result.push('\\');
+        }
+        result.push(c);
+        is_escaped = false;
+    }
+    Ok(result)
 }
 
 pub(crate) fn uuid_v4() -> Uuid {

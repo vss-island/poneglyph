@@ -371,7 +371,12 @@ async fn queries_put_the_shards_together() {
              ORDER BY rest",
             "2 3",
         ),
-        ("SELECT count(*) FROM (VALUES (1)) x", ""),
+        ("SELECT count(*) FROM (VALUES (1), (2)) x", "2"),
+        (
+            "SELECT count(*) FROM items WHERE number = ANY (ARRAY[3, 4, 1000])",
+            "2",
+        ),
+        ("SELECT count(*) FROM items TABLESAMPLE SYSTEM (1)", ""),
     ] {
         match text(&client, sql).await {
             Ok(result) => assert_eq!(result, expected, "{sql}"),
@@ -463,16 +468,15 @@ async fn what_is_not_supported_is_refused() {
         .unwrap();
     for sql in [
         "SELECT * FROM t NATURAL JOIN t x",
-        "SELECT * FROM t WHERE a = ANY (SELECT 1)",
         "SELECT * FROM t WHERE (a, 1) IN (SELECT 1, 1)",
         "WITH RECURSIVE x AS (SELECT 1) SELECT * FROM t",
-        "SELECT 1 UNION VALUES (2)",
         "SELECT * FROM t FOR UPDATE SKIP LOCKED",
         "SELECT * FROM t, t x FOR UPDATE",
         "SELECT * FROM t TABLESAMPLE BERNOULLI (1)",
         "SELECT * FROM t FETCH FIRST 1 ROWS ONLY",
-        "SELECT sum(a ORDER BY b) FROM t",
         "SELECT count(DISTINCT b) OVER () FROM t",
+        "SELECT array_agg(b) OVER () FROM t",
+        "SELECT unnest(ARRAY[a]) FROM t",
         "SELECT percent_rank() OVER () FROM t",
         "SELECT * INTO u FROM t",
         "INSERT INTO t DEFAULT VALUES",

@@ -7,7 +7,7 @@ use sqlparser::ast;
 
 use super::query::{Untyped, plan_query};
 use super::{Joined, Order, OutputColumn, Select, SortKey, Tables};
-use crate::sql::bind::Around;
+use crate::sql::bind::{Aggregate, Around};
 use crate::sql::catalog::{Column, Relation, Table};
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::Expr;
@@ -39,6 +39,8 @@ pub(crate) enum SubqueryKind {
     Exists,
     /// The values of all rows, for `IN`.
     Set,
+    /// The same in their order, for `ARRAY`.
+    Array,
 }
 
 /// A query in FROM.
@@ -112,7 +114,7 @@ impl Select {
             SortKey::Expr(by) => matches!(by, Expr::Column(i) if i == index),
         };
         if self.distinct_on > 0
-            && (self.columns[column].ty == Type::Numeric
+            && (self.columns[column].ty.has_equal_forms()
                 || !self.order[..self.distinct_on].iter().any(decides))
         {
             return None;
@@ -167,7 +169,7 @@ impl Select {
         if let Some(grouping) = &mut self.grouping {
             grouping.keys.iter_mut().for_each(&mut f);
             let args = grouping.aggregates.iter_mut();
-            args.filter_map(|a| a.arg.as_mut()).for_each(&mut f);
+            args.flat_map(Aggregate::exprs).for_each(&mut f);
         }
         let order = self.order.iter_mut().filter_map(|o| match &mut o.by {
             SortKey::Output(_) => None,
@@ -186,6 +188,16 @@ impl Select {
         }
         let args = self.subqueries.iter_mut().flat_map(|s| &mut s.args);
         args.for_each(&mut f);
+        self.visit_tables(f);
+    }
+
+    /// Calls `f` on every expression that the rows in FROM are computed from.
+    pub fn visit_tables(&mut self, mut f: impl FnMut(&mut Expr)) {
+        for relation in &mut self.tables {
+            if let Relation::Computed(computed) = relation {
+                Arc::make_mut(computed).exprs().for_each(&mut f);
+            }
+        }
     }
 
     /// Calls `f` on every query within this one, but not on those within these.
@@ -207,7 +219,10 @@ impl Select {
                     inputs.iter_mut().for_each(&mut f);
                 }
                 Relation::Windowed(windowed) => f(&mut Arc::make_mut(windowed).rows),
-                Relation::Table(_) | Relation::Schema(_) | Relation::With(_) => {}
+                Relation::Table(_)
+                | Relation::Schema(_)
+                | Relation::With(_)
+                | Relation::Computed(_) => {}
             }
         }
         for with in &mut self.with {
@@ -249,7 +264,10 @@ impl Select {
                     Relation::Query(query) => rest.push(&query.select),
                     Relation::Operation(operation) => rest.extend(&operation.inputs),
                     Relation::Windowed(windowed) => rest.push(&windowed.rows),
-                    Relation::Table(_) | Relation::Schema(_) | Relation::With(_) => {}
+                    Relation::Table(_)
+                    | Relation::Schema(_)
+                    | Relation::With(_)
+                    | Relation::Computed(_) => {}
                 }
             }
             rest.extend(select.subqueries.iter().map(|s| &s.select));

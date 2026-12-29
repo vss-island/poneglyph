@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::addition::load_row;
 use super::error::{SqlError, code};
 use super::expr::Expr;
-use super::plan::{self, Derived, Operation, Reader, Windowed};
+use super::plan::{self, Computed, Derived, Operation, Reader, Windowed};
 use super::value::{Type, Value, out_of_range};
 use crate::numbers::{RowPlace, TableNumber, Time};
 use crate::state;
@@ -34,6 +34,9 @@ pub(crate) enum Relation {
     /// The rows of a query with window functions. No other table is ever joined with it.
     #[serde(skip)]
     Windowed(Arc<Windowed>),
+    /// `VALUES`, or a function that returns rows.
+    #[serde(skip)]
+    Computed(Arc<Computed>),
 }
 
 /// A table made with `CREATE TABLE`. The shards have its rows.
@@ -378,7 +381,11 @@ impl Relation {
         match self {
             Self::Table(_) => "public",
             Self::Schema(_) => "information_schema",
-            Self::Query(_) | Self::With(_) | Self::Operation(_) | Self::Windowed(_) => "",
+            Self::Query(_)
+            | Self::With(_)
+            | Self::Operation(_)
+            | Self::Windowed(_)
+            | Self::Computed(_) => "",
         }
     }
 
@@ -388,6 +395,7 @@ impl Relation {
             Self::Schema(table) => table.name,
             Self::Query(query) => &query.name,
             Self::With(reader) => &reader.of.name,
+            Self::Computed(computed) => &computed.name,
             Self::Operation(_) | Self::Windowed(_) => "",
         }
     }
@@ -400,6 +408,7 @@ impl Relation {
             Self::With(reader) => &reader.of.columns,
             Self::Operation(operation) => &operation.columns,
             Self::Windowed(windowed) => &windowed.columns,
+            Self::Computed(computed) => &computed.columns,
         }
     }
 
@@ -418,10 +427,8 @@ impl Relation {
     /// A name that only this column has.
     pub fn name_of_position(&self, index: usize) -> String {
         match self {
-            Self::Query(_) | Self::With(_) | Self::Operation(_) | Self::Windowed(_) => {
-                format!("{POSITION}{index}")
-            }
-            _ => self.columns()[index].name.clone(),
+            Self::Table(_) | Self::Schema(_) => self.columns()[index].name.clone(),
+            _ => format!("{POSITION}{index}"),
         }
     }
 }

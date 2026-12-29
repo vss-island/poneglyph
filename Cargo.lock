@@ -1300,6 +1300,7 @@ dependencies = [
  "prost",
  "raft",
  "rcgen",
+ "regex",
  "rustls",
  "serde",
  "slog",

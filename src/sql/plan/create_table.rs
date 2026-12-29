@@ -10,7 +10,7 @@ use super::parse::parse;
 use super::reference::plan_references;
 use super::{NewUnique, Plan, unsupported_clause};
 use crate::numbers::TableNumber;
-use crate::sql::bind::{Binder, Scope, column_type, name_of, split_name};
+use crate::sql::bind::{Binder, Scope, name_of, split_name, stored_type};
 use crate::sql::catalog::{Column, Default, Table};
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::{Expr, Function};
@@ -236,7 +236,7 @@ pub(super) struct NewColumn<'a> {
 pub(super) fn plan_column(def: &ast::ColumnDef) -> Result<NewColumn<'_>, SqlError> {
     let name = name_of(&def.name);
     check_name(&name)?;
-    let (ty, limit) = column_type(&def.data_type)?;
+    let (ty, limit) = stored_type(&def.data_type)?;
     let mut new = NewColumn {
         column: Column {
             name,

@@ -4,6 +4,7 @@ use sqlparser::ast::{self, Expr as Ast, Ident, SetExpr, TableFactor};
 
 use std::sync::Arc;
 
+use super::computed::plan_function;
 use super::{Derived, JoinKind, Joined, Tables, blank_query, plan_subquery, unsupported_clause};
 use crate::sql::bind::{Binder, Found, Item, Merged, NamedTable, Scope, name_of, split_name};
 use crate::sql::catalog::Relation;
@@ -23,8 +24,12 @@ pub(super) fn plan_from(
     let mut tables: Vec<Relation> = Vec::new();
     let mut names: Vec<String> = Vec::new();
     let mut first = 0;
-    let mut add = |relation: &TableFactor, binder: &mut Binder| {
+    let mut add = |relation: &TableFactor, before: Scope, binder: &mut Binder| {
+        let function = plan_function(relation, before, binder)?;
         let (table, name) = match relation {
+            _ if let Some((computed, name)) = function => {
+                (Relation::Computed(Arc::new(computed)), name)
+            }
             TableFactor::Derived { .. } => {
                 let (query, name) = plan_derived(relation, known, binder)?;
                 // Several can be without a name, and nothing can be qualified with it.
@@ -55,7 +60,8 @@ pub(super) fn plan_from(
     let mut items = Vec::new();
     let mut all: Option<Joined> = None;
     for item in from {
-        let (mut joined, table) = add(&item.relation, binder)?;
+        let before = Scope::new(items.clone());
+        let (mut joined, table) = add(&item.relation, before, binder)?;
         let mut names = Item {
             tables: vec![table],
             merged: Vec::new(),
@@ -63,7 +69,9 @@ pub(super) fn plan_from(
         // Whether a condition of a join has a subquery that needs the row.
         let mut has_dependent = false;
         for join in &item.joins {
-            let (right, table) = add(&join.relation, binder)?;
+            let before = items.iter().chain([&names]).cloned();
+            let before = Scope::new(before.collect());
+            let (right, table) = add(&join.relation, before, binder)?;
             let before = binder.subqueries.len();
             let (kind, on) = plan_join(join, &mut names, table, binder)?;
             has_dependent |= binder.has_dependent(before);

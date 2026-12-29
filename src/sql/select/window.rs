@@ -558,6 +558,7 @@ impl Sliding {
         };
         Ok(match self.kind {
             AggregateKind::Count => Value::Int(self.count as i64),
+            AggregateKind::List => unreachable!("it isn't one with OVER"),
             _ if self.count == 0 => Value::Null,
             AggregateKind::Sum if ty == Type::Int8 => {
                 let sum = i64::try_from(self.integer);

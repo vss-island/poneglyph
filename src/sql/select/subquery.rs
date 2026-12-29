@@ -230,6 +230,7 @@ pub(super) fn to_answer(
             Answer::Value(value)
         }
         SubqueryKind::Set => Answer::Set(Arc::new(values.flatten().collect())),
+        SubqueryKind::Array => Answer::Value(Value::array(values.flatten().collect())?),
     })
 }
 
@@ -239,7 +240,7 @@ impl SubqueryKind {
         match self {
             Self::Value => Some(2),
             Self::Exists => Some(1),
-            Self::Set => None,
+            Self::Set | Self::Array => None,
         }
     }
 }

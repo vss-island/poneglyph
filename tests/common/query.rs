@@ -254,7 +254,8 @@ impl<'a> Generator<'a> {
             };
         }
         let mut from = format!("{} AS t0", self.source());
-        // Four tables without equal values between them would be too many rows.
+        // Three tables without equal values between them are too many rows for a subquery that depends on all
+        // of them, because it runs again for each.
         let more = match self.rng.one_in(4) {
             true => 3,
             false => 1 + self.rng.below(2),
@@ -284,7 +285,7 @@ impl<'a> Generator<'a> {
                     from += &format!(" {kind} {table} AS t{n} USING ({columns})");
                     continue;
                 }
-                1 if more < 3 => {
+                1 if more < 2 => {
                     from += &format!(", {table} AS t{n}");
                     continue;
                 }
@@ -293,7 +294,7 @@ impl<'a> Generator<'a> {
                     // Poneglyph can't check a condition of an outer join with a subquery for each row.
                     let condition = self.alone(|g| g.condition(1));
                     // Once in a while without any equal values.
-                    if more < 3 && self.rng.one_in(4) {
+                    if more < 2 && self.rng.one_in(4) {
                         on.clear();
                     }
                     on.push(condition);
@@ -548,17 +549,31 @@ impl<'a> Generator<'a> {
         if self.table.is_some() && self.rng.one_in(25) {
             return self.value_of_query(ty);
         }
-        match self.rng.below(10) {
-            0 => {
+        match self.rng.below(30) {
+            27 => {
+                let array = self.array(ty, depth);
+                return match self.rng.one_in(2) {
+                    true => format!("({array})[{}]", self.rng.below(4)),
+                    false => format!("({array})[{}]", self.expression(Int2, depth)),
+                };
+            }
+            // This is a query with columns from outside.
+            28 if self.can_look_around && !matches!(ty, Bool | Uuid | Numeric) => {
+                let f = self.rng.pick(&["min", "max"]);
+                let array = self.array(ty, depth);
+                return format!("(SELECT {f}(x) FROM unnest({array}) AS x)");
+            }
+            29 if ty == Int4 => return format!("cardinality({})", self.array(Text, depth)),
+            0..3 => {
                 let c = self.expression(Bool, depth);
                 let (a, b) = (self.expression(ty, depth), self.expression(ty, depth));
                 return format!("CASE WHEN {c} THEN {a} ELSE {b} END");
             }
-            1 => {
+            3..6 => {
                 let (a, b) = (self.expression(ty, depth), self.expression(ty, depth));
                 return format!("coalesce({a}, {b})");
             }
-            2 => {
+            6..9 => {
                 let of = self.rng.pick(&TYPES);
                 let (x, y) = (self.expression(of, depth), self.expression(of, depth));
                 let (a, b) = (self.expression(ty, depth), self.expression(ty, depth));
@@ -570,7 +585,19 @@ impl<'a> Generator<'a> {
             Bool => self.condition(depth),
             Int2 | Int4 | Int8 => self.integer(ty, depth),
             Numeric => self.numeric(depth),
-            Text => match self.rng.below(4) {
+            Text => match self.rng.below(5) {
+                4 => {
+                    let of = self.rng.pick(&TYPES);
+                    let array = self.array(of, depth);
+                    match self.rng.below(3) {
+                        0 => format!("CAST({array} AS text)"),
+                        1 => format!("array_to_string({array}, ',')"),
+                        _ => {
+                            let null = self.expression(Text, depth);
+                            format!("array_to_string({array}, '+', {null})")
+                        }
+                    }
+                }
                 0 => format!("lower({})", self.expression(Text, depth)),
                 1 => format!("upper({})", self.expression(Text, depth)),
                 2 => {
@@ -596,6 +623,30 @@ impl<'a> Generator<'a> {
                 2 => format!("({} - {})", self.leaf(ty), self.rng.below(400)),
                 _ => self.leaf(ty),
             },
+        }
+    }
+
+    /// An array with items of this type.
+    fn array(&mut self, ty: Ty, depth: usize) -> String {
+        let name = ty.name();
+        if self.rng.one_in(10) {
+            let value = self.rng.pick(&["NULL", "ARRAY[]", "'{}'", "'{NULL}'"]);
+            return format!("CAST({value} AS {name}[])");
+        }
+        if self.table.is_some() && self.rng.one_in(8) {
+            return self.within(|g| {
+                let (e, k) = (g.sensible(ty, 1), g.rng.below(ROWS));
+                let rows = g.inner_rows();
+                format!("SELECT ARRAY(SELECT {e}{rows} ORDER BY k LIMIT {k})")
+            });
+        }
+        let count = 1 + self.rng.below(3);
+        let items: Vec<_> = (0..count).map(|_| self.sensible(ty, depth)).collect();
+        let array = format!("ARRAY[{}]", items.join(", "));
+        match self.rng.below(8) {
+            0 => format!("({array} || {})", self.sensible(ty, depth)),
+            1 => format!("({array} || {})", self.array(ty, 0)),
+            _ => array,
         }
     }
 
@@ -671,7 +722,35 @@ impl<'a> Generator<'a> {
             });
             return format!("EXISTS {rows}");
         }
-        match self.rng.below(12) {
+        match self.rng.below(14) {
+            12 => {
+                let ty = self.rng.pick(&TYPES);
+                let value = self.expression(ty, depth);
+                let op = self.rng.pick(&["=", "=", "<>", "<", "<=", ">", ">="]);
+                let quantifier = self.rng.pick(&["ANY", "ALL"]);
+                let array = match self.table.is_some() && self.rng.one_in(3) {
+                    true => self.values_of_query(ty),
+                    // Without the cast, an array from a query would be read as the query.
+                    false => format!("(CAST({} AS {}[]))", self.array(ty, depth), ty.name()),
+                };
+                format!("({value} {op} {quantifier} {array})")
+            }
+            13 if self.rng.one_in(2) => {
+                let ty = self.rng.pick(&TYPES);
+                let op = self.rng.pick(&["=", "<>", "<", ">="]);
+                let (a, b) = (self.array(ty, depth), self.array(ty, depth));
+                format!("({a} {op} {b})")
+            }
+            13 => {
+                let op = self.rng.pick(&["~", "~*", "!~", "!~*"]);
+                let text = self.expression(Text, depth);
+                let patterns = [
+                    "", "a", "^a", "b$", "^[ab]+$", "^.$", "é|z", "\\d", "\\s", "[^a]", "a?B", "%",
+                ];
+                let pattern = self.rng.pick(&patterns);
+                let pattern = self.constant(pattern, Text);
+                format!("({text} {op} {pattern})")
+            }
             0 | 1 => {
                 let (a, b) = (self.expression(Bool, depth), self.expression(Bool, depth));
                 let op = self.rng.pick(&["AND", "OR"]);
@@ -694,7 +773,11 @@ impl<'a> Generator<'a> {
                 let patterns = ["%", "a%", "%B%", "_", "", "%é", "\\%", "1_", "É%", "a\\_%"];
                 let pattern = self.rng.pick(&patterns);
                 let pattern = self.constant(pattern, Text);
-                format!("({text} {not}{like} {pattern})")
+                let mut escape = self.rng.pick(&["", "", "", " ESCAPE ''"]);
+                if self.rng.one_in(8) && self.risk() {
+                    escape = " ESCAPE '%'"; // It must not be the last character of a pattern.
+                }
+                format!("({text} {not}{like} {pattern}{escape})")
             }
             6 => {
                 let ty = self.rng.pick(&TYPES);
@@ -1049,11 +1132,27 @@ impl<'a> Generator<'a> {
                 };
                 format!("{f}(DISTINCT {})", self.sensible(ty, 1))
             }
+            false if self.rng.one_in(5) => self.list_aggregate(),
             false => self.aggregate_of_all(),
         };
         match self.rng.one_in(8) {
             true => format!("{aggregate} FILTER (WHERE {})", self.condition(1)),
             false => aggregate,
+        }
+    }
+
+    /// An aggregate that puts values together, in an order that doesn't leave a choice.
+    fn list_aggregate(&mut self) -> String {
+        // Equal numbers can look different.
+        let ty = self
+            .rng
+            .pick(&[Bool, Int2, Int4, Int8, Text, Uuid, Timestamptz, Date]);
+        let value = self.sensible(ty, 1);
+        let distinct = self.rng.pick(&["", "", "DISTINCT "]);
+        let direction = self.direction();
+        match ty {
+            Text => format!("string_agg({distinct}{value}, '; ' ORDER BY {value}{direction})"),
+            _ => format!("array_agg({distinct}{value} ORDER BY {value}{direction})"),
         }
     }
 
@@ -1181,7 +1280,11 @@ impl<'a> Generator<'a> {
     }
 
     fn aggregate_of_all(&mut self) -> String {
-        match self.rng.below(5) {
+        match self.rng.below(6) {
+            5 => {
+                let f = self.rng.pick(&["bool_and", "bool_or", "every"]);
+                format!("{f}({})", self.expression(Bool, 2))
+            }
             0 => "count(*)".into(),
             1 => {
                 let ty = self.rng.pick(&TYPES);

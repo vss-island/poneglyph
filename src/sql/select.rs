@@ -11,11 +11,11 @@ use bigdecimal::BigDecimal;
 use serde::{Deserialize, Serialize};
 use tokio::task::block_in_place;
 
-use super::bind::{Aggregate, AggregateKind};
+use super::bind::{Aggregate, AggregateKind, ListPlan};
 use super::catalog::{Relation, Table, TableIndex, place_of};
 use super::change::OwnRows;
 use super::error::{SqlError, code};
-use super::expr::{CompareOp, Expr, Row, add, divide};
+use super::expr::{CompareOp, Expr, Row, add, check_text_len, divide};
 use super::memory::{Meter, Reserved, size_of_values};
 use super::plan::{GroupPlan, Order, Select, SortKey};
 use super::value::{Type, Value, check_numeric, integer, out_of_range};
@@ -29,6 +29,7 @@ use crate::store::Direction;
 use crate::types::{RowKey, RowRange, ShardId};
 
 mod access;
+mod computed;
 mod dependent;
 mod operation;
 mod part;
@@ -99,9 +100,18 @@ pub(crate) async fn run_on_runtime(
     let read = |reading| {
         let mut select = select.clone();
         select.fill(params, now);
-        Ok(run_filled(db, select, None, None, own, reading)?.rows)
+        let memory = makes_lists(&select).then_some(&db.join_memory);
+        Ok(run_filled(db, select, None, memory, own, reading)?.rows)
     };
     block_in_place(|| try_readings(db, first, read))
+}
+
+/// Whether it keeps something of every row for `array_agg` or `string_agg`, which has to count as memory.
+fn makes_lists(select: &Select) -> bool {
+    let aggregates = select.grouping.iter().flat_map(|g| &g.aggregates);
+    aggregates
+        .into_iter()
+        .any(|aggregate| aggregate.listing.is_some())
 }
 
 enum Quick {
@@ -123,7 +133,7 @@ async fn run_quickly(
     let [Relation::Table(_)] = &select.tables[..] else {
         return Ok(Quick::NotTried);
     };
-    if !select.subqueries.is_empty() || !select.with.is_empty() {
+    if !select.subqueries.is_empty() || !select.with.is_empty() || makes_lists(select) {
         return Ok(Quick::NotTried);
     }
     if own.len() > MAX_QUICK_ROWS || own.bytes() > MAX_QUICK_BYTES {
@@ -587,6 +597,12 @@ pub(super) fn fetch(
             let reserved = memory.unwrap_or(&db.join_memory).reserve(0)?;
             let part = Part::new(&**select, needed, Some(reserved));
             return Ok(vec![window::run(db, windowed, part, own, reading)?]);
+        }
+        Relation::Computed(computed) => {
+            let reserved = memory.unwrap_or(&db.join_memory).reserve(0)?;
+            let mut part = Part::new(&**select, needed, Some(reserved));
+            computed::run(computed, &mut part)?;
+            return Ok(vec![part.finish()]);
         }
     };
 

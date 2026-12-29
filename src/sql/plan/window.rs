@@ -130,7 +130,7 @@ impl Select {
         let columns = of_calls.chain(of_rows).collect();
         let divides = |index: &usize| {
             // Equal numbers can look different, and a condition can tell.
-            needed.columns[*index].ty != Type::Numeric
+            !needed.columns[*index].ty.has_equal_forms()
                 && calls.iter().all(|c| c.window.partition.contains(index))
         };
         let divided_by = (0..needed.output.len()).filter(divides).collect();

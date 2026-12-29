@@ -50,8 +50,7 @@ pub(super) fn run(
         Some(grouping) => {
             grouping.keys.iter_mut().for_each(&mut need);
             let args = grouping.aggregates.iter_mut();
-            args.filter_map(|a: &mut Aggregate| a.arg.as_mut())
-                .for_each(need);
+            args.flat_map(Aggregate::exprs).for_each(need);
         }
         None => {
             select.output.iter_mut().for_each(&mut need);

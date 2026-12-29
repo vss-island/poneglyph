@@ -229,7 +229,6 @@ fn what_is_not_understood_is_refused() {
     for sql in [
         "SELECT id FROM items UNION BY NAME SELECT id FROM items",
         "(SELECT id FROM items FOR UPDATE) UNION SELECT 1",
-        "SELECT id FROM items UNION VALUES (1)",
         "SELECT id FROM items UNION SELECT 1 FETCH FIRST 1 ROW ONLY",
         "WITH RECURSIVE a AS (SELECT 1) SELECT 1",
         "WITH a AS (DELETE FROM items RETURNING id) SELECT id FROM a",
@@ -240,7 +239,6 @@ fn what_is_not_understood_is_refused() {
         "SELECT id FROM items QUALIFY rank() OVER () = 1",
         "SELECT id FROM ONLY items",
         "SELECT id FROM items GROUP BY ROLLUP (id)",
-        "SELECT sum(id ORDER BY id) FROM items",
         "SELECT min(id) WITHIN GROUP (ORDER BY id) FROM items",
         "SELECT rank() FILTER (WHERE true) OVER () FROM items",
         "SELECT count(DISTINCT id) OVER () FROM items",
@@ -251,7 +249,14 @@ fn what_is_not_understood_is_refused() {
         "SELECT id FROM LATERAL (SELECT 1 AS id) t",
         "SELECT id FROM items NATURAL JOIN sales",
         "SELECT 1 FROM items i (a)",
-        "VALUES (1)",
+        "VALUES (1) FETCH FIRST 1 ROW ONLY",
+        "SELECT ARRAY[ARRAY[1]]",
+        "SELECT (ARRAY[1, 2])[1:2]",
+        "SELECT unnest(ARRAY[id]) FROM items",
+        "SELECT id FROM items, unnest(ARRAY[items.id]) u",
+        "SELECT array_agg(id) OVER () FROM items",
+        "CREATE TABLE t (id int PRIMARY KEY, a int[])",
+        "ALTER TABLE items ADD a int[]",
         "INSERT INTO items SELECT id FROM items FOR UPDATE",
         "INSERT INTO items DEFAULT VALUES",
         "INSERT INTO items VALUES (1) ON CONFLICT ON CONSTRAINT items_pkey DO UPDATE SET stock = 1",
@@ -491,7 +496,7 @@ fn joins_keep_their_shape() {
         ),
         ("nope", code::NO_TABLE),
         ("pg_class", code::NO_TABLE),
-        ("generate_series(1, 2)", code::NO_FUNCTION),
+        ("generate_series(1)", code::NO_FUNCTION),
     ] {
         assert_eq!(
             refusal(&format!("SELECT 1 FROM {from}"), &shop).0,
@@ -854,6 +859,12 @@ fn a_result_has_at_most_as_many_columns_as_the_protocol_can_count() {
     assert!(stars(MAX_OUTPUT / 4).is_ok());
     assert_eq!(
         stars(MAX_OUTPUT / 4 + 1).unwrap_err().code,
+        code::TOO_MANY_COLUMNS
+    );
+    let values = |count| plan(&format!("VALUES ({})", vec!["1"; count].join(", ")), &shop);
+    assert!(values(MAX_OUTPUT).is_ok());
+    assert_eq!(
+        values(MAX_OUTPUT + 1).unwrap_err().code,
         code::TOO_MANY_COLUMNS
     );
 }

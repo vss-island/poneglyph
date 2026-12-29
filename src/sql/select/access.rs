@@ -146,7 +146,8 @@ pub(in crate::sql) fn can_look_up(
         Relation::Schema(_)
         | Relation::With(_)
         | Relation::Operation(_)
-        | Relation::Windowed(_) => false,
+        | Relation::Windowed(_)
+        | Relation::Computed(_) => false,
         Relation::Query(query) => columns.iter().any(|i| query.select.origin(*i).is_some()),
     }
 }

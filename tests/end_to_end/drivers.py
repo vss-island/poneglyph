@@ -62,6 +62,13 @@ def with_psycopg():
         for _ in range(10):
             row = connection.execute("SELECT s FROM a WHERE id = %s", (ROWS[0][0],)).fetchone()
             check(row, (ROWS[0][4],))
+        lists = [[1, None, -3], ["a", 'b, "c"', None, "NULL", ""], [ROWS[0][0], ROWS[1][0]]]
+        for binary in (False, True):
+            with connection.cursor(binary=binary) as cursor:
+                found = cursor.execute("SELECT %s::int[], %s::text[], %s::uuid[]", lists).fetchone()
+                check(list(found), lists)
+                found = cursor.execute("SELECT * FROM a WHERE id = ANY(%s)", (lists[2],))
+                check(by_id(found), sorted(ROWS[:2]))
         try:
             connection.execute(insert, ROWS[0])
             raise AssertionError("a duplicate was accepted")
@@ -92,6 +99,12 @@ async def with_asyncpg():
     statement = await connection.prepare("SELECT s, $1::numeric AS n FROM b WHERE id = $2")
     check([p.name for p in statement.get_parameters()], ["numeric", "uuid"])
     check([a.name for a in statement.get_attributes()], ["s", "n"])
+    # For arrays of other types, it first asks the system tables of Postgres about them.
+    ids = sorted(str(row[0]) for row in ROWS[:2])
+    query = "SELECT * FROM b WHERE id = ANY($1::text[]::uuid[])"
+    check(by_id(await connection.fetch(query, ids)), sorted(ROWS[:2]))
+    query = "SELECT array_agg(id::text ORDER BY id) FROM b WHERE id = ANY($1::text[]::uuid[])"
+    check(await connection.fetchval(query, ids), ids)
     await connection.close()
 
     # Many connections at once, on one row.
@@ -115,6 +128,8 @@ def with_pg8000():
     connection.commit()
     cursor.execute("SELECT * FROM c")
     check(by_id(cursor.fetchall()), sorted(ROWS))
+    cursor.execute("SELECT %s::int[], array_agg(s ORDER BY s) FROM c", ([1, 2],))
+    check(cursor.fetchone(), [[1, 2], sorted((r[4] for r in ROWS), key=lambda s: (s is None, s))])
     connection.close()
 
 

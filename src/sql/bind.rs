@@ -14,7 +14,7 @@ use sqlparser::ast::{
 use super::catalog::{Limit, Relation, Table};
 use super::error::{SqlError, code};
 use super::expr::{ArithOp, CompareOp, Expr, Function};
-use super::plan::{Select, Subquery, SubqueryKind, Tables, plan_subquery};
+use super::plan::{Select, SetFunction, Subquery, SubqueryKind, Tables, plan_subquery};
 use super::value::{Type, Value};
 
 mod window;
@@ -48,20 +48,38 @@ pub(crate) struct Aggregate {
     pub arg: Option<Expr>,
     /// Whether equal values count once.
     pub distinct: bool,
+    /// For a function that puts its values together.
+    pub listing: Option<ListPlan>,
     /// The type of the result.
     pub ty: Type,
 }
 
+/// What `array_agg` and `string_agg` need to know about each row besides the value.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ListPlan {
+    /// The order of the values. The two flags are whether it is descending, and whether nulls come first. With
+    /// DISTINCT, that is always the order of the value itself, and the expression means nothing.
+    pub order: Vec<(Expr, bool, bool)>,
+    /// What `string_agg` puts before the value, unless it is the first one.
+    pub delimiter: Option<Expr>,
+    /// Which rows count. The others have it in their argument, but here a null can count too.
+    pub filter: Option<Expr>,
+}
+
 impl Aggregate {
     fn is_identical(&self, other: &Self) -> bool {
-        let has_same_arg = match (&self.arg, &other.arg) {
-            (Some(a), Some(b)) => a.is_identical(b),
-            (a, b) => a.is_none() && b.is_none(),
-        };
-        self.kind == other.kind
-            && self.distinct == other.distinct
-            && self.ty == other.ty
-            && has_same_arg
+        let (mut a, mut b) = (self.clone(), other.clone());
+        // Equal ones have equally many expressions.
+        self == other && a.exprs().zip(b.exprs()).all(|(a, b)| a.is_identical(b))
+    }
+
+    /// Every expression that it computes for a row.
+    pub fn exprs(&mut self) -> impl Iterator<Item = &mut Expr> {
+        let of_list = self.listing.iter_mut().flat_map(|list| {
+            let order = list.order.iter_mut().map(|(e, _, _)| e);
+            order.chain(&mut list.delimiter).chain(&mut list.filter)
+        });
+        self.arg.iter_mut().chain(of_list)
     }
 }
 
@@ -72,6 +90,38 @@ pub(crate) enum AggregateKind {
     Min,
     Max,
     Avg,
+    /// `array_agg` and `string_agg`, see [`ListPlan`].
+    List,
+}
+
+/// The aggregate functions by their names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AggregateName {
+    Of(AggregateKind),
+    /// These two are the smallest and the largest value.
+    BoolAnd,
+    BoolOr,
+    ArrayAgg,
+    StringAgg,
+}
+
+impl AggregateName {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Of(kind) => match kind {
+                AggregateKind::Count => "count",
+                AggregateKind::Sum => "sum",
+                AggregateKind::Min => "min",
+                AggregateKind::Max => "max",
+                AggregateKind::Avg => "avg",
+                AggregateKind::List => unreachable!("it has two other names"),
+            },
+            Self::BoolAnd => "bool_and",
+            Self::BoolOr => "bool_or",
+            Self::ArrayAgg => "array_agg",
+            Self::StringAgg => "string_agg",
+        }
+    }
 }
 
 /// The rows after `GROUP BY`: first the keys, then the results of the aggregates.
@@ -236,18 +286,22 @@ pub(crate) fn split_name(name: &ObjectName) -> Result<(Option<String>, String), 
 }
 
 /// The names of the aggregate functions.
-pub(crate) fn aggregate_kind(name: &ObjectName) -> Option<AggregateKind> {
+pub(crate) fn aggregate_name(name: &ObjectName) -> Option<AggregateName> {
     Some(match function_name(name)?.as_str() {
-        "count" => AggregateKind::Count,
-        "sum" => AggregateKind::Sum,
-        "min" => AggregateKind::Min,
-        "max" => AggregateKind::Max,
-        "avg" => AggregateKind::Avg,
+        "count" => AggregateName::Of(AggregateKind::Count),
+        "sum" => AggregateName::Of(AggregateKind::Sum),
+        "min" => AggregateName::Of(AggregateKind::Min),
+        "max" => AggregateName::Of(AggregateKind::Max),
+        "avg" => AggregateName::Of(AggregateKind::Avg),
+        "bool_and" | "every" => AggregateName::BoolAnd,
+        "bool_or" => AggregateName::BoolOr,
+        "array_agg" => AggregateName::ArrayAgg,
+        "string_agg" => AggregateName::StringAgg,
         _ => return None,
     })
 }
 
-fn function_name(name: &ObjectName) -> Option<String> {
+pub(crate) fn function_name(name: &ObjectName) -> Option<String> {
     match split_name(name).ok()? {
         (None, name) => Some(name),
         (Some(schema), name) if schema == "pg_catalog" => Some(name),
@@ -391,9 +445,7 @@ impl<'a> Binder<'a> {
     /// Binds two expressions that are compared with each other.
     fn pair(&mut self, op: &str, a: Typed, b: Typed) -> Result<(Box<Expr>, Box<Expr>), SqlError> {
         if let (Some(x), Some(y)) = (a.ty, b.ty)
-            && x != y
-            && !(x.is_number() && y.is_number())
-            && !are_times(x, y)
+            && !are_comparable(x, y)
         {
             return Err(no_operator(op, Some(x), Some(y)));
         }
@@ -533,26 +585,24 @@ impl<'a> Binder<'a> {
                 any: false,
                 expr,
                 pattern,
-                escape_char: None,
+                escape_char,
             }
             | ast::Expr::ILike {
                 negated,
                 any: false,
                 expr,
                 pattern,
-                escape_char: None,
+                escape_char,
             } => {
-                let (text, pattern) = (self.bind(expr)?, self.bind(pattern)?);
-                if [text.ty, pattern.ty]
-                    .iter()
-                    .flatten()
-                    .any(|t| *t != Type::Text)
-                {
-                    return Err(no_operator("LIKE", text.ty, pattern.ty));
+                let (text, mut pattern) = self.pair_of_texts("LIKE", expr, pattern)?;
+                if let Some(escape) = escape_char {
+                    let escape = self.bind(escape)?;
+                    let args = vec![*pattern, self.convert(escape, Type::Text, false)?];
+                    pattern = Box::new(Expr::Call(Function::LikeEscape, args));
                 }
                 let like = Expr::Like {
-                    text: Box::new(self.convert(text, Type::Text, false)?),
-                    pattern: Box::new(self.convert(pattern, Type::Text, false)?),
+                    text,
+                    pattern,
                     ignore_case: matches!(ast, ast::Expr::ILike { .. }),
                 };
                 boolean(negate(like, *negated))
@@ -567,17 +617,80 @@ impl<'a> Binder<'a> {
                 if limit != Limit::None {
                     return Err(SqlError::unsupported(format!("a cast to {data_type}")));
                 }
+                let mut inner = &**expr;
+                while let ast::Expr::Nested(e) = inner {
+                    inner = e;
+                }
+                if let (ast::Expr::Array(array), Some(element)) = (inner, ty.element()) {
+                    // The items are converted, so there can be none, or some of different types.
+                    let items = array.elem.iter().map(|e| {
+                        let e = self.bind(e)?;
+                        self.cast(e, element)
+                    });
+                    let items = items.collect::<Result<_, _>>()?;
+                    return Ok(Typed::new(Expr::Array(items), ty));
+                }
+                let e = self.bind(expr)?;
+                Ok(Typed::new(self.cast(e, ty)?, ty))
+            }
+            // Text is sorted by its bytes, whatever the name for that is.
+            ast::Expr::Collate { expr, collation } => {
+                let is_known = matches!(
+                    function_name(collation).as_deref(),
+                    Some("default" | "C" | "POSIX" | "ucs_basic")
+                );
+                if !is_known {
+                    return Err(SqlError::unsupported(format!("the collation {collation}")));
+                }
                 let e = self.bind(expr)?;
                 match e.ty {
-                    None => Ok(Typed::new(self.give_type(e.expr, ty)?, ty)),
-                    Some(from) if Value::can_cast(from, ty) => {
-                        Ok(Typed::new(cast(e.expr, from, ty), ty))
-                    }
-                    Some(from) => {
-                        let message = format!("cannot cast type {from} to {ty}");
-                        Err(SqlError::new("42846", message))
+                    None | Some(Type::Text) => Ok(e),
+                    Some(ty) => {
+                        let message = format!("collations are not supported by type {ty}");
+                        Err(SqlError::new(code::TYPE_MISMATCH, message))
                     }
                 }
+            }
+            ast::Expr::Array(array) if array.named => {
+                if array.elem.is_empty() {
+                    let message = "cannot determine type of empty array";
+                    return Err(SqlError::new("42P18", message)
+                        .hint("Write a cast to its type, such as ARRAY[]::integer[]."));
+                }
+                let items = array.elem.iter().map(|e| self.bind(e));
+                let items = items.collect::<Result<_, _>>()?;
+                let (items, ty) = self.unify(items, "ARRAY")?;
+                Ok(Typed::new(Expr::Array(items), array_of(ty)?))
+            }
+            ast::Expr::AnyOp {
+                left,
+                compare_op,
+                right,
+                ..
+            } => self.bind_quantified(left, compare_op, right, false),
+            ast::Expr::AllOp {
+                left,
+                compare_op,
+                right,
+            } => self.bind_quantified(left, compare_op, right, true),
+            ast::Expr::CompoundFieldAccess { root, access_chain } => {
+                let [ast::AccessExpr::Subscript(ast::Subscript::Index { index })] =
+                    &access_chain[..]
+                else {
+                    return Err(SqlError::unsupported(format!("the expression {ast}")));
+                };
+                let array = self.bind(root)?;
+                let Some(element) = array.ty.and_then(Type::element) else {
+                    let ty = type_name(array.ty);
+                    let message = format!(
+                        "cannot subscript type {ty} because it does not support subscripting"
+                    );
+                    return Err(SqlError::new(code::TYPE_MISMATCH, message));
+                };
+                let index = self.bind(index)?;
+                let index = self.convert(index, Type::Int4, true)?;
+                let item = Expr::Call(Function::Item, vec![array.expr, index]);
+                Ok(Typed::new(item, element))
             }
             ast::Expr::Case {
                 operand,
@@ -647,23 +760,119 @@ impl<'a> Binder<'a> {
                 negated,
                 global: false,
             } => {
-                let value = self.bind(expr)?;
-                let (mut select, args) = self.plan_subquery(query)?;
-                let [column] = &select.columns[..] else {
-                    let message = match select.columns.len() {
-                        0 => "subquery has too few columns",
-                        _ => "subquery has too many columns",
-                    };
-                    return Err(SqlError::new(code::SYNTAX, message));
-                };
-                let column = Typed::new(select.output.remove(0), column.ty);
-                let (value, column) = self.pair("=", value, column)?;
-                select.output.push(*column);
-                let index = self.add_subquery(select, SubqueryKind::Set, args);
-                boolean(negate(Expr::InSubquery(value, index), *negated))
+                let found = self.bind_in_subquery(expr, query)?;
+                boolean(negate(found, *negated))
             }
             _ => Err(SqlError::unsupported(format!("the expression {ast}"))),
         }
+    }
+
+    fn bind_in_subquery(
+        &mut self,
+        value: &ast::Expr,
+        query: &ast::Query,
+    ) -> Result<Expr, SqlError> {
+        let value = self.bind(value)?;
+        let (mut select, args) = self.plan_subquery(query)?;
+        let ty = only_column(&select)?;
+        let column = Typed::new(select.output.remove(0), ty);
+        let (value, column) = self.pair("=", value, column)?;
+        select.output.push(*column);
+        let index = self.add_subquery(select, SubqueryKind::Set, args);
+        Ok(Expr::InSubquery(value, index))
+    }
+
+    /// `ARRAY(SELECT …)`. Returns an expression for the array, and the type of its items.
+    fn bind_array_of(&mut self, query: &ast::Query) -> Result<(Expr, Type), SqlError> {
+        let (select, args) = self.plan_subquery(query)?;
+        let ty = only_column(&select)?;
+        array_of(ty)?;
+        let index = self.add_subquery(select, SubqueryKind::Array, args);
+        Ok((Expr::Subquery(index), ty))
+    }
+
+    /// `value op ANY (…)` or `value op ALL (…)`, with an array or a query.
+    fn bind_quantified(
+        &mut self,
+        value: &ast::Expr,
+        op: &BinaryOperator,
+        array: &ast::Expr,
+        is_all: bool,
+    ) -> Result<Typed, SqlError> {
+        let Some(compare) = compare_op(op) else {
+            let what = if is_all { "ALL" } else { "ANY" };
+            return Err(SqlError::unsupported(format!("{op} {what}")));
+        };
+        if let ast::Expr::Subquery(query) = array
+            && let (CompareOp::Equal, false) | (CompareOp::NotEqual, true) = (compare, is_all)
+        {
+            let found = self.bind_in_subquery(value, query)?;
+            let found = if is_all {
+                Expr::Not(Box::new(found))
+            } else {
+                found
+            };
+            return Ok(Typed::new(found, Type::Bool));
+        }
+        let value = self.bind(value)?;
+        let (array, element) = match array {
+            ast::Expr::Subquery(query) => self.bind_array_of(query)?,
+            array => {
+                let array = self.bind(array)?;
+                let ty = match array.ty {
+                    // It gets the type that fits the value.
+                    None => array_of(value.ty.unwrap_or(Type::Text))?,
+                    Some(ty) => ty,
+                };
+                let Some(element) = ty.element() else {
+                    let message = "op ANY/ALL (array) requires array on right side";
+                    return Err(SqlError::new(code::WRONG_OBJECT, message));
+                };
+                (self.convert(array, ty, false)?, element)
+            }
+        };
+        let (a, b) = (value.ty.unwrap_or(element), element);
+        if !are_comparable(a, b) {
+            return Err(no_operator(&op.to_string(), Some(a), Some(b)));
+        }
+        let ty = Self::common_type([Some(a), Some(b)], "=")?;
+        let quantified = Expr::Quantified {
+            op: compare,
+            is_all,
+            value: Box::new(self.convert(value, ty, false)?),
+            array: Box::new(cast(array, array_of(element)?, array_of(ty)?)),
+        };
+        Ok(Typed::new(quantified, Type::Bool))
+    }
+
+    /// Converts to a type as a cast does.
+    fn cast(&mut self, e: Typed, to: Type) -> Result<Expr, SqlError> {
+        match e.ty {
+            None => self.give_type(e.expr, to),
+            Some(from) if Value::can_cast(from, to) => Ok(cast(e.expr, from, to)),
+            Some(from) => {
+                let message = format!("cannot cast type {from} to {to}");
+                Err(SqlError::new("42846", message))
+            }
+        }
+    }
+
+    /// Binds a text and the pattern that it is compared with.
+    fn pair_of_texts(
+        &mut self,
+        op: &str,
+        text: &ast::Expr,
+        pattern: &ast::Expr,
+    ) -> Result<(Box<Expr>, Box<Expr>), SqlError> {
+        let (text, pattern) = (self.bind(text)?, self.bind(pattern)?);
+        let mut types = [text.ty, pattern.ty].into_iter().flatten();
+        if types.any(|ty| ty != Type::Text) {
+            return Err(no_operator(op, text.ty, pattern.ty));
+        }
+        Ok((
+            Box::new(self.convert(text, Type::Text, false)?),
+            Box::new(self.convert(pattern, Type::Text, false)?),
+        ))
     }
 
     /// Also returns what the query needs from the rows around it.
@@ -872,27 +1081,41 @@ impl<'a> Binder<'a> {
         op: &BinaryOperator,
         right: &ast::Expr,
     ) -> Result<Typed, SqlError> {
-        let compare = match op {
+        let name = op.to_string();
+        match op {
             BinaryOperator::And | BinaryOperator::Or => {
-                let clause = op.to_string();
-                let a = Box::new(self.bind_condition(left, &clause)?);
-                let b = Box::new(self.bind_condition(right, &clause)?);
+                let a = Box::new(self.bind_condition(left, &name)?);
+                let b = Box::new(self.bind_condition(right, &name)?);
                 let expr = match op {
                     BinaryOperator::And => Expr::And(a, b),
                     _ => Expr::Or(a, b),
                 };
                 return Ok(Typed::new(expr, Type::Bool));
             }
-            BinaryOperator::Eq => Some(CompareOp::Equal),
-            BinaryOperator::NotEq => Some(CompareOp::NotEqual),
-            BinaryOperator::Lt => Some(CompareOp::Less),
-            BinaryOperator::LtEq => Some(CompareOp::LessOrEqual),
-            BinaryOperator::Gt => Some(CompareOp::Greater),
-            BinaryOperator::GtEq => Some(CompareOp::GreaterOrEqual),
-            _ => None,
-        };
-        let name = op.to_string();
-        if let Some(compare) = compare {
+            BinaryOperator::PGCustomBinaryOperator(names) => {
+                let op = named_operator(names);
+                let op = op.ok_or_else(|| SqlError::unsupported(format!("the operator {name}")))?;
+                return self.bind_binary(left, &op, right);
+            }
+            BinaryOperator::PGRegexMatch
+            | BinaryOperator::PGRegexIMatch
+            | BinaryOperator::PGRegexNotMatch
+            | BinaryOperator::PGRegexNotIMatch => {
+                let (text, pattern) = self.pair_of_texts(&name, left, right)?;
+                let matches = Expr::Matches {
+                    text,
+                    pattern,
+                    ignore_case: name.ends_with('*'),
+                };
+                let matches = match name.starts_with('!') {
+                    true => Expr::Not(Box::new(matches)),
+                    false => matches,
+                };
+                return Ok(Typed::new(matches, Type::Bool));
+            }
+            _ => {}
+        }
+        if let Some(compare) = compare_op(op) {
             let (a, b) = (self.bind(left)?, self.bind(right)?);
             let (a, b) = self.pair(&name, a, b)?;
             return Ok(Typed::new(Expr::Compare(compare, a, b), Type::Bool));
@@ -905,6 +1128,9 @@ impl<'a> Binder<'a> {
             BinaryOperator::Modulo => ArithOp::Modulo,
             BinaryOperator::StringConcat => {
                 let (a, b) = (self.bind(left)?, self.bind(right)?);
+                if let Some(array) = self.concat_arrays(&name, &a, &b)? {
+                    return Ok(array);
+                }
                 if ![a.ty, b.ty]
                     .iter()
                     .any(|t| t.is_none_or(|t| t == Type::Text))
@@ -921,6 +1147,27 @@ impl<'a> Binder<'a> {
         };
         let (a, b) = (self.bind(left)?, self.bind(right)?);
         self.arith(arith, &name, a, b)
+    }
+
+    /// `||` if one side is an array. The other one can be an array or an item.
+    fn concat_arrays(&mut self, op: &str, a: &Typed, b: &Typed) -> Result<Option<Typed>, SqlError> {
+        let elements = [a, b].map(|e| e.ty.and_then(Type::element));
+        let Some(element) = elements[0].or(elements[1]) else {
+            return Ok(None);
+        };
+        let ty = array_of(element)?;
+        let side = |binder: &mut Self, e: &Typed| match e.ty {
+            // Like in Postgres, a literal is the text form of an array.
+            None => binder.convert(e.clone(), ty, false),
+            Some(own) if own == ty => Ok(e.expr.clone()),
+            Some(own) if own == element => Ok(Expr::Array(vec![e.expr.clone()])),
+            Some(_) => Err(no_operator(op, a.ty, b.ty)),
+        };
+        let args = vec![side(self, a)?, side(self, b)?];
+        Ok(Some(Typed::new(
+            Expr::Call(Function::ArrayConcat, args),
+            ty,
+        )))
     }
 
     fn arith(&mut self, op: ArithOp, name: &str, a: Typed, b: Typed) -> Result<Typed, SqlError> {
@@ -988,11 +1235,23 @@ impl<'a> Binder<'a> {
             && function.null_treatment.is_none()
             && !function.uses_odbc_syntax
             && matches!(function.parameters, FunctionArguments::None);
-        let (args, distinct) = match &function.args {
-            FunctionArguments::None => (&[][..], false),
-            FunctionArguments::List(list) if list.clauses.is_empty() => {
+        let (args, distinct, order) = match &function.args {
+            FunctionArguments::None => (&[][..], false, &[][..]),
+            FunctionArguments::List(list) => {
                 let distinct = list.duplicate_treatment == Some(ast::DuplicateTreatment::Distinct);
-                (&list.args[..], distinct)
+                let order = match &list.clauses[..] {
+                    [] => &[][..],
+                    [ast::FunctionArgumentClause::OrderBy(order)] => order,
+                    _ => return Err(SqlError::unsupported(format!("the call {function}"))),
+                };
+                (&list.args[..], distinct, order)
+            }
+            // `ARRAY(SELECT …)` is no function, but the parser takes it for one.
+            FunctionArguments::Subquery(query)
+                if plain && function.name.to_string().eq_ignore_ascii_case("array") =>
+            {
+                let (array, element) = self.bind_array_of(query)?;
+                return Ok(Typed::new(array, array_of(element)?));
             }
             _ => return Err(SqlError::unsupported(format!("the call {function}"))),
         };
@@ -1000,15 +1259,22 @@ impl<'a> Binder<'a> {
             return Err(SqlError::unsupported(format!("the call {function}")));
         }
         let filter = function.filter.as_deref();
+        let call = AggregateCall {
+            args,
+            distinct,
+            order,
+            filter,
+        };
         if let Some(over) = &function.over {
-            return self.bind_window_function(function, over, args, distinct);
+            return self.bind_window_function(function, over, call);
         }
-        if let Some(kind) = aggregate_kind(&function.name) {
-            return self.bind_aggregate(kind, args, distinct, filter);
+        if let Some(name) = aggregate_name(&function.name) {
+            return self.bind_aggregate(name, call);
         }
-        let only_for_aggregates = match (distinct, filter) {
-            (true, _) => Some("DISTINCT"),
-            (_, Some(_)) => Some("FILTER"),
+        let only_for_aggregates = match (distinct, filter, order) {
+            (true, _, _) => Some("DISTINCT"),
+            (_, Some(_), _) => Some("FILTER"),
+            (_, _, [_, ..]) => Some("ORDER BY"),
             _ => None,
         };
         if let Some(what) = only_for_aggregates {
@@ -1024,6 +1290,9 @@ impl<'a> Binder<'a> {
             bound.push(self.bind(e)?);
         }
         let name = function_name(&function.name).unwrap_or_default();
+        if let Some(call) = self.bind_array_function(&name, &bound)? {
+            return Ok(call);
+        }
         let count = bound.len();
         let types: Vec<_> = bound.iter().map(|e| type_name(e.ty)).collect();
         let no_function = || {
@@ -1077,6 +1346,10 @@ impl<'a> Binder<'a> {
             ("current_user" | "session_user" | "user", 0) => text(super::USER),
             // There are no such locks. Connection pools call this before they use a connection again.
             ("pg_advisory_unlock_all", 0) => text(""),
+            (name, _) if set_function(name).is_some() => Err(SqlError::unsupported(format!(
+                "{name}, which returns rows, in an expression"
+            ))
+            .hint("Use it in FROM.")),
             (name, _) if window::is_window_function(name) => {
                 let message = format!("window function {name} requires an OVER clause");
                 Err(SqlError::new(code::WRONG_OBJECT, message))
@@ -1085,27 +1358,129 @@ impl<'a> Binder<'a> {
         }
     }
 
-    /// Whether an expression has columns, but only of queries around this one. An aggregate of it belongs to
-    /// one of those.
-    fn is_of_rows_around(&self, e: &Expr) -> bool {
+    /// Resolves a function that takes an array. `None` if it isn't one, or doesn't take these.
+    fn bind_array_function(
+        &mut self,
+        name: &str,
+        args: &[Typed],
+    ) -> Result<Option<Typed>, SqlError> {
+        let (function, types, result) = match (name, args.len()) {
+            ("cardinality", 1) => (Function::Cardinality, &[][..], Type::Int4),
+            // All arrays are numbered from 1, so the last number is the length.
+            ("array_length" | "array_upper", 2) => {
+                (Function::ArrayLength, &[Type::Int4][..], Type::Int4)
+            }
+            ("array_lower", 2) => (Function::ArrayLower, &[Type::Int4][..], Type::Int4),
+            ("array_to_string", 2 | 3) => {
+                let types = &[Type::Text, Type::Text][..args.len() - 1];
+                (Function::ArrayToText, types, Type::Text)
+            }
+            ("array_append" | "array_prepend" | "array_cat", 2) => {
+                let (array, item) = match name {
+                    "array_prepend" => (&args[1], &args[0]),
+                    _ => (&args[0], &args[1]),
+                };
+                let of_item = match name {
+                    "array_cat" => item.ty.and_then(Type::element),
+                    _ => item.ty,
+                };
+                let element = match array.ty {
+                    Some(ty) => ty.element(),
+                    None => of_item,
+                };
+                let Some(element) = element else {
+                    return Ok(None);
+                };
+                let ty = array_of(element)?;
+                let wanted = if name == "array_cat" { ty } else { element };
+                if item.ty.is_some_and(|ty| ty != wanted) {
+                    return Ok(None);
+                }
+                let mut more = self.convert(item.clone(), wanted, false)?;
+                if name != "array_cat" {
+                    more = Expr::Array(vec![more]);
+                }
+                let mut args = vec![self.convert(array.clone(), ty, false)?, more];
+                if name == "array_prepend" {
+                    args.reverse();
+                }
+                let call = Expr::Call(Function::ArrayConcat, args);
+                return Ok(Some(Typed::new(call, ty)));
+            }
+            _ => return Ok(None),
+        };
+        if args[0].ty.and_then(Type::element).is_none() {
+            return Ok(None);
+        }
+        let mut converted = vec![args[0].expr.clone()];
+        for (arg, ty) in args[1..].iter().zip(types) {
+            if arg.ty.is_some_and(|own| own != *ty && own != Type::Int2) {
+                return Ok(None);
+            }
+            converted.push(self.convert(arg.clone(), *ty, false)?);
+        }
+        Ok(Some(Typed::new(Expr::Call(function, converted), result)))
+    }
+
+    /// Checks the arguments of a function that returns rows. Also returns the types of its columns.
+    pub fn bind_set_function(
+        &mut self,
+        name: &str,
+        function: SetFunction,
+        mut args: Vec<Typed>,
+    ) -> Result<(Vec<Expr>, Vec<Type>), SqlError> {
+        let types: Vec<_> = args.iter().map(|e| e.ty).collect();
+        let no_function = || {
+            let types: Vec<_> = types.iter().map(|ty| type_name(*ty)).collect();
+            let message = format!("function {name}({}) does not exist", types.join(", "));
+            SqlError::new(code::NO_FUNCTION, message)
+        };
+        match function {
+            SetFunction::Series => {
+                if args.len() == 2 {
+                    args.push(Typed::new(Expr::Const(Value::Int(1)), Type::Int4));
+                }
+                let is_known = |ty: &Type| ty.is_integer();
+                if args.len() != 3 || !types.iter().flatten().all(is_known) {
+                    return Err(no_function());
+                }
+                let ty = match types.contains(&Some(Type::Int8)) {
+                    true => Type::Int8,
+                    false => Type::Int4,
+                };
+                let args = args.into_iter().map(|e| self.convert(e, ty, false));
+                Ok((args.collect::<Result<_, _>>()?, vec![ty]))
+            }
+            SetFunction::Unnest => {
+                let elements = types.iter().map(|ty| ty.and_then(Type::element));
+                let elements = elements.collect::<Option<Vec<_>>>();
+                let elements = elements.filter(|list| !list.is_empty());
+                let elements = elements.ok_or_else(no_function)?;
+                Ok((args.into_iter().map(|e| e.expr).collect(), elements))
+            }
+        }
+    }
+
+    /// Whether an aggregate has columns, but only of queries around this one. Then it belongs to one of those.
+    fn is_of_rows_around(&self, aggregate: &mut Aggregate) -> bool {
         let (mut has_own, mut has_outer) = (false, false);
         let mut look = |e: &Expr| {
             has_own |= !e.columns().is_empty();
             has_outer |= e.has(|e| matches!(e, Expr::Outer(_)));
         };
-        look(e);
-        for index in e.subqueries() {
-            self.subqueries[index].args.iter().for_each(&mut look);
+        for e in aggregate.exprs() {
+            look(e);
+            for index in e.subqueries() {
+                self.subqueries[index].args.iter().for_each(&mut look);
+            }
         }
         has_outer && !has_own
     }
 
     fn bind_aggregate(
         &mut self,
-        kind: AggregateKind,
-        args: &[FunctionArg],
-        distinct: bool,
-        filter: Option<&ast::Expr>,
+        name: AggregateName,
+        call: AggregateCall,
     ) -> Result<Typed, SqlError> {
         // Inside the call, names mean rows again.
         let Some(mut grouping) = self.grouping.take() else {
@@ -1113,19 +1488,17 @@ impl<'a> Binder<'a> {
             return Err(SqlError::new(code::GROUPING, message));
         };
         let windows = self.windows.take();
-        let aggregate = self.aggregate_of(kind, args, distinct, filter);
+        let aggregate = self.aggregate_of(name, call);
         self.windows = windows;
         let aggregate = aggregate.map_err(|e| match &*e.code {
-            code::WINDOWING if filter.is_none() => {
+            code::WINDOWING if call.filter.is_none() => {
                 let message = "aggregate function calls cannot contain window function calls";
                 SqlError::new(code::GROUPING, message)
             }
             _ => e,
         });
-        let aggregate = aggregate.and_then(|(aggregate, _)| {
-            if let Some(e) = &aggregate.arg
-                && self.is_of_rows_around(e)
-            {
+        let aggregate = aggregate.and_then(|(mut aggregate, _)| {
+            if self.is_of_rows_around(&mut aggregate) {
                 return Err(SqlError::unsupported(
                     "an aggregate function of the rows of the query around it",
                 ));
@@ -1152,11 +1525,30 @@ impl<'a> Binder<'a> {
     /// of its argument.
     fn aggregate_of(
         &mut self,
-        kind: AggregateKind,
-        args: &[FunctionArg],
-        distinct: bool,
-        filter: Option<&ast::Expr>,
+        name: AggregateName,
+        call: AggregateCall,
     ) -> Result<(Aggregate, Option<Type>), SqlError> {
+        let AggregateCall {
+            args,
+            distinct,
+            order,
+            filter,
+        } = call;
+        let kind = match name {
+            AggregateName::Of(kind) => kind,
+            AggregateName::BoolAnd => AggregateKind::Min,
+            AggregateName::BoolOr => AggregateKind::Max,
+            AggregateName::ArrayAgg | AggregateName::StringAgg => {
+                let aggregate = self.list_of(name, call)?;
+                return Ok((aggregate, None));
+            }
+        };
+        let is_of_bools = matches!(name, AggregateName::BoolAnd | AggregateName::BoolOr);
+        // It doesn't change these, but there may be a mistake in it.
+        for o in order {
+            self.bind_output(&o.expr)?;
+            order_options(o)?;
+        }
         let arg = match args {
             [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]
                 if kind == AggregateKind::Count && !distinct =>
@@ -1169,7 +1561,14 @@ impl<'a> Binder<'a> {
                     "DISTINCT needs an expression, not *",
                 ));
             }
-            [FunctionArg::Unnamed(FunctionArgExpr::Expr(e))] => Some(self.bind_output(e)?),
+            [FunctionArg::Unnamed(FunctionArgExpr::Expr(e))] => {
+                let e = self.bind(e)?;
+                let ty = e.ty.unwrap_or(match is_of_bools {
+                    true => Type::Bool,
+                    false => Type::Text,
+                });
+                Some((self.convert(e, ty, false)?, ty))
+            }
             _ => {
                 let message = "an aggregate function takes one argument";
                 return Err(SqlError::new(code::NO_FUNCTION, message));
@@ -1177,15 +1576,14 @@ impl<'a> Binder<'a> {
         };
         let arg_ty = arg.as_ref().map(|(_, ty)| *ty);
         let ty = match (kind, arg_ty) {
+            _ if is_of_bools && arg_ty != Some(Type::Bool) => {
+                return Err(no_aggregate(name, &[arg_ty]));
+            }
             (AggregateKind::Count, _) => Type::Int8,
             (AggregateKind::Sum, Some(Type::Int2 | Type::Int4)) => Type::Int8,
             (AggregateKind::Sum | AggregateKind::Avg, Some(ty)) if ty.is_number() => Type::Numeric,
             (AggregateKind::Min | AggregateKind::Max, Some(ty)) => ty,
-            _ => {
-                let name = format!("{kind:?}").to_lowercase();
-                let message = format!("function {name}({}) does not exist", type_name(arg_ty));
-                return Err(SqlError::new(code::NO_FUNCTION, message));
-            }
+            _ => return Err(no_aggregate(name, &[arg_ty])),
         };
         let is_best = matches!(kind, AggregateKind::Min | AggregateKind::Max);
         let (mut arg, mut arg_ty) = match arg {
@@ -1207,10 +1605,99 @@ impl<'a> Binder<'a> {
             kind,
             arg,
             distinct: distinct && !is_best, // Equal values don't matter for these.
+            listing: None,
             ty,
         };
         Ok((aggregate, arg_ty))
     }
+
+    /// Resolves `array_agg` or `string_agg`.
+    fn list_of(&mut self, name: AggregateName, call: AggregateCall) -> Result<Aggregate, SqlError> {
+        let mut args = Vec::new();
+        for arg in call.args {
+            let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = arg else {
+                return Err(no_aggregate(name, &[]));
+            };
+            args.push(self.bind(e)?);
+        }
+        let types: Vec<_> = args.iter().map(|e| e.ty).collect();
+        let (arg, delimiter, ty) = match (name, &mut args[..]) {
+            (AggregateName::ArrayAgg, [value]) => {
+                let ty = value.ty.unwrap_or(Type::Text);
+                (self.convert(value.clone(), ty, false)?, None, array_of(ty)?)
+            }
+            (AggregateName::StringAgg, [value, delimiter])
+                if types.iter().flatten().all(|ty| *ty == Type::Text) =>
+            {
+                let value = self.convert(value.clone(), Type::Text, false)?;
+                let delimiter = self.convert(delimiter.clone(), Type::Text, false)?;
+                (value, Some(delimiter), Type::Text)
+            }
+            _ => return Err(no_aggregate(name, &types)),
+        };
+        let mut order = Vec::new();
+        for o in call.order {
+            let (descending, nulls_first) = order_options(o)?;
+            if call.distinct {
+                // Compared as text first, because a subquery is not identical to another one.
+                let first = FunctionArg::Unnamed(FunctionArgExpr::Expr(o.expr.clone()));
+                let is_value =
+                    call.args[0] == first || self.bind_output(&o.expr)?.0.is_identical(&arg);
+                if is_value {
+                    order.push((Expr::Const(Value::Null), descending, nulls_first));
+                    continue;
+                }
+                let message = "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list";
+                return Err(SqlError::new(code::BAD_REFERENCE, message));
+            }
+            let (e, _) = self.bind_output(&o.expr)?;
+            order.push((e, descending, nulls_first));
+        }
+        if call.distinct && order.is_empty() {
+            order.push((Expr::Const(Value::Null), false, false));
+        }
+        let filter = call.filter;
+        let filter = filter.map(|e| self.bind_condition(e, "FILTER"));
+        Ok(Aggregate {
+            kind: AggregateKind::List,
+            arg: Some(arg),
+            distinct: call.distinct,
+            listing: Some(ListPlan {
+                order,
+                delimiter,
+                filter: filter.transpose()?,
+            }),
+            ty,
+        })
+    }
+}
+
+/// What stands in a call of an aggregate function, and behind it.
+#[derive(Clone, Copy)]
+struct AggregateCall<'a> {
+    args: &'a [FunctionArg],
+    distinct: bool,
+    order: &'a [ast::OrderByExpr],
+    filter: Option<&'a ast::Expr>,
+}
+
+fn no_aggregate(name: AggregateName, types: &[Option<Type>]) -> SqlError {
+    let types: Vec<_> = types.iter().map(|ty| type_name(*ty)).collect();
+    let message = format!(
+        "function {}({}) does not exist",
+        name.name(),
+        types.join(", ")
+    );
+    SqlError::new(code::NO_FUNCTION, message)
+}
+
+/// The functions that return rows, by their names.
+pub(crate) fn set_function(name: &str) -> Option<SetFunction> {
+    Some(match name {
+        "generate_series" => SetFunction::Series,
+        "unnest" => SetFunction::Unnest,
+        _ => return None,
+    })
 }
 
 /// Finds a table by the name in front of a column.
@@ -1264,10 +1751,81 @@ fn are_times(a: Type, b: Type) -> bool {
     )
 }
 
+/// Whether values of these types can be compared with each other.
+fn are_comparable(a: Type, b: Type) -> bool {
+    a == b || a.is_number() && b.is_number() || are_times(a, b)
+}
+
+/// The type of arrays with items of this type.
+fn array_of(ty: Type) -> Result<Type, SqlError> {
+    let array = ty.array();
+    array.ok_or_else(|| SqlError::unsupported("an array with more than one dimension"))
+}
+
+/// The type of the only column of a subquery.
+fn only_column(select: &Select) -> Result<Type, SqlError> {
+    let message = match &select.columns[..] {
+        [column] => return Ok(column.ty),
+        [] => "subquery has too few columns",
+        _ => "subquery has too many columns",
+    };
+    Err(SqlError::new(code::SYNTAX, message))
+}
+
+fn compare_op(op: &BinaryOperator) -> Option<CompareOp> {
+    Some(match op {
+        BinaryOperator::Eq => CompareOp::Equal,
+        BinaryOperator::NotEq => CompareOp::NotEqual,
+        BinaryOperator::Lt => CompareOp::Less,
+        BinaryOperator::LtEq => CompareOp::LessOrEqual,
+        BinaryOperator::Gt => CompareOp::Greater,
+        BinaryOperator::GtEq => CompareOp::GreaterOrEqual,
+        _ => return None,
+    })
+}
+
+/// The operator that `OPERATOR(pg_catalog.~)` means. `None` if it isn't one of those that can be written so.
+fn named_operator(names: &[String]) -> Option<BinaryOperator> {
+    let name = match names {
+        [name] => name,
+        [schema, name] if schema == "pg_catalog" => name,
+        _ => return None,
+    };
+    Some(match name.as_str() {
+        "=" => BinaryOperator::Eq,
+        "<>" | "!=" => BinaryOperator::NotEq,
+        "<" => BinaryOperator::Lt,
+        "<=" => BinaryOperator::LtEq,
+        ">" => BinaryOperator::Gt,
+        ">=" => BinaryOperator::GtEq,
+        "+" => BinaryOperator::Plus,
+        "-" => BinaryOperator::Minus,
+        "*" => BinaryOperator::Multiply,
+        "/" => BinaryOperator::Divide,
+        "%" => BinaryOperator::Modulo,
+        "||" => BinaryOperator::StringConcat,
+        "~" => BinaryOperator::PGRegexMatch,
+        "~*" => BinaryOperator::PGRegexIMatch,
+        "!~" => BinaryOperator::PGRegexNotMatch,
+        "!~*" => BinaryOperator::PGRegexNotIMatch,
+        _ => return None,
+    })
+}
+
 fn no_operator(op: &str, a: Option<Type>, b: Option<Type>) -> SqlError {
     let (a, b) = (type_name(a), type_name(b));
     let message = format!("operator does not exist: {a} {op} {b}");
     SqlError::new(code::NO_FUNCTION, message)
+}
+
+/// The type of a new column of a table.
+pub(crate) fn stored_type(ty: &DataType) -> Result<(Type, Limit), SqlError> {
+    let (known, limit) = column_type(ty)?;
+    if known.element().is_some() {
+        return Err(SqlError::unsupported(format!("a column of type {ty}"))
+            .hint("Put the items in the rows of another table."));
+    }
+    Ok((known, limit))
 }
 
 /// The type that a type name in SQL stands for.
@@ -1314,6 +1872,22 @@ pub(crate) fn column_type(ty: &DataType) -> Result<(Type, Limit), SqlError> {
             (Type::Timestamptz, Limit::None)
         }
         DataType::Date => (Type::Date, Limit::None),
+        DataType::Array(ast::ArrayElemTypeDef::SquareBracket(element, _)) => {
+            let (element, limit) = column_type(element)?;
+            if limit != Limit::None {
+                return Err(SqlError::unsupported(format!("type {ty}")));
+            }
+            (array_of(element)?, Limit::None)
+        }
+        // `pg_catalog.int4` and the like.
+        DataType::Custom(name, modifiers)
+            if modifiers.is_empty()
+                && matches!(split_name(name), Ok((Some(schema), _)) if schema == "pg_catalog") =>
+        {
+            let known = function_name(name).and_then(|name| catalog_type(&name));
+            let known = known.ok_or_else(|| SqlError::unsupported(format!("type {ty}")))?;
+            (known, Limit::None)
+        }
         DataType::Real
         | DataType::Float(_)
         | DataType::Float4
@@ -1333,6 +1907,22 @@ pub(crate) fn column_type(ty: &DataType) -> Result<(Type, Limit), SqlError> {
                  timestamptz and date.",
             ));
         }
+    })
+}
+
+/// The types by the names that they have in `pg_catalog`.
+fn catalog_type(name: &str) -> Option<Type> {
+    Some(match name {
+        "bool" => Type::Bool,
+        "int2" => Type::Int2,
+        "int4" => Type::Int4,
+        "int8" => Type::Int8,
+        "numeric" => Type::Numeric,
+        "text" | "varchar" | "name" => Type::Text,
+        "uuid" => Type::Uuid,
+        "timestamptz" => Type::Timestamptz,
+        "date" => Type::Date,
+        _ => return None,
     })
 }
 
