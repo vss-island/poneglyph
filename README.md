@@ -281,7 +281,7 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
   - The disk space of the stores is freed soon after that, but the logs keep everything. So a table that was dropped by
     mistake is still in a backup, even in one that was made later: restore it to the time before.
   - Inside `BEGIN`, a new table can take the place of the old one with the same name. A table can't be dropped by the
-    transaction that has created it.
+    transaction that has created it, or that has created an index or a foreign key for it.
   - `CASCADE` can't drop a table that others refer to, unless these are dropped by the same statement.
 - **`ON CONFLICT (…) DO UPDATE`** adds to a total, or makes it if it isn't there. Many transactions can do this
   with the same total at once, and none of them has to try again:

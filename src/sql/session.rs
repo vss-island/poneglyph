@@ -1202,6 +1202,16 @@ impl Open {
         if numbers.is_empty() {
             return Ok(false);
         }
+        // The catalog doesn't have what this transaction makes, and no shard would notice.
+        for write in &self.writes.writes {
+            if let Write::CreateTable { name, needs, .. } = write
+                && needs.iter().any(|number| numbers.contains(number))
+            {
+                let what =
+                    format!("dropping what \"{name}\" needs in the transaction that creates it");
+                return Err(SqlError::unsupported(what).hint("Drop it after the COMMIT."));
+            }
+        }
         static VIEWS: AtomicU64 = AtomicU64::new(1);
         self.view = VIEWS.fetch_add(1, Ordering::Relaxed);
         self.own.drop_tables(numbers.iter().copied());
