@@ -606,7 +606,10 @@ impl<'a> Binder<'a> {
                 let value = self.bind(expr)?;
                 let mut select = self.plan_subquery(query)?;
                 let [column] = &select.columns[..] else {
-                    let message = "subquery has too many columns";
+                    let message = match select.columns.len() {
+                        0 => "subquery has too few columns",
+                        _ => "subquery has too many columns",
+                    };
                     return Err(SqlError::new(code::SYNTAX, message));
                 };
                 let column = Typed::new(select.output.remove(0), column.ty);

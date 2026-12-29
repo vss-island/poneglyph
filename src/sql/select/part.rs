@@ -74,8 +74,7 @@ impl<S: Deref<Target = Select>> Part<S> {
             return Ok(Progress::More);
         }
         if let Some(grouping) = &self.select.grouping {
-            let key = grouping.keys.iter().map(|e| e.eval(row));
-            let key = key.collect::<Result<Vec<_>, _>>()?;
+            let key = compute(&grouping.keys, row)?;
             let totals = match self.groups.entry(key) {
                 Entry::Occupied(e) => e.into_mut(),
                 Entry::Vacant(e) => {
@@ -192,9 +191,27 @@ impl PartResult {
     }
 }
 
+/// The most bytes of text in a computed row. A short query can name a long text in many columns.
+const MAX_ROW: usize = 256 << 20;
+
+fn compute(exprs: &[Expr], row: Row) -> Result<Vec<Value>, SqlError> {
+    let mut size = 0;
+    let values = exprs.iter().map(|e| {
+        let value = e.eval(row)?;
+        if let Value::Text(text) = &value {
+            size += text.len();
+        }
+        if size > MAX_ROW {
+            let message = format!("a row can't have more than {} MiB", MAX_ROW >> 20);
+            return Err(SqlError::new(code::TOO_LARGE, message));
+        }
+        Ok(value)
+    });
+    values.collect()
+}
+
 fn sortable(select: &Select, row: Row) -> Result<Sortable, SqlError> {
-    let output = select.output.iter().map(|e| e.eval(row));
-    let output: Result<Vec<_>, _> = output.collect();
+    let output = compute(&select.output, row);
     let order = select.order.iter().map(|o| match (&o.by, &output) {
         (SortKey::Expr(e), _) => e.eval(row),
         (SortKey::Output(index), Ok(output)) => Ok(output[*index].clone()),

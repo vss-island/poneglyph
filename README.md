@@ -457,6 +457,7 @@ on the node that got the query. If the conditions name the columns that decide t
   joins and subqueries that run on a node can use about 1 GiB together, and one that needs more is refused. A join needs
   all nodes, even if its rows are on one.
 - Text is sorted by its bytes.
+- `||` makes texts of up to 16 MiB, and a row that a query computes can have up to 256 MiB of text.
 - Several statements in one message are one transaction, as in Postgres, except that a
   `CREATE TABLE`, `CREATE INDEX`, `ALTER TABLE`, `DROP TABLE` or `DROP INDEX` at the start takes effect at once, and stays if a
   later one fails. With `BEGIN` it doesn't. Statements that a driver sends in a pipeline

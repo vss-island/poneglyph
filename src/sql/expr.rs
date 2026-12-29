@@ -12,6 +12,10 @@ use super::error::{SqlError, code};
 use super::select::subquery::{Answer, Answers, ValueSet};
 use super::value::{MAX_SCALE, Type, Value, check_numeric, date, integer};
 
+/// The most bytes that `||` makes. Queries within queries can double a text at every level, and running out of
+/// memory would end the whole process. No row that is stored can have as much.
+const MAX_TEXT: usize = 16 << 20;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Expr {
     Const(Value),
@@ -504,7 +508,13 @@ fn call(function: Function, args: Vec<Value>) -> Result<Value, SqlError> {
         (Function::Lower, [Value::Text(text)]) => Value::Text(text.to_lowercase()),
         (Function::Upper, [Value::Text(text)]) => Value::Text(text.to_uppercase()),
         (Function::Length, [Value::Text(text)]) => Value::Int(text.chars().count() as i64),
-        (Function::Concat, [Value::Text(a), Value::Text(b)]) => Value::Text(format!("{a}{b}")),
+        (Function::Concat, [Value::Text(a), Value::Text(b)]) => {
+            if a.len() + b.len() > MAX_TEXT {
+                let message = format!("a text can't be longer than {} MiB", MAX_TEXT >> 20);
+                return Err(SqlError::new(code::TOO_LARGE, message));
+            }
+            Value::Text(format!("{a}{b}"))
+        }
         (Function::AddDays, [Value::Date(day), Value::Int(n)]) => date(i64::from(*day) + n)?,
         (Function::SubtractDays, [Value::Date(day), Value::Int(n)]) => date(i64::from(*day) - n)?,
         (Function::DaysBetween, [Value::Date(a), Value::Date(b)]) => {

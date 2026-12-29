@@ -724,6 +724,23 @@ async fn huge_expressions_do_not_stop_the_server() {
             }
         }
     }
+    // A text that grows with every level would need more memory than any machine has.
+    let four = "SELECT a || a || a || a AS a FROM (";
+    let text_of = |levels: usize| {
+        let (before, after) = (four.repeat(levels), ") x".repeat(levels));
+        format!("{before}SELECT 'x' AS a{after}")
+    };
+    let sql = format!("SELECT length(a) FROM ({}) x", text_of(12));
+    assert_eq!(text(&client, &sql).await.unwrap(), "16777216");
+    let columns = ["a"; 100].join(", ");
+    for sql in [
+        text_of(20),
+        format!("SELECT ({})", text_of(20)),
+        format!("SELECT {columns} FROM ({}) x", text_of(12)),
+        format!("SELECT 1 FROM ({}) x GROUP BY {columns}", text_of(12)),
+    ] {
+        assert_eq!(failure(&client, &sql).await.0, "54000", "{sql}");
+    }
     // A shard computes this one.
     client
         .batch_execute("CREATE TABLE t (a int PRIMARY KEY); INSERT INTO t VALUES (1)")
