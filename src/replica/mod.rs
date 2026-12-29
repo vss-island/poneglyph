@@ -51,7 +51,7 @@ use self::frames::Frames;
 pub(crate) use self::repair::{Files, Remedy, forget_log};
 pub(crate) use self::vote::{Members, Vote, VoteFile};
 use crate::log::{Chain, Log, LogIdentity, MAX_PAYLOAD};
-use crate::numbers::Time;
+use crate::numbers::{Epoch, Time};
 use crate::pace::Pace;
 use crate::record::Copies;
 use crate::shard::{Input, Output, Shard};
@@ -124,7 +124,7 @@ pub(crate) enum Progress {
 /// What has happened.
 pub(crate) enum Event<T> {
     /// This copy leads now, in this term. All leaders of earlier terms have nothing to say any more.
-    Leads(u64),
+    Leads(Epoch),
     /// It doesn't any more. Whoever waits for an answer from it won't get one, and the outcome is
     /// unknown.
     Follows,
@@ -157,7 +157,7 @@ enum Role<T> {
         chain: Chain,
     },
     Leads {
-        term: u64,
+        term: Epoch,
         shard: Box<Shard<Proposals, T>>,
         batch: Option<Batch>,
     },
@@ -293,7 +293,7 @@ impl<S: Storage, T> Replica<S, T> {
         let others = self.copies.all().map(u64::from);
         for other in others.filter(|other| *other != self.settings.id) {
             let mut message = self.lost_message(other);
-            (message.log_term, message.index) = (lost.term, lost.frames);
+            (message.log_term, message.index) = (lost.term.get(), lost.frames);
             self.lost.push(message);
         }
     }
@@ -344,7 +344,7 @@ impl<S: Storage, T> Replica<S, T> {
         // the log was damaged since. Raft would panic, because it doesn't expect that.
         if is_from_leader && message.commit > last {
             self.raft.mut_store().set_lost(End {
-                term: message.term,
+                term: Epoch::new(message.term),
                 frames: message.commit,
             })?;
             message.commit = last;
@@ -352,7 +352,7 @@ impl<S: Storage, T> Replica<S, T> {
         // One that has lost frames goes on as if it had them, and only elects those who do.
         let lost = self.raft.store().lost();
         let end = End {
-            term: message.log_term,
+            term: Epoch::new(message.log_term),
             frames: message.index,
         };
         // A new copy doesn't have what an earlier one on this node may have confirmed. A candidate that
@@ -436,7 +436,7 @@ impl<S: Storage, T> Replica<S, T> {
     /// everything before it is also the same as the other copy once had.
     fn give_back(&mut self, message: &Message) -> Result<(), StorageError> {
         let (frames, last, from) = (self.raft.store(), message.index, message.reject_hint);
-        let is_known = last <= frames.count() && frames.term_of(last) == message.log_term;
+        let is_known = last <= frames.count() && frames.term_of(last).get() == message.log_term;
         if self.is_behind() || !is_known || from >= last {
             return Ok(());
         }
@@ -445,7 +445,7 @@ impl<S: Storage, T> Replica<S, T> {
             from: self.settings.id,
             to: message.from,
             index: from,
-            log_term: frames.term_of(from),
+            log_term: frames.term_of(from).get(),
             entries: frames.entries_to_send(from + 1, last + 1, size)?,
             context: LOST.into(),
             ..Message::default()
@@ -460,10 +460,10 @@ impl<S: Storage, T> Replica<S, T> {
     fn take_back(&mut self, message: &Message) {
         let frames = self.raft.store();
         let follows = message.index == frames.count()
-            && message.log_term == frames.last_term()
+            && message.log_term == frames.last_term().get()
             && message.entries.last().is_some_and(|entry| {
                 let end = End {
-                    term: entry.term,
+                    term: Epoch::new(entry.term),
                     frames: entry.index,
                 };
                 frames.lost().is_some_and(|lost| end <= lost)
@@ -473,18 +473,24 @@ impl<S: Storage, T> Replica<S, T> {
         }
     }
 
+    /// The latest term that this copy knows.
+    fn term(&self) -> Epoch {
+        Epoch::new(self.raft.raft.term)
+    }
+
     /// The shard, if this copy leads and nothing waits to be confirmed. It may only be used to read and
     /// for work on the store.
     pub fn shard(&mut self) -> Option<&mut Shard<Proposals, T>> {
         let is_leader = self.raft.raft.state == StateRole::Leader;
         // Raft takes nothing new then. It goes on if the other copy doesn't take over soon.
         let is_leaving = self.raft.raft.lead_transferee.is_some();
+        let now = self.term();
         match &mut self.role {
             Role::Leads {
                 term,
                 shard,
                 batch: None,
-            } if is_leader && *term == self.raft.raft.term && !is_leaving => Some(shard),
+            } if is_leader && *term == now && !is_leaving => Some(shard),
             _ => None,
         }
     }
@@ -691,7 +697,7 @@ impl<S: Storage, T> Replica<S, T> {
             let confirmations = ready.take_read_states();
             if let Some(state) = ready.hs() {
                 let vote = Vote {
-                    term: state.term,
+                    term: Epoch::new(state.term),
                     to: state.vote,
                 };
                 // What is confirmed is not written down, because the others will say it again.
@@ -737,7 +743,7 @@ impl<S: Storage, T> Replica<S, T> {
         let Role::Leads { term, .. } = self.role else {
             return Ok(());
         };
-        if self.raft.raft.state == StateRole::Leader && self.raft.raft.term == term {
+        if self.raft.raft.state == StateRole::Leader && self.term() == term {
             return Ok(());
         }
         // This drops the old state first, because two can't use one directory.
@@ -786,8 +792,9 @@ impl<S: Storage, T> Replica<S, T> {
         if is_leader && entry.term == self.raft.raft.term && !self.leads() {
             // This is the frame with which this copy began its term, so the state has everything that
             // anybody has ever confirmed.
-            self.lead(entry.term)?;
-            events.push(Event::Leads(entry.term));
+            let term = Epoch::new(entry.term);
+            self.lead(term)?;
+            events.push(Event::Leads(term));
         }
         Ok(())
     }
@@ -829,7 +836,7 @@ impl<S: Storage, T> Replica<S, T> {
         matches!(self.role, Role::Leads { .. })
     }
 
-    fn lead(&mut self, term: u64) -> Result<(), StorageError> {
+    fn lead(&mut self, term: Epoch) -> Result<(), StorageError> {
         let Role::Follows { state, chain } = mem::replace(&mut self.role, Role::Between) else {
             unreachable!("only a follower can become the leader");
         };
@@ -924,7 +931,7 @@ impl<S: Storage, T> Replica<S, T> {
     }
 
     #[cfg(test)]
-    pub fn term_and_vote(&self) -> (u64, u64) {
+    pub fn term_and_vote(&self) -> (Epoch, u64) {
         let vote = self.raft.store().vote();
         (vote.term, vote.to)
     }

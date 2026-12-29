@@ -24,7 +24,7 @@ use crate::cluster::link::{Link, Responder};
 use crate::cluster::node_file::LogEnd;
 use crate::cluster::wire::{Frame, ReadError, Request, Response, Whereabouts};
 use crate::log::LogPosition;
-use crate::numbers::{ShardCount, Time};
+use crate::numbers::{Epoch, ShardCount, Time};
 use crate::pace::Pace;
 use crate::question::{Answer, Ask, Question, ReadFailure, Tables};
 use crate::replica::{Change, Members, Remedy};
@@ -91,7 +91,7 @@ struct Place {
     is_running: bool,
     /// Goes up by one each time that the shard moves to another node. If two nodes say that they
     /// have it, the higher number is right. With several copies, this is the term of the leader.
-    epoch: u64,
+    epoch: Epoch,
     /// Why it stopped, if it was on this node. Set just before its clients notice.
     failure: Option<String>,
     /// What this node can do about the failure of its copy.
@@ -133,7 +133,7 @@ impl Place {
     }
 
     /// Whether another node may have this shard with this epoch, as far as this node knows.
-    fn may_run_on(&self, node: u16, epoch: u64) -> bool {
+    fn may_run_on(&self, node: u16, epoch: Epoch) -> bool {
         let is_elsewhere = match &self.at {
             At::Here(_) => true,
             At::Node(link) => link.node != node,
@@ -264,7 +264,7 @@ impl Places {
         &self,
         link: &Arc<Link>,
         connection: &UnboundedSender<Frame>,
-        shards: &[(ShardId, u64)],
+        shards: &[(ShardId, Epoch)],
     ) {
         let mut places = self.write();
         if !link.uses(connection) {
@@ -301,9 +301,9 @@ impl Places {
     /// Finds a shard that a node says it has with some epoch, although it is here or on a third node
     /// with the same one. Two nodes with the same shard would each take payments that the other one
     /// doesn't know. If the epochs differ, it is clear which one is right.
-    pub fn conflict(&self, node: u16, shards: &[(ShardId, u64)]) -> Option<ShardId> {
+    pub fn conflict(&self, node: u16, shards: &[(ShardId, Epoch)]) -> Option<ShardId> {
         let places = self.read();
-        let is_wrong = |(shard, epoch): &&(ShardId, u64)| {
+        let is_wrong = |(shard, epoch): &&(ShardId, Epoch)| {
             let place = places.get(usize::from(shard.0));
             place.is_none_or(|p| p.epoch == *epoch && !p.may_run_on(node, *epoch))
         };
@@ -496,7 +496,7 @@ impl Places {
     }
 
     /// Whether a shard has already run with this epoch or a later one, as far as this node knows.
-    pub fn is_past(&self, shard: ShardId, epoch: u64) -> bool {
+    pub fn is_past(&self, shard: ShardId, epoch: Epoch) -> bool {
         self.read()[usize::from(shard.0)].epoch >= epoch
     }
 
@@ -596,14 +596,14 @@ impl ActorSystem {
     /// Starts one actor per recovered shard, which comes with its epoch. All other shards are on the
     /// nodes behind `links`.
     pub fn start<S: Storage + Send + 'static>(
-        shards: Vec<(Shard<S, ReplyTo>, u64)>,
+        shards: Vec<(Shard<S, ReplyTo>, Epoch)>,
         shard_count: ShardCount,
         links: Vec<Arc<Link>>,
     ) -> io::Result<Self> {
         let places = shard_count.shards().map(|_| Place {
             at: At::Unknown,
             is_running: false,
-            epoch: 0,
+            epoch: Epoch::ZERO,
             failure: None,
             remedy: None,
             copy: None,
@@ -636,7 +636,7 @@ impl ActorSystem {
     pub fn add<S: Storage + Send + 'static>(
         &self,
         shard: Shard<S, ReplyTo>,
-        epoch: u64,
+        epoch: Epoch,
     ) -> io::Result<bool> {
         let own_id = shard.id();
         let (mailbox, inbox) = channel();
@@ -904,13 +904,13 @@ mod tests {
             places.connected(link, connection.clone(), oneshot::channel().0);
         }
         let shard = ShardId(1);
-        places.running_on(&links[0], &connections[0], &[(shard, 1)]);
+        places.running_on(&links[0], &connections[0], &[(shard, Epoch::FIRST)]);
         assert_eq!(news(), [(1, true)]);
-        places.running_on(&links[1], &connections[1], &[(shard, 2)]);
+        places.running_on(&links[1], &connections[1], &[(shard, Epoch::new(2))]);
         assert_eq!(news(), [(1, false), (1, true)]);
         // The old node is late.
         places.stopped_on(&links[0], &connections[0], shard);
-        places.running_on(&links[0], &connections[0], &[(shard, 1)]);
+        places.running_on(&links[0], &connections[0], &[(shard, Epoch::FIRST)]);
         places.disconnected(&links[0], &connections[0]);
         assert_eq!(news(), []);
         places.disconnected(&links[1], &connections[1]);
@@ -933,7 +933,7 @@ mod tests {
                 let directory = Box::new(MemDirectory::default());
                 (
                     Shard::open(storage, directory, &identity, 1 << 20).unwrap(),
-                    1,
+                    Epoch::FIRST,
                 )
             })
             .collect();
@@ -979,7 +979,10 @@ mod tests {
         let Ok(Frame::Running(running)) = frames.try_recv() else {
             panic!("that is the first thing to say");
         };
-        assert_eq!(running, [(ShardId(0), 1), (ShardId(1), 1)]);
+        assert_eq!(
+            running,
+            [(ShardId(0), Epoch::FIRST), (ShardId(1), Epoch::FIRST)]
+        );
         let stopped = frames.try_recv();
         assert!(matches!(stopped, Ok(Frame::Stopped(ShardId(1)))));
         // Their clients get an answer too.

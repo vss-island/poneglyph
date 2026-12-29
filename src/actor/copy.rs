@@ -83,7 +83,7 @@ impl Places {
     }
 
     /// The copy on this node leads from now on, unless there is already a later leader.
-    fn leads(&self, shard: ShardId, term: u64) {
+    fn leads(&self, shard: ShardId, term: Epoch) {
         let mut places = self.write();
         let index = usize::from(shard.0);
         let Some(mailbox) = places[index].copy.clone() else {
@@ -120,7 +120,7 @@ impl Places {
     }
 
     /// The copy on this node doesn't lead any more. Another one may already do.
-    fn follows(&self, shard: ShardId, term: u64) {
+    fn follows(&self, shard: ShardId, term: Epoch) {
         let mut places = self.write();
         let place = &mut places[usize::from(shard.0)];
         if !matches!(place.at, At::Here(_)) || place.epoch != term {
@@ -216,7 +216,7 @@ impl ActorSystem {
 struct Copy {
     shard: ShardId,
     /// The term in which it leads.
-    leads: Option<u64>,
+    leads: Option<Epoch>,
     places: Arc<Places>,
 }
 
@@ -401,13 +401,14 @@ mod tests {
             (place.node, place.is_running)
         };
         let (zero, one) = (ShardId(0), ShardId(1));
-        places.leads(one, 1);
+        places.leads(one, Epoch::FIRST);
         // It hears about the others only now.
         assert_eq!(news(&watched), [(0, false)]);
 
-        places.running_on(&links[0], &connections[0], &[(zero, 3)]);
+        places.running_on(&links[0], &connections[0], &[(zero, Epoch::new(3))]);
         assert_eq!(on(0), (Some(2), true));
-        places.leads(zero, 2); // It was elected before that, and doesn't know that it was replaced.
+        // It was elected before that, and doesn't know that it was replaced.
+        places.leads(zero, Epoch::new(2));
         assert_eq!(on(0), (Some(2), true));
         assert_eq!(news(&watched), [(0, true)]);
         let members = Members {
@@ -415,23 +416,23 @@ mod tests {
             copies: crate::record::Copies::only(&[1, 2, 4]),
         };
         places.learn_members(zero, members.clone());
-        places.leads(zero, 4);
+        places.leads(zero, Epoch::new(4));
         assert_eq!(on(0), (Some(1), true));
         assert_eq!(news(&watched), [(0, false), (0, true)]);
         assert_eq!(news(&inbox), [(1, true)]);
-        places.follows(zero, 2); // Late news of the time before.
+        places.follows(zero, Epoch::new(2)); // Late news of the time before.
         places.stopped_on(&links[0], &connections[0], zero);
         assert_eq!(on(0), (Some(1), true));
 
         // It is replaced, and hears of the new leader before it stops leading itself.
-        places.running_on(&links[1], &connections[1], &[(zero, 5)]);
-        places.follows(zero, 4);
+        places.running_on(&links[1], &connections[1], &[(zero, Epoch::new(5))]);
+        places.follows(zero, Epoch::new(4));
         assert_eq!(on(0), (Some(3), true));
         assert_eq!(news(&watched), [(0, false), (0, true)]);
 
         // A leader that only stops leaves nobody.
-        places.leads(zero, 6);
-        places.follows(zero, 6);
+        places.leads(zero, Epoch::new(6));
+        places.follows(zero, Epoch::new(6));
         assert_eq!(on(0), (None, false));
         assert_eq!(news(&watched), [(0, false), (0, true), (0, false)]);
         assert!(places.failure(zero).unwrap().contains("choosing a leader"));
@@ -447,21 +448,21 @@ mod tests {
         let said: Vec<_> = said
             .filter_map(|frame| match frame {
                 Frame::Running(shards) => shards.first().copied(),
-                Frame::Stopped(shard) => Some((shard, 0)),
+                Frame::Stopped(shard) => Some((shard, Epoch::ZERO)),
                 Frame::Members(shards) => {
                     assert_eq!(shards, [(zero, members.clone())]);
-                    Some((zero, 7))
+                    Some((zero, Epoch::new(7)))
                 }
                 frame => panic!("{frame:?}"),
             })
             .collect();
         let expected = [
-            (one, 1),
-            (zero, 4),
-            (zero, 7),
-            (zero, 6),
-            (zero, 7),
-            (zero, 0),
+            (one, Epoch::FIRST),
+            (zero, Epoch::new(4)),
+            (zero, Epoch::new(7)),
+            (zero, Epoch::new(6)),
+            (zero, Epoch::new(7)),
+            (zero, Epoch::ZERO),
         ];
         assert_eq!(said, expected);
     }

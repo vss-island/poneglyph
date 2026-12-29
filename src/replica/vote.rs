@@ -15,6 +15,7 @@ use std::io;
 use serde::{Deserialize, Serialize};
 
 use crate::log::LogIdentity;
+use crate::numbers::Epoch;
 use crate::record::{Copies, take};
 use crate::storage::{Directory, StorageError};
 use crate::types::ShardId;
@@ -26,7 +27,7 @@ const OLD_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Vote {
-    pub term: u64,
+    pub term: Epoch,
     /// The number of the copy, or 0 for nobody.
     pub to: u64,
 }
@@ -87,7 +88,7 @@ impl VoteFile {
     pub fn join(
         directory: Box<dyn Directory>,
         identity: LogIdentity,
-        term: u64,
+        term: Epoch,
         members: Members,
     ) -> Result<Self, StorageError> {
         let mut vote = Vote { term, to: 0 };
@@ -238,7 +239,7 @@ fn read(
         return Err(wrong("has the wrong length"));
     };
     let vote = Vote {
-        term: u64::from_le_bytes(term),
+        term: Epoch::from_le_bytes(term),
         to: u64::from_le_bytes(to),
     };
     Ok((vote, members))
@@ -287,7 +288,16 @@ mod tests {
         assert_eq!(open(&directory, ID).unwrap(), Vote::default());
 
         // Whatever a crash interrupts, one of the two is there.
-        let votes = [Vote { term: 1, to: 3 }, Vote { term: 9, to: 0 }];
+        let votes = [
+            Vote {
+                term: Epoch::FIRST,
+                to: 3,
+            },
+            Vote {
+                term: Epoch::new(9),
+                to: 0,
+            },
+        ];
         file.set(votes[0]).unwrap();
         let before = directory.contents();
         let all = VoteFile::open(Box::new(directory.clone()), ID, &[8]).unwrap();
@@ -356,34 +366,61 @@ mod tests {
         };
         // A crash can come before the node has its other files. Then it joins once more.
         for _ in 0..2 {
-            let vote = join(5, members(10, &[4])).unwrap();
-            assert_eq!(vote, Vote { term: 5, to: 0 });
+            let vote = join(Epoch::new(5), members(10, &[4])).unwrap();
+            assert_eq!(
+                vote,
+                Vote {
+                    term: Epoch::new(5),
+                    to: 0
+                }
+            );
         }
         let mut file = VoteFile::open(Box::new(directory.clone()), ID, &[]).unwrap();
-        let voted = Vote { term: 7, to: 2 };
+        let voted = Vote {
+            term: Epoch::new(7),
+            to: 2,
+        };
         file.set(voted).unwrap();
         file.set_members(members(20, &[])).unwrap();
         for since in [10, 19, 20] {
-            let old = join(9, members(since, &[4]));
+            let old = join(Epoch::new(9), members(since, &[4]));
             assert!(old.is_err(), "the leader doesn't know that this node left");
         }
         for term in [6, 7] {
-            assert_eq!(join(term, members(20 + term, &[4])).unwrap(), voted);
+            assert_eq!(
+                join(Epoch::new(term), members(20 + term, &[4])).unwrap(),
+                voted
+            );
         }
-        let later = join(8, members(30, &[4])).unwrap();
-        assert_eq!(later, Vote { term: 8, to: 0 });
+        let later = join(Epoch::new(8), members(30, &[4])).unwrap();
+        assert_eq!(
+            later,
+            Vote {
+                term: Epoch::new(8),
+                to: 0
+            }
+        );
 
         let mut files = directory.contents();
         files.get_mut(&name(ID.shard)).unwrap()[30] ^= 1;
         let damaged = Box::new(MemDirectory::with_contents(files));
-        let file = VoteFile::join(damaged, ID, 9, members(30, &[4])).unwrap();
-        assert_eq!(file.vote(), Vote { term: 9, to: 0 });
+        let file = VoteFile::join(damaged, ID, Epoch::new(9), members(30, &[4])).unwrap();
+        assert_eq!(
+            file.vote(),
+            Vote {
+                term: Epoch::new(9),
+                to: 0
+            }
+        );
     }
 
     #[test]
     fn a_file_without_the_copies_can_be_read() {
         let directory = MemDirectory::default();
-        let vote = Vote { term: 5, to: 2 };
+        let vote = Vote {
+            term: Epoch::new(5),
+            to: 2,
+        };
         let own = Box::new(directory.clone());
         VoteFile::create(own, ID, vote, Members::default()).unwrap();
         let mut files = directory.contents();
