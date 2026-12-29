@@ -46,7 +46,8 @@ use crate::actor::{ActorSystem, Places, STACK_SIZE};
 use crate::ledger::{
     log_path, memory_per_shard, open_copy, open_shard, storage_error, store_path, vote_directory,
 };
-use crate::log::{FIRST_EPOCH, Log, LogIdentity};
+use crate::log::{Log, LogIdentity};
+use crate::numbers::Epoch;
 use crate::record::Copies;
 use crate::replica::{Change, Members, Progress, Remedy, Vote, VoteFile, forget_log};
 use crate::shard::recover_all;
@@ -83,7 +84,7 @@ struct Take {
     shard: ShardId,
     /// The node that has given the shard to this one, and the epoch. `None` if the operator wants the
     /// shard here.
-    from: Option<(Arc<Link>, u64)>,
+    from: Option<(Arc<Link>, Epoch)>,
     /// Whether it is about one of several copies.
     is_copy: bool,
     responder: Option<Responder>,
@@ -97,7 +98,7 @@ enum Give {
         responder: Responder,
     },
     /// These shards run on other nodes, with these epochs.
-    Running(Vec<(ShardId, u64)>),
+    Running(Vec<(ShardId, Epoch)>),
     /// Other nodes may have the copies of these shards now.
     Members(Vec<ShardId>),
 }
@@ -194,7 +195,7 @@ impl Mover {
     }
 
     /// Another node says that it has given these shards to this one.
-    pub fn given(&self, from: &Arc<Link>, shards: Vec<(ShardId, u64)>) {
+    pub fn given(&self, from: &Arc<Link>, shards: Vec<(ShardId, Epoch)>) {
         for (shard, epoch) in shards {
             let _ = lock(&self.takes).send(Take {
                 shard,
@@ -206,7 +207,7 @@ impl Mover {
     }
 
     /// Another node says that these shards run there.
-    pub fn running_on(&self, shards: Vec<(ShardId, u64)>) {
+    pub fn running_on(&self, shards: Vec<(ShardId, Epoch)>) {
         let _ = lock(&self.gives).send(Give::Running(shards));
     }
 
@@ -216,7 +217,7 @@ impl Mover {
     }
 
     /// The shards that were given to another node, which may not know that yet, and their epochs.
-    pub fn given_to(&self, node: u16) -> Vec<(ShardId, u64)> {
+    pub fn given_to(&self, node: u16) -> Vec<(ShardId, Epoch)> {
         let file = self.files.node.read();
         let given = file
             .shards
@@ -236,7 +237,7 @@ impl Mover {
 impl Files {
     fn take_all(&self, to_take: &Receiver<Take>) {
         // Shards that this node must take, because nobody else can run them any more.
-        let mut owed: BTreeMap<ShardId, (Arc<Link>, u64)> = BTreeMap::new();
+        let mut owed: BTreeMap<ShardId, (Arc<Link>, Epoch)> = BTreeMap::new();
         let mut repairs = BTreeMap::new();
         let mut last_look = Instant::now();
         loop {
@@ -485,7 +486,7 @@ impl Files {
     }
 
     /// Makes the files of a copy that a leader has let join, and starts it.
-    fn start_copy(&self, shard: ShardId, term: u64, members: Members) -> Result<(), String> {
+    fn start_copy(&self, shard: ShardId, term: Epoch, members: Members) -> Result<(), String> {
         let _guard = lock(&self.copies);
         let dir = self.node.dir();
         let identity = LogIdentity {
@@ -505,7 +506,7 @@ impl Files {
                 node.shards.retain(|h| h.shard != shard); // It is there if the copy starts again.
                 node.shards.push(Holding {
                     shard,
-                    epoch: FIRST_EPOCH,
+                    epoch: Epoch::FIRST,
                     given: None,
                     copies,
                 });
@@ -592,7 +593,7 @@ impl Files {
 
     /// `from` has given an old copy to this node, for example from a backup, while a third node has the
     /// shard with the same epoch. This remembers that, so that nobody tries to take the copy again.
-    fn refuse_old_copy(&self, shard: ShardId, epoch: u64, from: &Link) -> Problem {
+    fn refuse_old_copy(&self, shard: ShardId, epoch: Epoch, from: &Link) -> Problem {
         match self.change(|node| node.remove(shard, epoch)) {
             Ok(()) => Problem::Other(format!("node {} only has an old copy of it", from.node)),
             Err(e) => e.into(),
@@ -703,7 +704,7 @@ impl Files {
         let end = self.actors.stop(shard);
         let end = end.ok_or("the shard has failed, so its node has to be restarted first")?;
         let end = LogEnd::from(end);
-        let epoch = holding.epoch + 1;
+        let epoch = holding.epoch.next();
         let changed = self.change(|node| {
             for holding in node.shards.iter_mut().filter(|h| h.shard == shard) {
                 holding.epoch = epoch;
@@ -808,7 +809,7 @@ impl Files {
     ///
     /// The files go first. As soon as `NODE` doesn't have the shard any more, the other thread may bring
     /// it back, and must not lose its new files.
-    fn forget(&self, shard: ShardId, epoch: u64) {
+    fn forget(&self, shard: ShardId, epoch: Epoch) {
         let is_done = |h: &Holding| h.shard == shard && h.epoch <= epoch && h.given.is_some();
         if !self.node.read().shards.iter().any(is_done) {
             return;
@@ -821,7 +822,7 @@ impl Files {
 
     /// Lets go of a shard that another node has with a higher epoch, although it was never given away
     /// here. So the files are from a backup. They stay, in case that somebody wants to look at them.
-    fn drop_old_copy(&self, shard: ShardId, epoch: u64) {
+    fn drop_old_copy(&self, shard: ShardId, epoch: Epoch) {
         let is_old = |h: &Holding| {
             h.shard == shard && h.epoch < epoch && h.given.is_none() && h.copies.is_empty()
         };
@@ -1044,7 +1045,7 @@ mod tests {
             file.write(&self.dir(node)).unwrap();
         }
 
-        fn holdings(&self, node: u16) -> Vec<(ShardId, u64)> {
+        fn holdings(&self, node: u16) -> Vec<(ShardId, Epoch)> {
             let file = NodeFile::read(&self.dir(node)).unwrap().unwrap();
             file.shards.iter().map(|h| (h.shard, h.epoch)).collect()
         }
@@ -1095,7 +1096,7 @@ mod tests {
             }
             let end = end_of_log(&pair.dir(1));
             pair.change(1, |file| {
-                file.shards[0].epoch = 2;
+                file.shards[0].epoch = Epoch::new(2);
                 file.shards[0].given = Some(Given { to: 2, end });
             });
 
@@ -1109,17 +1110,20 @@ mod tests {
             new.insert(0, 2).unwrap();
             wait_until("the old node knows", || old.insert(0, 3).is_ok());
             wait_until("the shard is forgotten", || {
-                pair.holdings(1) == [(ShardId(1), 1)]
+                pair.holdings(1) == [(ShardId(1), Epoch::FIRST)]
             });
             // The files must be gone first, or else they could get in the way when it comes back.
             assert!(!log_path(&pair.dir(1), SHARD).exists());
             assert!(!store_path(&pair.dir(1), SHARD).exists());
-            assert_eq!(pair.holdings(2), [(SHARD, 2)]);
+            assert_eq!(pair.holdings(2), [(SHARD, Epoch::new(2))]);
 
             drop(new);
             let mut moved = open(&pair.dir(2)).unwrap();
-            assert!(moved.set_epoch(1).is_err(), "its log says that it moved");
-            moved.set_epoch(2).unwrap();
+            assert!(
+                moved.set_epoch(Epoch::FIRST).is_err(),
+                "its log says that it moved"
+            );
+            moved.set_epoch(Epoch::new(2)).unwrap();
         }
     }
 
@@ -1138,7 +1142,7 @@ mod tests {
         pair.change(1, |file| {
             file.shards.push(Holding {
                 shard: SHARD,
-                epoch: 1,
+                epoch: Epoch::FIRST,
                 given: None,
                 copies: Vec::new(),
             });
@@ -1154,7 +1158,10 @@ mod tests {
         pair.cluster.move_shard(SHARD, 1).unwrap();
         assert!(old.has_shard(SHARD));
         assert!(old.has_row(0, 1).unwrap());
-        assert_eq!(pair.holdings(1), [(ShardId(1), 1), (SHARD, 3)]);
+        assert_eq!(
+            pair.holdings(1),
+            [(ShardId(1), Epoch::FIRST), (SHARD, Epoch::new(3))]
+        );
     }
 
     /// Node 1 gave the shard to node 2, and was cut off before it heard that the shard arrived. Then
@@ -1164,11 +1171,11 @@ mod tests {
         let pair = Pair::new();
         let end = end_of_log(&pair.dir(1));
         pair.change(1, |file| {
-            file.shards[0].epoch = 2;
+            file.shards[0].epoch = Epoch::new(2);
             file.shards[0].given = Some(Given { to: 2, end });
         });
         // It went to a node that isn't connected now.
-        pair.change(2, |file| file.remove(SHARD, 3));
+        pair.change(2, |file| file.remove(SHARD, Epoch::new(3)));
         {
             let (_old, new) = (pair.open(1), pair.open(2));
             wait_until("they are connected", || new.has_row(1, 1).is_ok());
@@ -1180,14 +1187,14 @@ mod tests {
         pair.change(2, |file| {
             file.shards.push(Holding {
                 shard: SHARD,
-                epoch: 4,
+                epoch: Epoch::new(4),
                 given: None,
                 copies: Vec::new(),
             });
         });
         let (_old, _new) = (pair.open(1), pair.open(2));
         wait_until("the old copy is deleted", || pair.holdings(1).len() == 1);
-        assert_eq!(pair.holdings(2), [(SHARD, 4)]);
+        assert_eq!(pair.holdings(2), [(SHARD, Epoch::new(4))]);
     }
 
     /// The connection broke while the old node was about to give the shard away, and there is a new one
@@ -1205,7 +1212,7 @@ mod tests {
     }
 
     /// Lets `ledger` hear from `node` that the shard runs there.
-    fn hear_of_newer(ledger: &Ledger, node: u16, epoch: u64) {
+    fn hear_of_newer(ledger: &Ledger, node: u16, epoch: Epoch) {
         let places = ledger.actors.places();
         let link = places.link(node).unwrap();
         let connection = tokio::sync::mpsc::unbounded_channel().0;
@@ -1219,7 +1226,7 @@ mod tests {
     fn an_old_copy_is_not_taken_if_the_shard_has_run_elsewhere() {
         let pair = Pair::new();
         let new = pair.open(2);
-        hear_of_newer(&new, 1, 2);
+        hear_of_newer(&new, 1, Epoch::new(2));
         let _old = pair.open(1);
         wait_until("they are connected", || new.has_row(1, 1).is_ok());
         let error = pair.cluster.move_shard(SHARD, 2).unwrap_err().to_string();
@@ -1232,7 +1239,7 @@ mod tests {
     fn an_old_copy_can_not_be_given_away() {
         let pair = Pair::new();
         let old = pair.open(1);
-        hear_of_newer(&old, 2, 2);
+        hear_of_newer(&old, 2, Epoch::new(2));
         assert!(!old.has_shard(SHARD));
         assert!(old.actors.stop(SHARD).is_none());
     }
@@ -1272,7 +1279,7 @@ mod tests {
         let pair = Pair::new();
         let end = end_of_log(&pair.dir(1));
         pair.change(1, |file| {
-            file.shards[0].epoch = 2;
+            file.shards[0].epoch = Epoch::new(2);
             file.shards[0].given = Some(Given { to: 3, end });
         });
         let _old = pair.open(1);

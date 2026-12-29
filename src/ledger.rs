@@ -17,8 +17,8 @@ use crate::cluster::Cluster;
 use crate::cluster::link::{self, Link, Network};
 use crate::cluster::moving::MoverThreads;
 use crate::cluster::node_file::{self, LogEnd, NodeFile, OwnFile};
-use crate::log::{FILE_HEADER_LEN, FIRST_EPOCH, Log, LogIdentity};
-use crate::numbers::{ShardCount, Time};
+use crate::log::{FILE_HEADER_LEN, Log, LogIdentity};
+use crate::numbers::{Epoch, ShardCount, Time};
 use crate::question::{Ask, ReadFailure, Tables};
 use crate::record::{Copies, TABLES_SHARD};
 use crate::replica::{Files, Members, OpenDirectory, Remedy, Replica, Settings, Vote, VoteFile};
@@ -215,7 +215,7 @@ impl Ledger {
             Some(file) => file.running(),
             None => {
                 let shards = manifest.shard_count.shards();
-                shards.map(|shard| (shard, FIRST_EPOCH)).collect()
+                shards.map(|shard| (shard, Epoch::FIRST)).collect()
             }
         };
 
