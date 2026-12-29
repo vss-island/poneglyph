@@ -93,7 +93,10 @@ pub(crate) enum Write {
     },
     /// Shard 0 keeps all tables, and numbers them from 0 in the order they were made.
     CreateTable {
+        /// The one that the transaction has used already, for rows of the table. Fails if the table would get another.
+        number: Option<TableNumber>,
         name: Arc<str>,
+        /// Empty if the transaction has dropped the table again. Then it only takes a number.
         definition: Arc<[u8]>,
         /// The tables that the definition is about, except for new ones. Fails if one of them has been
         /// dropped or redefined.

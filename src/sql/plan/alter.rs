@@ -281,8 +281,6 @@ fn plan_change(operation: &Operation) -> Result<TableChange, SqlError> {
 /// A table on its way to a new definition.
 struct Draft<'a> {
     catalog: &'a Catalog,
-    /// The names of everything that the transaction makes.
-    is_new: &'a dyn Fn(&str) -> bool,
     /// What its columns and constraints are now. The indexes are below.
     table: Arc<Table>,
     /// Its indexes, with their names.
@@ -511,12 +509,7 @@ impl Constraint {
 
 impl AlterPlan {
     /// Works out the new definitions, and what is left to do after that. `None` if there is no such table.
-    pub fn resolve(
-        &self,
-        catalog: &Catalog,
-        is_new: &dyn Fn(&str) -> bool,
-        now: &Value,
-    ) -> Result<Option<Altered>, SqlError> {
+    pub fn resolve(&self, catalog: &Catalog, now: &Value) -> Result<Option<Altered>, SqlError> {
         let (table, changes) = match self {
             Self::Table {
                 name,
@@ -539,7 +532,7 @@ impl AlterPlan {
                     }
                     return Err(SqlError::no_table(name));
                 };
-                let mut draft = Draft::new(catalog, is_new, table, now);
+                let mut draft = Draft::new(catalog, table, now);
                 draft.rename_index(name, to)?;
                 return draft.finish(table).map(Some);
             }
@@ -548,7 +541,7 @@ impl AlterPlan {
             let what = "altering a table from before rows had an order";
             return Err(SqlError::unsupported(what).hint("Copy the rows into a new table."));
         }
-        let mut draft = Draft::new(catalog, is_new, table, now);
+        let mut draft = Draft::new(catalog, table, now);
         for change in changes {
             draft.change(change)?;
         }
@@ -559,7 +552,7 @@ impl AlterPlan {
                 AddConstraint { .. } | SetNotNull { .. } | ValidateConstraint { .. }
             )
         };
-        if !draft.unchecked.is_empty() && !changes.iter().all(is_constraint) {
+        if !table.is_new && !draft.unchecked.is_empty() && !changes.iter().all(is_constraint) {
             // If a row breaks it, the others would have to be undone.
             let what = "a constraint for old rows together with other changes";
             return Err(SqlError::unsupported(what).hint("Use an ALTER TABLE for each."));
@@ -569,15 +562,9 @@ impl AlterPlan {
 }
 
 impl<'a> Draft<'a> {
-    fn new(
-        catalog: &'a Catalog,
-        is_new: &'a dyn Fn(&str) -> bool,
-        table: &Arc<Table>,
-        now: &'a Value,
-    ) -> Self {
+    fn new(catalog: &'a Catalog, table: &Arc<Table>, now: &'a Value) -> Self {
         Self {
             catalog,
-            is_new,
             old_columns: table.columns.len(),
             table: table.clone(),
             indexes: catalog.indexes_of(table),
@@ -757,7 +744,7 @@ impl<'a> Draft<'a> {
 
     fn is_taken(&self, name: &str) -> bool {
         let mut uniques = self.uniques.iter();
-        self.catalog.has(name) || (self.is_new)(name) || uniques.any(|(new, ..)| new == name)
+        self.catalog.has(name) || uniques.any(|(new, ..)| new == name)
     }
 
     /// Checks the new name of a table or an index.
@@ -789,7 +776,12 @@ impl<'a> Draft<'a> {
             return Err(SqlError::new(code::BAD_TABLE, message));
         }
         let missing = self.value_for_old_rows(&column)?;
-        if missing.is_null() && column.not_null {
+        let index = self.table.columns.len();
+        if missing.is_null() && column.not_null && self.table.is_new {
+            // The transaction knows whether there are rows.
+            column.may_have_nulls = true;
+            self.unchecked.push((Constraint::NotNull(index), true));
+        } else if missing.is_null() && column.not_null {
             return Err(
                 SqlError::unsupported("a new column with NOT NULL and without a default")
                     .hint("The rows that are there need a value, so give it a DEFAULT."),
@@ -801,7 +793,6 @@ impl<'a> Draft<'a> {
                     .hint("Leave out the default, and set it afterwards for new rows."),
             );
         }
-        let index = self.table.columns.len();
         let name = column.name.clone();
         column.missing = Some(missing.clone());
         self.table().columns.push(column);

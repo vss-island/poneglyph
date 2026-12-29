@@ -106,7 +106,8 @@ impl Clients {
 
     /// How often a table was altered, as they know it.
     fn version(&self, table: TableNumber) -> Version {
-        self.tables[table.get() as usize].version
+        let known = self.tables.get(table.get() as usize);
+        known.map_or(0, |table| table.version)
     }
 
     fn submit(&mut self, c: &mut Cluster, mut transaction: Transaction) {
@@ -147,15 +148,61 @@ impl Clients {
             _ => None,
         };
         Write::CreateTable {
+            number: None,
             name: name.into(),
             definition: Kind::Table(needs).encode(),
             needs: needs.map(|n| (n, self.version(n))).into_iter().collect(),
         }
     }
 
+    /// Makes tables whose numbers it guesses, and rows of them. Some are dropped again at once.
+    fn make_with_rows(&self, c: &mut Cluster, id: u64) -> Transaction {
+        let next = self.tables.len() as u32;
+        let mut writes = Vec::new();
+        let first = c.rng.below(3) as usize;
+        for place in 0..1 + c.rng.below(3) as usize {
+            let number = TableNumber::new(next + place as u32);
+            let is_dropped = c.rng.below(4) == 0;
+            let made = self.make(c, NAMES[(first + place) % 3]);
+            let Write::CreateTable {
+                name,
+                definition,
+                needs,
+                ..
+            } = made
+            else {
+                unreachable!("it makes a table");
+            };
+            writes.push(Write::CreateTable {
+                number: Some(number),
+                name: match is_dropped {
+                    true => format!("\0{number}").into(),
+                    false => name,
+                },
+                definition: match is_dropped {
+                    true => [].into(),
+                    false => definition,
+                },
+                needs,
+            });
+            if !is_dropped {
+                writes.extend([id, id + 1].map(|place| Write::InsertRow {
+                    key: key_in(number, place, id),
+                    value: numbers(&[id as i64, 1]),
+                }));
+            }
+        }
+        if c.rng.below(2) == 0 {
+            // The order of the tables counts, but not where the rows are.
+            writes.sort_by_key(|write| matches!(write, Write::CreateTable { .. }));
+        }
+        all_new(writes)
+    }
+
     fn make_index(&self, c: &mut Cluster) -> Option<Write> {
         let table = self.some_table(c)?;
         Some(Write::CreateTable {
+            number: None,
             name: format!("i{}", c.rng.below(3)).into(),
             definition: Kind::IndexOf(table).encode(),
             needs: vec![(table, self.version(table))],
@@ -210,13 +257,16 @@ impl Clients {
         }
         let mut transaction = all_of(writes);
         if c.rng.below(3) == 0 {
-            let index = transaction.writes.len();
+            // It doesn't matter which comes first.
+            let index = c.rng.below(transaction.writes.len() as u64 + 1) as usize;
             transaction.must_be_new.insert(index);
-            transaction.writes.push(Write::CreateTable {
+            let new = Write::CreateTable {
+                number: None,
                 name: name.clone(),
                 definition: Kind::Table(None).encode(),
                 needs: Vec::new(),
-            });
+            };
+            transaction.writes.insert(index, new);
         }
         self.changes.push(c.sent.len());
         self.submit(c, transaction);
@@ -254,6 +304,7 @@ impl Clients {
         if new_name.is_some() && c.rng.below(2) == 0 {
             transaction.must_be_new.insert(transaction.writes.len());
             transaction.writes.push(Write::CreateTable {
+                number: None,
                 name: old_name,
                 definition: Kind::Table(None).encode(),
                 needs: Vec::new(),
@@ -366,9 +417,9 @@ impl Clients {
         self.changes.retain(|token| {
             let answer = c.answers.get(token);
             if let Some(Ok(_)) = answer
-                && let Write::ChangeTables {
+                && let Some(Write::ChangeTables {
                     dropped, redefined, ..
-                } = &c.sent[*token].writes[0]
+                }) = change_in(&c.sent[*token])
             {
                 self.dropped.extend(dropped);
                 for table in redefined {
@@ -400,6 +451,12 @@ impl Clients {
             });
         }
     }
+}
+
+/// What a transaction drops or alters, as the first shard hears it.
+fn change_in(transaction: &Transaction) -> Option<&Write> {
+    let mut writes = transaction.writes.iter();
+    writes.find(|write| matches!(write, Write::ChangeTables { .. }))
 }
 
 /// Checks what is left once nothing is on its way any more.
@@ -444,7 +501,7 @@ fn check(c: &Cluster, clients: &Clients) {
     // How often each one was altered for sure, and the most that is possible because some have no answer.
     let mut alterations = BTreeMap::<TableNumber, (Version, Version)>::new();
     for (token, transaction) in c.sent.iter().enumerate() {
-        if let Some(Write::ChangeTables { redefined, .. }) = transaction.writes.first() {
+        if let Some(Write::ChangeTables { redefined, .. }) = change_in(transaction) {
             let answer = c.answers.get(&token);
             for table in redefined {
                 let (sure, possible) = alterations.entry(table.number).or_default();
@@ -453,6 +510,17 @@ fn check(c: &Cluster, clients: &Clients) {
             }
         }
     }
+    // Those that may have been made. The others can have named a number that went to another table.
+    let sent = c.sent.iter().enumerate();
+    let sent = sent.filter(|(token, _)| !matches!(c.answers.get(token), Some(Err(_))));
+    let sent = sent.flat_map(|(_, transaction)| &transaction.writes);
+    let never_there = sent.filter_map(|write| match write {
+        Write::CreateTable {
+            number, definition, ..
+        } if definition.is_empty() => *number,
+        _ => None,
+    });
+    let never_there: BTreeSet<_> = never_there.collect();
     let mut rows = BTreeMap::<(TableNumber, u64), Vec<Row>>::new();
     for shard in &c.shards {
         for number in (FIRST..tables.len() as u32).map(TableNumber::new) {
@@ -468,7 +536,12 @@ fn check(c: &Cluster, clients: &Clients) {
                 (sure..=possible).contains(&version),
                 "table {number}: {version}"
             );
-            assert_eq!(is_dropped, !left.contains_key(&number), "table {number}");
+            // The other shards don't hear of a table that is dropped by the transaction that makes it.
+            let is_known =
+                shard.state().tables().len() == tables.len() || !never_there.contains(&number);
+            if is_known {
+                assert_eq!(is_dropped, !left.contains_key(&number), "table {number}");
+            }
             if !is_dropped {
                 for (key, row) in rows_of(shard.state(), number) {
                     let id = id_of(&key);
@@ -502,13 +575,14 @@ fn check(c: &Cluster, clients: &Clients) {
 fn a_changed_table_changes_on_all_shards_and_takes_no_more_old_rows() {
     let (mut dropped, mut altered, mut hopeless, mut restarts) = (0, 0, 0, 0);
     let (mut tables, mut void, mut garbage, mut kept) = (0, 0, 0, 0);
-    let (mut waited, mut refused) = (0, [0; 2]);
+    let (mut waited, mut refused, mut numbered) = (0, [0; 2], [0; 2]);
     let reads = Arc::new([const { AtomicUsize::new(0) }; 2]);
     for seed in seeds(400) {
         println!("seed {seed}"); // Shown only if the test fails.
         let shards = 1 + seed as usize % 4;
         let mut c = Cluster::with_memory(seed, shards, 600 << (seed % 6));
         let first = (0..FIRST).map(|n| Write::CreateTable {
+            number: None,
             name: format!("first{n}").into(),
             definition: Kind::Table(None).encode(),
             needs: Vec::new(),
@@ -521,6 +595,11 @@ fn a_changed_table_changes_on_all_shards_and_takes_no_more_old_rows() {
             let shard = c.rng.below(shards as u64) as usize;
             clients.learn(&mut c);
             match c.rng.below(24) {
+                0 if c.rng.below(2) == 0 => {
+                    let new = clients.make_with_rows(&mut c, made);
+                    clients.submit(&mut c, new);
+                    made += 1;
+                }
                 0 => {
                     let name = NAMES[c.rng.below(3) as usize];
                     let mut writes = vec![clients.make(&mut c, name)];
@@ -580,7 +659,20 @@ fn a_changed_table_changes_on_all_shards_and_takes_no_more_old_rows() {
         altered += clients.altered.values().sum::<Version>();
         hopeless += clients.hopeless.len();
         waited += clients.waits.iter().filter(|w| w.clocks.is_some()).count();
-        for answer in c.answers.values() {
+        for (token, answer) in &c.answers {
+            let is_numbered = |write: &Write| {
+                matches!(
+                    write,
+                    Write::CreateTable {
+                        number: Some(_),
+                        ..
+                    }
+                )
+            };
+            if c.sent[*token].writes.iter().any(is_numbered) {
+                numbered[usize::from(answer.is_err())] += 1;
+                continue;
+            }
             match answer {
                 Err(Reject::Outdated(_)) => refused[0] += 1,
                 Err(Reject::TablesChanged(_)) => refused[1] += 1,
@@ -614,6 +706,8 @@ fn a_changed_table_changes_on_all_shards_and_takes_no_more_old_rows() {
     println!("refused: {refused:?}, reads: {reads:?}, {void} writes came too late");
     println!("{garbage} entries of dropped tables are left, and {kept} others");
     println!("{waited} times all holds had ended");
+    println!("tables with rows: {numbered:?}");
+    assert!(numbered.iter().all(|count| *count > 200));
     assert!(altered > 1_000 && waited > 500);
     assert!(dropped > 1_000 && restarts > 500 && hopeless > 500 && void > 20);
     assert!(refused.iter().chain(&reads).all(|count| *count > 200));

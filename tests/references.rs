@@ -263,6 +263,47 @@ fn nothing_refers_to_a_row_that_was_deleted() {
     }
 }
 
+/// A transaction makes a table together with rows, while somebody else deletes the row that these refer to.
+#[test]
+fn a_deletion_finds_the_rows_that_come_with_a_new_table() {
+    let (_dir, database) = database(4, false);
+    let mut a = database.connect().unwrap();
+    let mut b = database.connect().unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let mut refused = [0; 2];
+    for n in 0..500 {
+        a.run(&format!("INSERT INTO parents VALUES ({n}, 0)"))
+            .unwrap();
+        let sql = format!(
+            "BEGIN; CREATE TABLE new (id int PRIMARY KEY, parent int REFERENCES parents); \
+             INSERT INTO new VALUES (1, {n})"
+        );
+        a.run(&sql).unwrap();
+        let results = std::thread::scope(|scope| {
+            let made = scope.spawn(|| {
+                barrier.wait();
+                a.run("COMMIT")
+            });
+            barrier.wait();
+            // The new table is there before its client hears of it.
+            std::thread::sleep(std::time::Duration::from_micros(n % 50 * 40));
+            let deleted = b.run(&format!("DELETE FROM parents WHERE id = {n}"));
+            [made.join().unwrap(), deleted]
+        });
+        for (result, refused) in results.iter().zip(&mut refused) {
+            if let Err(e) = result {
+                assert!(["23503", "40001"].contains(&&*e.code), "{e:?}");
+                *refused += 1;
+            }
+        }
+        let is_left = results[1].is_err();
+        assert!(is_left || results[0].is_err(), "row {n} is missing");
+        a.run("ROLLBACK; DROP TABLE IF EXISTS new").unwrap();
+    }
+    // Who is first is up to chance.
+    println!("refused: {refused:?}");
+}
+
 /// With many rows at once, the rows that refer to them are found in another way.
 #[test]
 fn many_rows_can_be_deleted_at_once() {

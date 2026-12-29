@@ -1,0 +1,216 @@
+//! Tables and indexes that a transaction makes, and that it can use and alter before the commit.
+//!
+//! The transaction has a catalog of its own with these, see [`Table::is_new`]. Their numbers are the next ones after those
+//! of the tables that were there. All their rows are the transaction's own, so nothing asks the shards for any.
+//!
+//! Only rows need the number of a table before the commit. If there are some, shard 0 refuses the transaction if
+//! somebody else has made a table meanwhile. Otherwise it gives the table whatever number is next.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::*;
+use crate::sql::catalog::Reference;
+use crate::types::RowRange;
+
+/// A number for a catalog that only this transaction has.
+pub(super) fn next_view() -> u64 {
+    static VIEWS: AtomicU64 = AtomicU64::new(1);
+    VIEWS.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The newest definition of a table for rows that were written with an `old` one. A foreign key that was added after that
+/// with `NOT VALID` isn't about them.
+fn for_rows_of(old: &Table, newest: &Arc<Table>) -> Arc<Table> {
+    // The names can have changed since.
+    let is_known = |columns: &[usize]| old.references.iter().any(|r| r.columns == columns);
+    let mut references = newest.references.iter();
+    if references.all(|r| r.is_valid || is_known(&r.columns)) {
+        return newest.clone();
+    }
+    let mut table = Table::clone(newest);
+    let is_about_them = |r: &Reference| r.is_valid || is_known(&r.columns);
+    table.references.retain(is_about_them);
+    Arc::new(table)
+}
+
+impl Open {
+    /// Adds a new table or index, whose name is in `source`.
+    pub(super) fn make(
+        &mut self,
+        db: &Database,
+        source: Source,
+        definition: Arc<[u8]>,
+        needs: Vec<KnownTable>,
+    ) -> Result<(), SqlError> {
+        let (Source::Table(name) | Source::Index(name)) = &source else {
+            unreachable!("nothing else is made");
+        };
+        let name: Arc<str> = name.as_str().into();
+        let catalog = self.own.catalog(db);
+        let catalog = catalog.with(name.clone(), definition.clone(), next_view());
+        let catalog = Arc::new(catalog.map_err(ledger_error)?);
+        self.own.change_tables(self.own.pending(), catalog);
+        self.writes.writes.push(Write::CreateTable {
+            number: None,
+            name,
+            definition,
+            needs,
+        });
+        self.sources.push(source);
+        Ok(())
+    }
+
+    /// The index of the write that makes a new table, see [`Catalog::place_among_new`].
+    pub(super) fn write_that_makes(&self, place: usize) -> usize {
+        let writes = self.writes.writes.iter().enumerate();
+        let mut new = writes.filter(|(_, write)| matches!(write, Write::CreateTable { .. }));
+        let (index, _) = new.nth(place).expect("each new table has a write");
+        index
+    }
+
+    /// Makes a new table or index with another name and definition than before. An empty definition means that it is
+    /// dropped again. `catalog` already has the change, and `pending` what the transaction does to old tables.
+    pub(super) fn make_differently(
+        &mut self,
+        place: usize,
+        name: Arc<str>,
+        definition: Arc<[u8]>,
+        catalog: &Catalog,
+        pending: &Pending,
+    ) {
+        let index = self.write_that_makes(place);
+        // With IF NOT EXISTS, it could turn out that somebody else has made one with this name.
+        self.writes.must_be_new.insert(index);
+        self.sources[index] = match &self.sources[index] {
+            _ if definition.is_empty() => Source::Tables,
+            Source::Table(_) => Source::Table(name.to_string()),
+            _ => Source::Index(name.to_string()),
+        };
+        let mut needed = Vec::new();
+        if let Some(table) = catalog.table(&name) {
+            let others = table.references.iter();
+            let others = others.filter_map(|reference| catalog.table(&reference.table));
+            // If the transaction changes one, the commit fails anyway if somebody else has changed any table.
+            let others = others.filter(|t| !t.is_new && !pending.redefined.contains_key(&t.number));
+            needed.extend(others.map(|other| (other.number, other.version)));
+        }
+        let Write::CreateTable {
+            name: old_name,
+            definition: old_definition,
+            needs,
+            ..
+        } = &mut self.writes.writes[index]
+        else {
+            unreachable!("it makes a table");
+        };
+        *old_name = name;
+        *old_definition = definition;
+        needed.retain(|new| !needs.contains(new));
+        needs.extend(needed);
+    }
+
+    /// Notes the values that the transaction's own rows have for a new `UNIQUE` constraint. The commit makes their
+    /// entries.
+    pub(super) fn enter_own_rows(&mut self, db: &Database, name: &str) -> Result<(), SqlError> {
+        let catalog = self.own.catalog(db);
+        let (table, index) = catalog.index(name).expect("it was just made");
+        let everything = RowRange::default();
+        for (key, row) in self.own.of(table, None, &everything) {
+            let Some(value) = &row.value else { continue };
+            let row = table.decode_row(value).ok_or_else(tables_changed)?;
+            let Some((entry, _)) = index.unique_entry(table, &row) else {
+                continue;
+            };
+            let holders = self.holders.entry(entry).or_default();
+            holders.insert(key.clone());
+            if holders.len() > 1 {
+                let constraint = Constraint::Unique {
+                    name: name.into(),
+                    index: None,
+                };
+                return Err(constraint.broken(table));
+            }
+        }
+        Ok(())
+    }
+
+    /// Forgets the rows of new tables that were dropped again, and gives the others the newest definition of their
+    /// table, without the foreign keys that are only for rows written later. Must be called before the commit works out
+    /// what these rows need.
+    pub(super) fn finish_new_tables(&mut self, db: &Database) {
+        let catalog = self.own.catalog(db);
+        if catalog.new_number(0).is_none() {
+            return;
+        }
+        let tables = catalog.all_tables().filter(|table| table.is_new);
+        let tables: HashMap<_, _> = tables.map(|table| (table.number, table)).collect();
+        let mut is_gone = vec![false; self.writes.len()];
+        // Many rows have the same definition.
+        let mut last: Option<(Arc<Table>, Arc<Table>)> = None;
+        for (source, is_gone) in self.sources.iter_mut().zip(&mut is_gone) {
+            if let Source::Row(table, _) = source
+                && table.is_new
+            {
+                match tables.get(&table.number) {
+                    Some(newest) => {
+                        let known = last.take().filter(|(old, _)| Arc::ptr_eq(old, table));
+                        let (old, new) =
+                            known.unwrap_or_else(|| (table.clone(), for_rows_of(table, newest)));
+                        *table = new.clone();
+                        last = Some((old, new));
+                    }
+                    None => *is_gone = true,
+                }
+            }
+        }
+        self.retain_writes(|index, _| !is_gone[index]);
+    }
+
+    /// If there are rows of new tables, says which numbers these must get. Returns the writes that can only be there
+    /// already because of this: the rows, if another table has got the number, and tables that may not be somebody
+    /// else's, although it wouldn't matter otherwise.
+    pub(super) fn number_new_tables(&mut self, db: &Database) -> BTreeSet<usize> {
+        let catalog = self.own.catalog(db);
+        let mut relied_on = BTreeSet::new();
+        let is_new = |write: &Write| match write.key() {
+            Key::Row(key) => catalog.place_among_new(key.table).is_some(),
+            _ => false,
+        };
+        if !self.writes.writes.iter().any(is_new) {
+            // A table that was dropped again has only kept a number for the later ones.
+            self.retain_writes(|_, write| {
+                !matches!(write, Write::CreateTable { definition, .. } if definition.is_empty())
+            });
+            return relied_on;
+        }
+        let mut place = 0;
+        for (index, write) in self.writes.writes.iter_mut().enumerate() {
+            if let Write::CreateTable { number, .. } = write {
+                *number = catalog.new_number(place);
+                place += 1;
+                if self.writes.must_be_new.insert(index) {
+                    relied_on.insert(index);
+                }
+            } else if is_new(write) {
+                relied_on.insert(index);
+            }
+        }
+        relied_on
+    }
+
+    /// Leaves out some writes. What the transaction knows of its own rows is wrong afterwards.
+    fn retain_writes(&mut self, is_kept: impl Fn(usize, &Write) -> bool) {
+        let writes = std::mem::take(&mut self.writes.writes);
+        let sources = std::mem::take(&mut self.sources);
+        let must_be_new = std::mem::take(&mut self.writes.must_be_new);
+        for (index, (write, source)) in writes.into_iter().zip(sources).enumerate() {
+            if is_kept(index, &write) {
+                if must_be_new.contains(&index) {
+                    self.writes.must_be_new.insert(self.writes.len());
+                }
+                self.writes.writes.push(write);
+                self.sources.push(source);
+            }
+        }
+    }
+}

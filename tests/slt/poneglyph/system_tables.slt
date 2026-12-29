@@ -115,7 +115,7 @@ DROP TABLE a
 statement ok
 DROP TABLE a_pkey
 
-# A transaction sees what it does to a table, but not one that it makes.
+# A transaction sees what it does to a table.
 statement ok
 BEGIN
 
@@ -133,10 +133,12 @@ CREATE TABLE new (id int PRIMARY KEY)
 query I
 SELECT count(*) FROM pg_class WHERE relname = 'new'
 ----
-0
+1
 
-statement error (42P01)
+query T
 SELECT 'new'::regclass
+----
+new
 
 statement ok
 ROLLBACK

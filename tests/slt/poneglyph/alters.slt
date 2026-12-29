@@ -157,72 +157,11 @@ ROLLBACK
 statement ok
 BEGIN
 
-statement ok
-ALTER TABLE t ADD c int
-
-statement error (0A000)
-CREATE INDEX t_c ON t (c)
-
-statement ok
-ROLLBACK
-
-statement ok
-BEGIN
-
-statement ok
-ALTER TABLE t ADD c int
-
-statement error (0A000)
-CREATE TABLE u (id int PRIMARY KEY, t int REFERENCES t)
-
-statement ok
-ROLLBACK
-
-# The other way round.
-statement ok
-BEGIN
-
-statement ok
-CREATE INDEX t_b ON t (b)
-
-statement error (0A000)
-ALTER TABLE t DROP b
-
-statement ok
-ROLLBACK
-
-statement ok
-BEGIN
-
-statement ok
-CREATE TABLE u (id int PRIMARY KEY, t int REFERENCES t)
-
-statement error (0A000)
-ALTER TABLE t RENAME TO v
-
-statement ok
-ROLLBACK
-
-statement ok
-BEGIN
-
 statement count 1
 INSERT INTO t VALUES (12, 1, 'x', 1)
 
 statement error (0A000)
 ALTER TABLE t ADD c int
-
-statement ok
-ROLLBACK
-
-statement ok
-BEGIN
-
-statement ok
-CREATE TABLE u (id int PRIMARY KEY)
-
-statement error (0A000)
-ALTER TABLE u ADD c int
 
 statement ok
 ROLLBACK
@@ -369,6 +308,16 @@ statement ok
 BEGIN
 
 statement error (0A000)
+ALTER TABLE nodes ADD word text DEFAULT 'a' UNIQUE
+
+statement ok
+ROLLBACK
+
+# No old row has a value, so there is nothing to check.
+statement ok
+BEGIN
+
+statement ok
 ALTER TABLE nodes ADD word text UNIQUE
 
 statement ok

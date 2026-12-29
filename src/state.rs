@@ -575,6 +575,15 @@ impl State {
         numbers.contains(&number).then_some(*attempt)
     }
 
+    /// The undecided transaction that is about to make a table or an index.
+    fn making_tables(&self) -> Option<Attempt> {
+        let new = self.holds.iter().filter(|(_, hold)| {
+            let mut writes = hold.writes.iter();
+            writes.any(|write| matches!(write, LoggedWrite::CreateTable { .. }))
+        });
+        new.map(|(attempt, _)| *attempt).max()
+    }
+
     /// How often the list of tables has changed.
     fn changes(&self) -> u64 {
         changes(&self.tables)
@@ -885,8 +894,9 @@ impl State {
         self.posted.has(attempt, prepared_at)
     }
 
-    /// Checks this shard's part of a transaction, in order. Each write comes with its index in the
-    /// transaction, and each key appears once, except in [`Write::Exists`]. An error is about the first write with a problem.
+    /// Checks this shard's part of a transaction, in order, but what it drops and redefines comes first. Each write comes
+    /// with its index in the transaction, and each key appears once, except in [`Write::Exists`]. An error is about the
+    /// first write with a problem.
     ///
     /// Also returns the writes as the log can have them, without duplicates. If an undecided transaction is
     /// in the way of a write, nobody else can add to that row until all that do so have ended.
@@ -903,10 +913,26 @@ impl State {
         let mut writes = Vec::with_capacity(part.len());
         let mut size = 0;
         let mut new_rows = None;
-        for (index, write) in part {
+        // A new table can have a name that this frees, also if it only got the name after that.
+        let is_change = |(_, write): &&(usize, Write)| matches!(write, Write::ChangeTables { .. });
+        let others = part.iter().filter(|write| !is_change(write));
+        for (index, write) in part.iter().filter(is_change).chain(others) {
             let index = *index;
             if let Err(problem) = self.check_tables(index, write, versions) {
                 return Ok(Err(problem));
+            }
+            if let Write::CreateTable {
+                number: Some(number),
+                ..
+            } = write
+            {
+                let is_new =
+                    |write: &&LoggedWrite| matches!(write, LoggedWrite::CreateTable { .. });
+                let next = self.tables.len() + writes.iter().filter(is_new).count();
+                if number.get() as usize != next {
+                    let reject = Reject::TablesChanged(index);
+                    return Ok(Err(Problem::Rejected(index, reject)));
+                }
             }
             let holder = self.held_keys.get(&write.key()).copied();
             if let Write::Exists { key } = write {
@@ -1061,6 +1087,10 @@ impl State {
                 if let Some((attempt, _)) = &self.changing {
                     return Err(Problem::HeldBy(*attempt));
                 }
+                // It may have used the next number.
+                if let Some(attempt) = self.making_tables() {
+                    return Err(Problem::HeldBy(attempt));
+                }
                 needs.clone()
             }
             // The positions of columns never change.
@@ -1078,11 +1108,7 @@ impl State {
                 }
                 if self.shard == TABLES_SHARD {
                     // A new table can depend on those that this changes.
-                    let new = self.holds.iter().filter(|(_, hold)| {
-                        let mut writes = hold.writes.iter();
-                        writes.any(|write| matches!(write, LoggedWrite::CreateTable { .. }))
-                    });
-                    if let Some(attempt) = new.map(|(attempt, _)| *attempt).max() {
+                    if let Some(attempt) = self.making_tables() {
                         return Err(Problem::HeldBy(attempt));
                     }
                     if self.changes() != *changes {
@@ -1411,12 +1437,16 @@ impl State {
                 }
                 LoggedWrite::CreateTable { name, definition } => {
                     let known = self.table_with_name(name).is_some();
+                    let number = TableNumber::new(self.tables.len() as u32);
                     self.tables.push(Table {
                         name: name.clone(),
                         definition: definition.clone(),
                         posted_at: at,
                         version: 0,
                     });
+                    if definition.is_empty() {
+                        self.drop_tables(&[number])?;
+                    }
                     known
                 }
                 LoggedWrite::BuildIndex {

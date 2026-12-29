@@ -930,6 +930,41 @@ async fn a_node_that_is_away_only_stops_its_own_shards() {
     ] {
         assert_eq!(text(&two, sql).await.unwrap(), expected, "{sql}");
     }
+    // A table is used and altered on one node before the other one hears of it.
+    for (node, sql, expected) in [
+        (&two, "BEGIN", ""),
+        (&two, "CREATE TABLE fresh (id int PRIMARY KEY, n int)", ""),
+        (
+            &two,
+            "INSERT INTO fresh SELECT i, i FROM generate_series(1, 40) i",
+            "",
+        ),
+        (&two, "ALTER TABLE fresh ADD UNIQUE (n)", ""),
+        (&two, "ALTER TABLE fresh RENAME TO made", ""),
+        (&two, "SELECT count(*), sum(n) FROM made", "40|820"),
+        (&one, "SELECT to_regclass('made')", "null"),
+        (&two, "COMMIT", ""),
+        (&one, "SELECT count(*), sum(n) FROM made", "40|820"),
+        (&one, "SELECT id FROM made WHERE n = 17", "17"),
+        (
+            &one,
+            "INSERT INTO made VALUES (50, 17) ON CONFLICT DO NOTHING RETURNING id",
+            "",
+        ),
+        (&two, "BEGIN", ""),
+        (&two, "CREATE TABLE late (id int PRIMARY KEY)", ""),
+        (&two, "INSERT INTO late VALUES (1), (2), (3), (4)", ""),
+        (&one, "CREATE TABLE early (id text PRIMARY KEY)", ""),
+        (&one, "INSERT INTO early VALUES ('a'), ('b')", ""),
+        (&two, "SELECT count(*) FROM late", "4"),
+    ] {
+        assert_eq!(text(node, sql).await.unwrap(), expected, "{sql}");
+    }
+    let error = text(&two, "COMMIT").await.unwrap_err();
+    assert_eq!(error.code().unwrap().code(), "40001");
+    let sql = "SELECT id FROM early ORDER BY id";
+    assert_eq!(text(&two, sql).await.unwrap(), "a b");
+    text(&two, "DROP TABLE early, made").await.unwrap();
     let sql = "SELECT note FROM notes ORDER BY id";
     assert_eq!(text(&two, sql).await.unwrap(), "one two three");
 

@@ -1,0 +1,1289 @@
+# Tables that are used, altered and dropped in the transaction that makes them
+
+query ?
+CREATE TABLE old (id int PRIMARY KEY, name text)
+----
+
+query ?
+INSERT INTO old VALUES (1, 'one'), (2, 'two'), (3, 'three')
+----
+
+# A table can be used at once
+
+query ?
+BEGIN
+----
+
+query ?
+CREATE TABLE a (id int PRIMARY KEY, n int CHECK (n > 0), note text UNIQUE)
+----
+
+query ?
+SELECT * FROM a
+----
+
+query ?
+INSERT INTO a VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, NULL)
+----
+
+query ?
+SELECT * FROM a WHERE id > 1 ORDER BY id
+----
+2 20 y
+3 30 NULL
+
+query ?
+SELECT sum(n), count(note) FROM a
+----
+60 2
+
+query ?
+UPDATE a SET n = n + 1 WHERE id < 3
+----
+
+query ?
+UPDATE a SET n = n + 1 WHERE id = 1 RETURNING *
+----
+1 12 x
+
+query ?
+DELETE FROM a WHERE id = 3
+----
+
+query ?
+SELECT o.name, a.n FROM old o LEFT JOIN a USING (id) ORDER BY o.id
+----
+one 12
+two 21
+three NULL
+
+query ?
+SELECT relname, relkind FROM pg_class WHERE oid = 'a'::regclass OR oid IN (SELECT indexrelid FROM pg_index WHERE indrelid = 'a'::regclass) ORDER BY 1
+----
+a r
+a_note_key i
+a_pkey i
+
+query ?
+SELECT 'a'::regclass
+----
+a
+
+query ?
+COMMIT
+----
+
+query ?
+SELECT * FROM a ORDER BY id
+----
+1 12 x
+2 21 y
+
+query error (23505)
+INSERT INTO a VALUES (9, 1, 'x')
+
+# Errors
+
+query ?
+BEGIN
+----
+
+query ?
+CREATE TABLE b (id int PRIMARY KEY, n int CHECK (n > 0))
+----
+
+query error (23514)
+INSERT INTO b VALUES (1, -1)
+
+query ?
+ROLLBACK
+----
+
+query error (42P01)
+SELECT * FROM b
+
+query ?
+BEGIN
+----
+
+query ?
+CREATE TABLE b (id int PRIMARY KEY)
+----
+
+query error (42P01)
+SELECT * FROM nothing
+
+query ?
+ROLLBACK
+----
+
+# ON CONFLICT
+
+query ?
+BEGIN
+----
+
+query ?
+CREATE TABLE b (id int PRIMARY KEY, n int, u int UNIQUE)
+----
+
+query ?
+INSERT INTO b VALUES (1, 1, 1), (1, 2, 2), (2, 2, 3) ON CONFLICT DO NOTHING RETURNING id, n
+----
+1 1
+2 2
+
+query ?
+INSERT INTO b VALUES (1, 5, 6), (3, 3, 3) ON CONFLICT DO NOTHING
+----
+
+query ?
+SELECT * FROM b ORDER BY id
+----
+1 1 1
+2 2 3
+
+query ?
+INSERT INTO b VALUES (1, 7, 7), (4, 4, 4) ON CONFLICT (id) DO UPDATE SET n = b.n + excluded.n
+----
+
+query ?
+SELECT * FROM b ORDER BY id
+----
+1 8 1
+2 2 3
+4 4 4
+
+query ?
+INSERT INTO b VALUES (5, 9, 4) ON CONFLICT (u) DO UPDATE SET n = excluded.n RETURNING *
+----
+4 9 4
+
+query ?
+COMMIT
+----
+
+query ?
+SELECT * FROM b ORDER BY id
+----
+1 8 1
+2 2 3
+4 9 4
+
+query ?
+BEGIN
+----
+
+query ?
+CREATE TABLE c (id int PRIMARY KEY, n int)
+----
+
+query ?
+INSERT INTO c VALUES (1, 1), (2, 2)
+----
+
+query ?
+INSERT INTO c VALUES (1, 5), (3, 3) ON CONFLICT DO NOTHING
+----
+
+query ?
+SELECT * FROM c ORDER BY id
+----
+1 1
+2 2
+3 3
+
+query ?
+INSERT INTO c VALUES (1, 5), (4, 3) ON CONFLICT (id) DO UPDATE SET n = c.n + 1
+----
+
+query ?
+UPDATE c SET n = n * 2 WHERE id > 1
+----
+
+query ?
+SELECT * FROM c ORDER BY id
+----
+1 2
+2 4
+3 6
+4 6
+
+query ?
+COMMIT
+----
+
+query ?
+SELECT * FROM c ORDER BY id
+----
+1 2
+2 4
+3 6
+4 6
+
+query ?
+DROP TABLE b, c
+----
+
+# Foreign keys
+
+query ?
+BEGIN
+----
+
+query ?
+CREATE TABLE p (id int PRIMARY KEY)
+----
+
+query ?
+CREATE TABLE q (id int PRIMARY KEY, p int REFERENCES p, o int REFERENCES old)
+----
+
+query ?
+INSERT INTO p VALUES (1), (2)
+----
+
+query ?
+INSERT INTO q VALUES (1, 1, 1), (2, NULL, 2)
+----
+
+query ?
+DELETE FROM p WHERE id = 2
+----
+
+query ?
+SELECT * FROM q ORDER BY id
+----
+1 1 1
+2 NULL 2
+
+query ?
+COMMIT
+----
+
+query error (23503)
+DELETE FROM p
+
+query error (23503)
+DELETE FROM old WHERE id = 2
+
+query ?
+BEGIN
+----
+
+query ?
+CREATE TABLE r (id int PRIMARY KEY, o int REFERENCES old)
+----
+
+query ?
+INSERT INTO r VALUES (1, 3)
+----
+
+query error (23503)
+DELETE FROM old WHERE id = 3
+
+query ?
+ROLLBACK
+----
+
+query ?
+BEGIN
+----
+
+query ?
+CREATE TABLE r (id int PRIMARY KEY, o int REFERENCES old)
+----
+
+query ?
+INSERT INTO r VALUES (1, 3)
+----
+
+query ?
+DELETE FROM r
+----
+
+query ?
+DELETE FROM old WHERE id = 3
+----
+
+query ?
+COMMIT
+----
+
+query ?
+SELECT * FROM old ORDER BY id
+----
+1 one
+2 two
+
+query ?
+SELECT * FROM r
+----
+
+query ?
+BEGIN
+----
+
+query ?
+CREATE TABLE s (id int PRIMARY KEY)
+----
+
+query ?
+CREATE TABLE t (id int PRIMARY KEY, s int REFERENCES s)
+----
+
+query ?
+INSERT INTO s VALUES (1), (2)
+----
+
+query ?
+INSERT INTO t VALUES (1, 1)
+----
+
+query ?
+UPDATE s SET id = 3 WHERE id = 2
+----
+
+query error (23503)
+DELETE FROM s WHERE id = 1
+
+query ?
+ROLLBACK
+----
+
+# Altering it
+
+query ?
+BEGIN
+----
+
+query ?
+CREATE TABLE d (id int PRIMARY KEY, x int, y text)
+----
+
+query ?
+INSERT INTO d VALUES (1, 1, 'a'), (2, 2, 'b')
+----
+
+query ?
+ALTER TABLE d ADD COLUMN z int DEFAULT 5
+----
+
+query ?
+ALTER TABLE d ADD COLUMN w text
+----
+
+query ?
+SELECT * FROM d ORDER BY id
+----
+1 1 a 5 NULL
+2 2 b 5 NULL
+
+query ?
+INSERT INTO d VALUES (3, 3, 'c', 6, 'w')
+----
+
+query ?
+ALTER TABLE d DROP COLUMN x
+----
+
+query ?
+ALTER TABLE d RENAME COLUMN y TO yy
+----
+
+query ?
+ALTER TABLE d ALTER COLUMN z SET DEFAULT 8
+----
+
+query ?
+INSERT INTO d (id) VALUES (4)
+----
+
+query ?
+SELECT * FROM d ORDER BY id
+----
+1 a 5 NULL
+2 b 5 NULL
+3 c 6 w
+4 NULL 8 NULL
+
+query ?
+UPDATE d SET w = yy WHERE w IS NULL
+----
+
+query ?
+ALTER TABLE d RENAME TO e
+----
+
+query ?
+SELECT * FROM e ORDER BY id
+----
+1 a 5 a
+2 b 5 b
+3 c 6 w
+4 NULL 8 NULL
+
+query ?
+SELECT * FROM e WHERE id = 3
+----
+3 c 6 w
+
+query ?
+SAVEPOINT s
+----
+
+query error (42P01)
+SELECT * FROM d
+
+query ?
+ROLLBACK TO s
+----
+
+query ?
+ALTER TABLE e ADD CONSTRAINT e_z CHECK (z < 9)
+----
+
+query ?
+ALTER TABLE e ALTER COLUMN id SET NOT NULL
+----
+
+query ?
+SAVEPOINT s2
+----
+
+query error (23514)
+ALTER TABLE e ADD CONSTRAINT e_small CHECK (z < 6)
+
+query ?
+ROLLBACK TO s2
+----
+
+query error (23502)
+ALTER TABLE e ALTER COLUMN yy SET NOT NULL
+
+query ?
+ROLLBACK TO s2
+----
+
+query error (23514)
+INSERT INTO e VALUES (5, 'e', 10, 'w')
+
+query ?
+ROLLBACK TO s2
+----
+
+query ?
+ALTER TABLE e ADD UNIQUE (yy)
+----
+
+query ?
+ALTER TABLE e ADD COLUMN v int UNIQUE
+----
+
+query ?
+SAVEPOINT s3
+----
+
+query error (23505)
+INSERT INTO e VALUES (5, 'b', 1, 'w')
+
+query ?
+ROLLBACK TO s3
+----
+
+query ?
+INSERT INTO e VALUES (6, 'f', 1, 'w', 1)
+----
+
+query error (23505)
+ALTER TABLE e ADD CONSTRAINT e_z2 UNIQUE (z)
+
+query ?
+ROLLBACK TO s3
+----
+
+query ?
+ALTER TABLE e ALTER COLUMN z TYPE bigint
+----
+
+query error (23514)
+UPDATE e SET z = 3000000000 WHERE id = 1
+
+query ?
+ROLLBACK TO s3
+----
+
+query ?
+SELECT conname, contype FROM pg_constraint WHERE conrelid = 'e'::regclass AND contype <> 'n' AND contype <> 'p' ORDER BY 1
+----
+e_v_key u
+e_yy_key u
+e_z c
+
+query ?
+COMMIT
+----
+
+query ?
+SELECT * FROM e ORDER BY id
+----
+1 a 5 a NULL
+2 b 5 b NULL
+3 c 6 w NULL
+4 NULL 8 NULL NULL
+
+query error (23505)
+INSERT INTO e VALUES (5, 'b', 1, 'w')
+
+query error (23514)
+INSERT INTO e VALUES (5, 'q', 9, 'w')
+
+query ?
+INSERT INTO e VALUES (5, 'q', 8, 'w', 1)
+----
+
+# A new column that needs a value
+
+query ?
+BEGIN
+----
+
+query ?
+CREATE TABLE f (id int PRIMARY KEY)
+----
+
+query ?
+ALTER TABLE f ADD COLUMN a int NOT NULL
+----
+
+query ?
+INSERT INTO f VALUES (1, 1)
+----
+
+query ?
+SAVEPOINT s
+----
+
+query error (23502)
+ALTER TABLE f ADD COLUMN b int NOT NULL
+
+query ?
+ROLLBACK TO s
+----
+
+query error (23502)
+INSERT INTO f VALUES (2, NULL)
+
+query ?
+ROLLBACK TO s
+----
+
+query ?
+ALTER TABLE f ADD COLUMN c int NOT NULL DEFAULT 3, ADD CONSTRAINT f_c CHECK (c > a)
+----
+
+query ?
+COMMIT
+----
+
+query ?
+SELECT * FROM f
+----
+1 1 3
+
+query error (23514)
+INSERT INTO f VALUES (2, 2, 1)
+
+# New foreign keys
+
+query ?
+BEGIN
+----
+
+query ?
+CREATE TABLE g (id int PRIMARY KEY, o int, f int)
+----
+
+query ?
+INSERT INTO g VALUES (1, 1, 1), (2, 7, NULL)
+----
+
+query ?
+ALTER TABLE g ADD CONSTRAINT g_f FOREIGN KEY (f) REFERENCES f
+----
+
+query ?
+SAVEPOINT s
+----
+
+query error (23503)
+ALTER TABLE g ADD CONSTRAINT g_o FOREIGN KEY (o) REFERENCES old
+
+query ?
+ROLLBACK TO s
+----
+
+query ?
+DELETE FROM g WHERE id = 2
+----
+
+query ?
+ALTER TABLE g ADD CONSTRAINT g_o FOREIGN KEY (o) REFERENCES old
+----
+
+query ?
+SELECT * FROM old ORDER BY id
+----
+1 one
+2 two
+
+query ?
+COMMIT
+----
+
+query error (23503)
+DELETE FROM f
+
+query error (23503)
+DELETE FROM old WHERE id = 1
+
+query error (23503)
+INSERT INTO g VALUES (3, 1, 9)
+
+# Dropping it again
+
+query ?
+BEGIN
+----
+
+query ?
+CREATE TABLE h (id int PRIMARY KEY, u int UNIQUE)
+----
+
+query ?
+CREATE TABLE i (id int PRIMARY KEY, h int REFERENCES h)
+----
+
+query ?
+INSERT INTO h VALUES (1, 1)
+----
+
+query ?
+INSERT INTO i VALUES (1, 1)
+----
+
+query ?
+SAVEPOINT s
+----
+
+query error (2BP01)
+DROP TABLE h
+
+query ?
+ROLLBACK TO s
+----
+
+query ?
+DROP TABLE h CASCADE
+----
+
+query ?
+CREATE TABLE h (id text PRIMARY KEY)
+----
+
+query ?
+INSERT INTO h VALUES ('x')
+----
+
+query ?
+INSERT INTO i VALUES (2, 9)
+----
+
+query ?
+SELECT * FROM h
+----
+x
+
+query ?
+DROP TABLE i
+----
+
+query ?
+CREATE TABLE j (id int PRIMARY KEY)
+----
+
+query ?
+INSERT INTO j VALUES (4)
+----
+
+query ?
+COMMIT
+----
+
+query ?
+SELECT * FROM h
+----
+x
+
+query error (42P01)
+SELECT * FROM i
+
+query ?
+SELECT * FROM j
+----
+4
+
+query ?
+BEGIN
+----
+
+query ?
+CREATE TABLE k (id int PRIMARY KEY)
+----
+
+query ?
+INSERT INTO k VALUES (1)
+----
+
+query ?
+DROP TABLE k
+----
+
+query ?
+COMMIT
+----
+
+query error (42P01)
+SELECT * FROM k
+
+# Copying a table to change it
+
+query ?
+BEGIN
+----
+
+query ?
+CREATE TABLE new_h (id text PRIMARY KEY, n int NOT NULL)
+----
+
+query ?
+INSERT INTO new_h SELECT id, length(id) FROM h
+----
+
+query ?
+DROP TABLE h
+----
+
+query ?
+ALTER TABLE new_h RENAME TO h
+----
+
+query ?
+SELECT * FROM h
+----
+x 1
+
+query ?
+COMMIT
+----
+
+query ?
+SELECT * FROM h
+----
+x 1
+
+query ?
+BEGIN
+----
+
+query ?
+CREATE TABLE new_h (id text PRIMARY KEY, n int NOT NULL)
+----
+
+query ?
+INSERT INTO new_h SELECT id, n + 1 FROM h
+----
+
+query ?
+ALTER TABLE h RENAME TO old_h
+----
+
+query ?
+ALTER TABLE new_h RENAME TO h
+----
+
+query ?
+COMMIT
+----
+
+query ?
+SELECT h.n, old_h.n FROM h JOIN old_h USING (id)
+----
+2 1
+
+# Indexes
+
+query ?
+BEGIN
+----
+
+query ?
+CREATE TABLE l (id int PRIMARY KEY, n int)
+----
+
+query ?
+CREATE INDEX l_n ON l (n)
+----
+
+query ?
+INSERT INTO l SELECT i, i % 10 FROM generate_series(1, 100) i
+----
+
+query ?
+SELECT id FROM l WHERE n = 3 ORDER BY id LIMIT 3
+----
+3
+13
+23
+
+query ?
+CREATE INDEX old_name ON old (name)
+----
+
+query ?
+SELECT * FROM old WHERE name = 'one'
+----
+1 one
+
+query ?
+DROP INDEX l_n
+----
+
+query ?
+CREATE INDEX l_n2 ON l (n, id)
+----
+
+query ?
+ALTER INDEX l_n2 RENAME TO l_n3
+----
+
+query ?
+SELECT count(*) FROM l WHERE n = 4
+----
+10
+
+query ?
+COMMIT
+----
+
+query ?
+SELECT id FROM l WHERE n = 3 ORDER BY id LIMIT 3
+----
+3
+13
+23
+
+query ?
+SELECT * FROM old WHERE name = 'one'
+----
+1 one
+
+query ?
+SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = 'l'::regclass OR indrelid = 'old'::regclass ORDER BY 1
+----
+l_n3
+l_pkey
+old_name
+old_pkey
+
+# An old table that refers to a new one
+
+query ?
+BEGIN
+----
+
+query ?
+CREATE TABLE m (id int PRIMARY KEY)
+----
+
+query ?
+INSERT INTO m VALUES (1)
+----
+
+query ?
+ALTER TABLE old ADD COLUMN m int REFERENCES m
+----
+
+query ?
+CREATE TABLE n (id int PRIMARY KEY, old int REFERENCES old)
+----
+
+query ?
+COMMIT
+----
+
+query ?
+UPDATE old SET m = 1
+----
+
+query error (23503)
+DELETE FROM m
+
+query error (23503)
+UPDATE old SET m = 2
+
+# Changing old tables together with new ones
+
+query ?
+CREATE TABLE v (id int PRIMARY KEY, a int, b int)
+----
+
+query ?
+CREATE TABLE w (id int PRIMARY KEY)
+----
+
+query ?
+INSERT INTO v VALUES (1, 2, 3)
+----
+
+query ?
+BEGIN
+----
+
+query ?
+ALTER TABLE v ADD COLUMN c int DEFAULT 4
+----
+
+query ?
+CREATE INDEX v_c ON v (c)
+----
+
+query ?
+ALTER TABLE v ADD COLUMN d int UNIQUE
+----
+
+query ?
+CREATE TABLE x (id int PRIMARY KEY, v int REFERENCES v)
+----
+
+query ?
+INSERT INTO x VALUES (1, 1)
+----
+
+query ?
+ALTER TABLE v RENAME TO v2
+----
+
+query ?
+COMMIT
+----
+
+query ?
+SELECT * FROM v2 WHERE c = 4
+----
+1 2 3 4 NULL
+
+query ?
+UPDATE v2 SET d = 1
+----
+
+query error (23505)
+INSERT INTO v2 (id, d) VALUES (2, 1)
+
+query error (23503)
+INSERT INTO x VALUES (2, 2)
+
+query error (23503)
+DELETE FROM v2
+
+query ?
+BEGIN
+----
+
+query ?
+CREATE INDEX v_b ON v2 (b)
+----
+
+query ?
+CREATE INDEX v_a ON v2 (a)
+----
+
+query ?
+SELECT id FROM v2 WHERE b = 3
+----
+1
+
+query ?
+ALTER TABLE v2 DROP COLUMN b
+----
+
+query ?
+DROP INDEX v_a
+----
+
+query ?
+CREATE TABLE y (id int PRIMARY KEY, v int REFERENCES v2, w int REFERENCES w)
+----
+
+query ?
+SAVEPOINT s
+----
+
+query error (2BP01)
+DROP TABLE v2
+
+query ?
+ROLLBACK TO s
+----
+
+query ?
+DROP TABLE w CASCADE
+----
+
+query ?
+INSERT INTO y VALUES (1, 1, 1)
+----
+
+query ?
+COMMIT
+----
+
+query ?
+SELECT * FROM y
+----
+1 1 1
+
+query ?
+SELECT * FROM v2
+----
+1 2 4 1
+
+query ?
+BEGIN
+----
+
+query ?
+DROP TABLE x
+----
+
+query ?
+CREATE TABLE x (id text PRIMARY KEY)
+----
+
+query ?
+INSERT INTO x VALUES ('new')
+----
+
+query ?
+CREATE INDEX v_a ON v2 (a)
+----
+
+query ?
+DROP TABLE y, v2
+----
+
+query ?
+COMMIT
+----
+
+query ?
+SELECT * FROM x
+----
+new
+
+query error (42P01)
+SELECT * FROM v2
+
+# Savepoints
+
+query ?
+BEGIN
+----
+
+query ?
+SAVEPOINT s
+----
+
+query ?
+CREATE TABLE o (id int PRIMARY KEY, a int)
+----
+
+query ?
+INSERT INTO o VALUES (1, 1)
+----
+
+query ?
+ROLLBACK TO s
+----
+
+query ?
+CREATE TABLE o (id text PRIMARY KEY)
+----
+
+query ?
+INSERT INTO o VALUES ('b')
+----
+
+query ?
+SELECT * FROM o
+----
+b
+
+query ?
+SAVEPOINT s2
+----
+
+query ?
+ALTER TABLE o ADD COLUMN x int
+----
+
+query ?
+ROLLBACK TO s2
+----
+
+query ?
+INSERT INTO o VALUES ('c')
+----
+
+query ?
+RELEASE s
+----
+
+query ?
+COMMIT
+----
+
+query ?
+SELECT * FROM o ORDER BY id
+----
+b
+c
+
+query ?
+BEGIN
+----
+
+query ?
+CREATE TABLE IF NOT EXISTS u (id int PRIMARY KEY)
+----
+
+query ?
+CREATE TABLE IF NOT EXISTS u (id int PRIMARY KEY)
+----
+
+query ?
+INSERT INTO u VALUES (1)
+----
+
+query ?
+SAVEPOINT s
+----
+
+query error (42P07)
+CREATE TABLE u (id int PRIMARY KEY)
+
+query ?
+ROLLBACK TO s
+----
+
+query ?
+SELECT * FROM u FOR UPDATE
+----
+1
+
+query ?
+WITH x AS (SELECT * FROM u) INSERT INTO u SELECT id + 1 FROM x
+----
+
+query ?
+SELECT (SELECT max(id) FROM u), EXISTS (SELECT 1 FROM u WHERE id = 2)
+----
+2 t
+
+query ?
+COMMIT
+----
+
+query ?
+SELECT * FROM u ORDER BY id
+----
+1
+2
+
+# With NOT VALID, a foreign key is only about rows that are written later.
+statement ok
+CREATE TABLE nv_old (id int PRIMARY KEY, p int)
+
+statement ok
+INSERT INTO nv_old VALUES (1, 1)
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE nv_p (id int PRIMARY KEY)
+
+statement ok
+CREATE TABLE nv_c (id int PRIMARY KEY, p int, n int)
+
+statement ok
+INSERT INTO nv_c VALUES (1, 999, 0), (2, 998, 0)
+
+statement ok
+ALTER TABLE nv_c ADD CONSTRAINT nv_fk FOREIGN KEY (p) REFERENCES nv_p NOT VALID
+
+statement ok
+INSERT INTO nv_p VALUES (1), (2), (5)
+
+statement ok
+INSERT INTO nv_c VALUES (3, 5, 0)
+
+statement ok
+UPDATE nv_c SET p = 5 WHERE id = 2
+
+statement ok
+ALTER TABLE nv_c RENAME CONSTRAINT nv_fk TO nv_fk2
+
+statement ok
+COMMIT
+
+query III
+SELECT * FROM nv_c ORDER BY id
+----
+1 999 0
+2 5 0
+3 5 0
+
+query error (23503)
+INSERT INTO nv_c VALUES (4, 6, 0)
+
+statement ok
+DROP TABLE nv_c
+
+statement ok
+DROP TABLE nv_p
+
+# The rows of a table from before count when a row of a new one is deleted.
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE nv_p (id int PRIMARY KEY)
+
+statement ok
+INSERT INTO nv_p VALUES (1), (2)
+
+statement ok
+ALTER TABLE nv_old ADD COLUMN more int, ADD FOREIGN KEY (p) REFERENCES nv_p NOT VALID
+
+statement ok
+DELETE FROM nv_p WHERE id = 2
+
+query error (23503)
+DELETE FROM nv_p WHERE id = 1
+
+statement ok
+ROLLBACK
+
+statement ok
+DROP TABLE nv_old
