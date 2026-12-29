@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use sqlparser::ast;
 
-use super::query::plan_query;
+use super::query::{Untyped, plan_query};
 use super::{Joined, OutputColumn, Select, SortKey, Tables};
 use crate::sql::bind::Around;
 use crate::sql::catalog::{Column, Relation, Table};
@@ -72,7 +72,7 @@ pub(super) fn plan_source(
         let what = format!("FOR {} in a subquery", lock.lock_type);
         return Err(SqlError::unsupported(what));
     }
-    plan_query(query, tables, params, around, types)
+    plan_query(query, tables, params, around, Untyped::Gets(types))
 }
 
 impl Derived {
@@ -94,18 +94,19 @@ impl Derived {
             select,
         })
     }
+}
 
-    /// The column of the table in the query that this column shows as it is. A condition on that one can be
+impl Select {
+    /// The column of the table that this column of the result shows as it is. A condition on that one can be
     /// checked before anything is grouped or sorted.
     pub fn origin(&self, column: usize) -> Option<usize> {
-        let select = &self.select;
-        if select.limit.is_some() || select.offset.is_some() {
+        if self.limit.is_some() || self.offset.is_some() {
             return None;
         }
-        let Expr::Column(index) = select.output.get(column)? else {
+        let Expr::Column(index) = self.output.get(column)? else {
             return None;
         };
-        match &select.grouping {
+        match &self.grouping {
             None => Some(*index),
             Some(grouping) => match grouping.keys.get(*index)? {
                 Expr::Column(index) => Some(*index),
@@ -114,10 +115,9 @@ impl Derived {
         }
     }
 
-    /// The query with those conditions of `filter` that can be checked in it. They have to be checked again
+    /// Adds those conditions on the result that can be checked in this query. They have to be checked again
     /// outside, where the others are.
-    pub fn with_conditions(&self, filter: Option<&Expr>) -> Select {
-        let mut select = self.select.clone();
+    pub fn add_conditions(&mut self, filter: Option<&Expr>) {
         let mut rest: Vec<_> = filter.into_iter().collect();
         while let Some(condition) = rest.pop() {
             if let Expr::And(a, b) = condition {
@@ -136,14 +136,11 @@ impl Derived {
                 }
             });
             if !condition.has(Expr::is_random) {
-                select.add_condition(condition);
+                self.add_condition(condition);
             }
         }
-        select
     }
-}
 
-impl Select {
     /// Leaves out more rows of the tables.
     pub fn add_condition(&mut self, condition: Expr) {
         self.filter = Some(match self.filter.take() {
@@ -188,11 +185,16 @@ impl Select {
         }
     }
 
-    /// Calls `f` on every query in FROM and in `WITH`. For these, the row around them is that around this query.
+    /// Calls `f` on every query in FROM, in `WITH` and in an operation such as `UNION`. For these, the row around them is that around this query.
     pub fn visit_sources(&mut self, mut f: impl FnMut(&mut Self)) {
         for relation in &mut self.tables {
-            if let Relation::Query(query) = relation {
-                f(&mut Arc::make_mut(query).select);
+            match relation {
+                Relation::Query(query) => f(&mut Arc::make_mut(query).select),
+                Relation::Operation(operation) => {
+                    let inputs = &mut Arc::make_mut(operation).inputs;
+                    inputs.iter_mut().for_each(&mut f);
+                }
+                Relation::Table(_) | Relation::Schema(_) | Relation::With(_) => {}
             }
         }
         for with in &mut self.with {
@@ -232,6 +234,7 @@ impl Select {
                 match relation {
                     Relation::Table(table) if seen.insert(table.number) => tables.push(table),
                     Relation::Query(query) => rest.push(&query.select),
+                    Relation::Operation(operation) => rest.extend(&operation.inputs),
                     Relation::Table(_) | Relation::Schema(_) | Relation::With(_) => {}
                 }
             }

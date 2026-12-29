@@ -462,12 +462,12 @@ async fn what_is_not_supported_is_refused() {
         .await
         .unwrap();
     for sql in [
-        "SELECT DISTINCT b FROM t",
+        "SELECT DISTINCT ON (b) b FROM t",
         "SELECT * FROM t NATURAL JOIN t x",
         "SELECT * FROM t WHERE a = ANY (SELECT 1)",
         "SELECT * FROM t WHERE (a, 1) IN (SELECT 1, 1)",
         "WITH RECURSIVE x AS (SELECT 1) SELECT * FROM t",
-        "SELECT 1 UNION SELECT 2",
+        "SELECT 1 UNION VALUES (2)",
         "SELECT * FROM t FOR UPDATE SKIP LOCKED",
         "SELECT * FROM t, t x FOR UPDATE",
         "SELECT * FROM t TABLESAMPLE BERNOULLI (1)",
@@ -690,7 +690,11 @@ async fn huge_expressions_do_not_stop_the_server() {
     let selects = format!("SELECT 1, 1{}", " UNION SELECT 1, 1".repeat(1_000));
     assert_eq!(failure(&client, &selects).await.0, "54001");
     let selects = format!("SELECT 1, 1{}", " UNION SELECT 1, 1".repeat(99));
-    assert_eq!(failure(&client, &selects).await.0, "0A000");
+    assert_eq!(client.query(&selects, &[]).await.unwrap().len(), 1);
+    // Each of these is within the next one, and can't be put together with it.
+    let alternating = " UNION ALL SELECT 1 EXCEPT ALL SELECT 2".repeat(49);
+    let selects = format!("SELECT 1{alternating}");
+    assert_eq!(client.query(&selects, &[]).await.unwrap().len(), 50);
     // These would double in size with every level if the first part were copied.
     let nest = |levels, before: &str, after: &str| {
         let whole = |inner, _| format!("{before} ({inner}) {after}");
@@ -810,6 +814,9 @@ async fn many_clients_at_once_keep_the_books_balanced() {
                            GROUP BY a.id, a.entries, a.balance
                            HAVING count(e.id) <> a.entries
                                OR coalesce(sum(e.amount), 0) + 20 <> a.balance";
+                assert_eq!(text(&client, sql).await.unwrap(), "");
+                let sql = "SELECT id, balance, entries FROM accounts EXCEPT ALL
+                           SELECT id, balance, entries FROM accounts";
                 assert_eq!(text(&client, sql).await.unwrap(), "");
                 audits += 1;
             }

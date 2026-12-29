@@ -6,10 +6,10 @@ statement ok
 INSERT INTO t VALUES (1, 1), (2, 1)
 
 statement error (0A000)
-SELECT DISTINCT b FROM t
+SELECT DISTINCT ON (b) a, b FROM t ORDER BY b, a
 
 statement error (0A000)
-SELECT a FROM t UNION SELECT b FROM t
+SELECT a FROM t UNION VALUES (1)
 
 statement error (0A000)
 SELECT x.a FROM t x NATURAL JOIN t y
@@ -61,7 +61,7 @@ statement error (0A000)
 SELECT a FROM (SELECT a FROM t) x FOR UPDATE
 
 statement error (0A000)
-SELECT a + (SELECT 1), count(*) FROM t GROUP BY (SELECT count(a) FROM t UNION SELECT 1)
+SELECT a + (SELECT 1), count(*) FROM t GROUP BY (SELECT count(a) FROM t FETCH FIRST 1 ROW ONLY)
 
 statement error (0A000)
 WITH RECURSIVE x AS (SELECT 1) SELECT 1

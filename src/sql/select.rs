@@ -30,6 +30,7 @@ use crate::types::{RowKey, RowRange, ShardId};
 
 mod access;
 mod dependent;
+mod operation;
 mod part;
 mod scan;
 pub(super) mod subquery;
@@ -542,10 +543,11 @@ pub(super) fn fetch(
             return Ok(vec![part.finish()]);
         }
         Relation::Query(query) => {
-            let mut inner = query.with_conditions(select.filter.as_ref());
+            let mut inner = query.select.clone();
+            inner.add_conditions(select.filter.as_ref());
             if let Some(lookup) = lookup {
                 for (index, column) in lookup.columns.iter().enumerate() {
-                    if let Some(origin) = query.origin(*column) {
+                    if let Some(origin) = query.select.origin(*column) {
                         let values = lookup.keys.iter().map(|key| key[index].clone());
                         let set = Arc::new(values.collect());
                         inner.add_condition(Expr::InSet(Expr::Column(origin).into(), set));
@@ -573,6 +575,12 @@ pub(super) fn fetch(
                 }
             }
             return Ok(vec![part.finish()]);
+        }
+        Relation::Operation(operation) => {
+            // It can have the rows of a table many times.
+            let reserved = memory.unwrap_or(&db.join_memory).reserve(0)?;
+            let part = Part::new(&**select, needed, Some(reserved));
+            return Ok(vec![operation::run(db, operation, part, own, reading)?]);
         }
     };
 

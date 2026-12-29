@@ -1,0 +1,619 @@
+# UNION, INTERSECT and EXCEPT
+
+statement ok
+CREATE TABLE accounts (id int PRIMARY KEY, owner text, kind text, day date)
+
+statement ok
+CREATE TABLE entries (account int, id int, amount bigint NOT NULL, fee numeric, PRIMARY KEY (account, id))
+
+statement ok
+INSERT INTO accounts VALUES (1, 'ann', 'cash', '2026-01-01'), (2, 'bob', 'cash', '2026-01-02'), (3, 'ann', 'card', NULL), (4, 'cid', NULL, NULL), (5, 'ann', 'cash', '2026-01-01')
+
+statement ok
+INSERT INTO entries VALUES (1, 1, 100, 1.5), (1, 2, -30, NULL), (2, 1, 30, 2), (3, 1, 7, 0), (3, 2, 8, NULL), (3, 3, 8, 2), (5, 1, 100, 7)
+
+query ?
+SELECT id FROM accounts UNION SELECT account FROM entries ORDER BY id
+----
+1
+2
+3
+4
+5
+
+query ?
+SELECT id FROM accounts UNION ALL SELECT account FROM entries ORDER BY id
+----
+1
+1
+1
+2
+2
+3
+3
+3
+3
+4
+5
+5
+
+query ?
+SELECT id FROM accounts UNION DISTINCT SELECT account FROM entries ORDER BY 1 DESC LIMIT 2 OFFSET 1
+----
+4
+3
+
+query ?
+SELECT id FROM accounts INTERSECT SELECT account FROM entries ORDER BY id
+----
+1
+2
+3
+5
+
+query ?
+SELECT account FROM entries INTERSECT SELECT id FROM accounts ORDER BY account
+----
+1
+2
+3
+5
+
+query ?
+SELECT account FROM entries INTERSECT ALL SELECT id FROM accounts ORDER BY account
+----
+1
+2
+3
+5
+
+query ?
+SELECT account FROM entries INTERSECT ALL SELECT account FROM entries WHERE id < 3 ORDER BY 1
+----
+1
+1
+2
+3
+3
+5
+
+query ?
+SELECT id FROM accounts EXCEPT SELECT account FROM entries ORDER BY id
+----
+4
+
+query ?
+SELECT account FROM entries EXCEPT SELECT 3 ORDER BY account
+----
+1
+2
+5
+
+query ?
+SELECT account FROM entries EXCEPT ALL SELECT id FROM accounts ORDER BY account
+----
+1
+3
+3
+
+query ?
+SELECT account FROM entries EXCEPT ALL SELECT id FROM accounts EXCEPT ALL SELECT 3 ORDER BY account
+----
+1
+3
+
+query ?
+SELECT account FROM entries EXCEPT ALL (SELECT id FROM accounts EXCEPT ALL SELECT 3) ORDER BY account
+----
+1
+3
+3
+3
+
+query ?
+SELECT account FROM entries EXCEPT (SELECT id FROM accounts EXCEPT SELECT 3) ORDER BY account
+----
+3
+
+query ?
+SELECT account FROM entries EXCEPT ALL SELECT id FROM accounts EXCEPT SELECT 1 ORDER BY account
+----
+3
+
+query ?
+SELECT kind FROM accounts EXCEPT SELECT 'card' ORDER BY kind
+----
+cash
+NULL
+
+query ?
+SELECT kind FROM accounts INTERSECT SELECT NULL
+----
+NULL
+
+query ?
+SELECT owner, kind FROM accounts EXCEPT SELECT owner, 'cash' FROM accounts ORDER BY 1, 2
+----
+ann card
+cid NULL
+
+# Which one goes first
+
+query ?
+SELECT 1 UNION SELECT 2 INTERSECT SELECT 3
+----
+1
+
+query ?
+(SELECT 1 UNION SELECT 2) INTERSECT SELECT 3
+----
+
+query ?
+SELECT 1 UNION ALL SELECT 1 UNION SELECT 1
+----
+1
+
+query ?
+SELECT 1 UNION SELECT 1 UNION ALL SELECT 1
+----
+1
+1
+
+query ?
+SELECT 1 UNION ALL (SELECT 1 UNION SELECT 1)
+----
+1
+1
+
+query ?
+SELECT 1 UNION (SELECT 1 UNION ALL SELECT 1)
+----
+1
+
+query ?
+SELECT 1 UNION ALL SELECT 1 EXCEPT SELECT 2
+----
+1
+
+query ?
+SELECT 1 UNION ALL SELECT 1 EXCEPT ALL SELECT 1
+----
+1
+
+query ?
+SELECT 1 EXCEPT SELECT 1 UNION ALL SELECT 1
+----
+1
+
+query ?
+SELECT 1 UNION ALL SELECT 1 INTERSECT ALL SELECT 1
+----
+1
+1
+
+query ?
+((SELECT 1) UNION ALL ((SELECT 1)))
+----
+1
+1
+
+# Parts with an order and an end of their own
+
+query ?
+(SELECT id FROM accounts ORDER BY id DESC LIMIT 2) UNION ALL (SELECT account FROM entries ORDER BY account LIMIT 2) ORDER BY 1
+----
+1
+1
+4
+5
+
+query ?
+(SELECT id, owner FROM accounts ORDER BY owner DESC, id LIMIT 2) UNION ALL SELECT 9, 'x' ORDER BY owner LIMIT 2
+----
+2 bob
+4 cid
+
+query ?
+(SELECT amount FROM entries ORDER BY amount LIMIT 1) UNION ALL (SELECT amount FROM entries ORDER BY amount DESC, id LIMIT 1) ORDER BY amount DESC LIMIT 1
+----
+100
+
+query ?
+(SELECT id FROM accounts UNION SELECT 7 ORDER BY id DESC LIMIT 2) UNION ALL SELECT 5 ORDER BY id
+----
+5
+5
+7
+
+query ?
+((SELECT id FROM accounts UNION SELECT 7) ORDER BY id DESC LIMIT 2)
+----
+7
+5
+
+query ?
+(SELECT id FROM accounts) ORDER BY id DESC LIMIT 2
+----
+5
+4
+
+query ?
+(SELECT id FROM accounts ORDER BY id DESC) LIMIT 2
+----
+5
+4
+
+query ?
+WITH x AS (SELECT 1 AS a) (SELECT a FROM x UNION SELECT 3) ORDER BY a DESC
+----
+3
+1
+
+query ?
+SELECT (SELECT 1 AS x UNION (SELECT 1)), ((SELECT 2 AS y UNION SELECT 2 AS z))
+----
+1 2
+
+query ?
+(WITH x AS (SELECT 1 AS a) SELECT a FROM x) UNION ALL SELECT 2 ORDER BY a
+----
+1
+2
+
+query ?
+SELECT id FROM accounts UNION ALL SELECT id FROM accounts ORDER BY id DESC LIMIT 3
+----
+5
+5
+4
+
+query ?
+SELECT kind, id FROM accounts UNION ALL SELECT owner, id FROM accounts ORDER BY kind DESC NULLS LAST, id LIMIT 4
+----
+cid 4
+cash 1
+cash 2
+cash 5
+
+query ?
+SELECT count(*), 1 FROM accounts UNION ALL SELECT amount, 2 FROM entries GROUP BY amount ORDER BY 2, 1 DESC LIMIT 3
+----
+5 1
+100 2
+30 2
+
+# Types
+
+query ?
+SELECT id FROM accounts WHERE id = 1 UNION ALL SELECT amount FROM entries WHERE id = 3 ORDER BY 1
+----
+1
+8
+
+query ?
+SELECT 1 UNION SELECT 1.0
+----
+1
+
+query ?
+SELECT 1 UNION ALL SELECT 2.50 ORDER BY 1
+----
+1
+2.50
+
+query ?
+SELECT day FROM accounts UNION SELECT CAST('2026-01-01 00:00:00+00' AS timestamptz) ORDER BY 1
+----
+2026-01-01 00:00:00+00
+2026-01-02 00:00:00+00
+NULL
+
+query ?
+SELECT NULL UNION SELECT NULL
+----
+NULL
+
+query ?
+SELECT NULL UNION ALL SELECT id FROM accounts WHERE id = 1 ORDER BY 1
+----
+1
+NULL
+
+query ?
+SELECT '7' UNION ALL SELECT id FROM accounts WHERE id = 1 ORDER BY 1
+----
+1
+7
+
+query ?
+SELECT id FROM accounts WHERE id = 1 UNION ALL SELECT 1 UNION ALL SELECT 2.5 ORDER BY 1
+----
+1
+1
+2.5
+
+query ?
+SELECT id FROM accounts WHERE id = 1 EXCEPT SELECT 1.0
+----
+
+query ?
+SELECT day FROM accounts WHERE id = 1 UNION SELECT '2026-03-01' ORDER BY 1
+----
+2026-01-01
+2026-03-01
+
+query ?
+SELECT 1 + a FROM (SELECT '1' AS a UNION SELECT 2) x ORDER BY 1
+----
+2
+3
+
+statement error (42804)
+SELECT NULL UNION SELECT NULL UNION SELECT 1
+
+statement error (22P02)
+SELECT 1 UNION SELECT 'a'
+
+statement error (22P02)
+SELECT 'a' UNION SELECT 1
+
+statement error (42804)
+SELECT owner FROM accounts UNION SELECT id FROM accounts
+
+statement error (42804)
+SELECT DISTINCT '7' UNION SELECT 1
+
+statement error (42804)
+(SELECT '7' ORDER BY 1) UNION SELECT 1
+
+statement error (42601)
+SELECT 1, 2 UNION SELECT 1
+
+statement error (42601)
+SELECT 1 EXCEPT SELECT 1, 2
+
+statement error (42601)
+SELECT * FROM accounts INTERSECT SELECT id FROM accounts
+
+# What ORDER BY can name
+
+query ?
+SELECT id AS a, 2 AS b FROM accounts WHERE id < 3 UNION SELECT 0 AS c, 1 AS a ORDER BY a
+----
+0 1
+1 2
+2 2
+
+query ?
+SELECT id AS a FROM accounts UNION SELECT 7 ORDER BY (a) DESC LIMIT 1
+----
+7
+
+statement error (0A000)
+SELECT id FROM accounts UNION SELECT 1 ORDER BY id + 1
+
+statement error (42703)
+SELECT id FROM accounts UNION SELECT account FROM entries ORDER BY account
+
+statement error (42P01)
+SELECT id FROM accounts UNION SELECT 1 ORDER BY accounts.id
+
+statement error (42P10)
+SELECT id FROM accounts UNION SELECT 1 ORDER BY 2
+
+statement error (42702)
+SELECT id, id FROM accounts UNION SELECT 1, 1 ORDER BY id
+
+statement error (0A000)
+SELECT id FROM accounts UNION SELECT account FROM entries FOR UPDATE
+
+statement error (2201W)
+SELECT id FROM accounts UNION SELECT 1 LIMIT -1
+
+statement error (42703)
+SELECT id FROM accounts UNION SELECT 1 LIMIT id
+
+statement error (42703)
+SELECT id FROM accounts UNION SELECT nothing FROM accounts
+
+statement error (42601)
+SELECT id FROM accounts UNION SELECT count(*), 1 FROM accounts
+
+statement error (42601)
+SELECT id FROM accounts ORDER BY id UNION SELECT 1
+
+statement error (42601)
+(SELECT id FROM accounts ORDER BY id) ORDER BY id
+
+statement error (42601)
+(SELECT id FROM accounts LIMIT 2) LIMIT 1
+
+# In other queries
+
+query ?
+SELECT owner, sum(n) FROM (SELECT owner, 1 AS n FROM accounts UNION ALL SELECT owner, amount FROM accounts a JOIN entries e ON e.account = a.id) x GROUP BY owner ORDER BY owner
+----
+ann 196
+bob 31
+cid 1
+
+query ?
+SELECT * FROM (SELECT id, owner FROM accounts UNION ALL SELECT account, 'e' FROM entries) x WHERE id = 3 ORDER BY owner
+----
+3 ann
+3 e
+3 e
+3 e
+
+query ?
+SELECT * FROM (SELECT id, owner FROM accounts UNION SELECT account, 'e' FROM entries) x WHERE id = 3 AND owner <> 'q' ORDER BY owner
+----
+3 ann
+3 e
+
+query ?
+SELECT * FROM (SELECT id FROM accounts EXCEPT SELECT account FROM entries) x WHERE id > 3
+----
+4
+
+query ?
+SELECT * FROM (SELECT id FROM accounts INTERSECT ALL SELECT account FROM entries) x WHERE id > 2 ORDER BY id
+----
+3
+5
+
+query ?
+SELECT * FROM (SELECT id FROM accounts UNION SELECT 9 LIMIT 100) x WHERE id > 3 ORDER BY id
+----
+4
+5
+9
+
+query ?
+SELECT x.id, e.amount FROM (SELECT 1 AS id UNION SELECT 2) x JOIN entries e ON e.account = x.id ORDER BY 1, 2
+----
+1 -30
+1 100
+2 30
+
+query ?
+SELECT a.id, x.w FROM accounts a LEFT JOIN (SELECT account, 'e' AS w FROM entries UNION SELECT 4, 'four') x ON x.account = a.id ORDER BY 1, 2
+----
+1 e
+2 e
+3 e
+4 four
+5 e
+
+query ?
+SELECT a, b FROM (SELECT 1, 2 UNION SELECT 3, 4) AS x (a, b) ORDER BY a
+----
+1 2
+3 4
+
+query ?
+SELECT count(*) FROM (SELECT 1 UNION ALL SELECT 1) x
+----
+2
+
+query ?
+SELECT id FROM accounts WHERE id IN (SELECT 1 UNION SELECT account FROM entries WHERE amount = 30) ORDER BY id
+----
+1
+2
+
+query ?
+SELECT id FROM accounts WHERE id NOT IN (SELECT account FROM entries EXCEPT SELECT 2) ORDER BY id
+----
+2
+4
+
+query ?
+SELECT EXISTS (SELECT id FROM accounts EXCEPT SELECT account FROM entries), EXISTS (SELECT 1 EXCEPT SELECT 1)
+----
+t f
+
+query ?
+SELECT (SELECT 1 UNION SELECT 1)
+----
+1
+
+query ?
+SELECT (SELECT 1 AS a UNION SELECT 1 AS b) + 1
+----
+2
+
+statement error (21000)
+SELECT (SELECT 1 UNION SELECT 2)
+
+# With columns of the query around it
+
+query error (42702)
+SELECT id, (SELECT a.id UNION SELECT a.id) FROM accounts a ORDER BY id
+
+query ?
+SELECT id, (SELECT amount FROM entries WHERE account = a.id UNION ALL SELECT 1000 ORDER BY 1 DESC LIMIT 1) FROM accounts a ORDER BY id
+----
+1 1000
+2 1000
+3 1000
+4 1000
+5 1000
+
+query ?
+SELECT id FROM accounts a WHERE EXISTS (SELECT 1 FROM entries WHERE account = a.id AND amount < 0 UNION SELECT 1 FROM accounts b WHERE b.id > a.id AND b.owner = a.owner) ORDER BY id
+----
+1
+3
+
+query ?
+SELECT id FROM accounts a WHERE id IN (SELECT account FROM entries EXCEPT SELECT account FROM entries WHERE id = 2 AND amount < a.id) ORDER BY id
+----
+2
+3
+5
+
+query ?
+SELECT id, (SELECT count(*) FROM (SELECT account FROM entries UNION ALL SELECT id FROM accounts) x WHERE account = a.id) FROM accounts a ORDER BY id
+----
+1 3
+2 2
+3 4
+4 1
+5 2
+
+statement error (0A000)
+SELECT id FROM accounts a WHERE EXISTS (SELECT 1 UNION SELECT 2 ORDER BY a.id)
+
+# With WITH
+
+query ?
+WITH x AS (SELECT id FROM accounts WHERE id < 3) SELECT id FROM x UNION ALL SELECT id FROM x ORDER BY id
+----
+1
+1
+2
+2
+
+query ?
+WITH x AS (SELECT id FROM accounts WHERE id < 3), y AS (SELECT id FROM x UNION SELECT 9) SELECT id FROM y EXCEPT SELECT id FROM x
+----
+9
+
+query ?
+WITH x AS (SELECT 1 AS a UNION SELECT 2) SELECT p.a, q.a FROM x p, x q ORDER BY 1, 2
+----
+1 1
+1 2
+2 1
+2 2
+
+query ?
+SELECT id FROM accounts WHERE id < 3 UNION (WITH x AS (SELECT 5 AS a) SELECT a FROM x UNION ALL SELECT a FROM x) ORDER BY id
+----
+1
+2
+5
+
+# In changes
+
+query ?
+INSERT INTO entries (account, id, amount) SELECT id, 10, 0 FROM accounts WHERE id < 3 UNION ALL SELECT 4, 1, 5 ORDER BY 1 RETURNING account, id, amount
+----
+1 10 0
+2 10 0
+4 1 5
+
+query ?
+WITH gone AS (SELECT 1 AS n UNION SELECT 2) DELETE FROM entries WHERE id = 10 AND account IN (SELECT n FROM gone) RETURNING id
+----
+10
+10
+
+query ?
+SELECT count(*) FROM entries
+----
+8
+
+statement error (42804)
+INSERT INTO entries (account, id, amount) SELECT '4', 9, 5 UNION ALL SELECT '5', 9, 5

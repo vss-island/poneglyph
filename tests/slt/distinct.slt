@@ -1,0 +1,275 @@
+# SELECT DISTINCT
+
+statement ok
+CREATE TABLE accounts (id int PRIMARY KEY, owner text, kind text, day date)
+
+statement ok
+CREATE TABLE entries (account int, id int, amount bigint NOT NULL, fee numeric, PRIMARY KEY (account, id))
+
+statement ok
+INSERT INTO accounts VALUES (1, 'ann', 'cash', '2026-01-01'), (2, 'bob', 'cash', '2026-01-02'), (3, 'ann', 'card', NULL), (4, 'cid', NULL, NULL), (5, 'ann', 'cash', '2026-01-01')
+
+statement ok
+INSERT INTO entries VALUES (1, 1, 100, 1.5), (1, 2, -30, NULL), (2, 1, 30, 2), (3, 1, 7, 0), (3, 2, 8, NULL), (3, 3, 8, 2), (5, 1, 100, 7)
+
+query ?
+SELECT DISTINCT owner FROM accounts ORDER BY owner
+----
+ann
+bob
+cid
+
+query ?
+SELECT DISTINCT kind FROM accounts ORDER BY kind
+----
+card
+cash
+NULL
+
+query ?
+SELECT DISTINCT kind FROM accounts ORDER BY kind NULLS FIRST LIMIT 2
+----
+NULL
+card
+
+query ?
+SELECT DISTINCT owner, kind FROM accounts ORDER BY 2 DESC, 1
+----
+cid NULL
+ann cash
+bob cash
+ann card
+
+query ?
+SELECT DISTINCT * FROM accounts ORDER BY id DESC LIMIT 2 OFFSET 1
+----
+4 cid NULL NULL
+3 ann card NULL
+
+query ?
+SELECT DISTINCT owner AS o FROM accounts ORDER BY o DESC
+----
+cid
+bob
+ann
+
+query ?
+SELECT DISTINCT upper(owner) FROM accounts ORDER BY upper(owner)
+----
+ANN
+BOB
+CID
+
+query ?
+SELECT DISTINCT upper(owner) AS u, kind FROM accounts WHERE kind IS NOT NULL ORDER BY upper(owner), kind
+----
+ANN card
+ANN cash
+BOB cash
+
+query ?
+SELECT ALL owner FROM accounts ORDER BY id
+----
+ann
+bob
+ann
+cid
+ann
+
+query ?
+SELECT DISTINCT 1 FROM accounts
+----
+1
+
+query ?
+SELECT DISTINCT 1 FROM accounts WHERE id > 9
+----
+
+query ?
+SELECT DISTINCT 1
+----
+1
+
+query ?
+SELECT DISTINCT 'a', NULL
+----
+a NULL
+
+query ?
+SELECT DISTINCT kind FROM accounts WHERE owner = 'ann' ORDER BY 1
+----
+card
+cash
+
+query ?
+SELECT DISTINCT a.owner, e.amount FROM accounts a JOIN entries e ON e.account = a.id ORDER BY 1, 2
+----
+ann -30
+ann 7
+ann 8
+ann 100
+bob 30
+
+# With groups, their results are compared.
+
+query ?
+SELECT DISTINCT count(*) FROM entries GROUP BY account ORDER BY 1
+----
+1
+2
+3
+
+query ?
+SELECT DISTINCT count(*) AS n, sum(amount) FROM entries GROUP BY account ORDER BY n DESC, 2 LIMIT 2
+----
+3 23
+2 70
+
+query ?
+SELECT DISTINCT sum(amount) FROM entries
+----
+223
+
+query ?
+SELECT DISTINCT count(*) FROM entries WHERE false
+----
+0
+
+query ?
+SELECT DISTINCT owner FROM accounts GROUP BY owner, kind ORDER BY owner
+----
+ann
+bob
+cid
+
+query ?
+SELECT DISTINCT count(*) FROM entries GROUP BY account HAVING count(*) > 1 ORDER BY 1 LIMIT (SELECT 1) OFFSET (SELECT count(*) FROM accounts WHERE id > 4)
+----
+3
+
+query ?
+SELECT DISTINCT count(*) + (SELECT 1) FROM entries GROUP BY account ORDER BY 1 LIMIT (SELECT 2 + (SELECT 0))
+----
+2
+3
+
+query ?
+SELECT DISTINCT (SELECT max(id) FROM accounts), count(*) FROM entries GROUP BY account ORDER BY 2 LIMIT (SELECT 1) OFFSET (SELECT 1)
+----
+5 2
+
+# In other queries, and with subqueries
+
+query ?
+SELECT count(*) FROM (SELECT DISTINCT owner, kind FROM accounts) x
+----
+4
+
+query ?
+SELECT * FROM (SELECT DISTINCT owner, kind FROM accounts) x WHERE owner = 'ann' ORDER BY kind
+----
+ann card
+ann cash
+
+query ?
+SELECT * FROM (SELECT DISTINCT owner, kind FROM accounts LIMIT 100) x WHERE owner = 'ann' ORDER BY kind
+----
+ann card
+ann cash
+
+query ?
+SELECT id FROM accounts WHERE id IN (SELECT DISTINCT account FROM entries) ORDER BY id
+----
+1
+2
+3
+5
+
+query ?
+SELECT id, (SELECT count(*) FROM (SELECT DISTINCT amount FROM entries) x WHERE amount > id) FROM accounts ORDER BY id
+----
+1 4
+2 4
+3 4
+4 4
+5 4
+
+query ?
+SELECT id, (SELECT DISTINCT amount FROM entries e WHERE e.account = a.id AND amount > 90) FROM accounts a ORDER BY id
+----
+1 100
+2 NULL
+3 NULL
+4 NULL
+5 100
+
+query ?
+SELECT DISTINCT (SELECT count(*) FROM entries e WHERE e.account = a.id) FROM accounts a ORDER BY 1
+----
+0
+1
+2
+3
+
+query ?
+SELECT DISTINCT (SELECT count(*) FROM entries e WHERE e.account = a.id) AS n FROM accounts a ORDER BY n DESC LIMIT 2
+----
+3
+2
+
+query ?
+SELECT DISTINCT (SELECT count(*) FROM entries e WHERE e.account = a.id) FROM accounts a ORDER BY (SELECT count(*) FROM entries e WHERE e.account = a.id)
+----
+0
+1
+2
+3
+
+query ?
+WITH x AS (SELECT DISTINCT owner FROM accounts) SELECT a.owner, b.owner FROM x a JOIN x b ON a.owner < b.owner ORDER BY 1, 2
+----
+ann bob
+ann cid
+bob cid
+
+query ?
+SELECT count(*) FROM (SELECT DISTINCT owner FROM accounts LIMIT 2) x
+----
+2
+
+query ?
+SELECT EXISTS (SELECT DISTINCT owner FROM accounts)
+----
+t
+
+statement ok
+CREATE TABLE owners (name text PRIMARY KEY, n int)
+
+query ?
+INSERT INTO owners SELECT DISTINCT owner, 1 FROM accounts ORDER BY 1 LIMIT 2 RETURNING *
+----
+ann 1
+bob 1
+
+statement error (42804)
+INSERT INTO owners SELECT DISTINCT 'x', '5'
+
+# It can only be sorted by what it shows.
+
+statement error (42P10)
+SELECT DISTINCT owner FROM accounts ORDER BY id
+
+statement error (42P10)
+SELECT DISTINCT owner FROM accounts ORDER BY upper(owner)
+
+statement error (42P10)
+SELECT DISTINCT count(*) FROM entries GROUP BY account ORDER BY account
+
+statement error (42P10)
+SELECT DISTINCT owner FROM accounts ORDER BY 2
+
+statement error (42703)
+SELECT DISTINCT owner FROM accounts ORDER BY nothing
+
+statement error (0A000)
+SELECT DISTINCT owner FROM accounts FOR UPDATE

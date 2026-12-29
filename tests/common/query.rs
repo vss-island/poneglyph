@@ -434,6 +434,11 @@ impl<'a> Generator<'a> {
             }
             let e = g.sensible(ty, 1);
             let rows = g.inner_rows();
+            if g.rng.one_in(4) {
+                let op = g.operator();
+                let other = g.sensible(ty, 1);
+                return format!("SELECT {e}{rows} {op} SELECT {other}{}", g.inner_rows());
+            }
             match g.rng.one_in(3) {
                 true => format!("SELECT {e}{rows} ORDER BY k LIMIT {}", g.rng.below(5)),
                 false => format!("SELECT {e}{rows}"),
@@ -453,7 +458,28 @@ impl<'a> Generator<'a> {
     fn all_columns(&mut self) -> String {
         self.within_from(|g| {
             let rows = g.inner_rows();
-            match g.rng.below(3) {
+            match g.rng.below(6) {
+                3 => format!("SELECT DISTINCT *{rows}"),
+                4 => {
+                    // Each `k` is still there only once.
+                    let op = g.rng.pick(&[
+                        "UNION",
+                        "INTERSECT",
+                        "INTERSECT ALL",
+                        "EXCEPT",
+                        "EXCEPT ALL",
+                    ]);
+                    format!("SELECT *{rows} {op} SELECT *{}", g.inner_rows())
+                }
+                5 => {
+                    let k = g.rng.below(ROWS);
+                    let mut half = |op| {
+                        let condition = g.condition(1);
+                        let table = g.inner_table();
+                        format!("SELECT * FROM {table} WHERE {condition} AND k {op} {k}")
+                    };
+                    format!("{} UNION ALL {}", half("<"), half(">="))
+                }
                 0 => {
                     let (limit, offset) = (g.rng.below(ROWS), g.rng.below(3));
                     format!("SELECT *{rows} ORDER BY k LIMIT {limit} OFFSET {offset}")
@@ -620,7 +646,13 @@ impl<'a> Generator<'a> {
 
     pub fn condition(&mut self, depth: usize) -> String {
         if self.table.is_some() && self.rng.one_in(30) {
-            let rows = self.within(|g| format!("SELECT 1{}", g.inner_rows()));
+            let rows = self.within(|g| {
+                let sql = format!("SELECT 1{}", g.inner_rows());
+                match g.rng.one_in(5) {
+                    true => format!("{sql} {} SELECT 1{}", g.operator(), g.inner_rows()),
+                    false => sql,
+                }
+            });
             return format!("EXISTS {rows}");
         }
         match self.rng.below(12) {
@@ -812,6 +844,125 @@ impl<'a> Generator<'a> {
         self.finish(sql, unordered)
     }
 
+    fn operator(&mut self) -> &'static str {
+        self.rng.pick(&[
+            "UNION",
+            "UNION",
+            "UNION ALL",
+            "UNION ALL",
+            "INTERSECT",
+            "INTERSECT ALL",
+            "EXCEPT",
+            "EXCEPT ALL",
+        ])
+    }
+
+    /// A value for a result in which equal rows are compared. Which one of 1 and 1.0 stays isn't defined.
+    fn compared(&mut self, ty: Ty, depth: usize) -> String {
+        let e = self.sensible(ty, depth);
+        match ty {
+            Numeric => format!("CAST({e} AS text)"),
+            _ => e,
+        }
+    }
+
+    /// `ORDER BY` all of the columns, so that there is only one possible order.
+    fn order_by_all(&mut self, columns: usize) -> String {
+        let mut positions: Vec<_> = (1..=columns).collect();
+        let mut order = Vec::new();
+        while !positions.is_empty() {
+            let position = positions.swap_remove(self.rng.below(positions.len()));
+            order.push(format!("{position}{}", self.direction()));
+        }
+        let mut sql = format!(" ORDER BY {}", order.join(", "));
+        if self.rng.one_in(3) {
+            sql += &format!(" LIMIT {}", self.rng.below(ROWS));
+        }
+        if self.rng.one_in(4) {
+            sql += &format!(" OFFSET {}", self.rng.below(10));
+        }
+        sql
+    }
+
+    /// Different rows, or different results of groups.
+    pub fn distinct_query(&mut self) -> Query {
+        let from = self.from();
+        let count = 1 + self.rng.below(3);
+        let is_grouped = self.rng.one_in(3);
+        let output: Vec<_> = (0..count)
+            .map(|_| {
+                let ty = self.rng.pick(&TYPES);
+                match is_grouped {
+                    true => {
+                        let f = self.rng.pick(&["count", "min", "max"]);
+                        let ty = self.rng.pick(&[Int2, Int4, Int8, Text, Timestamptz, Date]);
+                        format!("{f}({})", self.sensible(ty, 1))
+                    }
+                    false => self.compared(ty, 2),
+                }
+            })
+            .collect();
+        let mut sql = format!("SELECT DISTINCT {} FROM {from}", output.join(", "));
+        if self.rng.one_in(2) {
+            sql += &format!(" WHERE {}", self.filter());
+        }
+        if is_grouped {
+            let ty = self.rng.pick(&TYPES);
+            sql += &format!(" GROUP BY {}", self.column(ty.column()));
+        }
+        let unordered = self.rng.one_in(3);
+        if !unordered {
+            sql += &self.order_by_all(count);
+        }
+        self.finish(sql, unordered)
+    }
+
+    /// `UNION`, `INTERSECT` and `EXCEPT` of a few queries.
+    pub fn operation_query(&mut self) -> Query {
+        let count = 1 + self.rng.below(3);
+        let types: Vec<_> = (0..count).map(|_| self.rng.pick(&TYPES)).collect();
+        let mut sql = self.operand(&types);
+        for _ in 0..1 + self.rng.below(3) {
+            let (op, other) = (self.operator(), self.operand(&types));
+            sql = match self.rng.below(5) {
+                0 => format!("({sql}) {op} {other}"),
+                1 => format!("{other} {op} ({sql})"),
+                2 => format!("({sql}{}) {op} {other}", self.order_by_all(count)),
+                _ => format!("{sql} {op} {other}"),
+            };
+        }
+        let unordered = self.rng.one_in(3);
+        if !unordered {
+            sql += &self.order_by_all(count);
+        }
+        self.finish(sql, unordered)
+    }
+
+    fn operand(&mut self, types: &[Ty]) -> String {
+        let from = self.from();
+        let output: Vec<_> = types
+            .iter()
+            .map(|ty| {
+                // Columns have equal values more often.
+                let ty = match ty {
+                    Int2 | Int4 | Int8 => self.rng.pick(&INTEGERS),
+                    ty => *ty,
+                };
+                match self.rng.below(12) {
+                    0 => "NULL".into(),
+                    1..=6 if ty != Numeric => self.column(ty.column()),
+                    _ => self.compared(ty, 2),
+                }
+            })
+            .collect();
+        let distinct = self.rng.pick(&["", "", "", "DISTINCT "]);
+        let sql = format!("SELECT {distinct}{} FROM {from}", output.join(", "));
+        match self.rng.one_in(3) {
+            true => sql,
+            false => format!("{sql} WHERE {}", self.filter()),
+        }
+    }
+
     fn aggregate(&mut self) -> String {
         match self.rng.below(5) {
             0 => "count(*)".into(),
@@ -960,9 +1111,11 @@ impl<'a> Generator<'a> {
         if self.rng.one_in(5) {
             return self.plain_query();
         }
-        self.whole(|g| match g.rng.one_in(2) {
-            true => g.groups_query(),
-            false => g.rows_query(),
+        self.whole(|g| match g.rng.below(6) {
+            0 | 1 => g.groups_query(),
+            2 => g.distinct_query(),
+            3 => g.operation_query(),
+            _ => g.rows_query(),
         })
     }
 

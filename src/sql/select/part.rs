@@ -9,8 +9,8 @@ type Groups = HashMap<Vec<Value>, Vec<Total>>;
 
 /// The result so far on one shard.
 pub(in crate::sql) struct Part<S> {
-    select: S,
-    needed: Option<usize>,
+    pub(super) select: S,
+    pub(super) needed: Option<usize>,
     /// The rows come in the order of the result.
     pub(super) is_ordered: bool,
     /// The shard hasn't heard of the index that the scan asked for.
@@ -98,7 +98,14 @@ impl<S: Deref<Target = Select>> Part<S> {
                     }
                 }
             }
-            return Ok(Progress::More);
+            // Any of the groups will do, and there is nothing more to learn about those that are here.
+            let is_any = self.select.order.is_empty()
+                && self.select.having.is_none()
+                && grouping.aggregates.is_empty();
+            return Ok(match self.needed {
+                Some(needed) if is_any && self.groups.len() >= needed => Progress::Full,
+                _ => Progress::More,
+            });
         }
         let sorted = !self.select.order.is_empty() && !self.is_ordered;
         let is_full = |rows: &Vec<_>| self.needed.is_some_and(|n| rows.len() >= n);
