@@ -46,6 +46,7 @@ async fn change(a: &Client, b: &Client, seed: u64) {
             if x.is_ok() != y.is_ok() {
                 // Only a query can leave out rows that it doesn't need.
                 assert!(query.can_fail && query.sql.contains("SELECT"));
+                assert!(is_data_error(&x) || is_data_error(&y), "{x:?} {y:?}");
                 end = "ROLLBACK";
                 if is_alone && !query.sql.starts_with("SELECT") {
                     // Only one of them has changed its rows.

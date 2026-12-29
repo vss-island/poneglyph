@@ -16,7 +16,7 @@ use tokio::task::block_in_place;
 
 use super::addition::load_row;
 use super::catalog::{Catalog, Edition, NewIndex, Pending, Reference, Relation, Table, encode_row};
-use super::change::{self, Found, OwnRow, OwnRows, Step, Version};
+use super::change::{self, Found, MAX_WORK, OwnRow, OwnRows, Step, Version};
 use super::error::{SqlError, code};
 use super::expr::Expr;
 use super::insert::{self, NewRow};
@@ -1848,6 +1848,7 @@ impl Open {
         let mut written = HashSet::new();
         let mut output = Vec::new();
         let (mut changed, mut inserted, mut steps) = (Vec::new(), Vec::new(), Vec::new());
+        let mut kept = 0;
         for row in rows {
             let key = key_of(&row.values);
             if key.as_ref().is_some_and(|key| written.contains(key)) {
@@ -1872,6 +1873,13 @@ impl Open {
             // And if they are found by other values than the primary key, a shard can't find them again.
             let can_repeat = insert.returning.is_none() && !step.sets_keys() && index.is_none();
             let step = can_repeat.then_some(step);
+            // Each has its own copy of what the subqueries returned, and shards don't take more than this.
+            let step = step.filter(|step| {
+                let fits = |len: &usize| kept + len <= MAX_WORK;
+                let len = step.len().filter(fits);
+                kept += len.unwrap_or(0);
+                len.is_some()
+            });
             match old {
                 Some((old, posted_at)) => {
                     changed.push(Found {

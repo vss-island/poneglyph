@@ -510,6 +510,33 @@ fn a_join_counts_the_memory_of_its_groups() {
 }
 
 #[test]
+fn the_long_numbers_of_sums_count() {
+    let meter = Meter::default();
+    let _other = meter.reserve((1 << 30) - (4 << 20)).unwrap();
+    let grouped = "SELECT id, sum(price) FROM items GROUP BY id";
+    let select = Arc::new(select(grouped, &shop()));
+    let mut part = Part::new(select, None, Some(meter.reserve(0).unwrap()));
+    let long = |sign: &str| Value::parse(&format!("{sign}1e30000"), Type::Numeric).unwrap();
+    let (more, less) = (long(""), long("-"));
+    let mut add = |id: i64, n: &Value| {
+        part.add(&|i| match i {
+            0 => Value::Int(id),
+            _ => n.clone(),
+        })
+    };
+    // One sum that grows and shrinks takes no more than its largest value.
+    for _ in 0..500 {
+        add(0, &more).unwrap();
+        add(0, &less).unwrap();
+    }
+    // Each of these has about 12,500 bytes.
+    let failed = (1..2_000).find_map(|id| Some((id, add(id, &more).err()?.code)));
+    let (groups, code) = failed.expect("it has no limit");
+    assert_eq!(code, code::OUT_OF_MEMORY);
+    assert!((250..350).contains(&groups), "{groups}");
+}
+
+#[test]
 fn columns_are_only_compared_by_value_if_their_order_stays() {
     let column = || Box::new(Expr::Column(3));
     let cast = |from, to| Expr::Cast(column(), from, to);

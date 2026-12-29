@@ -341,6 +341,8 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
   - `WHERE id IN (SELECT …)` looks up up to 10,000 values by the primary key or an index. With more, it reads every row.
   - In `SELECT * FROM (SELECT account, sum(amount) FROM entries GROUP BY account) AS totals WHERE account = 7`, only the
     entries of one account are read. That works for columns that the inner query shows as they are, if it has no `LIMIT`.
+  - An expression with a subquery in `GROUP BY` has to be written in the same way in the rest of the query, also with the
+    same names of tables in front of columns.
   - What a subquery has read isn't checked again at the `COMMIT`. If two clients run
     `UPDATE accounts SET balance = (SELECT sum(amount) FROM entries WHERE …)` while entries are added, the older sum can
     stay. `balance = balance + …` can't get lost in this way.

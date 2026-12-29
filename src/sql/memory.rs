@@ -65,6 +65,11 @@ impl Reserved {
         Ok(())
     }
 
+    /// Notes that this much isn't used any more, but keeps it for later.
+    pub fn reuse(&mut self, bytes: usize) {
+        self.used = self.used.saturating_sub(bytes);
+    }
+
     /// Takes over what another one has reserved of the same meter.
     pub fn add(&mut self, mut other: Self) {
         self.reserved += std::mem::take(&mut other.reserved);
@@ -102,6 +107,17 @@ pub(super) fn size_of_values(values: &[Value]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_not_used_any_more_is_used_first() {
+        let mut memory = Meter::default().reserve(0).unwrap();
+        for _ in 0..10 {
+            memory.grow(LIMIT / 2).unwrap();
+            memory.reuse(LIMIT / 2);
+        }
+        memory.grow(LIMIT / 2).unwrap();
+        assert_eq!(memory.grow(LIMIT).unwrap_err().code, code::OUT_OF_MEMORY);
+    }
 
     #[test]
     fn everything_reserved_is_given_back() {

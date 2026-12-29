@@ -88,10 +88,12 @@ impl<S: Deref<Target = Select>> Part<S> {
                 match &aggregate.arg {
                     None => total.add(Value::Bool(true))?,
                     Some(arg) => {
-                        let before = total.size_of_best();
+                        let before = total.size_of_values();
                         total.add(arg.eval(row)?)?;
                         if let Some(memory) = &mut self.memory {
-                            memory.grow(total.size_of_best().saturating_sub(before))?;
+                            let after = total.size_of_values();
+                            memory.grow(after.saturating_sub(before))?;
+                            memory.reuse(before.saturating_sub(after));
                         }
                     }
                 }
@@ -169,8 +171,8 @@ impl PartResult {
     /// The memory that it takes.
     fn size(&self) -> usize {
         let groups = self.groups.iter().map(|(key, totals)| {
-            let best = totals.iter().map(Total::size_of_best).sum::<usize>();
-            size_of_group(key, totals.len()) + best
+            let values = totals.iter().map(Total::size_of_values).sum::<usize>();
+            size_of_group(key, totals.len()) + values
         });
         self.rows.iter().map(size_of_row).sum::<usize>() + groups.sum::<usize>()
     }
@@ -221,7 +223,7 @@ fn sortable(select: &Select, row: Row) -> Result<Sortable, SqlError> {
     Ok((order.collect::<Result<_, _>>()?, output))
 }
 
-/// The memory of a group without the values of `min` and `max`. The table of groups can be half empty.
+/// The memory of a group without the values of its aggregates. The table of groups can be half empty.
 fn size_of_group(key: &[Value], aggregates: usize) -> usize {
     let entry = 2 * size_of::<(Vec<Value>, Vec<Total>)>();
     entry + size_of_values(key) + aggregates * size_of::<Total>()
@@ -401,10 +403,11 @@ impl Total {
         }
     }
 
-    fn size_of_best(&self) -> usize {
-        self.best
-            .as_ref()
-            .map_or(0, |v| size_of_values(std::slice::from_ref(v)))
+    /// The memory of the values that it holds, which can be long.
+    fn size_of_values(&self) -> usize {
+        let best = self.best.as_ref();
+        let best = best.map_or(0, |v| size_of_values(std::slice::from_ref(v)));
+        best + self.numeric.as_bigint_and_scale().0.bits() as usize / 8
     }
 
     fn merge(&mut self, other: Self) -> Result<(), SqlError> {

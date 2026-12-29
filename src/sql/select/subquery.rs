@@ -7,7 +7,7 @@ use crate::sql::plan::{Subquery, SubqueryKind};
 #[derive(Default)]
 pub(crate) struct Answers {
     list: Vec<Answer>,
-    /// What the sets take.
+    /// What the values and sets take.
     _memory: Vec<Reserved>,
 }
 
@@ -120,6 +120,7 @@ pub(super) fn answer_at(
                             "more than one row returned by a subquery used as an expression";
                         return Err(SqlError::new(code::CARDINALITY, message));
                     }
+                    answers._memory.extend(output.memory);
                     Answer::Value(value)
                 }
                 SubqueryKind::Set => {

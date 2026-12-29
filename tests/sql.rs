@@ -905,6 +905,16 @@ async fn joins_that_are_too_large_are_refused() {
     // What a query has used is free again after it, also if it has failed.
     let sql = "SELECT a, length(s) FROM t, big ORDER BY 1 DESC LIMIT 1";
     assert_eq!(text(&client, sql).await.unwrap(), "2999|200000");
+    // Shards don't get such large results of subqueries for every row, so the changes are made here.
+    let values = (0..200).map(|n| format!("({n}, 0)")).collect::<Vec<_>>();
+    let sql = format!(
+        "CREATE TABLE sizes (a int PRIMARY KEY, n int); INSERT INTO sizes VALUES (7, 0);
+         INSERT INTO sizes VALUES {} ON CONFLICT (a) DO UPDATE SET n = length((SELECT s FROM big))",
+        values.join(",")
+    );
+    client.batch_execute(&sql).await.unwrap();
+    let sql = "SELECT count(*), sum(n), max(a) FROM sizes";
+    assert_eq!(text(&client, sql).await.unwrap(), "200|200000|199");
 
     let tables = |n: usize| (0..n).map(|n| format!("t t{n}")).collect::<Vec<_>>();
     let sql = format!(

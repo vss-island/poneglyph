@@ -180,8 +180,7 @@ impl Step {
 
     /// The bytes that it takes in a message, or `None` if it is too large to send along.
     pub fn len(&self) -> Option<usize> {
-        let len = postcard::to_stdvec(self).ok()?.len();
-        (len <= MAX_STEP).then_some(len)
+        postcard::serialize_with_flavor(self, Length(0)).ok()
     }
 
     /// The work of computing the change of a row, see [`MAX_WORK`]. An expression can name a long text
@@ -274,6 +273,30 @@ impl Step {
         }
         self.table.check_row(&new)?;
         Ok(Some(Some(new)))
+    }
+}
+
+/// Counts the bytes of a message up to [`MAX_STEP`], so that the values of a large subquery aren't all gone
+/// through for every row.
+struct Length(usize);
+
+impl postcard::ser_flavors::Flavor for Length {
+    type Output = usize;
+
+    fn try_extend(&mut self, data: &[u8]) -> postcard::Result<()> {
+        self.0 += data.len();
+        match self.0 <= MAX_STEP {
+            true => Ok(()),
+            false => Err(postcard::Error::SerializeBufferFull),
+        }
+    }
+
+    fn try_push(&mut self, byte: u8) -> postcard::Result<()> {
+        self.try_extend(&[byte])
+    }
+
+    fn finalize(self) -> postcard::Result<usize> {
+        Ok(self.0)
     }
 }
 
@@ -516,5 +539,26 @@ impl OwnRows {
             })
         });
         rows.filter(|(key, _)| range.contains(&key.key))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_length_of_a_step_is_known_up_to_the_limit() {
+        let table = Arc::new(Table::of_numbers(crate::numbers::TableNumber::new(4), 1));
+        let step = |bytes: usize| {
+            let text = Expr::Const(Value::Text("x".repeat(bytes)));
+            Step::unconditional(&table, Some(vec![(0, text)]))
+        };
+        let encoded = |step: &Step| postcard::to_stdvec(step).unwrap().len();
+        let rest = encoded(&step(MAX_STEP)) - MAX_STEP;
+        for bytes in [0, 1_000, MAX_STEP - rest] {
+            let step = step(bytes);
+            assert_eq!(step.len(), Some(encoded(&step)));
+        }
+        assert_eq!(step(MAX_STEP - rest + 1).len(), None);
     }
 }
