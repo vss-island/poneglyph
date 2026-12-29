@@ -92,7 +92,10 @@ impl<S: Deref<Target = Select>> Part<S> {
                     None => total.add(Value::Bool(true))?,
                     Some(arg) => {
                         let before = total.size_of_values();
-                        total.add(arg.eval(row)?)?;
+                        match &aggregate.listing {
+                            None => total.add(arg.eval(row)?)?,
+                            Some(plan) => total.add_to_list(arg, plan, aggregate.distinct, row)?,
+                        }
                         if let Some(memory) = &mut self.memory {
                             let after = total.size_of_values();
                             memory.grow(after.saturating_sub(before))?;
@@ -246,9 +249,11 @@ fn compute(exprs: &[Expr], row: Row) -> Result<Vec<Value>, SqlError> {
     let mut size = 0;
     let values = exprs.iter().map(|e| {
         let value = e.eval(row)?;
-        if let Value::Text(text) = &value {
-            size += text.len();
-        }
+        size += match &value {
+            Value::Text(text) => text.len(),
+            Value::Array(items) => size_of_values(items),
+            _ => 0,
+        };
         check_row_size(size)?;
         Ok(value)
     });
@@ -413,8 +418,68 @@ struct Total {
     best: Option<Value>,
     /// With `DISTINCT`, all values so far. They are only added up at the end.
     values: Option<HashSet<Value>>,
-    /// The memory that these take.
+    /// What `array_agg` and `string_agg` put together, in no order yet.
+    list: Vec<Listed>,
+    /// The memory that these two take.
     size: usize,
+}
+
+/// A value for `array_agg` or `string_agg`.
+#[derive(Debug, Serialize, Deserialize)]
+struct Listed {
+    value: Value,
+    /// What it is sorted by. Empty with DISTINCT, because that is the value.
+    order: Vec<Value>,
+    /// What comes before it, for `string_agg`.
+    delimiter: Value,
+}
+
+/// Puts the values of `array_agg` or `string_agg` together.
+fn put_together(mut list: Vec<Listed>, aggregate: &Aggregate) -> Result<Value, SqlError> {
+    let plan = aggregate.listing.as_ref().expect("it is one of these two");
+    fn by(listed: &Listed, index: usize, distinct: bool) -> &Value {
+        match distinct {
+            true => &listed.value,
+            false => &listed.order[index],
+        }
+    }
+    list.sort_by(|a, b| {
+        let by = |listed, index| by(listed, index, aggregate.distinct);
+        let by_order = plan.order.iter().enumerate();
+        let mut by_order = by_order.map(|(index, (_, descending, nulls_first))| {
+            compare(by(a, index), by(b, index), *descending, *nulls_first)
+        });
+        let order = by_order.find(|order| order.is_ne());
+        match order {
+            Some(order) => order,
+            // So that equal ones are next to each other.
+            None if aggregate.distinct => a.delimiter.order(&b.delimiter),
+            None => Ordering::Equal,
+        }
+    });
+    if aggregate.distinct {
+        // The order is that of the values.
+        list.dedup_by(|b, a| a.value == b.value && a.delimiter == b.delimiter);
+    }
+    if list.is_empty() {
+        return Ok(Value::Null);
+    }
+    if plan.delimiter.is_none() {
+        return Value::array(list.into_iter().map(|listed| listed.value).collect());
+    }
+    let mut result = String::new();
+    for (index, listed) in list.iter().enumerate() {
+        if let Value::Text(delimiter) = &listed.delimiter
+            && index > 0
+        {
+            result.push_str(delimiter);
+        }
+        if let Value::Text(text) = &listed.value {
+            result.push_str(text);
+        }
+        check_text_len(result.len())?;
+    }
+    Ok(Value::Text(result))
 }
 
 /// Sends a [`BigDecimal`] as a [`Value`].
@@ -441,7 +506,8 @@ impl Total {
             integer: 0,
             numeric: BigDecimal::default(),
             best: None,
-            values: aggregate.distinct.then(HashSet::new),
+            values: (aggregate.distinct && aggregate.listing.is_none()).then(HashSet::new),
+            list: Vec::new(),
             size: 0,
         }
     }
@@ -474,6 +540,44 @@ impl Total {
         Ok(())
     }
 
+    fn add_to_list(
+        &mut self,
+        arg: &Expr,
+        plan: &ListPlan,
+        distinct: bool,
+        row: Row,
+    ) -> Result<(), SqlError> {
+        if let Some(filter) = &plan.filter
+            && !filter.holds(row)?
+        {
+            return Ok(());
+        }
+        let value = arg.eval(row)?;
+        if plan.delimiter.is_some() && value.is_null() {
+            return Ok(());
+        }
+        let order = match distinct {
+            true => &[][..],
+            false => &plan.order[..],
+        };
+        let order = order.iter().map(|(e, _, _)| e.eval(row));
+        let listed = Listed {
+            order: order.collect::<Result<_, _>>()?,
+            delimiter: match &plan.delimiter {
+                Some(e) => e.eval(row)?,
+                None => Value::Null,
+            },
+            value,
+        };
+        // The list can be half empty.
+        self.size += size_of::<Listed>()
+            + size_of_values(&listed.order)
+            + size_of_values(std::slice::from_ref(&listed.value))
+            + size_of_values(std::slice::from_ref(&listed.delimiter));
+        self.list.push(listed);
+        Ok(())
+    }
+
     fn keep_best(&mut self, value: Value) {
         let better = match self.kind {
             AggregateKind::Min => Ordering::Less,
@@ -499,6 +603,10 @@ impl Total {
         for value in other.values.into_iter().flatten() {
             self.add(value)?;
         }
+        if self.kind == AggregateKind::List {
+            self.list.extend(other.list);
+            self.size += other.size;
+        }
         self.count += other.count;
         self.integer += other.integer;
         self.numeric = check_numeric(add(std::mem::take(&mut self.numeric), other.numeric))?;
@@ -514,6 +622,7 @@ impl Total {
         }
         Ok(match self.kind {
             AggregateKind::Count => Value::Int(self.count as i64),
+            AggregateKind::List => put_together(self.list, aggregate)?,
             _ if self.count == 0 => Value::Null,
             AggregateKind::Sum if aggregate.ty == Type::Int8 => {
                 let sum = i64::try_from(self.integer);

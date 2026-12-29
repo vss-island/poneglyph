@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use sqlparser::ast::{self, Expr as Ast, SelectItem, SetExpr, Visit};
 
+use super::computed::{plan_values, with_function_in_from};
 use super::from::{plan_from, plan_table, qualified};
 use super::operation::plan_operation_query;
 use super::{
@@ -12,7 +13,7 @@ use super::{
     blank_query, plan_with, unsupported_clause, uses,
 };
 use crate::sql::bind::{
-    Around, Binder, Grouping, Item, NamedTable, Scope, Typed, aggregate_kind, column_type, name_of,
+    Around, Binder, Grouping, Item, NamedTable, Scope, Typed, aggregate_name, column_type, name_of,
     order_options, split_name,
 };
 use crate::sql::catalog::{Catalog, Relation};
@@ -58,6 +59,13 @@ pub(super) fn plan_body(
 ) -> Result<Select, SqlError> {
     let select = match &*query.body {
         SetExpr::Select(select) => select,
+        SetExpr::Values(values) => {
+            let types = match untyped {
+                Untyped::Gets(types) => types,
+                Untyped::Stays(_) => &[], // As in Postgres, these are texts.
+            };
+            return plan_values((query, values), tables, params, around, types);
+        }
         SetExpr::Query(inner) if inner.locks.is_empty() => {
             let mut understood = blank_query("SELECT 1");
             understood.with.clone_from(&query.with);
@@ -97,7 +105,6 @@ pub(super) fn plan_body(
             });
             return plan_query(&inner, tables, params, around, untyped);
         }
-        SetExpr::Values(_) => return Err(SqlError::unsupported("VALUES outside INSERT")),
         SetExpr::SetOperation { .. } => return plan_operation_query(query, tables, params, around),
         SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) => {
             return Err(SqlError::unsupported("INSERT, UPDATE or DELETE in WITH"));
@@ -127,6 +134,8 @@ pub(super) fn plan_body(
     if understood != *query {
         return Err(unsupported_clause(query));
     }
+    let with_from = with_function_in_from(select);
+    let select = with_from.as_ref().unwrap_or(select);
 
     let mut binder = Binder::new(params, around, Scope::default(), Some(tables));
     let (tables, joined) = plan_from(&select.from, tables, &mut binder)?;
@@ -512,6 +521,7 @@ pub(super) fn plan_for_update(
         SetExpr::Select(select) if !matches!(select.distinct, None | Some(ast::Distinct::All)) => {
             return Err(refuse("DISTINCT"));
         }
+        SetExpr::Values(_) => return Err(refuse("VALUES")),
         _ => {}
     }
     if rows.grouping.is_some() {
@@ -648,6 +658,9 @@ fn own_name(e: &Ast) -> Option<String> {
         Ast::Function(f) => split_name(&f.name).ok().map(|(_, name)| name),
         Ast::Nested(e) | Ast::Cast { expr: e, .. } => own_name(e),
         Ast::Case { else_result, .. } => own_name(else_result.as_ref()?),
+        Ast::Array(_) => Some("array".into()),
+        Ast::Collate { expr, .. } => own_name(expr),
+        Ast::CompoundFieldAccess { root, .. } => own_name(root),
         Ast::Exists { negated: false, .. } => Some("exists".into()),
         // It has the name of its column.
         Ast::Subquery(query) => {
@@ -657,6 +670,7 @@ fn own_name(e: &Ast) -> Option<String> {
                     SetExpr::Query(query) => &query.body,
                     // It has the names of its first query.
                     SetExpr::SetOperation { left, .. } => left,
+                    SetExpr::Values(_) => return Some("column1".into()),
                     SetExpr::Select(select) => {
                         return match select.projection.first()? {
                             SelectItem::UnnamedExpr(e) => Some(column_name(e)),
@@ -674,14 +688,21 @@ fn own_name(e: &Ast) -> Option<String> {
 
 /// The name for a cast or CASE that has nothing better inside.
 fn weak_name(e: &Ast) -> Option<String> {
-    let ty = match e {
-        Ast::Nested(e) => return weak_name(e),
+    let mut ty = match e {
+        Ast::Nested(e) | Ast::CompoundFieldAccess { root: e, .. } => return weak_name(e),
         Ast::Case { .. } => return Some("case".into()),
         Ast::Cast { data_type, .. } => data_type,
         Ast::TypedString(s) => &s.data_type,
         _ => return None,
     };
-    let name = match column_type(ty).ok()?.0 {
+    let known = column_type(ty).ok()?.0;
+    if let ast::DataType::Array(ast::ArrayElemTypeDef::SquareBracket(element, _)) = ty {
+        ty = element;
+    }
+    if let ast::DataType::Custom(name, _) = ty {
+        return split_name(name).ok().map(|(_, name)| name);
+    }
+    let name = match known.element().unwrap_or(known) {
         Type::Bool => "bool",
         Type::Int2 => "int2",
         Type::Int4 => "int4",
@@ -713,7 +734,7 @@ fn has_aggregate(e: &impl Visit) -> bool {
         fn pre_visit_expr(&mut self, e: &Ast) -> ControlFlow<()> {
             match e {
                 Ast::Function(f)
-                    if self.0 == 0 && f.over.is_none() && aggregate_kind(&f.name).is_some() =>
+                    if self.0 == 0 && f.over.is_none() && aggregate_name(&f.name).is_some() =>
                 {
                     ControlFlow::Break(())
                 }

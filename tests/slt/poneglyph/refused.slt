@@ -9,9 +9,6 @@ statement error (0A000)
 SELECT lag(a) IGNORE NULLS OVER (ORDER BY a) FROM t
 
 statement error (0A000)
-SELECT a FROM t UNION VALUES (1)
-
-statement error (0A000)
 SELECT x.a FROM t x NATURAL JOIN t y
 
 statement error (0A000)
@@ -20,7 +17,7 @@ SELECT x.a FROM t x JOIN (t y JOIN t z ON y.a = z.a) ON x.a = y.b
 statement error (42601)
 SELECT x.a FROM t x JOIN t y
 
-statement error (42883)
+statement error (0A000)
 SELECT x.a FROM t x JOIN generate_series(1, x.b) ON true
 
 statement error (42883)
@@ -52,9 +49,6 @@ statement error (0A000)
 SELECT a FROM t WHERE (a, b) IN (SELECT a, b FROM t)
 
 statement error (0A000)
-SELECT a FROM t WHERE a = ANY (SELECT b FROM t)
-
-statement error (0A000)
 SELECT a FROM t WHERE a IN (SELECT b FROM t FOR UPDATE)
 
 statement error (0A000)
@@ -79,9 +73,6 @@ statement error (0A000)
 SELECT a FROM t FOR UPDATE SKIP LOCKED
 
 statement error (0A000)
-SELECT sum(b ORDER BY a) FROM t
-
-statement error (0A000)
 SELECT percent_rank() OVER (ORDER BY a) FROM t
 
 statement error (0A000)
@@ -91,7 +82,34 @@ statement error (0A000)
 SELECT b FROM t GROUP BY ROLLUP (b)
 
 statement error (0A000)
-VALUES (1)
+VALUES (1) FOR UPDATE
+
+statement error (0A000)
+SELECT ARRAY[ARRAY[1]]
+
+statement error (0A000)
+SELECT '{{1}}'::int[]
+
+statement error (0A000)
+SELECT '[0:1]={1,2}'::int[]
+
+statement error (0A000)
+SELECT array_agg(a) OVER () FROM t
+
+statement error (0A000)
+SELECT unnest(ARRAY[a]) FROM t
+
+statement error (0A000)
+SELECT * FROM t, unnest(ARRAY[t.a]) u
+
+statement error (0A000)
+SELECT * FROM t, unnest(ARRAY[(SELECT t.a)]) u
+
+statement error (0A000)
+SELECT 'a' ~ '(?=a)'
+
+statement error (0A000)
+SELECT 'aa' ~ '(a)\1'
 
 statement error (0A000)
 INSERT INTO t DEFAULT VALUES
@@ -176,9 +194,6 @@ SELECT 1 FROM u
 
 statement error (0A000)
 SELECT CAST(1 AS numeric(5, 2))
-
-statement error (0A000)
-SELECT 'a' LIKE 'b' ESCAPE 'c'
 
 statement error (0A000)
 SET timezone = 'Asia/Kolkata'

@@ -232,8 +232,7 @@ impl Binder<'_> {
         &mut self,
         call: &ast::Function,
         over: &ast::WindowType,
-        args: &[FunctionArg],
-        distinct: bool,
+        args: AggregateCall,
     ) -> Result<Typed, SqlError> {
         if self.is_searching {
             // Whatever comes of it is not used. GROUP BY can't have it.
@@ -242,7 +241,7 @@ impl Binder<'_> {
         let Some(mut found) = self.windows.take() else {
             return Err(wrong_window("window functions are not allowed here"));
         };
-        let bound = self.bind_window_call(call, over, args, distinct);
+        let bound = self.bind_window_call(call, over, args);
         let bound = bound.map(|call| {
             let known = found.iter().position(|c| c.is_identical(&call));
             let ty = call.ty;
@@ -260,12 +259,18 @@ impl Binder<'_> {
         &mut self,
         call: &ast::Function,
         over: &ast::WindowType,
-        args: &[FunctionArg],
-        distinct: bool,
+        in_call: AggregateCall,
     ) -> Result<WindowCall<Typed>, SqlError> {
         let name = function_name(&call.name).unwrap_or_default();
-        let kind = aggregate_kind(&call.name);
-        let function = kind.map(WindowFunction::Aggregate);
+        let aggregate = aggregate_name(&call.name);
+        let function = aggregate.map(|name| {
+            WindowFunction::Aggregate(match name {
+                AggregateName::Of(kind) => kind,
+                AggregateName::BoolAnd => AggregateKind::Min,
+                AggregateName::BoolOr => AggregateKind::Max,
+                AggregateName::ArrayAgg | AggregateName::StringAgg => AggregateKind::List,
+            })
+        });
         let Some(function) = function.or_else(|| window_function(&name)) else {
             if matches!(&*name, "percent_rank" | "cume_dist") {
                 // Their results have a type that isn't there.
@@ -279,21 +284,27 @@ impl Binder<'_> {
             );
             return Err(SqlError::new(code::WRONG_OBJECT, message));
         };
-        if distinct {
+        if in_call.distinct {
             return Err(SqlError::unsupported("DISTINCT for window functions"));
         }
-        let filter = call.filter.as_deref();
-        let (args, ty) = match kind {
-            Some(kind) => {
-                let (aggregate, arg_ty) = self.aggregate_of(kind, args, false, filter)?;
+        if !in_call.order.is_empty() {
+            let what = "ORDER BY in the parentheses of a window function";
+            return Err(SqlError::unsupported(what));
+        }
+        if function == WindowFunction::Aggregate(AggregateKind::List) {
+            return Err(SqlError::unsupported(format!("{name} with OVER")));
+        }
+        let (args, ty) = match aggregate {
+            Some(aggregate) => {
+                let (aggregate, arg_ty) = self.aggregate_of(aggregate, in_call)?;
                 let args = aggregate.arg.map(|expr| Typed { expr, ty: arg_ty });
                 (args.into_iter().collect(), aggregate.ty)
             }
-            None if filter.is_some() => {
+            None if in_call.filter.is_some() => {
                 let what = "FILTER for window functions that are not aggregate functions";
                 return Err(SqlError::unsupported(what));
             }
-            None => self.bind_window_args(call, function, args)?,
+            None => self.bind_window_args(call, function, in_call.args)?,
         };
         let spec = match over {
             ast::WindowType::NamedWindow(name) => self.named_window(name)?.clone(),

@@ -1,0 +1,448 @@
+# Arrays in queries
+
+statement ok
+CREATE TABLE entries (id int PRIMARY KEY, account text, day date, amount bigint, fee numeric)
+
+statement ok
+INSERT INTO entries VALUES (1, 'ann', '2026-01-01', 100, 1.5), (2, 'bob', '2026-01-01', 30, 2), (3, 'ann', '2026-01-02', -30, NULL), (4, 'ann', '2026-01-02', 8, 0.25), (5, 'cid', NULL, NULL, 7.10), (6, 'bob', '2026-01-05', 8, NULL), (7, 'ann', '2026-01-04', 8, 3), (8, NULL, '2026-01-03', 5, 1.50), (9, NULL, '2026-01-01', 6, 2)
+
+query ?
+SELECT ARRAY[1, 2, NULL], ARRAY['a', NULL, 'b c', '', 'null', 'x"y', 'back\slash', 'a,b', '{}'], ARRAY[true, false], ARRAY[1.50, 2], ARRAY[date '2026-01-02']
+----
+{1,2,NULL} "{a,NULL,\"b c\",\"\",\"null\",\"x\\\"y\",\"back\\\\slash\",\"a,b\",\"{}\"}" {t,f} {1.50,2} {2026-01-02}
+
+query ?
+SELECT ARRAY[timestamptz '2026-01-02 03:04:05+00'], ARRAY[1, 2.5], ARRAY['1', 2], ARRAY[NULL]
+----
+"{\"2026-01-02 03:04:05+00\"}" {1,2.5} {1,2} {NULL}
+
+query ?
+SELECT '{1,2,3}'::int[], '{ 1 , NULL,"3"}'::bigint[], '{a b, "c,d" ,"\"",\\,NuLL,"null"}'::text[], '{}'::int[], ' { } '::text[]
+----
+{1,2,3} {1,NULL,3} "{\"a b\",\"c,d\",\"\\\"\",\"\\\\\",NULL,\"null\"}" {} {}
+
+query ?
+SELECT ARRAY[]::int[], ARRAY[]::text[], ARRAY['1', 2, 3.6]::int[], ARRAY[1, 2]::text[], ARRAY[1, 0]::int[]::boolean[]
+----
+{} {} {1,2,4} {1,2} {t,f}
+
+statement error (42P18)
+SELECT ARRAY[]
+
+statement error (22P02)
+SELECT ARRAY[1, 'x']
+
+statement error (42804)
+SELECT ARRAY[1, true]
+
+statement error (22P02)
+SELECT '{1,2'::int[]
+
+statement error (22P02)
+SELECT '1,2'::int[]
+
+statement error (22P02)
+SELECT '{1,,2}'::int[]
+
+statement error (22P02)
+SELECT '{1,2}x'::int[]
+
+statement error (22P02)
+SELECT '{"a"b}'::text[]
+
+statement error (22P02)
+SELECT '{1,x}'::int[]
+
+query ?
+SELECT ARRAY[1, 2] = ARRAY[1, 2], ARRAY[1, 2] < ARRAY[1, 3], ARRAY[1, 2] < ARRAY[1, 2, 0], ARRAY[2] > ARRAY[1, 5], ARRAY[1, NULL] = ARRAY[1, NULL], ARRAY[1, NULL] > ARRAY[1, 5], '{}'::int[] < ARRAY[1], ARRAY[1.0] = ARRAY[1.00]
+----
+t t t t t t t t
+
+statement error (42883)
+SELECT ARRAY[1] = ARRAY['a']
+
+statement error (42883)
+SELECT ARRAY[1] = 1
+
+query ?
+SELECT (ARRAY[5, 6, 7])[2], (ARRAY[5, 6, 7])[0], (ARRAY[5, 6, 7])[4], (ARRAY[5, 6, 7])[-1], (ARRAY[5, 6, 7])[NULL], (ARRAY['a', 'b'])[1 + 1], ('{x,y}'::text[])[1]
+----
+6 NULL NULL NULL NULL b x
+
+statement error (42804)
+SELECT (1)[1]
+
+query ?
+SELECT array_length(ARRAY[1, 2, 3], 1), array_length(ARRAY[1], 2), array_length('{}'::int[], 1), array_upper(ARRAY[1, 2], 1), array_lower(ARRAY[1, 2], 1), array_lower('{}'::int[], 1), cardinality(ARRAY[1, NULL]), cardinality('{}'::text[]), cardinality(NULL::int[])
+----
+3 NULL NULL 2 1 NULL 2 0 NULL
+
+query ?
+SELECT array_to_string(ARRAY[1, NULL, 3], ','), array_to_string(ARRAY[1, NULL, 3], ',', '*'), array_to_string(ARRAY['a', 'b'], ''), array_to_string('{}'::int[], ','), array_to_string(NULL::int[], ','), array_to_string(ARRAY[1], NULL), array_to_string(ARRAY[1, NULL], ',', NULL)
+----
+1,3 1,*,3 ab "" NULL NULL 1
+
+query ?
+SELECT array_to_string(ARRAY[true, NULL, false], '|'), array_to_string(ARRAY[NULL, 'x'], ',', ''), array_to_string(ARRAY[''], ',') = ''
+----
+t|f ,x t
+
+query ?
+SELECT ARRAY[1] || ARRAY[2, 3], ARRAY[1] || 2, 0 || ARRAY[1], ARRAY[1] || NULL::int, ARRAY[1] || NULL::int[], NULL::int[] || ARRAY[1], ARRAY['a'] || '{b,c}', '{}'::int[] || '{}'::int[]
+----
+{1,2,3} {1,2} {0,1} {1,NULL} {1} {1} {a,b,c} {}
+
+statement error (42883)
+SELECT ARRAY[1] || 'x'::text
+
+statement error (42883)
+SELECT ARRAY[1] || true
+
+query ?
+SELECT array_append(ARRAY[1], 2), array_prepend(0, ARRAY[1]), array_cat(ARRAY[1], ARRAY[2]), array_append(ARRAY[1], NULL), array_append(NULL::int[], 1)
+----
+{1,2} {0,1} {1,2} {1,NULL} {1}
+
+statement error (42883)
+SELECT array_length(1, 1)
+
+statement error (42883)
+SELECT cardinality('x'::text)
+
+query ?
+SELECT id FROM entries WHERE id = ANY (ARRAY[1, 3, 100, NULL]) ORDER BY id
+----
+1
+3
+
+query ?
+SELECT id FROM entries WHERE id = ANY ('{2,4}') ORDER BY id
+----
+2
+4
+
+query ?
+SELECT id FROM entries WHERE id = SOME ('{2,4}'::bigint[]) ORDER BY id
+----
+2
+4
+
+query ?
+SELECT id FROM entries WHERE account = ANY (ARRAY['ann', 'cid']) AND id > 1 ORDER BY id
+----
+3
+4
+5
+7
+
+query ?
+SELECT id FROM entries WHERE id <> ALL (ARRAY[1, 2, 3]) ORDER BY id
+----
+4
+5
+6
+7
+8
+9
+
+query ?
+SELECT id FROM entries WHERE id <> ALL (ARRAY[1, 2, NULL]) ORDER BY id
+----
+
+query ?
+SELECT id FROM entries WHERE id <> ALL ('{}') AND id < 3 ORDER BY id
+----
+1
+2
+
+query ?
+SELECT id FROM entries WHERE amount > ANY (ARRAY[29, 99]) ORDER BY id
+----
+1
+2
+
+query ?
+SELECT id FROM entries WHERE amount >= ALL (ARRAY[8, 5.5]) ORDER BY id
+----
+1
+2
+4
+6
+7
+
+query ?
+SELECT id FROM entries WHERE fee = ANY (ARRAY[2, 3]) ORDER BY id
+----
+2
+7
+9
+
+query ?
+SELECT id FROM entries WHERE day = ANY (ARRAY['2026-01-02', '2026-01-05']::date[]) ORDER BY id
+----
+3
+4
+6
+
+query ?
+SELECT 1 = ANY (ARRAY[2, NULL]), 1 = ANY (ARRAY[1, NULL]), 1 <> ALL (ARRAY[1, NULL]), 1 <> ALL (ARRAY[2, NULL]), NULL = ANY (ARRAY[1]), NULL = ANY ('{}'::int[]), NULL <> ALL ('{}'::int[]), 1 = ANY (NULL::int[])
+----
+NULL t f NULL NULL f t NULL
+
+query ?
+SELECT 1 < ANY (ARRAY[0, NULL]), 1 < ALL (ARRAY[0, NULL]), 1 < ALL (ARRAY[2, NULL]), 1 < ALL ('{}'::int[]), 1 < ANY ('{}'::int[]), 1 <> ANY (ARRAY[1, 2]), 1 = ALL (ARRAY[1, 1])
+----
+NULL f NULL t f t t
+
+statement error (42809)
+SELECT 1 = ANY (2)
+
+statement error (42883)
+SELECT 1 = ANY (ARRAY['a'])
+
+query ?
+SELECT id, id = ANY (ARRAY[amount, 1, 9 - id]) FROM entries ORDER BY id
+----
+1 t
+2 f
+3 f
+4 f
+5 NULL
+6 f
+7 f
+8 f
+9 f
+
+query ?
+SELECT id FROM entries WHERE amount = ANY (SELECT amount FROM entries WHERE account = 'bob') ORDER BY id
+----
+2
+4
+6
+7
+
+query ?
+SELECT id FROM entries WHERE id <> ALL (SELECT id FROM entries WHERE account = 'ann') ORDER BY id
+----
+2
+5
+6
+8
+9
+
+query ?
+SELECT id FROM entries WHERE amount > ALL (SELECT amount FROM entries WHERE account = 'bob') ORDER BY id
+----
+1
+
+query ?
+SELECT id FROM entries WHERE amount < ANY (SELECT amount FROM entries WHERE account IS NULL) ORDER BY id
+----
+3
+8
+
+query ?
+SELECT id FROM entries e WHERE amount >= ALL (SELECT amount FROM entries i WHERE i.account = e.account AND i.amount IS NOT NULL) ORDER BY id
+----
+1
+2
+5
+8
+9
+
+query ?
+SELECT ARRAY(SELECT id FROM entries WHERE account = 'ann' ORDER BY id DESC), ARRAY(SELECT account FROM entries ORDER BY id LIMIT 3), ARRAY(SELECT id FROM entries WHERE id > 100)
+----
+{7,4,3,1} {ann,bob,ann} {}
+
+query ?
+SELECT id, ARRAY(SELECT i.amount FROM entries i WHERE i.account = e.account ORDER BY i.id DESC) FROM entries e ORDER BY id
+----
+1 {8,8,-30,100}
+2 {8,30}
+3 {8,8,-30,100}
+4 {8,8,-30,100}
+5 {NULL}
+6 {8,30}
+7 {8,8,-30,100}
+8 {}
+9 {}
+
+query ?
+SELECT id, array_to_string(ARRAY(SELECT i.id FROM entries i WHERE i.day = e.day AND i.id <> e.id ORDER BY 1), '+') AS others FROM entries e ORDER BY id
+----
+1 2+9
+2 1+9
+3 4
+4 3
+5 ""
+6 ""
+7 ""
+8 ""
+9 1+2
+
+statement error (42601)
+SELECT ARRAY(SELECT id, day FROM entries)
+
+query ?
+SELECT account, array_agg(id ORDER BY id) FROM entries GROUP BY account ORDER BY account
+----
+ann {1,3,4,7}
+bob {2,6}
+cid {5}
+NULL {8,9}
+
+query ?
+SELECT array_agg(amount ORDER BY id), array_agg(amount ORDER BY amount DESC, id), array_agg(amount ORDER BY amount NULLS FIRST, id), array_agg(id ORDER BY day DESC NULLS LAST, id DESC) FROM entries
+----
+{100,30,-30,8,NULL,8,8,5,6} {NULL,100,30,8,8,8,6,5,-30} {NULL,-30,5,6,8,8,8,30,100} {6,7,8,4,3,9,2,1,5}
+
+query ?
+SELECT array_agg(DISTINCT amount), array_agg(DISTINCT amount ORDER BY amount DESC), array_agg(DISTINCT account), array_agg(DISTINCT day) FROM entries
+----
+{-30,5,6,8,30,100,NULL} {NULL,100,30,8,6,5,-30} {ann,bob,cid,NULL} {2026-01-01,2026-01-02,2026-01-03,2026-01-04,2026-01-05,NULL}
+
+query ?
+SELECT array_agg(id ORDER BY id) FILTER (WHERE id < 4), array_agg(account ORDER BY id) FILTER (WHERE id > 7), array_agg(id) FILTER (WHERE id > 100), array_agg(id) IS NULL FROM entries
+----
+{1,2,3} {NULL,NULL} NULL f
+
+query ?
+SELECT array_agg(id), string_agg(account, ','), bool_and(id > 0), bool_or(id > 0) FROM entries WHERE id > 100
+----
+NULL NULL NULL NULL
+
+query ?
+SELECT string_agg(account, ', ' ORDER BY id), string_agg(DISTINCT account, ','), string_agg(DISTINCT account, ',' ORDER BY account DESC), string_agg(account, NULL ORDER BY id) FROM entries
+----
+"ann, bob, ann, ann, cid, bob, ann" ann,bob,cid cid,bob,ann annbobannanncidbobann
+
+query ?
+SELECT string_agg(account, id::text ORDER BY id DESC), string_agg(account, '-' ORDER BY amount DESC, id) FILTER (WHERE amount > 5) FROM entries
+----
+ann6bob5cid4ann3ann2bob1ann ann-bob-ann-bob-ann
+
+query ?
+SELECT account, string_agg(id::text, '+' ORDER BY id), count(*) FROM entries GROUP BY account HAVING string_agg(id::text, '+' ORDER BY id) <> '5' ORDER BY 2
+----
+ann 1+3+4+7 4
+bob 2+6 2
+NULL 8+9 2
+
+query ?
+SELECT bool_and(amount > 0), bool_or(amount > 0), every(id > 0), bool_and(NULL), bool_or(amount > 1000), bool_and(id < 5) FILTER (WHERE id < 5) FROM entries
+----
+f t t NULL f t
+
+query ?
+SELECT id, bool_and(amount > 0) OVER (ORDER BY id), bool_or(amount > 50) OVER (PARTITION BY account ORDER BY id) FROM entries ORDER BY id
+----
+1 t t
+2 t f
+3 f t
+4 f t
+5 f NULL
+6 f f
+7 f t
+8 f f
+9 f f
+
+query ?
+SELECT sum(amount ORDER BY id), count(id ORDER BY id DESC) FROM entries
+----
+135 9
+
+statement error (42883)
+SELECT string_agg(id, ',') FROM entries
+
+statement error (42883)
+SELECT string_agg(account) FROM entries
+
+statement error (42883)
+SELECT bool_and(id) FROM entries
+
+statement error (42P10)
+SELECT array_agg(DISTINCT id ORDER BY day) FROM entries
+
+query ?
+SELECT string_agg(DISTINCT 'x'::text, account) FROM entries
+----
+xbobxcidxx
+
+query ?
+SELECT array_agg(DISTINCT (SELECT max(x) FROM unnest(ARRAY[account]) x) ORDER BY (SELECT max(x) FROM unnest(ARRAY[account]) x) DESC) FROM entries
+----
+{NULL,cid,bob,ann}
+
+statement error (42809)
+SELECT lower('a' ORDER BY 1)
+
+query ?
+SELECT (array_agg(id ORDER BY fee DESC NULLS LAST, id))[1], cardinality(array_agg(id)) FROM entries
+----
+5 9
+
+query ?
+SELECT array_agg(id ORDER BY id) AS ids FROM entries GROUP BY day ORDER BY ids
+----
+{1,2,9}
+{3,4}
+{5}
+{6}
+{7}
+{8}
+
+query ?
+SELECT DISTINCT ARRAY[amount] FROM entries ORDER BY 1
+----
+{-30}
+{5}
+{6}
+{8}
+{30}
+{100}
+{NULL}
+
+query ?
+SELECT ARRAY[id, 1] AS a, count(*) FROM entries GROUP BY a HAVING ARRAY[id, 1] < ARRAY[3] ORDER BY a
+----
+{1,1} 1
+{2,1} 1
+
+query ?
+SELECT a.id, b.id FROM entries a JOIN entries b ON ARRAY[a.amount] = ARRAY[b.amount] AND a.id < b.id ORDER BY 1, 2
+----
+4 6
+4 7
+6 7
+
+query ?
+SELECT id FROM entries WHERE account IN (SELECT unnest(ARRAY['ann', 'cid'])) ORDER BY id
+----
+1
+3
+4
+5
+7
+
+query ?
+SELECT CASE WHEN id = 1 THEN ARRAY[id] ELSE '{7,8}' END, coalesce(NULL, ARRAY[id]) FROM entries WHERE id < 3 ORDER BY id
+----
+{1} {1}
+{7,8} {2}
+
+query ?
+SELECT min(ARRAY[id, 2]), max(ARRAY[id, 2]), count(DISTINCT ARRAY[amount]) FROM entries
+----
+{1,2} {9,2} 7
+
+query ?
+UPDATE entries SET amount = 9 WHERE id = ANY ('{8,9}') RETURNING amount, ARRAY[amount]
+----
+9 {9}
+9 {9}
+
+query ?
+DELETE FROM entries WHERE id <> ALL (ARRAY[1, 2, 3]) AND account = 'cid' RETURNING id
+----
+5

@@ -1,0 +1,115 @@
+# Regular expressions, LIKE with ESCAPE, collations and OPERATOR
+
+statement ok
+CREATE TABLE entries (id int PRIMARY KEY, account text, day date, amount bigint, fee numeric)
+
+statement ok
+INSERT INTO entries VALUES (1, 'ann', '2026-01-01', 100, 1.5), (2, 'bob', '2026-01-01', 30, 2), (3, 'ann', '2026-01-02', -30, NULL), (4, 'ann', '2026-01-02', 8, 0.25), (5, 'cid', NULL, NULL, 7.10), (6, 'bob', '2026-01-05', 8, NULL), (7, 'ann', '2026-01-04', 8, 3), (8, NULL, '2026-01-03', 5, 1.50), (9, NULL, '2026-01-01', 6, 2)
+
+query ?
+SELECT 'accounts' ~ '^(accounts)$', 'accounts' ~ 'count', 'accounts' ~ '^count', 'Accounts' ~ 'acc', 'Accounts' ~* 'acc', 'accounts' !~ 'x', 'Accounts' !~ 'acc', 'Accounts' !~* 'ACC'
+----
+t t f f t t t f
+
+query ?
+SELECT NULL ~ 'a', 'a' ~ NULL, '' ~ '', 'a' ~ ''
+----
+NULL NULL t t
+
+query ?
+SELECT 'x1' ~ '^\w\d$', 'a b' ~ 'a\sb', 'a.b' ~ 'a\.b', 'axb' ~ 'a\.b', 'a]' ~ '^[]a]+$', '[' ~ '^[[]$', 'ab1' ~ '^[[:alpha:]]+[[:digit:]]$', '^' ~ '[a^]', 'b' ~ '[^b]'
+----
+t t t f t t t t f
+
+query ?
+SELECT 'aaa' ~ '^a{2,3}$', 'aaaa' ~ '^a{2,3}$', 'abab' ~ '^(ab)+$', 'abab' ~ '^(?:ab){2}$', 'b' ~ 'a|b', 'a' ~ 'ab?', 'a&&b' ~ '^[a&&b]+$', '~' ~ '[~~]'
+----
+t f t t t t t t
+
+statement error (2201B)
+SELECT 'a' ~ '('
+
+statement error (2201B)
+SELECT 'a' ~ '[a'
+
+statement error (2201B)
+SELECT 'a' ~ '*a'
+
+statement error (42883)
+SELECT 1 ~ 'a'
+
+statement error (42883)
+SELECT 'a' ~ 1
+
+query ?
+SELECT id FROM entries WHERE account ~ '^[ab]' ORDER BY id
+----
+1
+2
+3
+4
+6
+7
+
+query ?
+SELECT id FROM entries WHERE account !~ '^[ab]' ORDER BY id
+----
+5
+
+query ?
+SELECT id FROM entries WHERE account ~* 'N+$' AND id <> 1 ORDER BY id
+----
+3
+4
+7
+
+query ?
+SELECT id FROM entries WHERE id::text ~ account ORDER BY id
+----
+
+query ?
+SELECT 'pg_a' LIKE 'pg/_%' ESCAPE '/', 'pgxa' LIKE 'pg/_%' ESCAPE '/', 'a%' LIKE 'a#%' ESCAPE '#', 'ab' LIKE 'a#%' ESCAPE '#', 'pg_a' NOT LIKE 'pg/_%' ESCAPE '/', 'A_' ILIKE 'a!_' ESCAPE '!'
+----
+t f t f f t
+
+query ?
+SELECT 'a\b' LIKE 'a\b' ESCAPE '', 'a\b' LIKE 'a\b' ESCAPE '/', 'a/b' LIKE 'a//b' ESCAPE '/', 'ab' LIKE 'a\b', 'a_' LIKE 'a\_' ESCAPE '\', 'x' LIKE 'x' ESCAPE NULL
+----
+t t t t t NULL
+
+query ?
+SELECT 'pg_a' LIKE 'pg/_' || '%' ESCAPE '/', 'public' NOT LIKE 'pg/_' || '%' ESCAPE '/'
+----
+t t
+
+statement error (22025)
+SELECT 'a' LIKE 'a' ESCAPE 'ab'
+
+query ?
+SELECT account FROM entries WHERE account IS NOT NULL ORDER BY account COLLATE "C" DESC, id
+----
+cid
+bob
+bob
+ann
+ann
+ann
+ann
+
+query ?
+SELECT 'b' COLLATE "C" > 'a', 'accounts' OPERATOR(pg_catalog.~) '^(accounts)$' COLLATE pg_catalog.default
+----
+t t
+
+statement error (42804)
+SELECT 1 COLLATE "C"
+
+query ?
+SELECT 1 OPERATOR(pg_catalog.+) 2, 1 OPERATOR(pg_catalog.=) 1, 'a' OPERATOR(pg_catalog.||) 'b', 3 OPERATOR(<) 4, 5 OPERATOR(pg_catalog.<>) 5
+----
+3 t ab t f
+
+query ?
+SELECT '1'::pg_catalog.int4, 5::pg_catalog.text, '{1}'::pg_catalog.int2[], 'true'::pg_catalog.bool
+----
+1 5 {1} t

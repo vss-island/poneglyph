@@ -210,12 +210,14 @@ it changed one. An `UPDATE` without the condition isn't enough, because it reads
 
 | | |
 | --- | --- |
-| Statements | `CREATE TABLE`, `CREATE INDEX`, `ALTER TABLE`, `ALTER INDEX … RENAME`, `DROP TABLE`, `DROP INDEX`, `INSERT` with `VALUES` or `SELECT`, `RETURNING` and `ON CONFLICT` with `DO NOTHING` or `DO UPDATE`, `UPDATE` and `DELETE` with `WHERE` and `RETURNING`, `SELECT` with `DISTINCT`, `DISTINCT ON`, `JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `WINDOW`, `ORDER BY`, `LIMIT`, `FOR UPDATE` and subqueries, `UNION`, `INTERSECT` and `EXCEPT`, `WITH` before each of these, `BEGIN`, `COMMIT`, `ROLLBACK`, `BACKUP TO` |
+| Statements | `CREATE TABLE`, `CREATE INDEX`, `ALTER TABLE`, `ALTER INDEX … RENAME`, `DROP TABLE`, `DROP INDEX`, `INSERT` with `VALUES` or `SELECT`, `RETURNING` and `ON CONFLICT` with `DO NOTHING` or `DO UPDATE`, `UPDATE` and `DELETE` with `WHERE` and `RETURNING`, `SELECT` with `DISTINCT`, `DISTINCT ON`, `JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `WINDOW`, `ORDER BY`, `LIMIT`, `FOR UPDATE` and subqueries, `UNION`, `INTERSECT` and `EXCEPT`, `VALUES` as a query, `WITH` before each of these, `BEGIN`, `COMMIT`, `ROLLBACK`, `BACKUP TO` |
 | Constraints | `PRIMARY KEY`, which every table needs, `NOT NULL`, `CHECK`, `UNIQUE`, `REFERENCES` |
-| Types | `boolean`, `smallint`, `integer`, `bigint`, `numeric`, `text`, `varchar`, `uuid`, `timestamptz`, `date` |
-| Aggregate functions | `count`, `sum`, `avg`, `min`, `max`, each also with `DISTINCT` and `FILTER` |
+| Types | `boolean`, `smallint`, `integer`, `bigint`, `numeric`, `text`, `varchar`, `uuid`, `timestamptz`, `date`, and in queries also arrays of these |
+| Operators for arrays and patterns | `= ANY`, `<> ALL` and the like with an array or a subquery, `ARRAY[…]`, `ARRAY(SELECT …)`, `[1]`, `\|\|`, `LIKE` and `ILIKE` with `ESCAPE`, `~`, `~*`, `!~`, `!~*` |
+| Aggregate functions | `count`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or`, `every`, `array_agg` and `string_agg` with `ORDER BY`, each also with `DISTINCT` and `FILTER` |
 | Window functions | `row_number`, `rank`, `dense_rank`, `ntile`, `lag`, `lead`, `first_value`, `last_value`, `nth_value`, and the aggregate functions with `OVER` |
-| Other functions | `uuidv7`, `uuidv7_beside`, `gen_random_uuid`, `now`, `current_date`, `coalesce`, `abs`, `lower`, `upper`, `length` |
+| Other functions | `uuidv7`, `uuidv7_beside`, `gen_random_uuid`, `now`, `current_date`, `coalesce`, `abs`, `lower`, `upper`, `length`, `cardinality`, `array_length`, `array_lower`, `array_upper`, `array_to_string` |
+| Functions that return rows | `unnest`, also of several arrays, and `generate_series` of numbers, both in `FROM` and with `WITH ORDINALITY` |
 
 The primary key and the indexes decide how fast a table can be searched. That of `entries` above begins with the account and the
 date:
@@ -393,11 +395,20 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
   - Otherwise, all rows of a query are kept in memory while they are put together with the others.
   - The types of the columns are matched for two queries at a time, from the left, as in Postgres. So
     `SELECT NULL UNION SELECT NULL UNION SELECT 1` fails, because the first two make it a text.
-  - `VALUES` can't be one of the queries.
 - **`INSERT … SELECT`** first runs the whole query, which doesn't see the new rows. `ON CONFLICT` and `RETURNING` work as with
   `VALUES`. What the query has read isn't checked again at the `COMMIT`, as for subqueries. The new rows have to fit into one
   transaction, and the query can't return more than 56,173 rows, also if `ON CONFLICT` would skip them. So copy a large
   table in parts.
+- **Arrays** save round trips: `WHERE id = ANY ($1)` finds many rows with one prepared statement, and uses the primary key
+  or an index like `IN`. `INSERT INTO entries SELECT * FROM unnest($1::int[], $2::bigint[], …)` inserts many.
+  - asyncpg for Python looks up array types other than `text[]` in the system tables of Postgres, which don't exist yet. So
+    write `= ANY ($1::text[]::uuid[])` there.
+  - They exist only while a query runs, with one dimension and up to 64 MiB. A column of a table can't have an array.
+  - `array_agg` and `string_agg` bring all of their values to the node that got the query. They can't have `OVER`.
+  - `unnest` and `generate_series` can't use columns of other tables in the same `FROM`, and can't stand in the
+    output of a query that has a `FROM`. `generate_series` makes up to 10 million numbers.
+- **Regular expressions** (`~`) always take a time in proportion to the text, so no pattern can block a shard. What can't work
+  that way is refused, which is mainly `\1` and `(?=…)`.
 - **`SELECT … FOR UPDATE`** is for one table, without `GROUP BY`. It makes nobody wait, not even another one for the
   same row. Instead, the `COMMIT` fails with the error 40001 if another transaction has changed or deleted a row that it
   returned. It says nothing about rows that it didn't find, so new ones can appear. `FOR SHARE` does the same.

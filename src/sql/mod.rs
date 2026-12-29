@@ -13,6 +13,7 @@ mod expr;
 mod insert;
 mod join;
 mod memory;
+mod pattern;
 pub(crate) mod plan;
 pub(crate) mod select;
 pub(crate) mod session;

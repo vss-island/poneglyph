@@ -379,33 +379,17 @@ fn parameter_type(ty: Option<&PgType>) -> Result<Option<Type>, SqlError> {
     let Some(ty) = ty else {
         return Ok(None);
     };
-    Ok(Some(match *ty {
-        PgType::UNKNOWN => return Ok(None),
-        PgType::BOOL => Type::Bool,
-        PgType::INT2 => Type::Int2,
-        PgType::INT4 => Type::Int4,
-        PgType::INT8 => Type::Int8,
-        PgType::NUMERIC => Type::Numeric,
-        PgType::TEXT | PgType::VARCHAR | PgType::BPCHAR | PgType::NAME => Type::Text,
-        PgType::UUID => Type::Uuid,
-        PgType::TIMESTAMPTZ => Type::Timestamptz,
-        PgType::DATE => Type::Date,
-        _ => return Err(SqlError::unsupported(format!("a parameter of type {ty}"))),
-    }))
+    if *ty == PgType::UNKNOWN {
+        return Ok(None);
+    }
+    match Type::from_oid(ty.oid()) {
+        Some(ty) => Ok(Some(ty)),
+        None => Err(SqlError::unsupported(format!("a parameter of type {ty}"))),
+    }
 }
 
 fn pg_type(ty: Type) -> PgType {
-    match ty {
-        Type::Bool => PgType::BOOL,
-        Type::Int2 => PgType::INT2,
-        Type::Int4 => PgType::INT4,
-        Type::Int8 => PgType::INT8,
-        Type::Numeric => PgType::NUMERIC,
-        Type::Text => PgType::TEXT,
-        Type::Uuid => PgType::UUID,
-        Type::Timestamptz => PgType::TIMESTAMPTZ,
-        Type::Date => PgType::DATE,
-    }
+    PgType::from_oid(ty.oid()).expect("Postgres has all of the types")
 }
 
 /// The format of each of `count` values. The library would panic if the client sent too few.

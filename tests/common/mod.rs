@@ -18,7 +18,7 @@ use std::time::SystemTime;
 use poneglyph::{Database, Uuid};
 use tempfile::TempDir;
 use tokio_postgres::types::private::BytesMut;
-use tokio_postgres::types::{Format, FromSql, IsNull, ToSql, Type};
+use tokio_postgres::types::{Format, FromSql, IsNull, Kind, ToSql, Type};
 use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 
 /// So few bytes for a shard that small tests use its store on disk, which otherwise needs a MiB.
@@ -293,6 +293,14 @@ impl<'a> FromSql<'a> for Text {
             Type::UUID => Uuid::from_sql(ty, raw)?.to_string(),
             Type::TIMESTAMPTZ => timestamp(i64::from_be_bytes(raw.try_into()?)),
             Type::DATE => date(i32::from_be_bytes(raw.try_into()?)),
+            _ if matches!(ty.kind(), Kind::Array(_)) => {
+                let items = Vec::<Option<Self>>::from_sql(ty, raw)?;
+                let items = items.into_iter().map(|item| match item {
+                    None => "NULL".into(),
+                    Some(Self(item)) => array_item(item),
+                });
+                format!("{{{}}}", items.collect::<Vec<_>>().join(","))
+            }
             _ => String::from_sql(ty, raw)?,
         }))
     }
@@ -300,6 +308,19 @@ impl<'a> FromSql<'a> for Text {
     fn accepts(_: &Type) -> bool {
         true
     }
+}
+
+/// An item in the text form of an array.
+fn array_item(item: String) -> String {
+    let is_plain = !item.is_empty()
+        && item.to_lowercase() != "null"
+        && !item.contains(['{', '}', ',', '"', '\\'])
+        && !item.contains(|c: char| c.is_ascii_whitespace());
+    if is_plain {
+        return item;
+    }
+    let escaped = item.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
 }
 
 /// Groups of four digits, with the position of the first group.

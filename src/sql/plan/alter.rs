@@ -27,7 +27,7 @@ use super::reference::plan_references;
 use super::write::default_value;
 use super::{NewUnique, Plan};
 use crate::numbers::TableNumber;
-use crate::sql::bind::{column_type, name_of, split_name};
+use crate::sql::bind::{name_of, split_name, stored_type};
 use crate::sql::catalog::{
     Catalog, Check, Column, Default, Limit, NewIndex, Pending, Reference, Table, TableIndex, Unique,
 };
@@ -268,7 +268,7 @@ fn plan_change(operation: &Operation) -> Result<TableChange, SqlError> {
                     using: None,
                     had_set: _,
                 } => {
-                    let (ty, limit) = column_type(data_type)?;
+                    let (ty, limit) = stored_type(data_type)?;
                     TableChange::SetType { column, ty, limit }
                 }
                 _ => return Err(other()),

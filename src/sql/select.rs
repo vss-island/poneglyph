@@ -11,11 +11,11 @@ use bigdecimal::BigDecimal;
 use serde::{Deserialize, Serialize};
 use tokio::task::block_in_place;
 
-use super::bind::{Aggregate, AggregateKind};
+use super::bind::{Aggregate, AggregateKind, ListPlan};
 use super::catalog::{Relation, Table, TableIndex, place_of};
 use super::change::OwnRows;
 use super::error::{SqlError, code};
-use super::expr::{CompareOp, Expr, Row, add, divide};
+use super::expr::{CompareOp, Expr, Row, add, check_text_len, divide};
 use super::memory::{Meter, Reserved, size_of_values};
 use super::plan::{GroupPlan, Order, Select, SortKey};
 use super::value::{Type, Value, check_numeric, integer, out_of_range};
@@ -29,6 +29,7 @@ use crate::store::Direction;
 use crate::types::{RowKey, RowRange, ShardId};
 
 mod access;
+mod computed;
 mod dependent;
 mod operation;
 mod part;
@@ -587,6 +588,12 @@ pub(super) fn fetch(
             let reserved = memory.unwrap_or(&db.join_memory).reserve(0)?;
             let part = Part::new(&**select, needed, Some(reserved));
             return Ok(vec![window::run(db, windowed, part, own, reading)?]);
+        }
+        Relation::Computed(computed) => {
+            let reserved = memory.unwrap_or(&db.join_memory).reserve(0)?;
+            let mut part = Part::new(&**select, needed, Some(reserved));
+            computed::run(computed, &mut part)?;
+            return Ok(vec![part.finish()]);
         }
     };
 

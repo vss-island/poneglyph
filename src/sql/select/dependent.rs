@@ -149,7 +149,7 @@ fn hoist(joined: &mut Joined, conditions: &mut Vec<Expr>) {
 
 /// What a grouping computes for every row.
 fn exprs_of(plan: &mut GroupPlan) -> impl Iterator<Item = &mut Expr> {
-    let args = plan.aggregates.iter_mut().filter_map(|a| a.arg.as_mut());
+    let args = plan.aggregates.iter_mut().flat_map(Aggregate::exprs);
     plan.keys.iter_mut().chain(args)
 }
 
@@ -577,6 +577,7 @@ impl Batch {
         if let Some(joined) = &mut select.joined {
             joined.visit(&mut |e| has_outer |= is_outer(e));
         }
+        select.visit_tables(|e| has_outer |= is_outer(e));
         select.visit_inner(|inner| has_outer |= inner.needs_outer());
         if has_outer {
             return None;
@@ -638,7 +639,7 @@ impl Batch {
 
         rest.filter = Expr::all(others);
         let is_cut = rest.limit.is_some() || rest.offset.is_some() || rest.distinct_on > 0;
-        if kind != SubqueryKind::Value && !is_cut {
+        if matches!(kind, SubqueryKind::Exists | SubqueryKind::Set) && !is_cut {
             rest.order.clear();
         }
         let mut columns = Columns {
@@ -665,7 +666,8 @@ impl Batch {
             .all(|i| types.get(*i) != Some(&Type::Numeric));
         rows.output = compared;
         rows.output.extend(columns.output());
-        if kind == SubqueryKind::Value || rest.grouping.is_some() || is_cut || !is_exact {
+        let counts = matches!(kind, SubqueryKind::Value | SubqueryKind::Array);
+        if counts || rest.grouping.is_some() || is_cut || !is_exact {
             // Every row counts.
         } else if rows.output.is_empty() {
             // Without anything to group by, there would be a group even without rows.

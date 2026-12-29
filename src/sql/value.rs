@@ -3,6 +3,7 @@
 use std::cmp::Ordering;
 use std::fmt::{self, Write as _};
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 
 use bigdecimal::num_bigint::{BigInt, Sign};
 use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive, Zero};
@@ -12,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::error::{SqlError, code};
+use super::memory::size_of_values;
 use crate::numbers::Time;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -25,9 +27,32 @@ pub enum Type {
     Uuid,
     Timestamptz,
     Date,
+    /// Only in queries. No column of a table can have one.
+    Array(Element),
+}
+
+/// The type of what is in an array, by its place in [`Type::ALL`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u8")]
+pub struct Element(u8);
+
+impl TryFrom<u8> for Element {
+    type Error = &'static str;
+
+    fn try_from(index: u8) -> Result<Self, Self::Error> {
+        let is_known = usize::from(index) < Type::ALL.len();
+        is_known.then_some(Self(index)).ok_or("not a type")
+    }
+}
+
+impl Element {
+    pub(crate) fn ty(self) -> Type {
+        Type::ALL[usize::from(self.0)]
+    }
 }
 
 impl Type {
+    /// Those that a column of a table can have.
     pub(crate) const ALL: [Self; 9] = [
         Self::Bool,
         Self::Int2,
@@ -51,6 +76,71 @@ impl Type {
             Self::Uuid => "uuid",
             Self::Timestamptz => "timestamp with time zone",
             Self::Date => "date",
+            Self::Array(element) => match element.ty() {
+                Self::Bool => "boolean[]",
+                Self::Int2 => "smallint[]",
+                Self::Int4 => "integer[]",
+                Self::Int8 => "bigint[]",
+                Self::Numeric => "numeric[]",
+                Self::Text => "text[]",
+                Self::Uuid => "uuid[]",
+                Self::Timestamptz => "timestamp with time zone[]",
+                Self::Date => "date[]",
+                Self::Array(_) => unreachable!("an array has no arrays in it"),
+            },
+        }
+    }
+
+    /// The numbers of Postgres for this type and for arrays of it.
+    const fn numbers(self) -> (u32, u32) {
+        match self {
+            Self::Bool => (16, 1000),
+            Self::Int2 => (21, 1005),
+            Self::Int4 => (23, 1007),
+            Self::Int8 => (20, 1016),
+            Self::Numeric => (1700, 1231),
+            Self::Text => (25, 1009),
+            Self::Uuid => (2950, 2951),
+            Self::Timestamptz => (1184, 1185),
+            Self::Date => (1082, 1182),
+            Self::Array(_) => (0, 0),
+        }
+    }
+
+    /// The number by which clients know the type.
+    pub(crate) fn oid(self) -> u32 {
+        match self {
+            Self::Array(element) => element.ty().numbers().1,
+            ty => ty.numbers().0,
+        }
+    }
+
+    pub(crate) fn from_oid(oid: u32) -> Option<Self> {
+        // Other types of Postgres for text: varchar, char and name.
+        match oid {
+            1043 | 1042 | 19 => return Some(Self::Text),
+            1015 | 1014 | 1003 => return Self::Text.array(),
+            _ => {}
+        }
+        let mut types = Self::ALL.into_iter();
+        types.find_map(|ty| match ty.numbers() {
+            (own, _) if own == oid => Some(ty),
+            (_, array) if array == oid => ty.array(),
+            _ => None,
+        })
+    }
+
+    /// The type of arrays of this one, or `None` if it is an array itself.
+    pub(crate) fn array(self) -> Option<Self> {
+        let index = Self::ALL.iter().position(|ty| *ty == self)?;
+        Some(Self::Array(Element(index as u8)))
+    }
+
+    /// The type of what is in the array, if it is one.
+    pub(crate) fn element(self) -> Option<Self> {
+        match self {
+            Self::Array(element) => Some(element.ty()),
+            _ => None,
         }
     }
 
@@ -92,6 +182,8 @@ pub enum Value {
     Timestamptz(i64),
     /// Days since the Unix epoch.
     Date(i32),
+    /// Only with one dimension, and numbered from 1. All that aren't null have the same type.
+    Array(Arc<[Value]>),
 }
 
 impl From<&str> for Value {
@@ -123,8 +215,22 @@ impl Value {
             (Self::Uuid(a), Self::Uuid(b)) => a.cmp(b),
             (Self::Timestamptz(a), Self::Timestamptz(b)) => a.cmp(b),
             (Self::Date(a), Self::Date(b)) => a.cmp(b),
+            (Self::Array(a), Self::Array(b)) => {
+                let mut pairs = a.iter().zip(&**b).map(|(a, b)| a.order(b));
+                let differ = pairs.find(|order| order.is_ne());
+                differ.unwrap_or_else(|| a.len().cmp(&b.len()))
+            }
             _ => unreachable!("{self:?} and {other:?} have different types"),
         }
+    }
+
+    /// Makes an array, unless it is too large. Queries within queries can double one at every level.
+    pub(crate) fn array(items: Vec<Self>) -> Result<Self, SqlError> {
+        if size_of_values(&items) > MAX_ARRAY {
+            let message = format!("an array can't take more than {} MiB", MAX_ARRAY >> 20);
+            return Err(SqlError::new(code::TOO_LARGE, message));
+        }
+        Ok(Self::Array(items.into()))
     }
 
     /// Reads the text form of a value.
@@ -166,6 +272,14 @@ impl Value {
                     _ => SqlError::new(code::INVALID_DATETIME, invalid().message),
                 })?
             }
+            Type::Array(element) => {
+                let items = split_array(text)?.into_iter();
+                let items = items.map(|item| match item {
+                    None => Ok(Self::Null),
+                    Some(item) => Self::parse(&item, element.ty()),
+                });
+                Self::array(items.collect::<Result<_, _>>()?)?
+            }
         })
     }
 
@@ -183,6 +297,11 @@ impl Value {
                 integer(n.to_i64().ok_or_else(|| out_of_range(to))?, to)?
             }
             (Self::Text(text), to) => Self::parse(&text, to)?,
+            (Self::Array(items), Type::Array(to)) => {
+                let from = from.element().expect("it is an array");
+                let items = items.iter().map(|item| item.clone().cast(from, to.ty()));
+                Self::array(items.collect::<Result<_, _>>()?)?
+            }
             // Days are those of UTC, like everything that shows a time.
             (Self::Date(day), Type::Timestamptz) => {
                 Self::Timestamptz(i64::from(day) * MICROS_PER_DAY)
@@ -201,6 +320,9 @@ impl Value {
 
     /// Whether [`cast`](Self::cast) has a conversion between these types.
     pub(crate) fn can_cast(from: Type, to: Type) -> bool {
+        if let (Some(from), Some(to)) = (from.element(), to.element()) {
+            return Self::can_cast(from, to);
+        }
         from == to
             || from == Type::Text
             || to == Type::Text
@@ -229,6 +351,28 @@ impl Value {
             Self::Uuid(id) => out.extend(id.as_bytes()),
             Self::Timestamptz(t) => out.extend((t - POSTGRES_EPOCH).to_be_bytes()),
             Self::Date(day) => out.extend((day - POSTGRES_EPOCH_DAY).to_be_bytes()),
+            Self::Array(items) => {
+                let element = ty.element().expect("it is an array");
+                let dimensions = i32::from(!items.is_empty());
+                let has_null = i32::from(items.iter().any(Self::is_null));
+                out.extend(dimensions.to_be_bytes());
+                out.extend(has_null.to_be_bytes());
+                out.extend(element.oid().to_be_bytes());
+                if items.is_empty() {
+                    return;
+                }
+                out.extend((items.len() as i32).to_be_bytes());
+                out.extend(1_i32.to_be_bytes()); // The number of the first one.
+                for item in &**items {
+                    let start = out.len();
+                    out.extend((-1_i32).to_be_bytes());
+                    if !item.is_null() {
+                        item.to_binary(element, out);
+                        let len = (out.len() - start - 4) as i32;
+                        out[start..start + 4].copy_from_slice(&len.to_be_bytes());
+                    }
+                }
+            }
         }
     }
 
@@ -270,6 +414,16 @@ impl Value {
                 .ok()
                 .map(|b| i64::from(i32::from_be_bytes(b)) + i64::from(POSTGRES_EPOCH_DAY))
                 .and_then(|day| date(day).ok()),
+            Type::Array(element) => match array_items(bytes)? {
+                Some(items) => {
+                    let items = items.into_iter().map(|item| match item {
+                        None => Ok(Self::Null),
+                        Some(bytes) => Self::from_binary(bytes, element.ty()),
+                    });
+                    Some(Self::array(items.collect::<Result<_, _>>()?)?)
+                }
+                None => None,
+            },
         };
         value.ok_or_else(|| {
             let message = format!("invalid binary value for type {ty}");
@@ -310,6 +464,11 @@ impl Value {
                 out.push(7);
                 out.extend(day.to_le_bytes());
             }
+            Self::Array(items) => {
+                out.push(8);
+                out.extend((items.len() as u32).to_le_bytes());
+                items.iter().for_each(|item| item.store(out));
+            }
         }
     }
 
@@ -321,6 +480,7 @@ impl Value {
         let of_int = |n: i64| (n as u64 ^ 1 << 63).to_be_bytes();
         match self {
             Self::Null => unreachable!("a key has no nulls"),
+            Self::Array(_) => unreachable!("a key has no arrays"),
             Self::Bool(b) => out.push((*b).into()),
             Self::Int(n) | Self::Timestamptz(n) => out.extend(of_int(*n)),
             Self::Date(day) => out.extend((*day as u32 ^ 1 << 31).to_be_bytes()),
@@ -365,6 +525,14 @@ impl Value {
             [5] => Self::Uuid(Uuid::from_bytes(take(input)?)),
             [6] => Self::Timestamptz(i64::from_le_bytes(take(input)?)),
             [7] => Self::Date(i32::from_le_bytes(take(input)?)),
+            [8] => {
+                let count = u32::from_le_bytes(take(input)?);
+                let items = (0..count).map(|_| {
+                    let item = Self::load(input)?;
+                    (!matches!(item, Self::Array(_))).then_some(item)
+                });
+                Self::Array(items.collect::<Option<_>>()?)
+            }
             _ => return None,
         })
     }
@@ -415,9 +583,160 @@ impl fmt::Display for Value {
                 Some(day) => write_date(day, f),
                 None => f.write_str("out of range"),
             },
+            Self::Array(items) => {
+                f.write_str("{")?;
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str(",")?;
+                    }
+                    if item.is_null() {
+                        f.write_str("NULL")?;
+                    } else {
+                        write_item(&item.to_string(), f)?;
+                    }
+                }
+                f.write_str("}")
+            }
         }
     }
 }
+
+/// Writes one item of an array, in quotes if it could be read as something else without them.
+fn write_item(item: &str, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let is_special = |c: char| "{},\"\\".contains(c) || is_array_space(c);
+    if !item.is_empty() && !item.eq_ignore_ascii_case("null") && !item.contains(is_special) {
+        return f.write_str(item);
+    }
+    f.write_str("\"")?;
+    for c in item.chars() {
+        if matches!(c, '"' | '\\') {
+            f.write_str("\\")?;
+        }
+        f.write_char(c)?;
+    }
+    f.write_str("\"")
+}
+
+fn is_array_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
+}
+
+/// Splits the text form of an array, such as `{1,NULL,"a b"}`. A null is `None`.
+fn split_array(text: &str) -> Result<Vec<Option<String>>, SqlError> {
+    let malformed = || {
+        let message = format!("malformed array literal: \"{text}\"");
+        SqlError::new(code::INVALID_TEXT, message)
+    };
+    let inner = text.trim_matches(is_array_space);
+    if inner.starts_with('[') {
+        return Err(SqlError::unsupported("an array with its own numbering"));
+    }
+    let inner = inner.strip_prefix('{').ok_or_else(malformed)?;
+    let mut chars = inner.chars().peekable();
+    let mut items = Vec::new();
+    loop {
+        while chars.next_if(|c| is_array_space(*c)).is_some() {}
+        let mut item = String::new();
+        // The length up to the last character that isn't a space without quotes.
+        let mut len = 0;
+        let mut is_quoted = false;
+        let end = loop {
+            match chars.next().ok_or_else(malformed)? {
+                '{' => {
+                    return Err(SqlError::unsupported(
+                        "an array with more than one dimension",
+                    ));
+                }
+                end @ (',' | '}') => break end,
+                // Nothing but spaces can be beside the quotes.
+                '"' if is_quoted || len > 0 => return Err(malformed()),
+                '"' => {
+                    is_quoted = true;
+                    loop {
+                        match chars.next().ok_or_else(malformed)? {
+                            '"' => break,
+                            '\\' => item.push(chars.next().ok_or_else(malformed)?),
+                            c => item.push(c),
+                        }
+                    }
+                    len = item.len();
+                }
+                c if is_array_space(c) => {
+                    if !is_quoted {
+                        item.push(c);
+                    }
+                }
+                _ if is_quoted => return Err(malformed()),
+                '\\' => {
+                    item.push(chars.next().ok_or_else(malformed)?);
+                    len = item.len();
+                }
+                c => {
+                    item.push(c);
+                    len = item.len();
+                }
+            }
+        };
+        item.truncate(len);
+        if len == 0 && !is_quoted {
+            if end == '}' && items.is_empty() {
+                break;
+            }
+            return Err(malformed());
+        }
+        let is_null = !is_quoted && item.eq_ignore_ascii_case("null");
+        items.push((!is_null).then_some(item));
+        if end == '}' {
+            break;
+        }
+    }
+    if chars.next().is_some() {
+        return Err(malformed());
+    }
+    Ok(items)
+}
+
+/// Splits the binary form of an array. A null item is `None`. The whole is `None` if it is damaged.
+fn array_items(bytes: &[u8]) -> Result<Option<Vec<Option<&[u8]>>>, SqlError> {
+    fn number(bytes: &mut &[u8]) -> Option<i32> {
+        let (head, rest) = bytes.split_first_chunk()?;
+        *bytes = rest;
+        Some(i32::from_be_bytes(*head))
+    }
+    let mut rest = bytes;
+    let Some([dimensions, _, _]) =
+        (|| Some([number(&mut rest)?, number(&mut rest)?, number(&mut rest)?]))()
+    else {
+        return Ok(None);
+    };
+    match dimensions {
+        0 => return Ok(rest.is_empty().then(Vec::new)),
+        1 => {}
+        _ => {
+            let what = "an array with more than one dimension";
+            return Err(SqlError::unsupported(what));
+        }
+    }
+    let mut read = || {
+        let (count, _first) = (number(&mut rest)?, number(&mut rest)?);
+        let count = u32::try_from(count).ok()?;
+        let items = (0..count).map(|_| {
+            let len = number(&mut rest)?;
+            if len == -1 {
+                return Some(None);
+            }
+            let (item, after) = rest.split_at_checked(usize::try_from(len).ok()?)?;
+            rest = after;
+            Some(Some(item))
+        });
+        let items = items.collect::<Option<Vec<_>>>()?;
+        rest.is_empty().then_some(items)
+    };
+    Ok(read())
+}
+
+/// The most memory that an array takes.
+const MAX_ARRAY: usize = 64 << 20;
 
 /// 2000-01-01, from which the binary protocol counts.
 const POSTGRES_EPOCH: i64 = POSTGRES_EPOCH_DAY as i64 * MICROS_PER_DAY;
@@ -864,6 +1183,64 @@ mod tests {
         assert_eq!(binary("-0.00012"), [2, -1, 0x4000, 5, 1, 2000]);
         assert_eq!(binary("50000000"), [1, 1, 0, 0, 5000]);
         assert_eq!(binary("1e131071"), [1, 32_767, 0, 0, 1000]);
+    }
+
+    #[test]
+    fn arrays_can_be_read_back_from_each_form() {
+        for (text, ty) in [
+            ("{}", Type::Int4),
+            ("{1,NULL,-3}", Type::Int2),
+            ("{NULL}", Type::Uuid),
+            (
+                r#"{a,"","NULL","a b","x,y","{}","\"\\",é,null1}"#,
+                Type::Text,
+            ),
+            ("{1.50,-0.001}", Type::Numeric),
+            ("{t,f}", Type::Bool),
+            (r#"{"2026-12-28 05:55:38+00"}"#, Type::Timestamptz),
+            ("{2026-12-28}", Type::Date),
+        ] {
+            let ty = ty.array().unwrap();
+            let value = parse(text, ty);
+            assert_eq!(value.to_string(), text);
+            let mut binary = Vec::new();
+            value.to_binary(ty, &mut binary);
+            assert_eq!(Value::from_binary(&binary, ty).unwrap(), value, "{text}");
+            let mut stored = Vec::new();
+            value.store(&mut stored);
+            assert_eq!(Value::load(&mut &stored[..]), Some(value), "{text}");
+            for len in 0..binary.len() {
+                assert!(Value::from_binary(&binary[..len], ty).is_err(), "{text}");
+            }
+            for len in 0..stored.len() {
+                assert_eq!(Value::load(&mut &stored[..len]), None, "{text}");
+            }
+        }
+    }
+
+    /// Whoever sends an array says how large it is, which may not be true.
+    #[test]
+    fn wrong_sizes_of_arrays_are_refused() {
+        let ints = Type::Int4.array().unwrap();
+        let read = |words: &[i32]| {
+            let bytes: Vec<_> = words.iter().flat_map(|n| n.to_be_bytes()).collect();
+            Value::from_binary(&bytes, ints)
+        };
+        assert!(read(&[1, 0, 23, 1, 1, 4, 5]).is_ok());
+        for bad in [
+            &[1, 0, 23, i32::MAX, 1, 4, 5][..],
+            &[1, 0, 23, -1, 1],
+            &[1, 0, 23, 1, 1, i32::MAX, 5],
+            &[1, 0, 23, 1, 1, -2],
+            &[1, 0, 23, 1, 1, 4, 5, 6],
+            &[2, 0, 23, 1, 1, 1, 1, 4, 5],
+            &[-1, 0, 23],
+        ] {
+            assert!(read(bad).is_err(), "{bad:?}");
+        }
+        let mut stored = vec![8];
+        stored.extend(u32::MAX.to_le_bytes());
+        assert_eq!(Value::load(&mut &stored[..]), None);
     }
 
     #[test]

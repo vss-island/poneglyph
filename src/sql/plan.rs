@@ -14,6 +14,7 @@ use sqlparser::ast::{self, SetExpr, Statement as Sql};
 pub(crate) use alter::{AlterPlan, Altered, Constraint, Unchecked};
 use alter::{plan_alter_index, plan_alter_table};
 pub(crate) use check::check_condition;
+pub(crate) use computed::{Computed, SetFunction, Source};
 use create_table::plan_create_table;
 use drop::plan_drop;
 pub(crate) use drop::{DropKind, DropPlan};
@@ -41,6 +42,7 @@ use crate::shard::MAX_TRANSACTION;
 
 mod alter;
 mod check;
+mod computed;
 mod create_table;
 mod drop;
 mod from;
