@@ -168,7 +168,7 @@ impl Machines {
 
     fn set_fuse(&self, shard: usize, i: usize, fuse: &Fuse) {
         let copy = &self.groups[shard].copies[i];
-        lock(&copy.disk.0).fuse = fuse.clone();
+        copy.disk.set_fuse(fuse);
         copy.directory.set_fuse(fuse);
         copy.votes.set_fuse(fuse);
     }
