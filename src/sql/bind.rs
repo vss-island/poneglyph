@@ -118,9 +118,13 @@ impl Scope {
     }
 
     pub fn of(name: &str, table: &Arc<Table>) -> Self {
+        Self::of_relation(name, Relation::Table(table.clone()))
+    }
+
+    pub fn of_relation(name: &str, table: Relation) -> Self {
         let table = NamedTable {
             name: name.into(),
-            table: Relation::Table(table.clone()),
+            table,
             first: 0,
         };
         Self::new(vec![Item {
@@ -315,10 +319,13 @@ impl<'a> Binder<'a> {
         }
     }
 
-    /// Converts expressions to one type that fits all of them.
-    pub fn unify(&mut self, list: Vec<Typed>, what: &str) -> Result<(Vec<Expr>, Type), SqlError> {
+    /// The type that fits all of these. `None` is for what has none yet, which can get any.
+    pub fn common_type(
+        types: impl IntoIterator<Item = Option<Type>>,
+        what: &str,
+    ) -> Result<Type, SqlError> {
         let mut common: Option<Type> = None;
-        for ty in list.iter().filter_map(|e| e.ty) {
+        for ty in types.into_iter().flatten() {
             common = Some(match common {
                 None => ty,
                 Some(c) if c == ty => c,
@@ -339,7 +346,12 @@ impl<'a> Binder<'a> {
                 }
             });
         }
-        let ty = common.unwrap_or(Type::Text);
+        Ok(common.unwrap_or(Type::Text))
+    }
+
+    /// Converts expressions to one type that fits all of them.
+    pub fn unify(&mut self, list: Vec<Typed>, what: &str) -> Result<(Vec<Expr>, Type), SqlError> {
+        let ty = Self::common_type(list.iter().map(|e| e.ty), what)?;
         let list = list.into_iter().map(|e| self.convert(e, ty, false));
         Ok((list.collect::<Result<_, _>>()?, ty))
     }

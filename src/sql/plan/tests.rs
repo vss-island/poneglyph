@@ -227,8 +227,11 @@ fn groups_can_be_named_in_several_ways() {
 fn what_is_not_understood_is_refused() {
     let shop = shop();
     for sql in [
-        "SELECT DISTINCT id FROM items",
-        "SELECT id FROM items UNION SELECT 1",
+        "SELECT DISTINCT ON (id) id FROM items",
+        "SELECT id FROM items UNION BY NAME SELECT id FROM items",
+        "(SELECT id FROM items FOR UPDATE) UNION SELECT 1",
+        "SELECT id FROM items UNION VALUES (1)",
+        "SELECT id FROM items UNION SELECT 1 FETCH FIRST 1 ROW ONLY",
         "WITH RECURSIVE a AS (SELECT 1) SELECT 1",
         "WITH a AS (DELETE FROM items RETURNING id) SELECT id FROM a",
         "WITH a AS (SELECT 1) SELECT 1 FETCH FIRST 1 ROW ONLY",
@@ -246,7 +249,6 @@ fn what_is_not_understood_is_refused() {
         "SELECT id FROM items NATURAL JOIN sales",
         "SELECT 1 FROM items i (a)",
         "VALUES (1)",
-        "INSERT INTO items SELECT 1 UNION SELECT 2",
         "INSERT INTO items SELECT id FROM items FOR UPDATE",
         "INSERT INTO items DEFAULT VALUES",
         "INSERT INTO items VALUES (1) ON CONFLICT ON CONSTRAINT items_pkey DO UPDATE SET stock = 1",
@@ -287,6 +289,66 @@ fn what_is_not_understood_is_refused() {
             "{message}"
         );
     }
+}
+
+fn operation_of(select: &Select) -> &Operation {
+    let [Relation::Operation(operation)] = &select.tables[..] else {
+        panic!("{select:?}");
+    };
+    operation
+}
+
+/// So a long list of them isn't one query within another for each.
+#[test]
+fn operations_are_put_together_where_that_changes_nothing() {
+    let shop = shop();
+    for (sql, inputs) in [
+        ("SELECT 1 UNION SELECT 2 UNION SELECT 3", 3),
+        ("SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3", 3),
+        ("SELECT 1 UNION ALL SELECT 2 UNION SELECT 3", 3),
+        ("SELECT 1 UNION SELECT 2 UNION ALL SELECT 3", 2),
+        ("SELECT 1 UNION ALL (SELECT 2 UNION ALL SELECT 3)", 3),
+        ("SELECT 1 UNION ALL (SELECT 2 UNION SELECT 3)", 2),
+        ("SELECT 1 UNION (SELECT 2 UNION SELECT 3 LIMIT 1)", 2),
+        ("SELECT 1 UNION (SELECT 2 UNION SELECT 3 ORDER BY 1)", 2),
+        ("SELECT 1 EXCEPT SELECT 2 EXCEPT SELECT 3", 3),
+        ("SELECT 1 EXCEPT ALL SELECT 2 EXCEPT ALL SELECT 3", 3),
+        ("SELECT 1 EXCEPT ALL SELECT 2 EXCEPT SELECT 3", 2),
+        ("SELECT 1 EXCEPT SELECT 2 EXCEPT ALL SELECT 3", 2),
+        ("SELECT 1 EXCEPT (SELECT 2 EXCEPT SELECT 3)", 2),
+        ("SELECT 1 INTERSECT SELECT 2 INTERSECT SELECT 3", 3),
+        ("SELECT 1 INTERSECT (SELECT 2 INTERSECT SELECT 3)", 3),
+        ("SELECT 1 INTERSECT ALL SELECT 2 INTERSECT SELECT 3", 2),
+        ("SELECT 1 UNION SELECT 2 EXCEPT SELECT 3", 2),
+    ] {
+        let select = select(sql, &shop);
+        assert_eq!(operation_of(&select).inputs.len(), inputs, "{sql}");
+    }
+}
+
+/// The types are found for two queries at a time, from the left.
+#[test]
+fn operations_convert_all_of_their_queries() {
+    let shop = shop();
+    for (sql, ty) in [
+        ("SELECT 1 UNION SELECT 2 UNION SELECT 3.5", Type::Numeric),
+        ("SELECT 1 EXCEPT (SELECT 2 UNION SELECT 3.5)", Type::Numeric),
+        ("SELECT NULL UNION SELECT 1", Type::Int4),
+        ("SELECT $1 UNION SELECT 1", Type::Int4),
+        ("SELECT NULL UNION SELECT NULL", Type::Text),
+        ("SELECT count(*) FROM items UNION SELECT 1", Type::Int8),
+    ] {
+        let select = select(sql, &shop);
+        assert_eq!(select.columns[0].ty, ty, "{sql}");
+        let operation = operation_of(&select);
+        assert_eq!(operation.columns[0].ty, ty, "{sql}");
+        for input in &operation.inputs {
+            assert_eq!(input.columns[0].ty, ty, "{sql}");
+        }
+    }
+    let (code, message) = refusal("SELECT NULL UNION SELECT NULL UNION SELECT 1", &shop);
+    assert_eq!(code, code::TYPE_MISMATCH);
+    assert_eq!(message, "UNION types text and integer cannot be matched");
 }
 
 #[test]
@@ -763,11 +825,9 @@ fn conditions_go_into_a_query_only_if_that_changes_nothing() {
         let Relation::Query(query) = &select.tables[0] else {
             panic!("{sql}");
         };
-        let mut conditions: Vec<_> = query
-            .with_conditions(select.filter.as_ref())
-            .filter
-            .into_iter()
-            .collect();
+        let mut inner = query.select.clone();
+        inner.add_conditions(select.filter.as_ref());
+        let mut conditions: Vec<_> = inner.filter.into_iter().collect();
         let mut count = 0;
         while let Some(condition) = conditions.pop() {
             match condition {

@@ -210,7 +210,7 @@ it changed one. An `UPDATE` without the condition isn't enough, because it reads
 
 | | |
 | --- | --- |
-| Statements | `CREATE TABLE`, `CREATE INDEX`, `ALTER TABLE`, `ALTER INDEX … RENAME`, `DROP TABLE`, `DROP INDEX`, `INSERT` with `VALUES` or `SELECT`, `RETURNING` and `ON CONFLICT` with `DO NOTHING` or `DO UPDATE`, `UPDATE` and `DELETE` with `WHERE` and `RETURNING`, `SELECT` with `JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, `FOR UPDATE` and subqueries, `WITH` before each of these, `BEGIN`, `COMMIT`, `ROLLBACK`, `BACKUP TO` |
+| Statements | `CREATE TABLE`, `CREATE INDEX`, `ALTER TABLE`, `ALTER INDEX … RENAME`, `DROP TABLE`, `DROP INDEX`, `INSERT` with `VALUES` or `SELECT`, `RETURNING` and `ON CONFLICT` with `DO NOTHING` or `DO UPDATE`, `UPDATE` and `DELETE` with `WHERE` and `RETURNING`, `SELECT` with `DISTINCT`, `JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, `FOR UPDATE` and subqueries, `UNION`, `INTERSECT` and `EXCEPT`, `WITH` before each of these, `BEGIN`, `COMMIT`, `ROLLBACK`, `BACKUP TO` |
 | Constraints | `PRIMARY KEY`, which every table needs, `NOT NULL`, `CHECK`, `UNIQUE`, `REFERENCES` |
 | Types | `boolean`, `smallint`, `integer`, `bigint`, `numeric`, `text`, `varchar`, `uuid`, `timestamptz`, `date` |
 | Functions | `count`, `sum`, `avg`, `min`, `max`, `uuidv7`, `uuidv7_beside`, `gen_random_uuid`, `now`, `current_date`, `coalesce`, `abs`, `lower`, `upper`, `length` |
@@ -367,6 +367,17 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
   - A query that is kept, or that stands in `FROM`, runs as a whole. So a division by zero in one of its rows can also fail a
     statement that wouldn't need that row, for example because of its `LIMIT`. Postgres may stop before that.
   - `WITH RECURSIVE` doesn't exist, and `INSERT`, `UPDATE` and `DELETE` can't stand in the parentheses.
+- **`SELECT DISTINCT`** does the same as `GROUP BY` with all columns of the result, so the shards already leave out most
+  of the equal rows. `DISTINCT ON` and `count(DISTINCT …)` don't exist.
+- **`UNION`, `INTERSECT` and `EXCEPT`**, each also with `ALL`, read all of their queries at the same instant, but one after
+  another.
+  - `SELECT … UNION ALL SELECT … ORDER BY day DESC LIMIT 20` reads no more than 20 rows for each of the queries, if an
+    index or the primary key has that order. A condition on the result, such as on a `UNION` in `FROM`, goes into each query
+    whose columns are shown as they are.
+  - Otherwise, all rows of a query are kept in memory while they are put together with the others.
+  - The types of the columns are matched for two queries at a time, from the left, as in Postgres. So
+    `SELECT NULL UNION SELECT NULL UNION SELECT 1` fails, because the first two make it a text.
+  - `VALUES` can't be one of the queries.
 - **`INSERT … SELECT`** first runs the whole query, which doesn't see the new rows. `ON CONFLICT` and `RETURNING` work as with
   `VALUES`. What the query has read isn't checked again at the `COMMIT`, as for subqueries. The new rows have to fit into one
   transaction, and the query can't return more than 56,173 rows, also if `ON CONFLICT` would skip them. So copy a large
@@ -474,7 +485,7 @@ on the node that got the query. If the conditions name the columns that decide t
 - The server only accepts clients from its own machine, because there are no passwords yet.
 - A node can't be taken out of the cluster file, but all its shards can move away. Shards don't move by
   themselves, and a node that starts again doesn't get back the shards that it led.
-- `WITH`, `INSERT … SELECT`, `UNION`, `DISTINCT`, `NATURAL JOIN`, joins in parentheses, savepoints and `REPEATABLE READ` don't exist yet. Neither do the system
+- `NATURAL JOIN`, joins in parentheses, savepoints and `REPEATABLE READ` don't exist yet. Neither do the system
   tables of Postgres, so `\d` in psql and tools such as SQLAlchemy don't work.
   `information_schema.tables` and `information_schema.columns` do.
 - A search without a condition on the first columns of the primary key or an index looks at every row. It takes turns

@@ -13,6 +13,121 @@ use super::subquery::Answer;
 use super::*;
 use crate::indexes::{self, Index};
 
+/// A `UNION ALL` reads no more rows of a query than it can need.
+#[test]
+fn queries_of_a_union_stop_early() {
+    const SOLD: &str = "SELECT shop, day FROM sales";
+    for (sql, most, order) in [
+        (
+            format!("{SOLD} UNION ALL {SOLD} LIMIT 5 OFFSET 2"),
+            Some(7),
+            0,
+        ),
+        (
+            format!("{SOLD} UNION ALL {SOLD} ORDER BY day, 1 LIMIT 5"),
+            Some(5),
+            2,
+        ),
+        (format!("{SOLD} UNION ALL {SOLD} ORDER BY day"), None, 0),
+        // It has to find the rows that differ.
+        (format!("{SOLD} UNION {SOLD} LIMIT 5"), None, 0),
+        // Which rows it has is decided already, but not how many of them are needed.
+        (
+            format!("({SOLD} LIMIT 9) UNION ALL {SOLD} ORDER BY day LIMIT 5"),
+            None,
+            0,
+        ),
+        (
+            format!("({SOLD} OFFSET 9) UNION ALL {SOLD} LIMIT 5"),
+            Some(5),
+            0,
+        ),
+    ] {
+        let select = select(&sql, &shop());
+        let Relation::Operation(operation) = &select.tables[0] else {
+            panic!("{sql}");
+        };
+        let count = |e: &Option<Expr>| match e {
+            Some(Expr::Const(Value::Int(n))) => *n as usize,
+            _ => 0,
+        };
+        let needed = select.limit.is_some();
+        let needed = needed.then(|| count(&select.limit) + count(&select.offset));
+        let part = Part::new(&select, needed, None);
+        let mut input = operation.inputs[0].clone();
+        assert_eq!(operation::most_of(&part, &mut input), most, "{sql}");
+        assert_eq!(input.order.len(), order, "{sql}");
+    }
+}
+
+/// The caller can have more to do with the rows than `UNION ALL` itself says.
+#[test]
+fn a_union_knows_which_rows_its_reader_needs() {
+    let sql = "SELECT shop, day FROM sales UNION ALL SELECT 1, 2 ORDER BY day LIMIT 5";
+    let mut select = select(sql, &shop());
+    let Relation::Operation(operation) = select.tables[0].clone() else {
+        panic!("{select:?}");
+    };
+    select.output.swap(0, 1);
+    select.order[0].by = SortKey::Output(0);
+    let mut input = operation.inputs[0].clone();
+    let part = Part::new(&select, Some(5), None);
+    assert_eq!(operation::most_of(&part, &mut input), Some(5));
+    assert!(matches!(input.order[0].by, SortKey::Output(1)));
+
+    let is_true = Expr::Const(Value::Bool(true));
+    let is_first = Expr::IsNull(Expr::Column(1).into());
+    select.filter = Some(Expr::And(is_true.into(), is_first.into()));
+    let mut input = operation::input_for(&operation, &operation.inputs[0], select.filter.as_ref());
+    // The day is the second column of the table too.
+    assert!(matches!(&input.filter, Some(Expr::IsNull(e)) if **e == Expr::Column(1)));
+    let part = Part::new(&select, Some(5), None);
+    assert_eq!(operation::most_of(&part, &mut input), None);
+}
+
+#[test]
+fn only_what_can_have_equal_rows_is_made_distinct() {
+    for (sql, can_have) in [
+        ("SELECT shop FROM sales", true),
+        (
+            "SELECT id, day, stock, shop FROM sales JOIN items USING (id)",
+            true,
+        ),
+        ("SELECT id FROM items", false),
+        ("SELECT id + 1 FROM items", true),
+        ("SELECT id FROM items LIMIT 3", false),
+        ("SELECT stock FROM items GROUP BY stock", false),
+        ("SELECT 1", false),
+    ] {
+        let select = select(sql, &shop());
+        assert_eq!(select.can_have_equal_rows(), can_have, "{sql}");
+    }
+}
+
+/// If any of the different rows will do, the others don't have to be read.
+#[test]
+fn enough_groups_are_enough() {
+    for (sql, read) in [
+        ("SELECT DISTINCT stock FROM items LIMIT 3", 3),
+        ("SELECT DISTINCT stock FROM items ORDER BY 1 LIMIT 3", 10),
+        ("SELECT DISTINCT stock FROM items", 10),
+        (
+            "SELECT stock, count(*) FROM items GROUP BY stock LIMIT 3",
+            10,
+        ),
+        (
+            "SELECT stock FROM items GROUP BY stock HAVING stock > 1 LIMIT 3",
+            10,
+        ),
+    ] {
+        let select = select(sql, &shop());
+        let needed = select.limit.is_some().then_some(3);
+        let mut part = Part::new(&select, needed, None);
+        let added = (0..10).position(|n| part.add(&|_| Value::Int(n)).unwrap().is_full());
+        assert_eq!(added.map_or(10, |index| index + 1), read, "{sql}");
+    }
+}
+
 /// The first table that a query reads.
 fn table_of(select: &Select) -> &Arc<Table> {
     let Relation::Table(table) = &select.tables[0] else {
@@ -290,6 +405,8 @@ fn rows_in_the_order_of_the_key_need_no_sorting() {
         ("ORDER BY day", None),
         ("ORDER BY shop + 0", None),
         ("ORDER BY shop::bigint", Some(Ascending)),
+        ("ORDER BY shop::numeric, day DESC", None),
+        ("ORDER BY shop::numeric, day", Some(Ascending)),
         ("ORDER BY shop::text", None),
         ("ORDER BY count", None),
         // Nothing after a whole key matters.

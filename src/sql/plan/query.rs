@@ -6,9 +6,10 @@ use std::sync::Arc;
 use sqlparser::ast::{self, Expr as Ast, SelectItem, SetExpr, Visit};
 
 use super::from::{plan_from, plan_table, qualified};
+use super::operation::plan_operation_query;
 use super::{
-    GroupPlan, Order, OutputColumn, Plan, Select, SelectForUpdate, SortKey, Tables, blank_query,
-    plan_with, unsupported_clause, uses,
+    Derived, GroupPlan, Order, OutputColumn, Plan, Select, SelectForUpdate, SortKey, Tables,
+    blank_query, plan_with, unsupported_clause, uses,
 };
 use crate::sql::bind::{
     Around, Binder, Grouping, Item, NamedTable, Scope, Typed, aggregate_kind, column_type, name_of,
@@ -19,61 +20,95 @@ use crate::sql::error::{SqlError, code};
 use crate::sql::expr::Expr;
 use crate::sql::value::Type;
 
-/// Resolves a SELECT. In INSERT, `types` are those of the columns that its values go into. Literals and parameters
-/// take them, as in Postgres, if they have no other.
+/// What becomes of literals and parameters in the output that have no type.
+pub(super) enum Untyped<'a> {
+    /// They get these types, or text if there are no more of them. In INSERT, these are the types of the columns that
+    /// they go into, as in Postgres.
+    Gets(&'a [Type]),
+    /// The caller gives them one. This tells which columns of the output that are.
+    Stays(&'a mut Vec<bool>),
+}
+
+/// Resolves a SELECT.
 pub(super) fn plan_query(
     query: &ast::Query,
     tables: &Tables,
     params: &mut Vec<Option<Type>>,
     around: &mut Vec<Around>,
-    types: &[Type],
+    untyped: Untyped,
 ) -> Result<Select, SqlError> {
     let Some(with) = &query.with else {
-        return plan_body(query, tables, params, around, types);
+        return plan_body(query, tables, params, around, untyped);
     };
     let count = |name: &str| {
         uses(&query.body, name) + uses(&query.order_by, name) + uses(&query.limit_clause, name)
     };
     let (tables, with) = plan_with(with, count, tables, params, around)?;
-    let select = plan_body(query, &tables, params, around, types)?;
+    let select = plan_body(query, &tables, params, around, untyped)?;
     Ok(Select { with, ..select })
 }
 
 /// Resolves a query without its `WITH`.
-fn plan_body(
+pub(super) fn plan_body(
     query: &ast::Query,
     tables: &Tables,
     params: &mut Vec<Option<Type>>,
     around: &mut Vec<Around>,
-    types: &[Type],
+    untyped: Untyped,
 ) -> Result<Select, SqlError> {
     let select = match &*query.body {
         SetExpr::Select(select) => select,
         SetExpr::Query(inner) if inner.locks.is_empty() => {
-            // Only parentheses around it.
             let mut understood = blank_query("SELECT 1");
             understood.with.clone_from(&query.with);
-            if query.with.is_some() && inner.with.is_some() {
-                let message = "multiple WITH clauses not allowed";
-                return Err(SqlError::new(code::SYNTAX, message));
-            }
             understood.body.clone_from(&query.body);
+            understood.order_by.clone_from(&query.order_by);
+            understood.limit_clause.clone_from(&query.limit_clause);
             if understood != *query {
                 return Err(unsupported_clause(query));
             }
-            return plan_query(inner, tables, params, around, types);
+            // What stands behind the parentheses is a part of the query in them.
+            let mut inner = inner.clone();
+            let twice = |what: &str| {
+                let message = format!("multiple {what} clauses not allowed");
+                Err(SqlError::new(code::SYNTAX, message))
+            };
+            if query.with.is_some() && inner.with.is_some() {
+                return twice("WITH");
+            }
+            if query.order_by.is_some()
+                && std::mem::replace(&mut inner.order_by, understood.order_by).is_some()
+            {
+                return twice("ORDER BY");
+            }
+            // One of these can be inside and the other one behind.
+            let (limit, offset) = limits_of(query)?;
+            let (inner_limit, inner_offset) = limits_of(&inner)?;
+            if offset.is_some() && inner_offset.is_some() {
+                return twice("OFFSET");
+            }
+            if limit.is_some() && inner_limit.is_some() {
+                return twice("LIMIT");
+            }
+            inner.limit_clause = Some(ast::LimitClause::LimitOffset {
+                limit: limit.or(inner_limit).cloned(),
+                offset: offset.or(inner_offset).cloned(),
+                limit_by: Vec::new(),
+            });
+            return plan_query(&inner, tables, params, around, untyped);
         }
         SetExpr::Values(_) => return Err(SqlError::unsupported("VALUES outside INSERT")),
-        SetExpr::SetOperation { op, .. } => return Err(SqlError::unsupported(op)),
+        SetExpr::SetOperation { .. } => return plan_operation_query(query, tables, params, around),
         SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) => {
             return Err(SqlError::unsupported("INSERT, UPDATE or DELETE in WITH"));
         }
         _ => return Err(unsupported_clause(query)),
     };
-    // ALL is what happens without DISTINCT.
-    if !matches!(select.distinct, None | Some(ast::Distinct::All)) {
-        return Err(SqlError::unsupported("SELECT DISTINCT").hint("Use GROUP BY."));
-    }
+    let is_distinct = match &select.distinct {
+        None | Some(ast::Distinct::All) => false,
+        Some(ast::Distinct::Distinct) => true,
+        Some(ast::Distinct::On(_)) => return Err(SqlError::unsupported("SELECT DISTINCT ON")),
+    };
     let mut understood = blank_query("SELECT 1");
     understood.with.clone_from(&query.with);
     understood.order_by.clone_from(&query.order_by);
@@ -99,14 +134,7 @@ fn plan_body(
         .transpose()?;
 
     let items = expand_wildcards(&select.projection, &binder)?;
-    let order = match &query.order_by {
-        None => &[][..],
-        Some(ast::OrderBy {
-            kind: ast::OrderByKind::Expressions(list),
-            interpolate: None,
-        }) => list,
-        Some(order) => return Err(SqlError::unsupported(order)),
-    };
+    let order = order_of(query)?;
     let ast::GroupByExpr::Expressions(group_by, modifiers) = &select.group_by else {
         return Err(SqlError::unsupported("GROUP BY ALL"));
     };
@@ -141,11 +169,21 @@ fn plan_body(
 
     let mut output = Vec::new();
     let mut columns = Vec::new();
+    let types = match &untyped {
+        // What is compared must have a type before that.
+        Untyped::Gets(types) if !is_distinct => *types,
+        _ => &[],
+    };
+    let mut stays = Vec::new();
     for (e, name) in &items {
         let bound = binder.bind(e)?;
+        stays.push(bound.ty.is_none() && !is_distinct && matches!(untyped, Untyped::Stays(_)));
         let ty = bound.ty.or(types.get(output.len()).copied());
         let ty = ty.unwrap_or(Type::Text);
-        output.push(binder.convert(bound, ty, false)?);
+        output.push(match stays.last() {
+            Some(true) => bound.expr,
+            _ => binder.convert(bound, ty, false)?,
+        });
         columns.push(OutputColumn {
             name: name.clone(),
             ty,
@@ -155,8 +193,120 @@ fn plan_body(
     let having = having
         .map(|e| binder.bind_condition(e, "HAVING"))
         .transpose()?;
+    let rule = match is_distinct {
+        true => NotInOutput::OfDistinct,
+        false => NotInOutput::IsComputed,
+    };
+    let order = plan_order(query, &mut binder, &items, &columns, &output, rule)?;
+    if let Untyped::Stays(result) = untyped {
+        for o in &order {
+            if let SortKey::Output(index) = o.by
+                && std::mem::take(&mut stays[index])
+            {
+                let expr = std::mem::replace(&mut output[index], Expr::Column(0));
+                output[index] = binder.convert(Typed { expr, ty: None }, Type::Text, false)?;
+            }
+        }
+        *result = stays;
+    }
+    let grouping = binder.grouping.take().map(|g| GroupPlan {
+        keys: g.keys.into_iter().map(|k| k.expr).collect(),
+        aggregates: g.aggregates,
+    });
+
+    let before_limits = binder.subqueries.len();
+    let (limit, offset) = plan_limits(query, &mut binder)?;
+    let mut planned = Select {
+        with: Vec::new(),
+        tables,
+        joined,
+        filter,
+        grouping,
+        having,
+        output,
+        columns,
+        order,
+        limit,
+        offset,
+        subqueries: binder.subqueries,
+    };
+    if is_distinct && planned.grouping.is_none() {
+        planned.make_distinct();
+    } else if is_distinct {
+        planned = planned.distinct_groups(before_limits)?;
+    }
+    Ok(planned)
+}
+
+impl Select {
+    /// Leaves out equal rows of a query with groups, before its order and limits are applied. Those of its subqueries
+    /// from `first_of_limits` on are for these.
+    fn distinct_groups(mut self, first_of_limits: usize) -> Result<Self, SqlError> {
+        let mut subqueries = self.subqueries.split_off(first_of_limits);
+        // None of them needs a row, but one can need another one.
+        let mut renumber = |e: &mut Expr| {
+            e.visit(&mut |e| {
+                if let Expr::Subquery(index) | Expr::InSubquery(_, index) = e {
+                    *index -= first_of_limits;
+                }
+            });
+        };
+        let (mut limit, mut offset) = (self.limit.take(), self.offset.take());
+        limit.iter_mut().chain(&mut offset).for_each(&mut renumber);
+        for subquery in &mut subqueries {
+            subquery.args.iter_mut().for_each(&mut renumber);
+        }
+        let columns = self.columns.clone();
+        let order = std::mem::take(&mut self.order);
+        let groups = Derived::new("unnamed_subquery".into(), self, Vec::new())?;
+        let mut select = Self {
+            tables: vec![Relation::Query(Arc::new(groups))],
+            output: (0..columns.len()).map(Expr::Column).collect(),
+            columns,
+            order,
+            limit,
+            offset,
+            subqueries,
+            ..Self::nothing()
+        };
+        select.make_distinct();
+        Ok(select)
+    }
+}
+
+/// What `ORDER BY` can name that isn't in the output.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum NotInOutput {
+    /// Whatever can be computed.
+    IsComputed,
+    /// Nothing, because several rows with different values may have become one.
+    OfDistinct,
+    /// The same for `UNION` and the others.
+    OfOperation,
+}
+
+fn order_of(query: &ast::Query) -> Result<&[ast::OrderByExpr], SqlError> {
+    match &query.order_by {
+        None => Ok(&[]),
+        Some(ast::OrderBy {
+            kind: ast::OrderByKind::Expressions(list),
+            interpolate: None,
+        }) => Ok(list),
+        Some(order) => Err(SqlError::unsupported(order)),
+    }
+}
+
+/// Resolves the `ORDER BY` of a query. `items` are the expressions of its output, if it is a SELECT.
+pub(super) fn plan_order(
+    query: &ast::Query,
+    binder: &mut Binder,
+    items: &[(Ast, String)],
+    columns: &[OutputColumn],
+    output: &[Expr],
+    rule: NotInOutput,
+) -> Result<Vec<Order>, SqlError> {
     let mut orders = Vec::new();
-    for o in order {
+    for o in order_of(query)? {
         let alias = match &o.expr {
             Ast::Identifier(name) => {
                 let name = name_of(name);
@@ -179,10 +329,27 @@ fn plan_body(
         let by = match alias.or(position(&o.expr, output.len(), "ORDER BY")?) {
             Some(index) => SortKey::Output(index),
             None => {
-                let expr = binder.bind_output(&o.expr)?.0;
-                match output.iter().position(|e| e.is_identical(&expr)) {
-                    Some(index) => SortKey::Output(index),
-                    None => SortKey::Expr(expr),
+                // Two subqueries are only known to be the same by how they are written.
+                let same = || items.iter().position(|(e, _)| *e == o.expr);
+                let same = (rule == NotInOutput::OfDistinct).then(same).flatten();
+                let expr = match same {
+                    Some(_) => None,
+                    None => Some(binder.bind_output(&o.expr)?.0),
+                };
+                let is_it = |e: &Expr| expr.as_ref().is_some_and(|expr| e.is_identical(expr));
+                match (same.or_else(|| output.iter().position(is_it)), rule) {
+                    (Some(index), _) => SortKey::Output(index),
+                    (None, NotInOutput::IsComputed) => SortKey::Expr(expr.expect("it was bound")),
+                    (None, NotInOutput::OfDistinct) => {
+                        let message =
+                            "for SELECT DISTINCT, ORDER BY expressions must appear in select list";
+                        return Err(SqlError::new(code::BAD_REFERENCE, message));
+                    }
+                    (None, NotInOutput::OfOperation) => {
+                        let message = "invalid UNION/INTERSECT/EXCEPT ORDER BY clause";
+                        let hint = "Only names and positions of result columns can be used. Put the query in FROM to sort by an expression.";
+                        return Err(SqlError::new(code::UNSUPPORTED, message).hint(hint));
+                    }
                 }
             }
         };
@@ -200,20 +367,27 @@ fn plan_body(
             nulls_first: o.options.nulls_first.unwrap_or(descending),
         });
     }
-    let grouping = binder.grouping.take().map(|g| GroupPlan {
-        keys: g.keys.into_iter().map(|k| k.expr).collect(),
-        aggregates: g.aggregates,
-    });
+    Ok(orders)
+}
 
-    let (limit, offset) = match &query.limit_clause {
-        None => (None, None),
+fn limits_of(query: &ast::Query) -> Result<(Option<&Ast>, Option<&ast::Offset>), SqlError> {
+    match &query.limit_clause {
+        None => Ok((None, None)),
         Some(ast::LimitClause::LimitOffset {
             limit,
             offset,
             limit_by,
-        }) if limit_by.is_empty() => (limit.as_ref(), offset.as_ref().map(|o| &o.value)),
-        Some(limit) => return Err(SqlError::unsupported(limit)),
-    };
+        }) if limit_by.is_empty() => Ok((limit.as_ref(), offset.as_ref())),
+        Some(limit) => Err(SqlError::unsupported(limit)),
+    }
+}
+
+/// Resolves `LIMIT` and `OFFSET`.
+pub(super) fn plan_limits(
+    query: &ast::Query,
+    binder: &mut Binder,
+) -> Result<(Option<Expr>, Option<Expr>), SqlError> {
+    let (limit, offset) = limits_of(query)?;
     let mut count = |e, clause: &str| {
         let before = binder.subqueries.len();
         let bound = binder.bind(e)?;
@@ -224,21 +398,8 @@ fn plan_body(
         binder.convert(bound, Type::Int8, true) // Rounds, as Postgres does.
     };
     let limit = limit.map(|e| count(e, "LIMIT")).transpose()?;
-    let offset = offset.map(|e| count(e, "OFFSET")).transpose()?;
-    Ok(Select {
-        with: Vec::new(),
-        tables,
-        joined,
-        filter,
-        grouping,
-        having,
-        output,
-        columns,
-        order: orders,
-        limit,
-        offset,
-        subqueries: binder.subqueries,
-    })
+    let offset = offset.map(|o| count(&o.value, "OFFSET")).transpose()?;
+    Ok((limit, offset))
 }
 
 /// Plans a query with `FOR UPDATE` or `FOR SHARE` at its end.
@@ -248,7 +409,7 @@ pub(super) fn plan_for_update(
     params: &mut Vec<Option<Type>>,
 ) -> Result<Plan, SqlError> {
     let tables = Tables::new(catalog);
-    let mut rows = plan_query(query, &tables, params, &mut Vec::new(), &[])?;
+    let mut rows = plan_query(query, &tables, params, &mut Vec::new(), Untyped::Gets(&[]))?;
     let refuse = |what: &str| {
         let lock = &query.locks[0].lock_type;
         SqlError::new(
@@ -256,6 +417,13 @@ pub(super) fn plan_for_update(
             format!("FOR {lock} is not allowed with {what}"),
         )
     };
+    match &*query.body {
+        SetExpr::SetOperation { .. } => return Err(refuse("UNION, INTERSECT or EXCEPT")),
+        SetExpr::Select(select) if matches!(select.distinct, Some(ast::Distinct::Distinct)) => {
+            return Err(refuse("DISTINCT"));
+        }
+        _ => {}
+    }
     if rows.grouping.is_some() {
         return Err(refuse("GROUP BY, HAVING or aggregate functions"));
     }
@@ -391,14 +559,24 @@ fn own_name(e: &Ast) -> Option<String> {
         Ast::Case { else_result, .. } => own_name(else_result.as_ref()?),
         Ast::Exists { negated: false, .. } => Some("exists".into()),
         // It has the name of its column.
-        Ast::Subquery(query) => match &*query.body {
-            SetExpr::Select(select) => match select.projection.first()? {
-                SelectItem::UnnamedExpr(e) => Some(column_name(e)),
-                SelectItem::ExprWithAlias { alias, .. } => Some(name_of(alias)),
-                _ => None,
-            },
-            _ => None,
-        },
+        Ast::Subquery(query) => {
+            let mut body = &query.body;
+            loop {
+                body = match &**body {
+                    SetExpr::Query(query) => &query.body,
+                    // It has the names of its first query.
+                    SetExpr::SetOperation { left, .. } => left,
+                    SetExpr::Select(select) => {
+                        return match select.projection.first()? {
+                            SelectItem::UnnamedExpr(e) => Some(column_name(e)),
+                            SelectItem::ExprWithAlias { alias, .. } => Some(name_of(alias)),
+                            _ => None,
+                        };
+                    }
+                    _ => return None,
+                };
+            }
+        }
         _ => None,
     }
 }

@@ -19,8 +19,9 @@ use drop::plan_drop;
 pub(crate) use drop::{DropKind, DropPlan};
 pub(crate) use index::IndexPlan;
 use index::plan_create_index;
+pub(crate) use operation::{Operation, OperationKind};
 pub(crate) use parse::{backup, parse};
-use query::{plan_for_update, plan_query};
+use query::{Untyped, plan_for_update, plan_query};
 pub(crate) use reference::NewReference;
 use settings::{no_setting, plan_set, setting, transaction_modes};
 pub(super) use subquery::plan_subquery;
@@ -43,6 +44,7 @@ mod create_table;
 mod drop;
 mod from;
 mod index;
+mod operation;
 mod parse;
 mod query;
 mod reference;
@@ -277,7 +279,8 @@ pub(crate) fn plan(
             }
             _ if query.locks.is_empty() => {
                 let tables = Tables::new(catalog);
-                let select = plan_query(query, &tables, params, &mut Vec::new(), &[])?;
+                let select =
+                    plan_query(query, &tables, params, &mut Vec::new(), Untyped::Gets(&[]))?;
                 Ok(Plan::Select(Arc::new(select)))
             }
             _ => plan_for_update(query, catalog, params),

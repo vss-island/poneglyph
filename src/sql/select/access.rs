@@ -116,7 +116,7 @@ pub(in crate::sql) fn cost(relation: &Relation, filter: Option<&Expr>) -> usize 
             let accesses = known.accesses(table, index);
             accesses.into_iter().map(of_one).max().unwrap_or(0)
         }
-        Relation::Schema(_) | Relation::Query(_) | Relation::With(_) => of_one(Access::Everything),
+        _ => of_one(Access::Everything),
     }
 }
 
@@ -143,8 +143,8 @@ pub(in crate::sql) fn can_look_up(
                 Some(placed_by) => placed_by.iter().all(is_known) && leads_there(&table.key),
             }
         }
-        Relation::Schema(_) | Relation::With(_) => false,
-        Relation::Query(query) => columns.iter().any(|i| query.origin(*i).is_some()),
+        Relation::Schema(_) | Relation::With(_) | Relation::Operation(_) => false,
+        Relation::Query(query) => columns.iter().any(|i| query.select.origin(*i).is_some()),
     }
 }
 
@@ -452,7 +452,7 @@ impl Known {
                 SortKey::Expr(e) => e,
                 SortKey::Output(index) => &select.output[*index],
             };
-            let column = column_of(by)?;
+            let column = column_of(without_conversion(by))?;
             if is_fixed(&column) || passed.contains(&column) {
                 continue;
             }
@@ -477,6 +477,16 @@ impl Known {
             passed.push(column);
         }
         Some(direction.unwrap_or(Direction::Ascending))
+    }
+}
+
+/// What is converted, if the values keep their order and stay different. `UNION` does this to columns of different
+/// types.
+fn without_conversion(e: &Expr) -> &Expr {
+    match e {
+        Expr::Cast(e, Type::Int2 | Type::Int4 | Type::Int8, Type::Numeric)
+        | Expr::Cast(e, Type::Date, Type::Timestamptz) => e,
+        _ => e,
     }
 }
 

@@ -542,6 +542,38 @@ fn the_rows_of_a_query_with_a_name_count_once() {
     assert_eq!(client.ok(&with(2)), "60");
 }
 
+/// A short statement can name a large table many times.
+#[test]
+fn the_rows_of_a_union_count() {
+    let mut client = Client::new();
+    client.ok("CREATE TABLE a (id int PRIMARY KEY, s text)");
+    let text = "x".repeat(1 << 19);
+    for id in 0..20 {
+        client.ok(&format!("INSERT INTO a VALUES ({id}, '{text}')"));
+    }
+    // 10 MiB for each query, of 100 MiB.
+    let db = client.session.db.clone();
+    let taken = db.join_memory.reserve(924 << 20).unwrap();
+    let union = |count: usize| vec!["SELECT id, s FROM a"; count].join(" UNION ALL ");
+    client.ok(&union(3));
+    assert_eq!(client.run(&union(20)), Err("53200".into()));
+    // Only the rows of the result stay.
+    let first = format!("{} ORDER BY id LIMIT 1", union(20));
+    assert_eq!(client.ok(&first), format!("0 {text}"));
+    let other =
+        |op| format!("SELECT count(*) FROM (SELECT id, s FROM a {op} SELECT id, s FROM a) x");
+    assert_eq!(client.ok(&other("INTERSECT ALL")), "20");
+    let rest = db.join_memory.reserve(85 << 20).unwrap();
+    assert_eq!(client.run(&other("EXCEPT ALL")), Err("53200".into()));
+    drop((taken, rest));
+    // After a failure, another shard can take a moment longer to stop.
+    let started = std::time::Instant::now();
+    while db.join_memory.reserve(1024 << 20).is_err() {
+        assert!(started.elapsed().as_secs() < 30, "something still counts");
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 fn a_query_cannot_insert_more_than_a_transaction_can_have() {
     let mut client = Client::new();
@@ -618,6 +650,7 @@ fn a_subquery_reads_only_what_can_be_read() {
         "SELECT (SELECT max(id) FROM t)",
         "SELECT * FROM (SELECT 1 WHERE EXISTS (SELECT id FROM t)) x",
         "INSERT INTO u SELECT id FROM t",
+        "SELECT 1 UNION SELECT id FROM t",
         "WITH x AS (SELECT id FROM t) SELECT 1 FROM x, x y",
         "WITH x AS (SELECT id FROM t) INSERT INTO u SELECT x.id FROM x, x y",
         "WITH x AS (SELECT id FROM t) DELETE FROM u WHERE id IN (SELECT x.id FROM x, x y)",
