@@ -221,3 +221,23 @@ SELECT CASE WHEN true THEN 1 ELSE true END
 
 statement error (42804)
 SELECT CASE WHEN true THEN 'a'::text ELSE 1 END
+
+# Numbers that are equal but have other decimal places are different expressions.
+statement ok
+CREATE TABLE places (k int PRIMARY KEY, n numeric)
+
+statement ok
+INSERT INTO places VALUES (1, 1), (2, 1)
+
+query ?
+SELECT sum(CAST('1' AS bigint)), sum(1.0), sum(1.00), sum(n * 1.0), sum(n * 1.00) FROM places
+----
+2 2.0 2.00 2.0 2.00
+
+query ?
+SELECT n + 1.0, max(1.0), max(1.00) FROM places GROUP BY n + 1.0
+----
+2.0 1.0 1.00
+
+statement error (42803)
+SELECT n + 1.00 FROM places GROUP BY n + 1.0
