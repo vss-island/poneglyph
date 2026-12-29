@@ -294,6 +294,13 @@ impl<'a> FromSql<'a> for Text {
             Type::UUID => Uuid::from_sql(ty, raw)?.to_string(),
             Type::TIMESTAMPTZ => timestamp(i64::from_be_bytes(raw.try_into()?)),
             Type::DATE => date(i32::from_be_bytes(raw.try_into()?)),
+            // They are sent like arrays, but look like `1 2`.
+            Type::INT2_VECTOR | Type::OID_VECTOR => {
+                let items = Vec::<Self>::from_sql(ty, raw)?
+                    .into_iter()
+                    .map(|item| item.0);
+                items.collect::<Vec<_>>().join(" ")
+            }
             _ if matches!(ty.kind(), Kind::Array(_)) => {
                 let items = Vec::<Option<Self>>::from_sql(ty, raw)?;
                 let items = items.into_iter().map(|item| match item {

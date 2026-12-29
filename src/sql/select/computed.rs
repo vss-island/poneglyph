@@ -4,7 +4,7 @@ use super::*;
 use crate::sql::plan::{Computed, SetFunction, Source};
 
 /// The most numbers that `generate_series` counts, because nothing can stop it.
-const MAX_SERIES: i64 = 10_000_000;
+const MAX_SERIES: i128 = 10_000_000;
 
 /// Adds the rows to the part until it has enough.
 pub(super) fn run<S: Deref<Target = Select>>(
@@ -30,50 +30,80 @@ pub(super) fn run<S: Deref<Target = Select>>(
     };
     let args = args.iter().map(|e| e.eval(&no_columns));
     let args = args.collect::<Result<Vec<_>, _>>()?;
-    match function {
-        SetFunction::Nothing => {}
-        SetFunction::Series => {
-            let [Value::Int(first), Value::Int(last), Value::Int(step)] = args[..] else {
-                return Ok(()); // One of them is null.
-            };
-            if step == 0 {
-                let message = "step size cannot equal zero";
-                return Err(SqlError::new(code::INVALID_PARAMETER, message));
-            }
-            let mut next = Some(first);
-            let mut number = 0;
-            while let Some(n) = next.filter(|n| if step > 0 { *n <= last } else { *n >= last }) {
-                number += 1;
-                if number > MAX_SERIES {
+    let sets = match function {
+        // Each array has its own column.
+        SetFunction::Unnest => args
+            .iter()
+            .map(|array| Items::of(*function, &[array]))
+            .collect(),
+        function => {
+            let args: Vec<_> = args.iter().collect();
+            Items::of(*function, &args).map(|items| vec![items])
+        }
+    };
+    let sets: Vec<_> = sets?;
+    let count = sets.iter().map(Items::len).max().unwrap_or(0);
+    for index in 0..count {
+        let row = |i: usize| match sets.get(i) {
+            Some(items) => items.get(index),
+            None => Value::Int(index as i64 + 1),
+        };
+        debug_assert!(is_numbered || part.select.tables[0].columns().len() == sets.len());
+        if part.add(&row)?.is_full() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// What a function returns.
+pub(super) enum Items<'a> {
+    List(&'a [Value]),
+    /// The first number, the step to the next one, and how many there are.
+    Numbers(i64, i64, usize),
+}
+
+impl<'a> Items<'a> {
+    pub fn of(function: SetFunction, args: &[&'a Value]) -> Result<Self, SqlError> {
+        Ok(match (function, args) {
+            (SetFunction::Unnest, [Value::Array(items)]) => Self::List(items),
+            (SetFunction::Series, [Value::Int(first), Value::Int(last), Value::Int(step)]) => {
+                if *step == 0 {
+                    let message = "step size cannot equal zero";
+                    return Err(SqlError::new(code::INVALID_PARAMETER, message));
+                }
+                let distance = i128::from(*last) - i128::from(*first);
+                let steps = distance / i128::from(*step);
+                // The sign is lost if there is less than one step.
+                let is_empty = distance != 0 && (distance < 0) != (*step < 0);
+                let count = if is_empty { 0 } else { steps + 1 };
+                if count > MAX_SERIES {
                     let message =
                         format!("generate_series can't return more than {MAX_SERIES} numbers");
                     return Err(SqlError::new(code::TOO_LARGE, message));
                 }
-                let row = |i| Value::Int(if i == 0 { n } else { number });
-                if part.add(&row)?.is_full() {
-                    break;
-                }
-                next = n.checked_add(step);
+                Self::Numbers(*first, *step, count as usize)
             }
-        }
-        SetFunction::Unnest => {
-            let arrays = args.iter().map(|array| match array {
-                Value::Array(items) => &items[..],
-                _ => &[],
-            });
-            let arrays: Vec<_> = arrays.collect();
-            let count = arrays.iter().map(|items| items.len()).max().unwrap_or(0);
-            for index in 0..count {
-                let row = |i: usize| match arrays.get(i) {
-                    Some(items) => items.get(index).cloned().unwrap_or(Value::Null),
-                    None => Value::Int(index as i64 + 1),
-                };
-                debug_assert!(is_numbered || part.select.tables[0].columns().len() == args.len());
-                if part.add(&row)?.is_full() {
-                    break;
-                }
-            }
+            // One of the arguments is null, or there is never anything.
+            _ => Self::List(&[]),
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::List(items) => items.len(),
+            Self::Numbers(_, _, count) => *count,
         }
     }
-    Ok(())
+
+    /// The value for this row. It is null if other functions return more rows.
+    pub fn get(&self, index: usize) -> Value {
+        match self {
+            Self::List(items) => items.get(index).cloned().unwrap_or(Value::Null),
+            Self::Numbers(first, step, count) if index < *count => {
+                Value::Int(first + step * index as i64)
+            }
+            Self::Numbers(..) => Value::Null,
+        }
+    }
 }

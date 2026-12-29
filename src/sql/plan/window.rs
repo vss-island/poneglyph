@@ -1,4 +1,4 @@
-//! Queries with window functions.
+//! Queries with window functions, or with functions that return rows in their output.
 //!
 //! Such a query becomes two. One reads the rows, and groups them if it has to. The other one reads these rows together
 //! with the results of the functions from a [`Windowed`], and does what comes after that: `DISTINCT`, `ORDER BY` and
@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use super::{OutputColumn, Select, Subquery};
-use crate::sql::bind::{FIRST_WINDOW, Typed, WindowCall};
+use crate::sql::bind::{FIRST_SET, FIRST_WINDOW, SetCall, Typed, WindowCall};
 use crate::sql::catalog::{Column, Relation};
 use crate::sql::expr::Expr;
 use crate::sql::value::Type;
@@ -15,11 +15,13 @@ use crate::sql::value::Type;
 /// The rows of a query with the results of window functions.
 #[derive(Clone, Debug)]
 pub(crate) struct Windowed {
-    /// First the results of the functions, and then the columns of `rows`.
+    /// First the results of the functions, then those of `sets`, and then the columns of `rows`.
     pub columns: Vec<Column>,
     pub rows: Select,
     /// These find what they need in the columns of `rows`.
     pub calls: Vec<WindowCall<usize>>,
+    /// These make several rows of each one, or none.
+    pub sets: Vec<SetCall<usize>>,
     /// The columns of `rows` by which every function divides them. A condition on only these leaves out whole
     /// partitions, so it can as well be checked before.
     pub divided_by: Vec<usize>,
@@ -29,7 +31,7 @@ impl Windowed {
     /// The query for the rows, if only those of the result that meet `filter` are needed.
     pub fn rows_for(&self, filter: Option<&Expr>) -> Select {
         let mut rows = self.rows.clone();
-        let first = self.calls.len();
+        let first = self.calls.len() + self.sets.len();
         let is_whole = |column: usize| {
             let column = column.checked_sub(first);
             column.is_some_and(|column| self.divided_by.contains(&column))
@@ -77,11 +79,12 @@ impl Needed<'_> {
 }
 
 impl Select {
-    /// Divides a query whose output and order use the results of these window functions. `types` are those of the
+    /// Divides a query whose output and order use the results of these window functions and of `sets`. `types` are those of the
     /// columns that both can use, and `subqueries` those of both.
     pub(super) fn with_windows(
         self,
         calls: Vec<WindowCall<Typed>>,
+        sets: Vec<SetCall<Typed>>,
         types: &[Type],
         subqueries: &[Subquery],
     ) -> Self {
@@ -112,22 +115,30 @@ impl Select {
             .into_iter()
             .map(|call| call.map(&mut |e| needed.place(e)))
             .collect();
+        let sets = sets.into_iter().map(|call| SetCall {
+            function: call.function,
+            args: call.args.into_iter().map(|e| needed.place(e)).collect(),
+            ty: call.ty,
+        });
+        let sets: Vec<_> = sets.collect();
         result.visit(|e| {
             e.visit(&mut |e| {
                 if let Expr::Column(index) = e {
-                    *index = match index.checked_sub(FIRST_WINDOW) {
-                        Some(call) => call,
-                        None => {
-                            let (expr, ty) = (Expr::Column(*index), None);
-                            calls.len() + needed.place(Typed { expr, ty })
-                        }
+                    *index = if let Some(set) = index.checked_sub(FIRST_SET) {
+                        calls.len() + set
+                    } else if let Some(call) = index.checked_sub(FIRST_WINDOW) {
+                        call
+                    } else {
+                        let (expr, ty) = (Expr::Column(*index), None);
+                        calls.len() + sets.len() + needed.place(Typed { expr, ty })
                     };
                 }
             });
         });
         let of_calls = calls.iter().map(|call| Column::new("?column?", call.ty));
+        let of_sets = sets.iter().map(|call| Column::new("?column?", call.ty));
         let of_rows = needed.columns.iter().map(|c| Column::new(&c.name, c.ty));
-        let columns = of_calls.chain(of_rows).collect();
+        let columns = of_calls.chain(of_sets).chain(of_rows).collect();
         let divides = |index: &usize| {
             // Equal numbers can look different, and a condition can tell.
             !needed.columns[*index].ty.has_equal_forms()
@@ -141,6 +152,7 @@ impl Select {
             columns,
             rows,
             calls,
+            sets,
             divided_by,
         }))];
         result

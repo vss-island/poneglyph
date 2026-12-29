@@ -901,6 +901,31 @@ async fn a_node_that_is_away_only_stops_its_own_shards() {
             "",
         ),
         ("SELECT count(*) FROM numbers", "5"),
+        // Functions that return rows, for rows of both nodes.
+        (
+            "SELECT id, generate_series(1, 2) FROM numbers WHERE id < 3 ORDER BY 1, 2",
+            "1|1 1|2 2|1 2|2",
+        ),
+        (
+            "SELECT id, unnest(ARRAY[n::oid::regclass::text]) FROM numbers WHERE id < 3 ORDER BY 1",
+            "1|pg_class 2|pg_class",
+        ),
+        (
+            "SELECT unnest(array_agg(id ORDER BY id DESC)) FROM numbers LIMIT 2",
+            "5 4",
+        ),
+        (
+            "SELECT json_build_object('id', id, 'n', n::oid::regclass::text) FROM numbers WHERE id = 1",
+            r#"{"id" : 1, "n" : "pg_class"}"#,
+        ),
+        (
+            "SELECT to_regtype('int4')::text, id FROM numbers WHERE id = 2",
+            "integer|2",
+        ),
+        (
+            "SELECT i.indkey, i.indkey[0] FROM pg_index i WHERE i.indrelid = 'numbers'::regclass",
+            "1|1",
+        ),
         ("DROP TABLE numbers", ""),
     ] {
         assert_eq!(text(&two, sql).await.unwrap(), expected, "{sql}");

@@ -252,7 +252,7 @@ fn what_is_not_understood_is_refused() {
         "VALUES (1) FETCH FIRST 1 ROW ONLY",
         "SELECT ARRAY[ARRAY[1]]",
         "SELECT (ARRAY[1, 2])[1:2]",
-        "SELECT unnest(ARRAY[id]) FROM items",
+        "SELECT unnest(ARRAY[unnest(ARRAY[id])]) FROM items",
         "SELECT id FROM items, unnest(ARRAY[items.id]) u",
         "SELECT array_agg(id) OVER () FROM items",
         "CREATE TABLE t (id int PRIMARY KEY, a int[])",
@@ -282,8 +282,6 @@ fn what_is_not_understood_is_refused() {
         "DROP TABLE other.items",
         "DROP SEQUENCE items",
         "TRUNCATE items",
-        "SAVEPOINT a",
-        "ROLLBACK TO a",
         "COMMIT AND CHAIN",
         "ROLLBACK AND CHAIN",
         "BEGIN ISOLATION LEVEL SERIALIZABLE",
@@ -332,6 +330,18 @@ fn only_conditions_on_partitions_go_below_window_functions() {
         // Some of the equal numbers would be left out.
         (by("price"), "price::text = '1.0'", false),
         (by("stock"), "true", false),
+        // Without a window function, each row is alone.
+        ("generate_series(1, id)".into(), "id = 1", true),
+        (
+            format!("{}, unnest(ARRAY[id])", by("stock")),
+            "id = 1",
+            false,
+        ),
+        (
+            format!("{}, unnest(ARRAY[id])", by("stock")),
+            "stock = 1",
+            true,
+        ),
     ] {
         let sql = format!("SELECT stock, id, price, {functions} FROM items");
         let mut planned = select(&sql, &shop);

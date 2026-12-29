@@ -374,6 +374,96 @@ impl Open {
     }
 }
 
+/// Checks that otherwise only the commit makes. An application with a savepoint wants to know now, while it can still go
+/// back and do something else.
+impl Open {
+    /// Looks whether the rows that a statement has just written go with those that are there now. Each comes with what
+    /// it was before, if it isn't new. This finds some errors early, but the commit still checks everything.
+    pub(super) fn check_now(
+        &self,
+        db: &Database,
+        table: &Arc<Table>,
+        rows: &[(Option<Vec<Value>>, Vec<Value>)],
+    ) -> Result<(), SqlError> {
+        // Not those that the transaction has found or freed itself.
+        let must_be_free = |row: &Vec<Value>| {
+            let own = self.own.get(&table.row_key(row));
+            own.is_some_and(|own| needed_free(&self.writes.writes[own.write]).is_some())
+        };
+        let new = rows.iter().map(|(_, new)| new);
+        let keys = distinct(
+            new.filter(|row| must_be_free(row))
+                .map(|row| values_of(&table.key, row)),
+        );
+        let nothing = OwnRows::default();
+        if let Some(row) = select::rows_with_keys(db, table, keys, &nothing)?.first() {
+            return Err(row_exists(&insert::describe_key(table, row)));
+        }
+        for (index, unique) in table.uniques() {
+            let entries = rows.iter().filter_map(|(old, new)| {
+                let (key, entry) = index.unique_entry(table, new)?;
+                let old = old.as_ref().and_then(|old| index.unique_entry(table, old));
+                old.is_none_or(|(old, _)| old != key)
+                    .then_some((key, entry))
+            });
+            let entries: BTreeMap<_, _> = entries.collect();
+            let count = index.columns.len();
+            let values = entries.values().map(|entry| entry[..count].to_vec());
+            let there = find_entries(db, unique, values)?;
+            for (key, entry) in &entries {
+                let holders = self.holders.get(key).map_or(0, |holders| holders.len());
+                // A row that the transaction has written is among the holders if it still has the values.
+                let is_taken = there
+                    .get(key)
+                    .is_some_and(|(row, _)| self.own.get(&row_key(table, row)).is_none());
+                if holders > 1 || is_taken {
+                    return Err(not_unique(&unique.name, &describe(unique, entry)));
+                }
+            }
+        }
+        self.check_references_now(db, table, rows)
+    }
+
+    fn check_references_now(
+        &self,
+        db: &Database,
+        table: &Arc<Table>,
+        rows: &[(Option<Vec<Value>>, Vec<Value>)],
+    ) -> Result<(), SqlError> {
+        let catalog = self.own.catalog(db);
+        for reference in &table.references {
+            // If it is gone, the commit fails.
+            let Some(other) = catalog.table(&reference.table) else {
+                continue;
+            };
+            let mut wanted = BTreeMap::new();
+            for (old, new) in rows {
+                let old = old.as_ref();
+                let old = old.and_then(|old| Table::referred(reference, other, old));
+                match Table::referred(reference, other, new) {
+                    Some(key) if old.as_ref() != Some(&key) => {
+                        wanted.insert(key, values_of(&reference.columns, new));
+                    }
+                    _ => {}
+                }
+            }
+            // Those of the transaction itself are there, unless it has deleted them. A search would note that it has
+            // looked at them, and the commit would depend on what is in them.
+            let is_own = |key: &RowKey| self.own.get(key).is_some_and(|own| own.value.is_some());
+            wanted.retain(|key, _| !is_own(key));
+            let values = wanted.values().cloned().collect();
+            for row in select::rows_with_keys(db, other, values, &self.own)? {
+                wanted.remove(&other.row_key(&row));
+            }
+            if let Some(key) = wanted.into_values().next() {
+                let row = insert::describe_key(other, &row_with(other, &key));
+                return Err(row_missing(&row, &(table.clone(), reference.name.clone())));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Session {
     /// Gives all rows of a table their entries in a `UNIQUE` constraint, while others go on writing. All of these must
     /// know the constraint. Returns `false` if two rows have the same values.

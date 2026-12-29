@@ -241,7 +241,9 @@ impl Binder<'_> {
         let Some(mut found) = self.windows.take() else {
             return Err(wrong_window("window functions are not allowed here"));
         };
+        let sets = self.sets.take();
         let bound = self.bind_window_call(call, over, args);
+        self.sets = sets;
         let bound = bound.map(|call| {
             let known = found.iter().position(|c| c.is_identical(&call));
             let ty = call.ty;

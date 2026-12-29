@@ -1,0 +1,175 @@
+# Lists in system tables, casts with limits and JSON
+
+statement ok
+CREATE TABLE entries (id int PRIMARY KEY, account text, day date, amount bigint, fee numeric)
+
+statement ok
+INSERT INTO entries VALUES (1, 'ann', '2026-01-01', 100, 1.5), (2, 'bob', '2026-01-01', 30, 2), (3, 'ann', '2026-01-02', -30, NULL), (4, 'ann', '2026-01-02', 8, 0.25), (5, 'cid', NULL, NULL, 7.10), (6, 'bob', '2026-01-05', 8, NULL), (7, 'ann', '2026-01-04', 8, 3), (8, NULL, '2026-01-03', 5, 1.50), (9, NULL, '2026-01-01', 6, 2)
+
+query ?
+CREATE TABLE pairs (a int, b text, c numeric, PRIMARY KEY (b, a))
+----
+
+query ?
+CREATE INDEX pairs_c ON pairs (c)
+----
+
+query ?
+SELECT relname, indkey, indclass, indcollation, indoption FROM pg_index JOIN pg_class ON oid = indexrelid WHERE indrelid = 'pairs'::regclass ORDER BY 1
+----
+pairs_c 3 3125 0 0
+pairs_pkey "2 1" "3126 1978" "100 0" "0 0"
+
+query ?
+SELECT indkey[0], indkey[1], indkey[2], array_lower(indkey, 1), array_upper(indkey, 1), array_length(indkey, 1), cardinality(indkey), array_to_string(indkey, ',') FROM pg_index WHERE indexrelid = 'pairs_pkey'::regclass
+----
+2 1 NULL 0 1 2 2 2,1
+
+query ?
+SELECT x.indkey, x.a FROM (SELECT i.indkey[0], (i.indkey)[1] AS a FROM pg_index i WHERE i.indexrelid = 'pairs_pkey'::regclass) x
+----
+2 1
+
+query ?
+SELECT a.attname FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0] WHERE i.indrelid = 'pairs'::regclass GROUP BY a.attname, i.indkey[0] ORDER BY i.indkey[0]
+----
+b
+c
+
+query ?
+SELECT s.i, (SELECT v.a[s.i] FROM (VALUES (ARRAY['x', 'y'])) v (a)), v.a[s.i] || '!' FROM generate_series(1, 3) s (i), (VALUES (ARRAY['x', 'y'])) v (a) ORDER BY 1
+----
+1 x x!
+2 y y!
+3 NULL NULL
+
+query ?
+SELECT indkey::text, 1 = ANY (indkey), 3 = ANY (indkey), indclass::text FROM pg_index WHERE indexrelid = 'pairs_pkey'::regclass
+----
+"2 1" t f "3126 1978"
+
+query ?
+SELECT unnest(indkey), generate_subscripts(indkey, 1) FROM pg_index WHERE indexrelid = 'pairs_pkey'::regclass
+----
+2 0
+1 1
+
+query ?
+SELECT attname, ord FROM (SELECT indrelid, unnest(indkey) AS k, generate_subscripts(indkey, 1) AS ord FROM pg_index WHERE indexrelid = 'pairs_pkey'::regclass) AS i JOIN pg_attribute ON attrelid = indrelid AND attnum = k ORDER BY ord
+----
+b 0
+a 1
+
+query ?
+SELECT opcname, opcmethod, opcintype::regtype, opcdefault FROM pg_opclass WHERE oid IN (1978, 3126, 3125) ORDER BY oid
+----
+int4_ops 403 integer t
+numeric_ops 403 numeric t
+text_ops 403 text t
+
+query ?
+SELECT '1 2 3'::int2vector, (' 7 8 '::oidvector)[1], ''::int2vector, '1 2'::int2vector::text
+----
+"1 2 3" 8 "" "1 2"
+
+query ?
+SELECT DISTINCT indkey, count(*) FROM pg_index WHERE indrelid = 'pairs'::regclass GROUP BY indkey ORDER BY 1
+----
+"2 1" 1
+3 1
+
+query ?
+SELECT a.indkey FROM pg_index AS a JOIN pg_index AS b ON a.indkey = b.indkey AND a.indexrelid = 'pairs_pkey'::regclass AND b.indexrelid = 'pairs_pkey'::regclass
+----
+"2 1"
+
+statement error (22P02)
+SELECT '1 x'::int2vector
+
+statement error (22P02)
+SELECT '{1,2}'::int2vector
+
+query ?
+SELECT 1.005::numeric(5, 2), 7::numeric(4, 1), '12.345'::numeric(4, 1), NULL::numeric(4, 1), CAST(1.5 AS numeric(3, 0)), 2::numeric(5)
+----
+1.01 7.0 12.3 NULL 2 2
+
+statement error (22003)
+SELECT 1000::numeric(5, 2) * 10
+
+statement error (22003)
+SELECT 12345::numeric(5, 2)
+
+query ?
+SELECT 'abcdef'::varchar(3), 'ab'::varchar(3), 12345::varchar(2), 'äöü'::varchar(2), CAST('xyz' AS character varying(1)), ''::varchar(2)
+----
+abc ab 12 äö x ""
+
+query ?
+SELECT fee::numeric(5, 1), account::varchar(2) FROM entries ORDER BY id
+----
+1.5 an
+2.0 bo
+NULL an
+0.3 an
+7.1 ci
+NULL bo
+3.0 an
+1.5 NULL
+2.0 NULL
+
+query ?
+SELECT account::varchar(1) AS a, sum(fee::numeric(9, 1)) FROM entries GROUP BY account::varchar(1) ORDER BY 1
+----
+a 4.8
+b 2.0
+c 7.1
+NULL 3.5
+
+query ?
+SELECT json_build_object('a', 1, 'b', NULL, 'c', 'x"y\z', 'd', true, 'e', 1.50, 1, 2::bigint, true, 'x', 'u', '00000000-0000-0000-0000-000000000001'::uuid, 'd', date '2026-01-02', 'o', 5::oid, 'r', 'pg_class'::regclass)
+----
+"{\"a\" : 1, \"b\" : null, \"c\" : \"x\\\"y\\\\z\", \"d\" : true, \"e\" : 1.50, \"1\" : 2, \"true\" : \"x\", \"u\" : \"00000000-0000-0000-0000-000000000001\", \"d\" : \"2026-01-02\", \"o\" : \"5\", \"r\" : \"pg_class\"}"
+
+query ?
+SELECT json_build_object(), json_build_object('id', id, 'account', account, 'fee', fee) FROM entries ORDER BY id
+----
+{} "{\"id\" : 1, \"account\" : \"ann\", \"fee\" : 1.5}"
+{} "{\"id\" : 2, \"account\" : \"bob\", \"fee\" : 2}"
+{} "{\"id\" : 3, \"account\" : \"ann\", \"fee\" : null}"
+{} "{\"id\" : 4, \"account\" : \"ann\", \"fee\" : 0.25}"
+{} "{\"id\" : 5, \"account\" : \"cid\", \"fee\" : 7.10}"
+{} "{\"id\" : 6, \"account\" : \"bob\", \"fee\" : null}"
+{} "{\"id\" : 7, \"account\" : \"ann\", \"fee\" : 3}"
+{} "{\"id\" : 8, \"account\" : null, \"fee\" : 1.50}"
+{} "{\"id\" : 9, \"account\" : null, \"fee\" : 2}"
+
+statement error (22004)
+SELECT json_build_object(NULL, 1)
+
+statement error (22023)
+SELECT json_build_object('a')
+
+query ?
+SELECT current_setting('server_encoding'), current_setting('No_such.setting', true), current_setting('standard_conforming_strings')
+----
+UTF8 NULL on
+
+statement error (42704)
+SELECT current_setting('nope')
+
+query ?
+SELECT id, current_setting('standard_conforming' || '_strings') FROM entries WHERE id < 3 ORDER BY id
+----
+1 on
+2 on
+
+query ?
+SELECT to_regtype('int'), to_regtype('nope'), to_regtype(NULL), to_regtype('_int4'), to_regtype('pg_catalog.text'), current_setting('default_table_access_method')
+----
+integer NULL NULL integer[] text heap
+
+query ?
+SELECT pg_get_serial_sequence('pairs', 'a'), pg_collation_is_visible(100)
+----
+NULL t

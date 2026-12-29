@@ -47,8 +47,14 @@ pub(crate) struct Session {
     transaction: Option<Open>,
 }
 
+/// How many rows and other things the savepoints of a transaction can keep, all of them together. Each takes some 100
+/// bytes, and values are not copied.
+const MAX_SAVED: usize = 200_000;
+
 /// A transaction that has not ended.
 struct Open {
+    /// The transaction as it was at its savepoints, with their names. These have no savepoints themselves.
+    savepoints: Vec<(String, Open)>,
     /// Started by several statements in one message, instead of BEGIN.
     implicit: bool,
     failed: bool,
@@ -72,6 +78,7 @@ struct Open {
     holders: HashMap<RowKey, BTreeSet<RowKey>>,
 }
 
+#[derive(Clone)]
 struct FixedRow {
     version: Time,
     source: Source,
@@ -80,6 +87,7 @@ struct FixedRow {
 /// The number of a table, and how often it was altered.
 type KnownTable = (TableNumber, TableVersion);
 
+#[derive(Clone)]
 enum Source {
     /// A row, with the values of all its columns.
     Row(Arc<Table>, Vec<Value>),
@@ -241,6 +249,7 @@ fn backup_columns() -> Vec<OutputColumn> {
 impl Open {
     fn new(implicit: bool) -> Self {
         Self {
+            savepoints: Vec::new(),
             implicit,
             failed: false,
             read_only: false,
@@ -253,6 +262,73 @@ impl Open {
             expects_free: HashMap::new(),
             holders: HashMap::new(),
         }
+    }
+
+    /// The same without its savepoints.
+    fn copy(&self) -> Self {
+        Self {
+            savepoints: Vec::new(),
+            implicit: self.implicit,
+            failed: self.failed,
+            read_only: self.read_only,
+            started_at: self.started_at.clone(),
+            writes: self.writes.clone(),
+            sources: self.sources.clone(),
+            written: self.written.clone(),
+            own: self.own.clone(),
+            fixed: self.fixed.clone(),
+            expects_free: self.expects_free.clone(),
+            holders: self.holders.clone(),
+        }
+    }
+
+    /// Whether the application can go back after an error.
+    fn has_savepoints(&self) -> bool {
+        !self.savepoints.is_empty()
+    }
+
+    /// How much a copy has to keep, see [`MAX_SAVED`].
+    fn len(&self) -> usize {
+        let all = [
+            self.writes.len(),
+            self.own.len(),
+            self.fixed.len(),
+            self.expects_free.len(),
+            self.holders.len(),
+        ];
+        1 + all.iter().sum::<usize>()
+    }
+
+    /// Nothing is sent to the shards before the commit, so it is enough to remember how everything is now.
+    fn save(&mut self, name: &str) -> Result<(), SqlError> {
+        let saved: usize = self.savepoints.iter().map(|(_, open)| open.len()).sum();
+        if saved + self.len() > MAX_SAVED {
+            let message = "the savepoints of the transaction take too much memory";
+            return Err(SqlError::new(code::OUT_OF_MEMORY, message)
+                .hint("Release those that aren't needed any more."));
+        }
+        let copy = self.copy();
+        self.savepoints.push((name.into(), copy));
+        Ok(())
+    }
+
+    /// The latest savepoint with this name. It hides earlier ones.
+    fn savepoint(&self, name: &str) -> Result<usize, SqlError> {
+        let index = self.savepoints.iter().rposition(|(known, _)| known == name);
+        index.ok_or_else(|| {
+            let message = format!("savepoint \"{name}\" does not exist");
+            SqlError::new(code::NO_SAVEPOINT, message)
+        })
+    }
+
+    /// Makes everything as it was at a savepoint, which stays. Later ones are gone.
+    fn restore(&mut self, name: &str) -> Result<(), SqlError> {
+        let index = self.savepoint(name)?;
+        self.savepoints.truncate(index + 1);
+        let copy = self.savepoints[index].1.copy();
+        let savepoints = std::mem::take(&mut self.savepoints);
+        *self = Self { savepoints, ..copy };
+        Ok(())
     }
 }
 
@@ -373,7 +449,11 @@ impl Session {
                 planned = Some(plan(statement, &catalog, &mut params));
             }
         }
-        let ends = matches!(planned, Some(Ok(Plan::Commit | Plan::Rollback)) | None);
+        let ends = match &planned {
+            Some(Ok(plan)) => plan.can_end_failure(),
+            Some(Err(_)) => false,
+            None => true,
+        };
         if self.status() == Status::Failed && !ends {
             return Err(failed_transaction());
         }
@@ -429,7 +509,7 @@ impl Session {
             return Ok(Outcome::Empty);
         };
         let failed = self.status() == Status::Failed;
-        if failed && !matches!(plan, Plan::Commit | Plan::Rollback) {
+        if failed && !plan.can_end_failure() {
             return Err(failed_transaction());
         }
         let alone = self.transaction.is_none();
@@ -488,6 +568,15 @@ impl Session {
         }
     }
 
+    /// The transaction that BEGIN has started.
+    fn block(&mut self, what: &str) -> Result<&mut Open, SqlError> {
+        let open = self.transaction.as_mut().filter(|open| !open.implicit);
+        open.ok_or_else(|| {
+            let message = format!("{what} can only be used in transaction blocks");
+            SqlError::new(code::NO_TRANSACTION, message)
+        })
+    }
+
     async fn run_plan(&mut self, plan: &Plan, params: &[Value]) -> Result<Outcome, SqlError> {
         let failed = self.status() == Status::Failed;
         match plan {
@@ -510,6 +599,20 @@ impl Session {
             Plan::Commit => {
                 self.commit().await?;
                 Ok(Outcome::Done("COMMIT"))
+            }
+            Plan::Savepoint(name) => {
+                self.block("SAVEPOINT")?.save(name)?;
+                Ok(Outcome::Done("SAVEPOINT"))
+            }
+            Plan::Release(name) => {
+                let open = self.block("RELEASE SAVEPOINT")?;
+                let index = open.savepoint(name)?;
+                open.savepoints.truncate(index);
+                Ok(Outcome::Done("RELEASE"))
+            }
+            Plan::RollbackTo(name) => {
+                self.block("ROLLBACK TO SAVEPOINT")?.restore(name)?;
+                Ok(Outcome::Done("ROLLBACK"))
             }
             Plan::Accepted(tag) => Ok(Outcome::Done(tag)),
             Plan::SetTransaction { read_only } => {
@@ -1106,12 +1209,16 @@ impl Session {
         // Without a transaction, the statement is one by itself.
         let open = self.transaction.get_or_insert_with(|| Open::new(true));
         let mut count = rows.len();
+        let mut changed = Vec::new();
         for NewRow {
             key,
             stored,
             values,
         } in rows
         {
+            if open.has_savepoints() && !skips {
+                changed.push((None, values.clone()));
+            }
             let source = Source::Row(insert.table.clone(), values);
             let own = open.own.get(&key);
             let is_there = match own {
@@ -1132,6 +1239,7 @@ impl Session {
                 .push(Write::InsertRow { key, value: stored });
             open.sources.push(source);
         }
+        block_in_place(|| open.check_now(&self.db, &insert.table, &changed))?;
         let mut skipped = HashSet::new();
         if alone {
             let receipt = self.commit().await?;
@@ -1175,6 +1283,10 @@ impl Session {
                         open.insert_or_update(&self.db, insert, &rows, (params, &now, &answers))?
                     }
                 };
+                if open.has_savepoints() {
+                    let changed: Vec<_> = new.iter().map(|row| (None, row.clone())).collect();
+                    open.check_now(&self.db, &insert.table, &changed)?;
+                }
                 let returning = insert.returning.as_ref();
                 let output = returning.map(|r| returned(r, new.iter(), params, &now, &answers));
                 Ok::<_, SqlError>((new.len(), output.transpose()?))
@@ -1240,7 +1352,15 @@ impl Session {
                 Some(_) => None,
                 None => Step::new(change, params, now, &answers),
             };
+            let changed: Vec<_> = match open.has_savepoints() {
+                true => found
+                    .iter()
+                    .filter_map(|row| Some((Some(row.old.clone()), row.new.clone()?)))
+                    .collect(),
+                false => Vec::new(),
+            };
             open.change_rows(&self.db, &change.table, found, vec![step])?;
+            open.check_now(&self.db, &change.table, &changed)?;
             Ok::<_, SqlError>((count, output))
         })?;
         if alone {

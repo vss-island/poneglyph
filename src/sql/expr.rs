@@ -8,8 +8,10 @@ use bigdecimal::{BigDecimal, RoundingMode, Zero};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::catalog::Limit;
 use super::error::{SqlError, code};
 use super::pattern;
+use super::plan::{no_setting, setting};
 use super::select::subquery::{Answer, Answers, ValueSet};
 use super::system::{CatalogFunction, Known, System};
 use super::value::{MAX_SCALE, Type, Value, check_numeric, date, integer};
@@ -132,6 +134,12 @@ pub(crate) enum Function {
     DaysBetween,
     /// Turns a pattern for `LIKE` with this escape character into one with a backslash.
     LikeEscape,
+    /// Makes a value fit into a type such as `varchar(5)`.
+    Fit(Limit),
+    /// `current_setting`
+    Setting,
+    /// `json_build_object`, whose result is a text here.
+    JsonObject,
     /// The item of an array with this number.
     Item,
     /// How many items an array has. `cardinality`
@@ -721,6 +729,47 @@ pub(crate) fn divide(a: &BigDecimal, b: &BigDecimal) -> BigDecimal {
     BigDecimal::new(quotient, scale + 1).with_scale_round(scale, RoundingMode::HalfUp)
 }
 
+/// Names and values take turns in `parts`.
+fn json_object(parts: &[Value]) -> Result<Value, SqlError> {
+    let mut text = String::new();
+    for part in parts.chunks(2) {
+        let [Value::Text(name), value] = part else {
+            let message = "null value not allowed for object key";
+            return Err(SqlError::new(code::NULL_NOT_ALLOWED, message));
+        };
+        text += if text.is_empty() { "{" } else { ", " };
+        text += &format!("{} : ", json_text(name));
+        text += &match value {
+            Value::Null => "null".into(),
+            Value::Bool(b) => b.to_string(),
+            Value::Text(value) => json_text(value),
+            value => value.to_string(),
+        };
+        check_text_len(text.len())?;
+    }
+    Ok(Value::Text(match text.is_empty() {
+        true => "{}".into(),
+        false => text + "}",
+    }))
+}
+
+fn json_text(text: &str) -> String {
+    let mut json = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' | '\\' => json.extend(['\\', c]),
+            '\n' => json += "\\n",
+            '\r' => json += "\\r",
+            '\t' => json += "\\t",
+            '\u{8}' => json += "\\b",
+            '\u{c}' => json += "\\f",
+            c if c < ' ' => json += &format!("\\u{:04x}", c as u32),
+            c => json.push(c),
+        }
+    }
+    json + "\""
+}
+
 fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
     match (function, args.as_mut_slice()) {
         (Function::ArrayConcat, [Value::Null, array] | [array, Value::Null]) => {
@@ -730,6 +779,7 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
         (Function::ArrayToText, [_, _, Value::Null]) => {
             args.pop();
         }
+        (Function::JsonObject, parts) => return json_object(parts),
         _ => {}
     }
     if args.iter().any(Value::is_null) {
@@ -769,6 +819,15 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
             let item = index.and_then(|index| items.get(index));
             item.cloned().unwrap_or(Value::Null)
         }
+        (Function::Setting, [Value::Text(name), rest @ ..]) => {
+            let name = name.to_lowercase();
+            match setting(&name) {
+                Some(value) => Value::Text(value.into()),
+                None if rest == [Value::Bool(true)] => Value::Null,
+                None => return Err(no_setting(&name)),
+            }
+        }
+        (Function::Fit(limit), [value]) => limit.fit(value.clone())?,
         (Function::Cardinality, [Value::Array(items)]) => Value::Int(items.len() as i64),
         (Function::ArrayLength | Function::ArrayLower, [Value::Array(items), Value::Int(n)]) => {
             match function {

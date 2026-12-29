@@ -33,6 +33,9 @@ pub enum Type {
     /// The same, but shown and written as a name.
     Named(Named),
     Array(Element),
+    /// `int2vector` and `oidvector`: lists in the system tables that are arrays, but look like `1 2` and are numbered
+    /// from 0.
+    Vector(Element),
 }
 
 /// What the number of a [`Type::Named`] is of.
@@ -61,8 +64,8 @@ impl TryFrom<u8> for Element {
 }
 
 impl Element {
-    pub(crate) fn ty(self) -> Type {
-        Type::ELEMENTS[usize::from(self.0)]
+    pub(crate) const fn ty(self) -> Type {
+        Type::ELEMENTS[self.0 as usize]
     }
 }
 
@@ -109,6 +112,8 @@ impl Type {
             Self::Named(Named::Relation) => "regclass",
             Self::Named(Named::Type) => "regtype",
             Self::Named(Named::Schema) => "regnamespace",
+            Self::Vector(element) if element.ty() == Self::Oid => "oidvector",
+            Self::Vector(_) => "int2vector",
             Self::Array(element) => match element.ty() {
                 Self::Bool => "boolean[]",
                 Self::Int2 => "smallint[]",
@@ -120,7 +125,9 @@ impl Type {
                 Self::Timestamptz => "timestamp with time zone[]",
                 Self::Date => "date[]",
                 Self::Oid => "oid[]",
-                Self::Named(_) | Self::Array(_) => unreachable!("no array has these in it"),
+                Self::Named(_) | Self::Array(_) | Self::Vector(_) => {
+                    unreachable!("no array has these in it")
+                }
             },
         }
     }
@@ -142,6 +149,10 @@ impl Type {
             Self::Named(Named::Type) => (2206, 2211),
             Self::Named(Named::Schema) => (4089, 4090),
             Self::Array(_) => (0, 0),
+            Self::Vector(element) => match element.ty() {
+                Self::Oid => (30, 1013),
+                _ => (22, 1006),
+            },
         }
     }
 
@@ -158,6 +169,8 @@ impl Type {
         match oid {
             1043 | 1042 | 19 | 18 => return Some(Self::Text),
             1015 | 1014 | 1003 | 1002 => return Self::Text.array(),
+            22 => return Self::Int2.vector(),
+            30 => return Self::Oid.vector(),
             _ => {}
         }
         let named = [Named::Relation, Named::Type, Named::Schema].map(Self::Named);
@@ -175,6 +188,13 @@ impl Type {
         Some(Self::Array(Element(index as u8)))
     }
 
+    fn vector(self) -> Option<Self> {
+        match self.array()? {
+            Self::Array(element) => Some(Self::Vector(element)),
+            _ => None,
+        }
+    }
+
     /// Whether equal values can look different, as 1 and 1.0 do.
     pub(crate) fn has_equal_forms(self) -> bool {
         self.element().unwrap_or(self) == Self::Numeric
@@ -183,7 +203,7 @@ impl Type {
     /// The type of what is in the array, if it is one.
     pub(crate) fn element(self) -> Option<Self> {
         match self {
-            Self::Array(element) => Some(element.ty()),
+            Self::Array(element) | Self::Vector(element) => Some(element.ty()),
             _ => None,
         }
     }
@@ -338,6 +358,11 @@ impl Value {
                     _ => SqlError::new(code::INVALID_DATETIME, invalid().message),
                 })?
             }
+            Type::Vector(element) => {
+                let items = trimmed.split_ascii_whitespace();
+                let items = items.map(|item| Self::parse(item, element.ty()));
+                Self::array(items.collect::<Result<_, _>>()?)?
+            }
             Type::Array(element) => {
                 let items = split_array(text)?.into_iter();
                 let items = items.map(|item| match item {
@@ -371,6 +396,9 @@ impl Value {
                 integer(n.to_i64().ok_or_else(|| out_of_range(to))?, to)?
             }
             (Self::Text(text), to) => Self::parse(&text, to)?,
+            (value, Type::Text) if matches!(from, Type::Vector(_)) => {
+                Self::Text(value.to_text(from))
+            }
             (Self::Array(items), Type::Array(to)) => {
                 let from = from.element().expect("it is an array");
                 let items = items.iter().map(|item| item.clone().cast(from, to.ty()));
@@ -394,8 +422,8 @@ impl Value {
 
     /// Whether [`cast`](Self::cast) has a conversion between these types.
     pub(crate) fn can_cast(from: Type, to: Type) -> bool {
-        if let (Some(from), Some(to)) = (from.element(), to.element()) {
-            return Self::can_cast(from, to);
+        if let (Some(from), Type::Array(to)) = (from.element(), to) {
+            return Self::can_cast(from, to.ty());
         }
         from == to
             || from == Type::Text
@@ -410,6 +438,17 @@ impl Value {
                     | (Type::Date, Type::Timestamptz)
                     | (Type::Timestamptz, Type::Date)
             )
+    }
+
+    /// The format of the text protocol. Not for nulls, which have no text.
+    pub(crate) fn to_text(&self, ty: Type) -> String {
+        match (self, ty) {
+            (Self::Array(items), Type::Vector(_)) => {
+                let items: Vec<_> = items.iter().map(Self::to_string).collect();
+                items.join(" ")
+            }
+            _ => self.to_string(),
+        }
     }
 
     /// The format of the binary protocol. Not for nulls, which have no bytes.
@@ -439,7 +478,8 @@ impl Value {
                     return;
                 }
                 out.extend((items.len() as i32).to_be_bytes());
-                out.extend(1_i32.to_be_bytes()); // The number of the first one.
+                let first = i32::from(!matches!(ty, Type::Vector(_)));
+                out.extend(first.to_be_bytes());
                 for item in &**items {
                     let start = out.len();
                     out.extend((-1_i32).to_be_bytes());
@@ -495,6 +535,8 @@ impl Value {
                 .ok()
                 .map(|b| i64::from(i32::from_be_bytes(b)) + i64::from(POSTGRES_EPOCH_DAY))
                 .and_then(|day| date(day).ok()),
+            // Nobody has a reason to send one.
+            Type::Vector(_) => None,
             Type::Array(element) => match array_items(bytes)? {
                 Some(items) => {
                     let items = items.into_iter().map(|item| match item {
@@ -1271,6 +1313,25 @@ mod tests {
         assert_eq!(binary("-0.00012"), [2, -1, 0x4000, 5, 1, 2000]);
         assert_eq!(binary("50000000"), [1, 1, 0, 0, 5000]);
         assert_eq!(binary("1e131071"), [1, 32_767, 0, 0, 1000]);
+    }
+
+    /// Clients that look at the bounds use them to number the items.
+    #[test]
+    fn vectors_begin_at_0() {
+        let of = |ty: Type, text| {
+            let mut binary = Vec::new();
+            parse(text, ty).to_binary(ty, &mut binary);
+            binary
+        };
+        let numbers =
+            |list: &[i32]| -> Vec<u8> { list.iter().flat_map(|n| n.to_be_bytes()).collect() };
+        let vector = Type::Oid.vector().unwrap();
+        // One dimension, no nulls, type 26, two items, the number of the first, and each with its length.
+        let expected = numbers(&[1, 0, 26, 2, 0, 4, 7, 4, 8]);
+        assert_eq!(of(vector, "7 8"), expected);
+        assert_eq!(parse("7  8 ", vector).to_text(vector), "7 8");
+        let expected = numbers(&[1, 0, 26, 2, 1, 4, 7, 4, 8]);
+        assert_eq!(of(Type::Oid.array().unwrap(), "{7,8}"), expected);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use crate::sql::bind::split_name;
 use crate::sql::error::{SqlError, code};
 
 /// Settings with their only value, except for those that just describe the client.
-const SETTINGS: [(&str, &str); 10] = [
+const SETTINGS: [(&str, &str); 13] = [
     ("client_encoding", "UTF8"),
     ("server_encoding", "UTF8"),
     ("datestyle", "ISO, MDY"),
@@ -19,10 +19,13 @@ const SETTINGS: [(&str, &str); 10] = [
     ("integer_datetimes", "on"),
     ("transaction_isolation", "read committed"),
     ("default_transaction_isolation", "read committed"),
+    ("default_table_access_method", "heap"),
+    ("max_identifier_length", "63"),
+    ("server_version_num", "160000"),
     ("server_version", crate::sql::SERVER_VERSION),
 ];
 
-pub(super) fn setting(name: &str) -> Option<&'static str> {
+pub(crate) fn setting(name: &str) -> Option<&'static str> {
     match name {
         "transaction_isolation_level" => setting("transaction_isolation"),
         "search_path" => Some("public"),
@@ -32,7 +35,7 @@ pub(super) fn setting(name: &str) -> Option<&'static str> {
     }
 }
 
-pub(super) fn no_setting(name: &str) -> SqlError {
+pub(crate) fn no_setting(name: &str) -> SqlError {
     let message = format!("unrecognized configuration parameter \"{name}\"");
     SqlError::new(code::NO_SETTING, message)
 }

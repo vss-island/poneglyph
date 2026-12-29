@@ -3,9 +3,9 @@
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use sqlparser::ast::{self, Expr as Ast, SelectItem, SetExpr, Visit};
+use sqlparser::ast::{self, AccessExpr, Expr as Ast, SelectItem, SetExpr, Visit};
 
-use super::computed::{plan_values, with_function_in_from};
+use super::computed::plan_values;
 use super::from::{plan_from, plan_table, qualified};
 use super::operation::plan_operation_query;
 use super::{
@@ -134,8 +134,6 @@ pub(super) fn plan_body(
     if understood != *query {
         return Err(unsupported_clause(query));
     }
-    let with_from = with_function_in_from(select);
-    let select = with_from.as_ref().unwrap_or(select);
 
     let mut binder = Binder::new(params, around, Scope::default(), Some(tables));
     let (tables, joined) = plan_from(&select.from, tables, &mut binder)?;
@@ -183,6 +181,7 @@ pub(super) fn plan_body(
     binder.name_windows(&select.named_window)?;
 
     binder.windows = Some(Vec::new());
+    binder.sets = Some(Vec::new());
     let mut output = Vec::new();
     let mut columns = Vec::new();
     let types = match &untyped {
@@ -208,9 +207,9 @@ pub(super) fn plan_body(
     let having = select.having.as_ref();
     let having = having
         .map(|e| {
-            let windows = binder.windows.take();
+            let (windows, sets) = (binder.windows.take(), binder.sets.take());
             let having = binder.bind_condition(e, "HAVING");
-            binder.windows = windows;
+            (binder.windows, binder.sets) = (windows, sets);
             having
         })
         .transpose()?;
@@ -229,6 +228,7 @@ pub(super) fn plan_body(
     )?;
     let distinct_on = order_for_distinct_on(on, &mut order, &output)?;
     let windows = binder.windows.take().unwrap_or_default();
+    let sets = binder.sets.take().unwrap_or_default();
     if let Untyped::Stays(result) = untyped {
         for o in &order {
             if let SortKey::Output(index) = o.by
@@ -273,9 +273,9 @@ pub(super) fn plan_body(
         offset,
         subqueries: binder.subqueries,
     };
-    if !windows.is_empty() {
+    if !windows.is_empty() || !sets.is_empty() {
         let subqueries = std::mem::take(&mut planned.subqueries);
-        planned = planned.with_windows(windows, &types, &subqueries);
+        planned = planned.with_windows(windows, sets, &types, &subqueries);
     }
     if is_distinct && planned.grouping.is_none() {
         planned.make_distinct();
@@ -667,7 +667,14 @@ fn own_name(e: &Ast) -> Option<String> {
         Ast::Case { else_result, .. } => own_name(else_result.as_ref()?),
         Ast::Array(_) => Some("array".into()),
         Ast::Collate { expr, .. } => own_name(expr),
-        Ast::CompoundFieldAccess { root, .. } => own_name(root),
+        Ast::CompoundFieldAccess { root, access_chain } => {
+            let names = access_chain.iter().rev();
+            let mut names = names.filter_map(|part| match part {
+                AccessExpr::Dot(name) => Some(name),
+                AccessExpr::Subscript(_) => None,
+            });
+            own_name(names.next().unwrap_or(root))
+        }
         Ast::Exists { negated: false, .. } => Some("exists".into()),
         // It has the name of its column.
         Ast::Subquery(query) => {
