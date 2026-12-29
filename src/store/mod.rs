@@ -343,18 +343,21 @@ impl Store {
             }
         };
         let start = std::ops::Bound::Excluded(&*flush.last_key);
-        let mut written = 0;
+        let mut done = 0;
         let mut last = None;
         for (key, slot) in frozen.table.range((start, std::ops::Bound::Unbounded)) {
-            if !flush.forgotten.forgets(key.bytes()) {
-                written += flush.writer.add(key.bytes(), frozen.table.value(*slot))?;
-            }
+            let value = frozen.table.value(*slot);
+            done += match flush.forgotten.forgets(key.bytes()) {
+                // Leaving out much takes time as well.
+                true => key.bytes().len() + value.map_or(0, <[u8]>::len),
+                false => flush.writer.add(key.bytes(), value)?,
+            };
             last = Some(key.bytes());
-            if written >= STEP {
+            if done >= STEP {
                 break;
             }
         }
-        if let (Some(key), true) = (last, written >= STEP) {
+        if let (Some(key), true) = (last, done >= STEP) {
             flush.last_key = key.to_vec();
             self.flush = Some(flush);
             return Ok(());

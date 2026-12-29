@@ -419,7 +419,8 @@ on the node that got the query. If the conditions name the columns that decide t
   all nodes, even if its rows are on one.
 - Text is sorted by its bytes.
 - Several statements in one message are one transaction, as in Postgres, except that a
-  `CREATE TABLE` at the start takes effect at once. Statements that a driver sends in a pipeline
+  `CREATE TABLE`, `CREATE INDEX`, `DROP TABLE` or `DROP INDEX` at the start takes effect at once, and stays if a
+  later one fails. With `BEGIN` it doesn't. Statements that a driver sends in a pipeline
   without `BEGIN` commit one by one.
 - Many transactions can add to the same row at once, across shards too, if their `UPDATE`s of it look like
   `SET balance = balance - 5, payments = payments + 1 WHERE id = … AND balance >= 5`:

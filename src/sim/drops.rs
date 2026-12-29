@@ -193,7 +193,14 @@ impl Clients {
         let old = c.rng.below(id + 1);
         let action = c.rng.below(5);
         for table in tables {
-            for place in [id, id + 1] {
+            // Both rows or none, so that they always stay the same.
+            let olds = [old, old + 1].map(|place| {
+                let key = key_in(table, place, old);
+                let shard = &c.shards[key.shard(c.shard_count()).0 as usize];
+                shard.state().row(&key).unwrap()
+            });
+            let has_both = olds.iter().all(Option::is_some);
+            for (place, old_row) in [id, id + 1].into_iter().zip(olds) {
                 let new = key_in(table, place, id);
                 let value = numbers(&[id as i64, 1]);
                 if action < 3 {
@@ -209,15 +216,12 @@ impl Clients {
                         steps: vec![StepNumber::new(0)],
                         otherwise: None,
                     });
-                } else {
-                    let shard = &c.shards[key.shard(c.shard_count()).0 as usize];
-                    if let Some(row) = shard.state().row(&key).unwrap() {
-                        writes.push(Write::ChangeRow {
-                            key,
-                            expected: Some(row.posted_at),
-                            value: Some(numbers(&[old as i64, 5])),
-                        });
-                    }
+                } else if let (Some(row), true) = (old_row, has_both) {
+                    writes.push(Write::ChangeRow {
+                        key,
+                        expected: Some(row.posted_at),
+                        value: Some(numbers(&[old as i64, 5])),
+                    });
                 }
             }
         }
@@ -303,29 +307,35 @@ fn check(c: &Cluster, clients: &Clients) {
         }
         assert!(!clients.dropped.contains(number), "{number} is still there");
     }
-    let mut rows = BTreeMap::<(TableNumber, u64), usize>::new();
+    let mut rows = BTreeMap::<(TableNumber, u64), Vec<Row>>::new();
     for shard in &c.shards {
         for number in (FIRST..tables.len() as u32).map(TableNumber::new) {
             let is_dropped = shard.state().is_dropped(number);
             assert_eq!(is_dropped, !left.contains_key(&number), "table {number}");
             if !is_dropped {
-                for key in rows_of(shard.state(), number).into_keys() {
+                for (key, row) in rows_of(shard.state(), number) {
                     let id = id_of(&key);
-                    *rows.entry((number, id)).or_default() += 1;
+                    rows.entry((number, id)).or_default().push(row);
                 }
             }
         }
     }
-    for ((table, id), count) in &rows {
-        assert_eq!(*count, 2, "row {id} of table {table} was made in part");
+    for ((table, id), pair) in &rows {
+        let is_whole =
+            matches!(&pair[..], [a, b] if (a.posted_at, &a.value) == (b.posted_at, &b.value));
+        assert!(
+            is_whole,
+            "row {id} of table {table} was made or changed in part"
+        );
     }
     for (token, answer) in &c.answers {
         for write in &c.sent[*token].writes {
-            if let (Ok(_), Write::InsertRow { key, .. }) = (answer, write)
+            if let Write::InsertRow { key, .. } = write
                 && left.contains_key(&key.table)
             {
-                let id = id_of(&key.key);
-                assert!(rows.contains_key(&(key.table, id)), "{key:?} got lost");
+                // Each one is only ever inserted by one transaction.
+                let is_there = rows.contains_key(&(key.table, id_of(&key.key)));
+                assert_eq!(is_there, answer.is_ok(), "{key:?}: {answer:?}");
             }
         }
     }
