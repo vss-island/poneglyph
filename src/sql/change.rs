@@ -71,7 +71,9 @@ pub(crate) fn find_quickly(
     now: &Value,
     own: &OwnRows,
 ) -> Option<Result<Vec<Found>, SqlError>> {
-    if change.is_joined() {
+    // The new row is checked here too.
+    let mut checks = change.table.checks.iter();
+    if change.is_joined() || checks.any(|check| check.condition.can_take_long()) {
         return None;
     }
     let rows = select::run_by_key(db, &change.rows, params, now, own)?;

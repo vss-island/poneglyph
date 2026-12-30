@@ -206,6 +206,8 @@ impl Journal {
         let mut logs = self.logs.lock().unwrap_or_else(PoisonError::into_inner);
         let was_there = logs.remove(&shard).is_some();
         drop(logs);
+        // An earlier attempt can have failed after it had removed the log.
+        self.queue().check()?;
         if was_there {
             let mark = Piece {
                 shard,
@@ -582,7 +584,10 @@ mod tests {
             assert!(result.is_err());
         }
         assert!(journal.begin_again().is_err());
-        assert!(journal.release(ShardId(0)).is_err());
+        // It doesn't help to try again.
+        for _ in 0..2 {
+            assert!(journal.release(ShardId(0)).is_err());
+        }
         drop(journal);
         drop(open(&file, &logs).unwrap());
         assert_eq!(logs[0].bytes(), b"before!");
