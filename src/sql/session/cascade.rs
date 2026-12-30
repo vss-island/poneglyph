@@ -3,7 +3,6 @@
 use super::*;
 use crate::shard::MAX_TRANSACTION;
 use crate::sql::catalog::Action;
-use crate::sql::expr::CompareOp;
 use crate::sql::plan::default_value;
 use crate::sql::plan::{Change, MAX_CHANGED};
 use crate::sql::select::subquery::ValueSet;
@@ -15,9 +14,72 @@ const MAX_COMPARED: usize = if cfg!(test) { 2 } else { 100 };
 /// The old and the new key of a row.
 type Move = (Vec<Value>, Vec<Value>);
 
+/// What foreign keys can refer to: the primary key of a table, or one of its `UNIQUE` constraints.
+#[derive(Clone)]
+pub(super) struct Target {
+    pub of: Arc<Table>,
+    /// The one that has the values as its primary key, see [`Reference::target`].
+    pub table: Arc<Table>,
+    /// The same as in [`Reference::to`].
+    pub to: Option<Vec<usize>>,
+}
+
+impl Target {
+    pub fn key_of(table: &Arc<Table>) -> Self {
+        Self {
+            of: table.clone(),
+            table: table.clone(),
+            to: None,
+        }
+    }
+
+    /// The same for what [`Catalog::target_with`] has found.
+    pub fn of(catalog: &Catalog, table: &Arc<Table>) -> Option<Self> {
+        let of = catalog.table(&table.name)?;
+        let mut uniques = of.uniques();
+        let index = uniques.find(|(index, _)| index.number == table.number);
+        Some(Self {
+            of: of.clone(),
+            table: table.clone(),
+            to: index.map(|(index, _)| index.columns.clone()),
+        })
+    }
+}
+
+/// The values that changed rows give up in columns with a `UNIQUE` constraint.
+pub(super) fn gone_from_uniques(table: &Arc<Table>, found: &[Found]) -> Vec<Gone> {
+    let uniques = table.uniques().map(|(index, unique)| {
+        let mut gone = Gone {
+            target: Target {
+                of: table.clone(),
+                table: unique.entries.clone(),
+                to: Some(index.columns.clone()),
+            },
+            keys: Vec::new(),
+            deleted: Vec::new(),
+            moved: Vec::new(),
+        };
+        for Found { old, new, .. } in found {
+            let Some((key, mut values)) = index.unique_entry(table, old) else {
+                continue;
+            };
+            values.truncate(index.columns.len());
+            let new = new.as_ref().map(|new| values_of(&index.columns, new));
+            match new {
+                Some(new) if new == values => continue,
+                Some(new) => gone.moved.push((values.clone(), new)),
+                None => gone.deleted.push(values.clone()),
+            }
+            gone.keys.push((key, values));
+        }
+        gone
+    });
+    uniques.collect()
+}
+
 /// The keys of a table that a statement has given up.
 pub(super) struct Gone {
-    pub table: Arc<Table>,
+    pub target: Target,
     /// All of them, with their values.
     pub keys: Vec<(RowKey, Vec<Value>)>,
     /// The same without those of rows that have another key now.
@@ -28,7 +90,7 @@ pub(super) struct Gone {
 
 /// The keys of one table that are gone after all actions.
 struct AllGone {
-    table: Arc<Table>,
+    target: Target,
     keys: Vec<(RowKey, Vec<Value>)>,
     events: Events,
 }
@@ -80,8 +142,9 @@ impl Open {
                 return Err(ledger_error(Reject::TransactionTooLarge.into()));
             }
             self.act(db, &gone, &mut next)?;
-            let of_table = all.entry(gone.table.number).or_insert_with(|| AllGone {
-                table: gone.table.clone(),
+            let of_table = all.entry(gone.target.table.number);
+            let of_table = of_table.or_insert_with(|| AllGone {
+                target: gone.target.clone(),
                 keys: Vec::new(),
                 events: Events::default(),
             });
@@ -92,7 +155,7 @@ impl Open {
             });
         }
         for gone in all.into_values() {
-            self.check_deleted(db, &gone.table, gone.keys, gone.events)?;
+            self.check_deleted(db, &gone.target, gone.keys, gone.events)?;
         }
         Ok(())
     }
@@ -106,8 +169,14 @@ impl Open {
     ) -> Result<(), SqlError> {
         let has_action = |r: &Reference| r.on_delete.changes_rows() || r.on_update.changes_rows();
         let catalog = self.own.catalog(db).clone();
-        let table = &gone.table;
-        if !catalog.referrers(&table.name).any(|(_, r)| has_action(r)) {
+        let Target { of, table, to } = &gone.target;
+        // Several constraints can have the same columns. An action must only happen for one of them.
+        let is_about = |r: &Reference| {
+            let target = r.target(of);
+            r.to == *to && target.is_some_and(|target| target.number == table.number)
+        };
+        let referrers = || catalog.referrers(&table.name).filter(|(_, r)| is_about(r));
+        if !referrers().any(|(_, r)| has_action(r)) {
             return Ok(());
         }
         let moved: Vec<_> = gone.moved.iter().map(|(old, _)| old.clone()).collect();
@@ -122,7 +191,7 @@ impl Open {
                 continue;
             }
             // These don't wait for the others.
-            for (referrer, reference) in catalog.referrers(&table.name) {
+            for (referrer, reference) in referrers() {
                 if action(reference) == Action::Restrict {
                     let columns = (referrer, &*reference.columns);
                     let found = select::find_referrer(db, columns, (table, keys), &self.own)?;
@@ -133,7 +202,7 @@ impl Open {
                     }
                 }
             }
-            for (referrer, reference) in catalog.referrers(&table.name) {
+            for (referrer, reference) in referrers() {
                 let action = action(reference);
                 if !action.changes_rows() {
                     continue;
@@ -168,7 +237,7 @@ impl Open {
                         rows: rows.collect(),
                     });
                 }
-                next.push_back(self.write_changes(referrer, found, vec![None])?);
+                next.extend(self.write_changes(referrer, found, vec![None])?);
             }
         }
         Ok(())
@@ -235,14 +304,10 @@ impl Open {
                 Some(Expr::InSet(column(index), Arc::new(values)))
             }
             columns => {
-                let conditions = keys.iter().filter_map(|key| {
-                    let equal = columns.iter().zip(key).map(|(index, value)| {
-                        let value = Box::new(Expr::Const(value.clone()));
-                        Expr::Compare(CompareOp::Equal, column(index), value)
-                    });
-                    equal.reduce(|a, b| Expr::And(Box::new(a), Box::new(b)))
-                });
-                conditions.reduce(|a, b| Expr::Or(Box::new(a), Box::new(b)))
+                let row = Expr::Row(columns.iter().map(|index| *column(index)).collect());
+                let keys = keys.iter().map(|key| Value::Array(key.clone().into()));
+                let set = Arc::new(ValueSet::of_rows(keys));
+                Some(Expr::InSet(Box::new(row), set))
             }
         };
         let change = Change::deletion(table, filter);

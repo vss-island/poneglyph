@@ -855,6 +855,7 @@ impl Places {
         let Choice {
             accesses,
             direction,
+            ..
         } = choose_places(table, select, needed, lookup);
         for access in accesses {
             if let Access::Row(key) = &access

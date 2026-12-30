@@ -15,14 +15,14 @@ use std::sync::Arc;
 
 use sqlparser::ast::{
     self, AlterColumnOperation, AlterIndexOperation, AlterTableOperation as Operation, ColumnDef,
-    Expr as Ast, GeneratedAs, Ident, ObjectName, RenameTableNameKind, SequenceOptions,
-    TableConstraint,
+    DropBehavior, Expr as Ast, GeneratedAs, Ident, ObjectName, RenameTableNameKind,
+    SequenceOptions, TableConstraint,
 };
 
 use super::check::{constraint_name, plan_checks, renamed_condition};
 use super::create_table::{
     MAX_COLUMNS, NewColumn, check_key_type, check_name, numbered, plan_column, plan_default,
-    plan_numbers, plan_unique, unsupported_constraint,
+    plan_key, plan_numbers, plan_unique, unsupported_constraint,
 };
 use super::parse::SEQUENCE;
 use super::reference::plan_references;
@@ -32,8 +32,9 @@ use crate::numbers::TableNumber;
 use crate::sql::bind::{name_of, split_name, stored_type};
 use crate::sql::catalog::{
     Catalog, Check, Column, Default, Limit, NewIndex, Numbered, Pending, Reference, Table,
-    TableIndex, Unique,
+    TableIndex, Unique, UniqueKind,
 };
+use crate::sql::enums::Types;
 use crate::sql::error::{SqlError, code};
 use crate::sql::sequence::NewSequence;
 use crate::sql::system::Known;
@@ -48,6 +49,8 @@ pub(crate) enum AlterPlan {
         /// Whether it says `ALTER VIEW`. `ALTER TABLE` can rename a view too.
         is_view: bool,
         if_exists: bool,
+        /// Whether what it drops is dropped with `CASCADE`.
+        cascade: bool,
         /// Made one after another, in this order.
         changes: Vec<TableChange>,
     },
@@ -153,7 +156,7 @@ fn plan_alter_sequence(
             false => Err(SqlError::no_table(&name)),
         };
     };
-    let (ty, _) = stored_type(data_type)?;
+    let (ty, _) = stored_type(data_type, &catalog.types)?;
     if ty != sequence.ty {
         let what = "a sequence with another type than its column";
         return Err(SqlError::unsupported(what).hint("Change the type of the column."));
@@ -210,7 +213,15 @@ pub(super) fn plan_alter_table(
             "ALTER VIEW with anything but RENAME TO",
         ));
     }
-    let changes = operations.iter().map(plan_change);
+    let drops = operations.iter().filter_map(|operation| match operation {
+        Operation::DropColumn { drop_behavior, .. }
+        | Operation::DropConstraint { drop_behavior, .. } => Some(*drop_behavior),
+        _ => None,
+    });
+    let drops: Vec<_> = drops.collect();
+    let is_cascade = |behavior| behavior == &Some(DropBehavior::Cascade);
+    let cascade = !drops.is_empty() && drops.iter().all(is_cascade);
+    let changes = operations.iter().map(|o| plan_change(o, &catalog.types));
     let mut changes = changes.collect::<Result<Vec<_>, _>>()?;
     let is_name = |change: &TableChange| {
         use TableChange::{Rename, RenameColumn, RenameConstraint};
@@ -239,6 +250,7 @@ pub(super) fn plan_alter_table(
         name: public_name(name)?,
         is_view,
         if_exists: *if_exists,
+        cascade,
         changes,
     }))
 }
@@ -254,7 +266,7 @@ pub(super) fn plan_alter_index(
     }))
 }
 
-fn plan_change(operation: &Operation) -> Result<TableChange, SqlError> {
+fn plan_change(operation: &Operation, types: &Types) -> Result<TableChange, SqlError> {
     let other = || {
         let text: String = operation.to_string().chars().take(200).collect();
         SqlError::unsupported(format!("ALTER TABLE … {text}"))
@@ -266,7 +278,7 @@ fn plan_change(operation: &Operation) -> Result<TableChange, SqlError> {
             column_def,
             column_position: None,
         } => {
-            plan_column(column_def)?;
+            plan_column(column_def, types)?;
             TableChange::AddColumn {
                 column: Box::new(column_def.clone()),
                 if_not_exists: *if_not_exists,
@@ -319,7 +331,6 @@ fn plan_change(operation: &Operation) -> Result<TableChange, SqlError> {
         Operation::ValidateConstraint { name } => TableChange::ValidateConstraint {
             name: name_of(name),
         },
-        // Nothing can depend on a constraint. Foreign keys only refer to primary keys.
         Operation::DropConstraint {
             if_exists,
             name,
@@ -357,7 +368,7 @@ fn plan_change(operation: &Operation) -> Result<TableChange, SqlError> {
                     .as_ref()
                     .is_none_or(|e| is_the_column(e, &column, data_type)) =>
                 {
-                    let (ty, limit) = stored_type(data_type)?;
+                    let (ty, limit) = stored_type(data_type, types)?;
                     TableChange::SetType { column, ty, limit }
                 }
                 _ => return Err(other()),
@@ -570,7 +581,10 @@ impl Constraint {
             Self::Reference(_) => {
                 let reference = self.reference(table)?;
                 let other = catalog.table(&reference.table)?;
-                let pairs = reference.columns.iter().zip(&other.key);
+                let pairs = reference
+                    .columns
+                    .iter()
+                    .zip(reference.referred_columns(other));
                 let pairs = pairs.map(|(column, of_key)| {
                     let column = quoted(&table.columns[*column].name);
                     (column, quoted(&other.columns[*of_key].name))
@@ -642,6 +656,7 @@ impl AlterPlan {
                 name,
                 is_view: _,
                 if_exists,
+                cascade: _,
                 changes,
             } => match catalog.table(name) {
                 Some(table) => (table, changes),
@@ -780,7 +795,7 @@ impl<'a> Draft<'a> {
                 if *if_not_exists && self.table.column(&name_of(&column.name)).is_some() {
                     return Ok(());
                 }
-                self.add_column(plan_column(column)?)
+                self.add_column(plan_column(column, &self.catalog.types)?)
             }
             TableChange::DropColumn { name, if_exists } => {
                 if *if_exists && self.table.column(name).is_none() {
@@ -803,18 +818,14 @@ impl<'a> Draft<'a> {
                     return Err(self.is_identity(column));
                 }
                 let value = value.as_deref();
-                let value = value.map(|e| plan_default(e, &self.table.columns[index]));
+                let value =
+                    value.map(|e| plan_default(e, &self.table.columns[index], &self.catalog.types));
                 self.table().columns[index].default = value.transpose()?.flatten();
                 Ok(())
             }
             TableChange::SetNotNull { column } => {
                 let index = self.column(column)?;
-                if self.table.columns[index].never_null() {
-                    return Ok(());
-                }
-                let column = &mut self.table().columns[index];
-                (column.not_null, column.may_have_nulls) = (true, true);
-                self.unchecked.push((Constraint::NotNull(index), true));
+                self.set_not_null(index);
                 Ok(())
             }
             TableChange::AddConstraint {
@@ -824,7 +835,7 @@ impl<'a> Draft<'a> {
             TableChange::AddUniqueIndex(plan) => {
                 let (name, index) = plan.resolve(&self.table, |name| self.is_taken(name))?;
                 if !self.is_taken(&name) {
-                    self.add_unique_index(name, index.columns, false);
+                    self.add_unique_index(name, index.columns, UniqueKind::Index);
                 } else if !plan.if_not_exists {
                     self.check_new_name(&name)?;
                 }
@@ -862,7 +873,13 @@ impl<'a> Draft<'a> {
             }
             TableChange::DropNotNull { column } => {
                 let index = self.column(column)?;
-                if self.table.key.contains(&index) {
+                let later = |(_, index): &(String, TableIndex)| {
+                    let unique = index.unique.as_ref();
+                    unique.is_some_and(|unique| unique.kind == UniqueKind::PrimaryKey)
+                };
+                let later = self.indexes.iter().find(|index| later(index));
+                let key = later.map_or(&self.table.key, |(_, key)| &key.columns);
+                if key.contains(&index) {
                     let message = format!("column \"{column}\" is in a primary key");
                     return Err(SqlError::new(code::BAD_TABLE, message));
                 }
@@ -997,6 +1014,7 @@ impl<'a> Draft<'a> {
         let NewColumn {
             mut column,
             is_key,
+            key_name,
             is_unique,
             checks,
             references,
@@ -1011,19 +1029,15 @@ impl<'a> Draft<'a> {
         }
         self.check_free(&column.name)?;
         // The hidden key of a table without one doesn't count.
-        let hidden = usize::from(self.table.key_name().is_none());
+        let hidden = usize::from(self.table.has_hidden_key());
         if self.table.columns.len() - hidden >= MAX_COLUMNS {
             let message = format!("a table can have at most {MAX_COLUMNS} columns");
             let hint = "Those that were dropped count too.";
             return Err(SqlError::new(code::TOO_MANY_COLUMNS, message).hint(hint));
         }
-        if is_key && self.table.key_name().is_none() {
-            return Err(no_key_later());
-        }
         if is_key {
-            let table = &self.table.name;
-            let message = format!("multiple primary keys for table \"{table}\" are not allowed");
-            return Err(SqlError::new(code::BAD_TABLE, message));
+            self.check_no_key()?;
+            column.not_null = true;
         }
         let missing = self.value_for_old_rows(&column)?;
         let index = self.table.columns.len();
@@ -1047,7 +1061,7 @@ impl<'a> Draft<'a> {
         column.missing = Some(missing.clone());
         self.table().columns.push(column);
         let old: Vec<_> = self.table.checks.iter().map(|c| c.name.clone()).collect();
-        let checks = plan_checks(&self.table, &checks)?;
+        let checks = plan_checks(&self.table, &checks, &self.catalog.types)?;
         for check in checks.iter().filter(|check| !old.contains(&check.name)) {
             if check.reads.iter().any(|read| *read != index) {
                 let what = "a new column with a CHECK that is also about others";
@@ -1064,8 +1078,14 @@ impl<'a> Draft<'a> {
         self.table().checks = checks;
         for reference in plan_references(&self.table, &references)? {
             let other = self.referred(&reference.table)?;
-            let reference = reference.resolve(&self.table, &other)?;
+            let reference = reference.resolve(&self.table, &other, &[])?;
             self.table().references.push(reference);
+        }
+        if is_key {
+            self.add_key(NewUnique {
+                name: key_name,
+                columns: vec![index],
+            })?;
         }
         let columns = vec![index];
         // More of them would say the same.
@@ -1074,6 +1094,54 @@ impl<'a> Draft<'a> {
             true => Ok(()),
             false => self.add_unique(NewUnique { name, columns }),
         }
+    }
+
+    /// Fails if there is a primary key.
+    fn check_no_key(&self) -> Result<(), SqlError> {
+        let is_key = |kind: Option<UniqueKind>| kind == Some(UniqueKind::PrimaryKey);
+        let kind_of = |index: &TableIndex| index.unique.as_ref().map(|unique| unique.kind);
+        if self.table.has_hidden_key()
+            && !self.indexes.iter().any(|(_, index)| is_key(kind_of(index)))
+            && !self.uniques.iter().any(|(_, index)| is_key(index.unique))
+        {
+            return Ok(());
+        }
+        let table = &self.table.name;
+        let message = format!("multiple primary keys for table \"{table}\" are not allowed");
+        Err(SqlError::new(code::BAD_TABLE, message))
+    }
+
+    /// Adds a primary key to a table that was made without one.
+    fn add_key(&mut self, new: NewUnique) -> Result<(), SqlError> {
+        self.check_no_key()?;
+        new.check()?;
+        for index in &new.columns {
+            check_key_type(self.table.columns[*index].ty)?;
+        }
+        for index in &new.columns {
+            self.set_not_null(*index);
+        }
+        let name = match new.name {
+            Some(name) => {
+                self.check_new_constraint(&name)?;
+                self.check_new_name(&name)?;
+                name
+            }
+            None => constraint_name(&self.table.name, None, "pkey", |name| {
+                self.is_taken(name) || self.has_constraint(name)
+            }),
+        };
+        self.add_unique_index(name, new.columns, UniqueKind::PrimaryKey);
+        Ok(())
+    }
+
+    fn set_not_null(&mut self, index: usize) {
+        if self.table.columns[index].never_null() {
+            return;
+        }
+        let column = &mut self.table().columns[index];
+        (column.not_null, column.may_have_nulls) = (true, true);
+        self.unchecked.push((Constraint::NotNull(index), true));
     }
 
     fn add_unique(&mut self, new: NewUnique) -> Result<(), SqlError> {
@@ -1086,12 +1154,12 @@ impl<'a> Draft<'a> {
             self.is_taken(name) || (!has_name && self.has_constraint(name))
         })?;
         self.check_new_constraint(&name)?;
-        self.add_unique_index(name, new.columns, true);
+        self.add_unique_index(name, new.columns, UniqueKind::Constraint);
         Ok(())
     }
 
     /// Adds an index that keeps the values of these columns apart. Its name must be free.
-    fn add_unique_index(&mut self, name: String, columns: Vec<usize>, is_constraint: bool) {
+    fn add_unique_index(&mut self, name: String, columns: Vec<usize>, kind: UniqueKind) {
         // Rows without a value have no entry.
         let has_none = |index: &usize| {
             let is_new = *index >= self.old_columns;
@@ -1108,8 +1176,7 @@ impl<'a> Draft<'a> {
         let index = NewIndex {
             table: self.table.name.clone(),
             columns,
-            is_unique: true,
-            is_constraint,
+            unique: Some(kind),
             is_filled,
         };
         self.uniques.push((name, index));
@@ -1132,7 +1199,7 @@ impl<'a> Draft<'a> {
             || self
                 .uniques
                 .iter()
-                .any(|(new, i)| i.is_constraint && new == name)
+                .any(|(new, i)| i.unique != Some(UniqueKind::Index) && new == name)
             || self.table.key_name().is_some_and(|key| name == key)
     }
 
@@ -1153,14 +1220,14 @@ impl<'a> Draft<'a> {
         let name = match constraint {
             TableConstraint::Check(check) => check.name.as_ref(),
             TableConstraint::ForeignKey(key) => key.name.as_ref(),
-            TableConstraint::PrimaryKey(_) if self.table.key_name().is_none() => {
-                return Err(no_key_later());
-            }
-            TableConstraint::PrimaryKey(_) => {
-                let table = &self.table.name;
-                let message =
-                    format!("multiple primary keys for table \"{table}\" are not allowed");
-                return Err(SqlError::new(code::BAD_TABLE, message));
+            TableConstraint::PrimaryKey(key) => {
+                self.check_no_key()?;
+                let new = plan_key(constraint, key, &self.table)?;
+                if is_unchecked {
+                    let message = "PRIMARY KEY constraints cannot be marked NOT VALID";
+                    return Err(SqlError::new(code::UNSUPPORTED, message));
+                }
+                return self.add_key(new);
             }
             TableConstraint::Unique(unique) => {
                 let new = plan_unique(constraint, unique, &self.table)?;
@@ -1177,7 +1244,7 @@ impl<'a> Draft<'a> {
         }
         let added = match constraint {
             TableConstraint::Check(check) => {
-                let mut checks = plan_checks(&self.table, &[(name, check)])?;
+                let mut checks = plan_checks(&self.table, &[(name, check)], &self.catalog.types)?;
                 let old = &self.table.checks;
                 let is_new = |check: &&mut Check| old.iter().all(|c| c.name != check.name);
                 let new = checks.iter_mut().find(is_new).expect("just added");
@@ -1191,7 +1258,7 @@ impl<'a> Draft<'a> {
                 let mut references = plan_references(&self.table, &references)?;
                 let new = references.pop().expect("there is one");
                 let other = self.referred(&new.table)?;
-                let mut new = new.resolve(&self.table, &other)?;
+                let mut new = new.resolve(&self.table, &other, &[])?;
                 new.is_valid = false;
                 let added = Constraint::Reference(new.name.clone());
                 self.table().references.push(new);
@@ -1291,7 +1358,17 @@ impl<'a> Draft<'a> {
     }
 
     /// Compares it with the table as it was.
-    fn finish(self, old: &Arc<Table>) -> Result<Altered, SqlError> {
+    fn finish(mut self, old: &Arc<Table>) -> Result<Altered, SqlError> {
+        if self
+            .table
+            .columns
+            .iter()
+            .any(|c| c.ty.enumeration().is_some())
+        {
+            self.catalog
+                .types
+                .renew(&mut Arc::make_mut(&mut self.table).columns)?;
+        }
         let mut pending = Pending::default();
         let table = &self.table;
         let is_renamed = table.name != old.name;
@@ -1374,13 +1451,6 @@ impl<'a> Draft<'a> {
     }
 }
 
-fn no_key_later() -> SqlError {
-    let what = "adding a primary key to a table that was made without one";
-    SqlError::unsupported(what).hint(
-        "Name it in CREATE TABLE. Or use UNIQUE and NOT NULL, which keep the values apart as well.",
-    )
-}
-
 /// Whether a type has all values of another one, stored in the same way.
 fn is_wider(old: (Type, Limit), new: (Type, Limit)) -> bool {
     let size = |ty| match ty {
@@ -1396,7 +1466,8 @@ fn is_wider(old: (Type, Limit), new: (Type, Limit)) -> bool {
         return new >= old;
     }
     // Without the spaces at the end, they are the same.
-    let is_from_char = matches!(old.0, Type::Char(_)) && new.0.is_text();
+    let is_from_char =
+        matches!(old.0, Type::Char(_) | Type::Letter) && new.0.is_text() && new.0 != Type::Letter;
     (old.0 == new.0 || is_from_char)
         && match (old.1, new.1) {
             (_, Limit::None) => true,

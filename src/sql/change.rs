@@ -153,6 +153,11 @@ impl Step {
         Self::with(table, None, set, |_| ())
     }
 
+    /// Whether it deletes the row.
+    pub fn is_deletion(&self) -> bool {
+        self.set.is_none()
+    }
+
     /// Leaves the row as it is, if it has these values in these columns.
     ///
     /// It isn't about the constraints of the table, which an old row may break as long as they are new.

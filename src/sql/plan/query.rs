@@ -17,6 +17,7 @@ use crate::sql::bind::{
     order_options, split_name, table_of,
 };
 use crate::sql::catalog::{Catalog, Relation};
+use crate::sql::enums::Types;
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::Expr;
 use crate::sql::value::Type;
@@ -161,6 +162,16 @@ pub(super) fn plan_body(
     if grouped {
         let mut keys = Vec::new();
         let mut with_subqueries = Vec::new();
+        // `GROUP BY (a, b)` is the same as without the parentheses.
+        let group_by = group_by.iter().flat_map(|mut e| {
+            while let ast::Expr::Nested(inner) = e {
+                e = inner;
+            }
+            match e {
+                ast::Expr::Tuple(items) => &items[..],
+                e => std::slice::from_ref(e),
+            }
+        });
         for e in group_by {
             let e = match position(e, items.len(), "GROUP BY")? {
                 Some(index) => &items[index].0,
@@ -733,7 +744,6 @@ fn weak_name(e: &Ast) -> Option<String> {
         Ast::TypedString(s) => &s.data_type,
         _ => return None,
     };
-    let known = column_type(ty).ok()?.0;
     if let ast::DataType::Array(
         ast::ArrayElemTypeDef::SquareBracket(element, _)
         | ast::ArrayElemTypeDef::Qualified(element, _),
@@ -744,6 +754,7 @@ fn weak_name(e: &Ast) -> Option<String> {
     if let ast::DataType::Custom(name, _) = ty {
         return split_name(name).ok().map(|(_, name)| name);
     }
+    let known = column_type(ty, Types::none()).ok()?.0;
     let name = match known.element().unwrap_or(known) {
         Type::Bool => "bool",
         Type::Int2 => "int2",

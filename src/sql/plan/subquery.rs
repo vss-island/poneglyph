@@ -39,6 +39,8 @@ pub(crate) enum SubqueryKind {
     Exists,
     /// The values of all rows, for `IN`.
     Set,
+    /// The same with an [`Expr::Row`] as the value.
+    Rows,
     /// The same in their order, for `ARRAY`.
     Array,
 }

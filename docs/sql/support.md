@@ -43,11 +43,12 @@ into the box to search this page.
 | `GROUPING SETS`, `ROLLUP`, `CUBE` | No | Use `UNION ALL` |
 | Window functions, `WINDOW` | Mostly | No `percent_rank`, `cume_dist`, `EXCLUDE` or `DISTINCT`. See [Queries](queries.md#window-functions) |
 | `ORDER BY`, `LIMIT`, `OFFSET` | Yes | |
+| `(a, b) > (1, 2)`, `(a, b) IN (…)` | Yes | See [Queries](queries.md#page-through-results). A row can't be a value by itself, as in `SELECT (a, b)` |
 | `SELECT … FOR UPDATE`, `FOR SHARE` | Mostly | For one table. Nobody waits, but the `COMMIT` can fail. No `SKIP LOCKED` |
 | `VALUES` as a query | Yes | |
 | `PRIMARY KEY`, `NOT NULL`, `CHECK`, `DEFAULT` | Yes | A default can be an expression, such as `now() + interval '30 days'` |
 | `UNIQUE` | Mostly | No `NULLS NOT DISTINCT` or `DEFERRABLE` |
-| `REFERENCES`, `FOREIGN KEY` | Mostly | To a primary key, also `DEFERRABLE` and with `ON DELETE CASCADE` and the like. See [Constraints](constraints.md) |
+| `REFERENCES`, `FOREIGN KEY` | Mostly | To a primary key or `UNIQUE` columns, also `DEFERRABLE` and with `ON DELETE CASCADE` and the like. See [Constraints](constraints.md) |
 | `EXCLUDE` constraints | No | |
 | `BEGIN`, `COMMIT`, `ROLLBACK` | Yes | `READ COMMITTED` and `READ ONLY` |
 | `REPEATABLE READ`, `SERIALIZABLE` | No | Read with `FOR UPDATE` what has to stay the same |
@@ -62,7 +63,8 @@ into the box to search this page.
 | `time with time zone`, `interval day to second` | No | Use `time` and `interval` |
 | `json`, `jsonb` | Mostly | No indexes or JSON paths. `SET d['a'] = …` is for `jsonb`. See [JSON](types.md#json) |
 | `char(n)` | Yes | Not in arrays |
-| Enums, ranges | No | Use `text` with a `CHECK` for enums |
+| `CREATE TYPE … AS ENUM`, `ALTER TYPE`, `DROP TYPE` | Yes | See [Enums](types.md#enums) |
+| Ranges, domains and types with several fields | No | Use several columns, and a `CHECK` |
 | Arrays | Partly | With one dimension, and not in keys or [indexes](indexes.md). See [arrays](types.md#arrays) |
 | `LIKE`, `ILIKE`, `~`, `~*` | Yes | `SIMILAR TO` doesn't exist. See [Functions and operators](functions.md) |
 | `extract`, `date_trunc`, `substring`, `trim`, `round` and many more | Yes | See [Functions and operators](functions.md) |

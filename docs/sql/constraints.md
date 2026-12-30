@@ -49,11 +49,14 @@ ERROR:  23505: duplicate key value violates unique constraint "accounts_number_k
 - Whether a value is free is checked at the `COMMIT`. So what a transaction has inside doesn't matter, and two rows can swap their values.
 - Which row has a value is on a shard that depends on the value. So a transaction that sets or frees one usually has one more shard for
   each constraint. **If what has to be unique can be the primary key, that is faster.**
-- `DEFERRABLE`, `NULLS NOT DISTINCT` and foreign keys to a `UNIQUE` constraint don't exist.
+- A `UNIQUE` constraint that other tables refer to can only be dropped with `CASCADE`, which drops their foreign keys. Only if another
+  unique index has the same columns in the same order, they refer to that one from then on, and nothing else is dropped.
+- `DEFERRABLE` and `NULLS NOT DISTINCT` don't exist.
 
 ## REFERENCES
 
-`REFERENCES` and `FOREIGN KEY` refer to the primary key of another table, or of the same one. The row that a new row refers to can change at the
+`REFERENCES` and `FOREIGN KEY` refer to the primary key of another table, or of the same one. With columns, as in
+`REFERENCES accounts (iban)`, that can also be a `UNIQUE` constraint or index. The row that a new row refers to can change at the
 same time, so an entry can refer to a busy account.
 
 ```sql
@@ -68,7 +71,7 @@ ERROR:  23503: insert or update on table "entries" violates foreign key constrai
 - A `DELETE` fails at once if there are rows that refer to one of its rows. To find them, it reads the whole other table, unless the
   foreign key is at the start of its primary key or of an index.
 - With `ON DELETE CASCADE`, the rows that refer to it are deleted too. `ON DELETE SET NULL` and `SET DEFAULT` keep them without the reference.
-  `ON UPDATE CASCADE` and the like do the same when a primary key changes. All of these rows count for the size of the transaction.
+  `ON UPDATE CASCADE` and the like do the same when a primary key or unique value changes. All of these rows count for the size of the transaction.
 - Without that, delete the other rows first, or last if the foreign key is [deferred](#deferred-foreign-keys). That can be in the same transaction.
 - The new row and the one that it refers to are often on different shards. Then the foreign key turns an `INSERT` on one shard into a
   transaction across two. [How much that costs](../benchmarks.md#foreign-keys).

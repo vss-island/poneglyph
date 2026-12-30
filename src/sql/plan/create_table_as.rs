@@ -13,7 +13,7 @@ use super::with::Tables;
 use super::with_changes::has_changes;
 use super::{Plan, Relation, Select, plan};
 use crate::sql::bind::name_of;
-use crate::sql::catalog::{Catalog, Column, Limit, Table, stored_code};
+use crate::sql::catalog::{Catalog, Column, Limit, Table, to_stored};
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::{Expr, Function};
 use crate::sql::value::Type;
@@ -64,7 +64,7 @@ pub(super) fn plan_create_table_as(
     // See [`with_table_queries`].
     plain.transient = false;
     plain.columns.clear();
-    let Plan::CreateTable { mut table, .. } = plan_create_table(&plain)? else {
+    let Plan::CreateTable { mut table, .. } = plan_create_table(&plain, &catalog.types)? else {
         unreachable!("it makes a table");
     };
     let has_no_type = |c: &ast::ColumnDef| matches!(&c.data_type, DataType::Custom(name, _) if name.to_string().contains(NO_TYPE));
@@ -87,7 +87,7 @@ pub(super) fn plan_create_table_as(
             let message = format!("column \"{name}\" specified more than once");
             return Err(SqlError::new(code::DUPLICATE_COLUMN, message));
         }
-        if stored_code(column.ty).is_none() {
+        if to_stored(column.ty).is_none() {
             let what = format!("a column of the type {}", column.ty.name());
             return Err(SqlError::unsupported(what).hint("Convert it to another type."));
         }

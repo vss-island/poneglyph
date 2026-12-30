@@ -59,6 +59,34 @@ CREATE TABLE u (id int PRIMARY KEY, name text UNIQUE DEFERRABLE)
 statement error (0A000)
 CREATE TABLE u (id int PRIMARY KEY, name text, UNIQUE NULLS NOT DISTINCT (name))
 
-# Only a primary key can be referred to.
-statement error (0A000)
-CREATE TABLE u (id int PRIMARY KEY, name text REFERENCES t (name))
+# Values can swap, and the rows that refer to them follow once, also if two indexes have the column.
+statement ok
+CREATE TABLE swapped (id int PRIMARY KEY, a int UNIQUE)
+
+statement ok
+CREATE UNIQUE INDEX ON swapped (a)
+
+statement ok
+CREATE TABLE follows (id int PRIMARY KEY, a int REFERENCES swapped (a) ON UPDATE CASCADE)
+
+statement ok
+INSERT INTO swapped VALUES (1, 1), (2, 2), (3, 3)
+
+statement ok
+INSERT INTO follows VALUES (1, 1), (2, 2), (3, 3)
+
+statement ok
+UPDATE swapped SET a = 3 - a WHERE id < 3
+
+query 
+SELECT id, a FROM follows ORDER BY id
+----
+1 2
+2 1
+3 3
+
+statement ok
+DROP TABLE follows
+
+statement ok
+DROP TABLE swapped

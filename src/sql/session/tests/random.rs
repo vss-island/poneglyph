@@ -94,7 +94,7 @@ impl Generator {
             15..18 => format!("UPDATE {table} SET n = n + {n} WHERE id = {id}"),
             18 => format!("UPDATE {table} SET n = n + {n}"),
             19..21 => format!("UPDATE p SET u = {a} WHERE id = {id}"),
-            21 => format!("UPDATE c SET p = {a}, g = {b} WHERE id = {id}"),
+            21 => format!("UPDATE c SET p = {a}, g = {b}, u = {n} WHERE id = {id}"),
             22 => format!("UPDATE {table} SET id = {a} WHERE id = {id}"),
             23..28 => format!("DELETE FROM {table} WHERE id = {id}"),
             28 => format!("SELECT n FROM {table} WHERE id = {id}"),
@@ -547,7 +547,8 @@ fn going_back_to_a_savepoint_undoes_everything() {
         client.ok("CREATE TABLE p (id int PRIMARY KEY, u int UNIQUE, n int CHECK (n < 50))");
         client.ok(
             "CREATE TABLE c (id int PRIMARY KEY, p int REFERENCES p ON DELETE CASCADE, \
-             g int REFERENCES g DEFERRABLE INITIALLY DEFERRED, n int)",
+             g int REFERENCES g DEFERRABLE INITIALLY DEFERRED, n int, \
+             u int REFERENCES p (u) ON DELETE SET NULL ON UPDATE CASCADE)",
         );
     }
     for seed in first..first + 300 * scale {
@@ -559,7 +560,7 @@ fn going_back_to_a_savepoint_undoes_everything() {
             client.ok("DELETE FROM c; DELETE FROM p; DELETE FROM g");
             client.ok("INSERT INTO g VALUES (1, 1), (2, 2), (3, 3)");
             client.ok("INSERT INTO p VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3)");
-            client.ok("INSERT INTO c VALUES (1, 1, 1, 1), (2, 2, 2, 2)");
+            client.ok("INSERT INTO c VALUES (1, 1, 1, 1, 2), (2, 2, 2, 2, NULL)");
         }
         let [first, second] = &mut clients;
         // What still counts, with the savepoints. If there is one, each statement checks more.

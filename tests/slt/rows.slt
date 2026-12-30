@@ -1,0 +1,502 @@
+statement ok
+CREATE TABLE rw (a int, b int, c text, PRIMARY KEY (a, b))
+
+statement ok
+INSERT INTO rw SELECT i / 10, i % 10, CASE WHEN i % 7 = 0 THEN NULL ELSE 't' || i END FROM generate_series(0, 199) i
+
+statement ok
+CREATE TABLE rn (id int PRIMARY KEY, x int, y numeric, z text)
+
+statement ok
+INSERT INTO rn VALUES (1, 1, 1, 'a'), (2, 1, NULL, 'b'), (3, NULL, 1, 'c'), (4, 2, 1.5, NULL), (5, NULL, NULL, NULL), (6, 2, 2.0, 'f'), (7, 1, 2, 'g')
+
+statement ok
+CREATE INDEX rn_xy ON rn (x, y)
+
+query ?
+SELECT a, b FROM rw WHERE (a, b) > (3, 7) ORDER BY a, b LIMIT 5
+----
+3 8
+3 9
+4 0
+4 1
+4 2
+
+query ?
+SELECT a, b FROM rw WHERE (a, b) >= (3, 7) ORDER BY a, b LIMIT 2
+----
+3 7
+3 8
+
+query ?
+SELECT a, b FROM rw WHERE (a, b) < (3, 2) ORDER BY a DESC, b DESC LIMIT 5
+----
+3 1
+3 0
+2 9
+2 8
+2 7
+
+query ?
+SELECT a, b FROM rw WHERE (a, b) <= (3, 2) ORDER BY a DESC, b DESC LIMIT 2
+----
+3 2
+3 1
+
+query ?
+SELECT count(*) FROM rw WHERE (a, b) > (3, 7) AND (a, b) < (5, 1)
+----
+13
+
+query ?
+SELECT count(*) FROM rw WHERE (3, 7) < (a, b) AND ROW(5, 1) >= ROW(a, b)
+----
+14
+
+query ?
+SELECT a, b FROM rw WHERE a = 4 AND (a, b) > (4, 7) ORDER BY b
+----
+4 8
+4 9
+
+query ?
+SELECT count(*) FROM rw WHERE a = 4 AND (a, b) > (3, 7)
+----
+10
+
+query ?
+SELECT count(*) FROM rw WHERE a = 4 AND (a, b) > (5, 7)
+----
+0
+
+query ?
+SELECT count(*) FROM rw WHERE (a, c) > (18, 't185')
+----
+13
+
+query ?
+SELECT count(*) FROM rw WHERE (b, a) > (8, 3)
+----
+36
+
+query ?
+SELECT count(*) FROM rw WHERE (a, b, c) > (18, 5, 'zz')
+----
+14
+
+query ?
+SELECT count(*) FROM rw WHERE (a, b + 1) > (18, 5)
+----
+15
+
+query ?
+SELECT a, b FROM rw WHERE (a, b) IN ((1, 2), (3, 4), (3, 4), (99, 1)) ORDER BY a, b
+----
+1 2
+3 4
+
+query ?
+SELECT a, b FROM rw WHERE (a, b) IN ((1, 2), (3, 4), (1,3),(1,4),(1,5),(1,6),(1,7),(1,8),(1,9),(NULL, 1)) ORDER BY a, b
+----
+1 2
+1 3
+1 4
+1 5
+1 6
+1 7
+1 8
+1 9
+3 4
+
+query ?
+SELECT a, b FROM rw WHERE (b, a) IN ((1, 2), (3, 4)) ORDER BY a, b
+----
+2 1
+4 3
+
+query ?
+SELECT count(*) FROM rw WHERE (a, b) NOT IN ((1, 2), (3, 4))
+----
+198
+
+query ?
+SELECT count(*) FROM rw WHERE (a, b) NOT IN ((1, 2), (3, NULL))
+----
+189
+
+query ?
+SELECT id, (x, y) = (1, 1), (x, y) <> (1, 1), (x, y) < (1, 2), (x, y) >= (2, 1.5) FROM rn ORDER BY id
+----
+1 t f t f
+2 NULL NULL NULL f
+3 NULL NULL NULL NULL
+4 f t f t
+5 NULL NULL NULL NULL
+6 f t f t
+7 f t f f
+
+query ?
+SELECT id, (x, y, z) IN ((1, 1, 'a'), (2, 2, NULL)), (x, y) NOT IN ((1, 1), (2, 2)) FROM rn ORDER BY id
+----
+1 t f
+2 f NULL
+3 f NULL
+4 f t
+5 NULL NULL
+6 NULL f
+7 f t
+
+query ?
+SELECT id, (x, y) IN ((1, 1), (2, 2), (NULL, 3), (4, NULL), (5,5),(6,6),(7,7),(8,8),(9,9)) FROM rn ORDER BY id
+----
+1 t
+2 NULL
+3 NULL
+4 f
+5 NULL
+6 t
+7 f
+
+query ?
+SELECT id, (x, y) IS NULL, (x, y) IS NOT NULL, ROW(x, y, z) IS NULL, NOT (x, y) IS NULL FROM rn ORDER BY id
+----
+1 f t f t
+2 f f f t
+3 f f f t
+4 f t f t
+5 t f t f
+6 f t f t
+7 f t f t
+
+query ?
+SELECT id, (x, y) IS DISTINCT FROM (1, NULL), (x, y) IS NOT DISTINCT FROM (NULL, NULL) FROM rn ORDER BY id
+----
+1 t f
+2 f f
+3 t f
+4 t f
+5 t t
+6 t f
+7 t f
+
+query ?
+SELECT id FROM rn WHERE (x, y) IN (SELECT a, b FROM rw) ORDER BY id
+----
+1
+6
+7
+
+query ?
+SELECT id, (x, y) IN (SELECT a, b FROM rw WHERE a < 3) FROM rn ORDER BY id
+----
+1 t
+2 NULL
+3 NULL
+4 f
+5 NULL
+6 t
+7 t
+
+query ?
+SELECT id, (x, y) NOT IN (SELECT x, y FROM rn) FROM rn ORDER BY id
+----
+1 f
+2 NULL
+3 NULL
+4 f
+5 NULL
+6 f
+7 f
+
+query ?
+SELECT id, (x, y) IN (SELECT x, y FROM rn WHERE false) FROM rn ORDER BY id
+----
+1 f
+2 f
+3 f
+4 f
+5 f
+6 f
+7 f
+
+query ?
+SELECT id, (x, y) = ANY (SELECT a, b FROM rw), (x, y) <> ALL (SELECT a, b FROM rw) FROM rn ORDER BY id
+----
+1 t f
+2 NULL NULL
+3 NULL NULL
+4 f t
+5 NULL NULL
+6 t f
+7 t f
+
+query ?
+SELECT id FROM rn WHERE (x, y) = (SELECT a, b FROM rw WHERE a = 1 AND b = 2)
+----
+7
+
+query ?
+SELECT id FROM rn WHERE (x, y) > (SELECT a, b FROM rw WHERE a = 1 AND b = 2) ORDER BY id
+----
+4
+6
+
+query ?
+SELECT id FROM rn WHERE (x, y) = (SELECT a, b FROM rw WHERE a = 1 AND b = 77)
+----
+
+query error (21000)
+SELECT id FROM rn WHERE (x, y) = (SELECT a, b FROM rw)
+
+query ?
+SELECT a, b FROM rw WHERE (a, b) IN (SELECT a, max(b) FROM rw WHERE a < 4 GROUP BY a) ORDER BY a
+----
+0 9
+1 9
+2 9
+3 9
+
+query ?
+SELECT a, b FROM rw WHERE (a, b) IN (SELECT a, b FROM rw ORDER BY b DESC, a LIMIT 3) ORDER BY a
+----
+0 9
+1 9
+2 9
+
+query ?
+SELECT a, b FROM rw WHERE (a, b) IN (SELECT DISTINCT x, y FROM rn) ORDER BY a, b
+----
+1 1
+1 2
+2 2
+
+query ?
+SELECT a, b FROM rw WHERE (a, b) IN (SELECT 1, 1 UNION ALL SELECT 2, 2) ORDER BY a, b
+----
+1 1
+2 2
+
+query ?
+SELECT a, b FROM rw WHERE (a, b) IN (VALUES (1, 1), (2, 2)) ORDER BY a, b
+----
+1 1
+2 2
+
+query ?
+SELECT id, (SELECT count(*) FROM rw WHERE (a, b) > (rn.x, rn.y)) FROM rn ORDER BY id
+----
+1 188
+2 180
+3 0
+4 178
+5 0
+6 177
+7 187
+
+query ?
+SELECT id, (x, id) IN (SELECT a, b FROM rw WHERE rw.b <> rn.y) FROM rn ORDER BY id
+----
+1 f
+2 f
+3 NULL
+4 t
+5 f
+6 t
+7 t
+
+query ?
+SELECT id, (x, id) IN (SELECT a, b FROM rw WHERE rw.b = rn.id) FROM rn ORDER BY id
+----
+1 t
+2 t
+3 NULL
+4 t
+5 NULL
+6 t
+7 t
+
+query ?
+SELECT count(*) FROM rw JOIN rn ON (rw.a, rw.b) = (rn.x, rn.y)
+----
+3
+
+query ?
+SELECT count(*) FROM rw JOIN rn ON (rw.a, rw.b) >= (rn.x, rn.y)
+----
+913
+
+query ?
+SELECT count(*) FROM rw LEFT JOIN rn ON (rw.a, rw.b) IN ((rn.x, rn.y), (rn.y, rn.x))
+----
+200
+
+query ?
+SELECT (1, 2) = (1, 2), (1, 2) < (1, 3), (1, NULL) < (2, 1), (1, NULL) < (1, 1), (NULL, 1) = (NULL, 2), (1, 2) IN ((1, 2))
+----
+t t t NULL f t
+
+query ?
+SELECT (1, 2) BETWEEN (1, 1) AND (1, 3), (1, 2) NOT BETWEEN (1, 1) AND (1, 3)
+----
+t f
+
+query ?
+SELECT (1, 2.5) IN ((1, 2.5), (1::float8, 3)), (1.1, 1) IN ((1.1::float8, 1), (2, 2))
+----
+t t
+
+query ?
+SELECT ROW(1) = ROW(1), ROW(1) < ROW(2), ROW(1, 'a') = ROW(1, 'a')
+----
+t t t
+
+query ?
+SELECT ROW(1) IN (ROW(1), ROW(2))
+----
+t
+
+query error (42601)
+SELECT (1, 2) = (1, 2, 3)
+
+query error (42601)
+SELECT (1, 2) IN ((1, 2, 3))
+
+query error (42601)
+SELECT (1, 2) IN (SELECT 1)
+
+query error (42601)
+SELECT (1, 2) IN (SELECT 1, 2, 3)
+
+query error (42601)
+SELECT (1, 2) = (SELECT 1)
+
+query error (22P02)
+SELECT (1, 'a') = (1, 2)
+
+query error (42883)
+SELECT (1, now()) < (1, 2)
+
+query error (0A000)
+SELECT ROW() = ROW()
+
+query ?
+SELECT a, b, count(*) FROM rw WHERE a < 1 GROUP BY (a, b) ORDER BY a, b LIMIT 3
+----
+0 0 1
+0 1 1
+0 2 1
+
+query ?
+SELECT a % 2, count(*) FROM rw GROUP BY (1) ORDER BY 1
+----
+0 100
+1 100
+
+query ?
+SELECT a, count(*) FROM rw GROUP BY a HAVING (a, count(*)) > (17, 1) ORDER BY a
+----
+17 10
+18 10
+19 10
+
+query ?
+SELECT CASE WHEN (a, b) = (1, 1) THEN 'x' END FROM rw WHERE a = 1 AND b < 3 ORDER BY b
+----
+NULL
+x
+NULL
+
+query ?
+SELECT ('2026-01-01'::date, 1) < ('2026-01-02', 1), ('2026-01-02'::date, 1) >= ('2026-01-01 05:00'::timestamp, 1)
+----
+t t
+
+query ?
+SELECT x, y FROM rn WHERE (x, y) >= (1, 1.0) ORDER BY x, y
+----
+1 1
+1 2
+2 1.5
+2 2.0
+
+query ?
+SELECT x, y FROM rn WHERE (x, y) > (1, 1.0) ORDER BY x, y
+----
+1 2
+2 1.5
+2 2.0
+
+query ?
+SELECT x, y FROM rn WHERE (x, y) < (2, 2) ORDER BY x DESC, y DESC
+----
+2 1.5
+1 NULL
+1 2
+1 1
+
+query ?
+SELECT x, y FROM rn WHERE x >= 2 AND (x, y) > (1, 1.0) ORDER BY x, y
+----
+2 1.5
+2 2.0
+
+query ?
+SELECT x, y FROM rn WHERE x = 1 AND (x, y) > (1, 1.0) ORDER BY x, y
+----
+1 2
+
+query ?
+UPDATE rn SET z = 'u' WHERE (x, y) IN ((1, 1), (2, 2)) RETURNING id, z
+----
+1 u
+6 u
+
+query ?
+DELETE FROM rn WHERE (x, y) = (2, 1.5) RETURNING id
+----
+4
+
+query ? rowsort
+UPDATE rn SET (x, y) = ROW(5, 6) WHERE (id, x) > (6, 0) RETURNING id, x, y
+----
+6 5 6
+7 5 6
+
+query ?
+SELECT id FROM rn WHERE (x, y) IS NOT NULL ORDER BY id
+----
+1
+6
+7
+
+statement ok
+CREATE TABLE rk (a int, b int, CHECK ((a, b) <> (1, 1)), CHECK ((a, b) IS NOT NULL), PRIMARY KEY (a, b))
+
+statement error (23514)
+INSERT INTO rk VALUES (1, 1)
+
+statement ok
+INSERT INTO rk VALUES (1, 2)
+
+statement ok
+CREATE VIEW rv AS SELECT a, b FROM rw WHERE (a, b) > (18, 8)
+
+query ?
+SELECT * FROM rv ORDER BY a, b
+----
+18 9
+19 0
+19 1
+19 2
+19 3
+19 4
+19 5
+19 6
+19 7
+19 8
+19 9
+
+query 
+SELECT (16777217, 0) IN ((16777216::real, 0), (0::real, 0)), (16777216, 0) IN ((16777216::real, 0), (0::real, 0))
+----
+f t

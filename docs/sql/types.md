@@ -190,9 +190,45 @@ In a `char(n)`, spaces at the end count for nothing: `'US '` and `'US'` are equa
 result of a query has them, up to the length of the column. A `char` without a number has one character. Such a column takes up as
 much room as a `text`, so a `text` with a `CHECK` is as good for codes such as `EUR`.
 
+## Enums
+
+An enum is a type of your own with a fixed list of labels:
+
+```sql
+CREATE TYPE payment_state AS ENUM ('pending', 'settled', 'failed');
+CREATE TABLE payments (id integer PRIMARY KEY, state payment_state NOT NULL DEFAULT 'pending');
+INSERT INTO payments VALUES (1, DEFAULT), (2, 'settled'), (3, 'failed');
+
+ALTER TYPE payment_state ADD VALUE 'sent' AFTER 'pending';
+UPDATE payments SET state = 'sent' WHERE id = 1;
+SELECT * FROM payments WHERE state < 'failed' ORDER BY state;
+```
+
+```text
+ id |  state
+----+---------
+  1 | sent
+  2 | settled
+```
+
+Any other label is an error (22P02). Labels are compared by their order in the list, and not as texts. For that, convert them with `state::text`.
+An enum can be in a primary key, an [index](indexes.md) and an array.
+
+- `ALTER TYPE … ADD VALUE`, `RENAME VALUE` and `RENAME TO` take no time, however many rows there are. A transaction that uses one of the type's
+  tables meanwhile gets the error 40001 and has to run again.
+- Unlike in Postgres, a new label can be used at once, also in the transaction that adds it.
+- No label can be taken away. `DROP TYPE` drops the whole type once no column or view uses it. `CASCADE` doesn't change that.
+- `RENAME` is refused if a `CHECK`, a default or a view has the old name in it.
+- A type has up to 1,000 labels, with up to 63 bytes each. About 16 fit between two that are next to each other.
+- With several nodes, a query that only names a type, such as `SELECT enum_range(NULL::payment_state)`, can miss a new label on another node for a
+  while. Queries that read a column with the type don't.
+- `enum_range(NULL::payment_state)` is an array of all labels, and `enum_first` and `enum_last` are the ends.
+
+A `text` with a `CHECK` is as good if you want to take labels away later.
+
 ## Arrays
 
-A column can hold a list of values of any type in the table above:
+A column can hold a list of values of any type in the table above, or of an [enum](#enums):
 
 ```sql
 CREATE TABLE clients (id integer PRIMARY KEY, name text NOT NULL, tags varchar(20)[] NOT NULL DEFAULT '{}');

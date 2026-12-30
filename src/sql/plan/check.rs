@@ -9,6 +9,7 @@ use super::create_table::{check_name, unsupported_constraint};
 use super::parse::parse_expression;
 use crate::sql::bind::{Binder, Scope, name_of};
 use crate::sql::catalog::{Check, Table};
+use crate::sql::enums::Types;
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::{Expr, Function};
 
@@ -17,13 +18,14 @@ use crate::sql::expr::{Expr, Function};
 pub(super) fn plan_checks(
     table: &Arc<Table>,
     constraints: &[(Option<&Ident>, &ast::CheckConstraint)],
+    types: &Types,
 ) -> Result<Vec<Check>, SqlError> {
     let mut checks = table.checks.clone();
     for (name, constraint) in constraints {
         if constraint.no_inherit || constraint.enforced.is_some() {
             return Err(unsupported_constraint(*constraint));
         }
-        let condition = bind_check(table, &constraint.expr)?;
+        let condition = bind_check(table, &constraint.expr, types)?;
         let sql = constraint.expr.to_string();
         // Only the text is stored, so it must mean the same when it is read again.
         if check_condition(table, &sql).ok().as_ref() != Some(&condition) {
@@ -96,7 +98,7 @@ fn short_name(table: &str, column: Option<&str>, label: &str) -> String {
 /// Reads the stored condition of a `CHECK`.
 pub(crate) fn check_condition(table: &Arc<Table>, sql: &str) -> Result<Expr, SqlError> {
     let condition = parse_expression(sql)?;
-    bind_check(table, &condition)
+    bind_check(table, &condition, &Types::of(&table.columns))
 }
 
 /// The text of a condition after a column or its table got another name.
@@ -132,7 +134,7 @@ pub(super) fn renamed_condition(
     Ok(condition.to_string())
 }
 
-fn bind_check(table: &Arc<Table>, condition: &Ast) -> Result<Expr, SqlError> {
+fn bind_check(table: &Arc<Table>, condition: &Ast, types: &Types) -> Result<Expr, SqlError> {
     let mut params = Vec::new();
     let mut around = Vec::new();
     let mut binder = Binder::new(
@@ -141,6 +143,7 @@ fn bind_check(table: &Arc<Table>, condition: &Ast) -> Result<Expr, SqlError> {
         Scope::of(&table.name, table),
         None,
     );
+    binder.types = types;
     let mut bound = binder.bind_condition(condition, "CHECK")?;
     if !params.is_empty() {
         let message = format!("there is no parameter ${}", params.len());
