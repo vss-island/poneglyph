@@ -52,7 +52,11 @@ impl Open {
         };
         let catalog = self.own.catalog(db);
         let catalog = catalog.with(name.clone(), definition.clone(), next_view());
-        let catalog = Arc::new(catalog.map_err(ledger_error)?);
+        let catalog = catalog.map_err(|e| match e {
+            Error::Rejected(Reject::TablesChanged(_)) => tables_changed(),
+            e => ledger_error(e),
+        });
+        let catalog = Arc::new(catalog?);
         if let (Source::Sequence(_), Some(numbers)) = (&source, &self.own.numbers) {
             let sequences = catalog.all_sequences();
             let made = sequences.map(|sequence| sequence.number).max();

@@ -18,7 +18,7 @@ use super::value::{POSTGRES_EPOCH, Type, Value, out_of_range};
 use super::view::{self, NewView, VIEW_VERSION, View};
 use crate::numbers::{RowPlace, TableNumber, Time};
 use crate::state;
-use crate::types::{Error, RowKey, Version};
+use crate::types::{Error, Reject, RowKey, Version};
 
 /// Whatever a query can read from.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1348,6 +1348,8 @@ impl Catalog {
     /// There can be thousands of tables, so this only looks at the new one.
     pub fn with(&self, name: Arc<str>, definition: Arc<[u8]>, view: u64) -> Result<Self, Error> {
         let unknown = || Error::UnknownTableFormat(name.to_string());
+        // Somebody else can have dropped or altered the table since the statement looked at it.
+        let changed = || Error::Rejected(Reject::TablesChanged(0));
         let number = TableNumber::new(self.list.len() as u32);
         let mut new = self.clone();
         match Listing::decode(number, 0, &name, &definition).ok_or_else(unknown)? {
@@ -1356,18 +1358,18 @@ impl Catalog {
                 new.tables.insert(table.name.clone(), Arc::new(table));
             }
             Listing::Index(numbers, name, index) => {
-                let table = new.tables.get_mut(&index.table).ok_or_else(unknown)?;
+                let table = new.tables.get_mut(&index.table).ok_or_else(changed)?;
                 let made = TableIndex::of(&name, numbers, table, &index);
-                let mut made = made.ok_or_else(unknown)?;
+                let mut made = made.ok_or_else(changed)?;
                 made.set_new();
                 Arc::make_mut(table).indexes.push(made);
                 new.indexes.insert(name, (index.table, number));
             }
             Listing::Sequence(numbers, name, sequence) => {
-                let table = new.tables.get_mut(&sequence.table).ok_or_else(unknown)?;
+                let table = new.tables.get_mut(&sequence.table).ok_or_else(changed)?;
                 let table = Arc::make_mut(table);
                 let added = new.sequences.add(table, numbers, name, &sequence, true);
-                added.ok_or_else(unknown)?;
+                added.ok_or_else(changed)?;
             }
             Listing::User(name, user) => new.users.insert(name, user),
             Listing::View(view) => {
@@ -1634,6 +1636,13 @@ mod tests {
             assert_eq!(unique, is_unique.then_some(is_filled));
             let alone = Listing::Index((number, 0), "i".into(), index_of_nothing());
             assert!(Catalog::of([alone], 1, Time::ZERO).is_none());
+            // The table was dropped while a statement was making an index for it.
+            let gone = index_of_nothing().encode();
+            let result = found.with("j".into(), gone, 1);
+            assert!(matches!(
+                result,
+                Err(Error::Rejected(Reject::TablesChanged(_)))
+            ));
         }
     }
 
