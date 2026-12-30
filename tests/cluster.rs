@@ -435,6 +435,8 @@ struct End {
     soonest: Instant,
     latest: Instant,
     audits: AtomicUsize,
+    /// Transactions with REPEATABLE READ that saw the same twice.
+    looks: AtomicUsize,
     backups: AtomicUsize,
 }
 
@@ -445,12 +447,15 @@ impl End {
             soonest: start + time,
             latest: start + 4 * time,
             audits: AtomicUsize::new(0),
+            looks: AtomicUsize::new(0),
             backups: AtomicUsize::new(0),
         }
     }
 
     fn has_enough(&self) -> bool {
-        self.audits.load(Ordering::Relaxed) > 10 && self.backups.load(Ordering::Relaxed) > 1
+        self.audits.load(Ordering::Relaxed) > 10
+            && self.looks.load(Ordering::Relaxed) > 0
+            && self.backups.load(Ordering::Relaxed) > 1
     }
 
     fn is_there(&self) -> bool {
@@ -539,6 +544,21 @@ async fn connect_anywhere(servers: &Servers, random: &mut Random) -> Option<Clie
     None
 }
 
+/// Payments go on in between, but the transaction must not see them.
+async fn look_twice(client: &Client) -> Result<(), Error> {
+    let begin = "BEGIN ISOLATION LEVEL REPEATABLE READ";
+    client.batch_execute(begin).await?;
+    let transfers = "SELECT count(*) FROM transfers";
+    let first = text(client, transfers).await?;
+    let balance = text(client, SUM).await?;
+    assert!(["0", "null"].contains(&&*balance), "{balance}");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(text(client, SUM_BY_INDEX).await?, balance);
+    assert_eq!(text(client, "SELECT sum(n) FROM purses").await?, "600");
+    assert_eq!(text(client, transfers).await?, first);
+    client.batch_execute("COMMIT").await
+}
+
 /// Whatever happens, no query sees a payment that is only partly there. Returns how many got an
 /// answer.
 async fn audit(servers: Arc<Servers>, seed: u64, end: Arc<End>) {
@@ -556,6 +576,16 @@ async fn audit(servers: Arc<Servers>, seed: u64, end: Arc<End>) {
                    LEFT JOIN entries e ON e.account = t.credit_account AND e.id = t.id
                    WHERE e.amount IS NULL OR e.amount <> t.amount";
         let wrong = text(&client, sql).await;
+        if answers % 2 == 0 {
+            match look_twice(&client).await {
+                Ok(()) => {
+                    end.looks.fetch_add(1, Ordering::Relaxed);
+                }
+                // A shard that has moved to another copy, or was started again, doesn't have the old rows any more.
+                Err(e) if e.code() == Some(&SqlState::T_R_SERIALIZATION_FAILURE) => {}
+                Err(e) => assert!(is_outage(&e), "{e:?}"),
+            }
+        }
         for result in [&balance, &wrong, &count, &purses] {
             if let Err(e) = result {
                 assert!(is_outage(e), "{e:?}");
@@ -772,10 +802,11 @@ async fn make_trouble(count: usize, copies: u16, with_moves: bool) {
     backups.await.unwrap();
     assert!(!with_moves || moved > 10, "only {moved} moves worked");
     println!(
-        "{} payments, {:?} audits, {:?} backups, {moved} moves, {trouble} times trouble, \
+        "{} payments, {:?} audits, {:?} looks, {:?} backups, {moved} moves, {trouble} times trouble, \
          {damaged} logs damaged",
         payments.len(),
         end.audits,
+        end.looks,
         end.backups
     );
     assert!(payments.len() > 50 && end.has_enough());

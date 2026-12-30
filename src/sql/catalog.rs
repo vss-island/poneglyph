@@ -815,11 +815,17 @@ impl Relation {
         let position = name
             .strip_prefix(POSITION)
             .and_then(|n| n.parse::<usize>().ok());
+        let table_oid = match self {
+            Self::Schema(table) if name == "tableoid" => table.table_oid(),
+            _ => None,
+        };
         let columns = self.columns().iter().enumerate();
         let found = columns.filter(move |(index, c)| match position {
             Some(position) => *index == position,
             None => {
-                (c.name == name && !c.is_dropped()) || view::name_of_gone(&c.name) == Some(name)
+                (c.name == name && !c.is_dropped())
+                    || table_oid == Some(*index)
+                    || view::name_of_gone(&c.name) == Some(name)
             }
         });
         found.map(|(index, _)| index)
@@ -1449,6 +1455,8 @@ pub(crate) struct Catalog {
     pub types: Types,
     /// What the system tables show of it, once somebody has asked.
     system: OnceLock<Arc<System>>,
+    /// The same for those who don't look into the schema `public`.
+    system_with_schemas: OnceLock<Arc<System>>,
     /// The tables that refer to the one with this name, and which of their references do.
     referrers: HashMap<String, Vec<(Arc<Table>, usize)>>,
     /// How often the list of tables had changed, see [`changes`](crate::state::changes).
@@ -1612,6 +1620,7 @@ impl Catalog {
             first_new: None,
             as_of,
             system: OnceLock::new(),
+            system_with_schemas: OnceLock::new(),
         })
     }
 
@@ -1705,6 +1714,7 @@ impl Catalog {
         new.first_new = self.first_new.or(Some(number));
         new.edition.view = view;
         new.system = OnceLock::new();
+        new.system_with_schemas = OnceLock::new();
         Ok(new)
     }
 
@@ -1855,8 +1865,8 @@ impl Catalog {
                 return SqlError::new(code::WRONG_OBJECT, message);
             }
             if schema.is_none_or(|s| s == "public") && self.has_sequence(name) {
-                return SqlError::unsupported(format!("reading the sequence \"{name}\""))
-                    .hint("The view pg_sequences shows it.");
+                let message = format!("\"{name}\" is a sequence, not a table");
+                return SqlError::new(code::WRONG_OBJECT, message);
             }
             if self.view(schema, name).is_some() {
                 let message = format!("\"{name}\" is a view, not a table");
@@ -1874,9 +1884,23 @@ impl Catalog {
         self.tables.values()
     }
 
+    /// Whether a table was made after this time. Then the shards don't have its rows as of that time, not even if they were
+    /// in one with the same name before a `TRUNCATE`.
+    pub fn is_later(&self, table: &Table, at: Time) -> bool {
+        let entry = self.list.get(table.number.get() as usize);
+        !table.is_new && entry.is_some_and(|entry| entry.posted_at > at)
+    }
+
     /// What the system tables show.
     pub fn system(&self) -> &Arc<System> {
-        self.system.get_or_init(|| Arc::new(System::new(self)))
+        self.system
+            .get_or_init(|| Arc::new(System::new(self, false)))
+    }
+
+    /// The same, where each name of a table, a sequence or a type is shown with its schema.
+    pub fn system_with_schemas(&self) -> &Arc<System> {
+        self.system_with_schemas
+            .get_or_init(|| Arc::new(System::new(self, true)))
     }
 }
 

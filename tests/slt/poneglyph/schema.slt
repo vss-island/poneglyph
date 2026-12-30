@@ -171,8 +171,10 @@ CREATE TABLE v (a integer PRIMARY KEY, b integer GENERATED ALWAYS AS (a + 1) STO
 statement ok
 CREATE TABLE numbered (a serial PRIMARY KEY)
 
-statement error (0A000)
-SELECT last_value FROM numbered_a_seq
+query ?
+SELECT last_value, is_called FROM numbered_a_seq
+----
+1 f
 
 statement error (0A000)
 ALTER TABLE numbered ADD COLUMN b serial

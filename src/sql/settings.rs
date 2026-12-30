@@ -7,7 +7,7 @@ use std::time::Duration;
 use super::error::{SqlError, code};
 
 /// Settings with the value that they have at first. For most, this is the only one.
-const SETTINGS: [(&str, &str); 29] = [
+const SETTINGS: [(&str, &str); 30] = [
     ("client_encoding", "UTF8"),
     ("server_encoding", "UTF8"),
     ("datestyle", "ISO, MDY"),
@@ -34,6 +34,7 @@ const SETTINGS: [(&str, &str); 29] = [
     // These are about what there isn't here, see `check_setting`.
     ("check_function_bodies", "on"),
     ("row_security", "on"),
+    ("synchronize_seqscans", "on"),
     ("xmloption", "content"),
     ("client_min_messages", "notice"),
     // psql asks before it makes a text of a new password.
@@ -45,21 +46,44 @@ const SETTINGS: [(&str, &str); 29] = [
 /// Whether a `COPY` commits what it has read from time to time, if it isn't in a transaction.
 pub(crate) const COPY_IN_PARTS: &str = "poneglyph.copy_in_parts";
 
+/// Those that can have many values.
+const OPEN_SETTINGS: [(&str, &str); 4] = [
+    ("search_path", "public"),
+    ("application_name", ""),
+    ("extra_float_digits", "1"),
+    (COPY_IN_PARTS, "off"),
+];
+
 pub(crate) fn setting(name: &str) -> Option<&'static str> {
     match name {
-        "search_path" => Some("public"),
-        "application_name" => Some(""),
-        "extra_float_digits" => Some("1"),
-        COPY_IN_PARTS => Some("off"),
+        _ if let Some((_, value)) = OPEN_SETTINGS.iter().find(|(n, _)| *n == name) => Some(value),
         _ => SETTINGS.iter().find(|(n, _)| *n == name).map(|(_, v)| *v),
     }
+}
+
+/// All of them by their names, with the value that they have at first.
+pub(crate) fn all() -> impl Iterator<Item = (&'static str, &'static str)> {
+    let mut all = [&SETTINGS[..], &OPEN_SETTINGS[..]].concat();
+    all.sort_unstable();
+    all.into_iter()
 }
 
 /// Whether no connection can change this one.
 pub(crate) fn is_fixed(name: &str) -> bool {
     let is_kept = |name| matches!(checked(name, Some("1")), Ok(Some(_)));
-    let has_words = ["search_path", "xmloption", "client_min_messages"].contains(&name);
-    setting(name).is_some() && !has_words && !is_kept(name)
+    let has_words = [
+        "search_path",
+        "xmloption",
+        "client_min_messages",
+        "transaction_isolation",
+        "default_transaction_isolation",
+    ];
+    setting(name).is_some() && !has_words.contains(&name) && !is_kept(name)
+}
+
+pub(crate) fn late_isolation() -> SqlError {
+    let message = "SET TRANSACTION ISOLATION LEVEL must be called before any query";
+    SqlError::new(code::ACTIVE_TRANSACTION, message)
 }
 
 pub(crate) fn no_setting(name: &str) -> SqlError {
@@ -77,7 +101,16 @@ const MAX_SIZE: usize = 64 << 10;
 impl Settings {
     /// The value of a setting, or `None` if there is no such setting.
     pub fn get(&self, name: &str) -> Option<&str> {
-        self.get_set(name).or_else(|| setting(name))
+        let set = self.get_set(name).or_else(|| match name {
+            "transaction_isolation" => self.get_set("default_transaction_isolation"),
+            _ => None,
+        });
+        set.or_else(|| setting(name))
+    }
+
+    /// Whether a transaction that begins to read now sees everything as of one time.
+    pub fn is_repeatable(&self) -> bool {
+        self.0.is_some() && self.get("transaction_isolation") == Some("repeatable read")
     }
 
     /// The same, but only if the connection has set it.
@@ -224,7 +257,7 @@ pub(crate) fn checked(name: &str, given: Option<&str>) -> Result<Option<String>,
         | "idle_session_timeout" => {
             return milliseconds(name, given).map(|value| Some(show_time(value)));
         }
-        COPY_IN_PARTS | "check_function_bodies" | "row_security" => {
+        COPY_IN_PARTS | "check_function_bodies" | "row_security" | "synchronize_seqscans" => {
             let is_on = switch(&value).ok_or_else(|| {
                 let message = format!("parameter \"{name}\" requires a Boolean value");
                 SqlError::new(code::INVALID_PARAMETER, message)
@@ -232,6 +265,18 @@ pub(crate) fn checked(name: &str, given: Option<&str>) -> Result<Option<String>,
             return Ok(Some(if is_on { "on" } else { "off" }.into()));
         }
         "application_name" | "extra_float_digits" => true,
+        "transaction_isolation" | "default_transaction_isolation" => {
+            return match value.as_str() {
+                // This is how Postgres does it too: nobody ever reads what isn't committed.
+                "read committed" | "read uncommitted" | "repeatable read" => Ok(Some(value)),
+                "serializable" => {
+                    Err(SqlError::unsupported("the isolation level SERIALIZABLE").hint(
+                        "REPEATABLE READ is available, and SELECT … FOR UPDATE keeps rows from changing.",
+                    ))
+                }
+                _ => Err(invalid(name, given)),
+            };
+        }
         // Names without a schema are only looked for in `public`.
         "search_path" => {
             let mut schemas = value.split(',').map(|s| s.trim().trim_matches('"'));
@@ -299,6 +344,8 @@ mod tests {
             "statement_timeout",
             "search_path",
             "row_security",
+            "transaction_isolation",
+            "default_transaction_isolation",
             COPY_IN_PARTS,
         ];
         for name in others.into_iter().chain(["a.b", "nope"]) {
