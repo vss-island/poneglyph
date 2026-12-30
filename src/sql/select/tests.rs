@@ -989,6 +989,8 @@ fn a_row_that_is_looked_up_by_its_key_is_the_same() {
     let mut connection = db.connect().unwrap();
     let sql = "CREATE TABLE t (a int, b text, n numeric, d int, PRIMARY KEY (b, a)); \
         CREATE TABLE f (x numeric PRIMARY KEY, y int); \
+        CREATE TABLE c (k char(5) PRIMARY KEY, y int); \
+        INSERT INTO c VALUES ('ab', 1); \
         INSERT INTO t VALUES (1, 'x', 1.50, NULL), (2, 'x', NULL, 7), (1, 'y', 3, 8); \
         INSERT INTO f VALUES (1.50, 1)";
     connection.run(sql).unwrap();
@@ -1028,6 +1030,10 @@ fn a_row_that_is_looked_up_by_its_key_is_the_same() {
         ("count(*) FROM t WHERE a = 1 AND b = 'z'", false),
         ("1 FROM t WHERE a = 1 AND b = 'x'", false),
         ("y FROM f WHERE x = 1.5", false),
+        ("k, y FROM c WHERE k = 'ab'", true),
+        ("k, y FROM c WHERE k = 'ab   '", true),
+        ("y FROM c WHERE k = 'ab'::text", true),
+        ("y FROM c WHERE k = 'ab  '::text", true),
         ("d FROM t WHERE a = 1.0 AND b = 'x'", false),
         ("d FROM t WHERE a = 1.5 AND b = 'x'", false),
         ("d FROM t WHERE a = 1::double precision AND b = 'x'", false),
