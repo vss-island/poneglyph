@@ -244,6 +244,19 @@ SELECT currval('numbers'), currval('few')
 ----
 1 100
 
+# What RETURNING computes is only about rows that are inserted, and only once.
+query I
+INSERT INTO owners (id) VALUES (1) ON CONFLICT DO NOTHING RETURNING nextval('numbers')
+----
+
+statement error (22012)
+INSERT INTO owners (id) VALUES (50) ON CONFLICT DO NOTHING RETURNING 1 / (nextval('numbers') - 2)
+
+query II
+SELECT nextval('numbers'), count(*) FROM owners WHERE id = 50
+----
+3 0
+
 statement ok
 DROP SEQUENCE numbers, few
 

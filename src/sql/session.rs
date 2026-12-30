@@ -1810,9 +1810,13 @@ impl Session {
         // In a transaction, the client may do something else if a row is there already, so it has to know it now.
         let alone = self.transaction.is_none();
         let has_uniques = insert.table.uniques().next().is_some();
+        // What RETURNING computes may only be about rows that are inserted, and only once.
+        let returning = insert.returning.as_ref();
+        let returns_random =
+            returning.is_some_and(|r| r.output.iter().any(|e| e.has(Expr::is_random)));
         let skips = match &insert.on_conflict {
             OnConflict::Fail => false,
-            OnConflict::Skip(_) if alone && !has_uniques => true,
+            OnConflict::Skip(_) if alone && !has_uniques && !returns_random => true,
             OnConflict::Skip(_) | OnConflict::Update { .. } => {
                 self.check_readable(&insert.table)?;
                 let now = self.now();
@@ -1852,9 +1856,9 @@ impl Session {
         } in rows
         {
             if open.has_savepoints() && !skips {
-                changed.push((None, values.clone()));
+                changed.push((None, values.to_vec()));
             }
-            let source = Source::Row(insert.table.clone(), values.into());
+            let source = Source::Row(insert.table.clone(), values);
             if open.unread.contains_key(&key) {
                 return Err(row_changed(&source.describe()));
             }
@@ -2910,7 +2914,7 @@ impl Open {
                     Some(Some(new)) => new,
                     _ => continue, // The condition isn't met.
                 },
-                None => row.values.clone(),
+                None => row.values.to_vec(),
             };
             written.extend(key);
             output.push((old.map(|(old, _)| old.clone()), new.clone()));
@@ -2962,7 +2966,7 @@ impl Open {
         row: &NewRow,
         step: Option<Step>,
     ) -> Result<(), SqlError> {
-        let source = Source::Row(table.clone(), row.values.as_slice().into());
+        let source = Source::Row(table.clone(), row.values.clone());
         let (key, value) = (row.key.clone(), row.stored.clone());
         if self.own.get(&key).is_some() {
             return self.insert_row(key, value, source);
