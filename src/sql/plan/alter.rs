@@ -837,17 +837,18 @@ impl<'a> Draft<'a> {
                     name: name.clone(),
                     index: None,
                 };
-                if of_unique.is_valid(&self.table) == Some(false) {
-                    let of_unique = of_unique.with_index(&self.table);
-                    self.unchecked.push((of_unique, false));
-                    return Ok(());
-                }
                 for constraint in [of_check, of_reference] {
                     match constraint.is_valid(&self.table) {
                         None => continue,
                         Some(true) => {}
                         Some(false) => self.unchecked.push((constraint, false)),
                     }
+                    return Ok(());
+                }
+                // An index with the name of one of these is another thing.
+                if of_unique.is_valid(&self.table) == Some(false) {
+                    let of_unique = of_unique.with_index(&self.table);
+                    self.unchecked.push((of_unique, false));
                     return Ok(());
                 }
                 if self.has_constraint(name) {
@@ -1016,6 +1017,9 @@ impl<'a> Draft<'a> {
             let hint = "Those that were dropped count too.";
             return Err(SqlError::new(code::TOO_MANY_COLUMNS, message).hint(hint));
         }
+        if is_key && self.table.key_name().is_none() {
+            return Err(no_key_later());
+        }
         if is_key {
             let table = &self.table.name;
             let message = format!("multiple primary keys for table \"{table}\" are not allowed");
@@ -1150,10 +1154,7 @@ impl<'a> Draft<'a> {
             TableConstraint::Check(check) => check.name.as_ref(),
             TableConstraint::ForeignKey(key) => key.name.as_ref(),
             TableConstraint::PrimaryKey(_) if self.table.key_name().is_none() => {
-                let what = "adding a primary key to a table that was made without one";
-                return Err(SqlError::unsupported(what).hint(
-                    "Name it in CREATE TABLE. Or use UNIQUE and NOT NULL, which keep the values apart as well.",
-                ));
+                return Err(no_key_later());
             }
             TableConstraint::PrimaryKey(_) => {
                 let table = &self.table.name;
@@ -1371,6 +1372,13 @@ impl<'a> Draft<'a> {
             unchecked,
         })
     }
+}
+
+fn no_key_later() -> SqlError {
+    let what = "adding a primary key to a table that was made without one";
+    SqlError::unsupported(what).hint(
+        "Name it in CREATE TABLE. Or use UNIQUE and NOT NULL, which keep the values apart as well.",
+    )
 }
 
 /// Whether a type has all values of another one, stored in the same way.

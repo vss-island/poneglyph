@@ -317,3 +317,12 @@ CREATE TABLE named AS SELECT 'pg_class'::regclass AS r
 # Postgres would shorten the name.
 statement error (42622)
 CREATE TABLE long AS SELECT 1 AS a123456789b123456789c123456789d123456789e123456789f123456789g123
+
+statement ok
+CREATE TABLE no_key (n int)
+
+statement error (0A000)
+ALTER TABLE no_key ADD COLUMN id int PRIMARY KEY
+
+statement error (0A000)
+ALTER TABLE no_key ADD PRIMARY KEY (n)

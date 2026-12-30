@@ -425,3 +425,19 @@ query
 SELECT count(*) FROM nothing
 ----
 1
+
+statement ok
+CREATE TABLE no_index (n int)
+
+query T
+SELECT hasindexes FROM pg_tables WHERE tablename = 'no_index'
+----
+f
+
+statement ok
+CREATE INDEX ON no_index (n)
+
+query T
+SELECT hasindexes FROM pg_tables WHERE tablename = 'no_index'
+----
+t

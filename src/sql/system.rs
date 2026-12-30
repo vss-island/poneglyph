@@ -342,6 +342,10 @@ impl Index {
     }
 }
 
+fn has_indexes(listed: &Listed) -> bool {
+    matches!(listed, Listed::Table(t) if t.key_name().is_some() || !t.indexes.is_empty())
+}
+
 impl System {
     pub fn new(catalog: &Catalog) -> Self {
         let others = catalog.users.others();
@@ -748,11 +752,7 @@ impl System {
                 ),
                 // Nobody has counted the rows.
                 ("reltuples", Value::Numeric((-1).into())),
-                (
-                    "relhasindex",
-                    Value::Bool(matches!(listed, Listed::Table(t)
-                        if t.key_name().is_some() || !t.indexes.is_empty())),
-                ),
+                ("relhasindex", Value::Bool(has_indexes(listed))),
                 ("relpersistence", text("p")),
                 ("relkind", text(kind)),
                 ("relnatts", number(columns)),
@@ -964,10 +964,7 @@ impl System {
                 ("schemaname", text(schema_name(listed.schema()))),
                 ("tablename", text(listed.name())),
                 ("tableowner", text(USER)),
-                (
-                    "hasindexes",
-                    Value::Bool(matches!(listed, Listed::Table(_))),
-                ),
+                ("hasindexes", Value::Bool(has_indexes(listed))),
                 ("hasrules", Value::Bool(false)),
                 ("hastriggers", Value::Bool(self.has_references(listed))),
                 ("rowsecurity", Value::Bool(false)),
