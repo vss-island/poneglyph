@@ -10,7 +10,7 @@
 //! For now every actor has its own thread, and a disk sync blocks that thread. Sharing a core
 //! between shards will need a sync that doesn't block.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
@@ -219,7 +219,7 @@ impl Places {
     /// awake, it gets its message as usual, and goes on from there.
     fn commit_here(&self, coordinator: ShardId, input: Input<ReplyTo>) {
         let mut inboxes = VecDeque::from([(coordinator, vec![input])]);
-        let mut nudges = BTreeMap::new();
+        let mut nudges = Vec::<Nudge>::new();
         let mut batches = 0;
         while let Some((shard, inputs)) = inboxes.pop_front() {
             // If it isn't here any more, dropping a commit says so, and other messages can get lost.
@@ -227,10 +227,13 @@ impl Places {
                 continue;
             };
             batches += 1;
-            let nudge = nudges.entry(shard).or_insert_with(|| Nudge {
-                mailbox: mailbox.clone(),
-                glass: glass.clone(),
-            });
+            // One for each actor and not for each shard, because the shard can have got another one meanwhile.
+            if !nudges.iter().any(|n| Arc::ptr_eq(&n.glass, &glass)) {
+                nudges.push(Nudge {
+                    mailbox: mailbox.clone(),
+                    glass: glass.clone(),
+                });
+            }
             let mut send = |outputs: Vec<Output<ReplyTo>>| {
                 for output in outputs {
                     let Output::Send { to, at, message } = output else {
@@ -258,7 +261,7 @@ impl Places {
             };
             for input in left.err().into_iter().flatten() {
                 // If it stopped since, dropping the message says so.
-                let _ = nudge.mailbox.send(Mail::Input(input));
+                let _ = mailbox.send(Mail::Input(input));
             }
         }
     }
