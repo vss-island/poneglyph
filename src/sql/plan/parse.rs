@@ -1,8 +1,13 @@
-//! Reads SQL text: splits it into statements, and finds `BACKUP TO` and `SET CONSTRAINTS`, which the parser doesn't know.
+//! Reads SQL text: splits it into statements, and finds `BACKUP TO`, `SET CONSTRAINTS` and `ALTER SEQUENCE`, which the parser doesn't
+//! know.
 
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 
-use sqlparser::ast::{Expr as Ast, Statement as Sql};
+use sqlparser::ast::{
+    self, BinaryOperator, Expr as Ast, Statement as Sql, UnaryOperator, VisitMut,
+    visit_expressions_mut,
+};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
@@ -93,7 +98,7 @@ pub(super) fn parse_expression(sql: &str) -> Result<Ast, SqlError> {
     })
 }
 
-fn parse_with<T>(
+fn parse_with<T: VisitMut>(
     sql: &str,
     read: impl FnOnce(&mut Parser) -> Result<T, ParserError>,
 ) -> Result<T, SqlError> {
@@ -103,9 +108,76 @@ fn parse_with<T>(
         .tokenize_with_location()
         .map_err(|e| syntax(e.to_string()))?;
     check_depth(tokens.iter().map(|t| &t.token))?;
-    let tokens = with_constraints(tokens);
+    let has_complement = tokens.iter().any(|t| t.token == Token::Tilde);
+    let tokens = with_sequences(with_constraints(tokens));
     let mut parser = Parser::new(&dialect).with_tokens_with_locations(tokens);
-    read(&mut parser).map_err(|e| syntax(e.to_string().replacen("sql parser error: ", "", 1)))
+    let mut found = read(&mut parser)
+        .map_err(|e| syntax(e.to_string().replacen("sql parser error: ", "", 1)))?;
+    if has_complement {
+        // This goes from the inner ones to the outer ones.
+        let _ = visit_expressions_mut(&mut found, |e| {
+            put_sum_into_complement(e);
+            ControlFlow::<()>::Continue(())
+        });
+    }
+    Ok(found)
+}
+
+/// For Postgres, `~a + b` is `~(a + b)`, but the parser reads `(~a) + b`. This makes the first out of the second.
+fn put_sum_into_complement(e: &mut Ast) {
+    fn last(e: &mut Ast) -> Option<&mut Box<Ast>> {
+        match e {
+            Ast::BinaryOp { right: last, .. } | Ast::UnaryOp { expr: last, .. } => Some(last),
+            _ => None,
+        }
+    }
+    /// How far the last `~` is from the outside, along the operators without anything after their operand.
+    fn depth_of_last(mut e: &mut Ast) -> Option<usize> {
+        let mut found = None;
+        for depth in 0.. {
+            if matches!(
+                e,
+                Ast::UnaryOp {
+                    op: UnaryOperator::BitwiseNot,
+                    ..
+                }
+            ) {
+                found = Some(depth);
+            }
+            match last(e) {
+                Some(next) => e = next,
+                None => break,
+            }
+        }
+        found
+    }
+    let Ast::BinaryOp {
+        left,
+        op: BinaryOperator::Plus | BinaryOperator::Minus,
+        ..
+    } = e
+    else {
+        return;
+    };
+    let Some(depth) = depth_of_last(left) else {
+        return;
+    };
+    let nothing = || Ast::value(ast::Value::Null);
+    let Ast::BinaryOp {
+        left: mut all,
+        op,
+        right,
+    } = std::mem::replace(e, nothing())
+    else {
+        unreachable!("it was one above");
+    };
+    let mut inner = &mut all;
+    for _ in 0..=depth {
+        inner = last(inner).expect("it was found above");
+    }
+    let left = std::mem::replace(inner, Box::new(nothing()));
+    **inner = Ast::BinaryOp { left, op, right };
+    *e = *all;
 }
 
 /// `SET CONSTRAINTS a, b DEFERRED` becomes a `SET` of this. No text can have such a character.
@@ -157,6 +229,48 @@ fn with_constraints(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         }
         let rest = tokens[start..].iter();
         start += 1 + rest.take_while(|t| t.token != Token::SemiColon).count();
+    }
+    tokens
+}
+
+/// `ALTER SEQUENCE a AS bigint` becomes an `ALTER TABLE a` that gives this column the type. No text can have such a
+/// character.
+pub(super) const SEQUENCE: &str = "\0sequence";
+
+/// Makes something out of each `ALTER SEQUENCE … AS` that the parser knows, see [`SEQUENCE`].
+fn with_sequences(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let is = |token: &TokenWithSpan, word: Keyword| matches!(&token.token, Token::Word(w) if w.quote_style.is_none() && w.keyword == word);
+    if !tokens.iter().any(|t| is(t, Keyword::SEQUENCE)) {
+        return tokens;
+    }
+    let mut start = 0;
+    while start < tokens.len() {
+        let end = tokens[start..]
+            .iter()
+            .position(|t| t.token == Token::SemiColon)
+            .map_or(tokens.len(), |length| start + length);
+        let mut words = (start..end).filter(|i| !matches!(tokens[*i].token, Token::Whitespace(_)));
+        let first = [words.next(), words.next()];
+        let of = words.find(|i| is(&tokens[*i], Keyword::AS));
+        start = end + 1;
+        if let ([Some(alter), Some(sequence)], Some(of)) = (first, of)
+            && is(&tokens[alter], Keyword::ALTER)
+            && is(&tokens[sequence], Keyword::SEQUENCE)
+        {
+            tokens[sequence].token = Token::make_keyword("TABLE");
+            let column = Word {
+                value: SEQUENCE.into(),
+                quote_style: Some('"'),
+                keyword: Keyword::NoKeyword,
+            };
+            let new = [
+                Token::make_keyword("ALTER"),
+                Token::Word(column),
+                Token::make_keyword("TYPE"),
+            ];
+            tokens.splice(of..=of, new.map(TokenWithSpan::wrap));
+            start += 2;
+        }
     }
     tokens
 }

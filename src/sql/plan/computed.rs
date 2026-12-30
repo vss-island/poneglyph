@@ -43,6 +43,8 @@ pub(crate) enum SetFunction {
     Subscripts,
     /// `pg_partition_ancestors`, because no table has any.
     Nothing,
+    /// The number of the row that others return, for `WITH ORDINALITY`.
+    Position,
 }
 
 impl Computed {
@@ -128,13 +130,13 @@ pub(super) fn plan_values(
     })
 }
 
-/// Resolves a function in FROM. `None` if it isn't one that returns rows. Also returns its name. `scope` has the tables
-/// before it.
+/// Resolves a function in FROM. `None` if it isn't one that returns rows. Also returns its name, and whether it uses columns
+/// of the tables before it, which are in `scope`.
 pub(super) fn plan_function(
     from: &TableFactor,
     scope: Scope,
     binder: &mut Binder,
-) -> Result<Option<(Computed, String)>, SqlError> {
+) -> Result<Option<(Computed, String, bool)>, SqlError> {
     let (function, args, is_numbered, alias) = match from {
         TableFactor::Table {
             name,
@@ -173,6 +175,32 @@ pub(super) fn plan_function(
             }
             (function, list, *with_ordinality, alias)
         }
+        TableFactor::Function {
+            lateral: true,
+            name,
+            args,
+            with_ordinality,
+            alias,
+        } => {
+            // Such a function can use the tables before it anyway.
+            let plain = TableFactor::Table {
+                name: name.clone(),
+                alias: alias.clone(),
+                args: Some(ast::TableFunctionArgs {
+                    args: args.clone(),
+                    settings: None,
+                }),
+                with_hints: Vec::new(),
+                version: None,
+                with_ordinality: *with_ordinality,
+                partitions: Vec::new(),
+                json_path: None,
+                sample: None,
+                index_directives: Vec::new(),
+                inheritance: None,
+            };
+            return plan_function(&plain, scope, binder);
+        }
         TableFactor::UNNEST {
             alias,
             array_exprs,
@@ -193,10 +221,8 @@ pub(super) fn plan_function(
     let before = binder.subqueries.len();
     let args = args.into_iter().map(|e| binder.bind(e));
     let args = args.collect::<Result<Vec<_>, _>>()?;
-    if args.iter().any(|e| !e.expr.columns().is_empty()) || binder.has_dependent(before) {
-        let what = "a function in FROM that uses columns of other tables there";
-        return Err(SqlError::unsupported(what));
-    }
+    let needs_rows =
+        args.iter().any(|e| !e.expr.columns().is_empty()) || binder.has_dependent(before);
     let (function, args, types) = binder.bind_set_function(&name, function, args)?;
 
     // A function with one column gives it the name of the table.
@@ -237,5 +263,5 @@ pub(super) fn plan_function(
             is_numbered,
         },
     };
-    Ok(Some((computed, table)))
+    Ok(Some((computed, table, needs_rows)))
 }
