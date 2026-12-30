@@ -69,5 +69,5 @@ details, and says what is still missing.
 - **You read much more than you write.** Postgres finds rows by a key or an index up to about twice as fast, also with 32 clients. A
   query that reads a whole table takes about as long in both if it is alone, but Poneglyph needs all CPUs for that.
 
-  [All numbers](benchmarks.md) are from one machine with 4 CPUs. You can measure the payments on yours with `cargo bench`.
+  [All numbers](benchmarks.md) are from one machine with 4 CPUs, and repeated runs differed by up to about 30%. You can measure the payments on yours with `cargo bench`.
 - **Your clients are on other machines.** The server only accepts connections from its own machine until there are passwords.
