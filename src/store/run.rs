@@ -4,9 +4,10 @@
 //! memory, so a lookup reads at most one block, and usually none if the key isn't there.
 
 use std::cmp::Ordering;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, PoisonError, RwLock};
 
+use super::cache::{Cache, Counted};
 use super::scan::Keys;
 use crate::log::LogIdentity;
 use crate::storage::{Directory, StorageError, StoredFile};
@@ -209,6 +210,7 @@ pub(super) struct RunWriter {
     index: Index,
     filter: Filter,
     filter_key: FilterKey,
+    cache: &'static Cache,
     last_hash: Option<u64>,
     filter_keys: u64,
     is_empty: bool,
@@ -222,6 +224,7 @@ impl RunWriter {
         number: u64,
         filter_keys: usize,
         filter_key: FilterKey,
+        cache: &'static Cache,
     ) -> Result<Self, StorageError> {
         Ok(Self {
             file: directory.create(&file_name(number))?,
@@ -236,6 +239,7 @@ impl RunWriter {
             index: Index::default(),
             filter: Filter::new(filter_keys),
             filter_key,
+            cache,
             last_hash: None,
             filter_keys: 0,
             is_empty: true,
@@ -343,11 +347,32 @@ impl RunWriter {
             identity: self.identity,
             file: self.file,
             len: trailer_at + TRAILER_LEN as u64,
+            slots: empty_slots(self.index.len()),
+            cache: self.cache,
             index: self.index,
             filter: self.filter,
             filter_keys: self.filter_keys,
         })
     }
+}
+
+/// Where a run keeps a block, see [`Cache`].
+#[derive(Default)]
+struct Slot {
+    block: RwLock<Option<Arc<Block>>>,
+    was_used: AtomicBool,
+}
+
+fn empty_slots(count: usize) -> Box<[Slot]> {
+    std::iter::repeat_with(Slot::default).take(count).collect()
+}
+
+/// Whether the blocks that are read stay in memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Keep {
+    Yes,
+    /// The run is read once, to write another one.
+    No,
 }
 
 pub(super) struct Run {
@@ -357,6 +382,9 @@ pub(super) struct Run {
     /// The length of the file.
     pub len: u64,
     index: Index,
+    /// Those of its blocks that are in memory.
+    slots: Box<[Slot]>,
+    cache: &'static Cache,
     filter: Filter,
     pub filter_keys: u64,
     /// Set once a part of it could not be read as it was written.
@@ -369,6 +397,7 @@ impl Run {
         identity: LogIdentity,
         number: u64,
         expected_len: u64,
+        cache: &'static Cache,
     ) -> Result<Self, StorageError> {
         let damaged = |detail: &str| StorageError::CorruptStore {
             file: file_name(number),
@@ -414,6 +443,8 @@ impl Run {
             number,
             identity,
             len,
+            slots: empty_slots(index.len()),
+            cache,
             index,
             filter: Filter { words },
             filter_keys: u64_at(&trailer, 24),
@@ -448,13 +479,57 @@ impl Run {
         self.is_damaged.load(Relaxed)
     }
 
-    fn read_block(&self, number: usize, block: &mut Block) -> Result<(), StorageError> {
+    fn block(self: &Arc<Self>, number: usize, keep: Keep) -> Result<Arc<Block>, StorageError> {
+        let slot = &self.slots[number];
+        let kept = slot.block.read().unwrap_or_else(PoisonError::into_inner);
+        if let Some(block) = &*kept {
+            if keep == Keep::Yes && !slot.was_used.load(Relaxed) {
+                slot.was_used.store(true, Relaxed);
+            }
+            return Ok(block.clone());
+        }
+        drop(kept);
+        let mut block = self.read_block(number)?;
+        if keep == Keep::No || self.cache.is_off() {
+            return Ok(Arc::new(block));
+        }
+        block._counted = Some(self.cache.count(block.bytes.len()));
+        let block = Arc::new(block);
+        {
+            let mut kept = slot.block.write().unwrap_or_else(PoisonError::into_inner);
+            if let Some(kept) = &*kept {
+                return Ok(kept.clone()); // Somebody else has just read it too.
+            }
+            slot.was_used.store(false, Relaxed);
+            *kept = Some(block.clone());
+        }
+        self.cache.added(Arc::downgrade(self), number);
+        Ok(block)
+    }
+
+    /// Whether the block that can have a key is in memory.
+    #[cfg(test)]
+    pub fn keeps(&self, key: &[u8]) -> bool {
+        let slot = &self.slots[self.index.find(key)];
+        slot.block.read().unwrap().is_some()
+    }
+
+    /// Doesn't keep a block any more, unless it was used since the last call. Returns whether it is gone.
+    pub fn forget_block(&self, number: usize) -> bool {
+        let slot = &self.slots[number];
+        if slot.was_used.swap(false, Relaxed) {
+            return false;
+        }
+        *slot.block.write().unwrap_or_else(PoisonError::into_inner) = None;
+        true
+    }
+
+    fn read_block(&self, number: usize) -> Result<Block, StorageError> {
         let offset = self.index.offsets[number];
         let len = self.index.offsets[number + 1] - offset;
-        block.number = number;
-        block.bytes.resize(len as usize, 0);
-        self.file.read_exact_at(offset, &mut block.bytes)?;
-        let (content, crc) = block.bytes.split_at(block.bytes.len() - 4);
+        let mut bytes = vec![0; len as usize];
+        self.file.read_exact_at(offset, &mut bytes)?;
+        let (content, crc) = bytes.split_at(bytes.len() - 4);
         if checksum(&self.identity, self.number, offset, content) != u32_at(crc, 0) {
             self.is_damaged.store(true, Relaxed);
             return Err(StorageError::CorruptStore {
@@ -462,19 +537,25 @@ impl Run {
                 detail: format!("the block at byte {offset} is damaged"),
             });
         }
-        block.count = u32_at(content, content.len() - 4) as usize;
-        block.starts_at = content.len() - 4 - 4 * block.count;
-        Ok(())
+        let count = u32_at(content, content.len() - 4) as usize;
+        Ok(Block {
+            number,
+            count,
+            starts_at: content.len() - 4 - 4 * count,
+            bytes,
+            _counted: None,
+        })
     }
 }
 
 /// A block that was read from a run.
-#[derive(Default)]
 struct Block {
     number: usize,
     bytes: Vec<u8>,
     count: usize,
     starts_at: usize,
+    /// `None` if it isn't kept.
+    _counted: Option<Counted>,
 }
 
 impl Block {
@@ -505,15 +586,16 @@ impl Block {
 /// A position in a run.
 pub(super) struct Cursor {
     run: Arc<Run>,
-    block: Block,
+    keep: Keep,
+    block: Arc<Block>,
     /// `None` past either end.
     entry: Option<usize>,
 }
 
 impl Cursor {
     /// Starts at the first entry that is not before `key`.
-    pub fn at_or_after(run: Arc<Run>, key: &[u8]) -> Result<Self, StorageError> {
-        let mut cursor = Self::load(run, key)?;
+    pub fn at_or_after(run: Arc<Run>, key: &[u8], keep: Keep) -> Result<Self, StorageError> {
+        let mut cursor = Self::load(run, key, keep)?;
         let found = cursor.block.find(key);
         cursor.entry = Some(found);
         if found == cursor.block.count {
@@ -524,18 +606,18 @@ impl Cursor {
     }
 
     /// Starts at the last entry before `key`.
-    pub fn before(run: Arc<Run>, key: &[u8]) -> Result<Self, StorageError> {
-        let mut cursor = Self::load(run, key)?;
+    pub fn before(run: Arc<Run>, key: &[u8], keep: Keep) -> Result<Self, StorageError> {
+        let mut cursor = Self::load(run, key, keep)?;
         cursor.entry = Some(cursor.block.find(key));
         cursor.previous()?;
         Ok(cursor)
     }
 
-    fn load(run: Arc<Run>, key: &[u8]) -> Result<Self, StorageError> {
-        let mut block = Block::default();
-        run.read_block(run.index.find(key), &mut block)?;
+    fn load(run: Arc<Run>, key: &[u8], keep: Keep) -> Result<Self, StorageError> {
+        let block = run.block(run.index.find(key), keep)?;
         Ok(Self {
             run,
+            keep,
             block,
             entry: None,
         })
@@ -557,7 +639,7 @@ impl Cursor {
             let block = self.block.number + 1;
             self.entry = None;
             if block < self.run.index.len() {
-                self.run.read_block(block, &mut self.block)?;
+                self.block = self.run.block(block, self.keep)?;
                 self.entry = Some(0);
             }
         }
@@ -567,8 +649,7 @@ impl Cursor {
     pub fn previous(&mut self) -> Result<(), StorageError> {
         self.entry = self.entry.expect("the cursor is valid").checked_sub(1);
         if self.entry.is_none() && self.block.number > 0 {
-            self.run
-                .read_block(self.block.number - 1, &mut self.block)?;
+            self.block = self.run.block(self.block.number - 1, self.keep)?;
             self.entry = Some(self.block.count - 1);
         }
         Ok(())

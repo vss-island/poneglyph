@@ -17,8 +17,48 @@ const IDENTITY: LogIdentity = LogIdentity {
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
 fn open(directory: &MemDirectory, limit: usize) -> Result<Store, StorageError> {
+    // Room for two or three blocks, so that they come and go all the time.
+    let cache = Box::leak(Box::new(Cache::new(20_000)));
+    open_with(directory, limit, cache)
+}
+
+fn open_with(
+    directory: &MemDirectory,
+    limit: usize,
+    cache: &'static Cache,
+) -> Result<Store, StorageError> {
     let filter_key: FilterKey = |key| key.get(..4);
-    Store::open(Box::new(directory.clone()), IDENTITY, limit, filter_key).map(|(store, _)| store)
+    let directory = Box::new(directory.clone());
+    Store::open_with(directory, IDENTITY, limit, filter_key, cache).map(|(store, _)| store)
+}
+
+#[test]
+fn blocks_that_are_used_stay_in_memory() {
+    let cache: &'static Cache = Box::leak(Box::new(Cache::new(100_000)));
+    let directory = MemDirectory::default();
+    let mut store = open_with(&directory, 1 << 20, cache).unwrap();
+    for n in 0..3_000 {
+        store.put(&key(n), &[2; 200]);
+    }
+    store.freeze(checkpoint(1), Vec::new()).unwrap();
+    while store.has_work() {
+        store.step().unwrap();
+    }
+    assert_eq!(cache.used(), 0);
+    let is_kept = |n| store.runs.iter().any(|r| r.run.keeps(&key(n)));
+    let read = |n| assert_eq!(store.get(&key(n)).unwrap(), Some(vec![2; 200]));
+    assert!(!is_kept(5));
+    read(5);
+    assert!(is_kept(5));
+    // Everything doesn't fit, but what is used in between stays.
+    for n in 0..3_000 {
+        read(n);
+        read(5);
+        assert!(cache.used() <= 100_000 && is_kept(5));
+    }
+    assert!(cache.used() > 80_000 && is_kept(2_999) && !is_kept(1_000));
+    drop(store);
+    assert_eq!(cache.used(), 0);
 }
 
 fn checkpoint(n: u64) -> Checkpoint {

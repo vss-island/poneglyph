@@ -13,7 +13,7 @@ pub(crate) enum ReadAt {
 }
 
 /// A shard's part of a SELECT.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Scan {
     /// From one table. The parameters are filled in.
     pub(super) select: Arc<Select>,
@@ -137,6 +137,48 @@ pub(crate) struct Running {
     without_index: bool,
     /// Whether the values of an entry were cut off, so that the order of the entries says nothing.
     is_cut: bool,
+    /// Set if the entries of the index say all that is needed of their rows.
+    covering: Option<Covering>,
+}
+
+/// The columns that the entries of an index have.
+struct Covering {
+    /// Those of the index, and then those of the primary key.
+    columns: Vec<(usize, Type)>,
+    of_index: usize,
+    /// The values of the last entry. All other columns are null.
+    row: Vec<Value>,
+}
+
+impl Covering {
+    /// Returns nothing if the rows have to be read.
+    fn new(table: &Table, select: &Select, index: TableNumber) -> Option<Self> {
+        let index = table.indexes.iter().find(|i| i.number == index)?;
+        // Otherwise the values of the primary key are in another form.
+        table.placed_by.as_ref()?;
+        let columns = index.columns.iter().chain(&table.key);
+        let columns = columns.map(|i| (*i, table.columns[*i].ty));
+        let whole = columns.filter(|(_, ty)| Value::is_whole_in_keys(*ty));
+        let covering = Self {
+            columns: whole.collect(),
+            of_index: index.columns.len(),
+            row: vec![Value::Null; table.columns.len()],
+        };
+        let is_there = |i: usize| covering.columns.iter().any(|(there, _)| *there == i);
+        let is_enough = covering.columns.len() == index.columns.len() + table.key.len()
+            && select.of_rows().iter().all(|e| e.has_only(&is_there));
+        is_enough.then_some(covering)
+    }
+
+    fn read(&mut self, mut entry: &[u8]) -> Option<&[Value]> {
+        for (place, (column, ty)) in self.columns.iter().enumerate() {
+            self.row[*column] = match place < self.of_index {
+                true => take_value(&mut entry, *ty)?,
+                false => Value::load_sorted(&mut entry, *ty)?,
+            };
+        }
+        entry.is_empty().then_some(&self.row)
+    }
 }
 
 /// How far a scan has come in one access.
@@ -164,6 +206,7 @@ impl Running {
             seen: Seen::Nothing,
             without_index: false,
             is_cut: false,
+            covering: None,
         }
     }
 
@@ -219,6 +262,9 @@ impl Running {
                     let usable = state.usable(*index, at);
                     self.without_index = usable != Usable::Yes;
                     part.lacks_index = usable == Usable::Unknown;
+                    if at == Time::MAX && usable == Usable::Yes {
+                        self.covering = Covering::new(table, &scan.select, *index);
+                    }
                 }
                 part
             }
@@ -234,7 +280,13 @@ impl Running {
             part.is_ordered = direction.is_some() && !self.is_cut;
             let direction = direction.unwrap_or(Direction::Ascending);
             let place = (access, direction, &self.seen);
-            match scan.add(state, at, place, part, &mut self.is_cut, pace)? {
+            let step = match &mut self.covering {
+                Some(covering) => {
+                    scan.add_entries(state, covering, place, part, &mut self.is_cut, pace)?
+                }
+                None => scan.add(state, at, place, part, &mut self.is_cut, pace)?,
+            };
+            match step {
                 Step::Done => {
                     self.access += 1;
                     self.seen = Seen::Nothing;
@@ -259,6 +311,52 @@ impl Scan {
             Relation::Table(table) => table,
             _ => unreachable!("a shard has only ordinary tables"),
         }
+    }
+
+    /// Does the same as [`Self::add`] for the rows of now, from the entries of an index alone.
+    fn add_entries(
+        &self,
+        state: &State,
+        covering: &mut Covering,
+        (access, direction, seen): (&Access, Direction, &Seen),
+        part: &mut Part<Arc<Select>>,
+        is_cut: &mut bool,
+        pace: &Pace,
+    ) -> Result<Step, SqlError> {
+        let Access::Index { index, range, .. } = access else {
+            unreachable!("all are of the same index");
+        };
+        let table = self.table();
+        let mut range = range.clone();
+        if let Seen::Rows(entry) = seen {
+            range = range.beyond(entry, direction);
+        }
+        let mut entries = state.entries_now(*index, &range, direction)?;
+        while let Some(found) = entries.next()? {
+            let progress = if self.hidden.contains(found.row_key) {
+                Progress::More
+            } else if found.is_cut {
+                *is_cut = true;
+                part.is_ordered = false;
+                match state.row_with_key(table.number, found.row_key, Time::MAX)? {
+                    Some(row) => part.add_stored(table, &row.value, Some(row.posted_at))?,
+                    None => Progress::More,
+                }
+            } else {
+                let row = covering.read(found.entry).ok_or_else(|| {
+                    let message = format!("an index entry of \"{}\" can't be read", table.name);
+                    SqlError::new(code::CORRUPT, message)
+                })?;
+                part.add(&|i| row[i].clone())?
+            };
+            if progress.is_full() {
+                return Ok(Step::Full);
+            }
+            if pace.is_over() {
+                return Ok(Step::Pause(Seen::Rows(found.entry.into())));
+            }
+        }
+        Ok(Step::Done)
     }
 
     /// Adds the rows that were in one place at a time, except for those that it has seen.

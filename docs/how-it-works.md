@@ -1,9 +1,14 @@
 # How it works
 
-Each shard is an actor. It owns its rows and its own log, and handles one message at a time, so there are no
-locks. Messages that arrive while the disk is syncing are handled together with the next sync. If a
+Each shard is an actor. It owns its rows and its own log, and handles one message at a time, so nobody else
+changes them. Messages that arrive while the disk is syncing are handled together with the next sync. If a
 transaction writes to more than one shard, they send each other messages, and each holds its part until one
 of them logs the decision. `src/shard.rs` describes that protocol.
+
+A `SELECT` doesn't need a message if all of its shards are on the same node and rest. Then the thread that runs it looks
+at them itself, at all of them at the same moment. Each shard has a lock for that, and holds it alone while it changes something.
+It never waits for more than a short look. If a shard is busy, or holds something that the `SELECT` would
+have to wait for, it gets a message after a few tries. So does a shard that has copies on other nodes, always.
 
 A read sees every transaction that was confirmed before the read was sent. A `SELECT` that looks at every
 shard sees all of them at the same instant, and leaves out what is written while it runs. The clocks of the shards
@@ -19,11 +24,13 @@ The log is the truth, and each shard also has a store, which is a small log-stru
 New rows collect in memory, go to disk as sorted files when there are enough, and are merged into bigger files
 bit by bit. Opening a database replays only the end of each log. `src/store/mod.rs` describes how that
 survives crashes.
-If a store is lost, it is made again from the log.
+If a store is lost, it is made again from the log. The blocks of these files that were read last stay in memory. All shards
+of a node together use up to an eighth of the memory for that (`src/store/cache.rs`).
 
 A SQL connection keeps the writes of its transaction until `COMMIT` and then sends them all at once,
 so nobody waits for a client that is thinking. For a `SELECT`, each shard filters, sums and sorts its
-own rows, and the results are merged. If that takes long, the shard does it in short steps and goes on
+own rows, and the results are merged. If an index has all columns that a `SELECT` of the present needs,
+the rows aren't read. If a `SELECT` takes long, the shard does it in short steps and goes on
 with other work in between, but the result is still as of one time. The tables of a join are put together
 on the node that got the query. If the conditions name the columns that decide the shard, only that shard is asked.
 
@@ -32,7 +39,7 @@ on the node that got the query. If the conditions name the columns that decide t
 | `src/connection.rs` | SQL for Rust programs |
 | `src/question.rs` | What can be asked of a shard, with the type of each answer |
 | `src/ledger.rs` | The shards of a node, and the files on disk |
-| `src/actor.rs` | Mailboxes and threads |
+| `src/actor.rs` | Mailboxes, threads, and looks at a shard without a message |
 | `src/cluster/` | The connections to other nodes, and the files that describe a cluster, described in [docs/network-format.md](network-format.md) |
 | `src/shard.rs`, `src/shard/` | One shard's rules and the cross-shard protocol, without threads or files |
 | `src/state.rs` | What a shard knows: undecided transactions in memory, the rest in its store |

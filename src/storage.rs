@@ -56,9 +56,13 @@ impl Storage for File {
         std::os::unix::fs::FileExt::read_exact_at(self, buf, offset)
     }
 
-    /// Moves the file's position, which is fine because each file belongs to one thread.
+    /// Moves the file's position, so only one thread can do it at a time.
     #[cfg(not(unix))]
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        static MOVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = MOVING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut file = self;
         file.seek(SeekFrom::Start(offset))?;
         io::Read::read_exact(&mut file, buf)
@@ -88,7 +92,7 @@ pub(crate) type StoredFile = Box<dyn Storage + Send + Sync>;
 
 /// A directory without subdirectories. Creating, renaming and removing files may be undone by a
 /// crash until `sync` returns.
-pub(crate) trait Directory: Send {
+pub(crate) trait Directory: Send + Sync {
     fn list(&self) -> io::Result<Vec<String>>;
     /// Makes an empty file, or empties the one that is there.
     fn create(&self, name: &str) -> io::Result<StoredFile>;

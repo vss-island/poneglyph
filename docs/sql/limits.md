@@ -29,6 +29,7 @@ The number of shards is fixed when a database is created.
 ## Disk and memory
 
 - An index of the stores is kept in memory. It grows by a few bytes for every row.
+- What was read last from disk stays in memory too, up to an eighth of the memory of the machine or container.
 - The logs are never shortened, so what was deleted from a table is still in them. Together with the stores, a database takes up
   almost three times the size of its logs.
 - A backup is about as large as the logs, and isn't compressed.

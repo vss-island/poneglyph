@@ -8,22 +8,25 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 
-use crate::actor::{ActorSystem, Places, ReplyTo};
+use crate::actor::{ActorSystem, CantLook, Places, ReplyTo};
 use crate::cluster::Cluster;
 use crate::cluster::link::{self, Link, Network};
 use crate::cluster::moving::MoverThreads;
 use crate::cluster::node_file::{self, LogEnd, NodeFile, OwnFile};
 use crate::log::{FILE_HEADER_LEN, Log, LogIdentity};
 use crate::numbers::{Epoch, ShardCount, Time};
+use crate::pace::Pace;
 use crate::question::{Ask, HoldsHaveEnded, ReadFailure, Tables};
 use crate::record::{Copies, TABLES_SHARD};
 use crate::replica::{Files, Members, OpenDirectory, Remedy, Replica, Settings, Vote, VoteFile};
 use crate::shard::{Shard, recover_all};
-use crate::state::Table;
+use crate::sql::error::SqlError;
+use crate::sql::select::{PartResult, Running, Scan};
+use crate::state::{State, Table};
 use crate::storage::{Directory, FsDirectory, StorageError, sync_dir};
 use crate::types::{CommitReceipt, Error, Reject, ShardId, Transaction};
 
@@ -369,6 +372,29 @@ impl Ledger {
         }
     }
 
+    /// Answers these scans on this thread, as of the same moment, if all shards are here and have nothing else to do, and
+    /// it doesn't take long. See [`Places::look`].
+    ///
+    /// The scans must be of [`Latest`](crate::sql::select::ReadAt::Latest). If they take too long, that is an error, as
+    /// when a shard is asked.
+    pub(crate) fn look(
+        &self,
+        scans: &[(ShardId, Arc<Scan>)],
+    ) -> Result<Result<Vec<PartResult>, SqlError>, CantLook> {
+        let shards = scans.iter().map(|(shard, scan)| (*shard, scan.scope()));
+        let shards: Vec<_> = shards.collect();
+        let read = |states: &[&State]| {
+            let pace = Pace::strict_time(LOOKING_TIME);
+            let scans = scans.iter().zip(states);
+            let parts = scans.map(|((_, scan), state)| {
+                let part = Running::new(scan.clone()).run(state, &pace);
+                part.expect("only a read of an earlier time pauses")
+            });
+            parts.collect()
+        };
+        self.places().look(&shards, read)
+    }
+
     /// Asks each of these shards at the same time. The answers come in any order.
     pub(crate) fn ask_each<Q: Ask>(
         &self,
@@ -614,6 +640,9 @@ fn make_empty_logs(dir: &Path, identity: &LogIdentity, shards: &[ShardId]) -> Re
 pub(crate) fn memory_per_shard(count: usize) -> usize {
     (MEMORY / count.max(1)).clamp(MIN_MEMORY_PER_SHARD, MAX_MEMORY_PER_SHARD)
 }
+
+/// How long a thread looks at shards itself at most. If it isn't done then, all of that was for nothing.
+const LOOKING_TIME: Duration = Duration::from_millis(1);
 
 /// A shard with its log in a real file.
 pub(crate) type FileShard = Shard<File, ReplyTo>;
