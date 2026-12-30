@@ -23,7 +23,7 @@ pub(super) struct Before {
     /// Whether another shard's transaction held something.
     has_unsettled: bool,
     /// What such transactions held that have ended in the batch.
-    ended: HashSet<Key>,
+    ended: KeySet<Key>,
     /// Whether tables or indexes change. The state doesn't remember how they were.
     changes_tables: bool,
 }
@@ -35,7 +35,7 @@ impl Before {
             at: shard.clock.get(),
             everything_at: shard.clock.get().min(state.latest_time(None)),
             has_unsettled: state.is_held_by_others(),
-            ended: HashSet::new(),
+            ended: KeySet::new(),
             changes_tables: false,
         }
     }
@@ -49,6 +49,7 @@ impl Before {
             }
             Record::Posted { attempt, .. } | Record::Released { attempt } => {
                 let hold = state.hold(*attempt);
+                self.ended.reserve(hold.map_or(0, |hold| hold.writes.len()));
                 let writes = hold.iter().flat_map(|hold| &hold.writes);
                 for write in writes {
                     self.changes_tables |= !is_of_row(write);

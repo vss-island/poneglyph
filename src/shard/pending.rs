@@ -56,25 +56,28 @@ pub(crate) fn is_too_large(transaction: &Transaction) -> bool {
 
 impl<T> Pending<T> {
     pub(crate) fn new(reply_to: T, transaction: Transaction) -> Result<Self, (T, Reject)> {
-        let mut writes = Vec::new();
+        if is_too_large(&transaction) {
+            return Err((reply_to, Reject::TransactionTooLarge));
+        }
+        let mut writes = Vec::<(usize, Write)>::with_capacity(transaction.len());
         let mut repeated = Vec::new();
-        let mut first = HashMap::<Key, usize>::new();
+        // Where the first write of each key is in `writes`.
+        let mut first = KeyMap::<Key, usize>::with_capacity(transaction.len());
         let mut refused = None;
         if transaction.is_empty() {
             refused = Some(Reject::EmptyTransaction);
         }
-        if is_too_large(&transaction) {
-            return Err((reply_to, Reject::TransactionTooLarge));
-        }
-        for (index, write) in transaction.writes.iter().enumerate() {
+        for (index, write) in transaction.writes.into_iter().enumerate() {
             if let Write::Exists { .. } = write {
-                writes.push((index, write.clone()));
+                writes.push((index, write));
                 continue;
             }
-            if let Some(earlier) = first.get(&write.key()) {
+            let place = writes.len();
+            let earlier = *first.entry(write.key()).or_insert(place);
+            if let Some(earlier) = writes.get(earlier) {
                 if transaction.must_be_new.contains(&index) {
                     refused = refused.or(Some(Reject::AlreadyExists(index)));
-                } else if match (&transaction.writes[*earlier], write) {
+                } else if match (&earlier.1, &write) {
                     (
                         Write::ChangeRow { .. } | Write::Update { .. } | Write::Unchanged { .. },
                         _,
@@ -86,14 +89,13 @@ impl<T> Pending<T> {
                     (_, Write::InsertRow { .. }) => true,
                     (earlier, write) => earlier == write,
                 } {
-                    repeated.push((index, *earlier));
+                    repeated.push((index, earlier.0));
                 } else {
                     refused = refused.or(Some(Reject::AlreadyExists(index)));
                 }
                 continue;
             }
-            first.insert(write.key(), index);
-            writes.push((index, write.clone()));
+            writes.push((index, write));
         }
         if let Some(reject) = refused {
             return Err((reply_to, reject));

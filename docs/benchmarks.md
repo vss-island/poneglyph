@@ -13,25 +13,25 @@ Transfers per second, Postgres / **Poneglyph**. The last column is the time that
 
 | Workload | 1 client | 32 clients | 128 clients | 99%, 128 clients |
 | --- | ---: | ---: | ---: | ---: |
-| `one-shard` | 6,400 / **5,300** | 27,100 / **29,800** | 25,700 / **32,100** | 15.77 ms / **17.86 ms** |
-| `across-10` | 6,700 / **4,900** | 25,900 / **26,500** | 25,200 / **33,800** | 15.89 ms / **13.62 ms** |
-| `across-50` | 6,300 / **5,700** | 27,700 / **24,200** | 26,800 / **29,000** | 14.86 ms / **14.22 ms** |
-| `across-100` | 7,100 / **5,700** | 26,500 / **25,400** | 25,000 / **29,600** | 15.82 ms / **11.32 ms** |
-| `random-ids` | 7,100 / **5,200** | 26,500 / **26,300** | 25,000 / **30,700** | 15.33 ms / **12.35 ms** |
-| `busy-one-shard` | 7,000 / **4,300** | 9,400 / **32,400** | 4,900 / **39,100** | 191.62 ms / **10.47 ms** |
-| `busy-random-ids` | 6,500 / **5,800** | 9,100 / **29,600** | 5,500 / **33,200** | 161.45 ms / **10.70 ms** |
-| `batch-random-ids` | 40,700 / **22,300** | 95,600 / **58,200** | 71,300 / **65,500** | 826.18 ms / **288.40 ms** |
+| `one-shard` | 6,500 / **5,800** | 28,800 / **33,100** | 24,600 / **38,500** | 16.12 ms / **9.71 ms** |
+| `across-10` | 6,900 / **5,400** | 27,600 / **25,000** | 25,500 / **37,500** | 15.31 ms / **12.29 ms** |
+| `across-50` | 6,800 / **5,400** | 27,000 / **25,800** | 25,100 / **30,800** | 15.73 ms / **13.21 ms** |
+| `across-100` | 7,500 / **6,300** | 28,200 / **30,600** | 26,900 / **29,700** | 14.59 ms / **14.07 ms** |
+| `random-ids` | 6,700 / **6,700** | 28,400 / **31,700** | 27,500 / **31,100** | 16.11 ms / **13.53 ms** |
+| `busy-one-shard` | 7,400 / **6,300** | 10,600 / **37,500** | 6,000 / **44,100** | 158.96 ms / **8.38 ms** |
+| `busy-random-ids` | 7,200 / **6,100** | 9,700 / **30,600** | 5,300 / **32,000** | 167.74 ms / **13.13 ms** |
+| `batch-random-ids` | 39,200 / **30,300** | 94,800 / **86,600** | 68,200 / **86,600** | 898.07 ms / **300.10 ms** |
 
 Measured on 2026-12-30 on a cloud machine with 4 CPUs (Xeon, 2.3 GHz), 16 GB and ext4, with 4 shards and
-100,000 accounts, in one run of two seconds for each. Repeated runs
+100,000 accounts, in one run of five seconds for each. Repeated runs
 differed by up to about 30%, so smaller differences mean nothing.
 
-- **With a few busy accounts and many clients, Poneglyph is 3 to 8 times as fast,** because it doesn't matter to it
+- **With a few busy accounts and many clients, Poneglyph is 3 to 7 times as fast,** because it doesn't matter to it
   that they are busy. A shard can add to a balance for many undecided transfers at once, if there is enough for all of
   them, and sync the disk once. In Postgres, each of them waits until the one before is on disk.
-- **With 128 clients it is 10% to 35% faster,** and with 32 clients about as fast, wherever the accounts are.
-- **With one client Postgres is faster,** by 10% to 65%. Each step of a transfer needs CPU time in all of its shards.
-- **Large batches** of 100 transfers are 40% to 45% slower than in Postgres with up to 32 clients, and about 10% slower with 128.
+- **With 128 clients it is 10% to 55% faster,** and with 32 clients between 10% slower and 15% faster, wherever the accounts are.
+- **With one client Postgres is faster,** by up to 30%. Each step of a transfer needs CPU time in all of its shards.
+- **Large batches** of 100 transfers are 23% slower than in Postgres with one client, 9% slower with 32, and 27% faster with 128.
 - **The disk of this machine syncs in about 0.04 ms,** or 0.08 ms if the file grows, because it doesn't wait for a real device. On a disk
   that takes longer, few clients spend most of their time waiting for it, in both databases.
 
@@ -139,6 +139,28 @@ If most transactions stay on one shard, the shards commit on their own as before
 thread for all would be 15% to 20% slower. Changing between both ways all the time is slower than either, by 20% to 25% in
 `across-50`. So it begins when five eighths of the last transactions went across shards, and ends below three eighths.
 One thread that commits for all could be a limit on a machine with many CPUs. That hasn't been measured, only 4 CPUs have.
+
+### Cheaper rows, and a program optimized as a whole
+
+Noting a changed row now takes fewer copies, and its hash tables reserve their space at once. And a release is compiled as a
+whole, together with its libraries (`lto = "fat"` in `Cargo.toml`), which takes about twice as long to compile. Before and
+after ran by turns:
+
+| | Clients | Before | After | Postgres |
+| --- | ---: | ---: | ---: | ---: |
+| Payments, statement by statement | 1 | 3,100 | 3,300 | 3,400 |
+| | 4 | 9,200 | 10,400 | 9,400 |
+| | 8 | 12,300 | 13,600 | 21,400 |
+| | 32 | 12,000 | 14,400 | 16,000 |
+| `batch-random-ids`, transfers | 1 | 31,900 | 36,400 | |
+| | 4 | 66,100 | 75,300 | |
+| | 32 | 76,800 | 88,900 | |
+| `COPY` of 100,000 rows | 1 | 242 ms | 195 ms | 86 ms |
+
+Searches by the primary key became 7% to 14% faster, and those by an index stayed the same with 4 clients and lost 5% with 32.
+
+These numbers were taken with a faster hash function for the keys of rows. It was given up again, because a client that finds
+out its secrets could choose keys that collide and stall a shard. That costs up to 3% of the batches and of `COPY`.
 
 ### Totals that may not be there yet
 

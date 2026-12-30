@@ -565,6 +565,11 @@ impl OwnRows {
         }
     }
 
+    /// Whether the transaction makes, drops or alters tables.
+    pub fn has_changed_tables(&self) -> bool {
+        self.changed.is_some()
+    }
+
     pub fn has_dropped(&self, table: &Table) -> bool {
         let changed = self.changed.as_ref();
         changed.is_some_and(|(pending, _)| pending.dropped.contains(&table.number))
@@ -608,6 +613,14 @@ impl OwnRows {
 
     pub fn get(&self, key: &RowKey) -> Option<&OwnRow> {
         self.rows.get(key)
+    }
+
+    /// The same as [`Self::get`]. New rows often come in the order of their keys, and then this saves a search.
+    pub fn get_for_new(&self, key: &RowKey) -> Option<&OwnRow> {
+        match self.rows.last_key_value() {
+            Some((last, _)) if last < key => None,
+            _ => self.get(key),
+        }
     }
 
     #[cfg(test)]

@@ -3356,7 +3356,7 @@ impl Open {
         value: Arc<[u8]>,
         source: Source,
     ) -> Result<(), SqlError> {
-        match self.own.get(&key) {
+        match self.own.get_for_new(&key) {
             Some(OwnRow { value: Some(_), .. }) => {
                 return Err(row_exists(&source.describe()));
             }

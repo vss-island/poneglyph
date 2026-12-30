@@ -4,14 +4,15 @@
 //! after that time has checked that the row is there, see [`Write::Exists`](crate::types::Write::Exists), so
 //! its shard knows, and refuses the deletion. The answer can be too late a time, but never too early.
 
-use std::collections::HashMap;
+use hashbrown::HashMap;
 
+use crate::keyed::KeyMap;
 use crate::numbers::{TableNumber, Time};
 use crate::types::RowKey;
 
 pub(crate) struct References {
     /// When the last transaction that needed the row was posted.
-    rows: HashMap<RowKey, Time>,
+    rows: KeyMap<RowKey, Time>,
     /// The latest times that are not in `rows` any more, for each table.
     forgotten: HashMap<TableNumber, Time>,
     /// Nothing is known about the time up to here, because the log wasn't read from its beginning.
@@ -24,7 +25,7 @@ impl References {
 
     pub fn new(unknown_until: Time) -> Self {
         Self {
-            rows: HashMap::new(),
+            rows: KeyMap::new(),
             forgotten: HashMap::new(),
             unknown_until,
         }
