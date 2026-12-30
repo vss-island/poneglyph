@@ -691,7 +691,9 @@ pub(super) fn fetch(
     own: &OwnRows,
     reading: Reading,
 ) -> Result<Vec<PartResult>, SqlError> {
+    // A check of a foreign key looks at the present rows, also in such a table.
     if let (Some(pin), Relation::Table(table)) = (&own.as_of, &select.tables[0])
+        && reading == Reading::AsOf(pin.time())
         && own.catalog(db).is_later(table, pin.time())
     {
         let message = format!(

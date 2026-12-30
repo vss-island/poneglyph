@@ -1069,6 +1069,42 @@ fn a_restart_does_not_get_in_the_way_of_deletions() {
     }
 }
 
+/// Without `BEGIN`, a statement runs again if somebody else was faster. It must not see what it has set before.
+#[test]
+fn a_statement_that_runs_again_has_the_first_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::create(dir.path().join("db"), 2).unwrap());
+    let run = |session: &mut Session, sql: &str| {
+        let (outcomes, error) = block_on(session.run_script(sql));
+        assert!(error.is_none(), "{error:?}");
+        format!("{outcomes:?}")
+    };
+    let sql = "CREATE TABLE items (id int PRIMARY KEY, n int, tries int);
+               INSERT INTO items VALUES (1, 0, 0)";
+    run(&mut Session::new(db.clone()), sql);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let mut session = Session::new(db.clone());
+                run(
+                    &mut session,
+                    "SET default_transaction_isolation = 'repeatable read'",
+                );
+                for _ in 0..100 {
+                    run(&mut session, "SET shop.tries = '0'");
+                    let sql = "INSERT INTO items VALUES (1, 1, set_config('shop.tries',
+                                   (current_setting('shop.tries')::int + 1)::text, false)::int)
+                               ON CONFLICT (id) DO UPDATE
+                               SET n = items.n + 1, tries = greatest(items.tries, excluded.tries)";
+                    run(&mut session, sql);
+                }
+            });
+        }
+    });
+    let found = run(&mut Session::new(db.clone()), "SELECT n, tries FROM items");
+    assert!(found.contains("[Int(400), Int(1)]"), "{found}");
+}
+
 /// What others commit after its first statement is later for a transaction that reads everything as of one time, also on
 /// shards whose clocks are behind.
 #[test]

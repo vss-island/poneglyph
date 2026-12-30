@@ -22,6 +22,8 @@ struct Shown<'a> {
     hidden: Vec<Vec<String>>,
     /// The `WITH` of these queries, which are changed already.
     with: Vec<Option<ast::With>>,
+    /// What each query around calls what it reads, and whether that is a table with the schema `public`.
+    scopes: Vec<Vec<(String, bool)>>,
 }
 
 impl System {
@@ -58,6 +60,61 @@ impl<'a> Shown<'a> {
             view,
             hidden: Vec::new(),
             with: Vec::new(),
+            scopes: Vec::new(),
+        }
+    }
+
+    fn scope(&self, select: &ast::Select) -> Vec<(String, bool)> {
+        let named = tables_of(&select.from).into_iter().filter_map(|table| {
+            let (alias, own) = match table {
+                TableFactor::Table {
+                    name, alias, args, ..
+                } => {
+                    let (schema, own) = split_name(name).ok()?;
+                    let is_ours = match schema {
+                        Some(schema) => schema == "public",
+                        None => {
+                            args.is_none()
+                                && !self.is_hidden(&own)
+                                && self.view.is_some_and(|view| view.new.read(&own).is_some())
+                        }
+                    };
+                    (alias, Some((own, is_ours)))
+                }
+                TableFactor::Derived { alias, .. }
+                | TableFactor::TableFunction { alias, .. }
+                | TableFactor::Function { alias, .. }
+                | TableFactor::UNNEST { alias, .. }
+                | TableFactor::NestedJoin { alias, .. } => (alias, None),
+                _ => return None,
+            };
+            let is_ours = own.as_ref().is_some_and(|(_, is_ours)| *is_ours);
+            match alias {
+                Some(alias) => Some((name_of(&alias.name), is_ours)),
+                None => own,
+            }
+        });
+        named.collect()
+    }
+
+    /// Whether `public.t.a` means the same as `t.a`. A table that gets an alias has no schema any more, so it is shown like
+    /// that. But a query in between can call something else `t`.
+    fn is_same_without_schema(&self, schema: &Ident, table: &Ident) -> bool {
+        let table = name_of(table);
+        let mut found = self.scopes.iter().rev().flatten();
+        name_of(schema) == "public"
+            && found
+                .find(|(name, _)| *name == table)
+                .is_none_or(|(_, is_ours)| *is_ours)
+    }
+
+    /// Takes the schema away from `public.t` in `public.t.*`.
+    fn shorten(&self, name: &mut ObjectName) {
+        if let [schema, table] = &name.0[..]
+            && let (Some(schema), Some(own)) = (schema.as_ident(), table.as_ident())
+            && self.is_same_without_schema(schema, own)
+        {
+            *name = ObjectName(vec![table.clone()]);
         }
     }
 
@@ -105,37 +162,22 @@ fn alias(name: &str) -> ast::TableAlias {
     }
 }
 
-/// Takes the schema away from `public.t` in `public.t.a` and `public.t.*`. It means the same without, and a table that gets
-/// an alias has no schema any more.
-fn without_schema(name: &ObjectName) -> Option<ObjectName> {
-    let [schema, table] = &name.0[..] else {
-        return None;
-    };
-    (name_of(schema.as_ident()?) == "public").then(|| ObjectName(vec![table.clone()]))
-}
-
-/// Does the same for what the queries in this select themselves.
-fn shorten_wildcards(body: &mut SetExpr) {
-    match body {
-        SetExpr::Select(select) => {
-            for item in &mut select.projection {
-                if let SelectItem::QualifiedWildcard(
-                    ast::SelectItemQualifiedWildcardKind::ObjectName(name),
-                    _,
-                ) = item
-                    && let Some(shorter) = without_schema(name)
-                {
-                    *name = shorter;
-                }
+/// The tables that a query names after `FROM`.
+fn tables_of(from: &[ast::TableWithJoins]) -> Vec<&TableFactor> {
+    let mut tables = Vec::new();
+    for with_joins in from {
+        let joined = with_joins.joins.iter().map(|join| &join.relation);
+        for table in std::iter::once(&with_joins.relation).chain(joined) {
+            match table {
+                TableFactor::NestedJoin {
+                    table_with_joins,
+                    alias: None,
+                } => tables.extend(tables_of(std::slice::from_ref(table_with_joins))),
+                _ => tables.push(table),
             }
         }
-        SetExpr::SetOperation { left, right, .. } => {
-            shorten_wildcards(left);
-            shorten_wildcards(right);
-        }
-        // The visitor comes to a query in parentheses by itself.
-        _ => {}
     }
+    tables
 }
 
 /// `(SELECT new AS old, … FROM …) AS …`, for a table whose columns have other names now, or more of them.
@@ -168,7 +210,6 @@ impl VisitorMut for Shown<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
-        shorten_wildcards(&mut query.body);
         let mut with = query.with.take();
         let mut names = Vec::new();
         if let Some(with) = &mut with {
@@ -186,12 +227,37 @@ impl VisitorMut for Shown<'_> {
         }
         self.with.push(with);
         self.hidden.push(names);
+        // `ORDER BY` belongs to the query.
+        self.scopes.push(match &*query.body {
+            SetExpr::Select(select) => self.scope(select),
+            _ => Vec::new(),
+        });
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
         query.with = self.with.pop().flatten();
         self.hidden.pop();
+        self.scopes.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &mut ast::Select) -> ControlFlow<()> {
+        self.scopes.push(self.scope(select));
+        for item in &mut select.projection {
+            if let SelectItem::QualifiedWildcard(
+                ast::SelectItemQualifiedWildcardKind::ObjectName(name),
+                _,
+            ) = item
+            {
+                self.shorten(name);
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_select(&mut self, _: &mut ast::Select) -> ControlFlow<()> {
+        self.scopes.pop();
         ControlFlow::Continue(())
     }
 
@@ -227,7 +293,8 @@ impl VisitorMut for Shown<'_> {
         else {
             return ControlFlow::Continue(());
         };
-        if schema.is_some() || self.system.with_schemas {
+        // The new name can be one in `WITH`.
+        if schema.is_some() || self.system.with_schemas || self.is_hidden(&read.table) {
             *name = in_public(&read.table);
         } else {
             *name = vec![quoted(&read.table)].into();
@@ -251,15 +318,13 @@ impl VisitorMut for Shown<'_> {
         match expr {
             Expr::Cast { data_type, .. } => self.show_type(data_type),
             Expr::CompoundIdentifier(parts)
-                if parts.len() > 2 && self.view.is_some() && name_of(&parts[0]) == "public" =>
+                if parts.len() > 2
+                    && self.view.is_some()
+                    && self.is_same_without_schema(&parts[0], &parts[1]) =>
             {
                 parts.remove(0);
             }
-            Expr::QualifiedWildcard(name, _) if self.view.is_some() => {
-                if let Some(shorter) = without_schema(name) {
-                    *name = shorter;
-                }
-            }
+            Expr::QualifiedWildcard(name, _) if self.view.is_some() => self.shorten(name),
             Expr::TypedString(typed) => self.show_type(&mut typed.data_type),
             _ => {}
         }

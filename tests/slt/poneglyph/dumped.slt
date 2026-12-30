@@ -268,3 +268,62 @@ SELECT count(*) FROM things
 
 statement ok
 COMMIT
+
+# A foreign key can refer to a table that somebody has made after the time of the transaction.
+statement ok
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+query I
+SELECT count(*) FROM things
+----
+1
+
+connection other
+statement ok
+CREATE TABLE parents (id integer PRIMARY KEY)
+
+connection other
+statement ok
+INSERT INTO parents VALUES (1)
+
+statement ok
+CREATE TABLE children (id integer PRIMARY KEY REFERENCES parents)
+
+statement ok
+SAVEPOINT a
+
+statement ok
+INSERT INTO children VALUES (1)
+
+statement error (40001)
+SELECT * FROM parents
+
+statement ok
+ROLLBACK
+
+# A name in WITH can be the one that a table has got since.
+statement ok
+CREATE TABLE early (id integer)
+
+statement ok
+CREATE VIEW both_of_them AS WITH late AS (SELECT 2 AS id) SELECT early.id, late.id AS other FROM early CROSS JOIN late
+
+statement ok
+ALTER TABLE early RENAME TO late
+
+query T
+SELECT replace(pg_get_viewdef('both_of_them'::regclass), chr(10), ' ')
+----
+" WITH late AS (   SELECT     2 AS id ) SELECT   early.id,   late.id AS other FROM   public.late AS early   CROSS JOIN late;"
+
+# Without the schema, this would be the inner one.
+statement ok
+CREATE TABLE t (a integer)
+
+statement ok
+CREATE VIEW outside AS SELECT (WITH t AS (SELECT 2 AS a) SELECT public.t.a FROM t) AS a, (SELECT public.t.a FROM (SELECT 1) AS u) AS b FROM public.t ORDER BY public.t.a
+
+query T
+SELECT replace(pg_get_viewdef('outside'::regclass), chr(10), ' ')
+----
+" SELECT   (WITH t AS (SELECT 2 AS a) SELECT public.t.a FROM t) AS a,   (SELECT t.a FROM (SELECT 1) AS u) AS b FROM   public.t ORDER BY t.a;"

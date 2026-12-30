@@ -20,7 +20,7 @@ use super::change::OwnRows;
 use super::comments::Comments;
 use super::error::{SqlError, code};
 use super::interrupt::{self, Reason};
-use super::plan::ISOLATION;
+use super::plan::{FIRST_ISOLATION, ISOLATION};
 use super::settings::{Settings, checked, late_isolation, no_setting};
 use super::system::{CatalogFunction, SchemaTable, number_of, oid_of};
 use super::value::{Type, Value};
@@ -456,6 +456,10 @@ struct OfSession {
     new: HashMap<TableNumber, OfNew>,
 }
 
+/// See [`Numbers::shown_settings`].
+#[derive(Clone)]
+pub(crate) struct ShownSettings((Settings, Settings), Vec<SettingChange>);
+
 /// See [`Numbers::last`].
 pub(crate) struct LastNumbers(HashMap<TableNumber, i64>, Option<(TableNumber, i64)>);
 
@@ -526,6 +530,18 @@ impl Numbers {
         shown.settings = settings;
         shown.afterwards = afterwards;
         shown.changes.clear();
+    }
+
+    /// What a statement that runs again needs from before the first time.
+    pub fn shown_settings(&self) -> ShownSettings {
+        let shown = lock(&self.settings);
+        let settings = (shown.settings.clone(), shown.afterwards.clone());
+        ShownSettings(settings, shown.changes.clone())
+    }
+
+    pub fn show_again(&self, ShownSettings((now, afterwards), changes): ShownSettings) {
+        self.show_settings(now, afterwards);
+        lock(&self.settings).changes = changes;
     }
 
     /// The transaction reads everything as of this, if that is always the same.
@@ -604,6 +620,15 @@ impl Numbers {
             // The query that calls this has begun to read.
             if name == ISOLATION && shown.settings.get(&name) != value.as_deref() {
                 return Err(late_isolation());
+            }
+            // A transaction keeps the level that it has.
+            if name == FIRST_ISOLATION {
+                let level = shown.settings.get(ISOLATION).map(str::to_string);
+                shown.settings.set(ISOLATION, level.as_deref())?;
+                // Only once, however many rows call this.
+                if !shown.changes.iter().any(|(name, ..)| name == ISOLATION) {
+                    shown.changes.push((ISOLATION.into(), level, true));
+                }
             }
             shown.settings.set(&name, value.as_deref())?;
             // The level is only that of this transaction, as with `SET`.

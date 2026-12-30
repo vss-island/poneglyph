@@ -425,6 +425,8 @@ struct End {
     soonest: Instant,
     latest: Instant,
     audits: AtomicUsize,
+    /// Transactions with REPEATABLE READ that saw the same twice.
+    looks: AtomicUsize,
     backups: AtomicUsize,
 }
 
@@ -435,12 +437,15 @@ impl End {
             soonest: start + time,
             latest: start + 4 * time,
             audits: AtomicUsize::new(0),
+            looks: AtomicUsize::new(0),
             backups: AtomicUsize::new(0),
         }
     }
 
     fn has_enough(&self) -> bool {
-        self.audits.load(Ordering::Relaxed) > 10 && self.backups.load(Ordering::Relaxed) > 1
+        self.audits.load(Ordering::Relaxed) > 10
+            && self.looks.load(Ordering::Relaxed) > 0
+            && self.backups.load(Ordering::Relaxed) > 1
     }
 
     fn is_there(&self) -> bool {
@@ -561,12 +566,15 @@ async fn audit(servers: Arc<Servers>, seed: u64, end: Arc<End>) {
                    LEFT JOIN entries e ON e.account = t.credit_account AND e.id = t.id
                    WHERE e.amount IS NULL OR e.amount <> t.amount";
         let wrong = text(&client, sql).await;
-        if answers % 2 == 0
-            && let Err(e) = look_twice(&client).await
-        {
-            // A shard that has moved to another copy, or was started again, doesn't have the old rows any more.
-            let is_forgotten = e.code() == Some(&SqlState::T_R_SERIALIZATION_FAILURE);
-            assert!(is_outage(&e) || is_forgotten, "{e:?}");
+        if answers % 2 == 0 {
+            match look_twice(&client).await {
+                Ok(()) => {
+                    end.looks.fetch_add(1, Ordering::Relaxed);
+                }
+                // A shard that has moved to another copy, or was started again, doesn't have the old rows any more.
+                Err(e) if e.code() == Some(&SqlState::T_R_SERIALIZATION_FAILURE) => {}
+                Err(e) => assert!(is_outage(&e), "{e:?}"),
+            }
         }
         for result in [&balance, &wrong, &count, &purses] {
             if let Err(e) = result {
@@ -784,10 +792,11 @@ async fn make_trouble(count: usize, copies: u16, with_moves: bool) {
     backups.await.unwrap();
     assert!(!with_moves || moved > 10, "only {moved} moves worked");
     println!(
-        "{} payments, {:?} audits, {:?} backups, {moved} moves, {trouble} times trouble, \
+        "{} payments, {:?} audits, {:?} looks, {:?} backups, {moved} moves, {trouble} times trouble, \
          {damaged} logs damaged",
         payments.len(),
         end.audits,
+        end.looks,
         end.backups
     );
     assert!(payments.len() > 50 && end.has_enough());

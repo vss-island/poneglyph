@@ -122,7 +122,10 @@ impl Session {
         params: &[Value],
     ) -> Result<Outcome, SqlError> {
         let started = Instant::now();
+        let settings = self.numbers.shown_settings();
         loop {
+            // Without what an earlier try has set with `set_config`.
+            self.numbers.show_again(settings.clone());
             self.transaction = Some(Open::new(true, &self.numbers));
             let result = match self.begin_to_read(plan) {
                 Ok(()) => Box::pin(self.run_plan(plan, params)).await,

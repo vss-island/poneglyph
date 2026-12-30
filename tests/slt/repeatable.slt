@@ -482,3 +482,31 @@ SELECT id, n FROM r ORDER BY id
 1 4
 3 3
 7 7
+
+# The first level of all transactions says nothing about one that is there already, also with set_config.
+statement ok
+BEGIN
+
+query ?
+SELECT set_config('default_transaction_isolation', 'repeatable read', false), current_setting('transaction_isolation')
+----
+"repeatable read" "read committed"
+
+query ?
+SHOW transaction_isolation
+----
+"read committed"
+
+statement ok
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED
+
+statement ok
+COMMIT
+
+query ?
+SHOW transaction_isolation
+----
+"repeatable read"
+
+statement ok
+RESET default_transaction_isolation
