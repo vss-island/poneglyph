@@ -17,7 +17,7 @@ use crate::cluster::Cluster;
 use crate::cluster::link::{self, Link, Network};
 use crate::cluster::moving::MoverThreads;
 use crate::cluster::node_file::{self, LogEnd, NodeFile, OwnFile};
-use crate::log::{FILE_HEADER_LEN, Log, LogIdentity};
+use crate::log::{FILE_HEADER_LEN, Log, LogIdentity, RESERVE};
 use crate::numbers::{Epoch, ShardCount, Time};
 use crate::pace::Pace;
 use crate::question::{Ask, HoldsHaveEnded, ReadFailure, Tables};
@@ -681,7 +681,9 @@ pub(crate) fn open_shard(
     let identity = LogIdentity { shard, ..*identity };
     let directory = FsDirectory::open(store_path(dir, shard))?;
     let opened = Shard::open(file, Box::new(directory), &identity, memory);
-    opened.map_err(|e| storage_error(dir, shard, e))
+    let mut opened = opened.map_err(|e| storage_error(dir, shard, e))?;
+    opened.reserve_ahead(RESERVE);
+    Ok(opened)
 }
 
 /// Why the copy of a shard on this node doesn't run.

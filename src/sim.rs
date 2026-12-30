@@ -298,6 +298,8 @@ struct Cluster {
     quick_batches: usize,
     /// Off where the disks fail after so many reads, because looking reads too.
     is_looking: bool,
+    /// Whether the logs reserve space ahead.
+    reserves: bool,
     /// Whether the test damages files. Then a read can fail because of that.
     is_damaging: bool,
     /// Whether random transactions make indexes.
@@ -349,6 +351,7 @@ impl Cluster {
             quick_batches: 0,
             is_looking: true,
             is_damaging: false,
+            reserves: seed.is_multiple_of(2),
             has_indexes: seed.is_multiple_of(3),
         };
         for i in 0..shard_count {
@@ -379,6 +382,9 @@ impl Cluster {
         )?;
         shard.set_epoch(self.epochs[i])?;
         shard.set_first_pace(|| Pace::rows(1));
+        if self.reserves {
+            shard.reserve_ahead(1_000);
+        }
         Ok(shard)
     }
 

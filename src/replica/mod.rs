@@ -195,6 +195,10 @@ impl Storage for Proposals {
         Ok(())
     }
 
+    fn reserve(&mut self, _: u64) -> io::Result<()> {
+        unreachable!("nobody asks for it")
+    }
+
     fn rewrite(&mut self, _: u64, _: &[u8]) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }

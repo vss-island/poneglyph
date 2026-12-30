@@ -6,6 +6,7 @@ use super::take::copy_log;
 use super::*;
 use crate::Cluster;
 use crate::ledger::Ledger;
+use crate::log::RESERVE;
 use crate::types::*;
 
 const SHARD: ShardId = ShardId(0);
@@ -81,7 +82,7 @@ fn end_of_log(dir: &Path) -> LogEnd {
 /// in the way, too.
 #[test]
 fn a_shard_that_was_given_away_arrives_after_a_crash() {
-    for leftover in ["nothing", "bad header", "bad frame", "other log"] {
+    for leftover in ["nothing", "bad header", "bad frame", "other log", "space"] {
         let pair = Pair::new();
         let [log, copy] = [1, 2].map(|node| log_path(&pair.dir(node), SHARD));
         let empty = fs::read(&log).unwrap();
@@ -97,12 +98,17 @@ fn a_shard_that_was_given_away_arrives_after_a_crash() {
         match leftover {
             "nothing" => {}
             "other log" => fs::write(copy, other).unwrap(),
+            "space" => {} // Below.
             kind => {
                 damaged[if kind == "bad header" { 0 } else { 50 }] ^= 1;
                 fs::write(copy, damaged).unwrap();
             }
         }
         let end = end_of_log(&pair.dir(1));
+        if leftover == "space" {
+            let file = File::options().append(true).open(&log).unwrap();
+            file.set_len(end.len + 5_000).unwrap();
+        }
         pair.change(1, |file| {
             file.shards[0].epoch = Epoch::new(2);
             file.shards[0].given = Some(Given { to: 2, end });
@@ -133,6 +139,41 @@ fn a_shard_that_was_given_away_arrives_after_a_crash() {
         );
         moved.set_epoch(Epoch::new(2)).unwrap();
     }
+}
+
+#[test]
+fn nobody_gets_the_space_after_a_log() {
+    let pair = Pair::new();
+    let old = pair.open(1);
+    for n in 1..5 {
+        old.insert(0, n).unwrap();
+    }
+    let path = log_path(&pair.dir(1), SHARD);
+    let end = old.actors.places().log_end(SHARD).unwrap();
+    let file = fs::read(&path).unwrap();
+    assert!(file.len() as u64 > end + RESERVE / 2, "it has space");
+    assert!(file[end as usize..].iter().all(|b| *b == 0));
+
+    for offset in [0, 50, end - 1, end, end + 1] {
+        let (bytes, len) = read_log(&path, offset, Some(end)).unwrap();
+        assert_eq!(len, end);
+        assert_eq!(bytes, file[offset.min(end) as usize..end as usize]);
+    }
+    let new = pair.open(2);
+    wait_until("they are connected", || {
+        old.has_row(0, 4).unwrap() && new.has_row(0, 4).is_ok()
+    });
+    pair.cluster.move_shard(SHARD, 2).unwrap();
+    wait_until("the shard arrives", || new.has_shard(SHARD));
+    assert!(new.has_row(0, 4).unwrap());
+    drop(new);
+    let moved = fs::read(log_path(&pair.dir(2), SHARD)).unwrap();
+    assert_eq!(moved[..end as usize], file[..end as usize]);
+    assert_eq!(
+        moved.len() as u64,
+        end_of_log(&pair.dir(2)).len,
+        "it stopped cleanly"
+    );
 }
 
 /// Somebody restored a backup of a node from before a shard has moved.

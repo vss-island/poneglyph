@@ -266,6 +266,18 @@ intact, there are two cases:
 - **Anything else.** Synced history is damaged, and the log is refused without being changed. If there are other
   copies of the shard, it is [repaired](#repairing-a-copy).
 
+## Space at the end
+
+While a shard without copies runs, the file of its log is up to 1 MiB longer than the log. The rest is zeros, reserved
+ahead. A sync then only has to write the frame, and not the new length of the file too, which takes about half the
+time. When the shard stops, it gives the space back. After a crash it is still there, and recovery cuts it off like a torn
+frame, which can lie in front of it or have any of its parts missing. More zeros than a shard reserves are damage.
+
+- Whoever copies the log of a running shard has to ask the shard where it ends.
+- If the disk is too full for the space, or a limit on the length of files is in the way, the log goes on without it.
+- Older versions of Poneglyph can take the space for damage. So before you go back to one after a crash, start this
+  version and stop it again.
+
 ## Failed writes
 
 After a failed sync, Linux [treats the data as written](https://wiki.postgresql.org/wiki/Fsync_Errors).

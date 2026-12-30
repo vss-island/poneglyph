@@ -182,7 +182,20 @@ pub(crate) struct Log<S> {
     chain: Chain,
     /// Goes into new frames.
     epoch: Epoch,
+    /// `None` if the file ends with the log.
+    room: Option<Room>,
 }
+
+/// Space at the end of a log's file, see [`Log::reserve_ahead`].
+struct Room {
+    /// Where it ends.
+    end: u64,
+    /// How much is reserved at once.
+    step: u64,
+}
+
+/// How much space a log reserves at most at once.
+pub(crate) const RESERVE: u64 = 1 << 20;
 
 impl Chain {
     /// Begins after `start`, or else with the first frame of the log.
@@ -331,7 +344,9 @@ impl<S: Storage> Log<S> {
             storage,
             chain,
             epoch: Epoch::FIRST,
+            room: None,
         };
+        let end = log.end_of_data(len)?;
         let mut frame = Vec::new();
         if log.chain.position != beginning {
             let LogPosition {
@@ -353,10 +368,10 @@ impl<S: Storage> Log<S> {
         while log.chain.position.offset < len {
             let offset = log.chain.position.offset;
             let Some(header) = log.read_frame(offset, len, &mut frame)? else {
-                log.drop_torn_frame(offset, len)?;
+                log.drop_torn_frame(offset, end, len)?;
                 break;
             };
-            if offset + frame.len() as u64 == len {
+            if offset + frame.len() as u64 >= end {
                 // If writing this frame failed and the process was killed before it could cut the
                 // frame off, the operating system may believe that there is nothing left to write.
                 // This makes it write the frame again, which helps on XFS and Btrfs. ext4 may still
@@ -401,6 +416,7 @@ impl<S: Storage> Log<S> {
             storage,
             chain: Chain::new(identity, None),
             epoch: Epoch::FIRST,
+            room: None,
         };
         let (mut frame, mut frames) = (Vec::new(), 0);
         while log.chain.position.offset < len {
@@ -493,15 +509,31 @@ impl<S: Storage> Log<S> {
         Ok((self.chain.frame_crc(frame) == header.crc).then_some(header))
     }
 
-    /// Cuts off a damaged frame at `offset`, unless something after it shows that it was not the
-    /// last one. In that case it had been synced, so cutting it would lose real history.
-    fn drop_torn_frame(&mut self, offset: u64, len: u64) -> Result<(), StorageError> {
-        let tail_len = len - offset;
+    /// Where the zeros at the end begin. The last frame can end with some of them.
+    fn end_of_data(&self, len: u64) -> io::Result<u64> {
+        let (mut end, mut bytes) = (len, Vec::new());
+        while end > 0 {
+            let start = end.saturating_sub(1 << 16);
+            bytes.resize((end - start) as usize, 0);
+            self.storage.read_exact_at(start, &mut bytes)?;
+            if let Some(last) = bytes.iter().rposition(|b| *b != 0) {
+                return Ok(start + last as u64 + 1);
+            }
+            end = start;
+        }
+        Ok(end)
+    }
+
+    /// Cuts off reserved space at `offset`, or a damaged frame, unless something after it shows that it was not the
+    /// last one. In that case it had been synced, so cutting it would lose real history. `end` is where the zeros at the
+    /// end of the file begin.
+    fn drop_torn_frame(&mut self, offset: u64, end: u64, len: u64) -> Result<(), StorageError> {
+        const MAX_FRAME: u64 = (FRAME_HEADER_LEN + MAX_PAYLOAD) as u64;
         let corrupt = || StorageError::Corrupt(format!("the frame at byte {offset} is damaged"));
-        if tail_len > (FRAME_HEADER_LEN + MAX_PAYLOAD) as u64 {
+        if end.saturating_sub(offset) > MAX_FRAME || len - end.max(offset) > RESERVE + MAX_FRAME {
             return Err(corrupt());
         }
-        let mut tail = vec![0; tail_len as usize];
+        let mut tail = vec![0; (len - offset) as usize];
         self.storage.read_exact_at(offset, &mut tail)?;
         for start in 1..tail.len() {
             let rest = &tail[start..];
@@ -540,6 +572,7 @@ impl<S: Storage> Log<S> {
             storage,
             chain,
             epoch,
+            room: None,
         }
     }
 
@@ -609,6 +642,9 @@ impl<S: Storage> Log<S> {
         }
         self.storage.truncate(chain.position.offset)?;
         self.storage.sync()?;
+        if let Some(room) = &mut self.room {
+            room.end = chain.position.offset;
+        }
         self.epoch = chain.epoch.max(Epoch::FIRST);
         self.chain = chain;
         Ok(())
@@ -641,9 +677,50 @@ impl<S: Storage> Log<S> {
         Ok(())
     }
 
+    /// From now on, makes the file longer than the log, with zeros at the end, by this many bytes at once. That can't be
+    /// more than [`RESERVE`]. As long as the file doesn't grow, a sync has to write only the frame, and not the new length
+    /// of the file too. That takes about half the time.
+    ///
+    /// Whoever reads the file meanwhile has to know where the log ends.
+    pub fn reserve_ahead(&mut self, step: u64) {
+        assert!(step <= RESERVE, "it would look like damage");
+        let end = self.chain.position.offset;
+        self.room = Some(Room { end, step });
+    }
+
+    /// Gives the reserved space back. It does no harm if that fails.
+    pub fn release(&mut self) {
+        if self.room.take().is_some() {
+            let _ = self.storage.truncate(self.chain.position.offset);
+        }
+    }
+
+    /// Makes room for a frame at `end`, and for some more. If the disk is too full for that, the file ends
+    /// with the log from now on.
+    fn make_room(&mut self, end: u64, frame: usize) -> io::Result<()> {
+        let frame_end = end + frame as u64;
+        let Some(room) = self.room.as_mut().filter(|room| room.end < frame_end) else {
+            return Ok(());
+        };
+        let more = frame_end - room.end + room.step;
+        match self.storage.reserve(more) {
+            Ok(()) => room.end += more,
+            Err(e) if !is_full(&e) => return Err(e),
+            Err(_) => {
+                self.room = None;
+                self.storage.truncate(end)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Writes a frame at `end`, which is the end of the log.
     fn write(&mut self, end: u64, frame: &[u8]) -> io::Result<()> {
-        let written = self.storage.append(frame);
+        let made = self.make_room(end, frame.len());
+        let written = made.and_then(|()| match self.room {
+            Some(_) => self.storage.rewrite(end, frame),
+            None => self.storage.append(frame),
+        });
         written.and_then(|()| self.storage.sync()).inspect_err(|_| {
             // If this fails too, there is nothing left to try. The first error says more.
             let _ = self.storage.truncate(end);
@@ -677,6 +754,14 @@ impl<S: Storage> Log<S> {
         frame[CRC_AT..FRAME_HEADER_LEN].copy_from_slice(&crc.to_le_bytes());
         (frame, count)
     }
+}
+
+/// Whether something shorter may still fit.
+fn is_full(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded | io::ErrorKind::FileTooLarge
+    )
 }
 
 fn u32_at(b: &[u8], at: usize) -> u32 {
@@ -744,6 +829,125 @@ mod tests {
             ends.push(disk.bytes().len());
         }
         (disk.bytes(), ends)
+    }
+
+    /// The same as [`sample`], but with space after the last frame.
+    fn sample_with_room(room: u64) -> (Vec<u8>, Vec<usize>) {
+        let (bytes, ends) = sample();
+        let mut disk = MemDisk::default();
+        Log::create(&mut disk, &ID).unwrap();
+        let mut log = Log::open(disk.clone(), &ID, None, &mut ignore).unwrap();
+        log.reserve_ahead(room);
+        for hold in 1..=3 {
+            log.append(&[entry(hold)]).unwrap();
+        }
+        let long = disk.bytes();
+        assert_eq!(long[..bytes.len()], bytes);
+        assert!(long.len() > bytes.len() && long[bytes.len()..].iter().all(|b| *b == 0));
+        log.release();
+        assert_eq!(disk.bytes(), bytes);
+        (long, ends)
+    }
+
+    #[test]
+    fn reserved_space_is_not_history_and_not_damage() {
+        let (bytes, ends) = sample_with_room(200);
+        let end = ends[3];
+        let (seen, disk) = open(bytes.clone()).unwrap();
+        assert_eq!((seen.len(), disk.bytes().len()), (3, end));
+        // Any part of the last frame can be missing.
+        for from in ends[2]..end {
+            for to in [from + 1, end] {
+                let mut torn = bytes.clone();
+                torn[from..to].fill(0);
+                let is_whole = torn == bytes;
+                let (seen, disk) = open(torn).unwrap();
+                let complete = 2 + usize::from(is_whole);
+                assert_eq!((seen.len(), disk.bytes().len()), (complete, ends[complete]));
+            }
+        }
+        // But not of one before.
+        let mut damaged = bytes.clone();
+        damaged[ends[1]..ends[2]].fill(0);
+        assert!(open(damaged).is_err());
+        // Nobody reserves that much.
+        for (more, is_ok) in [(RESERVE as usize, true), (3 << 20, false)] {
+            let mut long = bytes[..end].to_vec();
+            long.resize(end + more, 0);
+            assert_eq!(open(long).is_ok(), is_ok, "{more}");
+        }
+    }
+
+    #[test]
+    fn a_frame_that_ends_with_zeros_is_whole() {
+        for room in [0, 100] {
+            let mut disk = MemDisk::default();
+            Log::create(&mut disk, &ID).unwrap();
+            let mut log = Log::open(disk.clone(), &ID, None, &mut ignore).unwrap();
+            if room > 0 {
+                log.reserve_ahead(room);
+            }
+            let writes = vec![insert_row([0; 50])];
+            let record = Record::Applied { writes };
+            let at = Time::new(1);
+            log.append(&[Entry { at, record }]).unwrap();
+            let end = log.position().offset as usize;
+            assert_eq!(disk.bytes()[end - 50..end], [0; 50]);
+            let (seen, disk) = open(disk.bytes()).unwrap();
+            assert_eq!((seen.len(), disk.bytes().len()), (1, end));
+        }
+    }
+
+    /// A disk without space for anything more than the log.
+    struct Full(MemDisk, io::ErrorKind);
+
+    impl Storage for Full {
+        fn len(&self) -> io::Result<u64> {
+            self.0.len()
+        }
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            self.0.read_exact_at(offset, buf)
+        }
+        fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+            self.0.append(bytes)
+        }
+        fn rewrite(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+            self.0.rewrite(offset, bytes)
+        }
+        fn reserve(&mut self, _: u64) -> io::Result<()> {
+            self.0.reserve(7)?;
+            Err(self.1.into())
+        }
+        fn sync(&mut self) -> io::Result<()> {
+            self.0.sync()
+        }
+        fn truncate(&mut self, len: u64) -> io::Result<()> {
+            self.0.truncate(len)
+        }
+    }
+
+    #[test]
+    fn a_disk_can_be_too_full_for_more_than_the_log() {
+        let (bytes, _) = sample();
+        for (kind, is_ok) in [
+            (io::ErrorKind::StorageFull, true),
+            (io::ErrorKind::FileTooLarge, true),
+            (io::ErrorKind::Other, false),
+        ] {
+            let mut disk = MemDisk::default();
+            Log::create(&mut disk, &ID).unwrap();
+            let full = Full(disk.clone(), kind);
+            let mut log = Log::open(full, &ID, None, &mut ignore).unwrap();
+            log.reserve_ahead(100);
+            assert_eq!(log.append(&[entry(1)]).is_ok(), is_ok);
+            if is_ok {
+                log.append(&[entry(2)]).unwrap();
+                log.append(&[entry(3)]).unwrap();
+                assert_eq!(disk.bytes(), bytes);
+            } else {
+                assert_eq!(disk.bytes().len(), FILE_HEADER_LEN);
+            }
+        }
     }
 
     #[test]

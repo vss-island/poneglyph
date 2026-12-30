@@ -82,6 +82,27 @@ struct Disk {
     fuse: Fuse,
 }
 
+impl Disk {
+    fn cut(&mut self, len: usize) {
+        self.bytes.truncate(len);
+        self.replaced.retain_mut(|(offset, old)| {
+            old.truncate(len.saturating_sub(*offset));
+            !old.is_empty()
+        });
+    }
+
+    /// How much of a write is there afterwards.
+    fn written(&self, result: &io::Result<()>, bytes: &[u8]) -> usize {
+        match &self.fuse {
+            // A part of it still fits. How much is as good as random.
+            Some(fuse) if result.is_err() && fuse.fault != Fault::Crash => {
+                crc32fast::hash(bytes) as usize % (bytes.len() + 1)
+            }
+            _ => bytes.len(),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct MemDisk(Arc<Mutex<Disk>>);
 
@@ -115,9 +136,18 @@ impl MemDisk {
             disk.bytes[forgotten].fill(0);
         }
         while let Some((offset, old)) = disk.replaced.pop() {
-            if rng.below(2) == 0 {
-                disk.bytes[offset..][..old.len()].copy_from_slice(&old);
-            }
+            // Any part of it can have reached the disk. Only the small files are written in place otherwise, and a
+            // disk writes such a file at once.
+            let is_reserved = old.iter().all(|b| *b == 0);
+            let lost = match rng.below(2) {
+                0 if !is_reserved => 0..0,
+                0 => {
+                    let from = rng.below(old.len() as u64 + 1) as usize;
+                    from..from + rng.below((old.len() - from) as u64 + 1) as usize
+                }
+                _ => 0..old.len(),
+            };
+            disk.bytes[offset..][lost.clone()].copy_from_slice(&old[lost]);
         }
         let synced = disk.synced;
         let unsynced = disk.bytes.len() - synced;
@@ -145,7 +175,7 @@ impl MemDisk {
     /// Takes back what was written, although it was synced.
     pub fn cut(&self, len: usize) {
         let mut disk = lock(&self.0);
-        disk.bytes.truncate(len);
+        disk.cut(len);
         disk.synced = len;
         disk.forgotten = 0..0;
     }
@@ -167,27 +197,26 @@ impl Storage for MemDisk {
     fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
         let mut disk = lock(&self.0);
         let result = burn(&disk.fuse, Operation::Write);
-        let written = match &disk.fuse {
-            // A part of it still fits. How much is as good as random.
-            Some(fuse) if result.is_err() && fuse.fault != Fault::Crash => {
-                crc32fast::hash(bytes) as usize % (bytes.len() + 1)
-            }
-            _ => bytes.len(),
-        };
+        let written = disk.written(&result, bytes);
         disk.bytes.extend(&bytes[..written]);
         result
     }
 
     fn rewrite(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
         let mut disk = lock(&self.0);
-        burn(&disk.fuse, Operation::Write)?;
+        let result = burn(&disk.fuse, Operation::Write);
+        let bytes = &bytes[..disk.written(&result, bytes)];
         let place = offset as usize..offset as usize + bytes.len();
         if disk.bytes[place.clone()] != *bytes {
             let old = disk.bytes[place.clone()].to_vec();
             disk.replaced.push((place.start, old));
             disk.bytes[place].copy_from_slice(bytes);
         }
-        Ok(())
+        result
+    }
+
+    fn reserve(&mut self, bytes: u64) -> io::Result<()> {
+        self.append(&vec![0; bytes as usize])
     }
 
     fn sync(&mut self) -> io::Result<()> {
@@ -201,6 +230,8 @@ impl Storage for MemDisk {
                 true => disk.synced,
                 false => disk.forgotten.start.min(disk.synced),
             };
+            let replaced = disk.replaced.iter().map(|(offset, _)| *offset);
+            let start = replaced.fold(start, usize::min);
             disk.forgotten = start..disk.bytes.len();
         }
         disk.synced = disk.bytes.len();
@@ -211,7 +242,7 @@ impl Storage for MemDisk {
     fn truncate(&mut self, len: u64) -> io::Result<()> {
         let mut disk = lock(&self.0);
         burn(&disk.fuse, Operation::Truncate)?;
-        disk.bytes.truncate(len as usize);
+        disk.cut(len as usize);
         disk.synced = disk.synced.min(len as usize);
         disk.forgotten.end = disk.forgotten.end.min(len as usize);
         disk.forgotten.start = disk.forgotten.start.min(len as usize);

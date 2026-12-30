@@ -302,13 +302,19 @@ fn links_and_open_files_in_the_folder_do_no_harm() {
     let dir = place.path("backup");
     let copies = [0, 1].map(|shard| dir.join(format!("shard-{shard:05}.backup")));
     let open = |path: &Path| fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+    // Without the space at its end, which gets used.
+    let content = || {
+        let mut bytes = fs::read(&log).unwrap();
+        bytes.truncate(bytes.iter().rposition(|b| *b != 0).unwrap() + 1);
+        bytes
+    };
 
     fs::create_dir(&dir).unwrap();
     symlink(&log, &copies[0]).unwrap();
     symlink(&log, dir.join("BACKUP.tmp")).unwrap();
     fs::write(&copies[1], "left over").unwrap();
     open(&copies[1]);
-    let before = fs::read(&log).unwrap();
+    let before = content();
     ledger.back_up(&dir).unwrap();
     assert!(fs::read(&log).unwrap().starts_with(&before));
     assert_eq!(copies.each_ref().map(|path| mode(path)), [0o600; 2]);
@@ -322,7 +328,7 @@ fn links_and_open_files_in_the_folder_do_no_harm() {
 
     fs::remove_file(&copies[0]).unwrap();
     symlink(&log, &copies[0]).unwrap();
-    let before = fs::read(&log).unwrap();
+    let before = content();
     let error = message(ledger.back_up(&dir));
     assert!(error.contains("not a regular file"), "{error}");
     assert!(fs::read(&log).unwrap().starts_with(&before));

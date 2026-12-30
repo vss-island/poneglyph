@@ -74,6 +74,9 @@ struct Machines {
 impl Machines {
     fn new(seed: u64, shards: usize, memory: usize) -> Self {
         let mut c = Cluster::with_memory(seed, shards, memory);
+        for shard in &mut c.shards {
+            shard.release(); // Only a log without copies has space ahead.
+        }
         c.shards.clear();
         c.is_damaging = true;
         let mut groups = Vec::new();
