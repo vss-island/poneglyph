@@ -237,12 +237,15 @@ BEGIN ISOLATION LEVEL REPEATABLE READ
 statement ok
 SELECT 1
 
+statement ok
+LOCK TABLE things IN ACCESS SHARE MODE
+
 connection other
 statement ok
 TRUNCATE things
 
 statement error (40001)
-SELECT * FROM things
+COPY things TO STDOUT
 
 statement ok
 ROLLBACK
@@ -327,3 +330,7 @@ query T
 SELECT replace(pg_get_viewdef('outside'::regclass), chr(10), ' ')
 ----
 " SELECT   (WITH t AS (SELECT 2 AS a) SELECT public.t.a FROM t) AS a,   (SELECT t.a FROM (SELECT 1) AS u) AS b FROM   public.t ORDER BY t.a;"
+
+# The name and the value could come from different calls.
+statement error (0A000)
+SELECT * FROM pg_options_to_table(ARRAY['a=' || nextval('numbers')])

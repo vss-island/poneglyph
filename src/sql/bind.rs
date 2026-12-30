@@ -3230,7 +3230,7 @@ fn check_same_each_time(function: &str, arg: &Expr) -> Result<(), SqlError> {
                     | Function::UuidV7Beside,
                 _
             )
-        );
+        ) || matches!(e, Expr::Catalog(function, ..) if function.has_effect());
     });
     match varies {
         true => {

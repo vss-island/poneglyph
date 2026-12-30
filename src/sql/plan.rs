@@ -243,7 +243,7 @@ impl Plan {
 }
 
 /// `LOCK TABLE`. Nobody can change a table here while a transaction reads it without that one noticing, so a lock that only
-/// says so has nothing to do.
+/// says so has nothing to do. It doesn't keep others from `TRUNCATE` either: reading the table then fails with 40001.
 fn plan_lock(lock: &ast::Lock, catalog: &Catalog) -> Result<Plan, SqlError> {
     for table in &lock.tables {
         check_maintained(Some(&table.name), &[], catalog)?;
