@@ -34,15 +34,18 @@ use crate::pace::Pace;
 use crate::question::{Answer, Ask, HoldsHaveEnded, Question, ReadFailure, Tables};
 use crate::replica::{Change, Members, Remedy};
 use crate::shard::{
-    self, CommitResult, Input, Output, PeerMessage, READING_TIME, ReadFn, Rest, Scope, Shard,
-    Unwritten, is_too_large,
+    self, CommitResult, Direct, Input, Output, PeerMessage, READING_TIME, ReadFn, Rest, Scope,
+    Shard, Unwritten, is_too_large,
 };
 use crate::state::State;
 use crate::storage::{Storage, StorageError};
 use crate::together::{self, Member};
 use crate::types::{Reject, ShardId, Transaction};
 
+mod combine;
 mod copy;
+
+use combine::{Combiner, Job};
 
 /// The most messages an actor handles with one disk sync.
 const MAX_BATCH: usize = 4096;
@@ -109,6 +112,7 @@ pub(crate) struct Places {
     is_closed: AtomicBool,
     /// For transactions across shards of this node.
     journal: Option<Journal>,
+    combiner: Combiner,
 }
 
 struct Place {
@@ -218,45 +222,9 @@ impl Places {
         Some((mailbox.clone(), glass.clone()))
     }
 
-    /// Commits a transaction with one sync for all of its shards, see `src/together.rs`. Gives it back if one of the actors is
-    /// awake, or if there is no journal.
-    fn commit_together(
-        &self,
-        shards: &BTreeSet<ShardId>,
-        coordinator: ShardId,
-        input: Input<ReplyTo>,
-    ) -> Option<Input<ReplyTo>> {
-        let Some(journal) = &self.journal else {
-            return Some(input);
-        };
-        let found: Option<Vec<_>> = shards.iter().map(|shard| self.here(*shard)).collect();
-        let Some(found) = found else {
-            return Some(input);
-        };
-        // They are dropped after the turns.
-        let nudges: Vec<_> = found
-            .into_iter()
-            .map(|(mailbox, glass)| Nudge { mailbox, glass })
-            .collect();
-        let mut members = BTreeMap::new();
-        for (shard, nudge) in shards.iter().zip(&nudges) {
-            let Some(member) = nudge.glass.take_part() else {
-                return Some(input);
-            };
-            members.insert(*shard, member);
-        }
-        match together::commit(journal, &mut members, coordinator, input) {
-            Ok(outputs) => {
-                for (from, outputs) in outputs {
-                    if !outputs.is_empty() {
-                        self.deliver(from, outputs);
-                    }
-                }
-                members.values_mut().for_each(|m| m.finish());
-            }
-            Err(e) => (members.values_mut()).for_each(|m| m.fail(together::copy_of(&e))),
-        }
-        None
+    fn shard_count(&self) -> ShardCount {
+        let count = u16::try_from(self.read().len()).ok();
+        count.and_then(ShardCount::new).expect("that many shards")
     }
 
     /// Commits a transaction on this thread, which waits for the disk. All of its shards must be [here](Self::here).
@@ -550,26 +518,40 @@ impl Places {
         let count = u16::try_from(places.len()).ok().and_then(ShardCount::new);
         let count = count.expect("that many shards");
         let is_here = |shard: ShardId| places[usize::from(shard.0)].here().is_some();
-        if can_wait
+        if (can_wait || self.journal.is_some())
             && transaction.len() <= MAX_WRITES_HERE
             && is_here(shard)
             && (transaction.writes.iter()).all(|w| is_here(w.key().shard(count)))
         {
             let shards = (transaction.writes.iter()).map(|w| w.key().shard(count));
             let shards: BTreeSet<_> = shards.chain([shard]).collect();
-            drop(places); // The answers need it again.
-            let input = Input::Commit {
-                reply_to,
-                transaction,
-            };
-            let left = match shards.len() {
-                1 => Some(input),
-                _ => self.commit_together(&shards, shard, input),
-            };
-            if let Some(input) = left {
-                self.commit_here(shard, input);
+            let is_across = shards.len() > 1;
+            let is_combined = self.journal.is_some() && self.combiner.wants(shards.len());
+            if can_wait || is_combined {
+                drop(places); // The answers need it again.
+                let job = Job {
+                    shards,
+                    coordinator: shard,
+                    reply_to,
+                    transaction,
+                };
+                if is_combined {
+                    self.combine(job, can_wait);
+                    return;
+                }
+                let left = match is_across && self.journal.is_some() {
+                    true => self.commit_together(vec![job], false),
+                    false => vec![job],
+                };
+                for job in left {
+                    let input = Input::Commit {
+                        reply_to: job.reply_to,
+                        transaction: job.transaction,
+                    };
+                    self.commit_here(shard, input);
+                }
+                return;
             }
-            return;
         }
         match &place.at {
             // A shard that has failed drops the message, and then the client hears why.
@@ -851,6 +833,10 @@ struct Shared<S> {
     has_timeout: AtomicBool,
     /// How many messages about other shards the actor hasn't handled yet.
     news: AtomicUsize,
+    /// How many threads wait for the turn although the actor may be awake.
+    wanted: AtomicUsize,
+    /// Set by the actor in its last turn.
+    has_stopped: AtomicBool,
     /// One batch after the other.
     turn: Mutex<Option<StorageError>>,
     /// The reads that go on later. If they were in the shard, the actor would have to lock it for each.
@@ -883,9 +869,9 @@ trait Glass: Send + Sync {
         send: &mut dyn FnMut(Vec<Output<ReplyTo>>),
     ) -> Result<(), Vec<Input<ReplyTo>>>;
 
-    /// Takes the turn for a transaction across shards, see `src/together.rs`. Returns nothing if the actor is awake, or
-    /// somebody else has the turn.
-    fn take_part(&self) -> Option<Box<dyn Taken + '_>>;
+    /// Takes the turn for transactions across shards, see `src/together.rs`. If it `can_wait`, an awake actor lets go of it
+    /// after its batch. Otherwise the actor must be asleep. Returns nothing if the actor has [news](Self::expect_news), or stops.
+    fn take_part(&self, can_wait: bool) -> Option<Box<dyn Taken + '_>>;
 
     /// Must be called before each message to the actor that [is news](is_news). Nobody else takes a turn until the actor has
     /// handled it. Otherwise a client could overtake it, and be refused because of a shard that runs again.
@@ -926,8 +912,11 @@ impl<S: Storage + Send + Sync> Glass for Shared<S> {
         Ok(())
     }
 
-    fn take_part(&self) -> Option<Box<dyn Taken + '_>> {
-        let turn = self.try_turn()?;
+    fn take_part(&self, can_wait: bool) -> Option<Box<dyn Taken + '_>> {
+        let turn = match can_wait {
+            true => self.wait_for_turn()?,
+            false => self.try_turn()?,
+        };
         Some(Box::new(Turned {
             shared: self,
             turn,
@@ -989,6 +978,13 @@ impl<S: Storage> Member<ReplyTo> for Turned<'_, S> {
             .change(|shard| shard.handle_part(inputs, now(), is_member))
     }
 
+    fn change(
+        &mut self,
+        f: &mut dyn FnMut(&mut dyn Direct<ReplyTo>) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
+        self.shared.change(|shard| f(shard.change()))
+    }
+
     fn unwritten(&mut self) -> Result<(u64, Vec<u8>), StorageError> {
         let unwritten = self.shared.change(|shard| Ok(shard.end_batch()))?;
         Ok(self.unwritten.insert(unwritten).new_frames())
@@ -1046,6 +1042,12 @@ impl<'a> Member<ReplyTo> for Box<dyn Taken + 'a> {
     ) -> Result<Vec<Output<ReplyTo>>, StorageError> {
         (**self).handle(inputs, is_member)
     }
+    fn change(
+        &mut self,
+        f: &mut dyn FnMut(&mut dyn Direct<ReplyTo>) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
+        (**self).change(f)
+    }
     fn unwritten(&mut self) -> Result<(u64, Vec<u8>), StorageError> {
         (**self).unwritten()
     }
@@ -1100,6 +1102,8 @@ impl<S: Storage> Owned<S> {
             news: AtomicUsize::new(0),
             turn: Mutex::new(None),
             paused: Mutex::default(),
+            wanted: AtomicUsize::new(0),
+            has_stopped: AtomicBool::new(false),
             log_end: AtomicU64::new(log_end),
         }))
     }
@@ -1206,6 +1210,19 @@ impl<S: Storage> Shared<S> {
         }
     }
 
+    /// Lets those have a turn who [wait](Glass::take_part) for it.
+    fn let_others_go_first<'a>(&'a self, turn: Turn<'a>) -> Result<Turn<'a>, StorageError> {
+        if self.wanted.load(Ordering::SeqCst) == 0 {
+            return Ok(turn);
+        }
+        drop(turn);
+        // The lock alone doesn't make sure that they get it.
+        while self.wanted.load(Ordering::SeqCst) > 0 {
+            std::thread::yield_now();
+        }
+        self.wake()
+    }
+
     /// Lets others have turns until the actor wakes up.
     fn sleep(&self, turn: Turn<'_>, has_timeout: bool) {
         self.has_timeout.store(has_timeout, Ordering::SeqCst);
@@ -1218,7 +1235,18 @@ impl<S: Storage> Shared<S> {
         self.try_turn_after(|| {})
     }
 
-    /// The same. A test does something at the worst moment.
+    /// Takes the turn even if somebody else has it now, or if the actor is awake. That lets go of it after its batch.
+    fn wait_for_turn(&self) -> Option<Turn<'_>> {
+        self.wanted.fetch_add(1, Ordering::SeqCst);
+        let turn = self.turn.lock();
+        self.wanted.fetch_sub(1, Ordering::SeqCst);
+        let turn = turn.ok()?;
+        let has_news = self.news.load(Ordering::SeqCst) > 0;
+        let has_stopped = self.has_stopped.load(Ordering::SeqCst);
+        (turn.is_none() && !has_news && !has_stopped).then_some(turn)
+    }
+
+    /// The same as [`Self::try_turn`]. A test does something at the worst moment.
     fn try_turn_after(&self, meanwhile: impl FnOnce()) -> Option<Turn<'_>> {
         let is_awake = || self.is_awake.load(Ordering::SeqCst);
         if is_awake() {
@@ -1254,6 +1282,8 @@ impl<S> Drop for Owned<S> {
 /// The running shard actors of this node. Dropping it stops them.
 pub(crate) struct ActorSystem {
     places: Arc<Places>,
+    /// See [`Places::keep_committing`].
+    committer: Option<JoinHandle<()>>,
     /// Each one ends with the last position in its log, if it was told to stop and nothing failed.
     threads: Mutex<HashMap<ShardId, JoinHandle<Option<LogPosition>>>>,
 }
@@ -1277,15 +1307,23 @@ impl ActorSystem {
             members: None,
             glass: None,
         });
-        let system = Self {
+        let mut system = Self {
+            committer: None,
             places: Arc::new(Places {
                 places: RwLock::new(places.collect()),
                 links,
                 is_closed: AtomicBool::new(false),
                 journal,
+                combiner: Combiner::default(),
             }),
             threads: Mutex::default(),
         };
+        let places = system.places.clone();
+        let thread = std::thread::Builder::new()
+            .name("committer".into())
+            .stack_size(STACK_SIZE);
+        let committer = thread.spawn(move || places.keep_committing())?;
+        system.committer = Some(committer);
         for (shard, epoch) in shards {
             system.add(shard, epoch)?;
         }
@@ -1397,6 +1435,10 @@ impl ActorSystem {
 impl Drop for ActorSystem {
     fn drop(&mut self) {
         self.stop_all();
+        self.places.combiner.end();
+        if let Some(committer) = self.committer.take() {
+            let _ = committer.join();
+        }
     }
 }
 
@@ -1450,6 +1492,7 @@ fn handle_mail<S: Storage>(
     let mut last_reminder = Instant::now();
     let mut turn = shard.wake()?;
     loop {
+        turn = shard.let_others_go_first(turn)?;
         if last_reminder.elapsed() >= REMIND {
             last_reminder = Instant::now();
             peers.deliver(shard.change(|shard| {
@@ -1479,7 +1522,10 @@ fn handle_mail<S: Storage>(
                 match mail {
                     Ok(mail) => mail,
                     Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Disconnected) => {
+                        shard.has_stopped.store(true, Ordering::SeqCst);
+                        break;
+                    }
                 }
             }
         };
@@ -1505,6 +1551,7 @@ fn handle_mail<S: Storage>(
         shard.handle(inputs, &mut |outputs| peers.deliver(outputs))?;
         shard.news.fetch_sub(news, Ordering::SeqCst);
         if stopping {
+            shard.has_stopped.store(true, Ordering::SeqCst);
             while shard.is_reading() {
                 shard.read_on(&Pace::to_the_end());
             }
@@ -1632,6 +1679,8 @@ mod tests {
             news: AtomicUsize::new(0),
             turn: Mutex::new(None),
             paused: Mutex::default(),
+            wanted: AtomicUsize::new(0),
+            has_stopped: AtomicBool::new(false),
             log_end: AtomicU64::default(),
         };
         let turn = shared.wake().unwrap();
@@ -1765,6 +1814,56 @@ mod tests {
                 places.commit(ShardId(shard), again, ReplyTo::Client(channel), true);
                 assert_eq!(reply.blocking_recv().unwrap().unwrap().duplicates.len(), 1);
             }
+        }
+    }
+
+    /// Clients commit together while the shards stop, one after another. All get an answer, or hear that nobody can know it.
+    #[test]
+    fn nobody_waits_for_ever_when_the_shards_stop() {
+        for round in 0..30 {
+            let files: Vec<_> = (0..3).map(|_| tempfile::tempfile().unwrap()).collect();
+            let logs: Vec<_> = files.iter().map(|f| f.try_clone().unwrap()).collect();
+            let open_log =
+                move |shard: ShardId| Ok(Box::new(logs[usize::from(shard.0)].try_clone()?) as _);
+            let file = tempfile::tempfile().unwrap();
+            let journal = Journal::open(Box::new(file), 1, open_log).unwrap();
+            let switches = [(); 3].map(|_| std::sync::Arc::default());
+            let shards = failing_shards_in(files, &switches);
+            let shard_count = ShardCount::new(3).unwrap();
+            let system =
+                ActorSystem::start(shards, shard_count, Vec::new(), Some(journal)).unwrap();
+            let places = system.places().clone();
+            let client = |client: u64| {
+                for n in 0.. {
+                    let (from, to) = ((client + n) % 3, (client + n + 1) % 3);
+                    let local = client * 1_000_000 + n;
+                    let change = all_of([
+                        insert(from as usize, local, 1),
+                        insert(to as usize, local, 1),
+                    ]);
+                    let (channel, reply) = oneshot::channel();
+                    let coordinator = change.coordinator(shard_count);
+                    let reply_to = ReplyTo::Client(channel);
+                    places.commit(coordinator, change, reply_to, n % 3 > 0);
+                    match reply.blocking_recv() {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(Reject::ShardUnavailable(_))) | Err(_) => return n,
+                        Ok(Err(e)) => panic!("{e:?}"),
+                    }
+                }
+                unreachable!("they stop some time")
+            };
+            let client = &client;
+            std::thread::scope(|scope| {
+                for n in 0..4 {
+                    scope.spawn(move || client(n));
+                }
+                std::thread::sleep(Duration::from_millis(round % 10));
+                match round % 2 {
+                    0 => system.stop_all(),
+                    _ => drop(system),
+                }
+            });
         }
     }
 

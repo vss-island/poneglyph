@@ -1,7 +1,8 @@
-//! Commits a transaction across shards that one thread has to itself for a moment.
+//! Commits transactions across shards that one thread has to itself for a moment.
 //!
-//! The shards go through the same steps as always (see `src/shard.rs`), with the same records in their logs. But their
-//! messages to each other don't wait for the disk. In the end, everything that all of them have to write goes to the
+//! Nobody else can change these shards meanwhile. So if nothing is in the way of a transaction, each shard makes its part at
+//! once, and logs it as if it were alone. Otherwise the shards go through the same steps as always (see `src/shard.rs`), but
+//! their messages to each other don't wait for the disk. In the end, everything that all of them have to write goes to the
 //! [`Journal`] as one bundle, with one sync. So after a crash either all of that has happened or nothing. Nobody else hears
 //! or sees anything before it is on disk.
 
@@ -9,9 +10,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io;
 
 use crate::journal::{Journal, Piece};
-use crate::shard::{Input, Output};
+use crate::numbers::{ShardCount, Time};
+use crate::shard::{CommitResult, Direct, Input, Output, Pending};
 use crate::storage::StorageError;
-use crate::types::ShardId;
+use crate::types::{ShardId, Transaction};
 
 /// The most batches that the shards handle for one transaction. It takes about two for each of them. If others wait for the
 /// same rows, it can take more, and then the rest goes the usual way.
@@ -26,6 +28,12 @@ pub(crate) trait Member<T> {
         inputs: Vec<Input<T>>,
         is_member: &dyn Fn(ShardId) -> bool,
     ) -> Result<Vec<Output<T>>, StorageError>;
+
+    /// Lets `f` change the shard. Others still see what was there before.
+    fn change(
+        &mut self,
+        f: &mut dyn FnMut(&mut dyn Direct<T>) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError>;
 
     /// What has to be added to the log, and where.
     fn unwritten(&mut self) -> Result<(u64, Vec<u8>), StorageError>;
@@ -52,11 +60,31 @@ type Said<T> = Vec<(ShardId, Vec<Output<T>>)>;
 pub(crate) fn commit<T, M: Member<T>>(
     journal: &Journal,
     members: &mut BTreeMap<ShardId, M>,
-    coordinator: ShardId,
-    transaction: Input<T>,
+    shard_count: ShardCount,
+    transactions: Vec<(ShardId, T, Transaction)>,
+    now: Time,
 ) -> Result<Said<T>, StorageError> {
     let ids: Vec<_> = members.keys().copied().collect();
-    let mut inboxes = VecDeque::from([(coordinator, vec![transaction])]);
+    let mut inboxes = VecDeque::<(ShardId, Vec<Input<T>>)>::new();
+    for (coordinator, reply_to, transaction) in transactions {
+        let pending = match Pending::new(reply_to, transaction) {
+            Ok(pending) => pending,
+            Err((to, reject)) => {
+                answer(members, coordinator, to, Err(reject))?;
+                continue;
+            }
+        };
+        if let Some(pending) = make_at_once(members, shard_count, coordinator, pending, now)? {
+            let mut pending = Some(pending);
+            on(members, coordinator, &mut |shard| {
+                shard.start(pending.take().expect("it is called once"))
+            })?;
+            // Handling nothing finds out what it has to say.
+            if inboxes.iter().all(|(shard, _)| *shard != coordinator) {
+                inboxes.push_back((coordinator, Vec::new()));
+            }
+        }
+    }
     let mut batches = 0;
     let mut late = Vec::new();
     while let Some((shard, inputs)) = inboxes.pop_front() {
@@ -118,6 +146,69 @@ pub(crate) fn commit<T, M: Member<T>>(
         }
     }
     Ok(outputs)
+}
+
+fn on<T, M: Member<T>>(
+    members: &mut BTreeMap<ShardId, M>,
+    shard: ShardId,
+    f: &mut dyn FnMut(&mut dyn Direct<T>) -> Result<(), StorageError>,
+) -> Result<(), StorageError> {
+    members
+        .get_mut(&shard)
+        .expect("it is one of them")
+        .change(f)
+}
+
+fn answer<T, M: Member<T>>(
+    members: &mut BTreeMap<ShardId, M>,
+    coordinator: ShardId,
+    to: T,
+    result: CommitResult,
+) -> Result<(), StorageError> {
+    let mut answer = Some((to, result));
+    on(members, coordinator, &mut |shard| {
+        let (to, result) = answer.take().expect("it is called once");
+        shard.answer(to, result);
+        Ok(())
+    })
+}
+
+/// Makes a transaction without holds and votes, because nobody else can change these shards meanwhile. Each shard logs its part
+/// as if it were alone, with the same time. Gives the transaction back if something is in the way, or has to be refused.
+fn make_at_once<T, M: Member<T>>(
+    members: &mut BTreeMap<ShardId, M>,
+    shard_count: ShardCount,
+    coordinator: ShardId,
+    pending: Pending<T>,
+    now: Time,
+) -> Result<Option<Pending<T>>, StorageError> {
+    let mut latest = Time::ZERO;
+    let mut checked = Vec::new();
+    for (shard, part) in pending.parts(shard_count) {
+        let mut writes = None;
+        on(members, shard, &mut |shard| {
+            writes = shard.check(now, &part, &pending)?;
+            latest = latest.max(shard.clock());
+            Ok(())
+        })?;
+        match writes {
+            Some(writes) => checked.push((shard, writes)),
+            None => return Ok(Some(pending)),
+        }
+    }
+    if checked.is_empty() {
+        return Ok(Some(pending));
+    }
+    let at = latest.next();
+    for (shard, writes) in checked {
+        let mut writes = Some(writes);
+        on(members, shard, &mut |shard| {
+            shard.make(at, writes.take().expect("it is called once"))
+        })?;
+    }
+    let receipt = pending.receipt(Some(at));
+    answer(members, coordinator, pending.reply_to, Ok(receipt))?;
+    Ok(None)
 }
 
 /// The same error for another shard.
