@@ -49,6 +49,7 @@ poneglyph --cluster cluster.txt --show-shards
   each other.
 - **Give a user a password,** or each node accepts clients only from its own machine. See [Passwords and encryption](passwords.md). All nodes
   have the same users. While the node with shard 0 is away, the others go by the users that they have heard of.
+  So if the first password of all was made just then or shortly before, a node that hasn't heard of it still lets in everybody on its own machine.
 - **Never run a node twice.** The other nodes remember the newest start of each node, and refuse older
   copies and nodes that were created a second time. Those then stop, and can't be started again. But a copy that can't reach any
   other node doesn't find out, and still answers clients on its own machine.

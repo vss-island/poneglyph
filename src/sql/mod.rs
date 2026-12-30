@@ -164,7 +164,8 @@ impl Database {
         self.ledger.back_up(dir)
     }
 
-    /// Whether clients need a password to connect.
+    /// Whether clients need a password to connect. With several nodes, this waits for the one with the list of users, so
+    /// don't call it in an async task.
     pub fn has_passwords(&self) -> bool {
         self.users().need_password()
     }

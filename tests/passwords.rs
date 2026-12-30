@@ -391,3 +391,17 @@ fn the_salt_does_not_tell_whether_there_is_such_a_user() {
     assert!(known != unknown && known.len() == unknown.len());
     assert_eq!(salt(&server.restarted()), known);
 }
+
+/// Each statement must not take longer because of those after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_script_can_make_users() {
+    let server = Server::start(1);
+    let client = server.connect().await;
+    let mut sql = "CREATE USER ann ENCRYPTED PASSWORD 'a'; CREATE USER bob;".to_string();
+    // The first of these ends the script, but all are parsed before that.
+    sql += &"CREATE USER bob ENCRYPTED PASSWORD 'b';".repeat(20_000);
+    let start = std::time::Instant::now();
+    assert_eq!(run(&client, &sql).await, Err("42710".into()));
+    assert!(start.elapsed() < Duration::from_secs(20));
+    sign_in(&server, "ann", "a").await.unwrap();
+}
