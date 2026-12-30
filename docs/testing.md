@@ -64,8 +64,17 @@ catalog (`src/sql/testing.rs`), so most of them need no database.
 first steps in the README with `psql`, undo a mistake from a backup, move shards, lose nodes, and connect with three
 drivers of Python, also with passwords and TLS.
 
-`cargo test` runs all of them except for `tests/postgres/` and `tests/end_to_end/`. These need a Postgres server, or
-`psql` and Python, and say at their top how to run them. CI does. Random tests always try the same cases, unless these are set:
+`cargo test` runs all of them except for three. `tests/postgres/` needs a Postgres server, and says at its top how to run
+it. `tests/cluster.rs` and `tests/end_to_end/` take long, and the latter needs `psql` and Python too. This runs both:
+
+```sh
+tests/long.sh
+```
+
+GitHub runs the others for each pull request, also those with Postgres, in several jobs at once. It doesn't run
+`tests/long.sh`, so do that before you merge a change. `tests/cluster.rs` also runs every night, `tests/end_to_end/` doesn't.
+
+Random tests always try the same cases, unless these are set:
 
 - `PONEGLYPH_TEST_SCALE=20` tries 20 times as many. CI does that every night, with new seeds.
 - `PONEGLYPH_TEST_SEED=123` starts at another seed. A failure prints the seed that repeats it.

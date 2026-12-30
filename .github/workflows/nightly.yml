@@ -37,7 +37,7 @@ jobs:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --component llvm-tools && rustup default stable
       - run: cargo install --locked cargo-llvm-cov@0.9.4
-      - run: cargo llvm-cov --locked --no-report
+      - run: cargo llvm-cov --locked --no-report --lib --bins --test '*'
       - run: |
           # Some tests kill a server, which can leave a file that is cut off. The others still count.
           report="cargo llvm-cov report --failure-mode all"
@@ -68,7 +68,8 @@ jobs:
           status=0
           # Stops early enough to still show what it has found.
           timeout 160m cargo mutants --in-place --timeout 900 --sharding round-robin \
-            --shard "$(((3 * GITHUB_RUN_NUMBER + ${{ matrix.part }}) % 900))/900" || status=$?
+            --shard "$(((3 * GITHUB_RUN_NUMBER + ${{ matrix.part }}) % 900))/900" \
+            -- --lib --bins --test '*' || status=$?
           { echo 'Not noticed:'; echo '```'; cat mutants.out/missed.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           # 2 is for bugs that were not noticed, 3 for tests that ran out of time, and 124 if all of it did.
           [ $status -eq 0 ] || [ $status -eq 2 ] || [ $status -eq 3 ] || [ $status -eq 124 ]

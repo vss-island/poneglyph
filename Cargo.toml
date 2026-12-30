@@ -56,6 +56,17 @@ name = "poneglyph"
 path = "src/main.rs"
 bench = false
 
+# These two take long, so plain `cargo test` and the checks of pull requests leave them out. `tests/long.sh` runs them.
+[[test]]
+name = "cluster"
+path = "tests/cluster.rs"
+test = false
+
+[[test]]
+name = "end_to_end"
+path = "tests/end_to_end/main.rs"
+test = false
+
 # Compares the server with Postgres. `cargo bench -- --help` explains it.
 [[bench]]
 name = "postgres"
@@ -65,3 +76,7 @@ harness = false
 # The simulation runs thousands of crashes, so give tests some optimization.
 [profile.test]
 opt-level = 1
+# These two save more than a third of the time to compile the library. A backtrace still has the lines, but a debugger can't
+# show variables. For that: `CARGO_PROFILE_TEST_DEBUG=full cargo test`.
+lto = "off"
+debug = "line-tables-only"

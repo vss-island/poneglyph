@@ -1,13 +1,7 @@
 //! The whole product as its users have it: the program, started from a terminal, and the clients that
 //! they have already. Nothing here uses the library.
 //!
-//! These tests need other programs, so they only run when asked:
-//!
-//! ```sh
-//! python3 -m venv /tmp/clients
-//! /tmp/clients/bin/pip install -r tests/end_to_end/requirements.txt
-//! PONEGLYPH_TEST_PYTHON=/tmp/clients/bin/python cargo test --test end_to_end -- --ignored
-//! ```
+//! These tests need `psql` and Python with some packages. `tests/long.sh` gets those and runs them.
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
