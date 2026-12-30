@@ -98,6 +98,13 @@ pub(super) fn parse_expression(sql: &str) -> Result<Ast, SqlError> {
     })
 }
 
+/// How deep the parser goes. An expression in parentheses is one level, and a query in one is about two. Each takes
+/// stack space, here and for whatever reads the result. The most that was measured for any kind of nesting is about a
+/// fifth of [`STACK_SIZE`].
+///
+/// [`STACK_SIZE`]: crate::actor::STACK_SIZE
+const MAX_NESTED: usize = 300;
+
 fn parse_with<T: VisitMut>(
     sql: &str,
     read: impl FnOnce(&mut Parser) -> Result<T, ParserError>,
@@ -110,9 +117,15 @@ fn parse_with<T: VisitMut>(
     check_depth(tokens.iter().map(|t| &t.token))?;
     let has_complement = tokens.iter().any(|t| t.token == Token::Tilde);
     let tokens = with_users(with_sequences(with_constraints(tokens)));
-    let mut parser = Parser::new(&dialect).with_tokens_with_locations(tokens);
-    let mut found = read(&mut parser)
-        .map_err(|e| syntax(e.to_string().replacen("sql parser error: ", "", 1)))?;
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(MAX_NESTED)
+        .with_tokens_with_locations(tokens);
+    let mut found = read(&mut parser).map_err(|e| match e {
+        ParserError::RecursionLimitExceeded => {
+            SqlError::new(code::TOO_COMPLEX, "the statement is nested too deeply")
+        }
+        e => syntax(e.to_string().replacen("sql parser error: ", "", 1)),
+    })?;
     if has_complement {
         // This goes from the inner ones to the outer ones.
         let _ = visit_expressions_mut(&mut found, |e| {
@@ -324,7 +337,7 @@ fn with_users(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
 /// Refuses expressions such as `1+1+1+…` with thousands of terms.
 ///
 /// The parser nests each term in the next. Handling one takes stack space for every level, and
-/// running out would end the whole process. It limits parentheses itself, but not this.
+/// running out would end the whole process. [`MAX_NESTED`] is for parentheses, but not for this.
 fn check_depth<'a>(tokens: impl Iterator<Item = &'a Token>) -> Result<(), SqlError> {
     const MAX_DEPTH: usize = 2_000;
     // One level of these takes far more stack space.

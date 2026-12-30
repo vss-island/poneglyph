@@ -433,6 +433,8 @@ impl Machines {
         let events = replica.run(|message| sent.push(message));
         // What was sent before a crash can arrive.
         for message in sent {
+            // The other machine would refuse it otherwise.
+            assert_eq!(message.from, i as u64 + 1, "{message:?}");
             let to = message.to as usize - 1;
             let is_cut = self.cut_off.is_some_and(|m| m == i || m == to);
             if !is_cut && group.copies[to].replica.is_some() && c.rng.below(12) > 0 {

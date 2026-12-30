@@ -85,6 +85,11 @@ fn only_deep_nesting_is_refused() {
     let unions = |count| vec!["SELECT 1"; count].join(" UNION ");
     assert_eq!(depth(&unions(100)), Ok(()));
     assert_eq!(depth(&unions(101)), too_complex);
+    let nested =
+        |start: &str, count| format!("SELECT {}1{}", start.repeat(count), ")".repeat(count));
+    assert_eq!(depth(&nested("(", 290)), Ok(()));
+    assert_eq!(depth(&nested("(", 310)), too_complex);
+    assert_eq!(depth(&nested("1 IN (SELECT ", 99)), Ok(()));
 }
 
 #[test]

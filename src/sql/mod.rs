@@ -32,12 +32,15 @@ pub(crate) mod user;
 pub(crate) mod value;
 
 use std::net::TcpListener;
+use std::panic::resume_unwind;
 use std::path::Path;
 use std::sync::{Arc, PoisonError, RwLock};
+use std::thread;
 use std::time::Duration;
 
 use tokio::task::block_in_place;
 
+use crate::actor::STACK_SIZE;
 use crate::backup::BackupReceipt;
 use crate::cluster::Cluster;
 use crate::indexes::missing_values;
@@ -120,17 +123,26 @@ impl Database {
     /// Shards may be moving, and other nodes may come and go. So this tries again until there is an
     /// answer, unless one of the shards here has failed, because that doesn't get better.
     fn new(ledger: Ledger, has_other_nodes: bool) -> Result<Self, Error> {
-        let catalog = loop {
+        let load = || loop {
             match load_catalog(&ledger, None, has_other_nodes) {
                 // Without a cause, the shard has failed just now, and the next try says why.
                 Err(Error::Unavailable { shard, cause })
                     if cause.is_none() || !ledger.has_failed(shard) =>
                 {
-                    std::thread::sleep(Duration::from_millis(50));
+                    thread::sleep(Duration::from_millis(50));
                 }
-                catalog => break catalog?,
+                catalog => break catalog,
             }
         };
+        // The conditions of `CHECK` are parsed again, which can take more stack space than the caller has. Then the
+        // database could never be opened again.
+        let catalog = thread::scope(|scope| {
+            let loading = thread::Builder::new()
+                .name("load-tables".into())
+                .stack_size(STACK_SIZE)
+                .spawn_scoped(scope, load)?;
+            loading.join().unwrap_or_else(|panic| resume_unwind(panic))
+        })?;
         Ok(Self {
             ledger,
             catalog: RwLock::new(Arc::new(catalog)),

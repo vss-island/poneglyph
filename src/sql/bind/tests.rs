@@ -86,6 +86,8 @@ fn parameters_take_the_type_of_their_surroundings() {
             "CASE current_date WHEN now() THEN 1 WHEN $1 THEN 2 END",
             vec![Date],
         ),
+        // The client sends the name.
+        ("$1 = 'items'::regclass", vec![Text]),
         ("$1", vec![Text]),
         ("$1 = $2", vec![Text, Text]),
         // The first use decides, if the other one can take that type too.
