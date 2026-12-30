@@ -695,7 +695,11 @@ impl ExtendedQueryHandler for Connection {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let name = message.name.as_deref().unwrap_or(DEFAULT_NAME);
-        match StoredStatement::parse(client, &message, self.query_parser()).await? {
+        let parser = Parser {
+            connection: self,
+            declared: &message.type_oids,
+        };
+        match StoredStatement::parse(client, &message, parser).await? {
             Some(statement) => client.portal_store().put_statement(Arc::new(statement)),
             None => client.portal_store().put_empty_statement(name),
         }
@@ -782,6 +786,79 @@ impl ExtendedQueryHandler for Connection {
     }
 }
 
+impl Connection {
+    /// Prepares a statement. The library only knows the types of Postgres itself, so `declared` has the numbers of all types
+    /// that the client has given.
+    async fn prepare(
+        &self,
+        status: TransactionStatus,
+        sql: &str,
+        types: &[Option<PgType>],
+        declared: &[u32],
+    ) -> PgWireResult<Option<Statement>> {
+        let types: Result<Vec<_>, _> = types.iter().map(|t| parameter_type(t.as_ref())).collect();
+        let mut session = self.session(status).await;
+        let prepare = async {
+            match types {
+                Ok(mut types) => {
+                    for (ty, oid) in types.iter_mut().zip(declared) {
+                        *ty = ty.or_else(|| session.type_with_oid(*oid));
+                    }
+                    session.prepare(sql, &types)
+                }
+                Err(e) => {
+                    session.fail();
+                    Err(e)
+                }
+            }
+        };
+        let prepared = run(sql.len(), prepare).await?;
+        Ok(Some(Statement {
+            prepared: prepared.map_err(user_error)?,
+            len: sql.len(),
+        }))
+    }
+}
+
+/// Parses one message of a client.
+struct Parser<'a> {
+    connection: &'a Connection,
+    /// See [`Connection::prepare`].
+    declared: &'a [u32],
+}
+
+#[async_trait]
+impl QueryParser for Parser<'_> {
+    type Statement = Statement;
+
+    async fn parse_sql<C>(
+        &self,
+        client: &C,
+        sql: &str,
+        types: &[Option<PgType>],
+    ) -> PgWireResult<Option<Self::Statement>>
+    where
+        C: ClientInfo + Unpin + Send + Sync,
+    {
+        let status = client.transaction_status();
+        self.connection
+            .prepare(status, sql, types, self.declared)
+            .await
+    }
+
+    fn get_parameter_types(&self, statement: &Self::Statement) -> PgWireResult<Vec<PgType>> {
+        self.connection.get_parameter_types(statement)
+    }
+
+    fn get_result_schema(
+        &self,
+        statement: &Self::Statement,
+        format: Option<&Format>,
+    ) -> PgWireResult<Vec<FieldInfo>> {
+        self.connection.get_result_schema(statement, format)
+    }
+}
+
 #[async_trait]
 impl QueryParser for Connection {
     type Statement = Statement;
@@ -795,22 +872,8 @@ impl QueryParser for Connection {
     where
         C: ClientInfo + Unpin + Send + Sync,
     {
-        let types: Result<Vec<_>, _> = types.iter().map(|t| parameter_type(t.as_ref())).collect();
-        let mut session = self.session(client.transaction_status()).await;
-        let prepare = async {
-            match types {
-                Ok(types) => session.prepare(sql, &types),
-                Err(e) => {
-                    session.fail();
-                    Err(e)
-                }
-            }
-        };
-        let prepared = run(sql.len(), prepare).await?;
-        Ok(Some(Statement {
-            prepared: prepared.map_err(user_error)?,
-            len: sql.len(),
-        }))
+        self.prepare(client.transaction_status(), sql, types, &[])
+            .await
     }
 
     fn get_parameter_types(&self, statement: &Self::Statement) -> PgWireResult<Vec<PgType>> {

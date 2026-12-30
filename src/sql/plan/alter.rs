@@ -52,8 +52,6 @@ pub(crate) enum AlterPlan {
         /// `ALTER VIEW` or `ALTER SEQUENCE`, which only change that. Otherwise, it can be anything.
         only: Option<DropKind>,
         if_exists: bool,
-        /// Whether what it drops is dropped with `CASCADE`.
-        cascade: bool,
         /// Made one after another, in this order.
         changes: Vec<TableChange>,
     },
@@ -72,6 +70,7 @@ pub(crate) enum TableChange {
     DropColumn {
         name: String,
         if_exists: bool,
+        cascade: bool,
     },
     RenameColumn {
         name: String,
@@ -111,6 +110,7 @@ pub(crate) enum TableChange {
     DropConstraint {
         name: String,
         if_exists: bool,
+        cascade: bool,
     },
     RenameConstraint {
         name: String,
@@ -189,14 +189,6 @@ pub(super) fn plan_alter_table(
             "ALTER VIEW with anything but RENAME TO",
         ));
     }
-    let drops = operations.iter().filter_map(|operation| match operation {
-        Operation::DropColumn { drop_behavior, .. }
-        | Operation::DropConstraint { drop_behavior, .. } => Some(*drop_behavior),
-        _ => None,
-    });
-    let drops: Vec<_> = drops.collect();
-    let is_cascade = |behavior| behavior == &Some(DropBehavior::Cascade);
-    let cascade = !drops.is_empty() && drops.iter().all(is_cascade);
     let changes = operations.iter().map(|o| plan_change(o, &catalog.types));
     let mut changes = changes.collect::<Result<Vec<_>, _>>()?;
     let is_name = |change: &TableChange| {
@@ -230,7 +222,6 @@ pub(super) fn plan_alter_table(
             _ => None,
         },
         if_exists: *if_exists,
-        cascade,
         changes,
     }))
 }
@@ -269,11 +260,12 @@ fn plan_change(operation: &Operation, types: &Types) -> Result<TableChange, SqlE
             has_column_keyword: _,
             column_names,
             if_exists,
-            drop_behavior: _,
+            drop_behavior,
         } => match &column_names[..] {
             [name] => TableChange::DropColumn {
                 name: name_of(name),
                 if_exists: *if_exists,
+                cascade: *drop_behavior == Some(DropBehavior::Cascade),
             },
             _ => return Err(other()),
         },
@@ -318,10 +310,11 @@ fn plan_change(operation: &Operation, types: &Types) -> Result<TableChange, SqlE
         Operation::DropConstraint {
             if_exists,
             name,
-            drop_behavior: _,
+            drop_behavior,
         } => TableChange::DropConstraint {
             name: name_of(name),
             if_exists: *if_exists,
+            cascade: *drop_behavior == Some(DropBehavior::Cascade),
         },
         Operation::AlterColumn { column_name, op } => {
             let column = name_of(column_name);
@@ -622,6 +615,36 @@ impl Constraint {
 }
 
 impl AlterPlan {
+    /// Whether it drops something with `CASCADE`.
+    pub fn cascades(&self) -> bool {
+        self.drops().any(|(_, cascade)| cascade)
+    }
+
+    /// Only what it drops without `CASCADE`, if there is any.
+    pub fn strict_drops(&self) -> Option<Self> {
+        let drops = self.drops().filter(|(_, cascade)| !cascade);
+        let drops: Vec<_> = drops.map(|(change, _)| change.clone()).collect();
+        let mut strict = self.clone();
+        match &mut strict {
+            Self::Table { changes, .. } if !drops.is_empty() => *changes = drops,
+            _ => return None,
+        }
+        Some(strict)
+    }
+
+    /// What it drops, and whether that is with `CASCADE`.
+    fn drops(&self) -> impl Iterator<Item = (&TableChange, bool)> {
+        let changes = match self {
+            Self::Table { changes, .. } => &changes[..],
+            Self::RenameIndex { .. } => &[],
+        };
+        changes.iter().filter_map(|change| match change {
+            TableChange::DropColumn { cascade, .. }
+            | TableChange::DropConstraint { cascade, .. } => Some((change, *cascade)),
+            _ => None,
+        })
+    }
+
     /// Works out the new definitions, and what is left to do after that. `None` if there is no such table.
     pub fn resolve(
         &self,
@@ -650,7 +673,6 @@ impl AlterPlan {
                 name,
                 only: _,
                 if_exists,
-                cascade: _,
                 changes,
             } => match catalog.table(name) {
                 Some(table) => (table, changes),
@@ -841,7 +863,9 @@ impl<'a> Draft<'a> {
                 }
                 self.add_column(plan_column(column, &self.catalog.types)?)
             }
-            TableChange::DropColumn { name, if_exists } => {
+            TableChange::DropColumn {
+                name, if_exists, ..
+            } => {
                 if *if_exists && self.table.column(name).is_none() {
                     return Ok(());
                 }
@@ -954,7 +978,9 @@ impl<'a> Draft<'a> {
                 (new.ty, new.limit) = (*ty, *limit);
                 Ok(())
             }
-            TableChange::DropConstraint { name, if_exists } => {
+            TableChange::DropConstraint {
+                name, if_exists, ..
+            } => {
                 let table = self.table();
                 let before = table.checks.len() + table.references.len();
                 table.checks.retain(|check| check.name != *name);

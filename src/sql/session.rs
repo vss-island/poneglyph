@@ -813,6 +813,11 @@ impl Session {
         types.map(|ty| catalog.types.newest_of(ty)).collect()
     }
 
+    /// The type of the user that has this number.
+    pub fn type_with_oid(&self, oid: u32) -> Option<Type> {
+        self.catalog().types.with_oid(oid)
+    }
+
     /// Whether there are other tables or types than when a value of one of these types gave this error, because this node
     /// hadn't heard of them.
     pub fn has_newer_types(&self, types: &[Type], error: &SqlError) -> bool {
@@ -2519,7 +2524,16 @@ impl Open {
                 *number == unchecked.table || !old.is_some_and(is_same)
             });
         }
-        if matches!(alter, AlterPlan::Table { cascade: true, .. }) {
+        if alter.cascades() {
+            // Each CASCADE is only about what it stands behind. So nothing may need what is dropped without one.
+            if let Some(strict) = alter.strict_drops()
+                && let Some(strict) = strict.resolve(&catalog, &now, &know)?
+            {
+                let after = catalog.after(&strict.change, next_view());
+                let after = after.map_err(ledger_error)?;
+                check_targets(&after)?;
+                check_defaults(&catalog, &after)?;
+            }
             drop_lost_references(&catalog, &mut change)?;
         }
         let is_first = self.implicit && self.writes.is_empty();

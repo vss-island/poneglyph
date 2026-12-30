@@ -1079,3 +1079,22 @@ fn a_row_that_is_looked_up_by_its_key_is_the_same() {
     connection.run("DROP TABLE t").unwrap();
     assert!(by_key::look(&db, &old, &params, &now, &own).is_none());
 }
+
+/// What comes after the last shard has answered can take long too, even without another row to read.
+#[test]
+fn putting_the_result_together_can_be_ended() {
+    for sql in [
+        "SELECT day FROM sales ORDER BY day",
+        "SELECT day, count(*) FROM sales GROUP BY day",
+    ] {
+        let select = select(sql, &shop());
+        block_on(interrupt::to_the_end(async {
+            assert!(merge(&select, Vec::new(), None).is_ok());
+        }));
+        let canceled = Interrupt::new(None, Some(interrupt::Reason::Canceled));
+        block_on(interrupt::with(canceled, async {
+            let error = merge(&select, Vec::new(), None).unwrap_err();
+            assert_eq!(error.code, code::CANCELED, "{sql}");
+        }));
+    }
+}
