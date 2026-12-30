@@ -5,12 +5,15 @@
 //! does it add the same bytes to the logs, without a sync. After a crash, [`Journal::open`] writes them there again. A
 //! bundle is there as a whole or not at all, and so is the transaction.
 //!
-//! When the file is full, all logs that it has something for are synced, and it begins again. Nothing has to be cleared:
-//! the bundles are numbered, and those from before have another generation. If the file still begins with the generation
-//! before, everything in it is in the logs already, and it does no harm to write the same bytes there again.
+//! When the file is full, all logs that it has something for are synced, and it begins again. Then its first bundle is
+//! cleared, before anything else happens. The others don't have to be: the bundles are numbered, and those from before have
+//! another generation.
 //!
-//! That is only true while the logs do nothing but grow. So whoever closes a log, after which it can be moved, replaced or
-//! cut, has to call [`Journal::release`].
+//! Writing the same bytes into a log again does no harm while the log does nothing but grow. So whoever closes a log, after
+//! which it can be moved, replaced or cut, has to call [`Journal::release`].
+//!
+//! If somebody can't add a bundle to all of its logs, the journal is the only place that has it. So nobody may use the
+//! journal any more then, because it would begin again at some point.
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -80,10 +83,31 @@ struct Queue {
     failure: Option<String>,
 }
 
-/// As long as this is there, the journal keeps what was written.
-pub(crate) struct Kept<'a>(
-    #[expect(dead_code, reason = "it is only kept")] RwLockReadGuard<'a, ()>,
-);
+/// As long as this is there, the journal keeps what was written. After [`Self::done`] it can begin again. If this is dropped
+/// without that, the journal fails, because nobody else has the bytes.
+#[must_use = "the bytes have to be written to the logs"]
+pub(crate) struct Kept<'a> {
+    journal: &'a Journal,
+    is_done: bool,
+    _in_use: RwLockReadGuard<'a, ()>,
+}
+
+impl Kept<'_> {
+    /// Must be called once all bytes are in the logs. They don't have to be synced there.
+    pub fn done(mut self) {
+        self.is_done = true;
+    }
+}
+
+impl Drop for Kept<'_> {
+    /// The journal can't begin again before this has returned.
+    fn drop(&mut self) {
+        if !self.is_done {
+            let failure = &mut self.journal.queue().failure;
+            failure.get_or_insert_with(|| "a log doesn't have what the journal has".into());
+        }
+    }
+}
 
 impl Journal {
     /// Opens the journal of a database, or makes it if the file is empty. Writes what is in it into the logs, which must
@@ -149,12 +173,13 @@ impl Journal {
         })
     }
 
-    /// Returns once all these bytes are on disk. Whoever gets the result has to write them to the logs before dropping it.
+    /// Returns once all these bytes are on disk. Whoever gets the result has to write them to the logs, and then call
+    /// [`Kept::done`].
     ///
     /// After an error nobody can know whether they are, so all of these shards must stop.
     pub fn write(&self, pieces: &[Piece]) -> Result<Kept<'_>, StorageError> {
         loop {
-            let kept = self.keep();
+            let in_use = self.keep();
             {
                 let mut logs = self.logs.lock().unwrap_or_else(PoisonError::into_inner);
                 for piece in pieces {
@@ -164,9 +189,13 @@ impl Journal {
                 }
             }
             if self.add(pieces)? {
-                return Ok(kept);
+                return Ok(Kept {
+                    journal: self,
+                    is_done: false,
+                    _in_use: in_use,
+                });
             }
-            drop(kept);
+            drop(in_use);
             self.begin_again()?;
         }
     }
@@ -184,19 +213,20 @@ impl Journal {
                 bytes: Vec::new(),
             };
             loop {
-                let kept = self.keep();
+                let in_use = self.keep();
                 if self.add(std::slice::from_ref(&mark))? {
                     break;
                 }
-                drop(kept);
+                drop(in_use);
                 self.begin_again()?;
             }
         }
         Ok(())
     }
 
-    fn keep(&self) -> Kept<'_> {
-        Kept(self.in_use.read().unwrap_or_else(PoisonError::into_inner))
+    /// Until this is dropped, the journal doesn't begin again.
+    fn keep(&self) -> RwLockReadGuard<'_, ()> {
+        self.in_use.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn queue(&self) -> MutexGuard<'_, Queue> {
@@ -220,9 +250,7 @@ impl Journal {
         let own = queue.count;
         // The first one writes, and the next one of those who came meanwhile writes for all of them.
         loop {
-            if let Some(failure) = &queue.failure {
-                return Err(io::Error::other(format!("the journal has failed: {failure}")).into());
-            }
+            queue.check()?;
             if queue.synced >= own {
                 return Ok(true);
             }
@@ -259,14 +287,25 @@ impl Journal {
     fn begin_again(&self) -> Result<(), StorageError> {
         // Now nobody has bytes that aren't in the logs yet.
         let _all = self.in_use.write().unwrap_or_else(PoisonError::into_inner);
-        if self.queue().end == START {
-            return Ok(()); // Somebody else was faster.
+        {
+            let queue = self.queue();
+            queue.check()?;
+            if queue.end == START {
+                return Ok(()); // Somebody else was faster.
+            }
         }
         let mut logs = self.logs.lock().unwrap_or_else(PoisonError::into_inner);
         let synced = logs.values_mut().try_for_each(|log| log.sync());
         logs.clear();
         let mut queue = self.queue();
-        if let Err(e) = synced {
+        // From now on, nobody marks the logs that the old bundles are about when they are released. And while the next bundle is
+        // written, a crash can leave some of its blocks and an old bundle in front of them.
+        let cleared = synced.and_then(|()| {
+            let file = queue.file.as_mut().expect("nobody writes now");
+            file.rewrite(START, &[0; BUNDLE_HEADER_LEN])?;
+            file.sync()
+        });
+        if let Err(e) = cleared {
             queue.failure = Some(e.to_string());
             return Err(e.into());
         }
@@ -274,6 +313,15 @@ impl Journal {
         queue.number = 0;
         queue.end = START;
         Ok(())
+    }
+}
+
+impl Queue {
+    fn check(&self) -> Result<(), StorageError> {
+        match &self.failure {
+            Some(e) => Err(io::Error::other(format!("the journal has failed: {e}")).into()),
+            None => Ok(()),
+        }
     }
 }
 
@@ -425,15 +473,16 @@ mod tests {
         let journal = open(&file, &logs).unwrap();
         journal
             .write(&[piece(0, 0, b"one"), piece(1, 0, b"two")])
-            .unwrap();
+            .unwrap()
+            .done();
         let missing = [piece(0, 3, b"three"), piece(9, 5, b"has left")];
         assert!(journal.write(&missing).is_err());
         drop(journal);
         let journal = open(&file, &logs).unwrap();
         assert_eq!(logs[0].bytes(), b"one");
         assert_eq!(logs[1].bytes(), b"two");
-        journal.write(&[piece(0, 3, b"four")]).unwrap();
-        journal.write(&[piece(1, 1, b"x")]).unwrap();
+        journal.write(&[piece(0, 3, b"four")]).unwrap().done();
+        journal.write(&[piece(1, 1, b"x")]).unwrap().done();
         // From now on, others can do what they want with the log.
         journal.release(ShardId(0)).unwrap();
         logs[0].cut(1);
@@ -453,7 +502,7 @@ mod tests {
     fn a_journal_that_does_not_fit_is_refused() {
         let (file, logs) = (MemDisk::default(), logs(1));
         let journal = open(&file, &logs).unwrap();
-        journal.write(&[piece(0, 4, b"late")]).unwrap();
+        journal.write(&[piece(0, 4, b"late")]).unwrap().done();
         drop(journal);
         let reason = |file: &MemDisk| match open(file, &logs) {
             Err(e) => e.to_string(),
@@ -476,7 +525,10 @@ mod tests {
             let journal = open(&file, &logs).unwrap();
             for n in 0..3 {
                 let text = format!("{round}{n}");
-                journal.write(&[piece(0, n * 2, text.as_bytes())]).unwrap();
+                journal
+                    .write(&[piece(0, n * 2, text.as_bytes())])
+                    .unwrap()
+                    .done();
             }
             drop(journal);
             // The first one is gone, as if it had never been written.
@@ -485,12 +537,56 @@ mod tests {
             file.clone().rewrite(0, &bytes).unwrap();
             let journal = open(&file, &logs).unwrap();
             assert_eq!(logs[0].bytes(), b"");
-            journal.write(&[piece(0, 0, b"ab")]).unwrap();
+            journal.write(&[piece(0, 0, b"ab")]).unwrap().done();
             drop(journal);
             drop(open(&file, &logs).unwrap());
             assert_eq!(logs[0].bytes(), b"ab");
             logs[0].cut(0);
         }
+    }
+
+    /// A bundle for shard 0 with these bytes, which it has at this place.
+    fn add(journal: &Journal, log: &MemDisk, bytes: &[u8]) {
+        let at = log.bytes().len() as u64;
+        let kept = journal.write(&[piece(0, at, bytes)]).unwrap();
+        log.clone().append(bytes).unwrap();
+        kept.done();
+    }
+
+    /// When the journal has begun again, it doesn't know any more which logs the old bundles are about.
+    #[test]
+    fn what_was_there_before_it_began_again_does_not_come_back() {
+        let (file, logs) = (MemDisk::default(), logs(2));
+        let journal = open(&file, &logs).unwrap();
+        add(&journal, &logs[0], b"old");
+        journal.begin_again().unwrap();
+        journal.release(ShardId(0)).unwrap();
+        // Now another node had the shard, and it comes back.
+        logs[0].cut(0);
+        logs[0].clone().append(b"another").unwrap();
+        // The crash comes before anything else is in the journal.
+        drop(journal);
+        drop(open(&file, &logs).unwrap());
+        assert_eq!(logs[0].bytes(), b"another");
+    }
+
+    /// A log can't be written, for example because the disk is full. Then the journal must not begin again.
+    #[test]
+    fn what_a_log_does_not_have_stays_in_the_journal() {
+        let (file, logs) = (MemDisk::default(), logs(2));
+        let journal = open(&file, &logs).unwrap();
+        add(&journal, &logs[0], b"before");
+        drop(journal.write(&[piece(0, 6, b"!"), piece(1, 0, b"lost")]));
+        for _ in 0..SIZE {
+            let result = journal.write(&[piece(0, 7, b"others go on")]);
+            assert!(result.is_err());
+        }
+        assert!(journal.begin_again().is_err());
+        assert!(journal.release(ShardId(0)).is_err());
+        drop(journal);
+        drop(open(&file, &logs).unwrap());
+        assert_eq!(logs[0].bytes(), b"before!");
+        assert_eq!(logs[1].bytes(), b"lost");
     }
 
     /// Several threads write at once, each to a log of its own and to one that they share, and stop at any time.
@@ -524,12 +620,12 @@ mod tests {
                                 let kept = journal.write(&pieces).unwrap();
                                 logs[0].clone().append(&bytes).unwrap();
                                 own.append(&bytes).unwrap();
-                                drop(kept);
+                                kept.done();
                             } else {
                                 drop(end);
                                 let kept = journal.write(&pieces).unwrap();
                                 own.append(&bytes).unwrap();
-                                drop(kept);
+                                kept.done();
                             }
                             written.fetch_add(1, Ordering::Relaxed);
                         }

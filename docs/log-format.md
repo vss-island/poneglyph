@@ -314,7 +314,9 @@ The bundles that count are the first one and those after it with the same genera
 that isn't intact. All that comes later is older, or was never confirmed. An offset of 2⁶⁴ − 1 means that everything before it is in the
 log of this shard. That is written before the log can be moved or replaced.
 
-When 4 MiB are full, the logs are synced, and the journal begins again at byte 4096 with the next generation.
+When 4 MiB are full, the logs are synced, and the first bundle is overwritten with zeros. After another sync, the journal begins
+again at byte 4096 with the next generation. If a bundle is in the journal, but can't be added to one of its logs, the journal
+isn't used any more until the database is opened again.
 
 - Shards with copies don't use it. Neither do transactions within one shard.
 - **Whoever copies the files of a crashed database has to copy the journal, too.** Without it, a transaction that was confirmed can be

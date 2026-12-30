@@ -1936,7 +1936,9 @@ impl Session {
         // With other keys, or with checks at once, it has to look at more rows.
         let sets_no_keys = (change.set.as_ref())
             .is_some_and(|targets| !targets.iter().any(|t| change.table.is_special(*t)));
-        let is_quick = quick.is_some() && sets_no_keys && !open.has_savepoints();
+        // Other clients share this thread.
+        let returns_quickly = returning.is_none_or(|r| !r.output.iter().any(Expr::can_take_long));
+        let is_quick = quick.is_some() && sets_no_keys && returns_quickly && !open.has_savepoints();
         let change_them = || {
             let (mut found, answers) = match quick {
                 Some(found) => (found?, Answers::default()),

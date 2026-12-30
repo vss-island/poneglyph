@@ -96,11 +96,12 @@ pub(crate) fn commit<T, M: Member<T>>(
         }
     }
     if !pieces.is_empty() {
-        let _kept = journal.write(&pieces)?;
+        let kept = journal.write(&pieces)?;
         for piece in &pieces {
             let member = members.get_mut(&piece.shard).expect("it is one of them");
             member.write(piece.offset, &piece.bytes)?;
         }
+        kept.done();
     }
 
     members.values_mut().for_each(Member::lock);
