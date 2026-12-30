@@ -298,6 +298,8 @@ pub(crate) fn start(
         mover,
     });
     runtime.spawn(accept(local.clone(), listener));
+    let places = local.places.clone();
+    runtime.spawn(async move { places.repeat_signs_of_life().await });
     for other in &local.cluster.nodes {
         if other.number > node {
             runtime.spawn(dial(local.clone(), other.number, other.address.clone()));

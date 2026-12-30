@@ -11,15 +11,17 @@ use raft::prelude::Message;
 use super::*;
 use crate::cluster::wire::Changed;
 use crate::ledger::CopyFailure;
-use crate::replica::{Event, Replica, is_urgent};
+use crate::replica::{Event, HEARTBEAT, Replica, is_urgent, to_repeat};
 
 /// How often a copy notices that time goes on. A leader that is lost gets replaced after 10 to 20 of
 /// these, and a bit more for the election.
-const TICK: Duration = Duration::from_millis(100);
+pub(super) const TICK: Duration = Duration::from_millis(100);
+/// How often a leader says that it is there.
+pub(super) const SIGN_OF_LIFE: Duration = TICK.saturating_mul(HEARTBEAT as u32);
 
 impl Places {
     /// Sends a message to another copy of a shard. It gets lost if the node is away.
-    fn send_to_copy(&self, shard: ShardId, message: &Message) {
+    pub(super) fn send_to_copy(&self, shard: ShardId, message: &Message) {
         if let Some(link) = u16::try_from(message.to).ok().and_then(|n| self.link(n)) {
             link.send(Frame::Copy {
                 shard,
@@ -228,6 +230,7 @@ struct Copy {
 impl Copy {
     fn follow(&mut self) {
         if let Some(term) = self.leads.take() {
+            self.places.signs.stop(self.shard);
             self.places.follows(self.shard, term);
         }
     }
@@ -305,7 +308,13 @@ fn handle_mail<S: Storage>(
             }
         }
         let (shard, places) = (copy.shard, copy.places.clone());
-        for event in replica.run(|message| places.send_to_copy(shard, &message))? {
+        let send = |message| {
+            places.send_to_copy(shard, &message);
+            if let Some(message) = to_repeat(message) {
+                places.signs.sent(shard, message, Instant::now());
+            }
+        };
+        for event in replica.run(send)? {
             match event {
                 Event::Leads(term) => {
                     eprintln!("this node leads shard {} now, in term {term}", shard.0);
