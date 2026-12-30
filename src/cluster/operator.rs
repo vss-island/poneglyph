@@ -296,16 +296,20 @@ impl<'a> Operator<'a> {
                 false => Err(failed(shard, format!("node {from} has no copy of it"))),
             };
         }
-        // An even number is only there while one is about to replace another.
-        if is_there && counts && copies.len() % 2 == 1 {
+        // An even number is only there while one is about to replace another. One that is being repaired doesn't
+        // count for a while, but it hasn't been replaced.
+        let has_more = (copies.len() + place.joining.len()).is_multiple_of(2);
+        if is_there && !(has_more && (copies.len().is_multiple_of(2) || !counts)) {
             let detail = format!("node {to} has a copy of it already");
             return Err(failed(shard, detail));
         }
-        if !is_there && counts {
+        // Without this, one that is left over from another move just goes.
+        let is_replaced = counts || !has_more;
+        if !is_there && is_replaced {
             self.ask_to_move(to, shard, MoveRequest::Copy)?;
         }
         // What this program was told may be out of date, so the leader checks that the new copy counts.
-        let instead = counts.then_some(to);
+        let instead = is_replaced.then_some(to);
         self.change(
             shard,
             Change::Leave {

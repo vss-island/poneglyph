@@ -593,6 +593,18 @@ impl<S: Storage, T> Replica<S, T> {
                     let detail = format!("node {other} has no complete copy");
                     return Ok(Progress::Impossible(detail));
                 }
+                // The number of copies is odd, and one more while one replaces another. One that is being
+                // repaired also belongs to them, although it doesn't count.
+                if let Some(other) = instead
+                    && copies.all().count() % 2 == 1
+                {
+                    return Ok(match copies.joining.first() {
+                        Some(joining) => Progress::Waits(format!(
+                            "the copy on node {joining} isn't complete yet, so no other can go"
+                        )),
+                        None => Progress::Impossible(format!("node {other} has a copy already")),
+                    });
+                }
                 if node == own {
                     let others = copies.voters.iter().filter(|n| **n != own);
                     let matched = |node: &u16| {

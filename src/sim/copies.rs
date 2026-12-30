@@ -1061,6 +1061,25 @@ fn a_copy_only_goes_if_the_new_one_counts() {
         .unwrap();
     assert!(matches!(progress, Progress::Impossible(_)), "{progress:?}");
     assert_eq!(replica.members().copies.voters, [1, 2, 3]);
+
+    // No copy is there in addition to the three.
+    let others: Vec<_> = (1..=3).filter(|n| *n != leader as u16 + 1).collect();
+    let (node, instead) = (others[0], Some(others[1]));
+    let leave = Change::Leave { node, instead };
+    let (progress, _) = m.ask_for(leave, |p| !matches!(p, Progress::Behind(_)));
+    assert!(matches!(progress, Progress::Impossible(_)), "{progress:?}");
+    // Also if one doesn't count, because it has to start again.
+    let rejoin = Change::Rejoin {
+        node: others[1],
+        after: None,
+    };
+    m.ask_for(rejoin, |p| matches!(p, Progress::Started));
+    let instead = Some(leader as u16 + 1);
+    let leave = Change::Leave { node, instead };
+    let (progress, _) = m.ask_for(leave, |p| !matches!(p, Progress::Started));
+    assert!(matches!(progress, Progress::Waits(_)), "{progress:?}");
+    let copies = &m.groups[0].members.copies;
+    assert_eq!((copies.voters.len(), copies.joining.len()), (2, 1));
 }
 
 /// Two of three copies confirm a frame. Then one of these loses it, and the other one is gone.
