@@ -815,7 +815,14 @@ impl Session {
 
     /// The type of the user that has this number.
     pub fn type_with_oid(&self, oid: u32) -> Option<Type> {
-        self.catalog().types.with_oid(oid)
+        let find = || self.catalog().types.with_oid(oid);
+        let found = find();
+        if found.is_some() || oid < enums::Id::FIRST_OID || !self.db.has_other_nodes {
+            return found;
+        }
+        // Another node may have made it. If that can't be found out, it stays unknown.
+        block_in_place(|| self.db.reload_catalog()).ok()?;
+        find()
     }
 
     /// Whether there are other tables or types than when a value of one of these types gave this error, because this node

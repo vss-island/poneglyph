@@ -1445,6 +1445,20 @@ impl ToSql for Label {
     to_sql_checked!();
 }
 
+/// Nothing but its number says which type it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_can_declare_a_type_that_another_node_has_made() {
+    let servers = Servers::start(3).await;
+    let (one, two) = (servers.connect(0).await, servers.connect(1).await);
+    let sql = "CREATE TYPE state AS ENUM ('new')";
+    text(&one, sql).await.unwrap();
+    let made = one.prepare("SELECT 'new'::state").await.unwrap();
+    let declared = std::slice::from_ref(made.columns()[0].type_());
+    // This node hasn't heard of it.
+    let statement = two.prepare_typed("SELECT $1", declared).await.unwrap();
+    assert_eq!(statement.columns()[0].type_().oid(), declared[0].oid());
+}
+
 /// Tables have the labels of their types, so every change of a type is one of all its tables.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_type_that_another_node_changes_is_new_for_all() {
