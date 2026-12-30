@@ -240,7 +240,8 @@ Queries can also make JSON of rows, so that an application gets nested data at o
 [for JSON](functions.md).
 
 As in Postgres, a `jsonb` has the members of an object in an order of its own, and only the last one of each name. Its numbers are exact, like `numeric`.
-A `json` keeps its text with all spaces, so it can't be compared. A value can be nested up to 500 deep.
+A `json` keeps its text with all spaces, so it can't be compared. A value can be nested up to 500 deep,
+and be up to 16 MiB long with all digits of its numbers.
 
 Neither can be in a primary key, a `UNIQUE` or an [index](indexes.md), so a search for a part reads all rows. Put what you search for in a column of its
 own. JSON paths, such as `details @? '$.card'`, aren't supported.

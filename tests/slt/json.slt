@@ -15,6 +15,12 @@ SELECT '"1"'::jsonb -> 0, '1'::jsonb -> -1, '1'::jsonb -> 1, '1'::json -> 0, '[]
 ----
 "1" 1 NULL NULL [] [] {"a":"/b"}
 
+# The spaces around a json are not a part of its value.
+query ?
+SELECT ' "a" '::json #>> '{}', ' [1 ] '::json #> '{}', json_strip_nulls(' "a" '), json_strip_nulls(' {"a" : null} ')
+----
+a "[1 ]" "a" {}
+
 query ?
 CREATE TABLE jt (id int PRIMARY KEY, d jsonb, j json, n int DEFAULT 0)
 ----

@@ -369,7 +369,8 @@ fn parse_iso(text: &str) -> Parsed<Interval> {
             continue;
         }
         if is_time && end.is_some_and(|end| rest[end..].starts_with(':')) {
-            sums.micros += time(rest, None)?;
+            let micros = sums.micros.checked_add(time(rest, None)?);
+            sums.micros = micros.ok_or(Problem::Range)?;
             break;
         }
         let end = end.ok_or(Problem::Syntax)?;

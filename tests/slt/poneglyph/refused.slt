@@ -294,6 +294,10 @@ SELECT d @? '$.a' FROM documents
 statement ok
 DROP TABLE documents
 
+# Short numbers that are long when they are written with all digits.
+statement error (54000)
+SELECT ('[' || repeat('1e100000,', 20000) || '1]')::jsonb
+
 # JSON can't get too deep in steps either.
 statement error (54001)
 SELECT ('[' || repeat('[', 500) || repeat(']', 500) || ']')::jsonb

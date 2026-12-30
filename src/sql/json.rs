@@ -82,6 +82,8 @@ struct Reader<'a> {
     at: usize,
     /// Whether texts and numbers are looked at more closely, as for `jsonb`.
     is_strict: bool,
+    /// How long all numbers are together. `1e100000` is short, but is written with all of its digits.
+    digits: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -90,6 +92,7 @@ impl<'a> Reader<'a> {
             text,
             at: 0,
             is_strict,
+            digits: 0,
         };
         let tree = reader.value(0)?;
         match reader.next() {
@@ -203,9 +206,11 @@ impl<'a> Reader<'a> {
                 return Err(invalid());
             }
             if self.is_strict {
-                let number = Value::parse(word, Type::Numeric)?;
+                let number = Value::parse(word, Type::Numeric)?.to_string();
                 self.at += word.len();
-                return Ok(Tree::Scalar(number.to_string()));
+                self.digits += number.len();
+                check_text_len(self.digits)?;
+                return Ok(Tree::Scalar(number));
             }
         }
         self.at += word.len();
@@ -952,7 +957,7 @@ impl<'a> Json<'a> {
     /// `None` if the value isn't JSON.
     pub fn of(value: &'a Value) -> Option<Self> {
         let (text, is_sorted) = match value {
-            Value::Text(text) => (&text[skip_space(text, 0)..], false),
+            Value::Text(text) => (text.trim_matches([' ', '\t', '\n', '\r']), false),
             Value::Jsonb(json) => (json.as_str(), true),
             _ => return None,
         };

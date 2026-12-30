@@ -911,7 +911,8 @@ fn date_bin(step: Interval, of: &Value, start: &Value) -> Result<Value, SqlError
         let message = "stride must be greater than zero";
         return Err(SqlError::new(code::DATETIME_OUT_OF_RANGE, message));
     }
-    moment(micros - (micros - start).rem_euclid(step), ty)
+    let bin = micros.checked_sub((micros - start).rem_euclid(step));
+    moment(bin.ok_or_else(|| time_out_of_range(ty))?, ty)
 }
 
 fn part_of_interval(field: &str, of: Interval) -> Result<BigDecimal, SqlError> {
