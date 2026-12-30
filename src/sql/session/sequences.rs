@@ -9,6 +9,7 @@ use crate::sql::Database;
 use crate::sql::catalog::{Catalog, Default, Pending, Table};
 use crate::sql::error::{SqlError, code};
 use crate::sql::plan::{Restart, SequencePlan};
+use crate::sql::rights::Kind;
 use crate::sql::sequence::{NewSequence, Owner, Sequence};
 use crate::sql::system::CatalogFunction;
 use crate::sql::value::{Type, Value};
@@ -34,6 +35,7 @@ impl Open {
                 false => Err(super::table_exists(&plan.name)),
             };
         }
+        self.check_may_make(&catalog)?;
         let ty = plan.ty.unwrap_or(Type::Int8);
         let mut needs = Vec::new();
         let owner = match plan.owner.iter().flatten().next() {
@@ -47,7 +49,7 @@ impl Open {
             owner,
             ty: Some(ty),
             options: plan.options(ty, None)?,
-            comments: Arc::default(),
+            about: self.first_about(&catalog, Kind::Sequence),
         };
         self.writes.must_be_new.insert(self.writes.len());
         let source = Source::Sequence(plan.name.clone());
@@ -75,6 +77,8 @@ impl Open {
                 false => Err(SqlError::no_table(name)),
             };
         };
+        self.actor()
+            .check_owner(&sequence.about.access, "sequence", name)?;
         let mut new = NewSequence::of(sequence);
         let mut change = Pending::default();
         let ty = plan.ty.unwrap_or(sequence.ty);

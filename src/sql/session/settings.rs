@@ -7,10 +7,15 @@ use tokio::task::block_in_place;
 use super::{Open, Outcome, Session, can_try_again};
 use crate::numbers::Time;
 use crate::old_rows::Pin;
+use crate::sql::USER;
+use crate::sql::actor::Actor;
+use crate::sql::catalog::Catalog;
 use crate::sql::error::{SqlError, code};
 use crate::sql::plan::{FIRST_ISOLATION, ISOLATION, Modes, Plan, SetChange};
 use crate::sql::read_error;
-use crate::sql::settings::{Settings, checked, late_isolation};
+use crate::sql::rights::Role;
+use crate::sql::settings::{ROLE, SESSION_USER, Settings, checked, late_isolation};
+use crate::sql::user::Via;
 use crate::sql::value::Value;
 
 /// The settings of a transaction that has changed some.
@@ -99,10 +104,85 @@ impl Session {
             SetChange::One(name, value) => settings.set(name, value.as_deref()),
             SetChange::Back(name) => settings.set(name, first.get_set(name)),
             SetChange::All => {
-                let isolation = settings.get_set(ISOLATION).map(str::to_string);
+                // Nor do these go back.
+                let kept = [ISOLATION, ROLE, SESSION_USER].map(|name| {
+                    let value = settings.get_set(name).map(str::to_string);
+                    (name, value)
+                });
                 *settings = first.clone();
-                settings.set(ISOLATION, isolation.as_deref())
+                let mut kept = kept.iter();
+                kept.try_for_each(|(name, value)| settings.set(name, value.as_deref()))
             }
+        };
+        self.change_settings(change, is_local)
+    }
+
+    /// Works out whom the statements run for now.
+    pub(super) fn find_actor(&mut self, catalog: &Catalog) {
+        let settings = self.settings();
+        let user;
+        let name = match settings.get_set(ROLE).or(settings.get_set(SESSION_USER)) {
+            Some(name) => name,
+            None => {
+                user = self.numbers.user();
+                &*user
+            }
+        };
+        if let Some((edition, known)) = &self.acting
+            && known == name
+            // The built-in one can do everything, whatever else changes.
+            && (*edition == catalog.edition || name == USER)
+        {
+            return;
+        }
+        let actor = Actor::new(&catalog.users, name);
+        // It could be made any time.
+        let is_known = actor.role != Role::NOBODY;
+        self.acting = is_known.then(|| (catalog.edition, name.into()));
+        self.numbers.set_actor(actor.into());
+    }
+
+    /// Runs `SET ROLE`, or `SET SESSION AUTHORIZATION` if `is_session`.
+    pub(super) fn set_role(
+        &mut self,
+        is_session: bool,
+        name: Option<&str>,
+        is_local: bool,
+    ) -> Result<(), SqlError> {
+        if let Some(name) = name {
+            let catalog = self.catalog();
+            let users = &catalog.users;
+            let role = users.role(name).ok_or_else(|| {
+                let message = format!("role \"{name}\" does not exist");
+                SqlError::new(code::INVALID_PARAMETER, message)
+            })?;
+            let own = match is_session {
+                true => self.numbers.user(),
+                false => match self.settings().get_set(SESSION_USER) {
+                    Some(user) => user.into(),
+                    None => self.numbers.user(),
+                },
+            };
+            let own = users.role(&own).unwrap_or(Role::NOBODY);
+            let may = own == role
+                || users.is_superuser(own)
+                || !is_session && users.roles_of(own, Via::Set).contains(&role);
+            if !may {
+                let what = if is_session {
+                    "session authorization"
+                } else {
+                    "role"
+                };
+                let message = format!("permission denied to set {what} \"{name}\"");
+                return Err(SqlError::new(code::DENIED, message));
+            }
+        }
+        let change = |settings: &mut Settings| {
+            if is_session {
+                settings.set(ROLE, None)?;
+            }
+            let of = if is_session { SESSION_USER } else { ROLE };
+            settings.set(of, name)
         };
         self.change_settings(change, is_local)
     }

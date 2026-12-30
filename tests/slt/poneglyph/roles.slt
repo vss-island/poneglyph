@@ -1,0 +1,547 @@
+# Roles, their members and owners. Compared with Postgres 16, see README.md.
+
+statement ok
+CREATE ROLE r_a LOGIN
+
+statement ok
+CREATE ROLE r_b
+
+statement ok
+CREATE ROLE r_c NOINHERIT
+
+statement ok
+CREATE ROLE r_g
+
+statement ok
+CREATE ROLE r_h
+
+statement ok
+CREATE ROLE r_su SUPERUSER
+
+statement ok
+CREATE ROLE r_cr CREATEROLE CREATEDB
+
+statement ok
+CREATE ROLE r_x IN ROLE r_g ADMIN r_b
+
+statement error (42704)
+CREATE ROLE r_y IN ROLE r_nobody
+
+statement ok
+CREATE ROLE r_y IN GROUP r_g USER r_a, r_c
+
+statement ok
+CREATE GROUP r_z
+
+statement error (42601)
+CREATE ROLE r_dup LOGIN NOLOGIN
+
+statement error (42939)
+CREATE ROLE pg_mine
+
+statement error (42939)
+CREATE ROLE "public"
+
+statement error (42939)
+CREATE ROLE "none"
+
+statement error (42939)
+CREATE ROLE current_user
+
+statement ok
+GRANT r_g TO r_a
+
+statement ok
+GRANT r_g TO r_a
+
+statement ok
+GRANT r_h TO r_g
+
+statement error (0LP01)
+GRANT r_g TO r_h
+
+statement error (0LP01)
+GRANT r_a TO r_a
+
+statement error (42704)
+GRANT r_g TO r_nobody
+
+statement error (42704)
+GRANT r_nobody TO r_g
+
+statement error (42601)
+GRANT r_g TO PUBLIC
+
+statement ok
+GRANT r_g TO r_c WITH INHERIT FALSE
+
+statement ok
+GRANT r_h TO r_b WITH ADMIN OPTION
+
+statement ok
+GRANT r_h TO r_c WITH ADMIN TRUE, SET FALSE
+
+statement error (42601)
+GRANT r_h TO r_c WITH FOO TRUE
+
+statement error (0LP01)
+GRANT pg_database_owner TO r_a
+
+query ?
+SELECT g.rolname, m.rolname, b.rolname, admin_option, inherit_option, set_option FROM pg_auth_members a JOIN pg_roles g ON g.oid = a.roleid JOIN pg_roles m ON m.oid = a.member JOIN pg_roles b ON b.oid = a.grantor WHERE m.rolname LIKE 'r\_%' ORDER BY 1, 2
+----
+r_g r_a poneglyph f t t
+r_g r_c poneglyph f f t
+r_g r_x poneglyph f t t
+r_g r_y poneglyph f t t
+r_h r_b poneglyph t t t
+r_h r_c poneglyph t f f
+r_h r_g poneglyph f t t
+r_x r_b poneglyph t t t
+r_y r_a poneglyph f t t
+r_y r_c poneglyph f f t
+
+statement ok
+CREATE TABLE t (a int, b int)
+
+statement ok
+GRANT SELECT ON t TO r_h
+
+statement ok
+GRANT INSERT ON t TO r_g
+
+statement ok
+SET ROLE r_a
+
+query ?
+SELECT * FROM t ORDER BY 1
+----
+
+statement ok
+INSERT INTO t VALUES (1)
+
+statement ok
+SET ROLE r_c
+
+statement error (42501)
+SELECT * FROM t ORDER BY 1
+
+statement ok
+SET ROLE r_g
+
+statement ok
+SET SESSION AUTHORIZATION r_c
+
+statement ok
+SET ROLE r_g
+
+query ?
+SELECT * FROM t ORDER BY 1
+----
+1 NULL
+
+statement ok
+SET ROLE r_h
+
+statement ok
+SET ROLE NONE
+
+statement ok
+SET ROLE r_h
+
+statement ok
+SET ROLE "none"
+
+statement ok
+RESET SESSION AUTHORIZATION
+
+statement ok
+SET SESSION AUTHORIZATION r_b
+
+statement ok
+GRANT r_h TO r_x
+
+statement ok
+GRANT r_h TO r_x GRANTED BY r_b
+
+statement error (42501)
+GRANT r_g TO r_x
+
+statement error (0LP01)
+GRANT r_x TO r_h
+
+statement error (42501)
+CREATE ROLE r_new
+
+statement error (42501)
+ALTER ROLE r_b SUPERUSER
+
+statement error (42501)
+ALTER ROLE r_b NOLOGIN
+
+statement ok
+RESET SESSION AUTHORIZATION
+
+statement error (2BP01)
+REVOKE r_h FROM r_b
+
+statement error (2BP01)
+REVOKE ADMIN OPTION FOR r_h FROM r_b
+
+statement ok
+REVOKE r_h FROM r_b CASCADE
+
+statement ok
+REVOKE r_h FROM r_b
+
+statement error (42704)
+REVOKE r_h FROM r_nobody
+
+query ?
+SELECT g.rolname, m.rolname, b.rolname, admin_option, inherit_option, set_option FROM pg_auth_members a JOIN pg_roles g ON g.oid = a.roleid JOIN pg_roles m ON m.oid = a.member JOIN pg_roles b ON b.oid = a.grantor WHERE m.rolname LIKE 'r\_%' ORDER BY 1, 2
+----
+r_g r_a poneglyph f t t
+r_g r_c poneglyph f f t
+r_g r_x poneglyph f t t
+r_g r_y poneglyph f t t
+r_h r_c poneglyph t f f
+r_h r_g poneglyph f t t
+r_x r_b poneglyph t t t
+r_y r_a poneglyph f t t
+r_y r_c poneglyph f f t
+
+statement ok
+SET SESSION AUTHORIZATION r_cr
+
+statement ok
+CREATE ROLE r_made
+
+statement error (42501)
+CREATE ROLE r_made2 SUPERUSER
+
+statement ok
+CREATE ROLE r_made2 CREATEDB
+
+statement error (42501)
+CREATE ROLE r_made3 REPLICATION
+
+statement error (42501)
+CREATE ROLE r_made3 BYPASSRLS
+
+statement error (42501)
+CREATE ROLE r_made3 IN ROLE r_g
+
+statement ok
+CREATE ROLE r_made4 CREATEROLE
+
+query ?
+SELECT g.rolname, m.rolname, b.rolname, admin_option, inherit_option, set_option FROM pg_auth_members a JOIN pg_roles g ON g.oid = a.roleid JOIN pg_roles m ON m.oid = a.member JOIN pg_roles b ON b.oid = a.grantor WHERE m.rolname = 'r_cr' ORDER BY 1, 2
+----
+r_made r_cr poneglyph t f f
+r_made2 r_cr poneglyph t f f
+r_made4 r_cr poneglyph t f f
+
+statement error (42501)
+SET ROLE r_made
+
+statement ok
+GRANT r_made TO r_cr
+
+statement ok
+SET ROLE r_made
+
+statement ok
+RESET ROLE
+
+statement ok
+ALTER ROLE r_made LOGIN
+
+statement error (42501)
+ALTER ROLE r_made SUPERUSER
+
+statement error (42501)
+ALTER ROLE r_a LOGIN
+
+statement error (42501)
+ALTER ROLE r_su NOLOGIN
+
+statement ok
+ALTER ROLE r_made RENAME TO r_made1
+
+statement error (42501)
+ALTER ROLE r_a RENAME TO r_aa
+
+statement error (42501)
+DROP ROLE r_su
+
+statement error (42501)
+DROP ROLE r_a
+
+statement ok
+DROP ROLE r_made1
+
+statement error (55006)
+DROP ROLE r_cr
+
+statement error (42704)
+DROP ROLE r_nobody
+
+statement ok
+DROP ROLE IF EXISTS r_nobody
+
+statement ok
+RESET SESSION AUTHORIZATION
+
+query ?
+SELECT rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin, rolreplication, rolbypassrls FROM pg_roles WHERE rolname LIKE 'r\_%' ORDER BY 1
+----
+r_a f t f f t f f
+r_b f t f f f f f
+r_c f f f f f f f
+r_cr f t t t f f f
+r_g f t f f f f f
+r_h f t f f f f f
+r_made2 f t f t f f f
+r_made4 f t t f f f f
+r_su t t f f f f f
+r_x f t f f f f f
+r_y f t f f f f f
+r_z f t f f f f f
+
+statement error (2BP01)
+DROP ROLE r_g
+
+statement ok
+DROP ROLE r_cr
+
+statement ok
+DROP ROLE r_su, r_x
+
+statement ok
+ALTER TABLE t OWNER TO r_a
+
+query ?
+SELECT relowner::regrole, relacl FROM pg_class WHERE relname = 't'
+----
+r_a {r_a=arwdDxt/r_a,r_h=r/r_a,r_g=a/r_a}
+
+statement error (2BP01)
+DROP ROLE r_a
+
+statement ok
+SET ROLE r_a
+
+query ?
+SELECT count(*) FROM t
+----
+1
+
+statement ok
+ALTER TABLE t ADD c int
+
+statement error (42501)
+ALTER TABLE t OWNER TO r_b
+
+statement error (42501)
+ALTER TABLE t OWNER TO r_g
+
+statement error (42501)
+ALTER TABLE t RENAME TO tt
+
+statement error (42501)
+CREATE INDEX t_a ON t (a)
+
+statement error (42P01)
+ALTER INDEX t_a RENAME TO t_aa
+
+statement error (42704)
+DROP INDEX t_a
+
+statement error (42501)
+CREATE TABLE x (a int)
+
+statement ok
+RESET ROLE
+
+statement ok
+GRANT CREATE ON SCHEMA public TO r_a
+
+statement ok
+GRANT CREATE ON SCHEMA public TO r_g
+
+query ?
+SELECT nspname, nspowner::regrole, nspacl FROM pg_namespace WHERE nspname = 'public'
+----
+public pg_database_owner {pg_database_owner=UC/pg_database_owner,=U/pg_database_owner,r_a=C/pg_database_owner,r_g=C/pg_database_owner}
+
+statement ok
+SET ROLE r_a
+
+statement ok
+CREATE TABLE x (a serial PRIMARY KEY, b int)
+
+statement ok
+CREATE VIEW xv AS SELECT * FROM x
+
+statement ok
+CREATE TABLE xt AS SELECT * FROM t
+
+statement ok
+CREATE SEQUENCE xs
+
+statement ok
+CREATE TYPE xe AS ENUM ('a', 'b')
+
+statement ok
+ALTER TYPE xe ADD VALUE 'c'
+
+query ?
+SELECT relname, relowner::regrole, relacl FROM pg_class WHERE relname LIKE 'x%' ORDER BY 1
+----
+x r_a NULL
+x_a_seq r_a NULL
+x_pkey r_a NULL
+xs r_a NULL
+xt r_a NULL
+xv r_a NULL
+
+query ?
+SELECT typowner::regrole FROM pg_type WHERE typname = 'xe'
+----
+r_a
+
+statement ok
+REVOKE INSERT ON x FROM r_a
+
+statement error (42501)
+INSERT INTO x (b) VALUES (1)
+
+query ?
+SELECT relacl FROM pg_class WHERE relname = 'x'
+----
+{r_a=rwdDxt/r_a}
+
+statement ok
+GRANT INSERT ON x TO r_a
+
+statement ok
+INSERT INTO x (b) VALUES (1)
+
+statement ok
+ALTER TABLE x OWNER TO r_g
+
+statement ok
+ALTER SEQUENCE x_a_seq OWNER TO r_g
+
+statement ok
+ALTER SEQUENCE xs OWNER TO r_g
+
+statement ok
+ALTER TYPE xe OWNER TO r_g
+
+statement ok
+ALTER VIEW xv OWNER TO r_g
+
+query ?
+SELECT relname, relowner::regrole, relacl FROM pg_class WHERE relname LIKE 'x%' ORDER BY 1
+----
+x r_g {r_g=arwdDxt/r_g}
+x_a_seq r_g NULL
+x_pkey r_g NULL
+xs r_g NULL
+xt r_a NULL
+xv r_g NULL
+
+statement ok
+INSERT INTO x (b) VALUES (2)
+
+query ?
+SELECT * FROM xv ORDER BY 1
+----
+1 1
+2 2
+
+statement ok
+RESET ROLE
+
+statement error (42704)
+ALTER TABLE x OWNER TO r_nobody
+
+statement ok
+ALTER TABLE x OWNER TO CURRENT_USER
+
+statement error (42501)
+SELECT * FROM xv ORDER BY 1
+
+statement ok
+GRANT SELECT ON x TO r_g
+
+query ?
+SELECT * FROM xv ORDER BY 1
+----
+1 1
+2 2
+
+statement ok
+REVOKE SELECT ON x FROM r_g
+
+statement ok
+SET ROLE r_a
+
+statement error (42501)
+SELECT * FROM xv ORDER BY 1
+
+statement ok
+RESET ROLE
+
+statement ok
+ALTER VIEW xv OWNER TO CURRENT_USER
+
+statement ok
+GRANT SELECT ON xv TO r_c
+
+statement ok
+SET ROLE r_c
+
+query ?
+SELECT * FROM xv ORDER BY 1
+----
+1 1
+2 2
+
+statement error (42501)
+SELECT * FROM x ORDER BY 1
+
+statement ok
+RESET ROLE
+
+statement ok
+REVOKE ALL ON SCHEMA public FROM PUBLIC
+
+statement ok
+SET ROLE r_c
+
+statement error (42501)
+SELECT * FROM xv ORDER BY 1
+
+statement ok
+RESET ROLE
+
+statement ok
+GRANT USAGE ON SCHEMA public TO PUBLIC
+
+query ?
+SELECT nspacl FROM pg_namespace WHERE nspname = 'public'
+----
+{pg_database_owner=UC/pg_database_owner,r_a=C/pg_database_owner,r_g=C/pg_database_owner,=U/pg_database_owner}
+
+statement ok
+REVOKE CREATE ON SCHEMA public FROM r_a
+
+statement ok
+REVOKE CREATE ON SCHEMA public FROM r_g
+
+query ?
+SELECT nspacl FROM pg_namespace WHERE nspname = 'public'
+----
+{pg_database_owner=UC/pg_database_owner,=U/pg_database_owner}

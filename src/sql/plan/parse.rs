@@ -488,6 +488,9 @@ pub(super) const ALTERED: &str = "\0altered";
 
 /// `ALTER SEQUENCE a RENAME TO b` becomes an `ALTER TABLE` with this before the name, and so does `OWNER TO`.
 pub(super) const ONLY_SEQUENCE: &str = "\0sequence";
+/// The same for `ALTER VIEW … OWNER TO` and `ALTER TYPE … OWNER TO`.
+pub(super) const ONLY_VIEW: &str = "\0view";
+pub(super) const ONLY_TYPE: &str = "\0type";
 
 /// In the number after `CACHE`, comes before the name of the sequence of an identity column.
 pub(super) const NAMED: char = '\0';
@@ -524,14 +527,19 @@ fn with_sequences(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         if is_owner && can_be_owned.iter().any(|what| has(1, what))
             || is_renamed && has(1, "sequence")
         {
-            if has(1, "sequence") {
+            let marks = [
+                ("sequence", ONLY_SEQUENCE),
+                ("view", ONLY_VIEW),
+                ("type", ONLY_TYPE),
+            ];
+            if let Some((_, mark)) = marks.iter().find(|(what, _)| has(1, what)) {
                 let name = if has(2, "if") && has(3, "exists") {
                     4
                 } else {
                     2
                 };
                 let mark = Word {
-                    value: ONLY_SEQUENCE.into(),
+                    value: (*mark).into(),
                     quote_style: Some('"'),
                     keyword: Keyword::NoKeyword,
                 };
@@ -1096,6 +1104,21 @@ fn with_users(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let (mut left_out, mut logins) = (HashSet::new(), HashSet::new());
     let mut start = 0;
     while start < tokens.len() {
+        // `SET role TO a` is the same as `SET ROLE a`.
+        let words = start..tokens.len();
+        let words = words.filter(|i| !matches!(tokens[*i].token, Token::Whitespace(_)));
+        let words: Vec<_> = words.take(4).collect();
+        let is_at = |place: usize, word| {
+            words
+                .get(place)
+                .is_some_and(|i| is(&tokens[*i].token, word))
+        };
+        if is_at(0, Keyword::SET)
+            && let Some(role) = (1..3).find(|place| is_at(*place, Keyword::ROLE))
+            && is_at(role + 1, Keyword::TO)
+        {
+            left_out.insert(words[role + 1]);
+        }
         let rest = tokens[start..].iter();
         let length = rest.take_while(|t| t.token != Token::SemiColon).count();
         let mut words =

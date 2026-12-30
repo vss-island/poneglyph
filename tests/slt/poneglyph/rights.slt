@@ -1,0 +1,544 @@
+# Rights on tables, columns and sequences. Compared with Postgres 16, see README.md.
+
+statement ok
+CREATE ROLE r_a
+
+statement error (42710)
+CREATE ROLE r_a
+
+statement ok
+CREATE USER r_b
+
+statement ok
+CREATE ROLE r_group ROLE r_a
+
+statement ok
+CREATE ROLE r_admin CREATEROLE LOGIN
+
+statement ok
+CREATE TABLE t (id int PRIMARY KEY, a int, b text)
+
+statement ok
+INSERT INTO t VALUES (1, 1, 'x')
+
+statement ok
+CREATE TABLE s (id serial PRIMARY KEY, n int)
+
+statement ok
+CREATE TABLE i (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, n int REFERENCES t)
+
+statement ok
+CREATE VIEW v AS SELECT id, a FROM t
+
+statement ok
+CREATE SEQUENCE q
+
+query ?
+SELECT current_user, session_user, current_role, user
+----
+poneglyph poneglyph poneglyph poneglyph
+
+statement error (22023)
+SET ROLE r_nobody
+
+statement ok
+SET ROLE r_a
+
+query ?
+SHOW role
+----
+r_a
+
+query ?
+SELECT current_user, session_user, current_role
+----
+r_a poneglyph r_a
+
+query ?
+SHOW is_superuser
+----
+off
+
+query ?
+SHOW session_authorization
+----
+poneglyph
+
+statement error (42501)
+SELECT * FROM t ORDER BY 1
+
+statement error (42501)
+SELECT 1 FROM t
+
+statement error (42501)
+SELECT * FROM v ORDER BY 1
+
+statement error (42501)
+INSERT INTO t VALUES (2, 2, 'y')
+
+statement error (42501)
+UPDATE t SET a = 1
+
+statement error (42501)
+DELETE FROM t
+
+statement error (42501)
+TRUNCATE t
+
+statement error (42501)
+CREATE TABLE mine (a int)
+
+statement error (42501)
+CREATE VIEW mine AS SELECT 1 AS a
+
+statement error (42501)
+CREATE SEQUENCE mine
+
+statement error (42501)
+CREATE TYPE mine AS ENUM ('a')
+
+statement error (42501)
+DROP TABLE t
+
+statement error (42501)
+DROP VIEW v
+
+statement error (42501)
+DROP SEQUENCE q
+
+statement error (42704)
+DROP INDEX t_pkey
+
+statement error (42501)
+ALTER TABLE t ADD c int
+
+statement error (42501)
+ALTER TABLE t RENAME TO u
+
+statement error (42501)
+ALTER VIEW v RENAME TO u
+
+statement error (42501)
+ALTER SEQUENCE q RESTART
+
+statement error (42501)
+CREATE INDEX ON t (a)
+
+statement error (42501)
+COMMENT ON TABLE t IS 'x'
+
+statement error (42501)
+COMMENT ON VIEW v IS 'x'
+
+statement error (42501)
+COMMENT ON COLUMN t.a IS 'x'
+
+statement error (42501)
+SELECT nextval('q')
+
+statement error (42501)
+SELECT currval('q')
+
+statement error (42501)
+SELECT setval('q', 5)
+
+statement error (42501)
+SELECT last_value FROM q
+
+statement error (42501)
+CREATE ROLE r_new
+
+statement error (42501)
+DROP ROLE r_b
+
+statement error (42501)
+ALTER ROLE r_b CREATEROLE
+
+statement error (42501)
+GRANT SELECT ON t TO r_b
+
+statement ok
+GRANT ALL ON SCHEMA public TO r_b
+
+statement error (42501)
+REVOKE SELECT ON t FROM r_b
+
+statement ok
+RESET ROLE
+
+query ?
+SELECT current_user
+----
+poneglyph
+
+statement ok
+GRANT SELECT ON t TO r_a
+
+query ?
+SELECT relacl FROM pg_class WHERE relname = 't'
+----
+{poneglyph=arwdDxt/poneglyph,r_a=r/poneglyph}
+
+statement ok
+GRANT INSERT ON t, s, i TO r_group
+
+query ?
+SELECT relname, relacl FROM pg_class WHERE relname IN ('t', 's', 'i', 'v', 'q') ORDER BY 1
+----
+i {poneglyph=arwdDxt/poneglyph,r_group=a/poneglyph}
+q NULL
+s {poneglyph=arwdDxt/poneglyph,r_group=a/poneglyph}
+t {poneglyph=arwdDxt/poneglyph,r_a=r/poneglyph,r_group=a/poneglyph}
+v NULL
+
+statement ok
+SET ROLE r_a
+
+query ?
+SELECT * FROM t ORDER BY 1
+----
+1 1 x
+
+statement error (42501)
+SELECT * FROM v ORDER BY 1
+
+statement ok
+INSERT INTO t VALUES (2, 2, 'y')
+
+query ?
+INSERT INTO t VALUES (3, 3, 'y') RETURNING id
+----
+3
+
+statement ok
+INSERT INTO t VALUES (3, 3, 'y') ON CONFLICT DO NOTHING
+
+statement ok
+INSERT INTO t VALUES (3, 3, 'y') ON CONFLICT (id) DO NOTHING
+
+statement error (42501)
+INSERT INTO t VALUES (3, 3, 'y') ON CONFLICT (id) DO UPDATE SET a = 5
+
+statement error (42501)
+UPDATE t SET a = 1
+
+statement error (42501)
+DELETE FROM t
+
+statement error (42501)
+INSERT INTO s (n) VALUES (1)
+
+statement ok
+INSERT INTO i (n) VALUES (1)
+
+statement error (42501)
+SELECT * FROM i ORDER BY 1
+
+statement error (42501)
+SELECT * FROM t FOR UPDATE
+
+statement error (42501)
+SELECT * FROM t WHERE id IN (SELECT n FROM i)
+
+statement ok
+RESET ROLE
+
+statement ok
+GRANT USAGE ON SEQUENCE s_id_seq TO r_a
+
+statement ok
+SET ROLE r_a
+
+statement ok
+INSERT INTO s (n) VALUES (1)
+
+statement error (42501)
+INSERT INTO s (n) VALUES (1) RETURNING id
+
+query ?
+INSERT INTO s (n) VALUES (1) RETURNING 5
+----
+5
+
+statement ok
+INSERT INTO s (n) SELECT a FROM t
+
+statement error (42501)
+INSERT INTO s (n) SELECT n FROM s
+
+query ?
+SELECT currval('s_id_seq')
+----
+5
+
+statement error (42501)
+SELECT setval('s_id_seq', 10)
+
+statement error (42501)
+SELECT last_value FROM s_id_seq
+
+statement ok
+SET ROLE r_b
+
+statement error (42501)
+SELECT * FROM t ORDER BY 1
+
+statement ok
+SET SESSION AUTHORIZATION r_b
+
+query ?
+SELECT current_user, session_user
+----
+r_b r_b
+
+statement error (42501)
+SET ROLE r_a
+
+statement ok
+SET ROLE NONE
+
+statement ok
+SET ROLE r_b
+
+statement ok
+SET SESSION AUTHORIZATION r_a
+
+query ?
+SELECT current_user, session_user
+----
+r_a r_a
+
+statement ok
+SET ROLE r_group
+
+query ?
+SELECT current_user, session_user
+----
+r_group r_a
+
+statement ok
+INSERT INTO t VALUES (9, 9, 'z')
+
+statement error (42501)
+SELECT * FROM t ORDER BY 1
+
+statement ok
+RESET SESSION AUTHORIZATION
+
+query ?
+SELECT current_user, session_user
+----
+poneglyph poneglyph
+
+statement ok
+GRANT UPDATE (a) ON t TO r_b
+
+statement ok
+GRANT INSERT (id, a) ON t TO r_b
+
+statement ok
+GRANT UPDATE ON t TO r_b WITH GRANT OPTION
+
+query ?
+SELECT attname, attacl FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0 ORDER BY attnum
+----
+id {r_b=a/poneglyph}
+a {r_b=aw/poneglyph}
+b NULL
+
+query ?
+SELECT relacl FROM pg_class WHERE relname = 't'
+----
+{poneglyph=arwdDxt/poneglyph,r_a=r/poneglyph,r_group=a/poneglyph,r_b=w*/poneglyph}
+
+statement ok
+SET ROLE r_b
+
+statement ok
+INSERT INTO t (id, a) VALUES (10, 1)
+
+statement error (42501)
+INSERT INTO t (id, b) VALUES (11, 'x')
+
+statement error (42501)
+INSERT INTO t VALUES (12, 1, 'x')
+
+statement ok
+UPDATE t SET a = 7
+
+statement error (42501)
+UPDATE t SET a = a + 1
+
+statement error (42501)
+UPDATE t SET a = 1 WHERE id = 1
+
+statement ok
+GRANT UPDATE ON t TO r_a
+
+statement ok
+GRANT SELECT ON t TO r_a
+
+statement ok
+GRANT UPDATE, SELECT ON t TO r_group
+
+query ?
+SELECT relacl FROM pg_class WHERE relname = 't'
+----
+{poneglyph=arwdDxt/poneglyph,r_a=r/poneglyph,r_group=a/poneglyph,r_b=w*/poneglyph,r_a=w/r_b,r_group=w/r_b}
+
+statement ok
+RESET ROLE
+
+statement error (2BP01)
+REVOKE UPDATE ON t FROM r_b
+
+statement error (2BP01)
+REVOKE GRANT OPTION FOR UPDATE ON t FROM r_b
+
+statement ok
+REVOKE UPDATE ON t FROM r_b CASCADE
+
+query ?
+SELECT relacl FROM pg_class WHERE relname = 't'
+----
+{poneglyph=arwdDxt/poneglyph,r_a=r/poneglyph,r_group=a/poneglyph}
+
+query ?
+SELECT attname, attacl FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0 ORDER BY attnum
+----
+id {r_b=a/poneglyph}
+a {r_b=a/poneglyph}
+b NULL
+
+statement ok
+REVOKE ALL ON t FROM r_b
+
+query ?
+SELECT attname, attacl FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0 ORDER BY attnum
+----
+id NULL
+a NULL
+b NULL
+
+statement error (2BP01)
+DROP ROLE r_a
+
+statement error (2BP01)
+DROP ROLE r_group
+
+statement ok
+GRANT SELECT ON t TO PUBLIC
+
+query ?
+SELECT relacl FROM pg_class WHERE relname = 't'
+----
+{poneglyph=arwdDxt/poneglyph,r_a=r/poneglyph,r_group=a/poneglyph,=r/poneglyph}
+
+statement ok
+SET ROLE r_b
+
+query ?
+SELECT count(*) FROM t
+----
+5
+
+statement ok
+RESET ROLE
+
+statement error (0LP01)
+GRANT SELECT ON t TO PUBLIC WITH GRANT OPTION
+
+statement error (0LP01)
+GRANT USAGE ON t TO r_b
+
+statement error (0LP01)
+GRANT CONNECT ON t TO r_b
+
+statement error (0LP01)
+GRANT INSERT ON SEQUENCE q TO r_b
+
+statement error (42809)
+GRANT SELECT ON SEQUENCE t TO r_b
+
+statement error (42P01)
+GRANT SELECT ON nothere TO r_b
+
+statement error (42704)
+GRANT SELECT ON t TO r_nobody
+
+statement error (42P01)
+GRANT SELECT ON t_pkey TO r_b
+
+statement error (42703)
+GRANT UPDATE (nocol) ON t TO r_b
+
+statement ok
+GRANT ALL ON q TO r_b
+
+query ?
+SELECT relacl FROM pg_class WHERE relname = 'q'
+----
+{poneglyph=rwU/poneglyph,r_b=rwU/poneglyph}
+
+statement ok
+REVOKE ALL ON q FROM r_b
+
+query ?
+SELECT relacl FROM pg_class WHERE relname = 'q'
+----
+{poneglyph=rwU/poneglyph}
+
+statement ok
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO r_b
+
+statement ok
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO r_b
+
+statement ok
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO r_b
+
+query ?
+SELECT relname, relacl FROM pg_class WHERE relname IN ('t', 's', 'i', 'v', 'q', 's_id_seq', 'i_id_seq') ORDER BY 1
+----
+i {poneglyph=arwdDxt/poneglyph,r_group=a/poneglyph,r_b=r/poneglyph}
+i_id_seq {poneglyph=rwU/poneglyph,r_b=rU/poneglyph}
+q {poneglyph=rwU/poneglyph,r_b=rU/poneglyph}
+s {poneglyph=arwdDxt/poneglyph,r_group=a/poneglyph,r_b=r/poneglyph}
+s_id_seq {poneglyph=rwU/poneglyph,r_a=U/poneglyph,r_b=rU/poneglyph}
+t {poneglyph=arwdDxt/poneglyph,r_a=r/poneglyph,r_group=a/poneglyph,=r/poneglyph,r_b=r/poneglyph}
+v {poneglyph=arwdDxt/poneglyph,r_b=r/poneglyph}
+
+statement ok
+REVOKE SELECT ON ALL TABLES IN SCHEMA public FROM r_b
+
+statement error (3F000)
+GRANT SELECT ON ALL TABLES IN SCHEMA nothere TO r_b
+
+query ?
+SELECT has_table_privilege('r_b', 't', 'SELECT'), has_table_privilege('r_b', 't', 'INSERT'), has_table_privilege('r_a', 't', 'INSERT'), has_table_privilege('r_a', 't', 'INSERT, DELETE'), has_table_privilege('t', 'DELETE')
+----
+t f t t t
+
+query ?
+SELECT has_sequence_privilege('r_b', 'q', 'USAGE'), has_sequence_privilege('r_a', 'q', 'USAGE'), has_schema_privilege('r_a', 'public', 'USAGE'), has_schema_privilege('r_a', 'public', 'CREATE')
+----
+t f t f
+
+query ?
+SELECT pg_has_role('r_a', 'r_group', 'MEMBER'), pg_has_role('r_b', 'r_group', 'MEMBER'), pg_has_role('r_a', 'r_group', 'USAGE WITH ADMIN OPTION')
+----
+t f f
+
+query ?
+SELECT rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin, rolreplication, rolbypassrls FROM pg_roles WHERE rolname LIKE 'r\_%' OR rolname = 'pg_database_owner' ORDER BY 1
+----
+pg_database_owner f t f f f f f
+r_a f t f f f f f
+r_admin f t t f t f f
+r_b f t f f t f f
+r_group f t f f f f f
+
+query ?
+SELECT g.rolname, m.rolname, b.rolname, admin_option, inherit_option, set_option FROM pg_auth_members a JOIN pg_roles g ON g.oid = a.roleid JOIN pg_roles m ON m.oid = a.member JOIN pg_roles b ON b.oid = a.grantor WHERE m.rolname LIKE 'r\_%' ORDER BY 1, 2
+----
+r_group r_a poneglyph f t t

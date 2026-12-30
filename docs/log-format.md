@@ -282,6 +282,24 @@ Version 25 is for comments, which come before any of the definitions above. Afte
 columns, and for each the position and the text, and the number of those on constraints and indexes, and for each a 0 for a constraint or a 1 for
 an index, its name and the text. Then the definition itself follows, with its own version. Older versions of Poneglyph can't open a database with a comment.
 
+Version 26 is for the owner and the rights, and comes before all of the above, also before comments. After the 26 it has the number of the owner,
+whether there is a list of rights, and if so the list, and then the number of columns with rights, and for each its position and a list.
+A list is the number of its entries, and for each the number of the role that has the rights, that of the role that gave them, the
+rights, and those that the role may give to others. The rights are bits: 1 `INSERT`, 2 `SELECT`, 4 `UPDATE`, 8 `DELETE`, 16 `TRUNCATE`,
+32 `REFERENCES`, 64 `TRIGGER`, 128 `USAGE`, 256 `CREATE`, 512 `TEMPORARY`, 1,024 `CONNECT` and 2,048 `EXECUTE`.
+Without version 26, `poneglyph` is the owner, and nobody else has a right. The numbers of roles are 0 for everybody, 10 for `poneglyph`, 6,171 for
+`pg_database_owner`, and 16,384 more than twice the number of the user's entry in the list of tables for all others.
+
+Version 27 is what 13 is, for users with options or groups. After the text for the password it has the options as bits
+(1 `SUPERUSER`, 2 `LOGIN`, 4 `CREATEROLE`, 8 `INHERIT`, 16 `CREATEDB`, 32 `REPLICATION`, 64 `BYPASSRLS`), and then for each group
+the number of its role, that of the role that has added the user, and whether the user can add others, has its rights without `SET ROLE`, and can use `SET ROLE`. A user of
+version 13 is a superuser.
+
+Version 28 is for the rights that belong to no table. Its name is a zero byte and `rights`. After the 28 it has the owner and rights of the schema
+`public` and those of the database, both as in version 26, and then the number of default rights, and for each the role that makes something, whether they are
+only for the schema `public`, the kind (0 for tables, 1 for sequences, 5 for types), and a list of rights.
+Older versions of Poneglyph can't open a database with any of these three.
+
 A definition with version 1 is from before there were sorted keys. It ends after the primary key. The keys of
 such a table hold values in the form of the first table above, where numerics have no zeros at the end. The
 place is the last two bytes of the key's UUID if the key is a single one, and otherwise the lowest 16 bits of

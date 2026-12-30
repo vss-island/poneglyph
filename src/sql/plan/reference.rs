@@ -127,6 +127,11 @@ pub(super) fn plan_references(
 }
 
 impl NewReference {
+    /// The table that it refers to, with the columns there that it names.
+    pub fn referred(&self) -> (&str, &[String]) {
+        (&self.table, &self.referred)
+    }
+
     /// `table` is the new table, and `other` the one that this refers to. `new_uniques` are the columns of `UNIQUE`
     /// constraints that `other` will have, too.
     pub fn resolve(

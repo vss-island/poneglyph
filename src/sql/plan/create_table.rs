@@ -167,7 +167,7 @@ pub(super) fn plan_create_table(
         references: Vec::new(),
         indexes: Vec::new(),
         sequences: Vec::new(),
-        comments: Arc::default(),
+        about: Arc::default(),
     };
     let mut table = Arc::new(table);
     if !checks.is_empty() {
@@ -701,8 +701,8 @@ pub(super) fn plan_default(
                 value => Default::Constant(value),
             },
             None => {
-                use CatalogFunction::{CurrentUser, SetSetting, Setting};
-                let looks_up = |e: &Expr| matches!(e, Expr::Catalog(f, ..) if !matches!(f, CurrentUser | Setting | SetSetting));
+                use CatalogFunction::{CurrentUser, SessionUser, SetSetting, Setting};
+                let looks_up = |e: &Expr| matches!(e, Expr::Catalog(f, ..) if !matches!(f, CurrentUser | SessionUser | Setting | SetSetting));
                 if expr.has(looks_up)
                     || !around.is_empty()
                     || expr.has(|e| matches!(e, Expr::Param(_)))

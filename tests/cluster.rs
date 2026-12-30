@@ -1306,7 +1306,7 @@ async fn a_user_can_connect_to_all_nodes() {
     let one = servers.connect(0).await;
     let sql = "CREATE TABLE notes (id int PRIMARY KEY, by text DEFAULT current_user);
                INSERT INTO notes SELECT generate_series(1, 50);
-               CREATE USER ann PASSWORD 'a'";
+               CREATE USER ann SUPERUSER PASSWORD 'a'";
     text(&one, sql).await.unwrap();
     for node in 0..3 {
         refused(node, "ann", "b").await;
@@ -1345,6 +1345,42 @@ async fn a_user_can_connect_to_all_nodes() {
     servers.launch(0, &[]);
     sign_in(0, "ann", "c").await.unwrap();
     refused(0, "bob", "b").await;
+}
+
+/// What one node takes away, clients of the others lose soon too, also if the table itself stays as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn rights_count_on_all_nodes() {
+    let servers = Servers::start(3).await;
+    let one = servers.connect(0).await;
+    let sql = "CREATE TABLE notes (id int PRIMARY KEY); CREATE ROLE readers; CREATE USER ann;
+               GRANT SELECT ON notes TO readers; INSERT INTO notes SELECT generate_series(1, 9)";
+    text(&one, sql).await.unwrap();
+    let port = servers.ready(1).await.port();
+    let config = format!("host=127.0.0.1 port={port} user=ann");
+    let (ann, connection) = tokio_postgres::connect(&config, NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let count = "SELECT count(*) FROM notes";
+    let takes = [
+        ("GRANT readers TO ann", "REVOKE readers FROM ann"),
+        ("ALTER USER ann SUPERUSER", "ALTER USER ann NOSUPERUSER"),
+        (
+            "GRANT SELECT ON notes TO ann",
+            "REVOKE SELECT ON notes FROM ann",
+        ),
+    ];
+    for (give, take) in takes {
+        let error = text(&ann, count).await.unwrap_err();
+        assert_eq!(error.code(), Some(&SqlState::INSUFFICIENT_PRIVILEGE));
+        text(&one, give).await.unwrap();
+        // It asks for the newest rights before it refuses something.
+        assert_eq!(text(&ann, count).await.unwrap(), "9", "{give}");
+        text(&one, take).await.unwrap();
+        let start = Instant::now();
+        while text(&ann, count).await.is_ok() {
+            assert!(start.elapsed() < Duration::from_secs(20), "{take}");
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
 }
 
 /// A node that hasn't heard that a table is gone mustn't use what it knows of it.

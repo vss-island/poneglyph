@@ -1,0 +1,436 @@
+# Default rights, foreign keys, system tables and transactions. Compared with Postgres 16, see README.md.
+
+statement ok
+CREATE ROLE r_a LOGIN
+
+statement ok
+CREATE ROLE r_b
+
+statement ok
+CREATE ROLE r_c
+
+statement ok
+GRANT CREATE ON SCHEMA public TO r_a
+
+statement ok
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO r_b
+
+statement ok
+ALTER DEFAULT PRIVILEGES FOR ROLE r_a IN SCHEMA public GRANT SELECT, INSERT ON TABLES TO r_b
+
+statement ok
+ALTER DEFAULT PRIVILEGES FOR ROLE r_a GRANT USAGE ON SEQUENCES TO r_b WITH GRANT OPTION
+
+statement ok
+ALTER DEFAULT PRIVILEGES FOR ROLE r_a REVOKE ALL ON SEQUENCES FROM r_a
+
+statement ok
+ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON FUNCTIONS TO r_b
+
+statement error (0LP01)
+ALTER DEFAULT PRIVILEGES GRANT INSERT ON SEQUENCES TO r_b
+
+statement error (0LP01)
+ALTER DEFAULT PRIVILEGES GRANT INSERT (a) ON TABLES TO r_b
+
+statement error (42704)
+ALTER DEFAULT PRIVILEGES FOR ROLE r_nobody GRANT INSERT ON TABLES TO r_b
+
+query ?
+SELECT defaclrole::regrole, defaclnamespace::regnamespace, defaclobjtype, defaclacl FROM pg_default_acl WHERE defaclobjtype <> 'f' ORDER BY 1::text, 3, 4::text
+----
+r_a - S {r_b=U*/r_a}
+poneglyph public r {r_b=r/poneglyph}
+r_a public r {r_b=ar/r_a}
+
+statement ok
+CREATE TABLE t (a serial, b int)
+
+statement ok
+SET ROLE r_a
+
+statement ok
+CREATE TABLE u (a serial, b int)
+
+statement ok
+CREATE VIEW v AS SELECT * FROM u
+
+query ?
+SELECT relname, relowner::regrole, relacl FROM pg_class WHERE relname IN ('t', 'u', 'v', 't_a_seq', 'u_a_seq') ORDER BY 1
+----
+t poneglyph {poneglyph=arwdDxt/poneglyph,r_b=r/poneglyph}
+t_a_seq poneglyph NULL
+u r_a {r_a=arwdDxt/r_a,r_b=ar/r_a}
+u_a_seq r_a {r_b=U*/r_a}
+v r_a {r_a=arwdDxt/r_a,r_b=ar/r_a}
+
+statement error (42501)
+INSERT INTO u (b) VALUES (1)
+
+statement error (42501)
+ALTER DEFAULT PRIVILEGES FOR ROLE r_b GRANT SELECT ON TABLES TO r_a
+
+statement ok
+ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC
+
+statement ok
+RESET ROLE
+
+statement error (2BP01)
+DROP ROLE r_b
+
+statement ok
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE SELECT ON TABLES FROM r_b
+
+statement ok
+ALTER DEFAULT PRIVILEGES FOR ROLE r_a REVOKE SELECT ON TABLES FROM PUBLIC
+
+query ?
+SELECT defaclrole::regrole, defaclnamespace::regnamespace, defaclobjtype, defaclacl FROM pg_default_acl WHERE defaclobjtype <> 'f' ORDER BY 1::text, 3, 4::text
+----
+r_a - S {r_b=U*/r_a}
+r_a public r {r_b=ar/r_a}
+
+statement ok
+CREATE TABLE p (a int PRIMARY KEY, b int UNIQUE)
+
+statement ok
+GRANT CREATE ON SCHEMA public TO r_c
+
+statement ok
+SET ROLE r_c
+
+statement error (42501)
+CREATE TABLE f (a int REFERENCES p)
+
+statement ok
+CREATE TABLE f (a int)
+
+statement error (42501)
+ALTER TABLE f ADD FOREIGN KEY (a) REFERENCES p
+
+statement error (42501)
+ALTER TABLE f ADD COLUMN b int REFERENCES p (b)
+
+statement ok
+RESET ROLE
+
+statement ok
+GRANT REFERENCES (a) ON p TO r_c
+
+statement ok
+SET ROLE r_c
+
+statement ok
+ALTER TABLE f ADD FOREIGN KEY (a) REFERENCES p
+
+statement error (42501)
+ALTER TABLE f ADD COLUMN b int REFERENCES p (b)
+
+statement error (23503)
+INSERT INTO f VALUES (1)
+
+statement ok
+RESET ROLE
+
+statement ok
+INSERT INTO p VALUES (1, 1)
+
+statement ok
+SET ROLE r_c
+
+statement ok
+INSERT INTO f VALUES (1)
+
+statement error (42501)
+SELECT * FROM p ORDER BY 1
+
+statement error (23503)
+UPDATE f SET a = 2
+
+statement ok
+RESET ROLE
+
+statement error (23503)
+UPDATE p SET a = 3
+
+query ?
+SELECT has_column_privilege('r_c', 'p', 'a', 'REFERENCES'), has_column_privilege('r_c', 'p', 'b', 'REFERENCES'), has_any_column_privilege('r_c', 'p', 'REFERENCES'), has_table_privilege('r_c', 'p', 'REFERENCES'), has_column_privilege('r_c', 'p', 1::int2, 'SELECT')
+----
+t f t f f
+
+query ?
+SELECT has_table_privilege('r_c', 'pg_class', 'SELECT'), has_table_privilege('r_c', 'pg_class', 'INSERT'), has_table_privilege('r_c', 'f', 'SELECT WITH GRANT OPTION'), has_table_privilege('public', 'p', 'SELECT')
+----
+t f t f
+
+query ?
+SELECT has_database_privilege('r_c', current_database(), 'CONNECT'), has_database_privilege('r_c', current_database(), 'CREATE'), has_database_privilege('r_c', current_database(), 'TEMP')
+----
+t f t
+
+statement error (42704)
+SELECT has_table_privilege('r_nobody', 'p', 'SELECT')
+
+statement error (22023)
+SELECT has_table_privilege('r_c', 'p', 'FOO')
+
+query ?
+SELECT has_table_privilege(999999, 'p', 'SELECT'), has_table_privilege('r_c', 999999, 'SELECT')
+----
+f NULL
+
+query ?
+SELECT acldefault('r', 10), acldefault('s', 10), acldefault('n', 10)
+----
+{poneglyph=arwdDxt/poneglyph} {poneglyph=rwU/poneglyph} {poneglyph=UC/poneglyph}
+
+query ?
+SELECT grantor, grantee, table_name, privilege_type, is_grantable, with_hierarchy FROM information_schema.table_privileges WHERE table_schema = 'public' ORDER BY 3, 1, 2, 4
+----
+r_c r_c f DELETE YES NO
+r_c r_c f INSERT YES NO
+r_c r_c f REFERENCES YES NO
+r_c r_c f SELECT YES YES
+r_c r_c f TRIGGER YES NO
+r_c r_c f TRUNCATE YES NO
+r_c r_c f UPDATE YES NO
+poneglyph poneglyph p DELETE YES NO
+poneglyph poneglyph p INSERT YES NO
+poneglyph poneglyph p REFERENCES YES NO
+poneglyph poneglyph p SELECT YES YES
+poneglyph poneglyph p TRIGGER YES NO
+poneglyph poneglyph p TRUNCATE YES NO
+poneglyph poneglyph p UPDATE YES NO
+poneglyph poneglyph t DELETE YES NO
+poneglyph poneglyph t INSERT YES NO
+poneglyph poneglyph t REFERENCES YES NO
+poneglyph poneglyph t SELECT YES YES
+poneglyph poneglyph t TRIGGER YES NO
+poneglyph poneglyph t TRUNCATE YES NO
+poneglyph poneglyph t UPDATE YES NO
+poneglyph r_b t SELECT NO YES
+r_a r_a u DELETE YES NO
+r_a r_a u INSERT YES NO
+r_a r_a u REFERENCES YES NO
+r_a r_a u SELECT YES YES
+r_a r_a u TRIGGER YES NO
+r_a r_a u TRUNCATE YES NO
+r_a r_a u UPDATE YES NO
+r_a r_b u INSERT NO NO
+r_a r_b u SELECT NO YES
+r_a r_a v DELETE YES NO
+r_a r_a v INSERT YES NO
+r_a r_a v REFERENCES YES NO
+r_a r_a v SELECT YES YES
+r_a r_a v TRIGGER YES NO
+r_a r_a v TRUNCATE YES NO
+r_a r_a v UPDATE YES NO
+r_a r_b v INSERT NO NO
+r_a r_b v SELECT NO YES
+
+query ?
+SELECT grantor, grantee, table_name, column_name, privilege_type, is_grantable FROM information_schema.column_privileges WHERE table_schema = 'public' AND table_name IN ('p', 'u') ORDER BY 3, 4, 1, 2, 5
+----
+poneglyph poneglyph p a INSERT YES
+poneglyph poneglyph p a REFERENCES YES
+poneglyph poneglyph p a SELECT YES
+poneglyph poneglyph p a UPDATE YES
+poneglyph r_c p a REFERENCES NO
+poneglyph poneglyph p b INSERT YES
+poneglyph poneglyph p b REFERENCES YES
+poneglyph poneglyph p b SELECT YES
+poneglyph poneglyph p b UPDATE YES
+r_a r_a u a INSERT YES
+r_a r_a u a REFERENCES YES
+r_a r_a u a SELECT YES
+r_a r_a u a UPDATE YES
+r_a r_b u a INSERT NO
+r_a r_b u a SELECT NO
+r_a r_a u b INSERT YES
+r_a r_a u b REFERENCES YES
+r_a r_a u b SELECT YES
+r_a r_a u b UPDATE YES
+r_a r_b u b INSERT NO
+r_a r_b u b SELECT NO
+
+statement ok
+GRANT r_a TO r_b
+
+query ?
+SELECT * FROM information_schema.applicable_roles WHERE grantee LIKE 'r\_%' ORDER BY 1, 2
+----
+r_b r_a NO
+
+query ?
+SELECT tablename, tableowner FROM pg_tables WHERE schemaname = 'public' ORDER BY 1
+----
+f r_c
+p poneglyph
+t poneglyph
+u r_a
+
+query ?
+SELECT viewname, viewowner FROM pg_views WHERE schemaname = 'public' ORDER BY 1
+----
+v r_a
+
+statement ok
+BEGIN
+
+statement ok
+CREATE ROLE r_d
+
+statement ok
+CREATE TABLE d (a int)
+
+statement ok
+GRANT SELECT ON d TO r_d
+
+statement ok
+GRANT r_a TO r_d
+
+statement ok
+INSERT INTO d VALUES (1)
+
+statement ok
+SET LOCAL ROLE r_d
+
+query ?
+SELECT * FROM d ORDER BY 1
+----
+1
+
+statement error (42501)
+INSERT INTO d VALUES (1)
+
+statement ok
+ROLLBACK
+
+query ?
+SELECT current_user
+----
+poneglyph
+
+statement ok
+BEGIN
+
+statement ok
+CREATE ROLE r_d
+
+statement ok
+CREATE TABLE d (a int)
+
+statement ok
+GRANT SELECT ON d TO r_d
+
+statement ok
+GRANT r_a TO r_d
+
+statement ok
+SET ROLE r_d
+
+statement ok
+COMMIT
+
+query ?
+SELECT current_user
+----
+r_d
+
+query ?
+SELECT * FROM d ORDER BY 1
+----
+
+statement ok
+RESET ROLE
+
+query ?
+SELECT relacl FROM pg_class WHERE relname = 'd'
+----
+{poneglyph=arwdDxt/poneglyph,r_d=r/poneglyph}
+
+statement ok
+PREPARE p AS SELECT * FROM d
+
+query ?
+EXECUTE p
+----
+
+statement ok
+SET ROLE r_c
+
+statement error (42501)
+EXECUTE p
+
+statement error (42501)
+EXPLAIN EXECUTE p
+
+statement ok
+PREPARE p2 AS SELECT * FROM d
+
+statement error (42501)
+EXECUTE p2
+
+statement error (42501)
+EXPLAIN (COSTS OFF) SELECT * FROM d WHERE a = 1 AND a = 2
+
+statement error (42501)
+COPY d TO STDOUT
+
+statement error (42501)
+WITH x AS (SELECT * FROM d) SELECT 1 FROM x
+
+statement error (42501)
+WITH x AS (INSERT INTO d VALUES (1) RETURNING a) SELECT * FROM x
+
+statement error (42501)
+DECLARE c CURSOR WITH HOLD FOR SELECT * FROM d
+
+statement error (42501)
+CREATE TABLE dd AS SELECT * FROM d
+
+statement ok
+CREATE VIEW dv AS SELECT * FROM d
+
+statement error (42501)
+SELECT * FROM dv ORDER BY 1
+
+statement error (0A000)
+SELECT set_config('role', 'none', false)
+
+statement ok
+SET role = r_d
+
+statement ok
+SET role TO 'r_a'
+
+statement ok
+RESET role
+
+statement ok
+SET role = none
+
+query ?
+SELECT current_user
+----
+poneglyph
+
+statement ok
+DISCARD ALL
+
+query ?
+SELECT current_user
+----
+poneglyph
+
+query ?
+SELECT session_user
+----
+poneglyph
+
+statement ok
+VACUUM d
+
+statement error (25P01)
+LOCK TABLE d IN ACCESS SHARE MODE

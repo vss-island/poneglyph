@@ -1104,9 +1104,13 @@ pub(super) fn know(db: &Database, own: Option<&OwnRows>, function: CatalogFuncti
     if function.needs_tables() {
         return Known::System(system(db, own));
     }
-    if function == CatalogFunction::CurrentUser {
+    if function.is_user() {
         let numbers = own.and_then(|own| own.numbers.as_ref());
-        return numbers.map_or(Known::Nothing, |numbers| Known::User(numbers.user()));
+        let name = numbers.map(|numbers| match function {
+            CatalogFunction::SessionUser => numbers.session_user(),
+            _ => numbers.actor().name.as_str().into(),
+        });
+        return name.map_or(Known::Nothing, Known::User);
     }
     match own.and_then(|own| own.numbers.clone()) {
         Some(numbers) => {

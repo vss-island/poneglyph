@@ -392,8 +392,7 @@ pub(crate) fn function_name(name: &ObjectName) -> Option<String> {
     }
 }
 
-fn current_user() -> Typed {
-    let function = CatalogFunction::CurrentUser;
+fn name_of_role(function: CatalogFunction) -> Typed {
     Typed::new(
         Expr::Catalog(function, Vec::new(), Known::default()),
         Type::Text,
@@ -643,7 +642,7 @@ impl<'a> Binder<'a> {
                 if name.quote_style.is_none()
                     && name.value.eq_ignore_ascii_case("current_role") =>
             {
-                Ok(current_user())
+                Ok(name_of_role(CatalogFunction::CurrentUser))
             }
             ast::Expr::Identifier(name) => self.bind_column(ast, None, name),
             ast::Expr::CompoundIdentifier(parts) => match parts.as_slice() {
@@ -2225,7 +2224,10 @@ impl<'a> Binder<'a> {
             ("current_schema", 0) => text("public"),
             // Tools ask before they write, because a copy of a Postgres server can't.
             ("pg_is_in_recovery", 0) => Ok(Typed::new(Expr::Const(Value::Bool(false)), Type::Bool)),
-            ("current_user" | "session_user" | "user", 0) => Ok(current_user()),
+            ("current_user" | "current_role" | "user", 0) => {
+                Ok(name_of_role(CatalogFunction::CurrentUser))
+            }
+            ("session_user", 0) => Ok(name_of_role(CatalogFunction::SessionUser)),
             // There are no such locks. Connection pools call this before they use a connection again.
             ("pg_advisory_unlock_all", 0) => text(""),
             (name, _) if set_function(name).is_some() => Err(SqlError::unsupported(format!(
@@ -2439,16 +2441,16 @@ impl<'a> Binder<'a> {
         };
         let mut asked = Vec::new();
         let privilege = Privilege::of_function(name);
+        let current;
         let (call, types, result) = match (name, args.len()) {
             (_, count)
                 if let Some(what) = privilege
                     && let least = 2 + usize::from(what == Privilege::Column)
                     && (count == least || count == least + 1) =>
             {
+                // Without a user, it is about the current one.
                 let has_user = count > least;
-                if has_user {
-                    asked.push(either(0, TEXT));
-                }
+                asked.push(if has_user { either(0, TEXT) } else { TEXT });
                 let object = usize::from(has_user);
                 asked.push(match what {
                     Privilege::Schema => either(object, Type::Named(Named::Schema)),
@@ -2462,11 +2464,7 @@ impl<'a> Binder<'a> {
                     });
                 }
                 asked.push(TEXT);
-                (
-                    Call::Of(F::HasPrivilege(what, has_user)),
-                    &asked[..],
-                    Type::Bool,
-                )
+                (Call::Of(F::HasPrivilege(what)), &asked[..], Type::Bool)
             }
             ("to_regtype", 1) => (Call::Of(F::TypeOrNull), &[TEXT][..], TYPE),
             ("to_regclass", 1) => (Call::Of(F::RelationOrNull), &[TEXT][..], RELATION),
@@ -2562,6 +2560,14 @@ impl<'a> Binder<'a> {
             _ => return Ok(None),
         };
         let mut converted = Vec::new();
+        let args = match privilege {
+            Some(_) if args.len() < types.len() => {
+                let user = name_of_role(CatalogFunction::CurrentUser);
+                current = [&[user], args].concat();
+                &current[..]
+            }
+            _ => args,
+        };
         for (arg, ty) in args.iter().zip(types) {
             // Postgres looks for a table with this name too, such as the result of `pg_get_serial_sequence`.
             if (arg.ty, *ty) == (Some(TEXT), RELATION) {
@@ -3292,12 +3298,14 @@ pub(crate) fn cast(expr: Expr, from: Type, to: Type) -> Expr {
             Named::Relation => CatalogFunction::RelationName,
             Named::Type => CatalogFunction::TypeName,
             Named::Schema => CatalogFunction::SchemaName,
+            Named::Role => CatalogFunction::RoleTitle,
             Named::Function => CatalogFunction::FunctionName,
         }),
         (Type::Text, Type::Named(of)) => Some(match of {
             Named::Relation => CatalogFunction::Relation,
             Named::Type => CatalogFunction::TypeNamed,
             Named::Schema => CatalogFunction::SchemaNamed,
+            Named::Role => CatalogFunction::RoleNamed,
             Named::Function => CatalogFunction::FunctionNamed,
         }),
         _ => None,
@@ -3690,7 +3698,7 @@ pub(crate) fn column_type(ty: &DataType, types: &Types) -> Result<(Type, Limit),
         }
         _ => {
             // Those that Postgres has too.
-            const MISSING: [&str; 27] = [
+            const MISSING: [&str; 26] = [
                 "bit",
                 "box",
                 "cidr",
@@ -3711,7 +3719,6 @@ pub(crate) fn column_type(ty: &DataType, types: &Types) -> Result<(Type, Limit),
                 "polygon",
                 "refcursor",
                 "regprocedure",
-                "regrole",
                 "timetz",
                 "tsquery",
                 "tsrange",

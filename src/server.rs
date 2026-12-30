@@ -10,6 +10,7 @@ use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 use std::thread::available_parallelism;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::{BufMut, BytesMut};
@@ -119,7 +120,7 @@ pub fn serve_with(
                 Err(e) => {
                     // Such as too many open files. Others may close theirs in a moment.
                     eprintln!("can't accept a connection: {e}");
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 }
             };
@@ -142,8 +143,26 @@ pub fn serve_with(
         tokio::select! {
             result = accept => result,
             () = stop => Ok(()),
+            never = hear_of_changes(&database, &shared[0]) => never,
         }
     })
+}
+
+/// How often a node asks for new tables and rights. A statement that fails because of an old one asks itself, but one
+/// that a `REVOKE` on another node should stop would go on.
+const ASK_EVERY: Duration = Duration::from_secs(1);
+
+async fn hear_of_changes<T>(database: &Arc<Database>, thread: &Thread) -> T {
+    if !database.has_other_nodes() {
+        return std::future::pending().await;
+    }
+    loop {
+        tokio::time::sleep(ASK_EVERY).await;
+        let database = database.clone();
+        // If the shard with the list is away, the next time may be better.
+        let ask = move || _ = database.hear_of_changes();
+        let _ = thread.runtime.spawn_blocking(ask).await;
+    }
 }
 
 /// A thread that serves the same clients until they leave, or a single one.
@@ -578,6 +597,8 @@ impl StartupHandler for Connection {
                 _ => return Err(too_early()),
             };
             if let Some(user) = user {
+                let is_allowed = self.database.check_may_connect(&user);
+                is_allowed.map_err(|e| fatal(&e.code, e.message, e.hint.as_deref()))?;
                 let mut session = self.session.lock().await;
                 session.set_user(&user);
                 // Such as `application_name`. Some clients also ask for what can't be changed here, and work without.
@@ -594,7 +615,7 @@ impl StartupHandler for Connection {
                 drop(session);
                 self.database
                     .clients
-                    .enter(number, key_bytes(&key), self.client.clone());
+                    .enter(number, key_bytes(&key), &user, self.client.clone());
                 client.set_pid_and_secret_key(number, key);
                 let mut parameters = DefaultServerParameterProvider::default();
                 parameters.server_version = SERVER_VERSION.into();

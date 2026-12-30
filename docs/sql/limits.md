@@ -56,7 +56,7 @@ that others replace or delete meanwhile, up to a fixed amount. If it is too much
 
 ## Security
 
-- Every user can do everything. There is no `GRANT`, and there are no roles that others are members of.
+- As long as no user has a password, everybody on the same machine can connect as any user, so [rights](roles.md) don't limit anybody.
 - A certificate for TLS is only read when the server starts, and clients can't use one instead of a password.
 - Somebody without a password can't read or change anything, but can make the server hold a large message for up to a minute. So let only
   networks that you know reach the port, for example with a firewall.

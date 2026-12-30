@@ -12,8 +12,8 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
+use super::about::About;
 use super::catalog::{Column, encode_row};
-use super::comments::Comments;
 use super::error::{SqlError, code};
 use super::value::{Type, Value};
 use crate::numbers::TableNumber;
@@ -410,7 +410,7 @@ pub(crate) struct Types(BTreeMap<String, Made>);
 pub(crate) struct Made {
     pub entry: (TableNumber, Version),
     pub ty: Enum,
-    pub comments: Arc<Comments>,
+    pub about: Arc<About>,
 }
 
 impl Types {
@@ -429,7 +429,7 @@ impl Types {
                 types.insert(Made {
                     entry: (TableNumber::new(0), 0),
                     ty,
-                    comments: Arc::default(),
+                    about: Arc::default(),
                 });
             }
         }

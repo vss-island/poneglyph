@@ -8,6 +8,7 @@ use crate::sql::catalog::{Catalog, Column, Pending, Table};
 use crate::sql::enums::{self, Definition, Enum, Id, label_exists, no_type, type_exists};
 use crate::sql::error::{SqlError, code};
 use crate::sql::plan::{TypeChange, TypePlan, check_view};
+use crate::sql::rights::Kind;
 use crate::sql::system::type_named;
 use crate::sql::view::NewView;
 
@@ -46,7 +47,10 @@ impl Open {
         let id = ids.find(is_free).expect("it doesn't end");
         let new = Definition::new(id, name, labels)?;
         self.writes.must_be_new.insert(self.writes.len());
-        self.make(db, Source::Type(name.into()), new.encode(), Vec::new())?;
+        self.check_may_make(&catalog)?;
+        let about = self.first_about(&catalog, Kind::Type);
+        let new = about.encode(new.encode());
+        self.make(db, Source::Type(name.into()), new, Vec::new())?;
         Ok(true)
     }
 
@@ -59,6 +63,8 @@ impl Open {
     ) -> Result<bool, SqlError> {
         let catalog = self.own.catalog(db);
         let made = catalog.types.get(name).ok_or_else(|| no_type(name))?;
+        let access = &made.about.access;
+        self.actor().check_owner(access, "type", name)?;
         let old = made.ty.definition();
         let new = match change {
             TypeChange::Name(new) => {
@@ -80,7 +86,7 @@ impl Open {
             }
             TypeChange::RenameLabel { from, to } => old.with_name(from, to)?,
         };
-        let definition = made.comments.encode(new.encode());
+        let definition = made.about.encode(new.encode());
         let entry = (enums::entry_name(&new.name), definition);
         let new = new.share();
         let mut pending = Pending::default();
@@ -128,6 +134,8 @@ impl Open {
                     false => return Err(no_type(name)),
                 }
             };
+            let access = &made.about.access;
+            self.actor().check_owner(access, "type", name)?;
             for table in catalog.all_tables() {
                 let mut columns = table.columns.iter().filter(|column| !column.is_dropped());
                 if let Some(column) = columns.find(|c| c.ty.enumeration() == Some(made.ty)) {

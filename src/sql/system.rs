@@ -5,6 +5,8 @@
 //! What Poneglyph doesn't have, such as triggers, has a table without rows.
 
 mod functions;
+mod information;
+mod roles;
 mod shown;
 mod tables;
 
@@ -16,16 +18,18 @@ use sqlparser::ast::Expr;
 pub(crate) use functions::{CatalogFunction, Known, Privilege, split_names};
 
 use super::USER;
+use super::about::Part;
 use super::catalog::{
-    Catalog, Check, Column, DATABASE_NAME, DROPPED, Default, Deferral, Limit, Numbered, Reference,
-    Table, UniqueKind,
+    Action, Catalog, Check, Column, DATABASE_NAME, DROPPED, Default, Deferral, Limit, Numbered,
+    Reference, Table, UniqueKind,
 };
-use super::comments::Part;
 use super::enums::{Enum, Types};
 use super::float::Real;
 use super::plan::parse_expression;
+use super::rights::Common;
 use super::sequence::{Owner, Sequence};
 use super::settings::{Settings, is_fixed};
+use super::user::Users;
 use super::value::{Type, Value};
 use super::view::View;
 use crate::numbers::TableNumber;
@@ -50,44 +54,11 @@ struct Definition {
     columns: &'static str,
 }
 
-/// They have no fixed oids in Postgres.
-const INFORMATION_SCHEMA: [Definition; 3] = [
-    Definition {
-        name: "tables",
-        oid: 13_001,
-        is_view: true,
-        columns: "table_catalog text, table_schema text, table_name text, table_type text",
-    },
-    Definition {
-        name: "columns",
-        oid: 13_002,
-        is_view: true,
-        columns: "table_catalog text, table_schema text, table_name text, column_name text, \
-                  ordinal_position int4, column_default? text, is_nullable text, data_type text, \
-                  character_maximum_length? int4, character_octet_length? int4, numeric_precision? int4, \
-                  numeric_precision_radix? int4, numeric_scale? int4, datetime_precision? int4, \
-                  interval_type? text, interval_precision? int4, character_set_catalog? text, \
-                  character_set_schema? text, character_set_name? text, collation_catalog? text, \
-                  collation_schema? text, collation_name? text, domain_catalog? text, domain_schema? text, \
-                  domain_name? text, udt_catalog text, udt_schema text, udt_name text, scope_catalog? text, \
-                  scope_schema? text, scope_name? text, maximum_cardinality? int4, dtd_identifier text, \
-                  is_self_referencing text, is_identity text, identity_generation? text, identity_start? text, identity_increment? text, \
-                  identity_maximum? text, identity_minimum? text, identity_cycle text, \
-                  is_generated text, generation_expression? text, is_updatable text",
-    },
-    Definition {
-        name: "views",
-        oid: 13_003,
-        is_view: true,
-        columns: "table_catalog? text, table_schema? text, table_name? text, view_definition? text, \
-                  check_option? text, is_updatable? text, is_insertable_into? text, \
-                  is_trigger_updatable? text, is_trigger_deletable? text, is_trigger_insertable_into? text",
-    },
-];
-
 static TABLES: LazyLock<Vec<Arc<SchemaTable>>> = LazyLock::new(|| {
     let system = tables::DEFINITIONS.iter().map(|d| ("pg_catalog", d));
-    let information = INFORMATION_SCHEMA.iter().map(|d| ("information_schema", d));
+    let information = information::DEFINITIONS
+        .iter()
+        .map(|d| ("information_schema", d));
     let all = system.chain(information);
     all.map(|(schema, d)| Arc::new(SchemaTable::new(schema, d)))
         .collect()
@@ -233,6 +204,7 @@ const TYPES: &[TypeRow] = &[
     type_row((2206, 2211), ("regtype", "regtype"), 4, "N", "i"),
     type_row((2950, 2951), ("uuid", "uuid"), 16, "U", "c"),
     type_row((4089, 4090), ("regnamespace", "regnamespace"), 4, "N", "i"),
+    type_row((4096, 4097), ("regrole", "regrole"), 4, "N", "i"),
 ];
 
 /// The same for one that somebody has made.
@@ -263,8 +235,6 @@ const SCHEMAS: [(i64, &str); 3] = [
 
 /// Of the only user.
 const OWNER: i64 = 10;
-/// Of the schema `public`: the role that whoever owns the database has.
-const OWNER_OF_PUBLIC: i64 = 6171;
 /// Of the only database.
 const DATABASE: i64 = 5;
 /// The ways in which tables and indexes are stored.
@@ -290,6 +260,14 @@ pub(crate) fn number_of(oid: i64) -> Option<TableNumber> {
 /// The oid of the index of a primary key. It exists only in these tables, because the rows themselves have that order.
 fn oid_of_key(table: &Table) -> i64 {
     oid_of(table.number) + 1
+}
+
+/// The oid of the index that a foreign key to this table looks into.
+fn index_referred(reference: &Reference, table: &Arc<Table>) -> i64 {
+    match reference.target(table) {
+        Some(target) if reference.to.is_some() => oid_of(target.number),
+        _ => oid_of_key(table),
+    }
 }
 
 /// The oid of the rule that makes a view.
@@ -321,8 +299,9 @@ pub(crate) struct System {
     /// The names of the tables that foreign keys refer to.
     referred: HashSet<String>,
     types: Types,
-    /// The names of all users by their oids.
-    users: BTreeMap<i64, String>,
+    users: Users,
+    /// The rights that belong to nothing else.
+    common: Common,
     /// Whether names in `public` are shown with the schema.
     with_schemas: bool,
     /// By the kind of what they are on, its oid and the number of the column, or 0.
@@ -434,14 +413,14 @@ fn comments(
 ) -> BTreeMap<(Kind, i64, usize), String> {
     let mut comments = BTreeMap::new();
     let part = |table: &Table, part: Part, name: &str| {
-        let parts = &table.comments.parts;
+        let parts = &table.about.parts;
         parts.get(&(part, name.into())).cloned()
     };
     for (oid, listed) in relations {
         let on = match listed {
-            Listed::Table(table) => &table.comments,
-            Listed::View(view) => &view.new.comments,
-            Listed::Sequence(sequence) => &sequence.comments,
+            Listed::Table(table) => &table.about,
+            Listed::View(view) => &view.new.about,
+            Listed::Sequence(sequence) => &sequence.about,
             Listed::Index(index) => {
                 let text = part(&index.table, Part::Index, &index.name);
                 comments.extend(text.map(|text| ((Kind::Relation, *oid, 0), text)));
@@ -467,7 +446,7 @@ fn comments(
     }
     for made in types.all() {
         let oid = made.ty.id().oid().into();
-        let whole = made.comments.whole.clone();
+        let whole = made.about.whole.clone();
         comments.extend(whole.map(|text| ((Kind::Type, oid, 0), text)));
     }
     comments
@@ -545,12 +524,6 @@ impl System {
     }
 
     pub fn new(catalog: &Catalog, with_schemas: bool) -> Self {
-        let others = catalog.users.others();
-        let mut users: BTreeMap<_, _> = others
-            .map(|(name, user)| (oid_of(user.number), name.to_string()))
-            .collect();
-        users.insert(OWNER, USER.into());
-        users.insert(OWNER_OF_PUBLIC, "pg_database_owner".into());
         let mut relations = BTreeMap::new();
         let mut constraints = BTreeMap::new();
         for table in TABLES.iter() {
@@ -640,7 +613,8 @@ impl System {
             constraints,
             referred,
             types: catalog.types.clone(),
-            users,
+            users: catalog.users.clone(),
+            common: catalog.common.clone(),
         }
     }
 
@@ -701,9 +675,7 @@ impl System {
     /// All rows of such a table.
     pub fn rows(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
         match (table.schema, table.name) {
-            ("information_schema", "tables") => self.information_tables(table),
-            ("information_schema", "views") => self.information_views(table),
-            ("information_schema", _) => self.information_columns(table),
+            ("information_schema", _) => self.information(table),
             (_, "pg_class") => self.classes(table),
             (_, "pg_attribute") => self.attributes(table),
             (_, "pg_index") => self.index_rows(table),
@@ -716,7 +688,7 @@ impl System {
             (_, "pg_sequences") => self.sequences_view(table),
             (_, "pg_description") => self.descriptions(table),
             (_, "pg_depend") => self.dependencies(table),
-            (_, "pg_type") => type_rows(table, &self.types),
+            (_, "pg_type") => type_rows(table, self),
             (_, "pg_rewrite") => self.rules(table),
             (_, "pg_enum") => label_rows(table, &self.types),
             (_, "pg_namespace") => {
@@ -727,19 +699,14 @@ impl System {
                         (
                             "nspowner",
                             Value::Int(match oid {
-                                PUBLIC => OWNER_OF_PUBLIC,
+                                PUBLIC => self.common.schema.owner.oid(),
                                 _ => OWNER,
                             }),
                         ),
                         (
                             "nspacl",
                             match oid {
-                                PUBLIC => {
-                                    let owner = "pg_database_owner";
-                                    let all =
-                                        [format!("{owner}=UC/{owner}"), format!("=U/{owner}")];
-                                    Value::Array(all.map(Value::Text).into_iter().collect())
-                                }
+                                PUBLIC => self.acl(self.common.schema.acl.as_ref()),
                                 _ => Value::Null,
                             },
                         ),
@@ -797,7 +764,8 @@ impl System {
             (_, "pg_database") => vec![table.row([
                 ("oid", Value::Int(DATABASE)),
                 ("datname", text(DATABASE_NAME)),
-                ("datdba", Value::Int(OWNER)),
+                ("datdba", Value::Int(self.common.database.owner.oid())),
+                ("datacl", self.acl(self.common.database.acl.as_ref())),
                 ("encoding", Value::Int(functions::UTF8)),
                 ("datlocprovider", text("c")),
                 ("datallowconn", Value::Bool(true)),
@@ -806,43 +774,7 @@ impl System {
                 ("datcollate", text("C")),
                 ("datctype", text("C.UTF-8")),
             ])],
-            (_, "pg_roles") => {
-                let rows = self.users.iter().map(|(oid, name)| {
-                    // Nobody can be the owner of `public`, it is only a name.
-                    let is_user = *oid != OWNER_OF_PUBLIC;
-                    table.row([
-                        ("oid", Value::Int(*oid)),
-                        ("rolname", text(name)),
-                        ("rolsuper", Value::Bool(is_user)),
-                        ("rolinherit", Value::Bool(true)),
-                        ("rolcreaterole", Value::Bool(is_user)),
-                        ("rolcreatedb", Value::Bool(false)),
-                        ("rolcanlogin", Value::Bool(is_user)),
-                        ("rolreplication", Value::Bool(false)),
-                        ("rolconnlimit", Value::Int(-1)),
-                        ("rolpassword", text("********")),
-                        ("rolbypassrls", Value::Bool(is_user)),
-                    ])
-                });
-                rows.collect()
-            }
-            (_, "pg_user") => {
-                let users = self.users.iter();
-                let rows = users.filter(|(oid, _)| **oid != OWNER_OF_PUBLIC);
-                let rows = rows.map(|(oid, name)| {
-                    table.row([
-                        ("usename", text(name)),
-                        ("usesysid", Value::Int(*oid)),
-                        ("usecreatedb", Value::Bool(false)),
-                        ("usesuper", Value::Bool(true)),
-                        ("userepl", Value::Bool(false)),
-                        ("usebypassrls", Value::Bool(true)),
-                        ("passwd", text("********")),
-                    ])
-                });
-                rows.collect()
-            }
-            _ => Vec::new(),
+            _ => self.role_rows(table).unwrap_or_default(),
         }
     }
 
@@ -868,134 +800,11 @@ impl System {
             table.row([
                 ("schemaname", text("public")),
                 ("viewname", text(&view.name)),
-                ("viewowner", text(USER)),
+                ("viewowner", text(&self.owner_name(&view.new.about.access))),
                 ("definition", text(&self.definition(view))),
             ])
         });
         rows.collect()
-    }
-
-    fn information_views(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
-        let rows = self.views().map(|view| {
-            table.row([
-                ("table_catalog", text(DATABASE_NAME)),
-                ("table_schema", text("public")),
-                ("table_name", text(&view.name)),
-                ("view_definition", text(&self.definition(view))),
-                ("check_option", text("NONE")),
-                ("is_updatable", text("NO")),
-                ("is_insertable_into", text("NO")),
-                ("is_trigger_updatable", text("NO")),
-                ("is_trigger_deletable", text("NO")),
-                ("is_trigger_insertable_into", text("NO")),
-            ])
-        });
-        rows.collect()
-    }
-
-    fn information_tables(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
-        let rows = self.tables_by_name().into_iter().map(|listed| {
-            table.row([
-                ("table_catalog", text(DATABASE_NAME)),
-                ("table_schema", text("public")),
-                ("table_name", text(listed.name())),
-                (
-                    "table_type",
-                    text(match listed {
-                        Listed::View(_) => "VIEW",
-                        _ => "BASE TABLE",
-                    }),
-                ),
-            ])
-        });
-        rows.collect()
-    }
-
-    fn information_columns(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
-        let mut rows = Vec::new();
-        for listed in self.tables_by_name() {
-            let (name, columns, of) = match listed {
-                Listed::Table(of) => (&of.name, &of.columns, Some(of)),
-                Listed::View(view) => (&view.name, &view.new.columns, None),
-                _ => continue,
-            };
-            let columns = columns.iter().enumerate();
-            for (index, column) in columns.filter(|(_, column)| !column.is_dropped()) {
-                let nullable = if column.never_null() { "NO" } else { "YES" };
-                let mut row = table.row([
-                    ("table_catalog", text(DATABASE_NAME)),
-                    ("table_schema", text("public")),
-                    ("table_name", text(name)),
-                    ("column_name", text(&column.name)),
-                    ("ordinal_position", number(index + 1)),
-                    ("is_nullable", text(nullable)),
-                    (
-                        "data_type",
-                        text(match column.ty.element() {
-                            Some(_) => "ARRAY",
-                            None if column.ty.enumeration().is_some() => "USER-DEFINED",
-                            None => type_of(column).title,
-                        }),
-                    ),
-                    (
-                        "udt_name",
-                        text(&match column.ty.element() {
-                            Some(_) => format!("_{}", type_of(column).name),
-                            None => type_of(column).name.into(),
-                        }),
-                    ),
-                    ("udt_catalog", text(DATABASE_NAME)),
-                    (
-                        "udt_schema",
-                        text(match column.ty.enumeration() {
-                            Some(_) => "public",
-                            None => "pg_catalog",
-                        }),
-                    ),
-                    ("dtd_identifier", text(&(index + 1).to_string())),
-                    ("is_self_referencing", text("NO")),
-                    ("is_identity", text("NO")),
-                    ("identity_cycle", text("NO")),
-                    ("is_generated", text("NEVER")),
-                    (
-                        "is_updatable",
-                        text(if of.is_some() { "YES" } else { "NO" }),
-                    ),
-                ]);
-                for (name, value) in sizes(column) {
-                    table.set(&mut row, name, Value::Int(value));
-                }
-                let Some(of) = of else {
-                    rows.push(row);
-                    continue;
-                };
-                let sequence = of.sequence_of(index);
-                if let (Some(kind), Some(sequence)) = (column.identity(), sequence) {
-                    let (min, max) = sequence.options.bounds(sequence.ty);
-                    let (start, increment) = (sequence.options.start, sequence.options.increment);
-                    let kind = match kind {
-                        Numbered::Always => "ALWAYS",
-                        _ => "BY DEFAULT",
-                    };
-                    let numbers = [start, increment, max, min].map(|n| text(&n.to_string()));
-                    let [start, increment, max, min] = numbers;
-                    table.set(&mut row, "is_identity", text("YES"));
-                    table.set(&mut row, "identity_generation", text(kind));
-                    table.set(&mut row, "identity_start", start);
-                    table.set(&mut row, "identity_increment", increment);
-                    table.set(&mut row, "identity_maximum", max);
-                    table.set(&mut row, "identity_minimum", min);
-                    if sequence.options.cycles {
-                        table.set(&mut row, "identity_cycle", text("YES"));
-                    }
-                } else if let Some(default) = &column.default {
-                    let sql = self.default_sql(of, index, default);
-                    table.set(&mut row, "column_default", text(&sql));
-                }
-                rows.push(row);
-            }
-        }
-        rows
     }
 
     fn classes(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
@@ -1012,7 +821,14 @@ impl System {
                 ("oid", Value::Int(*oid)),
                 ("relname", text(listed.name())),
                 ("relnamespace", Value::Int(listed.schema())),
-                ("relowner", Value::Int(OWNER)),
+                ("relowner", listed.owner()),
+                (
+                    "relacl",
+                    match listed {
+                        Listed::Index(_) => Value::Null,
+                        _ => self.acl(listed.access().and_then(|access| access.acl.as_ref())),
+                    },
+                ),
                 ("relam", Value::Int(method)),
                 (
                     "relfilenode",
@@ -1076,8 +892,11 @@ impl System {
                 let is_array = matches!(column.ty, Type::Array(_));
                 let identity = column.identity().filter(|_| !is_index);
                 let has_default = !is_index && column.default.is_some() && identity.is_none();
+                let acl = listed.access().filter(|_| !is_index);
+                let acl = acl.and_then(|access| access.columns.get(&index));
                 rows.push(table.row([
                     ("attrelid", Value::Int(*oid)),
+                    ("attacl", self.acl(acl)),
                     ("attname", text(name)),
                     (
                         "atttypid",
@@ -1182,10 +1001,7 @@ impl System {
                     let (other, key) = self.table(&reference.table)?;
                     let columns = &reference.columns;
                     let referred = reference.referred_columns(key);
-                    let index = match reference.target(key) {
-                        Some(target) if reference.to.is_some() => oid_of(target.number),
-                        _ => oid_of_key(key),
-                    };
+                    let index = index_referred(reference, key);
                     let mut row =
                         common(of, &reference.name, "f", columns, reference.is_valid, index);
                     table.set(&mut row, "confrelid", Value::Int(other));
@@ -1230,7 +1046,13 @@ impl System {
             table.row([
                 ("schemaname", text(schema_name(listed.schema()))),
                 ("tablename", text(listed.name())),
-                ("tableowner", text(USER)),
+                (
+                    "tableowner",
+                    text(&match listed.access() {
+                        Some(access) => self.owner_name(access),
+                        None => USER.into(),
+                    }),
+                ),
                 ("hasindexes", Value::Bool(has_indexes(listed))),
                 ("hasrules", Value::Bool(false)),
                 ("hastriggers", Value::Bool(self.has_references(listed))),
@@ -1276,7 +1098,10 @@ impl System {
             table.row([
                 ("schemaname", text("public")),
                 ("sequencename", text(&sequence.name)),
-                ("sequenceowner", text(USER)),
+                (
+                    "sequenceowner",
+                    text(&self.owner_name(&sequence.about.access)),
+                ),
                 ("data_type", text(sequence.ty.name())),
                 ("start_value", Value::Int(sequence.options.start)),
                 ("min_value", Value::Int(min)),
@@ -1422,10 +1247,12 @@ fn label_rows(table: &SchemaTable, types: &Types) -> Vec<Vec<Value>> {
     rows
 }
 
-fn type_rows(table: &SchemaTable, types: &Types) -> Vec<Vec<Value>> {
+fn type_rows(table: &SchemaTable, system: &System) -> Vec<Vec<Value>> {
     let mut rows = Vec::new();
-    let made = types.all().map(|made| row_of_enum(made.ty));
-    for ty in TYPES.iter().copied().chain(made) {
+    let known = TYPES.iter().map(|ty| (*ty, None));
+    let made = system.types.all();
+    let made = made.map(|made| (row_of_enum(made.ty), Some(&made.about.access)));
+    for (ty, access) in known.chain(made) {
         let ty = &ty;
         let is_enum = ty.category == "E";
         let of_both = |oid, name: &str, len, category, element, array| {
@@ -1437,7 +1264,17 @@ fn type_rows(table: &SchemaTable, types: &Types) -> Vec<Vec<Value>> {
                     "typnamespace",
                     Value::Int(if is_enum { PUBLIC } else { PG_CATALOG }),
                 ),
-                ("typowner", Value::Int(OWNER)),
+                (
+                    "typowner",
+                    Value::Int(access.map_or(OWNER, |access| access.owner.oid())),
+                ),
+                (
+                    "typacl",
+                    match access {
+                        Some(access) if !is_array => system.acl(access.acl.as_ref()),
+                        _ => Value::Null,
+                    },
+                ),
                 ("typlen", Value::Int(len)),
                 ("typbyval", Value::Bool(!is_array && is_by_value(ty))),
                 (

@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 use crate::sql::catalog::Reference;
+use crate::sql::rights::Common;
 use crate::types::RowRange;
 
 /// A number for a catalog that only this transaction has.
@@ -48,6 +49,7 @@ impl Open {
             | Source::Sequence(name)
             | Source::View(name) => name.as_str().into(),
             Source::User(name) => user::entry_name(name),
+            Source::Common => Common::ENTRY.into(),
             Source::Type(name) => enums::entry_name(name),
             _ => unreachable!("nothing else is made"),
         };
@@ -103,6 +105,7 @@ impl Open {
             Source::Sequence(_) => Source::Sequence(name.to_string()),
             Source::View(_) => Source::View(name.to_string()),
             Source::User(_) => Source::User(user::name_in(&name).into()),
+            Source::Common => Source::Common,
             Source::Type(_) => Source::Type(enums::name_in(&name).into()),
             _ => Source::Index(name.to_string()),
         };
@@ -228,7 +231,10 @@ impl Open {
             Key::Row(key) => catalog.place_among_new(key.table).is_some(),
             _ => false,
         };
-        if !self.writes.writes.iter().any(is_new) {
+        // Other entries know a role by its number.
+        let has_role = self.writes.len() > 1
+            && (self.sources.iter()).any(|source| matches!(source, Source::User(_)));
+        if !has_role && !self.writes.writes.iter().any(is_new) {
             // A table that was dropped again has only kept a number for the later ones.
             self.retain_writes(|_, write| {
                 !matches!(write, Write::CreateTable { definition, .. } if definition.is_empty())

@@ -7,7 +7,7 @@ use std::time::Duration;
 use super::error::{SqlError, code};
 
 /// Settings with the value that they have at first. For most, this is the only one.
-const SETTINGS: [(&str, &str); 30] = [
+const SETTINGS: [(&str, &str); 33] = [
     ("client_encoding", "UTF8"),
     ("server_encoding", "UTF8"),
     ("datestyle", "ISO, MDY"),
@@ -40,8 +40,23 @@ const SETTINGS: [(&str, &str); 30] = [
     // psql asks before it makes a text of a new password.
     ("password_encryption", "scram-sha-256"),
     ("server_version_num", "160000"),
+    // These are about who the client is, see `is_role`.
+    (ROLE, "none"),
+    (SESSION_USER, ""),
+    (IS_SUPERUSER, "on"),
     ("server_version", crate::sql::SERVER_VERSION),
 ];
+
+/// Whom the statements run for, if that isn't the one who has connected.
+pub(crate) const ROLE: &str = "role";
+/// Who has connected, or what `SET SESSION AUTHORIZATION` says.
+pub(crate) const SESSION_USER: &str = "session_authorization";
+pub(crate) const IS_SUPERUSER: &str = "is_superuser";
+
+/// Whether only `SET ROLE` and `SET SESSION AUTHORIZATION` can change it, which look whether that is allowed.
+pub(crate) fn is_role(name: &str) -> bool {
+    [ROLE, SESSION_USER, IS_SUPERUSER].contains(&name)
+}
 
 /// Whether a `COPY` commits what it has read from time to time, if it isn't in a transaction.
 pub(crate) const COPY_IN_PARTS: &str = "poneglyph.copy_in_parts";
@@ -78,7 +93,7 @@ pub(crate) fn is_fixed(name: &str) -> bool {
         "transaction_isolation",
         "default_transaction_isolation",
     ];
-    setting(name).is_some() && !has_words.contains(&name) && !is_kept(name)
+    setting(name).is_some() && !is_role(name) && !has_words.contains(&name) && !is_kept(name)
 }
 
 pub(crate) fn late_isolation() -> SqlError {
@@ -240,6 +255,14 @@ pub(crate) fn checked(name: &str, given: Option<&str>) -> Result<Option<String>,
         };
     };
     let value = given.to_lowercase();
+    if name == IS_SUPERUSER {
+        let message = format!("parameter \"{name}\" cannot be changed");
+        return Err(SqlError::new(code::NOT_POSSIBLE_NOW, message));
+    }
+    if is_role(name) {
+        let what = format!("{name} in this place");
+        return Err(SqlError::unsupported(what).hint("Use SET ROLE."));
+    }
     if is_own(name) {
         return Ok(Some(given.into()));
     }

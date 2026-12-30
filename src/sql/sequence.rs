@@ -15,13 +15,15 @@ use std::time::{Duration, Instant};
 
 use tokio::task::block_in_place;
 
+use super::about::About;
+use super::actor::Actor;
 use super::catalog::{Catalog, Column, Table, encode_row, from_stored, to_stored};
 use super::change::OwnRows;
-use super::comments::Comments;
 use super::error::{SqlError, code};
 use super::interrupt::{self, Reason};
 use super::plan::{FIRST_ISOLATION, ISOLATION};
-use super::settings::{Settings, checked, late_isolation, no_setting};
+use super::rights::{Kind, Rights, Role};
+use super::settings::{IS_SUPERUSER, SESSION_USER, Settings, checked, late_isolation, no_setting};
 use super::system::{CatalogFunction, SchemaTable, number_of, oid_of};
 use super::value::{Type, Value};
 use super::{Database, USER, read_error, select};
@@ -56,7 +58,7 @@ pub(crate) struct Sequence {
     pub is_of_column: bool,
     pub ty: Type,
     pub options: Options,
-    pub comments: Arc<Comments>,
+    pub about: Arc<About>,
     /// Its row, see [`State`].
     rows: Arc<Table>,
 }
@@ -144,7 +146,7 @@ impl Sequence {
             references: Vec::new(),
             indexes: Vec::new(),
             sequences: Vec::new(),
-            comments: Arc::default(),
+            about: Arc::default(),
         };
         Self {
             number,
@@ -155,7 +157,7 @@ impl Sequence {
             is_of_column: new.ty.is_none(),
             ty,
             options: new.options,
-            comments: new.comments,
+            about: new.about,
             rows: Arc::new(rows),
         }
     }
@@ -416,6 +418,8 @@ impl Database {
 /// What a connection knows about sequences, and who it is.
 pub(crate) struct Numbers {
     user: OnceLock<Arc<str>>,
+    /// Whom the statement runs for.
+    actor: Mutex<Arc<Actor>>,
     db: Arc<Database>,
     session: Mutex<OfSession>,
     /// Whether the transaction may only read.
@@ -517,6 +521,7 @@ impl Numbers {
     pub fn new(db: Arc<Database>) -> Self {
         Self {
             user: OnceLock::new(),
+            actor: Mutex::new(Actor::first().into()),
             db,
             session: Mutex::default(),
             is_read_only: AtomicBool::new(false),
@@ -604,11 +609,23 @@ impl Numbers {
         std::mem::take(&mut lock(&self.settings).changes)
     }
 
+    /// One of the settings that only show who the client is.
+    pub fn shown_role(&self, name: &str) -> String {
+        match name {
+            SESSION_USER => self.session_user().to_string(),
+            _ if self.actor().is_superuser() => "on".into(),
+            _ => "off".into(),
+        }
+    }
+
     fn call_setting(&self, args: &[Value]) -> Result<Value, SqlError> {
         let [Value::Text(name), rest @ ..] = args else {
             return Err(SqlError::new("22004", "SET requires parameter name"));
         };
         let name = name.to_lowercase();
+        if [SESSION_USER, IS_SUPERUSER].contains(&name.as_str()) && rest.len() < 2 {
+            return Ok(Value::Text(self.shown_role(&name)));
+        }
         let mut shown = lock(&self.settings);
         if let [value, is_local] = rest {
             let value = match value {
@@ -661,8 +678,26 @@ impl Numbers {
         let _ = self.user.set(name.into());
     }
 
+    /// The one that has connected, whatever `SET ROLE` says.
     pub fn user(&self) -> Arc<str> {
         self.user.get().cloned().unwrap_or_else(|| USER.into())
+    }
+
+    /// The same, but `SET SESSION AUTHORIZATION` counts.
+    pub fn session_user(&self) -> Arc<str> {
+        let shown = lock(&self.settings);
+        match shown.settings.get_set(SESSION_USER) {
+            Some(name) => name.into(),
+            None => self.user(),
+        }
+    }
+
+    pub fn actor(&self) -> Arc<Actor> {
+        lock(&self.actor).clone()
+    }
+
+    pub fn set_actor(&self, actor: Arc<Actor>) {
+        *lock(&self.actor) = actor;
     }
 
     pub fn set_read_only(&self, is_read_only: bool) {
@@ -756,6 +791,20 @@ impl Numbers {
                     CatalogFunction::Cancel => Reason::Canceled,
                     _ => Reason::Terminated,
                 };
+                if let Some(user) = self.db.clients.user_of(*number) {
+                    let (actor, users) = (self.actor(), &catalog.users);
+                    let role = users.role(&user).unwrap_or(Role::NOBODY);
+                    let may = actor.is_superuser()
+                        || actor.roles.contains(&role) && !users.is_superuser(role);
+                    if !may {
+                        let what = match function {
+                            CatalogFunction::Cancel => "cancel query",
+                            _ => "terminate process",
+                        };
+                        let message = format!("permission denied to {what}");
+                        return Err(SqlError::new(code::DENIED, message));
+                    }
+                }
                 return Ok(Value::Bool(self.db.clients.interrupt(*number, reason)));
             }
             _ => {}
@@ -771,6 +820,17 @@ impl Numbers {
         };
         let sequence = self.sequence(oid, catalog)?;
         let number = sequence.number;
+        let rights = match function {
+            CatalogFunction::NextNumber => Rights::USAGE.and(Rights::UPDATE),
+            CatalogFunction::SetNumber => Rights::UPDATE,
+            _ => Rights::USAGE.and(Rights::SELECT),
+        };
+        // An identity column takes its numbers for whoever may insert rows.
+        if args != [Value::Bool(true)] {
+            let (access, name) = (&sequence.about.access, &sequence.name);
+            let actor = self.actor();
+            actor.check(access, Kind::Sequence, rights, "sequence", name)?;
+        }
         let what = match function {
             CatalogFunction::NextNumber => "nextval()",
             CatalogFunction::SetNumber => "setval()",
@@ -868,7 +928,7 @@ pub(crate) struct NewSequence {
     /// `None` for that of the column that it is made for, see [`Sequence::is_of_column`].
     pub ty: Option<Type>,
     pub options: Options,
-    pub comments: Arc<Comments>,
+    pub about: Arc<About>,
 }
 
 /// Says that a definition is one of a sequence, see [`Listing`](super::catalog::Listing).
@@ -882,7 +942,7 @@ impl NewSequence {
             owner: sequence.owner.clone(),
             ty: (!sequence.is_of_column).then_some(sequence.ty),
             options: sequence.options,
-            comments: sequence.comments.clone(),
+            about: sequence.about.clone(),
         }
     }
 
@@ -892,7 +952,7 @@ impl NewSequence {
             owner: Some(Owner { table, column }),
             ty: None,
             options,
-            comments: Arc::default(),
+            about: Arc::default(),
         }
     }
 
@@ -934,11 +994,11 @@ impl NewSequence {
             Value::Bool(cycles),
         ];
         row.extend(self.ty.and_then(to_stored));
-        self.comments.encode(encode_row(&row))
+        self.about.encode(encode_row(&row))
     }
 
     pub fn decode(definition: &[u8]) -> Option<Self> {
-        let (comments, definition) = Comments::decode(definition)?;
+        let (about, definition) = About::decode(definition)?;
         let values = super::addition::load_row(definition)?;
         let [
             Value::Int(version),
@@ -982,7 +1042,7 @@ impl NewSequence {
                 max: optional(max)?,
                 cycles: *cycles,
             },
-            comments: Arc::new(comments),
+            about: Arc::new(about),
         })
     }
 }
@@ -996,7 +1056,7 @@ mod tests {
             owner: None,
             ty: Some(ty),
             options,
-            comments: Arc::default(),
+            about: Arc::default(),
         };
         Sequence::new("s".into(), (TableNumber::new(2), 0), ty, new)
     }

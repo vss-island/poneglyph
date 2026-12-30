@@ -69,6 +69,9 @@ pub(crate) mod code {
     pub const NO_SETTING: &str = "42704";
     pub const INVALID_NAME: &str = "42602";
     pub const RESERVED_NAME: &str = "42939";
+    pub const DENIED: &str = "42501";
+    pub const NO_SCHEMA: &str = "3F000";
+    pub const BAD_GRANT: &str = "0LP01";
     pub const NEEDED: &str = "2BP01";
     pub const PROTOCOL: &str = "08P01";
     pub const OUTCOME_UNKNOWN: &str = "08007";

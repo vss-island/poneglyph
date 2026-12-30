@@ -46,7 +46,7 @@ async fn the_first_password_closes_the_door() {
     let first = server.connect().await;
     assert_eq!(user_of(&first).await, "poneglyph");
     // Without a password, everything stays open.
-    run(&first, "CREATE USER ann").await.unwrap();
+    run(&first, "CREATE USER ann SUPERUSER").await.unwrap();
     assert_eq!(
         user_of(&sign_in(&server, "ann", "x").await.unwrap()).await,
         "ann"
@@ -56,9 +56,12 @@ async fn the_first_password_closes_the_door() {
         "poneglyph"
     );
 
-    run(&first, "CREATE USER bob WITH ENCRYPTED PASSWORD 'pässword'")
-        .await
-        .unwrap();
+    run(
+        &first,
+        "CREATE USER bob WITH SUPERUSER ENCRYPTED PASSWORD 'pässword'",
+    )
+    .await
+    .unwrap();
     let bob = sign_in(&server, "bob", "pässword").await.unwrap();
     assert_eq!(user_of(&bob).await, "bob");
     // Nobody can see whether there is such a user.
@@ -123,16 +126,22 @@ async fn a_client_can_send_what_it_has_made_of_the_password() {
     let verifier = "SCRAM-SHA-256$4096:WvT5xKalr11YzNbyloN8XQ==$\
                     M5SLbON1gEL+JPmR+S+tEnebatZum0sNRIv/WVLGhWk=:\
                     j4md1sR3ekf60kBkN/kXs9bYuaL6Uc6jwKYseb1F9Yo=";
-    run(&client, &format!("CREATE USER ann PASSWORD '{verifier}'"))
-        .await
-        .unwrap();
+    run(
+        &client,
+        &format!("CREATE USER ann SUPERUSER PASSWORD '{verifier}'"),
+    )
+    .await
+    .unwrap();
     sign_in(&server, "ann", "a passwörd").await.unwrap();
     refusal(&server, "ann", verifier).await;
     // Anything else that starts like this is a password itself.
     let short = "SCRAM-SHA-256$4096:WvT5xKalr11YzNbyloN8XQ==$M5SL:j4md";
-    run(&client, &format!("CREATE USER bob PASSWORD '{short}'"))
-        .await
-        .unwrap();
+    run(
+        &client,
+        &format!("CREATE USER bob SUPERUSER PASSWORD '{short}'"),
+    )
+    .await
+    .unwrap();
     sign_in(&server, "bob", short).await.unwrap();
 }
 
@@ -151,7 +160,7 @@ fn holds(dir: &Path, needle: &[u8]) -> bool {
 async fn passwords_outlast_a_restart_and_a_backup_and_are_not_in_the_files() {
     let server = Server::start(2);
     let client = server.connect().await;
-    run(&client, "CREATE USER ann PASSWORD 'open sesame'")
+    run(&client, "CREATE USER ann SUPERUSER PASSWORD 'open sesame'")
         .await
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -182,17 +191,20 @@ async fn passwords_outlast_a_restart_and_a_backup_and_are_not_in_the_files() {
 async fn users_are_part_of_transactions() {
     let server = Server::start(2);
     let client = server.connect().await;
-    run(&client, "BEGIN; CREATE USER ann PASSWORD 'a'; ROLLBACK")
-        .await
-        .unwrap();
+    run(
+        &client,
+        "BEGIN; CREATE USER ann SUPERUSER PASSWORD 'a'; ROLLBACK",
+    )
+    .await
+    .unwrap();
     server.connect().await;
     run(
         &client,
         "BEGIN;
          CREATE TABLE t (a int PRIMARY KEY, by text DEFAULT current_user);
-         CREATE USER ann PASSWORD 'a';
+         CREATE USER ann SUPERUSER PASSWORD 'a';
          INSERT INTO t VALUES (1);
-         CREATE USER bob PASSWORD 'b';
+         CREATE USER bob SUPERUSER PASSWORD 'b';
          ALTER USER ann RENAME TO carl;
          ALTER USER carl PASSWORD 'c';
          DROP USER bob;
@@ -292,7 +304,7 @@ fn nothing_works_before_signing_in() {
     let server = Server::start(1);
     runtime.block_on(async {
         let client = server.connect().await;
-        let sql = "CREATE TABLE t (a int PRIMARY KEY); CREATE USER ann PASSWORD 'a'";
+        let sql = "CREATE TABLE t (a int PRIMARY KEY); CREATE USER ann SUPERUSER PASSWORD 'a'";
         run(&client, sql).await.unwrap();
     });
     let query = message(b'Q', b"INSERT INTO t VALUES (1)\0");
@@ -372,7 +384,9 @@ fn a_long_message_before_signing_in_ends_the_connection() {
 
     runtime.block_on(async {
         let client = server.connect().await;
-        run(&client, "CREATE USER ann PASSWORD 'a'").await.unwrap();
+        run(&client, "CREATE USER ann SUPERUSER PASSWORD 'a'")
+            .await
+            .unwrap();
     });
     // It says how long the message is, but nobody waits for the rest.
     let mut start = vec![b'Q'];
@@ -408,7 +422,7 @@ fn the_salt_does_not_tell_whether_there_is_such_a_user() {
             run(&client, sql).await.unwrap();
         });
     };
-    sql(&server, "CREATE USER bob PASSWORD 'b'");
+    sql(&server, "CREATE USER bob SUPERUSER PASSWORD 'b'");
     let unknown = salt(&server);
     assert_eq!(salt(&server), unknown);
     // That of a real user would stay the same too.

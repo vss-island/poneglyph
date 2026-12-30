@@ -243,8 +243,9 @@ Drivers do this for you: a cursor with a name in psycopg, or `iterator()` in Dja
 `pg_class`, `pg_attribute`, `pg_constraint` and others show the tables like in Postgres, so `\d` and most other commands of `psql` for looking
 around work. `'entries'::regclass`, `to_regclass`, `format_type`, `pg_get_indexdef` and `pg_get_constraintdef` work too.
 
-- Tables that exist only for features that Poneglyph doesn't have, such as `pg_trigger`, are empty. `pg_proc` is empty too. Of
-  `information_schema`, there are only `tables` and `columns`.
+- Tables that exist only for features that Poneglyph doesn't have, such as `pg_trigger`, are empty. `pg_proc` is empty too.
+- `information_schema` has what most tools ask for: tables, columns, views, constraints, keys, sequences and schemas. Where Poneglyph has nothing of a kind,
+  such as `triggers` and `routines`, the table is empty. A `CHECK` is shown with fewer parentheses than in Postgres.
 - The sizes of tables aren't known, so `\dt+` leaves them out. Names in system tables have the type `text`.
 - A `CHECK` can't look at the system tables.
 - With several nodes, a query such as `SELECT id::regclass FROM t` brings the columns that it needs to the node that got it, because the shards

@@ -314,6 +314,12 @@ pub(super) const DEFINITIONS: &[Definition] = &[
                   ev_qual text, ev_action text",
     },
     Definition {
+        name: "pg_group",
+        oid: 12009,
+        is_view: true,
+        columns: "groname? text, grosysid? oid, grolist? oid[]",
+    },
+    Definition {
         name: "pg_roles",
         oid: 12000,
         is_view: true,
