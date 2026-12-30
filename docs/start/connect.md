@@ -100,9 +100,9 @@ Models, migrations, transactions and foreign keys work. These don't yet:
 
 - **Fields** for floating point numbers, times without a date, durations, JSON and binary data, because Poneglyph lacks
   [their types](../sql/types.md)
-- **Migrations** that rename a model or change a field's type or keys, and `inspectdb`
-- **Constraints for tables that have rows** within a transaction. Such a migration needs `atomic = False`
-- `annotate(Count(…))`, unless `values(…)` comes before it
+- **Migrations that change a field** to a type that doesn't have all values of the old one, such as a shorter `max_length`
+- **Constraints for tables that have rows** within a transaction. Such a migration needs `atomic = False`, also if it renames a model that
+  others refer to
 
 ## Node.js
 

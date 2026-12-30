@@ -179,7 +179,8 @@ fn operators_need_types_that_fit() {
         ("id::uuid", "42846"),
         ("id::varchar(0)", code::UNSUPPORTED),
         ("id ~ 'a'", code::NO_FUNCTION),
-        ("id & 1", code::UNSUPPORTED),
+        ("id << 1", code::UNSUPPORTED),
+        ("price & 1", code::NO_FUNCTION),
         ("count(id, id)", code::NO_FUNCTION),
     ] {
         let found = failure(sql).0;

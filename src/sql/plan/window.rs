@@ -1,4 +1,4 @@
-//! Queries with window functions, or with functions that return rows in their output.
+//! Queries with window functions, or with functions that return rows in their output or for each row of other tables.
 //!
 //! Such a query becomes two. One reads the rows, and groups them if it has to. The other one reads these rows together
 //! with the results of the functions from a [`Windowed`], and does what comes after that: `DISTINCT`, `ORDER BY` and
@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use super::{OutputColumn, Select, Subquery};
+use super::{Computed, Derived, Joined, OutputColumn, Select, SetFunction, Source, Subquery};
 use crate::sql::bind::{FIRST_SET, FIRST_WINDOW, SetCall, Typed, WindowCall};
 use crate::sql::catalog::{Column, Relation};
 use crate::sql::expr::Expr;
@@ -22,6 +22,8 @@ pub(crate) struct Windowed {
     pub calls: Vec<WindowCall<usize>>,
     /// These make several rows of each one, or none.
     pub sets: Vec<SetCall<usize>>,
+    /// Whether a row for which `sets` return nothing is there once, with nulls.
+    pub keeps_all: bool,
     /// The columns of `rows` by which every function divides them. A condition on only these leaves out whole
     /// partitions, so it can as well be checked before.
     pub divided_by: Vec<usize>,
@@ -153,6 +155,7 @@ impl Select {
             rows,
             calls,
             sets,
+            keeps_all: false,
             divided_by,
         }))];
         result
@@ -180,5 +183,105 @@ impl Select {
                 }
             });
         });
+    }
+}
+
+impl Derived {
+    /// Runs a function for each row of these tables. The result has the columns of the tables and then those of the function.
+    /// `on` leaves out some of its rows, and with `keeps_all`, those for which there is nothing are there with nulls.
+    /// `subqueries` are those of all these expressions.
+    pub(super) fn for_each_row(
+        (tables, joined): (Vec<Relation>, Joined),
+        function: &Computed,
+        keeps_all: bool,
+        on: Option<Expr>,
+        subqueries: &[Subquery],
+    ) -> Self {
+        let Source::Function {
+            function: kind,
+            args,
+            is_numbered,
+        } = &function.source
+        else {
+            unreachable!("it is a function");
+        };
+        let columns = |list: &[Column]| -> Vec<_> {
+            let list = list.iter().map(|c| OutputColumn {
+                name: c.name.clone(),
+                ty: c.ty,
+            });
+            list.collect()
+        };
+        let mut rows = Select {
+            columns: tables.iter().flat_map(|t| columns(t.columns())).collect(),
+            tables,
+            joined: Some(joined),
+            ..Select::nothing()
+        };
+        let count = rows.columns.len();
+        rows.output = (0..count).map(Expr::Column).chain(args.clone()).collect();
+        let mut all = rows.columns.clone();
+        all.extend(columns(&function.columns));
+        // Nobody looks at the types of the arguments.
+        let arg = |_: &Expr| OutputColumn {
+            name: "?column?".into(),
+            ty: Type::Text,
+        };
+        rows.columns.extend(args.iter().map(arg));
+        rows.take_subqueries(subqueries);
+
+        let args: Vec<_> = (count..count + args.len()).collect();
+        let mut calls: Vec<_> = match kind {
+            // Each array has its own column.
+            SetFunction::Unnest => args.iter().map(|arg| (*kind, vec![*arg])).collect(),
+            _ => vec![(*kind, args)],
+        };
+        if *is_numbered {
+            calls.push((SetFunction::Position, Vec::new()));
+        }
+        let calls = calls.into_iter().zip(&function.columns);
+        let sets: Vec<_> = calls
+            .map(|((function, args), column)| SetCall {
+                function,
+                args,
+                ty: column.ty,
+            })
+            .collect();
+        let of_sets = function.columns.iter().cloned();
+        let of_rows = rows.columns.iter().map(|c| Column::new(&c.name, c.ty));
+        let mut select = Select {
+            output: (0..all.len()).map(Expr::Column).collect(),
+            columns: all,
+            filter: on,
+            ..Select::nothing()
+        };
+        select.take_subqueries(subqueries);
+        select.visit(|e| {
+            e.visit(&mut |e| {
+                if let Expr::Column(index) = e {
+                    *index = match index.checked_sub(count) {
+                        Some(set) => set,
+                        None => sets.len() + *index,
+                    };
+                }
+            });
+        });
+        select.tables = vec![Relation::Windowed(Arc::new(Windowed {
+            columns: of_sets.chain(of_rows).collect(),
+            rows,
+            calls: Vec::new(),
+            sets,
+            keeps_all,
+            divided_by: (0..count).collect(),
+        }))];
+        Self {
+            name: function.name.clone(),
+            columns: select
+                .columns
+                .iter()
+                .map(|c| Column::new(&c.name, c.ty))
+                .collect(),
+            select,
+        }
     }
 }

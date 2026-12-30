@@ -6,6 +6,7 @@ class Migration(migrations.Migration):
     atomic = False
     dependencies = [("shop", "0003_change")]
     operations = [
+        migrations.RenameModel("Writer", "Author"),
         migrations.AddConstraint(
             "Book",
             models.UniqueConstraint(fields=["author", "title"], name="one_title"),

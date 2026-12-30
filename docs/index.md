@@ -37,6 +37,13 @@ psql -h 127.0.0.1                      # in another terminal
 
 [Transactions and retries](guides/transactions.md) says what your application has to do for its part.
 
+## SQLite-inspired testing
+
+The tests are inspired by [those of SQLite](https://www.sqlite.org/testing.html): the same code runs again and again with other inputs,
+in other setups and with things going wrong. Simulated machines lose power in the middle of a write, disks fail and networks lose
+messages. Nearly 10,000 SQL statements have to give the answers of a real Postgres. [How Poneglyph is tested](testing.md) has the
+details, and says what is still missing.
+
 ## Find your way
 
 | You want to | Read |
@@ -48,6 +55,7 @@ psql -h 127.0.0.1                      # in another terminal
 | Handle an error code | [Error codes](sql/errors.md) |
 | Survive the loss of a machine | [Several machines](run/cluster.md) |
 | Undo a mistake from this morning | [Backups](run/backups.md) |
+| Know why you could trust it | [SQLite-inspired testing](testing.md) |
 | Know how fast it is | [Comparison with Postgres](benchmarks.md) |
 
 ## When to use something else

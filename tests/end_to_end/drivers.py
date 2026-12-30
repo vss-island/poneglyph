@@ -128,6 +128,10 @@ async def with_asyncpg():
     check(by_id(await connection.fetch(query, ids)), sorted(ROWS[:2]))
     query = "SELECT array_agg(id::text ORDER BY id) FROM b WHERE id = ANY($1::text[]::uuid[])"
     check(await connection.fetchval(query, ids), ids)
+    ids = sorted(row[0] for row in ROWS[:2])
+    query = "SELECT array_agg(id ORDER BY id), array_agg(day ORDER BY id), 'b'::regclass FROM b WHERE id = ANY($1)"
+    days = [row[6] for row in sorted(ROWS[:2], key=lambda row: row[0])]
+    check(tuple(await connection.fetchrow(query, ids)), (ids, days, "b"))
     await connection.close()
 
     # Many connections at once, on one row.

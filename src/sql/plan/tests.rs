@@ -217,7 +217,7 @@ fn groups_can_be_named_in_several_ways() {
         column(3)
     );
     assert_eq!(
-        refusal("SELECT name FROM items GROUP BY id", &shop).0,
+        refusal("SELECT name FROM items GROUP BY stock", &shop).0,
         code::GROUPING
     );
 }
@@ -230,7 +230,7 @@ fn what_is_not_understood_is_refused() {
         "SELECT id FROM items UNION BY NAME SELECT id FROM items",
         "(SELECT id FROM items FOR UPDATE) UNION SELECT 1",
         "SELECT id FROM items UNION SELECT 1 FETCH FIRST 1 ROW ONLY",
-        "WITH RECURSIVE a AS (SELECT 1) SELECT 1",
+        "WITH RECURSIVE a AS (SELECT 1 FROM b), b AS (SELECT 1) SELECT 1",
         "WITH a AS (DELETE FROM items RETURNING id) SELECT id FROM a",
         "WITH a AS (SELECT 1) SELECT 1 FETCH FIRST 1 ROW ONLY",
         "SELECT id FROM items FOR UPDATE NOWAIT",
@@ -253,14 +253,14 @@ fn what_is_not_understood_is_refused() {
         "SELECT ARRAY[ARRAY[1]]",
         "SELECT (ARRAY[1, 2])[1:2]",
         "SELECT unnest(ARRAY[unnest(ARRAY[id])]) FROM items",
-        "SELECT id FROM items, unnest(ARRAY[items.id]) u",
+        "SELECT id FROM items LEFT JOIN unnest(ARRAY[items.id]) u ON u > 1",
         "SELECT array_agg(id) OVER () FROM items",
         "CREATE TABLE t (id int PRIMARY KEY, a int[])",
         "ALTER TABLE items ADD a int[]",
         "INSERT INTO items SELECT id FROM items FOR UPDATE",
         "CREATE SEQUENCE s",
         "INSERT INTO items VALUES (1) ON CONFLICT ON CONSTRAINT items_pkey DO UPDATE SET stock = 1",
-        "WITH RECURSIVE a AS (SELECT 1) INSERT INTO items VALUES (1)",
+        "WITH RECURSIVE a AS (SELECT 1 UNION SELECT 1 FROM a ORDER BY 1) SELECT 1",
         "WITH a AS (SELECT 1) DELETE FROM items USING a",
         "UPDATE items SET stock = 1 FROM sales",
         "UPDATE items SET (stock, id) = (1, 2)",

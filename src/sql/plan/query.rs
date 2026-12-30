@@ -14,7 +14,7 @@ use super::{
 };
 use crate::sql::bind::{
     Around, Binder, Grouping, Item, NamedTable, Scope, Typed, aggregate_name, column_type, name_of,
-    order_options, split_name,
+    order_options, split_name, table_of,
 };
 use crate::sql::catalog::{Catalog, Relation};
 use crate::sql::error::{SqlError, code};
@@ -623,7 +623,11 @@ pub(super) fn expand_wildcards(
         ) = item
         {
             let (schema, name) = split_name(name)?;
-            add(&mut result, binder.table(schema.as_deref(), &name)?, None);
+            add(
+                &mut result,
+                table_of(&binder.scope, schema.as_deref(), &name)?,
+                None,
+            );
             continue;
         }
         if binder.scope.items.is_empty() {

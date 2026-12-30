@@ -163,6 +163,8 @@ pub struct Generator<'a> {
     /// How many times the table is in the query. The first is `t0`. With only one, names have no
     /// table in front.
     joined: usize,
+    /// Whether a function in FROM can make several rows with the same keys.
+    repeats: bool,
     /// What its only table is called.
     name: String,
     /// The tables of the queries around this one, whose columns it can use.
@@ -192,6 +194,7 @@ impl<'a> Generator<'a> {
             nonsense: false,
             table: Some(table),
             joined: 1,
+            repeats: false,
             name: table.into(),
             around: Vec::new(),
             can_look_around: true,
@@ -241,6 +244,7 @@ impl<'a> Generator<'a> {
     fn from(&mut self) -> String {
         let table = self.table.unwrap();
         self.joined = 1;
+        self.repeats = false;
         if !self.rng.one_in(2) {
             return match self.source() {
                 source if source == table => {
@@ -283,10 +287,16 @@ impl<'a> Generator<'a> {
                 0 if n == 1 => {
                     let columns = self.rng.pick(&["k", "k, s", "i4"]);
                     from += &format!(" {kind} {table} AS t{n} USING ({columns})");
+                    from += &self.function_of_rows(n);
                     continue;
                 }
                 1 if more < 2 => {
                     from += &format!(", {table} AS t{n}");
+                    if self.rng.one_in(3) {
+                        let of = self.rng.below(n + 1);
+                        self.repeats = true;
+                        from += &format!(", generate_series(-1, t{of}.k % 3) AS f{n}");
+                    }
                     continue;
                 }
                 // Postgres can only do full joins on equal values.
@@ -302,8 +312,32 @@ impl<'a> Generator<'a> {
                 _ => {}
             }
             from += &format!(" {kind} {table} AS t{n} ON {}", on.join(" AND "));
+            from += &self.function_of_rows(n);
         }
         from
+    }
+
+    /// Once in a while, a join with a function of the columns of one of the tables up to `t{n}`.
+    fn function_of_rows(&mut self, n: usize) -> String {
+        if !self.rng.one_in(5) {
+            return String::new();
+        }
+        self.repeats = true;
+        let (of, other) = (self.rng.below(n + 1), self.rng.below(n + 1));
+        match self.rng.below(4) {
+            0 => format!(
+                " JOIN unnest(ARRAY[t{of}.k, t{of}.i4]) AS f{n}(item) ON f{n}.item = t{other}.k"
+            ),
+            1 => format!(
+                " LEFT JOIN unnest(CASE WHEN t{of}.b THEN ARRAY[t{of}.k, 1] END) AS f{n} ON true"
+            ),
+            2 => format!(" CROSS JOIN LATERAL generate_series(t{of}.k % 3, 1) AS f{n}"),
+            _ => {
+                let table = self.any_table();
+                let count = format!("SELECT count(*) FROM {table} AS i WHERE i.i4 = t{of}.k");
+                format!(" CROSS JOIN LATERAL generate_series(0, ({count})) AS f{n}")
+            }
+        }
     }
 
     /// What a query within another one reads. Its columns hide those of the query around it.
@@ -458,7 +492,7 @@ impl<'a> Generator<'a> {
     /// A query that has all columns of the table.
     fn all_columns(&mut self) -> String {
         self.within_from(|g| {
-            let kind = g.rng.below(9);
+            let kind = g.rng.below(10);
             if kind == 5 {
                 let k = g.rng.below(ROWS);
                 let mut half = |op| {
@@ -470,6 +504,18 @@ impl<'a> Generator<'a> {
             }
             let rows = g.inner_rows();
             match kind {
+                9 => {
+                    let columns = |of: &str| {
+                        let columns = TYPES.iter().map(|ty| format!("{of}{}", ty.column()));
+                        format!("{of}k, {}", columns.collect::<Vec<_>>().join(", "))
+                    };
+                    // With `UNION ALL`, a circle would never end.
+                    let (all, next) = (columns(""), columns("n."));
+                    let other = g.rng.pick(&["i4", "i2"]);
+                    let table = g.any_table();
+                    let steps = format!("SELECT {all}{rows} UNION SELECT {next} FROM steps JOIN {table} AS n ON n.k = steps.{other}");
+                    format!("SELECT {all} FROM (WITH RECURSIVE steps AS ({steps}) SELECT * FROM steps) AS found")
+                }
                 8 => {
                     let columns: Vec<_> = TYPES.iter().map(|ty| ty.column()).collect();
                     let columns = columns.join(", ");
@@ -682,13 +728,25 @@ impl<'a> Generator<'a> {
             let name = ty.name();
             return format!("(CAST({a} AS {name}) {op} {b})");
         }
-        match self.rng.below(4) {
+        match self.rng.below(5) {
             0 => format!("abs({})", self.expression(ty, depth)),
             1 => format!("(- {})", self.expression(ty, depth)),
             2 => {
                 let from = self.rng.pick(&[Int2, Int4, Int8, Numeric, Text]);
                 let e = self.expression(from, depth);
                 format!("CAST({e} AS {})", ty.name())
+            }
+            3 => {
+                // Which of these comes first is another question than for other operators.
+                let op = self.rng.pick(&["&", "|", "#"]);
+                let sum = self.rng.pick(&["+", "-", "*", op]);
+                let (a, b) = (self.leaf(ty), self.leaf(ty));
+                let c = self.expression(ty, depth);
+                match self.rng.below(3) {
+                    0 => format!("(~{a} {sum} {b} {op} {c})"),
+                    1 => format!("({a} {sum} ~{b} {sum} {c})"),
+                    _ => format!("({a} {op} {b} {sum} {c})"),
+                }
             }
             _ => {
                 let op = self.rng.pick(&["+", "-", "*", "/", "%"]);
@@ -944,7 +1002,7 @@ impl<'a> Generator<'a> {
     /// Groups and aggregates.
     pub fn groups_query(&mut self) -> Query {
         let from = self.from();
-        let keys: Vec<_> = (0..self.rng.below(3))
+        let mut keys: Vec<_> = (0..self.rng.below(3))
             .map(|_| {
                 let ty = self.rng.pick(&TYPES);
                 // Whether 1 or 1.0 stands for the group is not defined, but as text they differ.
@@ -958,6 +1016,14 @@ impl<'a> Generator<'a> {
             .filter(|k: &String| k.contains(|c: char| c.is_ascii_lowercase()))
             .collect();
         let mut output = keys.clone();
+        // With the key of the table, its other columns have one value in each group.
+        if self.joined == 1 && Some(self.name.as_str()) == self.table && self.rng.one_in(3) {
+            keys.push("k".into());
+            output.push("k".into());
+            let ty = self.rng.pick(&TYPES);
+            let name = self.name.clone();
+            output.push(format!("{name}.{}", ty.column()));
+        }
         for _ in 0..1 + self.rng.below(3) {
             output.push(self.aggregate());
         }
@@ -1209,7 +1275,7 @@ impl<'a> Generator<'a> {
     fn window_call(&mut self, keys: &[String]) -> String {
         let ty = self.rng.pick(&TYPES);
         // Without all keys in its order, only these are well defined.
-        let is_whole = self.rng.one_in(2);
+        let is_whole = !self.repeats && self.rng.one_in(2);
         let call = match self.rng.below(if is_whole { 8 } else { 3 }) {
             0 => self.rng.pick(&["rank()", "dense_rank()"]).into(),
             1 | 2 => {

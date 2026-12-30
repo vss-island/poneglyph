@@ -5,63 +5,92 @@ use sqlparser::ast::{self, Expr as Ast, Ident, SetExpr, TableFactor};
 use std::sync::Arc;
 
 use super::computed::plan_function;
-use super::{Derived, JoinKind, Joined, Tables, blank_query, plan_subquery, unsupported_clause};
+use super::{
+    Computed, Derived, JoinKind, Joined, Tables, blank_query, plan_subquery, unsupported_clause,
+};
 use crate::sql::bind::{Binder, Found, Item, Merged, NamedTable, Scope, name_of, split_name};
 use crate::sql::catalog::Relation;
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::{CompareOp, Expr};
-use crate::sql::value::Type;
+use crate::sql::value::{Type, Value};
 
 /// More tables than this can't be joined, because handling a join takes stack space for each.
 pub(super) const MAX_TABLES: usize = 100;
 
-/// Finds the tables in FROM and how they are joined, and lets the binder use the names of their columns.
-pub(super) fn plan_from(
-    from: &[ast::TableWithJoins],
-    known: &Tables,
-    binder: &mut Binder,
-) -> Result<(Vec<Relation>, Option<Joined>), SqlError> {
-    let mut tables: Vec<Relation> = Vec::new();
-    let mut names: Vec<String> = Vec::new();
-    let mut first = 0;
-    let mut add = |relation: &TableFactor, before: Scope, binder: &mut Binder| {
-        let function = plan_function(relation, before, binder)?;
+/// What was found in FROM so far.
+#[derive(Default)]
+struct From {
+    tables: Vec<Relation>,
+    names: Vec<String>,
+    /// Of all tables together.
+    columns: usize,
+}
+
+impl From {
+    /// Adds a table. Also returns the function if that is one that needs the rows of the tables before it, whose columns are
+    /// in `before`. Then the caller has to put it together with these, see [`Lateral`].
+    fn add(
+        &mut self,
+        relation: &TableFactor,
+        before: Scope,
+        known: &Tables,
+        binder: &mut Binder,
+    ) -> Result<(Joined, NamedTable, Option<Arc<Computed>>), SqlError> {
+        let mut lateral = None;
         let (table, name) = match relation {
-            _ if let Some((computed, name)) = function => {
-                (Relation::Computed(Arc::new(computed)), name)
+            _ if let Some((computed, name, needs_rows)) =
+                plan_function(relation, before, binder)? =>
+            {
+                let computed = Arc::new(computed);
+                lateral = needs_rows.then(|| computed.clone());
+                (Relation::Computed(computed), name)
             }
             TableFactor::Derived { .. } => {
                 let (query, name) = plan_derived(relation, known, binder)?;
                 // Several can be without a name, and nothing can be qualified with it.
-                let name = name.unwrap_or_else(|| format!("\0{}", tables.len()));
+                let name = name.unwrap_or_else(|| format!("\0{}", self.names.len()));
                 (Relation::Query(Arc::new(query)), name)
             }
             _ => plan_table(relation, known)?,
         };
-        if names.contains(&name) {
+        if self.names.contains(&name) {
             let message = format!("table name \"{name}\" specified more than once");
             return Err(SqlError::new(code::DUPLICATE_ALIAS, message));
         }
-        if names.len() == MAX_TABLES {
+        if self.names.len() == MAX_TABLES {
             let message = format!("a query can use at most {MAX_TABLES} tables");
             return Err(SqlError::new(code::TOO_COMPLEX, message));
         }
-        names.push(name.clone());
-        let index = tables.len();
+        self.names.push(name.clone());
         let named = NamedTable {
             name,
             table: table.clone(),
-            first,
+            first: self.columns,
         };
-        first += table.columns().len();
-        tables.push(table);
-        Ok((Joined::Table(index), named))
-    };
+        self.columns += table.columns().len();
+        self.tables.push(table);
+        Ok((Joined::Table(self.tables.len() - 1), named, lateral))
+    }
+}
+
+/// Finds the tables in FROM and how they are joined, and lets the binder use the names of their columns.
+pub(super) fn plan_from(
+    list: &[ast::TableWithJoins],
+    known: &Tables,
+    binder: &mut Binder,
+) -> Result<(Vec<Relation>, Option<Joined>), SqlError> {
+    let mut from = From::default();
     let mut items = Vec::new();
     let mut all: Option<Joined> = None;
-    for item in from {
+    for item in list {
         let before = Scope::new(items.clone());
-        let (mut joined, table) = add(&item.relation, before, binder)?;
+        let (mut joined, table, lateral) = from.add(&item.relation, before, known, binder)?;
+        // Whether `joined` has the tables of the items before this one.
+        let mut has_others = lateral.is_some();
+        if let Some(function) = lateral {
+            let lateral = Lateral::new(function, all.take(), JoinKind::Inner)?;
+            joined = lateral.join(None, &mut from, binder)?;
+        }
         let mut names = Item {
             tables: vec![table],
             merged: Vec::new(),
@@ -71,9 +100,25 @@ pub(super) fn plan_from(
         for join in &item.joins {
             let before = items.iter().chain([&names]).cloned();
             let before = Scope::new(before.collect());
-            let (right, table) = add(&join.relation, before, binder)?;
+            let (right, table, lateral) = from.add(&join.relation, before, known, binder)?;
             let before = binder.subqueries.len();
             let (kind, on) = plan_join(join, &mut names, table, binder)?;
+            if has_others && matches!(kind, JoinKind::Right | JoinKind::Full) {
+                let what = "RIGHT or FULL JOIN after a function that uses columns of tables before the comma";
+                return Err(SqlError::unsupported(what));
+            }
+            if let Some(function) = lateral {
+                // It may need the items before this one, too.
+                let left = match all.take() {
+                    None => joined,
+                    Some(all) => both(all, joined),
+                };
+                has_others |= !items.is_empty();
+                let lateral = Lateral::new(function, Some(left), kind)?;
+                joined = lateral.join(on, &mut from, binder)?;
+                has_dependent = false;
+                continue;
+            }
             has_dependent |= binder.has_dependent(before);
             // Such a condition is checked when all tables are joined, which must not change the result.
             if has_dependent && !matches!(kind, JoinKind::Inner | JoinKind::Left)
@@ -93,16 +138,73 @@ pub(super) fn plan_from(
         items.push(names);
         all = Some(match all {
             None => joined,
-            Some(left) => Joined::Join {
-                kind: JoinKind::Inner,
-                left: Box::new(left),
-                right: Box::new(joined),
-                on: None,
-            },
+            Some(left) => both(left, joined),
         });
     }
     binder.scope = Scope::new(items);
-    Ok((tables, all))
+    Ok((from.tables, all))
+}
+
+fn both(left: Joined, right: Joined) -> Joined {
+    Joined::Join {
+        kind: JoinKind::Inner,
+        left: Box::new(left),
+        right: Box::new(right),
+        on: None,
+    }
+}
+
+/// A function in FROM that runs for every row of the tables before it.
+struct Lateral {
+    function: Arc<Computed>,
+    left: Joined,
+    kind: JoinKind,
+}
+
+impl Lateral {
+    fn new(
+        function: Arc<Computed>,
+        left: Option<Joined>,
+        kind: JoinKind,
+    ) -> Result<Self, SqlError> {
+        if matches!(kind, JoinKind::Right | JoinKind::Full) {
+            let message =
+                "a function after RIGHT or FULL JOIN can't use columns of the tables before it";
+            return Err(SqlError::new(code::BAD_REFERENCE, message));
+        }
+        Ok(Self {
+            function,
+            left: left.expect("it uses columns of tables before it"),
+            kind,
+        })
+    }
+
+    /// Makes one table of the function and of all others so far. It has the same columns in the same order.
+    fn join(
+        self,
+        on: Option<Expr>,
+        from: &mut From,
+        binder: &mut Binder,
+    ) -> Result<Joined, SqlError> {
+        let is_left = self.kind == JoinKind::Left;
+        if is_left && !matches!(on, None | Some(Expr::Const(Value::Bool(true)))) {
+            let what =
+                "LEFT JOIN with a condition and a function that uses columns of other tables";
+            return Err(SqlError::unsupported(what).hint("Only ON true is possible."));
+        }
+        from.tables.pop(); // This is the function.
+        let tables = std::mem::take(&mut from.tables);
+        let subqueries = std::mem::take(&mut binder.subqueries);
+        let query = Derived::for_each_row(
+            (tables, self.left),
+            &self.function,
+            is_left,
+            on,
+            &subqueries,
+        );
+        from.tables = vec![Relation::Query(Arc::new(query))];
+        Ok(Joined::Table(0))
+    }
 }
 
 /// Adds a table to those that it is joined with. Returns the condition.

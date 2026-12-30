@@ -9,7 +9,7 @@
 //! PONEGLYPH_TEST_PYTHON=/tmp/clients/bin/python cargo test --test end_to_end -- --ignored
 //! ```
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -88,6 +88,10 @@ struct Server {
 impl Server {
     /// Starts a server and waits until it says that it is ready.
     fn start(command: &mut Command) -> Self {
+        Self::try_start(command).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn try_start(command: &mut Command) -> Result<Self, String> {
         let command = command.args(["--listen", "127.0.0.1:0"]);
         let mut process = command.stdout(Stdio::piped()).spawn().unwrap();
         let output = BufReader::new(process.stdout.take().unwrap());
@@ -103,9 +107,12 @@ impl Server {
         });
         match port.recv_timeout(PATIENCE) {
             Ok(port) => server.port = port,
-            Err(e) => panic!("{command:?} ended or took too long before it was ready: {e}"),
+            Err(e) => {
+                let what = "ended or took too long before it was ready";
+                return Err(format!("{command:?} {what}: {e}"));
+            }
         }
-        server
+        Ok(server)
     }
 
     fn open(dir: &Path) -> Self {
@@ -447,7 +454,11 @@ impl Cluster {
     }
 
     fn start(&mut self, node: usize) {
-        self.nodes[node] = Some(Server::start(&mut self.command(node, &[])));
+        let server = Server::try_start(&mut self.command(node, &[])).unwrap_or_else(|e| {
+            let log = fs::read_to_string(self.dir.path().join(format!("log{node}")));
+            panic!("{e}\n{}", log.unwrap_or_default());
+        });
+        self.nodes[node] = Some(server);
     }
 
     fn operate(&self, options: &[&str]) -> String {
