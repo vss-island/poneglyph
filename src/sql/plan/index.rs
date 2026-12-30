@@ -147,8 +147,9 @@ impl NewUnique {
 impl NewSequence {
     /// The name that Postgres gives to the sequence of a column.
     pub fn name(&self, table: &Table, is_taken: impl Fn(&str) -> bool) -> String {
-        let column = &table.columns[self.column].name;
-        constraint_name(&table.name, Some(column), "seq", is_taken)
+        let column = self.owner.as_ref().map(|owner| owner.column);
+        let column = column.map(|column| &*table.columns[column].name);
+        constraint_name(&table.name, column, "seq", is_taken)
     }
 }
 
@@ -171,7 +172,7 @@ impl IndexPlan {
     pub fn as_change(&self) -> AlterPlan {
         AlterPlan::Table {
             name: self.table.clone(),
-            is_view: false,
+            only: None,
             if_exists: false,
             cascade: false,
             changes: vec![TableChange::AddUniqueIndex(self.clone())],

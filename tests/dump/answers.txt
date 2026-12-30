@@ -1,0 +1,84 @@
+# Statements, and the answers that Postgres 16 gives after it has loaded shop.sql.
+
+SELECT count(*), sum(price * amount), count(notes), count("Weird ""name") FROM "Order Items"
+150|278.26|30|24
+
+SELECT count(*), min(born), max(created_at), count(*) FILTER (WHERE vip) FROM customers
+20|1970-04-11|2026-01-01 20:00:00+00|6
+
+SELECT state, count(*), sum(invoice), max(took), max(at), max(updated), sum(weight)::numeric(12, 4) FROM orders GROUP BY state ORDER BY state
+new|20|26100|60 days 120:00:00|12:01:30|2026-02-01 01:00:00|90.0000
+paid|20|25700|58 days 116:00:00|12:01:27|2026-02-01 00:58:00|84.2857
+sent; done|20|25900|59 days 118:00:00|12:01:28.5|2026-02-01 00:59:00|87.1429
+
+SELECT encode(digest, 'hex'), data, raw FROM orders WHERE id = 42
+0000002a|{"a": [42, 43], "n": 42}|{"b" : 1, "a":2}
+
+SELECT * FROM log ORDER BY at, message
+2026-01-01 00:00:00+00|same
+2026-01-01 00:00:00+00|same
+2026-01-02 00:00:00+00|line\nbreak
+NULL|NULL
+
+SELECT * FROM tree ORDER BY id
+1|NULL|root
+2|1|a
+3|1|b
+
+SELECT * FROM totals ORDER BY id LIMIT 3
+1|name 1|22.12|3
+2|name 2|5.60|3
+3|name 3|11.36|3
+
+SELECT * FROM late ORDER BY id LIMIT 3
+22|PAID|2026-02-04
+25|PAID|2026-02-04
+28|PAID|2026-02-04
+
+SELECT * FROM ranks ORDER BY id, total DESC LIMIT 4
+1|22.12|3
+1|0|NULL
+2|0|NULL
+3|11.36|13
+
+SELECT nextval('invoice_numbers')
+1600
+
+SELECT conname, contype, obj_description(oid, 'pg_constraint') FROM pg_constraint WHERE connamespace = 'public'::regnamespace ORDER BY conname, contype
+Order Items_amount_check|c|NULL
+Order Items_order_id_fkey|f|NULL
+Order Items_pkey|p|NULL
+customers_email_key|u|NULL
+customers_pkey|p|NULL
+has_at|c|Not a full check
+orders_customer_fkey|f|NULL
+orders_invoice_key|u|NULL
+orders_pkey|p|NULL
+tree_code_parent_key|u|NULL
+tree_parent_fkey|f|NULL
+tree_pkey|p|NULL
+
+SELECT c.relname, d.objsubid, d.description FROM pg_description d JOIN pg_class c ON c.oid = d.objoid AND c.relkind IN ('r', 'v', 'i', 'S') WHERE d.classoid = 'pg_class'::regclass ORDER BY 1, 2
+Order Items|7|two\nlines \\ backslash
+by sku|0|For the warehouse
+customers|0|It's who buys
+invoice_numbers|0|Never goes back
+orders|4|See the type
+totals|0|Slow
+
+SELECT table_name, column_name, is_nullable, column_default FROM information_schema.columns WHERE column_default IS NOT NULL ORDER BY 1, 2
+Order Items|amount|NO|1
+customers|created_at|NO|now()
+customers|id|NO|nextval('customers_id_seq'::regclass)
+customers|name|NO|'nobody'::text
+customers|vip|NO|false
+orders|data|NO|'{}'::jsonb
+orders|invoice|YES|nextval('invoice_numbers'::regclass)
+orders|state|NO|'new'::status
+orders|token|YES|gen_random_uuid()
+
+INSERT INTO customers (email) VALUES ('new@x.org') RETURNING id, name, vip
+21|nobody|f
+
+INSERT INTO orders (customer) VALUES (21) RETURNING id, state, data
+61|new|{}

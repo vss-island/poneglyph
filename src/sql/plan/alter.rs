@@ -22,22 +22,24 @@ use sqlparser::ast::{
 use super::check::{constraint_name, plan_checks, renamed_condition};
 use super::create_table::{
     MAX_COLUMNS, NewColumn, check_key_type, check_name, numbered, plan_column, plan_default,
-    plan_key, plan_numbers, plan_unique, unsupported_constraint,
+    plan_key, plan_numbers, plan_unique, sequence_name, unsupported_constraint,
 };
-use super::parse::SEQUENCE;
+use super::parse::ONLY_SEQUENCE;
 use super::reference::plan_references;
 use super::write::default_value;
-use super::{IndexPlan, NewUnique, Plan};
+use super::{DropKind, IndexPlan, NewUnique, Plan};
 use crate::numbers::TableNumber;
 use crate::sql::bind::{name_of, split_name, stored_type};
 use crate::sql::catalog::{
     Catalog, Check, Column, Default, Limit, NewIndex, Numbered, Pending, Reference, Table,
     TableIndex, Unique, UniqueKind,
 };
+use crate::sql::comments::Part;
 use crate::sql::enums::Types;
 use crate::sql::error::{SqlError, code};
-use crate::sql::sequence::NewSequence;
+use crate::sql::sequence::{NewSequence, Sequence};
 use crate::sql::system::Known;
+use crate::sql::user::no_user;
 use crate::sql::value::{Type, Value};
 use crate::sql::view::View;
 
@@ -47,7 +49,8 @@ pub(crate) enum AlterPlan {
     Table {
         name: String,
         /// Whether it says `ALTER VIEW`. `ALTER TABLE` can rename a view too.
-        is_view: bool,
+        /// `ALTER VIEW` or `ALTER SEQUENCE`, which only change that. Otherwise, it can be anything.
+        only: Option<DropKind>,
         if_exists: bool,
         /// Whether what it drops is dropped with `CASCADE`.
         cascade: bool,
@@ -116,6 +119,9 @@ pub(crate) enum TableChange {
     Rename {
         to: String,
     },
+    /// Nobody owns anything, because every user may do everything. So this only has to be a user, or `None` for the
+    /// current one.
+    SetOwner(Option<String>),
 }
 
 /// The name of something in the only schema.
@@ -136,32 +142,6 @@ fn new_name(name: &ObjectName) -> Result<String, SqlError> {
     };
     check_name(&name)?;
     Ok(name)
-}
-
-/// Resolves `ALTER SEQUENCE … AS type`. A sequence always has the type of its column, so there is nothing to do.
-fn plan_alter_sequence(
-    name: &ObjectName,
-    if_exists: bool,
-    data_type: &ast::DataType,
-    catalog: &Catalog,
-) -> Result<Plan, SqlError> {
-    let name = public_name(name)?;
-    let Some(sequence) = catalog.sequence_named(&name) else {
-        if catalog.table(&name).is_some() || catalog.index(&name).is_some() {
-            let message = format!("\"{name}\" is not a sequence");
-            return Err(SqlError::new(code::WRONG_OBJECT, message));
-        }
-        return match if_exists {
-            true => Ok(Plan::Accepted("ALTER SEQUENCE")),
-            false => Err(SqlError::no_table(&name)),
-        };
-    };
-    let (ty, _) = stored_type(data_type, &catalog.types)?;
-    if ty != sequence.ty {
-        let what = "a sequence with another type than its column";
-        return Err(SqlError::unsupported(what).hint("Change the type of the column."));
-    }
-    Ok(Plan::Accepted("ALTER SEQUENCE"))
 }
 
 /// Whether every value stays as it is, except that it gets the new type anyway.
@@ -197,17 +177,13 @@ pub(super) fn plan_alter_table(
     else {
         return Err(super::unsupported_clause(alter));
     };
-    if let [
-        Operation::AlterColumn {
-            column_name,
-            op: AlterColumnOperation::SetDataType { data_type, .. },
-        },
-    ] = &operations[..]
-        && column_name.value == SEQUENCE
-    {
-        return plan_alter_sequence(name, *if_exists, data_type, catalog);
-    }
     let is_view = table_type.is_some();
+    let mut name = name.clone();
+    let first = name.0.first().and_then(|part| part.as_ident());
+    let is_sequence = first.is_some_and(|first| first.value == ONLY_SEQUENCE);
+    if is_sequence {
+        name.0.remove(0);
+    }
     if is_view && !matches!(operations[..], [Operation::RenameTable { .. }]) {
         return Err(SqlError::unsupported(
             "ALTER VIEW with anything but RENAME TO",
@@ -247,8 +223,12 @@ pub(super) fn plan_alter_table(
         _ => 5,
     });
     Ok(Plan::Alter(AlterPlan::Table {
-        name: public_name(name)?,
-        is_view,
+        name: public_name(&name)?,
+        only: match (is_view, is_sequence) {
+            (true, _) => Some(DropKind::View),
+            (_, true) => Some(DropKind::Sequence),
+            _ => None,
+        },
         if_exists: *if_exists,
         cascade,
         changes,
@@ -313,6 +293,10 @@ fn plan_change(operation: &Operation, types: &Types) -> Result<TableChange, SqlE
         } => TableChange::Rename {
             to: new_name(name)?,
         },
+        Operation::OwnerTo { new_owner } => TableChange::SetOwner(match new_owner {
+            ast::Owner::Ident(name) => Some(name_of(name)),
+            _ => None,
+        }),
         Operation::RenameConstraint { old_name, new_name } => {
             let to = name_of(new_name);
             check_name(&to)?;
@@ -646,7 +630,7 @@ impl AlterPlan {
         let (table, changes) = match self {
             Self::Table {
                 name,
-                is_view: true,
+                only: Some(DropKind::View),
                 ..
             } if catalog.has(name) && catalog.view(Some("public"), name).is_none() => {
                 let message = format!("\"{name}\" is not a view");
@@ -654,7 +638,15 @@ impl AlterPlan {
             }
             Self::Table {
                 name,
-                is_view: _,
+                only: Some(DropKind::Sequence),
+                ..
+            } if catalog.has(name) && !catalog.has_sequence(name) => {
+                let message = format!("\"{name}\" is not a sequence");
+                return Err(SqlError::new(code::WRONG_OBJECT, message));
+            }
+            Self::Table {
+                name,
+                only: _,
                 if_exists,
                 cascade: _,
                 changes,
@@ -664,6 +656,18 @@ impl AlterPlan {
                     (catalog.view(Some("public"), name), &changes[..]) =>
                 {
                     return rename_view(view, to, catalog).map(Some);
+                }
+                None if let (Some(sequence), [TableChange::Rename { to }]) =
+                    (catalog.sequence_named(name), &changes[..]) =>
+                {
+                    return rename_sequence(sequence, to, catalog).map(Some);
+                }
+                // Of a view, a sequence, an index or a type.
+                None if let [TableChange::SetOwner(owner)] = &changes[..]
+                    && (catalog.has(name) || catalog.types.get(name).is_some()) =>
+                {
+                    check_owner(owner.as_ref(), catalog)?;
+                    return Ok(None);
                 }
                 None if catalog.has(name) => {
                     let message = format!("\"{name}\" is not a table");
@@ -712,6 +716,13 @@ impl AlterPlan {
     }
 }
 
+fn check_owner(owner: Option<&String>, catalog: &Catalog) -> Result<(), SqlError> {
+    match owner.filter(|name| !catalog.users.has(name)) {
+        Some(name) => Err(no_user(name)),
+        None => Ok(()),
+    }
+}
+
 fn rename_view(view: &View, to: &str, catalog: &Catalog) -> Result<Altered, SqlError> {
     if catalog.has(to) {
         let message = format!("relation \"{to}\" already exists");
@@ -727,6 +738,37 @@ fn rename_view(view: &View, to: &str, catalog: &Catalog) -> Result<Altered, SqlE
         sequences: Vec::new(),
         unchecked: Unchecked {
             table: view.number,
+            name: to.into(),
+            constraints: Vec::new(),
+        },
+    })
+}
+
+fn rename_sequence(sequence: &Sequence, to: &str, catalog: &Catalog) -> Result<Altered, SqlError> {
+    if catalog.has(to) {
+        let message = format!("relation \"{to}\" already exists");
+        return Err(SqlError::new(code::DUPLICATE_TABLE, message));
+    }
+    let mut change = Pending::default();
+    let new = (to.into(), NewSequence::of(sequence).encode());
+    change.redefined.insert(sequence.number, new);
+    let is_it = |column: &Column| matches!(&column.default, Some(Default::Sequence(name, _)) if *name == sequence.name);
+    for table in catalog.all_tables() {
+        if table.columns.iter().any(is_it) {
+            let mut table = Table::clone(table);
+            for column in table.columns.iter_mut().filter(|column| is_it(column)) {
+                column.default = Some(Default::Sequence(to.into(), None));
+            }
+            let new = (table.name.as_str().into(), table.encode());
+            change.redefined.insert(table.number, new);
+        }
+    }
+    Ok(Altered {
+        change,
+        indexes: Vec::new(),
+        sequences: Vec::new(),
+        unchecked: Unchecked {
+            table: sequence.number,
             name: to.into(),
             constraints: Vec::new(),
         },
@@ -931,10 +973,15 @@ impl<'a> Draft<'a> {
                 }
                 Err(self.no_constraint(name))
             }
+            TableChange::SetOwner(owner) => check_owner(owner.as_ref(), self.catalog),
             TableChange::RenameConstraint { name, to } => self.rename_constraint(name, to),
             TableChange::Rename { to } => {
                 self.check_new_name(to)?;
+                let old_key = self.table.key_name();
                 let old = std::mem::replace(&mut self.table().name, to.clone());
+                if let (Some(old), Some(new)) = (old_key, self.table.key_name()) {
+                    self.rename_comments(&old, &new);
+                }
                 for reference in &mut self.table().references {
                     if reference.table == old {
                         reference.table.clone_from(to);
@@ -971,15 +1018,17 @@ impl<'a> Draft<'a> {
         } else if column.default.is_some() {
             "already has a default value"
         } else {
-            let options = plan_numbers(options, column.ty)?;
-            let sequence = constraint_name(&self.table.name, Some(name), "seq", |name| {
-                self.is_taken(name)
-            });
-            let new = NewSequence {
-                table: self.table.name.clone(),
-                column: index,
-                options,
+            let sequence = match sequence_name(options) {
+                Some(name) => {
+                    self.check_new_name(&name)?;
+                    name
+                }
+                None => constraint_name(&self.table.name, Some(name), "seq", |name| {
+                    self.is_taken(name)
+                }),
             };
+            let options = plan_numbers(options, column.ty, None)?;
+            let new = NewSequence::of_column(self.table.name.clone(), index, options);
             self.sequences.push((sequence, new));
             self.table().columns[index].default = Some(Default::Number(kind));
             return Ok(());
@@ -1278,7 +1327,7 @@ impl<'a> Draft<'a> {
     /// The value that a new column has in the rows that are there.
     fn value_for_old_rows(&self, column: &Column) -> Result<Value, SqlError> {
         let is_random = match &column.default {
-            Some(Default::UuidV7 | Default::UuidV4) => true,
+            Some(Default::UuidV7 | Default::UuidV4 | Default::Sequence(..)) => true,
             Some(Default::Computed(_, value)) => value.has(|e| e.is_random()),
             _ => false,
         };
@@ -1307,7 +1356,10 @@ impl<'a> Draft<'a> {
         self.indexes.retain(|(_, i)| !i.columns.contains(&index));
         let table = self.table();
         table.references.retain(|r| !r.columns.contains(&index));
-        table.sequences.retain(|sequence| sequence.column != index);
+        table.sequences.retain(|sequence| {
+            let owner = sequence.owner.as_ref();
+            owner.is_none_or(|owner| owner.column != index)
+        });
         table.checks.retain(|check| !check.reads.contains(&index));
         table.columns[index].drop();
         Ok(())
@@ -1346,6 +1398,7 @@ impl<'a> Draft<'a> {
         let found = names.find(|found| *found == name).expect("it is there");
         *found = to.into();
         table.checks.sort_by(|a, b| a.name.cmp(&b.name));
+        self.rename_comments(name, to);
         Ok(())
     }
 
@@ -1354,11 +1407,41 @@ impl<'a> Draft<'a> {
         let mut indexes = self.indexes.iter_mut();
         let found = indexes.find(|(index, _)| index == name);
         found.expect("it is there").0 = to.into();
+        self.rename_comments(name, to);
         Ok(())
+    }
+
+    /// Takes away the comments on what is gone.
+    fn forget_comments(&mut self) {
+        let is_gone = |(part, name): &(Part, String)| match part {
+            Part::Constraint => !self.has_constraint(name),
+            Part::Index => {
+                self.indexes.iter().all(|(index, _)| index != name)
+                    && self.table.key_name().as_ref() != Some(name)
+            }
+        };
+        let of_parts = self.table.comments.parts.keys();
+        let parts: Vec<_> = of_parts.filter(|key| is_gone(key)).cloned().collect();
+        let of_columns = self.table.comments.columns.keys().copied();
+        let is_dropped = |index: &usize| self.table.columns[*index].is_dropped();
+        let columns: Vec<_> = of_columns.filter(is_dropped).collect();
+        if parts.is_empty() && columns.is_empty() {
+            return;
+        }
+        let comments = Arc::make_mut(&mut self.table().comments);
+        comments.parts.retain(|key, _| !parts.contains(key));
+        comments.columns.retain(|key, _| !columns.contains(key));
+    }
+
+    fn rename_comments(&mut self, name: &str, to: &str) {
+        if self.table.comments.has(name) {
+            Arc::make_mut(&mut self.table().comments).rename(name, to);
+        }
     }
 
     /// Compares it with the table as it was.
     fn finish(mut self, old: &Arc<Table>) -> Result<Altered, SqlError> {
+        self.forget_comments();
         if self
             .table
             .columns
@@ -1389,10 +1472,8 @@ impl<'a> Draft<'a> {
             if !table.sequences.contains(sequence) {
                 pending.dropped.insert(sequence.number);
             } else if is_renamed {
-                let definition = NewSequence {
-                    table: table.name.clone(),
-                    ..NewSequence::of(sequence)
-                };
+                let mut definition = NewSequence::of(sequence);
+                definition.rename_table(&table.name);
                 let new = (sequence.name.as_str().into(), definition.encode());
                 pending.redefined.insert(sequence.number, new);
             }
@@ -1439,7 +1520,7 @@ impl<'a> Draft<'a> {
             (name, index)
         });
         let sequences = self.sequences.into_iter().map(|(name, mut new)| {
-            new.table.clone_from(&table.name);
+            new.rename_table(&table.name);
             (name, new)
         });
         Ok(Altered {

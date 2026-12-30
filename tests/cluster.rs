@@ -1202,6 +1202,39 @@ async fn nodes_number_their_rows_differently() {
         let other: i32 = text(&one, &insert).await.unwrap().parse().unwrap();
         assert!(other > 2, "{other}");
     }
+
+    // One for two tables, whichever node changes it.
+    let sql = "CREATE SEQUENCE shared INCREMENT BY 10;
+        CREATE TABLE a (id bigint DEFAULT nextval('shared') PRIMARY KEY, n int);
+        CREATE TABLE b (id bigint DEFAULT nextval('shared') PRIMARY KEY, n int)";
+    one.batch_execute(sql).await.unwrap();
+    let inserts = ["a", "b"].map(|t| format!("INSERT INTO {t} (n) VALUES (1), (2), (3)"));
+    for _ in 0..30 {
+        let results = tokio::join!(text(&one, &inserts[0]), text(&two, &inserts[1]));
+        assert!(matches!(results, (Ok(_), Ok(_))), "{results:?}");
+    }
+    let count = "SELECT count(*), count(DISTINCT id), count(*) FILTER (WHERE id % 10 <> 1)
+        FROM (SELECT id FROM a UNION ALL SELECT id FROM b) AS both_of_them";
+    assert_eq!(text(&two, count).await.unwrap(), "180|180|0");
+    let next = "INSERT INTO b (n) VALUES (4) RETURNING id";
+    for (n, client) in [&one, &two, &one].into_iter().enumerate() {
+        let start = 100_000 * (n + 1);
+        let sql = format!("ALTER SEQUENCE shared RESTART WITH {start}");
+        text(client, &sql).await.unwrap();
+        assert_eq!(text(&two, next).await.unwrap(), start.to_string());
+        let other: usize = text(&one, next).await.unwrap().parse().unwrap();
+        assert!(other > start && other.is_multiple_of(10), "{other}");
+    }
+    // What the other node has taken is for other steps.
+    let sql = "ALTER SEQUENCE shared INCREMENT BY 7 RESTART WITH 1000000";
+    text(&one, sql).await.unwrap();
+    text(&two, next).await.unwrap();
+    text(&one, "ALTER SEQUENCE shared INCREMENT BY -1 MINVALUE -100")
+        .await
+        .unwrap();
+    let first: i64 = text(&two, next).await.unwrap().parse().unwrap();
+    let second: i64 = text(&two, next).await.unwrap().parse().unwrap();
+    assert_eq!(second, first - 1);
 }
 
 /// Users are the same on all nodes. If the node that knows them best is away, the others go by what they have heard.

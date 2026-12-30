@@ -575,6 +575,7 @@ mod tests {
             references: Vec::new(),
             indexes: Vec::new(),
             sequences: Vec::new(),
+            comments: Arc::default(),
         })
     }
 

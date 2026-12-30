@@ -7,12 +7,13 @@ use bigdecimal::{BigDecimal, RoundingMode};
 use serde::{Deserialize, Serialize};
 
 use super::addition::load_row;
+use super::comments::Comments;
 use super::enums::{self, Definition, ENUM_VERSION, Enum, Made, Types};
 use super::error::{SqlError, code};
 use super::expr::Expr;
 use super::interval::Interval;
 use super::plan::{self, Computed, Derived, Operation, Reader, Windowed};
-use super::sequence::{NewSequence, SEQUENCE_VERSION, Sequence};
+use super::sequence::{FREE_SEQUENCE_VERSION, NewSequence, SEQUENCE_VERSION, Sequence};
 use super::system::{SchemaTable, System};
 use super::user::{self, USER_VERSION, User, Users};
 use super::value::{POSTGRES_EPOCH, Type, Value, out_of_range};
@@ -76,6 +77,9 @@ pub(crate) struct Table {
     /// Those of its columns. The shards don't need them.
     #[serde(skip)]
     pub sequences: Vec<Arc<Sequence>>,
+    /// The shards don't need them either.
+    #[serde(skip)]
+    pub comments: Arc<Comments>,
 }
 
 /// An index of a table. The shards keep it up to date, see `src/indexes.rs`.
@@ -187,6 +191,7 @@ impl Unique {
             references: Vec::new(),
             indexes: Vec::new(),
             sequences: Vec::new(),
+            comments: Arc::default(),
         };
         Self {
             name: name.into(),
@@ -226,8 +231,12 @@ impl Listing {
         name: &str,
         definition: &[u8],
     ) -> Option<Self> {
-        let version = Value::load(&mut &*definition)?;
-        if version == Value::Int(SEQUENCE_VERSION) {
+        let (comments, mut rest) = Comments::decode(definition)?;
+        let version = Value::load(&mut rest)?;
+        if [SEQUENCE_VERSION, FREE_SEQUENCE_VERSION].contains(&match version {
+            Value::Int(version) => version,
+            _ => 0,
+        }) {
             let sequence = NewSequence::decode(definition)?;
             return Some(Self::Sequence((number, redefined), name.into(), sequence));
         }
@@ -241,11 +250,16 @@ impl Listing {
             return Some(Self::User(name, user));
         }
         if version == Value::Int(ENUM_VERSION) {
-            let ty = Definition::decode(definition)?;
+            let ty = Definition::decode(Comments::decode(definition)?.1)?;
             let is_named = enums::entry_name(&ty.name) == name.into();
             let entry = (number, redefined);
             let ty = ty.share();
-            return is_named.then_some(Self::Type(Made { entry, ty }));
+            let comments = Arc::new(comments);
+            return is_named.then_some(Self::Type(Made {
+                entry,
+                ty,
+                comments,
+            }));
         }
         let Value::Int(version) = version else {
             return None;
@@ -504,6 +518,9 @@ pub(crate) enum Default {
     UuidV4,
     /// The next number of the sequence that the table has for this column.
     Number(Numbered),
+    /// The next number of the sequence with this name. Its number is only filled in when all sequences are known. It is
+    /// `None` if there is none with the name.
+    Sequence(String, Option<TableNumber>),
     /// Anything else, with its SQL, which is what is stored.
     Computed(String, Expr),
 }
@@ -821,8 +838,27 @@ impl Table {
     /// The sequence that a column gets its numbers from. A `serial` column that has lost its default keeps its sequence,
     /// and can get another one as an identity column. Then the newest counts.
     pub fn sequence_of(&self, column: usize) -> Option<&Arc<Sequence>> {
-        let of_column = self.sequences.iter().filter(|s| s.column == column);
+        let of_column = self.sequences_owned_by(column).filter(|s| s.is_of_column);
         of_column.max_by_key(|sequence| sequence.number)
+    }
+
+    /// Whether the default of a column is the next number of this sequence.
+    pub fn takes_numbers_from(&self, sequence: &Arc<Sequence>) -> bool {
+        let mut columns = self.columns.iter().enumerate();
+        columns.any(|(index, column)| match &column.default {
+            Some(Default::Sequence(_, number)) => *number == Some(sequence.number),
+            Some(Default::Number(_)) => self.sequence_of(index) == Some(sequence),
+            _ => false,
+        })
+    }
+
+    /// All that are dropped with a column.
+    pub fn sequences_owned_by(&self, column: usize) -> impl Iterator<Item = &Arc<Sequence>> {
+        let is_it = move |sequence: &&Arc<Sequence>| {
+            let owner = sequence.owner.as_ref();
+            owner.is_some_and(|owner| owner.column == column)
+        };
+        self.sequences.iter().filter(is_it)
     }
 
     /// Whether the table was made without a primary key, see [`Column::row_id`].
@@ -878,6 +914,7 @@ impl Table {
             references: Vec::new(),
             indexes: Vec::new(),
             sequences: Vec::new(),
+            comments: Arc::default(),
         }
     }
 
@@ -1046,6 +1083,15 @@ impl Table {
         }
     }
 
+    /// Drops the other foreign keys, with their comments.
+    pub fn keep_references(&mut self, is_kept: impl Fn(&Reference) -> bool) {
+        for reference in self.references.extract_if(.., |r| !is_kept(r)) {
+            if self.comments.has(&reference.name) {
+                Arc::make_mut(&mut self.comments).forget(&reference.name);
+            }
+        }
+    }
+
     /// The stored form of everything except the id and the name.
     pub fn encode(&self) -> Arc<[u8]> {
         let mut out = Vec::new();
@@ -1057,7 +1103,9 @@ impl Table {
         let has_action =
             |r: &Reference| (r.on_delete, r.on_update) != (Action::Nothing, Action::Nothing);
         let is_to_unique = |r: &Reference| r.to.is_some();
+        let has_sequence = |c: &Column| matches!(c.default, Some(Default::Sequence(..)));
         let version = match &self.placed_by {
+            Some(_) if self.columns.iter().any(has_sequence) => 23,
             Some(_) if self.references.iter().any(is_to_unique) => 20,
             Some(_) if self.columns.iter().any(|c| is_newest_type(c.ty)) => 18,
             Some(_) if self.columns.iter().any(|c| is_new_type(c.ty)) => 14,
@@ -1094,6 +1142,7 @@ impl Table {
                 Some(Default::UuidV4) => (4, Value::Null),
                 Some(Default::Number(kind)) => (5, Value::Int(*kind as i64)),
                 Some(Default::Computed(sql, _)) => (6, Value::Text(sql.clone())),
+                Some(Default::Sequence(name, _)) => (7, Value::Text(name.clone())),
             };
             put(Value::Int(kind));
             put(constant);
@@ -1155,10 +1204,11 @@ impl Table {
                 put(Value::Array(to.collect()));
             }
         }
-        out.into()
+        self.comments.encode(out.into())
     }
 
-    pub fn decode(number: TableNumber, name: &str, mut input: &[u8]) -> Option<Self> {
+    pub fn decode(number: TableNumber, name: &str, definition: &[u8]) -> Option<Self> {
+        let (comments, mut input) = Comments::decode(definition)?;
         let input = &mut input;
         fn int(input: &mut &[u8]) -> Option<i64> {
             match Value::load(input)? {
@@ -1167,7 +1217,7 @@ impl Table {
             }
         }
         let version = int(input)?;
-        if !matches!(version, 1..=4 | 7 | 8 | 10 | 12 | 14 | 18 | 20) {
+        if !matches!(version, 1..=4 | 7 | 8 | 10 | 12 | 14 | 18 | 20 | 23) {
             return None;
         }
         let mut columns = Vec::new();
@@ -1209,6 +1259,10 @@ impl Table {
                     Some(Default::Number(*kind))
                 }
                 6 => None,
+                7 => match constant {
+                    Value::Text(name) => Some(Default::Sequence(name, None)),
+                    _ => return None,
+                },
                 _ => return None,
             };
             let mut column = Column {
@@ -1337,6 +1391,7 @@ impl Table {
             references,
             indexes: Vec::new(),
             sequences: Vec::new(),
+            comments: Arc::new(comments),
         });
         let checks = checks.into_iter().zip(are_checks_valid);
         let checks = checks.map(|((name, sql), is_valid)| {
@@ -1411,26 +1466,58 @@ struct Sequences {
 }
 
 impl Sequences {
-    /// `None` if it can't be one of this table.
+    /// `None` if it can't be one of this table, which is that of the owner.
     fn add(
         &mut self,
-        table: &mut Table,
+        table: Option<&mut Table>,
         number: (TableNumber, Version),
         name: String,
-        new: &NewSequence,
+        new: NewSequence,
         is_new: bool,
     ) -> Option<()> {
-        let column = table.columns.get(new.column)?;
-        if column.is_dropped() || !matches!(column.ty, Type::Int2 | Type::Int4 | Type::Int8) {
+        let column = match (&table, &new.owner) {
+            (Some(table), Some(owner)) => Some(table.columns.get(owner.column)?),
+            (None, None) => None,
+            _ => return None,
+        };
+        let ty = new.ty.or(column.map(|column| column.ty))?;
+        if column.is_some_and(Column::is_dropped)
+            || !matches!(ty, Type::Int2 | Type::Int4 | Type::Int8)
+        {
             return None;
         }
-        let mut sequence = Sequence::new(name.clone(), number, table, new.column, new.options);
+        let mut sequence = Sequence::new(name.clone(), number, ty, new);
         sequence.is_new = is_new;
         let sequence = Arc::new(sequence);
-        table.sequences.push(sequence.clone());
+        if let Some(table) = table {
+            table.sequences.push(sequence.clone());
+        }
         self.names.insert(name, number.0);
         self.by_number.insert(number.0, sequence);
         Some(())
+    }
+
+    /// Fills in the numbers of the sequences that are defaults.
+    fn fill_in(&self, tables: &mut HashMap<String, Arc<Table>>) {
+        for table in tables.values_mut() {
+            let number_of = |column: &Column| match &column.default {
+                Some(Default::Sequence(name, number)) => {
+                    let new = self.names.get(name).copied();
+                    (new != *number).then_some(new)
+                }
+                _ => None,
+            };
+            if !table.columns.iter().any(|c| number_of(c).is_some()) {
+                continue;
+            }
+            for column in &mut Arc::make_mut(table).columns {
+                if let Some(new) = number_of(column)
+                    && let Some(Default::Sequence(_, number)) = &mut column.default
+                {
+                    *number = new;
+                }
+            }
+        }
     }
 }
 
@@ -1493,8 +1580,11 @@ impl Catalog {
                     indexes.insert(name, (index.table, number.0));
                 }
                 Listing::Sequence(number, name, new) => {
-                    let of = tables.get_mut(&new.table)?;
-                    sequences.add(of, number, name, &new, false)?;
+                    let of = match &new.owner {
+                        Some(owner) => Some(tables.get_mut(&owner.table)?),
+                        None => None,
+                    };
+                    sequences.add(of, number, name, new, false)?;
                 }
                 Listing::User(name, user) => users.insert(name, user),
                 Listing::Type(made) => types.insert(made),
@@ -1503,10 +1593,11 @@ impl Catalog {
                 }
             }
         }
-        let tables: HashMap<_, _> = tables
+        let mut tables: HashMap<_, _> = tables
             .into_iter()
             .map(|(name, table)| (name, Arc::new(table)))
             .collect();
+        sequences.fill_in(&mut tables);
         Some(Self {
             referrers: referrers(&tables),
             tables,
@@ -1575,6 +1666,7 @@ impl Catalog {
             Listing::Table(mut table) => {
                 table.is_new = true;
                 new.tables.insert(table.name.clone(), Arc::new(table));
+                new.sequences.fill_in(&mut new.tables);
             }
             Listing::Index(numbers, name, index) => {
                 let table = new.tables.get_mut(&index.table).ok_or_else(changed)?;
@@ -1585,10 +1677,16 @@ impl Catalog {
                 new.indexes.insert(name, (index.table, number));
             }
             Listing::Sequence(numbers, name, sequence) => {
-                let table = new.tables.get_mut(&sequence.table).ok_or_else(changed)?;
-                let table = Arc::make_mut(table);
-                let added = new.sequences.add(table, numbers, name, &sequence, true);
+                let table = match &sequence.owner {
+                    Some(owner) => {
+                        let table = new.tables.get_mut(&owner.table).ok_or_else(changed)?;
+                        Some(Arc::make_mut(table))
+                    }
+                    None => None,
+                };
+                let added = new.sequences.add(table, numbers, name, sequence, true);
                 added.ok_or_else(changed)?;
+                new.sequences.fill_in(&mut new.tables);
             }
             Listing::User(name, user) => new.users.insert(name, user),
             Listing::Type(made) => new.types.insert(made),
@@ -1629,10 +1727,13 @@ impl Catalog {
                 for sequence in &mut Arc::make_mut(table).sequences {
                     if is_new(sequence.number) {
                         Arc::make_mut(sequence).is_new = true;
-                        let sequences = &mut new.sequences.by_number;
-                        sequences.insert(sequence.number, sequence.clone());
                     }
                 }
+            }
+        }
+        for (number, sequence) in &mut new.sequences.by_number {
+            if is_new(*number) {
+                Arc::make_mut(sequence).is_new = true;
             }
         }
         new.referrers = referrers(&new.tables);
@@ -1822,6 +1923,7 @@ mod tests {
             references: Vec::new(),
             indexes: Vec::new(),
             sequences: Vec::new(),
+            comments: Arc::default(),
         };
         table.columns[0].default = Some(Default::UuidV7);
         table.columns[2].default = Some(Default::Constant(Value::Text("none".into())));

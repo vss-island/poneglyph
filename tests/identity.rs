@@ -122,6 +122,24 @@ fn a_sequence_goes_on_after_setval_and_a_restart() {
     let db = Arc::new(Database::open(&path).unwrap());
     let next = "INSERT INTO u DEFAULT VALUES RETURNING id";
     assert_eq!(number(&mut db.connect().unwrap(), next), 3);
+    // The same for one that was made by itself, and what others say about it.
+    let mut connection = db.connect().unwrap();
+    connection
+        .run(
+            "BEGIN; CREATE SEQUENCE s AS smallint INCREMENT BY 5; COMMENT ON SEQUENCE s IS 'by itself'; \
+             CREATE TABLE v (id int DEFAULT nextval('s'), n int); COMMENT ON COLUMN v.n IS 'n'; \
+             SELECT nextval('s'); ALTER SEQUENCE s RESTART WITH 50; INSERT INTO v (n) VALUES (1); COMMIT",
+        )
+        .unwrap();
+    drop(connection);
+    drop(db);
+    let db = Arc::new(Database::open(&path).unwrap());
+    let mut connection = db.connect().unwrap();
+    let next = "INSERT INTO v (n) VALUES (2) RETURNING id";
+    assert_eq!(number(&mut connection, next), 55);
+    let shown =
+        "SELECT count(*) FROM pg_description WHERE objoid IN ('s'::regclass, 'v'::regclass)";
+    assert_eq!(number(&mut connection, shown), 2);
 }
 
 /// Each client makes its table and fills it in one transaction, while the others do the same. Then two can have used the

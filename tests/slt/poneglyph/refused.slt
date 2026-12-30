@@ -9,10 +9,7 @@ statement error (0A000)
 SELECT lag(a) IGNORE NULLS OVER (ORDER BY a) FROM t
 
 statement error (0A000)
-SELECT x.a FROM t x NATURAL JOIN t y
-
-statement error (0A000)
-SELECT x.a FROM t x JOIN (t y JOIN t z ON y.a = z.a) ON x.a = y.b
+SELECT x.a FROM t x JOIN (t y JOIN t z USING (a)) ON x.a = y.b
 
 statement error (42601)
 SELECT x.a FROM t x JOIN t y
@@ -164,9 +161,6 @@ CREATE TABLE u (a integer PRIMARY KEY, b timestamptz CHECK (b < now()))
 
 statement error (0A000)
 CREATE TABLE u (a integer PRIMARY KEY, CHECK (a > 0) NO INHERIT)
-
-statement error (0A000)
-CREATE TABLE u (a integer PRIMARY KEY, b integer REFERENCES t (a) ON DELETE RESTRICT DEFERRABLE)
 
 statement error (0A000)
 CREATE TABLE u (a integer PRIMARY KEY, b integer REFERENCES t (a) MATCH FULL)

@@ -142,6 +142,7 @@ impl ViewPlan {
             columns,
             reads: seen.take(),
             sql,
+            comments: Arc::default(),
         })
     }
 

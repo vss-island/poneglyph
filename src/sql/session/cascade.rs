@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::shard::MAX_TRANSACTION;
-use crate::sql::catalog::Action;
+use crate::sql::catalog::{Action, Deferral};
 use crate::sql::plan::default_value;
 use crate::sql::plan::{Change, MAX_CHANGED};
 use crate::sql::select::subquery::ValueSet;
@@ -167,7 +167,12 @@ impl Open {
         gone: &Gone,
         next: &mut VecDeque<Gone>,
     ) -> Result<(), SqlError> {
-        let has_action = |r: &Reference| r.on_delete.changes_rows() || r.on_update.changes_rows();
+        let is_for_now = |r: &Reference, action: Action| {
+            // Without this, a foreign key that waits would look at the end of the transaction.
+            let is_strict = action == Action::Restrict && r.deferral != Deferral::Never;
+            action.changes_rows() || is_strict
+        };
+        let has_action = |r: &Reference| is_for_now(r, r.on_delete) || is_for_now(r, r.on_update);
         let catalog = self.own.catalog(db).clone();
         let Target { of, table, to } = &gone.target;
         // Several constraints can have the same columns. An action must only happen for one of them.

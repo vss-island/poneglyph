@@ -14,13 +14,14 @@ use super::{
     Change, Conflict, Derived, Insert, MAX_CHANGED, OnConflict, Order, OutputColumn, Returning,
     Select, SortKey, Tables, blank_query, unsupported_clause,
 };
+use crate::numbers::TableNumber;
 use crate::sql::bind::{
     Binder, Scope, Typed, items_of, name_of, split_name, wrong_number_of_values,
 };
 use crate::sql::catalog::{Column, Default, Numbered, Relation, Table};
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::{Expr, Function};
-use crate::sql::system::{CatalogFunction, Known};
+use crate::sql::system::{CatalogFunction, Known, oid_of};
 use crate::sql::value::{Type, Value};
 
 pub(super) fn plan_insert(
@@ -584,6 +585,12 @@ fn is_default(e: &Ast) -> bool {
     matches!(e, Ast::Identifier(name) if name.quote_style.is_none() && name_of(name) == "default")
 }
 
+fn next_number(of: Option<TableNumber>) -> Expr {
+    let oid = of.map_or(Value::Null, |number| Value::Int(oid_of(number)));
+    let args = vec![Expr::Const(oid)];
+    Expr::Catalog(CatalogFunction::NextNumber, args, Known::default())
+}
+
 pub(crate) fn default_value(table: &Table, index: usize) -> Expr {
     let column = &table.columns[index];
     match &column.default {
@@ -601,9 +608,11 @@ pub(crate) fn default_value(table: &Table, index: usize) -> Expr {
         Some(Default::Computed(_, value)) => value.clone(),
         Some(Default::Number(_)) => {
             let sequence = table.sequence_of(index);
-            let oid = sequence.map_or(Value::Null, |sequence| Value::Int(sequence.oid()));
-            let args = vec![Expr::Const(oid)];
-            Expr::Catalog(CatalogFunction::NextNumber, args, Known::default())
+            next_number(sequence.map(|sequence| sequence.number))
         }
+        Some(Default::Sequence(_, number)) => match column.ty {
+            Type::Int2 | Type::Int4 | Type::Int8 => next_number(*number),
+            ty => Expr::Cast(next_number(*number).into(), Type::Int8, ty),
+        },
     }
 }

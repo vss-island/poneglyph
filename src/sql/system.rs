@@ -10,16 +10,17 @@ mod tables;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
-pub(crate) use functions::{CatalogFunction, Known, Privilege};
+pub(crate) use functions::{CatalogFunction, Known, Privilege, split_names};
 
 use super::USER;
 use super::catalog::{
     Catalog, Check, Column, DATABASE_NAME, Default, Deferral, Limit, Numbered, Reference, Table,
     UniqueKind,
 };
+use super::comments::Part;
 use super::enums::{Enum, Types};
 use super::float::Real;
-use super::sequence::Sequence;
+use super::sequence::{Owner, Sequence};
 use super::value::{Type, Value};
 use super::view::View;
 use crate::numbers::TableNumber;
@@ -276,6 +277,30 @@ pub(crate) struct System {
     types: Types,
     /// The names of all users by their oids.
     users: BTreeMap<i64, String>,
+    /// By the kind of what they are on, its oid and the number of the column, or 0.
+    comments: BTreeMap<(Kind, i64, usize), String>,
+}
+
+/// What a comment can be on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    /// A table, a view, an index, a sequence or a column.
+    Relation,
+    Constraint,
+    Type,
+}
+
+impl Kind {
+    const ALL: [Self; 3] = [Self::Relation, Self::Constraint, Self::Type];
+
+    /// The system table that lists them.
+    fn table(self) -> &'static str {
+        match self {
+            Self::Relation => "pg_class",
+            Self::Constraint => "pg_constraint",
+            Self::Type => "pg_type",
+        }
+    }
 }
 
 /// A row of `pg_class`.
@@ -354,6 +379,52 @@ impl Index {
     }
 }
 
+fn comments(
+    relations: &BTreeMap<i64, Listed>,
+    constraints: &BTreeMap<i64, Constraint>,
+    types: &Types,
+) -> BTreeMap<(Kind, i64, usize), String> {
+    let mut comments = BTreeMap::new();
+    let part = |table: &Table, part: Part, name: &str| {
+        let parts = &table.comments.parts;
+        parts.get(&(part, name.into())).cloned()
+    };
+    for (oid, listed) in relations {
+        let on = match listed {
+            Listed::Table(table) => &table.comments,
+            Listed::View(view) => &view.new.comments,
+            Listed::Sequence(sequence) => &sequence.comments,
+            Listed::Index(index) => {
+                let text = part(&index.table, Part::Index, &index.name);
+                comments.extend(text.map(|text| ((Kind::Relation, *oid, 0), text)));
+                continue;
+            }
+            Listed::Schema(_) => continue,
+        };
+        let whole = on.whole.iter().map(|text| (0, text));
+        let columns = on.columns.iter().map(|(column, text)| (column + 1, text));
+        let all = whole.chain(columns);
+        comments.extend(all.map(|(column, text)| ((Kind::Relation, *oid, column), text.clone())));
+    }
+    for (oid, constraint) in constraints {
+        let text = match constraint {
+            Constraint::Key(index) => match relations.get(index) {
+                Some(Listed::Index(index)) => part(&index.table, Part::Constraint, &index.name),
+                _ => None,
+            },
+            Constraint::Check(table, check) => part(table, Part::Constraint, &check.name),
+            Constraint::Reference(table, r) => part(table, Part::Constraint, &r.name),
+        };
+        comments.extend(text.map(|text| ((Kind::Constraint, *oid, 0), text)));
+    }
+    for made in types.all() {
+        let oid = made.ty.id().oid().into();
+        let whole = made.comments.whole.clone();
+        comments.extend(whole.map(|text| ((Kind::Type, oid, 0), text)));
+    }
+    comments
+}
+
 fn has_indexes(listed: &Listed) -> bool {
     matches!(listed, Listed::Table(t) if t.key_name().is_some() || !t.indexes.is_empty())
 }
@@ -369,6 +440,9 @@ impl System {
         let mut constraints = BTreeMap::new();
         for table in TABLES.iter() {
             relations.insert(table.oid, Listed::Schema(table.clone()));
+        }
+        for sequence in catalog.all_sequences() {
+            relations.insert(sequence.oid(), Listed::Sequence(sequence.clone()));
         }
         for view in catalog.all_views() {
             relations.insert(oid_of(view.number), Listed::View(view.clone()));
@@ -409,9 +483,6 @@ impl System {
                 };
                 relations.insert(oid, Listed::Index(index));
             }
-            for sequence in &table.sequences {
-                relations.insert(sequence.oid(), Listed::Sequence(sequence.clone()));
-            }
             for check in &table.checks {
                 let constraint = Constraint::Check(table.clone(), check.clone());
                 others.push((&check.name, table.number, constraint));
@@ -445,7 +516,9 @@ impl System {
         let (keys, rest): (Vec<_>, Vec<_>) = relations.iter().partition(|(_, r)| is_key(r));
         let names = keys.into_iter().chain(rest);
         let names = names.map(|(oid, r)| ((r.schema(), r.name().into()), *oid));
+        let comments = comments(&relations, &constraints, &catalog.types);
         Self {
+            comments,
             names: names.collect(),
             relations,
             constraints,
@@ -453,6 +526,30 @@ impl System {
             types: catalog.types.clone(),
             users,
         }
+    }
+
+    /// The comment on something, whose kind can be unknown.
+    fn comment(&self, kind: Option<&str>, oid: i64, column: usize) -> Option<&String> {
+        let mut kinds = Kind::ALL.into_iter();
+        kinds.find_map(|known| {
+            let is_asked = kind.is_none_or(|kind| kind == known.table());
+            self.comments
+                .get(&(known, oid, column))
+                .filter(|_| is_asked)
+        })
+    }
+
+    fn descriptions(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
+        let rows = self.comments.iter().map(|((kind, oid, column), comment)| {
+            let class = SchemaTable::find(None, kind.table()).map_or(0, |class| class.oid);
+            table.row([
+                ("objoid", Value::Int(*oid)),
+                ("classoid", Value::Int(class)),
+                ("objsubid", number(*column)),
+                ("description", text(comment)),
+            ])
+        });
+        rows.collect()
     }
 
     /// The indexes, in the order of their oids.
@@ -494,6 +591,7 @@ impl System {
             (_, "pg_indexes") => self.indexes_view(table),
             (_, "pg_sequence") => self.sequence_rows(table),
             (_, "pg_sequences") => self.sequences_view(table),
+            (_, "pg_description") => self.descriptions(table),
             (_, "pg_depend") => self.dependencies(table),
             (_, "pg_type") => type_rows(table, &self.types),
             (_, "pg_enum") => label_rows(table, &self.types),
@@ -1041,7 +1139,7 @@ impl System {
                 ("schemaname", text("public")),
                 ("sequencename", text(&sequence.name)),
                 ("sequenceowner", text(USER)),
-                ("data_type", Value::Int(sequence.ty.oid().into())),
+                ("data_type", text(sequence.ty.name())),
                 ("start_value", Value::Int(sequence.options.start)),
                 ("min_value", Value::Int(min)),
                 ("max_value", Value::Int(max)),
@@ -1059,14 +1157,17 @@ impl System {
         let mut rows = Vec::new();
         for (oid, listed) in self.tables() {
             for sequence in &listed.sequences {
-                let is_identity = listed.columns[sequence.column].identity().is_some()
-                    && listed.sequence_of(sequence.column) == Some(sequence);
+                let Some(Owner { column, .. }) = sequence.owner else {
+                    continue;
+                };
+                let is_identity = listed.columns[column].identity().is_some()
+                    && listed.sequence_of(column) == Some(sequence);
                 rows.push(table.row([
                     ("classid", Value::Int(class)),
                     ("objid", Value::Int(sequence.oid())),
                     ("refclassid", Value::Int(class)),
                     ("refobjid", Value::Int(oid)),
-                    ("refobjsubid", number(sequence.column + 1)),
+                    ("refobjsubid", number(column + 1)),
                     ("deptype", text(if is_identity { "i" } else { "a" })),
                 ]));
             }
@@ -1354,9 +1455,11 @@ fn default_sql(table: &Table, index: usize, default: &Default) -> String {
         Default::UuidV4 => "gen_random_uuid()".into(),
         Default::UuidV7 => "uuidv7()".into(),
         Default::Computed(sql, _) => format!("({sql})"),
-        Default::Number(_) => {
-            let sequence = table.sequence_of(index);
-            let name = sequence.map_or("", |s| &s.name);
+        Default::Number(_) | Default::Sequence(..) => {
+            let name = match default {
+                Default::Sequence(name, _) => name,
+                _ => table.sequence_of(index).map_or("", |s| &s.name),
+            };
             let name = super::system::quoted(name).replace('\'', "''");
             format!("nextval('{name}'::regclass)")
         }
