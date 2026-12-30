@@ -1,0 +1,74 @@
+# Rows by their complete key, also through PREPARE and with keys of char(n).
+
+statement ok
+CREATE TABLE codes (code char(5) PRIMARY KEY, n int)
+
+statement ok
+INSERT INTO codes VALUES ('ab', 1), ('abcde', 2)
+
+query I
+SELECT n FROM codes WHERE code = 'ab   '
+----
+1
+
+query I
+SELECT n FROM codes WHERE code = 'ab'::text
+----
+1
+
+query I
+SELECT n FROM codes WHERE code = 'ab '::text
+----
+
+statement ok
+PREPARE by_code (char(5)) AS SELECT n FROM codes WHERE code = $1
+
+query I
+EXECUTE by_code ('ab ')
+----
+1
+
+statement ok
+PREPARE by_text (text) AS SELECT n FROM codes WHERE code = $1
+
+query I
+EXECUTE by_text ('ab')
+----
+1
+
+query I
+EXECUTE by_text ('ab ')
+----
+
+query I
+EXECUTE by_text (NULL)
+----
+
+statement ok
+BEGIN
+
+statement ok
+UPDATE codes SET n = 10 WHERE code = 'ab'
+
+query I
+EXECUTE by_code ('ab')
+----
+10
+
+statement ok
+DELETE FROM codes WHERE code = 'ab'
+
+query I
+EXECUTE by_code ('ab')
+----
+
+statement ok
+ROLLBACK
+
+query I
+EXECUTE by_code ('ab')
+----
+1
+
+statement error (22012)
+SELECT n FROM codes WHERE code = 'ab' ORDER BY 1 / (n - 1)

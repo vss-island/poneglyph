@@ -6,7 +6,7 @@
 
 use crate::numbers::{AttemptNumber, TableNumber, Time};
 use crate::record::take;
-use crate::store::Keys;
+use crate::store::{Filtered, Keys};
 use crate::types::{RowKey, RowRange};
 
 // 1 to 3 were for accounts and transfers, which older versions had built in.
@@ -14,11 +14,15 @@ const ROW: u8 = 4;
 const DECISION: u8 = 5;
 const INDEX: u8 = 6;
 
-/// What the Bloom filters know: rows. Decisions are hardly ever looked up, and entries of indexes are only
-/// read in their order.
-pub(crate) fn filter_key(key: &[u8]) -> Option<&[u8]> {
-    (key[0] == ROW).then_some(key)
-}
+/// What the Bloom filters know: rows, and how the entries of indexes begin. Decisions are hardly ever looked up.
+pub(crate) const FILTERED: Filtered = Filtered {
+    one: |key| (key[0] == ROW).then_some(key),
+    beginning: |key| key.get(..INDEX_BEGINNING).filter(|_| key[0] == INDEX),
+};
+
+/// How much of an entry of an index the filters know. It is part of the file format, so it can't change. It has the
+/// number of the index and a whole integer, or half of a UUID.
+const INDEX_BEGINNING: usize = 5 + 1 + 8;
 
 fn key<const N: usize>(tag: u8, id: [u8; N]) -> Vec<u8> {
     [&[tag], &id[..]].concat()

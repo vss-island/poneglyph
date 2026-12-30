@@ -14,6 +14,12 @@ const IDENTITY: LogIdentity = LogIdentity {
     shard_count: ShardCount::new(2).unwrap(),
 };
 
+/// For [`key`]. The number is the beginning.
+const FILTERED: Filtered = Filtered {
+    one: |key| Some(key),
+    beginning: |key| key.get(..4),
+};
+
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
 fn open(directory: &MemDirectory, limit: usize) -> Result<Store, StorageError> {
@@ -27,9 +33,8 @@ fn open_with(
     limit: usize,
     cache: &'static Cache,
 ) -> Result<Store, StorageError> {
-    let filter_key: FilterKey = |key| key.get(..4);
     let directory = Box::new(directory.clone());
-    Store::open_with(directory, IDENTITY, limit, filter_key, cache).map(|(store, _)| store)
+    Store::open_with(directory, IDENTITY, limit, FILTERED, cache).map(|(store, _)| store)
 }
 
 #[test]
@@ -99,6 +104,9 @@ fn check(store: &Store, model: &Model) {
     for n in (0..3_000).step_by(37) {
         let key = key(n);
         assert_eq!(store.get(&key).unwrap().as_ref(), model.get(&key));
+        let found = read(store, Keys::with_prefix(&key[..4]));
+        assert_eq!(found.get(&key), model.get(&key));
+        assert_eq!(found.len(), usize::from(model.contains_key(&key)));
     }
     let (start, end) = (key(700), key(1_900));
     let part = read(
@@ -196,9 +204,8 @@ fn replaced_and_deleted_keys_stay_that_way() {
     check(&store, &model);
     assert!(store.runs.is_sorted_by(|a, b| a.level >= b.level));
 
-    let filter_key: FilterKey = |key| key.get(..4);
     let copy = Box::new(directory.clone());
-    let (reopened, found) = Store::open(copy, IDENTITY, 20_000, filter_key).unwrap();
+    let (reopened, found) = Store::open(copy, IDENTITY, 20_000, FILTERED).unwrap();
     assert_eq!(found, Some(checkpoint(777)));
     check(&reopened, &model);
     let files = directory.contents();
@@ -262,6 +269,74 @@ fn a_scan_works_in_both_directions() {
             assert!(found == want, "{owner} {direction:?}");
         }
     }
+}
+
+/// Runs of older versions have filters that know nothing of beginnings.
+#[test]
+fn a_range_with_one_beginning_reads_only_runs_that_can_have_it() {
+    let directory = MemDirectory::default();
+    let mut store = open(&directory, 1 << 20).unwrap();
+    let mut model = Model::new();
+    for round in 0..3 {
+        for n in (round..3_000).step_by(3) {
+            store.put(&key(n), &[round as u8; 20]);
+            model.insert(key(n), vec![round as u8; 20]);
+        }
+        store.freeze(checkpoint(1), Vec::new()).unwrap();
+        store.step_flush().unwrap();
+    }
+    let origins = |store: &Store, keys: &Keys| store.origins(store.filtered.shared(keys)).count();
+    let read_runs = |store: &Store| -> usize {
+        let keys = (0..3_000).map(|n| Keys::with_prefix(&key(n)[..4]));
+        keys.map(|keys| origins(store, &keys) - 1).sum()
+    };
+    assert_eq!(store.runs.len(), 3);
+    let runs = read_runs(&store);
+    // More are wrong than usual, because here the filters have both the beginnings and the whole keys.
+    assert!((3_000..3_600).contains(&runs), "{runs} runs");
+    check(&store, &model);
+    let start = key(5)[..4].to_vec();
+    let ends = [
+        ([&start[..], &[9]].concat(), true),
+        (key(6)[..4].to_vec(), true),
+        (key(6), false),
+    ];
+    for (end, has_one) in ends {
+        let start = start.clone();
+        assert_eq!(origins(&store, &Keys { start, end }) < 4, has_one);
+    }
+    let keys = Keys {
+        start: start[..3].to_vec(),
+        end: start.clone(),
+    };
+    assert_eq!(origins(&store, &keys), 4);
+
+    drop(store);
+    let run = run::file_name(1);
+    let mut bytes = directory.contents()[&run].clone();
+    run::remove_beginnings(&mut bytes, IDENTITY, 1);
+    let files = directory.contents().into_iter();
+    let files = files.map(|(name, old)| {
+        if name == run {
+            (name, bytes.clone())
+        } else {
+            (name, old)
+        }
+    });
+    let directory = MemDirectory::with_contents(files.collect());
+    let mut store = open(&directory, 1 << 20).unwrap();
+    assert!((5_000..5_600).contains(&read_runs(&store)));
+    check(&store, &model);
+    // Once it is written again, its filter knows them.
+    store.put(&key(1), &[1; 20]);
+    model.insert(key(1), vec![1; 20]);
+    store.freeze(checkpoint(2), Vec::new()).unwrap();
+    while store.has_work() {
+        store.step().unwrap();
+    }
+    assert_eq!(store.runs.len(), 1);
+    assert!(store.runs[0].run.has_beginnings);
+    check(&store, &model);
 }
 
 /// A change to any byte must be noticed when the store is opened or when the byte is needed.

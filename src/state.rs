@@ -181,7 +181,7 @@ impl State {
         identity: &LogIdentity,
         memory: usize,
     ) -> Result<(Self, Option<LogPosition>), StorageError> {
-        let (store, checkpoint) = Store::open(directory, *identity, memory, entry::filter_key)?;
+        let (store, checkpoint) = Store::open(directory, *identity, memory, entry::FILTERED)?;
         let last_at = checkpoint
             .as_ref()
             .map_or(Time::ZERO, |c| c.position.last_at);

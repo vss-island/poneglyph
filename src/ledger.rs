@@ -23,7 +23,7 @@ use crate::pace::Pace;
 use crate::question::{Ask, HoldsHaveEnded, ReadFailure, Tables};
 use crate::record::{Copies, TABLES_SHARD};
 use crate::replica::{Files, Members, OpenDirectory, Remedy, Replica, Settings, Vote, VoteFile};
-use crate::shard::{Shard, recover_all};
+use crate::shard::{Scope, Shard, recover_all};
 use crate::sql::error::SqlError;
 use crate::sql::select::{PartResult, Running, Scan};
 use crate::state::{State, Table};
@@ -398,7 +398,7 @@ impl Ledger {
     /// Answers these scans on this thread, as of the same moment, if all shards are here and have nothing else to do, and
     /// it doesn't take long. See [`Places::look`].
     ///
-    /// The scans must be of [`Latest`](crate::sql::select::ReadAt::Latest). If they take too long, that is an error, as
+    /// The scans must be of the same query, and [`Latest`](crate::sql::select::ReadAt::Latest). If they take too long, that is an error, as
     /// when a shard is asked.
     pub(crate) fn look(
         &self,
@@ -409,13 +409,20 @@ impl Ledger {
         let read = |states: &[(&State, Option<Time>)]| {
             let pace = Pace::strict_time(LOOKING_TIME);
             let scans = scans.iter().zip(states);
-            let parts = scans.map(|((_, scan), (state, at))| {
-                let part = Running::new(scan.clone()).run_as_of(*at, state, &pace);
-                part.expect("it can't pause")
-            });
-            parts.collect()
+            let shards = scans.map(|((_, scan), (state, at))| (scan, *state, *at));
+            Running::run_all(shards, &pace)
         };
         self.places().look(&shards, read)
+    }
+
+    /// Looks at a single shard, see [`Places::look`].
+    pub(crate) fn look_at<R>(
+        &self,
+        shard: ShardId,
+        scope: &Scope,
+        read: impl FnOnce(&State, Option<Time>) -> R,
+    ) -> Result<R, CantLook> {
+        self.places().look_at(shard, scope, read)
     }
 
     /// Asks each of these shards at the same time. The answers come in any order.

@@ -22,6 +22,8 @@ pub(in crate::sql) struct Part<S> {
     /// The shard has an index that the node which asks doesn't know, because another node has made it.
     pub(super) has_new_index: bool,
     pub(super) rows: Vec<Sortable>,
+    /// How many of the rows are from other shards, and so in no order with those of this one.
+    others: usize,
     /// The first row for each value of `DISTINCT ON`, if the rows don't come in order.
     firsts: HashMap<Vec<Value>, Sortable>,
     groups: Groups,
@@ -119,6 +121,7 @@ impl<S: Deref<Target = Select>> Part<S> {
             lacks_index: false,
             has_new_index: false,
             rows: Vec::new(),
+            others: 0,
             firsts: HashMap::new(),
             groups: Groups::new(),
             memory,
@@ -231,14 +234,18 @@ impl<S: Deref<Target = Select>> Part<S> {
             });
         }
         let sorted = !self.select.order.is_empty() && !self.is_ordered;
-        let is_full = |rows: &Vec<_>| self.needed.is_some_and(|n| rows.len() >= n);
+        let (needed, others) = (self.needed, self.others);
+        let is_full = |rows: &Vec<_>| needed.is_some_and(|n| rows.len() - others >= n);
         if !sorted && is_full(&self.rows) {
             return Ok(Progress::Full); // For LIMIT 0
         }
         if let Some(last) = &self.last
             && !goes_before(&self.select, row, last)?
         {
-            return Ok(Progress::More);
+            return Ok(match sorted {
+                true => Progress::More,
+                false => Progress::Full,
+            });
         }
         let row = sortable(&self.select, row)?;
         let (order, distinct) = (&self.select.order, self.select.distinct_on);
@@ -262,23 +269,39 @@ impl<S: Deref<Target = Select>> Part<S> {
                 .needed
                 .is_some_and(|n| self.rows.len() / 2 > n.max(100))
         {
-            sort(&self.select, &mut self.rows, self.needed);
-            // Comparing with it stops at the first difference, but a value that can't be computed has to be noticed.
-            // And a row that is let through is computed again, so what is random would have to be small twice.
-            let mut keys = sort_keys(&self.select);
-            let is_same = keys.next().is_some_and(|e| !e.has(Expr::is_random));
-            if is_same && keys.all(|e| matches!(e, Expr::Column(_))) {
-                self.last = self.rows.last().map(|(order, _)| order.clone());
-            }
-            if let Some(memory) = &mut self.memory {
-                memory.shrink_to(self.rows.iter().map(size_of_row).sum());
-            }
+            self.drop_late();
         }
         Ok(if !sorted && is_full(&self.rows) {
             Progress::Full
         } else {
             Progress::More
         })
+    }
+
+    /// Drops the rows that are too late in the order to be in the result. There must be enough of them.
+    fn drop_late(&mut self) {
+        sort(&self.select, &mut self.rows, self.needed);
+        // Comparing with it stops at the first difference, but a value that can't be computed has to be noticed.
+        // And a row that is let through is computed again, so what is random would have to be small twice.
+        let mut keys = sort_keys(&self.select);
+        let is_same = keys.next().is_some_and(|e| !e.has(Expr::is_random));
+        if is_same && keys.all(|e| matches!(e, Expr::Column(_))) {
+            self.last = self.rows.last().map(|(order, _)| order.clone());
+        }
+        if let Some(memory) = &mut self.memory {
+            memory.shrink_to(self.rows.iter().map(size_of_row).sum());
+        }
+    }
+
+    /// Makes it ready for the rows of another shard.
+    pub fn end_shard(&mut self) {
+        if self.select.order.is_empty() || self.select.grouping.is_some() {
+            return;
+        }
+        if self.needed.is_some_and(|n| n > 0 && self.rows.len() >= n) {
+            self.drop_late();
+        }
+        self.others = self.rows.len();
     }
 
     /// Keeps a row if none with the same values of `DISTINCT ON` goes before it.
