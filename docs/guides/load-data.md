@@ -23,7 +23,7 @@ COPY 2
 An empty value is null, and `""` is an empty text. Columns that aren't in the list get their default. If a line is wrong, none of the rows stay,
 and the error says which line it was.
 
-A file made by `pg_dump --data-only` for Postgres has `COPY` statements too. `psql -f` runs it.
+A file made by `pg_dump` for Postgres has `COPY` statements too. See [Move from Postgres](from-postgres.md).
 
 ## To a file
 

@@ -1,4 +1,4 @@
-//! The numbers that rows get by themselves: `GENERATED … AS IDENTITY` and `serial`.
+//! The numbers that rows get by themselves: `GENERATED … AS IDENTITY` and `serial`, and `CREATE SEQUENCE`.
 //!
 //! Such a column has a sequence. That is an entry of its own in the list of tables, like an index, with a table of one
 //! row that says which number was the last. To take a number, that row has to change. So that not every new row waits for
@@ -15,8 +15,9 @@ use std::time::{Duration, Instant};
 
 use tokio::task::block_in_place;
 
-use super::catalog::{Catalog, Column, Table, encode_row};
+use super::catalog::{Catalog, Column, Table, encode_row, from_stored, to_stored};
 use super::change::OwnRows;
+use super::comments::Comments;
 use super::error::{SqlError, code};
 use super::system::{CatalogFunction, number_of, oid_of};
 use super::value::{Type, Value};
@@ -31,7 +32,14 @@ const LARGE_BLOCK: u64 = 1024;
 /// If a block was enough for less than this time, the next one is larger.
 const SOON: Duration = Duration::from_secs(1);
 
-/// The sequence of a column.
+/// The column that a sequence is dropped with.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Owner {
+    /// The name of the table.
+    pub table: String,
+    pub column: usize,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Sequence {
     /// Shard 0 numbers it like a table.
@@ -40,11 +48,12 @@ pub(crate) struct Sequence {
     /// See [`Table::is_new`].
     pub is_new: bool,
     pub name: String,
-    /// The name of its table, and the position of the column there.
-    pub table: String,
-    pub column: usize,
+    pub owner: Option<Owner>,
+    /// Whether it was made together with its column, for a `serial` or an identity. Then it always has the same type.
+    pub is_of_column: bool,
     pub ty: Type,
     pub options: Options,
+    pub comments: Arc<Comments>,
     /// Its row, see [`State`].
     rows: Arc<Table>,
 }
@@ -112,9 +121,8 @@ impl Sequence {
     pub fn new(
         name: String,
         (number, version): (TableNumber, Version),
-        of: &Table,
-        column: usize,
-        options: Options,
+        ty: Type,
+        new: NewSequence,
     ) -> Self {
         let rows = Table {
             number,
@@ -133,16 +141,18 @@ impl Sequence {
             references: Vec::new(),
             indexes: Vec::new(),
             sequences: Vec::new(),
+            comments: Arc::default(),
         };
         Self {
             number,
             version,
             is_new: false,
             name,
-            table: of.name.clone(),
-            column,
-            ty: of.columns[column].ty,
-            options,
+            owner: new.owner,
+            is_of_column: new.ty.is_none(),
+            ty,
+            options: new.options,
+            comments: new.comments,
             rows: Arc::new(rows),
         }
     }
@@ -179,10 +189,11 @@ impl Sequence {
         let is_inside = |n: &i64| (min..=max).contains(n);
         let next = match state {
             None => Some(start),
+            // It can be outside after an ALTER SEQUENCE. Then there is nothing to count up to.
             Some(State {
                 last,
                 is_called: false,
-            }) => Some(last),
+            }) => Some(last).filter(is_inside),
             Some(State { last, .. }) => last.checked_add(increment).filter(is_inside),
         };
         let (what, end, other_end) = match increment > 0 {
@@ -230,6 +241,8 @@ pub(super) struct Block {
     left: u64,
     /// How many it had at first.
     size: u64,
+    /// How the sequence counted then. After an `ALTER SEQUENCE`, others may be next.
+    counts: Options,
     taken_at: Instant,
 }
 
@@ -267,7 +280,11 @@ impl Database {
     fn next_number(&self, sequence: &Arc<Sequence>) -> Result<i64, SqlError> {
         let block = self.blocks.of(sequence.number);
         let mut block = wait_for(&block);
-        let has_some = |b: &&mut Block| b.left > 0;
+        let has_some = |block: &&mut Block| {
+            let is_same = block.counts == sequence.options;
+            // Those of another type can be too large.
+            block.left > 0 && is_same && sequence.check_inside(block.next).is_ok()
+        };
         if let Some(block) = block.as_mut().filter(has_some) {
             let number = block.next;
             block.left -= 1;
@@ -292,6 +309,7 @@ impl Database {
             next: taken.first.saturating_add(increment),
             left: taken.count - 1,
             size,
+            counts: sequence.options,
             taken_at: Instant::now(),
         });
         Ok(taken.first)
@@ -577,21 +595,42 @@ impl Numbers {
 /// What is stored about a sequence, in the list of tables.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct NewSequence {
-    /// The name of the table.
-    pub table: String,
-    pub column: usize,
+    pub owner: Option<Owner>,
+    /// `None` for that of the column that it is made for, see [`Sequence::is_of_column`].
+    pub ty: Option<Type>,
     pub options: Options,
+    pub comments: Arc<Comments>,
 }
 
 /// Says that a definition is one of a sequence, see [`Listing`](super::catalog::Listing).
 pub(super) const SEQUENCE_VERSION: i64 = 11;
+/// The same for one that has a type of its own.
+pub(super) const FREE_SEQUENCE_VERSION: i64 = 24;
 
 impl NewSequence {
     pub fn of(sequence: &Sequence) -> Self {
         Self {
-            table: sequence.table.clone(),
-            column: sequence.column,
+            owner: sequence.owner.clone(),
+            ty: (!sequence.is_of_column).then_some(sequence.ty),
             options: sequence.options,
+            comments: sequence.comments.clone(),
+        }
+    }
+
+    /// The one that a new column gets its numbers from.
+    pub fn of_column(table: String, column: usize, options: Options) -> Self {
+        Self {
+            owner: Some(Owner { table, column }),
+            ty: None,
+            options,
+            comments: Arc::default(),
+        }
+    }
+
+    /// Gives the table that owns it another name.
+    pub fn rename_table(&mut self, name: &str) {
+        if let Some(owner) = &mut self.owner {
+            owner.table = name.into();
         }
     }
 
@@ -604,32 +643,60 @@ impl NewSequence {
             cycles,
         } = self.options;
         let optional = |n: Option<i64>| n.map_or(Value::Null, Value::Int);
-        encode_row(&[
-            Value::Int(SEQUENCE_VERSION),
-            Value::Text(self.table.clone()),
-            Value::Int(self.column as i64),
+        let (table, column) = match &self.owner {
+            Some(owner) => (
+                Value::Text(owner.table.clone()),
+                Value::Int(owner.column as i64),
+            ),
+            None => (Value::Null, Value::Null),
+        };
+        let version = match self.ty {
+            None => SEQUENCE_VERSION,
+            Some(_) => FREE_SEQUENCE_VERSION,
+        };
+        let mut row = vec![
+            Value::Int(version),
+            table,
+            column,
             Value::Int(start),
             Value::Int(increment),
             optional(min),
             optional(max),
             Value::Bool(cycles),
-        ])
+        ];
+        row.extend(self.ty.and_then(to_stored));
+        self.comments.encode(encode_row(&row))
     }
 
     pub fn decode(definition: &[u8]) -> Option<Self> {
+        let (comments, definition) = Comments::decode(definition)?;
         let values = super::addition::load_row(definition)?;
         let [
-            Value::Int(SEQUENCE_VERSION),
-            Value::Text(table),
-            Value::Int(column),
+            Value::Int(version),
+            table,
+            column,
             Value::Int(start),
             Value::Int(increment),
             min,
             max,
             Value::Bool(cycles),
+            ty @ ..,
         ] = &*values
         else {
             return None;
+        };
+        let owner = match (table, column) {
+            (Value::Text(table), Value::Int(column)) => Some(Owner {
+                table: table.clone(),
+                column: usize::try_from(*column).ok()?,
+            }),
+            (Value::Null, Value::Null) if *version == FREE_SEQUENCE_VERSION => None,
+            _ => return None,
+        };
+        let ty = match (*version, ty) {
+            (SEQUENCE_VERSION, []) => None,
+            (FREE_SEQUENCE_VERSION, [ty]) => Some(from_stored(ty)?),
+            _ => return None,
         };
         let optional = |value: &Value| match value {
             Value::Null => Some(None),
@@ -637,8 +704,8 @@ impl NewSequence {
             _ => None,
         };
         (*increment != 0).then_some(Self {
-            table: table.clone(),
-            column: usize::try_from(*column).ok()?,
+            owner,
+            ty,
             options: Options {
                 start: *start,
                 increment: *increment,
@@ -646,6 +713,7 @@ impl NewSequence {
                 max: optional(max)?,
                 cycles: *cycles,
             },
+            comments: Arc::new(comments),
         })
     }
 }
@@ -655,9 +723,13 @@ mod tests {
     use super::*;
 
     fn sequence(ty: Type, options: Options) -> Sequence {
-        let mut table = Table::of_numbers(TableNumber::new(1), 1);
-        table.columns[0].ty = ty;
-        Sequence::new("s".into(), (TableNumber::new(2), 0), &table, 0, options)
+        let new = NewSequence {
+            owner: None,
+            ty: Some(ty),
+            options,
+            comments: Arc::default(),
+        };
+        Sequence::new("s".into(), (TableNumber::new(2), 0), ty, new)
     }
 
     fn all(sequence: &Sequence, count: u64) -> (Vec<i64>, Option<SqlError>) {
@@ -694,6 +766,28 @@ mod tests {
     }
 
     #[test]
+    fn a_next_number_outside_new_bounds_is_not_given_out() {
+        // As after setval('s', 50, false) and an ALTER SEQUENCE.
+        let state = |last| {
+            Some(State {
+                last,
+                is_called: false,
+            })
+        };
+        let mut options = Options {
+            max: Some(20),
+            ..Options::default()
+        };
+        let error = sequence(Type::Int8, options).take(state(50), 32);
+        assert_eq!(error.unwrap_err().code, code::SEQUENCE_LIMIT);
+        let last = sequence(Type::Int8, options).take(state(20), 32).unwrap();
+        assert_eq!((last.first, last.count), (20, 1));
+        options.cycles = true;
+        let again = sequence(Type::Int8, options).take(state(50), 32).unwrap();
+        assert_eq!((again.first, again.count), (1, 20));
+    }
+
+    #[test]
     fn a_sequence_goes_down_and_around() {
         let options = Options {
             start: 5,
@@ -724,21 +818,28 @@ mod tests {
 
     #[test]
     fn a_sequence_can_be_read_back() {
-        let new = NewSequence {
-            table: "t".into(),
-            column: 3,
-            options: Options {
-                start: 5,
-                increment: -3,
-                min: None,
-                max: Some(6),
-                cycles: true,
-            },
+        let options = Options {
+            start: 5,
+            increment: -3,
+            min: None,
+            max: Some(6),
+            cycles: true,
         };
-        let bytes = new.encode();
-        assert_eq!(NewSequence::decode(&bytes), Some(new));
-        for len in 0..bytes.len() {
-            assert_eq!(NewSequence::decode(&bytes[..len]), None);
+        let of_column = NewSequence::of_column("t".into(), 3, options);
+        let owned = NewSequence {
+            ty: Some(Type::Int4),
+            ..of_column.clone()
+        };
+        let free = NewSequence {
+            owner: None,
+            ..owned.clone()
+        };
+        for new in [of_column, owned, free] {
+            let bytes = new.encode();
+            assert_eq!(NewSequence::decode(&bytes), Some(new));
+            for len in 0..bytes.len() {
+                assert_eq!(NewSequence::decode(&bytes[..len]), None);
+            }
         }
     }
 }

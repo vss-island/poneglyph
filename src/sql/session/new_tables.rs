@@ -114,6 +114,10 @@ impl Open {
             // If the transaction changes one, the commit fails anyway if somebody else has changed any table.
             let others = others.filter(|t| !t.is_new && !pending.redefined.contains_key(&t.number));
             needed.extend(others.map(|other| (other.number, other.version)));
+            if let Ok(sequences) = needed_sequences(catalog, table) {
+                let is_old = |(number, _): &KnownTable| !pending.redefined.contains_key(number);
+                needed.extend(sequences.into_iter().filter(is_old));
+            }
         }
         needed.extend(self.needed_by_types(catalog, &name));
         if let Some(view) = catalog.view(Some("public"), &name) {

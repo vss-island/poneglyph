@@ -13,6 +13,8 @@ use sqlparser::ast::{self, SetExpr, Statement as Sql};
 pub(crate) use alter::{AlterPlan, Altered, Constraint, Unchecked};
 use alter::{plan_alter_index, plan_alter_table};
 pub(crate) use check::check_condition;
+use comment::plan_comment;
+pub(crate) use comment::{CommentPlan, Commented};
 pub(crate) use computed::{Computed, JsonRows, PatternRows, SetFunction, Source};
 use copy::plan_copy;
 pub(crate) use copy::{CopyFrom, CopyTo};
@@ -31,6 +33,8 @@ pub(crate) use prepare::{check_preparable, parameter_types, plan_arguments};
 use query::{Untyped, plan_for_update, plan_query};
 pub(crate) use recursive::Step;
 pub(crate) use reference::NewReference;
+use sequence::plan_sequence;
+pub(crate) use sequence::{Restart, SequencePlan};
 pub(super) use settings::{COPY_IN_PARTS, check_setting, no_setting, setting};
 use settings::{plan_reset, plan_set, transaction_modes};
 pub(super) use subquery::plan_subquery;
@@ -65,6 +69,7 @@ use crate::shard::MAX_TRANSACTION;
 
 mod alter;
 mod check;
+mod comment;
 mod computed;
 mod copy;
 mod create_table;
@@ -79,6 +84,7 @@ mod prepare;
 mod query;
 mod recursive;
 mod reference;
+mod sequence;
 mod settings;
 mod subquery;
 mod truncate;
@@ -113,6 +119,9 @@ pub(crate) enum Plan {
     User(UserPlan),
     Type(TypePlan),
     Alter(AlterPlan),
+    /// `CREATE SEQUENCE` or `ALTER SEQUENCE`
+    Sequence(SequencePlan),
+    Comment(CommentPlan),
     CreateView(ViewPlan),
     Begin {
         read_only: bool,
@@ -546,9 +555,21 @@ pub(crate) fn plan(
             representation,
         } => plan_create_type(sql, name, representation.as_ref()),
         Sql::AlterType(alter) => plan_alter_type(alter),
+        Sql::Comment {
+            object_type,
+            object_name,
+            comment,
+            if_exists: false,
+        } => plan_comment(*object_type, object_name, comment.as_ref()),
         Sql::CreateRole(create) => plan_create_user(create),
         Sql::AlterRole { name, operation } => plan_alter_user(name, operation),
         Sql::AlterTable(alter) => plan_alter_table(alter, catalog),
+        Sql::CreateSequence {
+            temporary: false,
+            if_not_exists,
+            name,
+            sequence_options,
+        } => plan_sequence(name, *if_not_exists, sequence_options, &catalog.types),
         Sql::AlterIndex { name, operation } => plan_alter_index(name, operation),
         Sql::StartTransaction {
             modes,

@@ -1,4 +1,4 @@
-//! `DROP TABLE`, `DROP INDEX` and `DROP VIEW`.
+//! `DROP TABLE`, `DROP INDEX`, `DROP VIEW` and `DROP SEQUENCE`.
 
 use sqlparser::ast::{ObjectType, Statement as Sql};
 
@@ -13,6 +13,7 @@ pub(crate) enum DropKind {
     Table,
     Index,
     View,
+    Sequence,
 }
 
 /// Tables, indexes or views to drop. Whether they are there is only looked up when the statement runs.
@@ -52,6 +53,7 @@ pub(super) fn plan_drop(sql: &Sql) -> Result<Plan, SqlError> {
         ObjectType::Table => DropKind::Table,
         ObjectType::Index => DropKind::Index,
         ObjectType::View => DropKind::View,
+        ObjectType::Sequence => DropKind::Sequence,
         other => return Err(SqlError::unsupported(format!("DROP {other}"))),
     };
     if has_more {

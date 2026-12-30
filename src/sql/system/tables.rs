@@ -303,7 +303,7 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         name: "pg_sequences",
         oid: 12048,
         is_view: true,
-        columns: "schemaname? text, sequencename? text, sequenceowner? text, data_type? oid, start_value? \
+        columns: "schemaname? text, sequencename? text, sequenceowner? text, data_type? text, start_value? \
                   int8, min_value? int8, max_value? int8, increment_by? int8, cycle? bool, cache_size? \
                   int8, last_value? int8",
     },

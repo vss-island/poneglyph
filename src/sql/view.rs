@@ -13,6 +13,7 @@ use super::addition::load_row;
 use super::catalog::{
     Catalog, Column, DROPPED, Relation, Table, encode_row, from_stored, to_stored,
 };
+use super::comments::Comments;
 use super::error::{SqlError, code};
 use super::plan::parse_view;
 use super::value::{Type, Value};
@@ -34,6 +35,7 @@ pub(crate) struct NewView {
     pub reads: Vec<Read>,
     /// Its query, which was planned once.
     pub sql: String,
+    pub comments: Arc<Comments>,
 }
 
 /// A table or another view that a view reads.
@@ -100,10 +102,12 @@ impl NewView {
             values.push(Value::Int(read.columns.len() as i64));
             values.extend(read.columns.iter().cloned().map(Value::Text));
         }
-        Ok(encode_row(&values))
+        Ok(self.comments.encode(encode_row(&values)))
     }
 
     pub fn decode(definition: &[u8]) -> Option<Self> {
+        let (comments, definition) = Comments::decode(definition)?;
+        let comments = Arc::new(comments);
         let mut values = load_row(definition)?.into_iter();
         let mut next = || values.next();
         let text = |value| match value {
@@ -138,6 +142,7 @@ impl NewView {
             columns,
             reads,
             sql,
+            comments,
         })
     }
 
@@ -281,6 +286,7 @@ mod tests {
     #[test]
     fn a_definition_can_be_read_back() {
         let view = NewView {
+            comments: Arc::default(),
             columns: vec![
                 column("a", Type::Int4),
                 column("b c", Type::Text.array().unwrap()),

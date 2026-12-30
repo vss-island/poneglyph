@@ -1,0 +1,164 @@
+# Foreign keys that wait, but do not let what they refer to go away before. And some operators that only definitions made by Postgres have.
+
+statement ok
+CREATE TABLE a (id int PRIMARY KEY, code text UNIQUE)
+
+statement ok
+CREATE TABLE b (id int PRIMARY KEY, a int REFERENCES a ON DELETE RESTRICT ON UPDATE RESTRICT DEFERRABLE INITIALLY DEFERRED)
+
+statement ok
+CREATE TABLE c (id int PRIMARY KEY, code text REFERENCES a (code) ON DELETE RESTRICT DEFERRABLE)
+
+statement ok
+CREATE TABLE d (id int PRIMARY KEY, a int REFERENCES a ON DELETE RESTRICT ON UPDATE CASCADE DEFERRABLE INITIALLY DEFERRED)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO b VALUES (1, 5)
+
+statement ok
+INSERT INTO a VALUES (5, 'five')
+
+statement ok
+COMMIT
+
+statement ok
+BEGIN
+
+statement error (23503)
+DELETE FROM a WHERE id = 5
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement error (23503)
+UPDATE a SET id = 6 WHERE id = 5
+
+statement ok
+ROLLBACK
+
+statement ok
+UPDATE a SET code = 'V' WHERE id = 5
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM b
+
+statement ok
+DELETE FROM a WHERE id = 5
+
+statement ok
+COMMIT
+
+query ?
+SELECT count(*) FROM a
+----
+0
+
+statement ok
+INSERT INTO a VALUES (1, 'one'), (2, 'two')
+
+statement ok
+INSERT INTO c VALUES (1, 'one')
+
+statement ok
+BEGIN
+
+statement ok
+SET CONSTRAINTS ALL DEFERRED
+
+statement error (23503)
+DELETE FROM a WHERE id = 1
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+SET CONSTRAINTS ALL DEFERRED
+
+statement ok
+UPDATE a SET code = 'uno' WHERE id = 1
+
+statement ok
+UPDATE c SET code = 'uno'
+
+statement ok
+COMMIT
+
+query ?
+SELECT * FROM a JOIN c USING (code) ORDER BY 1
+----
+uno 1 1
+
+statement ok
+INSERT INTO d VALUES (1, 2), (2, NULL)
+
+statement ok
+UPDATE a SET id = 20 WHERE id = 2
+
+query ?
+SELECT * FROM d ORDER BY id
+----
+1 20
+2 NULL
+
+statement error (23503)
+DELETE FROM a WHERE id = 20
+
+statement ok
+DELETE FROM a WHERE id = 3
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO d VALUES (3, 99)
+
+statement ok
+DELETE FROM a WHERE id = 99
+
+statement error (23503)
+COMMIT
+
+query ?
+SELECT count(*) FROM d
+----
+2
+
+query ?
+SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'f' AND connamespace = current_schema()::regnamespace AND conname IN ('b_a_fkey', 'd_a_fkey') ORDER BY 1
+----
+b_a_fkey "FOREIGN KEY (a) REFERENCES a(id) ON UPDATE RESTRICT ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED"
+d_a_fkey "FOREIGN KEY (a) REFERENCES a(id) ON UPDATE CASCADE ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED"
+
+query ?
+SELECT 'abc' ~~ 'a%', 'abc' !~~ 'a%', 'ABC' ~~* 'a%', 'ABC' !~~* 'b%', NULL ~~ 'a', 'a%' OPERATOR(pg_catalog.~~) 'a\%'
+----
+t f t t NULL t
+
+query ?
+SELECT id FROM a WHERE code ~~ '%o' ORDER BY id
+----
+1
+20
+
+query error (42883)
+SELECT 1 ~~ 'a'
+
+query ?
+SELECT pg_is_in_recovery()
+----
+f
+
+statement ok
+DROP TABLE a, b, c, d

@@ -20,7 +20,8 @@ impl Open {
                 let message = format!("\"{name}\" is not a view");
                 return Err(SqlError::new(code::WRONG_OBJECT, message));
             };
-            let new = plan.resolve(&catalog)?;
+            let mut new = plan.resolve(&catalog)?;
+            new.comments = old.new.comments.clone();
             plan.check_replaces(old, &new, &catalog)?;
             if new == old.new {
                 return Ok(false);
