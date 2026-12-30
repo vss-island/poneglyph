@@ -16,6 +16,7 @@ mod memory;
 mod pattern;
 pub(crate) mod plan;
 pub(crate) mod select;
+mod sequence;
 pub(crate) mod session;
 mod system;
 mod templates;
@@ -58,6 +59,8 @@ pub struct Database {
     /// What the joins that are running use.
     join_memory: memory::Meter,
     templates: templates::Templates,
+    /// The numbers of sequences that this node can hand out.
+    blocks: sequence::Blocks,
 }
 
 impl Database {
@@ -125,6 +128,7 @@ impl Database {
             has_other_nodes,
             join_memory: memory::Meter::default(),
             templates: templates::Templates::default(),
+            blocks: sequence::Blocks::default(),
         })
     }
 
@@ -212,6 +216,7 @@ impl Database {
         let mut catalog = self.catalog.write().unwrap_or_else(PoisonError::into_inner);
         // Another connection may have loaded a newer one in the meantime.
         if (new.changes, new.as_of) > (catalog.changes, catalog.as_of) {
+            self.blocks.keep_those_in(&new);
             *catalog = Arc::new(new);
         }
         Ok(())

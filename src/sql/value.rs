@@ -36,6 +36,8 @@ pub enum Type {
     /// `int2vector` and `oidvector`: lists in the system tables that are arrays, but look like `1 2` and are numbered
     /// from 0.
     Vector(Element),
+    /// What some functions make for clients that read it as an object. The values are `Text`.
+    Json,
 }
 
 /// What the number of a [`Type::Named`] is of.
@@ -114,6 +116,7 @@ impl Type {
             Self::Named(Named::Schema) => "regnamespace",
             Self::Vector(element) if element.ty() == Self::Oid => "oidvector",
             Self::Vector(_) => "int2vector",
+            Self::Json => "json",
             Self::Array(element) => match element.ty() {
                 Self::Bool => "boolean[]",
                 Self::Int2 => "smallint[]",
@@ -125,7 +128,7 @@ impl Type {
                 Self::Timestamptz => "timestamp with time zone[]",
                 Self::Date => "date[]",
                 Self::Oid => "oid[]",
-                Self::Named(_) | Self::Array(_) | Self::Vector(_) => {
+                Self::Named(_) | Self::Array(_) | Self::Vector(_) | Self::Json => {
                     unreachable!("no array has these in it")
                 }
             },
@@ -148,6 +151,7 @@ impl Type {
             Self::Named(Named::Relation) => (2205, 2210),
             Self::Named(Named::Type) => (2206, 2211),
             Self::Named(Named::Schema) => (4089, 4090),
+            Self::Json => (114, 199),
             Self::Array(_) => (0, 0),
             Self::Vector(element) => match element.ty() {
                 Self::Oid => (30, 1013),
@@ -321,7 +325,7 @@ impl Value {
         };
         let trimmed = text.trim();
         Ok(match ty {
-            Type::Text => Self::Text(checked_text(text)?.into()),
+            Type::Text | Type::Json => Self::Text(checked_text(text)?.into()),
             Type::Bool => match trimmed.to_ascii_lowercase().as_str() {
                 "t" | "true" | "y" | "yes" | "on" | "1" => Self::Bool(true),
                 "f" | "false" | "n" | "no" | "off" | "0" => Self::Bool(false),
@@ -547,7 +551,7 @@ impl Value {
                 .map(|b| i64::from(i32::from_be_bytes(b)) + i64::from(POSTGRES_EPOCH_DAY))
                 .and_then(|day| date(day).ok()),
             // Nobody has a reason to send one.
-            Type::Vector(_) => None,
+            Type::Vector(_) | Type::Json => None,
             Type::Array(element) => match array_items(bytes)? {
                 Some(items) => {
                     let items = items.into_iter().map(|item| match item {

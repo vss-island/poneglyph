@@ -63,7 +63,7 @@ pub(super) fn choose_places(
     needed: Option<usize>,
     lookup: Option<&Lookup>,
 ) -> Choice {
-    let known = Known::new(table, select.filter.as_ref());
+    let known = KnownValues::new(table, select.filter.as_ref());
     let direction = |index: Option<&TableIndex>| known.direction(table, select, index);
     // Otherwise, reading the rows in their order is no better than sorting them.
     let has_order = |index: Option<&TableIndex>| needed.is_some() && direction(index).is_some();
@@ -111,7 +111,7 @@ pub(in crate::sql) fn cost(relation: &Relation, filter: Option<&Expr>) -> usize 
     };
     match relation {
         Relation::Table(table) => {
-            let known = Known::new(table, filter);
+            let known = KnownValues::new(table, filter);
             let index = known.choose_index(table, |_| false);
             let accesses = known.accesses(table, index);
             accesses.into_iter().map(of_one).max().unwrap_or(0)
@@ -128,7 +128,7 @@ pub(in crate::sql) fn can_look_up(
 ) -> bool {
     match relation {
         Relation::Table(table) => {
-            let known = Known::new(table, filter);
+            let known = KnownValues::new(table, filter);
             let is_known = |i: &usize| columns.contains(i) || known.choices[*i].is_some();
             let leads_there = |key: &[usize]| {
                 let mut found = key.iter().take_while(|i| is_known(i));
@@ -155,7 +155,7 @@ pub(in crate::sql) fn can_look_up(
 /// How many values it takes at most to write down the keys that [`choose_places`] looks for, with one for
 /// each column of the table.
 pub(super) fn key_cells(table: &Table, filter: Option<&Expr>) -> usize {
-    let known = Known::new(table, filter);
+    let known = KnownValues::new(table, filter);
     let keys = |columns: &[usize]| {
         let choices = columns.iter().map_while(|i| known.choices[*i].as_ref());
         choices.fold(1, |keys: usize, c| keys.saturating_mul(c.len()))
@@ -172,7 +172,7 @@ pub(in crate::sql) fn complete_keys(
     filter: Option<&Expr>,
     most: usize,
 ) -> Option<BTreeMap<RowKey, Vec<Value>>> {
-    let known = Known::new(table, filter);
+    let known = KnownValues::new(table, filter);
     let choices = table.key.iter().map(|i| known.choices[*i].as_ref());
     let count = choices
         .map(|c| c.map(Vec::len))
@@ -193,7 +193,7 @@ const MAX_CELLS: usize = 1_000_000;
 
 /// What a filter says about the columns of all rows that can match.
 #[derive(Clone)]
-struct Known {
+struct KnownValues {
     /// The only values that a column can have. None of them is null.
     choices: Vec<Option<Vec<Value>>>,
     /// The lowest and highest value of a column, and whether it can have that value itself.
@@ -201,7 +201,7 @@ struct Known {
     high: Vec<Option<(Value, bool)>>,
 }
 
-impl Known {
+impl KnownValues {
     fn new(table: &Table, filter: Option<&Expr>) -> Self {
         let count = table.columns.len();
         let mut known = Self {

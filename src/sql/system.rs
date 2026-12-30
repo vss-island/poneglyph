@@ -14,8 +14,9 @@ pub(crate) use functions::{CatalogFunction, Known};
 
 use super::USER;
 use super::catalog::{
-    Catalog, Check, Column, DATABASE_NAME, Default, Deferral, Limit, Reference, Table,
+    Catalog, Check, Column, DATABASE_NAME, Default, Deferral, Limit, Numbered, Reference, Table,
 };
+use super::sequence::Sequence;
 use super::value::{Type, Value};
 use crate::numbers::TableNumber;
 
@@ -50,7 +51,9 @@ const INFORMATION_SCHEMA: [Definition; 2] = [
         oid: 13_002,
         is_view: true,
         columns: "table_catalog text, table_schema text, table_name text, column_name text, \
-                  ordinal_position int4, is_nullable text, data_type text",
+                  ordinal_position int4, column_default? text, is_nullable text, data_type text, is_identity text, \
+                  identity_generation? text, identity_start? text, identity_increment? text, \
+                  identity_maximum? text, identity_minimum? text, identity_cycle text",
     },
 ];
 
@@ -147,6 +150,7 @@ const TYPES: &[TypeRow] = &[
     type_row((25, 1009), ("text", "text"), -1, "S", "i"),
     type_row((26, 1028), ("oid", "oid"), 4, "N", "i"),
     type_row((30, 1013), ("oidvector", "oidvector"), -1, "A", "i"),
+    type_row((114, 199), ("json", "json"), -1, "U", "i"),
     type_row((1043, 1015), ("varchar", "character varying"), -1, "S", "i"),
     type_row((1082, 1182), ("date", "date"), 4, "D", "i"),
     type_row(
@@ -195,9 +199,15 @@ const C_COLLATION: i64 = 950;
 /// The first number that Postgres itself gives to what a user makes.
 const FIRST_OID: i64 = 16_384;
 
-/// The oid of a table or an index.
-fn oid_of(number: TableNumber) -> i64 {
+/// The oid of a table, an index or a sequence.
+pub(crate) fn oid_of(number: TableNumber) -> i64 {
     FIRST_OID + 2 * i64::from(number.get())
+}
+
+/// The number of what has this oid. `None` if that is a table of the system or the index of a primary key.
+pub(crate) fn number_of(oid: i64) -> Option<TableNumber> {
+    let place = oid.checked_sub(FIRST_OID).filter(|place| place % 2 == 0)?;
+    u32::try_from(place / 2).ok().map(TableNumber::new)
 }
 
 /// The oid of the index of a primary key. It exists only in these tables, because the rows themselves have that order.
@@ -222,6 +232,7 @@ pub(crate) struct System {
 enum Listed {
     Table(Arc<Table>),
     Index(Index),
+    Sequence(Arc<Sequence>),
     Schema(Arc<SchemaTable>),
 }
 
@@ -248,13 +259,14 @@ impl Listed {
         match self {
             Self::Table(table) => &table.name,
             Self::Index(index) => &index.name,
+            Self::Sequence(sequence) => &sequence.name,
             Self::Schema(table) => table.name,
         }
     }
 
     fn schema(&self) -> i64 {
         match self {
-            Self::Table(_) | Self::Index(_) => PUBLIC,
+            Self::Table(_) | Self::Index(_) | Self::Sequence(_) => PUBLIC,
             Self::Schema(table) if table.schema == "pg_catalog" => PG_CATALOG,
             Self::Schema(_) => INFORMATION,
         }
@@ -320,6 +332,9 @@ impl System {
                 };
                 relations.insert(oid, Listed::Index(index));
             }
+            for sequence in &table.sequences {
+                relations.insert(sequence.oid(), Listed::Sequence(sequence.clone()));
+            }
             for check in &table.checks {
                 let constraint = Constraint::Check(table.clone(), check.clone());
                 others.push((&check.name, table.number, constraint));
@@ -369,6 +384,13 @@ impl System {
         })
     }
 
+    fn sequences(&self) -> impl Iterator<Item = &Arc<Sequence>> {
+        self.relations.values().filter_map(|r| match r {
+            Listed::Sequence(sequence) => Some(sequence),
+            _ => None,
+        })
+    }
+
     /// The tables that a user made, with their oids.
     fn tables(&self) -> impl Iterator<Item = (i64, &Arc<Table>)> {
         self.relations.iter().filter_map(|(oid, r)| match r {
@@ -389,6 +411,9 @@ impl System {
             (_, "pg_attrdef") => self.defaults(table),
             (_, "pg_tables") => self.tables_view(table),
             (_, "pg_indexes") => self.indexes_view(table),
+            (_, "pg_sequence") => self.sequence_rows(table),
+            (_, "pg_sequences") => self.sequences_view(table),
+            (_, "pg_depend") => self.dependencies(table),
             (_, "pg_type") => types(table),
             (_, "pg_namespace") => {
                 let rows = SCHEMAS.map(|(oid, name)| {
@@ -496,7 +521,7 @@ impl System {
         for listed in self.tables_by_name() {
             for (index, column) in listed.visible_columns() {
                 let nullable = if column.never_null() { "NO" } else { "YES" };
-                rows.push(table.row([
+                let mut row = table.row([
                     ("table_catalog", text(DATABASE_NAME)),
                     ("table_schema", text("public")),
                     ("table_name", text(&listed.name)),
@@ -504,7 +529,33 @@ impl System {
                     ("ordinal_position", number(index + 1)),
                     ("is_nullable", text(nullable)),
                     ("data_type", text(type_of(column).title)),
-                ]));
+                    ("is_identity", text("NO")),
+                    ("identity_cycle", text("NO")),
+                ]);
+                let sequence = listed.sequence_of(index);
+                if let (Some(kind), Some(sequence)) = (column.identity(), sequence) {
+                    let (min, max) = sequence.options.bounds(sequence.ty);
+                    let (start, increment) = (sequence.options.start, sequence.options.increment);
+                    let kind = match kind {
+                        Numbered::Always => "ALWAYS",
+                        _ => "BY DEFAULT",
+                    };
+                    let numbers = [start, increment, max, min].map(|n| text(&n.to_string()));
+                    let [start, increment, max, min] = numbers;
+                    table.set(&mut row, "is_identity", text("YES"));
+                    table.set(&mut row, "identity_generation", text(kind));
+                    table.set(&mut row, "identity_start", start);
+                    table.set(&mut row, "identity_increment", increment);
+                    table.set(&mut row, "identity_maximum", max);
+                    table.set(&mut row, "identity_minimum", min);
+                    if sequence.options.cycles {
+                        table.set(&mut row, "identity_cycle", text("YES"));
+                    }
+                } else if let Some(default) = &column.default {
+                    let sql = default_sql(listed, index, default);
+                    table.set(&mut row, "column_default", text(&sql));
+                }
+                rows.push(row);
             }
         }
         rows
@@ -515,6 +566,7 @@ impl System {
             let (kind, columns, checks, method) = match listed {
                 Listed::Table(table) => ("r", table.columns.len(), table.checks.len(), HEAP),
                 Listed::Index(index) => ("i", index.columns.len(), 0, BTREE),
+                Listed::Sequence(_) => ("S", 3, 0, 0),
                 Listed::Schema(table) if table.is_view => ("v", table.columns.len(), 0, 0),
                 Listed::Schema(table) => ("r", table.columns.len(), 0, HEAP),
             };
@@ -573,6 +625,8 @@ impl System {
                     let columns = columns.map(|column| &index.table.columns[*column]);
                     (columns.collect(), true)
                 }
+                // Nobody can read them.
+                Listed::Sequence(_) => continue,
             };
             for (index, column) in columns.into_iter().enumerate() {
                 let dropped = format!("........pg.dropped.{}........", index + 1);
@@ -582,7 +636,8 @@ impl System {
                 };
                 let (ty, type_oid) = (type_of(column), oid_of_type(column));
                 let is_array = matches!(column.ty, Type::Array(_));
-                let has_default = !is_index && column.default.is_some();
+                let identity = column.identity().filter(|_| !is_index);
+                let has_default = !is_index && column.default.is_some() && identity.is_none();
                 rows.push(table.row([
                     ("attrelid", Value::Int(*oid)),
                     ("attname", text(name)),
@@ -600,6 +655,14 @@ impl System {
                     ("attstorage", text(if is_array { "x" } else { storage(ty) })),
                     ("attnotnull", Value::Bool(!is_index && column.never_null())),
                     ("atthasdef", Value::Bool(has_default)),
+                    (
+                        "attidentity",
+                        text(match identity {
+                            None => "",
+                            Some(Numbered::Always) => "a",
+                            Some(_) => "d",
+                        }),
+                    ),
                     ("attisdropped", Value::Bool(column.is_dropped())),
                     ("attislocal", Value::Bool(true)),
                     ("attstattarget", Value::Int(-1)),
@@ -698,7 +761,8 @@ impl System {
         let mut rows = Vec::new();
         for (oid, listed) in self.tables() {
             for (index, column) in listed.visible_columns() {
-                let Some(default) = &column.default else {
+                let default = column.default.as_ref();
+                let Some(default) = default.filter(|_| column.identity().is_none()) else {
                     continue;
                 };
                 rows.push(table.row([
@@ -709,7 +773,7 @@ impl System {
                     ),
                     ("adrelid", Value::Int(oid)),
                     ("adnum", number(index + 1)),
-                    ("adbin", text(&default_sql(column, default))),
+                    ("adbin", text(&default_sql(listed, index, default))),
                 ]));
             }
         }
@@ -721,7 +785,7 @@ impl System {
         let tables = all.filter(|listed| match listed {
             Listed::Table(_) => true,
             Listed::Schema(table) => !table.is_view,
-            Listed::Index(_) => false,
+            Listed::Index(_) | Listed::Sequence(_) => false,
         });
         let rows = tables.map(|listed| {
             table.row([
@@ -750,6 +814,64 @@ impl System {
             ])
         });
         rows.collect()
+    }
+
+    fn sequence_rows(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
+        let rows = self.sequences().map(|sequence| {
+            let (min, max) = sequence.options.bounds(sequence.ty);
+            table.row([
+                ("seqrelid", Value::Int(sequence.oid())),
+                ("seqtypid", Value::Int(sequence.ty.oid().into())),
+                ("seqstart", Value::Int(sequence.options.start)),
+                ("seqincrement", Value::Int(sequence.options.increment)),
+                ("seqmax", Value::Int(max)),
+                ("seqmin", Value::Int(min)),
+                ("seqcache", Value::Int(1)),
+                ("seqcycle", Value::Bool(sequence.options.cycles)),
+            ])
+        });
+        rows.collect()
+    }
+
+    /// The last number isn't known here.
+    fn sequences_view(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
+        let rows = self.sequences().map(|sequence| {
+            let (min, max) = sequence.options.bounds(sequence.ty);
+            table.row([
+                ("schemaname", text("public")),
+                ("sequencename", text(&sequence.name)),
+                ("sequenceowner", text(USER)),
+                ("data_type", Value::Int(sequence.ty.oid().into())),
+                ("start_value", Value::Int(sequence.options.start)),
+                ("min_value", Value::Int(min)),
+                ("max_value", Value::Int(max)),
+                ("increment_by", Value::Int(sequence.options.increment)),
+                ("cycle", Value::Bool(sequence.options.cycles)),
+                ("cache_size", Value::Int(1)),
+            ])
+        });
+        rows.collect()
+    }
+
+    /// Only which column has which sequence.
+    fn dependencies(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
+        let class = SchemaTable::find(None, "pg_class").map_or(0, |class| class.oid);
+        let mut rows = Vec::new();
+        for (oid, listed) in self.tables() {
+            for sequence in &listed.sequences {
+                let is_identity = listed.columns[sequence.column].identity().is_some()
+                    && listed.sequence_of(sequence.column) == Some(sequence);
+                rows.push(table.row([
+                    ("classid", Value::Int(class)),
+                    ("objid", Value::Int(sequence.oid())),
+                    ("refclassid", Value::Int(class)),
+                    ("refobjid", Value::Int(oid)),
+                    ("refobjsubid", number(sequence.column + 1)),
+                    ("deptype", text(if is_identity { "i" } else { "a" })),
+                ]));
+            }
+        }
+        rows
     }
 
     fn index(&self, oid: i64) -> Option<&Index> {
@@ -928,13 +1050,20 @@ fn collation(ty: &TypeRow) -> i64 {
 }
 
 /// A default as Postgres writes it.
-fn default_sql(column: &Column, default: &Default) -> String {
+fn default_sql(table: &Table, index: usize, default: &Default) -> String {
+    let column = &table.columns[index];
     let ty = type_of(column).title;
     let quoted = |value: &Value| format!("'{}'::{ty}", value.to_string().replace('\'', "''"));
     match default {
         Default::Now => "now()".into(),
         Default::UuidV4 => "gen_random_uuid()".into(),
         Default::UuidV7 => "uuidv7()".into(),
+        Default::Number(_) => {
+            let sequence = table.sequence_of(index);
+            let name = sequence.map_or("", |s| &s.name);
+            let name = super::system::quoted(name).replace('\'', "''");
+            format!("nextval('{name}'::regclass)")
+        }
         Default::Constant(value) => match value {
             Value::Null => format!("NULL::{ty}"),
             Value::Bool(b) => b.to_string(),
@@ -959,7 +1088,7 @@ fn names_of(table: &Table, columns: &[usize]) -> String {
 }
 
 /// A name as it has to be written in SQL.
-fn quoted(name: &str) -> String {
+pub(super) fn quoted(name: &str) -> String {
     let is_plain = name
         .chars()
         .all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_'))

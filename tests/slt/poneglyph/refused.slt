@@ -127,9 +127,6 @@ statement error (0A000)
 SELECT 'aa' ~ '(a)\1'
 
 statement error (0A000)
-INSERT INTO t DEFAULT VALUES
-
-statement error (0A000)
 INSERT INTO t SELECT a + 100, b FROM t FOR UPDATE
 
 statement error (0A000)

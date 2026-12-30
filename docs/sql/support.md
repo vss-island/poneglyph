@@ -16,10 +16,12 @@ into the box to search this page.
 | `PARTITION BY HASH` | Partly | Chooses the shard of a row. There are no `PARTITION OF` tables |
 | Views, materialized views | No | `WITH` gives a name to a query within one statement |
 | Triggers, functions, procedures, `DO` | No | |
-| Sequences, `serial`, `GENERATED … AS IDENTITY` | No | Use `uuid DEFAULT uuidv7()` |
+| `GENERATED … AS IDENTITY`, `serial`, `bigserial` | Mostly | Only in `CREATE TABLE`, or for a column that exists. See [Numbered ids](types.md#numbered-ids) |
+| `nextval`, `currval`, `lastval`, `setval` | Yes | For the sequence of a column |
+| `CREATE SEQUENCE`, `ALTER SEQUENCE`, `DEFAULT nextval(…)` | No | A sequence always belongs to a column |
 | Generated columns | No | |
 | Schemas other than `public` | No | |
-| `INSERT … VALUES`, `INSERT … SELECT`, `RETURNING` | Yes | `INSERT … DEFAULT VALUES` doesn't exist |
+| `INSERT … VALUES`, `INSERT … SELECT`, `RETURNING` | Yes | Also `DEFAULT VALUES` and `OVERRIDING SYSTEM VALUE` |
 | `ON CONFLICT DO NOTHING`, `DO UPDATE` | Yes | With columns, not with `ON CONSTRAINT` |
 | `UPDATE`, `DELETE`, `RETURNING` | Yes | |
 | `UPDATE … FROM`, `DELETE … USING` | No | Use a subquery |

@@ -5,7 +5,7 @@ The database can also run inside your program, without a server. It has the same
 
 ```toml
 [dependencies]
-poneglyph = { git = "https://github.com/vss96/poneglyph" }
+poneglyph = { git = "https://github.com/vss-island/poneglyph" }
 ```
 
 This opens two accounts and makes a payment between them:

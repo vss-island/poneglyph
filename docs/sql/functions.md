@@ -18,11 +18,15 @@
 | `now()`, `current_timestamp`, `current_date` | The time when the transaction began, and its day in UTC |
 | `uuidv7()`, `gen_random_uuid()` | A new id, sorted by time or random |
 | `uuidv7_beside(id)` | A new id on the same shard as another one |
+| `nextval('t_id_seq')`, `setval('t_id_seq', 100)` | The next number of a [numbered column](types.md#numbered-ids), and a way to change it |
+| `currval('t_id_seq')`, `lastval()` | The last number that this connection got |
+| `pg_get_serial_sequence('t', 'id')` | The name of a column's sequence |
+| `quote_ident(name)` | The name as it has to be written in SQL |
 | `ARRAY[…]`, `ARRAY(SELECT …)`, `list[1]` | Make an array, and get an element, counted from 1 |
 | `cardinality(list)`, `array_length(list, 1)` | The number of elements |
 | `array_lower(list, 1)`, `array_upper(list, 1)` | The first and last position |
 | `array_to_string(list, ', ')` | The elements as one text |
-| `json_build_object('key', value, …)` | A JSON object. Its type is `text` here |
+| `json_build_object('key', value, …)` | A JSON object, which only a query can have |
 | `current_setting('timezone')` | A setting |
 | `set_config('application_name', 'shop', false)` | Returns the setting. Like `SET`, it only takes values that change nothing here |
 | `count(*)`, `count(x)`, `sum(x)`, `avg(x)`, `min(x)`, `max(x)` | [Aggregate functions](#aggregate-functions) |

@@ -7,7 +7,7 @@ There are no ready-made programs to download yet, so you build Poneglyph from it
 You need [Rust](https://rustup.rs) 1.89 or newer and a C compiler. For the examples you also need `psql`, which comes with Postgres.
 
 ```sh
-git clone https://github.com/vss96/poneglyph
+git clone https://github.com/vss-island/poneglyph
 cd poneglyph
 cargo install --locked --path .
 ```

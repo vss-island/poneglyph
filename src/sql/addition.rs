@@ -575,6 +575,7 @@ mod tests {
             checks: Vec::new(),
             references: Vec::new(),
             indexes: Vec::new(),
+            sequences: Vec::new(),
         })
     }
 

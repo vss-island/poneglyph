@@ -63,5 +63,5 @@ Others change the same rows at the same time, and your transactions have seen th
 
 ## Nothing here helps
 
-[Open an issue](https://github.com/vss96/poneglyph/issues) with the statement, the error with its code, and what the server has printed.
+[Open an issue](https://github.com/vss-island/poneglyph/issues) with the statement, the error with its code, and what the server has printed.
 Don't attach the cluster file, because it has a private key.

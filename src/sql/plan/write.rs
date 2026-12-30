@@ -14,9 +14,10 @@ use super::{
     Tables, blank_query, shown, unsupported_clause,
 };
 use crate::sql::bind::{Binder, Scope, Typed, name_of, split_name};
-use crate::sql::catalog::{Column, Default, Relation, Table};
+use crate::sql::catalog::{Column, Default, Numbered, Relation, Table};
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::{Expr, Function};
+use crate::sql::system::{CatalogFunction, Known};
 use crate::sql::value::{Type, Value};
 
 pub(super) fn plan_insert(
@@ -32,6 +33,7 @@ pub(super) fn plan_insert(
     understood.table_alias.clone_from(&insert.table_alias);
     understood.columns.clone_from(&insert.columns);
     understood.source.clone_from(&insert.source);
+    understood.overriding.clone_from(&insert.overriding);
     understood.on.clone_from(&insert.on);
     understood.returning.clone_from(&insert.returning);
     if understood != *insert {
@@ -73,8 +75,20 @@ pub(super) fn plan_insert(
         targets = table.visible_columns().map(|(index, _)| index).collect();
     }
 
-    let Some(source) = &insert.source else {
-        return Err(SqlError::unsupported("INSERT … DEFAULT VALUES"));
+    let is_generated = |index: usize| table.columns[index].identity() == Some(Numbered::Always);
+    let check_chosen = |index: usize| {
+        if insert.overriding.is_some() || !is_generated(index) {
+            return Ok(());
+        }
+        let column = &table.columns[index].name;
+        let message = format!("cannot insert a non-DEFAULT value into column \"{column}\"");
+        Err(SqlError::new(code::IDENTITY, message)
+            .hint("It is GENERATED ALWAYS. Use OVERRIDING SYSTEM VALUE to insert it nevertheless."))
+    };
+    // Then what the statement says for these doesn't count.
+    let is_ignored = |index: usize| {
+        insert.overriding == Some(ast::InsertOverriding::User)
+            && table.columns[index].identity().is_some()
     };
     let check_count = |count: usize| {
         let more = match count.cmp(&targets.len()) {
@@ -87,10 +101,12 @@ pub(super) fn plan_insert(
     };
     let mut around = Vec::new();
     let mut binder = Binder::new(params, &mut around, Scope::default(), Some(tables));
-    let defaults: Vec<Expr> = table.columns.iter().map(default_value).collect();
+    let all = 0..table.columns.len();
+    let defaults: Vec<Expr> = all.map(|index| default_value(&table, index)).collect();
     let mut query = Select::nothing();
     let mut rows = None;
-    if let SetExpr::Values(values) = &*source.body {
+    let values = insert.source.as_ref().map(|source| (source, &*source.body));
+    if let Some((source, SetExpr::Values(values))) = values {
         let mut blank = blank_query("VALUES (1)");
         blank.body.clone_from(&source.body);
         if blank != **source {
@@ -105,11 +121,19 @@ pub(super) fn plan_insert(
                 if is_default(value) {
                     continue;
                 }
-                row[*index] = bind_new_value(&mut binder, value, &table.columns[*index])?;
+                check_chosen(*index)?;
+                let before = binder.subqueries.len();
+                let value = bind_new_value(&mut binder, value, &table.columns[*index])?;
+                if is_ignored(*index) {
+                    // Nor do its subqueries run.
+                    binder.subqueries.truncate(before);
+                } else {
+                    row[*index] = value;
+                }
             }
             rows.push(row);
         }
-    } else {
+    } else if let Some((source, _)) = values {
         let types: Vec<_> = targets.iter().map(|i| table.columns[*i].ty).collect();
         let source = plan_source(source, tables, binder.params, binder.around, &types)?;
         check_count(source.columns.len())?;
@@ -119,12 +143,19 @@ pub(super) fn plan_insert(
                 expr: Expr::Column(position),
                 ty: Some(from.ty),
             };
-            query.output[*index] = convert_new_value(&mut binder, value, &table.columns[*index])?;
+            check_chosen(*index)?;
+            let value = convert_new_value(&mut binder, value, &table.columns[*index])?;
+            if !is_ignored(*index) {
+                query.output[*index] = value;
+            }
         }
         // With more, the commit would be refused anyway.
         query.limit = Some(Expr::Const(Value::Int(MAX_CHANGED as i64 + 1)));
         let source = Derived::new(name.clone(), source, Vec::new())?;
         query.tables = vec![Relation::Query(Arc::new(source))];
+    } else {
+        // INSERT … DEFAULT VALUES
+        rows = Some(vec![defaults]);
     }
 
     let on_conflict = match &insert.on {
@@ -245,7 +276,11 @@ fn bind_assignments(
         }
         let column = &table.columns[index];
         let value = if is_default(&assignment.value) {
-            default_value(column)
+            default_value(table, index)
+        } else if column.identity() == Some(Numbered::Always) {
+            let message = format!("column \"{}\" can only be updated to DEFAULT", column.name);
+            return Err(SqlError::new(code::IDENTITY, message)
+                .hint("It is an identity column that is GENERATED ALWAYS."));
         } else {
             bind_new_value(binder, &assignment.value, column)?
         };
@@ -404,7 +439,8 @@ fn is_default(e: &Ast) -> bool {
     matches!(e, Ast::Identifier(name) if name.quote_style.is_none() && name_of(name) == "default")
 }
 
-pub(super) fn default_value(column: &Column) -> Expr {
+pub(super) fn default_value(table: &Table, index: usize) -> Expr {
+    let column = &table.columns[index];
     match &column.default {
         None => Expr::Const(Value::Null),
         Some(Default::Constant(value)) => Expr::Const(value.clone()),
@@ -417,5 +453,11 @@ pub(super) fn default_value(column: &Column) -> Expr {
         }
         Some(Default::UuidV7) => Expr::Call(Function::UuidV7, Vec::new()),
         Some(Default::UuidV4) => Expr::Call(Function::UuidV4, Vec::new()),
+        Some(Default::Number(_)) => {
+            let sequence = table.sequence_of(index);
+            let oid = sequence.map_or(Value::Null, |sequence| Value::Int(sequence.oid()));
+            let args = vec![Expr::Const(oid)];
+            Expr::Catalog(CatalogFunction::NextNumber, args, Known::default())
+        }
     }
 }

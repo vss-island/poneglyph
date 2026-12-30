@@ -13,7 +13,7 @@ to be good at ledgers.
 </div>
 
 ```sh
-git clone https://github.com/vss96/poneglyph && cd poneglyph
+git clone https://github.com/vss-island/poneglyph && cd poneglyph
 cargo run --release -- /tmp/ledger     # serves the database in this folder
 psql -h 127.0.0.1                      # in another terminal
 ```
@@ -52,7 +52,7 @@ psql -h 127.0.0.1                      # in another terminal
 
 ## When to use something else
 
-- **You need every feature of Postgres.** There are no views, triggers, stored functions, sequences, `jsonb` or floating
+- **You need every feature of Postgres.** There are no views, triggers, stored functions, `jsonb` or floating
   point numbers. What isn't supported is always an error and never ignored.
 - **You have few clients, or large batches, on one machine.** With many clients, Poneglyph makes about as many payments per second as
   Postgres, and several times as many if most of them change the same few accounts. But with a single client Postgres makes two to four

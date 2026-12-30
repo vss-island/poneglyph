@@ -33,7 +33,7 @@ catalog (`src/sql/testing.rs`), so most of them need no database.
 | `tests/isolation.rs` | Runs two transactions at the same time in every order that their statements can have, and three in random ones |
 | `tests/drops.rs` | Drops tables and indexes and makes others with the same names while clients use them |
 | `tests/alters.rs` | Alters tables while clients use them, restarts, and brings a dropped column back from a backup |
-| `tests/slt.rs` | Runs the thousands of SQL statements in [tests/slt](https://github.com/vss96/poneglyph/blob/main/tests/slt/README.md) in five setups |
+| `tests/slt.rs` | Runs the thousands of SQL statements in [tests/slt](https://github.com/vss-island/poneglyph/blob/main/tests/slt/README.md) in five setups |
 | `tests/random_sql.rs` | Asks random questions in several ways that must agree, such as with and without a lookup by key |
 | `tests/postgres/` | Compares random queries, random changes of tables, and the answers in the scripts, with a real Postgres |
 | `tests/docs.rs` | Runs the SQL in the documentation, compares the answers with those on the page, and follows the links |

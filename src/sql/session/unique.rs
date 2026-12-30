@@ -556,7 +556,7 @@ impl Session {
         })?;
         let last = rows.last().filter(|_| rows.len() == count);
         let last = last.map(|row| table.row_key(&row_with(&table, &row[first..])).key);
-        let mut open = Open::new(false);
+        let mut open = Open::new(false, &self.numbers);
         let mut filled = HashSet::new();
         for mut entry in rows {
             let Some(Value::Int(at)) = entry.pop() else {

@@ -5,6 +5,7 @@
 //! what a statement does. So only values in places where a parameter means the same are taken out, and whatever is
 //! unusual is planned as it is.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::{Arc, PoisonError, RwLock};
@@ -38,8 +39,9 @@ enum State {
     Seen,
     /// It has to be planned with its values, at least while the catalog has as many changes as this.
     Unusable(u64),
-    Script(Arc<Script>),
-    Statement(Arc<Prepared>),
+    /// A [`Script`], or a [`Prepared`] for what [`Templates::statement`] asks. The compiler doesn't have to know, or it
+    /// looks through the many types of the parser wherever a database goes to another thread, and gives up.
+    Known(Arc<dyn Any + Send + Sync>),
 }
 
 /// The statements of a text without their values.
@@ -103,7 +105,11 @@ impl Templates {
                 Search::New
             }
             Some(State::Unusable(changes)) if changes == catalog.changes => Search::Unusual,
-            Some(State::Script(script)) if script.is_for(catalog) => {
+            Some(State::Known(known)) => {
+                let script = known.downcast::<Script>();
+                let Some(script) = script.ok().filter(|script| script.is_for(catalog)) else {
+                    return Search::Again(split);
+                };
                 // If one doesn't fit, planning the text as it is gives the right error.
                 match script.values(split.values) {
                     Some(values) => Search::Found(script, values),
@@ -147,7 +153,7 @@ impl Templates {
             })
         };
         let state = match plan() {
-            Some(script) => State::Script(Arc::new(script)),
+            Some(script) => State::Known(Arc::new(script)),
             None => State::Unusable(catalog.changes),
         };
         self.put(split.template, state);
@@ -166,9 +172,10 @@ impl Templates {
         // No template begins like this.
         let key = format!("\0{types:?}{sql}");
         match self.get(&key) {
-            Some(State::Statement(prepared)) if prepared.is_for(catalog) => {
-                StatementSearch::Found(prepared)
-            }
+            Some(State::Known(known)) => match known.downcast::<Prepared>() {
+                Ok(prepared) if prepared.is_for(catalog) => StatementSearch::Found(prepared),
+                _ => StatementSearch::Again(key),
+            },
             Some(_) => StatementSearch::Again(key),
             None => {
                 self.put(key, State::Seen);
@@ -179,7 +186,7 @@ impl Templates {
 
     pub fn learn_statement(&self, key: String, prepared: &Arc<Prepared>) {
         if is_simple(prepared) {
-            self.put(key, State::Statement(prepared.clone()));
+            self.put(key, State::Known(prepared.clone()));
         }
     }
 }

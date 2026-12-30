@@ -19,7 +19,7 @@ use super::error::{SqlError, code};
 use super::expr::{CompareOp, Expr, Row, add, check_text_len, divide};
 use super::memory::{Meter, Reserved, size_of_values};
 use super::plan::{GroupPlan, Order, Select, SortKey};
-use super::system::System;
+use super::system::{CatalogFunction, Known, System};
 use super::value::{Type, Value, check_numeric, integer, out_of_range};
 use super::{Database, join, read_error};
 use crate::indexes::{Usable, after_all, put_value, shortened};
@@ -69,7 +69,7 @@ pub(super) fn run_with_answers(
 ) -> Result<Output, SqlError> {
     try_readings(db, Kind::Now, |reading| {
         let mut select = select.clone();
-        select.fill(params, now, &|| system(db, Some(own)));
+        select.fill(params, now, &|function| know(db, Some(own), function));
         run_filled(db, select, None, memory, own, reading)
     })
 }
@@ -101,7 +101,7 @@ pub(crate) async fn run_on_runtime(
     // This waits for the shards, and may have many rows to sort.
     let read = |reading| {
         let mut select = select.clone();
-        select.fill(params, now, &|| system(db, Some(own)));
+        select.fill(params, now, &|function| know(db, Some(own), function));
         let memory = makes_lists(&select).then_some(&db.join_memory);
         Ok(run_filled(db, select, None, memory, own, reading)?.rows)
     };
@@ -138,18 +138,23 @@ async fn run_quickly(
     if !select.subqueries.is_empty() || !select.with.is_empty() || makes_lists(select) {
         return Ok(Quick::NotTried);
     }
+    // If this gave up after it has worked these out, they would be worked out again.
+    let mut bounds = select.limit.iter().chain(&select.offset);
+    if bounds.any(|e| e.has(Expr::is_random)) {
+        return Ok(Quick::NotTried);
+    }
     if own.len() > MAX_QUICK_ROWS || own.bytes() > MAX_QUICK_BYTES {
         return Ok(Quick::NotTried);
     }
     let mut select = select.clone();
-    select.fill(params, now, &|| system(db, Some(own)));
+    select.fill(params, now, &|function| know(db, Some(own), function));
     let Some(bounds) = Bounds::of(db, &mut select)? else {
         return Ok(Quick::Done(Vec::new()));
     };
     let Relation::Table(table) = &select.tables[0] else {
         unreachable!("it was one before");
     };
-    if db.has_other_nodes && select.looks_up() {
+    if select.must_run_here(db) {
         return Ok(Quick::NotTried);
     }
     let table = &table.clone();
@@ -547,7 +552,7 @@ pub(super) fn fetch(
     reading: Reading,
 ) -> Result<Vec<PartResult>, SqlError> {
     let table = match &select.tables[0] {
-        Relation::Table(_) if db.has_other_nodes && select.looks_up() => {
+        Relation::Table(_) if select.must_run_here(db) => {
             return fetch_for_names(db, select, needed, lookup, memory, own, reading);
         }
         Relation::Table(table) => table,
@@ -892,23 +897,40 @@ impl Select {
         self.output.iter().chain(&self.having).chain(order)
     }
 
-    /// Whether something in it needs to know all tables.
-    fn looks_up(&self) -> bool {
-        self.of_rows().into_iter().any(Expr::looks_up) || self.of_result().any(Expr::looks_up)
+    /// Whether the shards can't do it. Those of other nodes don't get what is known about all tables. And whoever takes
+    /// a number from a sequence can have to wait for a commit, which a shard can't do while it reads.
+    fn must_run_here(&self, db: &Database) -> bool {
+        let is_for_here = |e: &Expr| match db.has_other_nodes {
+            true => e.looks_up(),
+            false => e.uses_numbers(),
+        };
+        self.of_rows().into_iter().any(is_for_here) || self.of_result().any(is_for_here)
     }
 
     /// Puts in the parameters and the time of the statement, also in the queries within.
-    fn fill(
-        &mut self,
-        params: &[Value],
-        now: &Value,
-        system: &dyn Fn() -> Result<Arc<System>, SqlError>,
-    ) {
-        // It is looked up once for all.
+    fn fill(&mut self, params: &[Value], now: &Value, know: &dyn Fn(CatalogFunction) -> Known) {
+        // The tables are looked up once for all.
         let known = OnceCell::new();
-        let system = || known.get_or_init(system).clone();
-        self.visit(|e| e.fill_with(params, now, Some(&system)));
-        self.visit_inner(|select| select.fill(params, now, &system));
+        let know = |function: CatalogFunction| match function.is_about_numbers() {
+            true => know(function),
+            false => known.get_or_init(|| know(function)).clone(),
+        };
+        self.visit(|e| e.fill_with(params, now, Some(&know)));
+        self.visit_inner(|select| select.fill(params, now, &know));
+    }
+}
+
+/// What a function needs to know, see [`Known`].
+pub(super) fn know(db: &Database, own: Option<&OwnRows>, function: CatalogFunction) -> Known {
+    if !function.is_about_numbers() {
+        return Known::System(system(db, own));
+    }
+    match own.and_then(|own| own.numbers.clone()) {
+        Some(numbers) => {
+            let catalog = own.map_or_else(|| db.catalog(), |own| own.catalog(db));
+            Known::Numbers(numbers, catalog)
+        }
+        None => Known::Nothing,
     }
 }
 
