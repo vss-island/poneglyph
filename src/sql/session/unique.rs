@@ -478,7 +478,10 @@ impl Open {
             // Only the commit knows which of its rows `ON CONFLICT DO NOTHING` inserts, but one of them will be there.
             if !wanted.is_empty() && self.written.contains(&other.number) {
                 for write in &self.writes.writes {
-                    if let Key::Row(key) = write.key() {
+                    // It knows about its other rows, and those that it has deleted are missing.
+                    if let Key::Row(key) = write.key()
+                        && self.own.get(&key).is_none()
+                    {
                         wanted.remove(&key);
                     }
                 }

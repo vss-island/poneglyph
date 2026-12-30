@@ -805,11 +805,38 @@ query ?
 ROLLBACK
 ----
 
-# A savepoint brings back a deletion that waits, and that it does
-
 query ?
 INSERT INTO goal VALUES (2)
 ----
+
+query ?
+BEGIN
+----
+
+query ?
+DELETE FROM goal WHERE id = 2
+----
+
+query ?
+INSERT INTO goal VALUES (5) ON CONFLICT DO NOTHING
+----
+
+query ?
+CREATE TABLE step (id int PRIMARY KEY, goal int REFERENCES goal DEFERRABLE INITIALLY DEFERRED)
+----
+
+query ?
+INSERT INTO step VALUES (1, 5), (2, 2)
+----
+
+query error (23503)
+SET CONSTRAINTS ALL IMMEDIATE
+
+query ?
+ROLLBACK
+----
+
+# A savepoint brings back a deletion that waits, and that it does
 
 query ?
 CREATE TABLE step (id int PRIMARY KEY, goal int REFERENCES goal DEFERRABLE INITIALLY DEFERRED)
