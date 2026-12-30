@@ -164,11 +164,11 @@ impl Change<'_> {
         kind: Kind,
         rights: Rights,
     ) -> Result<bool, SqlError> {
-        let (mut by, mut options) = grantor(access, acl, kind, self.actor);
+        let (mut by, mut options) = grantor(access, acl, (kind, rights), self.actor);
         if kind == Kind::Column {
             // Whoever may give a right on the table may also give it on a column.
             let table = access.acl(Kind::Table);
-            let of_table = grantor(access, &table, Kind::Table, self.actor);
+            let of_table = grantor(access, &table, (Kind::Table, rights), self.actor);
             if options.common(rights).is_none() {
                 (by, options) = of_table;
             }
@@ -185,7 +185,12 @@ impl Change<'_> {
         }
         for to in &self.to {
             if self.what.is_grant {
-                acl.grant(by, *to, rights, self.what.option && *to != access.owner);
+                let option = self.what.option && *to != access.owner;
+                if option && by != access.owner && acl.is_circle(by, *to, rights, access.owner) {
+                    let message = "grant options cannot be granted back to your own grantor";
+                    return Err(SqlError::new(code::BAD_GRANT, message));
+                }
+                acl.grant(by, *to, rights, option);
                 continue;
             }
             let ends = (by, access.owner);

@@ -59,18 +59,38 @@ impl<'a> Draft<'a> {
         users
     }
 
-    /// The roles through which somebody may add members to a group, with the one itself first.
-    fn admins(&self, actor: &Actor, group: Role) -> Vec<Role> {
+    /// The roles through which somebody may add members to a group, or change it, with the one itself first.
+    fn admins(&self, actor: &Actor, group: Role, via: Via) -> Vec<Role> {
         let users = self.after();
         let is_admin = |role: &Role| {
             let groups = users.by_role(*role).map(|user| &user.groups[..]);
             let mut groups = groups.unwrap_or_default().iter();
             groups.any(|g| g.of == group && g.is_admin)
         };
-        let all = users.roles_of(actor.role, Via::Any);
+        let all = users.roles_of(actor.role, via);
         let mut all: Vec<_> = all.into_iter().filter(is_admin).collect();
         all.sort_by_key(|role| *role != actor.role);
         all
+    }
+
+    /// Whether `by` may add others only because `member` may. Then neither could lose that any more, because each would still
+    /// have it from the other one.
+    fn is_circle(&self, group: Role, member: Role, by: Role) -> Result<bool, SqlError> {
+        if by == Role::FIRST {
+            return Ok(false);
+        }
+        let users = self.after();
+        let mut rest = Draft::new(&users);
+        let name = users.name_of(member);
+        let groups = users.get(&name).map(|user| user.groups.clone());
+        for known in groups.unwrap_or_default() {
+            if known.of == group && known.is_admin {
+                rest.leave(group, &name, Some(JoinOption::Admin), known.by, true)?;
+            }
+        }
+        let rest = rest.after();
+        let mut left = rest.by_role(by).into_iter().flat_map(|user| &user.groups);
+        Ok(!left.any(|g| g.of == group && g.is_admin))
     }
 
     /// Adds a member, or changes what its membership allows.
@@ -85,6 +105,10 @@ impl<'a> Draft<'a> {
         let role = users.role(member).ok_or_else(|| no_user(member))?;
         if users.roles_of(group, Via::Any).contains(&role) {
             let message = format!("role \"{group_name}\" is a member of role \"{member}\"");
+            return Err(SqlError::new(code::BAD_GRANT, message));
+        }
+        if options.contains(&(JoinOption::Admin, true)) && self.is_circle(group, role, by)? {
+            let message = "ADMIN option cannot be granted back to your own grantor";
             return Err(SqlError::new(code::BAD_GRANT, message));
         }
         let inherits = users.flags(role).has(Flags::INHERIT);
@@ -344,7 +368,7 @@ impl Open {
             return Err(denied_to(&what, hint));
         }
         let draft = Draft::new(&catalog.users);
-        if !actor.flags.has(Flags::CREATE_ROLE) || draft.admins(&actor, role).is_empty() {
+        if !actor.flags.has(Flags::CREATE_ROLE) || draft.admins(&actor, role, Via::Any).is_empty() {
             let hint = format!(
                 "Only roles with the CREATEROLE attribute and the ADMIN option on role \"{name}\" may {verb} \
                  this role."
@@ -522,7 +546,7 @@ impl Open {
             let message = format!("role \"{group}\" cannot have explicit members");
             return Err(SqlError::new(code::BAD_GRANT, message));
         }
-        let admins = draft.admins(actor, role);
+        let admins = draft.admins(actor, role, Via::Inherited);
         if !actor.is_superuser() {
             let verb = if is_grant { "grant" } else { "revoke" };
             let what = format!("{verb} role \"{group}\"");
@@ -549,7 +573,8 @@ impl Open {
         let chosen = users.role(&by).ok_or_else(|| no_user(&by))?;
         let may = actor.is_superuser() || actor.roles.contains(&chosen);
         let other = Actor::new(users, &by);
-        let is_admin = chosen == Role::FIRST || draft.admins(&other, role).contains(&chosen);
+        let is_admin =
+            chosen == Role::FIRST || draft.admins(&other, role, Via::Inherited).contains(&chosen);
         if !may || !is_admin {
             let what = format!("grant privileges as role \"{by}\"");
             let hint = format!("The grantor must have the ADMIN option on role \"{group}\".");

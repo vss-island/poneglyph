@@ -1,7 +1,7 @@
 //! Turns an INSERT into rows.
 
 use super::catalog::{Table, encode_row};
-use super::error::SqlError;
+use super::error::{NamedRow, SqlError};
 use super::ledger_error;
 use super::memory::{Reserved, size_of_values};
 use super::plan::{Insert, MAX_CHANGED, OnConflict};
@@ -83,9 +83,9 @@ pub(crate) fn rows(
 }
 
 /// Describes a row for an error message, by its table and key.
-pub(crate) fn describe_key(table: &Table, values: &[Value]) -> String {
+pub(crate) fn describe_key(table: &Table, values: &[Value]) -> NamedRow {
     let names: Vec<_> = table.key.iter().map(|i| &*table.columns[*i].name).collect();
     let values: Vec<_> = table.key.iter().map(|i| values[*i].to_string()).collect();
     let (names, values) = (names.join(", "), values.join(", "));
-    format!("\"{}\" ({names})=({values})", table.name)
+    NamedRow::new(&table.name, &names, &values)
 }

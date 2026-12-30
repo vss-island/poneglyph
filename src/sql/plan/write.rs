@@ -602,8 +602,12 @@ fn plan_change(
     let own = first..first + count;
     let values = set.iter().flatten().map(|(_, value)| value);
     let shown = returning.iter().flat_map(|returning| &returning.output);
-    let mut used = values.chain(&filter).chain(shown).flat_map(Expr::columns);
-    if used.any(|column| own.contains(&column)) || binder.has_dependent(0) {
+    let for_subqueries = binder.subqueries.iter().flat_map(|subquery| &subquery.args);
+    let used = values.chain(&filter).chain(shown).chain(for_subqueries);
+    if used
+        .flat_map(Expr::columns)
+        .any(|column| own.contains(&column))
+    {
         needs::note(Need::of(&table.name, Rights::SELECT));
     }
     Ok(Change {

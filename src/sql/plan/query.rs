@@ -583,6 +583,7 @@ pub(super) fn plan_for_update(
     }
     needs::note(Need {
         columns: (0..table.columns.len()).collect(),
+        is_any: true,
         ..Need::of(&table.name, Rights::UPDATE)
     });
     let columns = std::mem::take(&mut rows.columns);

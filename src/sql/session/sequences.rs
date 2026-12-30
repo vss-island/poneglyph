@@ -9,7 +9,7 @@ use crate::sql::Database;
 use crate::sql::catalog::{Catalog, Default, Pending, Table};
 use crate::sql::error::{SqlError, code};
 use crate::sql::plan::{Restart, SequencePlan};
-use crate::sql::rights::Kind;
+use crate::sql::rights::{Kind, Role};
 use crate::sql::sequence::{NewSequence, Owner, Sequence};
 use crate::sql::system::CatalogFunction;
 use crate::sql::value::{Type, Value};
@@ -42,7 +42,7 @@ impl Open {
             None => None,
             Some((table, column)) => {
                 needs.extend(self.table(db, table)?.1);
-                Some(owner(&catalog, table, column)?)
+                Some(owner(&catalog, (table, column), self.actor().role)?)
             }
         };
         let new = NewSequence {
@@ -91,7 +91,9 @@ impl Open {
         new.options = plan.options(ty, Some((sequence.ty, sequence.options)))?;
         if let Some(of) = &plan.owner {
             let of = of.as_ref();
-            let of = of.map(|(table, column)| owner(&catalog, table, column));
+            let of = of.map(|(table, column)| {
+                owner(&catalog, (table, column), sequence.about.access.owner)
+            });
             let of = of.transpose()?;
             if sequence.is_of_column && of != sequence.owner {
                 // From now on, the default of its old column has to say which one it is.
@@ -140,7 +142,8 @@ impl Open {
     }
 }
 
-fn owner(catalog: &Catalog, table: &str, column: &str) -> Result<Owner, SqlError> {
+/// `role` is the one that the sequence belongs to.
+fn owner(catalog: &Catalog, (table, column): (&str, &str), role: Role) -> Result<Owner, SqlError> {
     let Some(of) = catalog.table(table) else {
         if catalog.has(table) {
             let message = format!("sequence cannot be owned by relation \"{table}\"");
@@ -148,6 +151,10 @@ fn owner(catalog: &Catalog, table: &str, column: &str) -> Result<Owner, SqlError
         }
         return Err(SqlError::no_table(table));
     };
+    if of.about.access.owner != role {
+        let message = "sequence must have same owner as table it is linked to";
+        return Err(SqlError::new(code::NOT_POSSIBLE_NOW, message));
+    }
     let index = of.column(column).ok_or_else(|| {
         let message = format!("column \"{column}\" of relation \"{table}\" does not exist");
         SqlError::new(code::NO_COLUMN, message)

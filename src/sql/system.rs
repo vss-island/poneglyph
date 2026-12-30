@@ -28,7 +28,7 @@ use super::float::Real;
 use super::plan::parse_expression;
 use super::rights::Common;
 use super::sequence::{Owner, Sequence};
-use super::settings::{Settings, is_fixed};
+use super::settings::{Settings, is_fixed, is_role};
 use super::user::Users;
 use super::value::{Type, Value};
 use super::view::View;
@@ -1202,7 +1202,9 @@ impl System {
 impl SchemaTable {
     /// The rows of `pg_settings`.
     pub fn setting_rows(&self, settings: &Settings, at_first: &Settings) -> Vec<Vec<Value>> {
-        let rows = super::settings::all().map(|(name, first)| {
+        // As in Postgres, those about who the client is are only for SHOW.
+        let shown = super::settings::all().filter(|(name, _)| !is_role(name));
+        let rows = shown.map(|(name, first)| {
             let own = settings.get_set(name);
             self.row([
                 ("name", text(name)),

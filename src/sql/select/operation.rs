@@ -73,7 +73,11 @@ pub(super) fn run(
 /// What to run for one of the queries, if only the rows that meet `filter` are needed.
 pub(super) fn input_for(operation: &Operation, input: &Select, filter: Option<&Expr>) -> Select {
     let mut input = input.clone();
-    input.add_conditions(filter);
+    match operation.kind {
+        OperationKind::Union => input.add_conditions(filter),
+        // The other query can leave out the row.
+        _ => input.add_conditions_if(filter, false),
+    }
     // So the shards already leave out equal rows, which would only cost time if there can't be any.
     if !operation.is_all && input.can_have_equal_rows() {
         input.order.clear();

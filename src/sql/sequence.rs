@@ -25,6 +25,7 @@ use super::plan::{FIRST_ISOLATION, ISOLATION};
 use super::rights::{Kind, Rights, Role};
 use super::settings::{IS_SUPERUSER, SESSION_USER, Settings, checked, late_isolation, no_setting};
 use super::system::{CatalogFunction, SchemaTable, number_of, oid_of};
+use super::user::Users;
 use super::value::{Type, Value};
 use super::{Database, USER, read_error, select};
 use crate::numbers::{TableNumber, Time};
@@ -417,7 +418,8 @@ impl Database {
 
 /// What a connection knows about sequences, and who it is.
 pub(crate) struct Numbers {
-    user: OnceLock<Arc<str>>,
+    /// Who has connected. The role stays the same if somebody gives it another name.
+    user: Mutex<(Arc<str>, Option<Role>)>,
     /// Whom the statement runs for.
     actor: Mutex<Arc<Actor>>,
     db: Arc<Database>,
@@ -520,7 +522,7 @@ fn schemas_in(path: &str) -> Vec<&'static str> {
 impl Numbers {
     pub fn new(db: Arc<Database>) -> Self {
         Self {
-            user: OnceLock::new(),
+            user: Mutex::new((USER.into(), Some(Role::FIRST))),
             actor: Mutex::new(Actor::first().into()),
             db,
             session: Mutex::default(),
@@ -674,13 +676,29 @@ impl Numbers {
     }
 
     /// Whoever has connected. This can only be said once.
-    pub fn set_user(&self, name: &str) {
-        let _ = self.user.set(name.into());
+    pub fn set_user(&self, name: &str, role: Option<Role>) {
+        *lock(&self.user) = (name.into(), role);
     }
 
     /// The one that has connected, whatever `SET ROLE` says.
     pub fn user(&self) -> Arc<str> {
-        self.user.get().cloned().unwrap_or_else(|| USER.into())
+        lock(&self.user).0.clone()
+    }
+
+    /// The role of [`Self::user`].
+    pub fn user_role(&self, users: &Users) -> Role {
+        let (name, role) = &*lock(&self.user);
+        role.or_else(|| users.role(name)).unwrap_or(Role::NOBODY)
+    }
+
+    /// Looks whether the user has got another name.
+    pub fn renew_user(&self, users: &Users) {
+        let mut user = lock(&self.user);
+        if let Some(name) = user.1.and_then(|role| users.known_name(role))
+            && *user.0 != *name
+        {
+            user.0 = name.into();
+        }
     }
 
     /// The same, but `SET SESSION AUTHORIZATION` counts.
@@ -813,6 +831,11 @@ impl Numbers {
             let last = lock(&self.session).last;
             let message = "lastval is not yet defined in this session";
             let last = last.ok_or_else(|| SqlError::new(code::NOT_POSSIBLE_NOW, message))?;
+            if let Some(sequence) = catalog.all_sequences().find(|s| s.number == last.0) {
+                let (access, name) = (&sequence.about.access, &sequence.name);
+                let any = Rights::USAGE.and(Rights::SELECT);
+                (self.actor()).check(access, Kind::Sequence, any, "sequence", name)?;
+            }
             return Ok(Value::Int(last.1));
         };
         let Value::Int(oid) = *oid else {

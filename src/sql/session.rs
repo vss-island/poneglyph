@@ -24,7 +24,7 @@ use super::change::{self, Found, MAX_WORK, OwnMark, OwnRow, OwnRows, Step, Versi
 use super::clients::Client;
 use super::copy::CopyFormat;
 use super::enums::{self, type_exists};
-use super::error::{SqlError, code};
+use super::error::{NamedRow, SqlError, code};
 use super::expr::Expr;
 use super::insert::{self, NewRow};
 use super::interrupt::{self, Interrupt};
@@ -35,7 +35,7 @@ use super::plan::{
     IndexPlan, Insert, MAX_CHANGED, NewReference, NewUnique, OnConflict, Only, OutputColumn, Plan,
     Returning, Select, SelectForUpdate, SetChange, TableChange, Unchecked, plan,
 };
-use super::rights::{Kind, Role};
+use super::rights::{Kind, Rights, Role};
 use super::select::subquery::Answers;
 use super::sequence::{NewSequence, Numbers};
 use super::settings::{IS_SUPERUSER, SESSION_USER, Settings, no_setting};
@@ -92,7 +92,7 @@ pub(crate) struct Session {
     copy: Option<Copy>,
     settings: Settings,
     /// The name of the role that the last statement ran for, and for which tables it was looked up.
-    acting: Option<(Edition, String)>,
+    acting: Option<(Edition, String, Role)>,
     /// Those from when the client had connected.
     first_settings: Settings,
     /// Says when a statement has to end.
@@ -244,7 +244,7 @@ enum Source {
     /// The entry of a `UNIQUE` constraint.
     Unique {
         name: String,
-        values: String,
+        values: NamedRow,
         /// `ON CONFLICT` hasn't found it.
         was_free: bool,
         /// The version of the constraint's index.
@@ -252,7 +252,7 @@ enum Source {
     },
     /// A row that another one refers to.
     Referred {
-        row: String,
+        row: NamedRow,
         /// The table of the other one, and the name of the foreign key.
         by: (Arc<Table>, String),
     },
@@ -274,18 +274,18 @@ impl Source {
         }
     }
 
-    fn describe(&self) -> String {
+    fn describe(&self) -> NamedRow {
         match self {
             Self::Row(table, values) => insert::describe_key(table, values),
             Self::Table(name)
             | Self::Index(name)
             | Self::Sequence(name)
             | Self::View(name)
-            | Self::Numbers(name) => format!("\"{name}\""),
-            Self::User(name) => format!("role \"{name}\""),
-            Self::Type(name) => format!("type \"{name}\""),
-            Self::Common => "the rights on the schema".into(),
-            Self::Tables => "a table".into(),
+            | Self::Numbers(name) => format!("\"{name}\"").into(),
+            Self::User(name) => format!("role \"{name}\"").into(),
+            Self::Type(name) => format!("type \"{name}\"").into(),
+            Self::Common => "the rights on the schema".to_string().into(),
+            Self::Tables => "a table".to_string().into(),
             Self::Unique { values, .. } => values.clone(),
             Self::Referred { row, .. } => row.clone(),
         }
@@ -696,7 +696,8 @@ impl Session {
 
     /// Says who the client is, once it has signed in.
     pub fn set_user(&self, name: &str) {
-        self.numbers.set_user(name);
+        let role = self.db.catalog().users.role(name);
+        self.numbers.set_user(name, role);
     }
 
     /// The server calls this client by a number, and says there when a statement has to end.
@@ -725,10 +726,29 @@ impl Session {
 
     /// Fails the transaction if a part of it failed.
     fn guard<T>(&mut self, result: Result<T, SqlError>) -> Result<T, SqlError> {
-        if result.is_err() {
+        result.map_err(|e| {
+            let e = self.without_hidden_values(e);
             self.fail();
+            e
+        })
+    }
+
+    /// An error names a row by its key. Whoever may change a table but not read it must not learn that.
+    fn without_hidden_values(&self, e: SqlError) -> SqlError {
+        let Some(row) = &e.row else {
+            return e;
+        };
+        let actor = self.numbers.actor();
+        let can_read = actor.is_superuser() || {
+            let catalog = self.catalog();
+            let access = catalog.table(&row.table).map(|table| &table.about.access);
+            let rights = access.map(|access| access.rights_of(Kind::Table, &actor.roles));
+            rights.is_some_and(|rights| rights.has(Rights::SELECT))
+        };
+        match can_read {
+            true => e,
+            false => e.without_values(),
         }
-        result
     }
 
     /// Runs all statements in the text. Also returns the results from before an error.
@@ -1071,7 +1091,13 @@ impl Session {
                         None => (plan, &prepared.needs[..]),
                     };
                     let needs = if prepared.is_free { &[] } else { needs };
-                    let is_allowed = needs::check(needs, &catalog, &self.numbers.actor());
+                    let actor = self.numbers.actor();
+                    let is_allowed = match plan.changes_a_definition() {
+                        true => needs::check_schema(&catalog, &actor),
+                        false => Ok(()),
+                    };
+                    let is_allowed =
+                        is_allowed.and_then(|()| needs::check(needs, &catalog, &actor));
                     let changes_rows = matches!(
                         plan,
                         Plan::Insert(_) | Plan::Change(_) | Plan::WithChanges(_)
@@ -3664,15 +3690,15 @@ fn still_referred(
     key: Vec<Value>,
     (referrer, constraint): (&str, &str),
 ) -> SqlError {
+    let row = describe_referred(table, key);
     let message = format!(
-        "update or delete on table \"{}\" violates foreign key constraint \"{constraint}\" on table \"{referrer}\", which refers to {}",
+        "update or delete on table \"{}\" violates foreign key constraint \"{constraint}\" on table \"{referrer}\", which refers to {row}",
         table.name,
-        describe_referred(table, key)
     );
-    SqlError::new(code::REFERENCE, message)
+    SqlError::new(code::REFERENCE, message).about(&row)
 }
 
-fn describe_referred(table: &Table, key: Vec<Value>) -> String {
+fn describe_referred(table: &Table, key: Vec<Value>) -> NamedRow {
     let mut row = vec![Value::Null; table.columns.len()];
     for (index, value) in table.key.iter().zip(key) {
         row[*index] = value;
@@ -3723,12 +3749,13 @@ fn tables_changed() -> SqlError {
         .hint("Nothing was written. Run the whole transaction again.")
 }
 
-fn row_missing(row: &str, (table, name): &(Arc<Table>, String)) -> SqlError {
+fn row_missing(row: &NamedRow, (table, name): &(Arc<Table>, String)) -> SqlError {
     let message = format!(
         "insert or update on table \"{}\" violates foreign key constraint \"{name}\", because there is no {row}",
         table.name
     );
-    SqlError::new(code::REFERENCE, message)
+    // The values are those of the row that refers to it.
+    SqlError::new(code::REFERENCE, message).about(&row.with_values_of(&table.name))
 }
 
 /// Refuses to drop a `UNIQUE` constraint that a foreign key refers to.
@@ -3817,15 +3844,16 @@ fn drop_lost_references(
     Ok(())
 }
 
-fn row_changed(row: &str) -> SqlError {
+fn row_changed(row: &NamedRow) -> SqlError {
     let message = format!("another transaction has changed {row}");
     SqlError::new(code::SERIALIZATION, message)
         .hint("Nothing was written. Run the whole transaction again.")
+        .about(row)
 }
 
-fn row_exists(row: &str) -> SqlError {
+fn row_exists(row: &NamedRow) -> SqlError {
     let message = format!("duplicate key value violates the primary key of {row}");
-    SqlError::new(code::UNIQUE, message)
+    SqlError::new(code::UNIQUE, message).about(row)
 }
 
 fn table_exists(name: &str) -> SqlError {

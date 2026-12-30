@@ -44,7 +44,8 @@ impl Actor {
         Self::of(users, access.owner, users.name_of(access.owner))
     }
 
-    fn of(users: &Users, role: Role, name: String) -> Self {
+    /// `name` is only for messages.
+    pub fn of(users: &Users, role: Role, name: String) -> Self {
         let flags = users.flags(role);
         let roles = match flags.has(Flags::SUPERUSER) {
             true => BTreeSet::new(),

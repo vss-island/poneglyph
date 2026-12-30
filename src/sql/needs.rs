@@ -19,6 +19,8 @@ pub(crate) struct Need {
     pub rights: Rights,
     /// The right on each of these columns is enough too. Without any, it has to be on the whole table.
     pub columns: Vec<usize>,
+    /// Whether one of the columns is enough.
+    pub is_any: bool,
     /// The name of the view whose query this is for. Then its owner needs the right.
     pub by: Option<String>,
 }
@@ -60,6 +62,7 @@ impl Need {
             name: name.into(),
             rights,
             columns: Vec::new(),
+            is_any: false,
             by: None,
         }
     }
@@ -82,19 +85,29 @@ impl Need {
             let acl = access.columns.get(column);
             acl.is_some_and(|acl| acl.rights_of(&actor.roles).has(self.rights))
         };
-        match self.columns.iter().all(has) {
+        let mut columns = self.columns.iter();
+        let is_enough = match self.is_any {
+            true => columns.any(has),
+            false => columns.all(has),
+        };
+        match is_enough {
             true => Ok(()),
             false => Err(denied),
         }
     }
 }
 
+/// Fails unless something in the schema can be named.
+pub(crate) fn check_schema(catalog: &Catalog, actor: &Actor) -> Result<(), SqlError> {
+    let schema = &catalog.common.schema;
+    actor.check(schema, Kind::Schema, Rights::USAGE, "schema", "public")
+}
+
 /// Fails if a right is missing.
 pub(crate) fn check(needs: &[Need], catalog: &Catalog, actor: &Actor) -> Result<(), SqlError> {
     // The system tables can be read without it.
     if needs.iter().any(|need| need.by.is_none()) {
-        let schema = &catalog.common.schema;
-        actor.check(schema, Kind::Schema, Rights::USAGE, "schema", "public")?;
+        check_schema(catalog, actor)?;
     }
     for need in needs {
         match &need.by {

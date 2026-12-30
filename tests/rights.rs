@@ -120,3 +120,130 @@ async fn a_revoke_counts_for_statements_that_are_prepared() {
         run(&ann, "ROLLBACK").await;
     }
 }
+
+/// Whoever may read only a view must not learn from an error what the view leaves out.
+#[tokio::test(flavor = "multi_thread")]
+async fn errors_show_nothing_that_a_view_leaves_out() {
+    let server = Server::start(3);
+    let first = server.connect().await;
+    let sql = "CREATE TABLE t (id int PRIMARY KEY, own text, v text); CREATE TABLE ids (id int PRIMARY KEY);
+               CREATE USER ann; GRANT SELECT ON ids TO ann";
+    run(&first, sql).await;
+    let sql =
+        "INSERT INTO t VALUES (1, 'bob', 'secret'), (2, 'ann', 'mine'), (3, 'bob', 'secret 2');
+               INSERT INTO ids VALUES (1), (2), (3)";
+    run(&first, sql).await;
+    let ann = connect(&server, "ann").await;
+    for (index, query) in [
+        "SELECT * FROM t WHERE own = 'ann'",
+        "SELECT * FROM t WHERE EXISTS (SELECT FROM ids WHERE ids.id = t.id AND ids.id = 2)",
+        "SELECT t.* FROM t JOIN ids ON t.id = ids.id AND own = 'ann'",
+        "SELECT t.* FROM t JOIN ids ON t.id = ids.id WHERE own || ids.id = 'ann2'",
+        "SELECT * FROM (SELECT *, upper(own) AS big FROM t) q WHERE big = 'ANN'",
+        "SELECT id, own, v FROM t GROUP BY id, own, v HAVING max(own) = 'ann'",
+        "SELECT id, own, v FROM t EXCEPT SELECT id, own, v FROM t WHERE own = 'bob'",
+        "SELECT id, own, v FROM t INTERSECT SELECT id, own, v FROM t WHERE own = 'ann'",
+        "SELECT * FROM (SELECT *, max(own) OVER (PARTITION BY id, v) AS m FROM t) q WHERE m = 'ann'",
+        "SELECT * FROM (SELECT id, own, v FROM t WHERE own = 'ann' UNION SELECT 4, 'ann', '5') q",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sql = format!("CREATE VIEW v{index} AS {query}; GRANT SELECT ON v{index} TO ann");
+        run(&first, &sql).await;
+        for asked in [
+            "SELECT 1 FROM v WHERE v::int = 1",
+            "SELECT 1 FROM v WHERE id = 1 AND v::int = 1",
+            "SELECT 1 FROM v WHERE v::int = 1 AND id IN (1, 3)",
+            "SELECT 1 FROM (SELECT * FROM v) q WHERE q.v::int = 1",
+            "SELECT 1 FROM v JOIN ids ON v.id = ids.id AND v.v::int = 1",
+            "SELECT 1 FROM ids WHERE EXISTS (SELECT FROM v WHERE v.id = ids.id AND v.v::int = 1)",
+            "SELECT 1 FROM ids LEFT JOIN v ON v.id = ids.id AND v.v::int = 1",
+        ] {
+            let sql = asked.replace("FROM v", &format!("FROM v{index} v"));
+            let sql = sql.replace("JOIN v ", &format!("JOIN v{index} v "));
+            if let Err(e) = simple(&ann, &sql).await {
+                let message = e.as_db_error().unwrap().message().to_string();
+                assert!(message.contains("\"mine\""), "{query}: {sql}: {message}");
+            }
+        }
+        // It still finds what is there.
+        let count = format!("SELECT 1 FROM v{index} WHERE id = 2 AND v = 'mine'");
+        assert_eq!(ann.query(&count, &[]).await.unwrap().len(), 1, "{query}");
+    }
+}
+
+/// Errors name a row by its key, but not for somebody who may change the table and not read it.
+#[tokio::test(flavor = "multi_thread")]
+async fn errors_show_keys_only_to_those_who_may_read_them() {
+    let server = Server::start(3);
+    let first = server.connect().await;
+    let sql = "CREATE TABLE t (id int PRIMARY KEY, a int, b int, UNIQUE (a, b));
+               CREATE TABLE r (id int PRIMARY KEY, t int REFERENCES t);
+               CREATE USER ann; GRANT UPDATE, DELETE, INSERT ON t, r TO ann";
+    run(&first, sql).await;
+    let sql = "INSERT INTO t VALUES (71, 1, 81), (72, 2, 81); INSERT INTO r VALUES (1, 71)";
+    run(&first, sql).await;
+    let ann = connect(&server, "ann").await;
+    let statements = [
+        ("UPDATE t SET a = 5", "23505", "(a, b)=(", "5, 81"),
+        ("UPDATE t SET id = 5", "23505", "(id)=(", "5"),
+        ("DELETE FROM t", "23503", "(id)=(", "71"),
+        ("UPDATE r SET t = 99", "23503", "(id)=(", "99"),
+    ];
+    for begin in ["", "BEGIN; SAVEPOINT s; "] {
+        for (sql, state, start, values) in statements {
+            for (client, shown) in [(&first, values), (&ann, "…")] {
+                let error = simple(client, &format!("{begin}{sql}")).await;
+                let error = error.expect_err(sql);
+                run(client, "ROLLBACK").await;
+                let error = error.as_db_error().unwrap();
+                assert_eq!(error.code().code(), state, "{sql}");
+                let named = format!("{start}{shown})");
+                assert!(error.message().contains(&named), "{sql}: {error}");
+            }
+        }
+    }
+    // Two transactions change the same row.
+    run(&ann, "BEGIN; UPDATE t SET b = 5").await;
+    run(&first, "UPDATE t SET b = b + 1").await;
+    let error = simple(&ann, "COMMIT").await.expect_err("it has changed");
+    let error = error.as_db_error().unwrap();
+    assert!(!error.message().contains('7'), "{error}");
+}
+
+/// A client stays the same user if that gets another name, and doesn't become the next one with the old name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_follows_its_user() {
+    let server = Server::start(1);
+    let first = server.connect().await;
+    let sql = "CREATE TABLE t (id int PRIMARY KEY); CREATE USER ann; GRANT SELECT ON t TO ann";
+    run(&first, sql).await;
+    let ann = connect(&server, "ann").await;
+    let who = "SELECT current_user || ' ' || session_user";
+    let name =
+        async |client: &Client| -> String { client.query_one(who, &[]).await.unwrap().get(0) };
+    assert_eq!(name(&ann).await, "ann ann");
+    run(
+        &first,
+        "ALTER USER ann RENAME TO eve; CREATE USER ann SUPERUSER",
+    )
+    .await;
+    assert_eq!(name(&ann).await, "eve eve");
+    run(&ann, "SELECT * FROM t").await;
+    for sql in [
+        "DROP TABLE t",
+        "SET ROLE ann",
+        "SET SESSION AUTHORIZATION ann",
+    ] {
+        let error = simple(&ann, sql).await.expect_err(sql);
+        assert_eq!(state(&error), "42501", "{sql}");
+    }
+    // Nor is one that is made after it was dropped the same.
+    run(&first, "REVOKE ALL ON t FROM eve; DROP USER eve").await;
+    run(&first, "CREATE USER eve SUPERUSER").await;
+    let error = simple(&ann, "SELECT * FROM t")
+        .await
+        .expect_err("it is gone");
+    assert_eq!(state(&error), "42501");
+}

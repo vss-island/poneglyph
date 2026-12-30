@@ -7,7 +7,6 @@ use tokio::task::block_in_place;
 use super::{Open, Outcome, Session, can_try_again};
 use crate::numbers::Time;
 use crate::old_rows::Pin;
-use crate::sql::USER;
 use crate::sql::actor::Actor;
 use crate::sql::catalog::Catalog;
 use crate::sql::error::{SqlError, code};
@@ -119,26 +118,31 @@ impl Session {
 
     /// Works out whom the statements run for now.
     pub(super) fn find_actor(&mut self, catalog: &Catalog) {
+        let users = &catalog.users;
+        if self.acting.as_ref().is_none_or(|a| a.0 != catalog.edition) {
+            self.numbers.renew_user(users);
+        }
         let settings = self.settings();
-        let user;
-        let name = match settings.get_set(ROLE).or(settings.get_set(SESSION_USER)) {
-            Some(name) => name,
-            None => {
-                user = self.numbers.user();
-                &*user
-            }
-        };
-        if let Some((edition, known)) = &self.acting
-            && known == name
+        let chosen = settings.get_set(ROLE).or(settings.get_set(SESSION_USER));
+        let user = self.numbers.user();
+        let name = chosen.unwrap_or(&user);
+        let known = self.acting.as_ref().filter(|(_, known, _)| known == name);
+        if let Some((edition, _, role)) = known
             // The built-in one can do everything, whatever else changes.
-            && (*edition == catalog.edition || name == USER)
+            && (*edition == catalog.edition || *role == Role::FIRST)
         {
             return;
         }
-        let actor = Actor::new(&catalog.users, name);
-        // It could be made any time.
-        let is_known = actor.role != Role::NOBODY;
-        self.acting = is_known.then(|| (catalog.edition, name.into()));
+        // A role stays the same one if it gets another name, and somebody else can have its old name then.
+        let role = match (known, chosen) {
+            (Some((.., role)), _) => *role,
+            (None, Some(name)) => users.role(name).unwrap_or(Role::NOBODY),
+            (None, None) => self.numbers.user_role(users),
+        };
+        let actor = Actor::of(users, role, users.known_name(role).unwrap_or(name).into());
+        // Another one could be made any time.
+        let is_there = role != Role::NOBODY;
+        self.acting = is_there.then(|| (catalog.edition, name.into(), role));
         self.numbers.set_actor(actor.into());
     }
 
@@ -156,14 +160,10 @@ impl Session {
                 let message = format!("role \"{name}\" does not exist");
                 SqlError::new(code::INVALID_PARAMETER, message)
             })?;
-            let own = match is_session {
-                true => self.numbers.user(),
-                false => match self.settings().get_set(SESSION_USER) {
-                    Some(user) => user.into(),
-                    None => self.numbers.user(),
-                },
+            let own = match self.settings().get_set(SESSION_USER) {
+                Some(user) if !is_session => users.role(user).unwrap_or(Role::NOBODY),
+                _ => self.numbers.user_role(users),
             };
-            let own = users.role(&own).unwrap_or(Role::NOBODY);
             let may = own == role
                 || users.is_superuser(own)
                 || !is_session && users.roles_of(own, Via::Set).contains(&role);
@@ -177,6 +177,7 @@ impl Session {
                 return Err(SqlError::new(code::DENIED, message));
             }
         }
+        self.acting = None;
         let change = |settings: &mut Settings| {
             if is_session {
                 settings.set(ROLE, None)?;

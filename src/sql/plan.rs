@@ -254,6 +254,22 @@ impl Plan {
         )
     }
 
+    /// Whether it changes something in the schema that is there already, which needs an owner instead of the rights in
+    /// [`needs`].
+    pub fn changes_a_definition(&self) -> bool {
+        match self {
+            Self::Alter(_)
+            | Self::Drop(_)
+            | Self::Truncate(_)
+            | Self::Comment(_)
+            | Self::CreateIndex(_) => true,
+            Self::Sequence(plan) => plan.alter.is_some(),
+            Self::Type(plan) => !matches!(plan, TypePlan::Create { .. }),
+            Self::Grant(plan) => matches!(plan.on, GrantOn::Named(..) | GrantOn::All(_)),
+            _ => false,
+        }
+    }
+
     /// Whether it does the work of an `ALTER TABLE`. That looks at the newest tables anyway, and changes them itself.
     pub fn alters_tables(&self) -> bool {
         match self {

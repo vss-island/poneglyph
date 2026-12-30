@@ -287,7 +287,7 @@ whether there is a list of rights, and if so the list, and then the number of co
 A list is the number of its entries, and for each the number of the role that has the rights, that of the role that gave them, the
 rights, and those that the role may give to others. The rights are bits: 1 `INSERT`, 2 `SELECT`, 4 `UPDATE`, 8 `DELETE`, 16 `TRUNCATE`,
 32 `REFERENCES`, 64 `TRIGGER`, 128 `USAGE`, 256 `CREATE`, 512 `TEMPORARY`, 1,024 `CONNECT` and 2,048 `EXECUTE`.
-Without version 26, `poneglyph` is the owner, and nobody else has a right. The numbers of roles are 0 for everybody, 10 for `poneglyph`, 6,171 for
+Without version 26, `poneglyph` is the owner, and nobody else has a right, except that everybody has `USAGE` on a type. The numbers of roles are 0 for everybody, 10 for `poneglyph`, 6,171 for
 `pg_database_owner`, and 16,384 more than twice the number of the user's entry in the list of tables for all others.
 
 Version 27 is what 13 is, for users with options or groups. After the text for the password it has the options as bits

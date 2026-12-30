@@ -1496,7 +1496,7 @@ impl<'a> Draft<'a> {
         Ok(())
     }
 
-    /// Takes away the comments on what is gone.
+    /// Takes away the comments on what is gone, and the rights.
     fn forget_comments(&mut self) {
         let is_gone = |(part, name): &(Part, String)| match part {
             Part::Constraint => !self.has_constraint(name),
@@ -1510,6 +1510,12 @@ impl<'a> Draft<'a> {
         let of_columns = self.table.about.columns.keys().copied();
         let is_dropped = |index: &usize| self.table.columns[*index].is_dropped();
         let columns: Vec<_> = of_columns.filter(is_dropped).collect();
+        let mut with_rights = self.table.about.access.columns.keys();
+        if with_rights.any(is_dropped) {
+            let table = Arc::clone(&self.table);
+            let access = &mut Arc::make_mut(&mut self.table().about).access;
+            (access.columns).retain(|index, _| !table.columns[*index].is_dropped());
+        }
         if parts.is_empty() && columns.is_empty() {
             return;
         }

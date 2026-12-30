@@ -48,7 +48,8 @@ RESET ROLE;
 
 - `UPDATE … WHERE` and `DELETE … WHERE` also need `SELECT`, because they read, and so does `RETURNING`.
 - A view reads its tables with the rights of the view's owner. So whoever may only read some columns or rows gets a view, and no right on
-  the table.
+  the table. Errors don't show what the view leaves out either.
+- An error names a row by its key, as in `"entries" (id)=(7)`. Whoever may change a table but not read it sees `(id)=(…)` instead.
 - `GRANT … ON ALL TABLES IN SCHEMA public` is for all tables that are there now. For those that a role makes later, there is
   `ALTER DEFAULT PRIVILEGES`:
 

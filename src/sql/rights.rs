@@ -239,6 +239,20 @@ impl Acl {
         own.fold(Rights::NONE, |all, grant| all.and(grant.options))
     }
 
+    /// Whether `by` has the right to give these to others only because `to` has it. Then neither could lose it any more, because each
+    /// would still have it from the other one.
+    pub fn is_circle(&self, by: Role, to: Role, rights: Rights, owner: Role) -> bool {
+        let before = self.options_of(by).common(rights);
+        let mut rest = self.clone();
+        let has_option = |grant: &&Grant| grant.to == to && !grant.options.is_none();
+        while let Some(grant) = rest.0.iter().find(has_option).copied() {
+            let ends = (grant.by, owner);
+            let done = rest.revoke(ends, to, grant.options, true, true);
+            done.expect("those that depend on it go too");
+        }
+        !before.without(rest.options_of(by)).is_none()
+    }
+
     pub fn grant(&mut self, by: Role, to: Role, rights: Rights, with_option: bool) {
         if rights.is_none() {
             return;
@@ -557,17 +571,20 @@ impl Common {
     }
 }
 
-/// Who gives or takes rights on something, and which of them that role may give.
-pub(crate) fn grantor(access: &Access, acl: &Acl, kind: Kind, actor: &Actor) -> (Role, Rights) {
+/// Who gives or takes these rights on something, and which of them that role may give.
+pub(crate) fn grantor(
+    access: &Access,
+    acl: &Acl,
+    (kind, rights): (Kind, Rights),
+    actor: &Actor,
+) -> (Role, Rights) {
     if actor.owns(access) {
         return (access.owner, kind.all());
     }
-    let first = (actor.role, acl.options_of(actor.role));
-    let others = actor
-        .roles
-        .iter()
-        .map(|role| (*role, acl.options_of(*role)));
-    // The one that may give the most.
+    let options = |role: Role| (role, acl.options_of(role).common(rights));
+    let first = options(actor.role);
+    let others = actor.roles.iter().map(|role| options(*role));
+    // The one that may give the most of them.
     let count = |(_, rights): &(Role, Rights)| rights.0.count_ones();
     others.fold(first, |best, other| {
         if count(&other) > count(&best) {
@@ -635,6 +652,23 @@ mod tests {
         acl.revoke((own, own), own, Kind::Table.all(), false, false)
             .unwrap();
         assert_eq!(show(&acl), "ann=ar/own =w/own");
+    }
+
+    #[test]
+    fn nobody_gives_a_right_back_to_whom_it_is_from() {
+        let (own, read) = (Role::FIRST, Rights::SELECT);
+        let mut acl = Acl::first(Kind::Table, own);
+        acl.grant(own, ANN, read, true);
+        acl.grant(ANN, BOB, read, true);
+        for (by, to) in [(BOB, ANN), (BOB, BOB), (ANN, ANN)] {
+            assert!(acl.is_circle(by, to, read, own), "{by:?} {to:?}");
+        }
+        assert!(!acl.is_circle(ANN, BOB, read, own));
+        assert!(!acl.is_circle(BOB, EVE, read, own));
+        // Bob has it from somebody else too.
+        acl.grant(own, BOB, read, true);
+        assert!(!acl.is_circle(BOB, ANN, read, own));
+        assert!(acl.is_circle(BOB, BOB, read, own));
     }
 
     #[test]

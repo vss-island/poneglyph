@@ -1376,10 +1376,15 @@ async fn rights_count_on_all_nodes() {
         assert_eq!(text(&ann, count).await.unwrap(), "9", "{give}");
         text(&one, take).await.unwrap();
         let start = Instant::now();
-        while text(&ann, count).await.is_ok() {
-            assert!(start.elapsed() < Duration::from_secs(20), "{take}");
+        let error = loop {
+            match text(&ann, count).await {
+                Ok(_) => assert!(start.elapsed() < Duration::from_secs(20), "{take}"),
+                Err(e) => break e,
+            }
             sleep(Duration::from_millis(50)).await;
-        }
+        };
+        let denied = Some(&SqlState::INSUFFICIENT_PRIVILEGE);
+        assert_eq!(error.code(), denied, "{take}");
     }
 }
 

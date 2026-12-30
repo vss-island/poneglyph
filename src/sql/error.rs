@@ -101,6 +101,56 @@ pub struct SqlError {
     pub code: Cow<'static, str>,
     pub message: String,
     pub hint: Option<Cow<'static, str>>,
+    /// The row that the message names, if there is one. Only this node looks at it.
+    #[serde(skip)]
+    pub(crate) row: Option<Box<NamedRow>>,
+}
+
+/// How messages name a row, or something else that has changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NamedRow {
+    /// The table. Only who may read it can know the values.
+    pub table: String,
+    text: String,
+    /// Where the values begin in the text, if there are any.
+    values: Option<usize>,
+}
+
+impl NamedRow {
+    /// `values` are those of its key.
+    pub fn new(table: &str, columns: &str, values: &str) -> Self {
+        let start = format!("\"{table}\" ({columns})=(");
+        Self {
+            table: table.into(),
+            values: Some(start.len()),
+            text: format!("{start}{values})"),
+        }
+    }
+
+    /// The same if the values come from a row of another table.
+    pub fn with_values_of(&self, table: &str) -> Self {
+        Self {
+            table: table.into(),
+            ..self.clone()
+        }
+    }
+}
+
+impl From<String> for NamedRow {
+    /// For what isn't a row.
+    fn from(text: String) -> Self {
+        Self {
+            table: String::new(),
+            text,
+            values: None,
+        }
+    }
+}
+
+impl fmt::Display for NamedRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
 }
 
 impl SqlError {
@@ -109,6 +159,7 @@ impl SqlError {
             code: code.into(),
             message: message.into(),
             hint: None,
+            row: None,
         }
     }
 
@@ -120,6 +171,23 @@ impl SqlError {
 
     pub(crate) fn unsupported(what: impl fmt::Display) -> Self {
         Self::new(code::UNSUPPORTED, format!("{what} is not supported"))
+    }
+
+    /// Says that the message has the text of this.
+    pub(crate) fn about(mut self, row: &NamedRow) -> Self {
+        self.row = row.values.is_some().then(|| row.clone().into());
+        self
+    }
+
+    /// Takes the values of the row out of the message, for somebody who may not read the table.
+    pub(crate) fn without_values(mut self) -> Self {
+        if let Some(row) = self.row.take()
+            && let Some(start) = row.values
+        {
+            let hidden = format!("{}…)", &row.text[..start]);
+            self.message = self.message.replace(&row.text, &hidden);
+        }
+        self
     }
 
     pub(crate) fn hint(mut self, hint: impl Into<Cow<'static, str>>) -> Self {

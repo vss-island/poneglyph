@@ -45,7 +45,8 @@ impl Windowed {
                         *index -= first;
                     }
                 });
-                rows.add_conditions(Some(&condition));
+                // What the window functions are for can still leave out the row.
+                rows.add_conditions_if(Some(&condition), false);
             }
         }
         rows

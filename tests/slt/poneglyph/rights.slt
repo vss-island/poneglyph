@@ -542,3 +542,248 @@ query ?
 SELECT g.rolname, m.rolname, b.rolname, admin_option, inherit_option, set_option FROM pg_auth_members a JOIN pg_roles g ON g.oid = a.roleid JOIN pg_roles m ON m.oid = a.member JOIN pg_roles b ON b.oid = a.grantor WHERE m.rolname LIKE 'r\_%' ORDER BY 1, 2
 ----
 r_group r_a poneglyph f t t
+
+# The rights on a column go with it, so nothing is left that would keep the role.
+
+statement ok
+CREATE TABLE dropped (id int PRIMARY KEY, a int, b int)
+
+statement ok
+CREATE USER r_dropped
+
+statement ok
+GRANT INSERT (a), UPDATE (a) ON dropped TO r_dropped
+
+statement error (2BP01)
+DROP USER r_dropped
+
+statement ok
+ALTER TABLE dropped DROP COLUMN a
+
+statement ok
+DROP USER r_dropped
+
+# Nobody can give a right back to the one that it is from, or a REVOKE would leave both with it.
+
+statement ok
+CREATE TABLE chain (id int PRIMARY KEY, a int)
+
+statement ok
+CREATE USER c_1
+
+statement ok
+CREATE USER c_2
+
+statement ok
+CREATE USER c_3
+
+statement ok
+CREATE SEQUENCE c_numbers
+
+statement ok
+GRANT SELECT ON chain TO c_1 WITH GRANT OPTION
+
+statement ok
+SET ROLE c_1
+
+statement error (0LP01)
+GRANT SELECT ON chain TO c_1 WITH GRANT OPTION
+
+statement ok
+GRANT SELECT ON chain TO c_2 WITH GRANT OPTION
+
+statement ok
+SET ROLE c_2
+
+statement error (0LP01)
+GRANT SELECT ON chain TO c_1 WITH GRANT OPTION
+
+statement ok
+GRANT SELECT ON chain TO c_1
+
+statement ok
+RESET ROLE
+
+statement ok
+REVOKE SELECT ON chain FROM c_1 CASCADE
+
+query ?
+SELECT has_table_privilege('c_1', 'chain', 'SELECT'), has_table_privilege('c_2', 'chain', 'SELECT')
+----
+f f
+
+# The same for groups.
+
+statement ok
+CREATE ROLE c_group
+
+statement ok
+GRANT c_group TO c_1 WITH ADMIN OPTION
+
+statement ok
+SET ROLE c_1
+
+statement ok
+GRANT c_group TO c_2 WITH ADMIN OPTION
+
+statement ok
+SET ROLE c_2
+
+statement error (0LP01)
+GRANT c_group TO c_1 WITH ADMIN OPTION
+
+statement ok
+RESET ROLE
+
+statement ok
+REVOKE c_group FROM c_1 CASCADE
+
+query ?
+SELECT pg_has_role('c_1', 'c_group', 'MEMBER'), pg_has_role('c_2', 'c_group', 'MEMBER')
+----
+f f
+
+# Who has ADMIN only through a group without its rights has to become the group first.
+
+statement ok
+CREATE ROLE c_admin
+
+statement ok
+GRANT c_group TO c_admin WITH ADMIN OPTION
+
+statement ok
+GRANT c_admin TO c_1 WITH INHERIT FALSE
+
+statement ok
+SET SESSION AUTHORIZATION c_1
+
+statement error (42501)
+GRANT c_group TO c_3
+
+statement ok
+SET ROLE c_admin
+
+statement ok
+GRANT c_group TO c_3
+
+statement ok
+RESET SESSION AUTHORIZATION
+
+# A right is given by the group that can give this one, not by the one that can give the most.
+
+statement ok
+CREATE ROLE c_most
+
+statement ok
+CREATE ROLE c_delete
+
+statement ok
+GRANT INSERT, UPDATE ON chain TO c_most WITH GRANT OPTION
+
+statement ok
+GRANT DELETE ON chain TO c_delete WITH GRANT OPTION
+
+statement ok
+GRANT c_most, c_delete TO c_2
+
+statement ok
+SET ROLE c_2
+
+statement ok
+GRANT DELETE ON chain TO c_3
+
+statement ok
+RESET ROLE
+
+query ?
+SELECT has_table_privilege('c_3', 'chain', 'DELETE')
+----
+t
+
+# FOR UPDATE needs UPDATE on one column only.
+
+statement ok
+GRANT SELECT, UPDATE (a) ON chain TO c_3
+
+statement ok
+GRANT USAGE ON SEQUENCE c_numbers TO c_3
+
+statement ok
+SET ROLE c_3
+
+statement ok
+SELECT * FROM chain FOR UPDATE
+
+query ?
+SELECT nextval('c_numbers')
+----
+1
+
+query ?
+SELECT lastval()
+----
+1
+
+statement ok
+RESET ROLE
+
+statement ok
+REVOKE USAGE ON SEQUENCE c_numbers FROM c_3
+
+statement ok
+GRANT CREATE ON SCHEMA public TO c_3
+
+statement ok
+SET ROLE c_3
+
+statement error (42501)
+SELECT lastval()
+
+# A sequence can't become a part of a table of somebody else.
+
+statement error (55000)
+CREATE SEQUENCE c_mine OWNED BY chain.id
+
+statement ok
+CREATE SEQUENCE c_mine
+
+statement error (55000)
+ALTER SEQUENCE c_mine OWNED BY chain.id
+
+statement ok
+CREATE TABLE c_own (id int PRIMARY KEY)
+
+statement ok
+ALTER SEQUENCE c_mine OWNED BY c_own.id
+
+# Without USAGE on the schema, not even the owner gets at a table.
+
+statement ok
+RESET ROLE
+
+statement ok
+REVOKE USAGE ON SCHEMA public FROM PUBLIC
+
+statement ok
+SET ROLE c_3
+
+statement error (42501)
+TRUNCATE c_own
+
+statement error (42501)
+ALTER TABLE c_own ADD COLUMN a int
+
+statement error (42501)
+COMMENT ON TABLE c_own IS 'mine'
+
+statement error (42501)
+DROP TABLE c_own
+
+statement ok
+RESET ROLE
+
+statement ok
+GRANT USAGE ON SCHEMA public TO PUBLIC
+
+statement ok
+REVOKE CREATE ON SCHEMA public FROM c_3

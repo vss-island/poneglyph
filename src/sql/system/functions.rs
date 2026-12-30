@@ -420,12 +420,8 @@ impl CatalogFunction {
             }
             (Self::RoleName, [Value::Int(OWNER)]) => text(USER.into()),
             (Self::RoleName, [Value::Int(oid)]) => {
-                let users = &system()?.users;
-                let name = users.name_of(Role::with_oid(*oid));
-                text(match users.has_role(&name) {
-                    true => name,
-                    false => format!("unknown (OID={oid})"),
-                })
+                let name = system()?.users.known_name(Role::with_oid(*oid));
+                text(name.map_or_else(|| format!("unknown (OID={oid})"), Into::into))
             }
             (Self::EncodingName, [Value::Int(UTF8)]) => text("UTF8".into()),
             (Self::EncodingName, [Value::Int(_)]) => text(String::new()),

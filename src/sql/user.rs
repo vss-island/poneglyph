@@ -117,11 +117,6 @@ impl Users {
         name == USER || self.0.contains_key(name)
     }
 
-    /// The same, but also for those that nobody can be.
-    pub fn has_role(&self, name: &str) -> bool {
-        self.role(name).is_some()
-    }
-
     /// Without the built-in one.
     pub fn others(&self) -> impl Iterator<Item = (&str, &User)> {
         let all = self.0.iter().map(|(name, user)| (name.as_str(), user));
@@ -159,15 +154,14 @@ impl Users {
 
     /// The name of a role, or its number if it is gone.
     pub fn name_of(&self, role: Role) -> String {
-        match role {
-            Role::FIRST => USER.into(),
-            Role::OWNER_OF_DATABASE => "pg_database_owner".into(),
-            _ => {
-                let mut others = self.others();
-                let found = others.find(|(_, user)| Role::of(user.number) == role);
-                found.map_or_else(|| role.oid().to_string(), |(name, _)| name.into())
-            }
-        }
+        let name = self.known_name(role);
+        name.map_or_else(|| role.oid().to_string(), Into::into)
+    }
+
+    /// The name of a role, unless it is gone.
+    pub fn known_name(&self, role: Role) -> Option<&str> {
+        let mut all = self.roles();
+        all.find(|(known, _)| *known == role).map(|(_, name)| name)
     }
 
     pub fn flags(&self, role: Role) -> Flags {

@@ -239,7 +239,7 @@ impl System {
             true => Actor::everybody(),
             false => {
                 let role = role_of(user)?;
-                Actor::new(&self.users, &self.users.name_of(role))
+                Actor::of(&self.users, role, self.users.name_of(role))
             }
         };
         let relation = |oid: &i64| self.relations.get(oid);
@@ -411,11 +411,19 @@ impl System {
             Role::EVERYBODY => "PUBLIC".into(),
             role => self.users.name_of(role),
         };
+        let is_owner = |role| {
+            let has = || {
+                self.users
+                    .roles_of(role, Via::Inherited)
+                    .contains(&access.owner)
+            };
+            role != Role::EVERYBODY && (self.users.is_superuser(role) || has())
+        };
         let all = acl.0.iter().flat_map(|grant| {
             let rights = grant.rights.names().map(move |right| (grant, right));
             rights.map(|(grant, right)| {
                 let is_option = Rights::named(right).is_some_and(|r| grant.options.has(r));
-                let can_grant = grant.to == access.owner || is_option;
+                let can_grant = is_option || is_owner(grant.to);
                 (name(grant.to), name(grant.by), right, can_grant)
             })
         });
