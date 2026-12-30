@@ -39,7 +39,6 @@ pg_dump --no-owner --no-privileges --schema-only shop | psql -h 127.0.0.1 -q 2>&
 | Another schema than `public` | Dump the schemas one by one, and change the name in the file |
 | Partitions | Make one table instead. Its rows are on several shards anyway |
 | An index with `WHERE`, `DESC` or an expression | Make one without them |
-| `infinity` as a date or time | Use null, or a day that is far away |
 
 ## Give large tables their key first
 
@@ -60,7 +59,6 @@ pg_dump -h 127.0.0.1 --no-owner --no-privileges poneglyph > shop.sql
 It sees everything as of one time while others go on writing, also with `--jobs`. The versions 16, 17 and 18 have been tried. These
 options don't work:
 
-- `--inserts` and `--column-inserts`, because they need cursors.
 - `--serializable-deferrable`. The dump is consistent without it.
 - `pg_dumpall`. Dump the database, and make the users yourself.
 

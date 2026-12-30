@@ -570,7 +570,12 @@ pub(super) fn plan_table(
     known: &Tables,
 ) -> Result<(Relation, String), SqlError> {
     let TableFactor::Table {
-        name, alias, args, ..
+        name,
+        alias,
+        args,
+        // `ONLY t` and `t *` are about tables that inherit from it, and there are none.
+        inheritance,
+        ..
     } = from
     else {
         return Err(match from {
@@ -590,9 +595,11 @@ pub(super) fn plan_table(
         name: blank_name,
         alias: blank_alias,
         args: blank_args,
+        inheritance: blank_inheritance,
         ..
     } = &mut blank
     {
+        *blank_inheritance = *inheritance;
         blank_args.clone_from(args);
         blank_name.clone_from(name);
         blank_alias.clone_from(alias);

@@ -139,9 +139,6 @@ statement error (0A000)
 SELECT a FROM t AS x (y)
 
 statement error (0A000)
-SELECT a FROM ONLY t
-
-statement error (0A000)
 SELECT a FROM t ORDER BY a USING <
 
 statement error (0A000)

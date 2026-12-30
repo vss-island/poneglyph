@@ -141,6 +141,13 @@ fn pg_dump_can_move_a_database() {
     load(&second, &path);
     assert_eq!(sorted(&dump(&second)), sorted(&from_first));
 
+    // With a cursor.
+    let inserts = succeed(of_postgres("pg_dump", &first).args(["--column-inserts", "postgres"]));
+    fs::write(&path, &inserts).unwrap();
+    let other = start("other");
+    load(&other, &path);
+    assert_eq!(sorted(&dump(&other)), sorted(&from_first));
+
     // Several connections read at the same time.
     let path = dir.path().join("parts");
     let mut pg_dump = of_postgres("pg_dump", &first);

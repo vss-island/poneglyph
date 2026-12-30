@@ -156,7 +156,7 @@ Each value is a type (1) and its bytes. The type of the column is not needed to 
 | 3 | numeric | length (4), number of decimal places (4, signed), all digits as one signed integer |
 | 4 | text, json | length (4), UTF-8 |
 | 5 | UUID | in the usual UUID order (16) |
-| 6 | timestamptz | microseconds since the Unix epoch, signed (8) |
+| 6 | timestamptz | microseconds since the Unix epoch, signed (8). The largest number is `infinity`, and the smallest `-infinity`, also for the types 7 and 11 |
 | 7 | date | days since the Unix epoch, signed (4) |
 | 8 | array | number of items (4), each as one of these values |
 | 9 | real | IEEE 754 (4) |

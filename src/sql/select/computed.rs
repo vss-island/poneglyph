@@ -116,6 +116,10 @@ impl<'a> Items<'a> {
                     let message = "step size cannot equal zero";
                     return Err(SqlError::new(code::INVALID_PARAMETER, message));
                 }
+                let is_empty = first.cmp(&last) == direction;
+                if !is_empty && args[..2].iter().any(|value| value.infinite().is_some()) {
+                    return Err(SqlError::unsupported("a series that never ends"));
+                }
                 if step.months == 0
                     && let Some(step) = shifted(0, *step)
                 {

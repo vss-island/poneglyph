@@ -137,6 +137,15 @@ fn convert(value: &Value, ty: Type) -> Result<Value, SqlError> {
         (Value::Null, _) | (Value::Bool(_), Type::Bool) | (Value::Uuid(_), Type::Uuid) => {
             Ok(value.clone())
         }
+        (
+            Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_),
+            Type::Date | Type::Timestamp | Type::Timestamptz,
+        ) if value
+            .infinite()
+            .is_some_and(|is_later| *value == Value::infinity(ty, is_later)) =>
+        {
+            Ok(value.clone())
+        }
         // A program can make values that SQL can't.
         (Value::Numeric(n), Type::Numeric) => check_numeric(n.clone()).map(Value::Numeric),
         (Value::Timestamptz(t), Type::Timestamptz) => match DateTime::from_timestamp_micros(*t) {
@@ -218,6 +227,11 @@ mod tests {
                 Type::Timestamptz,
                 Value::Timestamptz(0),
             ),
+            (
+                Value::Date(i32::MAX),
+                Type::Date,
+                Value::infinity(Type::Date, true),
+            ),
             (Value::Date(0), Type::Date, Value::Date(0)),
             (text("1970-01-02"), Type::Date, Value::Date(1)),
         ] {
@@ -231,12 +245,12 @@ mod tests {
             (Value::Uuid(id), Type::Text, code::TYPE_MISMATCH),
             (text("five"), Type::Int8, code::INVALID_TEXT),
             (
-                Value::Timestamptz(i64::MAX),
+                Value::Timestamptz(i64::MAX - 1),
                 Type::Timestamptz,
                 code::DATETIME_OUT_OF_RANGE,
             ),
             (
-                Value::Date(i32::MAX),
+                Value::Date(i32::MAX - 1),
                 Type::Date,
                 code::DATETIME_OUT_OF_RANGE,
             ),

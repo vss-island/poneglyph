@@ -93,6 +93,23 @@ SELECT '2026-12-28'::date + 14 AS due, '2026-12-28'::date - '2026-11-30'::date A
  2027-01-11 |   28 | 2026-02-28 00:00:00 | 4 days 01:30:00
 ```
 
+`infinity` is later than all other dates and moments, and `-infinity` is earlier. They are good for what has no end yet:
+
+```sql
+CREATE TABLE tariffs (item int, cents bigint, valid_from date, valid_to date DEFAULT 'infinity', PRIMARY KEY (item, valid_from));
+INSERT INTO tariffs VALUES (1, 250, '2025-01-01', '2026-01-01'), (1, 275, '2026-01-01', DEFAULT);
+SELECT cents, valid_to, isfinite(valid_to) FROM tariffs WHERE item = 1 AND valid_from <= '2026-12-28' AND valid_to > '2026-12-28';
+```
+
+```text
+ cents | valid_to | isfinite
+-------+----------+----------
+   275 | infinity | f
+```
+
+Nobody can say how far away that is, so `valid_to - valid_from` fails for such a row. `extract(year FROM …)` does too, but `date_part` returns
+`Infinity`.
+
 An interval keeps its months, days and time apart, because months have different lengths. Only when two intervals are compared does a month
 count as 30 days and a day as 24 hours, so `interval '1 month' = interval '30 days'`. A sum, an average and a product with a number are
 intervals too.

@@ -170,6 +170,14 @@ pub(crate) enum Function {
     DaysBetween,
     /// Turns a pattern for `LIKE` with this escape character into one with a backslash.
     LikeEscape,
+    /// Whether a text matches one of the patterns in an array, or with `is_all` each of them.
+    MatchesAny {
+        /// They are regular expressions, and not patterns for `LIKE`.
+        is_regex: bool,
+        ignore_case: bool,
+        is_negated: bool,
+        is_all: bool,
+    },
     /// Makes a value fit into a type such as `varchar(5)`.
     Fit(Limit),
     /// A day and a time of that day.
@@ -1260,6 +1268,12 @@ fn search(
     }
 }
 
+/// Nobody can say how far `infinity` is away.
+pub(super) fn no_distance(what: &str) -> SqlError {
+    let message = format!("cannot subtract infinite {what}");
+    SqlError::new(code::DATETIME_OUT_OF_RANGE, message)
+}
+
 fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
     match (function, args.as_mut_slice()) {
         (Function::ArrayConcat, [Value::Null, array] | [array, Value::Null]) => {
@@ -1276,6 +1290,12 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
                 return Ok(Value::Null);
             };
             return search(function, items, item, more);
+        }
+        // Without patterns, the text doesn't matter.
+        (Function::MatchesAny { is_all, .. }, [Value::Null, Value::Array(patterns)])
+            if patterns.is_empty() =>
+        {
+            return Ok(Value::Bool(is_all));
         }
         (Function::PutItem, [array, index, value]) => {
             let index = [subscript(index)?, subscript(index)?];
@@ -1446,6 +1466,18 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
             check_text_len(a.len() + b.len())?;
             Value::Text(format!("{a}{b}"))
         }
+        (Function::AddDays | Function::SubtractDays | Function::AtTime, [day, _])
+            if day.infinite().is_some() =>
+        {
+            let ty = match function {
+                Function::AtTime => Type::Timestamp,
+                _ => Type::Date,
+            };
+            Value::infinity(ty, day.infinite() == Some(true))
+        }
+        (Function::DaysBetween, [a, b]) if a.infinite().or(b.infinite()).is_some() => {
+            return Err(no_distance("dates"));
+        }
         (Function::AddDays, [Value::Date(day), Value::Int(n)]) => date(i64::from(*day) + n)?,
         (Function::SubtractDays, [Value::Date(day), Value::Int(n)]) => date(i64::from(*day) - n)?,
         (Function::AtTime, [day, Value::Time(t)]) => {
@@ -1461,6 +1493,37 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
         }
         (Function::DaysBetween, [Value::Date(a), Value::Date(b)]) => {
             Value::Int(i64::from(*a) - i64::from(*b))
+        }
+        (
+            Function::MatchesAny {
+                is_regex,
+                ignore_case,
+                is_negated,
+                is_all,
+            },
+            [Value::Text(text), Value::Array(patterns)],
+        ) => {
+            let lower = (ignore_case && !is_regex).then(|| text.to_lowercase());
+            let text = lower.as_ref().unwrap_or(text);
+            let mut unknown = false;
+            for pattern in &**patterns {
+                let Value::Text(pattern) = pattern else {
+                    unknown = true;
+                    continue;
+                };
+                let matches = match (is_regex, ignore_case) {
+                    (true, _) => pattern::matches(text, pattern, ignore_case)?,
+                    (false, true) => like(text, &pattern.to_lowercase())?,
+                    (false, false) => like(text, pattern)?,
+                };
+                if (matches != is_negated) != is_all {
+                    return Ok(Value::Bool(!is_all));
+                }
+            }
+            match unknown {
+                true => Value::Null,
+                false => Value::Bool(is_all),
+            }
         }
         (Function::LikeEscape, [Value::Text(pattern), Value::Text(escape)]) => {
             Value::Text(like_escape(pattern, escape)?)
