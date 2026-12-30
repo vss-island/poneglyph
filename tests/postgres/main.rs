@@ -172,6 +172,11 @@ async fn compare_random(nonsense: bool, seeds: u64, queries: usize) {
                     one_failed += 1;
                     continue;
                 }
+                // A few of the queries have more than 100 others in them, which is too many for Poneglyph.
+                (_, Err(code)) if code == "54001" => {
+                    refused += usize::from(want.is_ok());
+                    continue;
+                }
                 // Refusing what Postgres allows is safe, and `matrix.rs` covers the ordinary cases.
                 (_, Err(code)) if nonsense && code.starts_with("42") => {
                     refused += usize::from(want.is_ok());
@@ -253,7 +258,9 @@ async fn random_changes_have_the_results_of_postgres() {
                 // Poneglyph may only find at COMMIT that a key is taken, and it doesn't mind if two
                 // rows of one statement swap their keys.
                 let is_taken = |answer: &Answer| *answer == Err("23505".into());
-                let excused = query.can_fail && (is_data_error(&want) || is_data_error(&got));
+                let is_too_long = got == Err("54001".into());
+                let excused =
+                    is_too_long || query.can_fail && (is_data_error(&want) || is_data_error(&got));
                 assert!(
                     want == got || excused || is_taken(&want),
                     "{want:?} {got:?}"
