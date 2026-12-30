@@ -1,4 +1,4 @@
-# Builds the documentation, and publishes it from main as https://vss96.github.io/poneglyph/
+# Builds the documentation, and publishes it from main as https://vss-island.github.io/poneglyph/
 name: Docs
 on:
   push:

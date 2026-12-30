@@ -14,7 +14,7 @@ database. There is no password and no TLS yet, so your application has to run on
 | Java | JDBC (`org.postgresql`) | Tried by hand with queries and transactions |
 
 Other drivers for Postgres have a good chance to work. If one doesn't, please
-[open an issue](https://github.com/vss96/poneglyph/issues) with the statement that failed.
+[open an issue](https://github.com/vss-island/poneglyph/issues) with the statement that failed.
 
 ## Python
 

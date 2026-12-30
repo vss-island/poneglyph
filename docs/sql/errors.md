@@ -59,4 +59,4 @@ Errors have the same five-letter codes as in Postgres, which every driver shows.
 | `57014` | The statement was canceled or took too long |
 | `58030` | A disk has failed, see [When something goes wrong](../run/troubleshooting.md) |
 | `XX001` | A file is damaged, see [When something goes wrong](../run/troubleshooting.md) |
-| `XX000` | A bug in Poneglyph. Please [report it](https://github.com/vss96/poneglyph/issues) |
+| `XX000` | A bug in Poneglyph. Please [report it](https://github.com/vss-island/poneglyph/issues) |
