@@ -3,11 +3,13 @@
 use super::*;
 use crate::sql::float::{Double, Real};
 use crate::sql::interval;
+use hashbrown::hash_map::{Entry as GroupEntry, EntryRef};
 
 /// An output row with the values that it is sorted by. If the output can't be computed, that only
 /// matters if the row is in the result.
 type Sortable = (Vec<Value>, Result<Vec<Value>, SqlError>);
-type Groups = HashMap<Vec<Value>, Vec<Total>>;
+/// With a hash function that is several times as fast as that of the standard library for short keys.
+type Groups = hashbrown::HashMap<Vec<Value>, Vec<Total>>;
 
 /// The result so far on one shard.
 pub(in crate::sql) struct Part<S> {
@@ -25,6 +27,74 @@ pub(in crate::sql) struct Part<S> {
     groups: Groups,
     /// For joins, the size of the result.
     memory: Option<Reserved>,
+    /// For each column of a stored row up to the last one that matters, whether it does.
+    reads: Option<Reads>,
+    /// The only group of a query without `GROUP BY`.
+    whole: Option<Vec<Total>>,
+    /// What the last one of the needed rows was sorted by, if there have been more. Those after it don't matter.
+    last: Option<Vec<Value>>,
+    /// The memory for the next key of a group.
+    key: Vec<Value>,
+    /// The memory for the next row.
+    row: StoredRow,
+}
+
+/// The columns that a query reads of a table, each list without what comes after its last one.
+struct Reads {
+    of_filter: Vec<bool>,
+    /// What else is read of the rows for which the filter holds.
+    others: Vec<bool>,
+}
+
+impl Reads {
+    fn new(select: &Select, columns: usize) -> Self {
+        let mark = |found: &mut dyn Iterator<Item = &Expr>| {
+            let mut reads = vec![false; columns];
+            for index in found.flat_map(Expr::columns) {
+                // The one after the last is the posting time.
+                if let Some(is_read) = reads.get_mut(index) {
+                    *is_read = true;
+                }
+            }
+            reads
+        };
+        let mut of_filter = mark(&mut select.filter.iter());
+        let mut others = mark(&mut select.of_rows().into_iter());
+        for (is_read, before) in others.iter_mut().zip(&of_filter) {
+            *is_read &= !before;
+        }
+        for reads in [&mut of_filter, &mut others] {
+            let last = reads.iter().rposition(|is_read| *is_read);
+            reads.truncate(last.map_or(0, |last| last + 1));
+        }
+        Self { of_filter, others }
+    }
+}
+
+/// A row of a table, as far as it was read.
+#[derive(Default)]
+struct StoredRow {
+    values: Vec<Value>,
+    /// How many the table has. The next one is the posting time.
+    columns: usize,
+    posted_at: Option<Time>,
+}
+
+impl Columns for StoredRow {
+    fn value(&self, column: usize) -> Value {
+        match self.values.get(column) {
+            Some(value) => value.clone(),
+            None if column < self.columns => unreachable!("column {column} wasn't read"),
+            None => {
+                let at = self.posted_at;
+                at.map_or(Value::Null, |at| Value::Int(at.get() as i64))
+            }
+        }
+    }
+
+    fn look(&self, column: usize) -> Option<&Value> {
+        self.values.get(column)
+    }
 }
 
 #[derive(PartialEq)]
@@ -50,8 +120,13 @@ impl<S: Deref<Target = Select>> Part<S> {
             has_new_index: false,
             rows: Vec::new(),
             firsts: HashMap::new(),
-            groups: HashMap::new(),
+            groups: Groups::new(),
             memory,
+            reads: None,
+            whole: None,
+            last: None,
+            key: Vec::new(),
+            row: StoredRow::default(),
         }
     }
 
@@ -62,14 +137,32 @@ impl<S: Deref<Target = Select>> Part<S> {
         stored: &[u8],
         posted_at: Option<Time>,
     ) -> Result<Progress, SqlError> {
-        let row = table.decode_row(stored).ok_or_else(|| {
+        let reads = self
+            .reads
+            .get_or_insert_with(|| Reads::new(&self.select, table.columns.len()));
+        let damaged = || {
             let message = format!("a stored row of \"{}\" can't be read", table.name);
             SqlError::new(code::CORRUPT, message)
-        })?;
-        self.add(&|i| match row.get(i) {
-            Some(value) => value.clone(),
-            None => posted_at.map_or(Value::Null, |at| Value::Int(at.get() as i64)),
-        })
+        };
+        let row = &mut self.row;
+        (row.columns, row.posted_at) = (table.columns.len(), posted_at);
+        let count = reads.of_filter.len().max(reads.others.len());
+        row.values.resize(count, Value::Null);
+        if let Some(filter) = &self.select.filter {
+            table
+                .decode_columns(stored, &reads.of_filter, &mut row.values)
+                .ok_or_else(damaged)?;
+            if !filter.holds(row)? {
+                return Ok(Progress::More);
+            }
+        }
+        table
+            .decode_columns(stored, &reads.others, &mut row.values)
+            .ok_or_else(damaged)?;
+        let row = std::mem::take(&mut self.row);
+        let progress = self.add_matching(&row);
+        self.row = row;
+        progress
     }
 
     pub fn add(&mut self, row: Row) -> Result<Progress, SqlError> {
@@ -78,15 +171,29 @@ impl<S: Deref<Target = Select>> Part<S> {
         {
             return Ok(Progress::More);
         }
+        self.add_matching(row)
+    }
+
+    /// Adds a row for which the filter holds.
+    fn add_matching(&mut self, row: Row) -> Result<Progress, SqlError> {
         if let Some(grouping) = &self.select.grouping {
-            let key = compute(&grouping.keys, row)?;
-            let totals = match self.groups.entry(key) {
-                Entry::Occupied(e) => e.into_mut(),
-                Entry::Vacant(e) => {
-                    if let Some(memory) = &mut self.memory {
-                        memory.grow(size_of_group(e.key(), grouping.aggregates.len()))?;
-                    }
-                    e.insert(grouping.aggregates.iter().map(Total::new).collect())
+            let new = |key: &[Value], memory: &mut Option<Reserved>| {
+                if let Some(memory) = memory {
+                    memory.grow(size_of_group(key, grouping.aggregates.len()))?;
+                }
+                Ok::<_, SqlError>(grouping.aggregates.iter().map(Total::new).collect())
+            };
+            let totals = if grouping.keys.is_empty() {
+                match &mut self.whole {
+                    Some(totals) => totals,
+                    whole => whole.insert(new(&[], &mut self.memory)?),
+                }
+            } else {
+                // Most rows belong to a group that is there already, and then this copies nothing.
+                compute_into(&grouping.keys, row, &mut self.key)?;
+                match self.groups.entry_ref(&self.key[..]) {
+                    EntryRef::Occupied(e) => e.into_mut(),
+                    EntryRef::Vacant(e) => e.insert(new(&self.key, &mut self.memory)?),
                 }
             };
             for (total, aggregate) in totals.iter_mut().zip(&grouping.aggregates) {
@@ -95,7 +202,13 @@ impl<S: Deref<Target = Select>> Part<S> {
                     Some(arg) => {
                         let before = total.size_of_values();
                         match &aggregate.listing {
-                            None => total.add(arg.eval(row)?)?,
+                            None if let Some(n) = total.integer_of(arg) => {
+                                total.add(n.integer(row)?.map_or(Value::Null, Value::Int))?
+                            }
+                            None => match *arg.look(row)? {
+                                Value::Int(n) => total.add(Value::Int(n))?,
+                                ref value => total.add(value.clone())?,
+                            },
                             Some(plan) => total.add_to_list(arg, plan, aggregate.distinct, row)?,
                         }
                         if let Some(memory) = &mut self.memory {
@@ -120,6 +233,11 @@ impl<S: Deref<Target = Select>> Part<S> {
         if !sorted && is_full(&self.rows) {
             return Ok(Progress::Full); // For LIMIT 0
         }
+        if let Some(last) = &self.last
+            && !goes_before(&self.select, row, last)?
+        {
+            return Ok(Progress::More);
+        }
         let row = sortable(&self.select, row)?;
         let (order, distinct) = (&self.select.order, self.select.distinct_on);
         if distinct > 0 && sorted {
@@ -140,9 +258,16 @@ impl<S: Deref<Target = Select>> Part<S> {
         if sorted
             && self
                 .needed
-                .is_some_and(|n| self.rows.len() / 2 > n.max(1_000))
+                .is_some_and(|n| self.rows.len() / 2 > n.max(100))
         {
             sort(&self.select, &mut self.rows, self.needed);
+            // Comparing with it stops at the first difference, but a value that can't be computed has to be noticed.
+            // And a row that is let through is computed again, so what is random would have to be small twice.
+            let mut keys = sort_keys(&self.select);
+            let is_same = keys.next().is_some_and(|e| !e.has(Expr::is_random));
+            if is_same && keys.all(|e| matches!(e, Expr::Column(_))) {
+                self.last = self.rows.last().map(|(order, _)| order.clone());
+            }
             if let Some(memory) = &mut self.memory {
                 memory.shrink_to(self.rows.iter().map(size_of_row).sum());
             }
@@ -186,6 +311,9 @@ impl<S: Deref<Target = Select>> Part<S> {
     /// The rows are in no order yet. [`merge`] sorts them, because a shard can't pause meanwhile.
     pub fn finish(mut self) -> PartResult {
         self.rows.extend(self.firsts.into_values());
+        if let Some(totals) = self.whole {
+            self.groups.insert(Vec::new(), totals);
+        }
         if self.needed.is_some_and(|n| self.rows.len() > n) {
             sort(&self.select, &mut self.rows, self.needed);
         }
@@ -248,8 +376,16 @@ impl PartResult {
 const MAX_ROW: usize = 256 << 20;
 
 fn compute(exprs: &[Expr], row: Row) -> Result<Vec<Value>, SqlError> {
+    let mut values = Vec::with_capacity(exprs.len());
+    compute_into(exprs, row, &mut values)?;
+    Ok(values)
+}
+
+/// The same, with the memory of other values.
+fn compute_into(exprs: &[Expr], row: Row, values: &mut Vec<Value>) -> Result<(), SqlError> {
+    values.clear();
     let mut size = 0;
-    let values = exprs.iter().map(|e| {
+    for e in exprs {
         let value = e.eval(row)?;
         size += match &value {
             Value::Text(text) => text.len(),
@@ -257,9 +393,28 @@ fn compute(exprs: &[Expr], row: Row) -> Result<Vec<Value>, SqlError> {
             _ => 0,
         };
         check_row_size(size)?;
-        Ok(value)
-    });
-    values.collect()
+        values.push(value);
+    }
+    Ok(())
+}
+
+fn sort_keys(select: &Select) -> impl Iterator<Item = &Expr> {
+    select.order.iter().map(|order| match &order.by {
+        SortKey::Expr(e) => e,
+        SortKey::Output(index) => &select.output[*index],
+    })
+}
+
+/// Whether a row goes before all that have these values of [`Select::order`].
+fn goes_before(select: &Select, row: Row, others: &[Value]) -> Result<bool, SqlError> {
+    for ((order, by), other) in select.order.iter().zip(sort_keys(select)).zip(others) {
+        match compare(&*by.look(row)?, other, order.descending, order.nulls_first) {
+            Ordering::Less => return Ok(true),
+            Ordering::Equal => {}
+            Ordering::Greater => return Ok(false),
+        }
+    }
+    Ok(false)
 }
 
 /// Refuses a computed row with that many bytes of text if they are too many.
@@ -367,10 +522,10 @@ pub(super) fn merge_counted(
         rows.extend(part.rows);
         for (key, totals) in part.groups {
             match groups.entry(key) {
-                Entry::Vacant(e) => {
+                GroupEntry::Vacant(e) => {
                     e.insert(totals);
                 }
-                Entry::Occupied(mut e) => {
+                GroupEntry::Occupied(mut e) => {
                     for (total, other) in e.get_mut().iter_mut().zip(totals) {
                         total.merge(other)?;
                     }
@@ -412,7 +567,7 @@ struct Total {
     kind: AggregateKind,
     /// The number of values that were not null.
     count: u64,
-    /// For sums of integers.
+    /// The sum of the integers.
     integer: i128,
     #[serde(with = "numeric")]
     numeric: BigDecimal,
@@ -564,6 +719,23 @@ impl Total {
         }
     }
 
+    /// Integers are added up as such, and only their sum becomes a numeric.
+    fn integer_of<'a>(&self, arg: &'a Expr) -> Option<&'a Expr> {
+        match (self.kind, arg) {
+            (AggregateKind::Sum | AggregateKind::Avg, Expr::Cast(e, from, Type::Numeric))
+                if from.is_integer() && self.values.is_none() =>
+            {
+                Some(e)
+            }
+            _ => None,
+        }
+    }
+
+    /// The sum of the numerics and the integers.
+    fn sum(&self) -> Result<BigDecimal, SqlError> {
+        check_numeric(add(self.numeric.clone(), self.integer.into()))
+    }
+
     fn add(&mut self, value: Value) -> Result<(), SqlError> {
         if value.is_null() {
             return Ok(());
@@ -699,8 +871,8 @@ impl Total {
                 let count = (self.kind == AggregateKind::Avg).then_some(self.count);
                 self.interval.result(count)?
             }
-            AggregateKind::Sum => Value::Numeric(self.numeric),
-            AggregateKind::Avg => Value::Numeric(divide(&self.numeric, &self.count.into())),
+            AggregateKind::Sum => Value::Numeric(self.sum()?),
+            AggregateKind::Avg => Value::Numeric(divide(&self.sum()?, &self.count.into())),
             AggregateKind::Min | AggregateKind::Max => self.best.unwrap_or(Value::Null),
         })
     }

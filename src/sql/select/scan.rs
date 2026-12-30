@@ -347,7 +347,7 @@ impl Scan {
                     let message = format!("an index entry of \"{}\" can't be read", table.name);
                     SqlError::new(code::CORRUPT, message)
                 })?;
-                part.add(&|i| row[i].clone())?
+                part.add(&row)?
             };
             if progress.is_full() {
                 return Ok(Step::Full);
@@ -404,6 +404,7 @@ impl Scan {
                 false
             }
             _ => {
+                let has_hidden = !self.hidden.is_empty();
                 let mut range = match access {
                     Access::Rows { range, .. } => range.clone(),
                     _ => RowRange::default(),
@@ -411,18 +412,16 @@ impl Scan {
                 if let Seen::Rows(key) = seen {
                     range = range.beyond(key, direction);
                 }
-                for found in state.rows_at(table.number, at, &range, direction)? {
-                    let (key, row) = found?;
-                    if let Some(row) = row
-                        && !self.hidden.contains(&key)
-                        && part
-                            .add_stored(table, &row.value, Some(row.posted_at))?
-                            .is_full()
+                let mut rows = state.rows_at(table.number, at, &range, direction)?;
+                while let Some(PastRow { key, row }) = rows.next()? {
+                    if let Some((posted_at, row)) = row
+                        && !(has_hidden && self.hidden.contains(key))
+                        && part.add_stored(table, row, Some(posted_at))?.is_full()
                     {
                         return Ok(Step::Full);
                     }
                     if pace.is_over() {
-                        return Ok(Step::Pause(Seen::Rows(key)));
+                        return Ok(Step::Pause(Seen::Rows(key.into())));
                     }
                 }
                 false

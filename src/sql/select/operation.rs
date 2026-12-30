@@ -26,7 +26,7 @@ pub(super) fn run(
             let most = most_of(&part, &mut input);
             let (rows, _memory) = read(input, most)?;
             for row in rows {
-                if part.add(&|i| row[i].clone())?.is_full() {
+                if part.add(&|i: usize| row[i].clone())?.is_full() {
                     return Ok(part.finish());
                 }
             }
@@ -63,7 +63,7 @@ pub(super) fn run(
         });
     }
     for row in rows {
-        if part.add(&|i| row[i].clone())?.is_full() {
+        if part.add(&|i: usize| row[i].clone())?.is_full() {
             break;
         }
     }

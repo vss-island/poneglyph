@@ -6,7 +6,8 @@
 //! unusual is planned as it is.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::ControlFlow;
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -18,11 +19,13 @@ use super::session::Prepared;
 use super::value::{Type, Value};
 
 /// Longer texts are always planned as they are.
-const MAX_TEXT: usize = 64 << 10;
+const MAX_TEXT: usize = 256 << 10;
 /// The bytes of all templates. With more, all are forgotten. Plans take some ten times as much.
 const MAX_TEMPLATES: usize = 2 << 20;
 /// The least that a template counts, because its plan takes memory too.
 const MIN_SIZE: usize = 500;
+/// The most texts to remember that came once.
+const MAX_SEEN: usize = 100_000;
 
 #[derive(Default)]
 pub(super) struct Templates(RwLock<Known>);
@@ -31,12 +34,13 @@ pub(super) struct Templates(RwLock<Known>);
 struct Known {
     templates: HashMap<String, State>,
     size: usize,
+    /// The hashes of those that came once. Most of them never come again. If two have the same hash, one is planned
+    /// too early, and nothing else happens.
+    seen: HashSet<u64>,
 }
 
 #[derive(Clone)]
 enum State {
-    /// It came once. Most of those never come again.
-    Seen,
     /// It has to be planned with its values, at least while the catalog has as many changes as this.
     Unusable(u64),
     /// A [`Script`], or a [`Prepared`] for what [`Templates::statement`] asks. The compiler doesn't have to know, or it
@@ -83,11 +87,24 @@ impl Templates {
         known.templates.get(key).cloned()
     }
 
+    /// Whether a text that isn't known has come before. Remembers it.
+    fn has_seen(&self, key: &str) -> bool {
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        let hash = hasher.finish();
+        let mut known = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        if known.seen.len() >= MAX_SEEN {
+            known.seen.clear();
+        }
+        !known.seen.insert(hash)
+    }
+
     fn put(&self, key: String, state: State) {
         let mut known = self.0.write().unwrap_or_else(PoisonError::into_inner);
         let size = MIN_SIZE + key.len();
         if known.size + size > MAX_TEMPLATES {
-            *known = Known::default();
+            known.templates.clear();
+            known.size = 0;
         }
         if known.templates.insert(key, state).is_none() {
             known.size += size;
@@ -100,10 +117,8 @@ impl Templates {
             return Search::Unusual;
         };
         match self.get(&split.template) {
-            None => {
-                self.put(split.template, State::Seen);
-                Search::New
-            }
+            None if !self.has_seen(&split.template) => Search::New,
+            None => Search::Again(split),
             Some(State::Unusable(changes)) if changes == catalog.changes => Search::Unusual,
             Some(State::Known(known)) => {
                 let script = known.downcast::<Script>();
@@ -177,10 +192,8 @@ impl Templates {
                 _ => StatementSearch::Again(key),
             },
             Some(_) => StatementSearch::Again(key),
-            None => {
-                self.put(key, State::Seen);
-                StatementSearch::New
-            }
+            None if !self.has_seen(&key) => StatementSearch::New,
+            None => StatementSearch::Again(key),
         }
     }
 
@@ -264,7 +277,6 @@ impl Split {
         // What comes before this is in the template already.
         let mut copied = 0;
         let mut at = 0;
-        let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || !b.is_ascii();
         while let Some(byte) = bytes.get(at) {
             let start = at;
             let next = bytes.get(at + 1).copied();
@@ -276,24 +288,9 @@ impl Split {
                     Literal::Text(text)
                 }
                 b'0'..=b'9' => {
-                    let digits = |at: usize| {
-                        let digits = bytes[at..].iter().take_while(|b| b.is_ascii_digit());
-                        at + digits.count()
-                    };
-                    at = digits(at);
-                    if bytes.get(at) == Some(&b'.') {
-                        at = digits(at + 1);
-                    }
-                    // Such as 1e5, 0x1 or 1..2.
-                    if bytes.get(at).is_some_and(|b| is_word(*b) || *b == b'.') {
-                        return None;
-                    }
+                    at = number_end(bytes, at)?;
                     let (value, ty) = Value::of_number(&sql[start..at]).ok()?;
-                    types.push(match ty {
-                        Type::Int4 => '4',
-                        Type::Int8 => '8',
-                        _ => 'n',
-                    });
+                    types.push(name_of(ty));
                     Literal::Number(value, ty)
                 }
                 b'"' => {
@@ -312,6 +309,23 @@ impl Split {
                 b'$' | b'\\' | 0 => return None,
                 b'.' if next.is_some_and(|b| b.is_ascii_digit()) => return None,
                 b'-' if next == Some(b'-') => return None,
+                // The sign belongs to the value, so that a plan doesn't depend on it.
+                b'-' if next.is_some_and(|b| b.is_ascii_digit()) && begins_value(&sql[..at]) => {
+                    let end = number_end(bytes, at + 1)?;
+                    if !ends_value(&sql[end..]) {
+                        at += 1;
+                        continue;
+                    }
+                    let (value, ty) = Value::of_number(&sql[at + 1..end]).ok()?;
+                    at = end;
+                    types.push(name_of(ty));
+                    let negative = match value {
+                        Value::Int(n) => Value::Int(-n),
+                        Value::Numeric(n) => Value::Numeric(-n),
+                        _ => return None,
+                    };
+                    Literal::Number(negative, ty)
+                }
                 b'/' if next == Some(b'*') => return None,
                 _ => {
                     at += 1;
@@ -333,6 +347,57 @@ impl Split {
             values,
         })
     }
+}
+
+fn is_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || !b.is_ascii()
+}
+
+fn name_of(number: Type) -> char {
+    match number {
+        Type::Int4 => '4',
+        Type::Int8 => '8',
+        _ => 'n',
+    }
+}
+
+/// Where a number ends that begins at `start`.
+fn number_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let digits = |at: usize| {
+        let digits = bytes[at..].iter().take_while(|b| b.is_ascii_digit());
+        at + digits.count()
+    };
+    let mut end = digits(start);
+    if bytes.get(end) == Some(&b'.') {
+        end = digits(end + 1);
+    }
+    // Such as 1e5, 0x1 or 1..2.
+    let goes_on = bytes.get(end).is_some_and(|b| is_word(*b) || *b == b'.');
+    (!goes_on).then_some(end)
+}
+
+/// Whether a `-` after this text is the sign of a value, and nothing is subtracted.
+fn begins_value(before: &str) -> bool {
+    let before = before.trim_ascii_end();
+    let is_after = |word: &str| {
+        let split = before.len().checked_sub(word.len());
+        let split = split.and_then(|at| before.split_at_checked(at));
+        split.is_some_and(|(earlier, last)| {
+            last.eq_ignore_ascii_case(word) && earlier.ends_with(|c: char| c.is_ascii_whitespace())
+        })
+    };
+    before.ends_with(['(', ',']) || is_after("THEN") || is_after("ELSE")
+}
+
+/// Whether a value is complete before this text. In others, something can come before the sign, as in `-1::text`.
+fn ends_value(after: &str) -> bool {
+    let after = after.trim_ascii_start();
+    let is_word = |word: &str| {
+        let begin = after.get(..word.len());
+        begin.is_some_and(|w| w.eq_ignore_ascii_case(word))
+            && !after[word.len()..].starts_with(|c: char| c.is_alphanumeric() || "_$".contains(c))
+    };
+    after.starts_with([',', ')']) || is_word("WHEN") || is_word("ELSE") || is_word("END")
 }
 
 /// Reads a text in quotes that begins at `start`. Also returns where it ends.
@@ -481,10 +546,29 @@ mod tests {
             ("a1 = 1", "a1 = $1", "4", &["1"]),
             (
                 "x='it''s',-5,3000000000,1.50",
-                "x=$1,-$2,$3,$4",
+                "x=$1,$2,$3,$4",
                 "t48n",
-                &["it's", "5", "3000000000", "1.50"],
+                &["it's", "-5", "3000000000", "1.50"],
             ),
+            (
+                "(-5, - 6,-7 , -8 + 1)",
+                "($1, - $2,$3 , -$4 + $5)",
+                "44444",
+                &["-5", "6", "-7", "8", "1"],
+            ),
+            (
+                "(-1::text, a-1, -2147483648)",
+                "(-$1::text, a-$2, $3)",
+                "448",
+                &["1", "1", "-2147483648"],
+            ),
+            (
+                "CASE WHEN a THEN -1 WHEN b THEN -1.50 else  -2 END",
+                "CASE WHEN a THEN $1 WHEN b THEN $2 else  $3 END",
+                "4n4",
+                &["-1", "-1.50", "-2"],
+            ),
+            ("athen -1, x", "athen -$1, x", "4", &["1"]),
             ("\"1 'a\" + 2", "\"1 'a\" + $1", "4", &["2"]),
             ("'é' é1 '''' ''", "$1 é1 $2 $3", "ttt", &["é", "'", ""]),
             ("99999999999999999999", "$1", "n", &["99999999999999999999"]),

@@ -609,6 +609,28 @@ impl Table {
         bytes.is_empty().then_some(row)
     }
 
+    /// Reads the first columns of a stored row like [`Self::decode_row`]. `reads` says for each whether its value goes into
+    /// `row`, which keeps what it has for the others.
+    pub fn decode_columns(
+        &self,
+        mut bytes: &[u8],
+        reads: &[bool],
+        row: &mut [Value],
+    ) -> Option<()> {
+        for ((column, is_read), place) in self.columns.iter().zip(reads).zip(row) {
+            match &column.missing {
+                Some(value) if bytes.is_empty() => {
+                    if *is_read {
+                        *place = value.clone();
+                    }
+                }
+                _ if *is_read => place.load_from(&mut bytes)?,
+                _ => Value::skip(&mut bytes)?,
+            }
+        }
+        Some(())
+    }
+
     /// Whether a new value of this column means more than a new row at the same place.
     pub fn is_special(&self, column: usize) -> bool {
         let mut references = self.references.iter();
@@ -661,7 +683,7 @@ impl Table {
     pub fn check_row(&self, row: &[Value]) -> Result<(), SqlError> {
         for check in &self.checks {
             // Like in Postgres, null is good enough.
-            if check.condition.eval(&|index| row[index].clone())? == Value::Bool(false) {
+            if check.condition.eval(&|index: usize| row[index].clone())? == Value::Bool(false) {
                 let message = format!(
                     "new row for relation \"{}\" violates check constraint \"{}\"",
                     self.name, check.name

@@ -1,7 +1,9 @@
 //! Expressions after their names and types have been resolved, and how to compute them.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use bigdecimal::{BigDecimal, RoundingMode, Zero};
@@ -23,6 +25,8 @@ use super::value::{MAX_SCALE, Type, Value, check_numeric, date, integer};
 /// The most bytes that `||` makes. Queries within queries can double a text at every level, and running out of
 /// memory would end the whole process. No row that is stored can have as much.
 const MAX_TEXT: usize = 16 << 20;
+/// With as many constants, looking for a value among them one by one takes longer than in a table of hashes.
+const MANY: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Expr {
@@ -67,6 +71,8 @@ pub(crate) enum Expr {
     Case(Vec<(Expr, Expr)>, Box<Expr>),
     /// `CASE x WHEN …`, which compares `x` with the first part of each branch.
     Switch(Box<Expr>, Vec<(Expr, Expr)>, Box<Expr>),
+    /// The same with many branches of constants. [`Expr::fill`] makes these.
+    Lookup(Box<Expr>, Arc<HashMap<Value, Value>>, Box<Expr>),
     Coalesce(Vec<Expr>),
     Call(Function, Vec<Expr>),
     /// A function that says something about tables and the like. No shard of another node gets one, because it doesn't
@@ -209,7 +215,33 @@ pub(crate) enum Function {
 }
 
 /// Where the columns of a row come from. Rows compute only the columns that are asked for.
-pub(crate) type Row<'a> = &'a dyn Fn(usize) -> Value;
+pub(crate) type Row<'a> = &'a dyn Columns;
+
+/// See [`Row`]. A function that gives the value of a column is one.
+pub(crate) trait Columns {
+    fn value(&self, column: usize) -> Value;
+
+    /// The same without a copy, if the value is there already.
+    fn look(&self, _column: usize) -> Option<&Value> {
+        None
+    }
+}
+
+impl Columns for &[Value] {
+    fn value(&self, column: usize) -> Value {
+        self[column].clone()
+    }
+
+    fn look(&self, column: usize) -> Option<&Value> {
+        self.get(column)
+    }
+}
+
+impl<F: Fn(usize) -> Value> Columns for F {
+    fn value(&self, column: usize) -> Value {
+        self(column)
+    }
+}
 
 impl Expr {
     /// Whether one can stand for the other. Unlike for `==`, 1 and 1.0 are different, because
@@ -257,6 +289,10 @@ impl Expr {
             Self::In(e, list) => {
                 e.visit(f);
                 list.iter_mut().for_each(|e| e.visit(f));
+            }
+            Self::Lookup(operand, _, otherwise) => {
+                operand.visit(f);
+                otherwise.visit(f);
             }
             Self::Between(e, low, high) => {
                 e.visit(f);
@@ -338,6 +374,7 @@ impl Expr {
             | Self::Quantified {
                 value: a, array: b, ..
             } => a.needs_only(f) && b.needs_only(f),
+            Self::Lookup(a, _, b) => a.needs_only(f) && b.needs_only(f),
             Self::In(e, list) => e.needs_only(f) && list.iter().all(|e| e.needs_only(f)),
             Self::Between(e, low, high) => [e, low, high].iter().all(|e| e.needs_only(f)),
             Self::Switch(operand, branches, otherwise) => {
@@ -414,6 +451,30 @@ impl Expr {
             Self::Cast(e, ..) if is_const(e) => {}
             Self::Arith(_, a, b, _) if is_const(a) && is_const(b) => {}
             Self::Catalog(_, list, _) if list.iter().all(is_const) => {}
+            Self::In(value, list) if list.len() >= MANY && list.iter().all(is_const) => {
+                let value = std::mem::replace(&mut **value, Self::Const(Value::Null));
+                let items = list.drain(..).filter_map(Self::into_const);
+                *self = Self::InSet(value.into(), Arc::new(items.collect()));
+                return;
+            }
+            Self::Switch(operand, branches, otherwise)
+                if branches.len() >= MANY
+                    && branches.iter().all(|(a, b)| is_const(a) && is_const(b)) =>
+            {
+                let mut results = HashMap::with_capacity(branches.len());
+                for (value, result) in branches.drain(..) {
+                    // Nothing is equal to null, and only the first one that is equal counts.
+                    if let (Some(value), Some(result)) = (value.into_const(), result.into_const())
+                        && !value.is_null()
+                    {
+                        results.entry(value).or_insert(result);
+                    }
+                }
+                let [operand, otherwise] = [operand, otherwise]
+                    .map(|e| std::mem::replace(&mut **e, Self::Const(Value::Null)).into());
+                *self = Self::Lookup(operand, Arc::new(results), otherwise);
+                return;
+            }
             Self::Quantified {
                 op: op @ (CompareOp::Equal | CompareOp::NotEqual),
                 is_all,
@@ -437,6 +498,13 @@ impl Expr {
         // An error only matters if a row needs the value.
         if let Some(Ok(value)) = self.constant() {
             *self = Self::Const(value);
+        }
+    }
+
+    fn into_const(self) -> Option<Value> {
+        match self {
+            Self::Const(value) => Some(value),
+            _ => None,
         }
     }
 
@@ -554,6 +622,19 @@ impl Expr {
         (!varies).then(|| self.eval(&|_| unreachable!("it has no columns")))
     }
 
+    /// Computes it, or finds it without a copy.
+    #[inline]
+    pub fn look<'a>(&'a self, row: Row<'a>) -> Result<Cow<'a, Value>, SqlError> {
+        match self {
+            Self::Const(value) => Ok(Cow::Borrowed(value)),
+            Self::Column(index) => Ok(match row.look(*index) {
+                Some(value) => Cow::Borrowed(value),
+                None => Cow::Owned(row.value(*index)),
+            }),
+            _ => self.eval(row).map(Cow::Owned),
+        }
+    }
+
     pub fn eval(&self, row: Row) -> Result<Value, SqlError> {
         Ok(match self {
             Self::Const(value) => value.clone(),
@@ -561,62 +642,23 @@ impl Expr {
             Self::Subquery(_) | Self::InSubquery(..) => {
                 unreachable!("subqueries were answered")
             }
-            Self::InSet(e, set) => set.contains(&e.eval(row)?),
+            Self::InSet(e, set) => set.contains(&*e.look(row)?),
             Self::Failed(e) => return Err((**e).clone()),
             Self::Outer(_) => unreachable!("the values of the row around it were filled in"),
-            Self::Column(index) => row(*index),
+            Self::Column(index) => row.value(*index),
             Self::Cast(e, from, to) => e.eval(row)?.cast(*from, *to)?,
+            Self::Arith(..) if self.adds_integers() => {
+                self.integer(row)?.map_or(Value::Null, Value::Int)
+            }
             Self::Arith(op, a, b, ty) => arith(*op, a.eval(row)?, b.eval(row)?, *ty)?,
-            Self::Compare(op, a, b) => op.compare(&a.eval(row)?, &b.eval(row)?),
-            Self::Between(e, low, high) => {
-                let value = e.eval(row)?;
-                match CompareOp::GreaterOrEqual.compare(&value, &low.eval(row)?) {
-                    Value::Bool(false) => Value::Bool(false),
-                    above => match CompareOp::LessOrEqual.compare(&value, &high.eval(row)?) {
-                        Value::Bool(true) => above,
-                        below => below,
-                    },
-                }
-            }
-            Self::And(a, b) => match a.eval(row)? {
-                Value::Bool(false) => Value::Bool(false),
-                a => match b.eval(row)? {
-                    Value::Bool(false) => Value::Bool(false),
-                    b if a.is_null() || b.is_null() => Value::Null,
-                    _ => Value::Bool(true),
-                },
-            },
-            Self::Or(a, b) => match a.eval(row)? {
-                Value::Bool(true) => Value::Bool(true),
-                a => match b.eval(row)? {
-                    Value::Bool(true) => Value::Bool(true),
-                    b if a.is_null() || b.is_null() => Value::Null,
-                    _ => Value::Bool(false),
-                },
-            },
-            Self::Not(e) => match e.eval(row)? {
-                Value::Bool(b) => Value::Bool(!b),
-                _ => Value::Null,
-            },
-            Self::IsNull(e) => Value::Bool(e.eval(row)?.is_null()),
-            Self::IsSame(a, b) => Value::Bool(a.eval(row)? == b.eval(row)?),
-            Self::In(e, list) => {
-                let value = e.eval(row)?;
-                let mut unknown = value.is_null();
-                for item in list {
-                    let item = item.eval(row)?;
-                    if item.is_null() {
-                        unknown = true;
-                    } else if item == value {
-                        return Ok(Value::Bool(true));
-                    }
-                }
-                if unknown {
-                    Value::Null
-                } else {
-                    Value::Bool(false)
-                }
-            }
+            Self::Compare(..)
+            | Self::Between(..)
+            | Self::And(..)
+            | Self::Or(..)
+            | Self::Not(_)
+            | Self::IsNull(_)
+            | Self::IsSame(..)
+            | Self::In(..) => self.truth(row)?.map_or(Value::Null, Value::Bool),
             Self::Like {
                 text,
                 pattern,
@@ -676,15 +718,18 @@ impl Expr {
                 otherwise.eval(row)?
             }
             Self::Switch(operand, branches, otherwise) => {
-                let operand = operand.eval(row)?;
+                let operand = operand.look(row)?;
                 for (value, result) in branches {
-                    let same = CompareOp::Equal.compare(&operand, &value.eval(row)?);
-                    if same == Value::Bool(true) {
+                    if CompareOp::Equal.test(&operand, &*value.look(row)?) == Some(true) {
                         return result.eval(row);
                     }
                 }
                 otherwise.eval(row)?
             }
+            Self::Lookup(operand, results, otherwise) => match results.get(&*operand.look(row)?) {
+                Some(result) => result.clone(),
+                None => otherwise.eval(row)?,
+            },
             Self::Coalesce(list) => {
                 for e in list {
                     let value = e.eval(row)?;
@@ -707,17 +752,98 @@ impl Expr {
 
     /// Whether a condition is true, which null is not.
     pub fn holds(&self, row: Row) -> Result<bool, SqlError> {
-        Ok(self.eval(row)? == Value::Bool(true))
+        Ok(self.truth(row)? == Some(true))
+    }
+
+    /// Whether this is arithmetic whose operands and result are integers.
+    fn adds_integers(&self) -> bool {
+        matches!(self, Self::Arith(_, _, _, ty) if ty.is_integer())
+    }
+
+    /// The same as [`Self::eval`] for an expression with integers, where `None` stands for null. It is faster, because a
+    /// [`Value`] takes more than the registers have room for.
+    pub fn integer(&self, row: Row) -> Result<Option<i64>, SqlError> {
+        if let Self::Arith(op, a, b, ty) = self {
+            let (a, b) = (a.integer(row)?, b.integer(row)?);
+            return a.zip(b).map(|(a, b)| arith_int(*op, a, b, *ty)).transpose();
+        }
+        Ok(match *self.look(row)? {
+            Value::Int(n) => Some(n),
+            Value::Null => None,
+            ref value => unreachable!("{value:?} isn't an integer"),
+        })
+    }
+
+    /// Computes a condition. `None` stands for null.
+    fn truth(&self, row: Row) -> Result<Option<bool>, SqlError> {
+        Ok(match self {
+            Self::Compare(op, a, b) if a.adds_integers() || b.adds_integers() => {
+                let (a, b) = (a.integer(row)?, b.integer(row)?);
+                a.zip(b).map(|(a, b)| op.holds(a.cmp(&b)))
+            }
+            Self::Compare(op, a, b) => op.test(&*a.look(row)?, &*b.look(row)?),
+            Self::Between(e, low, high) => {
+                let value = e.look(row)?;
+                match CompareOp::GreaterOrEqual.test(&value, &*low.look(row)?) {
+                    Some(false) => Some(false),
+                    above => match CompareOp::LessOrEqual.test(&value, &*high.look(row)?) {
+                        Some(true) => above,
+                        below => below,
+                    },
+                }
+            }
+            Self::And(a, b) => match a.truth(row)? {
+                Some(false) => Some(false),
+                a => match b.truth(row)? {
+                    Some(true) => a,
+                    b => b,
+                },
+            },
+            Self::Or(a, b) => match a.truth(row)? {
+                Some(true) => Some(true),
+                a => match b.truth(row)? {
+                    Some(false) => a,
+                    b => b,
+                },
+            },
+            Self::Not(e) => e.truth(row)?.map(|b| !b),
+            Self::IsNull(e) => Some(e.look(row)?.is_null()),
+            Self::IsSame(a, b) => Some(*a.look(row)? == *b.look(row)?),
+            Self::In(e, list) => {
+                let value = e.look(row)?;
+                let mut unknown = value.is_null();
+                for item in list {
+                    let item = item.look(row)?;
+                    if item.is_null() {
+                        unknown = true;
+                    } else if *item == *value {
+                        return Ok(Some(true));
+                    }
+                }
+                (!unknown).then_some(false)
+            }
+            _ => match *self.look(row)? {
+                Value::Bool(b) => Some(b),
+                _ => None,
+            },
+        })
     }
 }
 
 impl CompareOp {
     /// Compares two values of the same type. The result is null if one of them is.
     fn compare(self, a: &Value, b: &Value) -> Value {
-        if a.is_null() || b.is_null() {
-            return Value::Null;
-        }
-        Value::Bool(self.holds(a.order(b)))
+        self.test(a, b).map_or(Value::Null, Value::Bool)
+    }
+
+    /// The same, where `None` stands for null.
+    fn test(self, a: &Value, b: &Value) -> Option<bool> {
+        let order = match (a, b) {
+            (Value::Int(a), Value::Int(b)) => a.cmp(b),
+            (Value::Null, _) | (_, Value::Null) => return None,
+            _ => a.order(b),
+        };
+        Some(self.holds(order))
     }
 
     fn holds(self, order: Ordering) -> bool {
@@ -732,27 +858,36 @@ impl CompareOp {
     }
 }
 
+fn by_zero() -> SqlError {
+    SqlError::new(code::DIVISION_BY_ZERO, "division by zero")
+}
+
+fn arith_int(op: ArithOp, a: i64, b: i64, ty: Type) -> Result<i64, SqlError> {
+    if b == 0 && matches!(op, ArithOp::Divide | ArithOp::Modulo) {
+        return Err(by_zero());
+    }
+    let result = match op {
+        ArithOp::Add => a.checked_add(b),
+        ArithOp::Subtract => a.checked_sub(b),
+        ArithOp::Multiply => a.checked_mul(b),
+        ArithOp::Divide => a.checked_div(b),
+        // The smallest integer modulo -1 is 0, but its division overflows.
+        ArithOp::Modulo => Some(a.wrapping_rem(b)),
+        // The bits before those of the type are all like its first one, and stay so.
+        ArithOp::BitAnd => Some(a & b),
+        ArithOp::BitOr => Some(a | b),
+        ArithOp::BitXor => Some(a ^ b),
+    };
+    let (min, max) = ty.integer_range().expect("an integer type");
+    let result = result.filter(|n| (min..=max).contains(n));
+    result.ok_or_else(|| super::value::out_of_range(ty))
+}
+
 fn arith(op: ArithOp, a: Value, b: Value, ty: Type) -> Result<Value, SqlError> {
-    let by_zero = || SqlError::new(code::DIVISION_BY_ZERO, "division by zero");
     let divides = matches!(op, ArithOp::Divide | ArithOp::Modulo);
     match (a, b) {
         (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
-        (Value::Int(_), Value::Int(0)) if divides => Err(by_zero()),
-        (Value::Int(a), Value::Int(b)) => {
-            let result = match op {
-                ArithOp::Add => a.checked_add(b),
-                ArithOp::Subtract => a.checked_sub(b),
-                ArithOp::Multiply => a.checked_mul(b),
-                ArithOp::Divide => a.checked_div(b),
-                // The smallest integer modulo -1 is 0, but its division overflows.
-                ArithOp::Modulo => Some(a.wrapping_rem(b)),
-                // The bits before those of the type are all like its first one, and stay so.
-                ArithOp::BitAnd => Some(a & b),
-                ArithOp::BitOr => Some(a | b),
-                ArithOp::BitXor => Some(a ^ b),
-            };
-            integer(result.ok_or_else(|| super::value::out_of_range(ty))?, ty)
-        }
+        (Value::Int(a), Value::Int(b)) => arith_int(op, a, b, ty).map(Value::Int),
         (Value::Numeric(_), Value::Numeric(b)) if divides && b.is_zero() => Err(by_zero()),
         (Value::Numeric(a), Value::Numeric(b)) => {
             let result = match op {
@@ -1385,6 +1520,49 @@ mod tests {
         assert_eq!(eval(Expr::And(constant(&f), Box::new(is_failing()))), f);
         assert_eq!(eval(Expr::Or(constant(&t), Box::new(is_failing()))), t);
         assert!(is_failing().eval(&|_| unreachable!()).is_err());
+    }
+
+    #[test]
+    fn many_constants_are_found_like_few() {
+        let value = |n: usize| match n {
+            0 => Value::Null,
+            // Equal, although they look different.
+            1 | 2 => Value::Numeric(BigDecimal::new(10.into(), n as i64)),
+            _ => Value::Numeric((n as i64 % 9).into()),
+        };
+        let boxed = |n| Box::new(Expr::Const(value(n)));
+        for first in [0, 1, 2, 3] {
+            let items: Vec<_> = (first..first + 20).map(|n| Expr::Const(value(n))).collect();
+            let branches = items
+                .iter()
+                .cloned()
+                .zip((0..).map(Value::Int).map(Expr::Const));
+            let column = || Box::new(Expr::Column(0));
+            let list = Expr::In(column(), items.clone());
+            let otherwise = Box::new(Expr::Column(1));
+            let switch = Expr::Switch(column(), branches.collect(), otherwise);
+            for slow in [list, switch] {
+                let mut quick = slow.clone();
+                quick.fill(&[], &Value::Null);
+                assert!(matches!(quick, Expr::InSet(..) | Expr::Lookup(..)));
+                assert_eq!(quick.columns().len(), slow.columns().len());
+                for n in 0..12 {
+                    let row = |i| value([n, 5][i]);
+                    assert_eq!(
+                        quick.eval(&row),
+                        slow.eval(&row),
+                        "{} in {slow:?}",
+                        value(n)
+                    );
+                }
+            }
+        }
+        // It depends on the row, so nothing changes.
+        let mut other = vec![Expr::Const(value(1)); 20];
+        other.push(Expr::Column(1));
+        let mut list = Expr::In(boxed(3), other);
+        list.fill(&[], &Value::Null);
+        assert!(matches!(list, Expr::In(..)));
     }
 
     #[test]
