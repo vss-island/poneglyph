@@ -1818,14 +1818,17 @@ impl Session {
             }
         };
         let now = self.now();
-        let (rows, answers, _memory) = self.new_rows(insert, params, &now)?;
+        let (rows, answers, memory) = self.new_rows(insert, params, &now)?;
         // Before anything is written, because an error has to mean that nothing was. It isn't known yet which rows
         // ON CONFLICT will skip. If there is an error, it may be about one of them, so then this looks first.
         let mut output = match &insert.returning {
             Some(returning) => {
                 let rows = rows.iter().map(|row| (&[][..], &row.values[..]));
                 match returned(returning, rows, params, &now, &answers) {
-                    Err(_) if skips => return self.insert_or_look(insert, params).await,
+                    Err(_) if skips => {
+                        drop(memory);
+                        return self.insert_or_look(insert, params).await;
+                    }
                     output => output?,
                 }
             }
@@ -1865,9 +1868,10 @@ impl Session {
         let mut skipped = HashSet::new();
         if alone {
             let receipt = match self.commit().await {
-                // The row that is missing may be one that only a skipped row refers to.
-                Err(e) if skips && e.code == code::REFERENCE => {
-                    self.transaction = None;
+                // The row that is missing may be one that only a skipped row refers to, and without the skipped rows it
+                // may not be too much. The shards have refused all of it, so nothing was written.
+                Err(e) if skips && [code::REFERENCE, code::TOO_LARGE].contains(&&*e.code) => {
+                    drop(memory);
                     return self.insert_or_look(insert, params).await;
                 }
                 receipt => receipt?,
