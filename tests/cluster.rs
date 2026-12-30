@@ -1026,6 +1026,11 @@ async fn a_node_that_is_away_only_stops_its_own_shards() {
 
     // A connection that stays open but brings nothing is given up.
     servers.set(0, 1, Wire::Stalled);
+    // Nobody has to wait for that.
+    text(&one, "SET statement_timeout = 300").await.unwrap();
+    let error = text(&one, SUM).await.unwrap_err();
+    assert_eq!(error.code().unwrap().code(), "57014", "{error:?}");
+    text(&one, "RESET statement_timeout").await.unwrap();
     let answer = timeout(PATIENCE / 2, text(&one, SUM)).await;
     assert!(is_outage(&answer.unwrap().unwrap_err()));
     servers.set(0, 1, Wire::Works);

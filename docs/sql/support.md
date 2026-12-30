@@ -72,12 +72,13 @@ into the box to search this page.
 | `to_char`, `to_date`, `to_number`, `regexp_replace` | Yes | See [Functions and operators](functions.md) |
 | `PREPARE`, `EXECUTE`, `DEALLOCATE` | Yes | Also the prepared statements that drivers use |
 | Cursors, `LISTEN`, `NOTIFY` | No | |
+| `statement_timeout`, Ctrl-C in `psql`, `pg_cancel_backend` | Yes | See [Settings and time limits](settings.md) |
 | `EXPLAIN` | Mostly | Without costs, and only as text. See [EXPLAIN](explain.md) |
 | `ANALYZE`, `VACUUM` | Yes | Accepted, but there is nothing to do |
 | `\d`, `\dt` and the system tables | Mostly | See [Queries](queries.md#system-tables) |
 | `CREATE USER`, passwords, TLS | Yes | See [Passwords and encryption](../run/passwords.md) |
 | `GRANT`, `REVOKE`, row security | No | Every user can do everything, and `has_table_privilege` and the like say so |
-| `SET`, and `options` in a connection string | Partly | Most settings only take the value that they have. `statement_timeout` can only be 0 |
+| `SET`, and `options` in a connection string | Partly | Time limits and own settings work. Most others only take the value that they have. See [Settings and time limits](settings.md) |
 | `SET TIME ZONE` to another one than UTC | No | Convert times with `AT TIME ZONE`, or give one with its zone, such as `'2026-12-28 13:30:00+01'` |
 
 </div>

@@ -16,6 +16,7 @@ use super::catalog::Relation;
 use super::change::OwnRows;
 use super::error::{SqlError, code};
 use super::expr::{CompareOp, Expr};
+use super::interrupt::Steps;
 use super::memory::{Reserved, size_of_values};
 use super::plan::{JoinKind, Joined, OutputColumn, Select, SortKey};
 use super::select::explain::{self, Explained, Names};
@@ -833,7 +834,9 @@ impl<'a> Join<'a> {
         // Without anything to compare, all rows have the same empty key.
         let mut memory = self.db.join_memory.reserve(right.len())?;
         let mut index = HashMap::<Vec<Value>, Vec<u32>>::new();
+        let mut steps = Steps::new();
         for (number, row) in right.iter().enumerate() {
+            steps.next()?;
             if let Some(key) = self.key(&right_keys, row)? {
                 let entry = 2 * size_of::<(Vec<Value>, Vec<u32>)>() + 4 * size_of::<u32>();
                 memory.grow(entry + size_of_values(&key))?;
@@ -842,11 +845,14 @@ impl<'a> Join<'a> {
         }
         let mut has_partner = vec![false; right.len()];
         let mut both = vec![NONE; left.width];
+        let mut steps = Steps::new();
         for row in left.iter() {
+            steps.next()?;
             let key = self.key(&left_keys, row)?;
             let candidates = key.and_then(|key| index.get(&key));
             let mut found = false;
             for number in candidates.into_iter().flatten() {
+                steps.next()?;
                 self.pairs.set(self.pairs.get() + 1);
                 if self.pairs.get() > MAX_PAIRS {
                     let message = format!("a join would compare more than {MAX_PAIRS} pairs");

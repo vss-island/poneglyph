@@ -1,0 +1,354 @@
+# Settings that a connection can change, and statements that take too long.
+
+query ?
+SHOW statement_timeout
+----
+0
+
+statement ok
+SET statement_timeout = 1500
+
+query ?
+SHOW statement_timeout
+----
+1500ms
+
+statement ok
+SET statement_timeout = '2min'
+
+query ?
+SELECT current_setting('statement_timeout')
+----
+2min
+
+statement ok
+SET statement_timeout TO DEFAULT
+
+query ?
+SHOW statement_timeout
+----
+0
+
+query ?
+SELECT set_config('statement_timeout', '90s', false)
+----
+90s
+
+query ?
+SHOW statement_timeout
+----
+90s
+
+statement ok
+BEGIN
+
+statement ok
+SET LOCAL statement_timeout = '3s'
+
+query ?
+SHOW statement_timeout
+----
+3s
+
+statement ok
+SAVEPOINT a
+
+query ?
+SELECT set_config('statement_timeout', '4000', true)
+----
+4s
+
+query ?
+SHOW statement_timeout
+----
+4s
+
+statement ok
+ROLLBACK TO a
+
+query ?
+SHOW statement_timeout
+----
+3s
+
+statement ok
+SET statement_timeout = 7
+
+statement ok
+COMMIT
+
+query ?
+SHOW statement_timeout
+----
+7ms
+
+statement ok
+SET statement_timeout = '30s'
+
+statement ok
+BEGIN
+
+statement ok
+SET statement_timeout = 1
+
+statement ok
+ROLLBACK
+
+query ?
+SHOW statement_timeout
+----
+30s
+
+statement ok
+RESET statement_timeout
+
+query ?
+SHOW statement_timeout
+----
+0
+
+statement error (22023)
+SET lock_timeout = '5 weeks'
+
+statement error (22023)
+SET lock_timeout = -1
+
+statement error (22023)
+SET lock_timeout = 'abc'
+
+statement error (22023)
+SET row_security = maybe
+
+query error (22004)
+SELECT set_config(NULL, 'x', false)
+
+query ?
+SELECT set_config('shop.a', 'b', NULL), current_setting('shop.a')
+----
+b b
+
+statement ok
+SET application_name = 'me'
+
+query ?
+SHOW application_name
+----
+me
+
+query ?
+SELECT set_config('application_name', 'you', false), current_setting('application_name')
+----
+you you
+
+statement ok
+SET statement_timeout = '100ms'
+
+query error (57014)
+SELECT pg_sleep(30)
+
+query error (57014)
+SELECT count(*) FROM generate_series(1, 5000) a, generate_series(1, 5000) b WHERE a + b = 7 OR a % 7 = b % 11
+
+query ?
+SELECT pg_sleep(0.01)
+----
+""
+
+statement ok
+BEGIN
+
+query error (57014)
+SELECT pg_sleep(1)
+
+query error (25P02)
+SELECT 1
+
+statement ok
+ROLLBACK
+
+query ?
+SELECT pg_sleep(NULL)
+----
+NULL
+
+statement ok
+RESET statement_timeout
+
+statement ok
+SET shop.name = 'Anna'
+
+query ?
+SHOW shop.name
+----
+Anna
+
+query ?
+SELECT n, current_setting('shop.' || 'name') FROM generate_series(1, 2) n
+----
+1 Anna
+2 Anna
+
+statement ok
+RESET shop.name
+
+statement ok
+BEGIN
+
+query ?
+SELECT set_config('shop.name', 'Bea', true)
+----
+Bea
+
+query ?
+SELECT current_setting('shop.name')
+----
+Bea
+
+statement ok
+ROLLBACK
+
+query ?
+SELECT current_setting('nope', true), current_setting('nope.nope', true)
+----
+NULL NULL
+
+query error (42704)
+SELECT current_setting('nope.nope')
+
+query error (42704)
+SHOW nope
+
+statement ok
+CREATE TABLE settings (id int PRIMARY KEY, name text DEFAULT current_setting('shop.name'))
+
+statement ok
+SET shop.name = 'Cleo'
+
+statement ok
+INSERT INTO settings VALUES (1)
+
+query ?
+SELECT id, name = current_setting('shop.name') FROM settings
+----
+1 t
+
+statement ok
+SET statement_timeout = '50ms'
+
+statement error (57014)
+INSERT INTO settings SELECT 2, pg_sleep(5)::text
+
+statement error (57014)
+UPDATE settings SET name = 'x' WHERE pg_sleep(5) IS NOT NULL
+
+query ?
+SELECT id, name FROM settings
+----
+1 Cleo
+
+statement ok
+RESET statement_timeout
+
+statement ok
+ALTER TABLE settings ADD COLUMN tenant text DEFAULT current_setting('shop.name', true)
+
+statement ok
+SET shop.name = 'Dora'
+
+statement ok
+INSERT INTO settings (id) SELECT 3
+
+query ?
+SELECT id, name, tenant FROM settings ORDER BY id
+----
+1 Cleo Cleo
+3 Dora Dora
+
+# Settings that never change can be in a CHECK, which the shards look at.
+statement ok
+CREATE TABLE encoded (v text PRIMARY KEY CHECK (v = current_setting('server_encoding')))
+
+statement ok
+INSERT INTO encoded VALUES ('UTF8')
+
+statement error (23514)
+INSERT INTO encoded VALUES ('LATIN1')
+
+# What the arguments of an EXECUTE set counts for its statement and afterwards.
+statement ok
+SET shop.name = 'Emil'
+
+statement ok
+PREPARE named(text) AS SELECT $1, current_setting('shop.name')
+
+query ??
+EXECUTE named(set_config('shop.name', 'Fay', false))
+----
+Fay Fay
+
+query ?
+SELECT current_setting('shop.name')
+----
+Fay
+
+# Only the last one of many counts, and a new value takes the place of the old one.
+query ?
+SELECT count(set_config('shop.name', repeat('x', 1000) || n, false)) FROM generate_series(1, 5000) n
+----
+5000
+
+query ?
+SELECT right(current_setting('shop.name'), 5)
+----
+x5000
+
+query ?
+SELECT length(set_config('shop.name', repeat('x', 40000), false)) + length(set_config('shop.name', repeat('y', 40000), false))
+----
+80000
+
+# With quotes, this is a text like any other.
+statement ok
+SET shop.name = 'default'
+
+query ?
+SHOW shop.name
+----
+default
+
+query ?
+SELECT set_config('shop.name', 'Default', false)
+----
+Default
+
+statement error (22023)
+SET statement_timeout = 'default'
+
+statement ok
+SET statement_timeout = 7000
+
+statement ok
+SET statement_timeout TO DEFAULT
+
+query ?
+SHOW statement_timeout
+----
+0
+
+# An error would say that nothing was written.
+statement ok
+SELECT set_config('shop.name', repeat('x', 40000), false)
+
+statement ok
+CREATE TABLE replaced (id int PRIMARY KEY, a text, b text, c text)
+
+statement ok
+INSERT INTO replaced VALUES (1, set_config('shop.name', 'x', false), left(set_config('shop.other', repeat('z', 40000), false), 1), set_config('shop.name', 'y', false))
+
+query ?
+SELECT length(current_setting('shop.other')) || current_setting('shop.name')
+----
+40000y
+
+statement ok
+SELECT set_config('shop.name', NULL, false)

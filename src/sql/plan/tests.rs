@@ -764,7 +764,7 @@ fn a_check_is_only_about_the_row() {
 }
 
 #[test]
-fn settings_only_take_the_value_that_they_have() {
+fn most_settings_only_take_the_value_that_they_have() {
     let none = no_tables();
     for sql in [
         "SET client_encoding TO 'UTF8'",
@@ -781,10 +781,11 @@ fn settings_only_take_the_value_that_they_have() {
         "SET transaction_isolation = 'read committed'",
         "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
     ] {
-        assert!(
-            matches!(plan(sql, &none), Ok(Plan::Accepted("SET"))),
-            "{sql}"
-        );
+        let is_set = match plan(sql, &none) {
+            Ok(Plan::Accepted(tag) | Plan::Set { tag, .. }) => tag == "SET",
+            _ => false,
+        };
+        assert!(is_set, "{sql}");
     }
     for (sql, code) in [
         ("SET client_encoding = latin1", code::UNSUPPORTED),
@@ -799,19 +800,21 @@ fn settings_only_take_the_value_that_they_have() {
             code::UNSUPPORTED,
         ),
         ("SET nope = 1", code::NO_SETTING),
-        ("SET a.b = 1", code::NO_SETTING),
-        ("SHOW nope", code::NO_SETTING),
+        ("SET poneglyph.nope = 1", code::NO_SETTING),
+        ("SET statement_timeout = '1 week'", code::INVALID_PARAMETER),
+        ("SET statement_timeout = 1, 2", code::INVALID_PARAMETER),
+        ("RESET nope", code::NO_SETTING),
     ] {
         assert_eq!(refusal(sql, &none).0, code, "{sql}");
     }
     for (sql, expected) in [
-        ("SHOW server_version", super::super::SERVER_VERSION),
-        ("SHOW TIME ZONE", "UTC"),
-        ("SHOW TRANSACTION ISOLATION LEVEL", "read committed"),
-        ("SHOW search_path", "public"),
+        ("SHOW server_version", "server_version"),
+        ("SHOW TIME ZONE", "timezone"),
+        ("SHOW TRANSACTION ISOLATION LEVEL", "transaction_isolation"),
+        ("SHOW a.b", "a.b"),
     ] {
         match plan(sql, &none) {
-            Ok(Plan::Show { value, .. }) => assert_eq!(value, expected, "{sql}"),
+            Ok(Plan::Show(name)) => assert_eq!(name, expected, "{sql}"),
             other => panic!("{sql}: {other:?}"),
         }
     }

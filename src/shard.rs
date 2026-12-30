@@ -21,7 +21,8 @@
 //! 4. Each participant receives `Resolve` and logs that it made or released its part.
 //!
 //! So a client waits for two disk syncs in a row, one in step 2 and one in step 3. If one thread has all of these shards to
-//! itself, it does all steps with one sync, see `src/together.rs`.
+//! itself, it does all steps with one sync, see `src/together.rs`. If nothing is in the way then, it needs no holds or votes:
+//! each shard logs `Applied` for its part, all with the same time.
 //!
 //! What step 4 logs isn't synced on its own, but with the next batch that has something else to write, or at the next
 //! [`Shard::remind`], so that a shard that is good doesn't depend on another one's disk for long. The coordinator never
@@ -168,8 +169,9 @@ mod reads;
 
 pub(crate) use message::{CommitResult, Input, Output, PeerMessage, ReadFn, Rest, Scope};
 use message::{No, Prepared, TellEnd, TellTime, Vote};
+pub(crate) use pending::Pending;
+use pending::Votes;
 pub(crate) use pending::is_too_large;
-use pending::{Pending, Votes};
 pub(crate) use reads::read;
 use reads::{Before, WaitingRead};
 
@@ -288,6 +290,31 @@ impl<S: Storage> Unwritten<S> {
     pub fn write_frames(&mut self, offset: u64, frames: &[u8]) -> Result<(), StorageError> {
         Ok(self.log.write_frames(offset, frames)?)
     }
+}
+
+/// What can be done with a shard while the same thread has all others of the transaction too.
+pub(crate) trait Direct<T> {
+    /// The latest time that it has seen.
+    fn clock(&self) -> Time;
+
+    /// Checks its part of a transaction. Returns nothing if the part can't be made now, for example because a row is held or
+    /// was already made. `now` is the wall clock.
+    fn check(
+        &mut self,
+        now: Time,
+        part: &[(usize, Write)],
+        pending: &Pending<T>,
+    ) -> Result<Option<Vec<LoggedWrite>>, StorageError>;
+
+    /// Makes what [`Self::check`] has returned, without a hold. The time must be the same for all shards of the transaction,
+    /// and later than what any of them has seen.
+    fn make(&mut self, at: Time, writes: Vec<LoggedWrite>) -> Result<(), StorageError>;
+
+    /// Coordinates a transaction in the usual way.
+    fn start(&mut self, pending: Pending<T>) -> Result<(), StorageError>;
+
+    /// Answers a client.
+    fn answer(&mut self, to: T, result: CommitResult);
 }
 
 enum Waiter<T> {
@@ -463,6 +490,14 @@ impl<S: Storage, T> Shard<S, T> {
             Output::Reply { .. } => false,
         };
         Ok(self.outputs.extract_if(.., is_for_member).collect())
+    }
+
+    /// Makes changes in a batch that [`Self::end_batch`] ends.
+    pub fn change(&mut self) -> &mut dyn Direct<T> {
+        if self.before.is_none() {
+            self.before = Some(Before::new(self));
+        }
+        self
     }
 
     /// Ends such a batch. As after [`Self::handle_unwritten`], everything has to be written now.

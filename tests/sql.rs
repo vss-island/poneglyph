@@ -507,7 +507,6 @@ async fn what_is_not_supported_is_refused() {
     for (sql, code) in [
         ("SELECT other.t.a FROM t", "42P01"),
         ("SELECT other.t.* FROM t", "42P01"),
-        ("SET other.timezone = 'UTC'", "42704"),
         ("ALTER TABLE t OWNER TO somebody", "42704"),
         ("SET search_path TO information_schema", "0A000"),
         ("SELECT +true", "42883"),

@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// How often a scan that can't pause looks whether its statement has to end.
+const WHOLE_STEP: Duration = Duration::from_millis(20);
+
 /// Which rows a [`Scan`] looks at.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub(crate) enum ReadAt {
@@ -34,6 +37,9 @@ pub(crate) struct Scan {
     pub(super) hidden: HashSet<Arc<[u8]>>,
     /// Must not pause, however long it takes.
     pub(super) is_whole: bool,
+    /// That of the statement, if it runs on this node.
+    #[serde(skip)]
+    pub(super) interrupt: Option<Interrupt>,
 }
 
 /// Scans for the simulation, which doesn't speak SQL. They return all columns.
@@ -66,6 +72,7 @@ impl Scan {
             direction: None,
             hidden: HashSet::new(),
             is_whole: false,
+            interrupt: None,
         }
     }
 
@@ -284,8 +291,6 @@ impl Running {
         state: &State,
         pace: &Pace,
     ) -> Result<bool, SqlError> {
-        let whole = Pace::to_the_end();
-        let pace = if self.scan.is_whole { &whole } else { pace };
         let time = match self.scan.at {
             ReadAt::AsOf(time) => time,
             ReadAt::Latest => confirmed.unwrap_or_else(|| {
@@ -295,11 +300,19 @@ impl Running {
                 })
             }),
         };
-        self.step(state, time, pace)
+        if !self.scan.is_whole {
+            return self.step(state, time, pace);
+        }
+        // It doesn't let anybody else do something, but each step looks whether the statement has to end.
+        while !self.step(state, time, &Pace::time(WHOLE_STEP))? {}
+        Ok(true)
     }
 
     fn step(&mut self, state: &State, at: Time, pace: &Pace) -> Result<bool, SqlError> {
         let scan = &self.scan;
+        if let Some(interrupt) = &scan.interrupt {
+            interrupt.check()?;
+        }
         let table = scan.table();
         if state.is_dropped(table.number) || state.version(table.number) > table.version {
             return Err(SqlError::no_table(&table.name));

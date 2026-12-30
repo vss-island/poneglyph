@@ -62,7 +62,7 @@ the Unix epoch and strictly increase within a shard.
 
 | Type | Record | Fields |
 | --- | --- | --- |
-| 1 | Applied, for a transaction within the shard | writes |
+| 1 | Applied, for a transaction within the shard, or the shard's part of one that several shards logged [at once](#the-journal) | writes |
 | 2 | Prepared, which holds the coordinator's part (older versions) | number of participants (2), their shards (2 each), writes |
 | 3 | Held, which holds a participant's part | attempt, time when the coordinator started it (8), writes |
 | 4 | Committed, which makes the coordinator's part (older versions) | position of the "prepared" record (8) |
@@ -312,6 +312,7 @@ A transaction across shards of one node adds frames to several logs. If one thre
 moment, it writes all of these frames to `JOURNAL` first, as one bundle, and syncs only that. Then it adds them to the logs,
 without a sync. When a database is opened, the frames in the journal are written to their places in the logs again, before
 anything else is done with these. So after a crash either all of a transaction is there or nothing.
+That is why each shard may log its part as Applied, all with the same timestamp, without a hold before it.
 
 The file begins with this header. The bundles start at byte 4096.
 
