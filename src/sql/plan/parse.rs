@@ -15,7 +15,7 @@ use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::{Span, Token, TokenWithSpan, Tokenizer, Word};
 
 use super::Plan;
-use super::with_table_queries;
+use super::{with_cursors, with_table_queries};
 use crate::sql::error::{SqlError, code};
 
 /// The text without the spaces and comments at the beginning. This runs for every statement, so it
@@ -122,9 +122,11 @@ fn parse_with<T: VisitMut>(
     let dialect = PostgreSqlDialect {};
     let tokens = tokens_of(sql)?;
     check_depth(tokens.iter().map(|t| &t.token))?;
-    let tokens = with_conflicts(with_operators(with_signs(tokens)));
+    let tokens = with_conflicts(with_operators(with_signs(with_cursors(tokens))));
+    let tokens = with_patterns(with_whole_tables(tokens));
     let has_power = tokens.iter().any(|t| t.token == Token::Caret);
     let has_complement = tokens.iter().any(|t| t.token == Token::Tilde);
+    let has_pattern = tokens.iter().any(|t| is_pattern_operator(&t.token));
     let tokens = with_views(with_sequences(with_comments(with_constraints(tokens))));
     let tokens = with_items(with_users(with_copies(with_vacuums(with_explained(
         tokens,
@@ -143,6 +145,12 @@ fn parse_with<T: VisitMut>(
         // This goes from the inner ones to the outer ones.
         let _ = visit_expressions_mut(&mut found, |e| {
             put_sum_into_complement(e);
+            ControlFlow::<()>::Continue(())
+        });
+    }
+    if has_pattern {
+        let _ = visit_expressions_mut(&mut found, |e| {
+            put_pattern_into_comparison(e);
             ControlFlow::<()>::Continue(())
         });
     }
@@ -260,6 +268,71 @@ fn put_sign_into_power(e: &mut Ast) {
     let whole = std::mem::replace(e, nothing());
     *inner = whole;
     *e = all;
+}
+
+/// Whether it is `~`, `~~` or one of their variants. The first can also be the complement of a number.
+fn is_pattern_operator(token: &Token) -> bool {
+    matches!(
+        token,
+        Token::Tilde
+            | Token::TildeAsterisk
+            | Token::ExclamationMarkTilde
+            | Token::ExclamationMarkTildeAsterisk
+            | Token::DoubleTilde
+            | Token::DoubleTildeAsterisk
+            | Token::ExclamationMarkDoubleTilde
+            | Token::ExclamationMarkDoubleTildeAsterisk
+    )
+}
+
+/// For Postgres, `a = b ~ c` is `a = (b ~ c)`, but the parser reads `(a = b) ~ c`. This makes the first out of the second, also
+/// for `~ ANY (…)`. With parentheses in the text, there is an [`Ast::Nested`] around the comparison.
+fn put_pattern_into_comparison(e: &mut Ast) {
+    use BinaryOperator::*;
+    let (Ast::BinaryOp { left, op, .. }
+    | Ast::AnyOp {
+        left,
+        compare_op: op,
+        ..
+    }
+    | Ast::AllOp {
+        left,
+        compare_op: op,
+        ..
+    }) = e
+    else {
+        return;
+    };
+    let is_pattern = matches!(
+        op,
+        PGRegexMatch
+            | PGRegexIMatch
+            | PGRegexNotMatch
+            | PGRegexNotIMatch
+            | PGLikeMatch
+            | PGILikeMatch
+            | PGNotLikeMatch
+            | PGNotILikeMatch
+    );
+    let is_comparison = matches!(
+        &**left,
+        Ast::BinaryOp {
+            op: Eq | NotEq | Lt | LtEq | Gt | GtEq,
+            ..
+        }
+    );
+    if !is_pattern || !is_comparison {
+        return;
+    }
+    let nothing = || Ast::value(ast::Value::Null);
+    let mut comparison = std::mem::replace(&mut **left, nothing());
+    let Ast::BinaryOp { right: last, .. } = &mut comparison else {
+        unreachable!("it was one above");
+    };
+    std::mem::swap(&mut **left, &mut **last);
+    let pattern = std::mem::replace(e, nothing());
+    **last = pattern;
+    *e = comparison;
 }
 
 /// For Postgres, `~a + b` is `~(a + b)`, but the parser reads `(~a) + b`. This makes the first out of the second.
@@ -733,6 +806,115 @@ fn with_operators(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     tokens
 }
 
+/// The token's keyword, if it isn't a name in quotes.
+fn keyword(token: &Token) -> Keyword {
+    match token {
+        Token::Word(w) if w.quote_style.is_none() => w.keyword,
+        _ => Keyword::NoKeyword,
+    }
+}
+
+/// Writes `LIKE ANY (…)` as `~~ ANY (…)`, which means the same and which the parser knows.
+fn with_patterns(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    use Keyword::{ALL, ANY, ILIKE, LIKE, NOT, SOME};
+    if !tokens
+        .iter()
+        .any(|t| matches!(keyword(&t.token), LIKE | ILIKE))
+    {
+        return tokens;
+    }
+    let mut result: Vec<TokenWithSpan> = Vec::with_capacity(tokens.len());
+    let is_space = |t: &TokenWithSpan| matches!(t.token, Token::Whitespace(_));
+    for (place, token) in tokens.iter().enumerate() {
+        let like = keyword(&token.token);
+        let mut next = tokens[place + 1..].iter().filter(|t| !is_space(t));
+        let is_quantified = matches!(like, LIKE | ILIKE)
+            && next
+                .next()
+                .is_some_and(|t| matches!(keyword(&t.token), ANY | ALL | SOME))
+            && next.next().is_some_and(|t| t.token == Token::LParen);
+        if !is_quantified {
+            result.push(token.clone());
+            continue;
+        }
+        let before = result.iter().rposition(|t| !is_space(t));
+        let not = before.filter(|place| keyword(&result[*place].token) == NOT);
+        if let Some(not) = not {
+            result.truncate(not);
+        }
+        let operator = match (not.is_some(), like) {
+            (false, LIKE) => Token::DoubleTilde,
+            (false, _) => Token::DoubleTildeAsterisk,
+            (true, LIKE) => Token::ExclamationMarkDoubleTilde,
+            (true, _) => Token::ExclamationMarkDoubleTildeAsterisk,
+        };
+        result.push(TokenWithSpan::new(operator, token.span));
+    }
+    result
+}
+
+/// Writes `TABLE t` as `SELECT * FROM t`, which means the same.
+fn with_whole_tables(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    use Keyword::{
+        ALL, ANALYZE, AS, DISTINCT, EXCEPT, EXPLAIN, FETCH, FOR, FROM, GROUP, HAVING, INSERT,
+        INTERSECT, INTO, LIMIT, OFFSET, ON, ORDER, TABLE, UNION, VERBOSE, WHERE, WINDOW,
+    };
+    // These are behind a column with the name `table`, as in `SELECT 1 AS table FROM t`. None of them can be a table without
+    // quotes.
+    const BEHIND_COLUMN: [Keyword; 15] = [
+        EXCEPT, FETCH, FOR, FROM, GROUP, HAVING, INTERSECT, INTO, LIMIT, OFFSET, ON, ORDER, UNION,
+        WHERE, WINDOW,
+    ];
+    if !tokens.iter().any(|t| keyword(&t.token) == TABLE) {
+        return tokens;
+    }
+    let mut result: Vec<TokenWithSpan> = Vec::with_capacity(tokens.len());
+    // The first word of the statement, whether it has an INSERT so far, and the token before this one.
+    let (mut first, mut last) = (Keyword::NoKeyword, Token::SemiColon);
+    let mut inserts = false;
+    let mut place = 0;
+    while let Some(token) = tokens.get(place) {
+        place += 1;
+        if matches!(token.token, Token::Whitespace(_)) {
+            result.push(token.clone());
+            continue;
+        }
+        let now = keyword(&token.token);
+        let begins = last == Token::SemiColon;
+        if begins {
+            first = now;
+            inserts = false;
+        }
+        inserts |= now == INSERT;
+        let has_name = tokens[place..]
+            .iter()
+            .find(|t| !matches!(t.token, Token::Whitespace(_)))
+            .is_some_and(|t| {
+                matches!(t.token, Token::Word(_)) && !BEHIND_COLUMN.contains(&keyword(&t.token))
+            });
+        let is_query = begins
+            || matches!(last, Token::LParen | Token::RParen)
+            || matches!(
+                keyword(&last),
+                UNION | EXCEPT | INTERSECT | ALL | DISTINCT | AS | FOR
+            )
+            || inserts
+            || first == EXPLAIN && matches!(keyword(&last), EXPLAIN | ANALYZE | VERBOSE);
+        last = token.token.clone();
+        if now == TABLE && has_name && is_query {
+            let words = [
+                Token::make_keyword("SELECT"),
+                Token::Mul,
+                Token::make_keyword("FROM"),
+            ];
+            result.extend(words.map(|word| TokenWithSpan::new(word, token.span)));
+            continue;
+        }
+        result.push(token.clone());
+    }
+    result
+}
+
 /// Puts parentheses around the `SELECT 1` of `INSERT INTO t SELECT 1 ON CONFLICT …`, because the parser takes the `ON` for the
 /// name of the column. If there is anything behind the columns, such as `FROM`, it doesn't.
 fn with_conflicts(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
@@ -748,10 +930,6 @@ fn with_conflicts(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         Keyword::FETCH,
         Keyword::VALUES,
     ];
-    let keyword = |token: &Token| match token {
-        Token::Word(w) if w.quote_style.is_none() => w.keyword,
-        _ => Keyword::NoKeyword,
-    };
     if !tokens
         .iter()
         .any(|t| keyword(&t.token) == Keyword::CONFLICT)
@@ -1012,7 +1190,8 @@ fn check_depth<'a>(tokens: impl Iterator<Item = &'a Token>) -> Result<(usize, us
                 open = vec![List::default()];
                 (depth, selects) = (0, 0);
             }
-            Token::Word(word) if word.keyword == Keyword::SELECT => selects += 1,
+            // `TABLE t` can be a query too, see [`with_whole_tables`].
+            token if matches!(keyword(token), Keyword::SELECT | Keyword::TABLE) => selects += 1,
             _ => {}
         }
         open.last_mut().expect("never empty").item += levels;

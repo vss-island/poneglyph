@@ -85,6 +85,9 @@ fn only_deep_nesting_is_refused() {
     let unions = |count| vec!["SELECT 1"; count].join(" UNION ");
     assert_eq!(depth(&unions(100)), Ok(()));
     assert_eq!(depth(&unions(101)), too_complex);
+    let tables = |count| vec!["TABLE t"; count].join(" UNION ");
+    assert_eq!(depth(&tables(100)), Ok(()));
+    assert_eq!(depth(&tables(101)), too_complex);
     let nested =
         |start: &str, count| format!("SELECT {}1{}", start.repeat(count), ")".repeat(count));
     assert_eq!(depth(&nested("(", 290)), Ok(()));
@@ -241,7 +244,6 @@ fn what_is_not_understood_is_refused() {
         "SELECT id FROM items FETCH FIRST 1 ROW ONLY",
         "SELECT id FROM items TABLESAMPLE SYSTEM (1)",
         "SELECT id FROM items QUALIFY rank() OVER () = 1",
-        "SELECT id FROM ONLY items",
         "SELECT id FROM items GROUP BY ROLLUP (id)",
         "SELECT min(id) WITHIN GROUP (ORDER BY id) FROM items",
         "SELECT rank() FILTER (WHERE true) OVER () FROM items",

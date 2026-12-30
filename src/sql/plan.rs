@@ -22,6 +22,8 @@ use create_table::plan_create_table;
 pub(crate) use create_table::stored_default;
 pub(crate) use create_table_as::CreateTableAs;
 use create_table_as::{plan_create_table_as, with_table_queries};
+pub(crate) use cursor::{Declaration, Direction, FetchPlan, read_fetch};
+use cursor::{plan_declare, with_cursors};
 use drop::plan_drop;
 pub(crate) use drop::{DropKind, DropPlan};
 pub(crate) use explain::{ExplainPlan, plan_explain};
@@ -76,6 +78,7 @@ mod computed;
 mod copy;
 mod create_table;
 mod create_table_as;
+mod cursor;
 mod drop;
 mod explain;
 mod from;
@@ -162,6 +165,10 @@ pub(crate) enum Plan {
     /// `DEALLOCATE`. No name means `ALL`.
     Deallocate(Option<String>),
     DiscardAll,
+    Declare(Arc<Declaration>),
+    Fetch(FetchPlan),
+    /// `CLOSE`. No name means `ALL`.
+    Close(Option<String>),
     CopyTo(Arc<CopyTo>),
     CopyFrom(Arc<CopyFrom>),
     /// Makes a backup in this folder of the server.
@@ -206,6 +213,7 @@ impl Plan {
             Self::Change(change) => Some(change.returning.as_ref()?.columns.clone()),
             Self::WithChanges(all) => all.last.columns(),
             Self::Execute(execute) => execute.prepared.columns(),
+            Self::Fetch(fetch) => fetch.columns.clone(),
             _ => None,
         }
     }
@@ -229,6 +237,7 @@ impl Plan {
                 | Self::CreateTableAs(_)
                 | Self::Explain(_)
                 | Self::Execute(_)
+                | Self::Declare(_)
         )
     }
 
@@ -655,10 +664,12 @@ pub(crate) fn plan(
             Ok(Plan::Deallocate((!is_all).then(|| name_of(name))))
         }
         Sql::Lock(lock) => plan_lock(lock, catalog),
-        // There are no cursors and no notifications, so this has nothing to do. Connection pools send it.
-        Sql::Close {
-            cursor: ast::CloseCursor::All,
-        } => Ok(Plan::Accepted("CLOSE CURSOR ALL")),
+        Sql::Declare { stmts, .. } => plan_declare(stmts, catalog, params),
+        Sql::Close { cursor } => Ok(Plan::Close(match cursor {
+            ast::CloseCursor::All => None,
+            ast::CloseCursor::Specific { name } => Some(name_of(name)),
+        })),
+        // There are no notifications, so this has nothing to do. Connection pools send it.
         Sql::UNLISTEN { .. } => Ok(Plan::Accepted("UNLISTEN")),
         Sql::ShowVariable { variable } => {
             let name: Vec<_> = variable.iter().map(name_of).collect();
