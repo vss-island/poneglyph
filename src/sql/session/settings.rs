@@ -1,9 +1,14 @@
 //! `SET`, `SET LOCAL` and `RESET`. Like in Postgres, a rollback undoes them.
 
 use super::{Open, Session};
-use crate::sql::error::SqlError;
-use crate::sql::plan::SetChange;
-use crate::sql::settings::{Settings, checked};
+use tokio::task::block_in_place;
+
+use crate::numbers::Time;
+use crate::old_rows::Pin;
+use crate::sql::error::{SqlError, code};
+use crate::sql::plan::{ISOLATION, Modes, Plan, SetChange};
+use crate::sql::read_error;
+use crate::sql::settings::{Settings, checked, late_isolation};
 
 /// The settings of a transaction that has changed some.
 #[derive(Clone, Debug)]
@@ -56,16 +61,81 @@ impl Session {
     }
 
     pub(super) fn set(&mut self, set: &SetChange, is_local: bool) -> Result<(), SqlError> {
+        let is_isolation = matches!(set, SetChange::One(name, _) if name == ISOLATION);
+        if is_isolation && let Some(open) = &self.transaction {
+            let before = self.settings().get(ISOLATION).map(str::to_string);
+            if open.has_begun
+                && let SetChange::One(_, value) = set
+                && before != *value
+            {
+                return Err(late_isolation());
+            }
+        }
+        // It is only that of this transaction, whatever the statement is called.
+        let is_local = is_local || is_isolation;
         let first = self.first_settings.clone();
         let change = |settings: &mut Settings| match set {
             SetChange::One(name, value) => settings.set(name, value.as_deref()),
             SetChange::Back(name) => settings.set(name, first.get_set(name)),
             SetChange::All => {
+                let isolation = settings.get_set(ISOLATION).map(str::to_string);
                 *settings = first.clone();
-                Ok(())
+                settings.set(ISOLATION, isolation.as_deref())
             }
         };
         self.change_settings(change, is_local)
+    }
+
+    pub(super) fn set_isolation(&mut self, modes: &Modes) -> Result<(), SqlError> {
+        match &modes.isolation {
+            Some(level) => self.set(&SetChange::One(ISOLATION.into(), Some(level.clone())), true),
+            None => Ok(()),
+        }
+    }
+
+    /// With `REPEATABLE READ`, the first statement decides what the whole transaction sees.
+    pub(super) fn begin_to_read(&mut self, plan: &Plan) -> Result<(), SqlError> {
+        let is_repeatable = self.settings().is_repeatable();
+        let Some(open) = &mut self.transaction else {
+            return Ok(());
+        };
+        if open.has_begun || !plan.uses_rows() {
+            return Ok(());
+        }
+        if is_repeatable {
+            let now = block_in_place(|| self.db.ledger.snapshot()).map_err(read_error)?;
+            open.own.as_of = Some(Pin::new(now).into());
+        }
+        open.has_begun = true;
+        Ok(())
+    }
+
+    /// Lets the transaction see what another one sees, which has this time.
+    pub(super) fn read_as_of(&mut self, time: Time) -> Result<(), SqlError> {
+        let is_repeatable = self.settings().is_repeatable();
+        let not_now = |message| Err(SqlError::new(code::ACTIVE_TRANSACTION, message));
+        let Some(open) = &mut self.transaction else {
+            return Err(SqlError::new(
+                "25P01",
+                "SET TRANSACTION SNAPSHOT can only be used in transaction blocks",
+            ));
+        };
+        if open.has_begun {
+            return not_now("SET TRANSACTION SNAPSHOT must be called before any query");
+        }
+        if !is_repeatable {
+            let message =
+                "a snapshot-importing transaction must have isolation level REPEATABLE READ";
+            return Err(SqlError::unsupported(message));
+        }
+        let now = block_in_place(|| self.db.ledger.snapshot()).map_err(read_error)?;
+        if time > now {
+            let message = "invalid snapshot identifier: it is from the future";
+            return Err(SqlError::new(code::INVALID_PARAMETER, message));
+        }
+        open.own.as_of = Some(Pin::new(time).into());
+        open.has_begun = true;
+        Ok(())
     }
 
     /// Keeps what a statement has set with `set_config`. This can't fail, because the statement may have committed.

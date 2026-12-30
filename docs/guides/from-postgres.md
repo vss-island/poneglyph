@@ -49,6 +49,24 @@ is. A key that is added later is an index beside the rows instead, so a search b
 For small tables this doesn't matter. For large ones, or those that many clients write to, write the key into `CREATE TABLE` in the file, and delete the
 `ALTER TABLE … ADD CONSTRAINT … PRIMARY KEY`. See also [Design your tables](design-tables.md) about which key is good.
 
+## Back to Postgres
+
+`pg_dump` also reads from Poneglyph, so you can leave again, or keep a copy that other programs can read:
+
+```sh
+pg_dump -h 127.0.0.1 --no-owner --no-privileges poneglyph > shop.sql
+```
+
+It sees everything as of one time while others go on writing, also with `--jobs`. The versions 16, 17 and 18 have been tried. These
+options don't work:
+
+- `--inserts` and `--column-inserts`, because they need cursors.
+- `--serializable-deferrable`. The dump is consistent without it.
+- `pg_dumpall`. Dump the database, and make the users yourself.
+
+If others write more during the dump than [fits into memory](../sql/limits.md#long-reads), it fails with `40001`. In a cluster that can happen earlier.
+For copies that you make every day, use [`BACKUP TO`](../run/backups.md) instead. It copies only what is new, and it doesn't matter how much is written meanwhile.
+
 ## Afterwards
 
 - Compare `SELECT count(*)` and a few sums of both databases.

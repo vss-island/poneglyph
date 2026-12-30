@@ -27,6 +27,7 @@ use super::{Database, join, read_error};
 use crate::actor::CantLook;
 use crate::indexes::{Usable, after_all, put_value, shortened, take_value};
 use crate::numbers::{RowPlace, ShardCount, TableNumber, Time};
+use crate::old_rows::Pin;
 use crate::pace::Pace;
 use crate::shard::Scope;
 use crate::state::{PastRow, State};
@@ -104,7 +105,7 @@ fn run_in_general(
     memory: Option<&Meter>,
     own: &OwnRows,
 ) -> Result<Output, SqlError> {
-    try_readings(db, Kind::Now, |reading| {
+    try_readings_of(own.as_of.as_deref(), db, Kind::Now, |reading| {
         let mut select = select.clone();
         select.fill(params, now, &|function| know(db, Some(own), function));
         run_filled(db, select, None, memory, own, reading)
@@ -142,7 +143,7 @@ pub(crate) async fn run_on_runtime(
         let memory = makes_lists(&select).then_some(&db.join_memory);
         Ok(run_filled(db, select, None, memory, own, reading)?.rows)
     };
-    block_in_place(|| try_readings(db, first, read))
+    block_in_place(|| try_readings_of(own.as_of.as_deref(), db, first, read))
 }
 
 /// Whether it keeps something of every row for `array_agg` or `string_agg`, which has to count as memory.
@@ -173,6 +174,10 @@ async fn run_quickly(
     now: &Value,
     own: &OwnRows,
 ) -> Result<Quick, SqlError> {
+    // These look at what is there now.
+    if own.as_of.is_some() && !select.tables.is_empty() {
+        return Ok(Quick::NotTried);
+    }
     if let Some(rows) = by_key::look(db, select, params, now, own) {
         return Ok(Quick::Done(rows));
     }
@@ -261,6 +266,26 @@ async fn run_quickly(
     rows.map(|(rows, _)| Quick::Done(rows))
 }
 
+/// The same for a statement of a transaction, which can have a time that it reads everything as of.
+fn try_readings_of<T>(
+    as_of: Option<&Pin>,
+    db: &Database,
+    first: Kind,
+    read: impl Fn(Reading) -> Result<T, SqlError>,
+) -> Result<T, SqlError> {
+    let Some(pin) = as_of else {
+        return try_readings(db, first, read);
+    };
+    read(Reading::AsOf(pin.time())).map_err(|e| match &*e.code {
+        // The shards have forgotten what was there. A later time would be another one.
+        code::SERIALIZATION => {
+            let message = "too much has changed since the transaction began to read";
+            SqlError::new(code::SERIALIZATION, message).hint("Run the transaction again.")
+        }
+        _ => e,
+    })
+}
+
 fn try_readings<T>(
     db: &Database,
     first: Kind,
@@ -283,12 +308,32 @@ fn try_readings<T>(
 /// transaction has written the row. A key has the values of the columns in [`Table::key`].
 ///
 /// Each row is as it is now on its shard, but they may not fit together. The commit has to check each of them anyway. So
-/// this only asks the shards that can have them.
+/// this only asks the shards that can have them. But with `REPEATABLE READ`, it finds them as they were.
 pub(super) fn rows_with_keys(
     db: &Database,
     table: &Arc<Table>,
     keys: Vec<Vec<Value>>,
     own: &OwnRows,
+) -> Result<Vec<Vec<Value>>, SqlError> {
+    find_rows(db, table, keys, own, own.as_of.as_deref())
+}
+
+/// The same as they are now in any case.
+pub(super) fn present_rows_with_keys(
+    db: &Database,
+    table: &Arc<Table>,
+    keys: Vec<Vec<Value>>,
+    own: &OwnRows,
+) -> Result<Vec<Vec<Value>>, SqlError> {
+    find_rows(db, table, keys, own, None)
+}
+
+fn find_rows(
+    db: &Database,
+    table: &Arc<Table>,
+    keys: Vec<Vec<Value>>,
+    own: &OwnRows,
+    as_of: Option<&Pin>,
 ) -> Result<Vec<Vec<Value>>, SqlError> {
     let output = (0..=table.columns.len()).map(Expr::Column).collect();
     let select = Arc::new(Select::simple(table, output));
@@ -300,7 +345,7 @@ pub(super) fn rows_with_keys(
             keys: keys.to_vec(),
             _memory: None,
         };
-        let rows = try_readings(db, Kind::Each, |reading| {
+        let rows = try_readings_of(as_of, db, Kind::Each, |reading| {
             let parts = fetch(db, &select, None, Some(&lookup), None, own, reading)?;
             merge(&select, parts, None)
         });
@@ -654,7 +699,11 @@ pub(super) fn fetch(
         Relation::Schema(table) => {
             let reserved = memory.map(|m| m.reserve(0)).transpose()?;
             let mut part = Part::new(&**select, needed, reserved);
-            for row in system(db, Some(own))?.rows(table) {
+            let rows = match &own.numbers {
+                Some(numbers) if table.name == "pg_settings" => numbers.settings_rows(table),
+                _ => system(db, Some(own))?.rows(table),
+            };
+            for row in rows {
                 if part.add(&|i: usize| row[i].clone())?.is_full() {
                     break;
                 }
@@ -1055,7 +1104,13 @@ pub(super) fn system(db: &Database, own: Option<&OwnRows>) -> Result<Arc<System>
         block_in_place(|| db.reload_catalog()).map_err(read_error)?;
     }
     let catalog = own.map_or_else(|| db.catalog(), |own| own.catalog(db));
-    Ok(catalog.system().clone())
+    let numbers = own.and_then(|own| own.numbers.as_ref());
+    Ok(
+        match numbers.is_some_and(|numbers| numbers.hides_public()) {
+            true => catalog.system_with_schemas().clone(),
+            false => catalog.system().clone(),
+        },
+    )
 }
 
 #[cfg(test)]

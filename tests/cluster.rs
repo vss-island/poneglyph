@@ -529,6 +529,21 @@ async fn connect_anywhere(servers: &Servers, random: &mut Random) -> Option<Clie
     None
 }
 
+/// Payments go on in between, but the transaction must not see them.
+async fn look_twice(client: &Client) -> Result<(), Error> {
+    let begin = "BEGIN ISOLATION LEVEL REPEATABLE READ";
+    client.batch_execute(begin).await?;
+    let transfers = "SELECT count(*) FROM transfers";
+    let first = text(client, transfers).await?;
+    let balance = text(client, SUM).await?;
+    assert!(["0", "null"].contains(&&*balance), "{balance}");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(text(client, SUM_BY_INDEX).await?, balance);
+    assert_eq!(text(client, "SELECT sum(n) FROM purses").await?, "600");
+    assert_eq!(text(client, transfers).await?, first);
+    client.batch_execute("COMMIT").await
+}
+
 /// Whatever happens, no query sees a payment that is only partly there. Returns how many got an
 /// answer.
 async fn audit(servers: Arc<Servers>, seed: u64, end: Arc<End>) {
@@ -546,6 +561,11 @@ async fn audit(servers: Arc<Servers>, seed: u64, end: Arc<End>) {
                    LEFT JOIN entries e ON e.account = t.credit_account AND e.id = t.id
                    WHERE e.amount IS NULL OR e.amount <> t.amount";
         let wrong = text(&client, sql).await;
+        if answers % 2 == 0
+            && let Err(e) = look_twice(&client).await
+        {
+            assert!(is_outage(&e), "{e:?}");
+        }
         for result in [&balance, &wrong, &count, &purses] {
             if let Err(e) = result {
                 assert!(is_outage(e), "{e:?}");

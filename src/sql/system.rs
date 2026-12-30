@@ -5,6 +5,7 @@
 //! What Poneglyph doesn't have, such as triggers, has a table without rows.
 
 mod functions;
+mod shown;
 mod tables;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -14,18 +15,21 @@ pub(crate) use functions::{CatalogFunction, Known, Privilege, split_names};
 
 use super::USER;
 use super::catalog::{
-    Catalog, Check, Column, DATABASE_NAME, Default, Deferral, Limit, Numbered, Reference, Table,
-    UniqueKind,
+    Catalog, Check, Column, DATABASE_NAME, DROPPED, Default, Deferral, Limit, Numbered, Reference,
+    Table, UniqueKind,
 };
 use super::comments::Part;
 use super::enums::{Enum, Types};
 use super::float::Real;
 use super::sequence::{Owner, Sequence};
+use super::settings::{Settings, is_fixed};
 use super::value::{Type, Value};
 use super::view::View;
 use crate::numbers::TableNumber;
 
 /// Such a table. Nobody can change it.
+///
+/// Except for views, its last column is `tableoid`, which nobody sees who doesn't ask for it.
 #[derive(Debug)]
 pub(crate) struct SchemaTable {
     pub schema: &'static str,
@@ -96,6 +100,11 @@ impl SchemaTable {
                 ..Column::new(known, type_named(ty).expect("a known type"))
             }
         });
+        let table_oid = Column {
+            not_null: true,
+            ..Column::new(DROPPED, Type::Oid)
+        };
+        let columns = columns.chain((!definition.is_view).then_some(table_oid));
         Self {
             schema,
             name: definition.name,
@@ -103,6 +112,16 @@ impl SchemaTable {
             is_view: definition.is_view,
             columns: columns.collect(),
         }
+    }
+
+    /// Those that `*` stands for.
+    fn shown_columns(&self) -> &[Column] {
+        &self.columns[..self.columns.len() - usize::from(!self.is_view)]
+    }
+
+    /// Where the column is that says which table a row is from.
+    pub fn table_oid(&self) -> Option<usize> {
+        (!self.is_view).then(|| self.columns.len() - 1)
     }
 
     /// A table by its name. Those of Postgres are also found without a schema.
@@ -121,6 +140,9 @@ impl SchemaTable {
             _ => Value::Int(0),
         };
         let mut row: Vec<_> = self.columns.iter().map(nothing).collect();
+        if let Some(index) = self.table_oid() {
+            row[index] = Value::Int(self.oid);
+        }
         for (name, value) in values {
             let index = self.columns.iter().position(|c| c.name == name);
             row[index.unwrap_or_else(|| panic!("{} has no {name}", self.name))] = value;
@@ -170,6 +192,7 @@ const TYPES: &[TypeRow] = &[
     type_row((21, 1005), ("int2", "smallint"), 2, "N", "s"),
     type_row((22, 1006), ("int2vector", "int2vector"), -1, "A", "i"),
     type_row((23, 1007), ("int4", "integer"), 4, "N", "i"),
+    type_row((24, 1008), ("regproc", "regproc"), 4, "N", "i"),
     type_row((25, 1009), ("text", "text"), -1, "S", "i"),
     type_row((26, 1028), ("oid", "oid"), 4, "N", "i"),
     type_row((30, 1013), ("oidvector", "oidvector"), -1, "A", "i"),
@@ -237,6 +260,8 @@ const SCHEMAS: [(i64, &str); 3] = [
 
 /// Of the only user.
 const OWNER: i64 = 10;
+/// Of the schema `public`: the role that whoever owns the database has.
+const OWNER_OF_PUBLIC: i64 = 6171;
 /// Of the only database.
 const DATABASE: i64 = 5;
 /// The ways in which tables and indexes are stored.
@@ -264,6 +289,24 @@ fn oid_of_key(table: &Table) -> i64 {
     oid_of(table.number) + 1
 }
 
+/// The oid of the rule that makes a view.
+fn oid_of_rule(view: &View) -> i64 {
+    oid_of(view.number) + 1
+}
+
+/// The oid of the default of a column. A column has only one, so any number will do that no other one has.
+fn oid_of_default(table: i64, column: usize) -> i64 {
+    (table << 11 | column as i64) & i64::from(u32::MAX)
+}
+
+/// The defaults of a table with the places of their columns, as `pg_attrdef` shows them.
+fn listed_defaults(table: &Table) -> impl Iterator<Item = (usize, &Default)> {
+    table.visible_columns().filter_map(|(index, column)| {
+        let default = column.default.as_ref()?;
+        column.identity().is_none().then_some((index, default))
+    })
+}
+
 /// Everything of the [`Catalog`] by its oid.
 #[derive(Debug)]
 pub(crate) struct System {
@@ -277,6 +320,8 @@ pub(crate) struct System {
     types: Types,
     /// The names of all users by their oids.
     users: BTreeMap<i64, String>,
+    /// Whether names in `public` are shown with the schema.
+    with_schemas: bool,
     /// By the kind of what they are on, its oid and the number of the column, or 0.
     comments: BTreeMap<(Kind, i64, usize), String>,
 }
@@ -347,7 +392,7 @@ impl Listed {
         match self {
             Self::Table(table) => &table.columns,
             Self::View(view) => &view.new.columns,
-            Self::Schema(table) => &table.columns,
+            Self::Schema(table) => table.shown_columns(),
             Self::Index(_) | Self::Sequence(_) => &[],
         }
     }
@@ -430,12 +475,75 @@ fn has_indexes(listed: &Listed) -> bool {
 }
 
 impl System {
-    pub fn new(catalog: &Catalog) -> Self {
+    /// A default as Postgres writes it.
+    fn default_sql(&self, table: &Table, index: usize, default: &Default) -> String {
+        let column = &table.columns[index];
+        let of_items = if column.ty.element().is_some() {
+            "[]"
+        } else {
+            ""
+        };
+        let schema = match column.ty.enumeration() {
+            Some(_) => self.prefix(),
+            None => "",
+        };
+        let ty = format!("{schema}{}{of_items}", type_of(column).title);
+        let literal = |value: &Value| format!("'{}'::{ty}", value.to_string().replace('\'', "''"));
+        match default {
+            Default::Now => "now()".into(),
+            Default::UuidV4 => "gen_random_uuid()".into(),
+            Default::UuidV7 => "uuidv7()".into(),
+            Default::Computed(sql, _) => format!("({})", self.expression(sql)),
+            Default::Number(_) | Default::Sequence(..) => {
+                let name = match default {
+                    Default::Sequence(name, _) => name,
+                    _ => table.sequence_of(index).map_or("", |s| &s.name),
+                };
+                let name = quoted(name).replace('\'', "''");
+                format!("nextval('{}{name}'::regclass)", self.prefix())
+            }
+            Default::Constant(value) => match value {
+                Value::Null => format!("NULL::{ty}"),
+                Value::Bool(b) => b.to_string(),
+                // A whole number is a constant of its own type, whatever the column has.
+                Value::Real(n) if !n.0.is_finite() => literal(value),
+                Value::Double(n) if !n.0.is_finite() => literal(value),
+                Value::Int(_) | Value::Numeric(_) | Value::Real(_) | Value::Double(_) => {
+                    match value.to_string() {
+                        number if !number.starts_with('-') => number,
+                        number if number.parse::<i32>().is_ok() => format!("'{number}'::integer"),
+                        number if number.parse::<i64>().is_ok() => format!("'{number}'::bigint"),
+                        number => format!("'{number}'::numeric"),
+                    }
+                }
+                value => literal(value),
+            },
+        }
+    }
+
+    /// What is in front of the name of something in `public`.
+    fn prefix(&self) -> &'static str {
+        match self.with_schemas {
+            true => "public.",
+            false => "",
+        }
+    }
+
+    /// A table or a view that a user made.
+    fn relation(&self, name: &str) -> Option<&Listed> {
+        let listed = self
+            .relations
+            .get(self.names.get(&(PUBLIC, name.into()))?)?;
+        matches!(listed, Listed::Table(_) | Listed::View(_)).then_some(listed)
+    }
+
+    pub fn new(catalog: &Catalog, with_schemas: bool) -> Self {
         let others = catalog.users.others();
         let mut users: BTreeMap<_, _> = others
             .map(|(name, user)| (oid_of(user.number), name.to_string()))
             .collect();
         users.insert(OWNER, USER.into());
+        users.insert(OWNER_OF_PUBLIC, "pg_database_owner".into());
         let mut relations = BTreeMap::new();
         let mut constraints = BTreeMap::new();
         for table in TABLES.iter() {
@@ -518,6 +626,7 @@ impl System {
         let names = names.map(|(oid, r)| ((r.schema(), r.name().into()), *oid));
         let comments = comments(&relations, &constraints, &catalog.types);
         Self {
+            with_schemas,
             comments,
             names: names.collect(),
             relations,
@@ -549,7 +658,14 @@ impl System {
                 ("description", text(comment)),
             ])
         });
-        rows.collect()
+        // Every database of Postgres has this one, and pg_dump looks whether somebody has changed it.
+        let class = SchemaTable::find(None, "pg_namespace").map_or(0, |class| class.oid);
+        let public = table.row([
+            ("objoid", Value::Int(PUBLIC)),
+            ("classoid", Value::Int(class)),
+            ("description", text("standard public schema")),
+        ]);
+        rows.chain([public]).collect()
     }
 
     /// The indexes, in the order of their oids.
@@ -594,13 +710,32 @@ impl System {
             (_, "pg_description") => self.descriptions(table),
             (_, "pg_depend") => self.dependencies(table),
             (_, "pg_type") => type_rows(table, &self.types),
+            (_, "pg_rewrite") => self.rules(table),
             (_, "pg_enum") => label_rows(table, &self.types),
             (_, "pg_namespace") => {
                 let rows = SCHEMAS.map(|(oid, name)| {
                     table.row([
                         ("oid", Value::Int(oid)),
                         ("nspname", text(name)),
-                        ("nspowner", Value::Int(OWNER)),
+                        (
+                            "nspowner",
+                            Value::Int(match oid {
+                                PUBLIC => OWNER_OF_PUBLIC,
+                                _ => OWNER,
+                            }),
+                        ),
+                        (
+                            "nspacl",
+                            match oid {
+                                PUBLIC => {
+                                    let owner = "pg_database_owner";
+                                    let all =
+                                        [format!("{owner}=UC/{owner}"), format!("=U/{owner}")];
+                                    Value::Array(all.map(Value::Text).into_iter().collect())
+                                }
+                                _ => Value::Null,
+                            },
+                        ),
                     ])
                 });
                 rows.into()
@@ -666,24 +801,28 @@ impl System {
             ])],
             (_, "pg_roles") => {
                 let rows = self.users.iter().map(|(oid, name)| {
+                    // Nobody can be the owner of `public`, it is only a name.
+                    let is_user = *oid != OWNER_OF_PUBLIC;
                     table.row([
                         ("oid", Value::Int(*oid)),
                         ("rolname", text(name)),
-                        ("rolsuper", Value::Bool(true)),
+                        ("rolsuper", Value::Bool(is_user)),
                         ("rolinherit", Value::Bool(true)),
-                        ("rolcreaterole", Value::Bool(true)),
+                        ("rolcreaterole", Value::Bool(is_user)),
                         ("rolcreatedb", Value::Bool(false)),
-                        ("rolcanlogin", Value::Bool(true)),
+                        ("rolcanlogin", Value::Bool(is_user)),
                         ("rolreplication", Value::Bool(false)),
                         ("rolconnlimit", Value::Int(-1)),
                         ("rolpassword", text("********")),
-                        ("rolbypassrls", Value::Bool(true)),
+                        ("rolbypassrls", Value::Bool(is_user)),
                     ])
                 });
                 rows.collect()
             }
             (_, "pg_user") => {
-                let rows = self.users.iter().map(|(oid, name)| {
+                let users = self.users.iter();
+                let rows = users.filter(|(oid, _)| **oid != OWNER_OF_PUBLIC);
+                let rows = rows.map(|(oid, name)| {
                     table.row([
                         ("usename", text(name)),
                         ("usesysid", Value::Int(*oid)),
@@ -723,7 +862,7 @@ impl System {
                 ("schemaname", text("public")),
                 ("viewname", text(&view.name)),
                 ("viewowner", text(USER)),
-                ("definition", text(&definition(view))),
+                ("definition", text(&self.definition(view))),
             ])
         });
         rows.collect()
@@ -735,7 +874,7 @@ impl System {
                 ("table_catalog", text(DATABASE_NAME)),
                 ("table_schema", text("public")),
                 ("table_name", text(&view.name)),
-                ("view_definition", text(&definition(view))),
+                ("view_definition", text(&self.definition(view))),
                 ("check_option", text("NONE")),
                 ("is_updatable", text("NO")),
                 ("is_insertable_into", text("NO")),
@@ -843,7 +982,7 @@ impl System {
                         table.set(&mut row, "identity_cycle", text("YES"));
                     }
                 } else if let Some(default) = &column.default {
-                    let sql = default_sql(of, index, default);
+                    let sql = self.default_sql(of, index, default);
                     table.set(&mut row, "column_default", text(&sql));
                 }
                 rows.push(row);
@@ -859,8 +998,8 @@ impl System {
                 Listed::Index(index) => ("i", index.columns.len(), 0, BTREE),
                 Listed::Sequence(_) => ("S", 3, 0, 0),
                 Listed::View(view) => ("v", view.new.columns.len(), 0, 0),
-                Listed::Schema(table) if table.is_view => ("v", table.columns.len(), 0, 0),
-                Listed::Schema(table) => ("r", table.columns.len(), 0, HEAP),
+                Listed::Schema(table) if table.is_view => ("v", table.shown_columns().len(), 0, 0),
+                Listed::Schema(table) => ("r", table.shown_columns().len(), 0, HEAP),
             };
             table.row([
                 ("oid", Value::Int(*oid)),
@@ -910,7 +1049,7 @@ impl System {
         for (oid, listed) in &self.relations {
             let (columns, is_index): (Vec<&Column>, _) = match listed {
                 Listed::Table(table) => (table.columns.iter().collect(), false),
-                Listed::Schema(table) => (table.columns.iter().collect(), false),
+                Listed::Schema(table) => (table.shown_columns().iter().collect(), false),
                 Listed::View(view) => (view.new.columns.iter().collect(), false),
                 Listed::Index(index) => {
                     let columns = index.columns.iter();
@@ -1061,20 +1200,12 @@ impl System {
     fn defaults(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
         let mut rows = Vec::new();
         for (oid, listed) in self.tables() {
-            for (index, column) in listed.visible_columns() {
-                let default = column.default.as_ref();
-                let Some(default) = default.filter(|_| column.identity().is_none()) else {
-                    continue;
-                };
+            for (index, default) in listed_defaults(listed) {
                 rows.push(table.row([
-                    // A column has only one, so any number will do that no other one has.
-                    (
-                        "oid",
-                        Value::Int((oid << 11 | index as i64) & i64::from(u32::MAX)),
-                    ),
+                    ("oid", Value::Int(oid_of_default(oid, index))),
                     ("adrelid", Value::Int(oid)),
                     ("adnum", number(index + 1)),
-                    ("adbin", text(&default_sql(listed, index, default))),
+                    ("adbin", text(&self.default_sql(listed, index, default))),
                 ]));
             }
         }
@@ -1151,10 +1282,37 @@ impl System {
         rows.collect()
     }
 
-    /// Only which column has which sequence.
+    /// In Postgres, a view is a rule that says what to read instead.
+    fn rules(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
+        let rows = self.views().map(|view| {
+            table.row([
+                ("oid", Value::Int(oid_of_rule(view))),
+                ("rulename", text("_RETURN")),
+                ("ev_class", Value::Int(oid_of(view.number))),
+                ("ev_type", text("1")),
+                ("ev_enabled", text("O")),
+                ("is_instead", Value::Bool(true)),
+            ])
+        });
+        rows.collect()
+    }
+
+    /// What needs what: sequences the columns that they are made for, defaults their sequences, and views what they
+    /// read. Constraints and indexes aren't here.
     fn dependencies(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
-        let class = SchemaTable::find(None, "pg_class").map_or(0, |class| class.oid);
+        let class = |name: &str| SchemaTable::find(None, name).map_or(0, |class| class.oid);
+        let relations = class("pg_class");
         let mut rows = Vec::new();
+        let mut add = |of: (&str, i64), (oid, column): (i64, usize), kind| {
+            rows.push(table.row([
+                ("classid", Value::Int(class(of.0))),
+                ("objid", Value::Int(of.1)),
+                ("refclassid", Value::Int(relations)),
+                ("refobjid", Value::Int(oid)),
+                ("refobjsubid", number(column)),
+                ("deptype", text(kind)),
+            ]));
+        };
         for (oid, listed) in self.tables() {
             for sequence in &listed.sequences {
                 let Some(Owner { column, .. }) = sequence.owner else {
@@ -1162,14 +1320,31 @@ impl System {
                 };
                 let is_identity = listed.columns[column].identity().is_some()
                     && listed.sequence_of(column) == Some(sequence);
-                rows.push(table.row([
-                    ("classid", Value::Int(class)),
-                    ("objid", Value::Int(sequence.oid())),
-                    ("refclassid", Value::Int(class)),
-                    ("refobjid", Value::Int(oid)),
-                    ("refobjsubid", number(column + 1)),
-                    ("deptype", text(if is_identity { "i" } else { "a" })),
-                ]));
+                let kind = if is_identity { "i" } else { "a" };
+                add(("pg_class", sequence.oid()), (oid, column + 1), kind);
+            }
+            for (index, default) in listed_defaults(listed) {
+                let of = ("pg_attrdef", oid_of_default(oid, index));
+                add(of, (oid, index + 1), "a");
+                let sequence = match default {
+                    Default::Sequence(name, _) => {
+                        let sequence = self.sequences().find(|s| s.name == *name);
+                        sequence.map(|sequence| sequence.oid())
+                    }
+                    _ => listed.sequence_of(index).map(|sequence| sequence.oid()),
+                };
+                if let Some(sequence) = sequence {
+                    add(of, (sequence, 0), "n");
+                }
+            }
+        }
+        for view in self.views() {
+            let of = ("pg_rewrite", oid_of_rule(view));
+            add(of, (oid_of(view.number), 0), "i");
+            for read in &view.new.reads {
+                if let Some(oid) = self.names.get(&(PUBLIC, read.table.clone())) {
+                    add(of, (*oid, 0), "n");
+                }
             }
         }
         rows
@@ -1193,17 +1368,34 @@ impl System {
 }
 
 impl SchemaTable {
+    /// The rows of `pg_settings`.
+    pub fn setting_rows(&self, settings: &Settings) -> Vec<Vec<Value>> {
+        let rows = super::settings::all().map(|(name, first)| {
+            let own = settings.get_set(name);
+            let value = |value: &str| text(value);
+            self.row([
+                ("name", text(name)),
+                ("setting", value(own.unwrap_or(first))),
+                (
+                    "context",
+                    text(if is_fixed(name) { "internal" } else { "user" }),
+                ),
+                ("vartype", text("string")),
+                (
+                    "source",
+                    text(if own.is_some() { "session" } else { "default" }),
+                ),
+                ("boot_val", value(first)),
+                ("reset_val", value(first)),
+                ("pending_restart", Value::Bool(false)),
+            ])
+        });
+        rows.collect()
+    }
+
     fn set(&self, row: &mut [Value], name: &str, value: Value) {
         let index = self.columns.iter().position(|c| c.name == name);
         row[index.expect("it has this column")] = value;
-    }
-}
-
-/// The query of a view, as `pg_get_viewdef` shows it.
-fn definition(view: &View) -> String {
-    match view.parsed() {
-        Ok(parsed) => format!(" {:#};", parsed.query),
-        Err(_) => format!(" {};", view.new.sql),
     }
 }
 
@@ -1437,48 +1629,6 @@ fn collation(ty: &TypeRow) -> i64 {
         "text" | "varchar" => DEFAULT_COLLATION,
         "name" => C_COLLATION,
         _ => 0,
-    }
-}
-
-/// A default as Postgres writes it.
-fn default_sql(table: &Table, index: usize, default: &Default) -> String {
-    let column = &table.columns[index];
-    let of_items = if column.ty.element().is_some() {
-        "[]"
-    } else {
-        ""
-    };
-    let ty = format!("{}{of_items}", type_of(column).title);
-    let quoted = |value: &Value| format!("'{}'::{ty}", value.to_string().replace('\'', "''"));
-    match default {
-        Default::Now => "now()".into(),
-        Default::UuidV4 => "gen_random_uuid()".into(),
-        Default::UuidV7 => "uuidv7()".into(),
-        Default::Computed(sql, _) => format!("({sql})"),
-        Default::Number(_) | Default::Sequence(..) => {
-            let name = match default {
-                Default::Sequence(name, _) => name,
-                _ => table.sequence_of(index).map_or("", |s| &s.name),
-            };
-            let name = super::system::quoted(name).replace('\'', "''");
-            format!("nextval('{name}'::regclass)")
-        }
-        Default::Constant(value) => match value {
-            Value::Null => format!("NULL::{ty}"),
-            Value::Bool(b) => b.to_string(),
-            // A whole number is a constant of its own type, whatever the column has.
-            Value::Real(n) if !n.0.is_finite() => quoted(value),
-            Value::Double(n) if !n.0.is_finite() => quoted(value),
-            Value::Int(_) | Value::Numeric(_) | Value::Real(_) | Value::Double(_) => {
-                match value.to_string() {
-                    number if !number.starts_with('-') => number,
-                    number if number.parse::<i32>().is_ok() => format!("'{number}'::integer"),
-                    number if number.parse::<i64>().is_ok() => format!("'{number}'::bigint"),
-                    number => format!("'{number}'::numeric"),
-                }
-            }
-            value => quoted(value),
-        },
     }
 }
 

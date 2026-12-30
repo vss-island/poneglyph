@@ -1,0 +1,156 @@
+# What pg_dump gets, which doesn't look into the schema `public`.
+statement ok
+CREATE TYPE state AS ENUM ('new', 'Old one')
+
+statement ok
+CREATE SEQUENCE numbers
+
+statement ok
+CREATE TABLE shops (id serial PRIMARY KEY, "Name" text)
+
+statement ok
+CREATE TABLE orders (id bigint PRIMARY KEY DEFAULT nextval('numbers'), shop int REFERENCES shops, state state DEFAULT 'new', states state[], CONSTRAINT c CHECK (state <> 'Old one'::state OR id > 0))
+
+statement ok
+CREATE VIEW open AS WITH shops AS (SELECT * FROM shops) SELECT o.id, shops."Name", o.state FROM orders o JOIN shops ON shops.id = o.shop WHERE state = 'new'::state
+
+statement ok
+CREATE VIEW names AS SELECT shops.*, (SELECT count(*) FROM open) FROM shops
+
+query T
+SELECT pg_get_viewdef('names'::regclass)
+----
+" SELECT\n  shops.*,\n  (SELECT count(*) FROM open)\nFROM\n  shops;"
+
+statement ok
+ALTER TABLE shops RENAME "Name" TO title
+
+statement ok
+ALTER TABLE shops ADD COLUMN more int
+
+statement ok
+ALTER TABLE shops RENAME TO "The shops"
+
+query T
+SELECT definition FROM pg_views WHERE viewname = 'names'
+----
+" SELECT\n  shops.*,\n  (SELECT count(*) FROM open)\nFROM\n  (\n    SELECT\n      id,\n      title AS \"Name\"\n    FROM\n      \"The shops\"\n  ) AS shops;"
+
+query T
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'orders'::regclass ORDER BY conname
+----
+"CHECK (state <> 'Old one'::state OR id > 0)"
+"PRIMARY KEY (id)"
+"FOREIGN KEY (shop) REFERENCES \"The shops\"(id)"
+
+query B
+SELECT pg_table_is_visible('orders'::regclass)
+----
+t
+
+query T
+SELECT set_config('search_path', '', false)
+----
+""
+
+query T
+SELECT current_schemas(false)
+----
+{}
+
+query T
+SELECT current_schemas(true)
+----
+{pg_catalog}
+
+query T
+SELECT pg_get_viewdef('open'::regclass)
+----
+" WITH shops AS (\n  SELECT\n    *\n  FROM\n    (\n      SELECT\n        id,\n        title AS \"Name\"\n      FROM\n        public.\"The shops\"\n    ) AS shops\n)\nSELECT\n  o.id,\n  shops.\"Name\",\n  o.state\nFROM\n  public.orders o\n  JOIN shops ON shops.id = o.shop\nWHERE\n  state = 'new'::public.state;"
+
+query T
+SELECT pg_get_viewdef('names'::regclass)
+----
+" SELECT\n  shops.*,\n  (SELECT count(*) FROM public.open)\nFROM\n  (\n    SELECT\n      id,\n      title AS \"Name\"\n    FROM\n      public.\"The shops\"\n  ) AS shops;"
+
+query T
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'public.orders'::regclass ORDER BY conname
+----
+"CHECK (state <> 'Old one'::public.state OR id > 0)"
+"PRIMARY KEY (id)"
+"FOREIGN KEY (shop) REFERENCES public.\"The shops\"(id)"
+
+query T
+SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef ORDER BY adrelid, adnum
+----
+nextval('public.shops_id_seq'::regclass)
+nextval('public.numbers'::regclass)
+'new'::public.state
+
+query TT
+SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'orders'::regclass AND attnum > 0 ORDER BY attnum
+----
+id bigint
+shop integer
+state public.state
+states public.state[]
+
+query BT
+SELECT pg_table_is_visible('orders'::regclass), 'orders'::regclass
+----
+f public.orders
+
+query TTT
+SELECT classid::regclass, refobjid::regclass, deptype FROM pg_depend WHERE refobjid >= 16384 ORDER BY classid, objid, refobjid
+----
+pg_class "public.\"The shops\"" a
+pg_attrdef "public.\"The shops\"" a
+pg_attrdef public.shops_id_seq n
+pg_attrdef public.numbers n
+pg_attrdef public.orders a
+pg_attrdef public.orders a
+pg_rewrite "public.\"The shops\"" n
+pg_rewrite public.orders n
+pg_rewrite public.open i
+pg_rewrite "public.\"The shops\"" n
+pg_rewrite public.open n
+pg_rewrite public.names i
+
+query TTT
+SELECT ev_class::regclass, rulename, is_instead FROM pg_rewrite ORDER BY ev_class
+----
+public.open _RETURN t
+public.names _RETURN t
+
+statement ok
+RESET search_path
+
+# Exported snapshots are for transactions with REPEATABLE READ.
+statement error (0A000)
+SELECT pg_export_snapshot()
+
+statement ok
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+query B
+SELECT pg_export_snapshot() ~ '^[0-9A-F]{16}-1$'
+----
+t
+
+statement ok
+COMMIT
+
+statement ok
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+statement error (22023)
+SET TRANSACTION SNAPSHOT 'FFFFFFFFFFFFFFFF-1'
+
+statement ok
+ROLLBACK
+
+statement error (0A000)
+CREATE VIEW v AS SELECT last_value FROM numbers
+
+statement error (25P01)
+SET TRANSACTION SNAPSHOT '0000000000000001-1'

@@ -1,11 +1,10 @@
 //! `SET`, `SHOW` and the modes of a transaction.
 
-use sqlparser::ast::{
-    self, Expr as Ast, TransactionAccessMode, TransactionIsolationLevel, TransactionMode,
-};
+use sqlparser::ast::{self, Expr as Ast, TransactionAccessMode, TransactionMode};
 
 use super::Plan;
 use super::parse::CONSTRAINTS;
+use crate::numbers::Time;
 use crate::sql::bind::{name_of, split_name};
 use crate::sql::error::{SqlError, code};
 use crate::sql::settings::checked;
@@ -48,15 +47,46 @@ pub(super) fn plan_set(set: &ast::Set) -> Result<Plan, SqlError> {
             };
         }
         ast::Set::SetTransaction {
+            snapshot: Some(name),
+            session: false,
+            ..
+        } => {
+            let name = name.value.clone().into_string().unwrap_or_default();
+            let time = name.strip_suffix("-1").filter(|hex| hex.len() == 16);
+            let time = time.and_then(|hex| u64::from_str_radix(hex, 16).ok());
+            let time = time.ok_or_else(|| {
+                let message = format!("invalid snapshot identifier: \"{name}\"");
+                SqlError::new(code::INVALID_PARAMETER, message)
+            })?;
+            return Ok(Plan::SetSnapshot(Time::new(time)));
+        }
+        ast::Set::SetTransaction {
             modes,
             snapshot: None,
             session,
         } => {
-            let read_only = transaction_modes(modes)?;
-            return match (session, read_only) {
-                (false, read_only) => Ok(Plan::SetTransaction { read_only }),
-                (true, None | Some(false)) => Ok(Plan::Accepted("SET")),
-                (true, Some(true)) => Err(SqlError::unsupported(set)),
+            let modes = transaction_modes(modes)?;
+            return match (session, modes) {
+                (false, modes) => Ok(Plan::SetTransaction(modes)),
+                (
+                    true,
+                    Modes {
+                        read_only: Some(true),
+                        ..
+                    },
+                ) => Err(SqlError::unsupported(set)),
+                (
+                    true,
+                    Modes {
+                        isolation: Some(level),
+                        ..
+                    },
+                ) => Ok(Plan::Set {
+                    tag: "SET",
+                    change: SetChange::One(FIRST_ISOLATION.into(), Some(level)),
+                    is_local: false,
+                }),
+                (true, _) => Ok(Plan::Accepted("SET")),
             };
         }
         _ => return Err(SqlError::unsupported(set)),
@@ -136,25 +166,30 @@ fn plan_constraints(values: &[Ast]) -> Result<Plan, SqlError> {
     })
 }
 
-/// Checks the modes of a transaction. Returns whether it is read-only, if they say so.
-pub(super) fn transaction_modes(modes: &[TransactionMode]) -> Result<Option<bool>, SqlError> {
-    let mut read_only = None;
+/// The setting with the isolation level of the transaction, and the one with that of transactions that say nothing.
+pub(crate) const ISOLATION: &str = "transaction_isolation";
+const FIRST_ISOLATION: &str = "default_transaction_isolation";
+
+/// What `BEGIN` or `SET TRANSACTION` says about a transaction.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Modes {
+    pub read_only: Option<bool>,
+    /// As the setting shows it.
+    pub isolation: Option<String>,
+}
+
+/// Checks the modes of a transaction.
+pub(super) fn transaction_modes(modes: &[TransactionMode]) -> Result<Modes, SqlError> {
+    let mut found = Modes::default();
     for mode in modes {
         match mode {
             TransactionMode::AccessMode(mode) => {
-                read_only = Some(*mode == TransactionAccessMode::ReadOnly);
+                found.read_only = Some(*mode == TransactionAccessMode::ReadOnly);
             }
-            TransactionMode::IsolationLevel(
-                TransactionIsolationLevel::ReadUncommitted
-                | TransactionIsolationLevel::ReadCommitted,
-            ) => {}
             TransactionMode::IsolationLevel(level) => {
-                let level = format!("the isolation level {level}");
-                return Err(
-                    SqlError::unsupported(level).hint("Only READ COMMITTED is available so far.")
-                );
+                found.isolation = checked(ISOLATION, Some(&level.to_string()))?;
             }
         }
     }
-    Ok(read_only)
+    Ok(found)
 }

@@ -39,7 +39,7 @@ pub(crate) const MANIFEST_SHARD: ShardId = ShardId(u16::MAX);
 
 /// How much new data all shards together keep in memory before it goes to their stores, roughly. One
 /// shard needs up to twice its part, because it takes in more while it writes.
-const MEMORY: usize = 256 << 20;
+pub(crate) const MEMORY: usize = 256 << 20;
 /// A shard with more than this would take too long to restart, and to prepare what it writes.
 const MAX_MEMORY_PER_SHARD: usize = 16 << 20;
 /// The file of the [`Journal`].

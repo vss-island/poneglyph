@@ -253,6 +253,18 @@ impl Scope {
         self.items.iter().flat_map(|item| &item.tables)
     }
 
+    /// Whether it is a column with text of a system table, such as `typname`.
+    fn is_system_name(&self, e: &Typed) -> bool {
+        let Expr::Column(index) = e.expr else {
+            return false;
+        };
+        e.ty == Some(Type::Text)
+            && self.tables().any(|t| {
+                matches!(t.table, Relation::Schema(_))
+                    && (t.first..t.first + t.table.columns().len()).contains(&index)
+            })
+    }
+
     pub fn table(&self, name: &str) -> Option<&NamedTable> {
         self.tables().find(|t| t.name == name)
     }
@@ -991,7 +1003,15 @@ impl<'a> Binder<'a> {
                     ast::Subscript::Slice { .. } => return Err(no_subscripts(array.ty)),
                 };
                 let Some(element) = array.ty.and_then(Type::element) else {
-                    return Err(no_subscripts(array.ty));
+                    if !self.scope.is_system_name(&array) {
+                        return Err(no_subscripts(array.ty));
+                    }
+                    // Names in the system tables of Postgres are arrays of letters that begin with 0.
+                    let index = self.bind(index)?;
+                    let index = plus(self.convert(index, Type::Int4, true)?, 1, Type::Int4);
+                    let args = vec![array.expr, index, Expr::Const(Value::Int(1))];
+                    let letter = Expr::Call(Function::Pure(Pure::Substring), args);
+                    return Ok(Typed::new(letter, Type::Letter));
                 };
                 let index = self.bind(index)?;
                 let mut index = self.convert(index, Type::Int4, true)?;
@@ -2474,6 +2494,13 @@ impl<'a> Binder<'a> {
                 let types = &[RELATION, Type::Int8, Type::Bool][..args.len()];
                 (Call::Of(F::SetNumber), types, Type::Int8)
             }
+            ("acldefault", 2) => (
+                Call::Of(F::DefaultPrivileges),
+                &[TEXT, OID][..],
+                Type::TEXTS,
+            ),
+            ("pg_export_snapshot", 0) => (Call::Of(F::ExportSnapshot), &[][..], TEXT),
+            ("current_schemas", 1) => (Call::Of(F::Schemas), &[Type::Bool][..], Type::TEXTS),
             // For the fixed ones, there is a function that needs nothing from the connection.
             ("current_setting", 1 | 2) if !names_fixed_setting(args) => {
                 let types = &[TEXT, Type::Bool][..args.len()];
@@ -2699,6 +2726,17 @@ impl<'a> Binder<'a> {
                 };
                 let call = Expr::Call(Function::Pure(function), args.collect::<Result<_, _>>()?);
                 Ok((SetFunction::Unnest, vec![call], vec![ty]))
+            }
+            SetFunction::Options => {
+                let [arg] = <[Typed; 1]>::try_from(args).map_err(|_| no_function())?;
+                let arg = self.convert(arg, Type::TEXTS, false)?;
+                let columns = [Pure::OptionNames, Pure::OptionValues].into_iter();
+                let calls = columns.map(|f| Expr::Call(Function::Pure(f), vec![arg.clone()]));
+                Ok((
+                    SetFunction::Unnest,
+                    calls.collect(),
+                    vec![Type::Text, Type::Text],
+                ))
             }
             SetFunction::Position => unreachable!("no name stands for it"),
             SetFunction::Nothing => {
@@ -3161,6 +3199,7 @@ pub(crate) fn set_function(name: &str) -> Option<SetFunction> {
         "regexp_matches" => SetFunction::Pattern(PatternRows::Matches),
         "regexp_split_to_table" => SetFunction::Pattern(PatternRows::Parts),
         "pg_partition_ancestors" => SetFunction::Nothing,
+        "pg_options_to_table" => SetFunction::Options,
         _ => return None,
     })
 }
@@ -3221,11 +3260,13 @@ pub(crate) fn cast(expr: Expr, from: Type, to: Type) -> Expr {
             Named::Relation => CatalogFunction::RelationName,
             Named::Type => CatalogFunction::TypeName,
             Named::Schema => CatalogFunction::SchemaName,
+            Named::Function => CatalogFunction::FunctionName,
         }),
         (Type::Text, Type::Named(of)) => Some(match of {
             Named::Relation => CatalogFunction::Relation,
             Named::Type => CatalogFunction::TypeNamed,
             Named::Schema => CatalogFunction::SchemaNamed,
+            Named::Function => CatalogFunction::FunctionNamed,
         }),
         _ => None,
     };
@@ -3600,7 +3641,7 @@ pub(crate) fn column_type(ty: &DataType, types: &Types) -> Result<(Type, Limit),
         }
         _ => {
             // Those that Postgres has too.
-            const MISSING: [&str; 28] = [
+            const MISSING: [&str; 27] = [
                 "bit",
                 "box",
                 "cidr",
@@ -3620,7 +3661,6 @@ pub(crate) fn column_type(ty: &DataType, types: &Types) -> Result<(Type, Limit),
                 "point",
                 "polygon",
                 "refcursor",
-                "regproc",
                 "regprocedure",
                 "regrole",
                 "timetz",

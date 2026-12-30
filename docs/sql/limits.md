@@ -30,6 +30,15 @@ The number of shards is fixed when a database is created.
   shards are on one node, have no copies and aren't busy. Within a shard it always needs one.
 - **Changes of the same row across shards take turns,** unless they [only add to it](../guides/design-tables.md#keep-busy-rows-cheap).
 
+## Long reads
+
+A `REPEATABLE READ` transaction and `pg_dump` read everything as of the time when they began. For that, each shard keeps the rows in memory
+that others replace or delete meanwhile, up to a fixed amount. If it is too much, the transaction fails with `40001`.
+
+- With 16 shards or fewer, that is 16 MiB for each. With more shards, they share 256 MiB.
+- While a transaction of the same node needs them, it is up to four times as much, if the machine has at least 8 GiB of memory.
+- Other nodes of a cluster don't know of the transaction, so there it stays at the smaller amount.
+
 ## Disk and memory
 
 - An index of the stores is kept in memory. It grows by a few bytes for every row.

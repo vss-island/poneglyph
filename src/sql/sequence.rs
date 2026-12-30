@@ -20,11 +20,13 @@ use super::change::OwnRows;
 use super::comments::Comments;
 use super::error::{SqlError, code};
 use super::interrupt::{self, Reason};
-use super::settings::{Settings, checked, no_setting};
-use super::system::{CatalogFunction, number_of, oid_of};
+use super::plan::ISOLATION;
+use super::settings::{Settings, checked, late_isolation, no_setting};
+use super::system::{CatalogFunction, SchemaTable, number_of, oid_of};
 use super::value::{Type, Value};
 use super::{Database, USER, read_error, select};
 use crate::numbers::{TableNumber, Time};
+use crate::old_rows::Pin;
 use crate::types::{Error, Reject, RowKey, Transaction, Version, Write};
 
 /// How many numbers a node takes at once from a sequence that is rarely used.
@@ -317,6 +319,26 @@ impl Database {
         Ok(taken.first)
     }
 
+    /// The last number that somebody got. For numbers that another node has taken, it is the last of those, because
+    /// nobody knows here which ones it has handed out.
+    fn last_number(&self, sequence: &Sequence) -> Result<Option<State>, SqlError> {
+        let block = self.blocks.of(sequence.number);
+        let block = wait_for(&block);
+        let mut state = self.read_sequence(sequence)?.0;
+        if let (Some(state), Some(block)) = (&mut state, &*block)
+            && block.left > 0
+            && block.counts == sequence.options
+        {
+            let increment = i128::from(block.counts.increment);
+            let next = i128::from(block.next);
+            let is_newest = next + i128::from(block.left - 1) * increment == state.last.into();
+            if state.is_called && is_newest {
+                state.last = block.next - block.counts.increment;
+            }
+        }
+        Ok(state)
+    }
+
     /// Makes `value` the last number, or the next one if it isn't called. Other nodes still use up their blocks.
     fn set_number(&self, sequence: &Arc<Sequence>, state: State) -> Result<(), SqlError> {
         let block = self.blocks.of(sequence.number);
@@ -408,6 +430,8 @@ pub(crate) struct Numbers {
 #[derive(std::default::Default)]
 struct Shown {
     settings: Settings,
+    /// When the transaction reads everything as of, if that is always the same.
+    as_of: Option<Arc<Pin>>,
     /// As they will be after the transaction, without what is only for it.
     afterwards: Settings,
     /// Those that a null in `set_config` goes back to.
@@ -484,6 +508,27 @@ impl Numbers {
         shown.changes.clear();
     }
 
+    /// The transaction reads everything as of this, if that is always the same.
+    pub fn set_as_of(&self, as_of: Option<Arc<Pin>>) {
+        lock(&self.settings).as_of = as_of;
+    }
+
+    /// Whether names of tables have to be shown with their schema, because the connection doesn't look into it.
+    pub fn hides_public(&self) -> bool {
+        let shown = lock(&self.settings);
+        let path = shown.settings.get_set("search_path");
+        path.is_some_and(|path| {
+            let mut schemas = path.split(',').map(|s| s.trim().trim_matches('"'));
+            !schemas.any(|schema| schema == "public")
+        })
+    }
+
+    /// The rows of `pg_settings`.
+    pub fn settings_rows(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
+        let settings = lock(&self.settings).settings.clone();
+        table.setting_rows(&settings)
+    }
+
     /// Those from when the client had connected.
     pub fn set_first_settings(&self, settings: Settings) {
         lock(&self.settings).first = settings;
@@ -508,6 +553,10 @@ impl Numbers {
                     shown.first.get_set(&name).map(Into::into)
                 }
             };
+            // The query that calls this has begun to read.
+            if name == ISOLATION && shown.settings.get(&name) != value.as_deref() {
+                return Err(late_isolation());
+            }
             shown.settings.set(&name, value.as_deref())?;
             let is_local = *is_local == Value::Bool(true);
             if !is_local {
@@ -588,6 +637,40 @@ impl Numbers {
         args: &[Value],
     ) -> Result<Value, SqlError> {
         match (function, args) {
+            (CatalogFunction::Schemas, [Value::Bool(with_system)]) => {
+                let mut schemas = Vec::new();
+                schemas.extend(with_system.then_some("pg_catalog"));
+                schemas.extend((!self.hides_public()).then_some("public"));
+                let schemas = schemas.into_iter().map(|name| Value::Text(name.into()));
+                return Ok(Value::Array(schemas.collect()));
+            }
+            (CatalogFunction::ExportSnapshot, _) => {
+                let pin = lock(&self.settings).as_of.clone();
+                let pin = pin.ok_or_else(|| {
+                    let what = "pg_export_snapshot without REPEATABLE READ";
+                    SqlError::unsupported(what).hint("BEGIN ISOLATION LEVEL REPEATABLE READ")
+                })?;
+                return Ok(Value::Text(format!("{:016X}-1", pin.time().get())));
+            }
+            (CatalogFunction::SequenceColumn, [Value::Int(oid), Value::Int(column)]) => {
+                let sequence = self.sequence(*oid, catalog)?;
+                let state = match sequence.is_new {
+                    true => lock(&self.session)
+                        .new
+                        .get(&sequence.number)
+                        .and_then(|new| new.state),
+                    false => self.db.last_number(&sequence)?,
+                };
+                let state = state.unwrap_or(State {
+                    last: sequence.options.start,
+                    is_called: false,
+                });
+                return Ok(Value::Array(Arc::new([match column {
+                    0 => Value::Int(state.last),
+                    1 => Value::Int(0),
+                    _ => Value::Bool(state.is_called),
+                }])));
+            }
             (CatalogFunction::Setting | CatalogFunction::SetSetting, _) => {
                 return self.call_setting(args);
             }

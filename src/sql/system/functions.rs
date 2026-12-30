@@ -5,8 +5,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Constraint, DATABASE, Listed, OWNER, PG_CATALOG, PUBLIC, SCHEMAS, System, TYPES, definition,
-    names_of, quoted,
+    Constraint, DATABASE, Listed, OWNER, PG_CATALOG, PUBLIC, SCHEMAS, System, TYPES, names_of,
+    quoted,
 };
 use crate::sql::USER;
 use crate::sql::catalog::{Catalog, DATABASE_NAME};
@@ -76,6 +76,17 @@ pub(crate) enum CatalogFunction {
     Cancel,
     /// `pg_terminate_backend`
     Terminate,
+    /// `regproc` as a text, and a text as `regproc`. No function has an oid here.
+    FunctionName,
+    FunctionNamed,
+    /// `acldefault`
+    DefaultPrivileges,
+    /// `current_schemas`
+    Schemas,
+    /// `pg_export_snapshot`
+    ExportSnapshot,
+    /// What a sequence has in the column with this number, as the only item of an array.
+    SequenceColumn,
 }
 
 /// What a user can have the right to use.
@@ -171,13 +182,18 @@ impl CatalogFunction {
     pub fn is_about_session(self) -> bool {
         matches!(
             self,
-            Self::NextNumber | Self::SetNumber | Self::LastNumber | Self::ClientNumber
+            Self::NextNumber
+                | Self::SetNumber
+                | Self::LastNumber
+                | Self::ClientNumber
+                | Self::SequenceColumn
+                | Self::ExportSnapshot
         ) || self.is_about_settings()
             || self.is_about_clients()
     }
 
     fn is_about_settings(self) -> bool {
-        matches!(self, Self::Setting | Self::SetSetting)
+        matches!(self, Self::Setting | Self::SetSetting | Self::Schemas)
     }
 
     fn is_about_clients(self) -> bool {
@@ -235,11 +251,26 @@ impl CatalogFunction {
         }
         match (self, args) {
             // This is how Postgres shows that there is nothing.
-            (Self::RelationName | Self::TypeName | Self::SchemaName, [Value::Int(0)]) => {
-                text("-".into())
+            (
+                Self::RelationName | Self::TypeName | Self::SchemaName | Self::FunctionName,
+                [Value::Int(0)],
+            ) => text("-".into()),
+            (Self::FunctionName, [Value::Int(oid)]) => number(oid),
+            (Self::FunctionNamed, [Value::Text(name)]) => {
+                let message = || format!("function \"{name}\" does not exist");
+                let oid = oid_in(name);
+                let oid = oid.ok_or_else(|| SqlError::new(code::NO_FUNCTION, message()))?;
+                Ok(Value::Int(oid))
+            }
+            (Self::DefaultPrivileges, [Value::Text(kind), Value::Int(owner)]) => {
+                let owner = match system()?.users.get(owner) {
+                    Some(name) => quoted(name),
+                    None => owner.to_string(),
+                };
+                default_privileges(kind, &owner)
             }
             (Self::RelationName, [Value::Int(oid)]) => match system()?.relations.get(oid) {
-                Some(listed) => text(listed.shown_name()),
+                Some(listed) => text(system()?.shown_name(listed)),
                 None => number(oid),
             },
             (Self::Relation | Self::RelationOrNull, [Value::Text(name)]) => {
@@ -291,7 +322,11 @@ impl CatalogFunction {
             }
             (Self::IsVisible, [Value::Int(oid)]) => {
                 let listed = system()?.relations.get(oid);
-                Ok(listed.map_or(Value::Null, |l| Value::Bool(l.is_visible())))
+                let is_visible = |l| system().map(|system| system.is_visible(l));
+                Ok(match listed {
+                    Some(listed) => Value::Bool(is_visible(listed)?),
+                    None => Value::Null,
+                })
             }
             (Self::IndexDefinition, [Value::Int(oid), rest @ ..]) => {
                 let Some(index) = system()?.index(*oid) else {
@@ -303,7 +338,7 @@ impl CatalogFunction {
                 };
                 if column == 0 {
                     let is_pretty = matches!(rest, [_, Value::Bool(true)]);
-                    return text(index.definition(!is_pretty));
+                    return text(index.definition(!is_pretty || system()?.with_schemas));
                 }
                 let column = index.columns.get(column - 1);
                 text(column.map_or(String::new(), |c| names_of(&index.table, &[*c])))
@@ -315,7 +350,7 @@ impl CatalogFunction {
                 }
             }
             (Self::ViewDefinition, [Value::Int(oid), ..]) => match system()?.relations.get(oid) {
-                Some(Listed::View(view)) => text(definition(view)),
+                Some(Listed::View(view)) => text(system()?.definition(view)),
                 _ => Ok(Value::Null),
             },
             (Self::Comment, [Value::Int(oid), kind @ ..]) => {
@@ -399,28 +434,29 @@ impl CatalogFunction {
     }
 }
 
-impl Listed {
+impl System {
     /// Whether it is found without its schema.
-    fn is_visible(&self) -> bool {
-        [PUBLIC, PG_CATALOG].contains(&self.schema())
+    fn is_visible(&self, listed: &Listed) -> bool {
+        match listed.schema() {
+            PUBLIC => !self.with_schemas,
+            schema => schema == PG_CATALOG,
+        }
     }
 
     /// The name as Postgres shows it, with the schema if it is needed.
-    fn shown_name(&self) -> String {
-        let name = quoted(self.name());
-        match self.is_visible() {
+    fn shown_name(&self, listed: &Listed) -> String {
+        let name = quoted(listed.name());
+        match self.is_visible(listed) {
             true => name,
-            false => format!("{}.{name}", super::schema_name(self.schema())),
+            false => format!("{}.{name}", super::schema_name(listed.schema())),
         }
     }
-}
 
-impl System {
     /// How a type is written in SQL.
     fn type_title(&self, oid: i64) -> Option<String> {
         let made = || {
             let ty = self.types.with_oid(u32::try_from(oid).ok()?)?;
-            Some(ty.name().into())
+            Some(format!("{}{}", self.prefix(), ty.name()))
         };
         type_title(oid).or_else(made)
     }
@@ -471,7 +507,7 @@ impl System {
         let oid = oid.ok_or_else(|| SqlError::no_table(table))?;
         let columns = match self.relations.get(&oid) {
             Some(Listed::Table(table)) => &table.columns,
-            Some(Listed::Schema(table)) => &table.columns,
+            Some(Listed::Schema(table)) => table.shown_columns(),
             _ => {
                 let message = format!("\"{table}\" is not a table");
                 return Err(SqlError::new(code::WRONG_OBJECT, message));
@@ -510,7 +546,11 @@ impl System {
                 None => String::new(),
             },
             Constraint::Check(_, check) => {
-                format!("CHECK ({}){}", check.sql, end(check.is_valid))
+                format!(
+                    "CHECK ({}){}",
+                    self.expression(&check.sql),
+                    end(check.is_valid)
+                )
             }
             Constraint::Reference(table, reference) => {
                 let key = self.table(&reference.table);
@@ -524,8 +564,9 @@ impl System {
                     .filter_map(|(event, action)| Some(format!(" ON {event} {}", action.sql()?)));
                 let actions: String = actions.collect();
                 format!(
-                    "FOREIGN KEY ({}) REFERENCES {}({}){actions}{}{}",
+                    "FOREIGN KEY ({}) REFERENCES {}{}({}){actions}{}{}",
                     names_of(table, &reference.columns),
+                    self.prefix(),
                     quoted(&reference.table),
                     key.unwrap_or_default(),
                     reference.deferral.sql(),
@@ -614,6 +655,32 @@ impl System {
             Value::Null
         })
     }
+}
+
+/// Who may do what with a new object of this kind, as in `pg_class.relacl`. Each letter is a privilege.
+fn default_privileges(kind: &str, owner: &str) -> Result<Value, SqlError> {
+    let (everybody, own) = match kind {
+        "c" => return Ok(Value::Array(Vec::new().into())),
+        "r" => ("", "arwdDxt"),
+        "s" => ("", "rwU"),
+        "d" => ("Tc", "CTc"),
+        "f" => ("X", "X"),
+        "l" | "T" => ("U", "U"),
+        "L" => ("", "rw"),
+        "n" => ("", "UC"),
+        "t" => ("", "C"),
+        "F" | "S" => ("", "U"),
+        "p" => ("", "sA"),
+        _ => {
+            let message = format!("unrecognized object type abbreviation: {kind}");
+            return Err(SqlError::new("XX000", message));
+        }
+    };
+    let everybody = (!everybody.is_empty()).then(|| format!("={everybody}/{owner}"));
+    let all = everybody
+        .into_iter()
+        .chain([format!("{owner}={own}/{owner}")]);
+    Ok(Value::Array(all.map(Value::Text).collect()))
 }
 
 /// An oid that is written where a name could be.

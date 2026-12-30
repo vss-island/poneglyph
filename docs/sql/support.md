@@ -18,7 +18,7 @@ into the box to search this page.
 | Materialized and temporary views | No | |
 | Triggers, functions, procedures, `DO` | No | |
 | `GENERATED … AS IDENTITY`, `serial`, `bigserial` | Mostly | Only in `CREATE TABLE`, or for a column that exists. See [Numbered ids](types.md#numbered-ids) |
-| `CREATE SEQUENCE`, `ALTER SEQUENCE`, `DEFAULT nextval(…)` | Yes | Also `nextval`, `currval`, `lastval` and `setval`. `SELECT` can't read a sequence, but `pg_sequences` shows it. See [Sequences](types.md#sequences) |
+| `CREATE SEQUENCE`, `ALTER SEQUENCE`, `DEFAULT nextval(…)` | Yes | Also `nextval`, `currval`, `lastval` and `setval`. `SELECT last_value FROM numbers` and `pg_sequences` show it. See [Sequences](types.md#sequences) |
 | `COMMENT ON` | Mostly | For tables, columns, constraints, indexes, views, sequences and types |
 | `… OWNER TO` | Partly | Only checks that there is such a user, because nobody owns anything |
 | Dumps of `pg_dump` | Mostly | See [Move from Postgres](../guides/from-postgres.md) |
@@ -51,11 +51,12 @@ into the box to search this page.
 | `UNIQUE` | Mostly | No `NULLS NOT DISTINCT` or `DEFERRABLE` |
 | `REFERENCES`, `FOREIGN KEY` | Mostly | To a primary key or `UNIQUE` columns, also `DEFERRABLE` and with `ON DELETE CASCADE` and the like. See [Constraints](constraints.md) |
 | `EXCLUDE` constraints | No | |
-| `BEGIN`, `COMMIT`, `ROLLBACK` | Yes | `READ COMMITTED` and `READ ONLY` |
-| `REPEATABLE READ`, `SERIALIZABLE` | No | Read with `FOR UPDATE` what has to stay the same |
+| `BEGIN`, `COMMIT`, `ROLLBACK` | Yes | Also `READ ONLY` |
+| `REPEATABLE READ` | Yes | See [Transactions](../guides/transactions.md#read-everything-as-of-one-time) |
+| `SERIALIZABLE` | No | Read with `FOR UPDATE` what has to stay the same |
 | `SAVEPOINT`, `ROLLBACK TO`, `RELEASE` | Yes | |
 | `SET CONSTRAINTS` | Yes | For [foreign keys that are `DEFERRABLE`](constraints.md#deferred-foreign-keys) |
-| `LOCK TABLE`, advisory locks | No | Nothing in Poneglyph waits for a lock |
+| `LOCK TABLE`, advisory locks | No | Nothing in Poneglyph waits for a lock. Only `IN ACCESS SHARE MODE` is accepted, for `pg_dump` |
 | `BACKUP TO` | Yes | Not in Postgres. See [Backups](../run/backups.md) |
 | `boolean`, `smallint`, `integer`, `bigint`, `numeric` | Yes | See [Data types](types.md) |
 | `real`, `double precision` | Yes | Only for what needn't be exact. See [Money](types.md#money) |

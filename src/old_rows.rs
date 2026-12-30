@@ -8,12 +8,63 @@
 //! None of this is on disk. Reads don't survive a restart either.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
+use crate::ledger::MEMORY;
 use crate::numbers::{RowPlace, TableNumber, Time};
 use crate::state::Row;
 use crate::store::Direction;
+use crate::store::cache::memory;
 use crate::types::{RowKey, RowRange};
+
+/// How much more of them there can be while somebody needs them, see [`Pin`].
+static PINNED: LazyLock<usize> = LazyLock::new(|| {
+    // An eighth of the memory at most, unless it is that much anyway.
+    let part = memory().map_or(MEMORY, |all| all / 8);
+    (part / MEMORY).clamp(1, 4)
+});
+
+/// The times that transactions of this process read as of, and how many do.
+static PINS: Mutex<BTreeMap<Time, usize>> = Mutex::new(BTreeMap::new());
+/// The first of them, or the largest number.
+static FIRST_PIN: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// A time that a transaction reads as of. As long as it is there, the shards of this process try to keep the rows that
+/// were there then.
+#[derive(Debug)]
+pub(crate) struct Pin(Time);
+
+impl Pin {
+    pub fn new(at: Time) -> Self {
+        Self::change(|pins| *pins.entry(at).or_default() += 1);
+        Self(at)
+    }
+
+    pub fn time(&self) -> Time {
+        self.0
+    }
+
+    fn change(change: impl FnOnce(&mut BTreeMap<Time, usize>)) {
+        let mut pins = PINS.lock().unwrap_or_else(PoisonError::into_inner);
+        change(&mut pins);
+        let first = pins.keys().next().map_or(u64::MAX, |at| at.get());
+        FIRST_PIN.store(first, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        Self::change(|pins| {
+            if let Some(count) = pins.get_mut(&self.0) {
+                *count -= 1;
+                if *count == 0 {
+                    pins.remove(&self.0);
+                }
+            }
+        });
+    }
+}
 
 pub(crate) struct OldRows {
     /// What each change replaced, by its posting time.
@@ -58,12 +109,22 @@ impl OldRows {
         self.size += size(key, &row);
         self.times.insert((in_store(key), at));
         self.changes.insert((at, key.clone()), row);
-        while self.size > self.max_size
+        while self.size > self.limit()
             && let Some(((at, key), row)) = self.changes.pop_first()
         {
             self.size -= size(&key, &row);
             self.times.remove(&(in_store(&key), at));
             self.forgotten = self.forgotten.max(at);
+        }
+    }
+
+    /// How much it keeps. The first change is needed if somebody reads as of a time before it.
+    fn limit(&self) -> usize {
+        let pinned = FIRST_PIN.load(Ordering::Relaxed);
+        let first = self.changes.first_key_value();
+        match first.is_some_and(|((at, _), _)| at.get() > pinned) {
+            true => self.max_size * *PINNED,
+            false => self.max_size,
         }
     }
 
@@ -272,8 +333,16 @@ mod tests {
         assert!(old.changes.len() == old.times.len() && (2..=5).contains(&old.changes.len()));
         assert!(old.reach_back_to(t(98)) && !old.reach_back_to(t(90)));
         assert_eq!(old.row_at(&key(1, 1), t(98)), Some(&row(98)));
+        // Those that somebody needs can stay longer, except for older ones. Other tests can have pins too.
+        let pin = Pin::new(t(98));
+        for at in 100..104 {
+            old.add(&key(1, 1), row(at - 1), t(at));
+        }
+        assert!(old.reach_back_to(t(98)) && !old.reach_back_to(t(90)));
+        assert_eq!(old.row_at(&key(1, 1), t(98)), Some(&row(98)));
+        drop(pin);
         old.max_size = 0;
-        old.add(&key(1, 1), row(99), t(100));
-        assert!(old.changes.is_empty() && old.size == 0 && old.forgotten == t(100));
+        old.add(&key(1, 1), row(103), t(104));
+        assert!(old.changes.is_empty() && old.size == 0 && old.forgotten == t(104));
     }
 }

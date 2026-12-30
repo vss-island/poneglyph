@@ -106,6 +106,8 @@ struct Open {
     implicit: bool,
     failed: bool,
     read_only: bool,
+    /// Whether it has read or written rows, so that its isolation level is decided.
+    has_begun: bool,
     started_at: Value,
     writes: Writes,
     /// What each write is for, for error messages.
@@ -427,6 +429,7 @@ impl Open {
             implicit,
             failed: false,
             read_only: false,
+            has_begun: false,
             started_at: Value::from_time(now()),
             writes: Writes::default(),
             sources: Undo::default(),
@@ -975,7 +978,10 @@ impl Session {
             let result = match newer {
                 Ok(newer) => {
                     let plan = newer.as_deref().unwrap_or(plan);
-                    self.run_plan(plan, params).await
+                    match self.begin_to_read(plan) {
+                        Ok(()) => self.run_plan(plan, params).await,
+                        Err(e) => Err(e),
+                    }
                 }
                 Err(e) => Err(e),
             };
@@ -1096,14 +1102,17 @@ impl Session {
         let failed = self.status() == Status::Failed;
         let is_read_only = self.transaction.as_ref().is_some_and(|open| open.read_only);
         self.numbers.set_read_only(is_read_only);
+        let as_of = self.transaction.as_ref().and_then(|t| t.own.as_of.clone());
+        self.numbers.set_as_of(as_of);
         match plan {
-            Plan::Begin { read_only } => {
+            Plan::Begin(modes) => {
                 // Like Postgres, BEGIN in a transaction does nothing.
                 let open = self
                     .transaction
                     .get_or_insert_with(|| Open::new(false, &self.numbers));
                 open.implicit = false;
-                open.read_only |= read_only;
+                open.read_only |= modes.read_only == Some(true);
+                self.set_isolation(modes)?;
                 Ok(Outcome::Done("BEGIN"))
             }
             Plan::Rollback => {
@@ -1148,6 +1157,13 @@ impl Session {
                 self.set(&SetChange::All, false)?;
                 Ok(Outcome::Done("DISCARD ALL"))
             }
+            Plan::LockTable => {
+                if self.transaction.is_none() {
+                    let message = "LOCK TABLE can only be used in transaction blocks";
+                    return Err(SqlError::new("25P01", message));
+                }
+                Ok(Outcome::Done("LOCK TABLE"))
+            }
             Plan::Vacuum => {
                 if self.transaction.is_some() {
                     let message = "VACUUM cannot run inside a transaction block";
@@ -1166,13 +1182,18 @@ impl Session {
             Plan::Explain(explain) => self.explain(explain, params).await,
             Plan::CopyTo(copy) => self.copy_to(copy).await,
             Plan::CopyFrom(copy) => self.start_copy(copy),
-            Plan::SetTransaction { read_only } => {
-                if let (Some(open), Some(read_only)) = (&mut self.transaction, read_only) {
+            Plan::SetSnapshot(time) => {
+                self.read_as_of(*time)?;
+                Ok(Outcome::Done("SET"))
+            }
+            Plan::SetTransaction(modes) => {
+                self.set_isolation(modes)?;
+                if let (Some(open), Some(read_only)) = (&mut self.transaction, modes.read_only) {
                     if open.read_only && !read_only {
                         let message = "a read-only transaction can't be made read-write";
                         return Err(SqlError::new(code::ACTIVE_TRANSACTION, message));
                     }
-                    open.read_only = *read_only;
+                    open.read_only = read_only;
                 }
                 Ok(Outcome::Done("SET"))
             }
