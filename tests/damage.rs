@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use common::book::{Balances, Book, Paid, Transfer, id};
-use common::{LITTLE_MEMORY, OnPanic, Rng, copy_dir, for_seeds, scale};
+use common::{LITTLE_MEMORY, OnPanic, Rng, copy_dir, for_all, for_seeds, scale};
 use poneglyph::*;
 use tempfile::TempDir;
 
@@ -164,28 +164,32 @@ fn places(file: &Path, bytes: &[u8], step: usize, rng: &mut Rng) -> Vec<usize> {
 fn every_damaged_byte_is_noticed() {
     let ledger = Damaged::new();
     let mut rng = Rng(common::first_seed());
-    let mut tried = 0;
+    let mut cases = Vec::new();
     for file in ledger.files() {
         let original = fs::read(ledger.original.path().join(&file)).unwrap();
         // Every byte would take a while, so the usual run tries some.
         let step = (5 / scale() as usize).max(1);
         for at in places(&file, &original, step, &mut rng) {
-            let mut bytes = original.clone();
-            bytes[at] ^= match rng.below(3) {
+            let change = match rng.below(3) {
                 0 => 1 << rng.below(8),
                 1 => 0xff,
                 _ => 1 + rng.below(255) as u8,
             };
-            let _note = OnPanic(format!("{} at byte {at}", file.display()));
-            match ledger.read_with(&file, &bytes) {
-                Err(_) => {}
-                Ok(found) if is_end_of_log(&file, &original, at) => ledger.check_no_lies(&found),
-                Ok(found) => assert_eq!(found, ledger.contents),
-            }
-            tried += 1;
+            cases.push((file.clone(), at, change));
         }
     }
-    assert!(tried > 500, "only {tried} bytes");
+    assert!(cases.len() > 500, "only {} bytes", cases.len());
+    for_all(&cases, |(file, at, change)| {
+        let original = fs::read(ledger.original.path().join(file)).unwrap();
+        let mut bytes = original.clone();
+        bytes[*at] ^= change;
+        let _note = OnPanic(format!("{} at byte {at}", file.display()));
+        match ledger.read_with(file, &bytes) {
+            Err(_) => {}
+            Ok(found) if is_end_of_log(file, &original, *at) => ledger.check_no_lies(&found),
+            Ok(found) => assert_eq!(found, ledger.contents),
+        }
+    });
 }
 
 /// A file that ends early, or goes on after its end.
@@ -193,15 +197,12 @@ fn every_damaged_byte_is_noticed() {
 fn files_of_any_length_are_safe() {
     let ledger = Damaged::new();
     let mut rng = Rng(common::first_seed());
+    let mut cases = Vec::new();
     for file in ledger.files() {
         let original = fs::read(ledger.original.path().join(&file)).unwrap();
         let step = (17 / scale() as usize).max(1);
         for len in places(&file, &original, step, &mut rng) {
-            let _note = OnPanic(format!("{} with {len} bytes", file.display()));
-            // A log that was cut at the end of a frame looks as if it had never been longer.
-            if let Ok(found) = ledger.read_with(&file, &original[..len]) {
-                ledger.check_no_lies(&found);
-            }
+            cases.push((file.clone(), len));
         }
         for extra in [&[0][..], &[0xff; 100], &[0; 5_000], b"PGFR", &original] {
             let _note = OnPanic(format!("{} with {} more", file.display(), extra.len()));
@@ -211,6 +212,14 @@ fn files_of_any_length_are_safe() {
             }
         }
     }
+    for_all(&cases, |(file, len)| {
+        let original = fs::read(ledger.original.path().join(file)).unwrap();
+        let _note = OnPanic(format!("{} with {len} bytes", file.display()));
+        // A log that was cut at the end of a frame looks as if it had never been longer.
+        if let Ok(found) = ledger.read_with(file, &original[..*len]) {
+            ledger.check_no_lies(&found);
+        }
+    });
 }
 
 /// Parts of files that were written to the wrong place, twice or not at all.
