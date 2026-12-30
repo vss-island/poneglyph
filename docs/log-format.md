@@ -179,7 +179,7 @@ of the key decide it. If that is a single UUID, the place is its last two bytes,
 random in a UUIDv7. The first ones are a timestamp. Otherwise it is the lowest 16 bits of the checksum of these columns, in the form that they have in
 a key. This rule can't change once a table exists.
 
-A definition holds these values: 2, 3, 4, 7 or 8 (its version), the number of columns, the columns, the number of
+A definition holds these values: 2, 3, 4, 7, 8 or 10 (its version), the number of columns, the columns, the number of
 columns in the primary key, their positions from 0, the number of columns that decide the place, and their
 positions. A column is:
 
@@ -213,6 +213,10 @@ rows can lack it, and the value that it has in those, or null. A column that was
 Version 8 is for tables with a constraint that the old rows may break, because nobody has checked them yet. New rows have to meet
 it. It has all that version 7 has, and then a boolean for each column, for each check and for each foreign key, which is true
 if it is such a constraint. For a column, that is its "not null". Once all are checked, the table gets one of the other versions again.
+
+Version 10 is for tables with a foreign key that is `DEFERRABLE`. It has all that version 8 has, and then a number for each
+foreign key: 0 if it isn't deferrable, 1 if it is, and 2 if it is `INITIALLY DEFERRED`. Older versions of Poneglyph can't open a
+database with such a table.
 
 A definition with version 1 is from before there were sorted keys. It ends after the primary key. The keys of
 such a table hold values in the form of the first table above, where numerics have no zeros at the end. The

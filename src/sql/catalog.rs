@@ -266,6 +266,31 @@ pub(crate) struct Reference {
     pub table: String,
     /// See [`Check::is_valid`].
     pub is_valid: bool,
+    pub deferral: Deferral,
+}
+
+/// When a foreign key has to hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Deferral {
+    /// After each statement.
+    Never,
+    /// The same, unless the transaction says `SET CONSTRAINTS … DEFERRED`.
+    Possible,
+    /// Only at the commit, unless the transaction says `SET CONSTRAINTS … IMMEDIATE`.
+    Initially,
+}
+
+impl Deferral {
+    const ALL: [Self; 3] = [Self::Never, Self::Possible, Self::Initially];
+
+    /// What a definition says about it.
+    pub fn sql(self) -> &'static str {
+        match self {
+            Self::Never => "",
+            Self::Possible => " DEFERRABLE",
+            Self::Initially => " DEFERRABLE INITIALLY DEFERRED",
+        }
+    }
 }
 
 /// A condition that the rows of a table meet. The result depends on nothing but the row.
@@ -618,7 +643,9 @@ impl Table {
         let has_unchecked = self.columns.iter().any(|c| c.may_have_nulls)
             || self.checks.iter().any(|check| !check.is_valid)
             || self.references.iter().any(|r| !r.is_valid);
+        let is_deferrable = |r: &Reference| r.deferral != Deferral::Never;
         let version = match &self.placed_by {
+            Some(_) if self.references.iter().any(is_deferrable) => 10,
             Some(_) if has_unchecked => 8,
             Some(_) if self.columns.iter().any(|c| c.missing.is_some()) => 7,
             None => 1, // Nobody makes such tables any more, so they have none of the rest.
@@ -682,12 +709,17 @@ impl Table {
                 put(column.missing.clone().unwrap_or(Value::Null));
             }
         }
-        if version == 8 {
+        if version >= 8 {
             let columns = self.columns.iter().map(|c| c.may_have_nulls);
             let checks = self.checks.iter().map(|check| !check.is_valid);
             let references = self.references.iter().map(|r| !r.is_valid);
             for is_unchecked in columns.chain(checks).chain(references) {
                 put(Value::Bool(is_unchecked));
+            }
+        }
+        if version >= 10 {
+            for reference in &self.references {
+                put(Value::Int(reference.deferral as i64));
             }
         }
         out.into()
@@ -702,7 +734,7 @@ impl Table {
             }
         }
         let version = int(input)?;
-        if !matches!(version, 1..=4 | 7 | 8) {
+        if !matches!(version, 1..=4 | 7 | 8 | 10) {
             return None;
         }
         let mut columns = Vec::new();
@@ -776,6 +808,7 @@ impl Table {
                     columns,
                     table,
                     is_valid: true,
+                    deferral: Deferral::Never,
                 });
             }
         }
@@ -787,7 +820,7 @@ impl Table {
             }
         }
         let mut are_checks_valid = vec![true; checks.len()];
-        if version == 8 {
+        if version >= 8 {
             let columns = columns.iter_mut().map(|c| &mut c.may_have_nulls);
             for may_have_nulls in columns {
                 *may_have_nulls = Value::load(input)? == Value::Bool(true);
@@ -795,6 +828,12 @@ impl Table {
             let references = references.iter_mut().map(|r| &mut r.is_valid);
             for is_valid in are_checks_valid.iter_mut().chain(references) {
                 *is_valid = Value::load(input)? != Value::Bool(true);
+            }
+        }
+        if version >= 10 {
+            for reference in &mut references {
+                let deferral = usize::try_from(int(input)?).ok()?;
+                reference.deferral = *Deferral::ALL.get(deferral)?;
             }
         }
         let valid = input.is_empty()
@@ -1259,12 +1298,18 @@ mod tests {
         }
         // With foreign keys, also without checks.
         let mut other = table.clone();
-        for name in ["a", "b"] {
+        for (name, deferral) in [
+            ("a", Deferral::Never),
+            ("b", Deferral::Never),
+            ("c", Deferral::Possible),
+            ("d", Deferral::Initially),
+        ] {
             other.references.push(Reference {
                 name: name.into(),
                 columns: vec![1, 0],
                 table: "customers".into(),
                 is_valid: name == "a",
+                deferral,
             });
             let bytes = other.encode();
             assert_eq!(decode(&bytes), Some(other.clone()));

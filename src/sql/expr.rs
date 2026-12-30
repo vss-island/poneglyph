@@ -11,7 +11,7 @@ use uuid::Uuid;
 use super::catalog::Limit;
 use super::error::{SqlError, code};
 use super::pattern;
-use super::plan::{no_setting, setting};
+use super::plan::{check_setting, no_setting, setting};
 use super::select::subquery::{Answer, Answers, ValueSet};
 use super::system::{CatalogFunction, Known, System};
 use super::value::{MAX_SCALE, Type, Value, check_numeric, date, integer};
@@ -138,6 +138,8 @@ pub(crate) enum Function {
     Fit(Limit),
     /// `current_setting`
     Setting,
+    /// `set_config`. Like `SET`, it only takes values that change nothing.
+    SetSetting,
     /// `json_build_object`, whose result is a text here.
     JsonObject,
     /// The item of an array with this number.
@@ -780,6 +782,8 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
             args.pop();
         }
         (Function::JsonObject, parts) => return json_object(parts),
+        // Whether it is only for the transaction, which a null means it isn't.
+        (Function::SetSetting, [_, _, is_local @ Value::Null]) => *is_local = Value::Bool(false),
         _ => {}
     }
     if args.iter().any(Value::is_null) {
@@ -826,6 +830,17 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
                 None if rest == [Value::Bool(true)] => Value::Null,
                 None => return Err(no_setting(&name)),
             }
+        }
+        (Function::SetSetting, [Value::Text(name), Value::Text(value), _]) => {
+            let name = name.to_lowercase();
+            check_setting(&name, value)?;
+            // The others keep nothing, and show what they always are.
+            Value::Text(match (name.as_str(), setting(&name)) {
+                ("application_name" | "extra_float_digits" | "search_path", _) | (_, None) => {
+                    value.clone()
+                }
+                (_, Some(known)) => known.into(),
+            })
         }
         (Function::Fit(limit), [value]) => limit.fit(value.clone())?,
         (Function::Cardinality, [Value::Array(items)]) => Value::Int(items.len() as i64),

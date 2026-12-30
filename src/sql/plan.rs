@@ -23,7 +23,7 @@ pub(crate) use operation::{Operation, OperationKind};
 pub(crate) use parse::{backup, parse};
 use query::{Untyped, plan_for_update, plan_query};
 pub(crate) use reference::NewReference;
-pub(super) use settings::{no_setting, setting};
+pub(super) use settings::{check_setting, no_setting, setting};
 use settings::{plan_set, transaction_modes};
 pub(super) use subquery::plan_subquery;
 pub(crate) use subquery::{Derived, Subquery, SubqueryKind};
@@ -88,6 +88,11 @@ pub(crate) enum Plan {
     Accepted(&'static str),
     SetTransaction {
         read_only: Option<bool>,
+    },
+    /// `SET CONSTRAINTS`. No names mean `ALL`.
+    SetConstraints {
+        names: Vec<String>,
+        is_deferred: bool,
     },
     Show {
         name: String,

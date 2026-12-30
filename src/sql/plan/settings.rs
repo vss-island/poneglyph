@@ -5,7 +5,8 @@ use sqlparser::ast::{
 };
 
 use super::Plan;
-use crate::sql::bind::split_name;
+use super::parse::CONSTRAINTS;
+use crate::sql::bind::{name_of, split_name};
 use crate::sql::error::{SqlError, code};
 
 /// Settings with their only value, except for those that just describe the client.
@@ -77,6 +78,9 @@ pub(super) fn plan_set(set: &ast::Set) -> Result<Plan, SqlError> {
         }
         _ => return Err(SqlError::unsupported(set)),
     };
+    if name == CONSTRAINTS {
+        return plan_constraints(values);
+    }
     let values: Vec<String> = values
         .iter()
         .map(|v| match v {
@@ -84,11 +88,17 @@ pub(super) fn plan_set(set: &ast::Set) -> Result<Plan, SqlError> {
             v => v.to_string(),
         })
         .collect();
-    let value = values.join(", ").to_lowercase();
-    let known = setting(&name)
-        .ok_or_else(|| no_setting(&name))?
+    check_setting(&name, &values.join(", "))?;
+    Ok(Plan::Accepted("SET"))
+}
+
+/// Whether a setting can have a value, which is one that changes nothing.
+pub(crate) fn check_setting(name: &str, value: &str) -> Result<(), SqlError> {
+    let value = value.to_lowercase();
+    let known = setting(name)
+        .ok_or_else(|| no_setting(name))?
         .to_lowercase();
-    let accepted = match name.as_str() {
+    let accepted = match name {
         // These say something about the client, or can't change any result.
         "application_name" | "extra_float_digits" => true,
         // Names without a schema are only looked for in `public`.
@@ -105,10 +115,35 @@ pub(super) fn plan_set(set: &ast::Set) -> Result<Plan, SqlError> {
         _ => value == known || value == "default",
     };
     if !accepted {
-        let message = format!("{name} can only be {}", setting(&name).unwrap_or_default());
+        let message = format!("{name} can only be {}", setting(name).unwrap_or_default());
         return Err(SqlError::new(code::UNSUPPORTED, message));
     }
-    Ok(Plan::Accepted("SET"))
+    Ok(())
+}
+
+/// `SET CONSTRAINTS`, see [`CONSTRAINTS`].
+fn plan_constraints(values: &[Ast]) -> Result<Plan, SqlError> {
+    let wrong = || {
+        SqlError::new(
+            code::SYNTAX,
+            "SET CONSTRAINTS needs ALL or names of constraints",
+        )
+    };
+    let [Ast::Value(mode), names @ ..] = values else {
+        return Err(wrong());
+    };
+    let names = names.iter().map(|name| match name {
+        Ast::Identifier(name) => Ok(name_of(name)),
+        Ast::CompoundIdentifier(parts) => match &parts[..] {
+            [schema, name] if name_of(schema) == "public" => Ok(name_of(name)),
+            _ => Err(SqlError::unsupported("a schema other than public")),
+        },
+        _ => Err(wrong()),
+    });
+    Ok(Plan::SetConstraints {
+        names: names.collect::<Result<_, _>>()?,
+        is_deferred: mode.value == ast::Value::Boolean(true),
+    })
 }
 
 /// Checks the modes of a transaction. Returns whether it is read-only, if they say so.

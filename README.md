@@ -216,7 +216,7 @@ it changed one. An `UPDATE` without the condition isn't enough, because it reads
 | Operators for arrays and patterns | `= ANY`, `<> ALL` and the like with an array or a subquery, `ARRAY[…]`, `ARRAY(SELECT …)`, `[1]`, `\|\|`, `LIKE` and `ILIKE` with `ESCAPE`, `~`, `~*`, `!~`, `!~*` |
 | Aggregate functions | `count`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or`, `every`, `array_agg` and `string_agg` with `ORDER BY`, each also with `DISTINCT` and `FILTER` |
 | Window functions | `row_number`, `rank`, `dense_rank`, `ntile`, `lag`, `lead`, `first_value`, `last_value`, `nth_value`, and the aggregate functions with `OVER` |
-| Other functions | `uuidv7`, `uuidv7_beside`, `gen_random_uuid`, `now`, `current_date`, `coalesce`, `abs`, `lower`, `upper`, `length`, `cardinality`, `array_length`, `array_lower`, `array_upper`, `array_to_string`, `json_build_object` with a `text` as its result, `current_setting` |
+| Other functions | `uuidv7`, `uuidv7_beside`, `gen_random_uuid`, `now`, `current_date`, `coalesce`, `abs`, `lower`, `upper`, `length`, `cardinality`, `array_length`, `array_lower`, `array_upper`, `array_to_string`, `json_build_object` with a `text` as its result, `current_setting`, `set_config` |
 | Functions that return rows | `unnest`, also of several arrays, `generate_series` of numbers and `generate_subscripts`, in `FROM`, with `WITH ORDINALITY`, or next to other columns in the output |
 
 The primary key and the indexes decide how fast a table can be searched. That of `entries` above begins with the account and the
@@ -244,6 +244,8 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
     that it finds. If that is most of the table, it is slower than without an index.
   - Many transactions can't add to a row at once if the column that they change is in an index. So don't index a
     balance.
+  - An index always has the order of the bytes. So `varchar_pattern_ops` and `text_pattern_ops` are accepted and change
+    nothing.
   - `CREATE UNIQUE INDEX` doesn't exist, see `UNIQUE` below. Indexes with `WHERE`, `INCLUDE`, `DESC` or expressions don't
     exist.
 - **`PARTITION BY HASH (…)`** after the columns chooses others from the primary key to decide the shard. Use it
@@ -287,8 +289,11 @@ SELECT amount FROM entries WHERE account = $1 ORDER BY effective_at DESC LIMIT 1
     `INSERT … ON CONFLICT DO NOTHING` needs it also for a row that is skipped.
   - A `DELETE` fails at once if there are rows that refer to one of its rows. To find them, it reads the whole
     other table, unless the foreign key is at the start of its primary key or of an index.
-  - `ON DELETE CASCADE`, `SET NULL` and `SET DEFAULT` don't exist, and neither does `DEFERRABLE`. Delete the other rows
-    first, which can be in the same transaction.
+  - With `DEFERRABLE INITIALLY DEFERRED`, a `DELETE` and a savepoint don't look at the foreign key either, so the statements
+    of a transaction can come in any order. The `COMMIT` checks everything. `SET CONSTRAINTS` changes this for the rest of the
+    transaction, and `SET CONSTRAINTS ALL IMMEDIATE` also checks at once what has waited.
+  - `ON DELETE CASCADE`, `SET NULL` and `SET DEFAULT` don't exist. Delete the other rows first, or last if the foreign key is
+    deferred. That can be in the same transaction.
 - **`DROP TABLE`** and `DROP INDEX` happen on all shards at the same moment, and wait for nobody.
   - A transaction that has changed the table and isn't done yet fails at the `COMMIT` with the error 40001. In Postgres,
     the `DROP TABLE` would have waited for it.
