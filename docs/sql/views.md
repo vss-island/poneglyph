@@ -37,7 +37,8 @@ DROP VIEW account_balances;
 ```
 
 With several machines, this gives the tables of the view a new version, like `ALTER TABLE`. So a transaction that is changing them at that
-moment fails with the error 40001 and has to run again.
+moment fails with the error 40001 and has to run again. And after a transaction has replaced, renamed or dropped a view that was there
+before, it can't use the view's tables any more. Commit first.
 
 ## When the tables change
 

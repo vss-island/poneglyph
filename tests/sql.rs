@@ -921,6 +921,18 @@ async fn huge_expressions_do_not_stop_the_server() {
             assert_eq!(text(&client, &sql).await.unwrap(), "t", "{sql}");
         }
     }
+    // Each item is set in the array that the one before leaves.
+    client
+        .batch_execute("ALTER TABLE deep ADD items int[]")
+        .await
+        .unwrap();
+    let set = |count: usize| {
+        let items: Vec<_> = (1..=count).map(|n| format!("items[{n}] = {n}")).collect();
+        let items = items.join(", ");
+        format!("UPDATE deep SET {items} RETURNING cardinality(items)")
+    };
+    assert_eq!(text(&client, &set(1_000)).await.unwrap(), "1000");
+    assert_eq!(failure(&client, &set(50_000)).await.0, "54001");
     let not_null = format!("SELECT a{} FROM deep", " NOTNULL".repeat(1_980));
     assert_eq!(text(&client, &not_null).await.unwrap(), "t");
     // Each pair of parentheses is short enough, but not all of them together.

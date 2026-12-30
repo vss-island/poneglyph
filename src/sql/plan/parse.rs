@@ -382,11 +382,14 @@ fn with_sequences(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
 pub(super) const PUT: &str = "\0put";
 
 /// Makes something out of each item after `SET` that the parser knows, see [`PUT`].
-fn with_items(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+fn with_items(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let is = |token: &TokenWithSpan, word: Keyword| matches!(&token.token, Token::Word(w) if w.quote_style.is_none() && w.keyword == word);
     if !tokens.iter().any(|t| t.token == Token::LBracket) {
         return tokens;
     }
+    let mut result = Vec::with_capacity(tokens.len());
+    // How many of the tokens are in the result already.
+    let mut done = 0;
     let mut start = 0;
     while start < tokens.len() {
         start += 1;
@@ -431,20 +434,20 @@ fn with_items(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
                     keyword: Keyword::NoKeyword,
                 };
                 let wrap = |token| TokenWithSpan::new(token, tokens[name].span);
-                let mut new = vec![tokens[name].clone(), tokens[equals].clone()];
-                new.extend([Token::Word(put), Token::LParen].map(wrap));
-                new.extend_from_slice(&tokens[equals + 1..end]);
-                new.push(wrap(Token::Comma));
-                new.extend_from_slice(&tokens[name..equals]);
-                new.push(wrap(Token::RParen));
-                let len = new.len();
-                tokens.splice(name..end, new);
-                end = name + len;
+                result.extend_from_slice(&tokens[done..=name]);
+                result.push(tokens[equals].clone());
+                result.extend([Token::Word(put), Token::LParen].map(wrap));
+                result.extend_from_slice(&tokens[equals + 1..end]);
+                result.push(wrap(Token::Comma));
+                result.extend_from_slice(&tokens[name..equals]);
+                result.push(wrap(Token::RParen));
+                done = end;
             }
             start = end + 1;
         }
     }
-    tokens
+    result.extend_from_slice(&tokens[done..]);
+    result
 }
 
 /// Makes `ALTER TABLE … RENAME TO` out of each `ALTER VIEW … RENAME TO`, which the parser doesn't know. In Postgres, the

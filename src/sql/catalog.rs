@@ -409,9 +409,9 @@ pub(crate) struct Column {
     pub missing: Option<Value>,
 }
 
-/// Comes before the position of a column that is named by it. No other name can have such a character.
 /// What a stored definition adds to the type of the items for an array of them.
 const ARRAYS: i64 = 100;
+/// Comes before the position of a column that is named by it. No other name can have such a character.
 const POSITION: &str = "\0#";
 /// The name of all dropped columns. No other name can have such a character.
 pub(super) const DROPPED: &str = "\0dropped";

@@ -1,7 +1,7 @@
 //! INSERT, UPDATE and DELETE.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use sqlparser::ast::{self, Expr as Ast, SelectItem, SetExpr, Statement as Sql};
@@ -271,6 +271,9 @@ fn put_into_item(value: &Ast) -> Option<(&Ast, &[ast::AccessExpr])> {
     }
 }
 
+/// How many items of one column a statement can set. Each is a part around the one before, which takes stack space.
+const MAX_ITEMS: usize = 1_000;
+
 /// Resolves what comes after `SET`. The columns of the table begin with the one of this number.
 fn bind_assignments(
     binder: &mut Binder,
@@ -280,7 +283,7 @@ fn bind_assignments(
 ) -> Result<Vec<(usize, Expr)>, SqlError> {
     let mut set: Vec<(usize, Expr)> = Vec::new();
     // Those of which only items are set, which can be several.
-    let mut with_items = HashSet::new();
+    let mut with_items: HashMap<usize, usize> = HashMap::new();
     for assignment in assignments {
         let targets = match &assignment.target {
             ast::AssignmentTarget::ColumnName(column) => std::slice::from_ref(column),
@@ -299,12 +302,21 @@ fn bind_assignments(
                 && let Some((value, items)) = put_into_item(e)
             {
                 let known = set.iter().position(|(target, _)| *target == index);
-                if known.is_none() || with_items.contains(&index) {
+                if known.is_none() || with_items.contains_key(&index) {
                     if is_default(value) {
                         let message = "cannot set an array element to DEFAULT";
                         return Err(SqlError::new(code::UNSUPPORTED, message));
                     }
-                    with_items.insert(index);
+                    let count = with_items.entry(index).or_default();
+                    *count += 1;
+                    if *count > MAX_ITEMS {
+                        let message = format!(
+                            "an UPDATE sets more than {MAX_ITEMS} items of the column \"{}\"",
+                            column.name
+                        );
+                        return Err(SqlError::new(code::TOO_COMPLEX, message)
+                            .hint("Set a slice such as a[1:2000], or the whole column."));
+                    }
                     let place = known.unwrap_or(set.len());
                     if known.is_none() {
                         set.push((index, Expr::Column(first + index)));

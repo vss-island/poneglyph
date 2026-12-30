@@ -360,7 +360,6 @@ fn nothing_works_before_signing_in() {
     });
 }
 
-/// The salt that the server gives to a client who says that it is `ann`.
 /// Somebody without a password can't fill the server's memory.
 #[test]
 fn a_long_message_before_signing_in_ends_the_connection() {
@@ -391,6 +390,7 @@ fn a_long_message_before_signing_in_ends_the_connection() {
     });
 }
 
+/// The salt that the server gives to a client who says that it is `ann`.
 fn salt(server: &Server) -> String {
     let data = b"SCRAM-SHA-256\0\0\0\0\x12n,,n=,r=abcdefghij";
     let (_, text) = answer(server, &[message(b'p', data), message(b'S', b"")]);
