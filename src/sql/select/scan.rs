@@ -130,6 +130,8 @@ pub(crate) struct Running {
     scan: Arc<Scan>,
     /// Not there before the first step, and after the last one.
     pub(super) part: Option<Part<Arc<Select>>>,
+    /// Whether it has begun to read this shard.
+    has_begun: bool,
     /// The access that is being read, and how far.
     access: usize,
     seen: Seen,
@@ -137,8 +139,10 @@ pub(crate) struct Running {
     without_index: bool,
     /// Whether the values of an entry were cut off, so that the order of the entries says nothing.
     is_cut: bool,
-    /// Set if the entries of the index say all that is needed of their rows.
-    covering: Option<Covering>,
+    /// Whether the entries of the index are read as they are now.
+    by_entries: bool,
+    /// `None` before it is known, or nothing if the rows of the entries have to be read.
+    covering: Option<Option<Covering>>,
 }
 
 /// The columns that the entries of an index have.
@@ -202,11 +206,52 @@ impl Running {
         Self {
             scan,
             part: None,
+            has_begun: false,
             access: 0,
             seen: Seen::Nothing,
             without_index: false,
             is_cut: false,
+            by_entries: false,
             covering: None,
+        }
+    }
+
+    /// Runs the same query on several shards as of one moment, without a pause. The scans differ only in what they read.
+    ///
+    /// The rows come together at once. That is faster than a result for each shard, and what one shard has can show that
+    /// the rest of another doesn't matter.
+    pub fn run_all<'a>(
+        shards: impl IntoIterator<Item = (&'a Arc<Scan>, &'a State, Option<Time>)>,
+        pace: &Pace,
+    ) -> Result<Vec<PartResult>, SqlError> {
+        let mut parts = Vec::new();
+        let mut running: Option<Self> = None;
+        for (scan, state, confirmed) in shards {
+            let running = match &mut running {
+                Some(running) => {
+                    if scan.select.distinct_on > 0 {
+                        // Its first rows are only known within a shard.
+                        parts.extend(running.part.take().map(Part::finish));
+                    }
+                    running.go_to(scan.clone());
+                    running
+                }
+                none => none.insert(Self::new(scan.clone())),
+            };
+            if !running.step_as_of(confirmed, state, pace)? {
+                return Err(took_too_long());
+            }
+        }
+        parts.extend(running.and_then(|r| r.part).map(Part::finish));
+        Ok(parts)
+    }
+
+    /// Goes on with another shard.
+    fn go_to(&mut self, scan: Arc<Scan>) {
+        self.scan = scan;
+        self.has_begun = false;
+        if let Some(part) = &mut self.part {
+            part.end_shard();
         }
     }
 
@@ -222,6 +267,23 @@ impl Running {
         state: &State,
         pace: &Pace,
     ) -> Option<Result<PartResult, SqlError>> {
+        match self.step_as_of(confirmed, state, pace) {
+            Ok(false) => match self.scan.at {
+                ReadAt::Latest => Some(Err(took_too_long())),
+                ReadAt::AsOf(_) => None,
+            },
+            Ok(true) => self.part.take().map(|part| Ok(part.finish())),
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    /// Returns whether it is done.
+    fn step_as_of(
+        &mut self,
+        confirmed: Option<Time>,
+        state: &State,
+        pace: &Pace,
+    ) -> Result<bool, SqlError> {
         let whole = Pace::to_the_end();
         let pace = if self.scan.is_whole { &whole } else { pace };
         let time = match self.scan.at {
@@ -233,32 +295,24 @@ impl Running {
                 })
             }),
         };
-        match self.step(state, time, pace) {
-            Ok(false) => match self.scan.at {
-                ReadAt::Latest => Some(Err(took_too_long())),
-                ReadAt::AsOf(_) => None,
-            },
-            Ok(true) => self.part.take().map(|part| Ok(part.finish())),
-            Err(e) => Some(Err(e)),
-        }
+        self.step(state, time, pace)
     }
 
-    /// Returns whether it is done.
     fn step(&mut self, state: &State, at: Time, pace: &Pace) -> Result<bool, SqlError> {
         let scan = &self.scan;
         let table = scan.table();
         if state.is_dropped(table.number) || state.version(table.number) > table.version {
             return Err(SqlError::no_table(&table.name));
         }
-        if let (Some(_), false, Some(Access::Index { index, .. })) =
-            (&self.part, self.without_index, scan.accesses.first())
-            && state.is_dropped(*index)
+        if let (Some(_), false, Some(Access::Index { index, .. })) = (
+            self.has_begun.then_some(()),
+            self.without_index,
+            scan.accesses.first(),
+        ) && state.is_dropped(*index)
         {
             // This has paused in the middle of an index that is gone now, so it starts again without it.
             self.part = None;
-            self.access = 0;
-            self.seen = Seen::Nothing;
-            self.is_cut = false;
+            self.has_begun = false;
         }
         let part = match &mut self.part {
             Some(part) => part,
@@ -268,19 +322,26 @@ impl Running {
                 } else {
                     None
                 };
-                let part = none.insert(Part::new(scan.select.clone(), scan.needed, memory));
-                part.has_new_index = state.has_other_indexes(table.number, &table.indexes);
-                if let Some(Access::Index { index, .. }) = scan.accesses.first() {
-                    let usable = state.usable(*index, at);
-                    self.without_index = usable != Usable::Yes;
-                    part.lacks_index = usable == Usable::Unknown;
-                    if at == Time::MAX && usable == Usable::Yes {
-                        self.covering = Covering::new(table, &scan.select, *index);
-                    }
-                }
-                part
+                none.insert(Part::new(scan.select.clone(), scan.needed, memory))
             }
         };
+        if !std::mem::replace(&mut self.has_begun, true) {
+            self.access = 0;
+            self.seen = Seen::Nothing;
+            self.is_cut = false;
+            self.without_index = false;
+            self.by_entries = false;
+            part.has_new_index |= state.has_other_indexes(table.number, &table.indexes);
+            if let Some(Access::Index { index, .. }) = scan.accesses.first() {
+                let usable = state.usable(*index, at);
+                self.without_index = usable != Usable::Yes;
+                part.lacks_index |= usable == Usable::Unknown;
+                self.by_entries = at == Time::MAX && usable == Usable::Yes;
+                if self.by_entries && self.covering.is_none() {
+                    self.covering = Some(Covering::new(table, &scan.select, *index));
+                }
+            }
+        }
         let accesses = match self.without_index {
             true => &[Access::Everything],
             false => &scan.accesses[..],
@@ -292,11 +353,11 @@ impl Running {
             part.is_ordered = direction.is_some() && !self.is_cut;
             let direction = direction.unwrap_or(Direction::Ascending);
             let place = (access, direction, &self.seen);
-            let step = match &mut self.covering {
-                Some(covering) => {
-                    scan.add_entries(state, covering, place, part, &mut self.is_cut, pace)?
-                }
-                None => scan.add(state, at, place, part, &mut self.is_cut, pace)?,
+            let step = if self.by_entries {
+                let covering = self.covering.as_mut().and_then(Option::as_mut);
+                scan.add_entries(state, covering, place, part, &mut self.is_cut, pace)?
+            } else {
+                scan.add(state, at, place, part, &mut self.is_cut, pace)?
             };
             match step {
                 Step::Done => {
@@ -325,11 +386,12 @@ impl Scan {
         }
     }
 
-    /// Does the same as [`Self::add`] for the rows of now, from the entries of an index alone.
+    /// Does the same as [`Self::add`] for the rows of now by the entries of an index, and from these alone if they have
+    /// all that is needed.
     fn add_entries(
         &self,
         state: &State,
-        covering: &mut Covering,
+        mut covering: Option<&mut Covering>,
         (access, direction, seen): (&Access, Direction, &Seen),
         part: &mut Part<Arc<Select>>,
         is_cut: &mut bool,
@@ -347,19 +409,21 @@ impl Scan {
         while let Some(found) = entries.next()? {
             let progress = if self.hidden.contains(found.row_key) {
                 Progress::More
-            } else if found.is_cut {
-                *is_cut = true;
-                part.is_ordered = false;
-                match state.row_with_key(table.number, found.row_key, Time::MAX)? {
-                    Some(row) => part.add_stored(table, &row.value, Some(row.posted_at))?,
-                    None => Progress::More,
-                }
-            } else {
+            } else if let Some(covering) = covering.as_mut().filter(|_| !found.is_cut) {
                 let row = covering.read(found.entry).ok_or_else(|| {
                     let message = format!("an index entry of \"{}\" can't be read", table.name);
                     SqlError::new(code::CORRUPT, message)
                 })?;
                 part.add(&row)?
+            } else {
+                if found.is_cut {
+                    *is_cut = true;
+                    part.is_ordered = false;
+                }
+                match state.row_with_key(table.number, found.row_key, Time::MAX)? {
+                    Some(row) => part.add_stored(table, &row.value, Some(row.posted_at))?,
+                    None => Progress::More,
+                }
             };
             if progress.is_full() {
                 return Ok(Step::Full);

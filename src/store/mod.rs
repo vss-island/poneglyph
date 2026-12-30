@@ -28,7 +28,7 @@ use run::{Keep, Run, RunWriter};
 use scan::Origin;
 
 pub(crate) use manifest::Checkpoint;
-pub(crate) use run::FilterKey;
+pub(crate) use run::Filtered;
 pub(crate) use scan::{Direction, Keys, Scan};
 
 /// How many runs of about the same size are merged into one.
@@ -47,7 +47,7 @@ const WASTE: u64 = 4;
 pub(crate) struct Store {
     directory: Box<dyn Directory>,
     identity: LogIdentity,
-    filter_key: FilterKey,
+    filtered: Filtered,
     cache: &'static Cache,
     /// The table in memory is full at this size.
     limit: usize,
@@ -139,16 +139,16 @@ impl Store {
         directory: Box<dyn Directory>,
         identity: LogIdentity,
         limit: usize,
-        filter_key: FilterKey,
+        filtered: Filtered,
     ) -> Result<(Self, Option<Checkpoint>), StorageError> {
-        Self::open_with(directory, identity, limit, filter_key, &cache::SHARED)
+        Self::open_with(directory, identity, limit, filtered, &cache::SHARED)
     }
 
     fn open_with(
         directory: Box<dyn Directory>,
         identity: LogIdentity,
         limit: usize,
-        filter_key: FilterKey,
+        filtered: Filtered,
         cache: &'static Cache,
     ) -> Result<(Self, Option<Checkpoint>), StorageError> {
         let names = directory.list()?;
@@ -181,7 +181,7 @@ impl Store {
         let store = Self {
             directory,
             identity,
-            filter_key,
+            filtered,
             cache,
             limit,
             table: Memtable::default(),
@@ -219,9 +219,9 @@ impl Store {
                 return Ok(value.map(<[u8]>::to_vec));
             }
         }
-        let filter_key = (self.filter_key)(key);
+        let hash = (self.filtered.one)(key).map(run::hash_of);
         for LeveledRun { run, .. } in self.runs.iter().rev() {
-            if filter_key.is_some_and(|k| !run.may_contain(k)) {
+            if hash.is_some_and(|hash| !run.may_contain(hash)) {
                 continue;
             }
             let cursor = run::Cursor::at_or_after(Arc::clone(run), key, Keep::Yes)?;
@@ -237,11 +237,12 @@ impl Store {
         std::iter::once(&self.table).chain(self.frozen.as_ref().map(|f| &f.table))
     }
 
-    /// All origins that can have entries with this filter key, newest first.
-    fn origins(&self, filter_key: Option<&[u8]>) -> impl DoubleEndedIterator<Item = Origin<'_>> {
+    /// All origins that can have entries with this beginning, newest first.
+    fn origins(&self, beginning: Option<&[u8]>) -> impl DoubleEndedIterator<Item = Origin<'_>> {
+        let hash = beginning.map(run::hash_of);
         let runs = self.runs.iter().rev().filter(move |r| {
             let run = &r.run;
-            filter_key.is_none_or(|k| run.may_contain(k))
+            hash.is_none_or(|hash| !run.has_beginnings || run.may_contain(hash))
         });
         let runs = runs.map(|r| Origin::Run(Arc::clone(&r.run), Keep::Yes));
         let frozen = self.frozen.as_ref().map(|f| &f.table);
@@ -258,7 +259,8 @@ impl Store {
 
     /// Reads a range of keys. Deleted keys appear without a value.
     pub fn scan_in(&self, keys: Keys, direction: Direction) -> Result<Scan<'_>, StorageError> {
-        Scan::merged(self.origins(None).collect(), keys, direction)
+        let origins = self.origins(self.filtered.shared(&keys)).collect();
+        Scan::merged(origins, keys, direction)
     }
 
     /// Must be called after [`Self::open`] with the keys that the checkpoint says are forgotten.
@@ -349,7 +351,7 @@ impl Store {
                         self.identity,
                         number,
                         frozen.table.len(),
-                        self.filter_key,
+                        self.filtered,
                         self.cache,
                     )?,
                     last_key: Vec::new(),
@@ -421,13 +423,15 @@ impl Store {
     }
 
     fn start_merge(&mut self, level: u8, inputs: Vec<Arc<Run>>) -> Result<(), StorageError> {
-        let filter_keys = inputs.iter().map(|r| r.filter_keys).sum::<u64>();
+        // Older versions didn't count the beginnings, so for theirs this is a guess.
+        let filter_keys = |r: &Arc<Run>| r.filter_keys * (2 - u64::from(r.has_beginnings));
+        let filter_keys = inputs.iter().map(filter_keys).sum::<u64>();
         let writer = RunWriter::new(
             &*self.directory,
             self.identity,
             self.next_number,
             filter_keys as usize,
-            self.filter_key,
+            self.filtered,
             self.cache,
         )?;
         self.next_number += 1;

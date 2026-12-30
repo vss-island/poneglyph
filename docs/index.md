@@ -66,7 +66,8 @@ details, and says what is still missing.
   clients, Poneglyph makes about 10% more if all payments stay on one shard, and 10% to 30% fewer if they go across shards. With
   128 clients it makes up to 60% more. If most payments change the same few accounts, it makes 1.7 to 8 times as many with 32
   clients or more. For batches of 100 payments, Postgres is about 40% faster with one client, 30% with 32 and 10% with 128.
-- **You read much more than you write.** Postgres finds rows by a key or an index up to about 2.5 times as fast with 32 clients, and up to four times with four. A
+- **You read much more than you write.** Postgres finds rows by an index about 1.4 times as fast with one client, and up to three times
+  with 32. By the primary key it is up to 25% faster with few clients, and almost twice as fast with 32. A
   query that reads a whole table takes about as long in both if it is alone, but Poneglyph needs all CPUs for that.
 
   [All numbers](benchmarks.md) are from one machine with 4 CPUs, and repeated runs differed by up to about 30%. You can measure the payments on yours with `cargo bench`.

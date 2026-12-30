@@ -32,6 +32,7 @@ use crate::store::Direction;
 use crate::types::{RowKey, RowRange, ShardId};
 
 mod access;
+mod by_key;
 mod computed;
 mod dependent;
 mod operation;
@@ -138,6 +139,9 @@ async fn run_quickly(
     now: &Value,
     own: &OwnRows,
 ) -> Result<Quick, SqlError> {
+    if let Some(rows) = by_key::look(db, select, params, own) {
+        return Ok(Quick::Done(rows));
+    }
     if !select.subqueries.is_empty() || !select.with.is_empty() || makes_lists(select) {
         return Ok(Quick::NotTried);
     }
