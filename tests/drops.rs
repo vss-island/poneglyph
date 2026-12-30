@@ -354,16 +354,23 @@ fn a_unique_index_is_made_while_its_table_is_emptied() {
         let results = (0..30).map(|_| {
             let made = connection.run("CREATE UNIQUE INDEX one ON t (n)");
             let made = made.map_err(|e| e.to_string());
-            let twice = connection.run("INSERT INTO t VALUES (1000), (1000)");
+            // The table can be emptied at this moment.
+            let twice = loop {
+                let insert = "INSERT INTO t VALUES (1000), (1000)";
+                match run(&mut connection, &[insert.into()]) {
+                    Err(code) if code == "40001" => {}
+                    result => break result,
+                }
+            };
             let dropped = connection.run("DROP INDEX one").map_err(|e| e.to_string());
-            (made.map(drop), twice.is_err(), dropped.map(drop))
+            (made.map(drop), twice, dropped.map(drop))
         });
         let results: Vec<_> = results.collect();
         is_over.store(true, Ordering::Relaxed);
         (results, started.elapsed())
     });
     for result in results.0 {
-        assert_eq!(result, (Ok(()), true, Ok(())));
+        assert_eq!(result, (Ok(()), Err("23505".into()), Ok(())));
     }
     assert!(results.1 < Duration::from_secs(60), "{:?}", results.1);
 }
@@ -385,21 +392,28 @@ fn emptying_a_table_undoes_no_change_of_it() {
                 }
             });
         }
-        let mut wrong = Vec::new();
+        let (mut wrong, mut compared) = (Vec::new(), 0);
         for n in 0..300 {
             let alter = format!("ALTER TABLE t ALTER COLUMN b SET DEFAULT {n}");
             // There can be so many others that it gives up.
-            if run(&mut connection, &[alter]).is_err() {
+            if let Err(code) = run(&mut connection, &[alter]) {
+                assert_eq!(code, "40001");
                 continue;
             }
             let insert = "INSERT INTO t (a) VALUES (1) RETURNING b";
             match connection.run(insert) {
-                Ok(done) if done.rows[0][0] != Value::Int(n) => wrong.push(n),
-                _ => {}
+                Ok(done) => {
+                    compared += 1;
+                    if done.rows[0][0] != Value::Int(n) {
+                        wrong.push(n);
+                    }
+                }
+                Err(e) => assert_eq!(e.code, "40001"),
             }
         }
         is_over.store(true, Ordering::Relaxed);
-        wrong
+        (wrong, compared)
     });
-    assert_eq!(wrong, [0; 0]);
+    assert_eq!(wrong.0, [0; 0]);
+    assert!(wrong.1 > 50, "{}", wrong.1);
 }

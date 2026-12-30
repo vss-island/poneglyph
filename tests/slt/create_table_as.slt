@@ -321,3 +321,15 @@ CREATE TABLE unlimited AS SELECT n FROM limited UNION ALL SELECT 1000
 
 statement ok
 INSERT INTO unlimited VALUES (123.45)
+
+statement ok
+CREATE TABLE windowed AS SELECT v, row_number() OVER () AS rn, 1.5::numeric(4,2) AS n FROM limited
+
+statement error (22001)
+INSERT INTO windowed VALUES ('abcd', 1, 1)
+
+statement error (22003)
+INSERT INTO windowed VALUES ('abc', 1, 100)
+
+statement ok
+INSERT INTO windowed VALUES ('abc', 1000000, 99.99)

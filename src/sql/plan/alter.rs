@@ -452,7 +452,9 @@ impl Unchecked {
     pub fn moved_to(&self, table: &Table) -> Option<Self> {
         let mut new = self.clone();
         new.table = table.number;
-        for (constraint, _) in &mut new.constraints {
+        for (constraint, is_new) in &mut new.constraints {
+            // It could also be a table that somebody else has made with the same names, so nobody may take them away.
+            *is_new = false;
             if let Constraint::Unique { index, .. } = constraint {
                 *index = None;
             }
@@ -1007,7 +1009,9 @@ impl<'a> Draft<'a> {
             ));
         }
         self.check_free(&column.name)?;
-        if self.table.columns.len() >= MAX_COLUMNS {
+        // The hidden key of a table without one doesn't count.
+        let hidden = usize::from(self.table.key_name().is_none());
+        if self.table.columns.len() - hidden >= MAX_COLUMNS {
             let message = format!("a table can have at most {MAX_COLUMNS} columns");
             let hint = "Those that were dropped count too.";
             return Err(SqlError::new(code::TOO_MANY_COLUMNS, message).hint(hint));

@@ -15,7 +15,7 @@ use super::{Plan, Relation, Select, plan};
 use crate::sql::bind::name_of;
 use crate::sql::catalog::{Catalog, Column, Limit, Table, stored_code};
 use crate::sql::error::{SqlError, code};
-use crate::sql::expr::Expr;
+use crate::sql::expr::{Expr, Function};
 use crate::sql::value::Type;
 
 /// The type of a column that only has a name. No other type can have such a character.
@@ -189,18 +189,22 @@ pub(super) fn with_table_queries(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpa
                 }
             }
         }
-        if let Some(end) = end {
-            result.drain(start + end.start..start + end.end);
-        }
-        for (place, token) in new.into_iter().rev() {
-            let token = TokenWithSpan::new(token, statement[place].span);
-            result.insert(start + place + 1, token);
+        // One pass, because there can be very many names.
+        result.truncate(start);
+        let mut new = new.into_iter().peekable();
+        for (place, old) in statement.iter().enumerate() {
+            if !end.as_ref().is_some_and(|end| end.contains(&place)) {
+                result.push(old.clone());
+            }
+            while let Some((_, token)) = new.next_if(|(after, _)| *after == place) {
+                result.push(TokenWithSpan::new(token, old.span));
+            }
         }
     }
     result
 }
 
-/// The limit of a column of the query. It has one if it shows a column of a table as it is.
+/// The limit of a column of the query. It has one if it shows a column of a table as it is, or converts to a type with one.
 fn limit_of(select: &Select, index: usize) -> Limit {
     if let Type::Char(length @ 1..) = select.columns[index].ty {
         return Limit::Char(length);
@@ -213,6 +217,9 @@ fn limit_of(select: &Select, index: usize) -> Limit {
         };
         shown = key;
     }
+    if let Expr::Call(Function::Fit(limit), _) = shown {
+        return *limit;
+    }
     let Expr::Column(mut position) = *shown else {
         return Limit::None;
     };
@@ -220,6 +227,11 @@ fn limit_of(select: &Select, index: usize) -> Limit {
         if let Some(column) = table.columns().get(position) {
             return match table {
                 Relation::Query(query) => limit_of(&query.select, position),
+                Relation::Windowed(windowed) => {
+                    let results = windowed.calls.len() + windowed.sets.len();
+                    let of_row = position.checked_sub(results);
+                    of_row.map_or(Limit::None, |index| limit_of(&windowed.rows, index))
+                }
                 _ => column.limit,
             };
         }
