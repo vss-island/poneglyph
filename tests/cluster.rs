@@ -737,6 +737,13 @@ async fn make_trouble(count: usize, copies: u16, with_moves: bool) {
     );
     assert!(payments.len() > 50 && audits > 10 && backups > 1);
 
+    // One more is there while one replaces another, but there must never be fewer.
+    let places = servers.operate(|c| c.shards()).await.unwrap();
+    for place in places.iter().filter(|_| copies > 1) {
+        let count = place.copies.iter().flatten().chain(&place.joining).count();
+        assert!(count >= copies.into(), "{place:?}");
+    }
+
     let mut balances: HashMap<_, _> = accounts.iter().map(|id| (*id, 0)).collect();
     let mut transfers = Vec::new();
     for (id, from, to, amount) in payments.into_iter().flatten() {
@@ -2343,6 +2350,17 @@ async fn a_copy_moves_and_leaves_nothing_behind() {
     let work = sleep(Duration::from_millis(500));
     while_adding_rows(&servers, 10_000, work).await;
     assert_eq!(copies(&servers).await[2], [1, 2, 3]);
+    servers.check_running();
+}
+
+/// While both are under way, there are five copies instead of three.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_copies_of_a_shard_move_at_once() {
+    let servers = start_with_spare_nodes(5, 3).await;
+    let (one, other) = tokio::join!(servers.move_copy(2, 0, 3), servers.move_copy(2, 1, 4));
+    one.unwrap();
+    other.unwrap();
+    assert_eq!(copies(&servers).await[2], [2, 3, 4]);
     servers.check_running();
 }
 

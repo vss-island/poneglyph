@@ -17,6 +17,7 @@ use std::time::SystemTime;
 
 use poneglyph::{Database, Uuid};
 use tempfile::TempDir;
+use tokio::sync::oneshot;
 use tokio_postgres::types::private::BytesMut;
 use tokio_postgres::types::{Format, FromSql, IsNull, Kind, ToSql, Type};
 use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
@@ -87,10 +88,11 @@ impl Rng {
     }
 }
 
-/// A server in this process. Its threads run until the process ends.
+/// A server in this process, which stops when this is dropped.
 pub struct Server {
     pub address: SocketAddr,
     pub database: Arc<Database>,
+    _running: oneshot::Sender<()>,
     dir: TempDir,
 }
 
@@ -132,10 +134,14 @@ impl Server {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let shared = database.clone();
-        std::thread::spawn(move || poneglyph::serve(shared, listener));
+        let (_running, stop) = oneshot::channel();
+        // Nothing is ever sent, but this also ends when the other half is dropped.
+        let stop = async { drop(stop.await) };
+        std::thread::spawn(move || poneglyph::serve_until(shared, listener, stop));
         Self {
             address,
             database,
+            _running,
             dir,
         }
     }

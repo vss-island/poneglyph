@@ -503,6 +503,7 @@ impl Machines {
         let leave = |node| Change::Leave {
             node,
             instead: None,
+            left: 1,
         };
         let change = match (&copies.joining[..], copies.voters.len()) {
             _ if c.rng.below(5) == 0 => Change::Lead(any),
@@ -1057,10 +1058,44 @@ fn a_copy_only_goes_if_the_new_one_counts() {
     let replica = m.groups[0].copies[leader].replica.as_mut().unwrap();
     let instead = Some(4);
     let progress = replica
-        .change(Change::Leave { node, instead }, Time::new(1))
+        .change(
+            Change::Leave {
+                node,
+                instead,
+                left: 1,
+            },
+            Time::new(1),
+        )
         .unwrap();
     assert!(matches!(progress, Progress::Impossible(_)), "{progress:?}");
     assert_eq!(replica.members().copies.voters, [1, 2, 3]);
+
+    // No copy is there in addition to the three.
+    let others: Vec<_> = (1..=3).filter(|n| *n != leader as u16 + 1).collect();
+    let leave = |instead| Change::Leave {
+        node: others[0],
+        instead,
+        left: 3,
+    };
+    for instead in [None, Some(others[1])] {
+        let (progress, _) = m.ask_for(leave(instead), |_| true);
+        assert!(matches!(progress, Progress::Impossible(_)), "{progress:?}");
+    }
+    // Also if one doesn't count, because it has to start again.
+    let rejoin = Change::Rejoin {
+        node: others[1],
+        after: None,
+    };
+    m.ask_for(rejoin, |p| matches!(p, Progress::Started));
+    let instead = Some(leader as u16 + 1);
+    let (progress, _) = m.ask_for(leave(instead), |_| true);
+    assert!(matches!(progress, Progress::Impossible(_)), "{progress:?}");
+    // With a new one there are enough, but only one of them would count.
+    m.ask_for(Change::Join(4), |p| matches!(p, Progress::Started));
+    let (progress, _) = m.ask_for(leave(instead), |_| true);
+    assert!(matches!(progress, Progress::Waits(_)), "{progress:?}");
+    let copies = &m.groups[0].members.copies;
+    assert_eq!((copies.voters.len(), copies.joining.len()), (2, 2));
 }
 
 /// Two of three copies confirm a frame. Then one of these loses it, and the other one is gone.

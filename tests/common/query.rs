@@ -492,8 +492,18 @@ impl<'a> Generator<'a> {
     /// A query that has all columns of the table.
     fn all_columns(&mut self) -> String {
         self.within_from(|g| {
+            let kind = g.rng.below(10);
+            if kind == 5 {
+                let k = g.rng.below(ROWS);
+                let mut half = |op| {
+                    let condition = g.condition(1);
+                    let table = g.inner_table();
+                    format!("SELECT * FROM {table} WHERE {condition} AND k {op} {k}")
+                };
+                return format!("{} UNION ALL {}", half("<"), half(">="));
+            }
             let rows = g.inner_rows();
-            match g.rng.below(10) {
+            match kind {
                 9 => {
                     let columns = |of: &str| {
                         let columns = TYPES.iter().map(|ty| format!("{of}{}", ty.column()));
@@ -541,15 +551,6 @@ impl<'a> Generator<'a> {
                         "EXCEPT ALL",
                     ]);
                     format!("SELECT *{rows} {op} SELECT *{}", g.inner_rows())
-                }
-                5 => {
-                    let k = g.rng.below(ROWS);
-                    let mut half = |op| {
-                        let condition = g.condition(1);
-                        let table = g.inner_table();
-                        format!("SELECT * FROM {table} WHERE {condition} AND k {op} {k}")
-                    };
-                    format!("{} UNION ALL {}", half("<"), half(">="))
                 }
                 0 => {
                     let (limit, offset) = (g.rng.below(ROWS), g.rng.below(3));
