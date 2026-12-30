@@ -36,6 +36,13 @@ class Entry(Base):
     )
 
 
+class Note(Base):
+    __tablename__ = "notes"
+    id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+    code: orm.Mapped[int] = orm.mapped_column(sa.BigInteger, sa.Identity(always=True, start=10, increment=5))
+    words: orm.Mapped[str]
+
+
 def check(found, expected):
     assert found == expected, f"{found!r} is not {expected!r}"
 
@@ -43,7 +50,7 @@ def check(found, expected):
 def inspect(engine):
     """What tools such as Alembic ask."""
     found = sa.inspect(engine)
-    check(sorted(found.get_table_names()), ["accounts", "entries"])
+    check(sorted(found.get_table_names()), ["accounts", "entries", "notes"])
     check([found.has_table("entries"), found.has_table("nope")], [True, False])
     columns = [(c["name"], str(c["type"]), c["nullable"], c["default"]) for c in found.get_columns("entries")]
     check(
@@ -64,10 +71,14 @@ def inspect(engine):
     [unique] = found.get_unique_constraints("accounts")
     check(unique["column_names"], ["owner"])
     check([c["name"] for c in found.get_check_constraints("entries")], ["moves_something"])
+    [number, code, _] = found.get_columns("notes")
+    check([number["default"], number["autoincrement"]], ["nextval('notes_id_seq'::regclass)", True])
+    identity = code["identity"]
+    check([identity["always"], identity["start"], identity["increment"], identity["cycle"]], [True, 10, 5, False])
     # The tables as objects, which can make the same tables again.
     tables = sa.MetaData()
     tables.reflect(engine)
-    check([t.name for t in tables.sorted_tables], ["accounts", "entries"])
+    check([t.name for t in tables.sorted_tables if t.name != "notes"], ["accounts", "entries"])
     with engine.begin() as connection:
         Base.metadata.drop_all(connection)
     tables.create_all(engine)
@@ -75,6 +86,12 @@ def inspect(engine):
 
 
 def use(engine):
+    with orm.Session(engine) as session:
+        notes = [Note(words=str(n)) for n in range(30)]
+        session.add_all(notes)
+        session.commit()
+        check(sorted(note.id for note in notes), list(range(1, 31)))
+        check({note.code - 5 * note.id for note in notes}, {5})
     with orm.Session(engine) as session:
         ann = Account(owner="ann")
         ann.entries = [Entry(number=n, amount=decimal.Decimal(n) + 1, note="x" * n) for n in range(5)]

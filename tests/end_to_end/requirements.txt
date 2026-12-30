@@ -1,6 +1,7 @@
 alembic==1.20.1
 asyncpg==0.32.0
+django==6.1.4
 pg8000==1.31.8
-psycopg[binary]==3.3.11
 psycopg2-binary==2.9.13
+psycopg[binary]==3.3.11
 sqlalchemy==2.1.10

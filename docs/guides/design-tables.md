@@ -56,6 +56,7 @@ What helps are conditions on the *first* columns of the key: `=` and `IN` on any
 
 `uuid PRIMARY KEY DEFAULT uuidv7()` is a good default. The ids are unique without asking anybody, spread evenly over the
 shards, and sort by the time when they were made.
+[Numbered ids](../sql/types.md#numbered-ids) are shorter and work too, but have gaps.
 
 A transaction within one shard needs one disk sync, and one across shards needs two. If two rows are often changed together,
 such as accounts that trade with each other all the time, `uuidv7_beside(id)` makes the id of the second one so that it lands on the

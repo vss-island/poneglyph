@@ -258,7 +258,7 @@ fn what_is_not_understood_is_refused() {
         "CREATE TABLE t (id int PRIMARY KEY, a int[])",
         "ALTER TABLE items ADD a int[]",
         "INSERT INTO items SELECT id FROM items FOR UPDATE",
-        "INSERT INTO items DEFAULT VALUES",
+        "CREATE SEQUENCE s",
         "INSERT INTO items VALUES (1) ON CONFLICT ON CONSTRAINT items_pkey DO UPDATE SET stock = 1",
         "WITH RECURSIVE a AS (SELECT 1) INSERT INTO items VALUES (1)",
         "WITH a AS (SELECT 1) DELETE FROM items USING a",

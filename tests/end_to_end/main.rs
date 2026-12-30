@@ -543,8 +543,20 @@ fn alembic_works() {
     works_three_times("with_alembic.py");
 }
 
-/// Runs a script with the port of a new server. It says of three drivers that they work.
+/// Its migrations, models and admin pages.
+#[test]
+#[ignore = "needs Python with the packages in requirements.txt"]
+fn django_works() {
+    works("with_django.py", 5);
+}
+
+/// Runs a script for three drivers.
 fn works_three_times(script: &str) {
+    works(script, 3);
+}
+
+/// Runs a script with the port of a new server. It says of so many things that they work.
+fn works(script: &str, count: usize) {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(
         poneglyph()
@@ -556,12 +568,13 @@ fn works_three_times(script: &str) {
     let script = tests.join(script);
     let out = succeed(
         Command::new(python)
+            .env("PYTHONDONTWRITEBYTECODE", "1")
             .arg(script)
             .arg(server.port.to_string()),
     );
     assert_eq!(
         out.lines().filter(|line| line.ends_with(" works")).count(),
-        3,
+        count,
         "{out}"
     );
 }

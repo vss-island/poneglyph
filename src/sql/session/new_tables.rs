@@ -42,13 +42,19 @@ impl Open {
         definition: Arc<[u8]>,
         needs: Vec<KnownTable>,
     ) -> Result<(), SqlError> {
-        let (Source::Table(name) | Source::Index(name)) = &source else {
+        let (Source::Table(name) | Source::Index(name) | Source::Sequence(name)) = &source else {
             unreachable!("nothing else is made");
         };
         let name: Arc<str> = name.as_str().into();
         let catalog = self.own.catalog(db);
         let catalog = catalog.with(name.clone(), definition.clone(), next_view());
         let catalog = Arc::new(catalog.map_err(ledger_error)?);
+        if let (Source::Sequence(_), Some(numbers)) = (&source, &self.own.numbers) {
+            let sequences = catalog.all_sequences();
+            let made = sequences.map(|sequence| sequence.number).max();
+            made.into_iter()
+                .for_each(|number| numbers.starts_new(number));
+        }
         self.own.change_tables(self.own.pending(), catalog);
         self.writes.writes.push(Write::CreateTable {
             number: None,
@@ -84,6 +90,7 @@ impl Open {
         self.sources[index] = match &self.sources[index] {
             _ if definition.is_empty() => Source::Tables,
             Source::Table(_) => Source::Table(name.to_string()),
+            Source::Sequence(_) => Source::Sequence(name.to_string()),
             _ => Source::Index(name.to_string()),
         };
         let mut needed = Vec::new();
@@ -164,6 +171,22 @@ impl Open {
             }
         }
         self.retain_writes(|index, _| !is_gone[index]);
+    }
+
+    /// Adds the last numbers of the new sequences that the transaction has used.
+    pub(super) fn keep_numbers(&mut self, db: &Database) {
+        let Some(numbers) = self.own.numbers.clone() else {
+            return;
+        };
+        let catalog = self.own.catalog(db);
+        for sequence in catalog.all_sequences().filter(|s| s.is_new) {
+            if let Some((key, value)) = numbers.new_row(sequence) {
+                self.writes.must_be_new.insert(self.writes.len());
+                self.writes.writes.push(Write::InsertRow { key, value });
+                self.sources.push(Source::Numbers(sequence.name.clone()));
+                self.used_sequences.push(sequence.number);
+            }
+        }
     }
 
     /// If there are rows of new tables, says which numbers these must get. Returns the writes that can only be there

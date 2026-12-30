@@ -8,6 +8,7 @@ use super::{NewUnique, Plan};
 use crate::sql::bind::{name_of, split_name};
 use crate::sql::catalog::{NewIndex, Table};
 use crate::sql::error::{SqlError, code};
+use crate::sql::sequence::NewSequence;
 use crate::sql::value::Type;
 
 /// The most columns of an index, as in Postgres.
@@ -145,6 +146,14 @@ impl NewUnique {
             "key",
             is_taken,
         ))
+    }
+}
+
+impl NewSequence {
+    /// The name that Postgres gives to the sequence of a column.
+    pub fn name(&self, table: &Table, is_taken: impl Fn(&str) -> bool) -> String {
+        let column = &table.columns[self.column].name;
+        constraint_name(&table.name, Some(column), "seq", is_taken)
     }
 }
 

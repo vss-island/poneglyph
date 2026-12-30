@@ -52,7 +52,7 @@ psql -h 127.0.0.1                      # in another terminal
 
 ## When to use something else
 
-- **You need every feature of Postgres.** There are no views, triggers, stored functions, sequences, `jsonb` or floating
+- **You need every feature of Postgres.** There are no views, triggers, stored functions, `jsonb` or floating
   point numbers. What isn't supported is always an error and never ignored.
 - **You need the highest speed on one machine.** With many clients, Postgres still makes two to four times as many payments per second
   there, and with a single one three to six times as many, unless most of them change the same few accounts. [The numbers](benchmarks.md) are measured with a program that you can run

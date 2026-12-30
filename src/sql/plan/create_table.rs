@@ -2,7 +2,10 @@
 
 use std::sync::Arc;
 
-use sqlparser::ast::{self, ColumnOption, Expr as Ast, Ident, Statement as Sql, TableConstraint};
+use sqlparser::ast::{
+    self, ColumnOption, DataType, Expr as Ast, GeneratedAs, Ident, SequenceOptions,
+    Statement as Sql, TableConstraint,
+};
 
 use super::check::plan_checks;
 use super::index::MAX_INDEX_COLUMNS;
@@ -11,9 +14,10 @@ use super::reference::plan_references;
 use super::{NewUnique, Plan, unsupported_clause};
 use crate::numbers::TableNumber;
 use crate::sql::bind::{Binder, Scope, name_of, split_name, stored_type};
-use crate::sql::catalog::{Column, Default, Table};
+use crate::sql::catalog::{Column, Default, Limit, Numbered, Table};
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::{Expr, Function};
+use crate::sql::sequence::{NewSequence, Options};
 use crate::sql::value::{Type, Value};
 
 /// The most columns of a table, as in Postgres.
@@ -48,6 +52,7 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
     let mut checks: Vec<(Option<&Ident>, &ast::CheckConstraint)> = Vec::new();
     let mut references = Vec::new();
     let mut uniques: Vec<NewUnique> = Vec::new();
+    let mut sequences = Vec::new();
     for def in &create.columns {
         let column = name_of(&def.name);
         if columns.iter().any(|c| c.name == column) {
@@ -60,7 +65,13 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
             is_unique,
             checks: of_column,
             references: referring,
+            numbers,
         } = plan_column(def)?;
+        sequences.extend(numbers.map(|options| NewSequence {
+            table: name.clone(),
+            column: columns.len(),
+            options,
+        }));
         keys.extend(is_key.then(|| vec![columns.len()]));
         uniques.extend(is_unique.into_iter().map(|name| NewUnique {
             name,
@@ -145,6 +156,7 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
         checks: Vec::new(),
         references: Vec::new(),
         indexes: Vec::new(),
+        sequences: Vec::new(),
     };
     let mut table = Arc::new(table);
     if !checks.is_empty() {
@@ -154,6 +166,7 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
     let references = plan_references(&table, &references)?;
     Ok(Plan::CreateTable {
         table,
+        sequences,
         references,
         uniques: different,
         if_not_exists: create.if_not_exists,
@@ -232,38 +245,58 @@ pub(super) struct NewColumn<'a> {
     pub is_unique: Vec<Option<String>>,
     pub checks: Vec<Named<'a, ast::CheckConstraint>>,
     pub references: Vec<NamedKey<'a>>,
+    /// If it gets numbers from a sequence, how that counts.
+    pub numbers: Option<Options>,
 }
 
 pub(super) fn plan_column(def: &ast::ColumnDef) -> Result<NewColumn<'_>, SqlError> {
     let name = name_of(&def.name);
     check_name(&name)?;
-    let (ty, limit) = stored_type(&def.data_type)?;
+    let serial = serial_type(&def.data_type);
+    let (ty, limit) = match serial {
+        Some(ty) => (ty, Limit::None),
+        None => stored_type(&def.data_type)?,
+    };
     let mut new = NewColumn {
         column: Column {
             name,
             ty,
             limit,
-            not_null: false,
+            not_null: serial.is_some(),
             may_have_nulls: false,
-            default: None,
+            default: serial.map(|_| Default::Number(Numbered::Serial)),
             missing: None,
         },
         is_key: false,
         is_unique: Vec::new(),
         checks: Vec::new(),
         references: Vec::new(),
+        numbers: serial.map(|_| Options::default()),
     };
     let has = |wanted: fn(&ColumnOption) -> bool| {
         def.options.iter().filter(|o| wanted(&o.option)).count()
     };
     let nulls = has(|o| matches!(o, ColumnOption::Null));
-    let not_nulls = has(|o| matches!(o, ColumnOption::NotNull | ColumnOption::PrimaryKey(_)));
+    let not_nulls = has(|o| {
+        use ColumnOption::{Generated, NotNull, PrimaryKey};
+        matches!(o, NotNull | PrimaryKey(_) | Generated { .. })
+    });
     let name = &new.column.name;
-    if nulls > 0 && not_nulls > 0 {
+    if nulls > 0 && (not_nulls > 0 || serial.is_some()) {
         let message = format!("conflicting NULL/NOT NULL for column \"{name}\"");
         return Err(SqlError::new(code::SYNTAX, message));
     }
-    if has(|o| matches!(o, ColumnOption::Default(_))) > 1 {
+    let identities = has(|o| matches!(o, ColumnOption::Generated { .. }));
+    if identities > 1 {
+        let message = format!("multiple identity specifications for column \"{name}\"");
+        return Err(SqlError::new(code::SYNTAX, message));
+    }
+    let defaults = has(|o| matches!(o, ColumnOption::Default(_))) + usize::from(serial.is_some());
+    if identities > 0 && defaults > 0 {
+        let message = format!("both default and identity specified for column \"{name}\"");
+        return Err(SqlError::new(code::SYNTAX, message));
+    }
+    if defaults > 1 {
         let message = format!("multiple default values for column \"{name}\"");
         return Err(SqlError::new(code::SYNTAX, message));
     }
@@ -293,8 +326,141 @@ pub(super) fn plan_column(def: &ast::ColumnDef) -> Result<NewColumn<'_>, SqlErro
                 let name = option.name.as_ref().or(unique.name.as_ref());
                 new.is_unique.push(name.map(name_of));
             }
+            ColumnOption::Generated {
+                generated_as: generated_as @ (GeneratedAs::Always | GeneratedAs::ByDefault),
+                sequence_options,
+                generation_expr: None,
+                generation_expr_mode: None,
+                generated_keyword: true,
+            } => {
+                let options = sequence_options.as_deref().unwrap_or_default();
+                new.numbers = Some(plan_numbers(options, new.column.ty)?);
+                new.column.default = Some(Default::Number(numbered(generated_as)));
+                new.column.not_null = true;
+            }
             option => return Err(unsupported_constraint(option)),
         }
+    }
+    Ok(new)
+}
+
+pub(super) fn numbered(how: &GeneratedAs) -> Numbered {
+    match how {
+        GeneratedAs::Always => Numbered::Always,
+        _ => Numbered::ByDefault,
+    }
+}
+
+/// The type of the numbers of a `serial` column.
+fn serial_type(ty: &DataType) -> Option<Type> {
+    let DataType::Custom(name, modifiers) = ty else {
+        return None;
+    };
+    let [ast::ObjectNamePart::Identifier(name)] = &name.0[..] else {
+        return None;
+    };
+    if !modifiers.is_empty() {
+        return None;
+    }
+    match &*name_of(name) {
+        "smallserial" | "serial2" => Some(Type::Int2),
+        "serial" | "serial4" => Some(Type::Int4),
+        "bigserial" | "serial8" => Some(Type::Int8),
+        _ => None,
+    }
+}
+
+/// How the sequence of an identity column counts.
+pub(super) fn plan_numbers(options: &[SequenceOptions], ty: Type) -> Result<Options, SqlError> {
+    let invalid = |message: String| SqlError::new(code::INVALID_PARAMETER, message);
+    if !matches!(ty, Type::Int2 | Type::Int4 | Type::Int8) {
+        let message = "identity column type must be smallint, integer, or bigint";
+        return Err(invalid(message.into()));
+    }
+    let number = |e: &Ast| {
+        let mut params = Vec::new();
+        let mut around = Vec::new();
+        let mut binder = Binder::new(&mut params, &mut around, Scope::default(), None);
+        let bound = binder.bind(e)?;
+        match binder.convert(bound, Type::Int8, false)?.constant() {
+            Some(Ok(Value::Int(n))) => Ok(n),
+            Some(Err(e)) => Err(e),
+            _ => Err(SqlError::new(
+                code::SYNTAX,
+                format!("{e} in the options of a sequence is no number"),
+            )),
+        }
+    };
+    let mut start = None;
+    let mut new = Options::default();
+    let mut seen = Vec::new();
+    for option in options {
+        let kind = std::mem::discriminant(option);
+        if seen.contains(&kind) {
+            return Err(SqlError::new(
+                code::SYNTAX,
+                "conflicting or redundant options",
+            ));
+        }
+        seen.push(kind);
+        match option {
+            SequenceOptions::IncrementBy(e, _) => new.increment = number(e)?,
+            SequenceOptions::MinValue(e) => new.min = e.as_ref().map(number).transpose()?,
+            SequenceOptions::MaxValue(e) => new.max = e.as_ref().map(number).transpose()?,
+            SequenceOptions::StartWith(e, _) => start = Some(number(e)?),
+            // The parser notes whether there is a NO.
+            SequenceOptions::Cycle(is_not) => new.cycles = !is_not,
+            // Every node keeps some numbers ready anyway.
+            SequenceOptions::Cache(e) => {
+                let size = number(e)?;
+                if size < 1 {
+                    return Err(invalid(format!("CACHE ({size}) must be greater than zero")));
+                }
+            }
+            SequenceOptions::DataType(_) | SequenceOptions::OwnedBy(_) => {
+                return Err(SqlError::unsupported(format!(
+                    "{} of an identity column",
+                    option.to_string().trim()
+                )));
+            }
+        }
+    }
+    if new.increment == 0 {
+        return Err(invalid("INCREMENT must not be zero".into()));
+    }
+    let of_type = |increment| {
+        let options = Options {
+            increment,
+            ..Options::default()
+        };
+        options.bounds(ty)
+    };
+    let (lowest, highest) = (of_type(-1).0, of_type(1).1);
+    let (min, max) = new.bounds(ty);
+    for (what, n) in [("MAXVALUE", max), ("MINVALUE", min)] {
+        if !(lowest..=highest).contains(&n) {
+            let message = format!("{what} ({n}) is out of range for sequence data type {ty}");
+            return Err(invalid(message));
+        }
+    }
+    if min >= max {
+        let message = format!("MINVALUE ({min}) must be less than MAXVALUE ({max})");
+        return Err(invalid(message));
+    }
+    new.start = start.unwrap_or(if new.increment > 0 { min } else { max });
+    if new.start < min {
+        let message = format!(
+            "START value ({}) cannot be less than MINVALUE ({min})",
+            new.start
+        );
+        return Err(invalid(message));
+    }
+    if new.start > max {
+        let message = format!(
+            "START value ({}) cannot be greater than MAXVALUE ({max})",
+            new.start
+        );
+        return Err(invalid(message));
     }
     Ok(new)
 }

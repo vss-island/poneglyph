@@ -75,11 +75,34 @@ class Account(Base):
 Base.metadata.create_all(engine)
 ```
 
-- **Integer keys need numbers of your own.** There are no sequences, so give such a column `autoincrement=False`, or use a `uuid`.
+- **Integer keys are numbered,** as in Postgres. [With several nodes](../sql/types.md#numbered-ids), a higher number isn't always newer.
 - **SQLAlchemy** works with psycopg2, psycopg and pg8000. It can make tables, read which ones there are, and use nested
   transactions.
 - **Alembic** can run many migrations in one transaction. A constraint for a table that had rows before
   that needs `with op.get_context().autocommit_block():`.
+
+## Django
+
+Use the backend for Postgres, with psycopg:
+
+```python
+DATABASES = {
+    "default": {
+        "ENGINE": "django.db.backends.postgresql",
+        "HOST": "127.0.0.1",
+        "USER": "app",
+        "NAME": "app",
+    }
+}
+```
+
+Models, migrations, transactions and foreign keys work. These don't yet:
+
+- **Fields** for floating point numbers, times without a date, durations, JSON and binary data, because Poneglyph lacks
+  [their types](../sql/types.md)
+- **Migrations** that rename a model or change a field's type or keys, and `inspectdb`
+- **Constraints for tables that have rows** within a transaction. Such a migration needs `atomic = False`
+- `annotate(Count(…))`, unless `values(…)` comes before it
 
 ## Node.js
 

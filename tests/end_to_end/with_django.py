@@ -1,0 +1,169 @@
+"""Runs the migrations of Django's own apps and of `shop`, and then uses the models and the admin pages.
+The argument is the port."""
+
+import io
+import sys
+from datetime import datetime, timezone
+from decimal import Decimal
+
+import django
+from django.conf import settings
+
+settings.configure(
+    ALLOWED_HOSTS=["*"],
+    DATABASES={
+        "default": {
+            "ENGINE": "django.db.backends.postgresql",
+            "HOST": "127.0.0.1",
+            "PORT": sys.argv[1],
+            "USER": "postgres",
+            "PASSWORD": "x",
+            "NAME": sys.argv[2] if len(sys.argv) > 2 else "poneglyph",
+        }
+    },
+    DEFAULT_AUTO_FIELD="django.db.models.BigAutoField",
+    INSTALLED_APPS=[
+        "django.contrib.admin",
+        "django.contrib.auth",
+        "django.contrib.contenttypes",
+        "django.contrib.messages",
+        "django.contrib.sessions",
+        "shop",
+    ],
+    MIDDLEWARE=[
+        "django.contrib.sessions.middleware.SessionMiddleware",
+        "django.contrib.auth.middleware.AuthenticationMiddleware",
+        "django.contrib.messages.middleware.MessageMiddleware",
+    ],
+    PASSWORD_HASHERS=["django.contrib.auth.hashers.MD5PasswordHasher"],
+    ROOT_URLCONF="with_django",
+    SECRET_KEY="x",
+    TEMPLATES=[
+        {
+            "BACKEND": "django.template.backends.django.DjangoTemplates",
+            "APP_DIRS": True,
+            "OPTIONS": {
+                "context_processors": [
+                    "django.template.context_processors.request",
+                    "django.contrib.auth.context_processors.auth",
+                    "django.contrib.messages.context_processors.messages",
+                ]
+            },
+        }
+    ],
+    USE_TZ=True,
+)
+sys.modules["with_django"] = sys.modules["__main__"]
+django.setup()
+
+from django.contrib import admin
+from django.contrib.auth.models import Group, Permission, User
+from django.core import serializers
+from django.core.management import call_command
+from django.db import IntegrityError, connection, models, transaction
+from django.test import Client
+from django.urls import path
+from shop.models import Author, Book, Tag
+
+admin.site.register([Author, Book, Tag])
+urlpatterns = [path("admin/", admin.site.urls)]
+
+
+def run(*command, **options):
+    out = io.StringIO()
+    call_command(*command, stdout=out, **options)
+    return out.getvalue()
+
+
+def refused(action):
+    try:
+        with transaction.atomic():
+            action()
+    except IntegrityError:
+        return True
+    return False
+
+
+def migrate():
+    run("migrate")
+    assert "No changes detected" in run("makemigrations", check=True, dry_run=True)
+    old = Book.objects.get()
+    assert (old.title, old.price, old.is_sold, old.author.name) == ("Old", Decimal("9.5"), False, "first")
+    assert Permission.objects.count() == 4 * len({m for m in django.apps.apps.get_models()})
+
+
+def use_models():
+    ann = Author.objects.create(name="ann")
+    Author.objects.bulk_create([Author(name="bob"), Author(name="cy")])
+    bob = Author.objects.get(name="bob")
+    assert len({ann.pk, bob.pk, Author.objects.get(name="cy").pk}) == 3
+    books = [Book(author=ann, title=f"Book {n}", price=n, pages=n) for n in range(1, 21)]
+    Book.objects.bulk_create(books)
+    assert len({book.pk for book in books}) == 20
+    first = books[0]
+    first.tags.add(*[Tag.objects.get_or_create(word=word)[0] for word in ("new", "red", "new")])
+    assert sorted(first.tags.values_list("word", flat=True)) == ["new", "red"]
+    assert Tag.objects.get_or_create(word="red")[1] is False
+    assert Author.objects.update_or_create(name="bob", defaults={"name": "Bob"})[1] is False
+
+    assert refused(lambda: Author.objects.create(name="ann"))
+    assert refused(lambda: Book.objects.create(author=ann, title="Book 1", price=1))
+    assert refused(lambda: Book.objects.create(author=bob, title="Debt", price=-1))
+    assert refused(lambda: Book.objects.create(author_id=12345, title="Nobody's", price=1))
+
+    Book.objects.filter(pages__gt=10).update(price=models.F("price") * 2, is_sold=True)
+    rich = Author.objects.values("name").annotate(n=models.Count("books"), worth=models.Sum("books__price"))
+    assert rich.filter(n__gt=1).values_list("name", "n", "worth").get() == ("ann", 20, 365)
+    found = Book.objects.select_related("author").filter(
+        models.Q(title__startswith="Book 1") | models.Q(title__icontains="OLD"), author__joined__isnull=False
+    )
+    assert found.count() == 12
+    assert found.order_by("-pages", "title").first().title == "Book 19"
+    assert Book.objects.filter(author__in=Author.objects.filter(name="ann")).exists()
+    assert Book.objects.aggregate(models.Avg("pages"), models.Max("price"))["price__max"] == 40
+    with transaction.atomic():
+        locked = Book.objects.select_for_update().get(pk=first.pk)
+        locked.title = "Changed"
+        locked.save()
+    assert Author.objects.prefetch_related("books__tags").get(name="ann").books.count() == 20
+    deleted, by_model = ann.delete()
+    assert by_model == {"shop.Book_tags": 2, "shop.Book": 20, "shop.Author": 1} and deleted == 23
+
+
+def use_numbers():
+    """Rows with numbers of their own, as from `loaddata`, and what Django does so that others don't get the same."""
+    text = serializers.serialize("json", [Author(pk=500, name="loaded", joined=datetime(2026, 1, 2, tzinfo=timezone.utc))])
+    for row in serializers.deserialize("json", text):
+        row.save()
+    reset = run("sqlsequencereset", "shop", no_color=True)
+    assert "setval" in reset
+    with connection.cursor() as cursor:
+        for statement in connection.ops.sequence_reset_sql(django.core.management.color.no_style(), [Author]):
+            cursor.execute(statement)
+        tables = connection.introspection.table_names(cursor)
+        assert {"shop_author", "auth_user", "django_migrations"} <= set(tables)
+    assert Author.objects.create(name="next").pk == 501
+
+
+def use_admin():
+    root = User.objects.create_superuser("root", password="secret")
+    root.groups.add(Group.objects.create(name="all"))
+    client = Client()
+    assert client.login(username="root", password="secret")
+    form = {"name": "from a form", "_save": "Save"}
+    assert client.post("/admin/shop/author/add/", form).status_code == 302
+    author = Author.objects.get(name="from a form")
+    page = client.get("/admin/shop/author/")
+    assert page.status_code == 200 and b"Author object" in page.content
+    page = client.get(f"/admin/shop/author/{author.pk}/history/")
+    assert page.status_code == 200 and b"Added" in page.content
+    assert client.post(f"/admin/shop/author/{author.pk}/delete/", {"post": "yes"}).status_code == 302
+    assert not Author.objects.filter(pk=author.pk).exists()
+
+
+if __name__ == "__main__":
+    for step in (migrate, use_models, use_numbers, use_admin):
+        step()
+        print(step.__name__.replace("_", " "), "works")
+    run("migrate", "shop", "zero")
+    print("undoing works")

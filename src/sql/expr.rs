@@ -13,7 +13,7 @@ use super::error::{SqlError, code};
 use super::pattern;
 use super::plan::{check_setting, no_setting, setting};
 use super::select::subquery::{Answer, Answers, ValueSet};
-use super::system::{CatalogFunction, Known, System};
+use super::system::{CatalogFunction, Known};
 use super::value::{MAX_SCALE, Type, Value, check_numeric, date, integer};
 
 /// The most bytes that `||` makes. Queries within queries can double a text at every level, and running out of
@@ -126,6 +126,7 @@ pub(crate) enum Function {
     Lower,
     Upper,
     Length,
+    QuoteIdent,
     Concat,
     /// The day so many days after another one.
     AddDays,
@@ -250,6 +251,11 @@ impl Expr {
         !self.needs_only(&|e| !matches!(e, Self::Catalog(..)))
     }
 
+    /// Whether it uses the numbers of a sequence.
+    pub fn uses_numbers(&self) -> bool {
+        !self.needs_only(&|e| !matches!(e, Self::Catalog(f, ..) if f.is_about_numbers()))
+    }
+
     /// Whether `f` accepts every [`Expr::Column`] and [`Expr::Catalog`] in this.
     fn needs_only(&self, f: &impl Fn(&Self) -> bool) -> bool {
         match self {
@@ -321,14 +327,14 @@ impl Expr {
         &mut self,
         params: &[Value],
         now: &Value,
-        system: Option<&dyn Fn() -> Result<Arc<System>, SqlError>>,
+        know: Option<&dyn Fn(CatalogFunction) -> Known>,
     ) {
         self.visit(&mut |e| match e {
             Self::Param(index) => *e = Self::Const(params[*index].clone()),
             Self::Call(Function::Now, _) => *e = Self::Const(now.clone()),
-            Self::Catalog(_, _, known) => {
-                if let Some(system) = system {
-                    *known = Known(Some(system()));
+            Self::Catalog(function, _, known) => {
+                if let Some(know) = know {
+                    *known = know(*function);
                 }
                 e.simplify();
             }
@@ -373,7 +379,11 @@ impl Expr {
     /// Whether it is a function that returns something else every time.
     pub fn is_random(&self) -> bool {
         use Function::{UuidV4, UuidV7, UuidV7Beside};
-        matches!(self, Self::Call(UuidV7 | UuidV4 | UuidV7Beside, _))
+        match self {
+            Self::Call(UuidV7 | UuidV4 | UuidV7Beside, _) => true,
+            Self::Catalog(function, _, _) => function.has_effect(),
+            _ => false,
+        }
     }
 
     /// Whether this or something in it is what `f` looks for.
@@ -456,9 +466,10 @@ impl Expr {
     pub fn constant(&self) -> Option<Result<Value, SqlError>> {
         let mut varies = false;
         self.clone().visit(&mut |e| {
+            varies |= matches!(e, Self::Catalog(f, _, _) if f.is_about_numbers());
             varies |= matches!(
                 e,
-                Self::Catalog(_, _, Known(None))
+                Self::Catalog(_, _, Known::Nothing)
                     | Self::Column(_)
                     | Self::Param(_)
                     | Self::Subquery(_)
@@ -805,6 +816,10 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
         (Function::Abs(_), [Value::Numeric(n)]) => Value::Numeric(n.abs()),
         (Function::Lower, [Value::Text(text)]) => Value::Text(text.to_lowercase()),
         (Function::Upper, [Value::Text(text)]) => Value::Text(text.to_uppercase()),
+        (Function::QuoteIdent, [Value::Text(text)]) => {
+            check_text_len(text.len() + text.matches('"').count() + 2)?;
+            Value::Text(super::system::quoted(text))
+        }
         (Function::Length, [Value::Text(text)]) => Value::Int(text.chars().count() as i64),
         (Function::Concat, [Value::Text(a), Value::Text(b)]) => {
             check_text_len(a.len() + b.len())?;

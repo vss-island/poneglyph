@@ -1,0 +1,717 @@
+//! The numbers that rows get by themselves: `GENERATED … AS IDENTITY` and `serial`.
+//!
+//! Such a column has a sequence. That is an entry of its own in the list of tables, like an index, with a table of one
+//! row that says which number was the last. To take a number, that row has to change. So that not every new row waits for
+//! this, a node takes a block of numbers at once, in a commit of its own, and hands them out. What is left of a block
+//! when the node stops is lost, and the numbers of several nodes are not in the order of time.
+//!
+//! A sequence that a transaction makes is only there for that transaction. It counts in [`Numbers`], and the commit
+//! writes the row.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::time::{Duration, Instant};
+
+use tokio::task::block_in_place;
+
+use super::catalog::{Catalog, Column, Table, encode_row};
+use super::change::OwnRows;
+use super::error::{SqlError, code};
+use super::system::{CatalogFunction, number_of, oid_of};
+use super::value::{Type, Value};
+use super::{Database, read_error, select};
+use crate::numbers::{TableNumber, Time};
+use crate::types::{Error, Reject, RowKey, Transaction, Version, Write};
+
+/// How many numbers a node takes at once from a sequence that is rarely used.
+const SMALL_BLOCK: u64 = 32;
+/// The most that it takes. More doesn't help much, and they can all be lost.
+const LARGE_BLOCK: u64 = 1024;
+/// If a block was enough for less than this time, the next one is larger.
+const SOON: Duration = Duration::from_secs(1);
+
+/// The sequence of a column.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Sequence {
+    /// Shard 0 numbers it like a table.
+    pub number: TableNumber,
+    pub version: Version,
+    /// See [`Table::is_new`].
+    pub is_new: bool,
+    pub name: String,
+    /// The name of its table, and the position of the column there.
+    pub table: String,
+    pub column: usize,
+    pub ty: Type,
+    pub options: Options,
+    /// Its row, see [`State`].
+    rows: Arc<Table>,
+}
+
+/// What comes in which order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Options {
+    pub start: i64,
+    /// Not 0.
+    pub increment: i64,
+    /// `None` for that of the type.
+    pub min: Option<i64>,
+    pub max: Option<i64>,
+    /// Whether it starts again after the last one.
+    pub cycles: bool,
+}
+
+impl std::default::Default for Options {
+    fn default() -> Self {
+        Self {
+            start: 1,
+            increment: 1,
+            min: None,
+            max: None,
+            cycles: false,
+        }
+    }
+}
+
+impl Options {
+    /// The smallest and the largest number.
+    pub fn bounds(&self, ty: Type) -> (i64, i64) {
+        let (min, max) = match ty {
+            Type::Int2 => (i64::from(i16::MIN), i64::from(i16::MAX)),
+            Type::Int4 => (i64::from(i32::MIN), i64::from(i32::MAX)),
+            _ => (i64::MIN, i64::MAX),
+        };
+        let (min, max) = match self.increment > 0 {
+            true => (1, max),
+            false => (min, -1),
+        };
+        (self.min.unwrap_or(min), self.max.unwrap_or(max))
+    }
+}
+
+/// The last number that somebody took.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct State {
+    last: i64,
+    /// False if `last` is still to come, as after `setval(…, false)`.
+    is_called: bool,
+}
+
+/// Numbers that somebody has taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Taken {
+    first: i64,
+    /// At least 1.
+    count: u64,
+    /// That of the sequence afterwards.
+    state: State,
+}
+
+impl Sequence {
+    pub fn new(
+        name: String,
+        (number, version): (TableNumber, Version),
+        of: &Table,
+        column: usize,
+        options: Options,
+    ) -> Self {
+        let rows = Table {
+            number,
+            version,
+            is_new: false,
+            name: name.clone(),
+            columns: vec![
+                Column::new("sequence", Type::Int8),
+                Column::new("last_value", Type::Int8),
+                Column::new("is_called", Type::Bool),
+            ],
+            key: vec![0],
+            placed_by: Some(vec![0]),
+            checks: Vec::new(),
+            references: Vec::new(),
+            indexes: Vec::new(),
+            sequences: Vec::new(),
+        };
+        Self {
+            number,
+            version,
+            is_new: false,
+            name,
+            table: of.name.clone(),
+            column,
+            ty: of.columns[column].ty,
+            options,
+            rows: Arc::new(rows),
+        }
+    }
+
+    pub fn oid(&self) -> i64 {
+        oid_of(self.number)
+    }
+
+    /// The key of its row. The number is in there too, so that not all sequences are on the same shard.
+    fn key(&self) -> RowKey {
+        self.rows.row_key(&self.row(State {
+            last: 0,
+            is_called: false,
+        }))
+    }
+
+    fn row(&self, state: State) -> [Value; 3] {
+        [
+            Value::Int(self.number.get().into()),
+            Value::Int(state.last),
+            Value::Bool(state.is_called),
+        ]
+    }
+
+    /// Takes the next numbers, at most `count`.
+    fn take(&self, state: Option<State>, count: u64) -> Result<Taken, SqlError> {
+        let Options {
+            start,
+            increment,
+            cycles,
+            ..
+        } = self.options;
+        let (min, max) = self.options.bounds(self.ty);
+        let is_inside = |n: &i64| (min..=max).contains(n);
+        let next = match state {
+            None => Some(start),
+            Some(State {
+                last,
+                is_called: false,
+            }) => Some(last),
+            Some(State { last, .. }) => last.checked_add(increment).filter(is_inside),
+        };
+        let (what, end, other_end) = match increment > 0 {
+            true => ("maximum", max, min),
+            false => ("minimum", min, max),
+        };
+        let first = next.or(cycles.then_some(other_end)).ok_or_else(|| {
+            let message = format!(
+                "nextval: reached {what} value of sequence \"{}\" ({end})",
+                self.name
+            );
+            SqlError::new(code::SEQUENCE_LIMIT, message)
+        })?;
+        let left = end.abs_diff(first) / increment.unsigned_abs();
+        let more = left.min(count.max(1) - 1);
+        // It fits, because it isn't beyond the end.
+        let last = i128::from(first) + i128::from(increment) * i128::from(more);
+        Ok(Taken {
+            first,
+            count: more + 1,
+            state: State {
+                last: last as i64,
+                is_called: true,
+            },
+        })
+    }
+
+    fn check_inside(&self, value: i64) -> Result<(), SqlError> {
+        let (min, max) = self.options.bounds(self.ty);
+        if (min..=max).contains(&value) {
+            return Ok(());
+        }
+        let message = format!(
+            "setval: value {value} is out of bounds for sequence \"{}\" ({min}..{max})",
+            self.name
+        );
+        Err(SqlError::new(code::OUT_OF_RANGE, message))
+    }
+}
+
+/// The numbers of a sequence that a node has taken and not handed out yet.
+#[derive(Debug)]
+pub(super) struct Block {
+    next: i64,
+    left: u64,
+    /// How many it had at first.
+    size: u64,
+    taken_at: Instant,
+}
+
+/// The blocks of a node. Whoever refills one keeps it locked, so that the others wait for that.
+#[derive(Debug, std::default::Default)]
+pub(super) struct Blocks(Mutex<HashMap<TableNumber, Arc<Mutex<Option<Block>>>>>);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The same for something that can take long. This thread has other things to do then, and what the owner of the lock
+/// waits for can be among them.
+fn wait_for<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => block_in_place(|| lock(mutex)),
+    }
+}
+
+impl Blocks {
+    fn of(&self, number: TableNumber) -> Arc<Mutex<Option<Block>>> {
+        lock(&self.0).entry(number).or_default().clone()
+    }
+
+    /// Forgets the blocks of sequences that are gone.
+    pub fn keep_those_in(&self, catalog: &Catalog) {
+        lock(&self.0).retain(|number, _| catalog.sequence(*number).is_some());
+    }
+}
+
+impl Database {
+    /// The next number of a sequence that others can use too.
+    fn next_number(&self, sequence: &Arc<Sequence>) -> Result<i64, SqlError> {
+        let block = self.blocks.of(sequence.number);
+        let mut block = wait_for(&block);
+        let has_some = |b: &&mut Block| b.left > 0;
+        if let Some(block) = block.as_mut().filter(has_some) {
+            let number = block.next;
+            block.left -= 1;
+            if block.left > 0 {
+                block.next += sequence.options.increment;
+            }
+            return Ok(number);
+        }
+        let size = match &*block {
+            Some(old) if old.taken_at.elapsed() < SOON => (old.size * 2).min(LARGE_BLOCK),
+            _ => SMALL_BLOCK,
+        };
+        let mut found = None;
+        let sequence = self.change_sequence(sequence, |sequence, state| {
+            let taken = sequence.take(state, size)?;
+            found = Some(taken);
+            Ok(taken.state)
+        })?;
+        let taken = found.expect("it was just taken");
+        let increment = sequence.options.increment;
+        *block = Some(Block {
+            next: taken.first.saturating_add(increment),
+            left: taken.count - 1,
+            size,
+            taken_at: Instant::now(),
+        });
+        Ok(taken.first)
+    }
+
+    /// Makes `value` the last number, or the next one if it isn't called. Other nodes still use up their blocks.
+    fn set_number(&self, sequence: &Arc<Sequence>, state: State) -> Result<(), SqlError> {
+        let block = self.blocks.of(sequence.number);
+        let mut block = wait_for(&block);
+        *block = None;
+        self.change_sequence(sequence, |sequence, _| {
+            sequence.check_inside(state.last)?;
+            Ok(state)
+        })?;
+        Ok(())
+    }
+
+    /// Changes the row of a sequence in a transaction of its own. `change` can be called several times, because others
+    /// may be faster. Returns the sequence as it was then.
+    fn change_sequence(
+        &self,
+        sequence: &Arc<Sequence>,
+        mut change: impl FnMut(&Sequence, Option<State>) -> Result<State, SqlError>,
+    ) -> Result<Arc<Sequence>, SqlError> {
+        let mut sequence = sequence.clone();
+        block_in_place(|| {
+            loop {
+                let (state, expected) = self.read_sequence(&sequence)?;
+                let new = change(&sequence, state)?;
+                let write = Write::ChangeRow {
+                    key: sequence.key(),
+                    expected,
+                    value: Some(encode_row(&sequence.row(new))),
+                };
+                let mut transaction = Transaction::new();
+                transaction.writes.push(write);
+                transaction
+                    .versions
+                    .insert(sequence.number, sequence.version);
+                match self.ledger.commit_and_wait(transaction) {
+                    Ok(_) => return Ok(sequence),
+                    Err(Error::Rejected(Reject::RowChanged(_) | Reject::AlreadyExists(_))) => {}
+                    Err(Error::Rejected(Reject::Outdated(_))) => {
+                        // Somebody has altered or dropped it.
+                        self.reload_catalog().map_err(read_error)?;
+                        let newest = self.catalog();
+                        let newest = newest.sequence(sequence.number);
+                        sequence = newest
+                            .ok_or_else(|| SqlError::no_table(&sequence.name))?
+                            .clone();
+                    }
+                    // Whether these numbers are taken now doesn't matter, because nobody has them.
+                    Err(e) => return Err(read_error(e)),
+                }
+            }
+        })
+    }
+
+    /// `None` as long as nobody has taken a number.
+    fn read_sequence(
+        &self,
+        sequence: &Sequence,
+    ) -> Result<(Option<State>, Option<Time>), SqlError> {
+        let key = vec![Value::Int(sequence.number.get().into())];
+        let nothing = OwnRows::default();
+        let found = select::rows_with_keys(self, &sequence.rows, vec![key], &nothing)?;
+        Ok(match found.first().map(|row| &row[..]) {
+            None => (None, None),
+            Some([_, Value::Int(last), Value::Bool(is_called), Value::Int(at)]) => {
+                let state = State {
+                    last: *last,
+                    is_called: *is_called,
+                };
+                (Some(state), Some(Time::new(*at as u64)))
+            }
+            Some(other) => unreachable!("{other:?} is no row of a sequence"),
+        })
+    }
+}
+
+/// What a connection knows about sequences.
+pub(crate) struct Numbers {
+    db: Arc<Database>,
+    session: Mutex<OfSession>,
+    /// Whether the transaction may only read.
+    is_read_only: AtomicBool,
+}
+
+#[derive(std::default::Default)]
+struct OfSession {
+    /// The last number that the connection has got from each sequence.
+    last_of: HashMap<TableNumber, i64>,
+    /// The sequence that it has used last, and its last number.
+    last: Option<(TableNumber, i64)>,
+    /// The sequences that the open transaction makes, as far as it has used them. ROLLBACK TO doesn't undo that, like
+    /// for other sequences.
+    new: HashMap<TableNumber, OfNew>,
+}
+
+#[derive(Clone, Copy, std::default::Default)]
+struct OfNew {
+    state: Option<State>,
+    /// As in [`OfSession::last_of`].
+    last: Option<i64>,
+}
+
+impl std::fmt::Debug for Numbers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Numbers")
+    }
+}
+
+impl Numbers {
+    pub fn new(db: Arc<Database>) -> Self {
+        Self {
+            db,
+            session: Mutex::default(),
+            is_read_only: AtomicBool::new(false),
+        }
+    }
+
+    pub fn set_read_only(&self, is_read_only: bool) {
+        self.is_read_only.store(is_read_only, Ordering::Relaxed);
+    }
+
+    /// The open transaction makes a sequence with this number. An earlier one can have had the same.
+    pub fn starts_new(&self, number: TableNumber) {
+        lock(&self.session).new.remove(&number);
+    }
+
+    /// The row of a new sequence at the commit, if the transaction has used it.
+    pub fn new_row(&self, sequence: &Sequence) -> Option<(RowKey, Arc<[u8]>)> {
+        let session = lock(&self.session);
+        let state = session.new.get(&sequence.number)?.state?;
+        Some((sequence.key(), encode_row(&sequence.row(state))))
+    }
+
+    /// The transaction that has made these is committed.
+    pub fn keep_new(&self, numbers: impl Iterator<Item = TableNumber>) {
+        let mut session = lock(&self.session);
+        for number in numbers {
+            let new = session.new.remove(&number);
+            if let Some(last) = new.and_then(|new| new.last) {
+                session.last_of.insert(number, last);
+            }
+        }
+    }
+
+    /// Runs a function such as `nextval`. None of the arguments is null.
+    pub fn call(
+        &self,
+        function: CatalogFunction,
+        catalog: &Catalog,
+        args: &[Value],
+    ) -> Result<Value, SqlError> {
+        let [oid, args @ ..] = args else {
+            let last = lock(&self.session).last;
+            let message = "lastval is not yet defined in this session";
+            let last = last.ok_or_else(|| SqlError::new(code::NOT_POSSIBLE_NOW, message))?;
+            return Ok(Value::Int(last.1));
+        };
+        let Value::Int(oid) = *oid else {
+            unreachable!("{oid:?} is no oid");
+        };
+        let sequence = self.sequence(oid, catalog)?;
+        let number = sequence.number;
+        let what = match function {
+            CatalogFunction::NextNumber => "nextval()",
+            CatalogFunction::SetNumber => "setval()",
+            _ => {
+                let session = lock(&self.session);
+                let last = match sequence.is_new {
+                    true => session.new.get(&number).and_then(|new| new.last),
+                    false => session.last_of.get(&number).copied(),
+                };
+                let name = &sequence.name;
+                let last = last.ok_or_else(|| {
+                    let message = format!(
+                        "currval of sequence \"{name}\" is not yet defined in this session"
+                    );
+                    SqlError::new(code::NOT_POSSIBLE_NOW, message)
+                });
+                return Ok(Value::Int(last?));
+            }
+        };
+        if self.is_read_only.load(Ordering::Relaxed) {
+            let message = format!("cannot execute {what} in a read-only transaction");
+            return Err(SqlError::new(code::READ_ONLY, message));
+        }
+        if let [Value::Int(value), rest @ ..] = args {
+            let is_called = !matches!(rest, [Value::Bool(false)]);
+            let state = State {
+                last: *value,
+                is_called,
+            };
+            sequence.check_inside(*value)?;
+            if !sequence.is_new {
+                self.db.set_number(&sequence, state)?;
+            }
+            let mut session = lock(&self.session);
+            if let Some((_, last)) = session.last.as_mut().filter(|(last, _)| *last == number)
+                && is_called
+            {
+                *last = *value;
+            }
+            if sequence.is_new {
+                let new = session.new.entry(number).or_default();
+                new.state = Some(state);
+                new.last = is_called.then_some(*value).or(new.last);
+            } else if is_called {
+                session.last_of.insert(number, *value);
+            }
+            return Ok(Value::Int(*value));
+        }
+        let next = match sequence.is_new {
+            true => {
+                let mut session = lock(&self.session);
+                let new = session.new.entry(number).or_default();
+                let taken = sequence.take(new.state, 1)?;
+                (new.state, new.last) = (Some(taken.state), Some(taken.first));
+                taken.first
+            }
+            false => {
+                let next = self.db.next_number(&sequence)?;
+                lock(&self.session).last_of.insert(number, next);
+                next
+            }
+        };
+        lock(&self.session).last = Some((number, next));
+        Ok(Value::Int(next))
+    }
+
+    fn sequence(&self, oid: i64, catalog: &Catalog) -> Result<Arc<Sequence>, SqlError> {
+        let number = number_of(oid);
+        if let Some(sequence) = number.and_then(|number| catalog.sequence(number)) {
+            return Ok(sequence.clone());
+        }
+        // It can be from after the query began.
+        let newest = self.db.catalog();
+        let system = [catalog.system(), newest.system()];
+        if let Some(sequence) = number.and_then(|number| newest.sequence(number)) {
+            return Ok(sequence.clone());
+        }
+        let name = system.into_iter().find_map(|system| system.name_of(oid));
+        Err(match name {
+            Some(name) => {
+                SqlError::new(code::WRONG_OBJECT, format!("\"{name}\" is not a sequence"))
+            }
+            None => {
+                let message = format!("could not open relation with OID {oid}");
+                SqlError::new(code::NO_TABLE, message)
+            }
+        })
+    }
+}
+
+/// What is stored about a sequence, in the list of tables.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NewSequence {
+    /// The name of the table.
+    pub table: String,
+    pub column: usize,
+    pub options: Options,
+}
+
+/// Says that a definition is one of a sequence, see [`Listing`](super::catalog::Listing).
+pub(super) const SEQUENCE_VERSION: i64 = 11;
+
+impl NewSequence {
+    pub fn of(sequence: &Sequence) -> Self {
+        Self {
+            table: sequence.table.clone(),
+            column: sequence.column,
+            options: sequence.options,
+        }
+    }
+
+    pub fn encode(&self) -> Arc<[u8]> {
+        let Options {
+            start,
+            increment,
+            min,
+            max,
+            cycles,
+        } = self.options;
+        let optional = |n: Option<i64>| n.map_or(Value::Null, Value::Int);
+        encode_row(&[
+            Value::Int(SEQUENCE_VERSION),
+            Value::Text(self.table.clone()),
+            Value::Int(self.column as i64),
+            Value::Int(start),
+            Value::Int(increment),
+            optional(min),
+            optional(max),
+            Value::Bool(cycles),
+        ])
+    }
+
+    pub fn decode(definition: &[u8]) -> Option<Self> {
+        let values = super::addition::load_row(definition)?;
+        let [
+            Value::Int(SEQUENCE_VERSION),
+            Value::Text(table),
+            Value::Int(column),
+            Value::Int(start),
+            Value::Int(increment),
+            min,
+            max,
+            Value::Bool(cycles),
+        ] = &*values
+        else {
+            return None;
+        };
+        let optional = |value: &Value| match value {
+            Value::Null => Some(None),
+            Value::Int(n) => Some(Some(*n)),
+            _ => None,
+        };
+        (*increment != 0).then_some(Self {
+            table: table.clone(),
+            column: usize::try_from(*column).ok()?,
+            options: Options {
+                start: *start,
+                increment: *increment,
+                min: optional(min)?,
+                max: optional(max)?,
+                cycles: *cycles,
+            },
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sequence(ty: Type, options: Options) -> Sequence {
+        let mut table = Table::of_numbers(TableNumber::new(1), 1);
+        table.columns[0].ty = ty;
+        Sequence::new("s".into(), (TableNumber::new(2), 0), &table, 0, options)
+    }
+
+    fn all(sequence: &Sequence, count: u64) -> (Vec<i64>, Option<SqlError>) {
+        let (mut state, mut found) = (None, Vec::new());
+        loop {
+            match sequence.take(state, count) {
+                Ok(taken) => {
+                    let numbers = (0..taken.count as i64)
+                        .map(|n| taken.first + n * sequence.options.increment);
+                    found.extend(numbers);
+                    assert_eq!(*found.last().unwrap(), taken.state.last);
+                    state = Some(taken.state);
+                }
+                Err(e) => return (found, Some(e)),
+            }
+            if found.len() > 100_000 {
+                return (found, None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_sequence_ends_with_its_type_and_no_block_changes_that() {
+        for count in [1, 7, 1024] {
+            let (found, error) = all(&sequence(Type::Int2, Options::default()), count);
+            assert!(found.into_iter().eq(1..=32767));
+            let error = error.unwrap();
+            assert_eq!(error.code, code::SEQUENCE_LIMIT);
+            assert_eq!(
+                error.message,
+                "nextval: reached maximum value of sequence \"s\" (32767)"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sequence_goes_down_and_around() {
+        let options = Options {
+            start: 5,
+            increment: -3,
+            min: Some(-2),
+            max: Some(6),
+            cycles: true,
+        };
+        for count in [1, 2, 3, 10] {
+            let (found, _) = all(&sequence(Type::Int8, options), count);
+            assert_eq!(found[..7], [5, 2, -1, 6, 3, 0, 6]);
+        }
+    }
+
+    #[test]
+    fn a_sequence_reaches_the_ends_of_its_type() {
+        for (increment, start) in [(i64::MAX, 1), (i64::MIN, -1), (1, i64::MAX - 1)] {
+            let options = Options {
+                start,
+                increment,
+                ..Options::default()
+            };
+            let (found, error) = all(&sequence(Type::Int8, options), 1024);
+            assert_eq!(found[0], start);
+            assert!(error.is_some());
+        }
+    }
+
+    #[test]
+    fn a_sequence_can_be_read_back() {
+        let new = NewSequence {
+            table: "t".into(),
+            column: 3,
+            options: Options {
+                start: 5,
+                increment: -3,
+                min: None,
+                max: Some(6),
+                cycles: true,
+            },
+        };
+        let bytes = new.encode();
+        assert_eq!(NewSequence::decode(&bytes), Some(new));
+        for len in 0..bytes.len() {
+            assert_eq!(NewSequence::decode(&bytes[..len]), None);
+        }
+    }
+}

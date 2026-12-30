@@ -36,7 +36,8 @@ use super::bind::{Aggregate, cast, name_of};
 use super::catalog::{Catalog, Relation, Table};
 use super::error::SqlError;
 use super::expr::Expr;
-use super::system::{Known, System};
+use super::sequence::NewSequence;
+use super::system::{CatalogFunction, Known};
 use super::value::{Type, Value};
 use crate::numbers::TableNumber;
 use crate::shard::MAX_TRANSACTION;
@@ -67,6 +68,8 @@ pub(crate) enum Plan {
     CreateTable {
         /// Without its references.
         table: Arc<Table>,
+        /// Those of its columns.
+        sequences: Vec<NewSequence>,
         references: Vec<NewReference>,
         uniques: Vec<NewUnique>,
         if_not_exists: bool,
@@ -219,19 +222,19 @@ impl Insert {
     }
 
     /// The same with what is known about all tables, or `None` if it doesn't need that.
-    pub fn knowing(&self, system: impl FnOnce() -> Result<Arc<System>, SqlError>) -> Option<Self> {
+    pub fn knowing(&self, know: impl Fn(CatalogFunction) -> Known) -> Option<Self> {
         self.looks_up.then(|| {
             let mut insert = self.clone();
-            insert.visit(&mut knowing(system()));
+            insert.visit(&mut knowing(know));
             insert
         })
     }
 }
 
-fn knowing(system: Result<Arc<System>, SqlError>) -> impl FnMut(&mut Expr) {
+fn knowing(know: impl Fn(CatalogFunction) -> Known) -> impl FnMut(&mut Expr) {
     move |e| {
-        if let Expr::Catalog(_, _, known) = e {
-            *known = Known(Some(system.clone()));
+        if let Expr::Catalog(function, _, known) = e {
+            *known = know(*function);
         }
     }
 }
@@ -300,10 +303,10 @@ impl Change {
     }
 
     /// The same with what is known about all tables, or `None` if it doesn't need that.
-    pub fn knowing(&self, system: impl FnOnce() -> Result<Arc<System>, SqlError>) -> Option<Self> {
+    pub fn knowing(&self, know: impl Fn(CatalogFunction) -> Known) -> Option<Self> {
         self.looks_up.then(|| {
             let mut change = self.clone();
-            change.visit(&mut knowing(system()));
+            change.visit(&mut knowing(know));
             change
         })
     }

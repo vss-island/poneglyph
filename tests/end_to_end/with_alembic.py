@@ -14,13 +14,13 @@ PORT = int(sys.argv[1])
 def first(op):
     op.create_table(
         "customers",
-        sa.Column("id", sa.Integer, primary_key=True, autoincrement=False),
+        sa.Column("id", sa.Integer, primary_key=True),
         sa.Column("name", sa.Text),
         sa.Column("fax", sa.Text),
     )
     op.create_table(
         "bills",
-        sa.Column("id", sa.Integer, primary_key=True, autoincrement=False),
+        sa.Column("id", sa.Integer, sa.Identity(start=5), primary_key=True),
         sa.Column("customer", sa.Integer),
         sa.Column("amount", sa.BigInteger, nullable=False),
     )
@@ -30,7 +30,7 @@ def first(op):
 def second(op):
     """Changes tables of the first one, and fills them."""
     customers = sa.table("customers", sa.column("id"), sa.column("name"))
-    op.bulk_insert(customers, [{"id": 1, "name": "ann"}, {"id": 2, "name": "bob"}])
+    op.bulk_insert(customers, [{"name": "ann"}, {"name": "bob"}])
     op.add_column("bills", sa.Column("state", sa.String(10), server_default="open", nullable=False))
     op.create_index("ix_bills_customer", "bills", ["customer"])
     op.drop_table("mistakes")
@@ -61,14 +61,14 @@ metadata = sa.MetaData()
 sa.Table(
     "accounts",
     metadata,
-    sa.Column("id", sa.Integer, primary_key=True, autoincrement=False),
+    sa.Column("id", sa.Integer, primary_key=True),
     sa.Column("name", sa.Text, nullable=False, unique=True),
     sa.Column("email", sa.Text, unique=True),
 )
 sa.Table(
     "bills",
     metadata,
-    sa.Column("id", sa.Integer, primary_key=True, autoincrement=False),
+    sa.Column("id", sa.Integer, sa.Identity(start=5), primary_key=True),
     sa.Column("customer", sa.Integer, sa.ForeignKey("accounts.id"), index=True),
     sa.Column("cents", sa.BigInteger, nullable=False),
     sa.Column("state", sa.String(10), server_default="open", nullable=False),
@@ -94,6 +94,10 @@ def check(engine):
             continue
         raise AssertionError(f"{sql} has worked")
     with engine.begin() as connection:
+        # The numbers go on after those of the migrations, where they were used.
+        account = connection.execute(sa.insert(metadata.tables["accounts"]).values(name="cid"))
+        bill = connection.execute(sa.insert(metadata.tables["bills"]).values(customer=1, cents=1))
+        assert account.inserted_primary_key.id > 2 and bill.inserted_primary_key.id == 5
         op = Operations(MigrationContext.configure(connection))
         op.drop_table("bills")
         op.drop_table("accounts")

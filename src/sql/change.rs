@@ -23,6 +23,7 @@ use super::error::SqlError;
 use super::expr::Expr;
 use super::plan::{Change, MAX_CHANGED, Subquery};
 use super::select::{self, subquery::Answers};
+use super::sequence::Numbers;
 use super::value::Value;
 use super::{Database, ledger_error};
 use crate::numbers::{RowPlace, Time};
@@ -382,6 +383,8 @@ pub(crate) struct OwnRows {
     looked_at: Mutex<Vec<RowKey>>,
     /// Those that its subqueries have looked at.
     kept: Mutex<Vec<RowKey>>,
+    /// What the connection knows about sequences. `None` if no statement of a client reads these rows.
+    pub(super) numbers: Option<Arc<Numbers>>,
     /// How much work it has left to the shards so far, see [`MAX_WORK`].
     work: usize,
     /// The size of all rows that were put here, also of those that later ones have replaced.
@@ -399,6 +402,7 @@ impl Clone for OwnRows {
             changed: self.changed.clone(),
             looked_at: list(&self.looked_at),
             kept: list(&self.kept),
+            numbers: self.numbers.clone(),
             work: self.work,
             bytes: self.bytes,
         }
@@ -438,6 +442,14 @@ pub(crate) struct OwnRow {
 }
 
 impl OwnRows {
+    /// Those of a transaction that has done nothing yet, on this connection.
+    pub fn with(numbers: &Arc<Numbers>) -> Self {
+        Self {
+            numbers: Some(numbers.clone()),
+            ..Self::default()
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.rows.len()
     }
