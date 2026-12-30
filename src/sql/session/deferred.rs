@@ -68,18 +68,21 @@ impl Open {
     ) -> Result<(), SqlError> {
         let catalog = self.own.catalog(db);
         for name in names {
+            let of_name = |r: &&Reference| r.name == *name;
             let references = catalog.all_tables().flat_map(|table| &table.references);
-            let mut found = references.filter(|r| r.name == *name).peekable();
+            let mut deferrals = references.filter(of_name).map(|r| r.deferral).peekable();
+            // These can't wait.
             let is_other = |table: &Arc<Table>| {
                 table.checks.iter().any(|check| check.name == *name)
                     || table.uniques().any(|(_, unique)| unique.name == *name)
                     || *name == format!("{}_pkey", table.name)
             };
-            if found.peek().is_none() && !catalog.all_tables().any(is_other) {
+            let has_other = catalog.all_tables().any(is_other);
+            if deferrals.peek().is_none() && !has_other {
                 let message = format!("constraint \"{name}\" does not exist");
                 return Err(SqlError::new(code::NO_SETTING, message));
             }
-            if is_deferred && found.all(|r| r.deferral == Deferral::Never) {
+            if is_deferred && (has_other || deferrals.any(|d| d == Deferral::Never)) {
                 let message = format!("constraint \"{name}\" is not deferrable");
                 return Err(SqlError::new(code::WRONG_OBJECT, message));
             }
@@ -94,20 +97,24 @@ impl Open {
             return Ok(());
         }
         self.check_noted(db)?;
+        // By table and by the definition that the rows were written with, which can be an older one if the table is new.
         let mut written = BTreeMap::new();
         for (write, source) in self.writes.writes.iter().zip(&self.sources) {
             if let (Source::Row(table, _), Some(row)) = (source, new_row(write))
                 && !self.own.has_dropped(table)
             {
+                let rows = written.entry((table.number, Arc::as_ptr(table)));
+                let (table, rows) = rows.or_insert_with(|| {
+                    let newest = catalog.table_with(table.number).filter(|t| t.is_new);
+                    let newest = newest.map(|newest| new_tables::for_rows_of(table, newest));
+                    (newest.unwrap_or_else(|| table.clone()), Vec::new())
+                });
                 let row = table.decode_row(row).expect("it was just encoded");
-                let rows = written.entry(table.number).or_insert((table, Vec::new()));
-                rows.0 = table;
-                rows.1.push((None, row));
+                rows.push((None, row));
             }
         }
-        for (table, rows) in written.into_values() {
-            let table = catalog.table_with(table.number).unwrap_or(table);
-            self.check_references_now(db, table, &rows, |r| r.deferral != Deferral::Never)?;
+        for (table, rows) in written.values() {
+            self.check_references_now(db, table, rows, |r| r.deferral != Deferral::Never)?;
         }
         Ok(())
     }

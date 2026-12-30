@@ -637,10 +637,11 @@ impl Session {
                 Ok(Outcome::Done("SET"))
             }
             Plan::SetConstraints { names, is_deferred } => {
-                // Without BEGIN, it would end with the statement.
-                if let Some(open) = &mut self.transaction {
-                    block_in_place(|| open.set_constraints(&self.db, names, *is_deferred))?;
-                }
+                // Without BEGIN, it ends with the statement, and only a wrong name matters.
+                let mut alone = None;
+                let open = self.transaction.as_mut();
+                let open = open.unwrap_or_else(|| alone.insert(Open::new(true)));
+                block_in_place(|| open.set_constraints(&self.db, names, *is_deferred))?;
                 Ok(Outcome::Done("SET CONSTRAINTS"))
             }
             Plan::Show { name, value } => Ok(Outcome::Rows {

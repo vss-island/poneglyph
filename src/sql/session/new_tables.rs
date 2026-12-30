@@ -20,7 +20,7 @@ pub(super) fn next_view() -> u64 {
 
 /// The newest definition of a table for rows that were written with an `old` one. A foreign key that was added after that
 /// with `NOT VALID` isn't about them.
-fn for_rows_of(old: &Table, newest: &Arc<Table>) -> Arc<Table> {
+pub(super) fn for_rows_of(old: &Table, newest: &Arc<Table>) -> Arc<Table> {
     // The names can have changed since.
     let is_known = |columns: &[usize]| old.references.iter().any(|r| r.columns == columns);
     let mut references = newest.references.iter();
