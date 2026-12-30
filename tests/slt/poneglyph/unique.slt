@@ -51,7 +51,7 @@ SELECT count(*) FROM t
 3
 
 statement error (0A000)
-CREATE UNIQUE INDEX ON t (name)
+CREATE UNIQUE INDEX ON t (name) WHERE id > 1
 
 statement error (0A000)
 CREATE TABLE u (id int PRIMARY KEY, name text UNIQUE DEFERRABLE)

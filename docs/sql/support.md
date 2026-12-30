@@ -7,12 +7,12 @@ into the box to search this page.
 
 | Feature | Supported | Notes |
 | --- | --- | --- |
-| `CREATE TABLE`, `IF NOT EXISTS` | Yes | Every table needs a primary key. See [Design your tables](../guides/design-tables.md) |
+| `CREATE TABLE`, `IF NOT EXISTS` | Yes | Give most tables a primary key. See [Design your tables](../guides/design-tables.md) |
 | `ALTER TABLE` | Mostly | Add, drop, rename and widen columns, and constraints. See [Change tables in use](../guides/change-tables.md) |
 | `DROP TABLE`, `DROP INDEX`, `DROP VIEW`, `CASCADE` | Yes | |
-| `CREATE INDEX` | Mostly | No `WHERE`, `INCLUDE`, `DESC` or expressions, and no `CREATE UNIQUE INDEX`. See [Indexes](indexes.md) |
-| `CREATE INDEX CONCURRENTLY` | No | Leave the word out. An index never keeps anybody from writing |
-| `CREATE TABLE … AS`, temporary tables | No | Create the table, then use `INSERT … SELECT` |
+| `CREATE INDEX`, `CREATE UNIQUE INDEX`, `CONCURRENTLY` | Mostly | No `WHERE`, `INCLUDE`, `DESC` or expressions. See [Indexes](indexes.md) |
+| `CREATE TABLE … AS`, `WITH NO DATA` | Yes | At most 768 KiB of rows, and without changes in `WITH` |
+| Temporary tables | No | Use an ordinary one |
 | `PARTITION BY HASH` | Partly | Chooses the shard of a row. There are no `PARTITION OF` tables |
 | `CREATE VIEW`, `OR REPLACE`, `ALTER VIEW … RENAME` | Mostly | For reading, not for changing rows. See [Views](views.md) |
 | Materialized and temporary views | No | |
@@ -28,7 +28,7 @@ into the box to search this page.
 | `UPDATE … FROM`, `DELETE … USING` | Yes | |
 | `UPDATE … SET (a, b) = (…)` | Yes | With values, `ROW (…)` or a `SELECT`, not with `VALUES` |
 | `MERGE` | No | Use `ON CONFLICT` |
-| `TRUNCATE` | No | Use `DELETE`, or drop the table and create it again |
+| `TRUNCATE` | Yes | Also with `CASCADE` and `RESTART IDENTITY`. See [Empty a table](../guides/change-tables.md#empty-a-table) |
 | `COPY … FROM STDIN`, `TO STDOUT` | Mostly | Text, CSV and binary, but no files on the server. See [Load and save many rows](../guides/load-data.md) |
 | `SELECT DISTINCT`, `DISTINCT ON` | Yes | |
 | `JOIN`: inner, left, right, full, cross | Yes | With `ON`, `USING` or commas |

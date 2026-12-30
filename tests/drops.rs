@@ -73,7 +73,14 @@ fn step(connection: &mut Connection, rng: &mut Rng, lives: &AtomicI64) -> (bool,
             dropped = result.is_ok();
             result
         }
-        6 | 7 => {
+        6 => {
+            let life = format!("ALTER TABLE t{n} ALTER COLUMN life SET DEFAULT {life}");
+            let sql = ["BEGIN".into(), format!("TRUNCATE t{n}"), life];
+            let result = run(connection, &sql).and_then(|()| run(connection, &["COMMIT".into()]));
+            dropped = result.is_ok();
+            result
+        }
+        7 | 39 => {
             let sql = format!("CREATE INDEX IF NOT EXISTS i{n} ON t{n} (life, id)");
             run(connection, &[sql])
         }
@@ -170,6 +177,81 @@ fn tables_come_and_go_while_clients_use_them() {
     assert_eq!(contents(&open(&copy)), contents(&database));
 }
 
+/// `TRUNCATE` leaves no row that refers to one that is gone, and keeps the numbers of columns, also for the next start.
+#[test]
+fn tables_are_emptied_while_clients_use_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let database = Arc::new(Database::create(&path, 4).unwrap());
+    let mut connection = database.connect().unwrap();
+    for sql in [
+        "CREATE TABLE p (id int PRIMARY KEY)",
+        "CREATE TABLE c (id serial PRIMARY KEY, p int NOT NULL REFERENCES p)",
+        "CREATE INDEX c_p ON c (p)",
+    ] {
+        connection.run(sql).unwrap();
+    }
+    let (emptied, added) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let is_over = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for client in 0..4 {
+            let mut connection = database.connect().unwrap();
+            let (is_over, emptied, added) = (&is_over, &emptied, &added);
+            scope.spawn(move || {
+                let mut rng = Rng(common::first_seed() + client);
+                while !is_over.load(Ordering::Relaxed) {
+                    let id = rng.below(10);
+                    let (sql, done) = match rng.below(40) {
+                        0 => ("TRUNCATE p CASCADE".into(), Some(emptied)),
+                        1 => ("TRUNCATE c, p".into(), Some(emptied)),
+                        2 => ("TRUNCATE c".into(), Some(emptied)),
+                        3 => (format!("DELETE FROM p WHERE id = {id}"), None),
+                        4..15 => (
+                            format!("INSERT INTO p VALUES ({id}) ON CONFLICT DO NOTHING"),
+                            None,
+                        ),
+                        _ => (format!("INSERT INTO c (p) VALUES ({id})"), Some(added)),
+                    };
+                    match (run(&mut connection, &[sql]), done) {
+                        (Ok(()), Some(done)) => {
+                            done.fetch_add(1, Ordering::Relaxed);
+                        }
+                        (Ok(()), None) => {}
+                        (Err(code), _) => assert!(["23503", "40001"].contains(&&*code), "{code}"),
+                    }
+                }
+            });
+        }
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(20)
+            && (emptied.load(Ordering::Relaxed) < 50 || added.load(Ordering::Relaxed) < 200)
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        is_over.store(true, Ordering::Relaxed);
+    });
+    println!("{emptied:?} times emptied, {added:?} rows added");
+    assert!(emptied.into_inner() >= 50 && added.into_inner() >= 200);
+    let number =
+        |connection: &mut Connection, sql: &str| match connection.run(sql).unwrap().rows[0][0] {
+            Value::Int(n) => n,
+            ref other => panic!("{other:?}"),
+        };
+    let orphans = "SELECT count(*) FROM c WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.id = c.p)";
+    assert_eq!(number(&mut connection, orphans), 0);
+    connection.run("TRUNCATE p, c").unwrap();
+    connection.run("INSERT INTO p VALUES (1)").unwrap();
+    let insert = "INSERT INTO c (p) VALUES (1) RETURNING id";
+    let last = number(&mut connection, insert);
+    drop(connection);
+    drop(database);
+    // The definition of the sequence is an older one than that of its table.
+    let mut connection = Arc::new(Database::open(&path).unwrap()).connect().unwrap();
+    assert!(number(&mut connection, insert) > last);
+    connection.run("TRUNCATE c RESTART IDENTITY").unwrap();
+    assert_eq!(number(&mut connection, insert), 1);
+}
+
 /// Somebody drops the wrong table, and gets it back from a backup that was made after that.
 #[test]
 fn a_backup_brings_a_dropped_table_back() {
@@ -248,4 +330,93 @@ async fn prepared_statements_find_the_new_table() {
     let error = one.batch_execute("COMMIT").await.unwrap_err();
     assert_eq!(state(&error), "40001");
     assert_eq!(simple(&one, "SELECT * FROM notes").await.unwrap().1, 0);
+}
+
+/// Making a unique index waits for nobody, so the table can be emptied meanwhile, or the index dropped.
+#[test]
+fn a_unique_index_is_made_while_its_table_is_emptied() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = Arc::new(Database::create(dir.path().join("db"), 2).unwrap());
+    let mut connection = database.connect().unwrap();
+    connection.run("CREATE TABLE t (n int)").unwrap();
+    let is_over = AtomicBool::new(false);
+    let results = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut connection = database.connect().unwrap();
+            let fill = "INSERT INTO t SELECT * FROM generate_series(1, 500)";
+            while !is_over.load(Ordering::Relaxed) {
+                // The table can change between its two statements.
+                let _ = run(&mut connection, &["TRUNCATE t".into()]);
+                let _ = run(&mut connection, &[fill.into()]);
+            }
+        });
+        let started = Instant::now();
+        let results = (0..30).map(|_| {
+            let made = connection.run("CREATE UNIQUE INDEX one ON t (n)");
+            let made = made.map_err(|e| e.to_string());
+            // The table can be emptied at this moment.
+            let twice = loop {
+                let insert = "INSERT INTO t VALUES (1000), (1000)";
+                match run(&mut connection, &[insert.into()]) {
+                    Err(code) if code == "40001" && started.elapsed() < Duration::from_secs(60) => {
+                    }
+                    result => break result,
+                }
+            };
+            let dropped = connection.run("DROP INDEX one").map_err(|e| e.to_string());
+            (made.map(drop), twice, dropped.map(drop))
+        });
+        let results: Vec<_> = results.collect();
+        is_over.store(true, Ordering::Relaxed);
+        (results, started.elapsed())
+    });
+    for result in results.0 {
+        assert_eq!(result, (Ok(()), Err("23505".into()), Ok(())));
+    }
+    assert!(results.1 < Duration::from_secs(60), "{:?}", results.1);
+}
+
+/// `TRUNCATE` makes the table again as it is then, and not as it was before somebody else altered it.
+#[test]
+fn emptying_a_table_undoes_no_change_of_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = Arc::new(Database::create(dir.path().join("db"), 1).unwrap());
+    let mut connection = database.connect().unwrap();
+    connection.run("CREATE TABLE t (a int, b int)").unwrap();
+    let is_over = AtomicBool::new(false);
+    let wrong = std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| {
+                let mut connection = database.connect().unwrap();
+                while !is_over.load(Ordering::Relaxed) {
+                    let _ = run(&mut connection, &["TRUNCATE t".into()]);
+                }
+            });
+        }
+        // A panic here would leave the others running for ever.
+        let (mut wrong, mut compared, mut errors) = (Vec::new(), 0, Vec::new());
+        for n in 0..300 {
+            let alter = format!("ALTER TABLE t ALTER COLUMN b SET DEFAULT {n}");
+            // There can be so many others that it gives up.
+            if let Err(code) = run(&mut connection, &[alter]) {
+                errors.push(code);
+                continue;
+            }
+            let insert = "INSERT INTO t (a) VALUES (1) RETURNING b";
+            match connection.run(insert) {
+                Ok(done) => {
+                    compared += 1;
+                    if done.rows[0][0] != Value::Int(n) {
+                        wrong.push(n);
+                    }
+                }
+                Err(e) => errors.push(e.code.to_string()),
+            }
+        }
+        is_over.store(true, Ordering::Relaxed);
+        errors.retain(|code| code != "40001");
+        (wrong, compared, errors)
+    });
+    assert_eq!((wrong.0, wrong.2), (vec![], vec![]));
+    assert!(wrong.1 > 50, "{}", wrong.1);
 }

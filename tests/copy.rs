@@ -265,6 +265,10 @@ async fn parts_are_set_like_other_settings() {
             .unwrap();
         shown
     };
+    let two = client
+        .batch_execute("SET poneglyph.copy_in_parts = true, false")
+        .await;
+    assert_eq!(code_of(two.unwrap_err()), "22023");
     let on = "SET poneglyph.copy_in_parts = on";
     let local = "SET LOCAL poneglyph.copy_in_parts = on";
     let off = "SET LOCAL poneglyph.copy_in_parts = off";

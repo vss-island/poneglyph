@@ -1308,6 +1308,48 @@ async fn a_table_that_another_node_drops_is_gone() {
             }
         }
     }
+    // The numbers of the rows go on, or begin again.
+    let sql = "CREATE TABLE lines (id serial PRIMARY KEY, n int); CREATE INDEX ON lines (n)";
+    text(&one, sql).await.unwrap();
+    for (how, first) in [("", None), ("RESTART IDENTITY", Some("1"))] {
+        let insert = "INSERT INTO lines (n) VALUES (7), (7) RETURNING id";
+        text(&two, insert).await.unwrap();
+        text(&one, &format!("TRUNCATE lines {how}")).await.unwrap();
+        for sql in [
+            "SELECT count(*) FROM lines",
+            "SELECT count(*) FROM lines WHERE n = 7",
+        ] {
+            assert_eq!(text(&two, sql).await.unwrap(), "0");
+        }
+        let id = text(&two, "INSERT INTO lines (n) VALUES (7) RETURNING id");
+        let id = id.await.unwrap();
+        assert_eq!(id == "1", first.is_some(), "{id}");
+        assert_eq!(text(&one, "SELECT n FROM lines").await.unwrap(), "7");
+    }
+    // This node may not have heard yet that the table is there, or that it is gone.
+    for n in 0..10 {
+        let make = format!("CREATE TABLE IF NOT EXISTS copy AS SELECT {n} AS n");
+        text(&one, "CREATE TABLE copy AS SELECT 100 AS n")
+            .await
+            .unwrap();
+        text(&two, &make).await.unwrap();
+        assert_eq!(text(&one, "SELECT n FROM copy").await.unwrap(), "100");
+        text(&one, "DROP TABLE copy").await.unwrap();
+        text(&two, &make).await.unwrap();
+        assert_eq!(
+            text(&one, "SELECT n FROM copy").await.unwrap(),
+            n.to_string()
+        );
+        text(&one, "DROP TABLE copy").await.unwrap();
+    }
+    // Rows with the same values are an error at once, and not something that this node only has to look at again.
+    let started = Instant::now();
+    text(&two, "INSERT INTO lines (n) VALUES (7)")
+        .await
+        .unwrap();
+    let e = text(&two, "CREATE UNIQUE INDEX ON lines (n)").await;
+    assert_eq!(e.unwrap_err().code(), Some(&SqlState::UNIQUE_VIOLATION));
+    assert!(started.elapsed() < Duration::from_secs(8));
     // It refers to a table that is gone, or keeps it.
     for _ in 0..20 {
         text(&one, "CREATE TABLE owners (id int PRIMARY KEY)")

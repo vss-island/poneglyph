@@ -459,10 +459,15 @@ impl System {
             other => unreachable!("a user {other:?}"),
         };
         let (users, object) = args.split_at(usize::from(has_user));
-        // Postgres says that such a user may do nothing.
+        // It stands for all users, but it isn't one that others can be members of.
+        let is_public = |user: &Value| {
+            what != Privilege::Role
+                && (*user == Value::Int(0) || matches!(user, Value::Text(name) if name == "public"))
+        };
+        // Postgres says that a user who isn't there may do nothing.
         let is_user = users
             .iter()
-            .map(user_exists)
+            .map(|user| Ok::<_, SqlError>(is_public(user) || user_exists(user)?))
             .collect::<Result<Vec<_>, _>>()?;
         let is_user = is_user.into_iter().all(|exists| exists);
         let relation = |oid: &i64| self.relations.get(oid);
@@ -501,7 +506,11 @@ impl System {
                 }
                 true
             }
-            (Privilege::Role, [role]) => user_exists(role)?,
+            (Privilege::Role, [role]) => {
+                user_exists(role)?;
+                // Everybody has all of them, also those that aren't there.
+                true
+            }
             (what, object) => unreachable!("{what:?} of {object:?}"),
         };
         what.check(privilege)?;

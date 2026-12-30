@@ -486,8 +486,8 @@ async fn what_is_not_supported_is_refused() {
         "CREATE TABLE u (a int PRIMARY KEY, b timestamptz CHECK (b < now()))",
         "CREATE TABLE u (a int PRIMARY KEY REFERENCES t (a) MATCH FULL)",
         "CREATE TEMPORARY TABLE u (a int PRIMARY KEY)",
-        "CREATE TABLE u AS SELECT 1",
-        "CREATE UNIQUE INDEX i ON t (b)",
+        "CREATE TABLE u AS WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+        "CREATE UNIQUE INDEX i ON t (b) WHERE b > 1",
         "SELECT varchar(1) 'abc'",
         "INSERT INTO t (other.a) VALUES (1)",
         "ALTER TABLE t OWNER TO somebody",
@@ -498,7 +498,15 @@ async fn what_is_not_supported_is_refused() {
     ] {
         assert_eq!(failure(&client, sql).await.0, "0A000", "{sql}");
     }
-    assert_eq!(failure(&client, "CREATE TABLE u (a int)").await.0, "42P16");
+    assert_eq!(
+        failure(
+            &client,
+            "CREATE TABLE u (a int PRIMARY KEY, b int PRIMARY KEY)"
+        )
+        .await
+        .0,
+        "42P16"
+    );
     for (sql, code) in [
         ("SELECT other.t.a FROM t", "42P01"),
         ("SELECT other.t.* FROM t", "42P01"),
@@ -1611,11 +1619,14 @@ async fn messages_say_what_is_wrong() {
         ),
         ("SELECT * FROM t, t x FOR UPDATE", "a statement of its own"),
         ("SELECT lower(NULL, 1.5)", "lower(unknown, numeric)"),
-        ("TRUNCATE t", "Use DELETE"),
+        ("TRUNCATE IF EXISTS t", "TRUNCATE"),
         ("UPDATE t SET a = 'x'", "integer"),
         ("UPDATE t SET a = now()", "column \"a\""),
         ("UPDATE t SET c = NULL", "column \"c\" of relation \"t\""),
-        ("CREATE TABLE u (a int)", "needs a primary key"),
+        (
+            "CREATE TABLE u (a int) PARTITION BY HASH (a)",
+            "needs a primary key",
+        ),
         ("CREATE TABLE u (a xml PRIMARY KEY)", "The types are"),
         ("BEGIN; SELECT * FROM u", "relation \"u\" does not exist"),
     ] {

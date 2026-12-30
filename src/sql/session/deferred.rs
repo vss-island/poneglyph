@@ -133,8 +133,10 @@ impl Open {
             // These can't wait.
             let is_other = |table: &Arc<Table>| {
                 table.checks.iter().any(|check| check.name == *name)
-                    || table.uniques().any(|(_, unique)| unique.name == *name)
-                    || *name == format!("{}_pkey", table.name)
+                    || table
+                        .uniques()
+                        .any(|(_, unique)| unique.is_constraint && unique.name == *name)
+                    || table.key_name().as_ref() == Some(name)
             };
             let has_other = catalog.all_tables().any(is_other);
             if deferrals.peek().is_none() && !has_other {

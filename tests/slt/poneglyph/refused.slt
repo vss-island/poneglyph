@@ -145,7 +145,7 @@ statement error (0A000)
 DELETE FROM information_schema.tables
 
 statement error (0A000)
-TRUNCATE t
+TRUNCATE TABLE IF EXISTS t
 
 statement error (42809)
 DROP VIEW t
@@ -173,9 +173,6 @@ CREATE TABLE u (a integer PRIMARY KEY, b integer REFERENCES t (a) MATCH FULL)
 
 statement error (0A000)
 CREATE TABLE u (a integer PRIMARY KEY, b interval day to second)
-
-statement error (42P16)
-CREATE TABLE u (a integer)
 
 statement error (0A000)
 CREATE TEMPORARY TABLE u (a integer PRIMARY KEY)
@@ -312,3 +309,20 @@ SELECT substring('abc' FROM '%#"b#"%' FOR '#')
 # The last moment that a timestamp can have is too near.
 statement error (22008)
 SELECT '262142-12-31 23:59:59.999999'::timestamp(0)
+
+# No column can have this type, and a text would be something else.
+statement error (0A000)
+CREATE TABLE named AS SELECT 'pg_class'::regclass AS r
+
+# Postgres would shorten the name.
+statement error (42622)
+CREATE TABLE long AS SELECT 1 AS a123456789b123456789c123456789d123456789e123456789f123456789g123
+
+statement ok
+CREATE TABLE no_key (n int)
+
+statement error (0A000)
+ALTER TABLE no_key ADD COLUMN id int PRIMARY KEY
+
+statement error (0A000)
+ALTER TABLE no_key ADD PRIMARY KEY (n)

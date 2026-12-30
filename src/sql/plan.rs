@@ -18,6 +18,8 @@ use copy::plan_copy;
 pub(crate) use copy::{CopyFrom, CopyTo};
 use create_table::plan_create_table;
 pub(crate) use create_table::stored_default;
+pub(crate) use create_table_as::CreateTableAs;
+use create_table_as::{plan_create_table_as, with_table_queries};
 use drop::plan_drop;
 pub(crate) use drop::{DropKind, DropPlan};
 pub(crate) use explain::{ExplainPlan, plan_explain};
@@ -33,6 +35,8 @@ pub(super) use settings::{COPY_IN_PARTS, check_setting, no_setting, setting};
 use settings::{plan_reset, plan_set, transaction_modes};
 pub(super) use subquery::plan_subquery;
 pub(crate) use subquery::{Derived, Subquery, SubqueryKind};
+pub(crate) use truncate::TruncatePlan;
+use truncate::plan_truncate;
 pub(crate) use user::{UserChange, UserPlan};
 use user::{plan_alter_user, plan_create_user};
 pub(crate) use view::ViewPlan;
@@ -62,6 +66,7 @@ mod check;
 mod computed;
 mod copy;
 mod create_table;
+mod create_table_as;
 mod drop;
 mod explain;
 mod from;
@@ -74,6 +79,7 @@ mod recursive;
 mod reference;
 mod settings;
 mod subquery;
+mod truncate;
 mod user;
 mod view;
 mod window;
@@ -97,8 +103,10 @@ pub(crate) enum Plan {
         uniques: Vec<NewUnique>,
         if_not_exists: bool,
     },
+    CreateTableAs(Arc<CreateTableAs>),
     CreateIndex(IndexPlan),
     Drop(DropPlan),
+    Truncate(TruncatePlan),
     User(UserPlan),
     Alter(AlterPlan),
     CreateView(ViewPlan),
@@ -194,6 +202,15 @@ impl Plan {
     /// Whether it can run in a transaction in which something has failed.
     pub fn can_end_failure(&self) -> bool {
         matches!(self, Self::Commit | Self::Rollback | Self::RollbackTo(_))
+    }
+
+    /// Whether it does the work of an `ALTER TABLE`. That looks at the newest tables anyway, and changes them itself.
+    pub fn alters_tables(&self) -> bool {
+        match self {
+            Self::Alter(_) => true,
+            Self::CreateIndex(index) => index.is_unique,
+            _ => false,
+        }
     }
 }
 
@@ -508,10 +525,13 @@ pub(crate) fn plan(
         Sql::Insert(_) | Sql::Update(_) | Sql::Delete(_) => {
             plan_write(sql, None, &Tables::new(catalog), params).map(Plan::showing_names)
         }
-        Sql::CreateTable(create) => plan_create_table(create),
+        Sql::CreateTable(create) => match &create.query {
+            Some(query) => plan_create_table_as(create, query, catalog),
+            None => plan_create_table(create),
+        },
         Sql::CreateIndex(create) => plan_create_index(create),
         Sql::CreateView(create) => plan_create_view(sql, create),
-        Sql::Truncate { .. } => Err(SqlError::unsupported("TRUNCATE").hint("Use DELETE.")),
+        Sql::Truncate(_) => plan_truncate(sql),
         Sql::Drop { .. } => plan_drop(sql),
         Sql::CreateRole(create) => plan_create_user(create),
         Sql::AlterRole { name, operation } => plan_alter_user(name, operation),
