@@ -20,6 +20,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal && rustup default stable
+      # Uses the compiled dependencies that the tests of ci.yml keep.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: tests
+          save-if: false
       - run: .github/start-postgres.sh
       # Far enough apart that two nights never try the same seeds.
       - run: echo "PONEGLYPH_TEST_SEED=$((GITHUB_RUN_NUMBER * 10000000))" >> "$GITHUB_ENV"
