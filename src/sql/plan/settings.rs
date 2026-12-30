@@ -10,7 +10,7 @@ use crate::sql::bind::{name_of, split_name};
 use crate::sql::error::{SqlError, code};
 
 /// Settings with their only value, except for those that just describe the client.
-const SETTINGS: [(&str, &str); 14] = [
+const SETTINGS: [(&str, &str); 29] = [
     ("client_encoding", "UTF8"),
     ("server_encoding", "UTF8"),
     ("datestyle", "ISO, MDY"),
@@ -22,6 +22,23 @@ const SETTINGS: [(&str, &str); 14] = [
     ("default_transaction_isolation", "read committed"),
     ("default_table_access_method", "heap"),
     ("max_identifier_length", "63"),
+    // No statement is ended because it takes long.
+    ("statement_timeout", "0"),
+    ("lock_timeout", "0"),
+    ("idle_in_transaction_session_timeout", "0"),
+    ("idle_session_timeout", "0"),
+    ("transaction_timeout", "0"),
+    ("default_transaction_read_only", "off"),
+    ("default_transaction_deferrable", "off"),
+    ("synchronous_commit", "on"),
+    ("bytea_output", "hex"),
+    ("default_tablespace", ""),
+    ("default_with_oids", "off"),
+    // These are about what there isn't here, see `check_setting`.
+    ("check_function_bodies", "on"),
+    ("row_security", "on"),
+    ("xmloption", "content"),
+    ("client_min_messages", "notice"),
     // psql asks before it makes a text of a new password.
     ("password_encryption", "scram-sha-256"),
     ("server_version_num", "160000"),
@@ -150,6 +167,11 @@ pub(crate) fn check_setting(name: &str, value: &str) -> Result<(), SqlError> {
     let known = setting(name)
         .ok_or_else(|| no_setting(name))?
         .to_lowercase();
+    let switch = |value: &str| match value {
+        "on" | "true" | "yes" | "1" => Some(true),
+        "off" | "false" | "no" | "0" => Some(false),
+        _ => None,
+    };
     let accepted = match name {
         // These say something about the client, or can't change any result.
         "application_name" | "extra_float_digits" => true,
@@ -157,17 +179,34 @@ pub(crate) fn check_setting(name: &str, value: &str) -> Result<(), SqlError> {
         "search_path" => {
             let mut schemas = value.split(',').map(|s| s.trim().trim_matches('"'));
             value == "default"
-                || value.contains("public")
-                    && schemas.all(|s| ["public", "$user", "pg_catalog"].contains(&s))
+                || schemas.all(|s| ["public", "$user", "pg_catalog", ""].contains(&s))
         }
         "client_encoding" => ["utf8", "utf-8", "unicode"].contains(&value.as_str()),
         "timezone" => ["utc", "etc/utc", "gmt", "0", "+00:00"].contains(&value.as_str()),
         "datestyle" => value.starts_with("iso"),
-        "standard_conforming_strings" => ["on", "true"].contains(&value.as_str()),
+        "check_function_bodies" | "row_security" => switch(&value).is_some() || value == "default",
+        "xmloption" => ["content", "document", "default"].contains(&value.as_str()),
+        "client_min_messages" => [
+            "debug5", "debug4", "debug3", "debug2", "debug1", "log", "notice", "warning", "error",
+            "default",
+        ]
+        .contains(&value.as_str()),
+        // It can have a unit.
+        _ if name.ends_with("_timeout") => {
+            let number = value.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+            number.trim() == "0" || value == "default"
+        }
+        _ if switch(&known).is_some() && switch(&value).is_some() => {
+            switch(&known) == switch(&value)
+        }
         _ => value == known || value == "default",
     };
     if !accepted {
-        let message = format!("{name} can only be {}", setting(name).unwrap_or_default());
+        let only = setting(name).unwrap_or_default();
+        let message = format!(
+            "{name} can only be {}",
+            if only.is_empty() { "''" } else { only }
+        );
         return Err(SqlError::new(code::UNSUPPORTED, message));
     }
     Ok(())

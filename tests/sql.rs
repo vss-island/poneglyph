@@ -467,7 +467,6 @@ async fn what_is_not_supported_is_refused() {
         .await
         .unwrap();
     for sql in [
-        "SELECT * FROM t NATURAL JOIN t x",
         "SELECT (a, 1) FROM t",
         "WITH RECURSIVE x AS (SELECT * FROM y), y AS (SELECT 1) SELECT * FROM x",
         "SELECT * FROM t FOR UPDATE SKIP LOCKED",
@@ -479,7 +478,6 @@ async fn what_is_not_supported_is_refused() {
         "SELECT row_number() OVER (ORDER BY unnest(ARRAY[a])) FROM t",
         "SELECT percent_rank() OVER () FROM t",
         "SELECT * INTO u FROM t",
-        "CREATE SEQUENCE s",
         "INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET (a, b) = (VALUES (2, 'y'))",
         "CREATE TABLE u (a int PRIMARY KEY, b time with time zone)",
         "CREATE TABLE u (a int PRIMARY KEY, b int, UNIQUE (b) INCLUDE (a))",
@@ -490,7 +488,6 @@ async fn what_is_not_supported_is_refused() {
         "CREATE UNIQUE INDEX i ON t (b) WHERE b > 1",
         "SELECT varchar(1) 'abc'",
         "INSERT INTO t (other.a) VALUES (1)",
-        "ALTER TABLE t OWNER TO somebody",
         "SET TIME ZONE 'Asia/Kolkata'",
         "COPY t FROM '/tmp/file'",
         "LISTEN x",
@@ -511,6 +508,7 @@ async fn what_is_not_supported_is_refused() {
         ("SELECT other.t.a FROM t", "42P01"),
         ("SELECT other.t.* FROM t", "42P01"),
         ("SET other.timezone = 'UTC'", "42704"),
+        ("ALTER TABLE t OWNER TO somebody", "42704"),
         ("SET search_path TO information_schema", "0A000"),
         ("SELECT +true", "42883"),
         ("SELECT pg_advisory_lock(1)", "42883"),

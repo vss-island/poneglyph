@@ -18,8 +18,10 @@ into the box to search this page.
 | Materialized and temporary views | No | |
 | Triggers, functions, procedures, `DO` | No | |
 | `GENERATED … AS IDENTITY`, `serial`, `bigserial` | Mostly | Only in `CREATE TABLE`, or for a column that exists. See [Numbered ids](types.md#numbered-ids) |
-| `nextval`, `currval`, `lastval`, `setval` | Yes | For the sequence of a column |
-| `CREATE SEQUENCE`, `ALTER SEQUENCE`, `DEFAULT nextval(…)` | No | A sequence always belongs to a column |
+| `CREATE SEQUENCE`, `ALTER SEQUENCE`, `DEFAULT nextval(…)` | Yes | Also `nextval`, `currval`, `lastval` and `setval`. `SELECT` can't read a sequence, but `pg_sequences` shows it. See [Sequences](types.md#sequences) |
+| `COMMENT ON` | Mostly | For tables, columns, constraints, indexes, views, sequences and types |
+| `… OWNER TO` | Partly | Only checks that there is such a user, because nobody owns anything |
+| Dumps of `pg_dump` | Mostly | See [Move from Postgres](../guides/from-postgres.md) |
 | Generated columns | No | |
 | Schemas other than `public` | No | |
 | `INSERT … VALUES`, `INSERT … SELECT`, `RETURNING` | Yes | Also `DEFAULT VALUES` and `OVERRIDING SYSTEM VALUE` |
@@ -31,8 +33,7 @@ into the box to search this page.
 | `TRUNCATE` | Yes | Also with `CASCADE` and `RESTART IDENTITY`. See [Empty a table](../guides/change-tables.md#empty-a-table) |
 | `COPY … FROM STDIN`, `TO STDOUT` | Mostly | Text, CSV and binary, but no files on the server. See [Load and save many rows](../guides/load-data.md) |
 | `SELECT DISTINCT`, `DISTINCT ON` | Yes | |
-| `JOIN`: inner, left, right, full, cross | Yes | With `ON`, `USING` or commas |
-| `NATURAL JOIN`, joins in parentheses | No | Use `JOIN … USING`, or a subquery |
+| `JOIN`: inner, left, right, full, cross | Yes | With `ON`, `USING`, `NATURAL` or commas, also in parentheses |
 | `LATERAL` | Partly | For [functions that return rows](functions.md#functions-that-return-rows), not for queries |
 | Subqueries: values, `IN`, `EXISTS`, `FROM` | Yes | Also with columns of the query around them. See [Queries](queries.md#subqueries) |
 | `WITH` | Yes | |
@@ -66,7 +67,7 @@ into the box to search this page.
 | `CREATE TYPE … AS ENUM`, `ALTER TYPE`, `DROP TYPE` | Yes | See [Enums](types.md#enums) |
 | Ranges, domains and types with several fields | No | Use several columns, and a `CHECK` |
 | Arrays | Partly | With one dimension, and not in keys or [indexes](indexes.md). See [arrays](types.md#arrays) |
-| `LIKE`, `ILIKE`, `~`, `~*` | Yes | `SIMILAR TO` doesn't exist. See [Functions and operators](functions.md) |
+| `LIKE`, `ILIKE`, `~`, `~*` | Yes | Also written `~~` and `~~*`. `SIMILAR TO` and `LIKE ANY` don't exist. See [Functions and operators](functions.md) |
 | `extract`, `date_trunc`, `substring`, `trim`, `round` and many more | Yes | See [Functions and operators](functions.md) |
 | `to_char`, `to_date`, `to_number`, `regexp_replace` | Yes | See [Functions and operators](functions.md) |
 | `PREPARE`, `EXECUTE`, `DEALLOCATE` | Yes | Also the prepared statements that drivers use |
@@ -76,6 +77,7 @@ into the box to search this page.
 | `\d`, `\dt` and the system tables | Mostly | See [Queries](queries.md#system-tables) |
 | `CREATE USER`, passwords, TLS | Yes | See [Passwords and encryption](../run/passwords.md) |
 | `GRANT`, `REVOKE`, row security | No | Every user can do everything, and `has_table_privilege` and the like say so |
+| `SET`, and `options` in a connection string | Partly | Most settings only take the value that they have. `statement_timeout` can only be 0 |
 | `SET TIME ZONE` to another one than UTC | No | Convert times with `AT TIME ZONE`, or give one with its zone, such as `'2026-12-28 13:30:00+01'` |
 
 </div>

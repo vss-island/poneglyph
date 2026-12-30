@@ -1,0 +1,199 @@
+# Joins in parentheses, as in the views of dumps, and NATURAL JOIN.
+statement ok
+CREATE TABLE na (id int, k int, x text)
+
+statement ok
+CREATE TABLE nb (id int, k int, y text)
+
+statement ok
+CREATE TABLE nc (id int, z text)
+
+statement ok
+CREATE TABLE nd (w int)
+
+statement ok
+INSERT INTO na VALUES (1, 1, 'a1'), (2, 2, 'a2'), (3, 3, 'a3'), (NULL, 4, 'a4')
+
+statement ok
+INSERT INTO nb VALUES (1, 1, 'b1'), (2, 5, 'b2'), (4, 4, 'b4')
+
+statement ok
+INSERT INTO nc VALUES (1, 'c1'), (4, 'c4'), (5, 'c5')
+
+statement ok
+INSERT INTO nd VALUES (10), (20)
+
+query ?
+SELECT * FROM (na JOIN nb ON na.id = nb.id) ORDER BY 1
+----
+1 1 a1 1 1 b1
+2 2 a2 2 5 b2
+
+query ?
+SELECT * FROM ((na JOIN nb ON na.id = nb.id) JOIN nc ON nc.id = nb.id) ORDER BY 1
+----
+1 1 a1 1 1 b1 1 c1
+
+query ?
+SELECT * FROM ((na LEFT JOIN nb USING (id)) LEFT JOIN nc USING (id)) ORDER BY 1, 2
+----
+1 1 a1 1 b1 c1
+2 2 a2 5 b2 NULL
+3 3 a3 NULL NULL NULL
+NULL 4 a4 NULL NULL NULL
+
+query ?
+SELECT * FROM na LEFT JOIN (nb JOIN nc ON nc.id = nb.id) ON nb.id = na.id ORDER BY 1, 2
+----
+1 1 a1 1 1 b1 1 c1
+2 2 a2 NULL NULL NULL NULL NULL
+3 3 a3 NULL NULL NULL NULL NULL
+NULL 4 a4 NULL NULL NULL NULL NULL
+
+query ?
+SELECT * FROM na RIGHT JOIN (nb JOIN nc ON nc.id = nb.id) ON nb.id = na.id ORDER BY 4
+----
+1 1 a1 1 1 b1 1 c1
+NULL NULL NULL 4 4 b4 4 c4
+
+query ?
+SELECT * FROM na FULL JOIN (nb LEFT JOIN nc ON nc.id = nb.id) ON nb.id = na.id ORDER BY 1, 2, 4
+----
+1 1 a1 1 1 b1 1 c1
+2 2 a2 2 5 b2 NULL NULL
+3 3 a3 NULL NULL NULL NULL NULL
+NULL 4 a4 NULL NULL NULL NULL NULL
+NULL NULL NULL 4 4 b4 4 c4
+
+query ?
+SELECT * FROM na LEFT JOIN (nb FULL JOIN nc ON nc.id = nb.id) ON nb.k = na.k ORDER BY 1, 2, 4
+----
+1 1 a1 1 1 b1 1 c1
+2 2 a2 NULL NULL NULL NULL NULL
+3 3 a3 NULL NULL NULL NULL NULL
+NULL 4 a4 4 4 b4 4 c4
+
+query ?
+SELECT * FROM na JOIN (nb CROSS JOIN nd) USING (k) ORDER BY 1, w
+----
+1 1 a1 1 b1 10
+1 1 a1 1 b1 20
+4 NULL a4 4 b4 10
+4 NULL a4 4 b4 20
+
+query error (42702)
+SELECT * FROM na JOIN (nb CROSS JOIN nc) USING (id) ORDER BY 1
+
+query ?
+SELECT * FROM na LEFT JOIN (nb CROSS JOIN nd) USING (id) ORDER BY 1, 2, w
+----
+1 1 a1 1 b1 10
+1 1 a1 1 b1 20
+2 2 a2 5 b2 10
+2 2 a2 5 b2 20
+3 3 a3 NULL NULL NULL
+NULL 4 a4 NULL NULL NULL
+
+query ?
+SELECT na.id, w FROM nd, (na JOIN nb ON na.id = nb.id) WHERE w = 10 ORDER BY 1
+----
+1 10
+2 10
+
+query error (42P01)
+SELECT * FROM na LEFT JOIN (nb JOIN nc ON nc.id = na.id) ON true
+
+query ?
+SELECT * FROM na LEFT JOIN (nb LEFT JOIN (nc CROSS JOIN nd) ON nc.id = nb.id) ON nb.id = na.id ORDER BY 1, 2, w
+----
+1 1 a1 1 1 b1 1 c1 10
+1 1 a1 1 1 b1 1 c1 20
+2 2 a2 2 5 b2 NULL NULL NULL
+3 3 a3 NULL NULL NULL NULL NULL NULL
+NULL 4 a4 NULL NULL NULL NULL NULL NULL
+
+query error (42712)
+SELECT * FROM na JOIN (nb JOIN na ON true) ON true
+
+query error (42601)
+SELECT count(*) FROM (((na)))
+
+query ?
+SELECT * FROM na NATURAL JOIN nb
+----
+1 1 a1 b1
+
+query ?
+SELECT * FROM na NATURAL LEFT JOIN nb ORDER BY 2
+----
+1 1 a1 b1
+2 2 a2 NULL
+3 3 a3 NULL
+NULL 4 a4 NULL
+
+query ?
+SELECT * FROM na NATURAL FULL JOIN nb ORDER BY 1, 2
+----
+1 1 a1 b1
+2 2 a2 NULL
+2 5 NULL b2
+3 3 a3 NULL
+4 4 NULL b4
+NULL 4 a4 NULL
+
+query ?
+SELECT * FROM na NATURAL RIGHT JOIN nc ORDER BY 1
+----
+1 1 a1 c1
+4 NULL NULL c4
+5 NULL NULL c5
+
+query ?
+SELECT * FROM na NATURAL JOIN nb NATURAL JOIN nc
+----
+1 1 a1 b1 c1
+
+query ?
+SELECT count(*) FROM na NATURAL JOIN nd
+----
+8
+
+query ?
+SELECT count(*) FROM na NATURAL LEFT JOIN nd
+----
+8
+
+query error (42702)
+SELECT * FROM (na JOIN nb ON na.id = nb.id) NATURAL JOIN nc
+
+query ?
+SELECT * FROM na JOIN (nb JOIN nc ON nc.id = nb.id AND EXISTS (SELECT 1 FROM nd WHERE w = nb.id * 10)) ON true ORDER BY 1, 2
+----
+1 1 a1 1 1 b1 1 c1
+2 2 a2 1 1 b1 1 c1
+3 3 a3 1 1 b1 1 c1
+NULL 4 a4 1 1 b1 1 c1
+
+statement ok
+CREATE VIEW nv AS SELECT a.x, c.z FROM ((na a JOIN nb b ON ((a.id = b.id))) LEFT JOIN nc c ON ((c.id = b.id)))
+
+query ?
+SELECT * FROM nv ORDER BY 1
+----
+a1 c1
+a2 NULL
+
+statement ok
+UPDATE nd SET w = 11 FROM (na JOIN nb ON na.id = nb.id) WHERE w = na.id * 10
+
+query ?
+SELECT * FROM nd ORDER BY 1
+----
+11
+11
+
+statement ok
+DROP VIEW nv
+
+statement ok
+DROP TABLE na, nb, nc, nd

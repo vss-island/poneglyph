@@ -130,7 +130,8 @@ fn plan_items(
     let mut all: Option<Joined> = None;
     for item in list {
         let before = Scope::new(items.clone());
-        let (mut joined, table, lateral) = from.add(&item.relation, before, known, binder)?;
+        let (relation, joins) = without_parentheses(item);
+        let (mut joined, table, lateral) = from.add(relation, before, known, binder)?;
         // Whether `joined` has the tables of the items before this one.
         let mut has_others = lateral.is_some();
         if let Some(function) = lateral {
@@ -143,12 +144,23 @@ fn plan_items(
         };
         // Whether a condition of a join has a subquery that needs the row.
         let mut has_dependent = false;
-        for join in &item.joins {
-            let before = items.iter().chain([&names]).cloned();
-            let before = Scope::new(before.collect());
-            let (right, table, lateral) = from.add(&join.relation, before, known, binder)?;
+        for join in joins {
+            let first = binder.subqueries.len();
+            let (right, tables, lateral) = if let Some(inner) = in_parentheses(&join.relation) {
+                let (right, tables) = plan_inner(inner, from, known, binder)?;
+                (right, tables, None)
+            } else {
+                let before = items.iter().chain([&names]).cloned();
+                let before = Scope::new(before.collect());
+                let (right, table, lateral) = from.add(&join.relation, before, known, binder)?;
+                (right, vec![table], lateral)
+            };
+            let is_inner_dependent = binder.has_dependent(first);
             let before = binder.subqueries.len();
-            let (kind, on) = plan_join(join, &mut names, table, binder)?;
+            let (kind, on) = plan_join(join, &mut names, tables, binder)?;
+            if is_inner_dependent && kind != JoinKind::Inner {
+                return Err(dependent_condition());
+            }
             if has_others && matches!(kind, JoinKind::Right | JoinKind::Full) {
                 let what = "RIGHT or FULL JOIN after a function that uses columns of tables before the comma";
                 return Err(SqlError::unsupported(what));
@@ -170,9 +182,7 @@ fn plan_items(
             if has_dependent && !matches!(kind, JoinKind::Inner | JoinKind::Left)
                 || kind == JoinKind::Left && binder.has_dependent(before)
             {
-                let what = "a subquery in the ON of an outer join, or before RIGHT or FULL JOIN, that uses columns of the joined tables";
-                return Err(SqlError::unsupported(what)
-                    .hint("Compute it in a query in FROM, and join that."));
+                return Err(dependent_condition());
             }
             joined = Joined::Join {
                 kind,
@@ -189,6 +199,78 @@ fn plan_items(
     }
     binder.scope = Scope::new(items);
     Ok(all)
+}
+
+fn dependent_condition() -> SqlError {
+    let what = "a subquery in the ON of an outer join, or before RIGHT or FULL JOIN, that uses columns of the joined tables";
+    SqlError::unsupported(what).hint("Compute it in a query in FROM, and join that.")
+}
+
+/// The joins in parentheses, if this is that and nothing else.
+fn in_parentheses(relation: &TableFactor) -> Option<&ast::TableWithJoins> {
+    match relation {
+        TableFactor::NestedJoin {
+            table_with_joins,
+            alias: None,
+        } => Some(table_with_joins),
+        _ => None,
+    }
+}
+
+/// The first table and what is joined with it. `(a JOIN b) JOIN c` is the same as `a JOIN b JOIN c`.
+fn without_parentheses(mut item: &ast::TableWithJoins) -> (&TableFactor, Vec<&ast::Join>) {
+    let mut joins = vec![&item.joins];
+    while let Some(inner) = in_parentheses(&item.relation) {
+        joins.push(&inner.joins);
+        item = inner;
+    }
+    (&item.relation, joins.into_iter().rev().flatten().collect())
+}
+
+/// Joins that others are joined with, as in `a LEFT JOIN (b JOIN c ON …) ON …`. Their conditions only know each other.
+fn plan_inner(
+    item: &ast::TableWithJoins,
+    from: &mut From,
+    known: &Tables,
+    binder: &mut Binder,
+) -> Result<(Joined, Vec<NamedTable>), SqlError> {
+    let mut add = |relation: &TableFactor, binder: &mut Binder| {
+        if let Some(inner) = in_parentheses(relation) {
+            return plan_inner(inner, from, known, binder);
+        }
+        let (joined, table, lateral) = from.add(relation, Scope::default(), known, binder)?;
+        match lateral {
+            None => Ok((joined, vec![table])),
+            Some(_) => Err(SqlError::unsupported(
+                "a function that uses columns of tables, after a join in parentheses",
+            )),
+        }
+    };
+    let (relation, joins) = without_parentheses(item);
+    let first = binder.subqueries.len();
+    let (mut joined, tables) = add(relation, binder)?;
+    let mut names = Item {
+        tables,
+        merged: Vec::new(),
+    };
+    for join in joins {
+        let (right, tables) = add(&join.relation, binder)?;
+        let (kind, on) = plan_join(join, &mut names, tables, binder)?;
+        if !names.merged.is_empty() {
+            let what = "USING in a join in parentheses";
+            return Err(SqlError::unsupported(what).hint("Use ON."));
+        }
+        if kind != JoinKind::Inner && binder.has_dependent(first) {
+            return Err(dependent_condition());
+        }
+        joined = Joined::Join {
+            kind,
+            left: Box::new(joined),
+            right: Box::new(right),
+            on,
+        };
+    }
+    Ok((joined, names.tables))
 }
 
 fn both(left: Joined, right: Joined) -> Joined {
@@ -253,11 +335,11 @@ impl Lateral {
     }
 }
 
-/// Adds a table to those that it is joined with. Returns the condition.
+/// Adds tables to those that they are joined with. Returns the condition.
 fn plan_join(
     join: &ast::Join,
     names: &mut Item,
-    table: NamedTable,
+    tables: Vec<NamedTable>,
     binder: &mut Binder,
 ) -> Result<(JoinKind, Option<Expr>), SqlError> {
     use ast::JoinOperator as Op;
@@ -267,7 +349,7 @@ fn plan_join(
         Op::Right(c) | Op::RightOuter(c) => (JoinKind::Right, c),
         Op::FullOuter(c) => (JoinKind::Full, c),
         Op::CrossJoin(ast::JoinConstraint::None) => {
-            names.tables.push(table);
+            names.tables.extend(tables);
             return Ok((JoinKind::Inner, None));
         }
         _ => return Err(unsupported_clause(join)),
@@ -277,15 +359,26 @@ fn plan_join(
     }
     let columns = match constraint {
         ast::JoinConstraint::On(condition) => {
-            names.tables.push(table);
+            names.tables.extend(tables);
             // It can use the tables that are joined here, but not others in FROM.
             binder.scope = Scope::new(vec![names.clone()]);
             let on = binder.bind_condition(condition, "JOIN/ON")?;
             return Ok((kind, Some(on)));
         }
-        ast::JoinConstraint::Using(columns) => columns,
+        ast::JoinConstraint::Using(columns) => {
+            let columns = columns.iter().map(|column| match split_name(column)? {
+                (None, name) => Ok(name),
+                _ => Err(unsupported_clause(join)),
+            });
+            columns.collect::<Result<Vec<_>, _>>()?
+        }
         ast::JoinConstraint::Natural => {
-            return Err(SqlError::unsupported("NATURAL JOIN").hint("Use JOIN … USING."));
+            let columns = common_columns(names, &tables);
+            if columns.is_empty() {
+                names.tables.extend(tables);
+                return Ok((kind, None));
+            }
+            columns
         }
         ast::JoinConstraint::UsingAlias(..) => return Err(unsupported_clause(join)),
         ast::JoinConstraint::None => {
@@ -296,9 +389,7 @@ fn plan_join(
     let mut on: Option<Expr> = None;
     let mut merged: Vec<Merged> = Vec::new();
     for column in columns {
-        let (None, name) = split_name(column)? else {
-            return Err(unsupported_clause(join));
-        };
+        let name = column;
         if merged.iter().any(|m| m.name == name) {
             let message = format!("column name \"{name}\" appears more than once in USING clause");
             return Err(SqlError::new(code::DUPLICATE_COLUMN, message));
@@ -320,8 +411,11 @@ fn plan_join(
             return Err(SqlError::new(code::AMBIGUOUS, message));
         }
         drop(found);
-        let mut found = table.table.positions(&name);
-        let index = found.next().ok_or_else(|| missing("right"))?;
+        let mut found = tables.iter().flat_map(|table| {
+            let positions = table.table.positions(&name);
+            positions.map(move |index| (table, index))
+        });
+        let (table, index) = found.next().ok_or_else(|| missing("right"))?;
         if found.next().is_some() {
             let message =
                 format!("common column name \"{name}\" appears more than once in right table");
@@ -340,7 +434,7 @@ fn plan_join(
         let right = qualified(&table.name, &name);
 
         let mut both = names.clone();
-        both.tables.push(table.clone());
+        both.tables.extend(tables.iter().cloned());
         binder.scope = Scope::new(vec![both]);
         let sides = vec![binder.bind(&left)?, binder.bind(&right)?];
         let types = [sides[0].ty, sides[1].ty];
@@ -372,13 +466,31 @@ fn plan_join(
             hidden,
         });
     }
-    names.tables.push(table);
+    names.tables.extend(tables);
     names
         .merged
         .retain(|old| merged.iter().all(|new| new.name != old.name));
     merged.append(&mut names.merged);
     names.merged = merged;
     Ok((kind, on))
+}
+
+/// The names that columns of both sides have, in the order of the left one.
+fn common_columns(left: &Item, right: &[NamedTable]) -> Vec<String> {
+    let of_table = |table: &NamedTable| {
+        let columns = table.table.columns().iter();
+        let there = columns.filter(|column| !column.is_dropped());
+        there.map(|c| c.name.clone()).collect::<Vec<_>>()
+    };
+    let merged = left.merged.iter().map(|m| m.name.clone());
+    let mut names: Vec<String> = Vec::new();
+    for name in merged.chain(left.tables.iter().flat_map(of_table)) {
+        let mut right = right.iter();
+        if !names.contains(&name) && right.any(|t| t.table.positions(&name).next().is_some()) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 pub(super) fn qualified(table: &str, column: &str) -> Ast {

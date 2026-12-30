@@ -532,6 +532,7 @@ impl<'a> Binder<'a> {
     fn unify_with_list(&mut self, all: Vec<Typed>) -> Result<Vec<Expr>, SqlError> {
         let own = all[0].clone();
         let (mut all, ty) = self.unify(all, "IN")?;
+        check_comparable("=", ty)?;
         // The list has the type that fits all, but the value is then compared with it like any other number.
         if ty == Type::Real && own.ty.is_some_and(|own| own != ty) {
             let list = all.drain(1..);
@@ -568,9 +569,8 @@ impl<'a> Binder<'a> {
         {
             return Err(no_operator(op, Some(x), Some(y)));
         }
-        // Nobody can say whether two texts of JSON are the same.
-        if a.ty.or(b.ty) == Some(Type::Json) {
-            return Err(no_operator(op, a.ty, b.ty).hint("Use jsonb."));
+        if let Some(ty) = a.ty.or(b.ty) {
+            check_comparable(op, ty)?;
         }
         let (list, _) = self.unify(vec![a, b], op)?;
         let [a, b] = <[Expr; 2]>::try_from(list).expect("two went in");
@@ -753,7 +753,8 @@ impl<'a> Binder<'a> {
                     let both = Expr::And(low.into(), high.into());
                     return Ok(Typed::new(negate(both, *negated), Type::Bool));
                 }
-                let (list, _) = self.unify(list, "BETWEEN")?;
+                let (list, ty) = self.unify(list, "BETWEEN")?;
+                check_comparable(">=", ty)?;
                 let [value, low, high] = <[Expr; 3]>::try_from(list)
                     .expect("three went in")
                     .map(Box::new);
@@ -1038,7 +1039,8 @@ impl<'a> Binder<'a> {
                         return Ok(Typed::new(Expr::Case(branches, otherwise), ty));
                     }
                 }
-                let (mut tests, _) = self.unify(tests, "CASE/WHEN")?;
+                let (mut tests, compared) = self.unify(tests, "CASE/WHEN")?;
+                check_comparable("=", compared)?;
                 let operand = operand.as_ref().map(|_| Box::new(tests.remove(0)));
                 let branches = tests.into_iter().zip(results).collect();
                 let case = match operand {
@@ -1452,6 +1454,23 @@ impl<'a> Binder<'a> {
                 let op = named_operator(names);
                 let op = op.ok_or_else(|| SqlError::unsupported(format!("the operator {name}")))?;
                 return self.bind_binary(left, &op, right);
+            }
+            // This is how Postgres writes LIKE in the definitions that it shows.
+            BinaryOperator::PGLikeMatch
+            | BinaryOperator::PGILikeMatch
+            | BinaryOperator::PGNotLikeMatch
+            | BinaryOperator::PGNotILikeMatch => {
+                let (text, pattern) = self.pair_of_texts(&name, left, right)?;
+                let like = Expr::Like {
+                    text,
+                    pattern,
+                    ignore_case: name.ends_with('*'),
+                };
+                let like = match name.starts_with('!') {
+                    true => Expr::Not(Box::new(like)),
+                    false => like,
+                };
+                return Ok(Typed::new(like, Type::Bool));
             }
             BinaryOperator::PGRegexMatch
             | BinaryOperator::PGRegexIMatch
@@ -2161,6 +2180,8 @@ impl<'a> Binder<'a> {
             }
             ("current_database" | "current_catalog", 0) => text(super::catalog::DATABASE_NAME),
             ("current_schema", 0) => text("public"),
+            // Tools ask before they write, because a copy of a Postgres server can't.
+            ("pg_is_in_recovery", 0) => Ok(Typed::new(Expr::Const(Value::Bool(false)), Type::Bool)),
             ("current_user" | "session_user" | "user", 0) => Ok(current_user()),
             // There are no such locks. Connection pools call this before they use a connection again.
             ("pg_advisory_unlock_all", 0) => text(""),
@@ -2436,8 +2457,13 @@ impl<'a> Binder<'a> {
             ("pg_size_pretty", 1) => (Call::Of(F::PrettySize), &[Type::Int8][..], TEXT),
             // The system tables have the text already.
             ("pg_get_expr", 2 | 3) => (Call::First, &[TEXT, OID, Type::Bool][..args.len()], TEXT),
-            // Nothing has comments, and the shards don't say how large a table is.
-            ("obj_description" | "shobj_description", 2) => (nothing(), &[OID, TEXT][..], TEXT),
+            ("obj_description", 1 | 2) => {
+                let types = &[OID, TEXT][..args.len()];
+                (Call::Of(F::Comment), types, TEXT)
+            }
+            ("col_description", 2) => (Call::Of(F::CommentOnColumn), &[OID, Type::Int4][..], TEXT),
+            // The database and its users have none.
+            ("shobj_description", 2) => (nothing(), &[OID, TEXT][..], TEXT),
             ("pg_get_serial_sequence", 2) => (Call::Of(F::SequenceOf), &[TEXT, TEXT][..], TEXT),
             ("nextval", 1) => (Call::Of(F::NextNumber), &[RELATION][..], Type::Int8),
             ("currval", 1) => (Call::Of(F::LastNumber), &[RELATION][..], Type::Int8),
@@ -2446,8 +2472,7 @@ impl<'a> Binder<'a> {
                 let types = &[RELATION, Type::Int8, Type::Bool][..args.len()];
                 (Call::Of(F::SetNumber), types, Type::Int8)
             }
-            ("obj_description", 1) => (nothing(), &[OID][..], TEXT),
-            ("col_description", 2) => (nothing(), &[OID, Type::Int4][..], TEXT),
+            // The shards don't say how large a table is.
             (
                 "pg_table_size" | "pg_relation_size" | "pg_total_relation_size" | "pg_indexes_size",
                 1,
@@ -3404,12 +3429,24 @@ fn named_operator(names: &[String]) -> Option<BinaryOperator> {
         "/" => BinaryOperator::Divide,
         "%" => BinaryOperator::Modulo,
         "||" => BinaryOperator::StringConcat,
+        "~~" => BinaryOperator::PGLikeMatch,
+        "~~*" => BinaryOperator::PGILikeMatch,
+        "!~~" => BinaryOperator::PGNotLikeMatch,
+        "!~~*" => BinaryOperator::PGNotILikeMatch,
         "~" => BinaryOperator::PGRegexMatch,
         "~*" => BinaryOperator::PGRegexIMatch,
         "!~" => BinaryOperator::PGRegexNotMatch,
         "!~*" => BinaryOperator::PGRegexNotIMatch,
         _ => return None,
     })
+}
+
+/// Nobody can say whether two texts of JSON are the same.
+fn check_comparable(op: &str, ty: Type) -> Result<(), SqlError> {
+    match ty {
+        Type::Json => Err(no_operator(op, Some(ty), Some(ty)).hint("Use jsonb.")),
+        _ => Ok(()),
+    }
 }
 
 fn no_operator(op: &str, a: Option<Type>, b: Option<Type>) -> SqlError {

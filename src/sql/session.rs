@@ -16,8 +16,8 @@ use tokio::task::block_in_place;
 
 use super::addition::load_row;
 use super::catalog::{
-    Catalog, Column, Edition, Limit, NewIndex, Pending, Reference, Relation, Table, UniqueKind,
-    encode_row,
+    self, Catalog, Column, Edition, Limit, NewIndex, Pending, Reference, Relation, Table,
+    UniqueKind, encode_row,
 };
 use super::change::{self, Found, MAX_WORK, OwnMark, OwnRow, OwnRows, Step, Version};
 use super::copy::CopyFormat;
@@ -50,6 +50,7 @@ use cascade::{Events, Followed, Gone, Target, gone_from_uniques};
 use copy::{Copy, InParts};
 use deferred::{Deferred, DeferredMark};
 use new_tables::next_view;
+use sequences::{check_defaults, drop_from_column, needed_sequences};
 use unique::{not_unique, values_of};
 use views::{check_views, renew_tables_of_views, views_to_drop};
 use with_changes::Parts;
@@ -963,6 +964,8 @@ impl Session {
                     | Plan::Alter(_)
                     | Plan::User(_)
                     | Plan::Type(_)
+                    | Plan::Sequence(_)
+                    | Plan::Comment(_)
                     | Plan::CreateTable { .. }
                     | Plan::CreateTableAs(_)
                     | Plan::CreateView(_)
@@ -1195,6 +1198,7 @@ impl Session {
                     DropKind::Table => "DROP TABLE",
                     DropKind::Index => "DROP INDEX",
                     DropKind::View => "DROP VIEW",
+                    DropKind::Sequence => "DROP SEQUENCE",
                 };
                 self.change_tables(tag, |open, db| open.drop_tables(db, drop))
                     .await?;
@@ -1204,6 +1208,17 @@ impl Session {
                 self.change_tables("TRUNCATE TABLE", |open, db| open.truncate_tables(db, plan))
                     .await?;
                 Ok(Outcome::Done("TRUNCATE TABLE"))
+            }
+            Plan::Sequence(plan) => {
+                let tag = plan.tag();
+                self.change_tables(tag, |open, db| open.change_sequence(db, plan))
+                    .await?;
+                Ok(Outcome::Done(tag))
+            }
+            Plan::Comment(plan) => {
+                self.change_tables("COMMENT", |open, db| open.comment(db, plan))
+                    .await?;
+                Ok(Outcome::Done("COMMENT"))
             }
             Plan::CreateView(plan) => {
                 self.change_tables("CREATE VIEW", |open, db| open.create_view(db, plan))
@@ -1220,7 +1235,14 @@ impl Session {
             }
             Plan::Alter(alter) => {
                 let tag = match alter {
-                    AlterPlan::Table { is_view: true, .. } => "ALTER VIEW",
+                    AlterPlan::Table {
+                        only: Some(DropKind::View),
+                        ..
+                    } => "ALTER VIEW",
+                    AlterPlan::Table {
+                        only: Some(DropKind::Sequence),
+                        ..
+                    } => "ALTER SEQUENCE",
                     AlterPlan::Table { .. } => "ALTER TABLE",
                     AlterPlan::RenameIndex { .. } => "ALTER INDEX",
                 };
@@ -1420,6 +1442,7 @@ impl Session {
                 .references
                 .push(reference.resolve(&table, &other, &new)?);
         }
+        needs.extend(needed_sequences(&open.own.catalog(&self.db), &table)?);
         // Otherwise its constraints could end up at a table with this name that somebody else has just made.
         if !if_not_exists || !uniques.is_empty() || !sequences.is_empty() {
             open.writes.must_be_new.insert(open.writes.len());
@@ -2282,7 +2305,7 @@ impl Open {
         let catalog = self.own.catalog(db);
         let mut tables = BTreeMap::new();
         let mut numbers = BTreeSet::new();
-        let mut renewed = Vec::new();
+        let mut renewed = BTreeMap::new();
         for name in &drop.names {
             let (table, index) = (catalog.table(name), catalog.index(name));
             let view = catalog.view(Some("public"), name);
@@ -2290,6 +2313,7 @@ impl Open {
                 DropKind::Table => ("table", table.is_some()),
                 DropKind::Index => ("index", index.is_some()),
                 DropKind::View => ("view", view.is_some()),
+                DropKind::Sequence => ("sequence", catalog.has_sequence(name)),
             };
             if !found && catalog.has(name) {
                 let message = format!("\"{name}\" is not {}", article(what));
@@ -2300,7 +2324,7 @@ impl Open {
                     continue;
                 }
                 let code = match drop.kind {
-                    DropKind::Table | DropKind::View => code::NO_TABLE,
+                    DropKind::Table | DropKind::View | DropKind::Sequence => code::NO_TABLE,
                     DropKind::Index => code::NO_SETTING,
                 };
                 let message = format!("{what} \"{name}\" does not exist");
@@ -2313,17 +2337,27 @@ impl Open {
                     numbers.extend(table.sequences.iter().map(|sequence| sequence.number));
                     tables.insert(name, table);
                 }
+                (DropKind::Sequence, ..) => {
+                    let sequence = catalog.sequence_named(name).expect("it was found");
+                    drop_from_column(&catalog, sequence, drop.cascade, &mut renewed)?;
+                    numbers.insert(sequence.number);
+                }
                 (DropKind::View, ..) => {
                     let view = view.expect("it was found");
                     numbers.insert(view.number);
                 }
-                (_, _, Some((_, index))) if index.unique.is_none() => {
+                (_, _, Some((table, index))) if index.unique.is_none() => {
                     numbers.insert(index.number);
+                    if table.comments.has(name) {
+                        let new = || Table::clone(table);
+                        renewed.entry(table.number).or_insert_with(new);
+                    }
                 }
                 (_, _, Some((table, index))) if !index.is_constraint() => {
                     numbers.insert(index.number);
                     // Others would still write its entries otherwise.
-                    renewed.push(table.clone());
+                    let new = || Table::clone(table);
+                    renewed.entry(table.number).or_insert_with(new);
                 }
                 (_, _, Some((table, _))) => {
                     let message = format!(
@@ -2336,7 +2370,10 @@ impl Open {
             }
         }
         let mut change = Pending::default();
-        for table in renewed {
+        for mut table in renewed.into_values() {
+            for name in drop.names.iter().filter(|_| drop.kind == DropKind::Index) {
+                Arc::make_mut(&mut table.comments).forget(name);
+            }
             let new = (table.name.as_str().into(), table.encode());
             change.redefined.insert(table.number, new);
         }
@@ -2360,7 +2397,7 @@ impl Open {
                 // The other table only loses the constraint.
                 let mut other = Table::clone(other);
                 let is_left = |r: &Reference| !tables.contains_key(&r.table);
-                other.references.retain(is_left);
+                other.keep_references(is_left);
                 let new = (other.name.as_str().into(), other.encode());
                 change.redefined.insert(other.number, new);
             }
@@ -2498,6 +2535,7 @@ impl Open {
         let catalog = before.after(&new, next_view()).map_err(ledger_error)?;
         check_views(before, &catalog, &new)?;
         check_targets(&catalog)?;
+        check_defaults(before, &catalog)?;
         let mut pending = self.own.pending();
         let is_old = |number: &TableNumber| before.place_among_new(*number).is_none();
         let changes_old = new.dropped.iter().chain(new.redefined.keys()).any(is_old);
@@ -3376,7 +3414,8 @@ fn check_targets(catalog: &Catalog) -> Result<(), SqlError> {
     Ok(())
 }
 
-/// With `CASCADE`, foreign keys to a `UNIQUE` constraint are dropped together with it.
+/// With `CASCADE`, foreign keys to a `UNIQUE` constraint are dropped together with it, and so are defaults with the numbers
+/// of a sequence.
 fn drop_lost_references(before: &Catalog, change: &mut Pending) -> Result<(), SqlError> {
     let catalog = before.after(change, next_view()).map_err(ledger_error)?;
     for table in catalog.all_tables() {
@@ -3384,9 +3423,14 @@ fn drop_lost_references(before: &Catalog, change: &mut Pending) -> Result<(), Sq
             let other = catalog.table(&reference.table);
             other.is_none_or(|other| reference.target(other).is_some())
         };
-        if !table.references.iter().all(is_left) {
+        let is_lost =
+            |column: &Column| matches!(column.default, Some(catalog::Default::Sequence(_, None)));
+        if !table.references.iter().all(is_left) || table.columns.iter().any(is_lost) {
             let mut table = Table::clone(table);
-            table.references.retain(is_left);
+            table.keep_references(is_left);
+            for column in table.columns.iter_mut().filter(|column| is_lost(column)) {
+                column.default = None;
+            }
             let new = (table.name.as_str().into(), table.encode());
             change.redefined.insert(table.number, new);
         }
@@ -3421,11 +3465,14 @@ fn failed_transaction() -> SqlError {
 }
 
 mod cascade;
+mod comments;
 mod copy;
 mod create_table_as;
 mod deferred;
 mod new_tables;
+mod options;
 mod prepare;
+mod sequences;
 mod truncate;
 mod types;
 mod unique;

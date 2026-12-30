@@ -53,9 +53,10 @@
 | `x AT TIME ZONE 'Asia/Tokyo'` | What the clocks there show at a `timestamptz`, or the moment when they show a `timestamp` |
 | `uuidv7()`, `gen_random_uuid()` | A new id, sorted by time or random |
 | `uuidv7_beside(id)` | A new id on the same shard as another one |
-| `nextval('t_id_seq')`, `setval('t_id_seq', 100)` | The next number of a [numbered column](types.md#numbered-ids), and a way to change it |
+| `nextval('t_id_seq')`, `setval('t_id_seq', 100)` | The next number of a [numbered column](types.md#numbered-ids) or another [sequence](types.md#sequences), and a way to change it |
 | `currval('t_id_seq')`, `lastval()` | The last number that this connection got |
 | `pg_get_serial_sequence('t', 'id')` | The name of a column's sequence |
+| `obj_description('t'::regclass)`, `col_description('t'::regclass, 2)` | The comment on a table, or on its second column |
 | `encode(bytes, 'hex')`, `decode(text, 'hex')` | [Bytes](types.md#binary-data) as text and back, also as `base64` and `escape` |
 | `octet_length(x)` | The number of bytes of a text or `bytea` |
 | `quote_ident(name)` | The name as it has to be written in SQL |

@@ -311,8 +311,20 @@ impl<'a> Generator<'a> {
                 }
                 _ => {}
             }
-            from += &format!(" {kind} {table} AS t{n} ON {}", on.join(" AND "));
+            let mut right = format!("{table} AS t{n}");
+            if self.rng.one_in(6) {
+                // Nothing else uses the inner one, but it can be in the way of rows, or repeat them.
+                let (inner, kind) = (
+                    self.source(),
+                    self.rng.pick(&["JOIN", "LEFT JOIN", "FULL JOIN"]),
+                );
+                right = format!("({right} {kind} {inner} AS x{n} ON x{n}.k = t{n}.k)");
+            }
+            from += &format!(" {kind} {right} ON {}", on.join(" AND "));
             from += &self.function_of_rows(n);
+            if self.rng.one_in(6) {
+                from = format!("({from})");
+            }
         }
         from
     }

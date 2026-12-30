@@ -861,6 +861,26 @@ query error (42883)
 SELECT '1'::json = '1'
 
 query error (42883)
+SELECT '1'::json IN ('1'::json)
+
+query error (42883)
+SELECT '1'::json IN ('1', '2')
+
+query error (42883)
+SELECT ('1'::json, 1) IN (('1'::json, 1))
+
+query error (42883)
+SELECT CASE '1'::json WHEN '1'::json THEN 1 END
+
+query error (42883)
+SELECT '1'::json BETWEEN '1' AND '2'
+
+query ?
+SELECT CASE WHEN true THEN '1'::json END, COALESCE('2'::json, '3')
+----
+1 2
+
+query error (42883)
 SELECT '{"a":1}'::json || '{"b":2}'::json
 
 query ?
