@@ -336,7 +336,7 @@ async fn prepared_statements_find_the_new_table() {
 #[test]
 fn a_unique_index_is_made_while_its_table_is_emptied() {
     let dir = tempfile::tempdir().unwrap();
-    let database = Arc::new(Database::create(&dir.path().join("db"), 2).unwrap());
+    let database = Arc::new(Database::create(dir.path().join("db"), 2).unwrap());
     let mut connection = database.connect().unwrap();
     connection.run("CREATE TABLE t (n int)").unwrap();
     let is_over = AtomicBool::new(false);
@@ -372,7 +372,7 @@ fn a_unique_index_is_made_while_its_table_is_emptied() {
 #[test]
 fn emptying_a_table_undoes_no_change_of_it() {
     let dir = tempfile::tempdir().unwrap();
-    let database = Arc::new(Database::create(&dir.path().join("db"), 1).unwrap());
+    let database = Arc::new(Database::create(dir.path().join("db"), 1).unwrap());
     let mut connection = database.connect().unwrap();
     connection.run("CREATE TABLE t (a int, b int)").unwrap();
     let is_over = AtomicBool::new(false);
