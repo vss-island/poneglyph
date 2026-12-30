@@ -1,19 +1,20 @@
 //! INSERT, UPDATE and DELETE.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use sqlparser::ast::{self, Expr as Ast, SelectItem, SetExpr, Statement as Sql};
 
-use super::from::plan_table;
+use super::from::{plan_from_and, plan_table};
 use super::parse::parse;
 use super::query::expand_wildcards;
 use super::subquery::plan_source;
 use super::{
-    Change, Conflict, Derived, Insert, MAX_CHANGED, OnConflict, OutputColumn, Returning, Select,
-    Tables, blank_query, shown, unsupported_clause,
+    Change, Conflict, Derived, Insert, MAX_CHANGED, OnConflict, Order, OutputColumn, Returning,
+    Select, SortKey, Tables, blank_query, unsupported_clause,
 };
-use crate::sql::bind::{Binder, Scope, Typed, name_of, split_name};
+use crate::sql::bind::{Binder, Scope, Typed, name_of, split_name, wrong_number_of_values};
 use crate::sql::catalog::{Column, Default, Numbered, Relation, Table};
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::{Expr, Function};
@@ -256,37 +257,92 @@ fn bind_assignments(
 ) -> Result<Vec<(usize, Expr)>, SqlError> {
     let mut set: Vec<(usize, Expr)> = Vec::new();
     for assignment in assignments {
-        let ast::AssignmentTarget::ColumnName(column) = &assignment.target else {
-            return Err(SqlError::unsupported("SET with several columns at once"));
+        let targets = match &assignment.target {
+            ast::AssignmentTarget::ColumnName(column) => std::slice::from_ref(column),
+            ast::AssignmentTarget::Tuple(columns) => &columns[..],
         };
-        let (None, column) = split_name(column)? else {
-            return Err(SqlError::unsupported(format!("the column name {column}"))
-                .hint("Name the column without its table."));
+        let targets = targets.iter().map(|column| find_target(table, column));
+        let targets = targets.collect::<Result<Vec<_>, _>>()?;
+        let is_row = matches!(assignment.target, ast::AssignmentTarget::Tuple(_));
+        let values = match is_row {
+            true => NewValue::of_row(binder, &assignment.value, targets.len())?,
+            false => vec![NewValue::Alone(&assignment.value)],
         };
-        let index = table.column(&column).ok_or_else(|| {
-            let message = format!(
-                "column \"{column}\" of relation \"{}\" does not exist",
-                table.name
-            );
-            SqlError::new(code::NO_COLUMN, message)
-        })?;
-        if set.iter().any(|(target, _)| *target == index) {
-            let message = format!("multiple assignments to same column \"{column}\"");
-            return Err(SqlError::new(code::SYNTAX, message));
+        for (index, value) in targets.into_iter().zip(values) {
+            let column = &table.columns[index];
+            if set.iter().any(|(target, _)| *target == index) {
+                let message = format!("multiple assignments to same column \"{}\"", column.name);
+                return Err(SqlError::new(code::SYNTAX, message));
+            }
+            let value = match value {
+                NewValue::Alone(e) if is_default(e) => default_value(table, index),
+                _ if column.identity() == Some(Numbered::Always) => {
+                    let message =
+                        format!("column \"{}\" can only be updated to DEFAULT", column.name);
+                    return Err(SqlError::new(code::IDENTITY, message)
+                        .hint("It is an identity column that is GENERATED ALWAYS."));
+                }
+                NewValue::Alone(e) => bind_new_value(binder, e, column)?,
+                NewValue::Bound(value) => convert_new_value(binder, value, column)?,
+            };
+            set.push((index, value));
         }
-        let column = &table.columns[index];
-        let value = if is_default(&assignment.value) {
-            default_value(table, index)
-        } else if column.identity() == Some(Numbered::Always) {
-            let message = format!("column \"{}\" can only be updated to DEFAULT", column.name);
-            return Err(SqlError::new(code::IDENTITY, message)
-                .hint("It is an identity column that is GENERATED ALWAYS."));
-        } else {
-            bind_new_value(binder, &assignment.value, column)?
-        };
-        set.push((index, value));
     }
     Ok(set)
+}
+
+/// The column that a SET names.
+fn find_target(table: &Table, name: &ast::ObjectName) -> Result<usize, SqlError> {
+    let (None, column) = split_name(name)? else {
+        return Err(SqlError::unsupported(format!("the column name {name}"))
+            .hint("Name the column without its table."));
+    };
+    table.column(&column).ok_or_else(|| {
+        let message = format!(
+            "column \"{column}\" of relation \"{}\" does not exist",
+            table.name
+        );
+        SqlError::new(code::NO_COLUMN, message)
+    })
+}
+
+/// What a column gets in SET.
+enum NewValue<'a> {
+    Alone(&'a Ast),
+    /// From a query with several columns.
+    Bound(Typed),
+}
+
+impl<'a> NewValue<'a> {
+    /// The values for so many columns in parentheses.
+    fn of_row(binder: &mut Binder, value: &'a Ast, count: usize) -> Result<Vec<Self>, SqlError> {
+        let values = match value {
+            Ast::Subquery(query) => {
+                let values = binder.bind_row_of(query, count)?;
+                return Ok(values.into_iter().map(Self::Bound).collect());
+            }
+            Ast::Tuple(values) => values.iter().map(Self::Alone).collect::<Vec<_>>(),
+            Ast::Function(call) if call.name.to_string().eq_ignore_ascii_case("row") => {
+                let ast::FunctionArguments::List(list) = &call.args else {
+                    return Err(wrong_number_of_values());
+                };
+                let values = list.args.iter().map(|arg| match arg {
+                    ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => Ok(Self::Alone(e)),
+                    _ => Err(SqlError::unsupported(format!("the expression {value}"))),
+                });
+                values.collect::<Result<_, _>>()?
+            }
+            _ => {
+                let message = "source for a multiple-column UPDATE item must be a sub-SELECT or \
+                               ROW() expression";
+                return Err(SqlError::new(code::UNSUPPORTED, message));
+            }
+        };
+        match values.len() == count {
+            true => Ok(values),
+            false => Err(wrong_number_of_values()),
+        }
+    }
 }
 
 /// Refuses subqueries from this one on that need the row around them.
@@ -307,7 +363,7 @@ fn plan_returning(items: &[SelectItem], binder: &mut Binder) -> Result<Returning
     };
     let before = binder.subqueries.len();
     for (e, name) in expand_wildcards(items, binder)? {
-        let (expr, ty) = shown(binder.bind_output(&e)?);
+        let (expr, ty) = binder.bind_output(&e)?;
         returning.output.push(expr);
         returning.columns.push(OutputColumn { name, ty });
     }
@@ -343,15 +399,21 @@ pub(super) fn plan_update(
     understood.assignments.clone_from(&update.assignments);
     understood.selection.clone_from(&update.selection);
     understood.returning.clone_from(&update.returning);
+    let others = match &update.from {
+        None => None,
+        Some(ast::UpdateTableFromKind::AfterSet(others)) => {
+            understood.from.clone_from(&update.from);
+            Some(others.as_slice())
+        }
+        Some(ast::UpdateTableFromKind::BeforeSet(_)) => return Err(unsupported_clause(update)),
+    };
     if understood != *update {
-        return Err(match update.from {
-            Some(_) => SqlError::unsupported("UPDATE … FROM"),
-            None => unsupported_clause(update),
-        });
+        return Err(unsupported_clause(update));
     }
     let set = Some(update.assignments.as_slice());
     let (condition, returning) = (update.selection.as_ref(), update.returning.as_deref());
-    plan_change(&update.table, set, condition, returning, tables, params)
+    let from = (&update.table, others.unwrap_or_default());
+    plan_change(from, set, condition, returning, tables, params)
 }
 
 pub(super) fn plan_delete(
@@ -366,11 +428,9 @@ pub(super) fn plan_delete(
     understood.from.clone_from(&delete.from);
     understood.selection.clone_from(&delete.selection);
     understood.returning.clone_from(&delete.returning);
+    understood.using.clone_from(&delete.using);
     if understood != *delete {
-        return Err(match delete.using {
-            Some(_) => SqlError::unsupported("DELETE … USING"),
-            None => unsupported_clause(delete),
-        });
+        return Err(unsupported_clause(delete));
     }
     let ast::FromTable::WithFromKeyword(from) = &delete.from else {
         return Err(unsupported_clause(delete));
@@ -379,12 +439,33 @@ pub(super) fn plan_delete(
         return Err(unsupported_clause(delete));
     };
     let (condition, returning) = (delete.selection.as_ref(), delete.returning.as_deref());
+    let from = (from, delete.using.as_deref().unwrap_or_default());
     plan_change(from, None, condition, returning, tables, params)
 }
 
-/// Resolves an UPDATE, or a DELETE if there is nothing to set.
+impl Change {
+    /// A DELETE of the rows that meet a condition.
+    pub fn deletion(table: &Arc<Table>, filter: Option<Expr>) -> Self {
+        let output = (0..=table.columns.len()).map(Expr::Column).collect();
+        Self {
+            table: table.clone(),
+            rows: Select {
+                filter,
+                // With more rows the commit would be refused anyway, and all of them might not fit in
+                // memory.
+                limit: Some(Expr::Const(Value::Int(MAX_CHANGED as i64 + 1))),
+                ..Select::simple(table, output)
+            },
+            set: None,
+            returning: None,
+            looks_up: false,
+        }
+    }
+}
+
+/// Resolves an UPDATE, or a DELETE if there is nothing to set. `others` are the tables after `FROM` or `USING`.
 fn plan_change(
-    from: &ast::TableWithJoins,
+    (from, others): (&ast::TableWithJoins, &[ast::TableWithJoins]),
     set: Option<&[ast::Assignment]>,
     condition: Option<&Ast>,
     returning: Option<&[SelectItem]>,
@@ -401,8 +482,25 @@ fn plan_change(
     };
     let mut around = Vec::new();
     let mut binder = Binder::new(params, &mut around, Scope::of(&name, &table), Some(tables));
+    let mut rows = Change::deletion(&table, None).rows;
+    // How many columns the other tables have, which are before those of this one.
+    let mut first = 0;
+    if !others.is_empty() {
+        let changed = Relation::Table(Arc::new(table.with_time()));
+        let joined;
+        (rows.tables, joined, first) = plan_from_and(others, (changed, name), tables, &mut binder)?;
+        rows.joined = Some(joined);
+        // If several rows of the others fit, one of them changes the row.
+        let sorted = table.key.iter().map(|index| Order {
+            by: SortKey::Output(*index),
+            descending: false,
+            nulls_first: false,
+        });
+        rows.order = sorted.collect();
+        rows.distinct_on = rows.order.len();
+    }
     let count = table.columns.len();
-    let mut output: Vec<Expr> = (0..=count).map(Expr::Column).collect();
+    let mut output: Vec<Expr> = (first..=first + count).map(Expr::Column).collect();
     let set = set.map(|assignments| bind_assignments(&mut binder, &table, assignments));
     let set = set.transpose()?;
     output.extend(set.iter().flatten().map(|(_, value)| value.clone()));
@@ -410,25 +508,21 @@ fn plan_change(
     let filter = filter.transpose()?;
     let returning = returning.map(|items| plan_returning(items, &mut binder));
     let returning = returning.transpose()?;
+    if let Some(returning) = &returning {
+        let used: HashSet<_> = returning.output.iter().flat_map(Expr::columns).collect();
+        output.extend((0..first).map(|index| match used.contains(&index) {
+            true => Expr::Column(index),
+            false => Expr::Const(Value::Null),
+        }));
+    }
     Ok(Change {
-        table: table.clone(),
         rows: Select {
-            with: Vec::new(),
-            tables: vec![Relation::Table(table)],
-            joined: None,
-            filter,
-            grouping: None,
-            having: None,
             output,
-            columns: Vec::new(),
-            order: Vec::new(),
-            distinct_on: 0,
-            // With more rows the commit would be refused anyway, and all of them might not fit in
-            // memory.
-            limit: Some(Expr::Const(Value::Int(MAX_CHANGED as i64 + 1))),
-            offset: None,
+            filter,
             subqueries: binder.subqueries,
+            ..rows
         },
+        table,
         set: set.map(|set| set.into_iter().map(|(target, _)| target).collect()),
         returning,
         looks_up: false,
@@ -439,7 +533,7 @@ fn is_default(e: &Ast) -> bool {
     matches!(e, Ast::Identifier(name) if name.quote_style.is_none() && name_of(name) == "default")
 }
 
-pub(super) fn default_value(table: &Table, index: usize) -> Expr {
+pub(crate) fn default_value(table: &Table, index: usize) -> Expr {
     let column = &table.columns[index];
     match &column.default {
         None => Expr::Const(Value::Null),
@@ -453,6 +547,7 @@ pub(super) fn default_value(table: &Table, index: usize) -> Expr {
         }
         Some(Default::UuidV7) => Expr::Call(Function::UuidV7, Vec::new()),
         Some(Default::UuidV4) => Expr::Call(Function::UuidV4, Vec::new()),
+        Some(Default::Computed(_, value)) => value.clone(),
         Some(Default::Number(_)) => {
             let sequence = table.sequence_of(index);
             let oid = sequence.map_or(Value::Null, |sequence| Value::Int(sequence.oid()));

@@ -1378,6 +1378,7 @@ dependencies = [
  "raft",
  "rcgen",
  "regex",
+ "regex-automata",
  "rustls",
  "serde",
  "slog",

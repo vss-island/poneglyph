@@ -97,10 +97,10 @@ SELECT count(*) FROM u
 3
 
 statement error (0A000)
-CREATE TABLE v (id uuid PRIMARY KEY DEFAULT uuidv7_beside(uuidv7()))
+CREATE TABLE v (a integer PRIMARY KEY, b integer DEFAULT nextval('u_seq'))
 
 statement error (0A000)
-CREATE TABLE v (a integer PRIMARY KEY, b integer DEFAULT length(CAST(now() AS text)))
+CREATE TABLE v (a integer PRIMARY KEY, b text DEFAULT (SELECT 'x'))
 
 query ?
 SHOW server_version
@@ -209,16 +209,6 @@ CREATE TABLE lists (id int PRIMARY KEY, items int[])
 
 statement error (0A000)
 SELECT count(DISTINCT a) OVER () FROM t
-
-# In a transaction the answer isn't known until the end.
-statement ok
-BEGIN
-
-statement error (0A000)
-INSERT INTO t VALUES (1, 'a', 1) ON CONFLICT DO NOTHING RETURNING a
-
-statement ok
-ROLLBACK
 
 # Which columns decide the shard of a row.
 statement ok

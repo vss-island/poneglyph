@@ -40,6 +40,8 @@ pub(crate) struct Found {
     pub step: usize,
     /// The stored form of the row to insert if this one is gone at the commit.
     pub otherwise: Option<Arc<[u8]>>,
+    /// The columns of the other tables in the statement, for `RETURNING`.
+    pub others: Vec<Value>,
 }
 
 /// Finds the rows that a statement changes. `own` has the earlier changes of the transaction. Also returns the
@@ -52,7 +54,8 @@ pub(crate) fn find(
     own: &OwnRows,
 ) -> Result<(Vec<Found>, Answers), SqlError> {
     let columns = &change.table.columns;
-    let output = select::run_with_answers(db, &change.rows, params, now, None, own)?;
+    let memory = change.is_joined().then_some(&db.join_memory);
+    let output = select::run_with_answers(db, &change.rows, params, now, memory, own)?;
     let (rows, answers) = (output.rows, output.answers);
     if rows.len() > MAX_CHANGED {
         return Err(ledger_error(Reject::TransactionTooLarge.into()));
@@ -66,7 +69,7 @@ pub(crate) fn find(
         let mut new = None;
         if let Some(targets) = &change.set {
             let new = new.insert(old.clone());
-            for (index, value) in targets.iter().zip(values) {
+            for (index, value) in targets.iter().zip(&mut values) {
                 new[*index] = change.table.check(*index, value)?;
             }
             change.table.check_row(new)?;
@@ -77,6 +80,7 @@ pub(crate) fn find(
             posted_at,
             step: 0,
             otherwise: None,
+            others: values.collect(),
         })
     });
     Ok((found.collect::<Result<_, SqlError>>()?, answers))
@@ -97,6 +101,9 @@ impl Step {
     /// `None` if a shard can't do it alone: if it can move a row to another key or set a foreign key, or if it
     /// has subqueries that depend on the row.
     pub fn new(change: &Change, params: &[Value], now: &Value, answers: &Answers) -> Option<Self> {
+        if change.is_joined() {
+            return None;
+        }
         // Shards can't run them.
         if change.rows.subqueries.iter().any(Subquery::is_dependent) {
             return None;
@@ -118,7 +125,7 @@ impl Step {
             expr.fill(params, now);
             expr.answer(answers);
         });
-        (!step.looks_up()).then_some(step)
+        (!step.needs_session()).then_some(step)
     }
 
     /// Sets columns, or deletes the row, whatever is in it.
@@ -184,11 +191,12 @@ impl Step {
         self.filter.as_ref()
     }
 
-    /// Whether it needs to know all tables, which shards don't.
-    pub fn looks_up(&self) -> bool {
+    /// Whether shards must not do it, because it needs to know all tables, or because it can hold up others for long.
+    pub fn needs_session(&self) -> bool {
         let values = self.set.iter().flatten().map(|(_, value)| value);
-        let mut exprs = self.filter.iter().chain(values);
-        exprs.any(Expr::looks_up)
+        let checks = self.table.checks.iter().map(|check| &check.condition);
+        let mut exprs = self.filter.iter().chain(values).chain(checks);
+        exprs.any(|e| e.looks_up() || e.can_take_long())
     }
 
     /// Whether it can move a row to another key or set a foreign key.
@@ -543,6 +551,17 @@ impl OwnRows {
         let looked_at = self.looked_at.get_mut();
         let looked_at = looked_at.unwrap_or_else(PoisonError::into_inner);
         looked_at.drain(..).collect()
+    }
+
+    /// Notes the rows that were looked at in others.
+    pub fn add_looks(&mut self, others: &mut Self) {
+        for (to, from) in [
+            (&mut self.looked_at, &mut others.looked_at),
+            (&mut self.kept, &mut others.kept),
+        ] {
+            let to = to.get_mut().unwrap_or_else(PoisonError::into_inner);
+            to.append(from.get_mut().unwrap_or_else(PoisonError::into_inner));
+        }
     }
 
     /// Notes that all rows that were looked at so far matter for more than their own change.

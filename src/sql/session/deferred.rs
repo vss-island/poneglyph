@@ -12,7 +12,7 @@ pub(super) struct Deferred {
     named: BTreeMap<String, bool>,
     /// Rows that it has deleted, with the values of their keys. Nobody has looked yet whether deferred foreign keys refer
     /// to them.
-    deleted: BTreeMap<TableNumber, BTreeMap<RowKey, Vec<Value>>>,
+    deleted: BTreeMap<TableNumber, (BTreeMap<RowKey, Vec<Value>>, Events)>,
 }
 
 impl Deferred {
@@ -27,15 +27,27 @@ impl Deferred {
     }
 
     pub fn len(&self) -> usize {
-        self.named.len() + self.deleted.values().map(BTreeMap::len).sum::<usize>()
+        self.named.len()
+            + self
+                .deleted
+                .values()
+                .map(|(rows, _)| rows.len())
+                .sum::<usize>()
     }
 
     pub fn has_deleted(&self) -> bool {
         !self.deleted.is_empty()
     }
 
-    pub fn note_deleted(&mut self, table: TableNumber, rows: Vec<(RowKey, Vec<Value>)>) {
-        self.deleted.entry(table).or_default().extend(rows);
+    pub fn note_deleted(
+        &mut self,
+        table: TableNumber,
+        rows: Vec<(RowKey, Vec<Value>)>,
+        events: Events,
+    ) {
+        let (known, all) = self.deleted.entry(table).or_default();
+        known.extend(rows);
+        *all = all.and(events);
     }
 }
 
@@ -52,10 +64,10 @@ impl Open {
     }
 
     fn check_noted(&mut self, db: &Database) -> Result<(), SqlError> {
-        for (number, rows) in std::mem::take(&mut self.deferred.deleted) {
+        for (number, (rows, events)) in std::mem::take(&mut self.deferred.deleted) {
             let catalog = self.own.catalog(db);
             match catalog.table_with(number) {
-                Some(table) => self.check_deleted(db, table, rows.into_iter().collect())?,
+                Some(table) => self.check_deleted(db, table, rows.into_iter().collect(), events)?,
                 None if self.own.pending().dropped.contains(&number) => {}
                 None => return Err(tables_changed()),
             }

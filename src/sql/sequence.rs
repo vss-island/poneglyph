@@ -120,6 +120,7 @@ impl Sequence {
             number,
             version,
             is_new: false,
+            shows_time: false,
             name: name.clone(),
             columns: vec![
                 Column::new("sequence", Type::Int8),

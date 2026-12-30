@@ -337,12 +337,17 @@ impl Expr {
         !self.needs_only(&|e| !matches!(e, Self::Catalog(..)))
     }
 
+    /// Whether the time for one row can be out of proportion to its size.
+    pub fn can_take_long(&self) -> bool {
+        !self.needs_only(&|e| !matches!(e, Self::Call(Function::Pure(f), _) if f.divides_matches()))
+    }
+
     /// Whether it uses the numbers of a sequence.
     pub fn uses_numbers(&self) -> bool {
         !self.needs_only(&|e| !matches!(e, Self::Catalog(f, ..) if f.is_about_numbers()))
     }
 
-    /// Whether `f` accepts every [`Expr::Column`] and [`Expr::Catalog`] in this.
+    /// Whether `f` accepts every [`Expr::Column`], [`Expr::Catalog`] and [`Expr::Call`] in this.
     fn needs_only(&self, f: &impl Fn(&Self) -> bool) -> bool {
         match self {
             Self::Const(_)
@@ -387,10 +392,10 @@ impl Expr {
                 let mut branches = branches.iter();
                 branches.all(|(a, b)| a.needs_only(f) && b.needs_only(f)) && otherwise.needs_only(f)
             }
-            Self::Catalog(_, list, _) => f(self) && list.iter().all(|e| e.needs_only(f)),
-            Self::Coalesce(list) | Self::Call(_, list) | Self::Array(list) => {
-                list.iter().all(|e| e.needs_only(f))
+            Self::Catalog(_, list, _) | Self::Call(_, list) => {
+                f(self) && list.iter().all(|e| e.needs_only(f))
             }
+            Self::Coalesce(list) | Self::Array(list) => list.iter().all(|e| e.needs_only(f)),
         }
     }
 

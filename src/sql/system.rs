@@ -734,8 +734,8 @@ impl System {
                     ("convalidated", Value::Bool(is_valid)),
                     ("conrelid", Value::Int(oid_of(of.number))),
                     ("conindid", Value::Int(index)),
-                    ("confupdtype", text(if kind == "f" { "a" } else { " " })),
-                    ("confdeltype", text(if kind == "f" { "a" } else { " " })),
+                    ("confupdtype", text(" ")),
+                    ("confdeltype", text(" ")),
                     ("confmatchtype", text(if kind == "f" { "s" } else { " " })),
                     ("conislocal", Value::Bool(true)),
                     ("connoinherit", Value::Bool(kind != "c")),
@@ -769,6 +769,8 @@ impl System {
                     table.set(&mut row, "condeferrable", is_deferrable);
                     let is_deferred = Value::Bool(deferral == Deferral::Initially);
                     table.set(&mut row, "condeferred", is_deferred);
+                    table.set(&mut row, "confdeltype", text(reference.on_delete.letter()));
+                    table.set(&mut row, "confupdtype", text(reference.on_update.letter()));
                     row
                 }
             })
@@ -1086,6 +1088,7 @@ fn default_sql(table: &Table, index: usize, default: &Default) -> String {
         Default::Now => "now()".into(),
         Default::UuidV4 => "gen_random_uuid()".into(),
         Default::UuidV7 => "uuidv7()".into(),
+        Default::Computed(sql, _) => format!("({sql})"),
         Default::Number(_) => {
             let sequence = table.sequence_of(index);
             let name = sequence.map_or("", |s| &s.name);

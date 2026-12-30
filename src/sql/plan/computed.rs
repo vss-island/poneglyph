@@ -41,12 +41,23 @@ pub(crate) enum SetFunction {
     Unnest,
     /// What is in a JSON value. It becomes an [`Unnest`](Self::Unnest).
     Json(JsonRows),
+    /// What a regular expression finds. It becomes an [`Unnest`](Self::Unnest).
+    Pattern(PatternRows),
     /// The numbers of the items of an array. It becomes a [`Series`](Self::Series).
     Subscripts,
     /// `pg_partition_ancestors`, because no table has any.
     Nothing,
     /// The number of the row that others return, for `WITH ORDINALITY`.
     Position,
+}
+
+/// What the functions with a regular expression return.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PatternRows {
+    /// The groups of each match.
+    Matches,
+    /// What is between the matches.
+    Parts,
 }
 
 /// What the functions that take JSON apart return.

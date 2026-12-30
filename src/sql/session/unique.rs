@@ -110,6 +110,9 @@ impl Open {
 
     /// Notes a row as it is now. `source` says which table it is in.
     pub(super) fn put_own(&mut self, key: RowKey, row: OwnRow, source: &Source) {
+        if let Some(parts) = &mut self.parts {
+            parts.written.insert(key.clone());
+        }
         if let Source::Row(table, _) = source
             && table.uniques().next().is_some()
         {

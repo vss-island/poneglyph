@@ -26,6 +26,7 @@ prost = "0.14"
 raft = { git = "https://github.com/tikv/raft-rs", rev = "b7a2521ac2fb5a68fab382eb62145f29ae1f4163", default-features = false, features = ["prost-codec"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 regex = "1.13"
+regex-automata = { version = "0.4.19", default-features = false, features = ["std", "syntax", "unicode", "hybrid"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 serde = { version = "1", features = ["derive", "rc"] }
 slog = "2"

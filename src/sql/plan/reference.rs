@@ -5,7 +5,7 @@ use sqlparser::ast::{self, ReferentialAction};
 use super::check::constraint_name;
 use super::create_table::{NamedKey, check_name, unsupported_constraint};
 use crate::sql::bind::{name_of, split_name};
-use crate::sql::catalog::{Deferral, Reference, Table};
+use crate::sql::catalog::{Action, Deferral, Reference, Table};
 use crate::sql::error::{SqlError, code};
 use crate::sql::value::Type;
 
@@ -21,6 +21,18 @@ pub(crate) struct NewReference {
     /// The columns there. If there are none, they are those of the primary key.
     referred: Vec<String>,
     deferral: Deferral,
+    on_delete: Action,
+    on_update: Action,
+}
+
+fn action(action: Option<ReferentialAction>) -> Action {
+    match action {
+        None | Some(ReferentialAction::NoAction) => Action::Nothing,
+        Some(ReferentialAction::Restrict) => Action::Restrict,
+        Some(ReferentialAction::Cascade) => Action::Cascade,
+        Some(ReferentialAction::SetNull) => Action::SetNull,
+        Some(ReferentialAction::SetDefault) => Action::SetDefault,
+    }
 }
 
 /// `None` if it is something else than `DEFERRABLE` and the like.
@@ -54,24 +66,18 @@ pub(super) fn plan_references(
 ) -> Result<Vec<NewReference>, SqlError> {
     let mut references: Vec<NewReference> = Vec::new();
     for (name, columns, constraint) in constraints {
-        let is_checked_only = |action: Option<ReferentialAction>, restrict| match action {
-            None | Some(ReferentialAction::NoAction) => true,
-            // Nothing can come between a deletion and the check, so it is the same.
-            Some(ReferentialAction::Restrict) => restrict,
-            _ => false,
-        };
+        let on_delete = action(constraint.on_delete);
+        let on_update = action(constraint.on_update);
         let is_simple = constraint.index_name.is_none()
-            && is_checked_only(constraint.on_delete, true)
-            && is_checked_only(constraint.on_update, false)
             && matches!(
                 constraint.match_kind,
                 None | Some(ast::ConstraintReferenceMatchKind::Simple)
             );
         let (schema, other) = split_name(&constraint.foreign_table)?;
         let deferral = deferral(constraint.characteristics)?
-            // Postgres doesn't let RESTRICT wait.
+            // It doesn't wait in Postgres.
             .filter(|d| {
-                *d == Deferral::Never || constraint.on_delete != Some(ReferentialAction::Restrict)
+                *d == Deferral::Never || ![on_delete, on_update].contains(&Action::Restrict)
             })
             .filter(|_| is_simple && schema.is_none_or(|s| s == "public"))
             .ok_or_else(|| unsupported_constraint(*constraint))?;
@@ -114,6 +120,8 @@ pub(super) fn plan_references(
             table: other,
             referred: constraint.referred_columns.iter().map(name_of).collect(),
             deferral,
+            on_delete,
+            on_update,
         });
     }
     Ok(references)
@@ -182,6 +190,8 @@ impl NewReference {
             table: other.name.clone(),
             is_valid: true,
             deferral: self.deferral,
+            on_delete: self.on_delete,
+            on_update: self.on_update,
         })
     }
 }

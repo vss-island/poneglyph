@@ -137,15 +137,17 @@ impl<S: Deref<Target = Select>> Part<S> {
         stored: &[u8],
         posted_at: Option<Time>,
     ) -> Result<Progress, SqlError> {
+        // Rows have no column for their time, also if the table shows it as its last one.
+        let columns = table.columns.len() - usize::from(table.shows_time);
         let reads = self
             .reads
-            .get_or_insert_with(|| Reads::new(&self.select, table.columns.len()));
+            .get_or_insert_with(|| Reads::new(&self.select, columns));
         let damaged = || {
             let message = format!("a stored row of \"{}\" can't be read", table.name);
             SqlError::new(code::CORRUPT, message)
         };
         let row = &mut self.row;
-        (row.columns, row.posted_at) = (table.columns.len(), posted_at);
+        (row.columns, row.posted_at) = (columns, posted_at);
         let count = reads.of_filter.len().max(reads.others.len());
         row.values.resize(count, Value::Null);
         if let Some(filter) = &self.select.filter {

@@ -306,8 +306,16 @@ impl System {
             Constraint::Reference(table, reference) => {
                 let key = self.table(&reference.table);
                 let key = key.map(|(_, table)| names_of(table, &table.key));
+                let actions = [
+                    ("UPDATE", reference.on_update),
+                    ("DELETE", reference.on_delete),
+                ];
+                let actions = actions
+                    .into_iter()
+                    .filter_map(|(event, action)| Some(format!(" ON {event} {}", action.sql()?)));
+                let actions: String = actions.collect();
                 format!(
-                    "FOREIGN KEY ({}) REFERENCES {}({}){}{}",
+                    "FOREIGN KEY ({}) REFERENCES {}({}){actions}{}{}",
                     names_of(table, &reference.columns),
                     quoted(&reference.table),
                     key.unwrap_or_default(),

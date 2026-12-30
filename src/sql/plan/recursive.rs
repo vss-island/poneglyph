@@ -80,6 +80,7 @@ pub(super) fn plan_recursive(
     let last = Arc::new(Named {
         name: name.to_string(),
         columns: first.columns.clone(),
+        has_rows: true,
     });
     let reader = Relation::With(Reader {
         of: last.clone(),
