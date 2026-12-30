@@ -319,6 +319,8 @@ impl<'a> Generator<'a> {
                     self.rng.pick(&["JOIN", "LEFT JOIN", "FULL JOIN"]),
                 );
                 right = format!("({right} {kind} {inner} AS x{n} ON x{n}.k = t{n}.k)");
+                // Rows that only the inner one has are alike to the others: no key tells them apart.
+                self.repeats |= kind == "FULL JOIN";
             }
             from += &format!(" {kind} {right} ON {}", on.join(" AND "));
             from += &self.function_of_rows(n);
@@ -1096,7 +1098,11 @@ impl<'a> Generator<'a> {
         let has_sets = self.rng.one_in(8);
         if has_sets {
             let (value, n) = (self.sensible(Int4, 1), self.rng.below(4));
+            // Each row of the set repeats the other results. With one that has all values of a group, that took up to 80 GB.
+            let is_long = |s: &String| s.contains("array_agg(") || s.contains("string_agg(");
+            let has_long = output.iter().any(is_long);
             output.push(match self.rng.one_in(2) {
+                _ if has_long => format!("generate_series({n}, count({value}) % 7)"),
                 true => format!("unnest(array_agg({value} ORDER BY {value}))"),
                 false => format!("generate_series({n}, count({value}))"),
             });
