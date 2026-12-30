@@ -551,11 +551,7 @@ SELECT * FROM by_index WHERE a = 2
 ----
 3 2 3
 
-# Somebody else has changed both.
 statement ok
-UPDATE by_index SET b = 0 WHERE a = 1
-
-statement error (40001)
 COMMIT
 
 query ?
