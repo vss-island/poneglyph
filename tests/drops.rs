@@ -358,7 +358,8 @@ fn a_unique_index_is_made_while_its_table_is_emptied() {
             let twice = loop {
                 let insert = "INSERT INTO t VALUES (1000), (1000)";
                 match run(&mut connection, &[insert.into()]) {
-                    Err(code) if code == "40001" => {}
+                    Err(code) if code == "40001" && started.elapsed() < Duration::from_secs(60) => {
+                    }
                     result => break result,
                 }
             };
@@ -392,12 +393,13 @@ fn emptying_a_table_undoes_no_change_of_it() {
                 }
             });
         }
-        let (mut wrong, mut compared) = (Vec::new(), 0);
+        // A panic here would leave the others running for ever.
+        let (mut wrong, mut compared, mut errors) = (Vec::new(), 0, Vec::new());
         for n in 0..300 {
             let alter = format!("ALTER TABLE t ALTER COLUMN b SET DEFAULT {n}");
             // There can be so many others that it gives up.
             if let Err(code) = run(&mut connection, &[alter]) {
-                assert_eq!(code, "40001");
+                errors.push(code);
                 continue;
             }
             let insert = "INSERT INTO t (a) VALUES (1) RETURNING b";
@@ -408,12 +410,13 @@ fn emptying_a_table_undoes_no_change_of_it() {
                         wrong.push(n);
                     }
                 }
-                Err(e) => assert_eq!(e.code, "40001"),
+                Err(e) => errors.push(e.code.to_string()),
             }
         }
         is_over.store(true, Ordering::Relaxed);
-        (wrong, compared)
+        errors.retain(|code| code != "40001");
+        (wrong, compared, errors)
     });
-    assert_eq!(wrong.0, [0; 0]);
+    assert_eq!((wrong.0, wrong.2), (vec![], vec![]));
     assert!(wrong.1 > 50, "{}", wrong.1);
 }
