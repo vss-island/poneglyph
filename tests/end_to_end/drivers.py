@@ -3,6 +3,8 @@
 import asyncio
 import datetime
 import decimal
+import pathlib
+import re
 import sys
 import uuid
 
@@ -79,6 +81,27 @@ def with_psycopg():
         check([a.fetchone()[0] for a in answers], [1, 2, 3, 4, 5])
 
 
+def as_documented():
+    """Makes payments with the example in the documentation, on the tables of the tutorial."""
+    pages = pathlib.Path(__file__).parents[2] / "docs/start"
+
+    def examples(page, language):
+        return re.findall(f"```{language}\n(.*?)```", (pages / page).read_text(), re.DOTALL)
+
+    names = {}
+    exec(examples("connect.md", "python")[0].split("\nwith psycopg.connect")[0], names)
+    shop, alice = (uuid.UUID(f"0194d3c0-0000-7000-8000-00000000000{end}") for end in "ab")
+    with psycopg.connect(host=HOST, port=PORT, user="test", dbname="test", autocommit=True) as connection:
+        for sql in examples("first-ledger.md", "sql")[:2]:
+            connection.execute(sql)
+        payment = uuid.uuid4()
+        # The second one is the same payment again, and Alice has too little left for another one.
+        for id, made in [(payment, True), (payment, True), (uuid.uuid4(), False)]:
+            check(names["pay"](connection, id, alice, shop, 2000, "books"), made)
+        found = connection.execute("SELECT balance FROM accounts ORDER BY balance").fetchall()
+        check(found, [(500,), (2000,)])
+
+
 async def with_asyncpg():
     connection = await asyncpg.connect(host=HOST, port=PORT, user="test", database="test")
     await connection.execute(TABLE.format("b"))
@@ -134,6 +157,7 @@ def with_pg8000():
 
 
 with_psycopg()
+as_documented()
 print("psycopg works")
 asyncio.run(with_asyncpg())
 print("asyncpg works")

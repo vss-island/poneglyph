@@ -24,6 +24,9 @@ This makes the payment of [the tutorial](first-ledger.md), and tries again if an
 import psycopg
 from psycopg import errors
 
+def is_made(connection, payment):
+    return connection.execute("SELECT 1 FROM payments WHERE id = %s", (payment,)).fetchone() is not None
+
 def pay(connection, payment, payer, payee, cents, note):
     """Returns False if the payer has too little. Safe to call again with the same payment id."""
     while True:
@@ -40,7 +43,8 @@ def pay(connection, payment, payer, payee, cents, note):
                 connection.execute(entry, (payer, at, payment, -cents, payee, at, payment, cents))
             return True
         except errors.CheckViolation:
-            return False
+            # If an earlier attempt has made this payment, there may be too little for a second one.
+            return is_made(connection, payment)
         except errors.UniqueViolation:
             return True  # An earlier attempt has made this payment.
         except errors.SerializationFailure:

@@ -17,7 +17,7 @@ It tries again by itself, for up to 10 seconds.
 | --- | --- | --- |
 | `40001` | Another transaction has changed what yours was based on. Nothing was written. | Run it all again |
 | `23505` | A key or a `UNIQUE` value is taken. | If it is the id of your own request, that was already done. Otherwise tell the user |
-| `23514` | A `CHECK` would be broken, such as `balance >= 0`. | Tell the user that there is too little |
+| `23514` | A `CHECK` would be broken, such as `balance >= 0`. | Tell the user that there is too little, unless an earlier attempt was made, see below |
 | `23503` | A row that a `REFERENCES` asks for isn't there, or others still refer to the row that you delete. | Fix the order or the data |
 | `08007` | A node was lost during the `COMMIT`, and the outcome is unknown. | Look whether it was made, see below |
 | Lost connection | The same | The same |
@@ -51,6 +51,9 @@ COMMIT;
 ```text
 ERROR:  23505: duplicate key value violates the primary key of "payments" (id)=(0194d3c0-0000-7000-8000-000000000001)
 ```
+
+If the first attempt has left too little for a second one, that fails with 23514 already at the `UPDATE`. So before you tell anybody that
+there is too little, look for the id in `payments`.
 
 An `UPDATE` alone has no such protection. It would do its work a second time.
 

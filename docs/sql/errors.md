@@ -8,7 +8,7 @@ Errors have the same five-letter codes as in Postgres, which every driver shows.
 | --- | --- | --- | --- |
 | `40001` | serialization failure | Others have changed what the transaction was based on. Nothing was written | [Run it all again](../guides/transactions.md#the-rule) |
 | `23505` | unique violation | A primary key or a `UNIQUE` value is taken | If it is the id of your own request, it was done already |
-| `23514` | check violation | A `CHECK` would be broken | Refuse the request |
+| `23514` | check violation | A `CHECK` would be broken | Refuse the request, unless [an earlier attempt](../guides/transactions.md#make-requests-safe-to-repeat) was made |
 | `23503` | foreign key violation | A row that others refer to is missing, or would be | Refuse the request, or change the order |
 | `23502` | not null violation | A column needs a value | Fix the request |
 | `08007` | outcome unknown | A node was lost during the `COMMIT` | [Look whether it was made](../guides/transactions.md#make-requests-safe-to-repeat) |

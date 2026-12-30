@@ -62,10 +62,11 @@ ALTER TABLE customers ADD CONSTRAINT one_name UNIQUE (name);
 ```
 
 These need an `ALTER TABLE` without `BEGIN` and without other kinds of changes, unless the transaction has created the table.
+Only `ADD COLUMN … UNIQUE` works inside `BEGIN` for every table.
 
 - **For a foreign key**, neither table can have more than 5 million rows, the limit for a join. Without a check it can, see below.
   Transactions that have deleted rows of the table that a new foreign key refers to, and aren't done yet, fail at the `COMMIT`
-  with the error 40001.
+  with the error 40001. `VALIDATE CONSTRAINT` does the same.
 - **`ADD UNIQUE`** fills in the values of the old rows a bit at a time, about 130,000 rows per second in a small trial.
   Meanwhile, transactions with `BEGIN` that change the same rows can fail at the `COMMIT` with the error 40001, and `ON CONFLICT`
   can't name the constraint yet. `ADD CONSTRAINT … USING INDEX` doesn't exist.

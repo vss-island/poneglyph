@@ -90,6 +90,8 @@ UPDATE accounts SET balance = balance - 5000 WHERE id = '0194d3c0-0000-7000-8000
 ERROR:  23514: new row for relation "accounts" violates check constraint "accounts_balance_check"
 ```
 
+`psql` shows the code of an error, such as 23514, after `\set VERBOSITY verbose`. Drivers always have it.
+
 Inside `BEGIN`, send `ROLLBACK` after such an error, and nothing of the payment has happened.
 
 ## 5. Try to pay twice
@@ -107,7 +109,8 @@ ERROR:  23505: duplicate key value violates the primary key of "payments" (id)=(
 ```
 
 The error 23505 says that the payment was made already. Inside `BEGIN`, it comes from the `COMMIT`, and nothing else of the second
-attempt happens either.
+attempt happens either. But the `CHECK` on Alice's balance comes before that. If the first attempt has spent nearly all of her money,
+the second one fails with 23514 instead. So look for the id in `payments` before you say that she has too little.
 
 ## 6. Ask questions
 

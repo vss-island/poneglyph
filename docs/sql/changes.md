@@ -72,7 +72,7 @@ DELETE FROM accounts WHERE id = 2;
 UPDATE accounts SET balance = (SELECT max(balance) FROM accounts) WHERE name = 'Alice';
 ```
 
-What a subquery has read isn't checked again at the `COMMIT`. If two clients run
+What a subquery or the query of an `INSERT … SELECT` has read isn't checked again at the `COMMIT`. If two clients run
 `UPDATE accounts SET balance = (SELECT sum(amount) FROM entries WHERE …)` while entries are added, the older sum can stay.
 `balance = balance + …` can't get lost in this way.
 

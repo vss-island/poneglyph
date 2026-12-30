@@ -555,8 +555,8 @@ fn three_random_transactions_in_random_orders() {
     });
 }
 
-/// What `docs/guides/transactions.md` says about a `SELECT` before a change: it doesn't protect anything, and a condition
-/// in the `UPDATE` does.
+/// What `docs/guides/transactions.md` says about a `SELECT` before a change: it doesn't protect
+/// anything, and a condition in the `UPDATE` does.
 #[test]
 fn only_the_condition_of_a_change_holds_at_the_commit() {
     let mut setup = Setup::new(2, false, 2);

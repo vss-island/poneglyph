@@ -10,7 +10,7 @@ never happen in part, sums that every reader sees as of one instant, and an appe
 library. There are backups and copies of the shards on other machines, but no passwords yet, and the on-disk format may
 still change. Don't keep real money in it.
 
-**[Read the documentation](https://vss96.github.io/poneglyph/)**, or the same pages [here](docs/SUMMARY.md).
+**[Read the documentation](docs/SUMMARY.md)**
 
 ## Start it
 
@@ -59,7 +59,7 @@ COMMIT;
   and the `UPDATE` will tell you. Payments that only meet at the same account don't fail.
 - **The id of the payment comes from your application.** After a lost connection, look for it in `payments` to
   know whether the payment was made. If you send it all again anyway, it can't be made twice, because `COMMIT` fails
-  with 23505.
+  with 23505. Or the `UPDATE` fails with 23514, if the first attempt has left too little for a second one.
 - **`effective_at` can be in the past.** It is a column like any other, and a balance at some date is the sum of the
   entries up to then.
 
@@ -82,4 +82,5 @@ COMMIT;
 the pages in `docs/`. Their SQL examples are tests too: `cargo test --test docs` runs them and compares the answers.
 
 `mdbook serve --open` shows the documentation as a website, with [mdBook](https://rust-lang.github.io/mdBook/) 0.5.4
-from `cargo install --locked mdbook@0.5.4`. Every change on `main` publishes it.
+from `cargo install --locked mdbook@0.5.4`. Every change on `main` publishes it at
+<https://vss96.github.io/poneglyph/>, once Pages is turned on in the settings of the repository.
