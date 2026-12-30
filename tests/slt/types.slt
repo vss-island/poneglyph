@@ -748,11 +748,11 @@ SELECT CASE 9007199254740992::numeric WHEN 9007199254740993::numeric THEN 1 WHEN
 3 f t b NULL NULL
 
 query ?
-CREATE TABLE u1 (x real, k int)
+CREATE TABLE u1 (x real, k int PRIMARY KEY)
 ----
 
 query ?
-CREATE TABLE u2 (x int, l int)
+CREATE TABLE u2 (x int, l int PRIMARY KEY)
 ----
 
 query ?
