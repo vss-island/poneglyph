@@ -2095,7 +2095,11 @@ async fn a_row_that_comes_and_goes_can_be_added_to() {
     let take = async || {
         let client = server.connect().await;
         let mut taken = 0;
-        for round in 0..ROUNDS {
+        // Where there is no row yet, this is quick, and on a busy machine it can be over before the first one comes.
+        for round in 0..100 * ROUNDS {
+            if round >= ROUNDS && taken > 0 {
+                break;
+            }
             let sql = format!("DELETE FROM t WHERE a = {} RETURNING n", 1 + round % 3);
             let row = client.query_opt(&sql, &[]).await.unwrap();
             taken += row.map_or(0, |row| row.get::<_, i64>(0));
