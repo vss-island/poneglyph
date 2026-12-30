@@ -202,16 +202,17 @@ the network, and three nodes have three times the CPUs. Try it with `--nodes 3 -
 
 Statements per second with 1 / 4 / 32 clients, on a table with 500,000 rows and an index of its column `ref`. Each statement is
 prepared and was run for a second with `pgbench`, on the same machine as above. Both databases were measured by turns, and
-the numbers are the middle ones of three runs, or five for the first four. Everything is in memory. `cargo bench` doesn't have this.
+the numbers are the middle ones of three runs, or five for the first three. Measured on 2026-12-30, except for the condition without an index. Everything is in memory. `cargo bench` doesn't have this.
 
 | Statement | Poneglyph | Postgres |
 | --- | ---: | ---: |
-| `SELECT … WHERE id = $1`, by the primary key | 21,600 / 240,900 / 126,400 | 22,300 / 301,000 / 232,500 |
-| `SELECT … WHERE ref = $1`, which finds one row | 16,300 / 152,600 / 89,900 | 22,800 / 342,900 / 219,600 |
-| `SELECT count(*) … WHERE ref BETWEEN $1 AND $1 + 99`, which counts 100 rows | 11,200 / 85,600 / 63,200 | 14,300 / 112,500 / 87,900 |
-| `SELECT … ORDER BY ref DESC LIMIT 10` | 15,300 / 118,200 / 75,900 | 21,900 / 262,100 / 231,300 |
+| `SELECT … WHERE id = $1`, by the primary key | 24,200 / 372,400 / 298,700 | 25,500 / 435,100 / 407,500 |
+| `SELECT … WHERE ref = $1`, which finds one row | 19,500 / 222,400 / 136,700 | 24,400 / 374,700 / 334,700 |
+| `SELECT … WHERE ref = $1 ORDER BY id DESC LIMIT 10` | 20,000 / 230,500 / 180,500 | 23,100 / 350,300 / 291,700 |
+| `SELECT count(*) … WHERE ref BETWEEN $1 AND $1 + 99`, which counts 100 rows | 14,100 / 121,400 / 105,000 | 15,200 / 144,700 / 110,100 |
+| `SELECT … ORDER BY ref DESC LIMIT 10` | 17,000 / 156,000 / 121,200 | 23,600 / 309,600 / 267,300 |
 | A condition that no index helps with | 61 / 74 / 78 | 63 / 98 / 116 |
-| `UPDATE … WHERE id = $1`, of 2,000 rows | 7,500 / 18,500 / 43,800 | 8,700 / 19,700 / 42,600 |
+| `UPDATE … WHERE id = $1`, of 2,000 rows | 9,200 / 22,100 / 50,500 | 10,500 / 24,400 / 51,000 |
 
 - **How many threads the clients have matters a lot.** `pgbench` had one for each client, but at most four (`-j 4`). If each
   of four clients is always on the same CPU as its thread in the server, nobody has to be woken up on another CPU.
@@ -222,9 +223,14 @@ the numbers are the middle ones of three runs, or five for the first four. Every
 - A search by an index asks all four shards, and that by the primary key only one. A `SELECT` of columns of the row with a
   complete key reads it directly, without what other queries need. By turns with the version before that, it went from 19,700 / 199,000 /
   110,200 to 21,600 / 240,900 / 126,400.
-- **With 32 clients on the same machine, Postgres finds rows about twice as fast,** although both take about the same CPU time in
-  their own code. The rest goes into waking up clients on other CPUs, because some clients share a thread of Poneglyph. A thread for each of 32
-  clients gave up to 195,000 searches by the primary key, but 7% fewer updates, and with 128 clients about 15% less of both.
+- A search for a value in an index also has a direct way, if it finds at most 100 rows. It can have an `ORDER BY` of what follows in
+  the index, or of the primary key, and a `LIMIT`. By turns with the version before that, the second statement went from 16,600 / 189,800 /
+  81,000 to 18,900 / 223,200 / 100,600.
+- **With 32 clients on the same machine, Postgres finds rows 1.4 to 2.5 times as fast.** Much of that goes into waking up clients
+  on other CPUs, because some clients share a thread of Poneglyph. Up to seven clients for each CPU now have a thread of their own,
+  instead of three. By turns, with 32 / 90 clients, searches by the primary key went from 200,500 / 212,400 to 302,300 / 235,200. But updates of
+  a row went from 52,800 / 77,700 to 49,500 / 68,500, where Postgres has 49,800 / 49,700. `one-shard` and `random-ids` became 3% to 12% faster with
+  32 clients, and 8% to 9% slower with 128.
 - The filters of the store also know how the entries of an index begin. So a search for one value reads only the files that
   can have it.
 - A `SELECT` doesn't wait for a message to a shard and back, if the shard is on the same node, isn't just changing its rows and
@@ -300,7 +306,7 @@ These were measured with the built-in transfers of older versions.
 - **One single-threaded Tokio runtime per CPU** instead of one that shares its work was 7% to 16% faster on
   `one-shard`. But then a `SELECT` with much to sort holds up all other clients of its CPU. Now each thread has a runtime
   of the kind that can leave its other clients to a new thread, see `OWN_THREADS` in `src/server.rs`. With one such thread for
-  each CPU, updates were fastest with 64 clients, and with four for each CPU, searches with 16. So it is a mix.
+  each CPU, updates were fastest with 64 clients, and with four for each CPU, searches with 16. So it is a mix, by now of eight.
 - **jemalloc and mimalloc** made up to 10% difference then, and mostly less. By now it is more, so the server uses mimalloc.
 - **compio** (io_uring) was not measured. The library for the Postgres protocol only works with Tokio's
   sockets, so it would have to be replaced first.

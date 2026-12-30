@@ -691,6 +691,18 @@ async fn a_table_with_rows_can_not_take_the_number_of_another_one() {
         "2"
     );
 
+    // The other index can also be one of the same table, and a prepared statement can be older than it.
+    run(&a, "BEGIN; CREATE INDEX a_m ON old (n, id)").await;
+    let mine = a.prepare("SELECT id FROM old WHERE n = 2").await.unwrap();
+    run(&b, "DROP INDEX a_n; CREATE INDEX b_m ON old (id, n)").await;
+    for _ in 0..50 {
+        let rows = a.query(&mine, &[]).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    run(&a, "ROLLBACK").await;
+    assert_eq!(a.query(&mine, &[]).await.unwrap().len(), 1);
+
     // Somebody else's table can have the same name and the same number.
     run(
         &a,

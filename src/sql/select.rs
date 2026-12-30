@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use tokio::task::{block_in_place, yield_now};
 
 use super::bind::{Aggregate, AggregateKind, ListPlan};
-use super::catalog::{Relation, Table, TableIndex, place_of};
+use super::catalog::{Catalog, Relation, Table, TableIndex, place_of};
 use super::change::{OwnRows, length};
 use super::error::{SqlError, code};
 use super::expr::{Columns, CompareOp, Expr, Row, add, check_text_len, divide};
@@ -49,6 +49,7 @@ pub(super) use access::{Lookup, can_look_up, complete_keys, cost};
 pub(crate) use part::PartResult;
 pub(super) use part::{Part, Progress};
 use part::{check_row_size, compare, merge, merge_counted, sort_by};
+use scan::Covering;
 pub(crate) use scan::{ReadAt, Running, Scan};
 pub(super) use subquery::is_of_values;
 use subquery::{Answers, answer_alone, run_with};
@@ -554,6 +555,19 @@ fn run_filled(
     })
 }
 
+/// The table as all shards know it, or `None` if it is new or was dropped.
+///
+/// It doesn't have the indexes that the transaction makes itself. The shards don't have them either, and there somebody
+/// else's index can have the same number.
+fn with_newest_indexes(catalog: &Catalog, table: &Table) -> Option<Arc<Table>> {
+    // Somebody else can have made another table with the name and the number of a new one.
+    let newest = catalog.newest(table).filter(|_| !table.is_new)?;
+    Some(match table.shows_time {
+        true => Arc::new(newest.with_time()),
+        false => newest.clone(),
+    })
+}
+
 /// Which rows of the result a SELECT returns.
 struct Bounds {
     offset: usize,
@@ -566,16 +580,10 @@ impl Bounds {
         // A prepared statement can be older than an index.
         let catalog = db.catalog();
         for relation in &mut select.tables {
-            // Nor does it use indexes that the transaction makes itself, because the shards don't have them. But
-            // somebody else can have made another table with the name and the number of a new one.
             if let Relation::Table(table) = relation
-                && !table.is_new
-                && let Some(newest) = catalog.newest(table)
+                && let Some(newest) = with_newest_indexes(&catalog, table)
             {
-                *table = match table.shows_time {
-                    true => Arc::new(newest.with_time()),
-                    false => newest.clone(),
-                };
+                *table = newest;
             }
         }
         let value = |e: &Option<Expr>| match e {
