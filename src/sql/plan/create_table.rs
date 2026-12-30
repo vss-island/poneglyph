@@ -174,7 +174,15 @@ pub(super) fn plan_create_table(
         let checks = plan_checks(&table, &checks, types)?;
         Arc::make_mut(&mut table).checks = checks;
     }
-    let references = plan_references(&table, &references)?;
+    let mut others: Vec<String> = different.iter().filter_map(|u| u.name.clone()).collect();
+    let is_check = |name: &&String| table.checks.iter().any(|check| check.name == **name);
+    if let Some(name) = others.iter().find(is_check) {
+        let table = &table.name;
+        let message = format!("constraint \"{name}\" for relation \"{table}\" already exists");
+        return Err(SqlError::new(code::DUPLICATE_OBJECT, message));
+    }
+    others.extend(table.key_name());
+    let references = plan_references(&table, &others, &references)?;
     Ok(Plan::CreateTable {
         table,
         sequences,

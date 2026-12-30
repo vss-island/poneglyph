@@ -929,3 +929,38 @@ ALTER TABLE named RENAME CONSTRAINT one_b TO single_b
 
 statement ok
 DROP TABLE named
+
+# That is so from the start, and for a new column.
+statement error (42710)
+CREATE TABLE named (id int PRIMARY KEY, a int CONSTRAINT x CHECK (a > 0), b int CONSTRAINT x UNIQUE)
+
+statement error (42710)
+CREATE TABLE named (id int PRIMARY KEY, a int CONSTRAINT x UNIQUE, CONSTRAINT x FOREIGN KEY (a) REFERENCES named)
+
+statement error (42710)
+CREATE TABLE named (id int PRIMARY KEY, a int, CONSTRAINT named_pkey FOREIGN KEY (a) REFERENCES named)
+
+# A name that isn't given is one that is free.
+statement ok
+CREATE TABLE named (id int PRIMARY KEY, a int UNIQUE, CONSTRAINT named_a_key CHECK (a > 0), b int REFERENCES named, CONSTRAINT named_b_fkey UNIQUE (b))
+
+statement error (42710)
+ALTER TABLE named ADD c int CONSTRAINT named_a_key1 CHECK (c > 0)
+
+statement error (42710)
+ALTER TABLE named ADD c int CONSTRAINT named_a_key1 REFERENCES named
+
+statement error (42710)
+ALTER TABLE named ADD c int CONSTRAINT x UNIQUE CONSTRAINT x CHECK (c > 0)
+
+query TT
+SELECT conname, contype FROM pg_constraint WHERE conrelid = 'named'::regclass AND contype <> 'n' ORDER BY conname
+----
+named_a_key c
+named_a_key1 u
+named_b_fkey u
+named_b_fkey1 f
+named_pkey p
+
+statement ok
+DROP TABLE named
