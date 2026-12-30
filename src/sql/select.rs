@@ -497,20 +497,34 @@ impl Bounds {
                 *table = newest.clone();
             }
         }
-        let bound = |e: &Option<Expr>, what: &str, code| match e {
-            None => Ok(None),
-            Some(e) => match e.eval(&no_columns)? {
-                Value::Null => Ok(None),
-                Value::Int(n) => match usize::try_from(n) {
-                    Ok(n) => Ok(Some(n)),
-                    Err(_) => Err(SqlError::new(code, format!("{what} must not be negative"))),
-                },
-                other => unreachable!("{other:?} is not a number"),
-            },
+        let value = |e: &Option<Expr>| match e {
+            None => Ok(Value::Null),
+            Some(e) => e.eval(&no_columns),
         };
-        let offset = bound(&select.offset, "OFFSET", "2201X")?.unwrap_or(0);
-        let limit = bound(&select.limit, "LIMIT", code::INVALID_LIMIT)?;
+        let offset = Self::offset(value(&select.offset)?)?;
+        let limit = Self::limit(value(&select.limit)?)?;
         Ok((limit != Some(0)).then_some(Self { offset, limit }))
+    }
+
+    /// Null is the same as no OFFSET.
+    fn offset(value: Value) -> Result<usize, SqlError> {
+        Ok(Self::number(value, "OFFSET", "2201X")?.unwrap_or(0))
+    }
+
+    /// Null is the same as no LIMIT.
+    fn limit(value: Value) -> Result<Option<usize>, SqlError> {
+        Self::number(value, "LIMIT", code::INVALID_LIMIT)
+    }
+
+    fn number(value: Value, what: &str, code: &'static str) -> Result<Option<usize>, SqlError> {
+        match value {
+            Value::Null => Ok(None),
+            Value::Int(n) => match usize::try_from(n) {
+                Ok(n) => Ok(Some(n)),
+                Err(_) => Err(SqlError::new(code, format!("{what} must not be negative"))),
+            },
+            other => unreachable!("{other:?} is not a number"),
+        }
     }
 
     fn need_at_most(&mut self, most: Option<usize>) {

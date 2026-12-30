@@ -790,6 +790,27 @@ fn a_statement_says_what_it_needs_and_returns() {
     assert_eq!(client.run("SELECT $1"), Err(code::NO_PARAMETER.into()));
 }
 
+/// The plan is made once or twice, and then used again with other values.
+#[test]
+fn a_recursive_query_can_run_again_with_other_values() {
+    let mut client = Client::new();
+    let sql = "WITH RECURSIVE t(n) AS (SELECT $1::int UNION ALL SELECT n + $2 FROM t WHERE n < $3)
+        SELECT n FROM t WHERE n <> $4 ORDER BY n LIMIT $5";
+    let types = [Some(Type::Int4); 4];
+    for first in 1..6 {
+        let step = first + 1;
+        let prepared = client.session.prepare(sql, &types).unwrap();
+        let mut params: Vec<_> = [first, step, 40, first + step].map(Value::Int).into();
+        params.push(Value::Int(2));
+        let outcome = block_on(client.session.run(&prepared, &params)).unwrap();
+        let Outcome::Rows { rows, .. } = outcome else {
+            panic!("{outcome:?}");
+        };
+        let want = [first, first + 2 * step].map(|n| vec![Value::Int(n)]);
+        assert_eq!(rows, want);
+    }
+}
+
 /// The rows of an INSERT, with parameters and the limits of the columns.
 #[test]
 fn new_rows_are_checked_against_their_columns() {

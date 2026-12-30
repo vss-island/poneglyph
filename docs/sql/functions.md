@@ -5,6 +5,7 @@
 | Name | Result |
 | --- | --- |
 | `+`, `-`, `*`, `/`, `%` | Arithmetic. An overflow is an error |
+| `&`, `\|`, `#`, `~` | And, or, exclusive or, and not, for the bits of whole numbers |
 | `=`, `<>`, `<`, `<=`, `>`, `>=` | Comparison |
 | `IS NULL`, `IS TRUE`, `IS DISTINCT FROM` | Comparison that never gives a null |
 | `BETWEEN`, `IN`, `NOT IN` | A range, or a list or subquery |
@@ -82,8 +83,25 @@ SELECT * FROM unnest(ARRAY['a', 'b', 'c']) WITH ORDINALITY AS t (letter, positio
  c      |        3
 ```
 
-In `FROM`, they can't use columns of other tables. In the output of a query they can use its columns, but not each other or window
-functions.
+In `FROM`, they can use columns of the tables before them, and then run for each of their rows:
+
+```sql
+CREATE TABLE parcels (id integer PRIMARY KEY, first integer NOT NULL, last integer NOT NULL);
+INSERT INTO parcels VALUES (1, 10, 12), (2, 20, 20);
+SELECT id, item FROM parcels, generate_series(first, last) AS item ORDER BY id, item;
+```
+
+```text
+ id | item
+----+------
+  1 |   10
+  1 |   11
+  1 |   12
+  2 |   20
+```
+
+`LEFT JOIN … ON true` also keeps the rows for which the function returns nothing. In the output of a query, these functions can use its
+columns, but not each other or window functions.
 
 ## Regular expressions
 

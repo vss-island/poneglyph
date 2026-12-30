@@ -469,7 +469,7 @@ async fn what_is_not_supported_is_refused() {
     for sql in [
         "SELECT * FROM t NATURAL JOIN t x",
         "SELECT * FROM t WHERE (a, 1) IN (SELECT 1, 1)",
-        "WITH RECURSIVE x AS (SELECT 1) SELECT * FROM t",
+        "WITH RECURSIVE x AS (SELECT * FROM y), y AS (SELECT 1) SELECT * FROM x",
         "SELECT * FROM t FOR UPDATE SKIP LOCKED",
         "SELECT * FROM t, t x FOR UPDATE",
         "SELECT * FROM t TABLESAMPLE BERNOULLI (1)",

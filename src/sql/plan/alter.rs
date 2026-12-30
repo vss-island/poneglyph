@@ -24,6 +24,7 @@ use super::create_table::{
     MAX_COLUMNS, NewColumn, check_name, numbered, plan_column, plan_default, plan_numbers,
     plan_unique, unsupported_constraint,
 };
+use super::parse::SEQUENCE;
 use super::reference::plan_references;
 use super::write::default_value;
 use super::{NewUnique, Plan};
@@ -128,7 +129,52 @@ fn new_name(name: &ObjectName) -> Result<String, SqlError> {
     Ok(name)
 }
 
-pub(super) fn plan_alter_table(alter: &ast::AlterTable) -> Result<Plan, SqlError> {
+/// Resolves `ALTER SEQUENCE … AS type`. A sequence always has the type of its column, so there is nothing to do.
+fn plan_alter_sequence(
+    name: &ObjectName,
+    if_exists: bool,
+    data_type: &ast::DataType,
+    catalog: &Catalog,
+) -> Result<Plan, SqlError> {
+    let name = public_name(name)?;
+    let Some(sequence) = catalog.sequence_named(&name) else {
+        if catalog.table(&name).is_some() || catalog.index(&name).is_some() {
+            let message = format!("\"{name}\" is not a sequence");
+            return Err(SqlError::new(code::WRONG_OBJECT, message));
+        }
+        return match if_exists {
+            true => Ok(Plan::Accepted("ALTER SEQUENCE")),
+            false => Err(SqlError::no_table(&name)),
+        };
+    };
+    let (ty, _) = stored_type(data_type)?;
+    if ty != sequence.ty {
+        let what = "a sequence with another type than its column";
+        return Err(SqlError::unsupported(what).hint("Change the type of the column."));
+    }
+    Ok(Plan::Accepted("ALTER SEQUENCE"))
+}
+
+/// Whether every value stays as it is, except that it gets the new type anyway.
+fn is_the_column(using: &ast::Expr, column: &str, to: &ast::DataType) -> bool {
+    match using {
+        ast::Expr::Identifier(name) => name_of(name) == column,
+        ast::Expr::Nested(e) => is_the_column(e, column, to),
+        ast::Expr::Cast {
+            kind: ast::CastKind::Cast | ast::CastKind::DoubleColon,
+            expr,
+            data_type,
+            format: None,
+            ..
+        } => data_type == to && is_the_column(expr, column, to),
+        _ => false,
+    }
+}
+
+pub(super) fn plan_alter_table(
+    alter: &ast::AlterTable,
+    catalog: &Catalog,
+) -> Result<Plan, SqlError> {
     let ast::AlterTable {
         name,
         if_exists,
@@ -142,6 +188,16 @@ pub(super) fn plan_alter_table(alter: &ast::AlterTable) -> Result<Plan, SqlError
     else {
         return Err(super::unsupported_clause(alter));
     };
+    if let [
+        Operation::AlterColumn {
+            column_name,
+            op: AlterColumnOperation::SetDataType { data_type, .. },
+        },
+    ] = &operations[..]
+        && column_name.value == SEQUENCE
+    {
+        return plan_alter_sequence(name, *if_exists, data_type, catalog);
+    }
     let changes = operations.iter().map(plan_change);
     let mut changes = changes.collect::<Result<Vec<_>, _>>()?;
     let is_name = |change: &TableChange| {
@@ -282,9 +338,12 @@ fn plan_change(operation: &Operation) -> Result<TableChange, SqlError> {
                 },
                 AlterColumnOperation::SetDataType {
                     data_type,
-                    using: None,
+                    using,
                     had_set: _,
-                } => {
+                } if using
+                    .as_ref()
+                    .is_none_or(|e| is_the_column(e, &column, data_type)) =>
+                {
                     let (ty, limit) = stored_type(data_type)?;
                     TableChange::SetType { column, ty, limit }
                 }

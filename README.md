@@ -74,7 +74,13 @@ COMMIT;
 | SQL | [What is supported](docs/sql/support.md), [types](docs/sql/types.md), [functions](docs/sql/functions.md), [queries](docs/sql/queries.md), [changes](docs/sql/changes.md), [constraints](docs/sql/constraints.md), [indexes](docs/sql/indexes.md), [errors](docs/sql/errors.md), [limits](docs/sql/limits.md) |
 | Run it | [Command line](docs/run/command-line.md), [several machines](docs/run/cluster.md), [backups](docs/run/backups.md), [when something goes wrong](docs/run/troubleshooting.md) |
 | In Rust | [The library](docs/rust.md) |
-| Internals | [What it guarantees](docs/index.md#what-it-guarantees), [how it works](docs/how-it-works.md), [comparison with Postgres](docs/benchmarks.md), [tests](docs/testing.md), and the formats of the [log](docs/log-format.md), the [store](docs/store-format.md), the [network](docs/network-format.md) and [backups](docs/backup-format.md) |
+| Internals | [What it guarantees](docs/index.md#what-it-guarantees), [how it works](docs/how-it-works.md), [comparison with Postgres](docs/benchmarks.md), [SQLite-inspired testing](docs/testing.md), and the formats of the [log](docs/log-format.md), the [store](docs/store-format.md), the [network](docs/network-format.md) and [backups](docs/backup-format.md) |
+
+## SQLite-inspired testing
+
+The tests are inspired by [those of SQLite](https://www.sqlite.org/testing.html): the same code runs again and again with other
+inputs, in other setups and with things going wrong, such as power cuts, failing disks, damaged files and lost messages. Nearly
+10,000 SQL statements have to give the answers of a real Postgres. [How Poneglyph is tested](docs/testing.md) has the details.
 
 ## Work on it
 

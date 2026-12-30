@@ -30,18 +30,7 @@ pub(super) fn run<S: Deref<Target = Select>>(
     };
     let args = args.iter().map(|e| e.eval(&no_columns));
     let args = args.collect::<Result<Vec<_>, _>>()?;
-    let sets = match function {
-        // Each array has its own column.
-        SetFunction::Unnest => args
-            .iter()
-            .map(|array| Items::of(*function, &[array]))
-            .collect(),
-        function => {
-            let args: Vec<_> = args.iter().collect();
-            Items::of(*function, &args).map(|items| vec![items])
-        }
-    };
-    let sets: Vec<_> = sets?;
+    let sets = Items::of_all(*function, &args)?;
     let count = sets.iter().map(Items::len).max().unwrap_or(0);
     for index in 0..count {
         check_series(index)?;
@@ -69,13 +58,37 @@ pub(super) fn check_series(index: usize) -> Result<(), SqlError> {
 /// What a function returns.
 pub(super) enum Items<'a> {
     List(&'a [Value]),
+    Position,
     /// The first number, the step to the next one, and how many there are.
     Numbers(i64, i64, usize),
 }
 
+/// How many rows a function returns, if that is known before it runs.
+pub(super) fn count(function: SetFunction, args: &[Expr]) -> Option<usize> {
+    let args = args.iter().map(|e| e.constant()?.ok());
+    let args = args.collect::<Option<Vec<_>>>()?;
+    let sets = Items::of_all(function, &args).ok()?;
+    sets.iter().map(Items::len).max()
+}
+
 impl<'a> Items<'a> {
+    /// What the function returns for these arguments, with an own list for each column.
+    fn of_all(function: SetFunction, args: &'a [Value]) -> Result<Vec<Self>, SqlError> {
+        match function {
+            SetFunction::Unnest => args
+                .iter()
+                .map(|array| Self::of(function, &[array]))
+                .collect(),
+            _ => {
+                let args: Vec<_> = args.iter().collect();
+                Ok(vec![Self::of(function, &args)?])
+            }
+        }
+    }
+
     pub fn of(function: SetFunction, args: &[&'a Value]) -> Result<Self, SqlError> {
         Ok(match (function, args) {
+            (SetFunction::Position, _) => Self::Position,
             (SetFunction::Unnest, [Value::Array(items)]) => Self::List(items),
             (SetFunction::Series, [Value::Int(first), Value::Int(last), Value::Int(step)]) => {
                 if *step == 0 {
@@ -99,6 +112,7 @@ impl<'a> Items<'a> {
     pub fn len(&self) -> usize {
         match self {
             Self::List(items) => items.len(),
+            Self::Position => 0,
             Self::Numbers(_, _, count) => *count,
         }
     }
@@ -107,6 +121,7 @@ impl<'a> Items<'a> {
     pub fn get(&self, index: usize) -> Value {
         match self {
             Self::List(items) => items.get(index).cloned().unwrap_or(Value::Null),
+            Self::Position => Value::Int(index as i64 + 1),
             Self::Numbers(first, step, count) if index < *count => {
                 // The product can be too large for the type, but the sum isn't, so this comes out right.
                 Value::Int(first.wrapping_add(step.wrapping_mul(index as i64)))

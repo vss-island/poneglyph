@@ -89,6 +89,9 @@ pub(crate) enum ArithOp {
     Multiply,
     Divide,
     Modulo,
+    BitAnd,
+    BitOr,
+    BitXor,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -680,6 +683,10 @@ fn arith(op: ArithOp, a: Value, b: Value, ty: Type) -> Result<Value, SqlError> {
                 ArithOp::Divide => a.checked_div(b),
                 // The smallest integer modulo -1 is 0, but its division overflows.
                 ArithOp::Modulo => Some(a.wrapping_rem(b)),
+                // The bits before those of the type are all like its first one, and stay so.
+                ArithOp::BitAnd => Some(a & b),
+                ArithOp::BitOr => Some(a | b),
+                ArithOp::BitXor => Some(a ^ b),
             };
             integer(result.ok_or_else(|| super::value::out_of_range(ty))?, ty)
         }
@@ -697,6 +704,9 @@ fn arith(op: ArithOp, a: Value, b: Value, ty: Type) -> Result<Value, SqlError> {
                 ArithOp::Modulo => {
                     let scale = a.fractional_digit_count().max(b.fractional_digit_count());
                     (a % b).with_scale(scale)
+                }
+                ArithOp::BitAnd | ArithOp::BitOr | ArithOp::BitXor => {
+                    unreachable!("numerics have no bits")
                 }
             };
             Ok(Value::Numeric(check_numeric(result)?))
