@@ -19,9 +19,26 @@ const WRITE_SIZE: usize = 256 << 10;
 /// A sync writes at most this much, so that no single one takes long.
 const SYNC_SIZE: usize = 4 << 20;
 const TRAILER_LEN: usize = 48;
+/// In the trailer if the filter has the beginnings of keys, too. Older versions wrote a zero.
+const WITH_BEGINNINGS: u32 = 1;
 
-/// The part of a key that filters know about, or `None` if it is never looked up by itself.
-pub(crate) type FilterKey = fn(&[u8]) -> Option<&[u8]>;
+/// What filters know about a key.
+#[derive(Clone, Copy)]
+pub(crate) struct Filtered {
+    /// The part that says whether the key itself can be there, or `None` if it is never looked up by itself.
+    pub one: fn(&[u8]) -> Option<&[u8]>,
+    /// The beginning by which ranges of such keys are looked up, or `None` if they aren't.
+    pub beginning: fn(&[u8]) -> Option<&[u8]>,
+}
+
+impl Filtered {
+    /// The beginning that all keys in a range have, if filters know it.
+    pub fn shared<'a>(&self, keys: &'a Keys) -> Option<&'a [u8]> {
+        let beginning = (self.beginning)(&keys.start)?;
+        let all = Keys::with_prefix(beginning);
+        (keys.end <= all.end).then_some(beginning)
+    }
+}
 
 pub(super) fn file_name(number: u64) -> String {
     format!("{number:08}.run")
@@ -125,6 +142,11 @@ impl Filter {
     }
 }
 
+/// For [`Run::may_contain`].
+pub(super) fn hash_of(part: &[u8]) -> u64 {
+    Filter::hash(part)
+}
+
 /// Where each block is, and a key that separates it from the block before it.
 #[derive(Debug, Default)]
 struct Index {
@@ -209,9 +231,10 @@ pub(super) struct RunWriter {
     last_key: Vec<u8>,
     index: Index,
     filter: Filter,
-    filter_key: FilterKey,
+    filtered: Filtered,
     cache: &'static Cache,
-    last_hash: Option<u64>,
+    /// Those of the last key, and of the last beginning.
+    last_hashes: [Option<u64>; 2],
     filter_keys: u64,
     is_empty: bool,
 }
@@ -223,7 +246,7 @@ impl RunWriter {
         identity: LogIdentity,
         number: u64,
         filter_keys: usize,
-        filter_key: FilterKey,
+        filtered: Filtered,
         cache: &'static Cache,
     ) -> Result<Self, StorageError> {
         Ok(Self {
@@ -238,9 +261,9 @@ impl RunWriter {
             last_key: Vec::new(),
             index: Index::default(),
             filter: Filter::new(filter_keys),
-            filter_key,
+            filtered,
             cache,
-            last_hash: None,
+            last_hashes: [None; 2],
             filter_keys: 0,
             is_empty: true,
         })
@@ -264,9 +287,11 @@ impl RunWriter {
         self.last_key.clear();
         self.last_key.extend(key);
         self.is_empty = false;
-        if let Some(part) = (self.filter_key)(key) {
-            let hash = Filter::hash(part);
-            if self.last_hash.replace(hash) != Some(hash) {
+        let parts = [(self.filtered.one)(key), (self.filtered.beginning)(key)];
+        for (part, last) in parts.into_iter().zip(&mut self.last_hashes) {
+            if let Some(hash) = part.map(Filter::hash)
+                && last.replace(hash) != Some(hash)
+            {
                 self.filter.add(hash);
                 self.filter_keys += 1;
             }
@@ -332,7 +357,7 @@ impl RunWriter {
         trailer.extend(self.filter_keys.to_le_bytes());
         trailer.extend(sum(self.offset, &index).to_le_bytes());
         trailer.extend(sum(filter_at, &filter).to_le_bytes());
-        trailer.extend([0; 4]);
+        trailer.extend(WITH_BEGINNINGS.to_le_bytes());
         let trailer_at = filter_at + filter.len() as u64;
         trailer.extend(sum(trailer_at, &trailer).to_le_bytes());
 
@@ -352,8 +377,18 @@ impl RunWriter {
             index: self.index,
             filter: self.filter,
             filter_keys: self.filter_keys,
+            has_beginnings: true,
         })
     }
+}
+
+/// Makes the file of a run say that its filter doesn't know the beginnings of keys, like those of older versions.
+#[cfg(test)]
+pub(super) fn remove_beginnings(file: &mut [u8], identity: LogIdentity, number: u64) {
+    let at = file.len() - TRAILER_LEN;
+    file[at + 40..at + 44].fill(0);
+    let sum = checksum(&identity, number, at as u64, &file[at..at + 44]);
+    file[at + 44..].copy_from_slice(&sum.to_le_bytes());
 }
 
 /// Where a run keeps a block, see [`Cache`].
@@ -387,6 +422,8 @@ pub(super) struct Run {
     cache: &'static Cache,
     filter: Filter,
     pub filter_keys: u64,
+    /// Whether the filter knows the beginnings of keys. Those of older versions don't.
+    pub has_beginnings: bool,
     /// Set once a part of it could not be read as it was written.
     is_damaged: AtomicBool,
 }
@@ -448,13 +485,14 @@ impl Run {
             index,
             filter: Filter { words },
             filter_keys: u64_at(&trailer, 24),
+            has_beginnings: u32_at(&trailer, 40) == WITH_BEGINNINGS,
             file,
         })
     }
 
-    /// False if no entry has this filter key.
-    pub fn may_contain(&self, filter_key: &[u8]) -> bool {
-        self.filter.may_contain(Filter::hash(filter_key))
+    /// False if no entry has the part that filters know and that has this [`hash_of`].
+    pub fn may_contain(&self, hash: u64) -> bool {
+        self.filter.may_contain(hash)
     }
 
     /// The size of the blocks that have no other keys than these.

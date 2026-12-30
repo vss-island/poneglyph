@@ -520,6 +520,22 @@ impl Places {
         Ok(read(&states))
     }
 
+    /// The same for a single shard.
+    pub fn look_at<R>(
+        &self,
+        shard: ShardId,
+        scope: &Scope,
+        read: impl FnOnce(&State, Option<Time>) -> R,
+    ) -> Result<R, CantLook> {
+        let places = self.read();
+        let place = places.get(usize::from(shard.0));
+        let place = place.filter(|p| p.is_running && matches!(p.at, At::Here(_)));
+        let glass = place.and_then(|p| p.glass.as_ref());
+        let view = glass.ok_or(CantLook::Ever)?.look().ok_or(CantLook::Now)?;
+        let (state, confirmed) = view.settled(scope).ok_or(CantLook::Now)?;
+        Ok(read(state, confirmed))
+    }
+
     /// Up to where the file of a shard's log can be read, if the shard runs here, or has since the node started. After that,
     /// the file can have reserved space. `None` if it has no such space.
     pub fn log_end(&self, shard: ShardId) -> Option<u64> {

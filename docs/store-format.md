@@ -64,7 +64,7 @@ The state outside the runs is:
 | Blocks | Entries in the order of their keys, about 8 KiB per block |
 | Index | For each block: its length (4), the length of a key (4) and the key. That key is after all keys of the block before, and not after the first key of its own block. |
 | Filter | A Bloom filter with about 10 bits per key, in groups of 64 bytes |
-| Trailer, 48 bytes | `PONEGRUN`, length of the index (8), length of the filter (8), number of keys in the filter (8), checksum of the index (4), checksum of the filter (4), zero (4), checksum of the trailer (4) |
+| Trailer, 48 bytes | `PONEGRUN`, length of the index (8), length of the filter (8), number of keys in the filter (8), checksum of the index (4), checksum of the filter (4), 1 if the filter has the beginnings of index entries and 0 if it is from an older version (4), checksum of the trailer (4) |
 
 A block is its entries, the byte where each entry starts (4 each), the number of entries (4) and a
 checksum (4). An entry is the length of its key, the length of its value plus 1, the key and the
@@ -90,7 +90,8 @@ Kinds 1 to 3 were for the accounts and transfers that older versions had built i
 The values in an entry are those of the columns of the index. Null is a 1, and any other value is a 0 and then
 its bytes as in a key. If they take more than 1,000 bytes, the rest is cut off.
 
-The filter has the keys of rows, and not those of entries of an index.
+The filter has the keys of rows, and the first 14 bytes of the keys of index entries: the kind, the number of the index and nine
+bytes of the values, which is a whole integer or half of a UUID. So a search for one value reads only the runs that can have it.
 
 If several runs have the same key, the newest one counts. Rows are written again when SQL changes them. A deleted row is an entry without a
 value, until no older run is left that could have the row. Everything else is written once.

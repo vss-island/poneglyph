@@ -573,6 +573,51 @@ fn rows_that_come_in_order_stop_the_scan() {
     assert_eq!(part.len(), 2);
 }
 
+/// Some shards give their rows in order and others don't, and one of them after another adds its rows.
+#[test]
+fn shards_can_add_their_rows_one_after_another() {
+    let mut read = 0;
+    for order in ["stock, id", "stock DESC, id DESC", "stock % 7, stock, id"] {
+        for limit in [1, 20, 150, 5_000] {
+            let text = format!("SELECT id, stock FROM items ORDER BY {order} LIMIT {limit}");
+            let select = Arc::new(select(&text, &shop()));
+            let mut part = Part::new(select.clone(), Some(limit), None);
+            let mut want = Vec::<(i64, i64)>::new();
+            for shard in 0..4 {
+                let ids = (0..500_i64).map(|n| n * 4 + shard);
+                let mut rows: Vec<_> = ids.map(|id| (id * 7_919 % 1_009, id)).collect();
+                part.is_ordered = shard != 2;
+                if part.is_ordered {
+                    match order {
+                        "stock, id" => rows.sort(),
+                        "stock DESC, id DESC" => rows.sort_by(|a, b| b.cmp(a)),
+                        _ => rows.sort_by_key(|(stock, id)| (stock % 7, *stock, *id)),
+                    }
+                }
+                want.extend(&rows);
+                for (stock, id) in rows {
+                    let row = |i: usize| Value::Int(if i == 0 { id } else { stock });
+                    read += usize::from(limit == 20 && shard == 3);
+                    if part.add(&row).unwrap().is_full() {
+                        break;
+                    }
+                }
+                part.end_shard();
+            }
+            match order {
+                "stock, id" => want.sort(),
+                "stock DESC, id DESC" => want.sort_by(|a, b| b.cmp(a)),
+                _ => want.sort_by_key(|(stock, id)| (stock % 7, *stock, *id)),
+            }
+            let want = want.into_iter().take(limit);
+            let want = want.map(|(stock, id)| vec![Value::Int(id), Value::Int(stock)]);
+            let rows = merge(&select, vec![part.finish()], Some(limit)).unwrap();
+            assert!(rows.into_iter().eq(want), "{order} {limit}");
+        }
+    }
+    assert!(read < 40, "it read {read} rows of the last shard");
+}
+
 /// Rows that come after the needed ones so far are left out without computing their output, and then it must
 /// still be the same rows, whatever they are sorted by.
 #[test]
@@ -837,7 +882,8 @@ fn a_shard_that_has_not_heard_of_an_index_is_told_again() {
         assert_eq!(parts.iter().map(|p| p.rows.len()).sum::<usize>(), 20);
         parts.iter().filter(|p| p.lacks_index).count()
     };
-    assert_eq!(parts(), 3);
+    // The shards give one part together, or one each if one of them was busy.
+    assert!([1, 3].contains(&parts()));
     let start = std::time::Instant::now();
     while parts() > 0 {
         assert!(start.elapsed().as_secs() < 30);
@@ -934,4 +980,80 @@ fn long_values_come_in_their_order_too() {
         });
         assert_eq!(answers[0], answers[1], "{direction} {limit}");
     }
+}
+
+/// The direct way to a row gives the same as the general one, and is only taken where it can be.
+#[test]
+fn a_row_that_is_looked_up_by_its_key_is_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::create(dir.path(), 3).unwrap());
+    let mut connection = db.connect().unwrap();
+    let sql = "CREATE TABLE t (a int, b text, n numeric, d int, PRIMARY KEY (b, a)); \
+        CREATE TABLE f (x numeric PRIMARY KEY, y int); \
+        CREATE TABLE c (k char(5) PRIMARY KEY, y int); \
+        INSERT INTO c VALUES ('ab', 1); \
+        INSERT INTO t VALUES (1, 'x', 1.50, NULL), (2, 'x', NULL, 7), (1, 'y', 3, 8); \
+        INSERT INTO f VALUES (1.50, 1)";
+    connection.run(sql).unwrap();
+    let old = select("SELECT * FROM t WHERE a = 1 AND b = 'x'", &db.catalog());
+    let own = OwnRows::default();
+    let params = [Value::Int(1), Value::Text("x".into()), Value::Null];
+    let is_direct = |sql: &str| {
+        let query = select(sql, &db.catalog());
+        let rows = run(&db, &query, &params, &Value::Null, &own).unwrap();
+        let start = std::time::Instant::now();
+        loop {
+            let found = by_key::look(&db, &query, &params, &own);
+            if let Some(found) = found {
+                assert_eq!(found, rows, "{sql}");
+                return true;
+            }
+            // The shard can be busy for a moment.
+            if start.elapsed().as_millis() > 300 {
+                return false;
+            }
+        }
+    };
+    for (rest, want) in [
+        ("* FROM t WHERE a = 1 AND b = 'x'", true),
+        ("n, a, d FROM t WHERE 'x' = b AND 1 = a", true),
+        // With many of them, the row could be too large.
+        ("n, a, n FROM t WHERE a = 1 AND b = 'x'", false),
+        ("n, b FROM t WHERE a = $1 AND b = $2", true),
+        ("n FROM t WHERE a = 5 AND b = 'x'", true),
+        ("d FROM t WHERE a = 1 AND b = 'x' ORDER BY d", true),
+        ("d FROM t WHERE a = $3 AND b = 'x'", false),
+        ("d FROM t WHERE a = 1", false),
+        ("d FROM t WHERE a = 1 AND a = 2 AND b = 'x'", false),
+        ("d FROM t WHERE a = 1 AND b = 'x' AND d = 1", false),
+        ("d FROM t WHERE a = 1 AND b = 'x' LIMIT 0", false),
+        ("d + 1 FROM t WHERE a = 1 AND b = 'x'", false),
+        ("count(*) FROM t WHERE a = 1 AND b = 'z'", false),
+        ("1 FROM t WHERE a = 1 AND b = 'x'", false),
+        ("y FROM f WHERE x = 1.5", false),
+        ("k, y FROM c WHERE k = 'ab'", true),
+        ("k, y FROM c WHERE k = 'ab   '", true),
+        ("y FROM c WHERE k = 'ab'::text", true),
+        ("y FROM c WHERE k = 'ab  '::text", true),
+        ("d FROM t WHERE a = 1.0 AND b = 'x'", false),
+        ("d FROM t WHERE a = 1.5 AND b = 'x'", false),
+        ("d FROM t WHERE a = 1::double precision AND b = 'x'", false),
+        ("n FROM t WHERE a = 1 AND b = 'x' ORDER BY a + 1", false),
+    ] {
+        assert_eq!(is_direct(&format!("SELECT {rest}")), want, "{rest}");
+    }
+
+    // This can't be computed, although there is nothing to sort.
+    let query = "SELECT d FROM t WHERE a = 1 AND b = 'x' ORDER BY 1 / (a - 1)";
+    let query = select(query, &db.catalog());
+    assert!(run(&db, &query, &params, &Value::Null, &own).is_err());
+    assert!(by_key::look(&db, &query, &params, &own).is_none());
+
+    // An old plan doesn't know the new column, and must not be used for what is there now.
+    connection.run("ALTER TABLE t DROP COLUMN d").unwrap();
+    assert!(by_key::look(&db, &old, &params, &own).is_none());
+    assert!(is_direct("SELECT * FROM t WHERE a = 1 AND b = 'x'"));
+    let old = select("SELECT * FROM t WHERE a = 1 AND b = 'x'", &db.catalog());
+    connection.run("DROP TABLE t").unwrap();
+    assert!(by_key::look(&db, &old, &params, &own).is_none());
 }

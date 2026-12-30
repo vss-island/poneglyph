@@ -473,7 +473,7 @@ async fn pay(servers: Arc<Servers>, accounts: Vec<Uuid>, seed: u64, end: Arc<End
             let Some(connection) = &client else { continue };
             match text(connection, &insert(&payment)).await {
                 Ok(_) => break,
-                // The first attempt can still be under way after its connection broke.
+                // Only this payment has these ids. So it was sent before, and that was decided just now.
                 Err(e) if e.code() == Some(&SqlState::T_R_SERIALIZATION_FAILURE) => {}
                 Err(e) => {
                     assert!(is_outage(&e), "{e:?}");

@@ -153,14 +153,14 @@ the network, and three nodes have three times the CPUs. Try it with `--nodes 3 -
 
 Statements per second with 1 / 4 / 32 clients, on a table with 500,000 rows and an index of its column `ref`. Each statement is
 prepared and was run for a second with `pgbench`, on the same machine as above. Both databases were measured by turns, and
-the numbers are the middle ones of three runs. Everything is in memory. `cargo bench` doesn't have this.
+the numbers are the middle ones of three runs, or five for the first four. Everything is in memory. `cargo bench` doesn't have this.
 
 | Statement | Poneglyph | Postgres |
 | --- | ---: | ---: |
-| `SELECT … WHERE id = $1`, by the primary key | 18,000 / 89,200 / 130,300 | 21,600 / 258,800 / 141,900 |
-| `SELECT … WHERE ref = $1`, which finds one row | 11,700 / 57,100 / 66,400 | 19,600 / 218,000 / 161,300 |
-| `SELECT count(*) … WHERE ref BETWEEN $1 AND $1 + 99`, which counts 100 rows | 9,300 / 62,100 / 45,300 | 13,000 / 88,900 / 58,800 |
-| `SELECT … ORDER BY ref DESC LIMIT 10` | 13,900 / 77,000 / 61,900 | 21,000 / 215,700 / 172,800 |
+| `SELECT … WHERE id = $1`, by the primary key | 21,600 / 240,900 / 126,400 | 22,300 / 301,000 / 232,500 |
+| `SELECT … WHERE ref = $1`, which finds one row | 16,300 / 152,600 / 89,900 | 22,800 / 342,900 / 219,600 |
+| `SELECT count(*) … WHERE ref BETWEEN $1 AND $1 + 99`, which counts 100 rows | 11,200 / 85,600 / 63,200 | 14,300 / 112,500 / 87,900 |
+| `SELECT … ORDER BY ref DESC LIMIT 10` | 15,300 / 118,200 / 75,900 | 21,900 / 262,100 / 231,300 |
 | A condition that no index helps with | 61 / 74 / 78 | 63 / 98 / 116 |
 | `UPDATE … WHERE id = $1`, of 2,000 rows | 7,500 / 18,500 / 43,800 | 8,700 / 19,700 / 42,600 |
 
@@ -170,7 +170,14 @@ the numbers are the middle ones of three runs. Everything is in memory. `cargo b
   page had such numbers, which made Postgres look slower than it is.
 - With four clients the numbers of Poneglyph changed by a factor of up to four from run to run, because the system doesn't always
   keep a client and its thread together.
-- A search by an index asks all four shards, and that by the primary key only one.
+- A search by an index asks all four shards, and that by the primary key only one. A `SELECT` of columns of the row with a
+  complete key reads it directly, without what other queries need. By turns with the version before that, it went from 19,700 / 199,000 /
+  110,200 to 21,600 / 240,900 / 126,400.
+- **With 32 clients on the same machine, Postgres finds rows about twice as fast,** although both take about the same CPU time in
+  their own code. The rest goes into waking up clients on other CPUs, because some clients share a thread of Poneglyph. A thread for each of 32
+  clients gave up to 195,000 searches by the primary key, but 7% fewer updates, and with 128 clients about 15% less of both.
+- The filters of the store also know how the entries of an index begin. So a search for one value reads only the files that
+  can have it.
 - A `SELECT` doesn't wait for a message to a shard and back, if the shard is on the same node, isn't just changing its rows and
   has no copies on other nodes. The thread of the client reads the store itself, also while a commit waits for the disk.
   Other `SELECT`s take longer than this table says.
