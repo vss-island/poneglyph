@@ -933,6 +933,13 @@ pub(crate) struct Edition {
     view: u64,
 }
 
+impl Edition {
+    /// Whether it is the same for everybody, and not only for one transaction.
+    pub fn is_shared(self) -> bool {
+        self.view == 0
+    }
+}
+
 impl Catalog {
     /// `changes` counts those of the list that `listings` is from, without the dropped ones. `None` if an index can't
     /// be one of its table.

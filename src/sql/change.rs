@@ -179,6 +179,10 @@ impl Step {
         step
     }
 
+    pub fn filter(&self) -> Option<&Expr> {
+        self.filter.as_ref()
+    }
+
     /// Whether it needs to know all tables, which shards don't.
     pub fn looks_up(&self) -> bool {
         let values = self.set.iter().flatten().map(|(_, value)| value);

@@ -165,6 +165,27 @@ pub(super) fn key_cells(table: &Table, filter: Option<&Expr>) -> usize {
     most.saturating_mul(table.columns.len())
 }
 
+/// The keys of all rows that can match, each with a row that has only the values of its primary key. `None` if the filter
+/// doesn't give all of their values, or if there are more than `most`.
+pub(in crate::sql) fn complete_keys(
+    table: &Table,
+    filter: Option<&Expr>,
+    most: usize,
+) -> Option<BTreeMap<RowKey, Vec<Value>>> {
+    let known = Known::new(table, filter);
+    let choices = table.key.iter().map(|i| known.choices[*i].as_ref());
+    let count = choices
+        .map(|c| c.map(Vec::len))
+        .try_fold(1, |count: usize, c| {
+            let count = count.saturating_mul(c?);
+            (count <= most).then_some(count)
+        });
+    count?;
+    let (rows, found) = known.combinations(table, &table.key);
+    let rows = rows.into_iter().map(|row| (table.row_key(&row), row));
+    (found == table.key.len()).then(|| rows.collect())
+}
+
 /// The most places where a query looks up something. With more, it reads the whole table.
 pub(super) const MAX_ACCESSES: usize = 10_000;
 /// The most values that finding these places can keep in memory.

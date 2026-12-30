@@ -18,6 +18,7 @@ pub(crate) mod plan;
 pub(crate) mod select;
 pub(crate) mod session;
 mod system;
+mod templates;
 #[cfg(test)]
 mod testing;
 pub(crate) mod value;
@@ -56,6 +57,7 @@ pub struct Database {
     has_other_nodes: bool,
     /// What the joins that are running use.
     join_memory: memory::Meter,
+    templates: templates::Templates,
 }
 
 impl Database {
@@ -122,6 +124,7 @@ impl Database {
             catalog: RwLock::new(Arc::new(catalog)),
             has_other_nodes,
             join_memory: memory::Meter::default(),
+            templates: templates::Templates::default(),
         })
     }
 

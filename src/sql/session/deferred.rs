@@ -30,6 +30,10 @@ impl Deferred {
         self.named.len() + self.deleted.values().map(BTreeMap::len).sum::<usize>()
     }
 
+    pub fn has_deleted(&self) -> bool {
+        !self.deleted.is_empty()
+    }
+
     pub fn note_deleted(&mut self, table: TableNumber, rows: Vec<(RowKey, Vec<Value>)>) {
         self.deleted.entry(table).or_default().extend(rows);
     }

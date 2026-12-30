@@ -40,7 +40,7 @@ pub(super) mod subquery;
 mod window;
 
 use access::{Access, Choice, MAX_ACCESSES, choose_places, key_cells};
-pub(super) use access::{Lookup, can_look_up, cost};
+pub(super) use access::{Lookup, can_look_up, complete_keys, cost};
 pub(crate) use part::PartResult;
 pub(super) use part::{Part, Progress};
 use part::{check_row_size, compare, merge, merge_counted, sort_by};

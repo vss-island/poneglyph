@@ -336,13 +336,14 @@ impl Expr {
         });
     }
 
-    /// Computes an array once and not for every row, and looks for a value in it like for one in a set, which an
+    /// Computes what is the same for every row once, and looks for a value in it like for one in a set, which an
     /// index can help with. What this is made of must be as simple as possible already.
     fn simplify(&mut self) {
         let is_const = |e: &Self| matches!(e, Self::Const(_));
         match self {
             Self::Array(list) if list.iter().all(is_const) => {}
-            Self::Cast(e, _, Type::Array(_)) if is_const(e) => {}
+            Self::Cast(e, ..) if is_const(e) => {}
+            Self::Arith(_, a, b, _) if is_const(a) && is_const(b) => {}
             Self::Catalog(_, list, _) if list.iter().all(is_const) => {}
             Self::Quantified {
                 op: op @ (CompareOp::Equal | CompareOp::NotEqual),
