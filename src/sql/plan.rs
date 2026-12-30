@@ -37,6 +37,8 @@ pub(super) use subquery::plan_subquery;
 pub(crate) use subquery::{Derived, Subquery, SubqueryKind};
 pub(crate) use truncate::TruncatePlan;
 use truncate::plan_truncate;
+pub(crate) use types::{TypeChange, TypePlan};
+use types::{plan_alter_type, plan_create_type};
 pub(crate) use user::{UserChange, UserPlan};
 use user::{plan_alter_user, plan_create_user};
 pub(crate) use view::ViewPlan;
@@ -80,6 +82,7 @@ mod reference;
 mod settings;
 mod subquery;
 mod truncate;
+mod types;
 mod user;
 mod view;
 mod window;
@@ -108,6 +111,7 @@ pub(crate) enum Plan {
     Drop(DropPlan),
     Truncate(TruncatePlan),
     User(UserPlan),
+    Type(TypePlan),
     Alter(AlterPlan),
     CreateView(ViewPlan),
     Begin {
@@ -507,6 +511,10 @@ pub(crate) fn plan(
     catalog: &Catalog,
     params: &mut Vec<Option<Type>>,
 ) -> Result<Plan, SqlError> {
+    // Their types can have got more labels since the client named them.
+    for ty in params.iter_mut().flatten() {
+        *ty = catalog.types.newest_of(*ty);
+    }
     match sql {
         Sql::Query(query) => match &*query.body {
             _ if has_changes(query) => plan_with_changes(query, catalog, params),
@@ -527,12 +535,17 @@ pub(crate) fn plan(
         }
         Sql::CreateTable(create) => match &create.query {
             Some(query) => plan_create_table_as(create, query, catalog),
-            None => plan_create_table(create),
+            None => plan_create_table(create, &catalog.types),
         },
         Sql::CreateIndex(create) => plan_create_index(create),
         Sql::CreateView(create) => plan_create_view(sql, create),
         Sql::Truncate(_) => plan_truncate(sql),
         Sql::Drop { .. } => plan_drop(sql),
+        Sql::CreateType {
+            name,
+            representation,
+        } => plan_create_type(sql, name, representation.as_ref()),
+        Sql::AlterType(alter) => plan_alter_type(alter),
         Sql::CreateRole(create) => plan_create_user(create),
         Sql::AlterRole { name, operation } => plan_alter_user(name, operation),
         Sql::AlterTable(alter) => plan_alter_table(alter, catalog),

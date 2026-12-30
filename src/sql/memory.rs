@@ -99,6 +99,7 @@ pub(super) fn size_of_values(values: &[Value]) -> usize {
             Value::Bytea(bytes) => ALLOCATION + bytes.len(),
             Value::Jsonb(json) => ALLOCATION + json.as_str().len(),
             Value::Numeric(n) => ALLOCATION + n.as_bigint_and_scale().0.bits() as usize / 8 + 8,
+            Value::Enum(label) => 2 * ALLOCATION + label.name.len(),
             Value::Array(items) => ALLOCATION + size_of_values(items),
             _ => 0,
         };

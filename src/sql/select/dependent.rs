@@ -661,7 +661,11 @@ impl Batch {
 
         rest.filter = Expr::all(others);
         let is_cut = rest.limit.is_some() || rest.offset.is_some() || rest.distinct_on > 0;
-        if matches!(kind, SubqueryKind::Exists | SubqueryKind::Set) && !is_cut {
+        let is_set = matches!(
+            kind,
+            SubqueryKind::Exists | SubqueryKind::Set | SubqueryKind::Rows
+        );
+        if is_set && !is_cut {
             rest.order.clear();
         }
         let mut columns = Columns {

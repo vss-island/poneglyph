@@ -16,6 +16,7 @@ use super::{NewUnique, Plan, unsupported_clause};
 use crate::numbers::TableNumber;
 use crate::sql::bind::{Binder, Scope, name_of, split_name, stored_type};
 use crate::sql::catalog::{Column, Default, Limit, Numbered, Table};
+use crate::sql::enums::Types;
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::{Expr, Function};
 use crate::sql::sequence::{NewSequence, Options};
@@ -25,7 +26,10 @@ use crate::sql::value::{Type, Value};
 /// The most columns of a table, as in Postgres.
 pub(super) const MAX_COLUMNS: usize = 1_600;
 
-pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlError> {
+pub(super) fn plan_create_table(
+    create: &ast::CreateTable,
+    types: &Types,
+) -> Result<Plan, SqlError> {
     let mut understood = match parse("CREATE TABLE t (a int)").map(|mut s| s.pop()) {
         Ok(Some(Sql::CreateTable(create))) => create,
         other => unreachable!("{other:?}"),
@@ -61,11 +65,12 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
         let NewColumn {
             column,
             is_key,
+            key_name: _,
             is_unique,
             checks: of_column,
             references: referring,
             numbers,
-        } = plan_column(def)?;
+        } = plan_column(def, types)?;
         sequences.extend(numbers.map(|options| NewSequence {
             table: name.clone(),
             column: columns.len(),
@@ -168,7 +173,7 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
     };
     let mut table = Arc::new(table);
     if !checks.is_empty() {
-        let checks = plan_checks(&table, &checks)?;
+        let checks = plan_checks(&table, &checks, types)?;
         Arc::make_mut(&mut table).checks = checks;
     }
     let references = plan_references(&table, &references)?;
@@ -243,6 +248,19 @@ pub(super) fn plan_unique(
     })
 }
 
+/// A primary key for a table that is there.
+pub(super) fn plan_key(
+    constraint: &TableConstraint,
+    key: &ast::PrimaryKeyConstraint,
+    table: &Table,
+) -> Result<NewUnique, SqlError> {
+    check_key(key)?;
+    Ok(NewUnique {
+        name: key.name.as_ref().map(name_of),
+        columns: key_columns(constraint, &key.columns, &table.columns, "primary key")?,
+    })
+}
+
 impl NewUnique {
     pub(super) fn check(&self) -> Result<(), SqlError> {
         self.name.as_deref().map_or(Ok(()), check_name)?;
@@ -265,6 +283,8 @@ pub(super) struct NewColumn<'a> {
     pub column: Column,
     /// Whether it is the whole primary key.
     pub is_key: bool,
+    /// The name that it has as a constraint.
+    pub key_name: Option<String>,
     /// The names of its `UNIQUE` constraints, if they have some.
     pub is_unique: Vec<Option<String>>,
     pub checks: Vec<Named<'a, ast::CheckConstraint>>,
@@ -273,13 +293,16 @@ pub(super) struct NewColumn<'a> {
     pub numbers: Option<Options>,
 }
 
-pub(super) fn plan_column(def: &ast::ColumnDef) -> Result<NewColumn<'_>, SqlError> {
+pub(super) fn plan_column<'a>(
+    def: &'a ast::ColumnDef,
+    types: &Types,
+) -> Result<NewColumn<'a>, SqlError> {
     let name = name_of(&def.name);
     check_name(&name)?;
     let serial = serial_type(&def.data_type);
     let (ty, limit) = match serial {
         Some(ty) => (ty, Limit::None),
-        None => stored_type(&def.data_type)?,
+        None => stored_type(&def.data_type, types)?,
     };
     let mut new = NewColumn {
         column: Column {
@@ -292,6 +315,7 @@ pub(super) fn plan_column(def: &ast::ColumnDef) -> Result<NewColumn<'_>, SqlErro
             missing: None,
         },
         is_key: false,
+        key_name: None,
         is_unique: Vec::new(),
         checks: Vec::new(),
         references: Vec::new(),
@@ -332,10 +356,12 @@ pub(super) fn plan_column(def: &ast::ColumnDef) -> Result<NewColumn<'_>, SqlErro
         match &option.option {
             ColumnOption::Null => {}
             ColumnOption::NotNull => new.column.not_null = true,
-            ColumnOption::Default(e) => new.column.default = plan_default(e, &new.column)?,
+            ColumnOption::Default(e) => new.column.default = plan_default(e, &new.column, types)?,
             ColumnOption::PrimaryKey(key) => {
                 check_key(key)?;
                 new.is_key = true;
+                let name = option.name.as_ref().or(key.name.as_ref());
+                new.key_name = name.map(name_of);
             }
             ColumnOption::Check(check) => {
                 let name = option.name.as_ref().or(check.name.as_ref());
@@ -586,10 +612,15 @@ pub(super) fn unsupported_constraint(constraint: &impl std::fmt::Display) -> Sql
         .hint("The constraints are PRIMARY KEY, UNIQUE, NOT NULL, CHECK, REFERENCES and DEFAULT.")
 }
 
-pub(super) fn plan_default(e: &Ast, column: &Column) -> Result<Option<Default>, SqlError> {
+pub(super) fn plan_default(
+    e: &Ast,
+    column: &Column,
+    types: &Types,
+) -> Result<Option<Default>, SqlError> {
     let mut params = Vec::new();
     let mut around = Vec::new();
     let mut binder = Binder::new(&mut params, &mut around, Scope::default(), None);
+    binder.types = types;
     let bound = binder.bind(e).map_err(|error| match &*error.code {
         code::NO_COLUMN => SqlError::unsupported("a column in a DEFAULT"),
         _ => error,
@@ -608,6 +639,8 @@ pub(super) fn plan_default(e: &Ast, column: &Column) -> Result<Option<Default>, 
         Expr::Call(Function::UuidV4, _) => Default::UuidV4,
         expr => match expr.constant() {
             Some(value) => match column.check(value?)? {
+                // It is another one once the type has more labels.
+                _ if binder.lists_labels => computed_default(e, expr, column)?,
                 Value::Null => return Ok(None),
                 value => Default::Constant(value),
             },
@@ -619,13 +652,29 @@ pub(super) fn plan_default(e: &Ast, column: &Column) -> Result<Option<Default>, 
                 {
                     return Err(SqlError::unsupported(format!("the default {e}")));
                 }
-                Default::Computed(e.to_string(), expr)
+                computed_default(e, expr, column)?
             }
         },
     }))
 }
 
+fn computed_default(e: &Ast, expr: Expr, column: &Column) -> Result<Default, SqlError> {
+    // What is stored knows only the column's own type.
+    let own = Types::of([column]);
+    let mut params = Vec::new();
+    let mut around = Vec::new();
+    let mut binder = Binder::new(&mut params, &mut around, Scope::default(), None);
+    binder.types = &own;
+    let needs_others = |error: SqlError| match &*error.code {
+        code::NO_SETTING => SqlError::unsupported(format!("the default {e}"))
+            .hint("It can only name the type of its column."),
+        _ => error,
+    };
+    binder.bind(e).map_err(needs_others)?;
+    Ok(Default::Computed(e.to_string(), expr))
+}
+
 /// Reads a [`Default::Computed`] that is stored.
 pub(crate) fn stored_default(sql: &str, column: &Column) -> Result<Option<Default>, SqlError> {
-    plan_default(&parse_expression(sql)?, column)
+    plan_default(&parse_expression(sql)?, column, &Types::of([column]))
 }

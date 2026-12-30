@@ -15,7 +15,10 @@ pub(crate) use functions::{CatalogFunction, Known, Privilege};
 use super::USER;
 use super::catalog::{
     Catalog, Check, Column, DATABASE_NAME, Default, Deferral, Limit, Numbered, Reference, Table,
+    UniqueKind,
 };
+use super::enums::{Enum, Types};
+use super::float::Real;
 use super::sequence::Sequence;
 use super::value::{Type, Value};
 use super::view::View;
@@ -112,7 +115,7 @@ impl SchemaTable {
         let nothing = |column: &Column| match column.ty {
             _ if !column.not_null => Value::Null,
             Type::Bool => Value::Bool(false),
-            Type::Text => text(""),
+            Type::Text | Type::Letter => text(""),
             Type::Numeric => Value::Numeric(0.into()),
             _ => Value::Int(0),
         };
@@ -126,6 +129,7 @@ impl SchemaTable {
 }
 
 /// A type of Postgres. Its number is that of its place in `pg_type` there.
+#[derive(Clone, Copy)]
 struct TypeRow {
     oid: i64,
     /// Of arrays of it.
@@ -204,6 +208,13 @@ const TYPES: &[TypeRow] = &[
     type_row((4089, 4090), ("regnamespace", "regnamespace"), 4, "N", "i"),
 ];
 
+/// The same for one that somebody has made.
+fn row_of_enum(ty: Enum) -> TypeRow {
+    let oid = ty.id().oid().into();
+    let names = (&*ty.definition().name, ty.title());
+    type_row((oid, oid + 1), names, 4, "E", "i")
+}
+
 /// The type that a name of Postgres stands for here.
 pub(crate) fn type_named(name: &str) -> Option<Type> {
     if let Some(element) = name.strip_suffix("[]") {
@@ -262,6 +273,7 @@ pub(crate) struct System {
     constraints: BTreeMap<i64, Constraint>,
     /// The names of the tables that foreign keys refer to.
     referred: HashSet<String>,
+    types: Types,
     /// The names of all users by their oids.
     users: BTreeMap<i64, String>,
 }
@@ -368,7 +380,7 @@ impl System {
         let mut referred = HashSet::new();
         for table in tables {
             relations.insert(oid_of(table.number), Listed::Table(table.clone()));
-            if let Some(name) = table.key_name() {
+            if let Some(name) = table.key_name().filter(|_| !table.has_hidden_key()) {
                 let key = Index {
                     name,
                     table: table.clone(),
@@ -384,7 +396,7 @@ impl System {
                     continue;
                 };
                 let oid = oid_of(index.number);
-                let is_unique = index.unique.is_some();
+                let kind = index.unique.as_ref().map(|unique| unique.kind);
                 if index.is_constraint() {
                     constraints.insert(oid, Constraint::Key(oid));
                 }
@@ -392,8 +404,8 @@ impl System {
                     name: name.to_string(),
                     table: table.clone(),
                     columns: index.columns.clone(),
-                    is_unique,
-                    is_primary: false,
+                    is_unique: kind.is_some(),
+                    is_primary: kind == Some(UniqueKind::PrimaryKey),
                 };
                 relations.insert(oid, Listed::Index(index));
             }
@@ -438,6 +450,7 @@ impl System {
             relations,
             constraints,
             referred,
+            types: catalog.types.clone(),
             users,
         }
     }
@@ -482,7 +495,8 @@ impl System {
             (_, "pg_sequence") => self.sequence_rows(table),
             (_, "pg_sequences") => self.sequences_view(table),
             (_, "pg_depend") => self.dependencies(table),
-            (_, "pg_type") => types(table),
+            (_, "pg_type") => type_rows(table, &self.types),
+            (_, "pg_enum") => label_rows(table, &self.types),
             (_, "pg_namespace") => {
                 let rows = SCHEMAS.map(|(oid, name)| {
                     table.row([
@@ -509,12 +523,15 @@ impl System {
                     let ty = TYPES.iter().find(|ty| ty.name == *name);
                     table.row([
                         ("oid", Value::Int(*oid)),
-                        ("opcname", text(&format!("{name}_ops"))),
+                        (
+                            "opcname",
+                            text(&format!("{}_ops", name.trim_start_matches("any"))),
+                        ),
                         ("opcmethod", Value::Int(BTREE)),
                         ("opcnamespace", Value::Int(PG_CATALOG)),
                         ("opcowner", Value::Int(OWNER)),
                         ("opcfamily", Value::Int(*family)),
-                        ("opcintype", Value::Int(ty.map_or(0, |ty| ty.oid))),
+                        ("opcintype", Value::Int(ty.map_or(ANY_ENUM, |ty| ty.oid))),
                         ("opcdefault", Value::Bool(true)),
                     ])
                 });
@@ -672,6 +689,7 @@ impl System {
                         "data_type",
                         text(match column.ty.element() {
                             Some(_) => "ARRAY",
+                            None if column.ty.enumeration().is_some() => "USER-DEFINED",
                             None => type_of(column).title,
                         }),
                     ),
@@ -683,7 +701,13 @@ impl System {
                         }),
                     ),
                     ("udt_catalog", text(DATABASE_NAME)),
-                    ("udt_schema", text("pg_catalog")),
+                    (
+                        "udt_schema",
+                        text(match column.ty.enumeration() {
+                            Some(_) => "public",
+                            None => "pg_catalog",
+                        }),
+                    ),
                     ("dtd_identifier", text(&(index + 1).to_string())),
                     ("is_self_referencing", text("NO")),
                     ("is_identity", text("NO")),
@@ -820,9 +844,12 @@ impl System {
                     ("attcacheoff", Value::Int(-1)),
                     ("atttypmod", Value::Int(modifier(column.ty, column.limit))),
                     ("attndims", Value::Int(column.ty.element().is_some().into())),
-                    ("attbyval", Value::Bool(!is_array && is_by_value(ty))),
+                    ("attbyval", Value::Bool(!is_array && is_by_value(&ty))),
                     ("attalign", text(if is_array { "i" } else { ty.align })),
-                    ("attstorage", text(if is_array { "x" } else { storage(ty) })),
+                    (
+                        "attstorage",
+                        text(if is_array { "x" } else { storage(&ty) }),
+                    ),
                     ("attnotnull", Value::Bool(!is_index && column.never_null())),
                     ("atthasdef", Value::Bool(has_default)),
                     (
@@ -836,7 +863,7 @@ impl System {
                     ("attisdropped", Value::Bool(column.is_dropped())),
                     ("attislocal", Value::Bool(true)),
                     ("attstattarget", Value::Int(-1)),
-                    ("attcollation", Value::Int(collation(ty))),
+                    ("attcollation", Value::Int(collation(&ty))),
                 ]));
             }
         }
@@ -864,9 +891,9 @@ impl System {
                 ("indkey", numbers(&index.columns)),
                 (
                     "indclass",
-                    list(&|c| class_of(type_of(c)).unwrap_or_default()),
+                    list(&|c| class_of(&type_of(c)).unwrap_or_default()),
                 ),
-                ("indcollation", list(&|c| collation(type_of(c)))),
+                ("indcollation", list(&|c| collation(&type_of(c)))),
                 // Everything ascends, with nulls last.
                 ("indoption", list(&|_| 0)),
             ])
@@ -910,11 +937,15 @@ impl System {
                 Constraint::Reference(of, reference) => {
                     let (other, key) = self.table(&reference.table)?;
                     let columns = &reference.columns;
-                    let index = oid_of_key(key);
+                    let referred = reference.referred_columns(key);
+                    let index = match reference.target(key) {
+                        Some(target) if reference.to.is_some() => oid_of(target.number),
+                        _ => oid_of_key(key),
+                    };
                     let mut row =
                         common(of, &reference.name, "f", columns, reference.is_valid, index);
                     table.set(&mut row, "confrelid", Value::Int(other));
-                    table.set(&mut row, "confkey", numbers(&key.key));
+                    table.set(&mut row, "confkey", numbers(referred));
                     let deferral = reference.deferral;
                     let is_deferrable = Value::Bool(deferral != Deferral::Never);
                     table.set(&mut row, "condeferrable", is_deferrable);
@@ -1075,19 +1106,45 @@ fn definition(view: &View) -> String {
     }
 }
 
-fn types(table: &SchemaTable) -> Vec<Vec<Value>> {
+fn label_rows(table: &SchemaTable, types: &Types) -> Vec<Vec<Value>> {
     let mut rows = Vec::new();
-    for ty in TYPES {
+    for made in types.all() {
+        let oid = i64::from(made.ty.id().oid());
+        for (place, label) in (0..).zip(&made.ty.definition().labels) {
+            rows.push(table.row([
+                // Nothing refers to it.
+                ("oid", Value::Int(oid + place)),
+                ("enumtypid", Value::Int(oid)),
+                ("enumsortorder", Value::Real(Real(label.place()))),
+                ("enumlabel", text(&label.name)),
+            ]));
+        }
+    }
+    rows
+}
+
+fn type_rows(table: &SchemaTable, types: &Types) -> Vec<Vec<Value>> {
+    let mut rows = Vec::new();
+    let made = types.all().map(|made| row_of_enum(made.ty));
+    for ty in TYPES.iter().copied().chain(made) {
+        let ty = &ty;
+        let is_enum = ty.category == "E";
         let of_both = |oid, name: &str, len, category, element, array| {
             let is_array = array == 0;
             table.row([
                 ("oid", Value::Int(oid)),
                 ("typname", text(name)),
-                ("typnamespace", Value::Int(PG_CATALOG)),
+                (
+                    "typnamespace",
+                    Value::Int(if is_enum { PUBLIC } else { PG_CATALOG }),
+                ),
                 ("typowner", Value::Int(OWNER)),
                 ("typlen", Value::Int(len)),
                 ("typbyval", Value::Bool(!is_array && is_by_value(ty))),
-                ("typtype", text("b")),
+                (
+                    "typtype",
+                    text(if is_enum && !is_array { "e" } else { "b" }),
+                ),
                 ("typcategory", text(category)),
                 (
                     "typispreferred",
@@ -1152,7 +1209,10 @@ fn schema_name(oid: i64) -> &'static str {
 }
 
 /// The type of a column, or that of its items.
-fn type_of(column: &Column) -> &'static TypeRow {
+fn type_of(column: &Column) -> TypeRow {
+    if let Some(ty) = column.ty.enumeration() {
+        return row_of_enum(ty);
+    }
     let own = match column.ty {
         Type::Array(element) => element.ty(),
         ty => ty,
@@ -1162,7 +1222,7 @@ fn type_of(column: &Column) -> &'static TypeRow {
         (ty, _) => i64::from(ty.oid()),
     };
     let row = TYPES.iter().find(|row| row.oid == oid);
-    row.expect("every type is there")
+    *row.expect("every type is there")
 }
 
 fn oid_of_type(column: &Column) -> i64 {
@@ -1231,7 +1291,10 @@ fn is_by_value(ty: &TypeRow) -> bool {
 }
 
 /// How indexes compare this type, as in `pg_opclass`. Each has its name, its number and that of its family.
-const CLASSES: [(&str, i64, i64); 15] = [
+const ANY_ENUM: i64 = 3500;
+
+const CLASSES: [(&str, i64, i64); 16] = [
+    ("anyenum", 10_069, 3522),
     ("int4", 1978, 1976),
     ("int2", 1979, 1976),
     ("date", 3122, 434),
@@ -1250,10 +1313,10 @@ const CLASSES: [(&str, i64, i64); 15] = [
 ];
 
 fn class_of(ty: &TypeRow) -> Option<i64> {
-    let name = if ty.name == "varchar" {
-        "text"
-    } else {
-        ty.name
+    let name = match ty.name {
+        _ if ty.category == "E" => "anyenum",
+        "varchar" => "text",
+        name => name,
     };
     let class = CLASSES.iter().find(|(known, _, _)| *known == name);
     class.map(|(_, oid, _)| *oid)
@@ -1386,7 +1449,7 @@ mod tests {
                     let fits = match column.ty {
                         _ if value.is_null() => !column.not_null,
                         Type::Bool => matches!(value, Value::Bool(_)),
-                        Type::Text => matches!(value, Value::Text(_)),
+                        Type::Text | Type::Letter => matches!(value, Value::Text(_)),
                         Type::Array(_) | Type::Vector(_) => matches!(value, Value::Array(_)),
                         Type::Numeric => matches!(value, Value::Numeric(_)),
                         _ => matches!(value, Value::Int(_)),

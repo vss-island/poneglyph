@@ -789,6 +789,9 @@ impl<'a> Generator<'a> {
             });
             return format!("EXISTS {rows}");
         }
+        if self.rng.one_in(12) {
+            return self.about_rows(depth);
+        }
         match self.rng.below(14) {
             12 => {
                 let ty = self.rng.pick(&TYPES);
@@ -892,6 +895,44 @@ impl<'a> Generator<'a> {
                 let op = self.rng.pick(&["=", "<>", "<", "<=", ">", ">="]);
                 let (a, b) = (self.expression(ty, depth), self.expression(other, depth));
                 format!("({a} {op} {b})")
+            }
+        }
+    }
+
+    /// A comparison of rows with several items.
+    fn about_rows(&mut self, depth: usize) -> String {
+        let types: Vec<_> = (0..2 + self.rng.below(2))
+            .map(|_| self.rng.pick(&TYPES))
+            .collect();
+        let row = |g: &mut Self| {
+            let items = types.iter().map(|ty| g.expression(*ty, depth));
+            let items = items.collect::<Vec<_>>().join(", ");
+            format!("{}({items})", g.rng.pick(&["", "ROW"]))
+        };
+        let not = self.rng.pick(&["", "NOT "]);
+        let value = row(self);
+        match self.rng.below(8) {
+            0 => format!("({value} IS {not}NULL)"),
+            1 => format!("({value} IS {not}DISTINCT FROM {})", row(self)),
+            2 => format!("({value} {not}BETWEEN {} AND {})", row(self), row(self)),
+            3 | 4 => {
+                // Many constants are looked up in another way.
+                let most = self.rng.pick(&[3, 10]);
+                let count = 1 + self.rng.below(most);
+                let list: Vec<_> = (0..count).map(|_| row(self)).collect();
+                format!("({value} {not}IN ({}))", list.join(", "))
+            }
+            5 if self.table.is_some() => {
+                let rows = self.within(|g| {
+                    let items = types.iter().map(|ty| g.expression(*ty, 1));
+                    let items = items.collect::<Vec<_>>().join(", ");
+                    format!("SELECT {items}{}", g.inner_rows())
+                });
+                format!("({value} {not}IN {rows})")
+            }
+            _ => {
+                let op = self.rng.pick(&["=", "<>", "<", "<=", ">", ">="]);
+                format!("({value} {op} {})", row(self))
             }
         }
     }

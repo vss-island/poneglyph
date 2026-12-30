@@ -109,8 +109,11 @@ impl Open {
                 rows.push(first.remove_entry());
             }
             let catalog = self.own.catalog(db);
-            match catalog.table_with(number) {
-                Some(table) => self.check_deleted(db, table, rows, events)?,
+            match catalog
+                .target_with(number)
+                .and_then(|t| Target::of(&catalog, t))
+            {
+                Some(target) => self.check_deleted(db, &target, rows, events)?,
                 None if self.own.pending().dropped.contains(&number) => {}
                 None => return Err(tables_changed()),
             }
@@ -135,7 +138,7 @@ impl Open {
                 table.checks.iter().any(|check| check.name == *name)
                     || table
                         .uniques()
-                        .any(|(_, unique)| unique.is_constraint && unique.name == *name)
+                        .any(|(index, unique)| index.is_constraint() && unique.name == *name)
                     || table.key_name().as_ref() == Some(name)
             };
             let has_other = catalog.all_tables().any(is_other);

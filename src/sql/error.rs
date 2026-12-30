@@ -65,6 +65,7 @@ pub(crate) mod code {
     pub const NO_PARAMETER: &str = "42P02";
     /// Also an index.
     pub const NO_SETTING: &str = "42704";
+    pub const INVALID_NAME: &str = "42602";
     pub const RESERVED_NAME: &str = "42939";
     pub const NEEDED: &str = "2BP01";
     pub const PROTOCOL: &str = "08P01";

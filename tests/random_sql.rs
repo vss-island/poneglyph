@@ -293,6 +293,38 @@ async fn ways_to_find_rows_agree() {
                     _ => continue,
                 });
             }
+            if count > 1 && rng.one_in(3) {
+                // Not always as many as in the key, or in its order.
+                let mut columns: Vec<_> = (0..count).collect();
+                if rng.one_in(4) {
+                    columns.rotate_left(1);
+                }
+                columns.truncate(2 + rng.below(count - 1));
+                let names: Vec<_> = columns.iter().map(|i| format!("c{i}")).collect();
+                let names = names.join(", ");
+                let row = |rng: &mut Rng| {
+                    let values: Vec<_> = columns.iter().map(|i| constant(rng, *i)).collect();
+                    values.join(", ")
+                };
+                let op = rng.pick(&["<", "<=", ">", ">="]);
+                if rng.one_in(2) {
+                    conditions.clear();
+                }
+                conditions.push(match rng.below(4) {
+                    0 | 1 => format!("({names}) {op} ({})", row(&mut rng)),
+                    2 => format!(
+                        "({}) {op} ({names}) AND ({names}) > ({})",
+                        row(&mut rng),
+                        row(&mut rng)
+                    ),
+                    _ => {
+                        let rows = 1 + rng.below(10);
+                        let rows: Vec<_> =
+                            (0..rows).map(|_| format!("({})", row(&mut rng))).collect();
+                        format!("({names}) IN ({})", rows.join(", "))
+                    }
+                });
+            }
             if conditions.is_empty() || rng.one_in(4) {
                 conditions.push(format!("v < {}", rng.below(200)));
             }

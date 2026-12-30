@@ -22,7 +22,7 @@ Errors have the same five-letter codes as in Postgres, which every driver shows.
 | `42601` | The syntax is wrong, or unknown |
 | `42P01`, `42703`, `42883` | There is no such table, column or function. `42883` also comes if a function exists, but not for these types |
 | `42704`, `3B001` | There is no such setting, index, constraint or user, or no such savepoint |
-| `42P07`, `42701`, `42710` | There is a table or index, column, constraint or user with this name already |
+| `42P07`, `42701`, `42710` | There is a table or index, column, constraint, type or user with this name already |
 | `42939` | A user can't have this name |
 | `42702`, `42725` | A name could mean several columns or functions. Put the table in front, or cast an argument |
 | `42803`, `42P20` | An aggregate or window function is where it can't be, or a column isn't in `GROUP BY` |
@@ -39,7 +39,7 @@ Errors have the same five-letter codes as in Postgres, which every driver shows.
 | `22003` | A number is too large for its type |
 | `22001` | A text is too long for its `varchar` or `char` |
 | `22P04`, `22021` | The data of a `COPY` doesn't have its format, or isn't UTF-8 |
-| `22P02`, `22007`, `22008` | A text isn't a number, date or other value of that type, or there is no such day |
+| `22P02`, `22007`, `22008` | A text isn't a number, date, label or other value of that type, or there is no such day |
 | `2201B` | A regular expression is wrong |
 
 ## Errors about the transaction

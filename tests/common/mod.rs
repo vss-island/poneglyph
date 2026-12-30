@@ -292,6 +292,8 @@ impl<'a> FromSql<'a> for Text {
     fn from_sql(ty: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn StdError + Sync + Send>> {
         Ok(Self(match *ty {
             Type::BOOL => if bool::from_sql(ty, raw)? { "t" } else { "f" }.into(),
+            // It always has one byte.
+            Type::CHAR => std::str::from_utf8(raw)?.trim_matches('\0').into(),
             Type::INT2 => i16::from_sql(ty, raw)?.to_string(),
             Type::INT4 => i32::from_sql(ty, raw)?.to_string(),
             Type::INT8 => i64::from_sql(ty, raw)?.to_string(),
@@ -340,6 +342,7 @@ impl<'a> FromSql<'a> for Text {
                     .map(|item| item.0);
                 items.collect::<Vec<_>>().join(" ")
             }
+            _ if matches!(ty.kind(), Kind::Enum(_)) => std::str::from_utf8(raw)?.into(),
             _ if matches!(ty.kind(), Kind::Array(_)) => {
                 let items = Vec::<Option<Self>>::from_sql(ty, raw)?;
                 let items = items.into_iter().map(|item| match item {

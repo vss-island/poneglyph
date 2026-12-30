@@ -54,7 +54,8 @@ fn parameters_are_read_in_their_format() {
         let values = values.iter().map(|v| v.map(Bytes::copy_from_slice));
         portal.parameters = values.collect();
         portal.parameter_format = format;
-        parameters(&portal).map_err(|e| e.code.to_string())
+        parameters(&portal, &portal.statement.statement.prepared.params)
+            .map_err(|e| e.code.to_string())
     };
     let expected = Ok(vec![Value::Int(258), Value::Text("a".into()), Value::Null]);
     let text = [Some(&b"258"[..]), Some(b"a"), None];

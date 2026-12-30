@@ -10,6 +10,7 @@ pub(crate) mod catalog;
 pub(crate) mod change;
 pub(crate) mod copy;
 mod encoding;
+mod enums;
 pub(crate) mod error;
 mod expr;
 pub(crate) mod float;

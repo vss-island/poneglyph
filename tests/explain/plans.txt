@@ -239,3 +239,20 @@ Append
 
 EXPLAIN ((SELECT 1))
 Result
+
+EXPLAIN SELECT * FROM p WHERE (acc, no) > (5, 1) ORDER BY acc, no LIMIT 2
+Limit
+  Rows: 2
+  ->  Index Scan using p_pkey on p
+        Index Cond: (acc, no) > (5, 1)
+        Shards: 4 of 4
+
+EXPLAIN SELECT * FROM p WHERE acc = 5 AND (acc, no) > (5, 1)
+Index Scan using p_pkey on p
+  Index Cond: acc = 5 AND no > 1
+  Shards: 1 of 4
+
+EXPLAIN SELECT * FROM p WHERE (acc, no) IN ((5, 1), (6, 2))
+Index Scan using p_pkey on p
+  Index Cond: (acc, no) IN (2 values)
+  Shards: 2 of 4

@@ -162,6 +162,7 @@ Each value is a type (1) and its bytes. The type of the column is not needed to 
 | 13 | bytea | length (4), bytes |
 | 14 | interval | months (4, signed), days (4, signed), microseconds (8, signed) |
 | 15 | jsonb | length (4), UTF-8 |
+| 16 | label of an enum | its order, signed (8), length (4), UTF-8 |
 
 A row holds the values of all its columns in order. If its table got more columns later, the definition of the table says what the
 row has there, and dropped ones stay. A table without a primary key has a column more, with the name of a dropped one, that has a UUIDv7 as
@@ -171,7 +172,7 @@ another form, in which the bytes of keys have the same order as their values. It
 | Value | Bytes |
 | --- | --- |
 | boolean | 0 or 1 (1) |
-| integer, timestamptz | big-endian, with the highest bit flipped (8) |
+| integer, timestamptz, order of a label | big-endian, with the highest bit flipped (8) |
 | date | big-endian, with the highest bit flipped (4) |
 | numeric | see below |
 | text | UTF-8, with 255 after each zero byte, then two zero bytes |
@@ -188,13 +189,14 @@ of the key decide it. If that is a single UUID, the place is its last two bytes,
 random in a UUIDv7. The first ones are a timestamp. Otherwise it is the lowest 16 bits of the checksum of these columns, in the form that they have in
 a key. This rule can't change once a table exists.
 
-A definition holds these values: 2, 3, 4, 7, 8, 10, 12 or 14 (its version), the number of columns, the columns, the number of
+A definition holds these values: 2, 3, 4, 7, 8, 10, 12, 14 or 18 (its version), the number of columns, the columns, the number of
 columns in the primary key, their positions from 0, the number of columns that decide the place, and their
 positions. A column is:
 
 - its name
 - its type, from 0: boolean, smallint, integer, bigint, numeric, text, uuid, timestamptz, date, real, double precision, timestamp,
-  time, bytea, interval, json, jsonb. An array has 100 more than its items, and `char(n)` has 1000 + n
+  time, bytea, interval, json, jsonb, "char". An array has 100 more than its items, and `char(n)` has 1000 + n. An enum is an
+  array instead: whether it is for arrays of the type, and then what version 19 has after its number
 - its limit as three integers: 0, 0, 0 for none, 1, length, 0 for `varchar`, 2, precision, scale, 3, decimal places of a second, 0, or
   4, length, 0 for `char`.
   In an array, it is for each item
@@ -249,11 +251,23 @@ Version 14 is for tables with an array or a `char` in a column. It has all that 
 database with such a table.
 
 Versions 16 and 17 are what 6 and 9 are for a `UNIQUE` constraint, for an index made with `CREATE UNIQUE INDEX`.
+Versions 21 and 22 are the same for a primary key that a table got after it was made. The table also has its hidden key then.
 
 Version 15 is a view, whose name is where tables have theirs: 15, its query as SQL text, the number of its columns, the name and the
 type of each, and the number of tables and other views that it reads. For each of these it has the name in the query, the
 name now, the number of columns when the view was made, and the names that they had then. Older versions of Poneglyph can't open
 a database with a view.
+
+Version 18 is for tables with an enum or a `"char"` in a column. It has all that version 14 has.
+
+Version 19 is an enum, whose name comes after a zero byte and `type ` in place of the name of a table: 19, a random number up to 2<sup>29</sup>
+that stays the same, its name, and its labels in their order. The labels that `CREATE TYPE` makes have the orders 65,536, 131,072 and so on, and one
+that is put between two others gets the middle. A label can get another name, so that a row has the old one with the same order. Then
+the one in the definition counts. Older versions of Poneglyph can't open a database with an enum.
+
+Version 20 is for tables with a foreign key to a `UNIQUE` constraint or index. It has all that version 18 has, and then an array for each foreign
+key with the positions of the columns that it refers to, which is empty if that is the primary key.
+Older versions of Poneglyph can't open a database with such a table.
 
 A definition with version 1 is from before there were sorted keys. It ends after the primary key. The keys of
 such a table hold values in the form of the first table above, where numerics have no zeros at the end. The

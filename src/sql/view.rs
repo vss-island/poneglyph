@@ -11,7 +11,7 @@ use sqlparser::ast;
 
 use super::addition::load_row;
 use super::catalog::{
-    Catalog, Column, DROPPED, Relation, Table, encode_row, stored_code, stored_type,
+    Catalog, Column, DROPPED, Relation, Table, encode_row, from_stored, to_stored,
 };
 use super::error::{SqlError, code};
 use super::plan::parse_view;
@@ -87,11 +87,11 @@ impl NewView {
         let mut values = vec![Value::Int(VIEW_VERSION), Value::Text(self.sql.clone())];
         values.push(Value::Int(self.columns.len() as i64));
         for column in &self.columns {
-            let ty = stored_code(column.ty).ok_or_else(|| {
+            let ty = to_stored(column.ty).ok_or_else(|| {
                 let what = format!("a view with a column of type {}", column.ty);
                 SqlError::unsupported(what).hint("Convert it, for example with ::text.")
             })?;
-            values.extend([Value::Text(column.name.clone()), Value::Int(ty)]);
+            values.extend([Value::Text(column.name.clone()), ty]);
         }
         values.push(Value::Int(self.reads.len() as i64));
         for read in &self.reads {
@@ -121,7 +121,7 @@ impl NewView {
         let mut columns = Vec::new();
         for _ in 0..int(next())? {
             let name = text(next())?;
-            columns.push(column(&name, stored_type(int(next())?)?));
+            columns.push(column(&name, from_stored(&next()?)?));
         }
         let mut reads = Vec::new();
         for _ in 0..int(next())? {

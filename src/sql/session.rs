@@ -6,6 +6,7 @@
 //! A session runs on the threads of the server's runtime. Waiting for a commit blocks none of them,
 //! so that thousands of clients can wait for the same disk sync at little cost.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -15,10 +16,12 @@ use tokio::task::block_in_place;
 
 use super::addition::load_row;
 use super::catalog::{
-    Catalog, Column, Edition, Limit, NewIndex, Pending, Reference, Relation, Table, encode_row,
+    Catalog, Column, Edition, Limit, NewIndex, Pending, Reference, Relation, Table, UniqueKind,
+    encode_row,
 };
 use super::change::{self, Found, MAX_WORK, OwnMark, OwnRow, OwnRows, Step, Version};
 use super::copy::CopyFormat;
+use super::enums::{self, type_exists};
 use super::error::{SqlError, code};
 use super::expr::Expr;
 use super::insert::{self, NewRow};
@@ -43,7 +46,7 @@ use crate::types::{
     CommitReceipt, Error, Redefined, Reject, RowKey, RowRange, Transaction, Unreferenced,
     Version as TableVersion, Versions, Write,
 };
-use cascade::{Events, Followed, Gone};
+use cascade::{Events, Followed, Gone, Target, gone_from_uniques};
 use copy::{Copy, InParts};
 use deferred::{Deferred, DeferredMark};
 use new_tables::next_view;
@@ -207,6 +210,8 @@ enum Source {
     View(String),
     /// The same for a user.
     User(String),
+    /// The same for a type.
+    Type(String),
     /// The last number of a new sequence.
     Numbers(String),
     /// Tables and indexes that are dropped or altered.
@@ -240,7 +245,7 @@ impl Source {
             | Self::Numbers(name)
             | Self::Unique { name, .. } => name,
             Self::Referred { by: (table, _), .. } => &table.name,
-            Self::Tables | Self::User(_) => "",
+            Self::Tables | Self::User(_) | Self::Type(_) => "",
         }
     }
 
@@ -253,6 +258,7 @@ impl Source {
             | Self::View(name)
             | Self::Numbers(name) => format!("\"{name}\""),
             Self::User(name) => format!("role \"{name}\""),
+            Self::Type(name) => format!("type \"{name}\""),
             Self::Tables => "a table".into(),
             Self::Unique { values, .. } => values.clone(),
             Self::Referred { row, .. } => row.clone(),
@@ -771,6 +777,26 @@ impl Session {
         Ok(())
     }
 
+    /// The types of parameters, with the labels that they have now.
+    pub fn newest_types<'a>(&self, types: &'a [Type]) -> Cow<'a, [Type]> {
+        if types.iter().all(|ty| ty.enumeration().is_none()) {
+            return types.into();
+        }
+        let types = types.iter().copied();
+        let catalog = self.catalog();
+        types.map(|ty| catalog.types.newest_of(ty)).collect()
+    }
+
+    /// Whether there are other tables or types than when a value of one of these types gave this error, because this node
+    /// hadn't heard of them.
+    pub fn has_newer_types(&self, types: &[Type], error: &SqlError) -> bool {
+        if types.iter().all(|ty| ty.enumeration().is_none()) || !self.may_be_old(error) {
+            return false;
+        }
+        let known = self.catalog().changes;
+        block_in_place(|| self.db.reload_catalog()).is_ok() && self.catalog().changes != known
+    }
+
     /// Prepares one statement. `types` are the parameter types that the client knows.
     pub fn prepare(
         &mut self,
@@ -930,10 +956,13 @@ impl Session {
                 // It is either gone, or there is another one with its name.
                 prepared.plan_again(&self.catalog())?;
                 return Err(match plan {
+                    // This was only the type that it knew.
+                    Plan::CreateTable { .. } if error.code == code::NO_SETTING => tables_changed(),
                     Plan::Drop(_)
                     | Plan::Truncate(_)
                     | Plan::Alter(_)
                     | Plan::User(_)
+                    | Plan::Type(_)
                     | Plan::CreateTable { .. }
                     | Plan::CreateTableAs(_)
                     | Plan::CreateView(_)
@@ -1185,6 +1214,10 @@ impl Session {
                 self.change_users(plan).await?;
                 Ok(Outcome::Done(plan.tag()))
             }
+            Plan::Type(plan) => {
+                self.change_types(plan).await?;
+                Ok(Outcome::Done(plan.tag()))
+            }
             Plan::Alter(alter) => {
                 let tag = match alter {
                     AlterPlan::Table { is_view: true, .. } => "ALTER VIEW",
@@ -1366,6 +1399,7 @@ impl Session {
             return Ok(false);
         }
         let mut table = table.clone();
+        open.own.catalog(&self.db).types.renew(&mut table.columns)?;
         let mut needs = Vec::new();
         for reference in references {
             let other = if reference.table == *name {
@@ -1375,7 +1409,16 @@ impl Session {
                 needs.extend(number);
                 other
             };
-            table.references.push(reference.resolve(&table, &other)?);
+            let new: Vec<_> = match reference.table == *name {
+                true => uniques
+                    .iter()
+                    .map(|unique| unique.columns.clone())
+                    .collect(),
+                false => Vec::new(),
+            };
+            table
+                .references
+                .push(reference.resolve(&table, &other, &new)?);
         }
         // Otherwise its constraints could end up at a table with this name that somebody else has just made.
         if !if_not_exists || !uniques.is_empty() || !sequences.is_empty() {
@@ -1397,8 +1440,7 @@ impl Session {
             let index = NewIndex {
                 table: table.name.clone(),
                 columns: unique.columns.clone(),
-                is_unique: true,
-                is_constraint: true,
+                unique: Some(UniqueKind::Constraint),
                 is_filled: true,
             };
             open.writes.must_be_new.insert(open.writes.len());
@@ -2057,6 +2099,7 @@ impl Session {
                 // Two clients have given the built-in user a password.
                 Source::User(name) if name == USER => tables_changed(),
                 Source::User(name) => user::user_exists(name),
+                Source::Type(name) => type_exists(name),
                 Source::Numbers(_) => tables_changed(),
                 Source::Unique {
                     values,
@@ -2107,10 +2150,10 @@ impl Session {
             false => e,
         });
         let is_change = |source: &Source| {
-            use Source::{Index, Sequence, Table, Tables, User, View};
+            use Source::{Index, Sequence, Table, Tables, Type, User, View};
             matches!(
                 source,
-                Table(_) | Index(_) | Sequence(_) | View(_) | User(_) | Tables
+                Table(_) | Index(_) | Sequence(_) | View(_) | User(_) | Type(_) | Tables
             )
         };
         if result.is_ok() {
@@ -2267,9 +2310,7 @@ impl Open {
                 (_, _, Some((_, index))) if index.unique.is_none() => {
                     numbers.insert(index.number);
                 }
-                (_, _, Some((table, index)))
-                    if index.unique.as_ref().is_some_and(|u| !u.is_constraint) =>
-                {
+                (_, _, Some((table, index))) if !index.is_constraint() => {
                     numbers.insert(index.number);
                     // Others would still write its entries otherwise.
                     renewed.push(table.clone());
@@ -2315,6 +2356,9 @@ impl Open {
             }
         }
         change.dropped = numbers;
+        if drop.cascade {
+            drop_lost_references(&catalog, &mut change)?;
+        }
         self.change_tables(db, &catalog, change)
     }
 
@@ -2355,6 +2399,9 @@ impl Open {
                 let is_same = |old: &Arc<Table>| *old.name == **name && old.encode() == *definition;
                 *number == unchecked.table || !old.is_some_and(is_same)
             });
+        }
+        if matches!(alter, AlterPlan::Table { cascade: true, .. }) {
+            drop_lost_references(&catalog, &mut change)?;
         }
         let is_first = self.implicit && self.writes.is_empty();
         let unchecked = (!unchecked.constraints.is_empty()).then_some(unchecked);
@@ -2440,6 +2487,7 @@ impl Open {
         }
         let catalog = before.after(&new, next_view()).map_err(ledger_error)?;
         check_views(before, &catalog, &new)?;
+        check_targets(&catalog)?;
         let mut pending = self.own.pending();
         let is_old = |number: &TableNumber| before.place_among_new(*number).is_none();
         let changes_old = new.dropped.iter().chain(new.redefined.keys()).any(is_old);
@@ -2551,6 +2599,16 @@ impl Open {
     /// Makes the commit depend on the rows that new values of foreign keys refer to.
     fn need_referred_rows(&mut self, db: &Database) -> Result<(), SqlError> {
         let catalog = self.own.catalog(db);
+        // The values that a `UNIQUE` constraint doesn't have any more.
+        let writes = self.writes.writes.iter().zip(self.sources.iter());
+        let freed = writes.filter_map(|(write, source)| match (source, write) {
+            (Source::Unique { .. }, Write::Update { key, steps, .. }) => {
+                let is_deletion = |number| self.writes.steps[number].is_deletion();
+                steps.iter().any(is_deletion).then_some(key)
+            }
+            _ => None,
+        });
+        let freed: HashSet<_> = freed.collect();
         let mut needed = BTreeMap::new();
         for (write, source) in self.writes.writes.iter().zip(self.sources.iter()) {
             let (Source::Row(table, _), Some(row)) = (source, new_row(write)) else {
@@ -2564,6 +2622,7 @@ impl Open {
                 let other = catalog.table(&reference.table);
                 // Then this table is gone as well.
                 let other = other.ok_or_else(|| SqlError::no_table(&reference.table))?;
+                let other = reference.target(other).ok_or_else(tables_changed)?;
                 let Some(key) = Table::referred(reference, other, &values) else {
                     continue;
                 };
@@ -2576,7 +2635,8 @@ impl Open {
                 }
                 let row = insert::describe_key(other, &row);
                 let by = (table.clone(), reference.name.clone());
-                if self.own.get(&key).is_some_and(|own| own.value.is_none()) {
+                let is_deleted = |key| self.own.get(key).is_some_and(|own| own.value.is_none());
+                if is_deleted(&key) || freed.contains(&key) {
                     return Err(row_missing(&row, &by));
                 }
                 needed.insert(key, Source::Referred { row, by });
@@ -2589,31 +2649,42 @@ impl Open {
         Ok(())
     }
 
+    /// Whether nothing has this key any more, after the transaction has changed what had it. `target` is as in
+    /// [`Reference::target`].
+    fn is_gone(&self, target: &Target, key: &RowKey) -> bool {
+        match target.to {
+            None => self.own.get(key).is_some_and(|own| own.value.is_none()),
+            Some(_) => self.holders.len_of(key) == 0,
+        }
+    }
+
     /// Makes sure that nothing refers to rows that a statement has deleted or moved. Each comes with the
-    /// values of its primary key. If a foreign key waits, they are noted for later.
+    /// values of its key. If a foreign key waits, they are noted for later.
     fn check_deleted(
         &mut self,
         db: &Database,
-        table: &Arc<Table>,
+        target: &Target,
         mut deleted: Vec<(RowKey, Vec<Value>)>,
         events: Events,
     ) -> Result<(), SqlError> {
         // Another row can have moved there.
-        deleted.retain(|(key, _)| self.own.get(key).is_some_and(|own| own.value.is_none()));
+        deleted.retain(|(key, _)| self.is_gone(target, key));
         if deleted.is_empty() {
             return Ok(());
         }
+        let Target { of, table, to } = target;
+        let is_about = |(_, reference): &(&Arc<Table>, &Reference)| reference.to == *to;
         let own_catalog = self.own.catalog(db);
         let keys = deleted.iter().map(|(_, values)| values.clone());
         let keys: Vec<_> = keys.collect();
         let mut has_waiting = false;
-        for (referrer, reference) in own_catalog.referrers(&table.name) {
+        for (referrer, reference) in own_catalog.referrers(&table.name).filter(is_about) {
             if self.deferred.waits(reference) {
                 has_waiting = true;
                 continue;
             }
             // The committed tables, which are looked at below, don't have a foreign key that the transaction has added.
-            if referrer.is_new || (table.is_new && self.own.has_altered(referrer)) {
+            if referrer.is_new || (of.is_new && self.own.has_altered(referrer)) {
                 let columns = (referrer, &*reference.columns);
                 if let Some(key) = select::find_referrer(db, columns, (table, &keys), &self.own)? {
                     let names = (&*referrer.name, &*reference.name);
@@ -2621,7 +2692,7 @@ impl Open {
                 }
             }
         }
-        if table.is_new {
+        if of.is_new {
             if has_waiting {
                 self.deferred.note_deleted(table.number, deleted, events);
             }
@@ -2631,11 +2702,11 @@ impl Open {
         }
         let mut catalog = db.catalog();
         let mut until = catalog.as_of;
-        if catalog.referrers(&table.name).next().is_some() {
+        if catalog.referrers(&table.name).any(|r| is_about(&r)) {
             // Whatever is made later refers to rows after this time, and the shard notices.
             (until, catalog) = db.time_and_catalog().map_err(read_error)?;
             let nothing = OwnRows::default();
-            for (referrer, reference) in catalog.referrers(&table.name) {
+            for (referrer, reference) in catalog.referrers(&table.name).filter(is_about) {
                 if self.deferred.waits(reference) {
                     has_waiting = true;
                     continue;
@@ -2945,7 +3016,7 @@ impl Open {
         steps: Vec<Option<Step>>,
     ) -> Result<(), SqlError> {
         let gone = self.write_changes(table, found, steps)?;
-        self.follow(db, vec![gone])
+        self.follow(db, gone)
     }
 
     /// The same without looking for rows that refer to these.
@@ -2954,7 +3025,7 @@ impl Open {
         table: &Arc<Table>,
         found: Vec<Found>,
         steps: Vec<Option<Step>>,
-    ) -> Result<Gone, SqlError> {
+    ) -> Result<Vec<Gone>, SqlError> {
         // A row that it has left alone could need the change by the time of the commit.
         let mut looked_at = self.own.take_looked_at();
         let mut number = self.next_step();
@@ -2966,6 +3037,7 @@ impl Open {
         let steps: Vec<_> = steps.collect();
         let (mut moved, mut deleted) = (Vec::new(), Vec::new());
         let (mut keys, mut moved_keys) = (Vec::new(), Vec::new());
+        let mut of_uniques = gone_from_uniques(table, &found);
         for Found {
             old,
             new,
@@ -3021,12 +3093,15 @@ impl Open {
             let (key, value) = (table.row_key(&new), encode_row(&new));
             self.insert_row(key, value, Source::Row(table.clone(), new.into()))?;
         }
-        Ok(Gone {
-            table: table.clone(),
+        let of_key = Gone {
+            target: Target::key_of(table),
             keys,
             deleted,
             moved: moved_keys,
-        })
+        };
+        of_uniques.insert(0, of_key);
+        of_uniques.retain(|gone| !gone.keys.is_empty());
+        Ok(of_uniques)
     }
 
     /// Adds a row that must not exist yet.
@@ -3269,6 +3344,46 @@ fn row_missing(row: &str, (table, name): &(Arc<Table>, String)) -> SqlError {
     SqlError::new(code::REFERENCE, message)
 }
 
+/// Refuses to drop a `UNIQUE` constraint that a foreign key refers to.
+fn check_targets(catalog: &Catalog) -> Result<(), SqlError> {
+    for table in catalog.all_tables() {
+        for reference in table.references.iter().filter(|r| r.to.is_some()) {
+            let Some(other) = catalog.table(&reference.table) else {
+                continue;
+            };
+            if reference.target(other).is_none() {
+                let message = format!(
+                    "cannot drop a unique constraint of table {} because other objects depend on it",
+                    other.name
+                );
+                return Err(SqlError::new(code::NEEDED, message).hint(format!(
+                    "Drop the constraint {} on table {} first, or use CASCADE.",
+                    reference.name, table.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// With `CASCADE`, foreign keys to a `UNIQUE` constraint are dropped together with it.
+fn drop_lost_references(before: &Catalog, change: &mut Pending) -> Result<(), SqlError> {
+    let catalog = before.after(change, next_view()).map_err(ledger_error)?;
+    for table in catalog.all_tables() {
+        let is_left = |reference: &Reference| {
+            let other = catalog.table(&reference.table);
+            other.is_none_or(|other| reference.target(other).is_some())
+        };
+        if !table.references.iter().all(is_left) {
+            let mut table = Table::clone(table);
+            table.references.retain(is_left);
+            let new = (table.name.as_str().into(), table.encode());
+            change.redefined.insert(table.number, new);
+        }
+    }
+    Ok(())
+}
+
 fn row_changed(row: &str) -> SqlError {
     let message = format!("another transaction has changed {row}");
     SqlError::new(code::SERIALIZATION, message)
@@ -3302,6 +3417,7 @@ mod deferred;
 mod new_tables;
 mod prepare;
 mod truncate;
+mod types;
 mod unique;
 mod users;
 mod views;

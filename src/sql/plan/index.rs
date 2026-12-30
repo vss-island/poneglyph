@@ -7,7 +7,7 @@ use super::check::constraint_name;
 use super::create_table::check_name;
 use super::{NewUnique, Plan};
 use crate::sql::bind::{name_of, split_name};
-use crate::sql::catalog::{NewIndex, Table};
+use crate::sql::catalog::{NewIndex, Table, UniqueKind};
 use crate::sql::error::{SqlError, code};
 use crate::sql::sequence::NewSequence;
 use crate::sql::value::Type;
@@ -173,6 +173,7 @@ impl IndexPlan {
             name: self.table.clone(),
             is_view: false,
             if_exists: false,
+            cascade: false,
             changes: vec![TableChange::AddUniqueIndex(self.clone())],
         }
     }
@@ -206,8 +207,7 @@ impl IndexPlan {
         let index = NewIndex {
             table: table.name.clone(),
             columns,
-            is_unique: self.is_unique,
-            is_constraint: false,
+            unique: self.is_unique.then_some(UniqueKind::Index),
             is_filled: true,
         };
         let name = match &self.name {
