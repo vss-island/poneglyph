@@ -9,6 +9,7 @@ use sqlparser::tokenizer::{Token, TokenWithSpan};
 use super::create_table::{check_column_count, check_name, plan_create_table};
 use super::parse::parse;
 use super::query::{Untyped, plan_query};
+use super::with::Tables;
 use super::with_changes::has_changes;
 use super::{Plan, Relation, Select, plan};
 use crate::sql::bind::name_of;
