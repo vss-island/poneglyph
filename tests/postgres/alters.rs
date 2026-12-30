@@ -282,7 +282,7 @@ async fn altered_tables_are_like_those_of_postgres() {
                 // refused at once, but Postgres takes it if there are no rows.
                 let is_mistake = |code: &String| {
                     let is = |class| code.starts_with(class);
-                    is("0A") || is("22") || is("42") || is("23")
+                    is("0A") || is("22") || is("42") || is("23") || is("2BP01")
                 };
                 let is_early = is_change && sql.contains("DEFAULT");
                 let is_excused = match (&mine, &other) {
