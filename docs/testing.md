@@ -9,9 +9,9 @@ setups and with things going wrong.
 | Runs scripts of SQL with known answers, and compares them with other databases | Nearly 10,000 statements in the same format, sqllogictest, each in five setups. The expected answers are those of a real Postgres |
 | Cuts the power at any moment | Simulated machines stop inside random disk operations, and lose or damage what wasn't synced. Real processes are killed too |
 | Makes reads and writes fail | Reads, writes and syncs fail, and the disk fills up, also shortly before a crash |
-| Opens damaged files | Files are damaged, cut, swapped and extended. The database may refuse them, but must not give wrong answers |
+| Opens damaged files | Files are damaged, cut, swapped and extended. The database may refuse them, but must not give wrong answers. Only a damaged last frame of a log is dropped, because it looks like a write that a crash cut short |
 | Sends random and broken input | Random queries that must agree with a model, with each other and with Postgres, and broken SQL and messages |
-| Measures what the tests reach, and puts in bugs to see whether they notice | The same every night, with `cargo llvm-cov` and `cargo mutants` |
+| Measures what the tests reach, and puts in bugs to see whether they notice | Every night, `cargo llvm-cov` measures the lines that they reach, and `cargo mutants` puts in bugs, in another small part of the code each time |
 
 Poneglyph also runs on several machines, which SQLite doesn't. So a simulated network loses, repeats and reorders messages while
 machines crash, and real clusters lose nodes while clients make payments.
