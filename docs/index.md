@@ -62,10 +62,10 @@ details, and says what is still missing.
 
 - **You need every feature of Postgres.** There are no triggers or stored functions.
   What isn't supported is always an error and never ignored.
-- **You have few clients on one machine.** With a single client, Postgres makes 1.4 to 3.4 times as many payments per second. With 32
-  clients, Poneglyph makes about 10% more if all payments stay on one shard, and 10% to 30% fewer if they go across shards. With
-  128 clients it makes up to 60% more. If most payments change the same few accounts, it makes 1.7 to 8 times as many with 32
-  clients or more. For batches of 100 payments, Postgres is about 40% faster with one client, 30% with 32 and 10% with 128.
+- **You have few clients on one machine.** With a single client, Postgres makes 1.1 to 2.1 times as many payments per second. With 32
+  clients, Poneglyph makes about 10% more if all payments stay on one shard, and up to 25% fewer if most go across shards. With
+  128 clients it makes 10% to 50% more. If most payments change the same few accounts, it makes 2 to 8 times as many with 32
+  clients or more. For batches of 100 payments, Postgres is about 30% faster with up to 32 clients, and as fast with 128.
 - **You read much more than you write.** Postgres finds rows by an index about 1.4 times as fast with one client, and up to three times
   with 32. By the primary key it is up to 25% faster with few clients, and almost twice as fast with 32. A
   query that reads a whole table takes about as long in both if it is alone, but Poneglyph needs all CPUs for that.

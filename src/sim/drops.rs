@@ -681,6 +681,7 @@ fn a_changed_table_changes_on_all_shards_and_takes_no_more_old_rows() {
         }
         for i in 0..shards {
             // The log alone must lead to the same.
+            c.shards[i].write_rest().unwrap();
             c.shards[i].maintain().unwrap();
             let (state, position) =
                 State::open(Box::new(MemDirectory::default()), &c.identity(i), c.memory).unwrap();

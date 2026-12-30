@@ -13,27 +13,27 @@ Transfers per second, Postgres / **Poneglyph**. The last column is the time that
 
 | Workload | 1 client | 32 clients | 128 clients | 99%, 128 clients |
 | --- | ---: | ---: | ---: | ---: |
-| `one-shard` | 6,400 / **4,500** | 24,600 / **27,400** | 23,400 / **38,200** | 17.39 ms / **9.26 ms** |
-| `across-10` | 6,100 / **3,300** | 25,700 / **22,900** | 24,500 / **33,500** | 16.03 ms / **12.45 ms** |
-| `across-50` | 5,600 / **2,100** | 24,900 / **19,600** | 23,900 / **28,400** | 16.48 ms / **13.58 ms** |
-| `across-100` | 6,100 / **1,800** | 24,200 / **16,600** | 23,000 / **24,700** | 17.34 ms / **11.18 ms** |
-| `random-ids` | 6,100 / **1,800** | 24,600 / **17,400** | 23,100 / **22,900** | 17.23 ms / **10.93 ms** |
-| `busy-one-shard` | 6,400 / **4,200** | 8,800 / **27,100** | 4,600 / **35,300** | 195.35 ms / **9.64 ms** |
-| `busy-random-ids` | 6,000 / **1,800** | 9,500 / **15,800** | 5,400 / **24,200** | 159.74 ms / **11.21 ms** |
-| `batch-random-ids` | 35,500 / **24,900** | 81,300 / **62,800** | 62,200 / **57,300** | 1012.20 ms / **338.00 ms** |
+| `one-shard` | 6,800 / **5,800** | 27,800 / **30,600** | 26,000 / **39,300** | 15.95 ms / **9.59 ms** |
+| `across-10` | 7,700 / **5,000** | 25,800 / **30,000** | 24,900 / **32,400** | 17.48 ms / **13.86 ms** |
+| `across-50` | 6,700 / **4,200** | 24,600 / **22,100** | 23,100 / **29,400** | 18.09 ms / **12.13 ms** |
+| `across-100` | 6,300 / **2,900** | 26,200 / **19,400** | 23,500 / **25,500** | 17.06 ms / **10.93 ms** |
+| `random-ids` | 5,500 / **3,000** | 23,300 / **18,500** | 19,400 / **22,600** | 20.75 ms / **11.03 ms** |
+| `busy-one-shard` | 6,000 / **5,400** | 8,100 / **30,000** | 4,700 / **39,200** | 168.94 ms / **9.00 ms** |
+| `busy-random-ids` | 5,800 / **2,800** | 8,900 / **17,900** | 4,800 / **22,400** | 192.30 ms / **12.31 ms** |
+| `batch-random-ids` | 33,500 / **26,300** | 89,200 / **65,300** | 62,100 / **66,800** | 1017.65 ms / **298.53 ms** |
 
 Measured on 2026-12-30 on a cloud machine with 4 CPUs (Xeon, 2.3 GHz), 16 GB and ext4, with 4 shards and
 100,000 accounts, in one run of two seconds for each. Repeated runs
 differed by up to about 30%, so smaller differences mean nothing.
 
-- **With a few busy accounts and many clients, Poneglyph is 1.7 to 8 times as fast,** because it doesn't matter to it
+- **With a few busy accounts and many clients, Poneglyph is 2 to 8 times as fast,** because it doesn't matter to it
   that they are busy. A shard can add to a balance for many undecided transfers at once, if there is enough for all of
   them, and sync the disk once. In Postgres, each of them waits until the one before is on disk.
-- **With 128 clients it is about 60% faster if a transfer stays on one shard,** and up to 40% if it doesn't always. With 32
-  clients it is about 10% faster on one shard, and 10% to 30% slower across shards.
-- **With one client Postgres is faster:** about 1.4 times if all transfers stay on one shard, and more than three times if
-  none does. One across shards goes from thread to thread and syncs the disk twice in a row.
-- **Large batches** of 100 transfers are 10% to 30% slower than in Postgres.
+- **With 128 clients it is about 50% faster if a transfer stays on one shard,** and 10% to 30% if it doesn't always. With 32
+  clients it is about 10% faster on one shard, and up to 25% slower if most transfers go across shards.
+- **With one client Postgres is faster:** 10% to 20% if all transfers stay on one shard, and about twice as fast if
+  none does. One across shards syncs the disk twice in a row.
+- **Large batches** of 100 transfers are 20% to 30% slower than in Postgres with up to 32 clients, and as fast with 128.
 - **The disk of this machine syncs in about 0.04 ms,** or 0.08 ms if the file grows, because it doesn't wait for a real device. On a disk
   that takes longer, transfers across shards lose more time against Postgres with few clients.
 
@@ -87,9 +87,21 @@ and five for the `UPDATE`, which had no 128 clients:
 | `random-ids` | 1,500 / 5,200 / 15,600 / 21,300 | 2,000 / 6,300 / 16,800 / 22,300 |
 | `UPDATE … WHERE id = $1` | 5,600 / 13,700 / 39,900 | 7,500 / 18,500 / 43,800 |
 
-The tables above are from before this change.
+### Across shards on one thread
 
-The numbers in the following sections, up to the workloads, are older than that, except for those while somebody reads.
+If a client's thread may wait for the disk, it now does what all shards of a transaction have to do, one after another, unless one
+of them is busy. Before, each step woke up the thread of another shard. And that a participant has made its part is no longer
+written on its own, but with whatever the shard writes next. With 1 / 4 / 32 / 128 clients, by turns, as the middle one of three
+runs of 3 seconds:
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| `random-ids` | 2,000 / 6,800 / 18,000 / 25,200 | 3,100 / 7,700 / 19,100 / 24,300 |
+
+With one client, a transfer takes 0.15 ms of CPU time instead of 0.35 ms.
+
+The first table is from after this change, all others are older. The oldest are those in the following sections up to the workloads,
+except for those while somebody reads.
 
 ### Totals that may not be there yet
 
