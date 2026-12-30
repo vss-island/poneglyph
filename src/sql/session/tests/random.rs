@@ -286,8 +286,16 @@ fn an_index_alone_gives_the_same_as_the_rows() {
     let scale = number("PONEGLYPH_TEST_SCALE").max(1);
     let first = number("PONEGLYPH_TEST_SEED");
     let columns = "p int, id uuid, a int, b text, c boolean, d date, e timestamptz, f bigint, g numeric, \
-                   PRIMARY KEY (p, id)";
-    let indexes = ["(a)", "(b, a)", "(c, d, e)", "(p, f, b)", "(d, g)"];
+                   i timestamp, j time, k bytea, l double precision, PRIMARY KEY (p, id)";
+    let indexes = [
+        "(a)",
+        "(b, a)",
+        "(c, d, e)",
+        "(p, f, b)",
+        "(d, g)",
+        "(i, j, k)",
+        "(a, l)",
+    ];
     for seed in first..first + 12 * scale {
         let mut generator = Generator(Rng(seed));
         let mut client = Client::new();
@@ -364,13 +372,31 @@ impl Generator {
                 .pick(&["-9223372036854775808", "-1", "0", "9223372036854775807"])
                 .into(),
             "g" => self.pick(&["1", "1.0", "1.50", "-0.001"]).into(),
+            "i" => self
+                .pick(&["'2024-02-29 12:00:00.000001'", "'1969-12-31 23:59:59'"])
+                .into(),
+            "j" => self
+                .pick(&["'00:00'", "'23:59:59.999999'", "'24:00'"])
+                .into(),
+            "k" => match self.below(6) {
+                0 => format!("'\\x{}'", "00ff".repeat(20)),
+                _ => self
+                    .pick(&[r"'\x'", r"'\x00'", r"'\x0000ff'", r"'\xff00'", r"'\xc3'"])
+                    .into(),
+            },
+            // The two zeros are equal, but don't look the same.
+            "l" => self
+                .pick(&["'0'", "'-0'", "1.5", "'-Infinity'", "'NaN'"])
+                .into(),
             "h" => self.below(7).to_string(),
             _ => unreachable!(),
         }
     }
 
     fn change_of_all_types(&mut self) -> String {
-        const ALL: [&str; 9] = ["p", "id", "a", "b", "c", "d", "e", "f", "g"];
+        const ALL: [&str; 13] = [
+            "p", "id", "a", "b", "c", "d", "e", "f", "g", "i", "j", "k", "l",
+        ];
         let key = format!(
             "p = {} AND id >= {}",
             self.value_for("p"),
@@ -399,15 +425,17 @@ impl Generator {
 
     /// Most of these need no more than an index has.
     fn search_by_index(&mut self, has_new_column: bool) -> String {
-        let indexes: [&[&str]; 6] = [
+        let indexes: [&[&str]; 8] = [
             &["a"],
             &["b", "a"],
             &["c", "d", "e"],
             &["p", "f", "b"],
             &["d", "g"],
+            &["i", "j", "k"],
+            &["a", "l"],
             &["h", "a"],
         ];
-        let index = indexes[self.below(5 + u64::from(has_new_column)) as usize];
+        let index = indexes[self.below(7 + u64::from(has_new_column)) as usize];
         let equal = 1 + self.below(index.len() as u64) as usize;
         let mut conditions = Vec::new();
         for (i, column) in index[..equal].iter().enumerate() {

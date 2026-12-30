@@ -944,9 +944,8 @@ fn no_select_sees_half_a_payment() {
                     match paid {
                         Ok(_) => _ = done.fetch_add(1, SeqCst),
                         Err(code) => {
-                            _ = client
-                                .run("ROLLBACK")
-                                .map_err(|_| assert_eq!(code, "40001"))
+                            assert_eq!(code, "40001");
+                            client.ok("ROLLBACK");
                         }
                     }
                 }

@@ -6,6 +6,7 @@
 
 use std::collections::VecDeque;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex, PoisonError, Weak};
 
@@ -31,12 +32,33 @@ fn memory() -> Option<usize> {
     let machine = fs::read_to_string("/proc/meminfo").ok()?;
     let line = machine.lines().find_map(|l| l.strip_prefix("MemTotal:"))?;
     let kilobytes: usize = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
-    // A container can have less.
-    let container = ["memory.max", "memory/memory.limit_in_bytes"]
-        .iter()
-        .filter_map(|name| fs::read_to_string(format!("/sys/fs/cgroup/{name}")).ok())
-        .find_map(|text| text.trim().parse().ok());
-    Some((kilobytes << 10).min(container.unwrap_or(usize::MAX)))
+    let own = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let limits = limit_files(&own).into_iter();
+    let limits = limits.filter_map(|file| fs::read_to_string(file).ok()?.trim().parse().ok());
+    Some(limits.fold(kilobytes << 10, usize::min))
+}
+
+/// The files that can have a lower limit for a container or a service. `own` is what Linux says about the groups of this
+/// process. The limits of all groups around its own hold too.
+fn limit_files(own: &str) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for line in own.lines() {
+        let mut parts = line.splitn(3, ':').skip(1);
+        let (Some(kinds), Some(group)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let (root, name) = match kinds {
+            "" => ("/sys/fs/cgroup", "memory.max"),
+            _ if kinds.split(',').any(|kind| kind == "memory") => {
+                ("/sys/fs/cgroup/memory", "memory.limit_in_bytes")
+            }
+            _ => continue,
+        };
+        // A container may not see its own group, but then its limit is at the root.
+        let groups = Path::new(group.trim_start_matches('/')).ancestors();
+        files.extend(groups.map(|group| Path::new(root).join(group).join(name)));
+    }
+    files
 }
 
 pub(super) struct Cache {
@@ -105,4 +127,29 @@ impl Drop for Counted {
     fn drop(&mut self) {
         self.cache.used.fetch_sub(self.len, Relaxed);
     }
+}
+
+#[test]
+fn limits_of_all_groups_count() {
+    let files = |own| {
+        let files = limit_files(own).into_iter();
+        files.map(|f| f.display().to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        files("0::/system.slice/db.service\n"),
+        [
+            "/sys/fs/cgroup/system.slice/db.service/memory.max",
+            "/sys/fs/cgroup/system.slice/memory.max",
+            "/sys/fs/cgroup/memory.max",
+        ]
+    );
+    assert_eq!(files("0::/\n"), ["/sys/fs/cgroup/memory.max"]);
+    assert_eq!(
+        files("9:cpu:/a\n4:hugetlb,memory:/a\n"),
+        [
+            "/sys/fs/cgroup/memory/a/memory.limit_in_bytes",
+            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+        ]
+    );
+    assert!(files("").is_empty());
 }

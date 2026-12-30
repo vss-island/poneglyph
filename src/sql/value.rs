@@ -764,13 +764,16 @@ impl Value {
         }
     }
 
-    /// Whether [`Self::load_sorted`] can give back the values of a type as they were. Numerics lose the zeros at their end.
+    /// Whether [`Self::load_sorted`] can give back the values of a type as they were. Numerics lose the zeros at their
+    /// end, and floating point numbers the sign of a zero.
     pub(crate) fn is_whole_in_keys(ty: Type) -> bool {
-        use Type::{Bool, Date, Int2, Int4, Int8, Text, Timestamptz, Uuid};
-        matches!(
-            ty,
-            Bool | Int2 | Int4 | Int8 | Text | Uuid | Timestamptz | Date
-        )
+        match ty {
+            Type::Bool | Type::Int2 | Type::Int4 | Type::Int8 | Type::Text | Type::Uuid => true,
+            Type::Timestamptz | Type::Date | Type::Timestamp | Type::Time | Type::Bytea => true,
+            Type::Numeric | Type::Real | Type::Double => false,
+            // No column of a table has these.
+            Type::Oid | Type::Named(_) | Type::Array(_) | Type::Vector(_) | Type::Json => false,
+        }
     }
 
     /// Takes one value off the front of `input` that [`Self::store_sorted`] has put there.
@@ -785,22 +788,12 @@ impl Value {
             Type::Bool => Self::Bool(take::<1>(input)? != [0]),
             Type::Int2 | Type::Int4 | Type::Int8 => Self::Int(int(input)?),
             Type::Timestamptz => Self::Timestamptz(int(input)?),
+            Type::Timestamp => Self::Timestamp(int(input)?),
+            Type::Time => Self::Time(int(input)?),
             Type::Date => Self::Date((u32::from_be_bytes(take(input)?) ^ 1 << 31) as i32),
             Type::Uuid => Self::Uuid(Uuid::from_bytes(take(input)?)),
-            Type::Text => {
-                let mut text = Vec::new();
-                loop {
-                    let end = input.iter().position(|b| *b == 0)?;
-                    text.extend(&input[..end]);
-                    let after = *input.get(end + 1)?;
-                    *input = &input[end + 2..];
-                    if after == 0 {
-                        break;
-                    }
-                    text.push(0);
-                }
-                Self::Text(String::from_utf8(text).ok()?)
-            }
+            Type::Text => Self::Text(String::from_utf8(load_sorted_bytes(input)?).ok()?),
+            Type::Bytea => Self::Bytea(load_sorted_bytes(input)?),
             _ => return None,
         })
     }
@@ -1136,6 +1129,21 @@ fn store_sorted_bytes(bytes: &[u8], out: &mut Vec<u8>) {
         }
     }
     out.extend([0, 0]);
+}
+
+/// Takes the bytes off the front of `input` that [`store_sorted_bytes`] has put there.
+fn load_sorted_bytes(input: &mut &[u8]) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    loop {
+        let end = input.iter().position(|b| *b == 0)?;
+        bytes.extend(&input[..end]);
+        let after = *input.get(end + 1)?;
+        *input = &input[end + 2..];
+        if after == 0 {
+            return Some(bytes);
+        }
+        bytes.push(0);
+    }
 }
 
 /// Reads `\x0aff`, or the older form with escapes.
