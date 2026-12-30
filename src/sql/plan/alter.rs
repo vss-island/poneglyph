@@ -783,7 +783,9 @@ impl<'a> Draft<'a> {
     ) -> Result<(), SqlError> {
         let index = self.column(name)?;
         let column = &self.table.columns[index];
-        let problem = if !column.not_null {
+        // The rows of an older table may still have nulls, which can take the NOT NULL away again.
+        let is_known = column.never_null() || self.table.is_new && column.not_null;
+        let problem = if !is_known {
             "must be declared NOT NULL before identity can be added"
         } else if column.identity().is_some() {
             "is already an identity column"

@@ -816,7 +816,10 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
         (Function::Abs(_), [Value::Numeric(n)]) => Value::Numeric(n.abs()),
         (Function::Lower, [Value::Text(text)]) => Value::Text(text.to_lowercase()),
         (Function::Upper, [Value::Text(text)]) => Value::Text(text.to_uppercase()),
-        (Function::QuoteIdent, [Value::Text(text)]) => Value::Text(super::system::quoted(text)),
+        (Function::QuoteIdent, [Value::Text(text)]) => {
+            check_text_len(text.len() + text.matches('"').count() + 2)?;
+            Value::Text(super::system::quoted(text))
+        }
         (Function::Length, [Value::Text(text)]) => Value::Int(text.chars().count() as i64),
         (Function::Concat, [Value::Text(a), Value::Text(b)]) => {
             check_text_len(a.len() + b.len())?;

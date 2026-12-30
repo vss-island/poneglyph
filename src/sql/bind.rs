@@ -69,10 +69,13 @@ pub(crate) struct ListPlan {
 }
 
 impl Aggregate {
+    /// Whether one can stand for the other.
     fn is_identical(&self, other: &Self) -> bool {
         let (mut a, mut b) = (self.clone(), other.clone());
         // Equal ones have equally many expressions.
-        self == other && a.exprs().zip(b.exprs()).all(|(a, b)| a.is_identical(b))
+        self == other
+            && a.exprs().zip(b.exprs()).all(|(a, b)| a.is_identical(b))
+            && !self.all_exprs().any(|e| e.has(Expr::is_random))
     }
 
     /// Every expression that it computes for a row, to look at.

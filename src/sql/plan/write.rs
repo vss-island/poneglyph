@@ -122,8 +122,12 @@ pub(super) fn plan_insert(
                     continue;
                 }
                 check_chosen(*index)?;
+                let before = binder.subqueries.len();
                 let value = bind_new_value(&mut binder, value, &table.columns[*index])?;
-                if !is_ignored(*index) {
+                if is_ignored(*index) {
+                    // Nor do its subqueries run.
+                    binder.subqueries.truncate(before);
+                } else {
                     row[*index] = value;
                 }
             }

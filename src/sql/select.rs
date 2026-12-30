@@ -138,6 +138,11 @@ async fn run_quickly(
     if !select.subqueries.is_empty() || !select.with.is_empty() || makes_lists(select) {
         return Ok(Quick::NotTried);
     }
+    // If this gave up after it has worked these out, they would be worked out again.
+    let mut bounds = select.limit.iter().chain(&select.offset);
+    if bounds.any(|e| e.has(Expr::is_random)) {
+        return Ok(Quick::NotTried);
+    }
     if own.len() > MAX_QUICK_ROWS || own.bytes() > MAX_QUICK_BYTES {
         return Ok(Quick::NotTried);
     }
