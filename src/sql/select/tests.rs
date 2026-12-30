@@ -1080,6 +1080,244 @@ fn a_row_that_is_looked_up_by_its_key_is_the_same() {
     assert!(by_key::look(&db, &old, &params, &now, &own).is_none());
 }
 
+/// The same for rows with a value in an index.
+#[test]
+fn rows_that_are_looked_up_by_an_index_are_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::create(dir.path(), 3).unwrap());
+    let mut connection = db.connect().unwrap();
+    let sql = "CREATE TABLE t (id int PRIMARY KEY, a int, b int, s text, n numeric); \
+        CREATE INDEX t_ab ON t (a, b); CREATE INDEX t_s ON t (s); CREATE INDEX t_n ON t (n); \
+        INSERT INTO t SELECT i, nullif(i % 7, 0), nullif(i % 5, 1), \
+            CASE WHEN i < 5 THEN repeat('x', 100) ELSE 'y' || i % 50 END, i % 3 \
+            FROM generate_series(1, 300) i; \
+        CREATE TABLE p (a int, b int, c int, PRIMARY KEY (a, b)); CREATE INDEX p_c ON p (c, a); \
+        INSERT INTO p SELECT i % 4, i, i % 6 FROM generate_series(1, 200) i; \
+        INSERT INTO t SELECT i, 100, i, 'z', 0 FROM generate_series(1001, 1100) i; \
+        INSERT INTO t SELECT i, 101, i, 'z', 0 FROM generate_series(2001, 2101) i";
+    connection.run(sql).unwrap();
+    let own = OwnRows::default();
+    let params = [Value::Int(3), Value::Text("y7".into()), Value::Null];
+    let now = Value::Timestamptz(5);
+    // The indexes are made in the background.
+    let query = select("SELECT n FROM t WHERE n = 1", &db.catalog());
+    let started = std::time::Instant::now();
+    while fetch_now(&db, &Arc::new(query.clone()), &own)
+        .iter()
+        .any(|part| part.lacks_index)
+    {
+        assert!(started.elapsed().as_secs() < 30);
+    }
+    let is_direct = |sql: &str, patience: u128| {
+        let query = select(sql, &db.catalog());
+        let rows = run_in_general(&db, &query, &params, &now, None, &own);
+        let rows = rows.map(|output| output.rows);
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(mut found) = by_key::look(&db, &query, &params, &now, &own) {
+                let mut rows = rows.unwrap();
+                if query.order.is_empty() {
+                    let sort = |rows: &mut Vec<Vec<Value>>| {
+                        rows.sort_by_key(|row| format!("{row:?}"));
+                    };
+                    if query.limit.is_some() {
+                        // Any of all that fit will do.
+                        assert_eq!(found.len(), rows.len(), "{sql}");
+                        let mut all = query.clone();
+                        all.limit = None;
+                        let all = run_in_general(&db, &all, &params, &now, None, &own);
+                        let mut all = all.unwrap().rows;
+                        for row in found {
+                            let place = all.iter().position(|other| *other == row);
+                            all.swap_remove(place.unwrap_or_else(|| panic!("{sql}: {row:?}")));
+                        }
+                        return true;
+                    }
+                    sort(&mut found);
+                    sort(&mut rows);
+                }
+                assert_eq!(found, rows, "{sql}");
+                return true;
+            }
+            if start.elapsed().as_millis() > patience {
+                return false;
+            }
+        }
+    };
+    for (rest, want) in [
+        ("* FROM t WHERE a = 3", true),
+        ("* FROM t WHERE a = $1 AND b = 2", true),
+        ("id FROM t WHERE a = 3 AND b = 2", true),
+        ("id, a FROM t WHERE a = 3", true),
+        ("n FROM t WHERE s = $2", true),
+        ("n FROM t WHERE s = $3", false),
+        ("id FROM t WHERE s = repeat('x', 100)", false),
+        ("id FROM t WHERE n = 1", false),
+        ("id FROM t WHERE b = 2", false),
+        ("id FROM t WHERE a = 77", true),
+        ("id FROM t WHERE a = 100", true),
+        ("id FROM t WHERE a = 101", false), // One too many.
+        ("id FROM t WHERE a = 101 LIMIT 5", true),
+        ("id FROM t WHERE a = 101 ORDER BY b DESC LIMIT 5", true),
+        ("id FROM t WHERE a = 101 ORDER BY b DESC", false),
+        (
+            "id FROM t WHERE a = 3 AND b = 2 ORDER BY id DESC LIMIT 4",
+            true,
+        ),
+        ("id, n FROM t WHERE s = 'y7' ORDER BY id LIMIT 4", true),
+        ("id, b FROM t WHERE a = 3 ORDER BY b, id", true),
+        (
+            "id, b FROM t WHERE a = 3 ORDER BY b DESC, id DESC, n LIMIT 9",
+            true,
+        ),
+        (
+            "id, b FROM t WHERE a = 3 ORDER BY b DESC NULLS LAST, id",
+            false,
+        ),
+        ("id, b FROM t WHERE a = 3 ORDER BY b, id DESC", false),
+        ("id, b FROM t WHERE a = 3 ORDER BY id", false),
+        ("id, b FROM t WHERE a = 3 ORDER BY a, b, a, id", true),
+        ("id FROM t WHERE a = 3 AND b = 2 AND n > 1", true),
+        (
+            "id FROM t WHERE a = 3 AND b = 2 AND n > 1 ORDER BY id LIMIT 2",
+            true,
+        ),
+        ("id FROM t WHERE a = 3 AND b > 2", false),
+        ("id FROM t WHERE a = 3 AND a = 4", false),
+        ("id FROM t WHERE a = 3 AND b = 2 AND a = 4", true),
+        ("id + 1, n FROM t WHERE a = 3", true),
+        ("1 / (id - 3) FROM t WHERE a = 3", false),
+        ("DISTINCT ON (a) id FROM t WHERE a = 3 ORDER BY a, b", false),
+        ("DISTINCT b FROM t WHERE a = 3", false),
+        ("count(*) FROM t WHERE a = 3", false),
+        ("id FROM t WHERE a = 3 OFFSET 1", false),
+        ("* FROM p WHERE c = 2", true),
+        ("* FROM p WHERE c = 2 AND a = 0", true),
+        ("* FROM p WHERE c = 2 AND a = 0 AND b = 8", true),
+        ("* FROM p WHERE c = 2 ORDER BY a DESC, b DESC LIMIT 7", true),
+        ("b FROM p WHERE c = 2 AND a = 0 ORDER BY b LIMIT 7", true),
+    ] {
+        let patience = if want { 5_000 } else { 100 };
+        assert_eq!(
+            is_direct(&format!("SELECT {rest}"), patience),
+            want,
+            "{rest}"
+        );
+    }
+
+    let mut seed = 7_u64;
+    let mut below = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let mut direct = 0;
+    for _ in 0..3_000 {
+        let mut one = |of: &[&str]| of[below(of.len() as u64) as usize].to_string();
+        let output = one(&[
+            "*",
+            "id",
+            "b, id",
+            "s, a",
+            "id * 2, b",
+            "a, b, id, n",
+            "b, b",
+        ]);
+        let first = one(&[
+            "a = 0",
+            "a = 1",
+            "a = 5",
+            "a = 6",
+            "s = 'y3'",
+            "s = 'y49'",
+            "id = 9",
+        ]);
+        let more = one(&[
+            "",
+            "",
+            " AND b = 0",
+            " AND b = 3",
+            " AND n = 1",
+            " AND id > 99",
+        ]);
+        let by = one(&["b", "id", "b, id", "a, b, id", "n, id", "s, id", "id, b"]);
+        let descending = one(&["", " DESC"]);
+        // Only complete orders, or else ties could be in any order.
+        let order = match by.contains("id") {
+            true => format!(" ORDER BY {}", by.replace(", ", &format!("{descending}, "))),
+            false => String::new(),
+        };
+        let order = if order.is_empty() {
+            order
+        } else {
+            order + &descending
+        };
+        let limit = one(&["", " LIMIT 1", " LIMIT 3", " LIMIT 20"]);
+        let sql = format!("SELECT {output} FROM t WHERE {first}{more}{order}{limit}");
+        direct += usize::from(is_direct(&sql, 0));
+    }
+    assert!(direct > 1_000, "{direct}");
+
+    // What the transaction has changed itself isn't in the index.
+    let sql = "SELECT id FROM t WHERE a = 3";
+    let before = connection.run(sql).unwrap().count;
+    let change = "BEGIN; UPDATE t SET a = 3 WHERE id = 1; DELETE FROM t WHERE id IN (3, 10)";
+    connection.run(change).unwrap();
+    assert_eq!(connection.run(sql).unwrap().count, before - 1);
+    connection.run("COMMIT").unwrap();
+    assert_eq!(connection.run(sql).unwrap().count, before - 1);
+
+    // An old plan can use new indexes, but it must not be used for another definition of the table.
+    let old = select("SELECT a, b FROM p WHERE c = 2 AND a = 0", &db.catalog());
+    let found = |patience| looked_up(patience, || by_key::look(&db, &old, &params, &now, &own));
+    let before = found(30_000).unwrap();
+    assert!(!before.is_empty());
+    // This also has more columns than the plan knows.
+    let sql = "ALTER TABLE p ADD COLUMN n int DEFAULT 0; CREATE INDEX p_n ON p (n)";
+    connection.run(sql).unwrap();
+    assert_eq!(found(100), None);
+    connection
+        .run("ALTER TABLE p DROP COLUMN b CASCADE")
+        .unwrap_err();
+    connection.run("ALTER TABLE p DROP COLUMN n").unwrap();
+    assert_eq!(found(100), None);
+}
+
+/// A few large rows aren't a small result.
+#[test]
+fn large_rows_are_not_looked_up_by_an_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::create(dir.path(), 1).unwrap());
+    let mut connection = db.connect().unwrap();
+    let sql = "CREATE TABLE t (id int PRIMARY KEY, a int, s text); CREATE INDEX t_a ON t (a); \
+        INSERT INTO t SELECT i, i / 2, repeat('x', 40000) FROM generate_series(1, 3) i";
+    connection.run(sql).unwrap();
+    let own = OwnRows::default();
+    let count = |sql: &str, patience| {
+        let query = select(sql, &db.catalog());
+        let look = || by_key::look(&db, &query, &[], &Value::Null, &own);
+        looked_up(patience, look).map(|rows| rows.len())
+    };
+    // The index is made in the background, so this one waits for it.
+    assert_eq!(count("SELECT id FROM t WHERE a = 1", 30_000), Some(2));
+    assert_eq!(count("SELECT s FROM t WHERE a = 0", 30_000), Some(1));
+    assert_eq!(count("SELECT s FROM t WHERE a = 1", 100), None);
+    let one = "SELECT s FROM t WHERE a = 1 LIMIT 1";
+    assert_eq!(count(one, 30_000), Some(1));
+}
+
+/// Tries again for so many milliseconds, because a busy machine or an index that isn't ready can be in the way.
+fn looked_up<T>(patience: u128, mut look: impl FnMut() -> Option<T>) -> Option<T> {
+    let start = std::time::Instant::now();
+    loop {
+        let found = look();
+        if found.is_some() || start.elapsed().as_millis() > patience {
+            return found;
+        }
+    }
+}
+
 /// What comes after the last shard has answered can take long too, even without another row to read.
 #[test]
 fn putting_the_result_together_can_be_ended() {

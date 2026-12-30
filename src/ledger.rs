@@ -437,6 +437,15 @@ impl Ledger {
         self.places().look_at(shard, scope, read)
     }
 
+    /// Looks at some shards at the same moment, see [`Places::look`].
+    pub(crate) fn look_at_all<R>(
+        &self,
+        shards: &[(ShardId, Scope)],
+        read: impl FnOnce(&[(&State, Option<Time>)]) -> R,
+    ) -> Result<R, CantLook> {
+        self.places().look(shards, read)
+    }
+
     /// Asks each of these shards at the same time. The answers come in any order. If this is for a statement that has to
     /// end, it stops waiting, and then the error says nothing.
     pub(crate) fn ask_each<Q: Ask>(

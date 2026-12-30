@@ -510,3 +510,51 @@ SHOW transaction_isolation
 
 statement ok
 RESET default_transaction_isolation
+
+# A search by an index has a direct way, which looks at what is there now.
+statement ok
+CREATE TABLE by_index (id integer PRIMARY KEY, a integer, b integer)
+
+statement ok
+CREATE INDEX by_index_a ON by_index (a, b)
+
+statement ok
+INSERT INTO by_index VALUES (1, 1, 1), (2, 1, 2), (3, 2, 3)
+
+statement ok
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+query ?
+SELECT id FROM by_index WHERE a = 1 ORDER BY b DESC LIMIT 5
+----
+2
+1
+
+connection other
+statement ok
+UPDATE by_index SET a = 3 - a
+
+connection other
+query ?
+SELECT id FROM by_index WHERE a = 1 ORDER BY b DESC LIMIT 5
+----
+3
+
+query ?
+SELECT id FROM by_index WHERE a = 1 ORDER BY b DESC LIMIT 5
+----
+2
+1
+
+query ?
+SELECT * FROM by_index WHERE a = 2
+----
+3 2 3
+
+statement ok
+COMMIT
+
+query ?
+SELECT id FROM by_index WHERE a = 1
+----
+3
