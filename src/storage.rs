@@ -42,6 +42,8 @@ pub(crate) trait Storage {
     /// Writes bytes where there are already as many. If they are the same as before, this makes the next
     /// `sync` write them again.
     fn rewrite(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()>;
+    /// Adds this many zeros at the end. On most systems that is much faster than to write them.
+    fn reserve(&mut self, bytes: u64) -> io::Result<()>;
     fn sync(&mut self) -> io::Result<()>;
     fn truncate(&mut self, len: u64) -> io::Result<()>;
 }
@@ -73,9 +75,28 @@ impl Storage for File {
         self.write_all(bytes)
     }
 
+    #[cfg(unix)]
+    fn rewrite(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        std::os::unix::fs::FileExt::write_all_at(self, bytes, offset)
+    }
+
+    #[cfg(not(unix))]
     fn rewrite(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
         self.seek(SeekFrom::Start(offset))?;
         self.write_all(bytes)
+    }
+
+    fn reserve(&mut self, bytes: u64) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{FallocateFlags, fallocate};
+            let len = Storage::len(self)?;
+            // Not every file system can do it.
+            if fallocate(&*self, FallocateFlags::empty(), len, bytes).is_ok() {
+                return Ok(());
+            }
+        }
+        self.append(&vec![0; usize::try_from(bytes).expect("it is small")])
     }
 
     fn sync(&mut self) -> io::Result<()> {

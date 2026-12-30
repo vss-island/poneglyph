@@ -51,10 +51,13 @@ impl Files {
     }
 
     fn read_log(&self, shard: ShardId, offset: u64) -> Result<MoveResponse, String> {
-        if self.node.read().get(shard).is_none() {
-            return Err(format!("shard {} isn't on this node", shard.0));
-        }
-        let read = read_log(&log_path(self.node.dir(), shard), offset);
+        let holding = self.node.read().get(shard).cloned();
+        let holding = holding.ok_or_else(|| format!("shard {} isn't on this node", shard.0))?;
+        let end = match holding.given {
+            Some(given) => Some(given.end.len),
+            None => self.actors.places().log_end(shard),
+        };
+        let read = read_log(&log_path(self.node.dir(), shard), offset, end);
         let (bytes, len) = read.map_err(|e| format!("can't read the log: {e}"))?;
         Ok(MoveResponse::Log { bytes, len })
     }
