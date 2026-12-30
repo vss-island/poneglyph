@@ -30,6 +30,20 @@ const DEFERRED: &str = "
     ALTER TABLE children DROP CONSTRAINT children_parent_fkey;
     ALTER TABLE children ADD FOREIGN KEY (parent) REFERENCES parents DEFERRABLE INITIALLY DEFERRED";
 
+/// Then nothing keeps a row from being deleted.
+const ACTIONS: [&str; 3] = [
+    "ON DELETE CASCADE ON UPDATE CASCADE",
+    "ON DELETE SET NULL ON UPDATE SET NULL",
+    "ON DELETE CASCADE ON UPDATE CASCADE DEFERRABLE INITIALLY DEFERRED",
+];
+
+fn with_action(action: &str) -> String {
+    format!(
+        "ALTER TABLE children DROP CONSTRAINT children_parent_fkey; \
+         ALTER TABLE children ADD FOREIGN KEY (parent) REFERENCES parents {action}"
+    )
+}
+
 fn database(shards: u16, on_disk: bool) -> (tempfile::TempDir, Arc<Database>) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
@@ -142,7 +156,15 @@ fn two_transactions_in_every_order_with_a_deferred_key() {
     in_every_order(&transactions, DEFERRED);
 }
 
+#[test]
+fn two_transactions_in_every_order_with_actions() {
+    for action in &ACTIONS[..2] {
+        in_every_order(&TRANSACTIONS, &with_action(action));
+    }
+}
+
 fn in_every_order(transactions: &[&[&str]], tables: &str) {
+    let has_actions = ACTIONS.iter().any(|action| tables.contains(action));
     let (mut made, mut refused) = (0, 0);
     for (shards, on_disk) in [(1, false), (3, true)] {
         let (_dir, database) = database(shards, on_disk);
@@ -178,18 +200,34 @@ fn in_every_order(transactions: &[&[&str]], tables: &str) {
                     }
                     let found = contents(&mut judge);
                     assert!(judge.run(ORPHANS).unwrap().rows.is_empty(), "{history:#?}");
-                    judge.run(START).unwrap();
-                    for who in &committed {
-                        let mut statements = [a, b][*who];
-                        if *statements == REPLACED {
-                            statements = &REPLACED_AT_ONCE;
+                    let mut replay = |order: &[usize]| {
+                        judge.run(START).unwrap();
+                        for who in order {
+                            let mut statements = [a, b][*who];
+                            if *statements == REPLACED && !has_actions {
+                                statements = &REPLACED_AT_ONCE;
+                            }
+                            for sql in ["BEGIN"].iter().chain(statements.iter()).chain(&["COMMIT"])
+                            {
+                                let result = judge.run(sql);
+                                assert!(
+                                    result.is_ok(),
+                                    "{sql} gives {result:?} after {history:#?}"
+                                );
+                            }
                         }
-                        for sql in ["BEGIN"].iter().chain(statements.iter()).chain(&["COMMIT"]) {
-                            let result = judge.run(sql);
-                            assert!(result.is_ok(), "{sql} gives {result:?} after {history:#?}");
-                        }
+                        contents(&mut judge)
+                    };
+                    // A row that refers to the new one can be there before the old one is gone.
+                    let is_replaced = has_actions && [a, b].iter().any(|t| **t == REPLACED);
+                    if replay(&committed) != found {
+                        assert!(
+                            is_replaced && committed.len() == 2,
+                            "{found:?} after {history:#?}"
+                        );
+                        committed.reverse();
+                        assert_eq!(replay(&committed), found, "{history:#?}");
                     }
-                    assert_eq!(contents(&mut judge), found, "{history:#?}");
                     made += committed.len();
                     refused += 2 - committed.len();
                 }
@@ -229,11 +267,16 @@ fn rows_can_refer_to_a_row_while_it_changes() {
 /// Some clients make and delete rows that others refer to at the same time, also from tables that are new.
 #[test]
 fn nothing_refers_to_a_row_that_was_deleted() {
-    for (shards, on_disk, is_deferred) in [(1, false, false), (5, true, false), (5, false, true)] {
+    let mut cases = vec![
+        (1, false, String::new()),
+        (5, true, String::new()),
+        (5, false, DEFERRED.into()),
+    ];
+    cases.extend(ACTIONS.map(|action| (5, false, with_action(action))));
+    for (shards, on_disk, change) in cases {
         let (_dir, database) = database(shards, on_disk);
-        if is_deferred {
-            database.connect().unwrap().run(DEFERRED).unwrap();
-        }
+        database.connect().unwrap().run(&change).unwrap();
+        let is_deferred = change == DEFERRED;
         let is_done = AtomicBool::new(false);
         let counts = [(); 3].map(|()| AtomicUsize::new(0));
         std::thread::scope(|scope| {

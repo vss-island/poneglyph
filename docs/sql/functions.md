@@ -14,6 +14,11 @@
 | `a \|\| b` | Two texts, `bytea` or arrays, one after the other |
 | `LIKE`, `ILIKE`, also with `ESCAPE` | Patterns with `%` and `_`. `ILIKE` ignores case |
 | `~`, `~*`, `!~`, `!~*` | [Regular expressions](#regular-expressions). Those with `*` ignore case |
+| `to_char(x, 'FM999,990.00')`, `to_char(t, 'YYYY-MM-DD HH24:MI')` | A number or a time [written as a pattern says](#to_char) |
+| `regexp_replace(s, 'a(.)', 'b\1', 'g')` | The text with something else in place of the first match, or of all with `g` |
+| `regexp_match(s, '(a)(b)')`, `substring(s FROM 'a.')` | What the parts in parentheses are in the first match, and the first of these |
+| `regexp_split_to_array(s, ',\s*')` | What is between the matches |
+| `regexp_like`, `regexp_count`, `regexp_instr`, `regexp_substr` | Whether there is a match, how many, where, and its text |
 | `nullif(a, b)` | `a`, or null if both are the same |
 | `greatest(a, b, …)`, `least(a, b, …)` | The highest or lowest value that isn't null |
 | `abs(n)`, `sign(n)` | The number without its sign, or -1, 0 or 1 |
@@ -80,6 +85,7 @@
 | `unnest(list, …)` | A row for each element, also of several arrays side by side |
 | `generate_series(1, 10)`, `generate_series(0, 100, 5)` | A row for each number, up to 10 million |
 | `generate_series(start, end, interval '1 day')` | A row for each moment |
+| `regexp_matches(s, '(a)(b)', 'g')`, `regexp_split_to_table(s, ',')` | A row for each match, or for what is between them |
 | `generate_subscripts(list, 1)` | A row for each position |
 | `jsonb_array_elements(d)`, `jsonb_array_elements_text(d)` | A row for each item of a JSON array |
 | `jsonb_each(d)`, `jsonb_each_text(d)`, `jsonb_object_keys(d)` | A row for each member of a JSON object |
@@ -186,8 +192,20 @@ SELECT id, item FROM parcels, generate_series(first, last) AS item ORDER BY id, 
 `LEFT JOIN … ON true` also keeps the rows for which the function returns nothing. In the output of a query, these functions can use its
 columns, but not each other or window functions.
 
+## to_char
+
+Patterns are those of Postgres, for all types of numbers and times. The most common parts for times are `YYYY`, `MM`, `DD`, `HH24`, `MI`, `SS`,
+`MS`, `Month`, `Mon`, `Day` and `Dy`, and for numbers `9`, `0`, `,`, `.` and `S`. `FM` leaves out spaces that only fill a place. Names and signs are
+always English. `to_date`, `to_number` and `to_timestamp` with a pattern don't exist yet.
+
+```sql
+SELECT to_char(1234.5, 'FM999,990.00'); -- 1,234.50
+SELECT to_char(TIMESTAMP '2026-12-30 17:05:00', 'FMDay, DD Mon YYYY HH24:MI'); -- Wednesday, 30 Dec 2026 17:05
+```
+
 ## Regular expressions
 
-They always take a time in proportion to the text, so no pattern can block a shard. What can't work that way is refused, which is mainly
-`\1` and `(?=…)`. Classes such as `\w` and `[[:alpha:]]` have all of Unicode, and `\d` has only `0` to `9`, as in Postgres with the locale
+Whether there is a match always takes a time in proportion to the text. What can't work that way is refused, which is mainly
+`\1` and `(?=…)` in a pattern. Functions that need the places of matches can take longer. They stop with an error (`54000`)
+after at most 10 seconds for one text, and shards never run them while they commit a change. Which part of the text matches follows the rules of Postgres. Classes such as `\w` and `[[:alpha:]]` have all of Unicode, and `\d` has only `0` to `9`, as in Postgres with the locale
 C.UTF-8.

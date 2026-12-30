@@ -67,8 +67,9 @@ ERROR:  23503: insert or update on table "entries" violates foreign key constrai
 - Whether that row is there is checked at the `COMMIT`. `INSERT … ON CONFLICT DO NOTHING` needs it also for a row that is skipped.
 - A `DELETE` fails at once if there are rows that refer to one of its rows. To find them, it reads the whole other table, unless the
   foreign key is at the start of its primary key or of an index.
-- `ON DELETE CASCADE`, `SET NULL` and `SET DEFAULT` don't exist. Delete the other rows first, or last if the foreign key is
-  [deferred](#deferred-foreign-keys). That can be in the same transaction.
+- With `ON DELETE CASCADE`, the rows that refer to it are deleted too. `ON DELETE SET NULL` and `SET DEFAULT` keep them without the reference.
+  `ON UPDATE CASCADE` and the like do the same when a primary key changes. All of these rows count for the size of the transaction.
+- Without that, delete the other rows first, or last if the foreign key is [deferred](#deferred-foreign-keys). That can be in the same transaction.
 - The new row and the one that it refers to are often on different shards. Then the foreign key turns an `INSERT` on one shard into a
   transaction across two. [How much that costs](../benchmarks.md#foreign-keys).
 

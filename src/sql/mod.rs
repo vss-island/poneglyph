@@ -12,6 +12,7 @@ mod encoding;
 pub(crate) mod error;
 mod expr;
 pub(crate) mod float;
+mod format;
 mod functions;
 mod insert;
 pub(crate) mod interval;

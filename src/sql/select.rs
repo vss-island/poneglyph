@@ -46,6 +46,7 @@ pub(crate) use part::PartResult;
 pub(super) use part::{Part, Progress};
 use part::{check_row_size, compare, merge, merge_counted, sort_by};
 pub(crate) use scan::{ReadAt, Running, Scan};
+pub(super) use subquery::is_of_values;
 use subquery::{Answers, answer_alone, run_with};
 
 /// `now` is the time at which the transaction started. `own` has the rows that it has changed.
@@ -513,7 +514,10 @@ impl Bounds {
                 && !table.is_new
                 && let Some(newest) = catalog.newest(table)
             {
-                *table = newest.clone();
+                *table = match table.shows_time {
+                    true => Arc::new(newest.with_time()),
+                    false => newest.clone(),
+                };
             }
         }
         let value = |e: &Option<Expr>| match e {
@@ -892,7 +896,7 @@ fn no_columns(_: usize) -> Value {
 
 impl Select {
     /// All rows of a table.
-    fn simple(table: &Arc<Table>, output: Vec<Expr>) -> Self {
+    pub fn simple(table: &Arc<Table>, output: Vec<Expr>) -> Self {
         Self {
             tables: vec![Relation::Table(table.clone())],
             output,

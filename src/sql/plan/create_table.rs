@@ -10,6 +10,7 @@ use sqlparser::ast::{
 use super::check::plan_checks;
 use super::index::MAX_INDEX_COLUMNS;
 use super::parse::parse;
+use super::parse::parse_expression;
 use super::reference::plan_references;
 use super::{NewUnique, Plan, unsupported_clause};
 use crate::numbers::TableNumber;
@@ -151,6 +152,7 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
     };
     let table = Table {
         is_new: false,
+        shows_time: false,
         version: 0,
         number: TableNumber::new(0), // The number is known once the table has been made.
         name,
@@ -597,7 +599,20 @@ pub(super) fn plan_default(e: &Ast, column: &Column) -> Result<Option<Default>, 
                 Value::Null => return Ok(None),
                 value => Default::Constant(value),
             },
-            None => return Err(SqlError::unsupported(format!("the default {e}"))),
+            None => {
+                if expr.looks_up()
+                    || !around.is_empty()
+                    || expr.has(|e| matches!(e, Expr::Param(_)))
+                {
+                    return Err(SqlError::unsupported(format!("the default {e}")));
+                }
+                Default::Computed(e.to_string(), expr)
+            }
         },
     }))
+}
+
+/// Reads a [`Default::Computed`] that is stored.
+pub(crate) fn stored_default(sql: &str, column: &Column) -> Result<Option<Default>, SqlError> {
+    plan_default(&parse_expression(sql)?, column)
 }

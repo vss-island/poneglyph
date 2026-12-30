@@ -308,7 +308,7 @@ pub(super) fn answer_one(
 }
 
 /// Whether something is wrong with the values, and not with the database.
-pub(super) fn is_of_values(e: &SqlError) -> bool {
+pub(in crate::sql) fn is_of_values(e: &SqlError) -> bool {
     e.code.starts_with("21") || e.code.starts_with("22")
 }
 

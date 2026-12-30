@@ -34,6 +34,8 @@ pub(crate) struct With {
 pub(crate) struct Named {
     pub name: String,
     pub columns: Vec<Column>,
+    /// Not if it is a change without `RETURNING`.
+    pub has_rows: bool,
 }
 
 /// The place in FROM of a query in `WITH` that runs once.
@@ -79,6 +81,10 @@ impl<'a> Tables<'a> {
     pub fn find(&self, schema: Option<&str>, name: &str) -> Result<Relation, SqlError> {
         let mut with = self.with.iter().rev();
         match with.find(|(n, _)| schema.is_none() && n == name) {
+            Some((_, Relation::With(reader))) if !reader.of.has_rows => {
+                let message = format!("WITH query \"{name}\" does not have a RETURNING clause");
+                Err(SqlError::new(code::UNSUPPORTED, message))
+            }
             Some((_, relation)) => Ok(relation.clone()),
             None => self.catalog.find(schema, name),
         }
@@ -96,49 +102,10 @@ pub(super) fn plan_with<'a>(
 ) -> Result<(Tables<'a>, Vec<With>), SqlError> {
     let mut tables = tables.clone();
     let mut kept: Vec<With> = Vec::new();
-    let mut names: Vec<String> = Vec::new();
-    // Only what is read itself counts as a reader, so this begins with the last.
-    let mut all_uses = vec![0; with.cte_tables.len()];
-    for (index, cte) in with.cte_tables.iter().enumerate().rev() {
-        let name = name_of(&cte.alias.name);
-        let later = with.cte_tables.iter().zip(&all_uses).skip(index + 1);
-        let later = later.filter(|(_, count)| **count > 0);
-        all_uses[index] = later
-            .map(|(cte, _)| uses(&*cte.query, &name))
-            .sum::<usize>()
-            + count(&name);
-    }
+    let all_uses = count_uses(with, count);
     for (index, (cte, count)) in with.cte_tables.iter().zip(all_uses).enumerate() {
-        let ast::TableAlias { columns, at, .. } = &cte.alias;
-        if cte.from.is_some() || at.is_some() || columns.iter().any(|c| c.data_type.is_some()) {
-            return Err(super::unsupported_clause(cte));
-        }
-        let name = name_of(&cte.alias.name);
-        if names.contains(&name) {
-            let message = format!("WITH query name \"{name}\" specified more than once");
-            return Err(SqlError::new(code::DUPLICATE_ALIAS, message));
-        }
-        names.push(name.clone());
-        let columns = columns.iter().map(|c| name_of(&c.name)).collect();
-        if with.recursive {
-            let mut later = with.cte_tables[index + 1..].iter();
-            let later = later.find(|c| uses(&*cte.query, &name_of(&c.alias.name)) > 0);
-            if let Some(later) = later {
-                let what = format!(
-                    "a query in WITH RECURSIVE that reads {}, a later one",
-                    later.alias.name
-                );
-                return Err(SqlError::unsupported(what).hint("Put it after that one."));
-            }
-        }
-        let (mut query, step) = if with.recursive && uses(&*cte.query, &name) > 0 {
-            let (query, step) =
-                plan_recursive(&cte.query, &name, columns, &tables, params, around)?;
-            (query, Some(step))
-        } else {
-            let select = plan_subquery(&cte.query, &tables, params, around)?;
-            (Derived::new(name.clone(), select, columns)?, None)
-        };
+        let (name, columns) = check_name(with, index)?;
+        let (mut query, step) = plan_one(with, index, (&name, columns), &tables, params, around)?;
 
         if count == 0 {
             // Nobody would see its rows. It and the others that name it only have to be checked.
@@ -158,6 +125,7 @@ pub(super) fn plan_with<'a>(
             let result = Arc::new(Named {
                 name: name.clone(),
                 columns: query.columns,
+                has_rows: true,
             });
             kept.push(With {
                 result: result.clone(),
@@ -174,6 +142,77 @@ pub(super) fn plan_with<'a>(
         tables.with.push((name, relation));
     }
     Ok((tables, kept))
+}
+
+/// How often each query in a `WITH` is read. `count` tells it for the rest of the statement.
+pub(super) fn count_uses(with: &ast::With, count: impl Fn(&str) -> usize) -> Vec<usize> {
+    // Only what is read itself counts as a reader, so this begins with the last. What changes rows always runs.
+    let mut all_uses = vec![0; with.cte_tables.len()];
+    for (index, cte) in with.cte_tables.iter().enumerate().rev() {
+        let name = name_of(&cte.alias.name);
+        let later = with.cte_tables.iter().zip(&all_uses).skip(index + 1);
+        let later = later.filter(|(cte, count)| **count > 0 || changes_rows(&cte.query));
+        all_uses[index] = later
+            .map(|(cte, _)| uses(&*cte.query, &name))
+            .sum::<usize>()
+            + count(&name);
+    }
+    all_uses
+}
+
+/// Whether a query in `WITH` is an INSERT, UPDATE or DELETE.
+pub(super) fn changes_rows(query: &ast::Query) -> bool {
+    use ast::SetExpr::{Delete, Insert, Update};
+    matches!(&*query.body, Insert(_) | Update(_) | Delete(_))
+}
+
+/// The name of a query in `WITH`, and the names that its first columns get.
+pub(super) fn check_name(
+    with: &ast::With,
+    index: usize,
+) -> Result<(String, Vec<String>), SqlError> {
+    let cte = &with.cte_tables[index];
+    let ast::TableAlias { columns, at, .. } = &cte.alias;
+    if cte.from.is_some() || at.is_some() || columns.iter().any(|c| c.data_type.is_some()) {
+        return Err(super::unsupported_clause(cte));
+    }
+    let name = name_of(&cte.alias.name);
+    let mut before = with.cte_tables[..index].iter();
+    if before.any(|cte| name_of(&cte.alias.name) == name) {
+        let message = format!("WITH query name \"{name}\" specified more than once");
+        return Err(SqlError::new(code::DUPLICATE_ALIAS, message));
+    }
+    let columns = columns.iter().map(|c| name_of(&c.name)).collect();
+    if with.recursive {
+        let mut later = with.cte_tables[index + 1..].iter();
+        let later = later.find(|c| uses(&*cte.query, &name_of(&c.alias.name)) > 0);
+        if let Some(later) = later {
+            let what = format!(
+                "a query in WITH RECURSIVE that reads {}, a later one",
+                later.alias.name
+            );
+            return Err(SqlError::unsupported(what).hint("Put it after that one."));
+        }
+    }
+    Ok((name, columns))
+}
+
+/// Resolves one of the queries in `WITH`.
+pub(super) fn plan_one(
+    with: &ast::With,
+    index: usize,
+    (name, columns): (&str, Vec<String>),
+    tables: &Tables,
+    params: &mut Vec<Option<Type>>,
+    around: &mut Vec<Around>,
+) -> Result<(Derived, Option<Step>), SqlError> {
+    let query = &with.cte_tables[index].query;
+    if with.recursive && uses(&**query, name) > 0 {
+        let (query, step) = plan_recursive(query, name, columns, tables, params, around)?;
+        return Ok((query, Some(step)));
+    }
+    let select = plan_subquery(query, tables, params, around)?;
+    Ok((Derived::new(name.into(), select, columns)?, None))
 }
 
 /// How often a part of a statement names a table, without where a `WITH` within it gives the name to something else.

@@ -385,10 +385,7 @@ impl Value {
 
     /// Makes an array, unless it is too large. Queries within queries can double one at every level.
     pub(crate) fn array(items: Vec<Self>) -> Result<Self, SqlError> {
-        if size_of_values(&items) > MAX_ARRAY {
-            let message = format!("an array can't take more than {} MiB", MAX_ARRAY >> 20);
-            return Err(SqlError::new(code::TOO_LARGE, message));
-        }
+        check_array_size(size_of_values(&items))?;
         Ok(Self::Array(items.into()))
     }
 
@@ -1181,6 +1178,15 @@ fn array_items(bytes: &[u8]) -> Result<Option<Vec<Option<&[u8]>>>, SqlError> {
 
 /// The most memory that an array takes.
 const MAX_ARRAY: usize = 64 << 20;
+
+/// `size` is that of all items, see [`size_of_values`].
+pub(super) fn check_array_size(size: usize) -> Result<(), SqlError> {
+    if size <= MAX_ARRAY {
+        return Ok(());
+    }
+    let message = format!("an array can't take more than {} MiB", MAX_ARRAY >> 20);
+    Err(SqlError::new(code::TOO_LARGE, message))
+}
 
 /// 2000-01-01, from which the binary protocol counts.
 pub(super) const POSTGRES_EPOCH: i64 = POSTGRES_EPOCH_DAY as i64 * MICROS_PER_DAY;

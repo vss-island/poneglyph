@@ -6,7 +6,7 @@ mod common;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{LITTLE_MEMORY, Rng, Server, simple, state};
 use poneglyph::{Backup, Connection, Database, Value};
@@ -125,7 +125,8 @@ fn tables_come_and_go_while_clients_use_them() {
         }
         all
     };
-    for round in 0..5 * common::scale() {
+    let rounds = 5 * common::scale();
+    for round in 0..rounds {
         let database = open(&path);
         let is_over = AtomicBool::new(false);
         std::thread::scope(|scope| {
@@ -142,6 +143,15 @@ fn tables_come_and_go_while_clients_use_them() {
                 });
             }
             std::thread::sleep(Duration::from_millis(600));
+            // On a busy machine it takes longer until enough has happened for this to mean something.
+            let share = |all: usize| all * (round as usize + 1) / rounds as usize;
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(20)
+                && (dropped.load(Ordering::Relaxed) <= share(21)
+                    || found.load(Ordering::Relaxed) <= share(1_001) as i64)
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
             is_over.store(true, Ordering::Relaxed);
         });
         let before = contents(&database);

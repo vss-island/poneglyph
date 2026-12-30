@@ -1,0 +1,134 @@
+# Values that a column gets by itself
+
+query ?
+CREATE TABLE df (id int PRIMARY KEY, made timestamp NOT NULL DEFAULT (now() AT TIME ZONE 'utc'), due date DEFAULT now() + interval '30 days', code text DEFAULT 'C' || upper(substr(md5(random()::text), 1, 5)), r float8 DEFAULT random(), at timestamptz DEFAULT clock_timestamp(), day text DEFAULT to_jsonb(current_date) ->> 0, y int DEFAULT extract(year FROM now()), n int DEFAULT 2 + 3, d varchar(3) DEFAULT left('abcdef', 3))
+----
+
+query ?
+INSERT INTO df (id) VALUES (1), (2)
+----
+
+query ?
+INSERT INTO df (id, made, due) VALUES (3, DEFAULT, DEFAULT)
+----
+
+query ?
+INSERT INTO df (id) SELECT x FROM generate_series(4, 6) x
+----
+
+query ?
+SELECT id, made = now() AT TIME ZONE 'utc' OR made > now() AT TIME ZONE 'utc' - interval '1 minute', due - current_date, code ~ '^C[0-9A-F]{5}$', r >= 0 AND r < 1, at <= clock_timestamp(), y = extract(year FROM now()), n, d FROM df ORDER BY id
+----
+1 t 30 t t t t 5 abc
+2 t 30 t t t t 5 abc
+3 t 30 t t t t 5 abc
+4 t 30 t t t t 5 abc
+5 t 30 t t t t 5 abc
+6 t 30 t t t t 5 abc
+
+query ?
+SELECT count(DISTINCT code), count(DISTINCT r) FROM df
+----
+6 6
+
+query ?
+UPDATE df SET made = DEFAULT, n = DEFAULT, r = DEFAULT WHERE id < 3
+----
+
+query ?
+SELECT count(DISTINCT r) FROM df
+----
+6
+
+query ?
+ALTER TABLE df ALTER COLUMN n SET DEFAULT length('four') * 2
+----
+
+query ?
+INSERT INTO df (id) VALUES (7) RETURNING n
+----
+8
+
+query error (42804)
+ALTER TABLE df ALTER COLUMN n SET DEFAULT (now() - now() + interval '1 hour') * 2
+
+query ?
+ALTER TABLE df ALTER COLUMN n SET DEFAULT extract(hour FROM now() - now() + interval '3 hour')
+----
+
+query ?
+INSERT INTO df (id) VALUES (8) RETURNING n
+----
+3
+
+query ?
+ALTER TABLE df ADD COLUMN later timestamp DEFAULT (now() AT TIME ZONE 'utc' + interval '1 day')
+----
+
+query ?
+SELECT count(*) FROM df WHERE later > now() AT TIME ZONE 'utc' + interval '23 hours'
+----
+8
+
+query ?
+SELECT count(DISTINCT later) FROM df
+----
+1
+
+query ?
+ALTER TABLE df ALTER COLUMN n DROP DEFAULT
+----
+
+query ?
+INSERT INTO df (id) VALUES (9) RETURNING n
+----
+NULL
+
+query error (0A000)
+ALTER TABLE df ALTER COLUMN n SET DEFAULT id + 1
+
+query error (0A000)
+ALTER TABLE df ALTER COLUMN n SET DEFAULT (SELECT 1)
+
+query error (42803)
+ALTER TABLE df ALTER COLUMN n SET DEFAULT max(1)
+
+query error (42804)
+ALTER TABLE df ALTER COLUMN n SET DEFAULT now()
+
+query error (22P02)
+ALTER TABLE df ALTER COLUMN n SET DEFAULT 'x'
+
+query ?
+ALTER TABLE df ALTER COLUMN d SET DEFAULT md5(random()::text)
+----
+
+query error (22001)
+INSERT INTO df (id) VALUES (10)
+
+query ?
+ALTER TABLE df RENAME COLUMN n TO m
+----
+
+query ?
+INSERT INTO df (id, d) VALUES (10, 'a') ON CONFLICT (id) DO UPDATE SET made = DEFAULT
+----
+
+query ?
+SELECT column_name, column_default IS NULL FROM information_schema.columns WHERE table_name = 'df' ORDER BY ordinal_position
+----
+id t
+made f
+due f
+code f
+r f
+at f
+day f
+y f
+m t
+d f
+later f
+
+query ?
+DROP TABLE df
+----

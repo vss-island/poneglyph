@@ -293,7 +293,10 @@ fn rows_that_exist_are_skipped_only_if_asked() {
     let unsupported = Err(code::UNSUPPORTED.to_string());
     assert_eq!(client.run("SELECT n FROM t"), unsupported);
     client.ok("ROLLBACK; BEGIN");
-    assert_eq!(client.run(&format!("{insert} RETURNING id")), unsupported);
+    // With RETURNING, it looks at once.
+    let more = format!("INSERT INTO t VALUES (4, 0), (5, 50) {skip} RETURNING id");
+    assert_eq!(client.ok(&more), "5");
+    assert_eq!(client.ok("SELECT count(*) FROM t"), "5");
     client.ok("ROLLBACK");
     assert_eq!(client.rows(), "1 10, 2 20, 3 30, 4 40");
 }

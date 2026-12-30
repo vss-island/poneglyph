@@ -13,8 +13,9 @@ use sqlparser::ast::{self, SetExpr, Statement as Sql};
 pub(crate) use alter::{AlterPlan, Altered, Constraint, Unchecked};
 use alter::{plan_alter_index, plan_alter_table};
 pub(crate) use check::check_condition;
-pub(crate) use computed::{Computed, JsonRows, SetFunction, Source};
+pub(crate) use computed::{Computed, JsonRows, PatternRows, SetFunction, Source};
 use create_table::plan_create_table;
+pub(crate) use create_table::stored_default;
 use drop::plan_drop;
 pub(crate) use drop::{DropKind, DropPlan};
 pub(crate) use index::IndexPlan;
@@ -31,6 +32,9 @@ pub(crate) use subquery::{Derived, Subquery, SubqueryKind};
 pub(crate) use window::Windowed;
 pub(crate) use with::{Kept, Named, Reader, Tables, With};
 use with::{plan_with, uses};
+pub(crate) use with_changes::WithChanges;
+use with_changes::{has_changes, plan_changing, plan_with_changes};
+pub(crate) use write::default_value;
 use write::{plan_delete, plan_insert, plan_update};
 
 use super::bind::{Aggregate, cast, name_of};
@@ -59,6 +63,7 @@ mod settings;
 mod subquery;
 mod window;
 mod with;
+mod with_changes;
 mod write;
 
 #[derive(Clone, Debug)]
@@ -67,6 +72,7 @@ pub(crate) enum Plan {
     SelectForUpdate(Arc<SelectForUpdate>),
     Insert(Arc<Insert>),
     Change(Arc<Change>),
+    WithChanges(Arc<WithChanges>),
     CreateTable {
         /// Without its references.
         table: Arc<Table>,
@@ -108,6 +114,46 @@ pub(crate) enum Plan {
 }
 
 impl Plan {
+    /// Makes texts of what clients see as names in `RETURNING`, see [`Select::show_names`]. Other parts of a statement need
+    /// the numbers.
+    fn showing_names(mut self) -> Self {
+        let (returning, looks_up) = match &mut self {
+            Self::Insert(insert) => {
+                let insert = Arc::make_mut(insert);
+                (&mut insert.returning, &mut insert.looks_up)
+            }
+            Self::Change(change) => {
+                let change = Arc::make_mut(change);
+                (&mut change.returning, &mut change.looks_up)
+            }
+            _ => return self,
+        };
+        if let Some(returning) = returning {
+            let mut columns = returning.columns.iter();
+            *looks_up |= columns.any(|column| matches!(column.ty, Type::Named(_)));
+            let output = returning.output.drain(..).zip(&mut returning.columns);
+            let output = output.map(|(value, column)| {
+                let (value, ty) = shown((value, column.ty));
+                column.ty = ty;
+                value
+            });
+            returning.output = output.collect();
+        }
+        self
+    }
+
+    /// The columns of the result, or `None` if there are no rows.
+    pub fn columns(&self) -> Option<Vec<OutputColumn>> {
+        match self {
+            Self::Select(select) => Some(select.columns.clone()),
+            Self::SelectForUpdate(select) => Some(select.columns.clone()),
+            Self::Insert(insert) => Some(insert.returning.as_ref()?.columns.clone()),
+            Self::Change(change) => Some(change.returning.as_ref()?.columns.clone()),
+            Self::WithChanges(all) => all.last.columns(),
+            _ => None,
+        }
+    }
+
     /// Whether it can run in a transaction in which something has failed.
     pub fn can_end_failure(&self) -> bool {
         matches!(self, Self::Commit | Self::Rollback | Self::RollbackTo(_))
@@ -288,6 +334,9 @@ pub(crate) struct Change {
     pub table: Arc<Table>,
     /// Finds the rows. Its output has all columns, the posting time, and the new values of the
     /// columns in `set`. Its subqueries are also those of `returning`.
+    ///
+    /// If the statement has other tables in `FROM` or `USING`, they come first, and then the changed one with its posting
+    /// time as a column. For `returning`, the output then ends with their columns.
     pub rows: Select,
     /// The columns that UPDATE sets, or `None` for DELETE.
     pub set: Option<Vec<usize>>,
@@ -311,6 +360,11 @@ impl Change {
             change.visit(&mut knowing(know));
             change
         })
+    }
+
+    /// Whether the statement has other tables in `FROM` or `USING`.
+    pub fn is_joined(&self) -> bool {
+        self.rows.tables.len() > 1
     }
 
     pub fn command(&self) -> &'static str {
@@ -362,16 +416,9 @@ pub(crate) fn plan(
 ) -> Result<Plan, SqlError> {
     match sql {
         Sql::Query(query) => match &*query.body {
-            SetExpr::Insert(change) | SetExpr::Update(change) | SetExpr::Delete(change) => {
-                let mut blank = blank_query("SELECT 1");
-                blank.with.clone_from(&query.with);
-                blank.body.clone_from(&query.body);
-                match &query.with {
-                    Some(with) if blank == **query => {
-                        plan_write(change, Some(with), catalog, params)
-                    }
-                    _ => Err(unsupported_clause(query)),
-                }
+            _ if has_changes(query) => plan_with_changes(query, catalog, params),
+            SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) => {
+                plan_changing(query, &Tables::new(catalog), params).map(Plan::showing_names)
             }
             _ if query.locks.is_empty() => {
                 let tables = Tables::new(catalog);
@@ -382,7 +429,9 @@ pub(crate) fn plan(
             }
             _ => plan_for_update(query, catalog, params),
         },
-        Sql::Insert(_) | Sql::Update(_) | Sql::Delete(_) => plan_write(sql, None, catalog, params),
+        Sql::Insert(_) | Sql::Update(_) | Sql::Delete(_) => {
+            plan_write(sql, None, &Tables::new(catalog), params).map(Plan::showing_names)
+        }
         Sql::CreateTable(create) => plan_create_table(create),
         Sql::CreateIndex(create) => plan_create_index(create),
         Sql::Truncate { .. } => Err(SqlError::unsupported("TRUNCATE").hint("Use DELETE.")),
@@ -451,10 +500,10 @@ pub(crate) fn plan(
 fn plan_write(
     sql: &Sql,
     with: Option<&ast::With>,
-    catalog: &Catalog,
+    tables: &Tables,
     params: &mut Vec<Option<Type>>,
 ) -> Result<Plan, SqlError> {
-    let mut tables = Tables::new(catalog);
+    let mut tables = tables.clone();
     let mut kept = Vec::new();
     if let Some(with) = with {
         let count = |name: &str| uses(sql, name);

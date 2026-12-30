@@ -99,6 +99,35 @@ impl Derived {
 }
 
 impl Select {
+    /// A query that shows the rows of this one as they are.
+    pub fn within(self, name: &str) -> Result<Self, SqlError> {
+        let columns = self.columns.clone();
+        let derived = Derived::new(name.into(), self, Vec::new())?;
+        Ok(Self {
+            tables: vec![Relation::Query(Arc::new(derived))],
+            ..Self::of_columns(columns)
+        })
+    }
+
+    /// Shows all columns of a table, which is still missing.
+    pub fn of_columns(columns: Vec<OutputColumn>) -> Self {
+        Self {
+            with: Vec::new(),
+            tables: Vec::new(),
+            joined: None,
+            filter: None,
+            grouping: None,
+            having: None,
+            output: (0..columns.len()).map(Expr::Column).collect(),
+            columns,
+            order: Vec::new(),
+            distinct_on: 0,
+            limit: None,
+            offset: None,
+            subqueries: Vec::new(),
+        }
+    }
+
     /// The column of the table that this column of the result shows as it is. A condition on that one can be
     /// checked before anything is grouped or sorted.
     pub fn origin(&self, column: usize) -> Option<usize> {

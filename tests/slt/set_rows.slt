@@ -1,0 +1,208 @@
+# SET (a, b) = (…)
+
+query ?
+CREATE TABLE a (id integer PRIMARY KEY, s text, n numeric(10, 2), r double precision, at timestamptz DEFAULT '2024-01-01 00:00:00Z', j jsonb, k bigint GENERATED ALWAYS AS IDENTITY, v varchar(3), b bytea, i smallint)
+----
+
+query ?
+CREATE TABLE b (id integer PRIMARY KEY, a_id integer, s text, n numeric, r real, at timestamp, j jsonb, d interval, b bytea)
+----
+
+query ?
+INSERT INTO a (id, s, n) VALUES (1, 'x', 10), (2, 'y', 20), (3, 'z', 30)
+----
+
+query ?
+INSERT INTO b VALUES (1, 1, 'it''s "q"', 1.005, 0.1, '2024-10-27 01:30:00.123456', '{"a": [1, "é"]}', '1 mon 2 days 03:04:05.6', '\x00ff'), (2, 2, NULL, 12345.678, 1e30, '1999-12-31', 'null', NULL, ''), (3, 9, '', 1, 2, NULL, NULL, '1 day', NULL)
+----
+
+query ? rowsort
+UPDATE a SET (s, n) = ('new', n + 1) WHERE id = 1 RETURNING id, s, n
+----
+1 new 11.00
+
+query ? rowsort
+UPDATE a SET (s, n) = ROW ('row', DEFAULT) WHERE id = 1 RETURNING id, s, n
+----
+1 row NULL
+
+query ? rowsort
+UPDATE a SET (s, n) = (n, id) WHERE id = 2 RETURNING id, s, n
+----
+2 20.00 2.00
+
+query ? rowsort
+UPDATE a SET (s, at) = (DEFAULT, DEFAULT), i = 3 WHERE id = 3 RETURNING id, s, at, i
+----
+3 NULL 2024-01-01 00:00:00+00 3
+
+query ? rowsort
+UPDATE a SET (s, n, r, at, j, b) = (SELECT s, n, r, at, j, b FROM b WHERE b.a_id = a.id) RETURNING id, s, n, r, at, j, b
+----
+1 "it's \"q\"" 1.01 0.10000000149011612 2024-10-27 01:30:00.123456+00 "{\"a\": [1, \"é\"]}" \x00ff
+2 NULL 12345.68 1.0000000150474662e+30 1999-12-31 00:00:00+00 null \x
+3 NULL NULL NULL NULL NULL NULL
+
+query ? rowsort
+UPDATE a SET (s, n) = (SELECT s, n FROM b ORDER BY id DESC LIMIT 1) RETURNING id, s, n
+----
+1 "" 1.00
+2 "" 1.00
+3 "" 1.00
+
+query ? rowsort
+UPDATE a SET (s, n) = (SELECT s, n FROM b WHERE id = 1) WHERE id = 2 RETURNING id, s, n
+----
+2 "it's \"q\"" 1.01
+
+query ? rowsort
+UPDATE a SET (n, i) = (SELECT sum(n), count(*) FROM b WHERE b.a_id >= a.id) RETURNING id, n, i
+----
+1 12347.68 3
+2 12346.68 2
+3 1.00 1
+
+query ?
+UPDATE a SET (n, i) = (SELECT count(*), 5)
+----
+
+query ? rowsort
+UPDATE a SET (n, r) = (SELECT DISTINCT count(*), 2.5 FROM b) RETURNING id, n, r
+----
+1 3.00 2.5
+2 3.00 2.5
+3 3.00 2.5
+
+query ? rowsort
+UPDATE a SET (n, s) = (SELECT DISTINCT ON (a_id) n, s FROM b WHERE id < a.id ORDER BY a_id, id LIMIT 1) RETURNING id, n, s
+----
+1 NULL NULL
+2 1.01 "it's \"q\""
+3 1.01 "it's \"q\""
+
+query ? rowsort
+UPDATE a SET (n, s) = (SELECT 1, 'a' UNION ALL SELECT 2, 'b' ORDER BY 1 DESC LIMIT 1) RETURNING id, n, s
+----
+1 2.00 b
+2 2.00 b
+3 2.00 b
+
+query ? rowsort
+UPDATE a SET (n, s) = (WITH q AS (SELECT max(id) AS m FROM b WHERE b.a_id = a.id) SELECT m, 'm' FROM q) RETURNING id, n, s
+----
+1 1.00 m
+2 2.00 m
+3 NULL m
+
+query ? rowsort
+UPDATE a SET (n, i) = (SELECT row_number() OVER (ORDER BY id DESC), 1 FROM b LIMIT 1) RETURNING id, n, i
+----
+1 1.00 1
+2 1.00 1
+3 1.00 1
+
+query error (21000)
+UPDATE a SET (n, s) = (SELECT id, s FROM b)
+
+query error (22012)
+UPDATE a SET (n, s) = (SELECT 1 / (a.id - 2), 'a')
+
+query error (42601)
+UPDATE a SET (n, s) = (SELECT id FROM b)
+
+query error (42601)
+UPDATE a SET (n, s) = (SELECT id, s, s FROM b)
+
+query error (42601)
+UPDATE a SET (n, s) = (1, 'a', 2)
+
+query error (0A000)
+UPDATE a SET (n, s) = (1)
+
+query error (0A000)
+UPDATE a SET (n) = (1)
+
+query ? rowsort
+UPDATE a SET (n) = ROW (1) RETURNING n
+----
+1.00
+1.00
+1.00
+
+query ? rowsort
+UPDATE a SET (n) = (SELECT 2) RETURNING n
+----
+2.00
+2.00
+2.00
+
+query error (42804)
+UPDATE a SET (n, i) = (SELECT s, id FROM b WHERE id = 1)
+
+query error (42804)
+UPDATE a SET (n, i) = (SELECT '1', 1)
+
+query error (22003)
+UPDATE a SET (i, s) = (SELECT 100000, 'a')
+
+query error (22001)
+UPDATE a SET (n, v) = (SELECT 1, 'four')
+
+query error (42601)
+UPDATE a SET (n, n) = (1, 2)
+
+query error (42601)
+UPDATE a SET (n, s) = (1, 'a'), n = 2
+
+query error (428C9)
+UPDATE a SET (n, k) = (1, 2)
+
+query ? rowsort
+UPDATE a SET (n, k) = (1, DEFAULT) WHERE id = 1 RETURNING n, k
+----
+1.00 4
+
+query error (428C9)
+UPDATE a SET (n, k) = (SELECT 1, 2)
+
+query error (42703)
+UPDATE a SET (n, nothing) = (1, 2)
+
+query ? rowsort
+UPDATE a SET (n, s) = (b.n, c.s), i = 9 FROM b JOIN b AS c ON c.id = b.id WHERE b.a_id = a.id RETURNING a.id, a.n, a.s, i
+----
+1 1.01 "it's \"q\"" 9
+2 12345.68 NULL 9
+
+query ? rowsort
+UPDATE a SET (n, s) = (SELECT c.n + b.n, a.s || c.id FROM b AS c WHERE c.id = b.id) FROM b WHERE b.a_id = a.id RETURNING a.id, a.n, a.s
+----
+1 2.01 "it's \"q\"1"
+2 24691.36 NULL
+
+query ? rowsort
+INSERT INTO a (id, s, n) VALUES (1, 'c', 1), (7, 'c', 1) ON CONFLICT (id) DO UPDATE SET (s, n) = (excluded.s || a.s, a.n + 1) RETURNING id, s, n
+----
+1 "cit's \"q\"1" 3.01
+7 c 1.00
+
+query ? rowsort
+INSERT INTO a (id, s, n) VALUES (1, 'c', 1) ON CONFLICT (id) DO UPDATE SET (s, n) = (SELECT s, n FROM b WHERE id = 1) RETURNING id, s, n
+----
+1 "it's \"q\"" 1.01
+
+query ?
+SELECT * FROM a ORDER BY id
+----
+1 "it's \"q\"" 1.01 2.5 2024-10-27 01:30:00.123456+00 "{\"a\": [1, \"é\"]}" 4 NULL \x00ff 9
+2 NULL 24691.36 2.5 1999-12-31 00:00:00+00 null 2 NULL \x 9
+3 m 2.00 2.5 NULL NULL 3 NULL NULL 1
+7 c 1.00 NULL 2024-01-01 00:00:00+00 NULL 6 NULL NULL NULL
+
+query ?
+DROP TABLE a
+----
+
+query ?
+DROP TABLE b
+----

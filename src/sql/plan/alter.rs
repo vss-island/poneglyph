@@ -1084,7 +1084,12 @@ impl<'a> Draft<'a> {
 
     /// The value that a new column has in the rows that are there.
     fn value_for_old_rows(&self, column: &Column) -> Result<Value, SqlError> {
-        if matches!(column.default, Some(Default::UuidV7 | Default::UuidV4)) {
+        let is_random = match &column.default {
+            Some(Default::UuidV7 | Default::UuidV4) => true,
+            Some(Default::Computed(_, value)) => value.has(|e| e.is_random()),
+            _ => false,
+        };
+        if is_random {
             return Err(SqlError::unsupported("a new column with a random default").hint(
                 "Add it without the default, fill it with UPDATE, and set the default afterwards.",
             ));

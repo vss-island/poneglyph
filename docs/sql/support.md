@@ -24,8 +24,8 @@ into the box to search this page.
 | `INSERT … VALUES`, `INSERT … SELECT`, `RETURNING` | Yes | Also `DEFAULT VALUES` and `OVERRIDING SYSTEM VALUE` |
 | `ON CONFLICT DO NOTHING`, `DO UPDATE` | Yes | With columns, not with `ON CONSTRAINT` |
 | `UPDATE`, `DELETE`, `RETURNING` | Yes | |
-| `UPDATE … FROM`, `DELETE … USING` | No | Use a subquery |
-| `UPDATE … SET (a, b) = (…)` | No | Set each column by itself |
+| `UPDATE … FROM`, `DELETE … USING` | Yes | |
+| `UPDATE … SET (a, b) = (…)` | Yes | With values, `ROW (…)` or a `SELECT`, not with `VALUES` |
 | `MERGE` | No | Use `ON CONFLICT` |
 | `TRUNCATE` | No | Use `DELETE`, or drop the table and create it again |
 | `COPY` | No | Use `INSERT` with `unnest` or many `VALUES` |
@@ -36,7 +36,7 @@ into the box to search this page.
 | Subqueries: values, `IN`, `EXISTS`, `FROM` | Yes | Also with columns of the query around them. See [Queries](queries.md#subqueries) |
 | `WITH` | Yes | |
 | `WITH RECURSIVE` | Mostly | A query can't read a later one. No `SEARCH` or `CYCLE`. See [Queries](queries.md#with-recursive) |
-| `INSERT`, `UPDATE` or `DELETE` within `WITH` | No | |
+| `INSERT`, `UPDATE` or `DELETE` within `WITH` | Yes | At the top of a statement. See [Changes in WITH](changes.md#changes-in-with) |
 | `UNION`, `INTERSECT`, `EXCEPT`, `ALL` | Yes | |
 | `GROUP BY`, `HAVING`, `FILTER` | Yes | With the primary key in `GROUP BY`, the other columns of the table can be used, too |
 | `GROUPING SETS`, `ROLLUP`, `CUBE` | No | Use `UNION ALL` |
@@ -44,9 +44,9 @@ into the box to search this page.
 | `ORDER BY`, `LIMIT`, `OFFSET` | Yes | |
 | `SELECT … FOR UPDATE`, `FOR SHARE` | Mostly | For one table. Nobody waits, but the `COMMIT` can fail. No `SKIP LOCKED` |
 | `VALUES` as a query | Yes | |
-| `PRIMARY KEY`, `NOT NULL`, `CHECK`, `DEFAULT` | Yes | |
+| `PRIMARY KEY`, `NOT NULL`, `CHECK`, `DEFAULT` | Yes | A default can be an expression, such as `now() + interval '30 days'` |
 | `UNIQUE` | Mostly | No `NULLS NOT DISTINCT` or `DEFERRABLE` |
-| `REFERENCES`, `FOREIGN KEY` | Mostly | To a primary key, also `DEFERRABLE`. No `ON DELETE CASCADE`, `SET NULL` or `SET DEFAULT`. See [Constraints](constraints.md) |
+| `REFERENCES`, `FOREIGN KEY` | Mostly | To a primary key, also `DEFERRABLE` and with `ON DELETE CASCADE` and the like. See [Constraints](constraints.md) |
 | `EXCLUDE` constraints | No | |
 | `BEGIN`, `COMMIT`, `ROLLBACK` | Yes | `READ COMMITTED` and `READ ONLY` |
 | `REPEATABLE READ`, `SERIALIZABLE` | No | Read with `FOR UPDATE` what has to stay the same |
