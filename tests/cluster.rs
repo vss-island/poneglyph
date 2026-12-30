@@ -2353,6 +2353,17 @@ async fn a_copy_moves_and_leaves_nothing_behind() {
     servers.check_running();
 }
 
+/// While both are under way, there are five copies instead of three.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_copies_of_a_shard_move_at_once() {
+    let servers = start_with_spare_nodes(5, 3).await;
+    let (one, other) = tokio::join!(servers.move_copy(2, 0, 3), servers.move_copy(2, 1, 4));
+    one.unwrap();
+    other.unwrap();
+    assert_eq!(copies(&servers).await[2], [2, 3, 4]);
+    servers.check_running();
+}
+
 /// Reads parts of a table in the order of its keys, through every node.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn key_ranges_work_across_nodes_with_copies() {

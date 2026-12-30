@@ -97,8 +97,13 @@ pub(crate) enum Change {
     /// The copy of this node has everything, so it counts from now on.
     Vote(u16),
     /// This node doesn't have a copy any more. If it goes because another one has taken its place, that
-    /// one must count, whatever whoever asks believes.
-    Leave { node: u16, instead: Option<u16> },
+    /// one must count, whatever whoever asks believes. At least `left` copies must be left, including those
+    /// that don't count yet, and a majority of so many must count.
+    Leave {
+        node: u16,
+        instead: Option<u16>,
+        left: u16,
+    },
     /// This node leads.
     Lead(u16),
     /// The copy of this node has lost what it needs to take part, so it starts again as if the node had just
@@ -202,6 +207,11 @@ impl Storage for Proposals {
     fn truncate(&mut self, _: u64) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
+}
+
+fn list(nodes: &[u16]) -> String {
+    let nodes: Vec<_> = nodes.iter().map(u16::to_string).collect();
+    nodes.join(", ")
 }
 
 fn corrupt(e: raft::Error) -> StorageError {
@@ -585,7 +595,11 @@ impl<S: Storage, T> Replica<S, T> {
                 copies.joining.remove(place);
                 copies.voters.push(node);
             }
-            Change::Leave { node, instead } => {
+            Change::Leave {
+                node,
+                instead,
+                left,
+            } => {
                 if !copies.has(node) {
                     return Ok(Progress::Done);
                 }
@@ -593,17 +607,20 @@ impl<S: Storage, T> Replica<S, T> {
                     let detail = format!("node {other} has no complete copy");
                     return Ok(Progress::Impossible(detail));
                 }
-                // The number of copies is odd, and one more while one replaces another. One that is being
-                // repaired also belongs to them, although it doesn't count.
-                if let Some(other) = instead
-                    && copies.all().count() % 2 == 1
-                {
-                    return Ok(match copies.joining.first() {
-                        Some(joining) => Progress::Waits(format!(
-                            "the copy on node {joining} isn't complete yet, so no other can go"
-                        )),
-                        None => Progress::Impossible(format!("node {other} has a copy already")),
-                    });
+                // One that is being repaired is still there, although it doesn't count. Whoever asks can't rely
+                // on what it was told, because another change may have come first.
+                let left = usize::from(left);
+                if copies.all().count() <= left {
+                    let detail =
+                        format!("there would be fewer than {left} copies without node {node}");
+                    return Ok(Progress::Impossible(detail));
+                }
+                let counting = copies.voters.iter().filter(|n| **n != node).count();
+                if 2 * counting <= left {
+                    let joining = list(&copies.joining);
+                    let detail =
+                        format!("the copies on these nodes aren't complete yet: {joining}");
+                    return Ok(Progress::Waits(detail));
                 }
                 if node == own {
                     let others = copies.voters.iter().filter(|n| **n != own);
