@@ -197,8 +197,8 @@ fn a_script_is_one_transaction_unless_it_says_otherwise() {
 fn changes_of_one_row_become_one_write() {
     let mut client = Client::new();
     client.ok("BEGIN; UPDATE t SET n = 11 WHERE id = 1; UPDATE t SET n = n + 1 WHERE id = 1");
-    let [Write::Update { steps, .. }] = &*client.open().writes.writes else {
-        panic!("{:?}", client.open().writes);
+    let [Write::Update { steps, .. }] = &**client.open().writes.writes else {
+        panic!("{:?}", *client.open().writes.writes);
     };
     assert_eq!(steps, &[0, 1].map(StepNumber::new));
     // Now the client has seen the row, so it must still be the same one at the commit.
@@ -207,9 +207,9 @@ fn changes_of_one_row_become_one_write() {
         Write::ChangeRow {
             expected, value, ..
         },
-    ] = &*client.open().writes.writes
+    ] = &**client.open().writes.writes
     else {
-        panic!("{:?}", client.open().writes);
+        panic!("{:?}", *client.open().writes.writes);
     };
     assert!(expected.is_some() && value.is_some());
     let expected = *expected;
@@ -221,9 +221,9 @@ fn changes_of_one_row_become_one_write() {
             value,
             ..
         },
-    ] = &*client.open().writes.writes
+    ] = &**client.open().writes.writes
     else {
-        panic!("{:?}", client.open().writes);
+        panic!("{:?}", *client.open().writes.writes);
     };
     assert_eq!((later, value), (&expected, &None));
     assert_eq!(client.rows(), "2 20, 3 30");
@@ -238,9 +238,9 @@ fn changes_of_one_row_become_one_write() {
             value: None,
             ..
         },
-    ] = &*client.open().writes.writes
+    ] = &**client.open().writes.writes
     else {
-        panic!("{:?}", client.open().writes);
+        panic!("{:?}", *client.open().writes.writes);
     };
     client.other().ok("INSERT INTO t VALUES (7, 70)");
     assert_eq!(client.run("COMMIT"), Err(code::UNIQUE.into()));
@@ -312,7 +312,7 @@ fn a_row_can_be_inserted_or_changed() {
         "{}; UPDATE t SET n = n * 2 WHERE id = 7",
         add(7, 2)
     ));
-    let writes = &client.open().writes.writes;
+    let writes: &[Write] = &client.open().writes.writes;
     let [
         Write::Update {
             steps,
@@ -323,7 +323,7 @@ fn a_row_can_be_inserted_or_changed() {
             otherwise: Some(one),
             ..
         },
-    ] = &**writes
+    ] = writes
     else {
         panic!("{writes:?}");
     };
@@ -339,14 +339,14 @@ fn a_row_can_be_inserted_or_changed() {
 
     // A transaction that has seen its new row needs it to be new.
     client.ok(&format!("BEGIN; {}; SELECT * FROM t", add(8, 1)));
-    let writes = &client.open().writes.writes;
+    let writes: &[Write] = &client.open().writes.writes;
     let [
         Write::ChangeRow {
             expected: None,
             value: Some(_),
             ..
         },
-    ] = &**writes
+    ] = writes
     else {
         panic!("{writes:?}");
     };
@@ -1398,7 +1398,13 @@ fn an_entry_that_is_made_meanwhile_is_noticed() {
         };
         let table = a.session.db.catalog().table("t").unwrap().number;
         assert!(block_on(a.session.fill_unique(table, &constraint)).unwrap());
-        let e = block_on(b.session.db.ledger.commit(open.writes, true)).unwrap_err();
+        let e = block_on(
+            b.session
+                .db
+                .ledger
+                .commit(open.writes.into_transaction(), true),
+        )
+        .unwrap_err();
         let is_noticed = matches!(
             e,
             Error::Rejected(Reject::AlreadyExists(_) | Reject::RowChanged(_))
@@ -1631,18 +1637,69 @@ fn a_race_that_on_conflict_loses_can_be_run_again() {
 
 /// There can be thousands of savepoints, and a row can have hundreds of kilobytes.
 #[test]
-fn savepoints_share_the_values_of_rows() {
+fn savepoints_keep_only_what_changes_after_them() {
     let mut client = Client::new();
-    client.ok("BEGIN; INSERT INTO t VALUES (4, 40); UPDATE t SET n = 0; SAVEPOINT a");
-    let open = client.open();
-    let saved = &open.savepoints[0].1;
-    assert_eq!(open.sources.len(), 4);
-    for (source, saved) in open.sources.iter().zip(&saved.sources) {
-        let (Source::Row(_, values), Source::Row(_, saved)) = (source, saved) else {
-            panic!("these are rows");
-        };
-        assert!(Arc::ptr_eq(values, saved));
-    }
+    client.ok("BEGIN; INSERT INTO t VALUES (4, 40); UPDATE t SET n = 0; SAVEPOINT a; SAVEPOINT b");
+    assert_eq!(client.open().noted(), 2);
+    let key = client.open().own.first_key().unwrap().clone();
+    let before = client.open().own.get(&key).unwrap().value.clone().unwrap();
+    client.ok("DELETE FROM t WHERE id = 1; DELETE FROM t WHERE id = 1");
+    let noted = client.open().noted();
+    assert!((3..=8).contains(&noted), "{noted}");
+    client.ok("RELEASE b");
+    assert_eq!(client.open().noted(), noted - 1);
+    client.ok("ROLLBACK TO a");
+    // The savepoint, and that the DELETE has seen the row.
+    assert_eq!(client.open().noted(), 3);
+    let after = client.open().own.get(&key).unwrap().value.clone().unwrap();
+    assert!(Arc::ptr_eq(&before, &after));
+    client.ok("DELETE FROM t WHERE id = 2; RELEASE a");
+    assert_eq!(client.open().noted(), 0);
+}
+
+/// Payments can change one balance thousands of times.
+#[test]
+fn savepoints_do_not_copy_the_steps_of_a_row() {
+    use super::super::undo::ListChange;
+    let mut client = Client::new();
+    let add = "UPDATE t SET n = n + 1 WHERE id = 1";
+    client.ok(&format!(
+        "BEGIN; {add}; SAVEPOINT a; {add}; SAVEPOINT b; {add}"
+    ));
+    let notes = client.open().writes.writes.since(0);
+    assert_eq!(notes.len(), 2);
+    let is_part = |note: &ListChange<Write>| matches!(note, ListChange::Changed(0, _));
+    assert!(notes.iter().all(is_part));
+    let steps = |client: &Client| match &client.open().writes.writes[0] {
+        Write::Update { steps, .. } => steps.len(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(steps(&client), 3);
+    client.ok("ROLLBACK TO b");
+    assert_eq!(steps(&client), 2);
+    client.ok("ROLLBACK TO a");
+    assert_eq!(steps(&client), 1);
+    client.ok("COMMIT");
+    assert_eq!(client.rows(), "1 11, 2 20, 3 30");
+}
+
+#[test]
+fn going_back_to_a_savepoint_brings_back_views() {
+    let mut client = Client::new();
+    client.ok("CREATE VIEW old AS SELECT n FROM t WHERE id = 1");
+    client.ok(
+        "BEGIN; CREATE TABLE made (id int PRIMARY KEY); CREATE VIEW both AS SELECT id FROM made",
+    );
+    client.ok(
+        "SAVEPOINT a; DROP VIEW old; DROP TABLE made CASCADE; CREATE VIEW v AS SELECT id FROM t",
+    );
+    // This also compares what the transaction knows, see [`Open::state`].
+    client.ok("ROLLBACK TO a; CREATE OR REPLACE VIEW old AS SELECT n FROM t WHERE id = 2");
+    assert_eq!(client.ok("SELECT * FROM old"), "20");
+    client.ok("ROLLBACK TO a; INSERT INTO made VALUES (7); COMMIT");
+    assert_eq!(client.ok("SELECT * FROM old"), "10");
+    assert_eq!(client.ok("SELECT * FROM both"), "7");
+    assert_eq!(client.run("SELECT * FROM v"), Err(code::NO_TABLE.into()));
 }
 
 /// What a script says about each statement.

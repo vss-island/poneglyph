@@ -4,7 +4,7 @@ use super::*;
 use crate::sql::catalog::Deferral;
 
 /// What a transaction has left for later.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(super) struct Deferred {
     /// Whether all deferrable constraints wait, after `SET CONSTRAINTS ALL`.
     all: Option<bool>,
@@ -12,7 +12,17 @@ pub(super) struct Deferred {
     named: BTreeMap<String, bool>,
     /// Rows that it has deleted, with the values of their keys. Nobody has looked yet whether deferred foreign keys refer
     /// to them.
-    deleted: BTreeMap<TableNumber, (BTreeMap<RowKey, Vec<Value>>, Events)>,
+    deleted: Undo<BTreeMap<RowKey, Vec<Value>>>,
+    /// What foreign keys do about those, by their table.
+    events: BTreeMap<TableNumber, Events>,
+}
+
+/// How [`Deferred`] was at a savepoint.
+pub(super) struct DeferredMark {
+    all: Option<bool>,
+    named: BTreeMap<String, bool>,
+    deleted: usize,
+    events: BTreeMap<TableNumber, Events>,
 }
 
 impl Deferred {
@@ -26,13 +36,37 @@ impl Deferred {
         }
     }
 
-    pub fn len(&self) -> usize {
-        self.named.len()
-            + self
-                .deleted
-                .values()
-                .map(|(rows, _)| rows.len())
-                .sum::<usize>()
+    /// Remembers how everything is now, for [`Self::go_back`].
+    pub fn mark(&mut self) -> DeferredMark {
+        DeferredMark {
+            all: self.all,
+            named: self.named.clone(),
+            deleted: self.deleted.mark(),
+            events: self.events.clone(),
+        }
+    }
+
+    pub fn go_back(&mut self, mark: &DeferredMark) {
+        self.all = mark.all;
+        self.named = mark.named.clone();
+        self.deleted.go_back(mark.deleted);
+        self.events = mark.events.clone();
+    }
+
+    /// Forgets all marks.
+    pub fn forget_marks(&mut self) {
+        self.deleted.forget();
+    }
+
+    /// How many changes it keeps because of the marks.
+    pub fn noted(&self) -> usize {
+        self.deleted.noted()
+    }
+
+    #[cfg(test)]
+    pub fn state(&self) -> String {
+        let Self { all, named, .. } = self;
+        format!("{all:?} {named:?} {:?} {:?}", *self.deleted, self.events)
     }
 
     pub fn has_deleted(&self) -> bool {
@@ -45,8 +79,10 @@ impl Deferred {
         rows: Vec<(RowKey, Vec<Value>)>,
         events: Events,
     ) {
-        let (known, all) = self.deleted.entry(table).or_default();
-        known.extend(rows);
+        for (key, values) in rows {
+            self.deleted.insert(key, values);
+        }
+        let all = self.events.entry(table).or_default();
         *all = all.and(events);
     }
 }
@@ -64,10 +100,17 @@ impl Open {
     }
 
     fn check_noted(&mut self, db: &Database) -> Result<(), SqlError> {
-        for (number, (rows, events)) in std::mem::take(&mut self.deferred.deleted) {
+        let mut deleted = self.deferred.deleted.take();
+        for (number, events) in std::mem::take(&mut self.deferred.events) {
+            let mut rows = Vec::new();
+            while let Some(first) = deleted.first_entry()
+                && first.key().table == number
+            {
+                rows.push(first.remove_entry());
+            }
             let catalog = self.own.catalog(db);
             match catalog.table_with(number) {
-                Some(table) => self.check_deleted(db, table, rows.into_iter().collect(), events)?,
+                Some(table) => self.check_deleted(db, table, rows, events)?,
                 None if self.own.pending().dropped.contains(&number) => {}
                 None => return Err(tables_changed()),
             }
@@ -115,7 +158,7 @@ impl Open {
         self.check_noted(db)?;
         // By table and by the definition that the rows were written with, which can be an older one if the table is new.
         let mut written = BTreeMap::new();
-        for (write, source) in self.writes.writes.iter().zip(&self.sources) {
+        for (write, source) in self.writes.writes.iter().zip(self.sources.iter()) {
             if let (Source::Row(table, _), Some(row)) = (source, new_row(write))
                 && !self.own.has_dropped(table)
             {

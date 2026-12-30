@@ -17,7 +17,7 @@ use super::addition::load_row;
 use super::catalog::{
     Catalog, Column, Edition, Limit, NewIndex, Pending, Reference, Relation, Table, encode_row,
 };
-use super::change::{self, Found, MAX_WORK, OwnRow, OwnRows, Step, Version};
+use super::change::{self, Found, MAX_WORK, OwnMark, OwnRow, OwnRows, Step, Version};
 use super::error::{SqlError, code};
 use super::expr::Expr;
 use super::insert::{self, NewRow};
@@ -31,6 +31,7 @@ use super::select::subquery::Answers;
 use super::sequence::{NewSequence, Numbers};
 use super::system::{CatalogFunction, Known};
 use super::templates::{Search, StatementSearch, can_repeat};
+use super::undo::{Groups, Undo};
 use super::user;
 use super::value::{Type, Value};
 use super::{Database, USER, ledger_error, read_error, select};
@@ -38,11 +39,11 @@ use crate::actor::now;
 use crate::numbers::{StepNumber, TableNumber, Time};
 use crate::record::{Key, TABLES_SHARD};
 use crate::types::{
-    CommitReceipt, Error, Redefined, Reject, RowKey, RowRange, Transaction,
-    Version as TableVersion, Write,
+    CommitReceipt, Error, Redefined, Reject, RowKey, RowRange, Transaction, Unreferenced,
+    Version as TableVersion, Versions, Write,
 };
 use cascade::{Events, Followed, Gone};
-use deferred::Deferred;
+use deferred::{Deferred, DeferredMark};
 use new_tables::next_view;
 use unique::{not_unique, values_of};
 use views::{check_views, renew_tables_of_views, views_to_drop};
@@ -71,22 +72,21 @@ pub(crate) struct Session {
     neighbours: Option<Arc<()>>,
 }
 
-/// How many rows and other things the savepoints of a transaction can keep, all of them together. Each takes some 100
-/// bytes. The values in the rows can be long, so savepoints share them.
-const MAX_SAVED: usize = 200_000;
+/// How many changes a transaction can note for its savepoints. Each takes some 100 bytes, and shares the values of its row
+/// with others. What changes again after the same savepoint counts once.
+const MAX_NOTED: usize = 500_000;
 
 /// A transaction that has not ended.
 struct Open {
-    /// The transaction as it was at its savepoints, with their names. These have no savepoints themselves.
-    savepoints: Vec<(String, Open)>,
+    savepoints: Vec<Savepoint>,
     /// Started by several statements in one message, instead of BEGIN.
     implicit: bool,
     failed: bool,
     read_only: bool,
     started_at: Value,
-    writes: Transaction,
+    writes: Writes,
     /// What each write is for, for error messages.
-    sources: Vec<Source>,
+    sources: Undo<Vec<Source>>,
     /// The rows that it changes without having read them, with the place of their write.
     unread: HashMap<RowKey, usize>,
     /// The tables of these. It can't read them any more, because the result isn't known yet.
@@ -95,13 +95,13 @@ struct Open {
     own: OwnRows,
     /// The rows that must be the same at the commit, because of `SELECT … FOR UPDATE`. It can have changed
     /// some of them itself since.
-    fixed: BTreeMap<RowKey, FixedRow>,
-    /// What `ON CONFLICT` didn't find in tables with `UNIQUE` constraints: entries of these, and rows. Each has its table
-    /// and the values of its key. If one is there at the commit, the statement has to look again.
-    expects_free: HashMap<RowKey, (Arc<Table>, Arc<[Value]>)>,
+    fixed: Undo<BTreeMap<RowKey, FixedRow>>,
+    /// What `ON CONFLICT` didn't find in tables with `UNIQUE` constraints: entries of these, and rows. If one is there
+    /// at the commit, the statement has to look again.
+    expects_free: Undo<HashMap<RowKey, ExpectedFree>>,
     /// Which of its own rows have the values of a `UNIQUE` constraint now, by the key of their entry. Until the
     /// commit, there can be several.
-    holders: HashMap<RowKey, BTreeSet<RowKey>>,
+    holders: Undo<Groups<RowKey, RowKey>>,
     deferred: Deferred,
     /// The new sequences whose last numbers the commit writes.
     used_sequences: Vec<TableNumber>,
@@ -111,7 +111,59 @@ struct Open {
     followed: Vec<Followed>,
 }
 
-#[derive(Clone)]
+/// The writes of a transaction so far, see [`Transaction`].
+#[derive(Default)]
+struct Writes {
+    writes: Undo<Vec<Write>>,
+    must_be_new: Undo<BTreeSet<usize>>,
+    steps: Undo<BTreeMap<StepNumber, Arc<Step>>>,
+    unreferenced: Unreferenced,
+    versions: Versions,
+}
+
+impl Writes {
+    fn len(&self) -> usize {
+        self.writes.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.writes.is_empty()
+    }
+
+    fn into_transaction(self) -> Transaction {
+        Transaction {
+            writes: self.writes.into_inner(),
+            must_be_new: self.must_be_new.into_inner(),
+            steps: self.steps.into_inner(),
+            unreferenced: self.unreferenced,
+            versions: self.versions,
+            ..Transaction::new()
+        }
+    }
+}
+
+/// How a transaction was at a savepoint. What isn't here can't change while there is one, or doesn't matter after
+/// a statement. The numbers are places in the notes of an [`Undo`].
+struct Savepoint {
+    name: String,
+    read_only: bool,
+    writes: usize,
+    must_be_new: usize,
+    steps: usize,
+    unreferenced: Unreferenced,
+    versions: Versions,
+    sources: usize,
+    own: OwnMark,
+    fixed: usize,
+    expects_free: usize,
+    holders: usize,
+    deferred: DeferredMark,
+    /// See [`Open::state`].
+    #[cfg(test)]
+    state: String,
+}
+
+#[derive(Clone, Debug)]
 struct FixedRow {
     version: Time,
     source: Source,
@@ -120,10 +172,13 @@ struct FixedRow {
 /// What a row was before a statement, if it isn't new, and what it is afterwards.
 type ChangedRow = (Option<Vec<Value>>, Vec<Value>);
 
+/// The table of a row that isn't there, and the values of its key.
+type ExpectedFree = (Arc<Table>, Arc<[Value]>);
+
 /// The number of a table, and how often it was altered.
 type KnownTable = (TableNumber, TableVersion);
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum Source {
     /// A row, with the values of all its columns.
     Row(Arc<Table>, Arc<[Value]>),
@@ -320,39 +375,16 @@ impl Open {
             failed: false,
             read_only: false,
             started_at: Value::from_time(now()),
-            writes: Transaction::new(),
-            sources: Vec::new(),
+            writes: Writes::default(),
+            sources: Undo::default(),
             unread: HashMap::new(),
             unread_tables: HashSet::new(),
             own: OwnRows::with(numbers),
-            fixed: BTreeMap::new(),
-            expects_free: HashMap::new(),
-            holders: HashMap::new(),
+            fixed: Undo::default(),
+            expects_free: Undo::default(),
+            holders: Undo::default(),
             deferred: Deferred::default(),
             used_sequences: Vec::new(),
-            parts: None,
-            followed: Vec::new(),
-        }
-    }
-
-    /// The same without its savepoints.
-    fn copy(&self) -> Self {
-        Self {
-            savepoints: Vec::new(),
-            implicit: self.implicit,
-            failed: self.failed,
-            read_only: self.read_only,
-            started_at: self.started_at.clone(),
-            writes: self.writes.clone(),
-            sources: self.sources.clone(),
-            unread: self.unread.clone(),
-            unread_tables: self.unread_tables.clone(),
-            own: self.own.clone(),
-            fixed: self.fixed.clone(),
-            expects_free: self.expects_free.clone(),
-            holders: self.holders.clone(),
-            deferred: self.deferred.clone(),
-            used_sequences: self.used_sequences.clone(),
             parts: None,
             followed: Vec::new(),
         }
@@ -363,60 +395,133 @@ impl Open {
         !self.savepoints.is_empty()
     }
 
-    /// How much a copy has to keep, see [`MAX_SAVED`].
-    fn len(&self) -> usize {
-        let steps = self.writes.writes.iter().map(|write| match write {
-            Write::Update { steps, .. } => steps.len(),
-            _ => 0,
-        });
+    /// How many changes it keeps for the savepoints.
+    fn noted(&self) -> usize {
         let all = [
-            self.writes.len(),
-            self.writes.steps.len(),
-            steps.sum(),
-            self.own.len(),
-            self.fixed.len(),
-            self.expects_free.len(),
-            self.holders.len(),
-            self.deferred.len(),
+            self.writes.writes.noted(),
+            self.writes.must_be_new.noted(),
+            self.writes.steps.noted(),
+            self.sources.noted(),
+            self.own.noted(),
+            self.fixed.noted(),
+            self.expects_free.noted(),
+            self.holders.noted(),
+            self.deferred.noted(),
+            self.savepoints.len(),
         ];
-        1 + all.iter().sum::<usize>()
+        all.iter().sum()
     }
 
-    /// Nothing is sent to the shards before the commit, so it is enough to remember how everything is now.
+    /// Nothing is sent to the shards before the commit, so it is enough to remember how everything is now. For what can
+    /// get long, that is only a place in the notes about its changes.
     fn save(&mut self, name: &str) -> Result<(), SqlError> {
-        let saved: usize = self.savepoints.iter().map(|(_, open)| open.len()).sum();
-        if saved + self.len() > MAX_SAVED {
+        if self.noted() >= MAX_NOTED {
             let message = "the savepoints of the transaction take too much memory";
             return Err(SqlError::new(code::OUT_OF_MEMORY, message)
                 .hint("Release those that aren't needed any more."));
         }
-        let copy = self.copy();
-        self.savepoints.push((name.into(), copy));
+        let savepoint = Savepoint {
+            name: name.into(),
+            read_only: self.read_only,
+            writes: self.writes.writes.mark(),
+            must_be_new: self.writes.must_be_new.mark(),
+            steps: self.writes.steps.mark(),
+            unreferenced: self.writes.unreferenced.clone(),
+            versions: self.writes.versions.clone(),
+            sources: self.sources.mark(),
+            own: self.own.mark(),
+            fixed: self.fixed.mark(),
+            expects_free: self.expects_free.mark(),
+            holders: self.holders.mark(),
+            deferred: self.deferred.mark(),
+            #[cfg(test)]
+            state: self.state(),
+        };
+        self.savepoints.push(savepoint);
         Ok(())
+    }
+
+    /// Everything that a savepoint must bring back.
+    #[cfg(test)]
+    fn state(&self) -> String {
+        let writes = &self.writes;
+        // These have no order.
+        let expects_free: BTreeMap<_, _> = self.expects_free.iter().collect();
+        let holders: BTreeMap<_, _> = self.holders.iter().collect();
+        let tables: BTreeSet<_> = self.unread_tables.iter().collect();
+        let parts = [
+            format!(
+                "{:?} {:?} {:?}",
+                *writes.writes, *writes.must_be_new, *writes.steps
+            ),
+            format!("{:?} {:?}", writes.unreferenced, writes.versions),
+            format!(
+                "{:?} {tables:?} {} {}",
+                *self.sources,
+                self.read_only,
+                self.unread.len()
+            ),
+            format!("{:?} {expects_free:?} {holders:?}", *self.fixed),
+            self.own.state(),
+            self.deferred.state(),
+        ];
+        parts.join("\n")
     }
 
     /// The latest savepoint with this name. It hides earlier ones.
     fn savepoint(&self, name: &str) -> Result<usize, SqlError> {
-        let index = self.savepoints.iter().rposition(|(known, _)| known == name);
+        let index = self
+            .savepoints
+            .iter()
+            .rposition(|savepoint| savepoint.name == name);
         index.ok_or_else(|| {
             let message = format!("savepoint \"{name}\" does not exist");
             SqlError::new(code::NO_SAVEPOINT, message)
         })
     }
 
+    /// Forgets a savepoint and all later ones.
+    fn release(&mut self, index: usize) {
+        self.savepoints.truncate(index);
+        if self.savepoints.is_empty() {
+            self.writes.writes.forget();
+            self.writes.must_be_new.forget();
+            self.writes.steps.forget();
+            self.sources.forget();
+            self.own.forget_marks();
+            self.fixed.forget();
+            self.expects_free.forget();
+            self.holders.forget();
+            self.deferred.forget_marks();
+        }
+    }
+
     /// Makes everything as it was at a savepoint, which stays. Later ones are gone.
     fn restore(&mut self, name: &str) -> Result<(), SqlError> {
         let index = self.savepoint(name)?;
         self.savepoints.truncate(index + 1);
-        let mut copy = self.savepoints[index].1.copy();
+        let to = &self.savepoints[index];
         // The client may have read rows since that were changed before the savepoint. These have to be what it has seen,
         // because in Postgres nobody else could change them meanwhile.
-        let is_open = |key: &RowKey| self.own.get(key).is_some_and(|own| own.open.is_some());
-        let mut seen: HashSet<_> = copy.own.open_rows().cloned().collect();
-        seen.retain(|key| !is_open(key));
-        copy.pin(seen);
-        let savepoints = std::mem::take(&mut self.savepoints);
-        *self = Self { savepoints, ..copy };
+        let seen = self.own.closed_since(&to.own);
+        self.failed = false;
+        self.read_only = to.read_only;
+        self.writes.writes.go_back(to.writes);
+        self.writes.must_be_new.go_back(to.must_be_new);
+        self.writes.steps.go_back(to.steps);
+        self.writes.unreferenced = to.unreferenced.clone();
+        self.writes.versions = to.versions.clone();
+        self.sources.go_back(to.sources);
+        self.own.go_back(&to.own);
+        self.fixed.go_back(to.fixed);
+        self.expects_free.go_back(to.expects_free);
+        self.holders.go_back(to.holders);
+        self.deferred.go_back(&to.deferred);
+        self.parts = None;
+        self.followed.clear();
+        #[cfg(test)]
+        assert_eq!(self.state(), self.savepoints[index].state);
+        self.pin(seen);
         Ok(())
     }
 }
@@ -466,7 +571,9 @@ impl Session {
             Some(open) if open.implicit => self.transaction = None,
             Some(open) => {
                 open.failed = true;
-                open.writes = Transaction::new();
+                if !open.has_savepoints() {
+                    open.writes = Writes::default();
+                }
             }
             None => {}
         }
@@ -807,7 +914,7 @@ impl Session {
             Plan::Release(name) => {
                 let open = self.block("RELEASE SAVEPOINT")?;
                 let index = open.savepoint(name)?;
-                open.savepoints.truncate(index);
+                open.release(index);
                 Ok(Outcome::Done("RELEASE"))
             }
             Plan::RollbackTo(name) => {
@@ -1676,6 +1783,7 @@ impl Session {
         let Some(mut open) = self.transaction.take() else {
             return Ok(nothing);
         };
+        open.release(0);
         if open.deferred.has_deleted() {
             block_in_place(|| open.check_deferred(&self.db))?;
         }
@@ -1693,10 +1801,13 @@ impl Session {
             implicit,
             writes,
             sources,
-            mut expects_free,
+            expects_free,
             used_sequences,
             ..
         } = open;
+        let writes = writes.into_transaction();
+        let sources = sources.into_inner();
+        let mut expects_free = expects_free.into_inner();
         if !expects_free.is_empty() {
             // Not what was only free because the transaction itself has deleted it.
             let new = writes.writes.iter().filter_map(unique::needed_free);
@@ -1873,9 +1984,12 @@ impl Open {
         let key = table.row_key(&values);
         let source = Source::Row(table.clone(), values.into());
         let row = FixedRow { version, source };
-        let row = self.fixed.entry(key).or_insert(row);
-        if row.version != version {
-            return Err(row_changed(&row.source.describe()));
+        match self.fixed.get(&key) {
+            Some(known) if known.version != version => {
+                return Err(row_changed(&known.source.describe()));
+            }
+            Some(_) => {}
+            None => self.fixed.insert(key, row),
         }
         if self.fixed.len() > MAX_CHANGED {
             return Err(ledger_error(Reject::TransactionTooLarge.into()));
@@ -1885,7 +1999,7 @@ impl Open {
 
     /// Adds what the commit has to check because of [`Self::fix`].
     fn keep_fixed_rows(&mut self) -> Result<(), SqlError> {
-        for (key, FixedRow { version, source }) in std::mem::take(&mut self.fixed) {
+        for (key, FixedRow { version, source }) in std::mem::take(self.fixed.for_good()) {
             let Some(own) = self.own.get(&key) else {
                 self.writes.writes.push(Write::Unchanged { key, version });
                 self.sources.push(source);
@@ -2154,9 +2268,11 @@ impl Open {
             }
         });
         let mut writes = writes.collect::<Vec<_>>().into_iter();
-        let earlier = self.writes.writes.iter_mut();
-        for write in earlier.filter(|write| matches!(write, Write::ChangeTables { .. })) {
-            *write = writes.next().expect("there is one for each shard");
+        for index in 0..self.writes.len() {
+            if matches!(self.writes.writes[index], Write::ChangeTables { .. }) {
+                let write = writes.next().expect("there is one for each shard");
+                self.writes.writes.set(index, write);
+            }
         }
         for write in writes {
             self.writes.writes.push(write);
@@ -2197,7 +2313,7 @@ impl Open {
 
     /// Tells the shards which definitions its rows are for.
     fn name_versions(&mut self) {
-        for (write, source) in self.writes.writes.iter().zip(&self.sources) {
+        for (write, source) in self.writes.writes.iter().zip(self.sources.iter()) {
             let version = match source {
                 Source::Row(table, _) => table.version,
                 Source::Unique { version, .. } => *version,
@@ -2214,7 +2330,7 @@ impl Open {
     fn need_referred_rows(&mut self, db: &Database) -> Result<(), SqlError> {
         let catalog = self.own.catalog(db);
         let mut needed = BTreeMap::new();
-        for (write, source) in self.writes.writes.iter().zip(&self.sources) {
+        for (write, source) in self.writes.writes.iter().zip(self.sources.iter()) {
             let (Source::Row(table, _), Some(row)) = (source, new_row(write)) else {
                 continue;
             };
@@ -2579,7 +2695,7 @@ impl Open {
         let count = rows.len();
         for (key, values) in rows {
             if let Some(write) = self.unread.get(&key) {
-                let Write::Update { steps, .. } = &mut self.writes.writes[*write] else {
+                let Some(Write::Update { steps, .. }) = self.writes.writes.get_mut(*write) else {
                     unreachable!("it was one");
                 };
                 steps.push(number);
@@ -2758,22 +2874,25 @@ impl Open {
             open,
         };
         self.put_own(key.clone(), own, &source);
-        match self.writes.writes.get_mut(write) {
-            Some(Write::Update {
-                steps, otherwise, ..
-            }) => {
+        if write < self.writes.len() {
+            self.writes.writes.change(write, |write| {
+                let (steps, otherwise) = steps_of(write);
                 steps.push(change.number);
-                *otherwise = inserted;
-            }
-            Some(other) => unreachable!("{other:?} is not open"),
-            None => {
-                self.writes.writes.push(Write::Update {
-                    key: key.clone(),
-                    steps: vec![change.number],
-                    otherwise: change.otherwise,
-                });
-                self.sources.push(source);
-            }
+                let before = std::mem::replace(otherwise, inserted);
+                // One row can have thousands of steps, so a savepoint must not copy them each time.
+                move |write| {
+                    let (steps, otherwise) = steps_of(write);
+                    steps.pop();
+                    *otherwise = before;
+                }
+            });
+        } else {
+            self.writes.writes.push(Write::Update {
+                key: key.clone(),
+                steps: vec![change.number],
+                otherwise: change.otherwise,
+            });
+            self.sources.push(source);
         }
         Ok(())
     }
@@ -2797,11 +2916,12 @@ impl Open {
                 value: own.value.clone(),
                 open: None,
             };
-            self.writes.writes[row.write] = Write::ChangeRow {
+            let write = Write::ChangeRow {
                 key: key.clone(),
                 expected: version.expected(),
                 value: row.value.clone(),
             };
+            self.writes.writes.set(row.write, write);
             self.own.put(key, row);
         }
     }
@@ -2835,11 +2955,21 @@ impl Open {
             value,
         };
         if write < self.writes.len() {
-            self.writes.writes[write] = change;
+            self.writes.writes.set(write, change);
         } else {
             self.writes.writes.push(change);
             self.sources.push(source);
         }
+    }
+}
+
+/// The steps of a row that is still open, and what to insert if there is none.
+fn steps_of(write: &mut Write) -> (&mut Vec<StepNumber>, &mut Option<Arc<[u8]>>) {
+    match write {
+        Write::Update {
+            steps, otherwise, ..
+        } => (steps, otherwise),
+        other => unreachable!("{other:?} is not open"),
     }
 }
 
