@@ -507,6 +507,7 @@ async fn what_is_not_supported_is_refused() {
     for (sql, code) in [
         ("SELECT other.t.a FROM t", "42P01"),
         ("SELECT other.t.* FROM t", "42P01"),
+        ("SET other.timezone = 'UTC'", "42704"),
         ("ALTER TABLE t OWNER TO somebody", "42704"),
         ("SET search_path TO information_schema", "0A000"),
         ("SELECT +true", "42883"),
@@ -2094,7 +2095,11 @@ async fn a_row_that_comes_and_goes_can_be_added_to() {
     let take = async || {
         let client = server.connect().await;
         let mut taken = 0;
-        for round in 0..ROUNDS {
+        // Where there is no row yet, this is quick, and on a busy machine it can be over before the first one comes.
+        for round in 0..100 * ROUNDS {
+            if round >= ROUNDS && taken > 0 {
+                break;
+            }
             let sql = format!("DELETE FROM t WHERE a = {} RETURNING n", 1 + round % 3);
             let row = client.query_opt(&sql, &[]).await.unwrap();
             taken += row.map_or(0, |row| row.get::<_, i64>(0));
@@ -2269,14 +2274,13 @@ async fn readers_see_all_of_a_change_or_nothing() {
         let sql = format!("INSERT INTO t VALUES ({a}, 100, 0)");
         client.batch_execute(&sql).await.unwrap();
     }
-    // The writers go on until there are enough reads at the same time.
     let reads = std::cell::Cell::new(0);
     let writers = (0..6).map(async |n: usize| {
         let client = server.connect().await;
         let mut done = 0;
-        for round in 0..6000 {
+        for round in 0..6_000 {
             if round >= 60 && reads.get() > 10 {
-                break;
+                break; // On a busy machine, the reader needs longer.
             }
             let from = (n + round) * 5 % ROWS;
             let to = (n * 7 + round * round) % ROWS;

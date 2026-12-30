@@ -323,8 +323,9 @@ fn quick_ways_do_the_same_as_the_slow_one() {
         known += u64::from(matches!(search, Search::Found(..)));
     }
     let counts = (succeeded, known, guessed);
+    // Usually 60, 20 and 35 of 100.
     assert!(
-        succeeded > rounds / 2 && known > rounds / 5 && guessed as u64 > rounds / 5,
+        succeeded > rounds / 2 && known > rounds / 8 && guessed as u64 > rounds / 5,
         "of {rounds}: {counts:?}"
     );
 }

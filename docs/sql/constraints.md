@@ -67,7 +67,7 @@ INSERT INTO entries VALUES (99, 1, 50);
 ERROR:  23503: insert or update on table "entries" violates foreign key constraint "entries_account_fkey", because there is no "accounts" (id)=(99)
 ```
 
-- Whether that row is there is checked at the `COMMIT`. `INSERT … ON CONFLICT DO NOTHING` needs it also for a row that is skipped.
+- Whether that row is there is checked at the `COMMIT`.
 - A `DELETE` fails at once if there are rows that refer to one of its rows. To find them, it reads the whole other table, unless the
   foreign key is at the start of its primary key or of an index.
 - With `ON DELETE CASCADE`, the rows that refer to it are deleted too. `ON DELETE SET NULL` and `SET DEFAULT` keep them without the reference.
