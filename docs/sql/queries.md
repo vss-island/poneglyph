@@ -131,8 +131,8 @@ SELECT path FROM paths ORDER BY path;
 
 - **Add an index** for the column that leads to the next rows, here `parent`. Then every step reads only the rows that it needs.
 - **`UNION` instead of `UNION ALL` leaves out rows that were there before.** So it also ends in a graph with a circle.
-- **It ends after 5 minutes,** or when its rows need too much memory. Without a `WHERE`, `ORDER BY` or anything else that needs all rows,
-  a `LIMIT` ends it early.
+- **It ends after 5 minutes,** or when its rows need too much memory. A `LIMIT` ends it early only if it is a number in the query that
+  reads the rows, and that query has no `WHERE`, `ORDER BY`, subquery or anything else.
 
 ## DISTINCT
 

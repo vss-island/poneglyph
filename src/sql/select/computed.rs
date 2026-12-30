@@ -30,18 +30,7 @@ pub(super) fn run<S: Deref<Target = Select>>(
     };
     let args = args.iter().map(|e| e.eval(&no_columns));
     let args = args.collect::<Result<Vec<_>, _>>()?;
-    let sets = match function {
-        // Each array has its own column.
-        SetFunction::Unnest => args
-            .iter()
-            .map(|array| Items::of(*function, &[array]))
-            .collect(),
-        function => {
-            let args: Vec<_> = args.iter().collect();
-            Items::of(*function, &args).map(|items| vec![items])
-        }
-    };
-    let sets: Vec<_> = sets?;
+    let sets = Items::of_all(*function, &args)?;
     let count = sets.iter().map(Items::len).max().unwrap_or(0);
     for index in 0..count {
         check_series(index)?;
@@ -74,7 +63,29 @@ pub(super) enum Items<'a> {
     Numbers(i64, i64, usize),
 }
 
+/// How many rows a function returns, if that is known before it runs.
+pub(super) fn count(function: SetFunction, args: &[Expr]) -> Option<usize> {
+    let args = args.iter().map(|e| e.constant()?.ok());
+    let args = args.collect::<Option<Vec<_>>>()?;
+    let sets = Items::of_all(function, &args).ok()?;
+    sets.iter().map(Items::len).max()
+}
+
 impl<'a> Items<'a> {
+    /// What the function returns for these arguments, with an own list for each column.
+    fn of_all(function: SetFunction, args: &'a [Value]) -> Result<Vec<Self>, SqlError> {
+        match function {
+            SetFunction::Unnest => args
+                .iter()
+                .map(|array| Self::of(function, &[array]))
+                .collect(),
+            _ => {
+                let args: Vec<_> = args.iter().collect();
+                Ok(vec![Self::of(function, &args)?])
+            }
+        }
+    }
+
     pub fn of(function: SetFunction, args: &[&'a Value]) -> Result<Self, SqlError> {
         Ok(match (function, args) {
             (SetFunction::Position, _) => Self::Position,

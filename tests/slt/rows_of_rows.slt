@@ -489,3 +489,25 @@ DROP TABLE lc
 query ?
 DROP TABLE lt
 ----
+
+query ?
+SELECT ~1 + 1, (~1) + 1, 2 * ~3 - 1 - 1, -7 * ~6 - ~1, ~2 * 3, ~1 || 'a', ~5 & 3 + 1, - ~2 + 3
+----
+-3 -1 -4 63 -7 -2a 0 6
+
+query ?
+SELECT ~x + 1, ~x - x * 2 FROM generate_series(1, 3) x WHERE ~x + 1 < -2
+----
+-3 0
+-4 1
+-5 2
+
+query ?
+SELECT ~1 + 1 = -3, NOT ~1 + 1 = 0, 'abc' ~ 'b' AND ~1 - 1 = -1
+----
+t t t
+
+query ?
+SELECT count(*) FROM (VALUES (1)) v(a), unnest(ARRAY[a]) u0, unnest(ARRAY[a]) u1, unnest(ARRAY[a]) u2, unnest(ARRAY[a]) u3, unnest(ARRAY[a]) u4, unnest(ARRAY[a]) u5, unnest(ARRAY[a]) u6, unnest(ARRAY[a]) u7, unnest(ARRAY[a]) u8, unnest(ARRAY[a]) u9, unnest(ARRAY[a]) u10, unnest(ARRAY[a]) u11, unnest(ARRAY[a]) u12, unnest(ARRAY[a]) u13, unnest(ARRAY[a]) u14, unnest(ARRAY[a]) u15, unnest(ARRAY[a]) u16, unnest(ARRAY[a]) u17, unnest(ARRAY[a]) u18, unnest(ARRAY[a]) u19, unnest(ARRAY[a]) u20, unnest(ARRAY[a]) u21, unnest(ARRAY[a]) u22, unnest(ARRAY[a]) u23, unnest(ARRAY[a]) u24, unnest(ARRAY[a]) u25, unnest(ARRAY[a]) u26, unnest(ARRAY[a]) u27, unnest(ARRAY[a]) u28, unnest(ARRAY[a]) u29, unnest(ARRAY[a]) u30, unnest(ARRAY[a]) u31, unnest(ARRAY[a]) u32, unnest(ARRAY[a]) u33, unnest(ARRAY[a]) u34, unnest(ARRAY[a]) u35, unnest(ARRAY[a]) u36, unnest(ARRAY[a]) u37, unnest(ARRAY[a]) u38, unnest(ARRAY[a]) u39, unnest(ARRAY[a]) u40, unnest(ARRAY[a]) u41, unnest(ARRAY[a]) u42, unnest(ARRAY[a]) u43, unnest(ARRAY[a]) u44, unnest(ARRAY[a]) u45, unnest(ARRAY[a]) u46, unnest(ARRAY[a]) u47, unnest(ARRAY[a]) u48, unnest(ARRAY[a]) u49, unnest(ARRAY[a]) u50, unnest(ARRAY[a]) u51, unnest(ARRAY[a]) u52, unnest(ARRAY[a]) u53, unnest(ARRAY[a]) u54, unnest(ARRAY[a]) u55, unnest(ARRAY[a]) u56, unnest(ARRAY[a]) u57, unnest(ARRAY[a]) u58, unnest(ARRAY[a]) u59, unnest(ARRAY[a]) u60, unnest(ARRAY[a]) u61, unnest(ARRAY[a]) u62, unnest(ARRAY[a]) u63, unnest(ARRAY[a]) u64, unnest(ARRAY[a]) u65, unnest(ARRAY[a]) u66, unnest(ARRAY[a]) u67, unnest(ARRAY[a]) u68, unnest(ARRAY[a]) u69, unnest(ARRAY[a]) u70, unnest(ARRAY[a]) u71, unnest(ARRAY[a]) u72, unnest(ARRAY[a]) u73, unnest(ARRAY[a]) u74, unnest(ARRAY[a]) u75, unnest(ARRAY[a]) u76, unnest(ARRAY[a]) u77, unnest(ARRAY[a]) u78, unnest(ARRAY[a]) u79, unnest(ARRAY[a]) u80, unnest(ARRAY[a]) u81, unnest(ARRAY[a]) u82, unnest(ARRAY[a]) u83, unnest(ARRAY[a]) u84, unnest(ARRAY[a]) u85, unnest(ARRAY[a]) u86, unnest(ARRAY[a]) u87, unnest(ARRAY[a]) u88, unnest(ARRAY[a]) u89, unnest(ARRAY[a]) u90, unnest(ARRAY[a]) u91, unnest(ARRAY[a]) u92, unnest(ARRAY[a]) u93, unnest(ARRAY[a]) u94, unnest(ARRAY[a]) u95, unnest(ARRAY[a]) u96, unnest(ARRAY[a]) u97, unnest(ARRAY[a]) u98
+----
+1

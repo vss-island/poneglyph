@@ -9,7 +9,9 @@ use sqlparser::ast::{self, SetExpr, SetOperator, SetQuantifier};
 
 use super::operation::plan_input;
 use super::with::{Named, Reader, uses};
-use super::{Derived, JoinKind, Joined, OutputColumn, Select, Tables, blank_query};
+use super::{
+    Derived, JoinKind, Joined, Operation, OperationKind, OutputColumn, Select, Tables, blank_query,
+};
 use crate::sql::bind::{Around, Binder, Scope};
 use crate::sql::catalog::Relation;
 use crate::sql::error::{SqlError, code};
@@ -116,6 +118,10 @@ pub(super) fn plan_recursive(
             let message = format!("{reference} must not appear within an outer join");
             return Err(wrong(message));
         }
+        Place::Compared(name) => {
+            let message = format!("{reference} must not appear within {name}");
+            return Err(wrong(message));
+        }
         Place::Aggregated => {
             let message =
                 "aggregate functions are not allowed in a recursive query's recursive term";
@@ -149,6 +155,8 @@ enum Place {
     Nowhere,
     /// Where an outer join can have nulls instead.
     Nullable,
+    /// Where this operation needs all rows, and not only the last ones, to leave out others or to count them.
+    Compared(&'static str),
     /// Where the result depends on all rows, and not only on the last ones.
     Aggregated,
 }
@@ -161,9 +169,15 @@ impl Select {
                 Relation::Query(query) => query.select.place_of(of),
                 Relation::Windowed(windowed) => windowed.rows.place_of(of),
                 Relation::Operation(operation) => {
-                    let mut places = operation.inputs.iter().map(|input| input.place_of(of));
-                    let found = places.find(|place| *place != Place::Nowhere);
-                    found.unwrap_or(Place::Nowhere)
+                    let places = operation.inputs.iter().map(|input| input.place_of(of));
+                    let mut places = places.enumerate();
+                    match places.find(|(_, place)| *place != Place::Nowhere) {
+                        None => Place::Nowhere,
+                        Some((input, Place::Fine)) if operation.compares(input) => {
+                            Place::Compared(operation.kind.name())
+                        }
+                        Some((_, place)) => place,
+                    }
                 }
                 _ => Place::Nowhere,
             };
@@ -181,6 +195,17 @@ impl Select {
             return place;
         }
         Place::Nowhere
+    }
+}
+
+impl Operation {
+    /// Whether one more row of this input can leave out rows of the others, or make them count.
+    fn compares(&self, input: usize) -> bool {
+        match self.kind {
+            OperationKind::Union => false,
+            OperationKind::Intersect => self.is_all,
+            OperationKind::Except => self.is_all || input > 0,
+        }
     }
 }
 

@@ -233,13 +233,13 @@ impl Select {
             && self.grouping.is_none()
             && self.order.is_empty()
             && self.subqueries.is_empty();
-        let number = |e: &Option<Expr>| match e {
-            Some(e) => e.eval(&no_columns),
-            None => Ok(Value::Int(0)),
+        // With a subquery, the limit isn't known yet.
+        let (true, Some(limit)) = (shows_all, &self.limit) else {
+            return Ok(None);
         };
-        let numbers = (number(&self.limit)?, number(&self.offset)?);
-        Ok(match numbers {
-            _ if !shows_all || self.limit.is_none() => None,
+        let offset = self.offset.as_ref().map(|e| e.eval(&no_columns));
+        let offset = offset.unwrap_or(Ok(Value::Int(0)))?;
+        Ok(match (limit.eval(&no_columns)?, offset) {
             (Value::Int(limit), Value::Int(offset)) => {
                 usize::try_from(limit.saturating_add(offset)).ok()
             }

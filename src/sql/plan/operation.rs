@@ -38,7 +38,7 @@ pub(crate) enum OperationKind {
 }
 
 impl OperationKind {
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Self::Union => "UNION",
             Self::Intersect => "INTERSECT",

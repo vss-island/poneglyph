@@ -125,10 +125,16 @@ pub(in crate::sql) fn cost(relation: &Relation, filter: Option<&Expr>) -> usize 
             Some(Ok(rows)) if rows.len() <= FEW_ROWS => 1,
             _ => of_one(Access::Everything),
         },
-        Relation::Computed(computed) => match &computed.source {
-            Source::Values(rows) if rows.len() > FEW_ROWS => of_one(Access::Everything),
-            _ => 1,
-        },
+        Relation::Computed(computed) => {
+            let count = match &computed.source {
+                Source::Values(rows) => Some(rows.len()),
+                Source::Function { function, args, .. } => super::computed::count(*function, args),
+            };
+            match count {
+                Some(count) if count > FEW_ROWS => of_one(Access::Everything),
+                _ => 1,
+            }
+        }
         _ => of_one(Access::Everything),
     }
 }
