@@ -43,8 +43,8 @@ poneglyph --listen 127.0.0.1:6432 /tmp/ledger
 psql -h 127.0.0.1            # or with: -p 6432
 ```
 
-Any name of a user and a database is accepted, because there are no passwords and there is only one database. For the
-same reason, the server refuses to listen on an address that other machines can reach.
+Any name of a user and a database is accepted, because there is only one database, and no user has a password yet. So
+only clients on this machine can connect. [Passwords and encryption](../run/passwords.md) shows how others can.
 
 ```sql
 CREATE TABLE hello (id integer PRIMARY KEY, message text NOT NULL);

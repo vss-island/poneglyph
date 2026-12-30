@@ -257,7 +257,8 @@ fn valid_message(rng: &mut Rng) -> Vec<u8> {
     }
 }
 
-fn send_garbage(address: SocketAddr, rng: &mut Rng) {
+/// Returns all that the server has answered.
+fn send_garbage(address: SocketAddr, rng: &mut Rng) -> Vec<u8> {
     let mut stream = TcpStream::connect(address).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -301,6 +302,28 @@ fn send_garbage(address: SocketAddr, rng: &mut Rng) {
             "the server neither answers nor hangs up: {bytes:?}"
         );
     }
+    answer
+}
+
+/// The same messages, but to a server that asks for a password first.
+#[test]
+fn broken_messages_let_nobody_in() {
+    count_panics();
+    let server = Server::start(2);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let client = runtime.block_on(server.connect());
+    let run = |sql: &str| runtime.block_on(ask(&client, sql, Protocol::Simple));
+    run("CREATE TABLE t (a integer PRIMARY KEY, b text)").unwrap();
+    run("CREATE USER test PASSWORD 'a long random text'").unwrap();
+    for_seeds(1_000, |seed| {
+        let answer = send_garbage(server.address, &mut Rng(seed));
+        check_no_panics();
+        let has = |message: &[u8]| answer.windows(message.len()).any(|part| part == message);
+        // `AuthenticationOk`. The library says that it is ready after every error, also before it hangs up.
+        let is_in = has(b"R\0\0\0\x08\0\0\0\0");
+        assert!(!is_in, "{answer:?}");
+    });
+    assert_eq!(run("SELECT count(*) FROM t").unwrap(), [["0"]]);
 }
 
 #[test]

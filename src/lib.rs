@@ -31,7 +31,7 @@ mod watchers;
 pub use backup::{Backup, BackupReceipt};
 pub use cluster::{Cluster, ShardPlace};
 pub use connection::{Connection, Rows};
-pub use server::{serve, serve_until};
+pub use server::{ServeOptions, Tls, serve, serve_until, serve_with};
 pub use sql::Database;
 pub use sql::error::SqlError;
 pub use sql::float::{Double, Real};

@@ -31,8 +31,9 @@ use super::select::subquery::Answers;
 use super::sequence::{NewSequence, Numbers};
 use super::system::{CatalogFunction, Known};
 use super::templates::{Search, StatementSearch, can_repeat};
+use super::user;
 use super::value::{Type, Value};
-use super::{Database, ledger_error, read_error, select};
+use super::{Database, USER, ledger_error, read_error, select};
 use crate::actor::now;
 use crate::numbers::{StepNumber, TableNumber, Time};
 use crate::record::{Key, TABLES_SHARD};
@@ -131,6 +132,8 @@ enum Source {
     Index(String),
     /// The same for a sequence.
     Sequence(String),
+    /// The same for a user.
+    User(String),
     /// The last number of a new sequence.
     Numbers(String),
     /// Tables and indexes that are dropped or altered.
@@ -163,7 +166,7 @@ impl Source {
             | Self::Numbers(name)
             | Self::Unique { name, .. } => name,
             Self::Referred { by: (table, _), .. } => &table.name,
-            Self::Tables => "",
+            Self::Tables | Self::User(_) => "",
         }
     }
 
@@ -173,6 +176,7 @@ impl Source {
             Self::Table(name) | Self::Index(name) | Self::Sequence(name) | Self::Numbers(name) => {
                 format!("\"{name}\"")
             }
+            Self::User(name) => format!("role \"{name}\""),
             Self::Tables => "a table".into(),
             Self::Unique { values, .. } => values.clone(),
             Self::Referred { row, .. } => row.clone(),
@@ -430,6 +434,11 @@ impl Session {
             Some(open) if open.failed => Status::Failed,
             Some(_) => Status::InTransaction,
         }
+    }
+
+    /// Says who the client is, once it has signed in.
+    pub fn set_user(&self, name: &str) {
+        self.numbers.set_user(name);
     }
 
     /// Must be called after an error that did not come from this session.
@@ -722,6 +731,7 @@ impl Session {
                 return Err(match plan {
                     Plan::Drop(_)
                     | Plan::Alter(_)
+                    | Plan::User(_)
                     | Plan::CreateTable { .. }
                     | Plan::CreateIndex(_) => error,
                     _ => tables_changed(),
@@ -850,6 +860,10 @@ impl Session {
                 self.change_tables(tag, |open, db| open.drop_tables(db, drop))
                     .await?;
                 Ok(Outcome::Done(tag))
+            }
+            Plan::User(plan) => {
+                self.change_users(plan).await?;
+                Ok(Outcome::Done(plan.tag()))
             }
             Plan::Alter(alter) => {
                 let tag = match alter {
@@ -1718,6 +1732,9 @@ impl Session {
                 Source::Table(name) | Source::Index(name) | Source::Sequence(name) => {
                     table_exists(name)
                 }
+                // Two clients have given the built-in user a password.
+                Source::User(name) if name == USER => tables_changed(),
+                Source::User(name) => user::user_exists(name),
                 Source::Numbers(_) => tables_changed(),
                 Source::Unique {
                     values,
@@ -1768,8 +1785,8 @@ impl Session {
             false => e,
         });
         let is_change = |source: &Source| {
-            use Source::{Index, Sequence, Table, Tables};
-            matches!(source, Table(_) | Index(_) | Sequence(_) | Tables)
+            use Source::{Index, Sequence, Table, Tables, User};
+            matches!(source, Table(_) | Index(_) | Sequence(_) | User(_) | Tables)
         };
         if result.is_ok() {
             self.numbers.keep_new(used_sequences.into_iter());
@@ -1960,12 +1977,14 @@ impl Open {
     ) -> Result<(bool, Option<Unchecked>), SqlError> {
         let catalog = self.own.catalog(db);
         let now = self.started_at.clone();
+        let numbers = self.own.numbers.as_ref();
+        let user = numbers.map_or_else(|| USER.into(), |numbers| numbers.user());
         let Some(Altered {
             mut change,
             mut indexes,
             sequences,
             mut unchecked,
-        }) = alter.resolve(&catalog, &now)?
+        }) = alter.resolve(&catalog, &now, &user)?
         else {
             return Ok((false, None));
         };
@@ -2906,6 +2925,7 @@ mod cascade;
 mod deferred;
 mod new_tables;
 mod unique;
+mod users;
 mod with_changes;
 
 #[cfg(test)]

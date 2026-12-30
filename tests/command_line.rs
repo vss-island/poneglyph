@@ -71,9 +71,28 @@ fn wrong_options_are_explained_and_make_nothing() {
         (&[db, "--shards", "x"], "from 1 to 65534"),
         (&[db, "--listen"], "--listen needs a value"),
         (&[db, "--listen", "localhost"], "is not an address"),
-        (&[db, "--listen", "0.0.0.0:0"], "no passwords"),
-        (&[db, "--listen", "192.0.2.1:0"], "no passwords"),
-        (&[db, "--listen", "[::]:0"], "no passwords"),
+        (
+            &[db, "--listen", "0.0.0.0:0", "--no-passwords"],
+            "only for this machine",
+        ),
+        (
+            &[db, "--no-passwords", "--listen", "[::]:0"],
+            "only for this machine",
+        ),
+        (&[db, "--tls-cert", "c"], "both --tls-cert and --tls-key"),
+        (&[db, "--tls-key", "c"], "both --tls-cert and --tls-key"),
+        (
+            &["--restore", "b", db, "--tls-key", "c"],
+            "no other options",
+        ),
+        (
+            &["--cluster", "c", "--show-shards", "--no-passwords"],
+            "with nothing else",
+        ),
+        (
+            &["--new-cluster", db, "--nodes", "a:1", "--no-passwords"],
+            "only goes with",
+        ),
         (&[db, "--shards", "2", "--shards", "3"], "only once"),
         (&[db, "--create"], "needs both --cluster and --node"),
         (&[db, "--node", "1"], "needs both --cluster and --node"),
@@ -171,6 +190,47 @@ fn a_database_is_made_once_and_keeps_its_shards() {
     drop(server);
     let (_server, lines) = start(&path, &["--shards", "4"]);
     assert!(lines[0].contains("has 3 shards already"), "{lines:?}");
+}
+
+/// The server says so before it makes anything.
+#[test]
+fn certificates_are_checked_at_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    let make = |name: &str| {
+        let made = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let (cert, key) = (file(&format!("{name}.crt")), file(&format!("{name}.key")));
+        std::fs::write(&cert, made.cert.pem()).unwrap();
+        std::fs::write(&key, made.signing_key.serialize_pem()).unwrap();
+        (cert, key)
+    };
+    let ((cert, key), (other, _)) = (make("one"), make("two"));
+    let db = file("db");
+    for (cert, key, message) in [
+        (&file("none"), &key, "can't read"),
+        (&cert, &file("none"), "can't read"),
+        (&key, &key, "there is none in the file"),
+        (&cert, &cert, "can't read the private key"),
+        (
+            &other,
+            &key,
+            "can't use the certificate with this private key",
+        ),
+    ] {
+        let args = [
+            &db,
+            "--listen",
+            "127.0.0.1:0",
+            "--tls-cert",
+            cert,
+            "--tls-key",
+            key,
+        ];
+        let (code, _, err) = run(&args);
+        assert!(code == Some(1) && err.contains(message), "{err}");
+        assert!(!Path::new(&db).exists());
+    }
+    let (_server, _) = start(Path::new(&db), &["--tls-cert", &cert, "--tls-key", &key]);
 }
 
 #[test]

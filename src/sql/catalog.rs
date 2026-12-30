@@ -13,6 +13,7 @@ use super::interval::Interval;
 use super::plan::{self, Computed, Derived, Operation, Reader, Windowed};
 use super::sequence::{NewSequence, SEQUENCE_VERSION, Sequence};
 use super::system::{SchemaTable, System};
+use super::user::{self, USER_VERSION, User, Users};
 use super::value::{POSTGRES_EPOCH, Type, Value, out_of_range};
 use crate::numbers::{RowPlace, TableNumber, Time};
 use crate::state;
@@ -191,6 +192,7 @@ pub(crate) enum Listing {
     Table(Table),
     Index((TableNumber, Version), String, NewIndex),
     Sequence((TableNumber, Version), String, NewSequence),
+    User(String, User),
 }
 
 impl Listing {
@@ -204,6 +206,10 @@ impl Listing {
         if version == Value::Int(SEQUENCE_VERSION) {
             let sequence = NewSequence::decode(definition)?;
             return Some(Self::Sequence((number, redefined), name.into(), sequence));
+        }
+        if version == Value::Int(USER_VERSION) {
+            let (name, user) = user::decode(number, name, definition)?;
+            return Some(Self::User(name, user));
         }
         let is_index = [INDEX_VERSION, UNIQUE_VERSION, UNFILLED_VERSION].contains(&match version {
             Value::Int(version) => version,
@@ -606,7 +612,9 @@ impl Relation {
     /// The columns with this name, or the one that [`Self::name_of_position`] has given it to. Only a query
     /// can have several.
     pub fn positions(&self, name: &str) -> impl Iterator<Item = usize> {
-        let position = name.strip_prefix(POSITION).and_then(|n| n.parse().ok());
+        let position = name
+            .strip_prefix(POSITION)
+            .and_then(|n| n.parse::<usize>().ok());
         let columns = self.columns().iter().enumerate();
         let found = columns.filter(move |(index, c)| match position {
             Some(position) => *index == position,
@@ -1124,6 +1132,7 @@ pub(crate) struct Catalog {
     /// The names of all indexes, with those of their tables.
     indexes: HashMap<String, (String, TableNumber)>,
     sequences: Sequences,
+    pub users: Users,
     /// What the system tables show of it, once somebody has asked.
     system: OnceLock<Arc<System>>,
     /// The tables that refer to the one with this name, and which of their references do.
@@ -1207,6 +1216,7 @@ impl Catalog {
         let mut tables = HashMap::new();
         let mut indexes = HashMap::new();
         let mut sequences = Sequences::default();
+        let mut users = Users::default();
         for listing in listings {
             match listing {
                 Listing::Table(table) => {
@@ -1221,6 +1231,7 @@ impl Catalog {
                     let of = tables.get_mut(&new.table)?;
                     sequences.add(of, number, name, &new, false)?;
                 }
+                Listing::User(name, user) => users.insert(name, user),
             }
         }
         let tables: HashMap<_, _> = tables
@@ -1232,6 +1243,7 @@ impl Catalog {
             tables,
             indexes,
             sequences,
+            users,
             changes,
             edition,
             list: [].into(),
@@ -1305,6 +1317,7 @@ impl Catalog {
                 let added = new.sequences.add(table, numbers, name, &sequence, true);
                 added.ok_or_else(unknown)?;
             }
+            Listing::User(name, user) => new.users.insert(name, user),
         }
         new.referrers = referrers(&new.tables);
         let entry = state::Table {

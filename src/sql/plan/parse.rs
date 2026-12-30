@@ -1,5 +1,5 @@
-//! Reads SQL text: splits it into statements, and finds `BACKUP TO`, `SET CONSTRAINTS` and `ALTER SEQUENCE`, which the parser doesn't
-//! know.
+//! Reads SQL text: splits it into statements, and finds `BACKUP TO`, `SET CONSTRAINTS`, `ALTER SEQUENCE` and
+//! `CREATE USER`, which the parser doesn't know.
 
 use std::ops::ControlFlow;
 use std::path::PathBuf;
@@ -109,7 +109,7 @@ fn parse_with<T: VisitMut>(
         .map_err(|e| syntax(e.to_string()))?;
     check_depth(tokens.iter().map(|t| &t.token))?;
     let has_complement = tokens.iter().any(|t| t.token == Token::Tilde);
-    let tokens = with_sequences(with_constraints(tokens));
+    let tokens = with_users(with_sequences(with_constraints(tokens)));
     let mut parser = Parser::new(&dialect).with_tokens_with_locations(tokens);
     let mut found = read(&mut parser)
         .map_err(|e| syntax(e.to_string().replacen("sql parser error: ", "", 1)))?;
@@ -271,6 +271,52 @@ fn with_sequences(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
             tokens.splice(of..=of, new.map(TokenWithSpan::wrap));
             start += 2;
         }
+    }
+    tokens
+}
+
+/// Makes a `CREATE ROLE … LOGIN` out of each `CREATE USER`, and `ALTER ROLE` out of `ALTER USER`. The parser only knows
+/// `USER` from other databases. It also doesn't know `ENCRYPTED PASSWORD`, which says nothing more.
+fn with_users(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let is = |token: &Token, word: Keyword| matches!(token, Token::Word(w) if w.quote_style.is_none() && w.keyword == word);
+    if !(tokens.iter()).any(|t| is(&t.token, Keyword::USER) || is(&t.token, Keyword::ROLE)) {
+        return tokens;
+    }
+    let mut start = 0;
+    while start < tokens.len() {
+        let rest = tokens[start..].iter();
+        let length = rest.take_while(|t| t.token != Token::SemiColon).count();
+        let mut words =
+            (start..start + length).filter(|i| !matches!(tokens[*i].token, Token::Whitespace(_)));
+        let first = (words.next(), words.next());
+        let words: Vec<_> = words.collect();
+        let mut end = start + length;
+        if let (Some(verb), Some(object)) = first
+            && let is_create = is(&tokens[verb].token, Keyword::CREATE)
+            && (is_create || is(&tokens[verb].token, Keyword::ALTER))
+            && let is_user = is(&tokens[object].token, Keyword::USER)
+            && (is_user || is(&tokens[object].token, Keyword::ROLE))
+        {
+            if is_user {
+                tokens[object].token = Token::make_keyword("ROLE");
+            }
+            // The first one is the name.
+            let options = || words.iter().skip(1).map(|i| &tokens[*i].token);
+            let says_login = options().any(|t| is(t, Keyword::LOGIN) || is(t, Keyword::NOLOGIN));
+            for pair in words[1.min(words.len())..].windows(2).rev() {
+                if matches!(&tokens[pair[0]].token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("encrypted"))
+                    && is(&tokens[pair[1]].token, Keyword::PASSWORD)
+                {
+                    tokens.remove(pair[0]);
+                    end -= 1;
+                }
+            }
+            if is_create && is_user && !says_login && !words.is_empty() {
+                tokens.insert(end, TokenWithSpan::wrap(Token::make_keyword("LOGIN")));
+                end += 1;
+            }
+        }
+        start = end + 1;
     }
     tokens
 }

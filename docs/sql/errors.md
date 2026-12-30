@@ -21,8 +21,9 @@ Errors have the same five-letter codes as in Postgres, which every driver shows.
 | `0A000` | The feature doesn't exist here. The hint often names another way. See [What is supported](support.md) |
 | `42601` | The syntax is wrong, or unknown |
 | `42P01`, `42703`, `42883` | There is no such table, column or function. `42883` also comes if a function exists, but not for these types |
-| `42704`, `3B001` | There is no such setting, index or constraint, or no such savepoint |
-| `42P07`, `42701`, `42710` | There is a table or index, column or constraint with this name already |
+| `42704`, `3B001` | There is no such setting, index, constraint or user, or no such savepoint |
+| `42P07`, `42701`, `42710` | There is a table or index, column, constraint or user with this name already |
+| `42939` | A user can't have this name |
 | `42702`, `42725` | A name could mean several columns or functions. Put the table in front, or cast an argument |
 | `42803`, `42P20` | An aggregate or window function is where it can't be, or a column isn't in `GROUP BY` |
 | `42804`, `42809` | A value has the wrong type, or a function is used in the wrong way |
@@ -47,7 +48,9 @@ Errors have the same five-letter codes as in Postgres, which every driver shows.
 | `25P02` | An earlier statement of this transaction has failed. Send `ROLLBACK` |
 | `25001`, `25P01` | The statement can't be inside `BEGIN`, or only there |
 | `25006` | The transaction is `READ ONLY` |
-| `55000` | A backup couldn't be made. The message says why |
+| `55000` | A backup couldn't be made, or a user is the last one with a password. The message says which |
+| `55006` | You can't drop the user that you are |
+| `28000`, `28P01` | The client may not connect: [without a password, or with a wrong one](../run/troubleshooting.md#a-client-cant-connect) |
 
 ## Errors about size or the machine
 

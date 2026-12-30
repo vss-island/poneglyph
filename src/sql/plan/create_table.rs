@@ -19,6 +19,7 @@ use crate::sql::catalog::{Column, Default, Limit, Numbered, Table};
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::{Expr, Function};
 use crate::sql::sequence::{NewSequence, Options};
+use crate::sql::system::CatalogFunction;
 use crate::sql::value::{Type, Value};
 
 /// The most columns of a table, as in Postgres.
@@ -600,7 +601,8 @@ pub(super) fn plan_default(e: &Ast, column: &Column) -> Result<Option<Default>, 
                 value => Default::Constant(value),
             },
             None => {
-                if expr.looks_up()
+                let looks_up = |e: &Expr| matches!(e, Expr::Catalog(f, ..) if *f != CatalogFunction::CurrentUser);
+                if expr.has(looks_up)
                     || !around.is_empty()
                     || expr.has(|e| matches!(e, Expr::Param(_)))
                 {

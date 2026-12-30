@@ -377,6 +377,13 @@ pub(super) const DEFINITIONS: &[Definition] = &[
                   typcollation oid, typdefaultbin? text, typdefault? text, typacl? text[]",
     },
     Definition {
+        name: "pg_user",
+        oid: 12014,
+        is_view: true,
+        columns: "usename? text, usesysid? oid, usecreatedb? bool, usesuper? bool, userepl? bool, \
+                  usebypassrls? bool, passwd? text, valuntil? timestamptz, useconfig? text[]",
+    },
+    Definition {
         name: "pg_user_mapping",
         oid: 1418,
         is_view: false,

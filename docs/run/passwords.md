@@ -1,0 +1,80 @@
+# Passwords and encryption
+
+A new database lets in everybody on the same machine, with any name, and nobody from other machines. That changes when the first user gets
+a password: from then on, every client needs a user and a password.
+
+## Let other machines connect
+
+**1. Make a user**, while the server still only listens on its own machine:
+
+```sql
+CREATE USER app PASSWORD 'a long random text';
+```
+
+With `\password app`, `psql` asks for a new password for a user that is already there, and the server never sees it.
+
+**2. Get a certificate** for the name of the server, as PEM files. Any authority will do, also one of your own. For a first try, make one that
+only your clients trust:
+
+```sh
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 -keyout server.key -out server.crt \
+  -subj /CN=db1.example.com -addext subjectAltName=DNS:db1.example.com
+```
+
+**3. Start the server on all addresses:**
+
+```sh
+poneglyph --listen 0.0.0.0:5432 --tls-cert server.crt --tls-key server.key /var/lib/poneglyph
+```
+
+**4. Connect:**
+
+```sh
+psql "host=db1.example.com user=app sslmode=verify-full sslrootcert=server.crt"
+```
+
+With `sslmode=verify-full`, the client makes sure that it talks to your server. `sslmode=require` only encrypts.
+
+The server reads the certificate when it starts, so restart it when you have a new one. In a [cluster](cluster.md), all nodes have the same
+users. Start each with these options, and with a certificate for its own name.
+
+## Who can connect
+
+| | No user has a password | A user has one |
+| --- | --- | --- |
+| From the same machine | Everybody, as the user `poneglyph` if the name is unknown | With a password. TLS is up to the client |
+| From other machines | Nobody | With a password. If the server has a certificate, only with TLS |
+
+Without a certificate, clients on other machines can connect too, but then others in the network can read what they send. Do that only in a
+network that you trust. A client that connects never sends the password itself, with or without TLS, but `CREATE USER` does.
+
+## Change users
+
+| Statement | What it does |
+| --- | --- |
+| `CREATE USER ann PASSWORD '…'` | Makes a user. Without a password, that user can't connect once others have one |
+| `ALTER USER ann PASSWORD '…'` | Changes the password. Connections that are open stay open |
+| `ALTER USER ann PASSWORD NULL` | Keeps the user from connecting |
+| `ALTER USER ann RENAME TO anna` | Changes the name |
+| `DROP USER ann` | Removes the user. The rows that `ann` has written stay |
+| `SELECT rolname FROM pg_roles` | Shows all users, like `\du` in `psql` |
+
+- **Every user may do everything,** also change other users. There is no `GRANT` yet, and options that would allow less, such as
+  `NOSUPERUSER`, are refused.
+- The user `poneglyph` is always there, and has no password until you give it one.
+- The last password can't be removed, because anyone could connect then.
+- `current_user` is the name of the user who is connected. With a column such as `made_by text DEFAULT current_user`, a table keeps who has
+  added each row.
+- The database doesn't keep the passwords, only a text to check them with (SCRAM-SHA-256, as in Postgres). Whoever gets the files or a backup
+  can still try out weak ones, so take long random ones.
+
+## When nobody knows a password any more
+
+Stop the server, and start it with `--no-passwords`. It then lets in everybody on the same machine, and nobody else:
+
+```sh
+poneglyph --no-passwords /var/lib/poneglyph
+psql -h 127.0.0.1 -c "ALTER USER app PASSWORD 'another long random text'"
+```
+
+Then start it again without that option.

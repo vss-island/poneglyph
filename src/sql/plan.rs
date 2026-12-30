@@ -29,6 +29,8 @@ pub(super) use settings::{check_setting, no_setting, setting};
 use settings::{plan_set, transaction_modes};
 pub(super) use subquery::plan_subquery;
 pub(crate) use subquery::{Derived, Subquery, SubqueryKind};
+pub(crate) use user::{UserChange, UserPlan};
+use user::{plan_alter_user, plan_create_user};
 pub(crate) use window::Windowed;
 pub(crate) use with::{Kept, Named, Reader, Tables, With};
 use with::{plan_with, uses};
@@ -61,6 +63,7 @@ mod recursive;
 mod reference;
 mod settings;
 mod subquery;
+mod user;
 mod window;
 mod with;
 mod with_changes;
@@ -84,6 +87,7 @@ pub(crate) enum Plan {
     },
     CreateIndex(IndexPlan),
     Drop(DropPlan),
+    User(UserPlan),
     Alter(AlterPlan),
     Begin {
         read_only: bool,
@@ -436,6 +440,8 @@ pub(crate) fn plan(
         Sql::CreateIndex(create) => plan_create_index(create),
         Sql::Truncate { .. } => Err(SqlError::unsupported("TRUNCATE").hint("Use DELETE.")),
         Sql::Drop { .. } => plan_drop(sql),
+        Sql::CreateRole(create) => plan_create_user(create),
+        Sql::AlterRole { name, operation } => plan_alter_user(name, operation),
         Sql::AlterTable(alter) => plan_alter_table(alter, catalog),
         Sql::AlterIndex { name, operation } => plan_alter_index(name, operation),
         Sql::StartTransaction {

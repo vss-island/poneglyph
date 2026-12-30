@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use mimalloc::MiMalloc;
-use poneglyph::{Backup, Cluster, Database, Error, ShardId};
+use poneglyph::{Backup, Cluster, Database, Error, ServeOptions, ShardId, Tls};
 
 /// The server allocates for every value and row. Payments are 10% to 25% faster with this than with the allocator of glibc.
 #[global_allocator]
@@ -35,8 +35,14 @@ below. The last four work while the database runs: they show where the shards ar
 another node, move everything from one node to another, and change how many copies there are.
 
 Options:
-  --listen <address>  Where to accept connections (default 127.0.0.1:5432). It has to be an address
-                      of this machine only, because there are no passwords yet.
+  --listen <address>  Where to accept connections (default 127.0.0.1:5432), for example 0.0.0.0:5432
+                      for all addresses of this machine. Clients on other machines can only connect
+                      once a user has a password: CREATE USER ann PASSWORD '...'
+  --tls-cert <file>   A certificate as a PEM file, to encrypt the connections of clients. Those on
+                      other machines have to do that then.
+  --tls-key <file>    The certificate's private key.
+  --no-passwords      Let clients on this machine in without a password, and no others. For when nobody
+                      knows a password any more.
   --shards <number>   The number of shards of a new database (default: one for each CPU). It can't
                       be changed later.
 
@@ -113,7 +119,15 @@ enum Command {
         listen: SocketAddr,
         shards: Option<u16>,
         node: Option<NodeOptions>,
+        access: AccessOptions,
     },
+}
+
+#[derive(Default)]
+struct AccessOptions {
+    /// The files with the certificate and its key.
+    tls: Option<(PathBuf, PathBuf)>,
+    no_passwords: bool,
 }
 
 struct NodeOptions {
@@ -143,6 +157,7 @@ fn command() -> Result<Command, String> {
     let (mut show_shards, mut move_shard, mut from, mut to) = (false, None, None, None);
     let (mut replace_node, mut with, mut set_copies) = (None, None, None);
     let (mut copies, mut restore, mut until) = (None, None, None);
+    let (mut tls_cert, mut tls_key, mut no_passwords) = (None, None, false);
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         let Some(name) = arg.to_str().filter(|a| a.starts_with('-')) else {
@@ -157,6 +172,10 @@ fn command() -> Result<Command, String> {
                 create = true;
                 continue;
             }
+            "--no-passwords" => {
+                no_passwords = true;
+                continue;
+            }
             "--show-shards" => {
                 show_shards = true;
                 continue;
@@ -167,6 +186,8 @@ fn command() -> Result<Command, String> {
         match name {
             "--cluster" => set(&mut cluster, name, PathBuf::from(path()?))?,
             "--new-cluster" => set(&mut new_cluster, name, PathBuf::from(path()?))?,
+            "--tls-cert" => set(&mut tls_cert, name, PathBuf::from(path()?))?,
+            "--tls-key" => set(&mut tls_key, name, PathBuf::from(path()?))?,
             "--restore" => set(&mut restore, name, PathBuf::from(path()?))?,
             "--listen" | "--shards" | "--copies" | "--nodes" | "--node" | "--node-listen"
             | "--move-shard" | "--from" | "--to" | "--replace-node" | "--with" | "--set-copies"
@@ -221,6 +242,7 @@ fn command() -> Result<Command, String> {
         }
     }
 
+    let is_about_access = no_passwords || tls_cert.is_some() || tls_key.is_some();
     let operator = [
         show_shards,
         move_shard.is_some(),
@@ -242,6 +264,7 @@ fn command() -> Result<Command, String> {
             create,
             restore.is_some(),
             until.is_some(),
+            is_about_access,
         ];
         let cluster = cluster.filter(|_| !others.contains(&true));
         let command = cluster.and_then(|cluster| match operator {
@@ -276,7 +299,7 @@ fn command() -> Result<Command, String> {
     };
     if let Some(file) = new_cluster {
         let is_alone = directory.is_none() && listen.is_none() && cluster.is_none();
-        if !is_alone || node.is_some() || create || node_listen.is_some() {
+        if !is_alone || is_about_access || node.is_some() || create || node_listen.is_some() {
             return Err(
                 "--new-cluster only goes with --nodes, --shards, --copies and --restore".into(),
             );
@@ -297,7 +320,8 @@ fn command() -> Result<Command, String> {
         return Err("--nodes and --copies only go with --new-cluster".into());
     }
     if let Some(backup) = restore {
-        if listen.is_some() || shards.is_some() || create || node_listen.is_some() {
+        let others = listen.is_some() || shards.is_some() || node_listen.is_some();
+        if others || create || is_about_access {
             return Err("--restore ends when the files are there, and has no other options".into());
         }
         let node = match (cluster, node) {
@@ -328,16 +352,22 @@ fn command() -> Result<Command, String> {
         return Err("the number of shards is in the cluster file".into());
     }
     let listen = listen.unwrap_or(SocketAddr::from(([127, 0, 0, 1], 5432)));
-    if !listen.ip().is_loopback() {
+    if no_passwords && !listen.ip().is_loopback() {
         return Err(format!(
-            "{listen} can be reached from other machines, but there are no passwords yet"
+            "--no-passwords is only for this machine, and {listen} can be reached from others"
         ));
     }
+    let tls = match (tls_cert, tls_key) {
+        (Some(certificate), Some(key)) => Some((certificate, key)),
+        (None, None) => None,
+        _ => return Err("TLS needs both --tls-cert and --tls-key".into()),
+    };
     Ok(Command::Serve {
         directory: directory.ok_or("the directory is missing")?,
         listen,
         shards,
         node,
+        access: AccessOptions { tls, no_passwords },
     })
 }
 
@@ -515,6 +545,42 @@ fn open(directory: &Path, shards: Option<u16>) -> Result<Database, Error> {
     Ok(database)
 }
 
+fn serve_options(access: &AccessOptions) -> Result<ServeOptions, Error> {
+    let read = |path: &Path| {
+        fs::read(path).map_err(|e| {
+            let message = format!("can't read {}: {e}", path.display());
+            Error::Io(std::io::Error::new(e.kind(), message))
+        })
+    };
+    let tls = access.tls.as_ref();
+    let tls = tls.map(|(certificate, key)| Tls::new(&read(certificate)?, &read(key)?));
+    Ok(ServeOptions {
+        tls: tls.transpose()?,
+        no_passwords: access.no_passwords,
+    })
+}
+
+/// What the operator should know about who can connect.
+fn notes(address: SocketAddr, database: &Database, options: &ServeOptions) -> Vec<&'static str> {
+    let is_open = !address.ip().is_loopback();
+    let mut notes = Vec::new();
+    if options.no_passwords {
+        notes.push("everybody on this machine can connect without a password");
+    } else if is_open && !database.has_passwords() {
+        notes.push(
+            "only clients on this machine can connect until a user has a password: \
+             CREATE USER ann PASSWORD '...'",
+        );
+    }
+    if is_open && options.tls.is_none() {
+        notes.push(
+            "connections aren't encrypted, so others in the network could read them. \
+             Use --tls-cert and --tls-key",
+        );
+    }
+    notes
+}
+
 fn run(command: Command) -> Result<(), Error> {
     match command {
         Command::Help => println!("{HELP}"),
@@ -562,15 +628,22 @@ fn run(command: Command) -> Result<(), Error> {
             listen,
             shards,
             node,
+            access,
         } => {
+            let options = serve_options(&access)?;
             // Take the port first, so that a second server doesn't create anything.
             let listener = TcpListener::bind(listen)?;
             let database = match node {
                 Some(options) => open_node(&directory, &options)?,
                 None => open(&directory, shards)?,
             };
-            println!("ready on {}", listener.local_addr()?);
-            poneglyph::serve(Arc::new(database), listener)?;
+            let address = listener.local_addr()?;
+            println!("ready on {address}");
+            for note in notes(address, &database, &options) {
+                println!("note: {note}");
+            }
+            let end = std::future::pending();
+            poneglyph::serve_with(Arc::new(database), listener, options, end)?;
         }
     }
     Ok(())

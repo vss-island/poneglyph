@@ -28,12 +28,15 @@ mod system;
 mod templates;
 #[cfg(test)]
 mod testing;
+pub(crate) mod user;
 pub(crate) mod value;
 
 use std::net::TcpListener;
 use std::path::Path;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
+
+use tokio::task::block_in_place;
 
 use crate::backup::BackupReceipt;
 use crate::cluster::Cluster;
@@ -52,7 +55,7 @@ pub(crate) const VERSION: &str = concat!(
     "PostgreSQL 16.0 compatible, Poneglyph ",
     env!("CARGO_PKG_VERSION")
 );
-/// There is only one user, because there are no passwords yet.
+/// The user that is always there.
 pub(crate) const USER: &str = "poneglyph";
 
 /// An open database. [`connect`](Self::connect) gives a connection that runs SQL, and
@@ -147,6 +150,20 @@ impl Database {
     /// new database from it.
     pub fn back_up(&self, dir: impl AsRef<Path>) -> Result<BackupReceipt, Error> {
         self.ledger.back_up(dir)
+    }
+
+    /// Whether clients need a password to connect.
+    pub fn has_passwords(&self) -> bool {
+        self.users().need_password()
+    }
+
+    /// Whoever can connect now.
+    pub(crate) fn users(&self) -> user::Users {
+        if self.has_other_nodes {
+            // If the shard with the list of tables is away, those that were there last can still connect.
+            let _ = block_in_place(|| self.reload_catalog());
+        }
+        self.catalog().users.clone()
     }
 
     fn catalog(&self) -> Arc<Catalog> {

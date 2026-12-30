@@ -47,7 +47,8 @@ poneglyph --cluster cluster.txt --show-shards
   change anything there, but they can keep nodes from connecting again.
 - **Use NTP.** The clocks of the machines must not differ by more than ten seconds, or the nodes won't talk to
   each other.
-- **Clients connect without passwords,** so each node accepts them only from its own machine. Run a node where your application runs.
+- **Give a user a password,** or each node accepts clients only from its own machine. See [Passwords and encryption](passwords.md). All nodes
+  have the same users. While the node with shard 0 is away, the others go by the users that they have heard of.
 - **Never run a node twice.** The other nodes remember the newest start of each node, and refuse older
   copies and nodes that were created a second time. Those then stop, and can't be started again. But a copy that can't reach any
   other node doesn't find out, and still answers clients on its own machine.

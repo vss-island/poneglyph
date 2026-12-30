@@ -30,6 +30,7 @@
 # Run it
 
 - [Command line](run/command-line.md)
+- [Passwords and encryption](run/passwords.md)
 - [Several machines](run/cluster.md)
 - [Backups](run/backups.md)
 - [When something goes wrong](run/troubleshooting.md)
