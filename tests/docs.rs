@@ -125,7 +125,12 @@ async fn run(path: &Path) -> usize {
             (Err(e), Some(text)) if text.starts_with("ERROR:") => {
                 assert_eq!(e, text.trim_end(), "{place}");
             }
-            (Ok(rows), Some(text)) => assert_eq!(rows, shown(text), "{place}"),
+            (Ok(rows), Some(text)) => {
+                // Those of EXPLAIN begin with spaces.
+                let trimmed = |row: Vec<String>| row.iter().map(|c| c.trim().into()).collect();
+                let rows: Vec<Vec<String>> = rows.into_iter().map(trimmed).collect();
+                assert_eq!(rows, shown(text), "{place}");
+            }
             (Err(e), _) => panic!("{place}: {e}\n{last}"),
         }
         count += 1;

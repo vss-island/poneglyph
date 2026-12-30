@@ -114,5 +114,5 @@ If there may not be enough for all of them, some wait until others are done. All
 
 ## Check your design
 
-There is no `EXPLAIN` yet. Compare your conditions with the primary key and the indexes, which `\d entries` shows, and
-measure with a realistic number of rows. A search that has to look at every row gets slower with each row that you add.
+[`EXPLAIN`](../sql/explain.md) shows whether a query finds its rows by the primary key or an index, and how many shards it asks. Also measure
+with a realistic number of rows. A search that has to look at every row gets slower with each row that you add.

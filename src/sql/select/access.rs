@@ -1,5 +1,6 @@
 //! Finds out from the filter of a query where the rows that can match are.
 
+use super::explain::show_value;
 use super::*;
 use crate::sql::plan::Source;
 
@@ -97,6 +98,93 @@ pub(super) fn choose_places(
     Choice {
         accesses: own,
         direction: direction(index),
+    }
+}
+
+/// Where a query looks for the rows of a table, for `EXPLAIN`.
+pub(super) struct Described {
+    pub is_everything: bool,
+    /// `None` for the primary key.
+    pub index: Option<TableNumber>,
+    /// What decides about the places.
+    pub conditions: Vec<String>,
+    /// The columns in these.
+    pub columns: Vec<usize>,
+    /// How many shards have such places, if that is known.
+    pub shards: Option<usize>,
+    pub has_order: bool,
+}
+
+/// `looked_up` are the columns whose values come from other rows, which aren't known yet.
+pub(super) fn describe(
+    table: &Table,
+    select: &Select,
+    needed: Option<usize>,
+    looked_up: Option<&[usize]>,
+    count: ShardCount,
+) -> Described {
+    // Which values these are makes no difference for what is chosen.
+    let lookup = looked_up.map(|columns| Lookup {
+        columns: columns.to_vec(),
+        keys: vec![vec![Value::Bool(false); columns.len()]],
+        _memory: None,
+    });
+    let choice = choose_places(table, select, needed, lookup.as_ref());
+    let first = choice.accesses.first();
+    let index = match first {
+        Some(Access::Index { index, .. }) => Some(*index),
+        _ => None,
+    };
+    let is_everything = first == Some(&Access::Everything);
+    let known = KnownValues::new(table, select.filter.as_ref());
+    let columns = match index {
+        Some(number) => table.indexes.iter().find(|i| i.number == number),
+        None => None,
+    };
+    let columns = columns.map_or(&table.key, |index| &index.columns);
+    // The accesses only show this if the filter alone led to them.
+    let is_looked_up = |column: &usize| looked_up.is_some_and(|all| all.contains(column));
+    let mut conditions = Vec::new();
+    let mut used = Vec::new();
+    let mut uses_other_rows = false;
+    for column in columns.iter().filter(|_| !is_everything) {
+        used.push(*column);
+        let name = &table.columns[*column].name;
+        match &known.choices[*column] {
+            _ if is_looked_up(column) => {
+                uses_other_rows = true;
+                conditions.push(format!("{name} = (each value that is needed)"));
+                continue;
+            }
+            Some(choices) => {
+                conditions.push(match &choices[..] {
+                    [value] => format!("{name} = {}", show_value(value)),
+                    values => format!("{name} IN ({} values)", values.len()),
+                });
+                continue;
+            }
+            None => {}
+        }
+        for (bound, op) in [(&known.low[*column], '>'), (&known.high[*column], '<')] {
+            if let Some((value, includes)) = bound {
+                let equal = if *includes { "=" } else { "" };
+                conditions.push(format!("{name} {op}{equal} {}", show_value(value)));
+            }
+        }
+        break;
+    }
+    let shards = (!uses_other_rows).then(|| {
+        let shards = choice.accesses.iter().map(|access| access.shard(count));
+        let shards: Option<HashSet<_>> = shards.collect();
+        shards.map_or(count.shards().count(), |shards| shards.len())
+    });
+    Described {
+        is_everything,
+        index,
+        conditions,
+        columns: used,
+        shards,
+        has_order: choice.direction.is_some(),
     }
 }
 

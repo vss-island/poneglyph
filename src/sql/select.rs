@@ -34,6 +34,7 @@ use crate::types::{RowKey, RowRange, ShardId};
 mod access;
 mod computed;
 mod dependent;
+pub(super) mod explain;
 mod operation;
 mod part;
 mod scan;

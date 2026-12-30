@@ -112,7 +112,7 @@ impl Drop for Connection {
 
 fn run(session: &mut Session, sql: &str) -> Result<Rows, SqlError> {
     let (mut outcomes, error) = block_on(session.run_script(sql));
-    match error {
+    match error.or_else(|| no_copy(session, &outcomes)) {
         Some(e) => Err(e),
         None => Ok(outcomes.pop().map(Rows::from).unwrap_or_default()),
     }
@@ -129,7 +129,24 @@ fn query(session: &mut Session, sql: &str, params: &[Value]) -> Result<Rows, Sql
         Err(SqlError::new(code::PROTOCOL, message))
     };
     let params: Vec<_> = params.inspect_err(|_| session.fail())?;
-    block_on(session.execute(&prepared, &params)).map(Rows::from)
+    let outcome = [block_on(session.execute(&prepared, &params))?];
+    match no_copy(session, &outcome) {
+        Some(e) => Err(e),
+        None => Ok(outcome
+            .into_iter()
+            .map(Rows::from)
+            .next()
+            .unwrap_or_default()),
+    }
+}
+
+/// The error of a `COPY`, whose rows go to and come from a client of the server.
+fn no_copy(session: &mut Session, outcomes: &[Outcome]) -> Option<SqlError> {
+    let is_copy = |o: &Outcome| matches!(o, Outcome::CopyIn { .. } | Outcome::CopyOut { .. });
+    outcomes.iter().any(is_copy).then(|| {
+        session.fail();
+        SqlError::unsupported("COPY without a server").hint("Use SELECT and INSERT.")
+    })
 }
 
 fn convert(value: &Value, ty: Type) -> Result<Value, SqlError> {
@@ -185,7 +202,10 @@ impl From<Outcome> for Rows {
                 count,
                 ..Self::default()
             },
-            Outcome::Done(_) | Outcome::Empty => Self::default(),
+            Outcome::Done(_)
+            | Outcome::Empty
+            | Outcome::CopyIn { .. }
+            | Outcome::CopyOut { .. } => Self::default(),
         }
     }
 }

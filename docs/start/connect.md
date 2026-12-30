@@ -138,5 +138,4 @@ Any program can use `tokio-postgres`. A Rust program can also [contain the whole
 - **Use prepared statements.** Most drivers do it by themselves. Then a statement is parsed only once.
 - **Use arrays for lists.** `WHERE id = ANY ($1)` finds many rows with one prepared statement, and
   `INSERT INTO entries SELECT * FROM unnest($1::uuid[], $2::timestamptz[], $3::uuid[], $4::bigint[])` inserts many.
-- **asyncpg** looks up array types other than `text[]` with a `WITH RECURSIVE`, which doesn't exist yet. Write
-  `= ANY ($1::text[]::uuid[])` there.
+- **Use `COPY` for thousands of rows.** Most drivers have a function for it. See [Load and save many rows](../guides/load-data.md).

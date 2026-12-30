@@ -4,7 +4,7 @@
 
 | What | At most |
 | --- | --- |
-| What a transaction writes | 768 KiB, which is several thousand rows |
+| What a transaction writes | 768 KiB, which is several thousand rows. [`COPY` can commit in parts](../guides/load-data.md#more-than-one-transaction) |
 | Rows from the query of one `INSERT … SELECT` | 56,173 |
 | Rows of one table that a join keeps in memory, and rows in its result | 5 million |
 | Pairs of rows that a join compares | 1 billion |

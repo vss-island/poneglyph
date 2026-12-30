@@ -191,7 +191,7 @@ async fn a_client_can_choose_the_types_of_parameters() {
         (Type::NUMERIC, Type::NUMERIC),
         (Type::TEXT, Type::TEXT),
         (Type::VARCHAR, Type::TEXT),
-        (Type::BPCHAR, Type::TEXT),
+        (Type::BPCHAR, Type::BPCHAR),
         (Type::NAME, Type::TEXT),
         (Type::UUID, Type::UUID),
         (Type::TIMESTAMPTZ, Type::TIMESTAMPTZ),
@@ -492,7 +492,7 @@ async fn what_is_not_supported_is_refused() {
         "INSERT INTO t (other.a) VALUES (1)",
         "ALTER TABLE t OWNER TO somebody",
         "SET TIME ZONE 'Asia/Kolkata'",
-        "COPY t FROM STDIN",
+        "COPY t FROM '/tmp/file'",
         "LISTEN x",
         "CLOSE x",
     ] {

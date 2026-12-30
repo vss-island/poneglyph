@@ -29,7 +29,7 @@ into the box to search this page.
 | `UPDATE … SET (a, b) = (…)` | Yes | With values, `ROW (…)` or a `SELECT`, not with `VALUES` |
 | `MERGE` | No | Use `ON CONFLICT` |
 | `TRUNCATE` | No | Use `DELETE`, or drop the table and create it again |
-| `COPY` | No | Use `INSERT` with `unnest` or many `VALUES` |
+| `COPY … FROM STDIN`, `TO STDOUT` | Mostly | Text, CSV and binary, but no files on the server. See [Load and save many rows](../guides/load-data.md) |
 | `SELECT DISTINCT`, `DISTINCT ON` | Yes | |
 | `JOIN`: inner, left, right, full, cross | Yes | With `ON`, `USING` or commas |
 | `NATURAL JOIN`, joins in parentheses | No | Use `JOIN … USING`, or a subquery |
@@ -61,17 +61,19 @@ into the box to search this page.
 | `date`, `timestamptz`, `timestamp`, `time`, `interval` | Yes | Shown in UTC. `AT TIME ZONE` converts to other time zones |
 | `time with time zone`, `interval day to second` | No | Use `time` and `interval` |
 | `json`, `jsonb` | Mostly | No indexes or JSON paths. `SET d['a'] = …` is for `jsonb`. See [JSON](types.md#json) |
-| `char`, enums, ranges | No | Use `text`, with a `CHECK` for enums |
+| `char(n)` | Yes | Not in arrays |
+| Enums, ranges | No | Use `text` with a `CHECK` for enums |
 | Arrays | Partly | With one dimension, and not in keys or [indexes](indexes.md). See [arrays](types.md#arrays) |
 | `LIKE`, `ILIKE`, `~`, `~*` | Yes | `SIMILAR TO` doesn't exist. See [Functions and operators](functions.md) |
 | `extract`, `date_trunc`, `substring`, `trim`, `round` and many more | Yes | See [Functions and operators](functions.md) |
 | `to_char`, `to_date`, `to_number`, `regexp_replace` | Yes | See [Functions and operators](functions.md) |
-| Prepared statements of the protocol | Yes | The statements `PREPARE` and `EXECUTE` don't exist |
+| `PREPARE`, `EXECUTE`, `DEALLOCATE` | Yes | Also the prepared statements that drivers use |
 | Cursors, `LISTEN`, `NOTIFY` | No | |
-| `EXPLAIN`, `ANALYZE`, `VACUUM` | No | There is nothing to vacuum |
+| `EXPLAIN` | Mostly | Without costs, and only as text. See [EXPLAIN](explain.md) |
+| `ANALYZE`, `VACUUM` | Yes | Accepted, but there is nothing to do |
 | `\d`, `\dt` and the system tables | Mostly | See [Queries](queries.md#system-tables) |
 | `CREATE USER`, passwords, TLS | Yes | See [Passwords and encryption](../run/passwords.md) |
-| `GRANT`, `REVOKE`, row security | No | Every user can do everything |
+| `GRANT`, `REVOKE`, row security | No | Every user can do everything, and `has_table_privilege` and the like say so |
 | `SET TIME ZONE` to another one than UTC | No | Convert times with `AT TIME ZONE`, or give one with its zone, such as `'2026-12-28 13:30:00+01'` |
 
 </div>

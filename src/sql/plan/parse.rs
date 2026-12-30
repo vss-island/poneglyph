@@ -12,7 +12,7 @@ use sqlparser::ast::{
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
-use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, Word};
+use sqlparser::tokenizer::{Span, Token, TokenWithSpan, Tokenizer, Word};
 
 use super::Plan;
 use crate::sql::error::{SqlError, code};
@@ -119,15 +119,13 @@ fn parse_with<T: VisitMut>(
 ) -> Result<T, SqlError> {
     let syntax = |message: String| SqlError::new(code::SYNTAX, message);
     let dialect = PostgreSqlDialect {};
-    let tokens = Tokenizer::new(&dialect, sql)
-        .tokenize_with_location()
-        .map_err(|e| syntax(e.to_string()))?;
+    let tokens = tokens_of(sql)?;
     check_depth(tokens.iter().map(|t| &t.token))?;
     let tokens = with_signs(tokens);
     let has_power = tokens.iter().any(|t| t.token == Token::Caret);
     let has_complement = tokens.iter().any(|t| t.token == Token::Tilde);
     let tokens = with_views(with_sequences(with_constraints(tokens)));
-    let tokens = with_items(with_users(tokens));
+    let tokens = with_items(with_users(with_copies(with_vacuums(tokens))));
     let mut parser = Parser::new(&dialect)
         .with_recursion_limit(MAX_NESTED)
         .with_tokens_with_locations(tokens);
@@ -151,6 +149,40 @@ fn parse_with<T: VisitMut>(
         });
     }
     Ok(found)
+}
+
+/// How many `COPY` can be in one text. Each means to read the rest of it again.
+const MAX_COPIES: usize = 100;
+
+/// Splits a text into tokens. The tokenizer takes what follows `COPY … FROM STDIN;` for the rows, as in a file for
+/// psql. But here these come in messages of their own, and more statements can follow.
+fn tokens_of(sql: &str) -> Result<Vec<TokenWithSpan>, SqlError> {
+    let mut tokens: Vec<TokenWithSpan> = Vec::new();
+    let mut rest = Some(sql.to_string());
+    let mut count = 0;
+    while let Some(sql) = rest.take() {
+        let read = Tokenizer::new(&PostgreSqlDialect {}, &sql).tokenize_with_location();
+        let read = read.map_err(|e| SqlError::new(code::SYNTAX, e.to_string()))?;
+        for token in read {
+            let Token::CopyData { data, terminated } = token.token else {
+                tokens.push(token);
+                continue;
+            };
+            count += 1;
+            if terminated {
+                let message = "syntax error at or near \"\\.\"";
+                return Err(SqlError::new(code::SYNTAX, message)
+                    .hint("The rows of COPY … FROM STDIN can't be in the same text."));
+            }
+            if count > MAX_COPIES {
+                let message = format!("a script can have at most {MAX_COPIES} COPY … FROM STDIN");
+                return Err(SqlError::new(code::TOO_COMPLEX, message));
+            }
+            // It goes to the end of the text.
+            rest = Some(data);
+        }
+    }
+    Ok(tokens)
 }
 
 /// Reads `>=-1` as `>= -1`. Like in Postgres, an operator only ends with a sign if it has one of some characters.
@@ -484,6 +516,98 @@ fn with_views(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
             let new = new.map(|token| TokenWithSpan::new(token, view.span));
             result.splice(start + place..=start + place, new);
         }
+    }
+    result
+}
+
+/// Leaves out the options of `VACUUM` and `ANALYZE`, most of which the parser doesn't know.
+fn with_vacuums(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let is = |token: &Token, words: &[Keyword]| matches!(token, Token::Word(w) if w.quote_style.is_none() && words.contains(&w.keyword));
+    const VERBS: [Keyword; 2] = [Keyword::VACUUM, Keyword::ANALYZE];
+    let mut left_out = HashSet::new();
+    let mut start = 0;
+    while start < tokens.len() {
+        let rest = tokens[start..].iter();
+        let end = start + rest.take_while(|t| t.token != Token::SemiColon).count();
+        let mut words = (start..end)
+            .filter(|i| !matches!(tokens[*i].token, Token::Whitespace(_)))
+            .peekable();
+        if words.next().is_some_and(|i| is(&tokens[i].token, &VERBS)) {
+            let is_list = |i: &usize| tokens[*i].token == Token::LParen;
+            if words.peek().is_some_and(is_list) {
+                for i in words {
+                    left_out.insert(i);
+                    if tokens[i].token == Token::RParen {
+                        break;
+                    }
+                }
+            } else {
+                let options = [
+                    Keyword::FULL,
+                    Keyword::FREEZE,
+                    Keyword::VERBOSE,
+                    Keyword::ANALYZE,
+                ];
+                left_out.extend(words.take_while(|i| is(&tokens[*i].token, &options)));
+            }
+        }
+        start = end + 1;
+    }
+    if !left_out.is_empty() {
+        let mut place = 0..;
+        tokens.retain(|_| !left_out.contains(&place.next().expect("it has no end")));
+    }
+    tokens
+}
+
+/// Writes the options of `COPY` as the parser knows them: `HEADER ON` as `HEADER TRUE`, and `FORCE_QUOTE *` as a list
+/// with a column of the name `*`.
+fn with_copies(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let is = |token: &Token, word: Keyword| matches!(token, Token::Word(w) if w.quote_style.is_none() && w.keyword == word);
+    if !tokens.iter().any(|t| is(&t.token, Keyword::COPY)) {
+        return tokens;
+    }
+    let mut result = Vec::with_capacity(tokens.len() + 2);
+    // The words of the statement so far that aren't spaces: whether it is a COPY, and the last one.
+    let mut is_copy = None;
+    let mut last = Token::EOF;
+    for mut token in tokens {
+        if matches!(token.token, Token::Whitespace(_)) {
+            result.push(token);
+            continue;
+        }
+        let is_first = is_copy.is_none();
+        if is_first {
+            is_copy = Some(is(&token.token, Keyword::COPY));
+        }
+        let original = token.token.clone();
+        if is_copy == Some(true) {
+            if is(&last, Keyword::HEADER) || is(&last, Keyword::FREEZE) {
+                let text = match &token.token {
+                    Token::Word(word) => word.value.to_lowercase(),
+                    Token::Number(number, _) => number.clone(),
+                    Token::SingleQuotedString(text) => text.to_lowercase(),
+                    _ => String::new(),
+                };
+                match text.as_str() {
+                    "on" | "1" | "true" => token.token = Token::make_keyword("TRUE"),
+                    "off" | "0" | "false" => token.token = Token::make_keyword("FALSE"),
+                    _ => {}
+                }
+            } else if token.token == Token::Mul && is(&last, Keyword::QUOTE) {
+                token.token = Token::make_word("*", Some('"'));
+            } else if token.token == Token::Mul && is(&last, Keyword::FORCE_QUOTE) {
+                let at = |token| TokenWithSpan::new(token, Span::empty());
+                result.push(at(Token::LParen));
+                result.push(at(Token::make_word("*", Some('"'))));
+                token.token = Token::RParen;
+            }
+        }
+        if original == Token::SemiColon {
+            is_copy = None;
+        }
+        last = original;
+        result.push(token);
     }
     result
 }

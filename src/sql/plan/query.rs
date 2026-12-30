@@ -755,6 +755,7 @@ fn weak_name(e: &Ast) -> Option<String> {
         Type::Real => "float4",
         Type::Double => "float8",
         Type::Text if *ty != ast::DataType::Text => "varchar",
+        Type::Char(_) => "bpchar",
         ty => ty.name(),
     };
     Some(name.into())

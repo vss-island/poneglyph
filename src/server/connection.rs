@@ -19,6 +19,7 @@ use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio_util::codec::Decoder;
 
+use super::Handlers;
 use super::sign_in::{fatal, is_here};
 use crate::sql::error::code;
 
@@ -96,7 +97,7 @@ async fn pushed_out(place: Option<&mut Place>) {
 pub(super) async fn serve_client(
     socket: TcpStream,
     tls: Option<TlsAcceptor>,
-    handlers: impl PgWireServerHandlers,
+    handlers: Handlers,
     mut place: Option<Place>,
 ) -> io::Result<()> {
     let end = tokio::time::Instant::now() + MAX_SIGN_IN;
@@ -113,6 +114,7 @@ pub(super) async fn serve_client(
     let simple_query_handler = handlers.simple_query_handler();
     let extended_query_handler = handlers.extended_query_handler();
     let copy_handler = handlers.copy_handler();
+    let connection = handlers.0.clone();
     let cancel_handler = handlers.cancel_handler();
     let mut buffer = std::mem::take(socket.read_buffer_mut());
     loop {
@@ -157,16 +159,23 @@ pub(super) async fn serve_client(
             PgWireConnectionState::CopyInProgress(is_extended) => is_extended,
             _ => message.is_extended_query(),
         };
-        let result = process_message(
-            message,
-            &mut socket,
-            startup_handler.clone(),
-            simple_query_handler.clone(),
-            extended_query_handler.clone(),
-            copy_handler.clone(),
-            cancel_handler.clone(),
-        );
-        if let Err(error) = result.await {
+        // The library doesn't expect more statements after a COPY.
+        let is_copying = matches!(socket.state(), PgWireConnectionState::CopyInProgress(_));
+        let result = if is_copying {
+            connection.on_copy(&mut socket, message, is_extended).await
+        } else {
+            let result = process_message(
+                message,
+                &mut socket,
+                startup_handler.clone(),
+                simple_query_handler.clone(),
+                extended_query_handler.clone(),
+                copy_handler.clone(),
+                cancel_handler.clone(),
+            );
+            result.await
+        };
+        if let Err(error) = result {
             let is_fatal = error.is_fatal();
             process_error(&mut socket, error, is_extended).await?;
             if is_fatal {

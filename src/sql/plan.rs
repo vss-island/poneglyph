@@ -14,19 +14,23 @@ pub(crate) use alter::{AlterPlan, Altered, Constraint, Unchecked};
 use alter::{plan_alter_index, plan_alter_table};
 pub(crate) use check::check_condition;
 pub(crate) use computed::{Computed, JsonRows, PatternRows, SetFunction, Source};
+use copy::plan_copy;
+pub(crate) use copy::{CopyFrom, CopyTo};
 use create_table::plan_create_table;
 pub(crate) use create_table::stored_default;
 use drop::plan_drop;
 pub(crate) use drop::{DropKind, DropPlan};
+pub(crate) use explain::{ExplainPlan, plan_explain};
 pub(crate) use index::IndexPlan;
 use index::plan_create_index;
 pub(crate) use operation::{Operation, OperationKind};
 pub(crate) use parse::{backup, parse};
+pub(crate) use prepare::{check_preparable, parameter_types, plan_arguments};
 use query::{Untyped, plan_for_update, plan_query};
 pub(crate) use recursive::Step;
 pub(crate) use reference::NewReference;
-pub(super) use settings::{check_setting, no_setting, setting};
-use settings::{plan_set, transaction_modes};
+pub(super) use settings::{COPY_IN_PARTS, check_setting, no_setting, setting};
+use settings::{plan_reset, plan_set, transaction_modes};
 pub(super) use subquery::plan_subquery;
 pub(crate) use subquery::{Derived, Subquery, SubqueryKind};
 pub(crate) use user::{UserChange, UserPlan};
@@ -42,12 +46,13 @@ use with_changes::{has_changes, plan_changing, plan_with_changes};
 pub(crate) use write::default_value;
 use write::{plan_delete, plan_insert, plan_update};
 
-use super::bind::{Aggregate, cast, name_of};
+use super::bind::{Aggregate, cast, name_of, split_name};
 use super::catalog::{Catalog, Relation, Table};
-use super::error::SqlError;
+use super::error::{SqlError, code};
 use super::expr::Expr;
 use super::sequence::NewSequence;
-use super::system::{CatalogFunction, Known};
+use super::session::Prepared;
+use super::system::{CatalogFunction, Known, SchemaTable};
 use super::value::{Type, Value};
 use crate::numbers::TableNumber;
 use crate::shard::MAX_TRANSACTION;
@@ -55,12 +60,15 @@ use crate::shard::MAX_TRANSACTION;
 mod alter;
 mod check;
 mod computed;
+mod copy;
 mod create_table;
 mod drop;
+mod explain;
 mod from;
 mod index;
 mod operation;
 mod parse;
+mod prepare;
 mod query;
 mod recursive;
 mod reference;
@@ -109,6 +117,11 @@ pub(crate) enum Plan {
     SetTransaction {
         read_only: Option<bool>,
     },
+    /// `VACUUM`, which has nothing to do.
+    Vacuum,
+    /// Changes [`COPY_IN_PARTS`], and has the command's name.
+    SetCopyInParts(&'static str, bool),
+    ShowCopyInParts,
     /// `SET CONSTRAINTS`. No names mean `ALL`.
     SetConstraints {
         names: Vec<String>,
@@ -118,6 +131,15 @@ pub(crate) enum Plan {
         name: String,
         value: String,
     },
+    Explain(Arc<ExplainPlan>),
+    /// `PREPARE`, with the name.
+    Prepare(String, Arc<Prepared>),
+    Execute(Arc<ExecutePlan>),
+    /// `DEALLOCATE`. No name means `ALL`.
+    Deallocate(Option<String>),
+    DiscardAll,
+    CopyTo(Arc<CopyTo>),
+    CopyFrom(Arc<CopyFrom>),
     /// Makes a backup in this folder of the server.
     Backup(PathBuf),
 }
@@ -159,6 +181,7 @@ impl Plan {
             Self::Insert(insert) => Some(insert.returning.as_ref()?.columns.clone()),
             Self::Change(change) => Some(change.returning.as_ref()?.columns.clone()),
             Self::WithChanges(all) => all.last.columns(),
+            Self::Execute(execute) => execute.prepared.columns(),
             _ => None,
         }
     }
@@ -167,6 +190,45 @@ impl Plan {
     pub fn can_end_failure(&self) -> bool {
         matches!(self, Self::Commit | Self::Rollback | Self::RollbackTo(_))
     }
+}
+
+/// Refuses `VACUUM` and `ANALYZE` of a table or a column that isn't there.
+fn check_maintained(
+    name: Option<&ast::ObjectName>,
+    columns: &[ast::Ident],
+    catalog: &Catalog,
+) -> Result<(), SqlError> {
+    let Some(name) = name else {
+        return Ok(());
+    };
+    let (schema, name) = split_name(name)?;
+    let is_public = schema.as_deref().is_none_or(|schema| schema == "public");
+    let found = match (
+        is_public,
+        catalog.table(&name),
+        catalog.view(Some("public"), &name),
+    ) {
+        (true, Some(table), _) => table.columns.as_slice(),
+        (true, _, Some(view)) => view.new.columns.as_slice(),
+        _ => match SchemaTable::find(schema.as_deref(), &name) {
+            Some(table) => table.columns.as_slice(),
+            None => return Err(SqlError::no_table(&name)),
+        },
+    };
+    for column in columns.iter().map(name_of) {
+        if !found.iter().any(|known| known.name == column) {
+            let message = format!("column \"{column}\" of relation \"{name}\" does not exist");
+            return Err(SqlError::new(code::NO_COLUMN, message));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+pub(crate) struct ExecutePlan {
+    pub prepared: Arc<Prepared>,
+    /// A row with the values of its parameters.
+    pub args: Select,
 }
 
 /// `SELECT … FOR UPDATE` or `FOR SHARE`, whose rows must not change until the commit.
@@ -476,11 +538,23 @@ pub(crate) fn plan(
             savepoint: Some(name),
         } => Ok(Plan::RollbackTo(name_of(name))),
         Sql::Set(set) => plan_set(set),
-        // Settings never change. Prepared statements stay, which does no harm, because preparing
-        // one with the same name replaces it.
-        Sql::Reset(_) => Ok(Plan::Accepted("RESET")),
-        Sql::Discard { .. } => Ok(Plan::Accepted("DISCARD ALL")),
-        Sql::Deallocate { .. } => Ok(Plan::Accepted("DEALLOCATE")),
+        Sql::Reset(reset) => plan_reset(&reset.reset),
+        Sql::Discard { .. } => Ok(Plan::DiscardAll),
+        // The shards clean up by themselves, and there are no statistics. Scripts for Postgres often do both at the end.
+        Sql::Vacuum(vacuum) => {
+            check_maintained(vacuum.table_name.as_ref(), &[], catalog)?;
+            Ok(Plan::Vacuum)
+        }
+        Sql::Analyze(analyze) => {
+            check_maintained(analyze.table_name.as_ref(), &analyze.columns, catalog)?;
+            Ok(Plan::Accepted("ANALYZE"))
+        }
+        Sql::Explain { .. } => plan_explain(sql, |statement| plan(statement, catalog, params)),
+        Sql::Copy { .. } => plan_copy(sql, catalog, params),
+        Sql::Deallocate { name, .. } => {
+            let is_all = name.quote_style.is_none() && name.value.eq_ignore_ascii_case("all");
+            Ok(Plan::Deallocate((!is_all).then(|| name_of(name))))
+        }
         // There are no cursors and no notifications, so this has nothing to do. Connection pools send it.
         Sql::Close {
             cursor: ast::CloseCursor::All,
@@ -488,6 +562,9 @@ pub(crate) fn plan(
         Sql::UNLISTEN { .. } => Ok(Plan::Accepted("UNLISTEN")),
         Sql::ShowVariable { variable } => {
             let name: Vec<_> = variable.iter().map(name_of).collect();
+            if name.join(".") == COPY_IN_PARTS {
+                return Ok(Plan::ShowCopyInParts);
+            }
             let name = match name.join("_").as_str() {
                 "time_zone" => "timezone".into(),
                 name => name.to_string(),

@@ -286,7 +286,7 @@ fn what_is_not_understood_is_refused() {
         "ROLLBACK AND CHAIN",
         "BEGIN ISOLATION LEVEL SERIALIZABLE",
         "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
-        "EXPLAIN SELECT 1",
+        "EXPLAIN (FORMAT JSON) SELECT 1",
     ] {
         let (code, message) = refusal(sql, &shop);
         assert_eq!(code, code::UNSUPPORTED, "{sql}: {message}");
