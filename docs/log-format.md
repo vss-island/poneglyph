@@ -345,7 +345,9 @@ When 4 MiB are full, the logs are synced, and the first bundle is overwritten wi
 again at byte 4096 with the next generation. If a bundle is in the journal, but can't be added to one of its logs, the journal
 isn't used any more until the database is opened again.
 
-- Shards with copies don't use it. Neither do transactions within one shard.
+- Shards with copies don't use it. Transactions within one shard usually don't either. But when many of the last ones went
+  across shards, a node commits several of them at once, and those within one shard can be in a bundle too, also alone. That lasts for a
+  while after there are fewer of the others.
 - **Whoever copies the files of a crashed database has to copy the journal, too.** Without it, a transaction that was confirmed can be
   missing, or there in part.
 - Versions of Poneglyph from before the journal don't read it. So before you go back to one after a crash, start this version and stop

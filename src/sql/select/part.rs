@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::sql::float::{Double, Real};
-use crate::sql::interrupt::Steps;
+use crate::sql::interrupt::{self, Steps};
 use crate::sql::interval;
 use hashbrown::hash_map::{Entry as GroupEntry, EntryRef};
 
@@ -541,6 +541,8 @@ pub(super) fn merge_counted(
     let mut rows = Vec::new();
     let mut groups = Groups::new();
     let mut memory: Option<Reserved> = None;
+    // Putting many groups together and in order can take longer than finding them.
+    let mut steps = Steps::new();
     for part in parts {
         let counted = match (part.memory.is_some(), meter) {
             (false, Some(meter)) => Some(meter.reserve(part.size())?),
@@ -552,6 +554,7 @@ pub(super) fn merge_counted(
         }
         rows.extend(part.rows);
         for (key, totals) in part.groups {
+            steps.next()?;
             match groups.entry(key) {
                 GroupEntry::Vacant(e) => {
                     e.insert(totals);
@@ -571,6 +574,7 @@ pub(super) fn merge_counted(
             groups.insert(Vec::new(), totals.collect());
         }
         for (mut group, totals) in groups {
+            steps.next()?;
             for (total, aggregate) in totals.into_iter().zip(&grouping.aggregates) {
                 group.push(total.result(aggregate)?);
             }
@@ -587,7 +591,9 @@ pub(super) fn merge_counted(
             rows.push(row);
         }
     }
+    interrupt::check()?;
     sort(select, &mut rows, needed);
+    interrupt::check()?;
     let rows = rows.into_iter().map(|(_, output)| output);
     Ok((rows.collect::<Result<_, _>>()?, memory))
 }

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use common::{Server, simple, state};
 use futures::{FutureExt, SinkExt};
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use tokio_postgres::types::private::BytesMut;
 use tokio_postgres::{Client, Error, NoTls};
 
@@ -53,9 +53,8 @@ async fn canceled<T>(
         sleep(Duration::from_millis(100)).await;
         token.cancel_query(NoTls).await.unwrap();
     };
-    let started = Instant::now();
-    let (result, ()) = tokio::join!(statement, cancel);
-    assert!(started.elapsed() < SOON);
+    let both = async { tokio::join!(statement, cancel) };
+    let (result, ()) = timeout(SOON, both).await.expect("it doesn't end");
     result
 }
 
@@ -90,9 +89,10 @@ async fn a_statement_has_only_as_much_time_as_it_is_given() {
         let set = "SET statement_timeout = 100";
         client.batch_execute(set).await.unwrap();
         let started = Instant::now();
-        let error = client.batch_execute(sql).await.unwrap_err();
+        let result = timeout(SOON, client.batch_execute(sql)).await;
+        let error = result.expect(sql).unwrap_err();
         let time = started.elapsed();
-        assert!(time >= Duration::from_millis(100) && time < SOON, "{sql}");
+        assert!(time >= Duration::from_millis(100), "{sql}");
         let message = error.as_db_error().unwrap().message();
         assert_eq!(state(&error), "57014", "{sql}: {message}");
         assert!(message.ends_with("statement timeout"), "{sql}: {message}");

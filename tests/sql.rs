@@ -210,6 +210,24 @@ async fn a_client_can_choose_the_types_of_parameters() {
 }
 
 #[tokio::test]
+async fn a_client_can_declare_an_enum_as_the_type_of_a_parameter() {
+    let server = Server::start(1);
+    let client = server.connect().await;
+    let sql = "CREATE TYPE state AS ENUM ('new', 'done')";
+    client.batch_execute(sql).await.unwrap();
+    let made = client
+        .prepare("SELECT 'new'::state, '{new}'::state[]")
+        .await
+        .unwrap();
+    for column in made.columns() {
+        let declared = std::slice::from_ref(column.type_());
+        // Nothing else in the statement says what it is.
+        let statement = client.prepare_typed("SELECT $1", declared).await.unwrap();
+        assert_eq!(statement.columns()[0].type_(), column.type_());
+    }
+}
+
+#[tokio::test]
 async fn a_transaction_moves_money_or_does_nothing() {
     let server = Server::start(4);
     let mut client = server.connect().await;
