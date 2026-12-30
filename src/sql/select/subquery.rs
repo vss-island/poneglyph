@@ -233,18 +233,19 @@ impl Select {
             && self.grouping.is_none()
             && self.order.is_empty()
             && self.subqueries.is_empty();
-        // With a subquery, the limit isn't known yet.
-        let (true, Some(limit)) = (shows_all, &self.limit) else {
+        // A subquery has no result yet, and `nextval` must not run twice.
+        let known = |e: &Option<Expr>| match e {
+            None => Some(Ok(Value::Null)),
+            Some(e) => e.constant(),
+        };
+        let (true, Some(limit), Some(offset)) =
+            (shows_all, known(&self.limit), known(&self.offset))
+        else {
             return Ok(None);
         };
-        let offset = self.offset.as_ref().map(|e| e.eval(&no_columns));
-        let offset = offset.unwrap_or(Ok(Value::Int(0)))?;
-        Ok(match (limit.eval(&no_columns)?, offset) {
-            (Value::Int(limit), Value::Int(offset)) => {
-                usize::try_from(limit.saturating_add(offset)).ok()
-            }
-            _ => None,
-        })
+        let offset = Bounds::offset(offset?)?;
+        let limit = Bounds::limit(limit?)?;
+        Ok(limit.map(|limit| limit.saturating_add(offset)))
     }
 }
 

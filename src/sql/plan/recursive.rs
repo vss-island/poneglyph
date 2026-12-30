@@ -166,6 +166,11 @@ impl Select {
         for (index, relation) in self.tables.iter().enumerate() {
             let place = match relation {
                 Relation::With(reader) if Arc::ptr_eq(&reader.of, of) => Place::Fine,
+                Relation::With(reader) => {
+                    let mut own = self.with.iter();
+                    let own = own.find(|with| Arc::ptr_eq(&with.result, &reader.of));
+                    own.map_or(Place::Nowhere, |with| with.select.place_of(of))
+                }
                 Relation::Query(query) => query.select.place_of(of),
                 Relation::Windowed(windowed) => windowed.rows.place_of(of),
                 Relation::Operation(operation) => {
