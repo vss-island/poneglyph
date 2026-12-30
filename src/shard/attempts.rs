@@ -17,8 +17,7 @@ impl<S: Storage, T> Shard<S, T> {
             let until = number.after(ATTEMPTS_AT_ONCE);
             self.write(Record::Attempts { until })?;
         }
-        self.clock = self.clock.next();
-        let now = self.clock;
+        let now = self.clock.next();
         let hold = Hold {
             participants,
             prepared_at: now,

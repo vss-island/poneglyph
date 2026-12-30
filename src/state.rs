@@ -593,6 +593,11 @@ impl State {
         self.holds.iter().map(|(a, h)| (*a, h)).collect()
     }
 
+    /// Whether a transaction that another shard coordinates holds something.
+    pub fn is_held_by_others(&self) -> bool {
+        self.holds.keys().any(|a| a.coordinator != self.shard)
+    }
+
     pub fn has_holds(&self) -> bool {
         !self.holds.is_empty()
     }
@@ -732,8 +737,11 @@ impl State {
         range: &RowRange,
         direction: Direction,
     ) -> Result<PastRows<'_>, StorageError> {
+        let recent = self.old_rows.since(at, table, range, direction);
         Ok(PastRows {
             old_rows: &self.old_rows,
+            rest: recent.is_none().then(|| range.clone()),
+            recent: recent.unwrap_or_default(),
             table,
             at,
             direction,
@@ -743,7 +751,7 @@ impl State {
             used_now: true,
             old: None,
             used_old: true,
-            rest: Some(range.clone()),
+            old_row: None,
         })
     }
 
@@ -1811,6 +1819,8 @@ fn unreadable(what: &str) -> StorageError {
 /// since then, and copies nothing.
 pub(crate) struct PastRows<'a> {
     old_rows: &'a OldRows,
+    /// If only few rows have changed since `at`, these are all of them, the next one last. Otherwise `rest` leads to them.
+    recent: Vec<(RowKey, Option<&'a Row>)>,
     table: TableNumber,
     at: Time,
     direction: Direction,
@@ -1822,6 +1832,8 @@ pub(crate) struct PastRows<'a> {
     /// The next key with an old row. This goes from key to key, however many old rows each has. All of them count for the
     /// pace of a read, because there can be many that changed before `at` and don't matter to it.
     old: Option<RowKey>,
+    /// What that key had, if it is known already.
+    old_row: Option<Option<&'a Row>>,
     used_old: bool,
     /// Where the old rows after that are.
     rest: Option<RowRange>,
@@ -1841,7 +1853,7 @@ impl PastRows<'_> {
             // Goes on if it was deleted.
             self.used_now = self.has_now && self.now.value().is_none();
         }
-        if self.old.is_none() && self.rest.is_none() {
+        if self.old.is_none() && self.rest.is_none() && self.recent.is_empty() {
             // There is nothing left to compare with.
             self.used_now = self.has_now;
             let found = self.has_now.then(|| {
@@ -1854,7 +1866,12 @@ impl PastRows<'_> {
                 .map(|found| found.ok_or_else(|| unreadable("a value")))
                 .transpose();
         }
+        if !self.recent.is_empty() && std::mem::take(&mut self.used_old) {
+            let (key, row) = self.recent.pop().expect("it isn't empty");
+            (self.old, self.old_row) = (Some(key), Some(row));
+        }
         if std::mem::take(&mut self.used_old) {
+            self.old_row = None;
             let old_rows = self.old_rows;
             let next = |range: &RowRange| old_rows.next_key(self.table, range, self.direction);
             self.old = self.rest.as_ref().and_then(next);
@@ -1893,7 +1910,8 @@ impl PastRows<'_> {
             (_, Some(key)) => PastRow {
                 key: &key.key,
                 row: {
-                    let row = self.old_rows.row_at(key, self.at);
+                    let row = self.old_row;
+                    let row = row.unwrap_or_else(|| self.old_rows.row_at(key, self.at));
                     row.map(|row| (row.posted_at, &*row.value))
                 },
             },

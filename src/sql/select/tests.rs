@@ -825,7 +825,7 @@ fn a_shard_that_has_not_heard_of_an_index_is_told_again() {
         writes: vec![write],
         ..crate::types::Transaction::new()
     };
-    block_on(db.ledger.commit(transaction)).unwrap();
+    block_on(db.ledger.commit(transaction, true)).unwrap();
     db.reload_catalog().unwrap();
 
     let query = "SELECT id FROM t WHERE a = 3";

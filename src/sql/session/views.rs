@@ -80,7 +80,9 @@ pub(super) fn renew_tables_of_views(before: &Catalog, change: &mut Pending) {
         |number| change.dropped.contains(&number) || change.redefined.contains_key(&number);
     // No other node knows those that the transaction makes.
     let is_lasting = |number| before.place_among_new(number).is_none();
-    let views = before.all_views().filter(|view| is_changed(view.number) && is_lasting(view.number));
+    let views = before
+        .all_views()
+        .filter(|view| is_changed(view.number) && is_lasting(view.number));
     let tables = views.flat_map(|view| before.tables_of_view(view));
     let tables = tables.filter(|t| !t.is_new && !is_changed(t.number));
     let new = tables.map(|t| (t.number, (t.name.as_str().into(), t.encode())));

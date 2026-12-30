@@ -1164,7 +1164,7 @@ fn a_new_table_has_no_rows_from_before_a_search() {
             writes: vec![again],
             ..Transaction::new()
         };
-        let receipt = block_on(db.ledger.commit(again)).unwrap();
+        let receipt = block_on(db.ledger.commit(again, true)).unwrap();
         let expected = Some(receipt.duplicates[0].posted_at);
         let deletion = Transaction {
             writes: vec![Write::ChangeRow {
@@ -1175,7 +1175,7 @@ fn a_new_table_has_no_rows_from_before_a_search() {
             unreferenced: [(parents.number, until)].into(),
             ..Transaction::new()
         };
-        let result = block_on(db.ledger.commit(deletion));
+        let result = block_on(db.ledger.commit(deletion, true));
         assert!(
             matches!(result, Err(Error::Rejected(Reject::Referenced(0)))),
             "{has_other_nodes}: {result:?}"
@@ -1256,7 +1256,7 @@ fn a_foreign_key_is_not_valid_while_older_deletions_can_come() {
             versions: [(table.number, table.version)].into(),
             ..Transaction::new()
         };
-        block_on(db.ledger.commit(old)).unwrap();
+        block_on(db.ledger.commit(old, true)).unwrap();
         a.ok("ALTER TABLE c VALIDATE CONSTRAINT f");
         assert_eq!(b.run("COMMIT"), Err(code::SERIALIZATION.into()));
         let sql = format!("DELETE FROM {refers_to} WHERE id = 7");
@@ -1398,7 +1398,7 @@ fn an_entry_that_is_made_meanwhile_is_noticed() {
         };
         let table = a.session.db.catalog().table("t").unwrap().number;
         assert!(block_on(a.session.fill_unique(table, &constraint)).unwrap());
-        let e = block_on(b.session.db.ledger.commit(open.writes)).unwrap_err();
+        let e = block_on(b.session.db.ledger.commit(open.writes, true)).unwrap_err();
         let is_noticed = matches!(
             e,
             Error::Rejected(Reject::AlreadyExists(_) | Reject::RowChanged(_))

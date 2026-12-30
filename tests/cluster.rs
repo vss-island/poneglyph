@@ -1360,6 +1360,15 @@ async fn a_view_that_another_node_changes_is_new_for_all() {
         let e = text(&two, "SELECT sum FROM others").await.unwrap_err();
         assert_eq!(e.code(), Some(&SqlState::UNDEFINED_TABLE), "{e:?}");
     }
+    // A transaction can go on with the tables of a view that it makes and changes itself.
+    let sql = "BEGIN; CREATE VIEW mine AS SELECT n FROM notes; ALTER VIEW mine RENAME TO own; \
+               CREATE OR REPLACE VIEW own AS SELECT n, id FROM notes WHERE id = 1";
+    text(&one, sql).await.unwrap();
+    assert_eq!(text(&one, "SELECT n FROM own").await.unwrap(), "10");
+    text(&one, "UPDATE notes SET n = 11 WHERE id = 1; COMMIT")
+        .await
+        .unwrap();
+    assert_eq!(text(&two, "SELECT n FROM own").await.unwrap(), "11");
     // It reads a table that is gone, or keeps it.
     for _ in 0..20 {
         text(&one, "CREATE TABLE read (id int PRIMARY KEY)")

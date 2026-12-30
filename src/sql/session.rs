@@ -67,6 +67,8 @@ pub(crate) struct Session {
     /// Whether it has done so since.
     has_guessed: bool,
     numbers: Arc<Numbers>,
+    /// The sessions on the same thread have one each, and the thread itself. `None` if the thread is for this session alone.
+    neighbours: Option<Arc<()>>,
 }
 
 /// How many rows and other things the savepoints of a transaction can keep, all of them together. Each takes some 100
@@ -427,7 +429,22 @@ impl Session {
             transaction: None,
             can_guess: false,
             has_guessed: false,
+            neighbours: None,
         }
+    }
+
+    /// Lets the session know of the others that run on its thread, by a value that each of them has, and one more.
+    pub fn beside(self, neighbours: Arc<()>) -> Self {
+        Self {
+            neighbours: Some(neighbours),
+            ..self
+        }
+    }
+
+    /// Whether nobody else needs this thread.
+    fn is_alone(&self) -> bool {
+        let count = |all| Arc::strong_count(all);
+        self.neighbours.as_ref().is_none_or(|all| count(all) <= 2)
     }
 
     pub fn status(&self) -> Status {
@@ -1700,7 +1717,7 @@ impl Session {
             )
         };
         let has_numbers = writes.writes.iter().any(has_number);
-        let result = self.db.ledger.commit(writes).await;
+        let result = self.db.ledger.commit(writes, self.is_alone()).await;
         let result = result.map_err(|e| match &e {
             // Somebody else has made a table with that number, or with the name that IF NOT EXISTS was about.
             Error::Rejected(Reject::AlreadyExists(index)) if relied_on.contains(index) => {

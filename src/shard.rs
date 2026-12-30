@@ -115,6 +115,9 @@
 //! that was confirmed before it was sent. If others add to a row meanwhile, it can have to wait for some
 //! of those too, see [`Shard::go_on`].
 //!
+//! If a read has to wait for nothing, the thread that wants to know can look at the state itself, see [`Shard::settled`].
+//! It can do so even while the disk works on a batch, and then it sees what was there before.
+//!
 //! A read of several shards has to see the same transactions on all of them. It first asks each one
 //! for its clock and takes the highest, so everything that was confirmed before has an earlier time.
 //! Then each shard answers as of that time. It moves its own clock there, so that it posts nothing
@@ -136,6 +139,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -160,8 +164,8 @@ pub(crate) use message::{CommitResult, Input, Output, PeerMessage, ReadFn, Rest,
 use message::{No, Prepared, TellEnd, TellTime, Vote};
 pub(crate) use pending::is_too_large;
 use pending::{Pending, Votes};
-use reads::WaitingRead;
 pub(crate) use reads::read;
+use reads::{Before, WaitingRead};
 
 /// The most bytes that the writes of one transaction can take. A shard's part must fit in one
 /// record, next to a list of up to 65,534 participants.
@@ -182,11 +186,37 @@ const MAX_TRIES: u32 = 8;
 /// hold up a transaction on each shard that this touches.
 pub(crate) const READING_TIME: Duration = Duration::from_micros(250);
 
+/// The time of a shard. It only goes forward. While nobody changes the shard, others can move it too.
+struct Clock(AtomicU64);
+
+impl Clock {
+    fn new(at: Time) -> Self {
+        Self(AtomicU64::new(at.get()))
+    }
+
+    fn get(&self) -> Time {
+        Time::new(self.0.load(Ordering::SeqCst))
+    }
+
+    fn raise(&self, at: Time) {
+        self.0.fetch_max(at.get(), Ordering::SeqCst);
+    }
+
+    /// Goes to a time that nobody has seen yet.
+    fn next(&mut self) -> Time {
+        self.raise(self.get().next());
+        self.get()
+    }
+}
+
 pub(crate) struct Shard<S, T> {
     id: ShardId,
     shard_count: ShardCount,
-    log: Log<S>,
+    /// Not here while [`Unwritten`] has it.
+    log: Option<Log<S>>,
     state: State,
+    /// What the shard was before the batch that [`Unwritten`] has.
+    before: Option<Before>,
     /// Records of the current batch, already applied to `state` but not on disk yet.
     unwritten: Vec<Entry>,
     outputs: Vec<Output<T>>,
@@ -220,7 +250,24 @@ pub(crate) struct Shard<S, T> {
     overdue: BTreeSet<Attempt>,
     stopped_peers: HashSet<ShardId>,
     /// The highest timestamp this shard has used or received.
-    clock: Time,
+    clock: Clock,
+}
+
+/// The records of a batch that is in the state already, with the log that they belong to.
+pub(crate) struct Unwritten<S> {
+    log: Log<S>,
+    entries: Vec<Entry>,
+}
+
+impl<S: Storage> Unwritten<S> {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns once they are on disk. After an error the shard must be dropped, as after one of [`Shard::handle`].
+    pub fn write(&mut self) -> Result<(), StorageError> {
+        Ok(self.log.append(&self.entries)?)
+    }
 }
 
 enum Waiter<T> {
@@ -250,12 +297,13 @@ impl<S: Storage, T> Shard<S, T> {
     /// `state` must be exactly what the log has. Call [`Self::recover`] before anything else.
     pub fn new(log: Log<S>, state: State, identity: &LogIdentity) -> Self {
         Self {
-            clock: log.position().last_at.max(state.ceiling()),
+            clock: Clock::new(log.position().last_at.max(state.ceiling())),
             next_attempt: AttemptNumber::of_record(log.position().next_lsn).max(state.attempts()),
             id: identity.shard,
             shard_count: identity.shard_count,
-            log,
+            log: Some(log),
             state,
+            before: None,
             unwritten: Vec::new(),
             outputs: Vec::new(),
             pending: HashMap::new(),
@@ -278,12 +326,12 @@ impl<S: Storage, T> Shard<S, T> {
 
     /// Where the log writes to.
     pub fn storage_mut(&mut self) -> &mut S {
-        self.log.storage_mut()
+        self.log_mut().storage_mut()
     }
 
     /// Sets the epoch with which this node has the shard. See [`Log::set_epoch`].
     pub fn set_epoch(&mut self, epoch: Epoch) -> Result<(), StorageError> {
-        self.log.set_epoch(epoch)
+        self.log_mut().set_epoch(epoch)
     }
 
     /// Starts to finish what a crash interrupted. [`Self::confirm`] then returns messages that tell
@@ -324,28 +372,59 @@ impl<S: Storage, T> Shard<S, T> {
         inputs: impl IntoIterator<Item = Input<T>>,
         now: Time,
     ) -> Result<(), StorageError> {
+        self.take_in(inputs, now)?;
+        self.flush()
+    }
+
+    /// Does the same as [`Self::handle`], but leaves the writing to the caller. Until [`Self::written`] is called,
+    /// nothing else can be done with the shard, except that [`Self::settled`] still gives what was there before.
+    pub fn handle_unwritten(
+        &mut self,
+        inputs: impl IntoIterator<Item = Input<T>>,
+        now: Time,
+    ) -> Result<Unwritten<S>, StorageError> {
+        self.before = Some(Before::new(self));
+        self.take_in(inputs, now)?;
+        self.is_unconfirmed = true;
+        Ok(Unwritten {
+            log: self.log.take().expect("nobody else writes it"),
+            entries: std::mem::take(&mut self.unwritten),
+        })
+    }
+
+    /// Takes the log back, after everything is on disk. Must be followed by [`Self::confirm`].
+    pub fn written(&mut self, unwritten: Unwritten<S>) {
+        self.log = Some(unwritten.log);
+        self.before = None;
+    }
+
+    fn take_in(
+        &mut self,
+        inputs: impl IntoIterator<Item = Input<T>>,
+        now: Time,
+    ) -> Result<(), StorageError> {
         assert!(!self.is_unconfirmed, "one batch at a time");
-        self.clock = self.clock.max(now);
+        self.clock.raise(now);
         for input in inputs {
             match input {
                 Input::Commit {
                     reply_to,
                     transaction,
                 } => {
-                    self.clock = self.clock.max(transaction.after);
+                    self.clock.raise(transaction.after);
                     match Pending::new(reply_to, transaction) {
                         Ok(pending) => self.start(pending)?,
                         Err((to, reject)) => self.reply(to, Err(reject)),
                     }
                 }
                 Input::Read { scope, run } => self.on_read(scope, run)?,
-                Input::Clock(tell) => self.times.push((tell, self.clock)),
+                Input::Clock(tell) => self.times.push((tell, self.clock.get())),
                 Input::End { at, tell } => {
                     self.close(at)?;
                     self.ends.push(tell);
                 }
                 Input::Peer { from, at, message } => {
-                    self.clock = self.clock.max(at);
+                    self.clock.raise(at);
                     self.on_message(from, message)?;
                 }
                 Input::PeerStopped(peer) => self.on_peer_stopped(peer)?,
@@ -361,14 +440,14 @@ impl<S: Storage, T> Shard<S, T> {
                 }
             }
         }
-        self.flush()
+        Ok(())
     }
 
     /// Lets the store write what has come in. Call this after each [`Self::confirm`], when the outputs
     /// are on their way. The store can't take anything back.
     pub fn maintain(&mut self) -> Result<(), StorageError> {
         assert!(!self.is_unconfirmed, "it may be taken back");
-        self.state.maintain(self.log.position())
+        self.state.maintain(self.position())
     }
 
     /// Whether there is work that can be done while no requests are waiting.
@@ -382,10 +461,15 @@ impl<S: Storage, T> Shard<S, T> {
     }
 
     fn flush(&mut self) -> Result<(), StorageError> {
-        self.log.append(&self.unwritten)?;
+        let log = self.log.as_mut().expect("nobody else writes it");
+        log.append(&self.unwritten)?;
         self.unwritten.clear();
         self.is_unconfirmed = true;
         Ok(())
+    }
+
+    fn log_mut(&mut self) -> &mut Log<S> {
+        self.log.as_mut().expect("nobody else writes it")
     }
 
     /// Must be called when nothing can take back the last batch any more. Answers the reads in it, and
@@ -398,15 +482,15 @@ impl<S: Storage, T> Shard<S, T> {
         outputs
     }
 
-    /// The same without answering the reads. The caller must do so with [`read`] before the next batch, and give what is
-    /// left of them to [`Self::pause`].
+    /// The same without answering the reads. The caller must do so with [`read`] before the next batch, and keep what is
+    /// left of them for later.
     pub fn confirm_changes(&mut self) -> (Vec<Output<T>>, Vec<ReadFn>) {
         self.is_unconfirmed = false;
         for (tell, time) in std::mem::take(&mut self.times) {
             tell(time);
         }
         for tell in std::mem::take(&mut self.ends) {
-            tell(self.log.position());
+            tell(self.position());
         }
         for (read, stopped) in std::mem::take(&mut self.failed) {
             read(Err(stopped), &Pace::to_the_end());
@@ -425,10 +509,12 @@ impl<S: Storage, T> Shard<S, T> {
     ///
     /// Timestamps never repeat or go back, even if the wall clock does.
     fn write(&mut self, record: Record) -> Result<(Lsn, Time), StorageError> {
-        self.clock = self.clock.next();
-        let at = self.clock;
+        let at = self.clock.next();
         let entry = Entry { at, record };
-        let lsn = self.log.position().next_lsn.after(self.unwritten.len());
+        let lsn = self.position().next_lsn.after(self.unwritten.len());
+        if let Some(before) = &mut self.before {
+            before.note(&entry.record, &self.state);
+        }
         self.state.apply(lsn, &entry)?;
         self.unwritten.push(entry);
         Ok((lsn, at))
@@ -439,7 +525,7 @@ impl<S: Storage, T> Shard<S, T> {
     }
 
     fn send(&mut self, to: ShardId, message: PeerMessage) {
-        let at = self.clock;
+        let at = self.clock.get();
         self.outputs.push(Output::Send { to, at, message });
     }
 
@@ -459,7 +545,7 @@ impl<S: Storage, T> Shard<S, T> {
     pub fn remind(&mut self, now: Time) -> Result<(), StorageError> {
         assert!(!self.is_unconfirmed, "one batch at a time");
         // Without this, what starts again would get the time of the last request before its rest.
-        self.clock = self.clock.max(now);
+        self.clock.raise(now);
         let undecided = self.pending.keys().map(|hold| self.own(*hold));
         let holds = self.state.holds();
         let foreign = holds.into_keys().filter(|a| a.coordinator != self.id);
@@ -503,7 +589,7 @@ impl<S: Storage, T> Shard<S, T> {
     /// [`Self::handle`].
     pub fn change_copies(&mut self, copies: Copies, now: Time) -> Result<(), StorageError> {
         assert!(!self.is_unconfirmed, "one batch at a time");
-        self.clock = self.clock.max(now);
+        self.clock.raise(now);
         self.write(Record::Copies(copies))?;
         self.flush()
     }
@@ -519,7 +605,8 @@ impl<S: Storage, T> Shard<S, T> {
 
     /// The end of the log.
     pub fn position(&self) -> LogPosition {
-        self.log.position()
+        let log = self.log.as_ref();
+        log.expect("nobody else writes it").position()
     }
 
     pub fn state(&self) -> &State {
@@ -529,7 +616,7 @@ impl<S: Storage, T> Shard<S, T> {
     /// Whatever it decides from now on gets a later time.
     #[cfg(test)]
     pub fn clock(&self) -> Time {
-        self.clock
+        self.clock.get()
     }
 }
 

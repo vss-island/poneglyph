@@ -361,6 +361,7 @@ fn handle_mail<S: Storage>(
                     changes.push_back((change, responder));
                 }
                 Mail::Change(..) => {}
+                Mail::Nudge => unreachable!("nobody else changes a shard with copies"),
                 Mail::Stop => return Ok(()),
             }
         }
