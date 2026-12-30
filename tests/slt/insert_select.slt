@@ -255,6 +255,44 @@ SELECT * FROM c ORDER BY id
 3 3 three
 4 4 NULL
 
+# Without anything behind the columns.
+statement ok
+CREATE TABLE plain (id integer PRIMARY KEY, n integer, "on" boolean)
+
+statement ok
+INSERT INTO plain SELECT 1, 55 ON CONFLICT DO NOTHING
+
+statement ok
+INSERT INTO plain SELECT 1, 56, 1 IS DISTINCT FROM 2 ON CONFLICT (id) DO UPDATE SET n = excluded.n, "on" = excluded.on
+
+statement ok
+INSERT INTO plain (n, id) SELECT (SELECT max(n) FROM plain), 2 ON CONFLICT DO NOTHING
+
+statement ok
+INSERT INTO plain WITH x AS (SELECT 3 AS a) SELECT (SELECT a FROM x), 5 ON CONFLICT DO NOTHING
+
+statement ok
+INSERT INTO plain SELECT 3, 5 UNION SELECT 4, 5 ON CONFLICT DO NOTHING
+
+query ?
+INSERT INTO plain SELECT 4, 6 AS conflict ON CONFLICT (id) DO UPDATE SET n = excluded.n RETURNING *
+----
+4 6 NULL
+
+query ?
+WITH new AS (INSERT INTO plain SELECT 5, 6 ON CONFLICT DO NOTHING RETURNING id) SELECT id FROM new
+----
+5
+
+query ?
+SELECT * FROM plain ORDER BY id
+----
+1 56 t
+2 56 NULL
+3 5 NULL
+4 6 NULL
+5 6 NULL
+
 # Rows that are skipped don't count for the size of a transaction.
 statement ok
 CREATE TABLE long_texts (id int PRIMARY KEY, t text)

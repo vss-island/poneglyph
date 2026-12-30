@@ -51,7 +51,7 @@ ALTER TABLE t RENAME COLUMN a TO c
 query ?
 SELECT replace(pg_get_viewdef('v'), chr(10), ' '), view_definition = pg_get_viewdef('v') FROM information_schema.views
 ----
-" SELECT   id,   a FROM   t;" t
+" SELECT   id,   a FROM   (     SELECT       id,       c AS a     FROM       t   ) AS t;" t
 
 query ?
 SELECT * FROM v

@@ -123,20 +123,29 @@ struct Transaction {
     /// The versions of rows that must still be there at the commit.
     fixed: BTreeMap<i64, u64>,
     failed: bool,
+    /// The rows that were committed when it began to read, with `REPEATABLE READ`.
+    snapshot: Option<Versions>,
 }
 
-/// The committed rows, with a number for each that is never used again.
+/// The value of each row, with a number that is never used again.
+type Versions = BTreeMap<i64, (i64, u64)>;
+
 struct Model {
-    rows: BTreeMap<i64, (i64, u64)>,
+    /// The committed rows.
+    rows: Versions,
+    /// Which transactions have `REPEATABLE READ`.
+    repeatable: Vec<bool>,
     versions: u64,
     transactions: Vec<Transaction>,
 }
 
 impl Model {
-    fn new(count: usize) -> Self {
+    fn new(repeatable: &[bool]) -> Self {
+        let count = repeatable.len();
         let rows = START.iter().zip(1..).map(|((id, n), v)| (*id, (*n, v)));
         Self {
             rows: rows.collect(),
+            repeatable: repeatable.to_vec(),
             versions: 100,
             transactions: (0..count).map(|_| Transaction::default()).collect(),
         }
@@ -146,9 +155,16 @@ impl Model {
         self.rows.iter().map(|(id, (n, _))| (*id, *n)).collect()
     }
 
-    /// Each statement sees what is committed at that moment, and the transaction's own changes.
+    /// What others have committed, as far as the transaction sees it.
+    fn of_others(&self, who: usize) -> &Versions {
+        let snapshot = self.transactions[who].snapshot.as_ref();
+        snapshot.unwrap_or(&self.rows)
+    }
+
+    /// Each statement sees what is committed at that moment, or at the first one, and the transaction's own changes.
     fn seen(&self, who: usize) -> Rows {
-        let mut rows = self.committed();
+        let others = self.of_others(who).iter();
+        let mut rows: Rows = others.map(|(id, (n, _))| (*id, *n)).collect();
         for (id, own) in &self.transactions[who].own {
             match own.value {
                 Some(n) => rows.insert(*id, n),
@@ -192,8 +208,9 @@ impl Model {
         step: Step,
         otherwise: Option<i64>,
     ) {
-        let version = self.rows.get(&id).map(|(_, version)| *version);
-        let mut can_repeat = true;
+        let version = self.of_others(who).get(&id).map(|(_, version)| *version);
+        // With `REPEATABLE READ`, nobody else may have changed the row at all.
+        let mut can_repeat = !self.repeatable[who];
         match self.transactions[who].own.get_mut(&id) {
             None => {
                 let changeable = Changeable {
@@ -212,7 +229,7 @@ impl Model {
                     // The row that an earlier statement would insert is changed by this one.
                     if let Some(n) = changeable.otherwise {
                         changeable.otherwise = changed(step, n).flatten();
-                        can_repeat = changeable.otherwise.is_some();
+                        can_repeat &= changeable.otherwise.is_some();
                     }
                 }
             }
@@ -263,6 +280,11 @@ impl Model {
         if self.transactions[who].failed && !matches!(step, Commit | Rollback) {
             return Answer::Error(vec![ABORTED]);
         }
+        if self.repeatable[who] && !matches!(step, Commit | Rollback) {
+            let now = &self.rows;
+            let snapshot = &mut self.transactions[who].snapshot;
+            snapshot.get_or_insert_with(|| now.clone());
+        }
         let seen = self.seen(who);
         match step {
             Read => {
@@ -277,7 +299,7 @@ impl Model {
                 if let Some(n) = seen.get(&id) {
                     found.insert(id, *n);
                     if !self.transactions[who].own.contains_key(&id) {
-                        let version = self.rows[&id].1;
+                        let version = self.of_others(who)[&id].1;
                         let fixed = &mut self.transactions[who].fixed;
                         if *fixed.entry(id).or_insert(version) != version {
                             self.transactions[who].failed = true;
@@ -340,6 +362,7 @@ impl Model {
             mut own,
             fixed,
             failed,
+            snapshot: _,
         } = std::mem::take(&mut self.transactions[who]);
         if failed {
             return Answer::Changed(0);
@@ -429,20 +452,34 @@ impl Setup {
 
     /// Runs transactions at the same time. `order` says whose statement is next.
     fn run(&mut self, transactions: &[&[Step]], order: &[usize]) {
+        self.run_with(transactions, order, &vec![false; transactions.len()]);
+    }
+
+    /// The same, where some of the transactions have `REPEATABLE READ`.
+    fn run_with(&mut self, transactions: &[&[Step]], order: &[usize], repeatable: &[bool]) {
         self.judge
             .run("DELETE FROM t; INSERT INTO t VALUES (1, 10), (2, 20)")
             .unwrap();
-        let mut model = Model::new(transactions.len());
+        let mut model = Model::new(repeatable);
         let mut left: Vec<_> = transactions.iter().map(|t| t.iter()).collect();
-        for connection in &mut self.connections[..transactions.len()] {
-            connection.run("BEGIN").unwrap();
+        for (connection, repeatable) in self.connections.iter_mut().zip(repeatable) {
+            let begin = match repeatable {
+                true => "BEGIN ISOLATION LEVEL REPEATABLE READ",
+                false => "BEGIN",
+            };
+            connection.run(begin).unwrap();
         }
         let mut history = Vec::new();
         for who in order {
             let step = *left[*who].next().unwrap();
             let expected = model.step(*who, step);
             let found = self.connections[*who].run(&step.sql());
-            history.push(format!("{who}: {} gives {found:?}", step.sql()));
+            let level = if repeatable[*who] {
+                " (repeatable)"
+            } else {
+                ""
+            };
+            history.push(format!("{who}{level}: {} gives {found:?}", step.sql()));
             let fits = match (&expected, &found) {
                 (Answer::Rows(rows), Ok(found)) => *rows == rows_of(&found.rows),
                 (Answer::Changed(count), Ok(found)) => *count == found.count,
@@ -505,6 +542,9 @@ fn two_transactions_in_every_order() {
             for b in &TRANSACTIONS[i..] {
                 for order in orders(a.len(), b.len()) {
                     setup.run(&[a, b], &order);
+                    for repeatable in [[true, true], [true, false], [false, true]] {
+                        setup.run_with(&[a, b], &order, &repeatable);
+                    }
                     count += 1;
                 }
             }
@@ -551,7 +591,8 @@ fn three_random_transactions_in_random_orders() {
             order.swap(i, rng.below(i + 1));
         }
         let transactions: Vec<_> = transactions.iter().map(|t| &**t).collect();
-        setups[seed as usize % 3].run(&transactions, &order);
+        let repeatable: Vec<_> = (0..3).map(|_| rng.below(2) == 0).collect();
+        setups[seed as usize % 3].run_with(&transactions, &order, &repeatable);
     });
 }
 

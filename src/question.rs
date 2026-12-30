@@ -75,7 +75,7 @@ impl Ask for Tables {
     fn from_answer(answer: Answer) -> Option<Self::Answer> {
         match answer {
             Answer::Tables(tables) => Some(tables),
-            Answer::Scan(_) | Answer::HoldsHaveEnded => None,
+            _ => None,
         }
     }
 }
@@ -114,6 +114,33 @@ impl Ask for HoldsHaveEnded {
     }
 }
 
+/// Not really a question either: when the answer comes, the shard has everything up to this time, and all that it posts
+/// from then on is later. The time must be one that a clock has reached.
+pub(crate) struct EndsBefore(pub Time);
+
+impl Ask for EndsBefore {
+    type Answer = ();
+
+    fn scope(&self) -> Scope {
+        Scope::Snapshot(self.0)
+    }
+
+    fn read(
+        self,
+        on_answer: impl FnOnce(Result<Self::Answer, ReadFailure>) + Send + Sync + 'static,
+    ) -> ReadFn {
+        HoldsHaveEnded.read(on_answer)
+    }
+
+    fn into_question(self) -> Question {
+        Question::EndsBefore(self.0)
+    }
+
+    fn from_answer(answer: Answer) -> Option<Self::Answer> {
+        matches!(answer, Answer::EndsBefore).then_some(())
+    }
+}
+
 /// A shard's part of a SELECT.
 impl Ask for Arc<Scan> {
     type Answer = Result<PartResult, SqlError>;
@@ -136,7 +163,7 @@ impl Ask for Arc<Scan> {
     fn from_answer(answer: Answer) -> Option<Self::Answer> {
         match answer {
             Answer::Scan(part) => Some(part),
-            Answer::Tables(_) | Answer::HoldsHaveEnded => None,
+            _ => None,
         }
     }
 }
@@ -167,6 +194,7 @@ pub(crate) enum Question {
     Tables(Option<Time>),
     Scan(Arc<Scan>),
     HoldsHaveEnded,
+    EndsBefore(Time),
 }
 
 /// Each variant answers the question with the same name.
@@ -175,6 +203,7 @@ pub(crate) enum Answer {
     Tables(Vec<Table>),
     Scan(Result<PartResult, SqlError>),
     HoldsHaveEnded,
+    EndsBefore,
 }
 
 #[cfg(test)]

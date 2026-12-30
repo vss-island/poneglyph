@@ -29,6 +29,11 @@ A statement that takes too long fails with `57014`, and changes nothing. Only a 
 because nobody could say otherwise whether it was made. In a transaction, you can go on from a
 [savepoint](../guides/transactions.md).
 
+## How transactions read
+
+`SET default_transaction_isolation = 'repeatable read'` lets each transaction
+[read everything as of one time](../guides/transactions.md#read-everything-as-of-one-time). `SHOW transaction_isolation` tells which level the present one has.
+
 ## End a statement or a connection
 
 - **Your own statement:** press Ctrl-C in `psql`, or use what your driver has for it, such as `cancel()`.

@@ -139,7 +139,8 @@ pub(super) fn look(
     let [Relation::Table(table)] = &select.tables[..] else {
         return None;
     };
-    if table.is_new {
+    // This looks at what is there now.
+    if table.is_new || own.as_of.is_some() {
         return None;
     }
     let wanted = wanted(select, table, params)?;

@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use sqlparser::ast::{self, Statement as Sql};
 
+use super::computed::Computed;
 use super::create_table::check_name;
 use super::parse::{parse, size_of};
 use super::with::Tables;
@@ -17,6 +18,7 @@ use super::{Derived, Plan, plan_subquery, unsupported_clause};
 use crate::sql::bind::{name_of, split_name};
 use crate::sql::catalog::{Catalog, Column, Relation};
 use crate::sql::error::{SqlError, code};
+use crate::sql::system::SchemaTable;
 use crate::sql::view::{self, Forbidden, NewView, ParsedView, Read, View};
 
 /// How many queries all views in a statement can have together. A view can read another one several times, and that one
@@ -200,7 +202,18 @@ impl Tables<'_> {
         let schema = known.map_or(schema, |_| Some("public"));
         let mut found = match self.catalog.view(schema, current) {
             Some(view) => Relation::Query(Arc::new(self.expand(view)?)),
-            None => self.catalog.find(schema, current)?,
+            None => match self.catalog.sequence_named(current) {
+                Some(sequence)
+                    if SchemaTable::find(schema, current).is_none()
+                        && schema.is_none_or(|schema| schema == "public") =>
+                {
+                    if self.views.seen.is_some() {
+                        return Err(SqlError::unsupported("a view of a sequence"));
+                    }
+                    Relation::Computed(Arc::new(Computed::of_sequence(sequence)))
+                }
+                _ => self.catalog.find(schema, current)?,
+            },
         };
         if let Some(seen) = &self.views.seen {
             if matches!(found, Relation::Schema(_)) {
