@@ -47,6 +47,10 @@ jobs:
   mutants:
     runs-on: ubuntu-latest
     timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2] # of the 1 in 200, because each bug needs a build and up to 6 minutes of tests
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal && rustup default stable
@@ -54,8 +58,8 @@ jobs:
       - run: |
           status=0
           # Stops early enough to still show what it has found.
-          timeout 160m cargo mutants --in-place --timeout 300 --sharding round-robin \
-            --shard "$((GITHUB_RUN_NUMBER % 200))/200" || status=$?
+          timeout 160m cargo mutants --in-place --timeout 900 --sharding round-robin \
+            --shard "$(((3 * GITHUB_RUN_NUMBER + ${{ matrix.part }}) % 600))/600" || status=$?
           { echo 'Not noticed:'; echo '```'; cat mutants.out/missed.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           # 2 is for bugs that were not noticed, 3 for tests that ran out of time, and 124 if all of it did.
           [ $status -eq 0 ] || [ $status -eq 2 ] || [ $status -eq 3 ] || [ $status -eq 124 ]
