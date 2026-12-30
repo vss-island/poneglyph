@@ -50,7 +50,7 @@ use self::end::End;
 use self::frames::Frames;
 pub(crate) use self::repair::{Files, Remedy, forget_log};
 pub(crate) use self::vote::{Members, Vote, VoteFile};
-use crate::log::{Chain, Log, LogIdentity, MAX_PAYLOAD};
+use crate::log::{Chain, Log, LogIdentity, USUAL_PAYLOAD};
 use crate::numbers::{Epoch, Time};
 use crate::pace::Pace;
 use crate::record::Copies;
@@ -259,7 +259,7 @@ impl<S: Storage, T> Replica<S, T> {
             pre_vote: true,
             check_quorum: true,
             applied: confirmed,
-            max_size_per_msg: 4 * MAX_PAYLOAD as u64,
+            max_size_per_msg: 4 * USUAL_PAYLOAD as u64,
             max_inflight_msgs: MAX_ON_THE_WAY,
             disable_proposal_forwarding: true,
             ..Config::default()
@@ -460,7 +460,7 @@ impl<S: Storage, T> Replica<S, T> {
         if self.is_behind() || !is_known || from >= last {
             return Ok(());
         }
-        let size = Some(4 * MAX_PAYLOAD as u64);
+        let size = Some(4 * USUAL_PAYLOAD as u64);
         let mut answer = Message {
             from: self.settings.id,
             to: message.from,

@@ -54,7 +54,7 @@ pub(crate) fn find(
     now: &Value,
     own: &OwnRows,
 ) -> Result<(Vec<Found>, Answers), SqlError> {
-    let memory = change.is_joined().then_some(&db.join_memory);
+    let memory = Some(&db.join_memory);
     let output = select::run_with_answers(db, &change.rows, params, now, memory, own)?;
     let (rows, answers) = (output.rows, output.answers);
     if rows.len() > MAX_CHANGED {

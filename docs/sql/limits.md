@@ -4,11 +4,11 @@
 
 | What | At most |
 | --- | --- |
-| What a transaction writes | 768 KiB, which is several thousand rows. [`COPY` can commit in parts](../guides/load-data.md#more-than-one-transaction) |
-| Rows from the query of one `INSERT … SELECT` | 56,173 |
+| What a transaction writes | 24 MiB, which is a few hundred thousand short rows. [`COPY` can commit in parts](../guides/load-data.md#more-than-one-transaction) |
+| Rows that one statement changes, deletes, or inserts from a query | 500,000 |
 | Rows of one table that a join keeps in memory, and rows in its result | 5 million |
 | Pairs of rows that a join compares | 1 billion |
-| Memory for all joins, subqueries and window functions of a node together | About 1 GiB |
+| Memory for all joins, subqueries, window functions and changes of a node together | About 1 GiB |
 | Queries in one statement, with all subqueries | 100 |
 | Expressions in parentheses that are nested in each other | About 300 |
 | Parts of an expression, such as names, values, operators and parentheses | 2,000 |
@@ -26,6 +26,9 @@ The number of shards is fixed when a database is created.
 
 - **A search without a condition on the first columns of the primary key or an index looks at every row.** It takes turns with
   transactions, and slows them down meanwhile. The whole result is built in memory.
+- **While a large transaction commits, others wait** if they need the same shards: up to 50 ms for 100,000 rows and 140 ms for 250,000, on
+  a machine with 4 CPUs. If a shard has copies, a transaction of many MiB can take so long on a network with less than 1 Gbit/s that
+  the copies choose a new leader meanwhile. Then the shard isn't available for a second or two, so write less at a time there.
 - **A transaction across shards can need two disk syncs,** one after another, before the caller gets its answer. It needs one if all
   shards are on one node, have no copies and aren't busy. Within a shard it always needs one.
 - **Changes of the same row across shards take turns,** unless they [only add to it](../guides/design-tables.md#keep-busy-rows-cheap).

@@ -19,8 +19,11 @@ const FRAME_MAGIC: [u8; 4] = *b"PGFR";
 const FRAME_HEADER_LEN: usize = 40;
 /// Everything in the frame header before its checksum.
 const CRC_AT: usize = 36;
-/// Also the limit for one record, because a record can't be split between frames.
-pub(crate) const MAX_PAYLOAD: usize = 1 << 20;
+/// The limit for one record, because a record can't be split between frames. While a shard writes one of this size, others
+/// wait for it, and so do the heartbeats to its copies.
+pub(crate) const MAX_PAYLOAD: usize = if cfg!(test) { 1 << 20 } else { 32 << 20 };
+/// How long a frame with several records gets at most.
+pub(crate) const USUAL_PAYLOAD: usize = if cfg!(test) { 64 << 10 } else { 1 << 20 };
 
 const UNKNOWN_RECORD: &str = "it holds a record that this version doesn't know. If the database has the \
     built-in accounts and transfers of older versions, only those can read it. Nothing in it was changed";
@@ -298,11 +301,58 @@ impl Chain {
     /// The id is random and never shown to clients. Without it, a client could hide a complete
     /// frame inside the fields of a row, and recovery would mistake it for real history.
     fn frame_crc(&self, frame: &[u8]) -> u32 {
+        let mut hasher = self.begin_crc(frame);
+        hasher.update(&frame[FRAME_HEADER_LEN..]);
+        hasher.finalize()
+    }
+
+    /// What comes before the payload.
+    fn begin_crc(&self, frame: &[u8]) -> crc32fast::Hasher {
         let mut hasher = crc32fast::Hasher::new();
         hasher.update(&self.database.to_le_bytes());
         hasher.update(&frame[..CRC_AT]);
-        hasher.update(&frame[FRAME_HEADER_LEN..]);
+        hasher
+    }
+}
+
+/// Gives the checksum of any part of some bytes without going through all of it.
+struct Sums<'a> {
+    bytes: &'a [u8],
+    /// The checksums of what comes before every [`Sums::STEP`]th byte.
+    before: Vec<u32>,
+}
+
+impl<'a> Sums<'a> {
+    const STEP: usize = 1 << 10;
+
+    fn new(bytes: &'a [u8]) -> Self {
+        let mut hasher = crc32fast::Hasher::new();
+        let before = bytes.chunks(Self::STEP).map(|chunk| {
+            let before = hasher.clone().finalize();
+            hasher.update(chunk);
+            before
+        });
+        let before = before.collect();
+        Self { bytes, before }
+    }
+
+    /// That of everything before a byte.
+    fn before(&self, end: usize) -> u32 {
+        let step = end.saturating_sub(1) / Self::STEP;
+        let start = step * Self::STEP;
+        let mut hasher = crc32fast::Hasher::new_with_initial(self.before[step]);
+        hasher.update(&self.bytes[start..end]);
         hasher.finalize()
+    }
+
+    fn of(&self, part: std::ops::Range<usize>) -> crc32fast::Hasher {
+        let len = part.len() as u64;
+        // The checksum of two parts together is that of the first, moved by the length of the second, XOR that of the
+        // second.
+        let mut moved = crc32fast::Hasher::new_with_initial(self.before(part.start));
+        moved.combine(&crc32fast::Hasher::new_with_initial_len(0, len));
+        let sum = self.before(part.end) ^ moved.finalize();
+        crc32fast::Hasher::new_with_initial_len(sum, len)
     }
 }
 
@@ -535,6 +585,7 @@ impl<S: Storage> Log<S> {
         }
         let mut tail = vec![0; (len - offset) as usize];
         self.storage.read_exact_at(offset, &mut tail)?;
+        let mut sums = None;
         for start in 1..tail.len() {
             let rest = &tail[start..];
             if rest.len() < FRAME_HEADER_LEN {
@@ -542,12 +593,18 @@ impl<S: Storage> Log<S> {
             }
             if let Some(header) = FrameHeader::parse(rest)
                 && let Some(frame) = rest.get(..FRAME_HEADER_LEN + header.payload_len)
-                && self.chain.frame_crc(frame) == header.crc
                 && header.shard == self.chain.shard
                 && header.first_lsn > self.chain.position.next_lsn
                 && header.count > 0
             {
-                return Err(corrupt());
+                // The rows of a client can have many places that look like a header.
+                let sums = sums.get_or_insert_with(|| Sums::new(&tail));
+                let payload = start + FRAME_HEADER_LEN..start + frame.len();
+                let mut hasher = self.chain.begin_crc(frame);
+                hasher.combine(&sums.of(payload));
+                if hasher.finalize() == header.crc {
+                    return Err(corrupt());
+                }
             }
         }
         self.storage.truncate(offset)?;
@@ -768,7 +825,12 @@ impl<S: Storage> Log<S> {
         for entry in entries {
             let before = frame.len();
             entry.encode(&mut frame);
-            if frame.len() - FRAME_HEADER_LEN > MAX_PAYLOAD {
+            let limit = if count == 0 {
+                MAX_PAYLOAD
+            } else {
+                USUAL_PAYLOAD
+            };
+            if frame.len() - FRAME_HEADER_LEN > limit {
                 frame.truncate(before);
                 break;
             }
@@ -910,6 +972,65 @@ mod tests {
             long.resize(end + more, 0);
             assert_eq!(open(long).is_ok(), is_ok, "{more}");
         }
+    }
+
+    /// A record that is larger than a usual frame gets one of its own.
+    #[test]
+    fn large_records_are_alone_in_a_frame() {
+        let mut disk = MemDisk::default();
+        Log::create(&mut disk, &ID).unwrap();
+        let mut log = Log::open(disk.clone(), &ID, None, &mut ignore).unwrap();
+        let writes = vec![insert_row(vec![7; 3 * USUAL_PAYLOAD])];
+        let (at, record) = (Time::new(3), Record::Applied { writes });
+        let large = Entry { at, record };
+        let entries = [entry(1), entry(2), large, entry(4), entry(5)];
+        log.append(&entries).unwrap();
+        let (mut frames, mut at) = (Vec::new(), FILE_HEADER_LEN);
+        let bytes = disk.bytes();
+        while at < bytes.len() {
+            let header = FrameHeader::parse(&bytes[at..]).unwrap();
+            frames.push(header.count);
+            at += FRAME_HEADER_LEN + header.payload_len;
+        }
+        assert_eq!((frames, at), (vec![2, 1, 2], bytes.len()));
+        assert_eq!(open(bytes).unwrap().0, entries);
+    }
+
+    #[test]
+    fn checksums_of_parts_are_right() {
+        let bytes: Vec<u8> = (0..5_000_u32).map(|n| ((n * n) >> 3) as u8).collect();
+        let sums = Sums::new(&bytes);
+        let places = [0, 1, 7, 1_023, 1_024, 1_025, 2_048, 3_333, 4_999, 5_000];
+        for start in places {
+            for end in places.into_iter().filter(|end| *end >= start) {
+                let sum = sums.of(start..end).finalize();
+                assert_eq!(sum, crc32fast::hash(&bytes[start..end]), "{start}..{end}");
+            }
+        }
+    }
+
+    /// A torn frame full of what looks like the headers of large frames must not take long.
+    #[test]
+    fn a_torn_frame_with_many_false_headers_opens_quickly() {
+        let (bytes, ends) = sample();
+        let end = ends[3];
+        let mut torn = bytes[..end].to_vec();
+        torn.resize(end + FRAME_HEADER_LEN + MAX_PAYLOAD, 0);
+        let mut header = [0; FRAME_HEADER_LEN];
+        header[..4].copy_from_slice(&FRAME_MAGIC);
+        header[4..8].copy_from_slice(&(MAX_PAYLOAD as u32 / 2).to_le_bytes());
+        header[16..24].copy_from_slice(&1_000_u64.to_le_bytes());
+        header[24..28].copy_from_slice(&1_u32.to_le_bytes());
+        header[32..34].copy_from_slice(&ID.shard.0.to_le_bytes());
+        header[36..].copy_from_slice(&[1; 4]);
+        for place in torn[end + 1..].as_chunks_mut::<FRAME_HEADER_LEN>().0 {
+            *place = header;
+        }
+        let started = std::time::Instant::now();
+        let (seen, disk) = open(torn).unwrap();
+        assert_eq!((seen.len(), disk.bytes().len()), (3, end));
+        let took = started.elapsed();
+        assert!(took.as_secs() < 10, "{took:?}");
     }
 
     #[test]

@@ -92,8 +92,8 @@ If the server stops while a constraint is being added, it stays as `NOT VALID`. 
 TRUNCATE orders;
 ```
 
-- This takes as long for a million rows as for one, because an empty table takes the place of the old one. A `DELETE` can only change
-  several thousand rows in a transaction.
+- This takes as long for a million rows as for one, because an empty table takes the place of the old one. A `DELETE` can only
+  take 500,000 rows at a time.
 - If another table has a foreign key to it, name that one too, as in `TRUNCATE customers, orders`, or empty all that refer to it with
   `CASCADE`.
 - Numbered columns go on counting. With `RESTART IDENTITY`, they begin again.
@@ -121,7 +121,7 @@ transaction has written rows to its new tables.
 
 ## Change many rows
 
-A transaction can write 768 KiB, which is several thousand rows. So change a big table in parts:
+A transaction can write 24 MiB, which is a few hundred thousand short rows. So change a big table in parts:
 
 ```sql,ignore
 UPDATE customers SET country = 'NL' WHERE country = 'Holland' AND id BETWEEN 1 AND 10000;
