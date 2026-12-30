@@ -112,6 +112,44 @@ impl OldRows {
         at >= self.forgotten
     }
 
+    /// What was replaced after a time in a range of a table, with the row that each key had then. The first one is last.
+    /// Returns nothing if so much has changed that it is better to look for one key after another.
+    pub fn since(
+        &self,
+        at: Time,
+        table: TableNumber,
+        range: &RowRange,
+        direction: Direction,
+    ) -> Option<Vec<(RowKey, Option<&Row>)>> {
+        const MANY: usize = 200;
+        let Some(from) = at.checked_next() else {
+            return Some(Vec::new());
+        };
+        let first = RowKey {
+            table: TableNumber::new(0),
+            place: RowPlace::new(0),
+            key: [].into(),
+        };
+        let mut changes = self.changes.range((from, first)..);
+        let mut found = Vec::new();
+        for ((_, key), row) in changes.by_ref().take(MANY) {
+            if key.table == table && range.contains(&key.key) {
+                found.push((key.clone(), Some(row).filter(|row| row.posted_at <= at)));
+            }
+        }
+        if changes.next().is_some() {
+            return None;
+        }
+        // Of several changes of a row, the first one replaced what was there at that time.
+        let place = |key: &RowKey| (key.key.clone(), key.place);
+        found.sort_by_key(|(key, _)| place(key));
+        found.dedup_by(|later, first| later.0 == first.0);
+        if direction == Direction::Ascending {
+            found.reverse();
+        }
+        Some(found)
+    }
+
     /// The first key in a range of a table, or the last one if it goes backwards, whose row has changed
     /// at any time that is still known.
     pub fn next_key(

@@ -33,7 +33,7 @@ use crate::sql::catalog::{decode_row, encode_row};
 use crate::sql::change::Step;
 use crate::sql::select::{ReadAt, Running, Scan};
 use crate::sql::value::Value;
-use crate::state::{Row, State};
+use crate::state::{PastRow, Row, State};
 use crate::storage::{Directory, Storage, StorageError, StoredFile};
 use crate::store::Direction;
 use crate::types::*;
@@ -206,6 +206,65 @@ fn unless_failed<T>(result: Result<T, StorageError>, is_damaging: bool) -> Optio
     }
 }
 
+/// What somebody finds who doesn't wait for anything. See [`Shard::settled`].
+struct Look {
+    all: Option<Vec<(RowKey, Time, Vec<u8>)>>,
+    rows: BTreeMap<RowKey, Option<Option<Row>>>,
+}
+
+impl Look {
+    /// Looks at everything, and at each row that was there `before`.
+    fn at<S: Storage, T>(shard: &Shard<S, T>, before: Option<&Self>) -> Result<Self, StorageError> {
+        let state = shard.state();
+        let keys: Vec<RowKey> = match before {
+            Some(before) => before.rows.keys().cloned().collect(),
+            // In the other tables, rows of a shard have different places.
+            None => rows_as_of(shard, state, Time::MAX)?
+                .into_iter()
+                .map(|(key, ..)| key)
+                .filter(|key| key.table <= WALLETS)
+                .collect(),
+        };
+        let rows = keys.into_iter().map(|key| {
+            let found = shard.settled(&Scope::Row(key.clone())).map(|(state, at)| {
+                let at = at.unwrap_or_else(|| state.latest_time(Some(&key)));
+                state.row_at(&key, at)
+            });
+            Ok((key, found.transpose()?))
+        });
+        let all = shard.settled(&Scope::All).map(|(state, at)| {
+            rows_as_of(shard, state, at.unwrap_or_else(|| state.latest_time(None)))
+        });
+        Ok(Self {
+            rows: rows.collect::<Result<_, StorageError>>()?,
+            all: all.transpose()?,
+        })
+    }
+}
+
+/// The rows of the first tables, which all simulations use.
+fn rows_as_of<S: Storage, T>(
+    shard: &Shard<S, T>,
+    state: &State,
+    at: Time,
+) -> Result<Vec<(RowKey, Time, Vec<u8>)>, StorageError> {
+    let mut found = Vec::new();
+    for table in (0..7).map(TableNumber::new) {
+        let everything = RowRange::default();
+        let rows = state.rows_at(table, at, &everything, Direction::Ascending);
+        let mut rows = rows?;
+        while let Some(PastRow { key, row }) = rows.next()? {
+            let key = RowKey {
+                table,
+                place: RowPlace::new(shard.id().0),
+                key: key.into(),
+            };
+            found.extend(row.map(|(posted_at, value)| (key, posted_at, value.to_vec())));
+        }
+    }
+    Ok(found)
+}
+
 struct Cluster {
     rng: Rng,
     now: Time,
@@ -233,6 +292,12 @@ struct Cluster {
     /// What reads of the past have returned. It must stay true.
     past: Arc<Mutex<Vec<(Account, Time, Balance)>>>,
     crashes: usize,
+    /// How often everything could be looked at while the disk worked.
+    looks: usize,
+    /// Batches of [`Shard::take_in_reads`].
+    quick_batches: usize,
+    /// Off where the disks fail after so many reads, because looking reads too.
+    is_looking: bool,
     /// Whether the test damages files. Then a read can fail because of that.
     is_damaging: bool,
     /// Whether random transactions make indexes.
@@ -280,6 +345,9 @@ impl Cluster {
             reads: Arc::default(),
             past: Arc::default(),
             crashes: 0,
+            looks: 0,
+            quick_batches: 0,
+            is_looking: true,
             is_damaging: false,
             has_indexes: seed.is_multiple_of(3),
         };
@@ -679,7 +747,7 @@ impl Cluster {
             self.recovered[shard] = true;
             self.deliver(shard, outputs);
         }
-        self.handle(shard, limit)?;
+        self.handle(shard, limit, false)?;
         let outputs = self.shards[shard].confirm();
         self.deliver(shard, outputs);
         self.shards[shard].maintain()?;
@@ -692,14 +760,46 @@ impl Cluster {
         Ok(())
     }
 
-    /// Lets one shard handle part of its inbox, but doesn't confirm that.
-    fn handle(&mut self, shard: usize, limit: u64) -> Result<(), StorageError> {
+    /// Lets one shard handle part of its inbox, but doesn't confirm that. If the shard `has_copies`, even reads need that.
+    fn handle(&mut self, shard: usize, limit: u64, has_copies: bool) -> Result<(), StorageError> {
         let available = self.inboxes[shard].len();
         let n = available.min(1 + self.rng.below(limit) as usize);
         let inputs: Vec<_> = self.inboxes[shard].drain(..n).collect();
         // Wall clocks sometimes go back, and each shard's is off by a different amount.
         self.now = self.now + self.rng.below(50) - 10;
-        self.shards[shard].handle(inputs, self.now + 5_000 * shard as u64)
+        let now = self.now + 5_000 * shard as u64;
+        // The actor of a shard without copies tries this first.
+        let taken = match has_copies {
+            true => Err(inputs),
+            false => self.shards[shard].take_in_reads(inputs, now),
+        };
+        let inputs = match taken {
+            Ok(reads) => {
+                self.quick_batches += 1;
+                for read in reads {
+                    crate::shard::read(self.shards[shard].state(), read, &Pace::to_the_end());
+                }
+                return Ok(());
+            }
+            Err(inputs) => inputs,
+        };
+        if !self.is_looking || !self.now.get().is_multiple_of(4) {
+            return self.shards[shard].handle(inputs, now);
+        }
+        // Who looks while the disk works sees nothing of the batch, or has to wait.
+        let before = Look::at(&self.shards[shard], None)?;
+        let mut unwritten = self.shards[shard].handle_unwritten(inputs, now)?;
+        let during = Look::at(&self.shards[shard], Some(&before))?;
+        if during.all.is_some() {
+            assert_eq!(during.all, before.all);
+            self.looks += usize::from(!unwritten.is_empty());
+        }
+        for (key, row) in &during.rows {
+            assert!(row.is_none() || *row == before.rows[key], "{key:?}");
+        }
+        unwritten.write()?;
+        self.shards[shard].written(unwritten);
+        Ok(())
     }
 
     fn crash(&mut self) {
@@ -992,6 +1092,7 @@ fn seeds(count: u64) -> Range<u64> {
 #[test]
 fn random_crashes_never_lose_or_repeat_a_change() {
     let (mut acknowledged, mut payments, mut rejected, mut crashes) = (0, 0, 0, 0);
+    let (mut looks, mut quick_batches) = (0, 0);
     let (mut cross_shard, mut reads, mut runs) = (0, 0, 0);
     for seed in seeds(400) {
         let shards = 1 + seed as usize % 4;
@@ -1038,12 +1139,16 @@ fn random_crashes_never_lose_or_repeat_a_change() {
         payments += c.payments / 2;
         rejected += c.rejected;
         crashes += c.crashes;
+        looks += c.looks;
+        quick_batches += c.quick_batches;
         reads += c.reads.load(Ordering::Relaxed);
     }
     println!("{crashes} crashes, {acknowledged} rows, {payments} payments, {rejected} refused");
     println!("{cross_shard} transactions across shards, {reads} reads, up to {runs} runs");
     // Guards against a change that quietly stops the simulation from testing anything.
     assert!(crashes >= 4_000 && cross_shard > 5_000 && rejected > 1_000);
+    assert!(looks > 1_000, "{looks}");
+    assert!(quick_batches > 1_000, "{quick_batches}");
     assert!(acknowledged > 20_000 && payments > 2_000 && reads > 5_000 && runs > 5);
 }
 

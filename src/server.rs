@@ -1,11 +1,15 @@
 //! Lets Postgres clients connect. The `pgwire` library handles the protocol, and this connects it
 //! to one [`Session`] for each connection.
 
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::io;
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::panic::AssertUnwindSafe;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::thread::available_parallelism;
 
 use async_trait::async_trait;
 use bytes::{BufMut, BytesMut};
@@ -24,15 +28,19 @@ use pgwire::api::stmt::{QueryParser, StoredStatement};
 use pgwire::api::store::{Entry, PortalStore};
 use pgwire::api::{
     ClientInfo, ClientPortalStore, DEFAULT_NAME, PgWireConnectionState, PgWireServerHandlers,
-    Type as PgType,
+    SessionExtensions, Type as PgType,
 };
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::data::DataRow;
-use pgwire::messages::extendedquery::{Bind, BindComplete, Parse, ParseComplete};
+use pgwire::messages::extendedquery::{
+    Bind, BindComplete, Describe, Execute, Parse, ParseComplete,
+};
 use pgwire::messages::response::{EmptyQueryResponse, TransactionStatus};
 use pgwire::messages::simplequery::Query;
-use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
+use pgwire::messages::startup::SecretKey;
+use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage, ProtocolVersion};
 
+use rustls::pki_types::CertificateDer;
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex, MutexGuard};
 use tokio::task::block_in_place;
@@ -46,6 +54,12 @@ use sign_in::{Access, SignIn, too_early};
 pub use sign_in::{ServeOptions, Tls};
 
 mod sign_in;
+
+/// How many connections for each CPU get a thread of their own. All others share one thread for each CPU.
+///
+/// The fewer share a thread, the faster small statements are, because the system can keep a client on this machine and
+/// its thread on the same CPU. But if there are many, threads that share clients get by with fewer switches.
+const OWN_THREADS: usize = 3;
 
 /// Answers Postgres clients until the process ends. Returns only if it can't start.
 ///
@@ -73,15 +87,22 @@ pub fn serve_with(
 ) -> io::Result<()> {
     let access = Arc::new(Access::new(options, &database));
     listener.set_nonblocking(true)?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .thread_stack_size(STACK_SIZE)
+    let cpus = available_parallelism()?.get();
+    let threads = (0..cpus * (1 + OWN_THREADS))
+        .map(|_| Thread::start())
+        .collect::<io::Result<Vec<_>>>()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let accept = async {
         let listener = tokio::net::TcpListener::from_std(listener)?;
         loop {
             let socket = match listener.accept().await {
-                Ok((socket, _)) => socket,
+                Ok((socket, _)) => socket.into_std(),
+                Err(e) => Err(e),
+            };
+            let socket = match socket {
+                Ok(socket) => socket,
                 Err(e) => {
                     // Such as too many open files. Others may close theirs in a moment.
                     eprintln!("can't accept a connection: {e}");
@@ -89,15 +110,12 @@ pub fn serve_with(
                     continue;
                 }
             };
-            let tls = access.options.tls.as_ref();
-            let tls = tls.map(|tls| tls.acceptor.clone());
-            let connection = Arc::new(Connection::new(&database, &access));
-            // An error here means that the client went away.
-            tokio::spawn(pgwire::tokio::process_socket(
-                socket,
-                tls,
-                Handlers(connection),
-            ));
+            let (shared, own) = threads.split_at(cpus);
+            let free = own.iter().find(|t| t.connections() == 0);
+            let least_busy = free.or(shared.iter().min_by_key(|t| t.connections()));
+            least_busy
+                .expect("there is a CPU")
+                .serve(socket, &database, &access);
         }
     };
     runtime.block_on(async {
@@ -106,6 +124,139 @@ pub fn serve_with(
             () = stop => Ok(()),
         }
     })
+}
+
+/// A thread that serves the same clients until they leave, or a single one.
+///
+/// If all threads shared all clients, a message would often wake another thread than the one that has just
+/// answered. On an otherwise idle CPU that takes longer than most statements.
+struct Thread {
+    /// Has one thread. It isn't the kind of runtime that can only have one, because a slow statement leaves the other
+    /// clients to a new thread, see [`block_in_place`].
+    runtime: tokio::runtime::Runtime,
+    /// One reference for each connection, and this one.
+    open: Arc<()>,
+}
+
+impl Thread {
+    fn start() -> io::Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_stack_size(STACK_SIZE)
+            .enable_all()
+            .build()?;
+        let open = Arc::new(());
+        Ok(Self { runtime, open })
+    }
+
+    fn connections(&self) -> usize {
+        Arc::strong_count(&self.open) - 1
+    }
+
+    fn serve(&self, socket: TcpStream, database: &Arc<Database>, access: &Arc<Access>) {
+        let session = Session::new(database.clone()).beside(self.open.clone());
+        let handlers = Handlers(Arc::new(Connection::new(session, database, access)));
+        let tls = access.options.tls.as_ref();
+        let tls = tls.map(|tls| tls.acceptor.clone());
+        self.runtime.spawn(async move {
+            // An error here means that the client went away.
+            let socket = tokio::net::TcpStream::from_std(socket)?;
+            pgwire::tokio::process_socket(socket, tls, handlers).await
+        });
+    }
+}
+
+/// A client who gets nothing before somebody flushes the client itself, or until there is much to send.
+struct Unflushed<'a, C>(&'a mut C);
+
+impl<C: Sink<PgWireBackendMessage> + Unpin> Sink<PgWireBackendMessage> for Unflushed<'_, C> {
+    type Error = C::Error;
+
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), C::Error>> {
+        self.0.poll_ready_unpin(cx)
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, item: PgWireBackendMessage) -> Result<(), C::Error> {
+        self.0.start_send_unpin(item)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), C::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), C::Error>> {
+        self.0.poll_close_unpin(cx)
+    }
+}
+
+impl<C: ClientPortalStore> ClientPortalStore for Unflushed<'_, C> {
+    type PortalStore = C::PortalStore;
+
+    fn portal_store(&self) -> &C::PortalStore {
+        self.0.portal_store()
+    }
+}
+
+impl<C: ClientInfo> ClientInfo for Unflushed<'_, C> {
+    fn socket_addr(&self) -> SocketAddr {
+        self.0.socket_addr()
+    }
+
+    fn is_secure(&self) -> bool {
+        self.0.is_secure()
+    }
+
+    fn protocol_version(&self) -> ProtocolVersion {
+        self.0.protocol_version()
+    }
+
+    fn set_protocol_version(&mut self, version: ProtocolVersion) {
+        self.0.set_protocol_version(version);
+    }
+
+    fn pid_and_secret_key(&self) -> (i32, SecretKey) {
+        self.0.pid_and_secret_key()
+    }
+
+    fn set_pid_and_secret_key(&mut self, pid: i32, secret_key: SecretKey) {
+        self.0.set_pid_and_secret_key(pid, secret_key);
+    }
+
+    fn state(&self) -> PgWireConnectionState {
+        self.0.state()
+    }
+
+    fn set_state(&mut self, state: PgWireConnectionState) {
+        self.0.set_state(state);
+    }
+
+    fn transaction_status(&self) -> TransactionStatus {
+        self.0.transaction_status()
+    }
+
+    fn set_transaction_status(&mut self, status: TransactionStatus) {
+        self.0.set_transaction_status(status);
+    }
+
+    fn metadata(&self) -> &HashMap<String, String> {
+        self.0.metadata()
+    }
+
+    fn metadata_mut(&mut self) -> &mut HashMap<String, String> {
+        self.0.metadata_mut()
+    }
+
+    fn session_extensions(&self) -> &SessionExtensions {
+        self.0.session_extensions()
+    }
+
+    fn sni_server_name(&self) -> Option<&str> {
+        self.0.sni_server_name()
+    }
+
+    fn client_certificates<'a>(&self) -> Option<&[CertificateDer<'a>]> {
+        self.0.client_certificates()
+    }
 }
 
 struct Handlers(Arc<Connection>);
@@ -133,9 +284,9 @@ struct Connection {
 }
 
 impl Connection {
-    fn new(database: &Arc<Database>, access: &Arc<Access>) -> Self {
+    fn new(session: Session, database: &Arc<Database>, access: &Arc<Access>) -> Self {
         Self {
-            session: Arc::new(Mutex::new(Session::new(database.clone()))),
+            session: Arc::new(Mutex::new(session)),
             database: database.clone(),
             access: access.clone(),
             sign_in: Arc::default(),
@@ -298,8 +449,28 @@ impl ExtendedQueryHandler for Connection {
         Arc::new(self.clone())
     }
 
-    // The next two do the same as the library's own. But that sends each of these answers in a packet
-    // of its own, and here they wait for the end of the statement or for `Flush`.
+    // The next four do the same as the library's own. But that sends each of these answers in a packet
+    // of its own, and here they wait for `Sync` or `Flush`.
+
+    async fn on_execute<C>(&self, client: &mut C, message: Execute) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        self._on_execute(&mut Unflushed(client), message).await
+    }
+
+    async fn on_describe<C>(&self, client: &mut C, message: Describe) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        self._on_describe(&mut Unflushed(client), message).await
+    }
 
     async fn on_parse<C>(&self, client: &mut C, message: Parse) -> PgWireResult<()>
     where

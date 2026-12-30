@@ -169,7 +169,7 @@ async fn a_session_hears_of_the_errors_of_the_protocol() {
     let dir = tempfile::tempdir().unwrap();
     let database = Arc::new(Database::create(dir.path(), 1).unwrap());
     let access = Arc::new(Access::new(ServeOptions::default(), &database));
-    let connection = Connection::new(&database, &access);
+    let connection = Connection::new(Session::new(database.clone()), &database, &access);
     let status = |session: &Session| transaction_status(session);
     let mut session = connection.session(TransactionStatus::Idle).await;
     assert_eq!(status(&session), TransactionStatus::Idle);

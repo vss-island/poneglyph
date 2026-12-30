@@ -293,9 +293,15 @@ impl Ledger {
         self.seen.fetch_max(at.get(), Ordering::SeqCst);
     }
 
-    fn send(&self, shard: ShardId, mut transaction: Transaction, reply_to: ReplyTo) {
+    fn send(
+        &self,
+        shard: ShardId,
+        mut transaction: Transaction,
+        reply_to: ReplyTo,
+        can_wait: bool,
+    ) {
         transaction.after = Time::new(self.seen.load(Ordering::SeqCst));
-        self.places().commit(shard, transaction, reply_to);
+        self.places().commit(shard, transaction, reply_to, can_wait);
     }
 
     /// Whether a shard is on this node and can't run until the node is restarted.
@@ -312,24 +318,31 @@ impl Ledger {
     /// Makes every change in the transaction at the same moment, or none of them.
     ///
     /// Rows that were already there are reported as duplicates and not made again.
-    pub(crate) async fn commit(&self, transaction: Transaction) -> Result<CommitReceipt, Error> {
-        let (shard, reply) = self.start_commit(transaction);
+    ///
+    /// `can_wait` means that this thread has nothing else to do and may wait for the disk.
+    pub(crate) async fn commit(
+        &self,
+        transaction: Transaction,
+        can_wait: bool,
+    ) -> Result<CommitReceipt, Error> {
+        let (shard, reply) = self.start_commit(transaction, can_wait);
         self.end_commit(shard, reply.await.ok())
     }
 
     /// The same for a thread that can wait.
     pub(crate) fn commit_and_wait(&self, transaction: Transaction) -> Result<CommitReceipt, Error> {
-        let (shard, reply) = self.start_commit(transaction);
+        let (shard, reply) = self.start_commit(transaction, true);
         self.end_commit(shard, reply.blocking_recv().ok())
     }
 
     fn start_commit(
         &self,
         transaction: Transaction,
+        can_wait: bool,
     ) -> (ShardId, oneshot::Receiver<Result<CommitReceipt, Reject>>) {
         let shard = transaction.coordinator(self.shard_count());
         let (channel, reply) = oneshot::channel();
-        self.send(shard, transaction, ReplyTo::Client(channel));
+        self.send(shard, transaction, ReplyTo::Client(channel), can_wait);
         (shard, reply)
     }
 
@@ -347,7 +360,12 @@ impl Ledger {
     /// The same, but nobody hears of the outcome.
     pub(crate) fn commit_unseen(&self, transaction: Transaction) {
         let shard = transaction.coordinator(self.shard_count());
-        self.send(shard, transaction, ReplyTo::Client(oneshot::channel().0));
+        self.send(
+            shard,
+            transaction,
+            ReplyTo::Client(oneshot::channel().0),
+            false,
+        );
     }
 
     /// All tables. If there is `until`, all later calls return no others from before that time, which must be
@@ -388,12 +406,12 @@ impl Ledger {
     ) -> Result<Result<Vec<PartResult>, SqlError>, CantLook> {
         let shards = scans.iter().map(|(shard, scan)| (*shard, scan.scope()));
         let shards: Vec<_> = shards.collect();
-        let read = |states: &[&State]| {
+        let read = |states: &[(&State, Option<Time>)]| {
             let pace = Pace::strict_time(LOOKING_TIME);
             let scans = scans.iter().zip(states);
-            let parts = scans.map(|((_, scan), state)| {
-                let part = Running::new(scan.clone()).run(state, &pace);
-                part.expect("only a read of an earlier time pauses")
+            let parts = scans.map(|((_, scan), (state, at))| {
+                let part = Running::new(scan.clone()).run_as_of(*at, state, &pace);
+                part.expect("it can't pause")
             });
             parts.collect()
         };
@@ -559,7 +577,7 @@ impl Ledger {
     /// Makes a row in the table of the simulation.
     pub(crate) fn insert(&self, place: u16, local: u64) -> Result<(), Error> {
         let row = crate::sim::insert(place.into(), local, 0);
-        futures::executor::block_on(self.commit(crate::sim::all_of([row]))).map(drop)
+        futures::executor::block_on(self.commit(crate::sim::all_of([row]), true)).map(drop)
     }
 
     /// Whether that row is there.
