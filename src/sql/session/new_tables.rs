@@ -133,9 +133,8 @@ impl Open {
             let Some((entry, _)) = index.unique_entry(table, &row) else {
                 continue;
             };
-            let holders = self.holders.entry(entry);
-            holders.insert(key.clone());
-            if holders.len() > 1 {
+            self.holders.add(entry.clone(), key.clone());
+            if self.holders.len_of(&entry) > 1 {
                 let constraint = Constraint::Unique {
                     name: name.into(),
                     index: None,

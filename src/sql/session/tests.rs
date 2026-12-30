@@ -1660,6 +1660,32 @@ fn savepoints_keep_only_what_changes_after_them() {
     assert_eq!(client.open().noted(), 0);
 }
 
+/// Payments can change one balance thousands of times.
+#[test]
+fn savepoints_do_not_copy_the_steps_of_a_row() {
+    use super::super::undo::ListChange;
+    let mut client = Client::new();
+    let add = "UPDATE t SET n = n + 1 WHERE id = 1";
+    client.ok(&format!(
+        "BEGIN; {add}; SAVEPOINT a; {add}; SAVEPOINT b; {add}"
+    ));
+    let notes = client.open().writes.writes.since(0);
+    assert_eq!(notes.len(), 2);
+    let is_part = |note: &ListChange<Write>| matches!(note, ListChange::Changed(0, _));
+    assert!(notes.iter().all(is_part));
+    let steps = |client: &Client| match &client.open().writes.writes[0] {
+        Write::Update { steps, .. } => steps.len(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(steps(&client), 3);
+    client.ok("ROLLBACK TO b");
+    assert_eq!(steps(&client), 2);
+    client.ok("ROLLBACK TO a");
+    assert_eq!(steps(&client), 1);
+    client.ok("COMMIT");
+    assert_eq!(client.rows(), "1 11, 2 20, 3 30");
+}
+
 /// What a script says about each statement.
 fn answers(client: &mut Client, sql: &str) -> Result<Vec<String>, String> {
     let (outcomes, error) = block_on(client.session.run_script(sql));

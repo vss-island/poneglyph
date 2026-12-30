@@ -24,6 +24,8 @@ pub(crate) trait Collection {
 pub(crate) enum ListChange<T> {
     Pushed,
     Replaced(usize, T),
+    /// Only a part of an element is different, and this puts it back.
+    Changed(usize, Box<dyn FnOnce(&mut T) + Send + Sync>),
 }
 
 impl<T> Collection for Vec<T> {
@@ -33,6 +35,7 @@ impl<T> Collection for Vec<T> {
         match change {
             ListChange::Pushed => drop(self.pop()),
             ListChange::Replaced(index, old) => self[index] = old,
+            ListChange::Changed(index, put_back) => put_back(&mut self[index]),
         }
     }
 }
@@ -67,6 +70,64 @@ impl<K: Eq + Hash, V> Collection for HashMap<K, V> {
         match old {
             Some(old) => self.insert(key, old),
             None => self.remove(&key),
+        };
+    }
+}
+
+/// Several values for each key, in their order.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Groups<K: Eq + Hash, V>(HashMap<K, BTreeSet<V>>);
+
+/// Undoes the change of a group. A group can be long, so this has only the value that came or went.
+pub(crate) enum GroupChange<K, V> {
+    Added(K, V),
+    Removed(K, V),
+}
+
+impl<K: Eq + Hash, V: Ord> Groups<K, V> {
+    pub fn of(&self, key: &K) -> impl Iterator<Item = &V> {
+        self.0.get(key).into_iter().flatten()
+    }
+
+    pub fn len_of(&self, key: &K) -> usize {
+        self.0.get(key).map_or(0, BTreeSet::len)
+    }
+
+    /// Those that aren't empty, in no order.
+    #[cfg(test)]
+    pub fn iter(&self) -> impl Iterator<Item = (&K, &BTreeSet<V>)> {
+        self.0.iter()
+    }
+
+    fn add(&mut self, key: K, value: V) -> bool {
+        self.0.entry(key).or_default().insert(value)
+    }
+
+    fn remove(&mut self, key: &K, value: &V) -> bool {
+        let Some(group) = self.0.get_mut(key) else {
+            return false;
+        };
+        let was_there = group.remove(value);
+        if group.is_empty() {
+            self.0.remove(key);
+        }
+        was_there
+    }
+}
+
+impl<K: Eq + Hash, V> Default for Groups<K, V> {
+    fn default() -> Self {
+        Self(HashMap::new())
+    }
+}
+
+impl<K: Eq + Hash, V: Ord> Collection for Groups<K, V> {
+    type Change = GroupChange<K, V>;
+
+    fn undo(&mut self, change: Self::Change) {
+        match change {
+            GroupChange::Added(key, value) => self.remove(&key, &value),
+            GroupChange::Removed(key, value) => self.add(key, value),
         };
     }
 }
@@ -126,13 +187,25 @@ impl<T: Clone> Undo<Vec<T>> {
         }
     }
 
-    /// For changing a part of an element.
+    /// For changing a part of an element. This notes a copy of all of it, so it must be short. Otherwise, see
+    /// [`Self::change`].
     pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
         let element = self.now.get_mut(index)?;
         if let Some(log) = &mut self.log {
             log.push(ListChange::Replaced(index, element.clone()));
         }
         Some(element)
+    }
+
+    /// Changes a part of an element. `change` returns what puts that part back.
+    pub fn change<P>(&mut self, index: usize, change: impl FnOnce(&mut T) -> P)
+    where
+        P: FnOnce(&mut T) + Send + Sync + 'static,
+    {
+        let put_back = change(&mut self.now[index]);
+        if let Some(log) = &mut self.log {
+            log.push(ListChange::Changed(index, Box::new(put_back)));
+        }
     }
 }
 
@@ -185,16 +258,25 @@ impl<K: Eq + Hash + Clone, V> Undo<HashMap<K, V>> {
             None => drop(self.now.insert(key, new)),
         }
     }
+}
 
-    /// For changing a value, which begins with the default one.
-    pub fn entry(&mut self, key: K) -> &mut V
-    where
-        V: Clone + Default,
-    {
-        if let Some(log) = &mut self.log {
-            log.push((key.clone(), self.now.get(&key).cloned()));
+impl<K: Eq + Hash + Clone, V: Ord + Clone> Undo<Groups<K, V>> {
+    pub fn add(&mut self, key: K, value: V) {
+        let Some(log) = &mut self.log else {
+            self.now.add(key, value);
+            return;
+        };
+        if self.now.add(key.clone(), value.clone()) {
+            log.push(GroupChange::Added(key, value));
         }
-        self.now.entry(key).or_default()
+    }
+
+    pub fn remove(&mut self, key: K, value: &V) {
+        if self.now.remove(&key, value)
+            && let Some(log) = &mut self.log
+        {
+            log.push(GroupChange::Removed(key, value.clone()));
+        }
     }
 }
 
@@ -236,28 +318,33 @@ mod tests {
             let mut list = Undo::<Vec<u64>>::default();
             let mut set = Undo::<BTreeSet<u64>>::default();
             let mut sorted = Undo::<BTreeMap<u64, u64>>::default();
-            let mut map = Undo::<HashMap<u64, Vec<u64>>>::default();
+            let mut map = Undo::<HashMap<u64, u64>>::default();
+            let mut groups = Undo::<Groups<u64, u64>>::default();
             let mut marks = Vec::new();
             for _ in 0..100 {
                 let (key, value) = (random.below(8), random.below(100));
-                match random.below(12) {
+                match random.below(15) {
                     0 => {
-                        let mark = (list.mark(), set.mark(), sorted.mark(), map.mark());
+                        let (a, b, c, d) = (list.mark(), set.mark(), sorted.mark(), map.mark());
+                        let mark = (a, b, c, d, groups.mark());
                         let now = (list.clone(), set.clone(), sorted.clone(), map.clone());
+                        let now = (now, groups.clone());
                         marks.push((mark, now));
                     }
                     1 if !marks.is_empty() => {
                         // The mark stays, and later ones are gone.
                         marks.truncate(1 + random.below(marks.len() as u64) as usize);
-                        let ((a, b, c, d), before) = marks.last().unwrap();
+                        let ((a, b, c, d, e), (before, groups_before)) = marks.last().unwrap();
                         list.go_back(*a);
                         set.go_back(*b);
                         sorted.go_back(*c);
                         map.go_back(*d);
+                        groups.go_back(*e);
                         assert_eq!(*list, *before.0);
                         assert_eq!(*set, *before.1);
                         assert_eq!(*sorted, *before.2);
                         assert_eq!(*map, *before.3);
+                        assert_eq!(*groups, **groups_before);
                         assert_eq!(list.since(*a).len(), 0);
                     }
                     2 if random.below(4) == 0 => {
@@ -266,7 +353,8 @@ mod tests {
                         set.forget();
                         sorted.forget();
                         map.forget();
-                        assert_eq!(list.noted() + map.noted(), 0);
+                        groups.forget();
+                        assert_eq!(list.noted() + groups.noted(), 0);
                     }
                     3 | 4 => list.push(value),
                     5 if !list.is_empty() => list.set(key as usize % list.len(), value),
@@ -282,8 +370,20 @@ mod tests {
                         assert_eq!(sorted.take(), *before);
                         assert!(sorted.is_empty());
                     }
-                    9 => map.insert(key, vec![value]),
-                    _ => map.entry(key).push(value),
+                    9 => map.insert(key, value),
+                    11 if !list.is_empty() => {
+                        let index = key as usize % list.len();
+                        list.change(index, |element| {
+                            *element += value;
+                            move |element| *element -= value
+                        });
+                    }
+                    12 => groups.remove(key, &(value % 4)),
+                    _ => {
+                        groups.add(key, value % 4);
+                        assert!(groups.of(&key).any(|known| *known == value % 4));
+                        assert_eq!(groups.len_of(&key), groups.of(&key).count());
+                    }
                 }
             }
         }

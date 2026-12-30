@@ -121,11 +121,10 @@ impl Open {
                 .map(|entry| (entry, false))
                 .chain(entry_keys(table, row.value.as_deref()).map(|entry| (entry, true)))
             {
-                let holders = self.holders.entry(entry);
                 if is_new {
-                    holders.insert(key.clone());
+                    self.holders.add(entry, key.clone());
                 } else {
-                    holders.remove(&key);
+                    self.holders.remove(entry, &key);
                 }
             }
         }
@@ -369,7 +368,7 @@ impl Open {
             let Some((key, entry)) = index.unique_entry(table, &row.values) else {
                 continue;
             };
-            let mut holders = self.holders.get(&key).into_iter().flatten();
+            let mut holders = self.holders.of(&key);
             let Some(holder) = holders.next() else {
                 continue;
             };
@@ -378,7 +377,8 @@ impl Open {
             }
             let own = self.own.get(holder).and_then(|own| own.value.as_deref());
             let own = own.expect("rows without a value hold nothing");
-            there.insert(key, values_of(&table.key, &decode_own(table, own)));
+            let holder = values_of(&table.key, &decode_own(table, own));
+            there.insert(key.clone(), holder);
         }
         Ok(there)
     }
@@ -425,7 +425,7 @@ impl Open {
             let values = entries.values().map(|entry| entry[..count].to_vec());
             let there = find_entries(db, unique, values)?;
             for (key, entry) in &entries {
-                let holders = self.holders.get(key).map_or(0, |holders| holders.len());
+                let holders = self.holders.len_of(key);
                 // A row that the transaction has written is among the holders if it still has the values.
                 let is_taken = there
                     .get(key)

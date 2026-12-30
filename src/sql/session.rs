@@ -31,7 +31,7 @@ use super::select::subquery::Answers;
 use super::sequence::{NewSequence, Numbers};
 use super::system::{CatalogFunction, Known};
 use super::templates::{Search, StatementSearch, can_repeat};
-use super::undo::Undo;
+use super::undo::{Groups, Undo};
 use super::user;
 use super::value::{Type, Value};
 use super::{Database, USER, ledger_error, read_error, select};
@@ -97,11 +97,12 @@ struct Open {
     /// The rows that must be the same at the commit, because of `SELECT … FOR UPDATE`. It can have changed
     /// some of them itself since.
     fixed: Undo<BTreeMap<RowKey, FixedRow>>,
-    /// What `ON CONFLICT` didn't find in tables with `UNIQUE` constraints: entries of these, and rows. If one is there at the commit, the statement has to look again.
+    /// What `ON CONFLICT` didn't find in tables with `UNIQUE` constraints: entries of these, and rows. If one is there
+    /// at the commit, the statement has to look again.
     expects_free: Undo<HashMap<RowKey, ExpectedFree>>,
     /// Which of its own rows have the values of a `UNIQUE` constraint now, by the key of their entry. Until the
     /// commit, there can be several.
-    holders: Undo<HashMap<RowKey, BTreeSet<RowKey>>>,
+    holders: Undo<Groups<RowKey, RowKey>>,
     deferred: Deferred,
     /// The new sequences whose last numbers the commit writes.
     used_sequences: Vec<TableNumber>,
@@ -447,9 +448,7 @@ impl Open {
         let writes = &self.writes;
         // These have no order.
         let expects_free: BTreeMap<_, _> = self.expects_free.iter().collect();
-        // Entries that nobody has are left out.
-        let holders = self.holders.iter().filter(|(_, rows)| !rows.is_empty());
-        let holders: BTreeMap<_, _> = holders.collect();
+        let holders: BTreeMap<_, _> = self.holders.iter().collect();
         let tables =
             [&self.written, &self.unread_tables].map(|all| all.iter().collect::<BTreeSet<_>>());
         let parts = [
@@ -2881,22 +2880,25 @@ impl Open {
             open,
         };
         self.put_own(key.clone(), own, &source);
-        match self.writes.writes.get_mut(write) {
-            Some(Write::Update {
-                steps, otherwise, ..
-            }) => {
+        if write < self.writes.len() {
+            self.writes.writes.change(write, |write| {
+                let (steps, otherwise) = steps_of(write);
                 steps.push(change.number);
-                *otherwise = inserted;
-            }
-            Some(other) => unreachable!("{other:?} is not open"),
-            None => {
-                self.writes.writes.push(Write::Update {
-                    key: key.clone(),
-                    steps: vec![change.number],
-                    otherwise: change.otherwise,
-                });
-                self.sources.push(source);
-            }
+                let before = std::mem::replace(otherwise, inserted);
+                // One row can have thousands of steps, so a savepoint must not copy them each time.
+                move |write| {
+                    let (steps, otherwise) = steps_of(write);
+                    steps.pop();
+                    *otherwise = before;
+                }
+            });
+        } else {
+            self.writes.writes.push(Write::Update {
+                key: key.clone(),
+                steps: vec![change.number],
+                otherwise: change.otherwise,
+            });
+            self.sources.push(source);
         }
         Ok(())
     }
@@ -2964,6 +2966,16 @@ impl Open {
             self.writes.writes.push(change);
             self.sources.push(source);
         }
+    }
+}
+
+/// The steps of a row that is still open, and what to insert if there is none.
+fn steps_of(write: &mut Write) -> (&mut Vec<StepNumber>, &mut Option<Arc<[u8]>>) {
+    match write {
+        Write::Update {
+            steps, otherwise, ..
+        } => (steps, otherwise),
+        other => unreachable!("{other:?} is not open"),
     }
 }
 
