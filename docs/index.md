@@ -64,6 +64,6 @@ details, and says what is still missing.
   point numbers. What isn't supported is always an error and never ignored.
 - **You have few clients, or large batches, on one machine.** With many clients, Poneglyph makes about as many payments per second as
   Postgres, and several times as many if most of them change the same few accounts. But with a single client Postgres makes two to four
-  times as many, about twice as many in batches of 100, and it searches faster. [The numbers](benchmarks.md) are measured with a program that you can
-  run yourself.
+  times as many, about twice as many in batches of 100, and it finds rows by a key or an index
+  up to twice as fast. [The numbers](benchmarks.md) are measured with a program that you can run yourself.
 - **Your clients are on other machines.** The server only accepts connections from its own machine until there are passwords.

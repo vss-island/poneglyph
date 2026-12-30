@@ -763,9 +763,10 @@ mod tests {
         let ledger = Ledger::create(dir.path().join("db"), 2).unwrap();
         let folder = dir.path().join("backup");
         let (go_on, wait) = std::sync::mpsc::channel::<()>();
+        let wait = std::sync::Mutex::new(wait);
         // The shard runs this itself, so it can't do anything else.
         ledger.places().clock(ShardId(1), move |_| {
-            let _ = wait.recv();
+            let _ = wait.into_inner().unwrap().recv();
         });
         let deadline = Instant::now() + Duration::from_millis(50);
         for result in [

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 
@@ -19,11 +19,14 @@ use crate::cluster::moving::MoverThreads;
 use crate::cluster::node_file::{self, LogEnd, NodeFile, OwnFile};
 use crate::log::{FILE_HEADER_LEN, Log, LogIdentity};
 use crate::numbers::{Epoch, ShardCount, Time};
+use crate::pace::Pace;
 use crate::question::{Ask, HoldsHaveEnded, ReadFailure, Tables};
 use crate::record::{Copies, TABLES_SHARD};
 use crate::replica::{Files, Members, OpenDirectory, Remedy, Replica, Settings, Vote, VoteFile};
 use crate::shard::{Shard, recover_all};
-use crate::state::Table;
+use crate::sql::error::SqlError;
+use crate::sql::select::{PartResult, Running, Scan};
+use crate::state::{State, Table};
 use crate::storage::{Directory, FsDirectory, StorageError, sync_dir};
 use crate::types::{CommitReceipt, Error, Reject, ShardId, Transaction};
 
@@ -369,6 +372,24 @@ impl Ledger {
         }
     }
 
+    /// Answers these scans on this thread, as of the same moment, if all shards are here and have nothing else to do, and
+    /// it doesn't take long. See [`Places::look`].
+    pub(crate) fn look(&self, scans: &[(ShardId, Arc<Scan>)]) -> Look {
+        let shards = scans.iter().map(|(shard, scan)| (*shard, scan.scope()));
+        let read = |states: &[&State]| {
+            let pace = Pace::time(LOOKING_TIME);
+            let scans = scans.iter().zip(states);
+            let parts =
+                scans.map(|((_, scan), state)| Running::new(scan.clone()).run(state, &pace));
+            parts.collect::<Option<Result<_, _>>>()
+        };
+        match self.places().look(shards, read) {
+            Some(Some(found)) => Look::Found(found),
+            Some(None) => Look::TooLong,
+            None => Look::Busy,
+        }
+    }
+
     /// Asks each of these shards at the same time. The answers come in any order.
     pub(crate) fn ask_each<Q: Ask>(
         &self,
@@ -614,6 +635,18 @@ fn make_empty_logs(dir: &Path, identity: &LogIdentity, shards: &[ShardId]) -> Re
 pub(crate) fn memory_per_shard(count: usize) -> usize {
     (MEMORY / count.max(1)).clamp(MIN_MEMORY_PER_SHARD, MAX_MEMORY_PER_SHARD)
 }
+
+/// What [`Ledger::look`] has found.
+pub(crate) enum Look {
+    Found(Result<Vec<PartResult>, SqlError>),
+    /// It's no use to look again.
+    TooLong,
+    /// One of the shards has something else to do, or isn't here.
+    Busy,
+}
+
+/// How long a thread looks at shards itself at most. If it isn't done then, all of that was for nothing.
+const LOOKING_TIME: Duration = Duration::from_millis(1);
 
 /// A shard with its log in a real file.
 pub(crate) type FileShard = Shard<File, ReplyTo>;

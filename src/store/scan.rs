@@ -7,7 +7,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::memtable::{Memtable, Range};
-use super::run::{Cursor, Run};
+use super::run::{Cursor, Keep, Run};
 use crate::storage::StorageError;
 
 /// The keys from `start` up to, but not including, `end`.
@@ -39,7 +39,7 @@ pub(crate) enum Direction {
 /// Where a scan gets entries from.
 pub(super) enum Origin<'a> {
     Memory(&'a Memtable),
-    Run(Arc<Run>),
+    Run(Arc<Run>, Keep),
 }
 
 /// An origin that is being read. It always stands on an entry in the range.
@@ -65,10 +65,10 @@ impl<'a> Source<'a> {
                 let entry = advance(table, &mut rest, direction);
                 Ok(entry.map(|entry| Self::Memory { table, rest, entry }))
             }
-            Origin::Run(run) => {
+            Origin::Run(run, keep) => {
                 let cursor = match direction {
-                    Direction::Ascending => Cursor::at_or_after(run, &keys.start)?,
-                    Direction::Descending => Cursor::before(run, &keys.end)?,
+                    Direction::Ascending => Cursor::at_or_after(run, &keys.start, keep)?,
+                    Direction::Descending => Cursor::before(run, &keys.end, keep)?,
                 };
                 Ok(is_within(&cursor, keys, direction).then_some(Self::Run(cursor)))
             }

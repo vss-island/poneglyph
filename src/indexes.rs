@@ -13,7 +13,7 @@ use std::sync::Arc;
 use crate::numbers::{RowPlace, TableNumber, Time};
 use crate::record::take;
 use crate::sql::addition::load_row;
-use crate::sql::value::Value;
+use crate::sql::value::{Type, Value};
 use crate::types::{RowKey, RowRange};
 
 /// The most bytes of the values in an entry. What is longer is cut off, and then entries with the same bytes
@@ -150,6 +150,15 @@ pub(crate) fn put_value(value: Option<&Value>, out: &mut Vec<u8>) {
     }
 }
 
+/// Takes one value off the front of `input` that [`put_value`] has put there.
+pub(crate) fn take_value(input: &mut &[u8], ty: Type) -> Option<Value> {
+    match take(input)? {
+        [0] => Value::load_sorted(input, ty),
+        [1] => Some(Value::Null),
+        _ => None,
+    }
+}
+
 /// The first bytes after all those that begin with `prefix`.
 pub(crate) fn after_all(mut prefix: Vec<u8>) -> Option<Vec<u8>> {
     while prefix.pop_if(|b| *b == u8::MAX).is_some() {}
@@ -199,10 +208,16 @@ mod tests {
             [Value::Int(-5), Value::Null],
         ];
         let entries = rows.map(|[a, c]| {
-            let entry = index().entry_of(b"\x07row", &[a, Value::Bool(true), c]);
+            let entry = index().entry_of(b"\x07row", &[a.clone(), Value::Bool(true), c.clone()]);
             let (row, is_cut) = IndexEntry::row_key(&entry.key, &entry.value()).unwrap();
             assert_eq!(row, b"\x07row");
             assert_eq!(is_cut, entry.key.len() == MAX_VALUES + 4);
+            if !is_cut {
+                let mut input = &*entry.key;
+                assert_eq!(take_value(&mut input, Type::Text), Some(c));
+                assert_eq!(take_value(&mut input, Type::Int8), Some(a));
+                assert_eq!(input, b"\x07row");
+            }
             entry.key
         });
         assert!(entries.is_sorted());

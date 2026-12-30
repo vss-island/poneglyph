@@ -908,6 +908,85 @@ fn a_select_with_many_rows_of_one_shard_is_complete() {
     assert_eq!(client.ok(sql), expected(3_000).join(", "));
 }
 
+/// Payments go from shard to shard while others read all of them in every way that there is.
+#[test]
+fn no_select_sees_half_a_payment() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+    let mut client = Client::new();
+    client.ok("CREATE TABLE a (id int PRIMARY KEY, n int, moves int)");
+    client.ok("CREATE INDEX ON a (moves, n)");
+    client.ok("CREATE TABLE one (id int PRIMARY KEY); INSERT INTO one VALUES (1)");
+    let rows: Vec<_> = (0..20).map(|id| format!("({id}, 100, 0)")).collect();
+    client.ok(&format!("INSERT INTO a VALUES {}", rows.join(", ")));
+    let done = AtomicU64::new(0);
+    let is_over = AtomicBool::new(false);
+    let ways = [
+        "SELECT sum(n), sum(moves) FROM a",
+        "SELECT sum(n), sum(moves) FROM a WHERE id < 20",
+        "SELECT sum(n), sum(moves) FROM a WHERE moves >= 0",
+        "SELECT sum(n), sum(moves) FROM a JOIN one ON one.id = 1",
+        "SELECT sum(n), sum(moves) FROM (SELECT * FROM a) AS b",
+        "BEGIN READ ONLY; SELECT sum(n), sum(moves) FROM a; COMMIT",
+    ];
+    let (done, is_over) = (&done, &is_over);
+    std::thread::scope(|scope| {
+        for seed in 0..2 {
+            let mut client = client.other();
+            scope.spawn(move || {
+                let mut rng = crate::sim::Rng(seed);
+                while !is_over.load(SeqCst) {
+                    let from = rng.below(20);
+                    let to = (from + 1 + rng.below(19)) % 20;
+                    let paid = client.run(&format!(
+                        "BEGIN; UPDATE a SET n = n - 1, moves = moves + 1 WHERE id = {from}; \
+                         UPDATE a SET n = n + 1, moves = moves + 1 WHERE id = {to}; COMMIT"
+                    ));
+                    match paid {
+                        Ok(_) => _ = done.fetch_add(1, SeqCst),
+                        Err(code) => {
+                            _ = client
+                                .run("ROLLBACK")
+                                .map_err(|_| assert_eq!(code, "40001"))
+                        }
+                    }
+                }
+            });
+        }
+        let readers = [0, 1].map(|first| {
+            let mut client = client.other();
+            scope.spawn(move || {
+                let mut last = 0;
+                for n in first..first + 1_200 {
+                    let sql = ways[n % ways.len()];
+                    let before = 2 * done.load(SeqCst);
+                    let (outcomes, error) = block_on(client.session.run_script(sql));
+                    assert!(error.is_none(), "{sql}: {error:?}");
+                    let rows = outcomes.iter().find_map(|outcome| match outcome {
+                        Outcome::Rows { rows, .. } => Some(line(&rows[0])),
+                        _ => None,
+                    });
+                    let rows = rows.unwrap();
+                    let (sum, moves) = rows.split_once(' ').unwrap();
+                    let moves: u64 = moves.parse().unwrap();
+                    assert!(sum == "2000" && moves.is_multiple_of(2), "{sql}: {rows}");
+                    // It sees whatever was there before it, and nothing goes away again.
+                    assert!(
+                        moves >= before && moves >= last,
+                        "{sql}: {rows} after {last} and {before}"
+                    );
+                    last = moves;
+                }
+                last
+            })
+        });
+        let last = readers.map(|reader| reader.join());
+        is_over.store(true, SeqCst);
+        for last in last {
+            assert!(last.unwrap() > 0, "nobody has paid");
+        }
+    });
+}
+
 /// These read one shard, but could take their thread too long. On a runtime with one thread,
 /// `block_in_place` panics, which shows that they use it.
 #[test]

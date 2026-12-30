@@ -636,6 +636,47 @@ impl Value {
         }
     }
 
+    /// Whether [`Self::load_sorted`] can give back the values of a type as they were. Numerics lose the zeros at their end.
+    pub(crate) fn is_whole_in_keys(ty: Type) -> bool {
+        use Type::{Bool, Date, Int2, Int4, Int8, Text, Timestamptz, Uuid};
+        matches!(
+            ty,
+            Bool | Int2 | Int4 | Int8 | Text | Uuid | Timestamptz | Date
+        )
+    }
+
+    /// Takes one value off the front of `input` that [`Self::store_sorted`] has put there.
+    pub(crate) fn load_sorted(input: &mut &[u8], ty: Type) -> Option<Self> {
+        fn take<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
+            let (head, rest) = input.split_first_chunk::<N>()?;
+            *input = rest;
+            Some(*head)
+        }
+        let int = |input: &mut &[u8]| Some((u64::from_be_bytes(take(input)?) ^ 1 << 63) as i64);
+        Some(match ty {
+            Type::Bool => Self::Bool(take::<1>(input)? != [0]),
+            Type::Int2 | Type::Int4 | Type::Int8 => Self::Int(int(input)?),
+            Type::Timestamptz => Self::Timestamptz(int(input)?),
+            Type::Date => Self::Date((u32::from_be_bytes(take(input)?) ^ 1 << 31) as i32),
+            Type::Uuid => Self::Uuid(Uuid::from_bytes(take(input)?)),
+            Type::Text => {
+                let mut text = Vec::new();
+                loop {
+                    let end = input.iter().position(|b| *b == 0)?;
+                    text.extend(&input[..end]);
+                    let after = *input.get(end + 1)?;
+                    *input = &input[end + 2..];
+                    if after == 0 {
+                        break;
+                    }
+                    text.push(0);
+                }
+                Self::Text(String::from_utf8(text).ok()?)
+            }
+            _ => return None,
+        })
+    }
+
     /// Takes one stored value off the front of `input`.
     pub(crate) fn load(input: &mut &[u8]) -> Option<Self> {
         fn take<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {

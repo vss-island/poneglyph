@@ -241,3 +241,173 @@ fn quick_ways_do_the_same_as_the_slow_one() {
         "of {rounds}: {counts:?}"
     );
 }
+
+/// The entries of an index have all values that some queries need, and then nobody reads the rows.
+#[test]
+fn an_index_alone_gives_the_same_as_the_rows() {
+    let number = |name| std::env::var(name).map_or(0, |n| n.parse::<u64>().unwrap());
+    let scale = number("PONEGLYPH_TEST_SCALE").max(1);
+    let first = number("PONEGLYPH_TEST_SEED");
+    let columns = "p int, id uuid, a int, b text, c boolean, d date, e timestamptz, f bigint, g numeric, \
+                   PRIMARY KEY (p, id)";
+    let indexes = ["(a)", "(b, a)", "(c, d, e)", "(p, f, b)", "(d, g)"];
+    for seed in first..first + 12 * scale {
+        let mut generator = Generator(Rng(seed));
+        let mut client = Client::new();
+        // The second table has no indexes.
+        for table in ["x", "y"] {
+            client.ok(&format!("CREATE TABLE {table} ({columns})"));
+        }
+        for index in &indexes[..3] {
+            client.ok(&format!("CREATE INDEX ON x {index}"));
+        }
+        for step in 0..150 {
+            match step {
+                40 => {
+                    for index in &indexes[3..] {
+                        client.ok(&format!("CREATE INDEX ON x {index}"));
+                    }
+                }
+                60 => {
+                    for table in ["x", "y"] {
+                        client.ok(&format!("ALTER TABLE {table} ADD COLUMN h int DEFAULT 5"));
+                    }
+                    client.ok("CREATE INDEX ON x (h, a)");
+                }
+                // The rest are rows that no other transaction sees.
+                120 => _ = client.ok("BEGIN"),
+                _ => {}
+            }
+            let change = generator.change_of_all_types();
+            let done = ["x", "y"].map(|table| client.ok(&change.replace("$t", table)));
+            assert_eq!(done[0], done[1], "seed {seed}: {change}");
+            for _ in 0..3 {
+                let sql = generator.search_by_index(step > 60);
+                let rows = ["x", "y"].map(|table| {
+                    let rows = client.ok(&sql.replace("$t", table));
+                    let mut rows: Vec<_> = rows.split(", ").map(String::from).collect();
+                    // Otherwise the order says nothing.
+                    if !sql.contains("ORDER BY") {
+                        rows.sort();
+                    }
+                    rows
+                });
+                assert_eq!(rows[0], rows[1], "seed {seed}, step {step}: {sql}");
+            }
+        }
+    }
+}
+
+impl Generator {
+    fn value_for(&mut self, column: &str) -> String {
+        if column != "p" && column != "id" && self.below(6) == 0 {
+            return "NULL".into();
+        }
+        match column {
+            "p" => self.below(4).to_string(),
+            "id" => format!("'00000000-0000-0000-0000-0000000000{:02x}'", self.below(12)),
+            "a" => self
+                .pick(&["-2147483648", "-1", "0", "1", "2", "2147483647"])
+                .into(),
+            // The longest don't fit into an entry.
+            "b" => match self.below(6) {
+                0 => format!("'{}{}'", "é".repeat(700), self.below(3)),
+                1 => format!("'{}'", "b".repeat(1_000 + self.below(40) as usize)),
+                _ => self.pick(&["''", "'a'", "'ab'", "'b'", "'ß'"]).into(),
+            },
+            "c" => self.pick(&["true", "false"]).into(),
+            "d" => self
+                .pick(&["'2024-02-29'", "'1969-12-31'", "'0001-01-01'"])
+                .into(),
+            "e" => {
+                let times = ["'2024-02-29 12:00:00.000001Z'", "'1969-12-31 23:59:59Z'"];
+                self.pick(&times).into()
+            }
+            "f" => self
+                .pick(&["-9223372036854775808", "-1", "0", "9223372036854775807"])
+                .into(),
+            "g" => self.pick(&["1", "1.0", "1.50", "-0.001"]).into(),
+            "h" => self.below(7).to_string(),
+            _ => unreachable!(),
+        }
+    }
+
+    fn change_of_all_types(&mut self) -> String {
+        const ALL: [&str; 9] = ["p", "id", "a", "b", "c", "d", "e", "f", "g"];
+        let key = format!(
+            "p = {} AND id >= {}",
+            self.value_for("p"),
+            self.value_for("id")
+        );
+        match self.below(8) {
+            0 => format!("DELETE FROM $t WHERE {key} AND a <> 1"),
+            1..4 => {
+                let column = self.pick(&ALL[2..]);
+                format!(
+                    "UPDATE $t SET {column} = {} WHERE {key}",
+                    self.value_for(column)
+                )
+            }
+            4 => format!("UPDATE $t SET a = a + 1 WHERE {key} AND a < 5"),
+            _ => {
+                let values = ALL.map(|column| self.value_for(column));
+                format!(
+                    "INSERT INTO $t ({}) VALUES ({}) ON CONFLICT (p, id) DO UPDATE SET b = excluded.b",
+                    ALL.join(", "),
+                    values.join(", ")
+                )
+            }
+        }
+    }
+
+    /// Most of these need no more than an index has.
+    fn search_by_index(&mut self, has_new_column: bool) -> String {
+        let indexes: [&[&str]; 6] = [
+            &["a"],
+            &["b", "a"],
+            &["c", "d", "e"],
+            &["p", "f", "b"],
+            &["d", "g"],
+            &["h", "a"],
+        ];
+        let index = indexes[self.below(5 + u64::from(has_new_column)) as usize];
+        let equal = 1 + self.below(index.len() as u64) as usize;
+        let mut conditions = Vec::new();
+        for (i, column) in index[..equal].iter().enumerate() {
+            let op = match i + 1 == equal {
+                true => self.pick(&["=", "=", "<", ">="]),
+                false => "=",
+            };
+            conditions.push(match self.value_for(column) {
+                value if value == "NULL" => format!("{column} IS NULL"),
+                value => format!("{column} {op} {value}"),
+            });
+        }
+        if self.below(3) == 0 {
+            conditions.push(format!("id > {}", self.value_for("id")));
+        }
+        if self.below(6) == 0 {
+            conditions.push(format!("f <> {}", self.below(2)));
+        }
+        let conditions = conditions.join(" AND ");
+        let all = format!("{}, p, id", index.join(", "));
+        match self.below(4) {
+            0 => format!(
+                "SELECT count(*), count({}), min(id::text) FROM $t WHERE {conditions}",
+                index[0]
+            ),
+            1 => format!("SELECT {all} FROM $t WHERE {conditions}"),
+            2 => {
+                let direction = self.pick(&["", " DESC"]);
+                let order: Vec<_> = all.split(", ").map(|c| format!("{c}{direction}")).collect();
+                let order = order.join(", ");
+                let most = 1 + self.below(6);
+                format!("SELECT {all} FROM $t WHERE {conditions} ORDER BY {order} LIMIT {most}")
+            }
+            _ => format!(
+                "SELECT {0}, sum(p) FROM $t WHERE {conditions} GROUP BY {0}",
+                index[0]
+            ),
+        }
+    }
+}

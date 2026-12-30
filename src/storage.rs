@@ -88,7 +88,7 @@ pub(crate) type StoredFile = Box<dyn Storage + Send + Sync>;
 
 /// A directory without subdirectories. Creating, renaming and removing files may be undone by a
 /// crash until `sync` returns.
-pub(crate) trait Directory: Send {
+pub(crate) trait Directory: Send + Sync {
     fn list(&self) -> io::Result<Vec<String>>;
     /// Makes an empty file, or empties the one that is there.
     fn create(&self, name: &str) -> io::Result<StoredFile>;

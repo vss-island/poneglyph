@@ -1,8 +1,9 @@
 //! The actor runtime: it gives each shard a mailbox and something to run on.
 //!
-//! A shard actor owns its log and balances. Actors share no memory and only talk by messages, so
-//! their data needs no locks. A shard can also be on another node, and [`Places`] knows which one.
-//! That makes no difference to the shards. All the rules live in [`Shard`], which knows
+//! A shard actor owns its log and rows, and only talks to the others by messages. Nobody else changes
+//! what it has. But while it does nothing, clients of this node may look at it (see [`Shared`]), which
+//! is faster than a message and an answer. A shard can also be on another node, and [`Places`] knows
+//! which one. That makes no difference to the shards. All the rules live in [`Shard`], which knows
 //! nothing about threads, mailboxes or nodes. That leaves this file and [`Storage`] as the only
 //! parts to replace when shards move to one thread per core.
 //!
@@ -28,7 +29,11 @@ use crate::numbers::{Epoch, ShardCount, Time};
 use crate::pace::Pace;
 use crate::question::{Answer, Ask, HoldsHaveEnded, Question, ReadFailure, Tables};
 use crate::replica::{Change, Members, Remedy};
-use crate::shard::{CommitResult, Input, Output, PeerMessage, READING_TIME, Shard, is_too_large};
+use crate::shard::{
+    self, CommitResult, Input, Output, PeerMessage, READING_TIME, ReadFn, Rest, Scope, Shard,
+    is_too_large,
+};
+use crate::state::State;
 use crate::storage::{Storage, StorageError};
 use crate::types::{Reject, ShardId, Transaction};
 
@@ -101,6 +106,8 @@ struct Place {
     copy: Option<Sender<Mail>>,
     /// Which nodes have the copies, or `None` if only one node can have the shard.
     members: Option<Members>,
+    /// To look at the shard without a message, if it is here and has no other copies.
+    glass: Option<Arc<dyn Glass>>,
 }
 
 enum At {
@@ -417,7 +424,7 @@ impl Places {
         &self,
         shard: ShardId,
         question: Q,
-        on_answer: impl FnOnce(Result<Q::Answer, ReadFailure>) + Send + 'static,
+        on_answer: impl FnOnce(Result<Q::Answer, ReadFailure>) + Send + Sync + 'static,
     ) {
         let place = &self.read()[usize::from(shard.0)];
         match &place.at {
@@ -443,8 +450,31 @@ impl Places {
         }
     }
 
+    /// Looks at some shards at the same moment, without waiting for anything. Returns nothing if one of them isn't on
+    /// this node, is busy, or has something to wait for. Then they have to be [asked](Self::ask).
+    ///
+    /// None of them can do anything until `read` returns.
+    pub fn look<R>(
+        &self,
+        shards: impl IntoIterator<Item = (ShardId, Scope)>,
+        read: impl FnOnce(&[&State]) -> R,
+    ) -> Option<R> {
+        let places = self.read();
+        let mut views = Vec::new();
+        for (shard, scope) in shards {
+            let place = places.get(usize::from(shard.0))?;
+            if !place.is_running || !matches!(place.at, At::Here(_)) {
+                return None;
+            }
+            views.push((place.glass.as_ref()?.look()?, scope));
+        }
+        let states = views.iter().map(|(view, scope)| view.settled(scope));
+        let states: Vec<_> = states.collect::<Option<_>>()?;
+        Some(read(&states))
+    }
+
     /// Asks a shard for its clock. If it has stopped, `tell` is dropped.
-    pub fn clock(&self, shard: ShardId, tell: impl FnOnce(Time) + Send + 'static) {
+    pub fn clock(&self, shard: ShardId, tell: impl FnOnce(Time) + Send + Sync + 'static) {
         let place = &self.read()[usize::from(shard.0)];
         match &place.at {
             At::Node(link) => {
@@ -461,7 +491,7 @@ impl Places {
 
     /// Asks a shard where its log ends once it has every record up to a time. See [`Input::End`]. If the
     /// shard has stopped, `tell` is dropped.
-    pub fn end(&self, shard: ShardId, at: Time, tell: impl FnOnce(LogEnd) + Send + 'static) {
+    pub fn end(&self, shard: ShardId, at: Time, tell: impl FnOnce(LogEnd) + Send + Sync + 'static) {
         let place = &self.read()[usize::from(shard.0)];
         match &place.at {
             At::Node(link) => {
@@ -567,7 +597,7 @@ fn disconnect(places: &mut [Place], link: &Arc<Link>) {
 
 fn read_input<Q: Ask>(
     question: Q,
-    on_answer: impl FnOnce(Result<Q::Answer, ReadFailure>) + Send + 'static,
+    on_answer: impl FnOnce(Result<Q::Answer, ReadFailure>) + Send + Sync + 'static,
 ) -> Input<ReplyTo> {
     Input::Read {
         scope: question.scope(),
@@ -590,6 +620,128 @@ fn respond_to<Q: Ask>(
     })
 }
 
+/// A shard that its actor shares with short reads.
+///
+/// The actor has it for itself while it does something, so most messages still find a shard without locks. While it
+/// waits for messages, the thread that wants to know something can look for itself. That saves two thread
+/// switches, which take longer than most reads.
+struct Shared<S> {
+    inside: RwLock<Inside<S>>,
+}
+
+struct Inside<S> {
+    /// `None` once the actor has stopped.
+    shard: Option<Shard<S, ReplyTo>>,
+    /// Not while the actor changes something, and never again if that failed, because then the state can be ahead of the
+    /// disk.
+    is_clear: bool,
+}
+
+/// A [`Shared`] with any storage.
+trait Glass: Send + Sync {
+    /// Returns nothing if the actor is busy, or has stopped.
+    fn look(&self) -> Option<Box<dyn View + '_>>;
+}
+
+/// As long as this is there, the actor can't change the shard.
+trait View {
+    /// See [`Shard::settled`].
+    fn settled(&self, scope: &Scope) -> Option<&State>;
+}
+
+impl<S: Storage + Send + Sync> Glass for Shared<S> {
+    fn look(&self) -> Option<Box<dyn View + '_>> {
+        // Only a bug in the actor poisons it.
+        let inside = self.inside.try_read().ok()?;
+        (inside.is_clear && inside.shard.is_some()).then(|| Box::new(inside) as _)
+    }
+}
+
+impl<S: Storage> View for RwLockReadGuard<'_, Inside<S>> {
+    fn settled(&self, scope: &Scope) -> Option<&State> {
+        self.shard.as_ref()?.settled(scope)
+    }
+}
+
+/// The actor's end of a [`Shared`]. The shard is gone when this is dropped, and its files are closed.
+struct Owned<S>(Arc<Shared<S>>);
+
+impl<S: Storage> Owned<S> {
+    fn new(shard: Shard<S, ReplyTo>) -> Self {
+        let inside = Inside {
+            shard: Some(shard),
+            is_clear: true,
+        };
+        Self(Arc::new(Shared {
+            inside: RwLock::new(inside),
+        }))
+    }
+
+    /// Does something to the shard while nobody looks.
+    fn change<R>(
+        &self,
+        f: impl FnOnce(&mut Shard<S, ReplyTo>) -> Result<R, StorageError>,
+    ) -> Result<R, StorageError> {
+        let mut inside = self.0.inside.write().expect("only this thread writes");
+        inside.is_clear = false;
+        let result = f(inside.shard.as_mut().expect("the actor still runs"))?;
+        inside.is_clear = true;
+        Ok(result)
+    }
+
+    /// Answers some reads. Others can look at the shard meanwhile.
+    fn read(&self, reads: Vec<ReadFn>) -> Result<(), StorageError> {
+        if reads.is_empty() {
+            return Ok(());
+        }
+        let rest: Vec<_> = self.get(|shard| {
+            let read = |read| shard::read(shard.state(), read, &Pace::time(READING_TIME));
+            reads.into_iter().filter_map(read).collect()
+        });
+        self.pause(rest)
+    }
+
+    /// Goes on with the read that has paused for the longest time.
+    fn read_on(&self, pace: &Pace) -> Result<(), StorageError> {
+        if !self.get(Shard::is_reading) {
+            return Ok(());
+        }
+        let Some(Rest(read)) = self.change(|shard| Ok(shard.next_paused()))? else {
+            return Ok(());
+        };
+        let rest = self.get(|shard| shard::read(shard.state(), read, pace));
+        self.pause(rest.into_iter().collect())
+    }
+
+    fn pause(&self, reads: Vec<Rest>) -> Result<(), StorageError> {
+        if reads.is_empty() {
+            return Ok(());
+        }
+        self.change(|shard| {
+            shard.pause(reads);
+            Ok(())
+        })
+    }
+
+    fn get<R>(&self, f: impl FnOnce(&Shard<S, ReplyTo>) -> R) -> R {
+        let inside = self.0.inside.read().expect("only this thread writes");
+        f(inside.shard.as_ref().expect("the actor still runs"))
+    }
+}
+
+impl<S> Drop for Owned<S> {
+    fn drop(&mut self) {
+        let mut inside = self
+            .0
+            .inside
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let shard = inside.shard.take();
+        drop(inside);
+        drop(shard);
+    }
+}
+
 /// The running shard actors of this node. Dropping it stops them.
 pub(crate) struct ActorSystem {
     places: Arc<Places>,
@@ -600,7 +752,7 @@ pub(crate) struct ActorSystem {
 impl ActorSystem {
     /// Starts one actor per recovered shard, which comes with its epoch. All other shards are on the
     /// nodes behind `links`.
-    pub fn start<S: Storage + Send + 'static>(
+    pub fn start<S: Storage + Send + Sync + 'static>(
         shards: Vec<(Shard<S, ReplyTo>, Epoch)>,
         shard_count: ShardCount,
         links: Vec<Arc<Link>>,
@@ -613,6 +765,7 @@ impl ActorSystem {
             remedy: None,
             copy: None,
             members: None,
+            glass: None,
         });
         let system = Self {
             places: Arc::new(Places {
@@ -638,13 +791,15 @@ impl ActorSystem {
 
     /// Starts an actor for a recovered shard, and tells everybody that it is here. Returns `false` if it
     /// has already run elsewhere with this epoch, because then this is a copy that must not run.
-    pub fn add<S: Storage + Send + 'static>(
+    pub fn add<S: Storage + Send + Sync + 'static>(
         &self,
         shard: Shard<S, ReplyTo>,
         epoch: Epoch,
     ) -> io::Result<bool> {
         let own_id = shard.id();
         let (mailbox, inbox) = channel();
+        let shard = Owned::new(shard);
+        let glass = shard.0.clone();
         let mut places = self.places.write();
         if places[usize::from(own_id.0)].epoch >= epoch {
             return Ok(false);
@@ -675,6 +830,7 @@ impl ActorSystem {
             remedy: None,
             copy: None,
             members: None,
+            glass: Some(glass),
         };
         for (other, place) in (0..).map(ShardId).zip(places.iter()) {
             if other != own_id {
@@ -759,13 +915,9 @@ impl Drop for Peers {
     }
 }
 
-fn run<S: Storage>(
-    mut shard: Shard<S, ReplyTo>,
-    inbox: Receiver<Mail>,
-    peers: Peers,
-) -> Option<LogPosition> {
-    match handle_mail(&mut shard, &inbox, &peers) {
-        Ok(()) => Some(shard.position()),
+fn run<S: Storage>(shard: Owned<S>, inbox: Receiver<Mail>, peers: Peers) -> Option<LogPosition> {
+    match handle_mail(&shard, &inbox, &peers) {
+        Ok(()) => Some(shard.get(Shard::position)),
         Err(e) => {
             // Clients see the failure when `shard` and `inbox` are dropped, which is after this.
             let mut places = peers.places.write();
@@ -776,7 +928,7 @@ fn run<S: Storage>(
 }
 
 fn handle_mail<S: Storage>(
-    shard: &mut Shard<S, ReplyTo>,
+    shard: &Owned<S>,
     inbox: &Receiver<Mail>,
     peers: &Peers,
 ) -> Result<(), StorageError> {
@@ -784,18 +936,20 @@ fn handle_mail<S: Storage>(
     loop {
         if last_reminder.elapsed() >= REMIND {
             last_reminder = Instant::now();
-            shard.remind(now())?;
-            peers.deliver(shard.confirm());
+            peers.deliver(shard.change(|shard| {
+                shard.remind(now())?;
+                Ok(shard.confirm())
+            })?);
         }
         let first = match inbox.try_recv() {
             Ok(mail) => mail,
             // Use the time for work that would otherwise get in the way of later requests.
-            Err(TryRecvError::Empty) if shard.has_work() || shard.is_reading() => {
-                shard.read_on(&Pace::time(READING_TIME));
-                shard.work()?;
+            Err(TryRecvError::Empty) if shard.get(|s| s.has_work() || s.is_reading()) => {
+                shard.read_on(&Pace::time(READING_TIME))?;
+                shard.change(Shard::work)?;
                 continue;
             }
-            Err(_) if shard.is_waiting() => {
+            Err(_) if shard.get(Shard::is_waiting) => {
                 match inbox.recv_timeout(REMIND.saturating_sub(last_reminder.elapsed())) {
                     Ok(mail) => mail,
                     Err(RecvTimeoutError::Timeout) => continue,
@@ -824,17 +978,23 @@ fn handle_mail<S: Storage>(
             }
         }
         let start = Instant::now();
-        peers.deliver(shard.step(inputs, now())?);
-        shard.maintain()?;
+        // Those who get an answer can look at the shard again at once.
+        let (outputs, ready) = shard.change(|shard| {
+            shard.handle(inputs, now())?;
+            Ok(shard.confirm_changes())
+        })?;
+        peers.deliver(outputs);
+        shard.read(ready)?;
+        shard.change(Shard::maintain)?;
         if stopping {
-            while shard.is_reading() {
-                shard.read_on(&Pace::to_the_end());
+            while shard.get(Shard::is_reading) {
+                shard.read_on(&Pace::to_the_end())?;
             }
             break;
         }
         // If there is always more to do, reads get half of the time.
         let time = start.elapsed().clamp(READING_TIME, MAX_READING_TIME);
-        shard.read_on(&Pace::time(time));
+        shard.read_on(&Pace::time(time))?;
     }
     Ok(())
 }
@@ -853,7 +1013,7 @@ pub(crate) fn now() -> Time {
 mod tests {
     use super::*;
     use crate::log::{Log, LogIdentity};
-    use crate::sim::{MemDirectory, ROWS, all_of, insert};
+    use crate::sim::{MemDirectory, ROWS, all_of, insert, row_key};
     use crate::sql::select::{ReadAt, Scan};
     use crate::sql::value::Value;
     use crate::types::*;
@@ -969,12 +1129,45 @@ mod tests {
         let all = || Arc::new(Scan::rows(ROWS, 3, None, ReadAt::Latest));
         assert!(commit(transaction(1, 1)).unwrap().is_ok());
 
+        // As long as somebody looks at the shards, none of them changes.
+        let scopes = [0, 1].map(|shard| (ShardId(shard), all().scope()));
+        let look = |shards: &[(ShardId, Scope)]| {
+            let has = |state: &&State| {
+                let row = state.row_with_key(ROWS, &row_key(0, 5).key, Time::MAX);
+                row.unwrap().is_some()
+            };
+            places.look(shards.iter().cloned(), |states| {
+                let before: Vec<_> = states.iter().map(has).collect();
+                let (channel, reply) = oneshot::channel();
+                let change = all_of([insert(0, 5, 1), insert(1, 5, 2)]);
+                places.commit(ShardId(0), change, ReplyTo::Client(channel));
+                std::thread::sleep(Duration::from_millis(20));
+                assert_eq!(states.iter().map(has).collect::<Vec<_>>(), before);
+                (before, reply)
+            })
+        };
+        let patiently = || {
+            let mut looks = (0..1_000).map(|_| {
+                std::thread::sleep(Duration::from_millis(1));
+                look(&scopes)
+            });
+            looks.find_map(|found| found).expect("they rest some time")
+        };
+        let (before, reply) = patiently();
+        assert_eq!(before, [false, false]);
+        assert!(reply.blocking_recv().unwrap().is_ok());
+        let (after, reply) = patiently();
+        assert!(after[0]);
+        let again = reply.blocking_recv().unwrap().unwrap();
+        assert_eq!(again.duplicates.len(), 2);
+
         switches[1].store(true, std::sync::atomic::Ordering::SeqCst);
         for n in [2, 4] {
             let reject = Reject::ShardUnavailable(ShardId(1));
             assert_eq!(commit(transaction(n, 1)), Some(Err(reject)));
         }
         assert!(read(1, all()).is_none());
+        assert!(look(&scopes[1..]).is_none() && look(&scopes).is_none());
         assert_eq!(
             places.failure(ShardId(1)).unwrap(),
             "I/O error: disk failed"
@@ -1014,7 +1207,10 @@ mod tests {
             panic!("shard 0 is healthy");
         };
         let rows = part.into_values();
-        assert_eq!(rows, [[0, 1, 1], [0, 6, 1]].map(|r| r.map(Value::Int)));
+        assert_eq!(
+            rows,
+            [[0, 1, 1], [0, 5, 1], [0, 6, 1]].map(|r| r.map(Value::Int))
+        );
 
         // If another node is the real one, this one can't give away what it has.
         places.stop("this is an old copy");

@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use bigdecimal::BigDecimal;
 use serde::{Deserialize, Serialize};
-use tokio::task::block_in_place;
+use tokio::task::{block_in_place, yield_now};
 
 use super::bind::{Aggregate, AggregateKind, ListPlan};
 use super::catalog::{Relation, Table, TableIndex, place_of};
@@ -22,7 +22,8 @@ use super::plan::{GroupPlan, Order, Select, SortKey};
 use super::system::{CatalogFunction, Known, System};
 use super::value::{Type, Value, check_numeric, integer, out_of_range};
 use super::{Database, join, read_error};
-use crate::indexes::{Usable, after_all, put_value, shortened};
+use crate::indexes::{Usable, after_all, put_value, shortened, take_value};
+use crate::ledger::Look;
 use crate::numbers::{RowPlace, ShardCount, TableNumber, Time};
 use crate::pace::Pace;
 use crate::shard::Scope;
@@ -116,15 +117,19 @@ fn makes_lists(select: &Select) -> bool {
         .any(|aggregate| aggregate.listing.is_some())
 }
 
+/// How often to look again at a shard that is busy, before it gets a message. Usually it is done in no time. And whoever
+/// sends a message makes it busy for the others, so if everybody did that at once, they would keep doing it.
+const MAX_LOOKS: usize = 10;
+
 enum Quick {
     Done(Vec<Vec<Value>>),
-    /// It reads several shards, or could be much work for this thread.
+    /// It could be much work for this thread, or it reads several shards and one of them is busy.
     NotTried,
     /// The shard has too much to read for [`Reading::Now`].
     NeedsPause,
 }
 
-/// While this waits for the shard, the thread can do something else.
+/// Looks at the shards itself if they have nothing to do. If this waits for one, the thread can do something else.
 async fn run_quickly(
     db: &Database,
     select: &Select,
@@ -164,15 +169,29 @@ async fn run_quickly(
     let count = db.ledger.shard_count();
     let select = Arc::new(select);
     let mut places = Places::find(table, &select, bounds.needed(), None, None, own, count)?;
-    if places.shards.len() > 1 {
-        return Ok(Quick::NotTried);
-    }
-    let scans = places.scans(&select, bounds.needed(), ReadAt::Latest, None, false);
+    let mut scans = places.scans(&select, bounds.needed(), ReadAt::Latest, None, false);
     let mut parts = vec![places.own_part];
-    if let Some((shard, scan)) = scans.into_iter().next() {
-        match db.ledger.ask(shard, scan).await.map_err(read_error)? {
+    if !scans.is_empty() {
+        let mut look = db.ledger.look(&scans);
+        for _ in 0..MAX_LOOKS {
+            if !matches!(look, Look::Busy) {
+                break;
+            }
+            yield_now().await;
+            look = db.ledger.look(&scans);
+        }
+        let found = match look {
+            Look::Found(found) => found,
+            _ if scans.len() > 1 => return Ok(Quick::NotTried),
+            _ => {
+                let (shard, scan) = scans.remove(0);
+                let part = db.ledger.ask(shard, scan).await.map_err(read_error)?;
+                part.map(|part| vec![part])
+            }
+        };
+        match found {
             Err(e) if e.code == code::SERIALIZATION => return Ok(Quick::NeedsPause),
-            part => parts.push(part?),
+            found => parts.extend(found?),
         }
         if parts
             .iter()
@@ -638,14 +657,26 @@ pub(super) fn fetch(
     if places.shards.is_empty() {
         return Ok(vec![places.own_part]);
     }
+    let is_whole = matches!(reading, Reading::Whole(_));
+    let mut scans = places.scans(select, needed, ReadAt::Latest, memory, is_whole);
     let read_at = match reading {
-        // One shard is at one time anyway.
-        Reading::Now if places.shards.len() == 1 => ReadAt::Latest,
-        Reading::Now => ReadAt::AsOf(db.ledger.snapshot().map_err(read_error)?),
+        Reading::Now => {
+            if let Look::Found(parts) = db.ledger.look(&scans) {
+                let parts = parts?;
+                learn_of_indexes(db, table, &parts);
+                return Ok(std::iter::once(places.own_part).chain(parts).collect());
+            }
+            match scans.len() {
+                // One shard is at one time anyway.
+                1 => ReadAt::Latest,
+                _ => ReadAt::AsOf(db.ledger.snapshot().map_err(read_error)?),
+            }
+        }
         Reading::AsOf(at) | Reading::Whole(at) => ReadAt::AsOf(at),
     };
-    let is_whole = matches!(reading, Reading::Whole(_));
-    let scans = places.scans(select, needed, read_at, memory, is_whole);
+    for (_, scan) in &mut scans {
+        Arc::make_mut(scan).at = read_at;
+    }
     let parts = db.ledger.ask_each(scans).map_err(read_error)?;
     let parts = parts.into_iter().collect::<Result<Vec<_>, _>>()?;
     learn_of_indexes(db, table, &parts);

@@ -161,6 +161,7 @@ use message::{No, Prepared, TellEnd, TellTime, Vote};
 pub(crate) use pending::is_too_large;
 use pending::{Pending, Votes};
 use reads::WaitingRead;
+pub(crate) use reads::read;
 
 /// The most bytes that the writes of one transaction can take. A shard's part must fit in one
 /// record, next to a list of up to 65,534 participants.
@@ -390,6 +391,16 @@ impl<S: Storage, T> Shard<S, T> {
     /// Must be called when nothing can take back the last batch any more. Answers the reads in it, and
     /// returns what the shard has to say.
     pub fn confirm(&mut self) -> Vec<Output<T>> {
+        let (outputs, ready) = self.confirm_changes();
+        for read in ready {
+            self.read(read, &(self.first_pace)());
+        }
+        outputs
+    }
+
+    /// The same without answering the reads. The caller must do so with [`read`] before the next batch, and give what is
+    /// left of them to [`Self::pause`].
+    pub fn confirm_changes(&mut self) -> (Vec<Output<T>>, Vec<ReadFn>) {
         self.is_unconfirmed = false;
         for (tell, time) in std::mem::take(&mut self.times) {
             tell(time);
@@ -400,10 +411,8 @@ impl<S: Storage, T> Shard<S, T> {
         for (read, stopped) in std::mem::take(&mut self.failed) {
             read(Err(stopped), &Pace::to_the_end());
         }
-        for read in std::mem::take(&mut self.ready) {
-            self.read(read, &(self.first_pace)());
-        }
-        std::mem::take(&mut self.outputs)
+        let outputs = std::mem::take(&mut self.outputs);
+        (outputs, std::mem::take(&mut self.ready))
     }
 
     /// Whether a transaction rests until a later [`Self::remind`].

@@ -131,22 +131,25 @@ the network, and three nodes have three times the CPUs. Try it with `--nodes 3 -
 ## Indexes
 
 Statements per second with 1 / 32 clients, on a table with 500,000 rows and an index of its column `ref`. Each statement is
-prepared and was run for a second with `pgbench`, on the same machine as above. Everything is in memory or in the page
-cache. `cargo bench` doesn't have this.
+prepared and was run for a second with `pgbench`, on the same machine as above. Both databases were measured by turns, and
+the numbers are the middle ones of three runs. Everything is in memory. The two `INSERT` rows are older than the rest.
+`cargo bench` doesn't have this.
 
 | Statement | Poneglyph | Postgres |
 | --- | ---: | ---: |
-| `SELECT … WHERE ref = $1`, which finds one row | 3,000 / 15,800 | 18,600 / 94,500 |
-| The same without the index | 27 / 29 | 64 / 133 |
-| `SELECT … WHERE id = $1`, by the primary key | 5,900 / 41,300 | 17,100 / 95,500 |
-| `SELECT count(*) … WHERE ref BETWEEN $1 AND $1 + 99`, which counts 100 rows | 1,900 / 4,400 | 11,400 / 52,300 |
-| `SELECT … ORDER BY ref DESC LIMIT 10` | 3,300 / 7,800 | 19,200 / 104,900 |
+| `SELECT … WHERE ref = $1`, which finds one row | 12,700 / 68,300 | 23,200 / 133,900 |
+| A condition that no index helps with | 32 / 35 | 101 / 206 |
+| `SELECT … WHERE id = $1`, by the primary key | 16,600 / 96,500 | 23,900 / 133,000 |
+| `SELECT count(*) … WHERE ref BETWEEN $1 AND $1 + 99`, which counts 100 rows | 9,900 / 42,400 | 14,900 / 69,800 |
+| `SELECT … ORDER BY ref DESC LIMIT 10` | 12,300 / 56,700 | 23,300 / 128,200 |
 | `INSERT` | 3,700 / 46,900 | 8,200 / 40,900 |
 | `INSERT` with the index | 3,600 / 46,000 | 7,700 / 39,300 |
 
 - A search by an index asks all four shards, and that by the primary key only one.
-- A shard reads the row for every entry that it finds. Each of these reads a block of 8 KiB from the page cache and
-  checks it, because the store has no cache of its own. Postgres has one, and answers the `count(*)` from the index alone.
+- A `SELECT` doesn't wait for a message to a shard and back, if the shard is on the same node, has nothing to do and has no
+  copies on other nodes. The thread of the client reads the store itself. Other `SELECT`s take longer than this table says.
+- Both answer the `count(*)` and the `ORDER BY` from the index alone.
+- **A query that reads the whole table is three to six times as slow as in Postgres.**
 - `CREATE INDEX` on 2 million rows took about one second on an idle database. With 16 clients that insert rows, it took two,
   and in these the inserts went down from 27,000 to about 10,000 per second.
 

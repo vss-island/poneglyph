@@ -30,7 +30,7 @@ pub(crate) trait Ask {
     /// Answers it on the thread of a shard of this node.
     fn read(
         self,
-        on_answer: impl FnOnce(Result<Self::Answer, ReadFailure>) + Send + 'static,
+        on_answer: impl FnOnce(Result<Self::Answer, ReadFailure>) + Send + Sync + 'static,
     ) -> ReadFn;
 
     /// For a shard on another node.
@@ -57,7 +57,7 @@ impl Ask for Tables {
 
     fn read(
         self,
-        on_answer: impl FnOnce(Result<Self::Answer, ReadFailure>) + Send + 'static,
+        on_answer: impl FnOnce(Result<Self::Answer, ReadFailure>) + Send + Sync + 'static,
     ) -> ReadFn {
         Box::new(move |state, _| {
             on_answer(match state {
@@ -97,7 +97,7 @@ impl Ask for HoldsHaveEnded {
 
     fn read(
         self,
-        on_answer: impl FnOnce(Result<Self::Answer, ReadFailure>) + Send + 'static,
+        on_answer: impl FnOnce(Result<Self::Answer, ReadFailure>) + Send + Sync + 'static,
     ) -> ReadFn {
         Box::new(move |state, _| {
             on_answer(state.map(drop).map_err(ReadFailure::Stopped));
@@ -124,7 +124,7 @@ impl Ask for Arc<Scan> {
 
     fn read(
         self,
-        on_answer: impl FnOnce(Result<Self::Answer, ReadFailure>) + Send + 'static,
+        on_answer: impl FnOnce(Result<Self::Answer, ReadFailure>) + Send + Sync + 'static,
     ) -> ReadFn {
         go_on(Running::new(self), on_answer)
     }
@@ -144,7 +144,7 @@ impl Ask for Arc<Scan> {
 /// Runs a scan with all its pauses.
 fn go_on(
     mut scan: Running,
-    on_answer: impl FnOnce(Result<Result<PartResult, SqlError>, ReadFailure>) + Send + 'static,
+    on_answer: impl FnOnce(Result<Result<PartResult, SqlError>, ReadFailure>) + Send + Sync + 'static,
 ) -> ReadFn {
     Box::new(move |state, pace| {
         let result = match state {
