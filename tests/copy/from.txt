@@ -376,3 +376,19 @@ error 23514
 COPY ty FROM STDIN
 data 1\t2\t1.5\tNaN\t\\\\xff00\t2020-01-02 03:04:05+02\t2020-01-02 03:04:05\t2020-01-02\t03:04\t1 day 2:03\t00000000-0000-0000-0000-000000000001\t{"a":"x\\\\ny"}\t{"b": 1}\t{1,NULL}\t{"a b",c}\n
 rows 1\t2\t1.5\tNaN\t\\\\xff00\t2020-01-02 01:04:05+00\t2020-01-02 03:04:05\t2020-01-02\t03:04:00\t1 day 02:03:00\t00000000-0000-0000-0000-000000000001\t{"a":"x\\\\ny"}\t{"b": 1}\t{1,NULL}\t{"a b",c}\n
+
+COPY ct (a, b, d) FROM STDIN (FORMAT csv, FORCE_NULL (b, d), FORCE_NOT_NULL (b))
+data 1,,\n2,"",""\n
+rows 1\t\t\\N\t\\N\tt\n2\t\\N\t\\N\t\\N\tt\n
+
+COPY ct (b, a) FROM STDIN
+data x\ty\t1\n
+error 22P04
+
+COPY ct (b, a) FROM STDIN (FORMAT csv)
+data x,"y"z,1\n
+error 22P04
+
+COPY ct (a, b) FROM STDIN
+data x\n
+error 22P02

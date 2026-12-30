@@ -43,7 +43,7 @@ use crate::types::{
     Version as TableVersion, Write,
 };
 use cascade::{Events, Followed, Gone};
-use copy::Copy;
+use copy::{Copy, InParts};
 use deferred::Deferred;
 use new_tables::next_view;
 use unique::{not_unique, values_of};
@@ -77,6 +77,8 @@ pub(crate) struct Session {
     copy: Option<Copy>,
     /// See [`COPY_IN_PARTS`].
     copy_in_parts: bool,
+    /// Whether there is a client that can send and get the rows of a `COPY`.
+    can_copy: bool,
     /// The sessions on the same thread have one each, and the thread itself. `None` if the thread is for this session alone.
     neighbours: Option<Arc<()>>,
 }
@@ -119,6 +121,8 @@ struct Open {
     parts: Option<Parts>,
     /// What foreign keys have changed since the last check, if there are savepoints.
     followed: Vec<Followed>,
+    /// What it has set for [`Session::copy_in_parts`].
+    copy_in_parts: Option<InParts>,
 }
 
 #[derive(Clone)]
@@ -280,6 +284,10 @@ impl Prepared {
         let Some(statement) = &self.statement else {
             return Ok(None);
         };
+        if self.needs_session() {
+            // The statement in it looks for the new tables itself.
+            return Ok(None);
+        }
         let mut newer = self.newer.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((edition, plan)) = &*newer
             && *edition == catalog.edition
@@ -289,13 +297,19 @@ impl Prepared {
         let mut params = self.params.iter().copied().map(Some).collect();
         let new = Arc::new(plan(statement, catalog, &mut params)?);
         if self.plan.as_ref().and_then(columns_of) != columns_of(&new) {
-            let message = "cached plan must not change result type";
-            return Err(
-                SqlError::new(code::UNSUPPORTED, message).hint("Prepare the statement again.")
-            );
+            return Err(result_has_changed());
         }
         *newer = Some((catalog.edition, new.clone()));
         Ok(Some(new))
+    }
+
+    /// Whether it is about a statement of `PREPARE`, which only its session knows.
+    fn needs_session(&self) -> bool {
+        match &self.plan {
+            Some(Plan::Prepare(..) | Plan::Execute(_)) => true,
+            Some(Plan::Explain(explain)) => matches!(explain.plan, Plan::Execute(_)),
+            _ => false,
+        }
     }
 
     /// The columns of the result, or `None` if there are no rows.
@@ -357,6 +371,7 @@ impl Open {
             used_sequences: Vec::new(),
             parts: None,
             followed: Vec::new(),
+            copy_in_parts: None,
         }
     }
 
@@ -380,6 +395,7 @@ impl Open {
             used_sequences: self.used_sequences.clone(),
             parts: None,
             followed: Vec::new(),
+            copy_in_parts: self.copy_in_parts,
         }
     }
 
@@ -457,7 +473,16 @@ impl Session {
             named: HashMap::new(),
             copy: None,
             copy_in_parts: false,
+            can_copy: true,
             neighbours: None,
+        }
+    }
+
+    /// For an application that has the database in its own process, and no messages for the rows.
+    pub fn without_copy(self) -> Self {
+        Self {
+            can_copy: false,
+            ..self
         }
     }
 
@@ -738,7 +763,11 @@ impl Session {
         prepared: &Prepared,
         params: &[Value],
     ) -> Result<Outcome, SqlError> {
-        let result = self.run(prepared, params).await;
+        let result = match self.renewed(prepared) {
+            Ok(Some(newer)) => self.run(&newer, params).await,
+            Ok(None) => self.run(prepared, params).await,
+            Err(e) => Err(e),
+        };
         self.guard(result)
     }
 
@@ -824,10 +853,12 @@ impl Session {
     ) -> Result<Outcome, SqlError> {
         let now = self.now();
         let args;
+        // For an EXECUTE, its statement with the arguments, which are only computed once.
+        let mut prepared = None;
         let (plan, params) = match &explain.plan {
             Plan::Execute(execute) => {
                 args = self.arguments(execute, params).await?;
-                let prepared = &execute.prepared;
+                let prepared = &**prepared.insert(&execute.prepared);
                 let plan = prepared.plan_again(&self.catalog())?;
                 let plan = plan.as_deref().or(prepared.plan());
                 (plan.cloned().unwrap_or(Plan::Rollback), &args[..])
@@ -846,7 +877,11 @@ impl Session {
         let mut time = None;
         if explain.analyze {
             let started = Instant::now();
-            let count = match Box::pin(self.run_plan(&explain.plan, params)).await? {
+            let outcome = match prepared {
+                Some(prepared) => Box::pin(self.run(prepared, params)).await?,
+                None => Box::pin(self.run_plan(&explain.plan, params)).await?,
+            };
+            let count = match outcome {
                 Outcome::Rows { rows, .. } => rows.len(),
                 Outcome::Changed { count, .. } => count,
                 _ => 0,
@@ -920,7 +955,7 @@ impl Session {
             }
             Plan::DiscardAll => {
                 self.forget_prepared(None);
-                self.copy_in_parts = false;
+                self.set_copy_in_parts(false, false);
                 Ok(Outcome::Done("DISCARD ALL"))
             }
             Plan::Vacuum => {
@@ -930,12 +965,16 @@ impl Session {
                 }
                 Ok(Outcome::Done("VACUUM"))
             }
-            Plan::SetCopyInParts(tag, is_on) => {
-                self.copy_in_parts = *is_on;
+            Plan::SetCopyInParts {
+                tag,
+                is_on,
+                is_local,
+            } => {
+                self.set_copy_in_parts(*is_on, *is_local);
                 Ok(Outcome::Done(tag))
             }
             Plan::ShowCopyInParts => {
-                let value = if self.copy_in_parts { "on" } else { "off" };
+                let value = if self.copies_in_parts() { "on" } else { "off" };
                 Ok(Outcome::Rows {
                     tag: "SHOW",
                     columns: show_columns(COPY_IN_PARTS),
@@ -1806,6 +1845,8 @@ impl Session {
         let Some(mut open) = self.transaction.take() else {
             return Ok(nothing);
         };
+        let in_parts = open.copy_in_parts.map(|set| set.afterwards);
+        let in_parts = in_parts.unwrap_or(self.copy_in_parts);
         if open.deferred.has_deleted() {
             block_in_place(|| open.check_deferred(&self.db))?;
         }
@@ -1817,6 +1858,7 @@ impl Session {
         open.keep_numbers(&self.db);
         let relied_on = open.number_new_tables(&self.db);
         if open.writes.is_empty() {
+            self.copy_in_parts = in_parts;
             return Ok(nothing);
         }
         let Open {
@@ -1924,6 +1966,7 @@ impl Session {
             )
         };
         if result.is_ok() {
+            self.copy_in_parts = in_parts;
             self.numbers.keep_new(used_sequences.into_iter());
         }
         if result.is_ok() && sources.iter().any(is_change) {
@@ -3061,6 +3104,11 @@ fn row_exists(row: &str) -> SqlError {
 fn table_exists(name: &str) -> SqlError {
     let message = format!("relation \"{name}\" already exists");
     SqlError::new(code::DUPLICATE_TABLE, message)
+}
+
+fn result_has_changed() -> SqlError {
+    let message = "cached plan must not change result type";
+    SqlError::new(code::UNSUPPORTED, message).hint("Prepare the statement again.")
 }
 
 fn failed_transaction() -> SqlError {

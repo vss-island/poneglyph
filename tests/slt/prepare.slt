@@ -163,6 +163,21 @@ EXECUTE one
 ----
 1
 
+# Only DISCARD ALL forgets it.
+statement ok
+DISCARD PLANS
+
+statement ok
+DISCARD SEQUENCES
+
+statement ok
+DISCARD TEMP
+
+query ?
+EXECUTE one
+----
+1
+
 statement ok
 DEALLOCATE PREPARE one
 

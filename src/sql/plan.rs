@@ -120,7 +120,12 @@ pub(crate) enum Plan {
     /// `VACUUM`, which has nothing to do.
     Vacuum,
     /// Changes [`COPY_IN_PARTS`], and has the command's name.
-    SetCopyInParts(&'static str, bool),
+    SetCopyInParts {
+        tag: &'static str,
+        is_on: bool,
+        /// Only until the transaction ends.
+        is_local: bool,
+    },
     ShowCopyInParts,
     /// `SET CONSTRAINTS`. No names mean `ALL`.
     SetConstraints {
@@ -539,7 +544,13 @@ pub(crate) fn plan(
         } => Ok(Plan::RollbackTo(name_of(name))),
         Sql::Set(set) => plan_set(set),
         Sql::Reset(reset) => plan_reset(&reset.reset),
-        Sql::Discard { .. } => Ok(Plan::DiscardAll),
+        Sql::Discard { object_type } => Ok(match object_type {
+            ast::DiscardObject::ALL => Plan::DiscardAll,
+            // There is nothing of these that a client could notice.
+            ast::DiscardObject::PLANS => Plan::Accepted("DISCARD PLANS"),
+            ast::DiscardObject::SEQUENCES => Plan::Accepted("DISCARD SEQUENCES"),
+            ast::DiscardObject::TEMP => Plan::Accepted("DISCARD TEMP"),
+        }),
         // The shards clean up by themselves, and there are no statistics. Scripts for Postgres often do both at the end.
         Sql::Vacuum(vacuum) => {
             check_maintained(vacuum.table_name.as_ref(), &[], catalog)?;

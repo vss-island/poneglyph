@@ -352,3 +352,8 @@ query ?
 SELECT 'a'::char(3) < 'a!'::char(3), 'a'::char(3) COLLATE "C"
 ----
 t "a  "
+
+query ?
+SELECT code LIKE code, 'US' LIKE code, code LIKE 'US ' FROM coins WHERE code = 'US'
+----
+f t t

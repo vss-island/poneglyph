@@ -125,7 +125,9 @@ fn parse_with<T: VisitMut>(
     let has_power = tokens.iter().any(|t| t.token == Token::Caret);
     let has_complement = tokens.iter().any(|t| t.token == Token::Tilde);
     let tokens = with_views(with_sequences(with_constraints(tokens)));
-    let tokens = with_items(with_users(with_copies(with_vacuums(tokens))));
+    let tokens = with_items(with_users(with_copies(with_vacuums(with_explained(
+        tokens,
+    )))));
     let mut parser = Parser::new(&dialect)
         .with_recursion_limit(MAX_NESTED)
         .with_tokens_with_locations(tokens);
@@ -558,6 +560,56 @@ fn with_vacuums(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         tokens.retain(|_| !left_out.contains(&place.next().expect("it has no end")));
     }
     tokens
+}
+
+/// Puts an option that changes nothing into `EXPLAIN (SELECT …) …`, because the parser takes the query for a list of
+/// options.
+fn with_explained(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    const QUERIES: [Keyword; 4] = [
+        Keyword::SELECT,
+        Keyword::WITH,
+        Keyword::VALUES,
+        Keyword::TABLE,
+    ];
+    let mut result = Vec::with_capacity(tokens.len());
+    // How many tokens of the statement there were, and where the query can begin.
+    let mut count = 0;
+    let mut place = None;
+    for token in tokens {
+        if matches!(token.token, Token::Whitespace(_)) {
+            result.push(token);
+            continue;
+        }
+        match (count, &token.token) {
+            (0, Token::Word(w)) if w.quote_style.is_none() && w.keyword == Keyword::EXPLAIN => {}
+            (1, Token::LParen) if place.is_none() => place = Some(result.len()),
+            (2, first) if let Some(place) = place => {
+                let is_query = match first {
+                    Token::LParen => true,
+                    Token::Word(w) => w.quote_style.is_none() && QUERIES.contains(&w.keyword),
+                    _ => false,
+                };
+                if is_query {
+                    let option = [
+                        Token::LParen,
+                        Token::make_word("costs", None),
+                        Token::RParen,
+                    ];
+                    let option = option.map(|token| TokenWithSpan::new(token, Span::empty()));
+                    result.splice(place..place, option);
+                }
+            }
+            // Another statement, which has nothing to look for.
+            (0, _) => count = 2,
+            _ => {}
+        }
+        count += 1;
+        if token.token == Token::SemiColon {
+            (count, place) = (0, None);
+        }
+        result.push(token);
+    }
+    result
 }
 
 /// Writes the options of `COPY` as the parser knows them: `HEADER ON` as `HEADER TRUE`, and `FORCE_QUOTE *` as a list

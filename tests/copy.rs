@@ -251,6 +251,78 @@ async fn a_large_copy_needs_parts() {
     assert_eq!(count().await, 12_000);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn parts_are_set_like_other_settings() {
+    let server = Server::start(2);
+    let client = &server.connect().await;
+    let set = async |sql: &str| {
+        client.batch_execute(sql).await.unwrap();
+        let shown = simple(client, "SHOW poneglyph.copy_in_parts").await;
+        let shown = shown.unwrap().0[0][0].clone();
+        client
+            .batch_execute("RESET poneglyph.copy_in_parts")
+            .await
+            .unwrap();
+        shown
+    };
+    let on = "SET poneglyph.copy_in_parts = on";
+    let local = "SET LOCAL poneglyph.copy_in_parts = on";
+    let off = "SET LOCAL poneglyph.copy_in_parts = off";
+    for (sql, expected) in [
+        (on.to_string(), "on"),
+        (format!("BEGIN; {on}; COMMIT"), "on"),
+        (format!("BEGIN; {on}; ROLLBACK"), "off"),
+        (
+            format!("BEGIN; SAVEPOINT s; {on}; ROLLBACK TO s; COMMIT"),
+            "off",
+        ),
+        (
+            format!("BEGIN; {on}; SAVEPOINT s; {off}; ROLLBACK TO s; COMMIT"),
+            "on",
+        ),
+        (local.to_string(), "off"),
+        (format!("BEGIN; {local}; COMMIT"), "off"),
+        (format!("BEGIN; {on}; {off}; COMMIT"), "on"),
+    ] {
+        assert_eq!(set(&sql).await, expected, "{sql}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_changes_during_a_copy() {
+    let server = Server::start(2);
+    let client = &server.connect().await;
+    let other = &server.connect().await;
+    client.batch_execute(TABLES).await.unwrap();
+    let rows = |from: usize| -> String { (from..from + 1_000).map(|i| format!("{i}\n")).collect() };
+    for (setting, kept) in [("off", 0), ("on", 1_000)] {
+        let set = format!("SET poneglyph.copy_in_parts = {setting}");
+        client.batch_execute(&set).await.unwrap();
+        let sink: CopyInSink<BytesMut> = client.copy_in("COPY ct (a) FROM STDIN").await.unwrap();
+        let mut sink = pin!(sink);
+        sink.send(BytesMut::from(&*rows(0))).await.unwrap();
+        if kept > 0 {
+            // Until the first part is there.
+            let count = "SELECT count(*) FROM ct";
+            let started = std::time::Instant::now();
+            while simple(other, count).await.unwrap().0[0][0] != "1000" {
+                assert!(started.elapsed() < Duration::from_secs(20));
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        let alter = format!("ALTER TABLE ct ADD COLUMN x{setting} int");
+        other.batch_execute(&alter).await.unwrap();
+        let _ = sink.send(BytesMut::from(&*rows(1_000))).await;
+        let e = db_error(sink.finish().await.unwrap_err());
+        assert_eq!(e.code().code(), "40001", "{e:?}");
+        if kept > 0 {
+            assert_eq!(e.hint(), Some("The first 1000 rows are in the table."));
+        }
+        let count = simple(client, "SELECT count(*) FROM ct").await.unwrap();
+        assert_eq!(count.0, [[kept.to_string()]]);
+    }
+}
+
 /// A client that sends messages as it likes.
 struct Raw(TcpStream);
 

@@ -50,14 +50,15 @@ pub(crate) fn no_setting(name: &str) -> SqlError {
 pub(super) fn plan_set(set: &ast::Set) -> Result<Plan, SqlError> {
     let (name, values) = match set {
         ast::Set::SingleAssignment {
+            scope,
             hivevar: false,
             variable,
             values,
-            ..
         } => match split_name(variable)? {
             (None, name) => (name, values.as_slice()),
             (Some(schema), name) if format!("{schema}.{name}") == COPY_IN_PARTS => {
-                return plan_copy_in_parts(values);
+                let is_local = *scope == Some(ast::ContextModifier::Local);
+                return plan_copy_in_parts(values, is_local);
             }
             (Some(_), _) => return Err(no_setting(&variable.to_string())),
         },
@@ -101,7 +102,7 @@ pub(super) fn plan_set(set: &ast::Set) -> Result<Plan, SqlError> {
     Ok(Plan::Accepted("SET"))
 }
 
-fn plan_copy_in_parts(values: &[Ast]) -> Result<Plan, SqlError> {
+fn plan_copy_in_parts(values: &[Ast], is_local: bool) -> Result<Plan, SqlError> {
     let value = match values {
         [Ast::Value(value)] => value.value.clone().into_string(),
         _ => None,
@@ -115,16 +116,24 @@ fn plan_copy_in_parts(values: &[Ast]) -> Result<Plan, SqlError> {
             return Err(SqlError::new(code::INVALID_PARAMETER, message));
         }
     };
-    Ok(Plan::SetCopyInParts("SET", is_on))
+    Ok(copy_in_parts("SET", is_on, is_local))
+}
+
+fn copy_in_parts(tag: &'static str, is_on: bool, is_local: bool) -> Plan {
+    Plan::SetCopyInParts {
+        tag,
+        is_on,
+        is_local,
+    }
 }
 
 pub(super) fn plan_reset(reset: &ast::Reset) -> Result<Plan, SqlError> {
     Ok(match reset {
-        ast::Reset::ALL => Plan::SetCopyInParts("RESET", false),
+        ast::Reset::ALL => copy_in_parts("RESET", false, false),
         ast::Reset::ConfigurationParameter(name)
             if name.to_string().eq_ignore_ascii_case(COPY_IN_PARTS) =>
         {
-            Plan::SetCopyInParts("RESET", false)
+            copy_in_parts("RESET", false, false)
         }
         // The others never change.
         _ => Plan::Accepted("RESET"),

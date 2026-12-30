@@ -64,6 +64,15 @@ async fn only_analyze_runs_a_statement() {
     assert_eq!(count().await, ["90"]);
     let plan = lines(&client, "EXPLAIN (ANALYZE, COSTS OFF) EXECUTE one_of(50)").await;
     assert_eq!(plan[0], "Index Scan using a_pkey on a (actual rows=1)");
+    // The argument is only computed once.
+    client
+        .batch_execute("PREPARE add AS INSERT INTO a (id) VALUES ($1)")
+        .await
+        .unwrap();
+    let sql = "EXPLAIN ANALYZE EXECUTE add($1::bigint + 1)";
+    client.query(sql, &[&1000_i64]).await.unwrap();
+    let last = lines(&client, "SELECT max(id) FROM a").await;
+    assert_eq!(last, ["1001"]);
     let plan = lines(&client, "EXPLAIN ANALYZE INSERT INTO a VALUES (50)").await;
     assert!(plan[0].starts_with("error 23505"), "{plan:?}");
 }

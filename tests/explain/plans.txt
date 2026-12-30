@@ -218,3 +218,24 @@ Index Scan using a_pkey on a
   Index Cond: id = 5
   Shards: 1 of 4
   Filter: conditions on owner
+
+EXPLAIN SELECT id FROM a ORDER BY id LIMIT (SELECT 2) OFFSET (SELECT 1)
+Limit
+  Rows: (expression)
+  Offset: (expression)
+  InitPlan 1
+    ->  Result
+  InitPlan 2
+    ->  Result
+  ->  Seq Scan on a
+        Shards: 4 of 4
+
+EXPLAIN (SELECT id FROM a) UNION ALL (SELECT no FROM p)
+Append
+  ->  Seq Scan on a
+        Shards: 4 of 4
+  ->  Seq Scan on p
+        Shards: 4 of 4
+
+EXPLAIN ((SELECT 1))
+Result

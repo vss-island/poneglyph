@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use sqlparser::ast::Statement;
 
-use super::{Outcome, Prepared, Session};
+use super::{Outcome, Prepared, Session, Status, result_has_changed};
 use crate::sql::bind::{name_of, split_name};
 use crate::sql::error::{SqlError, code};
 use crate::sql::plan::{
@@ -83,6 +83,19 @@ impl Session {
             prepared: prepared.clone(),
             args,
         })))
+    }
+
+    /// Plans an `EXECUTE` again that the client has prepared itself, because another statement can have the name by now.
+    pub(super) fn renewed(&self, prepared: &Prepared) -> Result<Option<Prepared>, SqlError> {
+        if !prepared.needs_session() || self.status() == Status::Failed {
+            return Ok(None);
+        }
+        let types: Vec<_> = prepared.params.iter().copied().map(Some).collect();
+        let newer = self.prepare_parsed(prepared.statement.as_ref(), &types)?;
+        if newer.columns() != prepared.columns() {
+            return Err(result_has_changed());
+        }
+        Ok(Some(newer))
     }
 
     pub(super) fn keep_prepared(

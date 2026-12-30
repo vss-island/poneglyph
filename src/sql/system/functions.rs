@@ -442,7 +442,6 @@ impl System {
     }
 }
 
-/// An oid that is written where a name could be.
 impl System {
     /// Whether a user has a right. Every user may do everything, so this is about whether there is such a thing. It is
     /// null for the number of something that isn't there.
@@ -514,6 +513,7 @@ impl System {
     }
 }
 
+/// An oid that is written where a name could be.
 fn oid_in(text: &str) -> Option<i64> {
     if text == "-" {
         return Some(0);

@@ -153,6 +153,15 @@ fn of_select(
         let name = if is_dependent { "SubPlan" } else { "InitPlan" };
         before.push(Explained::named(format!("{name} {}", index + 1), plan));
     }
+    // What is only known while it runs counts as a limit, but not which one it is.
+    let is_open = |bound: &Option<Expr>| bound.as_ref().is_some_and(|e| e.constant().is_none());
+    let (has_open_limit, has_open_offset) = (is_open(&select.limit), is_open(&select.offset));
+    if has_open_limit {
+        select.limit = Some(Expr::Const(Value::Int(i64::MAX)));
+    }
+    if has_open_offset {
+        select.offset = None;
+    }
     let Some(mut bounds) = Bounds::of(db, &mut select)? else {
         return Ok(Explained {
             details: vec!["One-Time Filter: false".into()],
@@ -212,12 +221,17 @@ fn of_select(
     if select.distinct_on > 0 {
         plan = Explained::new("Unique", vec![plan]);
     }
-    if bounds.limit.is_some() || bounds.offset > 0 {
+    if bounds.limit.is_some() || bounds.offset > 0 || has_open_offset {
         plan = Explained::new("Limit", vec![plan]);
         if let Some(limit) = bounds.limit {
-            plan.details.push(format!("Rows: {limit}"));
+            plan.details.push(match has_open_limit {
+                true => format!("Rows: {UNKNOWN}"),
+                false => format!("Rows: {limit}"),
+            });
         }
-        if bounds.offset > 0 {
+        if has_open_offset {
+            plan.details.push(format!("Offset: {UNKNOWN}"));
+        } else if bounds.offset > 0 {
             plan.details.push(format!("Offset: {}", bounds.offset));
         }
     }

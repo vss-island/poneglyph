@@ -1159,9 +1159,9 @@ impl<'a> Binder<'a> {
         text: &ast::Expr,
         pattern: &ast::Expr,
     ) -> Result<(Box<Expr>, Box<Expr>), SqlError> {
-        // The pattern sees the spaces at the end.
+        // The pattern sees the spaces at the end of the text, but has none itself.
         let (text, pattern) = (with_spaces(self.bind(text)?), self.bind(pattern)?);
-        let pattern = with_spaces(pattern);
+        let pattern = pattern.into_text();
         let mut types = [text.ty, pattern.ty].into_iter().flatten();
         if types.any(|ty| ty != Type::Text) {
             return Err(no_operator(op, text.ty, pattern.ty));

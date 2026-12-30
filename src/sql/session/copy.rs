@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use sqlparser::ast::Statement;
 
-use super::{Open, Outcome, Part, Session};
+use super::{Open, Outcome, Part, Session, tables_changed};
 use crate::shard::MAX_TRANSACTION;
 use crate::sql::copy::CopyReader;
 use crate::sql::error::{SqlError, code};
@@ -38,6 +38,14 @@ pub(super) struct Copy {
     rest: Option<Vec<Arc<Statement>>>,
 }
 
+/// What a transaction has set for [`COPY_IN_PARTS`].
+#[derive(Clone, Copy)]
+pub(super) struct InParts {
+    now: bool,
+    /// After the commit. `SET LOCAL` doesn't change this.
+    pub afterwards: bool,
+}
+
 /// Why a `COPY` failed, and where.
 #[derive(Debug)]
 pub(crate) struct CopyError {
@@ -52,7 +60,40 @@ impl From<SqlError> for CopyError {
 }
 
 impl Session {
+    pub(super) fn copies_in_parts(&self) -> bool {
+        let set = self.transaction.as_ref().and_then(|t| t.copy_in_parts);
+        set.map_or(self.copy_in_parts, |set| set.now)
+    }
+
+    /// Like other settings, it is as before after a rollback.
+    pub(super) fn set_copy_in_parts(&mut self, is_on: bool, is_local: bool) {
+        let before = self.copy_in_parts;
+        match &mut self.transaction {
+            Some(open) => {
+                let before = open.copy_in_parts.map_or(before, |set| set.afterwards);
+                open.copy_in_parts = Some(InParts {
+                    now: is_on,
+                    afterwards: if is_local { before } else { is_on },
+                });
+            }
+            None if is_local => {}
+            None => self.copy_in_parts = is_on,
+        }
+    }
+
+    /// Must be asked before anything of it runs, because that can be a change.
+    fn check_can_copy(&self) -> Result<(), SqlError> {
+        match self.can_copy {
+            true => Ok(()),
+            false => {
+                let error = SqlError::unsupported("COPY without a server");
+                Err(error.hint("Use SELECT and INSERT."))
+            }
+        }
+    }
+
     pub(super) async fn copy_to(&mut self, copy: &CopyTo) -> Result<Outcome, SqlError> {
+        self.check_can_copy()?;
         match Box::pin(self.run_plan(&copy.rows, &[])).await? {
             Outcome::Rows { columns, rows, .. } => Ok(Outcome::CopyOut {
                 format: copy.format.clone(),
@@ -64,11 +105,12 @@ impl Session {
     }
 
     pub(super) fn start_copy(&mut self, copy: &CopyFrom) -> Result<Outcome, SqlError> {
+        self.check_can_copy()?;
         self.check_writable("COPY FROM")?;
         self.check_not_altered(&copy.insert.table)?;
         let insert = copy.insert.knowing(|function| self.know(function));
         let insert = insert.unwrap_or_else(|| Insert::clone(&copy.insert));
-        let in_parts = self.copy_in_parts && self.transaction.is_none();
+        let in_parts = self.copies_in_parts() && self.transaction.is_none();
         if !in_parts {
             self.transaction
                 .get_or_insert_with(|| Open::new(true, &self.numbers));
@@ -134,6 +176,7 @@ impl Session {
         let Some(rest) = copy.rest.take() else {
             if self.transaction.as_ref().is_some_and(|t| t.implicit) {
                 let result = self.commit().await.map(|_| ());
+                let result = result.map_err(|e| self.or_altered(e, &copy.table));
                 self.guard(result)?;
             }
             outcomes.push(done);
@@ -158,14 +201,25 @@ impl Session {
         }
     }
 
+    /// Without BEGIN, a missing table can also mean that somebody has altered it since the COPY began.
+    fn or_altered(&self, error: SqlError, table: &str) -> SqlError {
+        match error.code == code::NO_TABLE && self.catalog().table(table).is_some() {
+            true => tables_changed(),
+            false => error,
+        }
+    }
+
     fn end_failed(&mut self, copy: &Copy, result: Result<(), SqlError>) -> Result<(), CopyError> {
         let Err(mut error) = result else {
             return Ok(());
         };
         self.fail();
+        error = self.or_altered(error, &copy.table);
         if copy.in_parts && copy.count > 0 {
             let hint = format!("The first {} rows are in the table.", copy.count);
             error.hint = Some(match &error.hint {
+                // It says that nothing was written.
+                Some(_) if error.code == code::SERIALIZATION => hint.into(),
                 Some(other) => format!("{hint} {other}").into(),
                 None => hint.into(),
             });

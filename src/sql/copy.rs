@@ -352,37 +352,48 @@ impl CopyReader {
     /// The values of a line.
     fn values(&mut self, format: &TextFormat, line: Range<usize>) -> Result<Vec<Value>, SqlError> {
         let line = &self.buffer[line];
-        let mut values = Vec::with_capacity(self.columns.len());
+        // All of them first, because one too many or one too few is the reason if a value is in the wrong column.
+        let mut texts = Vec::with_capacity(line.len());
+        let mut fields = Vec::with_capacity(self.columns.len());
         let mut at = 0;
-        let mut field = Vec::new();
-        for (index, (name, ty)) in self.columns.iter().enumerate() {
+        for index in 0..self.columns.len() {
             if at > line.len() {
-                return Err(wrong(format!("missing data for column \"{name}\"")));
+                break;
             }
-            field.clear();
+            let start = texts.len();
             let is_null = match &format.csv {
                 Some(csv) => {
-                    let (end, was_quoted) = csv.read(format.delimiter, line, at, &mut field)?;
+                    let (end, was_quoted) = csv.read(format.delimiter, line, at, &mut texts)?;
                     at = end + 1;
-                    let is_null = field == format.null.as_bytes();
-                    is_null && (!was_quoted && !csv.force_not_null[index] || csv.force_null[index])
+                    let can_be_null = match was_quoted {
+                        true => csv.force_null[index],
+                        false => !csv.force_not_null[index],
+                    };
+                    can_be_null && texts[start..] == *format.null.as_bytes()
                 }
                 None => {
-                    let end = unescape(format.delimiter, line, at, &mut field);
+                    let end = unescape(format.delimiter, line, at, &mut texts);
                     let raw = &line[at..end];
                     at = end + 1;
                     raw == format.null.as_bytes()
                 }
             };
-            self.column = Some(index);
-            values.push(match is_null {
-                true => Value::Null,
-                false => Value::parse(text(&field)?, *ty)?,
-            });
-            self.column = None;
+            fields.push((start..texts.len(), is_null));
         }
         if at <= line.len() && !(self.columns.is_empty() && line.is_empty()) {
             return Err(wrong("extra data after last expected column"));
+        }
+        let mut values = Vec::with_capacity(self.columns.len());
+        for (index, (name, ty)) in self.columns.iter().enumerate() {
+            let Some((field, is_null)) = fields.get(index).cloned() else {
+                return Err(wrong(format!("missing data for column \"{name}\"")));
+            };
+            self.column = Some(index);
+            values.push(match is_null {
+                true => Value::Null,
+                false => Value::parse(text(&texts[field])?, *ty)?,
+            });
+            self.column = None;
         }
         Ok(values)
     }
@@ -399,6 +410,10 @@ impl CopyReader {
             return self.next_binary(is_last);
         }
         if rest.is_empty() {
+            return Ok(None);
+        }
+        // A long row comes in many pieces, and its values are only read once all of them are there.
+        if !is_last && !Bytes(rest).has_row(self.columns.len()) {
             return Ok(None);
         }
         self.line += 1;
@@ -467,6 +482,23 @@ impl<'a> Bytes<'a> {
             None if is_last => Err(wrong("invalid COPY file header (wrong length)")),
             None => Ok(None),
         }
+    }
+
+    /// Whether the next row is complete, or has an error that shows already.
+    fn has_row(mut self, columns: usize) -> bool {
+        let Some(count) = self.take(2) else {
+            return false;
+        };
+        let count = i16::from_be_bytes([count[0], count[1]]);
+        if usize::try_from(count) != Ok(columns) {
+            return true;
+        }
+        (0..columns).all(|_| match self.i32().map(usize::try_from) {
+            Some(Ok(length)) => self.take(length).is_some(),
+            // It is null, or `row` refuses it.
+            Some(Err(_)) => true,
+            None => false,
+        })
     }
 
     /// The next row, or `None` in it at the end of all rows.

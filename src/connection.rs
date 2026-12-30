@@ -47,7 +47,7 @@ impl Database {
     pub fn connect(self: &Arc<Self>) -> Result<Connection, Error> {
         let (requests, inbox) = channel();
         let (outbox, answers) = channel();
-        let mut session = Session::new(self.clone());
+        let mut session = Session::new(self.clone()).without_copy();
         let thread = thread::Builder::new()
             .name("connection".into())
             .stack_size(STACK_SIZE)
@@ -112,7 +112,7 @@ impl Drop for Connection {
 
 fn run(session: &mut Session, sql: &str) -> Result<Rows, SqlError> {
     let (mut outcomes, error) = block_on(session.run_script(sql));
-    match error.or_else(|| no_copy(session, &outcomes)) {
+    match error {
         Some(e) => Err(e),
         None => Ok(outcomes.pop().map(Rows::from).unwrap_or_default()),
     }
@@ -129,24 +129,7 @@ fn query(session: &mut Session, sql: &str, params: &[Value]) -> Result<Rows, Sql
         Err(SqlError::new(code::PROTOCOL, message))
     };
     let params: Vec<_> = params.inspect_err(|_| session.fail())?;
-    let outcome = [block_on(session.execute(&prepared, &params))?];
-    match no_copy(session, &outcome) {
-        Some(e) => Err(e),
-        None => Ok(outcome
-            .into_iter()
-            .map(Rows::from)
-            .next()
-            .unwrap_or_default()),
-    }
-}
-
-/// The error of a `COPY`, whose rows go to and come from a client of the server.
-fn no_copy(session: &mut Session, outcomes: &[Outcome]) -> Option<SqlError> {
-    let is_copy = |o: &Outcome| matches!(o, Outcome::CopyIn { .. } | Outcome::CopyOut { .. });
-    outcomes.iter().any(is_copy).then(|| {
-        session.fail();
-        SqlError::unsupported("COPY without a server").hint("Use SELECT and INSERT.")
-    })
+    block_on(session.execute(&prepared, &params)).map(Rows::from)
 }
 
 fn convert(value: &Value, ty: Type) -> Result<Value, SqlError> {
@@ -202,6 +185,7 @@ impl From<Outcome> for Rows {
                 count,
                 ..Self::default()
             },
+            // The session refuses to copy.
             Outcome::Done(_)
             | Outcome::Empty
             | Outcome::CopyIn { .. }
