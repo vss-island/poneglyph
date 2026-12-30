@@ -22,6 +22,10 @@
 //!
 //! So a client waits for two disk syncs in a row, one in step 2 and one in step 3.
 //!
+//! What step 4 logs isn't synced on its own, but with the next batch that has something else to write. The coordinator never
+//! forgets a decision, so if a crash comes first, the participant still has its hold and asks again. Others can see the part
+//! before it is in this log, because the decision is on disk already.
+//!
 //! If a shard finds that a write was already made, the coordinator starts again without that write.
 //!
 //! Two undecided transactions can want the same key, for example when a client sends one twice. A
@@ -179,6 +183,9 @@ const CEILING_MARGIN: Duration = Duration::from_secs(1);
 /// enough numbers for that.
 const ATTEMPTS_AT_ONCE: u64 = if cfg!(test) { 8 } else { 1 << 20 };
 
+/// How many decisions of other shards can wait to be written.
+const MAX_UNWRITTEN: usize = if cfg!(test) { 8 } else { 1_000 };
+
 /// How often a transaction can be sent back before it rests until a later [`Shard::remind`].
 const MAX_TRIES: u32 = 8;
 
@@ -217,7 +224,8 @@ pub(crate) struct Shard<S, T> {
     state: State,
     /// What the shard was before the batch that [`Unwritten`] has.
     before: Option<Before>,
-    /// Records of the current batch, already applied to `state` but not on disk yet.
+    /// Records that are already applied to `state` but not on disk yet: those of the current batch, and before them
+    /// decisions of other shards from earlier ones, see [`Self::handle_unwritten`].
     unwritten: Vec<Entry>,
     outputs: Vec<Output<T>>,
     /// Transactions that this shard coordinates and has not decided, by the number of their attempt.
@@ -299,9 +307,19 @@ impl<S: Storage, T> Shard<S, T> {
         self.log_mut().reserve_ahead(step);
     }
 
-    /// See [`Log::release`].
-    pub fn release(&mut self) {
+    /// Writes what is left, and gives back the space that was reserved. See [`Log::release`].
+    pub fn close_log(&mut self) -> Result<(), StorageError> {
+        self.write_rest()?;
         self.log_mut().release();
+        Ok(())
+    }
+
+    /// Writes what [`Self::handle_unwritten`] has left for later.
+    pub fn write_rest(&mut self) -> Result<(), StorageError> {
+        assert!(!self.is_unconfirmed, "it may be taken back");
+        self.flush()?;
+        self.is_unconfirmed = false;
+        Ok(())
     }
 
     /// `state` must be exactly what the log has. Call [`Self::recover`] before anything else.
@@ -388,6 +406,9 @@ impl<S: Storage, T> Shard<S, T> {
 
     /// Does the same as [`Self::handle`], but leaves the writing to the caller. Until [`Self::written`] is called,
     /// nothing else can be done with the shard, except that [`Self::settled`] still gives what was there before.
+    ///
+    /// If all that the batch writes is what other shards have decided, that stays here until something else has to be
+    /// written. Should a crash come first, the shard still has the holds, and asks for the decisions again.
     pub fn handle_unwritten(
         &mut self,
         inputs: impl IntoIterator<Item = Input<T>>,
@@ -396,9 +417,18 @@ impl<S: Storage, T> Shard<S, T> {
         self.before = Some(Before::new(self));
         self.take_in(inputs, now)?;
         self.is_unconfirmed = true;
+        let can_wait =
+            |e: &Entry| matches!(e.record, Record::Posted { .. } | Record::Released { .. });
+        let entries = match self.ends.is_empty()
+            && self.unwritten.len() < MAX_UNWRITTEN
+            && self.unwritten.iter().all(can_wait)
+        {
+            true => Vec::new(),
+            false => std::mem::take(&mut self.unwritten),
+        };
         Ok(Unwritten {
             log: self.log.take().expect("nobody else writes it"),
-            entries: std::mem::take(&mut self.unwritten),
+            entries,
         })
     }
 
@@ -457,6 +487,9 @@ impl<S: Storage, T> Shard<S, T> {
     /// are on their way. The store can't take anything back.
     pub fn maintain(&mut self) -> Result<(), StorageError> {
         assert!(!self.is_unconfirmed, "it may be taken back");
+        if !self.unwritten.is_empty() {
+            return Ok(()); // The state is ahead of the log.
+        }
         self.state.maintain(self.position())
     }
 
