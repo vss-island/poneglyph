@@ -82,8 +82,9 @@
 | `to_jsonb(x)`, `row_to_json(t)` | A value of any type or a row of a table as JSON |
 | `jsonb_build_object('key', value, …)`, `jsonb_build_array(a, …)` | A JSON object or array |
 | `JSON_OBJECT('key' VALUE value RETURNING jsonb)`, `JSON_ARRAY(a, …)` | The same as the SQL standard writes it |
-| `current_setting('timezone')` | A setting |
-| `set_config('application_name', 'shop', false)` | Returns the setting. Like `SET`, it only takes values that change nothing here |
+| `current_setting('timezone')`, `set_config('shop.user', '7', false)` | A [setting](settings.md), and a way to change it. With `true` at the end, only for the transaction |
+| `pg_sleep(1.5)` | Waits this many seconds |
+| `pg_backend_pid()`, `pg_cancel_backend(n)`, `pg_terminate_backend(n)` | The number of the connection, and the end of [what another one does](settings.md#end-a-statement-or-a-connection) |
 | `count(*)`, `count(x)`, `sum(x)`, `avg(x)`, `min(x)`, `max(x)` | [Aggregate functions](#aggregate-functions) |
 | `bool_and(x)`, `every(x)`, `bool_or(x)` | Whether all or any are true |
 | `array_agg(x ORDER BY y)`, `string_agg(x, ', ' ORDER BY y)` | All values as an array or a text |

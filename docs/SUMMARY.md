@@ -28,6 +28,7 @@
 - [Indexes](sql/indexes.md)
 - [Views](sql/views.md)
 - [EXPLAIN](sql/explain.md)
+- [Settings and time limits](sql/settings.md)
 - [Error codes](sql/errors.md)
 - [Limits](sql/limits.md)
 

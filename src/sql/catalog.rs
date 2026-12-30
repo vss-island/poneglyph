@@ -2052,6 +2052,9 @@ mod tests {
         // With all that one can have.
         other.references[1].on_delete = Action::SetDefault;
         other.references[2].on_update = Action::Cascade;
+        // Older versions took this one too.
+        let sql = "current_user || set_config('application_name', 'x', false)";
+        assert!(plan::stored_default(sql, &other.columns[2]).is_ok());
         let sql = "'C' || random()";
         other.columns[2].default = plan::stored_default(sql, &other.columns[2]).unwrap();
         assert!(matches!(

@@ -487,6 +487,7 @@ impl<'a> Run<'a> {
 }
 
 pub(super) fn check_time(started: Instant, what: &str) -> Result<(), SqlError> {
+    interrupt::check()?;
     if started.elapsed() < MAX_TIME {
         return Ok(());
     }

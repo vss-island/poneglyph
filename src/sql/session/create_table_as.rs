@@ -30,10 +30,11 @@ impl Session {
                 return Ok(outcome);
             }
             // Like CREATE TABLE, because what comes next in a script often needs it.
+            let settings = self.transaction.as_ref().and_then(|t| t.settings.clone());
             match self.commit().await {
                 // Somebody else has made a table meanwhile.
                 Err(e) if can_try_again(&e, started) => {
-                    self.transaction = (!alone).then(|| Open::new(true, &self.numbers));
+                    self.transaction = (!alone).then(|| self.open_with(settings));
                 }
                 result => return result.map(|_| outcome),
             }

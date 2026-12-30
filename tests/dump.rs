@@ -96,14 +96,32 @@ async fn a_client_can_have_options() {
         tokio::spawn(connection);
         Ok::<_, tokio_postgres::Error>(client)
     };
-    let client = connect("-c poneglyph.copy_in_parts=on --statement-timeout=0").await;
-    let (rows, _) = simple(&client.unwrap(), "SHOW poneglyph.copy_in_parts")
+    let client = connect("-c poneglyph.copy_in_parts=on --statement-timeout=5min").await;
+    let client = client.unwrap();
+    let (rows, _) = simple(&client, "SHOW poneglyph.copy_in_parts")
         .await
         .unwrap();
     assert_eq!(rows, [["on"]]);
+    // RESET goes back to these.
+    client
+        .batch_execute("SET statement_timeout = 7; RESET ALL")
+        .await
+        .unwrap();
+    let (rows, _) = simple(&client, "SHOW statement_timeout").await.unwrap();
+    assert_eq!(rows, [["5min"]]);
+    // So does DEFAULT, and a null.
+    for back in [
+        "SET statement_timeout TO DEFAULT",
+        "SELECT set_config('statement_timeout', NULL, false)",
+    ] {
+        let sql = format!("SET statement_timeout = 7000; {back}; SHOW statement_timeout");
+        let (rows, _) = simple(&client, &sql).await.unwrap();
+        assert_eq!(rows.last().unwrap(), &["5min"], "{back}");
+    }
     for (options, code) in [
         ("-c nope=1", "42704"),
-        ("-c statement_timeout=5000", "0A000"),
+        ("-c statement_timeout=soon", "22023"),
+        ("-c timezone=CET", "0A000"),
         ("-c a;b=1", "42601"),
         ("nonsense", "42601"),
     ] {

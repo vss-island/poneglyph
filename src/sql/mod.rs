@@ -8,6 +8,7 @@ pub(crate) mod addition;
 mod bind;
 pub(crate) mod catalog;
 pub(crate) mod change;
+pub(crate) mod clients;
 mod comments;
 pub(crate) mod copy;
 mod encoding;
@@ -18,6 +19,7 @@ pub(crate) mod float;
 mod format;
 mod functions;
 mod insert;
+pub(crate) mod interrupt;
 pub(crate) mod interval;
 mod join;
 pub(crate) mod json;
@@ -28,6 +30,7 @@ pub(crate) mod plan;
 pub(crate) mod select;
 mod sequence;
 pub(crate) mod session;
+mod settings;
 mod system;
 mod templates;
 #[cfg(test)]
@@ -79,6 +82,8 @@ pub struct Database {
     templates: templates::Templates,
     /// The numbers of sequences that this node can hand out.
     blocks: sequence::Blocks,
+    /// Those of a server.
+    pub(crate) clients: clients::Clients,
 }
 
 impl Database {
@@ -156,6 +161,7 @@ impl Database {
             join_memory: memory::Meter::default(),
             templates: templates::Templates::default(),
             blocks: sequence::Blocks::default(),
+            clients: clients::Clients::default(),
         })
     }
 
@@ -323,6 +329,10 @@ fn ledger_error(e: Error) -> SqlError {
 }
 
 fn read_error(e: Error) -> SqlError {
+    // Then nobody has waited for the shard any more.
+    if let (Error::Unavailable { .. }, Err(ended)) = (&e, interrupt::check()) {
+        return ended;
+    }
     match e {
         Error::Unavailable { shard, cause } => {
             let cause = cause.map(|c| format!(": {c}")).unwrap_or_default();

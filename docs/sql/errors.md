@@ -61,7 +61,8 @@ Errors have the same five-letter codes as in Postgres, which every driver shows.
 | `54000` | The transaction or the result is over [a limit](limits.md) |
 | `54001`, `54011` | The statement is nested too deeply or has too many tables, or a table has too many columns |
 | `53200` | Joins, subqueries, window functions or savepoints need more memory than there is for them |
-| `57014` | The statement was canceled or took too long, or the client stopped a `COPY` |
+| `57014` | The statement was [canceled or took too long](settings.md), or the client stopped a `COPY` |
+| `57P01`, `57P05`, `25P03` | Somebody has [ended the connection](settings.md), or it did nothing for too long |
 | `58030` | A disk has failed, see [When something goes wrong](../run/troubleshooting.md) |
 | `XX001` | A file is damaged, see [When something goes wrong](../run/troubleshooting.md) |
 | `XX000` | A bug in Poneglyph. Please [report it](https://github.com/vss-island/poneglyph/issues) |
