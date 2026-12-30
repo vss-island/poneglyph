@@ -329,6 +329,7 @@ fn a_row_is_there_as_long_as_others_refer_to_it() {
         }
         c.settle();
         c.check_settled();
+        c.write_rest().unwrap();
         let mut history = History::default();
         for i in 0..shards {
             history.held.clear();

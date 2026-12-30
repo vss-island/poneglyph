@@ -253,6 +253,7 @@ impl Cluster {
             self.shards[shard].remind(self.now + 5_000 * shard as u64)?;
             let outputs = self.shards[shard].confirm();
             self.deliver(shard, outputs);
+            self.shards[shard].maintain()?;
         }
         Ok(())
     }

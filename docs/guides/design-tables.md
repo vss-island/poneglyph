@@ -4,7 +4,7 @@ Three choices decide how fast a table is: the order of its primary key, what dec
 
 ## Start with the primary key
 
-Every table needs one. Rows are kept in the order of the primary key, and those with the same first column are together on
+Rows are kept in the order of the primary key, and those with the same first column are together on
 one shard. So put first what you search by, and then what you sort by:
 
 ```sql
@@ -51,6 +51,21 @@ What helps are conditions on the *first* columns of the key: `=` and `IN` on any
 | `account IN (7, 8)` | The rows of two accounts |
 | `day = '2026-06-20'` | **Every row,** because `account` comes first |
 | `account = 7 AND id = 3` | All rows of one account, because `day` is in between |
+
+## Tables without a primary key
+
+A table can do without one, for example for notes that nobody looks up:
+
+```sql
+CREATE TABLE notes (day date, note text);
+INSERT INTO notes VALUES ('2026-06-01', 'Closed the books'), ('2026-06-01', 'Closed the books');
+```
+
+- Each row gets an id that nobody sees, so equal rows are still different ones. The rows are spread evenly over the shards.
+- A search reads every row, unless there is an [index](../sql/indexes.md).
+- If you send an `INSERT` again because the connection broke, the row can be there twice. With a primary key that you choose yourself, it
+  can't. See [Transactions and retries](transactions.md).
+- No foreign key can refer to such a table, and it can't get a primary key later.
 
 ## Prefer UUIDv7 for ids
 

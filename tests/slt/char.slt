@@ -357,3 +357,9 @@ query ?
 SELECT code LIKE code, 'US' LIKE code, code LIKE 'US ' FROM coins WHERE code = 'US'
 ----
 f t t
+
+# The names in JSON keep the spaces.
+query ?
+SELECT jsonb_build_object('x'::char(3), 1), json_build_object('x'::char(3), 'y'::char(3)), jsonb_object_agg('x'::char(3), 1)
+----
+"{\"x  \": 1}" "{\"x  \" : \"y  \"}" "{\"x  \": 1}"

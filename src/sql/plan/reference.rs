@@ -141,6 +141,13 @@ impl NewReference {
             })?);
         }
         if self.referred.is_empty() {
+            if other.key_name().is_none() {
+                let message = format!(
+                    "there is no primary key for referenced table \"{}\"",
+                    other.name
+                );
+                return Err(SqlError::new(code::NO_SETTING, message));
+            }
             referred.clone_from(&other.key);
         }
         if referred.len() != self.columns.len() {

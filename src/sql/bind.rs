@@ -2865,7 +2865,8 @@ impl<'a> Binder<'a> {
             let message = "key value must be scalar, not array, composite, or json";
             return Err(SqlError::new(code::INVALID_PARAMETER, message));
         }
-        let e = self.convert(e, ty, false)?;
+        let e = with_spaces(Typed::new(self.convert(e, ty, false)?, ty));
+        let (e, ty) = (e.expr, e.ty.unwrap_or(ty));
         Ok(match ty {
             // They have a T in the middle here too.
             Type::Timestamp | Type::Timestamptz => {

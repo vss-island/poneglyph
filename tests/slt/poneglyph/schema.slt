@@ -193,7 +193,7 @@ statement ok
 DROP TABLE numbered
 
 statement error (0A000)
-CREATE UNIQUE INDEX i ON t (a)
+CREATE UNIQUE INDEX i ON t (a) WHERE a > 1
 
 statement error (0A000)
 ALTER TABLE t OWNER TO somebody
