@@ -323,3 +323,18 @@ CREATE TABLE no_key (n int)
 
 statement error (0A000)
 ALTER TABLE no_key ADD COLUMN id int PRIMARY KEY
+
+statement ok
+CREATE TABLE codes (id int PRIMARY KEY, c char(5), l "char")
+
+statement error (0A000)
+ALTER TABLE codes ALTER COLUMN c TYPE "char"
+
+statement ok
+ALTER TABLE codes ALTER COLUMN l TYPE text
+
+statement ok
+DROP TABLE codes
+
+statement error (42710)
+CREATE TYPE _text AS ENUM ('a')

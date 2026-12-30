@@ -1466,7 +1466,8 @@ fn is_wider(old: (Type, Limit), new: (Type, Limit)) -> bool {
         return new >= old;
     }
     // Without the spaces at the end, they are the same.
-    let is_from_char = matches!(old.0, Type::Char(_) | Type::Letter) && new.0.is_text();
+    let is_from_char =
+        matches!(old.0, Type::Char(_) | Type::Letter) && new.0.is_text() && new.0 != Type::Letter;
     (old.0 == new.0 || is_from_char)
         && match (old.1, new.1) {
             (_, Limit::None) => true,

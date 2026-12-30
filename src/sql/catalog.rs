@@ -839,10 +839,13 @@ impl Table {
         }
     }
 
-    /// The columns of the primary key, or `None` if it has none that anybody can see.
+    /// The columns of the primary key, or `None` if it has none that anybody can see, or old rows may still break it.
     pub fn visible_key(&self) -> Option<&[usize]> {
         match self.has_hidden_key() {
-            true => self.later_key().map(|(index, _)| &index.columns[..]),
+            true => {
+                let key = self.later_key().filter(|(_, unique)| unique.is_filled);
+                key.map(|(index, _)| &index.columns[..])
+            }
             false => Some(&self.key),
         }
     }

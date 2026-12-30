@@ -24,7 +24,9 @@ impl Session {
 
 /// Fails if there is a type with this name, or a built-in one that would hide it.
 fn check_free(catalog: &Catalog, name: &str) -> Result<(), SqlError> {
-    match catalog.types.get(name).is_some() || type_named(name).is_some() {
+    // As in `_text`, which is another name for `text[]`.
+    let items = name.strip_prefix('_').and_then(type_named);
+    match catalog.types.get(name).is_some() || type_named(name).or(items).is_some() {
         true => Err(type_exists(name)),
         false => Ok(()),
     }

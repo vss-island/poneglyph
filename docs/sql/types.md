@@ -220,6 +220,8 @@ An enum can be in a primary key, an [index](indexes.md) and an array.
 - No label can be taken away. `DROP TYPE` drops the whole type once no column or view uses it. `CASCADE` doesn't change that.
 - `RENAME` is refused if a `CHECK`, a default or a view has the old name in it.
 - A type has up to 1,000 labels, with up to 63 bytes each. About 16 fit between two that are next to each other.
+- With several nodes, a query that only names a type, such as `SELECT enum_range(NULL::payment_state)`, can miss a new label on another node for a
+  while. Queries that read a column with the type don't.
 - `enum_range(NULL::payment_state)` is an array of all labels, and `enum_first` and `enum_last` are the ends.
 
 A `text` with a `CHECK` is as good if you want to take labels away later.
