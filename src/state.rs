@@ -2101,6 +2101,45 @@ mod tests {
         }
     }
 
+    /// Otherwise a long log might need more memory than there is.
+    #[test]
+    fn a_state_writes_to_disk_while_it_reads_the_log() {
+        let identity = LogIdentity {
+            database: 1,
+            shard: ShardId(0),
+            shard_count: ShardCount::new(1).unwrap(),
+        };
+        let directory = MemDirectory::default();
+        let memory = 10_000;
+        let (mut state, _) = State::open(Box::new(directory.clone()), &identity, memory).unwrap();
+        let before = directory.contents().len();
+        for n in 1..=100 {
+            let insert = LoggedWrite::InsertRow {
+                key: RowKey {
+                    table: TableNumber::new(0),
+                    place: RowPlace::new(0),
+                    key: [n].into(),
+                },
+                value: [n; 1_000].into(),
+            };
+            let at = Time::new(n.into());
+            let record = Record::Applied {
+                writes: vec![insert],
+            };
+            let lsn = Lsn::new(n.into());
+            state.record(lsn, &Entry { at, record }).unwrap();
+            let position = LogPosition {
+                offset: 1_100 * u64::from(n),
+                next_lsn: Lsn::new(u64::from(n) + 1),
+                last_at: at,
+                last_frame: 1_100 * u64::from(n - 1),
+                last_crc: 0,
+            };
+            state.end_frame(position).unwrap();
+        }
+        assert!(directory.contents().len() > before);
+    }
+
     /// The rows of a dropped table can already be gone from the store when the log says that a transaction changes
     /// one of them, because it was undecided when the table was dropped.
     #[test]
