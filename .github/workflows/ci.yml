@@ -19,8 +19,46 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
+      # `--all-targets` leaves out those with `test = false`.
+      - run: cargo clippy --test cluster --test end_to_end --locked -- -D warnings
 
-  test:
+  # The tests are split so that each job compiles the library only once. `tests/long.sh` has those that take too long for this.
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: tests
+      - run: cargo test --locked --lib
+
+  # All files in `tests/`, except for those with `test = false` in Cargo.toml. Every second one goes to the same job.
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        half: [0, 1]
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: tests
+          save-if: false
+      - run: |
+          tests=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '
+            [.packages[].targets[] | select(.kind == ["test"] and .test and .name != "postgres").name] | sort
+            | to_entries[] | select(.key % 2 == ${{ matrix.half }}) | "--test=\(.value)"')
+          test -n "$tests"
+          cargo test --locked $tests
+      - if: matrix.half == 0
+        run: cargo test --locked --doc
+
+  postgres:
     # The newest one that has Postgres 16.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -30,10 +68,6 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: tests
-      - run: cargo test --locked
+          save-if: false
       - run: .github/start-postgres.sh
       - run: cargo test --locked --test postgres -- --ignored
-      - run: python3 -m venv "$RUNNER_TEMP/clients" && "$RUNNER_TEMP/clients/bin/pip" install -r tests/end_to_end/requirements.txt
-      - run: cargo test --locked --test end_to_end -- --ignored
-        env:
-          PONEGLYPH_TEST_PYTHON: ${{ runner.temp }}/clients/bin/python

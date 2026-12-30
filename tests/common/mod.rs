@@ -9,7 +9,7 @@ pub mod slt;
 use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -455,10 +455,20 @@ pub fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
         if path.is_dir() {
             copy_dir(&path, &target)?;
         } else {
-            fs::copy(&path, &target)?;
+            copy_file(&path, &target)?;
         }
     }
     Ok(())
+}
+
+/// Leaves out the zeros at the end, which only read as zeros then. Most of a journal's 4 MiB are such zeros, and the tests
+/// copy and sync it more than a thousand times.
+fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
+    let bytes = fs::read(from)?;
+    let used = bytes.iter().rposition(|b| *b != 0).map_or(0, |at| at + 1);
+    let mut file = fs::File::create(to)?;
+    file.write_all(&bytes[..used])?;
+    file.set_len(bytes.len() as u64)
 }
 
 /// Every file with its size and the time of its last change. Files that vanish are left out.
