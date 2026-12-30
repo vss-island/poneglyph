@@ -19,7 +19,8 @@ use super::{MAX_SIZE, Piece, Place, Times, too_complex};
 const MAX_WORK: usize = 1 << 28;
 
 /// A byte can take a thousand times as long if the automaton doesn't know yet where it leads. So this is a limit, too.
-const MAX_TIME: Duration = Duration::from_secs(3);
+/// It is generous, because a busy machine needs longer for the same work.
+const MAX_TIME: Duration = Duration::from_secs(10);
 
 /// After how many bytes to look at the clock.
 const STRETCH: usize = 4 << 10;
@@ -38,6 +39,7 @@ pub(super) struct Work {
     /// What is left of [`MAX_WORK`].
     left: usize,
     started: Instant,
+    pub(super) max_time: Duration,
     memory: usize,
 }
 
@@ -46,6 +48,7 @@ impl Work {
         Self {
             left: MAX_WORK,
             started: Instant::now(),
+            max_time: MAX_TIME,
             memory: 0,
         }
     }
@@ -61,7 +64,7 @@ impl Work {
 
     fn take(&mut self, count: usize) -> Result<(), SqlError> {
         self.left = self.left.saturating_sub(count);
-        if self.left > 0 && self.started.elapsed() < MAX_TIME {
+        if self.left > 0 && self.started.elapsed() < self.max_time {
             return Ok(());
         }
         let message = "a regular expression takes too long for this text";
@@ -218,7 +221,15 @@ impl Node {
     }
 
     /// The same several times.
-    fn times(self, times: Times) -> Self {
+    fn times(self, times: Times) -> Result<Self, SqlError> {
+        // Each number of times gets a text of its own.
+        if self.text.len() * times.max.unwrap_or(1).max(times.min) as usize > MAX_SIZE {
+            return Err(too_complex());
+        }
+        Ok(self.repeated(times))
+    }
+
+    fn repeated(self, times: Times) -> Self {
         let text = format!("{}{}", self.text, times.text());
         let traits = Traits::of(times).and(self.traits);
         let is_once = (times.min, times.max) == (1, Some(1));
@@ -263,10 +274,11 @@ impl Node {
     }
 
     /// One after the other. Parts are only kept apart where they matter.
-    pub fn of_pieces(pieces: Vec<Piece>) -> Self {
+    pub fn of_pieces(pieces: Vec<Piece>) -> Result<Self, SqlError> {
         // Each part that matters, with what is before it.
         let mut parts: Vec<(Option<Self>, Self, Traits)> = Vec::new();
         let mut before: Option<Self> = None;
+        let mut size = 0;
         for piece in pieces {
             let (node, is_group, times) = match piece {
                 Piece::Atom {
@@ -296,7 +308,12 @@ impl Node {
                 before.traits = all;
                 continue;
             }
-            parts.push((before.take(), node.times(times), own));
+            let node = node.times(times)?;
+            size += node.size();
+            if size > MAX_SIZE {
+                return Err(too_complex());
+            }
+            parts.push((before.take(), node, own));
         }
         let mut rest = before;
         for (before, node, own) in parts.into_iter().rev() {
@@ -315,15 +332,21 @@ impl Node {
                     }
                 }
             };
-            rest = Some(match before {
+            let all = match before {
                 None => node,
                 Some(before) => {
                     let traits = before.traits.and(traits);
                     Self::both(before, node, traits)
                 }
-            });
+            };
+            // Each has the text of all after it.
+            size += all.text.len();
+            if size > MAX_SIZE {
+                return Err(too_complex());
+            }
+            rest = Some(all);
         }
-        rest.unwrap_or_else(|| Self::plain(String::new(), Traits::default()))
+        Ok(rest.unwrap_or_else(|| Self::plain(String::new(), Traits::default())))
     }
 
     /// The length of the texts of all parts.

@@ -78,7 +78,7 @@ pub(super) fn plan_with_changes(
         }
     }
     let last = if changes_rows(&rest) {
-        plan_changing(&rest, &tables, params)?
+        plan_changing(&rest, &tables, params)?.showing_names()
     } else if rest.locks.is_empty() {
         let mut select = plan_query(&rest, &tables, params, &mut Vec::new(), Untyped::Gets(&[]))?;
         select.show_names();

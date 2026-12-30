@@ -3,7 +3,8 @@
 use super::super::error::{SqlError, code};
 use super::super::expr::check_text_len;
 use super::super::functions::Pure;
-use super::super::value::Value;
+use super::super::memory::size_of_values;
+use super::super::value::{Value, check_array_size};
 use super::{Options, Pattern, Place, with_pattern};
 
 /// Calls one of the functions with a text, a regular expression, and more.
@@ -74,28 +75,28 @@ pub(in super::super) fn call(function: Pure, args: &[Value]) -> Result<Value, Sq
                 None => Ok(Value::Null),
             },
             Pure::RegexMatches => {
-                let mut rows = Vec::new();
+                let mut rows = List::default();
                 while let Some(place) = places.next(pattern)? {
-                    rows.push(texts(pattern, place)?);
+                    rows.push(texts(pattern, place)?)?;
                     if !is_global {
                         break;
                     }
                 }
-                Value::array(rows)
+                Value::array(rows.items)
             }
             Pure::RegexSplit | Pure::RegexSplitRows => {
-                let mut parts = Vec::new();
+                let mut parts = List::default();
                 // Matches without a length don't count at the ends of the text and after another match.
                 let (mut last, mut start) = (0, 0);
                 while let Some((from, to)) = places.next(pattern)? {
                     if from < text.len() && to > last {
-                        parts.push(part((start, from)));
+                        parts.push(part((start, from)))?;
                         start = to;
                     }
                     last = to;
                 }
-                parts.push(part((start, text.len())));
-                Value::array(parts)
+                parts.push(part((start, text.len())))?;
+                Value::array(parts.items)
             }
             Pure::RegexSubstringOf => {
                 let Some(place) = places.next(pattern)? else {
@@ -199,6 +200,21 @@ fn read_options(function: Pure, letters: &str) -> Result<(Options, bool), SqlErr
         });
     }
     Ok((options, false))
+}
+
+/// The items of an array, which is refused before it takes too much memory.
+#[derive(Default)]
+struct List {
+    items: Vec<Value>,
+    size: usize,
+}
+
+impl List {
+    fn push(&mut self, item: Value) -> Result<(), SqlError> {
+        self.size += size_of_values(std::slice::from_ref(&item));
+        self.items.push(item);
+        check_array_size(self.size)
+    }
 }
 
 /// The matches in a text, one after the other.

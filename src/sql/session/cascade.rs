@@ -4,8 +4,8 @@ use super::*;
 use crate::shard::MAX_TRANSACTION;
 use crate::sql::catalog::Action;
 use crate::sql::expr::CompareOp;
-use crate::sql::plan::Change;
 use crate::sql::plan::default_value;
+use crate::sql::plan::{Change, MAX_CHANGED};
 use crate::sql::select::subquery::ValueSet;
 use std::collections::VecDeque;
 
@@ -33,6 +33,12 @@ struct AllGone {
     events: Events,
 }
 
+/// Rows of one table that foreign keys have changed at once, with what each was and has become, or `None` if it is gone.
+pub(super) struct Followed {
+    table: Arc<Table>,
+    rows: Vec<(Vec<Value>, Option<Vec<Value>>)>,
+}
+
 /// What has happened to rows that others may refer to.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Events {
@@ -41,10 +47,12 @@ pub(super) struct Events {
 }
 
 impl Events {
-    pub const ANY: Self = Self {
-        has_deleted: true,
-        has_moved: true,
-    };
+    pub fn and(self, other: Self) -> Self {
+        Self {
+            has_deleted: self.has_deleted || other.has_deleted,
+            has_moved: self.has_moved || other.has_moved,
+        }
+    }
 
     /// Whether no row can refer to these any more after what the foreign key does about it.
     pub fn are_followed(self, reference: &Reference) -> bool {
@@ -57,15 +65,18 @@ impl Events {
 impl Open {
     /// Changes the rows that refer to rows that are gone, as their foreign keys say, and those that refer to these.
     /// Then nothing may refer to any of them any more.
-    pub(super) fn follow(&mut self, db: &Database, gone: Gone) -> Result<(), SqlError> {
+    pub(super) fn follow(&mut self, db: &Database, gone: Vec<Gone>) -> Result<(), SqlError> {
         if let Some(parts) = &mut self.parts {
-            parts.gone.push(gone);
+            parts.gone.extend(gone);
             return Ok(());
         }
         let mut all = BTreeMap::<_, AllGone>::new();
-        let mut next = VecDeque::from([gone]);
+        let mut next = VecDeque::from(gone);
+        let mut count = 0;
         while let Some(gone) = next.pop_front() {
-            if self.writes.len() > MAX_TRANSACTION {
+            // If a primary key refers to its own table, two rows can go on swapping their keys without an end.
+            count += gone.keys.len();
+            if count > MAX_CHANGED || self.writes.len() > MAX_TRANSACTION {
                 return Err(ledger_error(Reject::TransactionTooLarge.into()));
             }
             self.act(db, &gone, &mut next)?;
@@ -75,8 +86,10 @@ impl Open {
                 events: Events::default(),
             });
             of_table.keys.extend(gone.keys);
-            of_table.events.has_deleted |= !gone.deleted.is_empty();
-            of_table.events.has_moved |= !gone.moved.is_empty();
+            of_table.events = of_table.events.and(Events {
+                has_deleted: !gone.deleted.is_empty(),
+                has_moved: !gone.moved.is_empty(),
+            });
         }
         for gone in all.into_values() {
             self.check_deleted(db, &gone.table, gone.keys, gone.events)?;
@@ -131,25 +144,72 @@ impl Open {
                     [_] => keys.len(),
                     _ => MAX_COMPARED,
                 };
+                // All of them before any is changed, because the new key of one can be the old key of another one.
+                let mut found = Vec::new();
                 for keys in keys.chunks(step) {
-                    let mut found = self.referring_rows(db, referrer, reference, keys)?;
-                    if found.is_empty() {
-                        self.forget_looked_at();
-                        continue;
+                    found.extend(self.referring_rows(db, referrer, reference, keys)?);
+                    if found.len() > MAX_CHANGED {
+                        return Err(ledger_error(Reject::TransactionTooLarge.into()));
                     }
-                    if !(is_deletion && action == Action::Cascade) {
-                        let new_keys = &gone.moved;
-                        self.set_references(
-                            db,
-                            &mut found,
-                            (referrer, reference),
-                            action,
-                            (table, new_keys),
-                        )?;
-                    }
-                    next.push_back(self.write_changes(referrer, found, vec![None])?);
+                }
+                if found.is_empty() {
+                    self.forget_looked_at();
+                    continue;
+                }
+                if !(is_deletion && action == Action::Cascade) {
+                    let new_keys = &gone.moved;
+                    let referrer = (referrer, reference);
+                    self.set_references(db, &mut found, referrer, action, (table, new_keys))?;
+                }
+                if self.has_savepoints() {
+                    let rows = found.iter().map(|row| (row.old.clone(), row.new.clone()));
+                    self.followed.push(Followed {
+                        table: referrer.clone(),
+                        rows: rows.collect(),
+                    });
+                }
+                next.push_back(self.write_changes(referrer, found, vec![None])?);
+            }
+        }
+        Ok(())
+    }
+
+    /// Does [`Self::check_now`] for the rows that a statement has changed, as they are after what foreign keys have done
+    /// since, and also for those that these have changed.
+    pub(super) fn check_followed(
+        &mut self,
+        db: &Database,
+        changed: Vec<(Arc<Table>, Vec<ChangedRow>)>,
+    ) -> Result<(), SqlError> {
+        let mut all = BTreeMap::<_, (Arc<Table>, BTreeMap<RowKey, ChangedRow>)>::new();
+        for (table, rows) in changed {
+            let rows = rows.into_iter().map(|row| (table.row_key(&row.1), row));
+            let rows: Vec<_> = rows.collect();
+            let of_table = all.entry(table.number);
+            let (_, known) = of_table.or_insert_with(|| (table, BTreeMap::new()));
+            known.extend(rows);
+        }
+        for Followed { table, rows } in std::mem::take(&mut self.followed) {
+            let of_table = all.entry(table.number);
+            let (table, known) = of_table.or_insert_with(|| (table, BTreeMap::new()));
+            // Two rows can have swapped their keys, so all old ones go first.
+            let rows = rows.into_iter().map(|(old, new)| {
+                let first = match known.remove(&table.row_key(&old)) {
+                    Some((first, _)) => first,
+                    None => Some(old),
+                };
+                (first, new)
+            });
+            let rows: Vec<_> = rows.collect();
+            for (first, new) in rows {
+                if let Some(new) = new {
+                    known.insert(table.row_key(&new), (first, new));
                 }
             }
+        }
+        for (table, rows) in all.into_values() {
+            let rows: Vec<_> = rows.into_values().collect();
+            self.check_now(db, &table, &rows)?;
         }
         Ok(())
     }

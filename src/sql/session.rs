@@ -37,9 +37,10 @@ use crate::actor::now;
 use crate::numbers::{StepNumber, TableNumber, Time};
 use crate::record::{Key, TABLES_SHARD};
 use crate::types::{
-    CommitReceipt, Error, Redefined, Reject, RowKey, Transaction, Version as TableVersion, Write,
+    CommitReceipt, Error, Redefined, Reject, RowKey, RowRange, Transaction,
+    Version as TableVersion, Write,
 };
-use cascade::{Events, Gone};
+use cascade::{Events, Followed, Gone};
 use deferred::Deferred;
 use new_tables::next_view;
 use unique::{not_unique, values_of};
@@ -104,6 +105,8 @@ struct Open {
     used_sequences: Vec<TableNumber>,
     /// While a statement with changes in its `WITH` runs.
     parts: Option<Parts>,
+    /// What foreign keys have changed since the last check, if there are savepoints.
+    followed: Vec<Followed>,
 }
 
 #[derive(Clone)]
@@ -319,6 +322,7 @@ impl Open {
             deferred: Deferred::default(),
             used_sequences: Vec::new(),
             parts: None,
+            followed: Vec::new(),
         }
     }
 
@@ -342,6 +346,7 @@ impl Open {
             deferred: self.deferred.clone(),
             used_sequences: self.used_sequences.clone(),
             parts: None,
+            followed: Vec::new(),
         }
     }
 
@@ -2244,7 +2249,7 @@ impl Open {
         }
         if table.is_new {
             if has_waiting {
-                self.deferred.note_deleted(table.number, deleted);
+                self.deferred.note_deleted(table.number, deleted, events);
             }
             // Nobody else can refer to it.
             self.writes.unreferenced.insert(table.number, Time::MAX);
@@ -2272,7 +2277,17 @@ impl Open {
                 let columns = (referrer, &*reference.columns);
                 let found = select::find_referrer(db, columns, (table, &keys), own)?;
                 if let Some(key) = found {
-                    return Err(match events.are_followed(reference) {
+                    let is_own = || {
+                        let wanted = table.key_of(key.iter());
+                        let all = RowRange::default();
+                        let rows = own.of(referrer, None, &all);
+                        let mut rows = rows.filter_map(|(_, row)| row.value.as_deref());
+                        rows.any(|row| {
+                            let row = referrer.decode_row(row);
+                            row.is_some_and(|row| Table::referred(reference, table, &row) == wanted)
+                        })
+                    };
+                    return Err(match events.are_followed(reference) && !is_own() {
                         // Somebody else has just made it.
                         true => row_changed(&describe_referred(table, key)),
                         false => still_referred(table, key, (&name, &constraint)),
@@ -2286,7 +2301,7 @@ impl Open {
             self.pin(looked_at);
         }
         if has_waiting {
-            self.deferred.note_deleted(table.number, deleted);
+            self.deferred.note_deleted(table.number, deleted, events);
             // The commit looks again, at a later time.
             return Ok(());
         }
@@ -2556,7 +2571,7 @@ impl Open {
         steps: Vec<Option<Step>>,
     ) -> Result<(), SqlError> {
         let gone = self.write_changes(table, found, steps)?;
-        self.follow(db, gone)
+        self.follow(db, vec![gone])
     }
 
     /// The same without looking for rows that refer to these.

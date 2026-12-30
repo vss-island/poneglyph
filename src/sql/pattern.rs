@@ -464,7 +464,7 @@ impl<'a> Parser<'a> {
         let mut branches = Vec::new();
         loop {
             let pieces = self.pieces()?;
-            let branch = Node::of_pieces(pieces);
+            let branch = Node::of_pieces(pieces)?;
             self.written += branch.size();
             if self.written > MAX_SIZE {
                 return Err(too_complex());
@@ -741,10 +741,13 @@ mod tests {
         let text: String = text.take(30_000).collect();
         let pattern = "[0-9a-f]*[0-7].{200}x|.";
         let args = [&*text, pattern].map(|text| Value::Text(text.into()));
-        let started = std::time::Instant::now();
+        let set = |p: &mut Pattern| {
+            p.work.max_time = std::time::Duration::from_millis(500);
+            Ok(())
+        };
+        with_pattern(pattern, Options::default(), set).unwrap();
         let e = call(Pure::RegexCount, &args).unwrap_err();
         assert_eq!(e.code, code::TOO_LARGE, "{e}");
-        assert!(started.elapsed().as_secs() < 30);
     }
 
     #[test]

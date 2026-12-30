@@ -114,6 +114,34 @@ pub(crate) enum Plan {
 }
 
 impl Plan {
+    /// Makes texts of what clients see as names in `RETURNING`, see [`Select::show_names`]. Other parts of a statement need
+    /// the numbers.
+    fn showing_names(mut self) -> Self {
+        let (returning, looks_up) = match &mut self {
+            Self::Insert(insert) => {
+                let insert = Arc::make_mut(insert);
+                (&mut insert.returning, &mut insert.looks_up)
+            }
+            Self::Change(change) => {
+                let change = Arc::make_mut(change);
+                (&mut change.returning, &mut change.looks_up)
+            }
+            _ => return self,
+        };
+        if let Some(returning) = returning {
+            let mut columns = returning.columns.iter();
+            *looks_up |= columns.any(|column| matches!(column.ty, Type::Named(_)));
+            let output = returning.output.drain(..).zip(&mut returning.columns);
+            let output = output.map(|(value, column)| {
+                let (value, ty) = shown((value, column.ty));
+                column.ty = ty;
+                value
+            });
+            returning.output = output.collect();
+        }
+        self
+    }
+
     /// The columns of the result, or `None` if there are no rows.
     pub fn columns(&self) -> Option<Vec<OutputColumn>> {
         match self {
@@ -390,7 +418,7 @@ pub(crate) fn plan(
         Sql::Query(query) => match &*query.body {
             _ if has_changes(query) => plan_with_changes(query, catalog, params),
             SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) => {
-                plan_changing(query, &Tables::new(catalog), params)
+                plan_changing(query, &Tables::new(catalog), params).map(Plan::showing_names)
             }
             _ if query.locks.is_empty() => {
                 let tables = Tables::new(catalog);
@@ -402,7 +430,7 @@ pub(crate) fn plan(
             _ => plan_for_update(query, catalog, params),
         },
         Sql::Insert(_) | Sql::Update(_) | Sql::Delete(_) => {
-            plan_write(sql, None, &Tables::new(catalog), params)
+            plan_write(sql, None, &Tables::new(catalog), params).map(Plan::showing_names)
         }
         Sql::CreateTable(create) => plan_create_table(create),
         Sql::CreateIndex(create) => plan_create_index(create),

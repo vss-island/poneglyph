@@ -636,3 +636,130 @@ SELECT * FROM numbered ORDER BY id
 ----
 1 1
 2 2
+
+# With savepoints, a statement is checked at once, with the rows as they are after all of it.
+
+query ?
+CREATE TABLE own (id int PRIMARY KEY, up int REFERENCES own ON UPDATE CASCADE)
+----
+
+query ?
+INSERT INTO own VALUES (1, NULL)
+----
+
+query ?
+BEGIN
+----
+
+query ?
+SAVEPOINT s
+----
+
+query ?
+UPDATE own SET id = 2, up = 1
+----
+
+query ?
+WITH new AS (INSERT INTO lists VALUES (20)), n AS (INSERT INTO numbered VALUES (20, 20), (21, 2)) DELETE FROM lists WHERE id = 20
+----
+
+query ?
+SAVEPOINT t
+----
+
+query ?
+SELECT * FROM own
+----
+2 2
+
+query ?
+COMMIT
+----
+
+query ?
+CREATE TABLE single (id int PRIMARY KEY, list int DEFAULT 2 UNIQUE REFERENCES lists ON DELETE SET DEFAULT)
+----
+
+query ?
+INSERT INTO single VALUES (1, 1), (2, 2)
+----
+
+query ?
+BEGIN
+----
+
+query ?
+SAVEPOINT s
+----
+
+query ?
+DELETE FROM numbered
+----
+
+query error (23505)
+DELETE FROM lists WHERE id = 1
+
+query ?
+ROLLBACK TO s
+----
+
+query ?
+COMMIT
+----
+
+# What one part of a statement leaves can go because of another part.
+
+query ?
+CREATE TABLE both_ways (id int PRIMARY KEY, a int REFERENCES own, b int REFERENCES single ON DELETE CASCADE)
+----
+
+query ?
+INSERT INTO both_ways VALUES (1, 2, 1)
+----
+
+query ?
+UPDATE own SET up = NULL
+----
+
+query ?
+WITH gone AS (DELETE FROM own) DELETE FROM single WHERE id = 1
+----
+
+query ?
+SELECT count(*) FROM both_ways
+----
+0
+
+# A row that comes after the deletion is a mistake of the transaction itself.
+
+query ?
+CREATE TABLE late (id int PRIMARY KEY, own int REFERENCES own ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED)
+----
+
+query ?
+INSERT INTO own VALUES (1)
+----
+
+query ?
+INSERT INTO late VALUES (1, 1)
+----
+
+query ?
+BEGIN
+----
+
+query ?
+DELETE FROM own WHERE id = 1
+----
+
+query ?
+INSERT INTO late VALUES (2, 1)
+----
+
+query error (23503)
+COMMIT
+
+query ?
+SELECT * FROM late
+----
+1 1

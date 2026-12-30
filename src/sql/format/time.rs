@@ -333,6 +333,7 @@ pub(super) fn format(of: &Value, mut pattern: &str) -> Result<String, SqlError> 
         }
         check_text_len(result.len())?;
     }
+    check_text_len(result.len())?;
     Ok(result)
 }
 

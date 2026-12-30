@@ -207,5 +207,5 @@ SELECT to_char(TIMESTAMP '2026-12-30 17:05:00', 'FMDay, DD Mon YYYY HH24:MI'); -
 
 Whether there is a match always takes a time in proportion to the text. What can't work that way is refused, which is mainly
 `\1` and `(?=…)` in a pattern. Functions that need the places of matches can take longer. They stop with an error (`54000`)
-after 3 seconds for one text, and shards never run them while they commit a change. Which part of the text matches follows the rules of Postgres. Classes such as `\w` and `[[:alpha:]]` have all of Unicode, and `\d` has only `0` to `9`, as in Postgres with the locale
+after at most 10 seconds for one text, and shards never run them while they commit a change. Which part of the text matches follows the rules of Postgres. Classes such as `\w` and `[[:alpha:]]` have all of Unicode, and `\d` has only `0` to `9`, as in Postgres with the locale
 C.UTF-8.

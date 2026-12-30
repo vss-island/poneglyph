@@ -12,7 +12,7 @@ use super::query::expand_wildcards;
 use super::subquery::plan_source;
 use super::{
     Change, Conflict, Derived, Insert, MAX_CHANGED, OnConflict, Order, OutputColumn, Returning,
-    Select, SortKey, Tables, blank_query, shown, unsupported_clause,
+    Select, SortKey, Tables, blank_query, unsupported_clause,
 };
 use crate::sql::bind::{Binder, Scope, Typed, name_of, split_name, wrong_number_of_values};
 use crate::sql::catalog::{Column, Default, Numbered, Relation, Table};
@@ -363,7 +363,7 @@ fn plan_returning(items: &[SelectItem], binder: &mut Binder) -> Result<Returning
     };
     let before = binder.subqueries.len();
     for (e, name) in expand_wildcards(items, binder)? {
-        let (expr, ty) = shown(binder.bind_output(&e)?);
+        let (expr, ty) = binder.bind_output(&e)?;
         returning.output.push(expr);
         returning.columns.push(OutputColumn { name, ty });
     }

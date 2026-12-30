@@ -6,6 +6,7 @@ mod time;
 pub(super) use number::Number;
 
 use super::error::{SqlError, code};
+use super::expr::check_text_len;
 use super::value::Value;
 
 /// Writes a moment, a time or a length of time.
@@ -21,7 +22,9 @@ pub(super) fn format_number(of: Number, pattern: &str) -> Result<Value, SqlError
     if pattern.is_empty() {
         return Ok(Value::Text(String::new()));
     }
-    number::format(of, pattern).map(Value::Text)
+    let result = number::format(of, pattern)?;
+    check_text_len(result.len())?;
+    Ok(Value::Text(result))
 }
 
 /// Reads one character that means itself, or several in quotes, from the start of a pattern. Returns the rest.

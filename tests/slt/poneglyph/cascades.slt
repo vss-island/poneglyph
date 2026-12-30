@@ -1,0 +1,45 @@
+# Postgres refuses these, because it checks primary keys row by row
+
+query ?
+CREATE TABLE p (a int, id int, PRIMARY KEY (a, id))
+----
+
+query ?
+CREATE TABLE c (id int PRIMARY KEY, a int, p int, FOREIGN KEY (a, p) REFERENCES p ON UPDATE CASCADE)
+----
+
+query ?
+INSERT INTO p SELECT 1, x FROM generate_series(1, 101) x
+----
+
+query ?
+INSERT INTO c SELECT x, 1, x FROM generate_series(1, 101) x
+----
+
+# Every row gets the key of another one, and those that refer to it follow once.
+
+query ?
+UPDATE p SET id = id % 101 + 1
+----
+
+query ?
+SELECT count(*) FROM c WHERE p <> id % 101 + 1
+----
+0
+
+# This would go on without an end.
+
+query ?
+CREATE TABLE own (id int PRIMARY KEY REFERENCES own ON UPDATE CASCADE)
+----
+
+query ?
+INSERT INTO own VALUES (1), (2)
+----
+
+query error (54000)
+UPDATE own SET id = 3 - id
+
+query ?
+UPDATE own SET id = id + 1 WHERE id = 2
+----

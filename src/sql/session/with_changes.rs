@@ -41,12 +41,9 @@ impl Session {
             if let Some((open, parts)) = open.and_then(|open| open.parts.take().map(|p| (open, p)))
                 && result.is_ok()
             {
-                let mut unchecked = parts.unchecked.iter();
                 let checked = block_in_place(|| {
-                    for gone in parts.gone {
-                        open.follow(&self.db, gone)?;
-                    }
-                    unchecked.try_for_each(|(table, rows)| open.check_now(&self.db, table, rows))
+                    open.follow(&self.db, parts.gone)?;
+                    open.check_followed(&self.db, parts.unchecked)
                 });
                 result = checked.and(result);
             }
@@ -109,7 +106,7 @@ impl Open {
         parts.is_some_and(|parts| parts.written.contains(key))
     }
 
-    /// Does the same as [`Self::check_now`], but after all parts of the statement.
+    /// Does the same as [`Self::check_followed`], but after all parts of the statement.
     pub(super) fn check_changed(
         &mut self,
         db: &Database,
@@ -120,6 +117,6 @@ impl Open {
             parts.unchecked.push((table.clone(), rows));
             return Ok(());
         }
-        self.check_now(db, table, &rows)
+        self.check_followed(db, vec![(table.clone(), rows)])
     }
 }

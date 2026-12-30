@@ -391,3 +391,23 @@ DROP TABLE b
 query ?
 DROP TABLE log
 ----
+
+# What clients see as a name stays a number within the statement.
+
+query ?
+CREATE TABLE named (id int PRIMARY KEY)
+----
+
+query ?
+INSERT INTO named VALUES (1)
+----
+
+query ?
+WITH a AS (UPDATE named SET id = 2 RETURNING 'named'::regclass AS name) SELECT name, pg_typeof(name) FROM a
+----
+named regclass
+
+query ?
+WITH a AS (SELECT 1) DELETE FROM named RETURNING 'named'::regclass
+----
+named
