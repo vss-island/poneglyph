@@ -18,8 +18,8 @@ cargo run --release -- /tmp/ledger     # serves the database in this folder
 psql -h 127.0.0.1                      # in another terminal
 ```
 
-> **Status:** it runs on one or several machines, with backups and with copies of the data on other machines. But there are
-> no passwords yet, and the format on disk may still change. Don't keep real money in it.
+> **Status:** it runs on one or several machines, with backups and with copies of the data on other machines. But the
+> format on disk may still change, so don't keep real money in it.
 
 ## What it guarantees
 
@@ -70,4 +70,4 @@ details, and says what is still missing.
   query that reads a whole table takes about as long in both if it is alone, but Poneglyph needs all CPUs for that.
 
   [All numbers](benchmarks.md) are from one machine with 4 CPUs, and repeated runs differed by up to about 30%. You can measure the payments on yours with `cargo bench`.
-- **Your clients are on other machines.** The server only accepts connections from its own machine until there are passwords.
+- **Some users may do less than others.** There are users and passwords, but no `GRANT`: everybody who can connect can do everything.

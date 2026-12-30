@@ -64,12 +64,13 @@ into the box to search this page.
 | Arrays | Partly | In queries and parameters, not as columns |
 | `LIKE`, `ILIKE`, `~`, `~*` | Yes | `SIMILAR TO` doesn't exist. See [Functions and operators](functions.md) |
 | `extract`, `date_trunc`, `substring`, `trim`, `round` and many more | Yes | See [Functions and operators](functions.md) |
-| `to_char`, `regexp_replace` | No | Do it in the application |
+| `to_char`, `regexp_replace` | Yes | See [Functions and operators](functions.md) |
 | Prepared statements of the protocol | Yes | The statements `PREPARE` and `EXECUTE` don't exist |
 | Cursors, `LISTEN`, `NOTIFY` | No | |
 | `EXPLAIN`, `ANALYZE`, `VACUUM` | No | There is nothing to vacuum |
 | `\d`, `\dt` and the system tables | Mostly | See [Queries](queries.md#system-tables) |
-| Users, passwords, `GRANT` | No | Clients can only connect from the server's machine |
+| `CREATE USER`, passwords, TLS | Yes | See [Passwords and encryption](../run/passwords.md) |
+| `GRANT`, `REVOKE`, row security | No | Every user can do everything |
 | `SET TIME ZONE` to another one than UTC | No | Convert times with `AT TIME ZONE`, or give one with its zone, such as `'2026-12-28 13:30:00+01'` |
 
 </div>

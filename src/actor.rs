@@ -904,10 +904,16 @@ impl<S: Storage> Shared<S> {
 
     /// Takes the turn, if the actor sleeps and nobody else has it.
     fn try_turn(&self) -> Option<Turn<'_>> {
+        self.try_turn_after(|| {})
+    }
+
+    /// The same. A test does something at the worst moment.
+    fn try_turn_after(&self, meanwhile: impl FnOnce()) -> Option<Turn<'_>> {
         let is_awake = || self.is_awake.load(Ordering::SeqCst);
         if is_awake() {
             return None;
         }
+        meanwhile();
         let turn = self.turn.try_lock().ok()?;
         // The actor can have been there in the meantime, for the last time even.
         (!is_awake() && turn.is_none()).then_some(turn)
@@ -1281,6 +1287,31 @@ mod tests {
     #[test]
     fn a_disk_that_fails_for_a_client_stops_the_shard_too() {
         fail_a_disk(true);
+    }
+
+    /// The end of a stopped shard's log can be known to another node already, so nobody may add to it.
+    #[test]
+    fn nobody_takes_a_turn_after_the_actor_has_stopped() {
+        let shared = Shared {
+            inside: RwLock::new(Inside::<File> {
+                shard: None,
+                is_clear: true,
+            }),
+            is_awake: AtomicBool::new(true),
+            turn: Mutex::new(None),
+            paused: Mutex::default(),
+        };
+        let turn = shared.wake().unwrap();
+        assert!(shared.try_turn().is_none());
+        shared.sleep(turn);
+        assert!(shared.try_turn().is_some());
+        // It wakes up and stops just after somebody has seen it asleep.
+        assert!(
+            shared
+                .try_turn_after(|| drop(shared.wake().unwrap()))
+                .is_none()
+        );
+        assert!(shared.try_turn().is_none());
     }
 
     /// The first to notice is a client who commits on its own thread, or the actor.

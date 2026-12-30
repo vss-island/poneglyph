@@ -46,4 +46,5 @@ assert_eq!(result.rows, [[Value::Int(9_50)], [Value::Int(15_50)]]);
 - **`run`** is for statements without parameters, and can have several of them. **`query`** runs one with parameters, and returns its
   rows and how many there are or were changed.
 - **`SqlError`** has the same [codes](sql/errors.md) that clients get, and `40001` asks for [the same loop](guides/transactions.md#the-rule).
-- **`poneglyph::serve`** lets clients of Postgres connect to the same database, while your program uses it.
+- **`poneglyph::serve`** lets clients of Postgres connect to the same database, while your program uses it. `serve_with` also has options for
+  TLS.

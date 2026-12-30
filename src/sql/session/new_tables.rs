@@ -42,10 +42,13 @@ impl Open {
         definition: Arc<[u8]>,
         needs: Vec<KnownTable>,
     ) -> Result<(), SqlError> {
-        let (Source::Table(name) | Source::Index(name) | Source::Sequence(name)) = &source else {
-            unreachable!("nothing else is made");
+        let name: Arc<str> = match &source {
+            Source::Table(name) | Source::Index(name) | Source::Sequence(name) => {
+                name.as_str().into()
+            }
+            Source::User(name) => user::entry_name(name),
+            _ => unreachable!("nothing else is made"),
         };
-        let name: Arc<str> = name.as_str().into();
         let catalog = self.own.catalog(db);
         let catalog = catalog.with(name.clone(), definition.clone(), next_view());
         let catalog = Arc::new(catalog.map_err(ledger_error)?);
@@ -91,6 +94,7 @@ impl Open {
             _ if definition.is_empty() => Source::Tables,
             Source::Table(_) => Source::Table(name.to_string()),
             Source::Sequence(_) => Source::Sequence(name.to_string()),
+            Source::User(_) => Source::User(user::name_in(&name).into()),
             _ => Source::Index(name.to_string()),
         };
         let mut needed = Vec::new();

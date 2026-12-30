@@ -10,7 +10,7 @@ use crate::sql::bind::{name_of, split_name};
 use crate::sql::error::{SqlError, code};
 
 /// Settings with their only value, except for those that just describe the client.
-const SETTINGS: [(&str, &str); 13] = [
+const SETTINGS: [(&str, &str); 14] = [
     ("client_encoding", "UTF8"),
     ("server_encoding", "UTF8"),
     ("datestyle", "ISO, MDY"),
@@ -22,6 +22,8 @@ const SETTINGS: [(&str, &str); 13] = [
     ("default_transaction_isolation", "read committed"),
     ("default_table_access_method", "heap"),
     ("max_identifier_length", "63"),
+    // psql asks before it makes a text of a new password.
+    ("password_encryption", "scram-sha-256"),
     ("server_version_num", "160000"),
     ("server_version", crate::sql::SERVER_VERSION),
 ];

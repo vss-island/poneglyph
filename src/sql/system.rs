@@ -244,6 +244,8 @@ pub(crate) struct System {
     constraints: BTreeMap<i64, Constraint>,
     /// The names of the tables that foreign keys refer to.
     referred: HashSet<String>,
+    /// The names of all users by their oids.
+    users: BTreeMap<i64, String>,
 }
 
 /// A row of `pg_class`.
@@ -312,6 +314,11 @@ impl Index {
 
 impl System {
     pub fn new(catalog: &Catalog) -> Self {
+        let others = catalog.users.others();
+        let mut users: BTreeMap<_, _> = others
+            .map(|(name, user)| (oid_of(user.number), name.to_string()))
+            .collect();
+        users.insert(OWNER, USER.into());
         let mut relations = BTreeMap::new();
         let mut constraints = BTreeMap::new();
         for table in TABLES.iter() {
@@ -392,6 +399,7 @@ impl System {
             relations,
             constraints,
             referred,
+            users,
         }
     }
 
@@ -500,18 +508,38 @@ impl System {
                 ("datcollate", text("C")),
                 ("datctype", text("C.UTF-8")),
             ])],
-            (_, "pg_roles") => vec![table.row([
-                ("oid", Value::Int(OWNER)),
-                ("rolname", text(USER)),
-                ("rolsuper", Value::Bool(true)),
-                ("rolinherit", Value::Bool(true)),
-                ("rolcreaterole", Value::Bool(false)),
-                ("rolcreatedb", Value::Bool(false)),
-                ("rolcanlogin", Value::Bool(true)),
-                ("rolreplication", Value::Bool(false)),
-                ("rolconnlimit", Value::Int(-1)),
-                ("rolbypassrls", Value::Bool(true)),
-            ])],
+            (_, "pg_roles") => {
+                let rows = self.users.iter().map(|(oid, name)| {
+                    table.row([
+                        ("oid", Value::Int(*oid)),
+                        ("rolname", text(name)),
+                        ("rolsuper", Value::Bool(true)),
+                        ("rolinherit", Value::Bool(true)),
+                        ("rolcreaterole", Value::Bool(true)),
+                        ("rolcreatedb", Value::Bool(false)),
+                        ("rolcanlogin", Value::Bool(true)),
+                        ("rolreplication", Value::Bool(false)),
+                        ("rolconnlimit", Value::Int(-1)),
+                        ("rolpassword", text("********")),
+                        ("rolbypassrls", Value::Bool(true)),
+                    ])
+                });
+                rows.collect()
+            }
+            (_, "pg_user") => {
+                let rows = self.users.iter().map(|(oid, name)| {
+                    table.row([
+                        ("usename", text(name)),
+                        ("usesysid", Value::Int(*oid)),
+                        ("usecreatedb", Value::Bool(false)),
+                        ("usesuper", Value::Bool(true)),
+                        ("userepl", Value::Bool(false)),
+                        ("usebypassrls", Value::Bool(true)),
+                        ("passwd", text("********")),
+                    ])
+                });
+                rows.collect()
+            }
             _ => Vec::new(),
         }
     }

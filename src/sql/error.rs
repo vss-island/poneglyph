@@ -59,11 +59,16 @@ pub(crate) mod code {
     pub const NO_PARAMETER: &str = "42P02";
     /// Also an index.
     pub const NO_SETTING: &str = "42704";
+    pub const RESERVED_NAME: &str = "42939";
     pub const NEEDED: &str = "2BP01";
     pub const PROTOCOL: &str = "08P01";
     pub const OUTCOME_UNKNOWN: &str = "08007";
     pub const OUT_OF_MEMORY: &str = "53200";
     pub const NOT_POSSIBLE_NOW: &str = "55000";
+    pub const IN_USE: &str = "55006";
+    /// The client may not connect.
+    pub const NOT_ALLOWED: &str = "28000";
+    pub const WRONG_PASSWORD: &str = "28P01";
     pub const TOO_LARGE: &str = "54000";
     pub const TOO_MANY_COLUMNS: &str = "54011";
     pub const TOO_COMPLEX: &str = "54001";

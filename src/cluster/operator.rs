@@ -202,7 +202,7 @@ impl Cluster {
                     )?;
                     continue;
                 }
-                if copies.len() == count.into() {
+                if copies.len() == usize::from(count) {
                     // Left over from an attempt that was interrupted.
                     for node in place.joining {
                         let change = Change::Leave {

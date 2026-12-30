@@ -66,8 +66,7 @@ Each machine needs the folder of the backup, or a copy.
 - **Restore it now and then**, to be sure that it works. That checks every byte, except for what comes
   after the time given with `--until`. Bringing a backup up to date doesn't check what is already in the
   folder, so also begin a new folder from time to time.
-- **It isn't encrypted**, and only the server's user can read it. Everybody who can connect can make one,
-  because there are no passwords yet.
+- **It isn't encrypted**, and only the server's user can read it. Every user of the database can make one.
 - **It needs all shards.** If one is away for more than 10 seconds, `BACKUP` fails and you have to run it
   again.
 - **It is about as large as the logs**, and isn't compressed. A new one can't replace parts of an old one, so a folder has one backup.

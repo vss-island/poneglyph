@@ -1,7 +1,8 @@
 # Connect your application
 
 Use the Postgres driver that you already have. The address is `127.0.0.1:5432`, and any name works for the user and the
-database. There is no password and no TLS yet, so your application has to run on the same machine as a server.
+database, without a password. That is only so for applications on the same machine. For others,
+[make a user with a password](../run/passwords.md) first.
 
 | Language | Client | State |
 | --- | --- | --- |

@@ -36,6 +36,7 @@ use crate::sql::catalog::{
 };
 use crate::sql::error::{SqlError, code};
 use crate::sql::sequence::NewSequence;
+use crate::sql::system::Known;
 use crate::sql::value::{Type, Value};
 
 /// How to change a table or an index. What that means for it is only worked out when the statement runs.
@@ -363,6 +364,8 @@ struct Draft<'a> {
     indexes: Vec<(String, TableIndex)>,
     /// The time of the statement.
     now: &'a Value,
+    /// Whoever runs it.
+    user: &'a Arc<str>,
     /// How many columns the table had before.
     old_columns: usize,
     /// The indexes of new `UNIQUE` constraints with their names and columns, and whether they have all rows.
@@ -589,7 +592,12 @@ impl Constraint {
 
 impl AlterPlan {
     /// Works out the new definitions, and what is left to do after that. `None` if there is no such table.
-    pub fn resolve(&self, catalog: &Catalog, now: &Value) -> Result<Option<Altered>, SqlError> {
+    pub fn resolve(
+        &self,
+        catalog: &Catalog,
+        now: &Value,
+        user: &Arc<str>,
+    ) -> Result<Option<Altered>, SqlError> {
         let (table, changes) = match self {
             Self::Table {
                 name,
@@ -612,7 +620,7 @@ impl AlterPlan {
                     }
                     return Err(SqlError::no_table(name));
                 };
-                let mut draft = Draft::new(catalog, table, now);
+                let mut draft = Draft::new(catalog, table, now, user);
                 draft.rename_index(name, to)?;
                 return draft.finish(table).map(Some);
             }
@@ -621,7 +629,7 @@ impl AlterPlan {
             let what = "altering a table from before rows had an order";
             return Err(SqlError::unsupported(what).hint("Copy the rows into a new table."));
         }
-        let mut draft = Draft::new(catalog, table, now);
+        let mut draft = Draft::new(catalog, table, now, user);
         for change in changes {
             draft.change(change)?;
         }
@@ -642,13 +650,14 @@ impl AlterPlan {
 }
 
 impl<'a> Draft<'a> {
-    fn new(catalog: &'a Catalog, table: &Arc<Table>, now: &'a Value) -> Self {
+    fn new(catalog: &'a Catalog, table: &Arc<Table>, now: &'a Value, user: &'a Arc<str>) -> Self {
         Self {
             catalog,
             old_columns: table.columns.len(),
             table: table.clone(),
             indexes: catalog.indexes_of(table),
             now,
+            user,
             uniques: Vec::new(),
             sequences: Vec::new(),
             unchecked: Vec::new(),
@@ -1099,7 +1108,9 @@ impl<'a> Draft<'a> {
             ..Table::clone(&self.table)
         };
         let mut value = default_value(&table, 0);
-        value.fill(&[], self.now);
+        // A default doesn't ask for anything else.
+        let user = |_| Known::User(self.user.clone());
+        value.fill_with(&[], self.now, Some(&user));
         column.check(value.eval(&|_| unreachable!("a default has no columns"))?)
     }
 

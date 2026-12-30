@@ -56,12 +56,13 @@ catalog (`src/sql/testing.rs`), so most of them need no database.
 | `tests/random_sql.rs` | Asks random questions in several ways that must agree, such as with and without a lookup by key |
 | `tests/postgres/` | Compares random queries, random changes of tables, and the answers in the scripts, with a real Postgres |
 | `tests/docs.rs` | Runs the SQL in the documentation, compares the answers with those on the page, and follows the links |
-| `tests/garbage.rs` | Sends broken SQL and broken messages |
+| `tests/garbage.rs` | Sends broken SQL and broken messages, also without the password |
+| `tests/passwords.rs` | Signs in, changes users and passwords, and tries to get in without one |
 | `tests/sql.rs`, `tests/database.rs`, `tests/command_line.rs` | Use the server, the library and the program like an application would |
 
 **End-to-end tests** in `tests/end_to_end/` start the program like a user and never touch the library. They follow the
 first steps in the README with `psql`, undo a mistake from a backup, move shards, lose nodes, and connect with three
-drivers of Python.
+drivers of Python, also with passwords and TLS.
 
 `cargo test` runs all of them except for `tests/postgres/` and `tests/end_to_end/`. These need a Postgres server, or
 `psql` and Python, and say at their top how to run them. CI does. Random tests always try the same cases, unless these are set:

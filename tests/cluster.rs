@@ -1200,6 +1200,70 @@ async fn nodes_number_their_rows_differently() {
     }
 }
 
+/// Users are the same on all nodes. If the node that knows them best is away, the others go by what they have heard.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_can_connect_to_all_nodes() {
+    let servers = Servers::start(3).await;
+    let sign_in = async |node: usize, user: &str, password: &str| {
+        let port = servers.ready(node).await.port();
+        let config = format!("host=127.0.0.1 port={port} user={user} password={password}");
+        let start = Instant::now();
+        let result = tokio_postgres::connect(&config, NoTls).await;
+        assert!(start.elapsed() < Duration::from_secs(20));
+        result.map(|(client, connection)| {
+            tokio::spawn(connection);
+            client
+        })
+    };
+    let refused = async |node: usize, user: &str, password: &str| {
+        let error = sign_in(node, user, password).await.err();
+        let code = error.as_ref().and_then(Error::code);
+        assert_eq!(code, Some(&SqlState::INVALID_PASSWORD), "{error:?}");
+    };
+    let one = servers.connect(0).await;
+    let sql = "CREATE TABLE notes (id int PRIMARY KEY, by text DEFAULT current_user);
+               INSERT INTO notes SELECT generate_series(1, 50);
+               CREATE USER ann PASSWORD 'a'";
+    text(&one, sql).await.unwrap();
+    for node in 0..3 {
+        refused(node, "ann", "b").await;
+        refused(node, "test", "a").await;
+        let client = sign_in(node, "ann", "a").await.unwrap();
+        // Also where the rows are on other nodes.
+        let sql = format!(
+            "INSERT INTO notes VALUES ({});
+             UPDATE notes SET by = by || current_user WHERE by = current_user;
+             SELECT by, count(*), min(current_user) FROM notes GROUP BY by ORDER BY by",
+            100 + node
+        );
+        let rows = format!("annann|{}|ann poneglyph|50|ann", node + 1);
+        assert_eq!(text(&client, &sql).await.unwrap(), rows);
+    }
+    let two = sign_in(1, "ann", "a").await.unwrap();
+    text(
+        &two,
+        "ALTER USER ann PASSWORD 'c'; CREATE USER bob PASSWORD 'b'",
+    )
+    .await
+    .unwrap();
+    for node in 0..3 {
+        refused(node, "ann", "a").await;
+        sign_in(node, "ann", "c").await.unwrap();
+        sign_in(node, "bob", "b").await.unwrap();
+    }
+    text(&one, "DROP USER bob").await.unwrap();
+    refused(2, "bob", "b").await;
+
+    servers.kill(0);
+    for node in [1, 2] {
+        sign_in(node, "ann", "c").await.unwrap();
+        refused(node, "ann", "a").await;
+    }
+    servers.launch(0, &[]);
+    sign_in(0, "ann", "c").await.unwrap();
+    refused(0, "bob", "b").await;
+}
+
 /// A node that hasn't heard that a table is gone mustn't use what it knows of it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_table_that_another_node_drops_is_gone() {
@@ -2215,7 +2279,7 @@ async fn a_lost_node_is_the_first_to_lose_its_copies() {
 async fn copies(servers: &Servers) -> Vec<Vec<usize>> {
     let places = servers.operate(|cluster| cluster.shards()).await.unwrap();
     let copies = places.into_iter().map(|place| {
-        assert_eq!(place.joining, []);
+        assert!(place.joining.is_empty(), "{:?}", place.joining);
         let copies = place.copies.unwrap_or_default();
         copies.iter().map(|node| usize::from(*node) - 1).collect()
     });
