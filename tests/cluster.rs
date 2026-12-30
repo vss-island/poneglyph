@@ -49,6 +49,8 @@ enum Wire {
     Cut,
     /// Nothing arrives, but the connection stays open. What was on its way may arrive later.
     Stalled,
+    /// Only so many bytes get through in a second.
+    Slow(u32),
 }
 
 /// Where a program listens, once it has said so.
@@ -84,7 +86,15 @@ async fn forward(
     mut wire: watch::Receiver<Wire>,
 ) {
     let mut bytes = vec![0; 16 << 10];
+    let mut free = Instant::now();
     while let Ok(n @ 1..) = from.read(&mut bytes).await {
+        let speed = *wire.borrow();
+        if let Wire::Slow(speed) = speed {
+            // It can sleep a bit too long each time.
+            let least = Instant::now() - Duration::from_millis(20);
+            free = free.max(least) + Duration::from_secs(1) * n as u32 / speed;
+            tokio::time::sleep_until(free.into()).await;
+        }
         if wire.wait_for(|w| *w != Wire::Stalled).await.is_err()
             || to.write_all(&bytes[..n]).await.is_err()
         {
@@ -2431,6 +2441,31 @@ async fn a_large_transaction_gets_to_all_copies() {
         servers.launch(lost, &[]);
         servers.ready(lost).await;
     }
+}
+
+/// At 100 Mbit/s, the frame takes longer than the copies wait for a sign of life of their leader.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_transaction_on_a_slow_network_keeps_the_leaders() {
+    let servers = Servers::start_with_copies(3, 3).await;
+    let client = servers.connect(0).await;
+    let sql = "CREATE TABLE notes (id uuid PRIMARY KEY, note text)";
+    text(&client, sql).await.unwrap();
+    let leaders = || {
+        let logs = (0..3).map(|node| fs::read_to_string(servers.log(node)).unwrap());
+        logs.map(|log| log.matches("this node leads").count())
+            .sum::<usize>()
+    };
+    let before = leaders();
+    for wire in servers.wires.values() {
+        wire.send_replace(Wire::Slow(12_500_000));
+    }
+    // All of them are in one shard, and it has to go to both others.
+    let sql = "INSERT INTO notes SELECT (lpad(to_hex(n), 28, '0') || '0002')::uuid, repeat('note ', 26) \
+        FROM generate_series(1, 130000) n";
+    text(&client, sql).await.unwrap();
+    assert_eq!(leaders(), before, "a copy took over");
+    let sql = "SELECT count(*) FROM notes";
+    assert_eq!(text(&client, sql).await.unwrap(), "130000");
 }
 
 /// It doesn't know yet that the others go on without it.

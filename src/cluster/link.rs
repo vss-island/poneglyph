@@ -5,12 +5,13 @@
 //! and the answers that clients wait for. The shards hear that those of the other node are away, and
 //! that they are back when there is a new connection.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::TcpListener as StdListener;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use futures::FutureExt;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, split};
 use tokio::net::{TcpListener, TcpStream};
@@ -460,7 +461,8 @@ async fn serve_operator(local: &Local, stream: impl AsyncRead + AsyncWrite) {
     let (outgoing, frames) = mpsc::unbounded_channel();
     let (mut input, output) = split(stream);
     let receive = async {
-        while let Ok(frame) = wire::read(&mut input).await {
+        let mut large = Vec::new();
+        while let Ok(frame) = wire::read_frame(&mut input, &mut large).await {
             let Frame::Request { id, shard, request } = frame else {
                 continue;
             };
@@ -495,8 +497,9 @@ async fn receive(
     input: impl AsyncRead + Unpin,
 ) -> io::Result<()> {
     let mut input = BufReader::with_capacity(64 << 10, input);
+    let mut large = Vec::new();
     loop {
-        match wire::read(&mut input).await? {
+        match wire::read_frame(&mut input, &mut large).await? {
             Frame::Ping(there) => {
                 let difference = there.abs_diff(now());
                 if difference > MAX_CLOCK_DIFFERENCE {
@@ -525,7 +528,7 @@ async fn receive(
                 local.mover.members_changed(shards.collect());
             }
             Frame::Given(shards) => local.mover.given(link, shards),
-            Frame::Copy { shard, message } => {
+            Frame::Copy { shard, message, .. } => {
                 let places = &local.places;
                 let result = places.message_from_copy(link, outgoing, shard, &message);
                 result.map_err(io::Error::other)?;
@@ -553,6 +556,8 @@ pub(super) async fn transmit(
     let mut ping = interval(PING);
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut bytes = Vec::new();
+    // Those that aren't urgent, in their order.
+    let mut waiting = VecDeque::new();
     let encode =
         |frame: &Frame, bytes: &mut Vec<u8>| match (wire::encode_frame(frame, bytes), frame) {
             // Only this client has a problem, so the connection stays.
@@ -563,19 +568,54 @@ pub(super) async fn transmit(
             }
             (result, _) => result,
         };
+    // Encodes what is urgent, and leaves the rest for later.
+    let sort = |frame: Frame, waiting: &mut VecDeque<Frame>, bytes: &mut Vec<u8>| match frame {
+        Frame::Copy {
+            is_urgent: true, ..
+        } => encode(&frame, bytes),
+        frame => {
+            waiting.push_back(frame);
+            Ok(())
+        }
+    };
     loop {
         tokio::select! {
             biased; // A ping must not wait for all the others.
             _ = ping.tick() => encode(&Frame::Ping(now()), &mut bytes)?,
-            frame = frames.recv() => match frame {
-                Some(frame) => encode(&frame, &mut bytes)?,
+            frame = frames.recv(), if waiting.is_empty() => match frame {
+                Some(frame) => sort(frame, &mut waiting, &mut bytes)?,
                 None => return Ok(()),
             },
+            () = std::future::ready(()), if !waiting.is_empty() => {}
         }
+        while let Ok(frame) = frames.try_recv() {
+            sort(frame, &mut waiting, &mut bytes)?;
+        }
+        let mut large = Vec::new();
         while bytes.len() < BATCH
-            && let Ok(frame) = frames.try_recv()
+            && let Some(frame) = waiting.pop_front()
         {
+            let start = bytes.len();
             encode(&frame, &mut bytes)?;
+            if bytes.len() - start > wire::PART {
+                large = bytes.split_off(start);
+                break;
+            }
+        }
+        if !large.is_empty() {
+            for (len, part) in wire::parts(&large) {
+                bytes.extend(len);
+                bytes.extend(part);
+                output.write_all(&bytes).await?;
+                output.flush().await?;
+                bytes.clear();
+                if ping.tick().now_or_never().is_some() {
+                    encode(&Frame::Ping(now()), &mut bytes)?;
+                }
+                while let Ok(frame) = frames.try_recv() {
+                    sort(frame, &mut waiting, &mut bytes)?;
+                }
+            }
         }
         output.write_all(&bytes).await?;
         output.flush().await?;
@@ -775,6 +815,44 @@ mod tests {
                 .conflict(3, &[(shard, Epoch::new(4)), (shard, Epoch::new(6))]),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn urgent_messages_overtake_large_ones_and_the_rest_keeps_its_order() {
+        let copy = |shard, len, is_urgent| Frame::Copy {
+            shard: ShardId(shard),
+            is_urgent,
+            message: vec![shard as u8; len],
+        };
+        let (outgoing, frames) = mpsc::unbounded_channel();
+        let (mut input, output) = tokio::io::duplex(1_000);
+        let sender = tokio::spawn(transmit(frames, output, |_, _| ()));
+        let large = 5 * wire::PART + 7;
+        outgoing.send(copy(1, large, false)).unwrap();
+        outgoing.send(copy(2, 10, false)).unwrap();
+        let mut parts = Vec::new();
+        let mut order = Vec::new();
+        let mut next = async || loop {
+            match wire::read_frame(&mut input, &mut parts).await.unwrap() {
+                Frame::Copy { shard, message, .. } => {
+                    assert!(message.iter().all(|byte| u16::from(*byte) == shard.0));
+                    break (shard.0, message.len());
+                }
+                Frame::Ping(_) => {}
+                other => panic!("{other:?}"),
+            }
+        };
+        // The large one is on its way before this comes.
+        tokio::task::yield_now().await;
+        outgoing.send(copy(3, 10, true)).unwrap();
+        outgoing.send(copy(4, 2 * wire::PART, false)).unwrap();
+        for _ in 0..4 {
+            order.push(next().await);
+        }
+        let expected = [(3, 10), (1, large), (2, 10), (4, 2 * wire::PART)];
+        assert_eq!(order, expected);
+        drop(outgoing);
+        sender.await.unwrap().unwrap();
     }
 
     #[test]

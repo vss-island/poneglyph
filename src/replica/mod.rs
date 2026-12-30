@@ -74,6 +74,13 @@ const MAX_MISSING: u64 = 64;
 /// confirmed. Raft has no such message.
 const LOST: &[u8] = b"lost";
 
+/// The context of a sign of life that may overtake everything else, and of the answer to it. Otherwise nobody would hear from
+/// a leader while a large transaction is on its way.
+///
+/// Raft also takes the answer to the usual ones as a sign that what was sent before them has arrived or is lost. So those
+/// keep their place, and an early one only says that the other copy is there.
+const EARLY: &[u8] = b"early";
+
 /// Opens the directory of the store again and again.
 pub(crate) type OpenDirectory = Arc<dyn Fn() -> io::Result<Box<dyn Directory>> + Send + Sync>;
 
@@ -211,6 +218,19 @@ impl Storage for Proposals {
     fn truncate(&mut self, _: u64) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
+}
+
+/// Whether a message to another copy should overtake those with frames. All of them may, but if others did, Raft would
+/// often think that something is lost and send it again.
+pub(crate) fn is_urgent(message: &Message) -> bool {
+    let kinds = [
+        MessageType::MsgRequestVote,
+        MessageType::MsgRequestVoteResponse,
+        MessageType::MsgRequestPreVote,
+        MessageType::MsgRequestPreVoteResponse,
+        MessageType::MsgAppendResponse,
+    ];
+    message.context == EARLY || kinds.contains(&message.get_msg_type())
 }
 
 fn list(nodes: &[u16]) -> String {
@@ -351,6 +371,21 @@ impl<S: Storage, T> Replica<S, T> {
                 _ => self.give_back(&message),
             };
         }
+        let is_early = message.context == EARLY;
+        if is_early && message.get_msg_type() == MessageType::MsgHeartbeatResponse {
+            let raft = &mut self.raft.raft;
+            if raft.state == StateRole::Leader
+                && raft.term == message.term
+                && let Some(progress) = raft.mut_prs().get_mut(message.from)
+            {
+                progress.recent_active = true;
+                return Ok(());
+            }
+            // Raft looks at the term.
+            if raft.term >= message.term {
+                return Ok(());
+            }
+        }
         let last = self.raft.raft.raft_log.last_index();
         let is_from_leader = message.get_msg_type() == MessageType::MsgHeartbeat
             && message.term >= self.raft.raft.term;
@@ -390,7 +425,7 @@ impl<S: Storage, T> Replica<S, T> {
         // It may be too old, or from somebody who isn't a copy. Then there is nothing to do.
         let leader = message.from;
         let _ = self.raft.step(message);
-        if is_from_leader && self.raft.store().lost().is_some() {
+        if is_from_leader && !is_early && self.raft.store().lost().is_some() {
             let message = self.lost_message(leader);
             self.lost.push(message);
         }
@@ -714,6 +749,15 @@ impl<S: Storage, T> Replica<S, T> {
     /// copies.
     pub fn run(&mut self, mut send: impl FnMut(Message)) -> Result<Vec<Event<T>>, StorageError> {
         let mut events = Vec::new();
+        let mut send = |message: Message| {
+            // Those with a context are there for reads, and not only now and then.
+            if message.get_msg_type() == MessageType::MsgHeartbeat && message.context.is_empty() {
+                let mut early = message.clone();
+                early.context = EARLY.into();
+                send(early);
+            }
+            send(message);
+        };
         self.lost.drain(..).for_each(&mut send);
         loop {
             if let Some(failure) = self.raft.store().take_failure() {

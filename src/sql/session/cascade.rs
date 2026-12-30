@@ -219,9 +219,11 @@ impl Open {
                     _ => MAX_COMPARED,
                 };
                 // All of them before any is changed, because the new key of one can be the old key of another one.
-                let mut found = Vec::new();
+                let (mut found, mut memory) = (Vec::new(), Vec::new());
                 for keys in keys.chunks(step) {
-                    found.extend(self.referring_rows(db, referrer, reference, keys)?);
+                    let (more, its_memory) = self.referring_rows(db, referrer, reference, keys)?;
+                    found.extend(more);
+                    memory.extend(its_memory);
                     if found.len() > MAX_CHANGED {
                         return Err(ledger_error(Reject::TransactionTooLarge.into()));
                     }
@@ -294,14 +296,14 @@ impl Open {
         self.pin(looked_at);
     }
 
-    /// The rows that refer to one of these keys.
+    /// The rows that refer to one of these keys, and their memory.
     fn referring_rows(
         &mut self,
         db: &Database,
         table: &Arc<Table>,
         reference: &Reference,
         keys: &[Vec<Value>],
-    ) -> Result<Vec<Found>, SqlError> {
+    ) -> Result<(Vec<Found>, Option<Reserved>), SqlError> {
         let column = |index: &usize| Box::new(Expr::Column(*index));
         let filter = match &*reference.columns {
             [index] => {
@@ -316,8 +318,9 @@ impl Open {
             }
         };
         let change = Change::deletion(table, filter);
-        let (found, _) = change::find(db, &change, &[], &self.started_at, &self.own)?;
-        Ok(found)
+        let own = &self.own;
+        let (found, _, memory) = change::find(db, &change, &[], &self.started_at, own)?;
+        Ok((found, memory))
     }
 
     /// Gives rows that refer to a key that is gone another one, or none.

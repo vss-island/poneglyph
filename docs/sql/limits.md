@@ -27,8 +27,9 @@ The number of shards is fixed when a database is created.
 - **A search without a condition on the first columns of the primary key or an index looks at every row.** It takes turns with
   transactions, and slows them down meanwhile. The whole result is built in memory.
 - **While a large transaction commits, others wait** if they need the same shards: up to 50 ms for 100,000 rows and 140 ms for 250,000, on
-  a machine with 4 CPUs. If a shard has copies, a transaction of many MiB can take so long on a network with less than 1 Gbit/s that
-  the copies choose a new leader meanwhile. Then the shard isn't available for a second or two, so write less at a time there.
+  a machine with 4 CPUs. If a shard has copies, others also wait until most of them have the transaction. At 100 Mbit/s, that is
+  2 seconds for 24 MiB. On a much slower network, the copies can choose a new leader meanwhile, and the transaction may never go
+  through. So write less at a time there.
 - **A transaction across shards can need two disk syncs,** one after another, before the caller gets its answer. It needs one if all
   shards are on one node, have no copies and aren't busy. Within a shard it always needs one.
 - **Changes of the same row across shards take turns,** unless they [only add to it](../guides/design-tables.md#keep-busy-rows-cheap).

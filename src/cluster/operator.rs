@@ -418,8 +418,10 @@ impl Cluster {
         let id = 0;
         let _ = outgoing.send(Frame::Request { id, shard, request });
         let answer = async {
+            let mut large = Vec::new();
             loop {
-                if let Frame::Response { response, .. } = wire::read(&mut input).await? {
+                let frame = wire::read_frame(&mut input, &mut large).await?;
+                if let Frame::Response { response, .. } = frame {
                     return Ok(response);
                 }
             }

@@ -25,6 +25,12 @@ pub(crate) const MAX_PAYLOAD: usize = if cfg!(test) { 1 << 20 } else { 32 << 20 
 /// How long a frame with several records gets at most.
 pub(crate) const USUAL_PAYLOAD: usize = if cfg!(test) { 64 << 10 } else { 1 << 20 };
 
+/// Follows the records in a frame that is longer than [`USUAL_PAYLOAD`]. Older versions take such a frame for a torn one, and
+/// would cut it off if so many zeros were at its end that what is before them could be a frame that they know.
+const LARGE_END: u8 = 1;
+
+const MAX_FRAME: u64 = (FRAME_HEADER_LEN + MAX_PAYLOAD) as u64;
+
 const UNKNOWN_RECORD: &str = "it holds a record that this version doesn't know. If the database has the \
     built-in accounts and transfers of older versions, only those can read it. Nothing in it was changed";
 
@@ -283,8 +289,12 @@ impl Chain {
             })?;
             position.next_lsn = lsn.after(1);
         }
-        if !payload.is_empty() {
-            return Err(corrupt("it has extra bytes".into()));
+        let is_large = header.payload_len > USUAL_PAYLOAD;
+        let end: &[u8] = if is_large { &[LARGE_END] } else { &[] };
+        if payload != end {
+            return Err(corrupt(
+                "it has other bytes at its end than it should".into(),
+            ));
         }
         self.position = LogPosition {
             offset: offset + frame.len() as u64,
@@ -304,6 +314,28 @@ impl Chain {
         let mut hasher = self.begin_crc(frame);
         hasher.update(&frame[FRAME_HEADER_LEN..]);
         hasher.finalize()
+    }
+
+    /// The header of the frame of this shard that starts at this byte, if there is one and it is intact.
+    ///
+    /// The rows of a client can have many places that look like a header, and each can claim to have a lot behind it. So
+    /// this doesn't go through all of that each time. `sums` must be the same for all places in `bytes`.
+    fn intact_frame<'a>(
+        &self,
+        bytes: &'a [u8],
+        start: usize,
+        sums: &mut Option<Sums<'a>>,
+    ) -> Option<FrameHeader> {
+        let rest = &bytes[start..];
+        if rest.len() < FRAME_HEADER_LEN {
+            return None;
+        }
+        let header = FrameHeader::parse(rest).filter(|header| header.shard == self.shard)?;
+        let frame = rest.get(..FRAME_HEADER_LEN + header.payload_len)?;
+        let sums = sums.get_or_insert_with(|| Sums::new(bytes));
+        let mut hasher = self.begin_crc(frame);
+        hasher.combine(&sums.of(start + FRAME_HEADER_LEN..start + frame.len()));
+        (hasher.finalize() == header.crc).then_some(header)
     }
 
     /// What comes before the payload.
@@ -509,24 +541,36 @@ impl<S: Storage> Log<S> {
     /// Looks for frames from a byte on, where one may start anywhere. Returns the last one, and where it
     /// ends.
     fn last_intact_frame(&self, from: u64, len: u64) -> io::Result<Option<(FrameHeader, u64)>> {
-        let (mut last, mut frame, mut window) = (None, Vec::new(), Vec::new());
-        let mut offset = from;
+        let (mut last, mut offset) = (None, from);
         while offset + (FRAME_HEADER_LEN as u64) <= len {
-            if let Some(header) = self.read_frame(offset, len, &mut frame)?
-                && header.shard == self.chain.shard
-            {
-                offset += frame.len() as u64;
-                last = Some((header, offset));
-                continue;
+            // Every frame that begins in the first half is there as a whole.
+            let mut bytes = vec![0; (len - offset).min(2 * MAX_FRAME) as usize];
+            self.storage.read_exact_at(offset, &mut bytes)?;
+            let is_rest = offset + bytes.len() as u64 == len;
+            let until = if is_rest {
+                bytes.len()
+            } else {
+                MAX_FRAME as usize
+            };
+            let mut sums = None;
+            let mut at = 0;
+            while at < until {
+                if let Some(header) = self.chain.intact_frame(&bytes, at, &mut sums) {
+                    at += FRAME_HEADER_LEN + header.payload_len;
+                    last = Some((header, offset + at as u64));
+                    continue;
+                }
+                at += 1;
+                let mut places = bytes[at..].windows(FRAME_MAGIC.len());
+                let next = places.position(|bytes| bytes == FRAME_MAGIC);
+                at = match next {
+                    Some(next) => at + next,
+                    None if is_rest => return Ok(last),
+                    // The last bytes may be the beginning of one.
+                    None => bytes.len() - (FRAME_MAGIC.len() - 1),
+                };
             }
-            offset += 1;
-            window.resize((len - offset).min(1 << 16) as usize, 0);
-            self.storage.read_exact_at(offset, &mut window)?;
-            let mut places = window.windows(FRAME_MAGIC.len());
-            let next = places.position(|bytes| bytes == FRAME_MAGIC);
-            // The last bytes may be the beginning of one.
-            offset +=
-                next.unwrap_or(window.len().saturating_sub(FRAME_MAGIC.len() - 1).max(1)) as u64;
+            offset += at as u64;
         }
         Ok(last)
     }
@@ -578,7 +622,6 @@ impl<S: Storage> Log<S> {
     /// last one. In that case it had been synced, so cutting it would lose real history. `end` is where the zeros at the
     /// end of the file begin.
     fn drop_torn_frame(&mut self, offset: u64, end: u64, len: u64) -> Result<(), StorageError> {
-        const MAX_FRAME: u64 = (FRAME_HEADER_LEN + MAX_PAYLOAD) as u64;
         let corrupt = || StorageError::Corrupt(format!("the frame at byte {offset} is damaged"));
         if end.saturating_sub(offset) > MAX_FRAME || len - end.max(offset) > RESERVE + MAX_FRAME {
             return Err(corrupt());
@@ -587,24 +630,11 @@ impl<S: Storage> Log<S> {
         self.storage.read_exact_at(offset, &mut tail)?;
         let mut sums = None;
         for start in 1..tail.len() {
-            let rest = &tail[start..];
-            if rest.len() < FRAME_HEADER_LEN {
-                break;
-            }
-            if let Some(header) = FrameHeader::parse(rest)
-                && let Some(frame) = rest.get(..FRAME_HEADER_LEN + header.payload_len)
-                && header.shard == self.chain.shard
+            if let Some(header) = self.chain.intact_frame(&tail, start, &mut sums)
                 && header.first_lsn > self.chain.position.next_lsn
                 && header.count > 0
             {
-                // The rows of a client can have many places that look like a header.
-                let sums = sums.get_or_insert_with(|| Sums::new(&tail));
-                let payload = start + FRAME_HEADER_LEN..start + frame.len();
-                let mut hasher = self.chain.begin_crc(frame);
-                hasher.combine(&sums.of(payload));
-                if hasher.finalize() == header.crc {
-                    return Err(corrupt());
-                }
+                return Err(corrupt());
             }
         }
         self.storage.truncate(offset)?;
@@ -826,7 +856,7 @@ impl<S: Storage> Log<S> {
             let before = frame.len();
             entry.encode(&mut frame);
             let limit = if count == 0 {
-                MAX_PAYLOAD
+                MAX_PAYLOAD - 1 // For `LARGE_END`.
             } else {
                 USUAL_PAYLOAD
             };
@@ -837,6 +867,9 @@ impl<S: Storage> Log<S> {
             count += 1;
         }
         assert!(count > 0, "a record is larger than a frame");
+        if frame.len() - FRAME_HEADER_LEN > USUAL_PAYLOAD {
+            frame.push(LARGE_END);
+        }
         let payload_len = (frame.len() - FRAME_HEADER_LEN) as u32;
         frame[0..4].copy_from_slice(&FRAME_MAGIC);
         frame[4..8].copy_from_slice(&payload_len.to_le_bytes());
@@ -1009,13 +1042,8 @@ mod tests {
         }
     }
 
-    /// A torn frame full of what looks like the headers of large frames must not take long.
-    #[test]
-    fn a_torn_frame_with_many_false_headers_opens_quickly() {
-        let (bytes, ends) = sample();
-        let end = ends[3];
-        let mut torn = bytes[..end].to_vec();
-        torn.resize(end + FRAME_HEADER_LEN + MAX_PAYLOAD, 0);
+    /// This many bytes of what looks like the headers of large frames.
+    fn false_headers(len: usize) -> Vec<u8> {
         let mut header = [0; FRAME_HEADER_LEN];
         header[..4].copy_from_slice(&FRAME_MAGIC);
         header[4..8].copy_from_slice(&(MAX_PAYLOAD as u32 / 2).to_le_bytes());
@@ -1023,14 +1051,68 @@ mod tests {
         header[24..28].copy_from_slice(&1_u32.to_le_bytes());
         header[32..34].copy_from_slice(&ID.shard.0.to_le_bytes());
         header[36..].copy_from_slice(&[1; 4]);
-        for place in torn[end + 1..].as_chunks_mut::<FRAME_HEADER_LEN>().0 {
-            *place = header;
-        }
+        header.into_iter().cycle().take(len).collect()
+    }
+
+    /// A torn frame full of false headers must not take long.
+    #[test]
+    fn a_torn_frame_with_many_false_headers_opens_quickly() {
+        let (bytes, ends) = sample();
+        let end = ends[3];
+        let mut torn = bytes[..end].to_vec();
+        torn.push(0);
+        torn.extend(false_headers(FRAME_HEADER_LEN + MAX_PAYLOAD - 1));
         let started = std::time::Instant::now();
         let (seen, disk) = open(torn).unwrap();
         assert_eq!((seen.len(), disk.bytes().len()), (3, end));
         let took = started.elapsed();
         assert!(took.as_secs() < 10, "{took:?}");
+    }
+
+    /// The same for a damaged log that is longer than what the search looks at in one go.
+    #[test]
+    fn the_last_frame_is_found_behind_many_false_headers() {
+        let (bytes, ends) = sample();
+        let (first, last) = (ends[2], ends[3]);
+        for more in [0, 1, 2, 3, 4, 39, 40, 41, MAX_FRAME as usize] {
+            let mut damaged = bytes[..first].to_vec();
+            damaged.push(0);
+            damaged.extend(false_headers(MAX_FRAME as usize));
+            damaged.resize(first + 2 * MAX_FRAME as usize - more, 0);
+            damaged.extend(&bytes[first..last]);
+            let end = damaged.len() as u64;
+            damaged.extend([7; 3]);
+            let started = std::time::Instant::now();
+            let damage = Log::find_damage(MemDisk::with_bytes(damaged), &ID).unwrap();
+            let damage = damage.unwrap();
+            assert_eq!(damage.offset, first as u64);
+            assert_eq!(damage.last.map(|frame| frame.end), Some(end), "{more}");
+            let took = started.elapsed();
+            assert!(took.as_secs() < 10, "{took:?}");
+        }
+    }
+
+    /// Older versions cut off what is no longer than [`USUAL_PAYLOAD`] without the zeros at its end.
+    #[test]
+    fn a_large_frame_does_not_look_torn_to_older_versions() {
+        for len in [USUAL_PAYLOAD - 100, USUAL_PAYLOAD, 3 * USUAL_PAYLOAD] {
+            for more in 0..100 {
+                let mut disk = MemDisk::default();
+                Log::create(&mut disk, &ID).unwrap();
+                let mut log = Log::open(disk.clone(), &ID, None, &mut ignore).unwrap();
+                let writes = vec![insert_row(vec![0; len + more])];
+                let (at, record) = (Time::new(3), Record::Applied { writes });
+                let entries = [Entry { at, record }];
+                log.append(&entries).unwrap();
+                let bytes = disk.bytes();
+                let data = log.end_of_data(bytes.len() as u64).unwrap() as usize;
+                let header = FrameHeader::parse(&bytes[FILE_HEADER_LEN..]).unwrap();
+                if header.payload_len > USUAL_PAYLOAD {
+                    assert!(data - FILE_HEADER_LEN > FRAME_HEADER_LEN + USUAL_PAYLOAD);
+                }
+                assert_eq!(open(bytes).unwrap().0, entries);
+            }
+        }
     }
 
     #[test]
