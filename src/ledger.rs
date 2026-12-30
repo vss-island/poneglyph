@@ -7,7 +7,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
@@ -26,6 +26,7 @@ use crate::record::{Copies, TABLES_SHARD};
 use crate::replica::{Files, Members, OpenDirectory, Remedy, Replica, Settings, Vote, VoteFile};
 use crate::shard::{Scope, Shard, recover_all};
 use crate::sql::error::SqlError;
+use crate::sql::interrupt;
 use crate::sql::select::{PartResult, Running, Scan};
 use crate::state::{State, Table};
 use crate::storage::{Directory, FsDirectory, StorageError, StoredFile, sync_dir};
@@ -436,7 +437,8 @@ impl Ledger {
         self.places().look_at(shard, scope, read)
     }
 
-    /// Asks each of these shards at the same time. The answers come in any order.
+    /// Asks each of these shards at the same time. The answers come in any order. If this is for a statement that has to
+    /// end, it stops waiting, and then the error says nothing.
     pub(crate) fn ask_each<Q: Ask>(
         &self,
         questions: impl IntoIterator<Item = (ShardId, Q)>,
@@ -474,7 +476,8 @@ impl Ledger {
     /// Waits until all transactions have ended that hold something on any shard now.
     pub(crate) fn wait_for_holds(&self) -> Result<(), Error> {
         let shards = self.shard_count().shards();
-        self.ask_each(shards.map(|shard| (shard, HoldsHaveEnded)))?;
+        let questions = shards.map(|shard| (shard, HoldsHaveEnded));
+        self.ask_each(questions)?;
         Ok(())
     }
 
@@ -502,6 +505,8 @@ impl Ledger {
     pub(crate) fn latest_known_clock(&self) -> Result<Time, Error> {
         let (clocks, stopped) = self.collect_known(self.shard_count().shards(), None, self.clock());
         match (clocks.into_values().max(), stopped.first()) {
+            // Those that are missing may not have stopped if the statement has to end.
+            (_, Some(shard)) if interrupt::check().is_err() => Err(self.unavailable(*shard)),
             (None, Some(shard)) => Err(self.unavailable(*shard)),
             (latest, _) => Ok(latest.unwrap_or(Time::ZERO)),
         }
@@ -614,13 +619,22 @@ impl Ledger {
     }
 }
 
-/// What arrives until the channel is closed or `deadline` is over.
+/// What arrives until the channel is closed, `deadline` is over, or the statement that asks has to end.
 fn until<T>(replies: &Receiver<T>, deadline: Option<Instant>) -> impl Iterator<Item = T> {
-    std::iter::from_fn(move || match deadline {
-        None => replies.recv().ok(),
-        Some(deadline) => {
-            let left = deadline.saturating_duration_since(Instant::now());
-            replies.recv_timeout(left).ok()
+    /// How long to wait before looking whether it has to.
+    const STEP: Duration = Duration::from_millis(10);
+    std::iter::from_fn(move || {
+        loop {
+            let left = deadline.map(|end| end.saturating_duration_since(Instant::now()));
+            match replies.recv_timeout(left.map_or(STEP, |left| left.min(STEP))) {
+                Ok(reply) => return Some(reply),
+                Err(RecvTimeoutError::Disconnected) => return None,
+                Err(RecvTimeoutError::Timeout) => {
+                    if interrupt::check().is_err() || left.is_some_and(|left| left <= STEP) {
+                        return None;
+                    }
+                }
+            }
         }
     })
 }

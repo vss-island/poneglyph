@@ -5,6 +5,7 @@
 //! goes out, and no function looks at a row more than a few times.
 
 use crate::sql::functions::{shifted, time_out_of_range};
+use crate::sql::interrupt::Steps;
 use crate::sql::interval::{self, Interval};
 use crate::sql::value::MICROS_PER_DAY;
 use std::collections::{VecDeque, btree_map};
@@ -136,10 +137,12 @@ impl<'a> Sorted<'a> {
         };
         // This is the same for every row.
         let frame = Distances::of(&call.window.frame, first)?;
+        let mut steps = Steps::new();
         for range in &self.partitions {
             let places = &self.places[range.clone()];
             let partition = Partition::new(self.rows, places, self.order);
             partition.compute(call, &frame, |place, value| {
+                steps.next()?;
                 memory.grow(size(&value) - least)?;
                 results[places[place]] = value;
                 Ok(())

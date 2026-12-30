@@ -38,7 +38,7 @@ use crate::sql::comments::Part;
 use crate::sql::enums::Types;
 use crate::sql::error::{SqlError, code};
 use crate::sql::sequence::{NewSequence, Sequence};
-use crate::sql::system::Known;
+use crate::sql::system::{CatalogFunction, Known};
 use crate::sql::user::no_user;
 use crate::sql::value::{Type, Value};
 use crate::sql::view::View;
@@ -362,6 +362,9 @@ fn plan_change(operation: &Operation, types: &Types) -> Result<TableChange, SqlE
     })
 }
 
+/// Says what a function in a default needs to know about whoever runs the statement.
+type Know<'a> = &'a dyn Fn(CatalogFunction) -> Known;
+
 /// A table on its way to a new definition.
 struct Draft<'a> {
     catalog: &'a Catalog,
@@ -371,8 +374,7 @@ struct Draft<'a> {
     indexes: Vec<(String, TableIndex)>,
     /// The time of the statement.
     now: &'a Value,
-    /// Whoever runs it.
-    user: &'a Arc<str>,
+    know: Know<'a>,
     /// How many columns the table had before.
     old_columns: usize,
     /// The new indexes that keep values apart, with their names.
@@ -625,7 +627,7 @@ impl AlterPlan {
         &self,
         catalog: &Catalog,
         now: &Value,
-        user: &Arc<str>,
+        know: Know,
     ) -> Result<Option<Altered>, SqlError> {
         let (table, changes) = match self {
             Self::Table {
@@ -684,7 +686,7 @@ impl AlterPlan {
                     }
                     return Err(SqlError::no_table(name));
                 };
-                let mut draft = Draft::new(catalog, table, now, user);
+                let mut draft = Draft::new(catalog, table, now, know);
                 draft.rename_index(name, to)?;
                 return draft.finish(table).map(Some);
             }
@@ -693,7 +695,7 @@ impl AlterPlan {
             let what = "altering a table from before rows had an order";
             return Err(SqlError::unsupported(what).hint("Copy the rows into a new table."));
         }
-        let mut draft = Draft::new(catalog, table, now, user);
+        let mut draft = Draft::new(catalog, table, now, know);
         for change in changes {
             draft.change(change)?;
         }
@@ -791,14 +793,14 @@ fn rename_in_views(
 }
 
 impl<'a> Draft<'a> {
-    fn new(catalog: &'a Catalog, table: &Arc<Table>, now: &'a Value, user: &'a Arc<str>) -> Self {
+    fn new(catalog: &'a Catalog, table: &Arc<Table>, now: &'a Value, know: Know<'a>) -> Self {
         Self {
             catalog,
             old_columns: table.columns.len(),
             table: table.clone(),
             indexes: catalog.indexes_of(table),
             now,
-            user,
+            know,
             uniques: Vec::new(),
             sequences: Vec::new(),
             unchecked: Vec::new(),
@@ -1341,9 +1343,7 @@ impl<'a> Draft<'a> {
             ..Table::clone(&self.table)
         };
         let mut value = default_value(&table, 0);
-        // A default doesn't ask for anything else.
-        let user = |_| Known::User(self.user.clone());
-        value.fill_with(&[], self.now, Some(&user));
+        value.fill_with(&[], self.now, Some(self.know));
         column.check(value.eval(&|_| unreachable!("a default has no columns"))?)
     }
 

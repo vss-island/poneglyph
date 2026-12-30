@@ -693,7 +693,8 @@ pub(super) fn plan_default(
                 value => Default::Constant(value),
             },
             None => {
-                let looks_up = |e: &Expr| matches!(e, Expr::Catalog(f, ..) if *f != CatalogFunction::CurrentUser);
+                use CatalogFunction::{CurrentUser, SetSetting, Setting};
+                let looks_up = |e: &Expr| matches!(e, Expr::Catalog(f, ..) if !matches!(f, CurrentUser | Setting | SetSetting));
                 if expr.has(looks_up)
                     || !around.is_empty()
                     || expr.has(|e| matches!(e, Expr::Param(_)))
