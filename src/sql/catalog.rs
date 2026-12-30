@@ -524,6 +524,13 @@ impl Relation {
 }
 
 impl Table {
+    /// The sequence that a column gets its numbers from. A `serial` column that has lost its default keeps its sequence,
+    /// and can get another one as an identity column. Then the newest counts.
+    pub fn sequence_of(&self, column: usize) -> Option<&Arc<Sequence>> {
+        let of_column = self.sequences.iter().filter(|s| s.column == column);
+        of_column.max_by_key(|sequence| sequence.number)
+    }
+
     pub fn column(&self, name: &str) -> Option<usize> {
         let mut columns = self.visible_columns();
         Some(columns.find(|(_, c)| c.name == name)?.0)

@@ -450,7 +450,7 @@ pub(super) fn default_value(table: &Table, index: usize) -> Expr {
         Some(Default::UuidV7) => Expr::Call(Function::UuidV7, Vec::new()),
         Some(Default::UuidV4) => Expr::Call(Function::UuidV4, Vec::new()),
         Some(Default::Number(_)) => {
-            let sequence = table.sequences.iter().find(|s| s.column == index);
+            let sequence = table.sequence_of(index);
             let oid = sequence.map_or(Value::Null, |sequence| Value::Int(sequence.oid()));
             let args = vec![Expr::Const(oid)];
             Expr::Catalog(CatalogFunction::NextNumber, args, Known::default())

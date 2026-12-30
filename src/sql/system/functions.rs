@@ -267,7 +267,7 @@ impl System {
             SqlError::new(code::NO_COLUMN, message)
         })?;
         Ok(match self.relations.get(&oid) {
-            Some(Listed::Table(table)) => table.sequences.iter().find(|s| s.column == index),
+            Some(Listed::Table(table)) => table.sequence_of(index),
             _ => None,
         })
     }

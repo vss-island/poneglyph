@@ -532,7 +532,7 @@ impl System {
                     ("is_identity", text("NO")),
                     ("identity_cycle", text("NO")),
                 ]);
-                let sequence = listed.sequences.iter().find(|s| s.column == index);
+                let sequence = listed.sequence_of(index);
                 if let (Some(kind), Some(sequence)) = (column.identity(), sequence) {
                     let (min, max) = sequence.options.bounds(sequence.ty);
                     let (start, increment) = (sequence.options.start, sequence.options.increment);
@@ -859,7 +859,8 @@ impl System {
         let mut rows = Vec::new();
         for (oid, listed) in self.tables() {
             for sequence in &listed.sequences {
-                let is_identity = listed.columns[sequence.column].identity().is_some();
+                let is_identity = listed.columns[sequence.column].identity().is_some()
+                    && listed.sequence_of(sequence.column) == Some(sequence);
                 rows.push(table.row([
                     ("classid", Value::Int(class)),
                     ("objid", Value::Int(sequence.oid())),
@@ -1058,7 +1059,7 @@ fn default_sql(table: &Table, index: usize, default: &Default) -> String {
         Default::UuidV4 => "gen_random_uuid()".into(),
         Default::UuidV7 => "uuidv7()".into(),
         Default::Number(_) => {
-            let sequence = table.sequences.iter().find(|s| s.column == index);
+            let sequence = table.sequence_of(index);
             let name = sequence.map_or("", |s| &s.name);
             let name = super::system::quoted(name).replace('\'', "''");
             format!("nextval('{name}'::regclass)")
