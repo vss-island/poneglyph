@@ -1013,7 +1013,9 @@ fn a_row_that_is_looked_up_by_its_key_is_the_same() {
     };
     for (rest, want) in [
         ("* FROM t WHERE a = 1 AND b = 'x'", true),
-        ("n, a, n, d, n FROM t WHERE 'x' = b AND 1 = a", true),
+        ("n, a, d FROM t WHERE 'x' = b AND 1 = a", true),
+        // With many of them, the row could be too large.
+        ("n, a, n FROM t WHERE a = 1 AND b = 'x'", false),
         ("n, b FROM t WHERE a = $1 AND b = $2", true),
         ("n FROM t WHERE a = 5 AND b = 'x'", true),
         ("d FROM t WHERE a = 1 AND b = 'x' ORDER BY d", true),
@@ -1026,9 +1028,19 @@ fn a_row_that_is_looked_up_by_its_key_is_the_same() {
         ("count(*) FROM t WHERE a = 1 AND b = 'z'", false),
         ("1 FROM t WHERE a = 1 AND b = 'x'", false),
         ("y FROM f WHERE x = 1.5", false),
+        ("d FROM t WHERE a = 1.0 AND b = 'x'", false),
+        ("d FROM t WHERE a = 1.5 AND b = 'x'", false),
+        ("d FROM t WHERE a = 1::double precision AND b = 'x'", false),
+        ("n FROM t WHERE a = 1 AND b = 'x' ORDER BY a + 1", false),
     ] {
         assert_eq!(is_direct(&format!("SELECT {rest}")), want, "{rest}");
     }
+
+    // This can't be computed, although there is nothing to sort.
+    let query = "SELECT d FROM t WHERE a = 1 AND b = 'x' ORDER BY 1 / (a - 1)";
+    let query = select(query, &db.catalog());
+    assert!(run(&db, &query, &params, &Value::Null, &own).is_err());
+    assert!(by_key::look(&db, &query, &params, &own).is_none());
 
     // An old plan doesn't know the new column, and must not be used for what is there now.
     connection.run("ALTER TABLE t DROP COLUMN d").unwrap();

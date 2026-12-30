@@ -271,7 +271,6 @@ fn a_scan_works_in_both_directions() {
     }
 }
 
-/// A change to any byte must be noticed when the store is opened or when the byte is needed.
 /// Runs of older versions have filters that know nothing of beginnings.
 #[test]
 fn a_range_with_one_beginning_reads_only_runs_that_can_have_it() {
@@ -340,6 +339,7 @@ fn a_range_with_one_beginning_reads_only_runs_that_can_have_it() {
     check(&store, &model);
 }
 
+/// A change to any byte must be noticed when the store is opened or when the byte is needed.
 #[test]
 fn damage_is_noticed() {
     let directory = MemDirectory::default();

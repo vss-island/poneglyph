@@ -14,7 +14,7 @@ fn key_of(select: &Select, table: &Table, params: &[Value]) -> Option<RowKey> {
         having: None,
         output,
         columns: _,
-        order: _, // There is only one row.
+        order,
         distinct_on: _,
         limit: None,
         offset: None,
@@ -23,10 +23,21 @@ fn key_of(select: &Select, table: &Table, params: &[Value]) -> Option<RowKey> {
     else {
         return None;
     };
-    // The one after the columns is the posting time.
-    let is_column = |e: &Expr| matches!(e, Expr::Column(i) if *i < table.columns.len());
-    if !with.is_empty() || !subqueries.is_empty() || !output.iter().all(is_column) {
+    if !with.is_empty() || !subqueries.is_empty() {
         return None;
+    }
+    // There is only one row to sort, but a value that can't be computed has to be noticed.
+    let is_plain = |by: &SortKey| matches!(by, SortKey::Output(_) | SortKey::Expr(Expr::Column(_)));
+    if !order.iter().all(|o| is_plain(&o.by)) {
+        return None;
+    }
+    let mut is_there = vec![false; table.columns.len()];
+    for e in output {
+        // The one after the columns is the posting time. And if a column is there several times, the row can be too large.
+        match e {
+            Expr::Column(i) if !std::mem::replace(is_there.get_mut(*i)?, true) => {}
+            _ => return None,
+        }
     }
     let mut row = vec![Value::Null; table.columns.len()];
     let mut missing = table.key.len();
@@ -101,19 +112,7 @@ pub(super) fn look(
     columns.clone().for_each(|column| reads[column] = true);
     let mut row = vec![Value::Null; table.columns.len()];
     table.decode_columns(&found.value, &reads, &mut row)?;
-    let mut output = Vec::with_capacity(select.output.len());
-    for column in columns {
-        output.push(match std::mem::take(&mut reads[column]) {
-            true => std::mem::replace(&mut row[column], Value::Null),
-            // It is there twice, which is rare.
-            false => {
-                let first = select
-                    .output
-                    .iter()
-                    .position(|e| matches!(e, Expr::Column(i) if *i == column));
-                Value::clone(&output[first?])
-            }
-        });
-    }
-    Some(vec![output])
+    // None of them is there twice.
+    let output = columns.map(|column| std::mem::replace(&mut row[column], Value::Null));
+    Some(vec![output.collect()])
 }
