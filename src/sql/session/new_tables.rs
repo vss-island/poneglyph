@@ -225,8 +225,11 @@ impl Open {
     /// already because of this: the rows, if another table has got the number, and tables that may not be somebody
     /// else's, although it wouldn't matter otherwise.
     pub(super) fn number_new_tables(&mut self, db: &Database) -> BTreeSet<usize> {
-        let catalog = self.own.catalog(db);
         let mut relied_on = BTreeSet::new();
+        if !self.own.has_changed_tables() {
+            return relied_on;
+        }
+        let catalog = self.own.catalog(db);
         let is_new = |write: &Write| match write.key() {
             Key::Row(key) => catalog.place_among_new(key.table).is_some(),
             _ => false,

@@ -143,14 +143,16 @@
 //! what the shards could also have found on their disks after a crash, with all messages lost, and
 //! [`Shard::recover`] finishes it. `src/backup.rs` makes use of that, and [`Input::End`] is for it.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use hashbrown::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
+use crate::keyed::{KeyMap, KeySet};
 use crate::log::{Log, LogIdentity, LogPosition, MAX_PAYLOAD};
 use crate::numbers::{AttemptNumber, Epoch, Lsn, ShardCount, StepNumber, Time};
 use crate::pace::Pace;

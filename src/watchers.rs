@@ -3,8 +3,9 @@
 //! They only look at the row, so any number of them can do that at once. Whoever wants to change or delete it
 //! waits until all have ended.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
+use crate::keyed::KeyMap;
 use crate::numbers::Time;
 use crate::record::Attempt;
 use crate::types::RowKey;
@@ -25,12 +26,7 @@ impl Watchers {
     }
 
     /// Removes an attempt from those of a row, and the row if it was the last one.
-    pub fn end(
-        rows: &mut HashMap<RowKey, Self>,
-        key: &RowKey,
-        prepared_at: Time,
-        attempt: Attempt,
-    ) {
+    pub fn end(rows: &mut KeyMap<RowKey, Self>, key: &RowKey, prepared_at: Time, attempt: Attempt) {
         if let Some(watchers) = rows.get_mut(key) {
             watchers.attempts.remove(&(prepared_at, attempt));
             if watchers.attempts.is_empty() {

@@ -2,6 +2,7 @@
 
 use super::catalog::{Table, encode_row};
 use super::error::{NamedRow, SqlError};
+use super::expr::Expr;
 use super::ledger_error;
 use super::memory::{Reserved, size_of_values};
 use super::plan::{Insert, MAX_CHANGED, OnConflict};
@@ -38,7 +39,7 @@ pub(crate) fn rows(
     }
     // With ON CONFLICT, those that are there already may not be written.
     let writes_all = matches!(insert.on_conflict, OnConflict::Fail);
-    let mut rows = Vec::new();
+    let mut rows = Vec::with_capacity(insert.values.as_ref().map_or(found.len(), Vec::len));
     // What their writes take at least.
     let mut size = 0;
     let mut add = |values: Vec<Result<Value, SqlError>>| {
@@ -71,6 +72,10 @@ pub(crate) fn rows(
     let time = Value::Timestamptz(chrono::Utc::now().timestamp_micros());
     for exprs in exprs {
         let values = exprs.iter().map(|expr| {
+            // Most are, above all with COPY.
+            if let Expr::Const(value) = expr {
+                return Ok(value.clone());
+            }
             let mut expr = expr.clone();
             expr.fill_statement_time(&time);
             expr.fill(params, now);

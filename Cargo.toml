@@ -73,6 +73,12 @@ name = "postgres"
 path = "benches/postgres/main.rs"
 harness = false
 
+# Optimizes the program and its libraries as a whole. It takes about twice as long to compile, and most things then need 5%
+# to 10% less time. For quick trials: `CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
 # The simulation runs thousands of crashes, so give tests some optimization.
 [profile.test]
 opt-level = 1

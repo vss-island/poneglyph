@@ -11,6 +11,7 @@ mod connection;
 mod entry;
 mod indexes;
 mod journal;
+mod keyed;
 mod ledger;
 mod log;
 mod numbers;

@@ -87,17 +87,39 @@ pub(crate) struct OldRows {
 }
 
 /// A key in the order in which the store has the rows: by table, then by the bytes.
-type InStore = (TableNumber, Arc<[u8]>, RowPlace);
-
-fn in_store(key: &RowKey) -> InStore {
-    (key.table, key.key.clone(), key.place)
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct InStore {
+    table: TableNumber,
+    /// The first bytes of the key, with zeros after a shorter one. Most keys differ there already, so that comparing them
+    /// doesn't have to fetch the rest from somewhere else in memory.
+    beginning: u128,
+    key: Arc<[u8]>,
+    place: RowPlace,
 }
 
-fn row_key((table, key, place): &InStore) -> RowKey {
+impl InStore {
+    fn new(table: TableNumber, key: Arc<[u8]>, place: RowPlace) -> Self {
+        let mut beginning = [0; 16];
+        let len = key.len().min(beginning.len());
+        beginning[..len].copy_from_slice(&key[..len]);
+        Self {
+            table,
+            beginning: u128::from_be_bytes(beginning),
+            key,
+            place,
+        }
+    }
+}
+
+fn in_store(key: &RowKey) -> InStore {
+    InStore::new(key.table, key.key.clone(), key.place)
+}
+
+fn row_key(key: &InStore) -> RowKey {
     RowKey {
-        table: *table,
-        place: *place,
-        key: key.clone(),
+        table: key.table,
+        place: key.place,
+        key: key.key.clone(),
     }
 }
 
@@ -229,8 +251,10 @@ impl OldRows {
         range: &RowRange,
         direction: Direction,
     ) -> Option<RowKey> {
-        let from =
-            |table: TableNumber, key: &[u8]| ((table, key.into(), RowPlace::new(0)), Time::ZERO);
+        let from = |table: TableNumber, key: &[u8]| {
+            let first = InStore::new(table, key.into(), RowPlace::new(0));
+            (first, Time::ZERO)
+        };
         let end = match &range.end {
             Some(end) => from(table, end),
             None => from(table.next(), &[]),
@@ -281,6 +305,38 @@ mod tests {
 
     fn t(nanos: u64) -> Time {
         Time::new(nanos)
+    }
+
+    #[test]
+    fn keys_have_the_order_of_the_store() {
+        let long = [7; 20];
+        let mut other = long;
+        other[19] = 6;
+        let keys: [&[u8]; 11] = [
+            &[],
+            &[0],
+            &[0, 0],
+            &[1],
+            &[1, 0],
+            &[1, 0, 0],
+            &[1, 1],
+            &long[..15],
+            &long[..16],
+            &long[..17],
+            &long,
+        ];
+        let keys = keys.into_iter().chain([&other[..]]);
+        let all = keys.flat_map(|key| [1, 2].map(|table| (table, key)));
+        let all = all.flat_map(|(table, key)| [0, 1].map(|place| (table, key, place)));
+        let all: Vec<_> = all.collect();
+        let in_store = |(table, key, place): (u32, &[u8], u16)| {
+            InStore::new(TableNumber::new(table), key.into(), RowPlace::new(place))
+        };
+        for a in &all {
+            for b in &all {
+                assert_eq!(in_store(*a).cmp(&in_store(*b)), a.cmp(b), "{a:?} {b:?}");
+            }
+        }
     }
 
     #[test]

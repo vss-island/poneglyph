@@ -1,6 +1,6 @@
 # Install and start
 
-There are no ready-made programs to download yet, so you build Poneglyph from its source. That takes a few minutes.
+There are no ready-made programs to download yet, so you build Poneglyph from its source. That takes five to ten minutes.
 
 ## Build it
 
