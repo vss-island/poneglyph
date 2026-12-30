@@ -5,14 +5,18 @@ use sqlparser::ast::{self, Expr as Ast, Statement as Sql};
 use super::{Select, Tables};
 use crate::sql::bind::{Binder, Scope, column_type};
 use crate::sql::catalog::Catalog;
+use crate::sql::enums::Types;
 use crate::sql::error::{SqlError, code};
 use crate::sql::value::Type;
 
 /// The types that a `PREPARE` gives its parameters. For others, the statement decides.
-pub(crate) fn parameter_types(types: &[ast::DataType]) -> Result<Vec<Option<Type>>, SqlError> {
+pub(crate) fn parameter_types(
+    types: &[ast::DataType],
+    known: &Types,
+) -> Result<Vec<Option<Type>>, SqlError> {
     let types = types.iter().map(|ty| match ty {
         ast::DataType::Custom(name, _) if name.to_string() == "unknown" => Ok(None),
-        ty => column_type(ty).map(|(ty, _)| Some(ty)),
+        ty => column_type(ty, known).map(|(ty, _)| Some(ty)),
     });
     types.collect()
 }

@@ -1,0 +1,449 @@
+statement ok
+CREATE TABLE fa (id int PRIMARY KEY, code text UNIQUE, x int, y int, UNIQUE (x, y))
+
+statement ok
+CREATE TABLE fb (id int PRIMARY KEY, code text REFERENCES fa (code), n int)
+
+statement ok
+INSERT INTO fa VALUES (1, 'a', 1, 1), (2, 'b', 1, 2), (3, NULL, NULL, NULL), (4, 'd', 4, 4)
+
+statement ok
+INSERT INTO fb VALUES (1, 'a'), (2, NULL), (3, 'b')
+
+statement error (23503)
+INSERT INTO fb VALUES (4, 'zz')
+
+statement error (23503)
+UPDATE fb SET code = 'c' WHERE id = 1
+
+statement error (23503)
+DELETE FROM fa WHERE id = 1
+
+statement error (23503)
+UPDATE fa SET code = 'aa' WHERE id = 1
+
+statement error (23503)
+UPDATE fa SET code = NULL WHERE id = 1
+
+statement ok
+UPDATE fa SET id = 10 WHERE id = 1
+
+statement ok
+UPDATE fa SET x = 9 WHERE id = 10
+
+statement ok
+DELETE FROM fa WHERE id = 4
+
+statement ok
+UPDATE fb SET code = 'b' WHERE id = 1
+
+statement ok
+DELETE FROM fa WHERE id = 10
+
+query ?
+SELECT id, code, x, y FROM fa ORDER BY id
+----
+2 b 1 2
+3 NULL NULL NULL
+
+query ?
+SELECT id, code FROM fb ORDER BY id
+----
+1 b
+2 NULL
+3 b
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO fa VALUES (5, 'e', 5, 5)
+
+statement ok
+INSERT INTO fb VALUES (5, 'e')
+
+statement ok
+COMMIT
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM fb WHERE code = 'e'
+
+statement ok
+DELETE FROM fa WHERE code = 'e'
+
+statement ok
+COMMIT
+
+statement ok
+BEGIN
+
+statement ok
+UPDATE fa SET code = 'f' WHERE id = 3
+
+statement ok
+INSERT INTO fb VALUES (6, 'f')
+
+statement ok
+SAVEPOINT s
+
+statement error (23503)
+INSERT INTO fb VALUES (7, 'g')
+
+statement ok
+ROLLBACK TO s
+
+statement ok
+DELETE FROM fb WHERE id = 6
+
+statement ok
+UPDATE fa SET code = 'g' WHERE id = 3
+
+statement ok
+INSERT INTO fb VALUES (7, 'g')
+
+statement ok
+SAVEPOINT s2
+
+statement error (23503)
+INSERT INTO fb VALUES (8, 'f')
+
+statement ok
+ROLLBACK TO s2
+
+statement ok
+COMMIT
+
+query ?
+SELECT id, code FROM fb ORDER BY id
+----
+1 b
+2 NULL
+3 b
+7 g
+
+statement ok
+CREATE TABLE fc (id int PRIMARY KEY, x int, y bigint, FOREIGN KEY (x, y) REFERENCES fa (x, y) ON DELETE CASCADE ON UPDATE CASCADE)
+
+statement ok
+CREATE TABLE fd (id int PRIMARY KEY, code text DEFAULT 'b' REFERENCES fa (code) ON DELETE SET NULL ON UPDATE CASCADE)
+
+statement ok
+CREATE TABLE fe (id int PRIMARY KEY, code text DEFAULT 'b' REFERENCES fa (code) ON DELETE SET DEFAULT ON UPDATE SET NULL)
+
+statement ok
+INSERT INTO fa VALUES (20, 'h', 20, 1), (21, 'i', 20, 2), (22, 'j', 20, 3)
+
+statement ok
+INSERT INTO fc VALUES (1, 20, 1), (2, 20, 2), (3, 20, 3), (4, NULL, 3), (5, 7, NULL)
+
+statement error (23503)
+INSERT INTO fc VALUES (6, 1, 20)
+
+statement ok
+INSERT INTO fd VALUES (1, 'h'), (2, 'i'), (3, 'j')
+
+statement ok
+INSERT INTO fe VALUES (1, 'h'), (2, 'i'), (3, 'j')
+
+statement ok
+UPDATE fa SET x = 21, code = 'hh' WHERE id = 20
+
+statement ok
+DELETE FROM fa WHERE id = 21
+
+statement ok
+UPDATE fa SET x = NULL, code = NULL WHERE id = 22
+
+query ?
+SELECT * FROM fc ORDER BY id
+----
+1 21 1
+3 NULL 3
+4 NULL 3
+5 7 NULL
+
+query ?
+SELECT * FROM fd ORDER BY id
+----
+1 hh
+2 NULL
+3 NULL
+
+query ?
+SELECT * FROM fe ORDER BY id
+----
+1 NULL
+2 b
+3 NULL
+
+statement ok
+CREATE TABLE fr (id int PRIMARY KEY, code text REFERENCES fa (code) ON DELETE RESTRICT)
+
+statement ok
+INSERT INTO fr VALUES (1, 'hh')
+
+statement error (23503)
+DELETE FROM fa WHERE code = 'hh'
+
+statement ok
+DROP TABLE fr
+
+statement ok
+CREATE TABLE fs (id int PRIMARY KEY, code int UNIQUE, parent int REFERENCES fs (code) DEFERRABLE INITIALLY DEFERRED)
+
+statement error (23503)
+INSERT INTO fs VALUES (1, 100, 101)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO fs VALUES (1, 100, 101)
+
+statement ok
+INSERT INTO fs VALUES (2, 101, 100)
+
+statement ok
+COMMIT
+
+statement error (23503)
+DELETE FROM fs WHERE id = 1
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM fs WHERE id = 1
+
+statement ok
+INSERT INTO fs VALUES (3, 100, 101)
+
+statement ok
+COMMIT
+
+statement ok
+BEGIN
+
+statement ok
+UPDATE fs SET code = 200 WHERE id = 3
+
+statement error (23503)
+SET CONSTRAINTS ALL IMMEDIATE
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+UPDATE fs SET code = 200 WHERE id = 3
+
+statement ok
+UPDATE fs SET parent = 200 WHERE id = 2
+
+statement ok
+COMMIT
+
+statement ok
+UPDATE fs SET code = code + 1, parent = parent + 1
+
+query ?
+SELECT * FROM fs ORDER BY id
+----
+2 102 201
+3 201 102
+
+statement error (2BP01)
+ALTER TABLE fa DROP CONSTRAINT fa_code_key
+
+statement error (2BP01)
+ALTER TABLE fa DROP COLUMN code
+
+statement error (42830)
+CREATE TABLE fg (id int PRIMARY KEY, x int REFERENCES fa (x))
+
+statement error (42804)
+CREATE TABLE fg (id int PRIMARY KEY, x bigint REFERENCES fa (code))
+
+statement ok
+CREATE TABLE fg (id int PRIMARY KEY, code text)
+
+statement ok
+INSERT INTO fg VALUES (1, 'b'), (2, 'nope')
+
+statement error (23503)
+ALTER TABLE fg ADD CONSTRAINT fg_fk FOREIGN KEY (code) REFERENCES fa (code)
+
+statement ok
+DELETE FROM fg WHERE id = 2
+
+statement ok
+ALTER TABLE fg ADD CONSTRAINT fg_fk FOREIGN KEY (code) REFERENCES fa (code)
+
+statement error (23503)
+INSERT INTO fg VALUES (2, 'nope')
+
+statement ok
+DELETE FROM fg
+
+statement ok
+CREATE UNIQUE INDEX fg_code ON fg (code)
+
+statement ok
+CREATE TABLE fh (id int PRIMARY KEY, code text REFERENCES fg (code))
+
+statement error (2BP01)
+DROP INDEX fg_code
+
+statement ok
+INSERT INTO fg VALUES (1, 'b')
+
+statement ok
+INSERT INTO fh VALUES (1, 'b')
+
+statement error (0A000)
+TRUNCATE fg
+
+statement ok
+TRUNCATE fg CASCADE
+
+query ?
+SELECT count(*) FROM fh
+----
+0
+
+query ?
+SELECT conname, confrelid::regclass::text, conkey, confkey, conindid::regclass::text, pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'f' AND conrelid::regclass::text IN ('fb', 'fc', 'fd', 'fe', 'fg', 'fh', 'fs') ORDER BY conname
+----
+fb_code_fkey fa {2} {2} fa_code_key "FOREIGN KEY (code) REFERENCES fa(code)"
+fc_x_y_fkey fa {2,3} {3,4} fa_x_y_key "FOREIGN KEY (x, y) REFERENCES fa(x, y) ON UPDATE CASCADE ON DELETE CASCADE"
+fd_code_fkey fa {2} {2} fa_code_key "FOREIGN KEY (code) REFERENCES fa(code) ON UPDATE CASCADE ON DELETE SET NULL"
+fe_code_fkey fa {2} {2} fa_code_key "FOREIGN KEY (code) REFERENCES fa(code) ON UPDATE SET NULL ON DELETE SET DEFAULT"
+fg_fk fa {2} {2} fa_code_key "FOREIGN KEY (code) REFERENCES fa(code)"
+fh_code_fkey fg {2} {2} fg_code "FOREIGN KEY (code) REFERENCES fg(code)"
+fs_parent_fkey fs {3} {2} fs_code_key "FOREIGN KEY (parent) REFERENCES fs(code) DEFERRABLE INITIALLY DEFERRED"
+
+statement error (23503)
+INSERT INTO fa VALUES (50, 'b', 0, 0) ON CONFLICT (code) DO UPDATE SET code = 'bb'
+
+statement ok
+INSERT INTO fa VALUES (30, 'q', 30, 30)
+
+query ?
+INSERT INTO fa VALUES (31, 'q', 0, 0) ON CONFLICT (code) DO UPDATE SET code = 'qq' RETURNING id, code
+----
+30 qq
+
+statement ok
+INSERT INTO fb VALUES (30, 'qq')
+
+statement error (23503)
+INSERT INTO fb VALUES (31, 'q')
+
+query ?
+WITH d AS (DELETE FROM fb WHERE code = 'qq') DELETE FROM fa WHERE code = 'qq'
+----
+
+statement error (2BP01)
+DROP TABLE fa
+
+statement ok
+DROP TABLE fa CASCADE
+
+statement ok
+INSERT INTO fb VALUES (99, 'any')
+
+statement ok
+DROP TABLE fb
+
+statement ok
+DROP TABLE fc
+
+statement ok
+DROP TABLE fd
+
+statement ok
+DROP TABLE fe
+
+statement ok
+DROP TABLE fs
+
+statement ok
+DROP TABLE fh
+
+statement ok
+DROP TABLE fg
+
+statement ok
+CREATE TABLE da (id int PRIMARY KEY, c int UNIQUE)
+
+statement ok
+CREATE TABLE db (id int PRIMARY KEY, c int REFERENCES da (c))
+
+statement error (2BP01)
+ALTER TABLE da DROP CONSTRAINT da_c_key
+
+statement error (2BP01)
+ALTER TABLE da DROP COLUMN c
+
+statement ok
+ALTER TABLE da DROP CONSTRAINT da_c_key CASCADE
+
+statement ok
+INSERT INTO db VALUES (1, 5)
+
+statement ok
+CREATE UNIQUE INDEX dax ON da (c)
+
+statement error (23503)
+ALTER TABLE db ADD FOREIGN KEY (c) REFERENCES da (c)
+
+statement ok
+INSERT INTO da VALUES (1, 5)
+
+statement ok
+ALTER TABLE db ADD FOREIGN KEY (c) REFERENCES da (c)
+
+statement error (2BP01)
+DROP INDEX dax
+
+statement ok
+DROP INDEX dax CASCADE
+
+statement ok
+DELETE FROM da
+
+query ?
+SELECT * FROM db
+----
+1 5
+
+statement ok
+ALTER TABLE da ADD UNIQUE (c)
+
+statement ok
+DELETE FROM db
+
+statement ok
+ALTER TABLE db ADD FOREIGN KEY (c) REFERENCES da (c)
+
+statement ok
+ALTER TABLE da DROP COLUMN c CASCADE
+
+statement ok
+INSERT INTO db VALUES (1, 5)
+
+query ?
+SELECT conname FROM pg_constraint WHERE conrelid = 'db'::regclass ORDER BY 1
+----
+db_pkey
+
+statement ok
+DROP TABLE da
+
+statement ok
+DROP TABLE db

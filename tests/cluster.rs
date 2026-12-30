@@ -1374,6 +1374,110 @@ async fn a_table_that_another_node_drops_is_gone() {
     }
 }
 
+/// Tables have the labels of their types, so every change of a type is one of all its tables.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_type_that_another_node_changes_is_new_for_all() {
+    let servers = Servers::start(3).await;
+    let (one, two) = (servers.connect(0).await, servers.connect(1).await);
+    for n in 0..5 {
+        text(&one, "CREATE TYPE state AS ENUM ('new', 'done')")
+            .await
+            .unwrap();
+        // This node hasn't heard of it.
+        assert_eq!(text(&two, "SELECT 'new'::state").await.unwrap(), "new");
+        let sql = "CREATE TABLE jobs (id int PRIMARY KEY, state state DEFAULT 'new')";
+        text(&two, sql).await.unwrap();
+        text(&two, "CREATE INDEX ON jobs (state)").await.unwrap();
+        let rows = (0..20).map(|id| format!("({id})"));
+        let rows = rows.collect::<Vec<_>>().join(", ");
+        text(&one, &format!("INSERT INTO jobs (id) VALUES {rows}"))
+            .await
+            .unwrap();
+        let count = "SELECT count(*), min(state), max(state) FROM jobs";
+        assert_eq!(text(&two, count).await.unwrap(), "20|new|new");
+
+        text(&one, "ALTER TYPE state ADD VALUE 'waiting' BEFORE 'done'")
+            .await
+            .unwrap();
+        let sql = "UPDATE jobs SET state = 'waiting' WHERE id = 1";
+        text(&two, sql).await.unwrap();
+        text(&one, "UPDATE jobs SET state = 'done' WHERE id = 2")
+            .await
+            .unwrap();
+        let sql = "SELECT id FROM jobs WHERE state > 'new' ORDER BY state DESC";
+        assert_eq!(text(&two, sql).await.unwrap(), "2 1");
+        text(&two, "ALTER TYPE state RENAME VALUE 'waiting' TO 'paused'")
+            .await
+            .unwrap();
+        assert_eq!(
+            text(&one, "SELECT id FROM jobs WHERE state = 'paused'")
+                .await
+                .unwrap(),
+            "1"
+        );
+        let e = text(&one, "SELECT id FROM jobs WHERE state = 'waiting'")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            e.code(),
+            Some(&SqlState::INVALID_TEXT_REPRESENTATION),
+            "{e:?}"
+        );
+
+        let e = text(&two, "DROP TYPE state").await.unwrap_err();
+        assert_eq!(
+            e.code(),
+            Some(&SqlState::DEPENDENT_OBJECTS_STILL_EXIST),
+            "{e:?}"
+        );
+        let sql = if n % 2 == 0 {
+            "DROP TABLE jobs"
+        } else {
+            "ALTER TABLE jobs DROP COLUMN state"
+        };
+        text(&two, sql).await.unwrap();
+        text(&one, "DROP TYPE state; DROP TABLE IF EXISTS jobs")
+            .await
+            .unwrap();
+    }
+    // A table gets the type as it is, or there is none of them.
+    for n in 0..20 {
+        text(&one, "CREATE TYPE state AS ENUM ('new')")
+            .await
+            .unwrap();
+        let change = match n % 2 {
+            0 => "DROP TYPE state",
+            _ => "ALTER TYPE state ADD VALUE 'done'",
+        };
+        let sql = "CREATE TABLE jobs (id int PRIMARY KEY, state state)";
+        let results = tokio::join!(text(&one, change), text(&two, sql));
+        for result in [&results.0, &results.1] {
+            let known = [
+                SqlState::UNDEFINED_OBJECT,
+                SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                SqlState::T_R_SERIALIZATION_FAILURE,
+            ];
+            let code = result
+                .as_ref()
+                .err()
+                .map(|e| e.code().expect("it is from the server"));
+            assert!(code.is_none_or(|code| known.contains(code)), "{code:?}");
+        }
+        if results.1.is_ok() {
+            let state = if n % 2 == 1 && results.0.is_ok() {
+                "done"
+            } else {
+                "new"
+            };
+            let sql = format!("INSERT INTO jobs VALUES (1, '{state}') RETURNING state");
+            assert_eq!(text(&two, &sql).await.unwrap(), state);
+        }
+        text(&one, "DROP TABLE IF EXISTS jobs; DROP TYPE IF EXISTS state")
+            .await
+            .unwrap();
+    }
+}
+
 /// The same for a view, which no shard knows.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_view_that_another_node_changes_is_new_for_all() {
@@ -1599,16 +1703,17 @@ async fn a_table_that_another_node_alters_is_new_for_all() {
 async fn a_row_stays_if_a_table_of_another_node_refers_to_it() {
     let servers = Servers::start(3).await;
     let (one, two) = (servers.connect(0).await, servers.connect(1).await);
-    let rows = "(1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0)";
+    let rows = "(1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6)";
     let sql = format!(
-        "CREATE TABLE owners (id int PRIMARY KEY, n int); INSERT INTO owners VALUES {rows}"
+        "CREATE TABLE owners (id int PRIMARY KEY, code int UNIQUE); INSERT INTO owners VALUES {rows}"
     );
     text(&two, &sql).await.unwrap();
     text(&one, "DELETE FROM owners WHERE id = 6").await.unwrap();
     // The first of these is also the first one that refers to anything.
     for id in 1..=4 {
+        let to = ["code", "id"][id % 2];
         let sql = format!(
-            "CREATE TABLE items_{id} (id int PRIMARY KEY, owner int REFERENCES owners);
+            "CREATE TABLE items_{id} (id int PRIMARY KEY, owner int REFERENCES owners ({to}));
              INSERT INTO items_{id} VALUES (1, {id})"
         );
         text(&two, &sql).await.unwrap();

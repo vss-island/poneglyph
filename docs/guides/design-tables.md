@@ -65,7 +65,9 @@ INSERT INTO notes VALUES ('2026-06-01', 'Closed the books'), ('2026-06-01', 'Clo
 - A search reads every row, unless there is an [index](../sql/indexes.md).
 - If you send an `INSERT` again because the connection broke, the row can be there twice. With a primary key that you choose yourself, it
   can't. See [Transactions and retries](transactions.md).
-- No foreign key can refer to such a table, and it can't get a primary key later.
+- It can get a primary key later, with `ALTER TABLE notes ADD PRIMARY KEY (…)`, as the dumps of `pg_dump` do. The rows then keep their
+  hidden id, and the primary key is an index beside them. So a search by it takes two steps, and writes cost as much as with
+  a `UNIQUE` constraint. For a table that has to be fast, name the primary key in `CREATE TABLE`.
 
 ## Prefer UUIDv7 for ids
 

@@ -58,7 +58,3 @@ CREATE TABLE u (id int PRIMARY KEY, name text UNIQUE DEFERRABLE)
 
 statement error (0A000)
 CREATE TABLE u (id int PRIMARY KEY, name text, UNIQUE NULLS NOT DISTINCT (name))
-
-# Only a primary key can be referred to.
-statement error (0A000)
-CREATE TABLE u (id int PRIMARY KEY, name text REFERENCES t (name))

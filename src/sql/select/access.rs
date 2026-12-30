@@ -28,6 +28,8 @@ pub(super) enum Access {
 pub(super) struct Choice {
     pub accesses: Vec<Access>,
     pub direction: Option<Direction>,
+    /// The columns whose values the filter gives together, and how many such keys there are.
+    together: Option<(Vec<usize>, usize)>,
 }
 
 impl Access {
@@ -54,6 +56,50 @@ pub(in crate::sql) struct Lookup {
     pub _memory: Option<Reserved>,
 }
 
+impl Lookup {
+    /// What the filter itself asks for by several columns together, as in `(a, b) IN ((1, 2), (3, 4))`.
+    fn of(filter: Option<&Expr>) -> Option<Self> {
+        let mut conditions: Vec<&Expr> = filter.into_iter().collect();
+        while let Some(condition) = conditions.pop() {
+            let (row, keys) = match condition {
+                Expr::And(a, b) => {
+                    conditions.extend([&**a, &**b]);
+                    continue;
+                }
+                Expr::In(e, list) if let Expr::Row(row) = &**e => {
+                    let keys = list.iter().map(|e| e.constant()?.ok());
+                    (row, keys.collect::<Option<Vec<_>>>())
+                }
+                Expr::InSet(e, set) if let Expr::Row(row) = &**e => {
+                    let values = set.values();
+                    let few = values.len() <= MAX_ACCESSES;
+                    (row, few.then(|| values.iter().cloned().collect()))
+                }
+                _ => continue,
+            };
+            let places = row.iter().map(column_of).enumerate();
+            let places: Vec<_> = places.filter_map(|(i, c)| Some((i, c?))).collect();
+            let Some(keys) = keys.filter(|_| !places.is_empty()) else {
+                continue;
+            };
+            let keys = keys.into_iter().filter_map(|row| {
+                let Value::Array(items) = row else {
+                    return None;
+                };
+                let items = places.iter().map(|(i, _)| items[*i].clone());
+                // Nothing equals null.
+                items.map(|v| (!v.is_null()).then_some(v)).collect()
+            });
+            return Some(Self {
+                keys: keys.collect(),
+                columns: places.into_iter().map(|(_, column)| column).collect(),
+                _memory: None,
+            });
+        }
+        None
+    }
+}
+
 /// Finds the smallest places to look, from conditions such as `id = …` and from what a join looks
 /// up. The conditions are still checked for every row, so this only has to include all rows that
 /// can match.
@@ -77,6 +123,17 @@ pub(super) fn choose_places(
         return Choice {
             accesses,
             direction: direction(index),
+            together: None,
+        };
+    }
+    if own.iter().any(Access::is_large)
+        && let Some(lookup) = Lookup::of(select.filter.as_ref())
+        && let Some((accesses, index)) = known.look_up(table, &lookup, has_order)
+    {
+        return Choice {
+            accesses,
+            direction: direction(index),
+            together: Some((lookup.columns, lookup.keys.len())),
         };
     }
     if own == [Access::Everything]
@@ -92,12 +149,14 @@ pub(super) fn choose_places(
                 range: RowRange::default(),
             }],
             direction: direction(Some(index)),
+            together: None,
         };
     }
     let index = own_index.filter(|_| own != [Access::Everything]);
     Choice {
         accesses: own,
         direction: direction(index),
+        together: None,
     }
 }
 
@@ -147,9 +206,21 @@ pub(super) fn describe(
     let mut conditions = Vec::new();
     let mut used = Vec::new();
     let mut uses_other_rows = false;
+    let mut is_given = false;
     for column in columns.iter().filter(|_| !is_everything) {
         used.push(*column);
         let name = &table.columns[*column].name;
+        if let Some((given, count)) = &choice.together
+            && given.contains(column)
+        {
+            if !is_given {
+                let names = given.iter().map(|i| &*table.columns[*i].name);
+                let names = names.collect::<Vec<_>>().join(", ");
+                conditions.push(format!("({names}) IN ({count} values)"));
+            }
+            is_given = true;
+            continue;
+        }
         match &known.choices[*column] {
             _ if is_looked_up(column) => {
                 uses_other_rows = true;
@@ -165,8 +236,43 @@ pub(super) fn describe(
             }
             None => {}
         }
+        // A place has the same values for the columns before, so one shows what is used.
+        let mut row = vec![Value::Null; table.columns.len()];
+        for passed in &used {
+            if let Some([value]) = known.choices[*passed].as_deref() {
+                row[*passed] = value.clone();
+            }
+        }
+        let found = used.len() - 1;
+        let rows = known.bounds_of(columns, found, &row);
+        // With one value, it can be the same as what is known about the column anyway.
+        let is_known = known.low[*column].is_some() || known.high[*column].is_some();
+        let rows = rows.into_iter().filter(|(_, v)| v.len() > 1 || !is_known);
+        let rows: Vec<_> = rows.collect();
+        for (op, values) in &rows {
+            let compared = &columns[found..][..values.len()];
+            used.extend(
+                compared
+                    .iter()
+                    .filter(|column| !used.contains(column))
+                    .copied()
+                    .collect::<Vec<_>>(),
+            );
+            let names = compared.iter().map(|i| &*table.columns[*i].name);
+            let names = names.collect::<Vec<_>>().join(", ");
+            let values = values.iter().map(show_value).collect::<Vec<_>>().join(", ");
+            conditions.push(match compared {
+                [_] => format!("{names} {} {values}", op.sign()),
+                _ => format!("({names}) {} ({values})", op.sign()),
+            });
+        }
         for (bound, op) in [(&known.low[*column], '>'), (&known.high[*column], '<')] {
-            if let Some((value, includes)) = bound {
+            // It follows from the comparison of rows.
+            let is_shown = |value: &Value| {
+                rows.iter()
+                    .any(|(by, values)| by.sign().starts_with(op) && values[0] == *value)
+            };
+            if let Some((value, includes)) = bound.as_ref().filter(|(value, _)| !is_shown(value)) {
                 let equal = if *includes { "=" } else { "" };
                 conditions.push(format!("{name} {op}{equal} {}", show_value(value)));
             }
@@ -205,7 +311,13 @@ pub(in crate::sql) fn cost(relation: &Relation, filter: Option<&Expr>) -> usize 
         Relation::Table(table) => {
             let known = KnownValues::new(table, filter);
             let index = known.choose_index(table, |_| false);
-            let accesses = known.accesses(table, index);
+            let mut accesses = known.accesses(table, index);
+            if accesses.iter().any(Access::is_large)
+                && let Some(lookup) = Lookup::of(filter)
+                && let Some((found, _)) = known.look_up(table, &lookup, |_| false)
+            {
+                accesses = found;
+            }
             accesses.into_iter().map(of_one).max().unwrap_or(0)
         }
         // These are here already, and others can be found by the values of a few rows.
@@ -306,6 +418,15 @@ struct KnownValues {
     /// The lowest and highest value of a column, and whether it can have that value itself.
     low: Vec<Option<(Value, bool)>>,
     high: Vec<Option<(Value, bool)>>,
+    rows: Vec<RowBound>,
+}
+
+/// A comparison such as `(a, b) > (1, 2)`.
+#[derive(Clone)]
+struct RowBound {
+    columns: Vec<usize>,
+    op: CompareOp,
+    values: Vec<Value>,
 }
 
 impl KnownValues {
@@ -315,11 +436,16 @@ impl KnownValues {
             choices: vec![None; count],
             low: vec![None; count],
             high: vec![None; count],
+            rows: Vec::new(),
         };
         let mut conditions: Vec<&Expr> = filter.into_iter().collect();
         while let Some(condition) = conditions.pop() {
             match condition {
                 Expr::And(a, b) => conditions.extend([&**a, &**b]),
+                Expr::Compare(op, a, b) if let (Expr::Row(a), Expr::Row(b)) = (&**a, &**b) => {
+                    known.compare_rows(a, *op, b);
+                    known.compare_rows(b, op.swapped(), a);
+                }
                 Expr::Compare(op, a, b) => {
                     known.compare(a, *op, b);
                     known.compare(b, op.swapped(), a);
@@ -356,6 +482,60 @@ impl KnownValues {
         if choices.as_ref().is_none_or(|c| values.len() < c.len()) {
             *choices = Some(values);
         }
+    }
+
+    /// Notes a comparison with `<`, `<=`, `>` or `>=`.
+    fn compare_rows(&mut self, row: &[Expr], op: CompareOp, values: &[Expr]) {
+        // Without the items at the end, equal rows can match too.
+        let known = row.iter().zip(values).map_while(|(e, value)| {
+            let value = value.constant()?.ok().filter(|value| !value.is_null());
+            Some((column_of(e)?, value?))
+        });
+        let (columns, values): (Vec<_>, Vec<_>) = known.unzip();
+        let is_whole = columns.len() == row.len();
+        let or_equal = match op {
+            CompareOp::Less => CompareOp::LessOrEqual,
+            CompareOp::Greater => CompareOp::GreaterOrEqual,
+            op => op,
+        };
+        let (Some(first), Some(value)) = (columns.first(), values.first()) else {
+            return;
+        };
+        let first = Expr::Column(*first);
+        self.compare(&first, or_equal, &Expr::Const(value.clone()));
+        self.rows.push(RowBound {
+            op: if is_whole { op } else { or_equal },
+            columns,
+            values,
+        });
+    }
+
+    /// The comparisons of rows that say more about a key with these columns, whose first ones have the values in
+    /// `row`. Each has the values that come next in the key.
+    fn bounds_of<'a>(
+        &'a self,
+        columns: &[usize],
+        found: usize,
+        row: &[Value],
+    ) -> Vec<(CompareOp, &'a [Value])> {
+        let (known, rest) = columns.split_at(found);
+        let bounds = self.rows.iter().filter_map(|bound| {
+            // Those that are equal anyway leave the decision to the others.
+            let passed = bound.columns.iter().zip(&bound.values);
+            let passed = passed.take_while(|(i, value)| known.contains(i) && row[**i] == **value);
+            let passed = passed.count();
+            let compared = bound.columns[passed..].iter().zip(rest);
+            let count = compared.take_while(|(a, b)| a == b).count();
+            let values = &bound.values[passed..][..count];
+            let is_whole = passed + count == bound.columns.len();
+            let op = match bound.op {
+                CompareOp::Less if !is_whole => CompareOp::LessOrEqual,
+                CompareOp::Greater if !is_whole => CompareOp::GreaterOrEqual,
+                op => op,
+            };
+            (count > 0).then_some((op, values))
+        });
+        bounds.collect()
     }
 
     fn compare(&mut self, column: &Expr, op: CompareOp, value: &Expr) {
@@ -521,8 +701,8 @@ impl KnownValues {
                 place: place(row),
                 range: shortened(range_of(
                     known.iter().map(|i| &row[*i]),
-                    low,
-                    high,
+                    (low, high),
+                    &self.bounds_of(&index.columns, found, row),
                     |value, out| put_value(Some(value), out),
                 )),
             })
@@ -547,8 +727,8 @@ impl KnownValues {
                 place: has_place.then(|| place_of(placed_by.iter().map(|i| &row[*i]))),
                 range: range_of(
                     known.iter().map(|i| &row[*i]),
-                    low,
-                    high,
+                    (low, high),
+                    &self.bounds_of(&table.key, found, row),
                     Value::store_sorted,
                 ),
             });
@@ -634,31 +814,54 @@ fn without_empty(accesses: HashSet<Access>) -> Vec<Access> {
     accesses.into_iter().filter(|a| !is_empty(a)).collect()
 }
 
-/// The keys that begin with these values, and go on with one from `low` to `high`. `put` adds the form that a
-/// value has in the keys.
+/// The lowest and highest value of a column, and whether it can have that value itself.
+type Ends<'a> = (&'a Option<(Value, bool)>, &'a Option<(Value, bool)>);
+
+/// The keys that begin with these values, and go on with one from `low` to `high`, and also with values as in `rows`.
+/// `put` adds the form that a value has in the keys.
 fn range_of<'a>(
     values: impl Iterator<Item = &'a Value>,
-    low: &Option<(Value, bool)>,
-    high: &Option<(Value, bool)>,
+    (low, high): Ends,
+    rows: &[(CompareOp, &[Value])],
     put: impl Fn(&Value, &mut Vec<u8>),
 ) -> RowRange {
     let mut prefix = Vec::new();
     values.for_each(|value| put(value, &mut prefix));
-    let with = |value: &Value| {
+    let with_all = |values: &[Value]| {
         let mut key = prefix.clone();
-        put(value, &mut key);
+        values.iter().for_each(|value| put(value, &mut key));
         key
     };
-    let start = match low {
+    let with = |value: &Value| with_all(std::slice::from_ref(value));
+    let mut start = match low {
         None => Some(prefix.clone()),
         Some((value, true)) => Some(with(value)),
         Some((value, false)) => after_all(with(value)),
     };
-    let end = match high {
+    let mut end = match high {
         None => after_all(prefix.clone()),
         Some((value, true)) => after_all(with(value)),
         Some((value, false)) => Some(with(value)),
     };
+    for (op, values) in rows {
+        let key = with_all(values);
+        match op {
+            CompareOp::Greater => start = start.zip(after_all(key)).map(|(a, b)| a.max(b)),
+            CompareOp::GreaterOrEqual => start = start.map(|start| start.max(key)),
+            CompareOp::Less | CompareOp::LessOrEqual => {
+                let this = match op {
+                    CompareOp::Less => Some(key),
+                    _ => after_all(key),
+                };
+                // Without one, there is no limit.
+                end = match (end, this) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+            }
+            CompareOp::Equal | CompareOp::NotEqual => {}
+        }
+    }
     match start {
         Some(start) => RowRange { start, end },
         // No key is that high.

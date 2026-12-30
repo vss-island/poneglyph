@@ -55,7 +55,7 @@ statement error (0A000)
 INSERT INTO t VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET b = (SELECT max(b) FROM t u WHERE u.a = excluded.a)
 
 statement error (0A000)
-SELECT a FROM t WHERE (a, b) IN (SELECT a, b FROM t)
+SELECT (a, b) FROM t
 
 statement error (0A000)
 SELECT a FROM t WHERE a IN (SELECT b FROM t FOR UPDATE)
@@ -323,6 +323,3 @@ CREATE TABLE no_key (n int)
 
 statement error (0A000)
 ALTER TABLE no_key ADD COLUMN id int PRIMARY KEY
-
-statement error (0A000)
-ALTER TABLE no_key ADD PRIMARY KEY (n)

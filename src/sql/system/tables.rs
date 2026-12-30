@@ -1,6 +1,6 @@
 //! The columns of the system tables of Postgres 16, as in its own `pg_attribute`.
 //!
-//! What it keeps as `name`, `"char"` or `pg_node_tree` is `text` here, and `real` is `numeric`. Columns of types that
+//! What it keeps as `name` or `pg_node_tree` is `text` here, and `real` is often `numeric`. Columns of types that
 //! have no such counterpart are left out. Those with a `?` can be null.
 
 use super::Definition;
@@ -10,17 +10,17 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         name: "pg_aggregate",
         oid: 2600,
         is_view: false,
-        columns: "aggfnoid oid, aggkind text, aggnumdirectargs int2, aggtransfn oid, aggfinalfn oid, \
+        columns: "aggfnoid oid, aggkind char, aggnumdirectargs int2, aggtransfn oid, aggfinalfn oid, \
                   aggcombinefn oid, aggserialfn oid, aggdeserialfn oid, aggmtransfn oid, aggminvtransfn \
-                  oid, aggmfinalfn oid, aggfinalextra bool, aggmfinalextra bool, aggfinalmodify text, \
-                  aggmfinalmodify text, aggsortop oid, aggtranstype oid, aggtransspace int4, aggmtranstype \
+                  oid, aggmfinalfn oid, aggfinalextra bool, aggmfinalextra bool, aggfinalmodify char, \
+                  aggmfinalmodify char, aggsortop oid, aggtranstype oid, aggtransspace int4, aggmtranstype \
                   oid, aggmtransspace int4, agginitval? text, aggminitval? text",
     },
     Definition {
         name: "pg_am",
         oid: 2601,
         is_view: false,
-        columns: "oid oid, amname text, amhandler oid, amtype text",
+        columns: "oid oid, amname text, amhandler oid, amtype char",
     },
     Definition {
         name: "pg_attrdef",
@@ -33,9 +33,9 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         oid: 1249,
         is_view: false,
         columns: "attrelid oid, attname text, atttypid oid, attlen int2, attnum int2, attcacheoff int4, \
-                  atttypmod int4, attndims int2, attbyval bool, attalign text, attstorage text, \
-                  attcompression text, attnotnull bool, atthasdef bool, atthasmissing bool, attidentity \
-                  text, attgenerated text, attisdropped bool, attislocal bool, attinhcount int2, \
+                  atttypmod int4, attndims int2, attbyval bool, attalign char, attstorage char, \
+                  attcompression char, attnotnull bool, atthasdef bool, atthasmissing bool, attidentity \
+                  char, attgenerated char, attisdropped bool, attislocal bool, attinhcount int2, \
                   attstattarget int2, attcollation oid, attacl? text[], attoptions? text[], attfdwoptions? \
                   text[]",
     },
@@ -50,7 +50,7 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         name: "pg_cast",
         oid: 2605,
         is_view: false,
-        columns: "oid oid, castsource oid, casttarget oid, castfunc oid, castcontext text, castmethod text",
+        columns: "oid oid, castsource oid, casttarget oid, castfunc oid, castcontext char, castmethod char",
     },
     Definition {
         name: "pg_class",
@@ -58,17 +58,17 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         is_view: false,
         columns: "oid oid, relname text, relnamespace oid, reltype oid, reloftype oid, relowner oid, relam \
                   oid, relfilenode oid, reltablespace oid, relpages int4, reltuples numeric, relallvisible \
-                  int4, reltoastrelid oid, relhasindex bool, relisshared bool, relpersistence text, \
-                  relkind text, relnatts int2, relchecks int2, relhasrules bool, relhastriggers bool, \
+                  int4, reltoastrelid oid, relhasindex bool, relisshared bool, relpersistence char, \
+                  relkind char, relnatts int2, relchecks int2, relhasrules bool, relhastriggers bool, \
                   relhassubclass bool, relrowsecurity bool, relforcerowsecurity bool, relispopulated bool, \
-                  relreplident text, relispartition bool, relrewrite oid, relacl? text[], reloptions? \
+                  relreplident char, relispartition bool, relrewrite oid, relacl? text[], reloptions? \
                   text[], relpartbound? text",
     },
     Definition {
         name: "pg_collation",
         oid: 3456,
         is_view: false,
-        columns: "oid oid, collname text, collnamespace oid, collowner oid, collprovider text, \
+        columns: "oid oid, collname text, collnamespace oid, collowner oid, collprovider char, \
                   collisdeterministic bool, collencoding int4, collcollate? text, collctype? text, \
                   colliculocale? text, collicurules? text, collversion? text",
     },
@@ -76,9 +76,9 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         name: "pg_constraint",
         oid: 2606,
         is_view: false,
-        columns: "oid oid, conname text, connamespace oid, contype text, condeferrable bool, condeferred \
+        columns: "oid oid, conname text, connamespace oid, contype char, condeferrable bool, condeferred \
                   bool, convalidated bool, conrelid oid, contypid oid, conindid oid, conparentid oid, \
-                  confrelid oid, confupdtype text, confdeltype text, confmatchtype text, conislocal bool, \
+                  confrelid oid, confupdtype char, confdeltype char, confmatchtype char, conislocal bool, \
                   coninhcount int2, connoinherit bool, conkey? int2[], confkey? int2[], conpfeqop? oid[], \
                   conppeqop? oid[], conffeqop? oid[], confdelsetcols? int2[], conexclop? oid[], conbin? \
                   text",
@@ -94,7 +94,7 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         name: "pg_database",
         oid: 1262,
         is_view: false,
-        columns: "oid oid, datname text, datdba oid, encoding int4, datlocprovider text, datistemplate \
+        columns: "oid oid, datname text, datdba oid, encoding int4, datlocprovider char, datistemplate \
                   bool, datallowconn bool, datconnlimit int4, dattablespace oid, datcollate text, datctype \
                   text, daticulocale? text, daticurules? text, datcollversion? text, datacl? text[]",
     },
@@ -108,14 +108,14 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         name: "pg_default_acl",
         oid: 826,
         is_view: false,
-        columns: "oid oid, defaclrole oid, defaclnamespace oid, defaclobjtype text, defaclacl text[]",
+        columns: "oid oid, defaclrole oid, defaclnamespace oid, defaclobjtype char, defaclacl text[]",
     },
     Definition {
         name: "pg_depend",
         oid: 2608,
         is_view: false,
         columns: "classid oid, objid oid, objsubid int4, refclassid oid, refobjid oid, refobjsubid int4, \
-                  deptype text",
+                  deptype char",
     },
     Definition {
         name: "pg_description",
@@ -127,13 +127,13 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         name: "pg_enum",
         oid: 3501,
         is_view: false,
-        columns: "oid oid, enumtypid oid, enumsortorder numeric, enumlabel text",
+        columns: "oid oid, enumtypid oid, enumsortorder float4, enumlabel text",
     },
     Definition {
         name: "pg_event_trigger",
         oid: 3466,
         is_view: false,
-        columns: "oid oid, evtname text, evtevent text, evtowner oid, evtfoid oid, evtenabled text, \
+        columns: "oid oid, evtname text, evtevent text, evtowner oid, evtfoid oid, evtenabled char, \
                   evttags? text[]",
     },
     Definition {
@@ -222,7 +222,7 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         name: "pg_operator",
         oid: 2617,
         is_view: false,
-        columns: "oid oid, oprname text, oprnamespace oid, oprowner oid, oprkind text, oprcanmerge bool, \
+        columns: "oid oid, oprname text, oprnamespace oid, oprowner oid, oprkind char, oprcanmerge bool, \
                   oprcanhash bool, oprleft oid, oprright oid, oprresult oid, oprcom oid, oprnegate oid, \
                   oprcode oid, oprrest oid, oprjoin oid",
     },
@@ -236,14 +236,14 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         name: "pg_partitioned_table",
         oid: 3350,
         is_view: false,
-        columns: "partrelid oid, partstrat text, partnatts int2, partdefid oid, partattrs int2vector, \
+        columns: "partrelid oid, partstrat char, partnatts int2, partdefid oid, partattrs int2vector, \
                   partclass oidvector, partcollation oidvector, partexprs? text",
     },
     Definition {
         name: "pg_policy",
         oid: 3256,
         is_view: false,
-        columns: "oid oid, polname text, polrelid oid, polcmd text, polpermissive bool, polroles oid[], \
+        columns: "oid oid, polname text, polrelid oid, polcmd char, polpermissive bool, polroles oid[], \
                   polqual? text, polwithcheck? text",
     },
     Definition {
@@ -251,8 +251,8 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         oid: 1255,
         is_view: false,
         columns: "oid oid, proname text, pronamespace oid, proowner oid, prolang oid, procost numeric, \
-                  prorows numeric, provariadic oid, prosupport oid, prokind text, prosecdef bool, \
-                  proleakproof bool, proisstrict bool, proretset bool, provolatile text, proparallel text, \
+                  prorows numeric, provariadic oid, prosupport oid, prokind char, prosecdef bool, \
+                  proleakproof bool, proisstrict bool, proretset bool, provolatile char, proparallel char, \
                   pronargs int2, pronargdefaults int2, prorettype oid, proargtypes oidvector, \
                   proallargtypes? oid[], proargmodes? text[], proargnames? text[], proargdefaults? text, \
                   protrftypes? oid[], prosrc text, probin? text, prosqlbody? text, proconfig? text[], \
@@ -288,7 +288,7 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         name: "pg_rewrite",
         oid: 2618,
         is_view: false,
-        columns: "oid oid, rulename text, ev_class oid, ev_type text, ev_enabled text, is_instead bool, \
+        columns: "oid oid, rulename text, ev_class oid, ev_type char, ev_enabled char, is_instead bool, \
                   ev_qual text, ev_action text",
     },
     Definition {
@@ -319,7 +319,7 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         oid: 1214,
         is_view: false,
         columns: "dbid oid, classid oid, objid oid, objsubid int4, refclassid oid, refobjid oid, deptype \
-                  text",
+                  char",
     },
     Definition {
         name: "pg_shdescription",
@@ -339,7 +339,7 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         oid: 6100,
         is_view: false,
         columns: "oid oid, subdbid oid, subname text, subowner oid, subenabled bool, subbinary bool, \
-                  substream text, subtwophasestate text, subdisableonerr bool, subpasswordrequired bool, \
+                  substream char, subtwophasestate char, subdisableonerr bool, subpasswordrequired bool, \
                   subrunasowner bool, subconninfo text, subslotname? text, subsynccommit text, \
                   subpublications text[], suborigin? text",
     },
@@ -361,7 +361,7 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         oid: 2620,
         is_view: false,
         columns: "oid oid, tgrelid oid, tgparentid oid, tgname text, tgfoid oid, tgtype int2, tgenabled \
-                  text, tgisinternal bool, tgconstrrelid oid, tgconstrindid oid, tgconstraint oid, \
+                  char, tgisinternal bool, tgconstrrelid oid, tgconstrindid oid, tgconstraint oid, \
                   tgdeferrable bool, tginitdeferred bool, tgnargs int2, tgattr int2vector, tgqual? text, \
                   tgoldtable? text, tgnewtable? text",
     },
@@ -370,10 +370,10 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         oid: 1247,
         is_view: false,
         columns: "oid oid, typname text, typnamespace oid, typowner oid, typlen int2, typbyval bool, \
-                  typtype text, typcategory text, typispreferred bool, typisdefined bool, typdelim text, \
+                  typtype char, typcategory char, typispreferred bool, typisdefined bool, typdelim char, \
                   typrelid oid, typsubscript oid, typelem oid, typarray oid, typinput oid, typoutput oid, \
-                  typreceive oid, typsend oid, typmodin oid, typmodout oid, typanalyze oid, typalign text, \
-                  typstorage text, typnotnull bool, typbasetype oid, typtypmod int4, typndims int4, \
+                  typreceive oid, typsend oid, typmodin oid, typmodout oid, typanalyze oid, typalign char, \
+                  typstorage char, typnotnull bool, typbasetype oid, typtypmod int4, typndims int4, \
                   typcollation oid, typdefaultbin? text, typdefault? text, typacl? text[]",
     },
     Definition {

@@ -10,6 +10,7 @@ use super::{
 };
 use crate::sql::USER;
 use crate::sql::catalog::{Catalog, DATABASE_NAME};
+use crate::sql::enums::Id;
 use crate::sql::error::{SqlError, code};
 use crate::sql::sequence::{Numbers, Sequence};
 use crate::sql::value::Value;
@@ -181,6 +182,15 @@ impl CatalogFunction {
             Known::System(Err(e)) => Err(e.clone()),
             _ => Err(unknown()),
         };
+        // Those of Postgres are known without the tables.
+        let title = |oid: i64| match type_title(oid) {
+            None if oid >= Id::FIRST_OID.into() => Ok(system()?.type_title(oid)),
+            title => Ok::<_, SqlError>(title),
+        };
+        let oid_of = |name: &str| match type_oid(name) {
+            None => Ok(system()?.type_oid(name)),
+            oid => Ok::<_, SqlError>(oid),
+        };
         if self.is_about_numbers() {
             return match known {
                 Known::Numbers(numbers, catalog) => numbers.call(self, catalog, args),
@@ -213,19 +223,22 @@ impl CatalogFunction {
                     Err(e) => Err(e),
                 }
             }
-            (Self::TypeName, [Value::Int(oid)]) => match type_title(*oid) {
+            (Self::TypeName, [Value::Int(oid)]) => match title(*oid)? {
                 Some(title) => text(title),
                 None => number(oid),
             },
             (Self::TypeOrNull, [Value::Text(name)]) => {
-                let found = oid_in(name).or_else(|| type_oid(name.trim()));
+                let found = match oid_in(name) {
+                    Some(oid) => Some(oid),
+                    None => oid_of(name.trim())?,
+                };
                 Ok(found.map_or(Value::Null, Value::Int))
             }
             (Self::TypeNamed, [Value::Text(name)]) => {
                 if let Some(oid) = oid_in(name) {
                     return Ok(Value::Int(oid));
                 }
-                let found = type_oid(name.trim());
+                let found = oid_of(name.trim())?;
                 let message = || format!("type \"{name}\" does not exist");
                 let found = found.ok_or_else(|| SqlError::new(code::NO_SETTING, message()));
                 Ok(Value::Int(found?))
@@ -286,6 +299,9 @@ impl CatalogFunction {
                     other => Ok(other),
                 }
             }
+            (Self::FormatType, [Value::Int(oid), _]) if *oid >= Id::FIRST_OID.into() => {
+                text(title(*oid)?.unwrap_or_else(|| "???".into()))
+            }
             // Without a length, `character` would be one with 1.
             (Self::FormatType, [Value::Int(1042), Value::Int(-1)]) => text("bpchar".into()),
             (Self::FormatType, [Value::Int(oid), modifier]) => {
@@ -301,7 +317,7 @@ impl CatalogFunction {
                     }
                     _ => String::new(),
                 };
-                text(match type_title(*oid) {
+                text(match title(*oid)? {
                     _ if *oid == 0 => "-".into(),
                     // As in `timestamp(3) without time zone`.
                     Some(title) => match title.split_once(' ') {
@@ -356,6 +372,37 @@ impl Listed {
 }
 
 impl System {
+    /// How a type is written in SQL.
+    fn type_title(&self, oid: i64) -> Option<String> {
+        let made = || {
+            let ty = self.types.with_oid(u32::try_from(oid).ok()?)?;
+            Some(ty.name().into())
+        };
+        type_title(oid).or_else(made)
+    }
+
+    /// The oid of a type by its name in Postgres or in SQL.
+    fn type_oid(&self, name: &str) -> Option<i64> {
+        let made = || {
+            let (own, is_array) = match name.strip_suffix("[]") {
+                Some(own) => (own, true),
+                None => (name, false),
+            };
+            let parts = split_names(own)?;
+            let (own, schemas) = parts.split_last()?;
+            if !schemas.is_empty() && schemas != ["public"] {
+                return None;
+            }
+            let array = || self.types.get(own.strip_prefix('_')?);
+            let (made, is_array) = match self.types.get(own) {
+                Some(made) => (made, is_array),
+                None => (array().filter(|_| !is_array)?, true),
+            };
+            Some(i64::from(made.ty.id().oid()) + i64::from(is_array))
+        };
+        type_oid(name).or_else(made)
+    }
+
     /// The oid of a table or an index by its name as in SQL, such as `public."Orders"`.
     fn find(&self, name: &str) -> Result<Option<i64>, SqlError> {
         let invalid = || SqlError::new("42602", "invalid name syntax");
@@ -420,7 +467,7 @@ impl System {
             }
             Constraint::Reference(table, reference) => {
                 let key = self.table(&reference.table);
-                let key = key.map(|(_, table)| names_of(table, &table.key));
+                let key = key.map(|(_, table)| names_of(table, reference.referred_columns(table)));
                 let actions = [
                     ("UPDATE", reference.on_update),
                     ("DELETE", reference.on_delete),

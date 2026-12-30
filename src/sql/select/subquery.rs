@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use super::dependent::check_time;
 use super::*;
+use crate::sql::expr::are_same_rows;
 use crate::sql::plan::{Kept, Named, Step, SubqueryKind, With};
 
 /// The results of all subqueries of a query.
@@ -48,7 +49,7 @@ impl Answer {
             Self::Value(value) => size_of_values(std::slice::from_ref(value)),
             // The table can be half empty.
             Self::Set(set) => {
-                let values = set.values.iter();
+                let values = set.values.iter().chain(&set.incomplete);
                 values
                     .map(|v| 2 * size_of_values(std::slice::from_ref(v)))
                     .sum()
@@ -66,19 +67,58 @@ pub(crate) struct ValueSet {
     /// Without null.
     values: HashSet<Value>,
     has_null: bool,
+    /// Rows with a null in them, which can't be found by their values.
+    incomplete: HashSet<Value>,
 }
 
 impl FromIterator<Value> for ValueSet {
     fn from_iter<I: IntoIterator<Item = Value>>(values: I) -> Self {
         let mut values: HashSet<_> = values.into_iter().collect();
         let has_null = values.remove(&Value::Null);
-        Self { values, has_null }
+        Self {
+            values,
+            has_null,
+            incomplete: HashSet::new(),
+        }
     }
 }
 
 impl ValueSet {
     pub fn values(&self) -> &HashSet<Value> {
         &self.values
+    }
+
+    /// The same for the values of [`Expr::Row`]s.
+    pub fn of_rows(rows: impl IntoIterator<Item = Value>) -> Self {
+        let is_complete =
+            |row: &Value| !matches!(row, Value::Array(items) if items.contains(&Value::Null));
+        let (values, incomplete) = rows.into_iter().partition(is_complete);
+        Self {
+            values,
+            has_null: false,
+            incomplete,
+        }
+    }
+
+    /// The result of `IN` for a row.
+    pub fn contains_row(&self, items: Vec<Value>) -> Value {
+        let row = Value::Array(items.into());
+        let Value::Array(items) = &row else {
+            unreachable!("it was just made");
+        };
+        if self.values.contains(&row) {
+            return Value::Bool(true);
+        }
+        let is_open = |other: &Value| match other {
+            Value::Array(others) => are_same_rows(items, others).is_none(),
+            _ => unreachable!("all of them are rows"),
+        };
+        let is_open = self.incomplete.iter().any(is_open)
+            || items.contains(&Value::Null) && self.values.iter().any(is_open);
+        match is_open {
+            true => Value::Null,
+            false => Value::Bool(false),
+        }
     }
 
     /// The result of `IN`, which is null if it isn't known.
@@ -336,6 +376,7 @@ pub(super) fn to_answer(
             Answer::Value(value)
         }
         SubqueryKind::Set => Answer::Set(Arc::new(values.flatten().collect())),
+        SubqueryKind::Rows => Answer::Set(Arc::new(ValueSet::of_rows(values.flatten()))),
         SubqueryKind::Array => Answer::Value(Value::array(values.flatten().collect())?),
     })
 }
@@ -346,7 +387,7 @@ impl SubqueryKind {
         match self {
             Self::Value => Some(2),
             Self::Exists => Some(1),
-            Self::Set | Self::Array => None,
+            Self::Set | Self::Rows | Self::Array => None,
         }
     }
 }

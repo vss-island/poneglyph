@@ -13,6 +13,28 @@ Every query sees one instant, on all shards and in all of its tables. Each shard
 node that got the query puts the results together. [Design your tables](../guides/design-tables.md) says how to make it read
 few rows.
 
+## Page through results
+
+Several columns can be compared at once, with the first ones that are different deciding. That finds the rows that come after the last
+one of a page:
+
+```sql
+SELECT account, id, amount FROM entries WHERE (account, id) > (1, 1) ORDER BY account, id LIMIT 2;
+```
+
+```text
+ account | id | amount
+---------+----+--------
+       1 |  2 |   -120
+       1 |  4 |    -30
+```
+
+If the primary key or an index begins with these columns in this order, every page is as fast as the first one. An `OFFSET` has to
+read all rows before it instead, and shows a row twice or not at all if others come in between.
+
+`=`, `<>`, `<`, `<=`, `>`, `>=`, `IN`, `BETWEEN`, `IS NULL` and `IS DISTINCT FROM` work with rows, as in `(account, id) IN ((1, 2), (2, 3))`. That
+looks up up to 10,000 rows by the primary key or an index. `IN` can also have a query with as many columns.
+
 ## Joins
 
 Joins can be inner, left, right, full or cross joins, with `ON`, `USING` or commas:

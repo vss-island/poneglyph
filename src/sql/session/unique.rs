@@ -157,7 +157,8 @@ impl Open {
         let old = changed.iter().map(|(_, entry)| &entry.old[0]);
         let there = find_entries(db, unique, old.map(|old| old[..first].to_vec()))?;
         // As in `write_entries`.
-        self.writes.unreferenced.insert(table.number, Time::MAX);
+        let unreferenced = &mut self.writes.unreferenced;
+        unreferenced.entry(table.number).or_insert(Time::MAX);
         for (key, entry) in changed {
             let found = there.get(&key);
             let source = Source::Unique {
@@ -207,8 +208,19 @@ impl Open {
         // If they are gone, somebody has changed the row, and the commit fails.
         let deletion = Arc::new(Step::unconditional(table, None));
         let mut deletion_number = None;
-        // No foreign key can refer to this table.
-        self.writes.unreferenced.insert(table.number, Time::MAX);
+        // Whoever has changed the rows has looked for others that refer to these values.
+        let frees = entries
+            .values()
+            .any(|e| !e.old.is_empty() && e.new.is_none());
+        let unreferenced = &mut self.writes.unreferenced;
+        unreferenced.entry(table.number).or_insert_with(|| {
+            debug_assert!(
+                !frees,
+                "nobody has looked for rows that refer to {}",
+                unique.name
+            );
+            Time::MAX
+        });
         for (key, Entry { mut old, new }) in entries {
             let source = |row: &[Value]| Source::Unique {
                 name: unique.name.clone(),
@@ -456,9 +468,10 @@ impl Open {
                 continue;
             }
             // If it is gone, the commit fails.
-            let Some(other) = catalog.table(&reference.table) else {
+            let Some(of) = catalog.table(&reference.table) else {
                 continue;
             };
+            let other = reference.target(of).ok_or_else(tables_changed)?;
             let mut wanted = BTreeMap::new();
             for (old, new) in rows {
                 let old = old.as_ref();
@@ -472,11 +485,20 @@ impl Open {
             }
             // Those of the transaction itself are there, unless it has deleted them. A search would note that it has
             // looked at them, and the commit would depend on what is in them.
-            let is_own = |key: &RowKey| self.own.get(key).is_some_and(|own| own.value.is_some());
+            let is_own = |key: &RowKey| match reference.to {
+                None => self.own.get(key).is_some_and(|own| own.value.is_some()),
+                Some(_) => self.holders.len_of(key) > 0,
+            };
             wanted.retain(|key, _| !is_own(key));
             let values = wanted.values().cloned().collect();
             for row in select::rows_with_keys(db, other, values, &self.own)? {
-                wanted.remove(&other.row_key(&row));
+                // An entry says which row has the values. If the transaction has changed that one, it has them no more.
+                let holder = reference.to.as_ref();
+                let holder =
+                    holder.map(|_| row_key(of, &row[other.key.len()..other.columns.len()]));
+                if holder.is_none_or(|key| self.own.get(&key).is_none()) {
+                    wanted.remove(&other.row_key(&row));
+                }
             }
             if let Some(key) = wanted.into_values().next() {
                 let row = insert::describe_key(other, &row_with(other, &key));

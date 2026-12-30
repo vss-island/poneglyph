@@ -3,6 +3,7 @@
 use sqlparser::ast::{ObjectType, Statement as Sql};
 
 use super::Plan;
+use super::types::plan_drop_types;
 use super::user::plan_drop_users;
 use crate::sql::bind::split_name;
 use crate::sql::error::SqlError;
@@ -42,6 +43,10 @@ pub(super) fn plan_drop(sql: &Sql) -> Result<Plan, SqlError> {
     let is_user = matches!(object_type, ObjectType::Role | ObjectType::User);
     if is_user && !has_more && !*cascade && !*restrict {
         return plan_drop_users(names, *if_exists);
+    }
+    if *object_type == ObjectType::Type && !has_more {
+        // Whatever depends on a type keeps it, also with CASCADE.
+        return plan_drop_types(names, *if_exists);
     }
     let kind = match object_type {
         ObjectType::Table => DropKind::Table,

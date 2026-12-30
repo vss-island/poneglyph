@@ -7,6 +7,7 @@ use bigdecimal::{BigDecimal, RoundingMode};
 use serde::{Deserialize, Serialize};
 
 use super::addition::load_row;
+use super::enums::{self, Definition, ENUM_VERSION, Enum, Made, Types};
 use super::error::{SqlError, code};
 use super::expr::Expr;
 use super::interval::Interval;
@@ -100,8 +101,17 @@ pub(crate) struct Unique {
     /// False if it was added to a table with rows, and some of these may not have their entries yet. Whoever changes
     /// such a row must look. Those that are there are always right.
     pub is_filled: bool,
-    /// False for `CREATE UNIQUE INDEX`, which does the same but isn't shown as a constraint.
-    pub is_constraint: bool,
+    pub kind: UniqueKind,
+}
+
+/// They all keep values apart in the same way.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum UniqueKind {
+    /// That of a table that got it later. Its rows keep their hidden key, see [`Column::row_id`].
+    PrimaryKey,
+    Constraint,
+    /// `CREATE UNIQUE INDEX`, which isn't shown as a constraint.
+    Index,
 }
 
 impl TableIndex {
@@ -113,19 +123,19 @@ impl TableIndex {
         index: &NewIndex,
     ) -> Option<Self> {
         let is_there = |i: &usize| table.columns.get(*i).is_some_and(|c| !c.is_dropped());
-        let unique = || Arc::new(Unique::new(name, number, table, index));
+        let unique = |kind| Arc::new(Unique::new(name, number, table, index, kind));
         index.columns.iter().all(is_there).then(|| Self {
             number: number.0,
             columns: index.columns.clone(),
-            unique: index.is_unique.then(unique),
+            unique: index.unique.map(unique),
         })
     }
 
-    /// Whether it is that of a `UNIQUE` constraint.
+    /// Whether it is that of a constraint.
     pub fn is_constraint(&self) -> bool {
         self.unique
             .as_ref()
-            .is_some_and(|unique| unique.is_constraint)
+            .is_some_and(|unique| unique.kind != UniqueKind::Index)
     }
 
     /// The transaction that uses it also makes it, see [`Table::is_new`].
@@ -154,6 +164,7 @@ impl Unique {
         (number, version): (TableNumber, Version),
         table: &Table,
         index: &NewIndex,
+        kind: UniqueKind,
     ) -> Self {
         let columns = &index.columns;
         let all = columns.iter().chain(&table.key).map(|index| Column {
@@ -181,7 +192,7 @@ impl Unique {
             name: name.into(),
             entries: Arc::new(entries),
             is_filled: index.is_filled,
-            is_constraint: index.is_constraint,
+            kind,
         }
     }
 }
@@ -192,9 +203,8 @@ pub(crate) struct NewIndex {
     /// The name of the table.
     pub table: String,
     pub columns: Vec<usize>,
-    pub is_unique: bool,
-    /// Whether it is that of a `UNIQUE` constraint.
-    pub is_constraint: bool,
+    /// Set if it keeps values apart.
+    pub unique: Option<UniqueKind>,
     /// See [`Unique::is_filled`]. True for other indexes.
     pub is_filled: bool,
 }
@@ -206,6 +216,7 @@ pub(crate) enum Listing {
     Sequence((TableNumber, Version), String, NewSequence),
     User(String, User),
     View(Arc<View>),
+    Type(Made),
 }
 
 impl Listing {
@@ -229,6 +240,13 @@ impl Listing {
             let (name, user) = user::decode(number, name, definition)?;
             return Some(Self::User(name, user));
         }
+        if version == Value::Int(ENUM_VERSION) {
+            let ty = Definition::decode(definition)?;
+            let is_named = enums::entry_name(&ty.name) == name.into();
+            let entry = (number, redefined);
+            let ty = ty.share();
+            return is_named.then_some(Self::Type(Made { entry, ty }));
+        }
         let Value::Int(version) = version else {
             return None;
         };
@@ -247,12 +265,14 @@ impl Listing {
 
 /// Says that a definition is one of an index. Those of tables have lower ones.
 const INDEX_VERSION: i64 = 5;
-/// The same for those that keep values apart: whether each is of a constraint, and whether it is filled.
-const UNIQUE_VERSIONS: [(i64, bool, bool); 4] = [
-    (6, true, true),
-    (9, true, false),
-    (16, false, true),
-    (17, false, false),
+/// The same for those that keep values apart, and whether each is filled.
+const UNIQUE_VERSIONS: [(i64, UniqueKind, bool); 6] = [
+    (6, UniqueKind::Constraint, true),
+    (9, UniqueKind::Constraint, false),
+    (16, UniqueKind::Index, true),
+    (17, UniqueKind::Index, false),
+    (21, UniqueKind::PrimaryKey, true),
+    (22, UniqueKind::PrimaryKey, false),
 ];
 
 impl NewIndex {
@@ -262,18 +282,16 @@ impl NewIndex {
         Self {
             table: table.name.clone(),
             columns: index.columns.clone(),
-            is_unique: unique.is_some(),
-            is_constraint: unique.is_some_and(|unique| unique.is_constraint),
+            unique: unique.map(|unique| unique.kind),
             is_filled: unique.is_none_or(|unique| unique.is_filled),
         }
     }
 
     pub fn encode(&self) -> Arc<[u8]> {
-        let kind = (self.is_constraint, self.is_filled);
         let mut versions = UNIQUE_VERSIONS.iter();
-        let version = match versions.find(|v| (v.1, v.2) == kind) {
-            Some((version, ..)) if self.is_unique => *version,
-            _ => INDEX_VERSION,
+        let version = match versions.find(|v| (Some(v.1), v.2) == (self.unique, self.is_filled)) {
+            Some((version, ..)) => *version,
+            None => INDEX_VERSION,
         };
         let start = [
             Value::Int(version),
@@ -305,8 +323,7 @@ impl NewIndex {
         (!columns.is_empty() && columns.len() as i64 == *count).then(|| Self {
             table: table.clone(),
             columns,
-            is_unique: unique.is_some(),
-            is_constraint: unique.is_some_and(|v| v.1),
+            unique: unique.map(|v| v.1),
             is_filled: unique.is_none_or(|v| v.2),
         })
     }
@@ -317,10 +334,12 @@ impl NewIndex {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Reference {
     pub name: String,
-    /// One for each column of the other table's primary key, in the same order.
+    /// One for each column of the other table's primary key or `UNIQUE` constraint, in the same order.
     pub columns: Vec<usize>,
     /// The name of the other table.
     pub table: String,
+    /// The columns of the `UNIQUE` constraint there. Without them, it is about the primary key.
+    pub to: Option<Vec<usize>>,
     /// See [`Check::is_valid`].
     pub is_valid: bool,
     pub deferral: Deferral,
@@ -329,6 +348,22 @@ pub(crate) struct Reference {
 }
 
 impl Reference {
+    /// The columns of the other table that it is about.
+    pub fn referred_columns<'a>(&'a self, other: &'a Table) -> &'a [usize] {
+        self.to.as_ref().unwrap_or(&other.key)
+    }
+
+    /// The table whose primary key has the values that it is about. That is the other table, or the one with the
+    /// entries of the `UNIQUE` constraint. `None` if there is no such constraint.
+    pub fn target<'a>(&self, other: &'a Arc<Table>) -> Option<&'a Arc<Table>> {
+        let Some(to) = &self.to else {
+            return Some(other);
+        };
+        let mut uniques = other.uniques();
+        let (_, unique) = uniques.find(|(index, u)| u.is_filled && index.columns == *to)?;
+        Some(&unique.entries)
+    }
+
     pub fn on_delete(&self) -> Action {
         self.on_delete
     }
@@ -488,8 +523,26 @@ impl Numbered {
     const ALL: [Self; 3] = [Self::ByDefault, Self::Always, Self::Serial];
 }
 
-/// The number that stands for a type in a definition. `None` if no column of a table can have it.
-pub(super) fn stored_code(ty: Type) -> Option<i64> {
+/// What a definition has for a type, which is a number if it is a built-in one. `None` if no column of a table can have
+/// it.
+pub(super) fn to_stored(ty: Type) -> Option<Value> {
+    let is_array = ty.element().is_some();
+    match ty.enumeration() {
+        Some(ty) => Some(ty.store(is_array)),
+        None => stored_code(ty).map(Value::Int),
+    }
+}
+
+/// Reads what [`to_stored`] has made.
+pub(super) fn from_stored(stored: &Value) -> Option<Type> {
+    match stored {
+        Value::Int(code) => type_with(*code),
+        Value::Array(parts) => Enum::load(parts),
+        _ => None,
+    }
+}
+
+fn stored_code(ty: Type) -> Option<i64> {
     if let Type::Char(length) = ty {
         return Some(CHARS + i64::from(length));
     }
@@ -511,7 +564,12 @@ fn is_new_type(ty: Type) -> bool {
     ty.element().is_some() || matches!(ty, Type::Char(_))
 }
 
-pub(super) fn stored_type(code: i64) -> Option<Type> {
+/// The same for version 18.
+fn is_newest_type(ty: Type) -> bool {
+    ty == Type::Letter || ty.enumeration().is_some()
+}
+
+fn type_with(code: i64) -> Option<Type> {
     if code >= CHARS {
         return Some(Type::Char(u32::try_from(code - CHARS).ok()?));
     }
@@ -574,6 +632,28 @@ impl Column {
     /// Applies the limits of the column to a value of its type.
     pub fn check(&self, value: Value) -> Result<Value, SqlError> {
         self.limit.check(value)
+    }
+}
+
+/// Gives labels that were stored the names that they have now.
+fn with_names(ty: Type, value: &mut Value) {
+    let Some(ty) = ty.enumeration() else {
+        return;
+    };
+    match value {
+        Value::Enum(label) => {
+            if let Some(known) = ty.definition().label_at(label.order) {
+                *label = known.clone();
+            }
+        }
+        Value::Array(items) => {
+            let items = items.iter().cloned().map(|mut item| {
+                with_names(Type::Enum(ty), &mut item);
+                item
+            });
+            *value = Value::Array(items.collect());
+        }
+        _ => {}
     }
 }
 
@@ -745,13 +825,32 @@ impl Table {
         of_column.max_by_key(|sequence| sequence.number)
     }
 
-    /// The name of the primary key, or `None` if the table was made without one, see [`Column::row_id`].
+    /// Whether the table was made without a primary key, see [`Column::row_id`].
+    pub fn has_hidden_key(&self) -> bool {
+        let mut key = self.key.iter();
+        key.any(|index| self.columns[*index].is_dropped())
+    }
+
+    /// The name of the primary key, or `None` if it has none that anybody can see.
     pub fn key_name(&self) -> Option<String> {
-        let is_row_id = self
-            .key
-            .iter()
-            .any(|index| self.columns[*index].is_dropped());
-        (!is_row_id).then(|| format!("{}_pkey", self.name))
+        match self.has_hidden_key() {
+            true => self.later_key().map(|(_, unique)| unique.name.clone()),
+            false => Some(format!("{}_pkey", self.name)),
+        }
+    }
+
+    /// The columns of the primary key, or `None` if it has none that anybody can see.
+    pub fn visible_key(&self) -> Option<&[usize]> {
+        match self.has_hidden_key() {
+            true => self.later_key().map(|(index, _)| &index.columns[..]),
+            false => Some(&self.key),
+        }
+    }
+
+    /// The primary key that the table got after it was made.
+    fn later_key(&self) -> Option<(&TableIndex, &Unique)> {
+        let mut uniques = self.uniques();
+        uniques.find(|(_, unique)| unique.kind == UniqueKind::PrimaryKey)
     }
 
     pub fn column(&self, name: &str) -> Option<usize> {
@@ -803,7 +902,11 @@ impl Table {
         for column in &self.columns {
             row.push(match &column.missing {
                 Some(value) if bytes.is_empty() => value.clone(),
-                _ => Value::load(&mut bytes)?,
+                _ => {
+                    let mut value = Value::load(&mut bytes)?;
+                    with_names(column.ty, &mut value);
+                    value
+                }
             });
         }
         bytes.is_empty().then_some(row)
@@ -824,7 +927,10 @@ impl Table {
                         *place = value.clone();
                     }
                 }
-                _ if *is_read => place.load_from(&mut bytes)?,
+                _ if *is_read => {
+                    place.load_from(&mut bytes)?;
+                    with_names(column.ty, place);
+                }
                 _ => Value::skip(&mut bytes)?,
             }
         }
@@ -846,7 +952,8 @@ impl Table {
         uniques.filter_map(|index| Some((index, &**index.unique.as_ref()?)))
     }
 
-    /// The key of the row in `other` that these values refer to, or `None` if one of them is null.
+    /// The key of the row in `other` that these values refer to, or `None` if one of them is null. `other` is what
+    /// [`Reference::target`] returns.
     pub fn referred(reference: &Reference, other: &Self, values: &[Value]) -> Option<RowKey> {
         let values = reference.columns.iter().map(|index| &values[*index]);
         other.key_of(values)
@@ -946,7 +1053,10 @@ impl Table {
         let is_deferrable = |r: &Reference| r.deferral != Deferral::Never;
         let has_action =
             |r: &Reference| (r.on_delete, r.on_update) != (Action::Nothing, Action::Nothing);
+        let is_to_unique = |r: &Reference| r.to.is_some();
         let version = match &self.placed_by {
+            Some(_) if self.references.iter().any(is_to_unique) => 20,
+            Some(_) if self.columns.iter().any(|c| is_newest_type(c.ty)) => 18,
             Some(_) if self.columns.iter().any(|c| is_new_type(c.ty)) => 14,
             Some(_) if self.references.iter().any(has_action) => 12,
             Some(_) if self.references.iter().any(is_deferrable) => 10,
@@ -961,7 +1071,7 @@ impl Table {
         put(Value::Int(self.columns.len() as i64));
         for c in &self.columns {
             put(Value::Text(c.name.clone()));
-            put(Value::Int(stored_code(c.ty).expect("all types are listed")));
+            put(to_stored(c.ty).expect("all types are listed"));
             let limit = match c.limit {
                 Limit::None => [0, 0, 0],
                 Limit::Length(n) => [1, n, 0],
@@ -1035,6 +1145,13 @@ impl Table {
                 put(Value::Int(reference.on_update as i64));
             }
         }
+        if version >= 20 {
+            for reference in &self.references {
+                let to = reference.to.iter().flatten();
+                let to = to.map(|index| Value::Int(*index as i64));
+                put(Value::Array(to.collect()));
+            }
+        }
         out.into()
     }
 
@@ -1047,7 +1164,7 @@ impl Table {
             }
         }
         let version = int(input)?;
-        if !matches!(version, 1..=4 | 7 | 8 | 10 | 12 | 14) {
+        if !matches!(version, 1..=4 | 7 | 8 | 10 | 12 | 14 | 18 | 20) {
             return None;
         }
         let mut columns = Vec::new();
@@ -1055,8 +1172,8 @@ impl Table {
             let Value::Text(name) = Value::load(input)? else {
                 return None;
             };
-            let ty = stored_type(int(input)?)?;
-            if version < 14 && is_new_type(ty) {
+            let ty = from_stored(&Value::load(input)?)?;
+            if version < 14 && is_new_type(ty) || version < 18 && is_newest_type(ty) {
                 return None;
             }
             let [kind, a, b] = [int(input)?, int(input)?, int(input)?];
@@ -1100,6 +1217,9 @@ impl Table {
                 default,
                 missing: None,
             };
+            if let Some(Default::Constant(value)) = &mut column.default {
+                with_names(ty, value);
+            }
             if let Some(sql) = computed {
                 column.default = plan::stored_default(&sql, &column).ok()?;
             }
@@ -1141,6 +1261,7 @@ impl Table {
                     name,
                     columns,
                     table,
+                    to: None,
                     is_valid: true,
                     deferral: Deferral::Never,
                     on_delete: Action::Nothing,
@@ -1151,7 +1272,8 @@ impl Table {
         if version >= 7 {
             for column in &mut columns {
                 let has_value = Value::load(input)? == Value::Bool(true);
-                let value = Value::load(input)?;
+                let mut value = Value::load(input)?;
+                with_names(column.ty, &mut value);
                 column.missing = has_value.then_some(value);
             }
         }
@@ -1177,6 +1299,19 @@ impl Table {
                 for action in [&mut reference.on_delete, &mut reference.on_update] {
                     *action = *Action::ALL.get(usize::try_from(int(input)?).ok()?)?;
                 }
+            }
+        }
+        if version >= 20 {
+            for reference in &mut references {
+                let Value::Array(to) = Value::load(input)? else {
+                    return None;
+                };
+                let to = to.iter().map(|index| match index {
+                    Value::Int(index) => usize::try_from(*index).ok(),
+                    _ => None,
+                });
+                let to: Vec<_> = to.collect::<Option<_>>()?;
+                reference.to = (!to.is_empty()).then_some(to);
             }
         }
         let valid = input.is_empty()
@@ -1253,6 +1388,7 @@ pub(crate) struct Catalog {
     sequences: Sequences,
     views: BTreeMap<String, Arc<View>>,
     pub users: Users,
+    pub types: Types,
     /// What the system tables show of it, once somebody has asked.
     system: OnceLock<Arc<System>>,
     /// The tables that refer to the one with this name, and which of their references do.
@@ -1337,6 +1473,7 @@ impl Catalog {
         let mut indexes = HashMap::new();
         let mut sequences = Sequences::default();
         let mut users = Users::default();
+        let mut types = Types::default();
         let mut views = BTreeMap::new();
         // After TRUNCATE, a sequence can come before its table.
         let is_part =
@@ -1357,6 +1494,7 @@ impl Catalog {
                     sequences.add(of, number, name, &new, false)?;
                 }
                 Listing::User(name, user) => users.insert(name, user),
+                Listing::Type(made) => types.insert(made),
                 Listing::View(view) => {
                     views.insert(view.name.clone(), view);
                 }
@@ -1373,6 +1511,7 @@ impl Catalog {
             sequences,
             views,
             users,
+            types,
             changes,
             edition,
             list: [].into(),
@@ -1449,6 +1588,7 @@ impl Catalog {
                 added.ok_or_else(changed)?;
             }
             Listing::User(name, user) => new.users.insert(name, user),
+            Listing::Type(made) => new.types.insert(made),
             Listing::View(view) => {
                 new.views.insert(view.name.clone(), view);
             }
@@ -1586,6 +1726,15 @@ impl Catalog {
         referrers.map(|(table, index)| (table, &table.references[*index]))
     }
 
+    /// Finds what [`Reference::target`] returned, by its number.
+    pub fn target_with(&self, number: TableNumber) -> Option<&Arc<Table>> {
+        self.table_with(number).or_else(|| {
+            let mut uniques = self.all_tables().flat_map(|table| table.uniques());
+            let found = uniques.find(|(index, _)| index.number == number);
+            found.map(|(_, unique)| &unique.entries)
+        })
+    }
+
     /// Finds a table by its name with an optional schema.
     pub fn find(&self, schema: Option<&str>, name: &str) -> Result<Relation, SqlError> {
         if let Some(table) = SchemaTable::find(schema, name) {
@@ -1678,14 +1827,13 @@ mod tests {
 
     #[test]
     fn an_index_can_be_read_back_and_fits_its_table() {
-        let kinds = UNIQUE_VERSIONS.iter().map(|v| (true, v.1, v.2));
-        for (is_unique, is_constraint, is_filled) in kinds.chain([(false, false, true)]) {
+        let kinds = UNIQUE_VERSIONS.iter().map(|v| (Some(v.1), v.2));
+        for (kind, is_filled) in kinds.chain([(None, true)]) {
             let number = TableNumber::new(9);
             let index = NewIndex {
                 table: "orders".into(),
                 columns: vec![4, 1],
-                is_unique,
-                is_constraint,
+                unique: kind,
                 is_filled,
             };
             let bytes = index.encode();
@@ -1712,7 +1860,7 @@ mod tests {
             assert!(found.has("i") && found.table("i").is_none() && found.changes == 2);
             assert!(catalog(&[5]).is_none());
             let unique = index.unique.as_ref().map(|unique| unique.is_filled);
-            assert_eq!(unique, is_unique.then_some(is_filled));
+            assert_eq!(unique, kind.map(|_| is_filled));
             let alone = Listing::Index((number, 0), "i".into(), index_of_nothing());
             assert!(Catalog::of([alone], 1, Time::ZERO).is_none());
             // The table was dropped while a statement was making an index for it.
@@ -1729,8 +1877,7 @@ mod tests {
         NewIndex {
             table: "nothing".into(),
             columns: vec![0],
-            is_unique: false,
-            is_constraint: false,
+            unique: None,
             is_filled: true,
         }
     }
@@ -1784,6 +1931,7 @@ mod tests {
                 name: name.into(),
                 columns: vec![1, 0],
                 table: "customers".into(),
+                to: None,
                 is_valid: name == "a",
                 deferral,
                 on_delete: Action::Nothing,

@@ -12,6 +12,7 @@ use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta,
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::enums::{Enum, Label};
 use super::error::{SqlError, code};
 use super::float::{Double, Real};
 use super::interval::Interval;
@@ -56,6 +57,10 @@ pub enum Type {
     /// `character(n)`, or `bpchar` with 0. The values are `Text` without the spaces at the end, which don't count in
     /// comparisons and in other types. They only come back in what the client gets.
     Char(u32),
+    /// `"char"`, which the system tables have for kinds. The values are `Text` with one byte, or none.
+    Letter,
+    /// One that somebody has made with `CREATE TYPE`.
+    Enum(Enum),
 }
 
 /// What the number of a [`Type::Named`] is of.
@@ -69,12 +74,22 @@ pub enum Named {
     Schema,
 }
 
-/// The type of what is in an array, by its place in [`Type::ELEMENTS`].
+/// The type of what is in an array.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Element(Item);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+enum Item {
+    Known(Known),
+    Enum(Enum),
+}
+
+/// A place in [`Type::ELEMENTS`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "u8")]
-pub struct Element(u8);
+struct Known(u8);
 
-impl TryFrom<u8> for Element {
+impl TryFrom<u8> for Known {
     type Error = &'static str;
 
     fn try_from(index: u8) -> Result<Self, Self::Error> {
@@ -84,14 +99,21 @@ impl TryFrom<u8> for Element {
 }
 
 impl Element {
+    const fn known(index: u8) -> Self {
+        Self(Item::Known(Known(index)))
+    }
+
     pub(crate) const fn ty(self) -> Type {
-        Type::ELEMENTS[self.0 as usize]
+        match self.0 {
+            Item::Known(index) => Type::ELEMENTS[index.0 as usize],
+            Item::Enum(ty) => Type::Enum(ty),
+        }
     }
 }
 
 impl Type {
     /// Those that a column of a table can have. Its place here is what a table stores, so new ones go to the end.
-    pub(crate) const ALL: [Self; 17] = [
+    pub(crate) const ALL: [Self; 18] = [
         Self::Bool,
         Self::Int2,
         Self::Int4,
@@ -109,6 +131,7 @@ impl Type {
         Self::Interval,
         Self::Json,
         Self::Jsonb,
+        Self::Letter,
     ];
 
     /// Those that the items of an array can have.
@@ -134,7 +157,7 @@ impl Type {
     ];
 
     /// `text[]`
-    pub(crate) const TEXTS: Self = Self::Array(Element(5));
+    pub(crate) const TEXTS: Self = Self::Array(Element::known(5));
 
     pub fn name(self) -> &'static str {
         match self {
@@ -162,6 +185,8 @@ impl Type {
             Self::Json => "json",
             Self::Jsonb => "jsonb",
             Self::Char(_) => "character",
+            Self::Letter => "\"char\"",
+            Self::Enum(ty) => ty.title(),
             Self::Array(element) => match element.ty() {
                 Self::Bool => "boolean[]",
                 Self::Int2 => "smallint[]",
@@ -181,7 +206,12 @@ impl Type {
                 Self::Json => "json[]",
                 Self::Jsonb => "jsonb[]",
                 Self::Oid => "oid[]",
-                Self::Named(_) | Self::Array(_) | Self::Vector(_) | Self::Char(_) => {
+                Self::Enum(ty) => ty.title_of_array(),
+                Self::Named(_)
+                | Self::Array(_)
+                | Self::Vector(_)
+                | Self::Char(_)
+                | Self::Letter => {
                     unreachable!("no array has these in it")
                 }
             },
@@ -213,7 +243,8 @@ impl Type {
             Self::Json => (114, 199),
             Self::Jsonb => (3802, 3807),
             Self::Char(_) => (1042, 1014),
-            Self::Array(_) => (0, 0),
+            Self::Letter => (18, 1002),
+            Self::Array(_) | Self::Enum(_) => (0, 0),
             Self::Vector(element) => match element.ty() {
                 Self::Oid => (30, 1013),
                 _ => (22, 1006),
@@ -224,15 +255,19 @@ impl Type {
     /// The number by which clients know the type.
     pub(crate) fn oid(self) -> u32 {
         match self {
+            Self::Enum(ty) => ty.id().oid(),
+            Self::Array(Element(Item::Enum(ty))) => ty.id().oid() + 1,
             Self::Array(element) => element.ty().numbers().1,
             ty => ty.numbers().0,
         }
     }
 
+    /// Not for those of [`Types`](super::enums::Types).
     pub(crate) fn from_oid(oid: u32) -> Option<Self> {
-        // Other types of Postgres for text: varchar, name and "char".
+        // Other types of Postgres for text: varchar and name.
         match oid {
-            1043 | 19 | 18 => return Some(Self::Text),
+            18 => return Some(Self::Letter),
+            1043 | 19 => return Some(Self::Text),
             1042 => return Some(Self::Char(0)),
             1015 | 1014 | 1003 | 1002 => return Self::Text.array(),
             22 => return Self::Int2.vector(),
@@ -250,11 +285,13 @@ impl Type {
 
     /// The type of arrays of this one, or `None` if it is an array itself.
     pub(crate) fn array(self) -> Option<Self> {
-        if let Self::Char(_) = self {
-            return Self::Text.array();
+        match self {
+            Self::Char(_) | Self::Letter => return Self::Text.array(),
+            Self::Enum(ty) => return Some(Self::Array(Element(Item::Enum(ty)))),
+            _ => {}
         }
         let index = Self::ELEMENTS.iter().position(|ty| *ty == self)?;
-        Some(Self::Array(Element(index as u8)))
+        Some(Self::Array(Element::known(index as u8)))
     }
 
     fn vector(self) -> Option<Self> {
@@ -278,6 +315,22 @@ impl Type {
         }
     }
 
+    /// The type itself, or that of the items, if somebody has made it.
+    pub(crate) fn enumeration(self) -> Option<Enum> {
+        match self.element().unwrap_or(self) {
+            Self::Enum(ty) => Some(ty),
+            _ => None,
+        }
+    }
+
+    /// The same with another definition of the type that [`Self::enumeration`] returns.
+    pub(crate) fn with_enumeration(self, new: Enum) -> Self {
+        match self {
+            Self::Enum(_) => Self::Enum(new),
+            _ => Self::Array(Element(Item::Enum(new))),
+        }
+    }
+
     pub(crate) fn is_integer(self) -> bool {
         self.integer_range().is_some()
     }
@@ -293,13 +346,13 @@ impl Type {
 
     /// Whether its values are texts, which can be compared with those of the other such types.
     pub(crate) fn is_text(self) -> bool {
-        matches!(self, Self::Text | Self::Char(_))
+        matches!(self, Self::Text | Self::Char(_) | Self::Letter)
     }
 
     /// What it is for functions and operators that take a text.
     pub(crate) fn without_length(self) -> Self {
         match self {
-            Self::Char(_) => Self::Text,
+            Self::Char(_) | Self::Letter => Self::Text,
             ty => ty,
         }
     }
@@ -357,6 +410,7 @@ pub enum Value {
     Bytea(Vec<u8>),
     Interval(Interval),
     Jsonb(Jsonb),
+    Enum(Label),
     /// Only with one dimension, and numbered from 1. All that aren't null have the same type.
     Array(Arc<[Value]>),
 }
@@ -403,6 +457,7 @@ impl Value {
             (Self::Bytea(a), Self::Bytea(b)) => a.cmp(b),
             (Self::Interval(a), Self::Interval(b)) => a.cmp(b),
             (Self::Jsonb(a), Self::Jsonb(b)) => a.cmp(b),
+            (Self::Enum(a), Self::Enum(b)) => a.cmp(b),
             (Self::Array(a), Self::Array(b)) => {
                 let mut pairs = a.iter().zip(&**b).map(|(a, b)| a.order(b));
                 let differ = pairs.find(|order| order.is_ne());
@@ -445,6 +500,15 @@ impl Value {
         Ok(match ty {
             Type::Text => Self::Text(checked_text(text)?.into()),
             Type::Char(_) => Self::Text(checked_text(text)?.trim_end_matches(' ').into()),
+            Type::Letter => {
+                // Like Postgres, which has room for no more.
+                let first = checked_text(text)?.chars().next();
+                Self::Text(
+                    first
+                        .filter(char::is_ascii)
+                        .map_or(String::new(), Into::into),
+                )
+            }
             Type::Json => {
                 json::check(checked_text(text)?)?;
                 Self::Text(text.into())
@@ -488,6 +552,7 @@ impl Value {
             Type::Double => Self::Double(Double::parse(trimmed).ok_or_else(invalid)??),
             Type::Bytea => Self::Bytea(parse_bytea(text)?),
             Type::Interval => Self::Interval(Interval::parse(text, None)?),
+            Type::Enum(ty) => ty.parse(text)?,
             Type::Timestamptz | Type::Timestamp | Type::Date | Type::Time => {
                 let parsed = match ty {
                     Type::Date => parse_date(trimmed).map(Self::Date),
@@ -588,7 +653,9 @@ impl Value {
                 Self::Bool(b) => b.to_string(),
                 value => value.to_string(),
             }),
-            (value, Type::Char(_)) => value.cast(from, Type::Text)?.cast(Type::Text, to)?,
+            (value, Type::Char(_) | Type::Letter) => {
+                value.cast(from, Type::Text)?.cast(Type::Text, to)?
+            }
             _ => {
                 let message = format!("cannot cast type {from} to {to}");
                 return Err(SqlError::new(code::NO_FUNCTION, message));
@@ -649,6 +716,7 @@ impl Value {
             Self::Numeric(n) => numeric_to_binary(n, out),
             Self::Text(text) => match ty {
                 Type::Char(length) => out.extend(padded(text, length).as_bytes()),
+                Type::Letter if text.is_empty() => out.push(0),
                 _ => out.extend(text.as_bytes()),
             },
             Self::Uuid(id) => out.extend(id.as_bytes()),
@@ -659,6 +727,7 @@ impl Value {
             Self::Timestamp(t) => out.extend((t - POSTGRES_EPOCH).to_be_bytes()),
             Self::Time(t) => out.extend(t.to_be_bytes()),
             Self::Bytea(bytes) => out.extend(bytes),
+            Self::Enum(label) => out.extend(label.name.as_bytes()),
             Self::Jsonb(json) => {
                 // The version of this form
                 out.push(1);
@@ -725,7 +794,9 @@ impl Value {
                 Ok(text) => Some(Self::Text(checked_text(text)?.into())),
                 Err(_) => None,
             },
-            Type::Char(_) => match std::str::from_utf8(bytes) {
+            Type::Letter if bytes == [0] => Some(Self::Text(String::new())),
+            Type::Letter if bytes.len() != 1 => None,
+            Type::Char(_) | Type::Letter | Type::Enum(_) => match std::str::from_utf8(bytes) {
                 Ok(text) => Some(Self::parse(text, ty)?),
                 Err(_) => None,
             },
@@ -849,6 +920,12 @@ impl Value {
             }
             Self::Bytea(bytes) => put(13, bytes),
             Self::Jsonb(json) => put(15, json.as_str().as_bytes()),
+            Self::Enum(label) => {
+                out.push(16);
+                out.extend(label.order.to_le_bytes());
+                out.extend((label.name.len() as u32).to_le_bytes());
+                out.extend(label.name.as_bytes());
+            }
             Self::Interval(span) => {
                 out.push(14);
                 out.extend(span.months.to_le_bytes());
@@ -885,6 +962,7 @@ impl Value {
             Self::Bytea(bytes) => store_sorted_bytes(bytes, out),
             Self::Interval(span) => out.extend(span.sorted_bytes()),
             Self::Uuid(id) => out.extend(id.as_bytes()),
+            Self::Enum(label) => out.extend(of_int(label.order)),
         }
     }
 
@@ -894,7 +972,7 @@ impl Value {
     pub(crate) fn is_whole_in_keys(ty: Type) -> bool {
         match ty {
             Type::Bool | Type::Int2 | Type::Int4 | Type::Int8 | Type::Uuid => true,
-            Type::Text | Type::Char(_) => true,
+            Type::Text | Type::Char(_) | Type::Letter | Type::Enum(_) => true,
             Type::Timestamptz | Type::Date | Type::Timestamp | Type::Time | Type::Bytea => true,
             Type::Numeric | Type::Real | Type::Double | Type::Interval => false,
             // No index has these.
@@ -920,10 +998,11 @@ impl Value {
             Type::Time => Self::Time(int(input)?),
             Type::Date => Self::Date((u32::from_be_bytes(take(input)?) ^ 1 << 31) as i32),
             Type::Uuid => Self::Uuid(Uuid::from_bytes(take(input)?)),
-            Type::Text | Type::Char(_) => {
+            Type::Text | Type::Char(_) | Type::Letter => {
                 Self::Text(String::from_utf8(load_sorted_bytes(input)?).ok()?)
             }
             Type::Bytea => Self::Bytea(load_sorted_bytes(input)?),
+            Type::Enum(ty) => Self::Enum(ty.definition().label_at(int(input)?)?.clone()),
             _ => return None,
         })
     }
@@ -988,6 +1067,10 @@ impl Value {
             [12] => Self::Time(i64::from_le_bytes(take(input)?)),
             [13] => Self::Bytea(bytes(input)?.into()),
             [15] => Self::Jsonb(Jsonb::from_stored(std::str::from_utf8(bytes(input)?).ok()?)),
+            [16] => Self::Enum(Label {
+                order: i64::from_le_bytes(take(input)?),
+                name: std::str::from_utf8(bytes(input)?).ok()?.into(),
+            }),
             [14] => Self::Interval(Interval {
                 months: i32::from_le_bytes(take(input)?),
                 days: i32::from_le_bytes(take(input)?),
@@ -1050,6 +1133,7 @@ impl fmt::Display for Value {
             Self::Real(n) => n.fmt(f),
             Self::Double(n) => n.fmt(f),
             Self::Interval(span) => span.fmt(f),
+            Self::Enum(label) => f.write_str(&label.name),
             Self::Jsonb(json) => f.write_str(json.as_str()),
             Self::Bytea(bytes) => {
                 f.write_str("\\x")?;

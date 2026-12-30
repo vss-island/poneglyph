@@ -1,0 +1,921 @@
+# Types made with CREATE TYPE … AS ENUM.
+
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')
+
+statement error (42710)
+CREATE TYPE mood AS ENUM ('sad')
+
+statement ok
+CREATE TYPE bad AS ENUM ('')
+
+statement ok
+CREATE TYPE "Odd Name" AS ENUM ('A b', 'c"d', 'e,f', 'it''s')
+
+query 
+SELECT 'ok'::mood
+----
+ok
+
+query error (22P02)
+SELECT 'nope'::mood
+
+query error (22P02)
+SELECT ' ok'::mood
+
+query error (22P02)
+SELECT 'OK'::mood
+
+query 
+SELECT NULL::mood
+----
+NULL
+
+query 
+SELECT CAST('ok' AS mood) AS x, mood 'sad'
+----
+ok sad
+
+query error (42704)
+SELECT 'ok'::nomood
+
+query error (22P02)
+SELECT 'A b'::"Odd Name", 'zz'::"Odd Name"
+
+query 
+SELECT 'sad'::mood < 'ok'::mood, 'happy'::mood > 'ok'::mood, 'ok'::mood = 'ok', 'ok' <> 'ok'::mood
+----
+t t t f
+
+query error (42883)
+SELECT 'sad'::mood = 'sad'::text
+
+query error (42883)
+SELECT 'sad'::mood = 1
+
+query 
+SELECT 'sad'::mood || 'x'
+----
+sadx
+
+query 
+SELECT 'sad'::mood::text || 'x'
+----
+sadx
+
+query 
+SELECT 'sad'::text::mood
+----
+sad
+
+query 
+SELECT 'sad'::varchar(10)::mood, 'sad'::mood::varchar(2), 'sad'::mood::char(5)
+----
+sad sa "sad  "
+
+query error (42846)
+SELECT 1::mood
+
+query error (42846)
+SELECT 'ok'::mood::int
+
+query error (22P02)
+SELECT ARRAY['ok','sad']::mood[], '{ok,sad,NULL}'::mood[], '{nope}'::mood[]
+
+query 
+SELECT ARRAY['ok'::mood, 'sad'], (ARRAY['ok','sad']::mood[])[2]
+----
+{ok,sad} sad
+
+query 
+SELECT '{"A b","c\"d","e,f"}'::"Odd Name"[]
+----
+"{\"A b\",\"c\\\"d\",\"e,f\"}"
+
+query 
+SELECT 'ok'::mood = ANY('{ok,sad}'::mood[]), 'ok'::mood = ANY(ARRAY['sad','happy']::mood[])
+----
+t f
+
+query 
+SELECT 'ok'::mood IN ('sad','ok'), 'ok'::mood BETWEEN 'sad' AND 'happy', 'ok'::mood NOT IN ('sad')
+----
+t t t
+
+query error (22P02)
+SELECT 'ok'::mood IN ('nope')
+
+query error (42883)
+SELECT 'ok'::mood LIKE 'o%'
+
+query error (42883)
+SELECT upper('ok'::mood)
+
+query 
+SELECT upper('ok'::mood::text), length('ok'::mood::text)
+----
+OK 2
+
+query 
+SELECT concat('ok'::mood, 1), format_type('mood'::regtype, NULL)
+----
+ok1 mood
+
+query 
+SELECT coalesce(NULL::mood, 'sad'), CASE WHEN true THEN 'ok'::mood ELSE 'sad' END, nullif('ok'::mood, 'ok'), greatest('sad'::mood, 'happy'), least('ok'::mood, 'happy')
+----
+sad ok NULL happy ok
+
+query 
+SELECT enum_first(NULL::mood), enum_last(NULL::mood), enum_range(NULL::mood)
+----
+sad happy {sad,ok,happy}
+
+query 
+SELECT enum_range('sad'::mood, 'ok'::mood), enum_range(NULL, 'ok'::mood), enum_range('ok'::mood, NULL)
+----
+{sad,ok} {sad,ok} {ok,happy}
+
+query 
+SELECT unnest(enum_range(NULL::mood))
+----
+sad
+ok
+happy
+
+query 
+SELECT unnest(enum_range(NULL::mood))::text AS x ORDER BY 1
+----
+happy
+ok
+sad
+
+query 
+SELECT 'mood'::regtype::oid = (SELECT oid FROM pg_type WHERE typname = 'mood')
+----
+t
+
+query 
+SELECT to_json('ok'::mood), to_jsonb('ok'::mood), json_build_object('a', 'ok'::mood), jsonb_build_array('ok'::mood), to_json(ARRAY['ok']::mood[])
+----
+"ok" "ok" "{\"a\" : \"ok\"}" ["ok"] ["ok"]
+
+query error (42883)
+SELECT sum(x) FROM unnest(enum_range(NULL::mood)) x
+
+statement ok
+CREATE TABLE folks (name text PRIMARY KEY, now mood NOT NULL DEFAULT 'ok', past mood[] DEFAULT '{}', odd "Odd Name")
+
+statement ok
+INSERT INTO folks (name, now) VALUES ('ann', 'happy'), ('bob', 'sad')
+
+statement ok
+INSERT INTO folks (name) VALUES ('cat')
+
+statement error (22P02)
+INSERT INTO folks VALUES ('dan', 'nope')
+
+statement error (42804)
+INSERT INTO folks VALUES ('dan', 'ok'::text)
+
+statement ok
+INSERT INTO folks VALUES ('eve', 'ok'::text::mood, ARRAY['sad','ok']::mood[], 'it''s')
+
+statement ok
+INSERT INTO folks SELECT 'fay', 'ok'
+
+statement error (42804)
+INSERT INTO folks SELECT 'gus', x FROM (VALUES ('ok')) v(x)
+
+query 
+SELECT * FROM folks ORDER BY now, name
+----
+bob sad {} NULL
+cat ok {} NULL
+eve ok {sad,ok} it's
+fay ok {} NULL
+ann happy {} NULL
+
+query 
+SELECT * FROM folks ORDER BY now DESC, name
+----
+ann happy {} NULL
+cat ok {} NULL
+eve ok {sad,ok} it's
+fay ok {} NULL
+bob sad {} NULL
+
+query 
+SELECT now, count(*) FROM folks GROUP BY now ORDER BY now
+----
+sad 1
+ok 3
+happy 1
+
+query 
+SELECT name FROM folks WHERE now > 'sad' ORDER BY name
+----
+ann
+cat
+eve
+fay
+
+query error (22P02)
+SELECT name FROM folks WHERE now = 'nope'
+
+query 
+SELECT name FROM folks WHERE now::text LIKE 'o%' ORDER BY 1
+----
+cat
+eve
+fay
+
+query 
+SELECT DISTINCT now FROM folks ORDER BY now
+----
+sad
+ok
+happy
+
+query 
+SELECT now FROM folks UNION SELECT 'happy' ORDER BY 1
+----
+sad
+ok
+happy
+
+query error (42804)
+SELECT now FROM folks UNION SELECT 'x'::text
+
+query 
+SELECT a.name, b.name FROM folks a JOIN folks b USING (now) ORDER BY 1, 2
+----
+ann ann
+bob bob
+cat cat
+cat eve
+cat fay
+eve cat
+eve eve
+eve fay
+fay cat
+fay eve
+fay fay
+
+query 
+SELECT name, rank() OVER (ORDER BY now), lag(now) OVER (ORDER BY name) FROM folks ORDER BY name
+----
+ann 5 NULL
+bob 1 happy
+cat 2 sad
+eve 2 ok
+fay 2 ok
+
+query 
+UPDATE folks SET now = 'sad' WHERE name = 'cat' RETURNING *
+----
+cat sad {} NULL
+
+statement error (22P02)
+UPDATE folks SET now = 'zz' WHERE name = 'cat'
+
+query 
+UPDATE folks SET past = past || 'ok'::mood WHERE name = 'cat' RETURNING past
+----
+{ok}
+
+query 
+UPDATE folks SET past = array_append(past, 'sad') WHERE name = 'cat' RETURNING past
+----
+{ok,sad}
+
+query 
+SELECT name FROM folks WHERE 'ok' = ANY(past) ORDER BY 1
+----
+cat
+eve
+
+statement ok
+CREATE INDEX folks_now ON folks (now, name)
+
+query 
+SELECT name FROM folks WHERE now = 'sad' ORDER BY name
+----
+bob
+cat
+
+query 
+SELECT name FROM folks WHERE now >= 'ok' ORDER BY now, name
+----
+eve
+fay
+ann
+
+statement ok
+CREATE TABLE by_mood (m mood PRIMARY KEY, n int)
+
+statement ok
+INSERT INTO by_mood VALUES ('happy', 1), ('sad', 2), ('ok', 3)
+
+statement error (23505)
+INSERT INTO by_mood VALUES ('ok', 4)
+
+statement ok
+INSERT INTO by_mood VALUES ('ok', 4) ON CONFLICT (m) DO UPDATE SET n = excluded.n
+
+query 
+SELECT * FROM by_mood ORDER BY m
+----
+sad 2
+ok 4
+happy 1
+
+query 
+SELECT * FROM by_mood WHERE m = 'sad'
+----
+sad 2
+
+query 
+SELECT * FROM by_mood WHERE m > 'sad' ORDER BY m
+----
+ok 4
+happy 1
+
+statement ok
+CREATE TABLE refs (id int PRIMARY KEY, m mood REFERENCES by_mood)
+
+statement ok
+INSERT INTO refs VALUES (1, 'ok')
+
+statement error (23503)
+DELETE FROM by_mood WHERE m = 'ok'
+
+statement error (42804)
+CREATE TABLE refs2 (id int PRIMARY KEY, m "Odd Name" REFERENCES by_mood)
+
+statement error (2BP01)
+DROP TYPE mood
+
+statement error (42704)
+DROP TYPE nomood
+
+statement ok
+DROP TYPE IF EXISTS nomood
+
+statement ok
+ALTER TYPE mood ADD VALUE 'great'
+
+statement error (42710)
+ALTER TYPE mood ADD VALUE 'great'
+
+statement ok
+ALTER TYPE mood ADD VALUE IF NOT EXISTS 'great'
+
+statement ok
+ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok'
+
+statement ok
+ALTER TYPE mood ADD VALUE 'fine' AFTER 'ok'
+
+statement ok
+ALTER TYPE mood ADD VALUE 'awful' BEFORE 'sad'
+
+statement error (22023)
+ALTER TYPE mood ADD VALUE 'x' BEFORE 'nope'
+
+query 
+SELECT enum_range(NULL::mood)
+----
+{awful,sad,meh,ok,fine,happy,great}
+
+statement ok
+INSERT INTO by_mood VALUES ('meh', 5), ('awful', 6), ('great', 7)
+
+query 
+SELECT * FROM by_mood ORDER BY m
+----
+awful 6
+sad 2
+meh 5
+ok 4
+happy 1
+great 7
+
+query 
+SELECT * FROM by_mood WHERE m < 'ok' ORDER BY m
+----
+awful 6
+sad 2
+meh 5
+
+statement ok
+ALTER TYPE mood RENAME VALUE 'happy' TO 'glad'
+
+statement error (22023)
+ALTER TYPE mood RENAME VALUE 'happy' TO 'glad'
+
+statement error (42710)
+ALTER TYPE mood RENAME VALUE 'glad' TO 'ok'
+
+query 
+SELECT * FROM by_mood ORDER BY m
+----
+awful 6
+sad 2
+meh 5
+ok 4
+glad 1
+great 7
+
+query 
+SELECT * FROM folks ORDER BY name
+----
+ann glad {} NULL
+bob sad {} NULL
+cat sad {ok,sad} NULL
+eve ok {sad,ok} it's
+fay ok {} NULL
+
+query error (22P02)
+SELECT name FROM folks WHERE now = 'happy'
+
+query 
+SELECT name FROM folks WHERE now = 'glad'
+----
+ann
+
+query 
+SELECT enumlabel, enumsortorder FROM pg_enum WHERE enumtypid = 'mood'::regtype ORDER BY enumsortorder
+----
+awful 0
+sad 1
+meh 1.5
+ok 2
+fine 2.5
+glad 3
+great 4
+
+query 
+SELECT typname, typtype, typcategory, typlen, typbyval, typalign, typstorage, typelem = 0 FROM pg_type WHERE typname IN ('mood', '_mood', 'Odd Name') ORDER BY 1
+----
+"Odd Name" e E 4 t i p t
+_mood b A -1 f i x f
+mood e E 4 t i p t
+
+query 
+SELECT attname, format_type(atttypid, atttypmod), attlen, attalign, attstorage FROM pg_attribute WHERE attrelid = 'folks'::regclass AND attnum > 0 ORDER BY attnum
+----
+name text -1 i x
+now mood 4 i p
+past mood[] -1 i x
+odd "\"Odd Name\"" 4 i p
+
+statement ok
+ALTER TYPE mood RENAME TO feeling
+
+query error (42704)
+SELECT 'ok'::mood
+
+query 
+SELECT 'ok'::feeling, pg_typeof('ok'::feeling)
+----
+ok feeling
+
+query 
+SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'folks'::regclass AND attnum = 2
+----
+feeling
+
+statement error (42710)
+ALTER TYPE feeling RENAME TO "Odd Name"
+
+statement ok
+CREATE TABLE checked (id int PRIMARY KEY, m feeling CHECK (m <> 'awful'), CHECK (m = 'ok' OR id > 5))
+
+statement error (23514)
+INSERT INTO checked VALUES (1, 'awful')
+
+statement error (23514)
+INSERT INTO checked VALUES (1, 'sad')
+
+statement ok
+INSERT INTO checked VALUES (1, 'ok')
+
+statement ok
+CREATE VIEW v AS SELECT name, now, now::text AS t FROM folks WHERE now > 'sad'::feeling
+
+query 
+SELECT * FROM v ORDER BY 1
+----
+ann glad glad
+eve ok ok
+fay ok ok
+
+statement ok
+INSERT INTO folks VALUES ('zed', 'great')
+
+query 
+SELECT * FROM v WHERE now = 'great'
+----
+zed great great
+
+statement ok
+ALTER TABLE folks ADD COLUMN extra feeling DEFAULT 'fine'
+
+query 
+SELECT name, extra FROM folks ORDER BY 1 LIMIT 2
+----
+ann fine
+bob fine
+
+statement ok
+ALTER TABLE folks ALTER COLUMN extra SET DEFAULT 'sad'
+
+statement error (22P02)
+ALTER TABLE folks ALTER COLUMN extra SET DEFAULT 'nope'
+
+statement ok
+ALTER TABLE folks ALTER COLUMN extra DROP DEFAULT
+
+statement ok
+ALTER TABLE folks DROP COLUMN extra
+
+statement error (0A000)
+ALTER TABLE folks ALTER COLUMN now TYPE text
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TYPE quick AS ENUM ('a', 'b')
+
+statement ok
+CREATE TABLE quicks (id int PRIMARY KEY, q quick NOT NULL)
+
+statement ok
+INSERT INTO quicks VALUES (1, 'b'), (2, 'a')
+
+query 
+SELECT * FROM quicks ORDER BY q
+----
+2 a
+1 b
+
+statement ok
+COMMIT
+
+query 
+SELECT * FROM quicks ORDER BY q
+----
+2 a
+1 b
+
+statement error (2BP01)
+DROP TYPE quick
+
+statement ok
+DROP TABLE quicks
+
+statement ok
+DROP TYPE quick
+
+query error (42704)
+SELECT 'a'::quick
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TYPE quick AS ENUM ('c')
+
+statement ok
+ROLLBACK
+
+query error (42704)
+SELECT 'c'::quick
+
+statement ok
+CREATE TABLE copyof AS SELECT name, now FROM folks
+
+query 
+SELECT * FROM copyof ORDER BY name
+----
+ann glad
+bob sad
+cat sad
+eve ok
+fay ok
+zed great
+
+statement ok
+PREPARE p(feeling) AS SELECT name FROM folks WHERE now = $1 ORDER BY 1
+
+query 
+EXECUTE p('ok')
+----
+eve
+fay
+
+query error (22P02)
+EXECUTE p('nope')
+
+statement ok
+PREPARE q AS SELECT $1::feeling
+
+query 
+EXECUTE q('sad')
+----
+sad
+
+query 
+SELECT generate_series(1,2), 'ok'::feeling
+----
+1 ok
+2 ok
+
+query 
+SELECT row_to_json(x) FROM (SELECT 'ok'::feeling AS a) x
+----
+{"a":"ok"}
+
+query 
+SELECT 'ok'::feeling IS NULL, 'ok'::feeling IS DISTINCT FROM 'sad'
+----
+f t
+
+query 
+SELECT array_position(enum_range(NULL::feeling), 'ok'), cardinality(enum_range(NULL::feeling)), array_to_string(enum_range(NULL::feeling), '-')
+----
+4 7 awful-sad-meh-ok-fine-glad-great
+
+query 
+SELECT quote_literal('ok'::feeling), quote_literal('ok'::feeling::text)
+----
+'ok' 'ok'
+
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')
+
+statement ok
+CREATE TYPE e0 AS ENUM ('', ' ')
+
+query 
+SELECT ''::e0, ' '::e0, enum_range(NULL::e0)
+----
+"" " " "{\"\",\" \"}"
+
+query 
+SELECT enum_range('sad'::mood, 'ok'::mood), enum_range(NULL, 'ok'::mood), enum_range('ok'::mood, NULL), enum_range('happy'::mood, 'sad')
+----
+{sad,ok} {sad,ok} {ok,happy} {}
+
+statement error (42602)
+CREATE TYPE longlabel AS ENUM ('aaaaaaaaaabbbbbbbbbbccccccccccddddddddddeeeeeeeeeeffffffffffgggg')
+
+statement ok
+CREATE TABLE t (id int PRIMARY KEY, m mood, n mood NOT NULL UNIQUE)
+
+statement ok
+INSERT INTO t VALUES (1, NULL, 'ok'), (2, 'sad', 'sad')
+
+statement error (23505)
+INSERT INTO t VALUES (3, 'ok', 'ok')
+
+query 
+SELECT * FROM t ORDER BY m NULLS FIRST
+----
+1 NULL ok
+2 sad sad
+
+query 
+SELECT * FROM t ORDER BY m
+----
+2 sad sad
+1 NULL ok
+
+statement ok
+CREATE UNIQUE INDEX t_m ON t (m)
+
+statement error (23505)
+INSERT INTO t VALUES (3, 'sad', 'happy')
+
+query 
+SELECT array_agg(DISTINCT m) FROM t
+----
+{sad,NULL}
+
+query 
+SELECT m, count(*) FROM t GROUP BY m HAVING m > 'sad' ORDER BY m
+----
+
+query 
+SELECT * FROM t WHERE m IN (SELECT n FROM t) ORDER BY id
+----
+2 sad sad
+
+query 
+SELECT * FROM t WHERE m = (SELECT max(n) FROM t WHERE id = 2)
+----
+2 sad sad
+
+query 
+WITH a AS (SELECT 'ok'::mood AS x) SELECT * FROM a JOIN t ON t.n = a.x
+----
+ok 1 NULL ok
+
+query 
+WITH RECURSIVE a AS (SELECT 'sad'::mood AS x, 1 AS n UNION ALL SELECT 'ok', n + 1 FROM a WHERE n < 3) SELECT * FROM a ORDER BY n
+----
+sad 1
+ok 2
+ok 3
+
+query 
+SELECT * FROM (VALUES ('ok'::mood), ('sad')) v(x) ORDER BY x
+----
+sad
+ok
+
+query 
+INSERT INTO t (id, n) VALUES (9, 'happy') RETURNING n, n::text
+----
+happy happy
+
+statement error (42804)
+UPDATE t SET m = CASE WHEN id = 1 THEN 'sad' ELSE 'happy' END
+
+statement error (23505)
+UPDATE t SET m = CASE WHEN id = 1 THEN 'sad'::mood ELSE 'happy' END WHERE id = 1
+
+query 
+UPDATE t SET m = u.m FROM (VALUES (1, 'ok'::mood)) u(id, m) WHERE u.id = t.id RETURNING t.id, t.m
+----
+1 ok
+
+query 
+DELETE FROM t WHERE m = 'ok' RETURNING m
+----
+ok
+
+query 
+SELECT regexp_replace('ok'::mood::text, 'o', 'x')
+----
+xk
+
+query error (42804)
+SELECT 'ok'::mood COLLATE "C"
+
+query error (42883)
+SELECT -'ok'::mood
+
+query error (42804)
+SELECT 'ok'::mood AND true
+
+query error (42846)
+SELECT 'ok'::mood::json
+
+query error (42846)
+SELECT 'ok'::mood::uuid
+
+query error (42846)
+SELECT '"ok"'::jsonb::mood
+
+query 
+SELECT ('{"a":"ok"}'::jsonb->>'a')::mood
+----
+ok
+
+query 
+SELECT cast(cast('ok' AS mood) AS text)
+----
+ok
+
+query 
+SELECT ARRAY['ok']::mood[]::text[], ARRAY['ok']::text[]::mood[], ARRAY['ok']::mood[]::text
+----
+{ok} {ok} {ok}
+
+query 
+SELECT ARRAY['ok']::mood[] || ARRAY['sad']::mood[], ARRAY['ok','sad']::mood[] @> ARRAY['sad']::mood[]
+----
+{ok,sad} t
+
+query error (42P01)
+SELECT 'mood'::regclass
+
+query 
+SELECT col_description('t'::regclass, 1)
+----
+NULL
+
+query 
+SELECT t.typname, n.nspname = current_schema() FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE t.typname = 'mood'
+----
+mood t
+
+query 
+SELECT typname, typelem::regtype, typarray::regtype FROM pg_type WHERE typname IN ('_mood', 'mood') ORDER BY 1
+----
+_mood mood -
+mood - mood[]
+
+query 
+SELECT enumtypid::regtype, enumlabel FROM pg_enum JOIN pg_type t ON t.oid = enumtypid WHERE typname = 'mood' ORDER BY enumsortorder DESC
+----
+mood happy
+mood ok
+mood sad
+
+statement ok
+ALTER TABLE t ALTER COLUMN m SET DEFAULT ('o' || 'k')::mood
+
+statement ok
+ALTER TABLE t ADD CONSTRAINT c CHECK (m::text <> 'zz' AND m <> 'happy'::mood) NOT VALID
+
+query 
+SELECT count(*) FROM pg_constraint WHERE conname = 'c' AND conrelid = 't'::regclass
+----
+1
+
+statement ok
+ALTER TYPE mood ADD VALUE 'new'
+
+statement ok
+INSERT INTO t VALUES (20, 'new', 'new')
+
+query 
+SELECT * FROM t WHERE m = 'new'
+----
+20 new new
+
+statement ok
+DROP TABLE t
+
+statement ok
+DROP TYPE mood, e0
+
+statement ok
+CREATE TYPE mood AS ENUM ('x')
+
+query error (22P02)
+SELECT 'x'::mood, 'ok'::mood
+
+statement ok
+DROP TYPE mood CASCADE
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TYPE mood AS ENUM ('a')
+
+statement ok
+ALTER TYPE mood RENAME TO mood2
+
+statement ok
+CREATE TYPE mood AS ENUM ('b')
+
+statement ok
+CREATE TABLE twice (id int PRIMARY KEY, a mood, b mood2)
+
+statement ok
+INSERT INTO twice VALUES (1, 'b', 'a')
+
+query 
+SELECT * FROM twice
+----
+1 b a
+
+statement error (2BP01)
+DROP TYPE mood
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TYPE mood AS ENUM ('a')
+
+statement error (42710)
+CREATE TYPE mood AS ENUM ('a')
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TYPE mood AS ENUM ('a')
+
+statement ok
+CREATE TABLE twice (id int PRIMARY KEY, a mood)
+
+statement ok
+COMMIT
+
+query 
+SELECT * FROM twice WHERE a = 'a'
+----

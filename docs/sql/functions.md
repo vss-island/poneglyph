@@ -67,6 +67,7 @@
 | `array_remove(list, x)`, `array_replace(list, x, y)` | Without an element, or with another one in its place, wherever it is |
 | `array_position(list, x)`, `array_positions(list, x)` | Where an element is first, or all places |
 | `array_lower(list, 1)`, `array_upper(list, 1)` | The first and last position |
+| `enum_range(NULL::t)`, `enum_first(…)`, `enum_last(…)` | All labels of an [enum](types.md#enums) as an array, and the first and last one |
 | `array_to_string(list, ', ')` | The elements as one text |
 | `->`, `->>`, `#>`, `#>>` | [A part of JSON](types.md#json) by its name, place or path, as JSON or as text |
 | `@>`, `<@` | Whether an array or a `jsonb` contains another one, or is in it |

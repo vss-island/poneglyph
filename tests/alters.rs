@@ -353,6 +353,16 @@ fn a_new_constraint_holds_for_all_rows() {
 /// While a `UNIQUE` constraint is added, others go on writing. Then it knows the values of all rows, and no others.
 #[test]
 fn a_new_unique_constraint_knows_all_rows() {
+    add_while_others_write("id int PRIMARY KEY", "UNIQUE");
+}
+
+#[test]
+fn a_new_primary_key_knows_all_rows() {
+    add_while_others_write("id int UNIQUE", "PRIMARY KEY");
+}
+
+fn add_while_others_write(id: &str, constraint: &str) {
+    let is_key = constraint == "PRIMARY KEY";
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
     let database = Arc::new(Database::create(&path, 5).unwrap());
@@ -361,13 +371,14 @@ fn a_new_unique_constraint_knows_all_rows() {
         let rows = (start..start + 1_000).map(|id| format!("({id}, {id})"));
         rows.collect::<Vec<_>>().join(", ")
     };
-    let mut sql =
-        vec!["CREATE TABLE c (id int PRIMARY KEY, u int, n int NOT NULL DEFAULT 0)".to_string()];
+    let mut sql = vec![format!(
+        "CREATE TABLE c ({id}, u int, n int NOT NULL DEFAULT 0)"
+    )];
     sql.extend((0..3).map(|n| format!("INSERT INTO c (id, u) VALUES {}", rows(n * 1_000))));
     run(&mut connection, &sql).unwrap();
     let is_over = AtomicBool::new(false);
     let used = Mutex::new((0..3_000).collect::<BTreeSet<usize>>());
-    let add = "ALTER TABLE c ADD CONSTRAINT one UNIQUE (u)";
+    let add = &*format!("ALTER TABLE c ADD CONSTRAINT one {constraint} (u)");
     let twice = "SELECT u FROM c WHERE u IS NOT NULL GROUP BY u HAVING count(*) > 1";
     let (mut added, mut refused, mut is_there) = (0, 0, false);
     std::thread::scope(|scope| {
@@ -384,16 +395,20 @@ fn a_new_unique_constraint_knows_all_rows() {
                         false => 10_000 + rng.below(1_000_000_000),
                     };
                     used.lock().unwrap().insert(u);
+                    let none = match is_key && !rng.one_in(300) {
+                        true => u.to_string(),
+                        false => "NULL".into(),
+                    };
                     let one = |sql: String| vec![sql];
                     let sql = match rng.below(12) {
                         0 => one(format!("DELETE FROM c WHERE id = {id}")),
                         1 | 2 => one(format!("INSERT INTO c VALUES ({id}, {u})")),
                         3 | 4 => one(format!("UPDATE c SET u = {u} WHERE id = {id}")),
-                        5 => one(format!("UPDATE c SET u = NULL WHERE id = {id}")),
+                        5 => one(format!("UPDATE c SET u = {none} WHERE id = {id}")),
                         // The value goes on to another row.
                         6 => vec![
                             "BEGIN".into(),
-                            format!("UPDATE c SET u = NULL WHERE id = {id}"),
+                            format!("UPDATE c SET u = {none} WHERE id = {id}"),
                             format!("INSERT INTO c VALUES ({}, {id})", id + 3_000),
                             "COMMIT".into(),
                         ],
@@ -406,8 +421,9 @@ fn a_new_unique_constraint_knows_all_rows() {
                         _ => one(format!("UPDATE c SET n = n + 1 WHERE id = {}", id % 3)),
                     };
                     if let Err(code) = run(&mut connection, &sql) {
-                        let known = ["23505", "40001"];
-                        assert!(known.contains(&&*code), "{code}: {sql:?}");
+                        let is_known = code == "23502" && is_key;
+                        let is_known = is_known || ["23505", "40001"].contains(&&*code);
+                        assert!(is_known, "{code}: {sql:?}");
                     }
                 }
             });
@@ -416,8 +432,12 @@ fn a_new_unique_constraint_knows_all_rows() {
             let rounds = 30 * common::scale();
             for round in 1..=rounds {
                 if let Err(code) = run(&mut connection, &[add]) {
-                    assert_eq!(code, "23505");
                     refused += 1;
+                    if code == "23502" && is_key {
+                        run(&mut connection, &["DELETE FROM c WHERE u IS NULL"]).unwrap();
+                        continue;
+                    }
+                    assert_eq!(code, "23505");
                     let rows = run(&mut connection, &[twice]).unwrap();
                     for row in rows {
                         let sql = format!("DELETE FROM c WHERE u = {}", int(&row[0]));
@@ -429,6 +449,8 @@ fn a_new_unique_constraint_knows_all_rows() {
                 assert!(run(&mut connection, &[twice]).unwrap().is_empty());
                 if round < rounds {
                     let sql = "ALTER TABLE c DROP CONSTRAINT one";
+                    run(&mut connection, &[sql]).unwrap();
+                    let sql = "ALTER TABLE c ALTER u DROP NOT NULL";
                     run(&mut connection, &[sql]).unwrap();
                 } else {
                     is_there = true;
@@ -447,6 +469,9 @@ fn a_new_unique_constraint_knows_all_rows() {
         for row in run(&mut connection, &[twice]).unwrap() {
             let sql = format!("DELETE FROM c WHERE u = {}", int(&row[0]));
             run(&mut connection, &[sql]).unwrap();
+        }
+        if is_key {
+            run(&mut connection, &["DELETE FROM c WHERE u IS NULL"]).unwrap();
         }
         run(&mut connection, &[add]).unwrap();
     }

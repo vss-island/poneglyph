@@ -128,8 +128,14 @@ pub(super) fn plan_references(
 }
 
 impl NewReference {
-    /// `table` is the new table, and `other` the one that this refers to.
-    pub fn resolve(&self, table: &Table, other: &Table) -> Result<Reference, SqlError> {
+    /// `table` is the new table, and `other` the one that this refers to. `new_uniques` are the columns of `UNIQUE`
+    /// constraints that `other` will have, too.
+    pub fn resolve(
+        &self,
+        table: &Table,
+        other: &Table,
+        new_uniques: &[Vec<usize>],
+    ) -> Result<Reference, SqlError> {
         let bad = |message: String| SqlError::new(code::BAD_FOREIGN_KEY, message);
         let mut referred = Vec::new();
         for column in &self.referred {
@@ -141,42 +147,45 @@ impl NewReference {
             })?);
         }
         if self.referred.is_empty() {
-            if other.key_name().is_none() {
+            let Some(key) = other.visible_key() else {
                 let message = format!(
                     "there is no primary key for referenced table \"{}\"",
                     other.name
                 );
                 return Err(SqlError::new(code::NO_SETTING, message));
-            }
-            referred.clone_from(&other.key);
+            };
+            referred.extend(key);
         }
         if referred.len() != self.columns.len() {
             let message =
                 "number of referencing and referenced columns for foreign key disagree".into();
             return Err(bad(message));
         }
-        let mut columns = Vec::new();
-        for of_key in &other.key {
-            let position = referred.iter().position(|index| index == of_key);
-            columns.extend(position.map(|position| self.columns[position]));
-        }
-        if columns.len() != other.key.len() || referred.len() != other.key.len() {
-            let fits = |columns: &[usize]| {
-                columns.len() == referred.len() && columns.iter().all(|i| referred.contains(i))
-            };
-            if other.uniques().any(|(index, _)| fits(&index.columns)) {
-                return Err(SqlError::new(
-                    code::UNSUPPORTED,
-                    "a foreign key can only refer to a primary key",
-                ));
+        let fits = |columns: &[usize]| {
+            columns.len() == referred.len() && columns.iter().all(|i| referred.contains(i))
+        };
+        let to = match fits(&other.key) {
+            true => None,
+            false => {
+                let filled = other.uniques().filter(|(_, unique)| unique.is_filled);
+                let mut uniques = filled.map(|(index, _)| &index.columns).chain(new_uniques);
+                let found = uniques.find(|columns| fits(columns)).ok_or_else(|| {
+                    let message = format!(
+                        "there is no unique constraint matching given keys for referenced table \"{}\"",
+                        other.name
+                    );
+                    bad(message)
+                });
+                Some(found?.clone())
             }
-            let message = format!(
-                "there is no unique constraint matching given keys for referenced table \"{}\"",
-                other.name
-            );
-            return Err(bad(message).hint("A foreign key can only refer to a primary key."));
-        }
-        for (index, of_key) in columns.iter().zip(&other.key) {
+        };
+        let key = to.as_ref().unwrap_or(&other.key);
+        let columns = key.iter().map(|of_key| {
+            let position = referred.iter().position(|index| index == of_key);
+            self.columns[position.expect("they are the same columns")]
+        });
+        let columns: Vec<_> = columns.collect();
+        for (index, of_key) in columns.iter().zip(key) {
             let (column, of_key) = (&table.columns[*index], &other.columns[*of_key]);
             let is_whole = |ty| matches!(ty, Type::Int2 | Type::Int4 | Type::Int8);
             if column.ty != of_key.ty && !(is_whole(column.ty) && is_whole(of_key.ty)) {
@@ -195,6 +204,7 @@ impl NewReference {
             name: self.name.clone(),
             columns,
             table: other.name.clone(),
+            to,
             is_valid: true,
             deferral: self.deferral,
             on_delete: self.on_delete,

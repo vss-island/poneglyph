@@ -33,6 +33,14 @@ pub(super) fn for_rows_of(old: &Table, newest: &Arc<Table>) -> Arc<Table> {
     Arc::new(table)
 }
 
+/// Those of the table or view with this name.
+fn columns_of<'a>(catalog: &'a Catalog, name: &str) -> &'a [Column] {
+    let table = catalog.table(name).map(|table| &*table.columns);
+    let view = || catalog.view(Some("public"), name);
+    let view = || view().map(|view| &*view.new.columns);
+    table.or_else(view).unwrap_or_default()
+}
+
 impl Open {
     /// Adds a new table or index, whose name is in `source`.
     pub(super) fn make(
@@ -40,7 +48,7 @@ impl Open {
         db: &Database,
         source: Source,
         definition: Arc<[u8]>,
-        needs: Vec<KnownTable>,
+        mut needs: Vec<KnownTable>,
     ) -> Result<(), SqlError> {
         let name: Arc<str> = match &source {
             Source::Table(name)
@@ -48,6 +56,7 @@ impl Open {
             | Source::Sequence(name)
             | Source::View(name) => name.as_str().into(),
             Source::User(name) => user::entry_name(name),
+            Source::Type(name) => enums::entry_name(name),
             _ => unreachable!("nothing else is made"),
         };
         let catalog = self.own.catalog(db);
@@ -57,6 +66,7 @@ impl Open {
             e => ledger_error(e),
         });
         let catalog = Arc::new(catalog?);
+        needs.extend(self.needed_by_types(&catalog, columns_of(&catalog, &name)));
         if let (Source::Sequence(_), Some(numbers)) = (&source, &self.own.numbers) {
             let sequences = catalog.all_sequences();
             let made = sequences.map(|sequence| sequence.number).max();
@@ -101,6 +111,7 @@ impl Open {
             Source::Sequence(_) => Source::Sequence(name.to_string()),
             Source::View(_) => Source::View(name.to_string()),
             Source::User(_) => Source::User(user::name_in(&name).into()),
+            Source::Type(_) => Source::Type(enums::name_in(&name).into()),
             _ => Source::Index(name.to_string()),
         };
         self.sources.set(index, source);
@@ -112,6 +123,7 @@ impl Open {
             let others = others.filter(|t| !t.is_new && !pending.redefined.contains_key(&t.number));
             needed.extend(others.map(|other| (other.number, other.version)));
         }
+        needed.extend(self.needed_by_types(catalog, columns_of(catalog, &name)));
         if let Some(view) = catalog.view(Some("public"), &name) {
             let others = view.new.reads.iter();
             for other in others.filter_map(|read| views::known(catalog, &read.table)) {
