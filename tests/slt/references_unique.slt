@@ -562,3 +562,27 @@ DROP TABLE db
 
 statement ok
 DROP TABLE da
+
+# A default can be all that needs the sequence of a column.
+statement ok
+CREATE TABLE da (id int PRIMARY KEY, a serial, b int, c int, d int)
+
+statement ok
+ALTER TABLE da ALTER COLUMN b SET DEFAULT nextval('da_a_seq')
+
+statement error (2BP01)
+ALTER TABLE da DROP COLUMN a, ALTER COLUMN b DROP DEFAULT, DROP COLUMN c CASCADE
+
+statement ok
+ALTER TABLE da ALTER COLUMN b DROP DEFAULT, DROP COLUMN a, DROP COLUMN c CASCADE
+
+statement ok
+INSERT INTO da VALUES (1, NULL, 2)
+
+query ???
+SELECT id, b, d FROM da
+----
+1 NULL 2
+
+statement ok
+DROP TABLE da

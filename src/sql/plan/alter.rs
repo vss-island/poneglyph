@@ -615,7 +615,8 @@ impl Constraint {
 }
 
 impl AlterPlan {
-    /// Each thing that it drops as a plan of its own, in this order, and whether that is with `CASCADE`.
+    /// Each thing that it drops as a plan of its own, in this order, and whether that is with `CASCADE`. Defaults count too,
+    /// because they can need a sequence that goes with its column.
     pub fn drops(&self) -> Vec<(Self, bool)> {
         let Self::Table {
             name,
@@ -626,18 +627,20 @@ impl AlterPlan {
         else {
             return Vec::new();
         };
-        let drops = changes.iter().filter_map(|change| match change {
-            TableChange::DropColumn { cascade, .. }
-            | TableChange::DropConstraint { cascade, .. } => {
-                let plan = Self::Table {
-                    name: name.clone(),
-                    only: *only,
-                    if_exists: *if_exists,
-                    changes: vec![change.clone()],
-                };
-                Some((plan, *cascade))
-            }
-            _ => None,
+        let drops = changes.iter().filter_map(|change| {
+            let cascade = match change {
+                TableChange::DropColumn { cascade, .. }
+                | TableChange::DropConstraint { cascade, .. } => *cascade,
+                TableChange::SetDefault { value: None, .. } => false,
+                _ => return None,
+            };
+            let plan = Self::Table {
+                name: name.clone(),
+                only: *only,
+                if_exists: *if_exists,
+                changes: vec![change.clone()],
+            };
+            Some((plan, cascade))
         });
         drops.collect()
     }
