@@ -1009,6 +1009,11 @@ statement ok
 INSERT INTO agg_time VALUES (0, 1, CAST('00:00:00' AS time)), (1, 1, CAST('00:00:00.000001' AS time)), (2, 1, CAST('12:30:00.5' AS time)), (3, 1, CAST('23:59:59.999999' AS time)), (4, 1, CAST('24:00:00' AS time)), (5, 1, CAST(NULL AS time)), (100, 2, CAST('00:00:00.000001' AS time)), (101, 2, CAST('00:00:00.000001' AS time)), (102, 2, CAST('00:00:00.000001' AS time)), (200, 3, NULL), (201, 3, NULL), (300, NULL, CAST('00:00:00.000001' AS time)), (301, NULL, NULL)
 
 query ?
+SELECT sum(v) FROM agg_time
+----
+60:30:00.500004
+
+query ?
 SELECT count(*), count(v), min(v), max(v) FROM agg_time
 ----
 13 9 00:00:00 24:00:00
@@ -1164,6 +1169,161 @@ NULL 4
 
 query ?
 SELECT g FROM agg_bytea GROUP BY g HAVING count(v) > 1 ORDER BY g
+----
+1
+2
+
+statement ok
+CREATE TABLE agg_interval (k integer PRIMARY KEY, g integer, v interval)
+
+statement ok
+INSERT INTO agg_interval VALUES (0, 1, CAST('-1 days' AS interval)), (1, 1, CAST('-00:00:00.000001' AS interval)), (2, 1, CAST('00:00:00' AS interval)), (3, 1, CAST('04:05:06.7' AS interval)), (4, 1, CAST('1 day' AS interval)), (5, 1, CAST('1 mon -1 days' AS interval)), (6, 1, CAST('1 mon' AS interval)), (7, 1, CAST('1 year 2 mons 3 days' AS interval)), (8, 1, CAST(NULL AS interval)), (100, 2, CAST('-00:00:00.000001' AS interval)), (101, 2, CAST('-00:00:00.000001' AS interval)), (102, 2, CAST('-00:00:00.000001' AS interval)), (200, 3, NULL), (201, 3, NULL), (300, NULL, CAST('-00:00:00.000001' AS interval)), (301, NULL, NULL)
+
+query ?
+SELECT sum(v) FROM agg_interval
+----
+"1 year 4 mons 2 days 04:05:06.699995"
+
+query ?
+SELECT count(*), count(v), min(v), max(v) FROM agg_interval
+----
+16 12 "-1 days" "1 year 2 mons 3 days"
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_interval  GROUP BY g ORDER BY g
+----
+1 9 8 "-1 days" "1 year 2 mons 3 days"
+2 3 3 -00:00:00.000001 -00:00:00.000001
+3 2 0 NULL NULL
+NULL 2 1 -00:00:00.000001 -00:00:00.000001
+
+query ?
+SELECT count(*), count(v), min(v), max(v) FROM agg_interval WHERE g = 2
+----
+3 3 -00:00:00.000001 -00:00:00.000001
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_interval WHERE g = 2 GROUP BY g ORDER BY g
+----
+2 3 3 -00:00:00.000001 -00:00:00.000001
+
+query ?
+SELECT count(*), count(v), min(v), max(v) FROM agg_interval WHERE g = 3
+----
+2 0 NULL NULL
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_interval WHERE g = 3 GROUP BY g ORDER BY g
+----
+3 2 0 NULL NULL
+
+query ?
+SELECT count(*), count(v), min(v), max(v) FROM agg_interval WHERE g = 4
+----
+0 0 NULL NULL
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_interval WHERE g = 4 GROUP BY g ORDER BY g
+----
+
+query ?
+SELECT count(*), count(v), min(v), max(v) FROM agg_interval WHERE v IS NOT NULL
+----
+12 12 "-1 days" "1 year 2 mons 3 days"
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_interval WHERE v IS NOT NULL GROUP BY g ORDER BY g
+----
+1 8 8 "-1 days" "1 year 2 mons 3 days"
+2 3 3 -00:00:00.000001 -00:00:00.000001
+NULL 1 1 -00:00:00.000001 -00:00:00.000001
+
+query ?
+SELECT g IS NULL, count(v) FROM agg_interval GROUP BY g IS NULL ORDER BY 1
+----
+f 11
+t 1
+
+query ?
+SELECT v, count(*) FROM agg_interval GROUP BY v ORDER BY v
+----
+"-1 days" 1
+-00:00:00.000001 5
+00:00:00 1
+04:05:06.7 1
+"1 day" 1
+"1 mon -1 days" 1
+"1 mon" 1
+"1 year 2 mons 3 days" 1
+NULL 4
+
+query ?
+SELECT g FROM agg_interval GROUP BY g HAVING count(v) > 1 ORDER BY g
+----
+1
+2
+
+statement ok
+CREATE TABLE agg_jsonb (k integer PRIMARY KEY, g integer, v jsonb)
+
+statement ok
+INSERT INTO agg_jsonb VALUES (0, 1, CAST('[]' AS jsonb)), (1, 1, CAST('null' AS jsonb)), (2, 1, CAST('""' AS jsonb)), (3, 1, CAST('"a\"b"' AS jsonb)), (4, 1, CAST('0' AS jsonb)), (5, 1, CAST('1.50' AS jsonb)), (6, 1, CAST('false' AS jsonb)), (7, 1, CAST('true' AS jsonb)), (8, 1, CAST('[1, "a"]' AS jsonb)), (9, 1, CAST('{}' AS jsonb)), (10, 1, CAST('{"a": 1}' AS jsonb)), (11, 1, CAST('{"b": null, "aa": [{}]}' AS jsonb)), (12, 1, CAST(NULL AS jsonb)), (100, 2, CAST('null' AS jsonb)), (101, 2, CAST('null' AS jsonb)), (102, 2, CAST('null' AS jsonb)), (200, 3, NULL), (201, 3, NULL), (300, NULL, CAST('null' AS jsonb)), (301, NULL, NULL)
+
+query error (42883)
+SELECT count(*), count(v), min(v), max(v) FROM agg_jsonb
+
+query error (42883)
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_jsonb  GROUP BY g ORDER BY g
+
+query error (42883)
+SELECT count(*), count(v), min(v), max(v) FROM agg_jsonb WHERE g = 2
+
+query error (42883)
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_jsonb WHERE g = 2 GROUP BY g ORDER BY g
+
+query error (42883)
+SELECT count(*), count(v), min(v), max(v) FROM agg_jsonb WHERE g = 3
+
+query error (42883)
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_jsonb WHERE g = 3 GROUP BY g ORDER BY g
+
+query error (42883)
+SELECT count(*), count(v), min(v), max(v) FROM agg_jsonb WHERE g = 4
+
+query error (42883)
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_jsonb WHERE g = 4 GROUP BY g ORDER BY g
+
+query error (42883)
+SELECT count(*), count(v), min(v), max(v) FROM agg_jsonb WHERE v IS NOT NULL
+
+query error (42883)
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_jsonb WHERE v IS NOT NULL GROUP BY g ORDER BY g
+
+query ?
+SELECT g IS NULL, count(v) FROM agg_jsonb GROUP BY g IS NULL ORDER BY 1
+----
+f 15
+t 1
+
+query ?
+SELECT v, count(*) FROM agg_jsonb GROUP BY v ORDER BY v
+----
+[] 1
+null 5
+"" 1
+"a\"b" 1
+0 1
+1.50 1
+false 1
+true 1
+"[1, \"a\"]" 1
+{} 1
+"{\"a\": 1}" 1
+"{\"b\": null, \"aa\": [{}]}" 1
+NULL 4
+
+query ?
+SELECT g FROM agg_jsonb GROUP BY g HAVING count(v) > 1 ORDER BY g
 ----
 1
 2

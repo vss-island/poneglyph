@@ -1,0 +1,622 @@
+# Lengths of time, and what can be computed with them
+
+query ?
+CREATE TABLE spans (id int PRIMARY KEY, span interval, short interval(2) DEFAULT '1 day')
+----
+
+query ?
+INSERT INTO spans VALUES (1, '1 day', '1.239 sec'), (2, '24 hours', '2 days'), (3, '1 mon', '-0.005'), (4, '30 days', null)
+----
+
+query ?
+INSERT INTO spans (id, span) VALUES (5, '-1 year 3 days'), (6, null), (7, '04:05')
+----
+
+query ?
+SELECT * FROM spans ORDER BY id
+----
+1 "1 day" 00:00:01.24
+2 24:00:00 "2 days"
+3 "1 mon" -00:00:00.01
+4 "30 days" NULL
+5 "-1 years +3 days" "1 day"
+6 NULL "1 day"
+7 04:05:00 "1 day"
+
+query ?
+SELECT * FROM spans ORDER BY span DESC, id
+----
+6 NULL "1 day"
+3 "1 mon" -00:00:00.01
+4 "30 days" NULL
+1 "1 day" 00:00:01.24
+2 24:00:00 "2 days"
+7 04:05:00 "1 day"
+5 "-1 years +3 days" "1 day"
+
+query ?
+SELECT id FROM spans WHERE span = '1 day' ORDER BY id
+----
+1
+2
+
+query ?
+SELECT id FROM spans WHERE span < interval '1 day' OR short IN ('2 days', '1 mon') ORDER BY id
+----
+2
+5
+7
+
+query ?
+SELECT sum(span), avg(span), min(short), max(short), count(DISTINCT span) FROM spans
+----
+"-11 mons +34 days 28:05:00" "-1 mons -20 days +20:40:50" -00:00:00.01 "2 days" 4
+
+query ?
+SELECT id % 2, sum(span), sum(DISTINCT short) FROM spans GROUP BY 1 ORDER BY 1
+----
+0 "30 days 24:00:00" "3 days"
+1 "-11 mons +4 days 04:05:00" "1 day 00:00:01.23"
+
+query ?
+CREATE INDEX by_span ON spans (span)
+----
+
+query ?
+SELECT id FROM spans WHERE span = interval '30 days' ORDER BY id
+----
+3
+4
+
+query ?
+SELECT a.id, b.id FROM spans a JOIN spans b ON a.span = b.span ORDER BY 1, 2
+----
+1 1
+1 2
+2 1
+2 2
+3 3
+3 4
+4 3
+4 4
+5 5
+7 7
+
+query ?
+UPDATE spans SET span = span + interval '1 hour' WHERE id < 3
+----
+
+query ?
+SELECT id, span, short * 2 FROM spans WHERE span > '1 day' ORDER BY id
+----
+1 "1 day 01:00:00" 00:00:02.48
+2 25:00:00 "4 days"
+3 "1 mon" -00:00:00.02
+4 "30 days" NULL
+
+query ?
+CREATE TABLE by_length (span interval PRIMARY KEY, n int)
+----
+
+query ?
+INSERT INTO by_length VALUES ('1 mon', 1), ('-1 day', 2), ('0', 3), ('100 years', 4), ('00:00:00.000001', 5)
+----
+
+query error (23505)
+INSERT INTO by_length VALUES ('30 days', 6)
+
+query ?
+INSERT INTO by_length VALUES ('30 days', 6) ON CONFLICT (span) DO UPDATE SET n = excluded.n
+----
+
+query ?
+SELECT * FROM by_length ORDER BY span
+----
+"-1 days" 2
+00:00:00 3
+00:00:00.000001 5
+"1 mon" 6
+"100 years" 4
+
+query ?
+SELECT n FROM by_length WHERE span BETWEEN '-1 day' AND '1 hour' ORDER BY span
+----
+2
+3
+5
+
+query ?
+SELECT n FROM by_length WHERE span = '720 hours'
+----
+6
+
+query ?
+CREATE TABLE visits (id int PRIMARY KEY, came timestamptz, stay interval)
+----
+
+query ?
+INSERT INTO visits VALUES (1, '2026-01-31 10:00Z', '1 month'), (2, '2026-02-01 10:00Z', '90 min'), (3, '2026-02-28 09:59Z', '-1 day')
+----
+
+query ?
+SELECT id, came + stay, came - stay, age(came + stay, came) FROM visits ORDER BY id
+----
+1 2026-02-28 10:00:00+00 2025-12-31 10:00:00+00 "28 days"
+2 2026-02-01 11:30:00+00 2026-02-01 08:30:00+00 01:30:00
+3 2026-02-27 09:59:00+00 2026-03-01 09:59:00+00 "-1 days"
+
+query ?
+SELECT id FROM visits WHERE came >= '2026-03-01Z'::timestamptz - interval '28 days' ORDER BY id
+----
+2
+3
+
+query ?
+SELECT day::date, count(id) FROM generate_series('2026-01-31Z'::timestamptz, '2026-02-02Z', '1 day') AS day LEFT JOIN visits ON came >= day AND came < day + interval '1 day' GROUP BY day ORDER BY day
+----
+2026-01-31 1
+2026-02-01 1
+2026-02-02 0
+
+query ?
+ALTER TABLE spans ADD COLUMN late interval NOT NULL DEFAULT '-1 day 2 hours'
+----
+
+query ?
+SELECT id, late FROM spans WHERE id = 1
+----
+1 "-1 days +02:00:00"
+
+query ?
+SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'spans' ORDER BY ordinal_position
+----
+id integer
+span interval
+short interval
+late interval
+
+query ?
+SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'spans'::regclass AND attnum > 0 ORDER BY attnum
+----
+id integer
+span interval
+short interval(2)
+late interval
+
+query ?
+SELECT '1 year 2 months 3 days 04:05:06.789'::interval, '-1 day'::interval, '1 day ago'::interval, '1.5 days'::interval, 'P1Y2M3DT4H5M6S'::interval, '1-2'::interval, '04:05'::interval, '5'::interval, '@ 1 minute'::interval, '1d2h'::interval, '1 month -1 day'::interval, '1 mon -2 days 3 hours'::interval, '-1 mon 2 days -00:00:01'::interval, '0'::interval
+----
+"1 year 2 mons 3 days 04:05:06.789" "-1 days" "-1 days" "1 day 12:00:00" "1 year 2 mons 3 days 04:05:06" "1 year 2 mons" 04:05:00 00:00:05 00:01:00 "1 day 02:00:00" "1 mon -1 days" "1 mon -2 days +03:00:00" "-1 mons +2 days -00:00:01" 00:00:00
+
+query ?
+SELECT '1.5 months'::interval, '1.5 years'::interval, '1.25 weeks'::interval, '1.1 months'::interval, '0.33 years'::interval, '1.5 hours'::interval, '1.0000005 seconds'::interval, '2.5 decades'::interval, '1 century'::interval, '3 us'::interval, '1.5 ms'::interval, '1.5 microseconds'::interval, '-1.5 days'::interval, '-0.7 mons'::interval
+----
+"1 mon 15 days" "1 year 6 mons" "8 days 18:00:00" "1 mon 3 days" "4 mons" 01:30:00 00:00:01 "25 years" "100 years" 00:00:00.000003 00:00:00.0015 00:00:00.000001 "-1 days -12:00:00" "-21 days"
+
+query ?
+SELECT '1 day 2:03'::interval, '2:03:04.5'::interval, '-2:03'::interval, '1 -2:03'::interval, '5 04:00'::interval, '1 day -2:03'::interval, '100:00'::interval
+----
+"1 day 02:03:00" 02:03:04.5 -02:03:00 "1 day -02:03:00" "5 days 04:00:00" "1 day -02:03:00" 100:00:00
+
+query ?
+SELECT 'P1W'::interval, 'PT0.5S'::interval, 'P-1D'::interval, 'PT36H'::interval, 'P1.5D'::interval, 'P0001-02-03T04:05:06'::interval
+----
+"7 days" 00:00:00.5 "-1 days" 36:00:00 "1 day 12:00:00" "1 year 2 mons 3 days 04:05:06"
+
+query error (22007)
+SELECT ''::interval
+
+query error (22007)
+SELECT 'x'::interval
+
+query error (22007)
+SELECT '1 foo'::interval
+
+query error (22007)
+SELECT 'day'::interval
+
+query error (22007)
+SELECT '1 day 1 day'::interval
+
+query ?
+SELECT '1 day 2'::interval
+----
+"1 day 00:00:02"
+
+query ?
+SELECT '-1 day 2 hours ago'::interval
+----
+"1 day -02:00:00"
+
+query ?
+SELECT '1 day, 2 hours'::interval
+----
+"1 day 02:00:00"
+
+query ?
+SELECT '+1 day'::interval, ' 1   day '::interval, '1 DAY'::interval, '1 Days'::interval, '- 1 day'::interval
+----
+"1 day" "1 day" "1 day" "1 day" "-1 days"
+
+query error (22007)
+SELECT '1e2 days'::interval
+
+query error (22015)
+SELECT '999999999999 days'::interval
+
+query ?
+SELECT '178000000 years 3 mons'::interval
+----
+"178000000 years 3 mons"
+
+query error (22007)
+SELECT '1:2:3:4'::interval
+
+query error (22007)
+SELECT '1 day 4 pm'::interval
+
+query error (22007)
+SELECT 'infinity'::interval
+
+query error (22015)
+SELECT '2:75'::interval
+
+query ?
+SELECT INTERVAL '5' DAY, INTERVAL '1' YEAR, INTERVAL '1 day 2:03:04' HOUR, INTERVAL '1-2' YEAR TO MONTH, INTERVAL '1:30' MINUTE TO SECOND, INTERVAL '1:30' HOUR TO MINUTE, INTERVAL '1 2:03:04' DAY TO SECOND, INTERVAL '3' MINUTE, INTERVAL '1.234567' SECOND(2), interval '1 day 2 hours 3 minutes' DAY
+----
+"5 days" "1 year" "1 day 02:00:00" "1 year 2 mons" 00:01:30 01:30:00 "1 day 02:03:04" 00:03:00 00:00:01.23 "1 day"
+
+query ?
+SELECT '2026-01-31 10:00'::timestamp + interval '1 month', '2026-01-31 10:00'::timestamptz + interval '1 month 1 day', '2026-03-31'::date - interval '1 month', interval '1 day' + '2026-03-31'::date, '10:00'::time + interval '15 hours', '10:00'::time - interval '11 hours', '10:00'::time - '11:30'::time, '24:00'::time + interval '0', interval '-1 hour' + '00:30'::time
+----
+"2026-02-28 10:00:00" 2026-03-01 10:00:00+00 "2026-02-28 00:00:00" "2026-04-01 00:00:00" 01:00:00 23:00:00 -01:30:00 00:00:00 23:30:00
+
+query ?
+SELECT '2026-01-31 10:00'::timestamp - '2026-01-01 12:00', '2026-01-31'::timestamptz - '2026-03-01'::date, '2026-01-31'::date - '2026-01-01 01:00'::timestamp, '2026-01-31 10:00'::timestamp + '1 day', '1 day' + '2026-01-31 10:00'::timestamptz
+----
+"29 days 22:00:00" "-29 days" "29 days 23:00:00" "2026-02-01 10:00:00" 2026-02-01 10:00:00+00
+
+query error (22007)
+SELECT '2026-01-31 10:00'::timestamp - '1 day'
+
+query ?
+SELECT '2026-01-31'::date - '10:00'::time, '2026-01-31 10:00'::timestamp + '01:00'::time, '2026-01-31 10:00'::timestamptz - '01:00'::time
+----
+"2026-01-30 14:00:00" "2026-01-31 11:00:00" 2026-01-31 09:00:00+00
+
+query error (42725)
+SELECT '10:00'::time + '10:00'::time
+
+query error (42883)
+SELECT '2026-01-31'::timestamp + '2026-01-31'::timestamp
+
+query error (42883)
+SELECT '2026-01-31'::timestamp * 2
+
+query error (42883)
+SELECT '2026-01-31'::timestamp + 1
+
+query error (42883)
+SELECT interval '1 day' * interval '1 day'
+
+query ?
+SELECT interval '1 month 1 day 1 hour' * 1.5, 2 * interval '1 day', interval '1 month' * 0.1, interval '1 year' / 7, interval '-1 month 3 days' * 2.7, interval '1 day' / 3, interval '1 mon' / 30, '2' * interval '1 day', interval '1 day' * '3', interval '1 day' / 2::numeric, interval '1 day' * 2::bigint
+----
+"1 mon 16 days 13:30:00" "2 days" "3 days" "1 mon 21 days 10:17:08.5344" "-2 mons -13 days +02:24:00" 08:00:00 "1 day" "2 days" "3 days" 12:00:00 "2 days"
+
+query error (22012)
+SELECT interval '1 day' / 0
+
+query error (22008)
+SELECT interval '100000000 years' * 1000
+
+query error (22008)
+SELECT interval '1 day' * 'NaN'::float8
+
+query ?
+SELECT -interval '1 mon -2 days 3 hours', -(-interval '1 day'), - interval '0'
+----
+"-1 mons +2 days -03:00:00" "1 day" 00:00:00
+
+query error (42883)
+SELECT + interval '1 day'
+
+query ?
+SELECT interval '1 mon' = interval '30 days', interval '1 day' = '24:00:00', interval '1 day' < interval '25 hours', interval '1 mon' > interval '31 days', interval '1 day' <> '1 day', interval '1 year' = interval '365 days', interval '1 day' BETWEEN '1 hour' AND '2 days', interval '1 day' IN ('1 day', '2 days')
+----
+t t t f f f t t
+
+query ?
+SELECT greatest(interval '1 day', interval '1 hour'), least(interval '1 day', '1 hour'), nullif(interval '1 day', interval '24 hours'), coalesce(null, interval '1 day')
+----
+"1 day" 01:00:00 NULL "1 day"
+
+query ?
+SELECT extract(epoch from interval '1 year 2 months 3 days 4:05:06.7'), extract(hour from interval '100:05'), extract(day from interval '3 days'), extract(month from interval '14 months'), extract(year from interval '14 months'), extract(quarter from interval '14 months'), extract(second from interval '1.5 seconds'), extract(milliseconds from interval '1.5 seconds'), extract(microseconds from interval '1:01.5'), extract(minute from interval '-61 minutes'), extract(decade from interval '25 years'), extract(century from interval '250 years'), extract(millennium from interval '2500 years'), extract(epoch from interval '-1 second')
+----
+37015506.700000 100 3 2 1 1 1.500000 1500.000 1500000 -1 2 2 2 -1.000000
+
+query error (0A000)
+SELECT extract(week from interval '1 day')
+
+query error (22023)
+SELECT extract(foo from interval '1 day')
+
+query error (0A000)
+SELECT extract(dow from interval '1 day')
+
+query ?
+SELECT date_trunc('hour', interval '1 day 2:34:56'), date_trunc('day', interval '1 day 2:34:56'), date_trunc('month', interval '1 year 5 months 3 days'), date_trunc('quarter', interval '1 year 5 months 3 days'), date_trunc('year', interval '1 year 5 months'), date_trunc('decade', interval '25 years'), date_trunc('second', interval '-1.5 seconds'), date_trunc('milliseconds', interval '1.23456 seconds')
+----
+"1 day 02:00:00" "1 day" "1 year 5 mons" "1 year 3 mons" "1 year" "20 years" -00:00:01 00:00:01.234
+
+query error (0A000)
+SELECT date_trunc('week', interval '1 day')
+
+query error (22023)
+SELECT date_trunc('foo', interval '1 day')
+
+query ?
+SELECT age('2026-03-01'::timestamp, '2026-01-31'::timestamp), age('2026-01-31'::timestamp, '2026-03-01'::timestamp), age('2026-03-01 10:00'::timestamptz, '2024-02-29 11:00'::timestamptz), age('2026-12-30'::date, '1990-05-17'::date), age('2026-01-01'::timestamp, '2026-01-01'::timestamp), age('2026-01-01 00:00:00.5'::timestamp, '2025-12-31 23:59:59.75')
+----
+"1 mon 1 day" "-1 mons -1 days" "2 years 23:00:00" "36 years 7 mons 13 days" 00:00:00 00:00:00.75
+
+query ?
+SELECT justify_days(interval '65 days'), justify_hours(interval '50 hours'), justify_interval(interval '1 mon -1 hour'), justify_days(interval '1 mon -35 days'), justify_hours(interval '1 day -30 hours'), justify_interval(interval '-1 mon 35 days 27 hours')
+----
+"2 mons 5 days" "2 days 02:00:00" "29 days 23:00:00" "-5 days" -06:00:00 "6 days 03:00:00"
+
+query ?
+SELECT date_bin('15 minutes', '2026-01-01 10:23:45'::timestamp, '2001-01-01'), date_bin(interval '1 day', '2000-01-01 10:23:45'::timestamptz, '2001-01-01 05:00'::timestamptz)
+----
+"2026-01-01 10:15:00" 2000-01-01 05:00:00+00
+
+query error (0A000)
+SELECT date_bin('1 month', '2026-01-01 10:23:45'::timestamp, '2001-01-01')
+
+query error (22008)
+SELECT date_bin('0', '2026-01-01 10:23:45'::timestamp, '2001-01-01')
+
+query error (22008)
+SELECT date_bin('9223372036854775807 microseconds', '0001-01-01'::timestamp, '0002-01-01'::timestamp)
+
+query error (22007)
+SELECT 'Pineapple'::interval
+
+query error (22007)
+SELECT 'P 1D'::interval
+
+query error (22015)
+SELECT 'P0.5DT2562047788:00:54.775807'::interval
+
+query error (22015)
+SELECT '768614336404564650.9 years'::interval
+
+query error (22007)
+SELECT '0:-1'::interval
+
+query error (22015)
+SELECT '1--5'::interval
+
+query ?
+SELECT interval '2147483647 months' * 1.0000000002328306, interval '2147483647 days' * 1.0000000002328306
+----
+"178956970 years 7 mons 15 days" "2147483647 days 12:00:00"
+
+# A month before or after these ends on the same day, but not in the order of the rows.
+query ?
+SELECT t, last_value(t) OVER w, max(t) OVER w, count(*) OVER w, count(*) OVER (ORDER BY t RANGE '1 month' PRECEDING) FROM (VALUES ('2026-01-30 23:00'::timestamp), ('2026-01-31'), ('2026-02-28 12:00'), ('2026-02-28 23:30'), ('2026-03-30 12:00'), ('2026-03-31 00:00')) v(t) WINDOW w AS (ORDER BY t RANGE BETWEEN CURRENT ROW AND '1 month' FOLLOWING) ORDER BY t
+----
+"2026-01-30 23:00:00" "2026-02-28 12:00:00" "2026-02-28 12:00:00" 3 1
+"2026-01-31 00:00:00" "2026-02-28 12:00:00" "2026-02-28 12:00:00" 2 2
+"2026-02-28 12:00:00" "2026-02-28 23:30:00" "2026-02-28 23:30:00" 2 3
+"2026-02-28 23:30:00" "2026-02-28 23:30:00" "2026-02-28 23:30:00" 1 4
+"2026-03-30 12:00:00" "2026-03-31 00:00:00" "2026-03-31 00:00:00" 2 3
+"2026-03-31 00:00:00" "2026-03-31 00:00:00" "2026-03-31 00:00:00" 1 4
+
+query error (22008)
+SELECT count(*) OVER (ORDER BY t RANGE BETWEEN CURRENT ROW AND '1000000 years' FOLLOWING) FROM (VALUES ('2026-01-30'::timestamp)) v(t)
+
+query ?
+SELECT count(*) OVER (ORDER BY t RANGE '3000 years' PRECEDING) FROM (VALUES ('2026-01-30'::timestamp)) v(t)
+----
+1
+
+query ?
+SELECT interval '25:00'::time, '10:00'::time::interval, interval '1 day'::text, '1 day'::text::interval, interval '-1 hour'::time
+----
+01:00:00 10:00:00 "1 day" "1 day" 23:00:00
+
+query error (42846)
+SELECT interval '1 day'::integer
+
+query error (42846)
+SELECT interval '1 day'::timestamp
+
+query error (42846)
+SELECT 1::interval
+
+query ?
+SELECT sum(x), avg(x), min(x), max(x), count(DISTINCT x) FROM (VALUES (interval '1 day'), ('24 hours'), ('1 month'), (null), ('-3 days 5 min')) v(x)
+----
+"1 mon -2 days +24:05:00" "7 days 06:01:15" "-3 days +00:05:00" "1 mon" 3
+
+query ?
+SELECT sum(x), avg(x) FROM (VALUES ('10:00'::time), ('11:30')) v(x)
+----
+21:30:00 10:45:00
+
+query ?
+SELECT x, sum(x) OVER (ORDER BY i ROWS 1 PRECEDING), avg(x) OVER (ORDER BY i) FROM (VALUES (1, interval '1 day'), (2, '24 hours'), (3, '1 month'), (4, null), (5, '-3 days 5 min')) v(i, x) ORDER BY i
+----
+"1 day" "1 day" "1 day"
+24:00:00 "1 day 24:00:00" 24:00:00
+"1 mon" "1 mon 24:00:00" "10 days 16:00:00"
+NULL "1 mon" "10 days 16:00:00"
+"-3 days +00:05:00" "-3 days +00:05:00" "7 days 06:01:15"
+
+query ?
+SELECT t, count(*) OVER (ORDER BY t RANGE interval '1 day' PRECEDING), count(*) OVER (ORDER BY t DESC RANGE BETWEEN interval '1 month' PRECEDING AND interval '12 hours' FOLLOWING), sum(1) OVER (ORDER BY t RANGE BETWEEN '2 days' PRECEDING AND '1 day' PRECEDING) FROM (VALUES ('2026-01-31 10:00'::timestamp), ('2026-02-01 10:00'), ('2026-02-01 10:01'), ('2026-02-28'), (null), ('2026-03-31')) v(t) ORDER BY t
+----
+"2026-01-31 10:00:00" 1 4 NULL
+"2026-02-01 10:00:00" 2 3 1
+"2026-02-01 10:01:00" 2 3 1
+"2026-02-28 00:00:00" 1 1 NULL
+"2026-03-31 00:00:00" 1 1 NULL
+NULL 1 1 1
+
+query ?
+SELECT d, count(*) OVER (ORDER BY d RANGE BETWEEN interval '1 month' PRECEDING AND interval '1 day' FOLLOWING) FROM (VALUES ('2026-01-31'::date), ('2026-02-01'), ('2026-02-28'), ('2026-03-31')) v(d) ORDER BY d
+----
+2026-01-31 2
+2026-02-01 2
+2026-02-28 3
+2026-03-31 2
+
+query error (22013)
+SELECT count(*) OVER (ORDER BY d RANGE interval '-1 day' PRECEDING) FROM (VALUES ('2026-01-31'::date)) v(d)
+
+query ?
+SELECT * FROM generate_series('2026-01-31'::timestamp, '2026-06-01', '1 month') g
+----
+"2026-01-31 00:00:00"
+"2026-02-28 00:00:00"
+"2026-03-28 00:00:00"
+"2026-04-28 00:00:00"
+"2026-05-28 00:00:00"
+
+query ?
+SELECT * FROM generate_series('2026-01-01'::date, '2026-01-03'::date, interval '12 hours') g
+----
+2026-01-01 00:00:00+00
+2026-01-01 12:00:00+00
+2026-01-02 00:00:00+00
+2026-01-02 12:00:00+00
+2026-01-03 00:00:00+00
+
+query ?
+SELECT * FROM generate_series('2026-01-03'::timestamptz, '2026-01-01', '-1 day') WITH ORDINALITY g(t, n)
+----
+2026-01-03 00:00:00+00 1
+2026-01-02 00:00:00+00 2
+2026-01-01 00:00:00+00 3
+
+query ?
+SELECT * FROM generate_series('2026-01-03'::timestamp, '2026-01-01', '1 day')
+----
+
+query error (22023)
+SELECT * FROM generate_series('2026-01-03'::timestamp, '2026-01-01', '0 day')
+
+query error (42883)
+SELECT * FROM generate_series('2026-01-03'::timestamp, '2026-01-05', 1)
+
+query error (42883)
+SELECT * FROM generate_series('2026-01-03'::timestamp, '2026-01-05')
+
+query ?
+SELECT generate_series('2026-01-03'::date, '2026-01-05', '1 day')::date
+----
+2026-01-03
+2026-01-04
+2026-01-05
+
+query ?
+SELECT * FROM generate_series('2026-01-03'::timestamp, null, '1 day')
+----
+
+query ?
+SELECT ARRAY['1 day'::interval, '1 hour', null], '{1 day,"2 hours 3 min"}'::interval[], array_agg(x) FROM (VALUES (interval '1 day')) v(x)
+----
+"{\"1 day\",01:00:00,NULL}" "{\"1 day\",02:03:00}" "{\"1 day\"}"
+
+query ?
+SELECT x, count(*) FROM (VALUES (interval '1 day'), ('24 hours'), ('1 month'), ('30 days')) v(x) GROUP BY x ORDER BY x
+----
+"1 day" 2
+"1 mon" 2
+
+query ?
+SELECT DISTINCT x FROM (VALUES (interval '1 day'), ('1 day'), ('1 month')) v(x) ORDER BY x DESC
+----
+"1 mon"
+"1 day"
+
+query ?
+SELECT interval '1 day' || 'x', 'a' || interval '1 day', concat(interval '1 day', 1)
+----
+"1 dayx" "a1 day" "1 day1"
+
+query ?
+SELECT now() - interval '1 day' < now(), current_date - interval '1 day' < current_date, current_timestamp + '1 hour' > now()
+----
+t t t
+
+query error (22007)
+SELECT interval 'P1Y2M10DT2H30M', interval '1 year ago', interval 'P1Y2M', interval 'PT1.5H', interval 'P1Y2M3D4H'
+
+query ?
+SELECT interval 'PT1.5H', interval 'P-1Y-2M', interval 'P1Y2M10DT2H30M', interval 'PT-3.5S', interval 'P1W2D'
+----
+01:30:00 "-1 years -2 mons" "1 year 2 mons 10 days 02:30:00" -00:00:03.5 "9 days"
+
+query error (22007)
+SELECT interval 'P'
+
+query ?
+SELECT interval 'PT'
+----
+00:00:00
+
+query error (22008)
+SELECT sum(x) FROM (VALUES (interval '170000000 years'), ('170000000 years')) v(x)
+
+query error (42883)
+SELECT interval '1 day' AT TIME ZONE 'UTC'
+
+query error (42883)
+SELECT round(interval '1 day')
+
+query error (42883)
+SELECT abs(interval '1 day')
+
+query ?
+SELECT date '2026-01-01' + time '10:00' + interval '1 day', date '2026-01-01' + 1 + interval '1 hour'
+----
+"2026-01-02 10:00:00" "2026-01-02 01:00:00"
+
+query ?
+SELECT interval '9223372036854775807 us', interval '-9223372036854775808 us', interval '2562047788:00:54.775807'
+----
+2562047788:00:54.775807 -2562047788:00:54.775808 2562047788:00:54.775807
+
+query error (22015)
+SELECT interval '9223372036854775808 us'
+
+query error (22007)
+SELECT interval '1 day 1.5 hours 2.25 minutes 3.125 seconds 4 ms 5 us'
+
+query error (22007)
+SELECT interval '1 second 2.5 ms', interval '1.5 seconds 2 ms'
+
+query error (22015)
+SELECT interval '1 day 24:61'
+
+query error (22015)
+SELECT interval '1:60'
+
+query ?
+SELECT interval '1:2:60'
+----
+01:03:00
+
+query error (22015)
+SELECT interval '1:2:61'
+
+query error (22015)
+SELECT interval '1-12'
+
+query ?
+SELECT interval '-1-2', interval '1-2 3 4:05:06', interval '+1-2 -3 +4:05'
+----
+"-1 years -2 mons" "1 year 2 mons 3 days 04:05:06" "1 year 2 mons -3 days +04:05:00"

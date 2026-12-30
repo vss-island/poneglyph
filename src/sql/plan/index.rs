@@ -192,6 +192,9 @@ impl IndexPlan {
                 return Err(SqlError::new(code::TYPE_MISMATCH, message));
             }
         }
+        for index in &columns {
+            super::create_table::check_key_type(table.columns[*index].ty)?;
+        }
         let index = NewIndex {
             table: table.name.clone(),
             columns,

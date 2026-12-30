@@ -2319,6 +2319,10 @@ impl Open {
         let mut output = Vec::new();
         let (mut changed, mut inserted, mut steps) = (Vec::new(), Vec::new(), Vec::new());
         let mut kept = 0;
+        let time = Value::Timestamptz(chrono::Utc::now().timestamp_micros());
+        let (mut set, mut filter) = (set.to_vec(), filter.cloned());
+        let exprs = set.iter_mut().map(|(_, value)| value).chain(&mut filter);
+        exprs.for_each(|e| e.fill_statement_time(&time));
         for row in rows {
             let key = key_of(&row.values);
             if key.as_ref().is_some_and(|key| written.contains(key)) {
@@ -2328,7 +2332,7 @@ impl Open {
                     None => "Two rows of the statement have the same primary key.",
                 }));
             }
-            let step = Step::on_conflict(table, set, filter, inputs, &row.values);
+            let step = Step::on_conflict(table, &set, filter.as_ref(), inputs, &row.values);
             let old = key.as_ref().and_then(|key| old_rows.get(key));
             let new = match old {
                 Some((old, posted_at)) => match step.apply(old, *posted_at)? {
@@ -2447,7 +2451,10 @@ impl Open {
         }
         // Nobody knows how much work long values are for the shard.
         let is_long = |column: &Column| match column.limit {
-            Limit::None => matches!(column.ty, Type::Text | Type::Numeric | Type::Bytea),
+            Limit::None => matches!(
+                column.ty,
+                Type::Text | Type::Numeric | Type::Bytea | Type::Json | Type::Jsonb
+            ),
             Limit::Length(most) => most > MAX_SHORT,
             Limit::Digits(..) | Limit::Seconds(_) => false,
         };

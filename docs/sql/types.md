@@ -16,7 +16,10 @@
 | `timestamp` | A day and a time, without a time zone | `timestamp without time zone` |
 | `date` | A day from the year 1 to 262142 | |
 | `time` | The time of a day, up to `24:00:00` | `time without time zone` |
+| `interval` | A length of time, such as `1 mon 3 days 02:30:00` | |
 | `bytea` | Any bytes, such as `\x00ff` | |
+| `jsonb` | JSON that is ready to be looked into | |
+| `json` | JSON as it was written | |
 
 ## Money
 
@@ -75,17 +78,23 @@ SELECT '2026-12-28 23:30:00-05'::timestamptz AS moment, '2026-12-28 23:30:00-05'
  2026-12-29 04:30:00+00 | 2026-12-29
 ```
 
-A number of days can be added and subtracted, and the difference of two dates is a number of days. There is no `interval`:
+A number of days can be added to a `date`, and the difference of two dates is a number of days. For everything else, there is `interval`:
 
 ```sql
-SELECT '2026-12-28'::date + 14 AS due, '2026-12-28'::date - '2026-11-30'::date AS days;
+SELECT '2026-12-28'::date + 14 AS due, '2026-12-28'::date - '2026-11-30'::date AS days,
+       '2026-01-31'::timestamp + interval '1 month' AS month_end,
+       '2026-12-28 09:30'::timestamp - '2026-12-24 08:00'::timestamp AS took;
 ```
 
 ```text
-    due     | days
-------------+------
- 2027-01-11 |   28
+    due     | days |      month_end      |      took
+------------+------+---------------------+-----------------
+ 2027-01-11 |   28 | 2026-02-28 00:00:00 | 4 days 01:30:00
 ```
+
+An interval keeps its months, days and time apart, because months have different lengths. Only when two intervals are compared does a month
+count as 30 days and a day as 24 hours, so `interval '1 month' = interval '30 days'`. A sum, an average and a product with a number are
+intervals too.
 
 Use `timestamptz` for when something happened. A `timestamp` ignores a zone that is given with it, and is taken for UTC when it
 is converted to a `timestamptz`. `AT TIME ZONE` converts between the two in any time zone:
@@ -104,8 +113,7 @@ SELECT '2026-12-30 10:00:00Z'::timestamptz AT TIME ZONE 'Asia/Tokyo' AS in_tokyo
 The rules of the time zones are part of Poneglyph, so that all machines have the same. A country that changes its time needs a new version.
 Names such as `CET` and `EET` are always the winter time, as in Postgres.
 
-All of these types can have a number of decimal places
-for the seconds, such as `timestamp(3)` for milliseconds.
+All types with a time can have a number of decimal places for the seconds, such as `timestamp(3)` for milliseconds.
 
 ## Binary data
 
@@ -194,6 +202,50 @@ SELECT ARRAY[10, 20, 30] AS list, (ARRAY[10, 20, 30])[2] AS second, 20 = ANY (AR
 They save round trips: `WHERE id = ANY ($1)` finds many rows with one prepared statement, and uses the primary key or an index like
 `IN`.
 
+## JSON
+
+`jsonb` holds what has no fixed columns, such as the details that a payment provider sends:
+
+```sql
+CREATE TABLE events (id integer PRIMARY KEY, details jsonb NOT NULL);
+INSERT INTO events VALUES
+    (1, '{"kind": "card", "amount": 1250, "card": {"brand": "visa", "last4": "4242"}}'),
+    (2, '{"kind": "refund", "amount": -300, "reasons": ["damaged", "late"]}');
+
+SELECT id, details ->> 'kind' AS kind, (details -> 'amount')::int AS amount, details #>> '{card,last4}' AS last4
+FROM events ORDER BY id;
+```
+
+```text
+ id |  kind  | amount | last4
+----+--------+--------+-------
+  1 | card   |   1250 | 4242
+  2 | refund |   -300 |
+```
+
+`->` and `#>` return JSON, and `->>` and `#>>` return text. `@>` finds rows by any part, and `jsonb_set` and `||` change some of it:
+
+```sql
+UPDATE events SET details = jsonb_set(details, '{reasons,0}', '"broken"') || '{"checked": true}'
+WHERE details @> '{"reasons": ["late"]}' RETURNING details;
+```
+
+```text
+                                      details
+------------------------------------------------------------------------------------
+ {"kind": "refund", "amount": -300, "checked": true, "reasons": ["broken", "late"]}
+```
+
+Queries can also make JSON of rows, so that an application gets nested data at once. See the functions
+[for JSON](functions.md).
+
+As in Postgres, a `jsonb` has the members of an object in an order of its own, and only the last one of each name. Its numbers are exact, like `numeric`.
+A `json` keeps its text with all spaces, so it can't be compared. A value can be nested up to 500 deep,
+and be up to 16 MiB long with all digits of its numbers.
+
+Neither can be in a primary key, a `UNIQUE` or an [index](indexes.md), so a search for a part reads all rows. Put what you search for in a column of its
+own. JSON paths, such as `details @? '$.card'`, aren't supported.
+
 ## Types that only queries have
 
-`oid` and `regclass` exist for the system tables, and `json` for the result of `json_build_object`. A column can be a `bigint` instead.
+`oid` and `regclass` exist for the system tables. A column can be a `bigint` instead.

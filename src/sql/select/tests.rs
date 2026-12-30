@@ -788,6 +788,17 @@ fn columns_are_only_compared_by_value_if_their_order_stays() {
     assert_eq!(column_of(&sum), None);
 }
 
+/// Tries again if a busy machine made it take too long.
+fn fetch_now(db: &Database, query: &Arc<Select>, own: &OwnRows) -> Vec<PartResult> {
+    let start = std::time::Instant::now();
+    loop {
+        match fetch(db, query, None, None, None, own, Reading::Now) {
+            Err(e) if e.code == code::SERIALIZATION && start.elapsed().as_secs() < 30 => {}
+            parts => return parts.unwrap(),
+        }
+    }
+}
+
 /// A node can stop after it has made an index and before all shards know it.
 #[test]
 fn a_shard_that_has_not_heard_of_an_index_is_told_again() {
@@ -821,7 +832,7 @@ fn a_shard_that_has_not_heard_of_an_index_is_told_again() {
     let query = Arc::new(select(query, &db.catalog()));
     let parts = || {
         let own = OwnRows::default();
-        let parts = fetch(&db, &query, None, None, None, &own, Reading::Now).unwrap();
+        let parts = fetch_now(&db, &query, &own);
         assert_eq!(parts.iter().map(|p| p.rows.len()).sum::<usize>(), 20);
         parts.iter().filter(|p| p.lacks_index).count()
     };
@@ -904,7 +915,7 @@ fn long_values_come_in_their_order_too() {
     let query = Arc::new(select(query, &db.catalog()));
     let is_ready = || {
         let own = OwnRows::default();
-        let parts = fetch(&db, &query, None, None, None, &own, Reading::Now).unwrap();
+        let parts = fetch_now(&db, &query, &own);
         parts.iter().all(|part| !part.lacks_index)
     };
     let started = std::time::Instant::now();

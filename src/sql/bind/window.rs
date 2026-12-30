@@ -270,7 +270,10 @@ impl Binder<'_> {
                 AggregateName::Of(kind) => kind,
                 AggregateName::BoolAnd => AggregateKind::Min,
                 AggregateName::BoolOr => AggregateKind::Max,
-                AggregateName::ArrayAgg | AggregateName::StringAgg => AggregateKind::List,
+                AggregateName::ArrayAgg
+                | AggregateName::StringAgg
+                | AggregateName::JsonAgg(_)
+                | AggregateName::JsonObjectAgg(_) => AggregateKind::List,
             })
         });
         let Some(function) = function.or_else(|| window_function(&name)) else {
@@ -469,6 +472,7 @@ impl Binder<'_> {
             (Units::Range, [order]) => match order.by.ty {
                 Some(Type::Int2 | Type::Int4 | Type::Int8) => Type::Int8,
                 Some(Type::Numeric) => Type::Numeric,
+                Some(Type::Date | Type::Timestamp | Type::Timestamptz) => Type::Interval,
                 ty => {
                     let ty = type_name(ty);
                     let what = format!("RANGE with a distance for values of type {ty}");
@@ -487,6 +491,15 @@ impl Binder<'_> {
         if !bound.expr.columns().is_empty() || self.has_dependent(before) {
             let message = format!("argument of {name} must not contain variables");
             return Err(SqlError::new(code::BAD_REFERENCE, message));
+        }
+        if let ([order], Type::Interval, Some(own)) = (order, ty, bound.ty)
+            && !matches!(own, Type::Interval | Type::Time)
+        {
+            let what = format!(
+                "RANGE with a distance of type {own} for values of type {}",
+                type_name(order.by.ty)
+            );
+            return Err(SqlError::unsupported(what).hint("Use an interval, such as '1 day'."));
         }
         let rounds = units != Units::Range;
         Ok(Typed::new(self.convert(bound, ty, rounds)?, ty))

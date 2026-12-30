@@ -7,6 +7,7 @@ import uuid
 
 import sqlalchemy as sa
 from sqlalchemy import orm
+from sqlalchemy.dialects import postgresql
 
 PORT = int(sys.argv[1])
 
@@ -50,6 +51,9 @@ class Reading(Base):
     small: orm.Mapped[float] = orm.mapped_column(sa.REAL)
     time: orm.Mapped[datetime.time]
     photo: orm.Mapped[bytes]
+    lasted: orm.Mapped[datetime.timedelta]
+    details: orm.Mapped[dict] = orm.mapped_column(postgresql.JSONB)
+    source: orm.Mapped[list] = orm.mapped_column(sa.JSON)
 
 
 def check(found, expected):
@@ -73,7 +77,7 @@ def inspect(engine):
         ],
     )
     types = [str(c["type"]) for c in found.get_columns("readings")]
-    check(types, ["TIMESTAMP", "DOUBLE PRECISION", "REAL", "TIME", "BYTEA"])
+    check(types, ["TIMESTAMP", "DOUBLE PRECISION", "REAL", "TIME", "BYTEA", "INTERVAL", "JSONB", "JSON"])
     check(found.get_pk_constraint("entries")["constrained_columns"], ["account_id", "number"])
     [key] = found.get_foreign_keys("entries")
     check([key["constrained_columns"], key["referred_table"], key["referred_columns"]], [["account_id"], "accounts", ["id"]])
@@ -130,11 +134,35 @@ def use(engine):
         query = sa.select(Account).options(orm.selectinload(Account.entries)).order_by(Account.owner)
         check([len(a.entries) for a in session.scalars(query)], [5, 0, 0])
         at = datetime.datetime(2026, 12, 30, 1, 2, 3, 456789)
-        values = dict(at=at, weight=0.1, small=1.5, time=at.time(), photo=b"\0\\'\xff")
+        values = dict(at=at, weight=0.1, small=1.5, time=at.time(), photo=b"\0\\'\xff", lasted=datetime.timedelta(1, 2))
+        values |= dict(details={"unit": "kg", "steps": [1, 2.5, None], "by": {"name": "ann"}}, source=[1, {"é": "\n"}])
         session.add(Reading(**values))
         session.commit()
         read = session.scalars(sa.select(Reading).where(Reading.weight == 0.1, Reading.at == at)).one()
         check({name: getattr(read, name) for name in values}, values)
+        details = Reading.details
+        for condition in [
+            details["unit"].astext == "kg",
+            details["unit"].as_string() == "kg",
+            details[("by", "name")].astext == "ann",
+            details["steps"][1].as_float() > 2,
+            details["steps"][0].as_integer() == 1,
+            details.contains({"steps": [2.5]}),
+            details.has_key("by"),
+            details.has_any(postgresql.array(["x", "unit"])),
+            Reading.source[0].as_integer() == 1,
+            sa.func.jsonb_array_length(details["steps"]) == 3,
+        ]:
+            check(session.scalars(sa.select(Reading.at).where(condition)).all(), [at])
+        read.details = read.details | {"unit": "g"}
+        session.commit()
+        steps = sa.func.jsonb_array_elements(details["steps"]).table_valued("value")
+        found = sa.select(details["unit"], sa.func.jsonb_agg(steps.c.value)).select_from(Reading, steps).group_by(sa.text("1"))
+        check([tuple(row) for row in session.execute(found)], [("g", [1, 2.5, None])])
+        session.execute(sa.update(Reading).values(details=details.concat({"n": 1}).delete_path(["steps"])))
+        check(session.scalars(sa.select(details)).all(), [{"unit": "g", "by": {"name": "ann"}, "n": 1}])
+        ended = sa.select(Reading.at + Reading.lasted).where(Reading.at > at - datetime.timedelta(days=1))
+        check(session.scalars(ended).all(), [at + values["lasted"]])
         rounded = sa.select(sa.cast(Entry.amount / 3, sa.Numeric(10, 1))).order_by(Entry.number)
         check(session.scalars(rounded).all()[:2], [decimal.Decimal("3.7"), decimal.Decimal("0.7")])
 

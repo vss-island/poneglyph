@@ -3,7 +3,7 @@ The argument is the port."""
 
 import io
 import sys
-from datetime import datetime, time, timezone
+from datetime import datetime, time, timedelta, timezone
 from decimal import Decimal
 
 import django
@@ -63,6 +63,7 @@ from django.core import serializers
 from django.core.management import call_command
 from django.db import IntegrityError, connection, models, transaction
 from django.db.models import functions
+from django.db.models.fields.json import KeyTextTransform
 from django.test import Client
 from django.urls import path
 from django.utils.timezone import localtime
@@ -145,6 +146,45 @@ def use_types():
     found = Reading.objects.aggregate(models.Sum("weight"), models.Avg("weight"), models.Min("at"))
     assert found == {"weight__sum": 1.6, "weight__avg": 0.8, "at__min": time(8, 30, 0, 5)}
     assert Reading.objects.filter(photo=photo, weight__lt=1.5).count() == 1
+    late.lasted = timedelta(days=2, microseconds=5)
+    late.save()
+    assert Reading.objects.get(lasted__gt=timedelta(hours=1)).lasted == late.lasted
+    assert Reading.objects.aggregate(models.Sum("lasted"))["lasted__sum"] == late.lasted + timedelta(minutes=1)
+    ends = Reading.objects.annotate(end=models.F("made") + models.F("lasted"), start=models.F("made") - timedelta(days=1))
+    assert ends.get(pk=late.pk).end - ends.get(pk=late.pk).start == late.lasted + timedelta(days=1)
+    late.details = {"unit": "kg", "steps": [1, 2.5, None], "by": {"name": "ann"}, "none": None}
+    late.save()
+    late.refresh_from_db()
+    assert late.details["steps"] == [1, 2.5, None]
+    details = [
+        {"details__unit": "kg"},
+        {"details__by__name": "ann"},
+        {"details__by__name__startswith": "a"},
+        {"details__unit__icontains": "K"},
+        {"details__unit__in": ["g", "kg"]},
+        {"details__steps__1": 2.5},
+        {"details__steps__1__gt": 2},
+        {"details__contains": {"steps": [1]}},
+        {"details__has_key": "by"},
+        {"details__has_any_keys": ["x", "unit"]},
+        {"details__has_keys": ["by", "unit"]},
+        {"details__unit__isnull": False},
+        {"details__none": None},
+        {"details": late.details},
+    ]
+    for condition in details:
+        assert Reading.objects.get(**condition) == late, condition
+    assert Reading.objects.get(details={}) == Reading.objects.get(details__unit__isnull=True) == first
+    assert Reading.objects.filter(details__contained_by={"x": 1}).get() == first
+    assert Reading.objects.exclude(details__unit="kg").count() == 0  # no unit is null
+    assert list(Reading.objects.order_by("details__unit").values_list("details__unit", flat=True)) == ["kg", None]
+    by_unit = Reading.objects.values(unit=KeyTextTransform("unit", "details")).annotate(count=models.Count("id"))
+    assert {row["unit"]: row["count"] for row in by_unit} == {"kg": 1, None: 1}
+    made = Reading.objects.annotate(made_of=functions.JSONObject(at="at", more=models.F("details__by")))
+    assert made.get(pk=late.pk).made_of == {"at": "17:00:00", "more": {"name": "ann"}}
+    first.refresh_from_db()
+    age = models.ExpressionWrapper(functions.Now() - models.F("made"), output_field=models.DurationField())
+    assert Reading.objects.annotate(age=age).filter(age__lt=timedelta(minutes=5)).count() == 2
     today = localtime(first.made)
     assert Reading.objects.filter(made__year=today.year, made__month=today.month, made__date=today.date()).count() == 2
     by_hour = Reading.objects.annotate(hour=functions.ExtractHour("at"), day=functions.TruncDay("made"))

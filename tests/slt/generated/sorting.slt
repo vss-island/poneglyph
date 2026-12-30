@@ -383,6 +383,48 @@ SELECT v FROM sort_bytea ORDER BY v, k
 \xff
 NULL
 
+statement ok
+CREATE TABLE sort_interval (k integer PRIMARY KEY, v interval)
+
+statement ok
+INSERT INTO sort_interval VALUES (0, CAST('-1 days' AS interval)), (7, CAST('-00:00:00.000001' AS interval)), (14, CAST('00:00:00' AS interval)), (5, CAST('04:05:06.7' AS interval)), (12, CAST('1 day' AS interval)), (3, CAST('1 mon -1 days' AS interval)), (10, CAST('1 mon' AS interval)), (1, CAST('1 year 2 mons 3 days' AS interval)), (8, CAST(NULL AS interval))
+
+query ?
+SELECT v FROM sort_interval ORDER BY v, k
+----
+"-1 days"
+-00:00:00.000001
+00:00:00
+04:05:06.7
+"1 day"
+"1 mon -1 days"
+"1 mon"
+"1 year 2 mons 3 days"
+NULL
+
+statement ok
+CREATE TABLE sort_jsonb (k integer PRIMARY KEY, v jsonb)
+
+statement ok
+INSERT INTO sort_jsonb VALUES (0, CAST('[]' AS jsonb)), (7, CAST('null' AS jsonb)), (14, CAST('""' AS jsonb)), (5, CAST('"a\"b"' AS jsonb)), (12, CAST('0' AS jsonb)), (3, CAST('1.50' AS jsonb)), (10, CAST('false' AS jsonb)), (1, CAST('true' AS jsonb)), (8, CAST('[1, "a"]' AS jsonb)), (15, CAST('{}' AS jsonb)), (6, CAST('{"a": 1}' AS jsonb)), (13, CAST('{"b": null, "aa": [{}]}' AS jsonb)), (4, CAST(NULL AS jsonb))
+
+query ?
+SELECT v FROM sort_jsonb ORDER BY v, k
+----
+[]
+null
+""
+"a\"b"
+0
+1.50
+false
+true
+"[1, \"a\"]"
+{}
+"{\"a\": 1}"
+"{\"b\": null, \"aa\": [{}]}"
+NULL
+
 query ?
 SELECT k, a, b FROM s ORDER BY a ASC, b, k
 ----
@@ -673,6 +715,36 @@ SELECT v FROM sort_bytea ORDER BY v ASC, k
 \x01
 \x61
 \xff
+NULL
+
+query ?
+SELECT v FROM sort_interval ORDER BY v ASC, k
+----
+"-1 days"
+-00:00:00.000001
+00:00:00
+04:05:06.7
+"1 day"
+"1 mon -1 days"
+"1 mon"
+"1 year 2 mons 3 days"
+NULL
+
+query ?
+SELECT v FROM sort_jsonb ORDER BY v ASC, k
+----
+[]
+null
+""
+"a\"b"
+0
+1.50
+false
+true
+"[1, \"a\"]"
+{}
+"{\"a\": 1}"
+"{\"b\": null, \"aa\": [{}]}"
 NULL
 
 query ?
@@ -968,6 +1040,36 @@ NULL
 \x
 
 query ?
+SELECT v FROM sort_interval ORDER BY v DESC, k
+----
+NULL
+"1 year 2 mons 3 days"
+"1 mon"
+"1 mon -1 days"
+"1 day"
+04:05:06.7
+00:00:00
+-00:00:00.000001
+"-1 days"
+
+query ?
+SELECT v FROM sort_jsonb ORDER BY v DESC, k
+----
+NULL
+"{\"b\": null, \"aa\": [{}]}"
+"{\"a\": 1}"
+{}
+"[1, \"a\"]"
+true
+false
+1.50
+0
+"a\"b"
+""
+null
+[]
+
+query ?
 SELECT k, a, b FROM s ORDER BY a NULLS FIRST, b, k
 ----
 2 NULL y
@@ -1260,6 +1362,36 @@ NULL
 \xff
 
 query ?
+SELECT v FROM sort_interval ORDER BY v NULLS FIRST, k
+----
+NULL
+"-1 days"
+-00:00:00.000001
+00:00:00
+04:05:06.7
+"1 day"
+"1 mon -1 days"
+"1 mon"
+"1 year 2 mons 3 days"
+
+query ?
+SELECT v FROM sort_jsonb ORDER BY v NULLS FIRST, k
+----
+NULL
+[]
+null
+""
+"a\"b"
+0
+1.50
+false
+true
+"[1, \"a\"]"
+{}
+"{\"a\": 1}"
+"{\"b\": null, \"aa\": [{}]}"
+
+query ?
 SELECT k, a, b FROM s ORDER BY a NULLS LAST, b, k
 ----
 7 -5 ""
@@ -1549,6 +1681,36 @@ SELECT v FROM sort_bytea ORDER BY v NULLS LAST, k
 \x01
 \x61
 \xff
+NULL
+
+query ?
+SELECT v FROM sort_interval ORDER BY v NULLS LAST, k
+----
+"-1 days"
+-00:00:00.000001
+00:00:00
+04:05:06.7
+"1 day"
+"1 mon -1 days"
+"1 mon"
+"1 year 2 mons 3 days"
+NULL
+
+query ?
+SELECT v FROM sort_jsonb ORDER BY v NULLS LAST, k
+----
+[]
+null
+""
+"a\"b"
+0
+1.50
+false
+true
+"[1, \"a\"]"
+{}
+"{\"a\": 1}"
+"{\"b\": null, \"aa\": [{}]}"
 NULL
 
 query ?
@@ -1844,6 +2006,36 @@ NULL
 \xff
 
 query ?
+SELECT v FROM sort_interval ORDER BY v ASC NULLS FIRST, k
+----
+NULL
+"-1 days"
+-00:00:00.000001
+00:00:00
+04:05:06.7
+"1 day"
+"1 mon -1 days"
+"1 mon"
+"1 year 2 mons 3 days"
+
+query ?
+SELECT v FROM sort_jsonb ORDER BY v ASC NULLS FIRST, k
+----
+NULL
+[]
+null
+""
+"a\"b"
+0
+1.50
+false
+true
+"[1, \"a\"]"
+{}
+"{\"a\": 1}"
+"{\"b\": null, \"aa\": [{}]}"
+
+query ?
 SELECT k, a, b FROM s ORDER BY a DESC NULLS LAST, b, k
 ----
 4 2 X
@@ -2133,6 +2325,36 @@ SELECT v FROM sort_bytea ORDER BY v DESC NULLS LAST, k
 \x0000
 \x00
 \x
+NULL
+
+query ?
+SELECT v FROM sort_interval ORDER BY v DESC NULLS LAST, k
+----
+"1 year 2 mons 3 days"
+"1 mon"
+"1 mon -1 days"
+"1 day"
+04:05:06.7
+00:00:00
+-00:00:00.000001
+"-1 days"
+NULL
+
+query ?
+SELECT v FROM sort_jsonb ORDER BY v DESC NULLS LAST, k
+----
+"{\"b\": null, \"aa\": [{}]}"
+"{\"a\": 1}"
+{}
+"[1, \"a\"]"
+true
+false
+1.50
+0
+"a\"b"
+""
+null
+[]
 NULL
 
 query ?

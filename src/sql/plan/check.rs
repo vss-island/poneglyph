@@ -157,7 +157,8 @@ fn bind_check(table: &Arc<Table>, condition: &Ast) -> Result<Expr, SqlError> {
                     | Function::UuidV4
                     | Function::UuidV7Beside
                     | Function::Random
-                    | Function::Clock,
+                    | Function::Clock
+                    | Function::StatementNow,
                 _
             )
         );

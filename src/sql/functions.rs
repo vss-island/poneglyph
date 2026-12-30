@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use super::error::{SqlError, code};
 use super::expr::{check_text_len, divide};
 use super::float::Double;
+use super::interval::{self, Interval};
+use super::json::Json;
 use super::value::{MAX_SCALE, MICROS_PER_DAY, Type, Value, check_numeric, date, out_of_range};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +63,50 @@ pub(crate) enum Pure {
     DateTrunc,
     MakeDate,
     ToTimestamp,
+    /// `age`: the time between two moments, in years, months and days.
+    Age,
+    JustifyDays,
+    JustifyHours,
+    JustifyInterval,
+    /// `date_bin`: the start of the step that a moment is in.
+    DateBin,
+    /// A moment, a time or a length of time with another length added.
+    Add,
+    Subtract,
+    /// A length of time by a number.
+    Multiply,
+    Divide,
+    /// The first argument by the second one.
+    MultiplyBy,
+    // Of JSON
+    /// `->`, with a name or a number
+    JsonGet,
+    JsonGetText,
+    /// `#>`, with the names and numbers on the way
+    JsonAt,
+    JsonTextAt,
+    JsonContains,
+    JsonIsContained,
+    /// Whether there are members, or texts in an array, of all names, or of one of them.
+    JsonHasAll,
+    JsonHasAny,
+    JsonConcat,
+    JsonRemove,
+    JsonRemoveAt,
+    JsonSet,
+    JsonInsert,
+    JsonKind,
+    JsonLength,
+    JsonStripNulls,
+    JsonPretty,
+    /// The items of an array, for the functions that return a row for each.
+    JsonItems,
+    JsonItemTexts,
+    JsonNames,
+    /// The same for a function that also returns the values.
+    JsonMemberNames,
+    JsonMemberValues,
+    JsonMemberTexts,
     /// `AT TIME ZONE`: what the clocks of a place show at a moment.
     InZone,
     /// The moment when the clocks of a place show something.
@@ -68,13 +114,14 @@ pub(crate) enum Pure {
 }
 
 /// The name of a function, the types that it takes, and the type of the result.
-type Signature = (&'static str, &'static [Type], Type, Pure);
+pub(super) type Signature = (&'static str, &'static [Type], Type, Pure);
 
 /// If several of a name fit, the one with the most equal types is taken, and then the first one.
 #[rustfmt::skip]
 pub(super) const SIGNATURES: &[Signature] = {
     use Pure::*;
-    use Type::{Bool, Bytea, Date, Double, Int4, Int8, Numeric, Text, Time, Timestamp, Timestamptz};
+    const TEXTS: Type = Type::TEXTS;
+    use Type::{Bool, Bytea, Date, Double, Int4, Int8, Interval, Json, Jsonb, Numeric, Text, Time, Timestamp, Timestamptz};
     &[
         ("round", &[Double], Double, Round),
         ("round", &[Numeric], Numeric, Round),
@@ -140,17 +187,91 @@ pub(super) const SIGNATURES: &[Signature] = {
         ("extract", &[Text, Timestamp], Numeric, Extract),
         ("extract", &[Text, Date], Numeric, Extract),
         ("extract", &[Text, Time], Numeric, Extract),
+        ("extract", &[Text, Interval], Numeric, Extract),
         ("date_part", &[Text, Timestamptz], Double, DatePart),
         ("date_part", &[Text, Timestamp], Double, DatePart),
         ("date_part", &[Text, Date], Double, DatePart),
         ("date_part", &[Text, Time], Double, DatePart),
+        ("date_part", &[Text, Interval], Double, DatePart),
         ("date_trunc", &[Text, Timestamptz], Timestamptz, DateTrunc),
         ("date_trunc", &[Text, Timestamp], Timestamp, DateTrunc),
+        ("date_trunc", &[Text, Interval], Interval, DateTrunc),
+        ("age", &[Timestamptz, Timestamptz], Interval, Age),
+        ("age", &[Timestamp, Timestamp], Interval, Age),
+        ("justify_days", &[Interval], Interval, JustifyDays),
+        ("justify_hours", &[Interval], Interval, JustifyHours),
+        ("justify_interval", &[Interval], Interval, JustifyInterval),
+        ("date_bin", &[Interval, Timestamptz, Timestamptz], Timestamptz, DateBin),
+        ("date_bin", &[Interval, Timestamp, Timestamp], Timestamp, DateBin),
         ("timezone", &[Text, Timestamptz], Timestamp, InZone),
         ("timezone", &[Text, Timestamp], Timestamptz, OfZone),
         ("date_trunc", &[Text, Timestamptz, Text], Timestamptz, DateTrunc),
+        ("json_typeof", &[Json], Text, JsonKind),
+        ("jsonb_typeof", &[Jsonb], Text, JsonKind),
+        ("json_array_length", &[Json], Int4, JsonLength),
+        ("jsonb_array_length", &[Jsonb], Int4, JsonLength),
+        ("json_strip_nulls", &[Json], Json, JsonStripNulls),
+        ("jsonb_strip_nulls", &[Jsonb], Jsonb, JsonStripNulls),
+        ("jsonb_pretty", &[Jsonb], Text, JsonPretty),
+        ("jsonb_set", &[Jsonb, TEXTS, Jsonb], Jsonb, JsonSet),
+        ("jsonb_set", &[Jsonb, TEXTS, Jsonb, Bool], Jsonb, JsonSet),
+        ("jsonb_insert", &[Jsonb, TEXTS, Jsonb], Jsonb, JsonInsert),
+        ("jsonb_insert", &[Jsonb, TEXTS, Jsonb, Bool], Jsonb, JsonInsert),
+        ("jsonb_contains", &[Jsonb, Jsonb], Bool, JsonContains),
         ("make_date", &[Int4, Int4, Int4], Date, MakeDate),
         ("to_timestamp", &[Double], Timestamptz, ToTimestamp),
+    ]
+};
+
+/// The operators for moments, lengths of time and JSON.
+#[rustfmt::skip]
+pub(super) const OPERATORS: &[Signature] = {
+    use Pure::*;
+    const TEXTS: Type = Type::TEXTS;
+    use Type::{Bool, Date, Double, Int4, Interval, Json, Jsonb, Text, Time, Timestamp, Timestamptz};
+    &[
+        ("->", &[Json, Text], Json, JsonGet),
+        ("->", &[Json, Int4], Json, JsonGet),
+        ("->>", &[Json, Text], Text, JsonGetText),
+        ("->>", &[Json, Int4], Text, JsonGetText),
+        ("#>", &[Json, TEXTS], Json, JsonAt),
+        ("#>>", &[Json, TEXTS], Text, JsonTextAt),
+        ("->", &[Jsonb, Text], Jsonb, JsonGet),
+        ("->", &[Jsonb, Int4], Jsonb, JsonGet),
+        ("->>", &[Jsonb, Text], Text, JsonGetText),
+        ("->>", &[Jsonb, Int4], Text, JsonGetText),
+        ("#>", &[Jsonb, TEXTS], Jsonb, JsonAt),
+        ("#>>", &[Jsonb, TEXTS], Text, JsonTextAt),
+        ("@>", &[Jsonb, Jsonb], Bool, JsonContains),
+        ("<@", &[Jsonb, Jsonb], Bool, JsonIsContained),
+        ("?", &[Jsonb, Text], Bool, JsonHasAll),
+        ("?|", &[Jsonb, TEXTS], Bool, JsonHasAny),
+        ("?&", &[Jsonb, TEXTS], Bool, JsonHasAll),
+        ("||", &[Jsonb, Jsonb], Jsonb, JsonConcat),
+        ("-", &[Jsonb, Text], Jsonb, JsonRemove),
+        ("-", &[Jsonb, Int4], Jsonb, JsonRemove),
+        ("-", &[Jsonb, TEXTS], Jsonb, JsonRemove),
+        ("#-", &[Jsonb, TEXTS], Jsonb, JsonRemoveAt),
+        ("+", &[Timestamptz, Interval], Timestamptz, Add),
+        ("+", &[Interval, Timestamptz], Timestamptz, Add),
+        ("+", &[Timestamp, Interval], Timestamp, Add),
+        ("+", &[Interval, Timestamp], Timestamp, Add),
+        ("+", &[Date, Interval], Timestamp, Add),
+        ("+", &[Interval, Date], Timestamp, Add),
+        ("+", &[Time, Interval], Time, Add),
+        ("+", &[Interval, Time], Time, Add),
+        ("+", &[Interval, Interval], Interval, Add),
+        ("-", &[Timestamptz, Interval], Timestamptz, Subtract),
+        ("-", &[Timestamptz, Timestamptz], Interval, Subtract),
+        ("-", &[Timestamp, Interval], Timestamp, Subtract),
+        ("-", &[Timestamp, Timestamp], Interval, Subtract),
+        ("-", &[Date, Interval], Timestamp, Subtract),
+        ("-", &[Time, Interval], Time, Subtract),
+        ("-", &[Time, Time], Interval, Subtract),
+        ("-", &[Interval, Interval], Interval, Subtract),
+        ("*", &[Interval, Double], Interval, Multiply),
+        ("*", &[Double, Interval], Interval, MultiplyBy),
+        ("/", &[Interval, Double], Interval, Divide),
     ]
 };
 
@@ -179,6 +300,79 @@ impl Pure {
                     || Err(time_out_of_range(Type::Timestamptz)),
                     |t| moment(t, Type::Timestamptz),
                 )
+            }
+            (
+                Self::JsonGet
+                | Self::JsonGetText
+                | Self::JsonAt
+                | Self::JsonTextAt
+                | Self::JsonContains
+                | Self::JsonIsContained
+                | Self::JsonHasAll
+                | Self::JsonHasAny
+                | Self::JsonConcat
+                | Self::JsonRemove
+                | Self::JsonRemoveAt
+                | Self::JsonSet
+                | Self::JsonInsert
+                | Self::JsonKind
+                | Self::JsonLength
+                | Self::JsonStripNulls
+                | Self::JsonPretty
+                | Self::JsonItems
+                | Self::JsonItemTexts
+                | Self::JsonNames
+                | Self::JsonMemberNames
+                | Self::JsonMemberValues
+                | Self::JsonMemberTexts,
+                [of, rest @ ..],
+            ) => self.of_json(of, rest),
+            (Self::Add, [Value::Interval(a), Value::Interval(b)]) => {
+                a.plus(*b).map(Value::Interval)
+            }
+            (Self::Add, [Value::Interval(by), of] | [of, Value::Interval(by)]) => shift(of, *by),
+            (Self::Subtract, [Value::Interval(a), Value::Interval(b)]) => {
+                a.minus(*b).map(Value::Interval)
+            }
+            (Self::Subtract, [of, Value::Interval(by)]) => {
+                let by = by.negated().ok_or_else(interval::out_of_range)?;
+                shift(of, by)
+            }
+            (Self::Subtract, [Value::Time(a), Value::Time(b)]) => {
+                Ok(Value::Interval(Interval::of_micros(a - b)))
+            }
+            (
+                Self::Subtract,
+                [Value::Timestamp(a), Value::Timestamp(b)]
+                | [Value::Timestamptz(a), Value::Timestamptz(b)],
+            ) => Ok(Value::Interval(Interval::between(a - b))),
+            (Self::Multiply, [Value::Interval(span), Value::Double(n)])
+            | (Self::MultiplyBy, [Value::Double(n), Value::Interval(span)]) => {
+                span.times(n.0).map(Value::Interval)
+            }
+            (Self::Divide, [Value::Interval(span), Value::Double(n)]) => {
+                span.divided(n.0).map(Value::Interval)
+            }
+            (Self::JustifyDays, [Value::Interval(span)]) => span.with_months().map(Value::Interval),
+            (Self::JustifyHours, [Value::Interval(span)]) => span.with_days().map(Value::Interval),
+            (Self::JustifyInterval, [Value::Interval(span)]) => {
+                span.justified().map(Value::Interval)
+            }
+            (
+                Self::Age,
+                [Value::Timestamp(a), Value::Timestamp(b)]
+                | [Value::Timestamptz(a), Value::Timestamptz(b)],
+            ) => age(*a, *b).map(Value::Interval),
+            (Self::DateBin, [Value::Interval(step), of, start]) => date_bin(*step, of, start),
+            (Self::Extract | Self::DatePart, [Text(field), Value::Interval(span)]) => {
+                let n = part_of_interval(field, *span)?;
+                match self {
+                    Self::Extract => Ok(Value::Numeric(n)),
+                    _ => Value::Numeric(n).cast(Type::Numeric, Type::Double),
+                }
+            }
+            (Self::DateTrunc, [Text(unit), Value::Interval(span)]) => {
+                truncated_interval(unit, *span).map(Value::Interval)
             }
             (Self::Extract | Self::DatePart, [Text(field), of]) => {
                 let n = part_of_time(field, of, self == Self::DatePart)?;
@@ -353,6 +547,78 @@ impl Pure {
             }
             _ => unreachable!("{self:?} of {args:?}"),
         }
+    }
+
+    fn of_json(self, of: &Value, rest: &[Value]) -> Result<Value, SqlError> {
+        use Value::{Int, Text};
+        let json = Json::of(of).expect("the first argument is JSON");
+        let found = |found: Option<Json>, as_text| match found {
+            None => Ok(Value::Null),
+            Some(json) if as_text => json.to_text(),
+            Some(json) => Ok(json.to_value()),
+        };
+        let is_text = matches!(self, Self::JsonGetText | Self::JsonTextAt);
+        match (self, of, rest) {
+            (Self::JsonGet | Self::JsonGetText, _, [Value::Text(name)]) => {
+                return found(json.member(name)?, is_text);
+            }
+            (Self::JsonGet | Self::JsonGetText, _, [Value::Int(index)]) => {
+                return found(json.item(*index), is_text);
+            }
+            (Self::JsonAt | Self::JsonTextAt, _, [Value::Array(path)]) => {
+                return found(json.at(path)?, is_text);
+            }
+            (Self::JsonKind, _, _) => return Ok(json.kind().name().into()),
+            (Self::JsonLength, _, _) => return json.len().map(Value::Int),
+            (Self::JsonItems, _, _) => return json.items(false),
+            (Self::JsonItemTexts, _, _) => return json.items(true),
+            (Self::JsonNames, _, _) => return json.names("object_keys"),
+            (Self::JsonMemberNames, _, _) => return json.names("each"),
+            (Self::JsonMemberValues, _, _) => return json.member_values(false),
+            (Self::JsonMemberTexts, _, _) => return json.member_values(true),
+            (Self::JsonStripNulls, Value::Text(_), _) => return json.without_nulls(),
+            _ => {}
+        }
+        let Value::Jsonb(json) = of else {
+            unreachable!("{self:?} of {of:?}");
+        };
+        let changed = match (self, rest) {
+            (Self::JsonContains, [Value::Jsonb(other)]) => {
+                return Ok(Value::Bool(json.contains(other)));
+            }
+            (Self::JsonIsContained, [Value::Jsonb(other)]) => {
+                return Ok(Value::Bool(other.contains(json)));
+            }
+            (Self::JsonHasAll, [Value::Text(name)]) => {
+                return Ok(Value::Bool(json.has_name(name)));
+            }
+            (Self::JsonHasAll | Self::JsonHasAny, [Value::Array(names)]) => {
+                // Those that are null don't count.
+                let mut names = names.iter().filter_map(|name| match name {
+                    Text(name) => Some(name),
+                    _ => None,
+                });
+                return Ok(Value::Bool(match self {
+                    Self::JsonHasAll => names.all(|name| json.has_name(name)),
+                    _ => names.any(|name| json.has_name(name)),
+                }));
+            }
+            (Self::JsonPretty, _) => return json.pretty().map(Text),
+            (Self::JsonConcat, [Value::Jsonb(other)]) => json.concat(other),
+            (Self::JsonRemove, [name @ Text(_)]) => json.without_names(std::slice::from_ref(name)),
+            (Self::JsonRemove, [Value::Array(names)]) => json.without_names(names),
+            (Self::JsonRemove, [Int(index)]) => json.without_item(*index),
+            (Self::JsonRemoveAt, [Value::Array(path)]) => json.without_path(path),
+            (Self::JsonStripNulls, _) => json.without_nulls(),
+            (Self::JsonSet, [Value::Array(path), Value::Jsonb(new), rest @ ..]) => {
+                json.with(path, new, rest != [Value::Bool(false)])
+            }
+            (Self::JsonInsert, [Value::Array(path), Value::Jsonb(new), rest @ ..]) => {
+                json.with_inserted(path, new, rest == [Value::Bool(true)])
+            }
+            _ => unreachable!("{self:?} of {of:?} and {rest:?}"),
+        };
+        changed.map(Value::Jsonb)
     }
 
     fn of_floats(self, a: f64, b: f64) -> Result<Value, SqlError> {
@@ -539,7 +805,7 @@ fn divide_to(a: &BigDecimal, b: &BigDecimal, digits: i64) -> BigDecimal {
     BigDecimal::new(quotient, shift + scale_a - scale_b)
 }
 
-fn time_out_of_range(ty: Type) -> SqlError {
+pub(super) fn time_out_of_range(ty: Type) -> SqlError {
     let name = match ty {
         Type::Date => "date",
         _ => "timestamp",
@@ -557,6 +823,159 @@ pub(super) fn moment(micros: i64, ty: Type) -> Result<Value, SqlError> {
         Type::Timestamp => Value::Timestamp(micros),
         _ => Value::Timestamptz(micros),
     })
+}
+
+/// A moment after some time, in microseconds. Months go first and end at the last day of a shorter one, as in Postgres.
+/// `None` if it is out of range.
+pub(super) fn shifted(micros: i64, by: Interval) -> Option<i64> {
+    let (mut day, time) = (
+        micros.div_euclid(MICROS_PER_DAY),
+        micros.rem_euclid(MICROS_PER_DAY),
+    );
+    if by.months != 0 {
+        let date = NaiveDate::from_epoch_days(i32::try_from(day).ok()?)?;
+        let months = Months::new(by.months.unsigned_abs());
+        let date = match by.months > 0 {
+            true => date.checked_add_months(months),
+            false => date.checked_sub_months(months),
+        };
+        day = date?.to_epoch_days().into();
+    }
+    let start = (day + i64::from(by.days)).checked_mul(MICROS_PER_DAY)?;
+    start.checked_add(time)?.checked_add(by.micros)
+}
+
+fn shift(of: &Value, by: Interval) -> Result<Value, SqlError> {
+    let (micros, ty) = match of {
+        Value::Time(t) => {
+            // Only the time counts, whatever the days are.
+            return Ok(Value::Time(
+                (t + by.micros % MICROS_PER_DAY).rem_euclid(MICROS_PER_DAY),
+            ));
+        }
+        Value::Timestamp(t) => (*t, Type::Timestamp),
+        Value::Timestamptz(t) => (*t, Type::Timestamptz),
+        Value::Date(day) => (i64::from(*day) * MICROS_PER_DAY, Type::Timestamp),
+        of => unreachable!("{of:?} is not a time"),
+    };
+    let moved = shifted(micros, by).ok_or_else(|| time_out_of_range(ty))?;
+    moment(moved, ty)
+}
+
+fn age(a: i64, b: i64) -> Result<Interval, SqlError> {
+    let (late, early) = (a.max(b), a.min(b));
+    let parts = |micros: i64| {
+        let time = DateTime::from_timestamp_micros(micros);
+        let date = time
+            .ok_or_else(|| time_out_of_range(Type::Timestamp))?
+            .date_naive();
+        Ok::<_, SqlError>((date, micros.rem_euclid(MICROS_PER_DAY)))
+    };
+    let ((to, end), (from, start)) = (parts(late)?, parts(early)?);
+    let (to_day, from_day) = (i64::from(to.day()), i64::from(from.day()));
+    let (mut days, mut micros) = (to_day - from_day, end - start);
+    let months = |date: NaiveDate| date.year() * 12 + date.month0() as i32;
+    let mut months = months(to) - months(from);
+    if micros < 0 {
+        micros += MICROS_PER_DAY;
+        days -= 1;
+    }
+    if days < 0 {
+        // The month of the earlier one is the one that isn't full.
+        days += i64::from(from.num_days_in_month());
+        months -= 1;
+    }
+    let age = Interval {
+        months,
+        days: days as i32,
+        micros,
+    };
+    match a < b {
+        true => age.negated().ok_or_else(interval::out_of_range),
+        false => Ok(age),
+    }
+}
+
+fn date_bin(step: Interval, of: &Value, start: &Value) -> Result<Value, SqlError> {
+    let (micros, start, ty) = match (of, start) {
+        (Value::Timestamp(a), Value::Timestamp(b)) => (*a, *b, Type::Timestamp),
+        (Value::Timestamptz(a), Value::Timestamptz(b)) => (*a, *b, Type::Timestamptz),
+        of => unreachable!("{of:?} are not moments"),
+    };
+    if step.months != 0 {
+        let message = "timestamps cannot be binned into intervals containing months or years";
+        return Err(SqlError::new(code::UNSUPPORTED, message));
+    }
+    let step = shifted(0, step).ok_or_else(interval::out_of_range)?;
+    if step <= 0 {
+        let message = "stride must be greater than zero";
+        return Err(SqlError::new(code::DATETIME_OUT_OF_RANGE, message));
+    }
+    let bin = micros.checked_sub((micros - start).rem_euclid(step));
+    moment(bin.ok_or_else(|| time_out_of_range(ty))?, ty)
+}
+
+fn part_of_interval(field: &str, of: Interval) -> Result<BigDecimal, SqlError> {
+    let unit = unit_named(field);
+    let decimal = |n: i64, scale| BigDecimal::new(n.into(), scale);
+    let (months, micros) = (i64::from(of.months), of.micros);
+    Ok(match unit.as_str() {
+        "microseconds" => (micros % 60_000_000).into(),
+        "milliseconds" => decimal(micros % 60_000_000, 3),
+        "second" => decimal(micros % 60_000_000, 6),
+        "minute" => (micros / 60_000_000 % 60).into(),
+        "hour" => (micros / 3_600_000_000).into(),
+        "day" => of.days.into(),
+        "month" => (months % 12).into(),
+        "quarter" => (months % 12 / 3 + 1).into(),
+        "year" => (months / 12).into(),
+        "decade" => (months / 120).into(),
+        "century" => (months / 1_200).into(),
+        "millennium" => (months / 12_000).into(),
+        "epoch" => {
+            // A year has a quarter of a day more than 365.
+            let days = months / 12 * 1_461 + (months % 12 * 30 + i64::from(of.days)) * 4;
+            BigDecimal::new(BigInt::from(days) * (MICROS_PER_DAY / 4) + micros, 6)
+        }
+        "week" | "dow" | "isodow" | "doy" | "isoyear" | "julian" | "timezone" | "timezone_hour"
+        | "timezone_minute" => return Err(no_unit(field, Type::Interval, true)),
+        _ => return Err(no_unit(field, Type::Interval, false)),
+    })
+}
+
+fn truncated_interval(name: &str, of: Interval) -> Result<Interval, SqlError> {
+    let unit = unit_named(name);
+    let months_of = match unit.as_str() {
+        "millennium" => Some(12_000),
+        "century" => Some(1_200),
+        "decade" => Some(120),
+        "year" => Some(12),
+        "quarter" => Some(3),
+        "month" => Some(1),
+        _ => None,
+    };
+    if let Some(size) = months_of {
+        let months = of.months / size * size;
+        return Ok(Interval {
+            months,
+            ..Interval::default()
+        });
+    }
+    let size = match unit.as_str() {
+        "day" => MICROS_PER_DAY,
+        "hour" => 3_600_000_000,
+        "minute" => 60_000_000,
+        "second" => 1_000_000,
+        "milliseconds" => 1_000,
+        "microseconds" => 1,
+        "week" => return Err(no_unit(name, Type::Interval, true)),
+        _ => return Err(no_unit(name, Type::Interval, false)),
+    };
+    let micros = match size {
+        MICROS_PER_DAY => 0,
+        size => of.micros / size * size,
+    };
+    Ok(Interval { micros, ..of })
 }
 
 /// All nodes have to know the same rules, so they are those of the program and not of the machine.
@@ -618,7 +1037,7 @@ fn of_zone(micros: i64, zone: &TimeZone) -> Result<Value, SqlError> {
 }
 
 /// What a unit such as `Years` is called here. Postgres also knows short forms.
-fn unit_named(name: &str) -> String {
+pub(super) fn unit_named(name: &str) -> String {
     let name = name.to_lowercase();
     let known = match name.as_str() {
         "years" | "y" | "yr" | "yrs" => "year",

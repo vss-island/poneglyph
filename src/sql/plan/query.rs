@@ -726,6 +726,7 @@ fn weak_name(e: &Ast) -> Option<String> {
     let mut ty = match e {
         Ast::Nested(e) | Ast::CompoundFieldAccess { root: e, .. } => return weak_name(e),
         Ast::Case { .. } => return Some("case".into()),
+        Ast::Interval(_) => return Some("interval".into()),
         Ast::Cast { data_type, .. } => data_type,
         Ast::TypedString(s) => &s.data_type,
         _ => return None,

@@ -191,6 +191,9 @@ impl CatalogFunction {
                         format!("({},{})", n >> 16, n & 0x7ff)
                     }
                     (1083 | 1114 | 1184, Value::Int(n)) if *n >= 0 => format!("({n})"),
+                    (1186, Value::Int(n)) if *n >= 0 && n & 0xffff <= 6 => {
+                        format!("({})", n & 0xffff)
+                    }
                     _ => String::new(),
                 };
                 text(match type_title(*oid) {

@@ -127,9 +127,6 @@ statement error (0A000)
 SELECT CASE WHEN generate_series(1, 2) = 1 THEN 1 END FROM t
 
 statement error (0A000)
-SELECT json_build_object('a', ARRAY[a]) FROM t
-
-statement error (0A000)
 SELECT 'a' ~ '(?=a)'
 
 statement error (0A000)
@@ -196,7 +193,7 @@ statement error (0A000)
 CREATE TABLE u (a integer PRIMARY KEY, b integer REFERENCES t (a) MATCH FULL)
 
 statement error (0A000)
-CREATE TABLE u (a integer PRIMARY KEY, b interval)
+CREATE TABLE u (a integer PRIMARY KEY, b interval day to second)
 
 statement error (0A000)
 CREATE TABLE u (a integer PRIMARY KEY, b timestamp with time zone[])
@@ -265,6 +262,73 @@ SELECT ln(2.5)
 
 statement error (0A000)
 SELECT power(2.5, 0.5)
+
+statement error (0A000)
+SELECT '1 day'::interval day
+
+# JSON has no order that Postgres could use, and jsonb is not in keys.
+statement error (42704)
+CREATE TABLE documents (d json PRIMARY KEY)
+
+statement error (0A000)
+CREATE TABLE documents (d jsonb PRIMARY KEY)
+
+statement error (0A000)
+CREATE TABLE documents (id int PRIMARY KEY, d jsonb UNIQUE)
+
+statement ok
+CREATE TABLE documents (id int PRIMARY KEY, d jsonb, j json)
+
+statement error (0A000)
+CREATE INDEX ON documents (d)
+
+statement error (42804)
+CREATE INDEX ON documents (j text_pattern_ops)
+
+statement error (42704)
+CREATE INDEX ON documents (j)
+
+statement error (0A000)
+ALTER TABLE documents ADD UNIQUE (d)
+
+statement error (0A000)
+SELECT d @? '$.a' FROM documents
+
+statement ok
+DROP TABLE documents
+
+# Short numbers that are long when they are written with all digits.
+statement error (54000)
+SELECT ('[' || repeat('1e100000,', 20000) || '1]')::jsonb
+
+# So is the space before each line of a deep value.
+statement error (54000)
+SELECT length(jsonb_pretty((repeat('[', 400) || repeat('0,', 500000) || '0' || repeat(']', 400))::jsonb))
+
+statement error (54000)
+SELECT json_build_array(repeat('x', 16777213)) IS NULL
+
+# JSON can't get too deep in steps either.
+statement error (54001)
+SELECT json_build_array((repeat('[', 500) || repeat(']', 500))::json)
+
+# The name and the value could be of different objects.
+statement error (0A000)
+SELECT * FROM json_each(CASE WHEN random() < 0.5 THEN '{"a":1}'::json ELSE '{"b":2}' END)
+
+statement error (54001)
+SELECT ('[' || repeat('[', 500) || repeat(']', 500) || ']')::jsonb
+
+statement error (54001)
+SELECT jsonb_set('[0]', '{0}', (repeat('[', 500) || repeat(']', 500))::jsonb)
+
+statement error (54001)
+SELECT json_strip_nulls(json_build_array((repeat('[', 500) || repeat(']', 500))::json))
+
+query I
+SELECT length(((repeat('[', 500) || repeat(']', 500))::jsonb)::text)
+----
+1000
 
 # It has had no winter time since 2026, which Postgres only knows with new enough rules from the system.
 query ?

@@ -60,7 +60,7 @@ details, and says what is still missing.
 
 ## When to use something else
 
-- **You need every feature of Postgres.** There are no views, triggers, stored functions or `jsonb`.
+- **You need every feature of Postgres.** There are no views, triggers or stored functions.
   What isn't supported is always an error and never ignored.
 - **You have few clients on one machine.** With many clients, Poneglyph makes more payments per second than
   Postgres, and several times as many if most of them change the same few accounts. But with a single client Postgres makes two to four

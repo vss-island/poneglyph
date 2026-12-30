@@ -152,6 +152,7 @@ const TYPES: &[TypeRow] = &[
     type_row((26, 1028), ("oid", "oid"), 4, "N", "i"),
     type_row((30, 1013), ("oidvector", "oidvector"), -1, "A", "i"),
     type_row((114, 199), ("json", "json"), -1, "U", "i"),
+    type_row((3802, 3807), ("jsonb", "jsonb"), -1, "U", "i"),
     type_row((700, 1021), ("float4", "real"), 4, "N", "i"),
     type_row((701, 1022), ("float8", "double precision"), 8, "N", "d"),
     type_row((1043, 1015), ("varchar", "character varying"), -1, "S", "i"),
@@ -170,6 +171,7 @@ const TYPES: &[TypeRow] = &[
         "D",
         "d",
     ),
+    type_row((1186, 1187), ("interval", "interval"), 16, "T", "d"),
     type_row(
         (1184, 1185),
         ("timestamptz", "timestamp with time zone"),
@@ -665,7 +667,7 @@ impl System {
                     ("attlen", Value::Int(if is_array { -1 } else { ty.len })),
                     ("attnum", number(index + 1)),
                     ("attcacheoff", Value::Int(-1)),
-                    ("atttypmod", Value::Int(modifier(column.limit))),
+                    ("atttypmod", Value::Int(modifier(column.ty, column.limit))),
                     ("attndims", Value::Int(column.ty.element().is_some().into())),
                     ("attbyval", Value::Bool(!is_array && is_by_value(ty))),
                     ("attalign", text(if is_array { "i" } else { ty.align })),
@@ -1014,8 +1016,10 @@ fn oid_of_type(column: &Column) -> i64 {
 }
 
 /// What Postgres calls the type modifier.
-fn modifier(limit: Limit) -> i64 {
+fn modifier(ty: Type, limit: Limit) -> i64 {
     match limit {
+        // The bits above stand for years, seconds and all that is between them.
+        Limit::Seconds(digits) if ty == Type::Interval => 0x7fff << 16 | i64::from(digits),
         Limit::None => -1,
         Limit::Length(n) => i64::from(n) + 4,
         Limit::Digits(precision, scale) => i64::from(precision << 16 | scale) + 4,
@@ -1028,7 +1032,7 @@ fn is_by_value(ty: &TypeRow) -> bool {
 }
 
 /// How indexes compare this type, as in `pg_opclass`. Each has its name, its number and that of its family.
-const CLASSES: [(&str, i64, i64); 14] = [
+const CLASSES: [(&str, i64, i64); 15] = [
     ("int4", 1978, 1976),
     ("int2", 1979, 1976),
     ("date", 3122, 434),
@@ -1041,6 +1045,7 @@ const CLASSES: [(&str, i64, i64); 14] = [
     ("bool", 10003, 424),
     ("bytea", 10006, 428),
     ("float4", 10012, 1970),
+    ("interval", 10022, 1982),
     ("time", 10038, 1996),
     ("uuid", 10065, 2968),
 ];

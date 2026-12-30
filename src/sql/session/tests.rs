@@ -860,8 +860,10 @@ fn new_rows_are_checked_against_their_columns() {
 fn a_small_select_does_not_block_the_thread() {
     let mut client = Client::new();
     client.ok("CREATE TABLE lines (page int, line int, n int, PRIMARY KEY (page, line))");
-    client.ok("INSERT INTO lines VALUES (1, 1, 7), (1, 2, 5), (1, 3, 6)");
     client.ok("CREATE INDEX ON lines (page, n)");
+    // A shard that has a row from after the index knows the index. Otherwise, the select would tell it again and wait.
+    client.ok("INSERT INTO lines SELECT page, 0, 0 FROM generate_series(2, 60) page");
+    client.ok("INSERT INTO lines VALUES (1, 1, 7), (1, 2, 5), (1, 3, 6)");
     client.ok("BEGIN; INSERT INTO lines VALUES (1, 4, 4)");
     let runtime = tokio::runtime::Builder::new_current_thread().build();
     let runtime = runtime.unwrap();

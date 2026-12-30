@@ -14,6 +14,8 @@ use uuid::Uuid;
 
 use super::error::{SqlError, code};
 use super::float::{Double, Real};
+use super::interval::Interval;
+use super::json::{self, Jsonb};
 use super::memory::size_of_values;
 use crate::numbers::Time;
 
@@ -35,6 +37,12 @@ pub enum Type {
     /// The time of a day.
     Time,
     Bytea,
+    /// A length of time.
+    Interval,
+    /// The text that somebody gave. The values are `Text`.
+    Json,
+    /// JSON in a form that is the same for equal values.
+    Jsonb,
     /// The number of a table, a type or something else in the system tables. Like all that follow, only in queries: no
     /// column of a table can have one. The values are `Int`.
     Oid,
@@ -44,8 +52,6 @@ pub enum Type {
     /// `int2vector` and `oidvector`: lists in the system tables that are arrays, but look like `1 2` and are numbered
     /// from 0.
     Vector(Element),
-    /// What some functions make for clients that read it as an object. The values are `Text`.
-    Json,
 }
 
 /// What the number of a [`Type::Named`] is of.
@@ -81,7 +87,7 @@ impl Element {
 
 impl Type {
     /// Those that a column of a table can have. Its place here is what a table stores, so new ones go to the end.
-    pub(crate) const ALL: [Self; 14] = [
+    pub(crate) const ALL: [Self; 17] = [
         Self::Bool,
         Self::Int2,
         Self::Int4,
@@ -96,10 +102,13 @@ impl Type {
         Self::Timestamp,
         Self::Time,
         Self::Bytea,
+        Self::Interval,
+        Self::Json,
+        Self::Jsonb,
     ];
 
     /// Those that the items of an array can have.
-    pub(crate) const ELEMENTS: [Self; 15] = [
+    pub(crate) const ELEMENTS: [Self; 18] = [
         Self::Bool,
         Self::Int2,
         Self::Int4,
@@ -115,7 +124,13 @@ impl Type {
         Self::Timestamp,
         Self::Time,
         Self::Bytea,
+        Self::Interval,
+        Self::Json,
+        Self::Jsonb,
     ];
+
+    /// `text[]`
+    pub(crate) const TEXTS: Self = Self::Array(Element(5));
 
     pub fn name(self) -> &'static str {
         match self {
@@ -133,6 +148,7 @@ impl Type {
             Self::Timestamp => "timestamp without time zone",
             Self::Time => "time without time zone",
             Self::Bytea => "bytea",
+            Self::Interval => "interval",
             Self::Oid => "oid",
             Self::Named(Named::Relation) => "regclass",
             Self::Named(Named::Type) => "regtype",
@@ -140,6 +156,7 @@ impl Type {
             Self::Vector(element) if element.ty() == Self::Oid => "oidvector",
             Self::Vector(_) => "int2vector",
             Self::Json => "json",
+            Self::Jsonb => "jsonb",
             Self::Array(element) => match element.ty() {
                 Self::Bool => "boolean[]",
                 Self::Int2 => "smallint[]",
@@ -155,8 +172,11 @@ impl Type {
                 Self::Timestamp => "timestamp without time zone[]",
                 Self::Time => "time without time zone[]",
                 Self::Bytea => "bytea[]",
+                Self::Interval => "interval[]",
+                Self::Json => "json[]",
+                Self::Jsonb => "jsonb[]",
                 Self::Oid => "oid[]",
-                Self::Named(_) | Self::Array(_) | Self::Vector(_) | Self::Json => {
+                Self::Named(_) | Self::Array(_) | Self::Vector(_) => {
                     unreachable!("no array has these in it")
                 }
             },
@@ -180,11 +200,13 @@ impl Type {
             Self::Timestamp => (1114, 1115),
             Self::Time => (1083, 1183),
             Self::Bytea => (17, 1001),
+            Self::Interval => (1186, 1187),
             Self::Oid => (26, 1028),
             Self::Named(Named::Relation) => (2205, 2210),
             Self::Named(Named::Type) => (2206, 2211),
             Self::Named(Named::Schema) => (4089, 4090),
             Self::Json => (114, 199),
+            Self::Jsonb => (3802, 3807),
             Self::Array(_) => (0, 0),
             Self::Vector(element) => match element.ty() {
                 Self::Oid => (30, 1013),
@@ -232,10 +254,10 @@ impl Type {
         }
     }
 
-    /// Whether equal values can look different, as 1 and 1.0 do, or 0 and -0.
+    /// Whether equal values can look different, as 1 and 1.0 do, or 0 and -0, or a day and 24 hours.
     pub(crate) fn has_equal_forms(self) -> bool {
         let ty = self.element().unwrap_or(self);
-        ty == Self::Numeric || ty.is_float()
+        matches!(ty, Self::Numeric | Self::Interval | Self::Jsonb) || ty.is_float()
     }
 
     /// The type of what is in the array, if it is one.
@@ -310,6 +332,8 @@ pub enum Value {
     /// Microseconds since the day began. The end of the day, 24:00, is one too.
     Time(i64),
     Bytea(Vec<u8>),
+    Interval(Interval),
+    Jsonb(Jsonb),
     /// Only with one dimension, and numbered from 1. All that aren't null have the same type.
     Array(Arc<[Value]>),
 }
@@ -348,6 +372,8 @@ impl Value {
             (Self::Timestamp(a), Self::Timestamp(b)) => a.cmp(b),
             (Self::Time(a), Self::Time(b)) => a.cmp(b),
             (Self::Bytea(a), Self::Bytea(b)) => a.cmp(b),
+            (Self::Interval(a), Self::Interval(b)) => a.cmp(b),
+            (Self::Jsonb(a), Self::Jsonb(b)) => a.cmp(b),
             (Self::Array(a), Self::Array(b)) => {
                 let mut pairs = a.iter().zip(&**b).map(|(a, b)| a.order(b));
                 let differ = pairs.find(|order| order.is_ne());
@@ -391,7 +417,12 @@ impl Value {
         };
         let trimmed = text.trim();
         Ok(match ty {
-            Type::Text | Type::Json => Self::Text(checked_text(text)?.into()),
+            Type::Text => Self::Text(checked_text(text)?.into()),
+            Type::Json => {
+                json::check(checked_text(text)?)?;
+                Self::Text(text.into())
+            }
+            Type::Jsonb => Self::Jsonb(Jsonb::parse(checked_text(text)?)?),
             Type::Bool => match trimmed.to_ascii_lowercase().as_str() {
                 "t" | "true" | "y" | "yes" | "on" | "1" => Self::Bool(true),
                 "f" | "false" | "n" | "no" | "off" | "0" => Self::Bool(false),
@@ -429,6 +460,7 @@ impl Value {
             Type::Real => Self::Real(Real::parse(trimmed).ok_or_else(invalid)??),
             Type::Double => Self::Double(Double::parse(trimmed).ok_or_else(invalid)??),
             Type::Bytea => Self::Bytea(parse_bytea(text)?),
+            Type::Interval => Self::Interval(Interval::parse(text, None)?),
             Type::Timestamptz | Type::Timestamp | Type::Date | Type::Time => {
                 let parsed = match ty {
                     Type::Date => parse_date(trimmed).map(Self::Date),
@@ -493,7 +525,10 @@ impl Value {
             (Self::Double(n), Type::Numeric) => Self::Numeric(decimal(&format!("{:.14e}", n.0))?),
             (Self::Real(n), to) if to.is_integer() => integer_near(n.0.into(), to)?,
             (Self::Double(n), to) if to.is_integer() => integer_near(n.0, to)?,
+            (Self::Text(text), Type::Text) => Self::Text(text),
             (Self::Text(text), to) => Self::parse(&text, to)?,
+            (Self::Jsonb(json), Type::Json) => Self::Text(json.as_str().into()),
+            (Self::Jsonb(json), to) if to.is_number() || to == Type::Bool => json.cast(to)?,
             (value, Type::Text) if matches!(from, Type::Vector(_)) => {
                 Self::Text(value.to_text(from))
             }
@@ -512,6 +547,13 @@ impl Value {
             }
             (Self::Timestamptz(t) | Self::Timestamp(t), Type::Time) => {
                 Self::Time(t.rem_euclid(MICROS_PER_DAY))
+            }
+            (Self::Time(micros), Type::Interval) => Self::Interval(Interval {
+                micros,
+                ..Interval::default()
+            }),
+            (Self::Interval(span), Type::Time) => {
+                Self::Time(span.micros.rem_euclid(MICROS_PER_DAY))
             }
             (Self::Timestamptz(t), Type::Timestamp) => Self::Timestamp(t),
             (Self::Timestamp(t), Type::Timestamptz) => Self::Timestamptz(t),
@@ -538,11 +580,18 @@ impl Value {
             || from.is_oid() && (to.is_oid() || matches!(to, Type::Int4 | Type::Int8))
             || from.is_integer() && to.is_oid()
             || from.is_moment() && to.is_moment()
+            || from == Type::Jsonb && (to.is_number() || to == Type::Bool)
             || matches!(
                 (from, to),
-                (Type::Int4, Type::Bool)
+                (Type::Json, Type::Jsonb)
+                    | (Type::Jsonb, Type::Json)
+                    | (Type::Int4, Type::Bool)
                     | (Type::Bool, Type::Int4)
-                    | (Type::Timestamptz | Type::Timestamp, Type::Time)
+                    | (
+                        Type::Timestamptz | Type::Timestamp | Type::Interval,
+                        Type::Time
+                    )
+                    | (Type::Time, Type::Interval)
             )
     }
 
@@ -578,6 +627,16 @@ impl Value {
             Self::Timestamp(t) => out.extend((t - POSTGRES_EPOCH).to_be_bytes()),
             Self::Time(t) => out.extend(t.to_be_bytes()),
             Self::Bytea(bytes) => out.extend(bytes),
+            Self::Jsonb(json) => {
+                // The version of this form
+                out.push(1);
+                out.extend(json.as_str().as_bytes());
+            }
+            Self::Interval(span) => {
+                out.extend(span.micros.to_be_bytes());
+                out.extend(span.days.to_be_bytes());
+                out.extend(span.months.to_be_bytes());
+            }
             Self::Array(items) => {
                 let element = ty.element().expect("it is an array");
                 let dimensions = i32::from(!items.is_empty());
@@ -659,13 +718,33 @@ impl Value {
                 .ok()
                 .map(|b| Self::Double(Double(f64::from_be_bytes(b)))),
             Type::Bytea => Some(Self::Bytea(bytes.into())),
+            Type::Interval => bytes.try_into().ok().map(|b: [u8; 16]| {
+                // The length of the array says how long the parts are.
+                let all = u128::from_be_bytes(b);
+                Self::Interval(Interval {
+                    micros: (all >> 64) as i64,
+                    days: (all >> 32) as i32,
+                    months: all as i32,
+                })
+            }),
             Type::Date => bytes
                 .try_into()
                 .ok()
                 .map(|b| i64::from(i32::from_be_bytes(b)) + i64::from(POSTGRES_EPOCH_DAY))
                 .and_then(|day| date(day).ok()),
+            Type::Json => match std::str::from_utf8(bytes) {
+                Ok(text) => Some(Self::parse(text, ty)?),
+                Err(_) => None,
+            },
+            Type::Jsonb => match bytes.split_first() {
+                Some((1, text)) => match std::str::from_utf8(text) {
+                    Ok(text) => Some(Self::parse(text, ty)?),
+                    Err(_) => None,
+                },
+                _ => None,
+            },
             // Nobody has a reason to send one.
-            Type::Vector(_) | Type::Json => None,
+            Type::Vector(_) => None,
             Type::Array(element) => match array_items(bytes)? {
                 Some(items) => {
                     let items = items.into_iter().map(|item| match item {
@@ -733,6 +812,13 @@ impl Value {
                 out.extend(t.to_le_bytes());
             }
             Self::Bytea(bytes) => put(13, bytes),
+            Self::Jsonb(json) => put(15, json.as_str().as_bytes()),
+            Self::Interval(span) => {
+                out.push(14);
+                out.extend(span.months.to_le_bytes());
+                out.extend(span.days.to_le_bytes());
+                out.extend(span.micros.to_le_bytes());
+            }
             Self::Array(items) => {
                 out.push(8);
                 out.extend((items.len() as u32).to_le_bytes());
@@ -750,6 +836,7 @@ impl Value {
         match self {
             Self::Null => unreachable!("a key has no nulls"),
             Self::Array(_) => unreachable!("a key has no arrays"),
+            Self::Jsonb(_) => unreachable!("a key has no JSON"),
             Self::Bool(b) => out.push((*b).into()),
             Self::Int(n) | Self::Timestamptz(n) | Self::Timestamp(n) | Self::Time(n) => {
                 out.extend(of_int(*n));
@@ -760,19 +847,23 @@ impl Value {
             Self::Double(n) => out.extend(n.sorted_bytes()),
             Self::Text(text) => store_sorted_bytes(text.as_bytes(), out),
             Self::Bytea(bytes) => store_sorted_bytes(bytes, out),
+            Self::Interval(span) => out.extend(span.sorted_bytes()),
             Self::Uuid(id) => out.extend(id.as_bytes()),
         }
     }
 
     /// Whether [`Self::load_sorted`] can give back the values of a type as they were. Numerics lose the zeros at their
-    /// end, and floating point numbers the sign of a zero.
+    /// end, floating point numbers the sign of a zero, and intervals which
+    /// days are months.
     pub(crate) fn is_whole_in_keys(ty: Type) -> bool {
         match ty {
             Type::Bool | Type::Int2 | Type::Int4 | Type::Int8 | Type::Text | Type::Uuid => true,
             Type::Timestamptz | Type::Date | Type::Timestamp | Type::Time | Type::Bytea => true,
-            Type::Numeric | Type::Real | Type::Double => false,
+            Type::Numeric | Type::Real | Type::Double | Type::Interval => false,
+            // No index has these.
+            Type::Json | Type::Jsonb => false,
             // No column of a table has these.
-            Type::Oid | Type::Named(_) | Type::Array(_) | Type::Vector(_) | Type::Json => false,
+            Type::Oid | Type::Named(_) | Type::Array(_) | Type::Vector(_) => false,
         }
     }
 
@@ -805,8 +896,8 @@ impl Value {
             0 => 0,
             1 => 1,
             2 | 6 | 10 | 11 | 12 => 8,
-            3 | 4 | 13 => 4 + u32::from_le_bytes(*rest.first_chunk()?) as usize,
-            5 => 16,
+            3 | 4 | 13 | 15 => 4 + u32::from_le_bytes(*rest.first_chunk()?) as usize,
+            5 | 14 => 16,
             7 | 9 => 4,
             _ => return Self::load(input).map(|_| ()),
         };
@@ -857,6 +948,12 @@ impl Value {
             [11] => Self::Timestamp(i64::from_le_bytes(take(input)?)),
             [12] => Self::Time(i64::from_le_bytes(take(input)?)),
             [13] => Self::Bytea(bytes(input)?.into()),
+            [15] => Self::Jsonb(Jsonb::from_stored(std::str::from_utf8(bytes(input)?).ok()?)),
+            [14] => Self::Interval(Interval {
+                months: i32::from_le_bytes(take(input)?),
+                days: i32::from_le_bytes(take(input)?),
+                micros: i64::from_le_bytes(take(input)?),
+            }),
             [8] => {
                 let count = u32::from_le_bytes(take(input)?);
                 let items = (0..count).map(|_| {
@@ -913,6 +1010,8 @@ impl fmt::Display for Value {
             Self::Time(t) => write_time(*t, f),
             Self::Real(n) => n.fmt(f),
             Self::Double(n) => n.fmt(f),
+            Self::Interval(span) => span.fmt(f),
+            Self::Jsonb(json) => f.write_str(json.as_str()),
             Self::Bytea(bytes) => {
                 f.write_str("\\x")?;
                 bytes.iter().try_for_each(|b| write!(f, "{b:02x}"))
@@ -1375,8 +1474,19 @@ fn parse_timestamp(text: &str, has_zone: bool) -> Result<i64, ParseErrorKind> {
     let text = text
         .strip_suffix(['Z', 'z'])
         .map_or(text.clone(), |t| format!("{}+00", t.trim()));
-    let text = match text.rfind(['+', '-']) {
-        Some(at) if at > 10 && text.len() - at == 3 => format!("{text}:00"),
+    // The first sign after the one between the month and the day.
+    let day = text
+        .get(1..)
+        .and_then(|text| text.match_indices('-').nth(1));
+    let day = day.map_or(text.len(), |(at, _)| at + 2);
+    let zone = text[day..].rfind(['+', '-']).map(|at| day + at);
+    let text = match zone.map(|at| text.split_at(at)) {
+        Some((time, zone)) => {
+            // A day can have a zone too.
+            let midnight = if time.contains(':') { "" } else { " 00:00" };
+            let minutes = if zone.len() == 3 { ":00" } else { "" };
+            format!("{}{midnight}{zone}{minutes}", time.trim_end())
+        }
         _ => text,
     };
     // The end of a day can be written as 24:00.

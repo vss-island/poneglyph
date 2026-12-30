@@ -4,6 +4,9 @@
 //! frame of a row never begins or ends before that of the row before it. So sums add what comes in and take away what
 //! goes out, and no function looks at a row more than a few times.
 
+use crate::sql::functions::{shifted, time_out_of_range};
+use crate::sql::interval::{self, Interval};
+use crate::sql::value::MICROS_PER_DAY;
 use std::collections::{VecDeque, btree_map};
 use std::ops::Range;
 
@@ -173,6 +176,7 @@ impl Distances {
                 n => {
                     let is_negative = match n {
                         Value::Numeric(n) => n.sign() == Sign::Minus,
+                        Value::Interval(span) => *span < Interval::default(),
                         n => matches!(n, Value::Int(n) if *n < 0),
                     };
                     if is_negative {
@@ -289,8 +293,9 @@ impl<'a> Partition<'a> {
                 }
             }
             WindowFunction::FirstValue | WindowFunction::LastValue | WindowFunction::NthValue => {
+                let mut before = 0..0;
                 for place in 0..count {
-                    let mut frame = self.frame(frame, &peers, place);
+                    let mut frame = self.frame(frame, &peers, place, &mut before)?;
                     let found = match call.function {
                         WindowFunction::FirstValue => frame.next(),
                         WindowFunction::LastValue => frame.next_back(),
@@ -311,8 +316,9 @@ impl<'a> Partition<'a> {
             WindowFunction::Aggregate(kind) => {
                 let mut sum = Sliding::new(kind);
                 let mut last: Option<(Range<usize>, Value)> = None;
+                let mut before = 0..0;
                 for place in 0..count {
-                    let frame = self.frame(frame, &peers, place);
+                    let frame = self.frame(frame, &peers, place, &mut before)?;
                     if let Some((same, value)) = &last
                         && *same == frame
                     {
@@ -334,7 +340,16 @@ impl<'a> Partition<'a> {
     }
 
     /// The rows that the function sees for the one at `place`.
-    fn frame(&self, frame: &Distances, peers: &Peers, place: usize) -> Range<usize> {
+    ///
+    /// `before` is where the frame of the row before it is. As in Postgres, no frame begins or ends before that. It
+    /// would if a month goes back from the 30th in the evening and from the 31st in the morning, to the same day.
+    fn frame(
+        &self,
+        frame: &Distances,
+        peers: &Peers,
+        place: usize,
+        before: &mut Range<usize>,
+    ) -> Result<Range<usize>, SqlError> {
         let count = self.places.len();
         let group = peers.group_of[place];
         let distance = |n: &Value| match n {
@@ -354,11 +369,11 @@ impl<'a> Partition<'a> {
                 &self.row(place)[self.order[0].by],
                 by,
                 is_back,
-            );
-            self.places.partition_point(|row| {
+            )?;
+            Ok::<_, SqlError>(self.places.partition_point(|row| {
                 let compared = bound.compare(&self.rows[*row][self.order[0].by]);
                 compared.is_lt() || is_end && compared.is_eq()
-            })
+            }))
         };
         let start = match (&frame.start, frame.units) {
             (Bound::First, _) => 0,
@@ -369,8 +384,8 @@ impl<'a> Partition<'a> {
             (Bound::Following(n), Units::Rows) => place.saturating_add(distance(n)),
             (Bound::Preceding(n), Units::Groups) => start_of(group.checked_sub(distance(n))),
             (Bound::Following(n), Units::Groups) => start_of(group.checked_add(distance(n))),
-            (Bound::Preceding(n), Units::Range) => find(n, true, false),
-            (Bound::Following(n), Units::Range) => find(n, false, false),
+            (Bound::Preceding(n), Units::Range) => find(n, true, false)?,
+            (Bound::Following(n), Units::Range) => find(n, false, false)?,
         };
         let end = match (&frame.end, frame.units) {
             (Bound::First, _) => 0,
@@ -383,11 +398,11 @@ impl<'a> Partition<'a> {
             (Bound::Following(n), Units::Groups) => {
                 start_of(Some((group + 1).saturating_add(distance(n))))
             }
-            (Bound::Preceding(n), Units::Range) => find(n, true, true),
-            (Bound::Following(n), Units::Range) => find(n, false, true),
+            (Bound::Preceding(n), Units::Range) => find(n, true, true)?,
+            (Bound::Following(n), Units::Range) => find(n, false, true)?,
         };
-        let end = end.min(count);
-        start.min(end)..end
+        *before = before.start.max(start)..before.end.max(end.min(count));
+        Ok(before.start.min(before.end)..before.end)
     }
 }
 
@@ -417,6 +432,9 @@ impl Peers {
     }
 }
 
+/// The first moment that Postgres knows, in the year 4714 BC.
+const FIRST_OF_POSTGRES: i64 = -210_866_803_200_000_000;
+
 /// The value that is some distance away from the one of the current row, for `RANGE`.
 struct Reach<'a> {
     order: &'a WindowOrder<usize>,
@@ -432,7 +450,12 @@ enum ReachBound {
 }
 
 impl<'a> Reach<'a> {
-    fn new(order: &'a WindowOrder<usize>, from: &Value, by: &Value, is_back: bool) -> Self {
+    fn new(
+        order: &'a WindowOrder<usize>,
+        from: &Value,
+        by: &Value,
+        is_back: bool,
+    ) -> Result<Self, SqlError> {
         let is_less = is_back != order.descending;
         let bound = match (from, by) {
             (Value::Null, _) => ReachBound::Null,
@@ -443,9 +466,18 @@ impl<'a> Reach<'a> {
             (Value::Numeric(from), Value::Numeric(by)) => {
                 ReachBound::Numeric(if is_less { from - by } else { from + by })
             }
+            (from, Value::Interval(by)) => {
+                let from = moment_micros(from);
+                let by = if is_less { by.negated() } else { Some(*by) };
+                // No value is before the year 1, but a bound can be.
+                let moved = by.and_then(|by| shifted(from, by));
+                let moved = moved.filter(|moved| *moved >= FIRST_OF_POSTGRES);
+                let moved = moved.ok_or_else(|| time_out_of_range(Type::Timestamp))?;
+                ReachBound::Int(moved.into())
+            }
             other => unreachable!("{other:?} are not numbers"),
         };
-        Self { order, bound }
+        Ok(Self { order, bound })
     }
 
     /// Whether a value goes before the bound, in the order of the window.
@@ -460,12 +492,22 @@ impl<'a> Reach<'a> {
             (_, ReachBound::Null) => return of_null.reverse(),
             (Value::Int(n), ReachBound::Int(bound)) => i128::from(*n).cmp(bound),
             (Value::Numeric(n), ReachBound::Numeric(bound)) => n.cmp(bound),
+            (value, ReachBound::Int(bound)) => i128::from(moment_micros(value)).cmp(bound),
             other => unreachable!("{:?} is not a number of that type", other.0),
         };
         match self.order.descending {
             true => compared.reverse(),
             false => compared,
         }
+    }
+}
+
+/// The time of a value, for windows with a distance in time.
+fn moment_micros(value: &Value) -> i64 {
+    match value {
+        Value::Timestamp(t) | Value::Timestamptz(t) => *t,
+        Value::Date(day) => i64::from(*day) * MICROS_PER_DAY,
+        other => unreachable!("{other:?} is not a moment"),
     }
 }
 
@@ -488,6 +530,7 @@ struct Sliding {
     numeric: BigDecimal,
     /// How many values have so many decimal places. The sum has as many as the longest of them.
     scales: BTreeMap<i64, usize>,
+    interval: interval::Sum,
     float: FloatSum,
     /// Whether numbers were taken out of `float`. What is left can't be computed from the sum, which was rounded.
     must_add_again: bool,
@@ -504,6 +547,7 @@ impl Sliding {
             integer: 0,
             numeric: BigDecimal::default(),
             scales: BTreeMap::new(),
+            interval: interval::Sum::default(),
             float: FloatSum::EMPTY,
             must_add_again: false,
             best: VecDeque::new(),
@@ -552,6 +596,7 @@ impl Sliding {
                 self.best.push_back(row);
             }
             (_, Value::Int(n)) => self.integer += i128::from(*n),
+            (_, Value::Interval(span)) => self.interval.add(*span),
             (_, Value::Real(_) | Value::Double(_)) => {
                 self.float.add(float(new).expect("it is one"));
             }
@@ -576,6 +621,7 @@ impl Sliding {
                 }
             }
             (_, Value::Int(n)) => self.integer -= i128::from(*n),
+            (_, Value::Interval(span)) => self.interval.remove(*span),
             (_, Value::Real(_) | Value::Double(_)) => self.must_add_again = true,
             (_, Value::Numeric(n)) => {
                 self.numeric -= n;
@@ -608,6 +654,10 @@ impl Sliding {
             AggregateKind::Sum | AggregateKind::Avg if ty.is_float() => {
                 let count = (self.kind == AggregateKind::Avg).then_some(self.count as u64);
                 self.float.total(count, ty)?
+            }
+            AggregateKind::Sum | AggregateKind::Avg if ty == Type::Interval => {
+                let count = (self.kind == AggregateKind::Avg).then_some(self.count as u64);
+                self.interval.result(count)?
             }
             AggregateKind::Sum => Value::Numeric(sum()?),
             AggregateKind::Avg => {

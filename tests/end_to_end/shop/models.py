@@ -1,3 +1,5 @@
+from datetime import timedelta
+
 from django.db import models
 
 
@@ -17,6 +19,8 @@ class Reading(models.Model):
     at = models.TimeField(db_index=True)
     made = models.DateTimeField(auto_now=True)
     photo = models.BinaryField(null=True)
+    details = models.JSONField(default=dict)
+    lasted = models.DurationField(default=timedelta(minutes=1))
 
 
 class Book(models.Model):

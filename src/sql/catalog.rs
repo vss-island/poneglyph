@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::addition::load_row;
 use super::error::{SqlError, code};
 use super::expr::Expr;
+use super::interval::Interval;
 use super::plan::{self, Computed, Derived, Operation, Reader, Windowed};
 use super::sequence::{NewSequence, SEQUENCE_VERSION, Sequence};
 use super::system::{SchemaTable, System};
@@ -465,6 +466,10 @@ impl Limit {
             (Limit::Seconds(digits), Value::Timestamp(t)) => {
                 round_moment(t, digits, Type::Timestamp)?
             }
+            (Limit::Seconds(digits), Value::Interval(span)) => Value::Interval(Interval {
+                micros: round_micros(span.micros, digits),
+                ..span
+            }),
             (Limit::Seconds(digits), Value::Time(t)) => Value::Time(round_micros(t, digits)),
             (_, value) => value,
         })
