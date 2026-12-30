@@ -280,9 +280,13 @@ async fn altered_tables_are_like_those_of_postgres() {
                 let other = on_postgres(&sql).await;
                 // A statement with several mistakes can fail for any of them. And a default that doesn't fit is
                 // refused at once, but Postgres takes it if there are no rows.
+                let has = |part| sql.contains(part);
+                let has_several = sql.starts_with("ALTER TABLE")
+                    && (has(", ADD ") || has(", ALTER ") || has(", DROP "));
                 let is_mistake = |code: &String| {
                     let is = |class| code.starts_with(class);
-                    is("0A") || is("22") || is("42") || is("23") || is("2BP01")
+                    let is_needed = has_several && is("2BP01");
+                    is("0A") || is("22") || is("42") || is("23") || is_needed
                 };
                 let is_early = is_change && sql.contains("DEFAULT");
                 let is_excused = match (&mine, &other) {

@@ -156,8 +156,16 @@ async fn broken_sql_gets_an_ordinary_error() {
         if sql.contains('\0') {
             continue;
         }
-        // A changed number can let pg_sleep wait for hours. Set each time, because a statement can change it. This
-        // only fails in a failed transaction, where the statement doesn't run either.
+        // A changed number can let pg_sleep wait for hours, so there is a time limit. A text of several statements could
+        // take it away and then sleep.
+        let has = |part| sql.to_lowercase().contains(part);
+        let sleeps = has("pg_sleep");
+        let changes_limit = has("timeout") || has("reset") || has("discard");
+        if sleeps && changes_limit {
+            continue;
+        }
+        // Set each time, because a statement can change it. This only fails in a failed transaction, where the
+        // statement doesn't run either.
         let _ = ask(&client, "SET statement_timeout = '5s'", Protocol::Simple).await;
         let protocol = if rng.one_in(2) {
             Protocol::Simple
@@ -176,6 +184,11 @@ async fn broken_sql_gets_an_ordinary_error() {
             Ok(_) => fine += 1,
             Err(code) => {
                 assert!(!code.starts_with("XX"), "an internal error: {code}");
+                // Long series can make millions of rows, and WITH RECURSIVE can go on for ever. Any other statement that
+                // takes this long is a mistake of Poneglyph.
+                let is_long = has("generate_series") || has("recursive");
+                let may_stop = sleeps || changes_limit || is_long;
+                assert!(code != "57014" || may_stop, "it took too long");
                 wrong += 1;
             }
         }
