@@ -51,6 +51,8 @@ const MAX_CHECKS: usize = 10;
 /// How many rows a transaction can change without having read them, and how many if they can be long.
 const MAX_UNREAD: usize = 1_000;
 const MAX_UNREAD_LONG: usize = 16;
+/// The most characters of a value that isn't long.
+const MAX_SHORT: u32 = 1_000;
 
 pub(crate) struct Session {
     db: Arc<Database>,
@@ -82,6 +84,8 @@ struct Open {
     written: HashSet<TableNumber>,
     /// The rows that it changes without having read them, with the place of their write.
     unread: HashMap<RowKey, usize>,
+    /// The tables of these. They are among `written` too, but no other statement has put them there.
+    unread_tables: HashSet<TableNumber>,
     /// Its rows in all tables.
     own: OwnRows,
     /// The rows that must be the same at the commit, because of `SELECT … FOR UPDATE`. It can have changed
@@ -307,6 +311,7 @@ impl Open {
             sources: Vec::new(),
             written: HashSet::new(),
             unread: HashMap::new(),
+            unread_tables: HashSet::new(),
             own: OwnRows::with(numbers),
             fixed: BTreeMap::new(),
             expects_free: HashMap::new(),
@@ -328,6 +333,7 @@ impl Open {
             sources: self.sources.clone(),
             written: self.written.clone(),
             unread: self.unread.clone(),
+            unread_tables: self.unread_tables.clone(),
             own: self.own.clone(),
             fixed: self.fixed.clone(),
             expects_free: self.expects_free.clone(),
@@ -524,7 +530,16 @@ impl Session {
                 self.transaction = Some(Open::new(true, &self.numbers));
             }
             let outcome = match statement {
-                Part::Planned(prepared, params) => self.run(prepared, params).await?,
+                Part::Planned(prepared, params) => {
+                    if prepared.is_for(&self.catalog()) {
+                        self.run(prepared, params).await?
+                    } else {
+                        // The client hasn't prepared it, so its result can have other columns now.
+                        let types: Vec<_> = prepared.params.iter().copied().map(Some).collect();
+                        let newer = self.prepare_parsed(prepared.statement.as_ref(), &types)?;
+                        self.run(&newer, params).await?
+                    }
+                }
                 Part::Parsed(statement) => {
                     let prepared = self.prepare_parsed(Some(statement), &[])?;
                     if !prepared.params.is_empty() {
@@ -1433,6 +1448,7 @@ impl Session {
                 continue;
             }
             open.written.insert(insert.table.number);
+            open.unread_tables.remove(&insert.table.number);
             open.writes
                 .writes
                 .push(Write::InsertRow { key, value: stored });
@@ -1519,7 +1535,13 @@ impl Session {
 
     async fn change(&mut self, change: &Change, params: &[Value]) -> Result<Outcome, SqlError> {
         self.check_writable(change.command())?;
-        self.check_all_readable(&change.rows)?;
+        let number = change.table.number;
+        // Another one without a look can follow, because the shards make both in their order.
+        let open = self.transaction.as_ref();
+        let is_unread = open.is_some_and(|open| open.unread_tables.contains(&number));
+        if !(self.can_guess && is_unread) {
+            self.check_all_readable(&change.rows)?;
+        }
         let now = self.now();
         let alone = self.transaction.is_none();
         let started = Instant::now();
@@ -1541,6 +1563,9 @@ impl Session {
                     }
                 }
             }
+        }
+        if is_unread {
+            self.check_all_readable(&change.rows)?;
         }
         loop {
             // Like Postgres, a statement by itself then changes the rows that are there now.
@@ -2417,8 +2442,10 @@ impl Open {
             return None;
         }
         // Nobody knows how much work long values are for the shard.
-        let is_long = |column: &Column| {
-            matches!(column.ty, Type::Text | Type::Numeric) && column.limit == Limit::None
+        let is_long = |column: &Column| match column.limit {
+            Limit::None => matches!(column.ty, Type::Text | Type::Numeric),
+            Limit::Length(most) => most > MAX_SHORT,
+            Limit::Digits(..) => false,
         };
         let most = match table.columns.iter().any(is_long) {
             true => MAX_UNREAD_LONG,
@@ -2441,6 +2468,7 @@ impl Open {
         let number = self.next_step();
         self.writes.steps.insert(number, Arc::new(step));
         self.written.insert(table.number);
+        self.unread_tables.insert(table.number);
         let count = rows.len();
         for (key, values) in rows {
             if let Some(write) = self.unread.get(&key) {

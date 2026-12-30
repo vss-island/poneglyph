@@ -2,6 +2,8 @@
 
 use futures::executor::block_on;
 
+mod random;
+
 use super::super::memory::Meter;
 use super::super::testing::{line, shop};
 use super::*;
@@ -1731,6 +1733,9 @@ fn only_what_can_run_again_is_not_read_first() {
         Some(MAX_UNREAD_LONG)
     );
     assert_eq!(change(&mut client, &long(MAX_UNREAD_LONG + 1)), None);
+    client.ok("CREATE TABLE v (id int PRIMARY KEY, n int, s varchar(1001))");
+    let long = many(MAX_UNREAD_LONG + 1).replace(" t ", " v ");
+    assert_eq!(change(&mut client, &long), None);
     client.ok("CREATE TABLE w (id int PRIMARY KEY, n int UNIQUE, m int)");
     assert_eq!(change(&mut client, "UPDATE w SET m = 1 WHERE id = 1"), None);
     // In a transaction the client hears the number at once, so it has to be right.
@@ -1808,4 +1813,50 @@ fn known_texts_take_new_numbers() {
     let sums = "sum(n) FILTER (WHERE n < 10), sum(n) FILTER (WHERE n > 10)";
     let sql = format!("SELECT {rows}, {distinct}, {sums} FROM numbered");
     assert_eq!(client.ok(&sql), "10 10 15 165");
+}
+
+/// Most payments take from one account and add to another one, in the same table.
+#[test]
+fn a_script_changes_a_table_twice_without_a_look() {
+    let mut client = Client::new();
+    let sql = "UPDATE t SET n = n - 5 WHERE id = 1 AND n >= 5; UPDATE t SET n = n + 5 WHERE id = 2; \
+               UPDATE t SET n = n + 1 WHERE id = 1; INSERT INTO t VALUES (4, 5)";
+    let statements = plan::parse(sql).unwrap().into_iter();
+    let statements: Vec<_> = statements.map(|s| Part::Parsed(Arc::new(s))).collect();
+    client.session.can_guess = true;
+    let mut outcomes = Vec::new();
+    // This doesn't run them again.
+    block_on(client.session.run_each(&statements, &mut outcomes)).unwrap();
+    client.session.can_guess = false;
+    assert!(client.session.has_guessed);
+    assert_eq!(client.rows(), "1 6, 2 25, 3 30, 4 5");
+
+    // What ON CONFLICT has left to the commit can't be changed before.
+    let sql = "UPDATE t SET n = 0 WHERE id = 1; INSERT INTO t VALUES (5, 5) ON CONFLICT DO NOTHING; \
+               UPDATE t SET n = 1 WHERE id = 5";
+    assert_eq!(answers(&mut client, sql), Err(code::UNSUPPORTED.into()));
+    assert_eq!(client.rows(), "1 6, 2 25, 3 30, 4 5");
+}
+
+#[test]
+fn a_known_script_notices_a_table_that_was_altered_meanwhile() {
+    let mut client = Client::new();
+    let mut other = client.other();
+    let old = client
+        .session
+        .prepare("SELECT * FROM t WHERE id = $1", &[Some(Type::Int4)]);
+    let old = old.unwrap();
+    other.ok("ALTER TABLE t ADD COLUMN m int DEFAULT 7");
+    let values = [Value::Int(1)];
+    let mut outcomes = Vec::new();
+    block_on(
+        client
+            .session
+            .run_each(&[Part::Planned(&old, &values)], &mut outcomes),
+    )
+    .unwrap();
+    let Some(Outcome::Rows { rows, .. }) = outcomes.first() else {
+        panic!("{outcomes:?}");
+    };
+    assert_eq!(line(&rows[0]), "1 10 7");
 }

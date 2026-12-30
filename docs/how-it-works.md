@@ -10,8 +10,8 @@ shard sees all of them at the same instant, and leaves out what is written while
 don't have to agree for that, and `src/shard.rs` describes how it works.
 
 An `UPDATE` or `DELETE` first reads its rows, with the time at which each was written. The shards check
-at the commit that these are still the rows that are there. If the condition names the complete keys, and nobody looks at
-the rows before the commit, they aren't read first. The answer then says that all of them were there, and the commit
+at the commit that these are still the rows that are there. If the condition of an `UPDATE` names the complete
+keys, and nobody looks at the rows before the commit, they aren't read first. The answer then says that all of them were there, and the commit
 checks that. If it wasn't so, the statement runs again and reads them. For a `SELECT` that has just begun, a shard
 keeps the rows that were replaced last in memory (`src/old_rows.rs`).
 
