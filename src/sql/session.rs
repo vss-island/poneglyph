@@ -1796,12 +1796,15 @@ impl Session {
         };
         let now = self.now();
         let (rows, answers, _memory) = self.new_rows(insert, params, &now)?;
-        // Before anything is written, because an error has to mean that nothing was. It isn't known
-        // yet which rows ON CONFLICT will skip, so theirs count too.
+        // Before anything is written, because an error has to mean that nothing was. It isn't known yet which rows
+        // ON CONFLICT will skip. If there is an error, it may be about one of them, so then this looks first.
         let mut output = match &insert.returning {
             Some(returning) => {
                 let rows = rows.iter().map(|row| (&[][..], &row.values[..]));
-                returned(returning, rows, params, &now, &answers)?
+                match returned(returning, rows, params, &now, &answers) {
+                    Err(_) if skips => return self.insert_or_look(insert, params).await,
+                    output => output?,
+                }
             }
             None => Vec::new(),
         };
@@ -1838,7 +1841,14 @@ impl Session {
         }
         let mut skipped = HashSet::new();
         if alone {
-            let receipt = self.commit().await?;
+            let receipt = match self.commit().await {
+                // The row that is missing may be one that only a skipped row refers to.
+                Err(e) if skips && e.code == code::REFERENCE => {
+                    self.transaction = None;
+                    return self.insert_or_look(insert, params).await;
+                }
+                receipt => receipt?,
+            };
             skipped.extend(receipt.duplicates.iter().map(|d| d.index));
         }
         let Some(returning) = &insert.returning else {

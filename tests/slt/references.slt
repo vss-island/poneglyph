@@ -198,6 +198,28 @@ SELECT a.id, o.name FROM accounts a LEFT JOIN owners o ON o.id = a.owner ORDER B
 statement count 0
 INSERT INTO accounts VALUES (1, 1) ON CONFLICT DO NOTHING
 
+# What a skipped row refers to and returns doesn't matter.
+statement count 0
+INSERT INTO accounts VALUES (1, 7) ON CONFLICT DO NOTHING
+
+query I
+INSERT INTO accounts VALUES (1, 7), (9, 1) ON CONFLICT (id) DO NOTHING RETURNING id
+----
+9
+
+query I
+INSERT INTO accounts VALUES (1, 1) ON CONFLICT DO NOTHING RETURNING 1 / (id - 1)
+----
+
+statement error (22012)
+INSERT INTO accounts VALUES (1, 1), (10, 1) ON CONFLICT DO NOTHING RETURNING 1 / (id - 10)
+
+statement count 1
+DELETE FROM accounts WHERE id IN (9, 10)
+
+statement error (23503)
+INSERT INTO accounts VALUES (1, 1), (7, 7) ON CONFLICT DO NOTHING
+
 statement error (23503)
 INSERT INTO accounts VALUES (7, 7) ON CONFLICT DO NOTHING
 
