@@ -16,7 +16,7 @@ use super::bind::{Aggregate, AggregateKind, ListPlan};
 use super::catalog::{Relation, Table, TableIndex, place_of};
 use super::change::OwnRows;
 use super::error::{SqlError, code};
-use super::expr::{CompareOp, Expr, Row, add, check_text_len, divide};
+use super::expr::{Columns, CompareOp, Expr, Row, add, check_text_len, divide};
 use super::memory::{Meter, Reserved, size_of_values};
 use super::plan::{GroupPlan, Order, Select, SortKey};
 use super::system::{CatalogFunction, Known, System};
@@ -27,7 +27,7 @@ use crate::indexes::{Usable, after_all, put_value, shortened, take_value};
 use crate::numbers::{RowPlace, ShardCount, TableNumber, Time};
 use crate::pace::Pace;
 use crate::shard::Scope;
-use crate::state::State;
+use crate::state::{PastRow, State};
 use crate::store::Direction;
 use crate::types::{RowKey, RowRange, ShardId};
 
@@ -593,7 +593,7 @@ pub(super) fn fetch(
             let reserved = memory.map(|m| m.reserve(0)).transpose()?;
             let mut part = Part::new(&**select, needed, reserved);
             for row in system(db, Some(own))?.rows(table) {
-                if part.add(&|i| row[i].clone())?.is_full() {
+                if part.add(&|i: usize| row[i].clone())?.is_full() {
                     break;
                 }
             }
@@ -616,7 +616,7 @@ pub(super) fn fetch(
             let reserved = memory.map(|m| m.reserve(0)).transpose()?;
             let mut part = Part::new(&**select, needed, reserved);
             for row in output.rows {
-                if part.add(&|i| row[i].clone())?.is_full() {
+                if part.add(&|i: usize| row[i].clone())?.is_full() {
                     break;
                 }
             }
@@ -627,7 +627,7 @@ pub(super) fn fetch(
             let reserved = memory.map(|m| m.reserve(0)).transpose()?;
             let mut part = Part::new(&**select, needed, reserved);
             for row in kept.rows.as_ref().map_err(SqlError::clone)? {
-                if part.add(&|i| row[i].clone())?.is_full() {
+                if part.add(&|i: usize| row[i].clone())?.is_full() {
                     break;
                 }
             }

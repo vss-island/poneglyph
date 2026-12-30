@@ -8,7 +8,6 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::iter::Peekable;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -78,8 +77,8 @@ pub(crate) struct Row {
 /// A row with its key as in its [`RowKey`].
 type KeyAndRow = (Arc<[u8]>, Row);
 
-/// The same for a time at which the row may not have been there.
-type KeyAndPastRow = (Arc<[u8]>, Option<Row>);
+/// Reads the posting time and the rest of a value in the store.
+type Decode = fn(&[u8]) -> Option<(Time, &[u8])>;
 
 /// See [`State::rows_by_index`].
 pub(crate) struct Indexed {
@@ -662,15 +661,15 @@ impl State {
     ///
     /// A key without a row at that time can give `None`. So a read can stop at any key and go on
     /// [beyond](RowRange::beyond) it later, also if rows have changed in between.
-    pub fn rows_at<'a>(
-        &'a self,
+    pub fn rows_at(
+        &self,
         table: TableNumber,
         at: Time,
         range: &RowRange,
         direction: Direction,
-    ) -> Result<impl Iterator<Item = Stored<KeyAndPastRow>> + use<'a>, StorageError> {
-        let now = self.rows(table, range, direction)?.peekable();
-        Ok(self.with_old_rows(table, now, at, range.clone(), direction))
+    ) -> Result<PastRows<'_>, StorageError> {
+        let keys = entry::row_keys(table, range);
+        self.past_rows(keys, entry::decode_row, table, at, range, direction)
     }
 
     /// Finds rows that were there at a time by the entries of an index, in the order of these. The index must be
@@ -687,40 +686,65 @@ impl State {
     ) -> Result<impl Iterator<Item = Stored<Indexed>> + use<'a>, StorageError> {
         let found = self.find_index(index);
         let index = found.ok_or_else(|| unreadable("an unknown index"))?;
-        let scan = self
-            .store
-            .scan_in(entry::index_keys(index.number, range), direction)?;
-        let now = decoded(scan, |key, value| {
-            let row = Row {
-                value: value.into(),
-                posted_at: Time::ZERO,
-            };
-            Some((entry::decode_row_key(key)?.into(), row))
-        });
-        let entries = self.with_old_rows(
-            index.old_table(),
-            now.peekable(),
+        let keys = entry::index_keys(index.number, range);
+        let table = index.old_table();
+        // An entry has no time of its own.
+        let mut entries = self.past_rows(
+            keys,
+            |value| Some((Time::ZERO, value)),
+            table,
             at,
-            range.clone(),
+            range,
             direction,
-        );
-        Ok(entries.map(move |found| {
-            let (entry, value): KeyAndPastRow = found?;
-            let Some(value) = value else {
-                return Ok(Indexed {
-                    entry,
+        )?;
+        let mut next = move || {
+            let Some(PastRow { key: entry, row }) = entries.next()? else {
+                return Ok(None);
+            };
+            let Some((_, value)) = row else {
+                return Ok(Some(Indexed {
+                    entry: entry.into(),
                     is_cut: false,
                     row: None,
-                });
+                }));
             };
-            let (key, is_cut) = IndexEntry::row_key(&entry, &value.value)
+            let (key, is_cut) = IndexEntry::row_key(entry, value)
                 .ok_or_else(|| unreadable("an entry of an index"))?;
             let row = self.row_with_key(index.table, key, at)?;
             // What is there now always fits.
-            let row = row.filter(|row| at == Time::MAX || index.fits(&entry, key, &row.value));
-            let row = row.map(|row| (key.into(), row));
-            Ok(Indexed { entry, is_cut, row })
-        }))
+            let row = row.filter(|row| at == Time::MAX || index.fits(entry, key, &row.value));
+            Ok(Some(Indexed {
+                entry: entry.into(),
+                is_cut,
+                row: row.map(|row| (key.into(), row)),
+            }))
+        };
+        Ok(std::iter::from_fn(move || next().transpose()))
+    }
+
+    /// Puts what is there now with these keys together with what was replaced since a time in `table`.
+    fn past_rows(
+        &self,
+        keys: Keys,
+        decode: Decode,
+        table: TableNumber,
+        at: Time,
+        range: &RowRange,
+        direction: Direction,
+    ) -> Result<PastRows<'_>, StorageError> {
+        Ok(PastRows {
+            old_rows: &self.old_rows,
+            table,
+            at,
+            direction,
+            now: self.store.scan_in(keys, direction)?,
+            decode,
+            has_now: true,
+            used_now: true,
+            old: None,
+            used_old: true,
+            rest: Some(range.clone()),
+        })
     }
 
     /// Reads the entries of an index that are there now, without their rows. The index must be
@@ -761,51 +785,6 @@ impl State {
         };
         row_key.place = old.place;
         Ok(self.old_rows.row_at(&row_key, at).cloned())
-    }
-
-    /// Puts what is there now together with what was replaced since a time.
-    fn with_old_rows<'a>(
-        &'a self,
-        table: TableNumber,
-        mut now: Peekable<impl Iterator<Item = Stored<KeyAndRow>> + 'a>,
-        at: Time,
-        range: RowRange,
-        direction: Direction,
-    ) -> impl Iterator<Item = Stored<KeyAndPastRow>> + 'a {
-        // This goes from key to key, however many old rows each has. All of them count for the pace of
-        // a read, because there can be many that changed before `at` and don't matter to it.
-        let mut rest = Some(range);
-        let replaced = std::iter::from_fn(move || {
-            let range = rest.take()?;
-            let key = self.old_rows.next_key(table, &range, direction)?;
-            rest = Some(range.beyond(&key.key, direction));
-            Some(key)
-        });
-        let mut replaced = replaced.peekable();
-        std::iter::from_fn(move || {
-            let order = match (now.peek(), replaced.peek()) {
-                (None, None) => return None,
-                (Some(Err(_)), _) | (_, None) => Ordering::Less,
-                (None, _) => Ordering::Greater,
-                (Some(Ok((a, _))), Some(b)) => match direction {
-                    Direction::Ascending => a.cmp(&b.key),
-                    Direction::Descending => b.key.cmp(a),
-                },
-            };
-            let old = (order != Ordering::Less).then(|| replaced.next()).flatten();
-            let new = (order != Ordering::Greater).then(|| now.next()).flatten();
-            Some(match (new, old) {
-                (Some(Err(e)), _) => Err(e),
-                // Nothing that was replaced can be from the same time.
-                (Some(Ok((key, row))), _) if row.posted_at <= at => Ok((key, Some(row))),
-                (_, Some(key)) => {
-                    let row = self.old_rows.row_at(&key, at).cloned();
-                    Ok((key.key, row))
-                }
-                (Some(Ok((key, _))), None) => Ok((key, None)),
-                (None, None) => unreachable!("one of them has the next key"),
-            })
-        })
     }
 
     /// All tables, on shard 0. Other shards have none.
@@ -1825,6 +1804,102 @@ fn unreadable(what: &str) -> StorageError {
     StorageError::CorruptStore {
         file: "an entry".into(),
         detail: format!("{what} can't be read"),
+    }
+}
+
+/// The rows that were there at a time, see [`State::rows_at`]. It puts what is there now together with what was replaced
+/// since then, and copies nothing.
+pub(crate) struct PastRows<'a> {
+    old_rows: &'a OldRows,
+    table: TableNumber,
+    at: Time,
+    direction: Direction,
+    now: Scan<'a>,
+    decode: Decode,
+    /// Whether `now` stands on a row, unless `used_now` says that it has to go on first.
+    has_now: bool,
+    used_now: bool,
+    /// The next key with an old row. This goes from key to key, however many old rows each has. All of them count for the
+    /// pace of a read, because there can be many that changed before `at` and don't matter to it.
+    old: Option<RowKey>,
+    used_old: bool,
+    /// Where the old rows after that are.
+    rest: Option<RowRange>,
+}
+
+/// A key, with the row that it had, if there was one.
+pub(crate) struct PastRow<'a> {
+    pub key: &'a [u8],
+    /// The posting time and the values.
+    pub row: Option<(Time, &'a [u8])>,
+}
+
+impl PastRows<'_> {
+    pub fn next(&mut self) -> Result<Option<PastRow<'_>>, StorageError> {
+        while std::mem::take(&mut self.used_now) {
+            self.has_now = self.now.next()?;
+            // Goes on if it was deleted.
+            self.used_now = self.has_now && self.now.value().is_none();
+        }
+        if self.old.is_none() && self.rest.is_none() {
+            // There is nothing left to compare with.
+            self.used_now = self.has_now;
+            let found = self.has_now.then(|| {
+                let row = self.now.value().and_then(self.decode);
+                let (key, row) = entry::decode_row_key(self.now.key()).zip(row)?;
+                let row = Some(row).filter(|row| row.0 <= self.at);
+                Some(PastRow { key, row })
+            });
+            return found
+                .map(|found| found.ok_or_else(|| unreadable("a value")))
+                .transpose();
+        }
+        if std::mem::take(&mut self.used_old) {
+            let old_rows = self.old_rows;
+            let next = |range: &RowRange| old_rows.next_key(self.table, range, self.direction);
+            self.old = self.rest.as_ref().and_then(next);
+            self.rest = match (&self.old, self.rest.take()) {
+                (Some(key), Some(range)) => Some(range.beyond(&key.key, self.direction)),
+                _ => None,
+            };
+        }
+        let mut new = None;
+        if self.has_now {
+            let row = self.now.value().and_then(self.decode);
+            new = entry::decode_row_key(self.now.key()).zip(row);
+            if new.is_none() {
+                return Err(unreadable("a value"));
+            }
+        }
+        let order = match (&new, &self.old) {
+            (None, None) => return Ok(None),
+            (_, None) => Ordering::Less,
+            (None, _) => Ordering::Greater,
+            (Some((a, _)), Some(b)) => match self.direction {
+                Direction::Ascending => (**a).cmp(&*b.key),
+                Direction::Descending => (*b.key).cmp(a),
+            },
+        };
+        self.used_now = order != Ordering::Greater;
+        self.used_old = order != Ordering::Less;
+        let new = new.filter(|_| self.used_now);
+        let old = self.old.as_ref().filter(|_| self.used_old);
+        Ok(Some(match (new, old) {
+            // Nothing that was replaced can be from the same time.
+            (Some((key, row)), _) if row.0 <= self.at => PastRow {
+                key,
+                row: Some(row),
+            },
+            (_, Some(key)) => PastRow {
+                key: &key.key,
+                row: {
+                    let row = self.old_rows.row_at(key, self.at);
+                    row.map(|row| (row.posted_at, &*row.value))
+                },
+            },
+            (Some((key, _)), None) => PastRow { key, row: None },
+            (None, None) => unreachable!("one of them has the next key"),
+        }))
     }
 }
 

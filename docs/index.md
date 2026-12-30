@@ -62,8 +62,8 @@ details, and says what is still missing.
 
 - **You need every feature of Postgres.** There are no views, triggers, stored functions or `jsonb`.
   What isn't supported is always an error and never ignored.
-- **You have few clients, or large batches, on one machine.** With many clients, Poneglyph makes about as many payments per second as
+- **You have few clients on one machine.** With many clients, Poneglyph makes more payments per second than
   Postgres, and several times as many if most of them change the same few accounts. But with a single client Postgres makes two to four
-  times as many, about twice as many in batches of 100, and it finds rows by a key or an index
-  up to twice as fast. [The numbers](benchmarks.md) are measured with a program that you can run yourself.
+  times as many, and finds rows by a key or an index up to twice as fast. Postgres also needs less CPU time to read a whole table.
+  [The numbers](benchmarks.md) are measured with a program that you can run yourself.
 - **Your clients are on other machines.** The server only accepts connections from its own machine until there are passwords.

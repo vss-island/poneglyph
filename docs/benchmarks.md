@@ -13,28 +13,27 @@ Transfers per second, Postgres / **Poneglyph**. The last column is the time that
 
 | Workload | 1 client | 32 clients | 128 clients | 99%, 128 clients |
 | --- | ---: | ---: | ---: | ---: |
-| `one-shard` | 6,500 / **4,000** | 28,900 / **29,700** | 28,400 / **37,300** | 13.66 ms / **8.28 ms** |
-| `across-10` | 7,600 / **3,400** | 30,800 / **29,000** | 28,200 / **35,300** | 13.56 ms / **10.95 ms** |
-| `across-50` | 7,800 / **2,900** | 30,200 / **24,100** | 28,900 / **30,800** | 13.02 ms / **11.43 ms** |
-| `across-100` | 7,400 / **2,300** | 30,600 / **18,400** | 28,800 / **28,000** | 13.76 ms / **9.30 ms** |
-| `random-ids` | 7,800 / **1,900** | 29,800 / **16,900** | 26,700 / **23,300** | 14.55 ms / **11.52 ms** |
-| `busy-one-shard` | 7,600 / **3,900** | 10,400 / **31,100** | 6,000 / **33,800** | 135.33 ms / **18.28 ms** |
-| `busy-random-ids` | 7,600 / **2,300** | 10,500 / **19,900** | 5,900 / **28,700** | 145.98 ms / **8.76 ms** |
-| `batch-random-ids` | 43,900 / **16,700** | 103,700 / **41,900** | 74,800 / **35,200** | 835.58 ms / **569.66 ms** |
+| `one-shard` | 7,500 / **3,900** | 30,300 / **37,600** | 30,400 / **49,600** | 13.86 ms / **6.12 ms** |
+| `across-10` | 7,900 / **3,900** | 30,800 / **33,800** | 31,600 / **45,900** | 14.16 ms / **8.43 ms** |
+| `across-50` | 8,100 / **3,000** | 28,300 / **26,400** | 29,600 / **38,300** | 13.42 ms / **9.03 ms** |
+| `across-100` | 7,900 / **2,200** | 28,700 / **21,800** | 29,200 / **36,200** | 12.45 ms / **8.53 ms** |
+| `random-ids` | 7,400 / **2,200** | 27,400 / **21,900** | 29,800 / **32,900** | 13.77 ms / **9.43 ms** |
+| `busy-one-shard` | 8,400 / **4,000** | 10,500 / **38,700** | 6,000 / **49,700** | 155.68 ms / **7.20 ms** |
+| `busy-random-ids` | 7,500 / **2,300** | 10,600 / **22,500** | 5,900 / **36,500** | 159.95 ms / **8.32 ms** |
+| `batch-random-ids` | 42,400 / **34,900** | 105,300 / **88,600** | 79,500 / **85,300** | 819.52 ms / **234.00 ms** |
 
 Measured on 2026-12-30 on a cloud machine with 4 CPUs (Xeon, 2.3 GHz), 16 GB and ext4, with 4 shards and
-100,000 accounts, for 4 seconds per number. Repeated runs differed by up to about 30%, so smaller differences
-mean nothing.
+100,000 accounts, as the mean of two runs of a second. The last column is from another run of two seconds. Repeated runs
+differed by up to about 30%, so smaller differences mean nothing.
 
-- **With a few busy accounts and many clients, Poneglyph is two to six times as fast,** because it doesn't matter to it
+- **With a few busy accounts and many clients, Poneglyph is two to eight times as fast,** because it doesn't matter to it
   that they are busy. A shard can add to a balance for many undecided transfers at once, if there is enough for all of
   them, and sync the disk once. In Postgres, each of them waits until the one before is on disk.
-- **With 128 clients it is about 30% faster if a transfer stays on one shard,** and about as fast if it doesn't. With 32 clients
-  both are about as fast on one shard, and Postgres posts up to 1.8 times as many transfers across shards.
-- **With one client Postgres is faster,** 1.6 to 4 times. A transfer goes from thread to thread in Poneglyph, and one across
+- **With 128 clients it is about 60% faster if a transfer stays on one shard,** and 10% to 30% if it doesn't. With 32 clients
+  it is about 25% faster on one shard, and up to 25% slower across shards.
+- **With one client Postgres is faster,** two to four times. A transfer goes from thread to thread in Poneglyph, and one across
   shards syncs the disk twice in a row.
-- **Large batches** of 100 transfers almost always share an account with another one. That doesn't hold them up any
-  more, so what is left is the work for each transfer. Postgres does about twice as many, and with 32 clients 2.5 times.
+- **Large batches** of 100 transfers are about as fast in both with 128 clients. With fewer, Postgres is about 20% faster.
 - **The disk of this machine syncs in about 0.06 ms,** because it doesn't wait for a real device. On a disk
   that takes longer, transfers across shards lose more time against Postgres with few clients.
 
@@ -66,7 +65,15 @@ how. Transfers per second with 1 / 32 / 128 clients, by turns, as the middle one
 | `busy-random-ids` | 1,400 / 7,700 / 8,900 | 2,400 / 20,200 / 28,000 |
 | `batch-random-ids` | 13,800 / 31,600 / 33,500 | 17,100 / 43,900 / 39,400 |
 
-A transfer of `one-shard` with 32 clients now takes about 72 µs of CPU time instead of 263 µs.
+A transfer of `one-shard` with 32 clients then took about 72 µs of CPU time instead of 263 µs.
+
+Two more changes came after that, also measured by turns:
+
+- **Batches.** `CASE` and `IN` with eight constants or more look for a value in a hash table, and the sign of a number is part of the
+  value that is taken out of a text, so that the plan of a batch can be used again. `batch-random-ids` went
+  from 17,400 / 46,100 / 40,400 to 30,500 / 78,000 / 72,700.
+- **Another memory allocator,** mimalloc instead of that of glibc. `one-shard` went from 4,300 / 34,100 / 39,700 to 4,300 / 37,400 /
+  49,100, and `batch-random-ids` from 31,000 / 82,300 / 73,200 to 35,000 / 95,100 / 92,600.
 
 The numbers in the following sections, up to the workloads, are older than that, except for those while somebody reads.
 
@@ -89,14 +96,14 @@ last column how often the query ran per second.
 
 | Workload | 1 client | 32 clients | 128 clients | Queries, 32 clients |
 | --- | ---: | ---: | ---: | ---: |
-| `report-balances` | 7,500 / **600** | 24,400 / **11,300** | 23,700 / **18,300** | 98.2 / **23.0** |
-| `report-transfers` | 6,100 / **900** | 17,200 / **10,800** | 21,900 / **16,800** | 22.7 / **4.7** |
+| `report-balances` | 7,900 / **600** | 25,500 / **13,200** | 29,000 / **24,700** | 108.6 / **34.0** |
+| `report-transfers` | 7,600 / **1,000** | 18,300 / **11,800** | 23,800 / **19,800** | 24.0 / **6.0** |
 
 - **A large query takes turns with transfers.** Each shard reads for 0.25 to 2 ms, then handles what has arrived,
   and so on.
 - **With one client Postgres is much faster here,** because the query has a CPU of its own there. In Poneglyph
   each step of a transfer can meet a shard that is reading.
-- **The queries are four to five times as slow as in Postgres.**
+- **The queries are two to five times as slow as in Postgres.**
 
 ### Foreign keys
 
@@ -138,7 +145,7 @@ the numbers are the middle ones of three runs. Everything is in memory. The two 
 | Statement | Poneglyph | Postgres |
 | --- | ---: | ---: |
 | `SELECT … WHERE ref = $1`, which finds one row | 12,700 / 68,300 | 23,200 / 133,900 |
-| A condition that no index helps with | 32 / 35 | 101 / 206 |
+| A condition that no index helps with | 80 / 112 | 89 / 183 |
 | `SELECT … WHERE id = $1`, by the primary key | 16,600 / 96,500 | 23,900 / 133,000 |
 | `SELECT count(*) … WHERE ref BETWEEN $1 AND $1 + 99`, which counts 100 rows | 9,900 / 42,400 | 14,900 / 69,800 |
 | `SELECT … ORDER BY ref DESC LIMIT 10` | 12,300 / 56,700 | 23,300 / 128,200 |
@@ -149,9 +156,22 @@ the numbers are the middle ones of three runs. Everything is in memory. The two 
 - A `SELECT` doesn't wait for a message to a shard and back, if the shard is on the same node, has nothing to do and has no
   copies on other nodes. The thread of the client reads the store itself. Other `SELECT`s take longer than this table says.
 - Both answer the `count(*)` and the `ORDER BY` from the index alone.
-- **A query that reads the whole table is three to six times as slow as in Postgres.**
+- **A query that reads the whole table takes about as long as in Postgres if it is alone,** but on all four CPUs. With 32 clients
+  Postgres answers about 60% more. See below.
 - `CREATE INDEX` on 2 million rows took about one second on an idle database. With 16 clients that insert rows, it took two,
   and in these the inserts went down from 27,000 to about 10,000 per second.
+
+Queries that read all 500,000 rows, one at a time, in milliseconds. These are the best of six runs. Until 2026-12-30, Poneglyph copied
+every row and read all of its columns:
+
+| Query | Poneglyph before | Poneglyph now | Postgres |
+| --- | ---: | ---: | ---: |
+| `SELECT count(*)` | 34 | 9 | 9 |
+| `SELECT sum(n)` | 43 | 9 | 12 |
+| `SELECT count(*) … WHERE n + ref = 5` | 39 | 8 | 11 |
+| `SELECT id … WHERE note = 'x'` | 25 | 10 | 11 |
+| `SELECT n, count(*), sum(ref) … GROUP BY n` | 41 | 18 | 21 |
+| `SELECT * … ORDER BY n, id LIMIT 10` | 48 | 11 | 12 |
 
 What `UNIQUE` costs, with an empty table whose id is a random UUID, and a text column `ref`:
 
@@ -203,7 +223,7 @@ These were measured with the built-in transfers of older versions.
 - **One single-threaded Tokio runtime per CPU** instead of one that shares its work was 7% to 16% faster on
   `one-shard`. But then a `SELECT` with much to sort holds up all other clients of its CPU, so it needs
   queries that don't block first.
-- **jemalloc and mimalloc** made up to 10% difference, and mostly less. Neither seemed worth a dependency.
+- **jemalloc and mimalloc** made up to 10% difference then, and mostly less. By now it is more, so the server uses mimalloc.
 - **compio** (io_uring) was not measured. The library for the Postgres protocol only works with Tokio's
   sockets, so it would have to be replaced first.
 

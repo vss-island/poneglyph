@@ -1786,7 +1786,7 @@ fn returned<'a>(
         e.answer(answers);
     }
     let rows = rows.map(|values| {
-        let row = exprs.iter().map(|e| e.eval(&|i| values[i].clone()));
+        let row = exprs.iter().map(|e| e.eval(&|i: usize| values[i].clone()));
         row.collect()
     });
     rows.collect()

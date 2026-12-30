@@ -16,7 +16,7 @@ pub(super) fn run<S: Deref<Target = Select>>(
             for row in rows {
                 let row = row.iter().map(|e| e.eval(&no_columns));
                 let row = row.collect::<Result<Vec<_>, _>>()?;
-                if part.add(&|i| row[i].clone())?.is_full() {
+                if part.add(&|i: usize| row[i].clone())?.is_full() {
                     break;
                 }
             }

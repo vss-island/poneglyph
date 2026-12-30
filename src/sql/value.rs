@@ -798,6 +798,33 @@ impl Value {
         })
     }
 
+    /// Does the same as [`Self::load`] without the value.
+    pub(crate) fn skip(input: &mut &[u8]) -> Option<()> {
+        let (tag, rest) = input.split_first()?;
+        let len = match tag {
+            0 => 0,
+            1 => 1,
+            2 | 6 | 10 | 11 | 12 => 8,
+            3 | 4 | 13 => 4 + u32::from_le_bytes(*rest.first_chunk()?) as usize,
+            5 => 16,
+            7 | 9 => 4,
+            _ => return Self::load(input).map(|_| ()),
+        };
+        *input = rest.get(len..)?;
+        Some(())
+    }
+
+    /// Does the same as [`Self::load`]. Integers, which are the most common, are written right to their place.
+    pub(crate) fn load_from(&mut self, input: &mut &[u8]) -> Option<()> {
+        if let Some((&[2, ref n @ ..], rest)) = input.split_first_chunk::<9>() {
+            *input = rest;
+            *self = Self::Int(i64::from_le_bytes(*n));
+        } else {
+            *self = Self::load(input)?;
+        }
+        Some(())
+    }
+
     /// Takes one stored value off the front of `input`.
     pub(crate) fn load(input: &mut &[u8]) -> Option<Self> {
         fn take<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
@@ -1652,6 +1679,8 @@ mod tests {
                 let mut stored = Vec::new();
                 value.store(&mut stored);
                 let mut input = stored.as_slice();
+                assert_eq!((Value::skip(&mut input), input.len()), (Some(()), 0));
+                input = stored.as_slice();
                 let back = Value::load(&mut input).unwrap();
                 assert_eq!(back.to_string(), text);
                 assert!(input.is_empty());
@@ -1718,11 +1747,15 @@ mod tests {
             let mut stored = Vec::new();
             value.store(&mut stored);
             assert_eq!(Value::load(&mut &stored[..]), Some(value), "{text}");
+            let with_more = [&stored[..], &[7, 7]].concat();
+            let mut rest = &with_more[..];
+            assert_eq!((Value::skip(&mut rest), rest), (Some(()), &[7, 7][..]));
             for len in 0..binary.len() {
                 assert!(Value::from_binary(&binary[..len], ty).is_err(), "{text}");
             }
             for len in 0..stored.len() {
                 assert_eq!(Value::load(&mut &stored[..len]), None, "{text}");
+                assert_eq!(Value::skip(&mut &stored[..len]), None, "{text}");
             }
         }
     }

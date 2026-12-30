@@ -49,7 +49,11 @@ enum Source<'a> {
         rest: Range<'a>,
         entry: (&'a [u8], Option<&'a [u8]>),
     },
-    Run(Cursor),
+    Run {
+        cursor: Cursor,
+        /// The number of a block whose keys are all before the end of the range.
+        inside: Option<usize>,
+    },
 }
 
 impl<'a> Source<'a> {
@@ -70,7 +74,10 @@ impl<'a> Source<'a> {
                     Direction::Ascending => Cursor::at_or_after(run, &keys.start, keep)?,
                     Direction::Descending => Cursor::before(run, &keys.end, keep)?,
                 };
-                Ok(is_within(&cursor, keys, direction).then_some(Self::Run(cursor)))
+                Ok(is_within(&cursor, keys, direction).then_some(Self::Run {
+                    cursor,
+                    inside: None,
+                }))
             }
         }
     }
@@ -78,7 +85,7 @@ impl<'a> Source<'a> {
     fn entry(&self) -> (&[u8], Option<&[u8]>) {
         match self {
             Self::Memory { entry, .. } => *entry,
-            Self::Run(cursor) => cursor.entry(),
+            Self::Run { cursor, .. } => cursor.entry(),
         }
     }
 
@@ -90,12 +97,17 @@ impl<'a> Source<'a> {
                 *entry = next.unwrap_or(*entry);
                 Ok(next.is_some())
             }
-            Self::Run(cursor) => {
-                match direction {
-                    Direction::Ascending => cursor.next()?,
-                    Direction::Descending => cursor.previous()?,
+            Self::Run { cursor, inside } => {
+                if direction == Direction::Descending {
+                    cursor.previous()?;
+                    return Ok(is_within(cursor, keys, direction));
                 }
-                Ok(is_within(cursor, keys, direction))
+                cursor.next()?;
+                if cursor.is_valid() && *inside != Some(cursor.block_number()) {
+                    let (number, last) = cursor.block();
+                    *inside = (*last < *keys.end).then_some(number);
+                }
+                Ok(cursor.is_valid() && (inside.is_some() || is_within(cursor, keys, direction)))
             }
         }
     }

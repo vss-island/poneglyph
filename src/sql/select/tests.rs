@@ -313,7 +313,7 @@ fn no_row_that_matches_is_left_out() {
                 });
                 let times = times.count();
                 assert!(times <= 1, "{sql}{partition} reads {row:?} {times} times");
-                if filter.holds(&|i| row[i].clone()).unwrap() {
+                if filter.holds(&|i: usize| row[i].clone()).unwrap() {
                     assert_eq!(times, 1, "{sql}{partition} misses {row:?}");
                     found += 1;
                 }
@@ -573,6 +573,46 @@ fn rows_that_come_in_order_stop_the_scan() {
     assert_eq!(part.len(), 2);
 }
 
+/// Rows that come after the needed ones so far are left out without computing their output, and then it must
+/// still be the same rows, whatever they are sorted by.
+#[test]
+fn the_first_rows_are_those_of_the_whole_order() {
+    for order in [
+        "stock, id",
+        "stock DESC, id DESC",
+        "name, stock DESC, id",
+        "-stock, id",
+        "stock % 7, stock, id",
+    ] {
+        let text = format!("SELECT id, stock FROM items ORDER BY {order}");
+        let all = Arc::new(select(&text, &shop()));
+        let first = Arc::new(select(&format!("{text} LIMIT 20"), &shop()));
+        let (mut whole, mut part) = (
+            Part::new(all.clone(), None, None),
+            Part::new(first.clone(), Some(20), None),
+        );
+        for id in 0..5_000_i64 {
+            let stock = id * 7_919 % 1_009;
+            let row = |i: usize| match i {
+                0 => Value::Int(id),
+                _ if id % 97 == 0 => Value::Null,
+                1 => Value::Text((stock % 3).to_string()),
+                _ => Value::Int(stock),
+            };
+            whole.add(&row).unwrap();
+            part.add(&row).unwrap();
+        }
+        assert!(part.len() < 300);
+        let mut want = merge(&all, vec![whole.finish()], None).unwrap();
+        want.truncate(20);
+        assert_eq!(
+            merge(&first, vec![part.finish()], Some(20)).unwrap(),
+            want,
+            "{order}"
+        );
+    }
+}
+
 #[test]
 fn a_filter_is_checked_before_anything_else_is_computed() {
     let select = Arc::new(select("SELECT name FROM items WHERE id = 1", &shop()));
@@ -593,7 +633,8 @@ fn a_filter_is_checked_before_anything_else_is_computed() {
 
 #[test]
 fn a_stored_row_that_is_cut_off_is_refused() {
-    let select = Arc::new(select("SELECT id FROM items", &shop()));
+    // A query only decodes a row up to the last column that it reads.
+    let select = Arc::new(select("SELECT * FROM items", &shop()));
     let table = table_of(&select);
     let row = [1, 2, 3, 4].map(Value::Int);
     let bytes = encode_row(&row);

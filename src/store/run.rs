@@ -558,15 +558,34 @@ struct Block {
     _counted: Option<Counted>,
 }
 
+/// Where an entry is in the bytes of its block.
+#[derive(Clone, Copy)]
+struct Place {
+    index: usize,
+    key: usize,
+    /// The value comes right after the key.
+    value: usize,
+    /// `None` if it was deleted.
+    end: Option<usize>,
+}
+
 impl Block {
-    fn entry(&self, index: usize) -> (&[u8], Option<&[u8]>) {
+    fn place(&self, index: usize) -> Place {
         let mut at = u32_at(&self.bytes, self.starts_at + 4 * index) as usize;
         let key_len = varint(&self.bytes, &mut at);
         let value_len = varint(&self.bytes, &mut at);
         let value = at + key_len;
-        let key = &self.bytes[at..value];
-        let len = value_len.checked_sub(1);
-        (key, len.map(|len| &self.bytes[value..value + len]))
+        Place {
+            index,
+            key: at,
+            value,
+            end: value_len.checked_sub(1).map(|len| value + len),
+        }
+    }
+
+    fn key(&self, index: usize) -> &[u8] {
+        let place = self.place(index);
+        &self.bytes[place.key..place.value]
     }
 
     /// The first entry that is not before `key`, or the number of entries.
@@ -574,7 +593,7 @@ impl Block {
         let (mut low, mut high) = (0, self.count);
         while low < high {
             let middle = low + (high - low) / 2;
-            match self.entry(middle).0.cmp(key) {
+            match self.key(middle).cmp(key) {
                 Ordering::Less => low = middle + 1,
                 _ => high = middle,
             }
@@ -589,7 +608,7 @@ pub(super) struct Cursor {
     keep: Keep,
     block: Arc<Block>,
     /// `None` past either end.
-    entry: Option<usize>,
+    entry: Option<Place>,
 }
 
 impl Cursor {
@@ -597,10 +616,10 @@ impl Cursor {
     pub fn at_or_after(run: Arc<Run>, key: &[u8], keep: Keep) -> Result<Self, StorageError> {
         let mut cursor = Self::load(run, key, keep)?;
         let found = cursor.block.find(key);
-        cursor.entry = Some(found);
         if found == cursor.block.count {
-            cursor.entry = Some(found - 1);
-            cursor.next()?;
+            cursor.enter_next_block()?;
+        } else {
+            cursor.entry = Some(cursor.block.place(found));
         }
         Ok(cursor)
     }
@@ -608,8 +627,8 @@ impl Cursor {
     /// Starts at the last entry before `key`.
     pub fn before(run: Arc<Run>, key: &[u8], keep: Keep) -> Result<Self, StorageError> {
         let mut cursor = Self::load(run, key, keep)?;
-        cursor.entry = Some(cursor.block.find(key));
-        cursor.previous()?;
+        let found = cursor.block.find(key);
+        cursor.go_before(found)?;
         Ok(cursor)
     }
 
@@ -629,29 +648,53 @@ impl Cursor {
 
     /// The key, and the value unless it was deleted.
     pub fn entry(&self) -> (&[u8], Option<&[u8]>) {
-        self.block.entry(self.entry.expect("the cursor is valid"))
+        let place = self.entry.as_ref().expect("the cursor is valid");
+        let bytes = &self.block.bytes;
+        let value = place.end.map(|end| &bytes[place.value..end]);
+        (&bytes[place.key..place.value], value)
+    }
+
+    /// The number of the block that it stands in, and the last key there.
+    pub fn block(&self) -> (usize, &[u8]) {
+        (self.block.number, self.block.key(self.block.count - 1))
+    }
+
+    pub fn block_number(&self) -> usize {
+        self.block.number
     }
 
     pub fn next(&mut self) -> Result<(), StorageError> {
-        let next = self.entry.expect("the cursor is valid") + 1;
-        self.entry = Some(next);
+        let next = self.entry.expect("the cursor is valid").index + 1;
         if next == self.block.count {
-            let block = self.block.number + 1;
-            self.entry = None;
-            if block < self.run.index.len() {
-                self.block = self.run.block(block, self.keep)?;
-                self.entry = Some(0);
-            }
+            return self.enter_next_block();
+        }
+        self.entry = Some(self.block.place(next));
+        Ok(())
+    }
+
+    fn enter_next_block(&mut self) -> Result<(), StorageError> {
+        let block = self.block.number + 1;
+        self.entry = None;
+        if block < self.run.index.len() {
+            self.block = self.run.block(block, self.keep)?;
+            self.entry = Some(self.block.place(0));
         }
         Ok(())
     }
 
     pub fn previous(&mut self) -> Result<(), StorageError> {
-        self.entry = self.entry.expect("the cursor is valid").checked_sub(1);
-        if self.entry.is_none() && self.block.number > 0 {
+        self.go_before(self.entry.expect("the cursor is valid").index)
+    }
+
+    /// Goes to the last entry before the one with this number in the block.
+    fn go_before(&mut self, index: usize) -> Result<(), StorageError> {
+        let mut before = index.checked_sub(1);
+        if before.is_none() && self.block.number > 0 {
+            self.entry = None;
             self.block = self.run.block(self.block.number - 1, self.keep)?;
-            self.entry = Some(self.block.count - 1);
+            before = Some(self.block.count - 1);
         }
+        self.entry = before.map(|index| self.block.place(index));
         Ok(())
     }
 }

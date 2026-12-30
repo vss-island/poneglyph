@@ -1071,7 +1071,7 @@ async fn a_node_uses_the_index_that_another_node_makes() {
     text(&one, "CREATE TABLE notes (id int PRIMARY KEY, n int)")
         .await
         .unwrap();
-    for part in 0..10 {
+    for part in 0..20 {
         let rows = (0..5_000).map(|i| part * 5_000 + i);
         let rows = rows.map(|id| format!("({id}, {})", id / 2));
         let rows = rows.collect::<Vec<_>>().join(", ");
@@ -1099,7 +1099,7 @@ async fn a_node_uses_the_index_that_another_node_makes() {
              WHERE id IN (SELECT n FROM notes WHERE id < {})",
             2 * count
         );
-        let expected = format!("{count}|24999");
+        let expected = format!("{count}|49999");
         assert_eq!(text(&one, &sql).await.unwrap(), expected);
     }
     let before = time().await;
@@ -1107,7 +1107,7 @@ async fn a_node_uses_the_index_that_another_node_makes() {
     let start = Instant::now();
     loop {
         let after = time().await;
-        if after * 4 < before {
+        if after * 2 < before {
             break;
         }
         assert!(start.elapsed() < PATIENCE, "{before:?}, {after:?}");
