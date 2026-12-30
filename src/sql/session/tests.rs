@@ -59,7 +59,7 @@ impl Client {
         let Some(Plan::Alter(alter)) = &prepared.plan else {
             panic!("{sql}");
         };
-        let mut open = Open::new(true);
+        let mut open = Open::new(true, &self.session.numbers);
         let (_, unchecked) = open.alter_table(&self.session.db, alter).unwrap();
         assert_eq!(unchecked.unwrap().constraints.len(), 1);
         self.session.transaction = Some(open);

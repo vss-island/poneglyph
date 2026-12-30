@@ -1392,6 +1392,7 @@ impl<'a> Binder<'a> {
                 let types = [Type::Text, Type::Text, Type::Bool];
                 call(bound, Function::SetSetting, &types, Type::Text)
             }
+            ("quote_ident", 1) => call(bound, Function::QuoteIdent, &[Type::Text], Type::Text),
             ("length", 1) => call(bound, Function::Length, &[Type::Text], Type::Int4),
             ("abs", 1) if bound[0].ty.is_some_and(Type::is_number) => {
                 let ty = bound[0].ty.expect("just checked");
@@ -1423,7 +1424,7 @@ impl<'a> Binder<'a> {
                 let args = args.collect::<Result<_, SqlError>>()?;
                 Ok(Typed::new(
                     Expr::Call(Function::JsonObject, args),
-                    Type::Text,
+                    Type::Json,
                 ))
             }
             ("version", 0) => text(super::VERSION),
@@ -1560,8 +1561,14 @@ impl<'a> Binder<'a> {
             ("pg_get_expr", 2 | 3) => (Call::First, &[TEXT, OID, Type::Bool][..args.len()], TEXT),
             // Nothing has comments, and the shards don't say how large a table is.
             ("obj_description" | "shobj_description", 2) => (nothing(), &[OID, TEXT][..], TEXT),
-            // No column has a sequence.
-            ("pg_get_serial_sequence", 2) => (nothing(), &[TEXT, TEXT][..], TEXT),
+            ("pg_get_serial_sequence", 2) => (Call::Of(F::SequenceOf), &[TEXT, TEXT][..], TEXT),
+            ("nextval", 1) => (Call::Of(F::NextNumber), &[RELATION][..], Type::Int8),
+            ("currval", 1) => (Call::Of(F::LastNumber), &[RELATION][..], Type::Int8),
+            ("lastval", 0) => (Call::Of(F::LastNumber), &[][..], Type::Int8),
+            ("setval", 2 | 3) => {
+                let types = &[RELATION, Type::Int8, Type::Bool][..args.len()];
+                (Call::Of(F::SetNumber), types, Type::Int8)
+            }
             ("obj_description", 1) => (nothing(), &[OID][..], TEXT),
             ("col_description", 2) => (nothing(), &[OID, Type::Int4][..], TEXT),
             (
@@ -1591,6 +1598,11 @@ impl<'a> Binder<'a> {
         };
         let mut converted = Vec::new();
         for (arg, ty) in args.iter().zip(types) {
+            // Postgres looks for a table with this name too, such as the result of `pg_get_serial_sequence`.
+            if (arg.ty, *ty) == (Some(TEXT), RELATION) {
+                converted.push(cast(arg.expr.clone(), TEXT, RELATION));
+                continue;
+            }
             match self.convert(arg.clone(), *ty, false) {
                 Ok(arg) => converted.push(arg),
                 Err(e) if e.code == code::TYPE_MISMATCH => return Ok(None),

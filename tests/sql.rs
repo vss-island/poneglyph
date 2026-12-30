@@ -479,7 +479,7 @@ async fn what_is_not_supported_is_refused() {
         "SELECT row_number() OVER (ORDER BY unnest(ARRAY[a])) FROM t",
         "SELECT percent_rank() OVER () FROM t",
         "SELECT * INTO u FROM t",
-        "INSERT INTO t DEFAULT VALUES",
+        "CREATE SEQUENCE s",
         "INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET (a, b) = (2, 'y')",
         "CREATE TABLE u (a int PRIMARY KEY, b float)",
         "CREATE TABLE u (a int PRIMARY KEY, b int, UNIQUE (b) INCLUDE (a))",

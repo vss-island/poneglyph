@@ -8,7 +8,9 @@ use super::{
     Constraint, Listed, OWNER, PG_CATALOG, PUBLIC, SCHEMAS, System, TYPES, names_of, quoted,
 };
 use crate::sql::USER;
+use crate::sql::catalog::Catalog;
 use crate::sql::error::{SqlError, code};
+use crate::sql::sequence::{Numbers, Sequence};
 use crate::sql::value::Value;
 
 /// What Postgres calls the encoding.
@@ -42,11 +44,25 @@ pub(crate) enum CatalogFunction {
     EncodingName,
     /// `pg_size_pretty`
     PrettySize,
+    /// `pg_get_serial_sequence`
+    SequenceOf,
+    /// `nextval`
+    NextNumber,
+    /// `setval`
+    SetNumber,
+    /// `currval`, and `lastval` without an argument.
+    LastNumber,
 }
 
 /// What such a function knows. It is filled in before a query runs, and never sent to a shard.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Known(pub Option<Result<Arc<System>, SqlError>>);
+pub(crate) enum Known {
+    #[default]
+    Nothing,
+    System(Result<Arc<System>, SqlError>),
+    /// For those about the numbers of a sequence.
+    Numbers(Arc<Numbers>, Arc<Catalog>),
+}
 
 /// Expressions are equal if they compute the same.
 impl PartialEq for Known {
@@ -56,6 +72,16 @@ impl PartialEq for Known {
 }
 
 impl CatalogFunction {
+    /// Whether it needs [`Known::Numbers`].
+    pub fn is_about_numbers(self) -> bool {
+        matches!(self, Self::NextNumber | Self::SetNumber | Self::LastNumber)
+    }
+
+    /// Whether it changes something, so that each call counts.
+    pub fn has_effect(self) -> bool {
+        matches!(self, Self::NextNumber | Self::SetNumber)
+    }
+
     pub fn call(self, known: &Known, args: &[Value]) -> Result<Value, SqlError> {
         // Only this one can do without its last argument.
         if self != Self::FormatType && args.iter().any(Value::is_null) {
@@ -63,14 +89,21 @@ impl CatalogFunction {
         }
         let text = |text: String| Ok(Value::Text(text));
         let number = |oid: &i64| text(oid.to_string());
-        let system = || {
-            let what = "a function that looks at the system tables in this place";
-            match &known.0 {
-                Some(Ok(system)) => Ok(system),
-                Some(Err(e)) => Err(e.clone()),
-                None => Err(SqlError::unsupported(what)),
-            }
+        let unknown = || {
+            let what = "a function that looks at the system tables or sequences in this place";
+            SqlError::unsupported(what)
         };
+        let system = || match known {
+            Known::System(Ok(system)) => Ok(system),
+            Known::System(Err(e)) => Err(e.clone()),
+            _ => Err(unknown()),
+        };
+        if self.is_about_numbers() {
+            return match known {
+                Known::Numbers(numbers, catalog) => numbers.call(self, catalog, args),
+                _ => Err(unknown()),
+            };
+        }
         match (self, args) {
             // This is how Postgres shows that there is nothing.
             (Self::RelationName | Self::TypeName | Self::SchemaName, [Value::Int(0)]) => {
@@ -169,6 +202,12 @@ impl CatalogFunction {
             (Self::RoleName, [Value::Int(oid)]) => text(format!("unknown (OID={oid})")),
             (Self::EncodingName, [Value::Int(UTF8)]) => text("UTF8".into()),
             (Self::EncodingName, [Value::Int(_)]) => text(String::new()),
+            (Self::SequenceOf, [Value::Text(table), Value::Text(column)]) => {
+                match system()?.sequence_of(table, column)? {
+                    Some(sequence) => text(format!("public.{}", quoted(&sequence.name))),
+                    None => Ok(Value::Null),
+                }
+            }
             (Self::PrettySize, [Value::Int(size)]) => text(pretty_size(*size)),
             (function, args) => unreachable!("{function:?} of {args:?}"),
         }
@@ -208,6 +247,34 @@ impl System {
         };
         let mut found = schemas.into_iter();
         Ok(found.find_map(|schema| self.names.get(&(schema, table.clone())).copied()))
+    }
+
+    /// The sequence of a column. The table is named as in SQL.
+    fn sequence_of(&self, table: &str, column: &str) -> Result<Option<&Arc<Sequence>>, SqlError> {
+        let oid = self.find(table)?;
+        let oid = oid.ok_or_else(|| SqlError::no_table(table))?;
+        let columns = match self.relations.get(&oid) {
+            Some(Listed::Table(table)) => &table.columns,
+            Some(Listed::Schema(table)) => &table.columns,
+            _ => {
+                let message = format!("\"{table}\" is not a table");
+                return Err(SqlError::new(code::WRONG_OBJECT, message));
+            }
+        };
+        let index = columns.iter().position(|c| c.name == column);
+        let index = index.ok_or_else(|| {
+            let message = format!("column \"{column}\" of relation \"{table}\" does not exist");
+            SqlError::new(code::NO_COLUMN, message)
+        })?;
+        Ok(match self.relations.get(&oid) {
+            Some(Listed::Table(table)) => table.sequences.iter().find(|s| s.column == index),
+            _ => None,
+        })
+    }
+
+    /// How a table, an index or a sequence with this oid is called.
+    pub fn name_of(&self, oid: i64) -> Option<&str> {
+        Some(self.relations.get(&oid)?.name())
     }
 
     fn constraint_sql(&self, constraint: &Constraint) -> String {

@@ -10,13 +10,20 @@ use crate::numbers::{TableNumber, Time};
 pub(super) fn catalog(definitions: &[&str]) -> Catalog {
     let mut tables = Vec::<Table>::new();
     let mut listings = Vec::new();
+    let mut sequences = Vec::new();
     for (sql, number) in definitions.iter().zip((0..).map(TableNumber::new)) {
         match plan(sql, &no_tables()) {
-            Ok(Plan::CreateTable { table, .. }) => {
+            Ok(Plan::CreateTable {
+                table,
+                sequences: new,
+                ..
+            }) => {
                 let table = Table {
                     number,
                     ..Table::clone(&table)
                 };
+                let named = new.into_iter().map(|s| (s.name(&table, |_| false), s));
+                sequences.extend(named);
                 tables.push(table.clone());
                 listings.push(Listing::Table(table));
             }
@@ -27,6 +34,11 @@ pub(super) fn catalog(definitions: &[&str]) -> Catalog {
             }
             other => panic!("{sql} makes nothing: {other:?}"),
         }
+    }
+    // They come last, so that the others have the numbers of their statements.
+    for (name, sequence) in sequences {
+        let number = TableNumber::new(listings.len() as u32);
+        listings.push(Listing::Sequence((number, 0), name, sequence));
     }
     let changes = listings.len() as u64;
     Catalog::of(listings, changes, Time::ZERO).unwrap()

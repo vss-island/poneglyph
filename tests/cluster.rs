@@ -1107,6 +1107,47 @@ async fn a_value_is_unique_on_all_nodes() {
     );
 }
 
+/// Each node hands out numbers of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn nodes_number_their_rows_differently() {
+    let servers = Servers::start(3).await;
+    let (one, two) = (servers.connect(0).await, servers.connect(1).await);
+    let sql = "CREATE TABLE notes (id serial PRIMARY KEY, n int)";
+    text(&one, sql).await.unwrap();
+    let insert = "INSERT INTO notes (n) VALUES (1), (2), (3)";
+    for _ in 0..60 {
+        let results = tokio::join!(text(&one, insert), text(&two, insert));
+        assert!(matches!(results, (Ok(_), Ok(_))), "{results:?}");
+    }
+    let count = "SELECT count(*), count(DISTINCT id) FROM notes";
+    assert_eq!(text(&two, count).await.unwrap(), "360|360");
+    // The function runs on the node that got the statement, wherever the rows are.
+    let used =
+        "SELECT count(DISTINCT x) FROM (SELECT nextval('notes_id_seq') AS x FROM notes) AS y";
+    assert_eq!(text(&two, used).await.unwrap(), "360");
+    let last = text(&two, "SELECT currval('notes_id_seq') = lastval()");
+    assert_eq!(last.await.unwrap(), "t");
+
+    // The other node still has numbers for the old name.
+    text(&one, "ALTER TABLE notes RENAME TO texts")
+        .await
+        .unwrap();
+    let insert = "INSERT INTO texts (n) VALUES (4)";
+    for client in [&two, &one] {
+        text(client, insert).await.unwrap();
+    }
+    for n in 0..5 {
+        // The same names, but new sequences that begin with 1.
+        text(&one, "DROP TABLE texts").await.unwrap();
+        let sql = "BEGIN; CREATE TABLE texts (id serial PRIMARY KEY, n int); INSERT INTO texts (n) VALUES (0); COMMIT";
+        text(&one, sql).await.unwrap();
+        let insert = format!("INSERT INTO texts (n) VALUES ({n}) RETURNING id");
+        assert_eq!(text(&two, &insert).await.unwrap(), "2");
+        let other: i32 = text(&one, &insert).await.unwrap().parse().unwrap();
+        assert!(other > 2, "{other}");
+    }
+}
+
 /// A node that hasn't heard that a table is gone mustn't use what it knows of it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_table_that_another_node_drops_is_gone() {

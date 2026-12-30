@@ -25,7 +25,7 @@ use crate::replica::{Files, Members, OpenDirectory, Remedy, Replica, Settings, V
 use crate::shard::{Shard, recover_all};
 use crate::state::Table;
 use crate::storage::{Directory, FsDirectory, StorageError, sync_dir};
-use crate::types::{CommitReceipt, Error, ShardId, Transaction};
+use crate::types::{CommitReceipt, Error, Reject, ShardId, Transaction};
 
 /// The manifest is a log header under this shard number. It is written last, so its presence
 /// means that every shard's log was created. No shard can have this number, because the count is a
@@ -305,18 +305,35 @@ impl Ledger {
     ///
     /// Rows that were already there are reported as duplicates and not made again.
     pub(crate) async fn commit(&self, transaction: Transaction) -> Result<CommitReceipt, Error> {
+        let (shard, reply) = self.start_commit(transaction);
+        self.end_commit(shard, reply.await.ok())
+    }
+
+    /// The same for a thread that can wait.
+    pub(crate) fn commit_and_wait(&self, transaction: Transaction) -> Result<CommitReceipt, Error> {
+        let (shard, reply) = self.start_commit(transaction);
+        self.end_commit(shard, reply.blocking_recv().ok())
+    }
+
+    fn start_commit(
+        &self,
+        transaction: Transaction,
+    ) -> (ShardId, oneshot::Receiver<Result<CommitReceipt, Reject>>) {
         let shard = transaction.coordinator(self.shard_count());
         let (channel, reply) = oneshot::channel();
-        let reply_to = ReplyTo::Client(channel);
-        self.send(shard, transaction, reply_to);
-        match reply.await {
-            Ok(result) => {
-                let receipt = result.map_err(Error::Rejected)?;
-                self.saw(receipt.posted_at);
-                Ok(receipt)
-            }
-            Err(_) => Err(self.unavailable(shard)),
-        }
+        self.send(shard, transaction, ReplyTo::Client(channel));
+        (shard, reply)
+    }
+
+    fn end_commit(
+        &self,
+        shard: ShardId,
+        reply: Option<Result<CommitReceipt, Reject>>,
+    ) -> Result<CommitReceipt, Error> {
+        let result = reply.ok_or_else(|| self.unavailable(shard))?;
+        let receipt = result.map_err(Error::Rejected)?;
+        self.saw(receipt.posted_at);
+        Ok(receipt)
     }
 
     /// The same, but nobody hears of the outcome.

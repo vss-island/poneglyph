@@ -26,6 +26,8 @@ use super::plan::{
     SelectForUpdate, Unchecked, plan,
 };
 use super::select::subquery::Answers;
+use super::sequence::{NewSequence, Numbers};
+use super::system::{CatalogFunction, Known};
 use super::value::{Type, Value};
 use super::{Database, ledger_error, read_error, select};
 use crate::actor::now;
@@ -46,6 +48,7 @@ const MAX_CHECKS: usize = 10;
 pub(crate) struct Session {
     db: Arc<Database>,
     transaction: Option<Open>,
+    numbers: Arc<Numbers>,
 }
 
 /// How many rows and other things the savepoints of a transaction can keep, all of them together. Each takes some 100
@@ -78,6 +81,8 @@ struct Open {
     /// commit, there can be several.
     holders: HashMap<RowKey, BTreeSet<RowKey>>,
     deferred: Deferred,
+    /// The new sequences whose last numbers the commit writes.
+    used_sequences: Vec<TableNumber>,
 }
 
 #[derive(Clone)]
@@ -100,6 +105,10 @@ enum Source {
     Table(String),
     /// The same for an index.
     Index(String),
+    /// The same for a sequence.
+    Sequence(String),
+    /// The last number of a new sequence.
+    Numbers(String),
     /// Tables and indexes that are dropped or altered.
     Tables,
     /// The entry of a `UNIQUE` constraint.
@@ -124,7 +133,11 @@ impl Source {
     fn table_name(&self) -> &str {
         match self {
             Self::Row(table, _) => &table.name,
-            Self::Table(name) | Self::Index(name) | Self::Unique { name, .. } => name,
+            Self::Table(name)
+            | Self::Index(name)
+            | Self::Sequence(name)
+            | Self::Numbers(name)
+            | Self::Unique { name, .. } => name,
             Self::Referred { by: (table, _), .. } => &table.name,
             Self::Tables => "",
         }
@@ -133,7 +146,9 @@ impl Source {
     fn describe(&self) -> String {
         match self {
             Self::Row(table, values) => insert::describe_key(table, values),
-            Self::Table(name) | Self::Index(name) => format!("\"{name}\""),
+            Self::Table(name) | Self::Index(name) | Self::Sequence(name) | Self::Numbers(name) => {
+                format!("\"{name}\"")
+            }
             Self::Tables => "a table".into(),
             Self::Unique { values, .. } => values.clone(),
             Self::Referred { row, .. } => row.clone(),
@@ -252,7 +267,7 @@ fn backup_columns() -> Vec<OutputColumn> {
 }
 
 impl Open {
-    fn new(implicit: bool) -> Self {
+    fn new(implicit: bool, numbers: &Arc<Numbers>) -> Self {
         Self {
             savepoints: Vec::new(),
             implicit,
@@ -262,11 +277,12 @@ impl Open {
             writes: Transaction::new(),
             sources: Vec::new(),
             written: HashSet::new(),
-            own: OwnRows::default(),
+            own: OwnRows::with(numbers),
             fixed: BTreeMap::new(),
             expects_free: HashMap::new(),
             holders: HashMap::new(),
             deferred: Deferred::default(),
+            used_sequences: Vec::new(),
         }
     }
 
@@ -286,6 +302,7 @@ impl Open {
             expects_free: self.expects_free.clone(),
             holders: self.holders.clone(),
             deferred: self.deferred.clone(),
+            used_sequences: self.used_sequences.clone(),
         }
     }
 
@@ -355,6 +372,7 @@ impl Open {
 impl Session {
     pub fn new(db: Arc<Database>) -> Self {
         Self {
+            numbers: Arc::new(Numbers::new(db.clone())),
             db,
             transaction: None,
         }
@@ -415,7 +433,7 @@ impl Session {
         for statement in statements {
             let statement = Arc::new(statement);
             if several && self.transaction.is_none() {
-                self.transaction = Some(Open::new(true));
+                self.transaction = Some(Open::new(true, &self.numbers));
             }
             let prepared = self.prepare_parsed(Some(&statement), &[])?;
             if !prepared.params.is_empty() {
@@ -590,10 +608,14 @@ impl Session {
 
     async fn run_plan(&mut self, plan: &Plan, params: &[Value]) -> Result<Outcome, SqlError> {
         let failed = self.status() == Status::Failed;
+        let is_read_only = self.transaction.as_ref().is_some_and(|open| open.read_only);
+        self.numbers.set_read_only(is_read_only);
         match plan {
             Plan::Begin { read_only } => {
                 // Like Postgres, BEGIN in a transaction does nothing.
-                let open = self.transaction.get_or_insert_with(|| Open::new(false));
+                let open = self
+                    .transaction
+                    .get_or_insert_with(|| Open::new(false, &self.numbers));
                 open.implicit = false;
                 open.read_only |= read_only;
                 Ok(Outcome::Done("BEGIN"))
@@ -640,7 +662,7 @@ impl Session {
                 // Without BEGIN, it ends with the statement, and only a wrong name matters.
                 let mut alone = None;
                 let open = self.transaction.as_mut();
-                let open = open.unwrap_or_else(|| alone.insert(Open::new(true)));
+                let open = open.unwrap_or_else(|| alone.insert(Open::new(true, &self.numbers)));
                 block_in_place(|| open.set_constraints(&self.db, names, *is_deferred))?;
                 Ok(Outcome::Done("SET CONSTRAINTS"))
             }
@@ -670,11 +692,12 @@ impl Session {
             }
             Plan::CreateTable {
                 table,
+                sequences,
                 references,
                 uniques,
                 if_not_exists,
             } => {
-                self.create_table(table, references, uniques, *if_not_exists)
+                self.create_table(table, sequences, references, uniques, *if_not_exists)
                     .await?;
                 Ok(Outcome::Done("CREATE TABLE"))
             }
@@ -727,18 +750,24 @@ impl Session {
                 rows: self.select_for_update(select, params).await?,
             }),
             Plan::Insert(insert) => {
-                let known = insert.knowing(|| {
-                    select::system(&self.db, self.transaction.as_ref().map(|open| &open.own))
-                });
+                let known = insert.knowing(|function| self.know(function));
                 self.insert(known.as_ref().unwrap_or(insert), params).await
             }
             Plan::Change(change) => {
-                let known = change.knowing(|| {
-                    select::system(&self.db, self.transaction.as_ref().map(|open| &open.own))
-                });
+                let known = change.knowing(|function| self.know(function));
                 self.change(known.as_ref().unwrap_or(change), params).await
             }
         }
+    }
+
+    /// The rows of a transaction that has done nothing yet.
+    fn nothing(&self) -> OwnRows {
+        OwnRows::with(&self.numbers)
+    }
+
+    fn know(&self, function: CatalogFunction) -> Known {
+        let own = self.transaction.as_ref().map(|open| &open.own);
+        select::know(&self.db, Some(own.unwrap_or(&self.nothing())), function)
     }
 
     async fn select(
@@ -747,7 +776,7 @@ impl Session {
         params: &[Value],
     ) -> Result<Vec<Vec<Value>>, SqlError> {
         let own = self.transaction.as_ref().map(|open| &open.own);
-        let nothing = OwnRows::default();
+        let nothing = self.nothing();
         let own = own.unwrap_or(&nothing);
         let now = self.now();
         let rows = select::run_on_runtime(&self.db, select, params, &now, own).await?;
@@ -807,7 +836,7 @@ impl Session {
         }
         self.check_all_readable(query)?;
         let own = self.transaction.as_ref().map(|open| &open.own);
-        let nothing = OwnRows::default();
+        let nothing = self.nothing();
         let own = own.unwrap_or(&nothing);
         let result = block_in_place(|| {
             let meter = Some(&self.db.join_memory);
@@ -843,7 +872,7 @@ impl Session {
     fn now(&self) -> Value {
         match &self.transaction {
             Some(open) => open.started_at.clone(),
-            None => Open::new(true).started_at,
+            None => Open::new(true, &self.numbers).started_at,
         }
     }
 
@@ -858,6 +887,7 @@ impl Session {
     async fn create_table(
         &mut self,
         table: &Table,
+        sequences: &[NewSequence],
         references: &[NewReference],
         uniques: &[NewUnique],
         if_not_exists: bool,
@@ -869,7 +899,9 @@ impl Session {
             block_in_place(|| self.db.reload_catalog()).map_err(read_error)?;
         }
         let alone = self.transaction.is_none();
-        let open = self.transaction.get_or_insert_with(|| Open::new(true));
+        let open = self
+            .transaction
+            .get_or_insert_with(|| Open::new(true, &self.numbers));
         if open.own.catalog(&self.db).has(name) {
             if !if_not_exists {
                 return Err(table_exists(name));
@@ -892,12 +924,19 @@ impl Session {
             table.references.push(reference.resolve(&table, &other)?);
         }
         // Otherwise its constraints could end up at a table with this name that somebody else has just made.
-        if !if_not_exists || !uniques.is_empty() {
+        if !if_not_exists || !uniques.is_empty() || !sequences.is_empty() {
             open.writes.must_be_new.insert(open.writes.len());
         }
         let first = open.writes.is_empty();
         let source = Source::Table(name.clone());
         open.make(&self.db, source, table.encode(), needs)?;
+        for sequence in sequences {
+            let catalog = open.own.catalog(&self.db);
+            let name = sequence.name(&table, |name| catalog.has(name));
+            open.writes.must_be_new.insert(open.writes.len());
+            let source = Source::Sequence(name);
+            open.make(&self.db, source, sequence.encode(), Vec::new())?;
+        }
         for unique in uniques {
             let catalog = open.own.catalog(&self.db);
             let name = unique.name(&table, |name| catalog.has(name))?;
@@ -932,7 +971,9 @@ impl Session {
     async fn create_index(&mut self, new: &IndexPlan) -> Result<(), SqlError> {
         self.check_writable("CREATE INDEX")?;
         let alone = self.transaction.is_none();
-        let open = self.transaction.get_or_insert_with(|| Open::new(true));
+        let open = self
+            .transaction
+            .get_or_insert_with(|| Open::new(true, &self.numbers));
         if self.db.has_other_nodes {
             // The table or an index with this name may have been made or dropped on another node.
             block_in_place(|| self.db.reload_catalog()).map_err(read_error)?;
@@ -975,7 +1016,9 @@ impl Session {
             if self.db.has_other_nodes {
                 block_in_place(|| self.db.reload_catalog()).map_err(read_error)?;
             }
-            let open = self.transaction.get_or_insert_with(|| Open::new(true));
+            let open = self
+                .transaction
+                .get_or_insert_with(|| Open::new(true, &self.numbers));
             let first = open.writes.is_empty();
             if !change(open, &self.db)? {
                 if alone {
@@ -990,7 +1033,7 @@ impl Session {
             match self.commit().await {
                 // Somebody else has changed a table meanwhile.
                 Err(e) if can_try_again(&e, started) => {
-                    self.transaction = (!alone).then(|| Open::new(true));
+                    self.transaction = (!alone).then(|| Open::new(true, &self.numbers));
                 }
                 result => return result.map(|_| ()),
             }
@@ -1198,7 +1241,7 @@ impl Session {
             if version.is_some_and(|version| version != table.version) {
                 return Ok(false);
             }
-            let mut open = Open::new(true);
+            let mut open = Open::new(true, &self.numbers);
             if !open.change_tables(&self.db, &catalog, change(table, &catalog))? {
                 return Ok(true);
             }
@@ -1247,7 +1290,9 @@ impl Session {
             None => Vec::new(),
         };
         // Without a transaction, the statement is one by itself.
-        let open = self.transaction.get_or_insert_with(|| Open::new(true));
+        let open = self
+            .transaction
+            .get_or_insert_with(|| Open::new(true, &self.numbers));
         let mut count = rows.len();
         let mut changed = Vec::new();
         for NewRow {
@@ -1314,7 +1359,9 @@ impl Session {
         let (rows, answers, _memory) = self.new_rows(insert, params, &now)?;
         let started = Instant::now();
         loop {
-            let open = self.transaction.get_or_insert_with(|| Open::new(true));
+            let open = self
+                .transaction
+                .get_or_insert_with(|| Open::new(true, &self.numbers));
             // This waits for the shards, and there may be many rows.
             let result = block_in_place(|| {
                 let new = match &insert.on_conflict {
@@ -1378,7 +1425,9 @@ impl Session {
         now: &Value,
         alone: bool,
     ) -> Result<Outcome, SqlError> {
-        let open = self.transaction.get_or_insert_with(|| Open::new(true));
+        let open = self
+            .transaction
+            .get_or_insert_with(|| Open::new(true, &self.numbers));
         let returning = change.returning.as_ref();
         // This waits for the shards, and there may be many rows.
         let (count, output) = block_in_place(|| {
@@ -1437,6 +1486,7 @@ impl Session {
         open.keep_unique_values(&self.db)?;
         open.need_referred_rows(&self.db)?;
         open.name_versions();
+        open.keep_numbers(&self.db);
         let relied_on = open.number_new_tables(&self.db);
         if open.writes.is_empty() {
             return Ok(nothing);
@@ -1446,6 +1496,7 @@ impl Session {
             writes,
             sources,
             mut expects_free,
+            used_sequences,
             ..
         } = open;
         if !expects_free.is_empty() {
@@ -1481,7 +1532,10 @@ impl Session {
                     row_changed(&row.describe())
                 }
                 row @ Source::Row(..) => row_exists(&row.describe()),
-                Source::Table(name) | Source::Index(name) => table_exists(name),
+                Source::Table(name) | Source::Index(name) | Source::Sequence(name) => {
+                    table_exists(name)
+                }
+                Source::Numbers(_) => tables_changed(),
                 Source::Unique {
                     values,
                     was_free: true,
@@ -1531,8 +1585,12 @@ impl Session {
             false => e,
         });
         let is_change = |source: &Source| {
-            matches!(source, Source::Table(_) | Source::Index(_) | Source::Tables)
+            use Source::{Index, Sequence, Table, Tables};
+            matches!(source, Table(_) | Index(_) | Sequence(_) | Tables)
         };
+        if result.is_ok() {
+            self.numbers.keep_new(used_sequences.into_iter());
+        }
         if result.is_ok() && sources.iter().any(is_change) {
             // If this fails, the shard has stopped. The commit still counts, and the next
             // statement will notice.
@@ -1644,7 +1702,7 @@ impl Open {
                 DropKind::Table => ("table", index.is_some(), table.is_some()),
                 DropKind::Index => ("index", table.is_some(), index.is_some()),
             };
-            if wrong {
+            if wrong || (!found && catalog.has_sequence(name)) {
                 let message = format!("\"{name}\" is not {}", article(what));
                 return Err(SqlError::new(code::WRONG_OBJECT, message));
             }
@@ -1663,6 +1721,7 @@ impl Open {
                 (DropKind::Table, Some(table), _) => {
                     numbers.insert(table.number);
                     numbers.extend(table.indexes.iter().map(|index| index.number));
+                    numbers.extend(table.sequences.iter().map(|sequence| sequence.number));
                     tables.insert(name, table);
                 }
                 (_, _, Some((_, index))) if index.unique.is_none() => {
@@ -1717,6 +1776,7 @@ impl Open {
         let Some(Altered {
             mut change,
             mut indexes,
+            sequences,
             mut unchecked,
         }) = alter.resolve(&catalog, &now)?
         else {
@@ -1757,6 +1817,11 @@ impl Open {
             if is_new {
                 self.enter_own_rows(db, &name)?;
             }
+        }
+        for (name, sequence) in sequences {
+            self.writes.must_be_new.insert(self.writes.len());
+            let source = Source::Sequence(name);
+            self.make(db, source, sequence.encode(), Vec::new())?;
         }
         Ok((is_changed, unchecked))
     }

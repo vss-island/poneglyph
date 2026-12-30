@@ -15,13 +15,14 @@ use std::sync::Arc;
 
 use sqlparser::ast::{
     self, AlterColumnOperation, AlterIndexOperation, AlterTableOperation as Operation, ColumnDef,
-    Expr as Ast, Ident, ObjectName, RenameTableNameKind, TableConstraint,
+    Expr as Ast, GeneratedAs, Ident, ObjectName, RenameTableNameKind, SequenceOptions,
+    TableConstraint,
 };
 
-use super::check::{plan_checks, renamed_condition};
+use super::check::{constraint_name, plan_checks, renamed_condition};
 use super::create_table::{
-    MAX_COLUMNS, NewColumn, check_name, plan_column, plan_default, plan_unique,
-    unsupported_constraint,
+    MAX_COLUMNS, NewColumn, check_name, numbered, plan_column, plan_default, plan_numbers,
+    plan_unique, unsupported_constraint,
 };
 use super::reference::plan_references;
 use super::write::default_value;
@@ -29,9 +30,11 @@ use super::{NewUnique, Plan};
 use crate::numbers::TableNumber;
 use crate::sql::bind::{name_of, split_name, stored_type};
 use crate::sql::catalog::{
-    Catalog, Check, Column, Default, Limit, NewIndex, Pending, Reference, Table, TableIndex, Unique,
+    Catalog, Check, Column, Default, Limit, NewIndex, Numbered, Pending, Reference, Table,
+    TableIndex, Unique,
 };
 use crate::sql::error::{SqlError, code};
+use crate::sql::sequence::NewSequence;
 use crate::sql::value::{Type, Value};
 
 /// How to change a table or an index. What that means for it is only worked out when the statement runs.
@@ -80,6 +83,12 @@ pub(crate) enum TableChange {
     },
     DropNotNull {
         column: String,
+    },
+    /// `ADD GENERATED … AS IDENTITY`
+    AddNumbers {
+        column: String,
+        kind: Numbered,
+        options: Vec<SequenceOptions>,
     },
     SetType {
         column: String,
@@ -259,6 +268,14 @@ fn plan_change(operation: &Operation) -> Result<TableChange, SqlError> {
                     column,
                     value: Some(Box::new(value.clone())),
                 },
+                AlterColumnOperation::AddGenerated {
+                    generated_as: Some(how @ (GeneratedAs::Always | GeneratedAs::ByDefault)),
+                    sequence_options,
+                } => TableChange::AddNumbers {
+                    column,
+                    kind: numbered(how),
+                    options: sequence_options.clone().unwrap_or_default(),
+                },
                 AlterColumnOperation::DropDefault => TableChange::SetDefault {
                     column,
                     value: None,
@@ -291,6 +308,8 @@ struct Draft<'a> {
     old_columns: usize,
     /// The indexes of new `UNIQUE` constraints with their names and columns, and whether they have all rows.
     uniques: Vec<(String, Vec<usize>, bool)>,
+    /// Those of columns that didn't number their rows before, with their names.
+    sequences: Vec<(String, NewSequence)>,
     /// The constraints that the old rows have to be checked for, and whether they are new.
     unchecked: Vec<(Constraint, bool)>,
     /// Tables that a new foreign key refers to.
@@ -326,6 +345,8 @@ pub(crate) struct Altered {
     pub change: Pending,
     /// The indexes to make, with their names.
     pub indexes: Vec<(String, NewIndex)>,
+    /// The same for sequences.
+    pub sequences: Vec<(String, NewSequence)>,
     /// What is left to do after the commit.
     pub unchecked: Unchecked,
 }
@@ -570,6 +591,7 @@ impl<'a> Draft<'a> {
             indexes: catalog.indexes_of(table),
             now,
             uniques: Vec::new(),
+            sequences: Vec::new(),
             unchecked: Vec::new(),
             referred: Vec::new(),
         }
@@ -625,6 +647,9 @@ impl<'a> Draft<'a> {
             }
             TableChange::SetDefault { column, value } => {
                 let index = self.column(column)?;
+                if self.table.columns[index].identity().is_some() {
+                    return Err(self.is_identity(column));
+                }
                 let value = value.as_deref();
                 let value = value.map(|e| plan_default(e, &self.table.columns[index]));
                 self.table().columns[index].default = value.transpose()?.flatten();
@@ -679,10 +704,18 @@ impl<'a> Draft<'a> {
                     let message = format!("column \"{column}\" is in a primary key");
                     return Err(SqlError::new(code::BAD_TABLE, message));
                 }
+                if self.table.columns[index].identity().is_some() {
+                    return Err(self.is_identity(column));
+                }
                 let column = &mut self.table().columns[index];
                 (column.not_null, column.may_have_nulls) = (false, false);
                 Ok(())
             }
+            TableChange::AddNumbers {
+                column,
+                kind,
+                options,
+            } => self.add_numbers(column, *kind, options),
             TableChange::SetType { column, ty, limit } => {
                 let index = self.column(column)?;
                 let old = &self.table.columns[index];
@@ -736,6 +769,45 @@ impl<'a> Draft<'a> {
         }
     }
 
+    fn is_identity(&self, column: &str) -> SqlError {
+        let table = &self.table.name;
+        let message = format!("column \"{column}\" of relation \"{table}\" is an identity column");
+        SqlError::new(code::SYNTAX, message)
+    }
+
+    fn add_numbers(
+        &mut self,
+        name: &str,
+        kind: Numbered,
+        options: &[SequenceOptions],
+    ) -> Result<(), SqlError> {
+        let index = self.column(name)?;
+        let column = &self.table.columns[index];
+        let problem = if !column.not_null {
+            "must be declared NOT NULL before identity can be added"
+        } else if column.identity().is_some() {
+            "is already an identity column"
+        } else if column.default.is_some() {
+            "already has a default value"
+        } else {
+            let options = plan_numbers(options, column.ty)?;
+            let sequence = constraint_name(&self.table.name, Some(name), "seq", |name| {
+                self.is_taken(name)
+            });
+            let new = NewSequence {
+                table: self.table.name.clone(),
+                column: index,
+                options,
+            };
+            self.sequences.push((sequence, new));
+            self.table().columns[index].default = Some(Default::Number(kind));
+            return Ok(());
+        };
+        let table = &self.table.name;
+        let message = format!("column \"{name}\" of relation \"{table}\" {problem}");
+        Err(SqlError::new(code::NOT_POSSIBLE_NOW, message))
+    }
+
     fn no_constraint(&self, name: &str) -> SqlError {
         let table = &self.table.name;
         let message = format!("constraint \"{name}\" of relation \"{table}\" does not exist");
@@ -743,8 +815,9 @@ impl<'a> Draft<'a> {
     }
 
     fn is_taken(&self, name: &str) -> bool {
-        let mut uniques = self.uniques.iter();
-        self.catalog.has(name) || uniques.any(|(new, ..)| new == name)
+        let uniques = self.uniques.iter().map(|(new, ..)| new);
+        let mut new = uniques.chain(self.sequences.iter().map(|(new, _)| new));
+        self.catalog.has(name) || new.any(|new| new == name)
     }
 
     /// Checks the new name of a table or an index.
@@ -763,7 +836,15 @@ impl<'a> Draft<'a> {
             is_unique,
             checks,
             references,
+            numbers,
         } = new;
+        if numbers.is_some() {
+            let what = "a new column that numbers its rows";
+            return Err(SqlError::unsupported(what).hint(
+                "Add it without that, fill it with UPDATE, and use ALTER COLUMN … SET NOT NULL and then ADD \
+                 GENERATED BY DEFAULT AS IDENTITY.",
+            ));
+        }
         self.check_free(&column.name)?;
         if self.table.columns.len() >= MAX_COLUMNS {
             let message = format!("a table can have at most {MAX_COLUMNS} columns");
@@ -944,7 +1025,11 @@ impl<'a> Draft<'a> {
                 "Add it without the default, fill it with UPDATE, and set the default afterwards.",
             ));
         }
-        let mut value = default_value(column);
+        let table = Table {
+            columns: vec![column.clone()],
+            ..Table::clone(&self.table)
+        };
+        let mut value = default_value(&table, 0);
         value.fill(&[], self.now);
         column.check(value.eval(&|_| unreachable!("a default has no columns"))?)
     }
@@ -958,6 +1043,7 @@ impl<'a> Draft<'a> {
         self.indexes.retain(|(_, i)| !i.columns.contains(&index));
         let table = self.table();
         table.references.retain(|r| !r.columns.contains(&index));
+        table.sequences.retain(|sequence| sequence.column != index);
         table.checks.retain(|check| !check.reads.contains(&index));
         table.columns[index].drop();
         Ok(())
@@ -1030,6 +1116,18 @@ impl<'a> Draft<'a> {
                 pending.redefined.insert(index.number, new);
             }
         }
+        for sequence in &old.sequences {
+            if !table.sequences.contains(sequence) {
+                pending.dropped.insert(sequence.number);
+            } else if is_renamed {
+                let definition = NewSequence {
+                    table: table.name.clone(),
+                    ..NewSequence::of(sequence)
+                };
+                let new = (sequence.name.as_str().into(), definition.encode());
+                pending.redefined.insert(sequence.number, new);
+            }
+        }
         if is_renamed {
             for (other, _) in self.catalog.referrers(&old.name) {
                 if other.number != old.number {
@@ -1074,7 +1172,12 @@ impl<'a> Draft<'a> {
             };
             (name, index)
         });
+        let sequences = self.sequences.into_iter().map(|(name, mut new)| {
+            new.table.clone_from(&table.name);
+            (name, new)
+        });
         Ok(Altered {
+            sequences: sequences.collect(),
             indexes: indexes.collect(),
             change: pending,
             unchecked,
