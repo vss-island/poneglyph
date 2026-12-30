@@ -7,9 +7,10 @@
 //! from time to time. So a restart only has to replay the end of the log.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
+use hashbrown::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::adders::{Adders, fits};
@@ -1569,6 +1570,9 @@ impl State {
     }
 
     fn add_hold(&mut self, attempt: Attempt, hold: Hold) -> Result<(), String> {
+        let is_other = |write: &&LoggedWrite| !matches!(write, LoggedWrite::Add { .. });
+        // Growing step by step would hash all keys again each time.
+        (self.held_keys).reserve(hold.writes.iter().filter(is_other).count());
         for write in &hold.writes {
             let is_new = if let LoggedWrite::Unchanged { key, .. } = write {
                 let is_free =

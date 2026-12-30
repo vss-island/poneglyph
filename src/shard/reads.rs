@@ -49,6 +49,7 @@ impl Before {
             }
             Record::Posted { attempt, .. } | Record::Released { attempt } => {
                 let hold = state.hold(*attempt);
+                self.ended.reserve(hold.map_or(0, |hold| hold.writes.len()));
                 let writes = hold.iter().flat_map(|hold| &hold.writes);
                 for write in writes {
                     self.changes_tables |= !is_of_row(write);

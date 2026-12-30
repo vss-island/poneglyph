@@ -75,7 +75,7 @@ impl<S: Storage, T> Shard<S, T> {
             self.finish(pending, Ok(Some(posted_at)));
             return Ok(());
         }
-        if let Some(stopped) = others.keys().find(|s| self.stopped_peers.contains(s)) {
+        if let Some(stopped) = others.keys().find(|s| self.stopped_peers.contains(*s)) {
             let reject = Reject::ShardUnavailable(*stopped);
             self.finish(pending, Err(reject));
             return Ok(());

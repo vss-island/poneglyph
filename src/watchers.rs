@@ -3,7 +3,9 @@
 //! They only look at the row, so any number of them can do that at once. Whoever wants to change or delete it
 //! waits until all have ended.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
+
+use hashbrown::HashMap;
 
 use crate::numbers::Time;
 use crate::record::Attempt;

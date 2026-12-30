@@ -4,7 +4,7 @@
 //! after that time has checked that the row is there, see [`Write::Exists`](crate::types::Write::Exists), so
 //! its shard knows, and refuses the deletion. The answer can be too late a time, but never too early.
 
-use std::collections::HashMap;
+use hashbrown::HashMap;
 
 use crate::numbers::{TableNumber, Time};
 use crate::types::RowKey;
