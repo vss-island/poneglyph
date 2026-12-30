@@ -1,6 +1,6 @@
 //! `SET`, `SET LOCAL` and `RESET`. Like in Postgres, a rollback undoes them.
 
-use super::Session;
+use super::{Open, Session};
 use crate::sql::error::SqlError;
 use crate::sql::plan::SetChange;
 use crate::sql::settings::{Settings, checked};
@@ -17,6 +17,20 @@ impl Session {
     pub fn settings(&self) -> &Settings {
         let here = self.transaction.as_ref().and_then(|t| t.settings.as_ref());
         here.map_or(&self.settings, |here| &here.now)
+    }
+
+    /// Those after the transaction, if it is successful.
+    pub(super) fn settings_afterwards(&self) -> &Settings {
+        let here = self.transaction.as_ref().and_then(|t| t.settings.as_ref());
+        here.map_or(&self.settings, |here| &here.afterwards)
+    }
+
+    /// The next transaction of a script whose first one has failed, with what the script has set before.
+    pub(super) fn open_with(&self, settings: Option<SetHere>) -> Open {
+        Open {
+            settings,
+            ..Open::new(true, &self.numbers)
+        }
     }
 
     /// Runs a change of the settings, and makes it last as long as it should.

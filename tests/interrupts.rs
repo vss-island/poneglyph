@@ -250,9 +250,10 @@ async fn nobody_waits_for_whoever_sleeps() {
     let (server, client) = start().await;
     let table = "CREATE TABLE naps (n int PRIMARY KEY, nap text)";
     client.batch_execute(table).await.unwrap();
-    // More than there are threads for clients.
+    // More than there are threads for clients, see `src/server.rs`.
+    let count = 8 + 4 * std::thread::available_parallelism().map_or(1, usize::from);
     let mut sleeping = Vec::new();
-    for number in 0..32 {
+    for number in 0..count {
         let other = server.connect().await;
         sleeping.push(tokio::spawn(async move {
             let sql = format!("INSERT INTO naps VALUES ({number}, pg_sleep(1000)::text)");

@@ -349,3 +349,6 @@ query ?
 SELECT length(current_setting('shop.other')) || current_setting('shop.name')
 ----
 40000y
+
+statement ok
+SELECT set_config('shop.name', NULL, false)

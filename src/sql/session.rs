@@ -939,7 +939,8 @@ impl Session {
             return self.run_part(prepared, params).await;
         }
         // Not in each part, which may need what another one has set.
-        self.numbers.show_settings(self.settings().clone());
+        let (now, afterwards) = (self.settings().clone(), self.settings_afterwards().clone());
+        self.numbers.show_settings(now, afterwards);
         interrupt::with(self.start_interrupt(), async {
             // The client can have said so before it began.
             interrupt::check()?;
@@ -1513,6 +1514,7 @@ impl Session {
         // A script that creates tables usually goes on to fill them, which takes a table that
         // exists. So unless the script has BEGIN, the table is made at once.
         if open.implicit && first {
+            let settings = open.settings.clone();
             match self.commit().await {
                 // Somebody else was faster.
                 Err(e) if if_not_exists && e.code == code::DUPLICATE_TABLE => {
@@ -1520,6 +1522,7 @@ impl Session {
                     if !self.db.catalog().has(name) {
                         return Err(e); // This is about the name of a constraint.
                     }
+                    self.transaction = (!alone).then(|| self.open_with(settings));
                     return Ok(false);
                 }
                 result => {
@@ -1611,10 +1614,11 @@ impl Session {
             if !open.implicit || !first {
                 return Ok(());
             }
+            let settings = open.settings.clone();
             match self.commit().await {
                 // Somebody else has changed a table meanwhile.
                 Err(e) if can_try_again(&e, started) => {
-                    self.transaction = (!alone).then(|| Open::new(true, &self.numbers));
+                    self.transaction = (!alone).then(|| self.open_with(settings));
                 }
                 result => return result.map(|_| ()),
             }

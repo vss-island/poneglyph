@@ -408,6 +408,8 @@ pub(crate) struct Numbers {
 #[derive(std::default::Default)]
 struct Shown {
     settings: Settings,
+    /// As they will be after the transaction, without what is only for it.
+    afterwards: Settings,
     /// Those that a null in `set_config` goes back to.
     first: Settings,
     /// What the statement has changed with `set_config`.
@@ -475,9 +477,10 @@ impl Numbers {
     }
 
     /// A statement begins, and these are the settings.
-    pub fn show_settings(&self, settings: Settings) {
+    pub fn show_settings(&self, settings: Settings, afterwards: Settings) {
         let mut shown = lock(&self.settings);
         shown.settings = settings;
+        shown.afterwards = afterwards;
         shown.changes.clear();
     }
 
@@ -507,6 +510,10 @@ impl Numbers {
             };
             shown.settings.set(&name, value.as_deref())?;
             let is_local = *is_local == Value::Bool(true);
+            if !is_local {
+                // It is too late for this error after the statement.
+                shown.afterwards.set(&name, value.as_deref())?;
+            }
             // A statement can do this for each of many rows, and only the last one counts.
             (shown.changes).retain(|(other, _, local)| (other, *local) != (&name, is_local));
             shown.changes.push((name.clone(), value, is_local));
