@@ -35,7 +35,11 @@
 | `starts_with(text, 'a')`, `repeat(text, 3)`, `reverse(text)` | |
 | `ascii(text)`, `chr(65)`, `to_hex(n)`, `md5(x)` | |
 | `now()`, `current_timestamp`, `current_date` | The time when the transaction began, and its day in UTC |
-| `clock_timestamp()` | The time right now, which changes within a transaction |
+| `statement_timestamp()`, `clock_timestamp()` | The time when the statement began, and the time right now |
+| `a - b`, `x + interval '1 day'` | The `interval` between two times, and a time after another one |
+| `age(a, b)` | The same in years, months and days |
+| `justify_days(i)`, `justify_hours(i)`, `justify_interval(i)` | Makes months of 30 days, days of 24 hours, or both |
+| `date_bin('15 minutes', x, start)` | The start of the step that a time is in |
 | `extract(year FROM x)`, `date_part('year', x)` | A [part of a time](#parts-of-a-time) as a `numeric` or `double precision` |
 | `date_trunc('month', x)`, `date_trunc('day', x, 'Asia/Tokyo')` | The start of the month, or of another unit. Also in a time zone |
 | `make_date(2026, 12, 30)`, `to_timestamp(seconds)` | A date from its parts, and a time from the seconds since 1970 |
@@ -53,20 +57,37 @@
 | `cardinality(list)`, `array_length(list, 1)` | The number of elements |
 | `array_lower(list, 1)`, `array_upper(list, 1)` | The first and last position |
 | `array_to_string(list, ', ')` | The elements as one text |
-| `json_build_object('key', value, …)` | A JSON object, which only a query can have |
+| `->`, `->>`, `#>`, `#>>` | [A part of JSON](types.md#json) by its name, place or path, as JSON or as text |
+| `@>`, `<@` | Whether a `jsonb` contains another one, or is in it |
+| `?`, `?\|`, `?&` | Whether a `jsonb` has a name, or any or all of several |
+| `a \|\| b`, `d - 'name'`, `d #- '{a,b}'` | Two `jsonb` as one, or one without a part |
+| `jsonb_set(d, '{a,b}', new)`, `jsonb_insert(d, '{a,0}', new)` | A `jsonb` with a new value at a path |
+| `jsonb_typeof(d)`, `jsonb_array_length(d)` | What it is, and how many items an array has |
+| `jsonb_strip_nulls(d)`, `jsonb_pretty(d)` | Without members that are null, and with line breaks |
+| `jsonb_extract_path(d, 'a', 'b')`, `jsonb_extract_path_text(…)` | The same as `#>` and `#>>` |
+| `to_jsonb(x)`, `row_to_json(t)` | A value of any type or a row of a table as JSON |
+| `jsonb_build_object('key', value, …)`, `jsonb_build_array(a, …)` | A JSON object or array |
+| `JSON_OBJECT('key' VALUE value RETURNING jsonb)`, `JSON_ARRAY(a, …)` | The same as the SQL standard writes it |
 | `current_setting('timezone')` | A setting |
 | `set_config('application_name', 'shop', false)` | Returns the setting. Like `SET`, it only takes values that change nothing here |
 | `count(*)`, `count(x)`, `sum(x)`, `avg(x)`, `min(x)`, `max(x)` | [Aggregate functions](#aggregate-functions) |
 | `bool_and(x)`, `every(x)`, `bool_or(x)` | Whether all or any are true |
 | `array_agg(x ORDER BY y)`, `string_agg(x, ', ' ORDER BY y)` | All values as an array or a text |
+| `jsonb_agg(x ORDER BY y)`, `jsonb_object_agg(name, x)` | All values as a JSON array or object. `jsonb_agg(t)` takes the rows of a table |
 | `row_number()`, `rank()`, `dense_rank()`, `ntile(n)` | [Window functions](queries.md#window-functions) for positions |
 | `lag(x)`, `lead(x)` | The value of an earlier or a later row |
 | `first_value(x)`, `last_value(x)`, `nth_value(x, n)` | A value of the frame |
 | `unnest(list, …)` | A row for each element, also of several arrays side by side |
 | `generate_series(1, 10)`, `generate_series(0, 100, 5)` | A row for each number, up to 10 million |
+| `generate_series(start, end, interval '1 day')` | A row for each moment |
 | `generate_subscripts(list, 1)` | A row for each position |
+| `jsonb_array_elements(d)`, `jsonb_array_elements_text(d)` | A row for each item of a JSON array |
+| `jsonb_each(d)`, `jsonb_each_text(d)`, `jsonb_object_keys(d)` | A row for each member of a JSON object |
 
 </div>
+
+The functions for `jsonb` also exist for `json`, such as `json_agg` and `json_each`, except for
+`jsonb_pretty` and those that change a value.
 
 ## Rounding
 
@@ -86,7 +107,7 @@ SELECT round(2.675, 2) AS cents, round(-2.5) AS away, round(2.5::double precisio
 
 The units are `microseconds`, `milliseconds`, `second`, `minute`, `hour`, `day`, `week`, `month`, `quarter`, `year`, `decade`, `century` and
 `millennium`. `extract` also knows `epoch`, `dow`, `isodow`, `doy`, `isoyear` and `julian`. They are in UTC, unless you
-convert the time with `AT TIME ZONE` first. A report for each month:
+convert the time with `AT TIME ZONE` first. The seconds between two moments are `extract(epoch FROM a - b)`. A report for each month:
 
 ```sql
 CREATE TABLE sales (id integer PRIMARY KEY, at timestamptz NOT NULL, amount numeric(10, 2) NOT NULL);
@@ -105,7 +126,8 @@ FROM sales GROUP BY 1 ORDER BY 1;
 
 ## Aggregate functions
 
-Each can have `DISTINCT` and `FILTER`, and can be a window function with `OVER`, except for `array_agg` and `string_agg`:
+Each can have `DISTINCT` and `FILTER`, and can be a window function with `OVER`, except for
+`array_agg`, `string_agg` and those that make JSON:
 
 ```sql
 CREATE TABLE entries (id integer PRIMARY KEY, account text NOT NULL, amount bigint NOT NULL);

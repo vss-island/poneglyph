@@ -39,6 +39,8 @@ pub(crate) enum SetFunction {
     Series,
     /// The items of arrays, with a column for each array.
     Unnest,
+    /// What is in a JSON value. It becomes an [`Unnest`](Self::Unnest).
+    Json(JsonRows),
     /// The numbers of the items of an array. It becomes a [`Series`](Self::Series).
     Subscripts,
     /// `pg_partition_ancestors`, because no table has any.
@@ -47,7 +49,32 @@ pub(crate) enum SetFunction {
     Position,
 }
 
+/// What the functions that take JSON apart return.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JsonRows {
+    Items,
+    ItemTexts,
+    Names,
+    EachMember,
+    EachText,
+}
+
+impl JsonRows {
+    /// The names of its columns, if they are always the same.
+    fn columns(self) -> &'static [&'static str] {
+        match self {
+            Self::Items | Self::ItemTexts => &["value"],
+            Self::Names => &[],
+            Self::EachMember | Self::EachText => &["key", "value"],
+        }
+    }
+}
+
 impl Computed {
+    pub fn is_function(&self) -> bool {
+        matches!(self.source, Source::Function { .. })
+    }
+
     /// Everything that has to be known before there are rows.
     pub fn exprs(&mut self) -> impl Iterator<Item = &mut Expr> {
         let (rows, args) = match &mut self.source {
@@ -223,6 +250,10 @@ pub(super) fn plan_function(
     let args = args.collect::<Result<Vec<_>, _>>()?;
     let needs_rows =
         args.iter().any(|e| !e.expr.columns().is_empty()) || binder.has_dependent(before);
+    let known = match function {
+        SetFunction::Json(function) => function.columns(),
+        _ => &[],
+    };
     let (function, args, types) = binder.bind_set_function(&name, function, args)?;
 
     // A function with one column gives it the name of the table.
@@ -232,6 +263,9 @@ pub(super) fn plan_function(
         _ => &name,
     };
     let mut columns: Vec<_> = types.iter().map(|ty| Column::new(own, *ty)).collect();
+    for (column, name) in columns.iter_mut().zip(known) {
+        column.name = (*name).into();
+    }
     if is_numbered {
         columns.push(Column::new("ordinality", Type::Int8));
     }

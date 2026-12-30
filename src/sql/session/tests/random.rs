@@ -3,11 +3,11 @@
 use super::*;
 use crate::sim::Rng;
 
-const COLUMNS: [&str; 15] = [
-    "id", "s", "i", "b", "n", "p", "v", "t", "d", "o", "r", "f", "ts", "tm", "y",
+const COLUMNS: [&str; 17] = [
+    "id", "s", "i", "b", "n", "p", "v", "t", "d", "o", "r", "f", "ts", "tm", "y", "l", "j",
 ];
 /// What each column but the first can be set to in most cases, besides sums.
-const LITERALS: [&str; 41] = [
+const LITERALS: [&str; 47] = [
     "1",
     "2",
     "3",
@@ -47,6 +47,12 @@ const LITERALS: [&str; 41] = [
     "'1e400'",
     "16777217",
     "'t'",
+    "'1 day -02:00'",
+    "'24:00:00'",
+    "'1 mon'",
+    "'{\"a\": [1.0]}'",
+    "'{\"a\":[1]}'",
+    "'[1,'",
     "true",
     "NULL",
 ];
@@ -102,13 +108,15 @@ impl Generator {
                     "real",
                     "float8",
                     "timestamp(0)",
+                    "interval",
+                    "jsonb",
                 ];
                 format!("CAST({a} AS {})", self.pick(&types))
             }
             9 => {
                 let types = [
                     "int", "bigint", "text", "numeric", "date", "uuid", "real", "float8", "time",
-                    "bytea",
+                    "bytea", "interval", "json", "jsonb",
                 ];
                 format!("{}::{}", self.literal(), self.pick(&types))
             }
@@ -227,7 +235,8 @@ fn quick_ways_do_the_same_as_the_slow_one() {
             client.ok(&format!(
                 "CREATE TABLE {table} (id int PRIMARY KEY, s smallint, i int CHECK (i > -100), b bigint, n numeric, \
                  p numeric(8, 2), v varchar(5), t text, d date, o int {limit}, \
-                 r real, f double precision, ts timestamp(1), tm time, y bytea)"
+                 r real, f double precision, ts timestamp(1), tm time, y bytea, \
+                 l interval(1), j jsonb)"
             ));
         }
         client.ok("CREATE INDEX ON a (i)");
@@ -286,7 +295,7 @@ fn an_index_alone_gives_the_same_as_the_rows() {
     let scale = number("PONEGLYPH_TEST_SCALE").max(1);
     let first = number("PONEGLYPH_TEST_SEED");
     let columns = "p int, id uuid, a int, b text, c boolean, d date, e timestamptz, f bigint, g numeric, \
-                   i timestamp, j time, k bytea, l double precision, PRIMARY KEY (p, id)";
+                   i timestamp, j time, k bytea, l double precision, m interval, PRIMARY KEY (p, id)";
     let indexes = [
         "(a)",
         "(b, a)",
@@ -295,6 +304,7 @@ fn an_index_alone_gives_the_same_as_the_rows() {
         "(d, g)",
         "(i, j, k)",
         "(a, l)",
+        "(a, m)",
     ];
     for seed in first..first + 12 * scale {
         let mut generator = Generator(Rng(seed));
@@ -388,14 +398,17 @@ impl Generator {
             "l" => self
                 .pick(&["'0'", "'-0'", "1.5", "'-Infinity'", "'NaN'"])
                 .into(),
+            "m" => self
+                .pick(&["'1 mon'", "'30 days'", "'720:00'", "'-1 day'"])
+                .into(),
             "h" => self.below(7).to_string(),
             _ => unreachable!(),
         }
     }
 
     fn change_of_all_types(&mut self) -> String {
-        const ALL: [&str; 13] = [
-            "p", "id", "a", "b", "c", "d", "e", "f", "g", "i", "j", "k", "l",
+        const ALL: [&str; 14] = [
+            "p", "id", "a", "b", "c", "d", "e", "f", "g", "i", "j", "k", "l", "m",
         ];
         let key = format!(
             "p = {} AND id >= {}",
@@ -425,7 +438,7 @@ impl Generator {
 
     /// Most of these need no more than an index has.
     fn search_by_index(&mut self, has_new_column: bool) -> String {
-        let indexes: [&[&str]; 8] = [
+        let indexes: [&[&str]; 9] = [
             &["a"],
             &["b", "a"],
             &["c", "d", "e"],
@@ -433,9 +446,10 @@ impl Generator {
             &["d", "g"],
             &["i", "j", "k"],
             &["a", "l"],
+            &["a", "m"],
             &["h", "a"],
         ];
-        let index = indexes[self.below(7 + u64::from(has_new_column)) as usize];
+        let index = indexes[self.below(8 + u64::from(has_new_column)) as usize];
         let equal = 1 + self.below(index.len() as u64) as usize;
         let mut conditions = Vec::new();
         for (i, column) in index[..equal].iter().enumerate() {

@@ -303,6 +303,20 @@ impl<'a> FromSql<'a> for Text {
                 let time = timestamp(i64::from_be_bytes(raw.try_into()?));
                 time.strip_suffix("+00").expect("it is in UTC").into()
             }
+            Type::INTERVAL => {
+                let (micros, rest) = raw.split_at(8);
+                let (days, months) = rest.split_at(4);
+                interval(
+                    i64::from_be_bytes(micros.try_into()?),
+                    i32::from_be_bytes(days.try_into()?),
+                    i32::from_be_bytes(months.try_into()?),
+                )
+            }
+            Type::JSON => std::str::from_utf8(raw)?.into(),
+            Type::JSONB => {
+                assert_eq!(raw[0], 1, "the version");
+                std::str::from_utf8(&raw[1..])?.into()
+            }
             Type::TIME => {
                 let time = i64::from_be_bytes(raw.try_into()?);
                 if time == 86_400_000_000 {
@@ -386,6 +400,31 @@ fn numeric(raw: &[u8]) -> String {
     let sign = if sign == 0x4000 { "-" } else { "" };
     let point = if fraction.is_empty() { "" } else { "." };
     format!("{sign}{whole}{point}{fraction}")
+}
+
+fn interval(micros: i64, days: i32, months: i32) -> String {
+    let mut parts = Vec::new();
+    let mut plus = "";
+    for (n, unit) in [(months / 12, "year"), (months % 12, "mon"), (days, "day")] {
+        if n != 0 {
+            let sign = if n > 0 { plus } else { "" };
+            let plural = if n == 1 { "" } else { "s" };
+            parts.push(format!("{sign}{n} {unit}{plural}"));
+            plus = if n < 0 { "+" } else { "" };
+        }
+    }
+    if micros != 0 || parts.is_empty() {
+        let sign = if micros < 0 { "-" } else { plus };
+        let seconds = micros.unsigned_abs() / 1_000_000;
+        let (hours, minutes) = (seconds / 3_600, seconds / 60 % 60);
+        let fraction = format!(".{:06}", micros.unsigned_abs() % 1_000_000);
+        let fraction = fraction.trim_end_matches('0').trim_end_matches('.');
+        let seconds = seconds % 60;
+        parts.push(format!(
+            "{sign}{hours:02}:{minutes:02}:{seconds:02}{fraction}"
+        ));
+    }
+    parts.join(" ")
 }
 
 /// Days since 2000-01-01.

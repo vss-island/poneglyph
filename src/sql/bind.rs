@@ -14,10 +14,11 @@ use sqlparser::ast::{
 
 use super::catalog::{Limit, Relation, Table};
 use super::error::{SqlError, code};
-use super::expr::{ArithOp, CompareOp, Expr, Function};
+use super::expr::{ArithOp, CompareOp, Expr, Function, JsonForm};
 use super::float::{Double, Real};
-use super::functions::{Pure, SIGNATURES};
-use super::plan::{Select, SetFunction, Subquery, SubqueryKind, Tables, plan_subquery};
+use super::functions::{OPERATORS, Pure, SIGNATURES, Signature};
+use super::interval::{Fields, Interval};
+use super::plan::{JsonRows, Select, SetFunction, Subquery, SubqueryKind, Tables, plan_subquery};
 use super::system::{CatalogFunction, Known, type_named};
 use super::value::{Named, Type, Value};
 
@@ -119,6 +120,10 @@ pub(crate) enum AggregateName {
     BoolOr,
     ArrayAgg,
     StringAgg,
+    /// `json_agg`, or `jsonb_agg` if it is true.
+    JsonAgg(bool),
+    /// `json_object_agg`
+    JsonObjectAgg(bool),
 }
 
 impl AggregateName {
@@ -136,6 +141,10 @@ impl AggregateName {
             Self::BoolOr => "bool_or",
             Self::ArrayAgg => "array_agg",
             Self::StringAgg => "string_agg",
+            Self::JsonAgg(false) => "json_agg",
+            Self::JsonAgg(true) => "jsonb_agg",
+            Self::JsonObjectAgg(false) => "json_object_agg",
+            Self::JsonObjectAgg(true) => "jsonb_object_agg",
         }
     }
 }
@@ -231,6 +240,13 @@ impl Scope {
 
     pub fn table(&self, name: &str) -> Option<&NamedTable> {
         self.tables().find(|t| t.name == name)
+    }
+
+    /// The column of a function in FROM that returns one, by the name of the function.
+    fn value_of(&self, name: &str) -> Option<Found<'_>> {
+        let table = self.table(name)?;
+        let is_function = matches!(&table.table, Relation::Computed(c) if c.is_function());
+        (is_function && table.table.columns().len() == 1).then_some(Found::Column(table, 0))
     }
 
     /// Finds what a name without a table stands for. That can be nothing.
@@ -329,6 +345,10 @@ pub(crate) fn aggregate_name(name: &ObjectName) -> Option<AggregateName> {
         "bool_or" => AggregateName::BoolOr,
         "array_agg" => AggregateName::ArrayAgg,
         "string_agg" => AggregateName::StringAgg,
+        "json_agg" => AggregateName::JsonAgg(false),
+        "jsonb_agg" => AggregateName::JsonAgg(true),
+        "json_object_agg" => AggregateName::JsonObjectAgg(false),
+        "jsonb_object_agg" => AggregateName::JsonObjectAgg(true),
         _ => return None,
     })
 }
@@ -501,6 +521,10 @@ impl<'a> Binder<'a> {
         {
             return Err(no_operator(op, Some(x), Some(y)));
         }
+        // Nobody can say whether two texts of JSON are the same.
+        if a.ty.or(b.ty) == Some(Type::Json) {
+            return Err(no_operator(op, a.ty, b.ty).hint("Use jsonb."));
+        }
         let (list, _) = self.unify(vec![a, b], op)?;
         let [a, b] = <[Expr; 2]>::try_from(list).expect("two went in");
         Ok((Box::new(a), Box::new(b)))
@@ -564,6 +588,28 @@ impl<'a> Binder<'a> {
                 let literal = Expr::Const(Value::Text(text));
                 Ok(Typed::new(self.give_type(literal, ty)?, ty))
             }
+            ast::Expr::Interval(literal) => {
+                let refusal = || SqlError::unsupported(ast);
+                let ast::Expr::Value(text) = &*literal.value else {
+                    return Err(
+                        refusal().hint("Multiply an interval, such as n * INTERVAL '1 day'.")
+                    );
+                };
+                let text = text.value.clone().into_string().ok_or_else(refusal)?;
+                let fields = match &literal.leading_field {
+                    None => None,
+                    Some(first) => {
+                        let last = literal.last_field.as_ref();
+                        Some(Fields::new(first, last).ok_or_else(refusal)?)
+                    }
+                };
+                let value = Value::Interval(Interval::parse(&text, fields)?);
+                // For seconds alone, the parser takes it for the number of digits before the decimal point.
+                let digits = literal.fractional_seconds_precision;
+                let digits = digits.or(literal.leading_precision);
+                let value = Limit::of_seconds(digits).fit(value)?;
+                Ok(Typed::new(Expr::Const(value), Type::Interval))
+            }
             ast::Expr::UnaryOp { op, expr } => match op {
                 UnaryOperator::Not => {
                     let e = self.bind_condition(expr, "NOT")?;
@@ -583,11 +629,16 @@ impl<'a> Binder<'a> {
                     let minus_one = match e.ty {
                         Some(Type::Real) => Some(Value::Real(Real(-1.0))),
                         Some(Type::Double) => Some(Value::Double(Double(-1.0))),
+                        Some(Type::Interval) => Some(Value::Interval(Interval::default())),
                         _ => None,
                     };
                     if let (Some(n), Some(ty)) = (minus_one, e.ty) {
+                        let op = match ty {
+                            Type::Interval => ArithOp::Subtract,
+                            _ => ArithOp::Multiply,
+                        };
                         let n = Typed::new(Expr::Const(n), ty);
-                        let e = self.arith(ArithOp::Multiply, "-", n, e)?;
+                        let e = self.arith(op, "-", n, e)?;
                         return Ok(fold(e));
                     }
                     let zero = Typed::new(Expr::Const(Value::Int(0)), Type::Int2);
@@ -842,6 +893,10 @@ impl<'a> Binder<'a> {
                     let name = name_with_dots(root, names).ok_or_else(unsupported)?;
                     self.bind(&ast::Expr::CompoundIdentifier(name))?
                 };
+                if array.ty == Some(Type::Jsonb) {
+                    let index = self.bind(index)?;
+                    return self.bind_operator("->", array, index);
+                }
                 let Some(element) = array.ty.and_then(Type::element) else {
                     let ty = type_name(array.ty);
                     let message = format!(
@@ -1178,6 +1233,10 @@ impl<'a> Binder<'a> {
             }
             return self.bind(&value);
         }
+        let found = match (found, table) {
+            (None, None) => self.scope.value_of(&name),
+            (found, _) => found,
+        };
         let Some(Found::Column(table, index)) = found else {
             let message = format!("column \"{name}\" does not exist");
             return Err(SqlError::new(code::NO_COLUMN, message));
@@ -1309,8 +1368,25 @@ impl<'a> Binder<'a> {
             BinaryOperator::BitwiseAnd => ArithOp::BitAnd,
             BinaryOperator::BitwiseOr => ArithOp::BitOr,
             BinaryOperator::PGBitwiseXor => ArithOp::BitXor,
+            BinaryOperator::Arrow
+            | BinaryOperator::LongArrow
+            | BinaryOperator::HashArrow
+            | BinaryOperator::HashLongArrow
+            | BinaryOperator::AtArrow
+            | BinaryOperator::ArrowAt
+            | BinaryOperator::HashMinus
+            | BinaryOperator::Question
+            | BinaryOperator::QuestionAnd
+            | BinaryOperator::QuestionPipe => {
+                let (a, b) = (self.bind(left)?, self.bind(right)?);
+                return self.bind_operator(&name, a, b);
+            }
             BinaryOperator::StringConcat => {
                 let (a, b) = (self.bind(left)?, self.bind(right)?);
+                let is_json = |ty: Option<Type>| ty.is_none_or(|ty| ty == Type::Jsonb);
+                if a.ty.or(b.ty) == Some(Type::Jsonb) && is_json(a.ty) && is_json(b.ty) {
+                    return self.bind_operator(&name, a, b);
+                }
                 if let Some(array) = self.concat_arrays(&name, &a, &b)? {
                     return Ok(array);
                 }
@@ -1364,6 +1440,19 @@ impl<'a> Binder<'a> {
     fn arith(&mut self, op: ArithOp, name: &str, a: Typed, b: Typed) -> Result<Typed, SqlError> {
         let types = (a.ty, b.ty);
         let types_have = |ty| [types.0, types.1].contains(&Some(ty));
+        let is_of_moments = [
+            Type::Interval,
+            Type::Timestamp,
+            Type::Timestamptz,
+            Type::Time,
+            Type::Jsonb,
+        ]
+        .into_iter()
+        .any(types_have);
+        let has_time = types_have(Type::Date) && types_have(Type::Time);
+        if is_of_moments && !(has_time && op == ArithOp::Add) {
+            return self.bind_operator(name, a, b);
+        }
         if types_have(Type::Date) {
             return self.arith_with_date(op, name, a, b);
         }
@@ -1383,6 +1472,35 @@ impl<'a> Binder<'a> {
             Expr::Arith(op, Box::new(a), Box::new(b), ty),
             ty,
         ))
+    }
+
+    /// One of the [`OPERATORS`], which are for moments, lengths of time and JSON.
+    fn bind_operator(&mut self, name: &str, a: Typed, b: Typed) -> Result<Typed, SqlError> {
+        let types = [a.ty, b.ty];
+        let known = a.ty.or(b.ty);
+        // Postgres first tries to take what has no type yet for the type of the other one.
+        let is_same = |types: &[Type]| types.iter().all(|ty| Some(*ty) == known);
+        let same = OPERATORS
+            .iter()
+            .find(|(known, types, ..)| *known == name && is_same(types));
+        let found = match same.filter(|_| types.contains(&None)) {
+            Some(same) => vec![same],
+            None => best_signatures(OPERATORS, name, &types),
+        };
+        let [(_, wanted, result, function)] = found[..] else {
+            if found.is_empty() {
+                return Err(no_operator(name, a.ty, b.ty));
+            }
+            let (a, b) = (type_name(a.ty), type_name(b.ty));
+            let message = format!("operator is not unique: {a} {name} {b}");
+            return Err(SqlError::new(code::AMBIGUOUS_FUNCTION, message)
+                .hint("Write a cast, such as CAST(x AS interval)."));
+        };
+        let args = [a, b].into_iter().zip(*wanted);
+        let args = args.map(|(e, ty)| self.convert(e, *ty, false));
+        let args = args.collect::<Result<_, _>>()?;
+        let call = Expr::Call(Function::Pure(*function), args);
+        Ok(fold(Typed::new(call, *result)))
     }
 
     /// Dates know days as whole numbers, so that there are only a few things to compute.
@@ -1438,7 +1556,73 @@ impl<'a> Binder<'a> {
         Ok(Typed::new(Expr::Call(function, args), ty))
     }
 
+    /// `JSON_OBJECT('a' VALUE 1, 'b': 2 RETURNING jsonb)` and `JSON_ARRAY(1, 2)`, which the SQL standard has.
+    fn bind_standard_json(
+        &mut self,
+        function: &ast::Function,
+        name: &str,
+    ) -> Result<Option<Typed>, SqlError> {
+        let FunctionArguments::List(list) = &function.args else {
+            return Ok(None);
+        };
+        let is_object = name == "json_object";
+        let is_other = is_object && matches!(list.args[..], [FunctionArg::Unnamed(_), ..]);
+        let is_plain = function.over.is_none() && function.filter.is_none();
+        if is_other || !is_plain || list.duplicate_treatment.is_some() {
+            return Ok(None);
+        }
+        let mut keeps_nulls = is_object;
+        let mut wanted = Type::Json;
+        for clause in &list.clauses {
+            match clause {
+                ast::FunctionArgumentClause::JsonNullClause(clause) => {
+                    keeps_nulls = *clause == ast::JsonNullClause::NullOnNull;
+                }
+                ast::FunctionArgumentClause::JsonReturningClause(clause) => {
+                    wanted = column_type(&clause.data_type)?.0;
+                }
+                _ => return Err(SqlError::unsupported(format!("the call {function}"))),
+            }
+        }
+        let mut parts = Vec::new();
+        for arg in &list.args {
+            let value = match arg {
+                FunctionArg::ExprNamed {
+                    name,
+                    arg: FunctionArgExpr::Expr(value),
+                    operator: ast::FunctionArgOperator::Value | ast::FunctionArgOperator::Colon,
+                } if is_object => {
+                    let name = self.bind(name)?;
+                    parts.push(self.as_json_name(name)?);
+                    value
+                }
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(value)) if !is_object => value,
+                _ => return Err(SqlError::unsupported(format!("the call {function}"))),
+            };
+            let value = self.bind(value)?;
+            parts.push(self.as_json_value(value)?);
+        }
+        let form = match (is_object, keeps_nulls) {
+            (true, true) => JsonForm::Object,
+            (true, false) => JsonForm::ObjectWithoutNulls,
+            (false, true) => JsonForm::Array,
+            (false, false) => JsonForm::ArrayWithoutNulls,
+        };
+        if !Value::can_cast(Type::Json, wanted) {
+            let message = format!("cannot cast type json to {wanted}");
+            return Err(SqlError::new("42846", message));
+        }
+        let json = Expr::Call(Function::JsonOf(form), parts);
+        Ok(Some(Typed::new(cast(json, Type::Json, wanted), wanted)))
+    }
+
     fn bind_function(&mut self, function: &ast::Function) -> Result<Typed, SqlError> {
+        let name = function_name(&function.name).unwrap_or_default();
+        if matches!(name.as_str(), "json_object" | "json_array")
+            && let Some(json) = self.bind_standard_json(function, &name)?
+        {
+            return Ok(json);
+        }
         let plain = function.within_group.is_empty()
             && function.null_treatment.is_none()
             && !function.uses_odbc_syntax
@@ -1500,7 +1684,7 @@ impl<'a> Binder<'a> {
             let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = arg else {
                 return Err(SqlError::unsupported(format!("the call {function}")));
             };
-            bound.push(self.bind(e)?);
+            bound.push(self.bind_argument(e, &name)?);
         }
         if let Some(sets) = sets {
             return self.bind_set_in_output(&name, bound, sets);
@@ -1594,31 +1778,68 @@ impl<'a> Binder<'a> {
                 let (list, ty) = self.unify(bound, "COALESCE")?;
                 Ok(Typed::new(Expr::Coalesce(list), ty))
             }
-            ("json_build_object", _) => {
+            ("json_build_object" | "jsonb_build_object", _) => {
                 if !bound.len().is_multiple_of(2) {
                     let message = "argument list must have even number of elements";
                     return Err(SqlError::new(code::INVALID_PARAMETER, message));
                 }
-                let args = bound.into_iter().enumerate().map(|(index, e)| {
-                    let ty = e.ty.unwrap_or(Type::Text);
-                    if matches!(ty, Type::Timestamptz | Type::Timestamp) || ty.element().is_some() {
-                        return Err(SqlError::unsupported(format!("{ty} in json_build_object")));
-                    }
-                    let e = self.convert(e, ty, false)?;
-                    let is_name = index.is_multiple_of(2);
-                    let is_literal = ty.is_number() || ty == Type::Bool;
-                    Ok(match is_literal && !is_name {
-                        true => e,
-                        false => cast(e, ty, Type::Text),
-                    })
-                });
+                let args =
+                    bound
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, e)| match index.is_multiple_of(2) {
+                            true => self.as_json_name(e),
+                            false => self.as_json_value(e),
+                        });
                 let args = args.collect::<Result<_, SqlError>>()?;
-                Ok(Typed::new(
-                    Expr::Call(Function::JsonObject, args),
-                    Type::Json,
-                ))
+                let json = Expr::Call(Function::JsonOf(JsonForm::Object), args);
+                Ok(as_json(json, &name))
+            }
+            ("json_build_array" | "jsonb_build_array", _) => {
+                let args = bound.into_iter().map(|e| self.as_json_value(e));
+                let args = args.collect::<Result<_, SqlError>>()?;
+                let json = Expr::Call(Function::JsonOf(JsonForm::Array), args);
+                Ok(as_json(json, &name))
+            }
+            ("to_json" | "to_jsonb" | "row_to_json" | "array_to_json", 1) => {
+                let e = bound.pop().expect("there is one");
+                let fits = match name.as_str() {
+                    // A row is JSON already, see `bind_row_as_json`.
+                    "row_to_json" => {
+                        matches!(e.expr, Expr::Call(Function::JsonOf(JsonForm::Row), _))
+                    }
+                    "array_to_json" => e.ty.and_then(Type::element).is_some(),
+                    _ => true,
+                };
+                if !fits {
+                    return Err(no_function());
+                }
+                Ok(as_json(self.as_json_value(e)?, &name))
+            }
+            (
+                "json_extract_path"
+                | "jsonb_extract_path"
+                | "json_extract_path_text"
+                | "jsonb_extract_path_text",
+                2..,
+            ) => {
+                let wanted = match name.starts_with("jsonb") {
+                    true => Type::Jsonb,
+                    false => Type::Json,
+                };
+                let mut args = bound.into_iter();
+                let json = args.next().expect("there are two");
+                let json = Typed::new(self.convert(json, wanted, false)?, wanted);
+                let path = args.map(|e| self.convert(e, Type::Text, false));
+                let path = Expr::Array(path.collect::<Result<_, _>>()?);
+                let op = if name.ends_with("text") { "#>>" } else { "#>" };
+                self.bind_operator(op, json, Typed::new(path, Type::TEXTS))
             }
             ("version", 0) => text(super::VERSION),
+            ("pg_typeof", 1) if let Some(ty) = bound[0].ty => {
+                let oid = Expr::Const(Value::Int(ty.oid().into()));
+                Ok(Typed::new(oid, Type::Named(Named::Type)))
+            }
             ("current_database" | "current_catalog", 0) => text(super::catalog::DATABASE_NAME),
             ("current_schema", 0) => text("public"),
             ("current_user" | "session_user" | "user", 0) => text(super::USER),
@@ -1679,6 +1900,12 @@ impl<'a> Binder<'a> {
                 let call = Expr::Call(Function::ConcatAll, list);
                 return Ok(Some(Typed::new(call, Type::Text)));
             }
+            // Until the day of the transaction.
+            ("age", [of]) => {
+                let now = Expr::Call(Function::Now, Vec::new());
+                let today = cast(now, Type::Timestamptz, Type::Date);
+                return self.bind_pure("age", &[Typed::new(today, Type::Date), of.clone()]);
+            }
             ("mod", [a, b]) => {
                 let is_exact = |e: &Typed| e.ty.is_none_or(Type::is_exact);
                 if !is_exact(a) || !is_exact(b) || a.ty.or(b.ty).is_none() {
@@ -1691,8 +1918,12 @@ impl<'a> Binder<'a> {
                 let call = Expr::Call(Function::Random, Vec::new());
                 return Ok(Some(Typed::new(call, Type::Double)));
             }
-            ("clock_timestamp", []) => {
-                let call = Expr::Call(Function::Clock, Vec::new());
+            ("clock_timestamp" | "statement_timestamp", []) => {
+                let function = match name {
+                    "clock_timestamp" => Function::Clock,
+                    _ => Function::StatementNow,
+                };
+                let call = Expr::Call(function, Vec::new());
                 return Ok(Some(Typed::new(call, Type::Timestamptz)));
             }
             _ => {}
@@ -1708,21 +1939,9 @@ impl<'a> Binder<'a> {
                 "Give the place of the first character as a number, or cast it to integer.",
             ));
         }
-        let mut best: Option<(usize, &[Type], Type, Pure)> = None;
-        for (known, types, result, function) in SIGNATURES {
-            if *known != name || types.len() != args.len() {
-                continue;
-            }
-            let pairs = || args.iter().zip(*types);
-            if !pairs().all(|(e, ty)| e.ty.is_none_or(|own| converts(own, *ty, false))) {
-                continue;
-            }
-            let count = pairs().filter(|(e, ty)| e.ty == Some(**ty)).count();
-            if best.is_none_or(|(most, ..)| count > most) {
-                best = Some((count, *types, *result, *function));
-            }
-        }
-        let Some((_, types, result, function)) = best else {
+        let own: Vec<_> = args.iter().map(|e| e.ty).collect();
+        let best = best_signatures(SIGNATURES, name, &own);
+        let Some((_, types, result, function)) = best.first().copied().copied() else {
             return Ok(None);
         };
         let args = args.iter().zip(types);
@@ -1983,6 +2202,29 @@ impl<'a> Binder<'a> {
                 if args.len() == 2 {
                     args.push(Typed::new(Expr::Const(Value::Int(1)), Type::Int4));
                 }
+                let has = |test: fn(Type) -> bool| types.iter().flatten().any(|ty| test(*ty));
+                if has(Type::is_moment) || types.get(2) == Some(&Some(Type::Interval)) {
+                    if types.len() != 3 {
+                        return Err(no_function());
+                    }
+                    let ends = [types[0], types[1]];
+                    let is_plain = ends.contains(&Some(Type::Timestamp))
+                        && !ends.contains(&Some(Type::Timestamptz));
+                    let ty = match is_plain {
+                        true => Type::Timestamp,
+                        false => Type::Timestamptz,
+                    };
+                    let wanted = [ty, ty, Type::Interval];
+                    let fits = |(own, to): (&Option<Type>, Type)| {
+                        own.is_none_or(|own| converts(own, to, false))
+                    };
+                    if !types.iter().zip(wanted).all(fits) {
+                        return Err(no_function());
+                    }
+                    let args = args.into_iter().zip(wanted);
+                    let args = args.map(|(e, ty)| self.convert(e, ty, false));
+                    return Ok((function, args.collect::<Result<_, _>>()?, vec![ty]));
+                }
                 let is_known = |ty: &Type| ty.is_integer();
                 if args.len() != 3 || !types.iter().flatten().all(is_known) {
                     return Err(no_function());
@@ -1993,6 +2235,54 @@ impl<'a> Binder<'a> {
                 };
                 let args = args.into_iter().map(|e| self.convert(e, ty, false));
                 Ok((function, args.collect::<Result<_, _>>()?, vec![ty]))
+            }
+            SetFunction::Json(function) => {
+                use JsonRows::{EachMember, EachText, ItemTexts, Items, Names};
+                let json = match name.starts_with("jsonb") {
+                    true => Type::Jsonb,
+                    false => Type::Json,
+                };
+                let [arg] = <[Typed; 1]>::try_from(args).map_err(|_| no_function())?;
+                let arg = self.convert(arg, json, false).map_err(|e| match &*e.code {
+                    code::TYPE_MISMATCH => no_function(),
+                    _ => e,
+                })?;
+                // The names and the values are computed one after the other.
+                let mut varies = false;
+                arg.clone().visit(&mut |e| {
+                    varies |= matches!(
+                        e,
+                        Expr::Call(
+                            Function::Random
+                                | Function::Clock
+                                | Function::UuidV4
+                                | Function::UuidV7
+                                | Function::UuidV7Beside,
+                            _
+                        )
+                    );
+                });
+                if varies && matches!(function, EachMember | EachText) {
+                    let what = format!("{name} of a value that is different each time");
+                    return Err(SqlError::unsupported(what));
+                }
+                let columns = match function {
+                    Items => vec![(Pure::JsonItems, json)],
+                    ItemTexts => vec![(Pure::JsonItemTexts, Type::Text)],
+                    Names => vec![(Pure::JsonNames, Type::Text)],
+                    EachMember => vec![
+                        (Pure::JsonMemberNames, Type::Text),
+                        (Pure::JsonMemberValues, json),
+                    ],
+                    EachText => vec![
+                        (Pure::JsonMemberNames, Type::Text),
+                        (Pure::JsonMemberTexts, Type::Text),
+                    ],
+                };
+                let calls = columns.iter();
+                let calls = calls.map(|(f, _)| Expr::Call(Function::Pure(*f), vec![arg.clone()]));
+                let types = columns.iter().map(|(_, ty)| *ty).collect();
+                Ok((SetFunction::Unnest, calls.collect(), types))
             }
             SetFunction::Position => unreachable!("no name stands for it"),
             SetFunction::Nothing => {
@@ -2075,15 +2365,35 @@ impl<'a> Binder<'a> {
             }
             _ => e,
         });
-        let aggregate = aggregate.and_then(|(mut aggregate, _)| {
+        let aggregate = aggregate.and_then(|(mut aggregate, ty)| {
             if self.is_of_rows_around(&mut aggregate) {
                 return Err(SqlError::unsupported(
                     "an aggregate function of the rows of the query around it",
                 ));
             }
-            Ok(aggregate)
+            Ok((aggregate, ty))
         });
-        let result = aggregate.map(|aggregate| grouping.add(aggregate));
+        let result = aggregate.map(|(aggregate, ty)| {
+            let of_json = aggregate.ty.element() == Some(Type::Json);
+            let json_of = match name {
+                AggregateName::JsonObjectAgg(_) => JsonForm::Members,
+                // Rows and arrays are on lines of their own in Postgres.
+                AggregateName::JsonAgg(_) => match ty {
+                    Some(ty) if of_json && ty != Type::Json => JsonForm::Rows,
+                    _ => JsonForm::Array,
+                },
+                _ => return grouping.add(aggregate),
+            };
+            let element = aggregate.ty.element().unwrap_or(Type::Text);
+            let list = grouping.add(aggregate).expr;
+            // Its values are only made JSON here, so that DISTINCT and ORDER BY compare them as they are.
+            let list = match element {
+                Type::Json => list,
+                ty => Expr::Call(Function::ToJsons(ty), vec![list]),
+            };
+            let json = Expr::Call(Function::JsonOfList(json_of), vec![list]);
+            as_json(json, name.name())
+        });
         self.grouping = Some(grouping);
         result
     }
@@ -2105,9 +2415,11 @@ impl<'a> Binder<'a> {
             AggregateName::Of(kind) => kind,
             AggregateName::BoolAnd => AggregateKind::Min,
             AggregateName::BoolOr => AggregateKind::Max,
-            AggregateName::ArrayAgg | AggregateName::StringAgg => {
-                let aggregate = self.list_of(name, call)?;
-                return Ok((aggregate, None));
+            AggregateName::ArrayAgg
+            | AggregateName::StringAgg
+            | AggregateName::JsonAgg(_)
+            | AggregateName::JsonObjectAgg(_) => {
+                return self.list_of(name, call);
             }
         };
         let is_of_bools = matches!(name, AggregateName::BoolAnd | AggregateName::BoolOr);
@@ -2151,7 +2463,14 @@ impl<'a> Binder<'a> {
             (AggregateKind::Sum, Some(ty)) if ty.is_float() => ty,
             (AggregateKind::Avg, Some(ty)) if ty.is_float() => Type::Double,
             (AggregateKind::Sum | AggregateKind::Avg, Some(ty)) if ty.is_number() => Type::Numeric,
-            (AggregateKind::Min | AggregateKind::Max, Some(ty)) => ty,
+            (AggregateKind::Sum | AggregateKind::Avg, Some(Type::Interval | Type::Time)) => {
+                Type::Interval
+            }
+            (AggregateKind::Min | AggregateKind::Max, Some(ty))
+                if !matches!(ty, Type::Json | Type::Jsonb) =>
+            {
+                ty
+            }
             _ => return Err(no_aggregate(name, &[arg_ty])),
         };
         let is_best = matches!(kind, AggregateKind::Min | AggregateKind::Max);
@@ -2180,14 +2499,94 @@ impl<'a> Binder<'a> {
         Ok((aggregate, arg_ty))
     }
 
-    /// Resolves `array_agg` or `string_agg`.
-    fn list_of(&mut self, name: AggregateName, call: AggregateCall) -> Result<Aggregate, SqlError> {
+    /// Binds what is in the parentheses of a function. The name of a table stands for its row there, which is only
+    /// possible for functions that make JSON of it.
+    fn bind_argument(&mut self, e: &ast::Expr, function: &str) -> Result<Typed, SqlError> {
+        let takes_rows = matches!(
+            function,
+            "to_json" | "to_jsonb" | "row_to_json" | "json_agg" | "jsonb_agg"
+        );
+        match e {
+            ast::Expr::Identifier(name) if takes_rows => {
+                let row = self.bind_row_as_json(name)?;
+                row.map_or_else(|| self.bind(e), Ok)
+            }
+            e => self.bind(e),
+        }
+    }
+
+    fn bind_row_as_json(&mut self, name: &Ident) -> Result<Option<Typed>, SqlError> {
+        let table = name_of(name);
+        if self.scope.find(&table)?.is_some() || self.scope.value_of(&table).is_some() {
+            return Ok(None);
+        }
+        let Some(found) = self.scope.table(&table) else {
+            return Ok(None);
+        };
+        let columns = found.table.columns().iter();
+        // Two columns of a subquery can have the same name.
+        let columns: Vec<_> = columns
+            .enumerate()
+            .filter(|(_, c)| !c.is_dropped())
+            .map(|(index, c)| (c.name.clone(), found.table.name_of_position(index)))
+            .collect();
+        let mut parts = Vec::new();
+        for (column, position) in columns {
+            let path = vec![name.clone(), Ident::with_quote('"', position)];
+            let value = self.bind(&ast::Expr::CompoundIdentifier(path))?;
+            parts.push(Expr::Const(Value::Text(column)));
+            parts.push(self.as_json_value(value)?);
+        }
+        let row = Expr::Call(Function::JsonOf(JsonForm::Row), parts);
+        Ok(Some(Typed::new(row, Type::Json)))
+    }
+
+    /// Makes a text of the name of a member.
+    fn as_json_name(&mut self, e: Typed) -> Result<Expr, SqlError> {
+        let ty = e.ty.unwrap_or(Type::Text);
+        if matches!(ty, Type::Json | Type::Jsonb) || ty.element().is_some() {
+            let message = "key value must be scalar, not array, composite, or json";
+            return Err(SqlError::new(code::INVALID_PARAMETER, message));
+        }
+        let e = self.convert(e, ty, false)?;
+        Ok(match ty {
+            // They have a T in the middle here too.
+            Type::Timestamp | Type::Timestamptz => {
+                let json = Expr::Call(Function::ToJson(ty), vec![e]);
+                let nowhere = Expr::Const(Value::array(Vec::new())?);
+                Expr::Call(Function::Pure(Pure::JsonTextAt), vec![json, nowhere])
+            }
+            ty => cast(e, ty, Type::Text),
+        })
+    }
+
+    /// Makes JSON of a value of any type.
+    fn as_json_value(&mut self, e: Typed) -> Result<Expr, SqlError> {
+        let ty = e.ty.unwrap_or(Type::Text);
+        let e = self.convert(e, ty, false)?;
+        Ok(match ty {
+            Type::Json => e,
+            // Only the system tables know the names.
+            Type::Named(_) => {
+                let name = cast(e, ty, Type::Text);
+                Expr::Call(Function::ToJson(Type::Text), vec![name])
+            }
+            ty => Expr::Call(Function::ToJson(ty), vec![e]),
+        })
+    }
+
+    /// Resolves an aggregate function that puts all values together.
+    fn list_of(
+        &mut self,
+        name: AggregateName,
+        call: AggregateCall,
+    ) -> Result<(Aggregate, Option<Type>), SqlError> {
         let mut args = Vec::new();
         for arg in call.args {
             let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = arg else {
                 return Err(no_aggregate(name, &[]));
             };
-            args.push(self.bind(e)?);
+            args.push(self.bind_argument(e, name.name())?);
         }
         let types: Vec<_> = args.iter().map(|e| e.ty).collect();
         let (arg, delimiter, ty) = match (name, &mut args[..]) {
@@ -2202,8 +2601,42 @@ impl<'a> Binder<'a> {
                 let delimiter = self.convert(delimiter.clone(), Type::Text, false)?;
                 (value, Some(delimiter), Type::Text)
             }
+            (AggregateName::JsonAgg(_), [value]) => {
+                let ty = value.ty.unwrap_or(Type::Text);
+                match ty.array() {
+                    Some(array) if ty != Type::Json => {
+                        (self.convert(value.clone(), ty, false)?, None, array)
+                    }
+                    _ if call.distinct => {
+                        return Err(SqlError::unsupported(format!(
+                            "{} with DISTINCT of {ty}",
+                            name.name()
+                        )));
+                    }
+                    _ => (
+                        self.as_json_value(value.clone())?,
+                        None,
+                        array_of(Type::Json)?,
+                    ),
+                }
+            }
+            (AggregateName::JsonObjectAgg(_), [key, value]) if !call.distinct => {
+                let args = vec![
+                    self.as_json_name(key.clone())?,
+                    self.as_json_value(value.clone())?,
+                ];
+                let member = Expr::Call(Function::JsonMember, args);
+                (member, None, array_of(Type::Json)?)
+            }
             _ => return Err(no_aggregate(name, &types)),
         };
+        // The row of a table has no type here. It is JSON at once, but not for who writes it.
+        let is_row = matches!(&arg, Expr::Call(Function::JsonOf(JsonForm::Row), _))
+            && matches!(
+                call.args[0],
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(ast::Expr::Identifier(_)))
+            );
+        let arg_ty = if is_row { Some(Type::TEXTS) } else { types[0] };
         let mut order = Vec::new();
         for o in call.order {
             let (descending, nulls_first) = order_options(o)?;
@@ -2227,7 +2660,7 @@ impl<'a> Binder<'a> {
         }
         let filter = call.filter;
         let filter = filter.map(|e| self.bind_condition(e, "FILTER"));
-        Ok(Aggregate {
+        let aggregate = Aggregate {
             kind: AggregateKind::List,
             arg: Some(arg),
             distinct: call.distinct,
@@ -2237,7 +2670,8 @@ impl<'a> Binder<'a> {
                 filter: filter.transpose()?,
             }),
             ty,
-        })
+        };
+        Ok((aggregate, arg_ty))
     }
 }
 
@@ -2300,6 +2734,13 @@ pub(crate) fn set_function(name: &str) -> Option<SetFunction> {
         "generate_series" => SetFunction::Series,
         "generate_subscripts" => SetFunction::Subscripts,
         "unnest" => SetFunction::Unnest,
+        "json_array_elements" | "jsonb_array_elements" => SetFunction::Json(JsonRows::Items),
+        "json_array_elements_text" | "jsonb_array_elements_text" => {
+            SetFunction::Json(JsonRows::ItemTexts)
+        }
+        "json_object_keys" | "jsonb_object_keys" => SetFunction::Json(JsonRows::Names),
+        "json_each" | "jsonb_each" => SetFunction::Json(JsonRows::EachMember),
+        "json_each_text" | "jsonb_each_text" => SetFunction::Json(JsonRows::EachText),
         "pg_partition_ancestors" => SetFunction::Nothing,
         _ => return None,
     })
@@ -2368,6 +2809,7 @@ fn fold(e: Typed) -> Typed {
         Expr::Arith(_, a, b, _) => {
             matches!((&**a, &**b), (Expr::Const(_), Expr::Const(_)))
         }
+        Expr::Call(Function::Pure(_), args) => args.iter().all(|e| matches!(e, Expr::Const(_))),
         _ => false,
     };
     if literal && let Some(Ok(value)) = e.expr.constant() {
@@ -2381,6 +2823,49 @@ fn fold(e: Typed) -> Typed {
 
 fn type_name(ty: Option<Type>) -> &'static str {
     ty.map_or("unknown", Type::name)
+}
+
+/// Those of a name that take arguments of these types, if they have the most equal types.
+fn best_signatures(
+    all: &'static [Signature],
+    name: &str,
+    args: &[Option<Type>],
+) -> Vec<&'static Signature> {
+    let mut best: Vec<&Signature> = Vec::new();
+    let mut most = 0;
+    for signature in all {
+        let (known, types, ..) = signature;
+        let pairs = || args.iter().zip(*types);
+        let fits =
+            |(own, ty): (&Option<Type>, &Type)| own.is_none_or(|own| converts(own, *ty, false));
+        if *known != name || types.len() != args.len() || !pairs().all(fits) {
+            continue;
+        }
+        let count = pairs().filter(|(own, ty)| **own == Some(**ty)).count();
+        if count > most {
+            best.clear();
+            most = count;
+        }
+        if count == most {
+            best.push(signature);
+        }
+    }
+    // What has no type yet is taken for a text if that is possible.
+    for (index, _) in args.iter().enumerate().filter(|(_, ty)| ty.is_none()) {
+        let takes_text = |(_, types, ..): &&Signature| types[index] == Type::Text;
+        if best.len() > 1 && best.iter().any(takes_text) {
+            best.retain(takes_text);
+        }
+    }
+    best
+}
+
+/// JSON that a function of this name makes, which is a `jsonb` or a `json`.
+fn as_json(json: Expr, function: &str) -> Typed {
+    match function.starts_with("jsonb") || function == "to_jsonb" {
+        true => Typed::new(cast(json, Type::Json, Type::Jsonb), Type::Jsonb),
+        false => Typed::new(json, Type::Json),
+    }
 }
 
 /// Whether a value becomes one of another type without a cast. `assign` is for storing it in a column.
@@ -2398,7 +2883,12 @@ fn converts(from: Type, to: Type, assign: bool) -> bool {
         _ if from == to => true,
         (Some(from), Some(to)) => assign || from < to,
         _ if from.is_moment() && to.is_moment() => assign || wider_moment(from, to) == to,
-        _ if to == Type::Time => assign && from.is_moment() && from != Type::Date,
+        _ if to == Type::Time => {
+            assign && (from == Type::Interval || from.is_moment() && from != Type::Date)
+        }
+        _ if to == Type::Interval => from == Type::Time,
+        (_, _) if from == Type::Jsonb && to == Type::Json => assign,
+        (_, _) if from == Type::Json && to == Type::Jsonb => assign,
         _ if to.is_oid() => from.is_oid() || from.is_integer(),
         _ if from.is_oid() && matches!(to, Type::Int4 | Type::Int8) => assign,
         _ => assign && to == Type::Text,
@@ -2584,6 +3074,12 @@ pub(crate) fn column_type(ty: &DataType) -> Result<(Type, Limit), SqlError> {
         },
         DataType::Bytea => (Type::Bytea, Limit::None),
         DataType::Date => (Type::Date, Limit::None),
+        DataType::JSON => (Type::Json, Limit::None),
+        DataType::JSONB => (Type::Jsonb, Limit::None),
+        DataType::Interval {
+            fields: None,
+            precision,
+        } => (Type::Interval, Limit::of_seconds(*precision)),
         DataType::Array(ast::ArrayElemTypeDef::SquareBracket(element, _)) => {
             let (element, limit) = column_type(element)?;
             if limit != Limit::None {
@@ -2602,7 +3098,7 @@ pub(crate) fn column_type(ty: &DataType) -> Result<(Type, Limit), SqlError> {
         _ => {
             return Err(SqlError::unsupported(format!("type {ty}")).hint(
                 "The types are boolean, smallint, integer, bigint, numeric, real, double precision, \
-                 text, varchar, bytea, uuid, timestamptz, timestamp, date and time.",
+                 text, varchar, bytea, uuid, timestamptz, timestamp, date, time, interval, json and jsonb.",
             ));
         }
     })

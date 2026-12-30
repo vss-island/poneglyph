@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::sql::float::{Double, Real};
+use crate::sql::interval;
 
 /// An output row with the values that it is sorted by. If the output can't be computed, that only
 /// matters if the row is in the result.
@@ -415,6 +416,7 @@ struct Total {
     integer: i128,
     #[serde(with = "numeric")]
     numeric: BigDecimal,
+    interval: interval::Sum,
     float: FloatSum,
     /// The smallest or largest value.
     best: Option<Value>,
@@ -553,6 +555,7 @@ impl Total {
             count: 0,
             integer: 0,
             numeric: BigDecimal::default(),
+            interval: interval::Sum::default(),
             float: FloatSum::EMPTY,
             best: None,
             values: (aggregate.distinct && aggregate.listing.is_none()).then(HashSet::new),
@@ -584,6 +587,9 @@ impl Total {
                 self.numeric = check_numeric(add(std::mem::take(&mut self.numeric), n))?;
             }
             (AggregateKind::Min | AggregateKind::Max, value) => self.keep_best(value),
+            (AggregateKind::Sum | AggregateKind::Avg, Value::Interval(span)) => {
+                self.interval.add(span)
+            }
             (AggregateKind::Sum | AggregateKind::Avg, Value::Real(n)) => {
                 self.float.add(n.0.into());
             }
@@ -664,6 +670,7 @@ impl Total {
         }
         self.count += other.count;
         self.integer += other.integer;
+        self.interval.merge(other.interval);
         self.float.merge(other.float);
         self.numeric = check_numeric(add(std::mem::take(&mut self.numeric), other.numeric))?;
         if let Some(value) = other.best {
@@ -687,6 +694,10 @@ impl Total {
             AggregateKind::Sum | AggregateKind::Avg if aggregate.ty.is_float() => {
                 let count = (self.kind == AggregateKind::Avg).then_some(self.count);
                 self.float.total(count, aggregate.ty)?
+            }
+            AggregateKind::Sum | AggregateKind::Avg if aggregate.ty == Type::Interval => {
+                let count = (self.kind == AggregateKind::Avg).then_some(self.count);
+                self.interval.result(count)?
             }
             AggregateKind::Sum => Value::Numeric(self.numeric),
             AggregateKind::Avg => Value::Numeric(divide(&self.numeric, &self.count.into())),

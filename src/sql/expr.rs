@@ -13,6 +13,7 @@ use super::encoding;
 use super::error::{SqlError, code};
 use super::float::{Double, Real};
 use super::functions::Pure;
+use super::json;
 use super::pattern;
 use super::plan::{check_setting, no_setting, setting};
 use super::select::subquery::{Answer, Answers, ValueSet};
@@ -120,6 +121,22 @@ impl CompareOp {
     }
 }
 
+/// How JSON is put together. Postgres has other spaces in each of these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum JsonForm {
+    Array,
+    ArrayWithoutNulls,
+    /// An array of objects or arrays, on lines of their own.
+    Rows,
+    /// Of names and values.
+    Object,
+    ObjectWithoutNulls,
+    /// A row of a table, also of names and values.
+    Row,
+    /// Of what [`Function::JsonMember`] makes.
+    Members,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Function {
     /// The start of the transaction. [`Expr::fill`] replaces it.
@@ -156,6 +173,8 @@ pub(crate) enum Function {
     Random,
     /// The time when it is computed.
     Clock,
+    /// The time when the statement began. If a statement has it twice, they can differ by some microseconds.
+    StatementNow,
     ByteLength,
     /// Bytes as text, and back.
     Encode,
@@ -165,7 +184,15 @@ pub(crate) enum Function {
     /// `set_config`. Like `SET`, it only takes values that change nothing.
     SetSetting,
     /// `json_build_object`, whose result is a text here.
-    JsonObject,
+    JsonOf(JsonForm),
+    /// The same for the values of an array.
+    JsonOfList(JsonForm),
+    /// A name and a value, for [`JsonForm::Members`].
+    JsonMember,
+    /// The same for an array with items of this type, which becomes one of JSON.
+    ToJsons(Type),
+    /// `to_json`: the JSON for a value of this type.
+    ToJson(Type),
     /// The item of an array with this number.
     Item,
     /// How many items an array has. `cardinality`
@@ -340,6 +367,15 @@ impl Expr {
         columns.into_inner()
     }
 
+    /// Gives all rows of a statement the same `statement_timestamp()`, if they fill in their expressions one by one.
+    pub fn fill_statement_time(&mut self, time: &Value) {
+        self.visit(&mut |e| {
+            if let Self::Call(Function::StatementNow, _) = e {
+                *e = Self::Const(time.clone());
+            }
+        });
+    }
+
     /// Puts in the parameters and the time of the statement.
     pub fn fill(&mut self, params: &[Value], now: &Value) {
         self.fill_with(params, now, None);
@@ -355,6 +391,10 @@ impl Expr {
         self.visit(&mut |e| match e {
             Self::Param(index) => *e = Self::Const(params[*index].clone()),
             Self::Call(Function::Now, _) => *e = Self::Const(now.clone()),
+            Self::Call(Function::StatementNow, _) => {
+                let time = chrono::Utc::now().timestamp_micros();
+                *e = Self::Const(Value::Timestamptz(time));
+            }
             Self::Catalog(function, _, known) => {
                 if let Some(know) = know {
                     *known = know(*function);
@@ -505,7 +545,8 @@ impl Expr {
                             | Function::UuidV4
                             | Function::UuidV7Beside
                             | Function::Random
-                            | Function::Clock,
+                            | Function::Clock
+                            | Function::StatementNow,
                         _
                     )
             );
@@ -819,47 +860,59 @@ pub(crate) fn divide(a: &BigDecimal, b: &BigDecimal) -> BigDecimal {
     BigDecimal::new(quotient, scale + 1).with_scale_round(scale, RoundingMode::HalfUp)
 }
 
-/// Names and values take turns in `parts`.
-fn json_object(parts: &[Value]) -> Result<Value, SqlError> {
-    let mut text = String::new();
-    for part in parts.chunks(2) {
-        let [Value::Text(name), value] = part else {
-            let message = "null value not allowed for object key";
-            return Err(SqlError::new(code::NULL_NOT_ALLOWED, message));
-        };
-        text += if text.is_empty() { "{" } else { ", " };
-        text += &format!("{} : ", json_text(name));
-        text += &match value {
-            Value::Null => "null".into(),
-            Value::Bool(b) => b.to_string(),
-            Value::Text(value) => json_text(value),
-            Value::Real(n) if !n.0.is_finite() => json_text(&n.to_string()),
-            Value::Double(n) if !n.0.is_finite() => json_text(&n.to_string()),
-            value => value.to_string(),
-        };
-        check_text_len(text.len())?;
-    }
-    Ok(Value::Text(match text.is_empty() {
-        true => "{}".into(),
-        false => text + "}",
-    }))
-}
-
-fn json_text(text: &str) -> String {
-    let mut json = String::from("\"");
-    for c in text.chars() {
-        match c {
-            '"' | '\\' => json.extend(['\\', c]),
-            '\n' => json += "\\n",
-            '\r' => json += "\\r",
-            '\t' => json += "\\t",
-            '\u{8}' => json += "\\b",
-            '\u{c}' => json += "\\f",
-            c if c < ' ' => json += &format!("\\u{:04x}", c as u32),
-            c => json.push(c),
+/// Puts JSON together that is there as text already. A null in `parts` is one in the JSON.
+fn json_of_parts(form: JsonForm, parts: &[Value]) -> Result<Value, SqlError> {
+    let (start, between, end) = match form {
+        JsonForm::Array | JsonForm::ArrayWithoutNulls => ("[", ", ", "]"),
+        JsonForm::Rows => ("[", ", \n ", "]"),
+        JsonForm::Members => ("{ ", ", ", " }"),
+        JsonForm::Object | JsonForm::ObjectWithoutNulls => ("{", ", ", "}"),
+        JsonForm::Row => ("{", ",", "}"),
+    };
+    let mut text = String::from(start);
+    let mut add = |index: usize, part: &str| {
+        if index > 0 {
+            text += match form {
+                JsonForm::Rows if part == "null" => ", ",
+                _ => between,
+            };
+        }
+        text += part;
+        check_text_len(text.len())
+    };
+    let json = |value: &Value| match value {
+        Value::Null => "null".into(),
+        value => value.to_string(),
+    };
+    match form {
+        JsonForm::Array | JsonForm::ArrayWithoutNulls | JsonForm::Rows | JsonForm::Members => {
+            let is_kept = |part: &&Value| form != JsonForm::ArrayWithoutNulls || !part.is_null();
+            for (index, part) in parts.iter().filter(is_kept).enumerate() {
+                add(index, &json(part))?;
+            }
+        }
+        // Names and values take turns.
+        JsonForm::Object | JsonForm::ObjectWithoutNulls | JsonForm::Row => {
+            let colon = if form == JsonForm::Row { ":" } else { " : " };
+            let mut index = 0;
+            for part in parts.chunks(2) {
+                let [Value::Text(name), value] = part else {
+                    let message = "null value not allowed for object key";
+                    return Err(SqlError::new(code::NULL_NOT_ALLOWED, message));
+                };
+                if form == JsonForm::ObjectWithoutNulls && value.is_null() {
+                    continue;
+                }
+                let member = format!("{}{colon}{}", json::quoted(name), json(value));
+                add(index, &member)?;
+                index += 1;
+            }
         }
     }
-    json + "\""
+    text += end;
+    check_text_len(text.len())?;
+    json::check_depth(&text)?;
+    Ok(Value::Text(text))
 }
 
 fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
@@ -871,7 +924,19 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
         (Function::ArrayToText, [_, _, Value::Null]) => {
             args.pop();
         }
-        (Function::JsonObject, parts) => return json_object(parts),
+        (Function::JsonOf(form), parts) => return json_of_parts(form, parts),
+        (Function::JsonOfList(form), [Value::Array(parts)]) => return json_of_parts(form, parts),
+        (Function::JsonMember, [name, value]) => {
+            let Value::Text(name) = name else {
+                let message = "null value not allowed for object key";
+                return Err(SqlError::new(code::NULL_NOT_ALLOWED, message));
+            };
+            let value = match value {
+                Value::Null => "null".into(),
+                value => value.to_string(),
+            };
+            return Ok(Value::Text(format!("{} : {value}", json::quoted(name))));
+        }
         (Function::ConcatAll, [Value::Null, ..]) => return Ok(Value::Null),
         (Function::ConcatAll, [Value::Text(between), parts @ ..]) => {
             let mut text = String::new();
@@ -919,6 +984,21 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
             Value::Uuid(Uuid::from_u128(id))
         }
         (Function::Pure(function), args) => function.call(args)?,
+        (Function::ToJsons(ty), [Value::Array(items)]) => {
+            let items = items.iter().map(|item| match item {
+                Value::Null => Value::Null,
+                item => Value::Text(json::of_value(item, ty)),
+            });
+            Value::array(items.collect())?
+        }
+        (Function::ToJson(ty), [value]) => {
+            let json = json::of_value(value, ty);
+            check_text_len(json.len())?;
+            if let Value::Array(_) = value {
+                json::check_depth(&json)?;
+            }
+            Value::Text(json)
+        }
         (Function::Random, _) => {
             let mut bytes = [0; 8];
             getrandom::fill(&mut bytes).expect("the system has random numbers");
@@ -927,7 +1007,9 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
                 (u64::from_le_bytes(bytes) >> 11) as f64 / (1_u64 << 53) as f64,
             ))
         }
-        (Function::Clock, _) => Value::Timestamptz(chrono::Utc::now().timestamp_micros()),
+        (Function::Clock | Function::StatementNow, _) => {
+            Value::Timestamptz(chrono::Utc::now().timestamp_micros())
+        }
         (Function::Abs(ty), [Value::Int(n)]) => {
             let n = n.checked_abs();
             integer(n.ok_or_else(|| super::value::out_of_range(ty))?, ty)?

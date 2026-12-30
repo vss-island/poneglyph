@@ -119,6 +119,32 @@ const BYTEA: &[&str] = &[
     "\\x", "\\x00", "\\x0000", "\\x00ff", "\\x01", "\\x61", "\\xff",
 ];
 
+const INTERVAL: &[&str] = &[
+    "-1 days",
+    "-00:00:00.000001",
+    "00:00:00",
+    "04:05:06.7",
+    "1 day",
+    "1 mon -1 days",
+    "1 mon",
+    "1 year 2 mons 3 days",
+];
+
+const JSONB: &[&str] = &[
+    "[]",
+    "null",
+    r#""""#,
+    r#""a\"b""#,
+    "0",
+    "1.50",
+    "false",
+    "true",
+    r#"[1, "a"]"#,
+    "{}",
+    r#"{"a": 1}"#,
+    r#"{"b": null, "aa": [{}]}"#,
+];
+
 const TYPES: &[(&str, &[&str])] = &[
     ("boolean", &["false", "true"]),
     ("smallint", INT2),
@@ -134,6 +160,8 @@ const TYPES: &[(&str, &[&str])] = &[
     ("timestamp", TIMESTAMP),
     ("time", TIME),
     ("bytea", BYTEA),
+    ("interval", INTERVAL),
+    ("jsonb", JSONB),
 ];
 
 fn numbers() -> impl Iterator<Item = &'static (&'static str, &'static [&'static str])> {
@@ -688,8 +716,7 @@ fn aggregates() -> Group {
         }
         if number {
             calls.extend(["sum(v)", "avg(v)"]);
-        // Postgres makes an interval of the sum of times.
-        } else if index % 2 == 0 && *ty != "time" {
+        } else if index % 2 == 0 {
             statements.push(format!("SELECT sum(v) FROM {table}"));
         }
         let calls = calls.join(", ");
