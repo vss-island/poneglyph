@@ -323,6 +323,34 @@ async fn a_table_changes_during_a_copy() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_savepoint_undoes_a_copy() {
+    let server = Server::start(2);
+    let client = &server.connect().await;
+    client.batch_execute(TABLES).await.unwrap();
+    client
+        .batch_execute("BEGIN; INSERT INTO one VALUES ('before'); SAVEPOINT s")
+        .await
+        .unwrap();
+    // Several parts have been inserted when it fails, and the same rows come again afterwards.
+    let rows: String = (0..2_500).map(|i| format!("{i}\n")).collect();
+    let copy = "COPY one FROM STDIN";
+    for bad in ["\\0\n", "7\n", "a\tb\n"] {
+        let data = format!("{rows}{bad}");
+        copy_in(client, copy, data.as_bytes(), 1_000)
+            .await
+            .unwrap_err();
+        client.batch_execute("ROLLBACK TO s").await.unwrap();
+        let count = simple(client, "SELECT count(*) FROM one").await.unwrap();
+        assert_eq!(count.0, [["1"]]);
+    }
+    let count = copy_in(client, copy, rows.as_bytes(), 1_000).await.unwrap();
+    assert_eq!(count, 2_500);
+    client.batch_execute("RELEASE s; COMMIT").await.unwrap();
+    let count = simple(client, "SELECT count(*) FROM one").await.unwrap();
+    assert_eq!(count.0, [["2501"]]);
+}
+
 /// A client that sends messages as it likes.
 struct Raw(TcpStream);
 

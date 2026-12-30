@@ -40,7 +40,7 @@ pub(super) struct Followed {
 }
 
 /// What has happened to rows that others may refer to.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Events {
     pub has_deleted: bool,
     pub has_moved: bool,

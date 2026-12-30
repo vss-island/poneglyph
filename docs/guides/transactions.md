@@ -151,10 +151,11 @@ SELECT note FROM payments ORDER BY note;
 
 - While there is a savepoint, each `INSERT` and `UPDATE` looks at once whether a key or a `UNIQUE` value is taken, and whether the row
   that a `REFERENCES` asks for is there. The `COMMIT` checks it again, because others can be faster.
-- That is one more read per statement. Each savepoint also makes a list of all rows that the transaction has written so far, and
-  together these can have about 70,000 to 100,000 rows. `RELEASE` those that aren't needed any more.
-- So a savepoint for each row gets slow in a long transaction: 1,000 rows take well under a second more, but 10,000 rows take about
-  half a minute. `COMMIT` now and then, or use `ON CONFLICT` instead.
+- That is one more read per statement. The savepoint itself costs little, however long the transaction is: 10,000 rows took 1.7
+  seconds with a savepoint for each and 0.5 without, and 1.4 and 0.6 in Postgres.
+- As long as there is a savepoint, the transaction keeps in memory what each row was that it has changed since. A row that
+  changes many times after the same savepoint is kept once. After about 100,000 rows there can be no more savepoints. `RELEASE`
+  those that aren't needed any more: with the last one, all of that is forgotten.
 
 ## What a transaction sees
 

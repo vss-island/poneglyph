@@ -39,7 +39,7 @@ pub(super) struct Copy {
 }
 
 /// What a transaction has set for [`COPY_IN_PARTS`].
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct InParts {
     now: bool,
     /// After the commit. `SET LOCAL` doesn't change this.
