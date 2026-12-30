@@ -1,0 +1,521 @@
+# DECLARE, FETCH, MOVE and CLOSE.
+statement ok
+CREATE TABLE c (id integer PRIMARY KEY, t text)
+
+statement ok
+INSERT INTO c SELECT i, 't' || i FROM generate_series(1, 7) i
+
+statement error (25P01)
+DECLARE a CURSOR FOR SELECT * FROM c
+
+statement error (34000)
+FETCH a
+
+statement ok
+BEGIN
+
+statement ok
+DECLARE a CURSOR FOR SELECT * FROM c ORDER BY id
+
+query ?
+FETCH a
+----
+1 t1
+
+query ?
+FETCH NEXT FROM a
+----
+2 t2
+
+query ?
+FETCH 2 IN a
+----
+3 t3
+4 t4
+
+query ?
+FETCH 0 FROM a
+----
+4 t4
+
+query ?
+FETCH FORWARD FROM a
+----
+5 t5
+
+query ?
+FETCH FORWARD 5 a
+----
+6 t6
+7 t7
+
+query ?
+FETCH NEXT FROM a
+----
+
+query ?
+FETCH FORWARD 0 FROM a
+----
+
+query ?
+FETCH PRIOR FROM a
+----
+7 t7
+
+query ?
+FETCH BACKWARD 2 FROM a
+----
+6 t6
+5 t5
+
+query ?
+FETCH -1 FROM a
+----
+4 t4
+
+query ?
+FETCH BACKWARD -2 FROM a
+----
+5 t5
+6 t6
+
+query ?
+FETCH FORWARD -3 FROM a
+----
+5 t5
+4 t4
+3 t3
+
+query ?
+FETCH RELATIVE 2 FROM a
+----
+5 t5
+
+query ?
+FETCH RELATIVE 0 FROM a
+----
+5 t5
+
+query ?
+FETCH RELATIVE -1 FROM a
+----
+4 t4
+
+query ?
+FETCH RELATIVE 100 FROM a
+----
+
+query ?
+FETCH RELATIVE -1 FROM a
+----
+7 t7
+
+query ?
+FETCH ABSOLUTE 3 FROM a
+----
+3 t3
+
+query ?
+FETCH ABSOLUTE -3 FROM a
+----
+5 t5
+
+query ?
+FETCH ABSOLUTE 0 FROM a
+----
+
+query ?
+FETCH FORWARD 0 FROM a
+----
+
+query ?
+FETCH ABSOLUTE -100 FROM a
+----
+
+query ?
+FETCH NEXT a
+----
+1 t1
+
+query ?
+FETCH LAST a
+----
+7 t7
+
+query ?
+FETCH FIRST IN a
+----
+1 t1
+
+query ?
+FETCH FORWARD 6 IN a
+----
+2 t2
+3 t3
+4 t4
+5 t5
+6 t6
+7 t7
+
+query ?
+FETCH BACKWARD FROM a
+----
+6 t6
+
+query ?
+FETCH BACKWARD ALL FROM a
+----
+5 t5
+4 t4
+3 t3
+2 t2
+1 t1
+
+query ?
+FETCH ALL FROM a
+----
+1 t1
+2 t2
+3 t3
+4 t4
+5 t5
+6 t6
+7 t7
+
+query ?
+FETCH FORWARD ALL FROM a
+----
+
+query ?
+FETCH PRIOR FROM a
+----
+7 t7
+
+statement count 6
+MOVE BACKWARD ALL IN a
+
+statement count 3
+MOVE 3 a
+
+statement count 1
+MOVE FORWARD 0 a
+
+statement count 1
+MOVE a
+
+query ?
+FETCH +1 FROM a
+----
+5 t5
+
+statement count 1
+MOVE LAST FROM a
+
+statement count 0
+MOVE NEXT FROM a
+
+query ?
+FETCH BACKWARD 1 FROM a
+----
+7 t7
+
+# It doesn't see what comes later, not even from its own transaction.
+statement ok
+UPDATE c SET t = 'new' WHERE id = 1
+
+query ?
+FETCH FIRST FROM a
+----
+1 t1
+
+statement ok
+SAVEPOINT s
+
+statement error (42P03)
+DECLARE a CURSOR FOR SELECT 1
+
+statement ok
+ROLLBACK TO s
+
+# A savepoint doesn't bring back where a cursor was.
+query ?
+FETCH 2 FROM a
+----
+2 t2
+3 t3
+
+statement ok
+DECLARE "In B" NO SCROLL CURSOR WITHOUT HOLD FOR SELECT id FROM c ORDER BY id DESC
+
+query ?
+FETCH 2 FROM "In B"
+----
+7
+6
+
+statement ok
+ROLLBACK TO s
+
+query ?
+FETCH a
+----
+4 t4
+
+statement error (34000)
+FETCH "In B"
+
+statement ok
+ROLLBACK TO s
+
+statement ok
+CLOSE a
+
+statement error (34000)
+CLOSE a
+
+statement ok
+ROLLBACK
+
+statement error (34000)
+FETCH a
+
+# One that only goes forward.
+statement ok
+BEGIN
+
+statement ok
+DECLARE b ASENSITIVE NO SCROLL CURSOR FOR SELECT id FROM c ORDER BY id DESC
+
+query ?
+FETCH 2 FROM b
+----
+7
+6
+
+query ?
+FETCH ABSOLUTE 4 FROM b
+----
+4
+
+statement count 1
+MOVE 0 FROM b
+
+query ?
+FETCH RELATIVE 1 FROM b
+----
+3
+
+statement ok
+SAVEPOINT s
+
+statement error (55000)
+FETCH BACKWARD FROM b
+
+statement ok
+ROLLBACK TO s
+
+statement error (55000)
+FETCH 0 FROM b
+
+statement ok
+ROLLBACK TO s
+
+statement error (55000)
+FETCH FIRST FROM b
+
+statement ok
+ROLLBACK TO s
+
+statement error (55000)
+FETCH ABSOLUTE 5 FROM b
+
+statement ok
+ROLLBACK TO s
+
+statement error (55000)
+MOVE LAST FROM b
+
+statement ok
+ROLLBACK TO s
+
+statement ok
+COMMIT
+
+statement error (34000)
+FETCH b
+
+# WITH HOLD stays until somebody closes it, but not if the transaction has failed.
+statement ok
+DECLARE h CURSOR WITH HOLD FOR SELECT id, t FROM c WHERE id > 3 ORDER BY id
+
+query ?
+FETCH 2 FROM h
+----
+4 t4
+5 t5
+
+statement ok
+BEGIN
+
+statement ok
+DECLARE h2 SCROLL CURSOR WITH HOLD FOR VALUES (1, 'x'), (2, NULL)
+
+statement ok
+DECLARE gone CURSOR FOR SELECT 1
+
+query ?
+FETCH h2
+----
+1 x
+
+query ?
+FETCH h
+----
+6 t6
+
+statement ok
+COMMIT
+
+query ?
+FETCH ALL FROM h2
+----
+2 NULL
+
+query ?
+FETCH ALL FROM h
+----
+7 t7
+
+statement error (34000)
+FETCH gone
+
+statement ok
+BEGIN
+
+statement ok
+DECLARE h3 CURSOR WITH HOLD FOR SELECT 1
+
+statement ok
+CLOSE h2
+
+statement ok
+ROLLBACK
+
+statement error (34000)
+FETCH h2
+
+statement error (34000)
+FETCH h3
+
+query ?
+FETCH FIRST FROM h
+----
+4 t4
+
+statement ok
+CLOSE ALL
+
+statement error (34000)
+FETCH h
+
+# Without rows, with other queries, and what isn't possible.
+statement ok
+BEGIN
+
+statement ok
+DECLARE e CURSOR FOR SELECT id FROM c WHERE id > 100
+
+query ?
+FETCH ALL FROM e
+----
+
+query ?
+FETCH PRIOR FROM e
+----
+
+query ?
+FETCH LAST FROM e
+----
+
+statement ok
+DECLARE w CURSOR FOR WITH x AS (SELECT count(*) AS n FROM c) SELECT n, sum(id) FROM x, c GROUP BY n
+
+query ?
+FETCH 5 w
+----
+7 28
+
+statement ok
+DECLARE u CURSOR FOR SELECT id FROM c WHERE id < 3 ORDER BY id FOR UPDATE
+
+query ?
+FETCH ALL u
+----
+1
+2
+
+statement ok
+ROLLBACK
+
+statement error (0A000)
+DECLARE u CURSOR WITH HOLD FOR SELECT id FROM c FOR UPDATE
+
+statement error (0A000)
+DECLARE u CURSOR WITH HOLD FOR WITH x AS (DELETE FROM c RETURNING id) SELECT * FROM x
+
+statement error (42P01)
+DECLARE u CURSOR WITH HOLD FOR SELECT * FROM nowhere
+
+statement error (42601)
+FETCH MANY FROM u
+
+statement error (42601)
+FETCH 1.5 FROM u
+
+statement error (42601)
+FETCH
+
+statement error (42601)
+FETCH ALL FROM u INTO x
+
+statement ok
+DECLARE once NO SCROLL CURSOR WITH HOLD FOR SELECT id FROM c ORDER BY id
+
+statement count 0
+MOVE BACKWARD ALL FROM once
+
+statement count 7
+MOVE ALL FROM once
+
+query I
+FETCH ABSOLUTE 100 FROM once
+----
+
+statement error (55000)
+FETCH ABSOLUTE 8 FROM once
+
+statement error (55000)
+MOVE BACKWARD ALL FROM once
+
+statement ok
+CLOSE once
+
+# It would have to go back even where there is no row.
+statement ok
+BEGIN
+
+statement ok
+DECLARE forward NO SCROLL CURSOR FOR SELECT 1
+
+query ?
+FETCH FORWARD 0 FROM forward
+----
+
+statement ok
+MOVE BACKWARD 0 FROM forward
+
+statement error (55000)
+FETCH BACKWARD 0 FROM forward
+
+statement ok
+ROLLBACK

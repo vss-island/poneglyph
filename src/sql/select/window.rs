@@ -469,6 +469,10 @@ impl<'a> Reach<'a> {
             (Value::Numeric(from), Value::Numeric(by)) => {
                 ReachBound::Numeric(if is_less { from - by } else { from + by })
             }
+            // It stays where it is.
+            (from, Value::Interval(_)) if from.infinite().is_some() => {
+                ReachBound::Int(moment_micros(from).into())
+            }
             (from, Value::Interval(by)) => {
                 let from = moment_micros(from);
                 let by = if is_less { by.negated() } else { Some(*by) };
@@ -509,6 +513,8 @@ impl<'a> Reach<'a> {
 fn moment_micros(value: &Value) -> i64 {
     match value {
         Value::Timestamp(t) | Value::Timestamptz(t) => *t,
+        Value::Date(i32::MAX) => i64::MAX,
+        Value::Date(i32::MIN) => i64::MIN,
         Value::Date(day) => i64::from(*day) * MICROS_PER_DAY,
         other => unreachable!("{other:?} is not a moment"),
     }

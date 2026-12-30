@@ -78,7 +78,7 @@ fn a_connection_runs_scripts_and_statements() {
     assert_eq!(code(a.query(zero, &["a\0b".into()])), "22P02");
     let time = "SELECT 1 WHERE $1 < now()";
     assert_eq!(
-        code(a.query(time, &[Value::Timestamptz(i64::MAX)])),
+        code(a.query(time, &[Value::Timestamptz(i64::MAX - 1)])),
         "22008"
     );
     // A parameter is never SQL.

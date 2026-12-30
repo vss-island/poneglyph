@@ -217,6 +217,27 @@ Each also exists with `ALL`. All of their queries read at the same instant, but 
 transaction has changed or deleted a row that it returned. `FOR SHARE` does the same.
 [Transactions and retries](../guides/transactions.md#read-then-decide) says when you need it.
 
+## Cursors
+
+A cursor gives your application the rows of a query in parts:
+
+```sql
+BEGIN;
+DECLARE entries_cursor CURSOR FOR SELECT * FROM entries ORDER BY id;
+FETCH 100 FROM entries_cursor;
+FETCH 100 FROM entries_cursor;
+CLOSE entries_cursor;
+COMMIT;
+```
+
+Drivers do this for you: a cursor with a name in psycopg, or `iterator()` in Django.
+
+- The `DECLARE` runs the whole query, and the server keeps the rows in memory until the cursor is closed. So it saves memory in your application, but
+  not on the server. For very large tables, ask for [one page after another](#page-through-results) instead.
+- `FETCH` and `MOVE` can also go back, to a row with a number, or to the last one. With `NO SCROLL`, they only go forward.
+- A cursor is closed when its transaction ends. `WITH HOLD` keeps it until `CLOSE` or the end of the connection.
+- `BINARY` and `WHERE CURRENT OF` aren't supported.
+
 ## System tables
 
 `pg_class`, `pg_attribute`, `pg_constraint` and others show the tables like in Postgres, so `\d` and most other commands of `psql` for looking

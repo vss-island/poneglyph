@@ -432,6 +432,30 @@ impl From<&str> for Value {
 }
 
 impl Value {
+    /// `infinity` as a day or moment, which is later than all others, or `-infinity`. They have the largest and the
+    /// smallest number, as in Postgres.
+    pub(crate) fn infinity(ty: Type, is_later: bool) -> Self {
+        let micros = if is_later { i64::MAX } else { i64::MIN };
+        match ty {
+            Type::Date => Self::Date(if is_later { i32::MAX } else { i32::MIN }),
+            Type::Timestamp => Self::Timestamp(micros),
+            _ => Self::Timestamptz(micros),
+        }
+    }
+
+    /// Whether this is `infinity`, or with `Some(false)` `-infinity`.
+    pub(crate) fn infinite(&self) -> Option<bool> {
+        match self {
+            Self::Date(i32::MAX) | Self::Timestamp(i64::MAX) | Self::Timestamptz(i64::MAX) => {
+                Some(true)
+            }
+            Self::Date(i32::MIN) | Self::Timestamp(i64::MIN) | Self::Timestamptz(i64::MIN) => {
+                Some(false)
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_null(&self) -> bool {
         *self == Self::Null
     }
@@ -557,6 +581,11 @@ impl Value {
             Type::Bytea => Self::Bytea(parse_bytea(text)?),
             Type::Interval => Self::Interval(Interval::parse(text, None)?),
             Type::Enum(ty) => ty.parse(text)?,
+            Type::Timestamptz | Type::Timestamp | Type::Date
+                if infinity_named(trimmed).is_some() =>
+            {
+                Self::infinity(ty, infinity_named(trimmed) == Some(true))
+            }
             Type::Timestamptz | Type::Timestamp | Type::Date | Type::Time => {
                 let parsed = match ty {
                     Type::Date => parse_date(trimmed).map(Self::Date),
@@ -644,6 +673,18 @@ impl Value {
                 let from = from.element().expect("it is an array");
                 let items = items.iter().map(|item| item.clone().cast(from, to.ty()));
                 Self::array(items.collect::<Result<_, _>>()?)?
+            }
+            (value @ (Self::Date(_) | Self::Timestamp(_) | Self::Timestamptz(_)), to)
+                if to != Type::Text && value.infinite().is_some() =>
+            {
+                let is_later = value.infinite() == Some(true);
+                match to {
+                    Type::Date | Type::Timestamp | Type::Timestamptz => {
+                        Self::infinity(to, is_later)
+                    }
+                    Type::Time => Self::Null,
+                    to => value.cast(from, Type::Text)?.cast(Type::Text, to)?,
+                }
             }
             // Days are those of UTC, like everything that shows a time.
             (Self::Date(day), Type::Timestamptz) => {
@@ -740,6 +781,11 @@ impl Value {
                 _ => out.extend(text.as_bytes()),
             },
             Self::Uuid(id) => out.extend(id.as_bytes()),
+            // Those have the same numbers there.
+            Self::Timestamptz(t) | Self::Timestamp(t) if self.infinite().is_some() => {
+                out.extend(t.to_be_bytes());
+            }
+            Self::Date(day) if self.infinite().is_some() => out.extend(day.to_be_bytes()),
             Self::Timestamptz(t) => out.extend((t - POSTGRES_EPOCH).to_be_bytes()),
             Self::Date(day) => out.extend((day - POSTGRES_EPOCH_DAY).to_be_bytes()),
             Self::Real(n) => out.extend(n.0.to_be_bytes()),
@@ -821,6 +867,11 @@ impl Value {
                 Err(_) => None,
             },
             Type::Uuid => Uuid::from_slice(bytes).ok().map(Self::Uuid),
+            Type::Timestamptz | Type::Timestamp | Type::Date
+                if infinity_of_bytes(bytes, ty).is_some() =>
+            {
+                infinity_of_bytes(bytes, ty).map(|is_later| Self::infinity(ty, is_later))
+            }
             Type::Timestamptz | Type::Timestamp => bytes
                 .try_into()
                 .ok()
@@ -1132,6 +1183,8 @@ impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Null => Ok(()),
+            _ if self.infinite() == Some(true) => f.write_str("infinity"),
+            _ if self.infinite() == Some(false) => f.write_str("-infinity"),
             Self::Bool(b) => f.write_str(if *b { "t" } else { "f" }),
             Self::Int(n) => n.fmt(f),
             Self::Numeric(n) => f.write_str(&n.to_plain_string()),
@@ -1551,6 +1604,24 @@ fn parse_numeric(text: &str) -> Option<Result<BigDecimal, SqlError>> {
         return Some(Err(out_of_range(Type::Numeric)));
     }
     Some(check_numeric(text.parse().ok()?))
+}
+
+/// The same for the binary form of a day or moment.
+fn infinity_of_bytes(bytes: &[u8], ty: Type) -> Option<bool> {
+    let len = if ty == Type::Date { 4 } else { 8 };
+    let (first, rest) = bytes.split_first()?;
+    match (bytes.len() == len, first) {
+        (true, 0x7f) if rest.iter().all(|b| *b == 0xff) => Some(true),
+        (true, 0x80) if rest.iter().all(|b| *b == 0) => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether a text is `infinity`, or with `Some(false)` `-infinity`.
+fn infinity_named(text: &str) -> Option<bool> {
+    let name = text.strip_prefix(['+', '-']).unwrap_or(text).trim_start();
+    name.eq_ignore_ascii_case("infinity")
+        .then(|| !text.starts_with('-'))
 }
 
 /// Reads a date as days since the Unix epoch. A time after it must be right, but doesn't count, and
@@ -2089,7 +2160,8 @@ mod tests {
             ("99999999999-01-01", Type::Date, code::DATETIME_OUT_OF_RANGE),
             ("2026-01-02-03", Type::Date, code::INVALID_DATETIME),
             ("+2026-01-02", Type::Date, code::INVALID_DATETIME),
-            ("infinity", Type::Date, code::INVALID_DATETIME),
+            ("inf", Type::Date, code::INVALID_DATETIME),
+            ("infinity", Type::Time, code::INVALID_DATETIME),
         ] {
             assert_eq!(Value::parse(text, ty).unwrap_err().code, code, "{text}");
         }
@@ -2099,8 +2171,19 @@ mod tests {
                 assert!(Value::from_binary(&[1, 2, 3], ty).is_err());
             }
         }
-        // The first two mean infinity to Postgres, and the last one is in the year before 1.
-        for day in [i32::MIN, i32::MAX, -730_120] {
+        for ty in [Type::Date, Type::Timestamp, Type::Timestamptz] {
+            for is_later in [true, false] {
+                let infinity = Value::infinity(ty, is_later);
+                let mut bytes = Vec::new();
+                infinity.to_binary(ty, &mut bytes);
+                assert_eq!(Value::from_binary(&bytes, ty).unwrap(), infinity);
+                assert_eq!(bytes[0], if is_later { 0x7f } else { 0x80 });
+                assert!(bytes[1..].iter().all(|b| *b == bytes[1]));
+                assert_eq!(Value::parse(&infinity.to_string(), ty).unwrap(), infinity);
+            }
+        }
+        // Those next to infinity, and one in the year before 1.
+        for day in [i32::MIN + 1, i32::MAX - 1, -730_120] {
             assert!(
                 Value::from_binary(&day.to_be_bytes(), Type::Date).is_err(),
                 "{day}"

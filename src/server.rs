@@ -20,12 +20,14 @@ use pgwire::api::auth::{
 };
 use pgwire::api::cancel::CancelHandler;
 use pgwire::api::copy::send_copy_in_response;
-use pgwire::api::portal::{Format, Portal};
+use pgwire::api::portal::{Format, Portal, PortalExecutionState};
 use pgwire::api::query::{
-    ExtendedQueryHandler, SimpleQueryHandler, send_execution_response, send_query_response,
-    send_ready_for_query,
+    ExtendedQueryHandler, SimpleQueryHandler, send_describe_response, send_execution_response,
+    send_query_response, send_ready_for_query,
 };
-use pgwire::api::results::{CopyResponse, FieldFormat, FieldInfo, QueryResponse, Response, Tag};
+use pgwire::api::results::{
+    CopyResponse, DescribePortalResponse, FieldFormat, FieldInfo, QueryResponse, Response, Tag,
+};
 use pgwire::api::stmt::{QueryParser, StoredStatement};
 use pgwire::api::store::{Entry, PortalStore};
 use pgwire::api::{
@@ -37,7 +39,8 @@ use pgwire::messages::cancel::CancelRequest;
 use pgwire::messages::copy::{CopyData, CopyDone, CopyOutResponse};
 use pgwire::messages::data::DataRow;
 use pgwire::messages::extendedquery::{
-    Bind, BindComplete, Describe, Execute, Parse, ParseComplete,
+    Bind, BindComplete, Close, CloseComplete, Describe, Execute, Parse, ParseComplete,
+    TARGET_TYPE_BYTE_PORTAL, TARGET_TYPE_BYTE_STATEMENT,
 };
 use pgwire::messages::response::{EmptyQueryResponse, TransactionStatus};
 use pgwire::messages::simplequery::Query;
@@ -665,7 +668,7 @@ impl ExtendedQueryHandler for Connection {
         Arc::new(self.clone())
     }
 
-    // The next four do the same as the library's own. But that sends each of these answers in a packet
+    // The next five do the same as the library's own. But that sends each of these answers in a packet
     // of its own, and here they wait for `Sync` or `Flush`.
 
     async fn on_execute<C>(&self, client: &mut C, message: Execute) -> PgWireResult<()>
@@ -690,7 +693,60 @@ impl ExtendedQueryHandler for Connection {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
+        // A cursor of `DECLARE` can be described like a portal, and psycopg does that. And a `FETCH` that was prepared can be
+        // about another cursor by now, with the same name and other columns.
+        if message.target_type == TARGET_TYPE_BYTE_PORTAL {
+            let name = message.name.as_deref().unwrap_or(DEFAULT_NAME);
+            let (cursor, format) = match client.portal_store().get_portal(name) {
+                None => (Some(name.to_owned()), Format::UnifiedText),
+                Some(Entry::Value(portal)) => {
+                    // Its remaining rows are those of the cursor that it began with.
+                    if let PortalExecutionState::Suspended(rows) = &*portal.state.lock().await {
+                        let answer = DescribePortalResponse::new(rows.row_schema().to_vec());
+                        return send_describe_response(&mut Unflushed(client), &answer).await;
+                    }
+                    let cursor = portal.statement.statement.prepared.fetched_cursor();
+                    let format = portal.result_column_format.clone();
+                    (cursor.map(str::to_owned), format)
+                }
+                Some(Entry::Empty) => (None, Format::UnifiedText),
+            };
+            if let Some(cursor) = cursor {
+                let session = self.session(client.transaction_status()).await;
+                let columns = session.cursor_columns(&cursor).map(<[_]>::to_vec);
+                drop(session);
+                if let Some(columns) = columns {
+                    let columns = columns.into_iter().map(|c| (c.name, c.ty));
+                    let fields = fields(columns, &format).map_err(user_error)?;
+                    let answer = DescribePortalResponse::new(fields);
+                    return send_describe_response(&mut Unflushed(client), &answer).await;
+                }
+            }
+        }
         self._on_describe(&mut Unflushed(client), message).await
+    }
+
+    async fn on_close<C>(&self, client: &mut C, message: Close) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let name = message.name.as_deref().unwrap_or(DEFAULT_NAME);
+        match message.target_type {
+            TARGET_TYPE_BYTE_STATEMENT => client.portal_store().rm_statement(name),
+            TARGET_TYPE_BYTE_PORTAL if client.portal_store().get_portal(name).is_some() => {
+                client.portal_store().rm_portal(name);
+            }
+            // It can be a cursor of `DECLARE`. It's no error if there is nothing with this name.
+            TARGET_TYPE_BYTE_PORTAL => {
+                let _ = self.session.lock().await.close_cursor(Some(name));
+            }
+            _ => {}
+        }
+        let done = PgWireBackendMessage::CloseComplete(CloseComplete::new());
+        Ok(client.feed(done).await?)
     }
 
     async fn on_parse<C>(&self, client: &mut C, message: Parse) -> PgWireResult<()>

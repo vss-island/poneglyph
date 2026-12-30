@@ -39,6 +39,8 @@ pub(crate) mod code {
     /// For what works only between BEGIN and COMMIT.
     pub const NO_TRANSACTION: &str = "25P01";
     pub const NO_STATEMENT: &str = "26000";
+    pub const NO_CURSOR: &str = "34000";
+    pub const DUPLICATE_CURSOR: &str = "42P03";
     pub const DUPLICATE_STATEMENT: &str = "42P05";
     pub const NO_SAVEPOINT: &str = "3B001";
     pub const SERIALIZATION: &str = "40001";

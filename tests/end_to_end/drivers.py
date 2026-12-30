@@ -113,6 +113,35 @@ def with_psycopg():
             check(found, [(n, d, d) for n, d in enumerate(DOCUMENTS)])
         found = connection.execute("SELECT id FROM documents WHERE d @> %s", (Jsonb({"a": [1]}),)).fetchall()
         check(found, [(0,)])
+        with connection.transaction():
+            # With a name, it is a cursor on the server.
+            for binary in (False, True):
+                with connection.cursor("numbers", binary=binary, scrollable=True) as cursor:
+                    cursor.itersize = 30
+                    cursor.execute("SELECT n, n * 0.5 AS half FROM generate_series(1, %s) n ORDER BY n", (100,))
+                    check(cursor.description[1].name, "half")
+                    check([row[0] for row in cursor], list(range(1, 101)))
+                    cursor.scroll(-51)
+                    check(cursor.fetchone(), (51, decimal.Decimal("25.5")))
+        with connection.transaction():
+            # A message of the protocol can close a cursor too, and only that one.
+            for name in "ab":
+                connection.execute(f"DECLARE {name} CURSOR FOR SELECT 1")
+            connection.pgconn.close_portal(b"a")
+            check([row[0] for row in connection.execute("FETCH b")], [1])
+            try:
+                with connection.transaction():
+                    connection.execute("FETCH a")
+                raise AssertionError("the cursor is still open")
+            except psycopg.errors.InvalidCursorName:
+                pass
+        # psycopg prepares the FETCH by itself, and the next cursor with this name has other columns.
+        for query, row in (("SELECT 1 AS a", (1,)), ("SELECT 'x' AS b, 2.5 AS c", ("x", decimal.Decimal("2.5")))):
+            for binary in (False, True):
+                with connection.transaction():
+                    connection.execute("DECLARE same CURSOR FOR " + query)
+                    found = connection.execute("FETCH 5 FROM same", prepare=True, binary=binary).fetchall()
+                    check(found, [row])
         with connection.pipeline():
             answers = [connection.execute("SELECT %s::int + 1", (n,)) for n in range(5)]
         check([a.fetchone()[0] for a in answers], [1, 2, 3, 4, 5])
