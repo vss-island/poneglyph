@@ -551,11 +551,12 @@ SELECT * FROM by_index WHERE a = 2
 ----
 3 2 3
 
-statement error 40001
+# Somebody else has changed both.
+statement ok
 UPDATE by_index SET b = 0 WHERE a = 1
 
-statement ok
-ROLLBACK
+statement error (40001)
+COMMIT
 
 query ?
 SELECT id FROM by_index WHERE a = 1
