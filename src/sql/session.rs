@@ -55,6 +55,8 @@ pub(crate) struct Session {
     transaction: Option<Open>,
     /// Whether the statement can run again if a guess of [`Open::change_unread`] was wrong.
     can_guess: bool,
+    /// Whether it has done so since.
+    has_guessed: bool,
 }
 
 /// How many rows and other things the savepoints of a transaction can keep, all of them together. Each takes some 100
@@ -387,6 +389,7 @@ impl Session {
             db,
             transaction: None,
             can_guess: false,
+            has_guessed: false,
         }
     }
 
@@ -480,10 +483,11 @@ impl Session {
     ) -> Result<(), SqlError> {
         // The client gets all results together after the commit, so what they say only has to be right then.
         self.can_guess = can_repeat && statements.len() > 1 && self.transaction.is_none();
+        self.has_guessed = false;
         let result = self.run_each(statements, outcomes).await;
-        let has_guessed = std::mem::take(&mut self.can_guess);
+        self.can_guess = false;
         match result {
-            Err(e) if has_guessed && may_be_wrong_guess(&e) => {
+            Err(e) if self.has_guessed && may_be_wrong_guess(&e) => {
                 self.transaction = None;
                 outcomes.clear();
                 self.run_each(statements, outcomes).await
@@ -1475,6 +1479,7 @@ impl Session {
         if alone || self.can_guess {
             let open = self.transaction.get_or_insert_with(|| Open::new(true));
             if let Some(count) = open.change_unread(change, params, &now) {
+                self.has_guessed = true;
                 let result = match alone {
                     true => self.commit().await.map(|_| ()),
                     false => Ok(()),
@@ -2638,10 +2643,15 @@ fn can_try_again(e: &SqlError, started: Instant) -> bool {
     e.code == code::SERIALIZATION && started.elapsed() < MAX_RETRY
 }
 
-/// Whether a statement failed perhaps only because of [`Open::change_unread`]. Then nothing was written.
+/// Whether a statement failed perhaps only because of [`Open::change_unread`], or would have another error without it.
+/// Then nothing was written.
 fn may_be_wrong_guess(e: &SqlError) -> bool {
-    // The second one is for reading a table after that.
-    e.code == code::SERIALIZATION || e.code == code::UNSUPPORTED
+    // The second one is for reading a table after that. The classes are those of a value, a constraint, and a name or
+    // type: with several mistakes, the client learns of the first one.
+    let classes = ["21", "22", "23", "42"];
+    e.code == code::SERIALIZATION
+        || e.code == code::UNSUPPORTED
+        || classes.iter().any(|class| e.code.starts_with(class))
 }
 
 /// The row that is there after a write if there was none before, or if the transaction knows it.
