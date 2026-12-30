@@ -688,7 +688,15 @@ impl ExtendedQueryHandler for Connection {
         let mut session = self.session(client.transaction_status()).await;
         let statement = &portal.statement.statement;
         let execute = async {
-            match parameters(portal) {
+            let known = &statement.prepared.params;
+            let mut params = parameters(portal, &session.newest_types(known));
+            // Another node can have added the label.
+            if let Err(e) = &params
+                && session.has_newer_types(known, e)
+            {
+                params = parameters(portal, &session.newest_types(known));
+            }
+            match params {
                 Ok(params) => session.execute(&statement.prepared, &params).await,
                 Err(e) => {
                     session.fail();
@@ -782,7 +790,12 @@ fn parameter_type(ty: Option<&PgType>) -> Result<Option<Type>, SqlError> {
 }
 
 fn pg_type(ty: Type) -> PgType {
-    PgType::from_oid(ty.oid()).expect("Postgres has all of the types")
+    if ty.enumeration().is_none() {
+        return PgType::from_oid(ty.oid()).expect("Postgres has all of the types");
+    }
+    // The client only gets the number, so the rest doesn't matter.
+    let kind = PgType::TEXT.kind().clone();
+    PgType::new(ty.name().into(), ty.oid(), kind, "public".into())
 }
 
 /// The format of each of `count` values. The library would panic if the client sent too few.
@@ -796,8 +809,7 @@ fn formats(format: &Format, count: usize) -> Result<Vec<FieldFormat>, SqlError> 
     Ok((0..count).map(|i| format.format_for(i)).collect())
 }
 
-fn parameters(portal: &Portal<Statement>) -> Result<Vec<Value>, SqlError> {
-    let types = &portal.statement.statement.prepared.params;
+fn parameters(portal: &Portal<Statement>, types: &[Type]) -> Result<Vec<Value>, SqlError> {
     let count = portal.parameters.len();
     if count != types.len() {
         let expected = types.len();

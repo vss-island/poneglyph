@@ -44,7 +44,7 @@ impl Session {
         statement: &Statement,
     ) -> Result<Plan, SqlError> {
         check_preparable(statement)?;
-        let types = parameter_types(types)?;
+        let types = parameter_types(types, &self.catalog().types)?;
         let prepared = self.prepare_parsed(Some(&Arc::new(statement.clone())), &types)?;
         Ok(Plan::Prepare(name.into(), Arc::new(prepared)))
     }
@@ -78,7 +78,8 @@ impl Session {
             SqlError::new(code::NO_STATEMENT, message)
         })?;
         let catalog = self.catalog();
-        let args = plan_arguments(&name, parameters, &prepared.params, &catalog, params)?;
+        let types = self.newest_types(&prepared.params);
+        let args = plan_arguments(&name, parameters, &types, &catalog, params)?;
         Ok(Plan::Execute(Arc::new(ExecutePlan {
             prepared: prepared.clone(),
             args,

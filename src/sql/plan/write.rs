@@ -14,7 +14,9 @@ use super::{
     Change, Conflict, Derived, Insert, MAX_CHANGED, OnConflict, Order, OutputColumn, Returning,
     Select, SortKey, Tables, blank_query, unsupported_clause,
 };
-use crate::sql::bind::{Binder, Scope, Typed, name_of, split_name, wrong_number_of_values};
+use crate::sql::bind::{
+    Binder, Scope, Typed, items_of, name_of, split_name, wrong_number_of_values,
+};
 use crate::sql::catalog::{Column, Default, Numbered, Relation, Table};
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::{Expr, Function};
@@ -375,28 +377,20 @@ impl<'a> NewValue<'a> {
     fn of_row(binder: &mut Binder, value: &'a Ast, count: usize) -> Result<Vec<Self>, SqlError> {
         let values = match value {
             Ast::Subquery(query) => {
-                let values = binder.bind_row_of(query, count)?;
+                let values = binder.bind_row_of(query)?;
+                if values.len() != count {
+                    return Err(wrong_number_of_values());
+                }
                 return Ok(values.into_iter().map(Self::Bound).collect());
             }
-            Ast::Tuple(values) => values.iter().map(Self::Alone).collect::<Vec<_>>(),
-            Ast::Function(call) if call.name.to_string().eq_ignore_ascii_case("row") => {
-                let ast::FunctionArguments::List(list) = &call.args else {
-                    return Err(wrong_number_of_values());
-                };
-                let values = list.args.iter().map(|arg| match arg {
-                    ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => Ok(Self::Alone(e)),
-                    _ => Err(SqlError::unsupported(format!("the expression {value}"))),
-                });
-                values.collect::<Result<_, _>>()?
-            }
-            _ => {
+            _ => items_of(value).ok_or_else(|| {
                 let message = "source for a multiple-column UPDATE item must be a sub-SELECT or \
                                ROW() expression";
-                return Err(SqlError::new(code::UNSUPPORTED, message));
-            }
+                SqlError::new(code::UNSUPPORTED, message)
+            })?,
         };
         match values.len() == count {
-            true => Ok(values),
+            true => Ok(values.into_iter().map(Self::Alone).collect()),
             false => Err(wrong_number_of_values()),
         }
     }

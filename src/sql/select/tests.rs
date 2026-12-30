@@ -857,8 +857,7 @@ fn a_shard_that_has_not_heard_of_an_index_is_told_again() {
     let index = NewIndex {
         table: "t".into(),
         columns: vec![1],
-        is_unique: false,
-        is_constraint: false,
+        unique: None,
         is_filled: true,
     };
     let write = crate::types::Write::CreateTable {

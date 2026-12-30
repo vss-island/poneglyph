@@ -46,7 +46,7 @@ SELECT * FROM customers ORDER BY id;
 - **`ALTER COLUMN … TYPE`** for types that have all values of the old one: from `smallint` to `integer` to `bigint`, a longer
   `varchar` or `text`, and a `numeric` with more digits before the point, or without a limit. `USING` can only be a cast of the column to
   that type.
-- **`DROP CONSTRAINT`**, but not for the primary key.
+- **`DROP CONSTRAINT`**, but not for a primary key that is from `CREATE TABLE`.
 
 A transaction can't use the rows of a table any more once it has altered it, and can't alter a table whose rows it has changed. That
 doesn't go for a table that it has created itself.

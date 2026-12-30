@@ -60,6 +60,10 @@ pub(crate) enum Expr {
     },
     /// An array of these.
     Array(Vec<Expr>),
+    /// `(a, b)`. It can only be on both sides of a [`Self::Compare`] and in all items of a [`Self::In`], before an
+    /// [`Self::InSubquery`] or [`Self::InSet`], and what such a subquery returns. Its value is an array with items of
+    /// different types.
+    Row(Vec<Expr>),
     /// `value op ANY (array)`, or with `ALL`.
     Quantified {
         op: CompareOp,
@@ -342,6 +346,7 @@ impl Expr {
             Self::Coalesce(list)
             | Self::Call(_, list)
             | Self::Array(list)
+            | Self::Row(list)
             | Self::Catalog(_, list, _) => {
                 list.iter_mut().for_each(|e| e.visit(f));
             }
@@ -420,7 +425,9 @@ impl Expr {
             Self::Catalog(_, list, _) | Self::Call(_, list) => {
                 f(self) && list.iter().all(|e| e.needs_only(f))
             }
-            Self::Coalesce(list) | Self::Array(list) => list.iter().all(|e| e.needs_only(f)),
+            Self::Coalesce(list) | Self::Array(list) | Self::Row(list) => {
+                list.iter().all(|e| e.needs_only(f))
+            }
         }
     }
 
@@ -481,10 +488,20 @@ impl Expr {
             Self::Cast(e, ..) if is_const(e) => {}
             Self::Arith(_, a, b, _) if is_const(a) && is_const(b) => {}
             Self::Catalog(_, list, _) if list.iter().all(is_const) => {}
-            Self::In(value, list) if list.len() >= MANY && list.iter().all(is_const) => {
+            Self::In(value, list)
+                if list.len() >= MANY
+                    && list.iter().all(|e| match e {
+                        Self::Row(items) => items.iter().all(is_const),
+                        e => is_const(e),
+                    }) =>
+            {
                 let value = std::mem::replace(&mut **value, Self::Const(Value::Null));
                 let items = list.drain(..).filter_map(Self::into_const);
-                *self = Self::InSet(value.into(), Arc::new(items.collect()));
+                let set = match value {
+                    Self::Row(_) => ValueSet::of_rows(items),
+                    _ => items.collect(),
+                };
+                *self = Self::InSet(value.into(), Arc::new(set));
                 return;
             }
             Self::Switch(operand, branches, otherwise)
@@ -534,6 +551,10 @@ impl Expr {
     fn into_const(self) -> Option<Value> {
         match self {
             Self::Const(value) => Some(value),
+            Self::Row(items) => {
+                let items = items.into_iter().map(Self::into_const);
+                Some(Value::Array(items.collect::<Option<_>>()?))
+            }
             _ => None,
         }
     }
@@ -672,7 +693,13 @@ impl Expr {
             Self::Subquery(_) | Self::InSubquery(..) => {
                 unreachable!("subqueries were answered")
             }
-            Self::InSet(e, set) => set.contains(&*e.look(row)?),
+            Self::InSet(e, set) => match &**e {
+                Self::Row(items) => {
+                    let items = items.iter().map(|e| e.eval(row));
+                    set.contains_row(items.collect::<Result<_, _>>()?)
+                }
+                e => set.contains(&*e.look(row)?),
+            },
             Self::Failed(e) => return Err((**e).clone()),
             Self::Outer(_) => unreachable!("the values of the row around it were filled in"),
             Self::Column(index) => row.value(*index),
@@ -716,6 +743,10 @@ impl Expr {
             Self::Array(list) => {
                 let items = list.iter().map(|e| e.eval(row));
                 Value::array(items.collect::<Result<_, _>>()?)?
+            }
+            Self::Row(list) => {
+                let items = list.iter().map(|e| e.eval(row));
+                Value::Array(items.collect::<Result<_, _>>()?)
             }
             Self::Quantified {
                 op,
@@ -811,7 +842,10 @@ impl Expr {
                 let (a, b) = (a.integer(row)?, b.integer(row)?);
                 a.zip(b).map(|(a, b)| op.holds(a.cmp(&b)))
             }
-            Self::Compare(op, a, b) => op.test(&*a.look(row)?, &*b.look(row)?),
+            Self::Compare(op, a, b) => match (&**a, &**b) {
+                (Self::Row(a), Self::Row(b)) => op.test_rows(a, b, row)?,
+                (a, b) => op.test(&*a.look(row)?, &*b.look(row)?),
+            },
             Self::Between(e, low, high) => {
                 let value = e.look(row)?;
                 match CompareOp::GreaterOrEqual.test(&value, &*low.look(row)?) {
@@ -839,6 +873,32 @@ impl Expr {
             Self::Not(e) => e.truth(row)?.map(|b| !b),
             Self::IsNull(e) => Some(e.look(row)?.is_null()),
             Self::IsSame(a, b) => Some(*a.look(row)? == *b.look(row)?),
+            Self::In(e, list) if let Self::Row(items) = &**e => {
+                let mut unknown = false;
+                for other in list {
+                    let Self::Row(others) = other else {
+                        unreachable!("rows are only compared with rows");
+                    };
+                    // As with AND, what comes after an item that is different doesn't matter, not even its errors.
+                    let mut same = Some(true);
+                    for (a, b) in items.iter().zip(others) {
+                        match CompareOp::Equal.test(&*a.look(row)?, &*b.look(row)?) {
+                            Some(true) => {}
+                            Some(false) => {
+                                same = Some(false);
+                                break;
+                            }
+                            None => same = None,
+                        }
+                    }
+                    match same {
+                        Some(true) => return Ok(Some(true)),
+                        Some(false) => {}
+                        None => unknown = true,
+                    }
+                }
+                (!unknown).then_some(false)
+            }
             Self::In(e, list) => {
                 let value = e.look(row)?;
                 let mut unknown = value.is_null();
@@ -876,6 +936,30 @@ impl CompareOp {
         Some(self.holds(order))
     }
 
+    /// Compares two rows. The first items that are different decide, and if one of them is null, the result is too.
+    fn test_rows(self, a: &[Expr], b: &[Expr], row: Row) -> Result<Option<bool>, SqlError> {
+        for (a, b) in a.iter().zip(b) {
+            let (a, b) = (a.look(row)?, b.look(row)?);
+            match Self::Equal.test(&a, &b) {
+                Some(true) => {}
+                Some(false) => return Ok(self.test(&a, &b)),
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(self.holds(Ordering::Equal)))
+    }
+
+    pub fn sign(self) -> &'static str {
+        match self {
+            Self::Equal => "=",
+            Self::NotEqual => "<>",
+            Self::Less => "<",
+            Self::LessOrEqual => "<=",
+            Self::Greater => ">",
+            Self::GreaterOrEqual => ">=",
+        }
+    }
+
     fn holds(self, order: Ordering) -> bool {
         match self {
             Self::Equal => order.is_eq(),
@@ -886,6 +970,19 @@ impl CompareOp {
             Self::GreaterOrEqual => order.is_ge(),
         }
     }
+}
+
+/// Whether all items of two rows are equal. `None` stands for null, which it is if only nulls leave that open.
+pub(super) fn are_same_rows(a: &[Value], b: &[Value]) -> Option<bool> {
+    let mut unknown = false;
+    for (a, b) in a.iter().zip(b) {
+        match CompareOp::Equal.test(a, b) {
+            Some(true) => {}
+            Some(false) => return Some(false),
+            None => unknown = true,
+        }
+    }
+    (!unknown).then_some(true)
 }
 
 fn by_zero() -> SqlError {

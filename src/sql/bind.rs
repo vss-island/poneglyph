@@ -13,6 +13,7 @@ use sqlparser::ast::{
 };
 
 use super::catalog::{Limit, Relation, Table};
+use super::enums::Types;
 use super::error::{SqlError, code};
 use super::expr::{ArithOp, CompareOp, Expr, Function, JsonForm};
 use super::float::{Double, Real};
@@ -26,7 +27,10 @@ use super::system::{CatalogFunction, Known, Privilege, type_named};
 use super::value::{Named, Type, Value};
 use super::view::name_of_gone;
 
+mod rows;
 mod window;
+
+pub(super) use rows::items_of;
 
 pub(crate) use window::{
     Bound, FIRST_WINDOW, Frame, Units, Window, WindowCall, WindowFunction, WindowOrder,
@@ -314,10 +318,14 @@ pub(crate) struct Binder<'a> {
     pub grouping: Option<Grouping>,
     /// The tables that subqueries can use, or `None` if there can't be any subqueries.
     pub tables: Option<&'a Tables<'a>>,
+    /// The types that somebody has made.
+    pub types: &'a Types,
     /// Those that were found so far.
     pub subqueries: Vec<Subquery>,
     /// Whether this only looks for an expression among those of GROUP BY.
     pub is_searching: bool,
+    /// Whether something depends on which labels an enum has, although it looks like a constant.
+    pub lists_labels: bool,
     /// The window functions that were found so far, or `None` where there can't be any.
     pub windows: Option<Vec<WindowCall<Typed>>>,
     /// The functions that return rows in the output, or `None` where there can't be any.
@@ -392,8 +400,10 @@ impl<'a> Binder<'a> {
             scope,
             grouping: None,
             tables,
+            types: tables.map_or(Types::none(), |tables| &tables.catalog.types),
             subqueries: Vec::new(),
             is_searching: false,
+            lists_labels: false,
             windows: None,
             sets: None,
             named_windows: Vec::new(),
@@ -518,6 +528,20 @@ impl<'a> Binder<'a> {
         Ok((list.collect::<Result<_, _>>()?, ty))
     }
 
+    /// Does [`Self::unify`] for a value, which is the first one, and a list where `IN` looks for it.
+    fn unify_with_list(&mut self, all: Vec<Typed>) -> Result<Vec<Expr>, SqlError> {
+        let own = all[0].clone();
+        let (mut all, ty) = self.unify(all, "IN")?;
+        // The list has the type that fits all, but the value is then compared with it like any other number.
+        if ty == Type::Real && own.ty.is_some_and(|own| own != ty) {
+            let list = all.drain(1..);
+            let list: Vec<_> = list.map(|e| cast(e, Type::Real, Type::Double)).collect();
+            all = vec![self.convert(own, Type::Double, false)?];
+            all.extend(list);
+        }
+        Ok(all)
+    }
+
     /// Gives what has no type yet the type of the first expression. It is for expressions that are each
     /// compared with the first one, so that the types of the others don't matter: a date is compared
     /// with a day, even if another one of them is a time.
@@ -591,6 +615,9 @@ impl<'a> Binder<'a> {
                 expr
             }
         };
+        if let Some(e) = self.bind_about_rows(ast)? {
+            return boolean(e);
+        }
         match ast {
             ast::Expr::Nested(e) => self.bind(e),
             // Unlike `current_user`, the parser takes it for a column.
@@ -610,7 +637,7 @@ impl<'a> Binder<'a> {
             ast::Expr::TypedString(s) if !s.uses_odbc_syntax => {
                 let text = s.value.value.clone().into_string();
                 let text = text.ok_or_else(|| SqlError::unsupported(ast))?;
-                let (ty, limit) = column_type(&s.data_type)?;
+                let (ty, limit) = column_type(&s.data_type, self.types)?;
                 if limit != Limit::None {
                     let what = format!("a literal of type {}", s.data_type);
                     return Err(SqlError::unsupported(what));
@@ -742,16 +769,8 @@ impl<'a> Binder<'a> {
                 for e in list {
                     all.push(self.bind(e)?);
                 }
-                let own = all[0].clone();
-                let (mut all, ty) = self.unify(all, "IN")?;
-                let mut value = all.remove(0);
-                // The list has the type that fits all, but the value is then compared with it like any other number.
-                if ty == Type::Real && own.ty.is_some_and(|own| own != ty) {
-                    value = self.convert(own, Type::Double, false)?;
-                    let list = all.into_iter().map(|e| cast(e, Type::Real, Type::Double));
-                    all = list.collect();
-                }
-                let value = Box::new(value);
+                let mut all = self.unify_with_list(all)?;
+                let value = Box::new(all.remove(0));
                 boolean(negate(Expr::In(value, all), *negated))
             }
             ast::Expr::Like {
@@ -787,7 +806,7 @@ impl<'a> Binder<'a> {
                 data_type,
                 format: None,
             } => {
-                let (ty, limit) = column_type(data_type)?;
+                let (ty, limit) = column_type(data_type, self.types)?;
                 let mut inner = &**expr;
                 while let ast::Expr::Nested(e) = inner {
                     inner = e;
@@ -885,7 +904,8 @@ impl<'a> Binder<'a> {
                 }
                 let e = self.bind(expr)?;
                 match e.ty {
-                    None | Some(Type::Text | Type::Char(_)) => Ok(e),
+                    None => Ok(e),
+                    Some(ty) if ty.is_text() => Ok(e),
                     Some(ty) => {
                         let message = format!("collations are not supported by type {ty}");
                         Err(SqlError::new(code::TYPE_MISMATCH, message))
@@ -1198,15 +1218,8 @@ impl<'a> Binder<'a> {
     ///
     /// It runs once for all of them. So its result is one array with the texts of the values, which give back
     /// the same values.
-    pub fn bind_row_of(
-        &mut self,
-        query: &ast::Query,
-        count: usize,
-    ) -> Result<Vec<Typed>, SqlError> {
+    pub fn bind_row_of(&mut self, query: &ast::Query) -> Result<Vec<Typed>, SqlError> {
         let (mut select, args) = self.plan_subquery(query)?;
-        if select.columns.len() != count {
-            return Err(wrong_number_of_values());
-        }
         let types: Vec<_> = select.columns.iter().map(|column| column.ty).collect();
         // Those can name a column of the result.
         if !select.order.is_empty() {
@@ -1347,7 +1360,8 @@ impl<'a> Binder<'a> {
         if let Some(grouping) = &mut self.grouping {
             let column = Expr::Column(table.first + index);
             if let Relation::Table(of) = &table.table
-                && of.key.iter().all(|part| {
+                && let Some(key) = of.visible_key()
+                && key.iter().all(|part| {
                     let part = Expr::Column(table.first + part);
                     grouping.keys.iter().any(|key| key.expr == part)
                 })
@@ -1815,7 +1829,7 @@ impl<'a> Binder<'a> {
                     keeps_nulls = *clause == ast::JsonNullClause::NullOnNull;
                 }
                 ast::FunctionArgumentClause::JsonReturningClause(clause) => {
-                    wanted = column_type(&clause.data_type)?.0;
+                    wanted = column_type(&clause.data_type, self.types)?.0;
                 }
                 _ => return Err(SqlError::unsupported(format!("the call {function}"))),
             }
@@ -2099,6 +2113,51 @@ impl<'a> Binder<'a> {
             ("pg_typeof", 1) if let Some(ty) = bound[0].ty => {
                 let oid = Expr::Const(Value::Int(ty.oid().into()));
                 Ok(Typed::new(oid, Type::Named(Named::Type)))
+            }
+            ("enum_first" | "enum_last" | "enum_range", 1)
+                if let Some(Type::Enum(ty)) = bound[0].ty =>
+            {
+                self.lists_labels = true;
+                if let Some(Err(e)) = bound[0].expr.constant() {
+                    return Err(e);
+                }
+                let labels = ty.definition().labels.iter().cloned().map(Value::Enum);
+                let (value, ty) = match name.as_str() {
+                    "enum_range" => (Value::Array(labels.collect()), Type::Enum(ty).array()),
+                    _ => {
+                        let mut labels = labels;
+                        let label = match name.as_str() {
+                            "enum_first" => labels.next(),
+                            _ => labels.next_back(),
+                        };
+                        (label.unwrap_or(Value::Null), Some(Type::Enum(ty)))
+                    }
+                };
+                Ok(Typed::new(
+                    Expr::Const(value),
+                    ty.expect("there are arrays of it"),
+                ))
+            }
+            ("enum_range", 2) if let Some(Type::Enum(ty)) = bound.iter().find_map(|end| end.ty) => {
+                self.lists_labels = true;
+                let mut ends = Vec::new();
+                for end in bound {
+                    let end = self.convert(end, Type::Enum(ty), false)?;
+                    let end = end.constant().ok_or_else(|| {
+                        SqlError::unsupported("enum_range with something that isn't a constant")
+                    })?;
+                    ends.push(match end? {
+                        Value::Enum(label) => Some(label),
+                        _ => None,
+                    });
+                }
+                let labels = ty.definition().labels.iter().filter(|label| {
+                    ends[0].as_ref().is_none_or(|first| first <= label)
+                        && ends[1].as_ref().is_none_or(|last| *label <= last)
+                });
+                let labels = labels.cloned().map(Value::Enum).collect();
+                let ty = Type::Enum(ty).array().expect("there are arrays of it");
+                Ok(Typed::new(Expr::Const(Value::Array(labels)), ty))
             }
             ("current_database" | "current_catalog", 0) => text(super::catalog::DATABASE_NAME),
             ("current_schema", 0) => text("public"),
@@ -3108,10 +3167,14 @@ pub(crate) fn cast(expr: Expr, from: Type, to: Type) -> Expr {
         return expr;
     }
     // They only differ in what the client gets.
-    if let (Type::Char(_), Type::Text | Type::Char(_)) = (from, to) {
+    if let (Type::Char(_), Type::Text | Type::Char(_)) | (Type::Letter, Type::Text) = (from, to) {
         return expr;
     }
-    let from = from.without_length();
+    // The number of a letter isn't what it says.
+    let from = match (from, to) {
+        (Type::Letter, Type::Int4) => from,
+        _ => from.without_length(),
+    };
     // Only the system tables know the names.
     let by_name = match (from, to) {
         (Type::Named(of), Type::Text) => Some(match of {
@@ -3154,6 +3217,9 @@ fn fold(e: Typed) -> Typed {
 
 /// A `char(n)` as a text with the spaces up to its length.
 fn with_spaces(e: Typed) -> Typed {
+    if e.ty == Some(Type::Letter) {
+        return e.into_text();
+    }
     let Some(Type::Char(length)) = e.ty else {
         return e;
     };
@@ -3227,8 +3293,8 @@ fn converts(from: Type, to: Type, assign: bool) -> bool {
     };
     match (rank(from), rank(to)) {
         _ if from == to => true,
-        _ if let Type::Char(_) = from => to.is_text(),
-        _ if let Type::Char(_) = to => assign,
+        _ if let Type::Char(_) | Type::Letter = from => to.is_text(),
+        _ if let Type::Char(_) | Type::Letter = to => assign,
         (Some(from), Some(to)) => assign || from < to,
         _ if from.is_moment() && to.is_moment() => assign || wider_moment(from, to) == to,
         _ if to == Type::Time => {
@@ -3353,15 +3419,14 @@ fn no_operator(op: &str, a: Option<Type>, b: Option<Type>) -> SqlError {
 }
 
 /// The type of a new column of a table.
-pub(crate) fn stored_type(ty: &DataType) -> Result<(Type, Limit), SqlError> {
-    let (known, limit) = column_type(ty)?;
+pub(crate) fn stored_type(ty: &DataType, types: &Types) -> Result<(Type, Limit), SqlError> {
+    let (known, limit) = column_type(ty, types)?;
     let refusal = || SqlError::unsupported(format!("a column of type {ty}"));
     if let Type::Vector(_) = known {
         return Err(refusal().hint("It is only for system tables. Use an array."));
     }
-    let of_system = ["name", "char"].map(String::from).map(Some);
     if let DataType::Custom(name, _) = ty
-        && of_system.contains(&function_name(name))
+        && function_name(name).as_deref() == Some("name")
     {
         return Err(refusal().hint("Use text."));
     }
@@ -3377,7 +3442,7 @@ fn bad_length(ty: &DataType) -> SqlError {
 }
 
 /// The type that a type name in SQL stands for.
-pub(crate) fn column_type(ty: &DataType) -> Result<(Type, Limit), SqlError> {
+pub(crate) fn column_type(ty: &DataType, types: &Types) -> Result<(Type, Limit), SqlError> {
     let digits = |info: &ExactNumberInfo| {
         let (precision, scale) = match *info {
             ExactNumberInfo::None => return Ok(Limit::None),
@@ -3458,8 +3523,8 @@ pub(crate) fn column_type(ty: &DataType) -> Result<(Type, Limit), SqlError> {
             | ast::ArrayElemTypeDef::Qualified(element, _),
         ) => {
             // The limit is for each item.
-            let (element, limit) = column_type(element)?;
-            if let Type::Char(_) = element {
+            let (element, limit) = column_type(element, types)?;
+            if let Type::Char(_) | Type::Letter = element {
                 return Err(SqlError::unsupported(format!("type {ty}")).hint("Use text[]."));
             }
             (array_of(element)?, limit)
@@ -3472,12 +3537,20 @@ pub(crate) fn column_type(ty: &DataType) -> Result<(Type, Limit), SqlError> {
         {
             (known, Limit::None)
         }
+        DataType::Custom(name, modifiers)
+            if modifiers.is_empty()
+                && let Ok((None | Some("public"), name)) = split_name(name)
+                    .as_ref()
+                    .map(|(s, name)| (s.as_deref(), name))
+                && let Some(made) = types.get(name) =>
+        {
+            (Type::Enum(made.ty), Limit::None)
+        }
         _ => {
             // Those that Postgres has too.
-            const MISSING: [&str; 29] = [
+            const MISSING: [&str; 28] = [
                 "bit",
                 "box",
-                "char",
                 "cidr",
                 "circle",
                 "inet",
