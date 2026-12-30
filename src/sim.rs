@@ -306,6 +306,8 @@ struct Cluster {
     together: usize,
     /// How many of these didn't need another batch.
     answered_together: usize,
+    /// How many [random transactions](Self::random_transaction) there were. Some are made before others are sent.
+    generated: u64,
     /// Off where the disks fail after so many reads, because looking reads too.
     is_looking: bool,
     /// Whether the logs reserve space ahead.
@@ -363,6 +365,7 @@ impl Cluster {
             quick_batches: 0,
             together: 0,
             answered_together: 0,
+            generated: 0,
             is_looking: true,
             is_damaging: false,
             reserves: seed.is_multiple_of(2),
@@ -714,7 +717,9 @@ impl Cluster {
         if self.has_indexes && self.rng.below(20) == 0 {
             return self.random_index();
         }
-        let unique = 1_000 + 10 * self.sent.len() as u64;
+        // If two of them had the same new keys, nobody would notice that one of them is only partly made.
+        self.generated += 1;
+        let unique = 1_000 + 10 * self.generated;
         if self.rng.below(5) < 2 {
             return self.random_payment(unique);
         }
@@ -932,7 +937,13 @@ impl Cluster {
                 }
                 5 => {
                     let count = 1 + self.rng.below(4);
-                    let transactions = (0..count).map(|_| self.random_transaction()).collect();
+                    let mut transactions = Vec::new();
+                    for _ in 0..count {
+                        // Sometimes a client sends one again at the same time.
+                        let again = transactions.last().filter(|_| self.rng.below(8) == 0);
+                        let next = again.cloned();
+                        transactions.push(next.unwrap_or_else(|| self.random_transaction()));
+                    }
                     result = self.commit_together(transactions);
                 }
                 2 => self.submit_read(),
