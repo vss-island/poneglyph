@@ -235,7 +235,7 @@ impl Catalog {
         while let Some(name) = names.get(index) {
             index += 1;
             tables.extend(self.table(name));
-            let others = self.view(None, name).into_iter();
+            let others = self.view(Some("public"), name).into_iter();
             let others = others.flat_map(|view| &view.new.reads);
             let others: Vec<_> = others.map(|read| &read.table).collect();
             for other in others {

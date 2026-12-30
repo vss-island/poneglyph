@@ -375,7 +375,7 @@ fn a_long_message_before_signing_in_ends_the_connection() {
         run(&client, "CREATE USER ann PASSWORD 'a'").await.unwrap();
     });
     // It says how long the message is, but nobody waits for the rest.
-    let mut start = vec![b'p'];
+    let mut start = vec![b'Q'];
     start.extend((900_u32 << 20).to_be_bytes());
     start.extend(vec![b' '; 100 << 10]);
     for message in [start, long] {

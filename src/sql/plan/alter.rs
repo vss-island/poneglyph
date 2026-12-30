@@ -45,6 +45,8 @@ use crate::sql::view::View;
 pub(crate) enum AlterPlan {
     Table {
         name: String,
+        /// Whether it says `ALTER VIEW`. `ALTER TABLE` can rename a view too.
+        is_view: bool,
         if_exists: bool,
         /// Made one after another, in this order.
         changes: Vec<TableChange>,
@@ -184,7 +186,7 @@ pub(super) fn plan_alter_table(
         operations,
         location: None,
         on_cluster: None,
-        table_type: None,
+        table_type: table_type @ (None | Some(ast::AlterTableType::Iceberg)),
         end_token: _,
     } = alter
     else {
@@ -199,6 +201,12 @@ pub(super) fn plan_alter_table(
         && column_name.value == SEQUENCE
     {
         return plan_alter_sequence(name, *if_exists, data_type, catalog);
+    }
+    let is_view = table_type.is_some();
+    if is_view && !matches!(operations[..], [Operation::RenameTable { .. }]) {
+        return Err(SqlError::unsupported(
+            "ALTER VIEW with anything but RENAME TO",
+        ));
     }
     let changes = operations.iter().map(plan_change);
     let mut changes = changes.collect::<Result<Vec<_>, _>>()?;
@@ -227,6 +235,7 @@ pub(super) fn plan_alter_table(
     });
     Ok(Plan::Alter(AlterPlan::Table {
         name: public_name(name)?,
+        is_view,
         if_exists: *if_exists,
         changes,
     }))
@@ -602,6 +611,15 @@ impl AlterPlan {
         let (table, changes) = match self {
             Self::Table {
                 name,
+                is_view: true,
+                ..
+            } if catalog.has(name) && catalog.view(Some("public"), name).is_none() => {
+                let message = format!("\"{name}\" is not a view");
+                return Err(SqlError::new(code::WRONG_OBJECT, message));
+            }
+            Self::Table {
+                name,
+                is_view: _,
                 if_exists,
                 changes,
             } => match catalog.table(name) {

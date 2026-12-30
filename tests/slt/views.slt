@@ -256,6 +256,35 @@ SELECT * FROM names
 statement error (42P07)
 ALTER VIEW people RENAME TO ledgers
 
+statement error (42809)
+ALTER VIEW ledgers RENAME TO tables
+
+statement error (42P01)
+ALTER VIEW missing RENAME TO tables
+
+# A table can get the name of one of the system.
+statement ok
+CREATE TABLE plain (id int PRIMARY KEY)
+
+statement ok
+CREATE VIEW count_of_plain AS SELECT count(*) AS n FROM plain
+
+statement ok
+ALTER TABLE plain RENAME TO pg_index
+
+query ?
+SELECT n FROM count_of_plain
+----
+0
+
+query ?
+SELECT pg_get_viewdef('count_of_plain'::text) IS NULL
+----
+f
+
+statement ok
+DROP VIEW count_of_plain
+
 # Kinds of queries.
 statement ok
 CREATE VIEW both_kinds AS SELECT title FROM ledgers UNION ALL SELECT 'total' ORDER BY 1

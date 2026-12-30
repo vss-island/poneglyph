@@ -580,20 +580,30 @@ impl Tree {
     }
 
     /// A value with everything around it that a path to it needs: arrays for numbers and objects for names.
-    fn around(path: &[Value], new: &Self) -> Result<Self, SqlError> {
+    /// `missing` is how many nulls the caller will add itself, because all of them have to fit into one text.
+    fn around(path: &[Value], new: &Self, missing: usize) -> Result<Self, SqlError> {
+        let steps: Vec<_> = path
+            .iter()
+            .map(|step| match step {
+                Value::Text(step) => (step, index_in(step)),
+                _ => unreachable!("a path has only texts"),
+            })
+            .collect();
+        let count = |index: i32| usize::try_from(index).unwrap_or(0);
+        let nulls = steps.iter().filter_map(|(_, index)| index.map(count));
+        let nulls = nulls.fold(missing, usize::saturating_add);
+        // With a comma and a space.
+        check_text_len(nulls.saturating_mul("null, ".len()))?;
         let mut tree = new.clone();
-        for step in path.iter().rev() {
-            let Value::Text(step) = step else {
-                unreachable!("a path has only texts");
-            };
-            tree = match step.parse::<i32>() {
-                Ok(index) => {
+        for (step, index) in steps.into_iter().rev() {
+            tree = match index {
+                Some(index) => {
                     let mut items = Vec::new();
-                    fill(&mut items, usize::try_from(index).unwrap_or(0))?;
+                    fill(&mut items, count(index));
                     items.push(tree);
                     Self::Array(items)
                 }
-                Err(_) => Self::Object(vec![(step.clone(), tree)]),
+                None => Self::Object(vec![(step.clone(), tree)]),
             };
         }
         Ok(tree)
@@ -624,7 +634,7 @@ impl Tree {
                         Ok(())
                     }
                     (None, Change::Put { new }) => {
-                        members.push((step.clone(), Self::around(&path[level + 1..], new)?));
+                        members.push((step.clone(), Self::around(&path[level + 1..], new, 0)?));
                         Ok(())
                     }
                     (Some(index), Change::Set { new, .. } | Change::Put { new }) => {
@@ -643,7 +653,7 @@ impl Tree {
                 }
             }
             Self::Array(items) => {
-                let step: i32 = step.trim().parse().map_err(|_| {
+                let step = index_in(step).ok_or_else(|| {
                     let position = level + 1;
                     let message = format!(
                         "path element at position {position} is not an integer: \"{step}\""
@@ -671,8 +681,8 @@ impl Tree {
                             );
                             return Err(refuse(message));
                         };
-                        let new = Self::around(&path[level + 1..], new)?;
-                        fill(items, index)?;
+                        let new = Self::around(&path[level + 1..], new, index - count)?;
+                        fill(items, index);
                         items.push(new);
                         Ok(())
                     }
@@ -703,12 +713,14 @@ impl Tree {
     }
 }
 
+/// The place in an array that a step of a path stands for. As in Postgres, there can only be spaces before it.
+fn index_in(step: &str) -> Option<i32> {
+    step.trim_ascii_start().parse().ok()
+}
+
 /// Adds nulls to an array until it has so many items.
-fn fill(items: &mut Vec<Tree>, count: usize) -> Result<(), SqlError> {
-    // With a comma and a space.
-    check_text_len(count.saturating_mul("null, ".len()))?;
+fn fill(items: &mut Vec<Tree>, count: usize) {
     items.resize_with(count, || Tree::Scalar("null".into()));
-    Ok(())
 }
 
 fn is_scalar() -> SqlError {
@@ -1099,11 +1111,7 @@ impl<'a> Json<'a> {
             };
             let next = match json.kind() {
                 Kind::Object => json.member(step)?,
-                Kind::Array => step
-                    .trim()
-                    .parse()
-                    .ok()
-                    .and_then(|n: i32| json.item(n.into())),
+                Kind::Array => index_in(step).and_then(|n| json.item(n.into())),
                 _ => None,
             };
             let Some(next) = next else {

@@ -56,6 +56,7 @@ As in Postgres:
 - `INSERT`, `UPDATE` and `DELETE` on a view. Change the tables.
 - Materialized and temporary views, and `WITH CHECK OPTION`
 - Views of system tables, such as `pg_class`
+- The columns of a view have no lengths and digits in `information_schema.columns` and `\d`: one of type `varchar(5)` is shown as `text`.
 - `pg_get_viewdef` shows the query as it was written. Postgres shows `*` as single columns, and the new names of tables.
 
 All views in a statement can have 100 queries together, also those within other views.

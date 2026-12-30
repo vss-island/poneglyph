@@ -150,7 +150,7 @@ Each value is a type (1) and its bytes. The type of the column is not needed to 
 | 1 | boolean | 0 or 1 (1) |
 | 2 | integer of any size | signed (8) |
 | 3 | numeric | length (4), number of decimal places (4, signed), all digits as one signed integer |
-| 4 | text | length (4), UTF-8 |
+| 4 | text, json | length (4), UTF-8 |
 | 5 | UUID | in the usual UUID order (16) |
 | 6 | timestamptz | microseconds since the Unix epoch, signed (8) |
 | 7 | date | days since the Unix epoch, signed (4) |
@@ -161,7 +161,7 @@ Each value is a type (1) and its bytes. The type of the column is not needed to 
 | 12 | time | microseconds since midnight (8) |
 | 13 | bytea | length (4), bytes |
 | 14 | interval | months (4, signed), days (4, signed), microseconds (8, signed) |
-| 15 | json, jsonb | length (4), UTF-8 |
+| 15 | jsonb | length (4), UTF-8 |
 
 A row holds the values of all its columns in order. If its table got more columns later, the definition of the table says what the
 row has there, and dropped ones stay. Its key holds the columns of the primary key, in

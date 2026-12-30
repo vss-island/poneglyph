@@ -30,7 +30,9 @@ impl Open {
                 redefined: [(old.number, new)].into(),
                 ..Pending::default()
             };
-            return self.change_tables(db, &catalog, pending);
+            let is_changed = self.change_tables(db, &catalog, pending)?;
+            self.check_new_view(db, name)?;
+            return Ok(is_changed);
         }
         let new = plan.resolve(&catalog)?;
         let definition = new.encode()?;
@@ -40,15 +42,19 @@ impl Open {
         }
         self.writes.must_be_new.insert(self.writes.len());
         self.make(db, Source::View(name.clone()), definition, needs)?;
-        // It can have too many others within it.
+        self.check_new_view(db, name)?;
+        Ok(true)
+    }
+
+    /// Fails if a view that was just made can't be read. It can have too many others within it.
+    fn check_new_view(&self, db: &Database, name: &str) -> Result<(), SqlError> {
         let catalog = self.own.catalog(db);
         let view = catalog.view(Some("public"), name);
         let view = view.ok_or_else(|| {
             let message = format!("the name \"{name}\" is taken by a table of the system");
             SqlError::new(code::RESERVED_NAME, message)
         })?;
-        check_view(view, &catalog, None)?;
-        Ok(true)
+        check_view(view, &catalog, None)
     }
 
     /// What the commit has to find as it is now, unless the transaction makes it.
@@ -69,7 +75,11 @@ impl Open {
 /// The number and the version of a table or view.
 pub(super) fn known(catalog: &Catalog, name: &str) -> Option<KnownTable> {
     let table = catalog.table(name).map(|t| (t.number, t.version));
-    let view = || catalog.view(None, name).map(|v| (v.number, v.version));
+    let view = || {
+        catalog
+            .view(Some("public"), name)
+            .map(|v| (v.number, v.version))
+    };
     table.or_else(view)
 }
 

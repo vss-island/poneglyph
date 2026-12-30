@@ -456,7 +456,10 @@ impl Numbered {
 
 /// The number that stands for a type in a definition. `None` if no column of a table can have it.
 pub(super) fn stored_code(ty: Type) -> Option<i64> {
-    let item = ty.element();
+    let item = match ty {
+        Type::Vector(_) => return None,
+        _ => ty.element(),
+    };
     let place = |ty| Type::ALL.iter().position(|t| *t == ty);
     let place = place(item.unwrap_or(ty))? as i64;
     Some(if item.is_some() {

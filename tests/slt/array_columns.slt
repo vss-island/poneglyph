@@ -237,3 +237,20 @@ UPDATE docs SET d[null] = '1' WHERE id = 1
 
 query error (42804)
 SELECT d[1.5] FROM docs
+
+statement ok
+UPDATE docs SET d = '{}' WHERE id = 1
+
+query ?
+UPDATE docs SET d['x'][' 1'] = '9', d['y']['1 '] = '9' WHERE id = 1 RETURNING d
+----
+"{\"x\": [null, 9], \"y\": {\"1 \": 9}}"
+
+statement error (22P02)
+UPDATE docs SET d['x']['1 '] = '9' WHERE id = 1
+
+# `set` can also be a name.
+query ??
+SELECT 1 AS set, ARRAY[2] = ARRAY[2]
+----
+1 t

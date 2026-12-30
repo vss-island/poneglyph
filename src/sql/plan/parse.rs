@@ -381,6 +381,18 @@ fn with_sequences(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
 /// `SET a[1] = 5` becomes `SET a = put(5, a[1])` with this as the name of the function. No text can have such a character.
 pub(super) const PUT: &str = "\0put";
 
+/// Whether these tokens end with `UPDATE` and nothing but the name of a table after it. `set` can also be the name of a
+/// column in a query.
+fn is_update(tokens: &[TokenWithSpan]) -> bool {
+    // `UPDATE ONLY public.items * AS i` has 7.
+    const MOST: usize = 8;
+    let tokens = tokens.iter().rev().map(|t| &t.token);
+    let mut tokens = tokens.filter(|token| !matches!(token, Token::Whitespace(_)));
+    let is_part = |token: &&Token| matches!(token, Token::Word(_) | Token::Period | Token::Mul);
+    let mut tokens = tokens.by_ref().take(MOST).take_while(is_part);
+    tokens.any(|token| matches!(token, Token::Word(w) if w.quote_style.is_none() && w.keyword == Keyword::UPDATE))
+}
+
 /// Makes something out of each item after `SET` that the parser knows, see [`PUT`].
 fn with_items(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let is = |token: &TokenWithSpan, word: Keyword| matches!(&token.token, Token::Word(w) if w.quote_style.is_none() && w.keyword == word);
@@ -393,7 +405,7 @@ fn with_items(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let mut start = 0;
     while start < tokens.len() {
         start += 1;
-        let mut has_more = is(&tokens[start - 1], Keyword::SET);
+        let mut has_more = is(&tokens[start - 1], Keyword::SET) && is_update(&tokens[..start - 1]);
         while has_more {
             // One assignment, up to the comma or whatever comes after the last one.
             let (mut depth, mut last, mut equals, mut end) = (0, None, None, start);
@@ -450,25 +462,30 @@ fn with_items(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     result
 }
 
-/// Makes `ALTER TABLE … RENAME TO` out of each `ALTER VIEW … RENAME TO`, which the parser doesn't know. In Postgres, the
-/// first one is also for views.
-fn with_views(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+/// Makes `ALTER ICEBERG TABLE …` out of each `ALTER VIEW … RENAME …`, which the parser doesn't know. There are such tables
+/// only in other databases, so this stands for views here.
+fn with_views(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let is = |token: &Token, word: Keyword| matches!(token, Token::Word(w) if w.quote_style.is_none() && w.keyword == word);
     if !tokens.iter().any(|t| is(&t.token, Keyword::VIEW)) {
         return tokens;
     }
-    for statement in tokens.split_mut(|t| t.token == Token::SemiColon) {
-        let words = statement.iter_mut().map(|t| &mut t.token);
-        let mut words = words.filter(|token| !matches!(token, Token::Whitespace(_)));
-        if let (Some(alter), Some(view)) = (words.next(), words.next())
-            && is(alter, Keyword::ALTER)
-            && is(view, Keyword::VIEW)
-            && words.any(|token| is(token, Keyword::RENAME))
+    let mut result = Vec::with_capacity(tokens.len() + 1);
+    for statement in tokens.split_inclusive(|t| t.token == Token::SemiColon) {
+        let words = statement.iter().enumerate();
+        let mut words = words.filter(|(_, t)| !matches!(t.token, Token::Whitespace(_)));
+        let start = result.len();
+        result.extend_from_slice(statement);
+        if let (Some((_, alter)), Some((place, view))) = (words.next(), words.next())
+            && is(&alter.token, Keyword::ALTER)
+            && is(&view.token, Keyword::VIEW)
+            && words.any(|(_, t)| is(&t.token, Keyword::RENAME))
         {
-            *view = Token::make_keyword("TABLE");
+            let new = ["ICEBERG", "TABLE"].map(Token::make_keyword);
+            let new = new.map(|token| TokenWithSpan::new(token, view.span));
+            result.splice(start + place..=start + place, new);
         }
     }
-    tokens
+    result
 }
 
 /// Makes a `CREATE ROLE … LOGIN` out of each `CREATE USER`, and `ALTER ROLE` out of `ALTER USER`. The parser only knows

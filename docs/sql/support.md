@@ -60,7 +60,7 @@ into the box to search this page.
 | `text`, `varchar`, `uuid`, `bytea` | Yes | |
 | `date`, `timestamptz`, `timestamp`, `time`, `interval` | Yes | Shown in UTC. `AT TIME ZONE` converts to other time zones |
 | `time with time zone`, `interval day to second` | No | Use `time` and `interval` |
-| `json`, `jsonb` | Mostly | No indexes, JSON paths or changes such as `SET d['a'] = …`. See [JSON](types.md#json) |
+| `json`, `jsonb` | Mostly | No indexes or JSON paths. `SET d['a'] = …` is for `jsonb`. See [JSON](types.md#json) |
 | `char`, enums, ranges | No | Use `text`, with a `CHECK` for enums |
 | Arrays | Partly | With one dimension, and not in keys or [indexes](indexes.md). See [arrays](types.md#arrays) |
 | `LIKE`, `ILIKE`, `~`, `~*` | Yes | `SIMILAR TO` doesn't exist. See [Functions and operators](functions.md) |

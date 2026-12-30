@@ -195,6 +195,8 @@ impl Tables<'_> {
             None => None,
         };
         let current = known.map_or(name, |read| &read.table);
+        // It can have got the name of a system table later.
+        let schema = known.map_or(schema, |_| Some("public"));
         let mut found = match self.catalog.view(schema, current) {
             Some(view) => Relation::Query(Arc::new(self.expand(view)?)),
             None => self.catalog.find(schema, current)?,

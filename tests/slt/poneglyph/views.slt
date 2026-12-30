@@ -71,3 +71,21 @@ query ?
 SELECT count(*) FROM v3
 ----
 0
+
+# What can't be stored is refused, also in another query for the same view.
+statement ok
+CREATE VIEW one AS SELECT 1 AS x
+
+statement error (0A000)
+CREATE OR REPLACE VIEW one AS SELECT 1 AS x, '1 2'::int2vector AS y
+
+query ?
+SELECT x FROM one
+----
+1
+
+statement error (54001)
+CREATE OR REPLACE VIEW one AS SELECT 1 AS x FROM v3 a, v3 b, v3 c, v3 d, v3 e
+
+statement error (0A000)
+ALTER VIEW one RENAME COLUMN x TO z

@@ -1614,7 +1614,7 @@ impl<'a> Binder<'a> {
             ast::Subscript::Slice {
                 lower_bound,
                 upper_bound,
-                ..
+                stride: None,
             } => {
                 let mut args = vec![old.expr];
                 for end in [lower_bound, upper_bound] {
@@ -1626,6 +1626,9 @@ impl<'a> Binder<'a> {
                 args.push(self.convert(value, ty, true)?);
                 let has = [lower_bound, upper_bound].map(Option::is_some);
                 Expr::Call(Function::PutSlice(has[0], has[1]), args)
+            }
+            ast::Subscript::Slice { .. } => {
+                return Err(SqlError::unsupported("a slice with steps"));
             }
         })
     }
@@ -2291,8 +2294,8 @@ impl<'a> Binder<'a> {
             ("pg_get_viewdef", 1 | 2) => {
                 // In Postgres, a text is the name of the view.
                 let types = match args[0].ty {
+                    None | Some(Type::Text) => &[RELATION, Type::Bool][..args.len()],
                     Some(_) => &[OID, Type::Bool][..args.len()],
-                    None => &[RELATION, Type::Bool][..args.len()],
                 };
                 (Call::Of(F::ViewDefinition), types, TEXT)
             }

@@ -109,12 +109,14 @@ impl Open {
         }
         if let Some(view) = catalog.view(Some("public"), &name) {
             let others = view.new.reads.iter();
-            let others = others.filter_map(|read| views::known(catalog, &read.table));
-            let is_lasting = |number| {
-                catalog.place_among_new(number).is_none()
-                    && !pending.redefined.contains_key(&number)
-            };
-            needed.extend(others.filter(|(number, _)| is_lasting(*number)));
+            for other in others.filter_map(|read| views::known(catalog, &read.table)) {
+                if let Some(place) = catalog.place_among_new(other.0) {
+                    let write = self.write_that_makes(place);
+                    self.writes.must_be_new.insert(write);
+                } else if !pending.redefined.contains_key(&other.0) {
+                    needed.push(other);
+                }
+            }
         }
         let Write::CreateTable {
             name: old_name,
