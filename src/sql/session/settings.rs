@@ -54,12 +54,15 @@ impl Session {
         self.change_settings(change, is_local)
     }
 
-    /// Keeps what a statement has set with `set_config`.
-    pub(super) fn keep_changed_settings(&mut self) -> Result<(), SqlError> {
+    /// Keeps what a statement has set with `set_config`. This can't fail, because the statement may have committed.
+    pub(super) fn keep_changed_settings(&mut self) {
         for (name, value, is_local) in self.numbers.take_changed_settings() {
-            self.set(&SetChange::One(name, value), is_local)?;
+            let change = |settings: &mut Settings| {
+                settings.keep(&name, value.as_deref());
+                Ok(())
+            };
+            let _ = self.change_settings(change, is_local);
         }
-        Ok(())
     }
 
     /// Sets something that the client has said when it connected.
@@ -71,5 +74,6 @@ impl Session {
     /// `RESET` goes back to what the settings are now.
     pub fn keep_first_settings(&mut self) {
         self.first_settings = self.settings.clone();
+        self.numbers.set_first_settings(self.settings.clone());
     }
 }

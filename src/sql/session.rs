@@ -26,7 +26,7 @@ use super::enums::{self, type_exists};
 use super::error::{SqlError, code};
 use super::expr::Expr;
 use super::insert::{self, NewRow};
-use super::interrupt;
+use super::interrupt::{self, Interrupt};
 use super::memory::Reserved;
 use super::plan::{
     self, AlterPlan, Altered, Change, Conflict, Constraint, DropKind, DropPlan, ExplainPlan,
@@ -790,9 +790,17 @@ impl Session {
             }
         }
         if self.transaction.as_ref().is_some_and(|t| t.implicit) {
-            self.commit().await?;
+            // This can take long too, because of deferred foreign keys.
+            let interrupt = self.start_interrupt();
+            interrupt::with(interrupt, self.commit()).await?;
         }
         Ok(())
+    }
+
+    /// For something that begins now, and has as much time as a statement.
+    fn start_interrupt(&self) -> Interrupt {
+        let limit = self.settings().timeout("statement_timeout");
+        self.client.start(limit.map(|limit| Instant::now() + limit))
     }
 
     /// The types of parameters, with the labels that they have now.
@@ -932,13 +940,11 @@ impl Session {
         }
         // Not in each part, which may need what another one has set.
         self.numbers.show_settings(self.settings().clone());
-        let limit = self.settings().timeout("statement_timeout");
-        let interrupt = self.client.start(limit.map(|limit| Instant::now() + limit));
-        interrupt::with(interrupt, async {
+        interrupt::with(self.start_interrupt(), async {
             // The client can have said so before it began.
             interrupt::check()?;
             let outcome = self.run_part(prepared, params).await?;
-            self.keep_changed_settings()?;
+            self.keep_changed_settings();
             Ok(outcome)
         })
         .await

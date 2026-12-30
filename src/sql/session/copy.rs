@@ -159,6 +159,8 @@ impl Session {
         };
         let result = within(interrupt.clone(), work).await;
         self.end_failed(&copy, result)?;
+        // A default can have set some.
+        self.keep_changed_settings();
         let done = Outcome::Changed {
             tag: "COPY",
             count: copy.count,

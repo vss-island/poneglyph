@@ -408,6 +408,8 @@ pub(crate) struct Numbers {
 #[derive(std::default::Default)]
 struct Shown {
     settings: Settings,
+    /// Those that a null in `set_config` goes back to.
+    first: Settings,
     /// What the statement has changed with `set_config`.
     changes: Vec<SettingChange>,
 }
@@ -479,6 +481,11 @@ impl Numbers {
         shown.changes.clear();
     }
 
+    /// Those from when the client had connected.
+    pub fn set_first_settings(&self, settings: Settings) {
+        lock(&self.settings).first = settings;
+    }
+
     /// What the statement has changed with `set_config`.
     pub fn take_changed_settings(&self) -> Vec<SettingChange> {
         std::mem::take(&mut lock(&self.settings).changes)
@@ -493,7 +500,10 @@ impl Numbers {
         if let [value, is_local] = rest {
             let value = match value {
                 Value::Text(value) => checked(&name, Some(value))?,
-                _ => checked(&name, None)?,
+                _ => {
+                    checked(&name, None)?;
+                    shown.first.get_set(&name).map(Into::into)
+                }
             };
             shown.settings.set(&name, value.as_deref())?;
             let is_local = *is_local == Value::Bool(true);

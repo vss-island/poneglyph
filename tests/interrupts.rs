@@ -244,45 +244,6 @@ async fn what_comes_after_a_canceled_statement_still_runs() {
     assert_eq!(one(&client, "SELECT count(*) FROM many").await, "2001");
 }
 
-/// The time can be over while a statement commits. Then it is made, and the node has to know about it.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_table_that_was_made_is_known() {
-    let (server, client) = start().await;
-    // The shards are busy, so that they answer late.
-    let mut others = Vec::new();
-    for _ in 0..4 {
-        let other = server.connect().await;
-        others.push(tokio::spawn(async move {
-            loop {
-                let sql = "UPDATE many SET n = n WHERE n % 2 = 0";
-                let _ = other.batch_execute(sql).await;
-            }
-        }));
-    }
-    let mut made = 0;
-    for number in 0..200 {
-        let set = format!("SET statement_timeout = {}", 1 + number % 40);
-        client.batch_execute(&set).await.unwrap();
-        let result = client
-            .batch_execute(&format!("CREATE TABLE t{number} (n int PRIMARY KEY)"))
-            .await;
-        client.batch_execute("RESET ALL").await.unwrap();
-        let found = client
-            .batch_execute(&format!("SELECT FROM t{number}"))
-            .await;
-        assert_eq!(
-            result.is_ok(),
-            found.is_ok(),
-            "{number}: {result:?} {found:?}"
-        );
-        made += usize::from(result.is_ok());
-    }
-    println!("{made} of 200 were made");
-    for other in others {
-        other.abort();
-    }
-}
-
 /// Whoever sleeps shares a thread with others.
 #[tokio::test(flavor = "multi_thread")]
 async fn nobody_waits_for_whoever_sleeps() {

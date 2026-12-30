@@ -87,26 +87,26 @@ impl Settings {
 
     /// Takes a value that comes from [`checked`].
     pub fn set(&mut self, name: &str, value: Option<&str>) -> Result<(), SqlError> {
-        let mut all = self.0.take().map(Arc::unwrap_or_clone).unwrap_or_default();
         // Without what this replaces.
-        let others = all.iter().filter(|(other, _)| *other != name);
+        let others = self.0.iter().flat_map(|all| all.iter());
+        let others = others.filter(|(other, _)| *other != name);
         let size: usize = others.map(|(name, value)| name.len() + value.len()).sum();
-        let result = match value {
-            Some(value) if size + name.len() + value.len() > MAX_SIZE => {
-                let message = "the settings of the connection are too long";
-                Err(SqlError::new(code::TOO_LARGE, message))
-            }
-            Some(value) => {
-                all.insert(name.into(), value.into());
-                Ok(())
-            }
-            None => {
-                all.remove(name);
-                Ok(())
-            }
+        if value.is_some_and(|value| size + name.len() + value.len() > MAX_SIZE) {
+            let message = "the settings of the connection are too long";
+            return Err(SqlError::new(code::TOO_LARGE, message));
+        }
+        self.keep(name, value);
+        Ok(())
+    }
+
+    /// The same for what [`Self::set`] has accepted before.
+    pub fn keep(&mut self, name: &str, value: Option<&str>) {
+        let mut all = self.0.take().map(Arc::unwrap_or_clone).unwrap_or_default();
+        match value {
+            Some(value) => all.insert(name.into(), value.into()),
+            None => all.remove(name),
         };
         self.0 = (!all.is_empty()).then(|| Arc::new(all));
-        result
     }
 
     /// How long something may take, if that is limited.

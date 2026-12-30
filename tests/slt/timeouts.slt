@@ -334,3 +334,18 @@ query ?
 SHOW statement_timeout
 ----
 0
+
+# An error would say that nothing was written.
+statement ok
+SELECT set_config('shop.name', repeat('x', 40000), false)
+
+statement ok
+CREATE TABLE replaced (id int PRIMARY KEY, a text, b text, c text)
+
+statement ok
+INSERT INTO replaced VALUES (1, set_config('shop.name', 'x', false), left(set_config('shop.other', repeat('z', 40000), false), 1), set_config('shop.name', 'y', false))
+
+query ?
+SELECT length(current_setting('shop.other')) || current_setting('shop.name')
+----
+40000y

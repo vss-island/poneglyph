@@ -2040,3 +2040,40 @@ fn a_script_that_runs_again_starts_with_the_same_last_number() {
     assert_eq!(client.rows(), "1 10, 2 20, 3 30, 4 1, 5 1");
     assert_eq!(client.ok("SELECT lastval() = max(id) FROM s"), "t");
 }
+
+/// The time of a statement can be over just after its commit. Then it is made, and the node has to know about it.
+#[test]
+fn a_node_knows_its_tables_when_the_time_is_over() {
+    let mut client = Client::new();
+    // Shard 1 only has to say how late it is, and that takes longer than the statement has.
+    let db = client.session.db.clone();
+    let mut hold_up = |sql: &str| {
+        let question = crate::question::Tables { until: None };
+        let (go_on, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let places = db.ledger.actors.places();
+        places.ask(crate::types::ShardId(1), question, move |_| {
+            let _ = wait.lock().unwrap().recv();
+        });
+        client.ok("SET statement_timeout = 300");
+        let releases = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(900));
+            drop(go_on);
+        });
+        let result = client.run(sql);
+        releases.join().unwrap();
+        client.ok("RESET statement_timeout");
+        result
+    };
+    assert_eq!(
+        hold_up("CREATE TABLE late (n int PRIMARY KEY)").unwrap(),
+        "CREATE TABLE"
+    );
+    // What it waits for afterwards still ends, and then the constraint has to go again.
+    let add = "ALTER TABLE t ADD CONSTRAINT apart UNIQUE (n)";
+    assert_eq!(hold_up(add).unwrap_err(), "57014");
+    assert_eq!(client.ok("SELECT count(*) FROM late"), "0");
+    let left = "SELECT count(*) FROM pg_constraint WHERE conname = 'apart'";
+    assert_eq!(client.ok(left), "0");
+    client.ok("INSERT INTO t VALUES (4, 10)");
+}
