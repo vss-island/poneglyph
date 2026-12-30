@@ -366,6 +366,17 @@ impl Value {
         Ok(Self::Array(items.into()))
     }
 
+    /// Reads a number in SQL, which has the smallest type with room for it.
+    pub(super) fn of_number(text: &str) -> Result<(Self, Type), SqlError> {
+        let integer = [Type::Int4, Type::Int8]
+            .into_iter()
+            .find_map(|ty| Some((Self::parse(text, ty).ok()?, ty)));
+        match integer {
+            Some(found) => Ok(found),
+            None => Ok((Self::parse(text, Type::Numeric)?, Type::Numeric)),
+        }
+    }
+
     /// Reads the text form of a value.
     pub(crate) fn parse(text: &str, ty: Type) -> Result<Self, SqlError> {
         let invalid = || {
@@ -1012,7 +1023,7 @@ fn array_items(bytes: &[u8]) -> Result<Option<Vec<Option<&[u8]>>>, SqlError> {
 const MAX_ARRAY: usize = 64 << 20;
 
 /// 2000-01-01, from which the binary protocol counts.
-const POSTGRES_EPOCH: i64 = POSTGRES_EPOCH_DAY as i64 * MICROS_PER_DAY;
+pub(super) const POSTGRES_EPOCH: i64 = POSTGRES_EPOCH_DAY as i64 * MICROS_PER_DAY;
 const POSTGRES_EPOCH_DAY: i32 = 10_957;
 
 pub(crate) const MICROS_PER_DAY: i64 = 86_400_000_000;
@@ -1263,10 +1274,14 @@ fn parse_time(text: &str) -> Result<i64, ParseErrorKind> {
     if !text.contains(':') {
         return Err(ParseErrorKind::Invalid);
     }
-    if has_date {
-        return Ok(parse_timestamp(text, false)?.rem_euclid(MICROS_PER_DAY));
-    }
-    let text = text.strip_prefix(['T', 't']).unwrap_or(text);
+    let text = match text.split_once([' ', 'T', 't']) {
+        // The day has to exist.
+        Some((_, time)) if has_date => {
+            parse_timestamp(text, false)?;
+            time.trim_start()
+        }
+        _ => text.strip_prefix(['T', 't']).unwrap_or(text),
+    };
     parse_timestamp(&format!("1970-01-01 {text}"), false)
 }
 

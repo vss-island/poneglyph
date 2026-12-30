@@ -12,7 +12,7 @@ use super::expr::Expr;
 use super::plan::{self, Computed, Derived, Operation, Reader, Windowed};
 use super::sequence::{NewSequence, SEQUENCE_VERSION, Sequence};
 use super::system::{SchemaTable, System};
-use super::value::{Type, Value, out_of_range};
+use super::value::{POSTGRES_EPOCH, Type, Value, out_of_range};
 use crate::numbers::{RowPlace, TableNumber, Time};
 use crate::state;
 use crate::types::{Error, RowKey, Version};
@@ -460,10 +460,10 @@ impl Limit {
                 Value::Numeric(n)
             }
             (Limit::Seconds(digits), Value::Timestamptz(t)) => {
-                Value::Timestamptz(round_micros(t, digits))
+                round_moment(t, digits, Type::Timestamptz)?
             }
             (Limit::Seconds(digits), Value::Timestamp(t)) => {
-                Value::Timestamp(round_micros(t, digits))
+                round_moment(t, digits, Type::Timestamp)?
             }
             (Limit::Seconds(digits), Value::Time(t)) => Value::Time(round_micros(t, digits)),
             (_, value) => value,
@@ -476,6 +476,12 @@ fn round_micros(micros: i64, digits: u32) -> i64 {
     let unit = 10_i64.pow(6 - digits.min(6));
     let up = micros.signum() * (unit / 2);
     micros.saturating_add(up) / unit * unit
+}
+
+/// Like Postgres, which counts from the year 2000, so that a half goes away from its beginning.
+fn round_moment(micros: i64, digits: u32, ty: Type) -> Result<Value, SqlError> {
+    let rounded = round_micros(micros - POSTGRES_EPOCH, digits) + POSTGRES_EPOCH;
+    super::functions::moment(rounded, ty)
 }
 
 impl Check {
@@ -1041,6 +1047,13 @@ pub(crate) struct Edition {
     changes: u64,
     /// Not 0 if a transaction makes tables or is about to change more.
     view: u64,
+}
+
+impl Edition {
+    /// Whether it is the same for everybody, and not only for one transaction.
+    pub fn is_shared(self) -> bool {
+        self.view == 0
+    }
 }
 
 impl Catalog {

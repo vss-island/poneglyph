@@ -390,6 +390,9 @@ struct OfSession {
     new: HashMap<TableNumber, OfNew>,
 }
 
+/// See [`Numbers::last`].
+pub(crate) struct LastNumbers(HashMap<TableNumber, i64>, Option<(TableNumber, i64)>);
+
 #[derive(Clone, Copy, std::default::Default)]
 struct OfNew {
     state: Option<State>,
@@ -414,6 +417,18 @@ impl Numbers {
 
     pub fn set_read_only(&self, is_read_only: bool) {
         self.is_read_only.store(is_read_only, Ordering::Relaxed);
+    }
+
+    /// What `currval` and `lastval` return now. A statement that runs again needs this from before the first time, or it
+    /// would see its own numbers. It takes new ones.
+    pub fn last(&self) -> LastNumbers {
+        let session = lock(&self.session);
+        LastNumbers(session.last_of.clone(), session.last)
+    }
+
+    pub fn set_last(&self, LastNumbers(last_of, last): LastNumbers) {
+        let mut session = lock(&self.session);
+        (session.last_of, session.last) = (last_of, last);
     }
 
     /// The open transaction makes a sequence with this number. An earlier one can have had the same.

@@ -2,6 +2,8 @@
 
 use futures::executor::block_on;
 
+mod random;
+
 use super::super::memory::Meter;
 use super::super::testing::{line, shop};
 use super::*;
@@ -56,7 +58,7 @@ impl Client {
     /// Makes only the first step of an ALTER TABLE, as if the server had stopped then.
     fn begin_to_alter(&mut self, sql: &str) {
         let prepared = self.session.prepare(sql, &[]).unwrap();
-        let Some(Plan::Alter(alter)) = &prepared.plan else {
+        let Some(Plan::Alter(alter)) = prepared.plan() else {
             panic!("{sql}");
         };
         let mut open = Open::new(true, &self.session.numbers);
@@ -751,7 +753,7 @@ fn a_statement_says_what_it_needs_and_returns() {
             let columns = columns.into_iter().map(|c| (c.name, c.ty));
             columns.collect::<Vec<_>>()
         });
-        Ok::<_, SqlError>((prepared.params, columns))
+        Ok::<_, SqlError>((prepared.params.clone(), columns))
     };
     let column = |name: &str, ty| Some(vec![(name.to_string(), ty)]);
     for (sql, params, columns) in [
@@ -786,6 +788,27 @@ fn a_statement_says_what_it_needs_and_returns() {
     let backup = prepare("BACKUP TO '/a'", &[]).unwrap().1.unwrap();
     assert_eq!(backup.len(), 3);
     assert_eq!(client.run("SELECT $1"), Err(code::NO_PARAMETER.into()));
+}
+
+/// The plan is made once or twice, and then used again with other values.
+#[test]
+fn a_recursive_query_can_run_again_with_other_values() {
+    let mut client = Client::new();
+    let sql = "WITH RECURSIVE t(n) AS (SELECT $1::int UNION ALL SELECT n + $2 FROM t WHERE n < $3)
+        SELECT n FROM t WHERE n <> $4 ORDER BY n LIMIT $5";
+    let types = [Some(Type::Int4); 4];
+    for first in 1..6 {
+        let step = first + 1;
+        let prepared = client.session.prepare(sql, &types).unwrap();
+        let mut params: Vec<_> = [first, step, 40, first + step].map(Value::Int).into();
+        params.push(Value::Int(2));
+        let outcome = block_on(client.session.run(&prepared, &params)).unwrap();
+        let Outcome::Rows { rows, .. } = outcome else {
+            panic!("{outcome:?}");
+        };
+        let want = [first, first + 2 * step].map(|n| vec![Value::Int(n)]);
+        assert_eq!(rows, want);
+    }
 }
 
 /// The rows of an INSERT, with parameters and the limits of the columns.
@@ -1540,4 +1563,336 @@ fn savepoints_share_the_values_of_rows() {
         };
         assert!(Arc::ptr_eq(values, saved));
     }
+}
+
+/// What a script says about each statement.
+fn answers(client: &mut Client, sql: &str) -> Result<Vec<String>, String> {
+    let (outcomes, error) = block_on(client.session.run_script(sql));
+    let answers = outcomes.iter().map(|outcome| match outcome {
+        Outcome::Changed { tag, count } => format!("{tag} {count}"),
+        Outcome::Rows { rows, .. } => format!("{rows:?}"),
+        other => format!("{other:?}"),
+    });
+    match error {
+        Some(e) => Err(e.code.into()),
+        None => Ok(answers.collect()),
+    }
+}
+
+/// An UPDATE that names its rows isn't read first if it can run again. Nobody must notice that.
+#[test]
+fn an_update_without_a_look_has_the_same_result() {
+    let mut client = Client::new();
+    client.ok("CREATE TABLE u (id int PRIMARY KEY, n int CHECK (n >= 0), s text)");
+    client.ok("INSERT INTO u VALUES (1, 1, 'a'), (2, 2, 'b')");
+    let start = "UPDATE t SET n = CASE id WHEN 1 THEN 10 WHEN 2 THEN 20 ELSE 30 END; \
+                 UPDATE u SET n = id";
+    let check = |code: &str| Err(code.to_string());
+    for (sql, expected, rows) in [
+        // By itself.
+        (
+            "UPDATE t SET n = n + 1 WHERE id = 1",
+            Ok(vec!["UPDATE 1"]),
+            "1 11, 2 20, 3 30",
+        ),
+        (
+            "UPDATE t SET n = n + 1 WHERE id = 9",
+            Ok(vec!["UPDATE 0"]),
+            "1 10, 2 20, 3 30",
+        ),
+        (
+            "UPDATE t SET n = n + 1 WHERE id = NULL",
+            Ok(vec!["UPDATE 0"]),
+            "1 10, 2 20, 3 30",
+        ),
+        (
+            "UPDATE t SET n = 0 WHERE id = 1 AND id = 2",
+            Ok(vec!["UPDATE 0"]),
+            "1 10, 2 20, 3 30",
+        ),
+        (
+            "UPDATE t SET n = 0 WHERE id = 1 AND n > 10",
+            Ok(vec!["UPDATE 0"]),
+            "1 10, 2 20, 3 30",
+        ),
+        (
+            "UPDATE t SET n = 0 WHERE id IN (1, 2, 2, 9)",
+            Ok(vec!["UPDATE 2"]),
+            "1 0, 2 0, 3 30",
+        ),
+        (
+            "UPDATE t SET n = 0 WHERE id = 1 OR n = 30",
+            Ok(vec!["UPDATE 2"]),
+            "1 0, 2 20, 3 0",
+        ),
+        (
+            "UPDATE t SET n = 1 / 0 WHERE id = 1",
+            check(code::DIVISION_BY_ZERO),
+            "1 10, 2 20, 3 30",
+        ),
+        // The same row twice. The second one sees what the first one did.
+        (
+            "UPDATE t SET n = n + 1 WHERE id = 1; UPDATE t SET n = n * 2 WHERE id = 1 AND n = 11",
+            Ok(vec!["UPDATE 1", "UPDATE 1"]),
+            "1 22, 2 20, 3 30",
+        ),
+        (
+            "UPDATE t SET n = n + 1 WHERE id = 1; UPDATE t SET n = n * 2 WHERE id = 1 AND n = 10",
+            Ok(vec!["UPDATE 1", "UPDATE 0"]),
+            "1 11, 2 20, 3 30",
+        ),
+        // A wrong guess leaves the rest as it is.
+        (
+            "UPDATE t SET n = 5 WHERE id = 2; UPDATE t SET n = 5 WHERE id = 9; INSERT INTO t VALUES (4, 4)",
+            Ok(vec!["UPDATE 1", "UPDATE 0", "INSERT 0 1"]),
+            "1 10, 2 5, 3 30, 4 4",
+        ),
+        // Other statements about the same rows.
+        (
+            "INSERT INTO t VALUES (4, 4); UPDATE t SET n = 5 WHERE id = 4",
+            Ok(vec!["INSERT 0 1", "UPDATE 1"]),
+            "1 10, 2 20, 3 30, 4 5",
+        ),
+        (
+            "UPDATE t SET n = 5 WHERE id = 4; INSERT INTO t VALUES (4, 4)",
+            Ok(vec!["UPDATE 0", "INSERT 0 1"]),
+            "1 10, 2 20, 3 30, 4 4",
+        ),
+        (
+            "UPDATE t SET n = 5 WHERE id = 1; INSERT INTO t VALUES (1, 4)",
+            check(code::UNIQUE),
+            "1 10, 2 20, 3 30",
+        ),
+        (
+            "UPDATE t SET n = 5 WHERE id = 1; INSERT INTO t VALUES (1, 4) ON CONFLICT DO NOTHING",
+            Ok(vec!["UPDATE 1", "INSERT 0 0"]),
+            "1 5, 2 20, 3 30",
+        ),
+        (
+            "UPDATE t SET n = 5 WHERE id = 1; \
+             INSERT INTO t VALUES (1, 4) ON CONFLICT (id) DO UPDATE SET n = t.n + excluded.n",
+            Ok(vec!["UPDATE 1", "INSERT 0 1"]),
+            "1 9, 2 20, 3 30",
+        ),
+        (
+            "UPDATE t SET n = 5 WHERE id = 1; UPDATE t SET n = n + 1 WHERE n = 5",
+            Ok(vec!["UPDATE 1", "UPDATE 1"]),
+            "1 6, 2 20, 3 30",
+        ),
+        (
+            "UPDATE t SET n = 5 WHERE id = 1; UPDATE t SET id = 7 WHERE id = 1",
+            Ok(vec!["UPDATE 1", "UPDATE 1"]),
+            "2 20, 3 30, 7 5",
+        ),
+        (
+            "UPDATE t SET n = 5 WHERE id = 1; UPDATE t SET n = n + 1 WHERE id = 1 RETURNING n",
+            Ok(vec!["UPDATE 1", "[[Int(6)]]"]),
+            "1 6, 2 20, 3 30",
+        ),
+        // The error is that of the statement, and nothing of the script stays.
+        (
+            "UPDATE t SET n = 5 WHERE id = 1; UPDATE u SET n = n - 2 WHERE id = 1",
+            check(code::CHECK),
+            "1 10, 2 20, 3 30",
+        ),
+        (
+            "UPDATE t SET n = 5 WHERE id = 1; UPDATE u SET n = n - 2, s = 'x' WHERE id = 2",
+            Ok(vec!["UPDATE 1", "UPDATE 1"]),
+            "1 5, 2 20, 3 30",
+        ),
+        (
+            "UPDATE t SET n = 5 WHERE id = 1; INSERT INTO t VALUES (NULL, 1)",
+            check("23502"),
+            "1 10, 2 20, 3 30",
+        ),
+    ] {
+        let expected = expected.map(|list| list.into_iter().map(String::from).collect::<Vec<_>>());
+        // From the third time on, the plan is an old one.
+        for _ in 0..4 {
+            client.ok("DELETE FROM t WHERE id > 3");
+            client.ok("INSERT INTO t VALUES (1, 0) ON CONFLICT DO NOTHING");
+            client.ok(start);
+            assert_eq!(answers(&mut client, sql), expected, "{sql}");
+            assert_eq!(client.session.status(), Status::Idle);
+            assert_eq!(client.rows(), rows, "{sql}");
+        }
+    }
+}
+
+#[test]
+fn only_what_can_run_again_is_not_read_first() {
+    let mut client = Client::new();
+    let change = |client: &mut Client, sql: &str| {
+        let prepared = client.session.prepare(sql, &[]).unwrap();
+        let Some(Plan::Change(change)) = prepared.plan().cloned() else {
+            panic!("{sql}");
+        };
+        let mut open = Open::new(true, &client.session.numbers);
+        open.change_unread(&change, &[], &Value::from_time(now()))
+    };
+    let update = "UPDATE t SET n = n + 1 WHERE id";
+    assert_eq!(change(&mut client, &format!("{update} IN (1, 3)")), Some(2));
+    // Nobody looks whether it is there.
+    assert_eq!(change(&mut client, &format!("{update} = 9")), Some(1));
+    for sql in [
+        format!("{update} > 1"),
+        format!("{update} = 1 RETURNING n"),
+        format!("{update} = (SELECT 1)"),
+        "UPDATE t SET n = 1".into(),
+        "UPDATE t SET id = 5 WHERE id = 1".into(),
+        "DELETE FROM t WHERE id = 1".into(),
+    ] {
+        assert_eq!(change(&mut client, &sql), None, "{sql}");
+    }
+    let many: Vec<_> = (0..=MAX_UNREAD).map(|n| n.to_string()).collect();
+    let many = |count: usize| format!("{update} IN ({})", many[..count].join(", "));
+    assert_eq!(change(&mut client, &many(MAX_UNREAD + 1)), None);
+    client.ok("CREATE TABLE l (id int PRIMARY KEY, n int, s text)");
+    let long = |count| many(count).replace(" t ", " l ");
+    assert_eq!(
+        change(&mut client, &long(MAX_UNREAD_LONG)),
+        Some(MAX_UNREAD_LONG)
+    );
+    assert_eq!(change(&mut client, &long(MAX_UNREAD_LONG + 1)), None);
+    client.ok("CREATE TABLE v (id int PRIMARY KEY, n int, s varchar(1001))");
+    let long = many(MAX_UNREAD_LONG + 1).replace(" t ", " v ");
+    assert_eq!(change(&mut client, &long), None);
+    client.ok("CREATE TABLE w (id int PRIMARY KEY, n int UNIQUE, m int)");
+    assert_eq!(change(&mut client, "UPDATE w SET m = 1 WHERE id = 1"), None);
+    // In a transaction the client hears the number at once, so it has to be right.
+    client.ok("BEGIN");
+    assert_eq!(client.ok("UPDATE t SET n = 1 WHERE id = 9"), "UPDATE 0");
+}
+
+/// A plan that is kept must not outlive what it was made for.
+#[test]
+fn known_texts_notice_other_tables() {
+    let mut client = Client::new();
+    let mut other = client.other();
+    for id in 11..15 {
+        client.ok(&format!("INSERT INTO t VALUES ({id}, 1)"));
+        assert_eq!(
+            client.ok(&format!("SELECT * FROM t WHERE id = {id}")),
+            format!("{id} 1")
+        );
+    }
+    other.ok("ALTER TABLE t ADD COLUMN m int DEFAULT 7");
+    for id in 11..15 {
+        assert_eq!(
+            client.ok(&format!("SELECT * FROM t WHERE id = {id}")),
+            format!("{id} 1 7")
+        );
+    }
+    assert_eq!(
+        client.run("INSERT INTO t VALUES (20, 'x')"),
+        Err(code::INVALID_TEXT.into())
+    );
+    other.ok("DROP TABLE t; CREATE TABLE t (id text PRIMARY KEY)");
+    for _ in 0..4 {
+        client.run("SELECT * FROM t WHERE id = 11").unwrap_err();
+        assert_eq!(client.ok("SELECT * FROM t WHERE id = '11'"), "");
+    }
+    // A table that was missing the first times.
+    for _ in 0..4 {
+        assert_eq!(
+            client.run("SELECT a FROM late WHERE a = 1"),
+            Err(code::NO_TABLE.into())
+        );
+    }
+    other.ok("CREATE TABLE late (a int PRIMARY KEY); INSERT INTO late VALUES (1)");
+    for _ in 0..4 {
+        assert_eq!(client.ok("SELECT a FROM late WHERE a = 1"), "1");
+    }
+    // One that only the transaction has.
+    client.ok("BEGIN; CREATE TABLE mine (a int PRIMARY KEY)");
+    for n in 0..4 {
+        client.ok(&format!("INSERT INTO mine VALUES ({n})"));
+    }
+    client.ok("ROLLBACK");
+    assert_eq!(
+        client.run("INSERT INTO mine VALUES (9)"),
+        Err(code::NO_TABLE.into())
+    );
+}
+
+#[test]
+fn known_texts_take_new_numbers() {
+    let mut client = Client::new();
+    let create =
+        "CREATE TABLE numbered (id bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, n int)";
+    client.run(create).unwrap();
+    for n in 1..=5 {
+        let sql = format!("INSERT INTO numbered (n) VALUES ({n})");
+        client.run(&sql).unwrap();
+        // The second statement uses the number that the first one has just taken.
+        let sql = format!(
+            "INSERT INTO numbered (n) VALUES ({n}0); UPDATE numbered SET n = n + {n} WHERE id = lastval()"
+        );
+        client.run(&sql).unwrap();
+    }
+    let (rows, distinct) = ("count(*)", "count(DISTINCT id)");
+    let sums = "sum(n) FILTER (WHERE n < 10), sum(n) FILTER (WHERE n > 10)";
+    let sql = format!("SELECT {rows}, {distinct}, {sums} FROM numbered");
+    assert_eq!(client.ok(&sql), "10 10 15 165");
+}
+
+/// Most payments take from one account and add to another one, in the same table.
+#[test]
+fn a_script_changes_a_table_twice_without_a_look() {
+    let mut client = Client::new();
+    let sql = "UPDATE t SET n = n - 5 WHERE id = 1 AND n >= 5; UPDATE t SET n = n + 5 WHERE id = 2; \
+               UPDATE t SET n = n + 1 WHERE id = 1; INSERT INTO t VALUES (4, 5)";
+    let statements = plan::parse(sql).unwrap().into_iter();
+    let statements: Vec<_> = statements.map(|s| Part::Parsed(Arc::new(s))).collect();
+    client.session.can_guess = true;
+    let mut outcomes = Vec::new();
+    // This doesn't run them again.
+    block_on(client.session.run_each(&statements, &mut outcomes)).unwrap();
+    client.session.can_guess = false;
+    assert!(client.session.has_guessed);
+    assert_eq!(client.rows(), "1 6, 2 25, 3 30, 4 5");
+
+    // What ON CONFLICT has left to the commit can't be changed before.
+    let sql = "UPDATE t SET n = 0 WHERE id = 1; INSERT INTO t VALUES (5, 5) ON CONFLICT DO NOTHING; \
+               UPDATE t SET n = 1 WHERE id = 5";
+    assert_eq!(answers(&mut client, sql), Err(code::UNSUPPORTED.into()));
+    assert_eq!(client.rows(), "1 6, 2 25, 3 30, 4 5");
+}
+
+#[test]
+fn a_known_script_notices_a_table_that_was_altered_meanwhile() {
+    let mut client = Client::new();
+    let mut other = client.other();
+    let old = client
+        .session
+        .prepare("SELECT * FROM t WHERE id = $1", &[Some(Type::Int4)]);
+    let old = old.unwrap();
+    other.ok("ALTER TABLE t ADD COLUMN m int DEFAULT 7");
+    let values = [Value::Int(1)];
+    let mut outcomes = Vec::new();
+    block_on(
+        client
+            .session
+            .run_each(&[Part::Planned(&old, &values)], &mut outcomes),
+    )
+    .unwrap();
+    let Some(Outcome::Rows { rows, .. }) = outcomes.first() else {
+        panic!("{outcomes:?}");
+    };
+    assert_eq!(line(&rows[0]), "1 10 7");
+}
+
+/// What the first attempt took from a sequence must not be the last number that the second one sees.
+#[test]
+fn a_script_that_runs_again_starts_with_the_same_last_number() {
+    let mut client = Client::new();
+    client.ok("CREATE TABLE s (id serial PRIMARY KEY, n int)");
+    client.ok("INSERT INTO s (n) VALUES (1)");
+    let sql = "INSERT INTO t VALUES (4, lastval()), (5, currval('s_id_seq')); \
+               INSERT INTO s (n) VALUES (2); UPDATE t SET n = 0 WHERE id = 9";
+    let expected = ["INSERT 0 2", "INSERT 0 1", "UPDATE 0"].map(String::from);
+    assert_eq!(answers(&mut client, sql), Ok(expected.into()));
+    assert!(client.session.has_guessed);
+    assert_eq!(client.rows(), "1 10, 2 20, 3 30, 4 1, 5 1");
+    assert_eq!(client.ok("SELECT lastval() = max(id) FROM s"), "t");
 }

@@ -101,6 +101,9 @@ SELECT '2026-12-30 10:00:00Z'::timestamptz AT TIME ZONE 'Asia/Tokyo' AS in_tokyo
  2026-12-30 19:00:00 | 2026-12-30 15:00:00+00
 ```
 
+The rules of the time zones are part of Poneglyph, so that all machines have the same. A country that changes its time needs a new version.
+Names such as `CET` and `EET` are always the winter time, as in Postgres.
+
 All of these types can have a number of decimal places
 for the seconds, such as `timestamp(3)` for milliseconds.
 

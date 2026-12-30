@@ -43,7 +43,7 @@ fn there_is_a_format_for_every_value() {
 fn parameters_are_read_in_their_format() {
     let (_dir, mut session) = session();
     let sql = "SELECT $1::int, $2::text, $3::bool";
-    let prepared = Arc::new(session.prepare(sql, &[]).unwrap());
+    let prepared = session.prepare(sql, &[]).unwrap();
     let read = |values: &[Option<&[u8]>], format: Format| {
         let len = sql.len();
         let prepared = prepared.clone();

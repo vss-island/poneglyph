@@ -10,7 +10,9 @@ shard sees all of them at the same instant, and leaves out what is written while
 don't have to agree for that, and `src/shard.rs` describes how it works.
 
 An `UPDATE` or `DELETE` first reads its rows, with the time at which each was written. The shards check
-at the commit that these are still the rows that are there. For a `SELECT` that has just begun, a shard
+at the commit that these are still the rows that are there. If the condition of an `UPDATE` names the complete
+keys, and nobody looks at the rows before the commit, they aren't read first. The answer then says that all of them were there, and the commit
+checks that. If it wasn't so, the statement runs again and reads them. For a `SELECT` that has just begun, a shard
 keeps the rows that were replaced last in memory (`src/old_rows.rs`).
 
 The log is the truth, and each shard also has a store, which is a small log-structured merge tree.
@@ -40,6 +42,6 @@ on the node that got the query. If the conditions name the columns that decide t
 | `src/log.rs`, `src/record.rs` | The log, described in [docs/log-format.md](log-format.md) |
 | `src/replica/` | One of several copies of a shard, which agree through Raft. `src/actor/copy.rs` runs it on a node |
 | `src/types.rs`, `src/numbers.rs` | What all of these share. A time, a position in the log or the number of a table is a type of its own, so that the compiler notices when they are mixed up |
-| `src/sql/` | SQL: `plan.rs`, `plan/` and `bind.rs` resolve names and types, `session.rs` runs statements |
+| `src/sql/` | SQL: `plan.rs`, `plan/` and `bind.rs` resolve names and types, `session.rs` runs statements, and `templates.rs` keeps the plans of those that differ only in their values |
 | `src/server.rs`, `src/main.rs` | The Postgres protocol and the server program |
 | `src/sim.rs`, `src/sim/` | Crash tests on a simulated disk, and on a bad network |

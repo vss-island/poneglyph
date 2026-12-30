@@ -1,13 +1,13 @@
 //! Functions of numbers, texts and times that need nothing but their arguments. They are listed in [`SIGNATURES`] with
 //! the types that they take in Postgres.
 
+use std::sync::LazyLock;
+
 use bigdecimal::num_bigint::{BigInt, Sign};
 use bigdecimal::{BigDecimal, One, RoundingMode, Signed, ToPrimitive, Zero};
-use chrono::{
-    DateTime, Datelike, Days, LocalResult, Months, NaiveDate, NaiveDateTime, Offset, TimeDelta,
-    TimeZone,
-};
-use chrono_tz::Tz;
+use chrono::{DateTime, Datelike, Days, Months, NaiveDate, NaiveDateTime, Timelike};
+use jiff::civil;
+use jiff::tz::{self, AmbiguousOffset, Offset, TimeZone, TimeZoneDatabase};
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 
@@ -190,13 +190,20 @@ impl Pure {
             (Self::DateTrunc, [Text(unit), of]) => truncated(unit, of),
             (Self::DateTrunc, [Text(unit), Value::Timestamptz(t), Text(zone)]) => {
                 let zone = zone_named(zone)?;
-                match truncated(unit, &in_zone(*t, zone)?)? {
-                    Value::Timestamp(t) => of_zone(t, zone),
-                    other => Ok(other),
+                let local = in_zone(*t, &zone)?;
+                match (truncated(unit, &local)?, local) {
+                    // When the clocks go back, an hour comes twice, and this stays in the same one.
+                    (Value::Timestamp(start), Value::Timestamp(local))
+                        if size_of_unit(unit).is_some_and(|size| size < MICROS_PER_DAY) =>
+                    {
+                        moment(t - (local - start), Type::Timestamptz)
+                    }
+                    (Value::Timestamp(t), _) => of_zone(t, &zone),
+                    (other, _) => Ok(other),
                 }
             }
-            (Self::InZone, [Text(zone), Value::Timestamptz(t)]) => in_zone(*t, zone_named(zone)?),
-            (Self::OfZone, [Text(zone), Value::Timestamp(t)]) => of_zone(*t, zone_named(zone)?),
+            (Self::InZone, [Text(zone), Value::Timestamptz(t)]) => in_zone(*t, &zone_named(zone)?),
+            (Self::OfZone, [Text(zone), Value::Timestamp(t)]) => of_zone(*t, &zone_named(zone)?),
             (_, [Value::Double(n), rest @ ..]) => {
                 let other = match rest {
                     [Value::Double(other)] => other.0,
@@ -374,7 +381,7 @@ impl Pure {
             Self::Power if a == 0.0 && b < 0.0 => {
                 return refuse(BAD_POWER, "zero raised to a negative power is undefined");
             }
-            Self::Power if a < 0.0 && a.is_finite() && b.is_finite() && b.fract() != 0.0 => {
+            Self::Power if a < 0.0 && b.is_finite() && b.fract() != 0.0 => {
                 let message =
                     "a negative number raised to a non-integer power yields a complex result";
                 return refuse(BAD_POWER, message);
@@ -483,6 +490,11 @@ fn power(base: &BigDecimal, exponent: &BigDecimal) -> Result<BigDecimal, SqlErro
             Sign::Plus => Ok(BigDecimal::zero().with_scale(least.max(16))),
         };
     }
+    if base.abs().is_one() {
+        let is_odd = !(times % BigDecimal::from(2)).is_zero();
+        let result = BigDecimal::from(if base.is_negative() && is_odd { -1 } else { 1 });
+        return Ok(result.with_scale(least.max(16)));
+    }
     // How many digits the result has before the decimal point.
     let first = base.abs() * BigDecimal::new(BigInt::one(), magnitude(base));
     let logarithm = magnitude(base) as f64 + first.to_f64().unwrap_or(1.0).log10();
@@ -536,7 +548,7 @@ fn time_out_of_range(ty: Type) -> SqlError {
 }
 
 /// Checks that a time is one that can be shown.
-fn moment(micros: i64, ty: Type) -> Result<Value, SqlError> {
+pub(super) fn moment(micros: i64, ty: Type) -> Result<Value, SqlError> {
     let time = DateTime::from_timestamp_micros(micros).filter(|t| t.year() >= 1);
     if time.is_none() {
         return Err(time_out_of_range(ty));
@@ -547,54 +559,61 @@ fn moment(micros: i64, ty: Type) -> Result<Value, SqlError> {
     })
 }
 
-fn zone_named(name: &str) -> Result<Tz, SqlError> {
-    Tz::from_str_insensitive(name).map_err(|_| {
+/// All nodes have to know the same rules, so they are those of the program and not of the machine.
+fn zone_named(name: &str) -> Result<TimeZone, SqlError> {
+    static ZONES: LazyLock<TimeZoneDatabase> = LazyLock::new(TimeZoneDatabase::bundled);
+    // Postgres takes these for abbreviations, which have no summer time.
+    let hours = match name.to_ascii_uppercase().as_str() {
+        "WET" => Some(0),
+        "CET" | "MET" => Some(1),
+        "EET" => Some(2),
+        _ => None,
+    };
+    if let Some(hours) = hours {
+        return Ok(TimeZone::fixed(tz::offset(hours)));
+    }
+    ZONES.get(name).map_err(|_| {
         let message = format!("time zone \"{name}\" not recognized");
         SqlError::new(code::INVALID_PARAMETER, message)
             .hint("Use a name such as 'Europe/Berlin' or 'UTC'.")
     })
 }
 
-/// The library only knows the rules of each year until 2037. They go on in the same way, so this gives a time with the same
-/// month, day and day of the week before that.
-fn with_known_rules(time: NaiveDateTime) -> NaiveDateTime {
-    if time.year() <= 2037 {
-        return time;
-    }
-    let first = |year| NaiveDate::from_ymd_opt(year, time.month(), 1).expect("a month has one");
-    let weekday = first(time.year()).weekday();
-    let year = (2027..=2037).find(|year| first(*year).weekday() == weekday);
-    let year = year.expect("these years have months that begin with each day of the week");
-    // Only the last day of a February can be missing there.
-    time.with_year(year)
-        .unwrap_or_else(|| first(year).and_time(time.time()))
+/// The time for the library, which only knows years up to 9999. The calendar begins again every 400 years.
+fn civil_time(time: NaiveDateTime) -> civil::DateTime {
+    let year = match time.year() {
+        year @ ..9_000 => year,
+        year => 8_000 + year % 400,
+    };
+    let time_of_day = civil::time(
+        time.hour() as i8,
+        time.minute() as i8,
+        time.second() as i8,
+        time.and_utc().timestamp_subsec_nanos() as i32,
+    );
+    civil::date(year as i16, time.month() as i8, time.day() as i8).to_datetime(time_of_day)
 }
 
-fn in_zone(micros: i64, zone: Tz) -> Result<Value, SqlError> {
+fn in_zone(micros: i64, zone: &TimeZone) -> Result<Value, SqlError> {
     let out_of_range = || time_out_of_range(Type::Timestamp);
     let time = DateTime::from_timestamp_micros(micros).ok_or_else(out_of_range)?;
-    let offset = zone.offset_from_utc_datetime(&with_known_rules(time.naive_utc()));
-    let offset = offset.fix();
-    let shift = i64::from(offset.local_minus_utc()) * 1_000_000;
+    let time = Offset::UTC.to_timestamp(civil_time(time.naive_utc()));
+    let offset = zone.to_offset(time.map_err(|_| out_of_range())?);
+    let shift = i64::from(offset.seconds()) * 1_000_000;
     moment(micros + shift, Type::Timestamp)
 }
 
-fn of_zone(micros: i64, zone: Tz) -> Result<Value, SqlError> {
+fn of_zone(micros: i64, zone: &TimeZone) -> Result<Value, SqlError> {
     let out_of_range = || time_out_of_range(Type::Timestamptz);
     let time = DateTime::from_timestamp_micros(micros).ok_or_else(out_of_range)?;
-    let local = with_known_rules(time.naive_utc());
-    let offset = match zone.offset_from_local_datetime(&local) {
-        LocalResult::Single(offset) => offset,
+    let local = civil_time(time.naive_utc());
+    let offset = match zone.to_ambiguous_timestamp(local).offset() {
+        AmbiguousOffset::Unambiguous { offset } => offset,
         // When the clocks go back, Postgres takes the second time, and when they go forward, it goes on as before.
-        LocalResult::Ambiguous(_, second) => second,
-        LocalResult::None => {
-            let before = local.checked_sub_signed(TimeDelta::hours(3));
-            let before = before.ok_or_else(out_of_range)?;
-            let offset = zone.offset_from_local_datetime(&before).earliest();
-            offset.ok_or_else(out_of_range)?
-        }
+        AmbiguousOffset::Fold { after, .. } => after,
+        AmbiguousOffset::Gap { before, .. } => before,
     };
-    let shift = i64::from(offset.fix().local_minus_utc()) * 1_000_000;
+    let shift = i64::from(offset.seconds()) * 1_000_000;
     moment(micros - shift, Type::Timestamptz)
 }
 
@@ -733,6 +752,19 @@ fn no_unit(unit: &str, ty: Type, is_known: bool) -> SqlError {
     }
 }
 
+/// The microseconds in a unit, if it always has as many.
+fn size_of_unit(name: &str) -> Option<i64> {
+    match unit_named(name).as_str() {
+        "microseconds" => Some(1),
+        "milliseconds" => Some(1_000),
+        "second" => Some(1_000_000),
+        "minute" => Some(60_000_000),
+        "hour" => Some(3_600_000_000),
+        "day" => Some(MICROS_PER_DAY),
+        _ => None,
+    }
+}
+
 /// `date_trunc`: the start of the year, month, hour and so on.
 fn truncated(name: &str, of: &Value) -> Result<Value, SqlError> {
     let (micros, ty) = match of {
@@ -741,16 +773,7 @@ fn truncated(name: &str, of: &Value) -> Result<Value, SqlError> {
         of => unreachable!("{of:?} is not a time"),
     };
     let unit = unit_named(name);
-    let size = match unit.as_str() {
-        "microseconds" => Some(1),
-        "milliseconds" => Some(1_000),
-        "second" => Some(1_000_000),
-        "minute" => Some(60_000_000),
-        "hour" => Some(3_600_000_000),
-        "day" => Some(MICROS_PER_DAY),
-        _ => None,
-    };
-    if let Some(size) = size {
+    if let Some(size) = size_of_unit(name) {
         return moment(micros - micros.rem_euclid(size), ty);
     }
     let time = DateTime::from_timestamp_micros(micros).ok_or_else(|| time_out_of_range(ty))?;

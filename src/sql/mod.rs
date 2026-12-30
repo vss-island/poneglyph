@@ -22,6 +22,7 @@ pub(crate) mod select;
 mod sequence;
 pub(crate) mod session;
 mod system;
+mod templates;
 #[cfg(test)]
 mod testing;
 pub(crate) mod value;
@@ -60,6 +61,7 @@ pub struct Database {
     has_other_nodes: bool,
     /// What the joins that are running use.
     join_memory: memory::Meter,
+    templates: templates::Templates,
     /// The numbers of sequences that this node can hand out.
     blocks: sequence::Blocks,
 }
@@ -128,6 +130,7 @@ impl Database {
             catalog: RwLock::new(Arc::new(catalog)),
             has_other_nodes,
             join_memory: memory::Meter::default(),
+            templates: templates::Templates::default(),
             blocks: sequence::Blocks::default(),
         })
     }

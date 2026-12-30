@@ -1,21 +1,33 @@
 //! Bytes as text, for `encode` and `decode`.
 
 use super::error::{SqlError, code};
+use super::expr::check_text_len;
 use super::value::{bytes_of_escapes, bytes_of_hex};
 
 const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-/// Postgres begins a new line after so many characters of base64.
-const LINE: usize = 76;
+/// Postgres ends a line after so many bytes in base64.
+const LINE: usize = 57;
 
 pub(super) fn encode(bytes: &[u8], format: &str) -> Result<String, SqlError> {
-    Ok(match format.to_ascii_lowercase().as_str() {
+    let format = format.to_ascii_lowercase();
+    // Before it is made, because it can be four times as long.
+    check_text_len(match format.as_str() {
+        "hex" => bytes.len() * 2,
+        "base64" => bytes.len().div_ceil(3) * 4 + bytes.len() / LINE,
+        _ => {
+            let lengths = bytes.iter().map(|b| match b {
+                0 | 128.. => 4,
+                b'\\' => 2,
+                _ => 1,
+            });
+            lengths.sum()
+        }
+    })?;
+    Ok(match format.as_str() {
         "hex" => bytes.iter().map(|b| format!("{b:02x}")).collect(),
         "base64" => {
             let mut text = String::with_capacity(bytes.len() / 3 * 4 + 4);
             for (index, chunk) in bytes.chunks(3).enumerate() {
-                if index > 0 && (index * 4).is_multiple_of(LINE) {
-                    text.push('\n');
-                }
                 let byte = |i: usize| u32::from(chunk.get(i).copied().unwrap_or(0));
                 let bits = byte(0) << 16 | byte(1) << 8 | byte(2);
                 for digit in 0..4 {
@@ -23,6 +35,9 @@ pub(super) fn encode(bytes: &[u8], format: &str) -> Result<String, SqlError> {
                         true => DIGITS[(bits >> (18 - 6 * digit) & 63) as usize].into(),
                         false => '=',
                     });
+                }
+                if chunk.len() == 3 && index % (LINE / 3) == LINE / 3 - 1 {
+                    text.push('\n');
                 }
             }
             text
@@ -35,7 +50,7 @@ pub(super) fn encode(bytes: &[u8], format: &str) -> Result<String, SqlError> {
             });
             bytes.collect()
         }
-        _ => return Err(no_format(format)),
+        _ => return Err(no_format(&format)),
     })
 }
 

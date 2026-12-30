@@ -48,12 +48,21 @@ use crate::sql::{Database, SERVER_VERSION};
 /// There are no passwords and no encryption yet, so anyone who can reach the listener's address
 /// can read and write everything.
 pub fn serve(database: Arc<Database>, listener: TcpListener) -> io::Result<()> {
+    serve_until(database, listener, std::future::pending())
+}
+
+/// Like [`serve`], but closes all connections and returns once `stop` is ready.
+pub fn serve_until(
+    database: Arc<Database>,
+    listener: TcpListener,
+    stop: impl Future<Output = ()>,
+) -> io::Result<()> {
     listener.set_nonblocking(true)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .thread_stack_size(STACK_SIZE)
         .enable_all()
         .build()?;
-    runtime.block_on(async {
+    let accept = async {
         let listener = tokio::net::TcpListener::from_std(listener)?;
         loop {
             let socket = match listener.accept().await {
@@ -73,6 +82,12 @@ pub fn serve(database: Arc<Database>, listener: TcpListener) -> io::Result<()> {
                 None,
                 Handlers(connection),
             ));
+        }
+    };
+    runtime.block_on(async {
+        tokio::select! {
+            result = accept => result,
+            () = stop => Ok(()),
         }
     })
 }
@@ -349,7 +364,7 @@ impl QueryParser for Connection {
         };
         let prepared = run(sql.len(), prepare).await?;
         Ok(Some(Statement {
-            prepared: Arc::new(prepared.map_err(user_error)?),
+            prepared: prepared.map_err(user_error)?,
             len: sql.len(),
         }))
     }

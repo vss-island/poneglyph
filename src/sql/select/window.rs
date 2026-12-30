@@ -13,6 +13,7 @@ use super::computed::{Items, check_series};
 use super::part::float_total;
 use super::*;
 use crate::sql::bind::{Bound, Frame, Units, Window, WindowCall, WindowFunction, WindowOrder};
+use crate::sql::float::Double;
 use crate::sql::plan::Windowed;
 
 type Values = Vec<Value>;
@@ -489,6 +490,8 @@ struct Sliding {
     /// How many values have so many decimal places. The sum has as many as the longest of them.
     scales: BTreeMap<i64, usize>,
     float: f64,
+    /// How many of the numbers in `float` are infinite.
+    infinite: usize,
     /// Whether numbers were taken out of `float`. What is left can't be computed from the sum, which was rounded.
     must_add_again: bool,
     /// For the smallest or largest value: the rows that can still have it, the best one first.
@@ -504,7 +507,8 @@ impl Sliding {
             integer: 0,
             numeric: BigDecimal::default(),
             scales: BTreeMap::new(),
-            float: 0.0,
+            float: -0.0,
+            infinite: 0,
             must_add_again: false,
             best: VecDeque::new(),
         }
@@ -525,7 +529,8 @@ impl Sliding {
             self.rows.end += 1;
         }
         if std::mem::take(&mut self.must_add_again) {
-            self.float = self.rows.clone().filter_map(|row| float(value(row))).sum();
+            let floats = self.rows.clone().filter_map(|row| float(value(row)));
+            self.float = floats.fold(-0.0, |sum, n| sum + n);
         }
     }
 
@@ -550,7 +555,11 @@ impl Sliding {
                 self.best.push_back(row);
             }
             (_, Value::Int(n)) => self.integer += i128::from(*n),
-            (_, Value::Real(_) | Value::Double(_)) => self.float += float(new).unwrap_or(0.0),
+            (_, Value::Real(_) | Value::Double(_)) => {
+                let n = float(new).expect("it is one");
+                self.float += n;
+                self.infinite += usize::from(n.is_infinite());
+            }
             (_, Value::Numeric(n)) => {
                 self.numeric += n;
                 *self.scales.entry(n.fractional_digit_count()).or_default() += 1;
@@ -572,7 +581,11 @@ impl Sliding {
                 }
             }
             (_, Value::Int(n)) => self.integer -= i128::from(*n),
-            (_, Value::Real(_) | Value::Double(_)) => self.must_add_again = true,
+            (_, Value::Real(_) | Value::Double(_)) => {
+                let is_infinite = float(value).is_some_and(f64::is_infinite);
+                self.infinite -= usize::from(is_infinite);
+                self.must_add_again = true;
+            }
             (_, Value::Numeric(n)) => {
                 self.numeric -= n;
                 if let btree_map::Entry::Occupied(mut e) =
@@ -602,10 +615,9 @@ impl Sliding {
                 Value::Int(sum.map_err(|_| out_of_range(Type::Int8))?)
             }
             AggregateKind::Sum | AggregateKind::Avg if ty.is_float() => {
-                let mut floats = self.rows.clone().filter_map(|row| float(value(row)));
-                let has_infinity = self.float.is_infinite() && floats.any(|n: f64| n.is_infinite());
+                let sum = Double::checked(self.float, self.infinite > 0, true)?.0;
                 let count = (self.kind == AggregateKind::Avg).then_some(self.count as u64);
-                float_total(self.float, count, has_infinity, ty)?
+                float_total(sum, count, ty)?
             }
             AggregateKind::Sum => Value::Numeric(sum()?),
             AggregateKind::Avg => {

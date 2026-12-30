@@ -415,10 +415,8 @@ struct Total {
     integer: i128,
     #[serde(with = "numeric")]
     numeric: BigDecimal,
-    /// For sums of floating point numbers.
+    /// For sums of floating point numbers. Only infinite if one of them was.
     float: f64,
-    /// Whether one of them was infinite.
-    has_infinity: bool,
     /// The smallest or largest value.
     best: Option<Value>,
     /// With `DISTINCT`, all values so far. They are only added up at the end.
@@ -487,20 +485,20 @@ fn put_together(mut list: Vec<Listed>, aggregate: &Aggregate) -> Result<Value, S
     Ok(Value::Text(result))
 }
 
+/// Adds two floating point numbers. Without a check, too large sums of both signs would become NaN.
+fn add_floats(a: f64, b: f64) -> Result<f64, SqlError> {
+    let may_be_infinite = a.is_infinite() || b.is_infinite();
+    Ok(Double::checked(a + b, may_be_infinite, true)?.0)
+}
+
 /// The sum of floating point numbers as a value of this type, or their average if there is a `count`.
-pub(super) fn float_total(
-    sum: f64,
-    count: Option<u64>,
-    has_infinity: bool,
-    ty: Type,
-) -> Result<Value, SqlError> {
-    let sum = Double::checked(sum, has_infinity, true)?.0;
+pub(super) fn float_total(sum: f64, count: Option<u64>, ty: Type) -> Result<Value, SqlError> {
     let result = match count {
-        Some(count) => sum / count as f64,
+        Some(count) => (sum + 0.0) / count as f64, // An average is never -0.
         None => sum,
     };
     Ok(match ty {
-        Type::Real => Value::Real(Real::checked(result as f32, has_infinity, true)?),
+        Type::Real => Value::Real(Real::checked(result as f32, sum.is_infinite(), true)?),
         _ => Value::Double(Double(result)),
     })
 }
@@ -528,8 +526,7 @@ impl Total {
             count: 0,
             integer: 0,
             numeric: BigDecimal::default(),
-            float: 0.0,
-            has_infinity: false,
+            float: -0.0, // This changes no sum, but 0 would make 0 of -0.
             best: None,
             values: (aggregate.distinct && aggregate.listing.is_none()).then(HashSet::new),
             list: Vec::new(),
@@ -561,12 +558,10 @@ impl Total {
             }
             (AggregateKind::Min | AggregateKind::Max, value) => self.keep_best(value),
             (AggregateKind::Sum | AggregateKind::Avg, Value::Real(n)) => {
-                self.float += f64::from(n.0);
-                self.has_infinity |= n.0.is_infinite();
+                self.float = add_floats(self.float, n.0.into())?;
             }
             (AggregateKind::Sum | AggregateKind::Avg, Value::Double(n)) => {
-                self.float += n.0;
-                self.has_infinity |= n.0.is_infinite();
+                self.float = add_floats(self.float, n.0)?;
             }
             (kind, value) => unreachable!("{kind:?} of {value:?}"),
         }
@@ -642,8 +637,7 @@ impl Total {
         }
         self.count += other.count;
         self.integer += other.integer;
-        self.float += other.float;
-        self.has_infinity |= other.has_infinity;
+        self.float = add_floats(self.float, other.float)?;
         self.numeric = check_numeric(add(std::mem::take(&mut self.numeric), other.numeric))?;
         if let Some(value) = other.best {
             self.keep_best(value);
@@ -665,11 +659,29 @@ impl Total {
             }
             AggregateKind::Sum | AggregateKind::Avg if aggregate.ty.is_float() => {
                 let count = (self.kind == AggregateKind::Avg).then_some(self.count);
-                float_total(self.float, count, self.has_infinity, aggregate.ty)?
+                float_total(self.float, count, aggregate.ty)?
             }
             AggregateKind::Sum => Value::Numeric(self.numeric),
             AggregateKind::Avg => Value::Numeric(divide(&self.numeric, &self.count.into())),
             AggregateKind::Min | AggregateKind::Max => self.best.unwrap_or(Value::Null),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One shard can have large numbers with a plus, and another one with a minus.
+    #[test]
+    fn too_large_sums_of_two_shards_are_no_result() {
+        assert!(add_floats(1e308, 1e308).is_err());
+        assert!(add_floats(-1e308, -1e308).is_err());
+        assert_eq!(add_floats(f64::INFINITY, 1e308).unwrap(), f64::INFINITY);
+        assert!(
+            add_floats(f64::INFINITY, f64::NEG_INFINITY)
+                .unwrap()
+                .is_nan()
+        );
     }
 }

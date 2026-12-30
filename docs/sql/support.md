@@ -69,6 +69,6 @@ into the box to search this page.
 | `EXPLAIN`, `ANALYZE`, `VACUUM` | No | There is nothing to vacuum |
 | `\d`, `\dt` and the system tables | Mostly | See [Queries](queries.md#system-tables) |
 | Users, passwords, `GRANT` | No | Clients can only connect from the server's machine |
-| Time zones other than UTC | No | Give a time with its zone, such as `'2026-12-28 13:30:00+01'` |
+| `SET TIME ZONE` to another one than UTC | No | Convert times with `AT TIME ZONE`, or give one with its zone, such as `'2026-12-28 13:30:00+01'` |
 
 </div>

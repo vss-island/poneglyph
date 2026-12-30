@@ -490,7 +490,12 @@ impl<'a> Binder<'a> {
     }
 
     /// Binds two expressions that are compared with each other.
-    fn pair(&mut self, op: &str, a: Typed, b: Typed) -> Result<(Box<Expr>, Box<Expr>), SqlError> {
+    pub fn pair(
+        &mut self,
+        op: &str,
+        a: Typed,
+        b: Typed,
+    ) -> Result<(Box<Expr>, Box<Expr>), SqlError> {
         if let (Some(x), Some(y)) = (a.ty, b.ty)
             && !are_comparable(x, y)
         {
@@ -630,7 +635,16 @@ impl<'a> Binder<'a> {
             } => {
                 let value = self.bind(expr)?;
                 let list = vec![value, self.bind(low)?, self.bind(high)?];
-                let list = self.type_as_first(list)?;
+                let mut list = self.type_as_first(list)?;
+                if needs_pairs(&mut list) {
+                    let [value, low, high] = <[Typed; 3]>::try_from(list).expect("three went in");
+                    let (a, low) = self.pair(">=", value.clone(), low)?;
+                    let (b, high) = self.pair("<=", value, high)?;
+                    let low = Expr::Compare(CompareOp::GreaterOrEqual, a, low);
+                    let high = Expr::Compare(CompareOp::LessOrEqual, b, high);
+                    let both = Expr::And(low.into(), high.into());
+                    return Ok(Typed::new(negate(both, *negated), Type::Bool));
+                }
                 let (list, _) = self.unify(list, "BETWEEN")?;
                 let [value, low, high] = <[Expr; 3]>::try_from(list)
                     .expect("three went in")
@@ -745,13 +759,15 @@ impl<'a> Binder<'a> {
                 expr,
                 substring_from,
                 substring_for,
+                shorthand,
                 ..
             } => {
                 let one = ast::Expr::value(ast::Value::Number("1".into(), false));
                 let mut args = vec![&**expr];
                 args.push(substring_from.as_deref().unwrap_or(&one));
                 args.extend(substring_for.as_deref());
-                self.bind_special("substring", &args)
+                let name = if *shorthand { "substr" } else { "substring" };
+                self.bind_special(name, &args)
             }
             ast::Expr::Trim {
                 trim_where,
@@ -874,6 +890,16 @@ impl<'a> Binder<'a> {
                 let otherwise = Box::new(results.pop().expect("the else was just added"));
                 if operand.is_some() {
                     tests = self.type_as_first(tests)?;
+                    if needs_pairs(&mut tests) {
+                        let operand = tests.remove(0);
+                        let same = tests.into_iter().map(|test| {
+                            let (a, b) = self.pair("=", operand.clone(), test)?;
+                            Ok(Expr::Compare(CompareOp::Equal, a, b))
+                        });
+                        let same = same.collect::<Result<Vec<_>, SqlError>>()?;
+                        let branches = same.into_iter().zip(results).collect();
+                        return Ok(Typed::new(Expr::Case(branches, otherwise), ty));
+                    }
                 }
                 let (mut tests, _) = self.unify(tests, "CASE/WHEN")?;
                 let operand = operand.as_ref().map(|_| Box::new(tests.remove(0)));
@@ -1195,13 +1221,7 @@ impl<'a> Binder<'a> {
             ast::Value::Null => null(),
             ast::Value::Boolean(b) => Typed::new(Expr::Const(Value::Bool(*b)), Type::Bool),
             ast::Value::Number(text, false) => {
-                let integer = [Type::Int4, Type::Int8]
-                    .into_iter()
-                    .find_map(|ty| Some((Value::parse(text, ty).ok()?, ty)));
-                let (value, ty) = match integer {
-                    Some(found) => found,
-                    None => (Value::parse(text, Type::Numeric)?, Type::Numeric),
-                };
+                let (value, ty) = Value::of_number(text)?;
                 Typed::new(Expr::Const(value), ty)
             }
             ast::Value::SingleQuotedString(text) | ast::Value::EscapedStringLiteral(text) => {
@@ -1676,6 +1696,17 @@ impl<'a> Binder<'a> {
                 return Ok(Some(Typed::new(call, Type::Timestamptz)));
             }
             _ => {}
+        }
+        // Postgres takes a text such as '3' for a regular expression here, but not in `substr`.
+        let is_text = |e: &Typed| e.ty.is_none() && e.expr != Expr::Const(Value::Null);
+        if name == "substring"
+            && let [_, rest @ ..] = args
+            && !rest.is_empty()
+            && rest.iter().all(is_text)
+        {
+            return Err(SqlError::unsupported("substring with a pattern").hint(
+                "Give the place of the first character as a number, or cast it to integer.",
+            ));
         }
         let mut best: Option<(usize, &[Type], Type, Pure)> = None;
         for (known, types, result, function) in SIGNATURES {
@@ -2379,6 +2410,22 @@ fn wider_moment(a: Type, b: Type) -> Type {
     let order = [Type::Timestamptz, Type::Timestamp];
     let wider = order.into_iter().find(|ty| [a, b].contains(ty));
     wider.unwrap_or(Type::Date)
+}
+
+/// Whether an exact number is compared with exact and floating point numbers. If all became floating point numbers, large
+/// exact ones that differ could be equal. A random value can't be computed for each of them, so it stays as it is.
+fn needs_pairs(list: &mut [Typed]) -> bool {
+    let [value, others @ ..] = list else {
+        return false;
+    };
+    let has = |is: fn(Type) -> bool| others.iter().any(|e| e.ty.is_some_and(is));
+    let is_mixed =
+        value.ty.is_some_and(Type::is_exact) && has(Type::is_exact) && has(Type::is_float);
+    let mut is_random = false;
+    if is_mixed {
+        value.expr.visit(&mut |e| is_random |= e.is_random());
+    }
+    is_mixed && !is_random
 }
 
 /// Whether both are numbers in the system tables, or one is and the other an integer.
