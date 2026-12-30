@@ -68,11 +68,12 @@ into the box to search this page.
 | `CREATE TYPE … AS ENUM`, `ALTER TYPE`, `DROP TYPE` | Yes | See [Enums](types.md#enums) |
 | Ranges, domains and types with several fields | No | Use several columns, and a `CHECK` |
 | Arrays | Partly | With one dimension, and not in keys or [indexes](indexes.md). See [arrays](types.md#arrays) |
-| `LIKE`, `ILIKE`, `~`, `~*` | Yes | Also written `~~` and `~~*`. `SIMILAR TO` and `LIKE ANY` don't exist. See [Functions and operators](functions.md) |
+| `LIKE`, `ILIKE`, `~`, `~*` | Yes | Also written `~~` and `~~*`. `LIKE ANY (…)` compares with several patterns. `SIMILAR TO` doesn't exist. See [Functions and operators](functions.md) |
 | `extract`, `date_trunc`, `substring`, `trim`, `round` and many more | Yes | See [Functions and operators](functions.md) |
 | `to_char`, `to_date`, `to_number`, `regexp_replace` | Yes | See [Functions and operators](functions.md) |
 | `PREPARE`, `EXECUTE`, `DEALLOCATE` | Yes | Also the prepared statements that drivers use |
-| Cursors, `LISTEN`, `NOTIFY` | No | |
+| `DECLARE`, `FETCH`, `MOVE`, `CLOSE` | Mostly | No `BINARY` or `WHERE CURRENT OF`. See [Cursors](queries.md#cursors) |
+| `LISTEN`, `NOTIFY` | No | |
 | `statement_timeout`, Ctrl-C in `psql`, `pg_cancel_backend` | Yes | See [Settings and time limits](settings.md) |
 | `EXPLAIN` | Mostly | Without costs, and only as text. See [EXPLAIN](explain.md) |
 | `ANALYZE`, `VACUUM` | Yes | Accepted, but there is nothing to do |

@@ -727,6 +727,7 @@ impl Limit {
                 }
                 Value::Numeric(n)
             }
+            (Limit::Seconds(_), value) if value.infinite().is_some() => value,
             (Limit::Seconds(digits), Value::Timestamptz(t)) => {
                 round_moment(t, digits, Type::Timestamptz)?
             }

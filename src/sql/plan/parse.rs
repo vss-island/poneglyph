@@ -15,7 +15,7 @@ use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::{Span, Token, TokenWithSpan, Tokenizer, Word};
 
 use super::Plan;
-use super::with_table_queries;
+use super::{with_cursors, with_table_queries};
 use crate::sql::error::{SqlError, code};
 
 /// The text without the spaces and comments at the beginning. This runs for every statement, so it
@@ -122,7 +122,8 @@ fn parse_with<T: VisitMut>(
     let dialect = PostgreSqlDialect {};
     let tokens = tokens_of(sql)?;
     check_depth(tokens.iter().map(|t| &t.token))?;
-    let tokens = with_conflicts(with_operators(with_signs(tokens)));
+    let tokens = with_conflicts(with_operators(with_signs(with_cursors(tokens))));
+    let tokens = with_patterns(with_whole_tables(tokens));
     let has_power = tokens.iter().any(|t| t.token == Token::Caret);
     let has_complement = tokens.iter().any(|t| t.token == Token::Tilde);
     let tokens = with_views(with_sequences(with_comments(with_constraints(tokens))));
@@ -733,6 +734,100 @@ fn with_operators(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     tokens
 }
 
+/// The token's keyword, if it isn't a name in quotes.
+fn keyword(token: &Token) -> Keyword {
+    match token {
+        Token::Word(w) if w.quote_style.is_none() => w.keyword,
+        _ => Keyword::NoKeyword,
+    }
+}
+
+/// Writes `LIKE ANY (…)` as `~~ ANY (…)`, which means the same and which the parser knows.
+fn with_patterns(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    use Keyword::{ALL, ANY, ILIKE, LIKE, NOT, SOME};
+    if !tokens
+        .iter()
+        .any(|t| matches!(keyword(&t.token), LIKE | ILIKE))
+    {
+        return tokens;
+    }
+    let mut result: Vec<TokenWithSpan> = Vec::with_capacity(tokens.len());
+    let is_space = |t: &TokenWithSpan| matches!(t.token, Token::Whitespace(_));
+    for (place, token) in tokens.iter().enumerate() {
+        let like = keyword(&token.token);
+        let mut next = tokens[place + 1..].iter().filter(|t| !is_space(t));
+        let is_quantified = matches!(like, LIKE | ILIKE)
+            && next
+                .next()
+                .is_some_and(|t| matches!(keyword(&t.token), ANY | ALL | SOME))
+            && next.next().is_some_and(|t| t.token == Token::LParen);
+        if !is_quantified {
+            result.push(token.clone());
+            continue;
+        }
+        let before = result.iter().rposition(|t| !is_space(t));
+        let not = before.filter(|place| keyword(&result[*place].token) == NOT);
+        if let Some(not) = not {
+            result.truncate(not);
+        }
+        let operator = match (not.is_some(), like) {
+            (false, LIKE) => Token::DoubleTilde,
+            (false, _) => Token::DoubleTildeAsterisk,
+            (true, LIKE) => Token::ExclamationMarkDoubleTilde,
+            (true, _) => Token::ExclamationMarkDoubleTildeAsterisk,
+        };
+        result.push(TokenWithSpan::new(operator, token.span));
+    }
+    result
+}
+
+/// Writes `TABLE t` as `SELECT * FROM t`, which means the same.
+fn with_whole_tables(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    use Keyword::{ALL, AS, DISTINCT, EXCEPT, FOR, INSERT, INTERSECT, TABLE, UNION};
+    if !tokens.iter().any(|t| keyword(&t.token) == TABLE) {
+        return tokens;
+    }
+    let mut result: Vec<TokenWithSpan> = Vec::with_capacity(tokens.len());
+    // The first word of the statement, and the token before this one.
+    let (mut first, mut last) = (Keyword::NoKeyword, Token::SemiColon);
+    let mut place = 0;
+    while let Some(token) = tokens.get(place) {
+        place += 1;
+        if matches!(token.token, Token::Whitespace(_)) {
+            result.push(token.clone());
+            continue;
+        }
+        let now = keyword(&token.token);
+        let begins = last == Token::SemiColon;
+        if begins {
+            first = now;
+        }
+        let has_name = tokens[place..]
+            .iter()
+            .find(|t| !matches!(t.token, Token::Whitespace(_)))
+            .is_some_and(|t| matches!(t.token, Token::Word(_)));
+        let is_query = begins
+            || matches!(last, Token::LParen | Token::RParen)
+            || matches!(
+                keyword(&last),
+                UNION | EXCEPT | INTERSECT | ALL | DISTINCT | AS | FOR
+            )
+            || first == INSERT;
+        last = token.token.clone();
+        if now == TABLE && has_name && is_query {
+            let words = [
+                Token::make_keyword("SELECT"),
+                Token::Mul,
+                Token::make_keyword("FROM"),
+            ];
+            result.extend(words.map(|word| TokenWithSpan::new(word, token.span)));
+            continue;
+        }
+        result.push(token.clone());
+    }
+    result
+}
+
 /// Puts parentheses around the `SELECT 1` of `INSERT INTO t SELECT 1 ON CONFLICT …`, because the parser takes the `ON` for the
 /// name of the column. If there is anything behind the columns, such as `FROM`, it doesn't.
 fn with_conflicts(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
@@ -748,10 +843,6 @@ fn with_conflicts(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         Keyword::FETCH,
         Keyword::VALUES,
     ];
-    let keyword = |token: &Token| match token {
-        Token::Word(w) if w.quote_style.is_none() => w.keyword,
-        _ => Keyword::NoKeyword,
-    };
     if !tokens
         .iter()
         .any(|t| keyword(&t.token) == Keyword::CONFLICT)

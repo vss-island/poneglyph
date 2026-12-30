@@ -22,10 +22,12 @@ use pgwire::api::cancel::CancelHandler;
 use pgwire::api::copy::send_copy_in_response;
 use pgwire::api::portal::{Format, Portal};
 use pgwire::api::query::{
-    ExtendedQueryHandler, SimpleQueryHandler, send_execution_response, send_query_response,
-    send_ready_for_query,
+    ExtendedQueryHandler, SimpleQueryHandler, send_describe_response, send_execution_response,
+    send_query_response, send_ready_for_query,
 };
-use pgwire::api::results::{CopyResponse, FieldFormat, FieldInfo, QueryResponse, Response, Tag};
+use pgwire::api::results::{
+    CopyResponse, DescribePortalResponse, FieldFormat, FieldInfo, QueryResponse, Response, Tag,
+};
 use pgwire::api::stmt::{QueryParser, StoredStatement};
 use pgwire::api::store::{Entry, PortalStore};
 use pgwire::api::{
@@ -37,7 +39,7 @@ use pgwire::messages::cancel::CancelRequest;
 use pgwire::messages::copy::{CopyData, CopyDone, CopyOutResponse};
 use pgwire::messages::data::DataRow;
 use pgwire::messages::extendedquery::{
-    Bind, BindComplete, Describe, Execute, Parse, ParseComplete,
+    Bind, BindComplete, Describe, Execute, Parse, ParseComplete, TARGET_TYPE_BYTE_PORTAL,
 };
 use pgwire::messages::response::{EmptyQueryResponse, TransactionStatus};
 use pgwire::messages::simplequery::Query;
@@ -684,6 +686,21 @@ impl ExtendedQueryHandler for Connection {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
+        // A cursor of `DECLARE` can be described like a portal, and psycopg does that.
+        if message.target_type == TARGET_TYPE_BYTE_PORTAL
+            && let Some(name) = message.name.as_deref()
+            && client.portal_store().get_portal(name).is_none()
+        {
+            let session = self.session(client.transaction_status()).await;
+            let columns = session.cursor_columns(name).map(<[_]>::to_vec);
+            drop(session);
+            if let Some(columns) = columns {
+                let columns = columns.into_iter().map(|c| (c.name, c.ty));
+                let fields = fields(columns, &Format::UnifiedText).map_err(user_error)?;
+                let answer = DescribePortalResponse::new(fields);
+                return send_describe_response(&mut Unflushed(client), &answer).await;
+            }
+        }
         self._on_describe(&mut Unflushed(client), message).await
     }
 

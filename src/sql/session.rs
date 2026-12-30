@@ -60,6 +60,7 @@ use views::{check_views, renew_tables_of_views, views_to_drop};
 use with_changes::Parts;
 
 pub(crate) use copy::CopyError;
+use cursors::Cursors;
 
 /// How long an UPDATE or DELETE without BEGIN tries again when others change the same rows.
 const MAX_RETRY: Duration = Duration::from_secs(10);
@@ -82,6 +83,8 @@ pub(crate) struct Session {
     numbers: Arc<Numbers>,
     /// Those of `PREPARE`, by their names.
     named: HashMap<String, Arc<Prepared>>,
+    /// Those that no transaction ends.
+    cursors: Cursors,
     /// The `COPY` that gets rows now.
     copy: Option<Copy>,
     settings: Settings,
@@ -136,6 +139,7 @@ struct Open {
     followed: Vec<Followed>,
     /// `None` as long as it hasn't changed any.
     settings: Option<SetHere>,
+    cursors: Cursors,
 }
 
 /// The writes of a transaction so far, see [`Transaction`].
@@ -186,6 +190,7 @@ struct Savepoint {
     holders: usize,
     deferred: DeferredMark,
     settings: Option<SetHere>,
+    cursors: usize,
     /// See [`Open::state`].
     #[cfg(test)]
     state: String,
@@ -375,10 +380,10 @@ impl Prepared {
         Ok(Some(new))
     }
 
-    /// Whether it is about a statement of `PREPARE`, which only its session knows.
+    /// Whether it is about a statement of `PREPARE` or a cursor, which only its session knows.
     fn needs_session(&self) -> bool {
         match &self.plan {
-            Some(Plan::Prepare(..) | Plan::Execute(_)) => true,
+            Some(Plan::Prepare(..) | Plan::Execute(_) | Plan::Fetch(_)) => true,
             Some(Plan::Explain(explain)) => matches!(explain.plan, Plan::Execute(_)),
             _ => false,
         }
@@ -444,6 +449,7 @@ impl Open {
             parts: None,
             followed: Vec::new(),
             settings: None,
+            cursors: Cursors::default(),
         }
     }
 
@@ -492,6 +498,7 @@ impl Open {
             holders: self.holders.mark(),
             deferred: self.deferred.mark(),
             settings: self.settings.clone(),
+            cursors: self.cursors.mark(),
             #[cfg(test)]
             state: self.state(),
         };
@@ -577,6 +584,7 @@ impl Open {
         self.expects_free.go_back(to.expects_free);
         self.holders.go_back(to.holders);
         self.deferred.go_back(&to.deferred);
+        self.cursors.go_back(to.cursors);
         self.parts = None;
         self.followed.clear();
         #[cfg(test)]
@@ -595,6 +603,7 @@ impl Session {
             can_guess: false,
             has_guessed: false,
             named: HashMap::new(),
+            cursors: Cursors::default(),
             copy: None,
             settings: Settings::default(),
             first_settings: Settings::default(),
@@ -1183,9 +1192,13 @@ impl Session {
             }
             Plan::DiscardAll => {
                 self.forget_prepared(None);
+                self.close_cursor(None)?;
                 self.set(&SetChange::All, false)?;
                 Ok(Outcome::Done("DISCARD ALL"))
             }
+            Plan::Declare(declaration) => self.declare(declaration, params).await,
+            Plan::Fetch(fetch) => self.fetch(fetch),
+            Plan::Close(name) => self.close_cursor(name.as_deref()),
             Plan::LockTable => {
                 if self.transaction.is_none() {
                     let message = "LOCK TABLE can only be used in transaction blocks";
@@ -2197,8 +2210,10 @@ impl Session {
         open.name_versions();
         open.keep_numbers(&self.db);
         let relied_on = open.number_new_tables(&self.db);
+        let cursors = std::mem::take(&mut open.cursors);
         if open.writes.is_empty() {
             self.settings = settings;
+            self.cursors.hold(cursors);
             return Ok(nothing);
         }
         let Open {
@@ -2313,6 +2328,7 @@ impl Session {
         };
         if result.is_ok() {
             self.settings = settings;
+            self.cursors.hold(cursors);
             self.numbers.keep_new(used_sequences.into_iter());
         }
         if result.is_ok() && sources.iter().any(is_change) {
@@ -3636,6 +3652,7 @@ mod cascade;
 mod comments;
 mod copy;
 mod create_table_as;
+mod cursors;
 mod deferred;
 mod new_tables;
 mod options;

@@ -1150,12 +1150,15 @@ impl<'a> Binder<'a> {
         array: &ast::Expr,
         is_all: bool,
     ) -> Result<Typed, SqlError> {
-        let Some(compare) = compare_op(op) else {
+        let compare = compare_op(op);
+        let of_patterns = pattern_op(op, is_all);
+        if compare.is_none() && of_patterns.is_none() {
             let what = if is_all { "ALL" } else { "ANY" };
             return Err(SqlError::unsupported(format!("{op} {what}")));
-        };
+        }
         if let ast::Expr::Subquery(query) = array
-            && let (CompareOp::Equal, false) | (CompareOp::NotEqual, true) = (compare, is_all)
+            && let (Some(CompareOp::Equal), false) | (Some(CompareOp::NotEqual), true) =
+                (compare, is_all)
         {
             let found = self.bind_in_subquery(value, query)?;
             let found = if is_all {
@@ -1183,6 +1186,16 @@ impl<'a> Binder<'a> {
             }
         };
         let (a, b) = (value.ty.unwrap_or(element), element);
+        let Some(compare) = compare else {
+            let function = of_patterns.expect("it is one of both");
+            // The text can have spaces at its end, as for a single pattern.
+            let value = with_spaces(value);
+            if value.ty.is_some_and(|ty| ty != Type::Text) || element != Type::Text {
+                return Err(no_operator(&op.to_string(), Some(a), Some(b)));
+            }
+            let args = vec![self.convert(value, Type::Text, false)?, array];
+            return Ok(Typed::new(Expr::Call(function, args), Type::Bool));
+        };
         if !are_comparable(a, b) {
             return Err(no_operator(&op.to_string(), Some(a), Some(b)));
         }
@@ -3481,6 +3494,23 @@ fn compare_op(op: &BinaryOperator) -> Option<CompareOp> {
         BinaryOperator::Gt => CompareOp::Greater,
         BinaryOperator::GtEq => CompareOp::GreaterOrEqual,
         _ => return None,
+    })
+}
+
+/// What compares a text with an array of patterns, if the operator is for patterns.
+fn pattern_op(op: &BinaryOperator, is_all: bool) -> Option<Function> {
+    let name = op.to_string();
+    let is_negated = name.starts_with('!');
+    let is_regex = match name.trim_start_matches('!').trim_end_matches('*') {
+        "~" => true,
+        "~~" => false,
+        _ => return None,
+    };
+    Some(Function::MatchesAny {
+        is_regex,
+        ignore_case: name.ends_with('*'),
+        is_negated,
+        is_all,
     })
 }
 

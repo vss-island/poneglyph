@@ -509,7 +509,6 @@ async fn what_is_not_supported_is_refused() {
         "SET TIME ZONE 'Asia/Kolkata'",
         "COPY t FROM '/tmp/file'",
         "LISTEN x",
-        "CLOSE x",
     ] {
         assert_eq!(failure(&client, sql).await.0, "0A000", "{sql}");
     }

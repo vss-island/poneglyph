@@ -1,0 +1,136 @@
+# LIKE with several patterns, TABLE as a query, and ONLY.
+statement ok
+CREATE TABLE a (id integer PRIMARY KEY, t text, c char(4), p text[])
+
+statement ok
+INSERT INTO a VALUES (1, 'Apple', 'ab', '{a%,A%}'), (2, 'pear', 'abcd', '{x,NULL}'), (3, NULL, NULL, '{}'), (4, 'a_%', '', NULL)
+
+query ?
+SELECT id FROM a WHERE t LIKE ANY (ARRAY['A%', '%r']) ORDER BY id
+----
+1
+2
+
+query ?
+SELECT id, t LIKE ANY (p), t LIKE ALL (p), t NOT LIKE ANY (p), t NOT LIKE ALL (p), t ILIKE ANY (p), t NOT ILIKE ALL (p), t LIKE SOME (p) FROM a ORDER BY id
+----
+1 t f t f t f t
+2 NULL f t NULL NULL NULL NULL
+3 f t f t f t f
+4 NULL NULL NULL NULL NULL NULL NULL
+
+query ?
+SELECT id, c LIKE ANY (ARRAY['ab', 'x']), c LIKE ANY ('{ab  ,abcd}'), t ~ ANY (ARRAY['^A', 'r$']), t ~* ALL (ARRAY['a', 'E']), t !~ ANY ('{a}'), t !~* ALL (p) FROM a ORDER BY id
+----
+1 f f t t t t
+2 f t t t f NULL
+3 NULL NULL NULL NULL NULL t
+4 f f f f f NULL
+
+query ?
+SELECT id FROM a WHERE NOT t LIKE ANY (ARRAY['A%', '%r']) ORDER BY id
+----
+4
+
+query ?
+SELECT id FROM a WHERE t LIKE ANY (SELECT substr(t, 1, 1) || '%' FROM a WHERE id < 3) ORDER BY id
+----
+1
+2
+
+query ?
+SELECT 'a\b' LIKE ANY (ARRAY['a\\b']), 'a%' ~~ ALL (ARRAY['a\%', 'a_']), 'x' LIKE ANY (NULL), NULL LIKE ANY (ARRAY['x']), 'x' LIKE ANY (ARRAY['x', NULL]), 'x' LIKE ALL (ARRAY['x', NULL]), 'x' LIKE ALL (ARRAY['y', NULL])
+----
+t t NULL NULL t NULL f
+
+query error (22025)
+SELECT 'ab' LIKE ANY (ARRAY['a\'])
+
+query error (2201B)
+SELECT 'ab' ~ ANY (ARRAY['('])
+
+query error (42883)
+SELECT 1 LIKE ANY (ARRAY['a'])
+
+query error (42883)
+SELECT 'a' LIKE ANY (ARRAY[1])
+
+query error (42809)
+SELECT t LIKE ANY (t) FROM a
+
+query ?
+SELECT "like" FROM (SELECT 1) AS x("like")
+----
+1
+
+query ?
+TABLE a ORDER BY 1
+----
+1 Apple "ab  " {a%,A%}
+2 pear abcd {x,NULL}
+3 NULL NULL {}
+4 a_% "    " NULL
+
+query ?
+TABLE a ORDER BY id DESC LIMIT 1
+----
+4 a_% "    " NULL
+
+query ?
+TABLE ONLY a ORDER BY id OFFSET 3
+----
+4 a_% "    " NULL
+
+query ?
+SELECT count(*) FROM (TABLE a) x
+----
+4
+
+query ?
+WITH x AS (TABLE a), y AS (SELECT 1) TABLE y
+----
+1
+
+query ?
+WITH ids AS (SELECT id FROM a) TABLE ids UNION ALL TABLE ids ORDER BY 1
+----
+1
+1
+2
+2
+3
+3
+4
+4
+
+statement ok
+CREATE TABLE one AS TABLE a WITH NO DATA
+
+statement ok
+CREATE VIEW v AS TABLE a
+
+statement ok
+INSERT INTO one TABLE a
+
+statement ok
+INSERT INTO one (id, t, c, p) TABLE v
+
+query ?
+SELECT count(*), count(p) FROM one
+----
+8 6
+
+query ?
+SELECT x.id FROM ONLY a AS x JOIN ONLY (one) ON x.id = one.id JOIN a * ON a.id = 1 WHERE x.id = 1
+----
+1
+1
+
+statement count 4
+UPDATE ONLY a SET t = 'x'
+
+statement count 4
+DELETE FROM ONLY a
+
+statement ok
+DROP TABLE a CASCADE

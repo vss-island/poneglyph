@@ -304,7 +304,7 @@ impl<'a> FromSql<'a> for Text {
             Type::TIMESTAMPTZ => timestamp(i64::from_be_bytes(raw.try_into()?)),
             Type::TIMESTAMP => {
                 let time = timestamp(i64::from_be_bytes(raw.try_into()?));
-                time.strip_suffix("+00").expect("it is in UTC").into()
+                time.trim_end_matches("+00").into()
             }
             Type::INTERVAL => {
                 let (micros, rest) = raw.split_at(8);
@@ -327,7 +327,7 @@ impl<'a> FromSql<'a> for Text {
                 }
                 let time = timestamp(time);
                 let time = time.split_once(' ').expect("a day and a time").1;
-                time.strip_suffix("+00").expect("it is in UTC").into()
+                time.trim_end_matches("+00").into()
             }
             Type::FLOAT4 => poneglyph::Real(f32::from_be_bytes(raw.try_into()?)).to_string(),
             Type::FLOAT8 => poneglyph::Double(f64::from_be_bytes(raw.try_into()?)).to_string(),
@@ -433,6 +433,9 @@ fn interval(micros: i64, days: i32, months: i32) -> String {
 
 /// Days since 2000-01-01.
 fn date(days: i32) -> String {
+    if let i32::MIN | i32::MAX = days {
+        return if days > 0 { "infinity" } else { "-infinity" }.into();
+    }
     let first = chrono::NaiveDate::from_ymd_opt(2000, 1, 1).unwrap();
     let day = first + chrono::TimeDelta::days(days.into());
     let text = day.format("%Y-%m-%d").to_string();
@@ -441,6 +444,9 @@ fn date(days: i32) -> String {
 
 /// Microseconds since 2000-01-01.
 fn timestamp(micros: i64) -> String {
+    if let i64::MIN | i64::MAX = micros {
+        return if micros > 0 { "infinity" } else { "-infinity" }.into();
+    }
     let t = chrono::DateTime::from_timestamp_micros(micros + 946_684_800_000_000).unwrap();
     let text = t.format("%Y-%m-%d %H:%M:%S.%6f").to_string();
     let text = text.trim_start_matches('+').trim_end_matches('0');

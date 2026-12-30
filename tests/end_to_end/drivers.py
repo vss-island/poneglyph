@@ -113,6 +113,16 @@ def with_psycopg():
             check(found, [(n, d, d) for n, d in enumerate(DOCUMENTS)])
         found = connection.execute("SELECT id FROM documents WHERE d @> %s", (Jsonb({"a": [1]}),)).fetchall()
         check(found, [(0,)])
+        with connection.transaction():
+            # With a name, it is a cursor on the server.
+            for binary in (False, True):
+                with connection.cursor("numbers", binary=binary, scrollable=True) as cursor:
+                    cursor.itersize = 30
+                    cursor.execute("SELECT n, n * 0.5 AS half FROM generate_series(1, %s) n ORDER BY n", (100,))
+                    check(cursor.description[1].name, "half")
+                    check([row[0] for row in cursor], list(range(1, 101)))
+                    cursor.scroll(-51)
+                    check(cursor.fetchone(), (51, decimal.Decimal("25.5")))
         with connection.pipeline():
             answers = [connection.execute("SELECT %s::int + 1", (n,)) for n in range(5)]
         check([a.fetchone()[0] for a in answers], [1, 2, 3, 4, 5])

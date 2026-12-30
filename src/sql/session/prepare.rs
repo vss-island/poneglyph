@@ -14,7 +14,7 @@ use crate::sql::plan::{
 use crate::sql::value::{Type, Value};
 
 impl Session {
-    /// Plans a statement that needs to know the prepared ones. `None` if it is another one.
+    /// Plans a statement that needs to know the prepared ones, or the cursors. `None` if it is another one.
     pub(super) fn plan_prepared(
         &self,
         statement: &Statement,
@@ -33,7 +33,7 @@ impl Session {
                 let plan = |inner: &Statement| self.plan_execute(inner, params);
                 Some(plan_explain(statement, plan))
             }
-            _ => None,
+            _ => self.plan_fetch(statement),
         }
     }
 

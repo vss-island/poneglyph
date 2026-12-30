@@ -12,7 +12,7 @@ use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 
 use super::error::{SqlError, code};
-use super::expr::{check_text_len, divide, multiply};
+use super::expr::{check_text_len, divide, multiply, no_distance};
 use super::float::Double;
 use super::format::{Number, date_from, format_number, format_time, moment_from, number_from};
 use super::interval::{self, Interval};
@@ -95,6 +95,8 @@ pub(crate) enum Pure {
     DateTrunc,
     MakeDate,
     ToTimestamp,
+    /// Whether it isn't `infinity`
+    IsFinite,
     /// `age`: the time between two moments, in years, months and days.
     Age,
     JustifyDays,
@@ -294,6 +296,10 @@ pub(super) const SIGNATURES: &[Signature] = {
         ("jsonb_insert", &[Jsonb, TEXTS, Jsonb], Jsonb, JsonInsert),
         ("jsonb_insert", &[Jsonb, TEXTS, Jsonb, Bool], Jsonb, JsonInsert),
         ("jsonb_contains", &[Jsonb, Jsonb], Bool, JsonContains),
+        ("isfinite", &[Date], Bool, IsFinite),
+        ("isfinite", &[Timestamp], Bool, IsFinite),
+        ("isfinite", &[Timestamptz], Bool, IsFinite),
+        ("isfinite", &[Interval], Bool, IsFinite),
         ("make_date", &[Int4, Int4, Int4], Date, MakeDate),
         ("to_timestamp", &[Double], Timestamptz, ToTimestamp),
     ]
@@ -400,6 +406,11 @@ impl Pure {
                     SqlError::new(code::DATETIME_OUT_OF_RANGE, "date field value out of range")
                 })?;
                 date(day.to_epoch_days().into())
+            }
+            (Self::IsFinite, [of]) => Ok(Value::Bool(of.infinite().is_none())),
+            (_, args) if args.iter().any(|arg| arg.infinite().is_some()) => self.of_infinite(args),
+            (Self::ToTimestamp, [Value::Double(seconds)]) if seconds.0.is_infinite() => {
+                Ok(Value::infinity(Type::Timestamptz, seconds.0 > 0.0))
             }
             (Self::ToTimestamp, [Value::Double(seconds)]) => {
                 let micros = (seconds.0 * 1e6).round_ties_even();
@@ -964,6 +975,79 @@ fn divide_to(a: &BigDecimal, b: &BigDecimal, digits: i64) -> BigDecimal {
     let (digits_a, scale_a) = a.as_bigint_and_exponent();
     let quotient = digits_a * BigInt::from(10).pow(shift as u32) / digits_b;
     BigDecimal::new(quotient, shift + scale_a - scale_b)
+}
+
+/// The parts of a moment that grow with it. `infinity` has these, and no others.
+const GROWING: [&str; 7] = [
+    "year",
+    "decade",
+    "century",
+    "millennium",
+    "julian",
+    "isoyear",
+    "epoch",
+];
+
+impl Pure {
+    /// The result if one of the arguments is `infinity` or `-infinity`.
+    fn of_infinite(self, args: &[Value]) -> Result<Value, SqlError> {
+        let infinite = |value: &Value, ty: Type| {
+            let is_later = value.infinite().expect("this was asked before");
+            Value::infinity(ty, is_later)
+        };
+        let is_infinite = |value: &Value| value.infinite().is_some();
+        let own_type = |value: &Value| match value {
+            Value::Timestamptz(_) => Type::Timestamptz,
+            Value::Timestamp(_) => Type::Timestamp,
+            _ => Type::Date,
+        };
+        Ok(match (self, args) {
+            (Self::Add, [Value::Interval(_), of] | [of, Value::Interval(_)])
+            | (Self::Subtract, [of, Value::Interval(_)]) => {
+                let ty = match own_type(of) {
+                    Type::Date => Type::Timestamp,
+                    ty => ty,
+                };
+                infinite(of, ty)
+            }
+            (Self::Subtract | Self::Age, _) => return Err(no_distance("timestamps")),
+            (Self::DateBin, [_, of, start]) if is_infinite(start) && !is_infinite(of) => {
+                let message = "origin out of range";
+                return Err(SqlError::new(code::DATETIME_OUT_OF_RANGE, message));
+            }
+            (Self::DateBin | Self::DateTrunc, [_, of, ..]) => infinite(of, own_type(of)),
+            (Self::InZone, [_, of]) => infinite(of, Type::Timestamp),
+            (Self::OfZone, [_, of]) => infinite(of, Type::Timestamptz),
+            (Self::Format, _) => Value::Null,
+            (Self::Extract | Self::DatePart, [Value::Text(field), of]) => {
+                let unit = unit_named(field);
+                if !GROWING.contains(&unit.as_str()) {
+                    // The zone is part of the types here, so Postgres doesn't mind.
+                    if !unit.starts_with("timezone") || own_type(of) == Type::Date {
+                        // Only to see whether there is such a part.
+                        let some = match of {
+                            Value::Timestamptz(_) => Value::Timestamptz(0),
+                            Value::Timestamp(_) => Value::Timestamp(0),
+                            _ => Value::Date(0),
+                        };
+                        part_of_time(field, &some, self == Self::DatePart)?;
+                    }
+                    return Ok(Value::Null);
+                }
+                if self == Self::Extract {
+                    let error = SqlError::unsupported("infinity as a numeric");
+                    return Err(error.hint("date_part returns it as a double precision."));
+                }
+                let sign = if of.infinite() == Some(true) {
+                    1.0
+                } else {
+                    -1.0
+                };
+                Value::Double(Double(sign * f64::INFINITY))
+            }
+            _ => return Err(SqlError::unsupported("infinity in this function")),
+        })
+    }
 }
 
 pub(super) fn time_out_of_range(ty: Type) -> SqlError {

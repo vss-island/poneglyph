@@ -1211,6 +1211,7 @@ pub(super) fn of_value(value: &Value, ty: Type) -> String {
         Value::Numeric(_) => value.to_string(),
         Value::Real(n) if n.0.is_finite() => value.to_string(),
         Value::Double(n) if n.0.is_finite() => value.to_string(),
+        _ if value.infinite().is_some() => quoted(&value.to_string()),
         Value::Timestamp(_) => quoted(&value.to_string().replacen(' ', "T", 1)),
         Value::Timestamptz(_) => quoted(&(value.to_string().replacen(' ', "T", 1) + ":00")),
         Value::Array(items) => {
