@@ -599,9 +599,13 @@ mod tests {
         let cluster = Cluster::generate(&["a:1".into(), "b:1".into()], 2).unwrap();
         let cluster = Cluster::parse(&cluster).unwrap();
         let links = vec![Arc::new(Link::new(2))];
-        let actors =
-            ActorSystem::start::<std::fs::File>(Vec::new(), ShardCount::new(2).unwrap(), links)
-                .unwrap();
+        let actors = ActorSystem::start::<std::fs::File>(
+            Vec::new(),
+            ShardCount::new(2).unwrap(),
+            links,
+            None,
+        )
+        .unwrap();
         let places = actors.places().clone();
         let dir = tempfile::tempdir().unwrap();
         let file = NodeFile::new(1, Vec::new()).unwrap();

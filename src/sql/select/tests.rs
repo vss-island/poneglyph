@@ -997,14 +997,16 @@ fn a_row_that_is_looked_up_by_its_key_is_the_same() {
     let old = select("SELECT * FROM t WHERE a = 1 AND b = 'x'", &db.catalog());
     let own = OwnRows::default();
     let params = [Value::Int(1), Value::Text("x".into()), Value::Null];
+    let now = Value::Timestamptz(5);
     let is_direct = |sql: &str| {
         let query = select(sql, &db.catalog());
-        let rows = run(&db, &query, &params, &Value::Null, &own).unwrap();
+        let rows = run_in_general(&db, &query, &params, &now, None, &own);
+        let rows = rows.map(|output| output.rows);
         let start = std::time::Instant::now();
         loop {
-            let found = by_key::look(&db, &query, &params, &own);
+            let found = by_key::look(&db, &query, &params, &now, &own);
             if let Some(found) = found {
-                assert_eq!(found, rows, "{sql}");
+                assert_eq!(Ok(found), rows, "{sql}");
                 return true;
             }
             // The shard can be busy for a moment.
@@ -1016,19 +1018,40 @@ fn a_row_that_is_looked_up_by_its_key_is_the_same() {
     for (rest, want) in [
         ("* FROM t WHERE a = 1 AND b = 'x'", true),
         ("n, a, d FROM t WHERE 'x' = b AND 1 = a", true),
-        // With many of them, the row could be too large.
-        ("n, a, n FROM t WHERE a = 1 AND b = 'x'", false),
+        ("n, a, n FROM t WHERE a = 1 AND b = 'x'", true),
         ("n, b FROM t WHERE a = $1 AND b = $2", true),
         ("n FROM t WHERE a = 5 AND b = 'x'", true),
         ("d FROM t WHERE a = 1 AND b = 'x' ORDER BY d", true),
         ("d FROM t WHERE a = $3 AND b = 'x'", false),
         ("d FROM t WHERE a = 1", false),
-        ("d FROM t WHERE a = 1 AND a = 2 AND b = 'x'", false),
-        ("d FROM t WHERE a = 1 AND b = 'x' AND d = 1", false),
+        ("d FROM t WHERE a = 1 AND a = 2 AND b = 'x'", true),
+        ("d FROM t WHERE a = 1 AND b = 'x' AND d = 1", true),
         ("d FROM t WHERE a = 1 AND b = 'x' LIMIT 0", false),
-        ("d + 1 FROM t WHERE a = 1 AND b = 'x'", false),
+        ("d FROM t WHERE a = 1 AND b = 'x' LIMIT 1", true),
+        ("d FROM t WHERE a = 1 AND b = 'x' LIMIT $1", true),
+        ("d FROM t WHERE a = 1 AND b = 'x' LIMIT $3", false),
+        ("d + 1 FROM t WHERE a = 1 AND b = 'x'", true),
+        (
+            "d + 1, n, n FROM t WHERE b = 'x' AND n IS NULL AND 2 = a AND d + a > 8",
+            true,
+        ),
+        ("d FROM t WHERE a = 2 AND b = 'x' AND n = 1", true),
+        ("d FROM t WHERE a = 2 AND (b = 'x' OR d = 7)", false),
+        (
+            "d FROM t WHERE a = 2 AND b = 'x' AND (d = 7 OR 1 / (a - 2) = 1)",
+            true,
+        ),
+        // The general way says what is wrong.
+        (
+            "d FROM t WHERE a = 2 AND b = 'x' AND 1 / (a - 2) = 1",
+            false,
+        ),
+        ("1 / (a - 2) FROM t WHERE a = 2 AND b = 'x'", false),
+        ("1 / (a - 2) FROM t WHERE a = 2 AND b = 'x' AND d = 8", true),
+        ("repeat(b, 100000) FROM t WHERE a = 2 AND b = 'x'", false),
+        ("(SELECT 1) FROM t WHERE a = 2 AND b = 'x'", false),
         ("count(*) FROM t WHERE a = 1 AND b = 'z'", false),
-        ("1 FROM t WHERE a = 1 AND b = 'x'", false),
+        ("1 FROM t WHERE a = 1 AND b = 'x'", true),
         ("y FROM f WHERE x = 1.5", false),
         ("k, y FROM c WHERE k = 'ab'", true),
         ("k, y FROM c WHERE k = 'ab   '", true),
@@ -1046,13 +1069,13 @@ fn a_row_that_is_looked_up_by_its_key_is_the_same() {
     let query = "SELECT d FROM t WHERE a = 1 AND b = 'x' ORDER BY 1 / (a - 1)";
     let query = select(query, &db.catalog());
     assert!(run(&db, &query, &params, &Value::Null, &own).is_err());
-    assert!(by_key::look(&db, &query, &params, &own).is_none());
+    assert!(by_key::look(&db, &query, &params, &now, &own).is_none());
 
     // An old plan doesn't know the new column, and must not be used for what is there now.
     connection.run("ALTER TABLE t DROP COLUMN d").unwrap();
-    assert!(by_key::look(&db, &old, &params, &own).is_none());
+    assert!(by_key::look(&db, &old, &params, &now, &own).is_none());
     assert!(is_direct("SELECT * FROM t WHERE a = 1 AND b = 'x'"));
     let old = select("SELECT * FROM t WHERE a = 1 AND b = 'x'", &db.catalog());
     connection.run("DROP TABLE t").unwrap();
-    assert!(by_key::look(&db, &old, &params, &own).is_none());
+    assert!(by_key::look(&db, &old, &params, &now, &own).is_none());
 }

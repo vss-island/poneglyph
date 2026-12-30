@@ -662,19 +662,48 @@ impl<S: Storage> Log<S> {
             let chunk;
             (chunk, rest) = rest.split_at(count);
             self.write(self.chain.position.offset, &frame)?;
-            let LogPosition {
-                offset, next_lsn, ..
-            } = self.chain.position;
-            self.chain.position = LogPosition {
-                offset: offset + frame.len() as u64,
-                last_frame: offset,
-                next_lsn: next_lsn.after(chunk.len()),
-                last_crc: u32_at(&frame, CRC_AT),
-                last_at: chunk.last().expect("it is not empty").at,
-            };
-            self.chain.epoch = self.epoch;
+            self.go_past(&frame, chunk);
         }
         Ok(())
+    }
+
+    /// Goes to the end of a new frame with these entries.
+    fn go_past(&mut self, frame: &[u8], entries: &[Entry]) {
+        let LogPosition {
+            offset, next_lsn, ..
+        } = self.chain.position;
+        self.chain.position = LogPosition {
+            offset: offset + frame.len() as u64,
+            last_frame: offset,
+            next_lsn: next_lsn.after(entries.len()),
+            last_crc: u32_at(frame, CRC_AT),
+            last_at: entries.last().expect("it is not empty").at,
+        };
+        self.chain.epoch = self.epoch;
+    }
+
+    /// Returns the bytes of the frames for these records, and where they belong. The log goes on after them, but the caller
+    /// has to add them with [`Self::write_frames`], after they are on disk somewhere else.
+    pub fn new_frames(&mut self, entries: &[Entry]) -> (u64, Vec<u8>) {
+        let offset = self.chain.position.offset;
+        let (mut frames, mut rest) = (Vec::new(), entries);
+        while !rest.is_empty() {
+            let (frame, count) = self.encode_frame(rest, self.epoch);
+            let chunk;
+            (chunk, rest) = rest.split_at(count);
+            self.go_past(&frame, chunk);
+            frames.extend(frame);
+        }
+        (offset, frames)
+    }
+
+    /// Adds what [`Self::new_frames`] has returned, without a sync.
+    pub fn write_frames(&mut self, offset: u64, frames: &[u8]) -> io::Result<()> {
+        self.add(offset, frames)
+    }
+
+    pub fn sync(&mut self) -> io::Result<()> {
+        self.storage.sync()
     }
 
     /// From now on, makes the file longer than the log, with zeros at the end, by this many bytes at once. That can't be
@@ -716,15 +745,20 @@ impl<S: Storage> Log<S> {
 
     /// Writes a frame at `end`, which is the end of the log.
     fn write(&mut self, end: u64, frame: &[u8]) -> io::Result<()> {
-        let made = self.make_room(end, frame.len());
-        let written = made.and_then(|()| match self.room {
-            Some(_) => self.storage.rewrite(end, frame),
-            None => self.storage.append(frame),
-        });
+        let written = self.add(end, frame);
         written.and_then(|()| self.storage.sync()).inspect_err(|_| {
             // If this fails too, there is nothing left to try. The first error says more.
             let _ = self.storage.truncate(end);
         })
+    }
+
+    /// The same without a sync.
+    fn add(&mut self, end: u64, frame: &[u8]) -> io::Result<()> {
+        self.make_room(end, frame.len())?;
+        match self.room {
+            Some(_) => self.storage.rewrite(end, frame),
+            None => self.storage.append(frame),
+        }
     }
 
     /// Puts as many entries as fit into one frame, and returns how many these are.

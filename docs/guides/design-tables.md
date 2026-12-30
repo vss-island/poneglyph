@@ -75,7 +75,7 @@ INSERT INTO notes VALUES ('2026-06-01', 'Closed the books'), ('2026-06-01', 'Clo
 shards, and sort by the time when they were made.
 [Numbered ids](../sql/types.md#numbered-ids) are shorter and work too, but have gaps.
 
-A transaction within one shard needs one disk sync, and one across shards needs two. If two rows are often changed together,
+A transaction within one shard needs one disk sync, and one across shards needs one or two, and more CPU time. If two rows are often changed together,
 such as accounts that trade with each other all the time, `uuidv7_beside(id)` makes the id of the second one so that it lands on the
 shard of the first.
 

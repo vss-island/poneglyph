@@ -15,12 +15,14 @@ mod network;
 mod references;
 mod rows;
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::journal::Journal;
 use crate::log::{Log, LogIdentity};
 use crate::numbers::{
     AttemptNumber, Epoch, Lsn, RowPlace, ShardCount, StepNumber, TableNumber, Time,
@@ -28,7 +30,7 @@ use crate::numbers::{
 use crate::pace::Pace;
 use crate::question::Ask;
 use crate::record::{Attempt, Entry, Key, LoggedWrite, Record};
-use crate::shard::{Input, Output, PeerMessage, Scope, Shard};
+use crate::shard::{Input, Output, PeerMessage, Scope, Shard, Unwritten};
 use crate::sql::catalog::{decode_row, encode_row};
 use crate::sql::change::Step;
 use crate::sql::select::{ReadAt, Running, Scan};
@@ -36,6 +38,7 @@ use crate::sql::value::Value;
 use crate::state::{PastRow, Row, State};
 use crate::storage::{Directory, Storage, StorageError, StoredFile};
 use crate::store::Direction;
+use crate::together::{self, Member};
 use crate::types::*;
 
 use disk::{Countdown, Fault, Fuse};
@@ -271,6 +274,9 @@ struct Cluster {
     disks: Vec<MemDisk>,
     /// The directories of the shards' stores.
     directories: Vec<MemDirectory>,
+    /// The file of the journal, which all shards have together.
+    journal_disk: MemDisk,
+    journal: Option<Journal>,
     /// The shards write to their stores whenever they have taken in this much.
     memory: usize,
     shards: Vec<Shard<MemDisk, Token>>,
@@ -296,6 +302,8 @@ struct Cluster {
     looks: usize,
     /// Batches of [`Shard::take_in_reads`].
     quick_batches: usize,
+    /// Calls of [`Self::commit_together`].
+    together: usize,
     /// Off where the disks fail after so many reads, because looking reads too.
     is_looking: bool,
     /// Whether the logs reserve space ahead.
@@ -332,6 +340,8 @@ impl Cluster {
             now: Time::new(1_000),
             disks: (0..shard_count).map(|_| MemDisk::default()).collect(),
             directories: (0..shard_count).map(|_| MemDirectory::default()).collect(),
+            journal_disk: MemDisk::default(),
+            journal: None,
             memory,
             shards: Vec::new(),
             inboxes: Vec::new(),
@@ -349,6 +359,7 @@ impl Cluster {
             crashes: 0,
             looks: 0,
             quick_batches: 0,
+            together: 0,
             is_looking: true,
             is_damaging: false,
             reserves: seed.is_multiple_of(2),
@@ -394,6 +405,10 @@ impl Cluster {
     fn start(&mut self) -> Result<(), StorageError> {
         self.shards.clear();
         self.inboxes = self.disks.iter().map(|_| VecDeque::new()).collect();
+        let logs = self.disks.clone();
+        let open_log = move |shard: ShardId| Ok(Box::new(logs[shard.0 as usize].clone()) as _);
+        let journal_file = Box::new(self.journal_disk.clone());
+        self.journal = Some(Journal::open(journal_file, 7, open_log)?);
         for i in 0..self.disks.len() {
             let shard = self.open(i)?;
             self.shards.push(shard);
@@ -516,7 +531,13 @@ impl Cluster {
         }
     }
 
-    fn submit(&mut self, mut transaction: Transaction) {
+    fn submit(&mut self, transaction: Transaction) {
+        let (shard, input) = self.send(transaction);
+        self.inboxes[shard.0 as usize].push_back(input);
+    }
+
+    /// The input for a new transaction, and the shard that gets it.
+    fn send(&mut self, mut transaction: Transaction) -> (ShardId, Input<Token>) {
         for write in &transaction.writes {
             if let Write::ChangeRow {
                 key, value: None, ..
@@ -531,10 +552,50 @@ impl Cluster {
         self.sent.push(transaction.clone());
         self.unanswered.insert(token, transaction.clone());
         let shard = transaction.coordinator(self.shard_count());
-        self.inboxes[shard.0 as usize].push_back(Input::Commit {
+        let input = Input::Commit {
             reply_to: token,
             transaction,
-        });
+        };
+        (shard, input)
+    }
+
+    /// Commits a transaction with one sync for all of its shards, see `src/together.rs`.
+    fn commit_together(&mut self, transaction: Transaction) -> Result<(), StorageError> {
+        let count = self.shard_count();
+        let ids = transaction.writes.iter().map(|w| w.key().shard(count));
+        let ids: BTreeSet<_> = ids.chain([transaction.coordinator(count)]).collect();
+        for shard in &ids {
+            self.recover(shard.0 as usize)?;
+        }
+        let (coordinator, input) = self.send(transaction);
+        self.now = self.now + self.rng.below(50) - 10;
+        let looks = Cell::new(0);
+        let members = self.shards.iter_mut().filter(|s| ids.contains(&s.id()));
+        let mut members: BTreeMap<_, _> = members
+            .map(|shard| {
+                let now = self.now + 5_000 * u64::from(shard.id().0);
+                let member = Taken {
+                    now,
+                    unwritten: None,
+                    before: None,
+                    is_locked: false,
+                    looks: (self.is_looking && self.now.get().is_multiple_of(4)).then_some(&looks),
+                    shard,
+                };
+                (member.shard.id(), member)
+            })
+            .collect();
+        let journal = self.journal.as_ref().expect("it has started");
+        let outputs = together::commit(journal, &mut members, coordinator, input)?;
+        self.looks += looks.get();
+        self.together += 1;
+        for (from, outputs) in outputs {
+            self.deliver(from.0 as usize, outputs);
+        }
+        for shard in ids {
+            self.shards[shard.0 as usize].maintain()?;
+        }
+        Ok(())
     }
 
     /// Asks for a row. The answer must include everything confirmed so far.
@@ -747,12 +808,7 @@ impl Cluster {
 
     /// Lets one shard handle part of its inbox.
     fn step(&mut self, shard: usize, limit: u64) -> Result<(), StorageError> {
-        if !self.recovered[shard] {
-            self.shards[shard].recover()?;
-            let outputs = self.shards[shard].confirm();
-            self.recovered[shard] = true;
-            self.deliver(shard, outputs);
-        }
+        self.recover(shard)?;
         self.handle(shard, limit, false)?;
         let outputs = self.shards[shard].confirm();
         self.deliver(shard, outputs);
@@ -762,6 +818,16 @@ impl Cluster {
         }
         while self.shards[shard].is_reading() && self.rng.below(3) > 0 {
             self.shards[shard].read_on(&Pace::rows(1 + self.rng.below(3) as u32));
+        }
+        Ok(())
+    }
+
+    fn recover(&mut self, shard: usize) -> Result<(), StorageError> {
+        if !self.recovered[shard] {
+            self.shards[shard].recover()?;
+            let outputs = self.shards[shard].confirm();
+            self.recovered[shard] = true;
+            self.deliver(shard, outputs);
         }
         Ok(())
     }
@@ -819,6 +885,7 @@ impl Cluster {
             disk.lose_power(&mut self.rng);
             directory.lose_power(&mut self.rng);
         }
+        self.journal_disk.lose_power(&mut self.rng);
     }
 
     fn set_fuse(&mut self, operations: Option<u64>) {
@@ -826,6 +893,7 @@ impl Cluster {
         for shard in 0..self.disks.len() {
             self.set_shard_fuse(shard, &fuse);
         }
+        self.journal_disk.set_fuse(&fuse);
     }
 
     fn set_shard_fuse(&self, shard: usize, fuse: &Fuse) {
@@ -839,10 +907,14 @@ impl Cluster {
         self.set_fuse(Some(operations));
         let mut result = self.start();
         while result.is_ok() {
-            match self.rng.below(5) {
+            match self.rng.below(6) {
                 0 | 1 => {
                     let transaction = self.random_transaction();
                     self.submit(transaction);
+                }
+                5 => {
+                    let transaction = self.random_transaction();
+                    result = self.commit_together(transaction);
                 }
                 2 => self.submit_read(),
                 _ => {
@@ -1103,7 +1175,7 @@ fn seeds(count: u64) -> Range<u64> {
 #[test]
 fn random_crashes_never_lose_or_repeat_a_change() {
     let (mut acknowledged, mut payments, mut rejected, mut crashes) = (0, 0, 0, 0);
-    let (mut looks, mut quick_batches) = (0, 0);
+    let (mut looks, mut quick_batches, mut together) = (0, 0, 0);
     let (mut cross_shard, mut reads, mut runs) = (0, 0, 0);
     for seed in seeds(400) {
         let shards = 1 + seed as usize % 4;
@@ -1153,6 +1225,7 @@ fn random_crashes_never_lose_or_repeat_a_change() {
         crashes += c.crashes;
         looks += c.looks;
         quick_batches += c.quick_batches;
+        together += c.together;
         reads += c.reads.load(Ordering::Relaxed);
     }
     println!("{crashes} crashes, {acknowledged} rows, {payments} payments, {rejected} refused");
@@ -1161,7 +1234,109 @@ fn random_crashes_never_lose_or_repeat_a_change() {
     assert!(crashes >= 4_000 && cross_shard > 5_000 && rejected > 1_000);
     assert!(looks > 1_000, "{looks}");
     assert!(quick_batches > 1_000, "{quick_batches}");
+    assert!(together > 5_000, "{together}");
     assert!(acknowledged > 20_000 && payments > 2_000 && reads > 5_000 && runs > 5);
+}
+
+/// A shard of [`Cluster::commit_together`].
+struct Taken<'a> {
+    shard: &'a mut Shard<MemDisk, Token>,
+    now: Time,
+    unwritten: Option<Unwritten<MemDisk>>,
+    /// What could be seen before, if somebody looks.
+    before: Option<Look>,
+    looks: Option<&'a Cell<usize>>,
+    is_locked: bool,
+}
+
+impl Member<Token> for Taken<'_> {
+    fn handle(
+        &mut self,
+        inputs: Vec<Input<Token>>,
+        is_member: &dyn Fn(ShardId) -> bool,
+    ) -> Result<Vec<Output<Token>>, StorageError> {
+        if self.looks.is_some() && self.before.is_none() {
+            self.before = Some(Look::at(self.shard, None)?);
+        }
+        let outputs = self.shard.handle_part(inputs, self.now, is_member)?;
+        if let (Some(looks), Some(before)) = (self.looks, &self.before) {
+            let during = Look::at(self.shard, Some(before))?;
+            if during.all.is_some() {
+                assert_eq!(during.all, before.all);
+                looks.set(looks.get() + 1);
+            }
+            for (key, row) in &during.rows {
+                assert!(row.is_none() || *row == before.rows[key], "{key:?}");
+            }
+        }
+        Ok(outputs)
+    }
+
+    fn unwritten(&mut self) -> Result<(u64, Vec<u8>), StorageError> {
+        Ok(self.unwritten.insert(self.shard.end_batch()).new_frames())
+    }
+
+    fn write(&mut self, offset: u64, bytes: &[u8]) -> Result<(), StorageError> {
+        let unwritten = self.unwritten.as_mut().expect("it was asked for");
+        unwritten.write_frames(offset, bytes)
+    }
+
+    fn lock(&mut self) {
+        self.is_locked = true;
+    }
+
+    fn confirm(&mut self) -> Vec<Output<Token>> {
+        assert!(self.is_locked);
+        self.shard
+            .written(self.unwritten.take().expect("it was asked for"));
+        self.shard.confirm()
+    }
+
+    fn unlock(&mut self) {
+        assert!(self.unwritten.is_none());
+    }
+}
+
+/// The same as the next test for a transaction that one thread makes with the journal.
+#[test]
+fn a_transaction_with_one_sync_is_whole_after_a_crash_at_any_point() {
+    let transaction = |local| all_of([insert(0, local, 10), insert(1, local, 10)]);
+    let (mut posted, mut dropped, mut survived) = (0, 0, 0);
+    // The journal and two logs are written, and only the journal is synced.
+    for operation in 1..=10 {
+        for seed in 0..60 {
+            let mut c = Cluster::new(seed, 2);
+            // Some of them come after the journal has begun again.
+            for local in 0..seed % 30 {
+                c.commit_together(transaction(100 + local)).unwrap();
+            }
+            c.set_fuse(Some(operation));
+            let result = c.commit_together(transaction(1));
+            let is_answered = c.acknowledged.contains_key(&row_key(0, 1));
+            assert_eq!(result.is_ok(), is_answered);
+            survived += usize::from(is_answered);
+            c.crash();
+            c.set_fuse(None);
+            c.start().unwrap();
+            let is_there = |shard: usize, c: &Cluster| {
+                let row = c.shards[shard].state().row(&row_key(shard, 1));
+                row.unwrap().is_some()
+            };
+            // Nobody has to ask anybody: everything of it is there at once, or nothing.
+            assert_eq!(is_there(0, &c), is_there(1, &c));
+            c.drain();
+            c.check_settled();
+            match is_there(0, &c) {
+                true => posted += 1,
+                false => dropped += 1,
+            }
+            c.submit(transaction(1));
+            c.drain();
+            c.check_settled();
+            assert!(c.acknowledged.contains_key(&row_key(1, 1)));
+        }
+    }
+    assert!(posted > survived && dropped > 0 && survived > 0);
 }
 
 fn place(write: &Write) -> ShardId {

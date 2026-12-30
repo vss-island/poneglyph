@@ -81,6 +81,8 @@ impl Files {
         eprintln!("shard {} is coming from node {}", shard.0, from.node);
         // An old actor may still be on its way out.
         self.actors.stop(shard);
+        let released = self.actors.places().release_log(shard);
+        released.map_err(|e| e.to_string())?;
         let mut problem = String::new();
         // What is wrong with the first copy may have been left over from an earlier attempt.
         for _ in 0..2 {

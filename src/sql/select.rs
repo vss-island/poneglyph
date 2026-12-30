@@ -14,7 +14,7 @@ use tokio::task::{block_in_place, yield_now};
 
 use super::bind::{Aggregate, AggregateKind, ListPlan};
 use super::catalog::{Relation, Table, TableIndex, place_of};
-use super::change::OwnRows;
+use super::change::{OwnRows, length};
 use super::error::{SqlError, code};
 use super::expr::{Columns, CompareOp, Expr, Row, add, check_text_len, divide};
 use super::memory::{Meter, Reserved, size_of_values};
@@ -64,6 +64,37 @@ pub(crate) fn run(
 
 /// The same, and what came out of the subqueries. With `memory`, its result counts there.
 pub(super) fn run_with_answers(
+    db: &Database,
+    select: &Select,
+    params: &[Value],
+    now: &Value,
+    memory: Option<&Meter>,
+    own: &OwnRows,
+) -> Result<Output, SqlError> {
+    if memory.is_none()
+        && let Some(rows) = run_by_key(db, select, params, now, own)
+    {
+        return Ok(Output {
+            rows,
+            ..Output::default()
+        });
+    }
+    run_in_general(db, select, params, now, memory, own)
+}
+
+/// The result of a query for the row with a complete key, if that takes no waiting.
+pub(super) fn run_by_key(
+    db: &Database,
+    select: &Select,
+    params: &[Value],
+    now: &Value,
+    own: &OwnRows,
+) -> Option<Vec<Vec<Value>>> {
+    by_key::look(db, select, params, now, own)
+}
+
+/// The same for every kind of query.
+fn run_in_general(
     db: &Database,
     select: &Select,
     params: &[Value],
@@ -140,7 +171,7 @@ async fn run_quickly(
     now: &Value,
     own: &OwnRows,
 ) -> Result<Quick, SqlError> {
-    if let Some(rows) = by_key::look(db, select, params, own) {
+    if let Some(rows) = by_key::look(db, select, params, now, own) {
         return Ok(Quick::Done(rows));
     }
     if !select.subqueries.is_empty() || !select.with.is_empty() || makes_lists(select) {
