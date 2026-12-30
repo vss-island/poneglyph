@@ -118,8 +118,13 @@ impl Ledger {
         node: Option<NodeFile>,
         make_logs: impl FnOnce(&Path, &LogIdentity, &[ShardId]) -> Result<(), Error>,
     ) -> Result<DirectoryLock, Error> {
+        // It can be the folder of something else too, which others may need.
+        let is_own = fs::read_dir(dir).map_or(true, |mut files| files.next().is_none());
         fs::create_dir_all(dir)?;
         let lock = lock(dir)?;
+        if is_own {
+            make_private(dir);
+        }
         let manifest = manifest_path(dir);
         if manifest.try_exists()? {
             return Err(Error::AlreadyExists(dir.into()));
@@ -735,6 +740,16 @@ fn learn_members(
         }
     }
     Ok(())
+}
+
+/// Keeps other users of the machine from the files in `dir`, which would tell them more than the server does.
+fn make_private(dir: &Path) {
+    #[cfg(unix)]
+    {
+        let permissions = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        // Somebody else can own the folder, such as one that a container gets. Then it is up to them.
+        let _ = fs::set_permissions(dir, permissions);
+    }
 }
 
 /// Where the votes of the copies are.

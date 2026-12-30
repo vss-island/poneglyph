@@ -560,6 +560,18 @@ fn serve_options(access: &AccessOptions) -> Result<ServeOptions, Error> {
     })
 }
 
+/// Whether every user of the machine can read a file, or what is in a folder.
+fn is_for_all(path: &Path) -> bool {
+    #[cfg(unix)]
+    return fs::metadata(path).is_ok_and(|file| {
+        let mode = std::os::unix::fs::PermissionsExt::mode(&file.permissions());
+        // The files in a folder can be opened by their names without the right to list them.
+        mode & if file.is_dir() { 0o001 } else { 0o004 } != 0
+    });
+    #[cfg(not(unix))]
+    false
+}
+
 /// What the operator should know about who can connect.
 fn notes(address: SocketAddr, database: &Database, options: &ServeOptions) -> Vec<&'static str> {
     let is_open = !address.ip().is_loopback();
@@ -641,6 +653,20 @@ fn run(command: Command) -> Result<(), Error> {
             println!("ready on {address}");
             for note in notes(address, &database, &options) {
                 println!("note: {note}");
+            }
+            if database.has_passwords() && is_for_all(&directory) {
+                println!(
+                    "note: every user of this machine can read {} without a password. \
+                     Use chmod 700",
+                    directory.display()
+                );
+            }
+            if let Some((_, key)) = access.tls.as_ref().filter(|(_, key)| is_for_all(key)) {
+                println!(
+                    "note: every user of this machine can read {}, and pretend to be this server. \
+                     Use chmod 600",
+                    key.display()
+                );
             }
             let end = std::future::pending();
             poneglyph::serve_with(Arc::new(database), listener, options, end)?;

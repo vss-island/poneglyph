@@ -71,7 +71,7 @@ pub fn serve_with(
     options: ServeOptions,
     stop: impl Future<Output = ()>,
 ) -> io::Result<()> {
-    let access = Arc::new(Access::new(options));
+    let access = Arc::new(Access::new(options, &database));
     listener.set_nonblocking(true)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .thread_stack_size(STACK_SIZE)

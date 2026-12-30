@@ -192,8 +192,10 @@ fn random() -> [u8; 16] {
 pub(crate) struct Decoy([u8; 16]);
 
 impl Decoy {
-    pub fn new() -> Self {
-        Self(random())
+    /// Takes something that only the database knows. It has to stay the same after a restart and on all nodes, because
+    /// that is how the salts of users are.
+    pub fn new(secret: u128) -> Self {
+        Self(secret.to_le_bytes())
     }
 
     /// No password fits. The same name always gets the same salt, like a user.

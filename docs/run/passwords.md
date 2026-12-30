@@ -45,6 +45,9 @@ users. Start each with these options, and with a certificate for its own name.
 | From the same machine | Everybody, as the user `poneglyph` if the name is unknown | With a password. TLS is up to the client |
 | From other machines | Nobody | With a password. If the server has a certificate, only with TLS |
 
+A tunnel or proxy on the server's machine, such as `ssh -L` or PgBouncer, counts as a client on the same machine, whoever is behind it. So
+give a user a password before you run one.
+
 Without a certificate, clients on other machines can connect too, but then others in the network can read what they send. Do that only in a
 network that you trust. A client that connects never sends the password itself, with or without TLS, but `CREATE USER` does.
 
@@ -65,6 +68,8 @@ network that you trust. A client that connects never sends the password itself, 
 - The last password can't be removed, because anyone could connect then.
 - `current_user` is the name of the user who is connected. With a column such as `made_by text DEFAULT current_user`, a table keeps who has
   added each row.
+- **Keep the files private.** Whoever can read the folder of the database needs no password. A new folder is only for the user that the
+  server runs as. If an older one is for everybody, the server says so when it starts, and `chmod 700` changes that.
 - The database doesn't keep the passwords, only a text to check them with (SCRAM-SHA-256, as in Postgres). Whoever gets the files or a backup
   can still try out weak ones, so take long random ones.
 

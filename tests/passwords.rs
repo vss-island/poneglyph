@@ -359,3 +359,35 @@ fn nothing_works_before_signing_in() {
         assert_eq!(error.code(), Some(&SqlState::DUPLICATE_OBJECT));
     });
 }
+
+/// The salt that the server gives to a client who says that it is `ann`.
+fn salt(server: &Server) -> String {
+    let data = b"SCRAM-SHA-256\0\0\0\0\x12n,,n=,r=abcdefghij";
+    let (_, text) = answer(server, &[message(b'p', data), message(b'S', b"")]);
+    let (_, salt) = text.split_once(",s=").expect("it asks for a password");
+    salt.split_once(',').unwrap().0.into()
+}
+
+#[test]
+fn the_salt_does_not_tell_whether_there_is_such_a_user() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let server = Server::start(1);
+    let sql = |server: &Server, sql: &str| {
+        runtime.block_on(async {
+            let client = sign_in(server, "bob", "b").await.unwrap();
+            run(&client, sql).await.unwrap();
+        });
+    };
+    sql(&server, "CREATE USER bob PASSWORD 'b'");
+    let unknown = salt(&server);
+    assert_eq!(salt(&server), unknown);
+    // That of a real user would stay the same too.
+    let server = server.restarted();
+    assert_eq!(salt(&server), unknown);
+    sql(&server, "CREATE USER ann");
+    assert_eq!(salt(&server), unknown);
+    sql(&server, "ALTER USER ann PASSWORD 'a'");
+    let known = salt(&server);
+    assert!(known != unknown && known.len() == unknown.len());
+    assert_eq!(salt(&server.restarted()), known);
+}

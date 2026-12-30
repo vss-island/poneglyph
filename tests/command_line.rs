@@ -233,6 +233,57 @@ fn certificates_are_checked_at_the_start() {
     let (_server, _) = start(Path::new(&db), &["--tls-cert", &cert, "--tls-key", &key]);
 }
 
+/// Whoever can read the files needs no password.
+#[cfg(unix)]
+#[test]
+fn a_new_folder_is_private_and_others_are_reported() {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let open_up = |path: &Path| fs::set_permissions(path, Permissions::from_mode(0o755)).unwrap();
+    let (new, empty, used) = ["new", "empty", "used"].map(|n| dir.path().join(n)).into();
+    for path in [&empty, &used] {
+        fs::create_dir(path).unwrap();
+        open_up(path);
+    }
+    // This one may be there for something else.
+    fs::write(used.join("letter"), "").unwrap();
+    for (path, expected) in [(&new, 0o700), (&empty, 0o700), (&used, 0o755)] {
+        drop(start(path, &[]));
+        assert_eq!(mode(path), expected, "{path:?}");
+    }
+
+    let database = poneglyph::Database::open(&new).unwrap();
+    let mut client = std::sync::Arc::new(database).connect().unwrap();
+    client.run("CREATE USER ann PASSWORD 'a'").unwrap();
+    drop(client);
+    let made = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let (cert, key) = (dir.path().join("crt"), dir.path().join("key"));
+    fs::write(&cert, made.cert.pem()).unwrap();
+    fs::write(&key, made.signing_key.serialize_pem()).unwrap();
+    for (is_open, folder, file) in [(true, 0o755, 0o644), (false, 0o700, 0o600)] {
+        fs::set_permissions(&new, Permissions::from_mode(folder)).unwrap();
+        fs::set_permissions(&key, Permissions::from_mode(file)).unwrap();
+        let mut command = poneglyph(&["--listen", "127.0.0.1:0", "--tls-cert"]);
+        command.arg(&cert).arg("--tls-key").arg(&key).arg(&new);
+        let mut server = Running(command.stdout(Stdio::piped()).spawn().unwrap());
+        let mut lines = BufReader::new(server.0.stdout.take().unwrap()).lines();
+        if is_open {
+            for hint in ["Use chmod 700", "Use chmod 600"] {
+                let mut lines = lines.by_ref().map(Result::unwrap);
+                assert!(lines.any(|line| line.ends_with(hint)), "{hint}");
+            }
+            continue;
+        }
+        assert!(lines.next().unwrap().unwrap().starts_with("ready on"));
+        // Long enough for a note, and then there is no more.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        drop(server);
+        assert!(lines.next().is_none());
+    }
+}
+
 #[test]
 fn a_port_that_is_taken_makes_nothing() {
     let dir = tempfile::tempdir().unwrap();

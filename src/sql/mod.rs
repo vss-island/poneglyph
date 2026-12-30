@@ -157,6 +157,11 @@ impl Database {
         self.users().need_password()
     }
 
+    /// What clients get who name a user that can't connect.
+    pub(crate) fn decoy(&self) -> user::Decoy {
+        user::Decoy::new(self.ledger.identity.database)
+    }
+
     /// Whoever can connect now.
     pub(crate) fn users(&self) -> user::Users {
         if self.has_other_nodes {

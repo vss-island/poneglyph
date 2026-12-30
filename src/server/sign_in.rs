@@ -140,10 +140,10 @@ fn is_here(address: SocketAddr) -> bool {
 }
 
 impl Access {
-    pub fn new(options: ServeOptions) -> Self {
+    pub fn new(options: ServeOptions, database: &Database) -> Self {
         Self {
             options,
-            decoy: Decoy::new(),
+            decoy: database.decoy(),
         }
     }
 

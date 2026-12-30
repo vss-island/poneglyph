@@ -5,7 +5,7 @@
 **The port is taken.** A Postgres on the same machine uses 5432 too. Start with `--listen 127.0.0.1:6432`.
 
 **It can't read or use the certificate.** `--tls-cert` needs a PEM file, with the server's own certificate first, and `--tls-key` the private key
-that belongs to it, without a password.
+that belongs to it, without a password. Only the user that the server runs as should be able to read that one (`chmod 600`).
 
 **Another process has the database open.** Only one can. Look for a server that is still running.
 

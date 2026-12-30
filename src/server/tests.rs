@@ -168,7 +168,7 @@ async fn a_bug_in_a_statement_ends_only_its_connection() {
 async fn a_session_hears_of_the_errors_of_the_protocol() {
     let dir = tempfile::tempdir().unwrap();
     let database = Arc::new(Database::create(dir.path(), 1).unwrap());
-    let access = Arc::new(Access::new(ServeOptions::default()));
+    let access = Arc::new(Access::new(ServeOptions::default(), &database));
     let connection = Connection::new(&database, &access);
     let status = |session: &Session| transaction_status(session);
     let mut session = connection.session(TransactionStatus::Idle).await;
