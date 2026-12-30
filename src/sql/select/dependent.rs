@@ -420,7 +420,7 @@ impl<'a> Run<'a> {
         }
         let mut answers = Vec::with_capacity(args.len());
         for args in args {
-            check_time(self.started)?;
+            check_time(self.started, "a subquery for each row")?;
             let mut select = select.clone();
             let _filled = fill(self.db, &mut select, args)?;
             let (answer, memory) = answer_one(self.db, select, *kind, self.own, self.reading)?;
@@ -486,12 +486,12 @@ impl<'a> Run<'a> {
     }
 }
 
-fn check_time(started: Instant) -> Result<(), SqlError> {
+pub(super) fn check_time(started: Instant, what: &str) -> Result<(), SqlError> {
     if started.elapsed() < MAX_TIME {
         return Ok(());
     }
     let minutes = MAX_TIME.as_secs() / 60;
-    let message = format!("a subquery for each row took more than {minutes} minutes");
+    let message = format!("{what} took more than {minutes} minutes");
     Err(SqlError::new(code::CANCELED, message)
         .hint("Add conditions that leave out more rows, or compare the columns with `=`."))
 }
@@ -772,7 +772,7 @@ impl Batch {
         }
         let mut answers = Vec::with_capacity(args.len());
         for (args, key) in args.iter().zip(keys) {
-            check_time(started)?;
+            check_time(started, "a subquery for each row")?;
             let mut rest = self.rest.clone();
             let _filled = fill(db, &mut rest, args)?;
             // Null equals nothing.

@@ -22,13 +22,14 @@ use index::plan_create_index;
 pub(crate) use operation::{Operation, OperationKind};
 pub(crate) use parse::{backup, parse};
 use query::{Untyped, plan_for_update, plan_query};
+pub(crate) use recursive::Step;
 pub(crate) use reference::NewReference;
 pub(super) use settings::{check_setting, no_setting, setting};
 use settings::{plan_set, transaction_modes};
 pub(super) use subquery::plan_subquery;
 pub(crate) use subquery::{Derived, Subquery, SubqueryKind};
 pub(crate) use window::Windowed;
-pub(crate) use with::{Kept, Reader, Tables, With};
+pub(crate) use with::{Kept, Named, Reader, Tables, With};
 use with::{plan_with, uses};
 use write::{plan_delete, plan_insert, plan_update};
 
@@ -52,6 +53,7 @@ mod index;
 mod operation;
 mod parse;
 mod query;
+mod recursive;
 mod reference;
 mod settings;
 mod subquery;
@@ -385,7 +387,7 @@ pub(crate) fn plan(
         Sql::CreateIndex(create) => plan_create_index(create),
         Sql::Truncate { .. } => Err(SqlError::unsupported("TRUNCATE").hint("Use DELETE.")),
         Sql::Drop { .. } => plan_drop(sql),
-        Sql::AlterTable(alter) => plan_alter_table(alter),
+        Sql::AlterTable(alter) => plan_alter_table(alter, catalog),
         Sql::AlterIndex { name, operation } => plan_alter_index(name, operation),
         Sql::StartTransaction {
             modes,

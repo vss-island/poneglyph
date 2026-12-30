@@ -31,12 +31,14 @@ into the box to search this page.
 | `COPY` | No | Use `INSERT` with `unnest` or many `VALUES` |
 | `SELECT DISTINCT`, `DISTINCT ON` | Yes | |
 | `JOIN`: inner, left, right, full, cross | Yes | With `ON`, `USING` or commas |
-| `NATURAL JOIN`, joins in parentheses, `LATERAL` | No | Use `JOIN … USING`, or a subquery |
+| `NATURAL JOIN`, joins in parentheses | No | Use `JOIN … USING`, or a subquery |
+| `LATERAL` | Partly | For [functions that return rows](functions.md#functions-that-return-rows), not for queries |
 | Subqueries: values, `IN`, `EXISTS`, `FROM` | Yes | Also with columns of the query around them. See [Queries](queries.md#subqueries) |
 | `WITH` | Yes | |
-| `WITH RECURSIVE`, `INSERT` or `UPDATE` within `WITH` | No | |
+| `WITH RECURSIVE` | Mostly | A query can't read a later one. No `SEARCH` or `CYCLE`. See [Queries](queries.md#with-recursive) |
+| `INSERT`, `UPDATE` or `DELETE` within `WITH` | No | |
 | `UNION`, `INTERSECT`, `EXCEPT`, `ALL` | Yes | |
-| `GROUP BY`, `HAVING`, `FILTER` | Yes | |
+| `GROUP BY`, `HAVING`, `FILTER` | Yes | With the primary key in `GROUP BY`, the other columns of the table can be used, too |
 | `GROUPING SETS`, `ROLLUP`, `CUBE` | No | Use `UNION ALL` |
 | Window functions, `WINDOW` | Mostly | No `percent_rank`, `cume_dist`, `EXCLUDE` or `DISTINCT`. See [Queries](queries.md#window-functions) |
 | `ORDER BY`, `LIMIT`, `OFFSET` | Yes | |

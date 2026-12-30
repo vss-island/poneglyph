@@ -1,9 +1,11 @@
 //! Runs the subqueries of a statement and puts their results together.
 
 use std::collections::VecDeque;
+use std::time::Instant;
 
+use super::dependent::check_time;
 use super::*;
-use crate::sql::plan::{Kept, SubqueryKind, With};
+use crate::sql::plan::{Kept, Named, Step, SubqueryKind, With};
 
 /// The results of all subqueries of a query.
 #[derive(Default)]
@@ -104,20 +106,24 @@ pub(super) fn run_with(
     reading: Reading,
 ) -> Result<(), SqlError> {
     let mut rest = VecDeque::from(std::mem::take(&mut select.with));
-    while let Some(With {
-        result,
-        select: mut query,
-    }) = rest.pop_front()
-    {
+    while let Some(mut with) = rest.pop_front() {
         // It can also read one before it that has to wait.
-        if query.needs_outer() || query.waits_for_with() {
-            select.with.push(With {
-                result,
-                select: query,
-            });
+        if with.needs_outer() || with.waits() {
+            select.with.push(with);
             continue;
         }
-        let output = run_filled(db, query, None, Some(&db.join_memory), own, reading);
+        let With {
+            result,
+            select: query,
+            step,
+        } = with;
+        let output = match step {
+            None => run_filled(db, query, None, Some(&db.join_memory), own, reading),
+            Some(step) => {
+                let most = select.needs_first_of(&result)?;
+                repeat(db, (query, step), most, own, reading)
+            }
+        };
         let kept = match output {
             Ok(mut output) => {
                 if let Some(memory) = &mut output.memory {
@@ -138,9 +144,109 @@ pub(super) fn run_with(
         select.fill_with(&result, &kept);
         for later in &mut rest {
             later.select.fill_with(&result, &kept);
+            if let Some(step) = &mut later.step {
+                step.select.fill_with(&result, &kept);
+            }
         }
     }
     Ok(())
+}
+
+/// Runs a query that reads its own rows, until there are no new ones, or `most`.
+fn repeat(
+    db: &Database,
+    (first, step): (Select, Step),
+    most: Option<usize>,
+    own: &OwnRows,
+    reading: Reading,
+) -> Result<Output, SqlError> {
+    let started = Instant::now();
+    let mut memory = db.join_memory.reserve(0)?;
+    let mut known = HashSet::new();
+    let mut rows = Vec::new();
+    let mut next = first;
+    loop {
+        // Without those that are there already, there can be fewer.
+        let of_these = most.filter(|_| step.is_all);
+        let mut output = run_filled(db, next, of_these, Some(&db.join_memory), own, reading)?;
+        if !step.is_all {
+            let mut size = 0;
+            output.rows.retain(|row| {
+                let is_new = !known.contains(row);
+                if is_new {
+                    // The table can be half empty.
+                    size += 2 * (size_of::<Vec<Value>>() + size_of_values(row));
+                    known.insert(row.clone());
+                }
+                is_new
+            });
+            memory.grow(size)?;
+        }
+        if output.rows.is_empty() {
+            break;
+        }
+        let size = |row: &Vec<Value>| size_of::<Vec<Value>>() + size_of_values(row);
+        memory.grow(output.rows.iter().map(size).sum())?;
+        rows.extend(output.rows.iter().cloned());
+        if most.is_some_and(|most| rows.len() >= most) {
+            break;
+        }
+        check_time(started, "a recursive query")?;
+        let last = Arc::new(Kept {
+            rows: Ok(output.rows),
+            _memory: output.memory,
+        });
+        next = step.select.clone();
+        next.fill_with(&step.last, &last);
+    }
+    // What the result depends on isn't only the rows that the statement itself has found.
+    own.keep_looked_at();
+    Ok(Output {
+        rows,
+        memory: Some(memory),
+        ..Output::default()
+    })
+}
+
+impl With {
+    fn needs_outer(&mut self) -> bool {
+        let step = self.step.as_mut();
+        self.select.needs_outer() || step.is_some_and(|step| step.select.needs_outer())
+    }
+
+    /// Whether it reads one before it that hasn't run yet.
+    fn waits(&mut self) -> bool {
+        let step = self.step.as_mut();
+        self.select.waits_for_with([])
+            || step.is_some_and(|step| step.select.waits_for_with([step.last.clone()]))
+    }
+}
+
+impl Select {
+    /// How many rows of a query in its `WITH` are enough, if this only shows the first ones. So that one can go on for ever.
+    fn needs_first_of(&self, of: &Arc<Named>) -> Result<Option<usize>, SqlError> {
+        let [Relation::With(reader)] = &self.tables[..] else {
+            return Ok(None);
+        };
+        let shows_all = Arc::ptr_eq(&reader.of, of)
+            && self.filter.is_none()
+            && self.grouping.is_none()
+            && self.order.is_empty()
+            && self.subqueries.is_empty();
+        // A subquery has no result yet, and `nextval` must not run twice.
+        let known = |e: &Option<Expr>| match e {
+            None => Some(Ok(Value::Null)),
+            Some(e) => e.constant(),
+        };
+        let (true, Some(limit), Some(offset)) =
+            (shows_all, known(&self.limit), known(&self.offset))
+        else {
+            return Ok(None);
+        };
+        let offset = Bounds::offset(offset?)?;
+        let limit = Bounds::limit(limit?)?;
+        Ok(limit.map(|limit| limit.saturating_add(offset)))
+    }
 }
 
 /// Runs the subqueries of a query that don't depend on its rows, and puts in their results. The others stay in
@@ -157,7 +263,7 @@ pub(super) fn answer_alone(
         numbers.push(select.subqueries.len());
         // A value of the row around `select` may not be known yet either.
         let is_unknown = |e: &Expr| e.has(|e| matches!(e, Expr::Column(_) | Expr::Outer(_)));
-        if query.args.iter().any(is_unknown) || query.select.waits_for_with() {
+        if query.args.iter().any(is_unknown) || query.select.waits_for_with([]) {
             select.subqueries.push(query);
             answers.list.push(None);
             continue;
