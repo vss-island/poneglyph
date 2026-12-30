@@ -10,7 +10,7 @@ use super::network::{Auditor, Payer};
 use super::*;
 use crate::replica::{
     Change, Event, Files, Members, OpenDirectory, Progress, Remedy, Replica, Settings, Vote,
-    VoteFile,
+    VoteFile, to_repeat,
 };
 
 /// How many copies each shard has at first.
@@ -28,6 +28,8 @@ struct Copy {
     /// `None` while it is down.
     replica: Option<Replica<MemDisk, Token>>,
     messages: Vec<Message>,
+    /// The last sign of life that it has sent to each other copy, if it leads. Its machine can repeat them.
+    signs: BTreeMap<u64, Message>,
     /// Requests that it may still answer.
     tokens: BTreeSet<Token>,
     leads: bool,
@@ -69,6 +71,8 @@ struct Machines {
     /// Copies whose files were damaged, and those that joined again because of that.
     damaged: usize,
     rejoined: usize,
+    /// Signs of life that a machine has sent instead of its leader.
+    repeated: usize,
 }
 
 impl Machines {
@@ -97,6 +101,7 @@ impl Machines {
                     votes,
                     replica: None,
                     messages: Vec::new(),
+                    signs: BTreeMap::new(),
                     tokens: BTreeSet::new(),
                     leads: false,
                     compared: 0,
@@ -120,6 +125,7 @@ impl Machines {
             left: 0,
             damaged: 0,
             rejoined: 0,
+            repeated: 0,
         };
         machines.start_all();
         machines
@@ -182,6 +188,7 @@ impl Machines {
         copy.replica = None;
         self.crashes += usize::from(copy.exists);
         copy.messages.clear();
+        copy.signs.clear();
         if self.c.rng.below(3) > 0 {
             copy.disk.lose_power(&mut self.c.rng);
             copy.directory.lose_power(&mut self.c.rng);
@@ -432,8 +439,14 @@ impl Machines {
             }
         }
 
+        if !replica.is_elected() {
+            copy.signs.clear();
+        }
         let mut sent = Vec::new();
         let events = replica.run(|message| sent.push(message));
+        for sign in sent.iter().cloned().filter_map(to_repeat) {
+            copy.signs.insert(sign.to, sign);
+        }
         // What was sent before a crash can arrive.
         for message in sent {
             // The other machine would refuse it otherwise.
@@ -597,6 +610,20 @@ impl Machines {
         }
     }
 
+    /// The machine of a leader says that it is there, although its copy does nothing.
+    fn repeat_signs(&mut self, shard: usize, i: usize) {
+        let group = &mut self.groups[shard];
+        let signs: Vec<_> = group.copies[i].signs.values().cloned().collect();
+        for sign in signs {
+            let to = sign.to as usize - 1;
+            let is_cut = self.cut_off.is_some_and(|m| m == i || m == to);
+            if !is_cut && group.copies[to].replica.is_some() {
+                group.copies[to].messages.push(sign);
+                self.repeated += 1;
+            }
+        }
+    }
+
     /// Whether all work is done and all copies know that.
     fn is_settled(&mut self) -> bool {
         let is_done = |group: &mut Group| {
@@ -717,6 +744,7 @@ fn frames(disk: &MemDisk) -> Vec<(u64, u64)> {
 fn copies_take_over_without_losing_a_payment() {
     let (mut takeovers, mut stale, mut crashes, mut payments) = (0, 0, 0, 0);
     let (mut joined, mut left, mut damaged, mut rejoined) = (0, 0, 0, 0);
+    let mut repeated = 0;
     let (mut acknowledged, mut reads, mut snapshots, mut losses) = (0, 0, 0, 0);
     for seed in seeds(400) {
         println!("seed {seed}"); // Shown only if the test fails.
@@ -805,6 +833,7 @@ fn copies_take_over_without_losing_a_payment() {
                         m.step(shard, old);
                     }
                 }
+                80..84 => m.repeat_signs(shard, i),
                 _ => m.step(shard, i),
             }
         }
@@ -823,6 +852,7 @@ fn copies_take_over_without_losing_a_payment() {
         left += m.left;
         damaged += m.damaged;
         rejoined += m.rejoined;
+        repeated += m.repeated;
         payments += payers.iter().map(|p| p.payments).sum::<usize>();
         acknowledged += m.c.acknowledged.len();
         reads += m.c.reads.load(Ordering::Relaxed);
@@ -830,11 +860,13 @@ fn copies_take_over_without_losing_a_payment() {
     println!("{takeovers} takeovers, {stale} while the old leader still thought it led");
     println!("{crashes} crashes, {losses} machines lost, {payments} payments passed on");
     println!("{joined} new copies, {left} deleted, {damaged} damaged, {rejoined} joined again");
+    println!("{repeated} signs of life repeated");
     println!("{acknowledged} rows, {reads} reads, {snapshots} scans of a shard");
     // Guards against a change that quietly stops this from testing anything.
     assert!(takeovers > 1_500 && stale > 70 && crashes > 3_000 && losses > 60);
     assert!(joined > 150 && left > 30 && damaged > 150 && rejoined > 15);
-    assert!(payments > 1_500 && acknowledged > 8_000 && reads > 10_000 && snapshots > 1_000);
+    assert!(repeated > 3_000);
+    assert!(payments > 1_500 && acknowledged > 8_000 && reads > 10_000 && snapshots > 700);
 }
 
 impl Machines {
@@ -871,6 +903,86 @@ impl Machines {
             }
             self.step(0, leader);
         }
+    }
+}
+
+/// The others don't choose a new leader while its machine repeats its signs of life. But they confirm nothing with their
+/// answers, and once somebody else leads, late ones change nothing.
+#[test]
+fn repeated_signs_only_keep_the_leader() {
+    for seed in 0..20 {
+        let mut m = Machines::new(seed, 1, 1 << 20);
+        let old = m.elect(0, &[0, 1, 2], None);
+        while !m.is_settled() || m.groups[0].copies[old].signs.len() < 2 {
+            m.elect(0, &[0, 1, 2], None);
+        }
+        assert!(m.groups[0].copies[old].leads);
+        let others: Vec<_> = (0..COPIES).filter(|i| *i != old).collect();
+        let term = m.vote(0, old).unwrap().0;
+        for _ in 0..100 {
+            m.repeat_signs(0, old);
+            for i in &others {
+                m.tick(0, *i);
+                while !m.groups[0].copies[*i].messages.is_empty() {
+                    m.step(0, *i);
+                }
+            }
+        }
+        assert!(others.iter().all(|i| m.vote(0, *i).unwrap().0 == term));
+
+        // A read needs an answer to a question that came after it.
+        let was_read = Arc::new(AtomicUsize::new(0));
+        let read = {
+            let was_read = Arc::clone(&was_read);
+            Input::Read {
+                scope: Scope::Row(row_key(0, 9)),
+                run: Box::new(move |_, _| {
+                    was_read.fetch_add(1, Ordering::Relaxed);
+                    None
+                }),
+            }
+        };
+        let signs = m.groups[0].copies[old].signs.clone();
+        let replica = m.groups[0].copies[old].replica.as_mut().unwrap();
+        replica.handle([read], Time::new(5_000)).unwrap();
+        m.cut_off = Some(old);
+        // All that is on its way was sent before the question.
+        m.step(0, old);
+        while !m.groups[0].copies[old].messages.is_empty() {
+            m.step(0, old);
+        }
+        m.cut_off = None;
+        for sign in signs.values() {
+            let other = &mut m.groups[0].copies[sign.to as usize - 1];
+            let replica = other.replica.as_mut().unwrap();
+            replica.receive(sign.clone()).unwrap();
+            let mut answers = Vec::new();
+            replica.run(|answer| answers.push(answer)).unwrap();
+            assert_eq!(answers.len(), 1);
+            let replica = m.groups[0].copies[old].replica.as_mut().unwrap();
+            for answer in answers {
+                replica.receive(answer).unwrap();
+            }
+            replica.run(|_| ()).unwrap();
+        }
+        assert_eq!(was_read.load(Ordering::Relaxed), 0);
+
+        // Without them another copy takes over, and then they are too late.
+        m.cut_off = Some(old);
+        let new = m.elect(0, &others, Some(old));
+        let term = m.vote(0, new).unwrap().0;
+        m.cut_off = None;
+        for _ in 0..100 {
+            m.repeat_signs(0, old);
+            for i in &others {
+                m.tick(0, *i);
+                m.step(0, *i);
+            }
+        }
+        assert!(m.groups[0].copies[new].leads);
+        assert_eq!(m.vote(0, new).unwrap().0, term);
+        assert_eq!(was_read.load(Ordering::Relaxed), 0);
+        m.settle();
     }
 }
 

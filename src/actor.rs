@@ -24,6 +24,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
+use self::signs::Signs;
 use crate::cluster::link::{Link, Responder};
 use crate::cluster::node_file::LogEnd;
 use crate::cluster::wire::{Frame, ReadError, Request, Response, Whereabouts};
@@ -44,6 +45,7 @@ use crate::types::{Reject, ShardId, Transaction};
 
 mod combine;
 mod copy;
+mod signs;
 
 use combine::{Combiner, Job};
 
@@ -113,6 +115,7 @@ pub(crate) struct Places {
     /// For transactions across shards of this node.
     journal: Option<Journal>,
     combiner: Combiner,
+    signs: Signs,
 }
 
 struct Place {
@@ -1330,6 +1333,7 @@ impl ActorSystem {
                 is_closed: AtomicBool::new(false),
                 journal,
                 combiner: Combiner::default(),
+                signs: Signs::default(),
             }),
             threads: Mutex::default(),
         };

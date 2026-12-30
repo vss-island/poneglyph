@@ -59,7 +59,7 @@ use crate::state::State;
 use crate::storage::{Directory, Storage, StorageError};
 
 /// Ticks between two signs of life of a leader.
-const HEARTBEAT: usize = 2;
+pub(crate) const HEARTBEAT: usize = 2;
 /// How many ticks without one a follower waits before it wants to lead. The exact number is random and
 /// up to twice this, so that rarely two of them try at once.
 const PATIENCE: usize = 10;
@@ -233,6 +233,14 @@ pub(crate) fn is_urgent(message: &Message) -> bool {
         MessageType::MsgAppendResponse,
     ];
     message.context == EARLY || kinds.contains(&message.get_msg_type())
+}
+
+/// What to send again if `message` is an early sign of life and the leader is too busy for the next one.
+pub(crate) fn to_repeat(mut message: Message) -> Option<Message> {
+    let is_sign = message.context == EARLY && message.get_msg_type() == MessageType::MsgHeartbeat;
+    // Meanwhile there may be a new copy on the other node, which must not believe that it has lost what is confirmed.
+    message.commit = 0;
+    is_sign.then_some(message)
 }
 
 fn list(nodes: &[u16]) -> String {
@@ -535,6 +543,11 @@ impl<S: Storage, T> Replica<S, T> {
     /// The latest term that this copy knows.
     fn term(&self) -> Epoch {
         Epoch::new(self.raft.raft.term)
+    }
+
+    /// Whether Raft takes this copy for the leader. It may not know yet what was confirmed before.
+    pub fn is_elected(&self) -> bool {
+        self.raft.raft.state == StateRole::Leader
     }
 
     /// The shard, if this copy leads and nothing waits to be confirmed. It may only be used to read and
