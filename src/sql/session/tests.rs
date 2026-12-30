@@ -641,6 +641,22 @@ fn the_rows_of_a_cursor_count_until_it_is_closed() {
     assert!(all_is_free());
 }
 
+/// Otherwise, the next `FETCH` would leave out rows without saying so.
+#[test]
+fn a_fetch_that_is_interrupted_leaves_the_cursor_where_it_was() {
+    let mut client = Client::new();
+    client.ok("DECLARE a CURSOR WITH HOLD FOR SELECT * FROM generate_series(1, 200) ORDER BY 1");
+    assert_eq!(client.ok("FETCH a"), "1");
+    let fetch = client.session.prepare("FETCH ALL FROM a", &[]).unwrap();
+    let Some(Plan::Fetch(fetch)) = fetch.plan() else {
+        panic!("it is a FETCH");
+    };
+    let late = Interrupt::new(Some(Instant::now()), None);
+    let result = block_on(interrupt::with(late, async { client.session.fetch(fetch) }));
+    assert_eq!(result.unwrap_err().code, code::CANCELED);
+    assert_eq!(client.ok("FETCH a"), "2");
+}
+
 #[test]
 fn a_query_cannot_insert_more_than_a_transaction_can_have() {
     let mut client = Client::new();

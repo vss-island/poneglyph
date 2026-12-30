@@ -20,7 +20,7 @@ use pgwire::api::auth::{
 };
 use pgwire::api::cancel::CancelHandler;
 use pgwire::api::copy::send_copy_in_response;
-use pgwire::api::portal::{Format, Portal};
+use pgwire::api::portal::{Format, Portal, PortalExecutionState};
 use pgwire::api::query::{
     ExtendedQueryHandler, SimpleQueryHandler, send_describe_response, send_execution_response,
     send_query_response, send_ready_for_query,
@@ -700,6 +700,11 @@ impl ExtendedQueryHandler for Connection {
             let (cursor, format) = match client.portal_store().get_portal(name) {
                 None => (Some(name.to_owned()), Format::UnifiedText),
                 Some(Entry::Value(portal)) => {
+                    // Its remaining rows are those of the cursor that it began with.
+                    if let PortalExecutionState::Suspended(rows) = &*portal.state.lock().await {
+                        let answer = DescribePortalResponse::new(rows.row_schema().to_vec());
+                        return send_describe_response(&mut Unflushed(client), &answer).await;
+                    }
                     let cursor = portal.statement.statement.prepared.fetched_cursor();
                     let format = portal.result_column_format.clone();
                     (cursor.map(str::to_owned), format)

@@ -499,3 +499,23 @@ MOVE BACKWARD ALL FROM once
 
 statement ok
 CLOSE once
+
+# It would have to go back even where there is no row.
+statement ok
+BEGIN
+
+statement ok
+DECLARE forward NO SCROLL CURSOR FOR SELECT 1
+
+query ?
+FETCH FORWARD 0 FROM forward
+----
+
+statement ok
+MOVE BACKWARD 0 FROM forward
+
+statement error (55000)
+FETCH BACKWARD 0 FROM forward
+
+statement ok
+ROLLBACK

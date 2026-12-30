@@ -1190,7 +1190,8 @@ fn check_depth<'a>(tokens: impl Iterator<Item = &'a Token>) -> Result<(usize, us
                 open = vec![List::default()];
                 (depth, selects) = (0, 0);
             }
-            Token::Word(word) if word.keyword == Keyword::SELECT => selects += 1,
+            // `TABLE t` can be a query too, see [`with_whole_tables`].
+            token if matches!(keyword(token), Keyword::SELECT | Keyword::TABLE) => selects += 1,
             _ => {}
         }
         open.last_mut().expect("never empty").item += levels;

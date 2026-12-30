@@ -81,7 +81,8 @@ impl Cursor {
             Direction::Forward(0) | Direction::Backward(0) | Direction::Relative(0) => {
                 let found: Vec<_> = Some(self.place).filter(is_row).into_iter().collect();
                 // Postgres goes back to read it again.
-                let goes_back = !found.is_empty() && !is_move;
+                let is_back = direction == Direction::Backward(0) || !found.is_empty();
+                let goes_back = is_back && !is_move;
                 (self.place, found, goes_back)
             }
             Direction::Forward(n) if n > 0 => {
@@ -198,6 +199,7 @@ impl Session {
         let cursor = all.find_map(|all| all.by_name.get_mut(&fetch.name));
         let cursor = cursor.ok_or_else(|| no_cursor(&fetch.name))?;
         let is_move = fetch.columns.is_none();
+        let before = cursor.place;
         let found = cursor.go(fetch.direction, is_move)?;
         if is_move {
             return Ok(Outcome::Changed {
@@ -208,7 +210,11 @@ impl Session {
         let mut steps = Steps::new();
         let mut rows = Vec::with_capacity(found.len());
         for i in found {
-            steps.next()?;
+            if let Err(e) = steps.next() {
+                // The client doesn't get any of the rows, so the next one must not go on behind them.
+                cursor.place = before;
+                return Err(e);
+            }
             rows.push(cursor.rows[i].clone());
         }
         Ok(Outcome::Rows {
