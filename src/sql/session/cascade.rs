@@ -223,7 +223,10 @@ impl Open {
                 for keys in keys.chunks(step) {
                     let (more, its_memory) = self.referring_rows(db, referrer, reference, keys)?;
                     found.extend(more);
-                    memory.extend(its_memory);
+                    memory.extend(its_memory.map(|mut memory| {
+                        memory.shrink_to(usize::MAX); // There can be many that use only a little.
+                        memory
+                    }));
                     if found.len() > MAX_CHANGED {
                         return Err(ledger_error(Reject::TransactionTooLarge.into()));
                     }

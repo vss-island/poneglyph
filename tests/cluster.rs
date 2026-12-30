@@ -2462,7 +2462,24 @@ async fn a_large_transaction_on_a_slow_network_keeps_the_leaders() {
     // All of them are in one shard, and it has to go to both others.
     let sql = "INSERT INTO notes SELECT (lpad(to_hex(n), 28, '0') || '0002')::uuid, repeat('note ', 26) \
         FROM generate_series(1, 130000) n";
-    text(&client, sql).await.unwrap();
+    let insert = text(&client, sql);
+    // Reads of all shards wait for the same connections meanwhile, and Raft treats signs of life for them differently.
+    let reads = async {
+        let client = servers.connect(1).await;
+        loop {
+            for shard in 0..SHARDS {
+                let sql = format!(
+                    "SELECT count(*) FROM notes WHERE id = '{}'",
+                    on_shard(shard)
+                );
+                text(&client, &sql).await.unwrap();
+            }
+        }
+    };
+    tokio::select! {
+        result = insert => drop(result.unwrap()),
+        () = reads => {}
+    }
     assert_eq!(leaders(), before, "a copy took over");
     let sql = "SELECT count(*) FROM notes";
     assert_eq!(text(&client, sql).await.unwrap(), "130000");

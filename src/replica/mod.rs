@@ -160,6 +160,8 @@ pub(crate) struct Replica<S: Storage, T> {
     /// Messages about lost frames that have to be sent.
     lost: Vec<Message>,
     ticks: usize,
+    /// Whether there was a tick since the last [`Self::run`].
+    has_ticked: bool,
 }
 
 enum Role<T> {
@@ -303,6 +305,7 @@ impl<S: Storage, T> Replica<S, T> {
             copies,
             lost: Vec::new(),
             ticks: 0,
+            has_ticked: false,
         })
     }
 
@@ -313,6 +316,7 @@ impl<S: Storage, T> Replica<S, T> {
         }
         self.raft.tick();
         self.ticks += 1;
+        self.has_ticked = true;
         if self.ticks.is_multiple_of(HEARTBEAT) && self.raft.raft.leader_id == raft::INVALID_ID {
             self.ask_for_lost();
         }
@@ -749,9 +753,10 @@ impl<S: Storage, T> Replica<S, T> {
     /// copies.
     pub fn run(&mut self, mut send: impl FnMut(Message)) -> Result<Vec<Event<T>>, StorageError> {
         let mut events = Vec::new();
+        // Each read sends some too, but these don't have to be early as well.
+        let has_ticked = mem::take(&mut self.has_ticked);
         let mut send = |message: Message| {
-            // Those with a context are there for reads, and not only now and then.
-            if message.get_msg_type() == MessageType::MsgHeartbeat && message.context.is_empty() {
+            if has_ticked && message.get_msg_type() == MessageType::MsgHeartbeat {
                 let mut early = message.clone();
                 early.context = EARLY.into();
                 send(early);
