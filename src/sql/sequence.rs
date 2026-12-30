@@ -461,6 +461,7 @@ struct OfSession {
 pub(crate) struct ShownSettings((Settings, Settings), Vec<SettingChange>);
 
 /// See [`Numbers::last`].
+#[derive(Clone)]
 pub(crate) struct LastNumbers(HashMap<TableNumber, i64>, Option<(TableNumber, i64)>);
 
 #[derive(Clone, Copy, std::default::Default)]

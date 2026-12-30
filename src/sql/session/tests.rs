@@ -1069,9 +1069,10 @@ fn a_restart_does_not_get_in_the_way_of_deletions() {
     }
 }
 
-/// Without `BEGIN`, a statement runs again if somebody else was faster. It must not see what it has set before.
+/// Without `BEGIN`, a statement runs again if somebody else was faster. It must not see what it has set or
+/// taken before.
 #[test]
-fn a_statement_that_runs_again_has_the_first_settings() {
+fn a_statement_that_runs_again_sees_nothing_of_the_first_time() {
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(Database::create(dir.path().join("db"), 2).unwrap());
     let run = |session: &mut Session, sql: &str| {
@@ -1079,24 +1080,29 @@ fn a_statement_that_runs_again_has_the_first_settings() {
         assert!(error.is_none(), "{error:?}");
         format!("{outcomes:?}")
     };
-    let sql = "CREATE TABLE items (id int PRIMARY KEY, n int, tries int);
-               INSERT INTO items VALUES (1, 0, 0)";
+    let sql = "CREATE TABLE items (id int PRIMARY KEY, n int, tries int, before int, taken int);
+               INSERT INTO items VALUES (1, 0, 0, 0, 0); CREATE SEQUENCE numbers";
     run(&mut Session::new(db.clone()), sql);
     std::thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
                 let mut session = Session::new(db.clone());
-                run(
-                    &mut session,
-                    "SET default_transaction_isolation = 'repeatable read'",
-                );
+                let sql = "SET default_transaction_isolation = 'repeatable read'";
+                run(&mut session, sql);
+                run(&mut session, "SELECT nextval('numbers')");
                 for _ in 0..100 {
                     run(&mut session, "SET shop.tries = '0'");
+                    let last = run(&mut session, "SELECT currval('numbers')");
                     let sql = "INSERT INTO items VALUES (1, 1, set_config('shop.tries',
-                                   (current_setting('shop.tries')::int + 1)::text, false)::int)
+                                   (current_setting('shop.tries')::int + 1)::text, false)::int,
+                                   currval('numbers'), nextval('numbers'))
                                ON CONFLICT (id) DO UPDATE
-                               SET n = items.n + 1, tries = greatest(items.tries, excluded.tries)";
-                    run(&mut session, sql);
+                               SET n = items.n + 1, tries = greatest(items.tries, excluded.tries),
+                                   before = excluded.before, taken = excluded.taken
+                               RETURNING before";
+                    let seen = run(&mut session, sql);
+                    let rows = |text: &str| text.split_once("rows: ").unwrap().1.to_string();
+                    assert_eq!(rows(&seen), rows(&last));
                 }
             });
         }

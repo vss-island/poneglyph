@@ -8,7 +8,7 @@ use sqlparser::ast::{
     VisitorMut,
 };
 
-use super::System;
+use super::{SchemaTable, System};
 use crate::sql::bind::{name_of, split_name};
 use crate::sql::plan::{blank_query, parse_expression};
 use crate::sql::view::{Read, View};
@@ -293,8 +293,10 @@ impl VisitorMut for Shown<'_> {
         else {
             return ControlFlow::Continue(());
         };
-        // The new name can be one in `WITH`.
-        if schema.is_some() || self.system.with_schemas || self.is_hidden(&read.table) {
+        // The new name can be one in `WITH`, or that of a system table.
+        let is_other =
+            self.is_hidden(&read.table) || SchemaTable::find(None, &read.table).is_some();
+        if schema.is_some() || self.system.with_schemas || is_other {
             *name = in_public(&read.table);
         } else {
             *name = vec![quoted(&read.table)].into();

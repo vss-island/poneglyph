@@ -319,6 +319,15 @@ SELECT replace(pg_get_viewdef('both_of_them'::regclass), chr(10), ' ')
 ----
 " WITH late AS (   SELECT     2 AS id ) SELECT   early.id,   late.id AS other FROM   public.late AS early   CROSS JOIN late;"
 
+# It can also be that of a system table.
+statement ok
+ALTER TABLE late RENAME TO pg_class
+
+query T
+SELECT replace(pg_get_viewdef('both_of_them'::regclass), chr(10), ' ')
+----
+" WITH late AS (   SELECT     2 AS id ) SELECT   early.id,   late.id AS other FROM   public.pg_class AS early   CROSS JOIN late;"
+
 # Without the schema, this would be the inner one.
 statement ok
 CREATE TABLE t (a integer)
