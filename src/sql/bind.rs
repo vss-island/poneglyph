@@ -22,7 +22,7 @@ use super::plan::{
     JsonRows, OutputColumn, PatternRows, Select, SetFunction, Subquery, SubqueryKind, Tables,
     plan_subquery,
 };
-use super::system::{CatalogFunction, Known, type_named};
+use super::system::{CatalogFunction, Known, Privilege, type_named};
 use super::value::{Named, Type, Value};
 use super::view::name_of_gone;
 
@@ -43,6 +43,12 @@ pub(crate) struct Typed {
 impl Typed {
     pub(super) fn new(expr: Expr, ty: Type) -> Self {
         Self { expr, ty: Some(ty) }
+    }
+
+    /// For what works with any text.
+    fn into_text(mut self) -> Self {
+        self.ty = self.ty.map(Type::without_length);
+        self
     }
 
     fn is_identical(&self, other: &Self) -> bool {
@@ -472,6 +478,11 @@ impl<'a> Binder<'a> {
                 Some(c) if c == ty => c,
                 Some(c) if c.is_moment() && ty.is_moment() => wider_moment(c, ty),
                 Some(c) if are_oids(c, ty) => Type::Oid,
+                Some(Type::Char(a)) if let Type::Char(b) = ty => Type::Char(match a.min(b) {
+                    0 => 0,
+                    _ => a.max(b),
+                }),
+                Some(c) if c.is_text() && ty.is_text() => Type::Text,
                 Some(c) if c.is_number() && ty.is_number() => {
                     let sizes = [
                         Type::Double,
@@ -874,7 +885,7 @@ impl<'a> Binder<'a> {
                 }
                 let e = self.bind(expr)?;
                 match e.ty {
-                    None | Some(Type::Text) => Ok(e),
+                    None | Some(Type::Text | Type::Char(_)) => Ok(e),
                     Some(ty) => {
                         let message = format!("collations are not supported by type {ty}");
                         Err(SqlError::new(code::TYPE_MISMATCH, message))
@@ -1148,7 +1159,9 @@ impl<'a> Binder<'a> {
         text: &ast::Expr,
         pattern: &ast::Expr,
     ) -> Result<(Box<Expr>, Box<Expr>), SqlError> {
-        let (text, pattern) = (self.bind(text)?, self.bind(pattern)?);
+        // The pattern sees the spaces at the end of the text, but has none itself.
+        let (text, pattern) = (with_spaces(self.bind(text)?), self.bind(pattern)?);
+        let pattern = pattern.into_text();
         let mut types = [text.ty, pattern.ty].into_iter().flatten();
         if types.any(|ty| ty != Type::Text) {
             return Err(no_operator(op, text.ty, pattern.ty));
@@ -1493,7 +1506,7 @@ impl<'a> Binder<'a> {
                 return self.bind_operator(&name, a, b);
             }
             BinaryOperator::StringConcat => {
-                let (a, b) = (self.bind(left)?, self.bind(right)?);
+                let (a, b) = (self.bind(left)?.into_text(), self.bind(right)?.into_text());
                 let is_json = |ty: Option<Type>| ty.is_none_or(|ty| ty == Type::Jsonb);
                 if a.ty.or(b.ty) == Some(Type::Jsonb) && is_json(a.ty) && is_json(b.ty) {
                     return self.bind_operator(&name, a, b);
@@ -1907,7 +1920,15 @@ impl<'a> Binder<'a> {
             let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = arg else {
                 return Err(SqlError::unsupported(format!("the call {function}")));
             };
-            bound.push(self.bind_argument(e, &name)?);
+            let e = self.bind_argument(e, &name)?;
+            bound.push(match name.as_str() {
+                "coalesce" | "greatest" | "least" | "nullif" | "pg_typeof" => e,
+                "to_json" | "to_jsonb" | "json_build_array" | "jsonb_build_array" => e,
+                "json_build_object" | "jsonb_build_object" => e,
+                "concat" | "concat_ws" | "format" | "octet_length" | "bit_length" => with_spaces(e),
+                // Most others know no such type, and take it for a text without these spaces.
+                _ => e.into_text(),
+            });
         }
         if let Some(sets) = sets {
             return self.bind_set_in_output(&name, bound, sets);
@@ -1977,6 +1998,22 @@ impl<'a> Binder<'a> {
                 call(bound, Function::SetSetting, &types, Type::Text)
             }
             ("quote_ident", 1) => call(bound, Function::QuoteIdent, &[Type::Text], Type::Text),
+            ("quote_literal" | "quote_nullable", 1) => {
+                let value = bound.pop().expect("there is one");
+                let text = match value.ty {
+                    Some(ty) if ty != Type::Text => cast(value.expr, ty, Type::Text),
+                    _ => self.convert(value, Type::Text, false)?,
+                };
+                let quoted = Expr::Call(Function::QuoteLiteral, vec![text]);
+                let quoted = match name.as_str() {
+                    "quote_literal" => quoted,
+                    _ => {
+                        let null = Expr::Const(Value::Text("NULL".into()));
+                        Expr::Coalesce(vec![quoted, null])
+                    }
+                };
+                Ok(Typed::new(quoted, Type::Text))
+            }
             ("length" | "octet_length", 1) if bound[0].ty == Some(Type::Bytea) => {
                 call(bound, Function::ByteLength, &[Type::Bytea], Type::Int4)
             }
@@ -2272,7 +2309,42 @@ impl<'a> Binder<'a> {
             First,
         }
         let nothing = || Call::Always(Value::Null);
+        // What a function about privileges gets. Each user, table and so on can be a name or an oid.
+        let either = |i: usize, name: Type| match args[i].ty {
+            None | Some(TEXT) => name,
+            Some(_) => OID,
+        };
+        let mut asked = Vec::new();
+        let privilege = Privilege::of_function(name);
         let (call, types, result) = match (name, args.len()) {
+            (_, count)
+                if let Some(what) = privilege
+                    && let least = 2 + usize::from(what == Privilege::Column)
+                    && (count == least || count == least + 1) =>
+            {
+                let has_user = count > least;
+                if has_user {
+                    asked.push(either(0, TEXT));
+                }
+                let object = usize::from(has_user);
+                asked.push(match what {
+                    Privilege::Schema => either(object, Type::Named(Named::Schema)),
+                    Privilege::Database | Privilege::Role => either(object, TEXT),
+                    _ => either(object, RELATION),
+                });
+                if what == Privilege::Column {
+                    asked.push(match either(object + 1, TEXT) {
+                        OID => Type::Int2,
+                        name => name,
+                    });
+                }
+                asked.push(TEXT);
+                (
+                    Call::Of(F::HasPrivilege(what, has_user)),
+                    &asked[..],
+                    Type::Bool,
+                )
+            }
             ("to_regtype", 1) => (Call::Of(F::TypeOrNull), &[TEXT][..], TYPE),
             ("to_regclass", 1) => (Call::Of(F::RelationOrNull), &[TEXT][..], RELATION),
             ("pg_table_is_visible", 1) => (Call::Of(F::IsVisible), &[OID][..], Type::Bool),
@@ -2840,7 +2912,7 @@ impl<'a> Binder<'a> {
                 (self.convert(value.clone(), ty, false)?, None, array_of(ty)?)
             }
             (AggregateName::StringAgg, [value, delimiter])
-                if types.iter().flatten().all(|ty| *ty == Type::Text) =>
+                if types.iter().flatten().all(|ty| ty.is_text()) =>
             {
                 let value = self.convert(value.clone(), Type::Text, false)?;
                 let delimiter = self.convert(delimiter.clone(), Type::Text, false)?;
@@ -3034,6 +3106,11 @@ pub(crate) fn cast(expr: Expr, from: Type, to: Type) -> Expr {
     if from == to {
         return expr;
     }
+    // They only differ in what the client gets.
+    if let (Type::Char(_), Type::Text | Type::Char(_)) = (from, to) {
+        return expr;
+    }
+    let from = from.without_length();
     // Only the system tables know the names.
     let by_name = match (from, to) {
         (Type::Named(of), Type::Text) => Some(match of {
@@ -3072,6 +3149,18 @@ fn fold(e: Typed) -> Typed {
         };
     }
     e
+}
+
+/// A `char(n)` as a text with the spaces up to its length.
+fn with_spaces(e: Typed) -> Typed {
+    let Some(Type::Char(length)) = e.ty else {
+        return e;
+    };
+    if length == 0 {
+        return e.into_text();
+    }
+    let args = vec![e.expr, Expr::Const(Value::Int(length.into()))];
+    Typed::new(Expr::Call(Function::Pure(Pure::PadRight), args), Type::Text)
 }
 
 fn type_name(ty: Option<Type>) -> &'static str {
@@ -3137,6 +3226,8 @@ fn converts(from: Type, to: Type, assign: bool) -> bool {
     };
     match (rank(from), rank(to)) {
         _ if from == to => true,
+        _ if let Type::Char(_) = from => to.is_text(),
+        _ if let Type::Char(_) = to => assign,
         (Some(from), Some(to)) => assign || from < to,
         _ if from.is_moment() && to.is_moment() => assign || wider_moment(from, to) == to,
         _ if to == Type::Time => {
@@ -3188,7 +3279,11 @@ fn are_oids(a: Type, b: Type) -> bool {
 
 /// Whether values of these types can be compared with each other.
 fn are_comparable(a: Type, b: Type) -> bool {
-    a == b || a.is_number() && b.is_number() || a.is_moment() && b.is_moment() || are_oids(a, b)
+    a == b
+        || a.is_text() && b.is_text()
+        || a.is_number() && b.is_number()
+        || a.is_moment() && b.is_moment()
+        || are_oids(a, b)
 }
 
 /// The type of arrays with items of this type.
@@ -3275,6 +3370,11 @@ pub(crate) fn stored_type(ty: &DataType) -> Result<(Type, Limit), SqlError> {
     Ok((known, limit))
 }
 
+fn bad_length(ty: &DataType) -> SqlError {
+    let message = format!("{ty} must have a length from 1 to 10485760");
+    SqlError::new(code::INVALID_PARAMETER, message)
+}
+
 /// The type that a type name in SQL stands for.
 pub(crate) fn column_type(ty: &DataType) -> Result<(Type, Limit), SqlError> {
     let digits = |info: &ExactNumberInfo| {
@@ -3302,6 +3402,15 @@ pub(crate) fn column_type(ty: &DataType) -> Result<(Type, Limit), SqlError> {
             (Type::Numeric, digits(info)?)
         }
         DataType::Text => (Type::Text, Limit::None),
+        DataType::Char(length) | DataType::Character(length) => match length {
+            None => (Type::Char(1), Limit::Char(1)),
+            Some(ast::CharacterLength::IntegerLength { length, unit: None })
+                if (1..=10_485_760).contains(length) =>
+            {
+                (Type::Char(*length as u32), Limit::Char(*length as u32))
+            }
+            Some(_) => return Err(bad_length(ty)),
+        },
         DataType::Varchar(length) | DataType::CharacterVarying(length) => {
             let limit = match length {
                 None => Limit::None,
@@ -3310,7 +3419,7 @@ pub(crate) fn column_type(ty: &DataType) -> Result<(Type, Limit), SqlError> {
                 {
                     Limit::Length(*length as u32)
                 }
-                Some(_) => return Err(SqlError::unsupported(format!("type {ty}"))),
+                Some(_) => return Err(bad_length(ty)),
             };
             (Type::Text, limit)
         }
@@ -3349,6 +3458,9 @@ pub(crate) fn column_type(ty: &DataType) -> Result<(Type, Limit), SqlError> {
         ) => {
             // The limit is for each item.
             let (element, limit) = column_type(element)?;
+            if let Type::Char(_) = element {
+                return Err(SqlError::unsupported(format!("type {ty}")).hint("Use text[]."));
+            }
             (array_of(element)?, limit)
         }
         DataType::Regclass => (Type::Named(Named::Relation), Limit::None),
@@ -3360,9 +3472,50 @@ pub(crate) fn column_type(ty: &DataType) -> Result<(Type, Limit), SqlError> {
             (known, Limit::None)
         }
         _ => {
-            return Err(SqlError::unsupported(format!("type {ty}")).hint(
+            // Those that Postgres has too.
+            const MISSING: [&str; 29] = [
+                "bit",
+                "box",
+                "char",
+                "cidr",
+                "circle",
+                "inet",
+                "int4range",
+                "int8range",
+                "jsonpath",
+                "line",
+                "lseg",
+                "macaddr",
+                "macaddr8",
+                "money",
+                "numrange",
+                "path",
+                "pg_lsn",
+                "point",
+                "polygon",
+                "refcursor",
+                "regproc",
+                "regprocedure",
+                "regrole",
+                "timetz",
+                "tsquery",
+                "tsrange",
+                "tstzrange",
+                "tsvector",
+                "xml",
+            ];
+            let error = match ty {
+                DataType::Custom(name, _)
+                    if !function_name(name).is_some_and(|name| MISSING.contains(&&*name)) =>
+                {
+                    let message = format!("type \"{name}\" does not exist");
+                    SqlError::new(code::NO_SETTING, message)
+                }
+                ty => SqlError::unsupported(format!("type {ty}")),
+            };
+            return Err(error.hint(
                 "The types are boolean, smallint, integer, bigint, numeric, real, double precision, \
-                 text, varchar, bytea, uuid, timestamptz, timestamp, date, time, interval, json and jsonb.",
+                 text, varchar, char, bytea, uuid, timestamptz, timestamp, date, time, interval, json and jsonb.",
             ));
         }
     })

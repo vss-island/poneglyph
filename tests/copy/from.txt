@@ -1,0 +1,394 @@
+# What COPY … FROM STDIN makes of some data, according to Postgres 16: the statement, the data, and what is in the table
+# then or the code of the error. tests/copy.rs has the tables.
+
+COPY ct FROM STDIN
+data 1\tx\t1.235\tabc\tt\n2\t\\N\t\\N\t\\N\tf\n
+rows 1\tx\t1.24\tabc\tt\n2\t\\N\t\\N\t\\N\tf\n
+
+COPY ct FROM STDIN
+data 
+rows 
+
+COPY ct FROM STDIN
+data \n
+error 22P02
+
+COPY ct FROM STDIN
+data 1\tx\n
+error 22P04
+
+COPY ct FROM STDIN
+data 1\tx\t1\ta\tt\tq\n
+error 22P04
+
+COPY ct FROM STDIN
+data 1\tx\t1\tabcd\tt\n
+error 22001
+
+COPY ct FROM STDIN
+data z\tx\t1\ta\tt\n
+error 22P02
+
+COPY ct(a,b) FROM STDIN
+data 1\ta\\tb\\nc\\\\d\\x41\\101\\q\\b\\f\\v\\r\n
+rows 1\ta\\tb\\nc\\\\dAAq\\b\\f\\v\\r\t\\N\t\\N\tt\n
+
+COPY ct(a,b) FROM STDIN
+data 1\ta\\\nb\n2\tc
+rows 1\ta\\nb\t\\N\t\\N\tt\n2\tc\t\\N\t\\N\tt\n
+
+COPY ct(a,b) FROM STDIN
+data 1\tx\r\n2\ty\r\n
+rows 1\tx\t\\N\t\\N\tt\n2\ty\t\\N\t\\N\tt\n
+
+COPY ct(a,b) FROM STDIN
+data 1\tx\r2\ty\r
+rows 1\tx\t\\N\t\\N\tt\n2\ty\t\\N\t\\N\tt\n
+
+COPY ct(a,b) FROM STDIN
+data 1\tx\n2\ty\r\n
+error 22P04
+
+COPY ct(a,b) FROM STDIN
+data 1\tx\r\n2\ty\n
+error 22P04
+
+COPY ct(a,b) FROM STDIN
+data 1\tx\r2\ty\n3\tz
+error 22P04
+
+COPY ct(a,b) FROM STDIN
+data 1\tx\n\\.\njunk\n
+rows 1\tx\t\\N\t\\N\tt\n
+
+COPY ct(a,b) FROM STDIN
+data 1\tx\\.\n2\ty\n
+rows 1\tx\t\\N\t\\N\tt\n
+
+COPY ct(a,b) FROM STDIN
+data 1\tx\\.y\n
+error 22P04
+
+COPY ct(a,b) FROM STDIN
+data 1\tx\\
+rows 1\tx\t\\N\t\\N\tt\n
+
+COPY ct(a,b) FROM STDIN
+data 1\t\\
+rows 1\t\t\\N\t\\N\tt\n
+
+COPY ct(a,b) FROM STDIN
+data 1\t\\xzz\\x4g\\8\\47\\777\n
+error 22021
+
+COPY ct(a,b) FROM STDIN
+data 1\tx\n1\ty\n
+error 23505
+
+COPY ct(a,b) FROM STDIN
+data 1\t\\0\n
+error 22021
+
+COPY ct(a,b) FROM STDIN
+data 1\t\xc3\xa9\n
+rows 1\t\xc3\xa9\t\\N\t\\N\tt\n
+
+COPY ct(a,b) FROM STDIN
+data 1\t\xff\n
+error 22021
+
+COPY ct(a,b) FROM STDIN
+data 1\t\\303\\251\n
+rows 1\t\xc3\xa9\t\\N\t\\N\tt\n
+
+COPY ct FROM STDIN CSV
+data 1,x,"1.5",,\n2,"","",a,t\n
+error 22P02
+
+COPY ct FROM STDIN CSV
+data 1,"a ""q"" b",1,"",f\n
+rows 1\ta "q" b\t1.00\t\tf\n
+
+COPY ct(a,b) FROM STDIN CSV
+data 1,"a\nb"\n2,"c\r\nd"\n
+rows 1\ta\\nb\t\\N\t\\N\tt\n2\tc\\r\\nd\t\\N\t\\N\tt\n
+
+COPY ct(a,b) FROM STDIN CSV
+data 1,"abc\n
+error 22P04
+
+COPY ct(a,b) FROM STDIN CSV
+data 1,a"b,c"d\n
+rows 1\tab,cd\t\\N\t\\N\tt\n
+
+COPY ct(a,b) FROM STDIN CSV
+data 1,ab"c""d"e\n
+rows 1\tabc"de\t\\N\t\\N\tt\n
+
+COPY ct(a,b) FROM STDIN CSV
+data 1,\n2,""\n
+rows 1\t\\N\t\\N\t\\N\tt\n2\t\t\\N\t\\N\tt\n
+
+COPY ct(a,b) FROM STDIN CSV
+data 1,x\r\n2,y\r\n
+rows 1\tx\t\\N\t\\N\tt\n2\ty\t\\N\t\\N\tt\n
+
+COPY ct(a,b) FROM STDIN CSV
+data 1,x\n2,y\r\n
+error 22P04
+
+COPY ct(a,b) FROM STDIN CSV
+data 1,x\r\n2,"y\nz"\n
+error 22P04
+
+COPY ct(a,b) FROM STDIN CSV
+data \\.\n1,x\n
+rows 
+
+COPY ct(a,b) FROM STDIN CSV
+data 1,x\n\\.\nrubbish
+rows 1\tx\t\\N\t\\N\tt\n
+
+COPY ct(a,b) FROM STDIN CSV
+data 1,\\.\n
+rows 1\t\\\\.\t\\N\t\\N\tt\n
+
+COPY ct(a,b) FROM STDIN CSV
+data 1,x,\n
+error 22P04
+
+COPY ct(a,b) FROM STDIN CSV
+data 1\n
+error 22P04
+
+COPY ct(a,b) FROM STDIN CSV
+data \n
+error 22P04
+
+COPY ct(a,b) FROM STDIN CSV
+data 1,"x\\"y"\n
+error 22P04
+
+COPY ct(a,b) FROM STDIN CSV
+data  1 , x \n
+rows 1\t x \t\\N\t\\N\tt\n
+
+COPY ct(a,b) FROM STDIN CSV HEADER
+data a,b\n1,x\n
+rows 1\tx\t\\N\t\\N\tt\n
+
+COPY ct(a,b) FROM STDIN CSV HEADER
+data "a\nb",b\n1,x\n
+rows 1\tx\t\\N\t\\N\tt\n
+
+COPY ct(a,b) FROM STDIN CSV HEADER
+data 
+rows 
+
+COPY ct(a,b) FROM STDIN CSV HEADER
+data a,b
+rows 
+
+COPY ct(a,b) FROM STDIN WITH (FORMAT csv, QUOTE '''', ESCAPE '\', DELIMITER ';', NULL 'nil')
+data 1;'a\\'b\\\\c\\d'\n2;nil\n3;'nil'\n4;\n
+rows 1\ta'b\\\\c\\\\d\t\\N\t\\N\tt\n2\t\\N\t\\N\t\\N\tt\n3\tnil\t\\N\t\\N\tt\n4\t\t\\N\t\\N\tt\n
+
+COPY ct(a,b) FROM STDIN WITH (FORMAT csv, FORCE_NULL (b))
+data 1,""\n2,x\n3,\n
+rows 1\t\\N\t\\N\t\\N\tt\n2\tx\t\\N\t\\N\tt\n3\t\\N\t\\N\t\\N\tt\n
+
+COPY ct(a,b) FROM STDIN WITH (FORMAT csv, FORCE_NOT_NULL (b))
+data 1,""\n2,x\n3,\n
+rows 1\t\t\\N\t\\N\tt\n2\tx\t\\N\t\\N\tt\n3\t\t\\N\t\\N\tt\n
+
+COPY ct(b,a) FROM STDIN (DELIMITER '|', NULL '')
+data x|1\n|2\n
+rows 1\tx\t\\N\t\\N\tt\n2\t\\N\t\\N\t\\N\tt\n
+
+COPY ct(b,a) FROM STDIN (DELIMITER '|', HEADER)
+data zz\nx\\|y|1\n
+rows 1\tx|y\t\\N\t\\N\tt\n
+
+COPY ct(b,a) FROM STDIN (HEADER false)
+data x\t1\n
+rows 1\tx\t\\N\t\\N\tt\n
+
+COPY ct(b,a) FROM STDIN (HEADER off, FREEZE off)
+data x\t1\n
+rows 1\tx\t\\N\t\\N\tt\n
+
+COPY ct(b) FROM STDIN
+data x\n
+error 23502
+
+COPY ct(b,b) FROM STDIN
+data x\n
+error 42701
+
+COPY ct(q) FROM STDIN
+data x\n
+error 42703
+
+COPY nope FROM STDIN
+data x\n
+error 42P01
+
+COPY cv FROM STDIN
+data 1\n
+error 42809
+
+COPY ct FROM STDIN (FORMAT xml)
+data 
+error 22023
+
+COPY ct FROM STDIN (FORMAT csv, FORMAT csv)
+data 
+error 42601
+
+COPY ct FROM STDIN (DELIMITER 'a')
+data 
+error 22023
+
+COPY ct FROM STDIN (DELIMITER E'\n')
+data 
+error 22023
+
+COPY ct FROM STDIN (DELIMITER '\')
+data 
+error 22023
+
+COPY ct FROM STDIN (QUOTE 'a')
+data 
+error 0A000
+
+COPY ct FROM STDIN (ESCAPE 'a')
+data 
+error 0A000
+
+COPY ct FROM STDIN (FORMAT csv, QUOTE ',')
+data 
+error 22023
+
+COPY ct FROM STDIN (NULL E'\n')
+data 
+error 22023
+
+COPY ct FROM STDIN (NULL E'a\tb')
+data 
+error 0A000
+
+COPY ct FROM STDIN (FORMAT csv, NULL 'a"')
+data 
+error 0A000
+
+COPY ct FROM STDIN (FORMAT binary, HEADER)
+data 
+error 0A000
+
+COPY ct FROM STDIN (FORMAT binary, DELIMITER ',')
+data 
+error 42601
+
+COPY ct FROM STDIN (FORMAT binary, NULL ',')
+data 
+error 42601
+
+COPY ct FROM STDIN (FORMAT csv, FORCE_QUOTE (a))
+data 
+error 0A000
+
+COPY ct FROM STDIN (FORCE_NULL (a))
+data 
+error 0A000
+
+COPY ct FROM STDIN (FORMAT csv, FORCE_NULL (zz))
+data 
+error 42703
+
+COPY ct FROM STDIN (FORMAT csv, FORCE_NULL (a, zz))
+data 
+error 42703
+
+COPY one FROM STDIN
+data a\n\nb\n
+rows \na\nb\n
+
+COPY one FROM STDIN
+data \\.x\n
+error 22P04
+
+COPY one FROM STDIN
+data a\\nb
+rows a\\nb\n
+
+COPY one FROM STDIN
+data \\N\n
+error 23502
+
+COPY one FROM STDIN
+data \n
+rows \n
+
+COPY one FROM STDIN
+data x\\
+rows x\n
+
+COPY one FROM STDIN CSV
+data a\n\nb\n
+error 23502
+
+COPY one FROM STDIN CSV
+data \\.x\n
+rows \\\\.x\n
+
+COPY one FROM STDIN CSV
+data "\\."\nb\n
+rows \\\\.\nb\n
+
+COPY one FROM STDIN CSV
+data ""\n
+rows \n
+
+COPY one FROM STDIN CSV
+data "a\n\\.\nb"\n
+rows a\\n\\\\.\\nb\n
+
+COPY idt FROM STDIN
+data 7\t1\n
+rows 7\t1\n
+
+COPY idt FROM STDIN
+data 7\t0\n
+error 23514
+
+COPY idt FROM STDIN
+data \\N\t1\n
+error 23502
+
+COPY idt FROM STDIN
+data 1\t\\N\n
+error 23502
+
+COPY idt(n) FROM STDIN
+data 5\n0\n
+error 23514
+
+COPY ty FROM STDIN
+data 1\t2\t1.5\tNaN\t\\\\xff00\t2020-01-02 03:04:05+02\t2020-01-02 03:04:05\t2020-01-02\t03:04\t1 day 2:03\t00000000-0000-0000-0000-000000000001\t{"a":"x\\\\ny"}\t{"b": 1}\t{1,NULL}\t{"a b",c}\n
+rows 1\t2\t1.5\tNaN\t\\\\xff00\t2020-01-02 01:04:05+00\t2020-01-02 03:04:05\t2020-01-02\t03:04:00\t1 day 02:03:00\t00000000-0000-0000-0000-000000000001\t{"a":"x\\\\ny"}\t{"b": 1}\t{1,NULL}\t{"a b",c}\n
+
+COPY ct (a, b, d) FROM STDIN (FORMAT csv, FORCE_NULL (b, d), FORCE_NOT_NULL (b))
+data 1,,\n2,"",""\n
+rows 1\t\t\\N\t\\N\tt\n2\t\\N\t\\N\t\\N\tt\n
+
+COPY ct (b, a) FROM STDIN
+data x\ty\t1\n
+error 22P04
+
+COPY ct (b, a) FROM STDIN (FORMAT csv)
+data x,"y"z,1\n
+error 22P04
+
+COPY ct (a, b) FROM STDIN
+data x\n
+error 22P02

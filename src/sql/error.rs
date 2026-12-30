@@ -20,6 +20,8 @@ pub(crate) mod code {
     pub const BAD_SUBSCRIPT: &str = "2202E";
     pub const INVALID_REGEX: &str = "2201B";
     pub const INVALID_LIMIT: &str = "2201W";
+    pub const BAD_COPY: &str = "22P04";
+    pub const NOT_UTF8: &str = "22021";
     pub const INVALID_BINARY: &str = "22P03";
     pub const INVALID_PARAMETER: &str = "22023";
     pub const INVALID_FRAME: &str = "22013";
@@ -36,6 +38,8 @@ pub(crate) mod code {
     pub const FAILED_TRANSACTION: &str = "25P02";
     /// For what works only between BEGIN and COMMIT.
     pub const NO_TRANSACTION: &str = "25P01";
+    pub const NO_STATEMENT: &str = "26000";
+    pub const DUPLICATE_STATEMENT: &str = "42P05";
     pub const NO_SAVEPOINT: &str = "3B001";
     pub const SERIALIZATION: &str = "40001";
     pub const SEQUENCE_LIMIT: &str = "2200H";

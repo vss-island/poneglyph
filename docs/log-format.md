@@ -193,8 +193,9 @@ positions. A column is:
 
 - its name
 - its type, from 0: boolean, smallint, integer, bigint, numeric, text, uuid, timestamptz, date, real, double precision, timestamp,
-  time, bytea, interval, json, jsonb. An array has 100 more than its items
-- its limit as three integers: 0, 0, 0 for none, 1, length, 0 for `varchar`, 2, precision, scale, or 3, decimal places of a second, 0.
+  time, bytea, interval, json, jsonb. An array has 100 more than its items, and `char(n)` has 1000 + n
+- its limit as three integers: 0, 0, 0 for none, 1, length, 0 for `varchar`, 2, precision, scale, 3, decimal places of a second, 0, or
+  4, length, 0 for `char`.
   In an array, it is for each item
 - whether it is "not null"
 - its default as an integer and a value: 0 for none, 1 for the value, 2 for `now()` or its day, 3 for
@@ -243,7 +244,7 @@ Version 13 is a user, whose name comes after a zero byte and `user ` in place of
 password with, as in Postgres (`SCRAM-SHA-256$<iterations>:<salt>$<stored key>:<server key>`), or null without a password. Older
 versions of Poneglyph can't open a database with a user.
 
-Version 14 is for tables with an array in a column. It has all that version 12 has. Older versions of Poneglyph can't open a
+Version 14 is for tables with an array or a `char` in a column. It has all that version 12 has. Older versions of Poneglyph can't open a
 database with such a table.
 
 Version 15 is a view, whose name is where tables have theirs: 15, its query as SQL text, the number of its columns, the name and the

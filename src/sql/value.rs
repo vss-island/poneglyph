@@ -53,6 +53,9 @@ pub enum Type {
     /// `int2vector` and `oidvector`: lists in the system tables that are arrays, but look like `1 2` and are numbered
     /// from 0.
     Vector(Element),
+    /// `character(n)`, or `bpchar` with 0. The values are `Text` without the spaces at the end, which don't count in
+    /// comparisons and in other types. They only come back in what the client gets.
+    Char(u32),
 }
 
 /// What the number of a [`Type::Named`] is of.
@@ -158,6 +161,7 @@ impl Type {
             Self::Vector(_) => "int2vector",
             Self::Json => "json",
             Self::Jsonb => "jsonb",
+            Self::Char(_) => "character",
             Self::Array(element) => match element.ty() {
                 Self::Bool => "boolean[]",
                 Self::Int2 => "smallint[]",
@@ -177,7 +181,7 @@ impl Type {
                 Self::Json => "json[]",
                 Self::Jsonb => "jsonb[]",
                 Self::Oid => "oid[]",
-                Self::Named(_) | Self::Array(_) | Self::Vector(_) => {
+                Self::Named(_) | Self::Array(_) | Self::Vector(_) | Self::Char(_) => {
                     unreachable!("no array has these in it")
                 }
             },
@@ -208,6 +212,7 @@ impl Type {
             Self::Named(Named::Schema) => (4089, 4090),
             Self::Json => (114, 199),
             Self::Jsonb => (3802, 3807),
+            Self::Char(_) => (1042, 1014),
             Self::Array(_) => (0, 0),
             Self::Vector(element) => match element.ty() {
                 Self::Oid => (30, 1013),
@@ -225,9 +230,10 @@ impl Type {
     }
 
     pub(crate) fn from_oid(oid: u32) -> Option<Self> {
-        // Other types of Postgres for text: varchar, char, name and "char".
+        // Other types of Postgres for text: varchar, name and "char".
         match oid {
-            1043 | 1042 | 19 | 18 => return Some(Self::Text),
+            1043 | 19 | 18 => return Some(Self::Text),
+            1042 => return Some(Self::Char(0)),
             1015 | 1014 | 1003 | 1002 => return Self::Text.array(),
             22 => return Self::Int2.vector(),
             30 => return Self::Oid.vector(),
@@ -244,6 +250,9 @@ impl Type {
 
     /// The type of arrays of this one, or `None` if it is an array itself.
     pub(crate) fn array(self) -> Option<Self> {
+        if let Self::Char(_) = self {
+            return Self::Text.array();
+        }
         let index = Self::ELEMENTS.iter().position(|ty| *ty == self)?;
         Some(Self::Array(Element(index as u8)))
     }
@@ -280,6 +289,19 @@ impl Type {
     /// Whether it is a number that is stored exactly, so that sums don't depend on the order.
     pub(crate) fn is_exact(self) -> bool {
         self.is_integer() || self == Self::Numeric
+    }
+
+    /// Whether its values are texts, which can be compared with those of the other such types.
+    pub(crate) fn is_text(self) -> bool {
+        matches!(self, Self::Text | Self::Char(_))
+    }
+
+    /// What it is for functions and operators that take a text.
+    pub(crate) fn without_length(self) -> Self {
+        match self {
+            Self::Char(_) => Self::Text,
+            ty => ty,
+        }
     }
 
     pub(crate) fn is_float(self) -> bool {
@@ -337,6 +359,12 @@ pub enum Value {
     Jsonb(Jsonb),
     /// Only with one dimension, and numbered from 1. All that aren't null have the same type.
     Array(Arc<[Value]>),
+}
+
+/// A text with spaces up to this many characters.
+fn padded(text: &str, length: u32) -> String {
+    let missing = (length as usize).saturating_sub(text.chars().count());
+    text.to_string() + &" ".repeat(missing)
 }
 
 impl From<&str> for Value {
@@ -416,6 +444,7 @@ impl Value {
         let trimmed = text.trim();
         Ok(match ty {
             Type::Text => Self::Text(checked_text(text)?.into()),
+            Type::Char(_) => Self::Text(checked_text(text)?.trim_end_matches(' ').into()),
             Type::Json => {
                 json::check(checked_text(text)?)?;
                 Self::Text(text.into())
@@ -559,6 +588,7 @@ impl Value {
                 Self::Bool(b) => b.to_string(),
                 value => value.to_string(),
             }),
+            (value, Type::Char(_)) => value.cast(from, Type::Text)?.cast(Type::Text, to)?,
             _ => {
                 let message = format!("cannot cast type {from} to {to}");
                 return Err(SqlError::new(code::NO_FUNCTION, message));
@@ -572,8 +602,8 @@ impl Value {
             return Self::can_cast(from, to.ty());
         }
         from == to
-            || from == Type::Text
-            || to == Type::Text
+            || from.is_text()
+            || to.is_text()
             || from.is_number() && to.is_number()
             || from.is_oid() && (to.is_oid() || matches!(to, Type::Int4 | Type::Int8))
             || from.is_integer() && to.is_oid()
@@ -600,6 +630,7 @@ impl Value {
                 let items: Vec<_> = items.iter().map(Self::to_string).collect();
                 items.join(" ")
             }
+            (Self::Text(text), Type::Char(length)) => padded(text, length),
             _ => self.to_string(),
         }
     }
@@ -616,7 +647,10 @@ impl Value {
                 _ => out.extend(n.to_be_bytes()),
             },
             Self::Numeric(n) => numeric_to_binary(n, out),
-            Self::Text(text) => out.extend(text.as_bytes()),
+            Self::Text(text) => match ty {
+                Type::Char(length) => out.extend(padded(text, length).as_bytes()),
+                _ => out.extend(text.as_bytes()),
+            },
             Self::Uuid(id) => out.extend(id.as_bytes()),
             Self::Timestamptz(t) => out.extend((t - POSTGRES_EPOCH).to_be_bytes()),
             Self::Date(day) => out.extend((day - POSTGRES_EPOCH_DAY).to_be_bytes()),
@@ -689,6 +723,10 @@ impl Value {
             },
             Type::Text => match std::str::from_utf8(bytes) {
                 Ok(text) => Some(Self::Text(checked_text(text)?.into())),
+                Err(_) => None,
+            },
+            Type::Char(_) => match std::str::from_utf8(bytes) {
+                Ok(text) => Some(Self::parse(text, ty)?),
                 Err(_) => None,
             },
             Type::Uuid => Uuid::from_slice(bytes).ok().map(Self::Uuid),
@@ -855,7 +893,8 @@ impl Value {
     /// days are months.
     pub(crate) fn is_whole_in_keys(ty: Type) -> bool {
         match ty {
-            Type::Bool | Type::Int2 | Type::Int4 | Type::Int8 | Type::Text | Type::Uuid => true,
+            Type::Bool | Type::Int2 | Type::Int4 | Type::Int8 | Type::Uuid => true,
+            Type::Text | Type::Char(_) => true,
             Type::Timestamptz | Type::Date | Type::Timestamp | Type::Time | Type::Bytea => true,
             Type::Numeric | Type::Real | Type::Double | Type::Interval => false,
             // No index has these.
@@ -881,7 +920,9 @@ impl Value {
             Type::Time => Self::Time(int(input)?),
             Type::Date => Self::Date((u32::from_be_bytes(take(input)?) ^ 1 << 31) as i32),
             Type::Uuid => Self::Uuid(Uuid::from_bytes(take(input)?)),
-            Type::Text => Self::Text(String::from_utf8(load_sorted_bytes(input)?).ok()?),
+            Type::Text | Type::Char(_) => {
+                Self::Text(String::from_utf8(load_sorted_bytes(input)?).ok()?)
+            }
             Type::Bytea => Self::Bytea(load_sorted_bytes(input)?),
             _ => return None,
         })

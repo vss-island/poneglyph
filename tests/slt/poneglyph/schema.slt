@@ -199,7 +199,7 @@ statement error (0A000)
 ALTER TABLE t OWNER TO somebody
 
 statement error (0A000)
-EXPLAIN SELECT 1
+EXPLAIN (FORMAT JSON) SELECT 1
 
 statement error (0A000)
 SELECT count(DISTINCT a) OVER () FROM t

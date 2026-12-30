@@ -10,7 +10,7 @@ mod tables;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
-pub(crate) use functions::{CatalogFunction, Known};
+pub(crate) use functions::{CatalogFunction, Known, Privilege};
 
 use super::USER;
 use super::catalog::{
@@ -173,6 +173,7 @@ const TYPES: &[TypeRow] = &[
     type_row((700, 1021), ("float4", "real"), 4, "N", "i"),
     type_row((701, 1022), ("float8", "double precision"), 8, "N", "d"),
     type_row((1043, 1015), ("varchar", "character varying"), -1, "S", "i"),
+    type_row((1042, 1014), ("bpchar", "character"), -1, "S", "i"),
     type_row((1082, 1182), ("date", "date"), 4, "D", "i"),
     type_row(
         (1083, 1183),
@@ -301,6 +302,16 @@ impl Listed {
             Self::Sequence(sequence) => &sequence.name,
             Self::View(view) => &view.name,
             Self::Schema(table) => table.name,
+        }
+    }
+
+    /// Its columns, of which an index and a sequence have none here.
+    fn columns(&self) -> &[Column] {
+        match self {
+            Self::Table(table) => &table.columns,
+            Self::View(view) => &view.new.columns,
+            Self::Schema(table) => &table.columns,
+            Self::Index(_) | Self::Sequence(_) => &[],
         }
     }
 
@@ -1170,7 +1181,7 @@ fn modifier(ty: Type, limit: Limit) -> i64 {
             0x7fff << 16 | i64::from(digits)
         }
         Limit::None => -1,
-        Limit::Length(n) => i64::from(n) + 4,
+        Limit::Length(n) | Limit::Char(n) => i64::from(n) + 4,
         Limit::Digits(precision, scale) => i64::from(precision << 16 | scale) + 4,
         Limit::Seconds(digits) => digits.into(),
     }
@@ -1198,11 +1209,11 @@ fn sizes(column: &Column) -> Vec<(&'static str, i64)> {
         ],
         (Type::Numeric, _) => vec![("numeric_precision_radix", 10)],
         // A character has up to four bytes.
-        (Type::Text, Limit::Length(n)) => vec![
+        (_, Limit::Length(n) | Limit::Char(n)) => vec![
             ("character_maximum_length", n.into()),
             ("character_octet_length", 4 * i64::from(n)),
         ],
-        (Type::Text, _) => vec![("character_octet_length", 1 << 30)],
+        (Type::Text | Type::Char(_), _) => vec![("character_octet_length", 1 << 30)],
         (Type::Date, _) => vec![("datetime_precision", 0)],
         (Type::Time | Type::Timestamp | Type::Timestamptz | Type::Interval, limit) => {
             let digits = match limit {

@@ -14,6 +14,7 @@
 - [Transactions and retries](guides/transactions.md)
 - [Ledger recipes](guides/ledger-recipes.md)
 - [Change tables in use](guides/change-tables.md)
+- [Load and save many rows](guides/load-data.md)
 
 # SQL reference
 
@@ -25,6 +26,7 @@
 - [Constraints](sql/constraints.md)
 - [Indexes](sql/indexes.md)
 - [Views](sql/views.md)
+- [EXPLAIN](sql/explain.md)
 - [Error codes](sql/errors.md)
 - [Limits](sql/limits.md)
 

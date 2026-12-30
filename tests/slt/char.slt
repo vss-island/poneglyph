@@ -1,0 +1,359 @@
+# char(n) has spaces up to its length, which only count in what a query returns.
+
+statement ok
+CREATE TABLE coins (code char(3) PRIMARY KEY, note varchar(5), sign char, wide character(5) NOT NULL DEFAULT 'a')
+
+statement ok
+INSERT INTO coins (code, note, sign) VALUES ('EUR', 'EU', 'e'), ('x', 'x ', NULL), ('US ', 'US', '$'), ('', '', '')
+
+statement error (23505)
+INSERT INTO coins (code) VALUES ('x  ')
+
+statement error (22001)
+INSERT INTO coins (code) VALUES ('EURO')
+
+statement ok
+INSERT INTO coins (code) VALUES ('CHF     ')
+
+statement error (22001)
+INSERT INTO coins (code, sign) VALUES ('GBP', 'ab')
+
+query ?
+SELECT code || '|', '[' || code || ']', length(code), octet_length(code), upper(code) || '|' FROM coins ORDER BY code
+----
+| [] 0 3 |
+CHF| [CHF] 3 3 CHF|
+EUR| [EUR] 3 3 EUR|
+US| [US] 2 3 US|
+x| [x] 1 3 X|
+
+query ?
+SELECT code, sign, wide, note FROM coins ORDER BY code DESC
+----
+"x  " NULL "a    " "x "
+"US " $ "a    " US
+EUR e "a    " EU
+CHF NULL "a    " NULL
+"   " " " "a    " ""
+
+query ?
+SELECT code FROM coins WHERE code = 'US'
+----
+"US "
+
+query ?
+SELECT code FROM coins WHERE code = 'US   '
+----
+"US "
+
+query ?
+SELECT code FROM coins WHERE code = 'US'::text
+----
+"US "
+
+query ?
+SELECT code FROM coins WHERE code = 'US '::text
+----
+
+query ?
+SELECT code FROM coins WHERE code = 'EURO'
+----
+
+query ?
+SELECT code FROM coins WHERE code IN ('x ', 'EUR', 'no') ORDER BY code
+----
+EUR
+"x  "
+
+query ?
+SELECT code FROM coins WHERE code > 'EUR' ORDER BY code
+----
+"US "
+"x  "
+
+query ?
+SELECT a.code, a.note FROM coins a JOIN coins b ON a.code = b.note WHERE b.note <> 'x ' ORDER BY a.code
+----
+"   " ""
+"US " US
+
+query ?
+SELECT code FROM coins WHERE code LIKE 'US'
+----
+
+query ?
+SELECT code FROM coins WHERE code LIKE 'US_' OR code ~ '^x  $' ORDER BY code
+----
+"US "
+"x  "
+
+query ?
+SELECT code FROM coins WHERE code = ANY(ARRAY['US', 'EUR']) ORDER BY code
+----
+EUR
+"US "
+
+query ?
+SELECT code FROM coins WHERE code = ANY('{US,EUR}') ORDER BY code
+----
+EUR
+"US "
+
+query ?
+SELECT code FROM coins WHERE code BETWEEN 'E' AND 'V' ORDER BY code
+----
+EUR
+"US "
+
+query ?
+SELECT 'a '::char(3) = 'a', 'a '::char(3) = 'a  '::char(5), 'a'::char(3) || 'b', 'abcdef'::char(3), 'ab c'::char(3) || '|'
+----
+t t ab abc ab|
+
+query ?
+SELECT 'a'::char(3), 'a'::character(2), 'ab'::char, 'a'::bpchar, 5::char(3), true::char(5), '12 '::char(3)::int, 'a'::char(3)::text || '|', 'a'::char(3)::varchar(2) || '|'
+----
+"a  " "a " a a "5  " "true " 12 a| a|
+
+query ?
+SELECT min(code), max(code), count(DISTINCT code) FROM coins
+----
+"   " "x  " 5
+
+query ?
+SELECT coalesce(sign, 'no'), coalesce(code, code) FROM coins ORDER BY code
+----
+" " "   "
+no CHF
+e EUR
+$ "US "
+no "x  "
+
+query ?
+SELECT concat(code, '|'), concat_ws('-', code, wide) FROM coins ORDER BY code
+----
+"   |" "   -a    "
+CHF| "CHF-a    "
+EUR| "EUR-a    "
+"US |" "US -a    "
+"x  |" "x  -a    "
+
+query ?
+SELECT to_json(code), json_build_object('c', code), json_build_array(code), to_jsonb(code) FROM coins ORDER BY code
+----
+"\"   \"" "{\"c\" : \"   \"}" "[\"   \"]" "\"   \""
+"CHF" "{\"c\" : \"CHF\"}" ["CHF"] "CHF"
+"EUR" "{\"c\" : \"EUR\"}" ["EUR"] "EUR"
+"\"US \"" "{\"c\" : \"US \"}" "[\"US \"]" "\"US \""
+"\"x  \"" "{\"c\" : \"x  \"}" "[\"x  \"]" "\"x  \""
+
+query ?
+SELECT row_to_json(c) FROM coins c ORDER BY code
+----
+"{\"code\":\"   \",\"note\":\"\",\"sign\":\" \",\"wide\":\"a    \"}"
+"{\"code\":\"CHF\",\"note\":null,\"sign\":null,\"wide\":\"a    \"}"
+"{\"code\":\"EUR\",\"note\":\"EU\",\"sign\":\"e\",\"wide\":\"a    \"}"
+"{\"code\":\"US \",\"note\":\"US\",\"sign\":\"$\",\"wide\":\"a    \"}"
+"{\"code\":\"x  \",\"note\":\"x \",\"sign\":null,\"wide\":\"a    \"}"
+
+query ?
+SELECT string_agg(code, ',' ORDER BY code) FROM coins
+----
+,CHF,EUR,US,x
+
+query ?
+SELECT CASE WHEN code = 'x' THEN code ELSE code END FROM coins ORDER BY code
+----
+"   "
+CHF
+EUR
+"US "
+"x  "
+
+query ?
+SELECT code FROM coins WHERE code = 'x' UNION ALL SELECT 'abcde'::char(3)
+----
+"x  "
+abc
+
+query ?
+SELECT code::text FROM coins WHERE code = 'x' UNION SELECT note FROM coins WHERE note = 'EU' ORDER BY 1
+----
+EU
+x
+
+query ?
+SELECT substring(code, 1, 2) || '|', left(code, 3) || '|', replace(code, ' ', '_'), md5(code) = md5('x') FROM coins WHERE code = 'x'
+----
+x| x| x t
+
+query ?
+SELECT code, count(*) FROM coins GROUP BY code ORDER BY code
+----
+"   " 1
+CHF 1
+EUR 1
+"US " 1
+"x  " 1
+
+query ?
+SELECT lag(code) OVER (ORDER BY code), first_value(code) OVER (ORDER BY code) FROM coins ORDER BY code
+----
+NULL "   "
+"   " "   "
+CHF "   "
+EUR "   "
+"US " "   "
+
+query ?
+SELECT pg_typeof(code)::text, code IS NULL, code IS DISTINCT FROM 'US' FROM coins WHERE code = 'US'
+----
+character f f
+
+query ?
+SELECT column_name, data_type, udt_name, character_maximum_length, character_octet_length FROM information_schema.columns WHERE table_name = 'coins' ORDER BY ordinal_position
+----
+code character bpchar 3 12
+note "character varying" varchar 5 20
+sign character bpchar 1 4
+wide character bpchar 5 20
+
+query ?
+SELECT attname, atttypid::regtype::text, atttypmod, format_type(atttypid, atttypmod), format_type(atttypid, NULL) FROM pg_attribute WHERE attrelid = 'coins'::regclass AND attnum > 0 ORDER BY attnum
+----
+code character 7 character(3) character
+note "character varying" 9 "character varying(5)" "character varying"
+sign character 5 character(1) character
+wide character 9 character(5) character
+
+query ?
+SELECT format_type(1042, -1), format_type(1042, 7), 'bpchar'::regtype::text, 'character'::regtype::oid
+----
+bpchar character(3) character 1042
+
+statement ok
+UPDATE coins SET code = 'yy', wide = code WHERE code = 'x'
+
+statement error (22001)
+UPDATE coins SET code = 'yyyy' WHERE code = 'yy'
+
+query ?
+SELECT code, wide FROM coins WHERE code = 'yy '
+----
+"yy " "x    "
+
+statement ok
+CREATE INDEX coins_wide ON coins (wide)
+
+query ?
+SELECT wide FROM coins WHERE wide = 'x'
+----
+"x    "
+
+statement ok
+CREATE TABLE amounts (id int PRIMARY KEY, code char(3) REFERENCES coins, n int)
+
+statement ok
+INSERT INTO amounts VALUES (1, 'US', 5), (2, 'EUR', 6)
+
+statement error (23503)
+INSERT INTO amounts VALUES (3, 'NOK', 5)
+
+query ?
+SELECT a.id, c.code, c.sign FROM amounts a JOIN coins c ON a.code = c.code ORDER BY a.id
+----
+1 "US " $
+2 EUR e
+
+query ?
+SELECT a.id, c.code FROM amounts a JOIN coins c USING (code) ORDER BY a.id
+----
+1 "US "
+2 EUR
+
+statement ok
+CREATE VIEW shown AS SELECT code, 'a'::char(4) AS a FROM amounts
+
+query ?
+SELECT * FROM shown ORDER BY code
+----
+EUR "a   "
+"US " "a   "
+
+statement ok
+ALTER TABLE amounts ALTER COLUMN n TYPE bigint
+
+statement ok
+CREATE TABLE other (id int PRIMARY KEY DEFAULT 1, a char(3) DEFAULT 'b', b text DEFAULT 'x')
+
+statement ok
+INSERT INTO other DEFAULT VALUES
+
+statement ok
+ALTER TABLE other ALTER COLUMN a TYPE char(5)
+
+query ?
+SELECT a || '|', a, octet_length(a) FROM other
+----
+b| "b    " 5
+
+statement ok
+ALTER TABLE other ALTER COLUMN a TYPE text
+
+query ?
+SELECT a || '|', a, octet_length(a) FROM other
+----
+b| b 1
+
+statement ok
+ALTER TABLE other ADD COLUMN c char(4) DEFAULT 'c'
+
+query ?
+SELECT c, octet_length(c) FROM other
+----
+"c   " 4
+
+statement error (22023)
+CREATE TABLE bad (a char(0))
+
+statement ok
+CREATE TABLE limits (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), a char(2) CHECK (a <> 'no'), b char(2) UNIQUE)
+
+statement error (23514)
+INSERT INTO limits (a, b) VALUES ('no', 'a')
+
+statement error (23505)
+INSERT INTO limits (a, b) VALUES ('ok', 'a'), ('ok', 'a ')
+
+statement ok
+INSERT INTO limits (a, b) VALUES ('ok', 'a') ON CONFLICT (b) DO NOTHING
+
+query ?
+INSERT INTO limits (a, b) VALUES ('k', 'a ') ON CONFLICT (b) DO UPDATE SET a = excluded.a RETURNING a, b
+----
+"k " "a "
+
+query ?
+SELECT array_agg(b), json_agg(b) FROM limits WHERE a = 'zz'
+----
+NULL NULL
+
+query ?
+SELECT nullif(a, 'k'), nullif(a, 'j') FROM limits
+----
+NULL "k "
+
+query ?
+SELECT greatest('a'::char(3), 'b'::char(3)), least('a'::char(3), 'b'::char(3))
+----
+"b  " "a  "
+
+query ?
+SELECT 'a'::char(3) < 'a!'::char(3), 'a'::char(3) COLLATE "C"
+----
+t "a  "
+
+query ?
+SELECT code LIKE code, 'US' LIKE code, code LIKE 'US ' FROM coins WHERE code = 'US'
+----
+f t t

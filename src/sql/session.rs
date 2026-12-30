@@ -18,14 +18,15 @@ use super::catalog::{
     Catalog, Column, Edition, Limit, NewIndex, Pending, Reference, Relation, Table, encode_row,
 };
 use super::change::{self, Found, MAX_WORK, OwnMark, OwnRow, OwnRows, Step, Version};
+use super::copy::CopyFormat;
 use super::error::{SqlError, code};
 use super::expr::Expr;
 use super::insert::{self, NewRow};
 use super::memory::Reserved;
 use super::plan::{
-    self, AlterPlan, Altered, Change, Conflict, Constraint, DropKind, DropPlan, IndexPlan, Insert,
-    MAX_CHANGED, NewReference, NewUnique, OnConflict, OutputColumn, Plan, Returning, Select,
-    SelectForUpdate, Unchecked, plan,
+    self, AlterPlan, Altered, COPY_IN_PARTS, Change, Conflict, Constraint, DropKind, DropPlan,
+    ExplainPlan, IndexPlan, Insert, MAX_CHANGED, NewReference, NewUnique, OnConflict, OutputColumn,
+    Plan, Returning, Select, SelectForUpdate, Unchecked, plan,
 };
 use super::select::subquery::Answers;
 use super::sequence::{NewSequence, Numbers};
@@ -43,11 +44,14 @@ use crate::types::{
     Version as TableVersion, Versions, Write,
 };
 use cascade::{Events, Followed, Gone};
+use copy::{Copy, InParts};
 use deferred::{Deferred, DeferredMark};
 use new_tables::next_view;
 use unique::{not_unique, values_of};
 use views::{check_views, renew_tables_of_views, views_to_drop};
 use with_changes::Parts;
+
+pub(crate) use copy::CopyError;
 
 /// How long an UPDATE or DELETE without BEGIN tries again when others change the same rows.
 const MAX_RETRY: Duration = Duration::from_secs(10);
@@ -68,6 +72,14 @@ pub(crate) struct Session {
     /// Whether it has done so since.
     has_guessed: bool,
     numbers: Arc<Numbers>,
+    /// Those of `PREPARE`, by their names.
+    named: HashMap<String, Arc<Prepared>>,
+    /// The `COPY` that gets rows now.
+    copy: Option<Copy>,
+    /// See [`COPY_IN_PARTS`].
+    copy_in_parts: bool,
+    /// Whether there is a client that can send and get the rows of a `COPY`.
+    can_copy: bool,
     /// The sessions on the same thread have one each, and the thread itself. `None` if the thread is for this session alone.
     neighbours: Option<Arc<()>>,
 }
@@ -109,6 +121,8 @@ struct Open {
     parts: Option<Parts>,
     /// What foreign keys have changed since the last check, if there are savepoints.
     followed: Vec<Followed>,
+    /// What it has set for [`Session::copy_in_parts`].
+    copy_in_parts: Option<InParts>,
 }
 
 /// The writes of a transaction so far, see [`Transaction`].
@@ -158,6 +172,7 @@ struct Savepoint {
     expects_free: usize,
     holders: usize,
     deferred: DeferredMark,
+    copy_in_parts: Option<InParts>,
     /// See [`Open::state`].
     #[cfg(test)]
     state: String,
@@ -287,6 +302,16 @@ pub(crate) enum Outcome {
         tag: &'static str,
         count: usize,
     },
+    /// The client has to send rows now, see [`Session::copy_data`].
+    CopyIn {
+        is_binary: bool,
+        columns: usize,
+    },
+    CopyOut {
+        format: Arc<CopyFormat>,
+        columns: Vec<OutputColumn>,
+        rows: Vec<Vec<Value>>,
+    },
     Empty,
 }
 
@@ -315,6 +340,10 @@ impl Prepared {
         let Some(statement) = &self.statement else {
             return Ok(None);
         };
+        if self.needs_session() {
+            // The statement in it looks for the new tables itself.
+            return Ok(None);
+        }
         let mut newer = self.newer.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((edition, plan)) = &*newer
             && *edition == catalog.edition
@@ -324,13 +353,19 @@ impl Prepared {
         let mut params = self.params.iter().copied().map(Some).collect();
         let new = Arc::new(plan(statement, catalog, &mut params)?);
         if self.plan.as_ref().and_then(columns_of) != columns_of(&new) {
-            let message = "cached plan must not change result type";
-            return Err(
-                SqlError::new(code::UNSUPPORTED, message).hint("Prepare the statement again.")
-            );
+            return Err(result_has_changed());
         }
         *newer = Some((catalog.edition, new.clone()));
         Ok(Some(new))
+    }
+
+    /// Whether it is about a statement of `PREPARE`, which only its session knows.
+    fn needs_session(&self) -> bool {
+        match &self.plan {
+            Some(Plan::Prepare(..) | Plan::Execute(_)) => true,
+            Some(Plan::Explain(explain)) => matches!(explain.plan, Plan::Execute(_)),
+            _ => false,
+        }
     }
 
     /// The columns of the result, or `None` if there are no rows.
@@ -342,10 +377,15 @@ impl Prepared {
 fn columns_of(plan: &Plan) -> Option<Vec<OutputColumn>> {
     match plan {
         Plan::Show { name, .. } => Some(show_columns(name)),
+        Plan::ShowCopyInParts => Some(show_columns(COPY_IN_PARTS)),
         Plan::Backup(_) => Some(backup_columns()),
+        Plan::Explain(_) => Some(show_columns(QUERY_PLAN)),
         plan => plan.columns(),
     }
 }
+
+/// The column of `EXPLAIN`.
+const QUERY_PLAN: &str = "QUERY PLAN";
 
 fn show_columns(name: &str) -> Vec<OutputColumn> {
     vec![OutputColumn {
@@ -387,6 +427,7 @@ impl Open {
             used_sequences: Vec::new(),
             parts: None,
             followed: Vec::new(),
+            copy_in_parts: None,
         }
     }
 
@@ -434,6 +475,7 @@ impl Open {
             expects_free: self.expects_free.mark(),
             holders: self.holders.mark(),
             deferred: self.deferred.mark(),
+            copy_in_parts: self.copy_in_parts,
             #[cfg(test)]
             state: self.state(),
         };
@@ -464,6 +506,7 @@ impl Open {
             format!("{:?} {expects_free:?} {holders:?}", *self.fixed),
             self.own.state(),
             self.deferred.state(),
+            format!("{:?}", self.copy_in_parts),
         ];
         parts.join("\n")
     }
@@ -506,6 +549,7 @@ impl Open {
         let seen = self.own.closed_since(&to.own);
         self.failed = false;
         self.read_only = to.read_only;
+        self.copy_in_parts = to.copy_in_parts;
         self.writes.writes.go_back(to.writes);
         self.writes.must_be_new.go_back(to.must_be_new);
         self.writes.steps.go_back(to.steps);
@@ -534,7 +578,19 @@ impl Session {
             transaction: None,
             can_guess: false,
             has_guessed: false,
+            named: HashMap::new(),
+            copy: None,
+            copy_in_parts: false,
+            can_copy: true,
             neighbours: None,
+        }
+    }
+
+    /// For an application that has the database in its own process, and no messages for the rows.
+    pub fn without_copy(self) -> Self {
+        Self {
+            can_copy: false,
+            ..self
         }
     }
 
@@ -567,6 +623,7 @@ impl Session {
 
     /// Must be called after an error that did not come from this session.
     pub fn fail(&mut self) {
+        self.copy = None;
         match &mut self.transaction {
             Some(open) if open.implicit => self.transaction = None,
             Some(open) => {
@@ -651,7 +708,9 @@ impl Session {
         self.can_guess = can_repeat && statements.len() > 1 && self.transaction.is_none();
         self.has_guessed = false;
         let last_numbers = self.can_guess.then(|| self.numbers.last());
-        let result = self.run_each(statements, outcomes).await;
+        let result = self
+            .run_each(statements, statements.len() > 1, outcomes)
+            .await;
         self.can_guess = false;
         match result {
             Err(e) if self.has_guessed && may_be_wrong_guess(&e) => {
@@ -660,19 +719,22 @@ impl Session {
                 if let Some(last_numbers) = last_numbers {
                     self.numbers.set_last(last_numbers);
                 }
-                self.run_each(statements, outcomes).await
+                self.run_each(statements, statements.len() > 1, outcomes)
+                    .await
             }
             result => result,
         }
     }
 
+    /// `is_script` says that there are several statements, maybe with some that have run before.
     async fn run_each(
         &mut self,
         statements: &[Part<'_>],
+        is_script: bool,
         outcomes: &mut Vec<Outcome>,
     ) -> Result<(), SqlError> {
-        for statement in statements {
-            if statements.len() > 1 && self.transaction.is_none() {
+        for (index, statement) in statements.iter().enumerate() {
+            if is_script && self.transaction.is_none() {
                 self.transaction = Some(Open::new(true, &self.numbers));
             }
             let outcome = match statement {
@@ -696,6 +758,12 @@ impl Session {
                 }
             };
             outcomes.push(outcome);
+            if self.copy.is_some() {
+                if is_script {
+                    self.wait_for_copy(&statements[index + 1..]);
+                }
+                return Ok(());
+            }
         }
         if self.transaction.as_ref().is_some_and(|t| t.implicit) {
             self.commit().await?;
@@ -743,6 +811,10 @@ impl Session {
     ) -> Result<Prepared, SqlError> {
         let mut params = types.to_vec();
         let mut catalog = self.catalog();
+        let plan = |s: &Statement, catalog: &Catalog, params: &mut Vec<_>| {
+            let own = self.plan_prepared(s, params);
+            own.unwrap_or_else(|| plan(s, catalog, params))
+        };
         let mut planned = statement.map(|s| plan(s, &catalog, &mut params));
         if let (Some(statement), Some(Err(e))) = (statement, &planned)
             && self.may_be_old(e)
@@ -801,7 +873,11 @@ impl Session {
         prepared: &Prepared,
         params: &[Value],
     ) -> Result<Outcome, SqlError> {
-        let result = self.run(prepared, params).await;
+        let result = match self.renewed(prepared) {
+            Ok(Some(newer)) => self.run(&newer, params).await,
+            Ok(None) => self.run(prepared, params).await,
+            Err(e) => Err(e),
+        };
         self.guard(result)
     }
 
@@ -880,6 +956,62 @@ impl Session {
         })
     }
 
+    async fn explain(
+        &mut self,
+        explain: &ExplainPlan,
+        params: &[Value],
+    ) -> Result<Outcome, SqlError> {
+        let now = self.now();
+        let args;
+        // For an EXECUTE, its statement with the arguments, which are only computed once.
+        let mut prepared = None;
+        let (plan, params) = match &explain.plan {
+            Plan::Execute(execute) => {
+                args = self.arguments(execute, params).await?;
+                let prepared = &**prepared.insert(&execute.prepared);
+                let plan = prepared.plan_again(&self.catalog())?;
+                let plan = plan.as_deref().or(prepared.plan());
+                (plan.cloned().unwrap_or(Plan::Rollback), &args[..])
+            }
+            plan => (plan.clone(), params),
+        };
+        let plan = {
+            let own = self.transaction.as_ref().map(Open::before);
+            let nothing = self.nothing();
+            let own = own.unwrap_or(&nothing);
+            select::explain::explain(&self.db, &plan, params, &now, own)?
+        };
+        let Some(mut plan) = plan else {
+            return Err(SqlError::unsupported("EXPLAIN of this statement"));
+        };
+        let mut time = None;
+        if explain.analyze {
+            let started = Instant::now();
+            let outcome = match prepared {
+                Some(prepared) => Box::pin(self.run(prepared, params)).await?,
+                None => Box::pin(self.run_plan(&explain.plan, params)).await?,
+            };
+            let count = match outcome {
+                Outcome::Rows { rows, .. } => rows.len(),
+                Outcome::Changed { count, .. } => count,
+                _ => 0,
+            };
+            time = Some(started.elapsed());
+            plan.title += &format!(" (actual rows={count})");
+        }
+        let mut lines = plan.lines();
+        if let Some(time) = time {
+            let millis = time.as_secs_f64() * 1e3;
+            lines.push(format!("Execution Time: {millis:.3} ms"));
+        }
+        let rows = lines.into_iter().map(|line| vec![Value::Text(line)]);
+        Ok(Outcome::Rows {
+            tag: "EXPLAIN",
+            columns: show_columns(QUERY_PLAN),
+            rows: rows.collect(),
+        })
+    }
+
     async fn run_plan(&mut self, plan: &Plan, params: &[Value]) -> Result<Outcome, SqlError> {
         let failed = self.status() == Status::Failed;
         let is_read_only = self.transaction.as_ref().is_some_and(|open| open.read_only);
@@ -922,6 +1054,46 @@ impl Session {
                 Ok(Outcome::Done("ROLLBACK"))
             }
             Plan::Accepted(tag) => Ok(Outcome::Done(tag)),
+            Plan::Prepare(name, prepared) => self.keep_prepared(name, prepared),
+            Plan::Execute(execute) => self.execute_prepared(execute, params).await,
+            Plan::Deallocate(name) => {
+                self.forget_prepared(name.as_deref());
+                Ok(Outcome::Done(match name {
+                    Some(_) => "DEALLOCATE",
+                    None => "DEALLOCATE ALL",
+                }))
+            }
+            Plan::DiscardAll => {
+                self.forget_prepared(None);
+                self.set_copy_in_parts(false, false);
+                Ok(Outcome::Done("DISCARD ALL"))
+            }
+            Plan::Vacuum => {
+                if self.transaction.is_some() {
+                    let message = "VACUUM cannot run inside a transaction block";
+                    return Err(SqlError::new(code::ACTIVE_TRANSACTION, message));
+                }
+                Ok(Outcome::Done("VACUUM"))
+            }
+            Plan::SetCopyInParts {
+                tag,
+                is_on,
+                is_local,
+            } => {
+                self.set_copy_in_parts(*is_on, *is_local);
+                Ok(Outcome::Done(tag))
+            }
+            Plan::ShowCopyInParts => {
+                let value = if self.copies_in_parts() { "on" } else { "off" };
+                Ok(Outcome::Rows {
+                    tag: "SHOW",
+                    columns: show_columns(COPY_IN_PARTS),
+                    rows: vec![vec![Value::Text(value.into())]],
+                })
+            }
+            Plan::Explain(explain) => self.explain(explain, params).await,
+            Plan::CopyTo(copy) => self.copy_to(copy).await,
+            Plan::CopyFrom(copy) => self.start_copy(copy),
             Plan::SetTransaction { read_only } => {
                 if let (Some(open), Some(read_only)) = (&mut self.transaction, read_only) {
                     if open.read_only && !read_only {
@@ -1783,6 +1955,8 @@ impl Session {
         let Some(mut open) = self.transaction.take() else {
             return Ok(nothing);
         };
+        let in_parts = open.copy_in_parts.map(|set| set.afterwards);
+        let in_parts = in_parts.unwrap_or(self.copy_in_parts);
         open.release(0);
         if open.deferred.has_deleted() {
             block_in_place(|| open.check_deferred(&self.db))?;
@@ -1795,6 +1969,7 @@ impl Session {
         open.keep_numbers(&self.db);
         let relied_on = open.number_new_tables(&self.db);
         if open.writes.is_empty() {
+            self.copy_in_parts = in_parts;
             return Ok(nothing);
         }
         let Open {
@@ -1905,6 +2080,7 @@ impl Session {
             )
         };
         if result.is_ok() {
+            self.copy_in_parts = in_parts;
             self.numbers.keep_new(used_sequences.into_iter());
         }
         if result.is_ok() && sources.iter().any(is_change) {
@@ -2666,9 +2842,9 @@ impl Open {
             _ if column.ty.element().is_some() => true,
             Limit::None => matches!(
                 column.ty,
-                Type::Text | Type::Numeric | Type::Bytea | Type::Json | Type::Jsonb
+                Type::Text | Type::Char(_) | Type::Numeric | Type::Bytea | Type::Json | Type::Jsonb
             ),
-            Limit::Length(most) => most > MAX_SHORT,
+            Limit::Length(most) | Limit::Char(most) => most > MAX_SHORT,
             Limit::Digits(..) | Limit::Seconds(_) => false,
         };
         let most = match table.columns.iter().any(is_long) {
@@ -3063,14 +3239,21 @@ fn table_exists(name: &str) -> SqlError {
     SqlError::new(code::DUPLICATE_TABLE, message)
 }
 
+fn result_has_changed() -> SqlError {
+    let message = "cached plan must not change result type";
+    SqlError::new(code::UNSUPPORTED, message).hint("Prepare the statement again.")
+}
+
 fn failed_transaction() -> SqlError {
     let message = "current transaction is aborted, commands ignored until end of transaction block";
     SqlError::new(code::FAILED_TRANSACTION, message)
 }
 
 mod cascade;
+mod copy;
 mod deferred;
 mod new_tables;
+mod prepare;
 mod unique;
 mod users;
 mod views;

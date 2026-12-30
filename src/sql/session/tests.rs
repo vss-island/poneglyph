@@ -47,6 +47,7 @@ impl Client {
                 Outcome::Done(tag) => tag.to_string(),
                 Outcome::Changed { tag, count } => format!("{tag} {count}"),
                 Outcome::Empty => "nothing".into(),
+                Outcome::CopyIn { .. } | Outcome::CopyOut { .. } => panic!("{sql}"),
             }),
         }
     }
@@ -1984,7 +1985,12 @@ fn a_script_changes_a_table_twice_without_a_look() {
     client.session.can_guess = true;
     let mut outcomes = Vec::new();
     // This doesn't run them again.
-    block_on(client.session.run_each(&statements, &mut outcomes)).unwrap();
+    block_on(
+        client
+            .session
+            .run_each(&statements, statements.len() > 1, &mut outcomes),
+    )
+    .unwrap();
     client.session.can_guess = false;
     assert!(client.session.has_guessed);
     assert_eq!(client.rows(), "1 6, 2 25, 3 30, 4 5");
@@ -2010,7 +2016,7 @@ fn a_known_script_notices_a_table_that_was_altered_meanwhile() {
     block_on(
         client
             .session
-            .run_each(&[Part::Planned(&old, &values)], &mut outcomes),
+            .run_each(&[Part::Planned(&old, &values)], false, &mut outcomes),
     )
     .unwrap();
     let Some(Outcome::Rows { rows, .. }) = outcomes.first() else {

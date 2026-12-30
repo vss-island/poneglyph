@@ -104,6 +104,22 @@ fn a_connection_runs_scripts_and_statements() {
     assert_eq!(b.run("SELECT * FROM t").unwrap().count, 1);
 }
 
+/// The rows of a `COPY` would need a client, so nothing of it may happen.
+#[test]
+fn a_refused_copy_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut client = create(dir.path(), 2).connect().unwrap();
+    client
+        .run("CREATE TABLE t (a int PRIMARY KEY); INSERT INTO t VALUES (1), (2)")
+        .unwrap();
+    let delete = "COPY (DELETE FROM t RETURNING a) TO STDOUT";
+    assert_eq!(code(client.run(delete)), "0A000");
+    assert_eq!(code(client.query(delete, &[])), "0A000");
+    assert_eq!(code(client.run("COPY t FROM STDIN")), "0A000");
+    let count = client.query("SELECT count(*) FROM t", &[]).unwrap();
+    assert_eq!(count.rows[0][0], Value::Int(2));
+}
+
 /// The caller's thread may have little stack space, and may be one of an async runtime.
 #[tokio::test]
 async fn a_connection_works_on_any_thread() {

@@ -1339,12 +1339,16 @@ fn is_wider(old: (Type, Limit), new: (Type, Limit)) -> bool {
     if let (Some(old), Some(new)) = (size(old.0), size(new.0)) {
         return new >= old;
     }
-    old.0 == new.0
+    // Without the spaces at the end, they are the same.
+    let is_from_char = matches!(old.0, Type::Char(_)) && new.0.is_text();
+    (old.0 == new.0 || is_from_char)
         && match (old.1, new.1) {
             (_, Limit::None) => true,
             (Limit::None, Limit::Seconds(6)) => true,
             (Limit::Seconds(old), Limit::Seconds(new)) => new >= old,
-            (Limit::Length(old), Limit::Length(new)) => new >= old,
+            (Limit::Length(old) | Limit::Char(old), Limit::Length(new) | Limit::Char(new)) => {
+                new >= old
+            }
             // All numbers have the same number of decimal places.
             (Limit::Digits(old, scale), Limit::Digits(new, other)) => new >= old && scale == other,
             _ => false,

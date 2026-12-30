@@ -47,7 +47,7 @@ impl Database {
     pub fn connect(self: &Arc<Self>) -> Result<Connection, Error> {
         let (requests, inbox) = channel();
         let (outbox, answers) = channel();
-        let mut session = Session::new(self.clone());
+        let mut session = Session::new(self.clone()).without_copy();
         let thread = thread::Builder::new()
             .name("connection".into())
             .stack_size(STACK_SIZE)
@@ -185,7 +185,11 @@ impl From<Outcome> for Rows {
                 count,
                 ..Self::default()
             },
-            Outcome::Done(_) | Outcome::Empty => Self::default(),
+            // The session refuses to copy.
+            Outcome::Done(_)
+            | Outcome::Empty
+            | Outcome::CopyIn { .. }
+            | Outcome::CopyOut { .. } => Self::default(),
         }
     }
 }

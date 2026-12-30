@@ -16,9 +16,11 @@ fn each_type_has_one_of_postgres() {
     for ty in Type::ALL {
         assert_eq!(parameter_type(Some(&pg_type(ty))), Ok(Some(ty)));
     }
-    for other in [PgType::VARCHAR, PgType::BPCHAR, PgType::NAME] {
+    for other in [PgType::VARCHAR, PgType::NAME] {
         assert_eq!(parameter_type(Some(&other)), Ok(Some(Type::Text)));
     }
+    let char = parameter_type(Some(&PgType::BPCHAR));
+    assert_eq!(char, Ok(Some(Type::Char(0))));
     assert_eq!(parameter_type(None), Ok(None));
     assert_eq!(parameter_type(Some(&PgType::UNKNOWN)), Ok(None));
     let error = parameter_type(Some(&PgType::TIMETZ)).unwrap_err();

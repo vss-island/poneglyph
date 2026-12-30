@@ -179,7 +179,7 @@ fn operators_need_types_that_fit() {
         ("coalesce(id, name)", code::TYPE_MISMATCH),
         ("CASE WHEN id THEN 1 END", code::TYPE_MISMATCH),
         ("id::uuid", "42846"),
-        ("id::varchar(0)", code::UNSUPPORTED),
+        ("id::varchar(0)", code::INVALID_PARAMETER),
         ("id ~ 'a'", code::NO_FUNCTION),
         ("price << 1", code::NO_FUNCTION),
         ("price & 1", code::NO_FUNCTION),

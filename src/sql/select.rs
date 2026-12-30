@@ -35,6 +35,7 @@ mod access;
 mod by_key;
 mod computed;
 mod dependent;
+pub(super) mod explain;
 mod operation;
 mod part;
 mod scan;
