@@ -112,6 +112,8 @@ struct Open {
     writes: Writes,
     /// What each write is for, for error messages.
     sources: Undo<Vec<Source>>,
+    /// A table with a row that it has written for two versions of the table. `sources` only has the first one.
+    mixed: Option<Arc<Table>>,
     /// The rows that it changes without having read them, with the place of their write.
     unread: HashMap<RowKey, usize>,
     /// The tables of these. It can't read them any more, because the result isn't known yet.
@@ -180,6 +182,7 @@ struct Savepoint {
     unreferenced: Unreferenced,
     versions: Versions,
     sources: usize,
+    mixed: Option<Arc<Table>>,
     own: OwnMark,
     fixed: usize,
     expects_free: usize,
@@ -433,6 +436,7 @@ impl Open {
             started_at: Value::from_time(now()),
             writes: Writes::default(),
             sources: Undo::default(),
+            mixed: None,
             unread: HashMap::new(),
             unread_tables: HashSet::new(),
             own: OwnRows::with(numbers),
@@ -486,6 +490,7 @@ impl Open {
             unreferenced: self.writes.unreferenced.clone(),
             versions: self.writes.versions.clone(),
             sources: self.sources.mark(),
+            mixed: self.mixed.clone(),
             own: self.own.mark(),
             fixed: self.fixed.mark(),
             expects_free: self.expects_free.mark(),
@@ -522,7 +527,7 @@ impl Open {
             format!("{:?} {expects_free:?} {holders:?}", *self.fixed),
             self.own.state(),
             self.deferred.state(),
-            format!("{:?}", self.settings),
+            format!("{:?} {:?}", self.mixed, self.settings),
         ];
         parts.join("\n")
     }
@@ -572,6 +577,7 @@ impl Open {
         self.writes.unreferenced = to.unreferenced.clone();
         self.writes.versions = to.versions.clone();
         self.sources.go_back(to.sources);
+        self.mixed.clone_from(&to.mixed);
         self.own.go_back(&to.own);
         self.fixed.go_back(to.fixed);
         self.expects_free.go_back(to.expects_free);
@@ -2773,6 +2779,9 @@ impl Open {
     /// A table that somebody else has altered after the transaction has used it, and that it has then used again. Some
     /// of its rows were then written without a look at new constraints, or for constraints that are gone.
     fn table_with_two_versions(&self) -> Option<&str> {
+        if let Some(table) = &self.mixed {
+            return Some(&table.name);
+        }
         // The commit writes something for a locked row only if the transaction hasn't done so.
         let locked = self
             .fixed

@@ -1344,6 +1344,40 @@ fn a_row_that_was_deleted_before_a_constraint_was_there_stays_if_others_refer_to
     }
 }
 
+/// One write says what all changes of a row come to, and it is for the table as it was at the first one.
+#[test]
+fn a_row_that_was_written_for_two_definitions_makes_the_transaction_start_again() {
+    for first in [
+        "UPDATE t SET n = 10 WHERE id = 1 RETURNING n",
+        // Left to the shard at first.
+        "UPDATE t SET m = 5 WHERE id = 1",
+        "INSERT INTO t VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET m = 5",
+    ] {
+        let mut a = Client::new();
+        let mut b = a.other();
+        a.ok("ALTER TABLE t ADD COLUMN m int");
+        a.ok("ALTER TABLE t ADD CONSTRAINT one UNIQUE (n)");
+        a.ok(&format!("BEGIN; {first}"));
+        b.ok("ALTER TABLE t DROP CONSTRAINT one");
+        // It doesn't know the constraint any more, so it doesn't look for others that refer to the value.
+        a.ok("DELETE FROM t WHERE id = 1 RETURNING n");
+        assert_eq!(a.run("COMMIT"), Err(code::SERIALIZATION.into()), "{first}");
+        assert_eq!(a.ok("SELECT id, n FROM t ORDER BY id"), "1 10, 2 20, 3 30");
+    }
+}
+
+/// After that, all rows are for the same version again.
+#[test]
+fn a_savepoint_forgets_that_a_row_was_written_for_two_definitions() {
+    let mut a = Client::new();
+    let mut b = a.other();
+    a.ok("BEGIN; SAVEPOINT s; UPDATE t SET n = 11 WHERE id = 1 RETURNING n");
+    b.ok("ALTER TABLE t ADD CONSTRAINT one UNIQUE (n)");
+    a.ok("DELETE FROM t WHERE id = 1 RETURNING n");
+    a.ok("ROLLBACK TO s; DELETE FROM t WHERE id = 2; COMMIT");
+    assert_eq!(a.rows(), "1 10, 3 30");
+}
+
 /// The commit adds the rows that were only locked after all others, although they were read first.
 #[test]
 fn a_row_that_was_locked_before_a_constraint_was_dropped_does_not_bring_it_back() {

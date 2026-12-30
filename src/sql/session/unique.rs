@@ -128,6 +128,13 @@ impl Open {
                 }
             }
         }
+        if let Source::Row(table, _) = source
+            && !table.is_new
+            && let Some(Source::Row(of, _)) = self.sources.get(row.write)
+            && of.version != table.version
+        {
+            self.mixed = Some(table.clone());
+        }
         // The commit has to know which constraints a new table had when the row was written last.
         if let Source::Row(table, _) = source
             && table.is_new
