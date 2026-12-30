@@ -1,4 +1,4 @@
-//! Reads SQL text: splits it into statements, and finds `BACKUP TO`, which the parser doesn't know.
+//! Reads SQL text: splits it into statements, and finds `BACKUP TO` and `SET CONSTRAINTS`, which the parser doesn't know.
 
 use std::path::PathBuf;
 
@@ -6,7 +6,7 @@ use sqlparser::ast::{Expr as Ast, Statement as Sql};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
-use sqlparser::tokenizer::{Token, Tokenizer};
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, Word};
 
 use super::Plan;
 use crate::sql::error::{SqlError, code};
@@ -103,8 +103,62 @@ fn parse_with<T>(
         .tokenize_with_location()
         .map_err(|e| syntax(e.to_string()))?;
     check_depth(tokens.iter().map(|t| &t.token))?;
+    let tokens = with_constraints(tokens);
     let mut parser = Parser::new(&dialect).with_tokens_with_locations(tokens);
     read(&mut parser).map_err(|e| syntax(e.to_string().replacen("sql parser error: ", "", 1)))
+}
+
+/// `SET CONSTRAINTS a, b DEFERRED` becomes a `SET` of this. No text can have such a character.
+pub(super) const CONSTRAINTS: &str = "\0constraints";
+
+/// Makes something out of each `SET CONSTRAINTS` that the parser knows: the value of [`CONSTRAINTS`] is `true` for
+/// `DEFERRED`, followed by the names, of which there are none for `ALL`.
+fn with_constraints(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let is_word = |token: &Token, word: &str| matches!(token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word));
+    if !tokens.iter().any(|t| is_word(&t.token, "constraints")) {
+        return tokens;
+    }
+    let mut start = 0;
+    while start < tokens.len() {
+        let rest = tokens[start..].iter();
+        let length = rest.take_while(|t| t.token != Token::SemiColon).count();
+        let words = tokens[start..start + length].iter().enumerate();
+        let mut words = words.filter(|(_, t)| !matches!(t.token, Token::Whitespace(_)));
+        let found = (words.next(), words.next(), words.next(), words.next_back());
+        if let (
+            Some((_, set)),
+            Some((second, constraints)),
+            Some((third, first)),
+            Some((last, mode)),
+        ) = found
+            && is_word(&set.token, "set")
+            && is_word(&constraints.token, "constraints")
+            && let is_deferred = is_word(&mode.token, "deferred")
+            && (is_deferred || is_word(&mode.token, "immediate"))
+        {
+            let is_all = is_word(&first.token, "all") && words.next().is_none();
+            let name = Word {
+                value: CONSTRAINTS.into(),
+                quote_style: Some('"'),
+                keyword: Keyword::NoKeyword,
+            };
+            let mut new = vec![
+                Token::Word(name),
+                Token::Eq,
+                Token::make_keyword(if is_deferred { "TRUE" } else { "FALSE" }),
+            ];
+            if !is_all {
+                new.push(Token::Comma);
+            }
+            let end = if is_all { last } else { third };
+            let new = new.into_iter().map(TokenWithSpan::wrap);
+            let names = tokens[start + end..start + last].to_vec();
+            tokens.splice(start + second..=start + last, new.chain(names));
+        }
+        let rest = tokens[start..].iter();
+        start += 1 + rest.take_while(|t| t.token != Token::SemiColon).count();
+    }
+    tokens
 }
 
 /// Refuses expressions such as `1+1+1+…` with thousands of terms.

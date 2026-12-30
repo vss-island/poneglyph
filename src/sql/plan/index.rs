@@ -8,6 +8,7 @@ use super::{NewUnique, Plan};
 use crate::sql::bind::{name_of, split_name};
 use crate::sql::catalog::{NewIndex, Table};
 use crate::sql::error::{SqlError, code};
+use crate::sql::value::Type;
 
 /// The most columns of an index, as in Postgres.
 pub(super) const MAX_INDEX_COLUMNS: usize = 32;
@@ -77,6 +78,7 @@ pub(super) fn plan_create_index(create: &ast::CreateIndex) -> Result<Plan, SqlEr
     let (schema, table) = split_name(table_name)?;
     public(schema)?;
     let mut names = Vec::new();
+    let mut texts = Vec::new();
     for column in columns {
         let Ast::Identifier(name) = &column.column.expr else {
             return no("an index on an expression");
@@ -92,8 +94,17 @@ pub(super) fn plan_create_index(create: &ast::CreateIndex) -> Result<Plan, SqlEr
                 ),
             );
         }
-        if column.operator_class.is_some() || column.column.with_fill.is_some() {
+        if column.column.with_fill.is_some() {
             return Err(super::unsupported_clause(create));
+        }
+        // An index has the order of the bytes anyway, so these are the same as none.
+        if let Some(class) = &column.operator_class {
+            match split_name(class)? {
+                (None, class) if ["text_pattern_ops", "varchar_pattern_ops"].contains(&&*class) => {
+                    texts.push((name_of(name), class));
+                }
+                _ => return Err(super::unsupported_clause(create)),
+            }
         }
         names.push(name_of(name));
     }
@@ -105,6 +116,7 @@ pub(super) fn plan_create_index(create: &ast::CreateIndex) -> Result<Plan, SqlEr
         name,
         table,
         columns: names,
+        texts,
         if_not_exists: *if_not_exists,
     }))
 }
@@ -142,6 +154,8 @@ pub(crate) struct IndexPlan {
     pub name: Option<String>,
     pub table: String,
     pub columns: Vec<String>,
+    /// Those that have to be texts, each with the operator class that says so.
+    texts: Vec<(String, String)>,
     pub if_not_exists: bool,
 }
 
@@ -158,9 +172,20 @@ impl IndexPlan {
                 SqlError::new(code::NO_COLUMN, message)
             })
         });
+        let columns = columns.collect::<Result<Vec<_>, _>>()?;
+        for (name, class) in &self.texts {
+            let ty = table.column(name).map(|index| table.columns[index].ty);
+            if let Some(ty) = ty.filter(|ty| *ty != Type::Text) {
+                let message = format!(
+                    "operator class \"{class}\" does not accept data type {}",
+                    ty.name()
+                );
+                return Err(SqlError::new(code::TYPE_MISMATCH, message));
+            }
+        }
         let index = NewIndex {
             table: table.name.clone(),
-            columns: columns.collect::<Result<_, _>>()?,
+            columns,
             is_unique: false,
             is_filled: true,
         };

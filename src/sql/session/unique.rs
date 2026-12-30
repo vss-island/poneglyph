@@ -436,17 +436,22 @@ impl Open {
                 }
             }
         }
-        self.check_references_now(db, table, rows)
+        self.check_references_now(db, table, rows, |_| true)
     }
 
-    fn check_references_now(
+    /// The same only for foreign keys, and only for those that don't wait and that `matters` is true for.
+    pub(super) fn check_references_now(
         &self,
         db: &Database,
         table: &Arc<Table>,
         rows: &[ChangedRow],
+        matters: impl Fn(&Reference) -> bool,
     ) -> Result<(), SqlError> {
         let catalog = self.own.catalog(db);
         for reference in &table.references {
+            if self.deferred.waits(reference) || !matters(reference) {
+                continue;
+            }
             // If it is gone, the commit fails.
             let Some(other) = catalog.table(&reference.table) else {
                 continue;

@@ -230,10 +230,11 @@ impl System {
                 let key = self.table(&reference.table);
                 let key = key.map(|(_, table)| names_of(table, &table.key));
                 format!(
-                    "FOREIGN KEY ({}) REFERENCES {}({}){}",
+                    "FOREIGN KEY ({}) REFERENCES {}({}){}{}",
                     names_of(table, &reference.columns),
                     quoted(&reference.table),
                     key.unwrap_or_default(),
+                    reference.deferral.sql(),
                     end(reference.is_valid)
                 )
             }

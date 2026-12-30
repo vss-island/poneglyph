@@ -34,6 +34,7 @@ use crate::record::{Key, TABLES_SHARD};
 use crate::types::{
     CommitReceipt, Error, Redefined, Reject, RowKey, Transaction, Version as TableVersion, Write,
 };
+use deferred::Deferred;
 use new_tables::next_view;
 use unique::{not_unique, values_of};
 
@@ -76,6 +77,7 @@ struct Open {
     /// Which of its own rows have the values of a `UNIQUE` constraint now, by the key of their entry. Until the
     /// commit, there can be several.
     holders: HashMap<RowKey, BTreeSet<RowKey>>,
+    deferred: Deferred,
 }
 
 #[derive(Clone)]
@@ -264,6 +266,7 @@ impl Open {
             fixed: BTreeMap::new(),
             expects_free: HashMap::new(),
             holders: HashMap::new(),
+            deferred: Deferred::default(),
         }
     }
 
@@ -282,6 +285,7 @@ impl Open {
             fixed: self.fixed.clone(),
             expects_free: self.expects_free.clone(),
             holders: self.holders.clone(),
+            deferred: self.deferred.clone(),
         }
     }
 
@@ -304,6 +308,7 @@ impl Open {
             self.fixed.len(),
             self.expects_free.len(),
             self.holders.len(),
+            self.deferred.len(),
         ];
         1 + all.iter().sum::<usize>()
     }
@@ -630,6 +635,13 @@ impl Session {
                     open.read_only = *read_only;
                 }
                 Ok(Outcome::Done("SET"))
+            }
+            Plan::SetConstraints { names, is_deferred } => {
+                // Without BEGIN, it would end with the statement.
+                if let Some(open) = &mut self.transaction {
+                    block_in_place(|| open.set_constraints(&self.db, names, *is_deferred))?;
+                }
+                Ok(Outcome::Done("SET CONSTRAINTS"))
             }
             Plan::Show { name, value } => Ok(Outcome::Rows {
                 tag: "SHOW",
@@ -1418,6 +1430,7 @@ impl Session {
         let Some(mut open) = self.transaction.take() else {
             return Ok(nothing);
         };
+        block_in_place(|| open.check_deferred(&self.db))?;
         open.keep_fixed_rows()?;
         open.finish_new_tables(&self.db);
         open.keep_unique_values(&self.db)?;
@@ -1935,7 +1948,7 @@ impl Open {
     }
 
     /// Makes sure that nothing refers to rows that a statement has deleted or moved. Each comes with the
-    /// values of its primary key.
+    /// values of its primary key. If a foreign key waits, they are noted for later.
     fn check_deleted(
         &mut self,
         db: &Database,
@@ -1950,7 +1963,12 @@ impl Open {
         let own_catalog = self.own.catalog(db);
         let keys = deleted.iter().map(|(_, values)| values.clone());
         let keys: Vec<_> = keys.collect();
+        let mut has_waiting = false;
         for (referrer, reference) in own_catalog.referrers(&table.name) {
+            if self.deferred.waits(reference) {
+                has_waiting = true;
+                continue;
+            }
             // The committed tables, which are looked at below, don't have a foreign key that the transaction has added.
             if referrer.is_new || (table.is_new && self.own.has_altered(referrer)) {
                 let columns = (referrer, &*reference.columns);
@@ -1961,6 +1979,9 @@ impl Open {
             }
         }
         if table.is_new {
+            if has_waiting {
+                self.deferred.note_deleted(table.number, deleted);
+            }
             // Nobody else can refer to it.
             self.writes.unreferenced.insert(table.number, Time::MAX);
             return Ok(());
@@ -1972,6 +1993,10 @@ impl Open {
             (until, catalog) = db.time_and_catalog().map_err(read_error)?;
             let nothing = OwnRows::default();
             for (referrer, reference) in catalog.referrers(&table.name) {
+                if self.deferred.waits(reference) {
+                    has_waiting = true;
+                    continue;
+                }
                 let Some((name, constraint)) = self.own.still_refers(referrer, reference) else {
                     continue;
                 };
@@ -1991,6 +2016,11 @@ impl Open {
             let mut looked_at = self.own.take_looked_at();
             looked_at.retain(|key| self.own.get(key).is_some_and(|own| own.value.is_some()));
             self.pin(looked_at);
+        }
+        if has_waiting {
+            self.deferred.note_deleted(table.number, deleted);
+            // The commit looks again, at a later time.
+            return Ok(());
         }
         let known = self.writes.unreferenced.entry(table.number);
         known.and_modify(|at| *at = until.min(*at)).or_insert(until);
@@ -2470,6 +2500,7 @@ fn failed_transaction() -> SqlError {
     SqlError::new(code::FAILED_TRANSACTION, message)
 }
 
+mod deferred;
 mod new_tables;
 mod unique;
 

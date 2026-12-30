@@ -25,6 +25,11 @@ const CHILDREN: &str = "SELECT id, parent, n FROM children ORDER BY id";
 const ORPHANS: &str = "SELECT c.id, c.parent FROM children c LEFT JOIN parents p ON p.id = c.parent \
                        WHERE p.id IS NULL AND c.parent IS NOT NULL";
 
+/// Then the foreign key only has to hold at the commit.
+const DEFERRED: &str = "
+    ALTER TABLE children DROP CONSTRAINT children_parent_fkey;
+    ALTER TABLE children ADD FOREIGN KEY (parent) REFERENCES parents DEFERRABLE INITIALLY DEFERRED";
+
 fn database(shards: u16, on_disk: bool) -> (tempfile::TempDir, Arc<Database>) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
@@ -105,16 +110,49 @@ fn orders(a: usize, b: usize) -> Vec<Vec<usize>> {
     all
 }
 
+/// These need a deferred foreign key.
+const WAITING: [&[&str]; 4] = [
+    &[
+        "DELETE FROM parents WHERE id = 1",
+        "DELETE FROM children WHERE id = 10",
+    ],
+    &[
+        "DELETE FROM parents WHERE id = 1",
+        "UPDATE children SET parent = 2 WHERE id = 10",
+    ],
+    &[
+        "INSERT INTO children VALUES (19, 6, 0)",
+        "INSERT INTO parents VALUES (6, 0)",
+    ],
+    &[
+        "DELETE FROM parents WHERE id = 1",
+        "INSERT INTO parents VALUES (1, 9)",
+    ],
+];
+
 /// Whatever the order, the result is as if the transactions that were made had run one after another.
 #[test]
 fn two_transactions_in_every_order() {
+    in_every_order(&TRANSACTIONS, TABLES);
+}
+
+#[test]
+fn two_transactions_in_every_order_with_a_deferred_key() {
+    let transactions = [&TRANSACTIONS[..], &WAITING].concat();
+    in_every_order(&transactions, DEFERRED);
+}
+
+fn in_every_order(transactions: &[&[&str]], tables: &str) {
     let (mut made, mut refused) = (0, 0);
     for (shards, on_disk) in [(1, false), (3, true)] {
         let (_dir, database) = database(shards, on_disk);
         let mut clients = [(); 2].map(|()| database.connect().unwrap());
         let mut judge = database.connect().unwrap();
-        for (i, a) in TRANSACTIONS.iter().enumerate() {
-            for b in &TRANSACTIONS[i..] {
+        if tables != TABLES {
+            judge.run(tables).unwrap();
+        }
+        for (i, a) in transactions.iter().enumerate() {
+            for b in &transactions[i..] {
                 for order in orders(a.len() + 1, b.len() + 1) {
                     judge.run(START).unwrap();
                     clients.iter_mut().for_each(|c| {
@@ -146,7 +184,7 @@ fn two_transactions_in_every_order() {
                         if *statements == REPLACED {
                             statements = &REPLACED_AT_ONCE;
                         }
-                        for sql in statements.iter() {
+                        for sql in ["BEGIN"].iter().chain(statements.iter()).chain(&["COMMIT"]) {
                             let result = judge.run(sql);
                             assert!(result.is_ok(), "{sql} gives {result:?} after {history:#?}");
                         }
@@ -191,8 +229,11 @@ fn rows_can_refer_to_a_row_while_it_changes() {
 /// Some clients make and delete rows that others refer to at the same time, also from tables that are new.
 #[test]
 fn nothing_refers_to_a_row_that_was_deleted() {
-    for (shards, on_disk) in [(1, false), (5, true)] {
+    for (shards, on_disk, is_deferred) in [(1, false, false), (5, true, false), (5, false, true)] {
         let (_dir, database) = database(shards, on_disk);
+        if is_deferred {
+            database.connect().unwrap().run(DEFERRED).unwrap();
+        }
         let is_done = AtomicBool::new(false);
         let counts = [(); 3].map(|()| AtomicUsize::new(0));
         std::thread::scope(|scope| {
@@ -213,6 +254,7 @@ fn nothing_refers_to_a_row_that_was_deleted() {
                                 5 => (format!("DELETE FROM parents WHERE id = {id}"), 2),
                                 6 => (format!("DELETE FROM parents WHERE id IN ({id}, {other}, 9)"), 2),
                                 7 => (format!("DELETE FROM children WHERE parent = {id}"), 1),
+                                _ if is_deferred => (format!("BEGIN; DELETE FROM parents WHERE id = {id}; DELETE FROM children WHERE parent = {id}; COMMIT"), 2),
                                 _ => (format!("BEGIN; DELETE FROM children WHERE parent = {id}; DELETE FROM parents WHERE id = {id}; COMMIT"), 2),
                             };
                             match c.run(&sql) {

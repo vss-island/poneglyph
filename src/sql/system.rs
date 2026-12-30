@@ -13,7 +13,9 @@ use std::sync::{Arc, LazyLock};
 pub(crate) use functions::{CatalogFunction, Known};
 
 use super::USER;
-use super::catalog::{Catalog, Check, Column, DATABASE_NAME, Default, Limit, Reference, Table};
+use super::catalog::{
+    Catalog, Check, Column, DATABASE_NAME, Default, Deferral, Limit, Reference, Table,
+};
 use super::value::{Type, Value};
 use crate::numbers::TableNumber;
 
@@ -680,6 +682,11 @@ impl System {
                         common(of, &reference.name, "f", columns, reference.is_valid, index);
                     table.set(&mut row, "confrelid", Value::Int(other));
                     table.set(&mut row, "confkey", numbers(&key.key));
+                    let deferral = reference.deferral;
+                    let is_deferrable = Value::Bool(deferral != Deferral::Never);
+                    table.set(&mut row, "condeferrable", is_deferrable);
+                    let is_deferred = Value::Bool(deferral == Deferral::Initially);
+                    table.set(&mut row, "condeferred", is_deferred);
                     row
                 }
             })

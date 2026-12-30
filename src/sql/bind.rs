@@ -1388,6 +1388,10 @@ impl<'a> Binder<'a> {
                 let types = [Type::Text, Type::Bool];
                 call(bound, Function::Setting, &types, Type::Text)
             }
+            ("set_config", 3) => {
+                let types = [Type::Text, Type::Text, Type::Bool];
+                call(bound, Function::SetSetting, &types, Type::Text)
+            }
             ("length", 1) => call(bound, Function::Length, &[Type::Text], Type::Int4),
             ("abs", 1) if bound[0].ty.is_some_and(Type::is_number) => {
                 let ty = bound[0].ty.expect("just checked");

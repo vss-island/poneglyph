@@ -11,7 +11,7 @@ use uuid::Uuid;
 use super::catalog::Limit;
 use super::error::{SqlError, code};
 use super::pattern;
-use super::plan::{no_setting, setting};
+use super::plan::{check_setting, no_setting, setting};
 use super::select::subquery::{Answer, Answers, ValueSet};
 use super::system::{CatalogFunction, Known, System};
 use super::value::{MAX_SCALE, Type, Value, check_numeric, date, integer};
@@ -138,6 +138,8 @@ pub(crate) enum Function {
     Fit(Limit),
     /// `current_setting`
     Setting,
+    /// `set_config`. Like `SET`, it only takes values that change nothing.
+    SetSetting,
     /// `json_build_object`, whose result is a text here.
     JsonObject,
     /// The item of an array with this number.
@@ -826,6 +828,10 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
                 None if rest == [Value::Bool(true)] => Value::Null,
                 None => return Err(no_setting(&name)),
             }
+        }
+        (Function::SetSetting, [Value::Text(name), Value::Text(value), _]) => {
+            check_setting(&name.to_lowercase(), value)?;
+            Value::Text(value.clone())
         }
         (Function::Fit(limit), [value]) => limit.fit(value.clone())?,
         (Function::Cardinality, [Value::Array(items)]) => Value::Int(items.len() as i64),

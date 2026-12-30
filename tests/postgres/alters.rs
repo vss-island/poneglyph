@@ -69,10 +69,12 @@ fn new_column(rng: &mut Rng, table: &str) -> String {
         sql += &format!(" CHECK ({})", condition(rng, table, name));
     }
     if rng.one_in(5) {
-        sql += &format!(" REFERENCES {}", rng.pick(&TABLES));
+        sql += &format!(" REFERENCES {}{}", rng.pick(&TABLES), rng.pick(&DEFERRALS));
     }
     sql
 }
+
+const DEFERRALS: [&str; 4] = ["", "", " DEFERRABLE", " DEFERRABLE INITIALLY DEFERRED"];
 
 fn create(rng: &mut Rng, table: &str) -> String {
     let id = rng.pick(&["smallint", "int", "bigint"]);
@@ -136,7 +138,8 @@ fn alter(rng: &mut Rng) -> String {
             }
             5 | 6 => {
                 let other = rng.pick(&TABLES);
-                format!("ADD {name}FOREIGN KEY ({column}) REFERENCES {other}{unchecked}")
+                let deferral = rng.pick(&DEFERRALS);
+                format!("ADD {name}FOREIGN KEY ({column}) REFERENCES {other}{deferral}{unchecked}")
             }
             7 => format!("VALIDATE CONSTRAINT {}", constraint(rng, table)),
             8 => format!("ADD {name}UNIQUE ({column}, {})", self::column(rng)),
