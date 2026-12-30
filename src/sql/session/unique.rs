@@ -456,10 +456,6 @@ impl Open {
             let Some(other) = catalog.table(&reference.table) else {
                 continue;
             };
-            // Only the commit knows which rows `ON CONFLICT DO NOTHING` has inserted there.
-            if self.written.contains(&other.number) {
-                continue;
-            }
             let mut wanted = BTreeMap::new();
             for (old, new) in rows {
                 let old = old.as_ref();
@@ -478,6 +474,14 @@ impl Open {
             let values = wanted.values().cloned().collect();
             for row in select::rows_with_keys(db, other, values, &self.own)? {
                 wanted.remove(&other.row_key(&row));
+            }
+            // Only the commit knows which of its rows `ON CONFLICT DO NOTHING` inserts, but one of them will be there.
+            if !wanted.is_empty() && self.written.contains(&other.number) {
+                for write in &self.writes.writes {
+                    if let Key::Row(key) = write.key() {
+                        wanted.remove(&key);
+                    }
+                }
             }
             if let Some(key) = wanted.into_values().next() {
                 let row = insert::describe_key(other, &row_with(other, &key));

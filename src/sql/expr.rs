@@ -782,6 +782,8 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
             args.pop();
         }
         (Function::JsonObject, parts) => return json_object(parts),
+        // Whether it is only for the transaction, which a null means it isn't.
+        (Function::SetSetting, [_, _, is_local @ Value::Null]) => *is_local = Value::Bool(false),
         _ => {}
     }
     if args.iter().any(Value::is_null) {
@@ -830,8 +832,15 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
             }
         }
         (Function::SetSetting, [Value::Text(name), Value::Text(value), _]) => {
-            check_setting(&name.to_lowercase(), value)?;
-            Value::Text(value.clone())
+            let name = name.to_lowercase();
+            check_setting(&name, value)?;
+            // The others keep nothing, and show what they always are.
+            Value::Text(match (name.as_str(), setting(&name)) {
+                ("application_name" | "extra_float_digits" | "search_path", _) | (_, None) => {
+                    value.clone()
+                }
+                (_, Some(known)) => known.into(),
+            })
         }
         (Function::Fit(limit), [value]) => limit.fit(value.clone())?,
         (Function::Cardinality, [Value::Array(items)]) => Value::Int(items.len() as i64),

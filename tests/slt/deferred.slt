@@ -764,6 +764,97 @@ SET CONSTRAINTS nothing IMMEDIATE
 query error (42809)
 SET CONSTRAINTS goal_pkey DEFERRED
 
+# Rows that ON CONFLICT DO NOTHING has inserted count, and only these
+
+query ?
+BEGIN
+----
+
+query ?
+INSERT INTO goal VALUES (1), (5) ON CONFLICT DO NOTHING
+----
+
+query ?
+INSERT INTO tree VALUES (1, 1)
+----
+
+query ?
+CREATE TABLE step (id int PRIMARY KEY, goal int REFERENCES goal DEFERRABLE INITIALLY DEFERRED)
+----
+
+query ?
+INSERT INTO step VALUES (1, 1), (2, 5)
+----
+
+query ?
+SET CONSTRAINTS ALL IMMEDIATE
+----
+
+query ?
+SET CONSTRAINTS ALL DEFERRED
+----
+
+query ?
+INSERT INTO step VALUES (3, 6)
+----
+
+query error (23503)
+SET CONSTRAINTS ALL IMMEDIATE
+
+query ?
+ROLLBACK
+----
+
+# A savepoint brings back a deletion that waits, and that it does
+
+query ?
+INSERT INTO goal VALUES (2)
+----
+
+query ?
+CREATE TABLE step (id int PRIMARY KEY, goal int REFERENCES goal DEFERRABLE INITIALLY DEFERRED)
+----
+
+query ?
+INSERT INTO step VALUES (1, 1), (2, 2)
+----
+
+query ?
+BEGIN
+----
+
+query ?
+DELETE FROM goal WHERE id = 1
+----
+
+query ?
+SAVEPOINT s
+----
+
+query error (23503)
+SET CONSTRAINTS ALL IMMEDIATE
+
+query ?
+ROLLBACK TO s
+----
+
+query ?
+DELETE FROM goal WHERE id = 2
+----
+
+query ?
+DELETE FROM step WHERE id = 2
+----
+
+query error (23503)
+COMMIT
+
+query ?
+SELECT * FROM goal ORDER BY id
+----
+1
+2
+
 # Operator classes for LIKE
 
 query ?
@@ -807,3 +898,8 @@ UTC
 
 query error (42704)
 SELECT set_config('nothing', 'x', false)
+
+query ?
+SELECT set_config('standard_conforming_strings', 'TRUE', false), set_config('application_name', 'Me', NULL)
+----
+on Me

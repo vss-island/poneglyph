@@ -27,7 +27,7 @@ impl Deferred {
     }
 
     pub fn len(&self) -> usize {
-        self.deleted.values().map(BTreeMap::len).sum()
+        self.named.len() + self.deleted.values().map(BTreeMap::len).sum::<usize>()
     }
 
     pub fn note_deleted(&mut self, table: TableNumber, rows: Vec<(RowKey, Vec<Value>)>) {
