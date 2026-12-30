@@ -55,7 +55,9 @@ impl Open {
         for (number, rows) in std::mem::take(&mut self.deferred.deleted) {
             let catalog = self.own.catalog(db);
             match catalog.table_with(number) {
-                Some(table) => self.check_deleted(db, table, rows.into_iter().collect())?,
+                Some(table) => {
+                    self.check_deleted(db, table, rows.into_iter().collect(), Events::ANY)?
+                }
                 None if self.own.pending().dropped.contains(&number) => {}
                 None => return Err(tables_changed()),
             }

@@ -18,7 +18,10 @@ use super::expr::{ArithOp, CompareOp, Expr, Function, JsonForm};
 use super::float::{Double, Real};
 use super::functions::{OPERATORS, Pure, SIGNATURES, Signature};
 use super::interval::{Fields, Interval};
-use super::plan::{JsonRows, Select, SetFunction, Subquery, SubqueryKind, Tables, plan_subquery};
+use super::plan::{
+    JsonRows, OutputColumn, PatternRows, Select, SetFunction, Subquery, SubqueryKind, Tables,
+    plan_subquery,
+};
 use super::system::{CatalogFunction, Known, type_named};
 use super::value::{Named, Type, Value};
 
@@ -1130,6 +1133,41 @@ impl<'a> Binder<'a> {
         Ok((select?, args.collect()))
     }
 
+    /// Binds a query whose only row has the new values of so many columns.
+    ///
+    /// It runs once for all of them. So its result is one array with the texts of the values, which give back
+    /// the same values.
+    pub fn bind_row_of(
+        &mut self,
+        query: &ast::Query,
+        count: usize,
+    ) -> Result<Vec<Typed>, SqlError> {
+        let (mut select, args) = self.plan_subquery(query)?;
+        if select.columns.len() != count {
+            return Err(wrong_number_of_values());
+        }
+        let types: Vec<_> = select.columns.iter().map(|column| column.ty).collect();
+        // Those can name a column of the result.
+        if !select.order.is_empty() {
+            select = select.within("row")?;
+        }
+        let texts = select.output.drain(..).zip(&types);
+        let texts = texts.map(|(value, ty)| cast(value, *ty, Type::Text));
+        let row = Expr::Array(texts.collect());
+        select.output.push(row);
+        select.columns = vec![OutputColumn {
+            name: "row".into(),
+            ty: array_of(Type::Text)?,
+        }];
+        let index = self.add_subquery(select, SubqueryKind::Value, args);
+        let value = |(i, ty): (usize, Type)| {
+            let place = Expr::Const(Value::Int(i as i64 + 1));
+            let text = Expr::Call(Function::Item, vec![Expr::Subquery(index), place]);
+            Typed::new(cast(text, Type::Text, ty), ty)
+        };
+        Ok(types.into_iter().enumerate().map(value).collect())
+    }
+
     /// Returns the number that stands for the subquery in expressions.
     fn add_subquery(&mut self, select: Select, kind: SubqueryKind, args: Vec<Expr>) -> usize {
         self.subqueries.push(Subquery { select, kind, args });
@@ -1928,15 +1966,11 @@ impl<'a> Binder<'a> {
             }
             _ => {}
         }
-        // Postgres takes a text such as '3' for a regular expression here, but not in `substr`.
+        // With `FOR`, a text would be a pattern of `SIMILAR TO`.
         let is_text = |e: &Typed| e.ty.is_none() && e.expr != Expr::Const(Value::Null);
-        if name == "substring"
-            && let [_, rest @ ..] = args
-            && !rest.is_empty()
-            && rest.iter().all(is_text)
-        {
-            return Err(SqlError::unsupported("substring with a pattern").hint(
-                "Give the place of the first character as a number, or cast it to integer.",
+        if name == "substring" && args.len() == 3 && args[1..].iter().all(is_text) {
+            return Err(SqlError::unsupported(
+                "substring with a pattern of SIMILAR TO",
             ));
         }
         let own: Vec<_> = args.iter().map(|e| e.ty).collect();
@@ -2283,6 +2317,24 @@ impl<'a> Binder<'a> {
                 let calls = calls.map(|(f, _)| Expr::Call(Function::Pure(*f), vec![arg.clone()]));
                 let types = columns.iter().map(|(_, ty)| *ty).collect();
                 Ok((SetFunction::Unnest, calls.collect(), types))
+            }
+            SetFunction::Pattern(rows) => {
+                if !(2..=3).contains(&args.len()) {
+                    return Err(no_function());
+                }
+                let args = args.into_iter().map(|arg| {
+                    self.convert(arg, Type::Text, false)
+                        .map_err(|e| match &*e.code {
+                            code::TYPE_MISMATCH => no_function(),
+                            _ => e,
+                        })
+                });
+                let (function, ty) = match rows {
+                    PatternRows::Matches => (Pure::RegexMatches, Type::TEXTS),
+                    PatternRows::Parts => (Pure::RegexSplitRows, Type::Text),
+                };
+                let call = Expr::Call(Function::Pure(function), args.collect::<Result<_, _>>()?);
+                Ok((SetFunction::Unnest, vec![call], vec![ty]))
             }
             SetFunction::Position => unreachable!("no name stands for it"),
             SetFunction::Nothing => {
@@ -2741,6 +2793,8 @@ pub(crate) fn set_function(name: &str) -> Option<SetFunction> {
         "json_object_keys" | "jsonb_object_keys" => SetFunction::Json(JsonRows::Names),
         "json_each" | "jsonb_each" => SetFunction::Json(JsonRows::EachMember),
         "json_each_text" | "jsonb_each_text" => SetFunction::Json(JsonRows::EachText),
+        "regexp_matches" => SetFunction::Pattern(PatternRows::Matches),
+        "regexp_split_to_table" => SetFunction::Pattern(PatternRows::Parts),
         "pg_partition_ancestors" => SetFunction::Nothing,
         _ => return None,
     })
@@ -2775,6 +2829,12 @@ fn null() -> Typed {
 fn plus(e: Expr, n: i64, ty: Type) -> Expr {
     let n = Expr::Const(Value::Int(n));
     Expr::Arith(ArithOp::Add, e.into(), n.into(), ty)
+}
+
+/// If `SET (a, b) = …` has more or fewer values than columns.
+pub(crate) fn wrong_number_of_values() -> SqlError {
+    let message = "number of columns does not match number of values";
+    SqlError::new(code::SYNTAX, message)
 }
 
 pub(crate) fn cast(expr: Expr, from: Type, to: Type) -> Expr {

@@ -808,6 +808,16 @@ impl<'a> Generator<'a> {
                 let (a, b) = (self.array(ty, depth), self.array(ty, depth));
                 format!("({a} {op} {b})")
             }
+            13 if self.rng.one_in(3) => {
+                let text = self.expression(Text, depth);
+                let patterns = ["(a|ab)(b*)", "(a*?)b?", "^(.)|b$", "((é)|a?)+", "\\s*"];
+                let pattern = self.rng.pick(&patterns);
+                match self.rng.below(3) {
+                    0 => format!("(regexp_match({text}, '{pattern}') IS NULL)"),
+                    1 => format!("(regexp_replace({text}, '{pattern}', '<\\1>', 'g') < 'b')"),
+                    _ => format!("(substring({text} FROM '{pattern}') = 'a')"),
+                }
+            }
             13 => {
                 let op = self.rng.pick(&["~", "~*", "!~", "!~*"]);
                 let text = self.expression(Text, depth);

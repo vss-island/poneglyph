@@ -76,13 +76,10 @@ statement error (0A000)
 WITH RECURSIVE a(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM a) SELECT n FROM a LIMIT 1 FOR UPDATE
 
 statement error (0A000)
-WITH x AS (DELETE FROM t RETURNING a) SELECT a FROM x
+WITH x AS (DELETE FROM t RETURNING a) SELECT a FROM t FOR UPDATE
 
 statement error (0A000)
 WITH x AS (SELECT a FROM t) SELECT a FROM x FOR UPDATE
-
-statement error (0A000)
-WITH x AS (SELECT a FROM t) UPDATE t SET b = 5 FROM x
 
 statement error (0A000)
 SELECT a FROM t FOR UPDATE SKIP LOCKED
@@ -139,16 +136,10 @@ statement error (0A000)
 INSERT INTO t VALUES (1, 5) ON CONFLICT ON CONSTRAINT t_pkey DO UPDATE SET b = 5
 
 statement error (0A000)
-UPDATE t SET b = 5 FROM t x
-
-statement error (0A000)
-UPDATE t SET (a, b) = (1, 5)
+UPDATE t SET (a, b) = (VALUES (1, 5))
 
 statement error (0A000)
 UPDATE t SET b = 5 LIMIT 1
-
-statement error (0A000)
-DELETE FROM t USING t x
 
 statement error (0A000)
 DELETE FROM t LIMIT 1
@@ -176,15 +167,6 @@ CREATE TABLE u (a integer PRIMARY KEY, b timestamptz CHECK (b < now()))
 
 statement error (0A000)
 CREATE TABLE u (a integer PRIMARY KEY, CHECK (a > 0) NO INHERIT)
-
-statement error (0A000)
-CREATE TABLE u (a integer PRIMARY KEY, b integer REFERENCES t (a) ON DELETE CASCADE)
-
-statement error (0A000)
-CREATE TABLE u (a integer PRIMARY KEY, b integer REFERENCES t (a) ON UPDATE SET NULL)
-
-statement error (0A000)
-CREATE TABLE u (a integer PRIMARY KEY, b integer REFERENCES t (a) ON UPDATE RESTRICT)
 
 statement error (0A000)
 CREATE TABLE u (a integer PRIMARY KEY, b integer REFERENCES t (a) ON DELETE RESTRICT DEFERRABLE)
@@ -337,10 +319,7 @@ SELECT '2027-12-15 12:00+00'::timestamptz AT TIME ZONE 'America/Vancouver', '206
 "2027-12-15 05:00:00" "2060-12-15 05:00:00"
 
 statement error (0A000)
-SELECT substring('abc', '3')
-
-statement error (0A000)
-SELECT substring('abc' FROM '[bc]+')
+SELECT substring('abc' FROM '%#"b#"%' FOR '#')
 
 # The last moment that a timestamp can have is too near.
 statement error (22008)

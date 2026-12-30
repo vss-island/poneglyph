@@ -937,6 +937,22 @@ async fn a_node_that_is_away_only_stops_its_own_shards() {
             "",
         ),
         ("SELECT count(*) FROM numbers", "5"),
+        (
+            "UPDATE numbers a SET n = a.n FROM numbers b WHERE b.id = a.id + 1 AND b.id = 3 RETURNING a.id, b.id",
+            "2|3",
+        ),
+        (
+            "WITH a AS (DELETE FROM numbers WHERE id < 6 RETURNING *), b AS (INSERT INTO numbers SELECT id + 100, n FROM a RETURNING id) SELECT count(*), min(b.id), (SELECT count(*) FROM numbers) FROM b",
+            "5|101|5",
+        ),
+        (
+            "WITH a AS (DELETE FROM numbers RETURNING *) INSERT INTO numbers SELECT id - 100, n FROM a WHERE id > 105 OR id = 101 RETURNING id",
+            "1",
+        ),
+        (
+            "INSERT INTO numbers SELECT g, CASE g WHEN 5 THEN 5 ELSE 1259 END FROM generate_series(2, 5) g",
+            "",
+        ),
         // Functions that return rows, for rows of both nodes.
         (
             "SELECT id, generate_series(1, 2) FROM numbers WHERE id < 3 ORDER BY 1, 2",

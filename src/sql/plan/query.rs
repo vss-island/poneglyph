@@ -107,7 +107,9 @@ pub(super) fn plan_body(
         }
         SetExpr::SetOperation { .. } => return plan_operation_query(query, tables, params, around),
         SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) => {
-            return Err(SqlError::unsupported("INSERT, UPDATE or DELETE in WITH"));
+            let message =
+                "WITH clause containing a data-modifying statement must be at the top level";
+            return Err(SqlError::new(code::UNSUPPORTED, message));
         }
         _ => return Err(unsupported_clause(query)),
     };

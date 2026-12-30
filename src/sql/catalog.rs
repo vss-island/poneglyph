@@ -52,6 +52,8 @@ pub(crate) struct Table {
     /// still go to another table, if somebody else is faster. Then the commit fails.
     #[serde(skip)]
     pub is_new: bool,
+    /// Whether the last column is the posting time, see [`Self::with_time`].
+    pub shows_time: bool,
     pub name: String,
     /// Also those that were dropped, because the rows still have them.
     pub columns: Vec<Column>,
@@ -154,6 +156,7 @@ impl Unique {
             number,
             version,
             is_new: false,
+            shows_time: false,
             name: table.name.clone(),
             columns: all.collect(),
             placed_by: Some(key.clone()),
@@ -278,6 +281,67 @@ pub(crate) struct Reference {
     /// See [`Check::is_valid`].
     pub is_valid: bool,
     pub deferral: Deferral,
+    pub on_delete: Action,
+    pub on_update: Action,
+}
+
+impl Reference {
+    pub fn on_delete(&self) -> Action {
+        self.on_delete
+    }
+
+    pub fn on_update(&self) -> Action {
+        self.on_update
+    }
+}
+
+/// What happens to a row that refers to one that is deleted or gets another key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Action {
+    /// It must be gone at the end of the statement, or later if the foreign key waits.
+    Nothing,
+    /// It must be gone already.
+    Restrict,
+    /// The same happens to it.
+    Cascade,
+    SetNull,
+    SetDefault,
+}
+
+impl Action {
+    const ALL: [Self; 5] = [
+        Self::Nothing,
+        Self::Restrict,
+        Self::Cascade,
+        Self::SetNull,
+        Self::SetDefault,
+    ];
+
+    pub fn changes_rows(self) -> bool {
+        !matches!(self, Self::Nothing | Self::Restrict)
+    }
+
+    /// Its name in `pg_constraint`.
+    pub fn letter(self) -> &'static str {
+        match self {
+            Self::Nothing => "a",
+            Self::Restrict => "r",
+            Self::Cascade => "c",
+            Self::SetNull => "n",
+            Self::SetDefault => "d",
+        }
+    }
+
+    /// What a definition says about it, after `ON DELETE` or `ON UPDATE`. Nothing is the default.
+    pub fn sql(self) -> Option<&'static str> {
+        match self {
+            Self::Nothing => None,
+            Self::Restrict => Some("RESTRICT"),
+            Self::Cascade => Some("CASCADE"),
+            Self::SetNull => Some("SET NULL"),
+            Self::SetDefault => Some("SET DEFAULT"),
+        }
+    }
 }
 
 /// When a foreign key has to hold.
@@ -356,6 +420,8 @@ pub(crate) enum Default {
     UuidV4,
     /// The next number of the sequence that the table has for this column.
     Number(Numbered),
+    /// Anything else, with its SQL, which is what is stored.
+    Computed(String, Expr),
 }
 
 /// Why a column gets its numbers from a sequence.
@@ -579,6 +645,7 @@ impl Table {
             number,
             version: 0,
             is_new: false,
+            shows_time: false,
             name: "test".into(),
             columns: (0..columns).map(column).collect(),
             key: Vec::new(),
@@ -594,6 +661,17 @@ impl Table {
     pub fn visible_columns(&self) -> impl Iterator<Item = (usize, &Column)> {
         let columns = self.columns.iter().enumerate();
         columns.filter(|(_, column)| !column.is_dropped())
+    }
+
+    /// The same table with one more column that nothing can name, which has the posting times of the rows.
+    pub fn with_time(&self) -> Self {
+        let mut table = self.clone();
+        let mut time = Column::new(DROPPED, Type::Int8);
+        // The rows end before it.
+        time.missing = Some(Value::Null);
+        table.columns.push(time);
+        table.shows_time = true;
+        table
     }
 
     /// Reads a stored row, which can be from before some of the columns were added. `None` if it isn't one of this
@@ -722,7 +800,10 @@ impl Table {
             || self.checks.iter().any(|check| !check.is_valid)
             || self.references.iter().any(|r| !r.is_valid);
         let is_deferrable = |r: &Reference| r.deferral != Deferral::Never;
+        let has_action =
+            |r: &Reference| (r.on_delete, r.on_update) != (Action::Nothing, Action::Nothing);
         let version = match &self.placed_by {
+            Some(_) if self.references.iter().any(has_action) => 12,
             Some(_) if self.references.iter().any(is_deferrable) => 10,
             Some(_) if has_unchecked => 8,
             Some(_) if self.columns.iter().any(|c| c.missing.is_some()) => 7,
@@ -754,6 +835,7 @@ impl Table {
                 Some(Default::UuidV7) => (3, Value::Null),
                 Some(Default::UuidV4) => (4, Value::Null),
                 Some(Default::Number(kind)) => (5, Value::Int(*kind as i64)),
+                Some(Default::Computed(sql, _)) => (6, Value::Text(sql.clone())),
             };
             put(Value::Int(kind));
             put(constant);
@@ -802,6 +884,12 @@ impl Table {
                 put(Value::Int(reference.deferral as i64));
             }
         }
+        if version >= 12 {
+            for reference in &self.references {
+                put(Value::Int(reference.on_delete as i64));
+                put(Value::Int(reference.on_update as i64));
+            }
+        }
         out.into()
     }
 
@@ -814,7 +902,7 @@ impl Table {
             }
         }
         let version = int(input)?;
-        if !matches!(version, 1..=4 | 7 | 8 | 10) {
+        if !matches!(version, 1..=4 | 7 | 8 | 10 | 12) {
             return None;
         }
         let mut columns = Vec::new();
@@ -834,6 +922,10 @@ impl Table {
             };
             let not_null = Value::load(input)? == Value::Bool(true);
             let (kind, constant) = (int(input)?, Value::load(input)?);
+            let computed = match &constant {
+                Value::Text(sql) if kind == 6 => Some(sql.clone()),
+                _ => None,
+            };
             let default = match kind {
                 0 => None,
                 1 => Some(Default::Constant(constant)),
@@ -847,9 +939,10 @@ impl Table {
                     let kind = Numbered::ALL.get(usize::try_from(kind).ok()?)?;
                     Some(Default::Number(*kind))
                 }
+                6 => None,
                 _ => return None,
             };
-            columns.push(Column {
+            let mut column = Column {
                 name,
                 ty,
                 limit,
@@ -857,7 +950,11 @@ impl Table {
                 may_have_nulls: false,
                 default,
                 missing: None,
-            });
+            };
+            if let Some(sql) = computed {
+                column.default = plan::stored_default(&sql, &column).ok()?;
+            }
+            columns.push(column);
         }
         let positions = |input: &mut &[u8]| {
             let count = int(input)?;
@@ -897,6 +994,8 @@ impl Table {
                     table,
                     is_valid: true,
                     deferral: Deferral::Never,
+                    on_delete: Action::Nothing,
+                    on_update: Action::Nothing,
                 });
             }
         }
@@ -924,6 +1023,13 @@ impl Table {
                 reference.deferral = *Deferral::ALL.get(deferral)?;
             }
         }
+        if version >= 12 {
+            for reference in &mut references {
+                for action in [&mut reference.on_delete, &mut reference.on_update] {
+                    *action = *Action::ALL.get(usize::try_from(int(input)?).ok()?)?;
+                }
+            }
+        }
         let valid = input.is_empty()
             && placed_by
                 .as_ref()
@@ -935,6 +1041,7 @@ impl Table {
             number,
             version: 0,
             is_new: false,
+            shows_time: false,
             name: name.into(),
             columns,
             key,
@@ -1365,6 +1472,7 @@ mod tests {
         ];
         let mut table = Table {
             is_new: false,
+            shows_time: false,
             number: TableNumber::new(3),
             version: 0,
             name: "orders".into(),
@@ -1481,6 +1589,8 @@ mod tests {
                 table: "customers".into(),
                 is_valid: name == "a",
                 deferral,
+                on_delete: Action::Nothing,
+                on_update: Action::Nothing,
             });
             let bytes = other.encode();
             assert_eq!(decode(&bytes), Some(other.clone()));
@@ -1488,6 +1598,20 @@ mod tests {
                 assert_eq!(decode(&bytes[..len]), None);
             }
             other.checks.clear();
+        }
+        // With all that one can have.
+        other.references[1].on_delete = Action::SetDefault;
+        other.references[2].on_update = Action::Cascade;
+        let sql = "'C' || random()";
+        other.columns[2].default = plan::stored_default(sql, &other.columns[2]).unwrap();
+        assert!(matches!(
+            other.columns[2].default,
+            Some(Default::Computed(..))
+        ));
+        let bytes = other.encode();
+        assert_eq!(decode(&bytes), Some(other.clone()));
+        for len in 0..bytes.len() {
+            assert_eq!(decode(&bytes[..len]), None);
         }
         other.references[0].columns = vec![table.columns.len()];
         assert_eq!(decode(&other.encode()), None);

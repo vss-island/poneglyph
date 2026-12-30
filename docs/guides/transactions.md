@@ -72,6 +72,7 @@ between, and
 
 - the row doesn't match the `WHERE` any more, is gone, or can't be changed like this any more, for example because of a `CHECK`,
 - or your transaction has seen the new row, through `RETURNING` or by reading it after the change,
+- or it has changed the row with an `UPDATE … FROM` or `DELETE … USING`,
 - or it has changed the primary key of the row, or deleted the row and made a new one with that key,
 - or it has deleted a row, and another transaction has made one that may refer to it,
 - or it has very long or very many `UPDATE`s, with more than 64 KiB for one or 4 MiB of work for all.

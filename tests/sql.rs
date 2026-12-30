@@ -480,11 +480,11 @@ async fn what_is_not_supported_is_refused() {
         "SELECT percent_rank() OVER () FROM t",
         "SELECT * INTO u FROM t",
         "CREATE SEQUENCE s",
-        "INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET (a, b) = (2, 'y')",
+        "INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET (a, b) = (VALUES (2, 'y'))",
         "CREATE TABLE u (a int PRIMARY KEY, b time with time zone)",
         "CREATE TABLE u (a int PRIMARY KEY, b int, UNIQUE (b) INCLUDE (a))",
         "CREATE TABLE u (a int PRIMARY KEY, b timestamptz CHECK (b < now()))",
-        "CREATE TABLE u (a int PRIMARY KEY REFERENCES t (a) ON DELETE CASCADE)",
+        "CREATE TABLE u (a int PRIMARY KEY REFERENCES t (a) MATCH FULL)",
         "CREATE TEMPORARY TABLE u (a int PRIMARY KEY)",
         "CREATE TABLE u AS SELECT 1",
         "CREATE UNIQUE INDEX i ON t (b)",
@@ -1701,6 +1701,16 @@ async fn changes_of_the_same_row_do_not_get_lost() {
             "UPDATE t SET b = b + 1; SELECT x.a FROM t x JOIN t y ON x.b = y.a",
             "UPDATE t SET b = 1 WHERE a = 2",
             "1|10 2|1",
+        ),
+        (
+            "UPDATE t SET b = t.b + 1 FROM t o WHERE o.a = 2 AND t.a = 1",
+            "UPDATE t SET b = 5 WHERE a = 1",
+            "1|5 2|20",
+        ),
+        (
+            "DELETE FROM t USING t o WHERE o.a = 2 AND t.a = 1",
+            "UPDATE t SET b = 5 WHERE a = 1",
+            "1|5 2|20",
         ),
         // The second one left this row alone, and wouldn't now.
         (

@@ -1,0 +1,156 @@
+//! Statements with an INSERT, UPDATE or DELETE in their `WITH`.
+
+use std::sync::Arc;
+
+use sqlparser::ast;
+
+use super::query::{Untyped, plan_query};
+use super::with::{changes_rows, check_name, count_uses, plan_one, uses};
+use super::{
+    Derived, Kept, Named, Plan, Reader, Select, Tables, With, plan_write, unsupported_clause,
+};
+use crate::sql::catalog::{Catalog, Column, Relation};
+use crate::sql::error::{SqlError, code};
+use crate::sql::value::Type;
+
+/// Such a statement. All of its parts read the rows as they were before it.
+#[derive(Clone, Debug)]
+pub(crate) struct WithChanges {
+    /// They run in this order. Each can read the rows of those before it.
+    pub parts: Vec<(Arc<Named>, Plan)>,
+    /// The statement after the `WITH`.
+    pub last: Plan,
+}
+
+/// Whether a statement is for [`plan_with_changes`].
+pub(super) fn has_changes(query: &ast::Query) -> bool {
+    let with = query.with.iter().flat_map(|with| &with.cte_tables);
+    with.into_iter().any(|cte| changes_rows(&cte.query))
+}
+
+pub(super) fn plan_with_changes(
+    query: &ast::Query,
+    catalog: &Catalog,
+    params: &mut Vec<Option<Type>>,
+) -> Result<Plan, SqlError> {
+    let mut rest = query.clone();
+    let Some(with) = rest.with.take() else {
+        return Err(unsupported_clause(query));
+    };
+    let mut tables = Tables::new(catalog);
+    let mut parts = Vec::new();
+    let all_uses = count_uses(&with, |name| uses(&rest, name));
+    for (index, (cte, count)) in with.cte_tables.iter().zip(all_uses).enumerate() {
+        let (name, names) = check_name(&with, index)?;
+        let (named, plan) = if changes_rows(&cte.query) {
+            let plan = plan_changing(&cte.query, &tables, params)?;
+            let columns = plan.columns();
+            let has_rows = columns.is_some();
+            // Only to name the columns.
+            let rows = Select::of_columns(columns.unwrap_or_default());
+            let columns = Derived::new(name.clone(), rows, names)?.columns;
+            (named(&name, columns, has_rows), plan)
+        } else {
+            let (derived, step) = plan_one(
+                &with,
+                index,
+                (&name, names),
+                &tables,
+                params,
+                &mut Vec::new(),
+            )?;
+            let named = named(&name, derived.columns, true);
+            let shown = Select {
+                with: vec![With {
+                    result: named.clone(),
+                    select: derived.select,
+                    step,
+                }],
+                tables: vec![reader(&named)],
+                ..Select::of_columns(columns_of(&named))
+            };
+            (named, Plan::Select(Arc::new(shown)))
+        };
+        tables = tables.and(name, reader(&named));
+        // What nobody reads only had to be checked.
+        if count > 0 || changes_rows(&cte.query) {
+            parts.push((named, plan));
+        }
+    }
+    let last = if changes_rows(&rest) {
+        plan_changing(&rest, &tables, params)?
+    } else if rest.locks.is_empty() {
+        let mut select = plan_query(&rest, &tables, params, &mut Vec::new(), Untyped::Gets(&[]))?;
+        select.show_names();
+        Plan::Select(Arc::new(select))
+    } else {
+        let what = "FOR UPDATE after a WITH that changes rows";
+        return Err(SqlError::unsupported(what));
+    };
+    Ok(Plan::WithChanges(Arc::new(WithChanges { parts, last })))
+}
+
+/// Resolves an INSERT, UPDATE or DELETE that the parser has taken for a query.
+pub(super) fn plan_changing(
+    query: &ast::Query,
+    tables: &Tables,
+    params: &mut Vec<Option<Type>>,
+) -> Result<Plan, SqlError> {
+    use ast::SetExpr::{Delete, Insert, Update};
+    let (Insert(change) | Update(change) | Delete(change)) = &*query.body else {
+        return Err(unsupported_clause(query));
+    };
+    if has_changes(query) {
+        let message = "WITH clause containing a data-modifying statement must be at the top level";
+        return Err(SqlError::new(code::UNSUPPORTED, message));
+    }
+    let mut blank = super::blank_query("SELECT 1");
+    blank.with.clone_from(&query.with);
+    blank.body.clone_from(&query.body);
+    if blank != *query {
+        return Err(unsupported_clause(query));
+    }
+    plan_write(change, query.with.as_ref(), tables, params)
+}
+
+fn named(name: &str, columns: Vec<Column>, has_rows: bool) -> Arc<Named> {
+    Arc::new(Named {
+        name: name.into(),
+        columns,
+        has_rows,
+    })
+}
+
+fn reader(named: &Arc<Named>) -> Relation {
+    Relation::With(Reader {
+        of: named.clone(),
+        rows: None,
+    })
+}
+
+fn columns_of(named: &Named) -> Vec<super::OutputColumn> {
+    let column = |c: &Column| super::OutputColumn {
+        name: c.name.clone(),
+        ty: c.ty,
+    };
+    named.columns.iter().map(column).collect()
+}
+
+impl Plan {
+    /// The same with the rows of the parts before it.
+    pub fn with_rows(&self, before: &[(Arc<Named>, Arc<Kept>)]) -> Self {
+        let fill = |select: &mut Select| {
+            for (named, rows) in before {
+                select.fill_with(named, rows);
+            }
+        };
+        let mut plan = self.clone();
+        match &mut plan {
+            Self::Select(select) => fill(Arc::make_mut(select)),
+            Self::Insert(insert) => fill(&mut Arc::make_mut(insert).query),
+            Self::Change(change) => fill(&mut Arc::make_mut(change).rows),
+            _ => {}
+        }
+        plan
+    }
+}

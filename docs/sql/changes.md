@@ -64,7 +64,64 @@ DELETE FROM accounts WHERE id = 2;
   explains it.
 - **A transaction can write 768 KiB,** which is several thousand rows. That counts the whole new row for an `UPDATE`, and the key for a `DELETE`.
   So change a big table in parts, such as `WHERE id BETWEEN 1 AND 10000`.
-- `UPDATE … FROM` and `DELETE … USING` don't exist yet. Use a subquery.
+
+## Changes with other tables
+
+```sql
+CREATE TABLE entries (id integer PRIMARY KEY, account_id integer NOT NULL, amount bigint NOT NULL);
+INSERT INTO entries VALUES (1, 3, 5), (2, 3, 10);
+
+UPDATE accounts SET balance = balance + e.total
+FROM (SELECT account_id, sum(amount) AS total FROM entries GROUP BY account_id) AS e
+WHERE e.account_id = accounts.id RETURNING accounts.id, balance, e.total;
+```
+
+```text
+ id | balance | total
+----+---------+-------
+  3 |      65 |    15
+```
+
+```sql
+DELETE FROM entries USING accounts WHERE accounts.id = entries.account_id AND accounts.balance > 60;
+```
+
+After `FROM` or `USING` there can be all that a query can have there: several tables, joins, subqueries, `VALUES` and functions such as `unnest`.
+
+- If several rows of the other tables fit one row, it changes once, with one of them. As in Postgres, nothing says which one.
+- The new values aren't worked out again at the `COMMIT`. If another transaction has changed the row by then, the `COMMIT` fails with the error
+  40001, and you [try again](../guides/transactions.md). Without `BEGIN`, the statement tries again by itself. What it has read in the other
+  tables isn't checked again.
+
+## Changes in WITH
+
+One statement can make several changes, and use what they return:
+
+```sql
+CREATE TABLE old_entries (id integer PRIMARY KEY, account_id integer, amount bigint);
+INSERT INTO entries VALUES (3, 1, 7), (4, 1, 8);
+
+WITH moved AS (DELETE FROM entries WHERE account_id = 1 RETURNING *)
+INSERT INTO old_entries SELECT * FROM moved RETURNING id, amount;
+```
+
+This finds a row, or makes it if it isn't there:
+
+```sql
+WITH new AS (INSERT INTO accounts (id, name) VALUES (9, 'Alice') ON CONFLICT (name) DO NOTHING RETURNING id)
+SELECT id FROM new UNION ALL SELECT id FROM accounts WHERE name = 'Alice';
+```
+
+```text
+ id
+----
+  1
+```
+
+- All parts are one transaction. They run in the order in which they are written, also those whose rows nobody reads.
+- Each part sees the tables as they were before the statement. Only the rows after `RETURNING` tell what another part has done.
+- If two parts want to change the same row, only the first one does. Don't rely on it, because Postgres doesn't say which one it will be.
+- `FOR UPDATE` can't follow such a `WITH`.
 
 ## Subqueries in changes
 

@@ -557,6 +557,7 @@ mod tests {
         };
         Arc::new(Table {
             is_new: false,
+            shows_time: false,
             number: TableNumber::new(1),
             version: 0,
             name: "t".into(),

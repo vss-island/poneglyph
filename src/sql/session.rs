@@ -39,9 +39,11 @@ use crate::record::{Key, TABLES_SHARD};
 use crate::types::{
     CommitReceipt, Error, Redefined, Reject, RowKey, Transaction, Version as TableVersion, Write,
 };
+use cascade::{Events, Gone};
 use deferred::Deferred;
 use new_tables::next_view;
 use unique::{not_unique, values_of};
+use with_changes::Parts;
 
 /// How long an UPDATE or DELETE without BEGIN tries again when others change the same rows.
 const MAX_RETRY: Duration = Duration::from_secs(10);
@@ -100,6 +102,8 @@ struct Open {
     deferred: Deferred,
     /// The new sequences whose last numbers the commit writes.
     used_sequences: Vec<TableNumber>,
+    /// While a statement with changes in its `WITH` runs.
+    parts: Option<Parts>,
 }
 
 #[derive(Clone)]
@@ -269,13 +273,9 @@ impl Prepared {
 
 fn columns_of(plan: &Plan) -> Option<Vec<OutputColumn>> {
     match plan {
-        Plan::Select(select) => Some(select.columns.clone()),
-        Plan::SelectForUpdate(select) => Some(select.columns.clone()),
-        Plan::Insert(insert) => Some(insert.returning.as_ref()?.columns.clone()),
-        Plan::Change(change) => Some(change.returning.as_ref()?.columns.clone()),
         Plan::Show { name, .. } => Some(show_columns(name)),
         Plan::Backup(_) => Some(backup_columns()),
-        _ => None,
+        plan => plan.columns(),
     }
 }
 
@@ -318,6 +318,7 @@ impl Open {
             holders: HashMap::new(),
             deferred: Deferred::default(),
             used_sequences: Vec::new(),
+            parts: None,
         }
     }
 
@@ -340,6 +341,7 @@ impl Open {
             holders: self.holders.clone(),
             deferred: self.deferred.clone(),
             used_sequences: self.used_sequences.clone(),
+            parts: None,
         }
     }
 
@@ -887,6 +889,7 @@ impl Session {
                 let known = change.knowing(|function| self.know(function));
                 self.change(known.as_ref().unwrap_or(change), params).await
             }
+            Plan::WithChanges(all) => self.run_with_changes(all, params).await,
         }
     }
 
@@ -905,12 +908,13 @@ impl Session {
         select: &Select,
         params: &[Value],
     ) -> Result<Vec<Vec<Value>>, SqlError> {
-        let own = self.transaction.as_ref().map(|open| &open.own);
+        let own = self.transaction.as_ref().map(Open::before);
         let nothing = self.nothing();
         let own = own.unwrap_or(&nothing);
         let now = self.now();
         let rows = select::run_on_runtime(&self.db, select, params, &now, own).await?;
         if let Some(open) = &mut self.transaction {
+            open.note_looks();
             let looked_at = open.own.take_looked_at();
             open.pin(looked_at);
             open.pin_kept();
@@ -965,7 +969,7 @@ impl Session {
             return Ok((rows, answers, memory));
         }
         self.check_all_readable(query)?;
-        let own = self.transaction.as_ref().map(|open| &open.own);
+        let own = self.transaction.as_ref().map(Open::before);
         let nothing = self.nothing();
         let own = own.unwrap_or(&nothing);
         let result = block_in_place(|| {
@@ -978,6 +982,7 @@ impl Session {
             Ok((rows, answers, memory))
         });
         if let Some(open) = &mut self.transaction {
+            open.note_looks();
             open.pin_kept();
         }
         result
@@ -985,18 +990,10 @@ impl Session {
 
     /// Whether the transaction can still read a table.
     fn check_readable(&self, table: &Table) -> Result<(), SqlError> {
-        self.check_not_altered(table)?;
-        let open = self.transaction.as_ref();
-        if open.is_none_or(|open| !open.written.contains(&table.number)) {
-            return Ok(());
+        match &self.transaction {
+            Some(open) => open.check_readable(table),
+            None => Ok(()),
         }
-        let what = format!("reading \"{}\" after writing to it", table.name);
-        Err(
-            SqlError::unsupported(format!("{what} in the same transaction")).hint(
-                "Which rows ON CONFLICT DO NOTHING skips is only known at COMMIT. Read before it, or \
-                 after COMMIT.",
-            ),
-        )
     }
 
     fn now(&self) -> Value {
@@ -1389,8 +1386,11 @@ impl Session {
         // With a savepoint, the checks need to know which rows are new. That can't be found out if an earlier
         // statement has left it to the commit.
         let open = self.transaction.as_ref();
+        // The same goes for a client that wants to know them now.
+        let must_look = insert.returning.is_some();
         let looks = open.is_some_and(|open| {
-            open.has_savepoints() && !open.written.contains(&insert.table.number)
+            (open.has_savepoints() || open.parts.is_some() || must_look)
+                && !open.written.contains(&insert.table.number)
         });
         let has_uniques = insert.table.uniques().next().is_some();
         let skips = match &insert.on_conflict {
@@ -1414,7 +1414,7 @@ impl Session {
         // yet which rows ON CONFLICT will skip, so theirs count too.
         let mut output = match &insert.returning {
             Some(returning) => {
-                let rows = rows.iter().map(|row| &row.values);
+                let rows = rows.iter().map(|row| (&[][..], &row.values[..]));
                 returned(returning, rows, params, &now, &answers)?
             }
             None => Vec::new(),
@@ -1459,7 +1459,7 @@ impl Session {
             open.sources.push(source);
         }
         if !changed.is_empty() {
-            block_in_place(|| open.check_now(&self.db, &insert.table, &changed))?;
+            block_in_place(|| open.check_changed(&self.db, &insert.table, changed))?;
         }
         let mut skipped = HashSet::new();
         if alone {
@@ -1507,13 +1507,21 @@ impl Session {
                         open.insert_or_update(&self.db, insert, &rows, (params, &now, &answers))?
                     }
                 };
-                if open.has_savepoints() {
-                    open.check_now(&self.db, &insert.table, &new)?;
-                }
                 let returning = insert.returning.as_ref();
-                let output = returning
-                    .map(|r| returned(r, new.iter().map(|(_, row)| row), params, &now, &answers));
-                Ok::<_, SqlError>((new.len(), output.transpose()?))
+                let output = returning.map(|r| {
+                    returned(
+                        r,
+                        new.iter().map(|(_, row)| (&[][..], &row[..])),
+                        params,
+                        &now,
+                        &answers,
+                    )
+                });
+                let result = (new.len(), output.transpose()?);
+                if open.has_savepoints() {
+                    open.check_changed(&self.db, &insert.table, new)?;
+                }
+                Ok::<_, SqlError>(result)
             });
             let result = match result {
                 Ok(result) if alone => self.commit().await.map(|_| result),
@@ -1593,11 +1601,17 @@ impl Session {
         let returning = change.returning.as_ref();
         // This waits for the shards, and there may be many rows.
         let (count, output) = block_in_place(|| {
-            let (found, answers) = change::find(&self.db, change, params, now, &open.own)?;
+            let (mut found, answers) = change::find(&self.db, change, params, now, open.before())?;
+            open.note_looks();
             open.pin_kept();
+            // As in Postgres, a statement changes a row only once.
+            found.retain(|row| !open.has_changed_since(&change.table.row_key(&row.old)));
             let count = found.len();
             let output = returning.map(|returning| {
-                let rows = found.iter().map(|row| row.new.as_ref().unwrap_or(&row.old));
+                let rows = found.iter().map(|row| {
+                    let own = row.new.as_ref().unwrap_or(&row.old);
+                    (row.others.as_slice(), own.as_slice())
+                });
                 returned(returning, rows, params, now, &answers)
             });
             let output = output.transpose()?;
@@ -1614,7 +1628,7 @@ impl Session {
                 false => Vec::new(),
             };
             open.change_rows(&self.db, &change.table, found, vec![step])?;
-            open.check_now(&self.db, &change.table, &changed)?;
+            open.check_changed(&self.db, &change.table, changed)?;
             Ok::<_, SqlError>((count, output))
         })?;
         if alone {
@@ -1775,7 +1789,7 @@ impl Session {
 /// Computes RETURNING for these rows.
 fn returned<'a>(
     returning: &Returning,
-    rows: impl Iterator<Item = &'a Vec<Value>>,
+    rows: impl Iterator<Item = (&'a [Value], &'a [Value])>,
     params: &[Value],
     now: &Value,
     answers: &Answers,
@@ -1785,8 +1799,12 @@ fn returned<'a>(
         e.fill(params, now);
         e.answer(answers);
     }
-    let rows = rows.map(|values| {
-        let row = exprs.iter().map(|e| e.eval(&|i| values[i].clone()));
+    let rows = rows.map(|(others, values)| {
+        let value = |i: usize| match i.checked_sub(others.len()) {
+            Some(i) => values[i].clone(),
+            None => others[i].clone(),
+        };
+        let row = exprs.iter().map(|e| e.eval(&value));
         row.collect()
     });
     rows.collect()
@@ -1991,6 +2009,21 @@ impl Open {
     }
 
     /// See [`Session::check_not_altered`].
+    /// Whether it can still read a table.
+    fn check_readable(&self, table: &Table) -> Result<(), SqlError> {
+        self.check_not_altered(table)?;
+        if !self.written.contains(&table.number) {
+            return Ok(());
+        }
+        let what = format!("reading \"{}\" after writing to it", table.name);
+        Err(
+            SqlError::unsupported(format!("{what} in the same transaction")).hint(
+                "Which rows ON CONFLICT DO NOTHING skips is only known at COMMIT. Read before it, or \
+                 after COMMIT.",
+            ),
+        )
+    }
+
     fn check_not_altered(&self, table: &Table) -> Result<(), SqlError> {
         if !self.own.has_altered(table) {
             return Ok(());
@@ -2184,6 +2217,7 @@ impl Open {
         db: &Database,
         table: &Arc<Table>,
         mut deleted: Vec<(RowKey, Vec<Value>)>,
+        events: Events,
     ) -> Result<(), SqlError> {
         // Another row can have moved there.
         deleted.retain(|(key, _)| self.own.get(key).is_some_and(|own| own.value.is_none()));
@@ -2238,7 +2272,11 @@ impl Open {
                 let columns = (referrer, &*reference.columns);
                 let found = select::find_referrer(db, columns, (table, &keys), own)?;
                 if let Some(key) = found {
-                    return Err(still_referred(table, key, (&name, &constraint)));
+                    return Err(match events.are_followed(reference) {
+                        // Somebody else has just made it.
+                        true => row_changed(&describe_referred(table, key)),
+                        false => still_referred(table, key, (&name, &constraint)),
+                    });
                 }
             }
             // The search has seen its own version of these rows instead of the one that is there now. That can
@@ -2301,6 +2339,11 @@ impl Open {
                 _ => None,
             };
             if let Some(key) = key_of(&old) {
+                if self.has_changed_since(&table.row_key(&old)) {
+                    let message = "ON CONFLICT DO UPDATE command cannot affect row a second time";
+                    return Err(SqlError::new(code::CARDINALITY, message)
+                        .hint("Another part of the statement has changed the row."));
+                }
                 old_rows.insert(key, (old, posted_at));
             }
         }
@@ -2366,6 +2409,7 @@ impl Open {
                         step: steps.len(),
                         // The row that this one refers to matters only if there really is none.
                         otherwise: is_free.then(|| row.stored.clone()),
+                        others: Vec::new(),
                     });
                     steps.push(step);
                 }
@@ -2441,6 +2485,7 @@ impl Open {
         // The entries of a UNIQUE constraint need the old values, and savepoints need checks at once.
         if change.set.is_none()
             || change.returning.is_some()
+            || change.is_joined()
             || !(select.subqueries.is_empty() && select.with.is_empty())
             || table.is_new
             || table.uniques().next().is_some()
@@ -2510,6 +2555,17 @@ impl Open {
         found: Vec<Found>,
         steps: Vec<Option<Step>>,
     ) -> Result<(), SqlError> {
+        let gone = self.write_changes(table, found, steps)?;
+        self.follow(db, gone)
+    }
+
+    /// The same without looking for rows that refer to these.
+    fn write_changes(
+        &mut self,
+        table: &Arc<Table>,
+        found: Vec<Found>,
+        steps: Vec<Option<Step>>,
+    ) -> Result<Gone, SqlError> {
         // A row that it has left alone could need the change by the time of the commit.
         let mut looked_at = self.own.take_looked_at();
         let mut number = self.next_step();
@@ -2520,12 +2576,14 @@ impl Open {
         });
         let steps: Vec<_> = steps.collect();
         let (mut moved, mut deleted) = (Vec::new(), Vec::new());
+        let (mut keys, mut moved_keys) = (Vec::new(), Vec::new());
         for Found {
             old,
             new,
             posted_at,
             step,
             otherwise,
+            ..
         } in found
         {
             let key = table.row_key(&old);
@@ -2540,8 +2598,12 @@ impl Open {
                 new => (None, new),
             };
             if value.is_none() {
-                let values = table.key.iter().map(|index| old[*index].clone());
-                deleted.push((key.clone(), values.collect()));
+                let values = values_of(&table.key, &old);
+                match &new {
+                    Some(new) => moved_keys.push((values.clone(), values_of(&table.key, new))),
+                    None => deleted.push(values.clone()),
+                }
+                keys.push((key.clone(), values));
             }
             let mut source = Source::Row(table.clone(), old.into());
             if let (Some((_, step, number)), Some(work)) = (step, work) {
@@ -2570,7 +2632,12 @@ impl Open {
             let (key, value) = (table.row_key(&new), encode_row(&new));
             self.insert_row(key, value, Source::Row(table.clone(), new.into()))?;
         }
-        self.check_deleted(db, table, deleted)
+        Ok(Gone {
+            table: table.clone(),
+            keys,
+            deleted,
+            moved: moved_keys,
+        })
     }
 
     /// Adds a row that must not exist yet.
@@ -2732,16 +2799,20 @@ fn still_referred(
     key: Vec<Value>,
     (referrer, constraint): (&str, &str),
 ) -> SqlError {
+    let message = format!(
+        "update or delete on table \"{}\" violates foreign key constraint \"{constraint}\" on table \"{referrer}\", which refers to {}",
+        table.name,
+        describe_referred(table, key)
+    );
+    SqlError::new(code::REFERENCE, message)
+}
+
+fn describe_referred(table: &Table, key: Vec<Value>) -> String {
     let mut row = vec![Value::Null; table.columns.len()];
     for (index, value) in table.key.iter().zip(key) {
         row[*index] = value;
     }
-    let message = format!(
-        "update or delete on table \"{}\" violates foreign key constraint \"{constraint}\" on table \"{referrer}\", which refers to {}",
-        table.name,
-        insert::describe_key(table, &row)
-    );
-    SqlError::new(code::REFERENCE, message)
+    insert::describe_key(table, &row)
 }
 
 /// Whether a statement without BEGIN runs again after this error.
@@ -2816,9 +2887,11 @@ fn failed_transaction() -> SqlError {
     SqlError::new(code::FAILED_TRANSACTION, message)
 }
 
+mod cascade;
 mod deferred;
 mod new_tables;
 mod unique;
+mod with_changes;
 
 #[cfg(test)]
 mod tests;

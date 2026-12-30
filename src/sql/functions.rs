@@ -14,8 +14,10 @@ use serde::{Deserialize, Serialize};
 use super::error::{SqlError, code};
 use super::expr::{check_text_len, divide};
 use super::float::Double;
+use super::format::{Number, format_number, format_time};
 use super::interval::{self, Interval};
 use super::json::Json;
+use super::pattern;
 use super::value::{MAX_SCALE, MICROS_PER_DAY, Type, Value, check_numeric, date, out_of_range};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +57,26 @@ pub(crate) enum Pure {
     ShortHex,
     Hex,
     Md5,
+    /// `to_char`
+    Format,
+    /// The same for a bigint.
+    FormatLong,
+    // With regular expressions
+    RegexReplace,
+    /// `regexp_match`: the groups of the first match.
+    RegexMatch,
+    /// Those of all matches, for `regexp_matches`, which returns a row for each.
+    RegexMatches,
+    RegexSplit,
+    /// The same for `regexp_split_to_table`.
+    RegexSplitRows,
+    RegexCount,
+    RegexInstr,
+    RegexLike,
+    /// `regexp_substr`
+    RegexSubstring,
+    /// `substring('abc' FROM 'b.')`
+    RegexSubstringOf,
     // Of times
     /// `extract`, which gives a numeric.
     Extract,
@@ -121,7 +143,7 @@ pub(super) type Signature = (&'static str, &'static [Type], Type, Pure);
 pub(super) const SIGNATURES: &[Signature] = {
     use Pure::*;
     const TEXTS: Type = Type::TEXTS;
-    use Type::{Bool, Bytea, Date, Double, Int4, Int8, Interval, Json, Jsonb, Numeric, Text, Time, Timestamp, Timestamptz};
+    use Type::{Bool, Bytea, Date, Double, Int4, Int8, Interval, Json, Jsonb, Numeric, Real, Text, Time, Timestamp, Timestamptz};
     &[
         ("round", &[Double], Double, Round),
         ("round", &[Numeric], Numeric, Round),
@@ -154,6 +176,7 @@ pub(super) const SIGNATURES: &[Signature] = {
         ("pi", &[], Double, Pi),
         ("substr", &[Text, Int4], Text, Substring),
         ("substr", &[Text, Int4, Int4], Text, Substring),
+        ("substring", &[Text, Text], Text, RegexSubstringOf),
         ("substring", &[Text, Int4], Text, Substring),
         ("substring", &[Text, Int4, Int4], Text, Substring),
         ("left", &[Text, Int4], Text, Left),
@@ -183,6 +206,42 @@ pub(super) const SIGNATURES: &[Signature] = {
         ("to_hex", &[Int8], Text, Hex),
         ("md5", &[Text], Text, Md5),
         ("md5", &[Bytea], Text, Md5),
+        ("to_char", &[Int4, Text], Text, Format),
+        ("to_char", &[Int8, Text], Text, FormatLong),
+        ("to_char", &[Numeric, Text], Text, Format),
+        ("to_char", &[Real, Text], Text, Format),
+        ("to_char", &[Double, Text], Text, Format),
+        ("to_char", &[Timestamptz, Text], Text, Format),
+        ("to_char", &[Timestamp, Text], Text, Format),
+        ("to_char", &[Date, Text], Text, Format),
+        ("to_char", &[Time, Text], Text, Format),
+        ("to_char", &[Interval, Text], Text, Format),
+        // Texts come before numbers here, because Postgres takes a text such as 'g' for one.
+        ("regexp_replace", &[Text, Text, Text], Text, RegexReplace),
+        ("regexp_replace", &[Text, Text, Text, Text], Text, RegexReplace),
+        ("regexp_replace", &[Text, Text, Text, Int4], Text, RegexReplace),
+        ("regexp_replace", &[Text, Text, Text, Int4, Int4], Text, RegexReplace),
+        ("regexp_replace", &[Text, Text, Text, Int4, Int4, Text], Text, RegexReplace),
+        ("regexp_match", &[Text, Text], TEXTS, RegexMatch),
+        ("regexp_match", &[Text, Text, Text], TEXTS, RegexMatch),
+        ("regexp_split_to_array", &[Text, Text], TEXTS, RegexSplit),
+        ("regexp_split_to_array", &[Text, Text, Text], TEXTS, RegexSplit),
+        ("regexp_count", &[Text, Text], Int4, RegexCount),
+        ("regexp_count", &[Text, Text, Int4], Int4, RegexCount),
+        ("regexp_count", &[Text, Text, Int4, Text], Int4, RegexCount),
+        ("regexp_instr", &[Text, Text], Int4, RegexInstr),
+        ("regexp_instr", &[Text, Text, Int4], Int4, RegexInstr),
+        ("regexp_instr", &[Text, Text, Int4, Int4], Int4, RegexInstr),
+        ("regexp_instr", &[Text, Text, Int4, Int4, Int4], Int4, RegexInstr),
+        ("regexp_instr", &[Text, Text, Int4, Int4, Int4, Text], Int4, RegexInstr),
+        ("regexp_instr", &[Text, Text, Int4, Int4, Int4, Text, Int4], Int4, RegexInstr),
+        ("regexp_like", &[Text, Text], Bool, RegexLike),
+        ("regexp_like", &[Text, Text, Text], Bool, RegexLike),
+        ("regexp_substr", &[Text, Text], Text, RegexSubstring),
+        ("regexp_substr", &[Text, Text, Int4], Text, RegexSubstring),
+        ("regexp_substr", &[Text, Text, Int4, Int4], Text, RegexSubstring),
+        ("regexp_substr", &[Text, Text, Int4, Int4, Text], Text, RegexSubstring),
+        ("regexp_substr", &[Text, Text, Int4, Int4, Text, Int4], Text, RegexSubstring),
         ("extract", &[Text, Timestamptz], Numeric, Extract),
         ("extract", &[Text, Timestamp], Numeric, Extract),
         ("extract", &[Text, Date], Numeric, Extract),
@@ -327,6 +386,30 @@ impl Pure {
                 | Self::JsonMemberTexts,
                 [of, rest @ ..],
             ) => self.of_json(of, rest),
+            (Self::Format, [of, Text(pattern)]) => {
+                let number = match of {
+                    Int(n) => Number::Int4(*n),
+                    Value::Numeric(n) => Number::Numeric(n),
+                    Value::Real(n) => Number::Real(n.0.into()),
+                    Value::Double(n) => Number::Double(n.0),
+                    of => return format_time(of, pattern),
+                };
+                format_number(number, pattern)
+            }
+            (Self::FormatLong, [Int(n), Text(pattern)]) => format_number(Number::Int8(*n), pattern),
+            (
+                Self::RegexReplace
+                | Self::RegexMatch
+                | Self::RegexMatches
+                | Self::RegexSplit
+                | Self::RegexSplitRows
+                | Self::RegexCount
+                | Self::RegexInstr
+                | Self::RegexLike
+                | Self::RegexSubstring
+                | Self::RegexSubstringOf,
+                args,
+            ) => pattern::call(self, args),
             (Self::Add, [Value::Interval(a), Value::Interval(b)]) => {
                 a.plus(*b).map(Value::Interval)
             }

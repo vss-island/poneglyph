@@ -62,10 +62,13 @@ impl<S: Deref<Target = Select>> Part<S> {
         stored: &[u8],
         posted_at: Option<Time>,
     ) -> Result<Progress, SqlError> {
-        let row = table.decode_row(stored).ok_or_else(|| {
+        let mut row = table.decode_row(stored).ok_or_else(|| {
             let message = format!("a stored row of \"{}\" can't be read", table.name);
             SqlError::new(code::CORRUPT, message)
         })?;
+        if table.shows_time {
+            row.pop();
+        }
         self.add(&|i| match row.get(i) {
             Some(value) => value.clone(),
             None => posted_at.map_or(Value::Null, |at| Value::Int(at.get() as i64)),

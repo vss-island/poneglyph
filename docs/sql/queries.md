@@ -100,7 +100,7 @@ SELECT name, total FROM totals JOIN accounts ON id = account WHERE total > 100;
   and its rows are kept in memory. With `MATERIALIZED` that is always so. `NOT MATERIALIZED` changes nothing.
 - A query that is kept, or that stands in `FROM`, runs as a whole. So a division by zero in one of its rows can also fail a statement that
   wouldn't need that row, for example because of its `LIMIT`. Postgres may stop before that.
-- `INSERT`, `UPDATE` and `DELETE` can't stand in the parentheses.
+- `INSERT`, `UPDATE` and `DELETE` can stand in the parentheses too, see [Changes in WITH](changes.md#changes-in-with).
 
 ### WITH RECURSIVE
 

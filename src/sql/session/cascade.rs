@@ -1,0 +1,224 @@
+//! What foreign keys with `ON DELETE CASCADE` and the like do to the rows that refer to a row that goes away.
+
+use super::*;
+use crate::shard::MAX_TRANSACTION;
+use crate::sql::catalog::Action;
+use crate::sql::expr::CompareOp;
+use crate::sql::plan::Change;
+use crate::sql::plan::default_value;
+use crate::sql::select::subquery::ValueSet;
+use std::collections::VecDeque;
+
+/// With more keys of several columns than this, they are looked up in several steps.
+const MAX_COMPARED: usize = if cfg!(test) { 2 } else { 100 };
+
+/// The old and the new key of a row.
+type Move = (Vec<Value>, Vec<Value>);
+
+/// The keys of a table that a statement has given up.
+pub(super) struct Gone {
+    pub table: Arc<Table>,
+    /// All of them, with their values.
+    pub keys: Vec<(RowKey, Vec<Value>)>,
+    /// The same without those of rows that have another key now.
+    pub deleted: Vec<Vec<Value>>,
+    /// Those of the others.
+    pub moved: Vec<Move>,
+}
+
+/// The keys of one table that are gone after all actions.
+struct AllGone {
+    table: Arc<Table>,
+    keys: Vec<(RowKey, Vec<Value>)>,
+    events: Events,
+}
+
+/// What has happened to rows that others may refer to.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Events {
+    pub has_deleted: bool,
+    pub has_moved: bool,
+}
+
+impl Events {
+    pub const ANY: Self = Self {
+        has_deleted: true,
+        has_moved: true,
+    };
+
+    /// Whether no row can refer to these any more after what the foreign key does about it.
+    pub fn are_followed(self, reference: &Reference) -> bool {
+        let is_followed = |action| matches!(action, Action::Cascade | Action::SetNull);
+        (!self.has_deleted || is_followed(reference.on_delete))
+            && (!self.has_moved || is_followed(reference.on_update))
+    }
+}
+
+impl Open {
+    /// Changes the rows that refer to rows that are gone, as their foreign keys say, and those that refer to these.
+    /// Then nothing may refer to any of them any more.
+    pub(super) fn follow(&mut self, db: &Database, gone: Gone) -> Result<(), SqlError> {
+        if let Some(parts) = &mut self.parts {
+            parts.gone.push(gone);
+            return Ok(());
+        }
+        let mut all = BTreeMap::<_, AllGone>::new();
+        let mut next = VecDeque::from([gone]);
+        while let Some(gone) = next.pop_front() {
+            if self.writes.len() > MAX_TRANSACTION {
+                return Err(ledger_error(Reject::TransactionTooLarge.into()));
+            }
+            self.act(db, &gone, &mut next)?;
+            let of_table = all.entry(gone.table.number).or_insert_with(|| AllGone {
+                table: gone.table.clone(),
+                keys: Vec::new(),
+                events: Events::default(),
+            });
+            of_table.keys.extend(gone.keys);
+            of_table.events.has_deleted |= !gone.deleted.is_empty();
+            of_table.events.has_moved |= !gone.moved.is_empty();
+        }
+        for gone in all.into_values() {
+            self.check_deleted(db, &gone.table, gone.keys, gone.events)?;
+        }
+        Ok(())
+    }
+
+    /// Does what the foreign keys to one table say, and adds what is gone because of that to `next`.
+    fn act(
+        &mut self,
+        db: &Database,
+        gone: &Gone,
+        next: &mut VecDeque<Gone>,
+    ) -> Result<(), SqlError> {
+        let has_action = |r: &Reference| r.on_delete.changes_rows() || r.on_update.changes_rows();
+        let catalog = self.own.catalog(db).clone();
+        let table = &gone.table;
+        if !catalog.referrers(&table.name).any(|(_, r)| has_action(r)) {
+            return Ok(());
+        }
+        let moved: Vec<_> = gone.moved.iter().map(|(old, _)| old.clone()).collect();
+        for (action, keys) in [
+            (
+                Reference::on_delete as fn(&Reference) -> Action,
+                &gone.deleted,
+            ),
+            (Reference::on_update, &moved),
+        ] {
+            if keys.is_empty() {
+                continue;
+            }
+            // These don't wait for the others.
+            for (referrer, reference) in catalog.referrers(&table.name) {
+                if action(reference) == Action::Restrict {
+                    let columns = (referrer, &*reference.columns);
+                    let found = select::find_referrer(db, columns, (table, keys), &self.own)?;
+                    self.forget_looked_at();
+                    if let Some(key) = found {
+                        let names = (&*referrer.name, &*reference.name);
+                        return Err(still_referred(table, key, names));
+                    }
+                }
+            }
+            for (referrer, reference) in catalog.referrers(&table.name) {
+                let action = action(reference);
+                if !action.changes_rows() {
+                    continue;
+                }
+                self.check_readable(referrer)?;
+                let is_deletion = std::ptr::eq(keys, &gone.deleted);
+                let step = match *reference.columns {
+                    [_] => keys.len(),
+                    _ => MAX_COMPARED,
+                };
+                for keys in keys.chunks(step) {
+                    let mut found = self.referring_rows(db, referrer, reference, keys)?;
+                    if found.is_empty() {
+                        self.forget_looked_at();
+                        continue;
+                    }
+                    if !(is_deletion && action == Action::Cascade) {
+                        let new_keys = &gone.moved;
+                        self.set_references(
+                            &mut found,
+                            (referrer, reference),
+                            action,
+                            (table, new_keys),
+                        )?;
+                    }
+                    next.push_back(self.write_changes(referrer, found, vec![None])?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// What nobody will change because of what it was. The search at the end looks again.
+    fn forget_looked_at(&mut self) {
+        let looked_at = self.own.take_looked_at();
+        self.pin(looked_at);
+    }
+
+    /// The rows that refer to one of these keys.
+    fn referring_rows(
+        &mut self,
+        db: &Database,
+        table: &Arc<Table>,
+        reference: &Reference,
+        keys: &[Vec<Value>],
+    ) -> Result<Vec<Found>, SqlError> {
+        let column = |index: &usize| Box::new(Expr::Column(*index));
+        let filter = match &*reference.columns {
+            [index] => {
+                let values: ValueSet = keys.iter().map(|key| key[0].clone()).collect();
+                Some(Expr::InSet(column(index), Arc::new(values)))
+            }
+            columns => {
+                let conditions = keys.iter().filter_map(|key| {
+                    let equal = columns.iter().zip(key).map(|(index, value)| {
+                        let value = Box::new(Expr::Const(value.clone()));
+                        Expr::Compare(CompareOp::Equal, column(index), value)
+                    });
+                    equal.reduce(|a, b| Expr::And(Box::new(a), Box::new(b)))
+                });
+                conditions.reduce(|a, b| Expr::Or(Box::new(a), Box::new(b)))
+            }
+        };
+        let change = Change::deletion(table, filter);
+        let (found, _) = change::find(db, &change, &[], &self.started_at, &self.own)?;
+        Ok(found)
+    }
+
+    /// Gives rows that refer to a key that is gone another one, or none.
+    fn set_references(
+        &self,
+        found: &mut [Found],
+        (table, reference): (&Arc<Table>, &Reference),
+        action: Action,
+        (other, new_keys): (&Table, &[Move]),
+    ) -> Result<(), SqlError> {
+        let new_keys = new_keys
+            .iter()
+            .map(|(old, new)| (other.key_of(old.iter()), new));
+        let new_keys: HashMap<_, _> = new_keys.collect();
+        for row in found {
+            let mut new = row.old.clone();
+            let old_key = other.key_of(reference.columns.iter().map(|index| &row.old[*index]));
+            for (position, index) in reference.columns.iter().enumerate() {
+                let value = match action {
+                    Action::Cascade => new_keys[&old_key][position].clone(),
+                    Action::SetDefault => {
+                        let mut value = default_value(table, *index);
+                        value.fill(&[], &self.started_at);
+                        value.eval(&|_| unreachable!("a default has no columns"))?
+                    }
+                    _ => Value::Null,
+                };
+                new[*index] = table.check(*index, value)?;
+            }
+            table.check_row(&new)?;
+            row.new = Some(new);
+        }
+        Ok(())
+    }
+}

@@ -37,7 +37,7 @@ impl From {
         binder: &mut Binder,
     ) -> Result<(Joined, NamedTable, Option<Arc<Computed>>), SqlError> {
         let mut lateral = None;
-        let (table, name) = match relation {
+        let named = match relation {
             _ if let Some((computed, name, needs_rows)) =
                 plan_function(relation, before, binder)? =>
             {
@@ -53,6 +53,14 @@ impl From {
             }
             _ => plan_table(relation, known)?,
         };
+        let (joined, named) = self.add_table(named)?;
+        Ok((joined, named, lateral))
+    }
+
+    fn add_table(
+        &mut self,
+        (table, name): (Relation, String),
+    ) -> Result<(Joined, NamedTable), SqlError> {
         if self.names.contains(&name) {
             let message = format!("table name \"{name}\" specified more than once");
             return Err(SqlError::new(code::DUPLICATE_ALIAS, message));
@@ -69,7 +77,7 @@ impl From {
         };
         self.columns += table.columns().len();
         self.tables.push(table);
-        Ok((Joined::Table(self.tables.len() - 1), named, lateral))
+        Ok((Joined::Table(self.tables.len() - 1), named))
     }
 }
 
@@ -80,6 +88,44 @@ pub(super) fn plan_from(
     binder: &mut Binder,
 ) -> Result<(Vec<Relation>, Option<Joined>), SqlError> {
     let mut from = From::default();
+    let all = plan_items(list, &mut from, known, binder)?;
+    Ok((from.tables, all))
+}
+
+/// The same for the other tables of an UPDATE or DELETE. The changed one comes last, but its names come first. Also returns
+/// how many columns are before those of the changed table.
+pub(super) fn plan_from_and(
+    list: &[ast::TableWithJoins],
+    changed: (Relation, String),
+    known: &Tables,
+    binder: &mut Binder,
+) -> Result<(Vec<Relation>, Joined, usize), SqlError> {
+    let mut from = From::default();
+    let others = plan_items(list, &mut from, known, binder)?;
+    let first = from.columns;
+    let (changed, named) = from.add_table(changed)?;
+    let mut items = std::mem::take(&mut binder.scope).items;
+    items.insert(
+        0,
+        Item {
+            tables: vec![named],
+            merged: Vec::new(),
+        },
+    );
+    binder.scope = Scope::new(items);
+    let joined = match others {
+        None => changed,
+        Some(others) => both(others, changed),
+    };
+    Ok((from.tables, joined, first))
+}
+
+fn plan_items(
+    list: &[ast::TableWithJoins],
+    from: &mut From,
+    known: &Tables,
+    binder: &mut Binder,
+) -> Result<Option<Joined>, SqlError> {
     let mut items = Vec::new();
     let mut all: Option<Joined> = None;
     for item in list {
@@ -89,7 +135,7 @@ pub(super) fn plan_from(
         let mut has_others = lateral.is_some();
         if let Some(function) = lateral {
             let lateral = Lateral::new(function, all.take(), JoinKind::Inner)?;
-            joined = lateral.join(None, &mut from, binder)?;
+            joined = lateral.join(None, from, binder)?;
         }
         let mut names = Item {
             tables: vec![table],
@@ -115,7 +161,7 @@ pub(super) fn plan_from(
                 };
                 has_others |= !items.is_empty();
                 let lateral = Lateral::new(function, Some(left), kind)?;
-                joined = lateral.join(on, &mut from, binder)?;
+                joined = lateral.join(on, from, binder)?;
                 has_dependent = false;
                 continue;
             }
@@ -142,7 +188,7 @@ pub(super) fn plan_from(
         });
     }
     binder.scope = Scope::new(items);
-    Ok((from.tables, all))
+    Ok(all)
 }
 
 fn both(left: Joined, right: Joined) -> Joined {
