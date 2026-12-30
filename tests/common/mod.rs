@@ -13,6 +13,7 @@ use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 use poneglyph::{Database, Uuid};
@@ -461,14 +462,31 @@ pub fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Leaves out the zeros at the end, which only read as zeros then. Most of a journal's 4 MiB are such zeros, and the tests
-/// copy and sync it more than a thousand times.
+/// Leaves out the blocks of zeros at the end, which only read as zeros then. Most of a journal's 4 MiB are such zeros, and
+/// the tests copy and sync it more than a thousand times.
 fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
     let bytes = fs::read(from)?;
-    let used = bytes.iter().rposition(|b| *b != 0).map_or(0, |at| at + 1);
+    let blocks = bytes.rchunks(4096);
+    let zeros = blocks.take_while(|block| **block == [0; 4096][..block.len()]);
+    let used = bytes.len() - zeros.map(<[u8]>::len).sum::<usize>();
     let mut file = fs::File::create(to)?;
     file.write_all(&bytes[..used])?;
     file.set_len(bytes.len() as u64)
+}
+
+/// Tries all cases, as many at once as there are processors.
+pub fn for_all<T: Sync>(cases: &[T], check: impl Fn(&T) + Sync) {
+    let next = AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                while let Some(case) = cases.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    check(case);
+                }
+            });
+        }
+    });
 }
 
 /// Every file with its size and the time of its last change. Files that vanish are left out.
