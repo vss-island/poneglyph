@@ -84,8 +84,9 @@ inputs, in other setups and with things going wrong, such as power cuts, failing
 
 ## Work on it
 
-`cargo test` runs most tests, and [docs/testing.md](docs/testing.md) describes all of them. Whoever changes what users see also changes
-the pages in `docs/`. Their SQL examples are tests too: `cargo test --test docs` runs them and compares the answers.
+`cargo test` runs most tests, `tests/long.sh` runs those that take long, and [docs/testing.md](docs/testing.md) describes
+all of them. Whoever changes what users see also changes the pages in `docs/`. Their SQL examples are tests too:
+`cargo test --test docs` runs them and compares the answers.
 
 `mdbook serve --open` shows the documentation as a website, with [mdBook](https://rust-lang.github.io/mdBook/) 0.5.4
 from `cargo install --locked mdbook@0.5.4`. Every change on `main` publishes it at
