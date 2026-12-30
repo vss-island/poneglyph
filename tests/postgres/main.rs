@@ -134,6 +134,11 @@ fn is_data_error(answer: &Answer) -> bool {
     answer.as_ref().is_err_and(|code| code.starts_with("22"))
 }
 
+/// A few of the random statements have more than 100 queries in them, which is too many for Poneglyph.
+fn is_too_long(sql: &str, answer: &Answer) -> bool {
+    *answer == Err("54001".into()) && sql.matches("SELECT").count() > 100
+}
+
 /// Runs the same random statements on both, and collects what differs.
 async fn compare_random(nonsense: bool, seeds: u64, queries: usize) {
     let server = Server::start(3);
@@ -170,6 +175,10 @@ async fn compare_random(nonsense: bool, seeds: u64, queries: usize) {
                 // Either one may skip or reorder the part that fails.
                 _ if query.can_fail && (is_data_error(&want) || is_data_error(&got)) => {
                     one_failed += 1;
+                    continue;
+                }
+                _ if is_too_long(&query.sql, &got) => {
+                    refused += usize::from(want.is_ok());
                     continue;
                 }
                 // Refusing what Postgres allows is safe, and `matrix.rs` covers the ordinary cases.
@@ -253,7 +262,8 @@ async fn random_changes_have_the_results_of_postgres() {
                 // Poneglyph may only find at COMMIT that a key is taken, and it doesn't mind if two
                 // rows of one statement swap their keys.
                 let is_taken = |answer: &Answer| *answer == Err("23505".into());
-                let excused = query.can_fail && (is_data_error(&want) || is_data_error(&got));
+                let excused = is_too_long(sql, &got)
+                    || query.can_fail && (is_data_error(&want) || is_data_error(&got));
                 assert!(
                     want == got || excused || is_taken(&want),
                     "{want:?} {got:?}"

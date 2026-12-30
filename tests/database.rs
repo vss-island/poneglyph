@@ -118,6 +118,32 @@ async fn a_connection_works_on_any_thread() {
     assert_eq!(rows, [[Value::Int(401)]]);
 }
 
+/// The conditions of `CHECK` are parsed again whenever a database is opened. Whoever opens it may have little stack
+/// space, and the server's main thread has 8 MiB.
+#[test]
+fn a_database_with_deep_checks_opens_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = create(dir.path(), 2);
+    let mut client = database.connect().unwrap();
+    let parentheses = format!("{}n{}", "(".repeat(280), ")".repeat(280));
+    let casts = format!("n{}", "::int".repeat(980));
+    let table = format!(
+        "CREATE TABLE t (n int PRIMARY KEY, CHECK ({parentheses} > 0), CHECK ({casts} < 9))"
+    );
+    client.run(&table).unwrap();
+    drop((client, database));
+
+    let path = dir.path().to_path_buf();
+    let small = thread::Builder::new().stack_size(256 << 10);
+    let database = small.spawn(move || open(&path)).unwrap().join().unwrap();
+    let mut client = database.connect().unwrap();
+    client.run("INSERT INTO t VALUES (1)").unwrap();
+    for n in [0, 9] {
+        let insert = format!("INSERT INTO t VALUES ({n})");
+        assert_eq!(code(client.run(&insert)), "23514");
+    }
+}
+
 #[test]
 fn payments_survive_reopening() {
     let dir = tempfile::tempdir().unwrap();
