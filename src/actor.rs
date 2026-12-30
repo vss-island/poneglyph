@@ -450,27 +450,30 @@ impl Places {
         }
     }
 
-    /// Looks at some shards at the same moment, without waiting for anything. Returns nothing if one of them isn't on
-    /// this node, is busy, or has something to wait for. Then they have to be [asked](Self::ask).
+    /// Looks at some shards at the same moment, without waiting for anything. If that isn't possible, they have to be
+    /// [asked](Self::ask).
     ///
     /// None of them can do anything until `read` returns.
     pub fn look<R>(
         &self,
-        shards: impl IntoIterator<Item = (ShardId, Scope)>,
+        shards: &[(ShardId, Scope)],
         read: impl FnOnce(&[&State]) -> R,
-    ) -> Option<R> {
+    ) -> Result<R, CantLook> {
         let places = self.read();
-        let mut views = Vec::new();
-        for (shard, scope) in shards {
+        let glass = |shard: &ShardId| {
             let place = places.get(usize::from(shard.0))?;
-            if !place.is_running || !matches!(place.at, At::Here(_)) {
-                return None;
-            }
-            views.push((place.glass.as_ref()?.look()?, scope));
-        }
-        let states = views.iter().map(|(view, scope)| view.settled(scope));
-        let states: Vec<_> = states.collect::<Option<_>>()?;
-        Some(read(&states))
+            let is_here = place.is_running && matches!(place.at, At::Here(_));
+            place.glass.as_ref().filter(|_| is_here)
+        };
+        // First of all, because it's no use to try again if one of them can't be looked at.
+        let glasses = shards.iter().map(|(shard, _)| glass(shard));
+        let glasses: Vec<_> = glasses.collect::<Option<_>>().ok_or(CantLook::Ever)?;
+        let views = glasses.into_iter().map(|glass| glass.look());
+        let views: Vec<_> = views.collect::<Option<_>>().ok_or(CantLook::Now)?;
+        let states = views.iter().zip(shards);
+        let states = states.map(|(view, (_, scope))| view.settled(scope));
+        let states: Vec<_> = states.collect::<Option<_>>().ok_or(CantLook::Now)?;
+        Ok(read(&states))
     }
 
     /// Asks a shard for its clock. If it has stopped, `tell` is dropped.
@@ -618,6 +621,15 @@ fn respond_to<Q: Ask>(
         });
         responder.respond(Response::Read(answer));
     })
+}
+
+/// Why [`Places::look`] hasn't looked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CantLook {
+    /// One of the shards is busy, or holds something that the read has to wait for.
+    Now,
+    /// One of them has stopped, is on another node, or has copies there.
+    Ever,
 }
 
 /// A shard that its actor shares with short reads.
@@ -1136,7 +1148,7 @@ mod tests {
                 let row = state.row_with_key(ROWS, &row_key(0, 5).key, Time::MAX);
                 row.unwrap().is_some()
             };
-            places.look(shards.iter().cloned(), |states| {
+            places.look(shards, |states| {
                 let before: Vec<_> = states.iter().map(has).collect();
                 let (channel, reply) = oneshot::channel();
                 let change = all_of([insert(0, 5, 1), insert(1, 5, 2)]);
@@ -1151,7 +1163,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
                 look(&scopes)
             });
-            looks.find_map(|found| found).expect("they rest some time")
+            looks.find_map(Result::ok).expect("they rest some time")
         };
         let (before, reply) = patiently();
         assert_eq!(before, [false, false]);
@@ -1167,7 +1179,9 @@ mod tests {
             assert_eq!(commit(transaction(n, 1)), Some(Err(reject)));
         }
         assert!(read(1, all()).is_none());
-        assert!(look(&scopes[1..]).is_none() && look(&scopes).is_none());
+        for scopes in [&scopes[1..], &scopes] {
+            assert_eq!(look(scopes).err(), Some(CantLook::Ever));
+        }
         assert_eq!(
             places.failure(ShardId(1)).unwrap(),
             "I/O error: disk failed"

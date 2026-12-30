@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 
-use crate::actor::{ActorSystem, Places, ReplyTo};
+use crate::actor::{ActorSystem, CantLook, Places, ReplyTo};
 use crate::cluster::Cluster;
 use crate::cluster::link::{self, Link, Network};
 use crate::cluster::moving::MoverThreads;
@@ -374,20 +374,25 @@ impl Ledger {
 
     /// Answers these scans on this thread, as of the same moment, if all shards are here and have nothing else to do, and
     /// it doesn't take long. See [`Places::look`].
-    pub(crate) fn look(&self, scans: &[(ShardId, Arc<Scan>)]) -> Look {
+    ///
+    /// The scans must be of [`Latest`](crate::sql::select::ReadAt::Latest). If they take too long, that is an error, as
+    /// when a shard is asked.
+    pub(crate) fn look(
+        &self,
+        scans: &[(ShardId, Arc<Scan>)],
+    ) -> Result<Result<Vec<PartResult>, SqlError>, CantLook> {
         let shards = scans.iter().map(|(shard, scan)| (*shard, scan.scope()));
+        let shards: Vec<_> = shards.collect();
         let read = |states: &[&State]| {
-            let pace = Pace::time(LOOKING_TIME);
+            let pace = Pace::strict_time(LOOKING_TIME);
             let scans = scans.iter().zip(states);
-            let parts =
-                scans.map(|((_, scan), state)| Running::new(scan.clone()).run(state, &pace));
-            parts.collect::<Option<Result<_, _>>>()
+            let parts = scans.map(|((_, scan), state)| {
+                let part = Running::new(scan.clone()).run(state, &pace);
+                part.expect("only a read of an earlier time pauses")
+            });
+            parts.collect()
         };
-        match self.places().look(shards, read) {
-            Some(Some(found)) => Look::Found(found),
-            Some(None) => Look::TooLong,
-            None => Look::Busy,
-        }
+        self.places().look(&shards, read)
     }
 
     /// Asks each of these shards at the same time. The answers come in any order.
@@ -634,15 +639,6 @@ fn make_empty_logs(dir: &Path, identity: &LogIdentity, shards: &[ShardId]) -> Re
 /// How much new data each of `count` shards keeps in memory.
 pub(crate) fn memory_per_shard(count: usize) -> usize {
     (MEMORY / count.max(1)).clamp(MIN_MEMORY_PER_SHARD, MAX_MEMORY_PER_SHARD)
-}
-
-/// What [`Ledger::look`] has found.
-pub(crate) enum Look {
-    Found(Result<Vec<PartResult>, SqlError>),
-    /// It's no use to look again.
-    TooLong,
-    /// One of the shards has something else to do, or isn't here.
-    Busy,
 }
 
 /// How long a thread looks at shards itself at most. If it isn't done then, all of that was for nothing.

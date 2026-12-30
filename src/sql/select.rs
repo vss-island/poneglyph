@@ -22,8 +22,8 @@ use super::plan::{GroupPlan, Order, Select, SortKey};
 use super::system::{CatalogFunction, Known, System};
 use super::value::{Type, Value, check_numeric, integer, out_of_range};
 use super::{Database, join, read_error};
+use crate::actor::CantLook;
 use crate::indexes::{Usable, after_all, put_value, shortened, take_value};
-use crate::ledger::Look;
 use crate::numbers::{RowPlace, ShardCount, TableNumber, Time};
 use crate::pace::Pace;
 use crate::shard::Scope;
@@ -174,16 +174,16 @@ async fn run_quickly(
     if !scans.is_empty() {
         let mut look = db.ledger.look(&scans);
         for _ in 0..MAX_LOOKS {
-            if !matches!(look, Look::Busy) {
+            if !matches!(look, Err(CantLook::Now)) {
                 break;
             }
             yield_now().await;
             look = db.ledger.look(&scans);
         }
         let found = match look {
-            Look::Found(found) => found,
-            _ if scans.len() > 1 => return Ok(Quick::NotTried),
-            _ => {
+            Ok(found) => found,
+            Err(_) if scans.len() > 1 => return Ok(Quick::NotTried),
+            Err(_) => {
                 let (shard, scan) = scans.remove(0);
                 let part = db.ledger.ask(shard, scan).await.map_err(read_error)?;
                 part.map(|part| vec![part])
@@ -661,7 +661,7 @@ pub(super) fn fetch(
     let mut scans = places.scans(select, needed, ReadAt::Latest, memory, is_whole);
     let read_at = match reading {
         Reading::Now => {
-            if let Look::Found(parts) = db.ledger.look(&scans) {
+            if let Ok(parts) = db.ledger.look(&scans) {
                 let parts = parts?;
                 learn_of_indexes(db, table, &parts);
                 return Ok(std::iter::once(places.own_part).chain(parts).collect());

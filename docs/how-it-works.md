@@ -29,7 +29,8 @@ of a node together use up to an eighth of the memory for that (`src/store/cache.
 
 A SQL connection keeps the writes of its transaction until `COMMIT` and then sends them all at once,
 so nobody waits for a client that is thinking. For a `SELECT`, each shard filters, sums and sorts its
-own rows, and the results are merged. If an index has all columns that a `SELECT` of the present needs, the rows aren't read. If that takes long, the shard does it in short steps and goes on
+own rows, and the results are merged. If an index has all columns that a `SELECT` of the present needs,
+the rows aren't read. If a `SELECT` takes long, the shard does it in short steps and goes on
 with other work in between, but the result is still as of one time. The tables of a join are put together
 on the node that got the query. If the conditions name the columns that decide the shard, only that shard is asked.
 
