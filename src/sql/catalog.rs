@@ -88,7 +88,7 @@ pub(crate) struct TableIndex {
     pub unique: Option<Arc<Unique>>,
 }
 
-/// A `UNIQUE` constraint. The entries of its index are where the rows are, and so on all shards. To notice that two
+/// A `UNIQUE` constraint, or an index that somebody has made with `CREATE UNIQUE INDEX`. The entries of its index are where the rows are, and so on all shards. To notice that two
 /// rows have the same values, there is also a table of these values, and whoever changes them in a row also
 /// changes that table, in the same transaction. Nobody can read it.
 #[derive(Clone, Debug, PartialEq)]
@@ -100,6 +100,8 @@ pub(crate) struct Unique {
     /// False if it was added to a table with rows, and some of these may not have their entries yet. Whoever changes
     /// such a row must look. Those that are there are always right.
     pub is_filled: bool,
+    /// False for `CREATE UNIQUE INDEX`, which does the same but isn't shown as a constraint.
+    pub is_constraint: bool,
 }
 
 impl TableIndex {
@@ -117,6 +119,13 @@ impl TableIndex {
             columns: index.columns.clone(),
             unique: index.is_unique.then(unique),
         })
+    }
+
+    /// Whether it is that of a `UNIQUE` constraint.
+    pub fn is_constraint(&self) -> bool {
+        self.unique
+            .as_ref()
+            .is_some_and(|unique| unique.is_constraint)
     }
 
     /// The transaction that uses it also makes it, see [`Table::is_new`].
@@ -172,6 +181,7 @@ impl Unique {
             name: name.into(),
             entries: Arc::new(entries),
             is_filled: index.is_filled,
+            is_constraint: index.is_constraint,
         }
     }
 }
@@ -182,8 +192,9 @@ pub(crate) struct NewIndex {
     /// The name of the table.
     pub table: String,
     pub columns: Vec<usize>,
-    /// Whether it is that of a `UNIQUE` constraint.
     pub is_unique: bool,
+    /// Whether it is that of a `UNIQUE` constraint.
+    pub is_constraint: bool,
     /// See [`Unique::is_filled`]. True for other indexes.
     pub is_filled: bool,
 }
@@ -218,10 +229,10 @@ impl Listing {
             let (name, user) = user::decode(number, name, definition)?;
             return Some(Self::User(name, user));
         }
-        let is_index = [INDEX_VERSION, UNIQUE_VERSION, UNFILLED_VERSION].contains(&match version {
-            Value::Int(version) => version,
-            _ => return None,
-        });
+        let Value::Int(version) = version else {
+            return None;
+        };
+        let is_index = version == INDEX_VERSION || UNIQUE_VERSIONS.iter().any(|v| v.0 == version);
         Some(if is_index {
             let index = NewIndex::decode(definition)?;
             Self::Index((number, redefined), name.into(), index)
@@ -236,17 +247,33 @@ impl Listing {
 
 /// Says that a definition is one of an index. Those of tables have lower ones.
 const INDEX_VERSION: i64 = 5;
-/// The same for a `UNIQUE` constraint.
-const UNIQUE_VERSION: i64 = 6;
-/// The same as long as some rows can be without their entries.
-const UNFILLED_VERSION: i64 = 9;
+/// The same for those that keep values apart: whether each is of a constraint, and whether it is filled.
+const UNIQUE_VERSIONS: [(i64, bool, bool); 4] = [
+    (6, true, true),
+    (9, true, false),
+    (16, false, true),
+    (17, false, false),
+];
 
 impl NewIndex {
+    /// What is stored about an index that is there.
+    pub fn of(table: &Table, index: &TableIndex) -> Self {
+        let unique = index.unique.as_ref();
+        Self {
+            table: table.name.clone(),
+            columns: index.columns.clone(),
+            is_unique: unique.is_some(),
+            is_constraint: unique.is_some_and(|unique| unique.is_constraint),
+            is_filled: unique.is_none_or(|unique| unique.is_filled),
+        }
+    }
+
     pub fn encode(&self) -> Arc<[u8]> {
-        let version = match (self.is_unique, self.is_filled) {
-            (false, _) => INDEX_VERSION,
-            (true, true) => UNIQUE_VERSION,
-            (true, false) => UNFILLED_VERSION,
+        let kind = (self.is_constraint, self.is_filled);
+        let mut versions = UNIQUE_VERSIONS.iter();
+        let version = match versions.find(|v| (v.1, v.2) == kind) {
+            Some((version, ..)) if self.is_unique => *version,
+            _ => INDEX_VERSION,
         };
         let start = [
             Value::Int(version),
@@ -260,7 +287,7 @@ impl NewIndex {
     fn decode(definition: &[u8]) -> Option<Self> {
         let values = load_row(definition)?;
         let [
-            Value::Int(version @ (INDEX_VERSION | UNIQUE_VERSION | UNFILLED_VERSION)),
+            Value::Int(version),
             Value::Text(table),
             Value::Int(count),
             columns @ ..,
@@ -273,11 +300,14 @@ impl NewIndex {
             _ => None,
         });
         let columns = columns.collect::<Option<Vec<_>>>()?;
+        let mut versions = UNIQUE_VERSIONS.iter();
+        let unique = versions.find(|v| v.0 == *version);
         (!columns.is_empty() && columns.len() as i64 == *count).then(|| Self {
             table: table.clone(),
             columns,
-            is_unique: *version != INDEX_VERSION,
-            is_filled: *version != UNFILLED_VERSION,
+            is_unique: unique.is_some(),
+            is_constraint: unique.is_some_and(|v| v.1),
+            is_filled: unique.is_none_or(|v| v.2),
         })
     }
 }
@@ -519,6 +549,15 @@ impl Column {
         self.name == DROPPED
     }
 
+    /// What a table without a primary key has instead. Nobody can see it, but it tells equal rows apart. As its last bits
+    /// are random, the rows spread over the shards.
+    pub fn row_id() -> Self {
+        Self {
+            default: Some(Default::UuidV7),
+            ..Self::new(DROPPED, Type::Uuid)
+        }
+    }
+
     /// Whether no row has a null there.
     pub fn never_null(&self) -> bool {
         self.not_null && !self.may_have_nulls
@@ -704,6 +743,15 @@ impl Table {
     pub fn sequence_of(&self, column: usize) -> Option<&Arc<Sequence>> {
         let of_column = self.sequences.iter().filter(|s| s.column == column);
         of_column.max_by_key(|sequence| sequence.number)
+    }
+
+    /// The name of the primary key, or `None` if the table was made without one, see [`Column::row_id`].
+    pub fn key_name(&self) -> Option<String> {
+        let is_row_id = self
+            .key
+            .iter()
+            .any(|index| self.columns[*index].is_dropped());
+        (!is_row_id).then(|| format!("{}_pkey", self.name))
     }
 
     pub fn column(&self, name: &str) -> Option<usize> {
@@ -1290,7 +1338,11 @@ impl Catalog {
         let mut sequences = Sequences::default();
         let mut users = Users::default();
         let mut views = BTreeMap::new();
-        for listing in listings {
+        // After TRUNCATE, a sequence can come before its table.
+        let is_part =
+            |listing: &Listing| matches!(listing, Listing::Index(..) | Listing::Sequence(..));
+        let (parts, others) = listings.into_iter().partition::<Vec<_>, _>(is_part);
+        for listing in others.into_iter().chain(parts) {
             match listing {
                 Listing::Table(table) => {
                     tables.insert(table.name.clone(), table);
@@ -1626,12 +1678,14 @@ mod tests {
 
     #[test]
     fn an_index_can_be_read_back_and_fits_its_table() {
-        for (is_unique, is_filled) in [(false, true), (true, true), (true, false)] {
+        let kinds = UNIQUE_VERSIONS.iter().map(|v| (true, v.1, v.2));
+        for (is_unique, is_constraint, is_filled) in kinds.chain([(false, false, true)]) {
             let number = TableNumber::new(9);
             let index = NewIndex {
                 table: "orders".into(),
                 columns: vec![4, 1],
                 is_unique,
+                is_constraint,
                 is_filled,
             };
             let bytes = index.encode();
@@ -1676,6 +1730,7 @@ mod tests {
             table: "nothing".into(),
             columns: vec![0],
             is_unique: false,
+            is_constraint: false,
             is_filled: true,
         }
     }

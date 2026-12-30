@@ -2,6 +2,7 @@
 
 use sqlparser::ast::{self, Expr as Ast, IndexType};
 
+use super::alter::{AlterPlan, TableChange};
 use super::check::constraint_name;
 use super::create_table::check_name;
 use super::{NewUnique, Plan};
@@ -33,14 +34,6 @@ pub(super) fn plan_create_index(create: &ast::CreateIndex) -> Result<Plan, SqlEr
         index_options,
         alter_options,
     } = create;
-    if *unique {
-        let hint = "Use ALTER TABLE … ADD UNIQUE, or the constraint UNIQUE in CREATE TABLE.";
-        return Err(SqlError::unsupported("CREATE UNIQUE INDEX").hint(hint));
-    }
-    if *concurrently {
-        let hint = "Leave it out. An index never keeps anybody from writing.";
-        return Err(SqlError::unsupported("CREATE INDEX CONCURRENTLY").hint(hint));
-    }
     if !matches!(using, None | Some(IndexType::BTree)) {
         return no("an index that is not a btree");
     }
@@ -119,6 +112,8 @@ pub(super) fn plan_create_index(create: &ast::CreateIndex) -> Result<Plan, SqlEr
         columns: names,
         texts,
         if_not_exists: *if_not_exists,
+        is_unique: *unique,
+        is_concurrent: *concurrently,
     }))
 }
 
@@ -166,9 +161,22 @@ pub(crate) struct IndexPlan {
     /// Those that have to be texts, each with the operator class that says so.
     texts: Vec<(String, String)>,
     pub if_not_exists: bool,
+    pub is_unique: bool,
+    /// `CONCURRENTLY`. No index keeps anybody from writing, so this only means that it can't be in a transaction.
+    pub is_concurrent: bool,
 }
 
 impl IndexPlan {
+    /// The same as a change of the table.
+    pub fn as_change(&self) -> AlterPlan {
+        AlterPlan::Table {
+            name: self.table.clone(),
+            is_view: false,
+            if_exists: false,
+            changes: vec![TableChange::AddUniqueIndex(self.clone())],
+        }
+    }
+
     /// The index and its name. Without a name, it gets the same as in Postgres.
     pub fn resolve(
         &self,
@@ -198,7 +206,8 @@ impl IndexPlan {
         let index = NewIndex {
             table: table.name.clone(),
             columns,
-            is_unique: false,
+            is_unique: self.is_unique,
+            is_constraint: false,
             is_filled: true,
         };
         let name = match &self.name {

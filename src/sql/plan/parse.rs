@@ -15,6 +15,7 @@ use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::{Span, Token, TokenWithSpan, Tokenizer, Word};
 
 use super::Plan;
+use super::with_table_queries;
 use crate::sql::error::{SqlError, code};
 
 /// The text without the spaces and comments at the beginning. This runs for every statement, so it
@@ -128,6 +129,7 @@ fn parse_with<T: VisitMut>(
     let tokens = with_items(with_users(with_copies(with_vacuums(with_explained(
         tokens,
     )))));
+    let tokens = with_table_queries(tokens);
     let mut parser = Parser::new(&dialect)
         .with_recursion_limit(MAX_NESTED)
         .with_tokens_with_locations(tokens);

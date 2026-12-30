@@ -342,6 +342,10 @@ impl Index {
     }
 }
 
+fn has_indexes(listed: &Listed) -> bool {
+    matches!(listed, Listed::Table(t) if t.key_name().is_some() || !t.indexes.is_empty())
+}
+
 impl System {
     pub fn new(catalog: &Catalog) -> Self {
         let others = catalog.users.others();
@@ -364,22 +368,24 @@ impl System {
         let mut referred = HashSet::new();
         for table in tables {
             relations.insert(oid_of(table.number), Listed::Table(table.clone()));
-            let key = Index {
-                name: format!("{}_pkey", table.name),
-                table: table.clone(),
-                columns: table.key.clone(),
-                is_unique: true,
-                is_primary: true,
-            };
-            relations.insert(oid_of_key(table), Listed::Index(key));
-            constraints.insert(oid_of_key(table), Constraint::Key(oid_of_key(table)));
+            if let Some(name) = table.key_name() {
+                let key = Index {
+                    name,
+                    table: table.clone(),
+                    columns: table.key.clone(),
+                    is_unique: true,
+                    is_primary: true,
+                };
+                relations.insert(oid_of_key(table), Listed::Index(key));
+                constraints.insert(oid_of_key(table), Constraint::Key(oid_of_key(table)));
+            }
             for index in &table.indexes {
                 let Some(name) = names_of_indexes.get(&index.number) else {
                     continue;
                 };
                 let oid = oid_of(index.number);
                 let is_unique = index.unique.is_some();
-                if is_unique {
+                if index.is_constraint() {
                     constraints.insert(oid, Constraint::Key(oid));
                 }
                 let index = Index {
@@ -746,10 +752,7 @@ impl System {
                 ),
                 // Nobody has counted the rows.
                 ("reltuples", Value::Numeric((-1).into())),
-                (
-                    "relhasindex",
-                    Value::Bool(matches!(listed, Listed::Table(_))),
-                ),
+                ("relhasindex", Value::Bool(has_indexes(listed))),
                 ("relpersistence", text("p")),
                 ("relkind", text(kind)),
                 ("relnatts", number(columns)),
@@ -961,10 +964,7 @@ impl System {
                 ("schemaname", text(schema_name(listed.schema()))),
                 ("tablename", text(listed.name())),
                 ("tableowner", text(USER)),
-                (
-                    "hasindexes",
-                    Value::Bool(matches!(listed, Listed::Table(_))),
-                ),
+                ("hasindexes", Value::Bool(has_indexes(listed))),
                 ("hasrules", Value::Bool(false)),
                 ("hastriggers", Value::Bool(self.has_references(listed))),
                 ("rowsecurity", Value::Bool(false)),

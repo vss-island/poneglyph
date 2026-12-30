@@ -86,6 +86,20 @@ ALTER TABLE orders VALIDATE CONSTRAINT not_huge;
 If the server stops while a constraint is being added, it stays as `NOT VALID`. Run `VALIDATE CONSTRAINT`, or `SET NOT NULL` again. A
 `UNIQUE` stays half filled in, and `VALIDATE CONSTRAINT` fills in the rest, which is not so in Postgres.
 
+## Empty a table
+
+```sql
+TRUNCATE orders;
+```
+
+- This takes as long for a million rows as for one, because an empty table takes the place of the old one. A `DELETE` can only change
+  several thousand rows in a transaction.
+- If another table has a foreign key to it, name that one too, as in `TRUNCATE customers, orders`, or empty all that refer to it with
+  `CASCADE`.
+- Numbered columns go on counting. With `RESTART IDENTITY`, they begin again.
+- A transaction that has changed the table and isn't done yet fails at the `COMMIT` with the error 40001. In Postgres, the `TRUNCATE`
+  would have waited for it.
+
 ## Drop tables and indexes
 
 ```sql

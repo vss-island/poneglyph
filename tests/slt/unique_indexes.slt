@@ -1,0 +1,231 @@
+# Indexes that keep values apart.
+statement ok
+CREATE TABLE ui (id int PRIMARY KEY, a int, b text, c int UNIQUE)
+
+statement ok
+INSERT INTO ui VALUES (1, 1, 'x', 1), (2, 1, 'y', 2), (3, NULL, 'x', 3), (4, NULL, NULL, NULL)
+
+statement error (23505)
+CREATE UNIQUE INDEX ui_a ON ui (a)
+
+query 
+SELECT count(*) FROM pg_indexes WHERE tablename = 'ui'
+----
+2
+
+statement ok
+CREATE UNIQUE INDEX ui_ab ON ui (a, b)
+
+statement error (42P07)
+CREATE UNIQUE INDEX ui_ab ON ui (b)
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS ui_ab ON ui (b)
+
+statement error (23505)
+INSERT INTO ui VALUES (5, 1, 'x', 5)
+
+statement ok
+INSERT INTO ui VALUES (5, NULL, 'x', 5)
+
+statement error (23505)
+UPDATE ui SET b = 'x' WHERE id = 2
+
+query 
+SELECT indexname, indexdef LIKE 'CREATE UNIQUE INDEX%' FROM pg_indexes WHERE tablename = 'ui' ORDER BY 1
+----
+ui_ab t
+ui_c_key t
+ui_pkey t
+
+query 
+SELECT conname, contype FROM pg_constraint WHERE conrelid = 'ui'::regclass ORDER BY 1
+----
+ui_c_key u
+ui_pkey p
+
+query 
+SELECT indisunique, indisprimary FROM pg_index WHERE indexrelid = 'ui_ab'::regclass
+----
+t f
+
+statement ok
+INSERT INTO ui VALUES (6, 1, 'x', 6) ON CONFLICT (a, b) DO UPDATE SET c = 60
+
+query 
+SELECT * FROM ui ORDER BY id
+----
+1 1 x 60
+2 1 y 2
+3 NULL x 3
+4 NULL NULL NULL
+5 NULL x 5
+
+statement ok
+INSERT INTO ui VALUES (6, 1, 'x', 6) ON CONFLICT DO NOTHING
+
+statement error (42704)
+ALTER TABLE ui DROP CONSTRAINT ui_ab
+
+statement error (42704)
+ALTER TABLE ui RENAME CONSTRAINT ui_ab TO z
+
+statement error (2BP01)
+DROP INDEX ui_c_key
+
+statement ok
+ALTER INDEX ui_ab RENAME TO ui_new
+
+statement error (23505)
+INSERT INTO ui VALUES (7, 1, 'x', 7)
+
+statement ok
+DROP INDEX ui_new
+
+statement ok
+INSERT INTO ui VALUES (7, 1, 'x', 7)
+
+statement error (23505)
+CREATE UNIQUE INDEX ui_new ON ui (a, b)
+
+statement ok
+DELETE FROM ui WHERE id = 7
+
+statement ok
+CREATE UNIQUE INDEX ON ui (a, b)
+
+query 
+SELECT indexname FROM pg_indexes WHERE tablename = 'ui' ORDER BY 1
+----
+ui_a_b_idx
+ui_c_key
+ui_pkey
+
+statement error (42703)
+CREATE UNIQUE INDEX ON ui (missing)
+
+statement error (42P01)
+CREATE UNIQUE INDEX ON nowhere (a)
+
+statement ok
+TRUNCATE ui
+
+statement ok
+INSERT INTO ui VALUES (1, 1, 'x', 1)
+
+statement error (23505)
+INSERT INTO ui VALUES (2, 1, 'x', 2)
+
+statement error (42704)
+ALTER TABLE ui DROP CONSTRAINT ui_a_b_idx
+
+query 
+SELECT conname FROM pg_constraint WHERE conrelid = 'ui'::regclass ORDER BY 1
+----
+ui_c_key
+ui_pkey
+
+statement ok
+CREATE INDEX CONCURRENTLY ui_b ON ui (b)
+
+statement ok
+CREATE UNIQUE INDEX CONCURRENTLY ui_bc ON ui (b, c)
+
+statement ok
+BEGIN
+
+statement error (25001)
+CREATE INDEX CONCURRENTLY ui_q ON ui (b)
+
+statement ok
+ROLLBACK
+
+statement ok
+DROP INDEX ui_b, ui_bc
+
+statement ok
+DROP INDEX IF EXISTS ui_bc
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE un (a int, b int)
+
+statement ok
+INSERT INTO un VALUES (1, 1), (2, 1)
+
+statement ok
+CREATE UNIQUE INDEX un_a ON un (a)
+
+statement ok
+SAVEPOINT s
+
+statement error (23505)
+CREATE UNIQUE INDEX un_b ON un (b)
+
+statement ok
+ROLLBACK TO s
+
+statement error (23505)
+INSERT INTO un VALUES (1, 2)
+
+statement ok
+ROLLBACK TO s
+
+statement ok
+DROP INDEX un_a
+
+statement ok
+INSERT INTO un VALUES (1, 2)
+
+statement ok
+DELETE FROM un WHERE b = 2
+
+statement ok
+CREATE UNIQUE INDEX un_a ON un (a)
+
+statement ok
+COMMIT
+
+statement error (23505)
+INSERT INTO un VALUES (1, 2)
+
+query 
+SELECT * FROM un ORDER BY a
+----
+1 1
+2 1
+
+query 
+SELECT conname FROM pg_constraint WHERE conrelid = 'un'::regclass
+----
+
+statement ok
+ALTER TABLE un ADD CONSTRAINT k UNIQUE (a, b)
+
+statement ok
+ALTER TABLE un DROP CONSTRAINT k
+
+statement ok
+ALTER TABLE un RENAME TO un2
+
+statement error (23505)
+INSERT INTO un2 VALUES (1, 2)
+
+statement ok
+ALTER TABLE un2 DROP COLUMN a
+
+query 
+SELECT count(*) FROM pg_index WHERE indrelid = 'un2'::regclass
+----
+0
+
+statement ok
+CREATE VIEW uv AS SELECT 1 AS a
+
+statement error (42809)
+CREATE UNIQUE INDEX ON uv (a)
+
+statement error (42809)
+CREATE INDEX ON uv (a)

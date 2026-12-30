@@ -127,3 +127,19 @@ SELECT 1::nothing
 
 statement error (42704)
 CREATE TABLE bad (a nothing)
+
+# All users together, who have no number of their own.
+query ?
+SELECT has_schema_privilege('public', 'public', 'usage'), has_schema_privilege(0::oid, 'public', 'usage'),
+  has_database_privilege('public', current_database(), 'connect')
+----
+t t t
+
+query error (42704)
+SELECT pg_has_role('public', 'usage')
+
+# Nobody has this number.
+query ?
+SELECT pg_has_role(99999::oid, 'usage'), pg_has_role(99999::oid, current_user, 'usage'), pg_has_role(current_user, 99999::oid, 'usage')
+----
+t f t

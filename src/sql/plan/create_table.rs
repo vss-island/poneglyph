@@ -45,10 +45,7 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
     check_name(&name)?;
     let bad = |message: String| SqlError::new(code::BAD_TABLE, message);
 
-    if create.columns.len() > MAX_COLUMNS {
-        let message = format!("a table can have at most {MAX_COLUMNS} columns");
-        return Err(SqlError::new(code::TOO_MANY_COLUMNS, message));
-    }
+    check_column_count(create.columns.len())?;
     let mut columns: Vec<Column> = Vec::new();
     let mut keys: Vec<Vec<usize>> = Vec::new();
     let mut checks: Vec<(Option<&Ident>, &ast::CheckConstraint)> = Vec::new();
@@ -118,6 +115,10 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
     }
     let key = match keys.as_slice() {
         [key] => key.clone(),
+        [] if create.partition_by.is_none() => {
+            columns.push(Column::row_id());
+            vec![columns.len() - 1]
+        }
         [] => {
             return Err(bad(format!("table \"{name}\" needs a primary key"))
                 .hint("For example: id uuid PRIMARY KEY DEFAULT uuidv7()"));
@@ -534,6 +535,14 @@ fn plan_partition(e: &Ast, columns: &[Column], key: &[usize]) -> Result<Vec<usiz
         return Err(other());
     }
     Ok(found)
+}
+
+pub(super) fn check_column_count(count: usize) -> Result<(), SqlError> {
+    if count > MAX_COLUMNS {
+        let message = format!("a table can have at most {MAX_COLUMNS} columns");
+        return Err(SqlError::new(code::TOO_MANY_COLUMNS, message));
+    }
+    Ok(())
 }
 
 pub(super) fn check_name(name: &str) -> Result<(), SqlError> {

@@ -27,7 +27,7 @@ Errors have the same five-letter codes as in Postgres, which every driver shows.
 | `42702`, `42725` | A name could mean several columns or functions. Put the table in front, or cast an argument |
 | `42803`, `42P20` | An aggregate or window function is where it can't be, or a column isn't in `GROUP BY` |
 | `42804`, `42809` | A value has the wrong type, or a function is used in the wrong way |
-| `42P16`, `42830`, `42P10` | The definition of a table or foreign key is wrong, such as without a primary key, or `ON CONFLICT` names no constraint |
+| `42P16`, `42830`, `42P10` | The definition of a table or foreign key is wrong, such as with two primary keys, or `ON CONFLICT` names no constraint |
 | `2BP01` | Something else needs what you want to drop. `CASCADE` helps |
 | `21000` | A subquery that has to be one value has several rows |
 
