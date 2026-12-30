@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
@@ -136,6 +136,11 @@ enum At {
 impl Place {
     fn send(&self, input: Input<ReplyTo>) {
         if let At::Here(mailbox) = &self.at {
+            if let Some(glass) = &self.glass
+                && is_news(&input)
+            {
+                glass.expect_news();
+            }
             let _ = mailbox.send(Mail::Input(input));
         }
     }
@@ -171,6 +176,11 @@ impl Place {
         };
         epoch > self.epoch || (epoch == self.epoch && !is_elsewhere)
     }
+}
+
+/// Whether it says that another shard runs, or doesn't. See [`Glass::expect_news`].
+fn is_news(input: &Input<ReplyTo>) -> bool {
+    matches!(input, Input::PeerStarted(_) | Input::PeerStopped(_))
 }
 
 /// Tells the shards here that another one runs, or doesn't.
@@ -775,6 +785,8 @@ struct Shared<S> {
     is_awake: AtomicBool,
     /// Whether the actor wakes up by itself after a while, so that it can send messages again.
     has_timeout: AtomicBool,
+    /// How many messages about other shards the actor hasn't handled yet.
+    news: AtomicUsize,
     /// One batch after the other.
     turn: Mutex<Option<StorageError>>,
     /// The reads that go on later. If they were in the shard, the actor would have to lock it for each.
@@ -806,6 +818,10 @@ trait Glass: Send + Sync {
         inputs: Vec<Input<ReplyTo>>,
         send: &mut dyn FnMut(Vec<Output<ReplyTo>>),
     ) -> Result<(), Vec<Input<ReplyTo>>>;
+
+    /// Must be called before each message to the actor that [is news](is_news). Nobody else takes a turn until the actor has
+    /// handled it. Otherwise a client could overtake it, and be refused because of a shard that runs again.
+    fn expect_news(&self);
 
     /// Whether the actor sleeps although it has something to do, or something to wait for.
     fn needs_nudge(&self) -> bool;
@@ -840,6 +856,10 @@ impl<S: Storage + Send + Sync> Glass for Shared<S> {
             *turn = Some(e);
         }
         Ok(())
+    }
+
+    fn expect_news(&self) {
+        self.news.fetch_add(1, Ordering::SeqCst);
     }
 
     fn needs_nudge(&self) -> bool {
@@ -896,6 +916,7 @@ impl<S: Storage> Owned<S> {
             inside: RwLock::new(inside),
             is_awake: AtomicBool::new(true),
             has_timeout: AtomicBool::new(false),
+            news: AtomicUsize::new(0),
             turn: Mutex::new(None),
             paused: Mutex::default(),
             log_end: AtomicU64::new(log_end),
@@ -1011,7 +1032,7 @@ impl<S: Storage> Shared<S> {
         drop(turn);
     }
 
-    /// Takes the turn, if the actor sleeps and nobody else has it.
+    /// Takes the turn, if the actor sleeps, has no [news](Glass::expect_news), and nobody else has it.
     fn try_turn(&self) -> Option<Turn<'_>> {
         self.try_turn_after(|| {})
     }
@@ -1025,7 +1046,8 @@ impl<S: Storage> Shared<S> {
         meanwhile();
         let turn = self.turn.try_lock().ok()?;
         // The actor can have been there in the meantime, for the last time even.
-        (!is_awake() && turn.is_none()).then_some(turn)
+        let has_news = self.news.load(Ordering::SeqCst) > 0;
+        (!is_awake() && !has_news && turn.is_none()).then_some(turn)
     }
 }
 
@@ -1112,6 +1134,7 @@ impl ActorSystem {
         }
         for (other, place) in (0..).map(ShardId).zip(places.iter()) {
             if other != own_id && !place.is_running {
+                glass.expect_news();
                 let _ = mailbox.send(Mail::Input(Input::PeerStopped(other)));
             }
         }
@@ -1294,7 +1317,9 @@ fn handle_mail<S: Storage>(
             }
         }
         let start = Instant::now();
+        let news = inputs.iter().filter(|input| is_news(input)).count();
         shard.handle(inputs, &mut |outputs| peers.deliver(outputs))?;
+        shard.news.fetch_sub(news, Ordering::SeqCst);
         if stopping {
             while shard.is_reading() {
                 shard.read_on(&Pace::to_the_end());
@@ -1416,6 +1441,7 @@ mod tests {
             }),
             is_awake: AtomicBool::new(true),
             has_timeout: AtomicBool::new(false),
+            news: AtomicUsize::new(0),
             turn: Mutex::new(None),
             paused: Mutex::default(),
             log_end: AtomicU64::default(),
@@ -1424,6 +1450,10 @@ mod tests {
         assert!(shared.try_turn().is_none());
         shared.sleep(turn, false);
         assert!(shared.try_turn().is_some());
+        // Somebody has told it that another shard has started, but it hasn't woken up yet.
+        shared.news.fetch_add(1, Ordering::SeqCst);
+        assert!(shared.try_turn().is_none());
+        shared.news.fetch_sub(1, Ordering::SeqCst);
         // It wakes up and stops just after somebody has seen it asleep.
         assert!(
             shared
