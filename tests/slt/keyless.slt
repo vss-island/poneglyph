@@ -1,0 +1,427 @@
+# Tables without a primary key.
+statement ok
+CREATE TABLE log (day date, what text, n int DEFAULT 7)
+
+statement ok
+INSERT INTO log VALUES ('2026-01-01', 'a', 1), ('2026-01-01', 'a', 1), (NULL, NULL, NULL)
+
+statement ok
+INSERT INTO log (what) VALUES ('b')
+
+statement error (42601)
+INSERT INTO log VALUES ('2026-01-01', 'a', 1, 2)
+
+query 
+SELECT * FROM log ORDER BY day, what, n
+----
+2026-01-01 a 1
+2026-01-01 a 1
+NULL b 7
+NULL NULL NULL
+
+query 
+SELECT log.* FROM log ORDER BY n
+----
+2026-01-01 a 1
+2026-01-01 a 1
+NULL b 7
+NULL NULL NULL
+
+query 
+SELECT count(*), count(DISTINCT what) FROM log
+----
+4 2
+
+query 
+INSERT INTO log VALUES (NULL, 'c') RETURNING *
+----
+NULL c 7
+
+query 
+SELECT DISTINCT * FROM log ORDER BY day, what
+----
+2026-01-01 a 1
+NULL b 7
+NULL c 7
+NULL NULL NULL
+
+query 
+SELECT * FROM log UNION SELECT * FROM log ORDER BY 1, 2, 3
+----
+2026-01-01 a 1
+NULL b 7
+NULL c 7
+NULL NULL NULL
+
+query 
+SELECT * FROM log INTERSECT ALL SELECT * FROM log ORDER BY 1, 2, 3
+----
+2026-01-01 a 1
+2026-01-01 a 1
+NULL b 7
+NULL c 7
+NULL NULL NULL
+
+query 
+SELECT row_to_json(log) FROM log ORDER BY n, what
+----
+{"day":"2026-01-01","what":"a","n":1}
+{"day":"2026-01-01","what":"a","n":1}
+{"day":null,"what":"b","n":7}
+{"day":null,"what":"c","n":7}
+{"day":null,"what":null,"n":null}
+
+query 
+SELECT a.what, b.n FROM log a JOIN log b USING (what) ORDER BY 1, 2
+----
+a 1
+a 1
+a 1
+a 1
+b 7
+c 7
+
+query 
+SELECT * FROM log a JOIN log b ON a.n = b.n ORDER BY 2, 1, 3, 5, 4
+----
+2026-01-01 a 1 2026-01-01 a 1
+2026-01-01 a 1 2026-01-01 a 1
+2026-01-01 a 1 2026-01-01 a 1
+2026-01-01 a 1 2026-01-01 a 1
+NULL b 7 NULL b 7
+NULL b 7 NULL c 7
+NULL c 7 NULL b 7
+NULL c 7 NULL c 7
+
+query 
+UPDATE log SET n = n + 1 WHERE what = 'a' RETURNING *
+----
+2026-01-01 a 2
+2026-01-01 a 2
+
+query 
+DELETE FROM log WHERE what = 'c' RETURNING *
+----
+NULL c 7
+
+query 
+SELECT * FROM log ORDER BY day, what, n
+----
+2026-01-01 a 2
+2026-01-01 a 2
+NULL b 7
+NULL NULL NULL
+
+statement ok
+INSERT INTO log VALUES (NULL, 'z', 1) ON CONFLICT DO NOTHING
+
+statement error (42P10)
+INSERT INTO log VALUES (NULL, 'z', 1) ON CONFLICT (what) DO NOTHING
+
+statement error (42P10)
+INSERT INTO log VALUES (NULL, 'z', 1) ON CONFLICT (what) DO UPDATE SET n = 1
+
+statement ok
+INSERT INTO log SELECT * FROM log
+
+query 
+SELECT what, count(*), sum(n) FROM log GROUP BY what ORDER BY what
+----
+a 4 8
+b 2 14
+z 2 2
+NULL 2 NULL
+
+query 
+SELECT count(*) FROM (SELECT * FROM log) x
+----
+10
+
+query 
+WITH x AS (SELECT * FROM log) SELECT * FROM x ORDER BY 1, 2, 3 LIMIT 2
+----
+2026-01-01 a 2
+2026-01-01 a 2
+
+query 
+SELECT * FROM log ORDER BY day, what, n LIMIT 3 OFFSET 1
+----
+2026-01-01 a 2
+2026-01-01 a 2
+2026-01-01 a 2
+
+query 
+SELECT what, row_number() OVER (PARTITION BY what ORDER BY n) FROM log ORDER BY 1, 2
+----
+a 1
+a 2
+a 3
+a 4
+b 1
+b 2
+z 1
+z 2
+NULL 1
+NULL 2
+
+statement error (42803)
+SELECT day, what, n FROM log GROUP BY day
+
+query 
+SELECT column_name, ordinal_position FROM information_schema.columns WHERE table_name = 'log' ORDER BY 2
+----
+day 1
+what 2
+n 3
+
+query 
+SELECT count(*) FROM pg_constraint WHERE conrelid = 'log'::regclass
+----
+0
+
+query 
+SELECT count(*) FROM pg_index WHERE indrelid = 'log'::regclass
+----
+0
+
+query 
+SELECT to_regclass('log_pkey')
+----
+NULL
+
+query 
+SELECT relhasindex FROM pg_class WHERE relname = 'log'
+----
+f
+
+statement error (42704)
+CREATE TABLE r (id int REFERENCES log)
+
+statement error (42830)
+CREATE TABLE r (id int REFERENCES log (n))
+
+statement ok
+CREATE INDEX log_n ON log (n)
+
+query 
+SELECT what FROM log WHERE n = 2 ORDER BY 1
+----
+a
+a
+a
+a
+
+query 
+SELECT * FROM log WHERE n = 7
+----
+NULL b 7
+NULL b 7
+
+query 
+SELECT * FROM log ORDER BY n DESC, what LIMIT 2
+----
+NULL NULL NULL
+NULL NULL NULL
+
+statement error (23505)
+ALTER TABLE log ADD UNIQUE (what)
+
+statement ok
+DELETE FROM log
+
+statement ok
+ALTER TABLE log ADD CONSTRAINT one UNIQUE (what)
+
+statement ok
+INSERT INTO log VALUES (NULL, 'z', 1)
+
+statement error (23505)
+INSERT INTO log VALUES (NULL, 'z', 1)
+
+statement ok
+INSERT INTO log VALUES (NULL, 'z', 1) ON CONFLICT DO NOTHING
+
+statement ok
+INSERT INTO log VALUES (NULL, 'z', 1) ON CONFLICT (what) DO UPDATE SET n = excluded.n + 5
+
+query 
+SELECT * FROM log
+----
+NULL z 6
+
+statement ok
+ALTER TABLE log ADD COLUMN more text DEFAULT 'm'
+
+statement ok
+INSERT INTO log VALUES (NULL, 'y', 1, 'k')
+
+query 
+SELECT * FROM log ORDER BY what
+----
+NULL y 1 k
+NULL z 6 m
+
+statement ok
+ALTER TABLE log DROP COLUMN day
+
+query 
+SELECT * FROM log ORDER BY what
+----
+y 1 k
+z 6 m
+
+statement ok
+INSERT INTO log VALUES ('x', 1, 'k')
+
+query 
+SELECT * FROM log ORDER BY what
+----
+x 1 k
+y 1 k
+z 6 m
+
+statement ok
+ALTER TABLE log RENAME TO log2
+
+query 
+SELECT * FROM log2 ORDER BY what
+----
+x 1 k
+y 1 k
+z 6 m
+
+statement ok
+ALTER TABLE log2 ALTER COLUMN n TYPE bigint
+
+query 
+SELECT * FROM log2 WHERE n = 6
+----
+z 6 m
+
+query 
+SELECT * FROM log2 WHERE what = 'z' FOR UPDATE
+----
+z 6 m
+
+statement ok
+CREATE VIEW v AS SELECT * FROM log2
+
+query 
+SELECT * FROM v ORDER BY what
+----
+x 1 k
+y 1 k
+z 6 m
+
+statement ok
+TRUNCATE log2
+
+query 
+SELECT * FROM v
+----
+
+statement ok
+DROP VIEW v
+
+statement ok
+CREATE TABLE p (id int PRIMARY KEY)
+
+statement ok
+INSERT INTO p VALUES (1), (2)
+
+statement ok
+CREATE TABLE links (a int REFERENCES p ON DELETE CASCADE, b int REFERENCES p, id serial)
+
+statement ok
+INSERT INTO links VALUES (1, 2), (1, 2), (2, 2)
+
+statement error (23503)
+INSERT INTO links VALUES (3, 2)
+
+statement error (23503)
+DELETE FROM p WHERE id = 2
+
+statement ok
+DELETE FROM p WHERE id = 1
+
+query 
+SELECT * FROM links
+----
+2 2 3
+
+query 
+SELECT * FROM links l FULL JOIN p ON p.id = l.a
+----
+2 2 3 2
+
+query 
+SELECT (SELECT max(b) FROM links WHERE a = p.id) FROM p
+----
+2
+
+query 
+UPDATE links SET b = p.id FROM p WHERE p.id = links.a RETURNING links.*, p.*
+----
+2 2 3 2
+
+query 
+DELETE FROM links USING p WHERE p.id = links.a RETURNING *
+----
+2 2 3 2
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE q (a int)
+
+statement ok
+INSERT INTO q VALUES (1), (1)
+
+query 
+SELECT * FROM q
+----
+1
+1
+
+statement ok
+UPDATE q SET a = 2
+
+query 
+SELECT * FROM q
+----
+2
+2
+
+statement ok
+SAVEPOINT s
+
+statement ok
+DELETE FROM q
+
+query 
+SELECT * FROM q
+----
+
+statement ok
+ROLLBACK TO s
+
+statement ok
+COMMIT
+
+query 
+SELECT * FROM q
+----
+2
+2
+
+statement ok
+CREATE TABLE nothing ()
+
+statement ok
+INSERT INTO nothing DEFAULT VALUES
+
+query 
+SELECT count(*) FROM nothing
+----
+1

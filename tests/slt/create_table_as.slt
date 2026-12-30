@@ -1,0 +1,304 @@
+# Tables that are made from a query.
+statement ok
+CREATE TABLE t (id int PRIMARY KEY, name varchar(10) NOT NULL, amount numeric(10, 2) DEFAULT 1, code char(3), at timestamptz(3), tags text[], doc jsonb)
+
+statement ok
+INSERT INTO t VALUES (1, 'a', 1.5, 'EUR', '2026-01-02 03:04:05.678Z', '{x,y}', '{"a": 1}'), (2, 'b', 2, 'x', NULL, NULL, NULL), (3, 'a', 3, NULL, NULL, NULL, NULL)
+
+statement ok
+CREATE TABLE made_all_of AS SELECT * FROM t
+
+query 
+SELECT id, name, amount, code, tags, doc FROM made_all_of ORDER BY id
+----
+1 a 1.50 EUR {x,y} "{\"a\": 1}"
+2 b 2.00 "x  " NULL NULL
+3 a 3.00 NULL NULL NULL
+
+query 
+SELECT column_name, data_type, character_maximum_length, numeric_precision, numeric_scale, is_nullable, column_default FROM information_schema.columns WHERE table_name = 'made_all_of' ORDER BY ordinal_position
+----
+id integer NULL 32 0 YES NULL
+name "character varying" 10 NULL NULL YES NULL
+amount numeric NULL 10 2 YES NULL
+code character 3 NULL NULL YES NULL
+at "timestamp with time zone" NULL NULL NULL YES NULL
+tags ARRAY NULL NULL NULL YES NULL
+doc jsonb NULL NULL NULL YES NULL
+
+statement ok
+INSERT INTO made_all_of (id) VALUES (1)
+
+statement error (22001)
+INSERT INTO made_all_of (name) VALUES ('12345678901')
+
+statement error (22001)
+INSERT INTO made_all_of (code) VALUES ('12345')
+
+statement ok
+CREATE TABLE made_sums AS SELECT name, sum(amount) AS total, count(*), max(id) FROM t GROUP BY name
+
+query 
+SELECT * FROM made_sums ORDER BY 1
+----
+a 4.50 2 3
+b 2.00 1 2
+
+query 
+SELECT column_name, data_type, character_maximum_length, numeric_precision, numeric_scale, is_nullable, column_default FROM information_schema.columns WHERE table_name = 'made_sums' ORDER BY ordinal_position
+----
+name "character varying" 10 NULL NULL YES NULL
+total numeric NULL NULL NULL YES NULL
+count bigint NULL 64 0 YES NULL
+max integer NULL 32 0 YES NULL
+
+statement ok
+CREATE TABLE made_named (x, y) AS SELECT id, name, amount FROM t WHERE id < 3 ORDER BY id DESC LIMIT 1
+
+query 
+SELECT * FROM made_named
+----
+2 b 2.00
+
+query 
+SELECT column_name, data_type, character_maximum_length, numeric_precision, numeric_scale, is_nullable, column_default FROM information_schema.columns WHERE table_name = 'made_named' ORDER BY ordinal_position
+----
+x integer NULL 32 0 YES NULL
+y "character varying" 10 NULL NULL YES NULL
+amount numeric NULL 10 2 YES NULL
+
+statement error (42601)
+CREATE TABLE many (a, b, c) AS SELECT 1, 2
+
+statement error (42701)
+CREATE TABLE twice AS SELECT 1 AS a, 2 AS a
+
+statement error (42P07)
+CREATE TABLE made_named AS SELECT 1
+
+statement ok
+CREATE TABLE IF NOT EXISTS made_named AS SELECT 1 AS other
+
+query 
+SELECT * FROM made_named
+----
+2 b 2.00
+
+statement error (42P01)
+CREATE TABLE none AS SELECT * FROM missing
+
+statement error (42703)
+CREATE TABLE none AS SELECT nothing FROM t
+
+statement error (22012)
+CREATE TABLE none AS SELECT 1 / 0
+
+statement error (42P01)
+SELECT * FROM none
+
+statement ok
+CREATE TABLE made_consts AS SELECT 1 AS i, 'a' AS t, 1.5 AS n, now() IS NULL AS b, NULL AS u, 1::bigint AS big, date '2026-01-01' AS d, 1.5::real AS r, interval '1 day' AS iv, '{1,2}'::int[] AS a
+
+query 
+SELECT * FROM made_consts
+----
+1 a 1.5 f NULL 1 2026-01-01 1.5 "1 day" {1,2}
+
+query 
+SELECT column_name, data_type, character_maximum_length, numeric_precision, numeric_scale, is_nullable, column_default FROM information_schema.columns WHERE table_name = 'made_consts' ORDER BY ordinal_position
+----
+i integer NULL 32 0 YES NULL
+t text NULL NULL NULL YES NULL
+n numeric NULL NULL NULL YES NULL
+b boolean NULL NULL NULL YES NULL
+u text NULL NULL NULL YES NULL
+big bigint NULL 64 0 YES NULL
+d date NULL NULL NULL YES NULL
+r real NULL 24 NULL YES NULL
+iv interval NULL NULL NULL YES NULL
+a ARRAY NULL NULL NULL YES NULL
+
+statement ok
+CREATE TABLE vals AS VALUES (1, 'a'), (2, 'b')
+
+query 
+SELECT * FROM vals ORDER BY 1
+----
+1 a
+2 b
+
+statement ok
+CREATE TABLE gen AS SELECT g AS n, g % 3 AS m FROM generate_series(1, 1000) g
+
+query 
+SELECT count(*), sum(n), sum(m) FROM gen
+----
+1000 500500 1000
+
+statement ok
+CREATE TABLE w AS WITH x AS (SELECT * FROM gen WHERE m = 1) SELECT n FROM x UNION SELECT id FROM t
+
+query 
+SELECT count(*), sum(n) FROM w
+----
+336 167172
+
+statement ok
+CREATE TABLE made_joined AS SELECT t.name, u.code, t.amount + 1 AS more FROM t LEFT JOIN t u ON u.id = t.id + 1
+
+query 
+SELECT * FROM made_joined ORDER BY 1, 2, 3
+----
+a "x  " 2.50
+a NULL 4.00
+b NULL 3.00
+
+query 
+SELECT column_name, data_type, character_maximum_length, numeric_precision, numeric_scale, is_nullable, column_default FROM information_schema.columns WHERE table_name = 'made_joined' ORDER BY ordinal_position
+----
+name "character varying" 10 NULL NULL YES NULL
+code character 3 NULL NULL YES NULL
+more numeric NULL NULL NULL YES NULL
+
+statement ok
+CREATE TABLE deep AS SELECT * FROM (SELECT name, amount FROM t) x
+
+query 
+SELECT count(*) FROM deep
+----
+3
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (4, 'own')
+
+statement ok
+CREATE TABLE own AS SELECT id, name FROM t
+
+query 
+SELECT * FROM own ORDER BY id
+----
+1 a
+2 b
+3 a
+4 own
+
+statement ok
+UPDATE own SET name = 'x' WHERE id = 1
+
+statement ok
+CREATE INDEX own_id ON own (id)
+
+statement ok
+COMMIT
+
+query 
+SELECT * FROM own WHERE id IN (1, 4) ORDER BY id
+----
+1 x
+4 own
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE gone AS SELECT 1 AS a
+
+statement ok
+ROLLBACK
+
+statement error (42P01)
+SELECT * FROM gone
+
+statement ok
+BEGIN READ ONLY
+
+statement error (25006)
+CREATE TABLE gone AS SELECT 1 AS a
+
+statement ok
+ROLLBACK
+
+statement ok
+CREATE VIEW v AS SELECT id FROM t
+
+statement error (42P07)
+CREATE TABLE v AS SELECT 1 AS a
+
+statement ok
+CREATE TABLE of_view AS SELECT * FROM v
+
+query 
+SELECT count(*) FROM of_view
+----
+4
+
+statement error (42601)
+CREATE TABLE typed (a int) AS SELECT 1
+
+statement ok
+CREATE TABLE empty AS SELECT * FROM t WHERE false
+
+query 
+SELECT count(*) FROM empty
+----
+0
+
+statement ok
+CREATE TABLE unnamed AS SELECT 1, 'a' || 'b' AS s
+
+query 
+SELECT * FROM unnamed
+----
+1 ab
+
+statement ok
+CREATE TABLE nodata AS SELECT * FROM t WITH NO DATA
+
+statement ok
+CREATE TABLE made_nd (a, "B c") AS SELECT * FROM t WITH NO DATA
+
+statement ok
+CREATE TABLE IF NOT EXISTS wd (a) AS SELECT 1 WITH DATA;
+
+statement ok
+CREATE TABLE cte AS WITH data AS (SELECT 1 AS a) SELECT * FROM data
+
+query 
+SELECT * FROM made_nd
+----
+
+query 
+SELECT * FROM wd
+----
+1
+
+query 
+SELECT * FROM cte
+----
+1
+
+query 
+SELECT column_name, data_type, character_maximum_length, numeric_precision, numeric_scale, is_nullable, column_default FROM information_schema.columns WHERE table_name = 'made_nd' ORDER BY ordinal_position
+----
+a integer NULL 32 0 YES NULL
+"B c" "character varying" 10 NULL NULL YES NULL
+amount numeric NULL 10 2 YES NULL
+code character 3 NULL NULL YES NULL
+at "timestamp with time zone" NULL NULL NULL YES NULL
+tags ARRAY NULL NULL NULL YES NULL
+doc jsonb NULL NULL NULL YES NULL
+
+statement error (42601)
+CREATE TRANSIENT TABLE tr AS SELECT 1
+
+statement error (42601)
+CREATE TABLE bad (a,) AS SELECT 1
+
+statement error (42601)
+CREATE TABLE bad (a b) AS SELECT 1
+
+statement error (42601)
+CREATE TABLE bad (a, b)

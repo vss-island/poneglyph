@@ -932,9 +932,11 @@ impl Session {
                 prepared.plan_again(&self.catalog())?;
                 return Err(match plan {
                     Plan::Drop(_)
+                    | Plan::Truncate(_)
                     | Plan::Alter(_)
                     | Plan::User(_)
                     | Plan::CreateTable { .. }
+                    | Plan::CreateTableAs(_)
                     | Plan::CreateView(_)
                     | Plan::CreateIndex(_) => error,
                     _ => tables_changed(),
@@ -1147,8 +1149,17 @@ impl Session {
                     .await?;
                 Ok(Outcome::Done("CREATE TABLE"))
             }
+            Plan::CreateTableAs(plan) => self.create_table_as(plan).await,
             Plan::CreateIndex(index) => {
-                self.create_index(index).await?;
+                if index.is_concurrent && self.transaction.as_ref().is_some_and(|t| !t.implicit) {
+                    let message = "CREATE INDEX CONCURRENTLY cannot run inside a transaction block";
+                    return Err(SqlError::new(code::ACTIVE_TRANSACTION, message));
+                }
+                match index.is_unique {
+                    // It has to be compared with the rows that are there, like a constraint.
+                    true => self.alter(&index.as_change(), "CREATE INDEX").await?,
+                    false => self.create_index(index).await?,
+                }
                 Ok(Outcome::Done("CREATE INDEX"))
             }
             Plan::Drop(drop) => {
@@ -1160,6 +1171,11 @@ impl Session {
                 self.change_tables(tag, |open, db| open.drop_tables(db, drop))
                     .await?;
                 Ok(Outcome::Done(tag))
+            }
+            Plan::Truncate(plan) => {
+                self.change_tables("TRUNCATE TABLE", |open, db| open.truncate_tables(db, plan))
+                    .await?;
+                Ok(Outcome::Done("TRUNCATE TABLE"))
             }
             Plan::CreateView(plan) => {
                 self.change_tables("CREATE VIEW", |open, db| open.create_view(db, plan))
@@ -1176,21 +1192,7 @@ impl Session {
                     AlterPlan::Table { .. } => "ALTER TABLE",
                     AlterPlan::RenameIndex { .. } => "ALTER INDEX",
                 };
-                let mut unchecked = None;
-                let change = |open: &mut Open, db: &Database| {
-                    let (is_changed, left) = open.alter_table(db, alter)?;
-                    unchecked = left;
-                    Ok(is_changed)
-                };
-                self.change_tables(tag, change).await?;
-                if let Some(unchecked) = unchecked {
-                    // They run other statements.
-                    if self.catalog().place_among_new(unchecked.table).is_some() {
-                        Box::pin(self.check_own_rows(unchecked)).await?;
-                    } else {
-                        Box::pin(self.check_old_rows(unchecked)).await?;
-                    }
-                }
+                self.alter(alter, tag).await?;
                 Ok(Outcome::Done(tag))
             }
             Plan::Select(select) => {
@@ -1396,6 +1398,7 @@ impl Session {
                 table: table.name.clone(),
                 columns: unique.columns.clone(),
                 is_unique: true,
+                is_constraint: true,
                 is_filled: true,
             };
             open.writes.must_be_new.insert(open.writes.len());
@@ -1453,6 +1456,25 @@ impl Session {
             self.commit().await?;
         }
         Ok(())
+    }
+
+    async fn alter(&mut self, alter: &AlterPlan, tag: &str) -> Result<(), SqlError> {
+        let mut unchecked = None;
+        let change = |open: &mut Open, db: &Database| {
+            let (is_changed, left) = open.alter_table(db, alter)?;
+            unchecked = left;
+            Ok(is_changed)
+        };
+        self.change_tables(tag, change).await?;
+        let Some(unchecked) = unchecked else {
+            return Ok(());
+        };
+        // They run other statements.
+        if self.catalog().place_among_new(unchecked.table).is_some() {
+            Box::pin(self.check_own_rows(unchecked)).await
+        } else {
+            Box::pin(self.check_old_rows(unchecked)).await
+        }
     }
 
     /// Runs a statement that changes tables. `change` returns `false` if there is nothing to do.
@@ -2195,6 +2217,7 @@ impl Open {
         let catalog = self.own.catalog(db);
         let mut tables = BTreeMap::new();
         let mut numbers = BTreeSet::new();
+        let mut renewed = Vec::new();
         for name in &drop.names {
             let (table, index) = (catalog.table(name), catalog.index(name));
             let view = catalog.view(Some("public"), name);
@@ -2232,6 +2255,13 @@ impl Open {
                 (_, _, Some((_, index))) if index.unique.is_none() => {
                     numbers.insert(index.number);
                 }
+                (_, _, Some((table, index)))
+                    if index.unique.as_ref().is_some_and(|u| !u.is_constraint) =>
+                {
+                    numbers.insert(index.number);
+                    // Others would still write its entries otherwise.
+                    renewed.push(table.clone());
+                }
                 (_, _, Some((table, _))) => {
                     let message = format!(
                         "cannot drop index {name} because constraint {name} on table {} requires it",
@@ -2243,6 +2273,10 @@ impl Open {
             }
         }
         let mut change = Pending::default();
+        for table in renewed {
+            let new = (table.name.as_str().into(), table.encode());
+            change.redefined.insert(table.number, new);
+        }
         let names: Vec<_> = drop.names.iter().map(String::as_str).collect();
         let is_view = drop.kind == DropKind::View;
         let views = views_to_drop(&catalog, &names, is_view, drop.cascade)?;
@@ -3251,9 +3285,11 @@ fn failed_transaction() -> SqlError {
 
 mod cascade;
 mod copy;
+mod create_table_as;
 mod deferred;
 mod new_tables;
 mod prepare;
+mod truncate;
 mod unique;
 mod users;
 mod views;

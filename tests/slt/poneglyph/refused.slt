@@ -145,7 +145,7 @@ statement error (0A000)
 DELETE FROM information_schema.tables
 
 statement error (0A000)
-TRUNCATE t
+TRUNCATE TABLE IF EXISTS t
 
 statement error (42809)
 DROP VIEW t
@@ -173,9 +173,6 @@ CREATE TABLE u (a integer PRIMARY KEY, b integer REFERENCES t (a) MATCH FULL)
 
 statement error (0A000)
 CREATE TABLE u (a integer PRIMARY KEY, b interval day to second)
-
-statement error (42P16)
-CREATE TABLE u (a integer)
 
 statement error (0A000)
 CREATE TEMPORARY TABLE u (a integer PRIMARY KEY)

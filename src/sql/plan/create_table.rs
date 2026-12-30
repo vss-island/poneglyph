@@ -118,6 +118,10 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
     }
     let key = match keys.as_slice() {
         [key] => key.clone(),
+        [] if create.partition_by.is_none() => {
+            columns.push(Column::row_id());
+            vec![columns.len() - 1]
+        }
         [] => {
             return Err(bad(format!("table \"{name}\" needs a primary key"))
                 .hint("For example: id uuid PRIMARY KEY DEFAULT uuidv7()"));

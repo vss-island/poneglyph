@@ -93,6 +93,23 @@ After `FROM` or `USING` there can be all that a query can have there: several ta
   40001, and you [try again](../guides/transactions.md). Without `BEGIN`, the statement tries again by itself. What it has read in the other
   tables isn't checked again.
 
+## New tables from a query
+
+```sql
+INSERT INTO entries VALUES (5, 3, 15);
+CREATE TABLE totals AS SELECT account_id, sum(amount) AS total FROM entries GROUP BY account_id;
+SELECT * FROM totals;
+```
+
+```text
+ account_id | total
+------------+-------
+          3 |    15
+```
+
+The table has no primary key, no indexes and no constraints, and it is there together with its rows or not at all. The rows can have up to
+768 KiB. For more, make the table with `WITH NO DATA`, and fill it in parts.
+
 ## Changes in WITH
 
 One statement can make several changes, and use what they return:

@@ -164,7 +164,8 @@ Each value is a type (1) and its bytes. The type of the column is not needed to 
 | 15 | jsonb | length (4), UTF-8 |
 
 A row holds the values of all its columns in order. If its table got more columns later, the definition of the table says what the
-row has there, and dropped ones stay. Its key holds the columns of the primary key, in
+row has there, and dropped ones stay. A table without a primary key has a column more, with the name of a dropped one, that has a UUIDv7 as
+the key. Its key holds the columns of the primary key, in
 another form, in which the bytes of keys have the same order as their values. It has no types:
 
 | Value | Bytes |
@@ -246,6 +247,8 @@ versions of Poneglyph can't open a database with a user.
 
 Version 14 is for tables with an array or a `char` in a column. It has all that version 12 has. Older versions of Poneglyph can't open a
 database with such a table.
+
+Versions 16 and 17 are what 6 and 9 are for a `UNIQUE` constraint, for an index made with `CREATE UNIQUE INDEX`.
 
 Version 15 is a view, whose name is where tables have theirs: 15, its query as SQL text, the number of its columns, the name and the
 type of each, and the number of tables and other views that it reads. For each of these it has the name in the query, the

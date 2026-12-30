@@ -19,7 +19,8 @@ It also makes `ORDER BY … LIMIT` read only the first rows, in both directions,
   most of the table, it is slower than without an index.
 - **Don't index a balance.** Many transactions can't add to a row at once if the column that they change is in an index.
 - **It always has the order of the bytes.** So `varchar_pattern_ops` and `text_pattern_ops` are accepted and change nothing.
-- **`CREATE UNIQUE INDEX` doesn't exist.** Use a [`UNIQUE` constraint](constraints.md#unique). Indexes with `WHERE`, `INCLUDE`, `DESC` or expressions
+- **`CREATE UNIQUE INDEX`** does the same as a [`UNIQUE` constraint](constraints.md#unique), and takes as long. The words `CONCURRENTLY` change
+  nothing, because no index keeps anybody from writing. Indexes with `WHERE`, `INCLUDE`, `DESC` or expressions
   don't exist either.
 
 [The benchmarks](../benchmarks.md#indexes) show what an index costs and saves.

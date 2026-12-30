@@ -276,12 +276,12 @@ fn what_is_not_understood_is_refused() {
         "CREATE TABLE t (id int PRIMARY KEY) PARTITION BY RANGE (id)",
         "CREATE TABLE t (id int PRIMARY KEY, a int DEFAULT (SELECT 1))",
         "CREATE TABLE other.t (id int PRIMARY KEY)",
-        "CREATE TABLE t AS SELECT 1",
-        "CREATE UNIQUE INDEX i ON items (id)",
+        "CREATE TEMPORARY TABLE t AS SELECT 1",
+        "CREATE UNIQUE INDEX i ON items (id) WHERE id > 1",
         "DROP MATERIALIZED VIEW items",
         "DROP TABLE other.items",
         "DROP SEQUENCE items",
-        "TRUNCATE items",
+        "TRUNCATE TABLE IF EXISTS items",
         "COMMIT AND CHAIN",
         "ROLLBACK AND CHAIN",
         "BEGIN ISOLATION LEVEL SERIALIZABLE",
@@ -641,7 +641,10 @@ fn a_table_gets_its_key_and_its_place() {
     );
     let none = no_tables();
     for (sql, code) in [
-        ("CREATE TABLE t (a int)", code::BAD_TABLE),
+        (
+            "CREATE TABLE t (a int) PARTITION BY HASH (a)",
+            code::BAD_TABLE,
+        ),
         (
             "CREATE TABLE t (a int PRIMARY KEY, b int PRIMARY KEY)",
             code::BAD_TABLE,

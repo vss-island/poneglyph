@@ -103,6 +103,10 @@ pub(super) fn plan_set(set: &ast::Set) -> Result<Plan, SqlError> {
 }
 
 fn plan_copy_in_parts(values: &[Ast], is_local: bool) -> Result<Plan, SqlError> {
+    if values.len() > 1 {
+        let message = format!("SET {COPY_IN_PARTS} takes only one argument");
+        return Err(SqlError::new(code::INVALID_PARAMETER, message));
+    }
     let value = match values {
         [Ast::Value(value)] => value.value.clone().into_string(),
         _ => None,

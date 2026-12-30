@@ -27,7 +27,7 @@ use super::create_table::{
 use super::parse::SEQUENCE;
 use super::reference::plan_references;
 use super::write::default_value;
-use super::{NewUnique, Plan};
+use super::{IndexPlan, NewUnique, Plan};
 use crate::numbers::TableNumber;
 use crate::sql::bind::{name_of, split_name, stored_type};
 use crate::sql::catalog::{
@@ -83,6 +83,8 @@ pub(crate) enum TableChange {
         /// `NOT VALID`, so nobody has to look at the old rows.
         is_unchecked: bool,
     },
+    /// `CREATE UNIQUE INDEX`
+    AddUniqueIndex(IndexPlan),
     ValidateConstraint {
         name: String,
     },
@@ -378,8 +380,8 @@ struct Draft<'a> {
     user: &'a Arc<str>,
     /// How many columns the table had before.
     old_columns: usize,
-    /// The indexes of new `UNIQUE` constraints with their names and columns, and whether they have all rows.
-    uniques: Vec<(String, Vec<usize>, bool)>,
+    /// The new indexes that keep values apart, with their names.
+    uniques: Vec<(String, NewIndex)>,
     /// Those of columns that didn't number their rows before, with their names.
     sequences: Vec<(String, NewSequence)>,
     /// The constraints that the old rows have to be checked for, and whether they are new.
@@ -518,10 +520,8 @@ impl Constraint {
                 let (index, unique) = self.unique(table).expect("it isn't valid yet");
                 if is_met {
                     let filled = NewIndex {
-                        table: table.name.clone(),
-                        columns: index.columns.clone(),
-                        is_unique: true,
                         is_filled: true,
+                        ..NewIndex::of(table, index)
                     };
                     let new = (unique.name.as_str().into(), filled.encode());
                     change.redefined.insert(index.number, new);
@@ -658,10 +658,13 @@ impl AlterPlan {
             draft.change(change)?;
         }
         let is_constraint = |change: &TableChange| {
-            use TableChange::{AddConstraint, SetNotNull, ValidateConstraint};
+            use TableChange::{AddConstraint, AddUniqueIndex, SetNotNull, ValidateConstraint};
             matches!(
                 change,
-                AddConstraint { .. } | SetNotNull { .. } | ValidateConstraint { .. }
+                AddUniqueIndex(_)
+                    | AddConstraint { .. }
+                    | SetNotNull { .. }
+                    | ValidateConstraint { .. }
             )
         };
         if !table.is_new && !draft.unchecked.is_empty() && !changes.iter().all(is_constraint) {
@@ -796,6 +799,15 @@ impl<'a> Draft<'a> {
                 constraint,
                 is_unchecked,
             } => self.add_constraint(constraint, *is_unchecked),
+            TableChange::AddUniqueIndex(plan) => {
+                let (name, index) = plan.resolve(&self.table, |name| self.is_taken(name))?;
+                if !self.is_taken(&name) {
+                    self.add_unique_index(name, index.columns, false);
+                } else if !plan.if_not_exists {
+                    self.check_new_name(&name)?;
+                }
+                Ok(())
+            }
             TableChange::ValidateConstraint { name } => {
                 let of_reference = Constraint::Reference(name.clone());
                 let of_check = Constraint::Check(name.clone());
@@ -866,12 +878,12 @@ impl<'a> Draft<'a> {
                 if table.checks.len() + table.references.len() < before {
                     return Ok(());
                 }
-                let is_it = |(index, i): &(String, TableIndex)| i.unique.is_some() && index == name;
+                let is_it = |(index, i): &(String, TableIndex)| i.is_constraint() && index == name;
                 if let Some(position) = self.indexes.iter().position(is_it) {
                     self.indexes.remove(position);
                     return Ok(());
                 }
-                if *name == format!("{}_pkey", self.table.name) {
+                if Some(name) == self.table.key_name().as_ref() {
                     return Err(SqlError::unsupported("dropping a primary key"));
                 }
                 if *if_exists {
@@ -1046,12 +1058,18 @@ impl<'a> Draft<'a> {
             self.is_taken(name) || (!has_name && self.has_constraint(name))
         })?;
         self.check_new_constraint(&name)?;
+        self.add_unique_index(name, new.columns, true);
+        Ok(())
+    }
+
+    /// Adds an index that keeps the values of these columns apart. Its name must be free.
+    fn add_unique_index(&mut self, name: String, columns: Vec<usize>, is_constraint: bool) {
         // Rows without a value have no entry.
         let has_none = |index: &usize| {
             let is_new = *index >= self.old_columns;
             is_new && self.table.columns[*index].missing == Some(Value::Null)
         };
-        let is_filled = new.columns.iter().any(has_none);
+        let is_filled = columns.iter().any(has_none);
         if !is_filled {
             let constraint = Constraint::Unique {
                 name: name.clone(),
@@ -1059,8 +1077,14 @@ impl<'a> Draft<'a> {
             };
             self.unchecked.push((constraint, true));
         }
-        self.uniques.push((name, new.columns, is_filled));
-        Ok(())
+        let index = NewIndex {
+            table: self.table.name.clone(),
+            columns,
+            is_unique: true,
+            is_constraint,
+            is_filled,
+        };
+        self.uniques.push((name, index));
     }
 
     /// The table that a new foreign key refers to.
@@ -1076,9 +1100,12 @@ impl<'a> Draft<'a> {
         let mut indexes = self.indexes.iter();
         self.table.checks.iter().any(|check| check.name == name)
             || self.table.references.iter().any(|r| r.name == name)
-            || indexes.any(|(index, i)| i.unique.is_some() && index == name)
-            || self.uniques.iter().any(|(new, ..)| new == name)
-            || name == format!("{}_pkey", self.table.name)
+            || indexes.any(|(index, i)| i.is_constraint() && index == name)
+            || self
+                .uniques
+                .iter()
+                .any(|(new, i)| i.is_constraint && new == name)
+            || self.table.key_name().is_some_and(|key| name == key)
     }
 
     fn check_new_constraint(&self, name: &str) -> Result<(), SqlError> {
@@ -1098,6 +1125,12 @@ impl<'a> Draft<'a> {
         let name = match constraint {
             TableConstraint::Check(check) => check.name.as_ref(),
             TableConstraint::ForeignKey(key) => key.name.as_ref(),
+            TableConstraint::PrimaryKey(_) if self.table.key_name().is_none() => {
+                let what = "adding a primary key to a table that was made without one";
+                return Err(SqlError::unsupported(what).hint(
+                    "Name it in CREATE TABLE. Or use UNIQUE and NOT NULL, which keep the values apart as well.",
+                ));
+            }
             TableConstraint::PrimaryKey(_) => {
                 let table = &self.table.name;
                 let message =
@@ -1191,7 +1224,7 @@ impl<'a> Draft<'a> {
     fn rename_constraint(&mut self, name: &str, to: &str) -> Result<(), SqlError> {
         let of_index = |name: &str| {
             let mut indexes = self.indexes.iter();
-            indexes.any(|(index, i)| i.unique.is_some() && index == name)
+            indexes.any(|(index, i)| i.is_constraint() && index == name)
         };
         let has = |name: &str| {
             self.table.checks.iter().any(|check| check.name == name)
@@ -1199,7 +1232,7 @@ impl<'a> Draft<'a> {
                 || of_index(name)
         };
         if !has(name) {
-            if name == format!("{}_pkey", self.table.name) {
+            if self.table.key_name().is_some_and(|key| name == key) {
                 return Err(SqlError::unsupported("renaming a primary key"));
             }
             let table = &self.table.name;
@@ -1245,12 +1278,7 @@ impl<'a> Draft<'a> {
                 continue;
             };
             if is_renamed || *new_name != name {
-                let definition = NewIndex {
-                    table: table.name.clone(),
-                    columns: index.columns.clone(),
-                    is_unique: index.unique.is_some(),
-                    is_filled: index.unique.as_ref().is_none_or(|unique| unique.is_filled),
-                };
+                let definition = NewIndex::of(table, &index);
                 let new = (new_name.as_str().into(), definition.encode());
                 pending.redefined.insert(index.number, new);
             }
@@ -1303,13 +1331,8 @@ impl<'a> Draft<'a> {
             table: old.number,
             constraints: self.unchecked,
         };
-        let indexes = self.uniques.into_iter().map(|(name, columns, is_filled)| {
-            let index = NewIndex {
-                table: table.name.clone(),
-                columns,
-                is_unique: true,
-                is_filled,
-            };
+        let indexes = self.uniques.into_iter().map(|(name, mut index)| {
+            index.table.clone_from(&table.name);
             (name, index)
         });
         let sequences = self.sequences.into_iter().map(|(name, mut new)| {
