@@ -212,13 +212,25 @@ impl Running {
 
     /// Runs on a shard's thread. Returns `None` if it has to pause. Then it must be called again.
     pub fn run(&mut self, state: &State, pace: &Pace) -> Option<Result<PartResult, SqlError>> {
+        self.run_as_of(None, state, pace)
+    }
+
+    /// The same for [`ReadAt::Latest`] if what is there now isn't confirmed yet, but what was there at a time is.
+    pub fn run_as_of(
+        &mut self,
+        confirmed: Option<Time>,
+        state: &State,
+        pace: &Pace,
+    ) -> Option<Result<PartResult, SqlError>> {
         let whole = Pace::to_the_end();
         let pace = if self.scan.is_whole { &whole } else { pace };
         let time = match self.scan.at {
             ReadAt::AsOf(time) => time,
-            ReadAt::Latest => state.latest_time(match self.scan.accesses.as_slice() {
-                [Access::Row(key)] => Some(key),
-                _ => None,
+            ReadAt::Latest => confirmed.unwrap_or_else(|| {
+                state.latest_time(match self.scan.accesses.as_slice() {
+                    [Access::Row(key)] => Some(key),
+                    _ => None,
+                })
             }),
         };
         match self.step(state, time, pace) {

@@ -307,7 +307,7 @@ impl Cluster {
                     },
                 };
                 self.inboxes[shard].push_front(question);
-                self.handle(shard, 6)
+                self.handle(shard, 6, true)
             }
             false => self.shards[shard].recover(),
         };

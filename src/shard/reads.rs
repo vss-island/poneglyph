@@ -11,6 +11,73 @@ pub(super) struct WaitingRead {
     pub(super) first: Option<(Scope, Time)>,
 }
 
+/// What a shard was before a batch.
+///
+/// Everything that the batch writes for its own transactions has a later time than `at`. Only a transaction of another
+/// shard can be posted with an earlier time, and only if it held something before. If that matters to a read, the read has
+/// to wait anyway, because its client can know more than the shard did.
+pub(super) struct Before {
+    at: Time,
+    /// The latest time as of which a read can look at everything.
+    everything_at: Time,
+    /// Whether another shard's transaction held something.
+    has_unsettled: bool,
+    /// What such transactions held that have ended in the batch.
+    ended: HashSet<Key>,
+    /// Whether tables or indexes change. The state doesn't remember how they were.
+    changes_tables: bool,
+}
+
+impl Before {
+    pub fn new<S: Storage, T>(shard: &Shard<S, T>) -> Self {
+        let state = &shard.state;
+        Self {
+            at: shard.clock.get(),
+            everything_at: shard.clock.get().min(state.latest_time(None)),
+            has_unsettled: state.is_held_by_others(),
+            ended: HashSet::new(),
+            changes_tables: false,
+        }
+    }
+
+    /// Notes what matters about a record before the state gets it.
+    pub fn note(&mut self, record: &Record, state: &State) {
+        let is_of_row = |write: &LoggedWrite| matches!(write.key(), Key::Row(_));
+        match record {
+            Record::Applied { writes } | Record::Decided { writes, .. } => {
+                self.changes_tables |= !writes.iter().all(is_of_row);
+            }
+            Record::Posted { attempt, .. } | Record::Released { attempt } => {
+                let hold = state.hold(*attempt);
+                let writes = hold.iter().flat_map(|hold| &hold.writes);
+                for write in writes {
+                    self.changes_tables |= !is_of_row(write);
+                    self.ended.insert(write.key());
+                }
+            }
+            // Only older versions logged it.
+            Record::Committed { .. } => self.changes_tables = true,
+            _ => {}
+        }
+    }
+
+    /// The time for a read, or nothing if it has to wait. `holds` finds those that it would have to wait for now.
+    fn settled_at(&self, scope: &Scope, holds: impl FnOnce() -> Vec<Attempt>) -> Option<Time> {
+        if self.changes_tables {
+            return None;
+        }
+        match scope {
+            Scope::All => (!self.has_unsettled).then_some(self.everything_at),
+            Scope::Row(key) => {
+                let is_settled = !self.has_unsettled
+                    || !self.ended.contains(&Key::Row(key.clone())) && holds().is_empty();
+                is_settled.then_some(self.at)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Answers a read. Returns what is left of it if it has to pause.
 pub(crate) fn read(state: &State, read: ReadFn, pace: &Pace) -> Option<Rest> {
     // A read changes nothing, so if one panics, the shard is still good. The caller sees that its
@@ -29,25 +96,76 @@ impl<S: Storage, T> Shard<S, T> {
         self.paused.extend(rest);
     }
 
-    /// The read that has paused for the longest time.
-    pub fn next_paused(&mut self) -> Option<Rest> {
-        self.paused.pop_front()
-    }
-
-    /// Keeps what is left of some reads for later.
-    pub fn pause(&mut self, reads: impl IntoIterator<Item = Rest>) {
-        self.paused.extend(reads);
-    }
-
     /// The state for a read that can be done right now, because there is nothing that it has to wait for. See
     /// [`Input::Read`] for all others.
     ///
     /// If this gives the states of several shards at the same moment, a transaction is in all of them or in none: from
     /// before it is decided until a shard has posted it, that shard holds something for it.
-    pub fn settled(&self, scope: &Scope) -> Option<&State> {
+    ///
+    /// While a batch is being written, this gives a time too. As of that time, the state is what it was before the batch.
+    /// Nobody can know more yet.
+    pub fn settled(&self, scope: &Scope) -> Option<(&State, Option<Time>)> {
+        if let Some(before) = &self.before {
+            let holds = || self.unsettled(scope.clone());
+            let at = before.settled_at(scope, holds)?;
+            return self
+                .state
+                .has_rows_at(at)
+                .then_some((&self.state, Some(at)));
+        }
         assert!(!self.is_unconfirmed, "it may be taken back");
         let is_settled = !self.state.has_holds() || self.unsettled(scope.clone()).is_empty();
-        is_settled.then_some(&self.state)
+        is_settled.then_some((&self.state, None))
+    }
+
+    /// Takes in a batch that only wants to know something, if it can have that at once. The caller must do the reads that
+    /// this returns with [`read`], and keep what is left of them for later. If the batch needs more, it comes back.
+    ///
+    /// Then the shard doesn't have to be locked for a change, so others can look at it all the time. This is only for a shard
+    /// without copies. With them, even an answer has to be confirmed, because another copy can lead by now.
+    pub fn take_in_reads(
+        &self,
+        inputs: Vec<Input<T>>,
+        now: Time,
+    ) -> Result<Vec<ReadFn>, Vec<Input<T>>> {
+        assert!(!self.is_unconfirmed, "it may be taken back");
+        let is_ready = |input: &Input<T>| match input {
+            Input::Read { scope, .. } => self.is_ready_for(scope),
+            Input::Clock(_) => true,
+            _ => false,
+        };
+        if !inputs.iter().all(is_ready) {
+            return Err(inputs);
+        }
+        self.clock.raise(now);
+        let mut reads = Vec::new();
+        for input in inputs {
+            match input {
+                Input::Read { scope, run } => {
+                    if let Scope::Snapshot(at) = scope {
+                        self.clock.raise(at);
+                    }
+                    reads.push(run);
+                }
+                Input::Clock(tell) => tell(self.clock.get()),
+                _ => unreachable!("none of these is ready"),
+            }
+        }
+        Ok(reads)
+    }
+
+    /// Whether a new read of this has to wait for nothing, not even for a record that has to be written first.
+    fn is_ready_for(&self, scope: &Scope) -> bool {
+        let is_closed = match scope {
+            Scope::Snapshot(at) => self.is_closed(*at),
+            _ => true,
+        };
+        is_closed && (!self.state.has_holds() || self.unsettled(scope.clone()).is_empty())
+    }
+
+    /// Whether everything that is posted from now on has a later time, also after a restart, once the clock is there.
+    fn is_closed(&self, at: Time) -> bool {
+        at <= self.position().last_at.max(self.state.ceiling())
     }
 
     /// Whether a read has paused.
@@ -124,8 +242,8 @@ impl<S: Storage, T> Shard<S, T> {
 
     /// Makes sure that nothing is posted up to `at` any more, except by the holds that are here now.
     pub(super) fn close(&mut self, at: Time) -> Result<(), StorageError> {
-        self.clock = self.clock.max(at);
-        if at > self.log.position().last_at.max(self.state.ceiling()) {
+        self.clock.raise(at);
+        if !self.is_closed(at) {
             let until = at.saturating_add(CEILING_MARGIN);
             self.write(Record::Ceiling { until })?;
         }

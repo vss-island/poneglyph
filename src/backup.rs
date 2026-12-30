@@ -847,7 +847,7 @@ mod tests {
         ledger.ends([ShardId(3)], start + 2 * HOUR, soon()).unwrap();
         let insert = async |shard| {
             let row = crate::sim::insert(shard, 1, 0);
-            let receipt = ledger.commit(crate::sim::all_of([row])).await;
+            let receipt = ledger.commit(crate::sim::all_of([row]), true).await;
             receipt.unwrap().posted_at
         };
         let on_3 = insert(3).await;

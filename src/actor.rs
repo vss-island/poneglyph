@@ -1,8 +1,8 @@
 //! The actor runtime: it gives each shard a mailbox and something to run on.
 //!
 //! A shard actor owns its log and rows, and only talks to the others by messages. Nobody else changes
-//! what it has. But while it does nothing, clients of this node may look at it (see [`Shared`]), which
-//! is faster than a message and an answer. A shard can also be on another node, and [`Places`] knows
+//! what it has. But while it isn't changing that, clients of this node may look at it, and while it sleeps, they may even
+//! commit a small change in its place (see [`Shared`]). That is faster than a message and an answer. A shard can also be on another node, and [`Places`] knows
 //! which one. That makes no difference to the shards. All the rules live in [`Shard`], which knows
 //! nothing about threads, mailboxes or nodes. That leaves this file and [`Storage`] as the only
 //! parts to replace when shards move to one thread per core.
@@ -10,7 +10,7 @@
 //! For now every actor has its own thread, and a disk sync blocks that thread. Sharing a core
 //! between shards will need a sync that doesn't block.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
@@ -41,6 +41,8 @@ mod copy;
 
 /// The most messages an actor handles with one disk sync.
 const MAX_BATCH: usize = 4096;
+/// The most changes of a transaction that a client's thread makes itself.
+const MAX_WRITES_HERE: usize = 32;
 /// How long a shard goes on with a read between two batches at most. If the batches take longer than
 /// that, commits go first.
 const MAX_READING_TIME: Duration = Duration::from_millis(2);
@@ -84,6 +86,8 @@ pub(crate) enum Mail {
     Copy(Box<raft::prelude::Message>),
     /// Only for the leader of a shard with several copies.
     Change(Change, Responder),
+    /// There is something to do that nobody else tells the actor of.
+    Nudge,
     Stop,
 }
 
@@ -397,8 +401,41 @@ impl Places {
 
     /// Commits a transaction on the shard that must coordinate it. If the shard has stopped,
     /// `reply_to` is dropped without an answer.
-    pub fn commit(&self, shard: ShardId, transaction: Transaction, reply_to: ReplyTo) {
-        let place = &self.read()[usize::from(shard.0)];
+    ///
+    /// If this thread `can_wait` for the disk, and does nothing for anybody else, it may commit the transaction itself.
+    /// That saves waking up the actor and being woken up.
+    pub fn commit(
+        &self,
+        shard: ShardId,
+        transaction: Transaction,
+        reply_to: ReplyTo,
+        can_wait: bool,
+    ) {
+        let places = self.read();
+        let place = &places[usize::from(shard.0)];
+        let count = u16::try_from(places.len()).ok().and_then(ShardCount::new);
+        let count = count.expect("that many shards");
+        if can_wait
+            && transaction.len() <= MAX_WRITES_HERE
+            && place.is_running
+            && let (At::Here(mailbox), Some(glass)) = (&place.at, &place.glass)
+            && transaction
+                .writes
+                .iter()
+                .all(|w| w.key().shard(count) == shard)
+        {
+            let (mailbox, glass) = (mailbox.clone(), glass.clone());
+            drop(places); // The answers need it again.
+            let input = Input::Commit {
+                reply_to,
+                transaction,
+            };
+            if let Some(input) = glass.commit(shard, input, self, &mailbox) {
+                // If it stopped since, dropping the message says so.
+                let _ = mailbox.send(Mail::Input(input));
+            }
+            return;
+        }
         match &place.at {
             // A shard that has failed drops the message, and then the client hears why.
             At::Here(_) if place.is_running || place.failure.is_some() => {
@@ -464,7 +501,7 @@ impl Places {
     pub fn look<R>(
         &self,
         shards: &[(ShardId, Scope)],
-        read: impl FnOnce(&[&State]) -> R,
+        read: impl FnOnce(&[(&State, Option<Time>)]) -> R,
     ) -> Result<R, CantLook> {
         let places = self.read();
         let glass = |shard: &ShardId| {
@@ -641,11 +678,20 @@ pub(crate) enum CantLook {
 
 /// A shard that its actor shares with short reads.
 ///
-/// The actor has it for itself while it does something, so most messages still find a shard without locks. While it
-/// waits for messages, the thread that wants to know something can look for itself. That saves two thread
-/// switches, which take longer than most reads.
+/// The actor has it for itself while it changes something. At all other times, also while it waits for the disk or reads,
+/// the thread that wants to know something can look for itself. That saves two thread switches, which take longer than
+/// most reads.
+///
+/// A client whose thread has nothing else to do can also make a small change itself while the actor sleeps, see
+/// [`Glass::commit`].
 struct Shared<S> {
     inside: RwLock<Inside<S>>,
+    /// Not while the actor waits for messages. Once it has stopped, it stays awake.
+    is_awake: AtomicBool,
+    /// One batch after the other.
+    turn: Mutex<Option<StorageError>>,
+    /// The reads that go on later. If they were in the shard, the actor would have to lock it for each.
+    paused: Mutex<VecDeque<Rest>>,
 }
 
 struct Inside<S> {
@@ -660,12 +706,21 @@ struct Inside<S> {
 trait Glass: Send + Sync {
     /// Returns nothing if the actor is busy, or has stopped.
     fn look(&self) -> Option<Box<dyn View + '_>>;
+
+    /// Commits on this thread, which waits for the disk. Gives the message back if the actor has to do it.
+    fn commit(
+        &self,
+        shard: ShardId,
+        input: Input<ReplyTo>,
+        places: &Places,
+        mailbox: &Sender<Mail>,
+    ) -> Option<Input<ReplyTo>>;
 }
 
 /// As long as this is there, the actor can't change the shard.
 trait View {
     /// See [`Shard::settled`].
-    fn settled(&self, scope: &Scope) -> Option<&State>;
+    fn settled(&self, scope: &Scope) -> Option<(&State, Option<Time>)>;
 }
 
 impl<S: Storage + Send + Sync> Glass for Shared<S> {
@@ -674,10 +729,52 @@ impl<S: Storage + Send + Sync> Glass for Shared<S> {
         let inside = self.inside.try_read().ok()?;
         (inside.is_clear && inside.shard.is_some()).then(|| Box::new(inside) as _)
     }
+
+    fn commit(
+        &self,
+        shard: ShardId,
+        input: Input<ReplyTo>,
+        places: &Places,
+        mailbox: &Sender<Mail>,
+    ) -> Option<Input<ReplyTo>> {
+        let Some(mut turn) = self.try_turn() else {
+            return Some(input);
+        };
+        // The actor has to notice a panic, too.
+        let mut nudge = Nudge {
+            mailbox,
+            is_needed: true,
+        };
+        let has_waited = self.get(Shard::is_waiting);
+        match self.handle(shard, vec![input], places) {
+            Ok(()) => {
+                let needs_actor = |shard: &Shard<S, ReplyTo>| {
+                    shard.has_work() || shard.is_waiting() && !has_waited
+                };
+                nudge.is_needed = self.is_reading() || self.get(needs_actor);
+            }
+            Err(e) => *turn = Some(e),
+        }
+        None
+    }
+}
+
+/// Wakes the actor when it is dropped, if that is needed.
+struct Nudge<'a> {
+    mailbox: &'a Sender<Mail>,
+    is_needed: bool,
+}
+
+impl Drop for Nudge<'_> {
+    fn drop(&mut self) {
+        if self.is_needed {
+            let _ = self.mailbox.send(Mail::Nudge);
+        }
+    }
 }
 
 impl<S: Storage> View for RwLockReadGuard<'_, Inside<S>> {
-    fn settled(&self, scope: &Scope) -> Option<&State> {
+    fn settled(&self, scope: &Scope) -> Option<(&State, Option<Time>)> {
         self.shard.as_ref()?.settled(scope)
     }
 }
@@ -693,15 +790,20 @@ impl<S: Storage> Owned<S> {
         };
         Self(Arc::new(Shared {
             inside: RwLock::new(inside),
+            is_awake: AtomicBool::new(true),
+            turn: Mutex::new(None),
+            paused: Mutex::default(),
         }))
     }
+}
 
+impl<S: Storage> Shared<S> {
     /// Does something to the shard while nobody looks.
     fn change<R>(
         &self,
         f: impl FnOnce(&mut Shard<S, ReplyTo>) -> Result<R, StorageError>,
     ) -> Result<R, StorageError> {
-        let mut inside = self.0.inside.write().expect("only this thread writes");
+        let mut inside = self.inside.write().expect("only a bug can poison it");
         inside.is_clear = false;
         let result = f(inside.shard.as_mut().expect("the actor still runs"))?;
         inside.is_clear = true;
@@ -709,44 +811,111 @@ impl<S: Storage> Owned<S> {
     }
 
     /// Answers some reads. Others can look at the shard meanwhile.
-    fn read(&self, reads: Vec<ReadFn>) -> Result<(), StorageError> {
+    fn read(&self, reads: Vec<ReadFn>) {
         if reads.is_empty() {
-            return Ok(());
+            return;
         }
         let rest: Vec<_> = self.get(|shard| {
             let read = |read| shard::read(shard.state(), read, &Pace::time(READING_TIME));
             reads.into_iter().filter_map(read).collect()
         });
-        self.pause(rest)
+        self.paused().extend(rest);
     }
 
     /// Goes on with the read that has paused for the longest time.
-    fn read_on(&self, pace: &Pace) -> Result<(), StorageError> {
-        if !self.get(Shard::is_reading) {
-            return Ok(());
+    fn read_on(&self, pace: &Pace) {
+        let next = self.paused().pop_front();
+        if let Some(Rest(read)) = next {
+            let rest = self.get(|shard| shard::read(shard.state(), read, pace));
+            self.paused().extend(rest);
         }
-        let Some(Rest(read)) = self.change(|shard| Ok(shard.next_paused()))? else {
-            return Ok(());
-        };
-        let rest = self.get(|shard| shard::read(shard.state(), read, pace));
-        self.pause(rest.into_iter().collect())
     }
 
-    fn pause(&self, reads: Vec<Rest>) -> Result<(), StorageError> {
-        if reads.is_empty() {
-            return Ok(());
-        }
-        self.change(|shard| {
-            shard.pause(reads);
-            Ok(())
-        })
+    fn paused(&self) -> MutexGuard<'_, VecDeque<Rest>> {
+        self.paused.lock().expect("only a bug can poison it")
+    }
+
+    fn is_reading(&self) -> bool {
+        !self.paused().is_empty()
     }
 
     fn get<R>(&self, f: impl FnOnce(&Shard<S, ReplyTo>) -> R) -> R {
-        let inside = self.0.inside.read().expect("only this thread writes");
+        let inside = self.inside.read().expect("only a bug can poison it");
         f(inside.shard.as_ref().expect("the actor still runs"))
     }
+
+    /// Handles some messages with one disk sync. Only for who has the turn.
+    fn handle(
+        &self,
+        own_id: ShardId,
+        inputs: Vec<Input<ReplyTo>>,
+        places: &Places,
+    ) -> Result<(), StorageError> {
+        // While the shard is locked for a change, nobody can look at it, and whoever wants to sends another message. So it
+        // isn't locked for those.
+        let inputs = match self.get(|shard| shard.take_in_reads(inputs, now())) {
+            Ok(reads) => {
+                self.read(reads);
+                return Ok(());
+            }
+            Err(inputs) => inputs,
+        };
+        // Those who get an answer can look at the shard again at once.
+        let (mut unwritten, outputs) = self.change(|shard| {
+            let unwritten = shard.handle_unwritten(inputs, now())?;
+            if !unwritten.is_empty() {
+                return Ok((Some(unwritten), None));
+            }
+            shard.written(unwritten);
+            Ok((None, Some(shard.confirm_changes())))
+        })?;
+        // Others can look at what was there before while the disk works.
+        if let Some(unwritten) = &mut unwritten {
+            unwritten.write()?;
+        }
+        let (outputs, ready) = match outputs {
+            Some(outputs) => outputs,
+            None => self.change(|shard| {
+                shard.written(unwritten.expect("there is one or the other"));
+                Ok(shard.confirm_changes())
+            })?,
+        };
+        places.deliver(own_id, outputs);
+        self.read(ready);
+        self.change(Shard::maintain)
+    }
+
+    /// Gives the actor the turn, or the failure that somebody else had with the shard.
+    fn wake(&self) -> Result<Turn<'_>, StorageError> {
+        // First of all, so that nobody else takes one turn after the other.
+        self.is_awake.store(true, Ordering::SeqCst);
+        let mut turn = self.turn.lock().expect("only a bug can poison it");
+        match turn.take() {
+            Some(failure) => Err(failure),
+            None => Ok(turn),
+        }
+    }
+
+    /// Lets others have turns until the actor wakes up.
+    fn sleep(&self, turn: Turn<'_>) {
+        self.is_awake.store(false, Ordering::SeqCst);
+        drop(turn);
+    }
+
+    /// Takes the turn, if the actor sleeps and nobody else has it.
+    fn try_turn(&self) -> Option<Turn<'_>> {
+        let is_awake = || self.is_awake.load(Ordering::SeqCst);
+        if is_awake() {
+            return None;
+        }
+        let turn = self.turn.try_lock().ok()?;
+        // The actor can have been there in the meantime, for the last time even.
+        (!is_awake() && turn.is_none()).then_some(turn)
+    }
 }
+
+/// Who has it can change the shard. It holds a failure that the actor has to hear of.
+type Turn<'a> = MutexGuard<'a, Option<StorageError>>;
 
 impl<S> Drop for Owned<S> {
     fn drop(&mut self) {
@@ -758,6 +927,9 @@ impl<S> Drop for Owned<S> {
         let shard = inside.shard.take();
         drop(inside);
         drop(shard);
+        // Whoever waits for one of these hears that the shard has stopped.
+        let paused = self.0.paused.lock();
+        paused.unwrap_or_else(PoisonError::into_inner).clear();
     }
 }
 
@@ -935,8 +1107,8 @@ impl Drop for Peers {
 }
 
 fn run<S: Storage>(shard: Owned<S>, inbox: Receiver<Mail>, peers: Peers) -> Option<LogPosition> {
-    match handle_mail(&shard, &inbox, &peers) {
-        Ok(()) => Some(shard.get(Shard::position)),
+    match handle_mail(&shard.0, &inbox, &peers) {
+        Ok(()) => Some(shard.0.get(Shard::position)),
         Err(e) => {
             // Clients see the failure when `shard` and `inbox` are dropped, which is after this.
             let mut places = peers.places.write();
@@ -947,11 +1119,12 @@ fn run<S: Storage>(shard: Owned<S>, inbox: Receiver<Mail>, peers: Peers) -> Opti
 }
 
 fn handle_mail<S: Storage>(
-    shard: &Owned<S>,
+    shard: &Shared<S>,
     inbox: &Receiver<Mail>,
     peers: &Peers,
 ) -> Result<(), StorageError> {
     let mut last_reminder = Instant::now();
+    let mut turn = shard.wake()?;
     loop {
         if last_reminder.elapsed() >= REMIND {
             last_reminder = Instant::now();
@@ -963,22 +1136,27 @@ fn handle_mail<S: Storage>(
         let first = match inbox.try_recv() {
             Ok(mail) => mail,
             // Use the time for work that would otherwise get in the way of later requests.
-            Err(TryRecvError::Empty) if shard.get(|s| s.has_work() || s.is_reading()) => {
-                shard.read_on(&Pace::time(READING_TIME))?;
-                shard.change(Shard::work)?;
+            Err(TryRecvError::Empty) if shard.is_reading() || shard.get(Shard::has_work) => {
+                shard.read_on(&Pace::time(READING_TIME));
+                if shard.get(Shard::has_work) {
+                    shard.change(Shard::work)?;
+                }
                 continue;
             }
-            Err(_) if shard.get(Shard::is_waiting) => {
-                match inbox.recv_timeout(REMIND.saturating_sub(last_reminder.elapsed())) {
+            Err(_) => {
+                let is_waiting = shard.get(Shard::is_waiting);
+                shard.sleep(turn);
+                let mail = match is_waiting {
+                    true => inbox.recv_timeout(REMIND.saturating_sub(last_reminder.elapsed())),
+                    false => inbox.recv().map_err(RecvTimeoutError::from),
+                };
+                turn = shard.wake()?;
+                match mail {
                     Ok(mail) => mail,
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
-            Err(_) => match inbox.recv() {
-                Ok(mail) => mail,
-                Err(_) => break,
-            },
         };
         // Whatever arrived during the last sync becomes the next batch.
         let mut inputs = Vec::new();
@@ -990,6 +1168,7 @@ fn handle_mail<S: Storage>(
             match mail {
                 Mail::Input(input) => inputs.push(input),
                 Mail::Copy(_) | Mail::Change(..) => unreachable!("there are no other copies"),
+                Mail::Nudge => {}
                 Mail::Stop => {
                     stopping = true;
                     break;
@@ -997,23 +1176,16 @@ fn handle_mail<S: Storage>(
             }
         }
         let start = Instant::now();
-        // Those who get an answer can look at the shard again at once.
-        let (outputs, ready) = shard.change(|shard| {
-            shard.handle(inputs, now())?;
-            Ok(shard.confirm_changes())
-        })?;
-        peers.deliver(outputs);
-        shard.read(ready)?;
-        shard.change(Shard::maintain)?;
+        shard.handle(peers.own_id, inputs, &peers.places)?;
         if stopping {
-            while shard.get(Shard::is_reading) {
-                shard.read_on(&Pace::to_the_end())?;
+            while shard.is_reading() {
+                shard.read_on(&Pace::to_the_end());
             }
             break;
         }
         // If there is always more to do, reads get half of the time.
         let time = start.elapsed().clamp(READING_TIME, MAX_READING_TIME);
-        shard.read_on(&Pace::time(time))?;
+        shard.read_on(&Pace::time(time));
     }
     Ok(())
 }
@@ -1103,6 +1275,16 @@ mod tests {
 
     #[test]
     fn a_failed_disk_stops_one_shard_and_hangs_nobody() {
+        fail_a_disk(false);
+    }
+
+    #[test]
+    fn a_disk_that_fails_for_a_client_stops_the_shard_too() {
+        fail_a_disk(true);
+    }
+
+    /// The first to notice is a client who commits on its own thread, or the actor.
+    fn fail_a_disk(can_wait: bool) {
         let switches = [(); 2].map(|_| std::sync::Arc::default());
         let shards = (0..2u16)
             .map(|i| {
@@ -1133,6 +1315,7 @@ mod tests {
                 transaction.coordinator(ShardCount::new(2).unwrap()),
                 transaction,
                 ReplyTo::Client(channel),
+                can_wait,
             );
             reply.blocking_recv().ok()
         };
@@ -1151,7 +1334,7 @@ mod tests {
         // As long as somebody looks at the shards, none of them changes.
         let scopes = [0, 1].map(|shard| (ShardId(shard), all().scope()));
         let look = |shards: &[(ShardId, Scope)]| {
-            let has = |state: &&State| {
+            let has = |(state, _): &(&State, Option<Time>)| {
                 let row = state.row_with_key(ROWS, &row_key(0, 5).key, Time::MAX);
                 row.unwrap().is_some()
             };
@@ -1159,7 +1342,7 @@ mod tests {
                 let before: Vec<_> = states.iter().map(has).collect();
                 let (channel, reply) = oneshot::channel();
                 let change = all_of([insert(0, 5, 1), insert(1, 5, 2)]);
-                places.commit(ShardId(0), change, ReplyTo::Client(channel));
+                places.commit(ShardId(0), change, ReplyTo::Client(channel), false);
                 std::thread::sleep(Duration::from_millis(20));
                 assert_eq!(states.iter().map(has).collect::<Vec<_>>(), before);
                 (before, reply)
@@ -1181,6 +1364,27 @@ mod tests {
         assert_eq!(again.duplicates.len(), 2);
 
         switches[1].store(true, std::sync::atomic::Ordering::SeqCst);
+        if can_wait {
+            let (mailbox, glass) = match &places.read()[1] {
+                Place {
+                    at: At::Here(mailbox),
+                    glass: Some(glass),
+                    ..
+                } => (mailbox.clone(), glass.clone()),
+                _ => panic!("it is here"),
+            };
+            let (channel, reply) = oneshot::channel();
+            let mut input = Some(Input::Commit {
+                reply_to: ReplyTo::Client(channel),
+                transaction: all_of([insert(1, 6, 1)]),
+            });
+            while let Some(refused) = input {
+                std::thread::sleep(Duration::from_millis(1)); // Until the actor sleeps.
+                input = glass.commit(ShardId(1), refused, places, &mailbox);
+            }
+            // Nobody can know whether it is on the disk.
+            assert!(reply.blocking_recv().is_err());
+        }
         for n in [2, 4] {
             let reject = Reject::ShardUnavailable(ShardId(1));
             assert_eq!(commit(transaction(n, 1)), Some(Err(reject)));

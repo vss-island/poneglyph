@@ -138,11 +138,21 @@ async fn run_quickly(
     now: &Value,
     own: &OwnRows,
 ) -> Result<Quick, SqlError> {
-    let [Relation::Table(_)] = &select.tables[..] else {
-        return Ok(Quick::NotTried);
-    };
     if !select.subqueries.is_empty() || !select.with.is_empty() || makes_lists(select) {
         return Ok(Quick::NotTried);
+    }
+    match &select.tables[..] {
+        [Relation::Table(_)] => {}
+        // Such as SELECT 1. Whatever looks at tables here or takes numbers can have to wait.
+        [] if !select.of_result().any(Expr::looks_up)
+            && !select.of_rows().iter().any(|e| e.looks_up()) =>
+        {
+            let mut select = select.clone();
+            select.fill(params, now, &|function| know(db, Some(own), function));
+            let found = run_filled(db, select, None, None, own, Reading::Now)?;
+            return Ok(Quick::Done(found.rows));
+        }
+        _ => return Ok(Quick::NotTried),
     }
     // If this gave up after it has worked these out, they would be worked out again.
     let mut bounds = select.limit.iter().chain(&select.offset);
