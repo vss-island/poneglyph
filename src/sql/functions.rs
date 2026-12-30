@@ -335,6 +335,22 @@ pub(super) const OPERATORS: &[Signature] = {
 };
 
 impl Pure {
+    /// Whether it finds the places of matches and their parts, which can take long for a short text.
+    pub fn divides_matches(self) -> bool {
+        matches!(
+            self,
+            Self::RegexReplace
+                | Self::RegexMatch
+                | Self::RegexMatches
+                | Self::RegexSplit
+                | Self::RegexSplitRows
+                | Self::RegexCount
+                | Self::RegexInstr
+                | Self::RegexSubstring
+                | Self::RegexSubstringOf
+        )
+    }
+
     /// Computes the result. None of the arguments is null.
     pub fn call(self, args: &[Value]) -> Result<Value, SqlError> {
         use Value::{Int, Text};

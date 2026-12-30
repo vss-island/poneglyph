@@ -5,6 +5,8 @@
 //! the parts in the same way, from left to right. This is not how the `regex` crate does it, so this finds the ends with
 //! automata of its own, one for each part that matters.
 
+use std::time::{Duration, Instant};
+
 use regex_automata::hybrid::dfa::{Cache, DFA};
 use regex_automata::nfa::thompson;
 use regex_automata::util::syntax;
@@ -16,20 +18,63 @@ use super::{MAX_SIZE, Piece, Place, Times, too_complex};
 /// How many bytes can be looked at for one text, some of them many times. That takes about a second.
 const MAX_WORK: usize = 1 << 28;
 
-/// What is left of [`MAX_WORK`].
-pub(super) struct Work(usize);
+/// A byte can take a thousand times as long if the automaton doesn't know yet where it leads. So this is a limit, too.
+const MAX_TIME: Duration = Duration::from_secs(3);
+
+/// After how many bytes to look at the clock.
+const STRETCH: usize = 4 << 10;
+
+/// The most memory for the automata of one regular expression. Each part that matters has its own.
+const MAX_MEMORY: usize = 64 << 20;
+
+/// The memory for the states of an automaton. If it is full, the automaton begins again.
+const CACHE: usize = 256 << 10;
+
+/// An automaton that is larger than this doesn't stay if others take its place.
+const LARGE: usize = 1 << 20;
+
+/// What was done for one text, and the memory that the automata have.
+pub(super) struct Work {
+    /// What is left of [`MAX_WORK`].
+    left: usize,
+    started: Instant,
+    memory: usize,
+}
 
 impl Work {
     pub fn new() -> Self {
-        Self(MAX_WORK)
+        Self {
+            left: MAX_WORK,
+            started: Instant::now(),
+            memory: 0,
+        }
+    }
+
+    /// For another text.
+    pub fn start_again(&mut self) {
+        (self.left, self.started) = (MAX_WORK, Instant::now());
+    }
+
+    pub fn memory(&self) -> usize {
+        self.memory
     }
 
     fn take(&mut self, count: usize) -> Result<(), SqlError> {
-        self.0 = self.0.checked_sub(count).ok_or_else(|| {
-            let message = "a regular expression takes too long for this text";
-            SqlError::new(code::TOO_LARGE, message)
-        })?;
-        Ok(())
+        self.left = self.left.saturating_sub(count);
+        if self.left > 0 && self.started.elapsed() < MAX_TIME {
+            return Ok(());
+        }
+        let message = "a regular expression takes too long for this text";
+        Err(SqlError::new(code::TOO_LARGE, message))
+    }
+
+    fn hold(&mut self, bytes: usize) -> Result<(), SqlError> {
+        // It counts even if it is too much, because what is there already stays.
+        self.memory += bytes;
+        match self.memory <= MAX_MEMORY {
+            true => Ok(()),
+            false => Err(too_complex()),
+        }
     }
 }
 
@@ -315,12 +360,19 @@ impl Node {
         }
     }
 
-    fn automata(&mut self) -> Result<&mut Automata, SqlError> {
+    fn automata(&mut self, work: &mut Work) -> Result<&mut Automata, SqlError> {
         if self.automata.is_none() {
-            let automata = Automata::new(&self.text, self.ignore_case)?;
+            let automata = Automata::new(&self.text, self.ignore_case, work)?;
             self.automata = Some(automata.into());
         }
         Ok(self.automata.as_mut().expect("it was just made"))
+    }
+
+    /// Frees its automata if they are large. The next text needs them again.
+    fn free_large(&mut self, work: &mut Work) {
+        if let Some(automata) = self.automata.take_if(|a| a.memory > LARGE) {
+            work.memory -= automata.memory;
+        }
     }
 
     /// Where its match ends that starts there. There has to be one.
@@ -343,7 +395,7 @@ impl Node {
     ) -> Result<Option<usize>, SqlError> {
         let is_least = self.traits.wants == Some(Wants::Least);
         let mut end = None;
-        self.automata()?.ends(text, place, work, |at| {
+        self.automata(work)?.ends(text, place, work, |at| {
             end = Some(at);
             !is_least
         })?;
@@ -352,7 +404,7 @@ impl Node {
 
     fn matches_all(&mut self, text: &str, place: Place, work: &mut Work) -> Result<bool, SqlError> {
         let mut last = None;
-        self.automata()?.ends(text, place, work, |at| {
+        self.automata(work)?.ends(text, place, work, |at| {
             last = Some(at);
             true
         })?;
@@ -440,11 +492,11 @@ fn middle(
     let mut found = None;
     if a.traits.wants == Some(Wants::Least) {
         let mut starts = Vec::new();
-        b.automata()?.starts(text, place, work, |at| {
+        b.automata(work)?.starts(text, place, work, |at| {
             starts.push(at);
             true
         })?;
-        a.automata()?.ends(text, place, work, |at| {
+        a.automata(work)?.ends(text, place, work, |at| {
             while starts.last().is_some_and(|start| *start < at) {
                 starts.pop();
             }
@@ -453,11 +505,11 @@ fn middle(
         })?;
     } else {
         let mut ends = Vec::new();
-        a.automata()?.ends(text, (start, end), work, |at| {
+        a.automata(work)?.ends(text, (start, end), work, |at| {
             ends.push(at);
             true
         })?;
-        b.automata()?.starts(text, place, work, |at| {
+        b.automata(work)?.starts(text, place, work, |at| {
             while ends.last().is_some_and(|end| *end > at) {
                 ends.pop();
             }
@@ -478,7 +530,7 @@ fn last_of_many(
 ) -> Result<Place, SqlError> {
     // Where the rest can start, from the last to the first.
     let mut starts = Vec::new();
-    many.automata()?.starts(text, place, work, |at| {
+    many.automata(work)?.starts(text, place, work, |at| {
         starts.push(at);
         true
     })?;
@@ -489,12 +541,13 @@ fn last_of_many(
             starts.pop();
         }
         let mut next = None;
-        one.automata()?.ends(text, (start, place.1), work, |at| {
-            if at > start && starts.binary_search_by(|s| at.cmp(s)).is_ok() {
-                next = Some(at);
-            }
-            next.is_none() || !is_least
-        })?;
+        one.automata(work)?
+            .ends(text, (start, place.1), work, |at| {
+                if at > start && starts.binary_search_by(|s| at.cmp(s)).is_ok() {
+                    next = Some(at);
+                }
+                next.is_none() || !is_least
+            })?;
         match next.expect("it can go on from there") {
             end if end == place.1 => return Ok((start, end)),
             end => start = end,
@@ -513,12 +566,13 @@ fn last_of_some(
     let mut start = place.0;
     for rest in rest.iter_mut().rev() {
         let mut ends = Vec::new();
-        one.automata()?.ends(text, (start, place.1), work, |at| {
-            if at > start {
-                ends.push(at);
-            }
-            true
-        })?;
+        one.automata(work)?
+            .ends(text, (start, place.1), work, |at| {
+                if at > start {
+                    ends.push(at);
+                }
+                true
+            })?;
         if one.traits.wants != Some(Wants::Least) {
             ends.reverse();
         }
@@ -529,6 +583,8 @@ fn last_of_some(
                 break;
             }
         }
+        // There can be hundreds of them.
+        rest.free_large(work);
         match next.expect("it can go on from there") {
             end if end == place.1 => return Ok((start, end)),
             end => start = end,
@@ -544,19 +600,30 @@ struct Automata {
     forward: (DFA, Cache),
     /// Made when it is needed.
     backward: Option<(DFA, Cache)>,
+    /// The bytes that both have in [`Work`].
+    memory: usize,
 }
 
 impl Automata {
-    fn new(text: &str, ignore_case: bool) -> Result<Self, SqlError> {
+    fn new(text: &str, ignore_case: bool, work: &mut Work) -> Result<Self, SqlError> {
+        let (forward, memory) = Self::build(text, ignore_case, false, work)?;
         Ok(Self {
             text: text.into(),
             ignore_case,
-            forward: Self::build(text, ignore_case, false)?,
+            forward,
             backward: None,
+            memory,
         })
     }
 
-    fn build(text: &str, ignore_case: bool, reverse: bool) -> Result<(DFA, Cache), SqlError> {
+    /// Also returns the memory that it takes.
+    fn build(
+        text: &str,
+        ignore_case: bool,
+        reverse: bool,
+        work: &mut Work,
+    ) -> Result<((DFA, Cache), usize), SqlError> {
+        work.take(0)?;
         let syntax = syntax::Config::new()
             .case_insensitive(ignore_case)
             .dot_matches_new_line(true);
@@ -565,12 +632,15 @@ impl Automata {
             .nfa_size_limit(Some(MAX_SIZE));
         let config = DFA::config()
             .match_kind(MatchKind::All)
+            .cache_capacity(CACHE)
             .skip_cache_capacity_check(true);
         let mut builder = DFA::builder();
         builder.syntax(syntax).thompson(nfa).configure(config);
         let dfa = builder.build(text).map_err(|_| too_complex())?;
         let cache = dfa.create_cache();
-        Ok((dfa, cache))
+        let memory = dfa.get_nfa().memory_usage() + cache.memory_usage().max(CACHE);
+        work.hold(memory)?;
+        Ok(((dfa, cache), memory))
     }
 
     /// Calls a function with all ends of matches from the start of a place, from the first to the last, until it returns false.
@@ -591,10 +661,13 @@ impl Automata {
             state = next.map_err(|_| too_complex())?;
             // A match shows one byte later.
             if state.is_tagged() && (state.is_match() && !found(start + at) || state.is_dead()) {
-                return work.take(at + 1);
+                return work.take(at % STRETCH + 1);
+            }
+            if at % STRETCH == STRETCH - 1 {
+                work.take(STRETCH)?;
             }
         }
-        work.take(end - start + 1)?;
+        work.take((end - start) % STRETCH + 1)?;
         let last = match bytes.get(end) {
             Some(byte) => dfa.next_state(cache, state, *byte),
             None => dfa.next_eoi_state(cache, state),
@@ -614,7 +687,9 @@ impl Automata {
         mut found: impl FnMut(usize) -> bool,
     ) -> Result<(), SqlError> {
         if self.backward.is_none() {
-            self.backward = Some(Self::build(&self.text, self.ignore_case, true)?);
+            let (backward, memory) = Self::build(&self.text, self.ignore_case, true, work)?;
+            self.backward = Some(backward);
+            self.memory += memory;
         }
         let (dfa, cache) = self.backward.as_mut().expect("it was just made");
         let bytes = text.as_bytes();
@@ -625,10 +700,13 @@ impl Automata {
             let next = dfa.next_state(cache, state, *byte);
             state = next.map_err(|_| too_complex())?;
             if state.is_tagged() && (state.is_match() && !found(end - count) || state.is_dead()) {
-                return work.take(count + 1);
+                return work.take(count % STRETCH + 1);
+            }
+            if count % STRETCH == STRETCH - 1 {
+                work.take(STRETCH)?;
             }
         }
-        work.take(end - start + 1)?;
+        work.take((end - start) % STRETCH + 1)?;
         let last = match start.checked_sub(1) {
             Some(before) => dfa.next_state(cache, state, bytes[before]),
             None => dfa.next_eoi_state(cache, state),

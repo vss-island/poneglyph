@@ -572,3 +572,67 @@ SELECT * FROM un ORDER BY id
 2 12
 3 13
 4 15
+
+# The column that refers can be a smaller type of whole numbers.
+
+query ?
+CREATE TABLE big (a int, b bigint, PRIMARY KEY (a, b))
+----
+
+query ?
+CREATE TABLE small (id int PRIMARY KEY, b smallint, a bigint, FOREIGN KEY (a, b) REFERENCES big ON UPDATE CASCADE)
+----
+
+query ?
+INSERT INTO big VALUES (1, 1), (2, 2)
+----
+
+query ?
+INSERT INTO small VALUES (1, 1, 1), (2, 2, 2)
+----
+
+query ?
+UPDATE big SET b = b + 32765
+----
+
+query error (22003)
+UPDATE big SET b = b + 1 WHERE a = 2
+
+query ?
+SELECT * FROM small ORDER BY id
+----
+1 32766 1
+2 32767 2
+
+# A default can be the next number of a sequence.
+
+query ?
+CREATE TABLE lists (id int PRIMARY KEY)
+----
+
+query ?
+CREATE TABLE numbered (id int PRIMARY KEY, list serial REFERENCES lists ON DELETE SET DEFAULT)
+----
+
+query ?
+INSERT INTO lists VALUES (1), (2), (8), (9)
+----
+
+query ?
+INSERT INTO numbered VALUES (1, 8), (2, 9)
+----
+
+query ?
+DELETE FROM lists WHERE id = 8
+----
+
+query ?
+WITH gone AS (DELETE FROM lists WHERE id = 9 RETURNING id) SELECT * FROM gone
+----
+9
+
+query ?
+SELECT * FROM numbered ORDER BY id
+----
+1 1
+2 2

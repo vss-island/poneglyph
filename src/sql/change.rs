@@ -125,7 +125,7 @@ impl Step {
             expr.fill(params, now);
             expr.answer(answers);
         });
-        (!step.looks_up()).then_some(step)
+        (!step.needs_session()).then_some(step)
     }
 
     /// Sets columns, or deletes the row, whatever is in it.
@@ -191,11 +191,12 @@ impl Step {
         self.filter.as_ref()
     }
 
-    /// Whether it needs to know all tables, which shards don't.
-    pub fn looks_up(&self) -> bool {
+    /// Whether shards must not do it, because it needs to know all tables, or because it can hold up others for long.
+    pub fn needs_session(&self) -> bool {
         let values = self.set.iter().flatten().map(|(_, value)| value);
-        let mut exprs = self.filter.iter().chain(values);
-        exprs.any(Expr::looks_up)
+        let checks = self.table.checks.iter().map(|check| &check.condition);
+        let mut exprs = self.filter.iter().chain(values).chain(checks);
+        exprs.any(|e| e.looks_up() || e.can_take_long())
     }
 
     /// Whether it can move a row to another key or set a foreign key.

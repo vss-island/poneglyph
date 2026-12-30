@@ -114,7 +114,6 @@ pub(crate) enum Plan {
 }
 
 impl Plan {
-    /// Whether it can run in a transaction in which something has failed.
     /// The columns of the result, or `None` if there are no rows.
     pub fn columns(&self) -> Option<Vec<OutputColumn>> {
         match self {
@@ -127,6 +126,7 @@ impl Plan {
         }
     }
 
+    /// Whether it can run in a transaction in which something has failed.
     pub fn can_end_failure(&self) -> bool {
         matches!(self, Self::Commit | Self::Rollback | Self::RollbackTo(_))
     }

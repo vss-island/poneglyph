@@ -2008,7 +2008,6 @@ impl Open {
         Ok((is_changed, unchecked))
     }
 
-    /// See [`Session::check_not_altered`].
     /// Whether it can still read a table.
     fn check_readable(&self, table: &Table) -> Result<(), SqlError> {
         self.check_not_altered(table)?;
@@ -2024,6 +2023,7 @@ impl Open {
         )
     }
 
+    /// See [`Session::check_not_altered`].
     fn check_not_altered(&self, table: &Table) -> Result<(), SqlError> {
         if !self.own.has_altered(table) {
             return Ok(());
@@ -2390,7 +2390,7 @@ impl Open {
             // And if they are found by other values than the primary key, a shard can't find them again.
             let can_repeat = insert.returning.is_none()
                 && !step.sets_keys()
-                && !step.looks_up()
+                && !step.needs_session()
                 && index.is_none();
             let step = can_repeat.then_some(step);
             // Each has its own copy of what the subqueries returned, and shards don't take more than this.

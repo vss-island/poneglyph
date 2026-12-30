@@ -4,7 +4,6 @@ use super::super::error::{SqlError, code};
 use super::super::expr::check_text_len;
 use super::super::functions::Pure;
 use super::super::value::Value;
-use super::tree::Work;
 use super::{Options, Pattern, Place, with_pattern};
 
 /// Calls one of the functions with a text, a regular expression, and more.
@@ -49,20 +48,16 @@ pub(in super::super) fn call(function: Pure, args: &[Value]) -> Result<Value, Sq
             None => (text.chars().count() == start).then_some(text.len()),
         },
     };
-    let mut places = Places {
-        text,
-        next: start,
-        work: Work::new(),
-    };
+    let mut places = Places { text, next: start };
     with_pattern(pattern, options, |pattern| {
         let part = |(start, end): Place| Value::Text(text[start..end].into());
         // Without groups, the whole match stands for one.
-        let groups = |pattern: &mut Pattern, place, work: &mut Work| match pattern.groups {
+        let groups = |pattern: &mut Pattern, place| match pattern.groups {
             0 => Ok(vec![Some(place)]),
-            _ => pattern.groups(text, place, work),
+            _ => pattern.groups(text, place),
         };
-        let texts = |pattern: &mut Pattern, place, work: &mut Work| {
-            let groups = groups(pattern, place, work)?.into_iter();
+        let texts = |pattern: &mut Pattern, place| {
+            let groups = groups(pattern, place)?.into_iter();
             Value::array(groups.map(|g| g.map_or(Value::Null, part)).collect())
         };
         match function {
@@ -75,13 +70,13 @@ pub(in super::super) fn call(function: Pure, args: &[Value]) -> Result<Value, Sq
                 Ok(Value::Int(count))
             }
             Pure::RegexMatch => match places.next(pattern)? {
-                Some(place) => texts(pattern, place, &mut places.work),
+                Some(place) => texts(pattern, place),
                 None => Ok(Value::Null),
             },
             Pure::RegexMatches => {
                 let mut rows = Vec::new();
                 while let Some(place) = places.next(pattern)? {
-                    rows.push(texts(pattern, place, &mut places.work)?);
+                    rows.push(texts(pattern, place)?);
                     if !is_global {
                         break;
                     }
@@ -106,7 +101,7 @@ pub(in super::super) fn call(function: Pure, args: &[Value]) -> Result<Value, Sq
                 let Some(place) = places.next(pattern)? else {
                     return Ok(Value::Null);
                 };
-                let group = groups(pattern, place, &mut places.work)?[0];
+                let group = groups(pattern, place)?[0];
                 Ok(group.map_or(Value::Null, part))
             }
             Pure::RegexSubstring | Pure::RegexInstr => {
@@ -123,7 +118,7 @@ pub(in super::super) fn call(function: Pure, args: &[Value]) -> Result<Value, Sq
                     0 => found,
                     n => {
                         let place = found.expect("it was found");
-                        let groups = groups(pattern, place, &mut places.work)?;
+                        let groups = groups(pattern, place)?;
                         groups.get(n - 1).copied().flatten()
                     }
                 };
@@ -148,7 +143,7 @@ pub(in super::super) fn call(function: Pure, args: &[Value]) -> Result<Value, Sq
                     }
                     result.push_str(&text[done..place.0]);
                     let groups = match new.has_groups() {
-                        true => pattern.groups(text, place, &mut places.work)?,
+                        true => pattern.groups(text, place)?,
                         false => Vec::new(),
                     };
                     new.write(text, place, &groups, &mut result);
@@ -211,7 +206,6 @@ struct Places<'a> {
     text: &'a str,
     /// Where the next one can start.
     next: Option<usize>,
-    work: Work,
 }
 
 impl Places<'_> {
@@ -219,7 +213,7 @@ impl Places<'_> {
         let Some(from) = self.next else {
             return Ok(None);
         };
-        let found = pattern.find(self.text, from, &mut self.work)?;
+        let found = pattern.find(self.text, from)?;
         self.next = found.and_then(|(start, end)| match start == end {
             false => Some(end),
             // The same one would be found again.

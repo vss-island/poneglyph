@@ -140,6 +140,7 @@ impl Open {
                     if !(is_deletion && action == Action::Cascade) {
                         let new_keys = &gone.moved;
                         self.set_references(
+                            db,
                             &mut found,
                             (referrer, reference),
                             action,
@@ -192,6 +193,7 @@ impl Open {
     /// Gives rows that refer to a key that is gone another one, or none.
     fn set_references(
         &self,
+        db: &Database,
         found: &mut [Found],
         (table, reference): (&Arc<Table>, &Reference),
         action: Action,
@@ -206,10 +208,17 @@ impl Open {
             let old_key = other.key_of(reference.columns.iter().map(|index| &row.old[*index]));
             for (position, index) in reference.columns.iter().enumerate() {
                 let value = match action {
-                    Action::Cascade => new_keys[&old_key][position].clone(),
+                    Action::Cascade => {
+                        // The other column can be a larger type of whole numbers.
+                        let (from, to) = (other.key[position], *index);
+                        let (from, to) = (other.columns[from].ty, table.columns[to].ty);
+                        new_keys[&old_key][position].clone().cast(from, to)?
+                    }
                     Action::SetDefault => {
                         let mut value = default_value(table, *index);
-                        value.fill(&[], &self.started_at);
+                        // It can be the next number of a sequence.
+                        let know = |function| select::know(db, Some(&self.own), function);
+                        value.fill_with(&[], &self.started_at, Some(&know));
                         value.eval(&|_| unreachable!("a default has no columns"))?
                     }
                     _ => Value::Null,

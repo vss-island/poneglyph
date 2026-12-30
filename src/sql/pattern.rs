@@ -30,6 +30,9 @@ const MAX_DEPTH: usize = 200;
 /// How many a thread keeps, because a query mostly has the same ones for all rows.
 const MAX_KEPT: usize = 8;
 
+/// The most memory that the automata of one can have if it is kept.
+const MAX_KEPT_SIZE: usize = 16 << 20;
+
 /// The letters after a regular expression, such as the `g` and `i` of `regexp_replace(a, b, c, 'gi')`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Options {
@@ -71,6 +74,8 @@ struct Pattern {
     tree: Node,
     /// How many parts in parentheses it has.
     groups: usize,
+    /// For the text that it is looked for in.
+    work: Work,
 }
 
 /// Where something was found.
@@ -106,33 +111,24 @@ impl Pattern {
             regex,
             tree,
             groups: parser.groups,
+            work: Work::new(),
         })
     }
 
     /// The first match from there on.
-    fn find(
-        &mut self,
-        text: &str,
-        from: usize,
-        work: &mut Work,
-    ) -> Result<Option<Place>, SqlError> {
+    fn find(&mut self, text: &str, from: usize) -> Result<Option<Place>, SqlError> {
         let Some(found) = self.regex.find_at(text, from) else {
             return Ok(None);
         };
-        let end = self.tree.end_from(text, found.start(), work)?;
+        let end = self.tree.end_from(text, found.start(), &mut self.work)?;
         Ok(Some((found.start(), end)))
     }
 
     /// What the parts in parentheses are in a match.
-    fn groups(
-        &mut self,
-        text: &str,
-        place: Place,
-        work: &mut Work,
-    ) -> Result<Vec<Option<Place>>, SqlError> {
+    fn groups(&mut self, text: &str, place: Place) -> Result<Vec<Option<Place>>, SqlError> {
         let mut groups = vec![None; self.groups];
         if self.groups > 0 {
-            self.tree.divide(text, place, &mut groups, work)?;
+            self.tree.divide(text, place, &mut groups, &mut self.work)?;
         }
         Ok(groups)
     }
@@ -160,7 +156,13 @@ fn with_pattern<T>(
             kept.remove(0);
         }
         kept.push(pattern);
-        act(kept.last_mut().expect("it was just added"))
+        let pattern = kept.last_mut().expect("it was just added");
+        pattern.work.start_again();
+        let result = act(pattern);
+        if pattern.work.memory() > MAX_KEPT_SIZE {
+            kept.pop();
+        }
+        result
     })
 }
 
@@ -726,6 +728,45 @@ mod tests {
         let args = [&*text, "(a|a*b)*", "\\1", "g"].map(|text| Value::Text(text.into()));
         let e = call(Pure::RegexReplace, &args).unwrap_err();
         assert_eq!(e.code, code::TOO_LARGE, "{e}");
+    }
+
+    /// Each byte needs a new state here, which takes much longer than to look at the byte.
+    #[test]
+    fn slow_bytes_count_for_more() {
+        let mut rng = 1_u64;
+        let text = std::iter::repeat_with(|| {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            char::from(b"0123456789abcdef"[(rng >> 60) as usize])
+        });
+        let text: String = text.take(30_000).collect();
+        let pattern = "[0-9a-f]*[0-7].{200}x|.";
+        let args = [&*text, pattern].map(|text| Value::Text(text.into()));
+        let started = std::time::Instant::now();
+        let e = call(Pure::RegexCount, &args).unwrap_err();
+        assert_eq!(e.code, code::TOO_LARGE, "{e}");
+        assert!(started.elapsed().as_secs() < 30);
+    }
+
+    #[test]
+    fn large_automata_are_not_kept() {
+        let text = "abcde".repeat(40);
+        let find = |pattern: &str| {
+            let args = [&*text, pattern].map(|text| Value::Text(text.into()));
+            let found = call(Pure::RegexMatch, &args);
+            let memory = with_pattern(pattern, Options::default(), |p| Ok(p.work.memory()));
+            (found, memory.unwrap())
+        };
+        let letter = |c: &str| Value::array(vec![Value::Text(c.into())]);
+        let (found, memory) = find(r"(\w){0,100}");
+        assert_eq!((found, memory), (letter("e"), 0));
+        let (found, memory) = find(r"(\w)\w*");
+        assert_eq!(found, letter("a"));
+        assert!((1..MAX_KEPT_SIZE).contains(&memory), "{memory}");
+        // Every group is nearly as large as all of it.
+        let nested = format!("{}\\w{{40}}{}", "(".repeat(100), ")\\w".repeat(100));
+        let (found, memory) = find(&nested);
+        assert_eq!(found.unwrap_err().code, code::INVALID_REGEX);
+        assert_eq!(memory, 0);
     }
 
     #[test]
