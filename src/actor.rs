@@ -1635,6 +1635,8 @@ mod tests {
         let again = reply.blocking_recv().unwrap().unwrap();
         assert_eq!(again.duplicates.len(), 2);
 
+        // With this, it has nothing left to write, or its actor could fail before the client.
+        assert!(commit(all_of([insert(1, 7, 1)])).unwrap().is_ok());
         switches[1].store(true, std::sync::atomic::Ordering::SeqCst);
         if can_wait {
             let (mailbox, glass) = match &places.read()[1] {
