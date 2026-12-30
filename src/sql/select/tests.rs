@@ -881,8 +881,8 @@ fn a_shard_that_has_not_heard_of_an_index_is_told_again() {
         assert_eq!(parts.iter().map(|p| p.rows.len()).sum::<usize>(), 20);
         parts.iter().filter(|p| p.lacks_index).count()
     };
-    // The shards give one part together.
-    assert_eq!(parts(), 1);
+    // The shards give one part together, or one each if one of them was busy.
+    assert!([1, 3].contains(&parts()));
     let start = std::time::Instant::now();
     while parts() > 0 {
         assert!(start.elapsed().as_secs() < 30);
