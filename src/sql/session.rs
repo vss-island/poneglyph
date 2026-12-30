@@ -2187,6 +2187,14 @@ impl Session {
         let settings = open.settings.take().map(|here| here.afterwards);
         let settings = settings.unwrap_or_else(|| self.settings.clone());
         open.release(0);
+        // The shards would refuse it too, but until then nothing here could rely on what a table is like.
+        if let Some(name) = open.table_with_two_versions() {
+            // As below for a table that is outdated.
+            return Err(match open.implicit {
+                true => SqlError::no_table(name),
+                false => tables_changed(),
+            });
+        }
         if open.deferred.has_deleted() {
             block_in_place(|| open.check_deferred(&self.db))?;
         }
@@ -2755,6 +2763,29 @@ impl Open {
                 Err(SqlError::new(code::WRONG_OBJECT, message))
             }
         }
+    }
+
+    /// A table that somebody else has altered after the transaction has used it, and that it has then used again. Some
+    /// of its rows were then written without a look at new constraints, or for constraints that are gone.
+    fn table_with_two_versions(&self) -> Option<&str> {
+        // The commit writes something for a locked row only if the transaction hasn't done so.
+        let locked = self
+            .fixed
+            .iter()
+            .filter(|(key, _)| self.own.get(key).is_none());
+        let locked = locked.map(|(_, row)| &row.source);
+        let mut versions = HashMap::new();
+        self.sources
+            .iter()
+            .chain(locked)
+            .find_map(|source| match source {
+                // Nobody else can alter a new one, and somebody else's table can have its number.
+                Source::Row(table, _) if !table.is_new => {
+                    let first = *versions.entry(table.number).or_insert(table.version);
+                    (first != table.version).then_some(&*table.name)
+                }
+                _ => None,
+            })
     }
 
     /// Tells the shards which definitions its rows are for.

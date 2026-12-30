@@ -208,7 +208,8 @@ impl Open {
         // If they are gone, somebody has changed the row, and the commit fails.
         let deletion = Arc::new(Step::unconditional(table, None));
         let mut deletion_number = None;
-        // Whoever has changed the rows has looked for others that refer to these values.
+        // Whoever has changed the rows has looked for others that refer to these values. All of them were written for
+        // the same constraints, see `Open::table_with_two_versions`.
         let frees = entries
             .values()
             .any(|e| !e.old.is_empty() && e.new.is_none());

@@ -1321,6 +1321,49 @@ fn a_transaction_with_rows_for_two_definitions_has_to_start_again() {
     assert_eq!(a.run("COMMIT"), Err(code::SERIALIZATION.into()));
 }
 
+/// It has deleted a row without a look for others that refer to its values, because no foreign key could be about them.
+#[test]
+fn a_row_that_was_deleted_before_a_constraint_was_there_stays_if_others_refer_to_it() {
+    // The second statement knows the constraint. Either it looks for others that refer to its own row, or it needn't.
+    for sql in [
+        "UPDATE t SET n = 21 WHERE id = 2",
+        "INSERT INTO t VALUES (4, NULL)",
+    ] {
+        let mut a = Client::new();
+        let mut b = a.other();
+        // With RETURNING, the change isn't left to the shard.
+        a.ok("BEGIN; DELETE FROM t WHERE id = 1 RETURNING n");
+        b.ok("ALTER TABLE t ADD CONSTRAINT one UNIQUE (n)");
+        b.ok("CREATE TABLE c (id int PRIMARY KEY, n int REFERENCES t (n))");
+        b.ok("INSERT INTO c VALUES (1, 10)");
+        a.ok(sql);
+        assert_eq!(a.run("COMMIT"), Err(code::SERIALIZATION.into()), "{sql}");
+        assert_eq!(a.rows(), "1 10, 2 20, 3 30");
+        let still_referred = Err(code::REFERENCE.into());
+        assert_eq!(a.run("DELETE FROM t WHERE id = 1"), still_referred);
+    }
+}
+
+/// The commit adds the rows that were only locked after all others, although they were read first.
+#[test]
+fn a_row_that_was_locked_before_a_constraint_was_dropped_does_not_bring_it_back() {
+    let mut a = Client::new();
+    let mut b = a.other();
+    a.ok("ALTER TABLE t ADD CONSTRAINT one UNIQUE (n)");
+    a.ok("BEGIN; SELECT * FROM t WHERE id = 1 FOR UPDATE");
+    b.ok("ALTER TABLE t DROP CONSTRAINT one");
+    a.ok("DELETE FROM t WHERE id = 2 RETURNING n");
+    assert_eq!(a.run("COMMIT"), Err(code::SERIALIZATION.into()));
+    a.ok("DELETE FROM t WHERE id = 2");
+    assert_eq!(a.rows(), "1 10, 3 30");
+    // If all that it writes is for the table as it is now, nothing is in the way.
+    a.ok("BEGIN; SELECT * FROM t WHERE id = 1 FOR UPDATE");
+    b.ok("ALTER TABLE t ADD CONSTRAINT one UNIQUE (n)");
+    a.ok("DELETE FROM t WHERE id = 1 RETURNING n");
+    a.ok("COMMIT");
+    assert_eq!(a.rows(), "3 30");
+}
+
 /// A transaction from before the constraint can write a row just after a deletion has searched for such rows. The
 /// shards don't know that this row needs the deleted one.
 #[test]
