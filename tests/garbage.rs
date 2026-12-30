@@ -160,7 +160,7 @@ async fn broken_sql_gets_an_ordinary_error() {
         // take it away and then sleep.
         let has = |part| sql.to_lowercase().contains(part);
         let sleeps = has("pg_sleep");
-        let changes_limit = has("timeout") || has("reset") || has("discard");
+        let changes_limit = has("set") && has("timeout") || has("reset") || has("discard");
         if sleeps && changes_limit {
             continue;
         }
@@ -183,7 +183,9 @@ async fn broken_sql_gets_an_ordinary_error() {
         match ask(&client, &sql, protocol).await {
             Ok(_) => fine += 1,
             Err(code) => {
-                assert!(!code.starts_with("XX"), "an internal error: {code}");
+                // Postgres has this code for a wrong first argument of acldefault, too.
+                let is_internal = code.starts_with("XX") && !has("acldefault");
+                assert!(!is_internal, "an internal error: {code}");
                 // Long series can make millions of rows, and WITH RECURSIVE can go on for ever. Any other statement that
                 // takes this long is a mistake of Poneglyph.
                 let is_long = has("generate_series") || has("recursive");
