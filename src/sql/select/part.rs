@@ -261,8 +261,10 @@ impl<S: Deref<Target = Select>> Part<S> {
         {
             sort(&self.select, &mut self.rows, self.needed);
             // Comparing with it stops at the first difference, but a value that can't be computed has to be noticed.
-            let mut others = sort_keys(&self.select).skip(1);
-            if others.all(|e| matches!(e, Expr::Column(_))) {
+            // And a row that is let through is computed again, so what is random would have to be small twice.
+            let mut keys = sort_keys(&self.select);
+            let is_same = keys.next().is_some_and(|e| !e.has(Expr::is_random));
+            if is_same && keys.all(|e| matches!(e, Expr::Column(_))) {
                 self.last = self.rows.last().map(|(order, _)| order.clone());
             }
             if let Some(memory) = &mut self.memory {

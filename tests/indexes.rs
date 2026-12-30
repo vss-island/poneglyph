@@ -17,6 +17,19 @@ const TABLES: &str = "
     CREATE TABLE owners (id int PRIMARY KEY);
     CREATE TABLE items (id int PRIMARY KEY, owner int REFERENCES owners, n int NOT NULL)";
 
+/// Runs a query again while others change its rows faster than it reads them, which can happen on a busy machine, because
+/// so little memory keeps few old rows.
+fn run_until_slow_enough(connection: &mut Connection, sql: &str) -> Vec<Vec<Value>> {
+    let start = Instant::now();
+    loop {
+        match connection.run(sql) {
+            Ok(output) => return output.rows,
+            Err(e) if e.code == "40001" && start.elapsed() < Duration::from_secs(30) => {}
+            Err(e) => panic!("{sql}: {e:?}"),
+        }
+    }
+}
+
 /// Finds rows through an index, and by looking at every one, which `(…) IS TRUE` leads to. Both are in one
 /// statement, so they are as of one time. Returns how many there were.
 fn check(connection: &mut Connection, rng: &mut Rng) -> i64 {
@@ -37,7 +50,7 @@ fn check(connection: &mut Connection, rng: &mut Rng) -> i64 {
             "SELECT count(*), count(b.id) FROM items a
              LEFT JOIN items b ON (a.id = b.id AND a.n = b.n) IS TRUE AND {right} WHERE {left}"
         );
-        let rows = connection.run(&sql).unwrap().rows;
+        let rows = run_until_slow_enough(connection, &sql);
         assert_eq!(rows[0][0], rows[0][1], "{sql}");
         counts.push(rows[0][0].clone());
     }

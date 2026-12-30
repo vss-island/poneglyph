@@ -613,6 +613,29 @@ fn the_first_rows_are_those_of_the_whole_order() {
     }
 }
 
+/// A row that comes late in the table must not have to be lucky twice.
+#[test]
+fn every_row_is_as_likely_in_a_random_order() {
+    let select = Arc::new(select(
+        "SELECT id FROM items ORDER BY random() LIMIT 10",
+        &shop(),
+    ));
+    let mut late = 0;
+    for _ in 0..100 {
+        let mut part = Part::new(select.clone(), Some(10), None);
+        for id in 0..4_000 {
+            part.add(&|_: usize| Value::Int(id)).unwrap();
+        }
+        let rows = merge(&select, vec![part.finish()], Some(10)).unwrap();
+        late += rows
+            .iter()
+            .filter(|row| matches!(row[0], Value::Int(2_000..)))
+            .count();
+    }
+    // About 500 of the 1,000. Being so far off is less likely than one in a million million.
+    assert!((380..620).contains(&late), "{late}");
+}
+
 #[test]
 fn a_filter_is_checked_before_anything_else_is_computed() {
     let select = Arc::new(select("SELECT name FROM items WHERE id = 1", &shop()));
