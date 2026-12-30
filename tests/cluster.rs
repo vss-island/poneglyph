@@ -1330,6 +1330,71 @@ async fn a_table_that_another_node_drops_is_gone() {
     }
 }
 
+/// The same for a view, which no shard knows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_that_another_node_changes_is_new_for_all() {
+    let servers = Servers::start(3).await;
+    let (one, two) = (servers.connect(0).await, servers.connect(1).await);
+    let sql =
+        "CREATE TABLE notes (id int PRIMARY KEY, n int); INSERT INTO notes VALUES (1, 10), (2, 20)";
+    text(&one, sql).await.unwrap();
+    text(&one, "CREATE VIEW below AS SELECT * FROM notes")
+        .await
+        .unwrap();
+    for n in 0..5 {
+        let sql = format!("CREATE VIEW sums AS SELECT sum(n) + {n} AS sum FROM below");
+        text(&one, &sql).await.unwrap();
+        let read = "SELECT sum FROM sums";
+        assert_eq!(text(&two, read).await.unwrap(), (30 + n).to_string());
+        let sql =
+            format!("CREATE OR REPLACE VIEW sums AS SELECT max(n) + {n}::bigint AS sum FROM below");
+        text(&one, &sql).await.unwrap();
+        assert_eq!(text(&two, read).await.unwrap(), (20 + n).to_string());
+        text(&one, "ALTER VIEW sums RENAME TO others")
+            .await
+            .unwrap();
+        let e = text(&two, read).await.unwrap_err();
+        assert_eq!(e.code(), Some(&SqlState::UNDEFINED_TABLE), "{e:?}");
+        text(&two, "SELECT sum FROM others").await.unwrap();
+        text(&one, "DROP VIEW others").await.unwrap();
+        let e = text(&two, "SELECT sum FROM others").await.unwrap_err();
+        assert_eq!(e.code(), Some(&SqlState::UNDEFINED_TABLE), "{e:?}");
+    }
+    // A transaction can go on with the tables of a view that it makes and changes itself.
+    let sql = "BEGIN; CREATE VIEW mine AS SELECT n FROM notes; ALTER VIEW mine RENAME TO own; \
+               CREATE OR REPLACE VIEW own AS SELECT n, id FROM notes WHERE id = 1";
+    text(&one, sql).await.unwrap();
+    assert_eq!(text(&one, "SELECT n FROM own").await.unwrap(), "10");
+    text(&one, "UPDATE notes SET n = 11 WHERE id = 1; COMMIT")
+        .await
+        .unwrap();
+    assert_eq!(text(&two, "SELECT n FROM own").await.unwrap(), "11");
+    // It reads a table that is gone, or keeps it.
+    for _ in 0..20 {
+        text(&one, "CREATE TABLE read (id int PRIMARY KEY)")
+            .await
+            .unwrap();
+        let sql = "CREATE VIEW reader AS SELECT * FROM read";
+        let results = tokio::join!(text(&one, "DROP TABLE read"), text(&two, sql));
+        let code = match &results {
+            (Ok(_), Err(e)) => e.code(),
+            (Err(e), Ok(_)) => {
+                text(&two, "DROP TABLE read CASCADE").await.unwrap();
+                e.code()
+            }
+            other => panic!("{other:?}"),
+        };
+        let known = [
+            SqlState::UNDEFINED_TABLE,
+            SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+            SqlState::T_R_SERIALIZATION_FAILURE,
+        ];
+        assert!(known.iter().any(|k| Some(k) == code), "{code:?}");
+        let e = text(&one, "SELECT * FROM reader").await.unwrap_err();
+        assert_eq!(e.code(), Some(&SqlState::UNDEFINED_TABLE), "{e:?}");
+    }
+}
+
 /// The same for a table that another node alters.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_table_that_another_node_alters_is_new_for_all() {

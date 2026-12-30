@@ -579,6 +579,36 @@ impl Tree {
         }
     }
 
+    /// A value with everything around it that a path to it needs: arrays for numbers and objects for names.
+    /// `missing` is how many nulls the caller will add itself, because all of them have to fit into one text.
+    fn around(path: &[Value], new: &Self, missing: usize) -> Result<Self, SqlError> {
+        let steps: Vec<_> = path
+            .iter()
+            .map(|step| match step {
+                Value::Text(step) => (step, index_in(step)),
+                _ => unreachable!("a path has only texts"),
+            })
+            .collect();
+        let count = |index: i32| usize::try_from(index).unwrap_or(0);
+        let nulls = steps.iter().filter_map(|(_, index)| index.map(count));
+        let nulls = nulls.fold(missing, usize::saturating_add);
+        // With a comma and a space.
+        check_text_len(nulls.saturating_mul("null, ".len()))?;
+        let mut tree = new.clone();
+        for (step, index) in steps.into_iter().rev() {
+            tree = match index {
+                Some(index) => {
+                    let mut items = Vec::new();
+                    fill(&mut items, count(index));
+                    items.push(tree);
+                    Self::Array(items)
+                }
+                None => Self::Object(vec![(step.clone(), tree)]),
+            };
+        }
+        Ok(tree)
+    }
+
     /// Changes what is at a path. `level` is how many steps are done.
     fn change(&mut self, path: &[Value], level: usize, change: &Change) -> Result<(), SqlError> {
         let Value::Text(step) = &path[level] else {
@@ -591,6 +621,11 @@ impl Tree {
             Self::Object(members) => {
                 let found = members.iter().position(|(name, _)| name == step);
                 match (found, change) {
+                    (Some(index), Change::Put { .. })
+                        if !is_last && matches!(members[index].1, Self::Scalar(_)) =>
+                    {
+                        Err(is_scalar())
+                    }
                     (Some(index), _) if !is_last => {
                         members[index].1.change(path, level + 1, change)
                     }
@@ -598,7 +633,11 @@ impl Tree {
                         members.remove(index);
                         Ok(())
                     }
-                    (Some(index), Change::Set { new, .. }) => {
+                    (None, Change::Put { new }) => {
+                        members.push((step.clone(), Self::around(&path[level + 1..], new, 0)?));
+                        Ok(())
+                    }
+                    (Some(index), Change::Set { new, .. } | Change::Put { new }) => {
                         members[index].1 = new.clone();
                         Ok(())
                     }
@@ -614,7 +653,7 @@ impl Tree {
                 }
             }
             Self::Array(items) => {
-                let step: i32 = step.trim().parse().map_err(|_| {
+                let step = index_in(step).ok_or_else(|| {
                     let position = level + 1;
                     let message = format!(
                         "path element at position {position} is not an integer: \"{step}\""
@@ -629,12 +668,30 @@ impl Tree {
                 };
                 let found = index.filter(|index| *index < count);
                 match (found, change) {
+                    (Some(index), Change::Put { .. })
+                        if !is_last && matches!(items[index], Self::Scalar(_)) =>
+                    {
+                        Err(is_scalar())
+                    }
+                    (None, Change::Put { new }) => {
+                        let Some(index) = index else {
+                            let position = level + 1;
+                            let message = format!(
+                                "path element at position {position} is out of range: {step}"
+                            );
+                            return Err(refuse(message));
+                        };
+                        let new = Self::around(&path[level + 1..], new, index - count)?;
+                        fill(items, index);
+                        items.push(new);
+                        Ok(())
+                    }
                     (Some(index), _) if !is_last => items[index].change(path, level + 1, change),
                     (Some(index), Change::Delete) => {
                         items.remove(index);
                         Ok(())
                     }
-                    (Some(index), Change::Set { new, .. }) => {
+                    (Some(index), Change::Set { new, .. } | Change::Put { new }) => {
                         items[index] = new.clone();
                         Ok(())
                     }
@@ -656,11 +713,36 @@ impl Tree {
     }
 }
 
+/// The place in an array that a step of a path stands for. As in Postgres, there can only be spaces before it.
+fn index_in(step: &str) -> Option<i32> {
+    step.trim_ascii_start().parse().ok()
+}
+
+/// Adds nulls to an array until it has so many items.
+fn fill(items: &mut Vec<Tree>, count: usize) {
+    items.resize_with(count, || Tree::Scalar("null".into()));
+}
+
+fn is_scalar() -> SqlError {
+    refuse("cannot replace existing key")
+        .hint("The path assumes key is a composite object, but it is a scalar value.")
+}
+
 /// What happens at a path.
 enum Change {
     Delete,
-    Set { new: Tree, is_new: bool },
-    Insert { new: Tree, is_after: bool },
+    Set {
+        new: Tree,
+        is_new: bool,
+    },
+    Insert {
+        new: Tree,
+        is_after: bool,
+    },
+    /// Like `Set`, but it also adds what is missing on the way.
+    Put {
+        new: Tree,
+    },
 }
 
 impl Jsonb {
@@ -789,6 +871,15 @@ impl Jsonb {
     pub(super) fn with(&self, path: &[Value], new: &Self, is_new: bool) -> Result<Self, SqlError> {
         let new = new.tree()?;
         self.changed(path, &Change::Set { new, is_new })
+    }
+
+    /// `SET j['a'][1] = new`. The path has only texts.
+    pub(super) fn with_put(&self, path: &[Value], new: &Self) -> Result<Self, SqlError> {
+        if Kind::of(&self.0).is_scalar() {
+            return Err(is_scalar());
+        }
+        let new = new.tree()?;
+        self.changed(path, &Change::Put { new })
     }
 
     /// `jsonb_insert`
@@ -1020,11 +1111,7 @@ impl<'a> Json<'a> {
             };
             let next = match json.kind() {
                 Kind::Object => json.member(step)?,
-                Kind::Array => step
-                    .trim()
-                    .parse()
-                    .ok()
-                    .and_then(|n: i32| json.item(n.into())),
+                Kind::Array => index_in(step).and_then(|n| json.item(n.into())),
                 _ => None,
             };
             let Some(next) = next else {

@@ -1,0 +1,107 @@
+# Numbers and times read by a pattern
+
+query ?
+SELECT to_date('30 Dec 2026', 'DD Mon YYYY'), to_date('30/12/26', 'DD/MM/YY'), to_date('20261230', 'YYYYMMDD')
+----
+2026-12-30 2026-12-30 2026-12-30
+
+query ?
+SELECT to_date('december 3rd, 2,026', 'Month DDth, Y,YYY'), to_date('2026 XII 5', 'YYYY RM DD')
+----
+2026-12-03 2026-12-05
+
+query ?
+SELECT to_date('2026-365', 'YYYY-DDD'), to_date('2026-53-3', 'IYYY-IW-ID'), to_date('2026-W02', 'YYYY-"W"WW'), to_date('2461405', 'J')
+----
+2026-12-31 2026-12-30 2026-01-08 2026-12-30
+
+query ?
+SELECT to_date('21 26', 'CC YY'), to_date('70', 'YY'), to_date('69', 'YY'), to_date('  2026  -  12-30', 'YYYY-MM-DD')
+----
+2026-01-01 1970-01-01 2069-01-01 2026-12-30
+
+query ?
+SELECT to_timestamp('2026-12-30 17:05:09.25', 'YYYY-MM-DD HH24:MI:SS.MS'), to_timestamp('2026-12-30 05:05 PM', 'YYYY-MM-DD HH12:MI AM')
+----
+2026-12-30 17:05:09.25+00 2026-12-30 17:05:00+00
+
+query ?
+SELECT to_timestamp('2026-12-30 17:05 -03:30', 'YYYY-MM-DD HH24:MI TZH:TZM'), to_timestamp('2026-12-30 61509', 'YYYY-MM-DD SSSSS')
+----
+2026-12-30 20:35:00+00 2026-12-30 17:05:09+00
+
+query ?
+SELECT to_timestamp('2026-12-30 0.123456', 'YYYY-MM-DD SS.FF3'), pg_typeof(to_timestamp('2026', 'YYYY')), to_timestamp(0)
+----
+2026-12-30 00:00:00.123+00 "timestamp with time zone" 1970-01-01 00:00:00+00
+
+query ?
+SELECT to_date(NULL, 'YYYY'), to_date('2026-12-30 and more', 'YYYY-MM-DD'), to_date('2026', 'YYYY-MM-DD')
+----
+NULL 2026-12-30 2026-01-01
+
+# A number has as many digits as its part of the pattern if another one follows, and any number of them otherwise.
+query ?
+SELECT to_date('2026123', 'YYYYMMDD')
+----
+2026-12-03
+
+query error (22007)
+SELECT to_date('20261', 'YYYYMMDD')
+
+query error (22008)
+SELECT to_date('2026-02-29', 'YYYY-MM-DD')
+
+query error (22008)
+SELECT to_timestamp('2026-12-30 24:00', 'YYYY-MM-DD HH24:MI')
+
+query error (22007)
+SELECT to_timestamp('2026-12-30 13:00', 'YYYY-MM-DD HH12:MI')
+
+query error (22007)
+SELECT to_date('2026-12-30', 'YYYY-MM-ID')
+
+query error (22007)
+SELECT to_date('2026 2027', 'YYYY YYYY')
+
+query error (22007)
+SELECT to_date('30 Foo 2026', 'DD Mon YYYY')
+
+query error (22009)
+SELECT to_timestamp('2026 +16', 'YYYY TZH')
+
+query error (0A000)
+SELECT to_timestamp('2026 UTC', 'YYYY TZ')
+
+query ?
+SELECT to_number('1,234,567.89', '9,999,999.99'), to_number('-12.5', 'S99.9'), to_number('12.5-', '99.9S'), to_number('$1,234', 'L9,999')
+----
+1234567.89 -12.5 -12.5 1234
+
+query ?
+SELECT to_number('<12>', '99PR'), to_number('1st', '9th'), to_number('125', '99V9'), to_number('12.345', '99.9'), to_number('12', '')
+----
+-12 1 12.50000000000000000 12.3 NULL
+
+query error (22P02)
+SELECT to_number('none', '9999')
+
+query error (22003)
+SELECT to_number('123', '9.9')
+
+query error (0A000)
+SELECT to_number('XII', 'RN')
+
+statement ok
+CREATE TABLE imported (id bigint PRIMARY KEY, day text, amount text, CHECK (to_number(amount, '999,999.99') > 0))
+
+statement ok
+INSERT INTO imported VALUES (1, '30.12.2026', '1,250.00'), (2, '02.01.2026', '17.35')
+
+query ?
+SELECT sum(to_number(amount, '999,999.99')) FROM imported WHERE to_date(day, 'DD.MM.YYYY') >= DATE '2026-02-01'
+----
+1250.00
+
+statement ok
+DROP TABLE imported

@@ -18,6 +18,7 @@ use super::catalog::{
 };
 use super::sequence::Sequence;
 use super::value::{Type, Value};
+use super::view::View;
 use crate::numbers::TableNumber;
 
 /// Such a table. Nobody can change it.
@@ -39,7 +40,7 @@ struct Definition {
 }
 
 /// They have no fixed oids in Postgres.
-const INFORMATION_SCHEMA: [Definition; 2] = [
+const INFORMATION_SCHEMA: [Definition; 3] = [
     Definition {
         name: "tables",
         oid: 13_001,
@@ -51,9 +52,25 @@ const INFORMATION_SCHEMA: [Definition; 2] = [
         oid: 13_002,
         is_view: true,
         columns: "table_catalog text, table_schema text, table_name text, column_name text, \
-                  ordinal_position int4, column_default? text, is_nullable text, data_type text, is_identity text, \
-                  identity_generation? text, identity_start? text, identity_increment? text, \
-                  identity_maximum? text, identity_minimum? text, identity_cycle text",
+                  ordinal_position int4, column_default? text, is_nullable text, data_type text, \
+                  character_maximum_length? int4, character_octet_length? int4, numeric_precision? int4, \
+                  numeric_precision_radix? int4, numeric_scale? int4, datetime_precision? int4, \
+                  interval_type? text, interval_precision? int4, character_set_catalog? text, \
+                  character_set_schema? text, character_set_name? text, collation_catalog? text, \
+                  collation_schema? text, collation_name? text, domain_catalog? text, domain_schema? text, \
+                  domain_name? text, udt_catalog text, udt_schema text, udt_name text, scope_catalog? text, \
+                  scope_schema? text, scope_name? text, maximum_cardinality? int4, dtd_identifier text, \
+                  is_self_referencing text, is_identity text, identity_generation? text, identity_start? text, identity_increment? text, \
+                  identity_maximum? text, identity_minimum? text, identity_cycle text, \
+                  is_generated text, generation_expression? text, is_updatable text",
+    },
+    Definition {
+        name: "views",
+        oid: 13_003,
+        is_view: true,
+        columns: "table_catalog? text, table_schema? text, table_name? text, view_definition? text, \
+                  check_option? text, is_updatable? text, is_insertable_into? text, \
+                  is_trigger_updatable? text, is_trigger_deletable? text, is_trigger_insertable_into? text",
     },
 ];
 
@@ -254,6 +271,7 @@ enum Listed {
     Table(Arc<Table>),
     Index(Index),
     Sequence(Arc<Sequence>),
+    View(Arc<View>),
     Schema(Arc<SchemaTable>),
 }
 
@@ -281,13 +299,14 @@ impl Listed {
             Self::Table(table) => &table.name,
             Self::Index(index) => &index.name,
             Self::Sequence(sequence) => &sequence.name,
+            Self::View(view) => &view.name,
             Self::Schema(table) => table.name,
         }
     }
 
     fn schema(&self) -> i64 {
         match self {
-            Self::Table(_) | Self::Index(_) | Self::Sequence(_) => PUBLIC,
+            Self::Table(_) | Self::Index(_) | Self::Sequence(_) | Self::View(_) => PUBLIC,
             Self::Schema(table) if table.schema == "pg_catalog" => PG_CATALOG,
             Self::Schema(_) => INFORMATION,
         }
@@ -323,6 +342,9 @@ impl System {
         let mut constraints = BTreeMap::new();
         for table in TABLES.iter() {
             relations.insert(table.oid, Listed::Schema(table.clone()));
+        }
+        for view in catalog.all_views() {
+            relations.insert(oid_of(view.number), Listed::View(view.clone()));
         }
         let mut tables: Vec<_> = catalog.all_tables().collect();
         tables.sort_by_key(|table| table.number);
@@ -430,6 +452,7 @@ impl System {
     pub fn rows(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
         match (table.schema, table.name) {
             ("information_schema", "tables") => self.information_tables(table),
+            ("information_schema", "views") => self.information_views(table),
             ("information_schema", _) => self.information_columns(table),
             (_, "pg_class") => self.classes(table),
             (_, "pg_attribute") => self.attributes(table),
@@ -437,6 +460,7 @@ impl System {
             (_, "pg_constraint") => self.constraint_rows(table),
             (_, "pg_attrdef") => self.defaults(table),
             (_, "pg_tables") => self.tables_view(table),
+            (_, "pg_views") => self.views_view(table),
             (_, "pg_indexes") => self.indexes_view(table),
             (_, "pg_sequence") => self.sequence_rows(table),
             (_, "pg_sequences") => self.sequences_view(table),
@@ -544,11 +568,51 @@ impl System {
         }
     }
 
-    /// The tables that a user made, in the order of their names.
-    fn tables_by_name(&self) -> Vec<&Arc<Table>> {
-        let mut tables: Vec<_> = self.tables().map(|(_, table)| table).collect();
-        tables.sort_by(|a, b| a.name.cmp(&b.name));
-        tables
+    /// The tables and views that a user made, in the order of their names.
+    fn tables_by_name(&self) -> Vec<&Listed> {
+        let all = self.relations.values();
+        let made = all.filter(|listed| matches!(listed, Listed::Table(_) | Listed::View(_)));
+        let mut made: Vec<_> = made.collect();
+        made.sort_by(|a, b| a.name().cmp(b.name()));
+        made
+    }
+
+    /// The views that a user made.
+    fn views(&self) -> impl Iterator<Item = &Arc<View>> {
+        self.relations.values().filter_map(|r| match r {
+            Listed::View(view) => Some(view),
+            _ => None,
+        })
+    }
+
+    fn views_view(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
+        let rows = self.views().map(|view| {
+            table.row([
+                ("schemaname", text("public")),
+                ("viewname", text(&view.name)),
+                ("viewowner", text(USER)),
+                ("definition", text(&definition(view))),
+            ])
+        });
+        rows.collect()
+    }
+
+    fn information_views(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
+        let rows = self.views().map(|view| {
+            table.row([
+                ("table_catalog", text(DATABASE_NAME)),
+                ("table_schema", text("public")),
+                ("table_name", text(&view.name)),
+                ("view_definition", text(&definition(view))),
+                ("check_option", text("NONE")),
+                ("is_updatable", text("NO")),
+                ("is_insertable_into", text("NO")),
+                ("is_trigger_updatable", text("NO")),
+                ("is_trigger_deletable", text("NO")),
+                ("is_trigger_insertable_into", text("NO")),
+            ])
+        });
+        rows.collect()
     }
 
     fn information_tables(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
@@ -556,8 +620,14 @@ impl System {
             table.row([
                 ("table_catalog", text(DATABASE_NAME)),
                 ("table_schema", text("public")),
-                ("table_name", text(&listed.name)),
-                ("table_type", text("BASE TABLE")),
+                ("table_name", text(listed.name())),
+                (
+                    "table_type",
+                    text(match listed {
+                        Listed::View(_) => "VIEW",
+                        _ => "BASE TABLE",
+                    }),
+                ),
             ])
         });
         rows.collect()
@@ -566,20 +636,55 @@ impl System {
     fn information_columns(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
         let mut rows = Vec::new();
         for listed in self.tables_by_name() {
-            for (index, column) in listed.visible_columns() {
+            let (name, columns, of) = match listed {
+                Listed::Table(of) => (&of.name, &of.columns, Some(of)),
+                Listed::View(view) => (&view.name, &view.new.columns, None),
+                _ => continue,
+            };
+            let columns = columns.iter().enumerate();
+            for (index, column) in columns.filter(|(_, column)| !column.is_dropped()) {
                 let nullable = if column.never_null() { "NO" } else { "YES" };
                 let mut row = table.row([
                     ("table_catalog", text(DATABASE_NAME)),
                     ("table_schema", text("public")),
-                    ("table_name", text(&listed.name)),
+                    ("table_name", text(name)),
                     ("column_name", text(&column.name)),
                     ("ordinal_position", number(index + 1)),
                     ("is_nullable", text(nullable)),
-                    ("data_type", text(type_of(column).title)),
+                    (
+                        "data_type",
+                        text(match column.ty.element() {
+                            Some(_) => "ARRAY",
+                            None => type_of(column).title,
+                        }),
+                    ),
+                    (
+                        "udt_name",
+                        text(&match column.ty.element() {
+                            Some(_) => format!("_{}", type_of(column).name),
+                            None => type_of(column).name.into(),
+                        }),
+                    ),
+                    ("udt_catalog", text(DATABASE_NAME)),
+                    ("udt_schema", text("pg_catalog")),
+                    ("dtd_identifier", text(&(index + 1).to_string())),
+                    ("is_self_referencing", text("NO")),
                     ("is_identity", text("NO")),
                     ("identity_cycle", text("NO")),
+                    ("is_generated", text("NEVER")),
+                    (
+                        "is_updatable",
+                        text(if of.is_some() { "YES" } else { "NO" }),
+                    ),
                 ]);
-                let sequence = listed.sequence_of(index);
+                for (name, value) in sizes(column) {
+                    table.set(&mut row, name, Value::Int(value));
+                }
+                let Some(of) = of else {
+                    rows.push(row);
+                    continue;
+                };
+                let sequence = of.sequence_of(index);
                 if let (Some(kind), Some(sequence)) = (column.identity(), sequence) {
                     let (min, max) = sequence.options.bounds(sequence.ty);
                     let (start, increment) = (sequence.options.start, sequence.options.increment);
@@ -599,7 +704,7 @@ impl System {
                         table.set(&mut row, "identity_cycle", text("YES"));
                     }
                 } else if let Some(default) = &column.default {
-                    let sql = default_sql(listed, index, default);
+                    let sql = default_sql(of, index, default);
                     table.set(&mut row, "column_default", text(&sql));
                 }
                 rows.push(row);
@@ -614,6 +719,7 @@ impl System {
                 Listed::Table(table) => ("r", table.columns.len(), table.checks.len(), HEAP),
                 Listed::Index(index) => ("i", index.columns.len(), 0, BTREE),
                 Listed::Sequence(_) => ("S", 3, 0, 0),
+                Listed::View(view) => ("v", view.new.columns.len(), 0, 0),
                 Listed::Schema(table) if table.is_view => ("v", table.columns.len(), 0, 0),
                 Listed::Schema(table) => ("r", table.columns.len(), 0, HEAP),
             };
@@ -637,6 +743,8 @@ impl System {
                 ("relkind", text(kind)),
                 ("relnatts", number(columns)),
                 ("relchecks", number(checks)),
+                // In Postgres, a view is a rule that says what to read instead.
+                ("relhasrules", Value::Bool(kind == "v")),
                 // Postgres checks foreign keys with triggers, and psql only looks for foreign keys if there are any.
                 ("relhastriggers", Value::Bool(self.has_references(listed))),
                 ("relispopulated", Value::Bool(true)),
@@ -667,6 +775,7 @@ impl System {
             let (columns, is_index): (Vec<&Column>, _) = match listed {
                 Listed::Table(table) => (table.columns.iter().collect(), false),
                 Listed::Schema(table) => (table.columns.iter().collect(), false),
+                Listed::View(view) => (view.new.columns.iter().collect(), false),
                 Listed::Index(index) => {
                     let columns = index.columns.iter();
                     let columns = columns.map(|column| &index.table.columns[*column]);
@@ -834,7 +943,7 @@ impl System {
         let tables = all.filter(|listed| match listed {
             Listed::Table(_) => true,
             Listed::Schema(table) => !table.is_view,
-            Listed::Index(_) | Listed::Sequence(_) => false,
+            Listed::Index(_) | Listed::Sequence(_) | Listed::View(_) => false,
         });
         let rows = tables.map(|listed| {
             table.row([
@@ -947,6 +1056,14 @@ impl SchemaTable {
     }
 }
 
+/// The query of a view, as `pg_get_viewdef` shows it.
+fn definition(view: &View) -> String {
+    match view.parsed() {
+        Ok(parsed) => format!(" {:#};", parsed.query),
+        Err(_) => format!(" {};", view.new.sql),
+    }
+}
+
 fn types(table: &SchemaTable) -> Vec<Vec<Value>> {
     let mut rows = Vec::new();
     for ty in TYPES {
@@ -1049,11 +1166,52 @@ fn oid_of_type(column: &Column) -> i64 {
 fn modifier(ty: Type, limit: Limit) -> i64 {
     match limit {
         // The bits above stand for years, seconds and all that is between them.
-        Limit::Seconds(digits) if ty == Type::Interval => 0x7fff << 16 | i64::from(digits),
+        Limit::Seconds(digits) if ty.element().unwrap_or(ty) == Type::Interval => {
+            0x7fff << 16 | i64::from(digits)
+        }
         Limit::None => -1,
         Limit::Length(n) => i64::from(n) + 4,
         Limit::Digits(precision, scale) => i64::from(precision << 16 | scale) + 4,
         Limit::Seconds(digits) => digits.into(),
+    }
+}
+
+/// What `information_schema.columns` says about how much fits into a column.
+fn sizes(column: &Column) -> Vec<(&'static str, i64)> {
+    let binary = |digits| {
+        vec![
+            ("numeric_precision", digits),
+            ("numeric_precision_radix", 2),
+        ]
+    };
+    let whole = |digits| [binary(digits), vec![("numeric_scale", 0)]].concat();
+    match (column.ty, column.limit) {
+        (Type::Int2, _) => whole(16),
+        (Type::Int4, _) => whole(32),
+        (Type::Int8, _) => whole(64),
+        (Type::Real, _) => binary(24),
+        (Type::Double, _) => binary(53),
+        (Type::Numeric, Limit::Digits(precision, scale)) => vec![
+            ("numeric_precision", precision.into()),
+            ("numeric_precision_radix", 10),
+            ("numeric_scale", scale.into()),
+        ],
+        (Type::Numeric, _) => vec![("numeric_precision_radix", 10)],
+        // A character has up to four bytes.
+        (Type::Text, Limit::Length(n)) => vec![
+            ("character_maximum_length", n.into()),
+            ("character_octet_length", 4 * i64::from(n)),
+        ],
+        (Type::Text, _) => vec![("character_octet_length", 1 << 30)],
+        (Type::Date, _) => vec![("datetime_precision", 0)],
+        (Type::Time | Type::Timestamp | Type::Timestamptz | Type::Interval, limit) => {
+            let digits = match limit {
+                Limit::Seconds(digits) => digits.into(),
+                _ => 6,
+            };
+            vec![("datetime_precision", digits)]
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -1110,7 +1268,12 @@ fn collation(ty: &TypeRow) -> i64 {
 /// A default as Postgres writes it.
 fn default_sql(table: &Table, index: usize, default: &Default) -> String {
     let column = &table.columns[index];
-    let ty = type_of(column).title;
+    let of_items = if column.ty.element().is_some() {
+        "[]"
+    } else {
+        ""
+    };
+    let ty = format!("{}{of_items}", type_of(column).title);
     let quoted = |value: &Value| format!("'{}'::{ty}", value.to_string().replace('\'', "''"));
     match default {
         Default::Now => "now()".into(),

@@ -150,10 +150,18 @@ Each value is a type (1) and its bytes. The type of the column is not needed to 
 | 1 | boolean | 0 or 1 (1) |
 | 2 | integer of any size | signed (8) |
 | 3 | numeric | length (4), number of decimal places (4, signed), all digits as one signed integer |
-| 4 | text | length (4), UTF-8 |
+| 4 | text, json | length (4), UTF-8 |
 | 5 | UUID | in the usual UUID order (16) |
 | 6 | timestamptz | microseconds since the Unix epoch, signed (8) |
 | 7 | date | days since the Unix epoch, signed (4) |
+| 8 | array | number of items (4), each as one of these values |
+| 9 | real | IEEE 754 (4) |
+| 10 | double precision | IEEE 754 (8) |
+| 11 | timestamp | microseconds since the Unix epoch, signed (8) |
+| 12 | time | microseconds since midnight (8) |
+| 13 | bytea | length (4), bytes |
+| 14 | interval | months (4, signed), days (4, signed), microseconds (8, signed) |
+| 15 | jsonb | length (4), UTF-8 |
 
 A row holds the values of all its columns in order. If its table got more columns later, the definition of the table says what the
 row has there, and dropped ones stay. Its key holds the columns of the primary key, in
@@ -179,13 +187,15 @@ of the key decide it. If that is a single UUID, the place is its last two bytes,
 random in a UUIDv7. The first ones are a timestamp. Otherwise it is the lowest 16 bits of the checksum of these columns, in the form that they have in
 a key. This rule can't change once a table exists.
 
-A definition holds these values: 2, 3, 4, 7, 8 or 10 (its version), the number of columns, the columns, the number of
+A definition holds these values: 2, 3, 4, 7, 8, 10, 12 or 14 (its version), the number of columns, the columns, the number of
 columns in the primary key, their positions from 0, the number of columns that decide the place, and their
 positions. A column is:
 
 - its name
-- its type, from 0: boolean, smallint, integer, bigint, numeric, text, uuid, timestamptz, date
-- its limit as three integers: 0, 0, 0 for none, 1, length, 0 for `varchar`, or 2, precision, scale
+- its type, from 0: boolean, smallint, integer, bigint, numeric, text, uuid, timestamptz, date, real, double precision, timestamp,
+  time, bytea, interval, json, jsonb. An array has 100 more than its items
+- its limit as three integers: 0, 0, 0 for none, 1, length, 0 for `varchar`, 2, precision, scale, or 3, decimal places of a second, 0.
+  In an array, it is for each item
 - whether it is "not null"
 - its default as an integer and a value: 0 for none, 1 for the value, 2 for `now()` or its day, 3 for
   `uuidv7()`, 4 for `gen_random_uuid()`, 6 for another expression as SQL text, and 5 for a number from the column's sequence, with 0 for
@@ -232,6 +242,14 @@ that version 10 has, and then two numbers for each foreign key, for `ON DELETE` 
 Version 13 is a user, whose name comes after a zero byte and `user ` in place of the name of a table: 13, and the text to check the
 password with, as in Postgres (`SCRAM-SHA-256$<iterations>:<salt>$<stored key>:<server key>`), or null without a password. Older
 versions of Poneglyph can't open a database with a user.
+
+Version 14 is for tables with an array in a column. It has all that version 12 has. Older versions of Poneglyph can't open a
+database with such a table.
+
+Version 15 is a view, whose name is where tables have theirs: 15, its query as SQL text, the number of its columns, the name and the
+type of each, and the number of tables and other views that it reads. For each of these it has the name in the query, the
+name now, the number of columns when the view was made, and the names that they had then. Older versions of Poneglyph can't open
+a database with a view.
 
 A definition with version 1 is from before there were sorted keys. It ends after the primary key. The keys of
 such a table hold values in the form of the first table above, where numerics have no zeros at the end. The

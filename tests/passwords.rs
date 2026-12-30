@@ -360,6 +360,36 @@ fn nothing_works_before_signing_in() {
     });
 }
 
+/// Somebody without a password can't fill the server's memory.
+#[test]
+fn a_long_message_before_signing_in_ends_the_connection() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let server = Server::start(1);
+    let long = message(b'Q', &[vec![b' '; 100 << 10], vec![0]].concat());
+    // Without passwords, a client is in at once and can send anything.
+    let (kinds, _) = answer(&server, &[long.clone(), message(b'X', b"")]);
+    assert!(kinds.contains('I') && !kinds.contains('E'), "{kinds}");
+
+    runtime.block_on(async {
+        let client = server.connect().await;
+        run(&client, "CREATE USER ann PASSWORD 'a'").await.unwrap();
+    });
+    // It says how long the message is, but nobody waits for the rest.
+    let mut start = vec![b'Q'];
+    start.extend((900_u32 << 20).to_be_bytes());
+    start.extend(vec![b' '; 100 << 10]);
+    for message in [start, long] {
+        let (kinds, _) = answer(&server, &[message]);
+        assert!(!kinds.contains(['I', 'K', '1']), "{kinds}");
+    }
+    runtime.block_on(async {
+        let ann = sign_in(&server, "ann", "a").await.unwrap();
+        // Once somebody is in, statements can be long.
+        let sql = format!("SELECT '{}'", "x".repeat(100 << 10));
+        run(&ann, &sql).await.unwrap();
+    });
+}
+
 /// The salt that the server gives to a client who says that it is `ann`.
 fn salt(server: &Server) -> String {
     let data = b"SCRAM-SHA-256\0\0\0\0\x12n,,n=,r=abcdefghij";

@@ -60,7 +60,7 @@ details, and says what is still missing.
 
 ## When to use something else
 
-- **You need every feature of Postgres.** There are no views, triggers or stored functions.
+- **You need every feature of Postgres.** There are no triggers or stored functions.
   What isn't supported is always an error and never ignored.
 - **You have few clients on one machine.** With a single client, Postgres makes 1.4 to 3.4 times as many payments per second. With 32
   clients, Poneglyph makes about 10% more if all payments stay on one shard, and 10% to 30% fewer if they go across shards. With

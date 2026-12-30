@@ -38,12 +38,15 @@ use crate::sql::error::{SqlError, code};
 use crate::sql::sequence::NewSequence;
 use crate::sql::system::Known;
 use crate::sql::value::{Type, Value};
+use crate::sql::view::View;
 
 /// How to change a table or an index. What that means for it is only worked out when the statement runs.
 #[derive(Clone, Debug)]
 pub(crate) enum AlterPlan {
     Table {
         name: String,
+        /// Whether it says `ALTER VIEW`. `ALTER TABLE` can rename a view too.
+        is_view: bool,
         if_exists: bool,
         /// Made one after another, in this order.
         changes: Vec<TableChange>,
@@ -183,7 +186,7 @@ pub(super) fn plan_alter_table(
         operations,
         location: None,
         on_cluster: None,
-        table_type: None,
+        table_type: table_type @ (None | Some(ast::AlterTableType::Iceberg)),
         end_token: _,
     } = alter
     else {
@@ -198,6 +201,12 @@ pub(super) fn plan_alter_table(
         && column_name.value == SEQUENCE
     {
         return plan_alter_sequence(name, *if_exists, data_type, catalog);
+    }
+    let is_view = table_type.is_some();
+    if is_view && !matches!(operations[..], [Operation::RenameTable { .. }]) {
+        return Err(SqlError::unsupported(
+            "ALTER VIEW with anything but RENAME TO",
+        ));
     }
     let changes = operations.iter().map(plan_change);
     let mut changes = changes.collect::<Result<Vec<_>, _>>()?;
@@ -226,6 +235,7 @@ pub(super) fn plan_alter_table(
     });
     Ok(Plan::Alter(AlterPlan::Table {
         name: public_name(name)?,
+        is_view,
         if_exists: *if_exists,
         changes,
     }))
@@ -260,7 +270,7 @@ fn plan_change(operation: &Operation) -> Result<TableChange, SqlError> {
                 if_not_exists: *if_not_exists,
             }
         }
-        // Nothing but constraints can depend on a column, and Postgres drops these in any case.
+        // Constraints are dropped in any case, as in Postgres. A view has to be dropped before, also with CASCADE.
         Operation::DropColumn {
             has_column_keyword: _,
             column_names,
@@ -601,10 +611,24 @@ impl AlterPlan {
         let (table, changes) = match self {
             Self::Table {
                 name,
+                is_view: true,
+                ..
+            } if catalog.has(name) && catalog.view(Some("public"), name).is_none() => {
+                let message = format!("\"{name}\" is not a view");
+                return Err(SqlError::new(code::WRONG_OBJECT, message));
+            }
+            Self::Table {
+                name,
+                is_view: _,
                 if_exists,
                 changes,
             } => match catalog.table(name) {
                 Some(table) => (table, changes),
+                None if let (Some(view), [TableChange::Rename { to }]) =
+                    (catalog.view(Some("public"), name), &changes[..]) =>
+                {
+                    return rename_view(view, to, catalog).map(Some);
+                }
                 None if catalog.has(name) => {
                     let message = format!("\"{name}\" is not a table");
                     return Err(SqlError::new(code::WRONG_OBJECT, message));
@@ -647,6 +671,41 @@ impl AlterPlan {
         }
         draft.finish(table).map(Some)
     }
+}
+
+fn rename_view(view: &View, to: &str, catalog: &Catalog) -> Result<Altered, SqlError> {
+    if catalog.has(to) {
+        let message = format!("relation \"{to}\" already exists");
+        return Err(SqlError::new(code::DUPLICATE_TABLE, message));
+    }
+    let mut change = Pending::default();
+    let new = (to.into(), view.new.encode()?);
+    change.redefined.insert(view.number, new);
+    rename_in_views((&view.name, to), catalog, &mut change)?;
+    Ok(Altered {
+        change,
+        indexes: Vec::new(),
+        sequences: Vec::new(),
+        unchecked: Unchecked {
+            table: view.number,
+            constraints: Vec::new(),
+        },
+    })
+}
+
+/// Tells all views that something has got a new name.
+fn rename_in_views(
+    (old, new): (&str, &str),
+    catalog: &Catalog,
+    change: &mut Pending,
+) -> Result<(), SqlError> {
+    for view in catalog.all_views() {
+        if let Some(renamed) = view.new.renamed(old, new) {
+            let new = (view.name.as_str().into(), renamed.encode()?);
+            change.redefined.insert(view.number, new);
+        }
+    }
+    Ok(())
 }
 
 impl<'a> Draft<'a> {
@@ -1209,6 +1268,7 @@ impl<'a> Draft<'a> {
             }
         }
         if is_renamed {
+            rename_in_views((&old.name, &table.name), self.catalog, &mut pending)?;
             for (other, _) in self.catalog.referrers(&old.name) {
                 if other.number != old.number {
                     let mut other = Table::clone(other);
@@ -1273,6 +1333,9 @@ fn is_wider(old: (Type, Limit), new: (Type, Limit)) -> bool {
         Type::Int8 => Some(8),
         _ => None,
     };
+    if let (Some(old_item), Some(new_item)) = (old.0.element(), new.0.element()) {
+        return is_wider((old_item, old.1), (new_item, new.1));
+    }
     if let (Some(old), Some(new)) = (size(old.0), size(new.0)) {
         return new >= old;
     }

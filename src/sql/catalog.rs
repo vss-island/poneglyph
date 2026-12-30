@@ -15,9 +15,10 @@ use super::sequence::{NewSequence, SEQUENCE_VERSION, Sequence};
 use super::system::{SchemaTable, System};
 use super::user::{self, USER_VERSION, User, Users};
 use super::value::{POSTGRES_EPOCH, Type, Value, out_of_range};
+use super::view::{self, NewView, VIEW_VERSION, View};
 use crate::numbers::{RowPlace, TableNumber, Time};
 use crate::state;
-use crate::types::{Error, RowKey, Version};
+use crate::types::{Error, Reject, RowKey, Version};
 
 /// Whatever a query can read from.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -193,6 +194,7 @@ pub(crate) enum Listing {
     Index((TableNumber, Version), String, NewIndex),
     Sequence((TableNumber, Version), String, NewSequence),
     User(String, User),
+    View(Arc<View>),
 }
 
 impl Listing {
@@ -206,6 +208,11 @@ impl Listing {
         if version == Value::Int(SEQUENCE_VERSION) {
             let sequence = NewSequence::decode(definition)?;
             return Some(Self::Sequence((number, redefined), name.into(), sequence));
+        }
+        if version == Value::Int(VIEW_VERSION) {
+            let view = NewView::decode(definition)?;
+            let view = View::new(number, redefined, name.into(), view);
+            return Some(Self::View(Arc::new(view)));
         }
         if version == Value::Int(USER_VERSION) {
             let (name, user) = user::decode(number, name, definition)?;
@@ -402,10 +409,12 @@ pub(crate) struct Column {
     pub missing: Option<Value>,
 }
 
+/// What a stored definition adds to the type of the items for an array of them.
+const ARRAYS: i64 = 100;
 /// Comes before the position of a column that is named by it. No other name can have such a character.
 const POSITION: &str = "\0#";
 /// The name of all dropped columns. No other name can have such a character.
-const DROPPED: &str = "\0dropped";
+pub(super) const DROPPED: &str = "\0dropped";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Limit {
@@ -443,6 +452,29 @@ pub(crate) enum Numbered {
 
 impl Numbered {
     const ALL: [Self; 3] = [Self::ByDefault, Self::Always, Self::Serial];
+}
+
+/// The number that stands for a type in a definition. `None` if no column of a table can have it.
+pub(super) fn stored_code(ty: Type) -> Option<i64> {
+    let item = match ty {
+        Type::Vector(_) => return None,
+        _ => ty.element(),
+    };
+    let place = |ty| Type::ALL.iter().position(|t| *t == ty);
+    let place = place(item.unwrap_or(ty))? as i64;
+    Some(if item.is_some() {
+        ARRAYS + place
+    } else {
+        place
+    })
+}
+
+pub(super) fn stored_type(code: i64) -> Option<Type> {
+    let place = |code: i64| Type::ALL.get(usize::try_from(code).ok()?).copied();
+    match code >= ARRAYS {
+        true => place(code - ARRAYS)?.array(),
+        false => place(code),
+    }
 }
 
 impl Column {
@@ -506,6 +538,10 @@ impl Limit {
             (Self::Length(max), Value::Text(text)) => {
                 Ok(Value::Text(text.chars().take(max as usize).collect()))
             }
+            (limit, Value::Array(items)) if limit != Self::None => {
+                let items = items.iter().map(|item| limit.fit(item.clone()));
+                Value::array(items.collect::<Result<_, _>>()?)
+            }
             (limit, value) => limit.check(value),
         }
     }
@@ -543,6 +579,10 @@ impl Limit {
                 ..span
             }),
             (Limit::Seconds(digits), Value::Time(t)) => Value::Time(round_micros(t, digits)),
+            (limit, Value::Array(items)) if limit != Limit::None => {
+                let items = items.iter().map(|item| limit.check(item.clone()));
+                Value::array(items.collect::<Result<_, _>>()?)?
+            }
             (_, value) => value,
         })
     }
@@ -556,7 +596,7 @@ fn round_micros(micros: i64, digits: u32) -> i64 {
 }
 
 /// Like Postgres, which counts from the year 2000, so that a half goes away from its beginning.
-fn round_moment(micros: i64, digits: u32, ty: Type) -> Result<Value, SqlError> {
+pub(super) fn round_moment(micros: i64, digits: u32, ty: Type) -> Result<Value, SqlError> {
     let rounded = round_micros(micros - POSTGRES_EPOCH, digits) + POSTGRES_EPOCH;
     super::functions::moment(rounded, ty)
 }
@@ -577,6 +617,7 @@ impl Relation {
     pub fn schema(&self) -> &'static str {
         match self {
             Self::Table(_) => "public",
+            Self::Query(query) if query.is_view => "public",
             Self::Schema(table) => table.schema,
             Self::Query(_)
             | Self::With(_)
@@ -618,7 +659,9 @@ impl Relation {
         let columns = self.columns().iter().enumerate();
         let found = columns.filter(move |(index, c)| match position {
             Some(position) => *index == position,
-            None => c.name == name && !c.is_dropped(),
+            None => {
+                (c.name == name && !c.is_dropped()) || view::name_of_gone(&c.name) == Some(name)
+            }
         });
         found.map(|(index, _)| index)
     }
@@ -833,6 +876,7 @@ impl Table {
         let has_action =
             |r: &Reference| (r.on_delete, r.on_update) != (Action::Nothing, Action::Nothing);
         let version = match &self.placed_by {
+            Some(_) if self.columns.iter().any(|c| c.ty.element().is_some()) => 14,
             Some(_) if self.references.iter().any(has_action) => 12,
             Some(_) if self.references.iter().any(is_deferrable) => 10,
             Some(_) if has_unchecked => 8,
@@ -846,8 +890,7 @@ impl Table {
         put(Value::Int(self.columns.len() as i64));
         for c in &self.columns {
             put(Value::Text(c.name.clone()));
-            let ty = Type::ALL.iter().position(|t| *t == c.ty);
-            put(Value::Int(ty.expect("all types are listed") as i64));
+            put(Value::Int(stored_code(c.ty).expect("all types are listed")));
             let limit = match c.limit {
                 Limit::None => [0, 0, 0],
                 Limit::Length(n) => [1, n, 0],
@@ -932,7 +975,7 @@ impl Table {
             }
         }
         let version = int(input)?;
-        if !matches!(version, 1..=4 | 7 | 8 | 10 | 12) {
+        if !matches!(version, 1..=4 | 7 | 8 | 10 | 12 | 14) {
             return None;
         }
         let mut columns = Vec::new();
@@ -940,7 +983,10 @@ impl Table {
             let Value::Text(name) = Value::load(input)? else {
                 return None;
             };
-            let ty = *Type::ALL.get(usize::try_from(int(input)?).ok()?)?;
+            let ty = stored_type(int(input)?)?;
+            if version < 14 && ty.element().is_some() {
+                return None;
+            }
             let [kind, a, b] = [int(input)?, int(input)?, int(input)?];
             let (a, b) = (u32::try_from(a).ok()?, u32::try_from(b).ok()?);
             let limit = match kind {
@@ -1132,6 +1178,7 @@ pub(crate) struct Catalog {
     /// The names of all indexes, with those of their tables.
     indexes: HashMap<String, (String, TableNumber)>,
     sequences: Sequences,
+    views: BTreeMap<String, Arc<View>>,
     pub users: Users,
     /// What the system tables show of it, once somebody has asked.
     system: OnceLock<Arc<System>>,
@@ -1217,6 +1264,7 @@ impl Catalog {
         let mut indexes = HashMap::new();
         let mut sequences = Sequences::default();
         let mut users = Users::default();
+        let mut views = BTreeMap::new();
         for listing in listings {
             match listing {
                 Listing::Table(table) => {
@@ -1232,6 +1280,9 @@ impl Catalog {
                     sequences.add(of, number, name, &new, false)?;
                 }
                 Listing::User(name, user) => users.insert(name, user),
+                Listing::View(view) => {
+                    views.insert(view.name.clone(), view);
+                }
             }
         }
         let tables: HashMap<_, _> = tables
@@ -1243,6 +1294,7 @@ impl Catalog {
             tables,
             indexes,
             sequences,
+            views,
             users,
             changes,
             edition,
@@ -1296,6 +1348,8 @@ impl Catalog {
     /// There can be thousands of tables, so this only looks at the new one.
     pub fn with(&self, name: Arc<str>, definition: Arc<[u8]>, view: u64) -> Result<Self, Error> {
         let unknown = || Error::UnknownTableFormat(name.to_string());
+        // Somebody else can have dropped or altered the table since the statement looked at it.
+        let changed = || Error::Rejected(Reject::TablesChanged(0));
         let number = TableNumber::new(self.list.len() as u32);
         let mut new = self.clone();
         match Listing::decode(number, 0, &name, &definition).ok_or_else(unknown)? {
@@ -1304,20 +1358,23 @@ impl Catalog {
                 new.tables.insert(table.name.clone(), Arc::new(table));
             }
             Listing::Index(numbers, name, index) => {
-                let table = new.tables.get_mut(&index.table).ok_or_else(unknown)?;
+                let table = new.tables.get_mut(&index.table).ok_or_else(changed)?;
                 let made = TableIndex::of(&name, numbers, table, &index);
-                let mut made = made.ok_or_else(unknown)?;
+                let mut made = made.ok_or_else(changed)?;
                 made.set_new();
                 Arc::make_mut(table).indexes.push(made);
                 new.indexes.insert(name, (index.table, number));
             }
             Listing::Sequence(numbers, name, sequence) => {
-                let table = new.tables.get_mut(&sequence.table).ok_or_else(unknown)?;
+                let table = new.tables.get_mut(&sequence.table).ok_or_else(changed)?;
                 let table = Arc::make_mut(table);
                 let added = new.sequences.add(table, numbers, name, &sequence, true);
-                added.ok_or_else(unknown)?;
+                added.ok_or_else(changed)?;
             }
             Listing::User(name, user) => new.users.insert(name, user),
+            Listing::View(view) => {
+                new.views.insert(view.name.clone(), view);
+            }
         }
         new.referrers = referrers(&new.tables);
         let entry = state::Table {
@@ -1383,9 +1440,23 @@ impl Catalog {
         self.tables.values().find(|table| table.number == number)
     }
 
-    /// Whether there is a table, an index or a sequence with this name.
+    /// Whether there is a table, an index, a sequence or a view with this name.
     pub fn has(&self, name: &str) -> bool {
-        self.tables.contains_key(name) || self.indexes.contains_key(name) || self.has_sequence(name)
+        self.tables.contains_key(name)
+            || self.indexes.contains_key(name)
+            || self.has_sequence(name)
+            || self.views.contains_key(name)
+    }
+
+    /// Finds a view by its name with an optional schema.
+    pub fn view(&self, schema: Option<&str>, name: &str) -> Option<&Arc<View>> {
+        let is_public = schema.is_none_or(|s| s == "public");
+        let is_other = SchemaTable::find(schema, name).is_some();
+        self.views.get(name).filter(|_| is_public && !is_other)
+    }
+
+    pub fn all_views(&self) -> impl Iterator<Item = &Arc<View>> {
+        self.views.values()
     }
 
     pub fn has_sequence(&self, name: &str) -> bool {
@@ -1456,6 +1527,10 @@ impl Catalog {
             if schema.is_none_or(|s| s == "public") && self.has_sequence(name) {
                 return SqlError::unsupported(format!("reading the sequence \"{name}\""))
                     .hint("The view pg_sequences shows it.");
+            }
+            if self.view(schema, name).is_some() {
+                let message = format!("\"{name}\" is a view, not a table");
+                return SqlError::new(code::WRONG_OBJECT, message);
             }
             let error = SqlError::no_table(&format!("{schema_prefix}{name}"));
             if schema == Some("pg_catalog") || name.starts_with("pg_") {
@@ -1561,6 +1636,13 @@ mod tests {
             assert_eq!(unique, is_unique.then_some(is_filled));
             let alone = Listing::Index((number, 0), "i".into(), index_of_nothing());
             assert!(Catalog::of([alone], 1, Time::ZERO).is_none());
+            // The table was dropped while a statement was making an index for it.
+            let gone = index_of_nothing().encode();
+            let result = found.with("j".into(), gone, 1);
+            assert!(matches!(
+                result,
+                Err(Error::Rejected(Reject::TablesChanged(_)))
+            ));
         }
     }
 

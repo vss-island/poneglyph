@@ -5,7 +5,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Constraint, Listed, OWNER, PG_CATALOG, PUBLIC, SCHEMAS, System, TYPES, names_of, quoted,
+    Constraint, Listed, OWNER, PG_CATALOG, PUBLIC, SCHEMAS, System, TYPES, definition, names_of,
+    quoted,
 };
 use crate::sql::USER;
 use crate::sql::catalog::Catalog;
@@ -36,6 +37,8 @@ pub(crate) enum CatalogFunction {
     IndexDefinition,
     /// `pg_get_constraintdef`
     ConstraintDefinition,
+    /// `pg_get_viewdef`
+    ViewDefinition,
     /// `format_type`
     FormatType,
     /// `pg_get_userbyid`
@@ -197,7 +200,21 @@ impl CatalogFunction {
                     None => Ok(Value::Null),
                 }
             }
+            (Self::ViewDefinition, [Value::Int(oid), ..]) => match system()?.relations.get(oid) {
+                Some(Listed::View(view)) => text(definition(view)),
+                _ => Ok(Value::Null),
+            },
             (Self::FormatType, [Value::Null, ..]) => Ok(Value::Null),
+            (Self::FormatType, [Value::Int(oid), modifier])
+                if let Some(ty) = TYPES.iter().find(|ty| ty.array == *oid && *oid != 0) =>
+            {
+                // The modifier is for the items.
+                let args = [Value::Int(ty.oid), modifier.clone()];
+                match self.call(known, &args)? {
+                    Value::Text(name) => text(name + "[]"),
+                    other => Ok(other),
+                }
+            }
             (Self::FormatType, [Value::Int(oid), modifier]) => {
                 let limit = match (oid, modifier) {
                     (1043, Value::Int(n)) if *n >= 4 => format!("({})", n - 4),

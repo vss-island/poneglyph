@@ -1,11 +1,14 @@
 //! Patterns such as `YYYY-MM-DD HH24:MI`.
 
+mod read;
+
 use chrono::{DateTime, Datelike, NaiveDate, Timelike};
 
 use super::super::error::{SqlError, code};
 use super::super::expr::check_text_len;
 use super::super::value::Value;
 use super::{ordinal, read_plain};
+pub(super) use read::read;
 
 const MONTHS: [&str; 12] = [
     "January",
@@ -185,6 +188,28 @@ fn find_key(pattern: &str) -> Option<(Key, Style, usize)> {
     })
 }
 
+/// Reads `FM` and `TM`. Returns whether it was the one or the other.
+fn take_prefix(pattern: &mut &str) -> (bool, bool) {
+    for (name, found) in [("FM", (true, false)), ("TM", (false, true))] {
+        let start = pattern.get(..2).unwrap_or_default();
+        if start == name || start == name.to_ascii_lowercase() {
+            *pattern = &pattern[2..];
+            return found;
+        }
+    }
+    (false, false)
+}
+
+/// Reads what can follow a key: `TH`, `th` or `SP`, which does nothing. Returns whether it is in upper case.
+fn take_ending(pattern: &mut &str) -> Option<Option<bool>> {
+    [("TH", Some(true)), ("th", Some(false)), ("SP", None)]
+        .into_iter()
+        .find_map(|(name, is_upper)| {
+            *pattern = pattern.strip_prefix(name)?;
+            Some(is_upper)
+        })
+}
+
 /// A time in parts. Those of a length of time can be negative.
 struct Parts {
     is_interval: bool,
@@ -298,19 +323,7 @@ pub(super) fn format(of: &Value, mut pattern: &str) -> Result<String, SqlError> 
     let parts = Parts::of(of);
     let mut result = String::new();
     while !pattern.is_empty() {
-        let mut is_short = false;
-        let mut is_local = false;
-        if let Some(rest) = pattern
-            .strip_prefix("FM")
-            .or_else(|| pattern.strip_prefix("fm"))
-        {
-            (is_short, pattern) = (true, rest);
-        } else if let Some(rest) = pattern
-            .strip_prefix("TM")
-            .or_else(|| pattern.strip_prefix("tm"))
-        {
-            (is_local, pattern) = (true, rest);
-        }
+        let (is_short, is_local) = take_prefix(&mut pattern);
         let Some((key, style, len)) = find_key(pattern) else {
             pattern = read_plain(pattern, &mut result);
             continue;
@@ -318,18 +331,12 @@ pub(super) fn format(of: &Value, mut pattern: &str) -> Result<String, SqlError> 
         pattern = &pattern[len..];
         let start = result.len();
         let is_number = write(&parts, key, style, (is_short, is_local), &mut result)?;
-        for (name, is_upper) in [("TH", Some(true)), ("th", Some(false)), ("SP", None)] {
-            if let Some(rest) = pattern.strip_prefix(name) {
-                pattern = rest;
-                if let Some(is_upper) = is_upper
-                    && is_number
-                    && result.len() > start
-                {
-                    let ending = ordinal(&result[start..], is_upper)?;
-                    result.push_str(ending);
-                }
-                break;
-            }
+        if let Some(Some(is_upper)) = take_ending(&mut pattern)
+            && is_number
+            && result.len() > start
+        {
+            let ending = ordinal(&result[start..], is_upper)?;
+            result.push_str(ending);
         }
         check_text_len(result.len())?;
     }

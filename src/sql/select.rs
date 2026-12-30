@@ -242,6 +242,9 @@ fn try_readings<T>(
 
 /// Finds the rows with these keys, and returns all their columns and then the posting time, or null if the
 /// transaction has written the row. A key has the values of the columns in [`Table::key`].
+///
+/// Each row is as it is now on its shard, but they may not fit together. The commit has to check each of them anyway. So
+/// this only asks the shards that can have them.
 pub(super) fn rows_with_keys(
     db: &Database,
     table: &Arc<Table>,
@@ -258,7 +261,7 @@ pub(super) fn rows_with_keys(
             keys: keys.to_vec(),
             _memory: None,
         };
-        let rows = try_readings(db, Kind::Now, |reading| {
+        let rows = try_readings(db, Kind::Each, |reading| {
             let parts = fetch(db, &select, None, Some(&lookup), None, own, reading)?;
             merge(&select, parts, None)
         });
@@ -392,6 +395,7 @@ pub(super) fn find_referrer(
 #[derive(Clone, Copy)]
 enum Kind {
     Now,
+    Each,
     AsOfOneTime,
     Whole,
 }
@@ -401,6 +405,8 @@ enum Kind {
 pub(super) enum Reading {
     /// One shard doesn't need a time if it is quick.
     Now,
+    /// The same for all of them, if their rows don't have to fit together.
+    Each,
     /// So that it can pause.
     AsOf(Time),
     /// The same without a pause, for rows that change faster than it can read them.
@@ -412,6 +418,7 @@ impl Reading {
         let snapshot = || db.ledger.snapshot().map_err(read_error);
         Ok(match kind {
             Kind::Now => Self::Now,
+            Kind::Each => Self::Each,
             Kind::AsOfOneTime => Self::AsOf(snapshot()?),
             Kind::Whole => Self::Whole(snapshot()?),
         })
@@ -420,7 +427,7 @@ impl Reading {
     /// The same for several things that have to be read at one time.
     pub fn at_one_time(self, db: &Database) -> Result<Self, SqlError> {
         match self {
-            Self::Now => Self::new(db, Kind::AsOfOneTime),
+            Self::Now | Self::Each => Self::new(db, Kind::AsOfOneTime),
             _ => Ok(self),
         }
     }
@@ -675,7 +682,7 @@ pub(super) fn fetch(
     let is_whole = matches!(reading, Reading::Whole(_));
     let mut scans = places.scans(select, needed, ReadAt::Latest, memory, is_whole);
     let read_at = match reading {
-        Reading::Now => {
+        Reading::Now | Reading::Each => {
             if let Ok(parts) = db.ledger.look(&scans) {
                 let parts = parts?;
                 learn_of_indexes(db, table, &parts);
@@ -684,6 +691,7 @@ pub(super) fn fetch(
             match scans.len() {
                 // One shard is at one time anyway.
                 1 => ReadAt::Latest,
+                _ if reading == Reading::Each => ReadAt::Latest,
                 _ => ReadAt::AsOf(db.ledger.snapshot().map_err(read_error)?),
             }
         }

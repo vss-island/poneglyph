@@ -129,13 +129,13 @@ pub(super) enum SignIn {
     Over,
 }
 
-fn fatal(code: &str, message: String, hint: Option<&str>) -> PgWireError {
+pub(super) fn fatal(code: &str, message: String, hint: Option<&str>) -> PgWireError {
     let mut error = ErrorInfo::new("FATAL".into(), code.into(), message);
     error.hint = hint.map(Into::into);
     PgWireError::UserError(Box::new(error))
 }
 
-fn is_here(address: SocketAddr) -> bool {
+pub(super) fn is_here(address: SocketAddr) -> bool {
     address.ip().to_canonical().is_loopback()
 }
 
