@@ -49,8 +49,8 @@ ERROR:  23505: duplicate key value violates unique constraint "accounts_number_k
 - Whether a value is free is checked at the `COMMIT`. So what a transaction has inside doesn't matter, and two rows can swap their values.
 - Which row has a value is on a shard that depends on the value. So a transaction that sets or frees one usually has one more shard for
   each constraint. **If what has to be unique can be the primary key, that is faster.**
-- A `UNIQUE` constraint that other tables refer to can only be dropped with `CASCADE`, which drops their foreign keys. If
-  another unique index has the same columns, they refer to that one from then on.
+- A `UNIQUE` constraint that other tables refer to can only be dropped with `CASCADE`, which drops their foreign keys. Only if another
+  unique index has the same columns in the same order, they refer to that one from then on, and nothing else is dropped.
 - `DEFERRABLE` and `NULLS NOT DISTINCT` don't exist.
 
 ## REFERENCES
