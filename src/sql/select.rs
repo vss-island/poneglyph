@@ -740,10 +740,7 @@ pub(super) fn fetch(
     for (_, scan) in &mut scans {
         Arc::make_mut(scan).at = read_at;
     }
-    let check = || interrupt::check().is_ok();
-    let parts = db.ledger.ask_each_while(scans, check);
-    interrupt::check()?;
-    let parts = parts.map_err(read_error)?;
+    let parts = db.ledger.ask_each(scans).map_err(read_error)?;
     let parts = parts.into_iter().collect::<Result<Vec<_>, _>>()?;
     learn_of_indexes(db, table, &parts);
     Ok(std::iter::once(places.own_part).chain(parts).collect())

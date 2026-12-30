@@ -24,7 +24,8 @@ SHOW statement_timeout;
 A number without a unit is in milliseconds. The units are `us`, `ms`, `s`, `min`, `h` and `d`. 0 is no limit, and that is what
 they are at first.
 
-A statement that takes too long fails with `57014`, and changes nothing. If it has already begun to commit, it goes on to its end,
+A statement that takes too long fails with `57014`, and changes nothing. Only a `COPY` with
+[`poneglyph.copy_in_parts`](../guides/load-data.md) keeps what it has already committed, and the error says how many rows. If it has already begun to commit, it goes on to its end,
 because nobody could say otherwise whether it was made. In a transaction, you can go on from a
 [savepoint](../guides/transactions.md).
 
@@ -33,6 +34,8 @@ because nobody could say otherwise whether it was made. In a transaction, you ca
 - **Your own statement:** press Ctrl-C in `psql`, or use what your driver has for it, such as `cancel()`.
 - **That of another connection:** `SELECT pg_cancel_backend(n)`, where `n` is what `pg_backend_pid()` returns there.
 - **Another connection:** `SELECT pg_terminate_backend(n)`. Its transaction is rolled back.
+
+If a client doesn't read the result that it is getting, its connection only ends when it goes on or goes away. It holds up nobody.
 
 In a cluster, this works for connections to the same node. What other nodes are reading for the statement goes on for a while,
 but nobody waits for it.

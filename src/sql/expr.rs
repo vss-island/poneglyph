@@ -1500,7 +1500,7 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
         }
         (Function::SetSetting, [Value::Text(name), Value::Text(value), _]) => {
             let name = name.to_lowercase();
-            let value = checked(&name, value)?;
+            let value = checked(&name, Some(value))?;
             Value::Text(value.unwrap_or_else(|| setting(&name).unwrap_or_default().into()))
         }
         (Function::Fit(limit), [value]) => limit.fit(value.clone())?,

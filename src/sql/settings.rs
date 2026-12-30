@@ -57,7 +57,7 @@ pub(crate) fn setting(name: &str) -> Option<&'static str> {
 
 /// Whether no connection can change this one.
 pub(crate) fn is_fixed(name: &str) -> bool {
-    let is_kept = |name| matches!(checked(name, "1"), Ok(Some(_)));
+    let is_kept = |name| matches!(checked(name, Some("1")), Ok(Some(_)));
     let has_words = ["search_path", "xmloption", "client_min_messages"].contains(&name);
     setting(name).is_some() && !has_words && !is_kept(name)
 }
@@ -88,10 +88,9 @@ impl Settings {
     /// Takes a value that comes from [`checked`].
     pub fn set(&mut self, name: &str, value: Option<&str>) -> Result<(), SqlError> {
         let mut all = self.0.take().map(Arc::unwrap_or_clone).unwrap_or_default();
-        let size: usize = all
-            .iter()
-            .map(|(name, value)| name.len() + value.len())
-            .sum();
+        // Without what this replaces.
+        let others = all.iter().filter(|(other, _)| *other != name);
+        let size: usize = others.map(|(name, value)| name.len() + value.len()).sum();
         let result = match value {
             Some(value) if size + name.len() + value.len() > MAX_SIZE => {
                 let message = "the settings of the connection are too long";
@@ -199,14 +198,15 @@ fn is_own(name: &str) -> bool {
 }
 
 /// Checks a value for a setting, and returns it as it is shown, or `None` if it is what the setting is without this.
-pub(crate) fn checked(name: &str, given: &str) -> Result<Option<String>, SqlError> {
-    let value = given.to_lowercase();
-    if value == "default" {
+/// No value stands for the keyword `DEFAULT`.
+pub(crate) fn checked(name: &str, given: Option<&str>) -> Result<Option<String>, SqlError> {
+    let Some(given) = given else {
         return match setting(name).is_some() || is_own(name) {
             true => Ok(None),
             false => Err(no_setting(name)),
         };
-    }
+    };
+    let value = given.to_lowercase();
     if is_own(name) {
         return Ok(Some(given.into()));
     }
@@ -281,11 +281,11 @@ mod tests {
             ("1500us", "2ms"),
             ("100us", "0"),
         ] {
-            let value = checked("statement_timeout", given).unwrap();
+            let value = checked("statement_timeout", Some(given)).unwrap();
             assert_eq!(value.as_deref(), Some(shown), "{given}");
         }
         for wrong in ["", "s", "5 weeks", "-1", "1e9d", "25d", "NaN", "5S", "."] {
-            let error = checked("lock_timeout", wrong).unwrap_err();
+            let error = checked("lock_timeout", Some(wrong)).unwrap_err();
             assert_eq!(error.code, code::INVALID_PARAMETER, "{wrong}");
         }
     }
@@ -324,9 +324,15 @@ mod tests {
         let long = "x".repeat(MAX_SIZE);
         assert!(settings.set("shop.long", Some(&long)).is_err());
         assert_eq!(settings.get("shop.user"), Some("7"));
+        // What it replaces doesn't count.
+        for value in ["x", "y"] {
+            let long = value.repeat(MAX_SIZE * 2 / 3);
+            settings.set("shop.long", Some(&long)).unwrap();
+            assert_eq!(settings.get("shop.long"), Some(&*long));
+        }
         for name in ["nope", "poneglyph.nope", "a.", ".a", "a.1", "a b.c"] {
             assert!(
-                checked(name, "x").is_err() && checked(name, "default").is_err(),
+                checked(name, Some("x")).is_err() && checked(name, None).is_err(),
                 "{name}"
             );
         }

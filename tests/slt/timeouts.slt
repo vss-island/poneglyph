@@ -263,3 +263,74 @@ SELECT id, name, tenant FROM settings ORDER BY id
 ----
 1 Cleo Cleo
 3 Dora Dora
+
+# Settings that never change can be in a CHECK, which the shards look at.
+statement ok
+CREATE TABLE encoded (v text PRIMARY KEY CHECK (v = current_setting('server_encoding')))
+
+statement ok
+INSERT INTO encoded VALUES ('UTF8')
+
+statement error (23514)
+INSERT INTO encoded VALUES ('LATIN1')
+
+# What the arguments of an EXECUTE set counts for its statement and afterwards.
+statement ok
+SET shop.name = 'Emil'
+
+statement ok
+PREPARE named(text) AS SELECT $1, current_setting('shop.name')
+
+query ??
+EXECUTE named(set_config('shop.name', 'Fay', false))
+----
+Fay Fay
+
+query ?
+SELECT current_setting('shop.name')
+----
+Fay
+
+# Only the last one of many counts, and a new value takes the place of the old one.
+query ?
+SELECT count(set_config('shop.name', repeat('x', 1000) || n, false)) FROM generate_series(1, 5000) n
+----
+5000
+
+query ?
+SELECT right(current_setting('shop.name'), 5)
+----
+x5000
+
+query ?
+SELECT length(set_config('shop.name', repeat('x', 40000), false)) + length(set_config('shop.name', repeat('y', 40000), false))
+----
+80000
+
+# With quotes, this is a text like any other.
+statement ok
+SET shop.name = 'default'
+
+query ?
+SHOW shop.name
+----
+default
+
+query ?
+SELECT set_config('shop.name', 'Default', false)
+----
+Default
+
+statement error (22023)
+SET statement_timeout = 'default'
+
+statement ok
+SET statement_timeout = 7000
+
+statement ok
+SET statement_timeout TO DEFAULT
+
+query ?
+SHOW statement_timeout
+----
+0

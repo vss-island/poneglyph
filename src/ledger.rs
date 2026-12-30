@@ -387,8 +387,7 @@ impl Ledger {
         until: Option<Time>,
         deadline: Option<Instant>,
     ) -> Result<Vec<Table>, Error> {
-        let mut answers =
-            self.ask_each_until([(TABLES_SHARD, Tables { until })], deadline, || true)?;
+        let mut answers = self.ask_each_until([(TABLES_SHARD, Tables { until })], deadline)?;
         Ok(answers.pop().expect("one answer per shard"))
     }
 
@@ -438,28 +437,19 @@ impl Ledger {
         self.places().look_at(shard, scope, read)
     }
 
-    /// Asks each of these shards at the same time. The answers come in any order.
+    /// Asks each of these shards at the same time. The answers come in any order. If this is for a statement that has to
+    /// end, it stops waiting, and then the error says nothing.
     pub(crate) fn ask_each<Q: Ask>(
         &self,
         questions: impl IntoIterator<Item = (ShardId, Q)>,
     ) -> Result<Vec<Q::Answer>, Error> {
-        self.ask_each_until(questions, None, || true)
-    }
-
-    /// The same, but as soon as `goes_on` returns `false`, this stops waiting. Then the error says nothing.
-    pub(crate) fn ask_each_while<Q: Ask>(
-        &self,
-        questions: impl IntoIterator<Item = (ShardId, Q)>,
-        goes_on: impl Fn() -> bool,
-    ) -> Result<Vec<Q::Answer>, Error> {
-        self.ask_each_until(questions, None, goes_on)
+        self.ask_each_until(questions, None)
     }
 
     fn ask_each_until<Q: Ask>(
         &self,
         questions: impl IntoIterator<Item = (ShardId, Q)>,
         deadline: Option<Instant>,
-        goes_on: impl Fn() -> bool,
     ) -> Result<Vec<Q::Answer>, Error> {
         let (channel, replies) = channel();
         let mut waiting = BTreeSet::new();
@@ -473,7 +463,7 @@ impl Ledger {
         drop(channel);
         let mut answers = Vec::new();
         // Without the limit, this would sleep once more until the channel is closed.
-        for (shard, result) in until(&replies, deadline, goes_on).take(waiting.len()) {
+        for (shard, result) in until(&replies, deadline).take(waiting.len()) {
             waiting.remove(&shard);
             answers.push(result.map_err(|e| self.read_failed(shard, e))?);
         }
@@ -486,7 +476,8 @@ impl Ledger {
     /// Waits until all transactions have ended that hold something on any shard now.
     pub(crate) fn wait_for_holds(&self) -> Result<(), Error> {
         let shards = self.shard_count().shards();
-        self.ask_each(shards.map(|shard| (shard, HoldsHaveEnded)))?;
+        let questions = shards.map(|shard| (shard, HoldsHaveEnded));
+        self.ask_each(questions)?;
         Ok(())
     }
 
@@ -514,6 +505,8 @@ impl Ledger {
     pub(crate) fn latest_known_clock(&self) -> Result<Time, Error> {
         let (clocks, stopped) = self.collect_known(self.shard_count().shards(), None, self.clock());
         match (clocks.into_values().max(), stopped.first()) {
+            // Those that are missing may not have stopped if the statement has to end.
+            (_, Some(shard)) if interrupt::check().is_err() => Err(self.unavailable(*shard)),
             (None, Some(shard)) => Err(self.unavailable(*shard)),
             (latest, _) => Ok(latest.unwrap_or(Time::ZERO)),
         }
@@ -580,9 +573,7 @@ impl Ledger {
         }
         drop(channel);
         let mut answers = BTreeMap::new();
-        // Whoever has asked for a statement can lose interest.
-        let goes_on = || interrupt::check().is_ok();
-        for (shard, answer) in until(&replies, deadline, goes_on).take(waiting.len()) {
+        for (shard, answer) in until(&replies, deadline).take(waiting.len()) {
             waiting.remove(&shard);
             answers.insert(shard, answer);
         }
@@ -628,13 +619,9 @@ impl Ledger {
     }
 }
 
-/// What arrives until the channel is closed, `deadline` is over, or `goes_on` returns `false`.
-fn until<T>(
-    replies: &Receiver<T>,
-    deadline: Option<Instant>,
-    goes_on: impl Fn() -> bool,
-) -> impl Iterator<Item = T> {
-    /// How long to wait before asking whether to go on.
+/// What arrives until the channel is closed, `deadline` is over, or the statement that asks has to end.
+fn until<T>(replies: &Receiver<T>, deadline: Option<Instant>) -> impl Iterator<Item = T> {
+    /// How long to wait before looking whether it has to.
     const STEP: Duration = Duration::from_millis(10);
     std::iter::from_fn(move || {
         loop {
@@ -643,7 +630,7 @@ fn until<T>(
                 Ok(reply) => return Some(reply),
                 Err(RecvTimeoutError::Disconnected) => return None,
                 Err(RecvTimeoutError::Timeout) => {
-                    if !goes_on() || left.is_some_and(|left| left <= STEP) {
+                    if interrupt::check().is_err() || left.is_some_and(|left| left <= STEP) {
                         return None;
                     }
                 }

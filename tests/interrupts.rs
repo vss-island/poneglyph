@@ -227,3 +227,84 @@ async fn a_connection_can_be_ended() {
     // There is nothing to wait for.
     assert!(client.batch_execute("SELECT 1").now_or_never().is_none());
 }
+
+/// A client can send the next statement before it has the answer to the one that it cancels.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_comes_after_a_canceled_statement_still_runs() {
+    let (_server, client) = start().await;
+    let sleeping = client.batch_execute("SELECT pg_sleep(1000)");
+    let next = client.batch_execute("INSERT INTO many VALUES (-1)");
+    let both = async {
+        let (sleeping, next) = tokio::join!(sleeping, next);
+        next.unwrap();
+        sleeping
+    };
+    let error = canceled(&client, both).await.unwrap_err();
+    assert_eq!(state(&error), "57014");
+    assert_eq!(one(&client, "SELECT count(*) FROM many").await, "2001");
+}
+
+/// The time can be over while a statement commits. Then it is made, and the node has to know about it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_that_was_made_is_known() {
+    let (server, client) = start().await;
+    // The shards are busy, so that they answer late.
+    let mut others = Vec::new();
+    for _ in 0..4 {
+        let other = server.connect().await;
+        others.push(tokio::spawn(async move {
+            loop {
+                let sql = "UPDATE many SET n = n WHERE n % 2 = 0";
+                let _ = other.batch_execute(sql).await;
+            }
+        }));
+    }
+    let mut made = 0;
+    for number in 0..200 {
+        let set = format!("SET statement_timeout = {}", 1 + number % 40);
+        client.batch_execute(&set).await.unwrap();
+        let result = client
+            .batch_execute(&format!("CREATE TABLE t{number} (n int PRIMARY KEY)"))
+            .await;
+        client.batch_execute("RESET ALL").await.unwrap();
+        let found = client
+            .batch_execute(&format!("SELECT FROM t{number}"))
+            .await;
+        assert_eq!(
+            result.is_ok(),
+            found.is_ok(),
+            "{number}: {result:?} {found:?}"
+        );
+        made += usize::from(result.is_ok());
+    }
+    println!("{made} of 200 were made");
+    for other in others {
+        other.abort();
+    }
+}
+
+/// Whoever sleeps shares a thread with others.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_waits_for_whoever_sleeps() {
+    let (server, client) = start().await;
+    let table = "CREATE TABLE naps (n int PRIMARY KEY, nap text)";
+    client.batch_execute(table).await.unwrap();
+    // More than there are threads for clients.
+    let mut sleeping = Vec::new();
+    for number in 0..32 {
+        let other = server.connect().await;
+        sleeping.push(tokio::spawn(async move {
+            let sql = format!("INSERT INTO naps VALUES ({number}, pg_sleep(1000)::text)");
+            other.batch_execute(&sql).await
+        }));
+    }
+    sleep(Duration::from_millis(200)).await;
+    let answer = tokio::time::timeout(SOON, one(&client, "SELECT count(*) FROM naps")).await;
+    assert_eq!(answer.expect("a thread is blocked"), "0");
+    let next = tokio::time::timeout(SOON, server.connect()).await;
+    assert!(next.is_ok(), "a thread is blocked");
+    for other in sleeping {
+        assert!(!other.is_finished());
+        other.abort();
+    }
+}

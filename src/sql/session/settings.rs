@@ -64,7 +64,8 @@ impl Session {
 
     /// Sets something that the client has said when it connected.
     pub fn set_first(&mut self, name: &str, value: &str) -> Result<(), SqlError> {
-        self.settings.set(name, checked(name, value)?.as_deref())
+        self.settings
+            .set(name, checked(name, Some(value))?.as_deref())
     }
 
     /// `RESET` goes back to what the settings are now.

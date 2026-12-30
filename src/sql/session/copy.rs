@@ -157,7 +157,7 @@ impl Session {
                 false => self.write_copy(&mut copy).await,
             }
         };
-        let result = within(interrupt, work).await;
+        let result = within(interrupt.clone(), work).await;
         self.end_failed(&copy, result)?;
         let done = Outcome::Changed {
             tag: "COPY",
@@ -165,7 +165,7 @@ impl Session {
         };
         let Some(rest) = copy.rest.take() else {
             if self.transaction.as_ref().is_some_and(|t| t.implicit) {
-                let result = self.commit().await.map(|_| ());
+                let result = within(interrupt, self.commit()).await.map(|_| ());
                 let result = result.map_err(|e| self.or_altered(e, &copy.table));
                 self.guard(result)?;
             }

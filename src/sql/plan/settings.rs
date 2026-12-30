@@ -64,6 +64,8 @@ pub(super) fn plan_set(set: &ast::Set) -> Result<Plan, SqlError> {
     if name == CONSTRAINTS {
         return plan_constraints(values);
     }
+    // With quotes, it is a text like any other.
+    let is_default = matches!(values, [Ast::Identifier(word)] if word.quote_style.is_none() && word.value.eq_ignore_ascii_case("default"));
     let values: Vec<String> = values
         .iter()
         .map(|v| match v {
@@ -75,10 +77,15 @@ pub(super) fn plan_set(set: &ast::Set) -> Result<Plan, SqlError> {
         let message = format!("SET {name} takes only one argument");
         return Err(SqlError::new(code::INVALID_PARAMETER, message));
     }
-    let value = checked(&name, &values.join(", "))?;
+    let value = values.join(", ");
+    let value = checked(&name, (!is_default).then_some(&*value))?;
     Ok(Plan::Set {
         tag: "SET",
-        change: SetChange::One(name, value),
+        change: match value {
+            // DEFAULT does the same as RESET.
+            None => SetChange::Back(name),
+            value => SetChange::One(name, value),
+        },
         is_local,
     })
 }
@@ -93,7 +100,7 @@ pub(super) fn plan_reset(reset: &ast::Reset) -> Result<Plan, SqlError> {
                 (None, name) => name,
                 (Some(schema), name) => format!("{schema}.{name}"),
             };
-            checked(&name, "default")?;
+            checked(&name, None)?;
             SetChange::Back(name)
         }
     };

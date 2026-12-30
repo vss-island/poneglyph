@@ -930,6 +930,8 @@ impl Session {
         if interrupt::is_in_statement() {
             return self.run_part(prepared, params).await;
         }
+        // Not in each part, which may need what another one has set.
+        self.numbers.show_settings(self.settings().clone());
         let limit = self.settings().timeout("statement_timeout");
         let interrupt = self.client.start(limit.map(|limit| Instant::now() + limit));
         interrupt::with(interrupt, async {
@@ -1087,7 +1089,6 @@ impl Session {
         let failed = self.status() == Status::Failed;
         let is_read_only = self.transaction.as_ref().is_some_and(|open| open.read_only);
         self.numbers.set_read_only(is_read_only);
-        self.numbers.show_settings(self.settings().clone());
         match plan {
             Plan::Begin { read_only } => {
                 // Like Postgres, BEGIN in a transaction does nothing.
@@ -2236,8 +2237,9 @@ impl Session {
         }
         if result.is_ok() && sources.iter().any(is_change) {
             // If this fails, the shard has stopped. The commit still counts, and the next
-            // statement will notice.
-            let _ = block_in_place(|| self.db.reload_catalog());
+            // statement will notice. But it wouldn't if this one had only run out of time.
+            let _ =
+                interrupt::to_the_end(async { block_in_place(|| self.db.reload_catalog()) }).await;
             for source in sources {
                 let Source::Index(name) = source else {
                     continue;

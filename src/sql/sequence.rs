@@ -447,14 +447,17 @@ fn sleep(seconds: f64) -> Result<(), SqlError> {
     /// How often to look whether that is so.
     const STEP: Duration = Duration::from_millis(10);
     let started = Instant::now();
-    loop {
-        interrupt::check()?;
-        let left = seconds - started.elapsed().as_secs_f64();
-        if left.is_nan() || left <= 0.0 {
-            return Ok(());
+    // Other clients share this thread.
+    block_in_place(|| {
+        loop {
+            interrupt::check()?;
+            let left = seconds - started.elapsed().as_secs_f64();
+            if left.is_nan() || left <= 0.0 {
+                return Ok(());
+            }
+            std::thread::sleep(STEP.min(Duration::from_secs_f64(left.min(1.0))));
         }
-        std::thread::sleep(STEP.min(Duration::from_secs_f64(left.min(1.0))));
-    }
+    })
 }
 
 impl Numbers {
@@ -489,11 +492,13 @@ impl Numbers {
         let mut shown = lock(&self.settings);
         if let [value, is_local] = rest {
             let value = match value {
-                Value::Text(value) => checked(&name, value)?,
-                _ => checked(&name, "default")?,
+                Value::Text(value) => checked(&name, Some(value))?,
+                _ => checked(&name, None)?,
             };
             shown.settings.set(&name, value.as_deref())?;
             let is_local = *is_local == Value::Bool(true);
+            // A statement can do this for each of many rows, and only the last one counts.
+            (shown.changes).retain(|(other, _, local)| (other, *local) != (&name, is_local));
             shown.changes.push((name.clone(), value, is_local));
         }
         match shown.settings.get(&name) {

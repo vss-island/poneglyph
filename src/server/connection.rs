@@ -201,6 +201,11 @@ pub(super) async fn serve_client(
             is_busy = true;
         }
         let is_cancel = matches!(message, PgWireFrontendMessage::CancelRequest(_));
+        // Whatever comes after it is independent, even if it is already here. A cancellation isn't for that.
+        let is_last = match message {
+            PgWireFrontendMessage::Sync(_) => true,
+            _ => !message.is_extended_query(),
+        };
         let is_extended = match socket.state() {
             PgWireConnectionState::CopyInProgress(is_extended) => is_extended,
             _ => message.is_extended_query(),
@@ -234,6 +239,10 @@ pub(super) async fn serve_client(
         }
         if is_cancel {
             return Ok(());
+        }
+        let is_ready = matches!(socket.state(), PgWireConnectionState::ReadyForQuery);
+        if is_last && is_ready && std::mem::take(&mut is_busy) {
+            connection.client.end();
         }
     }
 }

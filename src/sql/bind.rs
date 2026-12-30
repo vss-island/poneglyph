@@ -388,6 +388,11 @@ fn current_user() -> Typed {
     )
 }
 
+/// Whether the first argument is the name of a setting that is always the same.
+fn names_fixed_setting(args: &[Typed]) -> bool {
+    matches!(&args[0].expr, Expr::Const(Value::Text(name)) if is_fixed(&name.to_lowercase()))
+}
+
 impl<'a> Binder<'a> {
     pub fn new(
         params: &'a mut Vec<Option<Type>>,
@@ -2023,10 +2028,7 @@ impl<'a> Binder<'a> {
             ("lower", 1) => call(bound, Function::Lower, &[Type::Text], Type::Text),
             ("upper", 1) => call(bound, Function::Upper, &[Type::Text], Type::Text),
             // The shards and the definitions of tables know those that are always the same.
-            ("current_setting", 1 | 2)
-                if let Expr::Const(Value::Text(name)) = &bound[0].expr
-                    && is_fixed(&name.to_lowercase()) =>
-            {
+            ("current_setting", 1 | 2) if names_fixed_setting(&bound) => {
                 let types = &[Type::Text, Type::Bool][..bound.len()];
                 call(bound, Function::Setting, types, Type::Text)
             }
@@ -2472,7 +2474,8 @@ impl<'a> Binder<'a> {
                 let types = &[RELATION, Type::Int8, Type::Bool][..args.len()];
                 (Call::Of(F::SetNumber), types, Type::Int8)
             }
-            ("current_setting", 1 | 2) => {
+            // For the fixed ones, there is a function that needs nothing from the connection.
+            ("current_setting", 1 | 2) if !names_fixed_setting(args) => {
                 let types = &[TEXT, Type::Bool][..args.len()];
                 (Call::Of(F::Setting), types, TEXT)
             }

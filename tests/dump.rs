@@ -109,6 +109,13 @@ async fn a_client_can_have_options() {
         .unwrap();
     let (rows, _) = simple(&client, "SHOW statement_timeout").await.unwrap();
     assert_eq!(rows, [["5min"]]);
+    // So does DEFAULT.
+    client
+        .batch_execute("SET statement_timeout = 7; SET statement_timeout TO DEFAULT")
+        .await
+        .unwrap();
+    let (rows, _) = simple(&client, "SHOW statement_timeout").await.unwrap();
+    assert_eq!(rows, [["5min"]]);
     for (options, code) in [
         ("-c nope=1", "42704"),
         ("-c statement_timeout=soon", "22023"),
