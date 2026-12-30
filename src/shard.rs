@@ -152,6 +152,7 @@ use std::time::Duration;
 use hashbrown::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
+use crate::keyed::{KeyMap, KeySet};
 use crate::log::{Log, LogIdentity, LogPosition, MAX_PAYLOAD};
 use crate::numbers::{AttemptNumber, Epoch, Lsn, ShardCount, StepNumber, Time};
 use crate::pace::Pace;

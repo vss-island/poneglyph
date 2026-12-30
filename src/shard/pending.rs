@@ -56,16 +56,16 @@ pub(crate) fn is_too_large(transaction: &Transaction) -> bool {
 
 impl<T> Pending<T> {
     pub(crate) fn new(reply_to: T, transaction: Transaction) -> Result<Self, (T, Reject)> {
+        if is_too_large(&transaction) {
+            return Err((reply_to, Reject::TransactionTooLarge));
+        }
         let mut writes = Vec::<(usize, Write)>::with_capacity(transaction.len());
         let mut repeated = Vec::new();
         // Where the first write of each key is in `writes`.
-        let mut first = HashMap::<Key, usize>::with_capacity(transaction.len());
+        let mut first = KeyMap::<Key, usize>::with_capacity(transaction.len());
         let mut refused = None;
         if transaction.is_empty() {
             refused = Some(Reject::EmptyTransaction);
-        }
-        if is_too_large(&transaction) {
-            return Err((reply_to, Reject::TransactionTooLarge));
         }
         for (index, write) in transaction.writes.into_iter().enumerate() {
             if let Write::Exists { .. } = write {

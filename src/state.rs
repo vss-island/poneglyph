@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::adders::{Adders, fits};
 use crate::entry;
 use crate::indexes::{Index, IndexEntry, Progress, Usable};
+use crate::keyed::{KeyMap, KeySet};
 use crate::log::{LogIdentity, LogPosition, Replay};
 use crate::numbers::{AttemptNumber, Lsn, RowPlace, ShardCount, TableNumber, Time};
 use crate::old_rows::OldRows;
@@ -132,13 +133,13 @@ pub(crate) struct State {
     tables: Vec<Table>,
     holds: HashMap<Attempt, Hold>,
     /// The keys that the holds are about to write, except for those that they only add to or watch.
-    held_keys: HashMap<Key, Holder>,
+    held_keys: KeyMap<Key, Holder>,
     /// The rows that the holds are about to add to.
-    adders: HashMap<RowKey, Adders>,
+    adders: KeyMap<RowKey, Adders>,
     /// The rows that must stay as they are until the holds end.
-    watchers: HashMap<RowKey, Watchers>,
+    watchers: KeyMap<RowKey, Watchers>,
     /// The rows that must be there until the holds end. They can change.
-    needed: HashMap<RowKey, Watchers>,
+    needed: KeyMap<RowKey, Watchers>,
     references: References,
     /// The holds of other shards that add to rows, by [`Hold::held_at`].
     adding: BTreeSet<(Time, Attempt)>,
@@ -191,10 +192,10 @@ impl State {
             shard_count: identity.shard_count,
             tables: Vec::new(),
             holds: HashMap::new(),
-            held_keys: HashMap::new(),
-            adders: HashMap::new(),
-            watchers: HashMap::new(),
-            needed: HashMap::new(),
+            held_keys: KeyMap::new(),
+            adders: KeyMap::new(),
+            watchers: KeyMap::new(),
+            needed: KeyMap::new(),
             references: References::new(last_at),
             adding: BTreeSet::new(),
             store,
@@ -1570,9 +1571,17 @@ impl State {
     }
 
     fn add_hold(&mut self, attempt: Attempt, hold: Hold) -> Result<(), String> {
-        let is_other = |write: &&LoggedWrite| !matches!(write, LoggedWrite::Add { .. });
-        // Growing step by step would hash all keys again each time.
-        (self.held_keys).reserve(hold.writes.iter().filter(is_other).count());
+        // Growing step by step would hash all keys again each time. The rows of the other writes go elsewhere.
+        let is_held = |write: &&LoggedWrite| {
+            let elsewhere = matches!(
+                write,
+                LoggedWrite::Add { .. }
+                    | LoggedWrite::Exists { .. }
+                    | LoggedWrite::Unchanged { .. }
+            );
+            !elsewhere
+        };
+        (self.held_keys).reserve(hold.writes.iter().filter(is_held).count());
         for write in &hold.writes {
             let is_new = if let LoggedWrite::Unchanged { key, .. } = write {
                 let is_free =
@@ -1799,7 +1808,7 @@ fn makes_row(write: &LoggedWrite) -> bool {
 /// kind come last in a transaction, so `new_rows` can keep what the first one has found for the others.
 fn makes_row_of(
     earlier: &[LoggedWrite],
-    new_rows: &mut Option<HashSet<Key>>,
+    new_rows: &mut Option<KeySet<Key>>,
     needs: &LoggedWrite,
 ) -> bool {
     let new_rows = new_rows.get_or_insert_with(|| {

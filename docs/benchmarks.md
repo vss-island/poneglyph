@@ -30,7 +30,7 @@ differed by up to about 30%, so smaller differences mean nothing.
   that they are busy. A shard can add to a balance for many undecided transfers at once, if there is enough for all of
   them, and sync the disk once. In Postgres, each of them waits until the one before is on disk.
 - **With 128 clients it is 10% to 55% faster,** and with 32 clients between 10% slower and 15% faster, wherever the accounts are.
-- **With one client Postgres is faster,** by up to 25%. Each step of a transfer needs CPU time in all of its shards.
+- **With one client Postgres is faster,** by up to 30%. Each step of a transfer needs CPU time in all of its shards.
 - **Large batches** of 100 transfers are 23% slower than in Postgres with one client, 9% slower with 32, and 27% faster with 128.
 - **The disk of this machine syncs in about 0.04 ms,** or 0.08 ms if the file grows, because it doesn't wait for a real device. On a disk
   that takes longer, few clients spend most of their time waiting for it, in both databases.
