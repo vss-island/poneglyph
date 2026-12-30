@@ -19,6 +19,7 @@ SELECT rolname, rolsuper, rolcanlogin, rolpassword FROM pg_roles ORDER BY rolnam
 Bob t t ********
 ann t t ********
 carl t t ********
+pg_database_owner f f ********
 poneglyph t t ********
 
 query TTB
@@ -164,3 +165,4 @@ query T
 SELECT rolname FROM pg_roles
 ----
 poneglyph
+pg_database_owner

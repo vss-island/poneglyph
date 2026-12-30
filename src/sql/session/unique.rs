@@ -491,7 +491,8 @@ impl Open {
             };
             wanted.retain(|key, _| !is_own(key));
             let values = wanted.values().cloned().collect();
-            for row in select::rows_with_keys(db, other, values, &self.own)? {
+            // A row that is there now is enough, also with `REPEATABLE READ`.
+            for row in select::present_rows_with_keys(db, other, values, &self.own)? {
                 // An entry says which row has the values. If the transaction has changed that one, it has them no more.
                 let holder = reference.to.as_ref();
                 let holder =

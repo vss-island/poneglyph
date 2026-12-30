@@ -253,6 +253,18 @@ impl Scope {
         self.items.iter().flat_map(|item| &item.tables)
     }
 
+    /// Whether it is a column with text of a system table, such as `typname`.
+    fn is_system_name(&self, e: &Typed) -> bool {
+        let Expr::Column(index) = e.expr else {
+            return false;
+        };
+        e.ty == Some(Type::Text)
+            && self.tables().any(|t| {
+                matches!(t.table, Relation::Schema(_))
+                    && (t.first..t.first + t.table.columns().len()).contains(&index)
+            })
+    }
+
     pub fn table(&self, name: &str) -> Option<&NamedTable> {
         self.tables().find(|t| t.name == name)
     }
@@ -991,7 +1003,23 @@ impl<'a> Binder<'a> {
                     ast::Subscript::Slice { .. } => return Err(no_subscripts(array.ty)),
                 };
                 let Some(element) = array.ty.and_then(Type::element) else {
-                    return Err(no_subscripts(array.ty));
+                    if !self.scope.is_system_name(&array) {
+                        return Err(no_subscripts(array.ty));
+                    }
+                    // Names in the system tables of Postgres are arrays of 64 letters that begin with 0.
+                    let index = self.bind(index)?;
+                    let index = plus(self.convert(index, Type::Int4, true)?, 1, Type::Int8);
+                    let [first, last] = [1, 64].map(|n| Expr::Const(Value::Int(n)));
+                    let is_there =
+                        Expr::Between(index.clone().into(), first.clone().into(), last.into());
+                    let letter = Expr::Call(
+                        Function::Pure(Pure::Substring),
+                        vec![array.expr, index, first],
+                    );
+                    // The cast leaves out what isn't one byte.
+                    let letter = cast(letter, Type::Text, Type::Letter);
+                    let letter = Expr::Case(vec![(is_there, letter)], null().expr.into());
+                    return Ok(Typed::new(letter, Type::Letter));
                 };
                 let index = self.bind(index)?;
                 let mut index = self.convert(index, Type::Int4, true)?;
@@ -2474,6 +2502,13 @@ impl<'a> Binder<'a> {
                 let types = &[RELATION, Type::Int8, Type::Bool][..args.len()];
                 (Call::Of(F::SetNumber), types, Type::Int8)
             }
+            ("acldefault", 2) => (
+                Call::Of(F::DefaultPrivileges),
+                &[TEXT, OID][..],
+                Type::TEXTS,
+            ),
+            ("pg_export_snapshot", 0) => (Call::Of(F::ExportSnapshot), &[][..], TEXT),
+            ("current_schemas", 1) => (Call::Of(F::Schemas), &[Type::Bool][..], Type::TEXTS),
             // For the fixed ones, there is a function that needs nothing from the connection.
             ("current_setting", 1 | 2) if !names_fixed_setting(args) => {
                 let types = &[TEXT, Type::Bool][..args.len()];
@@ -2645,24 +2680,8 @@ impl<'a> Binder<'a> {
                     code::TYPE_MISMATCH => no_function(),
                     _ => e,
                 })?;
-                // The names and the values are computed one after the other.
-                let mut varies = false;
-                arg.clone().visit(&mut |e| {
-                    varies |= matches!(
-                        e,
-                        Expr::Call(
-                            Function::Random
-                                | Function::Clock
-                                | Function::UuidV4
-                                | Function::UuidV7
-                                | Function::UuidV7Beside,
-                            _
-                        )
-                    );
-                });
-                if varies && matches!(function, EachMember | EachText) {
-                    let what = format!("{name} of a value that is different each time");
-                    return Err(SqlError::unsupported(what));
+                if matches!(function, EachMember | EachText) {
+                    check_same_each_time(name, &arg)?;
                 }
                 let columns = match function {
                     Items => vec![(Pure::JsonItems, json)],
@@ -2699,6 +2718,18 @@ impl<'a> Binder<'a> {
                 };
                 let call = Expr::Call(Function::Pure(function), args.collect::<Result<_, _>>()?);
                 Ok((SetFunction::Unnest, vec![call], vec![ty]))
+            }
+            SetFunction::Options => {
+                let [arg] = <[Typed; 1]>::try_from(args).map_err(|_| no_function())?;
+                let arg = self.convert(arg, Type::TEXTS, false)?;
+                check_same_each_time(name, &arg)?;
+                let columns = [Pure::OptionNames, Pure::OptionValues].into_iter();
+                let calls = columns.map(|f| Expr::Call(Function::Pure(f), vec![arg.clone()]));
+                Ok((
+                    SetFunction::Unnest,
+                    calls.collect(),
+                    vec![Type::Text, Type::Text],
+                ))
             }
             SetFunction::Position => unreachable!("no name stands for it"),
             SetFunction::Nothing => {
@@ -3161,6 +3192,7 @@ pub(crate) fn set_function(name: &str) -> Option<SetFunction> {
         "regexp_matches" => SetFunction::Pattern(PatternRows::Matches),
         "regexp_split_to_table" => SetFunction::Pattern(PatternRows::Parts),
         "pg_partition_ancestors" => SetFunction::Nothing,
+        "pg_options_to_table" => SetFunction::Options,
         _ => return None,
     })
 }
@@ -3188,6 +3220,32 @@ fn null() -> Typed {
     Typed {
         expr: Expr::Const(Value::Null),
         ty: None,
+    }
+}
+
+/// Refuses the argument of a function with two columns, such as names and values, if it isn't the same each time. These
+/// are computed one after the other.
+fn check_same_each_time(function: &str, arg: &Expr) -> Result<(), SqlError> {
+    let mut varies = false;
+    arg.clone().visit(&mut |e| {
+        varies |= matches!(
+            e,
+            Expr::Call(
+                Function::Random
+                    | Function::Clock
+                    | Function::UuidV4
+                    | Function::UuidV7
+                    | Function::UuidV7Beside,
+                _
+            )
+        ) || matches!(e, Expr::Catalog(function, ..) if function.has_effect());
+    });
+    match varies {
+        true => {
+            let what = format!("{function} of a value that is different each time");
+            Err(SqlError::unsupported(what))
+        }
+        false => Ok(()),
     }
 }
 
@@ -3221,11 +3279,13 @@ pub(crate) fn cast(expr: Expr, from: Type, to: Type) -> Expr {
             Named::Relation => CatalogFunction::RelationName,
             Named::Type => CatalogFunction::TypeName,
             Named::Schema => CatalogFunction::SchemaName,
+            Named::Function => CatalogFunction::FunctionName,
         }),
         (Type::Text, Type::Named(of)) => Some(match of {
             Named::Relation => CatalogFunction::Relation,
             Named::Type => CatalogFunction::TypeNamed,
             Named::Schema => CatalogFunction::SchemaNamed,
+            Named::Function => CatalogFunction::FunctionNamed,
         }),
         _ => None,
     };
@@ -3600,7 +3660,7 @@ pub(crate) fn column_type(ty: &DataType, types: &Types) -> Result<(Type, Limit),
         }
         _ => {
             // Those that Postgres has too.
-            const MISSING: [&str; 28] = [
+            const MISSING: [&str; 27] = [
                 "bit",
                 "box",
                 "cidr",
@@ -3620,7 +3680,6 @@ pub(crate) fn column_type(ty: &DataType, types: &Types) -> Result<(Type, Limit),
                 "point",
                 "polygon",
                 "refcursor",
-                "regproc",
                 "regprocedure",
                 "regrole",
                 "timetz",

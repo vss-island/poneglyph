@@ -1,0 +1,512 @@
+# Transactions that see everything as it was when they began to read.
+statement ok
+CREATE TABLE r (id integer PRIMARY KEY, n integer, e integer UNIQUE)
+
+statement ok
+INSERT INTO r VALUES (1, 10, 1), (2, 20, 2), (3, 30, 3)
+
+statement ok
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+query ?
+SHOW transaction_isolation
+----
+"repeatable read"
+
+# It begins to read only now.
+connection other
+statement ok
+UPDATE r SET n = 11 WHERE id = 1
+
+query ?
+SELECT * FROM r ORDER BY id
+----
+1 11 1
+2 20 2
+3 30 3
+
+connection other
+statement ok
+UPDATE r SET n = 12 WHERE id = 1
+
+connection other
+statement ok
+INSERT INTO r VALUES (4, 40, 4)
+
+connection other
+statement ok
+DELETE FROM r WHERE id = 2
+
+query ?
+SELECT * FROM r ORDER BY id
+----
+1 11 1
+2 20 2
+3 30 3
+
+query ?
+SELECT count(*), sum(n), max(e) FROM r
+----
+3 61 3
+
+query ?
+SELECT n FROM r WHERE id = 1
+----
+11
+
+query ?
+SELECT n FROM r WHERE e = 2
+----
+20
+
+query ?
+SELECT id FROM r WHERE id IN (2, 4)
+----
+2
+
+query ?
+SELECT a.id, b.id FROM r a JOIN r b ON a.id = b.id + 1 ORDER BY a.id
+----
+2 1
+3 2
+
+query ?
+WITH x AS (SELECT * FROM r WHERE n > 10) SELECT x.n, (SELECT max(n) FROM r) FROM x ORDER BY 1
+----
+11 30
+20 30
+30 30
+
+# Its own changes are there too.
+statement count 1
+UPDATE r SET n = n + 1 WHERE id = 3
+
+query ?
+SELECT * FROM r ORDER BY id
+----
+1 11 1
+2 20 2
+3 31 3
+
+connection other
+query ?
+SELECT * FROM r ORDER BY id
+----
+1 12 1
+3 30 3
+4 40 4
+
+statement ok
+COMMIT
+
+query ?
+SELECT * FROM r ORDER BY id
+----
+1 12 1
+3 31 3
+4 40 4
+
+# The level is decided by the first query.
+statement ok
+BEGIN
+
+query ?
+SELECT count(*) FROM r
+----
+3
+
+statement error (25001)
+SET TRANSACTION ISOLATION LEVEL REPEATABLE READ
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY
+
+statement ok
+LOCK TABLE r IN ACCESS SHARE MODE
+
+query ?
+SELECT count(*) FROM r
+----
+3
+
+connection other
+statement ok
+DELETE FROM r WHERE id = 4
+
+query ?
+SELECT count(*) FROM r
+----
+3
+
+statement error (25006)
+UPDATE r SET n = 0
+
+statement ok
+ROLLBACK
+
+query ?
+SHOW transaction_isolation
+----
+"read committed"
+
+# As the first level of all transactions.
+statement ok
+SET default_transaction_isolation = 'repeatable read'
+
+query ?
+SHOW transaction_isolation
+----
+"repeatable read"
+
+statement ok
+BEGIN
+
+query ?
+SELECT sum(n) FROM r
+----
+43
+
+connection other
+statement ok
+UPDATE r SET n = 1
+
+query ?
+SELECT sum(n), current_setting('transaction_isolation') FROM r
+----
+43 "repeatable read"
+
+statement ok
+COMMIT
+
+statement ok
+BEGIN ISOLATION LEVEL READ COMMITTED
+
+query ?
+SELECT sum(n), current_setting('transaction_isolation') FROM r
+----
+2 "read committed"
+
+connection other
+statement ok
+UPDATE r SET n = 2
+
+query ?
+SELECT sum(n) FROM r
+----
+4
+
+statement ok
+COMMIT
+
+statement ok
+SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED
+
+query ?
+SHOW transaction_isolation
+----
+"read committed"
+
+statement ok
+RESET default_transaction_isolation
+
+statement error (22023)
+SET transaction_isolation = 'none'
+
+statement error (25P01)
+LOCK TABLE r IN ACCESS SHARE MODE
+
+# Reading a sequence as a table.
+statement ok
+CREATE SEQUENCE s START 5
+
+query ?
+SELECT last_value, is_called FROM s
+----
+5 f
+
+query ?
+SELECT nextval('s')
+----
+5
+
+query ?
+SELECT last_value, is_called FROM s
+----
+5 t
+
+query ?
+SELECT setval('s', 40, false)
+----
+40
+
+query ?
+SELECT x.last_value + 1, x.is_called FROM s x JOIN r ON r.id = 1
+----
+41 f
+
+statement error (42809)
+INSERT INTO s VALUES (1)
+
+statement ok
+BEGIN
+
+statement ok
+CREATE SEQUENCE s2
+
+query ?
+SELECT nextval('s2')
+----
+1
+
+query ?
+SELECT last_value, is_called FROM s2
+----
+1 t
+
+statement ok
+COMMIT
+
+# What pg_dump asks for.
+query ?
+SELECT c.tableoid = 'pg_class'::regclass, n.tableoid::regclass FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relname = 'r' AND n.nspname = current_schema()
+----
+t pg_namespace
+
+query ?
+SELECT oid FROM pg_type WHERE typname[0] = '_' AND typelem = 'int4'::regtype
+----
+1007
+
+query ?
+SELECT 0::regproc, '-'::regproc::oid
+----
+- 0
+
+query ?
+SELECT * FROM pg_options_to_table(ARRAY['a=1', 'b', 'c=d=e'])
+----
+a 1
+b NULL
+c d=e
+
+query ?
+SELECT acldefault('r', 0::oid) IS NULL, acldefault('c', 10::oid)
+----
+f {}
+
+query ?
+SELECT count(*) FROM pg_attribute WHERE attrelid = 'pg_am'::regclass AND attnum > 0 AND attname = 'tableoid'
+----
+0
+
+query ?
+SELECT id FROM r WHERE id OPERATOR(pg_catalog.=) ANY (ARRAY[1, 7]) AND id OPERATOR(pg_catalog.>) 0 ORDER BY id
+----
+1
+
+query ?
+SELECT name, setting FROM pg_settings WHERE name IN ('statement_timeout', 'standard_conforming_strings', 'row_security') ORDER BY name
+----
+row_security on
+standard_conforming_strings on
+statement_timeout 0
+
+statement ok
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+query ?
+SELECT set_config('transaction_isolation', 'repeatable read', true)
+----
+"repeatable read"
+
+statement ok
+RESET statement_timeout
+
+query ?
+SHOW transaction_isolation
+----
+"repeatable read"
+
+statement error (25001)
+SELECT set_config('transaction_isolation', 'read committed', true)
+
+statement ok
+ROLLBACK
+
+# The first level of all transactions says nothing about one that is there already.
+statement ok
+BEGIN
+
+statement ok
+SET default_transaction_isolation = 'repeatable read'
+
+query ?
+SHOW transaction_isolation
+----
+"read committed"
+
+query ?
+SELECT sum(n) FROM r
+----
+4
+
+connection other
+statement ok
+UPDATE r SET n = 3
+
+query ?
+SELECT sum(n) FROM r
+----
+6
+
+statement ok
+COMMIT
+
+statement ok
+BEGIN
+
+query ?
+SELECT sum(n) FROM r
+----
+6
+
+statement ok
+SET default_transaction_isolation = 'read committed'
+
+query ?
+SHOW transaction_isolation
+----
+"repeatable read"
+
+statement ok
+COMMIT
+
+query ?
+SHOW transaction_isolation
+----
+"read committed"
+
+statement ok
+RESET default_transaction_isolation
+
+# Neither can the level change after a savepoint, nor go back by itself.
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT a
+
+statement error (25001)
+SET TRANSACTION ISOLATION LEVEL REPEATABLE READ
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+statement error (0A000)
+RESET transaction_isolation
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+query ?
+SELECT set_config('transaction_isolation', 'repeatable read', false)
+----
+"repeatable read"
+
+query ?
+SELECT setting FROM pg_settings WHERE name = 'transaction_isolation'
+----
+"repeatable read"
+
+statement ok
+COMMIT
+
+query ?
+SHOW transaction_isolation
+----
+"read committed"
+
+# A statement by itself.
+statement ok
+SET default_transaction_isolation = 'repeatable read'
+
+statement count 1
+UPDATE r SET n = n + 1 WHERE id = 1
+
+query ?
+INSERT INTO r SELECT id + 10, n, NULL FROM r WHERE id = 1 ON CONFLICT (id) DO UPDATE SET n = 0 RETURNING id, n
+----
+11 4
+
+query ?
+WITH gone AS (DELETE FROM r WHERE id = 11 RETURNING id) SELECT * FROM gone
+----
+11
+
+statement error (23505)
+INSERT INTO r VALUES (1, 1, 1)
+
+query ?
+SELECT id, n FROM r ORDER BY id
+----
+1 4
+3 3
+
+statement ok
+RESET default_transaction_isolation
+
+query ?
+SELECT typname[2147483647] IS NULL, typname[64] IS NULL, typname[-1] IS NULL, typname[63] IS NULL, typname[0] FROM pg_type WHERE typname = 'int4'
+----
+t t t f i
+
+# Two of these in one statement.
+statement ok
+WITH a AS (INSERT INTO r SELECT 1, 1, 1 ON CONFLICT DO NOTHING RETURNING id) INSERT INTO r SELECT 7, 7, 7 ON CONFLICT DO NOTHING
+
+query ?
+SELECT id, n FROM r ORDER BY id
+----
+1 4
+3 3
+7 7
+
+# The first level of all transactions says nothing about one that is there already, also with set_config.
+statement ok
+BEGIN
+
+query ?
+SELECT set_config('default_transaction_isolation', 'repeatable read', false), current_setting('transaction_isolation')
+----
+"repeatable read" "read committed"
+
+query ?
+SHOW transaction_isolation
+----
+"read committed"
+
+statement ok
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED
+
+statement ok
+COMMIT
+
+query ?
+SHOW transaction_isolation
+----
+"repeatable read"
+
+statement ok
+RESET default_transaction_isolation

@@ -202,7 +202,7 @@ async fn users_are_part_of_transactions() {
     .unwrap();
     // Not before the COMMIT.
     server.connect().await;
-    let rows = "SELECT string_agg(rolname, ' ' ORDER BY rolname) FROM pg_roles";
+    let rows = "SELECT string_agg(rolname, ' ' ORDER BY rolname) FROM pg_roles WHERE rolcanlogin";
     let row = client.query_one(rows, &[]).await.unwrap();
     assert_eq!(row.get::<_, String>(0), "carl poneglyph");
     run(&client, "COMMIT").await.unwrap();

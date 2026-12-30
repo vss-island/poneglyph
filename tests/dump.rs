@@ -52,6 +52,8 @@ async fn a_dump_of_postgres_can_be_loaded() {
     // The second time, it takes everything away first.
     for _ in 0..2 {
         load(&client, DUMP).await.unwrap();
+        // As in dumps, names have their schema until then.
+        client.batch_execute("RESET search_path").await.unwrap();
         let cases = include_str!("dump/answers.txt").split("\n\n").skip(1);
         for case in cases {
             let (sql, expected) = case.split_once('\n').unwrap();

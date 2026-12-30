@@ -74,6 +74,87 @@ fn succeed(command: &mut Command) -> String {
     out
 }
 
+/// A program of Postgres 16, of which there can be others too.
+fn of_postgres(name: &str, server: &Server) -> Command {
+    let path = Path::new("/usr/lib/postgresql/16/bin").join(name);
+    let mut command = match path.exists() {
+        true => Command::new(path),
+        false => Command::new(name),
+    };
+    let port = server.port.to_string();
+    command.args(["-h", "127.0.0.1", "-U", "postgres", "-p", &port]);
+    command
+}
+
+/// The lines of a dump in the order of the alphabet, without those that differ each time. Rows can come in any order.
+fn sorted(dump: &str) -> Vec<&str> {
+    let is_same =
+        |line: &&str| !line.starts_with("\\restrict") && !line.starts_with("\\unrestrict");
+    let mut lines: Vec<_> = dump.lines().filter(is_same).collect();
+    lines.sort_unstable();
+    lines
+}
+
+/// The rows in a dump, and the numbers of its sequences.
+fn data(dump: &str) -> Vec<&str> {
+    let mut is_row = false;
+    let mut data = Vec::new();
+    for line in dump.lines() {
+        if is_row || line.contains("pg_catalog.setval(") {
+            data.push(line);
+        }
+        is_row = line.starts_with("COPY ") || is_row && line != "\\.";
+    }
+    data.sort_unstable();
+    data
+}
+
+#[test]
+#[ignore = "needs pg_dump"]
+fn pg_dump_can_move_a_database() {
+    let dir = TempDir::new().unwrap();
+    let start = |name: &str| {
+        let server = Server::start(poneglyph().arg(dir.path().join(name)));
+        let sql = "CREATE USER postgres";
+        succeed(of_postgres("psql", &server).args(["-X", "-c", sql]));
+        server
+    };
+    let load = |server: &Server, path: &Path| {
+        let mut psql = of_postgres("psql", server);
+        succeed(
+            psql.args(["-X", "-q", "-v", "ON_ERROR_STOP=1", "-f"])
+                .arg(path),
+        );
+    };
+    let dump = |server: &Server| succeed(of_postgres("pg_dump", server).arg("postgres"));
+
+    let of_postgres_itself = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/dump/shop.sql");
+    let first = start("first");
+    load(&first, &of_postgres_itself);
+    let from_first = dump(&first);
+    let original = fs::read_to_string(&of_postgres_itself).unwrap();
+    assert_eq!(data(&from_first), data(&original));
+
+    let path = dir.path().join("dump.sql");
+    fs::write(&path, &from_first).unwrap();
+    let second = start("second");
+    load(&second, &path);
+    assert_eq!(sorted(&dump(&second)), sorted(&from_first));
+
+    // Several connections read at the same time.
+    let path = dir.path().join("parts");
+    let mut pg_dump = of_postgres("pg_dump", &first);
+    succeed(pg_dump.args(["-Fd", "-j3", "postgres", "-f"]).arg(&path));
+    let third = start("third");
+    let mut pg_restore = of_postgres("pg_restore", &third);
+    succeed(
+        pg_restore
+            .args(["--exit-on-error", "-d", "postgres"])
+            .arg(&path),
+    );
+    assert_eq!(sorted(&dump(&third)), sorted(&from_first));
+}
+
 struct Server {
     process: Child,
     port: u16,

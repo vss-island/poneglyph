@@ -31,7 +31,7 @@ use crate::journal::Journal;
 use crate::log::LogPosition;
 use crate::numbers::{Epoch, ShardCount, Time};
 use crate::pace::Pace;
-use crate::question::{Answer, Ask, HoldsHaveEnded, Question, ReadFailure, Tables};
+use crate::question::{Answer, Ask, EndsBefore, HoldsHaveEnded, Question, ReadFailure, Tables};
 use crate::replica::{Change, Members, Remedy};
 use crate::shard::{
     self, CommitResult, Direct, Input, Output, PeerMessage, READING_TIME, ReadFn, Rest, Scope,
@@ -476,6 +476,9 @@ impl Places {
             }
             Request::Read(Question::HoldsHaveEnded) => {
                 respond_to(HoldsHaveEnded, |()| Answer::HoldsHaveEnded, responder)
+            }
+            Request::Read(Question::EndsBefore(at)) => {
+                respond_to(EndsBefore(at), |()| Answer::EndsBefore, responder)
             }
             Request::Read(Question::Scan(scan)) => respond_to(scan, Answer::Scan, responder),
             Request::Clock => {

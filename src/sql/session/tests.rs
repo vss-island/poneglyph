@@ -8,6 +8,9 @@ use super::super::memory::Meter;
 use super::super::testing::{line, shop};
 use super::*;
 use crate::ledger::Ledger;
+use crate::old_rows::Pin;
+use crate::question::EndsBefore;
+use crate::types::ShardId;
 
 struct Client {
     session: Session,
@@ -1063,6 +1066,98 @@ fn a_restart_does_not_get_in_the_way_of_deletions() {
         let sql = format!("BEGIN; DELETE FROM items WHERE id = {id}; COMMIT");
         let error = run(&mut session, &sql);
         assert!(error.is_none(), "{id}: {error:?}");
+    }
+}
+
+/// Without `BEGIN`, a statement runs again if somebody else was faster. It must not see what it has set or
+/// taken before.
+#[test]
+fn a_statement_that_runs_again_sees_nothing_of_the_first_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::create(dir.path().join("db"), 2).unwrap());
+    let run = |session: &mut Session, sql: &str| {
+        let (outcomes, error) = block_on(session.run_script(sql));
+        assert!(error.is_none(), "{error:?}");
+        format!("{outcomes:?}")
+    };
+    let sql = "CREATE TABLE items (id int PRIMARY KEY, n int, tries int, before int, taken int);
+               INSERT INTO items VALUES (1, 0, 0, 0, 0); CREATE SEQUENCE numbers";
+    run(&mut Session::new(db.clone()), sql);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let mut session = Session::new(db.clone());
+                let sql = "SET default_transaction_isolation = 'repeatable read'";
+                run(&mut session, sql);
+                run(&mut session, "SELECT nextval('numbers')");
+                for _ in 0..100 {
+                    run(&mut session, "SET shop.tries = '0'");
+                    let last = run(&mut session, "SELECT currval('numbers')");
+                    let sql = "INSERT INTO items VALUES (1, 1, set_config('shop.tries',
+                                   (current_setting('shop.tries')::int + 1)::text, false)::int,
+                                   currval('numbers'), nextval('numbers'))
+                               ON CONFLICT (id) DO UPDATE
+                               SET n = items.n + 1, tries = greatest(items.tries, excluded.tries),
+                                   before = excluded.before, taken = excluded.taken
+                               RETURNING before";
+                    let seen = run(&mut session, sql);
+                    let rows = |text: &str| text.split_once("rows: ").unwrap().1.to_string();
+                    assert_eq!(rows(&seen), rows(&last));
+                }
+            });
+        }
+    });
+    let found = run(&mut Session::new(db.clone()), "SELECT n, tries FROM items");
+    assert!(found.contains("[Int(400), Int(1)]"), "{found}");
+}
+
+/// What others commit after its first statement is later for a transaction that reads everything as of one time, also on
+/// shards whose clocks are behind.
+#[test]
+fn a_transaction_sees_nothing_later_than_its_first_statement() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::create(dir.path().join("db"), 4).unwrap());
+    let run = |session: &mut Session, sql: &str| block_on(session.run_script(sql));
+    let count = |session: &mut Session| {
+        let (outcomes, error) = run(session, "SELECT count(*) FROM items");
+        assert!(error.is_none(), "{error:?}");
+        format!("{outcomes:?}")
+    };
+    let (mut one, mut other) = (Session::new(db.clone()), Session::new(db.clone()));
+    let sql = "CREATE TABLE items (id int PRIMARY KEY)";
+    assert!(run(&mut other, sql).1.is_none());
+    // Brings the clock of only one shard an hour ahead of the others, and this node doesn't notice.
+    let bring_ahead = |shard| {
+        let at = db.ledger.snapshot().unwrap();
+        let at = at.saturating_add(Duration::from_secs(3_600));
+        db.ledger.ask_each([(shard, EndsBefore(at))]).unwrap();
+    };
+    let sql = "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1";
+    let mut before = String::new();
+    // Most of the rows are on another shard than the one that is ahead.
+    for id in 0..4 {
+        before = count(&mut other);
+        assert!(run(&mut one, "ROLLBACK").1.is_none());
+        bring_ahead(ShardId(id));
+        assert!(run(&mut one, sql).1.is_none());
+        let sql = format!("INSERT INTO items VALUES ({id})");
+        assert!(run(&mut other, &sql).1.is_none());
+        assert_eq!(count(&mut one), before, "{id}");
+    }
+
+    // Nobody keeps old rows for it any more once it has ended.
+    let at = one.transaction.as_ref().unwrap().own.as_of.as_ref();
+    let at = at.unwrap().time();
+    assert_eq!(Pin::count(at), 1);
+    assert!(run(&mut one, "COMMIT").1.is_none());
+    assert_eq!(Pin::count(at), 0);
+    assert_ne!(count(&mut one), before);
+
+    // With other nodes, all shards have to hear of it.
+    bring_ahead(ShardId(2));
+    let at = db.ledger.lasting_snapshot(true).unwrap();
+    for shard in db.ledger.shard_count().shards() {
+        assert!(db.ledger.catch_up_with(shard).unwrap() >= at);
     }
 }
 

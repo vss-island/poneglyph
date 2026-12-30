@@ -129,6 +129,10 @@ pub(super) fn look(
     };
     let wanted = wanted(select, table, params)?;
     let key = wanted.key;
+    // This looks at what is there now.
+    if own.as_of.is_some() {
+        return None;
+    }
     if table.is_new || own.has_altered(table) || own.get(&key).is_some() {
         return None;
     }

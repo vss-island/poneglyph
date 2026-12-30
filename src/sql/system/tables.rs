@@ -23,6 +23,20 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         columns: "oid oid, amname text, amhandler oid, amtype char",
     },
     Definition {
+        name: "pg_amop",
+        oid: 2602,
+        is_view: false,
+        columns: "oid oid, amopfamily oid, amoplefttype oid, amoprighttype oid, amopstrategy int2, \
+                  amoppurpose char, amopopr oid, amopmethod oid, amopsortfamily oid",
+    },
+    Definition {
+        name: "pg_amproc",
+        oid: 2603,
+        is_view: false,
+        columns: "oid oid, amprocfamily oid, amproclefttype oid, amprocrighttype oid, amprocnum int2, amproc \
+                  oid",
+    },
+    Definition {
         name: "pg_attrdef",
         oid: 2604,
         is_view: false,
@@ -37,7 +51,7 @@ pub(super) const DEFINITIONS: &[Definition] = &[
                   attcompression char, attnotnull bool, atthasdef bool, atthasmissing bool, attidentity \
                   char, attgenerated char, attisdropped bool, attislocal bool, attinhcount int2, \
                   attstattarget int2, attcollation oid, attacl? text[], attoptions? text[], attfdwoptions? \
-                  text[]",
+                  text[], attmissingval? text",
     },
     Definition {
         name: "pg_auth_members",
@@ -61,7 +75,8 @@ pub(super) const DEFINITIONS: &[Definition] = &[
                   int4, reltoastrelid oid, relhasindex bool, relisshared bool, relpersistence char, \
                   relkind char, relnatts int2, relchecks int2, relhasrules bool, relhastriggers bool, \
                   relhassubclass bool, relrowsecurity bool, relforcerowsecurity bool, relispopulated bool, \
-                  relreplident char, relispartition bool, relrewrite oid, relacl? text[], reloptions? \
+                  relreplident char, relispartition bool, relrewrite oid, relfrozenxid oid, \
+                  relminmxid oid, relacl? text[], reloptions? \
                   text[], relpartbound? text",
     },
     Definition {
@@ -96,7 +111,8 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         is_view: false,
         columns: "oid oid, datname text, datdba oid, encoding int4, datlocprovider char, datistemplate \
                   bool, datallowconn bool, datconnlimit int4, dattablespace oid, datcollate text, datctype \
-                  text, daticulocale? text, daticurules? text, datcollversion? text, datacl? text[]",
+                  text, daticulocale? text, daticurules? text, datcollversion? text, \
+                  datfrozenxid oid, datminmxid oid, datacl? text[]",
     },
     Definition {
         name: "pg_db_role_setting",
@@ -178,6 +194,12 @@ pub(super) const DEFINITIONS: &[Definition] = &[
                   indisclustered bool, indisvalid bool, indcheckxmin bool, indisready bool, indislive \
                   bool, indisreplident bool, indkey int2vector, indcollation oidvector, indclass \
                   oidvector, indoption int2vector, indexprs? text, indpred? text",
+    },
+    Definition {
+        name: "pg_init_privs",
+        oid: 3394,
+        is_view: false,
+        columns: "objoid oid, classoid oid, objsubid int4, privtype char, initprivs text[]",
     },
     Definition {
         name: "pg_inherits",
@@ -300,6 +322,19 @@ pub(super) const DEFINITIONS: &[Definition] = &[
                   rolvaliduntil? timestamptz, rolbypassrls? bool, rolconfig? text[], oid? oid",
     },
     Definition {
+        name: "pg_seclabels",
+        oid: 12111,
+        is_view: true,
+        columns: "objoid? oid, classoid? oid, objsubid? int4, objtype? text, objnamespace? oid, objname? \
+                  text, provider? text, label? text",
+    },
+    Definition {
+        name: "pg_seclabel",
+        oid: 3596,
+        is_view: false,
+        columns: "objoid oid, classoid oid, objsubid int4, provider text, label text",
+    },
+    Definition {
         name: "pg_sequences",
         oid: 12048,
         is_view: true,
@@ -315,6 +350,15 @@ pub(super) const DEFINITIONS: &[Definition] = &[
                   seqcache int8, seqcycle bool",
     },
     Definition {
+        name: "pg_settings",
+        oid: 12106,
+        is_view: true,
+        columns: "name? text, setting? text, unit? text, category? text, short_desc? text, extra_desc? text, \
+                  context? text, vartype? text, source? text, min_val? text, max_val? text, enumvals? \
+                  text[], boot_val? text, reset_val? text, sourcefile? text, sourceline? int4, \
+                  pending_restart? bool",
+    },
+    Definition {
         name: "pg_shdepend",
         oid: 1214,
         is_view: false,
@@ -326,6 +370,12 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         oid: 2396,
         is_view: false,
         columns: "objoid oid, classoid oid, description text",
+    },
+    Definition {
+        name: "pg_shseclabel",
+        oid: 3592,
+        is_view: false,
+        columns: "objoid oid, classoid oid, provider text, label text",
     },
     Definition {
         name: "pg_statistic_ext",
@@ -357,6 +407,12 @@ pub(super) const DEFINITIONS: &[Definition] = &[
                   hasrules? bool, hastriggers? bool, rowsecurity? bool",
     },
     Definition {
+        name: "pg_transform",
+        oid: 3576,
+        is_view: false,
+        columns: "oid oid, trftype oid, trflang oid, trffromsql oid, trftosql oid",
+    },
+    Definition {
         name: "pg_trigger",
         oid: 2620,
         is_view: false,
@@ -364,6 +420,32 @@ pub(super) const DEFINITIONS: &[Definition] = &[
                   char, tgisinternal bool, tgconstrrelid oid, tgconstrindid oid, tgconstraint oid, \
                   tgdeferrable bool, tginitdeferred bool, tgnargs int2, tgattr int2vector, tgqual? text, \
                   tgoldtable? text, tgnewtable? text",
+    },
+    Definition {
+        name: "pg_ts_config",
+        oid: 3602,
+        is_view: false,
+        columns: "oid oid, cfgname text, cfgnamespace oid, cfgowner oid, cfgparser oid",
+    },
+    Definition {
+        name: "pg_ts_dict",
+        oid: 3600,
+        is_view: false,
+        columns: "oid oid, dictname text, dictnamespace oid, dictowner oid, dicttemplate oid, \
+                  dictinitoption? text",
+    },
+    Definition {
+        name: "pg_ts_parser",
+        oid: 3601,
+        is_view: false,
+        columns: "oid oid, prsname text, prsnamespace oid, prsstart oid, prstoken oid, prsend oid, \
+                  prsheadline oid, prslextype oid",
+    },
+    Definition {
+        name: "pg_ts_template",
+        oid: 3764,
+        is_view: false,
+        columns: "oid oid, tmplname text, tmplnamespace oid, tmplinit oid, tmpllexize oid",
     },
     Definition {
         name: "pg_type",
