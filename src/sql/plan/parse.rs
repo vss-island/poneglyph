@@ -413,11 +413,14 @@ fn with_comments(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
 /// [`plan_sequence`](super::sequence::plan_sequence). No text can have such a character.
 pub(super) const ALTERED: &str = "\0altered";
 
+/// `ALTER SEQUENCE a RENAME TO b` becomes an `ALTER TABLE` with this before the name, and so does `OWNER TO`.
+pub(super) const ONLY_SEQUENCE: &str = "\0sequence";
+
 /// In the number after `CACHE`, comes before the name of the sequence of an identity column.
 pub(super) const NAMED: char = '\0';
 
-/// Makes something out of `ALTER SEQUENCE`, `OWNER TO` and `SEQUENCE NAME` that the parser knows, see [`ALTERED`] and
-/// [`NAMED`].
+/// Makes something out of `ALTER SEQUENCE`, `OWNER TO` and `SEQUENCE NAME` that the parser knows, see [`ALTERED`],
+/// [`ONLY_SEQUENCE`] and [`NAMED`].
 fn with_sequences(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     fn is(token: &TokenWithSpan, word: &str) -> bool {
         matches!(&token.token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word))
@@ -448,6 +451,20 @@ fn with_sequences(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         if is_owner && can_be_owned.iter().any(|what| has(1, what))
             || is_renamed && has(1, "sequence")
         {
+            if has(1, "sequence") {
+                let name = if has(2, "if") && has(3, "exists") {
+                    4
+                } else {
+                    2
+                };
+                let mark = Word {
+                    value: ONLY_SEQUENCE.into(),
+                    quote_style: Some('"'),
+                    keyword: Keyword::NoKeyword,
+                };
+                let new = [Token::Word(mark), Token::Period];
+                words.splice(name..name, new.map(TokenWithSpan::wrap));
+            }
             words[1].token = Token::make_keyword("TABLE");
         } else if has(1, "sequence") {
             alter_as_create(&mut words);

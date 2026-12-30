@@ -24,9 +24,10 @@ use super::create_table::{
     MAX_COLUMNS, NewColumn, check_key_type, check_name, numbered, plan_column, plan_default,
     plan_key, plan_numbers, plan_unique, sequence_name, unsupported_constraint,
 };
+use super::parse::ONLY_SEQUENCE;
 use super::reference::plan_references;
 use super::write::default_value;
-use super::{IndexPlan, NewUnique, Plan};
+use super::{DropKind, IndexPlan, NewUnique, Plan};
 use crate::numbers::TableNumber;
 use crate::sql::bind::{name_of, split_name, stored_type};
 use crate::sql::catalog::{
@@ -48,7 +49,8 @@ pub(crate) enum AlterPlan {
     Table {
         name: String,
         /// Whether it says `ALTER VIEW`. `ALTER TABLE` can rename a view too.
-        is_view: bool,
+        /// `ALTER VIEW` or `ALTER SEQUENCE`, which only change that. Otherwise, it can be anything.
+        only: Option<DropKind>,
         if_exists: bool,
         /// Whether what it drops is dropped with `CASCADE`.
         cascade: bool,
@@ -176,6 +178,12 @@ pub(super) fn plan_alter_table(
         return Err(super::unsupported_clause(alter));
     };
     let is_view = table_type.is_some();
+    let mut name = name.clone();
+    let first = name.0.first().and_then(|part| part.as_ident());
+    let is_sequence = first.is_some_and(|first| first.value == ONLY_SEQUENCE);
+    if is_sequence {
+        name.0.remove(0);
+    }
     if is_view && !matches!(operations[..], [Operation::RenameTable { .. }]) {
         return Err(SqlError::unsupported(
             "ALTER VIEW with anything but RENAME TO",
@@ -215,8 +223,12 @@ pub(super) fn plan_alter_table(
         _ => 5,
     });
     Ok(Plan::Alter(AlterPlan::Table {
-        name: public_name(name)?,
-        is_view,
+        name: public_name(&name)?,
+        only: match (is_view, is_sequence) {
+            (true, _) => Some(DropKind::View),
+            (_, true) => Some(DropKind::Sequence),
+            _ => None,
+        },
         if_exists: *if_exists,
         cascade,
         changes,
@@ -618,7 +630,7 @@ impl AlterPlan {
         let (table, changes) = match self {
             Self::Table {
                 name,
-                is_view: true,
+                only: Some(DropKind::View),
                 ..
             } if catalog.has(name) && catalog.view(Some("public"), name).is_none() => {
                 let message = format!("\"{name}\" is not a view");
@@ -626,7 +638,15 @@ impl AlterPlan {
             }
             Self::Table {
                 name,
-                is_view: _,
+                only: Some(DropKind::Sequence),
+                ..
+            } if catalog.has(name) && !catalog.has_sequence(name) => {
+                let message = format!("\"{name}\" is not a sequence");
+                return Err(SqlError::new(code::WRONG_OBJECT, message));
+            }
+            Self::Table {
+                name,
+                only: _,
                 if_exists,
                 cascade: _,
                 changes,

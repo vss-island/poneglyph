@@ -172,7 +172,7 @@ impl IndexPlan {
     pub fn as_change(&self) -> AlterPlan {
         AlterPlan::Table {
             name: self.table.clone(),
-            is_view: false,
+            only: None,
             if_exists: false,
             cascade: false,
             changes: vec![TableChange::AddUniqueIndex(self.clone())],

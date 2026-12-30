@@ -203,6 +203,15 @@ x NULL
 statement error (42P07)
 ALTER SEQUENCE sz RENAME TO sb
 
+statement error (42809)
+ALTER SEQUENCE ta RENAME TO tb
+
+statement ok
+ALTER SEQUENCE IF EXISTS nope RENAME TO tb
+
+statement error (42P01)
+ALTER SEQUENCE nope OWNER TO CURRENT_USER
+
 statement ok
 ALTER TABLE sz RENAME TO sa
 

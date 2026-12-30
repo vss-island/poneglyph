@@ -189,10 +189,11 @@ impl Sequence {
         let is_inside = |n: &i64| (min..=max).contains(n);
         let next = match state {
             None => Some(start),
+            // It can be outside after an ALTER SEQUENCE. Then there is nothing to count up to.
             Some(State {
                 last,
                 is_called: false,
-            }) => Some(last),
+            }) => Some(last).filter(is_inside),
             Some(State { last, .. }) => last.checked_add(increment).filter(is_inside),
         };
         let (what, end, other_end) = match increment > 0 {
@@ -762,6 +763,28 @@ mod tests {
                 "nextval: reached maximum value of sequence \"s\" (32767)"
             );
         }
+    }
+
+    #[test]
+    fn a_next_number_outside_new_bounds_is_not_given_out() {
+        // As after setval('s', 50, false) and an ALTER SEQUENCE.
+        let state = |last| {
+            Some(State {
+                last,
+                is_called: false,
+            })
+        };
+        let mut options = Options {
+            max: Some(20),
+            ..Options::default()
+        };
+        let error = sequence(Type::Int8, options).take(state(50), 32);
+        assert_eq!(error.unwrap_err().code, code::SEQUENCE_LIMIT);
+        let last = sequence(Type::Int8, options).take(state(20), 32).unwrap();
+        assert_eq!((last.first, last.count), (20, 1));
+        options.cycles = true;
+        let again = sequence(Type::Int8, options).take(state(50), 32).unwrap();
+        assert_eq!((again.first, again.count), (1, 20));
     }
 
     #[test]

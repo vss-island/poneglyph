@@ -1235,7 +1235,14 @@ impl Session {
             }
             Plan::Alter(alter) => {
                 let tag = match alter {
-                    AlterPlan::Table { is_view: true, .. } => "ALTER VIEW",
+                    AlterPlan::Table {
+                        only: Some(DropKind::View),
+                        ..
+                    } => "ALTER VIEW",
+                    AlterPlan::Table {
+                        only: Some(DropKind::Sequence),
+                        ..
+                    } => "ALTER SEQUENCE",
                     AlterPlan::Table { .. } => "ALTER TABLE",
                     AlterPlan::RenameIndex { .. } => "ALTER INDEX",
                 };
