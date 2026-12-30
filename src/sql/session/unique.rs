@@ -436,25 +436,26 @@ impl Open {
                 }
             }
         }
-        self.check_references_now(db, table, rows)
+        self.check_references_now(db, table, rows, |_| true)
     }
 
-    fn check_references_now(
+    /// The same only for foreign keys, and only for those that don't wait and that `matters` is true for.
+    pub(super) fn check_references_now(
         &self,
         db: &Database,
         table: &Arc<Table>,
         rows: &[ChangedRow],
+        matters: impl Fn(&Reference) -> bool,
     ) -> Result<(), SqlError> {
         let catalog = self.own.catalog(db);
         for reference in &table.references {
+            if self.deferred.waits(reference) || !matters(reference) {
+                continue;
+            }
             // If it is gone, the commit fails.
             let Some(other) = catalog.table(&reference.table) else {
                 continue;
             };
-            // Only the commit knows which rows `ON CONFLICT DO NOTHING` has inserted there.
-            if self.written.contains(&other.number) {
-                continue;
-            }
             let mut wanted = BTreeMap::new();
             for (old, new) in rows {
                 let old = old.as_ref();
@@ -473,6 +474,17 @@ impl Open {
             let values = wanted.values().cloned().collect();
             for row in select::rows_with_keys(db, other, values, &self.own)? {
                 wanted.remove(&other.row_key(&row));
+            }
+            // Only the commit knows which of its rows `ON CONFLICT DO NOTHING` inserts, but one of them will be there.
+            if !wanted.is_empty() && self.written.contains(&other.number) {
+                for write in &self.writes.writes {
+                    // It knows about its other rows, and those that it has deleted are missing.
+                    if let Key::Row(key) = write.key()
+                        && self.own.get(&key).is_none()
+                    {
+                        wanted.remove(&key);
+                    }
+                }
             }
             if let Some(key) = wanted.into_values().next() {
                 let row = insert::describe_key(other, &row_with(other, &key));

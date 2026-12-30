@@ -5,7 +5,7 @@ use sqlparser::ast::{self, ReferentialAction};
 use super::check::constraint_name;
 use super::create_table::{NamedKey, check_name, unsupported_constraint};
 use crate::sql::bind::{name_of, split_name};
-use crate::sql::catalog::{Reference, Table};
+use crate::sql::catalog::{Deferral, Reference, Table};
 use crate::sql::error::{SqlError, code};
 use crate::sql::value::Type;
 
@@ -20,6 +20,31 @@ pub(crate) struct NewReference {
     pub table: String,
     /// The columns there. If there are none, they are those of the primary key.
     referred: Vec<String>,
+    deferral: Deferral,
+}
+
+/// `None` if it is something else than `DEFERRABLE` and the like.
+fn deferral(
+    characteristics: Option<ast::ConstraintCharacteristics>,
+) -> Result<Option<Deferral>, SqlError> {
+    let Some(ast::ConstraintCharacteristics {
+        deferrable,
+        initially,
+        enforced: None | Some(true),
+    }) = characteristics
+    else {
+        return Ok(characteristics.is_none().then_some(Deferral::Never));
+    };
+    let is_deferred = matches!(initially, Some(ast::DeferrableInitial::Deferred));
+    Ok(Some(match deferrable {
+        Some(false) if is_deferred => {
+            let message = "constraint declared INITIALLY DEFERRED must be DEFERRABLE";
+            return Err(SqlError::new(code::SYNTAX, message));
+        }
+        _ if is_deferred => Deferral::Initially,
+        Some(true) => Deferral::Possible,
+        _ => Deferral::Never,
+    }))
 }
 
 /// Resolves new foreign keys of a table as far as possible, and gives names to those without one.
@@ -36,7 +61,6 @@ pub(super) fn plan_references(
             _ => false,
         };
         let is_simple = constraint.index_name.is_none()
-            && constraint.characteristics.is_none()
             && is_checked_only(constraint.on_delete, true)
             && is_checked_only(constraint.on_update, false)
             && matches!(
@@ -44,9 +68,13 @@ pub(super) fn plan_references(
                 None | Some(ast::ConstraintReferenceMatchKind::Simple)
             );
         let (schema, other) = split_name(&constraint.foreign_table)?;
-        if !is_simple || schema.is_some_and(|s| s != "public") {
-            return Err(unsupported_constraint(*constraint));
-        }
+        let deferral = deferral(constraint.characteristics)?
+            // Postgres doesn't let RESTRICT wait.
+            .filter(|d| {
+                *d == Deferral::Never || constraint.on_delete != Some(ReferentialAction::Restrict)
+            })
+            .filter(|_| is_simple && schema.is_none_or(|s| s == "public"))
+            .ok_or_else(|| unsupported_constraint(*constraint))?;
         let indexes = columns.iter().map(|column| {
             let column = name_of(column);
             table.column(&column).ok_or_else(|| {
@@ -85,6 +113,7 @@ pub(super) fn plan_references(
             columns,
             table: other,
             referred: constraint.referred_columns.iter().map(name_of).collect(),
+            deferral,
         });
     }
     Ok(references)
@@ -152,6 +181,7 @@ impl NewReference {
             columns,
             table: other.name.clone(),
             is_valid: true,
+            deferral: self.deferral,
         })
     }
 }
