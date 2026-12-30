@@ -1,6 +1,6 @@
 //! Collections that can go back to how they were at a savepoint.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 use std::ops::Deref;
 
@@ -11,10 +11,26 @@ use std::ops::Deref;
 pub(crate) struct Undo<C: Collection> {
     now: C,
     /// `None` as long as nobody can go back.
-    log: Option<Vec<C::Change>>,
+    log: Option<Log<C>>,
+}
+
+struct Log<C: Collection> {
+    changes: Vec<C::Change>,
+    /// What doesn't need another note until the next mark, because the notes since the last one already say how all of
+    /// it was. So what changes again and again takes no more memory each time.
+    noted: HashSet<C::Place>,
+}
+
+impl<C: Collection> Log<C> {
+    /// Whether the first change of this since the last mark is about to happen.
+    fn is_first(&mut self, place: C::Place) -> bool {
+        self.noted.insert(place)
+    }
 }
 
 pub(crate) trait Collection {
+    /// Says which part a change is about.
+    type Place: Eq + Hash;
     /// What it takes to undo a change.
     type Change;
     fn undo(&mut self, change: Self::Change);
@@ -29,6 +45,8 @@ pub(crate) enum ListChange<T> {
 }
 
 impl<T> Collection for Vec<T> {
+    /// Its index.
+    type Place = usize;
     type Change = ListChange<T>;
 
     fn undo(&mut self, change: ListChange<T>) {
@@ -41,6 +59,8 @@ impl<T> Collection for Vec<T> {
 }
 
 impl<T: Ord> Collection for BTreeSet<T> {
+    /// Nothing is removed, so nothing can be added twice.
+    type Place = ();
     /// What was added.
     type Change = T;
 
@@ -52,7 +72,8 @@ impl<T: Ord> Collection for BTreeSet<T> {
 /// Undoes the change of a map: a key, and what it had before.
 type MapChange<K, V> = (K, Option<V>);
 
-impl<K: Ord, V> Collection for BTreeMap<K, V> {
+impl<K: Ord + Hash, V> Collection for BTreeMap<K, V> {
+    type Place = K;
     type Change = MapChange<K, V>;
 
     fn undo(&mut self, (key, old): Self::Change) {
@@ -64,6 +85,7 @@ impl<K: Ord, V> Collection for BTreeMap<K, V> {
 }
 
 impl<K: Eq + Hash, V> Collection for HashMap<K, V> {
+    type Place = K;
     type Change = MapChange<K, V>;
 
     fn undo(&mut self, (key, old): Self::Change) {
@@ -121,7 +143,8 @@ impl<K: Eq + Hash, V> Default for Groups<K, V> {
     }
 }
 
-impl<K: Eq + Hash, V: Ord> Collection for Groups<K, V> {
+impl<K: Eq + Hash, V: Ord + Hash> Collection for Groups<K, V> {
+    type Place = (K, V);
     type Change = GroupChange<K, V>;
 
     fn undo(&mut self, change: Self::Change) {
@@ -135,20 +158,27 @@ impl<K: Eq + Hash, V: Ord> Collection for Groups<K, V> {
 impl<C: Collection> Undo<C> {
     /// Begins to note changes if it doesn't yet, and returns the place in the notes for [`Self::go_back`].
     pub fn mark(&mut self) -> usize {
-        self.log.get_or_insert_default().len()
+        let log = self.log.get_or_insert_with(|| Log {
+            changes: Vec::new(),
+            noted: HashSet::new(),
+        });
+        // `clear` would take long after a large statement, for each later mark.
+        log.noted = HashSet::new();
+        log.changes.len()
     }
 
     /// Undoes everything since the mark.
     pub fn go_back(&mut self, mark: usize) {
         let log = self.log.as_mut().expect("there is a mark");
-        for change in log.drain(mark..).rev() {
+        for change in log.changes.drain(mark..).rev() {
             self.now.undo(change);
         }
+        log.noted = HashSet::new();
     }
 
-    /// The changes since the mark, the oldest first.
+    /// The changes since the mark, the oldest first. Only the first one of each part is sure to be there.
     pub fn since(&self, mark: usize) -> &[C::Change] {
-        &self.log.as_ref().expect("there is a mark")[mark..]
+        &self.log.as_ref().expect("there is a mark").changes[mark..]
     }
 
     /// Forgets all marks.
@@ -158,7 +188,7 @@ impl<C: Collection> Undo<C> {
 
     /// How many changes it has noted.
     pub fn noted(&self) -> usize {
-        self.log.as_ref().map_or(0, Vec::len)
+        self.log.as_ref().map_or(0, |log| log.changes.len())
     }
 
     /// For any change. Nobody may want to go back any more.
@@ -174,16 +204,20 @@ impl<C: Collection> Undo<C> {
 
 impl<T: Clone> Undo<Vec<T>> {
     pub fn push(&mut self, new: T) {
-        self.now.push(new);
         if let Some(log) = &mut self.log {
-            log.push(ListChange::Pushed);
+            // Going back removes it, whatever has become of it.
+            log.is_first(self.now.len());
+            log.changes.push(ListChange::Pushed);
         }
+        self.now.push(new);
     }
 
     pub fn set(&mut self, index: usize, new: T) {
         let old = std::mem::replace(&mut self.now[index], new);
-        if let Some(log) = &mut self.log {
-            log.push(ListChange::Replaced(index, old));
+        if let Some(log) = &mut self.log
+            && log.is_first(index)
+        {
+            log.changes.push(ListChange::Replaced(index, old));
         }
     }
 
@@ -191,8 +225,11 @@ impl<T: Clone> Undo<Vec<T>> {
     /// [`Self::change`].
     pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
         let element = self.now.get_mut(index)?;
-        if let Some(log) = &mut self.log {
-            log.push(ListChange::Replaced(index, element.clone()));
+        if let Some(log) = &mut self.log
+            && log.is_first(index)
+        {
+            let old = element.clone();
+            log.changes.push(ListChange::Replaced(index, old));
         }
         Some(element)
     }
@@ -203,8 +240,12 @@ impl<T: Clone> Undo<Vec<T>> {
         P: FnOnce(&mut T) + Send + Sync + 'static,
     {
         let put_back = change(&mut self.now[index]);
-        if let Some(log) = &mut self.log {
-            log.push(ListChange::Changed(index, Box::new(put_back)));
+        // This says nothing about the other parts, so later changes still need notes.
+        if let Some(log) = &mut self.log
+            && !log.noted.contains(&index)
+        {
+            let put_back = Box::new(put_back);
+            log.changes.push(ListChange::Changed(index, put_back));
         }
     }
 }
@@ -217,18 +258,20 @@ impl<T: Ord + Clone> Undo<BTreeSet<T>> {
         };
         let is_new = self.now.insert(new.clone());
         if is_new {
-            log.push(new);
+            log.changes.push(new);
         }
         is_new
     }
 }
 
-impl<K: Ord + Clone, V> Undo<BTreeMap<K, V>> {
+impl<K: Ord + Hash + Clone, V> Undo<BTreeMap<K, V>> {
     pub fn insert(&mut self, key: K, new: V) {
         match &mut self.log {
             Some(log) => {
                 let old = self.now.insert(key.clone(), new);
-                log.push((key, old));
+                if log.is_first(key.clone()) {
+                    log.changes.push((key, old));
+                }
             }
             None => drop(self.now.insert(key, new)),
         }
@@ -241,8 +284,11 @@ impl<K: Ord + Clone, V> Undo<BTreeMap<K, V>> {
     {
         let all = std::mem::take(&mut self.now);
         if let Some(log) = &mut self.log {
-            let all = all.iter();
-            log.extend(all.map(|(key, value)| (key.clone(), Some(value.clone()))));
+            for (key, value) in &all {
+                if log.is_first(key.clone()) {
+                    log.changes.push((key.clone(), Some(value.clone())));
+                }
+            }
         }
         all
     }
@@ -253,29 +299,32 @@ impl<K: Eq + Hash + Clone, V> Undo<HashMap<K, V>> {
         match &mut self.log {
             Some(log) => {
                 let old = self.now.insert(key.clone(), new);
-                log.push((key, old));
+                if log.is_first(key.clone()) {
+                    log.changes.push((key, old));
+                }
             }
             None => drop(self.now.insert(key, new)),
         }
     }
 }
 
-impl<K: Eq + Hash + Clone, V: Ord + Clone> Undo<Groups<K, V>> {
+impl<K: Eq + Hash + Clone, V: Ord + Hash + Clone> Undo<Groups<K, V>> {
     pub fn add(&mut self, key: K, value: V) {
         let Some(log) = &mut self.log else {
             self.now.add(key, value);
             return;
         };
-        if self.now.add(key.clone(), value.clone()) {
-            log.push(GroupChange::Added(key, value));
+        if self.now.add(key.clone(), value.clone()) && log.is_first((key.clone(), value.clone())) {
+            log.changes.push(GroupChange::Added(key, value));
         }
     }
 
     pub fn remove(&mut self, key: K, value: &V) {
         if self.now.remove(&key, value)
             && let Some(log) = &mut self.log
+            && log.is_first((key.clone(), value.clone()))
         {
-            log.push(GroupChange::Removed(key, value.clone()));
+            log.changes.push(GroupChange::Removed(key, value.clone()));
         }
     }
 }
@@ -312,6 +361,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn what_changes_again_needs_no_other_note() {
+        let mut list = Undo::<Vec<u64>>::default();
+        let mut map = Undo::<BTreeMap<u64, u64>>::default();
+        let mut groups = Undo::<Groups<u64, u64>>::default();
+        list.push(1);
+        map.insert(1, 1);
+        groups.add(1, 1);
+        let marks = [(); 2].map(|()| {
+            let marks = (list.mark(), map.mark(), groups.mark());
+            list.push(2);
+            for n in 0..100 {
+                list.set(0, n);
+                *list.get_mut(1).unwrap() += 1;
+                map.insert(1, n);
+                groups.remove(1, &1);
+                groups.add(1, 1);
+            }
+            marks
+        });
+        // The second time, the element that was new at first counts too.
+        assert_eq!((list.noted(), map.noted(), groups.noted()), (5, 2, 2));
+        list.go_back(marks[0].0);
+        map.go_back(marks[0].1);
+        groups.go_back(marks[0].2);
+        assert_eq!((&**list, map[&1], groups.len_of(&1)), (&[1][..], 1, 1));
+    }
+
+    #[test]
     fn random_changes_can_be_undone() {
         let mut random = crate::sim::Rng(1);
         for _ in 0..200 {
@@ -323,7 +400,7 @@ mod tests {
             let mut marks = Vec::new();
             for _ in 0..100 {
                 let (key, value) = (random.below(8), random.below(100));
-                match random.below(15) {
+                match random.below(16) {
                     0 => {
                         let (a, b, c, d) = (list.mark(), set.mark(), sorted.mark(), map.mark());
                         let mark = (a, b, c, d, groups.mark());
@@ -355,6 +432,10 @@ mod tests {
                         map.forget();
                         groups.forget();
                         assert_eq!(list.noted() + groups.noted(), 0);
+                    }
+                    // Forgets the last ones, but not what changed after them.
+                    13 if !marks.is_empty() => {
+                        marks.truncate(1 + random.below(marks.len() as u64) as usize);
                     }
                     3 | 4 => list.push(value),
                     5 if !list.is_empty() => list.set(key as usize % list.len(), value),

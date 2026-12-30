@@ -73,7 +73,7 @@ pub(crate) struct Session {
 }
 
 /// How many changes a transaction can note for its savepoints. Each takes some 100 bytes, and shares the values of its row
-/// with others.
+/// with others. What changes again after the same savepoint counts once.
 const MAX_NOTED: usize = 500_000;
 
 /// A transaction that has not ended.
