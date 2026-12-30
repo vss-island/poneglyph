@@ -1016,6 +1016,8 @@ impl<'a> Binder<'a> {
                         Function::Pure(Pure::Substring),
                         vec![array.expr, index, first],
                     );
+                    // The cast leaves out what isn't one byte.
+                    let letter = cast(letter, Type::Text, Type::Letter);
                     let letter = Expr::Case(vec![(is_there, letter)], null().expr.into());
                     return Ok(Typed::new(letter, Type::Letter));
                 };

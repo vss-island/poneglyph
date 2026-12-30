@@ -343,3 +343,15 @@ SELECT replace(pg_get_viewdef('outside'::regclass), chr(10), ' ')
 # The name and the value could come from different calls.
 statement error (0A000)
 SELECT * FROM pg_options_to_table(ARRAY['a=' || nextval('numbers')])
+
+# Postgres shows the first byte. A letter that isn't ASCII has no place in one byte.
+statement ok
+CREATE TABLE "é" (id integer PRIMARY KEY)
+
+query ?
+SELECT relname[0] = '', relname[1] = '', relname[0]::text || 'x' FROM pg_class WHERE relname = 'é'
+----
+t t x
+
+statement ok
+DROP TABLE "é"
