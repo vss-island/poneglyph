@@ -11,6 +11,8 @@ mod tables;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
+use sqlparser::ast::Expr;
+
 pub(crate) use functions::{CatalogFunction, Known, Privilege, split_names};
 
 use super::USER;
@@ -21,6 +23,7 @@ use super::catalog::{
 use super::comments::Part;
 use super::enums::{Enum, Types};
 use super::float::Real;
+use super::plan::parse_expression;
 use super::sequence::{Owner, Sequence};
 use super::settings::{Settings, is_fixed};
 use super::value::{Type, Value};
@@ -493,7 +496,11 @@ impl System {
             Default::Now => "now()".into(),
             Default::UuidV4 => "gen_random_uuid()".into(),
             Default::UuidV7 => "uuidv7()".into(),
-            Default::Computed(sql, _) => format!("({})", self.expression(sql)),
+            // One from a dump has the parentheses already.
+            Default::Computed(sql, _) => match parse_expression(sql) {
+                Ok(Expr::Nested(_)) => self.expression(sql),
+                _ => format!("({})", self.expression(sql)),
+            },
             Default::Number(_) | Default::Sequence(..) => {
                 let name = match default {
                     Default::Sequence(name, _) => name,
@@ -1369,13 +1376,12 @@ impl System {
 
 impl SchemaTable {
     /// The rows of `pg_settings`.
-    pub fn setting_rows(&self, settings: &Settings) -> Vec<Vec<Value>> {
+    pub fn setting_rows(&self, settings: &Settings, at_first: &Settings) -> Vec<Vec<Value>> {
         let rows = super::settings::all().map(|(name, first)| {
             let own = settings.get_set(name);
-            let value = |value: &str| text(value);
             self.row([
                 ("name", text(name)),
-                ("setting", value(own.unwrap_or(first))),
+                ("setting", text(settings.get(name).unwrap_or(first))),
                 (
                     "context",
                     text(if is_fixed(name) { "internal" } else { "user" }),
@@ -1385,8 +1391,8 @@ impl SchemaTable {
                     "source",
                     text(if own.is_some() { "session" } else { "default" }),
                 ),
-                ("boot_val", value(first)),
-                ("reset_val", value(first)),
+                ("boot_val", text(first)),
+                ("reset_val", text(at_first.get(name).unwrap_or(first))),
                 ("pending_restart", Value::Bool(false)),
             ])
         });

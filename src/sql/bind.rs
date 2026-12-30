@@ -1008,7 +1008,7 @@ impl<'a> Binder<'a> {
                     }
                     // Names in the system tables of Postgres are arrays of letters that begin with 0.
                     let index = self.bind(index)?;
-                    let index = plus(self.convert(index, Type::Int4, true)?, 1, Type::Int4);
+                    let index = plus(self.convert(index, Type::Int4, true)?, 1, Type::Int8);
                     let args = vec![array.expr, index, Expr::Const(Value::Int(1))];
                     let letter = Expr::Call(Function::Pure(Pure::Substring), args);
                     return Ok(Typed::new(letter, Type::Letter));
@@ -2672,24 +2672,8 @@ impl<'a> Binder<'a> {
                     code::TYPE_MISMATCH => no_function(),
                     _ => e,
                 })?;
-                // The names and the values are computed one after the other.
-                let mut varies = false;
-                arg.clone().visit(&mut |e| {
-                    varies |= matches!(
-                        e,
-                        Expr::Call(
-                            Function::Random
-                                | Function::Clock
-                                | Function::UuidV4
-                                | Function::UuidV7
-                                | Function::UuidV7Beside,
-                            _
-                        )
-                    );
-                });
-                if varies && matches!(function, EachMember | EachText) {
-                    let what = format!("{name} of a value that is different each time");
-                    return Err(SqlError::unsupported(what));
+                if matches!(function, EachMember | EachText) {
+                    check_same_each_time(name, &arg)?;
                 }
                 let columns = match function {
                     Items => vec![(Pure::JsonItems, json)],
@@ -2730,6 +2714,7 @@ impl<'a> Binder<'a> {
             SetFunction::Options => {
                 let [arg] = <[Typed; 1]>::try_from(args).map_err(|_| no_function())?;
                 let arg = self.convert(arg, Type::TEXTS, false)?;
+                check_same_each_time(name, &arg)?;
                 let columns = [Pure::OptionNames, Pure::OptionValues].into_iter();
                 let calls = columns.map(|f| Expr::Call(Function::Pure(f), vec![arg.clone()]));
                 Ok((
@@ -3227,6 +3212,32 @@ fn null() -> Typed {
     Typed {
         expr: Expr::Const(Value::Null),
         ty: None,
+    }
+}
+
+/// Refuses the argument of a function with two columns, such as names and values, if it isn't the same each time. These
+/// are computed one after the other.
+fn check_same_each_time(function: &str, arg: &Expr) -> Result<(), SqlError> {
+    let mut varies = false;
+    arg.clone().visit(&mut |e| {
+        varies |= matches!(
+            e,
+            Expr::Call(
+                Function::Random
+                    | Function::Clock
+                    | Function::UuidV4
+                    | Function::UuidV7
+                    | Function::UuidV7Beside,
+                _
+            )
+        );
+    });
+    match varies {
+        true => {
+            let what = format!("{function} of a value that is different each time");
+            Err(SqlError::unsupported(what))
+        }
+        false => Ok(()),
     }
 }
 

@@ -32,12 +32,14 @@ The number of shards is fixed when a database is created.
 
 ## Long reads
 
-A `REPEATABLE READ` transaction and `pg_dump` read everything as of the time when they began. For that, each shard keeps the rows in memory
+A `REPEATABLE READ` transaction and `pg_dump` read everything as of one time, that of their first statement that
+reads or writes rows. For that, each shard keeps the rows in memory
 that others replace or delete meanwhile, up to a fixed amount. If it is too much, the transaction fails with `40001`.
 
-- With 16 shards or fewer, that is 16 MiB for each. With more shards, they share 256 MiB.
+- With up to 16 shards and copies of shards on a node, that is 16 MiB for each. With more, they share 256 MiB, but each has at least 1 MiB.
 - While a transaction of the same node needs them, it is up to four times as much, if the machine has at least 8 GiB of memory.
 - Other nodes of a cluster don't know of the transaction, so there it stays at the smaller amount.
+- If somebody uses `TRUNCATE` for a table meanwhile, or makes one, reading that table fails with `40001` too. In Postgres it would look empty.
 
 ## Disk and memory
 

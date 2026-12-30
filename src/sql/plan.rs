@@ -37,7 +37,7 @@ pub(crate) use reference::NewReference;
 use sequence::plan_sequence;
 pub(crate) use sequence::{Restart, SequencePlan};
 pub(crate) use settings::SetChange;
-pub(crate) use settings::{ISOLATION, Modes};
+pub(crate) use settings::{FIRST_ISOLATION, ISOLATION, Modes};
 use settings::{plan_reset, plan_set, transaction_modes};
 pub(super) use subquery::plan_subquery;
 pub(crate) use subquery::{Derived, Subquery, SubqueryKind};

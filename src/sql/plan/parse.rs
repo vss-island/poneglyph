@@ -735,7 +735,7 @@ fn with_operators(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
 
 /// Puts parentheses around the `SELECT 1` of `INSERT INTO t SELECT 1 ON CONFLICT …`, because the parser takes the `ON` for the
 /// name of the column. If there is anything behind the columns, such as `FROM`, it doesn't.
-fn with_conflicts(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+fn with_conflicts(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     const CLAUSES: [Keyword; 10] = [
         Keyword::FROM,
         Keyword::WHERE,
@@ -788,11 +788,21 @@ fn with_conflicts(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         }
         (last, last_place) = (now, place);
     }
-    for (start, end) in around.into_iter().rev() {
-        tokens.insert(end, TokenWithSpan::new(Token::RParen, Span::empty()));
-        tokens.insert(start, TokenWithSpan::new(Token::LParen, Span::empty()));
+    // There can be many of them in a script, so this doesn't move the rest for each.
+    let mut signs: Vec<_> = around
+        .into_iter()
+        .flat_map(|(start, end)| [(start, Token::LParen), (end, Token::RParen)])
+        .collect();
+    signs.sort_by_key(|(place, _)| *place);
+    let mut signs = signs.into_iter().peekable();
+    let mut all = Vec::with_capacity(tokens.len() + signs.len());
+    for (place, token) in tokens.into_iter().enumerate() {
+        while let Some((_, sign)) = signs.next_if(|(before, _)| *before == place) {
+            all.push(TokenWithSpan::new(sign, Span::empty()));
+        }
+        all.push(token);
     }
-    tokens
+    all
 }
 
 /// Puts an option that changes nothing into `EXPLAIN (SELECT …) …`, because the parser takes the query for a list of

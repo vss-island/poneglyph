@@ -26,7 +26,6 @@ use super::system::{CatalogFunction, SchemaTable, number_of, oid_of};
 use super::value::{Type, Value};
 use super::{Database, USER, read_error, select};
 use crate::numbers::{TableNumber, Time};
-use crate::old_rows::Pin;
 use crate::types::{Error, Reject, RowKey, Transaction, Version, Write};
 
 /// How many numbers a node takes at once from a sequence that is rarely used.
@@ -430,8 +429,11 @@ pub(crate) struct Numbers {
 #[derive(std::default::Default)]
 struct Shown {
     settings: Settings,
-    /// When the transaction reads everything as of, if that is always the same.
-    as_of: Option<Arc<Pin>>,
+    /// The sequence that was read last as a table, by its oid. All columns have to be of the same moment.
+    sequence: Option<(i64, State)>,
+    /// When the transaction reads everything as of, if that is always the same. This isn't the [`Pin`](crate::old_rows::Pin), because it is
+    /// still here after the transaction, until the next statement.
+    as_of: Option<Time>,
     /// As they will be after the transaction, without what is only for it.
     afterwards: Settings,
     /// Those that a null in `set_config` goes back to.
@@ -488,6 +490,24 @@ fn sleep(seconds: f64) -> Result<(), SqlError> {
     })
 }
 
+/// The schemas in a `search_path` that are there, each once.
+fn schemas_in(path: &str) -> Vec<&'static str> {
+    let mut schemas = Vec::new();
+    for name in path.split(',').map(str::trim) {
+        let found = ["public", "pg_catalog"].into_iter().find(|schema| {
+            match name
+                .strip_prefix('"')
+                .and_then(|name| name.strip_suffix('"'))
+            {
+                Some(quoted) => quoted == *schema,
+                None => name.eq_ignore_ascii_case(schema),
+            }
+        });
+        schemas.extend(found.filter(|schema| !schemas.contains(schema)));
+    }
+    schemas
+}
+
 impl Numbers {
     pub fn new(db: Arc<Database>) -> Self {
         Self {
@@ -509,7 +529,7 @@ impl Numbers {
     }
 
     /// The transaction reads everything as of this, if that is always the same.
-    pub fn set_as_of(&self, as_of: Option<Arc<Pin>>) {
+    pub fn set_as_of(&self, as_of: Option<Time>) {
         lock(&self.settings).as_of = as_of;
     }
 
@@ -517,16 +537,44 @@ impl Numbers {
     pub fn hides_public(&self) -> bool {
         let shown = lock(&self.settings);
         let path = shown.settings.get_set("search_path");
-        path.is_some_and(|path| {
-            let mut schemas = path.split(',').map(|s| s.trim().trim_matches('"'));
-            !schemas.any(|schema| schema == "public")
-        })
+        path.is_some_and(|path| !schemas_in(path).contains(&"public"))
+    }
+
+    /// The schemas in which the connection looks for a name, as `current_schemas` shows them.
+    fn schemas(&self, with_system: bool) -> Vec<&'static str> {
+        let shown = lock(&self.settings);
+        let path = shown.settings.get("search_path");
+        let mut schemas = schemas_in(path.unwrap_or_default());
+        if with_system && !schemas.contains(&"pg_catalog") {
+            schemas.insert(0, "pg_catalog");
+        }
+        schemas
+    }
+
+    /// What a sequence shows as a table.
+    fn read_as_table(&self, oid: i64, catalog: &Catalog) -> Result<State, SqlError> {
+        let sequence = self.sequence(oid, catalog)?;
+        let state = match sequence.is_new {
+            true => lock(&self.session)
+                .new
+                .get(&sequence.number)
+                .and_then(|new| new.state),
+            false => self.db.last_number(&sequence)?,
+        };
+        let state = state.unwrap_or(State {
+            last: sequence.options.start,
+            is_called: false,
+        });
+        lock(&self.settings).sequence = Some((oid, state));
+        Ok(state)
     }
 
     /// The rows of `pg_settings`.
     pub fn settings_rows(&self, table: &SchemaTable) -> Vec<Vec<Value>> {
-        let settings = lock(&self.settings).settings.clone();
-        table.setting_rows(&settings)
+        let shown = lock(&self.settings);
+        let (settings, first) = (shown.settings.clone(), shown.first.clone());
+        drop(shown);
+        table.setting_rows(&settings, &first)
     }
 
     /// Those from when the client had connected.
@@ -558,7 +606,8 @@ impl Numbers {
                 return Err(late_isolation());
             }
             shown.settings.set(&name, value.as_deref())?;
-            let is_local = *is_local == Value::Bool(true);
+            // The level is only that of this transaction, as with `SET`.
+            let is_local = *is_local == Value::Bool(true) || name == ISOLATION;
             if !is_local {
                 // It is too late for this error after the statement.
                 shown.afterwards.set(&name, value.as_deref())?;
@@ -638,33 +687,27 @@ impl Numbers {
     ) -> Result<Value, SqlError> {
         match (function, args) {
             (CatalogFunction::Schemas, [Value::Bool(with_system)]) => {
-                let mut schemas = Vec::new();
-                schemas.extend(with_system.then_some("pg_catalog"));
-                schemas.extend((!self.hides_public()).then_some("public"));
-                let schemas = schemas.into_iter().map(|name| Value::Text(name.into()));
+                let schemas = self
+                    .schemas(*with_system)
+                    .into_iter()
+                    .map(|name| Value::Text(name.into()));
                 return Ok(Value::Array(schemas.collect()));
             }
             (CatalogFunction::ExportSnapshot, _) => {
-                let pin = lock(&self.settings).as_of.clone();
-                let pin = pin.ok_or_else(|| {
+                let time = lock(&self.settings).as_of;
+                let time = time.ok_or_else(|| {
                     let what = "pg_export_snapshot without REPEATABLE READ";
                     SqlError::unsupported(what).hint("BEGIN ISOLATION LEVEL REPEATABLE READ")
                 })?;
-                return Ok(Value::Text(format!("{:016X}-1", pin.time().get())));
+                return Ok(Value::Text(format!("{:016X}-1", time.get())));
             }
             (CatalogFunction::SequenceColumn, [Value::Int(oid), Value::Int(column)]) => {
-                let sequence = self.sequence(*oid, catalog)?;
-                let state = match sequence.is_new {
-                    true => lock(&self.session)
-                        .new
-                        .get(&sequence.number)
-                        .and_then(|new| new.state),
-                    false => self.db.last_number(&sequence)?,
+                // The first column comes first.
+                let read = lock(&self.settings).sequence;
+                let state = match read {
+                    Some((known, state)) if *column > 0 && known == *oid => state,
+                    _ => self.read_as_table(*oid, catalog)?,
                 };
-                let state = state.unwrap_or(State {
-                    last: sequence.options.start,
-                    is_called: false,
-                });
                 return Ok(Value::Array(Arc::new([match column {
                     0 => Value::Int(state.last),
                     1 => Value::Int(0),

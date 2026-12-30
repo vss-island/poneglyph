@@ -154,3 +154,117 @@ CREATE VIEW v AS SELECT last_value FROM numbers
 
 statement error (25P01)
 SET TRANSACTION SNAPSHOT '0000000000000001-1'
+
+# Loading what a dump has gives the same dump again, without more parentheses each time.
+statement ok
+CREATE TABLE defaults (id integer PRIMARY KEY, a timestamptz DEFAULT now() + '1 day'::interval, b timestamptz DEFAULT (now() + '1 day'::INTERVAL), c integer DEFAULT (length('a') + 1) * length(current_setting('search_path')))
+
+query T
+SELECT column_default FROM information_schema.columns WHERE table_name = 'defaults' AND column_name IN ('a', 'b') ORDER BY column_name
+----
+"(now() + '1 day'::INTERVAL)"
+"(now() + '1 day'::INTERVAL)"
+
+# A column can be named with the schema of its table, which has another name or an alias then.
+statement ok
+CREATE TABLE things (id integer PRIMARY KEY, a integer)
+
+statement ok
+CREATE VIEW some AS SELECT public.things.a, (SELECT count(public.things.a)) FROM public.things WHERE public.things.id > 0
+
+statement ok
+CREATE VIEW every AS SELECT public.things.* FROM public.things
+
+statement ok
+ALTER TABLE things RENAME a TO b
+
+query T
+SELECT replace(pg_get_viewdef('some'::regclass), chr(10), ' ')
+----
+" SELECT   things.a,   (SELECT count(things.a)) FROM   (     SELECT       id,       b AS a     FROM       public.things   ) AS things WHERE   things.id > 0;"
+
+query T
+SELECT replace(pg_get_viewdef('every'::regclass), chr(10), ' ')
+----
+" SELECT   things.* FROM   (     SELECT       id,       b AS a     FROM       public.things   ) AS things;"
+
+# Names without quotes can be written in any way.
+statement ok
+SET search_path = PUBLIC, "$user", pg_catalog
+
+query TT
+SELECT current_schemas(false), current_schemas(true)
+----
+{public,pg_catalog} {public,pg_catalog}
+
+query T
+SELECT 'things'::regclass
+----
+things
+
+statement ok
+SET search_path = ''
+
+statement ok
+BEGIN
+
+query T
+SELECT 'public.things'::regclass
+----
+public.things
+
+statement ok
+CREATE TABLE public.later (id integer PRIMARY KEY)
+
+query T
+SELECT 'public.later'::regclass
+----
+public.later
+
+statement ok
+ROLLBACK
+
+statement ok
+RESET search_path
+
+# The rows of an emptied table are gone, so a dump must not take it for an empty one.
+statement ok
+INSERT INTO things VALUES (1, 1)
+
+statement ok
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+statement ok
+SELECT 1
+
+connection other
+statement ok
+TRUNCATE things
+
+statement error (40001)
+SELECT * FROM things
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+query I
+SELECT count(*) FROM things
+----
+0
+
+statement ok
+TRUNCATE things
+
+statement ok
+INSERT INTO things VALUES (2, 2)
+
+query I
+SELECT count(*) FROM things
+----
+1
+
+statement ok
+COMMIT

@@ -338,3 +338,147 @@ SELECT set_config('transaction_isolation', 'read committed', true)
 
 statement ok
 ROLLBACK
+
+# The first level of all transactions says nothing about one that is there already.
+statement ok
+BEGIN
+
+statement ok
+SET default_transaction_isolation = 'repeatable read'
+
+query ?
+SHOW transaction_isolation
+----
+"read committed"
+
+query ?
+SELECT sum(n) FROM r
+----
+4
+
+connection other
+statement ok
+UPDATE r SET n = 3
+
+query ?
+SELECT sum(n) FROM r
+----
+6
+
+statement ok
+COMMIT
+
+statement ok
+BEGIN
+
+query ?
+SELECT sum(n) FROM r
+----
+6
+
+statement ok
+SET default_transaction_isolation = 'read committed'
+
+query ?
+SHOW transaction_isolation
+----
+"repeatable read"
+
+statement ok
+COMMIT
+
+query ?
+SHOW transaction_isolation
+----
+"read committed"
+
+statement ok
+RESET default_transaction_isolation
+
+# Neither can the level change after a savepoint, nor go back by itself.
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT a
+
+statement error (25001)
+SET TRANSACTION ISOLATION LEVEL REPEATABLE READ
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+statement error (0A000)
+RESET transaction_isolation
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+query ?
+SELECT set_config('transaction_isolation', 'repeatable read', false)
+----
+"repeatable read"
+
+query ?
+SELECT setting FROM pg_settings WHERE name = 'transaction_isolation'
+----
+"repeatable read"
+
+statement ok
+COMMIT
+
+query ?
+SHOW transaction_isolation
+----
+"read committed"
+
+# A statement by itself.
+statement ok
+SET default_transaction_isolation = 'repeatable read'
+
+statement count 1
+UPDATE r SET n = n + 1 WHERE id = 1
+
+query ?
+INSERT INTO r SELECT id + 10, n, NULL FROM r WHERE id = 1 ON CONFLICT (id) DO UPDATE SET n = 0 RETURNING id, n
+----
+11 4
+
+query ?
+WITH gone AS (DELETE FROM r WHERE id = 11 RETURNING id) SELECT * FROM gone
+----
+11
+
+statement error (23505)
+INSERT INTO r VALUES (1, 1, 1)
+
+query ?
+SELECT id, n FROM r ORDER BY id
+----
+1 4
+3 3
+
+statement ok
+RESET default_transaction_isolation
+
+query ?
+SELECT coalesce(typname[2147483647], '') = '' FROM pg_type WHERE typname = 'int4'
+----
+t
+
+# Two of these in one statement.
+statement ok
+WITH a AS (INSERT INTO r SELECT 1, 1, 1 ON CONFLICT DO NOTHING RETURNING id) INSERT INTO r SELECT 7, 7, 7 ON CONFLICT DO NOTHING
+
+query ?
+SELECT id, n FROM r ORDER BY id
+----
+1 4
+3 3
+7 7

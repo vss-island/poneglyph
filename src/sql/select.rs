@@ -276,13 +276,13 @@ fn try_readings_of<T>(
     let Some(pin) = as_of else {
         return try_readings(db, first, read);
     };
-    read(Reading::AsOf(pin.time())).map_err(|e| match &*e.code {
+    read(Reading::AsOf(pin.time())).map_err(|e| {
         // The shards have forgotten what was there. A later time would be another one.
-        code::SERIALIZATION => {
-            let message = "too much has changed since the transaction began to read";
-            SqlError::new(code::SERIALIZATION, message).hint("Run the transaction again.")
+        if (&e.code, &e.message) != (&too_old().code, &too_old().message) {
+            return e;
         }
-        _ => e,
+        let message = "too much has changed since the transaction began to read";
+        SqlError::new(code::SERIALIZATION, message).hint("Run the transaction again.")
     })
 }
 
@@ -691,6 +691,15 @@ pub(super) fn fetch(
     own: &OwnRows,
     reading: Reading,
 ) -> Result<Vec<PartResult>, SqlError> {
+    if let (Some(pin), Relation::Table(table)) = (&own.as_of, &select.tables[0])
+        && own.catalog(db).is_later(table, pin.time())
+    {
+        let message = format!(
+            "the table \"{}\" was made or emptied after the transaction began to read",
+            table.name
+        );
+        return Err(SqlError::new(code::SERIALIZATION, message).hint("Run the transaction again."));
+    }
     let table = match &select.tables[0] {
         Relation::Table(_) if select.must_run_here(db) => {
             return fetch_for_names(db, select, needed, lookup, memory, own, reading);

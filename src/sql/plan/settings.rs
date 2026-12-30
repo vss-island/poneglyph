@@ -168,7 +168,7 @@ fn plan_constraints(values: &[Ast]) -> Result<Plan, SqlError> {
 
 /// The setting with the isolation level of the transaction, and the one with that of transactions that say nothing.
 pub(crate) const ISOLATION: &str = "transaction_isolation";
-const FIRST_ISOLATION: &str = "default_transaction_isolation";
+pub(crate) const FIRST_ISOLATION: &str = "default_transaction_isolation";
 
 /// What `BEGIN` or `SET TRANSACTION` says about a transaction.
 #[derive(Clone, Debug, Default, PartialEq)]

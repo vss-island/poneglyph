@@ -45,6 +45,13 @@ impl Pin {
         self.0
     }
 
+    /// How many transactions read as of this time.
+    #[cfg(test)]
+    pub fn count(at: Time) -> usize {
+        let pins = PINS.lock().unwrap_or_else(PoisonError::into_inner);
+        pins.get(&at).copied().unwrap_or_default()
+    }
+
     fn change(change: impl FnOnce(&mut BTreeMap<Time, usize>)) {
         let mut pins = PINS.lock().unwrap_or_else(PoisonError::into_inner);
         change(&mut pins);
@@ -75,6 +82,8 @@ pub(crate) struct OldRows {
     forgotten: Time,
     size: usize,
     max_size: usize,
+    /// How many times as much it can be while somebody needs them.
+    pinned: usize,
 }
 
 /// A key in the order in which the store has the rows: by table, then by the bytes.
@@ -101,6 +110,7 @@ impl OldRows {
             forgotten,
             size: 0,
             max_size,
+            pinned: *PINNED,
         }
     }
 
@@ -123,7 +133,7 @@ impl OldRows {
         let pinned = FIRST_PIN.load(Ordering::Relaxed);
         let first = self.changes.first_key_value();
         match first.is_some_and(|((at, _), _)| at.get() > pinned) {
-            true => self.max_size * *PINNED,
+            true => self.max_size * self.pinned,
             false => self.max_size,
         }
     }
@@ -327,6 +337,8 @@ mod tests {
     #[test]
     fn the_oldest_changes_go_first() {
         let mut old = OldRows::new(1_000, t(0));
+        // It depends on the memory of the machine.
+        old.pinned = 4;
         for at in 2..100 {
             old.add(&key(1, 1), row(at - 1), t(at));
         }

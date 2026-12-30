@@ -564,7 +564,9 @@ async fn audit(servers: Arc<Servers>, seed: u64, end: Arc<End>) {
         if answers % 2 == 0
             && let Err(e) = look_twice(&client).await
         {
-            assert!(is_outage(&e), "{e:?}");
+            // A shard that has moved to another copy, or was started again, doesn't have the old rows any more.
+            let is_forgotten = e.code() == Some(&SqlState::T_R_SERIALIZATION_FAILURE);
+            assert!(is_outage(&e) || is_forgotten, "{e:?}");
         }
         for result in [&balance, &wrong, &count, &purses] {
             if let Err(e) = result {

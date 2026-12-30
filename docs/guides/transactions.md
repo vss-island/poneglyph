@@ -141,7 +141,8 @@ COMMIT;
   [so much of that](../sql/limits.md#long-reads). So a transaction that reads for a long time while others write a lot can fail with 40001, and the message
   `too much has changed since the transaction began to read`.
 
-`SET default_transaction_isolation = 'repeatable read'` does this for all transactions of a connection. `SERIALIZABLE` isn't supported.
+`SET default_transaction_isolation = 'repeatable read'` does this for all later transactions of a connection. A statement without
+`BEGIN` that meets the changes of others then runs again by itself, where Postgres would fail with 40001. `SERIALIZABLE` isn't supported.
 
 ## Savepoints
 

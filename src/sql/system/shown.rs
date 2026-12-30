@@ -105,6 +105,39 @@ fn alias(name: &str) -> ast::TableAlias {
     }
 }
 
+/// Takes the schema away from `public.t` in `public.t.a` and `public.t.*`. It means the same without, and a table that gets
+/// an alias has no schema any more.
+fn without_schema(name: &ObjectName) -> Option<ObjectName> {
+    let [schema, table] = &name.0[..] else {
+        return None;
+    };
+    (name_of(schema.as_ident()?) == "public").then(|| ObjectName(vec![table.clone()]))
+}
+
+/// Does the same for what the queries in this select themselves.
+fn shorten_wildcards(body: &mut SetExpr) {
+    match body {
+        SetExpr::Select(select) => {
+            for item in &mut select.projection {
+                if let SelectItem::QualifiedWildcard(
+                    ast::SelectItemQualifiedWildcardKind::ObjectName(name),
+                    _,
+                ) = item
+                    && let Some(shorter) = without_schema(name)
+                {
+                    *name = shorter;
+                }
+            }
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            shorten_wildcards(left);
+            shorten_wildcards(right);
+        }
+        // The visitor comes to a query in parentheses by itself.
+        _ => {}
+    }
+}
+
 /// `(SELECT new AS old, … FROM …) AS …`, for a table whose columns have other names now, or more of them.
 fn with_old_names(table: TableFactor, read: &Read, now: &[(usize, &str)]) -> Option<TableFactor> {
     let mut query = blank_query("SELECT 1 FROM t");
@@ -135,6 +168,7 @@ impl VisitorMut for Shown<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        shorten_wildcards(&mut query.body);
         let mut with = query.with.take();
         let mut names = Vec::new();
         if let Some(with) = &mut with {
@@ -216,6 +250,16 @@ impl VisitorMut for Shown<'_> {
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
         match expr {
             Expr::Cast { data_type, .. } => self.show_type(data_type),
+            Expr::CompoundIdentifier(parts)
+                if parts.len() > 2 && self.view.is_some() && name_of(&parts[0]) == "public" =>
+            {
+                parts.remove(0);
+            }
+            Expr::QualifiedWildcard(name, _) if self.view.is_some() => {
+                if let Some(shorter) = without_schema(name) {
+                    *name = shorter;
+                }
+            }
             Expr::TypedString(typed) => self.show_type(&mut typed.data_type),
             _ => {}
         }

@@ -1714,6 +1714,7 @@ impl Catalog {
         new.first_new = self.first_new.or(Some(number));
         new.edition.view = view;
         new.system = OnceLock::new();
+        new.system_with_schemas = OnceLock::new();
         Ok(new)
     }
 
@@ -1881,6 +1882,13 @@ impl Catalog {
 
     pub fn all_tables(&self) -> impl Iterator<Item = &Arc<Table>> {
         self.tables.values()
+    }
+
+    /// Whether a table was made after this time. Then the shards don't have its rows as of that time, not even if they were
+    /// in one with the same name before a `TRUNCATE`.
+    pub fn is_later(&self, table: &Table, at: Time) -> bool {
+        let entry = self.list.get(table.number.get() as usize);
+        !table.is_new && entry.is_some_and(|entry| entry.posted_at > at)
     }
 
     /// What the system tables show.

@@ -1,14 +1,17 @@
 //! `SET`, `SET LOCAL` and `RESET`. Like in Postgres, a rollback undoes them.
 
-use super::{Open, Session};
+use std::time::Instant;
+
 use tokio::task::block_in_place;
 
+use super::{Open, Outcome, Session, can_try_again};
 use crate::numbers::Time;
 use crate::old_rows::Pin;
 use crate::sql::error::{SqlError, code};
-use crate::sql::plan::{ISOLATION, Modes, Plan, SetChange};
+use crate::sql::plan::{FIRST_ISOLATION, ISOLATION, Modes, Plan, SetChange};
 use crate::sql::read_error;
 use crate::sql::settings::{Settings, checked, late_isolation};
+use crate::sql::value::Value;
 
 /// The settings of a transaction that has changed some.
 #[derive(Clone, Debug)]
@@ -61,15 +64,33 @@ impl Session {
     }
 
     pub(super) fn set(&mut self, set: &SetChange, is_local: bool) -> Result<(), SqlError> {
+        if matches!(set, SetChange::Back(name) if name == ISOLATION) {
+            let message = format!("parameter \"{ISOLATION}\" cannot be reset");
+            return Err(SqlError::new(code::UNSUPPORTED, message));
+        }
         let is_isolation = matches!(set, SetChange::One(name, _) if name == ISOLATION);
-        if is_isolation && let Some(open) = &self.transaction {
-            let before = self.settings().get(ISOLATION).map(str::to_string);
-            if open.has_begun
-                && let SetChange::One(_, value) = set
-                && before != *value
-            {
+        if let SetChange::One(_, value) = set
+            && is_isolation
+            && let Some(open) = &self.transaction
+            && self.settings().get(ISOLATION) != value.as_deref()
+        {
+            if open.has_begun {
                 return Err(late_isolation());
             }
+            if open.has_savepoints() {
+                let message =
+                    "SET TRANSACTION ISOLATION LEVEL must not be called in a subtransaction";
+                return Err(SqlError::new(code::ACTIVE_TRANSACTION, message));
+            }
+        }
+        // The first level of all transactions says nothing about one that is there already.
+        let is_about_others = match set {
+            SetChange::One(name, _) | SetChange::Back(name) => name == FIRST_ISOLATION,
+            SetChange::All => true,
+        };
+        if is_about_others && self.transaction.is_some() {
+            let level = self.settings().get(ISOLATION).map(str::to_string);
+            self.change_settings(|now| now.set(ISOLATION, level.as_deref()), true)?;
         }
         // It is only that of this transaction, whatever the statement is called.
         let is_local = is_local || is_isolation;
@@ -93,6 +114,34 @@ impl Session {
         }
     }
 
+    /// Runs a statement without `BEGIN` that changes rows, with `REPEATABLE READ`. So what it reads is all of one time, and
+    /// nobody else has changed a row of its own since then. If somebody has, it runs again.
+    pub(super) async fn change_as_of_one_time(
+        &mut self,
+        plan: &Plan,
+        params: &[Value],
+    ) -> Result<Outcome, SqlError> {
+        let started = Instant::now();
+        loop {
+            self.transaction = Some(Open::new(true, &self.numbers));
+            let result = match self.begin_to_read(plan) {
+                Ok(()) => Box::pin(self.run_plan(plan, params)).await,
+                Err(e) => Err(e),
+            };
+            let result = match result {
+                Ok(outcome) => self.commit().await.map(|_| outcome),
+                Err(e) => Err(e),
+            };
+            match result {
+                Err(e) if can_try_again(&e, started) => {}
+                result => {
+                    self.transaction = None;
+                    return result;
+                }
+            }
+        }
+    }
+
     /// With `REPEATABLE READ`, the first statement decides what the whole transaction sees.
     pub(super) fn begin_to_read(&mut self, plan: &Plan) -> Result<(), SqlError> {
         let is_repeatable = self.settings().is_repeatable();
@@ -103,7 +152,9 @@ impl Session {
             return Ok(());
         }
         if is_repeatable {
-            let now = block_in_place(|| self.db.ledger.snapshot()).map_err(read_error)?;
+            let db = &self.db;
+            let now = block_in_place(|| db.ledger.lasting_snapshot(db.has_other_nodes));
+            let now = now.map_err(read_error)?;
             open.own.as_of = Some(Pin::new(now).into());
         }
         open.has_begun = true;

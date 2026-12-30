@@ -21,7 +21,7 @@ use crate::journal::Journal;
 use crate::log::{FILE_HEADER_LEN, Log, LogIdentity, RESERVE};
 use crate::numbers::{Epoch, ShardCount, Time};
 use crate::pace::Pace;
-use crate::question::{Ask, HoldsHaveEnded, ReadFailure, Tables};
+use crate::question::{Ask, EndsBefore, HoldsHaveEnded, ReadFailure, Tables};
 use crate::record::{Copies, TABLES_SHARD};
 use crate::replica::{Files, Members, OpenDirectory, Remedy, Replica, Settings, Vote, VoteFile};
 use crate::shard::{Scope, Shard, recover_all};
@@ -485,6 +485,19 @@ impl Ledger {
     /// confirmed until now.
     pub(crate) fn snapshot(&self) -> Result<Time, Error> {
         self.latest_clock(self.shard_count().shards(), None)
+    }
+
+    /// Like [`Self::snapshot`], for several reads one after the other. Whatever is sent to any shard after this has a later
+    /// time, also if its clock is behind that of another one.
+    pub(crate) fn lasting_snapshot(&self, has_other_nodes: bool) -> Result<Time, Error> {
+        let at = self.snapshot()?;
+        self.saw(at);
+        // Other nodes don't know of it.
+        if has_other_nodes {
+            let shards = self.shard_count().shards();
+            self.ask_each(shards.map(|shard| (shard, EndsBefore(at))))?;
+        }
+        Ok(at)
     }
 
     /// Like [`Self::snapshot`], but fails if a shard doesn't answer by `deadline`.

@@ -978,7 +978,14 @@ impl Session {
             let result = match newer {
                 Ok(newer) => {
                     let plan = newer.as_deref().unwrap_or(plan);
+                    let changes_rows = matches!(
+                        plan,
+                        Plan::Insert(_) | Plan::Change(_) | Plan::WithChanges(_)
+                    );
                     match self.begin_to_read(plan) {
+                        Ok(()) if alone && changes_rows && self.settings().is_repeatable() => {
+                            self.change_as_of_one_time(plan, params).await
+                        }
                         Ok(()) => self.run_plan(plan, params).await,
                         Err(e) => Err(e),
                     }
@@ -1102,8 +1109,8 @@ impl Session {
         let failed = self.status() == Status::Failed;
         let is_read_only = self.transaction.as_ref().is_some_and(|open| open.read_only);
         self.numbers.set_read_only(is_read_only);
-        let as_of = self.transaction.as_ref().and_then(|t| t.own.as_of.clone());
-        self.numbers.set_as_of(as_of);
+        let as_of = self.transaction.as_ref().and_then(|t| t.own.as_of.as_ref());
+        self.numbers.set_as_of(as_of.map(|pin| pin.time()));
         match plan {
             Plan::Begin(modes) => {
                 // Like Postgres, BEGIN in a transaction does nothing.
