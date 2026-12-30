@@ -72,6 +72,44 @@ impl Generator {
         self.pick(&LITERALS)
     }
 
+    /// A change or a search in the tables of [`going_back_to_a_savepoint_undoes_everything`].
+    fn change_of_related_rows(&mut self) -> String {
+        let mut number = || self.below(6);
+        let (id, a, b, n) = (number(), number(), number(), number());
+        let table = ["g", "p", "c"][number() as usize % 3];
+        match number() * 6 + number() {
+            0..3 => format!("INSERT INTO g VALUES ({id}, {n})"),
+            3..6 => format!("INSERT INTO p VALUES ({id}, {a}, {n})"),
+            6..9 => format!("INSERT INTO c VALUES ({id}, {a}, {b}, {n})"),
+            9 => format!("INSERT INTO p VALUES ({id}, {a}, {n}) ON CONFLICT DO NOTHING"),
+            10 => format!("INSERT INTO c VALUES ({id}, {a}, {b}, {n}) ON CONFLICT (id) DO NOTHING"),
+            11..14 => format!(
+                "INSERT INTO p VALUES ({id}, {a}, {n}) ON CONFLICT (id) DO UPDATE SET n = p.n + 1"
+            ),
+            14 => format!(
+                "INSERT INTO p VALUES ({id}, {a}, {n}) ON CONFLICT (u) DO UPDATE SET n = p.n + 20"
+            ),
+            15..18 => format!("UPDATE {table} SET n = n + {n} WHERE id = {id}"),
+            18 => format!("UPDATE {table} SET n = n + {n}"),
+            19..21 => format!("UPDATE p SET u = {a} WHERE id = {id}"),
+            21 => format!("UPDATE c SET p = {a}, g = {b} WHERE id = {id}"),
+            22 => format!("UPDATE {table} SET id = {a} WHERE id = {id}"),
+            23..28 => format!("DELETE FROM {table} WHERE id = {id}"),
+            28 => format!("SELECT n FROM {table} WHERE id = {id}"),
+            29 => format!("SELECT n FROM {table} WHERE id = {id} FOR UPDATE"),
+            30 => format!("UPDATE {table} SET n = {n} WHERE id = {id} RETURNING *"),
+            31 => "SET CONSTRAINTS ALL IMMEDIATE".into(),
+            32 => "SET CONSTRAINTS ALL DEFERRED".into(),
+            33 => format!(
+                "WITH d AS (DELETE FROM c WHERE id = {id} RETURNING n) INSERT INTO g SELECT {a}, n FROM d"
+            ),
+            34 => {
+                format!("CREATE TABLE new{id} (id int PRIMARY KEY); INSERT INTO new{id} VALUES (1)")
+            }
+            _ => "SELECT count(*) FROM c JOIN p ON c.p = p.id".into(),
+        }
+    }
+
     /// Most of these are nonsense, because the types are left to luck. The errors have to be the same too.
     fn expression(&mut self, depth: usize) -> String {
         if depth == 0 || self.below(4) == 0 {
@@ -489,4 +527,105 @@ impl Generator {
             ),
         }
     }
+}
+
+/// Going back to a savepoint must leave everything as if nothing had happened since. [`Open::state`] compares what the
+/// transaction knows, and this what comes of it.
+#[test]
+fn going_back_to_a_savepoint_undoes_everything() {
+    let number = |name| std::env::var(name).map_or(0, |n| n.parse::<u64>().unwrap());
+    let scale = number("PONEGLYPH_TEST_SCALE").max(1);
+    let first = number("PONEGLYPH_TEST_SEED");
+    let (mut back, mut committed, mut failed) = (0, 0, 0);
+    // The second one never sees what the first one undoes.
+    let mut clients = [Client::new(), Client::new()];
+    for client in &mut clients {
+        client.ok("CREATE TABLE g (id int PRIMARY KEY, n int)");
+        client.ok("CREATE TABLE p (id int PRIMARY KEY, u int UNIQUE, n int CHECK (n < 50))");
+        client.ok(
+            "CREATE TABLE c (id int PRIMARY KEY, p int REFERENCES p ON DELETE CASCADE, \
+             g int REFERENCES g DEFERRABLE INITIALLY DEFERRED, n int)",
+        );
+    }
+    for seed in first..first + 300 * scale {
+        let mut random = Generator(Rng(seed));
+        for client in &mut clients {
+            for id in 0..6 {
+                client.ok(&format!("DROP TABLE IF EXISTS new{id}"));
+            }
+            client.ok("DELETE FROM c; DELETE FROM p; DELETE FROM g");
+            client.ok("INSERT INTO g VALUES (1, 1), (2, 2), (3, 3)");
+            client.ok("INSERT INTO p VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3)");
+            client.ok("INSERT INTO c VALUES (1, 1, 1, 1), (2, 2, 2, 2)");
+        }
+        let [first, second] = &mut clients;
+        // What still counts, with the savepoints. If there is one, each statement checks more.
+        let mut kept = vec!["BEGIN".to_string()];
+        for _ in 0..random.below(4) {
+            kept.push(random.change_of_related_rows());
+        }
+        kept.push("SAVEPOINT s0".into());
+        if kept.iter().any(|sql| first.run(sql).is_err()) {
+            first.ok("ROLLBACK");
+            continue;
+        }
+        let mut savepoints = vec![kept.len()];
+        for _ in 0..4 + random.below(16) {
+            let last = savepoints.len() - 1;
+            match random.below(8) {
+                0 => {
+                    let sql = format!("SAVEPOINT s{}", savepoints.len());
+                    first.ok(&sql);
+                    kept.push(sql);
+                    savepoints.push(kept.len());
+                }
+                1 if last > 0 => {
+                    let to = 1 + random.below(last as u64) as usize;
+                    let sql = format!("RELEASE s{to}");
+                    first.ok(&sql);
+                    kept.push(sql);
+                    savepoints.truncate(to);
+                }
+                2 | 3 => {
+                    let to = random.below(savepoints.len() as u64) as usize;
+                    first.ok(&format!("ROLLBACK TO s{to}"));
+                    savepoints.truncate(to + 1);
+                    kept.truncate(savepoints[to]);
+                    back += 1;
+                }
+                _ => {
+                    let sql = random.change_of_related_rows();
+                    if first.run(&sql).is_ok() {
+                        kept.push(sql);
+                    } else {
+                        first.ok(&format!("ROLLBACK TO s{last}"));
+                        kept.truncate(savepoints[last]);
+                        failed += 1;
+                    }
+                }
+            }
+        }
+        for sql in &kept {
+            second.ok(sql);
+        }
+        for table in ["g", "p", "c"] {
+            let rows = format!("SELECT * FROM {table} ORDER BY id");
+            assert_eq!(first.run(&rows), second.run(&rows), "seed {seed}: {kept:?}");
+        }
+        let results = [first.run("COMMIT"), second.run("COMMIT")];
+        assert_eq!(results[0], results[1], "seed {seed}: {kept:?}");
+        committed += u64::from(results[0].is_ok());
+        for table in ["g", "p", "c"] {
+            let rows = format!("SELECT * FROM {table} ORDER BY id");
+            assert_eq!(first.ok(&rows), second.ok(&rows), "seed {seed}: {kept:?}");
+        }
+        first.run("ROLLBACK").unwrap();
+        second.run("ROLLBACK").unwrap();
+    }
+    let counts = (back, committed, failed);
+    println!("{counts:?}");
+    assert!(
+        back > 300 * scale && committed > 100 * scale && failed > 100 * scale,
+        "{counts:?}"
+    );
 }

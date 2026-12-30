@@ -65,7 +65,7 @@ Others change the same rows at the same time, and your transactions have seen th
 | Payments to one account | Its row has a column such as `updated_at`, or its balance is in an index | [Keep busy rows cheap](../guides/design-tables.md#keep-busy-rows-cheap) |
 | Payments, while a report runs | Large queries take turns with transactions | Run them less often, or keep [totals](../guides/ledger-recipes.md#keep-daily-totals) |
 | A `DELETE` | It reads the tables that refer to this one | An index that begins with the foreign key |
-| A long transaction with savepoints | Each one makes a list of all rows so far | `RELEASE` them, or `COMMIT` now and then |
+| A transaction with savepoints | Each `INSERT` and `UPDATE` looks at once whether it goes with what is there | `RELEASE` them, or use `ON CONFLICT` |
 | A single client | Each `COMMIT` waits for the disk | Several payments in one transaction, or several clients |
 
 ## A statement is refused

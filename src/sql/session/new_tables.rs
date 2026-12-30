@@ -90,13 +90,14 @@ impl Open {
         let index = self.write_that_makes(place);
         // With IF NOT EXISTS, it could turn out that somebody else has made one with this name.
         self.writes.must_be_new.insert(index);
-        self.sources[index] = match &self.sources[index] {
+        let source = match &self.sources[index] {
             _ if definition.is_empty() => Source::Tables,
             Source::Table(_) => Source::Table(name.to_string()),
             Source::Sequence(_) => Source::Sequence(name.to_string()),
             Source::User(_) => Source::User(user::name_in(&name).into()),
             _ => Source::Index(name.to_string()),
         };
+        self.sources.set(index, source);
         let mut needed = Vec::new();
         if let Some(table) = catalog.table(&name) {
             let others = table.references.iter();
@@ -105,12 +106,12 @@ impl Open {
             let others = others.filter(|t| !t.is_new && !pending.redefined.contains_key(&t.number));
             needed.extend(others.map(|other| (other.number, other.version)));
         }
-        let Write::CreateTable {
+        let Some(Write::CreateTable {
             name: old_name,
             definition: old_definition,
             needs,
             ..
-        } = &mut self.writes.writes[index]
+        }) = self.writes.writes.get_mut(index)
         else {
             unreachable!("it makes a table");
         };
@@ -132,7 +133,7 @@ impl Open {
             let Some((entry, _)) = index.unique_entry(table, &row) else {
                 continue;
             };
-            let holders = self.holders.entry(entry).or_default();
+            let holders = self.holders.entry(entry);
             holders.insert(key.clone());
             if holders.len() > 1 {
                 let constraint = Constraint::Unique {
@@ -158,7 +159,7 @@ impl Open {
         let mut is_gone = vec![false; self.writes.len()];
         // Many rows have the same definition.
         let mut last: Option<(Arc<Table>, Arc<Table>)> = None;
-        for (source, is_gone) in self.sources.iter_mut().zip(&mut is_gone) {
+        for (source, is_gone) in self.sources.for_good().iter_mut().zip(&mut is_gone) {
             if let Source::Row(table, _) = source
                 && table.is_new
             {
@@ -211,7 +212,7 @@ impl Open {
             return relied_on;
         }
         let mut place = 0;
-        for (index, write) in self.writes.writes.iter_mut().enumerate() {
+        for (index, write) in self.writes.writes.for_good().iter_mut().enumerate() {
             if let Write::CreateTable { number, .. } = write {
                 *number = catalog.new_number(place);
                 place += 1;
@@ -227,9 +228,9 @@ impl Open {
 
     /// Leaves out some writes. What the transaction knows of its own rows is wrong afterwards.
     fn retain_writes(&mut self, is_kept: impl Fn(usize, &Write) -> bool) {
-        let writes = std::mem::take(&mut self.writes.writes);
-        let sources = std::mem::take(&mut self.sources);
-        let must_be_new = std::mem::take(&mut self.writes.must_be_new);
+        let writes = std::mem::take(self.writes.writes.for_good());
+        let sources = std::mem::take(self.sources.for_good());
+        let must_be_new = std::mem::take(self.writes.must_be_new.for_good());
         for (index, (write, source)) in writes.into_iter().zip(sources).enumerate() {
             if is_kept(index, &write) {
                 if must_be_new.contains(&index) {

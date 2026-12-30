@@ -24,6 +24,7 @@ use super::expr::Expr;
 use super::plan::{Change, MAX_CHANGED, Subquery};
 use super::select::{self, subquery::Answers};
 use super::sequence::Numbers;
+use super::undo::Undo;
 use super::value::Value;
 use super::{Database, ledger_error};
 use crate::numbers::{RowPlace, Time};
@@ -390,7 +391,7 @@ fn length(value: &Value) -> usize {
 /// The rows of ordinary tables that a transaction has written and not committed yet.
 #[derive(Default)]
 pub(crate) struct OwnRows {
-    rows: BTreeMap<RowKey, OwnRow>,
+    rows: Undo<BTreeMap<RowKey, OwnRow>>,
     /// What it changes about the tables at the commit, and the tables as they are after that.
     changed: Option<(Pending, Arc<Catalog>)>,
     /// The open rows that the current statement has looked at.
@@ -405,17 +406,28 @@ pub(crate) struct OwnRows {
     bytes: usize,
 }
 
+/// How [`OwnRows`] were at a savepoint.
+pub(crate) struct OwnMark {
+    rows: usize,
+    changed: Option<(Pending, Arc<Catalog>)>,
+    looked_at: Vec<RowKey>,
+    kept: Vec<RowKey>,
+    work: usize,
+    bytes: usize,
+}
+
+fn copy_of(rows: &Mutex<Vec<RowKey>>) -> Vec<RowKey> {
+    let rows = rows.lock().unwrap_or_else(PoisonError::into_inner);
+    rows.clone()
+}
+
 impl Clone for OwnRows {
     fn clone(&self) -> Self {
-        let list = |rows: &Mutex<Vec<RowKey>>| {
-            let rows = rows.lock().unwrap_or_else(PoisonError::into_inner);
-            Mutex::new(rows.clone())
-        };
         Self {
             rows: self.rows.clone(),
             changed: self.changed.clone(),
-            looked_at: list(&self.looked_at),
-            kept: list(&self.kept),
+            looked_at: Mutex::new(copy_of(&self.looked_at)),
+            kept: Mutex::new(copy_of(&self.kept)),
             numbers: self.numbers.clone(),
             work: self.work,
             bytes: self.bytes,
@@ -442,7 +454,7 @@ impl Version {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct OwnRow {
     /// The place of its write in the transaction.
     pub write: usize,
@@ -466,6 +478,51 @@ impl OwnRows {
 
     pub fn len(&self) -> usize {
         self.rows.len()
+    }
+
+    /// Remembers how everything is now, for [`Self::go_back`].
+    pub fn mark(&mut self) -> OwnMark {
+        OwnMark {
+            rows: self.rows.mark(),
+            changed: self.changed.clone(),
+            looked_at: copy_of(&self.looked_at),
+            kept: copy_of(&self.kept),
+            work: self.work,
+            bytes: self.bytes,
+        }
+    }
+
+    pub fn go_back(&mut self, mark: &OwnMark) {
+        self.rows.go_back(mark.rows);
+        self.changed = mark.changed.clone();
+        self.looked_at = Mutex::new(mark.looked_at.clone());
+        self.kept = Mutex::new(mark.kept.clone());
+        self.work = mark.work;
+        self.bytes = mark.bytes;
+    }
+
+    /// Forgets all marks.
+    pub fn forget_marks(&mut self) {
+        self.rows.forget();
+    }
+
+    /// How many changes it keeps because of the marks.
+    pub fn noted(&self) -> usize {
+        self.rows.noted()
+    }
+
+    /// The rows that had an [`OwnRow::open`] at a mark and don't have it now.
+    pub fn closed_since(&self, mark: &OwnMark) -> HashSet<RowKey> {
+        let mut seen = HashSet::new();
+        // The first change of a row says how it was at the mark.
+        let changes = self.rows.since(mark.rows).iter();
+        let closed = changes.filter(|(key, old)| {
+            let is_open = |row: &OwnRow| row.open.is_some();
+            seen.insert(key)
+                && old.as_ref().is_some_and(is_open)
+                && !self.rows.get(key).is_some_and(is_open)
+        });
+        closed.map(|(key, _)| key.clone()).collect()
     }
 
     /// All tables as the transaction sees them.
@@ -521,10 +578,21 @@ impl OwnRows {
         self.rows.get(key)
     }
 
-    /// The rows with an [`OwnRow::open`].
-    pub fn open_rows(&self) -> impl Iterator<Item = &RowKey> {
-        let open = self.rows.iter().filter(|(_, row)| row.open.is_some());
-        open.map(|(key, _)| key)
+    #[cfg(test)]
+    pub fn first_key(&self) -> Option<&RowKey> {
+        self.rows.keys().next()
+    }
+
+    /// Everything that a savepoint brings back.
+    #[cfg(test)]
+    pub fn state(&self) -> String {
+        let lists = (copy_of(&self.looked_at), copy_of(&self.kept));
+        let changed = self.changed.as_ref();
+        let changed = changed.map(|(pending, all)| (pending, Arc::as_ptr(all)));
+        format!(
+            "{:?} {changed:?} {lists:?} {} {}",
+            *self.rows, self.work, self.bytes
+        )
     }
 
     /// About how much there is to read, or more.

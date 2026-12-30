@@ -40,7 +40,7 @@ impl Open {
     /// Changes the entries of all rows with new values for `UNIQUE` columns. Must be called before the commit.
     pub(super) fn keep_unique_values(&mut self, db: &Database) -> Result<(), SqlError> {
         let mut tables = BTreeMap::new();
-        for source in &self.sources {
+        for source in self.sources.iter() {
             if let Source::Row(table, _) = source
                 && table.uniques().next().is_some()
             {
@@ -68,7 +68,7 @@ impl Open {
         (index, unique): (&TableIndex, &Unique),
     ) -> Result<Entries, SqlError> {
         let mut entries = Entries::new();
-        for (write, source) in self.writes.writes.iter().zip(&self.sources) {
+        for (write, source) in self.writes.writes.iter().zip(self.sources.iter()) {
             let Source::Row(of, values) = source else {
                 continue;
             };
@@ -121,7 +121,7 @@ impl Open {
                 .map(|entry| (entry, false))
                 .chain(entry_keys(table, row.value.as_deref()).map(|entry| (entry, true)))
             {
-                let holders = self.holders.entry(entry).or_default();
+                let holders = self.holders.entry(entry);
                 if is_new {
                     holders.insert(key.clone());
                 } else {
@@ -480,7 +480,7 @@ impl Open {
             }
             // Only the commit knows which of its rows `ON CONFLICT DO NOTHING` inserts, but one of them will be there.
             if !wanted.is_empty() && self.written.contains(&other.number) {
-                for write in &self.writes.writes {
+                for write in self.writes.writes.iter() {
                     // It knows about its other rows, and those that it has deleted are missing.
                     if let Key::Row(key) = write.key()
                         && self.own.get(&key).is_none()

@@ -28,6 +28,7 @@ mod system;
 mod templates;
 #[cfg(test)]
 mod testing;
+mod undo;
 pub(crate) mod user;
 pub(crate) mod value;
 
