@@ -50,7 +50,7 @@ use self::end::End;
 use self::frames::Frames;
 pub(crate) use self::repair::{Files, Remedy, forget_log};
 pub(crate) use self::vote::{Members, Vote, VoteFile};
-use crate::log::{Chain, Log, LogIdentity, MAX_PAYLOAD};
+use crate::log::{Chain, Log, LogIdentity, USUAL_PAYLOAD};
 use crate::numbers::{Epoch, Time};
 use crate::pace::Pace;
 use crate::record::Copies;
@@ -73,6 +73,13 @@ const MAX_MISSING: u64 = 64;
 /// The context of a message with which a copy says that it doesn't have frames any more that it had
 /// confirmed. Raft has no such message.
 const LOST: &[u8] = b"lost";
+
+/// The context of a sign of life that may overtake everything else, and of the answer to it. Otherwise nobody would hear from
+/// a leader while a large transaction is on its way.
+///
+/// Raft also takes the answer to the usual ones as a sign that what was sent before them has arrived or is lost. So those
+/// keep their place, and an early one only says that the other copy is there.
+const EARLY: &[u8] = b"early";
 
 /// Opens the directory of the store again and again.
 pub(crate) type OpenDirectory = Arc<dyn Fn() -> io::Result<Box<dyn Directory>> + Send + Sync>;
@@ -153,6 +160,8 @@ pub(crate) struct Replica<S: Storage, T> {
     /// Messages about lost frames that have to be sent.
     lost: Vec<Message>,
     ticks: usize,
+    /// Whether there was a tick since the last [`Self::run`].
+    has_ticked: bool,
 }
 
 enum Role<T> {
@@ -213,6 +222,19 @@ impl Storage for Proposals {
     }
 }
 
+/// Whether a message to another copy should overtake those with frames. All of them may, but if others did, Raft would
+/// often think that something is lost and send it again.
+pub(crate) fn is_urgent(message: &Message) -> bool {
+    let kinds = [
+        MessageType::MsgRequestVote,
+        MessageType::MsgRequestVoteResponse,
+        MessageType::MsgRequestPreVote,
+        MessageType::MsgRequestPreVoteResponse,
+        MessageType::MsgAppendResponse,
+    ];
+    message.context == EARLY || kinds.contains(&message.get_msg_type())
+}
+
 fn list(nodes: &[u16]) -> String {
     let nodes: Vec<_> = nodes.iter().map(u16::to_string).collect();
     nodes.join(", ")
@@ -259,7 +281,7 @@ impl<S: Storage, T> Replica<S, T> {
             pre_vote: true,
             check_quorum: true,
             applied: confirmed,
-            max_size_per_msg: 4 * MAX_PAYLOAD as u64,
+            max_size_per_msg: 4 * USUAL_PAYLOAD as u64,
             max_inflight_msgs: MAX_ON_THE_WAY,
             disable_proposal_forwarding: true,
             ..Config::default()
@@ -283,6 +305,7 @@ impl<S: Storage, T> Replica<S, T> {
             copies,
             lost: Vec::new(),
             ticks: 0,
+            has_ticked: false,
         })
     }
 
@@ -293,6 +316,7 @@ impl<S: Storage, T> Replica<S, T> {
         }
         self.raft.tick();
         self.ticks += 1;
+        self.has_ticked = true;
         if self.ticks.is_multiple_of(HEARTBEAT) && self.raft.raft.leader_id == raft::INVALID_ID {
             self.ask_for_lost();
         }
@@ -351,6 +375,21 @@ impl<S: Storage, T> Replica<S, T> {
                 _ => self.give_back(&message),
             };
         }
+        let is_early = message.context == EARLY;
+        if is_early && message.get_msg_type() == MessageType::MsgHeartbeatResponse {
+            let raft = &mut self.raft.raft;
+            if raft.state == StateRole::Leader
+                && raft.term == message.term
+                && let Some(progress) = raft.mut_prs().get_mut(message.from)
+            {
+                progress.recent_active = true;
+                return Ok(());
+            }
+            // Raft looks at the term.
+            if raft.term >= message.term {
+                return Ok(());
+            }
+        }
         let last = self.raft.raft.raft_log.last_index();
         let is_from_leader = message.get_msg_type() == MessageType::MsgHeartbeat
             && message.term >= self.raft.raft.term;
@@ -390,7 +429,7 @@ impl<S: Storage, T> Replica<S, T> {
         // It may be too old, or from somebody who isn't a copy. Then there is nothing to do.
         let leader = message.from;
         let _ = self.raft.step(message);
-        if is_from_leader && self.raft.store().lost().is_some() {
+        if is_from_leader && !is_early && self.raft.store().lost().is_some() {
             let message = self.lost_message(leader);
             self.lost.push(message);
         }
@@ -460,7 +499,7 @@ impl<S: Storage, T> Replica<S, T> {
         if self.is_behind() || !is_known || from >= last {
             return Ok(());
         }
-        let size = Some(4 * MAX_PAYLOAD as u64);
+        let size = Some(4 * USUAL_PAYLOAD as u64);
         let mut answer = Message {
             from: self.settings.id,
             to: message.from,
@@ -714,6 +753,16 @@ impl<S: Storage, T> Replica<S, T> {
     /// copies.
     pub fn run(&mut self, mut send: impl FnMut(Message)) -> Result<Vec<Event<T>>, StorageError> {
         let mut events = Vec::new();
+        // Each read sends some too, but these don't have to be early as well.
+        let has_ticked = mem::take(&mut self.has_ticked);
+        let mut send = |message: Message| {
+            if has_ticked && message.get_msg_type() == MessageType::MsgHeartbeat {
+                let mut early = message.clone();
+                early.context = EARLY.into();
+                send(early);
+            }
+            send(message);
+        };
         self.lost.drain(..).for_each(&mut send);
         loop {
             if let Some(failure) = self.raft.store().take_failure() {

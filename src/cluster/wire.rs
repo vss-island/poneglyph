@@ -18,11 +18,18 @@ use crate::shard::{CommitResult, PeerMessage};
 use crate::types::{ShardId, Transaction};
 
 /// Must change with every change of the messages or of anything in them.
-const VERSION: u32 = 48;
+const VERSION: u32 = 49;
 const MAGIC: [u8; 8] = *b"PONENODE";
 
 /// The most bytes in one message. Only the result of a query can get near it.
 const MAX_LEN: usize = 256 << 20;
+
+/// A larger message is sent in parts of this size, so that urgent ones don't have to wait for all of it.
+pub(super) const PART: usize = 256 << 10;
+/// Added to the length of a part.
+const IS_PART: u32 = 1 << 31;
+/// Added to the length of the last part.
+const IS_LAST: u32 = 1 << 30;
 
 /// A node that sends nothing for this long is taken for dead. It sends a [`Frame::Ping`] every
 /// [`PING`], so this is not about slow answers.
@@ -85,6 +92,9 @@ pub(crate) enum Frame {
     /// From one copy of a shard to another, in the format of the library `raft`.
     Copy {
         shard: ShardId,
+        /// Whether it may overtake other messages.
+        #[serde(skip)]
+        is_urgent: bool,
         message: Vec<u8>,
     },
     Request {
@@ -219,26 +229,74 @@ pub(super) fn encode_frame(frame: &Frame, out: &mut Vec<u8>) -> io::Result<()> {
     }
 }
 
-/// Reads a message. Fails if nothing arrives for [`SILENCE`].
+/// Cuts what [`encode_frame`] has added for one message into parts, each with its length in front.
+pub(super) fn parts(encoded: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
+    let mut parts = encoded[4..].chunks(PART).peekable();
+    std::iter::from_fn(move || {
+        let part = parts.next()?;
+        let last = if parts.peek().is_none() { IS_LAST } else { 0 };
+        let len = part.len() as u32 | IS_PART | last;
+        Some((len.to_le_bytes(), part))
+    })
+}
+
+/// Reads a message that isn't in parts. Fails if nothing arrives for [`SILENCE`].
 pub(super) async fn read<T: DeserializeOwned>(
     input: &mut (impl AsyncRead + Unpin),
 ) -> io::Result<T> {
+    let mut bytes = Vec::new();
+    let len = read_len(input).await?;
+    read_bytes(input, len, &mut bytes).await?;
+    postcard::from_bytes(&bytes).map_err(invalid)
+}
+
+/// Reads the next message that is there as a whole, also if it was sent in parts. `large` has the parts that have arrived so
+/// far of one that isn't, and must be the same for each call.
+pub(super) async fn read_frame(
+    input: &mut (impl AsyncRead + Unpin),
+    large: &mut Vec<u8>,
+) -> io::Result<Frame> {
+    loop {
+        let len = read_len(input).await?;
+        if len & IS_PART == 0 {
+            let mut bytes = Vec::new();
+            read_bytes(input, len, &mut bytes).await?;
+            return postcard::from_bytes(&bytes).map_err(invalid);
+        }
+        read_bytes(input, len & !(IS_PART | IS_LAST), large).await?;
+        if len & IS_LAST != 0 {
+            let frame = postcard::from_bytes(large).map_err(invalid);
+            *large = Vec::new();
+            return frame;
+        }
+    }
+}
+
+async fn read_len(input: &mut (impl AsyncRead + Unpin)) -> io::Result<u32> {
     let mut len = [0; 4];
     timeout(SILENCE, input.read_exact(&mut len)).await??;
-    let len = u32::from_le_bytes(len) as usize;
-    if len > MAX_LEN {
+    Ok(u32::from_le_bytes(len))
+}
+
+/// Adds so many bytes to `bytes`, which can't have more than [`MAX_LEN`] then.
+async fn read_bytes(
+    input: &mut (impl AsyncRead + Unpin),
+    len: u32,
+    bytes: &mut Vec<u8>,
+) -> io::Result<()> {
+    let end = bytes.len() + len as usize;
+    if end > MAX_LEN {
         return Err(invalid("a message is too large"));
     }
     // Grows with what arrives.
-    let mut bytes = Vec::new();
-    let mut input = input.take(len as u64);
-    while bytes.len() < len {
-        bytes.reserve((len - bytes.len()).min(64 << 10));
-        if timeout(SILENCE, input.read_buf(&mut bytes)).await?? == 0 {
+    let mut input = input.take(len.into());
+    while bytes.len() < end {
+        bytes.reserve((end - bytes.len()).min(64 << 10));
+        if timeout(SILENCE, input.read_buf(bytes)).await?? == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
     }
-    postcard::from_bytes(&bytes).map_err(invalid)
+    Ok(())
 }
 
 /// Makes sure that both sides speak the same version, and exchanges a [`Hello`].

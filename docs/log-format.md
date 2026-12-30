@@ -33,7 +33,7 @@ has returned. The only exception are frames that are in [the journal](#the-journ
 | Offset | Size | Field |
 | --- | --- | --- |
 | 0 | 4 | `PGFR` |
-| 4 | 4 | Payload length, at most 1 MiB |
+| 4 | 4 | Payload length. At most 1 MiB, or 32 MiB if there is only one record |
 | 8 | 8 | Epoch, from 1. It never goes back within a log |
 | 16 | 8 | Position of the first record |
 | 24 | 4 | Number of records, at least 1 |
@@ -48,6 +48,9 @@ they could hide a complete frame in one and make recovery take it for real histo
 
 The epoch goes up by one whenever the shard moves to another node, so it says in which stay of the shard
 the frame was written. Older versions always wrote 1, and refuse a log with any other number.
+
+A payload of more than 1 MiB has one more byte after its record, which is 1. Older versions refuse a log that has such a frame. Without
+that byte they could take one that ends with many zeros for a torn one, and cut it off.
 
 An intact frame with an epoch of 0 or lower than in the frame before it, a count of 0, or bytes 34 and 35
 set is refused. So is a log with a higher epoch than the one that the node has the shard with.

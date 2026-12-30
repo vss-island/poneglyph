@@ -18,7 +18,7 @@ INSERT INTO accounts (id, name) VALUES (1, 'Alice'), (2, 'Bob') RETURNING *;
 ```
 
 `INSERT … SELECT` first runs the whole query, which doesn't see the new rows. The new rows have to fit into one transaction, and the query
-can't return more than 56,173 rows, also if `ON CONFLICT` would skip them. So copy a large table in parts. For many rows from a file or an
+can't return more than 500,000 rows, also if `ON CONFLICT` would skip them. So copy a large table in parts. For many rows from a file or an
 application, [`COPY`](../guides/load-data.md) is the fastest way.
 
 ## ON CONFLICT
@@ -62,7 +62,7 @@ DELETE FROM accounts WHERE id = 2;
 - **The new value is worked out twice,** when you send the statement and again at the `COMMIT`, with the row as it is then. So
   `balance = balance - 20` can't lose the change of another transaction. [Transactions and retries](../guides/transactions.md#conflicts-show-up-at-the-commit)
   explains it.
-- **A transaction can write 768 KiB,** which is several thousand rows. That counts the whole new row for an `UPDATE`, and the key for a `DELETE`.
+- **A transaction can write 24 MiB,** which is a few hundred thousand short rows. That counts the whole new row for an `UPDATE`, and the key for a `DELETE`.
   So change a big table in parts, such as `WHERE id BETWEEN 1 AND 10000`.
 
 ## Changes with other tables
@@ -108,7 +108,7 @@ SELECT * FROM totals;
 ```
 
 The table has no primary key, no indexes and no constraints, and it is there together with its rows or not at all. The rows can have up to
-768 KiB. For more, make the table with `WITH NO DATA`, and fill it in parts.
+24 MiB. For more, make the table with `WITH NO DATA`, and fill it in parts.
 
 ## Changes in WITH
 

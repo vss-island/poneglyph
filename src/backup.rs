@@ -35,7 +35,7 @@ use crate::ledger::{
     self, Ledger, MANIFEST_SHARD, log_path, memory_per_shard, open_shard, storage_error,
 };
 use crate::log::{
-    Chain, FILE_HEADER_LEN, Ignore, Log, LogIdentity, LogPosition, MAX_PAYLOAD, Replay,
+    Chain, FILE_HEADER_LEN, Ignore, Log, LogIdentity, LogPosition, Replay, USUAL_PAYLOAD,
 };
 use crate::numbers::{Lsn, ShardCount, Time};
 use crate::record::{Entry, LoggedWrite, Record, take};
@@ -660,7 +660,7 @@ impl Backup {
             {
                 checked += len;
                 // Few large frames instead of many small ones, because each needs a sync.
-                if kept.bytes >= MAX_PAYLOAD {
+                if kept.bytes >= USUAL_PAYLOAD {
                     log.append(&kept.entries)?;
                     kept.entries.clear();
                     kept.bytes = 0;

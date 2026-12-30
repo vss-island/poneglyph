@@ -2269,14 +2269,14 @@ async fn very_long_updates_work_too() {
     let many = format!("BEGIN; {}COMMIT", "UPDATE t SET b = b + 1; ".repeat(100));
     client.batch_execute(&many).await.unwrap();
     let long = "x".repeat(50_000);
-    let sql = format!("UPDATE t SET c = c || '{long}', b = b + 1 WHERE a < 8");
+    let sql = format!("UPDATE t SET c = c || '{long}', b = b + 1 WHERE a < 260");
     client.batch_execute(&sql).await.unwrap();
     // Too large only together with what is there.
-    let sql = format!("UPDATE t SET c = c || '{long}' WHERE a < 8");
+    let sql = format!("UPDATE t SET c = c || '{long}' WHERE a < 260");
     let (code, _) = failure(&client, &sql).await;
     assert_eq!(code, "54000");
     let sql = "SELECT b, length(c), count(*) FROM t GROUP BY b, length(c) ORDER BY b";
-    assert_eq!(text(&client, sql).await.unwrap(), "101|0|992 102|50000|8");
+    assert_eq!(text(&client, sql).await.unwrap(), "101|0|740 102|50000|260");
 }
 
 /// Clients move amounts between rows of an ordinary table, while others add all of them up.
@@ -2363,11 +2363,9 @@ async fn a_change_of_too_many_rows_stops_at_once() {
     let client = server.connect().await;
     let sql = "CREATE TABLE t (a int PRIMARY KEY, b int)";
     client.batch_execute(sql).await.unwrap();
-    for part in 0..6 {
-        let rows: Vec<_> = (0..10_000)
-            .map(|n| format!("({}, 1)", part * 10_000 + n))
-            .collect();
-        let sql = format!("INSERT INTO t VALUES {}", rows.join(", "));
+    for first in [0, 260_000] {
+        let last = first + 259_999;
+        let sql = format!("INSERT INTO t SELECT n, 1 FROM generate_series({first}, {last}) n");
         client.batch_execute(&sql).await.unwrap();
     }
     for sql in ["UPDATE t SET b = 2", "DELETE FROM t"] {
@@ -2378,9 +2376,9 @@ async fn a_change_of_too_many_rows_stops_at_once() {
         client.batch_execute("ROLLBACK").await.unwrap();
     }
     let sql = "UPDATE t SET b = 2 WHERE a % 10 = 0";
-    assert_eq!(client.execute(sql, &[]).await.unwrap(), 6_000);
+    assert_eq!(client.execute(sql, &[]).await.unwrap(), 52_000);
     let sql = "SELECT count(*), sum(b) FROM t";
-    assert_eq!(text(&client, sql).await.unwrap(), "60000|66000");
+    assert_eq!(text(&client, sql).await.unwrap(), "520000|572000");
 }
 
 /// Each of these queries reads so many rows that it pauses many times. In between, everything that it

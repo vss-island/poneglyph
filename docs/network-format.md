@@ -1,4 +1,4 @@
-# How the nodes of a cluster talk, version 48
+# How the nodes of a cluster talk, version 49
 
 This is between the nodes only. Clients use the protocol of Postgres.
 
@@ -103,13 +103,18 @@ From then on, each message is a length (4 bytes) and that many bytes in the form
 change to them, or to anything in them, needs a new version, and all nodes must run the same one. That
 goes for new records in the log too, because a node that takes a shard gets its log.
 
+A message with more than 256 KiB is sent in parts, so that others don't have to wait for all of it. Each part has its own length in
+front, with the highest bit set, and the last part has the second highest one set too. Pings and short messages between the copies of
+a shard can come between the parts, but never parts of another message.
+
 - **What runs where:** after a new connection, the first message except for pings lists the shards that run on the
   sender's node, with their epochs. If two nodes have the same shard, the higher epoch is right, and the
   other node stops its shard. Another message says that a shard has stopped.
 - **Between the copies of a shard:** messages of Raft, in the format of the library
   [raft](https://github.com/tikv/raft-rs), which is Protocol Buffers. The numbers of the copies are those of
   their nodes. An entry has one frame of the log. The messages get lost when the connection breaks, and Raft
-  sends again what is still needed. A rejection with the context `lost` says that a copy
+  sends again what is still needed. Votes and answers to new entries can overtake messages with entries. So can signs of life of a leader
+  with the context `early`, which it sends besides the usual ones, and the answers to them. They only say that the other copy is there. A rejection with the context `lost` says that a copy
   [has lost frames](log-format.md#repairing-a-copy). The leader of a shard is the one who says that the shard runs on its node,
   and the epoch is its term.
 - **Where the copies are:** each node says what it knows about that after a new connection, with the number of

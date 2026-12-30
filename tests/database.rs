@@ -218,19 +218,22 @@ fn a_transaction_can_be_large_but_not_too_large() {
     client
         .run("CREATE TABLE t (id uuid PRIMARY KEY, s text)")
         .unwrap();
-    let insert = |count: u64| {
-        let rows = (0..count).map(|n| format!("('{}', 'some text to fill it')", id(n as u16, n)));
+    let insert = |count: u64, text: &str| {
+        let rows = (0..count).map(|n| format!("('{}', '{text}')", id(n as u16, n)));
         let statements = rows.collect::<Vec<_>>();
         let statements = statements.chunks(1_000);
         let statements = statements.map(|rows| format!("INSERT INTO t VALUES {}", rows.join(",")));
         statements.collect::<Vec<_>>().join(";")
     };
-    assert_eq!(code(client.run(&insert(20_000))), "54000");
+    assert_eq!(
+        code(client.run(&insert(20_000, &"text ".repeat(300)))),
+        "54000"
+    );
     assert_eq!(client.run("SELECT * FROM t").unwrap().count, 0);
-    client.run(&insert(10_000)).unwrap();
+    client.run(&insert(50_000, "some text to fill it")).unwrap();
     drop((client, database));
     let mut client = open(dir.path()).connect().unwrap();
-    assert_eq!(client.run("SELECT * FROM t").unwrap().count, 10_000);
+    assert_eq!(client.run("SELECT * FROM t").unwrap().count, 50_000);
 }
 
 #[test]

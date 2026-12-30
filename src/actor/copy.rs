@@ -11,7 +11,7 @@ use raft::prelude::Message;
 use super::*;
 use crate::cluster::wire::Changed;
 use crate::ledger::CopyFailure;
-use crate::replica::{Event, Replica};
+use crate::replica::{Event, Replica, is_urgent};
 
 /// How often a copy notices that time goes on. A leader that is lost gets replaced after 10 to 20 of
 /// these, and a bit more for the election.
@@ -21,8 +21,11 @@ impl Places {
     /// Sends a message to another copy of a shard. It gets lost if the node is away.
     fn send_to_copy(&self, shard: ShardId, message: &Message) {
         if let Some(link) = u16::try_from(message.to).ok().and_then(|n| self.link(n)) {
-            let message = message.encode_to_vec();
-            link.send(Frame::Copy { shard, message });
+            link.send(Frame::Copy {
+                shard,
+                is_urgent: is_urgent(message),
+                message: message.encode_to_vec(),
+            });
         }
     }
 

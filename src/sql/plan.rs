@@ -426,9 +426,14 @@ pub(crate) struct NewUnique {
     pub columns: Vec<usize>,
 }
 
-/// More rows than a transaction has room for if it changes or deletes them. Each one takes at least 13
-/// bytes and its key, see `Write::encoded_len`.
-pub(crate) const MAX_CHANGED: usize = MAX_TRANSACTION / 14;
+/// The most rows that a statement can find to change, delete or insert, because all of them are in memory. If it is small
+/// (in tests), it is more than a transaction has room for: each takes at least 13 bytes and its key, see
+/// `Write::encoded_len`.
+pub(crate) const MAX_CHANGED: usize = if cfg!(test) {
+    MAX_TRANSACTION / 14
+} else {
+    500_000
+};
 
 /// An UPDATE or DELETE.
 #[derive(Clone, Debug)]
