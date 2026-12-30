@@ -849,6 +849,58 @@ SELECT length(CAST('\x00' AS bytea))
 query error (42883)
 SELECT abs(CAST('\x00' AS bytea))
 
+query ?
+SELECT coalesce(CAST('-00:00:00.000001' AS interval)), coalesce(CAST(NULL AS interval), CAST('-00:00:00.000001' AS interval)), coalesce(CAST(NULL AS interval), CAST(NULL AS interval))
+----
+-00:00:00.000001 -00:00:00.000001 NULL
+
+query ?
+SELECT coalesce(CAST('-00:00:00.000001' AS interval), CAST(NULL AS interval)) IS NULL
+----
+f
+
+query ?
+SELECT CAST('-00:00:00.000001' AS interval) || 'x'
+----
+-00:00:00.000001x
+
+query error (42883)
+SELECT lower(CAST('-00:00:00.000001' AS interval))
+
+query error (42883)
+SELECT upper(CAST('-00:00:00.000001' AS interval))
+
+query error (42883)
+SELECT length(CAST('-00:00:00.000001' AS interval))
+
+query error (42883)
+SELECT abs(CAST('-00:00:00.000001' AS interval))
+
+query ?
+SELECT coalesce(CAST('null' AS jsonb)), coalesce(CAST(NULL AS jsonb), CAST('null' AS jsonb)), coalesce(CAST(NULL AS jsonb), CAST(NULL AS jsonb))
+----
+null null NULL
+
+query ?
+SELECT coalesce(CAST('null' AS jsonb), CAST(NULL AS jsonb)) IS NULL
+----
+f
+
+query error (22P02)
+SELECT CAST('null' AS jsonb) || 'x'
+
+query error (42883)
+SELECT lower(CAST('null' AS jsonb))
+
+query error (42883)
+SELECT upper(CAST('null' AS jsonb))
+
+query error (42883)
+SELECT length(CAST('null' AS jsonb))
+
+query error (42883)
+SELECT abs(CAST('null' AS jsonb))
+
 query error (42883)
 SELECT abs()
 

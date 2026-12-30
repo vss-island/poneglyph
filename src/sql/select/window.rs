@@ -4,6 +4,9 @@
 //! frame of a row never begins or ends before that of the row before it. So sums add what comes in and take away what
 //! goes out, and no function looks at a row more than a few times.
 
+use crate::sql::functions::shifted;
+use crate::sql::interval::{self, Interval};
+use crate::sql::value::MICROS_PER_DAY;
 use std::collections::{VecDeque, btree_map};
 use std::ops::Range;
 
@@ -173,6 +176,7 @@ impl Distances {
                 n => {
                     let is_negative = match n {
                         Value::Numeric(n) => n.sign() == Sign::Minus,
+                        Value::Interval(span) => *span < Interval::default(),
                         n => matches!(n, Value::Int(n) if *n < 0),
                     };
                     if is_negative {
@@ -443,6 +447,14 @@ impl<'a> Reach<'a> {
             (Value::Numeric(from), Value::Numeric(by)) => {
                 ReachBound::Numeric(if is_less { from - by } else { from + by })
             }
+            (from, Value::Interval(by)) => {
+                let from = moment_micros(from);
+                let by = if is_less { by.negated() } else { Some(*by) };
+                let moved = by.and_then(|by| shifted(from, by));
+                // What is out of range is beyond all values.
+                let end = if is_less { i128::MIN } else { i128::MAX };
+                ReachBound::Int(moved.map_or(end, i128::from))
+            }
             other => unreachable!("{other:?} are not numbers"),
         };
         Self { order, bound }
@@ -460,12 +472,22 @@ impl<'a> Reach<'a> {
             (_, ReachBound::Null) => return of_null.reverse(),
             (Value::Int(n), ReachBound::Int(bound)) => i128::from(*n).cmp(bound),
             (Value::Numeric(n), ReachBound::Numeric(bound)) => n.cmp(bound),
+            (value, ReachBound::Int(bound)) => i128::from(moment_micros(value)).cmp(bound),
             other => unreachable!("{:?} is not a number of that type", other.0),
         };
         match self.order.descending {
             true => compared.reverse(),
             false => compared,
         }
+    }
+}
+
+/// The time of a value, for windows with a distance in time.
+fn moment_micros(value: &Value) -> i64 {
+    match value {
+        Value::Timestamp(t) | Value::Timestamptz(t) => *t,
+        Value::Date(day) => i64::from(*day) * MICROS_PER_DAY,
+        other => unreachable!("{other:?} is not a moment"),
     }
 }
 
@@ -488,6 +510,7 @@ struct Sliding {
     numeric: BigDecimal,
     /// How many values have so many decimal places. The sum has as many as the longest of them.
     scales: BTreeMap<i64, usize>,
+    interval: interval::Sum,
     float: FloatSum,
     /// Whether numbers were taken out of `float`. What is left can't be computed from the sum, which was rounded.
     must_add_again: bool,
@@ -504,6 +527,7 @@ impl Sliding {
             integer: 0,
             numeric: BigDecimal::default(),
             scales: BTreeMap::new(),
+            interval: interval::Sum::default(),
             float: FloatSum::EMPTY,
             must_add_again: false,
             best: VecDeque::new(),
@@ -552,6 +576,7 @@ impl Sliding {
                 self.best.push_back(row);
             }
             (_, Value::Int(n)) => self.integer += i128::from(*n),
+            (_, Value::Interval(span)) => self.interval.add(*span),
             (_, Value::Real(_) | Value::Double(_)) => {
                 self.float.add(float(new).expect("it is one"));
             }
@@ -576,6 +601,7 @@ impl Sliding {
                 }
             }
             (_, Value::Int(n)) => self.integer -= i128::from(*n),
+            (_, Value::Interval(span)) => self.interval.remove(*span),
             (_, Value::Real(_) | Value::Double(_)) => self.must_add_again = true,
             (_, Value::Numeric(n)) => {
                 self.numeric -= n;
@@ -608,6 +634,10 @@ impl Sliding {
             AggregateKind::Sum | AggregateKind::Avg if ty.is_float() => {
                 let count = (self.kind == AggregateKind::Avg).then_some(self.count as u64);
                 self.float.total(count, ty)?
+            }
+            AggregateKind::Sum | AggregateKind::Avg if ty == Type::Interval => {
+                let count = (self.kind == AggregateKind::Avg).then_some(self.count as u64);
+                self.interval.result(count)?
             }
             AggregateKind::Sum => Value::Numeric(sum()?),
             AggregateKind::Avg => {

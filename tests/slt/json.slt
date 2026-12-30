@@ -1,0 +1,945 @@
+# JSON: reading it, looking into it, changing it, and making it of rows
+
+query ?
+SELECT json_agg(x ORDER BY x), jsonb_agg(x ORDER BY x), json_agg(x ORDER BY x DESC), jsonb_agg(DISTINCT x), json_agg(x ORDER BY x) FILTER (WHERE x > 1), jsonb_agg(x) FILTER (WHERE x > 9) FROM (VALUES (1), (3), (2), (null), (3)) v(x)
+----
+"[1, 2, 3, 3, null]" "[1, 2, 3, 3, null]" "[null, 3, 3, 2, 1]" "[1, 2, 3, null]" "[2, 3, 3]" NULL
+
+query ?
+SELECT json_object_agg(k, v ORDER BY v), jsonb_object_agg(k, v ORDER BY v) FROM (VALUES ('b', 1), ('a', 2), ('b', 3), ('n', null)) t(k, v)
+----
+"{ \"b\" : 1, \"a\" : 2, \"b\" : 3, \"n\" : null }" "{\"a\": 2, \"b\": 3, \"n\": null}"
+
+query ?
+SELECT '"1"'::jsonb -> 0, '1'::jsonb -> -1, '1'::jsonb -> 1, '1'::json -> 0, '[]'::jsonb #- '{x}', jsonb_set('[]', '{x}', '1', false), json_strip_nulls('{"a":"\/\u0062"}')
+----
+"1" 1 NULL NULL [] [] {"a":"/b"}
+
+query ?
+CREATE TABLE jt (id int PRIMARY KEY, d jsonb, j json, n int DEFAULT 0)
+----
+
+query ?
+INSERT INTO jt VALUES (1, '{"b":1,"a":[1,2]}', '{"b" :1}'), (2, '[]', '[]'), (3, null, null), (4, '{"b":"x"}', '"s"')
+----
+
+query ?
+SELECT * FROM jt ORDER BY id
+----
+1 "{\"a\": [1, 2], \"b\": 1}" "{\"b\" :1}" 0
+2 [] [] 0
+3 NULL NULL 0
+4 "{\"b\": \"x\"}" "s" 0
+
+query ?
+SELECT id FROM jt WHERE d @> '{"b":1}'
+----
+1
+
+query ?
+SELECT id FROM jt WHERE d ? 'b' ORDER BY id
+----
+1
+4
+
+query ?
+SELECT id, d->>'b' FROM jt WHERE d->>'b' = 'x'
+----
+4 x
+
+query ?
+UPDATE jt SET d = jsonb_set(d, '{c}', to_jsonb(id)) WHERE id = 1 RETURNING d
+----
+"{\"a\": [1, 2], \"b\": 1, \"c\": 1}"
+
+query ?
+UPDATE jt SET d = d || '{"z":null}' WHERE id = 4 RETURNING d
+----
+"{\"b\": \"x\", \"z\": null}"
+
+query ?
+UPDATE jt SET d = d - 'z' WHERE id = 4 RETURNING d
+----
+"{\"b\": \"x\"}"
+
+query ?
+UPDATE jt SET j = d, d = j WHERE id = 4 RETURNING d, j
+----
+"s" "{\"b\": \"x\"}"
+
+query error (22P02)
+INSERT INTO jt VALUES (5, 'x', null)
+
+query error (22P02)
+INSERT INTO jt VALUES (5, null, '{')
+
+query error (42804)
+INSERT INTO jt VALUES (5, 'abc'::text, null)
+
+query error (42804)
+INSERT INTO jt VALUES (5, 1, null)
+
+query ?
+SELECT id, e.value FROM jt, jsonb_array_elements(CASE WHEN jsonb_typeof(d) = 'array' THEN d ELSE '[7]' END) e ORDER BY id
+----
+1 7
+3 7
+4 7
+
+query ?
+SELECT id, k.key FROM jt, jsonb_each(d) k WHERE id = 1 ORDER BY 2
+----
+1 a
+1 b
+1 c
+
+query ?
+SELECT d, count(*) FROM jt GROUP BY d ORDER BY d
+----
+[] 1
+"s" 1
+"{\"a\": [1, 2], \"b\": 1, \"c\": 1}" 1
+NULL 1
+
+query ?
+SELECT DISTINCT d FROM jt ORDER BY d DESC
+----
+NULL
+"{\"a\": [1, 2], \"b\": 1, \"c\": 1}"
+"s"
+[]
+
+query ?
+SELECT a.id, b.id FROM jt a JOIN jt b ON a.d = b.d ORDER BY 1
+----
+1 1
+2 2
+4 4
+
+query ?
+SELECT json_agg(t ORDER BY id) FROM jt t
+----
+"[{\"id\":1,\"d\":{\"a\": [1, 2], \"b\": 1, \"c\": 1},\"j\":{\"b\" :1},\"n\":0}, \n {\"id\":2,\"d\":[],\"j\":[],\"n\":0}, \n {\"id\":3,\"d\":null,\"j\":null,\"n\":0}, \n {\"id\":4,\"d\":\"s\",\"j\":{\"b\": \"x\"},\"n\":0}]"
+
+query ?
+SELECT row_to_json(t) FROM jt t ORDER BY id
+----
+"{\"id\":1,\"d\":{\"a\": [1, 2], \"b\": 1, \"c\": 1},\"j\":{\"b\" :1},\"n\":0}"
+{"id":2,"d":[],"j":[],"n":0}
+{"id":3,"d":null,"j":null,"n":0}
+"{\"id\":4,\"d\":\"s\",\"j\":{\"b\": \"x\"},\"n\":0}"
+
+query ?
+SELECT row_to_json(t) FROM (SELECT id, n AS "N" FROM jt) t ORDER BY id
+----
+{"id":1,"N":0}
+{"id":2,"N":0}
+{"id":3,"N":0}
+{"id":4,"N":0}
+
+query ?
+SELECT json_agg(row_to_json(t) ORDER BY id) FROM (SELECT id, n FROM jt) t
+----
+"[{\"id\":1,\"n\":0}, {\"id\":2,\"n\":0}, {\"id\":3,\"n\":0}, {\"id\":4,\"n\":0}]"
+
+query ?
+SELECT json_agg(json_build_object('id', id, 'd', d) ORDER BY id) FROM jt
+----
+"[{\"id\" : 1, \"d\" : {\"a\": [1, 2], \"b\": 1, \"c\": 1}}, {\"id\" : 2, \"d\" : []}, {\"id\" : 3, \"d\" : null}, {\"id\" : 4, \"d\" : \"s\"}]"
+
+query ?
+SELECT n, jsonb_agg(d ORDER BY id) FROM jt GROUP BY n
+----
+0 "[{\"a\": [1, 2], \"b\": 1, \"c\": 1}, [], null, \"s\"]"
+
+query ?
+SELECT coalesce(json_agg(t), '[]') FROM jt t WHERE id > 100
+----
+[]
+
+query ?
+SELECT id, (SELECT json_agg(x.id ORDER BY x.id) FROM jt x WHERE x.id > jt.id) FROM jt ORDER BY id
+----
+1 "[2, 3, 4]"
+2 "[3, 4]"
+3 [4]
+4 NULL
+
+query ?
+SELECT json_agg((SELECT max(id) FROM jt)) FROM jt WHERE id = 1
+----
+[4]
+
+query ?
+SELECT d FROM jt UNION SELECT '1' ORDER BY 1
+----
+[]
+"s"
+1
+"{\"a\": [1, 2], \"b\": 1, \"c\": 1}"
+NULL
+
+query error (42883)
+SELECT j = j FROM jt
+
+query error (42883)
+SELECT max(d) FROM jt
+
+query ?
+SELECT id FROM jt WHERE d = '[]'
+----
+2
+
+query ?
+SELECT id FROM jt WHERE d IN ('[]', '1')
+----
+2
+
+query ?
+SELECT id FROM jt WHERE d IS DISTINCT FROM '[]' ORDER BY id
+----
+1
+3
+4
+
+query ?
+SELECT id FROM jt WHERE d > '[]' ORDER BY id
+----
+1
+4
+
+query ?
+SELECT id FROM jt WHERE (d->'b') IS NULL ORDER BY id
+----
+2
+3
+4
+
+query ?
+SELECT id FROM jt WHERE d['b'] = '1'
+----
+1
+
+query ?
+CREATE TABLE jt3 (id int PRIMARY KEY, d jsonb NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(d) = 'object'), a jsonb DEFAULT '[]'::jsonb)
+----
+
+query ?
+INSERT INTO jt3 (id) VALUES (1)
+----
+
+query error (23514)
+INSERT INTO jt3 (id, d) VALUES (2, '[]')
+
+query ?
+SELECT * FROM jt3
+----
+1 {} []
+
+query ?
+SELECT column_name, data_type, column_default FROM information_schema.columns WHERE table_name = 'jt3' ORDER BY ordinal_position
+----
+id integer NULL
+d jsonb '{}'::jsonb
+a jsonb '[]'::jsonb
+
+query ?
+SELECT a.attname, format_type(a.atttypid, a.atttypmod), pg_get_expr(d.adbin, d.adrelid) FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum WHERE a.attrelid = 'jt3'::regclass AND a.attnum > 0 ORDER BY a.attnum
+----
+id integer NULL
+d jsonb '{}'::jsonb
+a jsonb '[]'::jsonb
+
+query ?
+ALTER TABLE jt3 ADD COLUMN x json DEFAULT '{"k": [1]}'
+----
+
+query ?
+SELECT * FROM jt3
+----
+1 {} [] "{\"k\": [1]}"
+
+query ?
+SELECT sum((d->>'v')::numeric) FROM (VALUES ('{"v": 1.5}'::jsonb), ('{"v": "2"}')) t(d)
+----
+3.5
+
+query ?
+SELECT lag(d) OVER (ORDER BY id), first_value(d) OVER (PARTITION BY d ORDER BY id) FROM jt ORDER BY id
+----
+NULL "{\"a\": [1, 2], \"b\": 1, \"c\": 1}"
+"{\"a\": [1, 2], \"b\": 1, \"c\": 1}" []
+[] NULL
+NULL "s"
+
+query ?
+SELECT id FROM jt WHERE 'b' = ANY(ARRAY(SELECT jsonb_object_keys(d) FROM jt x WHERE x.id = jt.id AND jsonb_typeof(d) = 'object')) ORDER BY id
+----
+1
+
+query ?
+SELECT value FROM jt, json_array_elements_text('[1,2]') WHERE id = 1
+----
+1
+2
+
+query ?
+SELECT json_agg(e) FROM jsonb_array_elements('[3,4]') e
+----
+"[3, 4]"
+
+query ?
+SELECT json_agg(x) FROM generate_series(1,3) x
+----
+"[1, 2, 3]"
+
+query ?
+SELECT to_json(x) FROM generate_series(1,2) x
+----
+1
+2
+
+query ?
+SELECT json_agg(e) FROM jsonb_each('{"a":1}') e
+----
+[{"key":"a","value":1}]
+
+query error (42883)
+SELECT row_to_json(e) FROM jsonb_array_elements('[3,4]') e
+
+query ?
+SELECT count(d), count(DISTINCT d) FROM jt
+----
+3 3
+
+query error (22023)
+SELECT id, d #>> '{a,0}' AS x, d - 'a' AS y, d -> 'a' -> 0 = '1' FROM jt ORDER BY id
+
+query error (22P02)
+SELECT '{"a":1}'::jsonb -> 'a' + 1
+
+query ?
+SELECT NOT '{"a":1}'::jsonb ? 'a'
+----
+f
+
+query ?
+SELECT '{"a":1}'::jsonb ->> 'a' || 'x', 'x' || ('{"a":1}'::jsonb ->> 'a')
+----
+1x x1
+
+query ?
+SELECT '{"a":1}'::jsonb ->> 'a' IN ('1'), '{"a":1}'::jsonb ->> 'a' LIKE '1%', '{"a":1}'::jsonb ->> 'a' IS NULL
+----
+t t f
+
+query ?
+SELECT '{"a":1}'::jsonb || '{"b":2}' ->> 'b'
+----
+2
+
+query ?
+SELECT '{"a":1}'::jsonb @> '{"a":1}' AND true
+----
+t
+
+query ?
+SELECT '{"a":{"b":1}}'::jsonb -> 'a' @> '{"b":1}'
+----
+t
+
+query ?
+SELECT '{"a":1,"b":2}'::jsonb - 'a' - 'b', '{"a":1,"b":2}'::jsonb - 'a' || '{"c":1}'
+----
+{} "{\"b\": 2, \"c\": 1}"
+
+query ?
+SELECT '{"a":1}'::jsonb ->> 'a' < '2', 1 + 2 = ('{"a":3}'::jsonb ->> 'a')::int
+----
+t t
+
+query ?
+SELECT jsonb '{"a":1}', json '[1]'
+----
+"{\"a\": 1}" [1]
+
+query ?
+SELECT CAST('{"a":1}' AS jsonb)
+----
+"{\"a\": 1}"
+
+query ?
+SELECT x.a FROM (SELECT jsonb_array_elements('[1,2]') AS a) x
+----
+1
+2
+
+query ?
+SELECT concat('{"a":1}'::jsonb, 'x'), length('{"a":1}'::jsonb::text), left('{"a":1}'::jsonb::text, 2)
+----
+"{\"a\": 1}x" 8 {"
+
+query ?
+SELECT coalesce(d, '{}'::jsonb) FROM jt WHERE id = 3
+----
+{}
+
+query ?
+SELECT CASE WHEN id = 1 THEN d ELSE '0' END FROM jt ORDER BY id
+----
+"{\"a\": [1, 2], \"b\": 1, \"c\": 1}"
+0
+0
+0
+
+query ?
+SELECT greatest('1'::jsonb, '2'), nullif('1'::jsonb, '1')
+----
+2 NULL
+
+query ?
+DROP TABLE jt
+----
+
+query ?
+DROP TABLE jt3
+----
+
+query ?
+SELECT '{"b": 1, "a": [1, 2.50, "x\u00e9\n", null, true], "aa": {}, "b": 2}'::jsonb, ' {"b" : 1 , "a":[ ] , "b":2} '::json, '1.0'::jsonb, '-0'::jsonb, '-0.0'::jsonb, '1e5'::jsonb, '1.5E-3'::jsonb, '"x"'::jsonb, 'null'::jsonb, '[]'::jsonb, ' true '::jsonb, '"\ud83d\ude00\/\b\f\t"'::jsonb, '"\u0001"'::jsonb
+----
+"{\"a\": [1, 2.50, \"xé\\n\", null, true], \"b\": 2, \"aa\": {}}" " {\"b\" : 1 , \"a\":[ ] , \"b\":2} " 1.0 0 0.0 100000 0.0015 "x" null [] true "😀/\b\f\t" "\u0001"
+
+query error (22P02)
+SELECT ''::json
+
+query error (22P02)
+SELECT '{'::json
+
+query error (22P02)
+SELECT '{"a"}'::json
+
+query error (22P02)
+SELECT '{a:1}'::json
+
+query error (22P02)
+SELECT '[1,]'::json
+
+query error (22P02)
+SELECT '01'::json
+
+query error (22P02)
+SELECT '1.'::json
+
+query error (22P02)
+SELECT '+1'::json
+
+query error (22P02)
+SELECT '.5'::json
+
+query error (22P02)
+SELECT '"a'::json
+
+query error (22P02)
+SELECT '"\x"'::json
+
+query error (22P02)
+SELECT '"\u12"'::json
+
+query error (22P05)
+SELECT '"\u0000"'::jsonb
+
+query ?
+SELECT '"\u0000"'::json
+----
+"\u0000"
+
+query error (22P02)
+SELECT '"\ud800"'::jsonb
+
+query error (22P02)
+SELECT '"\ud800\u0041"'::jsonb
+
+query error (22P02)
+SELECT '"\udc00"'::jsonb
+
+query error (22P02)
+SELECT 'tru'::json
+
+query error (22P02)
+SELECT '1 2'::json
+
+query error (22P02)
+SELECT '{"a":1,}'::json
+
+query error (22P02)
+SELECT 'nul'::jsonb
+
+query error (22P02)
+SELECT E'"a\tb"'::json
+
+query ?
+SELECT '{"a": {"b": [10, 20, {"c": "x"}]}}'::jsonb -> 'a', '{"a": {"b": [10, 20, {"c": "x"}]}}'::jsonb -> 'a' -> 'b' -> -1 ->> 'c', '[1,2,3]'::jsonb -> 1, '[1,2,3]'::jsonb -> 5, '[1,2,3]'::jsonb -> -4, '{"a":1}'::jsonb -> 0, '[1]'::jsonb -> 'a', '1'::jsonb -> 'a', '{"a":null}'::jsonb -> 'a', '{"a":null}'::jsonb ->> 'a', '{"a":"b\"c"}'::jsonb ->> 'a', '{"a":"b\"c"}'::jsonb -> 'a'
+----
+"{\"b\": [10, 20, {\"c\": \"x\"}]}" x 2 NULL NULL NULL NULL NULL null NULL b"c "b\"c"
+
+query ?
+SELECT '{"a" : { "b":[10, 20, {"c": "x"}] } }'::json -> 'a', '{"a": {"b": [10, 20, {"c": "x"}]}}'::json -> 'a' -> 'b' -> 2 ->> 'c', '[1, 2,3]'::json -> 1, '[1,2,3]'::json -> 5, '[1,2,3]'::json -> -1, '{"a":1}'::json -> 0, '[1]'::json -> 'a', '1'::json -> 'a', '{"a":null}'::json -> 'a', '{"a":null}'::json ->> 'a', '{"a":1, "a": 2}'::json -> 'a', '{"\u0061": "\u0062"}'::json ->> 'a'
+----
+"{ \"b\":[10, 20, {\"c\": \"x\"}] }" x 2 NULL 3 NULL NULL NULL null NULL 2 b
+
+query ?
+SELECT '{"a": {"b": [10, {"c": "x"}]}}'::jsonb #> '{a,b,1,c}', '{"a": {"b": [10, {"c": "x"}]}}'::jsonb #>> '{a,b,1,c}', '{"a": {"b": [10, {"c": "x"}]}}'::jsonb #> '{a,b,-1}', '{"a":1}'::jsonb #> '{}', '1'::jsonb #> '{a}', '[1,2]'::jsonb #> '{x}', '{"a":1}'::jsonb #> array['a', null], '{"a":[1]}'::json #> '{a}', '{"a":[1]}'::json #>> '{a,0}', '"x"'::jsonb #>> '{}'
+----
+"x" x "{\"c\": \"x\"}" "{\"a\": 1}" NULL NULL NULL [1] 1 x
+
+query ?
+SELECT '{"a":1,"b":[1,2,{"c":3}]}'::jsonb @> '{"b":[2]}', '{"a":1,"b":[1,2,{"c":3,"d":4}]}'::jsonb @> '{"b":[{"c":3}]}', '[1,2,3]'::jsonb @> '[3,1,1]', '[1,2]'::jsonb @> '1', '1'::jsonb @> '1', '1'::jsonb @> '[1]', '[[1,2]]'::jsonb @> '[1]', '[[1,2]]'::jsonb @> '[[1]]', '{"a":1}'::jsonb @> '{}', '[]'::jsonb @> '{}', '{"a":[1]}'::jsonb @> '{"a":1}', '1.0'::jsonb @> '1', '{"a":1}'::jsonb <@ '{"a":1,"b":2}', '"a"'::jsonb @> '"a"', '{"a":1}'::jsonb @> '1'
+----
+t t t t t f f t t f f t t t f
+
+query ?
+SELECT '{"a":1,"b":2}'::jsonb ? 'a', '["a","b"]'::jsonb ? 'b', '"a"'::jsonb ? 'a', '[1]'::jsonb ? '1', '{"a":1}'::jsonb ?| array['x','a'], '{"a":1}'::jsonb ?& array['x','a'], '{"a":1}'::jsonb ?& '{}', '{"a":1}'::jsonb ?| '{}', '{"a":1}'::jsonb ?& array['a',null], '{"a":{"b":1}}'::jsonb ? 'b'
+----
+t t t f t f t f t f
+
+query ?
+SELECT '{"a":1}'::jsonb || '{"b":2,"a":3}', '[1]'::jsonb || '[2,3]', '[1]'::jsonb || '2', '1'::jsonb || '2', '{"a":1}'::jsonb || '[1]', '[1]'::jsonb || '{"a":1}', '{}'::jsonb || '{}', '1'::jsonb || '{"a":1}', '{"a":1}'::jsonb || null
+----
+"{\"a\": 3, \"b\": 2}" "[1, 2, 3]" "[1, 2]" "[1, 2]" "[{\"a\": 1}, 1]" "[1, {\"a\": 1}]" {} "[1, {\"a\": 1}]" NULL
+
+query ?
+SELECT '{"a":1,"b":2}'::jsonb - 'a', '["a","b","a"]'::jsonb - 'a', '[1,2,3]'::jsonb - 1, '[1,2,3]'::jsonb - -1, '[1,2,3]'::jsonb - 7, '{"a":1,"b":2,"c":3}'::jsonb - '{a,c}'::text[], '{"a":{"b":1,"c":2}}'::jsonb #- '{a,b}', '[1,[2,3]]'::jsonb #- '{1,0}', '{"a":1}'::jsonb #- '{x,y}', '[1,2]'::jsonb #- '{-1}', '{"a":1}'::jsonb #- '{}'
+----
+"{\"b\": 2}" ["b"] "[1, 3]" "[1, 2]" "[1, 2, 3]" "{\"b\": 2}" "{\"a\": {\"c\": 2}}" "[1, [3]]" "{\"a\": 1}" [1] "{\"a\": 1}"
+
+query error (22023)
+SELECT '1'::jsonb - 'a'
+
+query error (22023)
+SELECT '1'::jsonb - 1
+
+query error (22023)
+SELECT '{"a":1}'::jsonb - 1
+
+query error (22023)
+SELECT '1'::jsonb #- '{a}'
+
+query error (22P02)
+SELECT '[1]'::jsonb #- '{a}'
+
+query ?
+SELECT jsonb_set('{"a":1,"b":[1,2]}', '{a}', '5'), jsonb_set('{"a":1}', '{c}', '"x"'), jsonb_set('{"a":1}', '{c}', '1', false), jsonb_set('{"a":[1,2]}', '{a,0}', '9'), jsonb_set('{"a":[1,2]}', '{a,5}', '9'), jsonb_set('{"a":[1,2]}', '{a,-5}', '9'), jsonb_set('{"a":[1,2]}', '{a,-1}', '9'), jsonb_set('{"a":1}', '{x,y}', '1'), jsonb_set('{"a":1}', '{a,y}', '1'), jsonb_set('{"a":1}', '{}', '1'), jsonb_set('[]', '{0}', '1'), jsonb_set('{"a":[1,2]}', '{a,5}', '9', false)
+----
+"{\"a\": 5, \"b\": [1, 2]}" "{\"a\": 1, \"c\": \"x\"}" "{\"a\": 1}" "{\"a\": [9, 2]}" "{\"a\": [1, 2, 9]}" "{\"a\": [9, 1, 2]}" "{\"a\": [1, 9]}" "{\"a\": 1}" "{\"a\": 1}" "{\"a\": 1}" [1] "{\"a\": [1, 2]}"
+
+query error (22023)
+SELECT jsonb_set('1', '{a}', '1')
+
+query error (22P02)
+SELECT jsonb_set('[1]', '{a}', '1')
+
+query error (22004)
+SELECT jsonb_set('{"a":1}', array[null]::text[], '1')
+
+query ?
+SELECT jsonb_insert('{"a":[0,1,2]}', '{a,1}', '"n"'), jsonb_insert('{"a":[0,1,2]}', '{a,1}', '"n"', true), jsonb_insert('{"a":[0,1,2]}', '{a,-9}', '1'), jsonb_insert('{"a":[0,1,2]}', '{a,9}', '1'), jsonb_insert('{"a":1}', '{b}', '1'), jsonb_insert('[]', '{0}', '1'), jsonb_insert('{"a":[0,1,2]}', '{a,-1}', '"n"', true)
+----
+"{\"a\": [0, \"n\", 1, 2]}" "{\"a\": [0, 1, \"n\", 2]}" "{\"a\": [1, 0, 1, 2]}" "{\"a\": [0, 1, 2, 1]}" "{\"a\": 1, \"b\": 1}" [1] "{\"a\": [0, 1, 2, \"n\"]}"
+
+query error (22023)
+SELECT jsonb_insert('{"a":1}', '{a}', '1')
+
+query ?
+SELECT jsonb_typeof('1'), jsonb_typeof('"a"'), jsonb_typeof('null'), jsonb_typeof('true'), json_typeof('[1]'), json_typeof(' {"a":1}'), jsonb_array_length('[1,2,[3]]'), json_array_length('[]')
+----
+number string null boolean array object 3 0
+
+query error (22023)
+SELECT jsonb_array_length('1')
+
+query error (22023)
+SELECT jsonb_array_length('{}')
+
+query error (22023)
+SELECT json_array_length('{}')
+
+query error (22023)
+SELECT json_array_length('1')
+
+query ?
+SELECT jsonb_strip_nulls('{"a":null,"b":{"c":null,"d":[null,{"e":null}]}}'), json_strip_nulls('{ "a":null, "b" : {"c":null,"d":[null, {"e":null}]}}'), json_strip_nulls('null')
+----
+"{\"b\": {\"d\": [null, {}]}}" {"b":{"d":[null,{}]}} null
+
+query ?
+SELECT jsonb_pretty('{"a":[1,{"b":2}],"c":{},"d":[]}'), jsonb_pretty('1'), jsonb_pretty('[]')
+----
+"{\n    \"a\": [\n        1,\n        {\n            \"b\": 2\n        }\n    ],\n    \"c\": {\n    },\n    \"d\": [\n    ]\n}" 1 "[\n]"
+
+query ?
+SELECT ('5'::jsonb)::int, ('5.5'::jsonb)::int, ('5.5'::jsonb)::numeric, ('true'::jsonb)::bool, ('5.5'::jsonb)::float8, ('5'::jsonb)::bigint, ('5'::jsonb)::smallint, ('5'::jsonb)::real, ('{"a":1}'::jsonb)::text, ('{"a" :1}'::json)::jsonb, ('{"a":1}'::jsonb)::json, '{"a":1}'::text::jsonb
+----
+5 6 5.5 t 5.5 5 5 5 "{\"a\": 1}" "{\"a\": 1}" "{\"a\": 1}" "{\"a\": 1}"
+
+query error (22023)
+SELECT ('"5"'::jsonb)::int
+
+query error (22023)
+SELECT ('null'::jsonb)::int
+
+query error (22023)
+SELECT ('5'::jsonb)::bool
+
+query error (22023)
+SELECT ('[5]'::jsonb)::int
+
+query error (22023)
+SELECT ('{}'::jsonb)::bool
+
+query error (22003)
+SELECT ('99999999999'::jsonb)::int
+
+query error (22023)
+SELECT ('true'::jsonb)::int
+
+query error (42846)
+SELECT '{"a":1}'::json::int
+
+query ?
+SELECT to_json(1), to_json(1.50), to_json('a"b'::text), to_json(true), to_json('2026-01-02'::date), to_json('2026-01-02 03:04:05.5'::timestamp), to_json('2026-01-02 03:04:05'::timestamptz), to_json(array[1,null,3]), to_json(array['a','b"']), to_json('NaN'::float8), to_json(1.5::real), to_json('1 day'::interval), to_json('\x00ff'::bytea), to_json(null::int), to_json('{"a" :1}'::json), to_json('{"a" :1}'::jsonb), to_json('10:00'::time), to_json(array['{"a":1}'::jsonb]), to_json('00000000-0000-0000-0000-000000000001'::uuid)
+----
+1 1.50 "a\"b" true "2026-01-02" "2026-01-02T03:04:05.5" "2026-01-02T03:04:05+00:00" [1,null,3] ["a","b\""] "NaN" 1.5 "\"1 day\"" "\\x00ff" NULL "{\"a\" :1}" "{\"a\": 1}" "10:00:00" "[{\"a\": 1}]" "00000000-0000-0000-0000-000000000001"
+
+query ?
+SELECT to_jsonb(1), to_jsonb(1.50), to_jsonb('a"b'::text), to_jsonb(true), to_jsonb('2026-01-02'::date), to_jsonb('2026-01-02 03:04:05.5'::timestamp), to_jsonb(array[1,null,3]), to_jsonb('NaN'::float8), to_jsonb(null::int), to_jsonb('{"b":1, "a" :1}'::json), array_to_json(array[1,2]), array_to_json(array['a',null])
+----
+1 1.50 "a\"b" true "2026-01-02" "2026-01-02T03:04:05.5" "[1, null, 3]" "NaN" NULL "{\"a\": 1, \"b\": 1}" [1,2] ["a",null]
+
+query ?
+SELECT json_build_object('a', 1, 'b', 'x', 'c', null, 'd', array[1,2], 'e', now() is null, 'f', 1.5, 'g', '{"a" : 1}'::json, 'h', '2026-01-01'::timestamptz), json_build_object(), json_build_object(1, 2), json_build_array(1, 'a', null, true, array[1]), json_build_array(), jsonb_build_object('b', 1, 'a', '{"x": [1]}'::jsonb), jsonb_build_array(1, 'a', null, '[1]'::json), jsonb_build_object('a', 1.10::numeric, 'a', 2)
+----
+"{\"a\" : 1, \"b\" : \"x\", \"c\" : null, \"d\" : [1,2], \"e\" : false, \"f\" : 1.5, \"g\" : {\"a\" : 1}, \"h\" : \"2026-01-01T00:00:00+00:00\"}" {} "{\"1\" : 2}" "[1, \"a\", null, true, [1]]" [] "{\"a\": {\"x\": [1]}, \"b\": 1}" "[1, \"a\", null, [1]]" "{\"a\": 2}"
+
+query error (22023)
+SELECT json_build_object('a')
+
+query error (22004)
+SELECT json_build_object(null, 1)
+
+query ?
+SELECT json_agg(x) FROM (VALUES (array[1,2]), (null), (array[3])) v(x)
+----
+"[[1,2], null, \n [3]]"
+
+query ?
+SELECT row_to_json(v), to_json(v), to_jsonb(v) FROM (VALUES (1, 'a', now() is null, '2026-01-01'::date), (2, null, true, null)) v(x, y, "Z z", d)
+----
+"{\"x\":1,\"y\":\"a\",\"Z z\":false,\"d\":\"2026-01-01\"}" "{\"x\":1,\"y\":\"a\",\"Z z\":false,\"d\":\"2026-01-01\"}" "{\"d\": \"2026-01-01\", \"x\": 1, \"y\": \"a\", \"Z z\": false}"
+"{\"x\":2,\"y\":null,\"Z z\":true,\"d\":null}" "{\"x\":2,\"y\":null,\"Z z\":true,\"d\":null}" "{\"d\": null, \"x\": 2, \"y\": null, \"Z z\": true}"
+
+query error (22004)
+SELECT json_object_agg(k, 1) FROM (VALUES (null::text)) t(k)
+
+query ?
+SELECT jsonb_agg(x) FROM (VALUES ('{"b": 1.0}'::jsonb), ('1')) v(x)
+----
+"[{\"b\": 1.0}, 1]"
+
+query ?
+SELECT json_agg(x) FROM (VALUES ('{"b": 1.0}'::json), ('1')) v(x)
+----
+"[{\"b\": 1.0}, 1]"
+
+query ?
+SELECT * FROM jsonb_array_elements('[1, "a", {"b": null}, null]')
+----
+1
+"a"
+"{\"b\": null}"
+null
+
+query ?
+SELECT * FROM jsonb_array_elements_text('[1, "a", {"b": null}, null]') WITH ORDINALITY
+----
+1 1
+a 2
+"{\"b\": null}" 3
+NULL 4
+
+query ?
+SELECT * FROM json_array_elements('[1, "a", {"b":  null}, null]') AS e
+----
+1
+"a"
+"{\"b\":  null}"
+null
+
+query ?
+SELECT e, e ->> 'b' FROM jsonb_array_elements('[{"b": 1}, {"b": "x"}]') AS e
+----
+"{\"b\": 1}" 1
+"{\"b\": \"x\"}" x
+
+query ?
+SELECT value ->> 'b' FROM jsonb_array_elements('[{"b": 1}, {"b": "x"}]') AS e
+----
+1
+x
+
+query ?
+SELECT e.value FROM jsonb_array_elements('[{"b": 1}, {"b": "x"}]') AS e
+----
+"{\"b\": 1}"
+"{\"b\": \"x\"}"
+
+query ?
+SELECT x FROM jsonb_array_elements('[{"b": 1}, {"b": "x"}]') AS e(x)
+----
+"{\"b\": 1}"
+"{\"b\": \"x\"}"
+
+query ?
+SELECT * FROM jsonb_each('{"b": 1, "a": {"c": 2}}')
+----
+a "{\"c\": 2}"
+b 1
+
+query ?
+SELECT * FROM jsonb_each_text('{"b": 1, "a": {"c": 2}, "n": null, "t": "x"}')
+----
+a "{\"c\": 2}"
+b 1
+n NULL
+t x
+
+query ?
+SELECT key, value FROM json_each('{"b": 1, "a": {"c" :2}, "b": 3}') t
+----
+b 1
+a "{\"c\" :2}"
+b 3
+
+query ?
+SELECT t.k, t.v FROM json_each_text('{"b": 1, "a": {"c" :2}, "b": null}') t(k, v)
+----
+b 1
+a "{\"c\" :2}"
+b NULL
+
+query ?
+SELECT jsonb_object_keys('{"b": 1, "a": 2}')
+----
+a
+b
+
+query ?
+SELECT * FROM jsonb_object_keys('{"b": 1, "a": 2}')
+----
+a
+b
+
+query ?
+SELECT * FROM json_object_keys('{"b": 1, "a": 2}') k
+----
+b
+a
+
+query ?
+SELECT jsonb_array_elements('[1,2]'), jsonb_array_elements_text('["a"]')
+----
+1 a
+2 NULL
+
+query error (22023)
+SELECT * FROM jsonb_array_elements('1')
+
+query error (22023)
+SELECT * FROM jsonb_array_elements('{}')
+
+query error (22023)
+SELECT * FROM json_array_elements('{}')
+
+query error (22023)
+SELECT * FROM jsonb_object_keys('[]')
+
+query error (22023)
+SELECT * FROM jsonb_object_keys('1')
+
+query error (22023)
+SELECT * FROM jsonb_each('[]')
+
+query error (22023)
+SELECT * FROM jsonb_each('1')
+
+query error (22023)
+SELECT * FROM json_each_text('1')
+
+query ?
+SELECT v.id, e.value FROM (VALUES (1, '[1,2]'::jsonb), (2, '[]'), (3, null), (4, '["x"]')) v(id, d), jsonb_array_elements(v.d) e
+----
+1 1
+1 2
+4 "x"
+
+query ?
+SELECT v.id, e FROM (VALUES (1, '[1,2]'::jsonb), (2, '[]')) v(id, d) LEFT JOIN LATERAL jsonb_array_elements_text(v.d) e ON true
+----
+1 1
+1 2
+2 NULL
+
+query ?
+SELECT '{"a":1}'::jsonb = '{"a":1.0}', '[1,2]'::jsonb < '[1,3]', '1'::jsonb = '1', '{"a":1,"b":2}'::jsonb = '{"b":2,"a":1}', '1'::jsonb <> '"1"', 'null'::jsonb IS NULL
+----
+t t t t t f
+
+query ?
+SELECT x FROM (VALUES ('1'::jsonb), ('null'), ('"a"'), ('"b"'), ('"ab"'), ('true'), ('false'), ('[]'), ('[1]'), ('[2]'), ('[1,2]'), ('{}'), ('{"a":1}'), ('{"b":1}'), ('{"a":1,"b":0}'), ('{"aa":1}'), ('-5'), ('1.5'), ('[[]]'), ('[{}]'), ('["a"]'), ('[null]'), ('[true]'), (null)) v(x) ORDER BY x
+----
+[]
+null
+"a"
+"ab"
+"b"
+-5
+1
+1.5
+false
+true
+[null]
+["a"]
+[1]
+[2]
+[true]
+[[]]
+[{}]
+"[1, 2]"
+{}
+"{\"a\": 1}"
+"{\"aa\": 1}"
+"{\"b\": 1}"
+"{\"a\": 1, \"b\": 0}"
+NULL
+
+query ?
+SELECT x, count(*) FROM (VALUES ('1'::jsonb), ('1.0'), ('{"a": 1.0}'), ('{"a":1}')) v(x) GROUP BY x ORDER BY x
+----
+1 2
+"{\"a\": 1.0}" 2
+
+query error (42883)
+SELECT '1'::json = '1'::json
+
+query error (42883)
+SELECT '1'::json = '1'
+
+query error (42883)
+SELECT '{"a":1}'::json || '{"b":2}'::json
+
+query ?
+SELECT '{"a":1}'::jsonb || 'x'::text
+----
+"{\"a\": 1}x"
+
+query error (22P02)
+SELECT '{"a":1}'::jsonb || 'x'
+
+query error (42883)
+SELECT '{"a":1}'::jsonb || 1
+
+query error (42601)
+SELECT '{"a":[1,2]}'::jsonb['a'], ('{"a":[1,2]}'::jsonb)['a'][1], ('{"a":[1,2]}'::jsonb)['a']['x']
+
+query ?
+SELECT jsonb_extract_path('{"a":{"b":"x"}}', 'a', 'b'), json_extract_path_text('{"a":{"b":"x"}}', 'a', 'b')
+----
+"x" x
+
+query ?
+SELECT array_agg(x), '{"{\"a\":1}",2}'::jsonb[] FROM (VALUES ('{"a":1}'::jsonb), ('"x y"')) v(x)
+----
+"{\"{\\\"a\\\": 1}\",\"\\\"x y\\\"\"}" "{\"{\\\"a\\\": 1}\",2}"
+
+query ?
+SELECT coalesce('{"a":1}'::jsonb -> 'b', '0'), ('{"a":"5"}'::jsonb ->> 'a')::int + 1
+----
+0 6
+
+query error (42725)
+SELECT 'a' -> 'b'
+
+query error (42883)
+SELECT 1 -> 'b'
+
+query error (42883)
+SELECT '{"a":1}'::text -> 'a'
+
+query ?
+SELECT jsonb_typeof(null), jsonb_set(null, '{a}', '1')
+----
+NULL NULL
+
+query ?
+SELECT count(DISTINCT x) FROM (VALUES ('1'::jsonb), ('1.0'), ('2')) v(x)
+----
+2
+
+query ?
+SELECT '{"a": "2026-01-01"}'::jsonb ->> 'a' = '2026-01-01', ('{"a":3}'::jsonb -> 'a')::int > 2, '{"a":3}'::jsonb -> 'a' = '3'
+----
+t t t
+
+query ?
+SELECT '{"a":1}'::jsonb @> null, '{"a":1}'::jsonb -> null
+----
+NULL NULL
+
+query error (42883)
+SELECT 1 - '2'::jsonb
+
+query ?
+SELECT json_array(1, 'a', null), json_array(1, null NULL ON NULL), json_array(1, null ABSENT ON NULL RETURNING jsonb), json_array(), json_array(1 RETURNING text), json_object('a' VALUE 1 RETURNING text)
+----
+"[1, \"a\"]" "[1, null]" [1] [] [1] "{\"a\" : 1}"
+
+query error (22004)
+SELECT json_object(null VALUE 1)
+
+query error (42846)
+SELECT json_object('a' VALUE 1 RETURNING int)
+
+query ?
+SELECT json_object('a' VALUE 1, 'a' VALUE 2), json_object('a' VALUE 1, 'a' VALUE 2 RETURNING jsonb)
+----
+"{\"a\" : 1, \"a\" : 2}" "{\"a\": 2}"
+
+query ?
+SELECT json_array((SELECT 1))
+----
+[1]
+
+query ?
+SELECT json_object('d' VALUE d, 'l' VALUE json_array(d, x)) FROM (VALUES ('2026-01-01'::date, '[1, 2]'::json)) v(d, x)
+----
+"{\"d\" : \"2026-01-01\", \"l\" : [\"2026-01-01\", [1, 2]]}"
+
+query ?
+SELECT json_object(1 VALUE 2)
+----
+"{\"1\" : 2}"
+
+query ?
+SELECT json_object(1: 2)
+----
+"{\"1\" : 2}"
+
+query ?
+SELECT json_object('a' VALUE 1, 'b' VALUE null), json_object('a': 1, 'b': 'x'), json_object('a' VALUE 1, 'b' VALUE null ABSENT ON NULL), json_object('a' VALUE 1 RETURNING jsonb), json_object('c' VALUE null NULL ON NULL RETURNING jsonb), json_object()
+----
+"{\"a\" : 1, \"b\" : null}" "{\"a\" : 1, \"b\" : \"x\"}" "{\"a\" : 1}" "{\"a\": 1}" "{\"c\": null}" {}
+
+query ?
+SELECT json_array(1, null ABSENT ON NULL), json_array(1, null NULL ON NULL)
+----
+[1] "[1, null]"

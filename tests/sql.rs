@@ -204,7 +204,7 @@ async fn a_client_can_choose_the_types_of_parameters() {
             .unwrap();
         assert_eq!(statement.columns()[0].type_(), &result, "{chosen}");
     }
-    let refused = client.prepare_typed("SELECT $1", &[Type::JSON]).await;
+    let refused = client.prepare_typed("SELECT $1", &[Type::POINT]).await;
     let error = refused.unwrap_err();
     assert_eq!(error.code(), Some(&SqlState::FEATURE_NOT_SUPPORTED));
 }
@@ -481,7 +481,7 @@ async fn what_is_not_supported_is_refused() {
         "SELECT * INTO u FROM t",
         "CREATE SEQUENCE s",
         "INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET (a, b) = (2, 'y')",
-        "CREATE TABLE u (a int PRIMARY KEY, b interval)",
+        "CREATE TABLE u (a int PRIMARY KEY, b time with time zone)",
         "CREATE TABLE u (a int PRIMARY KEY, b int, UNIQUE (b) INCLUDE (a))",
         "CREATE TABLE u (a int PRIMARY KEY, b timestamptz CHECK (b < now()))",
         "CREATE TABLE u (a int PRIMARY KEY REFERENCES t (a) ON DELETE CASCADE)",
@@ -1582,7 +1582,7 @@ async fn messages_say_what_is_wrong() {
         ("UPDATE t SET a = now()", "column \"a\""),
         ("UPDATE t SET c = NULL", "column \"c\" of relation \"t\""),
         ("CREATE TABLE u (a int)", "needs a primary key"),
-        ("CREATE TABLE u (a json PRIMARY KEY)", "The types are"),
+        ("CREATE TABLE u (a xml PRIMARY KEY)", "The types are"),
         ("BEGIN; SELECT * FROM u", "relation \"u\" does not exist"),
     ] {
         let error = client.batch_execute(sql).await.unwrap_err();

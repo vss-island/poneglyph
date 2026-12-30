@@ -173,8 +173,8 @@ FROM entries ORDER BY account, id;
 - In `SELECT * FROM (SELECT account, id, sum(amount) OVER (PARTITION BY account ORDER BY id) FROM entries) AS x WHERE account = 7`, only the
   entries of one account are read. That works for columns that every function in the inner query has in its `PARTITION BY`, except for those
   of type `numeric`.
-- Frames can be `ROWS`, `GROUPS` or `RANGE`. How far a `RANGE` goes can be given for numbers, but not for dates, because there is no
-  `interval`.
+- Frames can be `ROWS`, `GROUPS` or `RANGE`. How far a `RANGE` goes is a number, or an interval such as `RANGE interval '7 days' PRECEDING` for
+  dates and times.
 - What the functions need is computed for every row, even where a function doesn't look at it. So `lag(amount, 1, 1 / (id - 1))` fails if there
   is a row 1, although only the first row needs the third value.
 - `percent_rank`, `cume_dist`, `EXCLUDE` and `DISTINCT` in a function with `OVER` don't exist.

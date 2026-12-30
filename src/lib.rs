@@ -35,6 +35,8 @@ pub use server::{serve, serve_until};
 pub use sql::Database;
 pub use sql::error::SqlError;
 pub use sql::float::{Double, Real};
+pub use sql::interval::Interval;
+pub use sql::json::Jsonb;
 pub use sql::value::{Type, Value};
 pub use types::{Error, Reject, ShardId};
 pub use uuid::Uuid;

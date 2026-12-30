@@ -1,3 +1,5 @@
+import datetime
+
 import django.db.models.deletion
 from django.db import migrations, models
 
@@ -26,6 +28,8 @@ class Migration(migrations.Migration):
                 ("at", models.TimeField(db_index=True)),
                 ("made", models.DateTimeField(auto_now=True)),
                 ("photo", models.BinaryField(null=True)),
+                ("details", models.JSONField(default=dict)),
+                ("lasted", models.DurationField(default=datetime.timedelta(seconds=60))),
             ],
         ),
         migrations.CreateModel(

@@ -3,6 +3,7 @@
 import asyncio
 import datetime
 import decimal
+import json
 import pathlib
 import re
 import sys
@@ -11,11 +12,13 @@ import uuid
 import asyncpg
 import pg8000.dbapi
 import psycopg
+from psycopg.types.json import Json, Jsonb
 
 HOST, PORT = "127.0.0.1", int(sys.argv[1])
 TABLE = """CREATE TABLE {} (
     id uuid PRIMARY KEY, n numeric, i int, b bigint, s text, at timestamptz, day date, is_open bool,
-    d double precision, r real, local timestamp, clock time, raw bytea
+    d double precision, r real, local timestamp, clock time, raw bytea,
+    span interval
 )"""
 UTC = datetime.timezone.utc
 ROWS = [
@@ -33,6 +36,7 @@ ROWS = [
         datetime.datetime(2026, 12, 28, 23, 59, 59, 999999),
         datetime.time(23, 59, 59, 999999),
         bytes(range(256)),
+        datetime.timedelta(days=-400, seconds=5, microseconds=7),
     ),
     (
         uuid.uuid4(),
@@ -48,9 +52,13 @@ ROWS = [
         datetime.datetime(1969, 7, 20),
         datetime.time(0),
         b"",
+        datetime.timedelta(0),
     ),
-    (uuid.uuid4(), *[None] * 12),
+    (uuid.uuid4(), *[None] * 13),
 ]
+
+
+DOCUMENTS = [{"a": [1, 2.5, None], "é": "☃\n"}, [True, {}], "text", None, 7]
 
 
 def check(found, expected):
@@ -63,7 +71,7 @@ def by_id(rows):
 
 def with_psycopg():
     config = dict(host=HOST, port=PORT, user="test", dbname="test")
-    insert = "INSERT INTO a VALUES (" + ", ".join(["%s"] * 13) + ")"
+    insert = "INSERT INTO a VALUES (" + ", ".join(["%s"] * 14) + ")"
     with psycopg.connect(**config) as connection:
         connection.execute(TABLE.format("a"))
     # Leaving the block commits, and an error rolls back.
@@ -96,6 +104,15 @@ def with_psycopg():
             raise AssertionError("a duplicate was accepted")
         except psycopg.errors.UniqueViolation:
             pass
+        connection.execute("CREATE TABLE documents (id int PRIMARY KEY, d jsonb, source json)")
+        values = [(n, Jsonb(d), Json(d)) for n, d in enumerate(DOCUMENTS)]
+        with connection.cursor() as cursor:
+            cursor.executemany("INSERT INTO documents VALUES (%s, %s, %s)", values)
+        for binary in (False, True):
+            found = connection.execute("SELECT * FROM documents ORDER BY id", binary=binary).fetchall()
+            check(found, [(n, d, d) for n, d in enumerate(DOCUMENTS)])
+        found = connection.execute("SELECT id FROM documents WHERE d @> %s", (Jsonb({"a": [1]}),)).fetchall()
+        check(found, [(0,)])
         with connection.pipeline():
             answers = [connection.execute("SELECT %s::int + 1", (n,)) for n in range(5)]
         check([a.fetchone()[0] for a in answers], [1, 2, 3, 4, 5])
@@ -125,7 +142,7 @@ def as_documented():
 async def with_asyncpg():
     connection = await asyncpg.connect(host=HOST, port=PORT, user="test", database="test")
     await connection.execute(TABLE.format("b"))
-    await connection.executemany("INSERT INTO b VALUES (" + ", ".join(f"${n}" for n in range(1, 14)) + ")", ROWS)
+    await connection.executemany("INSERT INTO b VALUES (" + ", ".join(f"${n}" for n in range(1, 15)) + ")", ROWS)
     check(by_id(await connection.fetch("SELECT * FROM b")), sorted(ROWS))
     try:
         async with connection.transaction():
@@ -152,6 +169,12 @@ async def with_asyncpg():
     query = "SELECT array_agg(id ORDER BY id), array_agg(day ORDER BY id), 'b'::regclass FROM b WHERE id = ANY($1)"
     days = [row[6] for row in sorted(ROWS[:2], key=lambda row: row[0])]
     check(tuple(await connection.fetchrow(query, ids)), (ids, days, "b"))
+    # It sends and gets JSON as text, in the binary format too.
+    texts = [json.dumps(d) for d in DOCUMENTS]
+    query = "SELECT $1::jsonb, $1::jsonb = d, $2::json FROM documents WHERE id = $3"
+    for n, text in enumerate(texts):
+        first, is_same, last = await connection.fetchrow(query, text, text, n)
+        check((json.loads(first), is_same, last), (DOCUMENTS[n], True, text))
     await connection.close()
 
     # Many connections at once, on one row.
@@ -167,16 +190,18 @@ def with_pg8000():
     cursor = connection.cursor()
     cursor.execute(TABLE.format("c"))
     connection.commit()
-    cursor.executemany("INSERT INTO c VALUES (" + ", ".join(["%s"] * 13) + ")", ROWS)
+    cursor.executemany("INSERT INTO c VALUES (" + ", ".join(["%s"] * 14) + ")", ROWS)
     connection.rollback()
     cursor.execute("SELECT count(*) FROM c")
     check(cursor.fetchone()[0], 0)
-    cursor.executemany("INSERT INTO c VALUES (" + ", ".join(["%s"] * 13) + ")", ROWS)
+    cursor.executemany("INSERT INTO c VALUES (" + ", ".join(["%s"] * 14) + ")", ROWS)
     connection.commit()
     cursor.execute("SELECT * FROM c")
     check(by_id(cursor.fetchall()), sorted(ROWS))
     cursor.execute("SELECT %s::int[], array_agg(s ORDER BY s) FROM c", ([1, 2],))
     check(cursor.fetchone(), [[1, 2], sorted((r[4] for r in ROWS), key=lambda s: (s is None, s))])
+    cursor.execute("SELECT d, source, %s::jsonb FROM documents ORDER BY id", (json.dumps(DOCUMENTS),))
+    check(list(map(list, cursor.fetchall())), [[d, d, DOCUMENTS] for d in DOCUMENTS])
     connection.close()
 
 

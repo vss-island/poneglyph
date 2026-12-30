@@ -21,8 +21,8 @@ use sqlparser::ast::{
 
 use super::check::{constraint_name, plan_checks, renamed_condition};
 use super::create_table::{
-    MAX_COLUMNS, NewColumn, check_name, numbered, plan_column, plan_default, plan_numbers,
-    plan_unique, unsupported_constraint,
+    MAX_COLUMNS, NewColumn, check_key_type, check_name, numbered, plan_column, plan_default,
+    plan_numbers, plan_unique, unsupported_constraint,
 };
 use super::parse::SEQUENCE;
 use super::reference::plan_references;
@@ -970,6 +970,9 @@ impl<'a> Draft<'a> {
 
     fn add_unique(&mut self, new: NewUnique) -> Result<(), SqlError> {
         new.check()?;
+        for index in &new.columns {
+            check_key_type(self.table.columns[*index].ty)?;
+        }
         let has_name = new.name.is_some();
         let name = new.name(&self.table, |name| {
             self.is_taken(name) || (!has_name && self.has_constraint(name))

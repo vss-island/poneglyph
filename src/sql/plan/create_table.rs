@@ -137,6 +137,10 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
             different.push(unique);
         }
     }
+    let of_uniques = different.iter().flat_map(|unique| &unique.columns);
+    for index in key.iter().chain(of_uniques) {
+        check_key_type(columns[*index].ty)?;
+    }
     for index in &key {
         columns[*index].not_null = true;
     }
@@ -171,6 +175,20 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
         uniques: different,
         if_not_exists: create.if_not_exists,
     })
+}
+
+/// Refuses JSON in a key or an index.
+pub(super) fn check_key_type(ty: Type) -> Result<(), SqlError> {
+    match ty {
+        Type::Json => {
+            let message =
+                "data type json has no default operator class for access method \"btree\"";
+            Err(SqlError::new("42704", message))
+        }
+        Type::Jsonb => Err(SqlError::unsupported("a key or an index with a jsonb")
+            .hint("Put what you look for in a column of its own.")),
+        _ => Ok(()),
+    }
 }
 
 /// The columns of a primary key or a `UNIQUE` constraint, which is `what`.

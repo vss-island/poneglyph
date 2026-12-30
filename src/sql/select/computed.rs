@@ -1,6 +1,8 @@
 //! The rows of `VALUES` and of functions in FROM.
 
 use super::*;
+use crate::sql::functions::shifted;
+use crate::sql::interval::Interval;
 use crate::sql::plan::{Computed, SetFunction, Source};
 
 /// The most numbers that `generate_series` counts, because nothing can stop it.
@@ -59,8 +61,10 @@ pub(super) fn check_series(index: usize) -> Result<(), SqlError> {
 pub(super) enum Items<'a> {
     List(&'a [Value]),
     Position,
-    /// The first number, the step to the next one, and how many there are.
-    Numbers(i64, i64, usize),
+    /// The first number, the step to the next one, how many there are, and what makes a value of one.
+    Numbers(i64, i64, usize, fn(i64) -> Value),
+    /// Moments whose distance isn't always the same, because it has months.
+    Moments(Vec<Value>),
 }
 
 /// How many rows a function returns, if that is known before it runs.
@@ -95,25 +99,63 @@ impl<'a> Items<'a> {
                     let message = "step size cannot equal zero";
                     return Err(SqlError::new(code::INVALID_PARAMETER, message));
                 }
-                let distance = i128::from(*last) - i128::from(*first);
-                let steps = distance / i128::from(*step);
-                // The sign is lost if there is less than one step.
-                let is_empty = distance != 0 && (distance < 0) != (*step < 0);
-                let count = if is_empty { 0 } else { steps + 1 };
-                // Nobody gets further than to the one that is too many, but a LIMIT can come before that.
-                let count = count.min(MAX_SERIES as i128 + 1);
-                Self::Numbers(*first, *step, count as usize)
+                Self::numbers(*first, *last, *step, Value::Int)
+            }
+            (SetFunction::Series, [first, last, Value::Interval(step)]) => {
+                let (first, last, make) = match (first, last) {
+                    (Value::Timestamp(first), Value::Timestamp(last)) => {
+                        (*first, *last, Value::Timestamp as fn(i64) -> Value)
+                    }
+                    (Value::Timestamptz(first), Value::Timestamptz(last)) => {
+                        (*first, *last, Value::Timestamptz as fn(i64) -> Value)
+                    }
+                    _ => return Ok(Self::List(&[])),
+                };
+                let direction = step.cmp(&Interval::default());
+                if direction.is_eq() {
+                    let message = "step size cannot equal zero";
+                    return Err(SqlError::new(code::INVALID_PARAMETER, message));
+                }
+                if step.months == 0
+                    && let Some(step) = shifted(0, *step)
+                {
+                    return Ok(Self::numbers(first, last, step, make));
+                }
+                let mut moments = Vec::new();
+                let mut at = first;
+                while at == last || at.cmp(&last) != direction {
+                    moments.push(make(at));
+                    if moments.len() > MAX_SERIES {
+                        break;
+                    }
+                    at = shifted(at, *step).ok_or_else(|| {
+                        SqlError::new(code::DATETIME_OUT_OF_RANGE, "timestamp out of range")
+                    })?;
+                }
+                Self::Moments(moments)
             }
             // One of the arguments is null, or there is never anything.
             _ => Self::List(&[]),
         })
     }
 
+    fn numbers(first: i64, last: i64, step: i64, make: fn(i64) -> Value) -> Self {
+        let distance = i128::from(last) - i128::from(first);
+        let steps = distance / i128::from(step);
+        // The sign is lost if there is less than one step.
+        let is_empty = distance != 0 && (distance < 0) != (step < 0);
+        let count = if is_empty { 0 } else { steps + 1 };
+        // Nobody gets further than to the one that is too many, but a LIMIT can come before that.
+        let count = count.min(MAX_SERIES as i128 + 1);
+        Self::Numbers(first, step, count as usize, make)
+    }
+
     pub fn len(&self) -> usize {
         match self {
             Self::List(items) => items.len(),
             Self::Position => 0,
-            Self::Numbers(_, _, count) => *count,
+            Self::Numbers(_, _, count, _) => *count,
+            Self::Moments(moments) => moments.len(),
         }
     }
 
@@ -122,9 +164,10 @@ impl<'a> Items<'a> {
         match self {
             Self::List(items) => items.get(index).cloned().unwrap_or(Value::Null),
             Self::Position => Value::Int(index as i64 + 1),
-            Self::Numbers(first, step, count) if index < *count => {
+            Self::Moments(moments) => moments.get(index).cloned().unwrap_or(Value::Null),
+            Self::Numbers(first, step, count, make) if index < *count => {
                 // The product can be too large for the type, but the sum isn't, so this comes out right.
-                Value::Int(first.wrapping_add(step.wrapping_mul(index as i64)))
+                make(first.wrapping_add(step.wrapping_mul(index as i64)))
             }
             Self::Numbers(..) => Value::Null,
         }

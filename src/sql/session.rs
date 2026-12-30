@@ -2447,7 +2447,10 @@ impl Open {
         }
         // Nobody knows how much work long values are for the shard.
         let is_long = |column: &Column| match column.limit {
-            Limit::None => matches!(column.ty, Type::Text | Type::Numeric | Type::Bytea),
+            Limit::None => matches!(
+                column.ty,
+                Type::Text | Type::Numeric | Type::Bytea | Type::Json | Type::Jsonb
+            ),
             Limit::Length(most) => most > MAX_SHORT,
             Limit::Digits(..) | Limit::Seconds(_) => false,
         };

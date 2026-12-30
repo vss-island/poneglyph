@@ -6470,3 +6470,1253 @@ query ?
 SELECT CAST(NULL AS bytea) = CAST(NULL AS bytea), CAST(NULL AS bytea) <> CAST(NULL AS bytea), CAST(NULL AS bytea) < CAST(NULL AS bytea), CAST(NULL AS bytea) <= CAST(NULL AS bytea), CAST(NULL AS bytea) > CAST(NULL AS bytea), CAST(NULL AS bytea) >= CAST(NULL AS bytea), CAST(NULL AS bytea) IS DISTINCT FROM CAST(NULL AS bytea), CAST(NULL AS bytea) IS NOT DISTINCT FROM CAST(NULL AS bytea)
 ----
 NULL NULL NULL NULL NULL NULL f t
+
+query ?
+SELECT CAST('-1 days' AS interval) = CAST('-1 days' AS interval), CAST('-1 days' AS interval) <> CAST('-1 days' AS interval), CAST('-1 days' AS interval) < CAST('-1 days' AS interval), CAST('-1 days' AS interval) <= CAST('-1 days' AS interval), CAST('-1 days' AS interval) > CAST('-1 days' AS interval), CAST('-1 days' AS interval) >= CAST('-1 days' AS interval), CAST('-1 days' AS interval) IS DISTINCT FROM CAST('-1 days' AS interval), CAST('-1 days' AS interval) IS NOT DISTINCT FROM CAST('-1 days' AS interval)
+----
+t f f t f t f t
+
+query ?
+SELECT CAST('-1 days' AS interval) = CAST('-00:00:00.000001' AS interval), CAST('-1 days' AS interval) <> CAST('-00:00:00.000001' AS interval), CAST('-1 days' AS interval) < CAST('-00:00:00.000001' AS interval), CAST('-1 days' AS interval) <= CAST('-00:00:00.000001' AS interval), CAST('-1 days' AS interval) > CAST('-00:00:00.000001' AS interval), CAST('-1 days' AS interval) >= CAST('-00:00:00.000001' AS interval), CAST('-1 days' AS interval) IS DISTINCT FROM CAST('-00:00:00.000001' AS interval), CAST('-1 days' AS interval) IS NOT DISTINCT FROM CAST('-00:00:00.000001' AS interval)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('-1 days' AS interval) = CAST('00:00:00' AS interval), CAST('-1 days' AS interval) <> CAST('00:00:00' AS interval), CAST('-1 days' AS interval) < CAST('00:00:00' AS interval), CAST('-1 days' AS interval) <= CAST('00:00:00' AS interval), CAST('-1 days' AS interval) > CAST('00:00:00' AS interval), CAST('-1 days' AS interval) >= CAST('00:00:00' AS interval), CAST('-1 days' AS interval) IS DISTINCT FROM CAST('00:00:00' AS interval), CAST('-1 days' AS interval) IS NOT DISTINCT FROM CAST('00:00:00' AS interval)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('-1 days' AS interval) = CAST('04:05:06.7' AS interval), CAST('-1 days' AS interval) <> CAST('04:05:06.7' AS interval), CAST('-1 days' AS interval) < CAST('04:05:06.7' AS interval), CAST('-1 days' AS interval) <= CAST('04:05:06.7' AS interval), CAST('-1 days' AS interval) > CAST('04:05:06.7' AS interval), CAST('-1 days' AS interval) >= CAST('04:05:06.7' AS interval), CAST('-1 days' AS interval) IS DISTINCT FROM CAST('04:05:06.7' AS interval), CAST('-1 days' AS interval) IS NOT DISTINCT FROM CAST('04:05:06.7' AS interval)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('-1 days' AS interval) = CAST('1 day' AS interval), CAST('-1 days' AS interval) <> CAST('1 day' AS interval), CAST('-1 days' AS interval) < CAST('1 day' AS interval), CAST('-1 days' AS interval) <= CAST('1 day' AS interval), CAST('-1 days' AS interval) > CAST('1 day' AS interval), CAST('-1 days' AS interval) >= CAST('1 day' AS interval), CAST('-1 days' AS interval) IS DISTINCT FROM CAST('1 day' AS interval), CAST('-1 days' AS interval) IS NOT DISTINCT FROM CAST('1 day' AS interval)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('-1 days' AS interval) = CAST('1 mon -1 days' AS interval), CAST('-1 days' AS interval) <> CAST('1 mon -1 days' AS interval), CAST('-1 days' AS interval) < CAST('1 mon -1 days' AS interval), CAST('-1 days' AS interval) <= CAST('1 mon -1 days' AS interval), CAST('-1 days' AS interval) > CAST('1 mon -1 days' AS interval), CAST('-1 days' AS interval) >= CAST('1 mon -1 days' AS interval), CAST('-1 days' AS interval) IS DISTINCT FROM CAST('1 mon -1 days' AS interval), CAST('-1 days' AS interval) IS NOT DISTINCT FROM CAST('1 mon -1 days' AS interval)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('-1 days' AS interval) = CAST('1 mon' AS interval), CAST('-1 days' AS interval) <> CAST('1 mon' AS interval), CAST('-1 days' AS interval) < CAST('1 mon' AS interval), CAST('-1 days' AS interval) <= CAST('1 mon' AS interval), CAST('-1 days' AS interval) > CAST('1 mon' AS interval), CAST('-1 days' AS interval) >= CAST('1 mon' AS interval), CAST('-1 days' AS interval) IS DISTINCT FROM CAST('1 mon' AS interval), CAST('-1 days' AS interval) IS NOT DISTINCT FROM CAST('1 mon' AS interval)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('-1 days' AS interval) = CAST('1 year 2 mons 3 days' AS interval), CAST('-1 days' AS interval) <> CAST('1 year 2 mons 3 days' AS interval), CAST('-1 days' AS interval) < CAST('1 year 2 mons 3 days' AS interval), CAST('-1 days' AS interval) <= CAST('1 year 2 mons 3 days' AS interval), CAST('-1 days' AS interval) > CAST('1 year 2 mons 3 days' AS interval), CAST('-1 days' AS interval) >= CAST('1 year 2 mons 3 days' AS interval), CAST('-1 days' AS interval) IS DISTINCT FROM CAST('1 year 2 mons 3 days' AS interval), CAST('-1 days' AS interval) IS NOT DISTINCT FROM CAST('1 year 2 mons 3 days' AS interval)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('-1 days' AS interval) = CAST(NULL AS interval), CAST('-1 days' AS interval) <> CAST(NULL AS interval), CAST('-1 days' AS interval) < CAST(NULL AS interval), CAST('-1 days' AS interval) <= CAST(NULL AS interval), CAST('-1 days' AS interval) > CAST(NULL AS interval), CAST('-1 days' AS interval) >= CAST(NULL AS interval), CAST('-1 days' AS interval) IS DISTINCT FROM CAST(NULL AS interval), CAST('-1 days' AS interval) IS NOT DISTINCT FROM CAST(NULL AS interval)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST('-00:00:00.000001' AS interval) = CAST('-1 days' AS interval), CAST('-00:00:00.000001' AS interval) <> CAST('-1 days' AS interval), CAST('-00:00:00.000001' AS interval) < CAST('-1 days' AS interval), CAST('-00:00:00.000001' AS interval) <= CAST('-1 days' AS interval), CAST('-00:00:00.000001' AS interval) > CAST('-1 days' AS interval), CAST('-00:00:00.000001' AS interval) >= CAST('-1 days' AS interval), CAST('-00:00:00.000001' AS interval) IS DISTINCT FROM CAST('-1 days' AS interval), CAST('-00:00:00.000001' AS interval) IS NOT DISTINCT FROM CAST('-1 days' AS interval)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('-00:00:00.000001' AS interval) = CAST('-00:00:00.000001' AS interval), CAST('-00:00:00.000001' AS interval) <> CAST('-00:00:00.000001' AS interval), CAST('-00:00:00.000001' AS interval) < CAST('-00:00:00.000001' AS interval), CAST('-00:00:00.000001' AS interval) <= CAST('-00:00:00.000001' AS interval), CAST('-00:00:00.000001' AS interval) > CAST('-00:00:00.000001' AS interval), CAST('-00:00:00.000001' AS interval) >= CAST('-00:00:00.000001' AS interval), CAST('-00:00:00.000001' AS interval) IS DISTINCT FROM CAST('-00:00:00.000001' AS interval), CAST('-00:00:00.000001' AS interval) IS NOT DISTINCT FROM CAST('-00:00:00.000001' AS interval)
+----
+t f f t f t f t
+
+query ?
+SELECT CAST('-00:00:00.000001' AS interval) = CAST('00:00:00' AS interval), CAST('-00:00:00.000001' AS interval) <> CAST('00:00:00' AS interval), CAST('-00:00:00.000001' AS interval) < CAST('00:00:00' AS interval), CAST('-00:00:00.000001' AS interval) <= CAST('00:00:00' AS interval), CAST('-00:00:00.000001' AS interval) > CAST('00:00:00' AS interval), CAST('-00:00:00.000001' AS interval) >= CAST('00:00:00' AS interval), CAST('-00:00:00.000001' AS interval) IS DISTINCT FROM CAST('00:00:00' AS interval), CAST('-00:00:00.000001' AS interval) IS NOT DISTINCT FROM CAST('00:00:00' AS interval)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('-00:00:00.000001' AS interval) = CAST('04:05:06.7' AS interval), CAST('-00:00:00.000001' AS interval) <> CAST('04:05:06.7' AS interval), CAST('-00:00:00.000001' AS interval) < CAST('04:05:06.7' AS interval), CAST('-00:00:00.000001' AS interval) <= CAST('04:05:06.7' AS interval), CAST('-00:00:00.000001' AS interval) > CAST('04:05:06.7' AS interval), CAST('-00:00:00.000001' AS interval) >= CAST('04:05:06.7' AS interval), CAST('-00:00:00.000001' AS interval) IS DISTINCT FROM CAST('04:05:06.7' AS interval), CAST('-00:00:00.000001' AS interval) IS NOT DISTINCT FROM CAST('04:05:06.7' AS interval)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('-00:00:00.000001' AS interval) = CAST('1 day' AS interval), CAST('-00:00:00.000001' AS interval) <> CAST('1 day' AS interval), CAST('-00:00:00.000001' AS interval) < CAST('1 day' AS interval), CAST('-00:00:00.000001' AS interval) <= CAST('1 day' AS interval), CAST('-00:00:00.000001' AS interval) > CAST('1 day' AS interval), CAST('-00:00:00.000001' AS interval) >= CAST('1 day' AS interval), CAST('-00:00:00.000001' AS interval) IS DISTINCT FROM CAST('1 day' AS interval), CAST('-00:00:00.000001' AS interval) IS NOT DISTINCT FROM CAST('1 day' AS interval)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('-00:00:00.000001' AS interval) = CAST('1 mon -1 days' AS interval), CAST('-00:00:00.000001' AS interval) <> CAST('1 mon -1 days' AS interval), CAST('-00:00:00.000001' AS interval) < CAST('1 mon -1 days' AS interval), CAST('-00:00:00.000001' AS interval) <= CAST('1 mon -1 days' AS interval), CAST('-00:00:00.000001' AS interval) > CAST('1 mon -1 days' AS interval), CAST('-00:00:00.000001' AS interval) >= CAST('1 mon -1 days' AS interval), CAST('-00:00:00.000001' AS interval) IS DISTINCT FROM CAST('1 mon -1 days' AS interval), CAST('-00:00:00.000001' AS interval) IS NOT DISTINCT FROM CAST('1 mon -1 days' AS interval)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('-00:00:00.000001' AS interval) = CAST('1 mon' AS interval), CAST('-00:00:00.000001' AS interval) <> CAST('1 mon' AS interval), CAST('-00:00:00.000001' AS interval) < CAST('1 mon' AS interval), CAST('-00:00:00.000001' AS interval) <= CAST('1 mon' AS interval), CAST('-00:00:00.000001' AS interval) > CAST('1 mon' AS interval), CAST('-00:00:00.000001' AS interval) >= CAST('1 mon' AS interval), CAST('-00:00:00.000001' AS interval) IS DISTINCT FROM CAST('1 mon' AS interval), CAST('-00:00:00.000001' AS interval) IS NOT DISTINCT FROM CAST('1 mon' AS interval)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('-00:00:00.000001' AS interval) = CAST('1 year 2 mons 3 days' AS interval), CAST('-00:00:00.000001' AS interval) <> CAST('1 year 2 mons 3 days' AS interval), CAST('-00:00:00.000001' AS interval) < CAST('1 year 2 mons 3 days' AS interval), CAST('-00:00:00.000001' AS interval) <= CAST('1 year 2 mons 3 days' AS interval), CAST('-00:00:00.000001' AS interval) > CAST('1 year 2 mons 3 days' AS interval), CAST('-00:00:00.000001' AS interval) >= CAST('1 year 2 mons 3 days' AS interval), CAST('-00:00:00.000001' AS interval) IS DISTINCT FROM CAST('1 year 2 mons 3 days' AS interval), CAST('-00:00:00.000001' AS interval) IS NOT DISTINCT FROM CAST('1 year 2 mons 3 days' AS interval)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('-00:00:00.000001' AS interval) = CAST(NULL AS interval), CAST('-00:00:00.000001' AS interval) <> CAST(NULL AS interval), CAST('-00:00:00.000001' AS interval) < CAST(NULL AS interval), CAST('-00:00:00.000001' AS interval) <= CAST(NULL AS interval), CAST('-00:00:00.000001' AS interval) > CAST(NULL AS interval), CAST('-00:00:00.000001' AS interval) >= CAST(NULL AS interval), CAST('-00:00:00.000001' AS interval) IS DISTINCT FROM CAST(NULL AS interval), CAST('-00:00:00.000001' AS interval) IS NOT DISTINCT FROM CAST(NULL AS interval)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST('00:00:00' AS interval) = CAST('-1 days' AS interval), CAST('00:00:00' AS interval) <> CAST('-1 days' AS interval), CAST('00:00:00' AS interval) < CAST('-1 days' AS interval), CAST('00:00:00' AS interval) <= CAST('-1 days' AS interval), CAST('00:00:00' AS interval) > CAST('-1 days' AS interval), CAST('00:00:00' AS interval) >= CAST('-1 days' AS interval), CAST('00:00:00' AS interval) IS DISTINCT FROM CAST('-1 days' AS interval), CAST('00:00:00' AS interval) IS NOT DISTINCT FROM CAST('-1 days' AS interval)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('00:00:00' AS interval) = CAST('-00:00:00.000001' AS interval), CAST('00:00:00' AS interval) <> CAST('-00:00:00.000001' AS interval), CAST('00:00:00' AS interval) < CAST('-00:00:00.000001' AS interval), CAST('00:00:00' AS interval) <= CAST('-00:00:00.000001' AS interval), CAST('00:00:00' AS interval) > CAST('-00:00:00.000001' AS interval), CAST('00:00:00' AS interval) >= CAST('-00:00:00.000001' AS interval), CAST('00:00:00' AS interval) IS DISTINCT FROM CAST('-00:00:00.000001' AS interval), CAST('00:00:00' AS interval) IS NOT DISTINCT FROM CAST('-00:00:00.000001' AS interval)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('00:00:00' AS interval) = CAST('00:00:00' AS interval), CAST('00:00:00' AS interval) <> CAST('00:00:00' AS interval), CAST('00:00:00' AS interval) < CAST('00:00:00' AS interval), CAST('00:00:00' AS interval) <= CAST('00:00:00' AS interval), CAST('00:00:00' AS interval) > CAST('00:00:00' AS interval), CAST('00:00:00' AS interval) >= CAST('00:00:00' AS interval), CAST('00:00:00' AS interval) IS DISTINCT FROM CAST('00:00:00' AS interval), CAST('00:00:00' AS interval) IS NOT DISTINCT FROM CAST('00:00:00' AS interval)
+----
+t f f t f t f t
+
+query ?
+SELECT CAST('00:00:00' AS interval) = CAST('04:05:06.7' AS interval), CAST('00:00:00' AS interval) <> CAST('04:05:06.7' AS interval), CAST('00:00:00' AS interval) < CAST('04:05:06.7' AS interval), CAST('00:00:00' AS interval) <= CAST('04:05:06.7' AS interval), CAST('00:00:00' AS interval) > CAST('04:05:06.7' AS interval), CAST('00:00:00' AS interval) >= CAST('04:05:06.7' AS interval), CAST('00:00:00' AS interval) IS DISTINCT FROM CAST('04:05:06.7' AS interval), CAST('00:00:00' AS interval) IS NOT DISTINCT FROM CAST('04:05:06.7' AS interval)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('00:00:00' AS interval) = CAST('1 day' AS interval), CAST('00:00:00' AS interval) <> CAST('1 day' AS interval), CAST('00:00:00' AS interval) < CAST('1 day' AS interval), CAST('00:00:00' AS interval) <= CAST('1 day' AS interval), CAST('00:00:00' AS interval) > CAST('1 day' AS interval), CAST('00:00:00' AS interval) >= CAST('1 day' AS interval), CAST('00:00:00' AS interval) IS DISTINCT FROM CAST('1 day' AS interval), CAST('00:00:00' AS interval) IS NOT DISTINCT FROM CAST('1 day' AS interval)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('00:00:00' AS interval) = CAST('1 mon -1 days' AS interval), CAST('00:00:00' AS interval) <> CAST('1 mon -1 days' AS interval), CAST('00:00:00' AS interval) < CAST('1 mon -1 days' AS interval), CAST('00:00:00' AS interval) <= CAST('1 mon -1 days' AS interval), CAST('00:00:00' AS interval) > CAST('1 mon -1 days' AS interval), CAST('00:00:00' AS interval) >= CAST('1 mon -1 days' AS interval), CAST('00:00:00' AS interval) IS DISTINCT FROM CAST('1 mon -1 days' AS interval), CAST('00:00:00' AS interval) IS NOT DISTINCT FROM CAST('1 mon -1 days' AS interval)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('00:00:00' AS interval) = CAST('1 mon' AS interval), CAST('00:00:00' AS interval) <> CAST('1 mon' AS interval), CAST('00:00:00' AS interval) < CAST('1 mon' AS interval), CAST('00:00:00' AS interval) <= CAST('1 mon' AS interval), CAST('00:00:00' AS interval) > CAST('1 mon' AS interval), CAST('00:00:00' AS interval) >= CAST('1 mon' AS interval), CAST('00:00:00' AS interval) IS DISTINCT FROM CAST('1 mon' AS interval), CAST('00:00:00' AS interval) IS NOT DISTINCT FROM CAST('1 mon' AS interval)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('00:00:00' AS interval) = CAST('1 year 2 mons 3 days' AS interval), CAST('00:00:00' AS interval) <> CAST('1 year 2 mons 3 days' AS interval), CAST('00:00:00' AS interval) < CAST('1 year 2 mons 3 days' AS interval), CAST('00:00:00' AS interval) <= CAST('1 year 2 mons 3 days' AS interval), CAST('00:00:00' AS interval) > CAST('1 year 2 mons 3 days' AS interval), CAST('00:00:00' AS interval) >= CAST('1 year 2 mons 3 days' AS interval), CAST('00:00:00' AS interval) IS DISTINCT FROM CAST('1 year 2 mons 3 days' AS interval), CAST('00:00:00' AS interval) IS NOT DISTINCT FROM CAST('1 year 2 mons 3 days' AS interval)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('00:00:00' AS interval) = CAST(NULL AS interval), CAST('00:00:00' AS interval) <> CAST(NULL AS interval), CAST('00:00:00' AS interval) < CAST(NULL AS interval), CAST('00:00:00' AS interval) <= CAST(NULL AS interval), CAST('00:00:00' AS interval) > CAST(NULL AS interval), CAST('00:00:00' AS interval) >= CAST(NULL AS interval), CAST('00:00:00' AS interval) IS DISTINCT FROM CAST(NULL AS interval), CAST('00:00:00' AS interval) IS NOT DISTINCT FROM CAST(NULL AS interval)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST('04:05:06.7' AS interval) = CAST('-1 days' AS interval), CAST('04:05:06.7' AS interval) <> CAST('-1 days' AS interval), CAST('04:05:06.7' AS interval) < CAST('-1 days' AS interval), CAST('04:05:06.7' AS interval) <= CAST('-1 days' AS interval), CAST('04:05:06.7' AS interval) > CAST('-1 days' AS interval), CAST('04:05:06.7' AS interval) >= CAST('-1 days' AS interval), CAST('04:05:06.7' AS interval) IS DISTINCT FROM CAST('-1 days' AS interval), CAST('04:05:06.7' AS interval) IS NOT DISTINCT FROM CAST('-1 days' AS interval)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('04:05:06.7' AS interval) = CAST('-00:00:00.000001' AS interval), CAST('04:05:06.7' AS interval) <> CAST('-00:00:00.000001' AS interval), CAST('04:05:06.7' AS interval) < CAST('-00:00:00.000001' AS interval), CAST('04:05:06.7' AS interval) <= CAST('-00:00:00.000001' AS interval), CAST('04:05:06.7' AS interval) > CAST('-00:00:00.000001' AS interval), CAST('04:05:06.7' AS interval) >= CAST('-00:00:00.000001' AS interval), CAST('04:05:06.7' AS interval) IS DISTINCT FROM CAST('-00:00:00.000001' AS interval), CAST('04:05:06.7' AS interval) IS NOT DISTINCT FROM CAST('-00:00:00.000001' AS interval)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('04:05:06.7' AS interval) = CAST('00:00:00' AS interval), CAST('04:05:06.7' AS interval) <> CAST('00:00:00' AS interval), CAST('04:05:06.7' AS interval) < CAST('00:00:00' AS interval), CAST('04:05:06.7' AS interval) <= CAST('00:00:00' AS interval), CAST('04:05:06.7' AS interval) > CAST('00:00:00' AS interval), CAST('04:05:06.7' AS interval) >= CAST('00:00:00' AS interval), CAST('04:05:06.7' AS interval) IS DISTINCT FROM CAST('00:00:00' AS interval), CAST('04:05:06.7' AS interval) IS NOT DISTINCT FROM CAST('00:00:00' AS interval)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('04:05:06.7' AS interval) = CAST('04:05:06.7' AS interval), CAST('04:05:06.7' AS interval) <> CAST('04:05:06.7' AS interval), CAST('04:05:06.7' AS interval) < CAST('04:05:06.7' AS interval), CAST('04:05:06.7' AS interval) <= CAST('04:05:06.7' AS interval), CAST('04:05:06.7' AS interval) > CAST('04:05:06.7' AS interval), CAST('04:05:06.7' AS interval) >= CAST('04:05:06.7' AS interval), CAST('04:05:06.7' AS interval) IS DISTINCT FROM CAST('04:05:06.7' AS interval), CAST('04:05:06.7' AS interval) IS NOT DISTINCT FROM CAST('04:05:06.7' AS interval)
+----
+t f f t f t f t
+
+query ?
+SELECT CAST('04:05:06.7' AS interval) = CAST('1 day' AS interval), CAST('04:05:06.7' AS interval) <> CAST('1 day' AS interval), CAST('04:05:06.7' AS interval) < CAST('1 day' AS interval), CAST('04:05:06.7' AS interval) <= CAST('1 day' AS interval), CAST('04:05:06.7' AS interval) > CAST('1 day' AS interval), CAST('04:05:06.7' AS interval) >= CAST('1 day' AS interval), CAST('04:05:06.7' AS interval) IS DISTINCT FROM CAST('1 day' AS interval), CAST('04:05:06.7' AS interval) IS NOT DISTINCT FROM CAST('1 day' AS interval)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('04:05:06.7' AS interval) = CAST('1 mon -1 days' AS interval), CAST('04:05:06.7' AS interval) <> CAST('1 mon -1 days' AS interval), CAST('04:05:06.7' AS interval) < CAST('1 mon -1 days' AS interval), CAST('04:05:06.7' AS interval) <= CAST('1 mon -1 days' AS interval), CAST('04:05:06.7' AS interval) > CAST('1 mon -1 days' AS interval), CAST('04:05:06.7' AS interval) >= CAST('1 mon -1 days' AS interval), CAST('04:05:06.7' AS interval) IS DISTINCT FROM CAST('1 mon -1 days' AS interval), CAST('04:05:06.7' AS interval) IS NOT DISTINCT FROM CAST('1 mon -1 days' AS interval)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('04:05:06.7' AS interval) = CAST('1 mon' AS interval), CAST('04:05:06.7' AS interval) <> CAST('1 mon' AS interval), CAST('04:05:06.7' AS interval) < CAST('1 mon' AS interval), CAST('04:05:06.7' AS interval) <= CAST('1 mon' AS interval), CAST('04:05:06.7' AS interval) > CAST('1 mon' AS interval), CAST('04:05:06.7' AS interval) >= CAST('1 mon' AS interval), CAST('04:05:06.7' AS interval) IS DISTINCT FROM CAST('1 mon' AS interval), CAST('04:05:06.7' AS interval) IS NOT DISTINCT FROM CAST('1 mon' AS interval)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('04:05:06.7' AS interval) = CAST('1 year 2 mons 3 days' AS interval), CAST('04:05:06.7' AS interval) <> CAST('1 year 2 mons 3 days' AS interval), CAST('04:05:06.7' AS interval) < CAST('1 year 2 mons 3 days' AS interval), CAST('04:05:06.7' AS interval) <= CAST('1 year 2 mons 3 days' AS interval), CAST('04:05:06.7' AS interval) > CAST('1 year 2 mons 3 days' AS interval), CAST('04:05:06.7' AS interval) >= CAST('1 year 2 mons 3 days' AS interval), CAST('04:05:06.7' AS interval) IS DISTINCT FROM CAST('1 year 2 mons 3 days' AS interval), CAST('04:05:06.7' AS interval) IS NOT DISTINCT FROM CAST('1 year 2 mons 3 days' AS interval)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('04:05:06.7' AS interval) = CAST(NULL AS interval), CAST('04:05:06.7' AS interval) <> CAST(NULL AS interval), CAST('04:05:06.7' AS interval) < CAST(NULL AS interval), CAST('04:05:06.7' AS interval) <= CAST(NULL AS interval), CAST('04:05:06.7' AS interval) > CAST(NULL AS interval), CAST('04:05:06.7' AS interval) >= CAST(NULL AS interval), CAST('04:05:06.7' AS interval) IS DISTINCT FROM CAST(NULL AS interval), CAST('04:05:06.7' AS interval) IS NOT DISTINCT FROM CAST(NULL AS interval)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST('1 day' AS interval) = CAST('-1 days' AS interval), CAST('1 day' AS interval) <> CAST('-1 days' AS interval), CAST('1 day' AS interval) < CAST('-1 days' AS interval), CAST('1 day' AS interval) <= CAST('-1 days' AS interval), CAST('1 day' AS interval) > CAST('-1 days' AS interval), CAST('1 day' AS interval) >= CAST('-1 days' AS interval), CAST('1 day' AS interval) IS DISTINCT FROM CAST('-1 days' AS interval), CAST('1 day' AS interval) IS NOT DISTINCT FROM CAST('-1 days' AS interval)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('1 day' AS interval) = CAST('-00:00:00.000001' AS interval), CAST('1 day' AS interval) <> CAST('-00:00:00.000001' AS interval), CAST('1 day' AS interval) < CAST('-00:00:00.000001' AS interval), CAST('1 day' AS interval) <= CAST('-00:00:00.000001' AS interval), CAST('1 day' AS interval) > CAST('-00:00:00.000001' AS interval), CAST('1 day' AS interval) >= CAST('-00:00:00.000001' AS interval), CAST('1 day' AS interval) IS DISTINCT FROM CAST('-00:00:00.000001' AS interval), CAST('1 day' AS interval) IS NOT DISTINCT FROM CAST('-00:00:00.000001' AS interval)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('1 day' AS interval) = CAST('00:00:00' AS interval), CAST('1 day' AS interval) <> CAST('00:00:00' AS interval), CAST('1 day' AS interval) < CAST('00:00:00' AS interval), CAST('1 day' AS interval) <= CAST('00:00:00' AS interval), CAST('1 day' AS interval) > CAST('00:00:00' AS interval), CAST('1 day' AS interval) >= CAST('00:00:00' AS interval), CAST('1 day' AS interval) IS DISTINCT FROM CAST('00:00:00' AS interval), CAST('1 day' AS interval) IS NOT DISTINCT FROM CAST('00:00:00' AS interval)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('1 day' AS interval) = CAST('04:05:06.7' AS interval), CAST('1 day' AS interval) <> CAST('04:05:06.7' AS interval), CAST('1 day' AS interval) < CAST('04:05:06.7' AS interval), CAST('1 day' AS interval) <= CAST('04:05:06.7' AS interval), CAST('1 day' AS interval) > CAST('04:05:06.7' AS interval), CAST('1 day' AS interval) >= CAST('04:05:06.7' AS interval), CAST('1 day' AS interval) IS DISTINCT FROM CAST('04:05:06.7' AS interval), CAST('1 day' AS interval) IS NOT DISTINCT FROM CAST('04:05:06.7' AS interval)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('1 day' AS interval) = CAST('1 day' AS interval), CAST('1 day' AS interval) <> CAST('1 day' AS interval), CAST('1 day' AS interval) < CAST('1 day' AS interval), CAST('1 day' AS interval) <= CAST('1 day' AS interval), CAST('1 day' AS interval) > CAST('1 day' AS interval), CAST('1 day' AS interval) >= CAST('1 day' AS interval), CAST('1 day' AS interval) IS DISTINCT FROM CAST('1 day' AS interval), CAST('1 day' AS interval) IS NOT DISTINCT FROM CAST('1 day' AS interval)
+----
+t f f t f t f t
+
+query ?
+SELECT CAST('1 day' AS interval) = CAST('1 mon -1 days' AS interval), CAST('1 day' AS interval) <> CAST('1 mon -1 days' AS interval), CAST('1 day' AS interval) < CAST('1 mon -1 days' AS interval), CAST('1 day' AS interval) <= CAST('1 mon -1 days' AS interval), CAST('1 day' AS interval) > CAST('1 mon -1 days' AS interval), CAST('1 day' AS interval) >= CAST('1 mon -1 days' AS interval), CAST('1 day' AS interval) IS DISTINCT FROM CAST('1 mon -1 days' AS interval), CAST('1 day' AS interval) IS NOT DISTINCT FROM CAST('1 mon -1 days' AS interval)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('1 day' AS interval) = CAST('1 mon' AS interval), CAST('1 day' AS interval) <> CAST('1 mon' AS interval), CAST('1 day' AS interval) < CAST('1 mon' AS interval), CAST('1 day' AS interval) <= CAST('1 mon' AS interval), CAST('1 day' AS interval) > CAST('1 mon' AS interval), CAST('1 day' AS interval) >= CAST('1 mon' AS interval), CAST('1 day' AS interval) IS DISTINCT FROM CAST('1 mon' AS interval), CAST('1 day' AS interval) IS NOT DISTINCT FROM CAST('1 mon' AS interval)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('1 day' AS interval) = CAST('1 year 2 mons 3 days' AS interval), CAST('1 day' AS interval) <> CAST('1 year 2 mons 3 days' AS interval), CAST('1 day' AS interval) < CAST('1 year 2 mons 3 days' AS interval), CAST('1 day' AS interval) <= CAST('1 year 2 mons 3 days' AS interval), CAST('1 day' AS interval) > CAST('1 year 2 mons 3 days' AS interval), CAST('1 day' AS interval) >= CAST('1 year 2 mons 3 days' AS interval), CAST('1 day' AS interval) IS DISTINCT FROM CAST('1 year 2 mons 3 days' AS interval), CAST('1 day' AS interval) IS NOT DISTINCT FROM CAST('1 year 2 mons 3 days' AS interval)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('1 day' AS interval) = CAST(NULL AS interval), CAST('1 day' AS interval) <> CAST(NULL AS interval), CAST('1 day' AS interval) < CAST(NULL AS interval), CAST('1 day' AS interval) <= CAST(NULL AS interval), CAST('1 day' AS interval) > CAST(NULL AS interval), CAST('1 day' AS interval) >= CAST(NULL AS interval), CAST('1 day' AS interval) IS DISTINCT FROM CAST(NULL AS interval), CAST('1 day' AS interval) IS NOT DISTINCT FROM CAST(NULL AS interval)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST('1 mon -1 days' AS interval) = CAST('-1 days' AS interval), CAST('1 mon -1 days' AS interval) <> CAST('-1 days' AS interval), CAST('1 mon -1 days' AS interval) < CAST('-1 days' AS interval), CAST('1 mon -1 days' AS interval) <= CAST('-1 days' AS interval), CAST('1 mon -1 days' AS interval) > CAST('-1 days' AS interval), CAST('1 mon -1 days' AS interval) >= CAST('-1 days' AS interval), CAST('1 mon -1 days' AS interval) IS DISTINCT FROM CAST('-1 days' AS interval), CAST('1 mon -1 days' AS interval) IS NOT DISTINCT FROM CAST('-1 days' AS interval)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('1 mon -1 days' AS interval) = CAST('-00:00:00.000001' AS interval), CAST('1 mon -1 days' AS interval) <> CAST('-00:00:00.000001' AS interval), CAST('1 mon -1 days' AS interval) < CAST('-00:00:00.000001' AS interval), CAST('1 mon -1 days' AS interval) <= CAST('-00:00:00.000001' AS interval), CAST('1 mon -1 days' AS interval) > CAST('-00:00:00.000001' AS interval), CAST('1 mon -1 days' AS interval) >= CAST('-00:00:00.000001' AS interval), CAST('1 mon -1 days' AS interval) IS DISTINCT FROM CAST('-00:00:00.000001' AS interval), CAST('1 mon -1 days' AS interval) IS NOT DISTINCT FROM CAST('-00:00:00.000001' AS interval)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('1 mon -1 days' AS interval) = CAST('00:00:00' AS interval), CAST('1 mon -1 days' AS interval) <> CAST('00:00:00' AS interval), CAST('1 mon -1 days' AS interval) < CAST('00:00:00' AS interval), CAST('1 mon -1 days' AS interval) <= CAST('00:00:00' AS interval), CAST('1 mon -1 days' AS interval) > CAST('00:00:00' AS interval), CAST('1 mon -1 days' AS interval) >= CAST('00:00:00' AS interval), CAST('1 mon -1 days' AS interval) IS DISTINCT FROM CAST('00:00:00' AS interval), CAST('1 mon -1 days' AS interval) IS NOT DISTINCT FROM CAST('00:00:00' AS interval)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('1 mon -1 days' AS interval) = CAST('04:05:06.7' AS interval), CAST('1 mon -1 days' AS interval) <> CAST('04:05:06.7' AS interval), CAST('1 mon -1 days' AS interval) < CAST('04:05:06.7' AS interval), CAST('1 mon -1 days' AS interval) <= CAST('04:05:06.7' AS interval), CAST('1 mon -1 days' AS interval) > CAST('04:05:06.7' AS interval), CAST('1 mon -1 days' AS interval) >= CAST('04:05:06.7' AS interval), CAST('1 mon -1 days' AS interval) IS DISTINCT FROM CAST('04:05:06.7' AS interval), CAST('1 mon -1 days' AS interval) IS NOT DISTINCT FROM CAST('04:05:06.7' AS interval)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('1 mon -1 days' AS interval) = CAST('1 day' AS interval), CAST('1 mon -1 days' AS interval) <> CAST('1 day' AS interval), CAST('1 mon -1 days' AS interval) < CAST('1 day' AS interval), CAST('1 mon -1 days' AS interval) <= CAST('1 day' AS interval), CAST('1 mon -1 days' AS interval) > CAST('1 day' AS interval), CAST('1 mon -1 days' AS interval) >= CAST('1 day' AS interval), CAST('1 mon -1 days' AS interval) IS DISTINCT FROM CAST('1 day' AS interval), CAST('1 mon -1 days' AS interval) IS NOT DISTINCT FROM CAST('1 day' AS interval)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('1 mon -1 days' AS interval) = CAST('1 mon -1 days' AS interval), CAST('1 mon -1 days' AS interval) <> CAST('1 mon -1 days' AS interval), CAST('1 mon -1 days' AS interval) < CAST('1 mon -1 days' AS interval), CAST('1 mon -1 days' AS interval) <= CAST('1 mon -1 days' AS interval), CAST('1 mon -1 days' AS interval) > CAST('1 mon -1 days' AS interval), CAST('1 mon -1 days' AS interval) >= CAST('1 mon -1 days' AS interval), CAST('1 mon -1 days' AS interval) IS DISTINCT FROM CAST('1 mon -1 days' AS interval), CAST('1 mon -1 days' AS interval) IS NOT DISTINCT FROM CAST('1 mon -1 days' AS interval)
+----
+t f f t f t f t
+
+query ?
+SELECT CAST('1 mon -1 days' AS interval) = CAST('1 mon' AS interval), CAST('1 mon -1 days' AS interval) <> CAST('1 mon' AS interval), CAST('1 mon -1 days' AS interval) < CAST('1 mon' AS interval), CAST('1 mon -1 days' AS interval) <= CAST('1 mon' AS interval), CAST('1 mon -1 days' AS interval) > CAST('1 mon' AS interval), CAST('1 mon -1 days' AS interval) >= CAST('1 mon' AS interval), CAST('1 mon -1 days' AS interval) IS DISTINCT FROM CAST('1 mon' AS interval), CAST('1 mon -1 days' AS interval) IS NOT DISTINCT FROM CAST('1 mon' AS interval)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('1 mon -1 days' AS interval) = CAST('1 year 2 mons 3 days' AS interval), CAST('1 mon -1 days' AS interval) <> CAST('1 year 2 mons 3 days' AS interval), CAST('1 mon -1 days' AS interval) < CAST('1 year 2 mons 3 days' AS interval), CAST('1 mon -1 days' AS interval) <= CAST('1 year 2 mons 3 days' AS interval), CAST('1 mon -1 days' AS interval) > CAST('1 year 2 mons 3 days' AS interval), CAST('1 mon -1 days' AS interval) >= CAST('1 year 2 mons 3 days' AS interval), CAST('1 mon -1 days' AS interval) IS DISTINCT FROM CAST('1 year 2 mons 3 days' AS interval), CAST('1 mon -1 days' AS interval) IS NOT DISTINCT FROM CAST('1 year 2 mons 3 days' AS interval)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('1 mon -1 days' AS interval) = CAST(NULL AS interval), CAST('1 mon -1 days' AS interval) <> CAST(NULL AS interval), CAST('1 mon -1 days' AS interval) < CAST(NULL AS interval), CAST('1 mon -1 days' AS interval) <= CAST(NULL AS interval), CAST('1 mon -1 days' AS interval) > CAST(NULL AS interval), CAST('1 mon -1 days' AS interval) >= CAST(NULL AS interval), CAST('1 mon -1 days' AS interval) IS DISTINCT FROM CAST(NULL AS interval), CAST('1 mon -1 days' AS interval) IS NOT DISTINCT FROM CAST(NULL AS interval)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST('1 mon' AS interval) = CAST('-1 days' AS interval), CAST('1 mon' AS interval) <> CAST('-1 days' AS interval), CAST('1 mon' AS interval) < CAST('-1 days' AS interval), CAST('1 mon' AS interval) <= CAST('-1 days' AS interval), CAST('1 mon' AS interval) > CAST('-1 days' AS interval), CAST('1 mon' AS interval) >= CAST('-1 days' AS interval), CAST('1 mon' AS interval) IS DISTINCT FROM CAST('-1 days' AS interval), CAST('1 mon' AS interval) IS NOT DISTINCT FROM CAST('-1 days' AS interval)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('1 mon' AS interval) = CAST('-00:00:00.000001' AS interval), CAST('1 mon' AS interval) <> CAST('-00:00:00.000001' AS interval), CAST('1 mon' AS interval) < CAST('-00:00:00.000001' AS interval), CAST('1 mon' AS interval) <= CAST('-00:00:00.000001' AS interval), CAST('1 mon' AS interval) > CAST('-00:00:00.000001' AS interval), CAST('1 mon' AS interval) >= CAST('-00:00:00.000001' AS interval), CAST('1 mon' AS interval) IS DISTINCT FROM CAST('-00:00:00.000001' AS interval), CAST('1 mon' AS interval) IS NOT DISTINCT FROM CAST('-00:00:00.000001' AS interval)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('1 mon' AS interval) = CAST('00:00:00' AS interval), CAST('1 mon' AS interval) <> CAST('00:00:00' AS interval), CAST('1 mon' AS interval) < CAST('00:00:00' AS interval), CAST('1 mon' AS interval) <= CAST('00:00:00' AS interval), CAST('1 mon' AS interval) > CAST('00:00:00' AS interval), CAST('1 mon' AS interval) >= CAST('00:00:00' AS interval), CAST('1 mon' AS interval) IS DISTINCT FROM CAST('00:00:00' AS interval), CAST('1 mon' AS interval) IS NOT DISTINCT FROM CAST('00:00:00' AS interval)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('1 mon' AS interval) = CAST('04:05:06.7' AS interval), CAST('1 mon' AS interval) <> CAST('04:05:06.7' AS interval), CAST('1 mon' AS interval) < CAST('04:05:06.7' AS interval), CAST('1 mon' AS interval) <= CAST('04:05:06.7' AS interval), CAST('1 mon' AS interval) > CAST('04:05:06.7' AS interval), CAST('1 mon' AS interval) >= CAST('04:05:06.7' AS interval), CAST('1 mon' AS interval) IS DISTINCT FROM CAST('04:05:06.7' AS interval), CAST('1 mon' AS interval) IS NOT DISTINCT FROM CAST('04:05:06.7' AS interval)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('1 mon' AS interval) = CAST('1 day' AS interval), CAST('1 mon' AS interval) <> CAST('1 day' AS interval), CAST('1 mon' AS interval) < CAST('1 day' AS interval), CAST('1 mon' AS interval) <= CAST('1 day' AS interval), CAST('1 mon' AS interval) > CAST('1 day' AS interval), CAST('1 mon' AS interval) >= CAST('1 day' AS interval), CAST('1 mon' AS interval) IS DISTINCT FROM CAST('1 day' AS interval), CAST('1 mon' AS interval) IS NOT DISTINCT FROM CAST('1 day' AS interval)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('1 mon' AS interval) = CAST('1 mon -1 days' AS interval), CAST('1 mon' AS interval) <> CAST('1 mon -1 days' AS interval), CAST('1 mon' AS interval) < CAST('1 mon -1 days' AS interval), CAST('1 mon' AS interval) <= CAST('1 mon -1 days' AS interval), CAST('1 mon' AS interval) > CAST('1 mon -1 days' AS interval), CAST('1 mon' AS interval) >= CAST('1 mon -1 days' AS interval), CAST('1 mon' AS interval) IS DISTINCT FROM CAST('1 mon -1 days' AS interval), CAST('1 mon' AS interval) IS NOT DISTINCT FROM CAST('1 mon -1 days' AS interval)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('1 mon' AS interval) = CAST('1 mon' AS interval), CAST('1 mon' AS interval) <> CAST('1 mon' AS interval), CAST('1 mon' AS interval) < CAST('1 mon' AS interval), CAST('1 mon' AS interval) <= CAST('1 mon' AS interval), CAST('1 mon' AS interval) > CAST('1 mon' AS interval), CAST('1 mon' AS interval) >= CAST('1 mon' AS interval), CAST('1 mon' AS interval) IS DISTINCT FROM CAST('1 mon' AS interval), CAST('1 mon' AS interval) IS NOT DISTINCT FROM CAST('1 mon' AS interval)
+----
+t f f t f t f t
+
+query ?
+SELECT CAST('1 mon' AS interval) = CAST('1 year 2 mons 3 days' AS interval), CAST('1 mon' AS interval) <> CAST('1 year 2 mons 3 days' AS interval), CAST('1 mon' AS interval) < CAST('1 year 2 mons 3 days' AS interval), CAST('1 mon' AS interval) <= CAST('1 year 2 mons 3 days' AS interval), CAST('1 mon' AS interval) > CAST('1 year 2 mons 3 days' AS interval), CAST('1 mon' AS interval) >= CAST('1 year 2 mons 3 days' AS interval), CAST('1 mon' AS interval) IS DISTINCT FROM CAST('1 year 2 mons 3 days' AS interval), CAST('1 mon' AS interval) IS NOT DISTINCT FROM CAST('1 year 2 mons 3 days' AS interval)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('1 mon' AS interval) = CAST(NULL AS interval), CAST('1 mon' AS interval) <> CAST(NULL AS interval), CAST('1 mon' AS interval) < CAST(NULL AS interval), CAST('1 mon' AS interval) <= CAST(NULL AS interval), CAST('1 mon' AS interval) > CAST(NULL AS interval), CAST('1 mon' AS interval) >= CAST(NULL AS interval), CAST('1 mon' AS interval) IS DISTINCT FROM CAST(NULL AS interval), CAST('1 mon' AS interval) IS NOT DISTINCT FROM CAST(NULL AS interval)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST('1 year 2 mons 3 days' AS interval) = CAST('-1 days' AS interval), CAST('1 year 2 mons 3 days' AS interval) <> CAST('-1 days' AS interval), CAST('1 year 2 mons 3 days' AS interval) < CAST('-1 days' AS interval), CAST('1 year 2 mons 3 days' AS interval) <= CAST('-1 days' AS interval), CAST('1 year 2 mons 3 days' AS interval) > CAST('-1 days' AS interval), CAST('1 year 2 mons 3 days' AS interval) >= CAST('-1 days' AS interval), CAST('1 year 2 mons 3 days' AS interval) IS DISTINCT FROM CAST('-1 days' AS interval), CAST('1 year 2 mons 3 days' AS interval) IS NOT DISTINCT FROM CAST('-1 days' AS interval)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('1 year 2 mons 3 days' AS interval) = CAST('-00:00:00.000001' AS interval), CAST('1 year 2 mons 3 days' AS interval) <> CAST('-00:00:00.000001' AS interval), CAST('1 year 2 mons 3 days' AS interval) < CAST('-00:00:00.000001' AS interval), CAST('1 year 2 mons 3 days' AS interval) <= CAST('-00:00:00.000001' AS interval), CAST('1 year 2 mons 3 days' AS interval) > CAST('-00:00:00.000001' AS interval), CAST('1 year 2 mons 3 days' AS interval) >= CAST('-00:00:00.000001' AS interval), CAST('1 year 2 mons 3 days' AS interval) IS DISTINCT FROM CAST('-00:00:00.000001' AS interval), CAST('1 year 2 mons 3 days' AS interval) IS NOT DISTINCT FROM CAST('-00:00:00.000001' AS interval)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('1 year 2 mons 3 days' AS interval) = CAST('00:00:00' AS interval), CAST('1 year 2 mons 3 days' AS interval) <> CAST('00:00:00' AS interval), CAST('1 year 2 mons 3 days' AS interval) < CAST('00:00:00' AS interval), CAST('1 year 2 mons 3 days' AS interval) <= CAST('00:00:00' AS interval), CAST('1 year 2 mons 3 days' AS interval) > CAST('00:00:00' AS interval), CAST('1 year 2 mons 3 days' AS interval) >= CAST('00:00:00' AS interval), CAST('1 year 2 mons 3 days' AS interval) IS DISTINCT FROM CAST('00:00:00' AS interval), CAST('1 year 2 mons 3 days' AS interval) IS NOT DISTINCT FROM CAST('00:00:00' AS interval)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('1 year 2 mons 3 days' AS interval) = CAST('04:05:06.7' AS interval), CAST('1 year 2 mons 3 days' AS interval) <> CAST('04:05:06.7' AS interval), CAST('1 year 2 mons 3 days' AS interval) < CAST('04:05:06.7' AS interval), CAST('1 year 2 mons 3 days' AS interval) <= CAST('04:05:06.7' AS interval), CAST('1 year 2 mons 3 days' AS interval) > CAST('04:05:06.7' AS interval), CAST('1 year 2 mons 3 days' AS interval) >= CAST('04:05:06.7' AS interval), CAST('1 year 2 mons 3 days' AS interval) IS DISTINCT FROM CAST('04:05:06.7' AS interval), CAST('1 year 2 mons 3 days' AS interval) IS NOT DISTINCT FROM CAST('04:05:06.7' AS interval)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('1 year 2 mons 3 days' AS interval) = CAST('1 day' AS interval), CAST('1 year 2 mons 3 days' AS interval) <> CAST('1 day' AS interval), CAST('1 year 2 mons 3 days' AS interval) < CAST('1 day' AS interval), CAST('1 year 2 mons 3 days' AS interval) <= CAST('1 day' AS interval), CAST('1 year 2 mons 3 days' AS interval) > CAST('1 day' AS interval), CAST('1 year 2 mons 3 days' AS interval) >= CAST('1 day' AS interval), CAST('1 year 2 mons 3 days' AS interval) IS DISTINCT FROM CAST('1 day' AS interval), CAST('1 year 2 mons 3 days' AS interval) IS NOT DISTINCT FROM CAST('1 day' AS interval)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('1 year 2 mons 3 days' AS interval) = CAST('1 mon -1 days' AS interval), CAST('1 year 2 mons 3 days' AS interval) <> CAST('1 mon -1 days' AS interval), CAST('1 year 2 mons 3 days' AS interval) < CAST('1 mon -1 days' AS interval), CAST('1 year 2 mons 3 days' AS interval) <= CAST('1 mon -1 days' AS interval), CAST('1 year 2 mons 3 days' AS interval) > CAST('1 mon -1 days' AS interval), CAST('1 year 2 mons 3 days' AS interval) >= CAST('1 mon -1 days' AS interval), CAST('1 year 2 mons 3 days' AS interval) IS DISTINCT FROM CAST('1 mon -1 days' AS interval), CAST('1 year 2 mons 3 days' AS interval) IS NOT DISTINCT FROM CAST('1 mon -1 days' AS interval)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('1 year 2 mons 3 days' AS interval) = CAST('1 mon' AS interval), CAST('1 year 2 mons 3 days' AS interval) <> CAST('1 mon' AS interval), CAST('1 year 2 mons 3 days' AS interval) < CAST('1 mon' AS interval), CAST('1 year 2 mons 3 days' AS interval) <= CAST('1 mon' AS interval), CAST('1 year 2 mons 3 days' AS interval) > CAST('1 mon' AS interval), CAST('1 year 2 mons 3 days' AS interval) >= CAST('1 mon' AS interval), CAST('1 year 2 mons 3 days' AS interval) IS DISTINCT FROM CAST('1 mon' AS interval), CAST('1 year 2 mons 3 days' AS interval) IS NOT DISTINCT FROM CAST('1 mon' AS interval)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('1 year 2 mons 3 days' AS interval) = CAST('1 year 2 mons 3 days' AS interval), CAST('1 year 2 mons 3 days' AS interval) <> CAST('1 year 2 mons 3 days' AS interval), CAST('1 year 2 mons 3 days' AS interval) < CAST('1 year 2 mons 3 days' AS interval), CAST('1 year 2 mons 3 days' AS interval) <= CAST('1 year 2 mons 3 days' AS interval), CAST('1 year 2 mons 3 days' AS interval) > CAST('1 year 2 mons 3 days' AS interval), CAST('1 year 2 mons 3 days' AS interval) >= CAST('1 year 2 mons 3 days' AS interval), CAST('1 year 2 mons 3 days' AS interval) IS DISTINCT FROM CAST('1 year 2 mons 3 days' AS interval), CAST('1 year 2 mons 3 days' AS interval) IS NOT DISTINCT FROM CAST('1 year 2 mons 3 days' AS interval)
+----
+t f f t f t f t
+
+query ?
+SELECT CAST('1 year 2 mons 3 days' AS interval) = CAST(NULL AS interval), CAST('1 year 2 mons 3 days' AS interval) <> CAST(NULL AS interval), CAST('1 year 2 mons 3 days' AS interval) < CAST(NULL AS interval), CAST('1 year 2 mons 3 days' AS interval) <= CAST(NULL AS interval), CAST('1 year 2 mons 3 days' AS interval) > CAST(NULL AS interval), CAST('1 year 2 mons 3 days' AS interval) >= CAST(NULL AS interval), CAST('1 year 2 mons 3 days' AS interval) IS DISTINCT FROM CAST(NULL AS interval), CAST('1 year 2 mons 3 days' AS interval) IS NOT DISTINCT FROM CAST(NULL AS interval)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST(NULL AS interval) = CAST('-1 days' AS interval), CAST(NULL AS interval) <> CAST('-1 days' AS interval), CAST(NULL AS interval) < CAST('-1 days' AS interval), CAST(NULL AS interval) <= CAST('-1 days' AS interval), CAST(NULL AS interval) > CAST('-1 days' AS interval), CAST(NULL AS interval) >= CAST('-1 days' AS interval), CAST(NULL AS interval) IS DISTINCT FROM CAST('-1 days' AS interval), CAST(NULL AS interval) IS NOT DISTINCT FROM CAST('-1 days' AS interval)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST(NULL AS interval) = CAST('-00:00:00.000001' AS interval), CAST(NULL AS interval) <> CAST('-00:00:00.000001' AS interval), CAST(NULL AS interval) < CAST('-00:00:00.000001' AS interval), CAST(NULL AS interval) <= CAST('-00:00:00.000001' AS interval), CAST(NULL AS interval) > CAST('-00:00:00.000001' AS interval), CAST(NULL AS interval) >= CAST('-00:00:00.000001' AS interval), CAST(NULL AS interval) IS DISTINCT FROM CAST('-00:00:00.000001' AS interval), CAST(NULL AS interval) IS NOT DISTINCT FROM CAST('-00:00:00.000001' AS interval)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST(NULL AS interval) = CAST('00:00:00' AS interval), CAST(NULL AS interval) <> CAST('00:00:00' AS interval), CAST(NULL AS interval) < CAST('00:00:00' AS interval), CAST(NULL AS interval) <= CAST('00:00:00' AS interval), CAST(NULL AS interval) > CAST('00:00:00' AS interval), CAST(NULL AS interval) >= CAST('00:00:00' AS interval), CAST(NULL AS interval) IS DISTINCT FROM CAST('00:00:00' AS interval), CAST(NULL AS interval) IS NOT DISTINCT FROM CAST('00:00:00' AS interval)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST(NULL AS interval) = CAST('04:05:06.7' AS interval), CAST(NULL AS interval) <> CAST('04:05:06.7' AS interval), CAST(NULL AS interval) < CAST('04:05:06.7' AS interval), CAST(NULL AS interval) <= CAST('04:05:06.7' AS interval), CAST(NULL AS interval) > CAST('04:05:06.7' AS interval), CAST(NULL AS interval) >= CAST('04:05:06.7' AS interval), CAST(NULL AS interval) IS DISTINCT FROM CAST('04:05:06.7' AS interval), CAST(NULL AS interval) IS NOT DISTINCT FROM CAST('04:05:06.7' AS interval)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST(NULL AS interval) = CAST('1 day' AS interval), CAST(NULL AS interval) <> CAST('1 day' AS interval), CAST(NULL AS interval) < CAST('1 day' AS interval), CAST(NULL AS interval) <= CAST('1 day' AS interval), CAST(NULL AS interval) > CAST('1 day' AS interval), CAST(NULL AS interval) >= CAST('1 day' AS interval), CAST(NULL AS interval) IS DISTINCT FROM CAST('1 day' AS interval), CAST(NULL AS interval) IS NOT DISTINCT FROM CAST('1 day' AS interval)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST(NULL AS interval) = CAST('1 mon -1 days' AS interval), CAST(NULL AS interval) <> CAST('1 mon -1 days' AS interval), CAST(NULL AS interval) < CAST('1 mon -1 days' AS interval), CAST(NULL AS interval) <= CAST('1 mon -1 days' AS interval), CAST(NULL AS interval) > CAST('1 mon -1 days' AS interval), CAST(NULL AS interval) >= CAST('1 mon -1 days' AS interval), CAST(NULL AS interval) IS DISTINCT FROM CAST('1 mon -1 days' AS interval), CAST(NULL AS interval) IS NOT DISTINCT FROM CAST('1 mon -1 days' AS interval)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST(NULL AS interval) = CAST('1 mon' AS interval), CAST(NULL AS interval) <> CAST('1 mon' AS interval), CAST(NULL AS interval) < CAST('1 mon' AS interval), CAST(NULL AS interval) <= CAST('1 mon' AS interval), CAST(NULL AS interval) > CAST('1 mon' AS interval), CAST(NULL AS interval) >= CAST('1 mon' AS interval), CAST(NULL AS interval) IS DISTINCT FROM CAST('1 mon' AS interval), CAST(NULL AS interval) IS NOT DISTINCT FROM CAST('1 mon' AS interval)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST(NULL AS interval) = CAST('1 year 2 mons 3 days' AS interval), CAST(NULL AS interval) <> CAST('1 year 2 mons 3 days' AS interval), CAST(NULL AS interval) < CAST('1 year 2 mons 3 days' AS interval), CAST(NULL AS interval) <= CAST('1 year 2 mons 3 days' AS interval), CAST(NULL AS interval) > CAST('1 year 2 mons 3 days' AS interval), CAST(NULL AS interval) >= CAST('1 year 2 mons 3 days' AS interval), CAST(NULL AS interval) IS DISTINCT FROM CAST('1 year 2 mons 3 days' AS interval), CAST(NULL AS interval) IS NOT DISTINCT FROM CAST('1 year 2 mons 3 days' AS interval)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST(NULL AS interval) = CAST(NULL AS interval), CAST(NULL AS interval) <> CAST(NULL AS interval), CAST(NULL AS interval) < CAST(NULL AS interval), CAST(NULL AS interval) <= CAST(NULL AS interval), CAST(NULL AS interval) > CAST(NULL AS interval), CAST(NULL AS interval) >= CAST(NULL AS interval), CAST(NULL AS interval) IS DISTINCT FROM CAST(NULL AS interval), CAST(NULL AS interval) IS NOT DISTINCT FROM CAST(NULL AS interval)
+----
+NULL NULL NULL NULL NULL NULL f t
+
+query ?
+SELECT CAST('[]' AS jsonb) = CAST('[]' AS jsonb), CAST('[]' AS jsonb) <> CAST('[]' AS jsonb), CAST('[]' AS jsonb) < CAST('[]' AS jsonb), CAST('[]' AS jsonb) <= CAST('[]' AS jsonb), CAST('[]' AS jsonb) > CAST('[]' AS jsonb), CAST('[]' AS jsonb) >= CAST('[]' AS jsonb), CAST('[]' AS jsonb) IS DISTINCT FROM CAST('[]' AS jsonb), CAST('[]' AS jsonb) IS NOT DISTINCT FROM CAST('[]' AS jsonb)
+----
+t f f t f t f t
+
+query ?
+SELECT CAST('[]' AS jsonb) = CAST('null' AS jsonb), CAST('[]' AS jsonb) <> CAST('null' AS jsonb), CAST('[]' AS jsonb) < CAST('null' AS jsonb), CAST('[]' AS jsonb) <= CAST('null' AS jsonb), CAST('[]' AS jsonb) > CAST('null' AS jsonb), CAST('[]' AS jsonb) >= CAST('null' AS jsonb), CAST('[]' AS jsonb) IS DISTINCT FROM CAST('null' AS jsonb), CAST('[]' AS jsonb) IS NOT DISTINCT FROM CAST('null' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('[]' AS jsonb) = CAST('""' AS jsonb), CAST('[]' AS jsonb) <> CAST('""' AS jsonb), CAST('[]' AS jsonb) < CAST('""' AS jsonb), CAST('[]' AS jsonb) <= CAST('""' AS jsonb), CAST('[]' AS jsonb) > CAST('""' AS jsonb), CAST('[]' AS jsonb) >= CAST('""' AS jsonb), CAST('[]' AS jsonb) IS DISTINCT FROM CAST('""' AS jsonb), CAST('[]' AS jsonb) IS NOT DISTINCT FROM CAST('""' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('[]' AS jsonb) = CAST('"a\"b"' AS jsonb), CAST('[]' AS jsonb) <> CAST('"a\"b"' AS jsonb), CAST('[]' AS jsonb) < CAST('"a\"b"' AS jsonb), CAST('[]' AS jsonb) <= CAST('"a\"b"' AS jsonb), CAST('[]' AS jsonb) > CAST('"a\"b"' AS jsonb), CAST('[]' AS jsonb) >= CAST('"a\"b"' AS jsonb), CAST('[]' AS jsonb) IS DISTINCT FROM CAST('"a\"b"' AS jsonb), CAST('[]' AS jsonb) IS NOT DISTINCT FROM CAST('"a\"b"' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('[]' AS jsonb) = CAST('0' AS jsonb), CAST('[]' AS jsonb) <> CAST('0' AS jsonb), CAST('[]' AS jsonb) < CAST('0' AS jsonb), CAST('[]' AS jsonb) <= CAST('0' AS jsonb), CAST('[]' AS jsonb) > CAST('0' AS jsonb), CAST('[]' AS jsonb) >= CAST('0' AS jsonb), CAST('[]' AS jsonb) IS DISTINCT FROM CAST('0' AS jsonb), CAST('[]' AS jsonb) IS NOT DISTINCT FROM CAST('0' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('[]' AS jsonb) = CAST('1.50' AS jsonb), CAST('[]' AS jsonb) <> CAST('1.50' AS jsonb), CAST('[]' AS jsonb) < CAST('1.50' AS jsonb), CAST('[]' AS jsonb) <= CAST('1.50' AS jsonb), CAST('[]' AS jsonb) > CAST('1.50' AS jsonb), CAST('[]' AS jsonb) >= CAST('1.50' AS jsonb), CAST('[]' AS jsonb) IS DISTINCT FROM CAST('1.50' AS jsonb), CAST('[]' AS jsonb) IS NOT DISTINCT FROM CAST('1.50' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('[]' AS jsonb) = CAST('false' AS jsonb), CAST('[]' AS jsonb) <> CAST('false' AS jsonb), CAST('[]' AS jsonb) < CAST('false' AS jsonb), CAST('[]' AS jsonb) <= CAST('false' AS jsonb), CAST('[]' AS jsonb) > CAST('false' AS jsonb), CAST('[]' AS jsonb) >= CAST('false' AS jsonb), CAST('[]' AS jsonb) IS DISTINCT FROM CAST('false' AS jsonb), CAST('[]' AS jsonb) IS NOT DISTINCT FROM CAST('false' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('[]' AS jsonb) = CAST('true' AS jsonb), CAST('[]' AS jsonb) <> CAST('true' AS jsonb), CAST('[]' AS jsonb) < CAST('true' AS jsonb), CAST('[]' AS jsonb) <= CAST('true' AS jsonb), CAST('[]' AS jsonb) > CAST('true' AS jsonb), CAST('[]' AS jsonb) >= CAST('true' AS jsonb), CAST('[]' AS jsonb) IS DISTINCT FROM CAST('true' AS jsonb), CAST('[]' AS jsonb) IS NOT DISTINCT FROM CAST('true' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('[]' AS jsonb) = CAST('[1, "a"]' AS jsonb), CAST('[]' AS jsonb) <> CAST('[1, "a"]' AS jsonb), CAST('[]' AS jsonb) < CAST('[1, "a"]' AS jsonb), CAST('[]' AS jsonb) <= CAST('[1, "a"]' AS jsonb), CAST('[]' AS jsonb) > CAST('[1, "a"]' AS jsonb), CAST('[]' AS jsonb) >= CAST('[1, "a"]' AS jsonb), CAST('[]' AS jsonb) IS DISTINCT FROM CAST('[1, "a"]' AS jsonb), CAST('[]' AS jsonb) IS NOT DISTINCT FROM CAST('[1, "a"]' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('[]' AS jsonb) = CAST('{}' AS jsonb), CAST('[]' AS jsonb) <> CAST('{}' AS jsonb), CAST('[]' AS jsonb) < CAST('{}' AS jsonb), CAST('[]' AS jsonb) <= CAST('{}' AS jsonb), CAST('[]' AS jsonb) > CAST('{}' AS jsonb), CAST('[]' AS jsonb) >= CAST('{}' AS jsonb), CAST('[]' AS jsonb) IS DISTINCT FROM CAST('{}' AS jsonb), CAST('[]' AS jsonb) IS NOT DISTINCT FROM CAST('{}' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('[]' AS jsonb) = CAST('{"a": 1}' AS jsonb), CAST('[]' AS jsonb) <> CAST('{"a": 1}' AS jsonb), CAST('[]' AS jsonb) < CAST('{"a": 1}' AS jsonb), CAST('[]' AS jsonb) <= CAST('{"a": 1}' AS jsonb), CAST('[]' AS jsonb) > CAST('{"a": 1}' AS jsonb), CAST('[]' AS jsonb) >= CAST('{"a": 1}' AS jsonb), CAST('[]' AS jsonb) IS DISTINCT FROM CAST('{"a": 1}' AS jsonb), CAST('[]' AS jsonb) IS NOT DISTINCT FROM CAST('{"a": 1}' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('[]' AS jsonb) = CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('[]' AS jsonb) <> CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('[]' AS jsonb) < CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('[]' AS jsonb) <= CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('[]' AS jsonb) > CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('[]' AS jsonb) >= CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('[]' AS jsonb) IS DISTINCT FROM CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('[]' AS jsonb) IS NOT DISTINCT FROM CAST('{"b": null, "aa": [{}]}' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('[]' AS jsonb) = CAST(NULL AS jsonb), CAST('[]' AS jsonb) <> CAST(NULL AS jsonb), CAST('[]' AS jsonb) < CAST(NULL AS jsonb), CAST('[]' AS jsonb) <= CAST(NULL AS jsonb), CAST('[]' AS jsonb) > CAST(NULL AS jsonb), CAST('[]' AS jsonb) >= CAST(NULL AS jsonb), CAST('[]' AS jsonb) IS DISTINCT FROM CAST(NULL AS jsonb), CAST('[]' AS jsonb) IS NOT DISTINCT FROM CAST(NULL AS jsonb)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST('null' AS jsonb) = CAST('[]' AS jsonb), CAST('null' AS jsonb) <> CAST('[]' AS jsonb), CAST('null' AS jsonb) < CAST('[]' AS jsonb), CAST('null' AS jsonb) <= CAST('[]' AS jsonb), CAST('null' AS jsonb) > CAST('[]' AS jsonb), CAST('null' AS jsonb) >= CAST('[]' AS jsonb), CAST('null' AS jsonb) IS DISTINCT FROM CAST('[]' AS jsonb), CAST('null' AS jsonb) IS NOT DISTINCT FROM CAST('[]' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('null' AS jsonb) = CAST('null' AS jsonb), CAST('null' AS jsonb) <> CAST('null' AS jsonb), CAST('null' AS jsonb) < CAST('null' AS jsonb), CAST('null' AS jsonb) <= CAST('null' AS jsonb), CAST('null' AS jsonb) > CAST('null' AS jsonb), CAST('null' AS jsonb) >= CAST('null' AS jsonb), CAST('null' AS jsonb) IS DISTINCT FROM CAST('null' AS jsonb), CAST('null' AS jsonb) IS NOT DISTINCT FROM CAST('null' AS jsonb)
+----
+t f f t f t f t
+
+query ?
+SELECT CAST('null' AS jsonb) = CAST('""' AS jsonb), CAST('null' AS jsonb) <> CAST('""' AS jsonb), CAST('null' AS jsonb) < CAST('""' AS jsonb), CAST('null' AS jsonb) <= CAST('""' AS jsonb), CAST('null' AS jsonb) > CAST('""' AS jsonb), CAST('null' AS jsonb) >= CAST('""' AS jsonb), CAST('null' AS jsonb) IS DISTINCT FROM CAST('""' AS jsonb), CAST('null' AS jsonb) IS NOT DISTINCT FROM CAST('""' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('null' AS jsonb) = CAST('"a\"b"' AS jsonb), CAST('null' AS jsonb) <> CAST('"a\"b"' AS jsonb), CAST('null' AS jsonb) < CAST('"a\"b"' AS jsonb), CAST('null' AS jsonb) <= CAST('"a\"b"' AS jsonb), CAST('null' AS jsonb) > CAST('"a\"b"' AS jsonb), CAST('null' AS jsonb) >= CAST('"a\"b"' AS jsonb), CAST('null' AS jsonb) IS DISTINCT FROM CAST('"a\"b"' AS jsonb), CAST('null' AS jsonb) IS NOT DISTINCT FROM CAST('"a\"b"' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('null' AS jsonb) = CAST('0' AS jsonb), CAST('null' AS jsonb) <> CAST('0' AS jsonb), CAST('null' AS jsonb) < CAST('0' AS jsonb), CAST('null' AS jsonb) <= CAST('0' AS jsonb), CAST('null' AS jsonb) > CAST('0' AS jsonb), CAST('null' AS jsonb) >= CAST('0' AS jsonb), CAST('null' AS jsonb) IS DISTINCT FROM CAST('0' AS jsonb), CAST('null' AS jsonb) IS NOT DISTINCT FROM CAST('0' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('null' AS jsonb) = CAST('1.50' AS jsonb), CAST('null' AS jsonb) <> CAST('1.50' AS jsonb), CAST('null' AS jsonb) < CAST('1.50' AS jsonb), CAST('null' AS jsonb) <= CAST('1.50' AS jsonb), CAST('null' AS jsonb) > CAST('1.50' AS jsonb), CAST('null' AS jsonb) >= CAST('1.50' AS jsonb), CAST('null' AS jsonb) IS DISTINCT FROM CAST('1.50' AS jsonb), CAST('null' AS jsonb) IS NOT DISTINCT FROM CAST('1.50' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('null' AS jsonb) = CAST('false' AS jsonb), CAST('null' AS jsonb) <> CAST('false' AS jsonb), CAST('null' AS jsonb) < CAST('false' AS jsonb), CAST('null' AS jsonb) <= CAST('false' AS jsonb), CAST('null' AS jsonb) > CAST('false' AS jsonb), CAST('null' AS jsonb) >= CAST('false' AS jsonb), CAST('null' AS jsonb) IS DISTINCT FROM CAST('false' AS jsonb), CAST('null' AS jsonb) IS NOT DISTINCT FROM CAST('false' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('null' AS jsonb) = CAST('true' AS jsonb), CAST('null' AS jsonb) <> CAST('true' AS jsonb), CAST('null' AS jsonb) < CAST('true' AS jsonb), CAST('null' AS jsonb) <= CAST('true' AS jsonb), CAST('null' AS jsonb) > CAST('true' AS jsonb), CAST('null' AS jsonb) >= CAST('true' AS jsonb), CAST('null' AS jsonb) IS DISTINCT FROM CAST('true' AS jsonb), CAST('null' AS jsonb) IS NOT DISTINCT FROM CAST('true' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('null' AS jsonb) = CAST('[1, "a"]' AS jsonb), CAST('null' AS jsonb) <> CAST('[1, "a"]' AS jsonb), CAST('null' AS jsonb) < CAST('[1, "a"]' AS jsonb), CAST('null' AS jsonb) <= CAST('[1, "a"]' AS jsonb), CAST('null' AS jsonb) > CAST('[1, "a"]' AS jsonb), CAST('null' AS jsonb) >= CAST('[1, "a"]' AS jsonb), CAST('null' AS jsonb) IS DISTINCT FROM CAST('[1, "a"]' AS jsonb), CAST('null' AS jsonb) IS NOT DISTINCT FROM CAST('[1, "a"]' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('null' AS jsonb) = CAST('{}' AS jsonb), CAST('null' AS jsonb) <> CAST('{}' AS jsonb), CAST('null' AS jsonb) < CAST('{}' AS jsonb), CAST('null' AS jsonb) <= CAST('{}' AS jsonb), CAST('null' AS jsonb) > CAST('{}' AS jsonb), CAST('null' AS jsonb) >= CAST('{}' AS jsonb), CAST('null' AS jsonb) IS DISTINCT FROM CAST('{}' AS jsonb), CAST('null' AS jsonb) IS NOT DISTINCT FROM CAST('{}' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('null' AS jsonb) = CAST('{"a": 1}' AS jsonb), CAST('null' AS jsonb) <> CAST('{"a": 1}' AS jsonb), CAST('null' AS jsonb) < CAST('{"a": 1}' AS jsonb), CAST('null' AS jsonb) <= CAST('{"a": 1}' AS jsonb), CAST('null' AS jsonb) > CAST('{"a": 1}' AS jsonb), CAST('null' AS jsonb) >= CAST('{"a": 1}' AS jsonb), CAST('null' AS jsonb) IS DISTINCT FROM CAST('{"a": 1}' AS jsonb), CAST('null' AS jsonb) IS NOT DISTINCT FROM CAST('{"a": 1}' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('null' AS jsonb) = CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('null' AS jsonb) <> CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('null' AS jsonb) < CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('null' AS jsonb) <= CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('null' AS jsonb) > CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('null' AS jsonb) >= CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('null' AS jsonb) IS DISTINCT FROM CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('null' AS jsonb) IS NOT DISTINCT FROM CAST('{"b": null, "aa": [{}]}' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('null' AS jsonb) = CAST(NULL AS jsonb), CAST('null' AS jsonb) <> CAST(NULL AS jsonb), CAST('null' AS jsonb) < CAST(NULL AS jsonb), CAST('null' AS jsonb) <= CAST(NULL AS jsonb), CAST('null' AS jsonb) > CAST(NULL AS jsonb), CAST('null' AS jsonb) >= CAST(NULL AS jsonb), CAST('null' AS jsonb) IS DISTINCT FROM CAST(NULL AS jsonb), CAST('null' AS jsonb) IS NOT DISTINCT FROM CAST(NULL AS jsonb)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST('""' AS jsonb) = CAST('[]' AS jsonb), CAST('""' AS jsonb) <> CAST('[]' AS jsonb), CAST('""' AS jsonb) < CAST('[]' AS jsonb), CAST('""' AS jsonb) <= CAST('[]' AS jsonb), CAST('""' AS jsonb) > CAST('[]' AS jsonb), CAST('""' AS jsonb) >= CAST('[]' AS jsonb), CAST('""' AS jsonb) IS DISTINCT FROM CAST('[]' AS jsonb), CAST('""' AS jsonb) IS NOT DISTINCT FROM CAST('[]' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('""' AS jsonb) = CAST('null' AS jsonb), CAST('""' AS jsonb) <> CAST('null' AS jsonb), CAST('""' AS jsonb) < CAST('null' AS jsonb), CAST('""' AS jsonb) <= CAST('null' AS jsonb), CAST('""' AS jsonb) > CAST('null' AS jsonb), CAST('""' AS jsonb) >= CAST('null' AS jsonb), CAST('""' AS jsonb) IS DISTINCT FROM CAST('null' AS jsonb), CAST('""' AS jsonb) IS NOT DISTINCT FROM CAST('null' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('""' AS jsonb) = CAST('""' AS jsonb), CAST('""' AS jsonb) <> CAST('""' AS jsonb), CAST('""' AS jsonb) < CAST('""' AS jsonb), CAST('""' AS jsonb) <= CAST('""' AS jsonb), CAST('""' AS jsonb) > CAST('""' AS jsonb), CAST('""' AS jsonb) >= CAST('""' AS jsonb), CAST('""' AS jsonb) IS DISTINCT FROM CAST('""' AS jsonb), CAST('""' AS jsonb) IS NOT DISTINCT FROM CAST('""' AS jsonb)
+----
+t f f t f t f t
+
+query ?
+SELECT CAST('""' AS jsonb) = CAST('"a\"b"' AS jsonb), CAST('""' AS jsonb) <> CAST('"a\"b"' AS jsonb), CAST('""' AS jsonb) < CAST('"a\"b"' AS jsonb), CAST('""' AS jsonb) <= CAST('"a\"b"' AS jsonb), CAST('""' AS jsonb) > CAST('"a\"b"' AS jsonb), CAST('""' AS jsonb) >= CAST('"a\"b"' AS jsonb), CAST('""' AS jsonb) IS DISTINCT FROM CAST('"a\"b"' AS jsonb), CAST('""' AS jsonb) IS NOT DISTINCT FROM CAST('"a\"b"' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('""' AS jsonb) = CAST('0' AS jsonb), CAST('""' AS jsonb) <> CAST('0' AS jsonb), CAST('""' AS jsonb) < CAST('0' AS jsonb), CAST('""' AS jsonb) <= CAST('0' AS jsonb), CAST('""' AS jsonb) > CAST('0' AS jsonb), CAST('""' AS jsonb) >= CAST('0' AS jsonb), CAST('""' AS jsonb) IS DISTINCT FROM CAST('0' AS jsonb), CAST('""' AS jsonb) IS NOT DISTINCT FROM CAST('0' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('""' AS jsonb) = CAST('1.50' AS jsonb), CAST('""' AS jsonb) <> CAST('1.50' AS jsonb), CAST('""' AS jsonb) < CAST('1.50' AS jsonb), CAST('""' AS jsonb) <= CAST('1.50' AS jsonb), CAST('""' AS jsonb) > CAST('1.50' AS jsonb), CAST('""' AS jsonb) >= CAST('1.50' AS jsonb), CAST('""' AS jsonb) IS DISTINCT FROM CAST('1.50' AS jsonb), CAST('""' AS jsonb) IS NOT DISTINCT FROM CAST('1.50' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('""' AS jsonb) = CAST('false' AS jsonb), CAST('""' AS jsonb) <> CAST('false' AS jsonb), CAST('""' AS jsonb) < CAST('false' AS jsonb), CAST('""' AS jsonb) <= CAST('false' AS jsonb), CAST('""' AS jsonb) > CAST('false' AS jsonb), CAST('""' AS jsonb) >= CAST('false' AS jsonb), CAST('""' AS jsonb) IS DISTINCT FROM CAST('false' AS jsonb), CAST('""' AS jsonb) IS NOT DISTINCT FROM CAST('false' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('""' AS jsonb) = CAST('true' AS jsonb), CAST('""' AS jsonb) <> CAST('true' AS jsonb), CAST('""' AS jsonb) < CAST('true' AS jsonb), CAST('""' AS jsonb) <= CAST('true' AS jsonb), CAST('""' AS jsonb) > CAST('true' AS jsonb), CAST('""' AS jsonb) >= CAST('true' AS jsonb), CAST('""' AS jsonb) IS DISTINCT FROM CAST('true' AS jsonb), CAST('""' AS jsonb) IS NOT DISTINCT FROM CAST('true' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('""' AS jsonb) = CAST('[1, "a"]' AS jsonb), CAST('""' AS jsonb) <> CAST('[1, "a"]' AS jsonb), CAST('""' AS jsonb) < CAST('[1, "a"]' AS jsonb), CAST('""' AS jsonb) <= CAST('[1, "a"]' AS jsonb), CAST('""' AS jsonb) > CAST('[1, "a"]' AS jsonb), CAST('""' AS jsonb) >= CAST('[1, "a"]' AS jsonb), CAST('""' AS jsonb) IS DISTINCT FROM CAST('[1, "a"]' AS jsonb), CAST('""' AS jsonb) IS NOT DISTINCT FROM CAST('[1, "a"]' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('""' AS jsonb) = CAST('{}' AS jsonb), CAST('""' AS jsonb) <> CAST('{}' AS jsonb), CAST('""' AS jsonb) < CAST('{}' AS jsonb), CAST('""' AS jsonb) <= CAST('{}' AS jsonb), CAST('""' AS jsonb) > CAST('{}' AS jsonb), CAST('""' AS jsonb) >= CAST('{}' AS jsonb), CAST('""' AS jsonb) IS DISTINCT FROM CAST('{}' AS jsonb), CAST('""' AS jsonb) IS NOT DISTINCT FROM CAST('{}' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('""' AS jsonb) = CAST('{"a": 1}' AS jsonb), CAST('""' AS jsonb) <> CAST('{"a": 1}' AS jsonb), CAST('""' AS jsonb) < CAST('{"a": 1}' AS jsonb), CAST('""' AS jsonb) <= CAST('{"a": 1}' AS jsonb), CAST('""' AS jsonb) > CAST('{"a": 1}' AS jsonb), CAST('""' AS jsonb) >= CAST('{"a": 1}' AS jsonb), CAST('""' AS jsonb) IS DISTINCT FROM CAST('{"a": 1}' AS jsonb), CAST('""' AS jsonb) IS NOT DISTINCT FROM CAST('{"a": 1}' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('""' AS jsonb) = CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('""' AS jsonb) <> CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('""' AS jsonb) < CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('""' AS jsonb) <= CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('""' AS jsonb) > CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('""' AS jsonb) >= CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('""' AS jsonb) IS DISTINCT FROM CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('""' AS jsonb) IS NOT DISTINCT FROM CAST('{"b": null, "aa": [{}]}' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('""' AS jsonb) = CAST(NULL AS jsonb), CAST('""' AS jsonb) <> CAST(NULL AS jsonb), CAST('""' AS jsonb) < CAST(NULL AS jsonb), CAST('""' AS jsonb) <= CAST(NULL AS jsonb), CAST('""' AS jsonb) > CAST(NULL AS jsonb), CAST('""' AS jsonb) >= CAST(NULL AS jsonb), CAST('""' AS jsonb) IS DISTINCT FROM CAST(NULL AS jsonb), CAST('""' AS jsonb) IS NOT DISTINCT FROM CAST(NULL AS jsonb)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST('"a\"b"' AS jsonb) = CAST('[]' AS jsonb), CAST('"a\"b"' AS jsonb) <> CAST('[]' AS jsonb), CAST('"a\"b"' AS jsonb) < CAST('[]' AS jsonb), CAST('"a\"b"' AS jsonb) <= CAST('[]' AS jsonb), CAST('"a\"b"' AS jsonb) > CAST('[]' AS jsonb), CAST('"a\"b"' AS jsonb) >= CAST('[]' AS jsonb), CAST('"a\"b"' AS jsonb) IS DISTINCT FROM CAST('[]' AS jsonb), CAST('"a\"b"' AS jsonb) IS NOT DISTINCT FROM CAST('[]' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('"a\"b"' AS jsonb) = CAST('null' AS jsonb), CAST('"a\"b"' AS jsonb) <> CAST('null' AS jsonb), CAST('"a\"b"' AS jsonb) < CAST('null' AS jsonb), CAST('"a\"b"' AS jsonb) <= CAST('null' AS jsonb), CAST('"a\"b"' AS jsonb) > CAST('null' AS jsonb), CAST('"a\"b"' AS jsonb) >= CAST('null' AS jsonb), CAST('"a\"b"' AS jsonb) IS DISTINCT FROM CAST('null' AS jsonb), CAST('"a\"b"' AS jsonb) IS NOT DISTINCT FROM CAST('null' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('"a\"b"' AS jsonb) = CAST('""' AS jsonb), CAST('"a\"b"' AS jsonb) <> CAST('""' AS jsonb), CAST('"a\"b"' AS jsonb) < CAST('""' AS jsonb), CAST('"a\"b"' AS jsonb) <= CAST('""' AS jsonb), CAST('"a\"b"' AS jsonb) > CAST('""' AS jsonb), CAST('"a\"b"' AS jsonb) >= CAST('""' AS jsonb), CAST('"a\"b"' AS jsonb) IS DISTINCT FROM CAST('""' AS jsonb), CAST('"a\"b"' AS jsonb) IS NOT DISTINCT FROM CAST('""' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('"a\"b"' AS jsonb) = CAST('"a\"b"' AS jsonb), CAST('"a\"b"' AS jsonb) <> CAST('"a\"b"' AS jsonb), CAST('"a\"b"' AS jsonb) < CAST('"a\"b"' AS jsonb), CAST('"a\"b"' AS jsonb) <= CAST('"a\"b"' AS jsonb), CAST('"a\"b"' AS jsonb) > CAST('"a\"b"' AS jsonb), CAST('"a\"b"' AS jsonb) >= CAST('"a\"b"' AS jsonb), CAST('"a\"b"' AS jsonb) IS DISTINCT FROM CAST('"a\"b"' AS jsonb), CAST('"a\"b"' AS jsonb) IS NOT DISTINCT FROM CAST('"a\"b"' AS jsonb)
+----
+t f f t f t f t
+
+query ?
+SELECT CAST('"a\"b"' AS jsonb) = CAST('0' AS jsonb), CAST('"a\"b"' AS jsonb) <> CAST('0' AS jsonb), CAST('"a\"b"' AS jsonb) < CAST('0' AS jsonb), CAST('"a\"b"' AS jsonb) <= CAST('0' AS jsonb), CAST('"a\"b"' AS jsonb) > CAST('0' AS jsonb), CAST('"a\"b"' AS jsonb) >= CAST('0' AS jsonb), CAST('"a\"b"' AS jsonb) IS DISTINCT FROM CAST('0' AS jsonb), CAST('"a\"b"' AS jsonb) IS NOT DISTINCT FROM CAST('0' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('"a\"b"' AS jsonb) = CAST('1.50' AS jsonb), CAST('"a\"b"' AS jsonb) <> CAST('1.50' AS jsonb), CAST('"a\"b"' AS jsonb) < CAST('1.50' AS jsonb), CAST('"a\"b"' AS jsonb) <= CAST('1.50' AS jsonb), CAST('"a\"b"' AS jsonb) > CAST('1.50' AS jsonb), CAST('"a\"b"' AS jsonb) >= CAST('1.50' AS jsonb), CAST('"a\"b"' AS jsonb) IS DISTINCT FROM CAST('1.50' AS jsonb), CAST('"a\"b"' AS jsonb) IS NOT DISTINCT FROM CAST('1.50' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('"a\"b"' AS jsonb) = CAST('false' AS jsonb), CAST('"a\"b"' AS jsonb) <> CAST('false' AS jsonb), CAST('"a\"b"' AS jsonb) < CAST('false' AS jsonb), CAST('"a\"b"' AS jsonb) <= CAST('false' AS jsonb), CAST('"a\"b"' AS jsonb) > CAST('false' AS jsonb), CAST('"a\"b"' AS jsonb) >= CAST('false' AS jsonb), CAST('"a\"b"' AS jsonb) IS DISTINCT FROM CAST('false' AS jsonb), CAST('"a\"b"' AS jsonb) IS NOT DISTINCT FROM CAST('false' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('"a\"b"' AS jsonb) = CAST('true' AS jsonb), CAST('"a\"b"' AS jsonb) <> CAST('true' AS jsonb), CAST('"a\"b"' AS jsonb) < CAST('true' AS jsonb), CAST('"a\"b"' AS jsonb) <= CAST('true' AS jsonb), CAST('"a\"b"' AS jsonb) > CAST('true' AS jsonb), CAST('"a\"b"' AS jsonb) >= CAST('true' AS jsonb), CAST('"a\"b"' AS jsonb) IS DISTINCT FROM CAST('true' AS jsonb), CAST('"a\"b"' AS jsonb) IS NOT DISTINCT FROM CAST('true' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('"a\"b"' AS jsonb) = CAST('[1, "a"]' AS jsonb), CAST('"a\"b"' AS jsonb) <> CAST('[1, "a"]' AS jsonb), CAST('"a\"b"' AS jsonb) < CAST('[1, "a"]' AS jsonb), CAST('"a\"b"' AS jsonb) <= CAST('[1, "a"]' AS jsonb), CAST('"a\"b"' AS jsonb) > CAST('[1, "a"]' AS jsonb), CAST('"a\"b"' AS jsonb) >= CAST('[1, "a"]' AS jsonb), CAST('"a\"b"' AS jsonb) IS DISTINCT FROM CAST('[1, "a"]' AS jsonb), CAST('"a\"b"' AS jsonb) IS NOT DISTINCT FROM CAST('[1, "a"]' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('"a\"b"' AS jsonb) = CAST('{}' AS jsonb), CAST('"a\"b"' AS jsonb) <> CAST('{}' AS jsonb), CAST('"a\"b"' AS jsonb) < CAST('{}' AS jsonb), CAST('"a\"b"' AS jsonb) <= CAST('{}' AS jsonb), CAST('"a\"b"' AS jsonb) > CAST('{}' AS jsonb), CAST('"a\"b"' AS jsonb) >= CAST('{}' AS jsonb), CAST('"a\"b"' AS jsonb) IS DISTINCT FROM CAST('{}' AS jsonb), CAST('"a\"b"' AS jsonb) IS NOT DISTINCT FROM CAST('{}' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('"a\"b"' AS jsonb) = CAST('{"a": 1}' AS jsonb), CAST('"a\"b"' AS jsonb) <> CAST('{"a": 1}' AS jsonb), CAST('"a\"b"' AS jsonb) < CAST('{"a": 1}' AS jsonb), CAST('"a\"b"' AS jsonb) <= CAST('{"a": 1}' AS jsonb), CAST('"a\"b"' AS jsonb) > CAST('{"a": 1}' AS jsonb), CAST('"a\"b"' AS jsonb) >= CAST('{"a": 1}' AS jsonb), CAST('"a\"b"' AS jsonb) IS DISTINCT FROM CAST('{"a": 1}' AS jsonb), CAST('"a\"b"' AS jsonb) IS NOT DISTINCT FROM CAST('{"a": 1}' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('"a\"b"' AS jsonb) = CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('"a\"b"' AS jsonb) <> CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('"a\"b"' AS jsonb) < CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('"a\"b"' AS jsonb) <= CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('"a\"b"' AS jsonb) > CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('"a\"b"' AS jsonb) >= CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('"a\"b"' AS jsonb) IS DISTINCT FROM CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('"a\"b"' AS jsonb) IS NOT DISTINCT FROM CAST('{"b": null, "aa": [{}]}' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('"a\"b"' AS jsonb) = CAST(NULL AS jsonb), CAST('"a\"b"' AS jsonb) <> CAST(NULL AS jsonb), CAST('"a\"b"' AS jsonb) < CAST(NULL AS jsonb), CAST('"a\"b"' AS jsonb) <= CAST(NULL AS jsonb), CAST('"a\"b"' AS jsonb) > CAST(NULL AS jsonb), CAST('"a\"b"' AS jsonb) >= CAST(NULL AS jsonb), CAST('"a\"b"' AS jsonb) IS DISTINCT FROM CAST(NULL AS jsonb), CAST('"a\"b"' AS jsonb) IS NOT DISTINCT FROM CAST(NULL AS jsonb)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST('0' AS jsonb) = CAST('[]' AS jsonb), CAST('0' AS jsonb) <> CAST('[]' AS jsonb), CAST('0' AS jsonb) < CAST('[]' AS jsonb), CAST('0' AS jsonb) <= CAST('[]' AS jsonb), CAST('0' AS jsonb) > CAST('[]' AS jsonb), CAST('0' AS jsonb) >= CAST('[]' AS jsonb), CAST('0' AS jsonb) IS DISTINCT FROM CAST('[]' AS jsonb), CAST('0' AS jsonb) IS NOT DISTINCT FROM CAST('[]' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('0' AS jsonb) = CAST('null' AS jsonb), CAST('0' AS jsonb) <> CAST('null' AS jsonb), CAST('0' AS jsonb) < CAST('null' AS jsonb), CAST('0' AS jsonb) <= CAST('null' AS jsonb), CAST('0' AS jsonb) > CAST('null' AS jsonb), CAST('0' AS jsonb) >= CAST('null' AS jsonb), CAST('0' AS jsonb) IS DISTINCT FROM CAST('null' AS jsonb), CAST('0' AS jsonb) IS NOT DISTINCT FROM CAST('null' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('0' AS jsonb) = CAST('""' AS jsonb), CAST('0' AS jsonb) <> CAST('""' AS jsonb), CAST('0' AS jsonb) < CAST('""' AS jsonb), CAST('0' AS jsonb) <= CAST('""' AS jsonb), CAST('0' AS jsonb) > CAST('""' AS jsonb), CAST('0' AS jsonb) >= CAST('""' AS jsonb), CAST('0' AS jsonb) IS DISTINCT FROM CAST('""' AS jsonb), CAST('0' AS jsonb) IS NOT DISTINCT FROM CAST('""' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('0' AS jsonb) = CAST('"a\"b"' AS jsonb), CAST('0' AS jsonb) <> CAST('"a\"b"' AS jsonb), CAST('0' AS jsonb) < CAST('"a\"b"' AS jsonb), CAST('0' AS jsonb) <= CAST('"a\"b"' AS jsonb), CAST('0' AS jsonb) > CAST('"a\"b"' AS jsonb), CAST('0' AS jsonb) >= CAST('"a\"b"' AS jsonb), CAST('0' AS jsonb) IS DISTINCT FROM CAST('"a\"b"' AS jsonb), CAST('0' AS jsonb) IS NOT DISTINCT FROM CAST('"a\"b"' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('0' AS jsonb) = CAST('0' AS jsonb), CAST('0' AS jsonb) <> CAST('0' AS jsonb), CAST('0' AS jsonb) < CAST('0' AS jsonb), CAST('0' AS jsonb) <= CAST('0' AS jsonb), CAST('0' AS jsonb) > CAST('0' AS jsonb), CAST('0' AS jsonb) >= CAST('0' AS jsonb), CAST('0' AS jsonb) IS DISTINCT FROM CAST('0' AS jsonb), CAST('0' AS jsonb) IS NOT DISTINCT FROM CAST('0' AS jsonb)
+----
+t f f t f t f t
+
+query ?
+SELECT CAST('0' AS jsonb) = CAST('1.50' AS jsonb), CAST('0' AS jsonb) <> CAST('1.50' AS jsonb), CAST('0' AS jsonb) < CAST('1.50' AS jsonb), CAST('0' AS jsonb) <= CAST('1.50' AS jsonb), CAST('0' AS jsonb) > CAST('1.50' AS jsonb), CAST('0' AS jsonb) >= CAST('1.50' AS jsonb), CAST('0' AS jsonb) IS DISTINCT FROM CAST('1.50' AS jsonb), CAST('0' AS jsonb) IS NOT DISTINCT FROM CAST('1.50' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('0' AS jsonb) = CAST('false' AS jsonb), CAST('0' AS jsonb) <> CAST('false' AS jsonb), CAST('0' AS jsonb) < CAST('false' AS jsonb), CAST('0' AS jsonb) <= CAST('false' AS jsonb), CAST('0' AS jsonb) > CAST('false' AS jsonb), CAST('0' AS jsonb) >= CAST('false' AS jsonb), CAST('0' AS jsonb) IS DISTINCT FROM CAST('false' AS jsonb), CAST('0' AS jsonb) IS NOT DISTINCT FROM CAST('false' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('0' AS jsonb) = CAST('true' AS jsonb), CAST('0' AS jsonb) <> CAST('true' AS jsonb), CAST('0' AS jsonb) < CAST('true' AS jsonb), CAST('0' AS jsonb) <= CAST('true' AS jsonb), CAST('0' AS jsonb) > CAST('true' AS jsonb), CAST('0' AS jsonb) >= CAST('true' AS jsonb), CAST('0' AS jsonb) IS DISTINCT FROM CAST('true' AS jsonb), CAST('0' AS jsonb) IS NOT DISTINCT FROM CAST('true' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('0' AS jsonb) = CAST('[1, "a"]' AS jsonb), CAST('0' AS jsonb) <> CAST('[1, "a"]' AS jsonb), CAST('0' AS jsonb) < CAST('[1, "a"]' AS jsonb), CAST('0' AS jsonb) <= CAST('[1, "a"]' AS jsonb), CAST('0' AS jsonb) > CAST('[1, "a"]' AS jsonb), CAST('0' AS jsonb) >= CAST('[1, "a"]' AS jsonb), CAST('0' AS jsonb) IS DISTINCT FROM CAST('[1, "a"]' AS jsonb), CAST('0' AS jsonb) IS NOT DISTINCT FROM CAST('[1, "a"]' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('0' AS jsonb) = CAST('{}' AS jsonb), CAST('0' AS jsonb) <> CAST('{}' AS jsonb), CAST('0' AS jsonb) < CAST('{}' AS jsonb), CAST('0' AS jsonb) <= CAST('{}' AS jsonb), CAST('0' AS jsonb) > CAST('{}' AS jsonb), CAST('0' AS jsonb) >= CAST('{}' AS jsonb), CAST('0' AS jsonb) IS DISTINCT FROM CAST('{}' AS jsonb), CAST('0' AS jsonb) IS NOT DISTINCT FROM CAST('{}' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('0' AS jsonb) = CAST('{"a": 1}' AS jsonb), CAST('0' AS jsonb) <> CAST('{"a": 1}' AS jsonb), CAST('0' AS jsonb) < CAST('{"a": 1}' AS jsonb), CAST('0' AS jsonb) <= CAST('{"a": 1}' AS jsonb), CAST('0' AS jsonb) > CAST('{"a": 1}' AS jsonb), CAST('0' AS jsonb) >= CAST('{"a": 1}' AS jsonb), CAST('0' AS jsonb) IS DISTINCT FROM CAST('{"a": 1}' AS jsonb), CAST('0' AS jsonb) IS NOT DISTINCT FROM CAST('{"a": 1}' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('0' AS jsonb) = CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('0' AS jsonb) <> CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('0' AS jsonb) < CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('0' AS jsonb) <= CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('0' AS jsonb) > CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('0' AS jsonb) >= CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('0' AS jsonb) IS DISTINCT FROM CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('0' AS jsonb) IS NOT DISTINCT FROM CAST('{"b": null, "aa": [{}]}' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('0' AS jsonb) = CAST(NULL AS jsonb), CAST('0' AS jsonb) <> CAST(NULL AS jsonb), CAST('0' AS jsonb) < CAST(NULL AS jsonb), CAST('0' AS jsonb) <= CAST(NULL AS jsonb), CAST('0' AS jsonb) > CAST(NULL AS jsonb), CAST('0' AS jsonb) >= CAST(NULL AS jsonb), CAST('0' AS jsonb) IS DISTINCT FROM CAST(NULL AS jsonb), CAST('0' AS jsonb) IS NOT DISTINCT FROM CAST(NULL AS jsonb)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST('1.50' AS jsonb) = CAST('[]' AS jsonb), CAST('1.50' AS jsonb) <> CAST('[]' AS jsonb), CAST('1.50' AS jsonb) < CAST('[]' AS jsonb), CAST('1.50' AS jsonb) <= CAST('[]' AS jsonb), CAST('1.50' AS jsonb) > CAST('[]' AS jsonb), CAST('1.50' AS jsonb) >= CAST('[]' AS jsonb), CAST('1.50' AS jsonb) IS DISTINCT FROM CAST('[]' AS jsonb), CAST('1.50' AS jsonb) IS NOT DISTINCT FROM CAST('[]' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('1.50' AS jsonb) = CAST('null' AS jsonb), CAST('1.50' AS jsonb) <> CAST('null' AS jsonb), CAST('1.50' AS jsonb) < CAST('null' AS jsonb), CAST('1.50' AS jsonb) <= CAST('null' AS jsonb), CAST('1.50' AS jsonb) > CAST('null' AS jsonb), CAST('1.50' AS jsonb) >= CAST('null' AS jsonb), CAST('1.50' AS jsonb) IS DISTINCT FROM CAST('null' AS jsonb), CAST('1.50' AS jsonb) IS NOT DISTINCT FROM CAST('null' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('1.50' AS jsonb) = CAST('""' AS jsonb), CAST('1.50' AS jsonb) <> CAST('""' AS jsonb), CAST('1.50' AS jsonb) < CAST('""' AS jsonb), CAST('1.50' AS jsonb) <= CAST('""' AS jsonb), CAST('1.50' AS jsonb) > CAST('""' AS jsonb), CAST('1.50' AS jsonb) >= CAST('""' AS jsonb), CAST('1.50' AS jsonb) IS DISTINCT FROM CAST('""' AS jsonb), CAST('1.50' AS jsonb) IS NOT DISTINCT FROM CAST('""' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('1.50' AS jsonb) = CAST('"a\"b"' AS jsonb), CAST('1.50' AS jsonb) <> CAST('"a\"b"' AS jsonb), CAST('1.50' AS jsonb) < CAST('"a\"b"' AS jsonb), CAST('1.50' AS jsonb) <= CAST('"a\"b"' AS jsonb), CAST('1.50' AS jsonb) > CAST('"a\"b"' AS jsonb), CAST('1.50' AS jsonb) >= CAST('"a\"b"' AS jsonb), CAST('1.50' AS jsonb) IS DISTINCT FROM CAST('"a\"b"' AS jsonb), CAST('1.50' AS jsonb) IS NOT DISTINCT FROM CAST('"a\"b"' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('1.50' AS jsonb) = CAST('0' AS jsonb), CAST('1.50' AS jsonb) <> CAST('0' AS jsonb), CAST('1.50' AS jsonb) < CAST('0' AS jsonb), CAST('1.50' AS jsonb) <= CAST('0' AS jsonb), CAST('1.50' AS jsonb) > CAST('0' AS jsonb), CAST('1.50' AS jsonb) >= CAST('0' AS jsonb), CAST('1.50' AS jsonb) IS DISTINCT FROM CAST('0' AS jsonb), CAST('1.50' AS jsonb) IS NOT DISTINCT FROM CAST('0' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('1.50' AS jsonb) = CAST('1.50' AS jsonb), CAST('1.50' AS jsonb) <> CAST('1.50' AS jsonb), CAST('1.50' AS jsonb) < CAST('1.50' AS jsonb), CAST('1.50' AS jsonb) <= CAST('1.50' AS jsonb), CAST('1.50' AS jsonb) > CAST('1.50' AS jsonb), CAST('1.50' AS jsonb) >= CAST('1.50' AS jsonb), CAST('1.50' AS jsonb) IS DISTINCT FROM CAST('1.50' AS jsonb), CAST('1.50' AS jsonb) IS NOT DISTINCT FROM CAST('1.50' AS jsonb)
+----
+t f f t f t f t
+
+query ?
+SELECT CAST('1.50' AS jsonb) = CAST('false' AS jsonb), CAST('1.50' AS jsonb) <> CAST('false' AS jsonb), CAST('1.50' AS jsonb) < CAST('false' AS jsonb), CAST('1.50' AS jsonb) <= CAST('false' AS jsonb), CAST('1.50' AS jsonb) > CAST('false' AS jsonb), CAST('1.50' AS jsonb) >= CAST('false' AS jsonb), CAST('1.50' AS jsonb) IS DISTINCT FROM CAST('false' AS jsonb), CAST('1.50' AS jsonb) IS NOT DISTINCT FROM CAST('false' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('1.50' AS jsonb) = CAST('true' AS jsonb), CAST('1.50' AS jsonb) <> CAST('true' AS jsonb), CAST('1.50' AS jsonb) < CAST('true' AS jsonb), CAST('1.50' AS jsonb) <= CAST('true' AS jsonb), CAST('1.50' AS jsonb) > CAST('true' AS jsonb), CAST('1.50' AS jsonb) >= CAST('true' AS jsonb), CAST('1.50' AS jsonb) IS DISTINCT FROM CAST('true' AS jsonb), CAST('1.50' AS jsonb) IS NOT DISTINCT FROM CAST('true' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('1.50' AS jsonb) = CAST('[1, "a"]' AS jsonb), CAST('1.50' AS jsonb) <> CAST('[1, "a"]' AS jsonb), CAST('1.50' AS jsonb) < CAST('[1, "a"]' AS jsonb), CAST('1.50' AS jsonb) <= CAST('[1, "a"]' AS jsonb), CAST('1.50' AS jsonb) > CAST('[1, "a"]' AS jsonb), CAST('1.50' AS jsonb) >= CAST('[1, "a"]' AS jsonb), CAST('1.50' AS jsonb) IS DISTINCT FROM CAST('[1, "a"]' AS jsonb), CAST('1.50' AS jsonb) IS NOT DISTINCT FROM CAST('[1, "a"]' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('1.50' AS jsonb) = CAST('{}' AS jsonb), CAST('1.50' AS jsonb) <> CAST('{}' AS jsonb), CAST('1.50' AS jsonb) < CAST('{}' AS jsonb), CAST('1.50' AS jsonb) <= CAST('{}' AS jsonb), CAST('1.50' AS jsonb) > CAST('{}' AS jsonb), CAST('1.50' AS jsonb) >= CAST('{}' AS jsonb), CAST('1.50' AS jsonb) IS DISTINCT FROM CAST('{}' AS jsonb), CAST('1.50' AS jsonb) IS NOT DISTINCT FROM CAST('{}' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('1.50' AS jsonb) = CAST('{"a": 1}' AS jsonb), CAST('1.50' AS jsonb) <> CAST('{"a": 1}' AS jsonb), CAST('1.50' AS jsonb) < CAST('{"a": 1}' AS jsonb), CAST('1.50' AS jsonb) <= CAST('{"a": 1}' AS jsonb), CAST('1.50' AS jsonb) > CAST('{"a": 1}' AS jsonb), CAST('1.50' AS jsonb) >= CAST('{"a": 1}' AS jsonb), CAST('1.50' AS jsonb) IS DISTINCT FROM CAST('{"a": 1}' AS jsonb), CAST('1.50' AS jsonb) IS NOT DISTINCT FROM CAST('{"a": 1}' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('1.50' AS jsonb) = CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('1.50' AS jsonb) <> CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('1.50' AS jsonb) < CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('1.50' AS jsonb) <= CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('1.50' AS jsonb) > CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('1.50' AS jsonb) >= CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('1.50' AS jsonb) IS DISTINCT FROM CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('1.50' AS jsonb) IS NOT DISTINCT FROM CAST('{"b": null, "aa": [{}]}' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('1.50' AS jsonb) = CAST(NULL AS jsonb), CAST('1.50' AS jsonb) <> CAST(NULL AS jsonb), CAST('1.50' AS jsonb) < CAST(NULL AS jsonb), CAST('1.50' AS jsonb) <= CAST(NULL AS jsonb), CAST('1.50' AS jsonb) > CAST(NULL AS jsonb), CAST('1.50' AS jsonb) >= CAST(NULL AS jsonb), CAST('1.50' AS jsonb) IS DISTINCT FROM CAST(NULL AS jsonb), CAST('1.50' AS jsonb) IS NOT DISTINCT FROM CAST(NULL AS jsonb)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST('false' AS jsonb) = CAST('[]' AS jsonb), CAST('false' AS jsonb) <> CAST('[]' AS jsonb), CAST('false' AS jsonb) < CAST('[]' AS jsonb), CAST('false' AS jsonb) <= CAST('[]' AS jsonb), CAST('false' AS jsonb) > CAST('[]' AS jsonb), CAST('false' AS jsonb) >= CAST('[]' AS jsonb), CAST('false' AS jsonb) IS DISTINCT FROM CAST('[]' AS jsonb), CAST('false' AS jsonb) IS NOT DISTINCT FROM CAST('[]' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('false' AS jsonb) = CAST('null' AS jsonb), CAST('false' AS jsonb) <> CAST('null' AS jsonb), CAST('false' AS jsonb) < CAST('null' AS jsonb), CAST('false' AS jsonb) <= CAST('null' AS jsonb), CAST('false' AS jsonb) > CAST('null' AS jsonb), CAST('false' AS jsonb) >= CAST('null' AS jsonb), CAST('false' AS jsonb) IS DISTINCT FROM CAST('null' AS jsonb), CAST('false' AS jsonb) IS NOT DISTINCT FROM CAST('null' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('false' AS jsonb) = CAST('""' AS jsonb), CAST('false' AS jsonb) <> CAST('""' AS jsonb), CAST('false' AS jsonb) < CAST('""' AS jsonb), CAST('false' AS jsonb) <= CAST('""' AS jsonb), CAST('false' AS jsonb) > CAST('""' AS jsonb), CAST('false' AS jsonb) >= CAST('""' AS jsonb), CAST('false' AS jsonb) IS DISTINCT FROM CAST('""' AS jsonb), CAST('false' AS jsonb) IS NOT DISTINCT FROM CAST('""' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('false' AS jsonb) = CAST('"a\"b"' AS jsonb), CAST('false' AS jsonb) <> CAST('"a\"b"' AS jsonb), CAST('false' AS jsonb) < CAST('"a\"b"' AS jsonb), CAST('false' AS jsonb) <= CAST('"a\"b"' AS jsonb), CAST('false' AS jsonb) > CAST('"a\"b"' AS jsonb), CAST('false' AS jsonb) >= CAST('"a\"b"' AS jsonb), CAST('false' AS jsonb) IS DISTINCT FROM CAST('"a\"b"' AS jsonb), CAST('false' AS jsonb) IS NOT DISTINCT FROM CAST('"a\"b"' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('false' AS jsonb) = CAST('0' AS jsonb), CAST('false' AS jsonb) <> CAST('0' AS jsonb), CAST('false' AS jsonb) < CAST('0' AS jsonb), CAST('false' AS jsonb) <= CAST('0' AS jsonb), CAST('false' AS jsonb) > CAST('0' AS jsonb), CAST('false' AS jsonb) >= CAST('0' AS jsonb), CAST('false' AS jsonb) IS DISTINCT FROM CAST('0' AS jsonb), CAST('false' AS jsonb) IS NOT DISTINCT FROM CAST('0' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('false' AS jsonb) = CAST('1.50' AS jsonb), CAST('false' AS jsonb) <> CAST('1.50' AS jsonb), CAST('false' AS jsonb) < CAST('1.50' AS jsonb), CAST('false' AS jsonb) <= CAST('1.50' AS jsonb), CAST('false' AS jsonb) > CAST('1.50' AS jsonb), CAST('false' AS jsonb) >= CAST('1.50' AS jsonb), CAST('false' AS jsonb) IS DISTINCT FROM CAST('1.50' AS jsonb), CAST('false' AS jsonb) IS NOT DISTINCT FROM CAST('1.50' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('false' AS jsonb) = CAST('false' AS jsonb), CAST('false' AS jsonb) <> CAST('false' AS jsonb), CAST('false' AS jsonb) < CAST('false' AS jsonb), CAST('false' AS jsonb) <= CAST('false' AS jsonb), CAST('false' AS jsonb) > CAST('false' AS jsonb), CAST('false' AS jsonb) >= CAST('false' AS jsonb), CAST('false' AS jsonb) IS DISTINCT FROM CAST('false' AS jsonb), CAST('false' AS jsonb) IS NOT DISTINCT FROM CAST('false' AS jsonb)
+----
+t f f t f t f t
+
+query ?
+SELECT CAST('false' AS jsonb) = CAST('true' AS jsonb), CAST('false' AS jsonb) <> CAST('true' AS jsonb), CAST('false' AS jsonb) < CAST('true' AS jsonb), CAST('false' AS jsonb) <= CAST('true' AS jsonb), CAST('false' AS jsonb) > CAST('true' AS jsonb), CAST('false' AS jsonb) >= CAST('true' AS jsonb), CAST('false' AS jsonb) IS DISTINCT FROM CAST('true' AS jsonb), CAST('false' AS jsonb) IS NOT DISTINCT FROM CAST('true' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('false' AS jsonb) = CAST('[1, "a"]' AS jsonb), CAST('false' AS jsonb) <> CAST('[1, "a"]' AS jsonb), CAST('false' AS jsonb) < CAST('[1, "a"]' AS jsonb), CAST('false' AS jsonb) <= CAST('[1, "a"]' AS jsonb), CAST('false' AS jsonb) > CAST('[1, "a"]' AS jsonb), CAST('false' AS jsonb) >= CAST('[1, "a"]' AS jsonb), CAST('false' AS jsonb) IS DISTINCT FROM CAST('[1, "a"]' AS jsonb), CAST('false' AS jsonb) IS NOT DISTINCT FROM CAST('[1, "a"]' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('false' AS jsonb) = CAST('{}' AS jsonb), CAST('false' AS jsonb) <> CAST('{}' AS jsonb), CAST('false' AS jsonb) < CAST('{}' AS jsonb), CAST('false' AS jsonb) <= CAST('{}' AS jsonb), CAST('false' AS jsonb) > CAST('{}' AS jsonb), CAST('false' AS jsonb) >= CAST('{}' AS jsonb), CAST('false' AS jsonb) IS DISTINCT FROM CAST('{}' AS jsonb), CAST('false' AS jsonb) IS NOT DISTINCT FROM CAST('{}' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('false' AS jsonb) = CAST('{"a": 1}' AS jsonb), CAST('false' AS jsonb) <> CAST('{"a": 1}' AS jsonb), CAST('false' AS jsonb) < CAST('{"a": 1}' AS jsonb), CAST('false' AS jsonb) <= CAST('{"a": 1}' AS jsonb), CAST('false' AS jsonb) > CAST('{"a": 1}' AS jsonb), CAST('false' AS jsonb) >= CAST('{"a": 1}' AS jsonb), CAST('false' AS jsonb) IS DISTINCT FROM CAST('{"a": 1}' AS jsonb), CAST('false' AS jsonb) IS NOT DISTINCT FROM CAST('{"a": 1}' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('false' AS jsonb) = CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('false' AS jsonb) <> CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('false' AS jsonb) < CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('false' AS jsonb) <= CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('false' AS jsonb) > CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('false' AS jsonb) >= CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('false' AS jsonb) IS DISTINCT FROM CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('false' AS jsonb) IS NOT DISTINCT FROM CAST('{"b": null, "aa": [{}]}' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('false' AS jsonb) = CAST(NULL AS jsonb), CAST('false' AS jsonb) <> CAST(NULL AS jsonb), CAST('false' AS jsonb) < CAST(NULL AS jsonb), CAST('false' AS jsonb) <= CAST(NULL AS jsonb), CAST('false' AS jsonb) > CAST(NULL AS jsonb), CAST('false' AS jsonb) >= CAST(NULL AS jsonb), CAST('false' AS jsonb) IS DISTINCT FROM CAST(NULL AS jsonb), CAST('false' AS jsonb) IS NOT DISTINCT FROM CAST(NULL AS jsonb)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST('true' AS jsonb) = CAST('[]' AS jsonb), CAST('true' AS jsonb) <> CAST('[]' AS jsonb), CAST('true' AS jsonb) < CAST('[]' AS jsonb), CAST('true' AS jsonb) <= CAST('[]' AS jsonb), CAST('true' AS jsonb) > CAST('[]' AS jsonb), CAST('true' AS jsonb) >= CAST('[]' AS jsonb), CAST('true' AS jsonb) IS DISTINCT FROM CAST('[]' AS jsonb), CAST('true' AS jsonb) IS NOT DISTINCT FROM CAST('[]' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('true' AS jsonb) = CAST('null' AS jsonb), CAST('true' AS jsonb) <> CAST('null' AS jsonb), CAST('true' AS jsonb) < CAST('null' AS jsonb), CAST('true' AS jsonb) <= CAST('null' AS jsonb), CAST('true' AS jsonb) > CAST('null' AS jsonb), CAST('true' AS jsonb) >= CAST('null' AS jsonb), CAST('true' AS jsonb) IS DISTINCT FROM CAST('null' AS jsonb), CAST('true' AS jsonb) IS NOT DISTINCT FROM CAST('null' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('true' AS jsonb) = CAST('""' AS jsonb), CAST('true' AS jsonb) <> CAST('""' AS jsonb), CAST('true' AS jsonb) < CAST('""' AS jsonb), CAST('true' AS jsonb) <= CAST('""' AS jsonb), CAST('true' AS jsonb) > CAST('""' AS jsonb), CAST('true' AS jsonb) >= CAST('""' AS jsonb), CAST('true' AS jsonb) IS DISTINCT FROM CAST('""' AS jsonb), CAST('true' AS jsonb) IS NOT DISTINCT FROM CAST('""' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('true' AS jsonb) = CAST('"a\"b"' AS jsonb), CAST('true' AS jsonb) <> CAST('"a\"b"' AS jsonb), CAST('true' AS jsonb) < CAST('"a\"b"' AS jsonb), CAST('true' AS jsonb) <= CAST('"a\"b"' AS jsonb), CAST('true' AS jsonb) > CAST('"a\"b"' AS jsonb), CAST('true' AS jsonb) >= CAST('"a\"b"' AS jsonb), CAST('true' AS jsonb) IS DISTINCT FROM CAST('"a\"b"' AS jsonb), CAST('true' AS jsonb) IS NOT DISTINCT FROM CAST('"a\"b"' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('true' AS jsonb) = CAST('0' AS jsonb), CAST('true' AS jsonb) <> CAST('0' AS jsonb), CAST('true' AS jsonb) < CAST('0' AS jsonb), CAST('true' AS jsonb) <= CAST('0' AS jsonb), CAST('true' AS jsonb) > CAST('0' AS jsonb), CAST('true' AS jsonb) >= CAST('0' AS jsonb), CAST('true' AS jsonb) IS DISTINCT FROM CAST('0' AS jsonb), CAST('true' AS jsonb) IS NOT DISTINCT FROM CAST('0' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('true' AS jsonb) = CAST('1.50' AS jsonb), CAST('true' AS jsonb) <> CAST('1.50' AS jsonb), CAST('true' AS jsonb) < CAST('1.50' AS jsonb), CAST('true' AS jsonb) <= CAST('1.50' AS jsonb), CAST('true' AS jsonb) > CAST('1.50' AS jsonb), CAST('true' AS jsonb) >= CAST('1.50' AS jsonb), CAST('true' AS jsonb) IS DISTINCT FROM CAST('1.50' AS jsonb), CAST('true' AS jsonb) IS NOT DISTINCT FROM CAST('1.50' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('true' AS jsonb) = CAST('false' AS jsonb), CAST('true' AS jsonb) <> CAST('false' AS jsonb), CAST('true' AS jsonb) < CAST('false' AS jsonb), CAST('true' AS jsonb) <= CAST('false' AS jsonb), CAST('true' AS jsonb) > CAST('false' AS jsonb), CAST('true' AS jsonb) >= CAST('false' AS jsonb), CAST('true' AS jsonb) IS DISTINCT FROM CAST('false' AS jsonb), CAST('true' AS jsonb) IS NOT DISTINCT FROM CAST('false' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('true' AS jsonb) = CAST('true' AS jsonb), CAST('true' AS jsonb) <> CAST('true' AS jsonb), CAST('true' AS jsonb) < CAST('true' AS jsonb), CAST('true' AS jsonb) <= CAST('true' AS jsonb), CAST('true' AS jsonb) > CAST('true' AS jsonb), CAST('true' AS jsonb) >= CAST('true' AS jsonb), CAST('true' AS jsonb) IS DISTINCT FROM CAST('true' AS jsonb), CAST('true' AS jsonb) IS NOT DISTINCT FROM CAST('true' AS jsonb)
+----
+t f f t f t f t
+
+query ?
+SELECT CAST('true' AS jsonb) = CAST('[1, "a"]' AS jsonb), CAST('true' AS jsonb) <> CAST('[1, "a"]' AS jsonb), CAST('true' AS jsonb) < CAST('[1, "a"]' AS jsonb), CAST('true' AS jsonb) <= CAST('[1, "a"]' AS jsonb), CAST('true' AS jsonb) > CAST('[1, "a"]' AS jsonb), CAST('true' AS jsonb) >= CAST('[1, "a"]' AS jsonb), CAST('true' AS jsonb) IS DISTINCT FROM CAST('[1, "a"]' AS jsonb), CAST('true' AS jsonb) IS NOT DISTINCT FROM CAST('[1, "a"]' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('true' AS jsonb) = CAST('{}' AS jsonb), CAST('true' AS jsonb) <> CAST('{}' AS jsonb), CAST('true' AS jsonb) < CAST('{}' AS jsonb), CAST('true' AS jsonb) <= CAST('{}' AS jsonb), CAST('true' AS jsonb) > CAST('{}' AS jsonb), CAST('true' AS jsonb) >= CAST('{}' AS jsonb), CAST('true' AS jsonb) IS DISTINCT FROM CAST('{}' AS jsonb), CAST('true' AS jsonb) IS NOT DISTINCT FROM CAST('{}' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('true' AS jsonb) = CAST('{"a": 1}' AS jsonb), CAST('true' AS jsonb) <> CAST('{"a": 1}' AS jsonb), CAST('true' AS jsonb) < CAST('{"a": 1}' AS jsonb), CAST('true' AS jsonb) <= CAST('{"a": 1}' AS jsonb), CAST('true' AS jsonb) > CAST('{"a": 1}' AS jsonb), CAST('true' AS jsonb) >= CAST('{"a": 1}' AS jsonb), CAST('true' AS jsonb) IS DISTINCT FROM CAST('{"a": 1}' AS jsonb), CAST('true' AS jsonb) IS NOT DISTINCT FROM CAST('{"a": 1}' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('true' AS jsonb) = CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('true' AS jsonb) <> CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('true' AS jsonb) < CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('true' AS jsonb) <= CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('true' AS jsonb) > CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('true' AS jsonb) >= CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('true' AS jsonb) IS DISTINCT FROM CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('true' AS jsonb) IS NOT DISTINCT FROM CAST('{"b": null, "aa": [{}]}' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('true' AS jsonb) = CAST(NULL AS jsonb), CAST('true' AS jsonb) <> CAST(NULL AS jsonb), CAST('true' AS jsonb) < CAST(NULL AS jsonb), CAST('true' AS jsonb) <= CAST(NULL AS jsonb), CAST('true' AS jsonb) > CAST(NULL AS jsonb), CAST('true' AS jsonb) >= CAST(NULL AS jsonb), CAST('true' AS jsonb) IS DISTINCT FROM CAST(NULL AS jsonb), CAST('true' AS jsonb) IS NOT DISTINCT FROM CAST(NULL AS jsonb)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST('[1, "a"]' AS jsonb) = CAST('[]' AS jsonb), CAST('[1, "a"]' AS jsonb) <> CAST('[]' AS jsonb), CAST('[1, "a"]' AS jsonb) < CAST('[]' AS jsonb), CAST('[1, "a"]' AS jsonb) <= CAST('[]' AS jsonb), CAST('[1, "a"]' AS jsonb) > CAST('[]' AS jsonb), CAST('[1, "a"]' AS jsonb) >= CAST('[]' AS jsonb), CAST('[1, "a"]' AS jsonb) IS DISTINCT FROM CAST('[]' AS jsonb), CAST('[1, "a"]' AS jsonb) IS NOT DISTINCT FROM CAST('[]' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('[1, "a"]' AS jsonb) = CAST('null' AS jsonb), CAST('[1, "a"]' AS jsonb) <> CAST('null' AS jsonb), CAST('[1, "a"]' AS jsonb) < CAST('null' AS jsonb), CAST('[1, "a"]' AS jsonb) <= CAST('null' AS jsonb), CAST('[1, "a"]' AS jsonb) > CAST('null' AS jsonb), CAST('[1, "a"]' AS jsonb) >= CAST('null' AS jsonb), CAST('[1, "a"]' AS jsonb) IS DISTINCT FROM CAST('null' AS jsonb), CAST('[1, "a"]' AS jsonb) IS NOT DISTINCT FROM CAST('null' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('[1, "a"]' AS jsonb) = CAST('""' AS jsonb), CAST('[1, "a"]' AS jsonb) <> CAST('""' AS jsonb), CAST('[1, "a"]' AS jsonb) < CAST('""' AS jsonb), CAST('[1, "a"]' AS jsonb) <= CAST('""' AS jsonb), CAST('[1, "a"]' AS jsonb) > CAST('""' AS jsonb), CAST('[1, "a"]' AS jsonb) >= CAST('""' AS jsonb), CAST('[1, "a"]' AS jsonb) IS DISTINCT FROM CAST('""' AS jsonb), CAST('[1, "a"]' AS jsonb) IS NOT DISTINCT FROM CAST('""' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('[1, "a"]' AS jsonb) = CAST('"a\"b"' AS jsonb), CAST('[1, "a"]' AS jsonb) <> CAST('"a\"b"' AS jsonb), CAST('[1, "a"]' AS jsonb) < CAST('"a\"b"' AS jsonb), CAST('[1, "a"]' AS jsonb) <= CAST('"a\"b"' AS jsonb), CAST('[1, "a"]' AS jsonb) > CAST('"a\"b"' AS jsonb), CAST('[1, "a"]' AS jsonb) >= CAST('"a\"b"' AS jsonb), CAST('[1, "a"]' AS jsonb) IS DISTINCT FROM CAST('"a\"b"' AS jsonb), CAST('[1, "a"]' AS jsonb) IS NOT DISTINCT FROM CAST('"a\"b"' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('[1, "a"]' AS jsonb) = CAST('0' AS jsonb), CAST('[1, "a"]' AS jsonb) <> CAST('0' AS jsonb), CAST('[1, "a"]' AS jsonb) < CAST('0' AS jsonb), CAST('[1, "a"]' AS jsonb) <= CAST('0' AS jsonb), CAST('[1, "a"]' AS jsonb) > CAST('0' AS jsonb), CAST('[1, "a"]' AS jsonb) >= CAST('0' AS jsonb), CAST('[1, "a"]' AS jsonb) IS DISTINCT FROM CAST('0' AS jsonb), CAST('[1, "a"]' AS jsonb) IS NOT DISTINCT FROM CAST('0' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('[1, "a"]' AS jsonb) = CAST('1.50' AS jsonb), CAST('[1, "a"]' AS jsonb) <> CAST('1.50' AS jsonb), CAST('[1, "a"]' AS jsonb) < CAST('1.50' AS jsonb), CAST('[1, "a"]' AS jsonb) <= CAST('1.50' AS jsonb), CAST('[1, "a"]' AS jsonb) > CAST('1.50' AS jsonb), CAST('[1, "a"]' AS jsonb) >= CAST('1.50' AS jsonb), CAST('[1, "a"]' AS jsonb) IS DISTINCT FROM CAST('1.50' AS jsonb), CAST('[1, "a"]' AS jsonb) IS NOT DISTINCT FROM CAST('1.50' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('[1, "a"]' AS jsonb) = CAST('false' AS jsonb), CAST('[1, "a"]' AS jsonb) <> CAST('false' AS jsonb), CAST('[1, "a"]' AS jsonb) < CAST('false' AS jsonb), CAST('[1, "a"]' AS jsonb) <= CAST('false' AS jsonb), CAST('[1, "a"]' AS jsonb) > CAST('false' AS jsonb), CAST('[1, "a"]' AS jsonb) >= CAST('false' AS jsonb), CAST('[1, "a"]' AS jsonb) IS DISTINCT FROM CAST('false' AS jsonb), CAST('[1, "a"]' AS jsonb) IS NOT DISTINCT FROM CAST('false' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('[1, "a"]' AS jsonb) = CAST('true' AS jsonb), CAST('[1, "a"]' AS jsonb) <> CAST('true' AS jsonb), CAST('[1, "a"]' AS jsonb) < CAST('true' AS jsonb), CAST('[1, "a"]' AS jsonb) <= CAST('true' AS jsonb), CAST('[1, "a"]' AS jsonb) > CAST('true' AS jsonb), CAST('[1, "a"]' AS jsonb) >= CAST('true' AS jsonb), CAST('[1, "a"]' AS jsonb) IS DISTINCT FROM CAST('true' AS jsonb), CAST('[1, "a"]' AS jsonb) IS NOT DISTINCT FROM CAST('true' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('[1, "a"]' AS jsonb) = CAST('[1, "a"]' AS jsonb), CAST('[1, "a"]' AS jsonb) <> CAST('[1, "a"]' AS jsonb), CAST('[1, "a"]' AS jsonb) < CAST('[1, "a"]' AS jsonb), CAST('[1, "a"]' AS jsonb) <= CAST('[1, "a"]' AS jsonb), CAST('[1, "a"]' AS jsonb) > CAST('[1, "a"]' AS jsonb), CAST('[1, "a"]' AS jsonb) >= CAST('[1, "a"]' AS jsonb), CAST('[1, "a"]' AS jsonb) IS DISTINCT FROM CAST('[1, "a"]' AS jsonb), CAST('[1, "a"]' AS jsonb) IS NOT DISTINCT FROM CAST('[1, "a"]' AS jsonb)
+----
+t f f t f t f t
+
+query ?
+SELECT CAST('[1, "a"]' AS jsonb) = CAST('{}' AS jsonb), CAST('[1, "a"]' AS jsonb) <> CAST('{}' AS jsonb), CAST('[1, "a"]' AS jsonb) < CAST('{}' AS jsonb), CAST('[1, "a"]' AS jsonb) <= CAST('{}' AS jsonb), CAST('[1, "a"]' AS jsonb) > CAST('{}' AS jsonb), CAST('[1, "a"]' AS jsonb) >= CAST('{}' AS jsonb), CAST('[1, "a"]' AS jsonb) IS DISTINCT FROM CAST('{}' AS jsonb), CAST('[1, "a"]' AS jsonb) IS NOT DISTINCT FROM CAST('{}' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('[1, "a"]' AS jsonb) = CAST('{"a": 1}' AS jsonb), CAST('[1, "a"]' AS jsonb) <> CAST('{"a": 1}' AS jsonb), CAST('[1, "a"]' AS jsonb) < CAST('{"a": 1}' AS jsonb), CAST('[1, "a"]' AS jsonb) <= CAST('{"a": 1}' AS jsonb), CAST('[1, "a"]' AS jsonb) > CAST('{"a": 1}' AS jsonb), CAST('[1, "a"]' AS jsonb) >= CAST('{"a": 1}' AS jsonb), CAST('[1, "a"]' AS jsonb) IS DISTINCT FROM CAST('{"a": 1}' AS jsonb), CAST('[1, "a"]' AS jsonb) IS NOT DISTINCT FROM CAST('{"a": 1}' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('[1, "a"]' AS jsonb) = CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('[1, "a"]' AS jsonb) <> CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('[1, "a"]' AS jsonb) < CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('[1, "a"]' AS jsonb) <= CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('[1, "a"]' AS jsonb) > CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('[1, "a"]' AS jsonb) >= CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('[1, "a"]' AS jsonb) IS DISTINCT FROM CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('[1, "a"]' AS jsonb) IS NOT DISTINCT FROM CAST('{"b": null, "aa": [{}]}' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('[1, "a"]' AS jsonb) = CAST(NULL AS jsonb), CAST('[1, "a"]' AS jsonb) <> CAST(NULL AS jsonb), CAST('[1, "a"]' AS jsonb) < CAST(NULL AS jsonb), CAST('[1, "a"]' AS jsonb) <= CAST(NULL AS jsonb), CAST('[1, "a"]' AS jsonb) > CAST(NULL AS jsonb), CAST('[1, "a"]' AS jsonb) >= CAST(NULL AS jsonb), CAST('[1, "a"]' AS jsonb) IS DISTINCT FROM CAST(NULL AS jsonb), CAST('[1, "a"]' AS jsonb) IS NOT DISTINCT FROM CAST(NULL AS jsonb)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST('{}' AS jsonb) = CAST('[]' AS jsonb), CAST('{}' AS jsonb) <> CAST('[]' AS jsonb), CAST('{}' AS jsonb) < CAST('[]' AS jsonb), CAST('{}' AS jsonb) <= CAST('[]' AS jsonb), CAST('{}' AS jsonb) > CAST('[]' AS jsonb), CAST('{}' AS jsonb) >= CAST('[]' AS jsonb), CAST('{}' AS jsonb) IS DISTINCT FROM CAST('[]' AS jsonb), CAST('{}' AS jsonb) IS NOT DISTINCT FROM CAST('[]' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('{}' AS jsonb) = CAST('null' AS jsonb), CAST('{}' AS jsonb) <> CAST('null' AS jsonb), CAST('{}' AS jsonb) < CAST('null' AS jsonb), CAST('{}' AS jsonb) <= CAST('null' AS jsonb), CAST('{}' AS jsonb) > CAST('null' AS jsonb), CAST('{}' AS jsonb) >= CAST('null' AS jsonb), CAST('{}' AS jsonb) IS DISTINCT FROM CAST('null' AS jsonb), CAST('{}' AS jsonb) IS NOT DISTINCT FROM CAST('null' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('{}' AS jsonb) = CAST('""' AS jsonb), CAST('{}' AS jsonb) <> CAST('""' AS jsonb), CAST('{}' AS jsonb) < CAST('""' AS jsonb), CAST('{}' AS jsonb) <= CAST('""' AS jsonb), CAST('{}' AS jsonb) > CAST('""' AS jsonb), CAST('{}' AS jsonb) >= CAST('""' AS jsonb), CAST('{}' AS jsonb) IS DISTINCT FROM CAST('""' AS jsonb), CAST('{}' AS jsonb) IS NOT DISTINCT FROM CAST('""' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('{}' AS jsonb) = CAST('"a\"b"' AS jsonb), CAST('{}' AS jsonb) <> CAST('"a\"b"' AS jsonb), CAST('{}' AS jsonb) < CAST('"a\"b"' AS jsonb), CAST('{}' AS jsonb) <= CAST('"a\"b"' AS jsonb), CAST('{}' AS jsonb) > CAST('"a\"b"' AS jsonb), CAST('{}' AS jsonb) >= CAST('"a\"b"' AS jsonb), CAST('{}' AS jsonb) IS DISTINCT FROM CAST('"a\"b"' AS jsonb), CAST('{}' AS jsonb) IS NOT DISTINCT FROM CAST('"a\"b"' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('{}' AS jsonb) = CAST('0' AS jsonb), CAST('{}' AS jsonb) <> CAST('0' AS jsonb), CAST('{}' AS jsonb) < CAST('0' AS jsonb), CAST('{}' AS jsonb) <= CAST('0' AS jsonb), CAST('{}' AS jsonb) > CAST('0' AS jsonb), CAST('{}' AS jsonb) >= CAST('0' AS jsonb), CAST('{}' AS jsonb) IS DISTINCT FROM CAST('0' AS jsonb), CAST('{}' AS jsonb) IS NOT DISTINCT FROM CAST('0' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('{}' AS jsonb) = CAST('1.50' AS jsonb), CAST('{}' AS jsonb) <> CAST('1.50' AS jsonb), CAST('{}' AS jsonb) < CAST('1.50' AS jsonb), CAST('{}' AS jsonb) <= CAST('1.50' AS jsonb), CAST('{}' AS jsonb) > CAST('1.50' AS jsonb), CAST('{}' AS jsonb) >= CAST('1.50' AS jsonb), CAST('{}' AS jsonb) IS DISTINCT FROM CAST('1.50' AS jsonb), CAST('{}' AS jsonb) IS NOT DISTINCT FROM CAST('1.50' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('{}' AS jsonb) = CAST('false' AS jsonb), CAST('{}' AS jsonb) <> CAST('false' AS jsonb), CAST('{}' AS jsonb) < CAST('false' AS jsonb), CAST('{}' AS jsonb) <= CAST('false' AS jsonb), CAST('{}' AS jsonb) > CAST('false' AS jsonb), CAST('{}' AS jsonb) >= CAST('false' AS jsonb), CAST('{}' AS jsonb) IS DISTINCT FROM CAST('false' AS jsonb), CAST('{}' AS jsonb) IS NOT DISTINCT FROM CAST('false' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('{}' AS jsonb) = CAST('true' AS jsonb), CAST('{}' AS jsonb) <> CAST('true' AS jsonb), CAST('{}' AS jsonb) < CAST('true' AS jsonb), CAST('{}' AS jsonb) <= CAST('true' AS jsonb), CAST('{}' AS jsonb) > CAST('true' AS jsonb), CAST('{}' AS jsonb) >= CAST('true' AS jsonb), CAST('{}' AS jsonb) IS DISTINCT FROM CAST('true' AS jsonb), CAST('{}' AS jsonb) IS NOT DISTINCT FROM CAST('true' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('{}' AS jsonb) = CAST('[1, "a"]' AS jsonb), CAST('{}' AS jsonb) <> CAST('[1, "a"]' AS jsonb), CAST('{}' AS jsonb) < CAST('[1, "a"]' AS jsonb), CAST('{}' AS jsonb) <= CAST('[1, "a"]' AS jsonb), CAST('{}' AS jsonb) > CAST('[1, "a"]' AS jsonb), CAST('{}' AS jsonb) >= CAST('[1, "a"]' AS jsonb), CAST('{}' AS jsonb) IS DISTINCT FROM CAST('[1, "a"]' AS jsonb), CAST('{}' AS jsonb) IS NOT DISTINCT FROM CAST('[1, "a"]' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('{}' AS jsonb) = CAST('{}' AS jsonb), CAST('{}' AS jsonb) <> CAST('{}' AS jsonb), CAST('{}' AS jsonb) < CAST('{}' AS jsonb), CAST('{}' AS jsonb) <= CAST('{}' AS jsonb), CAST('{}' AS jsonb) > CAST('{}' AS jsonb), CAST('{}' AS jsonb) >= CAST('{}' AS jsonb), CAST('{}' AS jsonb) IS DISTINCT FROM CAST('{}' AS jsonb), CAST('{}' AS jsonb) IS NOT DISTINCT FROM CAST('{}' AS jsonb)
+----
+t f f t f t f t
+
+query ?
+SELECT CAST('{}' AS jsonb) = CAST('{"a": 1}' AS jsonb), CAST('{}' AS jsonb) <> CAST('{"a": 1}' AS jsonb), CAST('{}' AS jsonb) < CAST('{"a": 1}' AS jsonb), CAST('{}' AS jsonb) <= CAST('{"a": 1}' AS jsonb), CAST('{}' AS jsonb) > CAST('{"a": 1}' AS jsonb), CAST('{}' AS jsonb) >= CAST('{"a": 1}' AS jsonb), CAST('{}' AS jsonb) IS DISTINCT FROM CAST('{"a": 1}' AS jsonb), CAST('{}' AS jsonb) IS NOT DISTINCT FROM CAST('{"a": 1}' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('{}' AS jsonb) = CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('{}' AS jsonb) <> CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('{}' AS jsonb) < CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('{}' AS jsonb) <= CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('{}' AS jsonb) > CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('{}' AS jsonb) >= CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('{}' AS jsonb) IS DISTINCT FROM CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('{}' AS jsonb) IS NOT DISTINCT FROM CAST('{"b": null, "aa": [{}]}' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('{}' AS jsonb) = CAST(NULL AS jsonb), CAST('{}' AS jsonb) <> CAST(NULL AS jsonb), CAST('{}' AS jsonb) < CAST(NULL AS jsonb), CAST('{}' AS jsonb) <= CAST(NULL AS jsonb), CAST('{}' AS jsonb) > CAST(NULL AS jsonb), CAST('{}' AS jsonb) >= CAST(NULL AS jsonb), CAST('{}' AS jsonb) IS DISTINCT FROM CAST(NULL AS jsonb), CAST('{}' AS jsonb) IS NOT DISTINCT FROM CAST(NULL AS jsonb)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST('{"a": 1}' AS jsonb) = CAST('[]' AS jsonb), CAST('{"a": 1}' AS jsonb) <> CAST('[]' AS jsonb), CAST('{"a": 1}' AS jsonb) < CAST('[]' AS jsonb), CAST('{"a": 1}' AS jsonb) <= CAST('[]' AS jsonb), CAST('{"a": 1}' AS jsonb) > CAST('[]' AS jsonb), CAST('{"a": 1}' AS jsonb) >= CAST('[]' AS jsonb), CAST('{"a": 1}' AS jsonb) IS DISTINCT FROM CAST('[]' AS jsonb), CAST('{"a": 1}' AS jsonb) IS NOT DISTINCT FROM CAST('[]' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('{"a": 1}' AS jsonb) = CAST('null' AS jsonb), CAST('{"a": 1}' AS jsonb) <> CAST('null' AS jsonb), CAST('{"a": 1}' AS jsonb) < CAST('null' AS jsonb), CAST('{"a": 1}' AS jsonb) <= CAST('null' AS jsonb), CAST('{"a": 1}' AS jsonb) > CAST('null' AS jsonb), CAST('{"a": 1}' AS jsonb) >= CAST('null' AS jsonb), CAST('{"a": 1}' AS jsonb) IS DISTINCT FROM CAST('null' AS jsonb), CAST('{"a": 1}' AS jsonb) IS NOT DISTINCT FROM CAST('null' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('{"a": 1}' AS jsonb) = CAST('""' AS jsonb), CAST('{"a": 1}' AS jsonb) <> CAST('""' AS jsonb), CAST('{"a": 1}' AS jsonb) < CAST('""' AS jsonb), CAST('{"a": 1}' AS jsonb) <= CAST('""' AS jsonb), CAST('{"a": 1}' AS jsonb) > CAST('""' AS jsonb), CAST('{"a": 1}' AS jsonb) >= CAST('""' AS jsonb), CAST('{"a": 1}' AS jsonb) IS DISTINCT FROM CAST('""' AS jsonb), CAST('{"a": 1}' AS jsonb) IS NOT DISTINCT FROM CAST('""' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('{"a": 1}' AS jsonb) = CAST('"a\"b"' AS jsonb), CAST('{"a": 1}' AS jsonb) <> CAST('"a\"b"' AS jsonb), CAST('{"a": 1}' AS jsonb) < CAST('"a\"b"' AS jsonb), CAST('{"a": 1}' AS jsonb) <= CAST('"a\"b"' AS jsonb), CAST('{"a": 1}' AS jsonb) > CAST('"a\"b"' AS jsonb), CAST('{"a": 1}' AS jsonb) >= CAST('"a\"b"' AS jsonb), CAST('{"a": 1}' AS jsonb) IS DISTINCT FROM CAST('"a\"b"' AS jsonb), CAST('{"a": 1}' AS jsonb) IS NOT DISTINCT FROM CAST('"a\"b"' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('{"a": 1}' AS jsonb) = CAST('0' AS jsonb), CAST('{"a": 1}' AS jsonb) <> CAST('0' AS jsonb), CAST('{"a": 1}' AS jsonb) < CAST('0' AS jsonb), CAST('{"a": 1}' AS jsonb) <= CAST('0' AS jsonb), CAST('{"a": 1}' AS jsonb) > CAST('0' AS jsonb), CAST('{"a": 1}' AS jsonb) >= CAST('0' AS jsonb), CAST('{"a": 1}' AS jsonb) IS DISTINCT FROM CAST('0' AS jsonb), CAST('{"a": 1}' AS jsonb) IS NOT DISTINCT FROM CAST('0' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('{"a": 1}' AS jsonb) = CAST('1.50' AS jsonb), CAST('{"a": 1}' AS jsonb) <> CAST('1.50' AS jsonb), CAST('{"a": 1}' AS jsonb) < CAST('1.50' AS jsonb), CAST('{"a": 1}' AS jsonb) <= CAST('1.50' AS jsonb), CAST('{"a": 1}' AS jsonb) > CAST('1.50' AS jsonb), CAST('{"a": 1}' AS jsonb) >= CAST('1.50' AS jsonb), CAST('{"a": 1}' AS jsonb) IS DISTINCT FROM CAST('1.50' AS jsonb), CAST('{"a": 1}' AS jsonb) IS NOT DISTINCT FROM CAST('1.50' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('{"a": 1}' AS jsonb) = CAST('false' AS jsonb), CAST('{"a": 1}' AS jsonb) <> CAST('false' AS jsonb), CAST('{"a": 1}' AS jsonb) < CAST('false' AS jsonb), CAST('{"a": 1}' AS jsonb) <= CAST('false' AS jsonb), CAST('{"a": 1}' AS jsonb) > CAST('false' AS jsonb), CAST('{"a": 1}' AS jsonb) >= CAST('false' AS jsonb), CAST('{"a": 1}' AS jsonb) IS DISTINCT FROM CAST('false' AS jsonb), CAST('{"a": 1}' AS jsonb) IS NOT DISTINCT FROM CAST('false' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('{"a": 1}' AS jsonb) = CAST('true' AS jsonb), CAST('{"a": 1}' AS jsonb) <> CAST('true' AS jsonb), CAST('{"a": 1}' AS jsonb) < CAST('true' AS jsonb), CAST('{"a": 1}' AS jsonb) <= CAST('true' AS jsonb), CAST('{"a": 1}' AS jsonb) > CAST('true' AS jsonb), CAST('{"a": 1}' AS jsonb) >= CAST('true' AS jsonb), CAST('{"a": 1}' AS jsonb) IS DISTINCT FROM CAST('true' AS jsonb), CAST('{"a": 1}' AS jsonb) IS NOT DISTINCT FROM CAST('true' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('{"a": 1}' AS jsonb) = CAST('[1, "a"]' AS jsonb), CAST('{"a": 1}' AS jsonb) <> CAST('[1, "a"]' AS jsonb), CAST('{"a": 1}' AS jsonb) < CAST('[1, "a"]' AS jsonb), CAST('{"a": 1}' AS jsonb) <= CAST('[1, "a"]' AS jsonb), CAST('{"a": 1}' AS jsonb) > CAST('[1, "a"]' AS jsonb), CAST('{"a": 1}' AS jsonb) >= CAST('[1, "a"]' AS jsonb), CAST('{"a": 1}' AS jsonb) IS DISTINCT FROM CAST('[1, "a"]' AS jsonb), CAST('{"a": 1}' AS jsonb) IS NOT DISTINCT FROM CAST('[1, "a"]' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('{"a": 1}' AS jsonb) = CAST('{}' AS jsonb), CAST('{"a": 1}' AS jsonb) <> CAST('{}' AS jsonb), CAST('{"a": 1}' AS jsonb) < CAST('{}' AS jsonb), CAST('{"a": 1}' AS jsonb) <= CAST('{}' AS jsonb), CAST('{"a": 1}' AS jsonb) > CAST('{}' AS jsonb), CAST('{"a": 1}' AS jsonb) >= CAST('{}' AS jsonb), CAST('{"a": 1}' AS jsonb) IS DISTINCT FROM CAST('{}' AS jsonb), CAST('{"a": 1}' AS jsonb) IS NOT DISTINCT FROM CAST('{}' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('{"a": 1}' AS jsonb) = CAST('{"a": 1}' AS jsonb), CAST('{"a": 1}' AS jsonb) <> CAST('{"a": 1}' AS jsonb), CAST('{"a": 1}' AS jsonb) < CAST('{"a": 1}' AS jsonb), CAST('{"a": 1}' AS jsonb) <= CAST('{"a": 1}' AS jsonb), CAST('{"a": 1}' AS jsonb) > CAST('{"a": 1}' AS jsonb), CAST('{"a": 1}' AS jsonb) >= CAST('{"a": 1}' AS jsonb), CAST('{"a": 1}' AS jsonb) IS DISTINCT FROM CAST('{"a": 1}' AS jsonb), CAST('{"a": 1}' AS jsonb) IS NOT DISTINCT FROM CAST('{"a": 1}' AS jsonb)
+----
+t f f t f t f t
+
+query ?
+SELECT CAST('{"a": 1}' AS jsonb) = CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('{"a": 1}' AS jsonb) <> CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('{"a": 1}' AS jsonb) < CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('{"a": 1}' AS jsonb) <= CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('{"a": 1}' AS jsonb) > CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('{"a": 1}' AS jsonb) >= CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('{"a": 1}' AS jsonb) IS DISTINCT FROM CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('{"a": 1}' AS jsonb) IS NOT DISTINCT FROM CAST('{"b": null, "aa": [{}]}' AS jsonb)
+----
+f t t t f f t f
+
+query ?
+SELECT CAST('{"a": 1}' AS jsonb) = CAST(NULL AS jsonb), CAST('{"a": 1}' AS jsonb) <> CAST(NULL AS jsonb), CAST('{"a": 1}' AS jsonb) < CAST(NULL AS jsonb), CAST('{"a": 1}' AS jsonb) <= CAST(NULL AS jsonb), CAST('{"a": 1}' AS jsonb) > CAST(NULL AS jsonb), CAST('{"a": 1}' AS jsonb) >= CAST(NULL AS jsonb), CAST('{"a": 1}' AS jsonb) IS DISTINCT FROM CAST(NULL AS jsonb), CAST('{"a": 1}' AS jsonb) IS NOT DISTINCT FROM CAST(NULL AS jsonb)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST('{"b": null, "aa": [{}]}' AS jsonb) = CAST('[]' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) <> CAST('[]' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) < CAST('[]' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) <= CAST('[]' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) > CAST('[]' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) >= CAST('[]' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) IS DISTINCT FROM CAST('[]' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) IS NOT DISTINCT FROM CAST('[]' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('{"b": null, "aa": [{}]}' AS jsonb) = CAST('null' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) <> CAST('null' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) < CAST('null' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) <= CAST('null' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) > CAST('null' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) >= CAST('null' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) IS DISTINCT FROM CAST('null' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) IS NOT DISTINCT FROM CAST('null' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('{"b": null, "aa": [{}]}' AS jsonb) = CAST('""' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) <> CAST('""' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) < CAST('""' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) <= CAST('""' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) > CAST('""' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) >= CAST('""' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) IS DISTINCT FROM CAST('""' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) IS NOT DISTINCT FROM CAST('""' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('{"b": null, "aa": [{}]}' AS jsonb) = CAST('"a\"b"' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) <> CAST('"a\"b"' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) < CAST('"a\"b"' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) <= CAST('"a\"b"' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) > CAST('"a\"b"' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) >= CAST('"a\"b"' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) IS DISTINCT FROM CAST('"a\"b"' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) IS NOT DISTINCT FROM CAST('"a\"b"' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('{"b": null, "aa": [{}]}' AS jsonb) = CAST('0' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) <> CAST('0' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) < CAST('0' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) <= CAST('0' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) > CAST('0' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) >= CAST('0' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) IS DISTINCT FROM CAST('0' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) IS NOT DISTINCT FROM CAST('0' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('{"b": null, "aa": [{}]}' AS jsonb) = CAST('1.50' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) <> CAST('1.50' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) < CAST('1.50' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) <= CAST('1.50' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) > CAST('1.50' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) >= CAST('1.50' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) IS DISTINCT FROM CAST('1.50' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) IS NOT DISTINCT FROM CAST('1.50' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('{"b": null, "aa": [{}]}' AS jsonb) = CAST('false' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) <> CAST('false' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) < CAST('false' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) <= CAST('false' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) > CAST('false' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) >= CAST('false' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) IS DISTINCT FROM CAST('false' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) IS NOT DISTINCT FROM CAST('false' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('{"b": null, "aa": [{}]}' AS jsonb) = CAST('true' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) <> CAST('true' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) < CAST('true' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) <= CAST('true' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) > CAST('true' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) >= CAST('true' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) IS DISTINCT FROM CAST('true' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) IS NOT DISTINCT FROM CAST('true' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('{"b": null, "aa": [{}]}' AS jsonb) = CAST('[1, "a"]' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) <> CAST('[1, "a"]' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) < CAST('[1, "a"]' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) <= CAST('[1, "a"]' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) > CAST('[1, "a"]' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) >= CAST('[1, "a"]' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) IS DISTINCT FROM CAST('[1, "a"]' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) IS NOT DISTINCT FROM CAST('[1, "a"]' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('{"b": null, "aa": [{}]}' AS jsonb) = CAST('{}' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) <> CAST('{}' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) < CAST('{}' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) <= CAST('{}' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) > CAST('{}' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) >= CAST('{}' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) IS DISTINCT FROM CAST('{}' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) IS NOT DISTINCT FROM CAST('{}' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('{"b": null, "aa": [{}]}' AS jsonb) = CAST('{"a": 1}' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) <> CAST('{"a": 1}' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) < CAST('{"a": 1}' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) <= CAST('{"a": 1}' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) > CAST('{"a": 1}' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) >= CAST('{"a": 1}' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) IS DISTINCT FROM CAST('{"a": 1}' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) IS NOT DISTINCT FROM CAST('{"a": 1}' AS jsonb)
+----
+f t f f t t t f
+
+query ?
+SELECT CAST('{"b": null, "aa": [{}]}' AS jsonb) = CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) <> CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) < CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) <= CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) > CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) >= CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) IS DISTINCT FROM CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) IS NOT DISTINCT FROM CAST('{"b": null, "aa": [{}]}' AS jsonb)
+----
+t f f t f t f t
+
+query ?
+SELECT CAST('{"b": null, "aa": [{}]}' AS jsonb) = CAST(NULL AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) <> CAST(NULL AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) < CAST(NULL AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) <= CAST(NULL AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) > CAST(NULL AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) >= CAST(NULL AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) IS DISTINCT FROM CAST(NULL AS jsonb), CAST('{"b": null, "aa": [{}]}' AS jsonb) IS NOT DISTINCT FROM CAST(NULL AS jsonb)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST(NULL AS jsonb) = CAST('[]' AS jsonb), CAST(NULL AS jsonb) <> CAST('[]' AS jsonb), CAST(NULL AS jsonb) < CAST('[]' AS jsonb), CAST(NULL AS jsonb) <= CAST('[]' AS jsonb), CAST(NULL AS jsonb) > CAST('[]' AS jsonb), CAST(NULL AS jsonb) >= CAST('[]' AS jsonb), CAST(NULL AS jsonb) IS DISTINCT FROM CAST('[]' AS jsonb), CAST(NULL AS jsonb) IS NOT DISTINCT FROM CAST('[]' AS jsonb)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST(NULL AS jsonb) = CAST('null' AS jsonb), CAST(NULL AS jsonb) <> CAST('null' AS jsonb), CAST(NULL AS jsonb) < CAST('null' AS jsonb), CAST(NULL AS jsonb) <= CAST('null' AS jsonb), CAST(NULL AS jsonb) > CAST('null' AS jsonb), CAST(NULL AS jsonb) >= CAST('null' AS jsonb), CAST(NULL AS jsonb) IS DISTINCT FROM CAST('null' AS jsonb), CAST(NULL AS jsonb) IS NOT DISTINCT FROM CAST('null' AS jsonb)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST(NULL AS jsonb) = CAST('""' AS jsonb), CAST(NULL AS jsonb) <> CAST('""' AS jsonb), CAST(NULL AS jsonb) < CAST('""' AS jsonb), CAST(NULL AS jsonb) <= CAST('""' AS jsonb), CAST(NULL AS jsonb) > CAST('""' AS jsonb), CAST(NULL AS jsonb) >= CAST('""' AS jsonb), CAST(NULL AS jsonb) IS DISTINCT FROM CAST('""' AS jsonb), CAST(NULL AS jsonb) IS NOT DISTINCT FROM CAST('""' AS jsonb)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST(NULL AS jsonb) = CAST('"a\"b"' AS jsonb), CAST(NULL AS jsonb) <> CAST('"a\"b"' AS jsonb), CAST(NULL AS jsonb) < CAST('"a\"b"' AS jsonb), CAST(NULL AS jsonb) <= CAST('"a\"b"' AS jsonb), CAST(NULL AS jsonb) > CAST('"a\"b"' AS jsonb), CAST(NULL AS jsonb) >= CAST('"a\"b"' AS jsonb), CAST(NULL AS jsonb) IS DISTINCT FROM CAST('"a\"b"' AS jsonb), CAST(NULL AS jsonb) IS NOT DISTINCT FROM CAST('"a\"b"' AS jsonb)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST(NULL AS jsonb) = CAST('0' AS jsonb), CAST(NULL AS jsonb) <> CAST('0' AS jsonb), CAST(NULL AS jsonb) < CAST('0' AS jsonb), CAST(NULL AS jsonb) <= CAST('0' AS jsonb), CAST(NULL AS jsonb) > CAST('0' AS jsonb), CAST(NULL AS jsonb) >= CAST('0' AS jsonb), CAST(NULL AS jsonb) IS DISTINCT FROM CAST('0' AS jsonb), CAST(NULL AS jsonb) IS NOT DISTINCT FROM CAST('0' AS jsonb)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST(NULL AS jsonb) = CAST('1.50' AS jsonb), CAST(NULL AS jsonb) <> CAST('1.50' AS jsonb), CAST(NULL AS jsonb) < CAST('1.50' AS jsonb), CAST(NULL AS jsonb) <= CAST('1.50' AS jsonb), CAST(NULL AS jsonb) > CAST('1.50' AS jsonb), CAST(NULL AS jsonb) >= CAST('1.50' AS jsonb), CAST(NULL AS jsonb) IS DISTINCT FROM CAST('1.50' AS jsonb), CAST(NULL AS jsonb) IS NOT DISTINCT FROM CAST('1.50' AS jsonb)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST(NULL AS jsonb) = CAST('false' AS jsonb), CAST(NULL AS jsonb) <> CAST('false' AS jsonb), CAST(NULL AS jsonb) < CAST('false' AS jsonb), CAST(NULL AS jsonb) <= CAST('false' AS jsonb), CAST(NULL AS jsonb) > CAST('false' AS jsonb), CAST(NULL AS jsonb) >= CAST('false' AS jsonb), CAST(NULL AS jsonb) IS DISTINCT FROM CAST('false' AS jsonb), CAST(NULL AS jsonb) IS NOT DISTINCT FROM CAST('false' AS jsonb)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST(NULL AS jsonb) = CAST('true' AS jsonb), CAST(NULL AS jsonb) <> CAST('true' AS jsonb), CAST(NULL AS jsonb) < CAST('true' AS jsonb), CAST(NULL AS jsonb) <= CAST('true' AS jsonb), CAST(NULL AS jsonb) > CAST('true' AS jsonb), CAST(NULL AS jsonb) >= CAST('true' AS jsonb), CAST(NULL AS jsonb) IS DISTINCT FROM CAST('true' AS jsonb), CAST(NULL AS jsonb) IS NOT DISTINCT FROM CAST('true' AS jsonb)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST(NULL AS jsonb) = CAST('[1, "a"]' AS jsonb), CAST(NULL AS jsonb) <> CAST('[1, "a"]' AS jsonb), CAST(NULL AS jsonb) < CAST('[1, "a"]' AS jsonb), CAST(NULL AS jsonb) <= CAST('[1, "a"]' AS jsonb), CAST(NULL AS jsonb) > CAST('[1, "a"]' AS jsonb), CAST(NULL AS jsonb) >= CAST('[1, "a"]' AS jsonb), CAST(NULL AS jsonb) IS DISTINCT FROM CAST('[1, "a"]' AS jsonb), CAST(NULL AS jsonb) IS NOT DISTINCT FROM CAST('[1, "a"]' AS jsonb)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST(NULL AS jsonb) = CAST('{}' AS jsonb), CAST(NULL AS jsonb) <> CAST('{}' AS jsonb), CAST(NULL AS jsonb) < CAST('{}' AS jsonb), CAST(NULL AS jsonb) <= CAST('{}' AS jsonb), CAST(NULL AS jsonb) > CAST('{}' AS jsonb), CAST(NULL AS jsonb) >= CAST('{}' AS jsonb), CAST(NULL AS jsonb) IS DISTINCT FROM CAST('{}' AS jsonb), CAST(NULL AS jsonb) IS NOT DISTINCT FROM CAST('{}' AS jsonb)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST(NULL AS jsonb) = CAST('{"a": 1}' AS jsonb), CAST(NULL AS jsonb) <> CAST('{"a": 1}' AS jsonb), CAST(NULL AS jsonb) < CAST('{"a": 1}' AS jsonb), CAST(NULL AS jsonb) <= CAST('{"a": 1}' AS jsonb), CAST(NULL AS jsonb) > CAST('{"a": 1}' AS jsonb), CAST(NULL AS jsonb) >= CAST('{"a": 1}' AS jsonb), CAST(NULL AS jsonb) IS DISTINCT FROM CAST('{"a": 1}' AS jsonb), CAST(NULL AS jsonb) IS NOT DISTINCT FROM CAST('{"a": 1}' AS jsonb)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST(NULL AS jsonb) = CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST(NULL AS jsonb) <> CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST(NULL AS jsonb) < CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST(NULL AS jsonb) <= CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST(NULL AS jsonb) > CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST(NULL AS jsonb) >= CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST(NULL AS jsonb) IS DISTINCT FROM CAST('{"b": null, "aa": [{}]}' AS jsonb), CAST(NULL AS jsonb) IS NOT DISTINCT FROM CAST('{"b": null, "aa": [{}]}' AS jsonb)
+----
+NULL NULL NULL NULL NULL NULL t f
+
+query ?
+SELECT CAST(NULL AS jsonb) = CAST(NULL AS jsonb), CAST(NULL AS jsonb) <> CAST(NULL AS jsonb), CAST(NULL AS jsonb) < CAST(NULL AS jsonb), CAST(NULL AS jsonb) <= CAST(NULL AS jsonb), CAST(NULL AS jsonb) > CAST(NULL AS jsonb), CAST(NULL AS jsonb) >= CAST(NULL AS jsonb), CAST(NULL AS jsonb) IS DISTINCT FROM CAST(NULL AS jsonb), CAST(NULL AS jsonb) IS NOT DISTINCT FROM CAST(NULL AS jsonb)
+----
+NULL NULL NULL NULL NULL NULL f t

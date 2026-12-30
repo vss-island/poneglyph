@@ -146,6 +146,24 @@ query error (42846)
 SELECT CAST(CAST(NULL AS boolean) AS bytea)
 
 query error (42846)
+SELECT CAST(CAST('false' AS boolean) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('true' AS boolean) AS interval)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS boolean) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('false' AS boolean) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('true' AS boolean) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS boolean) AS jsonb)
+
+query error (42846)
 SELECT CAST(CAST('-32768' AS smallint) AS boolean)
 
 query error (42846)
@@ -592,6 +610,54 @@ SELECT CAST(CAST('32767' AS smallint) AS bytea)
 
 query error (42846)
 SELECT CAST(CAST(NULL AS smallint) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('-32768' AS smallint) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('-32767' AS smallint) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS smallint) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('0' AS smallint) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('1' AS smallint) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('2' AS smallint) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('32767' AS smallint) AS interval)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS smallint) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('-32768' AS smallint) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('-32767' AS smallint) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS smallint) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('0' AS smallint) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('1' AS smallint) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('2' AS smallint) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('32767' AS smallint) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS smallint) AS jsonb)
 
 query ?
 SELECT CAST(CAST('-2147483648' AS integer) AS boolean)
@@ -1050,6 +1116,54 @@ SELECT CAST(CAST('2147483647' AS integer) AS bytea)
 
 query error (42846)
 SELECT CAST(CAST(NULL AS integer) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('-2147483648' AS integer) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('-2147483647' AS integer) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS integer) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('0' AS integer) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('1' AS integer) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('3' AS integer) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('2147483647' AS integer) AS interval)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS integer) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('-2147483648' AS integer) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('-2147483647' AS integer) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS integer) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('0' AS integer) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('1' AS integer) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('3' AS integer) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('2147483647' AS integer) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS integer) AS jsonb)
 
 query error (42846)
 SELECT CAST(CAST('-9223372036854775808' AS bigint) AS boolean)
@@ -1538,6 +1652,60 @@ SELECT CAST(CAST('9223372036854775807' AS bigint) AS bytea)
 
 query error (42846)
 SELECT CAST(CAST(NULL AS bigint) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('-9223372036854775808' AS bigint) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('-9223372036854775807' AS bigint) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS bigint) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('0' AS bigint) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('1' AS bigint) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('10' AS bigint) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('3037000500' AS bigint) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('9223372036854775807' AS bigint) AS interval)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS bigint) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('-9223372036854775808' AS bigint) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('-9223372036854775807' AS bigint) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS bigint) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('0' AS bigint) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('1' AS bigint) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('10' AS bigint) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('3037000500' AS bigint) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('9223372036854775807' AS bigint) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS bigint) AS jsonb)
 
 query error (42846)
 SELECT CAST(CAST('-9223372036854775809' AS numeric) AS boolean)
@@ -2419,6 +2587,102 @@ SELECT CAST(CAST('340282366920938463463374607431768211455' AS numeric) AS bytea)
 query error (42846)
 SELECT CAST(CAST(NULL AS numeric) AS bytea)
 
+query error (42846)
+SELECT CAST(CAST('-9223372036854775809' AS numeric) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('-1.50' AS numeric) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS numeric) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('-0.0001' AS numeric) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('0' AS numeric) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('0.000' AS numeric) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('0.00000000000000000001' AS numeric) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('0.5' AS numeric) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('1' AS numeric) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('1.000' AS numeric) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('3' AS numeric) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('9999' AS numeric) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('10000' AS numeric) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('99999999.99999999' AS numeric) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('340282366920938463463374607431768211455' AS numeric) AS interval)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS numeric) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('-9223372036854775809' AS numeric) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('-1.50' AS numeric) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('-1' AS numeric) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('-0.0001' AS numeric) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('0' AS numeric) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('0.000' AS numeric) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('0.00000000000000000001' AS numeric) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('0.5' AS numeric) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('1' AS numeric) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('1.000' AS numeric) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('3' AS numeric) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('9999' AS numeric) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('10000' AS numeric) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('99999999.99999999' AS numeric) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('340282366920938463463374607431768211455' AS numeric) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS numeric) AS jsonb)
+
 query error (22P02)
 SELECT CAST(CAST('' AS text) AS boolean)
 
@@ -3157,6 +3421,108 @@ SELECT CAST(CAST(NULL AS text) AS bytea)
 ----
 NULL
 
+query error (22007)
+SELECT CAST(CAST('' AS text) AS interval)
+
+query error (22007)
+SELECT CAST(CAST(' ' AS text) AS interval)
+
+query error (22007)
+SELECT CAST(CAST('A' AS text) AS interval)
+
+query error (22007)
+SELECT CAST(CAST('a' AS text) AS interval)
+
+query error (22007)
+SELECT CAST(CAST('a ' AS text) AS interval)
+
+query error (22007)
+SELECT CAST(CAST('ab' AS text) AS interval)
+
+query error (22007)
+SELECT CAST(CAST('b' AS text) AS interval)
+
+query error (22007)
+SELECT CAST(CAST('Z' AS text) AS interval)
+
+query error (22007)
+SELECT CAST(CAST('é' AS text) AS interval)
+
+query error (22007)
+SELECT CAST(CAST('É' AS text) AS interval)
+
+query error (22007)
+SELECT CAST(CAST('z' AS text) AS interval)
+
+query error (22007)
+SELECT CAST(CAST('☃' AS text) AS interval)
+
+query ?
+SELECT CAST(CAST('10' AS text) AS interval)
+----
+00:00:10
+
+query ?
+SELECT CAST(CAST('9' AS text) AS interval)
+----
+00:00:09
+
+query ?
+SELECT CAST(CAST(NULL AS text) AS interval)
+----
+NULL
+
+query error (22P02)
+SELECT CAST(CAST('' AS text) AS jsonb)
+
+query error (22P02)
+SELECT CAST(CAST(' ' AS text) AS jsonb)
+
+query error (22P02)
+SELECT CAST(CAST('A' AS text) AS jsonb)
+
+query error (22P02)
+SELECT CAST(CAST('a' AS text) AS jsonb)
+
+query error (22P02)
+SELECT CAST(CAST('a ' AS text) AS jsonb)
+
+query error (22P02)
+SELECT CAST(CAST('ab' AS text) AS jsonb)
+
+query error (22P02)
+SELECT CAST(CAST('b' AS text) AS jsonb)
+
+query error (22P02)
+SELECT CAST(CAST('Z' AS text) AS jsonb)
+
+query error (22P02)
+SELECT CAST(CAST('é' AS text) AS jsonb)
+
+query error (22P02)
+SELECT CAST(CAST('É' AS text) AS jsonb)
+
+query error (22P02)
+SELECT CAST(CAST('z' AS text) AS jsonb)
+
+query error (22P02)
+SELECT CAST(CAST('☃' AS text) AS jsonb)
+
+query ?
+SELECT CAST(CAST('10' AS text) AS jsonb)
+----
+10
+
+query ?
+SELECT CAST(CAST('9' AS text) AS jsonb)
+----
+9
+
+query ?
+SELECT CAST(CAST(NULL AS text) AS jsonb)
+----
+NULL
+
 query error (42846)
 SELECT CAST(CAST('00000000-0000-0000-0000-000000000000' AS uuid) AS boolean)
 
@@ -3432,6 +3798,42 @@ SELECT CAST(CAST('ffffffff-ffff-ffff-ffff-ffffffffffff' AS uuid) AS bytea)
 
 query error (42846)
 SELECT CAST(CAST(NULL AS uuid) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('00000000-0000-0000-0000-000000000000' AS uuid) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('00000000-0000-0000-0000-000000000001' AS uuid) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('01941f29-7c00-7aaa-bfff-ffffffffffff' AS uuid) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('80000000-0000-0000-0000-000000000000' AS uuid) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('ffffffff-ffff-ffff-ffff-ffffffffffff' AS uuid) AS interval)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS uuid) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('00000000-0000-0000-0000-000000000000' AS uuid) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('00000000-0000-0000-0000-000000000001' AS uuid) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('01941f29-7c00-7aaa-bfff-ffffffffffff' AS uuid) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('80000000-0000-0000-0000-000000000000' AS uuid) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('ffffffff-ffff-ffff-ffff-ffffffffffff' AS uuid) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS uuid) AS jsonb)
 
 query error (42846)
 SELECT CAST(CAST('1969-12-31 23:59:59.999999+00' AS timestamptz) AS boolean)
@@ -3744,6 +4146,42 @@ SELECT CAST(CAST('9999-12-31 23:59:59.999999+00' AS timestamptz) AS bytea)
 
 query error (42846)
 SELECT CAST(CAST(NULL AS timestamptz) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31 23:59:59.999999+00' AS timestamptz) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01 00:00:00+00' AS timestamptz) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('2000-01-01 00:00:00+00' AS timestamptz) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29 12:00:00.5+00' AS timestamptz) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31 23:59:59.999999+00' AS timestamptz) AS interval)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS timestamptz) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31 23:59:59.999999+00' AS timestamptz) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01 00:00:00+00' AS timestamptz) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('2000-01-01 00:00:00+00' AS timestamptz) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29 12:00:00.5+00' AS timestamptz) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31 23:59:59.999999+00' AS timestamptz) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS timestamptz) AS jsonb)
 
 query error (42846)
 SELECT CAST(CAST('0001-01-01' AS date) AS boolean)
@@ -4094,6 +4532,48 @@ SELECT CAST(CAST('10000-01-01' AS date) AS bytea)
 
 query error (42846)
 SELECT CAST(CAST(NULL AS date) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('0001-01-01' AS date) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31' AS date) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01' AS date) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29' AS date) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31' AS date) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('10000-01-01' AS date) AS interval)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS date) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('0001-01-01' AS date) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31' AS date) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01' AS date) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29' AS date) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31' AS date) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('10000-01-01' AS date) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS date) AS jsonb)
 
 query error (42846)
 SELECT CAST(CAST('-Infinity' AS real) AS boolean)
@@ -4777,6 +5257,84 @@ query error (42846)
 SELECT CAST(CAST(NULL AS real) AS bytea)
 
 query error (42846)
+SELECT CAST(CAST('-Infinity' AS real) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('-3.4028235e38' AS real) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('-1.5' AS real) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('-1e-45' AS real) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('-0' AS real) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('0' AS real) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('0.1' AS real) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('1' AS real) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('16777216' AS real) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('3.4028235e38' AS real) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('Infinity' AS real) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('NaN' AS real) AS interval)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS real) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('-Infinity' AS real) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('-3.4028235e38' AS real) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('-1.5' AS real) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('-1e-45' AS real) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('-0' AS real) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('0' AS real) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('0.1' AS real) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('1' AS real) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('16777216' AS real) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('3.4028235e38' AS real) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('Infinity' AS real) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('NaN' AS real) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS real) AS jsonb)
+
+query error (42846)
 SELECT CAST(CAST('-Infinity' AS double precision) AS boolean)
 
 query error (42846)
@@ -5450,6 +6008,84 @@ query error (42846)
 SELECT CAST(CAST(NULL AS double precision) AS bytea)
 
 query error (42846)
+SELECT CAST(CAST('-Infinity' AS double precision) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('-1.7976931348623157e308' AS double precision) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('-1.5' AS double precision) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('-5e-324' AS double precision) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('-0' AS double precision) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('0' AS double precision) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('0.1' AS double precision) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('1' AS double precision) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('9007199254740992' AS double precision) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('1.7976931348623157e308' AS double precision) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('Infinity' AS double precision) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('NaN' AS double precision) AS interval)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS double precision) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('-Infinity' AS double precision) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('-1.7976931348623157e308' AS double precision) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('-1.5' AS double precision) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('-5e-324' AS double precision) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('-0' AS double precision) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('0' AS double precision) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('0.1' AS double precision) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('1' AS double precision) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('9007199254740992' AS double precision) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('1.7976931348623157e308' AS double precision) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('Infinity' AS double precision) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('NaN' AS double precision) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS double precision) AS jsonb)
+
+query error (42846)
 SELECT CAST(CAST('0001-01-01 00:00:00' AS timestamp) AS boolean)
 
 query error (42846)
@@ -5762,6 +6398,42 @@ query error (42846)
 SELECT CAST(CAST(NULL AS timestamp) AS bytea)
 
 query error (42846)
+SELECT CAST(CAST('0001-01-01 00:00:00' AS timestamp) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31 23:59:59.999999' AS timestamp) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01 00:00:00' AS timestamp) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29 12:00:00.5' AS timestamp) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31 23:59:59.999999' AS timestamp) AS interval)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS timestamp) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('0001-01-01 00:00:00' AS timestamp) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('1969-12-31 23:59:59.999999' AS timestamp) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('1970-01-01 00:00:00' AS timestamp) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('2000-02-29 12:00:00.5' AS timestamp) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('9999-12-31 23:59:59.999999' AS timestamp) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS timestamp) AS jsonb)
+
+query error (42846)
 SELECT CAST(CAST('00:00:00' AS time) AS boolean)
 
 query error (42846)
@@ -6036,6 +6708,54 @@ SELECT CAST(CAST('24:00:00' AS time) AS bytea)
 
 query error (42846)
 SELECT CAST(CAST(NULL AS time) AS bytea)
+
+query ?
+SELECT CAST(CAST('00:00:00' AS time) AS interval)
+----
+00:00:00
+
+query ?
+SELECT CAST(CAST('00:00:00.000001' AS time) AS interval)
+----
+00:00:00.000001
+
+query ?
+SELECT CAST(CAST('12:30:00.5' AS time) AS interval)
+----
+12:30:00.5
+
+query ?
+SELECT CAST(CAST('23:59:59.999999' AS time) AS interval)
+----
+23:59:59.999999
+
+query ?
+SELECT CAST(CAST('24:00:00' AS time) AS interval)
+----
+24:00:00
+
+query ?
+SELECT CAST(CAST(NULL AS time) AS interval)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('00:00:00' AS time) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00.000001' AS time) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('12:30:00.5' AS time) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('23:59:59.999999' AS time) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('24:00:00' AS time) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS time) AS jsonb)
 
 query error (42846)
 SELECT CAST(CAST('\x' AS bytea) AS boolean)
@@ -6402,6 +7122,1258 @@ SELECT CAST(CAST('\xff' AS bytea) AS bytea)
 
 query ?
 SELECT CAST(CAST(NULL AS bytea) AS bytea)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('\x' AS bytea) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('\x00' AS bytea) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('\x0000' AS bytea) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('\x00ff' AS bytea) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('\x01' AS bytea) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('\x61' AS bytea) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('\xff' AS bytea) AS interval)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS bytea) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('\x' AS bytea) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('\x00' AS bytea) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('\x0000' AS bytea) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('\x00ff' AS bytea) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('\x01' AS bytea) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('\x61' AS bytea) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('\xff' AS bytea) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS bytea) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('-1 days' AS interval) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('-00:00:00.000001' AS interval) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00' AS interval) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('04:05:06.7' AS interval) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('1 day' AS interval) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('1 mon -1 days' AS interval) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('1 mon' AS interval) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('1 year 2 mons 3 days' AS interval) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS interval) AS boolean)
+
+query error (42846)
+SELECT CAST(CAST('-1 days' AS interval) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('-00:00:00.000001' AS interval) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00' AS interval) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('04:05:06.7' AS interval) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('1 day' AS interval) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('1 mon -1 days' AS interval) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('1 mon' AS interval) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('1 year 2 mons 3 days' AS interval) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS interval) AS smallint)
+
+query error (42846)
+SELECT CAST(CAST('-1 days' AS interval) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('-00:00:00.000001' AS interval) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00' AS interval) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('04:05:06.7' AS interval) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('1 day' AS interval) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('1 mon -1 days' AS interval) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('1 mon' AS interval) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('1 year 2 mons 3 days' AS interval) AS integer)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS interval) AS integer)
+
+query error (42846)
+SELECT CAST(CAST('-1 days' AS interval) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('-00:00:00.000001' AS interval) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00' AS interval) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('04:05:06.7' AS interval) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('1 day' AS interval) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('1 mon -1 days' AS interval) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('1 mon' AS interval) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('1 year 2 mons 3 days' AS interval) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS interval) AS bigint)
+
+query error (42846)
+SELECT CAST(CAST('-1 days' AS interval) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('-00:00:00.000001' AS interval) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00' AS interval) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('04:05:06.7' AS interval) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('1 day' AS interval) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('1 mon -1 days' AS interval) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('1 mon' AS interval) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST('1 year 2 mons 3 days' AS interval) AS numeric)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS interval) AS numeric)
+
+query ?
+SELECT CAST(CAST('-1 days' AS interval) AS text)
+----
+"-1 days"
+
+query ?
+SELECT CAST(CAST('-00:00:00.000001' AS interval) AS text)
+----
+-00:00:00.000001
+
+query ?
+SELECT CAST(CAST('00:00:00' AS interval) AS text)
+----
+00:00:00
+
+query ?
+SELECT CAST(CAST('04:05:06.7' AS interval) AS text)
+----
+04:05:06.7
+
+query ?
+SELECT CAST(CAST('1 day' AS interval) AS text)
+----
+"1 day"
+
+query ?
+SELECT CAST(CAST('1 mon -1 days' AS interval) AS text)
+----
+"1 mon -1 days"
+
+query ?
+SELECT CAST(CAST('1 mon' AS interval) AS text)
+----
+"1 mon"
+
+query ?
+SELECT CAST(CAST('1 year 2 mons 3 days' AS interval) AS text)
+----
+"1 year 2 mons 3 days"
+
+query ?
+SELECT CAST(CAST(NULL AS interval) AS text)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('-1 days' AS interval) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('-00:00:00.000001' AS interval) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00' AS interval) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('04:05:06.7' AS interval) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('1 day' AS interval) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('1 mon -1 days' AS interval) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('1 mon' AS interval) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('1 year 2 mons 3 days' AS interval) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS interval) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('-1 days' AS interval) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('-00:00:00.000001' AS interval) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00' AS interval) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('04:05:06.7' AS interval) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('1 day' AS interval) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('1 mon -1 days' AS interval) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('1 mon' AS interval) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('1 year 2 mons 3 days' AS interval) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS interval) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('-1 days' AS interval) AS date)
+
+query error (42846)
+SELECT CAST(CAST('-00:00:00.000001' AS interval) AS date)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00' AS interval) AS date)
+
+query error (42846)
+SELECT CAST(CAST('04:05:06.7' AS interval) AS date)
+
+query error (42846)
+SELECT CAST(CAST('1 day' AS interval) AS date)
+
+query error (42846)
+SELECT CAST(CAST('1 mon -1 days' AS interval) AS date)
+
+query error (42846)
+SELECT CAST(CAST('1 mon' AS interval) AS date)
+
+query error (42846)
+SELECT CAST(CAST('1 year 2 mons 3 days' AS interval) AS date)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS interval) AS date)
+
+query error (42846)
+SELECT CAST(CAST('-1 days' AS interval) AS real)
+
+query error (42846)
+SELECT CAST(CAST('-00:00:00.000001' AS interval) AS real)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00' AS interval) AS real)
+
+query error (42846)
+SELECT CAST(CAST('04:05:06.7' AS interval) AS real)
+
+query error (42846)
+SELECT CAST(CAST('1 day' AS interval) AS real)
+
+query error (42846)
+SELECT CAST(CAST('1 mon -1 days' AS interval) AS real)
+
+query error (42846)
+SELECT CAST(CAST('1 mon' AS interval) AS real)
+
+query error (42846)
+SELECT CAST(CAST('1 year 2 mons 3 days' AS interval) AS real)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS interval) AS real)
+
+query error (42846)
+SELECT CAST(CAST('-1 days' AS interval) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('-00:00:00.000001' AS interval) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00' AS interval) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('04:05:06.7' AS interval) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('1 day' AS interval) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('1 mon -1 days' AS interval) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('1 mon' AS interval) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('1 year 2 mons 3 days' AS interval) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS interval) AS double precision)
+
+query error (42846)
+SELECT CAST(CAST('-1 days' AS interval) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('-00:00:00.000001' AS interval) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00' AS interval) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('04:05:06.7' AS interval) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('1 day' AS interval) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('1 mon -1 days' AS interval) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('1 mon' AS interval) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('1 year 2 mons 3 days' AS interval) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS interval) AS timestamp)
+
+query ?
+SELECT CAST(CAST('-1 days' AS interval) AS time)
+----
+00:00:00
+
+query ?
+SELECT CAST(CAST('-00:00:00.000001' AS interval) AS time)
+----
+23:59:59.999999
+
+query ?
+SELECT CAST(CAST('00:00:00' AS interval) AS time)
+----
+00:00:00
+
+query ?
+SELECT CAST(CAST('04:05:06.7' AS interval) AS time)
+----
+04:05:06.7
+
+query ?
+SELECT CAST(CAST('1 day' AS interval) AS time)
+----
+00:00:00
+
+query ?
+SELECT CAST(CAST('1 mon -1 days' AS interval) AS time)
+----
+00:00:00
+
+query ?
+SELECT CAST(CAST('1 mon' AS interval) AS time)
+----
+00:00:00
+
+query ?
+SELECT CAST(CAST('1 year 2 mons 3 days' AS interval) AS time)
+----
+00:00:00
+
+query ?
+SELECT CAST(CAST(NULL AS interval) AS time)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('-1 days' AS interval) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('-00:00:00.000001' AS interval) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00' AS interval) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('04:05:06.7' AS interval) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('1 day' AS interval) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('1 mon -1 days' AS interval) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('1 mon' AS interval) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('1 year 2 mons 3 days' AS interval) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS interval) AS bytea)
+
+query ?
+SELECT CAST(CAST('-1 days' AS interval) AS interval)
+----
+"-1 days"
+
+query ?
+SELECT CAST(CAST('-00:00:00.000001' AS interval) AS interval)
+----
+-00:00:00.000001
+
+query ?
+SELECT CAST(CAST('00:00:00' AS interval) AS interval)
+----
+00:00:00
+
+query ?
+SELECT CAST(CAST('04:05:06.7' AS interval) AS interval)
+----
+04:05:06.7
+
+query ?
+SELECT CAST(CAST('1 day' AS interval) AS interval)
+----
+"1 day"
+
+query ?
+SELECT CAST(CAST('1 mon -1 days' AS interval) AS interval)
+----
+"1 mon -1 days"
+
+query ?
+SELECT CAST(CAST('1 mon' AS interval) AS interval)
+----
+"1 mon"
+
+query ?
+SELECT CAST(CAST('1 year 2 mons 3 days' AS interval) AS interval)
+----
+"1 year 2 mons 3 days"
+
+query ?
+SELECT CAST(CAST(NULL AS interval) AS interval)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('-1 days' AS interval) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('-00:00:00.000001' AS interval) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('00:00:00' AS interval) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('04:05:06.7' AS interval) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('1 day' AS interval) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('1 mon -1 days' AS interval) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('1 mon' AS interval) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST('1 year 2 mons 3 days' AS interval) AS jsonb)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS interval) AS jsonb)
+
+query error (22023)
+SELECT CAST(CAST('[]' AS jsonb) AS boolean)
+
+query error (22023)
+SELECT CAST(CAST('null' AS jsonb) AS boolean)
+
+query error (22023)
+SELECT CAST(CAST('""' AS jsonb) AS boolean)
+
+query error (22023)
+SELECT CAST(CAST('"a\"b"' AS jsonb) AS boolean)
+
+query error (22023)
+SELECT CAST(CAST('0' AS jsonb) AS boolean)
+
+query error (22023)
+SELECT CAST(CAST('1.50' AS jsonb) AS boolean)
+
+query ?
+SELECT CAST(CAST('false' AS jsonb) AS boolean)
+----
+f
+
+query ?
+SELECT CAST(CAST('true' AS jsonb) AS boolean)
+----
+t
+
+query error (22023)
+SELECT CAST(CAST('[1, "a"]' AS jsonb) AS boolean)
+
+query error (22023)
+SELECT CAST(CAST('{}' AS jsonb) AS boolean)
+
+query error (22023)
+SELECT CAST(CAST('{"a": 1}' AS jsonb) AS boolean)
+
+query error (22023)
+SELECT CAST(CAST('{"b": null, "aa": [{}]}' AS jsonb) AS boolean)
+
+query ?
+SELECT CAST(CAST(NULL AS jsonb) AS boolean)
+----
+NULL
+
+query error (22023)
+SELECT CAST(CAST('[]' AS jsonb) AS smallint)
+
+query error (22023)
+SELECT CAST(CAST('null' AS jsonb) AS smallint)
+
+query error (22023)
+SELECT CAST(CAST('""' AS jsonb) AS smallint)
+
+query error (22023)
+SELECT CAST(CAST('"a\"b"' AS jsonb) AS smallint)
+
+query ?
+SELECT CAST(CAST('0' AS jsonb) AS smallint)
+----
+0
+
+query ?
+SELECT CAST(CAST('1.50' AS jsonb) AS smallint)
+----
+2
+
+query error (22023)
+SELECT CAST(CAST('false' AS jsonb) AS smallint)
+
+query error (22023)
+SELECT CAST(CAST('true' AS jsonb) AS smallint)
+
+query error (22023)
+SELECT CAST(CAST('[1, "a"]' AS jsonb) AS smallint)
+
+query error (22023)
+SELECT CAST(CAST('{}' AS jsonb) AS smallint)
+
+query error (22023)
+SELECT CAST(CAST('{"a": 1}' AS jsonb) AS smallint)
+
+query error (22023)
+SELECT CAST(CAST('{"b": null, "aa": [{}]}' AS jsonb) AS smallint)
+
+query ?
+SELECT CAST(CAST(NULL AS jsonb) AS smallint)
+----
+NULL
+
+query error (22023)
+SELECT CAST(CAST('[]' AS jsonb) AS integer)
+
+query error (22023)
+SELECT CAST(CAST('null' AS jsonb) AS integer)
+
+query error (22023)
+SELECT CAST(CAST('""' AS jsonb) AS integer)
+
+query error (22023)
+SELECT CAST(CAST('"a\"b"' AS jsonb) AS integer)
+
+query ?
+SELECT CAST(CAST('0' AS jsonb) AS integer)
+----
+0
+
+query ?
+SELECT CAST(CAST('1.50' AS jsonb) AS integer)
+----
+2
+
+query error (22023)
+SELECT CAST(CAST('false' AS jsonb) AS integer)
+
+query error (22023)
+SELECT CAST(CAST('true' AS jsonb) AS integer)
+
+query error (22023)
+SELECT CAST(CAST('[1, "a"]' AS jsonb) AS integer)
+
+query error (22023)
+SELECT CAST(CAST('{}' AS jsonb) AS integer)
+
+query error (22023)
+SELECT CAST(CAST('{"a": 1}' AS jsonb) AS integer)
+
+query error (22023)
+SELECT CAST(CAST('{"b": null, "aa": [{}]}' AS jsonb) AS integer)
+
+query ?
+SELECT CAST(CAST(NULL AS jsonb) AS integer)
+----
+NULL
+
+query error (22023)
+SELECT CAST(CAST('[]' AS jsonb) AS bigint)
+
+query error (22023)
+SELECT CAST(CAST('null' AS jsonb) AS bigint)
+
+query error (22023)
+SELECT CAST(CAST('""' AS jsonb) AS bigint)
+
+query error (22023)
+SELECT CAST(CAST('"a\"b"' AS jsonb) AS bigint)
+
+query ?
+SELECT CAST(CAST('0' AS jsonb) AS bigint)
+----
+0
+
+query ?
+SELECT CAST(CAST('1.50' AS jsonb) AS bigint)
+----
+2
+
+query error (22023)
+SELECT CAST(CAST('false' AS jsonb) AS bigint)
+
+query error (22023)
+SELECT CAST(CAST('true' AS jsonb) AS bigint)
+
+query error (22023)
+SELECT CAST(CAST('[1, "a"]' AS jsonb) AS bigint)
+
+query error (22023)
+SELECT CAST(CAST('{}' AS jsonb) AS bigint)
+
+query error (22023)
+SELECT CAST(CAST('{"a": 1}' AS jsonb) AS bigint)
+
+query error (22023)
+SELECT CAST(CAST('{"b": null, "aa": [{}]}' AS jsonb) AS bigint)
+
+query ?
+SELECT CAST(CAST(NULL AS jsonb) AS bigint)
+----
+NULL
+
+query error (22023)
+SELECT CAST(CAST('[]' AS jsonb) AS numeric)
+
+query error (22023)
+SELECT CAST(CAST('null' AS jsonb) AS numeric)
+
+query error (22023)
+SELECT CAST(CAST('""' AS jsonb) AS numeric)
+
+query error (22023)
+SELECT CAST(CAST('"a\"b"' AS jsonb) AS numeric)
+
+query ?
+SELECT CAST(CAST('0' AS jsonb) AS numeric)
+----
+0
+
+query ?
+SELECT CAST(CAST('1.50' AS jsonb) AS numeric)
+----
+1.50
+
+query error (22023)
+SELECT CAST(CAST('false' AS jsonb) AS numeric)
+
+query error (22023)
+SELECT CAST(CAST('true' AS jsonb) AS numeric)
+
+query error (22023)
+SELECT CAST(CAST('[1, "a"]' AS jsonb) AS numeric)
+
+query error (22023)
+SELECT CAST(CAST('{}' AS jsonb) AS numeric)
+
+query error (22023)
+SELECT CAST(CAST('{"a": 1}' AS jsonb) AS numeric)
+
+query error (22023)
+SELECT CAST(CAST('{"b": null, "aa": [{}]}' AS jsonb) AS numeric)
+
+query ?
+SELECT CAST(CAST(NULL AS jsonb) AS numeric)
+----
+NULL
+
+query ?
+SELECT CAST(CAST('[]' AS jsonb) AS text)
+----
+[]
+
+query ?
+SELECT CAST(CAST('null' AS jsonb) AS text)
+----
+null
+
+query ?
+SELECT CAST(CAST('""' AS jsonb) AS text)
+----
+""
+
+query ?
+SELECT CAST(CAST('"a\"b"' AS jsonb) AS text)
+----
+"a\"b"
+
+query ?
+SELECT CAST(CAST('0' AS jsonb) AS text)
+----
+0
+
+query ?
+SELECT CAST(CAST('1.50' AS jsonb) AS text)
+----
+1.50
+
+query ?
+SELECT CAST(CAST('false' AS jsonb) AS text)
+----
+false
+
+query ?
+SELECT CAST(CAST('true' AS jsonb) AS text)
+----
+true
+
+query ?
+SELECT CAST(CAST('[1, "a"]' AS jsonb) AS text)
+----
+"[1, \"a\"]"
+
+query ?
+SELECT CAST(CAST('{}' AS jsonb) AS text)
+----
+{}
+
+query ?
+SELECT CAST(CAST('{"a": 1}' AS jsonb) AS text)
+----
+"{\"a\": 1}"
+
+query ?
+SELECT CAST(CAST('{"b": null, "aa": [{}]}' AS jsonb) AS text)
+----
+"{\"b\": null, \"aa\": [{}]}"
+
+query ?
+SELECT CAST(CAST(NULL AS jsonb) AS text)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('[]' AS jsonb) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('null' AS jsonb) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('""' AS jsonb) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('"a\"b"' AS jsonb) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('0' AS jsonb) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('1.50' AS jsonb) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('false' AS jsonb) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('true' AS jsonb) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('[1, "a"]' AS jsonb) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('{}' AS jsonb) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('{"a": 1}' AS jsonb) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('{"b": null, "aa": [{}]}' AS jsonb) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS jsonb) AS uuid)
+
+query error (42846)
+SELECT CAST(CAST('[]' AS jsonb) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('null' AS jsonb) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('""' AS jsonb) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('"a\"b"' AS jsonb) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('0' AS jsonb) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('1.50' AS jsonb) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('false' AS jsonb) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('true' AS jsonb) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('[1, "a"]' AS jsonb) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('{}' AS jsonb) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('{"a": 1}' AS jsonb) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('{"b": null, "aa": [{}]}' AS jsonb) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS jsonb) AS timestamptz)
+
+query error (42846)
+SELECT CAST(CAST('[]' AS jsonb) AS date)
+
+query error (42846)
+SELECT CAST(CAST('null' AS jsonb) AS date)
+
+query error (42846)
+SELECT CAST(CAST('""' AS jsonb) AS date)
+
+query error (42846)
+SELECT CAST(CAST('"a\"b"' AS jsonb) AS date)
+
+query error (42846)
+SELECT CAST(CAST('0' AS jsonb) AS date)
+
+query error (42846)
+SELECT CAST(CAST('1.50' AS jsonb) AS date)
+
+query error (42846)
+SELECT CAST(CAST('false' AS jsonb) AS date)
+
+query error (42846)
+SELECT CAST(CAST('true' AS jsonb) AS date)
+
+query error (42846)
+SELECT CAST(CAST('[1, "a"]' AS jsonb) AS date)
+
+query error (42846)
+SELECT CAST(CAST('{}' AS jsonb) AS date)
+
+query error (42846)
+SELECT CAST(CAST('{"a": 1}' AS jsonb) AS date)
+
+query error (42846)
+SELECT CAST(CAST('{"b": null, "aa": [{}]}' AS jsonb) AS date)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS jsonb) AS date)
+
+query error (22023)
+SELECT CAST(CAST('[]' AS jsonb) AS real)
+
+query error (22023)
+SELECT CAST(CAST('null' AS jsonb) AS real)
+
+query error (22023)
+SELECT CAST(CAST('""' AS jsonb) AS real)
+
+query error (22023)
+SELECT CAST(CAST('"a\"b"' AS jsonb) AS real)
+
+query ?
+SELECT CAST(CAST('0' AS jsonb) AS real)
+----
+0
+
+query ?
+SELECT CAST(CAST('1.50' AS jsonb) AS real)
+----
+1.5
+
+query error (22023)
+SELECT CAST(CAST('false' AS jsonb) AS real)
+
+query error (22023)
+SELECT CAST(CAST('true' AS jsonb) AS real)
+
+query error (22023)
+SELECT CAST(CAST('[1, "a"]' AS jsonb) AS real)
+
+query error (22023)
+SELECT CAST(CAST('{}' AS jsonb) AS real)
+
+query error (22023)
+SELECT CAST(CAST('{"a": 1}' AS jsonb) AS real)
+
+query error (22023)
+SELECT CAST(CAST('{"b": null, "aa": [{}]}' AS jsonb) AS real)
+
+query ?
+SELECT CAST(CAST(NULL AS jsonb) AS real)
+----
+NULL
+
+query error (22023)
+SELECT CAST(CAST('[]' AS jsonb) AS double precision)
+
+query error (22023)
+SELECT CAST(CAST('null' AS jsonb) AS double precision)
+
+query error (22023)
+SELECT CAST(CAST('""' AS jsonb) AS double precision)
+
+query error (22023)
+SELECT CAST(CAST('"a\"b"' AS jsonb) AS double precision)
+
+query ?
+SELECT CAST(CAST('0' AS jsonb) AS double precision)
+----
+0
+
+query ?
+SELECT CAST(CAST('1.50' AS jsonb) AS double precision)
+----
+1.5
+
+query error (22023)
+SELECT CAST(CAST('false' AS jsonb) AS double precision)
+
+query error (22023)
+SELECT CAST(CAST('true' AS jsonb) AS double precision)
+
+query error (22023)
+SELECT CAST(CAST('[1, "a"]' AS jsonb) AS double precision)
+
+query error (22023)
+SELECT CAST(CAST('{}' AS jsonb) AS double precision)
+
+query error (22023)
+SELECT CAST(CAST('{"a": 1}' AS jsonb) AS double precision)
+
+query error (22023)
+SELECT CAST(CAST('{"b": null, "aa": [{}]}' AS jsonb) AS double precision)
+
+query ?
+SELECT CAST(CAST(NULL AS jsonb) AS double precision)
+----
+NULL
+
+query error (42846)
+SELECT CAST(CAST('[]' AS jsonb) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('null' AS jsonb) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('""' AS jsonb) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('"a\"b"' AS jsonb) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('0' AS jsonb) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('1.50' AS jsonb) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('false' AS jsonb) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('true' AS jsonb) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('[1, "a"]' AS jsonb) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('{}' AS jsonb) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('{"a": 1}' AS jsonb) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('{"b": null, "aa": [{}]}' AS jsonb) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS jsonb) AS timestamp)
+
+query error (42846)
+SELECT CAST(CAST('[]' AS jsonb) AS time)
+
+query error (42846)
+SELECT CAST(CAST('null' AS jsonb) AS time)
+
+query error (42846)
+SELECT CAST(CAST('""' AS jsonb) AS time)
+
+query error (42846)
+SELECT CAST(CAST('"a\"b"' AS jsonb) AS time)
+
+query error (42846)
+SELECT CAST(CAST('0' AS jsonb) AS time)
+
+query error (42846)
+SELECT CAST(CAST('1.50' AS jsonb) AS time)
+
+query error (42846)
+SELECT CAST(CAST('false' AS jsonb) AS time)
+
+query error (42846)
+SELECT CAST(CAST('true' AS jsonb) AS time)
+
+query error (42846)
+SELECT CAST(CAST('[1, "a"]' AS jsonb) AS time)
+
+query error (42846)
+SELECT CAST(CAST('{}' AS jsonb) AS time)
+
+query error (42846)
+SELECT CAST(CAST('{"a": 1}' AS jsonb) AS time)
+
+query error (42846)
+SELECT CAST(CAST('{"b": null, "aa": [{}]}' AS jsonb) AS time)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS jsonb) AS time)
+
+query error (42846)
+SELECT CAST(CAST('[]' AS jsonb) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('null' AS jsonb) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('""' AS jsonb) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('"a\"b"' AS jsonb) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('0' AS jsonb) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('1.50' AS jsonb) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('false' AS jsonb) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('true' AS jsonb) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('[1, "a"]' AS jsonb) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('{}' AS jsonb) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('{"a": 1}' AS jsonb) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('{"b": null, "aa": [{}]}' AS jsonb) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS jsonb) AS bytea)
+
+query error (42846)
+SELECT CAST(CAST('[]' AS jsonb) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('null' AS jsonb) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('""' AS jsonb) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('"a\"b"' AS jsonb) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('0' AS jsonb) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('1.50' AS jsonb) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('false' AS jsonb) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('true' AS jsonb) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('[1, "a"]' AS jsonb) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('{}' AS jsonb) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('{"a": 1}' AS jsonb) AS interval)
+
+query error (42846)
+SELECT CAST(CAST('{"b": null, "aa": [{}]}' AS jsonb) AS interval)
+
+query error (42846)
+SELECT CAST(CAST(NULL AS jsonb) AS interval)
+
+query ?
+SELECT CAST(CAST('[]' AS jsonb) AS jsonb)
+----
+[]
+
+query ?
+SELECT CAST(CAST('null' AS jsonb) AS jsonb)
+----
+null
+
+query ?
+SELECT CAST(CAST('""' AS jsonb) AS jsonb)
+----
+""
+
+query ?
+SELECT CAST(CAST('"a\"b"' AS jsonb) AS jsonb)
+----
+"a\"b"
+
+query ?
+SELECT CAST(CAST('0' AS jsonb) AS jsonb)
+----
+0
+
+query ?
+SELECT CAST(CAST('1.50' AS jsonb) AS jsonb)
+----
+1.50
+
+query ?
+SELECT CAST(CAST('false' AS jsonb) AS jsonb)
+----
+false
+
+query ?
+SELECT CAST(CAST('true' AS jsonb) AS jsonb)
+----
+true
+
+query ?
+SELECT CAST(CAST('[1, "a"]' AS jsonb) AS jsonb)
+----
+"[1, \"a\"]"
+
+query ?
+SELECT CAST(CAST('{}' AS jsonb) AS jsonb)
+----
+{}
+
+query ?
+SELECT CAST(CAST('{"a": 1}' AS jsonb) AS jsonb)
+----
+"{\"a\": 1}"
+
+query ?
+SELECT CAST(CAST('{"b": null, "aa": [{}]}' AS jsonb) AS jsonb)
+----
+"{\"b\": null, \"aa\": [{}]}"
+
+query ?
+SELECT CAST(CAST(NULL AS jsonb) AS jsonb)
 ----
 NULL
 

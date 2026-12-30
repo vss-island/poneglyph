@@ -57,9 +57,10 @@ into the box to search this page.
 | `boolean`, `smallint`, `integer`, `bigint`, `numeric` | Yes | See [Data types](types.md) |
 | `real`, `double precision` | Yes | Only for what needn't be exact. See [Money](types.md#money) |
 | `text`, `varchar`, `uuid`, `bytea` | Yes | |
-| `date`, `timestamptz`, `timestamp`, `time` | Yes | Shown in UTC. `AT TIME ZONE` converts to other time zones |
-| `interval`, `time with time zone` | No | A `date` can be added to a number of days |
-| `json`, `jsonb`, `char`, enums, ranges | No | `text` holds JSON, but there are no functions to look into it |
+| `date`, `timestamptz`, `timestamp`, `time`, `interval` | Yes | Shown in UTC. `AT TIME ZONE` converts to other time zones |
+| `time with time zone`, `interval day to second` | No | Use `time` and `interval` |
+| `json`, `jsonb` | Mostly | No indexes, JSON paths or changes such as `SET d['a'] = …`. See [JSON](types.md#json) |
+| `char`, enums, ranges | No | Use `text`, with a `CHECK` for enums |
 | Arrays | Partly | In queries and parameters, not as columns |
 | `LIKE`, `ILIKE`, `~`, `~*` | Yes | `SIMILAR TO` doesn't exist. See [Functions and operators](functions.md) |
 | `extract`, `date_trunc`, `substring`, `trim`, `round` and many more | Yes | See [Functions and operators](functions.md) |

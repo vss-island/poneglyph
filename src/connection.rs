@@ -159,7 +159,9 @@ fn convert(value: &Value, ty: Type) -> Result<Value, SqlError> {
         }
         (Value::Real(_), Type::Real)
         | (Value::Double(_), Type::Double)
-        | (Value::Bytea(_), Type::Bytea) => Ok(value.clone()),
+        | (Value::Bytea(_), Type::Bytea)
+        | (Value::Interval(_), Type::Interval)
+        | (Value::Jsonb(_), Type::Jsonb) => Ok(value.clone()),
         (Value::Real(n), Type::Double) => Ok(Value::Double(crate::Double(n.0.into()))),
         (Value::Int(n), Type::Int2 | Type::Int4 | Type::Int8) => integer(*n, ty),
         (Value::Int(n), Type::Numeric) => Ok(Value::Numeric(BigDecimal::from(*n))),

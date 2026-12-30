@@ -3,11 +3,11 @@
 use super::*;
 use crate::sim::Rng;
 
-const COLUMNS: [&str; 15] = [
-    "id", "s", "i", "b", "n", "p", "v", "t", "d", "o", "r", "f", "ts", "tm", "y",
+const COLUMNS: [&str; 17] = [
+    "id", "s", "i", "b", "n", "p", "v", "t", "d", "o", "r", "f", "ts", "tm", "y", "l", "j",
 ];
 /// What each column but the first can be set to in most cases, besides sums.
-const LITERALS: [&str; 41] = [
+const LITERALS: [&str; 47] = [
     "1",
     "2",
     "3",
@@ -47,6 +47,12 @@ const LITERALS: [&str; 41] = [
     "'1e400'",
     "16777217",
     "'t'",
+    "'1 day -02:00'",
+    "'24:00:00'",
+    "'1 mon'",
+    "'{\"a\": [1.0]}'",
+    "'{\"a\":[1]}'",
+    "'[1,'",
     "true",
     "NULL",
 ];
@@ -102,13 +108,15 @@ impl Generator {
                     "real",
                     "float8",
                     "timestamp(0)",
+                    "interval",
+                    "jsonb",
                 ];
                 format!("CAST({a} AS {})", self.pick(&types))
             }
             9 => {
                 let types = [
                     "int", "bigint", "text", "numeric", "date", "uuid", "real", "float8", "time",
-                    "bytea",
+                    "bytea", "interval", "json", "jsonb",
                 ];
                 format!("{}::{}", self.literal(), self.pick(&types))
             }
@@ -227,7 +235,8 @@ fn quick_ways_do_the_same_as_the_slow_one() {
             client.ok(&format!(
                 "CREATE TABLE {table} (id int PRIMARY KEY, s smallint, i int CHECK (i > -100), b bigint, n numeric, \
                  p numeric(8, 2), v varchar(5), t text, d date, o int {limit}, \
-                 r real, f double precision, ts timestamp(1), tm time, y bytea)"
+                 r real, f double precision, ts timestamp(1), tm time, y bytea, \
+                 l interval(1), j jsonb)"
             ));
         }
         client.ok("CREATE INDEX ON a (i)");

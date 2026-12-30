@@ -182,6 +182,9 @@ impl IndexPlan {
             })
         });
         let columns = columns.collect::<Result<Vec<_>, _>>()?;
+        for index in &columns {
+            super::create_table::check_key_type(table.columns[*index].ty)?;
+        }
         for (name, class) in &self.texts {
             let ty = table.column(name).map(|index| table.columns[index].ty);
             if let Some(ty) = ty.filter(|ty| *ty != Type::Text) {
