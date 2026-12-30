@@ -1270,21 +1270,18 @@ fn rows_that_are_looked_up_by_an_index_are_the_same() {
 
     // An old plan can use new indexes, but it must not be used for another definition of the table.
     let old = select("SELECT a, b FROM p WHERE c = 2 AND a = 0", &db.catalog());
-    let found = || {
-        let mut tries = (0..1_000).map(|_| by_key::look(&db, &old, &params, &now, &own));
-        tries.find_map(|rows| rows)
-    };
-    let before = found().unwrap();
+    let found = |patience| looked_up(patience, || by_key::look(&db, &old, &params, &now, &own));
+    let before = found(30_000).unwrap();
     assert!(!before.is_empty());
     // This also has more columns than the plan knows.
     let sql = "ALTER TABLE p ADD COLUMN n int DEFAULT 0; CREATE INDEX p_n ON p (n)";
     connection.run(sql).unwrap();
-    assert_eq!(found(), None);
+    assert_eq!(found(100), None);
     connection
         .run("ALTER TABLE p DROP COLUMN b CASCADE")
         .unwrap_err();
     connection.run("ALTER TABLE p DROP COLUMN n").unwrap();
-    assert_eq!(found(), None);
+    assert_eq!(found(100), None);
 }
 
 /// A few large rows aren't a small result.
@@ -1297,13 +1294,26 @@ fn large_rows_are_not_looked_up_by_an_index() {
         INSERT INTO t SELECT i, i / 2, repeat('x', 40000) FROM generate_series(1, 3) i";
     connection.run(sql).unwrap();
     let own = OwnRows::default();
-    let count = |sql: &str| {
+    let count = |sql: &str, patience| {
         let query = select(sql, &db.catalog());
-        let mut tries = (0..1_000).map(|_| by_key::look(&db, &query, &[], &Value::Null, &own));
-        tries.find_map(|rows| Some(rows?.len()))
+        let look = || by_key::look(&db, &query, &[], &Value::Null, &own);
+        looked_up(patience, look).map(|rows| rows.len())
     };
-    assert_eq!(count("SELECT id FROM t WHERE a = 1"), Some(2));
-    assert_eq!(count("SELECT s FROM t WHERE a = 0"), Some(1));
-    assert_eq!(count("SELECT s FROM t WHERE a = 1"), None);
-    assert_eq!(count("SELECT s FROM t WHERE a = 1 LIMIT 1"), Some(1));
+    // The index is made in the background, so this one waits for it.
+    assert_eq!(count("SELECT id FROM t WHERE a = 1", 30_000), Some(2));
+    assert_eq!(count("SELECT s FROM t WHERE a = 0", 30_000), Some(1));
+    assert_eq!(count("SELECT s FROM t WHERE a = 1", 100), None);
+    let one = "SELECT s FROM t WHERE a = 1 LIMIT 1";
+    assert_eq!(count(one, 30_000), Some(1));
+}
+
+/// Tries again for so many milliseconds, because a busy machine or an index that isn't ready can be in the way.
+fn looked_up<T>(patience: u128, mut look: impl FnMut() -> Option<T>) -> Option<T> {
+    let start = std::time::Instant::now();
+    loop {
+        let found = look();
+        if found.is_some() || start.elapsed().as_millis() > patience {
+            return found;
+        }
+    }
 }
