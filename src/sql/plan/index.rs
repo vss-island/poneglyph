@@ -182,9 +182,6 @@ impl IndexPlan {
             })
         });
         let columns = columns.collect::<Result<Vec<_>, _>>()?;
-        for index in &columns {
-            super::create_table::check_key_type(table.columns[*index].ty)?;
-        }
         for (name, class) in &self.texts {
             let ty = table.column(name).map(|index| table.columns[index].ty);
             if let Some(ty) = ty.filter(|ty| *ty != Type::Text) {
@@ -194,6 +191,9 @@ impl IndexPlan {
                 );
                 return Err(SqlError::new(code::TYPE_MISMATCH, message));
             }
+        }
+        for index in &columns {
+            super::create_table::check_key_type(table.columns[*index].ty)?;
         }
         let index = NewIndex {
             table: table.name.clone(),

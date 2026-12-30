@@ -367,6 +367,15 @@ impl Expr {
         columns.into_inner()
     }
 
+    /// Gives all rows of a statement the same `statement_timestamp()`, if they fill in their expressions one by one.
+    pub fn fill_statement_time(&mut self, time: &Value) {
+        self.visit(&mut |e| {
+            if let Self::Call(Function::StatementNow, _) = e {
+                *e = Self::Const(time.clone());
+            }
+        });
+    }
+
     /// Puts in the parameters and the time of the statement.
     pub fn fill(&mut self, params: &[Value], now: &Value) {
         self.fill_with(params, now, None);
@@ -901,6 +910,7 @@ fn json_of_parts(form: JsonForm, parts: &[Value]) -> Result<Value, SqlError> {
         }
     }
     text += end;
+    json::check_depth(&text)?;
     Ok(Value::Text(text))
 }
 
@@ -983,6 +993,9 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
         (Function::ToJson(ty), [value]) => {
             let json = json::of_value(value, ty);
             check_text_len(json.len())?;
+            if let Value::Array(_) = value {
+                json::check_depth(&json)?;
+            }
             Value::Text(json)
         }
         (Function::Random, _) => {

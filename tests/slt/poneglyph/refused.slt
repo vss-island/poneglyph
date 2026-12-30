@@ -282,6 +282,9 @@ CREATE TABLE documents (id int PRIMARY KEY, d jsonb, j json)
 statement error (0A000)
 CREATE INDEX ON documents (d)
 
+statement error (42804)
+CREATE INDEX ON documents (j text_pattern_ops)
+
 statement error (42704)
 CREATE INDEX ON documents (j)
 
@@ -299,6 +302,13 @@ statement error (54000)
 SELECT ('[' || repeat('1e100000,', 20000) || '1]')::jsonb
 
 # JSON can't get too deep in steps either.
+statement error (54001)
+SELECT json_build_array((repeat('[', 500) || repeat(']', 500))::json)
+
+# The name and the value could be of different objects.
+statement error (0A000)
+SELECT * FROM json_each(CASE WHEN random() < 0.5 THEN '{"a":1}'::json ELSE '{"b":2}' END)
+
 statement error (54001)
 SELECT ('[' || repeat('[', 500) || repeat(']', 500) || ']')::jsonb
 

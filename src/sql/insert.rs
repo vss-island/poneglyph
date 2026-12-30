@@ -67,9 +67,11 @@ pub(crate) fn rows(
         }
         return Ok(rows);
     };
+    let time = Value::Timestamptz(chrono::Utc::now().timestamp_micros());
     for exprs in exprs {
         let values = exprs.iter().map(|expr| {
             let mut expr = expr.clone();
+            expr.fill_statement_time(&time);
             expr.fill(params, now);
             expr.answer(answers);
             expr.eval(&|_| unreachable!("VALUES has no columns"))

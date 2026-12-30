@@ -357,8 +357,11 @@ fn parse_iso(text: &str) -> Parsed<Interval> {
         }
         let of_number = |c: char| c.is_ascii_digit() || matches!(c, '-' | '+' | '.');
         let end = rest.find(|c| !of_number(c));
-        let is_date =
-            !is_time && rest.len() > 1 && rest[1..end.unwrap_or(rest.len())].contains('-');
+        let digits = &rest[..end.unwrap_or(rest.len())];
+        if digits.is_empty() {
+            return Err(Problem::Syntax);
+        }
+        let is_date = !is_time && digits[1..].contains('-');
         if is_date {
             let (date, after) = rest.split_at(rest.find('T').unwrap_or(rest.len()));
             let parts: Vec<_> = date.split('-').map(number).collect::<Parsed<_>>()?;

@@ -380,6 +380,34 @@ SELECT date_bin('0', '2026-01-01 10:23:45'::timestamp, '2001-01-01')
 query error (22008)
 SELECT date_bin('9223372036854775807 microseconds', '0001-01-01'::timestamp, '0002-01-01'::timestamp)
 
+query error (22007)
+SELECT 'Pineapple'::interval
+
+query error (22007)
+SELECT 'P 1D'::interval
+
+query error (22015)
+SELECT 'P0.5DT2562047788:00:54.775807'::interval
+
+# A month before or after these ends on the same day, but not in the order of the rows.
+query ?
+SELECT t, last_value(t) OVER w, max(t) OVER w, count(*) OVER w, count(*) OVER (ORDER BY t RANGE '1 month' PRECEDING) FROM (VALUES ('2026-01-30 23:00'::timestamp), ('2026-01-31'), ('2026-02-28 12:00'), ('2026-02-28 23:30'), ('2026-03-30 12:00'), ('2026-03-31 00:00')) v(t) WINDOW w AS (ORDER BY t RANGE BETWEEN CURRENT ROW AND '1 month' FOLLOWING) ORDER BY t
+----
+"2026-01-30 23:00:00" "2026-02-28 12:00:00" "2026-02-28 12:00:00" 3 1
+"2026-01-31 00:00:00" "2026-02-28 12:00:00" "2026-02-28 12:00:00" 2 2
+"2026-02-28 12:00:00" "2026-02-28 23:30:00" "2026-02-28 23:30:00" 2 3
+"2026-02-28 23:30:00" "2026-02-28 23:30:00" "2026-02-28 23:30:00" 1 4
+"2026-03-30 12:00:00" "2026-03-31 00:00:00" "2026-03-31 00:00:00" 2 3
+"2026-03-31 00:00:00" "2026-03-31 00:00:00" "2026-03-31 00:00:00" 1 4
+
+query error (22008)
+SELECT count(*) OVER (ORDER BY t RANGE BETWEEN CURRENT ROW AND '1000000 years' FOLLOWING) FROM (VALUES ('2026-01-30'::timestamp)) v(t)
+
+query ?
+SELECT count(*) OVER (ORDER BY t RANGE '3000 years' PRECEDING) FROM (VALUES ('2026-01-30'::timestamp)) v(t)
+----
+1
+
 query ?
 SELECT interval '25:00'::time, '10:00'::time::interval, interval '1 day'::text, '1 day'::text::interval, interval '-1 hour'::time
 ----

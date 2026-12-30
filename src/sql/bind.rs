@@ -1593,8 +1593,7 @@ impl<'a> Binder<'a> {
                     operator: ast::FunctionArgOperator::Value | ast::FunctionArgOperator::Colon,
                 } if is_object => {
                     let name = self.bind(name)?;
-                    let ty = name.ty.unwrap_or(Type::Text);
-                    parts.push(cast(self.convert(name, ty, false)?, ty, Type::Text));
+                    parts.push(self.as_json_name(name)?);
                     value
                 }
                 FunctionArg::Unnamed(FunctionArgExpr::Expr(value)) if !is_object => value,
@@ -1789,10 +1788,7 @@ impl<'a> Binder<'a> {
                         .into_iter()
                         .enumerate()
                         .map(|(index, e)| match index.is_multiple_of(2) {
-                            true => {
-                                let ty = e.ty.unwrap_or(Type::Text);
-                                Ok(cast(self.convert(e, ty, false)?, ty, Type::Text))
-                            }
+                            true => self.as_json_name(e),
                             false => self.as_json_value(e),
                         });
                 let args = args.collect::<Result<_, SqlError>>()?;
@@ -1809,7 +1805,9 @@ impl<'a> Binder<'a> {
                 let e = bound.pop().expect("there is one");
                 let fits = match name.as_str() {
                     // A row is JSON already, see `bind_row_as_json`.
-                    "row_to_json" => e.ty == Some(Type::Json),
+                    "row_to_json" => {
+                        matches!(e.expr, Expr::Call(Function::JsonOf(JsonForm::Row), _))
+                    }
                     "array_to_json" => e.ty.and_then(Type::element).is_some(),
                     _ => true,
                 };
@@ -2249,6 +2247,25 @@ impl<'a> Binder<'a> {
                     code::TYPE_MISMATCH => no_function(),
                     _ => e,
                 })?;
+                // The names and the values are computed one after the other.
+                let mut varies = false;
+                arg.clone().visit(&mut |e| {
+                    varies |= matches!(
+                        e,
+                        Expr::Call(
+                            Function::Random
+                                | Function::Clock
+                                | Function::UuidV4
+                                | Function::UuidV7
+                                | Function::UuidV7Beside,
+                            _
+                        )
+                    );
+                });
+                if varies && matches!(function, EachMember | EachText) {
+                    let what = format!("{name} of a value that is different each time");
+                    return Err(SqlError::unsupported(what));
+                }
                 let columns = match function {
                     Items => vec![(Pure::JsonItems, json)],
                     ItemTexts => vec![(Pure::JsonItemTexts, Type::Text)],
@@ -2507,19 +2524,40 @@ impl<'a> Binder<'a> {
             return Ok(None);
         };
         let columns = found.table.columns().iter();
+        // Two columns of a subquery can have the same name.
         let columns: Vec<_> = columns
-            .filter(|c| !c.is_dropped())
-            .map(|c| c.name.clone())
+            .enumerate()
+            .filter(|(_, c)| !c.is_dropped())
+            .map(|(index, c)| (c.name.clone(), found.table.name_of_position(index)))
             .collect();
         let mut parts = Vec::new();
-        for column in columns {
-            let path = vec![name.clone(), Ident::with_quote('"', column.clone())];
+        for (column, position) in columns {
+            let path = vec![name.clone(), Ident::with_quote('"', position)];
             let value = self.bind(&ast::Expr::CompoundIdentifier(path))?;
             parts.push(Expr::Const(Value::Text(column)));
             parts.push(self.as_json_value(value)?);
         }
         let row = Expr::Call(Function::JsonOf(JsonForm::Row), parts);
         Ok(Some(Typed::new(row, Type::Json)))
+    }
+
+    /// Makes a text of the name of a member.
+    fn as_json_name(&mut self, e: Typed) -> Result<Expr, SqlError> {
+        let ty = e.ty.unwrap_or(Type::Text);
+        if matches!(ty, Type::Json | Type::Jsonb) || ty.element().is_some() {
+            let message = "key value must be scalar, not array, composite, or json";
+            return Err(SqlError::new(code::INVALID_PARAMETER, message));
+        }
+        let e = self.convert(e, ty, false)?;
+        Ok(match ty {
+            // They have a T in the middle here too.
+            Type::Timestamp | Type::Timestamptz => {
+                let json = Expr::Call(Function::ToJson(ty), vec![e]);
+                let nowhere = Expr::Const(Value::array(Vec::new())?);
+                Expr::Call(Function::Pure(Pure::JsonTextAt), vec![json, nowhere])
+            }
+            ty => cast(e, ty, Type::Text),
+        })
     }
 
     /// Makes JSON of a value of any type.
@@ -2583,10 +2621,8 @@ impl<'a> Binder<'a> {
                 }
             }
             (AggregateName::JsonObjectAgg(_), [key, value]) if !call.distinct => {
-                let ty = key.ty.unwrap_or(Type::Text);
-                let key = self.convert(key.clone(), ty, false)?;
                 let args = vec![
-                    cast(key, ty, Type::Text),
+                    self.as_json_name(key.clone())?,
                     self.as_json_value(value.clone())?,
                 ];
                 let member = Expr::Call(Function::JsonMember, args);

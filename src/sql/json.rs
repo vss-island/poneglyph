@@ -331,7 +331,7 @@ fn too_deep() -> SqlError {
 
 /// Refuses JSON that is put together of values that are not too deep themselves. Otherwise, a function that calls
 /// itself for each level could run out of stack.
-fn check_depth(json: &str) -> Result<(), SqlError> {
+pub(super) fn check_depth(json: &str) -> Result<(), SqlError> {
     let bytes = json.as_bytes();
     let (mut depth, mut at) = (0, 0);
     while let Some(b) = bytes.get(at) {

@@ -4,7 +4,7 @@
 //! frame of a row never begins or ends before that of the row before it. So sums add what comes in and take away what
 //! goes out, and no function looks at a row more than a few times.
 
-use crate::sql::functions::shifted;
+use crate::sql::functions::{shifted, time_out_of_range};
 use crate::sql::interval::{self, Interval};
 use crate::sql::value::MICROS_PER_DAY;
 use std::collections::{VecDeque, btree_map};
@@ -293,8 +293,9 @@ impl<'a> Partition<'a> {
                 }
             }
             WindowFunction::FirstValue | WindowFunction::LastValue | WindowFunction::NthValue => {
+                let mut before = 0..0;
                 for place in 0..count {
-                    let mut frame = self.frame(frame, &peers, place);
+                    let mut frame = self.frame(frame, &peers, place, &mut before)?;
                     let found = match call.function {
                         WindowFunction::FirstValue => frame.next(),
                         WindowFunction::LastValue => frame.next_back(),
@@ -315,8 +316,9 @@ impl<'a> Partition<'a> {
             WindowFunction::Aggregate(kind) => {
                 let mut sum = Sliding::new(kind);
                 let mut last: Option<(Range<usize>, Value)> = None;
+                let mut before = 0..0;
                 for place in 0..count {
-                    let frame = self.frame(frame, &peers, place);
+                    let frame = self.frame(frame, &peers, place, &mut before)?;
                     if let Some((same, value)) = &last
                         && *same == frame
                     {
@@ -338,7 +340,16 @@ impl<'a> Partition<'a> {
     }
 
     /// The rows that the function sees for the one at `place`.
-    fn frame(&self, frame: &Distances, peers: &Peers, place: usize) -> Range<usize> {
+    ///
+    /// `before` is where the frame of the row before it is. As in Postgres, no frame begins or ends before that. It
+    /// would if a month goes back from the 30th in the evening and from the 31st in the morning, to the same day.
+    fn frame(
+        &self,
+        frame: &Distances,
+        peers: &Peers,
+        place: usize,
+        before: &mut Range<usize>,
+    ) -> Result<Range<usize>, SqlError> {
         let count = self.places.len();
         let group = peers.group_of[place];
         let distance = |n: &Value| match n {
@@ -358,11 +369,11 @@ impl<'a> Partition<'a> {
                 &self.row(place)[self.order[0].by],
                 by,
                 is_back,
-            );
-            self.places.partition_point(|row| {
+            )?;
+            Ok::<_, SqlError>(self.places.partition_point(|row| {
                 let compared = bound.compare(&self.rows[*row][self.order[0].by]);
                 compared.is_lt() || is_end && compared.is_eq()
-            })
+            }))
         };
         let start = match (&frame.start, frame.units) {
             (Bound::First, _) => 0,
@@ -373,8 +384,8 @@ impl<'a> Partition<'a> {
             (Bound::Following(n), Units::Rows) => place.saturating_add(distance(n)),
             (Bound::Preceding(n), Units::Groups) => start_of(group.checked_sub(distance(n))),
             (Bound::Following(n), Units::Groups) => start_of(group.checked_add(distance(n))),
-            (Bound::Preceding(n), Units::Range) => find(n, true, false),
-            (Bound::Following(n), Units::Range) => find(n, false, false),
+            (Bound::Preceding(n), Units::Range) => find(n, true, false)?,
+            (Bound::Following(n), Units::Range) => find(n, false, false)?,
         };
         let end = match (&frame.end, frame.units) {
             (Bound::First, _) => 0,
@@ -387,11 +398,11 @@ impl<'a> Partition<'a> {
             (Bound::Following(n), Units::Groups) => {
                 start_of(Some((group + 1).saturating_add(distance(n))))
             }
-            (Bound::Preceding(n), Units::Range) => find(n, true, true),
-            (Bound::Following(n), Units::Range) => find(n, false, true),
+            (Bound::Preceding(n), Units::Range) => find(n, true, true)?,
+            (Bound::Following(n), Units::Range) => find(n, false, true)?,
         };
-        let end = end.min(count);
-        start.min(end)..end
+        *before = before.start.max(start)..before.end.max(end.min(count));
+        Ok(before.start.min(before.end)..before.end)
     }
 }
 
@@ -421,6 +432,9 @@ impl Peers {
     }
 }
 
+/// The first moment that Postgres knows, in the year 4714 BC.
+const FIRST_OF_POSTGRES: i64 = -210_866_803_200_000_000;
+
 /// The value that is some distance away from the one of the current row, for `RANGE`.
 struct Reach<'a> {
     order: &'a WindowOrder<usize>,
@@ -436,7 +450,12 @@ enum ReachBound {
 }
 
 impl<'a> Reach<'a> {
-    fn new(order: &'a WindowOrder<usize>, from: &Value, by: &Value, is_back: bool) -> Self {
+    fn new(
+        order: &'a WindowOrder<usize>,
+        from: &Value,
+        by: &Value,
+        is_back: bool,
+    ) -> Result<Self, SqlError> {
         let is_less = is_back != order.descending;
         let bound = match (from, by) {
             (Value::Null, _) => ReachBound::Null,
@@ -450,14 +469,15 @@ impl<'a> Reach<'a> {
             (from, Value::Interval(by)) => {
                 let from = moment_micros(from);
                 let by = if is_less { by.negated() } else { Some(*by) };
+                // No value is before the year 1, but a bound can be.
                 let moved = by.and_then(|by| shifted(from, by));
-                // What is out of range is beyond all values.
-                let end = if is_less { i128::MIN } else { i128::MAX };
-                ReachBound::Int(moved.map_or(end, i128::from))
+                let moved = moved.filter(|moved| *moved >= FIRST_OF_POSTGRES);
+                let moved = moved.ok_or_else(|| time_out_of_range(Type::Timestamp))?;
+                ReachBound::Int(moved.into())
             }
             other => unreachable!("{other:?} are not numbers"),
         };
-        Self { order, bound }
+        Ok(Self { order, bound })
     }
 
     /// Whether a value goes before the bound, in the order of the window.

@@ -805,7 +805,7 @@ fn divide_to(a: &BigDecimal, b: &BigDecimal, digits: i64) -> BigDecimal {
     BigDecimal::new(quotient, shift + scale_a - scale_b)
 }
 
-fn time_out_of_range(ty: Type) -> SqlError {
+pub(super) fn time_out_of_range(ty: Type) -> SqlError {
     let name = match ty {
         Type::Date => "date",
         _ => "timestamp",

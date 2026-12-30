@@ -86,7 +86,8 @@
 
 </div>
 
-The functions for `jsonb` also exist for `json`, such as `json_agg` and `json_each`, except for those that change a value.
+The functions for `jsonb` also exist for `json`, such as `json_agg` and `json_each`, except for
+`jsonb_pretty` and those that change a value.
 
 ## Rounding
 
