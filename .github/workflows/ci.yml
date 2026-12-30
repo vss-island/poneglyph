@@ -13,7 +13,8 @@ jobs:
       # Older versions cannot check out this repository, because it uses SHA-256 object ids.
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
-      # Keeps the compiled dependencies, but not Poneglyph itself, until Cargo.toml, Cargo.lock or Rust changes.
+      # Keeps the compiled dependencies, but not Poneglyph itself. When Cargo.toml or Cargo.lock changes, only
+      # the dependencies that changed are compiled again. When Rust changes, all of them are.
       # A pull request can use what main has saved, but main never uses what a pull request has saved.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --check
