@@ -239,7 +239,7 @@ impl Binder<'_> {
         }
         let mut list = vec![Vec::with_capacity(row.len()); rows.len() + 1];
         for column in columns {
-            let (column, _) = self.unify(column, "IN")?;
+            let column = self.unify_with_list(column)?;
             for (row, item) in list.iter_mut().zip(column) {
                 row.push(item);
             }

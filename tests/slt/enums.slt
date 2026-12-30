@@ -919,3 +919,66 @@ COMMIT
 query 
 SELECT * FROM twice WHERE a = 'a'
 ----
+
+statement ok
+DROP TABLE twice
+
+statement ok
+DROP TYPE mood
+
+statement ok
+CREATE TYPE mood AS ENUM ('a')
+
+statement ok
+CREATE TABLE all_of_them (id int PRIMARY KEY, v mood[] DEFAULT enum_range(NULL::mood), l mood DEFAULT enum_last(NULL::mood))
+
+statement ok
+INSERT INTO all_of_them VALUES (1)
+
+statement ok
+PREPARE labels (mood) AS SELECT enum_range($1)
+
+statement ok
+ALTER TYPE mood ADD VALUE 'b'
+
+query 
+INSERT INTO all_of_them VALUES (2) RETURNING v, l
+----
+{a,b} b
+
+query 
+EXECUTE labels (NULL)
+----
+{a,b}
+
+query 
+SELECT v, l FROM all_of_them ORDER BY id
+----
+{a} a
+{a,b} b
+
+statement ok
+DEALLOCATE labels
+
+statement error (22P02)
+SELECT enum_first(('missing'::text)::mood)
+
+statement ok
+DROP TABLE all_of_them
+
+statement ok
+DROP TYPE mood
+
+query 
+SELECT 65::"char", '65'::"char", 'c'::"char"::int, '5'::"char"::int, ''::"char"::int, 0::"char" = ''
+----
+A 6 99 53 0 t
+
+statement error (22003)
+SELECT 300::"char"
+
+statement error (42846)
+SELECT 5::bigint::"char"
+
+statement error (42846)
+SELECT 'a'::"char"::bigint

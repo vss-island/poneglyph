@@ -1014,6 +1014,7 @@ impl<'a> Draft<'a> {
         let NewColumn {
             mut column,
             is_key,
+            key_name,
             is_unique,
             checks,
             references,
@@ -1082,7 +1083,7 @@ impl<'a> Draft<'a> {
         }
         if is_key {
             self.add_key(NewUnique {
-                name: None,
+                name: key_name,
                 columns: vec![index],
             })?;
         }

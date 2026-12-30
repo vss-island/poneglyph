@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bytes::BytesMut;
 use poneglyph::{Backup, Cluster, ShardId, Uuid};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -18,6 +19,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 use tokio_postgres::error::SqlState;
+use tokio_postgres::types::{IsNull, ToSql, Type, to_sql_checked};
 use tokio_postgres::{Client, Error, NoTls, SimpleQueryMessage};
 
 const SHARDS: u16 = 6;
@@ -1374,6 +1376,27 @@ async fn a_table_that_another_node_drops_is_gone() {
     }
 }
 
+/// A label as a parameter, whatever its type is.
+#[derive(Debug)]
+struct Label(&'static str);
+
+impl ToSql for Label {
+    fn to_sql(
+        &self,
+        _: &Type,
+        out: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        out.extend_from_slice(self.0.as_bytes());
+        Ok(IsNull::No)
+    }
+
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+
+    to_sql_checked!();
+}
+
 /// Tables have the labels of their types, so every change of a type is one of all its tables.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_type_that_another_node_changes_is_new_for_all() {
@@ -1396,9 +1419,15 @@ async fn a_type_that_another_node_changes_is_new_for_all() {
         let count = "SELECT count(*), min(state), max(state) FROM jobs";
         assert_eq!(text(&two, count).await.unwrap(), "20|new|new");
 
+        let prepared = two.prepare("SELECT $1::state::text").await.unwrap();
+        let rows = two.query(&prepared, &[&Label("new")]).await.unwrap();
+        assert_eq!(rows[0].get::<_, String>(0), "new");
         text(&one, "ALTER TYPE state ADD VALUE 'waiting' BEFORE 'done'")
             .await
             .unwrap();
+        // The node that has prepared it gets a label that it doesn't know.
+        let rows = two.query(&prepared, &[&Label("waiting")]).await.unwrap();
+        assert_eq!(rows[0].get::<_, String>(0), "waiting");
         let sql = "UPDATE jobs SET state = 'waiting' WHERE id = 1";
         text(&two, sql).await.unwrap();
         text(&one, "UPDATE jobs SET state = 'done' WHERE id = 2")
@@ -1462,6 +1491,9 @@ async fn a_type_that_another_node_changes_is_new_for_all() {
                 .err()
                 .map(|e| e.code().expect("it is from the server"));
             assert!(code.is_none_or(|code| known.contains(code)), "{code:?}");
+        }
+        if n % 2 == 0 {
+            assert!(results.0.is_err() || results.1.is_err());
         }
         if results.1.is_ok() {
             let state = if n % 2 == 1 && results.0.is_ok() {

@@ -495,3 +495,8 @@ SELECT * FROM rv ORDER BY a, b
 19 7
 19 8
 19 9
+
+query 
+SELECT (16777217, 0) IN ((16777216::real, 0), (0::real, 0)), (16777216, 0) IN ((16777216::real, 0), (0::real, 0))
+----
+f t

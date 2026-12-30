@@ -324,3 +324,23 @@ ROLLBACK
 
 statement ok
 DROP TABLE ka, kb, kc, kd_pkey, ke, kg, kh
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE named (a int)
+
+statement ok
+ALTER TABLE named ADD COLUMN b int CONSTRAINT wanted PRIMARY KEY
+
+statement ok
+COMMIT
+
+query 
+SELECT conname FROM pg_constraint WHERE conrelid = 'named'::regclass
+----
+wanted
+
+statement ok
+DROP TABLE named

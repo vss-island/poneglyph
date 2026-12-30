@@ -450,6 +450,12 @@ impl Types {
         self.all().find(|made| made.ty == ty)
     }
 
+    /// The same type with the definition that it has now, if it is still there.
+    pub fn newest_of(&self, ty: Type) -> Type {
+        let made = ty.enumeration().and_then(|ty| self.newest(ty));
+        made.map_or(ty, |made| ty.with_enumeration(made.ty))
+    }
+
     /// Gives new columns the newest definitions of their types.
     pub fn renew(&self, columns: &mut [Column]) -> Result<(), SqlError> {
         let types = columns.iter().filter(|column| !column.is_dropped());

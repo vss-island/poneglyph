@@ -511,6 +511,10 @@ pub(crate) fn plan(
     catalog: &Catalog,
     params: &mut Vec<Option<Type>>,
 ) -> Result<Plan, SqlError> {
+    // Their types can have got more labels since the client named them.
+    for ty in params.iter_mut().flatten() {
+        *ty = catalog.types.newest_of(*ty);
+    }
     match sql {
         Sql::Query(query) => match &*query.body {
             _ if has_changes(query) => plan_with_changes(query, catalog, params),

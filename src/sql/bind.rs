@@ -324,6 +324,8 @@ pub(crate) struct Binder<'a> {
     pub subqueries: Vec<Subquery>,
     /// Whether this only looks for an expression among those of GROUP BY.
     pub is_searching: bool,
+    /// Whether something depends on which labels an enum has, although it looks like a constant.
+    pub lists_labels: bool,
     /// The window functions that were found so far, or `None` where there can't be any.
     pub windows: Option<Vec<WindowCall<Typed>>>,
     /// The functions that return rows in the output, or `None` where there can't be any.
@@ -401,6 +403,7 @@ impl<'a> Binder<'a> {
             types: tables.map_or(Types::none(), |tables| &tables.catalog.types),
             subqueries: Vec::new(),
             is_searching: false,
+            lists_labels: false,
             windows: None,
             sets: None,
             named_windows: Vec::new(),
@@ -523,6 +526,20 @@ impl<'a> Binder<'a> {
         let ty = Self::common_type(list.iter().map(|e| e.ty), what)?;
         let list = list.into_iter().map(|e| self.convert(e, ty, false));
         Ok((list.collect::<Result<_, _>>()?, ty))
+    }
+
+    /// Does [`Self::unify`] for a value, which is the first one, and a list where `IN` looks for it.
+    fn unify_with_list(&mut self, all: Vec<Typed>) -> Result<Vec<Expr>, SqlError> {
+        let own = all[0].clone();
+        let (mut all, ty) = self.unify(all, "IN")?;
+        // The list has the type that fits all, but the value is then compared with it like any other number.
+        if ty == Type::Real && own.ty.is_some_and(|own| own != ty) {
+            let list = all.drain(1..);
+            let list: Vec<_> = list.map(|e| cast(e, Type::Real, Type::Double)).collect();
+            all = vec![self.convert(own, Type::Double, false)?];
+            all.extend(list);
+        }
+        Ok(all)
     }
 
     /// Gives what has no type yet the type of the first expression. It is for expressions that are each
@@ -752,16 +769,8 @@ impl<'a> Binder<'a> {
                 for e in list {
                     all.push(self.bind(e)?);
                 }
-                let own = all[0].clone();
-                let (mut all, ty) = self.unify(all, "IN")?;
-                let mut value = all.remove(0);
-                // The list has the type that fits all, but the value is then compared with it like any other number.
-                if ty == Type::Real && own.ty.is_some_and(|own| own != ty) {
-                    value = self.convert(own, Type::Double, false)?;
-                    let list = all.into_iter().map(|e| cast(e, Type::Real, Type::Double));
-                    all = list.collect();
-                }
-                let value = Box::new(value);
+                let mut all = self.unify_with_list(all)?;
+                let value = Box::new(all.remove(0));
                 boolean(negate(Expr::In(value, all), *negated))
             }
             ast::Expr::Like {
@@ -2108,6 +2117,10 @@ impl<'a> Binder<'a> {
             ("enum_first" | "enum_last" | "enum_range", 1)
                 if let Some(Type::Enum(ty)) = bound[0].ty =>
             {
+                self.lists_labels = true;
+                if let Some(Err(e)) = bound[0].expr.constant() {
+                    return Err(e);
+                }
                 let labels = ty.definition().labels.iter().cloned().map(Value::Enum);
                 let (value, ty) = match name.as_str() {
                     "enum_range" => (Value::Array(labels.collect()), Type::Enum(ty).array()),
@@ -2126,6 +2139,7 @@ impl<'a> Binder<'a> {
                 ))
             }
             ("enum_range", 2) if let Some(Type::Enum(ty)) = bound.iter().find_map(|end| end.ty) => {
+                self.lists_labels = true;
                 let mut ends = Vec::new();
                 for end in bound {
                     let end = self.convert(end, Type::Enum(ty), false)?;
@@ -3156,7 +3170,11 @@ pub(crate) fn cast(expr: Expr, from: Type, to: Type) -> Expr {
     if let (Type::Char(_), Type::Text | Type::Char(_)) | (Type::Letter, Type::Text) = (from, to) {
         return expr;
     }
-    let from = from.without_length();
+    // The number of a letter isn't what it says.
+    let from = match (from, to) {
+        (Type::Letter, Type::Int4) => from,
+        _ => from.without_length(),
+    };
     // Only the system tables know the names.
     let by_name = match (from, to) {
         (Type::Named(of), Type::Text) => Some(match of {

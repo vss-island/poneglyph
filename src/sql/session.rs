@@ -782,12 +782,19 @@ impl Session {
         if types.iter().all(|ty| ty.enumeration().is_none()) {
             return types.into();
         }
+        let types = types.iter().copied();
         let catalog = self.catalog();
-        let newest = types.iter().map(|ty| {
-            let made = ty.enumeration().and_then(|ty| catalog.types.newest(ty));
-            made.map_or(*ty, |made| ty.with_enumeration(made.ty))
-        });
-        newest.collect()
+        types.map(|ty| catalog.types.newest_of(ty)).collect()
+    }
+
+    /// Whether there are other tables or types than when a value of one of these types gave this error, because this node
+    /// hadn't heard of them.
+    pub fn has_newer_types(&self, types: &[Type], error: &SqlError) -> bool {
+        if types.iter().all(|ty| ty.enumeration().is_none()) || !self.may_be_old(error) {
+            return false;
+        }
+        let known = self.catalog().changes;
+        block_in_place(|| self.db.reload_catalog()).is_ok() && self.catalog().changes != known
     }
 
     /// Prepares one statement. `types` are the parameter types that the client knows.

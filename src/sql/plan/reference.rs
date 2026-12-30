@@ -161,8 +161,13 @@ impl NewReference {
                 "number of referencing and referenced columns for foreign key disagree".into();
             return Err(bad(message));
         }
+        if (1..referred.len()).any(|i| referred[..i].contains(&referred[i])) {
+            let message = "foreign key referenced-columns list must not contain duplicates";
+            return Err(bad(message.into()));
+        }
+        // An index can have a column twice.
         let fits = |columns: &[usize]| {
-            columns.len() == referred.len() && columns.iter().all(|i| referred.contains(i))
+            columns.len() == referred.len() && referred.iter().all(|i| columns.contains(i))
         };
         let to = match fits(&other.key) {
             true => None,

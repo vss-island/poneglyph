@@ -33,14 +33,6 @@ pub(super) fn for_rows_of(old: &Table, newest: &Arc<Table>) -> Arc<Table> {
     Arc::new(table)
 }
 
-/// Those of the table or view with this name.
-fn columns_of<'a>(catalog: &'a Catalog, name: &str) -> &'a [Column] {
-    let table = catalog.table(name).map(|table| &*table.columns);
-    let view = || catalog.view(Some("public"), name);
-    let view = || view().map(|view| &*view.new.columns);
-    table.or_else(view).unwrap_or_default()
-}
-
 impl Open {
     /// Adds a new table or index, whose name is in `source`.
     pub(super) fn make(
@@ -66,7 +58,7 @@ impl Open {
             e => ledger_error(e),
         });
         let catalog = Arc::new(catalog?);
-        needs.extend(self.needed_by_types(&catalog, columns_of(&catalog, &name)));
+        needs.extend(self.needed_by_types(&catalog, &name));
         if let (Source::Sequence(_), Some(numbers)) = (&source, &self.own.numbers) {
             let sequences = catalog.all_sequences();
             let made = sequences.map(|sequence| sequence.number).max();
@@ -123,7 +115,7 @@ impl Open {
             let others = others.filter(|t| !t.is_new && !pending.redefined.contains_key(&t.number));
             needed.extend(others.map(|other| (other.number, other.version)));
         }
-        needed.extend(self.needed_by_types(catalog, columns_of(catalog, &name)));
+        needed.extend(self.needed_by_types(catalog, &name));
         if let Some(view) = catalog.view(Some("public"), &name) {
             let others = view.new.reads.iter();
             for other in others.filter_map(|read| views::known(catalog, &read.table)) {

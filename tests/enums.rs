@@ -29,6 +29,7 @@ fn whoever_uses_an_old_type_has_to_try_again() {
         "CREATE TABLE t (id int PRIMARY KEY, s state[])",
         "CREATE TABLE t AS SELECT 'new'::state AS s",
         "CREATE VIEW t AS SELECT 'new'::state AS s FROM other",
+        "CREATE VIEW t AS SELECT 'new'::state::text AS s",
         "ALTER TABLE other ADD COLUMN s state",
     ];
     a.run("CREATE TABLE other (id int PRIMARY KEY)").unwrap();

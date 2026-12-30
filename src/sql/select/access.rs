@@ -379,9 +379,20 @@ pub(super) fn key_cells(table: &Table, filter: Option<&Expr>) -> usize {
         let choices = columns.iter().map_while(|i| known.choices[*i].as_ref());
         choices.fold(1, |keys: usize, c| keys.saturating_mul(c.len()))
     };
+    let together = rows_asked_for(filter);
     let of_indexes = table.indexes.iter().map(|i| keys(&i.columns));
     let most = of_indexes.fold(keys(&table.key), usize::max);
-    most.saturating_mul(table.columns.len())
+    most.max(together).saturating_mul(table.columns.len())
+}
+
+/// The most keys that [`Lookup::of`] can find in this filter.
+fn rows_asked_for(filter: Option<&Expr>) -> usize {
+    match filter {
+        Some(Expr::And(a, b)) => rows_asked_for(Some(a)).max(rows_asked_for(Some(b))),
+        Some(Expr::In(e, list)) if matches!(**e, Expr::Row(_)) => list.len(),
+        Some(Expr::InSet(e, set)) if matches!(**e, Expr::Row(_)) => set.values().len(),
+        _ => 0,
+    }
 }
 
 /// The keys of all rows that can match, each with a row that has only the values of its primary key. `None` if the filter

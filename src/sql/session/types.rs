@@ -161,23 +161,22 @@ impl Open {
         Ok(())
     }
 
-    /// What the commit has to find as it is now, so that these columns have the right types. Those that the transaction
-    /// makes are its own.
-    pub(super) fn needed_by_types(
-        &mut self,
-        catalog: &Catalog,
-        columns: &[Column],
-    ) -> Vec<KnownTable> {
+    /// What the commit has to find as it is now, so that the table or view with this name has the right types. Those that
+    /// the transaction makes are its own.
+    pub(super) fn needed_by_types(&mut self, catalog: &Catalog, name: &str) -> Vec<KnownTable> {
+        let types: Vec<_> = match (catalog.table(name), catalog.view(Some("public"), name)) {
+            (Some(table), _) => {
+                let columns = table.columns.iter().filter(|c| !c.is_dropped());
+                let types = columns.filter_map(|c| c.ty.enumeration());
+                types.filter_map(|ty| catalog.types.newest(ty)).collect()
+            }
+            // Which types its query names isn't known.
+            (None, Some(_)) => catalog.types.all().collect(),
+            (None, None) => Vec::new(),
+        };
         let mut needed = Vec::new();
         let pending = self.own.pending();
-        for ty in columns
-            .iter()
-            .filter(|c| !c.is_dropped())
-            .filter_map(|c| c.ty.enumeration())
-        {
-            let Some(made) = catalog.types.newest(ty) else {
-                continue;
-            };
+        for made in types {
             if let Some(place) = catalog.place_among_new(made.entry.0) {
                 let write = self.write_that_makes(place);
                 self.writes.must_be_new.insert(write);

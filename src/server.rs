@@ -688,8 +688,15 @@ impl ExtendedQueryHandler for Connection {
         let mut session = self.session(client.transaction_status()).await;
         let statement = &portal.statement.statement;
         let execute = async {
-            let types = session.newest_types(&statement.prepared.params);
-            match parameters(portal, &types) {
+            let known = &statement.prepared.params;
+            let mut params = parameters(portal, &session.newest_types(known));
+            // Another node can have added the label.
+            if let Err(e) = &params
+                && session.has_newer_types(known, e)
+            {
+                params = parameters(portal, &session.newest_types(known));
+            }
+            match params {
                 Ok(params) => session.execute(&statement.prepared, &params).await,
                 Err(e) => {
                     session.fail();

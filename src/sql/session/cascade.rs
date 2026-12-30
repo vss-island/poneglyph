@@ -169,8 +169,13 @@ impl Open {
     ) -> Result<(), SqlError> {
         let has_action = |r: &Reference| r.on_delete.changes_rows() || r.on_update.changes_rows();
         let catalog = self.own.catalog(db).clone();
-        let Target { table, to, .. } = &gone.target;
-        let referrers = || catalog.referrers(&table.name).filter(|(_, r)| r.to == *to);
+        let Target { of, table, to } = &gone.target;
+        // Several constraints can have the same columns. An action must only happen for one of them.
+        let is_about = |r: &Reference| {
+            let target = r.target(of);
+            r.to == *to && target.is_some_and(|target| target.number == table.number)
+        };
+        let referrers = || catalog.referrers(&table.name).filter(|(_, r)| is_about(r));
         if !referrers().any(|(_, r)| has_action(r)) {
             return Ok(());
         }

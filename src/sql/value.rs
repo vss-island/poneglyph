@@ -589,6 +589,18 @@ impl Value {
         Ok(match (self, to) {
             (Self::Null, _) => Self::Null,
             (value, _) if from == to => value,
+            (Self::Text(letter), Type::Int4) if from == Type::Letter => {
+                Self::Int(letter.bytes().next().unwrap_or(0).into())
+            }
+            (Self::Int(n), Type::Letter) => match u8::try_from(n) {
+                Ok(0) => Self::Text(String::new()),
+                Ok(n) if n.is_ascii() => Self::Text(char::from(n).into()),
+                _ if i8::try_from(n).is_ok() => {
+                    let what = "a \"char\" that isn't an ASCII character";
+                    return Err(SqlError::unsupported(what));
+                }
+                _ => return Err(out_of_range(to)),
+            },
             (Self::Int(n), Type::Numeric) => Self::Numeric(n.into()),
             (Self::Int(n), Type::Bool) if from == Type::Int4 => Self::Bool(n != 0),
             // Postgres only looks at the bits here.
@@ -667,6 +679,10 @@ impl Value {
     pub(crate) fn can_cast(from: Type, to: Type) -> bool {
         if let (Some(from), Type::Array(to)) = (from.element(), to) {
             return Self::can_cast(from, to.ty());
+        }
+        // This one is a number for Postgres.
+        if from == Type::Letter && !to.is_text() || to == Type::Letter && !from.is_text() {
+            return from == Type::Int4 || to == Type::Int4;
         }
         from == to
             || from.is_text()

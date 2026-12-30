@@ -65,6 +65,7 @@ pub(super) fn plan_create_table(
         let NewColumn {
             column,
             is_key,
+            key_name: _,
             is_unique,
             checks: of_column,
             references: referring,
@@ -282,6 +283,8 @@ pub(super) struct NewColumn<'a> {
     pub column: Column,
     /// Whether it is the whole primary key.
     pub is_key: bool,
+    /// The name that it has as a constraint.
+    pub key_name: Option<String>,
     /// The names of its `UNIQUE` constraints, if they have some.
     pub is_unique: Vec<Option<String>>,
     pub checks: Vec<Named<'a, ast::CheckConstraint>>,
@@ -312,6 +315,7 @@ pub(super) fn plan_column<'a>(
             missing: None,
         },
         is_key: false,
+        key_name: None,
         is_unique: Vec::new(),
         checks: Vec::new(),
         references: Vec::new(),
@@ -356,6 +360,8 @@ pub(super) fn plan_column<'a>(
             ColumnOption::PrimaryKey(key) => {
                 check_key(key)?;
                 new.is_key = true;
+                let name = option.name.as_ref().or(key.name.as_ref());
+                new.key_name = name.map(name_of);
             }
             ColumnOption::Check(check) => {
                 let name = option.name.as_ref().or(check.name.as_ref());
@@ -631,34 +637,41 @@ pub(super) fn plan_default(
         }
         Expr::Call(Function::UuidV7, _) => Default::UuidV7,
         Expr::Call(Function::UuidV4, _) => Default::UuidV4,
-        expr => {
-            match expr.constant() {
-                Some(value) => match column.check(value?)? {
-                    Value::Null => return Ok(None),
-                    value => Default::Constant(value),
-                },
-                None => {
-                    let looks_up = |e: &Expr| matches!(e, Expr::Catalog(f, ..) if *f != CatalogFunction::CurrentUser);
-                    if expr.has(looks_up)
-                        || !around.is_empty()
-                        || expr.has(|e| matches!(e, Expr::Param(_)))
-                    {
-                        return Err(SqlError::unsupported(format!("the default {e}")));
-                    }
-                    let sql = e.to_string();
-                    // What is stored knows only the column's own type.
-                    let own = Types::of([column]);
-                    let is_there =
-                        |ty: &Type| ty.enumeration().is_none_or(|ty| own.newest(ty).is_some());
-                    if expr.has(|e| matches!(e, Expr::Cast(_, from, to) if !is_there(from) || !is_there(to))) {
-                    return Err(SqlError::unsupported(format!("the default {e}"))
-                        .hint("It can only name the type of its column."));
+        expr => match expr.constant() {
+            Some(value) => match column.check(value?)? {
+                // It is another one once the type has more labels.
+                _ if binder.lists_labels => computed_default(e, expr, column)?,
+                Value::Null => return Ok(None),
+                value => Default::Constant(value),
+            },
+            None => {
+                let looks_up = |e: &Expr| matches!(e, Expr::Catalog(f, ..) if *f != CatalogFunction::CurrentUser);
+                if expr.has(looks_up)
+                    || !around.is_empty()
+                    || expr.has(|e| matches!(e, Expr::Param(_)))
+                {
+                    return Err(SqlError::unsupported(format!("the default {e}")));
                 }
-                    Default::Computed(sql, expr)
-                }
+                computed_default(e, expr, column)?
             }
-        }
+        },
     }))
+}
+
+fn computed_default(e: &Ast, expr: Expr, column: &Column) -> Result<Default, SqlError> {
+    // What is stored knows only the column's own type.
+    let own = Types::of([column]);
+    let mut params = Vec::new();
+    let mut around = Vec::new();
+    let mut binder = Binder::new(&mut params, &mut around, Scope::default(), None);
+    binder.types = &own;
+    let needs_others = |error: SqlError| match &*error.code {
+        code::NO_SETTING => SqlError::unsupported(format!("the default {e}"))
+            .hint("It can only name the type of its column."),
+        _ => error,
+    };
+    binder.bind(e).map_err(needs_others)?;
+    Ok(Default::Computed(e.to_string(), expr))
 }
 
 /// Reads a [`Default::Computed`] that is stored.
