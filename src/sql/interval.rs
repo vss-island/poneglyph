@@ -302,7 +302,7 @@ fn parse_words(text: &str, fields: Option<Fields>) -> Parsed<Interval> {
             // Years and months, such as 1-2.
             let years = number(&format!("{}{years}", &piece[..1]))?;
             let months = number(months)?;
-            if months.0 > 11 {
+            if !(0..=11).contains(&months.0) {
                 return Err(Problem::Range);
             }
             if years.1 != 0.0 || months.1 != 0.0 {
@@ -471,7 +471,7 @@ impl Interval {
     fn scaled(self, scale: impl Fn(f64) -> f64) -> Result<Self, SqlError> {
         const SECONDS_PER_DAY: f64 = 86_400.0;
         let whole = |n: f64| {
-            let fits = n >= f64::from(i32::MIN) && n <= f64::from(i32::MAX);
+            let fits = n >= f64::from(i32::MIN) && n < -f64::from(i32::MIN);
             fits.then_some(n as i32).ok_or_else(out_of_range)
         };
         let to_micros = |n: f64| (n * 1e6).round_ties_even() / 1e6;

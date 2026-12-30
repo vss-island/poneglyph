@@ -395,6 +395,14 @@ SELECT '768614336404564650.9 years'::interval
 query error (22007)
 SELECT '0:-1'::interval
 
+query error (22015)
+SELECT '1--5'::interval
+
+query ?
+SELECT interval '2147483647 months' * 1.0000000002328306, interval '2147483647 days' * 1.0000000002328306
+----
+"178956970 years 7 mons 15 days" "2147483647 days 12:00:00"
+
 # A month before or after these ends on the same day, but not in the order of the rows.
 query ?
 SELECT t, last_value(t) OVER w, max(t) OVER w, count(*) OVER w, count(*) OVER (ORDER BY t RANGE '1 month' PRECEDING) FROM (VALUES ('2026-01-30 23:00'::timestamp), ('2026-01-31'), ('2026-02-28 12:00'), ('2026-02-28 23:30'), ('2026-03-30 12:00'), ('2026-03-31 00:00')) v(t) WINDOW w AS (ORDER BY t RANGE BETWEEN CURRENT ROW AND '1 month' FOLLOWING) ORDER BY t
