@@ -1,0 +1,45 @@
+# How it works
+
+Each shard is an actor. It owns its rows and its own log, and handles one message at a time, so there are no
+locks. Messages that arrive while the disk is syncing are handled together with the next sync. If a
+transaction writes to more than one shard, they send each other messages, and each holds its part until one
+of them logs the decision. `src/shard.rs` describes that protocol.
+
+A read sees every transaction that was confirmed before the read was sent. A `SELECT` that looks at every
+shard sees all of them at the same instant, and leaves out what is written while it runs. The clocks of the shards
+don't have to agree for that, and `src/shard.rs` describes how it works.
+
+An `UPDATE` or `DELETE` first reads its rows, with the time at which each was written. The shards check
+at the commit that these are still the rows that are there. For a `SELECT` that has just begun, a shard
+keeps the rows that were replaced last in memory (`src/old_rows.rs`).
+
+The log is the truth, and each shard also has a store, which is a small log-structured merge tree.
+New rows collect in memory, go to disk as sorted files when there are enough, and are merged into bigger files
+bit by bit. Opening a database replays only the end of each log. `src/store/mod.rs` describes how that
+survives crashes.
+If a store is lost, it is made again from the log.
+
+A SQL connection keeps the writes of its transaction until `COMMIT` and then sends them all at once,
+so nobody waits for a client that is thinking. For a `SELECT`, each shard filters, sums and sorts its
+own rows, and the results are merged. If that takes long, the shard does it in short steps and goes on
+with other work in between, but the result is still as of one time. The tables of a join are put together
+on the node that got the query. If the conditions name the columns that decide the shard, only that shard is asked.
+
+| File | Contents |
+| --- | --- |
+| `src/connection.rs` | SQL for Rust programs |
+| `src/question.rs` | What can be asked of a shard, with the type of each answer |
+| `src/ledger.rs` | The shards of a node, and the files on disk |
+| `src/actor.rs` | Mailboxes and threads |
+| `src/cluster/` | The connections to other nodes, and the files that describe a cluster, described in [docs/network-format.md](network-format.md) |
+| `src/shard.rs`, `src/shard/` | One shard's rules and the cross-shard protocol, without threads or files |
+| `src/state.rs` | What a shard knows: undecided transactions in memory, the rest in its store |
+| `src/indexes.rs` | What is in an index. Each shard makes those of its own rows |
+| `src/backup.rs` | Backups and restoring them, described in [docs/backup-format.md](backup-format.md) |
+| `src/store/`, `src/entry.rs` | The store and what is in it, described in [docs/store-format.md](store-format.md) |
+| `src/log.rs`, `src/record.rs` | The log, described in [docs/log-format.md](log-format.md) |
+| `src/replica/` | One of several copies of a shard, which agree through Raft. `src/actor/copy.rs` runs it on a node |
+| `src/types.rs`, `src/numbers.rs` | What all of these share. A time, a position in the log or the number of a table is a type of its own, so that the compiler notices when they are mixed up |
+| `src/sql/` | SQL: `plan.rs`, `plan/` and `bind.rs` resolve names and types, `session.rs` runs statements |
+| `src/server.rs`, `src/main.rs` | The Postgres protocol and the server program |
+| `src/sim.rs`, `src/sim/` | Crash tests on a simulated disk, and on a bad network |

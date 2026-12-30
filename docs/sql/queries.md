@@ -1,0 +1,176 @@
+# Queries
+
+```sql
+CREATE TABLE accounts (id integer PRIMARY KEY, name text NOT NULL, country text);
+CREATE TABLE entries (
+    account integer REFERENCES accounts, id integer, amount bigint NOT NULL, PRIMARY KEY (account, id)
+);
+INSERT INTO accounts VALUES (1, 'Alice', 'JP'), (2, 'Bob', 'JP'), (3, 'Carol', 'IN');
+INSERT INTO entries VALUES (1, 1, 500), (1, 2, -120), (2, 3, 75), (1, 4, -30);
+```
+
+Every query sees one instant, on all shards and in all of its tables. Each shard filters, sums and sorts its own rows, and the
+node that got the query puts the results together. [Design your tables](../guides/design-tables.md) says how to make it read
+few rows.
+
+## Joins
+
+Joins can be inner, left, right, full or cross joins, with `ON`, `USING` or commas:
+
+```sql
+SELECT a.name, e.amount FROM accounts a LEFT JOIN entries e ON e.account = a.id ORDER BY a.id, e.id;
+```
+
+```text
+ name  | amount
+-------+--------
+ Alice |    500
+ Alice |   -120
+ Alice |    -30
+ Bob   |     75
+ Carol |
+```
+
+If a join asks for the first columns of a primary key or an index, only the rows with those values are read. So follow ids where
+you can: `orders JOIN payments ON payments.id = orders.payment WHERE orders.id = 7` reads two rows.
+
+A join keeps what it needs of its tables in memory. It is refused if that is more than 5 million rows from one table, if it has more
+rows than that, or if it would compare more than a billion pairs. It needs all nodes, even if its rows are on one.
+
+## Subqueries
+
+A subquery can be a value, or stand after `IN`, `NOT IN`, `EXISTS` or `FROM`, in every statement that reads or changes rows. It sees the
+same instant as the rest of the statement, and can use columns of the query around it:
+
+```sql
+SELECT name, (SELECT sum(amount) FROM entries WHERE account = accounts.id) AS balance
+FROM accounts
+WHERE country IN (SELECT country FROM accounts WHERE name = 'Alice')
+ORDER BY name;
+```
+
+```text
+ name  | balance
+-------+---------
+ Alice |     350
+ Bob   |      75
+```
+
+**How fast they are:**
+
+- A subquery that doesn't use columns of the query around it runs once, before that one.
+- Another one has one result for each different list of the values that it uses. For up to 3 of these, it runs for each. For more, it
+  reads its tables only once, and looks up up to 10,000 values by the primary key or an index. That needs memory for what it reads, or
+  only for the sums if all it does with the columns around it is to compare them by `=`.
+- It also runs for each of these lists if the primary key or an index finds the rows of each one faster by its order or by a condition
+  other than `=`, as for the last price before a day.
+- It still runs for each of these lists if there isn't enough memory for that, if it has another such subquery within it, or if a query in
+  its `FROM` or the `ON` of a join in it uses these columns. That can take long if it has to read many rows every time. After 5
+  minutes it fails, but it only looks at the clock between two runs.
+- `WHERE id IN (SELECT …)` looks up up to 10,000 values by the primary key or an index. With more, it reads every row.
+- In `SELECT * FROM (SELECT account, sum(amount) FROM entries GROUP BY account) AS totals WHERE account = 7`, only the entries of one
+  account are read. That works for columns that the inner query shows as they are, if it has no `LIMIT`.
+
+**What they can't do:**
+
+- One that uses columns of the query around it can't stand in `RETURNING`, in `ON CONFLICT`, or in the `ON` of an outer join, and an
+  aggregate function in it can't be about columns of the query around it alone. `(SELECT accounts.*)` can't name a table of the query
+  around it.
+- An expression with a subquery in `GROUP BY` has to be written in the same way in the rest of the query, also with the same names of
+  tables in front of columns.
+
+What a subquery of an `UPDATE` has read isn't checked again at the `COMMIT`, see [Insert, update and delete](changes.md#subqueries-in-changes).
+
+## WITH
+
+`WITH` gives names to queries:
+
+```sql
+WITH totals AS (SELECT account, sum(amount) AS total FROM entries GROUP BY account)
+SELECT name, total FROM totals JOIN accounts ON id = account WHERE total > 100;
+```
+
+```text
+ name  | total
+-------+-------
+ Alice |   350
+```
+
+- A query that is read once does the same as in `FROM`. One that is read more often, or has something random such as `uuidv7()`, runs once,
+  and its rows are kept in memory. With `MATERIALIZED` that is always so. `NOT MATERIALIZED` changes nothing.
+- A query that is kept, or that stands in `FROM`, runs as a whole. So a division by zero in one of its rows can also fail a statement that
+  wouldn't need that row, for example because of its `LIMIT`. Postgres may stop before that.
+- `WITH RECURSIVE` doesn't exist, and `INSERT`, `UPDATE` and `DELETE` can't stand in the parentheses.
+
+## DISTINCT
+
+```sql
+SELECT DISTINCT ON (account) account, id, amount FROM entries ORDER BY account, id DESC;
+```
+
+```text
+ account | id | amount
+---------+----+--------
+       1 |  4 |    -30
+       2 |  3 |     75
+```
+
+`SELECT DISTINCT` does the same as `GROUP BY` with all columns of the result, so the shards already leave out most of the equal rows. With
+`DISTINCT ON`, each shard only keeps the first row for each value.
+
+## Window functions
+
+They compute something for each row from others, such as a balance after every entry:
+
+```sql
+SELECT account, id, amount, sum(amount) OVER (PARTITION BY account ORDER BY id) AS balance
+FROM entries ORDER BY account, id;
+```
+
+```text
+ account | id | amount | balance
+---------+----+--------+---------
+       1 |  1 |    500 |     500
+       1 |  2 |   -120 |     380
+       1 |  4 |    -30 |     350
+       2 |  3 |     75 |      75
+```
+
+- All rows that the query reads come to the node that got it, and stay in memory while it sorts them and computes the functions. A `LIMIT`
+  doesn't change that. So for the last row of each account, `DISTINCT ON` is faster than `row_number()`.
+- In `SELECT * FROM (SELECT account, id, sum(amount) OVER (PARTITION BY account ORDER BY id) FROM entries) AS x WHERE account = 7`, only the
+  entries of one account are read. That works for columns that every function in the inner query has in its `PARTITION BY`, except for those
+  of type `numeric`.
+- Frames can be `ROWS`, `GROUPS` or `RANGE`. How far a `RANGE` goes can be given for numbers, but not for dates, because there is no
+  `interval`.
+- What the functions need is computed for every row, even where a function doesn't look at it. So `lag(amount, 1, 1 / (id - 1))` fails if there
+  is a row 1, although only the first row needs the third value.
+- `percent_rank`, `cume_dist`, `EXCLUDE` and `DISTINCT` in a function with `OVER` don't exist.
+
+## UNION, INTERSECT and EXCEPT
+
+Each also exists with `ALL`. All of their queries read at the same instant, but one after another.
+
+- `SELECT … UNION ALL SELECT … ORDER BY day DESC LIMIT 20` reads no more than 20 rows for each of the queries, if an index or the primary key
+  has that order. A condition on the result, such as on a `UNION` in `FROM`, goes into each query whose columns are shown as they are.
+- Otherwise, all rows of a query are kept in memory while they are put together with the others.
+- The types of the columns are matched for two queries at a time, from the left, as in Postgres. So
+  `SELECT NULL UNION SELECT NULL UNION SELECT 1` fails, because the first two make it a text.
+
+## FOR UPDATE
+
+`SELECT … FOR UPDATE` is for one table, without `GROUP BY`. It makes nobody wait. Instead, the `COMMIT` fails with the error 40001 if another
+transaction has changed or deleted a row that it returned. `FOR SHARE` does the same.
+[Transactions and retries](../guides/transactions.md#read-then-decide) says when you need it.
+
+## System tables
+
+`pg_class`, `pg_attribute`, `pg_constraint` and others show the tables like in Postgres, so `\d` and most other commands of `psql` for looking
+around work. `'entries'::regclass`, `to_regclass`, `format_type`, `pg_get_indexdef` and `pg_get_constraintdef` work too.
+
+- Tables that exist only for features that Poneglyph doesn't have, such as `pg_trigger`, are empty. `pg_proc` is empty too. Of
+  `information_schema`, there are only `tables` and `columns`.
+- The sizes of tables aren't known, so `\dt+` leaves them out. Names in system tables have the type `text`.
+- A `CHECK` can't look at the system tables.
+- With several nodes, a query such as `SELECT id::regclass FROM t` brings the columns that it needs to the node that got it, because the shards
+  can't look up names.

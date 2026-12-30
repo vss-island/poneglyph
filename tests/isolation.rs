@@ -1,5 +1,5 @@
 //! Runs small transactions at the same time, in every order that their statements can have, and
-//! compares each answer with a model of what the README guarantees.
+//! compares each answer with a model of what the documentation guarantees.
 //!
 //! `tests/model.rs` does random work with one client. Here every overlap of a few statements is tried,
 //! so a bug that needs one certain order can't hide.
@@ -555,8 +555,8 @@ fn three_random_transactions_in_random_orders() {
     });
 }
 
-/// What the README says about a `SELECT` before a change: it doesn't protect anything, and a condition
-/// in the `UPDATE` does.
+/// What `docs/guides/transactions.md` says about a `SELECT` before a change: it doesn't protect
+/// anything, and a condition in the `UPDATE` does.
 #[test]
 fn only_the_condition_of_a_change_holds_at_the_commit() {
     let mut setup = Setup::new(2, false, 2);

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Poneglyph">
+  <path transform="matrix(47 27.1 -47 27.1 64 6.5)" fill="#86b4d8" fill-rule="evenodd" d="M0 0H1V1H0ZM.22 .22H.78V.78H.22Z"/>
+  <path transform="matrix(47 27.1 -47 27.1 64 6.5)" fill="#e0452f" d="M.38 .38H.62V.62H.38Z"/>
+  <path transform="matrix(47 27.1 0 54.3 14.5 37)" fill="#4a82b2" fill-rule="evenodd" d="M0 0H1V1H0ZM.18 .16H.82V.62H.36V.84H.18ZM.36 .32H.64V.46H.36ZM.54 .7H.82V.84H.54Z"/>
+  <path transform="matrix(47 -27.1 0 54.3 66.5 64.1)" fill="#33608a" fill-rule="evenodd" d="M0 0H1V1H0ZM.18 .16H.52V.3H.18ZM.66 .16H.82V.3H.66ZM.18 .43H.34V.57H.18ZM.48 .43H.82V.57H.48ZM.18 .7H.82V.84H.18Z"/>
+</svg>
