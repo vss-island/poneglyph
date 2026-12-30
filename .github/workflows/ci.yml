@@ -27,6 +27,8 @@ jobs:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: tests
       - run: cargo test --locked
       - run: .github/start-postgres.sh
       - run: cargo test --locked --test postgres -- --ignored
