@@ -39,7 +39,7 @@ other queries.
 
 ## More than one transaction
 
-A transaction can write [768 KiB](../sql/limits.md). A larger `COPY` fails with the error `54000`, and no row stays. If it needn't be all or
+A transaction can write [24 MiB](../sql/limits.md). A larger `COPY` fails with the error `54000`, and no row stays. If it needn't be all or
 nothing, let it commit every now and then:
 
 ```sql

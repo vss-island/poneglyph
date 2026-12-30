@@ -6,7 +6,7 @@ come over.
 ## In short
 
 ```sh
-export PGOPTIONS="-c poneglyph.copy_in_parts=on"            # for tables with more than 768 KiB
+export PGOPTIONS="-c poneglyph.copy_in_parts=on"            # for tables with more than 24 MiB
 pg_dump --no-owner --no-privileges shop > shop.sql          # from Postgres
 psql -h 127.0.0.1 -v ON_ERROR_STOP=1 -f shop.sql            # into Poneglyph
 ```
@@ -18,7 +18,7 @@ Set `PGOPTIONS` only for the program that writes to Poneglyph, because Postgres 
 - **`--no-owner`:** without it, the users that own the tables have to exist. `CREATE USER shop` makes one. Nobody owns anything in
   Poneglyph, so `OWNER TO` only looks whether there is such a user.
 - **`--no-privileges`:** there is no `GRANT` yet.
-- **`copy_in_parts`:** a transaction can write [768 KiB](../sql/limits.md). With this setting, `COPY` commits every now and then, see
+- **`copy_in_parts`:** a transaction can write [24 MiB](../sql/limits.md). With this setting, `COPY` commits every now and then, see
   [Load and save many rows](load-data.md#more-than-one-transaction). For the same reason, `pg_restore` can't use `--single-transaction` for more than that.
 - **No `--jobs`:** transactions of `pg_restore` that change tables at the same time make each other fail.
 

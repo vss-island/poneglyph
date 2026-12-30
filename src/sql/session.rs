@@ -2099,8 +2099,8 @@ impl Session {
         let returns_quickly = returning.is_none_or(|r| !r.output.iter().any(Expr::can_take_long));
         let is_quick = quick.is_some() && sets_no_keys && returns_quickly && !open.has_savepoints();
         let change_them = || {
-            let (mut found, answers) = match quick {
-                Some(found) => (found?, Answers::default()),
+            let (mut found, answers, _memory) = match quick {
+                Some(found) => (found?, Answers::default(), None),
                 None => change::find(&self.db, change, params, now, open.before())?,
             };
             open.note_looks();
