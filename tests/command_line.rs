@@ -146,6 +146,10 @@ fn wrong_options_are_explained_and_make_nothing() {
             "with nothing else",
         ),
         (&["--cluster", "c", "--move-shard", "1"], "--to"),
+        (
+            &["--cluster", "c", "--move-shard", "1", "--from", "2"],
+            "--move-shard and --to",
+        ),
         (&["--cluster", "c", "--to", "1"], "--move-shard and"),
         (&["--cluster", "c", "--replace-node", "1"], "--with"),
         (

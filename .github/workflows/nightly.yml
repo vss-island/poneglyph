@@ -39,27 +39,36 @@ jobs:
       - run: cargo install --locked cargo-llvm-cov@0.9.4
       - run: cargo llvm-cov --locked --no-report
       - run: |
-          { echo '```'; cargo llvm-cov report; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          cargo llvm-cov report --fail-under-lines 93
+          # Some tests kill a server, which can leave a file that is cut off. The others still count.
+          report="cargo llvm-cov report --failure-mode all"
+          { echo '```'; $report; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          $report --fail-under-lines 93
 
   # Puts bugs into the code, and lists the ones that no test notices. Not every one of them needs a
-  # test: some change nothing that can be seen. Each night tries another 1 in 200.
+  # test: some change nothing that can be seen. Each night tries another 1 in 300.
   mutants:
     runs-on: ubuntu-latest
     timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        part: [0, 1, 2] # of the 1 in 200, because each bug needs a build and up to 6 minutes of tests
+        part: [0, 1, 2] # of the 1 in 300, because each bug needs a build and tests, 10 minutes together
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo install --locked cargo-mutants@27.1.0
+      # A bug can take away a limit, so that a test wants all the memory there is. Without this, the
+      # whole machine stops and its other bugs are never tried. With it, only that test ends.
       - run: |
+          group=/sys/fs/cgroup/mutants
+          sudo mkdir $group
+          echo 12G | sudo tee $group/memory.max
+          echo 0 | sudo tee $group/memory.swap.max
+          echo $$ | sudo tee $group/cgroup.procs
           status=0
           # Stops early enough to still show what it has found.
           timeout 160m cargo mutants --in-place --timeout 900 --sharding round-robin \
-            --shard "$(((3 * GITHUB_RUN_NUMBER + ${{ matrix.part }}) % 600))/600" || status=$?
+            --shard "$(((3 * GITHUB_RUN_NUMBER + ${{ matrix.part }}) % 900))/900" || status=$?
           { echo 'Not noticed:'; echo '```'; cat mutants.out/missed.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           # 2 is for bugs that were not noticed, 3 for tests that ran out of time, and 124 if all of it did.
           [ $status -eq 0 ] || [ $status -eq 2 ] || [ $status -eq 3 ] || [ $status -eq 124 ]
