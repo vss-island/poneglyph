@@ -1,0 +1,163 @@
+# Transactions and retries
+
+A transaction never holds a lock while your application thinks. It keeps its writes until `COMMIT`, and sends them all at once. If somebody
+else got in its way, the `COMMIT` says so, and you send the transaction again. This page is about doing that right.
+
+## The rule
+
+> Run each transaction in a loop. If any statement, including `COMMIT`, fails with **40001**, send `ROLLBACK` and run the whole
+> transaction again, with new reads.
+
+[Connect your application](../start/connect.md#python) has that loop in Python. A single statement without `BEGIN` doesn't need it.
+It tries again by itself, for up to 10 seconds.
+
+## What each error asks you to do
+
+| Code | What has happened | What to do |
+| --- | --- | --- |
+| `40001` | Another transaction has changed what yours was based on. Nothing was written. | Run it all again |
+| `23505` | A key or a `UNIQUE` value is taken. | If it is the id of your own request, that was already done. Otherwise tell the user |
+| `23514` | A `CHECK` would be broken, such as `balance >= 0`. | Tell the user that there is too little |
+| `23503` | A row that a `REFERENCES` asks for isn't there, or others still refer to the row that you delete. | Fix the order or the data |
+| `08007` | A node was lost during the `COMMIT`, and the outcome is unknown. | Look whether it was made, see below |
+| Lost connection | The same | The same |
+
+## Make requests safe to repeat
+
+After a lost connection you can't know whether the `COMMIT` arrived. So let the application choose an id for the request *before*
+it sends anything, and insert a row with that id in the same transaction:
+
+```sql
+CREATE TABLE payments (id uuid PRIMARY KEY, note text);
+CREATE TABLE accounts (id integer PRIMARY KEY, balance bigint NOT NULL CHECK (balance >= 0));
+INSERT INTO accounts VALUES (1, 1000), (2, 0);
+
+BEGIN;
+INSERT INTO payments VALUES ('0194d3c0-0000-7000-8000-000000000001', 'rent');
+UPDATE accounts SET balance = balance - 700 WHERE id = 1;
+UPDATE accounts SET balance = balance + 700 WHERE id = 2;
+COMMIT;
+```
+
+Sending it a second time changes nothing, because the `COMMIT` fails:
+
+```sql
+BEGIN;
+INSERT INTO payments VALUES ('0194d3c0-0000-7000-8000-000000000001', 'rent');
+UPDATE accounts SET balance = balance + 700 WHERE id = 2;
+COMMIT;
+```
+
+```text
+ERROR:  23505: duplicate key value violates the primary key of "payments" (id)=(0194d3c0-0000-7000-8000-000000000001)
+```
+
+An `UPDATE` alone has no such protection. It would do its work a second time.
+
+## Conflicts show up at the COMMIT
+
+An error that depends on other transactions comes from the `COMMIT`, not from the statement:
+
+- **A duplicate key** inside `BEGIN` is an error of the `COMMIT`. `ON CONFLICT DO NOTHING` counts its rows before it knows which
+  ones will be skipped.
+- **An `UPDATE` or `DELETE` runs twice.** First it tells you how many rows it has found. At the `COMMIT`, each of these rows is
+  changed again, as it is then. So others can change the same rows in between, and nobody waits. `ON CONFLICT DO UPDATE` does the
+  same, and also decides again whether to insert or to change the row.
+
+The `COMMIT` fails with 40001 if the second time isn't what you were told. That happens if somebody else has changed a row in
+between, and
+
+- the row doesn't match the `WHERE` any more, is gone, or can't be changed like this any more, for example because of a `CHECK`,
+- or your transaction has seen the new row, through `RETURNING` or by reading it after the change,
+- or it has changed the primary key of the row, or deleted the row and made a new one with that key,
+- or it has deleted a row, and another transaction has made one that may refer to it,
+- or it has very long or very many `UPDATE`s, with more than 64 KiB for one or 4 MiB of work for all.
+
+In Postgres the second transaction would have waited instead.
+
+## Read, then decide
+
+A `SELECT` in a transaction isn't checked again at the `COMMIT`. This is wrong, because somebody may spend the money in between:
+
+```sql,ignore
+BEGIN;
+SELECT balance FROM accounts WHERE id = 1;      -- 300, so the application thinks that this is fine
+UPDATE accounts SET balance = 0 WHERE id = 1;   -- and overwrites what has happened meanwhile
+COMMIT;
+```
+
+There are three ways to do it right. Take the first one that fits:
+
+1. **Let a `CHECK` decide.** `UPDATE accounts SET balance = balance - 300 WHERE id = 1` fails with 23514 if there is too
+   little. The `CHECK` holds at the `COMMIT` too.
+2. **Put the condition into the `UPDATE`,** if only some payments have it. Then look whether it has changed a row:
+
+   ```sql
+   UPDATE accounts SET balance = balance - 300 WHERE id = 1 AND balance >= 300 RETURNING balance;
+   ```
+
+   ```text
+    balance
+   ---------
+          0
+   ```
+
+   With many payments from one account at once, leave out `RETURNING` and look at the number of rows instead.
+3. **Read with `FOR UPDATE`,** if the decision depends on several rows, or is made in your application:
+
+   ```sql
+   BEGIN;
+   SELECT balance FROM accounts WHERE id = 1 FOR UPDATE;
+   UPDATE accounts SET balance = 250 WHERE id = 1;
+   COMMIT;
+   ```
+
+   Nobody waits for it, not even another `FOR UPDATE` for the same row. Instead, the `COMMIT` fails with 40001 if another transaction
+   has changed or deleted a row that it returned. It says nothing about rows that it didn't find, so new ones can appear.
+
+## Savepoints
+
+`SAVEPOINT` lets an application go back to a point in a transaction, also after an error:
+
+```sql
+BEGIN;
+INSERT INTO payments VALUES ('0194d3c0-0000-7000-8000-000000000002', 'water');
+SAVEPOINT before_power;
+INSERT INTO payments VALUES ('0194d3c0-0000-7000-8000-000000000001', 'power');
+```
+
+```text
+ERROR:  23505: duplicate key value violates the primary key of "payments" (id)=(0194d3c0-0000-7000-8000-000000000001)
+```
+
+```sql
+ROLLBACK TO before_power;
+COMMIT;
+SELECT note FROM payments ORDER BY note;
+```
+
+```text
+ note
+-------
+ rent
+ water
+```
+
+- While there is a savepoint, each `INSERT` and `UPDATE` looks at once whether a key or a `UNIQUE` value is taken, and whether the row
+  that a `REFERENCES` asks for is there. The `COMMIT` checks it again, because others can be faster.
+- Only the `COMMIT` can tell whether a row is missing that an `INSERT … ON CONFLICT DO NOTHING` from before the first savepoint may
+  have made.
+- That is one more read per statement. Each savepoint also makes a list of all rows that the transaction has written so far, and
+  together these can have about 70,000 to 100,000 rows. `RELEASE` those that aren't needed any more.
+- So a savepoint for each row gets slow in a long transaction: 1,000 rows take well under a second more, but 10,000 rows take about
+  half a minute. `COMMIT` now and then, or use `ON CONFLICT` instead.
+
+## What a transaction sees
+
+- **Each statement sees its own instant,** as with `READ COMMITTED` in Postgres, which is the only level. Ask in one statement what
+  has to fit together.
+- **A transaction sees its own changes.** But reading a table after `ON CONFLICT DO NOTHING` in the same transaction is an error,
+  unless the transaction has created that table.
+- **Several statements in one message are one transaction,** as in Postgres. But a `CREATE TABLE`, `CREATE INDEX`, `ALTER TABLE`,
+  `DROP TABLE` or `DROP INDEX` at the start takes effect at once, and stays if a later one fails. With `BEGIN` it doesn't. Statements
+  that a driver sends in a pipeline without `BEGIN` commit one by one.

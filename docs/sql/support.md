@@ -1,0 +1,67 @@
+# What is supported
+
+Poneglyph understands a large part of the SQL of Postgres 16. What it doesn't support is an error, and never ignored. Type
+into the box to search this page.
+
+<div class="filterable" data-label="Search features, such as jsonb or join">
+
+| Feature | Supported | Notes |
+| --- | --- | --- |
+| `CREATE TABLE`, `IF NOT EXISTS` | Yes | Every table needs a primary key. See [Design your tables](../guides/design-tables.md) |
+| `ALTER TABLE` | Mostly | Add, drop, rename and widen columns, and constraints. See [Change tables in use](../guides/change-tables.md) |
+| `DROP TABLE`, `DROP INDEX`, `CASCADE` | Yes | |
+| `CREATE INDEX` | Mostly | No `WHERE`, `INCLUDE`, `DESC` or expressions, and no `CREATE UNIQUE INDEX`. See [Indexes](indexes.md) |
+| `CREATE INDEX CONCURRENTLY` | No | Leave the word out. An index never keeps anybody from writing |
+| `CREATE TABLE … AS`, temporary tables | No | Create the table, then use `INSERT … SELECT` |
+| `PARTITION BY HASH` | Partly | Chooses the shard of a row. There are no `PARTITION OF` tables |
+| Views, materialized views | No | `WITH` gives a name to a query within one statement |
+| Triggers, functions, procedures, `DO` | No | |
+| Sequences, `serial`, `GENERATED … AS IDENTITY` | No | Use `uuid DEFAULT uuidv7()` |
+| Generated columns | No | |
+| Schemas other than `public` | No | |
+| `INSERT … VALUES`, `INSERT … SELECT`, `RETURNING` | Yes | `INSERT … DEFAULT VALUES` doesn't exist |
+| `ON CONFLICT DO NOTHING`, `DO UPDATE` | Yes | With columns, not with `ON CONSTRAINT` |
+| `UPDATE`, `DELETE`, `RETURNING` | Yes | |
+| `UPDATE … FROM`, `DELETE … USING` | No | Use a subquery |
+| `UPDATE … SET (a, b) = (…)` | No | Set each column by itself |
+| `MERGE` | No | Use `ON CONFLICT` |
+| `TRUNCATE` | No | Use `DELETE`, or drop the table and create it again |
+| `COPY` | No | Use `INSERT` with `unnest` or many `VALUES` |
+| `SELECT DISTINCT`, `DISTINCT ON` | Yes | |
+| `JOIN`: inner, left, right, full, cross | Yes | With `ON`, `USING` or commas |
+| `NATURAL JOIN`, joins in parentheses, `LATERAL` | No | Use `JOIN … USING`, or a subquery |
+| Subqueries: values, `IN`, `EXISTS`, `FROM` | Yes | Also with columns of the query around them. See [Queries](queries.md#subqueries) |
+| `WITH` | Yes | |
+| `WITH RECURSIVE`, `INSERT` or `UPDATE` within `WITH` | No | |
+| `UNION`, `INTERSECT`, `EXCEPT`, `ALL` | Yes | |
+| `GROUP BY`, `HAVING`, `FILTER` | Yes | |
+| `GROUPING SETS`, `ROLLUP`, `CUBE` | No | Use `UNION ALL` |
+| Window functions, `WINDOW` | Mostly | No `percent_rank`, `cume_dist`, `EXCLUDE` or `DISTINCT`. See [Queries](queries.md#window-functions) |
+| `ORDER BY`, `LIMIT`, `OFFSET` | Yes | |
+| `SELECT … FOR UPDATE`, `FOR SHARE` | Mostly | For one table. Nobody waits, but the `COMMIT` can fail. No `SKIP LOCKED` |
+| `VALUES` as a query | Yes | |
+| `PRIMARY KEY`, `NOT NULL`, `CHECK`, `DEFAULT` | Yes | |
+| `UNIQUE` | Mostly | No `NULLS NOT DISTINCT` or `DEFERRABLE` |
+| `REFERENCES`, `FOREIGN KEY` | Mostly | To a primary key. No `ON DELETE CASCADE`, `SET NULL` or `SET DEFAULT`. See [Constraints](constraints.md) |
+| `EXCLUDE` constraints | No | |
+| `BEGIN`, `COMMIT`, `ROLLBACK` | Yes | `READ COMMITTED` and `READ ONLY` |
+| `REPEATABLE READ`, `SERIALIZABLE` | No | Read with `FOR UPDATE` what has to stay the same |
+| `SAVEPOINT`, `ROLLBACK TO`, `RELEASE` | Yes | |
+| `LOCK TABLE`, advisory locks | No | Nothing in Poneglyph waits for a lock |
+| `BACKUP TO` | Yes | Not in Postgres. See [Backups](../run/backups.md) |
+| `boolean`, `smallint`, `integer`, `bigint`, `numeric` | Yes | See [Data types](types.md) |
+| `text`, `varchar`, `uuid`, `date`, `timestamptz` | Yes | |
+| `real`, `double precision` | No | Use `numeric`, which is exact |
+| `timestamp` without time zone, `time`, `interval` | No | Use `timestamptz`, and `date` with a number of days |
+| `json`, `jsonb`, `bytea`, `char`, enums, ranges | No | `text` holds JSON, but there are no functions to look into it |
+| Arrays | Partly | In queries and parameters, not as columns |
+| `LIKE`, `ILIKE`, `~`, `~*` | Yes | `SIMILAR TO` doesn't exist. See [Functions and operators](functions.md) |
+| `extract`, `date_trunc`, `to_char`, `substring`, `trim`, `round` | No | Do it in the application |
+| Prepared statements of the protocol | Yes | The statements `PREPARE` and `EXECUTE` don't exist |
+| Cursors, `LISTEN`, `NOTIFY` | No | |
+| `EXPLAIN`, `ANALYZE`, `VACUUM` | No | There is nothing to vacuum |
+| `\d`, `\dt` and the system tables | Mostly | See [Queries](queries.md#system-tables) |
+| Users, passwords, `GRANT` | No | Clients can only connect from the server's machine |
+| Time zones other than UTC | No | Give a time with its zone, such as `'2026-12-28 13:30:00+01'` |
+
+</div>

@@ -1,0 +1,52 @@
+# Limits
+
+## Sizes
+
+| What | At most |
+| --- | --- |
+| What a transaction writes | 768 KiB, which is several thousand rows |
+| Rows from the query of one `INSERT … SELECT` | 56,173 |
+| Rows of one table that a join keeps in memory, and rows in its result | 5 million |
+| Pairs of rows that a join compares | 1 billion |
+| Memory for all joins, subqueries and window functions of a node together | About 1 GiB |
+| Rows from `generate_series` | 10 million |
+| An array | 64 MiB |
+| A text made with `\|\|` | 16 MiB |
+| The texts of a row that a query computes | 256 MiB |
+| Time for a subquery that runs again and again | 5 minutes |
+| Copies of a shard | 5 |
+| Difference between the clocks of the machines | 10 seconds |
+
+The number of shards is fixed when a database is created.
+
+## Speed
+
+- **A search without a condition on the first columns of the primary key or an index looks at every row.** It takes turns with
+  transactions, and slows them down meanwhile. The whole result is built in memory.
+- **A transaction across shards needs two disk syncs,** one after another, before the caller gets its answer. Within a shard it needs one.
+- **Changes of the same row across shards take turns,** unless they [only add to it](../guides/design-tables.md#keep-busy-rows-cheap).
+
+## Disk and memory
+
+- An index of the stores is kept in memory. It grows by a few bytes for every row.
+- The logs are never shortened, so what was deleted from a table is still in them. Together with the stores, a database takes up
+  almost three times the size of its logs.
+- A backup is about as large as the logs, and isn't compressed.
+- Each shard needs up to about 20 open files. With very many shards, raise the limit of the process.
+
+## Security
+
+- There are no passwords, users or TLS for clients yet. So the server only accepts clients from its own machine, and everybody who can
+  connect can do everything.
+- The connections between nodes are encrypted, with a key that is in the cluster file.
+- Files on disk and backups aren't encrypted.
+
+## Several machines
+
+- A node can't be taken out of the cluster file, but all its shards can move away. Shards don't move by themselves, and a node that starts
+  again doesn't get back the shards that it led.
+- If copies on two machines have lost the same part of their logs, their shard waits, because that part may have been confirmed. It also
+  waits if a copy loses its vote file while only one other copy counts, for example because the third one was damaged just before. There is
+  no command yet to go on without it.
+
+[What is supported](support.md) lists the SQL that is missing.

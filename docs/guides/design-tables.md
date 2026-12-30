@@ -1,0 +1,117 @@
+# Design your tables
+
+Three choices decide how fast a table is: the order of its primary key, what decides the shard of a row, and its indexes.
+
+## Start with the primary key
+
+Every table needs one. Rows are kept in the order of the primary key, and those with the same first column are together on
+one shard. So put first what you search by, and then what you sort by:
+
+```sql
+CREATE TABLE entries (
+    account integer,
+    day date,
+    id integer,
+    amount bigint NOT NULL,
+    PRIMARY KEY (account, day, id)
+);
+INSERT INTO entries VALUES
+    (7, '2026-06-01', 1, 500), (7, '2026-06-20', 2, -120), (7, '2026-07-02', 3, 40), (8, '2026-06-03', 4, 75);
+```
+
+Both of these ask one shard. The first reads only the entries that it adds up, and the second reads one row:
+
+```sql
+SELECT sum(amount) FROM entries WHERE account = 7 AND day <= '2026-06-30';
+```
+
+```text
+ sum
+-----
+ 380
+```
+
+```sql
+SELECT day, amount FROM entries WHERE account = 7 ORDER BY day DESC, id DESC LIMIT 1;
+```
+
+```text
+    day     | amount
+------------+--------
+ 2026-07-02 |     40
+```
+
+What helps are conditions on the *first* columns of the key: `=` and `IN` on any number of them, and then `<`, `<=`, `>`, `>=` or
+`BETWEEN` on the next one. Any other search looks at every row of the table. For the table above:
+
+| Condition | What is read |
+| --- | --- |
+| `account = 7` | The rows of one account |
+| `account = 7 AND day > '2026-06-10'` | Part of the rows of one account |
+| `account IN (7, 8)` | The rows of two accounts |
+| `day = '2026-06-20'` | **Every row,** because `account` comes first |
+| `account = 7 AND id = 3` | All rows of one account, because `day` is in between |
+
+## Prefer UUIDv7 for ids
+
+`uuid PRIMARY KEY DEFAULT uuidv7()` is a good default. The ids are unique without asking anybody, spread evenly over the
+shards, and sort by the time when they were made.
+
+A transaction within one shard needs one disk sync, and one across shards needs two. If two rows are often changed together,
+such as accounts that trade with each other all the time, `uuidv7_beside(id)` makes the id of the second one so that it lands on the
+shard of the first.
+
+## Choose the shard yourself
+
+The first column of the primary key decides the shard. That is bad if it has few different values, such as a country, because all
+rows of one country would be on the same shard. Name other columns of the key instead:
+
+```sql
+CREATE TABLE customers (
+    country text,
+    id uuid DEFAULT uuidv7(),
+    name text NOT NULL,
+    PRIMARY KEY (country, id)
+) PARTITION BY HASH (country, id);
+```
+
+A search for one country then asks all shards, and still reads only the rows of that country. There are no `PARTITION OF`
+tables, because the shards already are the parts.
+
+## Add an index for other searches
+
+```sql
+CREATE INDEX ON entries (day);
+```
+
+It returns at once and never makes anybody wait. The shards fill the index beside their other work, and use it when it's done.
+[Indexes](../sql/indexes.md) has the details. Two things to know before you add many:
+
+- An index is on the same shard as its rows, so a search with it asks all shards.
+- **Don't index a balance.** Many transactions can add to one row at the same time, but not if the column that they change is in an
+  index.
+
+## Keep busy rows cheap
+
+Every ledger has a few accounts that take part in nearly every payment, such as the one for fees. Many transactions can add to
+such a row at once if their `UPDATE` looks like this:
+
+```sql,ignore
+UPDATE accounts SET balance = balance - 5, payments = payments + 1 WHERE id = $1 AND balance >= 5;
+```
+
+- Each column gets itself plus or minus a value that doesn't depend on other numbers in the row.
+- The conditions on numbers compare one column with such a value, by `=`, `<`, `<=`, `>`, `>=` or `BETWEEN`. For a
+  `numeric` without precision and scale, `<` and `>` don't count.
+- The same goes for each `CHECK` with a column that they change. `OR` with a condition on other columns is fine too, such as
+  `CHECK (may_be_negative OR balance >= 0)`.
+- A condition can have a second number that the transaction doesn't change, such as `held` in `balance - held >= 0`. Payments
+  then don't wait for each other, but take turns with what changes `held`. It must be a whole number or have a fixed scale.
+
+If there may not be enough for all of them, some wait until others are done. All other changes of a row across shards take turns. So
+**leave `updated_at = now()` out of the row of a busy account.** That one column makes it slow.
+
+## Check your design
+
+There is no `EXPLAIN` yet. Compare your conditions with the primary key and the indexes, which `\d entries` shows, and
+measure with a realistic number of rows. A search that has to look at every row gets slower with each row that you add.

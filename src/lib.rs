@@ -37,3 +37,8 @@ pub use sql::error::SqlError;
 pub use sql::value::{Type, Value};
 pub use types::{Error, Reject, ShardId};
 pub use uuid::Uuid;
+
+/// Runs the examples of the documentation as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../docs/rust.md")]
+mod documentation {}
