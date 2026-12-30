@@ -67,9 +67,16 @@ impl ReplyTo {
     }
 }
 
-/// A shard computes the conditions of queries, which takes stack space for each level of nesting.
-/// Only what is used takes memory. Debug builds need most of this.
-pub(crate) const STACK_SIZE: usize = 64 << 20;
+/// The stack space of every thread that handles statements. They take some for each level of nesting, and running out
+/// ends the whole process. Only what is used takes memory.
+///
+/// The most that was measured is 19 MiB in a release build, and 120 MiB without optimization, for `1 NOTNULL NOTNULL …`
+/// with 2,000 parts.
+pub(crate) const STACK_SIZE: usize = if cfg!(debug_assertions) {
+    256 << 20
+} else {
+    64 << 20
+};
 
 pub(crate) enum Mail {
     Input(Input<ReplyTo>),

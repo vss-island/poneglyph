@@ -901,6 +901,28 @@ async fn huge_expressions_do_not_stop_the_server() {
         " END".repeat(400)
     );
     let _ = client.simple_query(&cases).await;
+    // The deepest ones that are allowed, also for the shards, which compute the condition.
+    client
+        .batch_execute("CREATE TABLE deep (a int PRIMARY KEY); INSERT INTO deep VALUES (1)")
+        .await
+        .unwrap();
+    let around = |start: &str, end: &str, n| format!("{}a{}", start.repeat(n), end.repeat(n));
+    for deep in [
+        around("abs(", ")", 280),
+        around("(", ")::int", 280),
+        around("(SELECT a + ", ")", 95),
+        around("", "::int", 980),
+        around("", " + 0", 980),
+    ] {
+        for sql in [
+            format!("SELECT {deep} > 0 FROM deep"),
+            format!("SELECT true FROM deep WHERE {deep} > 0"),
+        ] {
+            assert_eq!(text(&client, &sql).await.unwrap(), "t", "{sql}");
+        }
+    }
+    let not_null = format!("SELECT a{} FROM deep", " NOTNULL".repeat(1_980));
+    assert_eq!(text(&client, &not_null).await.unwrap(), "t");
     // Each pair of parentheses is short enough, but not all of them together.
     let ones = "+1".repeat(900);
     let nested = (0..40).fold("1".to_string(), |inner, _| format!("({inner}){ones}"));
