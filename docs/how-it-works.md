@@ -5,6 +5,8 @@ changes them. Messages that arrive while the disk is syncing are handled togethe
 transaction writes to more than one shard, they send each other messages, and each holds its part until one
 of them logs the decision. `src/shard.rs` describes that protocol. If all of these shards are on one node and rest, the thread of the client
 does all of their steps itself, and syncs one [journal](log-format.md#the-journal) instead of each log (`src/together.rs`).
+If nothing is in the way, there is only one step: each shard logs its part as made, at the same time. While many
+transactions go across shards, one thread does that for several clients with one sync (`src/actor/combine.rs`).
 
 A `SELECT` doesn't need a message if all of its shards are on the same node and rest. Then the thread that runs it looks
 at them itself, at all of them at the same moment. Each shard has a lock for that, and holds it alone while it changes something.
@@ -41,6 +43,7 @@ on the node that got the query. If the conditions name the columns that decide t
 | `src/question.rs` | What can be asked of a shard, with the type of each answer |
 | `src/ledger.rs` | The shards of a node, and the files on disk |
 | `src/actor.rs` | Mailboxes, threads, and looks at a shard without a message |
+| `src/actor/combine.rs` | One commit for the transactions of several clients |
 | `src/cluster/` | The connections to other nodes, and the files that describe a cluster, described in [docs/network-format.md](network-format.md) |
 | `src/shard.rs`, `src/shard/` | One shard's rules and the cross-shard protocol, without threads or files |
 | `src/state.rs` | What a shard knows: undecided transactions in memory, the rest in its store |

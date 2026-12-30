@@ -3,13 +3,15 @@
 use super::*;
 
 /// A transaction on its way to a decision.
-pub(super) struct Pending<T> {
-    pub(super) reply_to: T,
+pub(crate) struct Pending<T> {
+    pub(crate) reply_to: T,
     /// The writes that are still to be made.
     pub(super) writes: Part,
     pub(super) steps: Steps,
     pub(super) unreferenced: Unreferenced,
     pub(super) versions: Versions,
+    /// It must get a later time than this.
+    pub(super) after: Time,
     pub(super) duplicates: Vec<Duplicate>,
     /// Writes that appear twice in the transaction, with the index of the first one.
     repeated: Vec<(usize, usize)>,
@@ -53,7 +55,7 @@ pub(crate) fn is_too_large(transaction: &Transaction) -> bool {
 }
 
 impl<T> Pending<T> {
-    pub(super) fn new(reply_to: T, transaction: Transaction) -> Result<Self, (T, Reject)> {
+    pub(crate) fn new(reply_to: T, transaction: Transaction) -> Result<Self, (T, Reject)> {
         let mut writes = Vec::new();
         let mut repeated = Vec::new();
         let mut first = HashMap::<Key, usize>::new();
@@ -105,13 +107,14 @@ impl<T> Pending<T> {
             steps: transaction.steps,
             unreferenced: transaction.unreferenced,
             versions: transaction.versions,
+            after: transaction.after,
             votes: Votes::default(),
             sent_back: 0,
         })
     }
 
     /// The writes that each shard has a part in.
-    pub(super) fn parts(&self, shard_count: ShardCount) -> BTreeMap<ShardId, Part> {
+    pub(crate) fn parts(&self, shard_count: ShardCount) -> BTreeMap<ShardId, Part> {
         let mut parts = BTreeMap::<ShardId, Part>::new();
         for (index, write) in &self.writes {
             let part = parts.entry(write.key().shard(shard_count)).or_default();
@@ -135,7 +138,7 @@ impl<T> Pending<T> {
         Ok(())
     }
 
-    pub(super) fn receipt(&self, committed_at: Option<Time>) -> CommitReceipt {
+    pub(crate) fn receipt(&self, committed_at: Option<Time>) -> CommitReceipt {
         let mut duplicates = self.duplicates.clone();
         let latest = duplicates.iter().map(|d| d.posted_at).max();
         let posted_at = committed_at.or(latest).unwrap_or(Time::ZERO);

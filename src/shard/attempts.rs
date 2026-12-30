@@ -396,3 +396,39 @@ impl<S: Storage, T> Shard<S, T> {
         Ok(())
     }
 }
+
+impl<S: Storage, T> Direct<T> for Shard<S, T> {
+    fn clock(&self) -> Time {
+        self.clock.get()
+    }
+
+    fn check(
+        &mut self,
+        now: Time,
+        part: &[(usize, Write)],
+        pending: &Pending<T>,
+    ) -> Result<Option<Vec<LoggedWrite>>, StorageError> {
+        self.clock.raise(now.max(pending.after));
+        let (steps, versions) = (&pending.steps, &pending.versions);
+        let checked = (self.state).check(part, steps, &pending.unreferenced, versions)?;
+        Ok(match checked {
+            Ok((checked, writes)) if checked.duplicates.is_empty() => Some(writes),
+            _ => None,
+        })
+    }
+
+    fn make(&mut self, at: Time, writes: Vec<LoggedWrite>) -> Result<(), StorageError> {
+        self.clock.raise(Time::new(at.get() - 1));
+        let (_, made_at) = self.write(Record::Applied { writes })?;
+        assert_eq!(made_at, at, "the shard has seen that time already");
+        Ok(())
+    }
+
+    fn start(&mut self, pending: Pending<T>) -> Result<(), StorageError> {
+        Shard::start(self, pending)
+    }
+
+    fn answer(&mut self, to: T, result: CommitResult) {
+        self.reply(to, result);
+    }
+}

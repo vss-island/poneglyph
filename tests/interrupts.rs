@@ -169,6 +169,57 @@ async fn what_has_several_steps_is_undone() {
     assert!(ends.contains(&false), "it was too fast");
 }
 
+/// The time of a statement can be over while another client's thread commits its transaction. What the client hears is still
+/// what has happened, and nobody else's statement ends because of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_answer_to_a_commit_is_true_when_the_time_runs_out() {
+    const COUNT: i32 = 400;
+    let (server, client) = start().await;
+    let table = "CREATE TABLE halves (client int, n int, half int, PRIMARY KEY (half, client, n))";
+    client.batch_execute(table).await.unwrap();
+    let clients = (0..12).map(|number| {
+        let server = &server;
+        async move {
+            let client = server.connect().await;
+            let is_limited = number % 3 > 0;
+            if is_limited {
+                let set = "SET statement_timeout = 1";
+                client.batch_execute(set).await.unwrap();
+            }
+            let mut made = Vec::new();
+            for n in 0..COUNT {
+                let insert = format!(
+                    "INSERT INTO halves SELECT {number}, {n}, half FROM generate_series(1, 4) half"
+                );
+                // Some take a while before they commit, so the time ends at all kinds of moments.
+                let sleep = f64::from(n % 10) / 10_000.0;
+                let sql = match n % 2 {
+                    0 => insert,
+                    _ => format!("{insert} WHERE pg_sleep({sleep}) IS NOT NULL"),
+                };
+                match client.batch_execute(&sql).await {
+                    Ok(()) => made.push(n),
+                    Err(e) => assert!(is_limited && state(&e) == "57014", "{number}: {e:?}"),
+                }
+            }
+            made
+        }
+    });
+    let made = futures::future::join_all(clients).await;
+    for (number, made) in made.iter().enumerate() {
+        let sql =
+            format!("SELECT n, count(*) FROM halves WHERE client = {number} GROUP BY n ORDER BY n");
+        let (rows, _) = simple(&client, &sql).await.unwrap();
+        let there: Vec<_> = rows.iter().map(|row| (&row[0][..], &row[1][..])).collect();
+        let made: Vec<_> = made.iter().map(i32::to_string).collect();
+        let made: Vec<_> = made.iter().map(|n| (&n[..], "4")).collect();
+        assert_eq!(there, made, "client {number}");
+    }
+    let limited = made.iter().skip(1).step_by(3).map(Vec::len);
+    let limited: usize = limited.sum();
+    assert!(limited > 0 && limited < 4 * COUNT as usize, "{limited}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_connection_can_be_ended() {
     let (server, client) = start().await;
