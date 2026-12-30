@@ -463,7 +463,7 @@ impl Sums<'_> {
     }
 
     fn eval(&self, e: &Expr) -> Option<Value> {
-        e.eval(&|index| self.row[index].clone()).ok()
+        e.eval(&|index: usize| self.row[index].clone()).ok()
     }
 
     fn finish(self) -> Option<Vec<Addition>> {

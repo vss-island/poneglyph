@@ -183,7 +183,7 @@ fn group(
     };
     let mut part = Part::new(&select, None, Some(db.join_memory.reserve(0)?));
     for row in rows {
-        part.add(&|i| row[i].clone())?;
+        part.add(&|i: usize| row[i].clone())?;
     }
     let (rows, memory) = merge_counted(&select, vec![part.finish()], None, None)?;
     Ok((rows, memory.expect("the part had some")))
@@ -356,7 +356,7 @@ impl<'a> Run<'a> {
         let mut new = Vec::new();
         for row in rows {
             let args = dependent.query.args.iter();
-            let args = args.map(|e| e.eval(&|i| row[i].clone()));
+            let args = args.map(|e| e.eval(&|i: usize| row[i].clone()));
             let args = args.collect::<Result<Values, _>>()?;
             let next = dependent.results.len() + new.len();
             if dependent.is_random {
@@ -576,7 +576,7 @@ fn run_on(
         bounds.need_at_most(kind.most());
         let mut part = Part::new(&select, bounds.needed(), Some(db.join_memory.reserve(0)?));
         for row in rows {
-            if part.add(&|i| row[i].clone())?.is_full() {
+            if part.add(&|i: usize| row[i].clone())?.is_full() {
                 break;
             }
         }
