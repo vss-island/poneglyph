@@ -307,7 +307,7 @@ impl Open {
             }
             there.extend(entries.iter().chain(key).cloned());
             self.insert_new(table, row, on)?;
-            inserted.push(row.values.clone());
+            inserted.push(row.values.to_vec());
         }
         Ok(inserted)
     }
@@ -336,7 +336,7 @@ impl Open {
             }
             return self.insert_missing(table, row, None);
         }
-        let source = Source::Row(table.clone(), row.values.as_slice().into());
+        let source = Source::Row(table.clone(), row.values.clone());
         self.insert_row(row.key.clone(), row.stored.clone(), source)
     }
 

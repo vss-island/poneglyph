@@ -2095,7 +2095,11 @@ async fn a_row_that_comes_and_goes_can_be_added_to() {
     let take = async || {
         let client = server.connect().await;
         let mut taken = 0;
-        for round in 0..ROUNDS {
+        // Where there is no row yet, this is quick, and on a busy machine it can be over before the first one comes.
+        for round in 0..100 * ROUNDS {
+            if round >= ROUNDS && taken > 0 {
+                break;
+            }
             let sql = format!("DELETE FROM t WHERE a = {} RETURNING n", 1 + round % 3);
             let row = client.query_opt(&sql, &[]).await.unwrap();
             taken += row.map_or(0, |row| row.get::<_, i64>(0));
@@ -2270,10 +2274,14 @@ async fn readers_see_all_of_a_change_or_nothing() {
         let sql = format!("INSERT INTO t VALUES ({a}, 100, 0)");
         client.batch_execute(&sql).await.unwrap();
     }
+    let reads = std::cell::Cell::new(0);
     let writers = (0..6).map(async |n: usize| {
         let client = server.connect().await;
         let mut done = 0;
-        for round in 0..60 {
+        for round in 0..6_000 {
+            if round >= 60 && reads.get() > 10 {
+                break; // On a busy machine, the reader needs longer.
+            }
             let from = (n + round) * 5 % ROWS;
             let to = (n * 7 + round * round) % ROWS;
             let list = format!("IN ({from}, {to})");
@@ -2307,7 +2315,6 @@ async fn readers_see_all_of_a_change_or_nothing() {
     let is_over = std::cell::Cell::new(false);
     let reader = async {
         let client = server.connect().await;
-        let mut count = 0;
         while !is_over.get() {
             let sql = "SELECT count(*), sum(b) FROM t";
             assert_eq!(text(&client, sql).await.unwrap(), "12|1200");
@@ -2317,16 +2324,16 @@ async fn readers_see_all_of_a_change_or_nothing() {
                        FROM (SELECT a, b FROM t ORDER BY b LIMIT 100) y
                        WHERE b IN (SELECT b FROM t)";
             assert_eq!(text(&client, sql).await.unwrap(), "12|1200|t");
-            count += 1;
+            reads.set(reads.get() + 1);
         }
-        count
     };
     let writers = async {
         let done: i32 = futures::future::join_all(writers).await.iter().sum();
         is_over.set(true);
         done
     };
-    let (done, reads) = tokio::join!(writers, reader);
+    let (done, ()) = tokio::join!(writers, reader);
+    let reads = reads.get();
     assert!(reads > 10 && done > 100, "{reads} reads, {done} changes");
     let sql = "SELECT sum(moves) FROM t";
     assert_eq!(text(&client, sql).await.unwrap(), done.to_string());

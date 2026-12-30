@@ -11,12 +11,13 @@ use crate::shard::MAX_TRANSACTION;
 use crate::types::{Reject, RowKey};
 use std::sync::Arc;
 
+#[derive(Clone)]
 pub(crate) struct NewRow {
     pub key: RowKey,
     /// The row as it is stored.
     pub stored: Arc<[u8]>,
     /// The values of all columns.
-    pub values: Vec<Value>,
+    pub values: Arc<[Value]>,
 }
 
 /// `found` has the rows of the query of `INSERT … SELECT`. What is kept of the new rows counts in `memory`, unless all
@@ -48,7 +49,7 @@ pub(crate) fn rows(
         let row = NewRow {
             key: table.row_key(&values),
             stored: encode_row(&values),
-            values,
+            values: values.into(),
         };
         // A query can find far more than there is memory for.
         let stored = row.key.key.len() + row.stored.len();
