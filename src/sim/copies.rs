@@ -1106,8 +1106,9 @@ fn a_copy_only_goes_if_the_new_one_counts() {
 /// Two of three copies confirm a frame. Then one of these loses it, and the other one is gone.
 #[test]
 fn a_copy_that_has_lost_a_frame_elects_only_those_who_have_it() {
-    for damage in ["cut", "torn", "in the middle", "also the end file"] {
-        let mut m = Machines::new(3, 1, 1 << 20);
+    let damages = ["cut", "torn", "in the middle", "also the end file"];
+    for (seed, damage) in (0..20).flat_map(|seed| damages.map(|damage| (seed, damage))) {
+        let mut m = Machines::new(seed, 1, 1 << 20);
         // Everything before this frame gets damaged, too.
         m.ask_for(Change::Join(4), |p| matches!(p, Progress::Done));
         let leader = m.elect(0, &[0, 1, 2], None);
@@ -1121,6 +1122,9 @@ fn a_copy_that_has_lost_a_frame_elects_only_those_who_have_it() {
             m.elect(0, &[leader, damaged], None);
         }
         let count = m.groups[0].confirmed.len() as u64;
+        // Otherwise a power loss could take it back, and then nobody can know what is missing.
+        let end = &m.groups[0].copies[damaged].votes.files()["shard-00000.end"];
+        end.clone().sync().unwrap();
         for i in [leader, damaged] {
             m.crash(0, i);
         }
@@ -1153,7 +1157,9 @@ fn a_copy_that_has_lost_a_frame_elects_only_those_who_have_it() {
         // With the one that has it, they go on. Without the file, this copy may think that there were more frames.
         if damage != "also the end file" {
             let new = m.elect(0, &[leader, damaged], None);
-            assert_eq!(new, leader);
+            let replica = m.groups[0].copies[damaged].replica.as_ref();
+            // Once it has the frame again, it can win too.
+            assert!(new == leader || replica.is_some_and(|r| !r.has_lost()));
         }
         m.settle();
     }
@@ -1312,7 +1318,7 @@ fn a_joining_copy_gets_only_what_is_confirmed() {
     assert_eq!(frames(&m, leader), (before + 1, before));
     assert_eq!(frames(&m, 3), (before, before));
     // Once the others have them, it gets them right away.
-    for _ in 0..10 {
+    for _ in 0..30 {
         for i in 0..4 {
             m.step(0, i);
         }
