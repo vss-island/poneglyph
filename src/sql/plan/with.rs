@@ -9,6 +9,7 @@ use std::sync::Arc;
 use sqlparser::ast::{self, CteAsMaterialized};
 
 use super::recursive::{Step, plan_recursive};
+use super::view::Views;
 use super::{Derived, Select, plan_subquery};
 use crate::sql::bind::{Around, name_of, split_name};
 use crate::sql::catalog::{Catalog, Column, Relation};
@@ -61,6 +62,7 @@ pub(crate) struct Tables<'a> {
     pub catalog: &'a Catalog,
     /// From `WITH`. The last one with a name counts.
     with: Vec<(String, Relation)>,
+    pub(super) views: Views<'a>,
 }
 
 impl<'a> Tables<'a> {
@@ -68,6 +70,7 @@ impl<'a> Tables<'a> {
         Self {
             catalog,
             with: Vec::new(),
+            views: Views::default(),
         }
     }
 
@@ -86,7 +89,7 @@ impl<'a> Tables<'a> {
                 Err(SqlError::new(code::UNSUPPORTED, message))
             }
             Some((_, relation)) => Ok(relation.clone()),
-            None => self.catalog.find(schema, name),
+            None => self.find_lasting(schema, name),
         }
     }
 }

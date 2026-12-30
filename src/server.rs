@@ -42,9 +42,11 @@ use crate::sql::error::{SqlError, code};
 use crate::sql::session::{Outcome, Prepared, Session, Status};
 use crate::sql::value::{Type, Value};
 use crate::sql::{Database, SERVER_VERSION};
+use connection::{Waiting, serve_client};
 use sign_in::{Access, SignIn, too_early};
 pub use sign_in::{ServeOptions, Tls};
 
+mod connection;
 mod sign_in;
 
 /// Answers Postgres clients until the process ends. Returns only if it can't start.
@@ -79,9 +81,10 @@ pub fn serve_with(
         .build()?;
     let accept = async {
         let listener = tokio::net::TcpListener::from_std(listener)?;
+        let waiting = Arc::new(Waiting::default());
         loop {
-            let socket = match listener.accept().await {
-                Ok((socket, _)) => socket,
+            let (socket, address) = match listener.accept().await {
+                Ok(accepted) => accepted,
                 Err(e) => {
                     // Such as too many open files. Others may close theirs in a moment.
                     eprintln!("can't accept a connection: {e}");
@@ -93,11 +96,8 @@ pub fn serve_with(
             let tls = tls.map(|tls| tls.acceptor.clone());
             let connection = Arc::new(Connection::new(&database, &access));
             // An error here means that the client went away.
-            tokio::spawn(pgwire::tokio::process_socket(
-                socket,
-                tls,
-                Handlers(connection),
-            ));
+            let place = waiting.enter(address);
+            tokio::spawn(serve_client(socket, tls, Handlers(connection), place));
         }
     };
     runtime.block_on(async {

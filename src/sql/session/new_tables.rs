@@ -43,9 +43,10 @@ impl Open {
         needs: Vec<KnownTable>,
     ) -> Result<(), SqlError> {
         let name: Arc<str> = match &source {
-            Source::Table(name) | Source::Index(name) | Source::Sequence(name) => {
-                name.as_str().into()
-            }
+            Source::Table(name)
+            | Source::Index(name)
+            | Source::Sequence(name)
+            | Source::View(name) => name.as_str().into(),
             Source::User(name) => user::entry_name(name),
             _ => unreachable!("nothing else is made"),
         };
@@ -94,6 +95,7 @@ impl Open {
             _ if definition.is_empty() => Source::Tables,
             Source::Table(_) => Source::Table(name.to_string()),
             Source::Sequence(_) => Source::Sequence(name.to_string()),
+            Source::View(_) => Source::View(name.to_string()),
             Source::User(_) => Source::User(user::name_in(&name).into()),
             _ => Source::Index(name.to_string()),
         };
@@ -104,6 +106,15 @@ impl Open {
             // If the transaction changes one, the commit fails anyway if somebody else has changed any table.
             let others = others.filter(|t| !t.is_new && !pending.redefined.contains_key(&t.number));
             needed.extend(others.map(|other| (other.number, other.version)));
+        }
+        if let Some(view) = catalog.view(Some("public"), &name) {
+            let others = view.new.reads.iter();
+            let others = others.filter_map(|read| views::known(catalog, &read.table));
+            let is_lasting = |number| {
+                catalog.place_among_new(number).is_none()
+                    && !pending.redefined.contains_key(&number)
+            };
+            needed.extend(others.filter(|(number, _)| is_lasting(*number)));
         }
         let Write::CreateTable {
             name: old_name,

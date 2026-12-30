@@ -12,11 +12,12 @@ use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 
 use super::error::{SqlError, code};
-use super::expr::{check_text_len, divide};
+use super::expr::{check_text_len, divide, multiply};
 use super::float::Double;
-use super::format::{Number, format_number, format_time};
+use super::format::{Number, date_from, format_number, format_time, moment_from, number_from};
 use super::interval::{self, Interval};
 use super::json::Json;
+use super::logarithm::{self, BAD_LOGARITHM};
 use super::pattern;
 use super::value::{MAX_SCALE, MICROS_PER_DAY, Type, Value, check_numeric, date, out_of_range};
 
@@ -30,9 +31,14 @@ pub(crate) enum Pure {
     Sign,
     Sqrt,
     Power,
+    /// `<<`, by the type of the number.
+    ShiftLeft(Type),
+    ShiftRight(Type),
     Exp,
     Ln,
     Log,
+    /// With a base.
+    LogOf,
     Pi,
     // Of texts
     Substring,
@@ -61,6 +67,10 @@ pub(crate) enum Pure {
     Format,
     /// The same for a bigint.
     FormatLong,
+    /// `to_number`, `to_date` and `to_timestamp` with a pattern.
+    ReadNumber,
+    ReadDate,
+    ReadMoment,
     // With regular expressions
     RegexReplace,
     /// `regexp_match`: the groups of the first match.
@@ -173,6 +183,7 @@ pub(super) const SIGNATURES: &[Signature] = {
         ("log", &[Numeric], Numeric, Log),
         ("log10", &[Double], Double, Log),
         ("log10", &[Numeric], Numeric, Log),
+        ("log", &[Numeric, Numeric], Numeric, LogOf),
         ("pi", &[], Double, Pi),
         ("substr", &[Text, Int4], Text, Substring),
         ("substr", &[Text, Int4, Int4], Text, Substring),
@@ -216,6 +227,9 @@ pub(super) const SIGNATURES: &[Signature] = {
         ("to_char", &[Date, Text], Text, Format),
         ("to_char", &[Time, Text], Text, Format),
         ("to_char", &[Interval, Text], Text, Format),
+        ("to_number", &[Text, Text], Numeric, ReadNumber),
+        ("to_date", &[Text, Text], Date, ReadDate),
+        ("to_timestamp", &[Text, Text], Timestamptz, ReadMoment),
         // Texts come before numbers here, because Postgres takes a text such as 'g' for one.
         ("regexp_replace", &[Text, Text, Text], Text, RegexReplace),
         ("regexp_replace", &[Text, Text, Text, Text], Text, RegexReplace),
@@ -282,13 +296,19 @@ pub(super) const SIGNATURES: &[Signature] = {
     ]
 };
 
-/// The operators for moments, lengths of time and JSON.
+/// The operators for bits, moments, lengths of time and JSON.
 #[rustfmt::skip]
 pub(super) const OPERATORS: &[Signature] = {
     use Pure::*;
     const TEXTS: Type = Type::TEXTS;
-    use Type::{Bool, Date, Double, Int4, Interval, Json, Jsonb, Text, Time, Timestamp, Timestamptz};
+    use Type::{Bool, Date, Double, Int2, Int4, Int8, Interval, Json, Jsonb, Text, Time, Timestamp, Timestamptz};
     &[
+        ("<<", &[Int2, Int4], Int2, ShiftLeft(Int2)),
+        ("<<", &[Int4, Int4], Int4, ShiftLeft(Int4)),
+        ("<<", &[Int8, Int4], Int8, ShiftLeft(Int8)),
+        (">>", &[Int2, Int4], Int2, ShiftRight(Int2)),
+        (">>", &[Int4, Int4], Int4, ShiftRight(Int4)),
+        (">>", &[Int8, Int4], Int8, ShiftRight(Int8)),
         ("->", &[Json, Text], Json, JsonGet),
         ("->", &[Json, Int4], Json, JsonGet),
         ("->>", &[Json, Text], Text, JsonGetText),
@@ -357,6 +377,16 @@ impl Pure {
         let text = |text: String| Ok(Text(text));
         match (self, args) {
             (Self::Pi, _) => Ok(Value::Double(Double(std::f64::consts::PI))),
+            // Like in Postgres, only the last bits of the distance count.
+            (Self::ShiftLeft(ty), [Int(n), Int(by)]) => Ok(Int(match ty {
+                Type::Int8 => n.wrapping_shl(*by as u32),
+                Type::Int4 => (*n as i32).wrapping_shl(*by as u32).into(),
+                _ => ((*n as i32).wrapping_shl(*by as u32) as i16).into(),
+            })),
+            (Self::ShiftRight(ty), [Int(n), Int(by)]) => Ok(Int(match ty {
+                Type::Int8 => n.wrapping_shr(*by as u32),
+                _ => (*n as i32).wrapping_shr(*by as u32).into(),
+            })),
             (Self::MakeDate, [Int(year), Int(month), Int(day)]) => {
                 let part = |n: &i64| u32::try_from(*n).ok();
                 let day = part(month).zip(part(day)).and_then(|(month, day)| {
@@ -413,6 +443,16 @@ impl Pure {
                 format_number(number, pattern)
             }
             (Self::FormatLong, [Int(n), Text(pattern)]) => format_number(Number::Int8(*n), pattern),
+            (Self::ReadNumber, [Text(text), Text(pattern)]) => match number_from(text, pattern)? {
+                // `V` in the pattern
+                (Value::Numeric(n), Some(exponent)) => {
+                    let factor = power(&10.into(), &exponent.into())?;
+                    check_numeric(multiply(n, factor)).map(Value::Numeric)
+                }
+                (number, _) => Ok(number),
+            },
+            (Self::ReadDate, [Text(text), Text(pattern)]) => date_from(text, pattern),
+            (Self::ReadMoment, [Text(text), Text(pattern)]) => moment_from(text, pattern),
             (
                 Self::RegexReplace
                 | Self::RegexMatch
@@ -787,19 +827,18 @@ impl Pure {
             }
             (Self::Sqrt, _) => square_root(n),
             (Self::Power, [Value::Numeric(exponent)]) => power(n, exponent)?,
-            _ => {
-                let name = format!("{self:?}").to_lowercase();
-                return Err(SqlError::unsupported(format!("{name} of a numeric"))
-                    .hint("Write a cast, such as CAST(x AS double precision)."));
-            }
+            (Self::Exp, _) => logarithm::exp(n)?,
+            (Self::Ln, _) => logarithm::ln(n)?,
+            (Self::Log, _) => logarithm::log(&10.into(), n)?,
+            (Self::LogOf, [Value::Numeric(of)]) => logarithm::log(n, of)?,
+            _ => unreachable!("{self:?} of a numeric"),
         };
         Ok(Value::Numeric(check_numeric(result)?))
     }
 }
 
-/// `2201F` and `2201E` in Postgres.
+/// `2201F` in Postgres.
 const BAD_POWER: &str = "2201F";
-const BAD_LOGARITHM: &str = "2201E";
 
 fn md5(bytes: &[u8]) -> Value {
     let hash = Md5::digest(bytes);
@@ -807,7 +846,7 @@ fn md5(bytes: &[u8]) -> Value {
 }
 
 /// The exponent of the first digit, such as 2 for 100.
-fn magnitude(n: &BigDecimal) -> i64 {
+pub(super) fn magnitude(n: &BigDecimal) -> i64 {
     n.digits() as i64 - n.fractional_digit_count() - 1
 }
 
@@ -830,16 +869,22 @@ fn square_root(n: &BigDecimal) -> BigDecimal {
     BigDecimal::new(root, scale + 2).with_scale_round(scale, RoundingMode::HalfUp)
 }
 
+fn zero_to_negative() -> Result<BigDecimal, SqlError> {
+    let message = "zero raised to a negative power is undefined";
+    Err(SqlError::new(BAD_POWER, message))
+}
+
 fn power(base: &BigDecimal, exponent: &BigDecimal) -> Result<BigDecimal, SqlError> {
     let Some(times) = Some(exponent).filter(|e| e.is_integer()) else {
         if base.is_negative() {
             let message = "a negative number raised to a non-integer power yields a complex result";
             return Err(SqlError::new(BAD_POWER, message));
         }
-        return Err(
-            SqlError::unsupported("a numeric raised to a power with decimal places")
-                .hint("Write a cast, such as CAST(x AS double precision)."),
-        );
+        return match base.is_zero() {
+            true if exponent.is_negative() => zero_to_negative(),
+            true => Ok(BigDecimal::zero().with_scale(16)),
+            false => logarithm::power(base, exponent),
+        };
     };
     let least = base
         .fractional_digit_count()
@@ -847,10 +892,7 @@ fn power(base: &BigDecimal, exponent: &BigDecimal) -> Result<BigDecimal, SqlErro
     let too_large = || out_of_range(Type::Numeric);
     if base.is_zero() {
         return match times.sign() {
-            Sign::Minus => {
-                let message = "zero raised to a negative power is undefined";
-                Err(SqlError::new(BAD_POWER, message))
-            }
+            Sign::Minus => zero_to_negative(),
             Sign::NoSign => Ok(BigDecimal::one().with_scale(least.max(16))),
             Sign::Plus => Ok(BigDecimal::zero().with_scale(least.max(16))),
         };

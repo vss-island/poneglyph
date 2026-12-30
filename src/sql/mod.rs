@@ -18,6 +18,7 @@ mod insert;
 pub(crate) mod interval;
 mod join;
 pub(crate) mod json;
+mod logarithm;
 mod memory;
 mod pattern;
 pub(crate) mod plan;
@@ -30,6 +31,7 @@ mod templates;
 mod testing;
 pub(crate) mod user;
 pub(crate) mod value;
+mod view;
 
 use std::net::TcpListener;
 use std::panic::resume_unwind;

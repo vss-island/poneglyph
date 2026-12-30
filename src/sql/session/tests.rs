@@ -287,13 +287,10 @@ fn rows_that_exist_are_skipped_only_if_asked() {
     assert_eq!(client.ok(&format!("{insert} RETURNING id")), "4");
     assert_eq!(client.ok(&insert), "INSERT 0 0");
     client.ok("BEGIN; INSERT INTO t VALUES (5, 50)");
-    // The transaction knows its own rows, but not yet whether there is a 6.
     let more = format!("INSERT INTO t VALUES (5, 0), (6, 60) {skip}");
     assert_eq!(client.ok(&more), "INSERT 0 1");
-    let unsupported = Err(code::UNSUPPORTED.to_string());
-    assert_eq!(client.run("SELECT n FROM t"), unsupported);
+    assert_eq!(client.ok("SELECT count(*) FROM t WHERE id > 4"), "2");
     client.ok("ROLLBACK; BEGIN");
-    // With RETURNING, it looks at once.
     let more = format!("INSERT INTO t VALUES (4, 0), (5, 50) {skip} RETURNING id");
     assert_eq!(client.ok(&more), "5");
     assert_eq!(client.ok("SELECT count(*) FROM t"), "5");
@@ -670,7 +667,7 @@ fn a_query_that_finds_too_many_rows_inserts_none() {
 }
 
 #[test]
-fn a_subquery_reads_only_what_can_be_read() {
+fn a_transaction_reads_what_it_has_inserted_unless_it_was_there() {
     let mut client = Client::new();
     client.ok("CREATE TABLE u (id int PRIMARY KEY)");
     client.ok("BEGIN; INSERT INTO t VALUES (1, 1) ON CONFLICT DO NOTHING");
@@ -683,12 +680,12 @@ fn a_subquery_reads_only_what_can_be_read() {
         "SELECT 1 UNION SELECT id FROM t",
         "SELECT rank() OVER (ORDER BY id) FROM t",
         "WITH x AS (SELECT id FROM t) SELECT 1 FROM x, x y",
-        "WITH x AS (SELECT id FROM t) INSERT INTO u SELECT x.id FROM x, x y",
+        "WITH x AS (SELECT id FROM t) INSERT INTO u SELECT x.id + 10 FROM x",
         "WITH x AS (SELECT id FROM t) DELETE FROM u WHERE id IN (SELECT x.id FROM x, x y)",
     ] {
         let prepared = client.session.prepare(statement, &[]).unwrap();
         let result = block_on(client.session.run(&prepared, &[]));
-        assert_eq!(result.unwrap_err().code, code::UNSUPPORTED, "{statement}");
+        assert!(result.is_ok(), "{statement}: {:?}", result.err());
     }
 }
 
@@ -1935,11 +1932,11 @@ fn a_script_changes_a_table_twice_without_a_look() {
     assert!(client.session.has_guessed);
     assert_eq!(client.rows(), "1 6, 2 25, 3 30, 4 5");
 
-    // What ON CONFLICT has left to the commit can't be changed before.
+    // ON CONFLICT has to look, so all of it runs once more without a guess.
     let sql = "UPDATE t SET n = 0 WHERE id = 1; INSERT INTO t VALUES (5, 5) ON CONFLICT DO NOTHING; \
                UPDATE t SET n = 1 WHERE id = 5";
-    assert_eq!(answers(&mut client, sql), Err(code::UNSUPPORTED.into()));
-    assert_eq!(client.rows(), "1 6, 2 25, 3 30, 4 5");
+    assert!(answers(&mut client, sql).is_ok());
+    assert_eq!(client.rows(), "1 0, 2 25, 3 30, 4 5, 5 1");
 }
 
 #[test]

@@ -405,9 +405,9 @@ async fn a_failed_transaction_has_to_be_rolled_back() {
     let sql = "INSERT INTO t VALUES (1); INSERT INTO u VALUES (1) ON CONFLICT DO NOTHING";
     client.batch_execute(sql).await.unwrap();
     assert_eq!(text(&client, "SELECT a FROM t").await.unwrap(), "1");
-    // It isn't known yet whether the other row is new, so it must not pretend to know.
-    let sql = "SELECT * FROM u";
-    assert_eq!(failure(&client, sql).await.0, "0A000");
+    assert_eq!(text(&client, "SELECT a FROM u").await.unwrap(), "1");
+    let sql = "SELECT 1 / 0";
+    assert_eq!(failure(&client, sql).await.0, "22012");
     assert_eq!(failure(&client, "SELECT 1").await.0, "25P02");
     assert_eq!(
         client

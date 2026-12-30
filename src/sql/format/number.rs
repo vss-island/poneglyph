@@ -3,12 +3,15 @@
 //! What they do is best described by how Postgres goes through one: each `9` and `0` stands for a place of the number, and
 //! what is around them depends on whether a digit was written yet. So this goes through it in the same way.
 
+mod read;
+
 use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive, Zero};
 
 use super::super::error::{SqlError, code};
 use super::super::expr::check_text_len;
 use super::super::value::Type;
 use super::{ordinal, read_plain};
+pub(super) use read::read as read_number;
 
 /// A number, by the type that it has in Postgres.
 pub(in super::super) enum Number<'a> {

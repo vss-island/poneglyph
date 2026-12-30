@@ -34,6 +34,7 @@ slog = "2"
 sqlparser = { version = "0.64", features = ["visitor"] }
 tokio = { version = "1.55.1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
+tokio-util = { version = "0.7", default-features = false, features = ["codec"] }
 uuid = { version = "1", features = ["v7"] }
 x509-cert = { version = "0.3", default-features = false }
 

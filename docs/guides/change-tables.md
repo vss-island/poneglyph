@@ -96,7 +96,7 @@ DROP TABLE orders;
   `DROP TABLE` would have waited for it.
 - The disk space of the stores is freed soon after that, but the logs keep everything. So a table that was dropped by
   mistake is still in a backup, even in one that was made later: [restore it to the time before](../run/backups.md).
-- With `CASCADE`, tables that refer to the dropped one stay, and lose their foreign key.
+- With `CASCADE`, tables that refer to the dropped one stay, and lose their foreign key. [Views](../sql/views.md) that read it are dropped too.
 - Inside `BEGIN`, a new table can take the place of the old one with the same name.
 
 ## Create tables in a transaction

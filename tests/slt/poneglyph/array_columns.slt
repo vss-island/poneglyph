@@ -1,0 +1,28 @@
+# What Postgres accepts for arrays, but not Poneglyph
+
+statement error (0A000)
+CREATE TABLE lists (a integer[] PRIMARY KEY)
+
+statement error (0A000)
+CREATE TABLE lists (id integer PRIMARY KEY, a integer[][])
+
+statement error (0A000)
+CREATE TABLE lists (id integer PRIMARY KEY, a oid[])
+
+statement ok
+CREATE TABLE lists (id integer PRIMARY KEY, a integer[])
+
+statement error (0A000)
+CREATE INDEX ON lists (a)
+
+statement ok
+INSERT INTO lists VALUES (1, null)
+
+statement error (0A000)
+UPDATE lists SET a[2] = 1
+
+statement error (0A000)
+UPDATE lists SET a[0] = 1
+
+statement error (0A000)
+SELECT a[1][1] FROM lists

@@ -187,7 +187,30 @@ application.
 
 ## Arrays
 
-Arrays exist only while a query runs, with one dimension and up to 64 MiB. A column of a table can't have an array.
+A column can hold a list of values of any type in the table above:
+
+```sql
+CREATE TABLE clients (id integer PRIMARY KEY, name text NOT NULL, tags varchar(20)[] NOT NULL DEFAULT '{}');
+INSERT INTO clients VALUES (1, 'Alice', '{vip,eu}'), (2, 'Bob', ARRAY['eu']), (3, 'Carol', DEFAULT);
+
+UPDATE clients SET tags = array_append(tags, 'checked') WHERE id = 2;
+UPDATE clients SET tags[1] = 'gold' WHERE id = 1;
+SELECT id, tags, tags[1] AS first, cardinality(tags) AS count FROM clients WHERE tags @> '{eu}' ORDER BY id;
+```
+
+```text
+ id |     tags     | first | count
+----+--------------+-------+-------
+  1 | {gold,eu}    | gold  |     2
+  2 | {eu,checked} | eu    |     2
+```
+
+Items are numbered from 1, and one that isn't there is null. A limit such as `varchar(20)` holds for each item. An array has one
+dimension and up to 64 MiB. It can't be in a primary key, a `UNIQUE` or an [index](indexes.md), so a search for an item reads all rows.
+If you search by the items, or refer to other rows with them, put them in the rows of a table of their own. Unlike in Postgres, an array
+always begins with number 1, so `SET a[3] = …` is refused for an empty one.
+
+Queries make arrays too:
 
 ```sql
 SELECT ARRAY[10, 20, 30] AS list, (ARRAY[10, 20, 30])[2] AS second, 20 = ANY (ARRAY[10, 20, 30]) AS has_20;
@@ -235,6 +258,9 @@ WHERE details @> '{"reasons": ["late"]}' RETURNING details;
 ------------------------------------------------------------------------------------
  {"kind": "refund", "amount": -300, "checked": true, "reasons": ["broken", "late"]}
 ```
+
+Subscripts do the same: `details['card']['brand']` is JSON, and `SET details['card']['brand'] = '"visa"'` changes only that part, and makes
+what is missing on the way to it.
 
 Queries can also make JSON of rows, so that an application gets nested data at once. See the functions
 [for JSON](functions.md).

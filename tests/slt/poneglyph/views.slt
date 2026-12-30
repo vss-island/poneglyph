@@ -1,0 +1,73 @@
+# What Postgres accepts for views, but not Poneglyph
+
+statement ok
+CREATE TABLE t (id int PRIMARY KEY, a int, b text)
+
+statement ok
+CREATE VIEW v AS SELECT id, a FROM t
+
+query ?
+SELECT public.v.id FROM public.v
+----
+
+statement error (0A000)
+UPDATE v SET a = 1
+
+statement error (0A000)
+DELETE FROM v
+
+statement error (42809)
+INSERT INTO v VALUES (1, 2)
+
+statement error (0A000)
+SELECT * FROM v FOR UPDATE
+
+statement error (0A000)
+CREATE VIEW classes AS SELECT * FROM pg_class
+
+statement error (0A000)
+CREATE MATERIALIZED VIEW m AS SELECT 1 AS a
+
+statement error (0A000)
+CREATE TEMPORARY VIEW m AS SELECT 1 AS a
+
+statement error (0A000)
+CREATE VIEW m AS SELECT 't'::regclass AS a
+
+statement error (42601)
+CREATE VIEW m AS SELECT id FROM t WHERE a > 0 WITH CHECK OPTION
+
+# The view has to be dropped before.
+statement error (2BP01)
+ALTER TABLE t DROP COLUMN a CASCADE
+
+statement ok
+ALTER TABLE t DROP COLUMN b CASCADE
+
+# Its text stays as it was written.
+statement ok
+ALTER TABLE t RENAME COLUMN a TO c
+
+query ?
+SELECT replace(pg_get_viewdef('v'), chr(10), ' '), view_definition = pg_get_viewdef('v') FROM information_schema.views
+----
+" SELECT   id,   a FROM   t;" t
+
+query ?
+SELECT * FROM v
+----
+
+# Views in views can only have so many queries.
+statement ok
+CREATE VIEW v2 AS SELECT x.id FROM v x JOIN v y USING (id) JOIN v z USING (id) JOIN v w USING (id)
+
+statement ok
+CREATE VIEW v3 AS SELECT x.id FROM v2 x JOIN v2 y USING (id) JOIN v2 z USING (id) JOIN v2 w USING (id)
+
+statement error (54001)
+CREATE VIEW v4 AS SELECT x.id FROM v3 x JOIN v3 y USING (id) JOIN v3 z USING (id) JOIN v3 w USING (id) JOIN v3 u USING (id)
+
+query ?
+SELECT count(*) FROM v3
+----
+0

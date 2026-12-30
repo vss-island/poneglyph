@@ -1,4 +1,4 @@
-//! `DROP TABLE` and `DROP INDEX`.
+//! `DROP TABLE`, `DROP INDEX` and `DROP VIEW`.
 
 use sqlparser::ast::{ObjectType, Statement as Sql};
 
@@ -11,9 +11,10 @@ use crate::sql::error::SqlError;
 pub(crate) enum DropKind {
     Table,
     Index,
+    View,
 }
 
-/// Tables or indexes to drop. Whether they are there is only looked up when the statement runs.
+/// Tables, indexes or views to drop. Whether they are there is only looked up when the statement runs.
 #[derive(Clone, Debug)]
 pub(crate) struct DropPlan {
     pub kind: DropKind,
@@ -45,6 +46,7 @@ pub(super) fn plan_drop(sql: &Sql) -> Result<Plan, SqlError> {
     let kind = match object_type {
         ObjectType::Table => DropKind::Table,
         ObjectType::Index => DropKind::Index,
+        ObjectType::View => DropKind::View,
         other => return Err(SqlError::unsupported(format!("DROP {other}"))),
     };
     if has_more {

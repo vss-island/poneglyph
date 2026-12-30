@@ -70,6 +70,8 @@ network that you trust. A client that connects never sends the password itself, 
   added each row.
 - **Keep the files private.** Whoever can read the folder of the database needs no password. A new folder is only for the user that the
   server runs as. If an older one is for everybody, the server says so when it starts, and `chmod 700` changes that.
+- A client has 60 seconds to sign in. If more than 500 from other machines are trying at the same time, the one that has waited longest has to
+  go. So connections that somebody opens and leaves don't keep others out.
 - The database doesn't keep the passwords, only a text to check them with (SCRAM-SHA-256, as in Postgres). Whoever gets the files or a backup
   can still try out weak ones, so take long random ones.
 

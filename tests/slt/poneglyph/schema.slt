@@ -202,12 +202,6 @@ statement error (0A000)
 EXPLAIN SELECT 1
 
 statement error (0A000)
-SELECT 2 ^ 3
-
-statement error (0A000)
-CREATE TABLE lists (id int PRIMARY KEY, items int[])
-
-statement error (0A000)
 SELECT count(DISTINCT a) OVER () FROM t
 
 # Which columns decide the shard of a row.

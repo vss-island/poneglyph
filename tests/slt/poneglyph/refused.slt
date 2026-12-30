@@ -29,9 +29,6 @@ SELECT x.a FROM t x, unnest(ARRAY[x.b]) FOR UPDATE
 statement error (0A000)
 SELECT x.a FROM t x, LATERAL (SELECT x.b) y
 
-statement error (0A000)
-SELECT 1 << 3
-
 statement error (42883)
 SELECT * FROM t(1)
 
@@ -150,7 +147,7 @@ DELETE FROM information_schema.tables
 statement error (0A000)
 TRUNCATE t
 
-statement error (0A000)
+statement error (42809)
 DROP VIEW t
 
 statement error (0A000)
@@ -176,9 +173,6 @@ CREATE TABLE u (a integer PRIMARY KEY, b integer REFERENCES t (a) MATCH FULL)
 
 statement error (0A000)
 CREATE TABLE u (a integer PRIMARY KEY, b interval day to second)
-
-statement error (0A000)
-CREATE TABLE u (a integer PRIMARY KEY, b timestamp with time zone[])
 
 statement error (42P16)
 CREATE TABLE u (a integer)
@@ -238,12 +232,6 @@ CREATE TABLE wide (a numeric(2, 3) PRIMARY KEY)
 
 statement error (0A000)
 SELECT 'NaN'::float8::numeric
-
-statement error (0A000)
-SELECT ln(2.5)
-
-statement error (0A000)
-SELECT power(2.5, 0.5)
 
 statement error (0A000)
 SELECT '1 day'::interval day

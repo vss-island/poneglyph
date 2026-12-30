@@ -734,7 +734,11 @@ fn weak_name(e: &Ast) -> Option<String> {
         _ => return None,
     };
     let known = column_type(ty).ok()?.0;
-    if let ast::DataType::Array(ast::ArrayElemTypeDef::SquareBracket(element, _)) = ty {
+    if let ast::DataType::Array(
+        ast::ArrayElemTypeDef::SquareBracket(element, _)
+        | ast::ArrayElemTypeDef::Qualified(element, _),
+    ) = ty
+    {
         ty = element;
     }
     if let ast::DataType::Custom(name, _) = ty {
