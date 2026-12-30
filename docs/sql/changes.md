@@ -18,8 +18,8 @@ INSERT INTO accounts (id, name) VALUES (1, 'Alice'), (2, 'Bob') RETURNING *;
 ```
 
 `INSERT … SELECT` first runs the whole query, which doesn't see the new rows. The new rows have to fit into one transaction, and the query
-can't return more than 56,173 rows, also if `ON CONFLICT` would skip them. So copy a large table in parts. Many rows from an application go fastest
-as arrays, see [Send fewer messages](../start/connect.md#send-fewer-messages).
+can't return more than 56,173 rows, also if `ON CONFLICT` would skip them. So copy a large table in parts. For many rows from a file or an
+application, [`COPY`](../guides/load-data.md) is the fastest way.
 
 ## ON CONFLICT
 

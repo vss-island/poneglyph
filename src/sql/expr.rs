@@ -157,6 +157,7 @@ pub(crate) enum Function {
     Upper,
     Length,
     QuoteIdent,
+    QuoteLiteral,
     Concat,
     /// The day so many days after another one.
     AddDays,
@@ -1323,6 +1324,15 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
         (Function::QuoteIdent, [Value::Text(text)]) => {
             check_text_len(text.len() + text.matches('"').count() + 2)?;
             Value::Text(super::system::quoted(text))
+        }
+        (Function::QuoteLiteral, [Value::Text(text)]) => {
+            let backslashes = text.matches('\\').count();
+            check_text_len(text.len() + text.matches('\'').count() + backslashes + 4)?;
+            let quoted = text.replace('\'', "''");
+            Value::Text(match backslashes {
+                0 => format!("'{quoted}'"),
+                _ => format!("E'{}'", quoted.replace('\\', "\\\\")),
+            })
         }
         (Function::ByteLength, [Value::Text(text)]) => Value::Int(text.len() as i64),
         (Function::ByteLength, [Value::Bytea(bytes)]) => Value::Int(bytes.len() as i64),

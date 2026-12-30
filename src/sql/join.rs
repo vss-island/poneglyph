@@ -18,6 +18,7 @@ use super::error::{SqlError, code};
 use super::expr::{CompareOp, Expr};
 use super::memory::{Reserved, size_of_values};
 use super::plan::{JoinKind, Joined, OutputColumn, Select, SortKey};
+use super::select::explain::{self, Explained, Names};
 use super::select::{self, Lookup, Part, PartResult, Progress, Reading};
 use super::value::Value;
 
@@ -72,6 +73,24 @@ pub(super) fn run(
         Ok(progress)
     })?;
     Ok(part.finish())
+}
+
+/// Says how [`run`] would join the tables. It decides about each step with the rows of those before it, so this can only
+/// tell what it does if it finds some, and not too many.
+pub(super) fn explain(
+    db: &Database,
+    select: &Select,
+    joined: Joined,
+) -> Result<Explained, SqlError> {
+    let own = OwnRows::default();
+    let names = Names::of(&select.tables);
+    let mut join = Join::new(db, select.tables.clone(), &own, Reading::Each)?;
+    let mut conditions = Vec::new();
+    if let Some(filter) = select.filter.clone() {
+        join.split(filter, &mut conditions);
+    }
+    let node = join.arrange(joined, conditions);
+    join.explain(node, None, &names)
 }
 
 fn too_many_rows() -> SqlError {
@@ -458,6 +477,78 @@ impl<'a> Join<'a> {
         }
     }
 
+    fn explain(
+        &self,
+        node: Node,
+        looked_up: Option<Vec<usize>>,
+        names: &Names,
+    ) -> Result<Explained, SqlError> {
+        match node {
+            Node::Table { index, filter } => {
+                let table = &self.tables[index];
+                let filter = table.own_filter(filter.into_iter().map(|c| c.expr));
+                let select = Select {
+                    tables: vec![table.source.clone()],
+                    filter,
+                    ..Select::nothing()
+                };
+                let found = explain::of_relation(
+                    self.db,
+                    &select,
+                    Some(MAX_ROWS + 1),
+                    looked_up.as_deref(),
+                )?;
+                let mut found = found.0;
+                if let Some(other) = names.other_name(index) {
+                    found.title += &format!(" {other}");
+                }
+                Ok(found)
+            }
+            Node::Inner {
+                mut inputs,
+                mut conditions,
+            } => {
+                let first = self.first_input(&inputs);
+                let first = inputs.remove(first);
+                let mut tables = first.tables();
+                let mut plan = self.explain(first, None, names)?;
+                while !inputs.is_empty() {
+                    let next = self.next_input(tables, &inputs, &conditions);
+                    let input = inputs.remove(next);
+                    let of_input = input.tables();
+                    let on = take(&mut conditions, |c| is_within(c.tables, tables | of_input));
+                    let columns = self.lookup_columns(tables, &input, &on);
+                    let right = self.explain(input, columns.map(|c| c.0), names)?;
+                    plan = explain_join("", plan, right, (tables, of_input), &on, names);
+                    tables |= of_input;
+                }
+                Ok(plan)
+            }
+            Node::Outer {
+                left,
+                right,
+                is_full,
+                on,
+                after,
+            } => {
+                let tables = (left.tables(), right.tables());
+                let columns = match is_full {
+                    true => None,
+                    false => self.lookup_columns(tables.0, &right, &on),
+                };
+                let columns = columns.map(|c| c.0);
+                let left = self.explain(*left, None, names)?;
+                let right = self.explain(*right, columns, names)?;
+                let kind = if is_full { "Full " } else { "Left " };
+                let mut plan = explain_join(kind, left, right, tables, &on, names);
+                if !after.is_empty() {
+                    plan.details.push("Filter: conditions on the result".into());
+                }
+                Ok(plan)
+            }
+        }
+    }
+
     fn no_rows(&self, tables: Tables) -> Result<Rows, SqlError> {
         Ok(Rows {
             tables,
@@ -494,25 +585,10 @@ impl<'a> Join<'a> {
         mut conditions: Vec<Condition>,
     ) -> Result<Step, SqlError> {
         let all = inputs.iter().fold(0, |all, n| all | n.tables());
-        let costs = inputs.iter().map(|n| self.cost(n));
-        let (first, _) = costs
-            .enumerate()
-            .min_by_key(|(_, cost)| *cost)
-            .expect("a join has inputs");
+        let first = self.first_input(&inputs);
         let mut rows = self.rows(inputs.remove(first), None)?;
         loop {
-            let ranks = inputs.iter().map(|input| {
-                let links = conditions
-                    .iter()
-                    .filter(|c| c.equal(rows.tables, input.tables()).is_some());
-                let is_linked = links.count() > 0;
-                let columns = self.lookup_columns(rows.tables, input, &conditions);
-                (!is_linked, columns.is_none(), self.cost(input))
-            });
-            let (next, _) = ranks
-                .enumerate()
-                .min_by_key(|(_, rank)| *rank)
-                .expect("a join has at least two inputs");
+            let next = self.next_input(rows.tables, &inputs, &conditions);
             let input = inputs.remove(next);
             let tables = rows.tables | input.tables();
             let on = take(&mut conditions, |c| is_within(c.tables, tables));
@@ -532,6 +608,26 @@ impl<'a> Join<'a> {
             }
             rows = self.collect(step)?;
         }
+    }
+
+    fn first_input(&self, inputs: &[Node]) -> usize {
+        let costs = inputs.iter().map(|n| self.cost(n));
+        let first = costs.enumerate().min_by_key(|(_, cost)| *cost);
+        first.expect("a join has inputs").0
+    }
+
+    /// The one to join with the rows of `tables` next.
+    fn next_input(&self, tables: Tables, inputs: &[Node], conditions: &[Condition]) -> usize {
+        let ranks = inputs.iter().map(|input| {
+            let links = conditions
+                .iter()
+                .filter(|c| c.equal(tables, input.tables()).is_some());
+            let is_linked = links.count() > 0;
+            let columns = self.lookup_columns(tables, input, conditions);
+            (!is_linked, columns.is_none(), self.cost(input))
+        });
+        let next = ranks.enumerate().min_by_key(|(_, rank)| *rank);
+        next.expect("a join has at least two inputs").0
     }
 
     fn cost(&self, node: &Node) -> usize {
@@ -795,6 +891,32 @@ impl Table {
         });
         Some(all)
     }
+}
+
+fn explain_join(
+    kind: &str,
+    left: Explained,
+    right: Explained,
+    tables: (Tables, Tables),
+    on: &[Condition],
+    names: &Names,
+) -> Explained {
+    let equal = on.iter().filter_map(|c| c.equal(tables.0, tables.1));
+    let equal = equal.map(|(a, b)| format!("{} = {}", names.show(a), names.show(b)));
+    let equal: Vec<_> = equal.collect();
+    let title = match equal.is_empty() {
+        true => format!("Nested Loop{}", if kind.is_empty() { "" } else { " " }) + kind.trim(),
+        false => format!("Hash {kind}Join"),
+    };
+    let mut plan = Explained::new(title, vec![left, right]);
+    if !equal.is_empty() {
+        plan.details
+            .push(format!("Hash Cond: {}", equal.join(" AND ")));
+    }
+    if on.len() > equal.len() {
+        plan.details.push("Join Filter: other conditions".into());
+    }
+    plan
 }
 
 fn tables_in(joined: &Joined) -> Tables {

@@ -1,0 +1,129 @@
+statement ok
+CREATE TABLE hp (a int PRIMARY KEY, b int)
+
+statement ok
+CREATE VIEW hpv AS SELECT a FROM hp
+
+query ?
+SELECT has_table_privilege('hp', 'select'), has_table_privilege('hp', 'SELECT, insert '), has_table_privilege('hp', 'select with grant option'), has_table_privilege('hpv', 'select')
+----
+t t t t
+
+query error (22023)
+SELECT has_table_privilege('hp', 'nope')
+
+query error (42P01)
+SELECT has_table_privilege('hpx', 'select')
+
+query ?
+SELECT has_table_privilege(99999999, 'select'), has_table_privilege(null, 'select')
+----
+NULL NULL
+
+query error (42704)
+SELECT has_table_privilege('zz', 'hp', 'select')
+
+query ?
+SELECT has_table_privilege(current_user, 'hp', 'select'), has_table_privilege(1::oid, 'hp'::regclass, 'select')
+----
+t f
+
+query ?
+SELECT has_column_privilege('hp', 'a', 'select'), has_column_privilege('hpv', 'a', 'select'), has_column_privilege('hp', 1::int2, 'select'), has_column_privilege('hp', 9::int2, 'select')
+----
+t t t NULL
+
+query error (42703)
+SELECT has_column_privilege('hp', 'zz', 'select')
+
+query error (22023)
+SELECT has_column_privilege('hp', 'a', 'delete')
+
+query ?
+SELECT has_schema_privilege('pg_catalog', 'usage'), has_schema_privilege(77, 'usage'), has_schema_privilege(current_user, 'pg_catalog', 'create, usage')
+----
+t NULL t
+
+query error (3F000)
+SELECT has_schema_privilege('publicx', 'usage')
+
+query error (22023)
+SELECT has_schema_privilege('pg_catalog', 'select')
+
+query ?
+SELECT has_database_privilege(current_database(), 'connect'), has_database_privilege(current_database(), 'temp, temporary,create')
+----
+t t
+
+query error (3D000)
+SELECT has_database_privilege('nope', 'connect')
+
+query error (42809)
+SELECT has_sequence_privilege('hp', 'usage')
+
+query ?
+SELECT has_any_column_privilege('hp', 'select')
+----
+t
+
+query ?
+SELECT pg_has_role(current_user, 'usage'), pg_has_role(current_user, current_user, 'member')
+----
+t t
+
+query error (42704)
+SELECT pg_has_role('nope', 'member')
+
+query error (22023)
+SELECT pg_has_role(current_user, 'select')
+
+query ?
+SELECT relname FROM pg_class WHERE relname IN ('hp', 'hpv') AND has_table_privilege(oid, 'select') ORDER BY relname
+----
+hp
+hpv
+
+statement ok
+ANALYZE hp (a)
+
+statement error (42703)
+ANALYZE hp (zz)
+
+statement ok
+VACUUM hp
+
+statement ok
+VACUUM ANALYZE hp
+
+statement ok
+VACUUM (ANALYZE, SKIP_LOCKED false) hp
+
+statement ok
+VACUUM FULL FREEZE VERBOSE hp
+
+statement ok
+ANALYZE VERBOSE hp
+
+statement error (42P01)
+ANALYZE hpx
+
+statement error (42P01)
+VACUUM hpx
+
+statement ok
+BEGIN
+
+statement ok
+ANALYZE hp
+
+statement error (25001)
+VACUUM hp
+
+statement ok
+ROLLBACK
+
+statement error (42704)
+SELECT 1::nothing
+
+statement error (42704)
+CREATE TABLE bad (a nothing)

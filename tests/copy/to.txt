@@ -1,0 +1,91 @@
+# What COPY … TO STDOUT sends, according to Postgres 16: the statement, and the data or the code of the error.
+
+COPY (SELECT * FROM ct ORDER BY a) TO STDOUT
+data 1\ta\\tb\\n\\\\c\t1.00\tx\tt\n2\t\\N\t\\N\t\tf\n3\tq"r,s\t2.00\t\\\\N\t\\N\n4\t\\\\.\t2.00\t\xc3\xa9\t\\N\n5\t\\r\\b\\f\\v\x01|\t2.00\ta|b\t\\N\n
+
+COPY (SELECT * FROM ct ORDER BY a) TO STDOUT CSV
+data 1,"a\tb\n\\c",1.00,x,t\n2,,,"",f\n3,"q""r,s",2.00,\\N,\n4,\\.,2.00,\xc3\xa9,\n5,"\r\x08\x0c\x0b\x01|",2.00,a|b,\n
+
+COPY (SELECT * FROM ct ORDER BY a) TO STDOUT CSV HEADER
+data a,b,c,d,e\n1,"a\tb\n\\c",1.00,x,t\n2,,,"",f\n3,"q""r,s",2.00,\\N,\n4,\\.,2.00,\xc3\xa9,\n5,"\r\x08\x0c\x0b\x01|",2.00,a|b,\n
+
+COPY (SELECT * FROM ct ORDER BY a) TO STDOUT (HEADER)
+data a\tb\tc\td\te\n1\ta\\tb\\n\\\\c\t1.00\tx\tt\n2\t\\N\t\\N\t\tf\n3\tq"r,s\t2.00\t\\\\N\t\\N\n4\t\\\\.\t2.00\t\xc3\xa9\t\\N\n5\t\\r\\b\\f\\v\x01|\t2.00\ta|b\t\\N\n
+
+COPY (SELECT * FROM ct ORDER BY a) TO STDOUT CSV FORCE QUOTE *
+data "1","a\tb\n\\c","1.00","x","t"\n"2",,,"","f"\n"3","q""r,s","2.00","\\N",\n"4","\\.","2.00","\xc3\xa9",\n"5","\r\x08\x0c\x0b\x01|","2.00","a|b",\n
+
+COPY (SELECT * FROM ct ORDER BY a) TO STDOUT (FORMAT csv, FORCE_QUOTE (a,c))
+data "1","a\tb\n\\c","1.00",x,t\n"2",,,"",f\n"3","q""r,s","2.00",\\N,\n"4",\\.,"2.00",\xc3\xa9,\n"5","\r\x08\x0c\x0b\x01|","2.00",a|b,\n
+
+COPY (SELECT * FROM ct ORDER BY a) TO STDOUT (DELIMITER '|', NULL 'nil')
+data 1|a\\tb\\n\\\\c|1.00|x|t\n2|nil|nil||f\n3|q"r,s|2.00|\\\\N|nil\n4|\\\\.|2.00|\xc3\xa9|nil\n5|\\r\\b\\f\\v\x01\\||2.00|a\\|b|nil\n
+
+COPY (SELECT * FROM ct ORDER BY a) TO STDOUT (FORMAT csv, QUOTE '''', ESCAPE '\')
+data 1,'a\tb\n\\\\c',1.00,x,t\n2,,,'',f\n3,'q"r,s',2.00,\\N,\n4,\\.,2.00,\xc3\xa9,\n5,'\r\x08\x0c\x0b\x01|',2.00,a|b,\n
+
+COPY (SELECT * FROM ct ORDER BY a) TO STDOUT BINARY
+data PGCOPY\n\xff\r\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x05\x00\x00\x00\x04\x00\x00\x00\x01\x00\x00\x00\x06a\tb\n\\c\x00\x00\x00\n\x00\x01\x00\x00\x00\x00\x00\x02\x00\x01\x00\x00\x00\x01x\x00\x00\x00\x01\x01\x00\x05\x00\x00\x00\x04\x00\x00\x00\x02\xff\xff\xff\xff\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x05\x00\x00\x00\x04\x00\x00\x00\x03\x00\x00\x00\x05q"r,s\x00\x00\x00\n\x00\x01\x00\x00\x00\x00\x00\x02\x00\x02\x00\x00\x00\x02\\N\xff\xff\xff\xff\x00\x05\x00\x00\x00\x04\x00\x00\x00\x04\x00\x00\x00\x02\\.\x00\x00\x00\n\x00\x01\x00\x00\x00\x00\x00\x02\x00\x02\x00\x00\x00\x02\xc3\xa9\xff\xff\xff\xff\x00\x05\x00\x00\x00\x04\x00\x00\x00\x05\x00\x00\x00\x06\r\x08\x0c\x0b\x01|\x00\x00\x00\n\x00\x01\x00\x00\x00\x00\x00\x02\x00\x02\x00\x00\x00\x03a|b\xff\xff\xff\xff\xff\xff
+
+COPY (SELECT * FROM ct ORDER BY a) TO STDOUT (FORCE_NULL (a))
+error 0A000
+
+COPY (SELECT * FROM ct ORDER BY a) TO STDOUT (FORMAT csv, FORCE_NULL (a))
+error 0A000
+
+COPY (SELECT * FROM ty ORDER BY id) TO STDOUT
+data 1\t2\t1.5\tNaN\t\\\\xff00\t2020-01-02 01:04:05+00\t2020-01-02 03:04:05\t2020-01-02\t03:04:00\t1 day 02:03:00\t00000000-0000-0000-0000-000000000001\t{"a":1}\t{"b": 1}\t{1,NULL}\t{"a b",c}\n2\t\\N\t\\N\t\\N\t\\N\t\\N\t\\N\t\\N\t\\N\t\\N\t\\N\t\\N\t\\N\t\\N\t\\N\n
+
+COPY (SELECT * FROM ty ORDER BY id) TO STDOUT (FORMAT binary)
+data PGCOPY\n\xff\r\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x0f\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x02\x00\x02\x00\x00\x00\x04?\xc0\x00\x00\x00\x00\x00\x08\x7f\xf8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\xff\x00\x00\x00\x00\x08\x00\x02>\x1c\x89\xc7\xcb@\x00\x00\x00\x08\x00\x02>\x1e6\xef\x13@\x00\x00\x00\x04\x00\x00\x1c\x8a\x00\x00\x00\x08\x00\x00\x00\x02\x92\t\x08\x00\x00\x00\x00\x10\x00\x00\x00\x01\xb7\xe1\xdd\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x07{"a":1}\x00\x00\x00\t\x01{"b": 1}\x00\x00\x00 \x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x17\x00\x00\x00\x02\x00\x00\x00\x01\x00\x00\x00\x04\x00\x00\x00\x01\xff\xff\xff\xff\x00\x00\x00 \x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x19\x00\x00\x00\x02\x00\x00\x00\x01\x00\x00\x00\x03a b\x00\x00\x00\x01c\x00\x0f\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x02\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff
+
+COPY (SELECT * FROM ty ORDER BY id) TO STDOUT CSV HEADER
+data id,i2,r,f,b,ts,t,da,ti,iv,u,j,jb,ar,tr\n1,2,1.5,NaN,\\xff00,2020-01-02 01:04:05+00,2020-01-02 03:04:05,2020-01-02,03:04:00,1 day 02:03:00,00000000-0000-0000-0000-000000000001,"{""a"":1}","{""b"": 1}","{1,NULL}","{""a b"",c}"\n2,,,,,,,,,,,,,,\n
+
+COPY (SELECT * FROM one ORDER BY x) TO STDOUT
+data \n\\\\.\nx\n
+
+COPY (SELECT * FROM one ORDER BY x) TO STDOUT CSV
+data ""\n"\\."\nx\n
+
+COPY one TO STDOUT WHERE x = 'x'
+error 42601
+
+COPY nope TO STDOUT
+error 42P01
+
+COPY ct(q) TO STDOUT
+error 42703
+
+COPY cv TO STDOUT
+error 42809
+
+COPY (SELECT a, count(*) OVER () AS "N x" FROM ct ORDER BY a DESC LIMIT 2) TO STDOUT CSV HEADER
+data a,N x\n5,5\n4,5\n
+
+COPY (VALUES (1,'a'),(2,'b')) TO STDOUT
+data 1\ta\n2\tb\n
+
+COPY (WITH q AS (SELECT 1 z) SELECT * FROM q) TO STDOUT
+data 1\n
+
+COPY (INSERT INTO one VALUES ('new') RETURNING x) TO STDOUT
+data new\n
+
+COPY (DELETE FROM one WHERE x='new' RETURNING x, 1) TO STDOUT
+data new\t1\n
+
+COPY (DELETE FROM one WHERE x='new') TO STDOUT
+error 0A000
+
+COPY (SELECT $1) TO STDOUT
+error 42P02
+
+COPY (SELECT 'ct'::regclass) TO STDOUT
+data ct\n
+
+COPY (SELECT 1/0) TO STDOUT
+error 22012
+
+COPY (SELECT 'US'::char(3), ARRAY[1,2], ARRAY['a,b'], now() IS NULL) TO STDOUT CSV
+data US ,"{1,2}","{""a,b""}",f\n

@@ -191,7 +191,7 @@ async fn a_client_can_choose_the_types_of_parameters() {
         (Type::NUMERIC, Type::NUMERIC),
         (Type::TEXT, Type::TEXT),
         (Type::VARCHAR, Type::TEXT),
-        (Type::BPCHAR, Type::TEXT),
+        (Type::BPCHAR, Type::BPCHAR),
         (Type::NAME, Type::TEXT),
         (Type::UUID, Type::UUID),
         (Type::TIMESTAMPTZ, Type::TIMESTAMPTZ),
@@ -492,7 +492,7 @@ async fn what_is_not_supported_is_refused() {
         "INSERT INTO t (other.a) VALUES (1)",
         "ALTER TABLE t OWNER TO somebody",
         "SET TIME ZONE 'Asia/Kolkata'",
-        "COPY t FROM STDIN",
+        "COPY t FROM '/tmp/file'",
         "LISTEN x",
         "CLOSE x",
     ] {
@@ -2484,4 +2484,28 @@ async fn a_backup_is_a_statement_by_itself() {
     text(&client, "BEGIN").await.unwrap();
     let (code, _) = failure(&client, &sql).await;
     assert_eq!(code, "25001");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_execute_can_be_prepared_itself() {
+    let server = Server::start(2);
+    let client = server.connect().await;
+    let run = async |sql: &str| client.batch_execute(sql).await.unwrap();
+    run("CREATE TABLE t (a int PRIMARY KEY); INSERT INTO t VALUES (1); PREPARE x AS SELECT a FROM t").await;
+    let statement = client.prepare("EXECUTE x").await.unwrap();
+    let find = async || {
+        let row = client.query_one(&statement, &[]).await;
+        row.map(|row| row.get::<_, i32>(0))
+    };
+    assert_eq!(find().await.unwrap(), 1);
+    // This gives the server another catalog.
+    run("CREATE TABLE other (a int PRIMARY KEY)").await;
+    assert_eq!(find().await.unwrap(), 1);
+    run("DEALLOCATE x; PREPARE x AS SELECT a + 1 AS a FROM t").await;
+    assert_eq!(find().await.unwrap(), 2);
+    run("DEALLOCATE x").await;
+    let code = |e: tokio_postgres::Error| e.code().unwrap().code().to_string();
+    assert_eq!(code(find().await.unwrap_err()), "26000");
+    run("PREPARE x AS SELECT 'a'").await;
+    assert_eq!(code(find().await.unwrap_err()), "0A000");
 }

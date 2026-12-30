@@ -11,6 +11,7 @@
 | `double precision` | Floating point numbers with about 15 digits | `float8`, `float` |
 | `text` | Text in UTF-8 | |
 | `varchar`, `varchar(40)` | The same, with at most that many characters | `character varying` |
+| `char(3)` | A text that is shown with spaces up to that many characters | `character`, `bpchar` |
 | `uuid` | 16 bytes, such as `0194d3c0-0000-7000-8000-00000000000a` | |
 | `timestamptz` | A moment in time, to the microsecond | `timestamp with time zone` |
 | `timestamp` | A day and a time, without a time zone | `timestamp without time zone` |
@@ -184,6 +185,10 @@ INSERT INTO customers (name) VALUES ('Jinbe') RETURNING id;
 
 Text is sorted by its bytes, as in Postgres with the locale `C`. So `Z` comes before `a`. For another order, sort by `lower(…)` or in the
 application.
+
+In a `char(n)`, spaces at the end count for nothing: `'US '` and `'US'` are equal, and `length` and `||` leave them out. Only the
+result of a query has them, up to the length of the column. A `char` without a number has one character. Such a column takes up as
+much room as a `text`, so a `text` with a `CHECK` is as good for codes such as `EUR`.
 
 ## Arrays
 

@@ -1,0 +1,187 @@
+# PREPARE, EXECUTE and DEALLOCATE.
+
+statement ok
+CREATE TABLE items (id bigint PRIMARY KEY, name varchar(5), price numeric(8,2), at date)
+
+statement ok
+PREPARE put (bigint, text) AS INSERT INTO items (id, name, price) VALUES ($1, $2, $3)
+
+statement ok
+EXECUTE put (1, 'one', 1.5)
+
+statement ok
+EXECUTE put (1 + 1, upper('two'), '2.255')
+
+statement error (23505)
+EXECUTE put (2, 'again', 1)
+
+statement error (42601)
+EXECUTE put (3, 'three')
+
+statement error (42601)
+EXECUTE put (3, 'three', 1, 1)
+
+statement error (22001)
+EXECUTE put (3, 'too long', 1)
+
+statement error (22P02)
+EXECUTE put ('x', 'x', 1)
+
+statement error (42804)
+EXECUTE put (true, 'x', 1)
+
+statement ok
+EXECUTE put (3.6, NULL, NULL)
+
+query ?
+SELECT * FROM items ORDER BY id
+----
+1 one 1.50 NULL
+2 TWO 2.26 NULL
+4 NULL NULL NULL
+
+query ?
+PREPARE found AS SELECT id, name FROM items WHERE id > $1 OR name = $2 ORDER BY id
+----
+
+query ?
+EXECUTE found (2, 'one')
+----
+1 one
+4 NULL
+
+query error (0A000)
+EXECUTE found ((SELECT 1), 'one')
+
+query error (42703)
+EXECUTE found (id, 'one')
+
+query ?
+EXECUTE found (length('ab'), lower('ONE'))
+----
+1 one
+4 NULL
+
+query error (42P05)
+PREPARE found AS SELECT 1
+
+query ?
+DEALLOCATE found
+----
+
+query error (26000)
+EXECUTE found (1, 'one')
+
+query ?
+PREPARE found AS SELECT 1 AS n, 'a' AS t
+----
+
+query ?
+EXECUTE found
+----
+1 a
+
+statement ok
+PREPARE "Some" (int, date) AS UPDATE items SET at = $2 WHERE id = $1 RETURNING id, at
+
+query ?
+EXECUTE "Some" (1, '2026-12-30')
+----
+1 2026-12-30
+
+query ?
+EXECUTE "Some" (9, '2026-12-30')
+----
+
+query ?
+EXECUTE "Some" (1, date '2026-12-30' + 1)
+----
+1 2026-12-31
+
+statement error (42804)
+EXECUTE "Some" (1, 5)
+
+# It can be used after the table has changed, if the columns of the result stay the same.
+statement ok
+PREPARE every AS SELECT id FROM items WHERE id = $1
+
+statement ok
+ALTER TABLE items ADD COLUMN more int DEFAULT 7
+
+query ?
+EXECUTE every (1)
+----
+1
+
+statement ok
+PREPARE whole AS SELECT * FROM items WHERE id = $1
+
+query ?
+EXECUTE whole (1)
+----
+1 one 1.50 2026-12-31 7
+
+statement ok
+ALTER TABLE items DROP COLUMN more
+
+statement error (0A000)
+EXECUTE whole (1)
+
+# Only these can be prepared.
+statement error (42601)
+PREPARE bad AS CREATE TABLE t (a int PRIMARY KEY)
+
+statement error (42P01)
+PREPARE bad AS SELECT * FROM missing
+
+statement ok
+PREPARE echo AS SELECT $1
+
+query ?
+EXECUTE echo (5)
+----
+5
+
+statement ok
+DEALLOCATE ALL
+
+statement error (26000)
+EXECUTE every (1)
+
+# It stays after a rollback.
+statement ok
+BEGIN
+
+statement ok
+PREPARE one AS SELECT 1
+
+statement ok
+ROLLBACK
+
+query ?
+EXECUTE one
+----
+1
+
+# Only DISCARD ALL forgets it.
+statement ok
+DISCARD PLANS
+
+statement ok
+DISCARD SEQUENCES
+
+statement ok
+DISCARD TEMP
+
+query ?
+EXECUTE one
+----
+1
+
+statement ok
+DEALLOCATE PREPARE one
+
+query ?
+SELECT quote_literal('it''s'), quote_literal(E'a\\b'), quote_literal(''), quote_literal(1.50), quote_literal(NULL), quote_nullable(NULL), quote_nullable('x'), quote_literal(date '2026-12-30'), quote_nullable(true)
+----
+'it''s' E'a\\b' '' '1.50' NULL NULL 'x' '2026-12-30' 'true'

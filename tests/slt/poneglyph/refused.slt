@@ -183,7 +183,7 @@ CREATE TEMPORARY TABLE u (a integer PRIMARY KEY)
 statement error (42P01)
 SELECT 1 FROM u
 
-statement error (0A000)
+statement error (22023)
 SELECT CAST(1 AS varchar(0))
 
 statement error (0A000)

@@ -28,6 +28,10 @@ const SETTINGS: [(&str, &str); 14] = [
     ("server_version", crate::sql::SERVER_VERSION),
 ];
 
+/// Whether a `COPY` commits what it has read from time to time, if it isn't in a transaction. This is the only setting
+/// that can change.
+pub(crate) const COPY_IN_PARTS: &str = "poneglyph.copy_in_parts";
+
 pub(crate) fn setting(name: &str) -> Option<&'static str> {
     match name {
         "transaction_isolation_level" => setting("transaction_isolation"),
@@ -46,12 +50,16 @@ pub(crate) fn no_setting(name: &str) -> SqlError {
 pub(super) fn plan_set(set: &ast::Set) -> Result<Plan, SqlError> {
     let (name, values) = match set {
         ast::Set::SingleAssignment {
+            scope,
             hivevar: false,
             variable,
             values,
-            ..
         } => match split_name(variable)? {
             (None, name) => (name, values.as_slice()),
+            (Some(schema), name) if format!("{schema}.{name}") == COPY_IN_PARTS => {
+                let is_local = *scope == Some(ast::ContextModifier::Local);
+                return plan_copy_in_parts(values, is_local);
+            }
             (Some(_), _) => return Err(no_setting(&variable.to_string())),
         },
         ast::Set::SetTimeZone { value, .. } => ("timezone".into(), std::slice::from_ref(value)),
@@ -92,6 +100,44 @@ pub(super) fn plan_set(set: &ast::Set) -> Result<Plan, SqlError> {
         .collect();
     check_setting(&name, &values.join(", "))?;
     Ok(Plan::Accepted("SET"))
+}
+
+fn plan_copy_in_parts(values: &[Ast], is_local: bool) -> Result<Plan, SqlError> {
+    let value = match values {
+        [Ast::Value(value)] => value.value.clone().into_string(),
+        _ => None,
+    };
+    let value = value.unwrap_or_else(|| values.first().map(Ast::to_string).unwrap_or_default());
+    let is_on = match value.to_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => true,
+        "off" | "false" | "no" | "0" | "default" => false,
+        _ => {
+            let message = format!("parameter \"{COPY_IN_PARTS}\" requires a Boolean value");
+            return Err(SqlError::new(code::INVALID_PARAMETER, message));
+        }
+    };
+    Ok(copy_in_parts("SET", is_on, is_local))
+}
+
+fn copy_in_parts(tag: &'static str, is_on: bool, is_local: bool) -> Plan {
+    Plan::SetCopyInParts {
+        tag,
+        is_on,
+        is_local,
+    }
+}
+
+pub(super) fn plan_reset(reset: &ast::Reset) -> Result<Plan, SqlError> {
+    Ok(match reset {
+        ast::Reset::ALL => copy_in_parts("RESET", false, false),
+        ast::Reset::ConfigurationParameter(name)
+            if name.to_string().eq_ignore_ascii_case(COPY_IN_PARTS) =>
+        {
+            copy_in_parts("RESET", false, false)
+        }
+        // The others never change.
+        _ => Plan::Accepted("RESET"),
+    })
 }
 
 /// Whether a setting can have a value, which is one that changes nothing.

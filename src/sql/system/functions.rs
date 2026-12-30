@@ -5,11 +5,11 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Constraint, Listed, OWNER, PG_CATALOG, PUBLIC, SCHEMAS, System, TYPES, definition, names_of,
-    quoted,
+    Constraint, DATABASE, Listed, OWNER, PG_CATALOG, PUBLIC, SCHEMAS, System, TYPES, definition,
+    names_of, quoted,
 };
 use crate::sql::USER;
-use crate::sql::catalog::Catalog;
+use crate::sql::catalog::{Catalog, DATABASE_NAME};
 use crate::sql::error::{SqlError, code};
 use crate::sql::sequence::{Numbers, Sequence};
 use crate::sql::value::Value;
@@ -57,6 +57,77 @@ pub(crate) enum CatalogFunction {
     LastNumber,
     /// `current_user`
     CurrentUser,
+    /// `has_table_privilege` and similar: what is asked for, and whether the first argument is a user.
+    HasPrivilege(Privilege, bool),
+}
+
+/// What a user can have the right to use.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) enum Privilege {
+    Table,
+    AnyColumn,
+    Column,
+    Sequence,
+    Schema,
+    Database,
+    /// To be another user.
+    Role,
+}
+
+impl Privilege {
+    /// What `name` is about, if it is such a function.
+    pub fn of_function(name: &str) -> Option<Self> {
+        Some(match name {
+            "has_table_privilege" => Self::Table,
+            "has_any_column_privilege" => Self::AnyColumn,
+            "has_column_privilege" => Self::Column,
+            "has_sequence_privilege" => Self::Sequence,
+            "has_schema_privilege" => Self::Schema,
+            "has_database_privilege" => Self::Database,
+            "pg_has_role" => Self::Role,
+            _ => return None,
+        })
+    }
+
+    /// The names of what one can do with it.
+    fn names(self) -> &'static [&'static str] {
+        match self {
+            Self::Table => &[
+                "select",
+                "insert",
+                "update",
+                "delete",
+                "truncate",
+                "references",
+                "trigger",
+            ],
+            Self::AnyColumn | Self::Column => &["select", "insert", "update", "references"],
+            Self::Sequence => &["usage", "select", "update"],
+            Self::Schema => &["create", "usage"],
+            Self::Database => &["create", "connect", "temporary", "temp"],
+            Self::Role => &["usage", "member", "set"],
+        }
+    }
+
+    /// Refuses a list of privileges with one that there isn't.
+    fn check(self, list: &str) -> Result<(), SqlError> {
+        for asked in list.split(',') {
+            let asked = asked.trim();
+            let lower = asked.to_ascii_lowercase();
+            let known = self.names().iter().any(|name| {
+                lower.strip_prefix(name).is_some_and(|rest| {
+                    rest.is_empty()
+                        || rest == " with grant option"
+                        || (self == Self::Role && rest == " with admin option")
+                })
+            });
+            if !known {
+                let message = format!("unrecognized privilege type: \"{asked}\"");
+                return Err(SqlError::new(code::INVALID_PARAMETER, message));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// What such a function knows. It is filled in before a query runs, and never sent to a shard.
@@ -215,9 +286,11 @@ impl CatalogFunction {
                     other => Ok(other),
                 }
             }
+            // Without a length, `character` would be one with 1.
+            (Self::FormatType, [Value::Int(1042), Value::Int(-1)]) => text("bpchar".into()),
             (Self::FormatType, [Value::Int(oid), modifier]) => {
                 let limit = match (oid, modifier) {
-                    (1043, Value::Int(n)) if *n >= 4 => format!("({})", n - 4),
+                    (1042 | 1043, Value::Int(n)) if *n >= 4 => format!("({})", n - 4),
                     (1700, Value::Int(n)) if *n >= 4 => {
                         let n = n - 4;
                         format!("({},{})", n >> 16, n & 0x7ff)
@@ -254,6 +327,13 @@ impl CatalogFunction {
                 }
             }
             (Self::PrettySize, [Value::Int(size)]) => text(pretty_size(*size)),
+            (Self::HasPrivilege(what, has_user), args) => {
+                let (privilege, args) = args.split_last().expect("it has some");
+                let Value::Text(privilege) = privilege else {
+                    unreachable!("a privilege {privilege:?}");
+                };
+                system()?.has_privilege(what, has_user, args, privilege)
+            }
             (function, args) => unreachable!("{function:?} of {args:?}"),
         }
     }
@@ -362,6 +442,77 @@ impl System {
     }
 }
 
+impl System {
+    /// Whether a user has a right. Every user may do everything, so this is about whether there is such a thing. It is
+    /// null for the number of something that isn't there.
+    fn has_privilege(
+        &self,
+        what: Privilege,
+        has_user: bool,
+        args: &[Value],
+        privilege: &str,
+    ) -> Result<Value, SqlError> {
+        let user_exists = |user: &Value| match user {
+            Value::Text(name) if self.users.values().any(|known| known == name) => Ok(true),
+            Value::Text(name) => Err(crate::sql::user::no_user(name)),
+            Value::Int(oid) => Ok(self.users.contains_key(oid)),
+            other => unreachable!("a user {other:?}"),
+        };
+        let (users, object) = args.split_at(usize::from(has_user));
+        // Postgres says that such a user may do nothing.
+        let is_user = users
+            .iter()
+            .map(user_exists)
+            .collect::<Result<Vec<_>, _>>()?;
+        let is_user = is_user.into_iter().all(|exists| exists);
+        let relation = |oid: &i64| self.relations.get(oid);
+        let exists = match (what, object) {
+            (Privilege::Table | Privilege::AnyColumn, [Value::Int(oid)]) => relation(oid).is_some(),
+            (Privilege::Sequence, [Value::Int(oid)]) => match relation(oid) {
+                Some(Listed::Sequence(_)) => true,
+                Some(other) => {
+                    let message = format!("\"{}\" is not a sequence", other.name());
+                    return Err(SqlError::new(code::WRONG_OBJECT, message));
+                }
+                None => false,
+            },
+            (Privilege::Column, [Value::Int(oid), column]) => match (relation(oid), column) {
+                (None, _) => false,
+                (Some(listed), Value::Int(n)) => {
+                    usize::try_from(*n).is_ok_and(|n| n > 0 && n <= listed.columns().len())
+                }
+                (Some(listed), Value::Text(name)) => {
+                    if !listed.columns().iter().any(|c| c.name == *name) {
+                        let of = listed.name();
+                        let message =
+                            format!("column \"{name}\" of relation \"{of}\" does not exist");
+                        return Err(SqlError::new(code::NO_COLUMN, message));
+                    }
+                    true
+                }
+                (_, other) => unreachable!("a column {other:?}"),
+            },
+            (Privilege::Schema, [Value::Int(oid)]) => SCHEMAS.iter().any(|(known, _)| known == oid),
+            (Privilege::Database, [Value::Int(oid)]) => *oid == DATABASE,
+            (Privilege::Database, [Value::Text(name)]) => {
+                if name != DATABASE_NAME {
+                    let message = format!("database \"{name}\" does not exist");
+                    return Err(SqlError::new("3D000", message));
+                }
+                true
+            }
+            (Privilege::Role, [role]) => user_exists(role)?,
+            (what, object) => unreachable!("{what:?} of {object:?}"),
+        };
+        what.check(privilege)?;
+        Ok(if exists {
+            Value::Bool(is_user)
+        } else {
+            Value::Null
+        })
+    }
+}
+
 /// An oid that is written where a name could be.
 fn oid_in(text: &str) -> Option<i64> {
     if text == "-" {
@@ -437,6 +588,7 @@ fn type_oid(name: &str) -> Option<i64> {
     let own = match own.as_str() {
         "int" => "integer",
         "decimal" => "numeric",
+        "char" => "character",
         own => own,
     };
     let ty = TYPES.iter().find(|ty| ty.name == own || ty.title == own)?;

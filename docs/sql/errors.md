@@ -37,7 +37,8 @@ Errors have the same five-letter codes as in Postgres, which every driver shows.
 | --- | --- |
 | `22012` | Division by zero |
 | `22003` | A number is too large for its type |
-| `22001` | A text is too long for its `varchar` |
+| `22001` | A text is too long for its `varchar` or `char` |
+| `22P04`, `22021` | The data of a `COPY` doesn't have its format, or isn't UTF-8 |
 | `22P02`, `22007`, `22008` | A text isn't a number, date or other value of that type, or there is no such day |
 | `2201B` | A regular expression is wrong |
 
@@ -48,6 +49,7 @@ Errors have the same five-letter codes as in Postgres, which every driver shows.
 | `25P02` | An earlier statement of this transaction has failed. Send `ROLLBACK` |
 | `25001`, `25P01` | The statement can't be inside `BEGIN`, or only there |
 | `25006` | The transaction is `READ ONLY` |
+| `26000`, `42P05` | There is no prepared statement of that name, or there is one already |
 | `55000` | A backup couldn't be made, or a user is the last one with a password. The message says which |
 | `55006` | You can't drop the user that you are |
 | `28000`, `28P01` | The client may not connect: [without a password, or with a wrong one](../run/troubleshooting.md#a-client-cant-connect) |
@@ -59,7 +61,7 @@ Errors have the same five-letter codes as in Postgres, which every driver shows.
 | `54000` | The transaction or the result is over [a limit](limits.md) |
 | `54001`, `54011` | The statement is nested too deeply or has too many tables, or a table has too many columns |
 | `53200` | Joins, subqueries, window functions or savepoints need more memory than there is for them |
-| `57014` | The statement was canceled or took too long |
+| `57014` | The statement was canceled or took too long, or the client stopped a `COPY` |
 | `58030` | A disk has failed, see [When something goes wrong](../run/troubleshooting.md) |
 | `XX001` | A file is damaged, see [When something goes wrong](../run/troubleshooting.md) |
 | `XX000` | A bug in Poneglyph. Please [report it](https://github.com/vss-island/poneglyph/issues) |

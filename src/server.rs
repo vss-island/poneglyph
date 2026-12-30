@@ -18,12 +18,13 @@ use pgwire::api::auth::{
     DefaultServerParameterProvider, StartupHandler, finish_authentication, protocol_negotiation,
     save_startup_parameters_to_metadata,
 };
+use pgwire::api::copy::send_copy_in_response;
 use pgwire::api::portal::{Format, Portal};
 use pgwire::api::query::{
     ExtendedQueryHandler, SimpleQueryHandler, send_execution_response, send_query_response,
     send_ready_for_query,
 };
-use pgwire::api::results::{FieldFormat, FieldInfo, QueryResponse, Response, Tag};
+use pgwire::api::results::{CopyResponse, FieldFormat, FieldInfo, QueryResponse, Response, Tag};
 use pgwire::api::stmt::{QueryParser, StoredStatement};
 use pgwire::api::store::{Entry, PortalStore};
 use pgwire::api::{
@@ -31,6 +32,7 @@ use pgwire::api::{
     SessionExtensions, Type as PgType,
 };
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
+use pgwire::messages::copy::{CopyData, CopyDone, CopyOutResponse};
 use pgwire::messages::data::DataRow;
 use pgwire::messages::extendedquery::{
     Bind, BindComplete, Describe, Execute, Parse, ParseComplete,
@@ -46,8 +48,10 @@ use tokio::sync::{Mutex, MutexGuard};
 use tokio::task::block_in_place;
 
 use crate::actor::STACK_SIZE;
+use crate::sql::copy::CopyFormat;
 use crate::sql::error::{SqlError, code};
-use crate::sql::session::{Outcome, Prepared, Session, Status};
+use crate::sql::plan::OutputColumn;
+use crate::sql::session::{CopyError, Outcome, Prepared, Session, Status};
 use crate::sql::value::{Type, Value};
 use crate::sql::{Database, SERVER_VERSION};
 use connection::{Place, Waiting, serve_client};
@@ -362,6 +366,163 @@ fn user_error(e: SqlError) -> PgWireError {
     PgWireError::UserError(Box::new(error_info(e)))
 }
 
+/// Sends the results of a script to the client. Then it can send the next one, unless it has to send the rows for a
+/// `COPY` first.
+async fn send_results<C>(
+    client: &mut C,
+    session: &Session,
+    outcomes: Vec<Outcome>,
+    error: Option<ErrorInfo>,
+) -> PgWireResult<()>
+where
+    C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+    C::Error: Debug,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
+    for outcome in outcomes {
+        if let Outcome::CopyOut {
+            format,
+            columns,
+            rows,
+        } = outcome
+        {
+            let tag = send_copy(client, &format, &columns, &rows).await?;
+            send_execution_response(client, tag).await?;
+            continue;
+        }
+        match response(outcome, &Format::UnifiedText)? {
+            Response::Query(rows) => send_query_response(client, rows, true).await?,
+            Response::Execution(tag)
+            | Response::TransactionStart(tag)
+            | Response::TransactionEnd(tag) => send_execution_response(client, tag).await?,
+            Response::CopyIn(copy) => {
+                send_copy_in_response(client, copy).await?;
+                client.set_state(PgWireConnectionState::CopyInProgress(false));
+                return Ok(());
+            }
+            _ => {
+                let empty = PgWireBackendMessage::EmptyQueryResponse(EmptyQueryResponse::new());
+                client.feed(empty).await?;
+            }
+        }
+    }
+    if let Some(e) = error {
+        client
+            .feed(PgWireBackendMessage::ErrorResponse(e.into()))
+            .await?;
+    }
+    let status = transaction_status(session);
+    client.set_state(PgWireConnectionState::ReadyForQuery);
+    client.set_transaction_status(status);
+    send_ready_for_query(client, status).await
+}
+
+/// Sends the rows of a `COPY … TO STDOUT`, each in a message like Postgres does.
+async fn send_copy<C>(
+    client: &mut C,
+    format: &CopyFormat,
+    columns: &[OutputColumn],
+    rows: &[Vec<Value>],
+) -> PgWireResult<Tag>
+where
+    C: Sink<PgWireBackendMessage> + Unpin,
+    C::Error: Debug,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
+    let number = i8::from(format.is_binary());
+    let formats = vec![i16::from(number); columns.len()];
+    let start = CopyOutResponse::new(number, columns.len() as i16, formats);
+    client
+        .feed(PgWireBackendMessage::CopyOutResponse(start))
+        .await?;
+    let names: Vec<_> = columns.iter().map(|c| c.name.clone()).collect();
+    let types: Vec<_> = columns.iter().map(|c| c.ty).collect();
+    let mut bytes = Vec::new();
+    let data = |bytes: &mut Vec<u8>| {
+        let data = CopyData::new(std::mem::take(bytes).into());
+        PgWireBackendMessage::CopyData(data)
+    };
+    format.start(&names, &mut bytes);
+    // Only the start of the binary format is no row.
+    if !format.is_binary() && !bytes.is_empty() {
+        client.feed(data(&mut bytes)).await?;
+    }
+    for row in rows {
+        format.write_row(row, &types, &mut bytes);
+        client.feed(data(&mut bytes)).await?;
+    }
+    format.end(&mut bytes);
+    if !bytes.is_empty() {
+        client.feed(data(&mut bytes)).await?;
+    }
+    client
+        .feed(PgWireBackendMessage::CopyDone(CopyDone::new()))
+        .await?;
+    Ok(Tag::new("COPY").with_rows(rows.len()))
+}
+
+fn copy_error(e: CopyError) -> ErrorInfo {
+    let mut info = error_info(e.error);
+    info.where_context = e.place;
+    info
+}
+
+impl Connection {
+    /// Handles what comes from a client during a `COPY … FROM STDIN`. `is_extended` says that the statement was
+    /// prepared.
+    async fn on_copy<C>(
+        &self,
+        client: &mut C,
+        message: PgWireFrontendMessage,
+        is_extended: bool,
+    ) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let mut session = self.session.lock().await;
+        let (outcomes, error) = match message {
+            PgWireFrontendMessage::CopyData(copy) => {
+                let result = run(copy.data.len(), session.copy_data(&copy.data)).await?;
+                match result {
+                    Ok(()) => return Ok(()),
+                    Err(e) => (Vec::new(), Some(e)),
+                }
+            }
+            // How much work this is isn't known.
+            PgWireFrontendMessage::CopyDone(_) => run(usize::MAX, session.end_copy()).await?,
+            PgWireFrontendMessage::CopyFail(fail) => {
+                (Vec::new(), Some(session.stop_copy(&fail.message)))
+            }
+            // Some clients send these right after the statement, before the rows.
+            PgWireFrontendMessage::Flush(_) | PgWireFrontendMessage::Sync(_) => return Ok(()),
+            _ => {
+                session.fail();
+                let message = "unexpected message type during COPY from stdin";
+                let error = SqlError::new(code::PROTOCOL, message);
+                (Vec::new(), Some(error.into()))
+            }
+        };
+        let error = error.map(copy_error);
+        if !is_extended {
+            return send_results(client, &session, outcomes, error).await;
+        }
+        client.set_transaction_status(transaction_status(&session));
+        if let Some(e) = error {
+            return Err(PgWireError::UserError(Box::new(e)));
+        }
+        for outcome in outcomes {
+            if let Response::Execution(tag) = response(outcome, &Format::UnifiedText)? {
+                send_execution_response(client, tag).await?;
+            }
+        }
+        // `Sync` comes next, and gets the answer that the client can go on.
+        client.set_state(PgWireConnectionState::AwaitingSync);
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl StartupHandler for Connection {
     async fn on_startup<C>(
@@ -417,26 +578,7 @@ impl SimpleQueryHandler for Connection {
         client.set_state(PgWireConnectionState::QueryInProgress);
         let mut session = self.session(client.transaction_status()).await;
         let (outcomes, error) = run(query.query.len(), session.run_script(&query.query)).await?;
-        let status = transaction_status(&session);
-        for outcome in outcomes {
-            match response(outcome, &Format::UnifiedText)? {
-                Response::Query(rows) => send_query_response(client, rows, true).await?,
-                Response::Execution(tag)
-                | Response::TransactionStart(tag)
-                | Response::TransactionEnd(tag) => send_execution_response(client, tag).await?,
-                _ => {
-                    let empty = PgWireBackendMessage::EmptyQueryResponse(EmptyQueryResponse::new());
-                    client.feed(empty).await?;
-                }
-            }
-        }
-        if let Some(e) = error {
-            let e = PgWireBackendMessage::ErrorResponse(error_info(e).into());
-            client.feed(e).await?;
-        }
-        client.set_state(PgWireConnectionState::ReadyForQuery);
-        client.set_transaction_status(status);
-        send_ready_for_query(client, status).await
+        send_results(client, &session, outcomes, error.map(error_info)).await
     }
 
     async fn do_query<C>(&self, _: &mut C, _: &str) -> PgWireResult<Vec<Response>>
@@ -469,7 +611,12 @@ impl ExtendedQueryHandler for Connection {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        self._on_execute(&mut Unflushed(client), message).await
+        self._on_execute(&mut Unflushed(client), message).await?;
+        // The client sends the rows once it knows that they are wanted.
+        if let PgWireConnectionState::CopyInProgress(_) = client.state() {
+            client.flush().await?;
+        }
+        Ok(())
     }
 
     async fn on_describe<C>(&self, client: &mut C, message: Describe) -> PgWireResult<()>
@@ -551,6 +698,14 @@ impl ExtendedQueryHandler for Connection {
         };
         let outcome = run(statement.len, execute).await?;
         match outcome {
+            Ok(Outcome::CopyOut {
+                format,
+                columns,
+                rows,
+            }) => {
+                let tag = send_copy(client, &format, &columns, &rows).await?;
+                Ok(Response::Execution(tag))
+            }
             Ok(outcome) => response(outcome, &portal.result_column_format),
             Err(e) => {
                 // A failed COMMIT ends the transaction, which the library can't know.
@@ -659,7 +814,7 @@ fn parameters(portal: &Portal<Statement>) -> Result<Vec<Value>, SqlError> {
             return Value::from_binary(bytes, *ty);
         }
         let text = std::str::from_utf8(bytes)
-            .map_err(|_| SqlError::new("22021", "a parameter is not valid UTF-8"))?;
+            .map_err(|_| SqlError::new(code::NOT_UTF8, "a parameter is not valid UTF-8"))?;
         Value::parse(text, *ty)
     });
     all.collect()
@@ -684,6 +839,12 @@ fn response(outcome: Outcome, format: &Format) -> PgWireResult<Response> {
             "COMMIT" | "ROLLBACK" => Response::TransactionEnd(Tag::new(tag)),
             tag => Response::Execution(Tag::new(tag)),
         },
+        Outcome::CopyIn { is_binary, columns } => {
+            let format = i8::from(is_binary);
+            Response::CopyIn(CopyResponse::new(format, columns, stream::empty()))
+        }
+        // This has a function of its own.
+        Outcome::CopyOut { .. } => Response::Execution(Tag::new("COPY")),
         Outcome::Changed { tag, count } => Response::Execution(Tag::new(tag).with_rows(count)),
         Outcome::Rows { tag, columns, rows } => {
             let types: Vec<_> = columns.iter().map(|c| c.ty).collect();

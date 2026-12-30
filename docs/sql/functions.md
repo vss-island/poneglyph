@@ -59,6 +59,7 @@
 | `encode(bytes, 'hex')`, `decode(text, 'hex')` | [Bytes](types.md#binary-data) as text and back, also as `base64` and `escape` |
 | `octet_length(x)` | The number of bytes of a text or `bytea` |
 | `quote_ident(name)` | The name as it has to be written in SQL |
+| `quote_literal(x)`, `quote_nullable(x)` | The value as it has to be written in SQL. For a null, the second one returns the text `NULL` |
 | `ARRAY[…]`, `ARRAY(SELECT …)`, `list[1]` | Make an array, and get an element, counted from 1 |
 | `cardinality(list)`, `array_length(list, 1)` | The number of elements |
 | `list[2:3]`, `trim_array(list, n)` | The elements from one position to another one, or all but the last `n` |

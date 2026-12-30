@@ -411,6 +411,8 @@ pub(crate) struct Column {
 
 /// What a stored definition adds to the type of the items for an array of them.
 const ARRAYS: i64 = 100;
+/// What it adds to the length of a `char(n)`.
+const CHARS: i64 = 1_000;
 /// Comes before the position of a column that is named by it. No other name can have such a character.
 const POSITION: &str = "\0#";
 /// The name of all dropped columns. No other name can have such a character.
@@ -421,6 +423,8 @@ pub(crate) enum Limit {
     None,
     /// `varchar(n)`, in characters.
     Length(u32),
+    /// `char(n)`. The spaces at the end are gone already.
+    Char(u32),
     /// `numeric(precision, scale)`.
     Digits(u32, u32),
     /// `timestamptz(n)` and the like: the decimal places of the seconds.
@@ -456,6 +460,9 @@ impl Numbered {
 
 /// The number that stands for a type in a definition. `None` if no column of a table can have it.
 pub(super) fn stored_code(ty: Type) -> Option<i64> {
+    if let Type::Char(length) = ty {
+        return Some(CHARS + i64::from(length));
+    }
     let item = match ty {
         Type::Vector(_) => return None,
         _ => ty.element(),
@@ -469,7 +476,15 @@ pub(super) fn stored_code(ty: Type) -> Option<i64> {
     })
 }
 
+/// Whether only definitions from version 14 on have it.
+fn is_new_type(ty: Type) -> bool {
+    ty.element().is_some() || matches!(ty, Type::Char(_))
+}
+
 pub(super) fn stored_type(code: i64) -> Option<Type> {
+    if code >= CHARS {
+        return Some(Type::Char(u32::try_from(code - CHARS).ok()?));
+    }
     let place = |code: i64| Type::ALL.get(usize::try_from(code).ok()?).copied();
     match code >= ARRAYS {
         true => place(code - ARRAYS)?.array(),
@@ -538,6 +553,10 @@ impl Limit {
             (Self::Length(max), Value::Text(text)) => {
                 Ok(Value::Text(text.chars().take(max as usize).collect()))
             }
+            (Self::Char(max), Value::Text(text)) => {
+                let text: String = text.chars().take(max as usize).collect();
+                Ok(Value::Text(text.trim_end_matches(' ').into()))
+            }
             (limit, Value::Array(items)) if limit != Self::None => {
                 let items = items.iter().map(|item| limit.fit(item.clone()));
                 Value::array(items.collect::<Result<_, _>>()?)
@@ -559,6 +578,10 @@ impl Limit {
                     return Err(SqlError::new(code::TOO_LONG, message));
                 }
                 Value::Text(kept.into())
+            }
+            (Limit::Char(max), Value::Text(text)) if text.chars().count() > max as usize => {
+                let message = format!("value too long for type character({max})");
+                return Err(SqlError::new(code::TOO_LONG, message));
             }
             (Limit::Digits(precision, scale), Value::Numeric(n)) => {
                 let n = n.with_scale_round(scale.into(), RoundingMode::HalfUp);
@@ -876,7 +899,7 @@ impl Table {
         let has_action =
             |r: &Reference| (r.on_delete, r.on_update) != (Action::Nothing, Action::Nothing);
         let version = match &self.placed_by {
-            Some(_) if self.columns.iter().any(|c| c.ty.element().is_some()) => 14,
+            Some(_) if self.columns.iter().any(|c| is_new_type(c.ty)) => 14,
             Some(_) if self.references.iter().any(has_action) => 12,
             Some(_) if self.references.iter().any(is_deferrable) => 10,
             Some(_) if has_unchecked => 8,
@@ -896,6 +919,7 @@ impl Table {
                 Limit::Length(n) => [1, n, 0],
                 Limit::Digits(p, s) => [2, p, s],
                 Limit::Seconds(n) => [3, n, 0],
+                Limit::Char(n) => [4, n, 0],
             };
             for n in limit {
                 put(Value::Int(n.into()));
@@ -984,7 +1008,7 @@ impl Table {
                 return None;
             };
             let ty = stored_type(int(input)?)?;
-            if version < 14 && ty.element().is_some() {
+            if version < 14 && is_new_type(ty) {
                 return None;
             }
             let [kind, a, b] = [int(input)?, int(input)?, int(input)?];
@@ -994,6 +1018,7 @@ impl Table {
                 1 => Limit::Length(a),
                 2 => Limit::Digits(a, b),
                 3 => Limit::Seconds(a),
+                4 => Limit::Char(a),
                 _ => return None,
             };
             let not_null = Value::load(input)? == Value::Bool(true);
