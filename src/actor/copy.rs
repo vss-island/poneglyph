@@ -229,8 +229,9 @@ struct Copy {
 
 impl Copy {
     fn follow(&mut self) {
+        // Also if it was only just elected and nobody has heard of it here.
+        self.places.signs.stop(self.shard);
         if let Some(term) = self.leads.take() {
-            self.places.signs.stop(self.shard);
             self.places.follows(self.shard, term);
         }
     }
@@ -308,6 +309,10 @@ fn handle_mail<S: Storage>(
             }
         }
         let (shard, places) = (copy.shard, copy.places.clone());
+        if !replica.is_elected() {
+            // Before the rest, because the copy may have to read much of its log again before it follows.
+            places.signs.stop(shard);
+        }
         let send = |message| {
             places.send_to_copy(shard, &message);
             if let Some(message) = to_repeat(message) {

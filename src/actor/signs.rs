@@ -14,8 +14,10 @@ use super::Places;
 use super::copy::{SIGN_OF_LIFE, TICK};
 use crate::types::ShardId;
 
-/// How long a leader may be busy. If it takes longer, its disk may never answer, and then another copy must take over.
-const MAX_BUSY: Duration = Duration::from_secs(5);
+/// How long to do this. If a leader takes longer, its disk may never answer, and then another copy must take over. The others
+/// wait for at least another second after the last sign. The largest transactions take about a second on a machine that is
+/// overloaded.
+const MAX_BUSY: Duration = Duration::from_secs(2);
 
 /// The last sign of life that each leader on this node has sent to each other copy.
 #[derive(Default)]
@@ -105,10 +107,10 @@ mod tests {
         assert_eq!(due(450), [(1, 2)]);
         assert_eq!(due(700), [(0, 2), (0, 3), (1, 2)]);
         signs.stop(ShardId(1));
-        assert_eq!(due(4_900), [(0, 2), (0, 3)]);
+        assert_eq!(due(1_900), [(0, 2), (0, 3)]);
         // It may never go on.
-        assert_eq!(due(5_200), []);
-        signs.sent(ShardId(0), to(2), at(6_000));
-        assert_eq!(due(6_300), [(0, 2)]);
+        assert_eq!(due(2_100), []);
+        signs.sent(ShardId(0), to(2), at(3_000));
+        assert_eq!(due(3_300), [(0, 2)]);
     }
 }

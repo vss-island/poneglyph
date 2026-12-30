@@ -115,7 +115,7 @@ a shard can come between the parts, but never parts of another message.
   their nodes. An entry has one frame of the log. The messages get lost when the connection breaks, and Raft
   sends again what is still needed. Votes and answers to new entries can overtake messages with entries. So can signs of life of a leader
   with the context `early`, which it sends besides the usual ones, and the answers to them. They only say that
-  the other copy is there. While a leader is busy with something that takes long, its node repeats them for up to 5 seconds. A rejection with the context `lost` says that a copy
+  the other copy is there. While a leader is busy with something that takes long, its node repeats them for up to 2 seconds. A rejection with the context `lost` says that a copy
   [has lost frames](log-format.md#repairing-a-copy). The leader of a shard is the one who says that the shard runs on its node,
   and the epoch is its term.
 - **Where the copies are:** each node says what it knows about that after a new connection, with the number of

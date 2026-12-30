@@ -545,6 +545,11 @@ impl<S: Storage, T> Replica<S, T> {
         Epoch::new(self.raft.raft.term)
     }
 
+    /// Whether Raft takes this copy for the leader. It may not know yet what was confirmed before.
+    pub fn is_elected(&self) -> bool {
+        self.raft.raft.state == StateRole::Leader
+    }
+
     /// The shard, if this copy leads and nothing waits to be confirmed. It may only be used to read and
     /// for work on the store.
     pub fn shard(&mut self) -> Option<&mut Shard<Proposals, T>> {

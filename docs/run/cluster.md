@@ -57,8 +57,7 @@ poneglyph --cluster cluster.txt --show-shards
 ## When a node is lost
 
 With several copies, nothing has to be done at once. Another copy takes over the shards that the node led, usually within two seconds, and
-has everything that was confirmed. If the node still
-runs and only its disk hangs, it can take five seconds longer. A node that comes back catches up by itself.
+has everything that was confirmed. If the node still runs and only its disk hangs, it can take two seconds longer. A node that comes back catches up by itself.
 
 A transaction that was running may be reported with an unknown outcome (`08007`). Send it again with the same ids. If it had an `UPDATE` or
 `DELETE`, look first whether it was made, because those would do their work a second time. A new row with an id of its own in the
