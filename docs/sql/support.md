@@ -42,11 +42,12 @@ into the box to search this page.
 | `VALUES` as a query | Yes | |
 | `PRIMARY KEY`, `NOT NULL`, `CHECK`, `DEFAULT` | Yes | |
 | `UNIQUE` | Mostly | No `NULLS NOT DISTINCT` or `DEFERRABLE` |
-| `REFERENCES`, `FOREIGN KEY` | Mostly | To a primary key. No `ON DELETE CASCADE`, `SET NULL` or `SET DEFAULT`. See [Constraints](constraints.md) |
+| `REFERENCES`, `FOREIGN KEY` | Mostly | To a primary key, also `DEFERRABLE`. No `ON DELETE CASCADE`, `SET NULL` or `SET DEFAULT`. See [Constraints](constraints.md) |
 | `EXCLUDE` constraints | No | |
 | `BEGIN`, `COMMIT`, `ROLLBACK` | Yes | `READ COMMITTED` and `READ ONLY` |
 | `REPEATABLE READ`, `SERIALIZABLE` | No | Read with `FOR UPDATE` what has to stay the same |
 | `SAVEPOINT`, `ROLLBACK TO`, `RELEASE` | Yes | |
+| `SET CONSTRAINTS` | Yes | For [foreign keys that are `DEFERRABLE`](constraints.md#deferred-foreign-keys) |
 | `LOCK TABLE`, advisory locks | No | Nothing in Poneglyph waits for a lock |
 | `BACKUP TO` | Yes | Not in Postgres. See [Backups](../run/backups.md) |
 | `boolean`, `smallint`, `integer`, `bigint`, `numeric` | Yes | See [Data types](types.md) |

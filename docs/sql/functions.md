@@ -24,6 +24,7 @@
 | `array_to_string(list, ', ')` | The elements as one text |
 | `json_build_object('key', value, …)` | A JSON object. Its type is `text` here |
 | `current_setting('timezone')` | A setting |
+| `set_config('application_name', 'shop', false)` | Returns the setting. Like `SET`, it only takes values that change nothing here |
 | `count(*)`, `count(x)`, `sum(x)`, `avg(x)`, `min(x)`, `max(x)` | [Aggregate functions](#aggregate-functions) |
 | `bool_and(x)`, `every(x)`, `bool_or(x)` | Whether all or any are true |
 | `array_agg(x ORDER BY y)`, `string_agg(x, ', ' ORDER BY y)` | All values as an array or a text |

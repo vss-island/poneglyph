@@ -67,7 +67,29 @@ ERROR:  23503: insert or update on table "entries" violates foreign key constrai
 - Whether that row is there is checked at the `COMMIT`. `INSERT … ON CONFLICT DO NOTHING` needs it also for a row that is skipped.
 - A `DELETE` fails at once if there are rows that refer to one of its rows. To find them, it reads the whole other table, unless the
   foreign key is at the start of its primary key or of an index.
-- `ON DELETE CASCADE`, `SET NULL` and `SET DEFAULT` don't exist, and neither does `DEFERRABLE`. Delete the other rows first, which can be in the
-  same transaction.
+- `ON DELETE CASCADE`, `SET NULL` and `SET DEFAULT` don't exist. Delete the other rows first, or last if the foreign key is
+  [deferred](#deferred-foreign-keys). That can be in the same transaction.
 - The new row and the one that it refers to are often on different shards. Then the foreign key turns an `INSERT` on one shard into a
   transaction across two. [How much that costs](../benchmarks.md#foreign-keys).
+
+### Deferred foreign keys
+
+With `DEFERRABLE INITIALLY DEFERRED`, a `DELETE` and a savepoint don't look at the foreign key either. So the statements of a transaction can
+come in any order, and the `COMMIT` checks everything:
+
+```sql
+CREATE TABLE cards (
+    id integer PRIMARY KEY,
+    account integer REFERENCES accounts DEFERRABLE INITIALLY DEFERRED
+);
+INSERT INTO accounts VALUES (3, 'NL-03', 0);
+INSERT INTO cards VALUES (30, 3);
+
+BEGIN;
+DELETE FROM accounts WHERE id = 3;
+DELETE FROM cards WHERE account = 3;
+COMMIT;
+```
+
+`SET CONSTRAINTS` changes this for the rest of the transaction, for a foreign key that is `DEFERRABLE`. `SET CONSTRAINTS ALL IMMEDIATE` also checks at
+once what has waited.

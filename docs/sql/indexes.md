@@ -18,6 +18,7 @@ It also makes `ORDER BY … LIMIT` read only the first rows, in both directions,
 - **If several indexes help,** the one that has the most columns with a condition is used, whatever the number of rows that it finds. If that is
   most of the table, it is slower than without an index.
 - **Don't index a balance.** Many transactions can't add to a row at once if the column that they change is in an index.
+- **It always has the order of the bytes.** So `varchar_pattern_ops` and `text_pattern_ops` are accepted and change nothing.
 - **`CREATE UNIQUE INDEX` doesn't exist.** Use a [`UNIQUE` constraint](constraints.md#unique). Indexes with `WHERE`, `INCLUDE`, `DESC` or expressions
   don't exist either.
 
