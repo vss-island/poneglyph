@@ -10,7 +10,7 @@ never happen in part, sums that every reader sees as of one instant, and an appe
 library. There are backups and copies of the shards on other machines, but no passwords yet, and the on-disk format may
 still change. Don't keep real money in it.
 
-**[Read the documentation](docs/SUMMARY.md)**
+**[Read the documentation](https://vss96.github.io/poneglyph/)**, or the same pages [in this repository](docs/SUMMARY.md).
 
 ## Start it
 
@@ -83,4 +83,4 @@ the pages in `docs/`. Their SQL examples are tests too: `cargo test --test docs`
 
 `mdbook serve --open` shows the documentation as a website, with [mdBook](https://rust-lang.github.io/mdBook/) 0.5.4
 from `cargo install --locked mdbook@0.5.4`. Every change on `main` publishes it at
-<https://vss96.github.io/poneglyph/>, once Pages is turned on in the settings of the repository.
+<https://vss96.github.io/poneglyph/>.
