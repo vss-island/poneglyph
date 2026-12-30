@@ -3,7 +3,8 @@
 Each shard is an actor. It owns its rows and its own log, and handles one message at a time, so nobody else
 changes them. Messages that arrive while the disk is syncing are handled together with the next sync. If a
 transaction writes to more than one shard, they send each other messages, and each holds its part until one
-of them logs the decision. `src/shard.rs` describes that protocol.
+of them logs the decision. `src/shard.rs` describes that protocol. If all of these shards are on one node and rest, the thread of the client
+does all of their steps itself, and syncs one [journal](log-format.md#the-journal) instead of each log (`src/together.rs`).
 
 A `SELECT` doesn't need a message if all of its shards are on the same node and rest. Then the thread that runs it looks
 at them itself, at all of them at the same moment. Each shard has a lock for that, and holds it alone while it changes something.
@@ -47,6 +48,7 @@ on the node that got the query. If the conditions name the columns that decide t
 | `src/backup.rs` | Backups and restoring them, described in [docs/backup-format.md](backup-format.md) |
 | `src/store/`, `src/entry.rs` | The store and what is in it, described in [docs/store-format.md](store-format.md) |
 | `src/log.rs`, `src/record.rs` | The log, described in [docs/log-format.md](log-format.md) |
+| `src/together.rs`, `src/journal.rs` | Transactions across shards that one thread has to itself, and the file that it syncs instead of their logs |
 | `src/replica/` | One of several copies of a shard, which agree through Raft. `src/actor/copy.rs` runs it on a node |
 | `src/types.rs`, `src/numbers.rs` | What all of these share. A time, a position in the log or the number of a table is a type of its own, so that the compiler notices when they are mixed up |
 | `src/sql/` | SQL: `plan.rs`, `plan/` and `bind.rs` resolve names and types, `session.rs` runs statements, and `templates.rs` keeps the plans of those that differ only in their values |

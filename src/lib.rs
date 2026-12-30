@@ -10,6 +10,7 @@ mod cluster;
 mod connection;
 mod entry;
 mod indexes;
+mod journal;
 mod ledger;
 mod log;
 mod numbers;
@@ -27,6 +28,7 @@ mod sql;
 mod state;
 mod storage;
 mod store;
+mod together;
 mod types;
 mod watchers;
 

@@ -2013,9 +2013,18 @@ impl Session {
             .transaction
             .get_or_insert_with(|| Open::new(true, &self.numbers));
         let returning = change.returning.as_ref();
-        // This waits for the shards, and there may be many rows.
-        let (count, output) = block_in_place(|| {
-            let (mut found, answers) = change::find(&self.db, change, params, now, open.before())?;
+        let quick = change::find_quickly(&self.db, change, params, now, open.before());
+        // With other keys, or with checks at once, it has to look at more rows.
+        let sets_no_keys = (change.set.as_ref())
+            .is_some_and(|targets| !targets.iter().any(|t| change.table.is_special(*t)));
+        // Other clients share this thread.
+        let returns_quickly = returning.is_none_or(|r| !r.output.iter().any(Expr::can_take_long));
+        let is_quick = quick.is_some() && sets_no_keys && returns_quickly && !open.has_savepoints();
+        let change_them = || {
+            let (mut found, answers) = match quick {
+                Some(found) => (found?, Answers::default()),
+                None => change::find(&self.db, change, params, now, open.before())?,
+            };
             open.note_looks();
             open.pin_kept();
             // As in Postgres, a statement changes a row only once.
@@ -2044,7 +2053,12 @@ impl Session {
             open.change_rows(&self.db, &change.table, found, vec![step])?;
             open.check_changed(&self.db, &change.table, changed)?;
             Ok::<_, SqlError>((count, output))
-        })?;
+        };
+        let (count, output) = match is_quick {
+            true => change_them(),
+            // This waits for the shards, and there may be many rows.
+            false => block_in_place(change_them),
+        }?;
         if alone {
             self.commit().await?;
         }

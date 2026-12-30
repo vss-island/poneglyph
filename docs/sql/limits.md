@@ -26,7 +26,8 @@ The number of shards is fixed when a database is created.
 
 - **A search without a condition on the first columns of the primary key or an index looks at every row.** It takes turns with
   transactions, and slows them down meanwhile. The whole result is built in memory.
-- **A transaction across shards needs two disk syncs,** one after another, before the caller gets its answer. Within a shard it needs one.
+- **A transaction across shards can need two disk syncs,** one after another, before the caller gets its answer. It needs one if all
+  shards are on one node, have no copies and aren't busy. Within a shard it always needs one.
 - **Changes of the same row across shards take turns,** unless they [only add to it](../guides/design-tables.md#keep-busy-rows-cheap).
 
 ## Disk and memory

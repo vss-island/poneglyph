@@ -17,6 +17,7 @@ use crate::cluster::Cluster;
 use crate::cluster::link::{self, Link, Network};
 use crate::cluster::moving::MoverThreads;
 use crate::cluster::node_file::{self, LogEnd, NodeFile, OwnFile};
+use crate::journal::Journal;
 use crate::log::{FILE_HEADER_LEN, Log, LogIdentity, RESERVE};
 use crate::numbers::{Epoch, ShardCount, Time};
 use crate::pace::Pace;
@@ -27,7 +28,7 @@ use crate::shard::{Scope, Shard, recover_all};
 use crate::sql::error::SqlError;
 use crate::sql::select::{PartResult, Running, Scan};
 use crate::state::{State, Table};
-use crate::storage::{Directory, FsDirectory, StorageError, sync_dir};
+use crate::storage::{Directory, FsDirectory, StorageError, StoredFile, sync_dir};
 use crate::types::{CommitReceipt, Error, Reject, ShardId, Transaction};
 
 /// The manifest is a log header under this shard number. It is written last, so its presence
@@ -40,6 +41,8 @@ pub(crate) const MANIFEST_SHARD: ShardId = ShardId(u16::MAX);
 const MEMORY: usize = 256 << 20;
 /// A shard with more than this would take too long to restart, and to prepare what it writes.
 const MAX_MEMORY_PER_SHARD: usize = 16 << 20;
+/// The file of the [`Journal`].
+const JOURNAL: &str = "JOURNAL";
 const MIN_MEMORY_PER_SHARD: usize = 1 << 20;
 
 /// The files and shards of an open database, below SQL.
@@ -133,9 +136,11 @@ impl Ledger {
         refuse_existing_history(dir)?;
 
         // What a crash during an earlier attempt left may be for something else.
-        match fs::remove_file(dir.join(node_file::NAME)) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
+        for name in [node_file::NAME, JOURNAL] {
+            match fs::remove_file(dir.join(name)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
         }
         let shards: Vec<_> = match &node {
             Some(node) => node.shards.iter().map(|h| h.shard).collect(),
@@ -227,6 +232,7 @@ impl Ledger {
             }
         };
 
+        let journal = open_journal(dir, &manifest)?;
         // Open every log before starting any thread, so a damaged one leaves nothing running.
         let copies = node_file.as_ref().map_or(Vec::new(), NodeFile::copies);
         let count = own_shards.len() + copies.len();
@@ -246,7 +252,12 @@ impl Ledger {
         });
         let shards = shards.into_iter().zip(own_shards);
         let shards = shards.map(|(shard, (_, epoch))| (shard, epoch));
-        let actors = ActorSystem::start(shards.collect(), manifest.shard_count, links.collect())?;
+        let actors = ActorSystem::start(
+            shards.collect(),
+            manifest.shard_count,
+            links.collect(),
+            Some(journal),
+        )?;
         let actors = Arc::new(actors);
         if let Some(file) = &node_file {
             learn_members(dir, &manifest, file, actors.places())?;
@@ -795,6 +806,33 @@ fn open_log(dir: &Path, shard: ShardId) -> Result<File, Error> {
     }
 }
 
+/// Finishes the logs of a node, if a crash came before what is in its journal was synced there too.
+fn open_journal(dir: &Path, identity: &LogIdentity) -> Result<Journal, Error> {
+    let path = dir.join(JOURNAL);
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    let is_new = !path.try_exists()?;
+    let file = options.open(&path)?;
+    if is_new {
+        sync_dir(dir)?;
+    }
+    let logs = dir.to_path_buf();
+    let open_log = move |shard| -> io::Result<StoredFile> {
+        let path = log_path(&logs, shard);
+        Ok(Box::new(
+            OpenOptions::new().read(true).write(true).open(path)?,
+        ))
+    };
+    let journal = Journal::open(Box::new(file), identity.database, open_log);
+    journal.map_err(|e| match e {
+        StorageError::Io(e) => Error::Io(e),
+        e => Error::Corrupt {
+            path,
+            detail: e.to_string(),
+        },
+    })
+}
+
 /// Checks every log in `dir` before a new ledger touches any of them.
 ///
 /// A store is only made once there is a manifest. Logs without records are left over from a crash
@@ -900,9 +938,13 @@ mod tests {
                 false => Vec::new(),
             };
             let node = NodeFile::new(1, shards).unwrap();
-            let actors =
-                ActorSystem::start::<File>(Vec::new(), ShardCount::new(1).unwrap(), Vec::new())
-                    .unwrap();
+            let actors = ActorSystem::start::<File>(
+                Vec::new(),
+                ShardCount::new(1).unwrap(),
+                Vec::new(),
+                None,
+            )
+            .unwrap();
             learn_members(dir.path(), &identity, &node, actors.places()).unwrap();
             let known = actors.places().members(ShardId(0));
             assert_eq!(known, counts.then_some(members));

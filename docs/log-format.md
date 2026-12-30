@@ -9,6 +9,7 @@ A database is a directory:
 | `shard-NNNNN` | One directory per shard with its [store](store-format.md), which is made from the log. |
 | `shard-NNNNN.vote`, `.end` | Only for [copies of a shard](#copies-of-a-shard) |
 | `shard-NNNNN.damaged-…` | What was cut off a damaged log of a copy, from this byte on. It is deleted once the copy has everything again. |
+| `JOURNAL` | [The last transactions](#the-journal) across shards. A crashed database needs it. |
 | `LOCK` | Locked while a process has the database open. |
 
 All integers are little-endian. Checksums are CRC-32 (IEEE).
@@ -27,7 +28,7 @@ All integers are little-endian. Checksums are CRC-32 (IEEE).
 ## Frame
 
 A frame is a batch of records written with one sync. The next frame is not written until that sync
-has returned.
+has returned. The only exception are frames that are in [the journal](#the-journal): that was synced instead of the log.
 
 | Offset | Size | Field |
 | --- | --- | --- |
@@ -304,6 +305,47 @@ frame, which can lie in front of it or have any of its parts missing. More zeros
 - If the disk is too full for the space, or a limit on the length of files is in the way, the log goes on without it.
 - Older versions of Poneglyph can take the space for damage. So before you go back to one after a crash, start this
   version and stop it again.
+
+## The journal
+
+A transaction across shards of one node adds frames to several logs. If one thread has all of these shards to itself for a
+moment, it writes all of these frames to `JOURNAL` first, as one bundle, and syncs only that. Then it adds them to the logs,
+without a sync. When a database is opened, the frames in the journal are written to their places in the logs again, before
+anything else is done with these. So after a crash either all of a transaction is there or nothing.
+
+The file begins with this header. The bundles start at byte 4096.
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 8 | `PONEJRNL` |
+| 8 | 4 | Version, 1 |
+| 12 | 16 | Database id |
+| 28 | 8 | How often the journal was opened |
+
+A bundle:
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 4 | `PGJB` |
+| 4 | 4 | Checksum of the rest of the bundle |
+| 8 | 8 | Length of the pieces |
+| 16 | 8 | Generation. The upper half says how often the journal was opened |
+| 24 | 4 | Number of the bundle in this generation, from 0 |
+| 28 | | Pieces: shard number (2 bytes), offset in its log (8), length (4), and the bytes |
+
+The bundles that count are the first one and those after it with the same generation and the next number, up to the first
+that isn't intact. All that comes later is older, or was never confirmed. An offset of 2⁶⁴ − 1 means that everything before it is in the
+log of this shard. That is written before the log can be moved or replaced.
+
+When 4 MiB are full, the logs are synced, and the first bundle is overwritten with zeros. After another sync, the journal begins
+again at byte 4096 with the next generation. If a bundle is in the journal, but can't be added to one of its logs, the journal
+isn't used any more until the database is opened again.
+
+- Shards with copies don't use it. Neither do transactions within one shard.
+- **Whoever copies the files of a crashed database has to copy the journal, too.** Without it, a transaction that was confirmed can be
+  missing, or there in part.
+- Versions of Poneglyph from before the journal don't read it. So before you go back to one after a crash, start this version and stop
+  it again.
 
 ## Failed writes
 
