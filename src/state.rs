@@ -716,14 +716,27 @@ impl State {
             let (key, is_cut) = IndexEntry::row_key(&entry, &value.value)
                 .ok_or_else(|| unreadable("an entry of an index"))?;
             let row = self.row_with_key(index.table, key, at)?;
-            let row = row.filter(|row| index.fits(&entry, key, &row.value));
+            // What is there now always fits.
+            let row = row.filter(|row| at == Time::MAX || index.fits(&entry, key, &row.value));
             let row = row.map(|row| (key.into(), row));
             Ok(Indexed { entry, is_cut, row })
         }))
     }
 
+    /// Reads the entries of an index that are there now, without their rows. The index must be
+    /// [usable](Self::usable) now. Then each of them has a row with its values.
+    pub fn entries_now(
+        &self,
+        index: TableNumber,
+        range: &RowRange,
+        direction: Direction,
+    ) -> Result<Entries<'_>, StorageError> {
+        let keys = entry::index_keys(index, range);
+        Ok(Entries(self.store.scan_in(keys, direction)?))
+    }
+
     /// Like [`Self::row_at`], without the place of the row.
-    fn row_with_key(
+    pub fn row_with_key(
         &self,
         table: TableNumber,
         key: &[u8],
@@ -1812,6 +1825,42 @@ fn unreadable(what: &str) -> StorageError {
     StorageError::CorruptStore {
         file: "an entry".into(),
         detail: format!("{what} can't be read"),
+    }
+}
+
+/// See [`State::entries_now`].
+pub(crate) struct Entries<'a>(Scan<'a>);
+
+/// An entry of an index in the store.
+pub(crate) struct EntryNow<'a> {
+    /// The values, then the key of the row.
+    pub entry: &'a [u8],
+    pub row_key: &'a [u8],
+    /// Whether the values can have been cut off.
+    pub is_cut: bool,
+}
+
+impl Entries<'_> {
+    pub fn next(&mut self) -> Result<Option<EntryNow<'_>>, StorageError> {
+        loop {
+            if !self.0.next()? {
+                return Ok(None);
+            }
+            if self.0.value().is_some() {
+                break;
+            }
+        }
+        let found = entry::decode_row_key(self.0.key()).and_then(|entry| {
+            let (row_key, is_cut) = IndexEntry::row_key(entry, self.0.value()?)?;
+            Some(EntryNow {
+                entry,
+                row_key,
+                is_cut,
+            })
+        });
+        found
+            .map(Some)
+            .ok_or_else(|| unreadable("an entry of an index"))
     }
 }
 

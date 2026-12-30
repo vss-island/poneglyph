@@ -11,16 +11,43 @@ pub(super) struct WaitingRead {
     pub(super) first: Option<(Scope, Time)>,
 }
 
+/// Answers a read. Returns what is left of it if it has to pause.
+pub(crate) fn read(state: &State, read: ReadFn, pace: &Pace) -> Option<Rest> {
+    // A read changes nothing, so if one panics, the shard is still good. The caller sees that its
+    // answer never comes.
+    match catch_unwind(AssertUnwindSafe(|| read(Ok(state), pace))) {
+        Ok(rest) => rest,
+        // The reads of the simulation check what they see, and that must fail the test.
+        Err(panic) if cfg!(test) => resume_unwind(panic),
+        Err(_) => None,
+    }
+}
+
 impl<S: Storage, T> Shard<S, T> {
     pub(super) fn read(&mut self, read: ReadFn, pace: &Pace) {
-        // A read changes nothing, so if one panics, the shard is still good. The caller sees that its
-        // answer never comes.
-        match catch_unwind(AssertUnwindSafe(|| read(Ok(&self.state), pace))) {
-            Ok(rest) => self.paused.extend(rest),
-            // The reads of the simulation check what they see, and that must fail the test.
-            Err(panic) if cfg!(test) => resume_unwind(panic),
-            Err(_) => {}
-        }
+        let rest = reads::read(&self.state, read, pace);
+        self.paused.extend(rest);
+    }
+
+    /// The read that has paused for the longest time.
+    pub fn next_paused(&mut self) -> Option<Rest> {
+        self.paused.pop_front()
+    }
+
+    /// Keeps what is left of some reads for later.
+    pub fn pause(&mut self, reads: impl IntoIterator<Item = Rest>) {
+        self.paused.extend(reads);
+    }
+
+    /// The state for a read that can be done right now, because there is nothing that it has to wait for. See
+    /// [`Input::Read`] for all others.
+    ///
+    /// If this gives the states of several shards at the same moment, a transaction is in all of them or in none: from
+    /// before it is decided until a shard has posted it, that shard holds something for it.
+    pub fn settled(&self, scope: &Scope) -> Option<&State> {
+        assert!(!self.is_unconfirmed, "it may be taken back");
+        let is_settled = !self.state.has_holds() || self.unsettled(scope.clone()).is_empty();
+        is_settled.then_some(&self.state)
     }
 
     /// Whether a read has paused.

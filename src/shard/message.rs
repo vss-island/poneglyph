@@ -90,16 +90,17 @@ pub(crate) enum Scope {
 /// If it takes longer than its [`Pace`], it returns the rest of its work, which goes on after some
 /// requests of others. The state is a later one then, so it must only look at what doesn't change
 /// any more, which is everything up to the time of a [`Scope::Snapshot`].
-pub(crate) type ReadFn = Box<dyn FnOnce(Result<&State, ShardId>, &Pace) -> Option<Rest> + Send>;
+pub(crate) type ReadFn =
+    Box<dyn FnOnce(Result<&State, ShardId>, &Pace) -> Option<Rest> + Send + Sync>;
 
 /// What is left of a read that has paused.
 pub(crate) struct Rest(pub ReadFn);
 
 /// Gets the end of a shard's log.
-pub(crate) type TellEnd = Box<dyn FnOnce(LogPosition) + Send>;
+pub(crate) type TellEnd = Box<dyn FnOnce(LogPosition) + Send + Sync>;
 
 /// Gets the time of a shard.
-pub(crate) type TellTime = Box<dyn FnOnce(Time) + Send>;
+pub(crate) type TellTime = Box<dyn FnOnce(Time) + Send + Sync>;
 
 /// `T` says where a reply goes. The shard only stores it and hands it back.
 pub(crate) enum Input<T> {

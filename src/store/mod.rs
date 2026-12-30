@@ -11,6 +11,7 @@
 //! There are no threads. [`Store::work`] does a small part of the writing and merging, and the shard
 //! calls it between requests.
 
+mod cache;
 mod manifest;
 mod memtable;
 mod run;
@@ -20,9 +21,10 @@ use std::sync::Arc;
 
 use crate::log::LogIdentity;
 use crate::storage::{Directory, StorageError};
+use cache::Cache;
 use manifest::{Loaded, Manifest, RunEntry};
 use memtable::Memtable;
-use run::{Run, RunWriter};
+use run::{Keep, Run, RunWriter};
 use scan::Origin;
 
 pub(crate) use manifest::Checkpoint;
@@ -46,6 +48,7 @@ pub(crate) struct Store {
     directory: Box<dyn Directory>,
     identity: LogIdentity,
     filter_key: FilterKey,
+    cache: &'static Cache,
     /// The table in memory is full at this size.
     limit: usize,
     table: Memtable,
@@ -138,6 +141,16 @@ impl Store {
         limit: usize,
         filter_key: FilterKey,
     ) -> Result<(Self, Option<Checkpoint>), StorageError> {
+        Self::open_with(directory, identity, limit, filter_key, &cache::SHARED)
+    }
+
+    fn open_with(
+        directory: Box<dyn Directory>,
+        identity: LogIdentity,
+        limit: usize,
+        filter_key: FilterKey,
+        cache: &'static Cache,
+    ) -> Result<(Self, Option<Checkpoint>), StorageError> {
         let names = directory.list()?;
         let manifest = match Manifest::load(&*directory, &identity, &names)? {
             Loaded::Found(manifest) => Some(manifest),
@@ -158,7 +171,7 @@ impl Store {
         }
         let mut runs = Vec::new();
         for entry in entries {
-            let run = Run::open(&*directory, identity, entry.number, entry.len)?;
+            let run = Run::open(&*directory, identity, entry.number, entry.len, cache)?;
             runs.push(LeveledRun {
                 level: entry.level,
                 run: Arc::new(run),
@@ -169,6 +182,7 @@ impl Store {
             directory,
             identity,
             filter_key,
+            cache,
             limit,
             table: Memtable::default(),
             frozen: None,
@@ -210,7 +224,7 @@ impl Store {
             if filter_key.is_some_and(|k| !run.may_contain(k)) {
                 continue;
             }
-            let cursor = run::Cursor::at_or_after(Arc::clone(run), key)?;
+            let cursor = run::Cursor::at_or_after(Arc::clone(run), key, Keep::Yes)?;
             if cursor.is_valid() && cursor.entry().0 == key {
                 return Ok(cursor.entry().1.map(<[u8]>::to_vec));
             }
@@ -229,7 +243,7 @@ impl Store {
             let run = &r.run;
             filter_key.is_none_or(|k| run.may_contain(k))
         });
-        let runs = runs.map(|r| Origin::Run(Arc::clone(&r.run)));
+        let runs = runs.map(|r| Origin::Run(Arc::clone(&r.run), Keep::Yes));
         let frozen = self.frozen.as_ref().map(|f| &f.table);
         std::iter::once(&self.table)
             .chain(frozen)
@@ -336,6 +350,7 @@ impl Store {
                         number,
                         frozen.table.len(),
                         self.filter_key,
+                        self.cache,
                     )?,
                     last_key: Vec::new(),
                     forgotten: Forgetter::new(&frozen.forgotten),
@@ -413,10 +428,15 @@ impl Store {
             self.next_number,
             filter_keys as usize,
             self.filter_key,
+            self.cache,
         )?;
         self.next_number += 1;
         let numbers: Vec<_> = inputs.iter().map(|r| r.number).collect();
-        let origins = inputs.into_iter().rev().map(Origin::Run).collect();
+        let origins = inputs
+            .into_iter()
+            .rev()
+            .map(|run| Origin::Run(run, Keep::No))
+            .collect();
         let everything = Keys {
             start: Vec::new(),
             end: vec![u8::MAX],

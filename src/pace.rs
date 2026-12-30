@@ -3,13 +3,15 @@
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
-/// How many rows are read between two looks at the time.
+/// So many that looking at the time takes no time.
 const ROWS_AT_ONCE: u32 = 16;
 
 /// How long a read may go on before it has to pause.
 pub(crate) struct Pace {
     until: Until,
     rows: Cell<u32>,
+    /// How many rows are read between two looks at the time.
+    rows_at_once: u32,
 }
 
 enum Until {
@@ -23,11 +25,23 @@ enum Until {
 impl Pace {
     fn new(until: Until) -> Self {
         let rows = Cell::new(0);
-        Self { until, rows }
+        Self {
+            until,
+            rows,
+            rows_at_once: ROWS_AT_ONCE,
+        }
     }
 
     pub fn time(time: Duration) -> Self {
         Self::new(Until::Time(Instant::now() + time))
+    }
+
+    /// The same, but it looks at the time after every row, because a few large ones can take long.
+    pub fn strict_time(time: Duration) -> Self {
+        Self {
+            rows_at_once: 1,
+            ..Self::time(time)
+        }
     }
 
     #[cfg(test)]
@@ -45,7 +59,7 @@ impl Pace {
         let rows = self.rows.get() + 1;
         self.rows.set(rows);
         match self.until {
-            Until::Time(until) => rows.is_multiple_of(ROWS_AT_ONCE) && Instant::now() >= until,
+            Until::Time(until) => rows.is_multiple_of(self.rows_at_once) && Instant::now() >= until,
             #[cfg(test)]
             Until::Rows(count) => rows >= count,
             Until::End => false,
