@@ -882,6 +882,11 @@ impl Cluster {
         }
     }
 
+    /// Writes what the shards have left for their next batch, so the logs lead to what is in memory.
+    fn write_rest(&mut self) -> Result<(), StorageError> {
+        self.shards.iter_mut().try_for_each(Shard::write_rest)
+    }
+
     /// A transaction across shards must become final after all of its holds, or a consistent read
     /// between them could miss it.
     fn check_timestamps(&self) {
@@ -1123,6 +1128,7 @@ fn random_crashes_never_lose_or_repeat_a_change() {
         c.check_settled();
         c.check_cuts();
 
+        c.write_rest().unwrap();
         // Opening the store, or making it again from the log, must give exactly the state that the
         // live shards built.
         for (i, live) in c.shards.iter().enumerate() {
@@ -1186,6 +1192,8 @@ fn a_transaction_is_whole_after_a_crash_at_any_point() {
             {
                 result = c.step(shard, 1);
             }
+            // That the other shard has it too is only written now, so it can also get lost whole.
+            let result = result.and_then(|()| c.write_rest());
             assert_eq!(result.is_err(), operation <= last);
             c.crash();
             c.set_fuse(None);

@@ -430,6 +430,7 @@ fn rows_change_as_a_whole_and_no_change_gets_lost() {
             assert!([0, TOTAL].contains(&all.amount), "restored a part at {at}");
         }
 
+        c.write_rest().unwrap();
         // What the log says is the same as what the store has.
         for (i, live) in c.shards.iter().enumerate() {
             let mut history = History::default();
