@@ -42,6 +42,10 @@ jobs:
       fail-fast: false
       matrix:
         half: [0, 1]
+    env:
+      # In memory, because the disks here can take three times as long for a sync as on another day. The simulations in `src/`
+      # are what tests that nothing gets lost with the power.
+      TMPDIR: /dev/shm
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal && rustup default stable
@@ -62,6 +66,8 @@ jobs:
     # The newest one that has Postgres 16.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      TMPDIR: /dev/shm
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal && rustup default stable
