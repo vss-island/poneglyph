@@ -389,6 +389,14 @@ impl Prepared {
         }
     }
 
+    /// The cursor of a `FETCH`, which returns rows.
+    pub fn fetched_cursor(&self) -> Option<&str> {
+        match &self.plan {
+            Some(Plan::Fetch(fetch)) if fetch.columns.is_some() => Some(&fetch.name),
+            _ => None,
+        }
+    }
+
     /// The columns of the result, or `None` if there are no rows.
     pub fn columns(&self) -> Option<Vec<OutputColumn>> {
         columns_of(self.plan.as_ref()?)

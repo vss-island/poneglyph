@@ -1022,8 +1022,11 @@ impl Pure {
             (Self::Extract | Self::DatePart, [Value::Text(field), of]) => {
                 let unit = unit_named(field);
                 if !GROWING.contains(&unit.as_str()) {
-                    // The zone is part of the types here, so Postgres doesn't mind.
-                    if !unit.starts_with("timezone") || own_type(of) == Type::Date {
+                    // Postgres doesn't mind that a timestamp has no zone. For `date_part`, a date is one too.
+                    let is_zone = ["timezone", "timezone_hour", "timezone_minute"];
+                    let is_zone = is_zone.contains(&unit.as_str());
+                    let is_date = self == Self::Extract && own_type(of) == Type::Date;
+                    if !is_zone || is_date {
                         // Only to see whether there is such a part.
                         let some = match of {
                             Value::Timestamptz(_) => Value::Timestamptz(0),

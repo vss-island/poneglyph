@@ -123,6 +123,13 @@ def with_psycopg():
                     check([row[0] for row in cursor], list(range(1, 101)))
                     cursor.scroll(-51)
                     check(cursor.fetchone(), (51, decimal.Decimal("25.5")))
+        # psycopg prepares the FETCH by itself, and the next cursor with this name has other columns.
+        for query, row in (("SELECT 1 AS a", (1,)), ("SELECT 'x' AS b, 2.5 AS c", ("x", decimal.Decimal("2.5")))):
+            for binary in (False, True):
+                with connection.transaction():
+                    connection.execute("DECLARE same CURSOR FOR " + query)
+                    found = connection.execute("FETCH 5 FROM same", prepare=True, binary=binary).fetchall()
+                    check(found, [row])
         with connection.pipeline():
             answers = [connection.execute("SELECT %s::int + 1", (n,)) for n in range(5)]
         check([a.fetchone()[0] for a in answers], [1, 2, 3, 4, 5])

@@ -605,6 +605,42 @@ fn the_rows_of_a_union_count() {
     }
 }
 
+/// They stay in memory between the statements.
+#[test]
+fn the_rows_of_a_cursor_count_until_it_is_closed() {
+    let mut client = Client::new();
+    client.ok("CREATE TABLE a (id int PRIMARY KEY, s text)");
+    let text = "x".repeat(1 << 19);
+    for id in 0..20 {
+        client.ok(&format!("INSERT INTO a VALUES ({id}, '{text}')"));
+    }
+    // 10 MiB for each, of 25 MiB.
+    let db = client.session.db.clone();
+    let _taken = db.join_memory.reserve(999 << 20).unwrap();
+    let declare = |name: &str| format!("DECLARE {name} CURSOR WITH HOLD FOR SELECT s FROM a");
+    let all_is_free = || db.join_memory.reserve(25 << 20).is_ok();
+    client.ok(&declare("a"));
+    client.ok("BEGIN");
+    client.ok(&declare("b"));
+    assert_eq!(client.run(&declare("c")), Err("53200".into()));
+    client.ok("ROLLBACK");
+    client.ok(&declare("b"));
+    assert_eq!(client.run(&declare("c")), Err("53200".into()));
+    client.ok("CLOSE a");
+    client.ok(&declare("c"));
+    assert!(!all_is_free());
+    client.ok("CLOSE ALL");
+    assert!(all_is_free());
+    client.ok("BEGIN");
+    client.ok("SAVEPOINT s");
+    client.ok("DECLARE a CURSOR FOR SELECT s FROM a");
+    client.ok("ROLLBACK TO s");
+    assert!(all_is_free());
+    client.ok("DECLARE a CURSOR FOR SELECT s FROM a");
+    client.ok("COMMIT");
+    assert!(all_is_free());
+}
+
 #[test]
 fn a_query_cannot_insert_more_than_a_transaction_can_have() {
     let mut client = Client::new();

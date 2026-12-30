@@ -7,6 +7,8 @@ use sqlparser::ast::Statement;
 
 use super::{Outcome, Session};
 use crate::sql::error::{SqlError, code};
+use crate::sql::interrupt::Steps;
+use crate::sql::memory::{Reserved, size_of_values};
 use crate::sql::plan::{Declaration, Direction, FetchPlan, OutputColumn, Plan, read_fetch};
 use crate::sql::value::Value;
 
@@ -24,6 +26,8 @@ struct Cursor {
     number: usize,
     columns: Vec<OutputColumn>,
     rows: Vec<Vec<Value>>,
+    /// What the rows take. It counts until the cursor is closed.
+    _memory: Reserved,
     /// The row that was fetched last, counted from 1. 0 is before the first row, and one more than there are rows is behind
     /// the last one.
     place: usize,
@@ -170,10 +174,12 @@ impl Session {
         let Outcome::Rows { columns, rows, .. } = outcome else {
             unreachable!("it is a query");
         };
+        let size = rows.iter().map(|row| size_of_values(row)).sum();
         let cursor = Cursor {
             number: 0,
             columns,
             rows,
+            _memory: self.db.join_memory.reserve(size)?,
             place: 0,
             is_held: declaration.is_held,
             is_one_way: declaration.is_one_way,
@@ -199,15 +205,21 @@ impl Session {
                 count: found.len(),
             });
         }
+        let mut steps = Steps::new();
+        let mut rows = Vec::with_capacity(found.len());
+        for i in found {
+            steps.next()?;
+            rows.push(cursor.rows[i].clone());
+        }
         Ok(Outcome::Rows {
             tag: "FETCH",
             columns: cursor.columns.clone(),
-            rows: found.into_iter().map(|i| cursor.rows[i].clone()).collect(),
+            rows,
         })
     }
 
     /// Without a name, all of them.
-    pub(super) fn close_cursor(&mut self, name: Option<&str>) -> Result<Outcome, SqlError> {
+    pub(crate) fn close_cursor(&mut self, name: Option<&str>) -> Result<Outcome, SqlError> {
         let of_transaction = self.transaction.as_mut().map(|open| &mut open.cursors);
         let mut all = of_transaction.into_iter().chain([&mut self.cursors]);
         let Some(name) = name else {

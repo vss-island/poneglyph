@@ -86,14 +86,15 @@ impl Session {
         })))
     }
 
-    /// Plans an `EXECUTE` again that the client has prepared itself, because another statement can have the name by now.
+    /// Plans an `EXECUTE` or `FETCH` again that the client has prepared itself, because another statement or cursor can have the name by now.
     pub(super) fn renewed(&self, prepared: &Prepared) -> Result<Option<Prepared>, SqlError> {
         if !prepared.needs_session() || self.status() == Status::Failed {
             return Ok(None);
         }
         let types: Vec<_> = prepared.params.iter().copied().map(Some).collect();
         let newer = self.prepare_parsed(prepared.statement.as_ref(), &types)?;
-        if newer.columns() != prepared.columns() {
+        // Like in Postgres, a `FETCH` returns what the cursor has now. Drivers ask for the columns of each portal.
+        if newer.fetched_cursor().is_none() && newer.columns() != prepared.columns() {
             return Err(result_has_changed());
         }
         Ok(Some(newer))

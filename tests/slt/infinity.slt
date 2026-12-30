@@ -96,6 +96,17 @@ NULL NULL NULL
 query error (22023)
 SELECT date_part('nothing', 'infinity'::timestamp)
 
+query error (22023)
+SELECT date_part('timezone_typo', 'infinity'::timestamptz)
+
+query ?
+SELECT date_part('timezone', 'infinity'::date)
+----
+NULL
+
+query error (0A000)
+SELECT extract(timezone FROM 'infinity'::date)
+
 query error (0A000)
 SELECT extract(hour FROM 'infinity'::date)
 
