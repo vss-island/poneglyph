@@ -11,6 +11,7 @@
 | Memory for all joins, subqueries and window functions of a node together | About 1 GiB |
 | Queries in one statement, with all subqueries | 100 |
 | Expressions in parentheses that are nested in each other | About 300 |
+| Parts of an expression, such as names, values, operators and parentheses | 2,000 |
 | Rows from `generate_series` | 10 million |
 | An array | 64 MiB |
 | A text made with `\|\|` | 16 MiB |

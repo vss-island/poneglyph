@@ -99,7 +99,8 @@ pub(super) fn parse_expression(sql: &str) -> Result<Ast, SqlError> {
 }
 
 /// How deep the parser goes. An expression in parentheses is one level, and a query in one is about two. Each takes
-/// stack space, here and for whatever reads the result. Three times as many still fit into [`STACK_SIZE`].
+/// stack space, here and for whatever reads the result. The most that was measured for any kind of nesting is about a
+/// fifth of [`STACK_SIZE`].
 ///
 /// [`STACK_SIZE`]: crate::actor::STACK_SIZE
 const MAX_NESTED: usize = 300;
