@@ -1814,7 +1814,10 @@ impl Session {
             OnConflict::Fail => false,
             OnConflict::Skip(_) if alone && !has_uniques => true,
             OnConflict::Skip(_) | OnConflict::Update { .. } => {
-                return self.insert_or_look(insert, params).await;
+                self.check_readable(&insert.table)?;
+                let now = self.now();
+                let made = self.new_rows(insert, params, &now)?;
+                return self.insert_or_look(insert, params, &now, made).await;
             }
         };
         let now = self.now();
@@ -1823,11 +1826,11 @@ impl Session {
         // ON CONFLICT will skip. If there is an error, it may be about one of them, so then this looks first.
         let mut output = match &insert.returning {
             Some(returning) => {
-                let rows = rows.iter().map(|row| (&[][..], &row.values[..]));
-                match returned(returning, rows, params, &now, &answers) {
+                let values = rows.iter().map(|row| (&[][..], &row.values[..]));
+                match returned(returning, values, params, &now, &answers) {
                     Err(_) if skips => {
-                        drop(memory);
-                        return self.insert_or_look(insert, params).await;
+                        let made = (rows, answers, memory);
+                        return self.insert_or_look(insert, params, &now, made).await;
                     }
                     output => output?,
                 }
@@ -1839,6 +1842,8 @@ impl Session {
             .transaction
             .get_or_insert_with(|| Open::new(true, &self.numbers));
         let count = rows.len();
+        // The same rows, because `nextval` or `random` would give others.
+        let kept = skips.then(|| rows.clone());
         let mut changed = Vec::new();
         for NewRow {
             key,
@@ -1867,14 +1872,14 @@ impl Session {
         }
         let mut skipped = HashSet::new();
         if alone {
-            let receipt = match self.commit().await {
+            let receipt = match (self.commit().await, kept) {
                 // The row that is missing may be one that only a skipped row refers to, and without the skipped rows it
                 // may not be too much. The shards have refused all of it, so nothing was written.
-                Err(e) if skips && [code::REFERENCE, code::TOO_LARGE].contains(&&*e.code) => {
-                    drop(memory);
-                    return self.insert_or_look(insert, params).await;
+                (Err(e), Some(rows)) if [code::REFERENCE, code::TOO_LARGE].contains(&&*e.code) => {
+                    let made = (rows, answers, memory);
+                    return self.insert_or_look(insert, params, &now, made).await;
                 }
-                receipt => receipt?,
+                (receipt, _) => receipt?,
             };
             skipped.extend(receipt.duplicates.iter().map(|d| d.index));
         }
@@ -1893,16 +1898,15 @@ impl Session {
         })
     }
 
-    /// `INSERT … ON CONFLICT` that first has to look which rows are there.
+    /// `INSERT … ON CONFLICT` that first has to look which rows are there. It gets what [`Self::new_rows`] has made.
     async fn insert_or_look(
         &mut self,
         insert: &Insert,
         params: &[Value],
+        now: &Value,
+        (rows, answers, _memory): (Vec<NewRow>, Answers, Reserved),
     ) -> Result<Outcome, SqlError> {
-        self.check_readable(&insert.table)?;
-        let now = self.now();
         let alone = self.transaction.is_none();
-        let (rows, answers, _memory) = self.new_rows(insert, params, &now)?;
         let started = Instant::now();
         loop {
             let open = self
@@ -1915,9 +1919,7 @@ impl Session {
                         let new = open.insert_unless_there(&self.db, &insert.table, *on, &rows)?;
                         new.into_iter().map(|row| (None, row)).collect()
                     }
-                    _ => {
-                        open.insert_or_update(&self.db, insert, &rows, (params, &now, &answers))?
-                    }
+                    _ => open.insert_or_update(&self.db, insert, &rows, (params, now, &answers))?,
                 };
                 let returning = insert.returning.as_ref();
                 let output = returning.map(|r| {
@@ -1925,7 +1927,7 @@ impl Session {
                         r,
                         new.iter().map(|(_, row)| (&[][..], &row[..])),
                         params,
-                        &now,
+                        now,
                         &answers,
                     )
                 });

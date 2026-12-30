@@ -226,6 +226,27 @@ INSERT INTO accounts VALUES (7, 7) ON CONFLICT DO NOTHING
 statement error (23503)
 INSERT INTO accounts VALUES (7, 7) ON CONFLICT (id) DO UPDATE SET balance = 1
 
+# The second look is at the same rows, not at ones with the next number.
+statement ok
+CREATE SEQUENCE numbers
+
+statement error (22012)
+INSERT INTO owners (id) VALUES (nextval('numbers') + 1000) ON CONFLICT DO NOTHING RETURNING 1 / (id - 1001)
+
+statement ok
+CREATE SEQUENCE few START 100 INCREMENT -99 MINVALUE 1 MAXVALUE 100
+
+statement error (23503)
+INSERT INTO accounts VALUES (50, nextval('few')) ON CONFLICT DO NOTHING
+
+query II
+SELECT currval('numbers'), currval('few')
+----
+1 100
+
+statement ok
+DROP SEQUENCE numbers, few
+
 # The row that isn't inserted can refer to anything.
 statement count 1
 INSERT INTO accounts VALUES (1, 7) ON CONFLICT (id) DO UPDATE SET balance = 1

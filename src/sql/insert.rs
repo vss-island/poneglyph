@@ -11,6 +11,7 @@ use crate::shard::MAX_TRANSACTION;
 use crate::types::{Reject, RowKey};
 use std::sync::Arc;
 
+#[derive(Clone)]
 pub(crate) struct NewRow {
     pub key: RowKey,
     /// The row as it is stored.
