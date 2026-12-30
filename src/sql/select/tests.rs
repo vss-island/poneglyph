@@ -1315,6 +1315,8 @@ fn looked_up<T>(patience: u128, mut look: impl FnMut() -> Option<T>) -> Option<T
         if found.is_some() || start.elapsed().as_millis() > patience {
             return found;
         }
+    }
+}
 
 /// What comes after the last shard has answered can take long too, even without another row to read.
 #[test]
