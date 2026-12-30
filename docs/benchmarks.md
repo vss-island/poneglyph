@@ -34,7 +34,7 @@ differed by up to about 30%, so smaller differences mean nothing.
 - **With one client Postgres is faster:** about 1.4 times if all transfers stay on one shard, and more than three times if
   none does. One across shards goes from thread to thread and syncs the disk twice in a row.
 - **Large batches** of 100 transfers are 10% to 30% slower than in Postgres.
-- **The disk of this machine syncs in about 0.06 ms,** because it doesn't wait for a real device. On a disk
+- **The disk of this machine syncs in about 0.04 ms,** or 0.08 ms if the file grows, because it doesn't wait for a real device. On a disk
   that takes longer, transfers across shards lose more time against Postgres with few clients.
 
 The speed of such machines changes from day to day, so numbers from different days say little. To see what a change
@@ -74,6 +74,20 @@ Two more changes came after that, also measured by turns:
   from 17,400 / 46,100 / 40,400 to 30,500 / 78,000 / 72,700.
 - **Another memory allocator,** mimalloc instead of that of glibc. `one-shard` went from 4,300 / 34,100 / 39,700 to 4,300 / 37,400 /
   49,100, and `batch-random-ids` from 31,000 / 82,300 / 73,200 to 35,000 / 95,100 / 92,600.
+
+### Space for the log ahead
+
+While a shard runs, the file of its log has some space at the end, so that a sync doesn't have to write a new length too. See
+[the format](log-format.md#space-at-the-end). With 1 / 4 / 32 / 128 clients, by turns, as the middle one of three runs of 1.5 seconds,
+and five for the `UPDATE`, which had no 128 clients:
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| `one-shard` | 3,900 / 10,100 / 23,800 / 33,100 | 4,900 / 11,900 / 24,900 / 32,300 |
+| `random-ids` | 1,500 / 5,200 / 15,600 / 21,300 | 2,000 / 6,300 / 16,800 / 22,300 |
+| `UPDATE … WHERE id = $1` | 5,600 / 13,700 / 39,900 | 7,500 / 18,500 / 43,800 |
+
+The tables above are from before this change.
 
 The numbers in the following sections, up to the workloads, are older than that, except for those while somebody reads.
 
@@ -148,7 +162,7 @@ the numbers are the middle ones of three runs. Everything is in memory. `cargo b
 | `SELECT count(*) … WHERE ref BETWEEN $1 AND $1 + 99`, which counts 100 rows | 9,300 / 62,100 / 45,300 | 13,000 / 88,900 / 58,800 |
 | `SELECT … ORDER BY ref DESC LIMIT 10` | 13,900 / 77,000 / 61,900 | 21,000 / 215,700 / 172,800 |
 | A condition that no index helps with | 61 / 74 / 78 | 63 / 98 / 116 |
-| `UPDATE … WHERE id = $1`, of 2,000 rows | 5,200 / 12,900 / 34,800 | 8,900 / 18,600 / 37,700 |
+| `UPDATE … WHERE id = $1`, of 2,000 rows | 7,500 / 18,500 / 43,800 | 8,700 / 19,700 / 42,600 |
 
 - **How many threads the clients have matters a lot.** `pgbench` had one for each client, but at most four (`-j 4`). If each
   of four clients is always on the same CPU as its thread in the server, nobody has to be woken up on another CPU.

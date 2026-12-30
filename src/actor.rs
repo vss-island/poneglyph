@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::JoinHandle;
@@ -520,6 +520,14 @@ impl Places {
         Ok(read(&states))
     }
 
+    /// Up to where the file of a shard's log can be read, if the shard runs here, or has since the node started. After that,
+    /// the file can have reserved space. `None` if it has no such space.
+    pub fn log_end(&self, shard: ShardId) -> Option<u64> {
+        let places = self.read();
+        let glass = places.get(usize::from(shard.0))?.glass.as_ref()?;
+        Some(glass.log_end())
+    }
+
     /// Asks a shard for its clock. If it has stopped, `tell` is dropped.
     pub fn clock(&self, shard: ShardId, tell: impl FnOnce(Time) + Send + Sync + 'static) {
         let place = &self.read()[usize::from(shard.0)];
@@ -692,6 +700,8 @@ struct Shared<S> {
     turn: Mutex<Option<StorageError>>,
     /// The reads that go on later. If they were in the shard, the actor would have to lock it for each.
     paused: Mutex<VecDeque<Rest>>,
+    /// Up to where the log is on disk. The file can be longer.
+    log_end: AtomicU64,
 }
 
 struct Inside<S> {
@@ -706,6 +716,9 @@ struct Inside<S> {
 trait Glass: Send + Sync {
     /// Returns nothing if the actor is busy, or has stopped.
     fn look(&self) -> Option<Box<dyn View + '_>>;
+
+    /// See [`Places::log_end`].
+    fn log_end(&self) -> u64;
 
     /// Commits on this thread, which waits for the disk. Gives the message back if the actor has to do it.
     fn commit(
@@ -728,6 +741,10 @@ impl<S: Storage + Send + Sync> Glass for Shared<S> {
         // Only a bug in the actor poisons it.
         let inside = self.inside.try_read().ok()?;
         (inside.is_clear && inside.shard.is_some()).then(|| Box::new(inside) as _)
+    }
+
+    fn log_end(&self) -> u64 {
+        self.log_end.load(Ordering::SeqCst)
     }
 
     fn commit(
@@ -784,6 +801,7 @@ struct Owned<S>(Arc<Shared<S>>);
 
 impl<S: Storage> Owned<S> {
     fn new(shard: Shard<S, ReplyTo>) -> Self {
+        let log_end = shard.position().offset;
         let inside = Inside {
             shard: Some(shard),
             is_clear: true,
@@ -793,6 +811,7 @@ impl<S: Storage> Owned<S> {
             is_awake: AtomicBool::new(true),
             turn: Mutex::new(None),
             paused: Mutex::default(),
+            log_end: AtomicU64::new(log_end),
         }))
     }
 }
@@ -807,6 +826,9 @@ impl<S: Storage> Shared<S> {
         inside.is_clear = false;
         let result = f(inside.shard.as_mut().expect("the actor still runs"))?;
         inside.is_clear = true;
+        if let Some(position) = inside.shard.as_ref().and_then(Shard::synced) {
+            self.log_end.store(position.offset, Ordering::SeqCst);
+        }
         Ok(result)
     }
 
@@ -1113,7 +1135,13 @@ impl Drop for Peers {
 }
 
 fn run<S: Storage>(shard: Owned<S>, inbox: Receiver<Mail>, peers: Peers) -> Option<LogPosition> {
-    match handle_mail(&shard.0, &inbox, &peers) {
+    let result = handle_mail(&shard.0, &inbox, &peers).and_then(|()| {
+        shard.0.change(|shard| {
+            shard.release();
+            Ok(())
+        })
+    });
+    match result {
         Ok(()) => Some(shard.0.get(Shard::position)),
         Err(e) => {
             // Clients see the failure when `shard` and `inbox` are dropped, which is after this.
@@ -1229,6 +1257,9 @@ mod tests {
         fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
             self.0.append(bytes)
         }
+        fn reserve(&mut self, bytes: u64) -> io::Result<()> {
+            self.0.reserve(bytes)
+        }
         fn rewrite(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
             self.0.rewrite(offset, bytes)
         }
@@ -1300,6 +1331,7 @@ mod tests {
             is_awake: AtomicBool::new(true),
             turn: Mutex::new(None),
             paused: Mutex::default(),
+            log_end: AtomicU64::default(),
         };
         let turn = shared.wake().unwrap();
         assert!(shared.try_turn().is_none());

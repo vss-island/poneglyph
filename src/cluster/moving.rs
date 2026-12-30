@@ -289,13 +289,15 @@ fn unexpected(response: MoveResponse) -> Problem {
     })
 }
 
-/// Reads a part of a log from a byte on, and how long the whole file is.
-fn read_log(path: &Path, offset: u64) -> io::Result<(Vec<u8>, u64)> {
+/// Reads a part of a log from a byte on, and how long the whole log is. It ends at `end`, or else with the file.
+fn read_log(path: &Path, offset: u64, end: Option<u64>) -> io::Result<(Vec<u8>, u64)> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
+    let len = end.map_or(len, |end| end.min(len));
     file.seek(SeekFrom::Start(offset))?;
     let mut bytes = Vec::new();
-    file.take(CHUNK).read_to_end(&mut bytes)?;
+    let left = len.saturating_sub(offset);
+    file.take(CHUNK.min(left)).read_to_end(&mut bytes)?;
     Ok((bytes, len))
 }
 
@@ -312,7 +314,7 @@ pub(crate) fn read_log_anywhere(
     deadline: Instant,
 ) -> Result<Vec<u8>, String> {
     if places.has(shard) {
-        let read = read_log(&log_path(dir, shard), offset);
+        let read = read_log(&log_path(dir, shard), offset, places.log_end(shard));
         return Ok(read.map_err(|e| format!("can't read the log: {e}"))?.0);
     }
     let from = places.node_of(shard);

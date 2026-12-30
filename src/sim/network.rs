@@ -283,7 +283,7 @@ impl Cluster {
     /// shard gets cut off, and another one goes on with a copy that doesn't have the last batch.
     /// Returns whether there was a record in it.
     pub fn replace(&mut self, shard: usize) -> bool {
-        let len = self.disks[shard].bytes().len();
+        let len = self.shards[shard].position().offset as usize;
         let told = Arc::new(AtomicBool::new(false));
         let result = match self.recovered[shard] {
             true if self.rng.below(8) == 0 => {
@@ -318,7 +318,7 @@ impl Cluster {
                 break;
             }
         }
-        let has_records = result.is_ok() && self.disks[shard].bytes().len() > len;
+        let has_records = result.is_ok() && self.shards[shard].position().offset as usize > len;
         assert!(
             !told.load(Ordering::Relaxed),
             "it answered before the confirmation"

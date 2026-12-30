@@ -294,6 +294,16 @@ impl<S: Storage, T> Shard<S, T> {
         Ok(Self::new(log, state, identity))
     }
 
+    /// See [`Log::reserve_ahead`].
+    pub fn reserve_ahead(&mut self, step: u64) {
+        self.log_mut().reserve_ahead(step);
+    }
+
+    /// See [`Log::release`].
+    pub fn release(&mut self) {
+        self.log_mut().release();
+    }
+
     /// `state` must be exactly what the log has. Call [`Self::recover`] before anything else.
     pub fn new(log: Log<S>, state: State, identity: &LogIdentity) -> Self {
         Self {
@@ -601,6 +611,11 @@ impl<S: Storage, T> Shard<S, T> {
 
     pub fn id(&self) -> ShardId {
         self.id
+    }
+
+    /// The same, or `None` while something is being written there.
+    pub fn synced(&self) -> Option<LogPosition> {
+        self.log.as_ref().map(Log::position)
     }
 
     /// The end of the log.

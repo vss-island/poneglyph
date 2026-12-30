@@ -275,6 +275,7 @@ mod full_disk {
     use std::process::{Command, Stdio};
 
     const DIR: &str = "PONEGLYPH_FULL_DISK_TEST_DIR";
+    const COUNT: &str = "PONEGLYPH_FULL_DISK_TEST_COUNT";
     const MOST: u64 = 3_000;
 
     /// Transfers with ids from 1,000, so that they are not those of `small_ledger`.
@@ -302,7 +303,8 @@ mod full_disk {
         // This file stays small.
         let mut acks = fs::File::create(dir.join("acks")).unwrap();
         let mut failed = false;
-        for n in 0..MOST {
+        let count = std::env::var(COUNT).map_or(MOST, |n| n.parse().unwrap());
+        for n in 0..count {
             match book.try_pay(&[more(n)]) {
                 Ok(_) => writeln!(acks, "{n}").unwrap(),
                 Err(e) if ["57P03", "08007"].contains(&&*e.code) => failed = true,
@@ -359,5 +361,25 @@ mod full_disk {
             book.check();
         }
         assert!(failures > 5, "the disk was only full {failures} times");
+    }
+
+    /// The logs reserve 1 MiB. Without the trap, nobody may even try to go past the limit.
+    #[test]
+    fn files_that_can_not_get_that_long_have_no_space_ahead() {
+        let base = tempfile::tempdir().unwrap();
+        copy_dir(small_ledger().path(), &base.path().join("db")).unwrap();
+        let status = Command::new("sh")
+            .args(["-c", "ulimit -f 1000; exec \"$0\" \"$@\""])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "full_disk::child", "--ignored"])
+            .env(DIR, base.path())
+            .env(COUNT, "50")
+            .env("LLVM_PROFILE_FILE", "/dev/null")
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "{status}");
+        let end = fs::read_to_string(base.path().join("end")).unwrap();
+        assert_eq!(end, "ok");
     }
 }
