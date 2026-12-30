@@ -897,3 +897,70 @@ query I
 SELECT count(*) FROM kept
 ----
 0
+
+# The constraints of a table have different names, also if one is an index and the other isn't.
+statement ok
+CREATE TABLE named (id int PRIMARY KEY, a int CONSTRAINT positive CHECK (a > 0), b int CONSTRAINT one_b UNIQUE)
+
+statement ok
+CREATE INDEX named_a ON named (a)
+
+statement error (42710)
+ALTER TABLE named RENAME CONSTRAINT one_b TO positive
+
+statement error (42710)
+ALTER INDEX one_b RENAME TO positive
+
+statement error (42710)
+ALTER TABLE named RENAME CONSTRAINT positive TO one_b
+
+statement error (42710)
+ALTER TABLE named RENAME CONSTRAINT positive TO named_pkey
+
+statement error (42P07)
+ALTER TABLE named RENAME CONSTRAINT one_b TO named_a
+
+# An index without a constraint can have the name of one.
+statement ok
+ALTER INDEX named_a RENAME TO positive
+
+statement ok
+ALTER TABLE named RENAME CONSTRAINT one_b TO single_b
+
+statement ok
+DROP TABLE named
+
+# That is so from the start, and for a new column.
+statement error (42710)
+CREATE TABLE named (id int PRIMARY KEY, a int CONSTRAINT x CHECK (a > 0), b int CONSTRAINT x UNIQUE)
+
+statement error (42710)
+CREATE TABLE named (id int PRIMARY KEY, a int CONSTRAINT x UNIQUE, CONSTRAINT x FOREIGN KEY (a) REFERENCES named)
+
+statement error (42710)
+CREATE TABLE named (id int PRIMARY KEY, a int, CONSTRAINT named_pkey FOREIGN KEY (a) REFERENCES named)
+
+# A name that isn't given is one that is free.
+statement ok
+CREATE TABLE named (id int PRIMARY KEY, a int UNIQUE, CONSTRAINT named_a_key CHECK (a > 0), b int REFERENCES named, CONSTRAINT named_b_fkey UNIQUE (b))
+
+statement error (42710)
+ALTER TABLE named ADD c int CONSTRAINT named_a_key1 CHECK (c > 0)
+
+statement error (42710)
+ALTER TABLE named ADD c int CONSTRAINT named_a_key1 REFERENCES named
+
+statement error (42710)
+ALTER TABLE named ADD c int CONSTRAINT x UNIQUE CONSTRAINT x CHECK (c > 0)
+
+query TT
+SELECT conname, contype FROM pg_constraint WHERE conrelid = 'named'::regclass AND contype <> 'n' ORDER BY conname
+----
+named_a_key c
+named_a_key1 u
+named_b_fkey u
+named_b_fkey1 f
+named_pkey p
+
+statement ok
+DROP TABLE named

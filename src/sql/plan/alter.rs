@@ -1120,6 +1120,10 @@ impl<'a> Draft<'a> {
             ));
         }
         self.check_free(&column.name)?;
+        let of_checks = checks.iter().filter_map(|(name, _)| *name);
+        for name in of_checks.chain(references.iter().filter_map(|(name, ..)| *name)) {
+            self.check_new_constraint(&name_of(name))?;
+        }
         // The hidden key of a table without one doesn't count.
         let hidden = usize::from(self.table.has_hidden_key());
         if self.table.columns.len() - hidden >= MAX_COLUMNS {
@@ -1168,7 +1172,7 @@ impl<'a> Draft<'a> {
             }
         }
         self.table().checks = checks;
-        for reference in plan_references(&self.table, &references)? {
+        for reference in plan_references(&self.table, &self.index_names(), &references)? {
             let other = self.referred(&reference.table)?;
             let reference = reference.resolve(&self.table, &other, &[])?;
             self.table().references.push(reference);
@@ -1284,15 +1288,20 @@ impl<'a> Draft<'a> {
     }
 
     fn has_constraint(&self, name: &str) -> bool {
-        let mut indexes = self.indexes.iter();
         self.table.checks.iter().any(|check| check.name == name)
             || self.table.references.iter().any(|r| r.name == name)
-            || indexes.any(|(index, i)| i.is_constraint() && index == name)
-            || self
-                .uniques
-                .iter()
-                .any(|(new, i)| i.unique != Some(UniqueKind::Index) && new == name)
-            || self.table.key_name().is_some_and(|key| name == key)
+            || self.index_names().iter().any(|index| index == name)
+    }
+
+    /// The names of the constraints that have an index.
+    fn index_names(&self) -> Vec<String> {
+        let indexes = self.indexes.iter().filter(|(_, i)| i.is_constraint());
+        let new = self.uniques.iter();
+        let new = new.filter(|(_, i)| i.unique != Some(UniqueKind::Index));
+        let names = indexes
+            .map(|(name, _)| name)
+            .chain(new.map(|(name, _)| name));
+        names.cloned().chain(self.table.key_name()).collect()
     }
 
     fn check_new_constraint(&self, name: &str) -> Result<(), SqlError> {
@@ -1347,7 +1356,8 @@ impl<'a> Draft<'a> {
             }
             TableConstraint::ForeignKey(key) => {
                 let references = [(name, key.columns.clone(), key)];
-                let mut references = plan_references(&self.table, &references)?;
+                let mut references =
+                    plan_references(&self.table, &self.index_names(), &references)?;
                 let new = references.pop().expect("there is one");
                 let other = self.referred(&new.table)?;
                 let mut new = new.resolve(&self.table, &other, &[])?;
@@ -1427,11 +1437,7 @@ impl<'a> Draft<'a> {
         if of_index(name) {
             return self.rename_index(name, to);
         }
-        if has(to) {
-            let table = &self.table.name;
-            let message = format!("constraint \"{to}\" for relation \"{table}\" already exists");
-            return Err(SqlError::new(code::DUPLICATE_OBJECT, message));
-        }
+        self.check_new_constraint(to)?;
         let table = self.table();
         let checks = table.checks.iter_mut().map(|check| &mut check.name);
         let references = table.references.iter_mut().map(|r| &mut r.name);
@@ -1445,6 +1451,10 @@ impl<'a> Draft<'a> {
 
     fn rename_index(&mut self, name: &str, to: &str) -> Result<(), SqlError> {
         self.check_new_name(to)?;
+        let mut indexes = self.indexes.iter();
+        if indexes.any(|(index, i)| i.is_constraint() && index == name) {
+            self.check_new_constraint(to)?;
+        }
         let mut indexes = self.indexes.iter_mut();
         let found = indexes.find(|(index, _)| index == name);
         found.expect("it is there").0 = to.into();

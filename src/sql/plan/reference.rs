@@ -59,9 +59,11 @@ fn deferral(
     }))
 }
 
-/// Resolves new foreign keys of a table as far as possible, and gives names to those without one.
+/// Resolves new foreign keys of a table as far as possible, and gives names to those without one. The constraints that the
+/// table doesn't have yet have the names `others`.
 pub(super) fn plan_references(
     table: &Table,
+    others: &[String],
     constraints: &[NamedKey<'_>],
 ) -> Result<Vec<NewReference>, SqlError> {
     let mut references: Vec<NewReference> = Vec::new();
@@ -91,6 +93,7 @@ pub(super) fn plan_references(
             table.checks.iter().any(|check| check.name == name)
                 || table.references.iter().any(|r| r.name == name)
                 || references.iter().any(|r| r.name == name)
+                || others.iter().any(|other| other == name)
         };
         let name = match name {
             Some(name) => {
