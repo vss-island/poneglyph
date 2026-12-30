@@ -170,7 +170,7 @@ statement ok
 CREATE TABLE things (id integer PRIMARY KEY, a integer)
 
 statement ok
-CREATE VIEW some AS SELECT public.things.a, (SELECT count(public.things.a)) FROM public.things WHERE public.things.id > 0
+CREATE VIEW certain AS SELECT public.things.a, (SELECT public.things.a + 1) FROM public.things WHERE public.things.id > 0
 
 statement ok
 CREATE VIEW every AS SELECT public.things.* FROM public.things
@@ -179,9 +179,9 @@ statement ok
 ALTER TABLE things RENAME a TO b
 
 query T
-SELECT replace(pg_get_viewdef('some'::regclass), chr(10), ' ')
+SELECT replace(pg_get_viewdef('certain'::regclass), chr(10), ' ')
 ----
-" SELECT   things.a,   (SELECT count(things.a)) FROM   (     SELECT       id,       b AS a     FROM       public.things   ) AS things WHERE   things.id > 0;"
+" SELECT   things.a,   (SELECT things.a + 1) FROM   (     SELECT       id,       b AS a     FROM       public.things   ) AS things WHERE   things.id > 0;"
 
 query T
 SELECT replace(pg_get_viewdef('every'::regclass), chr(10), ' ')
