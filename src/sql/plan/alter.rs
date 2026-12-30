@@ -615,34 +615,31 @@ impl Constraint {
 }
 
 impl AlterPlan {
-    /// Whether it drops something with `CASCADE`.
-    pub fn cascades(&self) -> bool {
-        self.drops().any(|(_, cascade)| cascade)
-    }
-
-    /// Only what it drops without `CASCADE`, if there is any.
-    pub fn strict_drops(&self) -> Option<Self> {
-        let drops = self.drops().filter(|(_, cascade)| !cascade);
-        let drops: Vec<_> = drops.map(|(change, _)| change.clone()).collect();
-        let mut strict = self.clone();
-        match &mut strict {
-            Self::Table { changes, .. } if !drops.is_empty() => *changes = drops,
-            _ => return None,
-        }
-        Some(strict)
-    }
-
-    /// What it drops, and whether that is with `CASCADE`.
-    fn drops(&self) -> impl Iterator<Item = (&TableChange, bool)> {
-        let changes = match self {
-            Self::Table { changes, .. } => &changes[..],
-            Self::RenameIndex { .. } => &[],
+    /// Each thing that it drops as a plan of its own, in this order, and whether that is with `CASCADE`.
+    pub fn drops(&self) -> Vec<(Self, bool)> {
+        let Self::Table {
+            name,
+            only,
+            if_exists,
+            changes,
+        } = self
+        else {
+            return Vec::new();
         };
-        changes.iter().filter_map(|change| match change {
+        let drops = changes.iter().filter_map(|change| match change {
             TableChange::DropColumn { cascade, .. }
-            | TableChange::DropConstraint { cascade, .. } => Some((change, *cascade)),
+            | TableChange::DropConstraint { cascade, .. } => {
+                let plan = Self::Table {
+                    name: name.clone(),
+                    only: *only,
+                    if_exists: *if_exists,
+                    changes: vec![change.clone()],
+                };
+                Some((plan, *cascade))
+            }
             _ => None,
-        })
+        });
+        drops.collect()
     }
 
     /// Works out the new definitions, and what is left to do after that. `None` if there is no such table.

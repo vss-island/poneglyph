@@ -2498,6 +2498,11 @@ impl Open {
         let catalog = self.own.catalog(db);
         let now = self.started_at.clone();
         let know = |function| select::know(db, Some(&self.own), function);
+        let drops = alter.drops();
+        let cascades = drops.iter().any(|(_, cascade)| *cascade);
+        if cascades && !drops.iter().all(|(_, cascade)| *cascade) {
+            check_drops(&catalog, &drops, &now, &know)?;
+        }
         let Some(Altered {
             mut change,
             mut indexes,
@@ -2524,16 +2529,7 @@ impl Open {
                 *number == unchecked.table || !old.is_some_and(is_same)
             });
         }
-        if alter.cascades() {
-            // Each CASCADE is only about what it stands behind. So nothing may need what is dropped without one.
-            if let Some(strict) = alter.strict_drops()
-                && let Some(strict) = strict.resolve(&catalog, &now, &know)?
-            {
-                let after = catalog.after(&strict.change, next_view());
-                let after = after.map_err(ledger_error)?;
-                check_targets(&after)?;
-                check_defaults(&catalog, &after)?;
-            }
+        if cascades {
             drop_lost_references(&catalog, &mut change)?;
         }
         let is_first = self.implicit && self.writes.is_empty();
@@ -3496,6 +3492,30 @@ fn check_targets(catalog: &Catalog) -> Result<(), SqlError> {
                 )));
             }
         }
+    }
+    Ok(())
+}
+
+/// Each `CASCADE` is only about what it stands behind. So when something is dropped without one, nothing may need it any more,
+/// except for what the drops before it have taken along.
+fn check_drops(
+    before: &Catalog,
+    drops: &[(AlterPlan, bool)],
+    now: &Value,
+    know: &dyn Fn(CatalogFunction) -> Known,
+) -> Result<(), SqlError> {
+    let mut catalog = before.clone();
+    for (drop, cascade) in drops {
+        let Some(Altered { mut change, .. }) = drop.resolve(&catalog, now, know)? else {
+            continue;
+        };
+        if *cascade {
+            drop_lost_references(&catalog, &mut change)?;
+        }
+        let after = catalog.after(&change, next_view()).map_err(ledger_error)?;
+        check_targets(&after)?;
+        check_defaults(&catalog, &after)?;
+        catalog = after;
     }
     Ok(())
 }

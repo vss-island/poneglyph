@@ -1098,3 +1098,23 @@ fn putting_the_result_together_can_be_ended() {
         }));
     }
 }
+
+#[test]
+fn putting_many_groups_together_can_be_ended() {
+    // The condition fails for each group, but it is only looked at when all groups are there.
+    let sql = "SELECT id FROM items GROUP BY id HAVING 1 / (count(*) - 1) = 1";
+    let select = select(sql, &shop());
+    let part = || {
+        let mut part = Part::new(&select, None, None);
+        for n in 0..100 {
+            part.add(&|_| Value::Int(n)).unwrap();
+        }
+        part.finish()
+    };
+    let code_of = |part| merge(&select, vec![part], None).unwrap_err().code;
+    let (one, other) = (part(), part());
+    assert_eq!(code_of(one), code::DIVISION_BY_ZERO);
+    let canceled = Interrupt::new(None, Some(interrupt::Reason::Canceled));
+    let ended = block_on(interrupt::with(canceled, async { code_of(other) }));
+    assert_eq!(ended, code::CANCELED);
+}
