@@ -149,6 +149,17 @@ fn is_end_of_log(file: &Path, bytes: &[u8], at: usize) -> bool {
     file.extension().is_some_and(|e| e == "log") && at >= last_frame(bytes)
 }
 
+/// Some places in a file, `step` bytes apart. The journal is much longer than all other files, and mostly empty. So there it
+/// is the header, and some places in the part that was used.
+fn places(file: &Path, bytes: &[u8], step: usize, rng: &mut Rng) -> Vec<usize> {
+    if file != Path::new("JOURNAL") {
+        return (rng.below(step)..bytes.len()).step_by(step).collect();
+    }
+    let used = bytes.iter().rposition(|b| *b != 0).unwrap() + 1;
+    let more = (0..1_000 / step).map(|_| rng.below(used + 100));
+    (0..40).chain(more).collect()
+}
+
 #[test]
 fn every_damaged_byte_is_noticed() {
     let ledger = Damaged::new();
@@ -158,7 +169,7 @@ fn every_damaged_byte_is_noticed() {
         let original = fs::read(ledger.original.path().join(&file)).unwrap();
         // Every byte would take a while, so the usual run tries some.
         let step = (5 / scale() as usize).max(1);
-        for at in (rng.below(step)..original.len()).step_by(step) {
+        for at in places(&file, &original, step, &mut rng) {
             let mut bytes = original.clone();
             bytes[at] ^= match rng.below(3) {
                 0 => 1 << rng.below(8),
@@ -185,7 +196,7 @@ fn files_of_any_length_are_safe() {
     for file in ledger.files() {
         let original = fs::read(ledger.original.path().join(&file)).unwrap();
         let step = (17 / scale() as usize).max(1);
-        for len in (rng.below(step)..original.len()).step_by(step) {
+        for len in places(&file, &original, step, &mut rng) {
             let _note = OnPanic(format!("{} with {len} bytes", file.display()));
             // A log that was cut at the end of a frame looks as if it had never been longer.
             if let Ok(found) = ledger.read_with(&file, &original[..len]) {

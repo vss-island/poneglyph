@@ -250,6 +250,8 @@ impl Files {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         };
+        let released = self.actors.places().release_log(shard);
+        released.map_err(|e| io::Error::other(e.to_string()))?;
         let store = ignore_missing(fs::remove_dir_all(store_path(self.node.dir(), shard)));
         // Even if that failed: nothing works without the log.
         ignore_missing(fs::remove_file(log_path(self.node.dir(), shard)))?;

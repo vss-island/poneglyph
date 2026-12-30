@@ -20,7 +20,8 @@
 //!    the only decision. Otherwise it forgets its hold. The client gets its answer here.
 //! 4. Each participant receives `Resolve` and logs that it made or released its part.
 //!
-//! So a client waits for two disk syncs in a row, one in step 2 and one in step 3.
+//! So a client waits for two disk syncs in a row, one in step 2 and one in step 3. If one thread has all of these shards to
+//! itself, it does all steps with one sync, see `src/together.rs`.
 //!
 //! What step 4 logs isn't synced on its own, but with the next batch that has something else to write, or at the next
 //! [`Shard::remind`], so that a shard that is good doesn't depend on another one's disk for long. The coordinator never
@@ -277,6 +278,16 @@ impl<S: Storage> Unwritten<S> {
     pub fn write(&mut self) -> Result<(), StorageError> {
         Ok(self.log.append(&self.entries)?)
     }
+
+    /// See [`Log::new_frames`].
+    pub fn new_frames(&mut self) -> (u64, Vec<u8>) {
+        self.log.new_frames(&self.entries)
+    }
+
+    /// See [`Log::write_frames`].
+    pub fn write_frames(&mut self, offset: u64, frames: &[u8]) -> Result<(), StorageError> {
+        Ok(self.log.write_frames(offset, frames)?)
+    }
 }
 
 enum Waiter<T> {
@@ -311,6 +322,8 @@ impl<S: Storage, T> Shard<S, T> {
     /// Writes what is left, and gives back the space that was reserved. See [`Log::release`].
     pub fn close_log(&mut self) -> Result<(), StorageError> {
         self.write_rest()?;
+        // It can have frames that only the journal has synced.
+        self.log_mut().sync()?;
         self.log_mut().release();
         Ok(())
     }
@@ -431,6 +444,37 @@ impl<S: Storage, T> Shard<S, T> {
             log: self.log.take().expect("nobody else writes it"),
             entries,
         })
+    }
+
+    /// Handles a part of a batch that goes on with messages from other shards, see `src/together.rs`. Returns the messages
+    /// for the shards that `is_member` is about, and keeps everything else. [`Self::end_batch`] must follow at last.
+    pub fn handle_part(
+        &mut self,
+        inputs: impl IntoIterator<Item = Input<T>>,
+        now: Time,
+        is_member: &dyn Fn(ShardId) -> bool,
+    ) -> Result<Vec<Output<T>>, StorageError> {
+        if self.before.is_none() {
+            self.before = Some(Before::new(self));
+        }
+        self.take_in(inputs, now)?;
+        let is_for_member = |output: &mut Output<T>| match output {
+            Output::Send { to, .. } => is_member(*to),
+            Output::Reply { .. } => false,
+        };
+        Ok(self.outputs.extract_if(.., is_for_member).collect())
+    }
+
+    /// Ends such a batch. As after [`Self::handle_unwritten`], everything has to be written now.
+    pub fn end_batch(&mut self) -> Unwritten<S> {
+        if self.before.is_none() {
+            self.before = Some(Before::new(self)); // It got no message.
+        }
+        self.is_unconfirmed = true;
+        Unwritten {
+            log: self.log.take().expect("nobody else writes it"),
+            entries: std::mem::take(&mut self.unwritten),
+        }
     }
 
     /// Takes the log back, after everything is on disk. Must be followed by [`Self::confirm`].
