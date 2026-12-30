@@ -2,15 +2,16 @@
 //!
 //! A shard actor owns its log and rows, and only talks to the others by messages. Nobody else changes
 //! what it has. But while it isn't changing that, clients of this node may look at it, and while it sleeps, they may even
-//! commit a small change in its place (see [`Shared`]), also across several shards (see [`Places::commit_here`]). That is
-//! faster than a message and an answer. A shard can also be on another node, and [`Places`] knows which one. That makes no difference to the shards. All the rules live in [`Shard`], which knows
+//! commit a small change in its place (see [`Shared`]), also across several shards (see [`Places::commit_together`] and
+//! [`Places::commit_here`]). That is faster than a message and an answer. A shard can also be on another node, and [`Places`]
+//! knows which one. That makes no difference to the shards. All the rules live in [`Shard`], which knows
 //! nothing about threads, mailboxes or nodes. That leaves this file and [`Storage`] as the only
 //! parts to replace when shards move to one thread per core.
 //!
 //! For now every actor has its own thread, and a disk sync blocks that thread. Sharing a core
 //! between shards will need a sync that doesn't block.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
@@ -26,6 +27,7 @@ use tokio::sync::oneshot;
 use crate::cluster::link::{Link, Responder};
 use crate::cluster::node_file::LogEnd;
 use crate::cluster::wire::{Frame, ReadError, Request, Response, Whereabouts};
+use crate::journal::Journal;
 use crate::log::LogPosition;
 use crate::numbers::{Epoch, ShardCount, Time};
 use crate::pace::Pace;
@@ -33,10 +35,11 @@ use crate::question::{Answer, Ask, HoldsHaveEnded, Question, ReadFailure, Tables
 use crate::replica::{Change, Members, Remedy};
 use crate::shard::{
     self, CommitResult, Input, Output, PeerMessage, READING_TIME, ReadFn, Rest, Scope, Shard,
-    is_too_large,
+    Unwritten, is_too_large,
 };
 use crate::state::State;
 use crate::storage::{Storage, StorageError};
+use crate::together::{self, Member};
 use crate::types::{Reject, ShardId, Transaction};
 
 mod copy;
@@ -104,6 +107,8 @@ pub(crate) struct Places {
     /// The other nodes.
     links: Vec<Arc<Link>>,
     is_closed: AtomicBool,
+    /// For transactions across shards of this node.
+    journal: Option<Journal>,
 }
 
 struct Place {
@@ -213,6 +218,47 @@ impl Places {
         Some((mailbox.clone(), glass.clone()))
     }
 
+    /// Commits a transaction with one sync for all of its shards, see `src/together.rs`. Gives it back if one of the actors is
+    /// awake, or if there is no journal.
+    fn commit_together(
+        &self,
+        shards: &BTreeSet<ShardId>,
+        coordinator: ShardId,
+        input: Input<ReplyTo>,
+    ) -> Option<Input<ReplyTo>> {
+        let Some(journal) = &self.journal else {
+            return Some(input);
+        };
+        let found: Option<Vec<_>> = shards.iter().map(|shard| self.here(*shard)).collect();
+        let Some(found) = found else {
+            return Some(input);
+        };
+        // They are dropped after the turns.
+        let nudges: Vec<_> = found
+            .into_iter()
+            .map(|(mailbox, glass)| Nudge { mailbox, glass })
+            .collect();
+        let mut members = BTreeMap::new();
+        for (shard, nudge) in shards.iter().zip(&nudges) {
+            let Some(member) = nudge.glass.take_part() else {
+                return Some(input);
+            };
+            members.insert(*shard, member);
+        }
+        match together::commit(journal, &mut members, coordinator, input) {
+            Ok(outputs) => {
+                for (from, outputs) in outputs {
+                    if !outputs.is_empty() {
+                        self.deliver(from, outputs);
+                    }
+                }
+                members.values_mut().for_each(|m| m.finish());
+            }
+            Err(e) => (members.values_mut()).for_each(|m| m.fail(together::copy_of(&e))),
+        }
+        None
+    }
+
     /// Commits a transaction on this thread, which waits for the disk. All of its shards must be [here](Self::here).
     ///
     /// It does what their actors would do, one after another, and brings the messages from one to the next. If an actor is
@@ -264,6 +310,12 @@ impl Places {
                 let _ = mailbox.send(Mail::Input(input));
             }
         }
+    }
+
+    /// Must be called before anybody does something else with the log of a shard than to add to its end. See
+    /// [`Journal::release`].
+    pub fn release_log(&self, shard: ShardId) -> Result<(), StorageError> {
+        self.journal.iter().try_for_each(|j| j.release(shard))
     }
 
     /// Sends what a shard has to say.
@@ -503,12 +555,21 @@ impl Places {
             && is_here(shard)
             && (transaction.writes.iter()).all(|w| is_here(w.key().shard(count)))
         {
+            let shards = (transaction.writes.iter()).map(|w| w.key().shard(count));
+            let shards: BTreeSet<_> = shards.chain([shard]).collect();
             drop(places); // The answers need it again.
             let input = Input::Commit {
                 reply_to,
                 transaction,
             };
-            return self.commit_here(shard, input);
+            let left = match shards.len() {
+                1 => Some(input),
+                _ => self.commit_together(&shards, shard, input),
+            };
+            if let Some(input) = left {
+                self.commit_here(shard, input);
+            }
+            return;
         }
         match &place.at {
             // A shard that has failed drops the message, and then the client hears why.
@@ -781,7 +842,7 @@ pub(crate) enum CantLook {
 /// most reads.
 ///
 /// A client whose thread has nothing else to do can also make a small change itself while the actor sleeps, see
-/// [`Glass::handle_here`].
+/// [`Places::commit_here`].
 struct Shared<S> {
     inside: RwLock<Inside<S>>,
     /// Not while the actor waits for messages. Once it has stopped, it stays awake.
@@ -822,6 +883,10 @@ trait Glass: Send + Sync {
         send: &mut dyn FnMut(Vec<Output<ReplyTo>>),
     ) -> Result<(), Vec<Input<ReplyTo>>>;
 
+    /// Takes the turn for a transaction across shards, see `src/together.rs`. Returns nothing if the actor is awake, or
+    /// somebody else has the turn.
+    fn take_part(&self) -> Option<Box<dyn Taken + '_>>;
+
     /// Must be called before each message to the actor that [is news](is_news). Nobody else takes a turn until the actor has
     /// handled it. Otherwise a client could overtake it, and be refused because of a shard that runs again.
     fn expect_news(&self);
@@ -861,6 +926,17 @@ impl<S: Storage + Send + Sync> Glass for Shared<S> {
         Ok(())
     }
 
+    fn take_part(&self) -> Option<Box<dyn Taken + '_>> {
+        let turn = self.try_turn()?;
+        Some(Box::new(Turned {
+            shared: self,
+            turn,
+            unwritten: None,
+            locked: None,
+            ready: Vec::new(),
+        }))
+    }
+
     fn expect_news(&self) {
         self.news.fetch_add(1, Ordering::SeqCst);
     }
@@ -882,6 +958,108 @@ impl<S: Storage + Send + Sync> Glass for Shared<S> {
         let needs_actor =
             |shard: &Shard<S, ReplyTo>| shard.has_work() || shard.is_waiting() && has_to_wait;
         !inside.is_clear || self.is_reading() || inside.shard.as_ref().is_some_and(needs_actor)
+    }
+}
+
+/// A shard whose turn a client's thread has.
+trait Taken: Member<ReplyTo> {
+    /// Does what can wait until the client has its answer.
+    fn finish(&mut self);
+
+    /// Lets the actor know of an error.
+    fn fail(&mut self, e: StorageError);
+}
+
+struct Turned<'a, S> {
+    shared: &'a Shared<S>,
+    turn: Turn<'a>,
+    unwritten: Option<Unwritten<S>>,
+    locked: Option<RwLockWriteGuard<'a, Inside<S>>>,
+    /// The reads that have waited for something in this batch.
+    ready: Vec<ReadFn>,
+}
+
+impl<S: Storage> Member<ReplyTo> for Turned<'_, S> {
+    fn handle(
+        &mut self,
+        inputs: Vec<Input<ReplyTo>>,
+        is_member: &dyn Fn(ShardId) -> bool,
+    ) -> Result<Vec<Output<ReplyTo>>, StorageError> {
+        self.shared
+            .change(|shard| shard.handle_part(inputs, now(), is_member))
+    }
+
+    fn unwritten(&mut self) -> Result<(u64, Vec<u8>), StorageError> {
+        let unwritten = self.shared.change(|shard| Ok(shard.end_batch()))?;
+        Ok(self.unwritten.insert(unwritten).new_frames())
+    }
+
+    fn write(&mut self, offset: u64, bytes: &[u8]) -> Result<(), StorageError> {
+        let unwritten = self.unwritten.as_mut().expect("it was asked for");
+        unwritten.write_frames(offset, bytes)
+    }
+
+    fn lock(&mut self) {
+        let inside = self.shared.inside.write();
+        self.locked = Some(inside.expect("only a bug can poison it"));
+    }
+
+    fn confirm(&mut self) -> Vec<Output<ReplyTo>> {
+        let inside = self.locked.as_mut().expect("it is locked");
+        let shard = inside.shard.as_mut().expect("the actor still runs");
+        shard.written(self.unwritten.take().expect("it was asked for"));
+        let (outputs, ready) = shard.confirm_changes();
+        let end = shard.position().offset;
+        self.shared.log_end.store(end, Ordering::SeqCst);
+        self.ready = ready;
+        outputs
+    }
+
+    fn unlock(&mut self) {
+        self.locked = None;
+    }
+}
+
+impl<S: Storage> Taken for Turned<'_, S> {
+    fn finish(&mut self) {
+        self.shared.read(std::mem::take(&mut self.ready));
+        if let Err(e) = self.shared.change(Shard::maintain) {
+            *self.turn = Some(e);
+        }
+    }
+
+    fn fail(&mut self, e: StorageError) {
+        self.locked = None;
+        // It can be ahead of the disk, so nobody may look at it any more.
+        if let Ok(mut inside) = self.shared.inside.write() {
+            inside.is_clear = false;
+        }
+        *self.turn = Some(e);
+    }
+}
+
+impl<'a> Member<ReplyTo> for Box<dyn Taken + 'a> {
+    fn handle(
+        &mut self,
+        inputs: Vec<Input<ReplyTo>>,
+        is_member: &dyn Fn(ShardId) -> bool,
+    ) -> Result<Vec<Output<ReplyTo>>, StorageError> {
+        (**self).handle(inputs, is_member)
+    }
+    fn unwritten(&mut self) -> Result<(u64, Vec<u8>), StorageError> {
+        (**self).unwritten()
+    }
+    fn write(&mut self, offset: u64, bytes: &[u8]) -> Result<(), StorageError> {
+        (**self).write(offset, bytes)
+    }
+    fn lock(&mut self) {
+        (**self).lock();
+    }
+    fn confirm(&mut self) -> Vec<Output<ReplyTo>> {
+        (**self).confirm()
+    }
+    fn unlock(&mut self) {
+        (**self).unlock();
     }
 }
 
@@ -1087,6 +1265,7 @@ impl ActorSystem {
         shards: Vec<(Shard<S, ReplyTo>, Epoch)>,
         shard_count: ShardCount,
         links: Vec<Arc<Link>>,
+        journal: Option<Journal>,
     ) -> io::Result<Self> {
         let places = shard_count.shards().map(|_| Place {
             at: At::Unknown,
@@ -1103,6 +1282,7 @@ impl ActorSystem {
                 places: RwLock::new(places.collect()),
                 links,
                 is_closed: AtomicBool::new(false),
+                journal,
             }),
             threads: Mutex::default(),
         };
@@ -1250,6 +1430,7 @@ impl Drop for Peers {
 fn run<S: Storage>(shard: Owned<S>, inbox: Receiver<Mail>, peers: Peers) -> Option<LogPosition> {
     let result =
         handle_mail(&shard.0, &inbox, &peers).and_then(|()| shard.0.change(Shard::close_log));
+    let result = result.and_then(|()| peers.places.release_log(peers.own_id));
     match result {
         Ok(()) => Some(shard.0.get(Shard::position)),
         Err(e) => {
@@ -1392,9 +1573,13 @@ mod tests {
     #[test]
     fn a_shard_that_appears_on_another_node_has_stopped_in_between() {
         let links = [2, 3].map(|node| Arc::new(Link::new(node)));
-        let actors =
-            ActorSystem::start::<File>(Vec::new(), ShardCount::new(2).unwrap(), links.to_vec())
-                .unwrap();
+        let actors = ActorSystem::start::<File>(
+            Vec::new(),
+            ShardCount::new(2).unwrap(),
+            links.to_vec(),
+            None,
+        )
+        .unwrap();
         let places = actors.places();
         let (mailbox, inbox) = channel();
         places.write()[0].at = At::Here(mailbox);
@@ -1468,20 +1653,32 @@ mod tests {
 
     /// New shards, each with the switch of its disk.
     fn failing_shards(switches: &[std::sync::Arc<AtomicBool>]) -> Vec<(FailingShard, Epoch)> {
+        let files = switches.iter().map(|_| tempfile::tempfile().unwrap());
+        failing_shards_in(files.collect(), switches)
+    }
+
+    /// The same with these empty files as logs.
+    fn failing_shards_in(
+        files: Vec<File>,
+        switches: &[std::sync::Arc<AtomicBool>],
+    ) -> Vec<(FailingShard, Epoch)> {
         let shard_count = ShardCount::new(switches.len() as u16).unwrap();
-        let shards = switches.iter().enumerate().map(|(i, switch)| {
-            let identity = LogIdentity {
-                database: 1,
-                shard: ShardId(i as u16),
-                shard_count,
-            };
-            let file = tempfile::tempfile().unwrap();
-            let mut storage = FailingFile(file, std::sync::Arc::clone(switch));
-            Log::create(&mut storage, &identity).unwrap();
-            let directory = Box::new(MemDirectory::default());
-            let shard = Shard::open(storage, directory, &identity, 1 << 20).unwrap();
-            (shard, Epoch::FIRST)
-        });
+        let shards = files
+            .into_iter()
+            .zip(switches)
+            .enumerate()
+            .map(|(i, (file, switch))| {
+                let identity = LogIdentity {
+                    database: 1,
+                    shard: ShardId(i as u16),
+                    shard_count,
+                };
+                let mut storage = FailingFile(file, std::sync::Arc::clone(switch));
+                Log::create(&mut storage, &identity).unwrap();
+                let directory = Box::new(MemDirectory::default());
+                let shard = Shard::open(storage, directory, &identity, 1 << 20).unwrap();
+                (shard, Epoch::FIRST)
+            });
         shards.collect()
     }
 
@@ -1491,17 +1688,32 @@ mod tests {
     fn clients_that_commit_across_shards_get_out_of_each_others_way() {
         const CLIENTS: u64 = 6;
         const COMMITS: u64 = 200;
-        for fails in [false, true] {
+        for (fails, has_journal) in [(false, false), (false, true), (true, false), (true, true)] {
             let switches = [(); 3].map(|_| std::sync::Arc::default());
+            let files: Vec<_> = (0..3).map(|_| tempfile::tempfile().unwrap()).collect();
+            let logs: Vec<_> = files.iter().map(|f| f.try_clone().unwrap()).collect();
+            let journal_switch = std::sync::Arc::<AtomicBool>::default();
+            let journal = has_journal.then(|| {
+                let switch = std::sync::Arc::clone(&journal_switch);
+                let file = FailingFile(tempfile::tempfile().unwrap(), switch);
+                let open_log = move |shard: ShardId| {
+                    Ok(Box::new(logs[usize::from(shard.0)].try_clone()?) as _)
+                };
+                Journal::open(Box::new(file), 1, open_log).unwrap()
+            });
             let shard_count = ShardCount::new(3).unwrap();
-            let system =
-                ActorSystem::start(failing_shards(&switches), shard_count, Vec::new()).unwrap();
+            let shards = failing_shards_in(files, &switches);
+            let system = ActorSystem::start(shards, shard_count, Vec::new(), journal).unwrap();
             let places = system.places();
             let client = |client: u64| {
                 let mut made = 0;
                 for n in 0..COMMITS {
                     if fails && client == 0 && n == COMMITS / 2 {
-                        switches[2].store(true, Ordering::SeqCst);
+                        match has_journal {
+                            true => &journal_switch,
+                            false => &switches[2],
+                        }
+                        .store(true, Ordering::SeqCst);
                     }
                     let (from, to) = ((client + n) % 3, (client + n + 1 + n % 2) % 3);
                     // Others want to make the first row, too.
@@ -1524,7 +1736,10 @@ mod tests {
                     };
                     match result {
                         Ok(_) => made += 1,
-                        Err(Reject::ShardUnavailable(shard)) => assert!(fails && shard.0 == 2),
+                        // All shards use the journal.
+                        Err(Reject::ShardUnavailable(shard)) => {
+                            assert!(fails && (shard.0 == 2 || has_journal));
+                        }
                         Err(e) => panic!("{e:?}"),
                     }
                 }
@@ -1539,6 +1754,9 @@ mod tests {
             match fails {
                 false => assert_eq!(made, CLIENTS * COMMITS),
                 true => assert!(made < CLIENTS * COMMITS && made > COMMITS / 4),
+            }
+            if fails && has_journal {
+                continue;
             }
             // Nothing is held any more, so another change of the same rows is made at once.
             for shard in 0..2 {
@@ -1556,7 +1774,8 @@ mod tests {
         let start = || {
             let switches = [(); 2].map(|_| std::sync::Arc::default());
             let count = ShardCount::new(2).unwrap();
-            let system = ActorSystem::start(failing_shards(&switches), count, Vec::new()).unwrap();
+            let system =
+                ActorSystem::start(failing_shards(&switches), count, Vec::new(), None).unwrap();
             let (channel, reply) = oneshot::channel();
             let transaction = all_of([insert(0, 1, 1), insert(1, 1, 1)]);
             let reply_to = ReplyTo::Client(channel);
@@ -1579,8 +1798,13 @@ mod tests {
         let switches = [(); 2].map(|_| std::sync::Arc::default());
         let shards = failing_shards(&switches);
         let link = Arc::new(Link::new(2));
-        let system =
-            ActorSystem::start(shards, ShardCount::new(2).unwrap(), vec![link.clone()]).unwrap();
+        let system = ActorSystem::start(
+            shards,
+            ShardCount::new(2).unwrap(),
+            vec![link.clone()],
+            None,
+        )
+        .unwrap();
         let places = system.places();
         let (outgoing, mut frames) = tokio::sync::mpsc::unbounded_channel();
         places.connected(&link, outgoing.clone(), oneshot::channel().0);

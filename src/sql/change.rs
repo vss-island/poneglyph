@@ -54,13 +54,32 @@ pub(crate) fn find(
     now: &Value,
     own: &OwnRows,
 ) -> Result<(Vec<Found>, Answers), SqlError> {
-    let columns = &change.table.columns;
     let memory = change.is_joined().then_some(&db.join_memory);
     let output = select::run_with_answers(db, &change.rows, params, now, memory, own)?;
     let (rows, answers) = (output.rows, output.answers);
     if rows.len() > MAX_CHANGED {
         return Err(ledger_error(Reject::TransactionTooLarge.into()));
     }
+    Ok((found_in(change, rows)?, answers))
+}
+
+/// The same for a statement about the row with a complete key, if that takes no waiting.
+pub(crate) fn find_quickly(
+    db: &Database,
+    change: &Change,
+    params: &[Value],
+    now: &Value,
+    own: &OwnRows,
+) -> Option<Result<Vec<Found>, SqlError>> {
+    if change.is_joined() {
+        return None;
+    }
+    let rows = select::run_by_key(db, &change.rows, params, now, own)?;
+    Some(found_in(change, rows))
+}
+
+fn found_in(change: &Change, rows: Vec<Vec<Value>>) -> Result<Vec<Found>, SqlError> {
+    let columns = &change.table.columns;
     let found = rows.into_iter().map(|mut old| {
         let mut values = old.split_off(columns.len()).into_iter();
         let posted_at = match values.next() {
@@ -84,7 +103,7 @@ pub(crate) fn find(
             others: values.collect(),
         })
     });
-    Ok((found.collect::<Result<_, SqlError>>()?, answers))
+    found.collect()
 }
 
 /// What an UPDATE or DELETE does to each of its rows.
@@ -378,7 +397,7 @@ const MAX_STEP: usize = 64 << 10;
 pub(super) const MAX_WORK: usize = 4 << 20;
 
 /// The bytes of a value that can be long, or 0 for others.
-fn length(value: &Value) -> usize {
+pub(super) fn length(value: &Value) -> usize {
     match value {
         Value::Text(text) => text.len(),
         Value::Bytea(bytes) => bytes.len(),

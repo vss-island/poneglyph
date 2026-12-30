@@ -164,6 +164,10 @@ impl MemDisk {
         disk.synced = disk.bytes.len();
     }
 
+    pub fn lose_power_with(&self, seed: u64) {
+        self.lose_power(&mut Rng(seed));
+    }
+
     /// Damages the file behind the back of the program.
     pub(super) fn damage(&self, change: impl FnOnce(&mut Vec<u8>)) {
         let mut disk = lock(&self.0);

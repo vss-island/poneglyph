@@ -31,7 +31,7 @@ nobody knows one any more, [start the server with `--no-passwords`](passwords.md
 
 ## A disk or a file is damaged
 
-**The disk fails with an error.** That shard stops until its node is restarted, or another copy takes over. The others carry on. If only a query
+**The disk fails with an error.** That shard stops until its node is restarted, or another copy takes over. The others carry on, unless the file [`JOURNAL`](../log-format.md#the-journal) fails, which they share. If only a query
 can't read something, that query gets the error 58030 and the shard carries on.
 
 **A file in a `shard-…` folder is damaged.** These are stores, and everything in them can be made again from the logs. Stop the database, move the
