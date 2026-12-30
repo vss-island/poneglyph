@@ -302,3 +302,22 @@ CREATE TABLE bad (a b) AS SELECT 1
 
 statement error (42601)
 CREATE TABLE bad (a, b)
+
+# The limits of columns come through queries in FROM.
+statement ok
+CREATE TABLE limited (n numeric(4,2), v varchar(3))
+
+statement ok
+CREATE TABLE limits AS SELECT n, v FROM (SELECT v, n FROM limited) AS q
+
+statement error (22003)
+INSERT INTO limits VALUES (123.45, 'a')
+
+statement error (22001)
+INSERT INTO limits VALUES (1, 'abcd')
+
+statement ok
+CREATE TABLE unlimited AS SELECT n FROM limited UNION ALL SELECT 1000
+
+statement ok
+INSERT INTO unlimited VALUES (123.45)

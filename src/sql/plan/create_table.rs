@@ -45,10 +45,7 @@ pub(super) fn plan_create_table(create: &ast::CreateTable) -> Result<Plan, SqlEr
     check_name(&name)?;
     let bad = |message: String| SqlError::new(code::BAD_TABLE, message);
 
-    if create.columns.len() > MAX_COLUMNS {
-        let message = format!("a table can have at most {MAX_COLUMNS} columns");
-        return Err(SqlError::new(code::TOO_MANY_COLUMNS, message));
-    }
+    check_column_count(create.columns.len())?;
     let mut columns: Vec<Column> = Vec::new();
     let mut keys: Vec<Vec<usize>> = Vec::new();
     let mut checks: Vec<(Option<&Ident>, &ast::CheckConstraint)> = Vec::new();
@@ -538,6 +535,14 @@ fn plan_partition(e: &Ast, columns: &[Column], key: &[usize]) -> Result<Vec<usiz
         return Err(other());
     }
     Ok(found)
+}
+
+pub(super) fn check_column_count(count: usize) -> Result<(), SqlError> {
+    if count > MAX_COLUMNS {
+        let message = format!("a table can have at most {MAX_COLUMNS} columns");
+        return Err(SqlError::new(code::TOO_MANY_COLUMNS, message));
+    }
+    Ok(())
 }
 
 pub(super) fn check_name(name: &str) -> Result<(), SqlError> {

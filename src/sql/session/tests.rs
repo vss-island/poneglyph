@@ -1564,6 +1564,7 @@ fn a_constraint_is_known_by_its_index_and_not_by_its_name() {
         };
         let unchecked = Unchecked {
             table: table.number,
+            name: table.name.clone(),
             constraints: vec![(constraint, true)],
         };
         let unchecked = unchecked.with_indexes(&table);

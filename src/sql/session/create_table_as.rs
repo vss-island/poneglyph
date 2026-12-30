@@ -41,10 +41,11 @@ impl Session {
     }
 
     async fn make_and_fill(&mut self, plan: &CreateTableAs) -> Result<Outcome, SqlError> {
-        let is_there = self.catalog().has(&plan.table.name);
-        self.create_table(&plan.table, &[], &[], &[], plan.if_not_exists)
+        // Only this knows the newest tables, if there are other nodes.
+        let is_made = self
+            .create_table(&plan.table, &[], &[], &[], plan.if_not_exists)
             .await?;
-        if is_there {
+        if !is_made {
             return Ok(Outcome::Done("CREATE TABLE AS"));
         }
         let Some(fill) = plan.plan_to_fill(&self.catalog())? else {

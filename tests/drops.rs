@@ -331,3 +331,75 @@ async fn prepared_statements_find_the_new_table() {
     assert_eq!(state(&error), "40001");
     assert_eq!(simple(&one, "SELECT * FROM notes").await.unwrap().1, 0);
 }
+
+/// Making a unique index waits for nobody, so the table can be emptied meanwhile, or the index dropped.
+#[test]
+fn a_unique_index_is_made_while_its_table_is_emptied() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = Arc::new(Database::create(&dir.path().join("db"), 2).unwrap());
+    let mut connection = database.connect().unwrap();
+    connection.run("CREATE TABLE t (n int)").unwrap();
+    let is_over = AtomicBool::new(false);
+    let results = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut connection = database.connect().unwrap();
+            let fill = "INSERT INTO t SELECT * FROM generate_series(1, 500)";
+            while !is_over.load(Ordering::Relaxed) {
+                // The table can change between its two statements.
+                let _ = run(&mut connection, &["TRUNCATE t".into()]);
+                let _ = run(&mut connection, &[fill.into()]);
+            }
+        });
+        let started = Instant::now();
+        let results = (0..30).map(|_| {
+            let made = connection.run("CREATE UNIQUE INDEX one ON t (n)");
+            let made = made.map_err(|e| e.to_string());
+            let twice = connection.run("INSERT INTO t VALUES (1000), (1000)");
+            let dropped = connection.run("DROP INDEX one").map_err(|e| e.to_string());
+            (made.map(drop), twice.is_err(), dropped.map(drop))
+        });
+        let results: Vec<_> = results.collect();
+        is_over.store(true, Ordering::Relaxed);
+        (results, started.elapsed())
+    });
+    for result in results.0 {
+        assert_eq!(result, (Ok(()), true, Ok(())));
+    }
+    assert!(results.1 < Duration::from_secs(60), "{:?}", results.1);
+}
+
+/// `TRUNCATE` makes the table again as it is then, and not as it was before somebody else altered it.
+#[test]
+fn emptying_a_table_undoes_no_change_of_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = Arc::new(Database::create(&dir.path().join("db"), 1).unwrap());
+    let mut connection = database.connect().unwrap();
+    connection.run("CREATE TABLE t (a int, b int)").unwrap();
+    let is_over = AtomicBool::new(false);
+    let wrong = std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| {
+                let mut connection = database.connect().unwrap();
+                while !is_over.load(Ordering::Relaxed) {
+                    let _ = run(&mut connection, &["TRUNCATE t".into()]);
+                }
+            });
+        }
+        let mut wrong = Vec::new();
+        for n in 0..300 {
+            let alter = format!("ALTER TABLE t ALTER COLUMN b SET DEFAULT {n}");
+            // There can be so many others that it gives up.
+            if run(&mut connection, &[alter]).is_err() {
+                continue;
+            }
+            let insert = "INSERT INTO t (a) VALUES (1) RETURNING b";
+            match connection.run(insert) {
+                Ok(done) if done.rows[0][0] != Value::Int(n) => wrong.push(n),
+                _ => {}
+            }
+        }
+        is_over.store(true, Ordering::Relaxed);
+        wrong
+    });
+    assert_eq!(wrong, [0; 0]);
+}

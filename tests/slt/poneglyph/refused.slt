@@ -309,3 +309,11 @@ SELECT substring('abc' FROM '%#"b#"%' FOR '#')
 # The last moment that a timestamp can have is too near.
 statement error (22008)
 SELECT '262142-12-31 23:59:59.999999'::timestamp(0)
+
+# No column can have this type, and a text would be something else.
+statement error (0A000)
+CREATE TABLE named AS SELECT 'pg_class'::regclass AS r
+
+# Postgres would shorten the name.
+statement error (42622)
+CREATE TABLE long AS SELECT 1 AS a123456789b123456789c123456789d123456789e123456789f123456789g123

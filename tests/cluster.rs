@@ -473,6 +473,8 @@ async fn pay(servers: Arc<Servers>, accounts: Vec<Uuid>, seed: u64, end: Arc<End
             let Some(connection) = &client else { continue };
             match text(connection, &insert(&payment)).await {
                 Ok(_) => break,
+                // The first attempt can still be under way after its connection broke.
+                Err(e) if e.code() == Some(&SqlState::T_R_SERIALIZATION_FAILURE) => {}
                 Err(e) => {
                     assert!(is_outage(&e), "{e:?}");
                     client = None;
@@ -1324,6 +1326,30 @@ async fn a_table_that_another_node_drops_is_gone() {
         assert_eq!(id == "1", first.is_some(), "{id}");
         assert_eq!(text(&one, "SELECT n FROM lines").await.unwrap(), "7");
     }
+    // This node may not have heard yet that the table is there, or that it is gone.
+    for n in 0..10 {
+        let make = format!("CREATE TABLE IF NOT EXISTS copy AS SELECT {n} AS n");
+        text(&one, "CREATE TABLE copy AS SELECT 100 AS n")
+            .await
+            .unwrap();
+        text(&two, &make).await.unwrap();
+        assert_eq!(text(&one, "SELECT n FROM copy").await.unwrap(), "100");
+        text(&one, "DROP TABLE copy").await.unwrap();
+        text(&two, &make).await.unwrap();
+        assert_eq!(
+            text(&one, "SELECT n FROM copy").await.unwrap(),
+            n.to_string()
+        );
+        text(&one, "DROP TABLE copy").await.unwrap();
+    }
+    // Rows with the same values are an error at once, and not something that this node only has to look at again.
+    let started = Instant::now();
+    text(&two, "INSERT INTO lines (n) VALUES (7)")
+        .await
+        .unwrap();
+    let e = text(&two, "CREATE UNIQUE INDEX ON lines (n)").await;
+    assert_eq!(e.unwrap_err().code(), Some(&SqlState::UNIQUE_VIOLATION));
+    assert!(started.elapsed() < Duration::from_secs(8));
     // It refers to a table that is gone, or keeps it.
     for _ in 0..20 {
         text(&one, "CREATE TABLE owners (id int PRIMARY KEY)")

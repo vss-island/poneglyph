@@ -6,10 +6,11 @@ use sqlparser::ast::{self, DataType, Statement as Sql};
 use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Token, TokenWithSpan};
 
-use super::create_table::plan_create_table;
+use super::create_table::{check_column_count, check_name, plan_create_table};
 use super::parse::parse;
+use super::query::{Untyped, plan_query};
 use super::with_changes::has_changes;
-use super::{Plan, Select, plan};
+use super::{Plan, Relation, Select, plan};
 use crate::sql::bind::name_of;
 use crate::sql::catalog::{Catalog, Column, Limit, Table, stored_code};
 use crate::sql::error::{SqlError, code};
@@ -46,10 +47,12 @@ pub(super) fn plan_create_table_as(
         return Err(SqlError::unsupported(what).hint("Create the table first, and use INSERT."));
     }
     let mut params = Vec::new();
-    let sql = Sql::Query(Box::new(query.clone()));
-    let Plan::Select(select) = plan(&sql, catalog, &mut params)? else {
-        return Err(SqlError::unsupported("CREATE TABLE AS with this query"));
-    };
+    if !query.locks.is_empty() {
+        return Err(SqlError::unsupported("CREATE TABLE AS with FOR UPDATE"));
+    }
+    let tables = Tables::new(catalog);
+    let no_types = Untyped::Gets(&[]);
+    let select = plan_query(query, &tables, &mut params, &mut Vec::new(), no_types)?;
     if !params.is_empty() {
         let message = "CREATE TABLE AS can't have parameters such as $1";
         return Err(SqlError::new(code::NO_PARAMETER, message));
@@ -73,10 +76,12 @@ pub(super) fn plan_create_table_as(
         let message = "too many column names were specified";
         return Err(SqlError::new(code::SYNTAX, message));
     }
+    check_column_count(select.columns.len())?;
     let mut columns: Vec<Column> = Vec::new();
     for (index, column) in select.columns.iter().enumerate() {
         let given = create.columns.get(index).map(|c| name_of(&c.name));
         let name = given.unwrap_or_else(|| column.name.clone());
+        check_name(&name)?;
         if columns.iter().any(|c| c.name == name) {
             let message = format!("column \"{name}\" specified more than once");
             return Err(SqlError::new(code::DUPLICATE_COLUMN, message));
@@ -212,7 +217,10 @@ fn limit_of(select: &Select, index: usize) -> Limit {
     };
     for table in &select.tables {
         if let Some(column) = table.columns().get(position) {
-            return column.limit;
+            return match table {
+                Relation::Query(query) => limit_of(&query.select, position),
+                _ => column.limit,
+            };
         }
         position -= table.columns().len();
     }

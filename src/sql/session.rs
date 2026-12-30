@@ -911,8 +911,7 @@ impl Session {
                     block_in_place(|| self.db.reload_catalog()).map_err(read_error)?;
                     e
                 }
-                // An ALTER TABLE looks at the newest tables anyway, and changes them itself.
-                Err(e) if self.may_be_old(&e) && !matches!(plan, Plan::Alter(_)) => {
+                Err(e) if self.may_be_old(&e) && !plan.alters_tables() => {
                     let result = block_in_place(|| self.db.reload_catalog());
                     if result.is_err() || self.db.catalog().edition == catalog.edition {
                         return Err(e);
@@ -1338,6 +1337,7 @@ impl Session {
         Ok(())
     }
 
+    /// Returns `false` if there is already one with this name, and that is fine.
     async fn create_table(
         &mut self,
         table: &Table,
@@ -1345,7 +1345,7 @@ impl Session {
         references: &[NewReference],
         uniques: &[NewUnique],
         if_not_exists: bool,
-    ) -> Result<(), SqlError> {
+    ) -> Result<bool, SqlError> {
         self.check_writable("CREATE TABLE")?;
         let name = &table.name;
         if self.db.has_other_nodes {
@@ -1363,7 +1363,7 @@ impl Session {
             if alone {
                 self.transaction = None;
             }
-            return Ok(());
+            return Ok(false);
         }
         let mut table = table.clone();
         let mut needs = Vec::new();
@@ -1414,13 +1414,14 @@ impl Session {
                     if !self.db.catalog().has(name) {
                         return Err(e); // This is about the name of a constraint.
                     }
+                    return Ok(false);
                 }
                 result => {
                     result?;
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn create_index(&mut self, new: &IndexPlan) -> Result<(), SqlError> {
@@ -1519,12 +1520,23 @@ impl Session {
     async fn check_old_rows(&mut self, mut unchecked: Unchecked) -> Result<(), SqlError> {
         // Nothing is in it. That was a condition.
         self.transaction = None;
-        // If this fails, so does the next step.
-        if let Ok(Some(table)) = self.newest(unchecked.table) {
-            unchecked = unchecked.with_indexes(&table);
-        }
-        let Err(error) = self.look_at_old_rows(&unchecked).await else {
-            return Ok(());
+        let started = Instant::now();
+        let error = loop {
+            // If this fails, so does the next step.
+            if let Ok(Some(table)) = self.newest(unchecked.table) {
+                unchecked = unchecked.with_indexes(&table);
+            }
+            let Err(error) = self.look_at_old_rows(&unchecked).await else {
+                return Ok(());
+            };
+            // After a TRUNCATE, another table has the constraints, and maybe new rows.
+            let is_gone = matches!(self.newest(unchecked.table), Ok(None));
+            let catalog = self.db.catalog();
+            let other = catalog.table(&unchecked.name).filter(|_| is_gone);
+            match other.and_then(|table| unchecked.moved_to(table)) {
+                Some(moved) if can_try_again(&error, started) => unchecked = moved,
+                _ => break error,
+            }
         };
         let new = unchecked.constraints.iter().filter(|(_, is_new)| *is_new);
         let new: Vec<_> = new.map(|(constraint, _)| constraint.clone()).collect();

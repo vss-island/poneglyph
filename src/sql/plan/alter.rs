@@ -394,6 +394,8 @@ struct Draft<'a> {
 #[derive(Clone, Debug)]
 pub(crate) struct Unchecked {
     pub table: TableNumber,
+    /// The name of the table after the statement.
+    pub name: String,
     /// Those that the same statement has added have a `true`.
     pub constraints: Vec<(Constraint, bool)>,
 }
@@ -444,6 +446,23 @@ impl Unchecked {
         self.constraints = found.collect();
         self
     }
+
+    /// The same constraints of an empty table that has taken the place of this one, see
+    /// [`TruncatePlan`](super::TruncatePlan). `None` if it doesn't have all of them.
+    pub fn moved_to(&self, table: &Table) -> Option<Self> {
+        let mut new = self.clone();
+        new.table = table.number;
+        for (constraint, _) in &mut new.constraints {
+            if let Constraint::Unique { index, .. } = constraint {
+                *index = None;
+            }
+        }
+        let new = new.with_indexes(table);
+        let mut constraints = new.constraints.iter();
+        constraints
+            .all(|(constraint, _)| constraint.is_valid(table).is_some())
+            .then_some(new)
+    }
 }
 
 impl Constraint {
@@ -484,7 +503,7 @@ impl Constraint {
             }
             Self::Reference(_) => self.reference(table).map(|r| r.is_valid),
             Self::NotNull(index) => {
-                let column = &table.columns[*index];
+                let column = table.columns.get(*index)?;
                 column.not_null.then_some(!column.may_have_nulls)
             }
             Self::Unique { .. } => self.unique(table).map(|(_, unique)| unique.is_filled),
@@ -691,6 +710,7 @@ fn rename_view(view: &View, to: &str, catalog: &Catalog) -> Result<Altered, SqlE
         sequences: Vec::new(),
         unchecked: Unchecked {
             table: view.number,
+            name: to.into(),
             constraints: Vec::new(),
         },
     })
@@ -1329,6 +1349,7 @@ impl<'a> Draft<'a> {
         }
         let unchecked = Unchecked {
             table: old.number,
+            name: table.name.clone(),
             constraints: self.unchecked,
         };
         let indexes = self.uniques.into_iter().map(|(name, mut index)| {

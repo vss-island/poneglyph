@@ -19,6 +19,9 @@ impl Open {
         db: &Database,
         plan: &TruncatePlan,
     ) -> Result<bool, SqlError> {
+        // Somebody else can change the shared one meanwhile. The commit has to notice, and not make an old definition new.
+        let catalog = self.own.catalog(db);
+        self.own.change_tables(self.own.pending(), catalog);
         let old = self.tables_to_truncate(db, plan)?;
         let mut change = Pending::default();
         // The new ones come first. Otherwise there would be a moment in which something refers to a table that is gone.

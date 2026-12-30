@@ -514,7 +514,8 @@ impl Session {
                     Err(e)
                         if [code::SERIALIZATION, code::NO_TABLE, code::TOO_LARGE]
                             .contains(&&*e.code)
-                            && started.elapsed() < MAX_RETRY =>
+                            && started.elapsed() < MAX_RETRY
+                            && self.still_has(table, constraint) =>
                     {
                         tries += 1;
                     }
@@ -523,6 +524,12 @@ impl Session {
             }
         }
         Ok(true)
+    }
+
+    /// Whether the constraint is still there. Another client can have dropped it, or emptied the table.
+    fn still_has(&self, table: TableNumber, constraint: &Constraint) -> bool {
+        let newest = self.newest(table);
+        newest.is_ok_and(|table| table.is_some_and(|table| constraint.unique(&table).is_some()))
     }
 
     /// Does this for the next rows on a shard, beginning with a key.

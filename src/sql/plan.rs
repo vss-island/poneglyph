@@ -203,6 +203,15 @@ impl Plan {
     pub fn can_end_failure(&self) -> bool {
         matches!(self, Self::Commit | Self::Rollback | Self::RollbackTo(_))
     }
+
+    /// Whether it does the work of an `ALTER TABLE`. That looks at the newest tables anyway, and changes them itself.
+    pub fn alters_tables(&self) -> bool {
+        match self {
+            Self::Alter(_) => true,
+            Self::CreateIndex(index) => index.is_unique,
+            _ => false,
+        }
+    }
 }
 
 /// Refuses `VACUUM` and `ANALYZE` of a table or a column that isn't there.
