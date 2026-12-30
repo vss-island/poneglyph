@@ -42,7 +42,7 @@
 
 - [How it works](how-it-works.md)
 - [Comparison with Postgres](benchmarks.md)
-- [Tests](testing.md)
+- [SQLite-inspired testing](testing.md)
 - [Log format](log-format.md)
 - [Store format](store-format.md)
 - [Network format](network-format.md)
