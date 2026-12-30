@@ -2482,7 +2482,7 @@ impl Open {
         }
         change.dropped = numbers;
         if drop.cascade {
-            drop_lost_references(&catalog, &mut change)?;
+            drop_lost_references(&catalog, &mut change, None)?;
         }
         self.change_tables(db, &catalog, change)
     }
@@ -2530,7 +2530,8 @@ impl Open {
             });
         }
         if cascades {
-            drop_lost_references(&catalog, &mut change)?;
+            let given = alter.given_defaults();
+            drop_lost_references(&catalog, &mut change, Some((unchecked.table, &given)))?;
         }
         let is_first = self.implicit && self.writes.is_empty();
         let unchecked = (!unchecked.constraints.is_empty()).then_some(unchecked);
@@ -3510,7 +3511,7 @@ fn check_drops(
             continue;
         };
         if *cascade {
-            drop_lost_references(&catalog, &mut change)?;
+            drop_lost_references(&catalog, &mut change, None)?;
         }
         let after = catalog.after(&change, next_view()).map_err(ledger_error)?;
         check_targets(&after)?;
@@ -3521,16 +3522,32 @@ fn check_drops(
 }
 
 /// With `CASCADE`, foreign keys to a `UNIQUE` constraint are dropped together with it, and so are defaults with the numbers
-/// of a sequence.
-fn drop_lost_references(before: &Catalog, change: &mut Pending) -> Result<(), SqlError> {
+/// of a sequence. `given` are columns of a table that get their default only now. If its sequence isn't there, that is an
+/// error.
+fn drop_lost_references(
+    before: &Catalog,
+    change: &mut Pending,
+    given: Option<(TableNumber, &[String])>,
+) -> Result<(), SqlError> {
     let catalog = before.after(change, next_view()).map_err(ledger_error)?;
     for table in catalog.all_tables() {
         let is_left = |reference: &Reference| {
             let other = catalog.table(&reference.table);
             other.is_none_or(|other| reference.target(other).is_some())
         };
-        let is_lost =
-            |column: &Column| matches!(column.default, Some(catalog::Default::Sequence(_, None)));
+        let sequence_lost = |column: &Column| match &column.default {
+            Some(catalog::Default::Sequence(name, None)) => Some(name.clone()),
+            _ => None,
+        };
+        let is_lost = |column: &Column| sequence_lost(column).is_some();
+        if let Some((number, given)) = given
+            && number == table.number
+        {
+            let mut given = table.columns.iter().filter(|c| given.contains(&c.name));
+            if let Some(name) = given.find_map(sequence_lost) {
+                return Err(SqlError::no_table(&name));
+            }
+        }
         if !table.references.iter().all(is_left) || table.columns.iter().any(is_lost) {
             let mut table = Table::clone(table);
             table.keep_references(is_left);

@@ -586,3 +586,30 @@ SELECT id, b, d FROM da
 
 statement ok
 DROP TABLE da
+
+# A CASCADE only takes away defaults from before the statement, not one that it sets itself.
+statement ok
+CREATE TABLE da (id int PRIMARY KEY, a serial, b int, c int)
+
+statement error (42P01)
+ALTER TABLE da DROP COLUMN a CASCADE, DROP COLUMN c, ALTER COLUMN b SET DEFAULT nextval('da_a_seq')
+
+statement error (42P01)
+ALTER TABLE da DROP COLUMN a CASCADE, ALTER COLUMN b SET DEFAULT nextval('da_a_seq')
+
+statement error (42P01)
+ALTER TABLE da DROP COLUMN a CASCADE, DROP COLUMN c, ALTER COLUMN b SET DEFAULT nextval('nope')
+
+statement ok
+ALTER TABLE da ALTER COLUMN b SET DEFAULT nextval('da_a_seq')
+
+statement ok
+ALTER TABLE da DROP COLUMN a CASCADE, DROP COLUMN c
+
+query ?
+SELECT count(column_default) FROM information_schema.columns WHERE table_name = 'da'
+----
+0
+
+statement ok
+DROP TABLE da

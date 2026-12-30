@@ -615,6 +615,21 @@ impl Constraint {
 }
 
 impl AlterPlan {
+    /// The columns whose default it sets. A new column can't have the numbers of a sequence as its default.
+    pub fn given_defaults(&self) -> Vec<String> {
+        let Self::Table { changes, .. } = self else {
+            return Vec::new();
+        };
+        let given = changes.iter().filter_map(|change| match change {
+            TableChange::SetDefault {
+                column,
+                value: Some(_),
+            } => Some(column.clone()),
+            _ => None,
+        });
+        given.collect()
+    }
+
     /// Each thing that it drops as a plan of its own, in this order, and whether that is with `CASCADE`. Defaults count too,
     /// because they can need a sequence that goes with its column.
     pub fn drops(&self) -> Vec<(Self, bool)> {
