@@ -801,9 +801,7 @@ impl Connection {
         let prepare = async {
             match types {
                 Ok(mut types) => {
-                    for (ty, oid) in types.iter_mut().zip(declared) {
-                        *ty = ty.or_else(|| session.type_with_oid(*oid));
-                    }
+                    session.fill_in_types(&mut types, declared);
                     session.prepare(sql, &types)
                 }
                 Err(e) => {

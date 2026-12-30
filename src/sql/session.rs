@@ -813,16 +813,26 @@ impl Session {
         types.map(|ty| catalog.types.newest_of(ty)).collect()
     }
 
-    /// The type of the user that has this number.
-    pub fn type_with_oid(&self, oid: u32) -> Option<Type> {
-        let find = || self.catalog().types.with_oid(oid);
-        let found = find();
-        if found.is_some() || oid < enums::Id::FIRST_OID || !self.db.has_other_nodes {
-            return found;
+    /// Fills in the types of the user that have these numbers. Those that nobody knows stay unknown.
+    pub fn fill_in_types(&self, types: &mut [Option<Type>], oids: &[u32]) {
+        let mut fill_in = || {
+            let catalog = self.catalog();
+            let mut is_missing = false;
+            for (ty, oid) in types.iter_mut().zip(oids) {
+                if ty.is_none() && *oid >= enums::Id::FIRST_OID {
+                    *ty = catalog.types.with_oid(*oid);
+                    is_missing |= ty.is_none();
+                }
+            }
+            is_missing
+        };
+        // Another node may have made it. Once is enough for all of them.
+        if fill_in()
+            && self.db.has_other_nodes
+            && block_in_place(|| self.db.reload_catalog()).is_ok()
+        {
+            fill_in();
         }
-        // Another node may have made it. If that can't be found out, it stays unknown.
-        block_in_place(|| self.db.reload_catalog()).ok()?;
-        find()
     }
 
     /// Whether there are other tables or types than when a value of one of these types gave this error, because this node
