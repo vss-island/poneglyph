@@ -835,7 +835,7 @@ struct Shared<S> {
     news: AtomicUsize,
     /// How many threads wait for the turn although the actor may be awake.
     wanted: AtomicUsize,
-    /// Set by the actor in its last turn.
+    /// Set by the actor in its last turn, also if that ends with a failure.
     has_stopped: AtomicBool,
     /// One batch after the other.
     turn: Mutex<Option<StorageError>>,
@@ -1205,7 +1205,10 @@ impl<S: Storage> Shared<S> {
         self.is_awake.store(true, Ordering::SeqCst);
         let mut turn = self.turn.lock().expect("only a bug can poison it");
         match turn.take() {
-            Some(failure) => Err(failure),
+            Some(failure) => {
+                self.has_stopped.store(true, Ordering::SeqCst);
+                Err(failure)
+            }
             None => Ok(turn),
         }
     }
@@ -1257,6 +1260,15 @@ impl<S: Storage> Shared<S> {
         // The actor can have been there in the meantime, for the last time even.
         let has_news = self.news.load(Ordering::SeqCst) > 0;
         (!is_awake() && !has_news && turn.is_none()).then_some(turn)
+    }
+}
+
+/// Notes that the actor stops when it is dropped, see [`Shared::has_stopped`].
+struct LastTurn<'a>(&'a AtomicBool);
+
+impl Drop for LastTurn<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
     }
 }
 
@@ -1491,6 +1503,8 @@ fn handle_mail<S: Storage>(
 ) -> Result<(), StorageError> {
     let mut last_reminder = Instant::now();
     let mut turn = shard.wake()?;
+    // It is dropped before the turn, so also after an error nobody else gets that.
+    let _last_turn = LastTurn(&shard.has_stopped);
     loop {
         turn = shard.let_others_go_first(turn)?;
         if last_reminder.elapsed() >= REMIND {
@@ -1522,10 +1536,7 @@ fn handle_mail<S: Storage>(
                 match mail {
                     Ok(mail) => mail,
                     Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => {
-                        shard.has_stopped.store(true, Ordering::SeqCst);
-                        break;
-                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
         };
@@ -1551,7 +1562,6 @@ fn handle_mail<S: Storage>(
         shard.handle(inputs, &mut |outputs| peers.deliver(outputs))?;
         shard.news.fetch_sub(news, Ordering::SeqCst);
         if stopping {
-            shard.has_stopped.store(true, Ordering::SeqCst);
             while shard.is_reading() {
                 shard.read_on(&Pace::to_the_end());
             }
@@ -1698,6 +1708,41 @@ mod tests {
                 .is_none()
         );
         assert!(shared.try_turn().is_none());
+    }
+
+    /// What it has in memory is ahead of the disk then. And if the thread that commits for others trips over that, all other
+    /// shards whose turn it has would stop too.
+    #[test]
+    fn nobody_who_waits_gets_the_turn_of_a_shard_that_has_failed() {
+        for _ in 0..50 {
+            let switches = [(); 1].map(|_| std::sync::Arc::<AtomicBool>::default());
+            let shard_count = ShardCount::new(1).unwrap();
+            let shards = failing_shards(&switches);
+            let system = ActorSystem::start(shards, shard_count, Vec::new(), None).unwrap();
+            let (_, glass) = system.places().here(ShardId(0)).unwrap();
+            let is_waiting = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while let Some(mut taken) = glass.take_part(true) {
+                        taken.change(&mut |_| Ok(())).unwrap();
+                        taken.unwritten().unwrap();
+                        taken.lock();
+                        taken.confirm();
+                        taken.unlock();
+                        is_waiting.store(true, Ordering::SeqCst);
+                    }
+                });
+                while !is_waiting.load(Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+                switches[0].store(true, Ordering::SeqCst);
+                let (channel, reply) = oneshot::channel();
+                let change = all_of([insert(0, 1, 1)]);
+                // Not on this thread, so the actor does it.
+                (system.places()).commit(ShardId(0), change, ReplyTo::Client(channel), false);
+                assert!(reply.blocking_recv().is_err());
+            });
+        }
     }
 
     /// New shards, each with the switch of its disk.
