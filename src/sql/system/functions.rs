@@ -52,6 +52,8 @@ pub(crate) enum CatalogFunction {
     SetNumber,
     /// `currval`, and `lastval` without an argument.
     LastNumber,
+    /// `current_user`
+    CurrentUser,
 }
 
 /// What such a function knows. It is filled in before a query runs, and never sent to a shard.
@@ -62,6 +64,8 @@ pub(crate) enum Known {
     System(Result<Arc<System>, SqlError>),
     /// For those about the numbers of a sequence.
     Numbers(Arc<Numbers>, Arc<Catalog>),
+    /// The user of the connection.
+    User(Arc<str>),
 }
 
 /// Expressions are equal if they compute the same.
@@ -75,6 +79,11 @@ impl CatalogFunction {
     /// Whether it needs [`Known::Numbers`].
     pub fn is_about_numbers(self) -> bool {
         matches!(self, Self::NextNumber | Self::SetNumber | Self::LastNumber)
+    }
+
+    /// Whether it needs [`Known::System`].
+    pub fn needs_tables(self) -> bool {
+        !self.is_about_numbers() && self != Self::CurrentUser
     }
 
     /// Whether it changes something, so that each call counts.
@@ -101,6 +110,12 @@ impl CatalogFunction {
         if self.is_about_numbers() {
             return match known {
                 Known::Numbers(numbers, catalog) => numbers.call(self, catalog, args),
+                _ => Err(unknown()),
+            };
+        }
+        if self == Self::CurrentUser {
+            return match known {
+                Known::User(name) => text(name.to_string()),
                 _ => Err(unknown()),
             };
         }
@@ -209,6 +224,9 @@ impl CatalogFunction {
                 })
             }
             (Self::RoleName, [Value::Int(OWNER)]) => text(USER.into()),
+            (Self::RoleName, [Value::Int(oid)]) if let Some(name) = system()?.users.get(oid) => {
+                text(name.clone())
+            }
             (Self::RoleName, [Value::Int(oid)]) => text(format!("unknown (OID={oid})")),
             (Self::EncodingName, [Value::Int(UTF8)]) => text("UTF8".into()),
             (Self::EncodingName, [Value::Int(_)]) => text(String::new()),

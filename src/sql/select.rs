@@ -960,9 +960,9 @@ impl Select {
     fn fill(&mut self, params: &[Value], now: &Value, know: &dyn Fn(CatalogFunction) -> Known) {
         // The tables are looked up once for all.
         let known = OnceCell::new();
-        let know = |function: CatalogFunction| match function.is_about_numbers() {
-            true => know(function),
-            false => known.get_or_init(|| know(function)).clone(),
+        let know = |function: CatalogFunction| match function.needs_tables() {
+            false => know(function),
+            true => known.get_or_init(|| know(function)).clone(),
         };
         self.visit(|e| e.fill_with(params, now, Some(&know)));
         self.visit_inner(|select| select.fill(params, now, &know));
@@ -971,8 +971,12 @@ impl Select {
 
 /// What a function needs to know, see [`Known`].
 pub(super) fn know(db: &Database, own: Option<&OwnRows>, function: CatalogFunction) -> Known {
-    if !function.is_about_numbers() {
+    if function.needs_tables() {
         return Known::System(system(db, own));
+    }
+    if function == CatalogFunction::CurrentUser {
+        let numbers = own.and_then(|own| own.numbers.as_ref());
+        return numbers.map_or(Known::Nothing, |numbers| Known::User(numbers.user()));
     }
     match own.and_then(|own| own.numbers.clone()) {
         Some(numbers) => {

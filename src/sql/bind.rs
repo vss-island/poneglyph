@@ -364,6 +364,14 @@ pub(crate) fn function_name(name: &ObjectName) -> Option<String> {
     }
 }
 
+fn current_user() -> Typed {
+    let function = CatalogFunction::CurrentUser;
+    Typed::new(
+        Expr::Catalog(function, Vec::new(), Known::default()),
+        Type::Text,
+    )
+}
+
 impl<'a> Binder<'a> {
     pub fn new(
         params: &'a mut Vec<Option<Type>>,
@@ -573,6 +581,13 @@ impl<'a> Binder<'a> {
         };
         match ast {
             ast::Expr::Nested(e) => self.bind(e),
+            // Unlike `current_user`, the parser takes it for a column.
+            ast::Expr::Identifier(name)
+                if name.quote_style.is_none()
+                    && name.value.eq_ignore_ascii_case("current_role") =>
+            {
+                Ok(current_user())
+            }
             ast::Expr::Identifier(name) => self.bind_column(ast, None, name),
             ast::Expr::CompoundIdentifier(parts) => match parts.as_slice() {
                 [table, name] => self.bind_column(ast, Some((None, table)), name),
@@ -1880,7 +1895,7 @@ impl<'a> Binder<'a> {
             }
             ("current_database" | "current_catalog", 0) => text(super::catalog::DATABASE_NAME),
             ("current_schema", 0) => text("public"),
-            ("current_user" | "session_user" | "user", 0) => text(super::USER),
+            ("current_user" | "session_user" | "user", 0) => Ok(current_user()),
             // There are no such locks. Connection pools call this before they use a connection again.
             ("pg_advisory_unlock_all", 0) => text(""),
             (name, _) if set_function(name).is_some() => Err(SqlError::unsupported(format!(

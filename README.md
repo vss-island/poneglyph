@@ -7,8 +7,8 @@ general one, whose tables are all your own, and it is made to be good at ledgers
 never happen in part, sums that every reader sees as of one instant, and an append-only log of everything.
 
 **Status:** it runs on one or several machines, as a server for Postgres clients or as an embedded Rust
-library. There are backups and copies of the shards on other machines, but no passwords yet, and the on-disk format may
-still change. Don't keep real money in it.
+library. There are backups, copies of the shards on other machines, passwords and TLS. But the on-disk format may still
+change, so don't keep real money in it.
 
 **[Read the documentation](https://vss-island.github.io/poneglyph/)**, or the same pages [in this repository](docs/SUMMARY.md).
 
@@ -72,7 +72,7 @@ COMMIT;
 | Start | [Install](docs/start/install.md), [your first ledger](docs/start/first-ledger.md), [connect your application](docs/start/connect.md) |
 | Guides | [Design your tables](docs/guides/design-tables.md), [transactions and retries](docs/guides/transactions.md), [ledger recipes](docs/guides/ledger-recipes.md), [change tables in use](docs/guides/change-tables.md) |
 | SQL | [What is supported](docs/sql/support.md), [types](docs/sql/types.md), [functions](docs/sql/functions.md), [queries](docs/sql/queries.md), [changes](docs/sql/changes.md), [constraints](docs/sql/constraints.md), [indexes](docs/sql/indexes.md), [errors](docs/sql/errors.md), [limits](docs/sql/limits.md) |
-| Run it | [Command line](docs/run/command-line.md), [several machines](docs/run/cluster.md), [backups](docs/run/backups.md), [when something goes wrong](docs/run/troubleshooting.md) |
+| Run it | [Command line](docs/run/command-line.md), [passwords and encryption](docs/run/passwords.md), [several machines](docs/run/cluster.md), [backups](docs/run/backups.md), [when something goes wrong](docs/run/troubleshooting.md) |
 | In Rust | [The library](docs/rust.md) |
 | Internals | [What it guarantees](docs/index.md#what-it-guarantees), [how it works](docs/how-it-works.md), [comparison with Postgres](docs/benchmarks.md), [SQLite-inspired testing](docs/testing.md), and the formats of the [log](docs/log-format.md), the [store](docs/store-format.md), the [network](docs/network-format.md) and [backups](docs/backup-format.md) |
 

@@ -4,8 +4,8 @@
 
 **The port is taken.** A Postgres on the same machine uses 5432 too. Start with `--listen 127.0.0.1:6432`.
 
-**It refuses an address such as 0.0.0.0.** Clients can only be on the same machine, because there are no passwords yet. For the port between
-nodes there is `--node-listen`.
+**It can't read or use the certificate.** `--tls-cert` needs a PEM file, with the server's own certificate first, and `--tls-key` the private key
+that belongs to it, without a password. Only the user that the server runs as should be able to read that one (`chmod 600`).
 
 **Another process has the database open.** Only one can. Look for a server that is still running.
 
@@ -15,6 +15,19 @@ nodes there is `--node-listen`.
 
 **A node stops because it was created a second time, or is an old copy.** The others refuse it, so that nothing gets lost. Give the machine a new
 number and [replace the lost node](cluster.md#when-a-node-is-lost).
+
+## A client can't connect
+
+**Only clients on the machine of the server can connect without a password.** Give a user a password there. See
+[Passwords and encryption](passwords.md).
+
+**The connection is refused at once.** The server listens on `127.0.0.1` unless you start it with an address such as `--listen 0.0.0.0:5432`. Also look
+at the firewall.
+
+**Password authentication failed.** This also comes if there is no such user. As soon as one user has a password, all others need one too. If
+nobody knows one any more, [start the server with `--no-passwords`](passwords.md#when-nobody-knows-a-password-any-more).
+
+**Connections from other machines must be encrypted.** The server has a certificate, so connect with `sslmode=require` or better.
 
 ## A disk or a file is damaged
 

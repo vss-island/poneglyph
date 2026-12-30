@@ -14,7 +14,9 @@ The first form is for one machine, and makes a database if the folder has none. 
 
 | Option | Meaning |
 | --- | --- |
-| `--listen <address>` | Where to accept clients. The default is `127.0.0.1:5432`. It has to be an address of this machine only, because there are no passwords yet |
+| `--listen <address>` | Where to accept clients. The default is `127.0.0.1:5432`. With `0.0.0.0:5432`, clients on other machines can connect too, once [a user has a password](passwords.md) |
+| `--tls-cert <file>`, `--tls-key <file>` | A certificate and its private key as PEM files, to encrypt the connections of clients. Those on other machines have to do that then |
+| `--no-passwords` | Lets in everybody on this machine, and nobody else. For when nobody knows a password any more |
 | `--shards <number>` | How many shards a new database has. The default is one for each CPU. It can't be changed later |
 | `--cluster <file>` | The database is the one that this file describes |
 | `--node <number>` | Which of its nodes this is, from 1 |

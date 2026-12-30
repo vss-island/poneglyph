@@ -229,6 +229,10 @@ Version 12 is for tables with a foreign key that does something when the row it 
 that version 10 has, and then two numbers for each foreign key, for `ON DELETE` and `ON UPDATE`: 0 for nothing, 1 for `RESTRICT`,
 2 for `CASCADE`, 3 for `SET NULL` and 4 for `SET DEFAULT`.
 
+Version 13 is a user, whose name comes after a zero byte and `user ` in place of the name of a table: 13, and the text to check the
+password with, as in Postgres (`SCRAM-SHA-256$<iterations>:<salt>$<stored key>:<server key>`), or null without a password. Older
+versions of Poneglyph can't open a database with a user.
+
 A definition with version 1 is from before there were sorted keys. It ends after the primary key. The keys of
 such a table hold values in the form of the first table above, where numerics have no zeros at the end. The
 place is the last two bytes of the key's UUID if the key is a single one, and otherwise the lowest 16 bits of

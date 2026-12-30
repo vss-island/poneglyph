@@ -11,7 +11,7 @@
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
@@ -92,7 +92,11 @@ impl Server {
     }
 
     fn try_start(command: &mut Command) -> Result<Self, String> {
-        let command = command.args(["--listen", "127.0.0.1:0"]);
+        Self::try_start_on("127.0.0.1", command)
+    }
+
+    fn try_start_on(address: &str, command: &mut Command) -> Result<Self, String> {
+        let command = command.args(["--listen", &format!("{address}:0")]);
         let mut process = command.stdout(Stdio::piped()).spawn().unwrap();
         let output = BufReader::new(process.stdout.take().unwrap());
         // From here on, it is killed if something goes wrong.
@@ -100,8 +104,9 @@ impl Server {
         let (tell, port) = mpsc::channel();
         thread::spawn(move || {
             for line in output.lines().map_while(Result::ok) {
-                if let Some(address) = line.strip_prefix("ready on 127.0.0.1:") {
-                    let _ = tell.send(address.parse().unwrap());
+                if let Some(address) = line.strip_prefix("ready on ") {
+                    let address: SocketAddr = address.parse().unwrap();
+                    let _ = tell.send(address.port());
                 }
             }
         });
@@ -561,6 +566,22 @@ fn django_works() {
     works("with_django.py", 6);
 }
 
+/// The server listens on all addresses, as one for other machines does.
+#[test]
+#[ignore = "needs psql and Python with the packages in requirements.txt"]
+fn clients_sign_in_with_passwords_and_tls() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str| dir.path().join(name);
+    let made = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    fs::write(file("cert"), made.cert.pem()).unwrap();
+    fs::write(file("key"), made.signing_key.serialize_pem()).unwrap();
+    let mut command = poneglyph();
+    command.arg("--tls-cert").arg(file("cert"));
+    command.arg("--tls-key").arg(file("key")).arg(file("db"));
+    let server = Server::try_start_on("0.0.0.0", &mut command).unwrap();
+    works_on(&server, "with_passwords.py", &[&file("cert")], 4);
+}
+
 /// Runs a script for three drivers.
 fn works_three_times(script: &str) {
     works(script, 3);
@@ -574,6 +595,10 @@ fn works(script: &str, count: usize) {
             .args(["--shards", "3"])
             .arg(dir.path().join("db")),
     );
+    works_on(&server, script, &[], count);
+}
+
+fn works_on(server: &Server, script: &str, more: &[&Path], count: usize) {
     let python = std::env::var("PONEGLYPH_TEST_PYTHON").unwrap_or("python3".into());
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/end_to_end");
     let script = tests.join(script);
@@ -581,7 +606,8 @@ fn works(script: &str, count: usize) {
         Command::new(python)
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .arg(script)
-            .arg(server.port.to_string()),
+            .arg(server.port.to_string())
+            .args(more),
     );
     assert_eq!(
         out.lines().filter(|line| line.ends_with(" works")).count(),

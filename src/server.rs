@@ -42,11 +42,15 @@ use crate::sql::error::{SqlError, code};
 use crate::sql::session::{Outcome, Prepared, Session, Status};
 use crate::sql::value::{Type, Value};
 use crate::sql::{Database, SERVER_VERSION};
+use sign_in::{Access, SignIn, too_early};
+pub use sign_in::{ServeOptions, Tls};
+
+mod sign_in;
 
 /// Answers Postgres clients until the process ends. Returns only if it can't start.
 ///
-/// There are no passwords and no encryption yet, so anyone who can reach the listener's address
-/// can read and write everything.
+/// As long as no user has a password, only clients on the same machine can connect, and they can read and write
+/// everything. [`serve_with`] has options for this.
 pub fn serve(database: Arc<Database>, listener: TcpListener) -> io::Result<()> {
     serve_until(database, listener, std::future::pending())
 }
@@ -57,6 +61,17 @@ pub fn serve_until(
     listener: TcpListener,
     stop: impl Future<Output = ()>,
 ) -> io::Result<()> {
+    serve_with(database, listener, ServeOptions::default(), stop)
+}
+
+/// Like [`serve_until`], with options.
+pub fn serve_with(
+    database: Arc<Database>,
+    listener: TcpListener,
+    options: ServeOptions,
+    stop: impl Future<Output = ()>,
+) -> io::Result<()> {
+    let access = Arc::new(Access::new(options, &database));
     listener.set_nonblocking(true)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .thread_stack_size(STACK_SIZE)
@@ -74,12 +89,13 @@ pub fn serve_until(
                     continue;
                 }
             };
-            let session = Arc::new(Mutex::new(Session::new(database.clone())));
-            let connection = Arc::new(Connection { session });
+            let tls = access.options.tls.as_ref();
+            let tls = tls.map(|tls| tls.acceptor.clone());
+            let connection = Arc::new(Connection::new(&database, &access));
             // An error here means that the client went away.
             tokio::spawn(pgwire::tokio::process_socket(
                 socket,
-                None,
+                tls,
                 Handlers(connection),
             ));
         }
@@ -108,11 +124,24 @@ impl PgWireServerHandlers for Handlers {
     }
 }
 
+#[derive(Clone)]
 struct Connection {
     session: Arc<Mutex<Session>>,
+    database: Arc<Database>,
+    access: Arc<Access>,
+    sign_in: Arc<Mutex<SignIn>>,
 }
 
 impl Connection {
+    fn new(database: &Arc<Database>, access: &Arc<Access>) -> Self {
+        Self {
+            session: Arc::new(Mutex::new(Session::new(database.clone()))),
+            database: database.clone(),
+            access: access.clone(),
+            sign_in: Arc::default(),
+        }
+    }
+
     /// The session, for one statement.
     ///
     /// The library reports some errors by itself, such as an unknown portal. `client_status` tells
@@ -184,16 +213,31 @@ impl StartupHandler for Connection {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        if let PgWireFrontendMessage::Startup(startup) = message {
-            protocol_negotiation(client, &startup).await?;
-            save_startup_parameters_to_metadata(client, &startup);
-            let mut parameters = DefaultServerParameterProvider::default();
-            parameters.server_version = SERVER_VERSION.into();
-            parameters.time_zone = "UTC".into();
-            parameters.date_style = "ISO, MDY".into();
-            finish_authentication(client, &parameters).await?;
-        }
-        Ok(())
+        let result = async {
+            let mut state = self.sign_in.lock().await;
+            let user = match message {
+                PgWireFrontendMessage::Startup(startup) if matches!(*state, SignIn::Start) => {
+                    protocol_negotiation(client, &startup).await?;
+                    save_startup_parameters_to_metadata(client, &startup);
+                    let start = self.access.start(&self.database, client, &mut state);
+                    start.await?
+                }
+                PgWireFrontendMessage::PasswordMessageFamily(answer) => {
+                    self.access.go_on(client, &mut state, answer).await?
+                }
+                _ => return Err(too_early()),
+            };
+            if let Some(user) = user {
+                self.session.lock().await.set_user(&user);
+                let mut parameters = DefaultServerParameterProvider::default();
+                parameters.server_version = SERVER_VERSION.into();
+                parameters.time_zone = "UTC".into();
+                parameters.date_style = "ISO, MDY".into();
+                finish_authentication(client, &parameters).await?;
+            }
+            Ok(())
+        };
+        result.await.map_err(sign_in::end)
     }
 }
 
@@ -251,9 +295,7 @@ impl ExtendedQueryHandler for Connection {
     type QueryParser = Self;
 
     fn query_parser(&self) -> Arc<Self> {
-        Arc::new(Self {
-            session: self.session.clone(),
-        })
+        Arc::new(self.clone())
     }
 
     // The next two do the same as the library's own. But that sends each of these answers in a packet

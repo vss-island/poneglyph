@@ -40,8 +40,10 @@ The number of shards is fixed when a database is created.
 
 ## Security
 
-- There are no passwords, users or TLS for clients yet. So the server only accepts clients from its own machine, and everybody who can
-  connect can do everything.
+- Every user can do everything. There is no `GRANT`, and there are no roles that others are members of.
+- A certificate for TLS is only read when the server starts, and clients can't use one instead of a password.
+- Somebody without a password can't read or change anything, but can make the server hold a large message for up to a minute. So let only
+  networks that you know reach the port, for example with a firewall.
 - The connections between nodes are encrypted, with a key that is in the cluster file.
 - Files on disk and backups aren't encrypted.
 

@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use tokio::task::block_in_place;
@@ -20,7 +20,7 @@ use super::change::OwnRows;
 use super::error::{SqlError, code};
 use super::system::{CatalogFunction, number_of, oid_of};
 use super::value::{Type, Value};
-use super::{Database, read_error, select};
+use super::{Database, USER, read_error, select};
 use crate::numbers::{TableNumber, Time};
 use crate::types::{Error, Reject, RowKey, Transaction, Version, Write};
 
@@ -372,8 +372,9 @@ impl Database {
     }
 }
 
-/// What a connection knows about sequences.
+/// What a connection knows about sequences, and who it is.
 pub(crate) struct Numbers {
+    user: OnceLock<Arc<str>>,
     db: Arc<Database>,
     session: Mutex<OfSession>,
     /// Whether the transaction may only read.
@@ -410,10 +411,20 @@ impl std::fmt::Debug for Numbers {
 impl Numbers {
     pub fn new(db: Arc<Database>) -> Self {
         Self {
+            user: OnceLock::new(),
             db,
             session: Mutex::default(),
             is_read_only: AtomicBool::new(false),
         }
+    }
+
+    /// Whoever has connected. This can only be said once.
+    pub fn set_user(&self, name: &str) {
+        let _ = self.user.set(name.into());
+    }
+
+    pub fn user(&self) -> Arc<str> {
+        self.user.get().cloned().unwrap_or_else(|| USER.into())
     }
 
     pub fn set_read_only(&self, is_read_only: bool) {

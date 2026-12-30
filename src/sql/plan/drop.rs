@@ -3,6 +3,7 @@
 use sqlparser::ast::{ObjectType, Statement as Sql};
 
 use super::Plan;
+use super::user::plan_drop_users;
 use crate::sql::bind::split_name;
 use crate::sql::error::SqlError;
 
@@ -28,7 +29,7 @@ pub(super) fn plan_drop(sql: &Sql) -> Result<Plan, SqlError> {
         if_exists,
         names,
         cascade,
-        restrict: _,
+        restrict,
         purge,
         temporary,
         table,
@@ -36,12 +37,17 @@ pub(super) fn plan_drop(sql: &Sql) -> Result<Plan, SqlError> {
     else {
         unreachable!("this is only for DROP");
     };
+    let has_more = *purge || *temporary || table.is_some();
+    let is_user = matches!(object_type, ObjectType::Role | ObjectType::User);
+    if is_user && !has_more && !*cascade && !*restrict {
+        return plan_drop_users(names, *if_exists);
+    }
     let kind = match object_type {
         ObjectType::Table => DropKind::Table,
         ObjectType::Index => DropKind::Index,
         other => return Err(SqlError::unsupported(format!("DROP {other}"))),
     };
-    if *purge || *temporary || table.is_some() {
+    if has_more {
         return Err(super::unsupported_clause(sql));
     }
     let names = names.iter().map(|name| match split_name(name)? {
