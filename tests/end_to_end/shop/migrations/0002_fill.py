@@ -2,8 +2,8 @@ from django.db import migrations
 
 
 def fill(apps, _):
-    author = apps.get_model("shop", "Author").objects.create(name="first")
-    apps.get_model("shop", "Book").objects.create(author=author, title="Old", cost="9.50")
+    writer = apps.get_model("shop", "Writer").objects.create(name="first")
+    apps.get_model("shop", "Book").objects.create(author=writer, title="Old", cost="9.50")
 
 
 class Migration(migrations.Migration):

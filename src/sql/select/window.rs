@@ -58,10 +58,15 @@ pub(super) fn run(
         });
         let sets = sets.collect::<Result<Vec<_>, _>>()?;
         let count = sets.iter().map(Items::len).max().unwrap_or(1);
+        let (count, is_empty) = match count {
+            0 if windowed.keeps_all => (1, true),
+            count => (count, false),
+        };
         for item in 0..count {
             check_series(item)?;
             let column = |index: usize| match index {
                 _ if index >= first_column => rows[row][index - first_column].clone(),
+                _ if index >= first_set && is_empty => Value::Null,
                 _ if index >= first_set => sets[index - first_set].get(item),
                 _ => results[index][row].clone(),
             };

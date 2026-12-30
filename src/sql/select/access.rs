@@ -1,6 +1,7 @@
 //! Finds out from the filter of a query where the rows that can match are.
 
 use super::*;
+use crate::sql::plan::Source;
 
 /// Where the rows that can match are.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -99,6 +100,9 @@ pub(super) fn choose_places(
     }
 }
 
+/// A join starts with rows that are in memory if there are no more than these.
+const FEW_ROWS: usize = 1_000;
+
 /// How many rows of a table a query has to read, as far as one can tell without looking. Lower is
 /// better.
 pub(in crate::sql) fn cost(relation: &Relation, filter: Option<&Expr>) -> usize {
@@ -116,6 +120,15 @@ pub(in crate::sql) fn cost(relation: &Relation, filter: Option<&Expr>) -> usize 
             let accesses = known.accesses(table, index);
             accesses.into_iter().map(of_one).max().unwrap_or(0)
         }
+        // These are here already, and others can be found by the values of a few rows.
+        Relation::With(reader) => match reader.rows.as_ref().map(|kept| &kept.rows) {
+            Some(Ok(rows)) if rows.len() <= FEW_ROWS => 1,
+            _ => of_one(Access::Everything),
+        },
+        Relation::Computed(computed) => match &computed.source {
+            Source::Values(rows) if rows.len() > FEW_ROWS => of_one(Access::Everything),
+            _ => 1,
+        },
         _ => of_one(Access::Everything),
     }
 }

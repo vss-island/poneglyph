@@ -112,7 +112,7 @@ def use_models():
     assert refused(lambda: Book.objects.create(author_id=12345, title="Nobody's", price=1))
 
     Book.objects.filter(pages__gt=10).update(price=models.F("price") * 2, is_sold=True)
-    rich = Author.objects.values("name").annotate(n=models.Count("books"), worth=models.Sum("books__price"))
+    rich = Author.objects.annotate(n=models.Count("books"), worth=models.Sum("books__price"))
     assert rich.filter(n__gt=1).values_list("name", "n", "worth").get() == ("ann", 20, 365)
     found = Book.objects.select_related("author").filter(
         models.Q(title__startswith="Book 1") | models.Q(title__icontains="OLD"), author__joined__isnull=False
@@ -142,7 +142,17 @@ def use_numbers():
             cursor.execute(statement)
         tables = connection.introspection.table_names(cursor)
         assert {"shop_author", "auth_user", "django_migrations"} <= set(tables)
+        columns = connection.introspection.get_table_description(cursor, "shop_book")
+        assert [c.name for c in columns if c.is_autofield] == ["id"]
+        constraints = connection.introspection.get_constraints(cursor, "shop_book")
+        assert constraints["one_title"]["unique"] and constraints["price_is_real"]["check"]
+        assert constraints["one_title"]["columns"] == ["author_id", "title"]
+        of_authors = [c for c in constraints.values() if c["foreign_key"] == ("shop_author", "id")]
+        assert [c["columns"] for c in of_authors] == [["author_id"]]
+        by_title = [c for c in constraints.values() if c["index"] and c["columns"] == ["title"]]
+        assert by_title and all(c["orders"] == ["ASC"] and not c["unique"] for c in by_title)
     assert Author.objects.create(name="next").pk == 501
+    assert "class ShopBook(models.Model):" in run("inspectdb", "shop_book")
 
 
 def use_admin():
@@ -165,5 +175,7 @@ if __name__ == "__main__":
     for step in (migrate, use_models, use_numbers, use_admin):
         step()
         print(step.__name__.replace("_", " "), "works")
+    # The last one can't be undone, because columns only get wider.
+    run("migrate", "shop", "0004", fake=True)
     run("migrate", "shop", "zero")
     print("undoing works")

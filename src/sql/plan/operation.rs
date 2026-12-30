@@ -136,13 +136,13 @@ fn plan_operation(
 }
 
 /// One side of an operation.
-struct Input {
-    select: Select,
+pub(super) struct Input {
+    pub select: Select,
     /// Which columns of its output have no type yet, such as a null.
     is_untyped: Vec<bool>,
 }
 
-fn plan_input(
+pub(super) fn plan_input(
     body: &SetExpr,
     tables: &Tables,
     params: &mut Vec<Option<Type>>,
@@ -163,11 +163,16 @@ fn plan_input(
 }
 
 impl Input {
-    fn type_of(&self, column: usize) -> Option<Type> {
+    pub fn type_of(&self, column: usize) -> Option<Type> {
         (!self.is_untyped[column]).then_some(self.select.columns[column].ty)
     }
 
-    fn convert(&mut self, column: usize, to: Type, binder: &mut Binder) -> Result<(), SqlError> {
+    pub fn convert(
+        &mut self,
+        column: usize,
+        to: Type,
+        binder: &mut Binder,
+    ) -> Result<(), SqlError> {
         let from = self.type_of(column);
         self.select.convert_output(column, from, to, binder)
     }

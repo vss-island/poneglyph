@@ -1210,6 +1210,10 @@ impl Catalog {
         self.sequences.by_number.get(&number)
     }
 
+    pub fn sequence_named(&self, name: &str) -> Option<&Arc<Sequence>> {
+        self.all_sequences().find(|sequence| sequence.name == name)
+    }
+
     pub fn all_sequences(&self) -> impl Iterator<Item = &Arc<Sequence>> {
         self.sequences.by_number.values()
     }

@@ -69,6 +69,7 @@ pub(super) fn check_series(index: usize) -> Result<(), SqlError> {
 /// What a function returns.
 pub(super) enum Items<'a> {
     List(&'a [Value]),
+    Position,
     /// The first number, the step to the next one, and how many there are.
     Numbers(i64, i64, usize),
 }
@@ -76,6 +77,7 @@ pub(super) enum Items<'a> {
 impl<'a> Items<'a> {
     pub fn of(function: SetFunction, args: &[&'a Value]) -> Result<Self, SqlError> {
         Ok(match (function, args) {
+            (SetFunction::Position, _) => Self::Position,
             (SetFunction::Unnest, [Value::Array(items)]) => Self::List(items),
             (SetFunction::Series, [Value::Int(first), Value::Int(last), Value::Int(step)]) => {
                 if *step == 0 {
@@ -99,6 +101,7 @@ impl<'a> Items<'a> {
     pub fn len(&self) -> usize {
         match self {
             Self::List(items) => items.len(),
+            Self::Position => 0,
             Self::Numbers(_, _, count) => *count,
         }
     }
@@ -107,6 +110,7 @@ impl<'a> Items<'a> {
     pub fn get(&self, index: usize) -> Value {
         match self {
             Self::List(items) => items.get(index).cloned().unwrap_or(Value::Null),
+            Self::Position => Value::Int(index as i64 + 1),
             Self::Numbers(first, step, count) if index < *count => {
                 // The product can be too large for the type, but the sum isn't, so this comes out right.
                 Value::Int(first.wrapping_add(step.wrapping_mul(index as i64)))

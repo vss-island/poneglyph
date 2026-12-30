@@ -147,6 +147,20 @@ pub(crate) struct Grouping {
     pub with_subqueries: Vec<(ast::Expr, usize)>,
 }
 
+impl Grouping {
+    /// Returns the column with the result of this aggregate, which others may have used before.
+    fn add(&mut self, aggregate: Aggregate) -> Typed {
+        let is_it = |known: &Aggregate| known.is_identical(&aggregate);
+        let known = self.aggregates.iter().position(is_it);
+        let index = known.unwrap_or(self.aggregates.len());
+        let ty = aggregate.ty;
+        if known.is_none() {
+            self.aggregates.push(aggregate);
+        }
+        Typed::new(Expr::Column(self.keys.len() + index), ty)
+    }
+}
+
 /// The names that an expression can use.
 #[derive(Clone, Default)]
 pub(crate) struct Scope {
@@ -558,6 +572,15 @@ impl<'a> Binder<'a> {
                     let zero = Typed::new(Expr::Const(Value::Int(0)), Type::Int2);
                     let e = self.arith(ArithOp::Subtract, "-", zero, e)?;
                     Ok(fold(e))
+                }
+                UnaryOperator::BitwiseNot => {
+                    let e = self.bind(expr)?;
+                    if e.ty.is_none() {
+                        let message = "operator is not unique: ~ unknown";
+                        return Err(SqlError::new(code::AMBIGUOUS_FUNCTION, message));
+                    }
+                    let ones = Typed::new(Expr::Const(Value::Int(-1)), Type::Int2);
+                    self.arith(ArithOp::BitXor, "~", e, ones)
                 }
                 _ => Err(SqlError::unsupported(format!("the operator {op}"))),
             },
@@ -1011,15 +1034,6 @@ impl<'a> Binder<'a> {
         Ok(bound)
     }
 
-    /// Finds a table by the name in front of a column, such as `accounts` or `public.accounts`.
-    pub fn table(&self, schema: Option<&str>, name: &str) -> Result<&NamedTable, SqlError> {
-        find_table(&self.scope, schema, name).ok_or_else(|| {
-            let schema = schema.map(|s| format!("{s}.")).unwrap_or_default();
-            let message = format!("missing FROM-clause entry for table \"{schema}{name}\"");
-            SqlError::new(code::NO_TABLE, message)
-        })
-    }
-
     fn bind_column(
         &mut self,
         ast: &ast::Expr,
@@ -1034,7 +1048,7 @@ impl<'a> Binder<'a> {
         }
         let found = match table {
             Some((schema, table)) => {
-                let table = self.table(schema, table)?;
+                let table = table_of(&self.scope, schema, table)?;
                 let mut found = table.table.positions(&name);
                 let first = found.next();
                 if found.next().is_some() {
@@ -1058,7 +1072,24 @@ impl<'a> Binder<'a> {
             let message = format!("column \"{name}\" does not exist");
             return Err(SqlError::new(code::NO_COLUMN, message));
         };
-        if self.grouping.is_some() {
+        if let Some(grouping) = &mut self.grouping {
+            let column = Expr::Column(table.first + index);
+            if let Relation::Table(of) = &table.table
+                && of.key.iter().all(|part| {
+                    let part = Expr::Column(table.first + part);
+                    grouping.keys.iter().any(|key| key.expr == part)
+                })
+            {
+                // All rows of a group have the same row of this table, so it has one value there.
+                let ty = of.columns[index].ty;
+                return Ok(grouping.add(Aggregate {
+                    kind: AggregateKind::Min,
+                    arg: Some(column),
+                    distinct: false,
+                    listing: None,
+                    ty,
+                }));
+            }
             let of = match &table.table {
                 // Without a name of its own.
                 Relation::Query(query) if table.name.starts_with('\0') => &query.name,
@@ -1171,6 +1202,9 @@ impl<'a> Binder<'a> {
             BinaryOperator::Multiply => ArithOp::Multiply,
             BinaryOperator::Divide => ArithOp::Divide,
             BinaryOperator::Modulo => ArithOp::Modulo,
+            BinaryOperator::BitwiseAnd => ArithOp::BitAnd,
+            BinaryOperator::BitwiseOr => ArithOp::BitOr,
+            BinaryOperator::PGBitwiseXor => ArithOp::BitXor,
             BinaryOperator::StringConcat => {
                 let (a, b) = (self.bind(left)?, self.bind(right)?);
                 if let Some(array) = self.concat_arrays(&name, &a, &b)? {
@@ -1217,11 +1251,16 @@ impl<'a> Binder<'a> {
 
     fn arith(&mut self, op: ArithOp, name: &str, a: Typed, b: Typed) -> Result<Typed, SqlError> {
         let types = (a.ty, b.ty);
-        if [a.ty, b.ty].contains(&Some(Type::Date)) {
+        let types_have = |ty| [types.0, types.1].contains(&Some(ty));
+        if types_have(Type::Date) {
             return self.arith_with_date(op, name, a, b);
         }
         let known = a.ty.or(b.ty);
-        if known.is_none() || [a.ty, b.ty].iter().flatten().any(|t| !t.is_number()) {
+        let is_of_bits = matches!(op, ArithOp::BitAnd | ArithOp::BitOr | ArithOp::BitXor);
+        if is_of_bits && types_have(Type::Numeric)
+            || known.is_none()
+            || [a.ty, b.ty].iter().flatten().any(|t| !t.is_number())
+        {
             return Err(no_operator(name, types.0, types.1));
         }
         let (list, ty) = self.unify(vec![a, b], name)?;
@@ -1697,6 +1736,7 @@ impl<'a> Binder<'a> {
                 let args = args.into_iter().map(|e| self.convert(e, ty, false));
                 Ok((function, args.collect::<Result<_, _>>()?, vec![ty]))
             }
+            SetFunction::Position => unreachable!("no name stands for it"),
             SetFunction::Nothing => {
                 let relation = Type::Named(Named::Relation);
                 let [arg] = <[Typed; 1]>::try_from(args).map_err(|_| no_function())?;
@@ -1785,18 +1825,7 @@ impl<'a> Binder<'a> {
             }
             Ok(aggregate)
         });
-        let result = aggregate.map(|aggregate| {
-            let known = grouping
-                .aggregates
-                .iter()
-                .position(|a| a.is_identical(&aggregate));
-            let index = known.unwrap_or(grouping.aggregates.len());
-            let ty = aggregate.ty;
-            if known.is_none() {
-                grouping.aggregates.push(aggregate);
-            }
-            Typed::new(Expr::Column(grouping.keys.len() + index), ty)
-        });
+        let result = aggregate.map(|aggregate| grouping.add(aggregate));
         self.grouping = Some(grouping);
         result
     }
@@ -2013,6 +2042,19 @@ pub(crate) fn set_function(name: &str) -> Option<SetFunction> {
         "unnest" => SetFunction::Unnest,
         "pg_partition_ancestors" => SetFunction::Nothing,
         _ => return None,
+    })
+}
+
+/// Finds a table by the name in front of a column, such as `accounts` or `public.accounts`.
+pub(crate) fn table_of<'a>(
+    scope: &'a Scope,
+    schema: Option<&str>,
+    name: &str,
+) -> Result<&'a NamedTable, SqlError> {
+    find_table(scope, schema, name).ok_or_else(|| {
+        let schema = schema.map(|s| format!("{s}.")).unwrap_or_default();
+        let message = format!("missing FROM-clause entry for table \"{schema}{name}\"");
+        SqlError::new(code::NO_TABLE, message)
     })
 }
 

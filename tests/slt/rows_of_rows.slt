@@ -1,0 +1,491 @@
+# Functions in FROM that run for each row of other tables, GROUP BY the primary key, and bits
+
+query ?
+CREATE TABLE lt (id int PRIMARY KEY, a int, b text, n numeric(10, 2), u uuid, d date, t timestamptz, f boolean, l bigint, s smallint)
+----
+
+query ?
+INSERT INTO lt VALUES (1, 2, 'x', 1.50, '00000000-0000-0000-0000-000000000001', '2026-01-01', '2026-01-01 00:00:00+00', true, 7, 3), (2, 3, 'y', NULL, NULL, NULL, NULL, NULL, NULL, NULL), (3, 0, 'z', 2, NULL, NULL, NULL, false, -9, -1)
+----
+
+query ?
+CREATE TABLE lc (id int PRIMARY KEY, lt int, v int)
+----
+
+query ?
+INSERT INTO lc VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30), (4, NULL, 40)
+----
+
+query ?
+SELECT id, g FROM lt, generate_series(1, a) g ORDER BY 1, 2
+----
+1 1
+1 2
+2 1
+2 2
+2 3
+
+query ?
+SELECT id, g FROM lt, LATERAL generate_series(1, a) g ORDER BY 1, 2
+----
+1 1
+1 2
+2 1
+2 2
+2 3
+
+query ?
+SELECT lt.id, g FROM lt CROSS JOIN generate_series(1, lt.a) AS g ORDER BY 1, 2
+----
+1 1
+1 2
+2 1
+2 2
+2 3
+
+query ?
+SELECT id, g FROM lt JOIN generate_series(1, a) g ON g > 1 ORDER BY 1, 2
+----
+1 2
+2 2
+2 3
+
+query ?
+SELECT id, g FROM lt LEFT JOIN generate_series(1, a) g ON true ORDER BY 1, 2
+----
+1 1
+1 2
+2 1
+2 2
+2 3
+3 NULL
+
+query ?
+SELECT id, x, o FROM lt LEFT JOIN unnest(ARRAY[a, id]) WITH ORDINALITY g(x, o) ON true ORDER BY 1, 3
+----
+1 2 1
+1 1 2
+2 3 1
+2 2 2
+3 0 1
+3 3 2
+
+query ?
+SELECT id, x, y, o FROM lt, unnest(ARRAY[a, id], ARRAY[b]) WITH ORDINALITY g(x, y, o) ORDER BY 1, 4
+----
+1 2 x 1
+1 1 NULL 2
+2 3 y 1
+2 2 NULL 2
+3 0 z 1
+3 3 NULL 2
+
+query ?
+SELECT id, g, h FROM lt, generate_series(1, a) g, generate_series(g, a) h ORDER BY 1, 2, 3
+----
+1 1 1
+1 1 2
+1 2 2
+2 1 1
+2 1 2
+2 1 3
+2 2 2
+2 2 3
+2 3 3
+
+query ?
+SELECT lt.id, lc.id, g FROM lt, lc, generate_series(lt.id, lc.id) g WHERE lc.lt = lt.id ORDER BY 1, 2, 3
+----
+1 1 1
+1 2 1
+1 2 2
+2 3 2
+2 3 3
+
+query ?
+SELECT lt.id, lc.id, g FROM lt JOIN lc ON lc.lt = lt.id JOIN generate_series(lt.id, lc.id) g ON g <> 2 ORDER BY 1, 2, 3
+----
+1 1 1
+1 2 1
+2 3 3
+
+query ?
+SELECT lt.id, lc.id, g FROM lt, lc JOIN generate_series(lt.id, lc.id) g ON g <> lc.id ORDER BY 1, 2, 3
+----
+1 2 1
+1 3 1
+1 3 2
+1 4 1
+1 4 2
+1 4 3
+2 3 2
+2 4 2
+2 4 3
+3 4 3
+
+query ?
+SELECT lt.id, g, lc.v FROM lt, generate_series(1, lt.a) g LEFT JOIN lc ON lc.id = g ORDER BY 1, 2, 3
+----
+1 1 10
+1 2 20
+2 1 10
+2 2 20
+2 3 30
+
+query ?
+SELECT lt.id, g, lc.v FROM lt, generate_series(1, lt.a) g JOIN lc ON lc.id = g AND lc.v > (SELECT min(v) FROM lc) ORDER BY 1, 2, 3
+----
+1 2 20
+2 2 20
+2 3 30
+
+query ?
+SELECT lt.id, g FROM lt LEFT JOIN lc ON lc.lt = lt.id, generate_series(1, lc.id) g ORDER BY 1, 2
+----
+1 1
+1 1
+1 2
+2 1
+2 2
+2 3
+
+query ?
+SELECT * FROM lt, unnest(ARRAY[lt.b, 'q']) ORDER BY id, unnest
+----
+1 2 x 1.50 00000000-0000-0000-0000-000000000001 2026-01-01 2026-01-01 00:00:00+00 t 7 3 q
+1 2 x 1.50 00000000-0000-0000-0000-000000000001 2026-01-01 2026-01-01 00:00:00+00 t 7 3 x
+2 3 y NULL NULL NULL NULL NULL NULL NULL q
+2 3 y NULL NULL NULL NULL NULL NULL NULL y
+3 0 z 2.00 NULL NULL NULL f -9 -1 q
+3 0 z 2.00 NULL NULL NULL f -9 -1 z
+
+query ?
+SELECT g.* FROM lt, unnest(ARRAY[lt.b, 'q']) g ORDER BY g
+----
+q
+q
+q
+x
+y
+z
+
+query ?
+SELECT id, g FROM lt JOIN lc USING (id), generate_series(1, id) g ORDER BY 1, 2
+----
+1 1
+2 1
+2 2
+3 1
+3 2
+3 3
+
+query ?
+SELECT id, (SELECT sum(g) FROM generate_series(1, lt.id) g) FROM lt ORDER BY 1
+----
+1 1
+2 3
+3 6
+
+query ?
+SELECT id, (SELECT sum(g * v) FROM lc, generate_series(lt.id, lc.id) g) FROM lt ORDER BY 1
+----
+1 650
+2 550
+3 370
+
+query ?
+SELECT id, (SELECT array_agg(x ORDER BY x) FROM lc, unnest(ARRAY[lt.id, lc.id, v]) x WHERE lc.lt = lt.id) FROM lt ORDER BY 1
+----
+1 {1,1,1,2,10,20}
+2 {2,3,30}
+3 NULL
+
+query ?
+SELECT id, x FROM lt, unnest(ARRAY(SELECT v FROM lc WHERE lc.lt = lt.id)) x ORDER BY 1, 2
+----
+1 10
+1 20
+2 30
+
+query ?
+SELECT id, x FROM lt, unnest(ARRAY(SELECT v FROM lc)) x WHERE x > 10 * id ORDER BY 1, 2
+----
+1 20
+1 30
+1 40
+2 30
+2 40
+3 40
+
+query ?
+SELECT id, g FROM lt, generate_series(1, a, (SELECT 2)) g ORDER BY 1, 2
+----
+1 1
+2 1
+2 3
+
+query ?
+SELECT id, g FROM lt JOIN generate_series(1, a) g ON g IN (SELECT id FROM lc WHERE lc.lt = lt.id) ORDER BY 1, 2
+----
+1 1
+1 2
+2 3
+
+query error (42702)
+SELECT id, g FROM lt JOIN lc ON lc.lt = lt.id AND EXISTS (SELECT 1 FROM lc x WHERE x.id = lt.id), generate_series(1, lc.v / 10) g ORDER BY 1, 2
+
+query ?
+SELECT id, g FROM lt JOIN generate_series(1, a) g ON g = 1 JOIN unnest(ARRAY[g, id]) h ON h = g ORDER BY 1, 2
+----
+1 1
+1 1
+2 1
+
+query ?
+SELECT a.id, b.id FROM lt a, lt b, unnest(ARRAY[a.id]) x WHERE x = b.id ORDER BY 1, 2
+----
+1 1
+2 2
+3 3
+
+query error (42P10)
+SELECT id FROM lt RIGHT JOIN generate_series(1, a) g ON true
+
+query error (42P10)
+SELECT id FROM lt FULL JOIN generate_series(1, a) g ON true
+
+query error (42703)
+SELECT g FROM generate_series(1, a) g, lt
+
+query error (42703)
+SELECT g FROM lt, generate_series(1, nope) g
+
+query ?
+SELECT count(*) FROM lt, generate_series(1, 5 / a) g WHERE lt.a > 0
+----
+3
+
+query ?
+SELECT id, count(*) AS c, max(x) FROM lt, unnest(ARRAY[a, id]) x GROUP BY id ORDER BY 1
+----
+1 2 2
+2 2 3
+3 2 3
+
+query ?
+SELECT id, row_number() OVER (ORDER BY id, x), x FROM lt, unnest(ARRAY[a, id]) x ORDER BY 2
+----
+1 1 1
+1 2 2
+2 3 2
+2 4 3
+3 5 0
+3 6 3
+
+query ?
+SELECT id, unnest(ARRAY[x, 100]) FROM lt, unnest(ARRAY[a, id]) x ORDER BY 1, 2
+----
+1 1
+1 2
+1 100
+1 100
+2 2
+2 3
+2 100
+2 100
+3 0
+3 3
+3 100
+3 100
+
+query ?
+SELECT id, x FROM lt, unnest(ARRAY[a, id]) x WHERE id = 2 AND n IS NULL LIMIT 1
+----
+2 3
+
+query ?
+WITH q AS (SELECT id, ARRAY[a, id] AS l FROM lt) SELECT id, x FROM q, unnest(q.l) x ORDER BY 1, 2
+----
+1 1
+1 2
+2 2
+2 3
+3 0
+3 3
+
+query ?
+SELECT * FROM (SELECT id, ARRAY[a, id] AS l FROM lt) q CROSS JOIN unnest(l) WITH ORDINALITY ORDER BY 1, 4
+----
+1 {2,1} 2 1
+1 {2,1} 1 2
+2 {3,2} 3 1
+2 {3,2} 2 2
+3 {0,3} 0 1
+3 {0,3} 3 2
+
+query ?
+SELECT id, generate_subscripts FROM lt, generate_subscripts(ARRAY[a, id], 1) ORDER BY 1, 2
+----
+1 1
+1 2
+2 1
+2 2
+3 1
+3 2
+
+# A group with the primary key has one row of the table, so its other columns have one value
+
+query ?
+SELECT id, count(*), a, b, n, u, d, t, f, l, s FROM lt GROUP BY id ORDER BY id
+----
+1 1 2 x 1.50 00000000-0000-0000-0000-000000000001 2026-01-01 2026-01-01 00:00:00+00 t 7 3
+2 1 3 y NULL NULL NULL NULL NULL NULL NULL
+3 1 0 z 2.00 NULL NULL NULL f -9 -1
+
+query ?
+SELECT lt.*, count(lc.id) FROM lt LEFT JOIN lc ON lc.lt = lt.id GROUP BY lt.id ORDER BY lt.id
+----
+1 2 x 1.50 00000000-0000-0000-0000-000000000001 2026-01-01 2026-01-01 00:00:00+00 t 7 3 2
+2 3 y NULL NULL NULL NULL NULL NULL NULL 1
+3 0 z 2.00 NULL NULL NULL f -9 -1 0
+
+query ?
+SELECT lc.id, lt.b, count(*) FROM lt RIGHT JOIN lc ON lc.lt = lt.id GROUP BY lt.id, lc.id ORDER BY 1
+----
+1 x 1
+2 x 1
+3 y 1
+4 NULL 1
+
+query ?
+SELECT lt.id, lt.b, count(*) FROM lt RIGHT JOIN lc ON lc.lt = lt.id GROUP BY lt.id ORDER BY 1
+----
+1 x 2
+2 y 1
+NULL NULL 1
+
+query ?
+SELECT upper(b) || id, sum(id) FROM lt GROUP BY id HAVING a > 1 ORDER BY b DESC
+----
+Y2 2
+X1 1
+
+query ?
+SELECT b, (SELECT count(*) FROM lc WHERE lc.lt = lt.id AND lc.v > lt.a) FROM lt GROUP BY id ORDER BY 1
+----
+x 2
+y 1
+z 0
+
+query error (42803)
+SELECT b FROM lt GROUP BY a ORDER BY 1
+
+query error (42803)
+SELECT lc.v FROM lt JOIN lc ON lc.lt = lt.id GROUP BY lt.id
+
+query error (42803)
+SELECT q.b FROM (SELECT * FROM lt) q GROUP BY q.id
+
+query ?
+SELECT DISTINCT f FROM lt GROUP BY id ORDER BY f
+----
+f
+t
+NULL
+
+query ?
+SELECT b, row_number() OVER (ORDER BY a) FROM lt GROUP BY id ORDER BY 2
+----
+z 1
+x 2
+y 3
+
+query error (42803)
+SELECT id + 1, b FROM lt GROUP BY id + 1
+
+# Bits
+
+query ?
+SELECT 5 & 3, 5 | 3, 5 # 3, ~5, -7 & 3, ~ -1, 1 | 2 & 4, 1 + 2 & 3, 6 & 3 = 2, 2 # 1 | 1, 1 | 1 # 1
+----
+1 7 6 -6 1 0 0 3 t 3 0
+
+query ?
+SELECT s & 1, l | 1, l & s, ~l, ~s, s # 1 FROM lt ORDER BY id
+----
+1 7 3 -8 -4 2
+NULL NULL NULL NULL NULL NULL
+1 -9 -9 8 0 -2
+
+query error (42883)
+SELECT 1.5 & 1
+
+query error (42883)
+SELECT ~1.5
+
+query ?
+SELECT 1 & '3', NULL & 1
+----
+1 NULL
+
+query error (42725)
+SELECT ~'5'
+
+query error (42883)
+SELECT DATE '2026-01-01' & 1
+
+# What Django sends to change the type of a numbered column
+
+query ?
+CREATE TABLE w (id serial PRIMARY KEY, v varchar(5), n int)
+----
+
+query ?
+INSERT INTO w (v, n) VALUES ('a', 1)
+----
+
+query ?
+ALTER TABLE w ALTER COLUMN id TYPE bigint USING "id"::bigint
+----
+
+query ?
+ALTER SEQUENCE IF EXISTS "w_id_seq" AS bigint
+----
+
+statement ok
+ALTER SEQUENCE w_id_seq AS bigint
+
+statement ok
+ALTER SEQUENCE IF EXISTS nothing AS int
+
+query error (42P01)
+ALTER SEQUENCE nothing AS bigint
+
+query error (42809)
+ALTER SEQUENCE w AS bigint
+
+query ?
+ALTER TABLE w ALTER v TYPE varchar(9) USING v, ALTER n TYPE bigint USING (n)
+----
+
+query ?
+INSERT INTO w (v, n) VALUES ('123456789', 3000000000) RETURNING *
+----
+2 123456789 3000000000
+
+query ?
+SELECT seqtypid::regtype FROM pg_sequence WHERE seqrelid = 'w_id_seq'::regclass
+----
+bigint
+
+query ?
+DROP TABLE w
+----
+
+query ?
+DROP TABLE lc
+----
+
+query ?
+DROP TABLE lt
+----

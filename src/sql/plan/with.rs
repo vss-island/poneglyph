@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use sqlparser::ast::{self, CteAsMaterialized};
 
+use super::recursive::{Step, plan_recursive};
 use super::{Derived, Select, plan_subquery};
 use crate::sql::bind::{Around, name_of, split_name};
 use crate::sql::catalog::{Catalog, Column, Relation};
@@ -24,6 +25,8 @@ const MAX_NESTED: usize = 8;
 pub(crate) struct With {
     pub result: Arc<Named>,
     pub select: Select,
+    /// Of a query that reads its own rows.
+    pub step: Option<Step>,
 }
 
 /// What the readers of a [`With`] know about it. Two are the same only if they are the same `Arc`.
@@ -66,6 +69,13 @@ impl<'a> Tables<'a> {
         }
     }
 
+    /// The same with one more.
+    pub fn and(&self, name: String, relation: Relation) -> Self {
+        let mut tables = self.clone();
+        tables.with.push((name, relation));
+        tables
+    }
+
     pub fn find(&self, schema: Option<&str>, name: &str) -> Result<Relation, SqlError> {
         let mut with = self.with.iter().rev();
         match with.find(|(n, _)| schema.is_none() && n == name) {
@@ -84,9 +94,6 @@ pub(super) fn plan_with<'a>(
     params: &mut Vec<Option<Type>>,
     around: &mut Vec<Around>,
 ) -> Result<(Tables<'a>, Vec<With>), SqlError> {
-    if with.recursive {
-        return Err(SqlError::unsupported("WITH RECURSIVE"));
-    }
     let mut tables = tables.clone();
     let mut kept: Vec<With> = Vec::new();
     let mut names: Vec<String> = Vec::new();
@@ -101,7 +108,7 @@ pub(super) fn plan_with<'a>(
             .sum::<usize>()
             + count(&name);
     }
-    for (cte, uses) in with.cte_tables.iter().zip(all_uses) {
+    for (index, (cte, count)) in with.cte_tables.iter().zip(all_uses).enumerate() {
         let ast::TableAlias { columns, at, .. } = &cte.alias;
         if cte.from.is_some() || at.is_some() || columns.iter().any(|c| c.data_type.is_some()) {
             return Err(super::unsupported_clause(cte));
@@ -112,11 +119,28 @@ pub(super) fn plan_with<'a>(
             return Err(SqlError::new(code::DUPLICATE_ALIAS, message));
         }
         names.push(name.clone());
-        let select = plan_subquery(&cte.query, &tables, params, around)?;
         let columns = columns.iter().map(|c| name_of(&c.name)).collect();
-        let mut query = Derived::new(name.clone(), select, columns)?;
+        if with.recursive {
+            let mut later = with.cte_tables[index + 1..].iter();
+            let later = later.find(|c| uses(&*cte.query, &name_of(&c.alias.name)) > 0);
+            if let Some(later) = later {
+                let what = format!(
+                    "a query in WITH RECURSIVE that reads {}, a later one",
+                    later.alias.name
+                );
+                return Err(SqlError::unsupported(what).hint("Put it after that one."));
+            }
+        }
+        let (mut query, step) = if with.recursive && uses(&*cte.query, &name) > 0 {
+            let (query, step) =
+                plan_recursive(&cte.query, &name, columns, &tables, params, around)?;
+            (query, Some(step))
+        } else {
+            let select = plan_subquery(&cte.query, &tables, params, around)?;
+            (Derived::new(name.clone(), select, columns)?, None)
+        };
 
-        if uses == 0 {
+        if count == 0 {
             // Nobody would see its rows. It and the others that name it only have to be checked.
             tables.with.push((name, Relation::Query(Arc::new(query))));
             continue;
@@ -124,7 +148,8 @@ pub(super) fn plan_with<'a>(
         let select = &mut query.select;
         // The one that reads it can be in another query, where the row around it is another one, or run for many
         // rows.
-        let runs_once = uses > 1
+        let runs_once = count > 1
+            || step.is_some()
             || cte.materialized == Some(CteAsMaterialized::Materialized)
             || select.needs_outer()
             || select.is_random()
@@ -137,6 +162,7 @@ pub(super) fn plan_with<'a>(
             kept.push(With {
                 result: result.clone(),
                 select: query.select,
+                step,
             });
             Relation::With(Reader {
                 of: result,
@@ -178,8 +204,9 @@ impl ast::Visitor for Uses<'_> {
         if let Some(first) = first
             && !self.hidden_by.contains(&true)
         {
-            // These don't know the new one yet.
-            let before = names.take(first + 1);
+            // These don't know the new one yet, unless the queries know each other.
+            let is_known = query.with.as_ref().is_some_and(|with| with.recursive);
+            let before = names.take(if is_known { 0 } else { first + 1 });
             self.count += before
                 .map(|cte| uses(&*cte.query, self.name))
                 .sum::<usize>();
@@ -217,14 +244,17 @@ impl Select {
         self.visit_inner(|select| select.fill_with(name, rows));
     }
 
-    /// Whether this or a query within reads a query of a `WITH` outside that hasn't run yet.
-    pub fn waits_for_with(&mut self) -> bool {
-        self.waits_for_others(&mut Vec::new())
+    /// Whether this or a query within reads a query of a `WITH` outside that hasn't run yet, except for these.
+    pub fn waits_for_with(&mut self, known: impl Into<Vec<Arc<Named>>>) -> bool {
+        self.waits_for_others(&mut known.into())
     }
 
     fn waits_for_others(&mut self, own: &mut Vec<Arc<Named>>) -> bool {
         let before = own.len();
-        own.extend(self.with.iter().map(|with| with.result.clone()));
+        for with in &self.with {
+            own.push(with.result.clone());
+            own.extend(with.step.iter().map(|step| step.last.clone()));
+        }
         let mut waits = self.tables.iter().any(|relation| match relation {
             Relation::With(Reader { of, rows: None }) => !own.iter().any(|n| Arc::ptr_eq(n, of)),
             _ => false,

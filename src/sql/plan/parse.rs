@@ -1,4 +1,5 @@
-//! Reads SQL text: splits it into statements, and finds `BACKUP TO` and `SET CONSTRAINTS`, which the parser doesn't know.
+//! Reads SQL text: splits it into statements, and finds `BACKUP TO`, `SET CONSTRAINTS` and `ALTER SEQUENCE`, which the parser doesn't
+//! know.
 
 use std::path::PathBuf;
 
@@ -103,7 +104,7 @@ fn parse_with<T>(
         .tokenize_with_location()
         .map_err(|e| syntax(e.to_string()))?;
     check_depth(tokens.iter().map(|t| &t.token))?;
-    let tokens = with_constraints(tokens);
+    let tokens = with_sequences(with_constraints(tokens));
     let mut parser = Parser::new(&dialect).with_tokens_with_locations(tokens);
     read(&mut parser).map_err(|e| syntax(e.to_string().replacen("sql parser error: ", "", 1)))
 }
@@ -157,6 +158,48 @@ fn with_constraints(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         }
         let rest = tokens[start..].iter();
         start += 1 + rest.take_while(|t| t.token != Token::SemiColon).count();
+    }
+    tokens
+}
+
+/// `ALTER SEQUENCE a AS bigint` becomes an `ALTER TABLE a` that gives this column the type. No text can have such a
+/// character.
+pub(super) const SEQUENCE: &str = "\0sequence";
+
+/// Makes something out of each `ALTER SEQUENCE … AS` that the parser knows, see [`SEQUENCE`].
+fn with_sequences(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let is = |token: &TokenWithSpan, word: Keyword| matches!(&token.token, Token::Word(w) if w.quote_style.is_none() && w.keyword == word);
+    if !tokens.iter().any(|t| is(t, Keyword::SEQUENCE)) {
+        return tokens;
+    }
+    let mut start = 0;
+    while start < tokens.len() {
+        let end = tokens[start..]
+            .iter()
+            .position(|t| t.token == Token::SemiColon)
+            .map_or(tokens.len(), |length| start + length);
+        let mut words = (start..end).filter(|i| !matches!(tokens[*i].token, Token::Whitespace(_)));
+        let first = [words.next(), words.next()];
+        let of = words.find(|i| is(&tokens[*i], Keyword::AS));
+        start = end + 1;
+        if let ([Some(alter), Some(sequence)], Some(of)) = (first, of)
+            && is(&tokens[alter], Keyword::ALTER)
+            && is(&tokens[sequence], Keyword::SEQUENCE)
+        {
+            tokens[sequence].token = Token::make_keyword("TABLE");
+            let column = Word {
+                value: SEQUENCE.into(),
+                quote_style: Some('"'),
+                keyword: Keyword::NoKeyword,
+            };
+            let new = [
+                Token::make_keyword("ALTER"),
+                Token::Word(column),
+                Token::make_keyword("TYPE"),
+            ];
+            tokens.splice(of..=of, new.map(TokenWithSpan::wrap));
+            start += 2;
+        }
     }
     tokens
 }

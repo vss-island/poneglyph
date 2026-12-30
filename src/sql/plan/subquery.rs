@@ -227,6 +227,9 @@ impl Select {
         }
         for with in &mut self.with {
             f(&mut with.select);
+            if let Some(step) = &mut with.step {
+                f(&mut step.select);
+            }
         }
     }
 
@@ -272,6 +275,8 @@ impl Select {
             }
             rest.extend(select.subqueries.iter().map(|s| &s.select));
             rest.extend(select.with.iter().map(|w| &w.select));
+            let steps = select.with.iter().flat_map(|w| &w.step);
+            rest.extend(steps.map(|step| &step.select));
         }
         tables
     }

@@ -100,7 +100,39 @@ SELECT name, total FROM totals JOIN accounts ON id = account WHERE total > 100;
   and its rows are kept in memory. With `MATERIALIZED` that is always so. `NOT MATERIALIZED` changes nothing.
 - A query that is kept, or that stands in `FROM`, runs as a whole. So a division by zero in one of its rows can also fail a statement that
   wouldn't need that row, for example because of its `LIMIT`. Postgres may stop before that.
-- `WITH RECURSIVE` doesn't exist, and `INSERT`, `UPDATE` and `DELETE` can't stand in the parentheses.
+- `INSERT`, `UPDATE` and `DELETE` can't stand in the parentheses.
+
+### WITH RECURSIVE
+
+A query can read its own rows, for example to follow a tree. It begins with the rows before the `UNION ALL`. What comes after it runs
+again and again, and sees the rows that came last, until there are no new ones:
+
+```sql
+CREATE TABLE folders (id integer PRIMARY KEY, parent integer, name text NOT NULL);
+CREATE INDEX folders_by_parent ON folders (parent);
+INSERT INTO folders VALUES (1, NULL, 'assets'), (2, 1, 'bank'), (3, 2, 'savings'), (4, NULL, 'debts');
+
+WITH RECURSIVE paths AS (
+    SELECT id, name AS path FROM folders WHERE parent IS NULL
+    UNION ALL
+    SELECT f.id, p.path || '/' || f.name FROM paths p JOIN folders f ON f.parent = p.id
+)
+SELECT path FROM paths ORDER BY path;
+```
+
+```text
+        path
+---------------------
+ assets
+ assets/bank
+ assets/bank/savings
+ debts
+```
+
+- **Add an index** for the column that leads to the next rows, here `parent`. Then every step reads only the rows that it needs.
+- **`UNION` instead of `UNION ALL` leaves out rows that were there before.** So it also ends in a graph with a circle.
+- **It ends after 5 minutes,** or when its rows need too much memory. Without a `WHERE`, `ORDER BY` or anything else that needs all rows,
+  a `LIMIT` ends it early.
 
 ## DISTINCT
 
