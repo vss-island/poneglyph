@@ -150,8 +150,13 @@ pub(super) fn look(
     if table.key.iter().all(is_known) {
         return look_by_key(db, select, table, &wanted, (params, now), own);
     }
-    let table = with_newest_indexes(&db.catalog(), table)?;
-    look_by_index(db, select, &table, &wanted, (params, now), own)
+    let newest = with_newest_indexes(&db.catalog(), table)?;
+    // With another definition, its columns aren't those that the query was planned for. A transaction that has made a table
+    // keeps the others as they were, so that isn't rare.
+    if newest.version != table.version {
+        return None;
+    }
+    look_by_index(db, select, &newest, &wanted, (params, now), own)
 }
 
 fn look_by_key(
@@ -250,6 +255,16 @@ impl<'a> Output<'a> {
         let mut row = vec![Value::Null; self.table.columns.len()];
         self.table.decode_columns(stored, &self.reads, &mut row)?;
         self.of_row(&mut row, posted_at)
+    }
+
+    /// Counts a row of columns, if there can be many. Computed ones are counted before, because they can be larger than what
+    /// they are made of.
+    fn count(&mut self, row: &[Value]) -> Option<()> {
+        if self.computed.is_none() {
+            let bytes = row.iter().map(length).sum();
+            self.left = self.left.checked_sub(bytes)?;
+        }
+        Some(())
     }
 
     /// Takes what it needs out of the row.
@@ -443,6 +458,7 @@ fn look_by_index(
                 let Some(row) = row else {
                     continue;
                 };
+                output.count(&row)?;
                 let end = match place.direction {
                     Some(_) if states.len() > 1 => found.entry.get(prefix.len()..)?.to_vec(),
                     _ => Vec::new(),

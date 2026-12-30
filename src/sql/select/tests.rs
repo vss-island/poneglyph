@@ -1121,8 +1121,16 @@ fn rows_that_are_looked_up_by_an_index_are_the_same() {
                         rows.sort_by_key(|row| format!("{row:?}"));
                     };
                     if query.limit.is_some() {
-                        // Any of them will do.
+                        // Any of all that fit will do.
                         assert_eq!(found.len(), rows.len(), "{sql}");
+                        let mut all = query.clone();
+                        all.limit = None;
+                        let all = run_in_general(&db, &all, &params, &now, None, &own);
+                        let mut all = all.unwrap().rows;
+                        for row in found {
+                            let place = all.iter().position(|other| *other == row);
+                            all.swap_remove(place.unwrap_or_else(|| panic!("{sql}: {row:?}")));
+                        }
                         return true;
                     }
                     sort(&mut found);
@@ -1259,4 +1267,43 @@ fn rows_that_are_looked_up_by_an_index_are_the_same() {
     assert_eq!(connection.run(sql).unwrap().count, before - 1);
     connection.run("COMMIT").unwrap();
     assert_eq!(connection.run(sql).unwrap().count, before - 1);
+
+    // An old plan can use new indexes, but it must not be used for another definition of the table.
+    let old = select("SELECT a, b FROM p WHERE c = 2 AND a = 0", &db.catalog());
+    let found = || {
+        let mut tries = (0..1_000).map(|_| by_key::look(&db, &old, &params, &now, &own));
+        tries.find_map(|rows| rows)
+    };
+    let before = found().unwrap();
+    assert!(!before.is_empty());
+    // This also has more columns than the plan knows.
+    let sql = "ALTER TABLE p ADD COLUMN n int DEFAULT 0; CREATE INDEX p_n ON p (n)";
+    connection.run(sql).unwrap();
+    assert_eq!(found(), None);
+    connection
+        .run("ALTER TABLE p DROP COLUMN b CASCADE")
+        .unwrap_err();
+    connection.run("ALTER TABLE p DROP COLUMN n").unwrap();
+    assert_eq!(found(), None);
+}
+
+/// A few large rows aren't a small result.
+#[test]
+fn large_rows_are_not_looked_up_by_an_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::create(dir.path(), 1).unwrap());
+    let mut connection = db.connect().unwrap();
+    let sql = "CREATE TABLE t (id int PRIMARY KEY, a int, s text); CREATE INDEX t_a ON t (a); \
+        INSERT INTO t SELECT i, i / 2, repeat('x', 40000) FROM generate_series(1, 3) i";
+    connection.run(sql).unwrap();
+    let own = OwnRows::default();
+    let count = |sql: &str| {
+        let query = select(sql, &db.catalog());
+        let mut tries = (0..1_000).map(|_| by_key::look(&db, &query, &[], &Value::Null, &own));
+        tries.find_map(|rows| Some(rows?.len()))
+    };
+    assert_eq!(count("SELECT id FROM t WHERE a = 1"), Some(2));
+    assert_eq!(count("SELECT s FROM t WHERE a = 0"), Some(1));
+    assert_eq!(count("SELECT s FROM t WHERE a = 1"), None);
+    assert_eq!(count("SELECT s FROM t WHERE a = 1 LIMIT 1"), Some(1));
 }

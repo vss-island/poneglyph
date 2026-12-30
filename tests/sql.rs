@@ -703,6 +703,18 @@ async fn a_table_with_rows_can_not_take_the_number_of_another_one() {
     run(&a, "ROLLBACK").await;
     assert_eq!(a.query(&mine, &[]).await.unwrap().len(), 1);
 
+    // Somebody else can give a table more columns while a transaction with a new one still has the old definition.
+    run(&a, "BEGIN; CREATE TABLE unrelated (x int)").await;
+    run(
+        &b,
+        "ALTER TABLE old ADD COLUMN more int; CREATE INDEX b_more ON old (more)",
+    )
+    .await;
+    let rows = a.query("SELECT id FROM old WHERE n = 2", &[]).await;
+    assert_eq!(rows.unwrap().len(), 1);
+    run(&a, "ROLLBACK").await;
+    run(&b, "ALTER TABLE old DROP COLUMN more").await;
+
     // Somebody else's table can have the same name and the same number.
     run(
         &a,
