@@ -90,11 +90,19 @@ impl Storage for File {
         #[cfg(target_os = "linux")]
         {
             use rustix::fs::{FallocateFlags, fallocate};
+            use rustix::process::{Resource, getrlimit};
             let len = Storage::len(self)?;
+            // The system would end the process if it isn't told otherwise.
+            let limit = getrlimit(Resource::Fsize).current;
+            if limit.is_some_and(|limit| len + bytes > limit) {
+                return Err(io::ErrorKind::FileTooLarge.into());
+            }
             // Not every file system can do it.
             if fallocate(&*self, FallocateFlags::empty(), len, bytes).is_ok() {
                 return Ok(());
             }
+            // It can have done a part of it. Too much space would look like damage later.
+            self.truncate(len)?;
         }
         self.append(&vec![0; usize::try_from(bytes).expect("it is small")])
     }

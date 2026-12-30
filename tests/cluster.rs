@@ -2392,6 +2392,24 @@ async fn one_copy_becomes_several_and_one_again() {
     }
 }
 
+/// The log of a shard with copies goes on where that of the single one has ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_has_what_came_after_the_first_copies() {
+    let servers = start_with_spare_nodes(3, 1).await;
+    let client = servers.connect(0).await;
+    let folder = servers.dir.path().join("backup");
+    let back_up = format!("BACKUP TO '{}'", folder.display());
+    client.batch_execute(&back_up).await.unwrap();
+    let set = |cluster: Cluster| cluster.set_copies(3);
+    servers.operate(set).await.unwrap();
+    let add = async {
+        let sql = "INSERT INTO notes SELECT n, 'new' FROM generate_series(1, 200) AS n";
+        text(&client, sql).await.unwrap();
+    };
+    while_adding_rows(&servers, 10_000, add).await;
+    client.batch_execute(&back_up).await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_copy_moves_and_leaves_nothing_behind() {
     let servers = start_with_spare_nodes(4, 3).await;

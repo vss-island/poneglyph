@@ -256,7 +256,7 @@ time. When the shard stops, it gives the space back. After a crash it is still t
 frame, which can lie in front of it or have any of its parts missing. More zeros than a shard reserves are damage.
 
 - Whoever copies the log of a running shard has to ask the shard where it ends.
-- If the disk is too full for the space, the log goes on without it.
+- If the disk is too full for the space, or a limit on the length of files is in the way, the log goes on without it.
 - Older versions of Poneglyph can take the space for damage. So before you go back to one after a crash, start this
   version and stop it again.
 

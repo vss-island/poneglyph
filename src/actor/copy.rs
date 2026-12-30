@@ -175,6 +175,8 @@ impl ActorSystem {
         {
             let place = &mut self.places.write()[usize::from(shard.0)];
             place.copy = Some(mailbox);
+            // It is that of the shard before it had copies, if that was here. Its log goes on now.
+            place.glass = None;
             place.failure = None;
             place.remedy = None;
         }
