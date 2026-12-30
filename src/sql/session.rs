@@ -816,6 +816,28 @@ impl Session {
         types.map(|ty| catalog.types.newest_of(ty)).collect()
     }
 
+    /// Fills in the types of the user that have these numbers. Those that nobody knows stay unknown.
+    pub fn fill_in_types(&self, types: &mut [Option<Type>], oids: &[u32]) {
+        let mut fill_in = || {
+            let catalog = self.catalog();
+            let mut is_missing = false;
+            for (ty, oid) in types.iter_mut().zip(oids) {
+                if ty.is_none() && *oid >= enums::Id::FIRST_OID {
+                    *ty = catalog.types.with_oid(*oid);
+                    is_missing |= ty.is_none();
+                }
+            }
+            is_missing
+        };
+        // Another node may have made it. Once is enough for all of them.
+        if fill_in()
+            && self.db.has_other_nodes
+            && block_in_place(|| self.db.reload_catalog()).is_ok()
+        {
+            fill_in();
+        }
+    }
+
     /// Whether there are other tables or types than when a value of one of these types gave this error, because this node
     /// hadn't heard of them.
     pub fn has_newer_types(&self, types: &[Type], error: &SqlError) -> bool {
@@ -2505,7 +2527,7 @@ impl Open {
         }
         change.dropped = numbers;
         if drop.cascade {
-            drop_lost_references(&catalog, &mut change)?;
+            drop_lost_references(&catalog, &mut change, None)?;
         }
         self.change_tables(db, &catalog, change)
     }
@@ -2521,6 +2543,11 @@ impl Open {
         let catalog = self.own.catalog(db);
         let now = self.started_at.clone();
         let know = |function| select::know(db, Some(&self.own), function);
+        let drops = alter.drops();
+        let cascades = drops.iter().any(|(_, cascade)| *cascade);
+        if cascades && !drops.iter().all(|(_, cascade)| *cascade) {
+            check_drops(&catalog, &drops, &now, &know)?;
+        }
         let Some(Altered {
             mut change,
             mut indexes,
@@ -2547,8 +2574,9 @@ impl Open {
                 *number == unchecked.table || !old.is_some_and(is_same)
             });
         }
-        if matches!(alter, AlterPlan::Table { cascade: true, .. }) {
-            drop_lost_references(&catalog, &mut change)?;
+        if cascades {
+            let given = alter.given_defaults();
+            drop_lost_references(&catalog, &mut change, Some((unchecked.table, &given)))?;
         }
         let is_first = self.implicit && self.writes.is_empty();
         let unchecked = (!unchecked.constraints.is_empty()).then_some(unchecked);
@@ -3514,17 +3542,57 @@ fn check_targets(catalog: &Catalog) -> Result<(), SqlError> {
     Ok(())
 }
 
+/// Each `CASCADE` is only about what it stands behind. So when something is dropped without one, nothing may need it any more,
+/// except for what the drops before it have taken along.
+fn check_drops(
+    before: &Catalog,
+    drops: &[(AlterPlan, bool)],
+    now: &Value,
+    know: &dyn Fn(CatalogFunction) -> Known,
+) -> Result<(), SqlError> {
+    let mut catalog = before.clone();
+    for (drop, cascade) in drops {
+        let Some(Altered { mut change, .. }) = drop.resolve(&catalog, now, know)? else {
+            continue;
+        };
+        if *cascade {
+            drop_lost_references(&catalog, &mut change, None)?;
+        }
+        let after = catalog.after(&change, next_view()).map_err(ledger_error)?;
+        check_targets(&after)?;
+        check_defaults(&catalog, &after)?;
+        catalog = after;
+    }
+    Ok(())
+}
+
 /// With `CASCADE`, foreign keys to a `UNIQUE` constraint are dropped together with it, and so are defaults with the numbers
-/// of a sequence.
-fn drop_lost_references(before: &Catalog, change: &mut Pending) -> Result<(), SqlError> {
+/// of a sequence. `given` are columns of a table that get their default only now. If its sequence isn't there, that is an
+/// error.
+fn drop_lost_references(
+    before: &Catalog,
+    change: &mut Pending,
+    given: Option<(TableNumber, &[String])>,
+) -> Result<(), SqlError> {
     let catalog = before.after(change, next_view()).map_err(ledger_error)?;
     for table in catalog.all_tables() {
         let is_left = |reference: &Reference| {
             let other = catalog.table(&reference.table);
             other.is_none_or(|other| reference.target(other).is_some())
         };
-        let is_lost =
-            |column: &Column| matches!(column.default, Some(catalog::Default::Sequence(_, None)));
+        let sequence_lost = |column: &Column| match &column.default {
+            Some(catalog::Default::Sequence(name, None)) => Some(name.clone()),
+            _ => None,
+        };
+        let is_lost = |column: &Column| sequence_lost(column).is_some();
+        if let Some((number, given)) = given
+            && number == table.number
+        {
+            let mut given = table.columns.iter().filter(|c| given.contains(&c.name));
+            if let Some(name) = given.find_map(sequence_lost) {
+                return Err(SqlError::no_table(&name));
+            }
+        }
         if !table.references.iter().all(is_left) || table.columns.iter().any(is_lost) {
             let mut table = Table::clone(table);
             table.keep_references(is_left);

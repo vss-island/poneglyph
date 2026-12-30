@@ -485,3 +485,131 @@ DROP TABLE db
 
 statement ok
 DROP TABLE da
+
+# Each CASCADE is only about what it stands behind.
+statement ok
+CREATE TABLE da (id int PRIMARY KEY, a int CONSTRAINT da_a UNIQUE, b int CONSTRAINT da_b UNIQUE, c int)
+
+statement ok
+CREATE TABLE db (id int PRIMARY KEY, a int CONSTRAINT to_a REFERENCES da (a), b int CONSTRAINT to_b REFERENCES da (b))
+
+statement error (2BP01)
+ALTER TABLE da DROP CONSTRAINT da_a CASCADE, DROP CONSTRAINT da_b
+
+statement error (2BP01)
+ALTER TABLE da DROP COLUMN b, DROP CONSTRAINT da_a CASCADE
+
+query ?
+SELECT conname FROM pg_constraint WHERE conname IN ('da_a', 'da_b', 'to_a', 'to_b') ORDER BY 1
+----
+da_a
+da_b
+to_a
+to_b
+
+statement ok
+ALTER TABLE da DROP COLUMN c, DROP CONSTRAINT da_a CASCADE
+
+query ?
+SELECT conname FROM pg_constraint WHERE conname IN ('da_a', 'da_b', 'to_a', 'to_b') ORDER BY 1
+----
+da_b
+to_b
+
+statement ok
+DROP TABLE db
+
+statement ok
+DROP TABLE da
+
+# They are dropped one after another, so a CASCADE can take along what would need the next one.
+statement ok
+CREATE TABLE da (id int PRIMARY KEY, a int CONSTRAINT da_a UNIQUE, b int CONSTRAINT to_a REFERENCES da (a), c int)
+
+statement error (2BP01)
+ALTER TABLE da DROP CONSTRAINT da_a, DROP CONSTRAINT to_a CASCADE
+
+statement error (2BP01)
+ALTER TABLE da DROP COLUMN a, DROP CONSTRAINT da_a CASCADE
+
+statement ok
+ALTER TABLE da DROP CONSTRAINT to_a CASCADE, DROP CONSTRAINT da_a
+
+statement ok
+ALTER TABLE da ADD CONSTRAINT da_a UNIQUE (a)
+
+statement ok
+ALTER TABLE da ADD CONSTRAINT to_a FOREIGN KEY (b) REFERENCES da (a)
+
+statement ok
+ALTER TABLE da DROP COLUMN b CASCADE, DROP CONSTRAINT da_a
+
+statement ok
+ALTER TABLE da ADD CONSTRAINT da_a UNIQUE (a)
+
+statement ok
+CREATE TABLE db (id int PRIMARY KEY, a int CONSTRAINT to_a REFERENCES da (a))
+
+statement ok
+ALTER TABLE da DROP CONSTRAINT da_a CASCADE, DROP COLUMN a
+
+query ?
+SELECT conname FROM pg_constraint WHERE conname IN ('da_a', 'to_a')
+----
+
+statement ok
+DROP TABLE db
+
+statement ok
+DROP TABLE da
+
+# A default can be all that needs the sequence of a column.
+statement ok
+CREATE TABLE da (id int PRIMARY KEY, a serial, b int, c int, d int)
+
+statement ok
+ALTER TABLE da ALTER COLUMN b SET DEFAULT nextval('da_a_seq')
+
+statement error (2BP01)
+ALTER TABLE da DROP COLUMN a, ALTER COLUMN b DROP DEFAULT, DROP COLUMN c CASCADE
+
+statement ok
+ALTER TABLE da ALTER COLUMN b DROP DEFAULT, DROP COLUMN a, DROP COLUMN c CASCADE
+
+statement ok
+INSERT INTO da VALUES (1, NULL, 2)
+
+query ???
+SELECT id, b, d FROM da
+----
+1 NULL 2
+
+statement ok
+DROP TABLE da
+
+# A CASCADE only takes away defaults from before the statement, not one that it sets itself.
+statement ok
+CREATE TABLE da (id int PRIMARY KEY, a serial, b int, c int)
+
+statement error (42P01)
+ALTER TABLE da DROP COLUMN a CASCADE, DROP COLUMN c, ALTER COLUMN b SET DEFAULT nextval('da_a_seq')
+
+statement error (42P01)
+ALTER TABLE da DROP COLUMN a CASCADE, ALTER COLUMN b SET DEFAULT nextval('da_a_seq')
+
+statement error (42P01)
+ALTER TABLE da DROP COLUMN a CASCADE, DROP COLUMN c, ALTER COLUMN b SET DEFAULT nextval('nope')
+
+statement ok
+ALTER TABLE da ALTER COLUMN b SET DEFAULT nextval('da_a_seq')
+
+statement ok
+ALTER TABLE da DROP COLUMN a CASCADE, DROP COLUMN c
+
+query ?
+SELECT count(column_default) FROM information_schema.columns WHERE table_name = 'da'
+----
+0
+
+statement ok
+DROP TABLE da

@@ -447,6 +447,11 @@ fn add_while_others_write(id: &str, constraint: &str) {
                 }
                 added += 1;
                 assert!(run(&mut connection, &[twice]).unwrap().is_empty());
+                if is_key {
+                    let sql = "SELECT count(*) FROM c WHERE u IS NULL";
+                    let rows = run(&mut connection, &[sql]).unwrap();
+                    assert_eq!(int(&rows[0][0]), 0);
+                }
                 if round < rounds {
                     let sql = "ALTER TABLE c DROP CONSTRAINT one";
                     run(&mut connection, &[sql]).unwrap();

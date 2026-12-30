@@ -163,7 +163,8 @@ FROM entries GROUP BY account ORDER BY account;
  Bob     |      75 |        0 | 75
 ```
 
-`array_agg` and `string_agg` bring all of their values to the node that got the query. The others are computed on the shards first.
+`array_agg`, `string_agg` and those that make JSON, such as `json_agg` and `jsonb_object_agg`, bring all of their values to the node that
+got the query. The others are computed on the shards first.
 `count(DISTINCT …)` needs memory for every different value.
 
 ## Functions that return rows

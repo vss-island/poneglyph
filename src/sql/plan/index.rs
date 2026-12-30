@@ -174,7 +174,6 @@ impl IndexPlan {
             name: self.table.clone(),
             only: None,
             if_exists: false,
-            cascade: false,
             changes: vec![TableChange::AddUniqueIndex(self.clone())],
         }
     }
