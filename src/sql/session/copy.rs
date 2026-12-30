@@ -9,8 +9,10 @@ use crate::shard::MAX_TRANSACTION;
 use crate::sql::copy::CopyReader;
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::Expr;
+use crate::sql::interrupt::{self, Interrupt};
 use crate::sql::ledger_error;
-use crate::sql::plan::{COPY_IN_PARTS, CopyFrom, CopyTo, Insert};
+use crate::sql::plan::{CopyFrom, CopyTo, Insert};
+use crate::sql::settings::COPY_IN_PARTS;
 use crate::sql::value::Value;
 use crate::types::{Reject, Write};
 
@@ -36,14 +38,16 @@ pub(super) struct Copy {
     in_parts: bool,
     /// The statements after it in the same script, if there is one.
     rest: Option<Vec<Arc<Statement>>>,
+    /// That of the statement, which goes on until all rows are there.
+    interrupt: Option<Interrupt>,
 }
 
-/// What a transaction has set for [`COPY_IN_PARTS`].
-#[derive(Clone, Copy, Debug)]
-pub(super) struct InParts {
-    now: bool,
-    /// After the commit. `SET LOCAL` doesn't change this.
-    pub afterwards: bool,
+/// Runs a part of the work of a `COPY`.
+async fn within<T>(interrupt: Option<Interrupt>, work: impl Future<Output = T>) -> T {
+    match interrupt {
+        Some(interrupt) => interrupt::with(interrupt, work).await,
+        None => work.await,
+    }
 }
 
 /// Why a `COPY` failed, and where.
@@ -60,27 +64,6 @@ impl From<SqlError> for CopyError {
 }
 
 impl Session {
-    pub(super) fn copies_in_parts(&self) -> bool {
-        let set = self.transaction.as_ref().and_then(|t| t.copy_in_parts);
-        set.map_or(self.copy_in_parts, |set| set.now)
-    }
-
-    /// Like other settings, it is as before after a rollback.
-    pub(super) fn set_copy_in_parts(&mut self, is_on: bool, is_local: bool) {
-        let before = self.copy_in_parts;
-        match &mut self.transaction {
-            Some(open) => {
-                let before = open.copy_in_parts.map_or(before, |set| set.afterwards);
-                open.copy_in_parts = Some(InParts {
-                    now: is_on,
-                    afterwards: if is_local { before } else { is_on },
-                });
-            }
-            None if is_local => {}
-            None => self.copy_in_parts = is_on,
-        }
-    }
-
     /// Must be asked before anything of it runs, because that can be a change.
     fn check_can_copy(&self) -> Result<(), SqlError> {
         match self.can_copy {
@@ -110,7 +93,7 @@ impl Session {
         self.check_not_altered(&copy.insert.table)?;
         let insert = copy.insert.knowing(|function| self.know(function));
         let insert = insert.unwrap_or_else(|| Insert::clone(&copy.insert));
-        let in_parts = self.copies_in_parts() && self.transaction.is_none();
+        let in_parts = self.settings().copies_in_parts() && self.transaction.is_none();
         if !in_parts {
             self.transaction
                 .get_or_insert_with(|| Open::new(true, &self.numbers));
@@ -127,6 +110,7 @@ impl Session {
             size: 0,
             in_parts,
             rest: None,
+            interrupt: Interrupt::current(),
         });
         Ok(Outcome::CopyIn {
             is_binary: copy.format.is_binary(),
@@ -149,7 +133,8 @@ impl Session {
     /// Takes rows from the client. After an error, the `COPY` has ended.
     pub async fn copy_data(&mut self, data: &[u8]) -> Result<(), CopyError> {
         let mut copy = self.copy.take().ok_or_else(no_copy)?;
-        let result = self.read_copy(&mut copy, data, false).await;
+        let interrupt = copy.interrupt.clone();
+        let result = within(interrupt, self.read_copy(&mut copy, data, false)).await;
         self.end_failed(&copy, result)?;
         self.copy = Some(copy);
         Ok(())
@@ -164,10 +149,15 @@ impl Session {
 
     async fn finish_copy(&mut self, outcomes: &mut Vec<Outcome>) -> Result<(), CopyError> {
         let mut copy = self.copy.take().ok_or_else(no_copy)?;
-        let mut result = self.read_copy(&mut copy, &[], true).await;
-        if result.is_ok() && !copy.rows.is_empty() {
-            result = self.write_copy(&mut copy).await;
-        }
+        let interrupt = copy.interrupt.clone();
+        let work = async {
+            self.read_copy(&mut copy, &[], true).await?;
+            match copy.rows.is_empty() {
+                true => Ok(()),
+                false => self.write_copy(&mut copy).await,
+            }
+        };
+        let result = within(interrupt, work).await;
         self.end_failed(&copy, result)?;
         let done = Outcome::Changed {
             tag: "COPY",
@@ -243,6 +233,7 @@ impl Session {
         data: &[u8],
         is_last: bool,
     ) -> Result<(), SqlError> {
+        interrupt::check()?;
         copy.reader.push(data)?;
         loop {
             let before = copy.line;

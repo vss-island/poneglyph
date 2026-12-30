@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::sql::float::{Double, Real};
+use crate::sql::interrupt::Steps;
 use crate::sql::interval;
 use hashbrown::hash_map::{Entry as GroupEntry, EntryRef};
 
@@ -39,6 +40,8 @@ pub(in crate::sql) struct Part<S> {
     key: Vec<Value>,
     /// The memory for the next row.
     row: StoredRow,
+    /// Of the rows that aren't from a shard.
+    steps: Steps,
 }
 
 /// The columns that a query reads of a table, each list without what comes after its last one.
@@ -130,6 +133,7 @@ impl<S: Deref<Target = Select>> Part<S> {
             last: None,
             key: Vec::new(),
             row: StoredRow::default(),
+            steps: Steps::new(),
         }
     }
 
@@ -170,7 +174,9 @@ impl<S: Deref<Target = Select>> Part<S> {
         progress
     }
 
+    /// Adds a row that isn't from a shard.
     pub fn add(&mut self, row: Row) -> Result<Progress, SqlError> {
+        self.steps.next()?;
         if let Some(filter) = &self.select.filter
             && !filter.holds(row)?
         {

@@ -6,11 +6,13 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::net::SocketAddr;
+use std::pin::pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bytes::BytesMut;
 use pgwire::api::{ClientInfo, PgWireConnectionState, PgWireServerHandlers};
+use pgwire::error::PgWireError;
 use pgwire::messages::PgWireFrontendMessage;
 use pgwire::tokio::TlsAcceptor;
 use pgwire::tokio::server::{negotiate_tls, process_error, process_message};
@@ -19,9 +21,11 @@ use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio_util::codec::Decoder;
 
-use super::Handlers;
 use super::sign_in::{fatal, is_here};
-use crate::sql::error::code;
+use super::{Connection, Handlers};
+use crate::sql::error::{SqlError, code};
+use crate::sql::interrupt::terminated;
+use crate::sql::session::Status;
 
 /// How long a client has to sign in.
 const MAX_SIGN_IN: Duration = Duration::from_secs(60);
@@ -83,6 +87,15 @@ impl Drop for Place {
     }
 }
 
+/// Forgets a client that has gone.
+struct Leaving(Arc<Connection>);
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        self.0.database.clients.leave(&self.0.client);
+    }
+}
+
 /// Ends when the client has to make room for another one.
 async fn pushed_out(place: Option<&mut Place>) {
     match place {
@@ -115,8 +128,12 @@ pub(super) async fn serve_client(
     let extended_query_handler = handlers.extended_query_handler();
     let copy_handler = handlers.copy_handler();
     let connection = handlers.0.clone();
+    let _leaving = Leaving(connection.clone());
     let cancel_handler = handlers.cancel_handler();
     let mut buffer = std::mem::take(socket.read_buffer_mut());
+    let mut is_busy = false;
+    // It stays the same for all messages, because beginning to wait costs more than going on.
+    let mut terminated = pin!(connection.client.terminated());
     loop {
         let is_signing_in = matches!(
             socket.state(),
@@ -136,6 +153,16 @@ pub(super) async fn serve_client(
                 let error = fatal(code::PROTOCOL, message.into(), None);
                 return process_error(&mut socket, error, false).await;
             }
+            let limit = match socket.state() {
+                PgWireConnectionState::ReadyForQuery => {
+                    // Whatever the client has sent is done.
+                    if std::mem::take(&mut is_busy) {
+                        connection.client.end();
+                    }
+                    connection.idle_limit().await
+                }
+                _ => None,
+            };
             let read = read_more(socket.get_mut(), &mut buffer);
             let count = if is_signing_in {
                 tokio::select! {
@@ -144,7 +171,22 @@ pub(super) async fn serve_client(
                     count = read => count?,
                 }
             } else {
-                read.await?
+                let error = tokio::select! {
+                    biased;
+                    count = read => Ok(count?),
+                    () = &mut terminated => Err(None),
+                    error = idle(limit) => Err(Some(error)),
+                };
+                match error {
+                    Ok(count) => count,
+                    Err(e) => {
+                        let error = match e {
+                            Some(e) => fatal(&e.code, e.message, None),
+                            None => ended(),
+                        };
+                        return process_error(&mut socket, error, false).await;
+                    }
+                }
             };
             if count == 0 {
                 return Ok(());
@@ -153,6 +195,10 @@ pub(super) async fn serve_client(
         };
         if matches!(message, PgWireFrontendMessage::Terminate(_)) {
             return Ok(());
+        }
+        if !is_signing_in && !is_busy {
+            connection.client.begin();
+            is_busy = true;
         }
         let is_cancel = matches!(message, PgWireFrontendMessage::CancelRequest(_));
         let is_extended = match socket.state() {
@@ -176,6 +222,10 @@ pub(super) async fn serve_client(
             result.await
         };
         if let Err(error) = result {
+            let error = match connection.client.is_terminated() {
+                true => ended(),
+                false => error,
+            };
             let is_fatal = error.is_fatal();
             process_error(&mut socket, error, is_extended).await?;
             if is_fatal {
@@ -185,6 +235,41 @@ pub(super) async fn serve_client(
         if is_cancel {
             return Ok(());
         }
+    }
+}
+
+/// What a client gets whose connection somebody has ended.
+pub(super) fn ended() -> PgWireError {
+    let error = terminated();
+    fatal(&error.code, error.message, None)
+}
+
+/// Ends when the client has done nothing for too long, if there is a limit.
+async fn idle(limit: Option<(Duration, SqlError)>) -> SqlError {
+    match limit {
+        Some((limit, error)) => {
+            tokio::time::sleep(limit).await;
+            error
+        }
+        None => std::future::pending().await,
+    }
+}
+
+impl Connection {
+    /// How long the client can do nothing now, and what it gets afterwards.
+    async fn idle_limit(&self) -> Option<(Duration, SqlError)> {
+        let session = self.session.lock().await;
+        let (setting, code, what) = match session.status() {
+            Status::Idle => ("idle_session_timeout", code::IDLE_SESSION, "idle-session"),
+            _ => (
+                "idle_in_transaction_session_timeout",
+                code::IDLE_TRANSACTION,
+                "idle-in-transaction",
+            ),
+        };
+        let limit = session.settings().timeout(setting)?;
+        let message = format!("terminating connection due to {what} timeout");
+        Some((limit, SqlError::new(code, message)))
     }
 }
 

@@ -35,7 +35,7 @@ pub(crate) use recursive::Step;
 pub(crate) use reference::NewReference;
 use sequence::plan_sequence;
 pub(crate) use sequence::{Restart, SequencePlan};
-pub(super) use settings::{COPY_IN_PARTS, check_setting, no_setting, setting};
+pub(crate) use settings::SetChange;
 use settings::{plan_reset, plan_set, transaction_modes};
 pub(super) use subquery::plan_subquery;
 pub(crate) use subquery::{Derived, Subquery, SubqueryKind};
@@ -140,23 +140,19 @@ pub(crate) enum Plan {
     },
     /// `VACUUM`, which has nothing to do.
     Vacuum,
-    /// Changes [`COPY_IN_PARTS`], and has the command's name.
-    SetCopyInParts {
+    /// `SET` or `RESET`
+    Set {
         tag: &'static str,
-        is_on: bool,
+        change: SetChange,
         /// Only until the transaction ends.
         is_local: bool,
     },
-    ShowCopyInParts,
     /// `SET CONSTRAINTS`. No names mean `ALL`.
     SetConstraints {
         names: Vec<String>,
         is_deferred: bool,
     },
-    Show {
-        name: String,
-        value: String,
-    },
+    Show(String),
     Explain(Arc<ExplainPlan>),
     /// `PREPARE`, with the name.
     Prepare(String, Arc<Prepared>),
@@ -627,20 +623,11 @@ pub(crate) fn plan(
         Sql::UNLISTEN { .. } => Ok(Plan::Accepted("UNLISTEN")),
         Sql::ShowVariable { variable } => {
             let name: Vec<_> = variable.iter().map(name_of).collect();
-            if name.join(".") == COPY_IN_PARTS {
-                return Ok(Plan::ShowCopyInParts);
-            }
-            let name = match name.join("_").as_str() {
-                "time_zone" => "timezone".into(),
+            Ok(Plan::Show(match name.join(".").as_str() {
+                "time.zone" => "timezone".into(),
+                "transaction.isolation.level" => "transaction_isolation".into(),
                 name => name.to_string(),
-            };
-            match setting(&name) {
-                Some(value) => Ok(Plan::Show {
-                    name,
-                    value: value.into(),
-                }),
-                None => Err(no_setting(&name)),
-            }
+            }))
         }
         _ => {
             let text = sql.to_string();

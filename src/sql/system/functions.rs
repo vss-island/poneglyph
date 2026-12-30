@@ -64,6 +64,18 @@ pub(crate) enum CatalogFunction {
     CurrentUser,
     /// `has_table_privilege` and similar: what is asked for, and whether the first argument is a user.
     HasPrivilege(Privilege, bool),
+    /// `current_setting`
+    Setting,
+    /// `set_config`
+    SetSetting,
+    /// `pg_sleep`
+    Sleep,
+    /// `pg_backend_pid`
+    ClientNumber,
+    /// `pg_cancel_backend`
+    Cancel,
+    /// `pg_terminate_backend`
+    Terminate,
 }
 
 /// What a user can have the right to use.
@@ -141,7 +153,7 @@ pub(crate) enum Known {
     #[default]
     Nothing,
     System(Result<Arc<System>, SqlError>),
-    /// For those about the numbers of a sequence.
+    /// For those about the connection, such as the numbers that it has got from sequences.
     Numbers(Arc<Numbers>, Arc<Catalog>),
     /// The user of the connection.
     User(Arc<str>),
@@ -156,23 +168,37 @@ impl PartialEq for Known {
 
 impl CatalogFunction {
     /// Whether it needs [`Known::Numbers`].
-    pub fn is_about_numbers(self) -> bool {
-        matches!(self, Self::NextNumber | Self::SetNumber | Self::LastNumber)
+    pub fn is_about_session(self) -> bool {
+        matches!(
+            self,
+            Self::NextNumber | Self::SetNumber | Self::LastNumber | Self::ClientNumber
+        ) || self.is_about_settings()
+            || self.is_about_clients()
+    }
+
+    fn is_about_settings(self) -> bool {
+        matches!(self, Self::Setting | Self::SetSetting)
+    }
+
+    fn is_about_clients(self) -> bool {
+        matches!(self, Self::Sleep | Self::Cancel | Self::Terminate)
     }
 
     /// Whether it needs [`Known::System`].
     pub fn needs_tables(self) -> bool {
-        !self.is_about_numbers() && self != Self::CurrentUser
+        !self.is_about_session() && self != Self::CurrentUser
     }
 
     /// Whether it changes something, so that each call counts.
     pub fn has_effect(self) -> bool {
-        matches!(self, Self::NextNumber | Self::SetNumber)
+        matches!(self, Self::NextNumber | Self::SetNumber | Self::SetSetting)
+            || self.is_about_clients()
     }
 
     pub fn call(self, known: &Known, args: &[Value]) -> Result<Value, SqlError> {
-        // Only this one can do without its last argument.
-        if self != Self::FormatType && args.iter().any(Value::is_null) {
+        // Only these can do without their last argument.
+        let takes_null = [Self::FormatType, Self::SetSetting].contains(&self);
+        if !takes_null && args.iter().any(Value::is_null) {
             return Ok(Value::Null);
         }
         let text = |text: String| Ok(Value::Text(text));
@@ -195,7 +221,7 @@ impl CatalogFunction {
             None => Ok(system()?.type_oid(name)),
             oid => Ok::<_, SqlError>(oid),
         };
-        if self.is_about_numbers() {
+        if self.is_about_session() {
             return match known {
                 Known::Numbers(numbers, catalog) => numbers.call(self, catalog, args),
                 _ => Err(unknown()),

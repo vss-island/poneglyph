@@ -7,7 +7,7 @@ use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 use std::thread::available_parallelism;
 
@@ -18,6 +18,7 @@ use pgwire::api::auth::{
     DefaultServerParameterProvider, StartupHandler, finish_authentication, protocol_negotiation,
     save_startup_parameters_to_metadata,
 };
+use pgwire::api::cancel::CancelHandler;
 use pgwire::api::copy::send_copy_in_response;
 use pgwire::api::portal::{Format, Portal};
 use pgwire::api::query::{
@@ -29,9 +30,10 @@ use pgwire::api::stmt::{QueryParser, StoredStatement};
 use pgwire::api::store::{Entry, PortalStore};
 use pgwire::api::{
     ClientInfo, ClientPortalStore, DEFAULT_NAME, PgWireConnectionState, PgWireServerHandlers,
-    SessionExtensions, Type as PgType,
+    PidSecretKeyGenerator, RandomPidSecretKeyGenerator, SessionExtensions, Type as PgType,
 };
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
+use pgwire::messages::cancel::CancelRequest;
 use pgwire::messages::copy::{CopyData, CopyDone, CopyOutResponse};
 use pgwire::messages::data::DataRow;
 use pgwire::messages::extendedquery::{
@@ -48,13 +50,14 @@ use tokio::sync::{Mutex, MutexGuard};
 use tokio::task::block_in_place;
 
 use crate::actor::STACK_SIZE;
+use crate::sql::clients::Client;
 use crate::sql::copy::CopyFormat;
 use crate::sql::error::{SqlError, code};
 use crate::sql::plan::OutputColumn;
 use crate::sql::session::{CopyError, Outcome, Prepared, Session, Status};
 use crate::sql::value::{Type, Value};
 use crate::sql::{Database, SERVER_VERSION};
-use connection::{Place, Waiting, serve_client};
+use connection::{Place, Waiting, ended, serve_client};
 use sign_in::{Access, SignIn, fatal, too_early};
 pub use sign_in::{ServeOptions, Tls};
 
@@ -168,8 +171,10 @@ impl Thread {
         database: &Arc<Database>,
         access: &Arc<Access>,
     ) {
+        let client = Arc::new(Client::default());
         let session = Session::new(database.clone()).beside(self.open.clone());
-        let handlers = Handlers(Arc::new(Connection::new(session, database, access)));
+        let session = session.with_client(client.clone());
+        let handlers = Handlers(Arc::new(Connection::new(session, client, database, access)));
         let tls = access.options.tls.as_ref();
         let tls = tls.map(|tls| tls.acceptor.clone());
         self.runtime.spawn(async move {
@@ -287,20 +292,31 @@ impl PgWireServerHandlers for Handlers {
     fn startup_handler(&self) -> Arc<impl StartupHandler> {
         self.0.clone()
     }
+
+    fn cancel_handler(&self) -> Arc<impl CancelHandler> {
+        self.0.clone()
+    }
 }
 
 #[derive(Clone)]
 struct Connection {
     session: Arc<Mutex<Session>>,
+    client: Arc<Client>,
     database: Arc<Database>,
     access: Arc<Access>,
     sign_in: Arc<Mutex<SignIn>>,
 }
 
 impl Connection {
-    fn new(session: Session, database: &Arc<Database>, access: &Arc<Access>) -> Self {
+    fn new(
+        session: Session,
+        client: Arc<Client>,
+        database: &Arc<Database>,
+        access: &Arc<Access>,
+    ) -> Self {
         Self {
             session: Arc::new(Mutex::new(session)),
+            client,
             database: database.clone(),
             access: access.clone(),
             sign_in: Arc::default(),
@@ -504,6 +520,9 @@ impl Connection {
                 (Vec::new(), Some(error.into()))
             }
         };
+        if error.is_some() && self.client.is_terminated() {
+            return Err(ended());
+        }
         let error = error.map(copy_error);
         if !is_extended {
             return send_results(client, &session, outcomes, error).await;
@@ -552,11 +571,22 @@ impl StartupHandler for Connection {
             if let Some(user) = user {
                 let mut session = self.session.lock().await;
                 session.set_user(&user);
+                // Such as `application_name`. Some clients also ask for what can't be changed here, and work without.
+                for (name, value) in client.metadata() {
+                    let _ = session.set_first(&name.to_lowercase(), value);
+                }
                 if let Some(options) = client.metadata().get("options") {
                     let set = session.set_options(options).await;
                     set.map_err(|e| fatal(&e.code, e.message, e.hint.as_deref()))?;
                 }
+                session.keep_first_settings();
+                let (number, key) = PIDS.generate(client);
+                session.set_client_number(number);
                 drop(session);
+                self.database
+                    .clients
+                    .enter(number, key_bytes(&key), self.client.clone());
+                client.set_pid_and_secret_key(number, key);
                 let mut parameters = DefaultServerParameterProvider::default();
                 parameters.server_version = SERVER_VERSION.into();
                 parameters.time_zone = "UTC".into();
@@ -566,6 +596,25 @@ impl StartupHandler for Connection {
             Ok(())
         };
         result.await.map_err(sign_in::end)
+    }
+}
+
+/// Each connection of this process gets another number, and a key that nobody can guess.
+static PIDS: LazyLock<RandomPidSecretKeyGenerator> = LazyLock::new(Default::default);
+
+fn key_bytes(key: &SecretKey) -> Vec<u8> {
+    match key {
+        SecretKey::I32(key) => key.to_be_bytes().into(),
+        SecretKey::Bytes(key) => key.to_vec(),
+    }
+}
+
+/// Whoever knows the key of a connection can cancel what it does, without signing in.
+#[async_trait]
+impl CancelHandler for Connection {
+    async fn on_cancel_request(&self, request: CancelRequest) {
+        let key = key_bytes(&request.secret_key);
+        self.database.clients.cancel(request.pid, &key);
     }
 }
 
@@ -584,6 +633,9 @@ impl SimpleQueryHandler for Connection {
         client.set_state(PgWireConnectionState::QueryInProgress);
         let mut session = self.session(client.transaction_status()).await;
         let (outcomes, error) = run(query.query.len(), session.run_script(&query.query)).await?;
+        if error.is_some() && self.client.is_terminated() {
+            return Err(ended());
+        }
         send_results(client, &session, outcomes, error.map(error_info)).await
     }
 

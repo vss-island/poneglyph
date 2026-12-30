@@ -20,19 +20,22 @@ use super::catalog::{
     UniqueKind, encode_row,
 };
 use super::change::{self, Found, MAX_WORK, OwnMark, OwnRow, OwnRows, Step, Version};
+use super::clients::Client;
 use super::copy::CopyFormat;
 use super::enums::{self, type_exists};
 use super::error::{SqlError, code};
 use super::expr::Expr;
 use super::insert::{self, NewRow};
+use super::interrupt;
 use super::memory::Reserved;
 use super::plan::{
-    self, AlterPlan, Altered, COPY_IN_PARTS, Change, Conflict, Constraint, DropKind, DropPlan,
-    ExplainPlan, IndexPlan, Insert, MAX_CHANGED, NewReference, NewUnique, OnConflict, OutputColumn,
-    Plan, Returning, Select, SelectForUpdate, Unchecked, plan,
+    self, AlterPlan, Altered, Change, Conflict, Constraint, DropKind, DropPlan, ExplainPlan,
+    IndexPlan, Insert, MAX_CHANGED, NewReference, NewUnique, OnConflict, OutputColumn, Plan,
+    Returning, Select, SelectForUpdate, SetChange, Unchecked, plan,
 };
 use super::select::subquery::Answers;
 use super::sequence::{NewSequence, Numbers};
+use super::settings::{Settings, no_setting};
 use super::system::{CatalogFunction, Known};
 use super::templates::{Search, StatementSearch, can_repeat};
 use super::undo::{Groups, Undo};
@@ -47,10 +50,11 @@ use crate::types::{
     Version as TableVersion, Versions, Write,
 };
 use cascade::{Events, Followed, Gone, Target, gone_from_uniques};
-use copy::{Copy, InParts};
+use copy::Copy;
 use deferred::{Deferred, DeferredMark};
 use new_tables::next_view;
 use sequences::{check_defaults, drop_from_column, needed_sequences};
+use settings::SetHere;
 use unique::{not_unique, values_of};
 use views::{check_views, renew_tables_of_views, views_to_drop};
 use with_changes::Parts;
@@ -80,8 +84,11 @@ pub(crate) struct Session {
     named: HashMap<String, Arc<Prepared>>,
     /// The `COPY` that gets rows now.
     copy: Option<Copy>,
-    /// See [`COPY_IN_PARTS`].
-    copy_in_parts: bool,
+    settings: Settings,
+    /// Those from when the client had connected.
+    first_settings: Settings,
+    /// Says when a statement has to end.
+    client: Arc<Client>,
     /// Whether there is a client that can send and get the rows of a `COPY`.
     can_copy: bool,
     /// The sessions on the same thread have one each, and the thread itself. `None` if the thread is for this session alone.
@@ -125,8 +132,8 @@ struct Open {
     parts: Option<Parts>,
     /// What foreign keys have changed since the last check, if there are savepoints.
     followed: Vec<Followed>,
-    /// What it has set for [`Session::copy_in_parts`].
-    copy_in_parts: Option<InParts>,
+    /// `None` as long as it hasn't changed any.
+    settings: Option<SetHere>,
 }
 
 /// The writes of a transaction so far, see [`Transaction`].
@@ -176,7 +183,7 @@ struct Savepoint {
     expects_free: usize,
     holders: usize,
     deferred: DeferredMark,
-    copy_in_parts: Option<InParts>,
+    settings: Option<SetHere>,
     /// See [`Open::state`].
     #[cfg(test)]
     state: String,
@@ -383,8 +390,7 @@ impl Prepared {
 
 fn columns_of(plan: &Plan) -> Option<Vec<OutputColumn>> {
     match plan {
-        Plan::Show { name, .. } => Some(show_columns(name)),
-        Plan::ShowCopyInParts => Some(show_columns(COPY_IN_PARTS)),
+        Plan::Show(name) => Some(show_columns(name)),
         Plan::Backup(_) => Some(backup_columns()),
         Plan::Explain(_) => Some(show_columns(QUERY_PLAN)),
         plan => plan.columns(),
@@ -434,7 +440,7 @@ impl Open {
             used_sequences: Vec::new(),
             parts: None,
             followed: Vec::new(),
-            copy_in_parts: None,
+            settings: None,
         }
     }
 
@@ -482,7 +488,7 @@ impl Open {
             expects_free: self.expects_free.mark(),
             holders: self.holders.mark(),
             deferred: self.deferred.mark(),
-            copy_in_parts: self.copy_in_parts,
+            settings: self.settings.clone(),
             #[cfg(test)]
             state: self.state(),
         };
@@ -513,7 +519,7 @@ impl Open {
             format!("{:?} {expects_free:?} {holders:?}", *self.fixed),
             self.own.state(),
             self.deferred.state(),
-            format!("{:?}", self.copy_in_parts),
+            format!("{:?}", self.settings),
         ];
         parts.join("\n")
     }
@@ -556,7 +562,7 @@ impl Open {
         let seen = self.own.closed_since(&to.own);
         self.failed = false;
         self.read_only = to.read_only;
-        self.copy_in_parts = to.copy_in_parts;
+        self.settings.clone_from(&to.settings);
         self.writes.writes.go_back(to.writes);
         self.writes.must_be_new.go_back(to.must_be_new);
         self.writes.steps.go_back(to.steps);
@@ -587,7 +593,9 @@ impl Session {
             has_guessed: false,
             named: HashMap::new(),
             copy: None,
-            copy_in_parts: false,
+            settings: Settings::default(),
+            first_settings: Settings::default(),
+            client: Arc::default(),
             can_copy: true,
             neighbours: None,
         }
@@ -626,6 +634,15 @@ impl Session {
     /// Says who the client is, once it has signed in.
     pub fn set_user(&self, name: &str) {
         self.numbers.set_user(name);
+    }
+
+    /// The server calls this client by a number, and says there when a statement has to end.
+    pub fn with_client(self, client: Arc<Client>) -> Self {
+        Self { client, ..self }
+    }
+
+    pub fn set_client_number(&self, number: i32) {
+        self.numbers.set_client(number);
     }
 
     /// Must be called after an error that did not come from this session.
@@ -908,7 +925,28 @@ impl Session {
         self.guard(result)
     }
 
+    /// Runs a statement, which can be ended if it isn't a part of another one.
     async fn run(&mut self, prepared: &Prepared, params: &[Value]) -> Result<Outcome, SqlError> {
+        if interrupt::is_in_statement() {
+            return self.run_part(prepared, params).await;
+        }
+        let limit = self.settings().timeout("statement_timeout");
+        let interrupt = self.client.start(limit.map(|limit| Instant::now() + limit));
+        interrupt::with(interrupt, async {
+            // The client can have said so before it began.
+            interrupt::check()?;
+            let outcome = self.run_part(prepared, params).await?;
+            self.keep_changed_settings()?;
+            Ok(outcome)
+        })
+        .await
+    }
+
+    async fn run_part(
+        &mut self,
+        prepared: &Prepared,
+        params: &[Value],
+    ) -> Result<Outcome, SqlError> {
         let Some(plan) = &prepared.plan else {
             return Ok(Outcome::Empty);
         };
@@ -1049,6 +1087,7 @@ impl Session {
         let failed = self.status() == Status::Failed;
         let is_read_only = self.transaction.as_ref().is_some_and(|open| open.read_only);
         self.numbers.set_read_only(is_read_only);
+        self.numbers.show_settings(self.settings().clone());
         match plan {
             Plan::Begin { read_only } => {
                 // Like Postgres, BEGIN in a transaction does nothing.
@@ -1098,7 +1137,7 @@ impl Session {
             }
             Plan::DiscardAll => {
                 self.forget_prepared(None);
-                self.set_copy_in_parts(false, false);
+                self.set(&SetChange::All, false)?;
                 Ok(Outcome::Done("DISCARD ALL"))
             }
             Plan::Vacuum => {
@@ -1108,21 +1147,13 @@ impl Session {
                 }
                 Ok(Outcome::Done("VACUUM"))
             }
-            Plan::SetCopyInParts {
+            Plan::Set {
                 tag,
-                is_on,
+                change,
                 is_local,
             } => {
-                self.set_copy_in_parts(*is_on, *is_local);
+                self.set(change, *is_local)?;
                 Ok(Outcome::Done(tag))
-            }
-            Plan::ShowCopyInParts => {
-                let value = if self.copies_in_parts() { "on" } else { "off" };
-                Ok(Outcome::Rows {
-                    tag: "SHOW",
-                    columns: show_columns(COPY_IN_PARTS),
-                    rows: vec![vec![Value::Text(value.into())]],
-                })
             }
             Plan::Explain(explain) => self.explain(explain, params).await,
             Plan::CopyTo(copy) => self.copy_to(copy).await,
@@ -1145,11 +1176,14 @@ impl Session {
                 block_in_place(|| open.set_constraints(&self.db, names, *is_deferred))?;
                 Ok(Outcome::Done("SET CONSTRAINTS"))
             }
-            Plan::Show { name, value } => Ok(Outcome::Rows {
-                tag: "SHOW",
-                columns: show_columns(name),
-                rows: vec![vec![Value::Text(value.clone())]],
-            }),
+            Plan::Show(name) => {
+                let value = self.settings().get(name).ok_or_else(|| no_setting(name))?;
+                Ok(Outcome::Rows {
+                    tag: "SHOW",
+                    columns: show_columns(name),
+                    rows: vec![vec![Value::Text(value.into())]],
+                })
+            }
             Plan::Backup(folder) => {
                 if self.transaction.is_some() {
                     let message = "BACKUP can't run in a transaction";
@@ -1605,7 +1639,8 @@ impl Session {
         };
         let new = unchecked.constraints.iter().filter(|(_, is_new)| *is_new);
         let new: Vec<_> = new.map(|(constraint, _)| constraint.clone()).collect();
-        match self.settle(unchecked.table, None, &new, false).await {
+        let settled = self.settle(unchecked.table, None, &new, false);
+        match interrupt::to_the_end(settled).await {
             Ok(_) => Err(error),
             Err(_) => Err(error.hint(
                 "The new constraint is still there for new rows. Drop it, or check the old ones again with \
@@ -2054,8 +2089,8 @@ impl Session {
         let Some(mut open) = self.transaction.take() else {
             return Ok(nothing);
         };
-        let in_parts = open.copy_in_parts.map(|set| set.afterwards);
-        let in_parts = in_parts.unwrap_or(self.copy_in_parts);
+        let settings = open.settings.take().map(|here| here.afterwards);
+        let settings = settings.unwrap_or_else(|| self.settings.clone());
         open.release(0);
         if open.deferred.has_deleted() {
             block_in_place(|| open.check_deferred(&self.db))?;
@@ -2068,7 +2103,7 @@ impl Session {
         open.keep_numbers(&self.db);
         let relied_on = open.number_new_tables(&self.db);
         if open.writes.is_empty() {
-            self.copy_in_parts = in_parts;
+            self.settings = settings;
             return Ok(nothing);
         }
         let Open {
@@ -2103,6 +2138,8 @@ impl Session {
             )
         };
         let has_numbers = writes.writes.iter().any(has_number);
+        // From here on, nobody could say whether it was made.
+        interrupt::check()?;
         let result = self.db.ledger.commit(writes, self.is_alone()).await;
         let result = result.map_err(|e| match &e {
             // Somebody else has made a table with that number, or with the name that IF NOT EXISTS was about.
@@ -2180,7 +2217,7 @@ impl Session {
             )
         };
         if result.is_ok() {
-            self.copy_in_parts = in_parts;
+            self.settings = settings;
             self.numbers.keep_new(used_sequences.into_iter());
         }
         if result.is_ok() && sources.iter().any(is_change) {
@@ -2409,14 +2446,13 @@ impl Open {
     ) -> Result<(bool, Option<Unchecked>), SqlError> {
         let catalog = self.own.catalog(db);
         let now = self.started_at.clone();
-        let numbers = self.own.numbers.as_ref();
-        let user = numbers.map_or_else(|| USER.into(), |numbers| numbers.user());
+        let know = |function| select::know(db, Some(&self.own), function);
         let Some(Altered {
             mut change,
             mut indexes,
             sequences,
             mut unchecked,
-        }) = alter.resolve(&catalog, &now, &user)?
+        }) = alter.resolve(&catalog, &now, &know)?
         else {
             return Ok((false, None));
         };
@@ -3463,6 +3499,7 @@ mod new_tables;
 mod options;
 mod prepare;
 mod sequences;
+mod settings;
 mod truncate;
 mod types;
 mod unique;

@@ -23,6 +23,7 @@ use super::plan::{
     JsonRows, OutputColumn, PatternRows, Select, SetFunction, Subquery, SubqueryKind, Tables,
     plan_subquery,
 };
+use super::settings::is_fixed;
 use super::system::{CatalogFunction, Known, Privilege, type_named};
 use super::value::{Named, Type, Value};
 use super::view::name_of_gone;
@@ -2021,14 +2022,13 @@ impl<'a> Binder<'a> {
             ("uuidv7_beside", 1) => call(bound, Function::UuidV7Beside, &[Type::Uuid], Type::Uuid),
             ("lower", 1) => call(bound, Function::Lower, &[Type::Text], Type::Text),
             ("upper", 1) => call(bound, Function::Upper, &[Type::Text], Type::Text),
-            ("current_setting", 1) => call(bound, Function::Setting, &[Type::Text], Type::Text),
-            ("current_setting", 2) => {
-                let types = [Type::Text, Type::Bool];
-                call(bound, Function::Setting, &types, Type::Text)
-            }
-            ("set_config", 3) => {
-                let types = [Type::Text, Type::Text, Type::Bool];
-                call(bound, Function::SetSetting, &types, Type::Text)
+            // The shards and the definitions of tables know those that are always the same.
+            ("current_setting", 1 | 2)
+                if let Expr::Const(Value::Text(name)) = &bound[0].expr
+                    && is_fixed(&name.to_lowercase()) =>
+            {
+                let types = &[Type::Text, Type::Bool][..bound.len()];
+                call(bound, Function::Setting, types, Type::Text)
             }
             ("quote_ident", 1) => call(bound, Function::QuoteIdent, &[Type::Text], Type::Text),
             ("quote_literal" | "quote_nullable", 1) => {
@@ -2471,6 +2471,18 @@ impl<'a> Binder<'a> {
             ("setval", 2 | 3) => {
                 let types = &[RELATION, Type::Int8, Type::Bool][..args.len()];
                 (Call::Of(F::SetNumber), types, Type::Int8)
+            }
+            ("current_setting", 1 | 2) => {
+                let types = &[TEXT, Type::Bool][..args.len()];
+                (Call::Of(F::Setting), types, TEXT)
+            }
+            ("set_config", 3) => (Call::Of(F::SetSetting), &[TEXT, TEXT, Type::Bool][..], TEXT),
+            ("pg_sleep", 1) => (Call::Of(F::Sleep), &[Type::Double][..], TEXT),
+            ("pg_backend_pid", 0) => (Call::Of(F::ClientNumber), &[][..], Type::Int4),
+            ("pg_cancel_backend", 1) => (Call::Of(F::Cancel), &[Type::Int4][..], Type::Bool),
+            ("pg_terminate_backend", 1 | 2) => {
+                let types = &[Type::Int4, Type::Int8][..args.len()];
+                (Call::Of(F::Terminate), types, Type::Bool)
             }
             // The shards don't say how large a table is.
             (

@@ -7,7 +7,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
@@ -25,6 +25,7 @@ use crate::record::{Copies, TABLES_SHARD};
 use crate::replica::{Files, Members, OpenDirectory, Remedy, Replica, Settings, Vote, VoteFile};
 use crate::shard::{Scope, Shard, recover_all};
 use crate::sql::error::SqlError;
+use crate::sql::interrupt;
 use crate::sql::select::{PartResult, Running, Scan};
 use crate::state::{State, Table};
 use crate::storage::{Directory, FsDirectory, StorageError, sync_dir};
@@ -375,7 +376,8 @@ impl Ledger {
         until: Option<Time>,
         deadline: Option<Instant>,
     ) -> Result<Vec<Table>, Error> {
-        let mut answers = self.ask_each_until([(TABLES_SHARD, Tables { until })], deadline)?;
+        let mut answers =
+            self.ask_each_until([(TABLES_SHARD, Tables { until })], deadline, || true)?;
         Ok(answers.pop().expect("one answer per shard"))
     }
 
@@ -430,13 +432,23 @@ impl Ledger {
         &self,
         questions: impl IntoIterator<Item = (ShardId, Q)>,
     ) -> Result<Vec<Q::Answer>, Error> {
-        self.ask_each_until(questions, None)
+        self.ask_each_until(questions, None, || true)
+    }
+
+    /// The same, but as soon as `goes_on` returns `false`, this stops waiting. Then the error says nothing.
+    pub(crate) fn ask_each_while<Q: Ask>(
+        &self,
+        questions: impl IntoIterator<Item = (ShardId, Q)>,
+        goes_on: impl Fn() -> bool,
+    ) -> Result<Vec<Q::Answer>, Error> {
+        self.ask_each_until(questions, None, goes_on)
     }
 
     fn ask_each_until<Q: Ask>(
         &self,
         questions: impl IntoIterator<Item = (ShardId, Q)>,
         deadline: Option<Instant>,
+        goes_on: impl Fn() -> bool,
     ) -> Result<Vec<Q::Answer>, Error> {
         let (channel, replies) = channel();
         let mut waiting = BTreeSet::new();
@@ -450,7 +462,7 @@ impl Ledger {
         drop(channel);
         let mut answers = Vec::new();
         // Without the limit, this would sleep once more until the channel is closed.
-        for (shard, result) in until(&replies, deadline).take(waiting.len()) {
+        for (shard, result) in until(&replies, deadline, goes_on).take(waiting.len()) {
             waiting.remove(&shard);
             answers.push(result.map_err(|e| self.read_failed(shard, e))?);
         }
@@ -557,7 +569,9 @@ impl Ledger {
         }
         drop(channel);
         let mut answers = BTreeMap::new();
-        for (shard, answer) in until(&replies, deadline).take(waiting.len()) {
+        // Whoever has asked for a statement can lose interest.
+        let goes_on = || interrupt::check().is_ok();
+        for (shard, answer) in until(&replies, deadline, goes_on).take(waiting.len()) {
             waiting.remove(&shard);
             answers.insert(shard, answer);
         }
@@ -603,13 +617,26 @@ impl Ledger {
     }
 }
 
-/// What arrives until the channel is closed or `deadline` is over.
-fn until<T>(replies: &Receiver<T>, deadline: Option<Instant>) -> impl Iterator<Item = T> {
-    std::iter::from_fn(move || match deadline {
-        None => replies.recv().ok(),
-        Some(deadline) => {
-            let left = deadline.saturating_duration_since(Instant::now());
-            replies.recv_timeout(left).ok()
+/// What arrives until the channel is closed, `deadline` is over, or `goes_on` returns `false`.
+fn until<T>(
+    replies: &Receiver<T>,
+    deadline: Option<Instant>,
+    goes_on: impl Fn() -> bool,
+) -> impl Iterator<Item = T> {
+    /// How long to wait before asking whether to go on.
+    const STEP: Duration = Duration::from_millis(10);
+    std::iter::from_fn(move || {
+        loop {
+            let left = deadline.map(|end| end.saturating_duration_since(Instant::now()));
+            match replies.recv_timeout(left.map_or(STEP, |left| left.min(STEP))) {
+                Ok(reply) => return Some(reply),
+                Err(RecvTimeoutError::Disconnected) => return None,
+                Err(RecvTimeoutError::Timeout) => {
+                    if !goes_on() || left.is_some_and(|left| left <= STEP) {
+                        return None;
+                    }
+                }
+            }
         }
     })
 }

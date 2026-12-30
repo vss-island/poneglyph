@@ -18,8 +18,8 @@ use super::float::{Double, Real};
 use super::functions::Pure;
 use super::json;
 use super::pattern;
-use super::plan::{check_setting, no_setting, setting};
 use super::select::subquery::{Answer, Answers, ValueSet};
+use super::settings::{checked, no_setting, setting};
 use super::system::{CatalogFunction, Known};
 use super::value::{MAX_SCALE, Type, Value, check_numeric, date, integer};
 
@@ -191,9 +191,9 @@ pub(crate) enum Function {
     /// Bytes as text, and back.
     Encode,
     Decode,
-    /// `current_setting`
+    /// `current_setting` of one that never changes. For the others there is a [`CatalogFunction`].
     Setting,
-    /// `set_config`. Like `SET`, it only takes values that change nothing.
+    /// `set_config` in what older versions have stored.
     SetSetting,
     /// `json_build_object`, whose result is a text here.
     JsonOf(JsonForm),
@@ -372,9 +372,9 @@ impl Expr {
         !self.needs_only(&|e| !matches!(e, Self::Call(Function::Pure(f), _) if f.divides_matches()))
     }
 
-    /// Whether it uses the numbers of a sequence.
-    pub fn uses_numbers(&self) -> bool {
-        !self.needs_only(&|e| !matches!(e, Self::Catalog(f, ..) if f.is_about_numbers()))
+    /// Whether it uses what only the connection knows, such as the numbers that it has got from a sequence.
+    pub fn uses_session(&self) -> bool {
+        !self.needs_only(&|e| !matches!(e, Self::Catalog(f, ..) if f.is_about_session()))
     }
 
     /// Whether `f` accepts every [`Expr::Column`], [`Expr::Catalog`] and [`Expr::Call`] in this.
@@ -649,7 +649,7 @@ impl Expr {
     pub fn constant(&self) -> Option<Result<Value, SqlError>> {
         let mut varies = false;
         self.clone().visit(&mut |e| {
-            varies |= matches!(e, Self::Catalog(f, _, _) if f.is_about_numbers());
+            varies |= matches!(e, Self::Catalog(f, _, _) if f.is_about_session());
             varies |= matches!(
                 e,
                 Self::Catalog(_, _, Known::Nothing)
@@ -1366,8 +1366,6 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
                 a.cast(from, to)
             };
         }
-        // Whether it is only for the transaction, which a null means it isn't.
-        (Function::SetSetting, [_, _, is_local @ Value::Null]) => *is_local = Value::Bool(false),
         _ => {}
     }
     if args.iter().any(Value::is_null) {
@@ -1502,14 +1500,8 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
         }
         (Function::SetSetting, [Value::Text(name), Value::Text(value), _]) => {
             let name = name.to_lowercase();
-            check_setting(&name, value)?;
-            // The others keep nothing, and show what they always are.
-            Value::Text(match (name.as_str(), setting(&name)) {
-                ("application_name" | "extra_float_digits" | "search_path", _) | (_, None) => {
-                    value.clone()
-                }
-                (_, Some(known)) => known.into(),
-            })
+            let value = checked(&name, value)?;
+            Value::Text(value.unwrap_or_else(|| setting(&name).unwrap_or_default().into()))
         }
         (Function::Fit(limit), [value]) => limit.fit(value.clone())?,
         (Function::Cardinality, [Value::Array(items)]) => Value::Int(items.len() as i64),

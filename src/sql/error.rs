@@ -80,6 +80,9 @@ pub(crate) mod code {
     pub const TOO_MANY_COLUMNS: &str = "54011";
     pub const TOO_COMPLEX: &str = "54001";
     pub const CANCELED: &str = "57014";
+    pub const TERMINATED: &str = "57P01";
+    pub const IDLE_TRANSACTION: &str = "25P03";
+    pub const IDLE_SESSION: &str = "57P05";
     pub const UNAVAILABLE: &str = "57P03";
     pub const IO: &str = "58030";
     pub const INTERNAL: &str = "XX000";

@@ -19,6 +19,8 @@ use super::catalog::{Catalog, Column, Table, encode_row, from_stored, to_stored}
 use super::change::OwnRows;
 use super::comments::Comments;
 use super::error::{SqlError, code};
+use super::interrupt::{self, Reason};
+use super::settings::{Settings, checked, no_setting};
 use super::system::{CatalogFunction, number_of, oid_of};
 use super::value::{Type, Value};
 use super::{Database, USER, read_error, select};
@@ -397,7 +399,21 @@ pub(crate) struct Numbers {
     session: Mutex<OfSession>,
     /// Whether the transaction may only read.
     is_read_only: AtomicBool,
+    settings: Mutex<Shown>,
+    /// What the server calls the connection.
+    client: OnceLock<i32>,
 }
+
+/// The settings of a connection as they are now.
+#[derive(std::default::Default)]
+struct Shown {
+    settings: Settings,
+    /// What the statement has changed with `set_config`.
+    changes: Vec<SettingChange>,
+}
+
+/// A setting, its new value, and whether that is only for the transaction.
+pub(crate) type SettingChange = (String, Option<String>, bool);
 
 #[derive(std::default::Default)]
 struct OfSession {
@@ -426,6 +442,21 @@ impl std::fmt::Debug for Numbers {
     }
 }
 
+/// Waits this many seconds, or until the statement is ended.
+fn sleep(seconds: f64) -> Result<(), SqlError> {
+    /// How often to look whether that is so.
+    const STEP: Duration = Duration::from_millis(10);
+    let started = Instant::now();
+    loop {
+        interrupt::check()?;
+        let left = seconds - started.elapsed().as_secs_f64();
+        if left.is_nan() || left <= 0.0 {
+            return Ok(());
+        }
+        std::thread::sleep(STEP.min(Duration::from_secs_f64(left.min(1.0))));
+    }
+}
+
 impl Numbers {
     pub fn new(db: Arc<Database>) -> Self {
         Self {
@@ -433,7 +464,50 @@ impl Numbers {
             db,
             session: Mutex::default(),
             is_read_only: AtomicBool::new(false),
+            settings: Mutex::default(),
+            client: OnceLock::new(),
         }
+    }
+
+    /// A statement begins, and these are the settings.
+    pub fn show_settings(&self, settings: Settings) {
+        let mut shown = lock(&self.settings);
+        shown.settings = settings;
+        shown.changes.clear();
+    }
+
+    /// What the statement has changed with `set_config`.
+    pub fn take_changed_settings(&self) -> Vec<SettingChange> {
+        std::mem::take(&mut lock(&self.settings).changes)
+    }
+
+    fn call_setting(&self, args: &[Value]) -> Result<Value, SqlError> {
+        let [Value::Text(name), rest @ ..] = args else {
+            return Err(SqlError::new("22004", "SET requires parameter name"));
+        };
+        let name = name.to_lowercase();
+        let mut shown = lock(&self.settings);
+        if let [value, is_local] = rest {
+            let value = match value {
+                Value::Text(value) => checked(&name, value)?,
+                _ => checked(&name, "default")?,
+            };
+            shown.settings.set(&name, value.as_deref())?;
+            let is_local = *is_local == Value::Bool(true);
+            shown.changes.push((name.clone(), value, is_local));
+        }
+        match shown.settings.get(&name) {
+            Some(value) => Ok(Value::Text(value.into())),
+            // It was one of the client's own, or it may be missing.
+            None if rest.len() == 2 => Ok(Value::Text(String::new())),
+            None if rest == [Value::Bool(true)] => Ok(Value::Null),
+            None => Err(no_setting(&name)),
+        }
+    }
+
+    /// The server has given the connection this number.
+    pub fn set_client(&self, number: i32) {
+        let _ = self.client.set(number);
     }
 
     /// Whoever has connected. This can only be said once.
@@ -484,13 +558,34 @@ impl Numbers {
         }
     }
 
-    /// Runs a function such as `nextval`. None of the arguments is null.
+    /// Runs a function such as `nextval`. Only `set_config` can have a null as an argument.
     pub fn call(
         &self,
         function: CatalogFunction,
         catalog: &Catalog,
         args: &[Value],
     ) -> Result<Value, SqlError> {
+        match (function, args) {
+            (CatalogFunction::Setting | CatalogFunction::SetSetting, _) => {
+                return self.call_setting(args);
+            }
+            (CatalogFunction::ClientNumber, _) => {
+                let number = self.client.get().copied();
+                return Ok(Value::Int(number.unwrap_or(0).into()));
+            }
+            (CatalogFunction::Sleep, [Value::Double(seconds)]) => {
+                sleep(seconds.0)?;
+                return Ok(Value::Text(String::new()));
+            }
+            (CatalogFunction::Cancel | CatalogFunction::Terminate, [Value::Int(number), ..]) => {
+                let reason = match function {
+                    CatalogFunction::Cancel => Reason::Canceled,
+                    _ => Reason::Terminated,
+                };
+                return Ok(Value::Bool(self.db.clients.interrupt(*number, reason)));
+            }
+            _ => {}
+        }
         let [oid, args @ ..] = args else {
             let last = lock(&self.session).last;
             let message = "lastval is not yet defined in this session";

@@ -7,6 +7,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Deref;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bigdecimal::BigDecimal;
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,7 @@ use super::catalog::{Relation, Table, TableIndex, place_of};
 use super::change::OwnRows;
 use super::error::{SqlError, code};
 use super::expr::{Columns, CompareOp, Expr, Row, add, check_text_len, divide};
+use super::interrupt::{self, Interrupt};
 use super::memory::{Meter, Reserved, size_of_values};
 use super::plan::{GroupPlan, Order, Select, SortKey};
 use super::system::{CatalogFunction, Known, System};
@@ -202,7 +204,8 @@ async fn run_quickly(
             Err(_) if scans.len() > 1 => return Ok(Quick::NotTried),
             Err(_) => {
                 let (shard, scan) = scans.remove(0);
-                let part = db.ledger.ask(shard, scan).await.map_err(read_error)?;
+                let part = interrupt::or_interrupted(db.ledger.ask(shard, scan)).await?;
+                let part = part.map_err(read_error)?;
                 part.map(|part| vec![part])
             }
         };
@@ -308,6 +311,7 @@ pub(super) fn next_rows(
         direction: Some(Direction::Ascending),
         hidden: HashSet::new(),
         is_whole: false,
+        interrupt: Interrupt::current(),
     };
     let parts = db.ledger.ask_each(vec![(shard, Arc::new(scan))]);
     let mut rows = Vec::new();
@@ -705,7 +709,10 @@ pub(super) fn fetch(
     for (_, scan) in &mut scans {
         Arc::make_mut(scan).at = read_at;
     }
-    let parts = db.ledger.ask_each(scans).map_err(read_error)?;
+    let check = || interrupt::check().is_ok();
+    let parts = db.ledger.ask_each_while(scans, check);
+    interrupt::check()?;
+    let parts = parts.map_err(read_error)?;
     let parts = parts.into_iter().collect::<Result<Vec<_>, _>>()?;
     learn_of_indexes(db, table, &parts);
     Ok(std::iter::once(places.own_part).chain(parts).collect())
@@ -896,6 +903,7 @@ impl Places {
         is_whole: bool,
     ) -> Vec<(ShardId, Arc<Scan>)> {
         let direction = self.direction;
+        let interrupt = Interrupt::current();
         let scans = std::mem::take(&mut self.shards).into_iter();
         let scans = scans.map(|(shard, accesses)| {
             let scan = Scan {
@@ -908,6 +916,7 @@ impl Places {
                 direction,
                 hidden: self.hidden.remove(&shard).unwrap_or_default(),
                 is_whole,
+                interrupt: interrupt.clone(),
             };
             (shard, Arc::new(scan))
         });
@@ -976,7 +985,7 @@ impl Select {
     fn must_run_here(&self, db: &Database) -> bool {
         let is_for_here = |e: &Expr| match db.has_other_nodes {
             true => e.looks_up(),
-            false => e.uses_numbers(),
+            false => e.uses_session(),
         };
         self.of_rows().into_iter().any(is_for_here) || self.of_result().any(is_for_here)
     }
