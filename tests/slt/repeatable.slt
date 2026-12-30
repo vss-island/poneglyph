@@ -468,9 +468,9 @@ statement ok
 RESET default_transaction_isolation
 
 query ?
-SELECT coalesce(typname[2147483647], '') = '' FROM pg_type WHERE typname = 'int4'
+SELECT typname[2147483647] IS NULL, typname[64] IS NULL, typname[-1] IS NULL, typname[63] IS NULL, typname[0] FROM pg_type WHERE typname = 'int4'
 ----
-t
+t t t f i
 
 # Two of these in one statement.
 statement ok

@@ -58,6 +58,7 @@ As in Postgres:
 - Views of system tables, such as `pg_class`
 - The columns of a view have no lengths and digits in `information_schema.columns` and `\d`: one of type `varchar(5)` is shown as `text`.
 - `pg_get_viewdef` shows the query as it was written, where Postgres shows `*` as single columns. If a table or column has a new name since
-  then, that is in it, with the old one as an alias.
+  then, that is in it, with the old one as an alias. This can't be loaded again if a subquery calls something else by the name of that
+  table, and means the table itself with `public.t.a`.
 
 All views in a statement can have 100 queries together, also those within other views.

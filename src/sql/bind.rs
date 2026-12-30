@@ -1006,11 +1006,17 @@ impl<'a> Binder<'a> {
                     if !self.scope.is_system_name(&array) {
                         return Err(no_subscripts(array.ty));
                     }
-                    // Names in the system tables of Postgres are arrays of letters that begin with 0.
+                    // Names in the system tables of Postgres are arrays of 64 letters that begin with 0.
                     let index = self.bind(index)?;
                     let index = plus(self.convert(index, Type::Int4, true)?, 1, Type::Int8);
-                    let args = vec![array.expr, index, Expr::Const(Value::Int(1))];
-                    let letter = Expr::Call(Function::Pure(Pure::Substring), args);
+                    let [first, last] = [1, 64].map(|n| Expr::Const(Value::Int(n)));
+                    let is_there =
+                        Expr::Between(index.clone().into(), first.clone().into(), last.into());
+                    let letter = Expr::Call(
+                        Function::Pure(Pure::Substring),
+                        vec![array.expr, index, first],
+                    );
+                    let letter = Expr::Case(vec![(is_there, letter)], null().expr.into());
                     return Ok(Typed::new(letter, Type::Letter));
                 };
                 let index = self.bind(index)?;
