@@ -123,6 +123,18 @@ def with_psycopg():
                     check([row[0] for row in cursor], list(range(1, 101)))
                     cursor.scroll(-51)
                     check(cursor.fetchone(), (51, decimal.Decimal("25.5")))
+        with connection.transaction():
+            # A message of the protocol can close a cursor too, and only that one.
+            for name in "ab":
+                connection.execute(f"DECLARE {name} CURSOR FOR SELECT 1")
+            connection.pgconn.close_portal(b"a")
+            check([row[0] for row in connection.execute("FETCH b")], [1])
+            try:
+                with connection.transaction():
+                    connection.execute("FETCH a")
+                raise AssertionError("the cursor is still open")
+            except psycopg.errors.InvalidCursorName:
+                pass
         # psycopg prepares the FETCH by itself, and the next cursor with this name has other columns.
         for query, row in (("SELECT 1 AS a", (1,)), ("SELECT 'x' AS b, 2.5 AS c", ("x", decimal.Decimal("2.5")))):
             for binary in (False, True):

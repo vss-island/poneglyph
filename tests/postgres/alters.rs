@@ -280,14 +280,19 @@ async fn altered_tables_are_like_those_of_postgres() {
                 let other = on_postgres(&sql).await;
                 // A statement with several mistakes can fail for any of them. And a default that doesn't fit is
                 // refused at once, but Postgres takes it if there are no rows.
+                let has = |part| sql.contains(part);
+                let has_several = sql.starts_with("ALTER TABLE")
+                    && (has(", ADD ") || has(", ALTER ") || has(", DROP "));
                 let is_mistake = |code: &String| {
                     let is = |class| code.starts_with(class);
                     is("0A") || is("22") || is("42") || is("23")
                 };
+                // Postgres drops columns before it makes the other changes.
+                let is_needed = |code: &String| has_several && code == "2BP01";
                 let is_early = is_change && sql.contains("DEFAULT");
                 let is_excused = match (&mine, &other) {
                     (Err(code), _) if code == "0A000" => true,
-                    (Err(a), Err(b)) => is_mistake(a) && is_mistake(b),
+                    (Err(a), Err(b)) => is_mistake(a) && (is_mistake(b) || is_needed(b)),
                     // A new column can't break its CHECK in a table without rows, but Poneglyph doesn't look.
                     (Err(code), Ok(_)) if code == "23514" => is_change && sql.contains("CHECK"),
                     // Poneglyph can look at a foreign key again that isn't valid yet.

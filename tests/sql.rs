@@ -708,6 +708,30 @@ async fn a_table_with_rows_can_not_take_the_number_of_another_one() {
         "2"
     );
 
+    // The other index can also be one of the same table, and a prepared statement can be older than it.
+    run(&a, "BEGIN; CREATE INDEX a_m ON old (n, id)").await;
+    let mine = a.prepare("SELECT id FROM old WHERE n = 2").await.unwrap();
+    run(&b, "DROP INDEX a_n; CREATE INDEX b_m ON old (id, n)").await;
+    for _ in 0..50 {
+        let rows = a.query(&mine, &[]).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    run(&a, "ROLLBACK").await;
+    assert_eq!(a.query(&mine, &[]).await.unwrap().len(), 1);
+
+    // Somebody else can give a table more columns while a transaction with a new one still has the old definition.
+    run(&a, "BEGIN; CREATE TABLE unrelated (x int)").await;
+    run(
+        &b,
+        "ALTER TABLE old ADD COLUMN more int; CREATE INDEX b_more ON old (more)",
+    )
+    .await;
+    let rows = a.query("SELECT id FROM old WHERE n = 2", &[]).await;
+    assert_eq!(rows.unwrap().len(), 1);
+    run(&a, "ROLLBACK").await;
+    run(&b, "ALTER TABLE old DROP COLUMN more").await;
+
     // Somebody else's table can have the same name and the same number.
     run(
         &a,

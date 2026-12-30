@@ -1,10 +1,17 @@
-//! A SELECT of the row with a complete primary key. That is what most small statements ask for, and nothing of what other
-//! queries need has to be worked out for it. UPDATE and DELETE find their row in the same way.
+//! A SELECT of the row with a complete primary key, or of a few rows with a value in an index. That is what most small
+//! statements ask for, and nothing of what other queries need has to be worked out for it. UPDATE and DELETE find their
+//! rows in the same way.
 
 use super::*;
 
 /// The most bytes of a result. A larger one is left to the general way, which has limits for that.
 const MAX_BYTES: usize = 64 << 10;
+
+/// The most entries of an index to read. If there are more, the general way begins again, so it must not be much.
+const MAX_ENTRIES: usize = 100;
+
+/// How long that can take, in case the rows aren't in memory.
+const MAX_TIME: Duration = Duration::from_millis(1);
 
 /// Whether it is about nothing but the row, and quickly computed.
 fn is_simple(e: &Expr) -> bool {
@@ -13,13 +20,18 @@ fn is_simple(e: &Expr) -> bool {
     !e.looks_up() && !e.can_take_long() && !e.has(is_other)
 }
 
-/// The row that a query is about.
+/// What a query asks for, apart from which rows it reads.
 struct Wanted {
-    key: RowKey,
+    /// The columns that have to have a value, as a row in which the others are null.
+    values: Vec<Value>,
     /// Whether the filter says more than that.
     has_more: bool,
     /// Whether the output is columns of the table, each only once.
     is_plain: bool,
+    /// The most rows.
+    limit: Option<usize>,
+    /// Whether the rows have to be compared with each other.
+    is_distinct: bool,
 }
 
 /// `None` if it is another kind of query.
@@ -34,7 +46,7 @@ fn wanted(select: &Select, table: &Table, params: &[Value]) -> Option<Wanted> {
         output,
         columns: _,
         order,
-        distinct_on: _,
+        distinct_on,
         limit,
         offset: None,
         subqueries,
@@ -42,22 +54,24 @@ fn wanted(select: &Select, table: &Table, params: &[Value]) -> Option<Wanted> {
     else {
         return None;
     };
-    let allows_a_row = match limit {
-        None => true,
-        Some(Expr::Const(Value::Int(n))) => *n > 0,
-        Some(Expr::Param(number)) => matches!(params[*number], Value::Int(n) if n > 0),
-        Some(_) => false,
+    let limit = match limit {
+        None => None,
+        Some(Expr::Const(Value::Int(n))) => Some(*n),
+        Some(Expr::Param(number)) => match params[*number] {
+            Value::Int(n) => Some(n),
+            _ => return None,
+        },
+        Some(_) => return None,
     };
-    if !allows_a_row || !with.is_empty() || !subqueries.is_empty() {
+    if limit.is_some_and(|n| n <= 0) || !with.is_empty() || !subqueries.is_empty() {
         return None;
     }
-    // There is only one row to sort, but a value that can't be computed has to be noticed.
+    // A value that can't be computed has to be noticed, even if there is only one row to sort.
     let is_plain = |by: &SortKey| matches!(by, SortKey::Output(_) | SortKey::Expr(Expr::Column(_)));
     if !order.iter().all(|o| is_plain(&o.by)) {
         return None;
     }
-    let mut row = vec![Value::Null; table.columns.len()];
-    let mut missing = table.key.len();
+    let mut values = vec![Value::Null; table.columns.len()];
     let mut has_more = false;
     let mut rest = vec![filter];
     while let Some(condition) = rest.pop() {
@@ -65,17 +79,11 @@ fn wanted(select: &Select, table: &Table, params: &[Value]) -> Option<Wanted> {
             rest.extend([&**a, b]);
             continue;
         }
-        match key_part(condition, table, params) {
-            Some((column, value)) if row[column].is_null() => {
-                row[column] = value.clone();
-                missing -= 1;
-            }
+        match known_value(condition, table, params) {
+            Some((column, value)) if values[column].is_null() => values[column] = value.clone(),
             _ if is_simple(condition) => has_more = true,
             _ => return None,
         }
-    }
-    if missing > 0 {
-        return None;
     }
     let mut is_there = vec![false; table.columns.len()];
     // The one after the columns is the posting time.
@@ -86,14 +94,16 @@ fn wanted(select: &Select, table: &Table, params: &[Value]) -> Option<Wanted> {
         _ => false,
     });
     (is_plain || output.iter().all(is_simple)).then(|| Wanted {
-        key: table.row_key(&row),
+        values,
         has_more,
         is_plain,
+        limit: limit.map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
+        is_distinct: *distinct_on > 0,
     })
 }
 
-/// The column of the key and its value, if a condition only says that they are equal.
-fn key_part<'a>(
+/// The column and its value, if a condition only says that they are equal.
+fn known_value<'a>(
     condition: &'a Expr,
     table: &Table,
     params: &'a [Value],
@@ -112,10 +122,12 @@ fn key_part<'a>(
     };
     // Values of other types can be equal without being the same.
     let is_exact = Value::is_whole_in_keys(table.columns.get(column)?.ty);
-    (is_exact && table.key.contains(&column) && !value.is_null()).then_some((column, value))
+    let is_useful =
+        || table.key.contains(&column) || table.indexes.iter().any(|i| i.columns.contains(&column));
+    (is_exact && !value.is_null() && is_useful()).then_some((column, value))
 }
 
-/// Does the same as [`run`] for such a query, if the shard of the row can be looked at now. Otherwise it returns nothing,
+/// Does the same as [`run`] for such a query, if the shards of the rows can be looked at now. Otherwise it returns nothing,
 /// and somebody else has to find out what is in the way. That includes mistakes, such as a division by zero.
 pub(super) fn look(
     db: &Database,
@@ -127,24 +139,44 @@ pub(super) fn look(
     let [Relation::Table(table)] = &select.tables[..] else {
         return None;
     };
-    let wanted = wanted(select, table, params)?;
-    let key = wanted.key;
     // This looks at what is there now.
-    if own.as_of.is_some() {
+    if table.is_new || own.as_of.is_some() {
         return None;
     }
-    if table.is_new || own.has_altered(table) || own.get(&key).is_some() {
+    let wanted = wanted(select, table, params)?;
+    if own.has_altered(table) {
+        return None;
+    }
+    let is_known = |i: &usize| !wanted.values[*i].is_null();
+    if table.key.iter().all(is_known) {
+        return look_by_key(db, select, table, &wanted, (params, now), own);
+    }
+    let newest = with_newest_indexes(&db.catalog(), table)?;
+    // With another definition, its columns aren't those that the query was planned for. A transaction that has made a table
+    // keeps the others as they were, so that isn't rare.
+    if newest.version != table.version {
+        return None;
+    }
+    look_by_index(db, select, &newest, &wanted, (params, now), own)
+}
+
+fn look_by_key(
+    db: &Database,
+    select: &Select,
+    table: &Table,
+    wanted: &Wanted,
+    (params, now): (&[Value], &Value),
+    own: &OwnRows,
+) -> Option<Vec<Vec<Value>>> {
+    let key = table.row_key(&wanted.values);
+    if own.get(&key).is_some() {
         return None;
     }
     let shard = db.ledger.shard_count().shard_of(key.place);
     let scope = Scope::Row(key.clone());
     let read = |state: &State, confirmed: Option<Time>| {
-        let is_known = !state.is_dropped(table.number)
-            && state.version(table.number) <= table.version
-            // The node may have to learn of an index.
-            && !state.has_other_indexes(table.number, &table.indexes);
         let at = confirmed.unwrap_or_else(|| state.latest_time(Some(&key)));
-        if !is_known || !state.has_rows_at(at) {
+        if !is_current(state, table, at) {
             return None;
         }
         state.row_at(&key, at).ok()
@@ -153,50 +185,308 @@ pub(super) fn look(
     let Some(found) = found else {
         return Some(Vec::new());
     };
-    let filled = |e: &Expr| {
-        let mut e = e.clone();
-        e.fill(params, now);
-        e
-    };
-    let filter = wanted.has_more.then(|| select.filter.as_ref().map(filled));
-    let filter = filter.flatten();
-    let computed: Vec<_> = match wanted.is_plain {
-        true => Vec::new(),
-        false => select.output.iter().map(filled).collect(),
-    };
+    let mut output = Output::new(select, table, wanted, &table.key, (params, now));
+    let row = output.of_stored(&found.value, found.posted_at)?;
+    Some(row.into_iter().collect())
+}
 
-    let mut reads = vec![false; table.columns.len()];
-    let exprs = select.output.iter().chain(&filter);
-    for column in exprs.flat_map(Expr::columns) {
-        // The one after them is the posting time.
-        if let Some(read) = reads.get_mut(column) {
-            *read = true;
+/// Whether a shard knows a table and its indexes as this node does, and still has its rows of this time.
+fn is_current(state: &State, table: &Table, at: Time) -> bool {
+    !state.is_dropped(table.number)
+        && state.version(table.number) <= table.version
+        // The node may have to learn of an index.
+        && !state.has_other_indexes(table.number, &table.indexes)
+        && state.has_rows_at(at)
+}
+
+/// Makes the rows of the result.
+struct Output<'a> {
+    select: &'a Select,
+    table: &'a Table,
+    /// `None` if all rows that are read fit.
+    filter: Option<Expr>,
+    /// `None` if the output is only columns.
+    computed: Option<Vec<Expr>>,
+    /// Which columns are needed.
+    reads: Vec<bool>,
+    /// How many more bytes there may be.
+    left: usize,
+}
+
+impl<'a> Output<'a> {
+    /// The rows will have the values that are known of the columns in `found_by`.
+    fn new(
+        select: &'a Select,
+        table: &'a Table,
+        wanted: &Wanted,
+        found_by: &[usize],
+        (params, now): (&[Value], &Value),
+    ) -> Self {
+        let filled = |e: &Expr| {
+            let mut e = e.clone();
+            e.fill(params, now);
+            e
+        };
+        let mut known = wanted.values.iter().enumerate();
+        let has_more =
+            wanted.has_more || known.any(|(i, value)| !value.is_null() && !found_by.contains(&i));
+        let filter = has_more.then(|| select.filter.as_ref().map(filled));
+        let filter = filter.flatten();
+        let computed = (!wanted.is_plain).then(|| select.output.iter().map(filled).collect());
+        let mut reads = vec![false; table.columns.len()];
+        let exprs = select.output.iter().chain(&filter);
+        for column in exprs.flat_map(Expr::columns) {
+            // The one after them is the posting time.
+            if let Some(read) = reads.get_mut(column) {
+                *read = true;
+            }
+        }
+        Self {
+            select,
+            table,
+            filter,
+            computed,
+            reads,
+            left: MAX_BYTES,
         }
     }
-    let mut row = vec![Value::Null; table.columns.len()];
-    table.decode_columns(&found.value, &reads, &mut row)?;
-    let value = |index: usize| match row.get(index) {
-        Some(value) => value.clone(),
-        None => Value::Int(found.posted_at.get() as i64),
-    };
-    if let Some(filter) = filter
-        && !filter.holds(&value).ok()?
-    {
-        return Some(Vec::new());
+
+    /// The row of the result for one of the table, or `Some(None)` if it doesn't fit the filter.
+    fn of_stored(&mut self, stored: &[u8], posted_at: Time) -> Option<Option<Vec<Value>>> {
+        let mut row = vec![Value::Null; self.table.columns.len()];
+        self.table.decode_columns(stored, &self.reads, &mut row)?;
+        self.of_row(&mut row, posted_at)
     }
-    if wanted.is_plain {
-        let column = |e: &Expr| match e {
-            Expr::Column(column) => std::mem::replace(&mut row[*column], Value::Null),
-            _ => unreachable!("it was one before"),
+
+    /// Counts a row of columns, if there can be many. Computed ones are counted before, because they can be larger than what
+    /// they are made of.
+    fn count(&mut self, row: &[Value]) -> Option<()> {
+        if self.computed.is_none() {
+            let bytes = row.iter().map(length).sum();
+            self.left = self.left.checked_sub(bytes)?;
+        }
+        Some(())
+    }
+
+    /// Takes what it needs out of the row.
+    fn of_row(&mut self, row: &mut [Value], posted_at: Time) -> Option<Option<Vec<Value>>> {
+        let value = |index: usize| match row.get(index) {
+            Some(value) => value.clone(),
+            None => Value::Int(posted_at.get() as i64),
         };
-        return Some(vec![select.output.iter().map(column).collect()]);
+        if let Some(filter) = &self.filter
+            && !filter.holds(&value).ok()?
+        {
+            return Some(None);
+        }
+        let Some(computed) = &self.computed else {
+            let column = |e: &Expr| match e {
+                Expr::Column(column) => std::mem::replace(&mut row[*column], Value::Null),
+                _ => unreachable!("it was one before"),
+            };
+            return Some(Some(self.select.output.iter().map(column).collect()));
+        };
+        let mut output = Vec::with_capacity(computed.len());
+        for e in computed {
+            let value = e.eval(&value).ok()?;
+            self.left = self.left.checked_sub(length(&value))?;
+            output.push(value);
+        }
+        Some(Some(output))
     }
-    let mut left = MAX_BYTES;
-    let mut output = Vec::with_capacity(computed.len());
-    for e in computed {
-        let value = e.eval(&value).ok()?;
-        left = left.checked_sub(length(&value))?;
-        output.push(value);
+}
+
+/// The entries of an index that begin with the known values.
+struct Place<'a> {
+    index: &'a TableIndex,
+    /// How many of its columns are known.
+    known: usize,
+    /// `None` if the rows can come in any order.
+    direction: Option<Direction>,
+}
+
+impl<'a> Place<'a> {
+    fn choose(select: &Select, table: &'a Table, wanted: &Wanted) -> Option<Self> {
+        let is_known = |i: &&usize| !wanted.values[**i].is_null();
+        let known = |index: &TableIndex| index.columns.iter().take_while(is_known).count();
+        let known = table.indexes.iter().map(|index| (index, known(index)));
+        // If more is known, there is less to read.
+        let mut best: Option<Self> = None;
+        for (index, known) in known.filter(|(_, known)| *known > 0) {
+            if best.as_ref().is_some_and(|best| best.known >= known) {
+                continue;
+            }
+            let direction = match &select.order[..] {
+                [] => None,
+                _ => match direction(select, table, wanted, (index, known)) {
+                    None => continue,
+                    direction => direction,
+                },
+            };
+            best = Some(Self {
+                index,
+                known,
+                direction,
+            });
+        }
+        // The rest of the filter may say where to go on in the index, which the general way can use.
+        best.filter(|best| best.known == best.index.columns.len() || !wanted.has_more)
     }
-    Some(vec![output])
+
+    /// The entries, and the shard if there is only one that can have them.
+    fn find(
+        &self,
+        table: &Table,
+        wanted: &Wanted,
+    ) -> Option<(Vec<u8>, RowRange, Option<RowPlace>)> {
+        let mut prefix = Vec::new();
+        for column in &self.index.columns[..self.known] {
+            put_value(Some(&wanted.values[*column]), &mut prefix);
+        }
+        let range = shortened(RowRange {
+            start: prefix.clone(),
+            end: after_all(prefix.clone()),
+        });
+        let placed_by = table.placed_by.as_ref();
+        let is_placed =
+            placed_by.is_some_and(|all| all.iter().all(|i| !wanted.values[*i].is_null()));
+        let values = placed_by.into_iter().flatten().map(|i| &wanted.values[*i]);
+        let place = is_placed.then(|| place_of(values));
+        Some((prefix, range, place))
+    }
+}
+
+/// In which direction to read an index of which this many columns are known, so that the rows come in the order of the
+/// result.
+fn direction(
+    select: &Select,
+    table: &Table,
+    wanted: &Wanted,
+    (index, known): (&TableIndex, usize),
+) -> Option<Direction> {
+    let of_key = table.placed_by.is_some().then_some(&table.key);
+    let rest = index.columns[known..].iter();
+    let mut rest = rest.chain(of_key.into_iter().flatten());
+    let mut passed = Vec::new();
+    let mut direction = None;
+    for order in &select.order {
+        let by = match &order.by {
+            SortKey::Expr(e) => e,
+            SortKey::Output(index) => &select.output[*index],
+        };
+        let Expr::Column(column) = by else {
+            return None;
+        };
+        let known = wanted.values.get(*column)?;
+        if !known.is_null() || passed.contains(column) {
+            continue;
+        }
+        let is_new = |i: &&usize| wanted.values[**i].is_null() && !passed.contains(*i);
+        let Some(next) = rest.find(is_new) else {
+            // No two rows have the same key, so nothing after it matters.
+            of_key?;
+            break;
+        };
+        let this = match order.descending {
+            true => Direction::Descending,
+            false => Direction::Ascending,
+        };
+        // Null is the last in an index, and the primary key has none.
+        let has_nulls_there =
+            table.columns[*column].never_null() || order.nulls_first == order.descending;
+        if next != column || *direction.get_or_insert(this) != this || !has_nulls_there {
+            return None;
+        }
+        passed.push(*column);
+    }
+    Some(direction.unwrap_or(Direction::Ascending))
+}
+
+/// All shards can have rows with a value in an index. They are looked at in the same moment.
+fn look_by_index(
+    db: &Database,
+    select: &Select,
+    table: &Table,
+    wanted: &Wanted,
+    (params, now): (&[Value], &Value),
+    own: &OwnRows,
+) -> Option<Vec<Vec<Value>>> {
+    if own.len() > 0 || wanted.is_distinct {
+        return None;
+    }
+    let place = Place::choose(select, table, wanted)?;
+    let (prefix, range, only) = place.find(table, wanted)?;
+    let count = db.ledger.shard_count();
+    let shards: Vec<_> = match only {
+        Some(place) => vec![(count.shard_of(place), Scope::All)],
+        None => count.shards().map(|shard| (shard, Scope::All)).collect(),
+    };
+    let number = place.index.number;
+    let found_by = &place.index.columns[..place.known];
+    let mut output = Output::new(select, table, wanted, found_by, (params, now));
+    let mut covering = Covering::new(table, select, number);
+    let limit = wanted.limit.unwrap_or(usize::MAX);
+    let order = place.direction.unwrap_or(Direction::Ascending);
+    let pace = Pace::strict_time(MAX_TIME);
+    let read = |states: &[(&State, Option<Time>)]| {
+        let mut left = MAX_ENTRIES;
+        // Each with the end of its entry, if they have to be sorted.
+        let mut rows: Vec<(Vec<u8>, Vec<Value>)> = Vec::new();
+        for (state, confirmed) in states {
+            let at = confirmed.unwrap_or_else(|| state.latest_time(None));
+            // Old rows are found in another way.
+            let is_now = at == Time::MAX && state.usable(number, at) == Usable::Yes;
+            if !is_now || !is_current(state, table, at) {
+                return None;
+            }
+            let mut of_shard = 0;
+            let mut entries = state.entries_now(number, &range, order).ok()?;
+            while let Some(found) = entries.next().ok()? {
+                if left == 0 || pace.is_over() || found.is_cut {
+                    return None;
+                }
+                left -= 1;
+                let row = match &mut covering {
+                    Some(covering) => {
+                        covering.read(found.entry)?;
+                        output.of_row(&mut covering.row, Time::ZERO)?
+                    }
+                    None => {
+                        let row = state.row_with_key(table.number, found.row_key, at).ok()??;
+                        output.of_stored(&row.value, row.posted_at)?
+                    }
+                };
+                let Some(row) = row else {
+                    continue;
+                };
+                output.count(&row)?;
+                let end = match place.direction {
+                    Some(_) if states.len() > 1 => found.entry.get(prefix.len()..)?.to_vec(),
+                    _ => Vec::new(),
+                };
+                rows.push((end, row));
+                of_shard += 1;
+                let is_enough = match place.direction {
+                    Some(_) => of_shard >= limit,
+                    None => rows.len() >= limit,
+                };
+                if is_enough {
+                    break;
+                }
+            }
+            if place.direction.is_none() && rows.len() >= limit {
+                break;
+            }
+        }
+        Some(rows)
+    };
+    let mut rows = db.ledger.look_at_all(&shards, read).ok()??;
+    if place.direction.is_some() && shards.len() > 1 {
+        rows.sort_unstable_by(|(a, _), (b, _)| match order {
+            Direction::Ascending => a.cmp(b),
+            Direction::Descending => b.cmp(a),
+        });
+        rows.truncate(limit);
+    }
+    Some(rows.into_iter().map(|(_, row)| row).collect())
 }

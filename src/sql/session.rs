@@ -1572,7 +1572,12 @@ impl Session {
         }
         for unique in uniques {
             let catalog = open.own.catalog(&self.db);
-            let name = unique.name(&table, |name| catalog.has(name))?;
+            // A given name is known to be different from those of the other constraints.
+            let is_used = |name: &str| {
+                table.checks.iter().any(|check| check.name == name)
+                    || table.references.iter().any(|r| r.name == name)
+            };
+            let name = unique.name(&table, |name| catalog.has(name) || is_used(name))?;
             let index = NewIndex {
                 table: table.name.clone(),
                 columns: unique.columns.clone(),

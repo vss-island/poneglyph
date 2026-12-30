@@ -71,7 +71,7 @@ mod sign_in;
 ///
 /// The fewer share a thread, the faster small statements are, because the system can keep a client on this machine and
 /// its thread on the same CPU. But if there are many, threads that share clients get by with fewer switches.
-const OWN_THREADS: usize = 3;
+const OWN_THREADS: usize = 7;
 
 /// Answers Postgres clients until the process ends. Returns only if it can't start.
 ///
@@ -100,9 +100,11 @@ pub fn serve_with(
     let access = Arc::new(Access::new(options, &database));
     listener.set_nonblocking(true)?;
     let cpus = available_parallelism()?.get();
-    let threads = (0..cpus * (1 + OWN_THREADS))
+    let shared = (0..cpus)
         .map(|_| Thread::start())
         .collect::<io::Result<Vec<_>>>()?;
+    // Each has some open files, so they only start once there are enough clients.
+    let mut own: Vec<Thread> = Vec::new();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -121,8 +123,12 @@ pub fn serve_with(
                     continue;
                 }
             };
-            let (shared, own) = threads.split_at(cpus);
-            let free = own.iter().find(|t| t.connections() == 0);
+            let is_free = |t: &Thread| t.connections() == 0;
+            if own.len() < cpus * OWN_THREADS && !own.iter().any(is_free) {
+                // If that fails, the client can still share one.
+                own.extend(Thread::start());
+            }
+            let free = own.iter().find(|t| is_free(t));
             let least_busy = free.or(shared.iter().min_by_key(|t| t.connections()));
             least_busy.expect("there is a CPU").serve(
                 socket,
@@ -734,7 +740,7 @@ impl ExtendedQueryHandler for Connection {
             }
             _ => {}
         }
-        let done = PgWireBackendMessage::CloseComplete(CloseComplete);
+        let done = PgWireBackendMessage::CloseComplete(CloseComplete::new());
         Ok(client.feed(done).await?)
     }
 

@@ -153,17 +153,17 @@ pub(crate) struct Running {
 }
 
 /// The columns that the entries of an index have.
-struct Covering {
+pub(super) struct Covering {
     /// Those of the index, and then those of the primary key.
     columns: Vec<(usize, Type)>,
     of_index: usize,
     /// The values of the last entry. All other columns are null.
-    row: Vec<Value>,
+    pub(super) row: Vec<Value>,
 }
 
 impl Covering {
     /// Returns nothing if the rows have to be read.
-    fn new(table: &Table, select: &Select, index: TableNumber) -> Option<Self> {
+    pub(super) fn new(table: &Table, select: &Select, index: TableNumber) -> Option<Self> {
         let index = table.indexes.iter().find(|i| i.number == index)?;
         // Otherwise the values of the primary key are in another form.
         table.placed_by.as_ref()?;
@@ -181,7 +181,7 @@ impl Covering {
         is_enough.then_some(covering)
     }
 
-    fn read(&mut self, mut entry: &[u8]) -> Option<&[Value]> {
+    pub(super) fn read(&mut self, mut entry: &[u8]) -> Option<&[Value]> {
         for (place, (column, ty)) in self.columns.iter().enumerate() {
             self.row[*column] = match place < self.of_index {
                 true => take_value(&mut entry, *ty)?,

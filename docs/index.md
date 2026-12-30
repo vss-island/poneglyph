@@ -67,8 +67,8 @@ details, and says what is still missing.
   accounts, it makes 3 to 8 times as many with 32 clients or more. If clients send each statement of a payment on its own, both are
   about as fast, but with 8 to 16 clients Postgres is 1.2 to 1.7 times as fast. For batches of 100 payments, it is 1.6 to 1.8 times
   as fast with up to 32 clients.
-- **You read much more than you write.** Postgres finds rows by an index about 1.4 times as fast with one client, and up to three times
-  with 32. By the primary key it is up to 25% faster with few clients, and almost twice as fast with 32. A
+- **You read much more than you write.** Postgres finds rows by an index about 1.2 times as fast with one client, and 1.6 to 2.5 times
+  with 4 to 32. By the primary key it is 5% to 35% faster. A
   query that reads a whole table takes about as long in both if it is alone, but Poneglyph needs all CPUs for that.
 
   [All numbers](benchmarks.md) are from one machine with 4 CPUs, and repeated runs differed by up to about 30%. You can measure the payments on yours with `cargo bench`.
