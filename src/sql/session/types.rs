@@ -80,7 +80,8 @@ impl Open {
             }
             TypeChange::RenameLabel { from, to } => old.with_name(from, to)?,
         };
-        let entry = (enums::entry_name(&new.name), new.encode());
+        let definition = made.comments.encode(new.encode());
+        let entry = (enums::entry_name(&new.name), definition);
         let new = new.share();
         let mut pending = Pending::default();
         pending.redefined.insert(made.entry.0, entry);

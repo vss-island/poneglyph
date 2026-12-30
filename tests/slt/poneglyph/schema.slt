@@ -97,9 +97,6 @@ SELECT count(*) FROM u
 3
 
 statement error (0A000)
-CREATE TABLE v (a integer PRIMARY KEY, b integer DEFAULT nextval('u_seq'))
-
-statement error (0A000)
 CREATE TABLE v (a integer PRIMARY KEY, b text DEFAULT (SELECT 'x'))
 
 query ?
@@ -184,9 +181,6 @@ statement error (0A000)
 ALTER TABLE numbered ADD COLUMN b int GENERATED ALWAYS AS IDENTITY
 
 statement error (0A000)
-CREATE TABLE v (a int PRIMARY KEY, b int DEFAULT nextval('numbered_a_seq'))
-
-statement error (0A000)
 CREATE TABLE v (a int PRIMARY KEY, CHECK (a < nextval('numbered_a_seq')))
 
 statement ok
@@ -194,9 +188,6 @@ DROP TABLE numbered
 
 statement error (0A000)
 CREATE UNIQUE INDEX i ON t (a) WHERE a > 1
-
-statement error (0A000)
-ALTER TABLE t OWNER TO somebody
 
 statement error (0A000)
 EXPLAIN (FORMAT JSON) SELECT 1

@@ -13,6 +13,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 
 use super::catalog::{Column, encode_row};
+use super::comments::Comments;
 use super::error::{SqlError, code};
 use super::value::{Type, Value};
 use crate::numbers::TableNumber;
@@ -405,10 +406,11 @@ impl<'de> Deserialize<'de> for Enum {
 pub(crate) struct Types(BTreeMap<String, Made>);
 
 /// A type with the number and version of its entry in the list of tables.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Made {
     pub entry: (TableNumber, Version),
     pub ty: Enum,
+    pub comments: Arc<Comments>,
 }
 
 impl Types {
@@ -427,6 +429,7 @@ impl Types {
                 types.insert(Made {
                     entry: (TableNumber::new(0), 0),
                     ty,
+                    comments: Arc::default(),
                 });
             }
         }

@@ -1,0 +1,297 @@
+# `COMMENT ON` and the functions and tables that show the comments, also after changes. And `OWNER TO`.
+
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'ok')
+
+statement ok
+CREATE TABLE t (id int PRIMARY KEY, a int UNIQUE, b text CONSTRAINT short CHECK (length(b) < 5), m mood)
+
+statement ok
+CREATE TABLE u (id int PRIMARY KEY, t int CONSTRAINT to_t REFERENCES t)
+
+statement ok
+CREATE INDEX t_b ON t (b)
+
+statement ok
+CREATE VIEW v AS SELECT id, b FROM t
+
+statement ok
+CREATE SEQUENCE s
+
+statement ok
+COMMENT ON TABLE t IS 'the table'
+
+statement ok
+COMMENT ON TABLE u IS 'it''s another'
+
+statement ok
+COMMENT ON COLUMN t.a IS 'column a'
+
+statement ok
+COMMENT ON COLUMN t.b IS 'column b'
+
+statement ok
+COMMENT ON CONSTRAINT short ON t IS 'the check'
+
+statement ok
+COMMENT ON CONSTRAINT to_t ON u IS 'the reference'
+
+statement ok
+COMMENT ON CONSTRAINT t_a_key ON t IS 'the unique one'
+
+statement ok
+COMMENT ON CONSTRAINT t_pkey ON t IS 'the key'
+
+statement ok
+COMMENT ON INDEX t_b IS 'the index'
+
+statement ok
+COMMENT ON INDEX t_a_key IS 'its index'
+
+statement ok
+COMMENT ON INDEX t_pkey IS 'index of the key'
+
+statement ok
+COMMENT ON VIEW v IS 'the view'
+
+statement ok
+COMMENT ON COLUMN v.b IS 'b of the view'
+
+statement ok
+COMMENT ON SEQUENCE s IS 'the sequence'
+
+statement ok
+COMMENT ON TYPE mood IS 'the type'
+
+query ?
+SELECT obj_description('t'::regclass, 'pg_class'), obj_description('t'::regclass), obj_description('t'::regclass, 'pg_type'), col_description('t'::regclass, 2), col_description('t'::regclass, 1)
+----
+"the table" "the table" NULL "column a" NULL
+
+query ?
+SELECT c.relname, d.objsubid, d.description FROM pg_description d JOIN pg_class c ON c.oid = d.objoid AND c.relnamespace = current_schema()::regnamespace AND d.classoid = 'pg_class'::regclass WHERE c.relname IN ('t','u','v','s','t_b','t_a_key') ORDER BY 1, 2
+----
+s 0 "the sequence"
+t 0 "the table"
+t 2 "column a"
+t 3 "column b"
+t_a_key 0 "its index"
+t_b 0 "the index"
+u 0 "it's another"
+v 0 "the view"
+v 2 "b of the view"
+
+query ?
+SELECT c.conname, obj_description(c.oid, 'pg_constraint') FROM pg_constraint c WHERE connamespace = current_schema()::regnamespace AND conname IN ('short','to_t','t_a_key') ORDER BY 1
+----
+short "the check"
+t_a_key "the unique one"
+to_t "the reference"
+
+query ?
+SELECT obj_description(oid, 'pg_type') FROM pg_type WHERE typnamespace = current_schema()::regnamespace AND typname = 'mood'
+----
+"the type"
+
+statement ok
+ALTER TABLE t RENAME CONSTRAINT short TO shorter
+
+statement ok
+ALTER TABLE t RENAME COLUMN a TO aa
+
+statement ok
+ALTER INDEX t_a_key RENAME TO t_aa_key
+
+statement ok
+ALTER TABLE t RENAME TO tt
+
+statement ok
+ALTER VIEW v RENAME TO vv
+
+statement ok
+ALTER TYPE mood ADD VALUE 'good'
+
+statement ok
+ALTER TYPE mood RENAME TO moods
+
+statement ok
+ALTER SEQUENCE s RENAME TO ss
+
+statement ok
+ALTER SEQUENCE ss RESTART WITH 5
+
+statement ok
+CREATE OR REPLACE VIEW vv AS SELECT id, b, aa FROM tt
+
+statement ok
+TRUNCATE tt, u
+
+query ?
+SELECT c.relname, d.objsubid, d.description FROM pg_description d JOIN pg_class c ON c.oid = d.objoid AND c.relnamespace = current_schema()::regnamespace AND d.classoid = 'pg_class'::regclass WHERE c.relname IN ('tt','u','vv','ss','t_b','t_aa_key') ORDER BY 1, 2
+----
+ss 0 "the sequence"
+t_aa_key 0 "its index"
+t_b 0 "the index"
+tt 0 "the table"
+tt 2 "column a"
+tt 3 "column b"
+u 0 "it's another"
+vv 0 "the view"
+vv 2 "b of the view"
+
+query ?
+SELECT c.conname, obj_description(c.oid, 'pg_constraint') FROM pg_constraint c WHERE connamespace = current_schema()::regnamespace AND conname IN ('shorter','to_t','t_aa_key') ORDER BY 1
+----
+shorter "the check"
+t_aa_key "the unique one"
+to_t "the reference"
+
+query ?
+SELECT obj_description(oid, 'pg_type') FROM pg_type WHERE typnamespace = current_schema()::regnamespace AND typname = 'moods'
+----
+"the type"
+
+statement ok
+COMMENT ON TABLE tt IS NULL
+
+statement ok
+COMMENT ON COLUMN tt.aa IS ''
+
+statement ok
+COMMENT ON VIEW vv IS 'other'
+
+query ?
+SELECT obj_description('tt'::regclass), col_description('tt'::regclass, 2), obj_description('vv'::regclass)
+----
+NULL NULL other
+
+statement ok
+DROP INDEX t_b
+
+statement ok
+CREATE INDEX t_b ON tt (b)
+
+query ?
+SELECT obj_description('t_b'::regclass)
+----
+NULL
+
+statement ok
+ALTER TABLE tt DROP CONSTRAINT shorter
+
+statement ok
+ALTER TABLE tt ADD CONSTRAINT shorter CHECK (length(b) < 9)
+
+query ?
+SELECT obj_description(oid) FROM pg_constraint WHERE connamespace = current_schema()::regnamespace AND conname = 'shorter'
+----
+NULL
+
+statement ok
+ALTER TABLE tt DROP CONSTRAINT t_aa_key
+
+statement ok
+ALTER TABLE tt ADD CONSTRAINT t_aa_key UNIQUE (aa)
+
+query ?
+SELECT obj_description(oid) FROM pg_constraint WHERE connamespace = current_schema()::regnamespace AND conname = 't_aa_key'
+----
+NULL
+
+query ?
+SELECT obj_description('t_aa_key'::regclass)
+----
+NULL
+
+statement error (42P01)
+COMMENT ON TABLE nope IS 'x'
+
+statement error (42809)
+COMMENT ON TABLE vv IS 'x'
+
+statement error (42809)
+COMMENT ON VIEW tt IS 'x'
+
+statement error (42809)
+COMMENT ON INDEX tt IS 'x'
+
+statement error (42P01)
+COMMENT ON INDEX nope IS 'x'
+
+statement error (42809)
+COMMENT ON SEQUENCE tt IS 'x'
+
+statement error (42703)
+COMMENT ON COLUMN tt.nope IS 'x'
+
+statement error (42P01)
+COMMENT ON COLUMN nope.a IS 'x'
+
+statement error (42601)
+COMMENT ON COLUMN a IS 'x'
+
+statement error (42809)
+COMMENT ON COLUMN ss.last_value IS 'x'
+
+statement error (42704)
+COMMENT ON CONSTRAINT nope ON tt IS 'x'
+
+statement error (42P01)
+COMMENT ON CONSTRAINT nope ON nope IS 'x'
+
+statement error (42704)
+COMMENT ON TYPE nope IS 'x'
+
+statement ok
+BEGIN
+
+statement ok
+COMMENT ON TABLE tt IS 'in a transaction'
+
+query ?
+SELECT obj_description('tt'::regclass)
+----
+"in a transaction"
+
+statement ok
+CREATE TABLE fresh (a int)
+
+statement ok
+COMMENT ON TABLE fresh IS 'new'
+
+statement ok
+COMMENT ON COLUMN fresh.a IS 'new column'
+
+statement ok
+INSERT INTO fresh VALUES (1)
+
+query ?
+SELECT obj_description('fresh'::regclass), col_description('fresh'::regclass, 1)
+----
+new "new column"
+
+statement ok
+ROLLBACK
+
+query ?
+SELECT obj_description('tt'::regclass)
+----
+NULL
+
+statement error (42704)
+ALTER TABLE tt OWNER TO nobody_here
+
+statement ok
+DROP TABLE u
+
+statement ok
+DROP VIEW vv
+
+statement ok
+DROP TABLE tt
+
+statement ok
+DROP TYPE moods
+
+statement ok
+DROP SEQUENCE ss

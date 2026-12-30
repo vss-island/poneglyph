@@ -1,0 +1,554 @@
+# Sequences that are made by themselves, with `CREATE SEQUENCE`, `ALTER SEQUENCE` and `DROP SEQUENCE`.
+
+statement ok
+CREATE SEQUENCE sa
+
+query ?
+SELECT nextval('sa'), nextval('sa'), currval('sa'), lastval()
+----
+1 2 2 2
+
+statement error (42P07)
+CREATE SEQUENCE sa
+
+statement ok
+CREATE SEQUENCE IF NOT EXISTS sa START 50
+
+query ?
+SELECT nextval('sa')
+----
+3
+
+statement ok
+CREATE SEQUENCE sb AS integer INCREMENT BY -5 MINVALUE -20 MAXVALUE 100 START WITH 10 CACHE 1 CYCLE
+
+query ?
+SELECT nextval('sb') FROM generate_series(1, 9)
+----
+10
+5
+0
+-5
+-10
+-15
+-20
+100
+95
+
+statement ok
+CREATE SEQUENCE sc AS smallint START 32766
+
+query ?
+SELECT nextval('sc')
+----
+32766
+
+query ?
+SELECT nextval('sc')
+----
+32767
+
+query error (2200H)
+SELECT nextval('sc')
+
+statement ok
+ALTER SEQUENCE sc AS bigint
+
+query ?
+SELECT nextval('sc')
+----
+32768
+
+query ?
+SELECT nextval('sc')
+----
+32769
+
+statement error (22023)
+ALTER SEQUENCE sc MAXVALUE 10
+
+statement error (22023)
+ALTER SEQUENCE sc INCREMENT 0
+
+statement ok
+ALTER SEQUENCE sc RESTART
+
+query ?
+SELECT nextval('sc')
+----
+32766
+
+statement ok
+ALTER SEQUENCE sc RESTART WITH 7
+
+query ?
+SELECT nextval('sc'), nextval('sc')
+----
+7 8
+
+statement ok
+ALTER SEQUENCE sc START 100 INCREMENT 10 RESTART
+
+query ?
+SELECT nextval('sc'), nextval('sc')
+----
+100 110
+
+statement error (22023)
+ALTER SEQUENCE sc MINVALUE 50 RESTART 5
+
+statement ok
+ALTER SEQUENCE sc MINVALUE -5 RESTART WITH -5
+
+query ?
+SELECT nextval('sc'), nextval('sc')
+----
+-5 5
+
+statement error (42P01)
+ALTER SEQUENCE nope RESTART
+
+statement ok
+ALTER SEQUENCE IF EXISTS nope RESTART
+
+query ?
+SELECT sequencename, data_type::text, start_value, min_value, max_value, increment_by, cycle FROM pg_sequences WHERE schemaname = current_schema() ORDER BY 1
+----
+sa bigint 1 1 9223372036854775807 1 f
+sb integer 10 -20 100 -5 t
+sc bigint 100 -5 9223372036854775807 10 f
+
+query ?
+SELECT relname, relkind FROM pg_class WHERE relname IN ('sa', 'sb') ORDER BY 1
+----
+sa S
+sb S
+
+statement ok
+CREATE TABLE ta (id int DEFAULT nextval('sa'), n int DEFAULT nextval('sa'::regclass), x text)
+
+statement error (42P01)
+CREATE TABLE tb (id int DEFAULT nextval('nope'))
+
+statement ok
+CREATE TABLE tb (id text DEFAULT nextval('sa'))
+
+statement ok
+CREATE TABLE tn (id numeric DEFAULT nextval('sa'))
+
+statement ok
+INSERT INTO tn DEFAULT VALUES
+
+query ?
+SELECT id > 0 FROM tn
+----
+t
+
+statement ok
+INSERT INTO ta (x) VALUES ('a'), ('b')
+
+query ?
+SELECT count(DISTINCT id), count(DISTINCT n), bool_and(id < n) FROM ta
+----
+2 2 t
+
+query ?
+SELECT column_name, column_default FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'ta' ORDER BY 1
+----
+id nextval('sa'::regclass)
+n nextval('sa'::regclass)
+x NULL
+
+query ?
+SELECT pg_get_serial_sequence('ta', 'id') IS NOT NULL
+----
+f
+
+statement ok
+ALTER SEQUENCE sa OWNED BY ta.id
+
+query ?
+SELECT pg_get_serial_sequence('ta', 'id') IS NOT NULL
+----
+t
+
+statement error (2BP01)
+DROP SEQUENCE sa
+
+statement ok
+ALTER SEQUENCE sa OWNED BY NONE
+
+statement error (42703)
+ALTER SEQUENCE sa OWNED BY ta.nope
+
+statement error (42P01)
+ALTER SEQUENCE sa OWNED BY nope.x
+
+statement error (42601)
+ALTER SEQUENCE sa OWNED BY ta
+
+statement ok
+ALTER SEQUENCE sa RENAME TO sz
+
+statement ok
+INSERT INTO ta (x) VALUES ('c')
+
+query ?
+SELECT column_name, column_default FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'ta' ORDER BY 1
+----
+id nextval('sz'::regclass)
+n nextval('sz'::regclass)
+x NULL
+
+statement error (42P07)
+ALTER SEQUENCE sz RENAME TO sb
+
+statement ok
+ALTER TABLE sz RENAME TO sa
+
+statement ok
+DROP TABLE tn
+
+statement ok
+ALTER TABLE ta ALTER n DROP DEFAULT
+
+statement error (42P01)
+ALTER TABLE ta ALTER n SET DEFAULT nextval('nope')
+
+statement ok
+ALTER TABLE ta ALTER n SET DEFAULT nextval('sb')
+
+statement error (2BP01)
+DROP SEQUENCE sa, sb
+
+statement ok
+DROP SEQUENCE sa, sb CASCADE
+
+query ?
+SELECT column_name, column_default FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'ta' ORDER BY 1
+----
+id NULL
+n NULL
+x NULL
+
+query error (42P01)
+SELECT nextval('sa')
+
+statement error (42P01)
+DROP SEQUENCE sa
+
+statement ok
+DROP SEQUENCE IF EXISTS sa
+
+statement error (42809)
+DROP SEQUENCE ta
+
+statement error (42809)
+DROP TABLE sc
+
+statement ok
+CREATE TABLE tc (id serial, m bigserial, i int GENERATED ALWAYS AS IDENTITY)
+
+statement error (2BP01)
+DROP SEQUENCE tc_id_seq
+
+statement error (2BP01)
+DROP SEQUENCE tc_i_seq
+
+statement error (2BP01)
+DROP SEQUENCE tc_i_seq CASCADE
+
+statement ok
+DROP SEQUENCE tc_id_seq, tc_m_seq CASCADE
+
+query ?
+SELECT column_name, column_default, is_nullable FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'tc' ORDER BY 1
+----
+i NULL NO
+id NULL NO
+m NULL NO
+
+statement ok
+CREATE TABLE td (id serial, n int)
+
+statement ok
+INSERT INTO td (n) VALUES (1), (2)
+
+statement ok
+ALTER SEQUENCE td_id_seq OWNED BY td.n
+
+statement ok
+INSERT INTO td (n) VALUES (3)
+
+query ?
+SELECT * FROM td ORDER BY id
+----
+1 1
+2 2
+3 3
+
+query ?
+SELECT column_name, column_default FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'td' ORDER BY 1
+----
+id nextval('td_id_seq'::regclass)
+n NULL
+
+statement error (2BP01)
+ALTER TABLE td DROP COLUMN n
+
+statement ok
+ALTER TABLE td DROP COLUMN n CASCADE
+
+query ?
+SELECT column_name, column_default FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'td' ORDER BY 1
+----
+id NULL
+
+statement ok
+CREATE SEQUENCE se OWNED BY td.id
+
+statement ok
+CREATE TABLE te (id int DEFAULT nextval('se'), k int)
+
+statement error (2BP01)
+DROP TABLE td
+
+statement ok
+DROP TABLE td CASCADE
+
+query ?
+SELECT column_name, column_default FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'te' ORDER BY 1
+----
+id NULL
+k NULL
+
+statement ok
+CREATE SEQUENCE sf
+
+statement ok
+BEGIN
+
+query ?
+SELECT nextval('sf')
+----
+1
+
+statement ok
+ALTER SEQUENCE sf RESTART WITH 40
+
+query ?
+SELECT nextval('sf')
+----
+40
+
+statement ok
+ROLLBACK
+
+query ?
+SELECT nextval('sf')
+----
+2
+
+statement ok
+BEGIN
+
+statement ok
+CREATE SEQUENCE sg
+
+query ?
+SELECT nextval('sg'), nextval('sg')
+----
+1 2
+
+statement ok
+CREATE TABLE tg (id bigint NOT NULL DEFAULT nextval('sg'), n int)
+
+statement ok
+ALTER SEQUENCE sg OWNED BY tg.id
+
+statement ok
+INSERT INTO tg (n) VALUES (5), (6)
+
+statement ok
+ALTER SEQUENCE sg RENAME TO sh
+
+statement ok
+INSERT INTO tg (n) VALUES (7)
+
+statement ok
+COMMIT
+
+statement ok
+INSERT INTO tg (n) VALUES (8)
+
+query ?
+SELECT * FROM tg ORDER BY id
+----
+3 5
+4 6
+5 7
+6 8
+
+statement ok
+TRUNCATE tg RESTART IDENTITY
+
+statement ok
+INSERT INTO tg (n) VALUES (9)
+
+query ?
+SELECT * FROM tg
+----
+1 9
+
+statement ok
+ALTER TABLE tg RENAME TO tt
+
+statement ok
+INSERT INTO tt (n) VALUES (10)
+
+query ?
+SELECT * FROM tt ORDER BY id
+----
+1 9
+2 10
+
+query ?
+SELECT pg_get_serial_sequence('tt', 'id') IS NOT NULL
+----
+t
+
+statement ok
+DROP TABLE tt
+
+query error (42P01)
+SELECT nextval('sh')
+
+statement ok
+CREATE TABLE tu (id int NOT NULL, b int NOT NULL)
+
+statement ok
+ALTER TABLE tu ALTER COLUMN id ADD GENERATED BY DEFAULT AS IDENTITY (SEQUENCE NAME my_numbers START WITH 5 INCREMENT BY 2 NO MINVALUE NO MAXVALUE CACHE 1)
+
+statement ok
+ALTER TABLE tu ALTER COLUMN b ADD GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME others)
+
+query ?
+SELECT setval('my_numbers', 20, true), setval('others', 7, false)
+----
+20 7
+
+statement ok
+INSERT INTO tu DEFAULT VALUES
+
+query ?
+SELECT * FROM tu
+----
+22 7
+
+statement error (0A000)
+ALTER SEQUENCE my_numbers OWNED BY NONE
+
+statement error (22023)
+CREATE SEQUENCE sx MINVALUE 5 MAXVALUE 3
+
+statement error (22023)
+CREATE SEQUENCE sx START 0
+
+statement error (22023)
+CREATE SEQUENCE sx AS text
+
+statement error (42601)
+CREATE SEQUENCE sx INCREMENT 1 INCREMENT 2
+
+statement ok
+CREATE SEQUENCE sx OWNED BY tu.id
+
+query ?
+SELECT pg_get_serial_sequence('tu', 'id') IS NOT NULL
+----
+t
+
+statement ok
+DROP TABLE ta, tc, te, tu
+
+query ?
+SELECT relname FROM pg_class WHERE relkind = 'S' AND relnamespace = current_schema()::regnamespace ORDER BY 1
+----
+sc
+sf
+
+statement ok
+DROP SEQUENCE sc, sf
+
+statement ok
+CREATE SEQUENCE si START 10
+
+query ?
+SELECT nextval('si'), nextval('si')
+----
+10 11
+
+statement ok
+ALTER SEQUENCE si INCREMENT BY -1 RESTART
+
+query ?
+SELECT nextval('si'), nextval('si')
+----
+10 9
+
+query ?
+SELECT min_value, max_value, increment_by FROM pg_sequences WHERE schemaname = current_schema() AND sequencename = 'si'
+----
+1 9223372036854775807 -1
+
+statement ok
+ALTER SEQUENCE si NO MINVALUE
+
+statement error (22023)
+ALTER SEQUENCE si NO MAXVALUE
+
+statement ok
+ALTER SEQUENCE si AS smallint
+
+query ?
+SELECT min_value, max_value, increment_by FROM pg_sequences WHERE schemaname = current_schema() AND sequencename = 'si'
+----
+-32768 32767 -1
+
+statement ok
+ALTER SEQUENCE si INCREMENT BY 2 MAXVALUE 12 RESTART WITH 9
+
+query ?
+SELECT nextval('si')
+----
+9
+
+query ?
+SELECT nextval('si')
+----
+11
+
+query error (2200H)
+SELECT nextval('si')
+
+statement ok
+CREATE SEQUENCE sj INCREMENT -3
+
+statement ok
+ALTER SEQUENCE sj INCREMENT 3
+
+query ?
+SELECT min_value, max_value, increment_by FROM pg_sequences WHERE schemaname = current_schema() AND sequencename = 'sj'
+----
+-9223372036854775808 -1 3
+
+query ?
+SELECT nextval('sj')
+----
+-1
+
+query error (2200H)
+SELECT nextval('sj')
+
+statement ok
+DROP SEQUENCE si, sj

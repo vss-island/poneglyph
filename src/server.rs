@@ -55,7 +55,7 @@ use crate::sql::session::{CopyError, Outcome, Prepared, Session, Status};
 use crate::sql::value::{Type, Value};
 use crate::sql::{Database, SERVER_VERSION};
 use connection::{Place, Waiting, serve_client};
-use sign_in::{Access, SignIn, too_early};
+use sign_in::{Access, SignIn, fatal, too_early};
 pub use sign_in::{ServeOptions, Tls};
 
 mod connection;
@@ -550,7 +550,13 @@ impl StartupHandler for Connection {
                 _ => return Err(too_early()),
             };
             if let Some(user) = user {
-                self.session.lock().await.set_user(&user);
+                let mut session = self.session.lock().await;
+                session.set_user(&user);
+                if let Some(options) = client.metadata().get("options") {
+                    let set = session.set_options(options).await;
+                    set.map_err(|e| fatal(&e.code, e.message, e.hint.as_deref()))?;
+                }
+                drop(session);
                 let mut parameters = DefaultServerParameterProvider::default();
                 parameters.server_version = SERVER_VERSION.into();
                 parameters.time_zone = "UTC".into();

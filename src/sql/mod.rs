@@ -8,6 +8,7 @@ pub(crate) mod addition;
 mod bind;
 pub(crate) mod catalog;
 pub(crate) mod change;
+mod comments;
 pub(crate) mod copy;
 mod encoding;
 mod enums;

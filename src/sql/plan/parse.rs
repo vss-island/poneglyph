@@ -125,7 +125,7 @@ fn parse_with<T: VisitMut>(
     let tokens = with_signs(tokens);
     let has_power = tokens.iter().any(|t| t.token == Token::Caret);
     let has_complement = tokens.iter().any(|t| t.token == Token::Tilde);
-    let tokens = with_views(with_sequences(with_constraints(tokens)));
+    let tokens = with_views(with_sequences(with_comments(with_constraints(tokens))));
     let tokens = with_items(with_users(with_copies(with_vacuums(with_explained(
         tokens,
     )))));
@@ -372,46 +372,168 @@ fn with_constraints(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     tokens
 }
 
-/// `ALTER SEQUENCE a AS bigint` becomes an `ALTER TABLE a` that gives this column the type. No text can have such a
-/// character.
-pub(super) const SEQUENCE: &str = "\0sequence";
+/// `COMMENT ON CONSTRAINT a ON b …` becomes `COMMENT ON COLUMN <this>.a.b …`. No text can have such a character.
+pub(super) const OF_CONSTRAINT: &str = "\0constraint";
 
-/// Makes something out of each `ALTER SEQUENCE … AS` that the parser knows, see [`SEQUENCE`].
-fn with_sequences(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
-    let is = |token: &TokenWithSpan, word: Keyword| matches!(&token.token, Token::Word(w) if w.quote_style.is_none() && w.keyword == word);
-    if !tokens.iter().any(|t| is(t, Keyword::SEQUENCE)) {
+/// Makes something out of `COMMENT ON CONSTRAINT` that the parser knows, see [`OF_CONSTRAINT`].
+fn with_comments(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let is_word = |token: &Token, word: &str| matches!(token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word));
+    if !tokens.iter().any(|t| is_word(&t.token, "comment")) {
         return tokens;
     }
     let mut start = 0;
     while start < tokens.len() {
-        let end = tokens[start..]
-            .iter()
-            .position(|t| t.token == Token::SemiColon)
-            .map_or(tokens.len(), |length| start + length);
-        let mut words = (start..end).filter(|i| !matches!(tokens[*i].token, Token::Whitespace(_)));
-        let first = [words.next(), words.next()];
-        let of = words.find(|i| is(&tokens[*i], Keyword::AS));
-        start = end + 1;
-        if let ([Some(alter), Some(sequence)], Some(of)) = (first, of)
-            && is(&tokens[alter], Keyword::ALTER)
-            && is(&tokens[sequence], Keyword::SEQUENCE)
+        let statement = tokens[start..].iter().enumerate();
+        let statement = statement.take_while(|(_, t)| t.token != Token::SemiColon);
+        let mut words = statement.filter(|(_, t)| !matches!(t.token, Token::Whitespace(_)));
+        let places: Vec<_> = words.by_ref().take(5).map(|(i, _)| start + i).collect();
+        if let [comment, on, constraint, _, of] = places[..]
+            && is_word(&tokens[comment].token, "comment")
+            && is_word(&tokens[on].token, "on")
+            && is_word(&tokens[constraint].token, "constraint")
+            && is_word(&tokens[of].token, "on")
         {
-            tokens[sequence].token = Token::make_keyword("TABLE");
-            let column = Word {
-                value: SEQUENCE.into(),
+            let mark = Word {
+                value: OF_CONSTRAINT.into(),
                 quote_style: Some('"'),
                 keyword: Keyword::NoKeyword,
             };
-            let new = [
-                Token::make_keyword("ALTER"),
-                Token::Word(column),
-                Token::make_keyword("TYPE"),
-            ];
-            tokens.splice(of..=of, new.map(TokenWithSpan::wrap));
-            start += 2;
+            tokens[of].token = Token::Period;
+            tokens[constraint].token = Token::make_keyword("COLUMN");
+            let new = [Token::Word(mark), Token::Period].map(TokenWithSpan::wrap);
+            tokens.splice(constraint + 1..constraint + 1, new);
         }
+        let rest = tokens[start..].iter();
+        start += 1 + rest.take_while(|t| t.token != Token::SemiColon).count();
     }
     tokens
+}
+
+/// `ALTER SEQUENCE a …` becomes a `CREATE SEQUENCE` with this and how it starts again before the name, see
+/// [`plan_sequence`](super::sequence::plan_sequence). No text can have such a character.
+pub(super) const ALTERED: &str = "\0altered";
+
+/// In the number after `CACHE`, comes before the name of the sequence of an identity column.
+pub(super) const NAMED: char = '\0';
+
+/// Makes something out of `ALTER SEQUENCE`, `OWNER TO` and `SEQUENCE NAME` that the parser knows, see [`ALTERED`] and
+/// [`NAMED`].
+fn with_sequences(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    fn is(token: &TokenWithSpan, word: &str) -> bool {
+        matches!(&token.token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word))
+    }
+    if !tokens.iter().any(|t| is(t, "sequence") || is(t, "owner")) {
+        return tokens;
+    }
+    let mut result = Vec::with_capacity(tokens.len());
+    while !tokens.is_empty() {
+        let mut ends = tokens.iter();
+        let end = ends.position(|t| t.token == Token::SemiColon);
+        let rest = tokens.split_off(end.map_or(tokens.len(), |end| end + 1));
+        // The tokens of one statement, without spaces.
+        let mut words = std::mem::replace(&mut tokens, rest);
+        let mut first = words.iter();
+        let first = first.find(|t| !matches!(t.token, Token::Whitespace(_)));
+        if !first.is_some_and(|t| is(t, "alter")) {
+            result.append(&mut words);
+            continue;
+        }
+        words.retain(|t| !matches!(t.token, Token::Whitespace(_)));
+        let has = |place: usize, word: &str| words.get(place).is_some_and(|t| is(t, word));
+        let last = words.iter().rposition(|t| t.token != Token::SemiColon);
+        let last = last.expect("it begins with ALTER");
+        let is_owner = last > 3 && has(last - 2, "owner") && has(last - 1, "to");
+        let is_renamed = last > 3 && has(last - 2, "rename") && has(last - 1, "to");
+        let can_be_owned = ["view", "sequence", "type", "index"];
+        if is_owner && can_be_owned.iter().any(|what| has(1, what))
+            || is_renamed && has(1, "sequence")
+        {
+            words[1].token = Token::make_keyword("TABLE");
+        } else if has(1, "sequence") {
+            alter_as_create(&mut words);
+        } else {
+            name_sequence(&mut words);
+        }
+        result.append(&mut words);
+    }
+    result
+}
+
+/// See [`ALTERED`].
+fn alter_as_create(words: &mut Vec<TokenWithSpan>) {
+    let is = |token: Option<&TokenWithSpan>, word: &str| matches!(token.map(|t| &t.token), Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word));
+    words[0].token = Token::make_keyword("CREATE");
+    let mut name = 2;
+    if is(words.get(2), "if") && is(words.get(3), "exists") {
+        words.insert(3, TokenWithSpan::wrap(Token::make_keyword("NOT")));
+        name = 5;
+    }
+    let mut mark = ALTERED.to_string();
+    let restart = (name + 1..words.len()).find(|i| is(words.get(*i), "restart"));
+    if let Some(start) = restart {
+        let mut end = start + 1;
+        if is(words.get(end), "with") {
+            end += 1;
+        }
+        let is_minus = words.get(end).is_some_and(|t| t.token == Token::Minus);
+        let number = words.get(end + usize::from(is_minus));
+        if let Some(Token::Number(number, _)) = number.map(|t| &t.token) {
+            mark += if is_minus { "-" } else { "" };
+            mark += number;
+            end += 1 + usize::from(is_minus);
+        } else {
+            mark += "start";
+        }
+        words.drain(start..end);
+    }
+    let mark = Word {
+        value: mark,
+        quote_style: Some('"'),
+        keyword: Keyword::NoKeyword,
+    };
+    let name = name.min(words.len());
+    let new = [Token::Word(mark), Token::Period];
+    words.splice(name..name, new.map(TokenWithSpan::wrap));
+}
+
+/// See [`NAMED`].
+fn name_sequence(words: &mut Vec<TokenWithSpan>) {
+    let is = |token: &TokenWithSpan, word: &str| matches!(&token.token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word));
+    let found = words
+        .windows(3)
+        .position(|w| w[0].token == Token::LParen && is(&w[1], "sequence") && is(&w[2], "name"));
+    let Some(start) = found.map(|found| found + 1) else {
+        return;
+    };
+    let name = words[start + 2..].iter().map(|t| &t.token);
+    let is_name = |token: &&Token| matches!(token, Token::Word(_));
+    // With a schema, the name comes after the point.
+    let mut end = start + 3;
+    let mut last = name.clone().next().filter(is_name);
+    if name.clone().nth(1) == Some(&Token::Period) {
+        last = name.clone().nth(2).filter(is_name);
+        end += 2;
+    }
+    let Some(Token::Word(last)) = last else {
+        return;
+    };
+    let last = match last.quote_style {
+        Some(_) => last.value.clone(),
+        None => last.value.to_lowercase(),
+    };
+    words.drain(start..end);
+    let mut rest = (start..words.len()).take_while(|i| words[*i].token != Token::RParen);
+    let cache = rest.find(|i| is(&words[*i], "cache"));
+    if let Some(cache) = cache
+        && let Some(Token::Number(size, _)) = words.get_mut(cache + 1).map(|t| &mut t.token)
+    {
+        size.push(NAMED);
+        size.push_str(&last);
+        return;
+    }
+    let size = Token::Number(format!("1{NAMED}{last}"), false);
+    let new = [Token::make_keyword("CACHE"), size];
+    words.splice(start..start, new.map(TokenWithSpan::wrap));
 }
 
 /// `SET a[1] = 5` becomes `SET a = put(5, a[1])` with this as the name of the function. No text can have such a character.

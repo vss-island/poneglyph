@@ -9,8 +9,7 @@ use sqlparser::ast::{
 
 use super::check::plan_checks;
 use super::index::MAX_INDEX_COLUMNS;
-use super::parse::parse;
-use super::parse::parse_expression;
+use super::parse::{NAMED, parse, parse_expression};
 use super::reference::plan_references;
 use super::{NewUnique, Plan, unsupported_clause};
 use crate::numbers::TableNumber;
@@ -20,7 +19,7 @@ use crate::sql::enums::Types;
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::{Expr, Function};
 use crate::sql::sequence::{NewSequence, Options};
-use crate::sql::system::CatalogFunction;
+use crate::sql::system::{CatalogFunction, split_names};
 use crate::sql::value::{Type, Value};
 
 /// The most columns of a table, as in Postgres.
@@ -71,11 +70,9 @@ pub(super) fn plan_create_table(
             references: referring,
             numbers,
         } = plan_column(def, types)?;
-        sequences.extend(numbers.map(|options| NewSequence {
-            table: name.clone(),
-            column: columns.len(),
-            options,
-        }));
+        sequences.extend(
+            numbers.map(|options| NewSequence::of_column(name.clone(), columns.len(), options)),
+        );
         keys.extend(is_key.then(|| vec![columns.len()]));
         uniques.extend(is_unique.into_iter().map(|name| NewUnique {
             name,
@@ -170,6 +167,7 @@ pub(super) fn plan_create_table(
         references: Vec::new(),
         indexes: Vec::new(),
         sequences: Vec::new(),
+        comments: Arc::default(),
     };
     let mut table = Arc::new(table);
     if !checks.is_empty() {
@@ -384,7 +382,10 @@ pub(super) fn plan_column<'a>(
                 generated_keyword: true,
             } => {
                 let options = sequence_options.as_deref().unwrap_or_default();
-                new.numbers = Some(plan_numbers(options, new.column.ty)?);
+                if sequence_name(options).is_some() {
+                    return Err(SqlError::unsupported("SEQUENCE NAME for a new column"));
+                }
+                new.numbers = Some(plan_numbers(options, new.column.ty, None)?);
                 new.column.default = Some(Default::Number(numbered(generated_as)));
                 new.column.not_null = true;
             }
@@ -421,7 +422,13 @@ fn serial_type(ty: &DataType) -> Option<Type> {
 }
 
 /// How the sequence of an identity column counts.
-pub(super) fn plan_numbers(options: &[SequenceOptions], ty: Type) -> Result<Options, SqlError> {
+///
+/// `old` is how it did before.
+pub(super) fn plan_numbers(
+    options: &[SequenceOptions],
+    ty: Type,
+    old: Option<Options>,
+) -> Result<Options, SqlError> {
     let invalid = |message: String| SqlError::new(code::INVALID_PARAMETER, message);
     if !matches!(ty, Type::Int2 | Type::Int4 | Type::Int8) {
         let message = "identity column type must be smallint, integer, or bigint";
@@ -442,7 +449,7 @@ pub(super) fn plan_numbers(options: &[SequenceOptions], ty: Type) -> Result<Opti
         }
     };
     let mut start = None;
-    let mut new = Options::default();
+    let mut new = old.unwrap_or_default();
     let mut seen = Vec::new();
     for option in options {
         let kind = std::mem::discriminant(option);
@@ -462,7 +469,10 @@ pub(super) fn plan_numbers(options: &[SequenceOptions], ty: Type) -> Result<Opti
             SequenceOptions::Cycle(is_not) => new.cycles = !is_not,
             // Every node keeps some numbers ready anyway.
             SequenceOptions::Cache(e) => {
-                let size = number(e)?;
+                let size = match named_cache(e) {
+                    Some((size, _)) => number(&size)?,
+                    None => number(e)?,
+                };
                 if size < 1 {
                     return Err(invalid(format!("CACHE ({size}) must be greater than zero")));
                 }
@@ -477,6 +487,17 @@ pub(super) fn plan_numbers(options: &[SequenceOptions], ty: Type) -> Result<Opti
     }
     if new.increment == 0 {
         return Err(invalid("INCREMENT must not be zero".into()));
+    }
+    // If it now counts the other way, it still ends where it did, unless the statement says something else.
+    if let Some(old) = old.filter(|old| (old.increment > 0) != (new.increment > 0)) {
+        let (min, max) = old.bounds(ty);
+        let is_given = |is_it: fn(&SequenceOptions) -> bool| options.iter().any(is_it);
+        if !is_given(|option| matches!(option, SequenceOptions::MinValue(_))) {
+            new.min = Some(min);
+        }
+        if !is_given(|option| matches!(option, SequenceOptions::MaxValue(_))) {
+            new.max = Some(max);
+        }
     }
     let of_type = |increment| {
         let options = Options {
@@ -497,7 +518,8 @@ pub(super) fn plan_numbers(options: &[SequenceOptions], ty: Type) -> Result<Opti
         let message = format!("MINVALUE ({min}) must be less than MAXVALUE ({max})");
         return Err(invalid(message));
     }
-    new.start = start.unwrap_or(if new.increment > 0 { min } else { max });
+    let first = if new.increment > 0 { min } else { max };
+    new.start = start.or(old.map(|old| old.start)).unwrap_or(first);
     if new.start < min {
         let message = format!(
             "START value ({}) cannot be less than MINVALUE ({min})",
@@ -513,6 +535,27 @@ pub(super) fn plan_numbers(options: &[SequenceOptions], ty: Type) -> Result<Opti
         return Err(invalid(message));
     }
     Ok(new)
+}
+
+/// The number after `CACHE` and the name of the sequence, if it has one. See [`NAMED`].
+fn named_cache(e: &Ast) -> Option<(Ast, String)> {
+    let Ast::Value(value) = e else {
+        return None;
+    };
+    let ast::Value::Number(text, _) = &value.value else {
+        return None;
+    };
+    let (size, name) = text.split_once(NAMED)?;
+    let size = ast::Value::Number(size.into(), false);
+    Some((Ast::value(size), name.into()))
+}
+
+/// The name that `SEQUENCE NAME` gives to the sequence of an identity column.
+pub(super) fn sequence_name(options: &[SequenceOptions]) -> Option<String> {
+    options.iter().find_map(|option| match option {
+        SequenceOptions::Cache(e) => named_cache(e).map(|(_, name)| name),
+        _ => None,
+    })
 }
 
 /// The columns of `PARTITION BY HASH (…)`.
@@ -625,6 +668,11 @@ pub(super) fn plan_default(
         code::NO_COLUMN => SqlError::unsupported("a column in a DEFAULT"),
         _ => error,
     })?;
+    if let Some(name) = numbered_by(&bound.expr) {
+        // This is only about the type.
+        binder.convert(bound, column.ty, true)?;
+        return Ok(Some(Default::Sequence(name?, None)));
+    }
     let expr = binder.convert(bound, column.ty, true)?;
     Ok(Some(match expr {
         Expr::Call(Function::Now, _) => Default::Now,
@@ -672,6 +720,26 @@ fn computed_default(e: &Ast, expr: Expr, column: &Column) -> Result<Default, Sql
     };
     binder.bind(e).map_err(needs_others)?;
     Ok(Default::Computed(e.to_string(), expr))
+}
+
+/// The name of the sequence, if this is only `nextval('name')`.
+fn numbered_by(e: &Expr) -> Option<Result<String, SqlError>> {
+    let Expr::Catalog(CatalogFunction::NextNumber, args, _) = e else {
+        return None;
+    };
+    let mut arg = args.first()?;
+    while let Expr::Catalog(_, args, _) | Expr::Call(_, args) = arg {
+        arg = args.first()?;
+    }
+    let Expr::Const(Value::Text(name)) = arg else {
+        return None;
+    };
+    let parts = split_names(name)?;
+    Some(match &parts[..] {
+        [name] => Ok(name.clone()),
+        [schema, name] if schema == "public" => Ok(name.clone()),
+        _ => Err(SqlError::no_table(name)),
+    })
 }
 
 /// Reads a [`Default::Computed`] that is stored.

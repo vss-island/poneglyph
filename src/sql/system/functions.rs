@@ -40,6 +40,10 @@ pub(crate) enum CatalogFunction {
     ConstraintDefinition,
     /// `pg_get_viewdef`
     ViewDefinition,
+    /// `obj_description`, with or without the name of a system table.
+    Comment,
+    /// `col_description`
+    CommentOnColumn,
     /// `format_type`
     FormatType,
     /// `pg_get_userbyid`
@@ -288,6 +292,20 @@ impl CatalogFunction {
                 Some(Listed::View(view)) => text(definition(view)),
                 _ => Ok(Value::Null),
             },
+            (Self::Comment, [Value::Int(oid), kind @ ..]) => {
+                let kind = match kind {
+                    [Value::Text(kind)] => Some(&**kind),
+                    _ => None,
+                };
+                let found = system()?.comment(kind, *oid, 0);
+                Ok(found.cloned().map_or(Value::Null, Value::Text))
+            }
+            (Self::CommentOnColumn, [Value::Int(oid), Value::Int(column)]) => {
+                let column = usize::try_from(*column).ok();
+                let system = system()?;
+                let found = column.and_then(|c| system.comment(Some("pg_class"), *oid, c));
+                Ok(found.cloned().map_or(Value::Null, Value::Text))
+            }
             (Self::FormatType, [Value::Null, ..]) => Ok(Value::Null),
             (Self::FormatType, [Value::Int(oid), modifier])
                 if let Some(ty) = TYPES.iter().find(|ty| ty.array == *oid && *oid != 0) =>
@@ -439,7 +457,10 @@ impl System {
             SqlError::new(code::NO_COLUMN, message)
         })?;
         Ok(match self.relations.get(&oid) {
-            Some(Listed::Table(table)) => table.sequence_of(index),
+            Some(Listed::Table(table)) => {
+                let owned = table.sequences_owned_by(index);
+                table.sequence_of(index).or(owned.max_by_key(|s| s.number))
+            }
             _ => None,
         })
     }
@@ -580,7 +601,7 @@ fn oid_in(text: &str) -> Option<i64> {
 }
 
 /// The parts of a name such as `public."Orders"`. `None` if it can't be one.
-fn split_names(text: &str) -> Option<Vec<String>> {
+pub(crate) fn split_names(text: &str) -> Option<Vec<String>> {
     let mut parts = Vec::new();
     let mut rest = text.trim();
     loop {

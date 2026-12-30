@@ -75,10 +75,6 @@ pub(super) fn plan_references(
             );
         let (schema, other) = split_name(&constraint.foreign_table)?;
         let deferral = deferral(constraint.characteristics)?
-            // It doesn't wait in Postgres.
-            .filter(|d| {
-                *d == Deferral::Never || ![on_delete, on_update].contains(&Action::Restrict)
-            })
             .filter(|_| is_simple && schema.is_none_or(|s| s == "public"))
             .ok_or_else(|| unsupported_constraint(*constraint))?;
         let indexes = columns.iter().map(|column| {

@@ -15,6 +15,7 @@
 - [Ledger recipes](guides/ledger-recipes.md)
 - [Change tables in use](guides/change-tables.md)
 - [Load and save many rows](guides/load-data.md)
+- [Move from Postgres](guides/from-postgres.md)
 
 # SQL reference
 
