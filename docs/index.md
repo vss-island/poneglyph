@@ -13,7 +13,7 @@ to be good at ledgers.
 </div>
 
 ```sh
-git clone https://github.com/vss96/poneglyph && cd poneglyph
+git clone https://github.com/vss-island/poneglyph && cd poneglyph
 cargo run --release -- /tmp/ledger     # serves the database in this folder
 psql -h 127.0.0.1                      # in another terminal
 ```
