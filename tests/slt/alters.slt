@@ -897,3 +897,35 @@ query I
 SELECT count(*) FROM kept
 ----
 0
+
+# The constraints of a table have different names, also if one is an index and the other isn't.
+statement ok
+CREATE TABLE named (id int PRIMARY KEY, a int CONSTRAINT positive CHECK (a > 0), b int CONSTRAINT one_b UNIQUE)
+
+statement ok
+CREATE INDEX named_a ON named (a)
+
+statement error (42710)
+ALTER TABLE named RENAME CONSTRAINT one_b TO positive
+
+statement error (42710)
+ALTER INDEX one_b RENAME TO positive
+
+statement error (42710)
+ALTER TABLE named RENAME CONSTRAINT positive TO one_b
+
+statement error (42710)
+ALTER TABLE named RENAME CONSTRAINT positive TO named_pkey
+
+statement error (42P07)
+ALTER TABLE named RENAME CONSTRAINT one_b TO named_a
+
+# An index without a constraint can have the name of one.
+statement ok
+ALTER INDEX named_a RENAME TO positive
+
+statement ok
+ALTER TABLE named RENAME CONSTRAINT one_b TO single_b
+
+statement ok
+DROP TABLE named

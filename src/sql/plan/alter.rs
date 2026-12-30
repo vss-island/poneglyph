@@ -1386,11 +1386,7 @@ impl<'a> Draft<'a> {
         if of_index(name) {
             return self.rename_index(name, to);
         }
-        if has(to) {
-            let table = &self.table.name;
-            let message = format!("constraint \"{to}\" for relation \"{table}\" already exists");
-            return Err(SqlError::new(code::DUPLICATE_OBJECT, message));
-        }
+        self.check_new_constraint(to)?;
         let table = self.table();
         let checks = table.checks.iter_mut().map(|check| &mut check.name);
         let references = table.references.iter_mut().map(|r| &mut r.name);
@@ -1404,6 +1400,10 @@ impl<'a> Draft<'a> {
 
     fn rename_index(&mut self, name: &str, to: &str) -> Result<(), SqlError> {
         self.check_new_name(to)?;
+        let mut indexes = self.indexes.iter();
+        if indexes.any(|(index, i)| i.is_constraint() && index == name) {
+            self.check_new_constraint(to)?;
+        }
         let mut indexes = self.indexes.iter_mut();
         let found = indexes.find(|(index, _)| index == name);
         found.expect("it is there").0 = to.into();
