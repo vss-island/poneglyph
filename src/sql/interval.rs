@@ -116,19 +116,23 @@ impl Sums {
     /// Adds a number of some unit. `fraction` is what comes after the decimal point, with the same sign.
     fn add(&mut self, unit: &str, whole: i64, fraction: f64) -> Parsed<()> {
         let times = |n: i64| whole.checked_mul(n).ok_or(Problem::Range);
-        let months_of_year = |years: f64| (fraction * years * 12.0).round_ties_even() as i64;
+        let plus = |n: i64, more: i64| n.checked_add(more).ok_or(Problem::Range);
+        let months_of = |years: i64| {
+            let part = (fraction * years as f64 * 12.0).round_ties_even() as i64;
+            plus(times(years * 12)?, part)
+        };
         let (months, days, micros) = match unit {
-            "millennium" => (times(12_000)? + months_of_year(1_000.0), 0, 0),
-            "century" => (times(1_200)? + months_of_year(100.0), 0, 0),
-            "decade" => (times(120)? + months_of_year(10.0), 0, 0),
-            "year" => (times(12)? + months_of_year(1.0), 0, 0),
+            "millennium" => (months_of(1_000)?, 0, 0),
+            "century" => (months_of(100)?, 0, 0),
+            "decade" => (months_of(10)?, 0, 0),
+            "year" => (months_of(1)?, 0, 0),
             "month" | "week" => {
                 let is_month = unit == "month";
                 let days = fraction * if is_month { 30.0 } else { 7.0 };
                 let micros = near((days - days.trunc()) * MICROS_PER_DAY as f64);
                 match is_month {
                     true => (whole, days as i64, micros),
-                    false => (0, times(7)? + days as i64, micros),
+                    false => (0, plus(times(7)?, days as i64)?, micros),
                 }
             }
             "day" => (0, whole, near(fraction * MICROS_PER_DAY as f64)),
@@ -247,7 +251,8 @@ fn time(text: &str, fields: Option<Fields>) -> Parsed<i64> {
         [hours, minutes, seconds] => (hours, minutes, seconds),
         _ => return Err(Problem::Syntax),
     };
-    if [hours, minutes].iter().any(|part| part.contains('.')) || seconds.is_empty() {
+    let has_sign = unsigned.contains(['-', '+']);
+    if has_sign || [hours, minutes].iter().any(|part| part.contains('.')) || seconds.is_empty() {
         return Err(Problem::Syntax);
     }
     let (hours, minutes, seconds) = (number(hours)?.0, number(minutes)?.0, number(seconds)?);

@@ -910,6 +910,7 @@ fn json_of_parts(form: JsonForm, parts: &[Value]) -> Result<Value, SqlError> {
         }
     }
     text += end;
+    check_text_len(text.len())?;
     json::check_depth(&text)?;
     Ok(Value::Text(text))
 }

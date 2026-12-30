@@ -249,6 +249,7 @@ fn is_number(word: &str) -> bool {
 
 /// Checks the text of a `json`.
 pub(super) fn check(text: &str) -> Result<(), SqlError> {
+    check_text_len(text.len())?;
     Reader::read(text, false).map(|_| ())
 }
 
@@ -504,12 +505,16 @@ impl Tree {
         }
     }
 
-    fn write_pretty(&self, depth: usize, out: &mut String) {
+    /// The spaces can be much longer than the rest, so this stops when it gets too long.
+    fn write_pretty(&self, depth: usize, out: &mut String) -> Result<(), SqlError> {
         let line = |depth: usize, out: &mut String| {
             let _ = write!(out, "\n{:1$}", "", depth * 4);
         };
         let (open, close) = match self {
-            Self::Scalar(json) => return out.push_str(json),
+            Self::Scalar(json) => {
+                out.push_str(json);
+                return check_text_len(out.len());
+            }
             Self::Array(_) => ('[', ']'),
             Self::Object(_) => ('{', '}'),
         };
@@ -526,19 +531,20 @@ impl Tree {
             Self::Array(items) => {
                 for item in items {
                     begin(out);
-                    item.write_pretty(depth + 1, out);
+                    item.write_pretty(depth + 1, out)?;
                 }
             }
             Self::Object(members) => {
                 for (name, value) in members {
                     begin(out);
                     let _ = write!(out, "{}: ", quoted(name));
-                    value.write_pretty(depth + 1, out);
+                    value.write_pretty(depth + 1, out)?;
                 }
             }
         }
         line(depth, out);
         out.push(close);
+        check_text_len(out.len())
     }
 
     fn without_nulls(self) -> Self {
@@ -690,8 +696,7 @@ impl Jsonb {
 
     pub(super) fn pretty(&self) -> Result<String, SqlError> {
         let mut text = String::new();
-        self.tree()?.write_pretty(0, &mut text);
-        check_text_len(text.len())?;
+        self.tree()?.write_pretty(0, &mut text)?;
         Ok(text)
     }
 

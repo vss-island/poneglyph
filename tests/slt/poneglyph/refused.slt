@@ -301,6 +301,13 @@ DROP TABLE documents
 statement error (54000)
 SELECT ('[' || repeat('1e100000,', 20000) || '1]')::jsonb
 
+# So is the space before each line of a deep value.
+statement error (54000)
+SELECT length(jsonb_pretty((repeat('[', 400) || repeat('0,', 500000) || '0' || repeat(']', 400))::jsonb))
+
+statement error (54000)
+SELECT json_build_array(repeat('x', 16777213)) IS NULL
+
 # JSON can't get too deep in steps either.
 statement error (54001)
 SELECT json_build_array((repeat('[', 500) || repeat(']', 500))::json)
