@@ -1,0 +1,357 @@
+# What pg_dump gets, which doesn't look into the schema `public`.
+statement ok
+CREATE TYPE state AS ENUM ('new', 'Old one')
+
+statement ok
+CREATE SEQUENCE numbers
+
+statement ok
+CREATE TABLE shops (id serial PRIMARY KEY, "Name" text)
+
+statement ok
+CREATE TABLE orders (id bigint PRIMARY KEY DEFAULT nextval('numbers'), shop int REFERENCES shops, state state DEFAULT 'new', states state[], CONSTRAINT c CHECK (state <> 'Old one'::state OR id > 0))
+
+statement ok
+CREATE VIEW open AS WITH shops AS (SELECT * FROM shops) SELECT o.id, shops."Name", o.state FROM orders o JOIN shops ON shops.id = o.shop WHERE state = 'new'::state
+
+statement ok
+CREATE VIEW names AS SELECT shops.*, (SELECT count(*) FROM open) FROM shops
+
+query T
+SELECT pg_get_viewdef('names'::regclass)
+----
+" SELECT\n  shops.*,\n  (SELECT count(*) FROM open)\nFROM\n  shops;"
+
+statement ok
+ALTER TABLE shops RENAME "Name" TO title
+
+statement ok
+ALTER TABLE shops ADD COLUMN more int
+
+statement ok
+ALTER TABLE shops RENAME TO "The shops"
+
+query T
+SELECT definition FROM pg_views WHERE viewname = 'names'
+----
+" SELECT\n  shops.*,\n  (SELECT count(*) FROM open)\nFROM\n  (\n    SELECT\n      id,\n      title AS \"Name\"\n    FROM\n      \"The shops\"\n  ) AS shops;"
+
+query T
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'orders'::regclass ORDER BY conname
+----
+"CHECK (state <> 'Old one'::state OR id > 0)"
+"PRIMARY KEY (id)"
+"FOREIGN KEY (shop) REFERENCES \"The shops\"(id)"
+
+query B
+SELECT pg_table_is_visible('orders'::regclass)
+----
+t
+
+query T
+SELECT set_config('search_path', '', false)
+----
+""
+
+query T
+SELECT current_schemas(false)
+----
+{}
+
+query T
+SELECT current_schemas(true)
+----
+{pg_catalog}
+
+query T
+SELECT pg_get_viewdef('open'::regclass)
+----
+" WITH shops AS (\n  SELECT\n    *\n  FROM\n    (\n      SELECT\n        id,\n        title AS \"Name\"\n      FROM\n        public.\"The shops\"\n    ) AS shops\n)\nSELECT\n  o.id,\n  shops.\"Name\",\n  o.state\nFROM\n  public.orders o\n  JOIN shops ON shops.id = o.shop\nWHERE\n  state = 'new'::public.state;"
+
+query T
+SELECT pg_get_viewdef('names'::regclass)
+----
+" SELECT\n  shops.*,\n  (SELECT count(*) FROM public.open)\nFROM\n  (\n    SELECT\n      id,\n      title AS \"Name\"\n    FROM\n      public.\"The shops\"\n  ) AS shops;"
+
+query T
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'public.orders'::regclass ORDER BY conname
+----
+"CHECK (state <> 'Old one'::public.state OR id > 0)"
+"PRIMARY KEY (id)"
+"FOREIGN KEY (shop) REFERENCES public.\"The shops\"(id)"
+
+query T
+SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef ORDER BY adrelid, adnum
+----
+nextval('public.shops_id_seq'::regclass)
+nextval('public.numbers'::regclass)
+'new'::public.state
+
+query TT
+SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'orders'::regclass AND attnum > 0 ORDER BY attnum
+----
+id bigint
+shop integer
+state public.state
+states public.state[]
+
+query BT
+SELECT pg_table_is_visible('orders'::regclass), 'orders'::regclass
+----
+f public.orders
+
+query TTT
+SELECT classid::regclass, refobjid::regclass, deptype FROM pg_depend WHERE refobjid >= 16384 ORDER BY classid, objid, refobjid
+----
+pg_class "public.\"The shops\"" a
+pg_attrdef "public.\"The shops\"" a
+pg_attrdef public.shops_id_seq n
+pg_attrdef public.numbers n
+pg_attrdef public.orders a
+pg_attrdef public.orders a
+pg_rewrite "public.\"The shops\"" n
+pg_rewrite public.orders n
+pg_rewrite public.open i
+pg_rewrite "public.\"The shops\"" n
+pg_rewrite public.open n
+pg_rewrite public.names i
+
+query TTT
+SELECT ev_class::regclass, rulename, is_instead FROM pg_rewrite ORDER BY ev_class
+----
+public.open _RETURN t
+public.names _RETURN t
+
+statement ok
+RESET search_path
+
+# Exported snapshots are for transactions with REPEATABLE READ.
+statement error (0A000)
+SELECT pg_export_snapshot()
+
+statement ok
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+query B
+SELECT pg_export_snapshot() ~ '^[0-9A-F]{16}-1$'
+----
+t
+
+statement ok
+COMMIT
+
+statement ok
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+statement error (22023)
+SET TRANSACTION SNAPSHOT 'FFFFFFFFFFFFFFFF-1'
+
+statement ok
+ROLLBACK
+
+statement error (0A000)
+CREATE VIEW v AS SELECT last_value FROM numbers
+
+statement error (25P01)
+SET TRANSACTION SNAPSHOT '0000000000000001-1'
+
+# Loading what a dump has gives the same dump again, without more parentheses each time.
+statement ok
+CREATE TABLE defaults (id integer PRIMARY KEY, a timestamptz DEFAULT now() + '1 day'::interval, b timestamptz DEFAULT (now() + '1 day'::INTERVAL), c integer DEFAULT (length('a') + 1) * length(current_setting('search_path')))
+
+query T
+SELECT column_default FROM information_schema.columns WHERE table_name = 'defaults' AND column_name IN ('a', 'b') ORDER BY column_name
+----
+"(now() + '1 day'::INTERVAL)"
+"(now() + '1 day'::INTERVAL)"
+
+# A column can be named with the schema of its table, which has another name or an alias then.
+statement ok
+CREATE TABLE things (id integer PRIMARY KEY, a integer)
+
+statement ok
+CREATE VIEW certain AS SELECT public.things.a, (SELECT public.things.a + 1) FROM public.things WHERE public.things.id > 0
+
+statement ok
+CREATE VIEW every AS SELECT public.things.* FROM public.things
+
+statement ok
+ALTER TABLE things RENAME a TO b
+
+query T
+SELECT replace(pg_get_viewdef('certain'::regclass), chr(10), ' ')
+----
+" SELECT   things.a,   (SELECT things.a + 1) FROM   (     SELECT       id,       b AS a     FROM       public.things   ) AS things WHERE   things.id > 0;"
+
+query T
+SELECT replace(pg_get_viewdef('every'::regclass), chr(10), ' ')
+----
+" SELECT   things.* FROM   (     SELECT       id,       b AS a     FROM       public.things   ) AS things;"
+
+# Names without quotes can be written in any way.
+statement ok
+SET search_path = PUBLIC, "$user", pg_catalog
+
+query TT
+SELECT current_schemas(false), current_schemas(true)
+----
+{public,pg_catalog} {public,pg_catalog}
+
+query T
+SELECT 'things'::regclass
+----
+things
+
+statement ok
+SET search_path = ''
+
+statement ok
+BEGIN
+
+query T
+SELECT 'public.things'::regclass
+----
+public.things
+
+statement ok
+CREATE TABLE public.later (id integer PRIMARY KEY)
+
+query T
+SELECT 'public.later'::regclass
+----
+public.later
+
+statement ok
+ROLLBACK
+
+statement ok
+RESET search_path
+
+# The rows of an emptied table are gone, so a dump must not take it for an empty one.
+statement ok
+INSERT INTO things VALUES (1, 1)
+
+statement ok
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+statement ok
+SELECT 1
+
+statement ok
+LOCK TABLE things IN ACCESS SHARE MODE
+
+connection other
+statement ok
+TRUNCATE things
+
+statement error (40001)
+COPY things TO STDOUT
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+query I
+SELECT count(*) FROM things
+----
+0
+
+statement ok
+TRUNCATE things
+
+statement ok
+INSERT INTO things VALUES (2, 2)
+
+query I
+SELECT count(*) FROM things
+----
+1
+
+statement ok
+COMMIT
+
+# A foreign key can refer to a table that somebody has made after the time of the transaction.
+statement ok
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+query I
+SELECT count(*) FROM things
+----
+1
+
+connection other
+statement ok
+CREATE TABLE parents (id integer PRIMARY KEY)
+
+connection other
+statement ok
+INSERT INTO parents VALUES (1)
+
+statement ok
+CREATE TABLE children (id integer PRIMARY KEY REFERENCES parents)
+
+statement ok
+SAVEPOINT a
+
+statement ok
+INSERT INTO children VALUES (1)
+
+statement error (40001)
+SELECT * FROM parents
+
+statement ok
+ROLLBACK
+
+# A name in WITH can be the one that a table has got since.
+statement ok
+CREATE TABLE early (id integer)
+
+statement ok
+CREATE VIEW both_of_them AS WITH late AS (SELECT 2 AS id) SELECT early.id, late.id AS other FROM early CROSS JOIN late
+
+statement ok
+ALTER TABLE early RENAME TO late
+
+query T
+SELECT replace(pg_get_viewdef('both_of_them'::regclass), chr(10), ' ')
+----
+" WITH late AS (   SELECT     2 AS id ) SELECT   early.id,   late.id AS other FROM   public.late AS early   CROSS JOIN late;"
+
+# It can also be that of a system table.
+statement ok
+ALTER TABLE late RENAME TO pg_class
+
+query T
+SELECT replace(pg_get_viewdef('both_of_them'::regclass), chr(10), ' ')
+----
+" WITH late AS (   SELECT     2 AS id ) SELECT   early.id,   late.id AS other FROM   public.pg_class AS early   CROSS JOIN late;"
+
+# Without the schema, this would be the inner one.
+statement ok
+CREATE TABLE t (a integer)
+
+statement ok
+CREATE VIEW outside AS SELECT (WITH t AS (SELECT 2 AS a) SELECT public.t.a FROM t) AS a, (SELECT public.t.a FROM (SELECT 1) AS u) AS b FROM public.t ORDER BY public.t.a
+
+query T
+SELECT replace(pg_get_viewdef('outside'::regclass), chr(10), ' ')
+----
+" SELECT   (WITH t AS (SELECT 2 AS a) SELECT public.t.a FROM t) AS a,   (SELECT t.a FROM (SELECT 1) AS u) AS b FROM   public.t ORDER BY t.a;"
+
+# The name and the value could come from different calls.
+statement error (0A000)
+SELECT * FROM pg_options_to_table(ARRAY['a=' || nextval('numbers')])
+
+# Postgres shows the first byte. A letter that isn't ASCII has no place in one byte.
+statement ok
+CREATE TABLE "é" (id integer PRIMARY KEY)
+
+query ?
+SELECT relname[0] = '', relname[1] = '', relname[0]::text || 'x' FROM pg_class WHERE relname = 'é'
+----
+t t x
+
+statement ok
+DROP TABLE "é"

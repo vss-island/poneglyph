@@ -831,7 +831,9 @@ fn a_transaction_can_be_read_only() {
         ("BEGIN ISOLATION LEVEL READ UNCOMMITTED", false),
     ] {
         match plan(sql, &none) {
-            Ok(Plan::Begin { read_only }) => assert_eq!(read_only, expected, "{sql}"),
+            Ok(Plan::Begin(modes)) => {
+                assert_eq!(modes.read_only.unwrap_or(false), expected, "{sql}");
+            }
             other => panic!("{sql}: {other:?}"),
         }
     }
@@ -841,7 +843,34 @@ fn a_transaction_can_be_read_only() {
         ("SET TRANSACTION ISOLATION LEVEL READ COMMITTED", None),
     ] {
         match plan(sql, &none) {
-            Ok(Plan::SetTransaction { read_only }) => assert_eq!(read_only, expected, "{sql}"),
+            Ok(Plan::SetTransaction(modes)) => assert_eq!(modes.read_only, expected, "{sql}"),
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_transaction_can_be_repeatable() {
+    let none = no_tables();
+    for (sql, expected) in [
+        ("BEGIN", None),
+        (
+            "BEGIN ISOLATION LEVEL READ COMMITTED",
+            Some("read committed"),
+        ),
+        (
+            "START TRANSACTION READ ONLY, ISOLATION LEVEL REPEATABLE READ",
+            Some("repeatable read"),
+        ),
+        (
+            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+            Some("repeatable read"),
+        ),
+    ] {
+        match plan(sql, &none) {
+            Ok(Plan::Begin(modes) | Plan::SetTransaction(modes)) => {
+                assert_eq!(modes.isolation.as_deref(), expected, "{sql}");
+            }
             other => panic!("{sql}: {other:?}"),
         }
     }

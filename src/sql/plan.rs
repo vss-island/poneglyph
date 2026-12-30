@@ -28,6 +28,7 @@ pub(crate) use explain::{ExplainPlan, plan_explain};
 pub(crate) use index::IndexPlan;
 use index::plan_create_index;
 pub(crate) use operation::{Operation, OperationKind};
+pub(super) use parse::parse_expression;
 pub(crate) use parse::{backup, parse};
 pub(crate) use prepare::{check_preparable, parameter_types, plan_arguments};
 use query::{Untyped, plan_for_update, plan_query};
@@ -36,6 +37,7 @@ pub(crate) use reference::NewReference;
 use sequence::plan_sequence;
 pub(crate) use sequence::{Restart, SequencePlan};
 pub(crate) use settings::SetChange;
+pub(crate) use settings::{FIRST_ISOLATION, ISOLATION, Modes};
 use settings::{plan_reset, plan_set, transaction_modes};
 pub(super) use subquery::plan_subquery;
 pub(crate) use subquery::{Derived, Subquery, SubqueryKind};
@@ -64,7 +66,7 @@ use super::sequence::NewSequence;
 use super::session::Prepared;
 use super::system::{CatalogFunction, Known, SchemaTable};
 use super::value::{Type, Value};
-use crate::numbers::TableNumber;
+use crate::numbers::{TableNumber, Time};
 use crate::shard::MAX_TRANSACTION;
 
 mod alter;
@@ -123,9 +125,7 @@ pub(crate) enum Plan {
     Sequence(SequencePlan),
     Comment(CommentPlan),
     CreateView(ViewPlan),
-    Begin {
-        read_only: bool,
-    },
+    Begin(Modes),
     Commit,
     Rollback,
     Savepoint(String),
@@ -135,9 +135,11 @@ pub(crate) enum Plan {
     RollbackTo(String),
     /// Commands such as `SET` that are accepted and change nothing. Holds the command's name.
     Accepted(&'static str),
-    SetTransaction {
-        read_only: Option<bool>,
-    },
+    SetTransaction(Modes),
+    /// `SET TRANSACTION SNAPSHOT`, with what `pg_export_snapshot` returned.
+    SetSnapshot(Time),
+    /// `LOCK TABLE … IN ACCESS SHARE MODE`, which has nothing to do.
+    LockTable,
     /// `VACUUM`, which has nothing to do.
     Vacuum,
     /// `SET` or `RESET`
@@ -213,12 +215,45 @@ impl Plan {
         matches!(self, Self::Commit | Self::Rollback | Self::RollbackTo(_))
     }
 
+    /// Whether it reads or writes rows, so that a transaction with `REPEATABLE READ` needs the time that it reads as of.
+    pub fn uses_rows(&self) -> bool {
+        matches!(
+            self,
+            Self::Select(_)
+                | Self::SelectForUpdate(_)
+                | Self::Insert(_)
+                | Self::Change(_)
+                | Self::WithChanges(_)
+                | Self::CopyTo(_)
+                | Self::CopyFrom(_)
+                | Self::CreateTableAs(_)
+                | Self::Explain(_)
+                | Self::Execute(_)
+        )
+    }
+
     /// Whether it does the work of an `ALTER TABLE`. That looks at the newest tables anyway, and changes them itself.
     pub fn alters_tables(&self) -> bool {
         match self {
             Self::Alter(_) => true,
             Self::CreateIndex(index) => index.is_unique,
             _ => false,
+        }
+    }
+}
+
+/// `LOCK TABLE`. Nobody can change a table here while a transaction reads it without that one noticing, so a lock that only
+/// says so has nothing to do. It doesn't keep others from `TRUNCATE` either: reading the table then fails with 40001.
+fn plan_lock(lock: &ast::Lock, catalog: &Catalog) -> Result<Plan, SqlError> {
+    for table in &lock.tables {
+        check_maintained(Some(&table.name), &[], catalog)?;
+    }
+    match lock.lock_mode {
+        Some(ast::LockTableMode::AccessShare) => Ok(Plan::LockTable),
+        _ => {
+            let what = "LOCK TABLE with a mode other than ACCESS SHARE";
+            Err(SqlError::unsupported(what)
+                .hint("SELECT … FOR UPDATE keeps others from changing the rows that it reads."))
         }
     }
 }
@@ -579,9 +614,7 @@ pub(crate) fn plan(
             exception: None,
             has_end_keyword: false,
             ..
-        } if statements.is_empty() => Ok(Plan::Begin {
-            read_only: transaction_modes(modes)?.unwrap_or(false),
-        }),
+        } if statements.is_empty() => Ok(Plan::Begin(transaction_modes(modes)?)),
         Sql::Commit {
             chain: false,
             modifier: None,
@@ -621,6 +654,7 @@ pub(crate) fn plan(
             let is_all = name.quote_style.is_none() && name.value.eq_ignore_ascii_case("all");
             Ok(Plan::Deallocate((!is_all).then(|| name_of(name))))
         }
+        Sql::Lock(lock) => plan_lock(lock, catalog),
         // There are no cursors and no notifications, so this has nothing to do. Connection pools send it.
         Sql::Close {
             cursor: ast::CloseCursor::All,
@@ -675,7 +709,7 @@ fn plan_write(
 }
 
 /// Parses a statement to fill with the parts that are understood.
-fn blank_query(sql: &str) -> ast::Query {
+pub(super) fn blank_query(sql: &str) -> ast::Query {
     match parse(sql).map(|mut s| s.pop()) {
         Ok(Some(Sql::Query(query))) => *query,
         other => unreachable!("{other:?}"),

@@ -10,7 +10,17 @@ use crate::sql::bind::{Around, Binder, Scope, Typed, function_name, name_of, set
 use crate::sql::catalog::{Column, Relation};
 use crate::sql::error::{SqlError, code};
 use crate::sql::expr::Expr;
-use crate::sql::value::Type;
+use crate::sql::sequence::Sequence;
+use crate::sql::system::{CatalogFunction, Known};
+use crate::sql::value::{Type, Value};
+
+/// The columns that a sequence has as a table.
+const SEQUENCE_COLUMNS: [(&str, Type); 3] = [
+    ("last_value", Type::Int8),
+    // How many numbers are written down in advance. A node takes them in blocks instead.
+    ("log_cnt", Type::Int8),
+    ("is_called", Type::Bool),
+];
 
 #[derive(Clone, Debug)]
 pub(crate) struct Computed {
@@ -45,6 +55,8 @@ pub(crate) enum SetFunction {
     Pattern(PatternRows),
     /// The numbers of the items of an array. It becomes a [`Series`](Self::Series).
     Subscripts,
+    /// What is on both sides of the first `=` in each text of an array. `pg_options_to_table`
+    Options,
     /// `pg_partition_ancestors`, because no table has any.
     Nothing,
     /// The number of the row that others return, for `WITH ORDINALITY`.
@@ -82,6 +94,28 @@ impl JsonRows {
 }
 
 impl Computed {
+    /// A sequence as a table, as in `SELECT last_value FROM numbers`.
+    pub fn of_sequence(sequence: &Sequence) -> Self {
+        let columns = SEQUENCE_COLUMNS.iter().enumerate();
+        let (columns, args) = columns
+            .map(|(index, (name, ty))| {
+                let args = [sequence.oid(), index as i64].map(|n| Expr::Const(Value::Int(n)));
+                let call = CatalogFunction::SequenceColumn;
+                let call = Expr::Catalog(call, args.into(), Known::default());
+                (Column::new(name, *ty), call)
+            })
+            .unzip();
+        Self {
+            name: sequence.name.clone(),
+            columns,
+            source: Source::Function {
+                function: SetFunction::Unnest,
+                args,
+                is_numbered: false,
+            },
+        }
+    }
+
     pub fn is_function(&self) -> bool {
         matches!(self.source, Source::Function { .. })
     }
@@ -263,6 +297,7 @@ pub(super) fn plan_function(
         args.iter().any(|e| !e.expr.columns().is_empty()) || binder.has_dependent(before);
     let known = match function {
         SetFunction::Json(function) => function.columns(),
+        SetFunction::Options => &["option_name", "option_value"],
         _ => &[],
     };
     let (function, args, types) = binder.bind_set_function(&name, function, args)?;

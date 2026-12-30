@@ -11,7 +11,7 @@
 //! There are no threads. [`Store::work`] does a small part of the writing and merging, and the shard
 //! calls it between requests.
 
-mod cache;
+pub(crate) mod cache;
 mod manifest;
 mod memtable;
 mod run;

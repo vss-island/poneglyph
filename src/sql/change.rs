@@ -29,6 +29,7 @@ use super::undo::Undo;
 use super::value::Value;
 use super::{Database, ledger_error};
 use crate::numbers::{RowPlace, Time};
+use crate::old_rows::Pin;
 use crate::types::{Reject, RowKey, RowRange};
 
 /// A row that a statement has found, and what becomes of it.
@@ -428,6 +429,8 @@ pub(crate) struct OwnRows {
     kept: Mutex<Vec<RowKey>>,
     /// What the connection knows about sequences. `None` if no statement of a client reads these rows.
     pub(super) numbers: Option<Arc<Numbers>>,
+    /// When everything is read as of, with `REPEATABLE READ`.
+    pub as_of: Option<Arc<Pin>>,
     /// How much work it has left to the shards so far, see [`MAX_WORK`].
     work: usize,
     /// The size of all rows that were put here, also of those that later ones have replaced.
@@ -457,6 +460,7 @@ impl Clone for OwnRows {
             looked_at: Mutex::new(copy_of(&self.looked_at)),
             kept: Mutex::new(copy_of(&self.kept)),
             numbers: self.numbers.clone(),
+            as_of: self.as_of.clone(),
             work: self.work,
             bytes: self.bytes,
         }
@@ -678,6 +682,10 @@ impl OwnRows {
 
     /// Whether a shard can do this much more at the commit. If so, that counts.
     pub fn leave_to_shard(&mut self, work: usize) -> bool {
+        // It would change a row that somebody else has changed since.
+        if self.as_of.is_some() {
+            return false;
+        }
         let fits = self.work + work <= MAX_WORK;
         if fits {
             self.work += work;

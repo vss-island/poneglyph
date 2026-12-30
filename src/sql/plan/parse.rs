@@ -92,7 +92,7 @@ pub(crate) fn parse(sql: &str) -> Result<Vec<Sql>, SqlError> {
 }
 
 /// Parses an expression that is stored by itself.
-pub(super) fn parse_expression(sql: &str) -> Result<Ast, SqlError> {
+pub(in crate::sql) fn parse_expression(sql: &str) -> Result<Ast, SqlError> {
     parse_with(sql, |parser| {
         let expression = parser.parse_expr()?;
         parser.expect_token(&Token::EOF)?;
@@ -122,7 +122,7 @@ fn parse_with<T: VisitMut>(
     let dialect = PostgreSqlDialect {};
     let tokens = tokens_of(sql)?;
     check_depth(tokens.iter().map(|t| &t.token))?;
-    let tokens = with_signs(tokens);
+    let tokens = with_conflicts(with_operators(with_signs(tokens)));
     let has_power = tokens.iter().any(|t| t.token == Token::Caret);
     let has_complement = tokens.iter().any(|t| t.token == Token::Tilde);
     let tokens = with_views(with_sequences(with_comments(with_constraints(tokens))));
@@ -701,6 +701,108 @@ fn with_vacuums(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         tokens.retain(|_| !left_out.contains(&place.next().expect("it has no end")));
     }
     tokens
+}
+
+/// Reads `OPERATOR(pg_catalog.=) ANY (…)` as `= ANY (…)`, because the parser knows only one of both at a time.
+fn with_operators(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let word = |token: &Token| match token {
+        Token::Word(w) if w.quote_style.is_none() => w.value.to_ascii_lowercase(),
+        _ => String::new(),
+    };
+    if !tokens.iter().any(|t| word(&t.token) == "operator") {
+        return tokens;
+    }
+    let is_space = |t: &TokenWithSpan| matches!(t.token, Token::Whitespace(_));
+    let places = (0..tokens.len()).filter(|i| !is_space(&tokens[*i]));
+    let places: Vec<_> = places.collect();
+    let mut left_out = HashSet::new();
+    for found in places.windows(7) {
+        let token = |i: usize| &tokens[found[i]].token;
+        if word(token(0)) == "operator"
+            && *token(1) == Token::LParen
+            && word(token(2)) == "pg_catalog"
+            && *token(3) == Token::Period
+            && *token(5) == Token::RParen
+            && ["any", "some", "all"].contains(&word(token(6)).as_str())
+        {
+            left_out.extend([0, 1, 2, 3, 5].map(|i| found[i]));
+        }
+    }
+    let mut place = 0..;
+    tokens.retain(|_| !left_out.contains(&place.next().expect("it has no end")));
+    tokens
+}
+
+/// Puts parentheses around the `SELECT 1` of `INSERT INTO t SELECT 1 ON CONFLICT …`, because the parser takes the `ON` for the
+/// name of the column. If there is anything behind the columns, such as `FROM`, it doesn't.
+fn with_conflicts(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    const CLAUSES: [Keyword; 10] = [
+        Keyword::FROM,
+        Keyword::WHERE,
+        Keyword::GROUP,
+        Keyword::HAVING,
+        Keyword::WINDOW,
+        Keyword::ORDER,
+        Keyword::LIMIT,
+        Keyword::OFFSET,
+        Keyword::FETCH,
+        Keyword::VALUES,
+    ];
+    let keyword = |token: &Token| match token {
+        Token::Word(w) if w.quote_style.is_none() => w.keyword,
+        _ => Keyword::NoKeyword,
+    };
+    if !tokens
+        .iter()
+        .any(|t| keyword(&t.token) == Keyword::CONFLICT)
+    {
+        return tokens;
+    }
+    // For each parenthesis that is open, where the columns of a query begin that has nothing else yet.
+    let mut starts = vec![None];
+    let (mut last, mut last_place) = (Keyword::NoKeyword, 0);
+    let mut around = Vec::new();
+    for (place, token) in tokens.iter().enumerate() {
+        let now = keyword(&token.token);
+        match &token.token {
+            Token::Whitespace(_) => continue,
+            Token::LParen => starts.push(None),
+            Token::RParen if starts.len() > 1 => {
+                starts.pop();
+            }
+            Token::SemiColon => starts = vec![None],
+            _ => {}
+        }
+        let start = starts.last_mut().expect("the first one stays");
+        match now {
+            Keyword::SELECT => *start = Some(place),
+            // It is part of an expression.
+            Keyword::FROM if last == Keyword::DISTINCT => {}
+            Keyword::CONFLICT if last == Keyword::ON => {
+                if let Some(start) = start.take() {
+                    around.push((start, last_place));
+                }
+            }
+            _ if CLAUSES.contains(&now) => *start = None,
+            _ => {}
+        }
+        (last, last_place) = (now, place);
+    }
+    // There can be many of them in a script, so this doesn't move the rest for each.
+    let mut signs: Vec<_> = around
+        .into_iter()
+        .flat_map(|(start, end)| [(start, Token::LParen), (end, Token::RParen)])
+        .collect();
+    signs.sort_by_key(|(place, _)| *place);
+    let mut signs = signs.into_iter().peekable();
+    let mut all = Vec::with_capacity(tokens.len() + signs.len());
+    for (place, token) in tokens.into_iter().enumerate() {
+        while let Some((_, sign)) = signs.next_if(|(before, _)| *before == place) {
+            all.push(TokenWithSpan::new(sign, Span::empty()));
+        }
+        all.push(token);
+    }
+    all
 }
 
 /// Puts an option that changes nothing into `EXPLAIN (SELECT …) …`, because the parser takes the query for a list of

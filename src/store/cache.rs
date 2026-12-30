@@ -28,7 +28,7 @@ pub(super) static SHARED: LazyLock<Cache> = LazyLock::new(|| {
 });
 
 /// How much memory this process can have, on Linux.
-fn memory() -> Option<usize> {
+pub(crate) fn memory() -> Option<usize> {
     let machine = fs::read_to_string("/proc/meminfo").ok()?;
     let line = machine.lines().find_map(|l| l.strip_prefix("MemTotal:"))?;
     let kilobytes: usize = line.trim().strip_suffix("kB")?.trim().parse().ok()?;

@@ -139,6 +139,9 @@ pub(crate) enum Pure {
     JsonMemberNames,
     JsonMemberValues,
     JsonMemberTexts,
+    /// What is before and after the first `=` in each text of an array.
+    OptionNames,
+    OptionValues,
     /// `AT TIME ZONE`: what the clocks of a place show at a moment.
     InZone,
     /// The moment when the clocks of a place show something.
@@ -432,6 +435,23 @@ impl Pure {
                 | Self::JsonMemberTexts,
                 [of, rest @ ..],
             ) => self.of_json(of, rest),
+            (Self::OptionNames | Self::OptionValues, [Value::Array(options)]) => {
+                let of_option = |option: &Value| {
+                    let Text(option) = option else {
+                        return Value::Null;
+                    };
+                    let (name, value) = match option.split_once('=') {
+                        Some((name, value)) => (name, Some(value)),
+                        None => (option.as_str(), None),
+                    };
+                    let wanted = match self {
+                        Self::OptionNames => Some(name),
+                        _ => value,
+                    };
+                    wanted.map_or(Value::Null, |text| Text(text.into()))
+                };
+                Ok(Value::Array(options.iter().map(of_option).collect()))
+            }
             (Self::Format, [of, Text(pattern)]) => {
                 let number = match of {
                     Int(n) => Number::Int4(*n),

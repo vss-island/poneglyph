@@ -121,6 +121,29 @@ There are three ways to do it right. Take the first one that fits:
    Nobody waits for it, not even another `FOR UPDATE` for the same row. Instead, the `COMMIT` fails with 40001 if another transaction
    has changed or deleted a row that it returned. It says nothing about rows that it didn't find, so new ones can appear.
 
+## Read everything as of one time
+
+A statement sees what was committed when it began. So two of them in one transaction can see different things, which is what
+`READ COMMITTED` means. For a report that needs several queries, say that they belong together:
+
+```sql
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT count(*) FROM payments;
+SELECT sum(balance) FROM accounts;   -- of the same time, whatever others do in between
+COMMIT;
+```
+
+- The time is that of the first statement that reads or writes rows, not of the `BEGIN`. The transaction also sees its own changes.
+- If it changes a row that somebody else has changed since that time, the `COMMIT` fails with 40001. Then run it all again. Without `REPEATABLE READ`
+  that is only so in the [cases above](#conflicts-show-up-at-the-commit).
+- As in Postgres, it doesn't notice if a row that it has only read is changed. Read it with `FOR UPDATE`, if that matters.
+- Nobody waits for it. But the rows that others replace meanwhile are kept in memory, and there is only
+  [so much of that](../sql/limits.md#long-reads). So a transaction that reads for a long time while others write a lot can fail with 40001, and the message
+  `too much has changed since the transaction began to read`.
+
+`SET default_transaction_isolation = 'repeatable read'` does this for all later transactions of a connection. A statement without
+`BEGIN` that meets the changes of others then runs again by itself, where Postgres would fail with 40001. `SERIALIZABLE` isn't supported.
+
 ## Savepoints
 
 `SAVEPOINT` lets an application go back to a point in a transaction, also after an error:
@@ -159,8 +182,8 @@ SELECT note FROM payments ORDER BY note;
 
 ## What a transaction sees
 
-- **Each statement sees its own instant,** as with `READ COMMITTED` in Postgres, which is the only level. Ask in one statement what
-  has to fit together.
+- **Each statement sees its own instant,** as with `READ COMMITTED` in Postgres. Ask in one statement what has to fit together, or
+  [read everything as of one time](#read-everything-as-of-one-time).
 - **A transaction sees its own changes.**
 - **Several statements in one message are one transaction,** as in Postgres. But a `CREATE TABLE`, `CREATE INDEX`, `ALTER TABLE`,
   `DROP TABLE` or `DROP INDEX` at the start takes effect at once, and stays if a later one fails. With `BEGIN` it doesn't. Statements
