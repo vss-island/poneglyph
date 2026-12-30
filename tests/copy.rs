@@ -200,14 +200,14 @@ async fn a_large_copy_needs_parts() {
     let server = Server::start(4);
     let client = &server.connect().await;
     client.batch_execute(TABLES).await.unwrap();
-    let line = |i: usize| format!("{i}\t{}\n", "note ".repeat(20));
+    let line = |i: usize| format!("{i}\t{}\n", "note ".repeat(500));
     let data: String = (0..12_000).map(line).collect();
     let copy = "COPY ct (a, b) FROM STDIN";
     let count = async || {
         let count = simple(client, "SELECT count(*) FROM ct").await.unwrap();
         count.0[0][0].parse::<usize>().unwrap()
     };
-    let size = 50_000;
+    let size = 500_000;
     let e = db_error(
         copy_in(client, copy, data.as_bytes(), size)
             .await

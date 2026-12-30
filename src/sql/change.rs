@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use super::catalog::{Catalog, Pending, Reference, Table, encode_row};
 use super::error::SqlError;
 use super::expr::Expr;
+use super::memory::Reserved;
 use super::plan::{Change, MAX_CHANGED, Subquery};
 use super::select::{self, subquery::Answers};
 use super::sequence::Numbers;
@@ -46,21 +47,21 @@ pub(crate) struct Found {
 }
 
 /// Finds the rows that a statement changes. `own` has the earlier changes of the transaction. Also returns the
-/// results of the subqueries.
+/// results of the subqueries, and the memory of the rows, which must be kept as long as they are.
 pub(crate) fn find(
     db: &Database,
     change: &Change,
     params: &[Value],
     now: &Value,
     own: &OwnRows,
-) -> Result<(Vec<Found>, Answers), SqlError> {
-    let memory = change.is_joined().then_some(&db.join_memory);
+) -> Result<(Vec<Found>, Answers, Option<Reserved>), SqlError> {
+    let memory = Some(&db.join_memory);
     let output = select::run_with_answers(db, &change.rows, params, now, memory, own)?;
     let (rows, answers) = (output.rows, output.answers);
     if rows.len() > MAX_CHANGED {
         return Err(ledger_error(Reject::TransactionTooLarge.into()));
     }
-    Ok((found_in(change, rows)?, answers))
+    Ok((found_in(change, rows)?, answers, output.memory))
 }
 
 /// The same for a statement about the row with a complete key, if that takes no waiting.

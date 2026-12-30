@@ -49,6 +49,8 @@ enum Wire {
     Cut,
     /// Nothing arrives, but the connection stays open. What was on its way may arrive later.
     Stalled,
+    /// Only so many bytes get through in a second.
+    Slow(u32),
 }
 
 /// Where a program listens, once it has said so.
@@ -84,7 +86,15 @@ async fn forward(
     mut wire: watch::Receiver<Wire>,
 ) {
     let mut bytes = vec![0; 16 << 10];
+    let mut free = Instant::now();
     while let Ok(n @ 1..) = from.read(&mut bytes).await {
+        let speed = *wire.borrow();
+        if let Wire::Slow(speed) = speed {
+            // It can sleep a bit too long each time.
+            let least = Instant::now() - Duration::from_millis(20);
+            free = free.max(least) + Duration::from_secs(1) * n as u32 / speed;
+            tokio::time::sleep_until(free.into()).await;
+        }
         if wire.wait_for(|w| *w != Wire::Stalled).await.is_err()
             || to.write_all(&bytes[..n]).await.is_err()
         {
@@ -2013,7 +2023,7 @@ async fn strangers_and_huge_requests_disturb_nobody() {
         .await
         .unwrap();
     let row = |note: &str| format!("INSERT INTO notes VALUES ('{}', '{note}')", on_shard(5));
-    let e = text(&one, &row(&"x".repeat(1 << 20))).await.unwrap_err();
+    let e = text(&one, &row(&"x".repeat(25 << 20))).await.unwrap_err();
     assert_eq!(e.code(), Some(&SqlState::PROGRAM_LIMIT_EXCEEDED), "{e:?}");
     text(&one, &row("short")).await.unwrap();
     drop(strangers);
@@ -2378,6 +2388,101 @@ async fn a_lost_machine_loses_nothing_and_the_others_go_on() {
     wait_for(&client, count).await;
     let rows = text(&client, count).await.unwrap();
     assert_eq!(rows, expected.len().to_string());
+}
+
+/// A transaction of 100,000 rows makes records that are far larger than a usual frame. They have to get to all copies, also
+/// to one that was away and to a new one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_transaction_gets_to_all_copies() {
+    let servers = Servers::start_with_copies(4, 3).await;
+    let client = servers.connect(0).await;
+    let sql = "CREATE TABLE notes (id int PRIMARY KEY, n int, note text)";
+    text(&client, sql).await.unwrap();
+    servers.kill(3);
+    let sum = "SELECT count(*), sum(n), min(length(note)) FROM notes";
+    let insert =
+        "INSERT INTO notes SELECT n, 0, repeat('note ', 20) FROM generate_series(1, 100000) n";
+    let start = Instant::now();
+    // If the lost node had led a shard, it first gets another leader.
+    while let Err(e) = text(&client, insert).await {
+        // A client can't know whether a lost connection has kept the rows.
+        if e.code() == Some(&SqlState::UNIQUE_VIOLATION) {
+            break;
+        }
+        assert!(is_outage(&e) && start.elapsed() < PATIENCE, "{e:?}");
+        sleep(Duration::from_millis(50)).await;
+    }
+    wait_for(&client, sum).await;
+    assert_eq!(text(&client, sum).await.unwrap(), "100000|0|100");
+
+    // It comes back and gets what it has missed.
+    servers.launch(3, &[]);
+    servers.ready(3).await;
+    // Twice makes no difference, in case an answer is lost.
+    let update = "UPDATE notes SET n = 1";
+    wait_for(&client, sum).await;
+    let start = Instant::now();
+    while let Err(e) = text(&client, update).await {
+        assert!(is_outage(&e) && start.elapsed() < PATIENCE, "{e:?}");
+        sleep(Duration::from_millis(50)).await;
+    }
+    let (from, to) = {
+        let copies = copies(&servers).await;
+        let of_first = &copies[0];
+        let to = (0..4).find(|node| !of_first.contains(node)).unwrap();
+        (*of_first.iter().find(|node| **node != 0).unwrap(), to)
+    };
+    servers.move_copy(0, from, to).await.unwrap();
+    // The others have to be enough without this one.
+    for lost in [1, 2, 3] {
+        servers.kill(lost);
+        wait_for(&client, sum).await;
+        assert_eq!(text(&client, sum).await.unwrap(), "100000|100000|100");
+        servers.launch(lost, &[]);
+        servers.ready(lost).await;
+    }
+}
+
+/// At 100 Mbit/s, the frame takes longer than the copies wait for a sign of life of their leader.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_transaction_on_a_slow_network_keeps_the_leaders() {
+    let servers = Servers::start_with_copies(3, 3).await;
+    let client = servers.connect(0).await;
+    let sql = "CREATE TABLE notes (id uuid PRIMARY KEY, note text)";
+    text(&client, sql).await.unwrap();
+    let leaders = || {
+        let logs = (0..3).map(|node| fs::read_to_string(servers.log(node)).unwrap());
+        logs.map(|log| log.matches("this node leads").count())
+            .sum::<usize>()
+    };
+    let before = leaders();
+    for wire in servers.wires.values() {
+        wire.send_replace(Wire::Slow(12_500_000));
+    }
+    // All of them are in one shard, and it has to go to both others.
+    let sql = "INSERT INTO notes SELECT (lpad(to_hex(n), 28, '0') || '0002')::uuid, repeat('note ', 26) \
+        FROM generate_series(1, 130000) n";
+    let insert = text(&client, sql);
+    // Reads of all shards wait for the same connections meanwhile, and Raft treats signs of life for them differently.
+    let reads = async {
+        let client = servers.connect(1).await;
+        loop {
+            for shard in 0..SHARDS {
+                let sql = format!(
+                    "SELECT count(*) FROM notes WHERE id = '{}'",
+                    on_shard(shard)
+                );
+                text(&client, &sql).await.unwrap();
+            }
+        }
+    };
+    tokio::select! {
+        result = insert => drop(result.unwrap()),
+        () = reads => {}
+    }
+    assert_eq!(leaders(), before, "a copy took over");
+    let sql = "SELECT count(*) FROM notes";
+    assert_eq!(text(&client, sql).await.unwrap(), "130000");
 }
 
 /// It doesn't know yet that the others go on without it.
