@@ -853,14 +853,17 @@ impl Value {
     }
 
     /// Whether [`Self::load_sorted`] can give back the values of a type as they were. Numerics lose the zeros at their
-    /// end, and floating point numbers the sign of a zero.
+    /// end, floating point numbers the sign of a zero, and intervals which
+    /// days are months.
     pub(crate) fn is_whole_in_keys(ty: Type) -> bool {
         match ty {
             Type::Bool | Type::Int2 | Type::Int4 | Type::Int8 | Type::Text | Type::Uuid => true,
             Type::Timestamptz | Type::Date | Type::Timestamp | Type::Time | Type::Bytea => true,
-            Type::Numeric | Type::Real | Type::Double => false,
+            Type::Numeric | Type::Real | Type::Double | Type::Interval => false,
+            // No index has these.
+            Type::Json | Type::Jsonb => false,
             // No column of a table has these.
-            Type::Oid | Type::Named(_) | Type::Array(_) | Type::Vector(_) | Type::Json => false,
+            Type::Oid | Type::Named(_) | Type::Array(_) | Type::Vector(_) => false,
         }
     }
 
