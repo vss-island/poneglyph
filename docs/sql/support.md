@@ -55,13 +55,15 @@ into the box to search this page.
 | `LOCK TABLE`, advisory locks | No | Nothing in Poneglyph waits for a lock |
 | `BACKUP TO` | Yes | Not in Postgres. See [Backups](../run/backups.md) |
 | `boolean`, `smallint`, `integer`, `bigint`, `numeric` | Yes | See [Data types](types.md) |
-| `text`, `varchar`, `uuid`, `date`, `timestamptz` | Yes | |
-| `real`, `double precision` | No | Use `numeric`, which is exact |
-| `timestamp` without time zone, `time`, `interval` | No | Use `timestamptz`, and `date` with a number of days |
-| `json`, `jsonb`, `bytea`, `char`, enums, ranges | No | `text` holds JSON, but there are no functions to look into it |
+| `real`, `double precision` | Yes | Only for what needn't be exact. See [Money](types.md#money) |
+| `text`, `varchar`, `uuid`, `bytea` | Yes | |
+| `date`, `timestamptz`, `timestamp`, `time` | Yes | Shown in UTC. `AT TIME ZONE` converts to other time zones |
+| `interval`, `time with time zone` | No | A `date` can be added to a number of days |
+| `json`, `jsonb`, `char`, enums, ranges | No | `text` holds JSON, but there are no functions to look into it |
 | Arrays | Partly | In queries and parameters, not as columns |
 | `LIKE`, `ILIKE`, `~`, `~*` | Yes | `SIMILAR TO` doesn't exist. See [Functions and operators](functions.md) |
-| `extract`, `date_trunc`, `to_char`, `substring`, `trim`, `round` | No | Do it in the application |
+| `extract`, `date_trunc`, `substring`, `trim`, `round` and many more | Yes | See [Functions and operators](functions.md) |
+| `to_char`, `regexp_replace` | No | Do it in the application |
 | Prepared statements of the protocol | Yes | The statements `PREPARE` and `EXECUTE` don't exist |
 | Cursors, `LISTEN`, `NOTIFY` | No | |
 | `EXPLAIN`, `ANALYZE`, `VACUUM` | No | There is nothing to vacuum |

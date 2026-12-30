@@ -679,6 +679,23 @@ fn own_name(e: &Ast) -> Option<String> {
             });
             own_name(names.next().unwrap_or(root))
         }
+        Ast::Extract { .. } => Some("extract".into()),
+        Ast::Ceil { .. } => Some("ceil".into()),
+        Ast::Floor { .. } => Some("floor".into()),
+        Ast::Position { .. } => Some("position".into()),
+        Ast::Substring { shorthand, .. } => {
+            let name = if *shorthand { "substr" } else { "substring" };
+            Some(name.into())
+        }
+        Ast::Trim { trim_where, .. } => {
+            let name = match trim_where {
+                None | Some(ast::TrimWhereField::Both) => "btrim",
+                Some(ast::TrimWhereField::Leading) => "ltrim",
+                Some(ast::TrimWhereField::Trailing) => "rtrim",
+            };
+            Some(name.into())
+        }
+        Ast::AtTimeZone { .. } => Some("timezone".into()),
         Ast::Exists { negated: false, .. } => Some("exists".into()),
         // It has the name of its column.
         Ast::Subquery(query) => {
@@ -726,6 +743,10 @@ fn weak_name(e: &Ast) -> Option<String> {
         Type::Int4 => "int4",
         Type::Int8 => "int8",
         Type::Timestamptz => "timestamptz",
+        Type::Timestamp => "timestamp",
+        Type::Time => "time",
+        Type::Real => "float4",
+        Type::Double => "float8",
         Type::Text if *ty != ast::DataType::Text => "varchar",
         ty => ty.name(),
     };

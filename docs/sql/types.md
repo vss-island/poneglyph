@@ -7,16 +7,31 @@
 | `integer` | -2,147,483,648 to 2,147,483,647 | `int`, `int4` |
 | `bigint` | About ±9.2 × 10<sup>18</sup> | `int8` |
 | `numeric`, `numeric(20, 2)` | Decimal numbers, stored exactly | `decimal` |
+| `real` | Floating point numbers with about 6 digits | `float4` |
+| `double precision` | Floating point numbers with about 15 digits | `float8`, `float` |
 | `text` | Text in UTF-8 | |
 | `varchar`, `varchar(40)` | The same, with at most that many characters | `character varying` |
 | `uuid` | 16 bytes, such as `0194d3c0-0000-7000-8000-00000000000a` | |
 | `timestamptz` | A moment in time, to the microsecond | `timestamp with time zone` |
+| `timestamp` | A day and a time, without a time zone | `timestamp without time zone` |
 | `date` | A day from the year 1 to 262142 | |
+| `time` | The time of a day, up to `24:00:00` | `time without time zone` |
+| `bytea` | Any bytes, such as `\x00ff` | |
 
 ## Money
 
-Use `bigint` for the smallest unit, such as cents, or `numeric` with a scale. Both are exact. There are no floating point numbers,
-because those can't hold most amounts exactly.
+Use `bigint` for the smallest unit, such as cents, or `numeric` with a scale. Both are exact. Never use `real` or `double precision`:
+those can't hold most amounts exactly, and their sums can differ a little each time, because they depend on the order of the rows.
+
+```sql
+SELECT 0.1::double precision + 0.2::double precision AS floating, 0.1 + 0.2 AS exact;
+```
+
+```text
+      floating       | exact
+---------------------+-------
+ 0.30000000000000004 |   0.3
+```
 
 `numeric(20, 2)` rounds what has more digits, and an amount with more than 18 digits before the point is an error:
 
@@ -47,7 +62,7 @@ SELECT 7 / 2 AS whole, 7 % 2 AS rest, 7 / 2.0 AS exact;
 
 ## Times and dates
 
-Everything is in UTC. A time needs its seconds, and one that is given with another zone is converted. `current_date` and a cast from `timestamptz` to `date` give
+Everything is in UTC. A `timestamptz` that is given with another zone is converted. `current_date` and a cast from `timestamptz` to `date` give
 the day in UTC:
 
 ```sql
@@ -70,6 +85,38 @@ SELECT '2026-12-28'::date + 14 AS due, '2026-12-28'::date - '2026-11-30'::date A
     due     | days
 ------------+------
  2027-01-11 |   28
+```
+
+Use `timestamptz` for when something happened. A `timestamp` ignores a zone that is given with it, and is taken for UTC when it
+is converted to a `timestamptz`. `AT TIME ZONE` converts between the two in any time zone:
+
+```sql
+SELECT '2026-12-30 10:00:00Z'::timestamptz AT TIME ZONE 'Asia/Tokyo' AS in_tokyo,
+       '2026-12-30 10:00:00'::timestamp AT TIME ZONE 'America/New_York' AS from_new_york;
+```
+
+```text
+      in_tokyo       |     from_new_york
+---------------------+------------------------
+ 2026-12-30 19:00:00 | 2026-12-30 15:00:00+00
+```
+
+All of these types can have a number of decimal places
+for the seconds, such as `timestamp(3)` for milliseconds.
+
+## Binary data
+
+`bytea` has any bytes, written as `\x` and two hexadecimal digits for each. `encode` and `decode` convert them from and to other texts:
+
+```sql
+SELECT decode('UG9uZWdseXBo', 'base64') AS bytes, encode('\x506f6e65676c797068', 'escape') AS text,
+       length('\x506f'::bytea) AS size;
+```
+
+```text
+        bytes         |   text    | size
+----------------------+-----------+------
+ \x506f6e65676c797068 | Poneglyph |    2
 ```
 
 ## Ids

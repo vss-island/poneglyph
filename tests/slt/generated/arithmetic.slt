@@ -11537,3 +11537,7829 @@ query ?
 SELECT CAST(NULL AS numeric) % CAST(NULL AS numeric)
 ----
 NULL
+
+query ?
+SELECT -CAST('-Infinity' AS real), +CAST('-Infinity' AS real)
+----
+Infinity -Infinity
+
+query ?
+SELECT abs(CAST('-Infinity' AS real))
+----
+Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) + CAST('-Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) - CAST('-Infinity' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-Infinity' AS real) * CAST('-Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) / CAST('-Infinity' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('-Infinity' AS real) % CAST('-Infinity' AS real)
+
+query ?
+SELECT CAST('-Infinity' AS real) + CAST('-3.4028235e38' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) - CAST('-3.4028235e38' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) * CAST('-3.4028235e38' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) / CAST('-3.4028235e38' AS real)
+----
+Infinity
+
+query error (42883)
+SELECT CAST('-Infinity' AS real) % CAST('-3.4028235e38' AS real)
+
+query ?
+SELECT CAST('-Infinity' AS real) + CAST('-1.5' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) - CAST('-1.5' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) * CAST('-1.5' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) / CAST('-1.5' AS real)
+----
+Infinity
+
+query error (42883)
+SELECT CAST('-Infinity' AS real) % CAST('-1.5' AS real)
+
+query ?
+SELECT CAST('-Infinity' AS real) + CAST('-1e-45' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) - CAST('-1e-45' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) * CAST('-1e-45' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) / CAST('-1e-45' AS real)
+----
+Infinity
+
+query error (42883)
+SELECT CAST('-Infinity' AS real) % CAST('-1e-45' AS real)
+
+query ?
+SELECT CAST('-Infinity' AS real) + CAST('-0' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) - CAST('-0' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) * CAST('-0' AS real)
+----
+NaN
+
+query error (22012)
+SELECT CAST('-Infinity' AS real) / CAST('-0' AS real)
+
+query error (42883)
+SELECT CAST('-Infinity' AS real) % CAST('-0' AS real)
+
+query ?
+SELECT CAST('-Infinity' AS real) + CAST('0' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) - CAST('0' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) * CAST('0' AS real)
+----
+NaN
+
+query error (22012)
+SELECT CAST('-Infinity' AS real) / CAST('0' AS real)
+
+query error (42883)
+SELECT CAST('-Infinity' AS real) % CAST('0' AS real)
+
+query ?
+SELECT CAST('-Infinity' AS real) + CAST('0.1' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) - CAST('0.1' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) * CAST('0.1' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) / CAST('0.1' AS real)
+----
+-Infinity
+
+query error (42883)
+SELECT CAST('-Infinity' AS real) % CAST('0.1' AS real)
+
+query ?
+SELECT CAST('-Infinity' AS real) + CAST('1' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) - CAST('1' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) * CAST('1' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) / CAST('1' AS real)
+----
+-Infinity
+
+query error (42883)
+SELECT CAST('-Infinity' AS real) % CAST('1' AS real)
+
+query ?
+SELECT CAST('-Infinity' AS real) + CAST('16777216' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) - CAST('16777216' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) * CAST('16777216' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) / CAST('16777216' AS real)
+----
+-Infinity
+
+query error (42883)
+SELECT CAST('-Infinity' AS real) % CAST('16777216' AS real)
+
+query ?
+SELECT CAST('-Infinity' AS real) + CAST('3.4028235e38' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) - CAST('3.4028235e38' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) * CAST('3.4028235e38' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) / CAST('3.4028235e38' AS real)
+----
+-Infinity
+
+query error (42883)
+SELECT CAST('-Infinity' AS real) % CAST('3.4028235e38' AS real)
+
+query ?
+SELECT CAST('-Infinity' AS real) + CAST('Infinity' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-Infinity' AS real) - CAST('Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) * CAST('Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS real) / CAST('Infinity' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('-Infinity' AS real) % CAST('Infinity' AS real)
+
+query ?
+SELECT CAST('-Infinity' AS real) + CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-Infinity' AS real) - CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-Infinity' AS real) * CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-Infinity' AS real) / CAST('NaN' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('-Infinity' AS real) % CAST('NaN' AS real)
+
+query ?
+SELECT CAST('-Infinity' AS real) + CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('-Infinity' AS real) - CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('-Infinity' AS real) * CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('-Infinity' AS real) / CAST(NULL AS real)
+----
+NULL
+
+query error (42883)
+SELECT CAST('-Infinity' AS real) % CAST(NULL AS real)
+
+query ?
+SELECT -CAST('-3.4028235e38' AS real), +CAST('-3.4028235e38' AS real)
+----
+3.4028235e+38 -3.4028235e+38
+
+query ?
+SELECT abs(CAST('-3.4028235e38' AS real))
+----
+3.4028235e+38
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) + CAST('-Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) - CAST('-Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) * CAST('-Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) / CAST('-Infinity' AS real)
+----
+0
+
+query error (42883)
+SELECT CAST('-3.4028235e38' AS real) % CAST('-Infinity' AS real)
+
+query error (22003)
+SELECT CAST('-3.4028235e38' AS real) + CAST('-3.4028235e38' AS real)
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) - CAST('-3.4028235e38' AS real)
+----
+0
+
+query error (22003)
+SELECT CAST('-3.4028235e38' AS real) * CAST('-3.4028235e38' AS real)
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) / CAST('-3.4028235e38' AS real)
+----
+1
+
+query error (42883)
+SELECT CAST('-3.4028235e38' AS real) % CAST('-3.4028235e38' AS real)
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) + CAST('-1.5' AS real)
+----
+-3.4028235e+38
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) - CAST('-1.5' AS real)
+----
+-3.4028235e+38
+
+query error (22003)
+SELECT CAST('-3.4028235e38' AS real) * CAST('-1.5' AS real)
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) / CAST('-1.5' AS real)
+----
+2.268549e+38
+
+query error (42883)
+SELECT CAST('-3.4028235e38' AS real) % CAST('-1.5' AS real)
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) + CAST('-1e-45' AS real)
+----
+-3.4028235e+38
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) - CAST('-1e-45' AS real)
+----
+-3.4028235e+38
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) * CAST('-1e-45' AS real)
+----
+4.7683713e-07
+
+query error (22003)
+SELECT CAST('-3.4028235e38' AS real) / CAST('-1e-45' AS real)
+
+query error (42883)
+SELECT CAST('-3.4028235e38' AS real) % CAST('-1e-45' AS real)
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) + CAST('-0' AS real)
+----
+-3.4028235e+38
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) - CAST('-0' AS real)
+----
+-3.4028235e+38
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) * CAST('-0' AS real)
+----
+0
+
+query error (22012)
+SELECT CAST('-3.4028235e38' AS real) / CAST('-0' AS real)
+
+query error (42883)
+SELECT CAST('-3.4028235e38' AS real) % CAST('-0' AS real)
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) + CAST('0' AS real)
+----
+-3.4028235e+38
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) - CAST('0' AS real)
+----
+-3.4028235e+38
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) * CAST('0' AS real)
+----
+-0
+
+query error (22012)
+SELECT CAST('-3.4028235e38' AS real) / CAST('0' AS real)
+
+query error (42883)
+SELECT CAST('-3.4028235e38' AS real) % CAST('0' AS real)
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) + CAST('0.1' AS real)
+----
+-3.4028235e+38
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) - CAST('0.1' AS real)
+----
+-3.4028235e+38
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) * CAST('0.1' AS real)
+----
+-3.4028235e+37
+
+query error (22003)
+SELECT CAST('-3.4028235e38' AS real) / CAST('0.1' AS real)
+
+query error (42883)
+SELECT CAST('-3.4028235e38' AS real) % CAST('0.1' AS real)
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) + CAST('1' AS real)
+----
+-3.4028235e+38
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) - CAST('1' AS real)
+----
+-3.4028235e+38
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) * CAST('1' AS real)
+----
+-3.4028235e+38
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) / CAST('1' AS real)
+----
+-3.4028235e+38
+
+query error (42883)
+SELECT CAST('-3.4028235e38' AS real) % CAST('1' AS real)
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) + CAST('16777216' AS real)
+----
+-3.4028235e+38
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) - CAST('16777216' AS real)
+----
+-3.4028235e+38
+
+query error (22003)
+SELECT CAST('-3.4028235e38' AS real) * CAST('16777216' AS real)
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) / CAST('16777216' AS real)
+----
+-2.0282408e+31
+
+query error (42883)
+SELECT CAST('-3.4028235e38' AS real) % CAST('16777216' AS real)
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) + CAST('3.4028235e38' AS real)
+----
+0
+
+query error (22003)
+SELECT CAST('-3.4028235e38' AS real) - CAST('3.4028235e38' AS real)
+
+query error (22003)
+SELECT CAST('-3.4028235e38' AS real) * CAST('3.4028235e38' AS real)
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) / CAST('3.4028235e38' AS real)
+----
+-1
+
+query error (42883)
+SELECT CAST('-3.4028235e38' AS real) % CAST('3.4028235e38' AS real)
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) + CAST('Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) - CAST('Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) * CAST('Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) / CAST('Infinity' AS real)
+----
+-0
+
+query error (42883)
+SELECT CAST('-3.4028235e38' AS real) % CAST('Infinity' AS real)
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) + CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) - CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) * CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) / CAST('NaN' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('-3.4028235e38' AS real) % CAST('NaN' AS real)
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) + CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) - CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) * CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) / CAST(NULL AS real)
+----
+NULL
+
+query error (42883)
+SELECT CAST('-3.4028235e38' AS real) % CAST(NULL AS real)
+
+query ?
+SELECT -CAST('-1.5' AS real), +CAST('-1.5' AS real)
+----
+1.5 -1.5
+
+query ?
+SELECT abs(CAST('-1.5' AS real))
+----
+1.5
+
+query ?
+SELECT CAST('-1.5' AS real) + CAST('-Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-1.5' AS real) - CAST('-Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('-1.5' AS real) * CAST('-Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('-1.5' AS real) / CAST('-Infinity' AS real)
+----
+0
+
+query error (42883)
+SELECT CAST('-1.5' AS real) % CAST('-Infinity' AS real)
+
+query ?
+SELECT CAST('-1.5' AS real) + CAST('-3.4028235e38' AS real)
+----
+-3.4028235e+38
+
+query ?
+SELECT CAST('-1.5' AS real) - CAST('-3.4028235e38' AS real)
+----
+3.4028235e+38
+
+query error (22003)
+SELECT CAST('-1.5' AS real) * CAST('-3.4028235e38' AS real)
+
+query ?
+SELECT CAST('-1.5' AS real) / CAST('-3.4028235e38' AS real)
+----
+4.408104e-39
+
+query error (42883)
+SELECT CAST('-1.5' AS real) % CAST('-3.4028235e38' AS real)
+
+query ?
+SELECT CAST('-1.5' AS real) + CAST('-1.5' AS real)
+----
+-3
+
+query ?
+SELECT CAST('-1.5' AS real) - CAST('-1.5' AS real)
+----
+0
+
+query ?
+SELECT CAST('-1.5' AS real) * CAST('-1.5' AS real)
+----
+2.25
+
+query ?
+SELECT CAST('-1.5' AS real) / CAST('-1.5' AS real)
+----
+1
+
+query error (42883)
+SELECT CAST('-1.5' AS real) % CAST('-1.5' AS real)
+
+query ?
+SELECT CAST('-1.5' AS real) + CAST('-1e-45' AS real)
+----
+-1.5
+
+query ?
+SELECT CAST('-1.5' AS real) - CAST('-1e-45' AS real)
+----
+-1.5
+
+query ?
+SELECT CAST('-1.5' AS real) * CAST('-1e-45' AS real)
+----
+3e-45
+
+query error (22003)
+SELECT CAST('-1.5' AS real) / CAST('-1e-45' AS real)
+
+query error (42883)
+SELECT CAST('-1.5' AS real) % CAST('-1e-45' AS real)
+
+query ?
+SELECT CAST('-1.5' AS real) + CAST('-0' AS real)
+----
+-1.5
+
+query ?
+SELECT CAST('-1.5' AS real) - CAST('-0' AS real)
+----
+-1.5
+
+query ?
+SELECT CAST('-1.5' AS real) * CAST('-0' AS real)
+----
+0
+
+query error (22012)
+SELECT CAST('-1.5' AS real) / CAST('-0' AS real)
+
+query error (42883)
+SELECT CAST('-1.5' AS real) % CAST('-0' AS real)
+
+query ?
+SELECT CAST('-1.5' AS real) + CAST('0' AS real)
+----
+-1.5
+
+query ?
+SELECT CAST('-1.5' AS real) - CAST('0' AS real)
+----
+-1.5
+
+query ?
+SELECT CAST('-1.5' AS real) * CAST('0' AS real)
+----
+-0
+
+query error (22012)
+SELECT CAST('-1.5' AS real) / CAST('0' AS real)
+
+query error (42883)
+SELECT CAST('-1.5' AS real) % CAST('0' AS real)
+
+query ?
+SELECT CAST('-1.5' AS real) + CAST('0.1' AS real)
+----
+-1.4
+
+query ?
+SELECT CAST('-1.5' AS real) - CAST('0.1' AS real)
+----
+-1.6
+
+query ?
+SELECT CAST('-1.5' AS real) * CAST('0.1' AS real)
+----
+-0.15
+
+query ?
+SELECT CAST('-1.5' AS real) / CAST('0.1' AS real)
+----
+-15
+
+query error (42883)
+SELECT CAST('-1.5' AS real) % CAST('0.1' AS real)
+
+query ?
+SELECT CAST('-1.5' AS real) + CAST('1' AS real)
+----
+-0.5
+
+query ?
+SELECT CAST('-1.5' AS real) - CAST('1' AS real)
+----
+-2.5
+
+query ?
+SELECT CAST('-1.5' AS real) * CAST('1' AS real)
+----
+-1.5
+
+query ?
+SELECT CAST('-1.5' AS real) / CAST('1' AS real)
+----
+-1.5
+
+query error (42883)
+SELECT CAST('-1.5' AS real) % CAST('1' AS real)
+
+query ?
+SELECT CAST('-1.5' AS real) + CAST('16777216' AS real)
+----
+1.6777214e+07
+
+query ?
+SELECT CAST('-1.5' AS real) - CAST('16777216' AS real)
+----
+-1.6777218e+07
+
+query ?
+SELECT CAST('-1.5' AS real) * CAST('16777216' AS real)
+----
+-2.5165824e+07
+
+query ?
+SELECT CAST('-1.5' AS real) / CAST('16777216' AS real)
+----
+-8.940697e-08
+
+query error (42883)
+SELECT CAST('-1.5' AS real) % CAST('16777216' AS real)
+
+query ?
+SELECT CAST('-1.5' AS real) + CAST('3.4028235e38' AS real)
+----
+3.4028235e+38
+
+query ?
+SELECT CAST('-1.5' AS real) - CAST('3.4028235e38' AS real)
+----
+-3.4028235e+38
+
+query error (22003)
+SELECT CAST('-1.5' AS real) * CAST('3.4028235e38' AS real)
+
+query ?
+SELECT CAST('-1.5' AS real) / CAST('3.4028235e38' AS real)
+----
+-4.408104e-39
+
+query error (42883)
+SELECT CAST('-1.5' AS real) % CAST('3.4028235e38' AS real)
+
+query ?
+SELECT CAST('-1.5' AS real) + CAST('Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('-1.5' AS real) - CAST('Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-1.5' AS real) * CAST('Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-1.5' AS real) / CAST('Infinity' AS real)
+----
+-0
+
+query error (42883)
+SELECT CAST('-1.5' AS real) % CAST('Infinity' AS real)
+
+query ?
+SELECT CAST('-1.5' AS real) + CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-1.5' AS real) - CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-1.5' AS real) * CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-1.5' AS real) / CAST('NaN' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('-1.5' AS real) % CAST('NaN' AS real)
+
+query ?
+SELECT CAST('-1.5' AS real) + CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('-1.5' AS real) - CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('-1.5' AS real) * CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('-1.5' AS real) / CAST(NULL AS real)
+----
+NULL
+
+query error (42883)
+SELECT CAST('-1.5' AS real) % CAST(NULL AS real)
+
+query ?
+SELECT -CAST('-1e-45' AS real), +CAST('-1e-45' AS real)
+----
+1e-45 -1e-45
+
+query ?
+SELECT abs(CAST('-1e-45' AS real))
+----
+1e-45
+
+query ?
+SELECT CAST('-1e-45' AS real) + CAST('-Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-1e-45' AS real) - CAST('-Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('-1e-45' AS real) * CAST('-Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('-1e-45' AS real) / CAST('-Infinity' AS real)
+----
+0
+
+query error (42883)
+SELECT CAST('-1e-45' AS real) % CAST('-Infinity' AS real)
+
+query ?
+SELECT CAST('-1e-45' AS real) + CAST('-3.4028235e38' AS real)
+----
+-3.4028235e+38
+
+query ?
+SELECT CAST('-1e-45' AS real) - CAST('-3.4028235e38' AS real)
+----
+3.4028235e+38
+
+query ?
+SELECT CAST('-1e-45' AS real) * CAST('-3.4028235e38' AS real)
+----
+4.7683713e-07
+
+query error (22003)
+SELECT CAST('-1e-45' AS real) / CAST('-3.4028235e38' AS real)
+
+query error (42883)
+SELECT CAST('-1e-45' AS real) % CAST('-3.4028235e38' AS real)
+
+query ?
+SELECT CAST('-1e-45' AS real) + CAST('-1.5' AS real)
+----
+-1.5
+
+query ?
+SELECT CAST('-1e-45' AS real) - CAST('-1.5' AS real)
+----
+1.5
+
+query ?
+SELECT CAST('-1e-45' AS real) * CAST('-1.5' AS real)
+----
+3e-45
+
+query ?
+SELECT CAST('-1e-45' AS real) / CAST('-1.5' AS real)
+----
+1e-45
+
+query error (42883)
+SELECT CAST('-1e-45' AS real) % CAST('-1.5' AS real)
+
+query ?
+SELECT CAST('-1e-45' AS real) + CAST('-1e-45' AS real)
+----
+-3e-45
+
+query ?
+SELECT CAST('-1e-45' AS real) - CAST('-1e-45' AS real)
+----
+0
+
+query error (22003)
+SELECT CAST('-1e-45' AS real) * CAST('-1e-45' AS real)
+
+query ?
+SELECT CAST('-1e-45' AS real) / CAST('-1e-45' AS real)
+----
+1
+
+query error (42883)
+SELECT CAST('-1e-45' AS real) % CAST('-1e-45' AS real)
+
+query ?
+SELECT CAST('-1e-45' AS real) + CAST('-0' AS real)
+----
+-1e-45
+
+query ?
+SELECT CAST('-1e-45' AS real) - CAST('-0' AS real)
+----
+-1e-45
+
+query ?
+SELECT CAST('-1e-45' AS real) * CAST('-0' AS real)
+----
+0
+
+query error (22012)
+SELECT CAST('-1e-45' AS real) / CAST('-0' AS real)
+
+query error (42883)
+SELECT CAST('-1e-45' AS real) % CAST('-0' AS real)
+
+query ?
+SELECT CAST('-1e-45' AS real) + CAST('0' AS real)
+----
+-1e-45
+
+query ?
+SELECT CAST('-1e-45' AS real) - CAST('0' AS real)
+----
+-1e-45
+
+query ?
+SELECT CAST('-1e-45' AS real) * CAST('0' AS real)
+----
+-0
+
+query error (22012)
+SELECT CAST('-1e-45' AS real) / CAST('0' AS real)
+
+query error (42883)
+SELECT CAST('-1e-45' AS real) % CAST('0' AS real)
+
+query ?
+SELECT CAST('-1e-45' AS real) + CAST('0.1' AS real)
+----
+0.1
+
+query ?
+SELECT CAST('-1e-45' AS real) - CAST('0.1' AS real)
+----
+-0.1
+
+query error (22003)
+SELECT CAST('-1e-45' AS real) * CAST('0.1' AS real)
+
+query ?
+SELECT CAST('-1e-45' AS real) / CAST('0.1' AS real)
+----
+-1.4e-44
+
+query error (42883)
+SELECT CAST('-1e-45' AS real) % CAST('0.1' AS real)
+
+query ?
+SELECT CAST('-1e-45' AS real) + CAST('1' AS real)
+----
+1
+
+query ?
+SELECT CAST('-1e-45' AS real) - CAST('1' AS real)
+----
+-1
+
+query ?
+SELECT CAST('-1e-45' AS real) * CAST('1' AS real)
+----
+-1e-45
+
+query ?
+SELECT CAST('-1e-45' AS real) / CAST('1' AS real)
+----
+-1e-45
+
+query error (42883)
+SELECT CAST('-1e-45' AS real) % CAST('1' AS real)
+
+query ?
+SELECT CAST('-1e-45' AS real) + CAST('16777216' AS real)
+----
+1.6777216e+07
+
+query ?
+SELECT CAST('-1e-45' AS real) - CAST('16777216' AS real)
+----
+-1.6777216e+07
+
+query ?
+SELECT CAST('-1e-45' AS real) * CAST('16777216' AS real)
+----
+-2.3509887e-38
+
+query error (22003)
+SELECT CAST('-1e-45' AS real) / CAST('16777216' AS real)
+
+query error (42883)
+SELECT CAST('-1e-45' AS real) % CAST('16777216' AS real)
+
+query ?
+SELECT CAST('-1e-45' AS real) + CAST('3.4028235e38' AS real)
+----
+3.4028235e+38
+
+query ?
+SELECT CAST('-1e-45' AS real) - CAST('3.4028235e38' AS real)
+----
+-3.4028235e+38
+
+query ?
+SELECT CAST('-1e-45' AS real) * CAST('3.4028235e38' AS real)
+----
+-4.7683713e-07
+
+query error (22003)
+SELECT CAST('-1e-45' AS real) / CAST('3.4028235e38' AS real)
+
+query error (42883)
+SELECT CAST('-1e-45' AS real) % CAST('3.4028235e38' AS real)
+
+query ?
+SELECT CAST('-1e-45' AS real) + CAST('Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('-1e-45' AS real) - CAST('Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-1e-45' AS real) * CAST('Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-1e-45' AS real) / CAST('Infinity' AS real)
+----
+-0
+
+query error (42883)
+SELECT CAST('-1e-45' AS real) % CAST('Infinity' AS real)
+
+query ?
+SELECT CAST('-1e-45' AS real) + CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-1e-45' AS real) - CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-1e-45' AS real) * CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-1e-45' AS real) / CAST('NaN' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('-1e-45' AS real) % CAST('NaN' AS real)
+
+query ?
+SELECT CAST('-1e-45' AS real) + CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('-1e-45' AS real) - CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('-1e-45' AS real) * CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('-1e-45' AS real) / CAST(NULL AS real)
+----
+NULL
+
+query error (42883)
+SELECT CAST('-1e-45' AS real) % CAST(NULL AS real)
+
+query ?
+SELECT -CAST('-0' AS real), +CAST('-0' AS real)
+----
+0 -0
+
+query ?
+SELECT abs(CAST('-0' AS real))
+----
+0
+
+query ?
+SELECT CAST('-0' AS real) + CAST('-Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-0' AS real) - CAST('-Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('-0' AS real) * CAST('-Infinity' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-0' AS real) / CAST('-Infinity' AS real)
+----
+0
+
+query error (42883)
+SELECT CAST('-0' AS real) % CAST('-Infinity' AS real)
+
+query ?
+SELECT CAST('-0' AS real) + CAST('-3.4028235e38' AS real)
+----
+-3.4028235e+38
+
+query ?
+SELECT CAST('-0' AS real) - CAST('-3.4028235e38' AS real)
+----
+3.4028235e+38
+
+query ?
+SELECT CAST('-0' AS real) * CAST('-3.4028235e38' AS real)
+----
+0
+
+query ?
+SELECT CAST('-0' AS real) / CAST('-3.4028235e38' AS real)
+----
+0
+
+query error (42883)
+SELECT CAST('-0' AS real) % CAST('-3.4028235e38' AS real)
+
+query ?
+SELECT CAST('-0' AS real) + CAST('-1.5' AS real)
+----
+-1.5
+
+query ?
+SELECT CAST('-0' AS real) - CAST('-1.5' AS real)
+----
+1.5
+
+query ?
+SELECT CAST('-0' AS real) * CAST('-1.5' AS real)
+----
+0
+
+query ?
+SELECT CAST('-0' AS real) / CAST('-1.5' AS real)
+----
+0
+
+query error (42883)
+SELECT CAST('-0' AS real) % CAST('-1.5' AS real)
+
+query ?
+SELECT CAST('-0' AS real) + CAST('-1e-45' AS real)
+----
+-1e-45
+
+query ?
+SELECT CAST('-0' AS real) - CAST('-1e-45' AS real)
+----
+1e-45
+
+query ?
+SELECT CAST('-0' AS real) * CAST('-1e-45' AS real)
+----
+0
+
+query ?
+SELECT CAST('-0' AS real) / CAST('-1e-45' AS real)
+----
+0
+
+query error (42883)
+SELECT CAST('-0' AS real) % CAST('-1e-45' AS real)
+
+query ?
+SELECT CAST('-0' AS real) + CAST('-0' AS real)
+----
+-0
+
+query ?
+SELECT CAST('-0' AS real) - CAST('-0' AS real)
+----
+0
+
+query ?
+SELECT CAST('-0' AS real) * CAST('-0' AS real)
+----
+0
+
+query error (22012)
+SELECT CAST('-0' AS real) / CAST('-0' AS real)
+
+query error (42883)
+SELECT CAST('-0' AS real) % CAST('-0' AS real)
+
+query ?
+SELECT CAST('-0' AS real) + CAST('0' AS real)
+----
+0
+
+query ?
+SELECT CAST('-0' AS real) - CAST('0' AS real)
+----
+-0
+
+query ?
+SELECT CAST('-0' AS real) * CAST('0' AS real)
+----
+-0
+
+query error (22012)
+SELECT CAST('-0' AS real) / CAST('0' AS real)
+
+query error (42883)
+SELECT CAST('-0' AS real) % CAST('0' AS real)
+
+query ?
+SELECT CAST('-0' AS real) + CAST('0.1' AS real)
+----
+0.1
+
+query ?
+SELECT CAST('-0' AS real) - CAST('0.1' AS real)
+----
+-0.1
+
+query ?
+SELECT CAST('-0' AS real) * CAST('0.1' AS real)
+----
+-0
+
+query ?
+SELECT CAST('-0' AS real) / CAST('0.1' AS real)
+----
+-0
+
+query error (42883)
+SELECT CAST('-0' AS real) % CAST('0.1' AS real)
+
+query ?
+SELECT CAST('-0' AS real) + CAST('1' AS real)
+----
+1
+
+query ?
+SELECT CAST('-0' AS real) - CAST('1' AS real)
+----
+-1
+
+query ?
+SELECT CAST('-0' AS real) * CAST('1' AS real)
+----
+-0
+
+query ?
+SELECT CAST('-0' AS real) / CAST('1' AS real)
+----
+-0
+
+query error (42883)
+SELECT CAST('-0' AS real) % CAST('1' AS real)
+
+query ?
+SELECT CAST('-0' AS real) + CAST('16777216' AS real)
+----
+1.6777216e+07
+
+query ?
+SELECT CAST('-0' AS real) - CAST('16777216' AS real)
+----
+-1.6777216e+07
+
+query ?
+SELECT CAST('-0' AS real) * CAST('16777216' AS real)
+----
+-0
+
+query ?
+SELECT CAST('-0' AS real) / CAST('16777216' AS real)
+----
+-0
+
+query error (42883)
+SELECT CAST('-0' AS real) % CAST('16777216' AS real)
+
+query ?
+SELECT CAST('-0' AS real) + CAST('3.4028235e38' AS real)
+----
+3.4028235e+38
+
+query ?
+SELECT CAST('-0' AS real) - CAST('3.4028235e38' AS real)
+----
+-3.4028235e+38
+
+query ?
+SELECT CAST('-0' AS real) * CAST('3.4028235e38' AS real)
+----
+-0
+
+query ?
+SELECT CAST('-0' AS real) / CAST('3.4028235e38' AS real)
+----
+-0
+
+query error (42883)
+SELECT CAST('-0' AS real) % CAST('3.4028235e38' AS real)
+
+query ?
+SELECT CAST('-0' AS real) + CAST('Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('-0' AS real) - CAST('Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('-0' AS real) * CAST('Infinity' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-0' AS real) / CAST('Infinity' AS real)
+----
+-0
+
+query error (42883)
+SELECT CAST('-0' AS real) % CAST('Infinity' AS real)
+
+query ?
+SELECT CAST('-0' AS real) + CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-0' AS real) - CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-0' AS real) * CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('-0' AS real) / CAST('NaN' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('-0' AS real) % CAST('NaN' AS real)
+
+query ?
+SELECT CAST('-0' AS real) + CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('-0' AS real) - CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('-0' AS real) * CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('-0' AS real) / CAST(NULL AS real)
+----
+NULL
+
+query error (42883)
+SELECT CAST('-0' AS real) % CAST(NULL AS real)
+
+query ?
+SELECT -CAST('0' AS real), +CAST('0' AS real)
+----
+-0 0
+
+query ?
+SELECT abs(CAST('0' AS real))
+----
+0
+
+query ?
+SELECT CAST('0' AS real) + CAST('-Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('0' AS real) - CAST('-Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('0' AS real) * CAST('-Infinity' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('0' AS real) / CAST('-Infinity' AS real)
+----
+-0
+
+query error (42883)
+SELECT CAST('0' AS real) % CAST('-Infinity' AS real)
+
+query ?
+SELECT CAST('0' AS real) + CAST('-3.4028235e38' AS real)
+----
+-3.4028235e+38
+
+query ?
+SELECT CAST('0' AS real) - CAST('-3.4028235e38' AS real)
+----
+3.4028235e+38
+
+query ?
+SELECT CAST('0' AS real) * CAST('-3.4028235e38' AS real)
+----
+-0
+
+query ?
+SELECT CAST('0' AS real) / CAST('-3.4028235e38' AS real)
+----
+-0
+
+query error (42883)
+SELECT CAST('0' AS real) % CAST('-3.4028235e38' AS real)
+
+query ?
+SELECT CAST('0' AS real) + CAST('-1.5' AS real)
+----
+-1.5
+
+query ?
+SELECT CAST('0' AS real) - CAST('-1.5' AS real)
+----
+1.5
+
+query ?
+SELECT CAST('0' AS real) * CAST('-1.5' AS real)
+----
+-0
+
+query ?
+SELECT CAST('0' AS real) / CAST('-1.5' AS real)
+----
+-0
+
+query error (42883)
+SELECT CAST('0' AS real) % CAST('-1.5' AS real)
+
+query ?
+SELECT CAST('0' AS real) + CAST('-1e-45' AS real)
+----
+-1e-45
+
+query ?
+SELECT CAST('0' AS real) - CAST('-1e-45' AS real)
+----
+1e-45
+
+query ?
+SELECT CAST('0' AS real) * CAST('-1e-45' AS real)
+----
+-0
+
+query ?
+SELECT CAST('0' AS real) / CAST('-1e-45' AS real)
+----
+-0
+
+query error (42883)
+SELECT CAST('0' AS real) % CAST('-1e-45' AS real)
+
+query ?
+SELECT CAST('0' AS real) + CAST('-0' AS real)
+----
+0
+
+query ?
+SELECT CAST('0' AS real) - CAST('-0' AS real)
+----
+0
+
+query ?
+SELECT CAST('0' AS real) * CAST('-0' AS real)
+----
+-0
+
+query error (22012)
+SELECT CAST('0' AS real) / CAST('-0' AS real)
+
+query error (42883)
+SELECT CAST('0' AS real) % CAST('-0' AS real)
+
+query ?
+SELECT CAST('0' AS real) + CAST('0' AS real)
+----
+0
+
+query ?
+SELECT CAST('0' AS real) - CAST('0' AS real)
+----
+0
+
+query ?
+SELECT CAST('0' AS real) * CAST('0' AS real)
+----
+0
+
+query error (22012)
+SELECT CAST('0' AS real) / CAST('0' AS real)
+
+query error (42883)
+SELECT CAST('0' AS real) % CAST('0' AS real)
+
+query ?
+SELECT CAST('0' AS real) + CAST('0.1' AS real)
+----
+0.1
+
+query ?
+SELECT CAST('0' AS real) - CAST('0.1' AS real)
+----
+-0.1
+
+query ?
+SELECT CAST('0' AS real) * CAST('0.1' AS real)
+----
+0
+
+query ?
+SELECT CAST('0' AS real) / CAST('0.1' AS real)
+----
+0
+
+query error (42883)
+SELECT CAST('0' AS real) % CAST('0.1' AS real)
+
+query ?
+SELECT CAST('0' AS real) + CAST('1' AS real)
+----
+1
+
+query ?
+SELECT CAST('0' AS real) - CAST('1' AS real)
+----
+-1
+
+query ?
+SELECT CAST('0' AS real) * CAST('1' AS real)
+----
+0
+
+query ?
+SELECT CAST('0' AS real) / CAST('1' AS real)
+----
+0
+
+query error (42883)
+SELECT CAST('0' AS real) % CAST('1' AS real)
+
+query ?
+SELECT CAST('0' AS real) + CAST('16777216' AS real)
+----
+1.6777216e+07
+
+query ?
+SELECT CAST('0' AS real) - CAST('16777216' AS real)
+----
+-1.6777216e+07
+
+query ?
+SELECT CAST('0' AS real) * CAST('16777216' AS real)
+----
+0
+
+query ?
+SELECT CAST('0' AS real) / CAST('16777216' AS real)
+----
+0
+
+query error (42883)
+SELECT CAST('0' AS real) % CAST('16777216' AS real)
+
+query ?
+SELECT CAST('0' AS real) + CAST('3.4028235e38' AS real)
+----
+3.4028235e+38
+
+query ?
+SELECT CAST('0' AS real) - CAST('3.4028235e38' AS real)
+----
+-3.4028235e+38
+
+query ?
+SELECT CAST('0' AS real) * CAST('3.4028235e38' AS real)
+----
+0
+
+query ?
+SELECT CAST('0' AS real) / CAST('3.4028235e38' AS real)
+----
+0
+
+query error (42883)
+SELECT CAST('0' AS real) % CAST('3.4028235e38' AS real)
+
+query ?
+SELECT CAST('0' AS real) + CAST('Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('0' AS real) - CAST('Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('0' AS real) * CAST('Infinity' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('0' AS real) / CAST('Infinity' AS real)
+----
+0
+
+query error (42883)
+SELECT CAST('0' AS real) % CAST('Infinity' AS real)
+
+query ?
+SELECT CAST('0' AS real) + CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('0' AS real) - CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('0' AS real) * CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('0' AS real) / CAST('NaN' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('0' AS real) % CAST('NaN' AS real)
+
+query ?
+SELECT CAST('0' AS real) + CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('0' AS real) - CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('0' AS real) * CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('0' AS real) / CAST(NULL AS real)
+----
+NULL
+
+query error (42883)
+SELECT CAST('0' AS real) % CAST(NULL AS real)
+
+query ?
+SELECT -CAST('0.1' AS real), +CAST('0.1' AS real)
+----
+-0.1 0.1
+
+query ?
+SELECT abs(CAST('0.1' AS real))
+----
+0.1
+
+query ?
+SELECT CAST('0.1' AS real) + CAST('-Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('0.1' AS real) - CAST('-Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('0.1' AS real) * CAST('-Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('0.1' AS real) / CAST('-Infinity' AS real)
+----
+-0
+
+query error (42883)
+SELECT CAST('0.1' AS real) % CAST('-Infinity' AS real)
+
+query ?
+SELECT CAST('0.1' AS real) + CAST('-3.4028235e38' AS real)
+----
+-3.4028235e+38
+
+query ?
+SELECT CAST('0.1' AS real) - CAST('-3.4028235e38' AS real)
+----
+3.4028235e+38
+
+query ?
+SELECT CAST('0.1' AS real) * CAST('-3.4028235e38' AS real)
+----
+-3.4028235e+37
+
+query ?
+SELECT CAST('0.1' AS real) / CAST('-3.4028235e38' AS real)
+----
+-2.93873e-40
+
+query error (42883)
+SELECT CAST('0.1' AS real) % CAST('-3.4028235e38' AS real)
+
+query ?
+SELECT CAST('0.1' AS real) + CAST('-1.5' AS real)
+----
+-1.4
+
+query ?
+SELECT CAST('0.1' AS real) - CAST('-1.5' AS real)
+----
+1.6
+
+query ?
+SELECT CAST('0.1' AS real) * CAST('-1.5' AS real)
+----
+-0.15
+
+query ?
+SELECT CAST('0.1' AS real) / CAST('-1.5' AS real)
+----
+-0.06666667
+
+query error (42883)
+SELECT CAST('0.1' AS real) % CAST('-1.5' AS real)
+
+query ?
+SELECT CAST('0.1' AS real) + CAST('-1e-45' AS real)
+----
+0.1
+
+query ?
+SELECT CAST('0.1' AS real) - CAST('-1e-45' AS real)
+----
+0.1
+
+query error (22003)
+SELECT CAST('0.1' AS real) * CAST('-1e-45' AS real)
+
+query error (22003)
+SELECT CAST('0.1' AS real) / CAST('-1e-45' AS real)
+
+query error (42883)
+SELECT CAST('0.1' AS real) % CAST('-1e-45' AS real)
+
+query ?
+SELECT CAST('0.1' AS real) + CAST('-0' AS real)
+----
+0.1
+
+query ?
+SELECT CAST('0.1' AS real) - CAST('-0' AS real)
+----
+0.1
+
+query ?
+SELECT CAST('0.1' AS real) * CAST('-0' AS real)
+----
+-0
+
+query error (22012)
+SELECT CAST('0.1' AS real) / CAST('-0' AS real)
+
+query error (42883)
+SELECT CAST('0.1' AS real) % CAST('-0' AS real)
+
+query ?
+SELECT CAST('0.1' AS real) + CAST('0' AS real)
+----
+0.1
+
+query ?
+SELECT CAST('0.1' AS real) - CAST('0' AS real)
+----
+0.1
+
+query ?
+SELECT CAST('0.1' AS real) * CAST('0' AS real)
+----
+0
+
+query error (22012)
+SELECT CAST('0.1' AS real) / CAST('0' AS real)
+
+query error (42883)
+SELECT CAST('0.1' AS real) % CAST('0' AS real)
+
+query ?
+SELECT CAST('0.1' AS real) + CAST('0.1' AS real)
+----
+0.2
+
+query ?
+SELECT CAST('0.1' AS real) - CAST('0.1' AS real)
+----
+0
+
+query ?
+SELECT CAST('0.1' AS real) * CAST('0.1' AS real)
+----
+0.010000001
+
+query ?
+SELECT CAST('0.1' AS real) / CAST('0.1' AS real)
+----
+1
+
+query error (42883)
+SELECT CAST('0.1' AS real) % CAST('0.1' AS real)
+
+query ?
+SELECT CAST('0.1' AS real) + CAST('1' AS real)
+----
+1.1
+
+query ?
+SELECT CAST('0.1' AS real) - CAST('1' AS real)
+----
+-0.9
+
+query ?
+SELECT CAST('0.1' AS real) * CAST('1' AS real)
+----
+0.1
+
+query ?
+SELECT CAST('0.1' AS real) / CAST('1' AS real)
+----
+0.1
+
+query error (42883)
+SELECT CAST('0.1' AS real) % CAST('1' AS real)
+
+query ?
+SELECT CAST('0.1' AS real) + CAST('16777216' AS real)
+----
+1.6777216e+07
+
+query ?
+SELECT CAST('0.1' AS real) - CAST('16777216' AS real)
+----
+-1.6777216e+07
+
+query ?
+SELECT CAST('0.1' AS real) * CAST('16777216' AS real)
+----
+1.6777216e+06
+
+query ?
+SELECT CAST('0.1' AS real) / CAST('16777216' AS real)
+----
+5.9604646e-09
+
+query error (42883)
+SELECT CAST('0.1' AS real) % CAST('16777216' AS real)
+
+query ?
+SELECT CAST('0.1' AS real) + CAST('3.4028235e38' AS real)
+----
+3.4028235e+38
+
+query ?
+SELECT CAST('0.1' AS real) - CAST('3.4028235e38' AS real)
+----
+-3.4028235e+38
+
+query ?
+SELECT CAST('0.1' AS real) * CAST('3.4028235e38' AS real)
+----
+3.4028235e+37
+
+query ?
+SELECT CAST('0.1' AS real) / CAST('3.4028235e38' AS real)
+----
+2.93873e-40
+
+query error (42883)
+SELECT CAST('0.1' AS real) % CAST('3.4028235e38' AS real)
+
+query ?
+SELECT CAST('0.1' AS real) + CAST('Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('0.1' AS real) - CAST('Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('0.1' AS real) * CAST('Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('0.1' AS real) / CAST('Infinity' AS real)
+----
+0
+
+query error (42883)
+SELECT CAST('0.1' AS real) % CAST('Infinity' AS real)
+
+query ?
+SELECT CAST('0.1' AS real) + CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('0.1' AS real) - CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('0.1' AS real) * CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('0.1' AS real) / CAST('NaN' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('0.1' AS real) % CAST('NaN' AS real)
+
+query ?
+SELECT CAST('0.1' AS real) + CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('0.1' AS real) - CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('0.1' AS real) * CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('0.1' AS real) / CAST(NULL AS real)
+----
+NULL
+
+query error (42883)
+SELECT CAST('0.1' AS real) % CAST(NULL AS real)
+
+query ?
+SELECT -CAST('1' AS real), +CAST('1' AS real)
+----
+-1 1
+
+query ?
+SELECT abs(CAST('1' AS real))
+----
+1
+
+query ?
+SELECT CAST('1' AS real) + CAST('-Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('1' AS real) - CAST('-Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('1' AS real) * CAST('-Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('1' AS real) / CAST('-Infinity' AS real)
+----
+-0
+
+query error (42883)
+SELECT CAST('1' AS real) % CAST('-Infinity' AS real)
+
+query ?
+SELECT CAST('1' AS real) + CAST('-3.4028235e38' AS real)
+----
+-3.4028235e+38
+
+query ?
+SELECT CAST('1' AS real) - CAST('-3.4028235e38' AS real)
+----
+3.4028235e+38
+
+query ?
+SELECT CAST('1' AS real) * CAST('-3.4028235e38' AS real)
+----
+-3.4028235e+38
+
+query ?
+SELECT CAST('1' AS real) / CAST('-3.4028235e38' AS real)
+----
+-2.938736e-39
+
+query error (42883)
+SELECT CAST('1' AS real) % CAST('-3.4028235e38' AS real)
+
+query ?
+SELECT CAST('1' AS real) + CAST('-1.5' AS real)
+----
+-0.5
+
+query ?
+SELECT CAST('1' AS real) - CAST('-1.5' AS real)
+----
+2.5
+
+query ?
+SELECT CAST('1' AS real) * CAST('-1.5' AS real)
+----
+-1.5
+
+query ?
+SELECT CAST('1' AS real) / CAST('-1.5' AS real)
+----
+-0.6666667
+
+query error (42883)
+SELECT CAST('1' AS real) % CAST('-1.5' AS real)
+
+query ?
+SELECT CAST('1' AS real) + CAST('-1e-45' AS real)
+----
+1
+
+query ?
+SELECT CAST('1' AS real) - CAST('-1e-45' AS real)
+----
+1
+
+query ?
+SELECT CAST('1' AS real) * CAST('-1e-45' AS real)
+----
+-1e-45
+
+query error (22003)
+SELECT CAST('1' AS real) / CAST('-1e-45' AS real)
+
+query error (42883)
+SELECT CAST('1' AS real) % CAST('-1e-45' AS real)
+
+query ?
+SELECT CAST('1' AS real) + CAST('-0' AS real)
+----
+1
+
+query ?
+SELECT CAST('1' AS real) - CAST('-0' AS real)
+----
+1
+
+query ?
+SELECT CAST('1' AS real) * CAST('-0' AS real)
+----
+-0
+
+query error (22012)
+SELECT CAST('1' AS real) / CAST('-0' AS real)
+
+query error (42883)
+SELECT CAST('1' AS real) % CAST('-0' AS real)
+
+query ?
+SELECT CAST('1' AS real) + CAST('0' AS real)
+----
+1
+
+query ?
+SELECT CAST('1' AS real) - CAST('0' AS real)
+----
+1
+
+query ?
+SELECT CAST('1' AS real) * CAST('0' AS real)
+----
+0
+
+query error (22012)
+SELECT CAST('1' AS real) / CAST('0' AS real)
+
+query error (42883)
+SELECT CAST('1' AS real) % CAST('0' AS real)
+
+query ?
+SELECT CAST('1' AS real) + CAST('0.1' AS real)
+----
+1.1
+
+query ?
+SELECT CAST('1' AS real) - CAST('0.1' AS real)
+----
+0.9
+
+query ?
+SELECT CAST('1' AS real) * CAST('0.1' AS real)
+----
+0.1
+
+query ?
+SELECT CAST('1' AS real) / CAST('0.1' AS real)
+----
+10
+
+query error (42883)
+SELECT CAST('1' AS real) % CAST('0.1' AS real)
+
+query ?
+SELECT CAST('1' AS real) + CAST('1' AS real)
+----
+2
+
+query ?
+SELECT CAST('1' AS real) - CAST('1' AS real)
+----
+0
+
+query ?
+SELECT CAST('1' AS real) * CAST('1' AS real)
+----
+1
+
+query ?
+SELECT CAST('1' AS real) / CAST('1' AS real)
+----
+1
+
+query error (42883)
+SELECT CAST('1' AS real) % CAST('1' AS real)
+
+query ?
+SELECT CAST('1' AS real) + CAST('16777216' AS real)
+----
+1.6777216e+07
+
+query ?
+SELECT CAST('1' AS real) - CAST('16777216' AS real)
+----
+-1.6777215e+07
+
+query ?
+SELECT CAST('1' AS real) * CAST('16777216' AS real)
+----
+1.6777216e+07
+
+query ?
+SELECT CAST('1' AS real) / CAST('16777216' AS real)
+----
+5.9604645e-08
+
+query error (42883)
+SELECT CAST('1' AS real) % CAST('16777216' AS real)
+
+query ?
+SELECT CAST('1' AS real) + CAST('3.4028235e38' AS real)
+----
+3.4028235e+38
+
+query ?
+SELECT CAST('1' AS real) - CAST('3.4028235e38' AS real)
+----
+-3.4028235e+38
+
+query ?
+SELECT CAST('1' AS real) * CAST('3.4028235e38' AS real)
+----
+3.4028235e+38
+
+query ?
+SELECT CAST('1' AS real) / CAST('3.4028235e38' AS real)
+----
+2.938736e-39
+
+query error (42883)
+SELECT CAST('1' AS real) % CAST('3.4028235e38' AS real)
+
+query ?
+SELECT CAST('1' AS real) + CAST('Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('1' AS real) - CAST('Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('1' AS real) * CAST('Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('1' AS real) / CAST('Infinity' AS real)
+----
+0
+
+query error (42883)
+SELECT CAST('1' AS real) % CAST('Infinity' AS real)
+
+query ?
+SELECT CAST('1' AS real) + CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('1' AS real) - CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('1' AS real) * CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('1' AS real) / CAST('NaN' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('1' AS real) % CAST('NaN' AS real)
+
+query ?
+SELECT CAST('1' AS real) + CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('1' AS real) - CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('1' AS real) * CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('1' AS real) / CAST(NULL AS real)
+----
+NULL
+
+query error (42883)
+SELECT CAST('1' AS real) % CAST(NULL AS real)
+
+query ?
+SELECT -CAST('16777216' AS real), +CAST('16777216' AS real)
+----
+-1.6777216e+07 1.6777216e+07
+
+query ?
+SELECT abs(CAST('16777216' AS real))
+----
+1.6777216e+07
+
+query ?
+SELECT CAST('16777216' AS real) + CAST('-Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('16777216' AS real) - CAST('-Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('16777216' AS real) * CAST('-Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('16777216' AS real) / CAST('-Infinity' AS real)
+----
+-0
+
+query error (42883)
+SELECT CAST('16777216' AS real) % CAST('-Infinity' AS real)
+
+query ?
+SELECT CAST('16777216' AS real) + CAST('-3.4028235e38' AS real)
+----
+-3.4028235e+38
+
+query ?
+SELECT CAST('16777216' AS real) - CAST('-3.4028235e38' AS real)
+----
+3.4028235e+38
+
+query error (22003)
+SELECT CAST('16777216' AS real) * CAST('-3.4028235e38' AS real)
+
+query ?
+SELECT CAST('16777216' AS real) / CAST('-3.4028235e38' AS real)
+----
+-4.930381e-32
+
+query error (42883)
+SELECT CAST('16777216' AS real) % CAST('-3.4028235e38' AS real)
+
+query ?
+SELECT CAST('16777216' AS real) + CAST('-1.5' AS real)
+----
+1.6777214e+07
+
+query ?
+SELECT CAST('16777216' AS real) - CAST('-1.5' AS real)
+----
+1.6777218e+07
+
+query ?
+SELECT CAST('16777216' AS real) * CAST('-1.5' AS real)
+----
+-2.5165824e+07
+
+query ?
+SELECT CAST('16777216' AS real) / CAST('-1.5' AS real)
+----
+-1.1184811e+07
+
+query error (42883)
+SELECT CAST('16777216' AS real) % CAST('-1.5' AS real)
+
+query ?
+SELECT CAST('16777216' AS real) + CAST('-1e-45' AS real)
+----
+1.6777216e+07
+
+query ?
+SELECT CAST('16777216' AS real) - CAST('-1e-45' AS real)
+----
+1.6777216e+07
+
+query ?
+SELECT CAST('16777216' AS real) * CAST('-1e-45' AS real)
+----
+-2.3509887e-38
+
+query error (22003)
+SELECT CAST('16777216' AS real) / CAST('-1e-45' AS real)
+
+query error (42883)
+SELECT CAST('16777216' AS real) % CAST('-1e-45' AS real)
+
+query ?
+SELECT CAST('16777216' AS real) + CAST('-0' AS real)
+----
+1.6777216e+07
+
+query ?
+SELECT CAST('16777216' AS real) - CAST('-0' AS real)
+----
+1.6777216e+07
+
+query ?
+SELECT CAST('16777216' AS real) * CAST('-0' AS real)
+----
+-0
+
+query error (22012)
+SELECT CAST('16777216' AS real) / CAST('-0' AS real)
+
+query error (42883)
+SELECT CAST('16777216' AS real) % CAST('-0' AS real)
+
+query ?
+SELECT CAST('16777216' AS real) + CAST('0' AS real)
+----
+1.6777216e+07
+
+query ?
+SELECT CAST('16777216' AS real) - CAST('0' AS real)
+----
+1.6777216e+07
+
+query ?
+SELECT CAST('16777216' AS real) * CAST('0' AS real)
+----
+0
+
+query error (22012)
+SELECT CAST('16777216' AS real) / CAST('0' AS real)
+
+query error (42883)
+SELECT CAST('16777216' AS real) % CAST('0' AS real)
+
+query ?
+SELECT CAST('16777216' AS real) + CAST('0.1' AS real)
+----
+1.6777216e+07
+
+query ?
+SELECT CAST('16777216' AS real) - CAST('0.1' AS real)
+----
+1.6777216e+07
+
+query ?
+SELECT CAST('16777216' AS real) * CAST('0.1' AS real)
+----
+1.6777216e+06
+
+query ?
+SELECT CAST('16777216' AS real) / CAST('0.1' AS real)
+----
+1.6777216e+08
+
+query error (42883)
+SELECT CAST('16777216' AS real) % CAST('0.1' AS real)
+
+query ?
+SELECT CAST('16777216' AS real) + CAST('1' AS real)
+----
+1.6777216e+07
+
+query ?
+SELECT CAST('16777216' AS real) - CAST('1' AS real)
+----
+1.6777215e+07
+
+query ?
+SELECT CAST('16777216' AS real) * CAST('1' AS real)
+----
+1.6777216e+07
+
+query ?
+SELECT CAST('16777216' AS real) / CAST('1' AS real)
+----
+1.6777216e+07
+
+query error (42883)
+SELECT CAST('16777216' AS real) % CAST('1' AS real)
+
+query ?
+SELECT CAST('16777216' AS real) + CAST('16777216' AS real)
+----
+3.3554432e+07
+
+query ?
+SELECT CAST('16777216' AS real) - CAST('16777216' AS real)
+----
+0
+
+query ?
+SELECT CAST('16777216' AS real) * CAST('16777216' AS real)
+----
+2.8147498e+14
+
+query ?
+SELECT CAST('16777216' AS real) / CAST('16777216' AS real)
+----
+1
+
+query error (42883)
+SELECT CAST('16777216' AS real) % CAST('16777216' AS real)
+
+query ?
+SELECT CAST('16777216' AS real) + CAST('3.4028235e38' AS real)
+----
+3.4028235e+38
+
+query ?
+SELECT CAST('16777216' AS real) - CAST('3.4028235e38' AS real)
+----
+-3.4028235e+38
+
+query error (22003)
+SELECT CAST('16777216' AS real) * CAST('3.4028235e38' AS real)
+
+query ?
+SELECT CAST('16777216' AS real) / CAST('3.4028235e38' AS real)
+----
+4.930381e-32
+
+query error (42883)
+SELECT CAST('16777216' AS real) % CAST('3.4028235e38' AS real)
+
+query ?
+SELECT CAST('16777216' AS real) + CAST('Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('16777216' AS real) - CAST('Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('16777216' AS real) * CAST('Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('16777216' AS real) / CAST('Infinity' AS real)
+----
+0
+
+query error (42883)
+SELECT CAST('16777216' AS real) % CAST('Infinity' AS real)
+
+query ?
+SELECT CAST('16777216' AS real) + CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('16777216' AS real) - CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('16777216' AS real) * CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('16777216' AS real) / CAST('NaN' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('16777216' AS real) % CAST('NaN' AS real)
+
+query ?
+SELECT CAST('16777216' AS real) + CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('16777216' AS real) - CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('16777216' AS real) * CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('16777216' AS real) / CAST(NULL AS real)
+----
+NULL
+
+query error (42883)
+SELECT CAST('16777216' AS real) % CAST(NULL AS real)
+
+query ?
+SELECT -CAST('3.4028235e38' AS real), +CAST('3.4028235e38' AS real)
+----
+-3.4028235e+38 3.4028235e+38
+
+query ?
+SELECT abs(CAST('3.4028235e38' AS real))
+----
+3.4028235e+38
+
+query ?
+SELECT CAST('3.4028235e38' AS real) + CAST('-Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('3.4028235e38' AS real) - CAST('-Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('3.4028235e38' AS real) * CAST('-Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('3.4028235e38' AS real) / CAST('-Infinity' AS real)
+----
+-0
+
+query error (42883)
+SELECT CAST('3.4028235e38' AS real) % CAST('-Infinity' AS real)
+
+query ?
+SELECT CAST('3.4028235e38' AS real) + CAST('-3.4028235e38' AS real)
+----
+0
+
+query error (22003)
+SELECT CAST('3.4028235e38' AS real) - CAST('-3.4028235e38' AS real)
+
+query error (22003)
+SELECT CAST('3.4028235e38' AS real) * CAST('-3.4028235e38' AS real)
+
+query ?
+SELECT CAST('3.4028235e38' AS real) / CAST('-3.4028235e38' AS real)
+----
+-1
+
+query error (42883)
+SELECT CAST('3.4028235e38' AS real) % CAST('-3.4028235e38' AS real)
+
+query ?
+SELECT CAST('3.4028235e38' AS real) + CAST('-1.5' AS real)
+----
+3.4028235e+38
+
+query ?
+SELECT CAST('3.4028235e38' AS real) - CAST('-1.5' AS real)
+----
+3.4028235e+38
+
+query error (22003)
+SELECT CAST('3.4028235e38' AS real) * CAST('-1.5' AS real)
+
+query ?
+SELECT CAST('3.4028235e38' AS real) / CAST('-1.5' AS real)
+----
+-2.268549e+38
+
+query error (42883)
+SELECT CAST('3.4028235e38' AS real) % CAST('-1.5' AS real)
+
+query ?
+SELECT CAST('3.4028235e38' AS real) + CAST('-1e-45' AS real)
+----
+3.4028235e+38
+
+query ?
+SELECT CAST('3.4028235e38' AS real) - CAST('-1e-45' AS real)
+----
+3.4028235e+38
+
+query ?
+SELECT CAST('3.4028235e38' AS real) * CAST('-1e-45' AS real)
+----
+-4.7683713e-07
+
+query error (22003)
+SELECT CAST('3.4028235e38' AS real) / CAST('-1e-45' AS real)
+
+query error (42883)
+SELECT CAST('3.4028235e38' AS real) % CAST('-1e-45' AS real)
+
+query ?
+SELECT CAST('3.4028235e38' AS real) + CAST('-0' AS real)
+----
+3.4028235e+38
+
+query ?
+SELECT CAST('3.4028235e38' AS real) - CAST('-0' AS real)
+----
+3.4028235e+38
+
+query ?
+SELECT CAST('3.4028235e38' AS real) * CAST('-0' AS real)
+----
+-0
+
+query error (22012)
+SELECT CAST('3.4028235e38' AS real) / CAST('-0' AS real)
+
+query error (42883)
+SELECT CAST('3.4028235e38' AS real) % CAST('-0' AS real)
+
+query ?
+SELECT CAST('3.4028235e38' AS real) + CAST('0' AS real)
+----
+3.4028235e+38
+
+query ?
+SELECT CAST('3.4028235e38' AS real) - CAST('0' AS real)
+----
+3.4028235e+38
+
+query ?
+SELECT CAST('3.4028235e38' AS real) * CAST('0' AS real)
+----
+0
+
+query error (22012)
+SELECT CAST('3.4028235e38' AS real) / CAST('0' AS real)
+
+query error (42883)
+SELECT CAST('3.4028235e38' AS real) % CAST('0' AS real)
+
+query ?
+SELECT CAST('3.4028235e38' AS real) + CAST('0.1' AS real)
+----
+3.4028235e+38
+
+query ?
+SELECT CAST('3.4028235e38' AS real) - CAST('0.1' AS real)
+----
+3.4028235e+38
+
+query ?
+SELECT CAST('3.4028235e38' AS real) * CAST('0.1' AS real)
+----
+3.4028235e+37
+
+query error (22003)
+SELECT CAST('3.4028235e38' AS real) / CAST('0.1' AS real)
+
+query error (42883)
+SELECT CAST('3.4028235e38' AS real) % CAST('0.1' AS real)
+
+query ?
+SELECT CAST('3.4028235e38' AS real) + CAST('1' AS real)
+----
+3.4028235e+38
+
+query ?
+SELECT CAST('3.4028235e38' AS real) - CAST('1' AS real)
+----
+3.4028235e+38
+
+query ?
+SELECT CAST('3.4028235e38' AS real) * CAST('1' AS real)
+----
+3.4028235e+38
+
+query ?
+SELECT CAST('3.4028235e38' AS real) / CAST('1' AS real)
+----
+3.4028235e+38
+
+query error (42883)
+SELECT CAST('3.4028235e38' AS real) % CAST('1' AS real)
+
+query ?
+SELECT CAST('3.4028235e38' AS real) + CAST('16777216' AS real)
+----
+3.4028235e+38
+
+query ?
+SELECT CAST('3.4028235e38' AS real) - CAST('16777216' AS real)
+----
+3.4028235e+38
+
+query error (22003)
+SELECT CAST('3.4028235e38' AS real) * CAST('16777216' AS real)
+
+query ?
+SELECT CAST('3.4028235e38' AS real) / CAST('16777216' AS real)
+----
+2.0282408e+31
+
+query error (42883)
+SELECT CAST('3.4028235e38' AS real) % CAST('16777216' AS real)
+
+query error (22003)
+SELECT CAST('3.4028235e38' AS real) + CAST('3.4028235e38' AS real)
+
+query ?
+SELECT CAST('3.4028235e38' AS real) - CAST('3.4028235e38' AS real)
+----
+0
+
+query error (22003)
+SELECT CAST('3.4028235e38' AS real) * CAST('3.4028235e38' AS real)
+
+query ?
+SELECT CAST('3.4028235e38' AS real) / CAST('3.4028235e38' AS real)
+----
+1
+
+query error (42883)
+SELECT CAST('3.4028235e38' AS real) % CAST('3.4028235e38' AS real)
+
+query ?
+SELECT CAST('3.4028235e38' AS real) + CAST('Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('3.4028235e38' AS real) - CAST('Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('3.4028235e38' AS real) * CAST('Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('3.4028235e38' AS real) / CAST('Infinity' AS real)
+----
+0
+
+query error (42883)
+SELECT CAST('3.4028235e38' AS real) % CAST('Infinity' AS real)
+
+query ?
+SELECT CAST('3.4028235e38' AS real) + CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('3.4028235e38' AS real) - CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('3.4028235e38' AS real) * CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('3.4028235e38' AS real) / CAST('NaN' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('3.4028235e38' AS real) % CAST('NaN' AS real)
+
+query ?
+SELECT CAST('3.4028235e38' AS real) + CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('3.4028235e38' AS real) - CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('3.4028235e38' AS real) * CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('3.4028235e38' AS real) / CAST(NULL AS real)
+----
+NULL
+
+query error (42883)
+SELECT CAST('3.4028235e38' AS real) % CAST(NULL AS real)
+
+query ?
+SELECT -CAST('Infinity' AS real), +CAST('Infinity' AS real)
+----
+-Infinity Infinity
+
+query ?
+SELECT abs(CAST('Infinity' AS real))
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS real) + CAST('-Infinity' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('Infinity' AS real) - CAST('-Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS real) * CAST('-Infinity' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('Infinity' AS real) / CAST('-Infinity' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('Infinity' AS real) % CAST('-Infinity' AS real)
+
+query ?
+SELECT CAST('Infinity' AS real) + CAST('-3.4028235e38' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS real) - CAST('-3.4028235e38' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS real) * CAST('-3.4028235e38' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('Infinity' AS real) / CAST('-3.4028235e38' AS real)
+----
+-Infinity
+
+query error (42883)
+SELECT CAST('Infinity' AS real) % CAST('-3.4028235e38' AS real)
+
+query ?
+SELECT CAST('Infinity' AS real) + CAST('-1.5' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS real) - CAST('-1.5' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS real) * CAST('-1.5' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('Infinity' AS real) / CAST('-1.5' AS real)
+----
+-Infinity
+
+query error (42883)
+SELECT CAST('Infinity' AS real) % CAST('-1.5' AS real)
+
+query ?
+SELECT CAST('Infinity' AS real) + CAST('-1e-45' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS real) - CAST('-1e-45' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS real) * CAST('-1e-45' AS real)
+----
+-Infinity
+
+query ?
+SELECT CAST('Infinity' AS real) / CAST('-1e-45' AS real)
+----
+-Infinity
+
+query error (42883)
+SELECT CAST('Infinity' AS real) % CAST('-1e-45' AS real)
+
+query ?
+SELECT CAST('Infinity' AS real) + CAST('-0' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS real) - CAST('-0' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS real) * CAST('-0' AS real)
+----
+NaN
+
+query error (22012)
+SELECT CAST('Infinity' AS real) / CAST('-0' AS real)
+
+query error (42883)
+SELECT CAST('Infinity' AS real) % CAST('-0' AS real)
+
+query ?
+SELECT CAST('Infinity' AS real) + CAST('0' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS real) - CAST('0' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS real) * CAST('0' AS real)
+----
+NaN
+
+query error (22012)
+SELECT CAST('Infinity' AS real) / CAST('0' AS real)
+
+query error (42883)
+SELECT CAST('Infinity' AS real) % CAST('0' AS real)
+
+query ?
+SELECT CAST('Infinity' AS real) + CAST('0.1' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS real) - CAST('0.1' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS real) * CAST('0.1' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS real) / CAST('0.1' AS real)
+----
+Infinity
+
+query error (42883)
+SELECT CAST('Infinity' AS real) % CAST('0.1' AS real)
+
+query ?
+SELECT CAST('Infinity' AS real) + CAST('1' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS real) - CAST('1' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS real) * CAST('1' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS real) / CAST('1' AS real)
+----
+Infinity
+
+query error (42883)
+SELECT CAST('Infinity' AS real) % CAST('1' AS real)
+
+query ?
+SELECT CAST('Infinity' AS real) + CAST('16777216' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS real) - CAST('16777216' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS real) * CAST('16777216' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS real) / CAST('16777216' AS real)
+----
+Infinity
+
+query error (42883)
+SELECT CAST('Infinity' AS real) % CAST('16777216' AS real)
+
+query ?
+SELECT CAST('Infinity' AS real) + CAST('3.4028235e38' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS real) - CAST('3.4028235e38' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS real) * CAST('3.4028235e38' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS real) / CAST('3.4028235e38' AS real)
+----
+Infinity
+
+query error (42883)
+SELECT CAST('Infinity' AS real) % CAST('3.4028235e38' AS real)
+
+query ?
+SELECT CAST('Infinity' AS real) + CAST('Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS real) - CAST('Infinity' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('Infinity' AS real) * CAST('Infinity' AS real)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS real) / CAST('Infinity' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('Infinity' AS real) % CAST('Infinity' AS real)
+
+query ?
+SELECT CAST('Infinity' AS real) + CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('Infinity' AS real) - CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('Infinity' AS real) * CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('Infinity' AS real) / CAST('NaN' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('Infinity' AS real) % CAST('NaN' AS real)
+
+query ?
+SELECT CAST('Infinity' AS real) + CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('Infinity' AS real) - CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('Infinity' AS real) * CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('Infinity' AS real) / CAST(NULL AS real)
+----
+NULL
+
+query error (42883)
+SELECT CAST('Infinity' AS real) % CAST(NULL AS real)
+
+query ?
+SELECT -CAST('NaN' AS real), +CAST('NaN' AS real)
+----
+NaN NaN
+
+query ?
+SELECT abs(CAST('NaN' AS real))
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) + CAST('-Infinity' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) - CAST('-Infinity' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) * CAST('-Infinity' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) / CAST('-Infinity' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS real) % CAST('-Infinity' AS real)
+
+query ?
+SELECT CAST('NaN' AS real) + CAST('-3.4028235e38' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) - CAST('-3.4028235e38' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) * CAST('-3.4028235e38' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) / CAST('-3.4028235e38' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS real) % CAST('-3.4028235e38' AS real)
+
+query ?
+SELECT CAST('NaN' AS real) + CAST('-1.5' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) - CAST('-1.5' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) * CAST('-1.5' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) / CAST('-1.5' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS real) % CAST('-1.5' AS real)
+
+query ?
+SELECT CAST('NaN' AS real) + CAST('-1e-45' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) - CAST('-1e-45' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) * CAST('-1e-45' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) / CAST('-1e-45' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS real) % CAST('-1e-45' AS real)
+
+query ?
+SELECT CAST('NaN' AS real) + CAST('-0' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) - CAST('-0' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) * CAST('-0' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) / CAST('-0' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS real) % CAST('-0' AS real)
+
+query ?
+SELECT CAST('NaN' AS real) + CAST('0' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) - CAST('0' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) * CAST('0' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) / CAST('0' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS real) % CAST('0' AS real)
+
+query ?
+SELECT CAST('NaN' AS real) + CAST('0.1' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) - CAST('0.1' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) * CAST('0.1' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) / CAST('0.1' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS real) % CAST('0.1' AS real)
+
+query ?
+SELECT CAST('NaN' AS real) + CAST('1' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) - CAST('1' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) * CAST('1' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) / CAST('1' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS real) % CAST('1' AS real)
+
+query ?
+SELECT CAST('NaN' AS real) + CAST('16777216' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) - CAST('16777216' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) * CAST('16777216' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) / CAST('16777216' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS real) % CAST('16777216' AS real)
+
+query ?
+SELECT CAST('NaN' AS real) + CAST('3.4028235e38' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) - CAST('3.4028235e38' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) * CAST('3.4028235e38' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) / CAST('3.4028235e38' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS real) % CAST('3.4028235e38' AS real)
+
+query ?
+SELECT CAST('NaN' AS real) + CAST('Infinity' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) - CAST('Infinity' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) * CAST('Infinity' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) / CAST('Infinity' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS real) % CAST('Infinity' AS real)
+
+query ?
+SELECT CAST('NaN' AS real) + CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) - CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) * CAST('NaN' AS real)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS real) / CAST('NaN' AS real)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS real) % CAST('NaN' AS real)
+
+query ?
+SELECT CAST('NaN' AS real) + CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('NaN' AS real) - CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('NaN' AS real) * CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST('NaN' AS real) / CAST(NULL AS real)
+----
+NULL
+
+query error (42883)
+SELECT CAST('NaN' AS real) % CAST(NULL AS real)
+
+query ?
+SELECT -CAST(NULL AS real), +CAST(NULL AS real)
+----
+NULL NULL
+
+query ?
+SELECT abs(CAST(NULL AS real))
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) + CAST('-Infinity' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) - CAST('-Infinity' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) * CAST('-Infinity' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) / CAST('-Infinity' AS real)
+----
+NULL
+
+query error (42883)
+SELECT CAST(NULL AS real) % CAST('-Infinity' AS real)
+
+query ?
+SELECT CAST(NULL AS real) + CAST('-3.4028235e38' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) - CAST('-3.4028235e38' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) * CAST('-3.4028235e38' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) / CAST('-3.4028235e38' AS real)
+----
+NULL
+
+query error (42883)
+SELECT CAST(NULL AS real) % CAST('-3.4028235e38' AS real)
+
+query ?
+SELECT CAST(NULL AS real) + CAST('-1.5' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) - CAST('-1.5' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) * CAST('-1.5' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) / CAST('-1.5' AS real)
+----
+NULL
+
+query error (42883)
+SELECT CAST(NULL AS real) % CAST('-1.5' AS real)
+
+query ?
+SELECT CAST(NULL AS real) + CAST('-1e-45' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) - CAST('-1e-45' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) * CAST('-1e-45' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) / CAST('-1e-45' AS real)
+----
+NULL
+
+query error (42883)
+SELECT CAST(NULL AS real) % CAST('-1e-45' AS real)
+
+query ?
+SELECT CAST(NULL AS real) + CAST('-0' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) - CAST('-0' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) * CAST('-0' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) / CAST('-0' AS real)
+----
+NULL
+
+query error (42883)
+SELECT CAST(NULL AS real) % CAST('-0' AS real)
+
+query ?
+SELECT CAST(NULL AS real) + CAST('0' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) - CAST('0' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) * CAST('0' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) / CAST('0' AS real)
+----
+NULL
+
+query error (42883)
+SELECT CAST(NULL AS real) % CAST('0' AS real)
+
+query ?
+SELECT CAST(NULL AS real) + CAST('0.1' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) - CAST('0.1' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) * CAST('0.1' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) / CAST('0.1' AS real)
+----
+NULL
+
+query error (42883)
+SELECT CAST(NULL AS real) % CAST('0.1' AS real)
+
+query ?
+SELECT CAST(NULL AS real) + CAST('1' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) - CAST('1' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) * CAST('1' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) / CAST('1' AS real)
+----
+NULL
+
+query error (42883)
+SELECT CAST(NULL AS real) % CAST('1' AS real)
+
+query ?
+SELECT CAST(NULL AS real) + CAST('16777216' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) - CAST('16777216' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) * CAST('16777216' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) / CAST('16777216' AS real)
+----
+NULL
+
+query error (42883)
+SELECT CAST(NULL AS real) % CAST('16777216' AS real)
+
+query ?
+SELECT CAST(NULL AS real) + CAST('3.4028235e38' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) - CAST('3.4028235e38' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) * CAST('3.4028235e38' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) / CAST('3.4028235e38' AS real)
+----
+NULL
+
+query error (42883)
+SELECT CAST(NULL AS real) % CAST('3.4028235e38' AS real)
+
+query ?
+SELECT CAST(NULL AS real) + CAST('Infinity' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) - CAST('Infinity' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) * CAST('Infinity' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) / CAST('Infinity' AS real)
+----
+NULL
+
+query error (42883)
+SELECT CAST(NULL AS real) % CAST('Infinity' AS real)
+
+query ?
+SELECT CAST(NULL AS real) + CAST('NaN' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) - CAST('NaN' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) * CAST('NaN' AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) / CAST('NaN' AS real)
+----
+NULL
+
+query error (42883)
+SELECT CAST(NULL AS real) % CAST('NaN' AS real)
+
+query ?
+SELECT CAST(NULL AS real) + CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) - CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) * CAST(NULL AS real)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS real) / CAST(NULL AS real)
+----
+NULL
+
+query error (42883)
+SELECT CAST(NULL AS real) % CAST(NULL AS real)
+
+query ?
+SELECT -CAST('-Infinity' AS double precision), +CAST('-Infinity' AS double precision)
+----
+Infinity -Infinity
+
+query ?
+SELECT abs(CAST('-Infinity' AS double precision))
+----
+Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) + CAST('-Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) - CAST('-Infinity' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-Infinity' AS double precision) * CAST('-Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) / CAST('-Infinity' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('-Infinity' AS double precision) % CAST('-Infinity' AS double precision)
+
+query ?
+SELECT CAST('-Infinity' AS double precision) + CAST('-1.7976931348623157e308' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) - CAST('-1.7976931348623157e308' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) * CAST('-1.7976931348623157e308' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) / CAST('-1.7976931348623157e308' AS double precision)
+----
+Infinity
+
+query error (42883)
+SELECT CAST('-Infinity' AS double precision) % CAST('-1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('-Infinity' AS double precision) + CAST('-1.5' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) - CAST('-1.5' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) * CAST('-1.5' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) / CAST('-1.5' AS double precision)
+----
+Infinity
+
+query error (42883)
+SELECT CAST('-Infinity' AS double precision) % CAST('-1.5' AS double precision)
+
+query ?
+SELECT CAST('-Infinity' AS double precision) + CAST('-5e-324' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) - CAST('-5e-324' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) * CAST('-5e-324' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) / CAST('-5e-324' AS double precision)
+----
+Infinity
+
+query error (42883)
+SELECT CAST('-Infinity' AS double precision) % CAST('-5e-324' AS double precision)
+
+query ?
+SELECT CAST('-Infinity' AS double precision) + CAST('-0' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) - CAST('-0' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) * CAST('-0' AS double precision)
+----
+NaN
+
+query error (22012)
+SELECT CAST('-Infinity' AS double precision) / CAST('-0' AS double precision)
+
+query error (42883)
+SELECT CAST('-Infinity' AS double precision) % CAST('-0' AS double precision)
+
+query ?
+SELECT CAST('-Infinity' AS double precision) + CAST('0' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) - CAST('0' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) * CAST('0' AS double precision)
+----
+NaN
+
+query error (22012)
+SELECT CAST('-Infinity' AS double precision) / CAST('0' AS double precision)
+
+query error (42883)
+SELECT CAST('-Infinity' AS double precision) % CAST('0' AS double precision)
+
+query ?
+SELECT CAST('-Infinity' AS double precision) + CAST('0.1' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) - CAST('0.1' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) * CAST('0.1' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) / CAST('0.1' AS double precision)
+----
+-Infinity
+
+query error (42883)
+SELECT CAST('-Infinity' AS double precision) % CAST('0.1' AS double precision)
+
+query ?
+SELECT CAST('-Infinity' AS double precision) + CAST('1' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) - CAST('1' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) * CAST('1' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) / CAST('1' AS double precision)
+----
+-Infinity
+
+query error (42883)
+SELECT CAST('-Infinity' AS double precision) % CAST('1' AS double precision)
+
+query ?
+SELECT CAST('-Infinity' AS double precision) + CAST('9007199254740992' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) - CAST('9007199254740992' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) * CAST('9007199254740992' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) / CAST('9007199254740992' AS double precision)
+----
+-Infinity
+
+query error (42883)
+SELECT CAST('-Infinity' AS double precision) % CAST('9007199254740992' AS double precision)
+
+query ?
+SELECT CAST('-Infinity' AS double precision) + CAST('1.7976931348623157e308' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) - CAST('1.7976931348623157e308' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) * CAST('1.7976931348623157e308' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) / CAST('1.7976931348623157e308' AS double precision)
+----
+-Infinity
+
+query error (42883)
+SELECT CAST('-Infinity' AS double precision) % CAST('1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('-Infinity' AS double precision) + CAST('Infinity' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-Infinity' AS double precision) - CAST('Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) * CAST('Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-Infinity' AS double precision) / CAST('Infinity' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('-Infinity' AS double precision) % CAST('Infinity' AS double precision)
+
+query ?
+SELECT CAST('-Infinity' AS double precision) + CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-Infinity' AS double precision) - CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-Infinity' AS double precision) * CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-Infinity' AS double precision) / CAST('NaN' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('-Infinity' AS double precision) % CAST('NaN' AS double precision)
+
+query ?
+SELECT CAST('-Infinity' AS double precision) + CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('-Infinity' AS double precision) - CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('-Infinity' AS double precision) * CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('-Infinity' AS double precision) / CAST(NULL AS double precision)
+----
+NULL
+
+query error (42883)
+SELECT CAST('-Infinity' AS double precision) % CAST(NULL AS double precision)
+
+query ?
+SELECT -CAST('-1.7976931348623157e308' AS double precision), +CAST('-1.7976931348623157e308' AS double precision)
+----
+1.7976931348623157e+308 -1.7976931348623157e+308
+
+query ?
+SELECT abs(CAST('-1.7976931348623157e308' AS double precision))
+----
+1.7976931348623157e+308
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) + CAST('-Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) - CAST('-Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) * CAST('-Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) / CAST('-Infinity' AS double precision)
+----
+0
+
+query error (42883)
+SELECT CAST('-1.7976931348623157e308' AS double precision) % CAST('-Infinity' AS double precision)
+
+query error (22003)
+SELECT CAST('-1.7976931348623157e308' AS double precision) + CAST('-1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) - CAST('-1.7976931348623157e308' AS double precision)
+----
+0
+
+query error (22003)
+SELECT CAST('-1.7976931348623157e308' AS double precision) * CAST('-1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) / CAST('-1.7976931348623157e308' AS double precision)
+----
+1
+
+query error (42883)
+SELECT CAST('-1.7976931348623157e308' AS double precision) % CAST('-1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) + CAST('-1.5' AS double precision)
+----
+-1.7976931348623157e+308
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) - CAST('-1.5' AS double precision)
+----
+-1.7976931348623157e+308
+
+query error (22003)
+SELECT CAST('-1.7976931348623157e308' AS double precision) * CAST('-1.5' AS double precision)
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) / CAST('-1.5' AS double precision)
+----
+1.1984620899082105e+308
+
+query error (42883)
+SELECT CAST('-1.7976931348623157e308' AS double precision) % CAST('-1.5' AS double precision)
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) + CAST('-5e-324' AS double precision)
+----
+-1.7976931348623157e+308
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) - CAST('-5e-324' AS double precision)
+----
+-1.7976931348623157e+308
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) * CAST('-5e-324' AS double precision)
+----
+8.881784197001251e-16
+
+query error (22003)
+SELECT CAST('-1.7976931348623157e308' AS double precision) / CAST('-5e-324' AS double precision)
+
+query error (42883)
+SELECT CAST('-1.7976931348623157e308' AS double precision) % CAST('-5e-324' AS double precision)
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) + CAST('-0' AS double precision)
+----
+-1.7976931348623157e+308
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) - CAST('-0' AS double precision)
+----
+-1.7976931348623157e+308
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) * CAST('-0' AS double precision)
+----
+0
+
+query error (22012)
+SELECT CAST('-1.7976931348623157e308' AS double precision) / CAST('-0' AS double precision)
+
+query error (42883)
+SELECT CAST('-1.7976931348623157e308' AS double precision) % CAST('-0' AS double precision)
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) + CAST('0' AS double precision)
+----
+-1.7976931348623157e+308
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) - CAST('0' AS double precision)
+----
+-1.7976931348623157e+308
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) * CAST('0' AS double precision)
+----
+-0
+
+query error (22012)
+SELECT CAST('-1.7976931348623157e308' AS double precision) / CAST('0' AS double precision)
+
+query error (42883)
+SELECT CAST('-1.7976931348623157e308' AS double precision) % CAST('0' AS double precision)
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) + CAST('0.1' AS double precision)
+----
+-1.7976931348623157e+308
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) - CAST('0.1' AS double precision)
+----
+-1.7976931348623157e+308
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) * CAST('0.1' AS double precision)
+----
+-1.7976931348623158e+307
+
+query error (22003)
+SELECT CAST('-1.7976931348623157e308' AS double precision) / CAST('0.1' AS double precision)
+
+query error (42883)
+SELECT CAST('-1.7976931348623157e308' AS double precision) % CAST('0.1' AS double precision)
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) + CAST('1' AS double precision)
+----
+-1.7976931348623157e+308
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) - CAST('1' AS double precision)
+----
+-1.7976931348623157e+308
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) * CAST('1' AS double precision)
+----
+-1.7976931348623157e+308
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) / CAST('1' AS double precision)
+----
+-1.7976931348623157e+308
+
+query error (42883)
+SELECT CAST('-1.7976931348623157e308' AS double precision) % CAST('1' AS double precision)
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) + CAST('9007199254740992' AS double precision)
+----
+-1.7976931348623157e+308
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) - CAST('9007199254740992' AS double precision)
+----
+-1.7976931348623157e+308
+
+query error (22003)
+SELECT CAST('-1.7976931348623157e308' AS double precision) * CAST('9007199254740992' AS double precision)
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) / CAST('9007199254740992' AS double precision)
+----
+-1.9958403095347196e+292
+
+query error (42883)
+SELECT CAST('-1.7976931348623157e308' AS double precision) % CAST('9007199254740992' AS double precision)
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) + CAST('1.7976931348623157e308' AS double precision)
+----
+0
+
+query error (22003)
+SELECT CAST('-1.7976931348623157e308' AS double precision) - CAST('1.7976931348623157e308' AS double precision)
+
+query error (22003)
+SELECT CAST('-1.7976931348623157e308' AS double precision) * CAST('1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) / CAST('1.7976931348623157e308' AS double precision)
+----
+-1
+
+query error (42883)
+SELECT CAST('-1.7976931348623157e308' AS double precision) % CAST('1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) + CAST('Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) - CAST('Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) * CAST('Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) / CAST('Infinity' AS double precision)
+----
+-0
+
+query error (42883)
+SELECT CAST('-1.7976931348623157e308' AS double precision) % CAST('Infinity' AS double precision)
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) + CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) - CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) * CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) / CAST('NaN' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('-1.7976931348623157e308' AS double precision) % CAST('NaN' AS double precision)
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) + CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) - CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) * CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) / CAST(NULL AS double precision)
+----
+NULL
+
+query error (42883)
+SELECT CAST('-1.7976931348623157e308' AS double precision) % CAST(NULL AS double precision)
+
+query ?
+SELECT -CAST('-1.5' AS double precision), +CAST('-1.5' AS double precision)
+----
+1.5 -1.5
+
+query ?
+SELECT abs(CAST('-1.5' AS double precision))
+----
+1.5
+
+query ?
+SELECT CAST('-1.5' AS double precision) + CAST('-Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-1.5' AS double precision) - CAST('-Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('-1.5' AS double precision) * CAST('-Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('-1.5' AS double precision) / CAST('-Infinity' AS double precision)
+----
+0
+
+query error (42883)
+SELECT CAST('-1.5' AS double precision) % CAST('-Infinity' AS double precision)
+
+query ?
+SELECT CAST('-1.5' AS double precision) + CAST('-1.7976931348623157e308' AS double precision)
+----
+-1.7976931348623157e+308
+
+query ?
+SELECT CAST('-1.5' AS double precision) - CAST('-1.7976931348623157e308' AS double precision)
+----
+1.7976931348623157e+308
+
+query error (22003)
+SELECT CAST('-1.5' AS double precision) * CAST('-1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('-1.5' AS double precision) / CAST('-1.7976931348623157e308' AS double precision)
+----
+8.344026969402005e-309
+
+query error (42883)
+SELECT CAST('-1.5' AS double precision) % CAST('-1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('-1.5' AS double precision) + CAST('-1.5' AS double precision)
+----
+-3
+
+query ?
+SELECT CAST('-1.5' AS double precision) - CAST('-1.5' AS double precision)
+----
+0
+
+query ?
+SELECT CAST('-1.5' AS double precision) * CAST('-1.5' AS double precision)
+----
+2.25
+
+query ?
+SELECT CAST('-1.5' AS double precision) / CAST('-1.5' AS double precision)
+----
+1
+
+query error (42883)
+SELECT CAST('-1.5' AS double precision) % CAST('-1.5' AS double precision)
+
+query ?
+SELECT CAST('-1.5' AS double precision) + CAST('-5e-324' AS double precision)
+----
+-1.5
+
+query ?
+SELECT CAST('-1.5' AS double precision) - CAST('-5e-324' AS double precision)
+----
+-1.5
+
+query ?
+SELECT CAST('-1.5' AS double precision) * CAST('-5e-324' AS double precision)
+----
+1e-323
+
+query error (22003)
+SELECT CAST('-1.5' AS double precision) / CAST('-5e-324' AS double precision)
+
+query error (42883)
+SELECT CAST('-1.5' AS double precision) % CAST('-5e-324' AS double precision)
+
+query ?
+SELECT CAST('-1.5' AS double precision) + CAST('-0' AS double precision)
+----
+-1.5
+
+query ?
+SELECT CAST('-1.5' AS double precision) - CAST('-0' AS double precision)
+----
+-1.5
+
+query ?
+SELECT CAST('-1.5' AS double precision) * CAST('-0' AS double precision)
+----
+0
+
+query error (22012)
+SELECT CAST('-1.5' AS double precision) / CAST('-0' AS double precision)
+
+query error (42883)
+SELECT CAST('-1.5' AS double precision) % CAST('-0' AS double precision)
+
+query ?
+SELECT CAST('-1.5' AS double precision) + CAST('0' AS double precision)
+----
+-1.5
+
+query ?
+SELECT CAST('-1.5' AS double precision) - CAST('0' AS double precision)
+----
+-1.5
+
+query ?
+SELECT CAST('-1.5' AS double precision) * CAST('0' AS double precision)
+----
+-0
+
+query error (22012)
+SELECT CAST('-1.5' AS double precision) / CAST('0' AS double precision)
+
+query error (42883)
+SELECT CAST('-1.5' AS double precision) % CAST('0' AS double precision)
+
+query ?
+SELECT CAST('-1.5' AS double precision) + CAST('0.1' AS double precision)
+----
+-1.4
+
+query ?
+SELECT CAST('-1.5' AS double precision) - CAST('0.1' AS double precision)
+----
+-1.6
+
+query ?
+SELECT CAST('-1.5' AS double precision) * CAST('0.1' AS double precision)
+----
+-0.15000000000000002
+
+query ?
+SELECT CAST('-1.5' AS double precision) / CAST('0.1' AS double precision)
+----
+-15
+
+query error (42883)
+SELECT CAST('-1.5' AS double precision) % CAST('0.1' AS double precision)
+
+query ?
+SELECT CAST('-1.5' AS double precision) + CAST('1' AS double precision)
+----
+-0.5
+
+query ?
+SELECT CAST('-1.5' AS double precision) - CAST('1' AS double precision)
+----
+-2.5
+
+query ?
+SELECT CAST('-1.5' AS double precision) * CAST('1' AS double precision)
+----
+-1.5
+
+query ?
+SELECT CAST('-1.5' AS double precision) / CAST('1' AS double precision)
+----
+-1.5
+
+query error (42883)
+SELECT CAST('-1.5' AS double precision) % CAST('1' AS double precision)
+
+query ?
+SELECT CAST('-1.5' AS double precision) + CAST('9007199254740992' AS double precision)
+----
+9.00719925474099e+15
+
+query ?
+SELECT CAST('-1.5' AS double precision) - CAST('9007199254740992' AS double precision)
+----
+-9.007199254740994e+15
+
+query ?
+SELECT CAST('-1.5' AS double precision) * CAST('9007199254740992' AS double precision)
+----
+-1.3510798882111488e+16
+
+query ?
+SELECT CAST('-1.5' AS double precision) / CAST('9007199254740992' AS double precision)
+----
+-1.6653345369377348e-16
+
+query error (42883)
+SELECT CAST('-1.5' AS double precision) % CAST('9007199254740992' AS double precision)
+
+query ?
+SELECT CAST('-1.5' AS double precision) + CAST('1.7976931348623157e308' AS double precision)
+----
+1.7976931348623157e+308
+
+query ?
+SELECT CAST('-1.5' AS double precision) - CAST('1.7976931348623157e308' AS double precision)
+----
+-1.7976931348623157e+308
+
+query error (22003)
+SELECT CAST('-1.5' AS double precision) * CAST('1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('-1.5' AS double precision) / CAST('1.7976931348623157e308' AS double precision)
+----
+-8.344026969402005e-309
+
+query error (42883)
+SELECT CAST('-1.5' AS double precision) % CAST('1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('-1.5' AS double precision) + CAST('Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('-1.5' AS double precision) - CAST('Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-1.5' AS double precision) * CAST('Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-1.5' AS double precision) / CAST('Infinity' AS double precision)
+----
+-0
+
+query error (42883)
+SELECT CAST('-1.5' AS double precision) % CAST('Infinity' AS double precision)
+
+query ?
+SELECT CAST('-1.5' AS double precision) + CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-1.5' AS double precision) - CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-1.5' AS double precision) * CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-1.5' AS double precision) / CAST('NaN' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('-1.5' AS double precision) % CAST('NaN' AS double precision)
+
+query ?
+SELECT CAST('-1.5' AS double precision) + CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('-1.5' AS double precision) - CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('-1.5' AS double precision) * CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('-1.5' AS double precision) / CAST(NULL AS double precision)
+----
+NULL
+
+query error (42883)
+SELECT CAST('-1.5' AS double precision) % CAST(NULL AS double precision)
+
+query ?
+SELECT -CAST('-5e-324' AS double precision), +CAST('-5e-324' AS double precision)
+----
+5e-324 -5e-324
+
+query ?
+SELECT abs(CAST('-5e-324' AS double precision))
+----
+5e-324
+
+query ?
+SELECT CAST('-5e-324' AS double precision) + CAST('-Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-5e-324' AS double precision) - CAST('-Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('-5e-324' AS double precision) * CAST('-Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('-5e-324' AS double precision) / CAST('-Infinity' AS double precision)
+----
+0
+
+query error (42883)
+SELECT CAST('-5e-324' AS double precision) % CAST('-Infinity' AS double precision)
+
+query ?
+SELECT CAST('-5e-324' AS double precision) + CAST('-1.7976931348623157e308' AS double precision)
+----
+-1.7976931348623157e+308
+
+query ?
+SELECT CAST('-5e-324' AS double precision) - CAST('-1.7976931348623157e308' AS double precision)
+----
+1.7976931348623157e+308
+
+query ?
+SELECT CAST('-5e-324' AS double precision) * CAST('-1.7976931348623157e308' AS double precision)
+----
+8.881784197001251e-16
+
+query error (22003)
+SELECT CAST('-5e-324' AS double precision) / CAST('-1.7976931348623157e308' AS double precision)
+
+query error (42883)
+SELECT CAST('-5e-324' AS double precision) % CAST('-1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('-5e-324' AS double precision) + CAST('-1.5' AS double precision)
+----
+-1.5
+
+query ?
+SELECT CAST('-5e-324' AS double precision) - CAST('-1.5' AS double precision)
+----
+1.5
+
+query ?
+SELECT CAST('-5e-324' AS double precision) * CAST('-1.5' AS double precision)
+----
+1e-323
+
+query ?
+SELECT CAST('-5e-324' AS double precision) / CAST('-1.5' AS double precision)
+----
+5e-324
+
+query error (42883)
+SELECT CAST('-5e-324' AS double precision) % CAST('-1.5' AS double precision)
+
+query ?
+SELECT CAST('-5e-324' AS double precision) + CAST('-5e-324' AS double precision)
+----
+-1e-323
+
+query ?
+SELECT CAST('-5e-324' AS double precision) - CAST('-5e-324' AS double precision)
+----
+0
+
+query error (22003)
+SELECT CAST('-5e-324' AS double precision) * CAST('-5e-324' AS double precision)
+
+query ?
+SELECT CAST('-5e-324' AS double precision) / CAST('-5e-324' AS double precision)
+----
+1
+
+query error (42883)
+SELECT CAST('-5e-324' AS double precision) % CAST('-5e-324' AS double precision)
+
+query ?
+SELECT CAST('-5e-324' AS double precision) + CAST('-0' AS double precision)
+----
+-5e-324
+
+query ?
+SELECT CAST('-5e-324' AS double precision) - CAST('-0' AS double precision)
+----
+-5e-324
+
+query ?
+SELECT CAST('-5e-324' AS double precision) * CAST('-0' AS double precision)
+----
+0
+
+query error (22012)
+SELECT CAST('-5e-324' AS double precision) / CAST('-0' AS double precision)
+
+query error (42883)
+SELECT CAST('-5e-324' AS double precision) % CAST('-0' AS double precision)
+
+query ?
+SELECT CAST('-5e-324' AS double precision) + CAST('0' AS double precision)
+----
+-5e-324
+
+query ?
+SELECT CAST('-5e-324' AS double precision) - CAST('0' AS double precision)
+----
+-5e-324
+
+query ?
+SELECT CAST('-5e-324' AS double precision) * CAST('0' AS double precision)
+----
+-0
+
+query error (22012)
+SELECT CAST('-5e-324' AS double precision) / CAST('0' AS double precision)
+
+query error (42883)
+SELECT CAST('-5e-324' AS double precision) % CAST('0' AS double precision)
+
+query ?
+SELECT CAST('-5e-324' AS double precision) + CAST('0.1' AS double precision)
+----
+0.1
+
+query ?
+SELECT CAST('-5e-324' AS double precision) - CAST('0.1' AS double precision)
+----
+-0.1
+
+query error (22003)
+SELECT CAST('-5e-324' AS double precision) * CAST('0.1' AS double precision)
+
+query ?
+SELECT CAST('-5e-324' AS double precision) / CAST('0.1' AS double precision)
+----
+-5e-323
+
+query error (42883)
+SELECT CAST('-5e-324' AS double precision) % CAST('0.1' AS double precision)
+
+query ?
+SELECT CAST('-5e-324' AS double precision) + CAST('1' AS double precision)
+----
+1
+
+query ?
+SELECT CAST('-5e-324' AS double precision) - CAST('1' AS double precision)
+----
+-1
+
+query ?
+SELECT CAST('-5e-324' AS double precision) * CAST('1' AS double precision)
+----
+-5e-324
+
+query ?
+SELECT CAST('-5e-324' AS double precision) / CAST('1' AS double precision)
+----
+-5e-324
+
+query error (42883)
+SELECT CAST('-5e-324' AS double precision) % CAST('1' AS double precision)
+
+query ?
+SELECT CAST('-5e-324' AS double precision) + CAST('9007199254740992' AS double precision)
+----
+9.007199254740992e+15
+
+query ?
+SELECT CAST('-5e-324' AS double precision) - CAST('9007199254740992' AS double precision)
+----
+-9.007199254740992e+15
+
+query ?
+SELECT CAST('-5e-324' AS double precision) * CAST('9007199254740992' AS double precision)
+----
+-4.450147717014403e-308
+
+query error (22003)
+SELECT CAST('-5e-324' AS double precision) / CAST('9007199254740992' AS double precision)
+
+query error (42883)
+SELECT CAST('-5e-324' AS double precision) % CAST('9007199254740992' AS double precision)
+
+query ?
+SELECT CAST('-5e-324' AS double precision) + CAST('1.7976931348623157e308' AS double precision)
+----
+1.7976931348623157e+308
+
+query ?
+SELECT CAST('-5e-324' AS double precision) - CAST('1.7976931348623157e308' AS double precision)
+----
+-1.7976931348623157e+308
+
+query ?
+SELECT CAST('-5e-324' AS double precision) * CAST('1.7976931348623157e308' AS double precision)
+----
+-8.881784197001251e-16
+
+query error (22003)
+SELECT CAST('-5e-324' AS double precision) / CAST('1.7976931348623157e308' AS double precision)
+
+query error (42883)
+SELECT CAST('-5e-324' AS double precision) % CAST('1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('-5e-324' AS double precision) + CAST('Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('-5e-324' AS double precision) - CAST('Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-5e-324' AS double precision) * CAST('Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-5e-324' AS double precision) / CAST('Infinity' AS double precision)
+----
+-0
+
+query error (42883)
+SELECT CAST('-5e-324' AS double precision) % CAST('Infinity' AS double precision)
+
+query ?
+SELECT CAST('-5e-324' AS double precision) + CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-5e-324' AS double precision) - CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-5e-324' AS double precision) * CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-5e-324' AS double precision) / CAST('NaN' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('-5e-324' AS double precision) % CAST('NaN' AS double precision)
+
+query ?
+SELECT CAST('-5e-324' AS double precision) + CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('-5e-324' AS double precision) - CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('-5e-324' AS double precision) * CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('-5e-324' AS double precision) / CAST(NULL AS double precision)
+----
+NULL
+
+query error (42883)
+SELECT CAST('-5e-324' AS double precision) % CAST(NULL AS double precision)
+
+query ?
+SELECT -CAST('-0' AS double precision), +CAST('-0' AS double precision)
+----
+0 -0
+
+query ?
+SELECT abs(CAST('-0' AS double precision))
+----
+0
+
+query ?
+SELECT CAST('-0' AS double precision) + CAST('-Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-0' AS double precision) - CAST('-Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('-0' AS double precision) * CAST('-Infinity' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-0' AS double precision) / CAST('-Infinity' AS double precision)
+----
+0
+
+query error (42883)
+SELECT CAST('-0' AS double precision) % CAST('-Infinity' AS double precision)
+
+query ?
+SELECT CAST('-0' AS double precision) + CAST('-1.7976931348623157e308' AS double precision)
+----
+-1.7976931348623157e+308
+
+query ?
+SELECT CAST('-0' AS double precision) - CAST('-1.7976931348623157e308' AS double precision)
+----
+1.7976931348623157e+308
+
+query ?
+SELECT CAST('-0' AS double precision) * CAST('-1.7976931348623157e308' AS double precision)
+----
+0
+
+query ?
+SELECT CAST('-0' AS double precision) / CAST('-1.7976931348623157e308' AS double precision)
+----
+0
+
+query error (42883)
+SELECT CAST('-0' AS double precision) % CAST('-1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('-0' AS double precision) + CAST('-1.5' AS double precision)
+----
+-1.5
+
+query ?
+SELECT CAST('-0' AS double precision) - CAST('-1.5' AS double precision)
+----
+1.5
+
+query ?
+SELECT CAST('-0' AS double precision) * CAST('-1.5' AS double precision)
+----
+0
+
+query ?
+SELECT CAST('-0' AS double precision) / CAST('-1.5' AS double precision)
+----
+0
+
+query error (42883)
+SELECT CAST('-0' AS double precision) % CAST('-1.5' AS double precision)
+
+query ?
+SELECT CAST('-0' AS double precision) + CAST('-5e-324' AS double precision)
+----
+-5e-324
+
+query ?
+SELECT CAST('-0' AS double precision) - CAST('-5e-324' AS double precision)
+----
+5e-324
+
+query ?
+SELECT CAST('-0' AS double precision) * CAST('-5e-324' AS double precision)
+----
+0
+
+query ?
+SELECT CAST('-0' AS double precision) / CAST('-5e-324' AS double precision)
+----
+0
+
+query error (42883)
+SELECT CAST('-0' AS double precision) % CAST('-5e-324' AS double precision)
+
+query ?
+SELECT CAST('-0' AS double precision) + CAST('-0' AS double precision)
+----
+-0
+
+query ?
+SELECT CAST('-0' AS double precision) - CAST('-0' AS double precision)
+----
+0
+
+query ?
+SELECT CAST('-0' AS double precision) * CAST('-0' AS double precision)
+----
+0
+
+query error (22012)
+SELECT CAST('-0' AS double precision) / CAST('-0' AS double precision)
+
+query error (42883)
+SELECT CAST('-0' AS double precision) % CAST('-0' AS double precision)
+
+query ?
+SELECT CAST('-0' AS double precision) + CAST('0' AS double precision)
+----
+0
+
+query ?
+SELECT CAST('-0' AS double precision) - CAST('0' AS double precision)
+----
+-0
+
+query ?
+SELECT CAST('-0' AS double precision) * CAST('0' AS double precision)
+----
+-0
+
+query error (22012)
+SELECT CAST('-0' AS double precision) / CAST('0' AS double precision)
+
+query error (42883)
+SELECT CAST('-0' AS double precision) % CAST('0' AS double precision)
+
+query ?
+SELECT CAST('-0' AS double precision) + CAST('0.1' AS double precision)
+----
+0.1
+
+query ?
+SELECT CAST('-0' AS double precision) - CAST('0.1' AS double precision)
+----
+-0.1
+
+query ?
+SELECT CAST('-0' AS double precision) * CAST('0.1' AS double precision)
+----
+-0
+
+query ?
+SELECT CAST('-0' AS double precision) / CAST('0.1' AS double precision)
+----
+-0
+
+query error (42883)
+SELECT CAST('-0' AS double precision) % CAST('0.1' AS double precision)
+
+query ?
+SELECT CAST('-0' AS double precision) + CAST('1' AS double precision)
+----
+1
+
+query ?
+SELECT CAST('-0' AS double precision) - CAST('1' AS double precision)
+----
+-1
+
+query ?
+SELECT CAST('-0' AS double precision) * CAST('1' AS double precision)
+----
+-0
+
+query ?
+SELECT CAST('-0' AS double precision) / CAST('1' AS double precision)
+----
+-0
+
+query error (42883)
+SELECT CAST('-0' AS double precision) % CAST('1' AS double precision)
+
+query ?
+SELECT CAST('-0' AS double precision) + CAST('9007199254740992' AS double precision)
+----
+9.007199254740992e+15
+
+query ?
+SELECT CAST('-0' AS double precision) - CAST('9007199254740992' AS double precision)
+----
+-9.007199254740992e+15
+
+query ?
+SELECT CAST('-0' AS double precision) * CAST('9007199254740992' AS double precision)
+----
+-0
+
+query ?
+SELECT CAST('-0' AS double precision) / CAST('9007199254740992' AS double precision)
+----
+-0
+
+query error (42883)
+SELECT CAST('-0' AS double precision) % CAST('9007199254740992' AS double precision)
+
+query ?
+SELECT CAST('-0' AS double precision) + CAST('1.7976931348623157e308' AS double precision)
+----
+1.7976931348623157e+308
+
+query ?
+SELECT CAST('-0' AS double precision) - CAST('1.7976931348623157e308' AS double precision)
+----
+-1.7976931348623157e+308
+
+query ?
+SELECT CAST('-0' AS double precision) * CAST('1.7976931348623157e308' AS double precision)
+----
+-0
+
+query ?
+SELECT CAST('-0' AS double precision) / CAST('1.7976931348623157e308' AS double precision)
+----
+-0
+
+query error (42883)
+SELECT CAST('-0' AS double precision) % CAST('1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('-0' AS double precision) + CAST('Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('-0' AS double precision) - CAST('Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('-0' AS double precision) * CAST('Infinity' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-0' AS double precision) / CAST('Infinity' AS double precision)
+----
+-0
+
+query error (42883)
+SELECT CAST('-0' AS double precision) % CAST('Infinity' AS double precision)
+
+query ?
+SELECT CAST('-0' AS double precision) + CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-0' AS double precision) - CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-0' AS double precision) * CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('-0' AS double precision) / CAST('NaN' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('-0' AS double precision) % CAST('NaN' AS double precision)
+
+query ?
+SELECT CAST('-0' AS double precision) + CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('-0' AS double precision) - CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('-0' AS double precision) * CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('-0' AS double precision) / CAST(NULL AS double precision)
+----
+NULL
+
+query error (42883)
+SELECT CAST('-0' AS double precision) % CAST(NULL AS double precision)
+
+query ?
+SELECT -CAST('0' AS double precision), +CAST('0' AS double precision)
+----
+-0 0
+
+query ?
+SELECT abs(CAST('0' AS double precision))
+----
+0
+
+query ?
+SELECT CAST('0' AS double precision) + CAST('-Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('0' AS double precision) - CAST('-Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('0' AS double precision) * CAST('-Infinity' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('0' AS double precision) / CAST('-Infinity' AS double precision)
+----
+-0
+
+query error (42883)
+SELECT CAST('0' AS double precision) % CAST('-Infinity' AS double precision)
+
+query ?
+SELECT CAST('0' AS double precision) + CAST('-1.7976931348623157e308' AS double precision)
+----
+-1.7976931348623157e+308
+
+query ?
+SELECT CAST('0' AS double precision) - CAST('-1.7976931348623157e308' AS double precision)
+----
+1.7976931348623157e+308
+
+query ?
+SELECT CAST('0' AS double precision) * CAST('-1.7976931348623157e308' AS double precision)
+----
+-0
+
+query ?
+SELECT CAST('0' AS double precision) / CAST('-1.7976931348623157e308' AS double precision)
+----
+-0
+
+query error (42883)
+SELECT CAST('0' AS double precision) % CAST('-1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('0' AS double precision) + CAST('-1.5' AS double precision)
+----
+-1.5
+
+query ?
+SELECT CAST('0' AS double precision) - CAST('-1.5' AS double precision)
+----
+1.5
+
+query ?
+SELECT CAST('0' AS double precision) * CAST('-1.5' AS double precision)
+----
+-0
+
+query ?
+SELECT CAST('0' AS double precision) / CAST('-1.5' AS double precision)
+----
+-0
+
+query error (42883)
+SELECT CAST('0' AS double precision) % CAST('-1.5' AS double precision)
+
+query ?
+SELECT CAST('0' AS double precision) + CAST('-5e-324' AS double precision)
+----
+-5e-324
+
+query ?
+SELECT CAST('0' AS double precision) - CAST('-5e-324' AS double precision)
+----
+5e-324
+
+query ?
+SELECT CAST('0' AS double precision) * CAST('-5e-324' AS double precision)
+----
+-0
+
+query ?
+SELECT CAST('0' AS double precision) / CAST('-5e-324' AS double precision)
+----
+-0
+
+query error (42883)
+SELECT CAST('0' AS double precision) % CAST('-5e-324' AS double precision)
+
+query ?
+SELECT CAST('0' AS double precision) + CAST('-0' AS double precision)
+----
+0
+
+query ?
+SELECT CAST('0' AS double precision) - CAST('-0' AS double precision)
+----
+0
+
+query ?
+SELECT CAST('0' AS double precision) * CAST('-0' AS double precision)
+----
+-0
+
+query error (22012)
+SELECT CAST('0' AS double precision) / CAST('-0' AS double precision)
+
+query error (42883)
+SELECT CAST('0' AS double precision) % CAST('-0' AS double precision)
+
+query ?
+SELECT CAST('0' AS double precision) + CAST('0' AS double precision)
+----
+0
+
+query ?
+SELECT CAST('0' AS double precision) - CAST('0' AS double precision)
+----
+0
+
+query ?
+SELECT CAST('0' AS double precision) * CAST('0' AS double precision)
+----
+0
+
+query error (22012)
+SELECT CAST('0' AS double precision) / CAST('0' AS double precision)
+
+query error (42883)
+SELECT CAST('0' AS double precision) % CAST('0' AS double precision)
+
+query ?
+SELECT CAST('0' AS double precision) + CAST('0.1' AS double precision)
+----
+0.1
+
+query ?
+SELECT CAST('0' AS double precision) - CAST('0.1' AS double precision)
+----
+-0.1
+
+query ?
+SELECT CAST('0' AS double precision) * CAST('0.1' AS double precision)
+----
+0
+
+query ?
+SELECT CAST('0' AS double precision) / CAST('0.1' AS double precision)
+----
+0
+
+query error (42883)
+SELECT CAST('0' AS double precision) % CAST('0.1' AS double precision)
+
+query ?
+SELECT CAST('0' AS double precision) + CAST('1' AS double precision)
+----
+1
+
+query ?
+SELECT CAST('0' AS double precision) - CAST('1' AS double precision)
+----
+-1
+
+query ?
+SELECT CAST('0' AS double precision) * CAST('1' AS double precision)
+----
+0
+
+query ?
+SELECT CAST('0' AS double precision) / CAST('1' AS double precision)
+----
+0
+
+query error (42883)
+SELECT CAST('0' AS double precision) % CAST('1' AS double precision)
+
+query ?
+SELECT CAST('0' AS double precision) + CAST('9007199254740992' AS double precision)
+----
+9.007199254740992e+15
+
+query ?
+SELECT CAST('0' AS double precision) - CAST('9007199254740992' AS double precision)
+----
+-9.007199254740992e+15
+
+query ?
+SELECT CAST('0' AS double precision) * CAST('9007199254740992' AS double precision)
+----
+0
+
+query ?
+SELECT CAST('0' AS double precision) / CAST('9007199254740992' AS double precision)
+----
+0
+
+query error (42883)
+SELECT CAST('0' AS double precision) % CAST('9007199254740992' AS double precision)
+
+query ?
+SELECT CAST('0' AS double precision) + CAST('1.7976931348623157e308' AS double precision)
+----
+1.7976931348623157e+308
+
+query ?
+SELECT CAST('0' AS double precision) - CAST('1.7976931348623157e308' AS double precision)
+----
+-1.7976931348623157e+308
+
+query ?
+SELECT CAST('0' AS double precision) * CAST('1.7976931348623157e308' AS double precision)
+----
+0
+
+query ?
+SELECT CAST('0' AS double precision) / CAST('1.7976931348623157e308' AS double precision)
+----
+0
+
+query error (42883)
+SELECT CAST('0' AS double precision) % CAST('1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('0' AS double precision) + CAST('Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('0' AS double precision) - CAST('Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('0' AS double precision) * CAST('Infinity' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('0' AS double precision) / CAST('Infinity' AS double precision)
+----
+0
+
+query error (42883)
+SELECT CAST('0' AS double precision) % CAST('Infinity' AS double precision)
+
+query ?
+SELECT CAST('0' AS double precision) + CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('0' AS double precision) - CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('0' AS double precision) * CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('0' AS double precision) / CAST('NaN' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('0' AS double precision) % CAST('NaN' AS double precision)
+
+query ?
+SELECT CAST('0' AS double precision) + CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('0' AS double precision) - CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('0' AS double precision) * CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('0' AS double precision) / CAST(NULL AS double precision)
+----
+NULL
+
+query error (42883)
+SELECT CAST('0' AS double precision) % CAST(NULL AS double precision)
+
+query ?
+SELECT -CAST('0.1' AS double precision), +CAST('0.1' AS double precision)
+----
+-0.1 0.1
+
+query ?
+SELECT abs(CAST('0.1' AS double precision))
+----
+0.1
+
+query ?
+SELECT CAST('0.1' AS double precision) + CAST('-Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('0.1' AS double precision) - CAST('-Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('0.1' AS double precision) * CAST('-Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('0.1' AS double precision) / CAST('-Infinity' AS double precision)
+----
+-0
+
+query error (42883)
+SELECT CAST('0.1' AS double precision) % CAST('-Infinity' AS double precision)
+
+query ?
+SELECT CAST('0.1' AS double precision) + CAST('-1.7976931348623157e308' AS double precision)
+----
+-1.7976931348623157e+308
+
+query ?
+SELECT CAST('0.1' AS double precision) - CAST('-1.7976931348623157e308' AS double precision)
+----
+1.7976931348623157e+308
+
+query ?
+SELECT CAST('0.1' AS double precision) * CAST('-1.7976931348623157e308' AS double precision)
+----
+-1.7976931348623158e+307
+
+query ?
+SELECT CAST('0.1' AS double precision) / CAST('-1.7976931348623157e308' AS double precision)
+----
+-5.562684646268e-310
+
+query error (42883)
+SELECT CAST('0.1' AS double precision) % CAST('-1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('0.1' AS double precision) + CAST('-1.5' AS double precision)
+----
+-1.4
+
+query ?
+SELECT CAST('0.1' AS double precision) - CAST('-1.5' AS double precision)
+----
+1.6
+
+query ?
+SELECT CAST('0.1' AS double precision) * CAST('-1.5' AS double precision)
+----
+-0.15000000000000002
+
+query ?
+SELECT CAST('0.1' AS double precision) / CAST('-1.5' AS double precision)
+----
+-0.06666666666666667
+
+query error (42883)
+SELECT CAST('0.1' AS double precision) % CAST('-1.5' AS double precision)
+
+query ?
+SELECT CAST('0.1' AS double precision) + CAST('-5e-324' AS double precision)
+----
+0.1
+
+query ?
+SELECT CAST('0.1' AS double precision) - CAST('-5e-324' AS double precision)
+----
+0.1
+
+query error (22003)
+SELECT CAST('0.1' AS double precision) * CAST('-5e-324' AS double precision)
+
+query error (22003)
+SELECT CAST('0.1' AS double precision) / CAST('-5e-324' AS double precision)
+
+query error (42883)
+SELECT CAST('0.1' AS double precision) % CAST('-5e-324' AS double precision)
+
+query ?
+SELECT CAST('0.1' AS double precision) + CAST('-0' AS double precision)
+----
+0.1
+
+query ?
+SELECT CAST('0.1' AS double precision) - CAST('-0' AS double precision)
+----
+0.1
+
+query ?
+SELECT CAST('0.1' AS double precision) * CAST('-0' AS double precision)
+----
+-0
+
+query error (22012)
+SELECT CAST('0.1' AS double precision) / CAST('-0' AS double precision)
+
+query error (42883)
+SELECT CAST('0.1' AS double precision) % CAST('-0' AS double precision)
+
+query ?
+SELECT CAST('0.1' AS double precision) + CAST('0' AS double precision)
+----
+0.1
+
+query ?
+SELECT CAST('0.1' AS double precision) - CAST('0' AS double precision)
+----
+0.1
+
+query ?
+SELECT CAST('0.1' AS double precision) * CAST('0' AS double precision)
+----
+0
+
+query error (22012)
+SELECT CAST('0.1' AS double precision) / CAST('0' AS double precision)
+
+query error (42883)
+SELECT CAST('0.1' AS double precision) % CAST('0' AS double precision)
+
+query ?
+SELECT CAST('0.1' AS double precision) + CAST('0.1' AS double precision)
+----
+0.2
+
+query ?
+SELECT CAST('0.1' AS double precision) - CAST('0.1' AS double precision)
+----
+0
+
+query ?
+SELECT CAST('0.1' AS double precision) * CAST('0.1' AS double precision)
+----
+0.010000000000000002
+
+query ?
+SELECT CAST('0.1' AS double precision) / CAST('0.1' AS double precision)
+----
+1
+
+query error (42883)
+SELECT CAST('0.1' AS double precision) % CAST('0.1' AS double precision)
+
+query ?
+SELECT CAST('0.1' AS double precision) + CAST('1' AS double precision)
+----
+1.1
+
+query ?
+SELECT CAST('0.1' AS double precision) - CAST('1' AS double precision)
+----
+-0.9
+
+query ?
+SELECT CAST('0.1' AS double precision) * CAST('1' AS double precision)
+----
+0.1
+
+query ?
+SELECT CAST('0.1' AS double precision) / CAST('1' AS double precision)
+----
+0.1
+
+query error (42883)
+SELECT CAST('0.1' AS double precision) % CAST('1' AS double precision)
+
+query ?
+SELECT CAST('0.1' AS double precision) + CAST('9007199254740992' AS double precision)
+----
+9.007199254740992e+15
+
+query ?
+SELECT CAST('0.1' AS double precision) - CAST('9007199254740992' AS double precision)
+----
+-9.007199254740992e+15
+
+query ?
+SELECT CAST('0.1' AS double precision) * CAST('9007199254740992' AS double precision)
+----
+900719925474099.2
+
+query ?
+SELECT CAST('0.1' AS double precision) / CAST('9007199254740992' AS double precision)
+----
+1.1102230246251566e-17
+
+query error (42883)
+SELECT CAST('0.1' AS double precision) % CAST('9007199254740992' AS double precision)
+
+query ?
+SELECT CAST('0.1' AS double precision) + CAST('1.7976931348623157e308' AS double precision)
+----
+1.7976931348623157e+308
+
+query ?
+SELECT CAST('0.1' AS double precision) - CAST('1.7976931348623157e308' AS double precision)
+----
+-1.7976931348623157e+308
+
+query ?
+SELECT CAST('0.1' AS double precision) * CAST('1.7976931348623157e308' AS double precision)
+----
+1.7976931348623158e+307
+
+query ?
+SELECT CAST('0.1' AS double precision) / CAST('1.7976931348623157e308' AS double precision)
+----
+5.562684646268e-310
+
+query error (42883)
+SELECT CAST('0.1' AS double precision) % CAST('1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('0.1' AS double precision) + CAST('Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('0.1' AS double precision) - CAST('Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('0.1' AS double precision) * CAST('Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('0.1' AS double precision) / CAST('Infinity' AS double precision)
+----
+0
+
+query error (42883)
+SELECT CAST('0.1' AS double precision) % CAST('Infinity' AS double precision)
+
+query ?
+SELECT CAST('0.1' AS double precision) + CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('0.1' AS double precision) - CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('0.1' AS double precision) * CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('0.1' AS double precision) / CAST('NaN' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('0.1' AS double precision) % CAST('NaN' AS double precision)
+
+query ?
+SELECT CAST('0.1' AS double precision) + CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('0.1' AS double precision) - CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('0.1' AS double precision) * CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('0.1' AS double precision) / CAST(NULL AS double precision)
+----
+NULL
+
+query error (42883)
+SELECT CAST('0.1' AS double precision) % CAST(NULL AS double precision)
+
+query ?
+SELECT -CAST('1' AS double precision), +CAST('1' AS double precision)
+----
+-1 1
+
+query ?
+SELECT abs(CAST('1' AS double precision))
+----
+1
+
+query ?
+SELECT CAST('1' AS double precision) + CAST('-Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('1' AS double precision) - CAST('-Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('1' AS double precision) * CAST('-Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('1' AS double precision) / CAST('-Infinity' AS double precision)
+----
+-0
+
+query error (42883)
+SELECT CAST('1' AS double precision) % CAST('-Infinity' AS double precision)
+
+query ?
+SELECT CAST('1' AS double precision) + CAST('-1.7976931348623157e308' AS double precision)
+----
+-1.7976931348623157e+308
+
+query ?
+SELECT CAST('1' AS double precision) - CAST('-1.7976931348623157e308' AS double precision)
+----
+1.7976931348623157e+308
+
+query ?
+SELECT CAST('1' AS double precision) * CAST('-1.7976931348623157e308' AS double precision)
+----
+-1.7976931348623157e+308
+
+query ?
+SELECT CAST('1' AS double precision) / CAST('-1.7976931348623157e308' AS double precision)
+----
+-5.562684646268003e-309
+
+query error (42883)
+SELECT CAST('1' AS double precision) % CAST('-1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('1' AS double precision) + CAST('-1.5' AS double precision)
+----
+-0.5
+
+query ?
+SELECT CAST('1' AS double precision) - CAST('-1.5' AS double precision)
+----
+2.5
+
+query ?
+SELECT CAST('1' AS double precision) * CAST('-1.5' AS double precision)
+----
+-1.5
+
+query ?
+SELECT CAST('1' AS double precision) / CAST('-1.5' AS double precision)
+----
+-0.6666666666666666
+
+query error (42883)
+SELECT CAST('1' AS double precision) % CAST('-1.5' AS double precision)
+
+query ?
+SELECT CAST('1' AS double precision) + CAST('-5e-324' AS double precision)
+----
+1
+
+query ?
+SELECT CAST('1' AS double precision) - CAST('-5e-324' AS double precision)
+----
+1
+
+query ?
+SELECT CAST('1' AS double precision) * CAST('-5e-324' AS double precision)
+----
+-5e-324
+
+query error (22003)
+SELECT CAST('1' AS double precision) / CAST('-5e-324' AS double precision)
+
+query error (42883)
+SELECT CAST('1' AS double precision) % CAST('-5e-324' AS double precision)
+
+query ?
+SELECT CAST('1' AS double precision) + CAST('-0' AS double precision)
+----
+1
+
+query ?
+SELECT CAST('1' AS double precision) - CAST('-0' AS double precision)
+----
+1
+
+query ?
+SELECT CAST('1' AS double precision) * CAST('-0' AS double precision)
+----
+-0
+
+query error (22012)
+SELECT CAST('1' AS double precision) / CAST('-0' AS double precision)
+
+query error (42883)
+SELECT CAST('1' AS double precision) % CAST('-0' AS double precision)
+
+query ?
+SELECT CAST('1' AS double precision) + CAST('0' AS double precision)
+----
+1
+
+query ?
+SELECT CAST('1' AS double precision) - CAST('0' AS double precision)
+----
+1
+
+query ?
+SELECT CAST('1' AS double precision) * CAST('0' AS double precision)
+----
+0
+
+query error (22012)
+SELECT CAST('1' AS double precision) / CAST('0' AS double precision)
+
+query error (42883)
+SELECT CAST('1' AS double precision) % CAST('0' AS double precision)
+
+query ?
+SELECT CAST('1' AS double precision) + CAST('0.1' AS double precision)
+----
+1.1
+
+query ?
+SELECT CAST('1' AS double precision) - CAST('0.1' AS double precision)
+----
+0.9
+
+query ?
+SELECT CAST('1' AS double precision) * CAST('0.1' AS double precision)
+----
+0.1
+
+query ?
+SELECT CAST('1' AS double precision) / CAST('0.1' AS double precision)
+----
+10
+
+query error (42883)
+SELECT CAST('1' AS double precision) % CAST('0.1' AS double precision)
+
+query ?
+SELECT CAST('1' AS double precision) + CAST('1' AS double precision)
+----
+2
+
+query ?
+SELECT CAST('1' AS double precision) - CAST('1' AS double precision)
+----
+0
+
+query ?
+SELECT CAST('1' AS double precision) * CAST('1' AS double precision)
+----
+1
+
+query ?
+SELECT CAST('1' AS double precision) / CAST('1' AS double precision)
+----
+1
+
+query error (42883)
+SELECT CAST('1' AS double precision) % CAST('1' AS double precision)
+
+query ?
+SELECT CAST('1' AS double precision) + CAST('9007199254740992' AS double precision)
+----
+9.007199254740992e+15
+
+query ?
+SELECT CAST('1' AS double precision) - CAST('9007199254740992' AS double precision)
+----
+-9.007199254740991e+15
+
+query ?
+SELECT CAST('1' AS double precision) * CAST('9007199254740992' AS double precision)
+----
+9.007199254740992e+15
+
+query ?
+SELECT CAST('1' AS double precision) / CAST('9007199254740992' AS double precision)
+----
+1.1102230246251565e-16
+
+query error (42883)
+SELECT CAST('1' AS double precision) % CAST('9007199254740992' AS double precision)
+
+query ?
+SELECT CAST('1' AS double precision) + CAST('1.7976931348623157e308' AS double precision)
+----
+1.7976931348623157e+308
+
+query ?
+SELECT CAST('1' AS double precision) - CAST('1.7976931348623157e308' AS double precision)
+----
+-1.7976931348623157e+308
+
+query ?
+SELECT CAST('1' AS double precision) * CAST('1.7976931348623157e308' AS double precision)
+----
+1.7976931348623157e+308
+
+query ?
+SELECT CAST('1' AS double precision) / CAST('1.7976931348623157e308' AS double precision)
+----
+5.562684646268003e-309
+
+query error (42883)
+SELECT CAST('1' AS double precision) % CAST('1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('1' AS double precision) + CAST('Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('1' AS double precision) - CAST('Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('1' AS double precision) * CAST('Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('1' AS double precision) / CAST('Infinity' AS double precision)
+----
+0
+
+query error (42883)
+SELECT CAST('1' AS double precision) % CAST('Infinity' AS double precision)
+
+query ?
+SELECT CAST('1' AS double precision) + CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('1' AS double precision) - CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('1' AS double precision) * CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('1' AS double precision) / CAST('NaN' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('1' AS double precision) % CAST('NaN' AS double precision)
+
+query ?
+SELECT CAST('1' AS double precision) + CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('1' AS double precision) - CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('1' AS double precision) * CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('1' AS double precision) / CAST(NULL AS double precision)
+----
+NULL
+
+query error (42883)
+SELECT CAST('1' AS double precision) % CAST(NULL AS double precision)
+
+query ?
+SELECT -CAST('9007199254740992' AS double precision), +CAST('9007199254740992' AS double precision)
+----
+-9.007199254740992e+15 9.007199254740992e+15
+
+query ?
+SELECT abs(CAST('9007199254740992' AS double precision))
+----
+9.007199254740992e+15
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) + CAST('-Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) - CAST('-Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) * CAST('-Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) / CAST('-Infinity' AS double precision)
+----
+-0
+
+query error (42883)
+SELECT CAST('9007199254740992' AS double precision) % CAST('-Infinity' AS double precision)
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) + CAST('-1.7976931348623157e308' AS double precision)
+----
+-1.7976931348623157e+308
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) - CAST('-1.7976931348623157e308' AS double precision)
+----
+1.7976931348623157e+308
+
+query error (22003)
+SELECT CAST('9007199254740992' AS double precision) * CAST('-1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) / CAST('-1.7976931348623157e308' AS double precision)
+----
+-5.010420900022433e-293
+
+query error (42883)
+SELECT CAST('9007199254740992' AS double precision) % CAST('-1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) + CAST('-1.5' AS double precision)
+----
+9.00719925474099e+15
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) - CAST('-1.5' AS double precision)
+----
+9.007199254740994e+15
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) * CAST('-1.5' AS double precision)
+----
+-1.3510798882111488e+16
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) / CAST('-1.5' AS double precision)
+----
+-6.004799503160661e+15
+
+query error (42883)
+SELECT CAST('9007199254740992' AS double precision) % CAST('-1.5' AS double precision)
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) + CAST('-5e-324' AS double precision)
+----
+9.007199254740992e+15
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) - CAST('-5e-324' AS double precision)
+----
+9.007199254740992e+15
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) * CAST('-5e-324' AS double precision)
+----
+-4.450147717014403e-308
+
+query error (22003)
+SELECT CAST('9007199254740992' AS double precision) / CAST('-5e-324' AS double precision)
+
+query error (42883)
+SELECT CAST('9007199254740992' AS double precision) % CAST('-5e-324' AS double precision)
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) + CAST('-0' AS double precision)
+----
+9.007199254740992e+15
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) - CAST('-0' AS double precision)
+----
+9.007199254740992e+15
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) * CAST('-0' AS double precision)
+----
+-0
+
+query error (22012)
+SELECT CAST('9007199254740992' AS double precision) / CAST('-0' AS double precision)
+
+query error (42883)
+SELECT CAST('9007199254740992' AS double precision) % CAST('-0' AS double precision)
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) + CAST('0' AS double precision)
+----
+9.007199254740992e+15
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) - CAST('0' AS double precision)
+----
+9.007199254740992e+15
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) * CAST('0' AS double precision)
+----
+0
+
+query error (22012)
+SELECT CAST('9007199254740992' AS double precision) / CAST('0' AS double precision)
+
+query error (42883)
+SELECT CAST('9007199254740992' AS double precision) % CAST('0' AS double precision)
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) + CAST('0.1' AS double precision)
+----
+9.007199254740992e+15
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) - CAST('0.1' AS double precision)
+----
+9.007199254740992e+15
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) * CAST('0.1' AS double precision)
+----
+900719925474099.2
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) / CAST('0.1' AS double precision)
+----
+9.007199254740992e+16
+
+query error (42883)
+SELECT CAST('9007199254740992' AS double precision) % CAST('0.1' AS double precision)
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) + CAST('1' AS double precision)
+----
+9.007199254740992e+15
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) - CAST('1' AS double precision)
+----
+9.007199254740991e+15
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) * CAST('1' AS double precision)
+----
+9.007199254740992e+15
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) / CAST('1' AS double precision)
+----
+9.007199254740992e+15
+
+query error (42883)
+SELECT CAST('9007199254740992' AS double precision) % CAST('1' AS double precision)
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) + CAST('9007199254740992' AS double precision)
+----
+1.8014398509481984e+16
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) - CAST('9007199254740992' AS double precision)
+----
+0
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) * CAST('9007199254740992' AS double precision)
+----
+8.112963841460668e+31
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) / CAST('9007199254740992' AS double precision)
+----
+1
+
+query error (42883)
+SELECT CAST('9007199254740992' AS double precision) % CAST('9007199254740992' AS double precision)
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) + CAST('1.7976931348623157e308' AS double precision)
+----
+1.7976931348623157e+308
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) - CAST('1.7976931348623157e308' AS double precision)
+----
+-1.7976931348623157e+308
+
+query error (22003)
+SELECT CAST('9007199254740992' AS double precision) * CAST('1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) / CAST('1.7976931348623157e308' AS double precision)
+----
+5.010420900022433e-293
+
+query error (42883)
+SELECT CAST('9007199254740992' AS double precision) % CAST('1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) + CAST('Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) - CAST('Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) * CAST('Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) / CAST('Infinity' AS double precision)
+----
+0
+
+query error (42883)
+SELECT CAST('9007199254740992' AS double precision) % CAST('Infinity' AS double precision)
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) + CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) - CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) * CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) / CAST('NaN' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('9007199254740992' AS double precision) % CAST('NaN' AS double precision)
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) + CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) - CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) * CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('9007199254740992' AS double precision) / CAST(NULL AS double precision)
+----
+NULL
+
+query error (42883)
+SELECT CAST('9007199254740992' AS double precision) % CAST(NULL AS double precision)
+
+query ?
+SELECT -CAST('1.7976931348623157e308' AS double precision), +CAST('1.7976931348623157e308' AS double precision)
+----
+-1.7976931348623157e+308 1.7976931348623157e+308
+
+query ?
+SELECT abs(CAST('1.7976931348623157e308' AS double precision))
+----
+1.7976931348623157e+308
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) + CAST('-Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) - CAST('-Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) * CAST('-Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) / CAST('-Infinity' AS double precision)
+----
+-0
+
+query error (42883)
+SELECT CAST('1.7976931348623157e308' AS double precision) % CAST('-Infinity' AS double precision)
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) + CAST('-1.7976931348623157e308' AS double precision)
+----
+0
+
+query error (22003)
+SELECT CAST('1.7976931348623157e308' AS double precision) - CAST('-1.7976931348623157e308' AS double precision)
+
+query error (22003)
+SELECT CAST('1.7976931348623157e308' AS double precision) * CAST('-1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) / CAST('-1.7976931348623157e308' AS double precision)
+----
+-1
+
+query error (42883)
+SELECT CAST('1.7976931348623157e308' AS double precision) % CAST('-1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) + CAST('-1.5' AS double precision)
+----
+1.7976931348623157e+308
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) - CAST('-1.5' AS double precision)
+----
+1.7976931348623157e+308
+
+query error (22003)
+SELECT CAST('1.7976931348623157e308' AS double precision) * CAST('-1.5' AS double precision)
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) / CAST('-1.5' AS double precision)
+----
+-1.1984620899082105e+308
+
+query error (42883)
+SELECT CAST('1.7976931348623157e308' AS double precision) % CAST('-1.5' AS double precision)
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) + CAST('-5e-324' AS double precision)
+----
+1.7976931348623157e+308
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) - CAST('-5e-324' AS double precision)
+----
+1.7976931348623157e+308
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) * CAST('-5e-324' AS double precision)
+----
+-8.881784197001251e-16
+
+query error (22003)
+SELECT CAST('1.7976931348623157e308' AS double precision) / CAST('-5e-324' AS double precision)
+
+query error (42883)
+SELECT CAST('1.7976931348623157e308' AS double precision) % CAST('-5e-324' AS double precision)
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) + CAST('-0' AS double precision)
+----
+1.7976931348623157e+308
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) - CAST('-0' AS double precision)
+----
+1.7976931348623157e+308
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) * CAST('-0' AS double precision)
+----
+-0
+
+query error (22012)
+SELECT CAST('1.7976931348623157e308' AS double precision) / CAST('-0' AS double precision)
+
+query error (42883)
+SELECT CAST('1.7976931348623157e308' AS double precision) % CAST('-0' AS double precision)
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) + CAST('0' AS double precision)
+----
+1.7976931348623157e+308
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) - CAST('0' AS double precision)
+----
+1.7976931348623157e+308
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) * CAST('0' AS double precision)
+----
+0
+
+query error (22012)
+SELECT CAST('1.7976931348623157e308' AS double precision) / CAST('0' AS double precision)
+
+query error (42883)
+SELECT CAST('1.7976931348623157e308' AS double precision) % CAST('0' AS double precision)
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) + CAST('0.1' AS double precision)
+----
+1.7976931348623157e+308
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) - CAST('0.1' AS double precision)
+----
+1.7976931348623157e+308
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) * CAST('0.1' AS double precision)
+----
+1.7976931348623158e+307
+
+query error (22003)
+SELECT CAST('1.7976931348623157e308' AS double precision) / CAST('0.1' AS double precision)
+
+query error (42883)
+SELECT CAST('1.7976931348623157e308' AS double precision) % CAST('0.1' AS double precision)
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) + CAST('1' AS double precision)
+----
+1.7976931348623157e+308
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) - CAST('1' AS double precision)
+----
+1.7976931348623157e+308
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) * CAST('1' AS double precision)
+----
+1.7976931348623157e+308
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) / CAST('1' AS double precision)
+----
+1.7976931348623157e+308
+
+query error (42883)
+SELECT CAST('1.7976931348623157e308' AS double precision) % CAST('1' AS double precision)
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) + CAST('9007199254740992' AS double precision)
+----
+1.7976931348623157e+308
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) - CAST('9007199254740992' AS double precision)
+----
+1.7976931348623157e+308
+
+query error (22003)
+SELECT CAST('1.7976931348623157e308' AS double precision) * CAST('9007199254740992' AS double precision)
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) / CAST('9007199254740992' AS double precision)
+----
+1.9958403095347196e+292
+
+query error (42883)
+SELECT CAST('1.7976931348623157e308' AS double precision) % CAST('9007199254740992' AS double precision)
+
+query error (22003)
+SELECT CAST('1.7976931348623157e308' AS double precision) + CAST('1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) - CAST('1.7976931348623157e308' AS double precision)
+----
+0
+
+query error (22003)
+SELECT CAST('1.7976931348623157e308' AS double precision) * CAST('1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) / CAST('1.7976931348623157e308' AS double precision)
+----
+1
+
+query error (42883)
+SELECT CAST('1.7976931348623157e308' AS double precision) % CAST('1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) + CAST('Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) - CAST('Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) * CAST('Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) / CAST('Infinity' AS double precision)
+----
+0
+
+query error (42883)
+SELECT CAST('1.7976931348623157e308' AS double precision) % CAST('Infinity' AS double precision)
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) + CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) - CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) * CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) / CAST('NaN' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('1.7976931348623157e308' AS double precision) % CAST('NaN' AS double precision)
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) + CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) - CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) * CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('1.7976931348623157e308' AS double precision) / CAST(NULL AS double precision)
+----
+NULL
+
+query error (42883)
+SELECT CAST('1.7976931348623157e308' AS double precision) % CAST(NULL AS double precision)
+
+query ?
+SELECT -CAST('Infinity' AS double precision), +CAST('Infinity' AS double precision)
+----
+-Infinity Infinity
+
+query ?
+SELECT abs(CAST('Infinity' AS double precision))
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS double precision) + CAST('-Infinity' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('Infinity' AS double precision) - CAST('-Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS double precision) * CAST('-Infinity' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('Infinity' AS double precision) / CAST('-Infinity' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('Infinity' AS double precision) % CAST('-Infinity' AS double precision)
+
+query ?
+SELECT CAST('Infinity' AS double precision) + CAST('-1.7976931348623157e308' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS double precision) - CAST('-1.7976931348623157e308' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS double precision) * CAST('-1.7976931348623157e308' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('Infinity' AS double precision) / CAST('-1.7976931348623157e308' AS double precision)
+----
+-Infinity
+
+query error (42883)
+SELECT CAST('Infinity' AS double precision) % CAST('-1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('Infinity' AS double precision) + CAST('-1.5' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS double precision) - CAST('-1.5' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS double precision) * CAST('-1.5' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('Infinity' AS double precision) / CAST('-1.5' AS double precision)
+----
+-Infinity
+
+query error (42883)
+SELECT CAST('Infinity' AS double precision) % CAST('-1.5' AS double precision)
+
+query ?
+SELECT CAST('Infinity' AS double precision) + CAST('-5e-324' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS double precision) - CAST('-5e-324' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS double precision) * CAST('-5e-324' AS double precision)
+----
+-Infinity
+
+query ?
+SELECT CAST('Infinity' AS double precision) / CAST('-5e-324' AS double precision)
+----
+-Infinity
+
+query error (42883)
+SELECT CAST('Infinity' AS double precision) % CAST('-5e-324' AS double precision)
+
+query ?
+SELECT CAST('Infinity' AS double precision) + CAST('-0' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS double precision) - CAST('-0' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS double precision) * CAST('-0' AS double precision)
+----
+NaN
+
+query error (22012)
+SELECT CAST('Infinity' AS double precision) / CAST('-0' AS double precision)
+
+query error (42883)
+SELECT CAST('Infinity' AS double precision) % CAST('-0' AS double precision)
+
+query ?
+SELECT CAST('Infinity' AS double precision) + CAST('0' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS double precision) - CAST('0' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS double precision) * CAST('0' AS double precision)
+----
+NaN
+
+query error (22012)
+SELECT CAST('Infinity' AS double precision) / CAST('0' AS double precision)
+
+query error (42883)
+SELECT CAST('Infinity' AS double precision) % CAST('0' AS double precision)
+
+query ?
+SELECT CAST('Infinity' AS double precision) + CAST('0.1' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS double precision) - CAST('0.1' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS double precision) * CAST('0.1' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS double precision) / CAST('0.1' AS double precision)
+----
+Infinity
+
+query error (42883)
+SELECT CAST('Infinity' AS double precision) % CAST('0.1' AS double precision)
+
+query ?
+SELECT CAST('Infinity' AS double precision) + CAST('1' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS double precision) - CAST('1' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS double precision) * CAST('1' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS double precision) / CAST('1' AS double precision)
+----
+Infinity
+
+query error (42883)
+SELECT CAST('Infinity' AS double precision) % CAST('1' AS double precision)
+
+query ?
+SELECT CAST('Infinity' AS double precision) + CAST('9007199254740992' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS double precision) - CAST('9007199254740992' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS double precision) * CAST('9007199254740992' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS double precision) / CAST('9007199254740992' AS double precision)
+----
+Infinity
+
+query error (42883)
+SELECT CAST('Infinity' AS double precision) % CAST('9007199254740992' AS double precision)
+
+query ?
+SELECT CAST('Infinity' AS double precision) + CAST('1.7976931348623157e308' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS double precision) - CAST('1.7976931348623157e308' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS double precision) * CAST('1.7976931348623157e308' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS double precision) / CAST('1.7976931348623157e308' AS double precision)
+----
+Infinity
+
+query error (42883)
+SELECT CAST('Infinity' AS double precision) % CAST('1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('Infinity' AS double precision) + CAST('Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS double precision) - CAST('Infinity' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('Infinity' AS double precision) * CAST('Infinity' AS double precision)
+----
+Infinity
+
+query ?
+SELECT CAST('Infinity' AS double precision) / CAST('Infinity' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('Infinity' AS double precision) % CAST('Infinity' AS double precision)
+
+query ?
+SELECT CAST('Infinity' AS double precision) + CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('Infinity' AS double precision) - CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('Infinity' AS double precision) * CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('Infinity' AS double precision) / CAST('NaN' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('Infinity' AS double precision) % CAST('NaN' AS double precision)
+
+query ?
+SELECT CAST('Infinity' AS double precision) + CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('Infinity' AS double precision) - CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('Infinity' AS double precision) * CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('Infinity' AS double precision) / CAST(NULL AS double precision)
+----
+NULL
+
+query error (42883)
+SELECT CAST('Infinity' AS double precision) % CAST(NULL AS double precision)
+
+query ?
+SELECT -CAST('NaN' AS double precision), +CAST('NaN' AS double precision)
+----
+NaN NaN
+
+query ?
+SELECT abs(CAST('NaN' AS double precision))
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) + CAST('-Infinity' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) - CAST('-Infinity' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) * CAST('-Infinity' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) / CAST('-Infinity' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS double precision) % CAST('-Infinity' AS double precision)
+
+query ?
+SELECT CAST('NaN' AS double precision) + CAST('-1.7976931348623157e308' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) - CAST('-1.7976931348623157e308' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) * CAST('-1.7976931348623157e308' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) / CAST('-1.7976931348623157e308' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS double precision) % CAST('-1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('NaN' AS double precision) + CAST('-1.5' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) - CAST('-1.5' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) * CAST('-1.5' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) / CAST('-1.5' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS double precision) % CAST('-1.5' AS double precision)
+
+query ?
+SELECT CAST('NaN' AS double precision) + CAST('-5e-324' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) - CAST('-5e-324' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) * CAST('-5e-324' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) / CAST('-5e-324' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS double precision) % CAST('-5e-324' AS double precision)
+
+query ?
+SELECT CAST('NaN' AS double precision) + CAST('-0' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) - CAST('-0' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) * CAST('-0' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) / CAST('-0' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS double precision) % CAST('-0' AS double precision)
+
+query ?
+SELECT CAST('NaN' AS double precision) + CAST('0' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) - CAST('0' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) * CAST('0' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) / CAST('0' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS double precision) % CAST('0' AS double precision)
+
+query ?
+SELECT CAST('NaN' AS double precision) + CAST('0.1' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) - CAST('0.1' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) * CAST('0.1' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) / CAST('0.1' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS double precision) % CAST('0.1' AS double precision)
+
+query ?
+SELECT CAST('NaN' AS double precision) + CAST('1' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) - CAST('1' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) * CAST('1' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) / CAST('1' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS double precision) % CAST('1' AS double precision)
+
+query ?
+SELECT CAST('NaN' AS double precision) + CAST('9007199254740992' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) - CAST('9007199254740992' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) * CAST('9007199254740992' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) / CAST('9007199254740992' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS double precision) % CAST('9007199254740992' AS double precision)
+
+query ?
+SELECT CAST('NaN' AS double precision) + CAST('1.7976931348623157e308' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) - CAST('1.7976931348623157e308' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) * CAST('1.7976931348623157e308' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) / CAST('1.7976931348623157e308' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS double precision) % CAST('1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST('NaN' AS double precision) + CAST('Infinity' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) - CAST('Infinity' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) * CAST('Infinity' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) / CAST('Infinity' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS double precision) % CAST('Infinity' AS double precision)
+
+query ?
+SELECT CAST('NaN' AS double precision) + CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) - CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) * CAST('NaN' AS double precision)
+----
+NaN
+
+query ?
+SELECT CAST('NaN' AS double precision) / CAST('NaN' AS double precision)
+----
+NaN
+
+query error (42883)
+SELECT CAST('NaN' AS double precision) % CAST('NaN' AS double precision)
+
+query ?
+SELECT CAST('NaN' AS double precision) + CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('NaN' AS double precision) - CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('NaN' AS double precision) * CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST('NaN' AS double precision) / CAST(NULL AS double precision)
+----
+NULL
+
+query error (42883)
+SELECT CAST('NaN' AS double precision) % CAST(NULL AS double precision)
+
+query ?
+SELECT -CAST(NULL AS double precision), +CAST(NULL AS double precision)
+----
+NULL NULL
+
+query ?
+SELECT abs(CAST(NULL AS double precision))
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) + CAST('-Infinity' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) - CAST('-Infinity' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) * CAST('-Infinity' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) / CAST('-Infinity' AS double precision)
+----
+NULL
+
+query error (42883)
+SELECT CAST(NULL AS double precision) % CAST('-Infinity' AS double precision)
+
+query ?
+SELECT CAST(NULL AS double precision) + CAST('-1.7976931348623157e308' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) - CAST('-1.7976931348623157e308' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) * CAST('-1.7976931348623157e308' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) / CAST('-1.7976931348623157e308' AS double precision)
+----
+NULL
+
+query error (42883)
+SELECT CAST(NULL AS double precision) % CAST('-1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST(NULL AS double precision) + CAST('-1.5' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) - CAST('-1.5' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) * CAST('-1.5' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) / CAST('-1.5' AS double precision)
+----
+NULL
+
+query error (42883)
+SELECT CAST(NULL AS double precision) % CAST('-1.5' AS double precision)
+
+query ?
+SELECT CAST(NULL AS double precision) + CAST('-5e-324' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) - CAST('-5e-324' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) * CAST('-5e-324' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) / CAST('-5e-324' AS double precision)
+----
+NULL
+
+query error (42883)
+SELECT CAST(NULL AS double precision) % CAST('-5e-324' AS double precision)
+
+query ?
+SELECT CAST(NULL AS double precision) + CAST('-0' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) - CAST('-0' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) * CAST('-0' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) / CAST('-0' AS double precision)
+----
+NULL
+
+query error (42883)
+SELECT CAST(NULL AS double precision) % CAST('-0' AS double precision)
+
+query ?
+SELECT CAST(NULL AS double precision) + CAST('0' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) - CAST('0' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) * CAST('0' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) / CAST('0' AS double precision)
+----
+NULL
+
+query error (42883)
+SELECT CAST(NULL AS double precision) % CAST('0' AS double precision)
+
+query ?
+SELECT CAST(NULL AS double precision) + CAST('0.1' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) - CAST('0.1' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) * CAST('0.1' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) / CAST('0.1' AS double precision)
+----
+NULL
+
+query error (42883)
+SELECT CAST(NULL AS double precision) % CAST('0.1' AS double precision)
+
+query ?
+SELECT CAST(NULL AS double precision) + CAST('1' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) - CAST('1' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) * CAST('1' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) / CAST('1' AS double precision)
+----
+NULL
+
+query error (42883)
+SELECT CAST(NULL AS double precision) % CAST('1' AS double precision)
+
+query ?
+SELECT CAST(NULL AS double precision) + CAST('9007199254740992' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) - CAST('9007199254740992' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) * CAST('9007199254740992' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) / CAST('9007199254740992' AS double precision)
+----
+NULL
+
+query error (42883)
+SELECT CAST(NULL AS double precision) % CAST('9007199254740992' AS double precision)
+
+query ?
+SELECT CAST(NULL AS double precision) + CAST('1.7976931348623157e308' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) - CAST('1.7976931348623157e308' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) * CAST('1.7976931348623157e308' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) / CAST('1.7976931348623157e308' AS double precision)
+----
+NULL
+
+query error (42883)
+SELECT CAST(NULL AS double precision) % CAST('1.7976931348623157e308' AS double precision)
+
+query ?
+SELECT CAST(NULL AS double precision) + CAST('Infinity' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) - CAST('Infinity' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) * CAST('Infinity' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) / CAST('Infinity' AS double precision)
+----
+NULL
+
+query error (42883)
+SELECT CAST(NULL AS double precision) % CAST('Infinity' AS double precision)
+
+query ?
+SELECT CAST(NULL AS double precision) + CAST('NaN' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) - CAST('NaN' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) * CAST('NaN' AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) / CAST('NaN' AS double precision)
+----
+NULL
+
+query error (42883)
+SELECT CAST(NULL AS double precision) % CAST('NaN' AS double precision)
+
+query ?
+SELECT CAST(NULL AS double precision) + CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) - CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) * CAST(NULL AS double precision)
+----
+NULL
+
+query ?
+SELECT CAST(NULL AS double precision) / CAST(NULL AS double precision)
+----
+NULL
+
+query error (42883)
+SELECT CAST(NULL AS double precision) % CAST(NULL AS double precision)

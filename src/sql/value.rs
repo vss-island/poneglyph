@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::error::{SqlError, code};
+use super::float::{Double, Real};
 use super::memory::size_of_values;
 use crate::numbers::Time;
 
@@ -27,6 +28,13 @@ pub enum Type {
     Uuid,
     Timestamptz,
     Date,
+    Real,
+    Double,
+    /// A day and a time, without saying where.
+    Timestamp,
+    /// The time of a day.
+    Time,
+    Bytea,
     /// The number of a table, a type or something else in the system tables. Like all that follow, only in queries: no
     /// column of a table can have one. The values are `Int`.
     Oid,
@@ -72,8 +80,8 @@ impl Element {
 }
 
 impl Type {
-    /// Those that a column of a table can have.
-    pub(crate) const ALL: [Self; 9] = [
+    /// Those that a column of a table can have. Its place here is what a table stores, so new ones go to the end.
+    pub(crate) const ALL: [Self; 14] = [
         Self::Bool,
         Self::Int2,
         Self::Int4,
@@ -83,10 +91,15 @@ impl Type {
         Self::Uuid,
         Self::Timestamptz,
         Self::Date,
+        Self::Real,
+        Self::Double,
+        Self::Timestamp,
+        Self::Time,
+        Self::Bytea,
     ];
 
     /// Those that the items of an array can have.
-    pub(crate) const ELEMENTS: [Self; 10] = [
+    pub(crate) const ELEMENTS: [Self; 15] = [
         Self::Bool,
         Self::Int2,
         Self::Int4,
@@ -97,6 +110,11 @@ impl Type {
         Self::Timestamptz,
         Self::Date,
         Self::Oid,
+        Self::Real,
+        Self::Double,
+        Self::Timestamp,
+        Self::Time,
+        Self::Bytea,
     ];
 
     pub fn name(self) -> &'static str {
@@ -110,6 +128,11 @@ impl Type {
             Self::Uuid => "uuid",
             Self::Timestamptz => "timestamp with time zone",
             Self::Date => "date",
+            Self::Real => "real",
+            Self::Double => "double precision",
+            Self::Timestamp => "timestamp without time zone",
+            Self::Time => "time without time zone",
+            Self::Bytea => "bytea",
             Self::Oid => "oid",
             Self::Named(Named::Relation) => "regclass",
             Self::Named(Named::Type) => "regtype",
@@ -127,6 +150,11 @@ impl Type {
                 Self::Uuid => "uuid[]",
                 Self::Timestamptz => "timestamp with time zone[]",
                 Self::Date => "date[]",
+                Self::Real => "real[]",
+                Self::Double => "double precision[]",
+                Self::Timestamp => "timestamp without time zone[]",
+                Self::Time => "time without time zone[]",
+                Self::Bytea => "bytea[]",
                 Self::Oid => "oid[]",
                 Self::Named(_) | Self::Array(_) | Self::Vector(_) | Self::Json => {
                     unreachable!("no array has these in it")
@@ -147,6 +175,11 @@ impl Type {
             Self::Uuid => (2950, 2951),
             Self::Timestamptz => (1184, 1185),
             Self::Date => (1082, 1182),
+            Self::Real => (700, 1021),
+            Self::Double => (701, 1022),
+            Self::Timestamp => (1114, 1115),
+            Self::Time => (1083, 1183),
+            Self::Bytea => (17, 1001),
             Self::Oid => (26, 1028),
             Self::Named(Named::Relation) => (2205, 2210),
             Self::Named(Named::Type) => (2206, 2211),
@@ -199,9 +232,10 @@ impl Type {
         }
     }
 
-    /// Whether equal values can look different, as 1 and 1.0 do.
+    /// Whether equal values can look different, as 1 and 1.0 do, or 0 and -0.
     pub(crate) fn has_equal_forms(self) -> bool {
-        self.element().unwrap_or(self) == Self::Numeric
+        let ty = self.element().unwrap_or(self);
+        ty == Self::Numeric || ty.is_float()
     }
 
     /// The type of what is in the array, if it is one.
@@ -217,7 +251,21 @@ impl Type {
     }
 
     pub(crate) fn is_number(self) -> bool {
+        self.is_exact() || self.is_float()
+    }
+
+    /// Whether it is a number that is stored exactly, so that sums don't depend on the order.
+    pub(crate) fn is_exact(self) -> bool {
         self.is_integer() || self == Self::Numeric
+    }
+
+    pub(crate) fn is_float(self) -> bool {
+        matches!(self, Self::Real | Self::Double)
+    }
+
+    /// Whether it says when something is, so that it can be compared with others that do.
+    pub(crate) fn is_moment(self) -> bool {
+        matches!(self, Self::Date | Self::Timestamp | Self::Timestamptz)
     }
 
     /// Whether it is a number in the system tables.
@@ -255,6 +303,13 @@ pub enum Value {
     Timestamptz(i64),
     /// Days since the Unix epoch.
     Date(i32),
+    Real(Real),
+    Double(Double),
+    /// Microseconds since the first moment of 1970, wherever that is.
+    Timestamp(i64),
+    /// Microseconds since the day began. The end of the day, 24:00, is one too.
+    Time(i64),
+    Bytea(Vec<u8>),
     /// Only with one dimension, and numbered from 1. All that aren't null have the same type.
     Array(Arc<[Value]>),
 }
@@ -288,6 +343,11 @@ impl Value {
             (Self::Uuid(a), Self::Uuid(b)) => a.cmp(b),
             (Self::Timestamptz(a), Self::Timestamptz(b)) => a.cmp(b),
             (Self::Date(a), Self::Date(b)) => a.cmp(b),
+            (Self::Real(a), Self::Real(b)) => a.cmp(b),
+            (Self::Double(a), Self::Double(b)) => a.cmp(b),
+            (Self::Timestamp(a), Self::Timestamp(b)) => a.cmp(b),
+            (Self::Time(a), Self::Time(b)) => a.cmp(b),
+            (Self::Bytea(a), Self::Bytea(b)) => a.cmp(b),
             (Self::Array(a), Self::Array(b)) => {
                 let mut pairs = a.iter().zip(&**b).map(|(a, b)| a.order(b));
                 let differ = pairs.find(|order| order.is_ne());
@@ -309,7 +369,13 @@ impl Value {
     /// Reads the text form of a value.
     pub(crate) fn parse(text: &str, ty: Type) -> Result<Self, SqlError> {
         let invalid = || {
-            let message = format!("invalid input syntax for type {ty}: \"{text}\"");
+            // Postgres has these two without the rest of the name here.
+            let name = match ty {
+                Type::Timestamp => "timestamp",
+                Type::Time => "time",
+                ty => ty.name(),
+            };
+            let message = format!("invalid input syntax for type {name}: \"{text}\"");
             SqlError::new(code::INVALID_TEXT, message)
         };
         let trimmed = text.trim();
@@ -349,10 +415,15 @@ impl Value {
             // The library also knows a form that starts with `urn:uuid:`, but Postgres doesn't.
             Type::Uuid if trimmed.starts_with(['u', 'U']) => return Err(invalid()),
             Type::Uuid => Self::Uuid(trimmed.parse().map_err(|_| invalid())?),
-            Type::Timestamptz | Type::Date => {
+            Type::Real => Self::Real(Real::parse(trimmed).ok_or_else(invalid)??),
+            Type::Double => Self::Double(Double::parse(trimmed).ok_or_else(invalid)??),
+            Type::Bytea => Self::Bytea(parse_bytea(text)?),
+            Type::Timestamptz | Type::Timestamp | Type::Date | Type::Time => {
                 let parsed = match ty {
                     Type::Date => parse_date(trimmed).map(Self::Date),
-                    _ => parse_timestamp(trimmed).map(Self::Timestamptz),
+                    Type::Time => parse_time(trimmed).map(Self::Time),
+                    Type::Timestamp => parse_timestamp(trimmed, false).map(Self::Timestamp),
+                    _ => parse_timestamp(trimmed, true).map(Self::Timestamptz),
                 };
                 parsed.map_err(|kind| match kind {
                     ParseErrorKind::OutOfRange => {
@@ -399,6 +470,18 @@ impl Value {
                 let n = n.with_scale_round(0, RoundingMode::HalfUp);
                 integer(n.to_i64().ok_or_else(|| out_of_range(to))?, to)?
             }
+            (Self::Int(n), Type::Real) => Self::Real(Real(n as f32)),
+            (Self::Int(n), Type::Double) => Self::Double(Double(n as f64)),
+            (Self::Numeric(n), Type::Real | Type::Double) => Self::parse(&n.to_string(), to)?,
+            (Self::Real(n), Type::Double) => Self::Double(Double(n.0.into())),
+            (Self::Double(n), Type::Real) => {
+                let (is_infinite, is_zero) = (n.0.is_infinite(), n.0 == 0.0);
+                Self::Real(Real::checked(n.0 as f32, is_infinite, is_zero)?)
+            }
+            (Self::Real(n), Type::Numeric) => Self::Numeric(decimal(&format!("{:.5e}", n.0))?),
+            (Self::Double(n), Type::Numeric) => Self::Numeric(decimal(&format!("{:.14e}", n.0))?),
+            (Self::Real(n), to) if to.is_integer() => integer_near(n.0.into(), to)?,
+            (Self::Double(n), to) if to.is_integer() => integer_near(n.0, to)?,
             (Self::Text(text), to) => Self::parse(&text, to)?,
             (value, Type::Text) if matches!(from, Type::Vector(_)) => {
                 Self::Text(value.to_text(from))
@@ -412,7 +495,15 @@ impl Value {
             (Self::Date(day), Type::Timestamptz) => {
                 Self::Timestamptz(i64::from(day) * MICROS_PER_DAY)
             }
-            (Self::Timestamptz(t), Type::Date) => date(t.div_euclid(MICROS_PER_DAY))?,
+            (Self::Date(day), Type::Timestamp) => Self::Timestamp(i64::from(day) * MICROS_PER_DAY),
+            (Self::Timestamptz(t) | Self::Timestamp(t), Type::Date) => {
+                date(t.div_euclid(MICROS_PER_DAY))?
+            }
+            (Self::Timestamptz(t) | Self::Timestamp(t), Type::Time) => {
+                Self::Time(t.rem_euclid(MICROS_PER_DAY))
+            }
+            (Self::Timestamptz(t), Type::Timestamp) => Self::Timestamp(t),
+            (Self::Timestamp(t), Type::Timestamptz) => Self::Timestamptz(t),
             (value, Type::Text) => Self::Text(match value {
                 Self::Bool(b) => b.to_string(),
                 value => value.to_string(),
@@ -435,12 +526,12 @@ impl Value {
             || from.is_number() && to.is_number()
             || from.is_oid() && (to.is_oid() || matches!(to, Type::Int4 | Type::Int8))
             || from.is_integer() && to.is_oid()
+            || from.is_moment() && to.is_moment()
             || matches!(
                 (from, to),
                 (Type::Int4, Type::Bool)
                     | (Type::Bool, Type::Int4)
-                    | (Type::Date, Type::Timestamptz)
-                    | (Type::Timestamptz, Type::Date)
+                    | (Type::Timestamptz | Type::Timestamp, Type::Time)
             )
     }
 
@@ -471,6 +562,11 @@ impl Value {
             Self::Uuid(id) => out.extend(id.as_bytes()),
             Self::Timestamptz(t) => out.extend((t - POSTGRES_EPOCH).to_be_bytes()),
             Self::Date(day) => out.extend((day - POSTGRES_EPOCH_DAY).to_be_bytes()),
+            Self::Real(n) => out.extend(n.0.to_be_bytes()),
+            Self::Double(n) => out.extend(n.0.to_be_bytes()),
+            Self::Timestamp(t) => out.extend((t - POSTGRES_EPOCH).to_be_bytes()),
+            Self::Time(t) => out.extend(t.to_be_bytes()),
+            Self::Bytea(bytes) => out.extend(bytes),
             Self::Array(items) => {
                 let element = ty.element().expect("it is an array");
                 let dimensions = i32::from(!items.is_empty());
@@ -528,12 +624,30 @@ impl Value {
                 Err(_) => None,
             },
             Type::Uuid => Uuid::from_slice(bytes).ok().map(Self::Uuid),
-            Type::Timestamptz => bytes
+            Type::Timestamptz | Type::Timestamp => bytes
                 .try_into()
                 .ok()
                 .and_then(|b| i64::from_be_bytes(b).checked_add(POSTGRES_EPOCH))
                 .filter(|t| DateTime::from_timestamp_micros(*t).is_some())
-                .map(Self::Timestamptz),
+                .map(match ty {
+                    Type::Timestamp => Self::Timestamp,
+                    _ => Self::Timestamptz,
+                }),
+            Type::Time => bytes
+                .try_into()
+                .ok()
+                .map(i64::from_be_bytes)
+                .filter(|t| (0..=MICROS_PER_DAY).contains(t))
+                .map(Self::Time),
+            Type::Real => bytes
+                .try_into()
+                .ok()
+                .map(|b| Self::Real(Real(f32::from_be_bytes(b)))),
+            Type::Double => bytes
+                .try_into()
+                .ok()
+                .map(|b| Self::Double(Double(f64::from_be_bytes(b)))),
+            Type::Bytea => Some(Self::Bytea(bytes.into())),
             Type::Date => bytes
                 .try_into()
                 .ok()
@@ -591,6 +705,23 @@ impl Value {
                 out.push(7);
                 out.extend(day.to_le_bytes());
             }
+            Self::Real(n) => {
+                out.push(9);
+                out.extend(n.0.to_le_bytes());
+            }
+            Self::Double(n) => {
+                out.push(10);
+                out.extend(n.0.to_le_bytes());
+            }
+            Self::Timestamp(t) => {
+                out.push(11);
+                out.extend(t.to_le_bytes());
+            }
+            Self::Time(t) => {
+                out.push(12);
+                out.extend(t.to_le_bytes());
+            }
+            Self::Bytea(bytes) => put(13, bytes),
             Self::Array(items) => {
                 out.push(8);
                 out.extend((items.len() as u32).to_le_bytes());
@@ -609,18 +740,15 @@ impl Value {
             Self::Null => unreachable!("a key has no nulls"),
             Self::Array(_) => unreachable!("a key has no arrays"),
             Self::Bool(b) => out.push((*b).into()),
-            Self::Int(n) | Self::Timestamptz(n) => out.extend(of_int(*n)),
+            Self::Int(n) | Self::Timestamptz(n) | Self::Timestamp(n) | Self::Time(n) => {
+                out.extend(of_int(*n));
+            }
             Self::Date(day) => out.extend((*day as u32 ^ 1 << 31).to_be_bytes()),
             Self::Numeric(n) => store_sorted_numeric(n, out),
-            Self::Text(text) => {
-                for byte in text.bytes() {
-                    out.push(byte);
-                    if byte == 0 {
-                        out.push(u8::MAX);
-                    }
-                }
-                out.extend([0, 0]);
-            }
+            Self::Real(n) => out.extend(n.sorted_bytes()),
+            Self::Double(n) => out.extend(n.sorted_bytes()),
+            Self::Text(text) => store_sorted_bytes(text.as_bytes(), out),
+            Self::Bytea(bytes) => store_sorted_bytes(bytes, out),
             Self::Uuid(id) => out.extend(id.as_bytes()),
         }
     }
@@ -652,6 +780,11 @@ impl Value {
             [5] => Self::Uuid(Uuid::from_bytes(take(input)?)),
             [6] => Self::Timestamptz(i64::from_le_bytes(take(input)?)),
             [7] => Self::Date(i32::from_le_bytes(take(input)?)),
+            [9] => Self::Real(Real(f32::from_le_bytes(take(input)?))),
+            [10] => Self::Double(Double(f64::from_le_bytes(take(input)?))),
+            [11] => Self::Timestamp(i64::from_le_bytes(take(input)?)),
+            [12] => Self::Time(i64::from_le_bytes(take(input)?)),
+            [13] => Self::Bytea(bytes(input)?.into()),
             [8] => {
                 let count = u32::from_le_bytes(take(input)?);
                 let items = (0..count).map(|_| {
@@ -693,18 +826,24 @@ impl fmt::Display for Value {
             Self::Numeric(n) => f.write_str(&n.to_plain_string()),
             Self::Text(text) => f.write_str(text),
             Self::Uuid(id) => id.fmt(f),
-            Self::Timestamptz(t) => {
-                let Some(t) = DateTime::from_timestamp_micros(*t) else {
+            Self::Timestamptz(t) | Self::Timestamp(t) => {
+                let Some(day) = DateTime::from_timestamp_micros(*t) else {
                     return f.write_str("out of range");
                 };
-                write_date(t.date_naive(), f)?;
-                write!(f, " {}", t.format("%H:%M:%S"))?;
-                let micros = t.nanosecond() / 1_000;
-                if micros != 0 {
-                    let digits = format!("{micros:06}");
-                    write!(f, ".{}", digits.trim_end_matches('0'))?;
+                write_date(day.date_naive(), f)?;
+                f.write_str(" ")?;
+                write_time(t.rem_euclid(MICROS_PER_DAY), f)?;
+                match self {
+                    Self::Timestamptz(_) => f.write_str("+00"),
+                    _ => Ok(()),
                 }
-                f.write_str("+00")
+            }
+            Self::Time(t) => write_time(*t, f),
+            Self::Real(n) => n.fmt(f),
+            Self::Double(n) => n.fmt(f),
+            Self::Bytea(bytes) => {
+                f.write_str("\\x")?;
+                bytes.iter().try_for_each(|b| write!(f, "{b:02x}"))
             }
             Self::Date(day) => match NaiveDate::from_epoch_days(*day) {
                 Some(day) => write_date(day, f),
@@ -876,11 +1015,22 @@ const MAX_ARRAY: usize = 64 << 20;
 const POSTGRES_EPOCH: i64 = POSTGRES_EPOCH_DAY as i64 * MICROS_PER_DAY;
 const POSTGRES_EPOCH_DAY: i32 = 10_957;
 
-const MICROS_PER_DAY: i64 = 86_400_000_000;
+pub(crate) const MICROS_PER_DAY: i64 = 86_400_000_000;
 
 /// Not with `%Y`, which puts a plus before a year with more than four digits.
 fn write_date(day: NaiveDate, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     write!(f, "{:04}-{:02}-{:02}", day.year(), day.month(), day.day())
+}
+
+fn write_time(micros: i64, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let (seconds, micros) = (micros / 1_000_000, micros % 1_000_000);
+    let (minutes, seconds) = (seconds / 60, seconds % 60);
+    write!(f, "{:02}:{:02}:{seconds:02}", minutes / 60, minutes % 60)?;
+    if micros != 0 {
+        let digits = format!("{micros:06}");
+        write!(f, ".{}", digits.trim_end_matches('0'))?;
+    }
+    Ok(())
 }
 
 /// Checks that a day since the Unix epoch is one that can be shown and read back.
@@ -902,6 +1052,101 @@ pub(crate) fn integer(n: i64, ty: Type) -> Result<Value, SqlError> {
         return Err(out_of_range(ty));
     }
     Ok(Value::Int(n))
+}
+
+/// Rounds to a whole number, and a half to the even one.
+fn integer_near(n: f64, ty: Type) -> Result<Value, SqlError> {
+    let n = n.round_ties_even();
+    // The highest i64 is not one of these, but the number after it is.
+    let fits = n >= i64::MIN as f64 && n < -(i64::MIN as f64);
+    if !fits {
+        return Err(out_of_range(ty));
+    }
+    integer(n as i64, ty)
+}
+
+/// Reads the digits that a floating point number has for sure.
+fn decimal(digits: &str) -> Result<BigDecimal, SqlError> {
+    let n = digits.parse::<BigDecimal>();
+    let n = n.map_err(|_| {
+        SqlError::unsupported(format!("{digits} as a numeric"))
+            .hint("A numeric can't be NaN or infinite here.")
+    })?;
+    check_numeric(n.normalized())
+}
+
+/// A zero byte is followed by another one that isn't at the end, so that nothing is the start of something else.
+fn store_sorted_bytes(bytes: &[u8], out: &mut Vec<u8>) {
+    for byte in bytes {
+        out.push(*byte);
+        if *byte == 0 {
+            out.push(u8::MAX);
+        }
+    }
+    out.extend([0, 0]);
+}
+
+/// Reads `\x0aff`, or the older form with escapes.
+fn parse_bytea(text: &str) -> Result<Vec<u8>, SqlError> {
+    match text.strip_prefix("\\x") {
+        Some(digits) => bytes_of_hex(digits),
+        None => bytes_of_escapes(text),
+    }
+}
+
+/// Two digits for each byte. There can be spaces between them.
+pub(super) fn bytes_of_hex(digits: &str) -> Result<Vec<u8>, SqlError> {
+    let invalid = |message: String| SqlError::new(code::INVALID_PARAMETER, message);
+    let mut bytes = Vec::with_capacity(digits.len() / 2);
+    let mut digits = digits.chars();
+    while let Some(first) = digits.next() {
+        if matches!(first, ' ' | '\t' | '\n' | '\r') {
+            continue;
+        }
+        let value = |digit: char| {
+            let value = digit.to_digit(16).map(|n| n as u8);
+            value.ok_or_else(|| invalid(format!("invalid hexadecimal digit: \"{digit}\"")))
+        };
+        let first = value(first)?;
+        let second = digits.next();
+        let second = second
+            .ok_or_else(|| invalid("invalid hexadecimal data: odd number of digits".into()))?;
+        bytes.push(first << 4 | value(second)?);
+    }
+    Ok(bytes)
+}
+
+/// Text in which a backslash begins three octal digits or another backslash.
+pub(super) fn bytes_of_escapes(text: &str) -> Result<Vec<u8>, SqlError> {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let Some((byte, after)) = rest.split_first() {
+        rest = after;
+        bytes.push(match (byte, after) {
+            (b'\\', [b'\\', after @ ..]) => {
+                rest = after;
+                b'\\'
+            }
+            (
+                b'\\',
+                [
+                    a @ b'0'..=b'3',
+                    b @ b'0'..=b'7',
+                    c @ b'0'..=b'7',
+                    after @ ..,
+                ],
+            ) => {
+                rest = after;
+                (a - b'0') << 6 | (b - b'0') << 3 | (c - b'0')
+            }
+            (b'\\', _) => {
+                let message = "invalid input syntax for type bytea";
+                return Err(SqlError::new(code::INVALID_TEXT, message));
+            }
+            (byte, _) => *byte,
+        });
+    }
+    Ok(bytes)
 }
 
 /// Postgres can't store a zero byte in text, and its protocol uses one to end strings.
@@ -977,7 +1222,7 @@ fn parse_date(text: &str) -> Result<i32, ParseErrorKind> {
         Some((day, time)) => {
             // Not with the day itself, because 24:00 or an offset can lead from the last one to the
             // next, which is out of range.
-            parse_timestamp(&format!("2000-01-01 {time}"))?;
+            parse_timestamp(&format!("2000-01-01 {time}"), true)?;
             day
         }
         None => text,
@@ -1012,10 +1257,23 @@ fn parse_date(text: &str) -> Result<i32, ParseErrorKind> {
     Ok(day.to_epoch_days())
 }
 
-/// Reads a time as microseconds since the Unix epoch.
+/// Reads the time of a day as microseconds since it began. A date before it and an offset don't count.
+fn parse_time(text: &str) -> Result<i64, ParseErrorKind> {
+    let has_date = text.split(':').next().is_some_and(|t| t.contains('-'));
+    if !text.contains(':') {
+        return Err(ParseErrorKind::Invalid);
+    }
+    if has_date {
+        return Ok(parse_timestamp(text, false)?.rem_euclid(MICROS_PER_DAY));
+    }
+    let text = text.strip_prefix(['T', 't']).unwrap_or(text);
+    parse_timestamp(&format!("1970-01-01 {text}"), false)
+}
+
+/// Reads a time as microseconds since the Unix epoch. An offset only counts with `has_zone`.
 ///
 /// The error is `OutOfRange` if the text looks like a time but there is no such day, hour or minute.
-fn parse_timestamp(text: &str) -> Result<i64, ParseErrorKind> {
+fn parse_timestamp(text: &str, has_zone: bool) -> Result<i64, ParseErrorKind> {
     // `Z` and offsets without minutes, such as `+00`, need a form that chrono reads.
     let text = text.replacen(['T', 't'], " ", 1);
     // It also wants a plus before a year with more than four digits.
@@ -1044,12 +1302,20 @@ fn parse_timestamp(text: &str) -> Result<i64, ParseErrorKind> {
 
     let mut out_of_range = false;
     let mut note = |e: chrono::ParseError| out_of_range |= e.kind() == ParseErrorKind::OutOfRange;
-    let with_offset = ["%Y-%m-%d %H:%M:%S%.f%#z", "%Y-%m-%d %H:%M:%S%.f %#z"];
+    let with_offset = [
+        "%Y-%m-%d %H:%M:%S%.f%#z",
+        "%Y-%m-%d %H:%M:%S%.f %#z",
+        "%Y-%m-%d %H:%M%#z",
+        "%Y-%m-%d %H:%M %#z",
+    ];
     let without = ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M"];
     let found = with_offset
         .iter()
         .find_map(|f| DateTime::parse_from_str(&text, f).map_err(&mut note).ok())
-        .map(|t| (t.year(), t.to_utc()))
+        .map(|t| match has_zone {
+            true => (t.year(), t.to_utc()),
+            false => (t.year(), t.naive_local().and_utc()),
+        })
         .or_else(|| {
             let mut times = without.iter();
             let t = times.find_map(|f| {
@@ -1196,6 +1462,18 @@ mod tests {
             [i32::MIN, -256, -1, 0, 1, 255, 256, i32::MAX]
                 .map(Value::Date)
                 .to_vec(),
+            integers.map(Value::Timestamp).to_vec(),
+            ["-inf", "-1.5", "-0", "0", "5e-324", "2", "inf", "nan"]
+                .map(|n| parse(n, Type::Double))
+                .to_vec(),
+            ["-inf", "-1.5", "-0", "0", "1e-45", "2", "inf", "nan"]
+                .map(|n| parse(n, Type::Real))
+                .to_vec(),
+            [
+                "", "\\x00", "\\x0000", "\\x0001", "\\x00ff", "\\x01", "\\xff", "\\xff00",
+            ]
+            .map(|bytes| parse(bytes, Type::Bytea))
+            .to_vec(),
             texts.map(|t| Value::Text(t.into())).to_vec(),
             ids.map(|id| Value::Uuid(Uuid::from_u128(id))).to_vec(),
             numbers
@@ -1284,6 +1562,20 @@ mod tests {
                     "262142-12-31",
                 ],
             ),
+            (
+                Type::Real,
+                vec!["-0", "0.1", "1e-45", "3.4028235e+38", "NaN"],
+            ),
+            (
+                Type::Double,
+                vec!["-0", "0.1", "5e-324", "1e+15", "-Infinity"],
+            ),
+            (
+                Type::Timestamp,
+                vec!["0001-01-01 00:00:00", "2026-12-28 05:55:38.000001"],
+            ),
+            (Type::Time, vec!["00:00:00", "05:55:38.5", "24:00:00"]),
+            (Type::Bytea, vec!["\\x", "\\x00ff5c"]),
         ];
         for (ty, texts) in samples {
             for text in texts {
@@ -1443,7 +1735,8 @@ mod tests {
             assert_eq!(Value::parse(text, ty).unwrap_err().code, code, "{text}");
         }
         for ty in Type::ALL {
-            if ty != Type::Text {
+            // Any bytes are fine for a bytea.
+            if !matches!(ty, Type::Text | Type::Bytea) {
                 assert!(Value::from_binary(&[1, 2, 3], ty).is_err());
             }
         }

@@ -196,10 +196,10 @@ statement error (0A000)
 CREATE TABLE u (a integer PRIMARY KEY, b integer REFERENCES t (a) MATCH FULL)
 
 statement error (0A000)
-CREATE TABLE u (a integer PRIMARY KEY, b double precision)
+CREATE TABLE u (a integer PRIMARY KEY, b interval)
 
 statement error (0A000)
-CREATE TABLE u (a integer PRIMARY KEY, b timestamp)
+CREATE TABLE u (a integer PRIMARY KEY, b timestamp with time zone[])
 
 statement error (42P16)
 CREATE TABLE u (a integer)
@@ -256,3 +256,12 @@ SELECT {d '2026-12-28'}
 
 statement error (22023)
 CREATE TABLE wide (a numeric(2, 3) PRIMARY KEY)
+
+statement error (0A000)
+SELECT 'NaN'::float8::numeric
+
+statement error (0A000)
+SELECT ln(2.5)
+
+statement error (0A000)
+SELECT power(2.5, 0.5)

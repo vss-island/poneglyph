@@ -15,6 +15,8 @@ use sqlparser::ast::{
 use super::catalog::{Limit, Relation, Table};
 use super::error::{SqlError, code};
 use super::expr::{ArithOp, CompareOp, Expr, Function};
+use super::float::{Double, Real};
+use super::functions::{Pure, SIGNATURES};
 use super::plan::{Select, SetFunction, Subquery, SubqueryKind, Tables, plan_subquery};
 use super::system::{CatalogFunction, Known, type_named};
 use super::value::{Named, Type, Value};
@@ -384,23 +386,10 @@ impl<'a> Binder<'a> {
         let Some(from) = e.ty else {
             return self.give_type(e.expr, to);
         };
-        let rank = |ty| match ty {
-            Type::Int2 => Some(0),
-            Type::Int4 => Some(1),
-            Type::Int8 => Some(2),
-            Type::Numeric => Some(3),
-            _ => None,
-        };
-        let allowed = match (rank(from), rank(to)) {
-            _ if from == to => return Ok(e.expr),
-            (Some(from), Some(to)) => assign || from < to,
-            _ if (from, to) == (Type::Date, Type::Timestamptz) => true,
-            _ if (from, to) == (Type::Timestamptz, Type::Date) => assign,
-            _ if to.is_oid() => from.is_oid() || from.is_integer(),
-            _ if from.is_oid() && matches!(to, Type::Int4 | Type::Int8) => assign,
-            _ => assign && to == Type::Text,
-        };
-        if !allowed {
+        if from == to {
+            return Ok(e.expr);
+        }
+        if !converts(from, to, assign) {
             let message = format!("expected type {to}, but the expression has type {from}");
             return Err(SqlError::new(code::TYPE_MISMATCH, message)
                 .hint("Write a cast, such as CAST(x AS type), if that is what you want."));
@@ -437,17 +426,29 @@ impl<'a> Binder<'a> {
         types: impl IntoIterator<Item = Option<Type>>,
         what: &str,
     ) -> Result<Type, SqlError> {
+        let types: Vec<_> = types.into_iter().collect();
+        // There are no operators for a `real` and another number.
+        let has_operator = match what {
+            "IN" => types.len() == 2,
+            "BETWEEN" | "CASE/WHEN" => true,
+            what => !what.starts_with(char::is_alphabetic),
+        };
         let mut common: Option<Type> = None;
-        for ty in types.into_iter().flatten() {
+        for ty in types.iter().copied().flatten() {
             common = Some(match common {
                 None => ty,
                 Some(c) if c == ty => c,
-                Some(c) if are_times(c, ty) => Type::Timestamptz,
+                Some(c) if c.is_moment() && ty.is_moment() => wider_moment(c, ty),
                 Some(c) if are_oids(c, ty) => Type::Oid,
                 Some(c) if c.is_number() && ty.is_number() => {
-                    let wider = [Type::Numeric, Type::Int8, Type::Int4]
-                        .into_iter()
-                        .find(|t| *t == c || *t == ty);
+                    let sizes = [
+                        Type::Double,
+                        Type::Real,
+                        Type::Numeric,
+                        Type::Int8,
+                        Type::Int4,
+                    ];
+                    let wider = sizes.into_iter().find(|t| *t == c || *t == ty);
                     wider.unwrap_or(Type::Int2)
                 }
                 // These compare the values with each other.
@@ -460,7 +461,11 @@ impl<'a> Binder<'a> {
                 }
             });
         }
-        Ok(common.unwrap_or(Type::Text))
+        let is_mixed = || types.iter().flatten().any(|ty| *ty != Type::Real);
+        Ok(match common {
+            Some(Type::Real) if has_operator && is_mixed() => Type::Double,
+            common => common.unwrap_or(Type::Text),
+        })
     }
 
     /// Converts expressions to one type that fits all of them.
@@ -569,6 +574,17 @@ impl<'a> Binder<'a> {
                 }
                 UnaryOperator::Minus => {
                     let e = self.bind(expr)?;
+                    // Taken from 0, a 0 would not become -0.
+                    let minus_one = match e.ty {
+                        Some(Type::Real) => Some(Value::Real(Real(-1.0))),
+                        Some(Type::Double) => Some(Value::Double(Double(-1.0))),
+                        _ => None,
+                    };
+                    if let (Some(n), Some(ty)) = (minus_one, e.ty) {
+                        let n = Typed::new(Expr::Const(n), ty);
+                        let e = self.arith(ArithOp::Multiply, "-", n, e)?;
+                        return Ok(fold(e));
+                    }
                     let zero = Typed::new(Expr::Const(Value::Int(0)), Type::Int2);
                     let e = self.arith(ArithOp::Subtract, "-", zero, e)?;
                     Ok(fold(e))
@@ -631,8 +647,16 @@ impl<'a> Binder<'a> {
                 for e in list {
                     all.push(self.bind(e)?);
                 }
-                let (mut all, _) = self.unify(all, "IN")?;
-                let value = Box::new(all.remove(0));
+                let own = all[0].clone();
+                let (mut all, ty) = self.unify(all, "IN")?;
+                let mut value = all.remove(0);
+                // The list has the type that fits all, but the value is then compared with it like any other number.
+                if ty == Type::Real && own.ty.is_some_and(|own| own != ty) {
+                    value = self.convert(own, Type::Double, false)?;
+                    let list = all.into_iter().map(|e| cast(e, Type::Real, Type::Double));
+                    all = list.collect();
+                }
+                let value = Box::new(value);
                 boolean(negate(Expr::In(value, all), *negated))
             }
             ast::Expr::Like {
@@ -689,6 +713,66 @@ impl<'a> Binder<'a> {
                 }
                 Ok(Typed::new(e, ty))
             }
+            ast::Expr::Extract { field, expr, .. } => {
+                let field = field.to_string();
+                let field = field.trim_matches(['\'', '"']);
+                let e = self.bind(expr)?;
+                let field = Typed::new(Expr::Const(Value::Text(field.into())), Type::Text);
+                let ty = type_name(e.ty);
+                let call = self.bind_pure("extract", &[field, e])?;
+                call.ok_or_else(|| {
+                    let message =
+                        format!("function pg_catalog.extract(unknown, {ty}) does not exist");
+                    SqlError::new(code::NO_FUNCTION, message)
+                })
+            }
+            ast::Expr::Ceil { expr, field } | ast::Expr::Floor { expr, field } => {
+                let is_plain = matches!(
+                    field,
+                    ast::CeilFloorKind::DateTimeField(ast::DateTimeField::NoDateTime)
+                );
+                if !is_plain {
+                    return Err(SqlError::unsupported(ast));
+                }
+                let name = match ast {
+                    ast::Expr::Ceil { .. } => "ceil",
+                    _ => "floor",
+                };
+                self.bind_special(name, &[expr])
+            }
+            ast::Expr::Position { expr, r#in } => self.bind_special("position", &[r#in, expr]),
+            ast::Expr::Substring {
+                expr,
+                substring_from,
+                substring_for,
+                ..
+            } => {
+                let one = ast::Expr::value(ast::Value::Number("1".into(), false));
+                let mut args = vec![&**expr];
+                args.push(substring_from.as_deref().unwrap_or(&one));
+                args.extend(substring_for.as_deref());
+                self.bind_special("substring", &args)
+            }
+            ast::Expr::Trim {
+                trim_where,
+                trim_what,
+                expr,
+                trim_characters,
+            } => {
+                let name = match trim_where {
+                    None | Some(ast::TrimWhereField::Both) => "btrim",
+                    Some(ast::TrimWhereField::Leading) => "ltrim",
+                    Some(ast::TrimWhereField::Trailing) => "rtrim",
+                };
+                let mut args = vec![&**expr];
+                args.extend(trim_what.as_deref());
+                args.extend(trim_characters.iter().flatten());
+                self.bind_special(name, &args)
+            }
+            ast::Expr::AtTimeZone {
+                timestamp,
+                time_zone,
+            } => self.bind_special("timezone", &[time_zone, timestamp]),
             // Text is sorted by its bytes, whatever the name for that is.
             ast::Expr::Collate { expr, collation } => {
                 let is_known = matches!(
@@ -1210,6 +1294,14 @@ impl<'a> Binder<'a> {
                 if let Some(array) = self.concat_arrays(&name, &a, &b)? {
                     return Ok(array);
                 }
+                let is_bytes = |ty: Option<Type>| ty.is_none_or(|ty| ty == Type::Bytea);
+                if a.ty.or(b.ty) == Some(Type::Bytea) && is_bytes(a.ty) && is_bytes(b.ty) {
+                    let args = vec![
+                        self.convert(a, Type::Bytea, false)?,
+                        self.convert(b, Type::Bytea, false)?,
+                    ];
+                    return Ok(Typed::new(Expr::Call(Function::Concat, args), Type::Bytea));
+                }
                 if ![a.ty, b.ty]
                     .iter()
                     .any(|t| t.is_none_or(|t| t == Type::Text))
@@ -1257,7 +1349,9 @@ impl<'a> Binder<'a> {
         }
         let known = a.ty.or(b.ty);
         let is_of_bits = matches!(op, ArithOp::BitAnd | ArithOp::BitOr | ArithOp::BitXor);
+        let has_float = types_have(Type::Real) || types_have(Type::Double);
         if is_of_bits && types_have(Type::Numeric)
+            || has_float && (is_of_bits || op == ArithOp::Modulo)
             || known.is_none()
             || [a.ty, b.ty].iter().flatten().any(|t| !t.is_number())
         {
@@ -1296,6 +1390,16 @@ impl<'a> Binder<'a> {
                 let args = [(a, Type::Date), (b, Type::Int4)];
                 (Function::SubtractDays, args, Type::Date)
             }
+            (ArithOp::Add, _, Some(Type::Time)) => (
+                Function::AtTime,
+                [(a, Type::Date), (b, Type::Time)],
+                Type::Timestamp,
+            ),
+            (ArithOp::Add, Some(Type::Time), _) => (
+                Function::AtTime,
+                [(b, Type::Date), (a, Type::Time)],
+                Type::Timestamp,
+            ),
             // What has no type yet is taken for a date too.
             (ArithOp::Subtract, Some(Type::Date) | None, Some(Type::Date) | None) => {
                 let args = [(a, Type::Date), (b, Type::Date)];
@@ -1387,6 +1491,9 @@ impl<'a> Binder<'a> {
         if let Some(call) = self.bind_catalog_function(&name, &bound)? {
             return Ok(call);
         }
+        if let Some(call) = self.bind_pure(&name, &bound)? {
+            return Ok(call);
+        }
         let count = bound.len();
         let types: Vec<_> = bound.iter().map(|e| type_name(e.ty)).collect();
         let no_function = || {
@@ -1420,6 +1527,14 @@ impl<'a> Binder<'a> {
                     Type::Date,
                 ))
             }
+            ("localtimestamp" | "localtime", 0) => {
+                let ty = match name.as_str() {
+                    "localtime" => Type::Time,
+                    _ => Type::Timestamp,
+                };
+                let now = Expr::Call(Function::Now, Vec::new());
+                Ok(Typed::new(cast(now, Type::Timestamptz, ty), ty))
+            }
             ("uuidv7", 0) => call(bound, Function::UuidV7, &[], Type::Uuid),
             ("gen_random_uuid" | "uuidv4", 0) => call(bound, Function::UuidV4, &[], Type::Uuid),
             ("uuidv7_beside", 1) => call(bound, Function::UuidV7Beside, &[Type::Uuid], Type::Uuid),
@@ -1435,7 +1550,21 @@ impl<'a> Binder<'a> {
                 call(bound, Function::SetSetting, &types, Type::Text)
             }
             ("quote_ident", 1) => call(bound, Function::QuoteIdent, &[Type::Text], Type::Text),
-            ("length", 1) => call(bound, Function::Length, &[Type::Text], Type::Int4),
+            ("length" | "octet_length", 1) if bound[0].ty == Some(Type::Bytea) => {
+                call(bound, Function::ByteLength, &[Type::Bytea], Type::Int4)
+            }
+            ("octet_length", 1) => call(bound, Function::ByteLength, &[Type::Text], Type::Int4),
+            ("encode", 2) => {
+                let types = [Type::Bytea, Type::Text];
+                call(bound, Function::Encode, &types, Type::Text)
+            }
+            ("decode", 2) => {
+                let types = [Type::Text, Type::Text];
+                call(bound, Function::Decode, &types, Type::Bytea)
+            }
+            ("length" | "char_length" | "character_length", 1) => {
+                call(bound, Function::Length, &[Type::Text], Type::Int4)
+            }
             ("abs", 1) if bound[0].ty.is_some_and(Type::is_number) => {
                 let ty = bound[0].ty.expect("just checked");
                 call(bound, Function::Abs(ty), &[ty], ty)
@@ -1452,7 +1581,7 @@ impl<'a> Binder<'a> {
                 }
                 let args = bound.into_iter().enumerate().map(|(index, e)| {
                     let ty = e.ty.unwrap_or(Type::Text);
-                    if ty == Type::Timestamptz || ty.element().is_some() {
+                    if matches!(ty, Type::Timestamptz | Type::Timestamp) || ty.element().is_some() {
                         return Err(SqlError::unsupported(format!("{ty} in json_build_object")));
                     }
                     let e = self.convert(e, ty, false)?;
@@ -1485,6 +1614,104 @@ impl<'a> Binder<'a> {
             }
             _ => Err(no_function()),
         }
+    }
+
+    /// Resolves a function that needs nothing but its arguments. `None` if there is no such function for them.
+    fn bind_pure(&mut self, name: &str, args: &[Typed]) -> Result<Option<Typed>, SqlError> {
+        let common = |binder: &mut Self, function, what: &str| {
+            refuse_sets(args, what)?;
+            let (list, ty) = binder.unify(args.to_vec(), what)?;
+            Ok(Some(Typed::new(Expr::Call(function, list), ty)))
+        };
+        match (name, args) {
+            ("greatest", [_, ..]) => return common(self, Function::Greatest, "GREATEST"),
+            ("least", [_, ..]) => return common(self, Function::Least, "LEAST"),
+            ("nullif", [a, b]) => {
+                let own = a.ty;
+                let (x, y) = self.pair("=", a.clone(), b.clone())?;
+                let ty = Self::common_type([a.ty, b.ty], "=")?;
+                // There are operators for these pairs, so that the first one isn't converted.
+                let stays = |own: Type| {
+                    let both = |f: fn(Type) -> bool| f(own) && f(ty);
+                    both(Type::is_integer) || both(Type::is_moment) || own == Type::Real
+                };
+                let to = own.filter(|own| stays(*own)).unwrap_or(ty);
+                let call = Expr::Call(Function::NullIf(ty, to), vec![*x, *y]);
+                return Ok(Some(Typed::new(call, to)));
+            }
+            ("concat", [_, ..]) | ("concat_ws", [_, _, ..]) => {
+                let mut list = Vec::new();
+                if name == "concat" {
+                    list.push(Expr::Const(Value::Text(String::new())));
+                }
+                for e in args {
+                    let ty = e.ty.unwrap_or(Type::Text);
+                    let is_first = list.is_empty();
+                    let e = self.convert(e.clone(), ty, false)?;
+                    // Others look the same without knowing their type.
+                    let has_names = matches!(ty, Type::Named(_) | Type::Vector(_));
+                    list.push(match is_first || has_names {
+                        true if is_first && ty != Type::Text => return Ok(None),
+                        true => cast(e, ty, Type::Text),
+                        false => e,
+                    });
+                }
+                let call = Expr::Call(Function::ConcatAll, list);
+                return Ok(Some(Typed::new(call, Type::Text)));
+            }
+            ("mod", [a, b]) => {
+                let is_exact = |e: &Typed| e.ty.is_none_or(Type::is_exact);
+                if !is_exact(a) || !is_exact(b) || a.ty.or(b.ty).is_none() {
+                    return Ok(None);
+                }
+                let result = self.arith(ArithOp::Modulo, "%", a.clone(), b.clone())?;
+                return Ok(Some(result));
+            }
+            ("random", []) => {
+                let call = Expr::Call(Function::Random, Vec::new());
+                return Ok(Some(Typed::new(call, Type::Double)));
+            }
+            ("clock_timestamp", []) => {
+                let call = Expr::Call(Function::Clock, Vec::new());
+                return Ok(Some(Typed::new(call, Type::Timestamptz)));
+            }
+            _ => {}
+        }
+        let mut best: Option<(usize, &[Type], Type, Pure)> = None;
+        for (known, types, result, function) in SIGNATURES {
+            if *known != name || types.len() != args.len() {
+                continue;
+            }
+            let pairs = || args.iter().zip(*types);
+            if !pairs().all(|(e, ty)| e.ty.is_none_or(|own| converts(own, *ty, false))) {
+                continue;
+            }
+            let count = pairs().filter(|(e, ty)| e.ty == Some(**ty)).count();
+            if best.is_none_or(|(most, ..)| count > most) {
+                best = Some((count, *types, *result, *function));
+            }
+        }
+        let Some((_, types, result, function)) = best else {
+            return Ok(None);
+        };
+        let args = args.iter().zip(types);
+        let args = args.map(|(e, ty)| self.convert(e.clone(), *ty, false));
+        let args = args.collect::<Result<_, _>>()?;
+        let call = Expr::Call(Function::Pure(function), args);
+        Ok(Some(Typed::new(call, result)))
+    }
+
+    /// Resolves a function with a syntax of its own, such as `extract(year FROM x)`.
+    fn bind_special(&mut self, name: &str, args: &[&ast::Expr]) -> Result<Typed, SqlError> {
+        let args = args.iter().map(|e| self.bind(e));
+        let args = args.collect::<Result<Vec<_>, _>>()?;
+        let call = self.bind_pure(name, &args)?;
+        call.ok_or_else(|| {
+            let types: Vec<_> = args.iter().map(|e| type_name(e.ty)).collect();
+            let types = types.join(", ");
+            let message = format!("function pg_catalog.{name}({types}) does not exist");
+            SqlError::new(code::NO_FUNCTION, message)
+        })
     }
 
     /// Resolves a function that takes an array. `None` if it isn't one, or doesn't take these.
@@ -1890,6 +2117,8 @@ impl<'a> Binder<'a> {
             }
             (AggregateKind::Count, _) => Type::Int8,
             (AggregateKind::Sum, Some(Type::Int2 | Type::Int4)) => Type::Int8,
+            (AggregateKind::Sum, Some(ty)) if ty.is_float() => ty,
+            (AggregateKind::Avg, Some(ty)) if ty.is_float() => Type::Double,
             (AggregateKind::Sum | AggregateKind::Avg, Some(ty)) if ty.is_number() => Type::Numeric,
             (AggregateKind::Min | AggregateKind::Max, Some(ty)) => ty,
             _ => return Err(no_aggregate(name, &[arg_ty])),
@@ -2123,12 +2352,33 @@ fn type_name(ty: Option<Type>) -> &'static str {
     ty.map_or("unknown", Type::name)
 }
 
-/// Whether these are a date and a time. They are compared as times.
-fn are_times(a: Type, b: Type) -> bool {
-    matches!(
-        (a, b),
-        (Type::Date, Type::Timestamptz) | (Type::Timestamptz, Type::Date)
-    )
+/// Whether a value becomes one of another type without a cast. `assign` is for storing it in a column.
+fn converts(from: Type, to: Type, assign: bool) -> bool {
+    let rank = |ty| match ty {
+        Type::Int2 => Some(0),
+        Type::Int4 => Some(1),
+        Type::Int8 => Some(2),
+        Type::Numeric => Some(3),
+        Type::Real => Some(4),
+        Type::Double => Some(5),
+        _ => None,
+    };
+    match (rank(from), rank(to)) {
+        _ if from == to => true,
+        (Some(from), Some(to)) => assign || from < to,
+        _ if from.is_moment() && to.is_moment() => assign || wider_moment(from, to) == to,
+        _ if to == Type::Time => assign && from.is_moment() && from != Type::Date,
+        _ if to.is_oid() => from.is_oid() || from.is_integer(),
+        _ if from.is_oid() && matches!(to, Type::Int4 | Type::Int8) => assign,
+        _ => assign && to == Type::Text,
+    }
+}
+
+/// The one of two dates or times that the other one becomes when they are compared.
+fn wider_moment(a: Type, b: Type) -> Type {
+    let order = [Type::Timestamptz, Type::Timestamp];
+    let wider = order.into_iter().find(|ty| [a, b].contains(ty));
+    wider.unwrap_or(Type::Date)
 }
 
 /// Whether both are numbers in the system tables, or one is and the other an integer.
@@ -2139,7 +2389,7 @@ fn are_oids(a: Type, b: Type) -> bool {
 
 /// Whether values of these types can be compared with each other.
 fn are_comparable(a: Type, b: Type) -> bool {
-    a == b || a.is_number() && b.is_number() || are_times(a, b) || are_oids(a, b)
+    a == b || a.is_number() && b.is_number() || a.is_moment() && b.is_moment() || are_oids(a, b)
 }
 
 /// The type of arrays with items of this type.
@@ -2266,9 +2516,26 @@ pub(crate) fn column_type(ty: &DataType) -> Result<(Type, Limit), SqlError> {
             (Type::Text, limit)
         }
         DataType::Uuid => (Type::Uuid, Limit::None),
-        DataType::Timestamp(None, TimezoneInfo::WithTimeZone | TimezoneInfo::Tz) => {
-            (Type::Timestamptz, Limit::None)
+        DataType::Timestamp(digits, TimezoneInfo::WithTimeZone | TimezoneInfo::Tz) => {
+            (Type::Timestamptz, Limit::of_seconds(*digits))
         }
+        DataType::Timestamp(digits, _) => (Type::Timestamp, Limit::of_seconds(*digits)),
+        DataType::Time(digits, TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => {
+            (Type::Time, Limit::of_seconds(*digits))
+        }
+        DataType::Real | DataType::Float4 => (Type::Real, Limit::None),
+        DataType::Float8 | DataType::DoublePrecision => (Type::Double, Limit::None),
+        DataType::Float(info) => match info {
+            ExactNumberInfo::None | ExactNumberInfo::Precision(25..=53) => {
+                (Type::Double, Limit::None)
+            }
+            ExactNumberInfo::Precision(1..=24) => (Type::Real, Limit::None),
+            _ => {
+                let message = "precision for type float must be from 1 to 53 bits";
+                return Err(SqlError::new(code::INVALID_PARAMETER, message));
+            }
+        },
+        DataType::Bytea => (Type::Bytea, Limit::None),
         DataType::Date => (Type::Date, Limit::None),
         DataType::Array(ast::ArrayElemTypeDef::SquareBracket(element, _)) => {
             let (element, limit) = column_type(element)?;
@@ -2285,23 +2552,10 @@ pub(crate) fn column_type(ty: &DataType) -> Result<(Type, Limit), SqlError> {
         {
             (known, Limit::None)
         }
-        DataType::Real
-        | DataType::Float(_)
-        | DataType::Float4
-        | DataType::Float8
-        | DataType::Double(_)
-        | DataType::DoublePrecision => {
-            return Err(SqlError::unsupported(format!("type {ty}"))
-                .hint("Use numeric, which stores decimal numbers exactly."));
-        }
-        DataType::Timestamp(..) => {
-            return Err(SqlError::unsupported(format!("type {ty}"))
-                .hint("Use timestamptz, which stores a moment in time."));
-        }
         _ => {
             return Err(SqlError::unsupported(format!("type {ty}")).hint(
-                "The types are boolean, smallint, integer, bigint, numeric, text, varchar, uuid, \
-                 timestamptz and date.",
+                "The types are boolean, smallint, integer, bigint, numeric, real, double precision, \
+                 text, varchar, bytea, uuid, timestamptz, timestamp, date and time.",
             ));
         }
     })

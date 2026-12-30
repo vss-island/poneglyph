@@ -11,17 +11,43 @@
 | `BETWEEN`, `IN`, `NOT IN` | A range, or a list or subquery |
 | `= ANY (…)`, `<> ALL (…)` and the like | Comparison with each value of an array or a subquery |
 | `CASE`, `coalesce(a, b, …)` | A choice, or the first value that isn't null |
-| `a \|\| b` | Two texts or arrays, one after the other |
+| `a \|\| b` | Two texts, `bytea` or arrays, one after the other |
 | `LIKE`, `ILIKE`, also with `ESCAPE` | Patterns with `%` and `_`. `ILIKE` ignores case |
 | `~`, `~*`, `!~`, `!~*` | [Regular expressions](#regular-expressions). Those with `*` ignore case |
-| `abs(n)` | The number without its sign |
-| `lower(text)`, `upper(text)`, `length(text)` | Text in lower or upper case, and its number of characters |
+| `nullif(a, b)` | `a`, or null if both are the same |
+| `greatest(a, b, …)`, `least(a, b, …)` | The highest or lowest value that isn't null |
+| `abs(n)`, `sign(n)` | The number without its sign, or -1, 0 or 1 |
+| `round(n)`, `round(n, 2)`, `trunc(n)`, `trunc(n, 2)` | The number with fewer decimal places. [Halves](#rounding) are rounded away from zero for `numeric`, and to the even number for `double precision` |
+| `ceil(n)`, `floor(n)` | The next whole number above or below |
+| `mod(a, b)` | The rest of a division, like `a % b` |
+| `power(a, b)`, `sqrt(n)` | For `numeric`, only a power that is a whole number |
+| `exp(n)`, `ln(n)`, `log(n)`, `pi()`, `random()` | Only as `double precision` |
+| `lower(text)`, `upper(text)`, `initcap(text)` | Text in lower or upper case, or with a capital letter for each word |
+| `length(text)`, `char_length(text)` | The number of characters |
+| `concat(a, b, …)`, `concat_ws(', ', a, b, …)` | Values of any types as one text, without nulls. `concat_ws` puts the first text between them |
+| `substring(text FROM 2 FOR 3)`, `substr(text, 2, 3)` | Some of the characters, counted from 1 |
+| `left(text, 3)`, `right(text, 3)` | The first or last characters. With a negative number, all but so many |
+| `trim(text)`, `ltrim(text, 'x')`, `rtrim(text, 'x')`, `btrim(text, 'x')` | Text without spaces, or these characters, at its ends |
+| `lpad(text, 5, '0')`, `rpad(text, 5)` | Text made longer or cut to so many characters |
+| `replace(text, 'a', 'b')`, `translate(text, 'ab', 'xy')` | Text with other parts, or with other characters |
+| `position('b' IN text)`, `strpos(text, 'b')` | Where a text is in another one, or 0 |
+| `split_part(text, ',', 2)` | One of the parts between commas |
+| `starts_with(text, 'a')`, `repeat(text, 3)`, `reverse(text)` | |
+| `ascii(text)`, `chr(65)`, `to_hex(n)`, `md5(x)` | |
 | `now()`, `current_timestamp`, `current_date` | The time when the transaction began, and its day in UTC |
+| `clock_timestamp()` | The time right now, which changes within a transaction |
+| `extract(year FROM x)`, `date_part('year', x)` | A [part of a time](#parts-of-a-time) as a `numeric` or `double precision` |
+| `date_trunc('month', x)`, `date_trunc('day', x, 'Asia/Tokyo')` | The start of the month, or of another unit. Also in a time zone |
+| `make_date(2026, 12, 30)`, `to_timestamp(seconds)` | A date from its parts, and a time from the seconds since 1970 |
+| `localtimestamp`, `localtime` | The same without a time zone, and the time of that day |
+| `x AT TIME ZONE 'Asia/Tokyo'` | What the clocks there show at a `timestamptz`, or the moment when they show a `timestamp` |
 | `uuidv7()`, `gen_random_uuid()` | A new id, sorted by time or random |
 | `uuidv7_beside(id)` | A new id on the same shard as another one |
 | `nextval('t_id_seq')`, `setval('t_id_seq', 100)` | The next number of a [numbered column](types.md#numbered-ids), and a way to change it |
 | `currval('t_id_seq')`, `lastval()` | The last number that this connection got |
 | `pg_get_serial_sequence('t', 'id')` | The name of a column's sequence |
+| `encode(bytes, 'hex')`, `decode(text, 'hex')` | [Bytes](types.md#binary-data) as text and back, also as `base64` and `escape` |
+| `octet_length(x)` | The number of bytes of a text or `bytea` |
 | `quote_ident(name)` | The name as it has to be written in SQL |
 | `ARRAY[…]`, `ARRAY(SELECT …)`, `list[1]` | Make an array, and get an element, counted from 1 |
 | `cardinality(list)`, `array_length(list, 1)` | The number of elements |
@@ -41,6 +67,41 @@
 | `generate_subscripts(list, 1)` | A row for each position |
 
 </div>
+
+## Rounding
+
+`round` keeps amounts exact, because a number with decimal places is a `numeric`:
+
+```sql
+SELECT round(2.675, 2) AS cents, round(-2.5) AS away, round(2.5::double precision) AS even;
+```
+
+```text
+ cents | away | even
+-------+------+------
+  2.68 |   -3 |    2
+```
+
+## Parts of a time
+
+The units are `microseconds`, `milliseconds`, `second`, `minute`, `hour`, `day`, `week`, `month`, `quarter`, `year`, `decade`, `century` and
+`millennium`. `extract` also knows `epoch`, `dow`, `isodow`, `doy`, `isoyear` and `julian`. They are in UTC, unless you
+convert the time with `AT TIME ZONE` first. A report for each month:
+
+```sql
+CREATE TABLE sales (id integer PRIMARY KEY, at timestamptz NOT NULL, amount numeric(10, 2) NOT NULL);
+INSERT INTO sales VALUES (1, '2026-01-05', 10.50), (2, '2026-01-20', 20.45), (3, '2026-02-01', 5);
+
+SELECT date_trunc('month', at)::date AS month, sum(amount) AS total, round(avg(amount), 2) AS average
+FROM sales GROUP BY 1 ORDER BY 1;
+```
+
+```text
+   month    | total | average
+------------+-------+---------
+ 2026-01-01 | 30.95 |   15.48
+ 2026-02-01 |  5.00 |    5.00
+```
 
 ## Aggregate functions
 

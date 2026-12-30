@@ -293,6 +293,25 @@ impl<'a> FromSql<'a> for Text {
             Type::NUMERIC => numeric(raw),
             Type::UUID => Uuid::from_sql(ty, raw)?.to_string(),
             Type::TIMESTAMPTZ => timestamp(i64::from_be_bytes(raw.try_into()?)),
+            Type::TIMESTAMP => {
+                let time = timestamp(i64::from_be_bytes(raw.try_into()?));
+                time.strip_suffix("+00").expect("it is in UTC").into()
+            }
+            Type::TIME => {
+                let time = i64::from_be_bytes(raw.try_into()?);
+                if time == 86_400_000_000 {
+                    return Ok(Self("24:00:00".into()));
+                }
+                let time = timestamp(time);
+                let time = time.split_once(' ').expect("a day and a time").1;
+                time.strip_suffix("+00").expect("it is in UTC").into()
+            }
+            Type::FLOAT4 => poneglyph::Real(f32::from_be_bytes(raw.try_into()?)).to_string(),
+            Type::FLOAT8 => poneglyph::Double(f64::from_be_bytes(raw.try_into()?)).to_string(),
+            Type::BYTEA => {
+                let digits = raw.iter().map(|byte| format!("{byte:02x}"));
+                format!("\\x{}", digits.collect::<String>())
+            }
             Type::DATE => date(i32::from_be_bytes(raw.try_into()?)),
             // They are sent like arrays, but look like `1 2`.
             Type::INT2_VECTOR | Type::OID_VECTOR => {

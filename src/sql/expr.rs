@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::catalog::Limit;
+use super::encoding;
 use super::error::{SqlError, code};
+use super::float::{Double, Real};
+use super::functions::Pure;
 use super::pattern;
 use super::plan::{check_setting, no_setting, setting};
 use super::select::subquery::{Answer, Answers, ValueSet};
@@ -140,6 +143,23 @@ pub(crate) enum Function {
     LikeEscape,
     /// Makes a value fit into a type such as `varchar(5)`.
     Fit(Limit),
+    /// A day and a time of that day.
+    AtTime,
+    Pure(Pure),
+    /// Texts and what others look like as text, with the first argument between them. Without nulls.
+    ConcatAll,
+    /// The highest or the lowest one, without nulls.
+    Greatest,
+    Least,
+    /// Null if the first two are the same, and otherwise the first one, converted to this type.
+    NullIf(Type, Type),
+    Random,
+    /// The time when it is computed.
+    Clock,
+    ByteLength,
+    /// Bytes as text, and back.
+    Encode,
+    Decode,
     /// `current_setting`
     Setting,
     /// `set_config`. Like `SET`, it only takes values that change nothing.
@@ -381,9 +401,9 @@ impl Expr {
 
     /// Whether it is a function that returns something else every time.
     pub fn is_random(&self) -> bool {
-        use Function::{UuidV4, UuidV7, UuidV7Beside};
+        use Function::{Clock, Random, UuidV4, UuidV7, UuidV7Beside};
         match self {
-            Self::Call(UuidV7 | UuidV4 | UuidV7Beside, _) => true,
+            Self::Call(UuidV7 | UuidV4 | UuidV7Beside | Random | Clock, _) => true,
             Self::Catalog(function, _, _) => function.has_effect(),
             _ => false,
         }
@@ -482,7 +502,9 @@ impl Expr {
                         Function::Now
                             | Function::UuidV7
                             | Function::UuidV4
-                            | Function::UuidV7Beside,
+                            | Function::UuidV7Beside
+                            | Function::Random
+                            | Function::Clock,
                         _
                     )
             );
@@ -710,8 +732,52 @@ fn arith(op: ArithOp, a: Value, b: Value, ty: Type) -> Result<Value, SqlError> {
             };
             Ok(Value::Numeric(check_numeric(result)?))
         }
+        (Value::Real(a), Value::Real(b)) => {
+            let n = arith_of_floats(op, a.0, b.0, by_zero)?;
+            let (may_be_infinite, may_be_zero) = float_limits(op, a.0.into(), b.0.into());
+            Real::checked(n, may_be_infinite, may_be_zero).map(Value::Real)
+        }
+        (Value::Double(a), Value::Double(b)) => {
+            let n = arith_of_floats(op, a.0, b.0, by_zero)?;
+            let (may_be_infinite, may_be_zero) = float_limits(op, a.0, b.0);
+            Double::checked(n, may_be_infinite, may_be_zero).map(Value::Double)
+        }
         (a, b) => unreachable!("arithmetic on {a:?} and {b:?}"),
     }
+}
+
+fn arith_of_floats<T>(op: ArithOp, a: T, b: T, by_zero: fn() -> SqlError) -> Result<T, SqlError>
+where
+    T: Copy
+        + PartialOrd
+        + From<i8>
+        + std::ops::Add<Output = T>
+        + std::ops::Sub<Output = T>
+        + std::ops::Mul<Output = T>
+        + std::ops::Div<Output = T>,
+{
+    let is_nan = |n: T| n.partial_cmp(&n).is_none();
+    Ok(match op {
+        ArithOp::Add => a + b,
+        ArithOp::Subtract => a - b,
+        ArithOp::Multiply => a * b,
+        ArithOp::Divide if b == T::from(0) && !is_nan(a) => return Err(by_zero()),
+        ArithOp::Divide => a / b,
+        ArithOp::Modulo | ArithOp::BitAnd | ArithOp::BitOr | ArithOp::BitXor => {
+            unreachable!("there is no {op:?} of floating point numbers")
+        }
+    })
+}
+
+/// Whether the result can be infinite and 0 without having left the range of the type.
+fn float_limits(op: ArithOp, a: f64, b: f64) -> (bool, bool) {
+    let may_be_infinite = a.is_infinite() || b.is_infinite();
+    let may_be_zero = match op {
+        ArithOp::Multiply => a == 0.0 || b == 0.0,
+        ArithOp::Divide => a == 0.0 || b.is_infinite(),
+        _ => true,
+    };
+    (may_be_infinite, may_be_zero)
 }
 
 /// Adds and keeps the decimal places of both. The library drops them when one side is zero.
@@ -766,6 +832,8 @@ fn json_object(parts: &[Value]) -> Result<Value, SqlError> {
             Value::Null => "null".into(),
             Value::Bool(b) => b.to_string(),
             Value::Text(value) => json_text(value),
+            Value::Real(n) if !n.0.is_finite() => json_text(&n.to_string()),
+            Value::Double(n) if !n.0.is_finite() => json_text(&n.to_string()),
             value => value.to_string(),
         };
         check_text_len(text.len())?;
@@ -803,6 +871,36 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
             args.pop();
         }
         (Function::JsonObject, parts) => return json_object(parts),
+        (Function::ConcatAll, [Value::Null, ..]) => return Ok(Value::Null),
+        (Function::ConcatAll, [Value::Text(between), parts @ ..]) => {
+            let mut text = String::new();
+            let mut is_first = true;
+            for part in parts.iter().filter(|part| !part.is_null()) {
+                if !std::mem::take(&mut is_first) {
+                    text += between;
+                }
+                text += &part.to_string();
+                check_text_len(text.len())?;
+            }
+            return Ok(Value::Text(text));
+        }
+        (Function::Greatest | Function::Least, list) => {
+            let list = list.iter().filter(|value| !value.is_null()).cloned();
+            let best = match function {
+                Function::Greatest => list.reduce(|a, b| if b.order(&a).is_gt() { b } else { a }),
+                _ => list.reduce(|a, b| if b.order(&a).is_lt() { b } else { a }),
+            };
+            return Ok(best.unwrap_or(Value::Null));
+        }
+        (Function::NullIf(from, to), [a, b]) => {
+            let is_same = !a.is_null() && !b.is_null() && a.order(b).is_eq();
+            let a = std::mem::replace(a, Value::Null);
+            return if is_same {
+                Ok(Value::Null)
+            } else {
+                a.cast(from, to)
+            };
+        }
         // Whether it is only for the transaction, which a null means it isn't.
         (Function::SetSetting, [_, _, is_local @ Value::Null]) => *is_local = Value::Bool(false),
         _ => {}
@@ -819,16 +917,41 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
             let id = Uuid::now_v7().as_u128() & !PLACE | other.as_u128() & PLACE;
             Value::Uuid(Uuid::from_u128(id))
         }
+        (Function::Pure(function), args) => function.call(args)?,
+        (Function::Random, _) => {
+            let mut bytes = [0; 8];
+            getrandom::fill(&mut bytes).expect("the system has random numbers");
+            // As many bits as a number below 1 can have.
+            Value::Double(Double(
+                (u64::from_le_bytes(bytes) >> 11) as f64 / (1_u64 << 53) as f64,
+            ))
+        }
+        (Function::Clock, _) => Value::Timestamptz(chrono::Utc::now().timestamp_micros()),
         (Function::Abs(ty), [Value::Int(n)]) => {
             let n = n.checked_abs();
             integer(n.ok_or_else(|| super::value::out_of_range(ty))?, ty)?
         }
         (Function::Abs(_), [Value::Numeric(n)]) => Value::Numeric(n.abs()),
+        (Function::Abs(_), [Value::Real(n)]) => Value::Real(Real(n.0.abs())),
+        (Function::Abs(_), [Value::Double(n)]) => Value::Double(Double(n.0.abs())),
         (Function::Lower, [Value::Text(text)]) => Value::Text(text.to_lowercase()),
         (Function::Upper, [Value::Text(text)]) => Value::Text(text.to_uppercase()),
         (Function::QuoteIdent, [Value::Text(text)]) => {
             check_text_len(text.len() + text.matches('"').count() + 2)?;
             Value::Text(super::system::quoted(text))
+        }
+        (Function::ByteLength, [Value::Text(text)]) => Value::Int(text.len() as i64),
+        (Function::ByteLength, [Value::Bytea(bytes)]) => Value::Int(bytes.len() as i64),
+        (Function::Concat, [Value::Bytea(a), Value::Bytea(b)]) => {
+            check_text_len(a.len() + b.len())?;
+            Value::Bytea([&a[..], b].concat())
+        }
+        (Function::Encode, [Value::Bytea(bytes), Value::Text(format)]) => {
+            check_text_len(bytes.len() * 4)?;
+            Value::Text(encoding::encode(bytes, format)?)
+        }
+        (Function::Decode, [Value::Text(text), Value::Text(format)]) => {
+            Value::Bytea(encoding::decode(text, format)?)
         }
         (Function::Length, [Value::Text(text)]) => Value::Int(text.chars().count() as i64),
         (Function::Concat, [Value::Text(a), Value::Text(b)]) => {
@@ -837,6 +960,17 @@ fn call(function: Function, mut args: Vec<Value>) -> Result<Value, SqlError> {
         }
         (Function::AddDays, [Value::Date(day), Value::Int(n)]) => date(i64::from(*day) + n)?,
         (Function::SubtractDays, [Value::Date(day), Value::Int(n)]) => date(i64::from(*day) - n)?,
+        (Function::AtTime, [day, Value::Time(t)]) => {
+            let Value::Timestamp(start) = day.clone().cast(Type::Date, Type::Timestamp)? else {
+                unreachable!("a day has a beginning");
+            };
+            let time = start + t;
+            if chrono::DateTime::from_timestamp_micros(time).is_none() {
+                let message = "timestamp out of range";
+                return Err(SqlError::new(code::DATETIME_OUT_OF_RANGE, message));
+            }
+            Value::Timestamp(time)
+        }
         (Function::DaysBetween, [Value::Date(a), Value::Date(b)]) => {
             Value::Int(i64::from(*a) - i64::from(*b))
         }

@@ -10,6 +10,15 @@ class Tag(models.Model):
     word = models.SlugField(primary_key=True)
 
 
+class Reading(models.Model):
+    """Of a scale in the shop, with a field of every type that the others don't have."""
+
+    weight = models.FloatField(default=0.5)
+    at = models.TimeField(db_index=True)
+    made = models.DateTimeField(auto_now=True)
+    photo = models.BinaryField(null=True)
+
+
 class Book(models.Model):
     author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="books")
     title = models.CharField(max_length=100, db_index=True)

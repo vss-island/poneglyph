@@ -1,0 +1,777 @@
+//! Functions of numbers, texts and times that need nothing but their arguments. They are listed in [`SIGNATURES`] with
+//! the types that they take in Postgres.
+
+use bigdecimal::num_bigint::{BigInt, Sign};
+use bigdecimal::{BigDecimal, One, RoundingMode, Signed, ToPrimitive, Zero};
+use chrono::{
+    DateTime, Datelike, Days, LocalResult, Months, NaiveDate, NaiveDateTime, Offset, TimeDelta,
+    TimeZone,
+};
+use chrono_tz::Tz;
+use md5::{Digest, Md5};
+use serde::{Deserialize, Serialize};
+
+use super::error::{SqlError, code};
+use super::expr::{check_text_len, divide};
+use super::float::Double;
+use super::value::{MAX_SCALE, MICROS_PER_DAY, Type, Value, check_numeric, date, out_of_range};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Pure {
+    // Of numbers
+    Round,
+    Trunc,
+    Ceil,
+    Floor,
+    Sign,
+    Sqrt,
+    Power,
+    Exp,
+    Ln,
+    Log,
+    Pi,
+    // Of texts
+    Substring,
+    Left,
+    Right,
+    PadLeft,
+    PadRight,
+    Repeat,
+    Replace,
+    Translate,
+    Trim,
+    TrimLeft,
+    TrimRight,
+    Position,
+    SplitPart,
+    Reverse,
+    Capitals,
+    StartsWith,
+    Ascii,
+    Char,
+    /// Of a 32-bit number.
+    ShortHex,
+    Hex,
+    Md5,
+    // Of times
+    /// `extract`, which gives a numeric.
+    Extract,
+    /// `date_part`, which gives a double precision.
+    DatePart,
+    DateTrunc,
+    MakeDate,
+    ToTimestamp,
+    /// `AT TIME ZONE`: what the clocks of a place show at a moment.
+    InZone,
+    /// The moment when the clocks of a place show something.
+    OfZone,
+}
+
+/// The name of a function, the types that it takes, and the type of the result.
+type Signature = (&'static str, &'static [Type], Type, Pure);
+
+/// If several of a name fit, the one with the most equal types is taken, and then the first one.
+#[rustfmt::skip]
+pub(super) const SIGNATURES: &[Signature] = {
+    use Pure::*;
+    use Type::{Bool, Bytea, Date, Double, Int4, Int8, Numeric, Text, Time, Timestamp, Timestamptz};
+    &[
+        ("round", &[Double], Double, Round),
+        ("round", &[Numeric], Numeric, Round),
+        ("round", &[Numeric, Int4], Numeric, Round),
+        ("trunc", &[Double], Double, Trunc),
+        ("trunc", &[Numeric], Numeric, Trunc),
+        ("trunc", &[Numeric, Int4], Numeric, Trunc),
+        ("ceil", &[Double], Double, Ceil),
+        ("ceil", &[Numeric], Numeric, Ceil),
+        ("ceiling", &[Double], Double, Ceil),
+        ("ceiling", &[Numeric], Numeric, Ceil),
+        ("floor", &[Double], Double, Floor),
+        ("floor", &[Numeric], Numeric, Floor),
+        ("sign", &[Double], Double, Sign),
+        ("sign", &[Numeric], Numeric, Sign),
+        ("sqrt", &[Double], Double, Sqrt),
+        ("sqrt", &[Numeric], Numeric, Sqrt),
+        ("power", &[Double, Double], Double, Power),
+        ("power", &[Numeric, Numeric], Numeric, Power),
+        ("pow", &[Double, Double], Double, Power),
+        ("pow", &[Numeric, Numeric], Numeric, Power),
+        ("exp", &[Double], Double, Exp),
+        ("exp", &[Numeric], Numeric, Exp),
+        ("ln", &[Double], Double, Ln),
+        ("ln", &[Numeric], Numeric, Ln),
+        ("log", &[Double], Double, Log),
+        ("log", &[Numeric], Numeric, Log),
+        ("log10", &[Double], Double, Log),
+        ("log10", &[Numeric], Numeric, Log),
+        ("pi", &[], Double, Pi),
+        ("substr", &[Text, Int4], Text, Substring),
+        ("substr", &[Text, Int4, Int4], Text, Substring),
+        ("substring", &[Text, Int4], Text, Substring),
+        ("substring", &[Text, Int4, Int4], Text, Substring),
+        ("left", &[Text, Int4], Text, Left),
+        ("right", &[Text, Int4], Text, Right),
+        ("lpad", &[Text, Int4], Text, PadLeft),
+        ("lpad", &[Text, Int4, Text], Text, PadLeft),
+        ("rpad", &[Text, Int4], Text, PadRight),
+        ("rpad", &[Text, Int4, Text], Text, PadRight),
+        ("repeat", &[Text, Int4], Text, Repeat),
+        ("replace", &[Text, Text, Text], Text, Replace),
+        ("translate", &[Text, Text, Text], Text, Translate),
+        ("btrim", &[Text], Text, Trim),
+        ("btrim", &[Text, Text], Text, Trim),
+        ("ltrim", &[Text], Text, TrimLeft),
+        ("ltrim", &[Text, Text], Text, TrimLeft),
+        ("rtrim", &[Text], Text, TrimRight),
+        ("rtrim", &[Text, Text], Text, TrimRight),
+        ("strpos", &[Text, Text], Int4, Position),
+        ("position", &[Text, Text], Int4, Position),
+        ("split_part", &[Text, Text, Int4], Text, SplitPart),
+        ("reverse", &[Text], Text, Reverse),
+        ("initcap", &[Text], Text, Capitals),
+        ("starts_with", &[Text, Text], Bool, StartsWith),
+        ("ascii", &[Text], Int4, Ascii),
+        ("chr", &[Int4], Text, Char),
+        ("to_hex", &[Int4], Text, ShortHex),
+        ("to_hex", &[Int8], Text, Hex),
+        ("md5", &[Text], Text, Md5),
+        ("md5", &[Bytea], Text, Md5),
+        ("extract", &[Text, Timestamptz], Numeric, Extract),
+        ("extract", &[Text, Timestamp], Numeric, Extract),
+        ("extract", &[Text, Date], Numeric, Extract),
+        ("extract", &[Text, Time], Numeric, Extract),
+        ("date_part", &[Text, Timestamptz], Double, DatePart),
+        ("date_part", &[Text, Timestamp], Double, DatePart),
+        ("date_part", &[Text, Date], Double, DatePart),
+        ("date_part", &[Text, Time], Double, DatePart),
+        ("date_trunc", &[Text, Timestamptz], Timestamptz, DateTrunc),
+        ("date_trunc", &[Text, Timestamp], Timestamp, DateTrunc),
+        ("timezone", &[Text, Timestamptz], Timestamp, InZone),
+        ("timezone", &[Text, Timestamp], Timestamptz, OfZone),
+        ("date_trunc", &[Text, Timestamptz, Text], Timestamptz, DateTrunc),
+        ("make_date", &[Int4, Int4, Int4], Date, MakeDate),
+        ("to_timestamp", &[Double], Timestamptz, ToTimestamp),
+    ]
+};
+
+impl Pure {
+    /// Computes the result. None of the arguments is null.
+    pub fn call(self, args: &[Value]) -> Result<Value, SqlError> {
+        use Value::{Int, Text};
+        let text = |text: String| Ok(Text(text));
+        match (self, args) {
+            (Self::Pi, _) => Ok(Value::Double(Double(std::f64::consts::PI))),
+            (Self::MakeDate, [Int(year), Int(month), Int(day)]) => {
+                let part = |n: &i64| u32::try_from(*n).ok();
+                let day = part(month).zip(part(day)).and_then(|(month, day)| {
+                    let year = i32::try_from(*year).ok().filter(|year| *year >= 1)?;
+                    NaiveDate::from_ymd_opt(year, month, day)
+                });
+                let day = day.ok_or_else(|| {
+                    SqlError::new(code::DATETIME_OUT_OF_RANGE, "date field value out of range")
+                })?;
+                date(day.to_epoch_days().into())
+            }
+            (Self::ToTimestamp, [Value::Double(seconds)]) => {
+                let micros = (seconds.0 * 1e6).round_ties_even();
+                let time = (micros.abs() < 9e18).then_some(micros as i64);
+                time.map_or_else(
+                    || Err(time_out_of_range(Type::Timestamptz)),
+                    |t| moment(t, Type::Timestamptz),
+                )
+            }
+            (Self::Extract | Self::DatePart, [Text(field), of]) => {
+                let n = part_of_time(field, of, self == Self::DatePart)?;
+                match self {
+                    Self::Extract => Ok(Value::Numeric(n)),
+                    _ => Value::Numeric(n).cast(Type::Numeric, Type::Double),
+                }
+            }
+            (Self::DateTrunc, [Text(unit), of]) => truncated(unit, of),
+            (Self::DateTrunc, [Text(unit), Value::Timestamptz(t), Text(zone)]) => {
+                let zone = zone_named(zone)?;
+                match truncated(unit, &in_zone(*t, zone)?)? {
+                    Value::Timestamp(t) => of_zone(t, zone),
+                    other => Ok(other),
+                }
+            }
+            (Self::InZone, [Text(zone), Value::Timestamptz(t)]) => in_zone(*t, zone_named(zone)?),
+            (Self::OfZone, [Text(zone), Value::Timestamp(t)]) => of_zone(*t, zone_named(zone)?),
+            (_, [Value::Double(n), rest @ ..]) => {
+                let other = match rest {
+                    [Value::Double(other)] => other.0,
+                    _ => 0.0,
+                };
+                self.of_floats(n.0, other)
+            }
+            (_, [Value::Numeric(n), rest @ ..]) => self.of_numerics(n, rest),
+            (Self::Md5, [Text(text)]) => Ok(md5(text.as_bytes())),
+            (Self::Md5, [Value::Bytea(bytes)]) => Ok(md5(bytes)),
+            (Self::Char, [Int(n)]) => {
+                let refuse = |message| Err(SqlError::new(code::TOO_LARGE, message));
+                match u32::try_from(*n).ok() {
+                    None => {
+                        let message = "character number must be positive";
+                        Err(SqlError::new(code::INVALID_PARAMETER, message))
+                    }
+                    Some(0) => refuse("null character not permitted"),
+                    Some(n) => match char::from_u32(n) {
+                        Some(c) => text(c.into()),
+                        None => refuse("requested character not valid for encoding"),
+                    },
+                }
+            }
+            (Self::ShortHex, [Int(n)]) => text(format!("{:x}", *n as i32)),
+            (Self::Hex, [Int(n)]) => text(format!("{n:x}")),
+            (Self::Ascii, [Text(text)]) => {
+                let first = text.chars().next();
+                Ok(Int(first.map_or(0, |c| u32::from(c).into())))
+            }
+            (Self::Substring, [Text(of), Int(start), rest @ ..]) => {
+                let end = match rest {
+                    [Int(len)] if *len < 0 => {
+                        let message = "negative substring length not allowed";
+                        return Err(SqlError::new("22011", message));
+                    }
+                    [Int(len)] => start + len,
+                    _ => i64::MAX,
+                };
+                let from = (*start).max(1);
+                let count = (end - from).max(0) as usize;
+                text(of.chars().skip(from as usize - 1).take(count).collect())
+            }
+            (Self::Left | Self::Right, [Text(of), Int(n)]) => {
+                let len = of.chars().count() as i64;
+                let count = if *n < 0 { len + n } else { *n }.clamp(0, len) as usize;
+                let skipped = match self {
+                    Self::Left => 0,
+                    _ => len as usize - count,
+                };
+                text(of.chars().skip(skipped).take(count).collect())
+            }
+            (Self::PadLeft | Self::PadRight, [Text(of), Int(width), rest @ ..]) => {
+                let width = usize::try_from(*width).unwrap_or(0);
+                let fill = match rest {
+                    [Text(fill)] => fill,
+                    _ => " ",
+                };
+                let len = of.chars().count();
+                if width <= len || fill.is_empty() {
+                    return text(of.chars().take(width).collect());
+                }
+                check_text_len(width)?;
+                let padding = fill.chars().cycle().take(width - len).collect::<String>();
+                check_text_len(padding.len() + of.len())?;
+                text(match self {
+                    Self::PadLeft => padding + of,
+                    _ => format!("{of}{padding}"),
+                })
+            }
+            (Self::Repeat, [Text(of), Int(count)]) => {
+                let count = usize::try_from(*count).unwrap_or(0);
+                check_text_len(of.len().saturating_mul(count))?;
+                text(of.repeat(count))
+            }
+            (Self::Replace, [Text(of), Text(from), Text(to)]) => {
+                if from.is_empty() {
+                    return text(of.clone());
+                }
+                let count = of.matches(from.as_str()).count();
+                check_text_len(of.len() - count * from.len() + count.saturating_mul(to.len()))?;
+                text(of.replace(from.as_str(), to))
+            }
+            (Self::Translate, [Text(of), Text(from), Text(to)]) => {
+                let to: Vec<_> = to.chars().collect();
+                let mut new = std::collections::HashMap::new();
+                for (index, c) in from.chars().enumerate() {
+                    new.entry(c).or_insert_with(|| to.get(index).copied());
+                }
+                let translated = of.chars();
+                let translated: String = translated
+                    .filter_map(|c| new.get(&c).copied().unwrap_or(Some(c)))
+                    .collect();
+                check_text_len(translated.len())?;
+                text(translated)
+            }
+            (Self::Trim | Self::TrimLeft | Self::TrimRight, [Text(of), rest @ ..]) => {
+                let characters: Vec<_> = match rest {
+                    [Text(characters)] => characters.chars().collect(),
+                    _ => vec![' '],
+                };
+                let mut of = of.as_str();
+                if self != Self::TrimRight {
+                    of = of.trim_start_matches(&characters[..]);
+                }
+                if self != Self::TrimLeft {
+                    of = of.trim_end_matches(&characters[..]);
+                }
+                text(of.into())
+            }
+            (Self::Position, [Text(of), Text(part)]) => {
+                let at = of.find(part.as_str());
+                Ok(Int(at.map_or(0, |at| of[..at].chars().count() as i64 + 1)))
+            }
+            (Self::SplitPart, [Text(_), Text(_), Int(0)]) => {
+                let message = "field position must not be zero";
+                Err(SqlError::new(code::INVALID_PARAMETER, message))
+            }
+            (Self::SplitPart, [Text(of), Text(by), Int(n)]) => {
+                let index = n.unsigned_abs() as usize - 1;
+                let part = match (by.is_empty(), *n > 0) {
+                    (true, _) => (index == 0).then_some(of.as_str()),
+                    (_, true) => of.split(by.as_str()).nth(index),
+                    // Postgres splits from the start here too.
+                    (_, false) => {
+                        let parts: Vec<_> = of.split(by.as_str()).collect();
+                        parts.into_iter().rev().nth(index)
+                    }
+                };
+                text(part.unwrap_or_default().into())
+            }
+            (Self::Reverse, [Text(of)]) => text(of.chars().rev().collect()),
+            (Self::Capitals, [Text(of)]) => {
+                let mut is_first = true;
+                let mut new = String::with_capacity(of.len());
+                for c in of.chars() {
+                    match is_first {
+                        true => new.extend(c.to_uppercase()),
+                        false => new.extend(c.to_lowercase()),
+                    }
+                    is_first = !c.is_alphanumeric();
+                }
+                text(new)
+            }
+            (Self::StartsWith, [Text(of), Text(start)]) => {
+                Ok(Value::Bool(of.starts_with(start.as_str())))
+            }
+            _ => unreachable!("{self:?} of {args:?}"),
+        }
+    }
+
+    fn of_floats(self, a: f64, b: f64) -> Result<Value, SqlError> {
+        let refuse = |code, message| Err(SqlError::new(code, message));
+        let n = match self {
+            Self::Round => a.round_ties_even(),
+            Self::Trunc => a.trunc(),
+            Self::Ceil => a.ceil(),
+            Self::Floor => a.floor(),
+            Self::Sign if a > 0.0 => 1.0,
+            Self::Sign if a < 0.0 => -1.0,
+            Self::Sign => 0.0,
+            Self::Sqrt if a < 0.0 => {
+                return refuse(BAD_POWER, "cannot take square root of a negative number");
+            }
+            Self::Sqrt => a.sqrt(),
+            Self::Ln | Self::Log if a == 0.0 => {
+                return refuse(BAD_LOGARITHM, "cannot take logarithm of zero");
+            }
+            Self::Ln | Self::Log if a < 0.0 => {
+                return refuse(BAD_LOGARITHM, "cannot take logarithm of a negative number");
+            }
+            Self::Ln => a.ln(),
+            Self::Log => a.log10(),
+            Self::Exp => Double::checked(a.exp(), a.is_infinite(), a.is_infinite())?.0,
+            Self::Power if a == 0.0 && b < 0.0 => {
+                return refuse(BAD_POWER, "zero raised to a negative power is undefined");
+            }
+            Self::Power if a < 0.0 && a.is_finite() && b.is_finite() && b.fract() != 0.0 => {
+                let message =
+                    "a negative number raised to a non-integer power yields a complex result";
+                return refuse(BAD_POWER, message);
+            }
+            Self::Power => {
+                let is_infinite = a.is_infinite() || b.is_infinite();
+                Double::checked(a.powf(b), is_infinite, is_infinite || a == 0.0)?.0
+            }
+            _ => unreachable!("{self:?} of floating point numbers"),
+        };
+        Ok(Value::Double(Double(n)))
+    }
+
+    fn of_numerics(self, n: &BigDecimal, rest: &[Value]) -> Result<Value, SqlError> {
+        let to_whole = |mode| n.with_scale_round(0, mode);
+        let result = match (self, rest) {
+            (Self::Round | Self::Trunc, rest) => {
+                let places = match rest {
+                    [Value::Int(places)] => (*places).clamp(-MAX_SCALE * 9, MAX_SCALE),
+                    _ => 0,
+                };
+                let mode = match self {
+                    Self::Round => RoundingMode::HalfUp,
+                    _ => RoundingMode::Down,
+                };
+                n.with_scale_round(places, mode).with_scale(places.max(0))
+            }
+            (Self::Ceil, _) => to_whole(RoundingMode::Ceiling),
+            (Self::Floor, _) => to_whole(RoundingMode::Floor),
+            (Self::Sign, _) => match n.sign() {
+                Sign::Minus => (-1).into(),
+                Sign::NoSign => 0.into(),
+                Sign::Plus => 1.into(),
+            },
+            (Self::Sqrt, _) if n.is_negative() => {
+                let message = "cannot take square root of a negative number";
+                return Err(SqlError::new(BAD_POWER, message));
+            }
+            (Self::Sqrt, _) => square_root(n),
+            (Self::Power, [Value::Numeric(exponent)]) => power(n, exponent)?,
+            _ => {
+                let name = format!("{self:?}").to_lowercase();
+                return Err(SqlError::unsupported(format!("{name} of a numeric"))
+                    .hint("Write a cast, such as CAST(x AS double precision)."));
+            }
+        };
+        Ok(Value::Numeric(check_numeric(result)?))
+    }
+}
+
+/// `2201F` and `2201E` in Postgres.
+const BAD_POWER: &str = "2201F";
+const BAD_LOGARITHM: &str = "2201E";
+
+fn md5(bytes: &[u8]) -> Value {
+    let hash = Md5::digest(bytes);
+    Value::Text(hash.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The exponent of the first digit, such as 2 for 100.
+fn magnitude(n: &BigDecimal) -> i64 {
+    n.digits() as i64 - n.fractional_digit_count() - 1
+}
+
+/// With at least 16 digits that matter, like Postgres.
+fn square_root(n: &BigDecimal) -> BigDecimal {
+    // The place of the first of the digits in base 10,000.
+    let weight = match n.is_zero() {
+        true => 0,
+        false => magnitude(n).div_euclid(4),
+    };
+    let weight = (weight + 1) * 2 - 1;
+    let scale = (16 - weight)
+        .max(n.fractional_digit_count())
+        .clamp(0, 1_000);
+    // The root of four times the square has one more bit, which says how to round.
+    let (digits, _) = n
+        .with_scale_round(2 * scale + 2, RoundingMode::Down)
+        .into_bigint_and_exponent();
+    let root = (digits * 100u8).sqrt();
+    BigDecimal::new(root, scale + 2).with_scale_round(scale, RoundingMode::HalfUp)
+}
+
+fn power(base: &BigDecimal, exponent: &BigDecimal) -> Result<BigDecimal, SqlError> {
+    let Some(times) = Some(exponent).filter(|e| e.is_integer()) else {
+        if base.is_negative() {
+            let message = "a negative number raised to a non-integer power yields a complex result";
+            return Err(SqlError::new(BAD_POWER, message));
+        }
+        return Err(
+            SqlError::unsupported("a numeric raised to a power with decimal places")
+                .hint("Write a cast, such as CAST(x AS double precision)."),
+        );
+    };
+    let least = base
+        .fractional_digit_count()
+        .max(exponent.fractional_digit_count());
+    let too_large = || out_of_range(Type::Numeric);
+    if base.is_zero() {
+        return match times.sign() {
+            Sign::Minus => {
+                let message = "zero raised to a negative power is undefined";
+                Err(SqlError::new(BAD_POWER, message))
+            }
+            Sign::NoSign => Ok(BigDecimal::one().with_scale(least.max(16))),
+            Sign::Plus => Ok(BigDecimal::zero().with_scale(least.max(16))),
+        };
+    }
+    // How many digits the result has before the decimal point.
+    let first = base.abs() * BigDecimal::new(BigInt::one(), magnitude(base));
+    let logarithm = magnitude(base) as f64 + first.to_f64().unwrap_or(1.0).log10();
+    let digits = logarithm * times.to_f64().unwrap_or(f64::INFINITY);
+    if digits > 131_072.0 {
+        return Err(too_large());
+    }
+    if digits < -(MAX_SCALE as f64) {
+        return Ok(BigDecimal::zero().with_scale(1_000));
+    }
+    let times = times.to_i64().ok_or_else(too_large)?;
+    let scale = (16 - digits as i64).max(least).clamp(0, 1_000);
+    // Every multiplication can lose a little, so there are more digits than the result needs.
+    let kept = (scale + digits.max(0.0) as i64 + 1).max(16) as u64 + 24;
+    let shortened = |n: BigDecimal| match n.digits() > kept {
+        true => n.with_prec(kept),
+        false => n,
+    };
+    let (mut result, mut square) = (BigDecimal::one(), base.clone());
+    let mut left = times.unsigned_abs();
+    while left > 0 {
+        if left & 1 == 1 {
+            result = shortened(result * &square);
+        }
+        left >>= 1;
+        if left > 0 {
+            square = shortened(&square * &square);
+        }
+    }
+    if times < 0 {
+        result = shortened(divide_to(&BigDecimal::one(), &result, kept as i64));
+    }
+    Ok(result.with_scale_round(scale, RoundingMode::HalfUp))
+}
+
+/// Divides with so many digits that matter.
+fn divide_to(a: &BigDecimal, b: &BigDecimal, digits: i64) -> BigDecimal {
+    let (digits_b, scale_b) = b.as_bigint_and_exponent();
+    let shift = digits + b.digits() as i64;
+    let (digits_a, scale_a) = a.as_bigint_and_exponent();
+    let quotient = digits_a * BigInt::from(10).pow(shift as u32) / digits_b;
+    BigDecimal::new(quotient, shift + scale_a - scale_b)
+}
+
+fn time_out_of_range(ty: Type) -> SqlError {
+    let name = match ty {
+        Type::Date => "date",
+        _ => "timestamp",
+    };
+    SqlError::new(code::DATETIME_OUT_OF_RANGE, format!("{name} out of range"))
+}
+
+/// Checks that a time is one that can be shown.
+fn moment(micros: i64, ty: Type) -> Result<Value, SqlError> {
+    let time = DateTime::from_timestamp_micros(micros).filter(|t| t.year() >= 1);
+    if time.is_none() {
+        return Err(time_out_of_range(ty));
+    }
+    Ok(match ty {
+        Type::Timestamp => Value::Timestamp(micros),
+        _ => Value::Timestamptz(micros),
+    })
+}
+
+fn zone_named(name: &str) -> Result<Tz, SqlError> {
+    Tz::from_str_insensitive(name).map_err(|_| {
+        let message = format!("time zone \"{name}\" not recognized");
+        SqlError::new(code::INVALID_PARAMETER, message)
+            .hint("Use a name such as 'Europe/Berlin' or 'UTC'.")
+    })
+}
+
+/// The library only knows the rules of each year until 2037. They go on in the same way, so this gives a time with the same
+/// month, day and day of the week before that.
+fn with_known_rules(time: NaiveDateTime) -> NaiveDateTime {
+    if time.year() <= 2037 {
+        return time;
+    }
+    let first = |year| NaiveDate::from_ymd_opt(year, time.month(), 1).expect("a month has one");
+    let weekday = first(time.year()).weekday();
+    let year = (2027..=2037).find(|year| first(*year).weekday() == weekday);
+    let year = year.expect("these years have months that begin with each day of the week");
+    // Only the last day of a February can be missing there.
+    time.with_year(year)
+        .unwrap_or_else(|| first(year).and_time(time.time()))
+}
+
+fn in_zone(micros: i64, zone: Tz) -> Result<Value, SqlError> {
+    let out_of_range = || time_out_of_range(Type::Timestamp);
+    let time = DateTime::from_timestamp_micros(micros).ok_or_else(out_of_range)?;
+    let offset = zone.offset_from_utc_datetime(&with_known_rules(time.naive_utc()));
+    let offset = offset.fix();
+    let shift = i64::from(offset.local_minus_utc()) * 1_000_000;
+    moment(micros + shift, Type::Timestamp)
+}
+
+fn of_zone(micros: i64, zone: Tz) -> Result<Value, SqlError> {
+    let out_of_range = || time_out_of_range(Type::Timestamptz);
+    let time = DateTime::from_timestamp_micros(micros).ok_or_else(out_of_range)?;
+    let local = with_known_rules(time.naive_utc());
+    let offset = match zone.offset_from_local_datetime(&local) {
+        LocalResult::Single(offset) => offset,
+        // When the clocks go back, Postgres takes the second time, and when they go forward, it goes on as before.
+        LocalResult::Ambiguous(_, second) => second,
+        LocalResult::None => {
+            let before = local.checked_sub_signed(TimeDelta::hours(3));
+            let before = before.ok_or_else(out_of_range)?;
+            let offset = zone.offset_from_local_datetime(&before).earliest();
+            offset.ok_or_else(out_of_range)?
+        }
+    };
+    let shift = i64::from(offset.fix().local_minus_utc()) * 1_000_000;
+    moment(micros - shift, Type::Timestamptz)
+}
+
+/// What a unit such as `Years` is called here. Postgres also knows short forms.
+fn unit_named(name: &str) -> String {
+    let name = name.to_lowercase();
+    let known = match name.as_str() {
+        "years" | "y" | "yr" | "yrs" => "year",
+        "months" | "mon" | "mons" => "month",
+        "weeks" | "w" => "week",
+        "days" | "d" => "day",
+        "hours" | "h" | "hr" | "hrs" => "hour",
+        "minutes" | "m" | "min" | "mins" => "minute",
+        "seconds" | "s" | "sec" | "secs" => "second",
+        "millisecond" | "ms" | "msec" | "msecs" | "msecond" | "mseconds" => "milliseconds",
+        "microsecond" | "us" | "usec" | "usecs" | "usecond" | "useconds" => "microseconds",
+        "decades" | "dec" | "decs" => "decade",
+        "centuries" | "c" | "cent" => "century",
+        "millennia" | "mil" | "mils" => "millennium",
+        "qtr" => "quarter",
+        _ => return name,
+    };
+    known.into()
+}
+
+/// The century of a year, or the thousand years that it is in. Both begin with a year that ends with 1.
+fn period(year: i64, years: i64) -> i64 {
+    (year + years - 1).div_euclid(years)
+}
+
+fn part_of_time(field: &str, of: &Value, of_start: bool) -> Result<BigDecimal, SqlError> {
+    let unit = unit_named(field);
+    let ty = match of {
+        Value::Timestamptz(_) => Type::Timestamptz,
+        Value::Timestamp(_) => Type::Timestamp,
+        Value::Time(_) => Type::Time,
+        // `date_part` takes a day for the time when it starts.
+        Value::Date(_) if of_start => Type::Timestamp,
+        _ => Type::Date,
+    };
+    let (day, micros) = match of {
+        Value::Timestamptz(t) | Value::Timestamp(t) => {
+            (t.div_euclid(MICROS_PER_DAY), t.rem_euclid(MICROS_PER_DAY))
+        }
+        Value::Date(day) => (i64::from(*day), 0),
+        Value::Time(t) => (0, *t),
+        of => unreachable!("{of:?} is not a time"),
+    };
+    let decimal = |n: i64, scale| BigDecimal::new(n.into(), scale);
+    let of_time = match unit.as_str() {
+        _ if ty == Type::Date => None,
+        "hour" => Some((micros / 3_600_000_000).into()),
+        "minute" => Some((micros / 60_000_000 % 60).into()),
+        "second" => Some(decimal(micros % 60_000_000, 6)),
+        "milliseconds" => Some(decimal(micros % 60_000_000, 3)),
+        "microseconds" => Some((micros % 60_000_000).into()),
+        "timezone" | "timezone_hour" | "timezone_minute" if ty == Type::Timestamptz => {
+            Some(0.into())
+        }
+        _ => None,
+    };
+    if let Some(n) = of_time {
+        return Ok(n);
+    }
+    let date = NaiveDate::from_epoch_days(day as i32).expect("every value has a day");
+    let year = i64::from(date.year());
+    let of_day: Option<i64> = match unit.as_str() {
+        "epoch" => {
+            return Ok(match ty {
+                Type::Date => (day * 86_400).into(),
+                _ => BigDecimal::new(BigInt::from(day) * MICROS_PER_DAY + micros, 6),
+            });
+        }
+        _ if ty == Type::Time => None,
+        "year" => Some(year),
+        "month" => Some(date.month().into()),
+        "day" => Some(date.day().into()),
+        "quarter" => Some(i64::from(date.month0()) / 3 + 1),
+        "week" => Some(date.iso_week().week().into()),
+        "isoyear" => Some(date.iso_week().year().into()),
+        "dow" => Some(date.weekday().num_days_from_sunday().into()),
+        "isodow" => Some(date.weekday().number_from_monday().into()),
+        "doy" => Some(date.ordinal().into()),
+        "decade" => Some(year.div_euclid(10)),
+        "century" => Some(period(year, 100)),
+        "millennium" => Some(period(year, 1_000)),
+        // Counted from a day before all others. That of the Unix epoch has this number.
+        "julian" => {
+            let days = BigDecimal::from(day + 2_440_588);
+            return Ok(match ty {
+                Type::Date => days,
+                _ => days + divide(&micros.into(), &MICROS_PER_DAY.into()),
+            });
+        }
+        _ => None,
+    };
+    of_day.map(BigDecimal::from).ok_or_else(|| {
+        let known = [
+            "hour",
+            "minute",
+            "second",
+            "milliseconds",
+            "microseconds",
+            "timezone",
+            "timezone_hour",
+            "timezone_minute",
+            "year",
+            "month",
+            "day",
+            "quarter",
+            "week",
+            "isoyear",
+            "dow",
+            "isodow",
+            "doy",
+            "decade",
+            "century",
+            "millennium",
+            "julian",
+        ];
+        no_unit(field, ty, known.contains(&unit.as_str()))
+    })
+}
+
+fn no_unit(unit: &str, ty: Type, is_known: bool) -> SqlError {
+    let unit = unit.to_lowercase();
+    match is_known {
+        true => {
+            let message = format!("unit \"{unit}\" not supported for type {ty}");
+            SqlError::new(code::UNSUPPORTED, message)
+        }
+        false => {
+            let message = format!("unit \"{unit}\" not recognized for type {ty}");
+            SqlError::new(code::INVALID_PARAMETER, message)
+        }
+    }
+}
+
+/// `date_trunc`: the start of the year, month, hour and so on.
+fn truncated(name: &str, of: &Value) -> Result<Value, SqlError> {
+    let (micros, ty) = match of {
+        Value::Timestamptz(t) => (*t, Type::Timestamptz),
+        Value::Timestamp(t) => (*t, Type::Timestamp),
+        of => unreachable!("{of:?} is not a time"),
+    };
+    let unit = unit_named(name);
+    let size = match unit.as_str() {
+        "microseconds" => Some(1),
+        "milliseconds" => Some(1_000),
+        "second" => Some(1_000_000),
+        "minute" => Some(60_000_000),
+        "hour" => Some(3_600_000_000),
+        "day" => Some(MICROS_PER_DAY),
+        _ => None,
+    };
+    if let Some(size) = size {
+        return moment(micros - micros.rem_euclid(size), ty);
+    }
+    let time = DateTime::from_timestamp_micros(micros).ok_or_else(|| time_out_of_range(ty))?;
+    let day = time.date_naive();
+    let year = i64::from(day.year());
+    let of_year = |year: i64| NaiveDate::from_ymd_opt(year as i32, 1, 1);
+    let start = match unit.as_str() {
+        "week" => day.checked_sub_days(Days::new(day.weekday().num_days_from_monday().into())),
+        "month" => day.with_day(1),
+        "quarter" => {
+            let start = day.with_day(1);
+            start.and_then(|day| day.checked_sub_months(Months::new(day.month0() % 3)))
+        }
+        "year" => of_year(year),
+        "decade" => of_year(year.div_euclid(10) * 10),
+        "century" => of_year(period(year, 100) * 100 - 99),
+        "millennium" => of_year(period(year, 1_000) * 1_000 - 999),
+        _ => {
+            return Err(no_unit(name, ty, false));
+        }
+    };
+    let start = start.ok_or_else(|| time_out_of_range(ty))?;
+    moment(i64::from(start.to_epoch_days()) * MICROS_PER_DAY, ty)
+}

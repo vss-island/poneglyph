@@ -21,7 +21,7 @@ fn each_type_has_one_of_postgres() {
     }
     assert_eq!(parameter_type(None), Ok(None));
     assert_eq!(parameter_type(Some(&PgType::UNKNOWN)), Ok(None));
-    let error = parameter_type(Some(&PgType::FLOAT8)).unwrap_err();
+    let error = parameter_type(Some(&PgType::INTERVAL)).unwrap_err();
     assert_eq!(error.code, code::UNSUPPORTED);
 }
 

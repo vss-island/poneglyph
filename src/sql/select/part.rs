@@ -1,6 +1,7 @@
 //! Groups and sorts the rows of one shard, and puts the results of all shards together.
 
 use super::*;
+use crate::sql::float::{Double, Real};
 
 /// An output row with the values that it is sorted by. If the output can't be computed, that only
 /// matters if the row is in the result.
@@ -414,6 +415,10 @@ struct Total {
     integer: i128,
     #[serde(with = "numeric")]
     numeric: BigDecimal,
+    /// For sums of floating point numbers.
+    float: f64,
+    /// Whether one of them was infinite.
+    has_infinity: bool,
     /// The smallest or largest value.
     best: Option<Value>,
     /// With `DISTINCT`, all values so far. They are only added up at the end.
@@ -482,6 +487,24 @@ fn put_together(mut list: Vec<Listed>, aggregate: &Aggregate) -> Result<Value, S
     Ok(Value::Text(result))
 }
 
+/// The sum of floating point numbers as a value of this type, or their average if there is a `count`.
+pub(super) fn float_total(
+    sum: f64,
+    count: Option<u64>,
+    has_infinity: bool,
+    ty: Type,
+) -> Result<Value, SqlError> {
+    let sum = Double::checked(sum, has_infinity, true)?.0;
+    let result = match count {
+        Some(count) => sum / count as f64,
+        None => sum,
+    };
+    Ok(match ty {
+        Type::Real => Value::Real(Real::checked(result as f32, has_infinity, true)?),
+        _ => Value::Double(Double(result)),
+    })
+}
+
 /// Sends a [`BigDecimal`] as a [`Value`].
 mod numeric {
     use super::{BigDecimal, Deserialize, Serialize, Value};
@@ -505,6 +528,8 @@ impl Total {
             count: 0,
             integer: 0,
             numeric: BigDecimal::default(),
+            float: 0.0,
+            has_infinity: false,
             best: None,
             values: (aggregate.distinct && aggregate.listing.is_none()).then(HashSet::new),
             list: Vec::new(),
@@ -535,6 +560,14 @@ impl Total {
                 self.numeric = check_numeric(add(std::mem::take(&mut self.numeric), n))?;
             }
             (AggregateKind::Min | AggregateKind::Max, value) => self.keep_best(value),
+            (AggregateKind::Sum | AggregateKind::Avg, Value::Real(n)) => {
+                self.float += f64::from(n.0);
+                self.has_infinity |= n.0.is_infinite();
+            }
+            (AggregateKind::Sum | AggregateKind::Avg, Value::Double(n)) => {
+                self.float += n.0;
+                self.has_infinity |= n.0.is_infinite();
+            }
             (kind, value) => unreachable!("{kind:?} of {value:?}"),
         }
         Ok(())
@@ -609,6 +642,8 @@ impl Total {
         }
         self.count += other.count;
         self.integer += other.integer;
+        self.float += other.float;
+        self.has_infinity |= other.has_infinity;
         self.numeric = check_numeric(add(std::mem::take(&mut self.numeric), other.numeric))?;
         if let Some(value) = other.best {
             self.keep_best(value);
@@ -627,6 +662,10 @@ impl Total {
             AggregateKind::Sum if aggregate.ty == Type::Int8 => {
                 let sum = i64::try_from(self.integer);
                 integer(sum.map_err(|_| out_of_range(Type::Int8))?, Type::Int8)?
+            }
+            AggregateKind::Sum | AggregateKind::Avg if aggregate.ty.is_float() => {
+                let count = (self.kind == AggregateKind::Avg).then_some(self.count);
+                float_total(self.float, count, self.has_infinity, aggregate.ty)?
             }
             AggregateKind::Sum => Value::Numeric(self.numeric),
             AggregateKind::Avg => Value::Numeric(divide(&self.numeric, &self.count.into())),

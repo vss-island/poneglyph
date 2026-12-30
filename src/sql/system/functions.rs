@@ -190,11 +190,18 @@ impl CatalogFunction {
                         let n = n - 4;
                         format!("({},{})", n >> 16, n & 0x7ff)
                     }
+                    (1083 | 1114 | 1184, Value::Int(n)) if *n >= 0 => format!("({n})"),
                     _ => String::new(),
                 };
                 text(match type_title(*oid) {
                     _ if *oid == 0 => "-".into(),
-                    Some(title) => title + &limit,
+                    // As in `timestamp(3) without time zone`.
+                    Some(title) => match title.split_once(' ') {
+                        Some((name, zone)) if zone.ends_with("time zone") => {
+                            format!("{name}{limit} {zone}")
+                        }
+                        _ => title + &limit,
+                    },
                     None => "???".into(),
                 })
             }

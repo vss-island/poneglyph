@@ -770,6 +770,404 @@ SELECT g FROM agg_date GROUP BY g HAVING count(v) > 1 ORDER BY g
 1
 2
 
+statement ok
+CREATE TABLE agg_real (k integer PRIMARY KEY, g integer, v real)
+
+statement ok
+INSERT INTO agg_real VALUES (0, 1, CAST('-Infinity' AS real)), (1, 1, CAST('-3.4028235e38' AS real)), (2, 1, CAST('-1.5' AS real)), (3, 1, CAST('-1e-45' AS real)), (4, 1, CAST('0' AS real)), (5, 1, CAST('0.1' AS real)), (6, 1, CAST('1' AS real)), (7, 1, CAST('16777216' AS real)), (8, 1, CAST('3.4028235e38' AS real)), (9, 1, CAST('Infinity' AS real)), (10, 1, CAST('NaN' AS real)), (11, 1, CAST(NULL AS real)), (100, 2, CAST('-3.4028235e38' AS real)), (101, 2, CAST('-3.4028235e38' AS real)), (102, 2, CAST('-3.4028235e38' AS real)), (200, 3, NULL), (201, 3, NULL), (300, NULL, CAST('-3.4028235e38' AS real)), (301, NULL, NULL)
+
+query ?
+SELECT count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_real
+----
+19 15 -Infinity NaN NaN NaN
+
+query error (22003)
+SELECT g, count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_real  GROUP BY g ORDER BY g
+
+query error (22003)
+SELECT count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_real WHERE g = 2
+
+query error (22003)
+SELECT g, count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_real WHERE g = 2 GROUP BY g ORDER BY g
+
+query ?
+SELECT count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_real WHERE g = 3
+----
+2 0 NULL NULL NULL NULL
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_real WHERE g = 3 GROUP BY g ORDER BY g
+----
+3 2 0 NULL NULL NULL NULL
+
+query ?
+SELECT count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_real WHERE g = 4
+----
+0 0 NULL NULL NULL NULL
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_real WHERE g = 4 GROUP BY g ORDER BY g
+----
+
+query ?
+SELECT count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_real WHERE v IS NOT NULL
+----
+15 15 -Infinity NaN NaN NaN
+
+query error (22003)
+SELECT g, count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_real WHERE v IS NOT NULL GROUP BY g ORDER BY g
+
+query ?
+SELECT g IS NULL, count(v) FROM agg_real GROUP BY g IS NULL ORDER BY 1
+----
+f 14
+t 1
+
+query ?
+SELECT v, count(*) FROM agg_real GROUP BY v ORDER BY v
+----
+-Infinity 1
+-3.4028235e+38 5
+-1.5 1
+-1e-45 1
+0 1
+0.1 1
+1 1
+1.6777216e+07 1
+3.4028235e+38 1
+Infinity 1
+NaN 1
+NULL 4
+
+query ?
+SELECT g FROM agg_real GROUP BY g HAVING count(v) > 1 ORDER BY g
+----
+1
+2
+
+statement ok
+CREATE TABLE agg_double (k integer PRIMARY KEY, g integer, v double precision)
+
+statement ok
+INSERT INTO agg_double VALUES (0, 1, CAST('-Infinity' AS double precision)), (1, 1, CAST('-1.7976931348623157e308' AS double precision)), (2, 1, CAST('-1.5' AS double precision)), (3, 1, CAST('-5e-324' AS double precision)), (4, 1, CAST('0' AS double precision)), (5, 1, CAST('0.1' AS double precision)), (6, 1, CAST('1' AS double precision)), (7, 1, CAST('9007199254740992' AS double precision)), (8, 1, CAST('1.7976931348623157e308' AS double precision)), (9, 1, CAST('Infinity' AS double precision)), (10, 1, CAST('NaN' AS double precision)), (11, 1, CAST(NULL AS double precision)), (100, 2, CAST('-1.7976931348623157e308' AS double precision)), (101, 2, CAST('-1.7976931348623157e308' AS double precision)), (102, 2, CAST('-1.7976931348623157e308' AS double precision)), (200, 3, NULL), (201, 3, NULL), (300, NULL, CAST('-1.7976931348623157e308' AS double precision)), (301, NULL, NULL)
+
+query ?
+SELECT count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_double
+----
+19 15 -Infinity NaN NaN NaN
+
+query error (22003)
+SELECT g, count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_double  GROUP BY g ORDER BY g
+
+query error (22003)
+SELECT count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_double WHERE g = 2
+
+query error (22003)
+SELECT g, count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_double WHERE g = 2 GROUP BY g ORDER BY g
+
+query ?
+SELECT count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_double WHERE g = 3
+----
+2 0 NULL NULL NULL NULL
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_double WHERE g = 3 GROUP BY g ORDER BY g
+----
+3 2 0 NULL NULL NULL NULL
+
+query ?
+SELECT count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_double WHERE g = 4
+----
+0 0 NULL NULL NULL NULL
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_double WHERE g = 4 GROUP BY g ORDER BY g
+----
+
+query ?
+SELECT count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_double WHERE v IS NOT NULL
+----
+15 15 -Infinity NaN NaN NaN
+
+query error (22003)
+SELECT g, count(*), count(v), min(v), max(v), sum(v), avg(v) FROM agg_double WHERE v IS NOT NULL GROUP BY g ORDER BY g
+
+query ?
+SELECT g IS NULL, count(v) FROM agg_double GROUP BY g IS NULL ORDER BY 1
+----
+f 14
+t 1
+
+query ?
+SELECT v, count(*) FROM agg_double GROUP BY v ORDER BY v
+----
+-Infinity 1
+-1.7976931348623157e+308 5
+-1.5 1
+-5e-324 1
+0 1
+0.1 1
+1 1
+9.007199254740992e+15 1
+1.7976931348623157e+308 1
+Infinity 1
+NaN 1
+NULL 4
+
+query ?
+SELECT g FROM agg_double GROUP BY g HAVING count(v) > 1 ORDER BY g
+----
+1
+2
+
+statement ok
+CREATE TABLE agg_timestamp (k integer PRIMARY KEY, g integer, v timestamp)
+
+statement ok
+INSERT INTO agg_timestamp VALUES (0, 1, CAST('0001-01-01 00:00:00' AS timestamp)), (1, 1, CAST('1969-12-31 23:59:59.999999' AS timestamp)), (2, 1, CAST('1970-01-01 00:00:00' AS timestamp)), (3, 1, CAST('2000-02-29 12:00:00.5' AS timestamp)), (4, 1, CAST('9999-12-31 23:59:59.999999' AS timestamp)), (5, 1, CAST(NULL AS timestamp)), (100, 2, CAST('1969-12-31 23:59:59.999999' AS timestamp)), (101, 2, CAST('1969-12-31 23:59:59.999999' AS timestamp)), (102, 2, CAST('1969-12-31 23:59:59.999999' AS timestamp)), (200, 3, NULL), (201, 3, NULL), (300, NULL, CAST('1969-12-31 23:59:59.999999' AS timestamp)), (301, NULL, NULL)
+
+query ?
+SELECT count(*), count(v), min(v), max(v) FROM agg_timestamp
+----
+13 9 "0001-01-01 00:00:00" "9999-12-31 23:59:59.999999"
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_timestamp  GROUP BY g ORDER BY g
+----
+1 6 5 "0001-01-01 00:00:00" "9999-12-31 23:59:59.999999"
+2 3 3 "1969-12-31 23:59:59.999999" "1969-12-31 23:59:59.999999"
+3 2 0 NULL NULL
+NULL 2 1 "1969-12-31 23:59:59.999999" "1969-12-31 23:59:59.999999"
+
+query ?
+SELECT count(*), count(v), min(v), max(v) FROM agg_timestamp WHERE g = 2
+----
+3 3 "1969-12-31 23:59:59.999999" "1969-12-31 23:59:59.999999"
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_timestamp WHERE g = 2 GROUP BY g ORDER BY g
+----
+2 3 3 "1969-12-31 23:59:59.999999" "1969-12-31 23:59:59.999999"
+
+query ?
+SELECT count(*), count(v), min(v), max(v) FROM agg_timestamp WHERE g = 3
+----
+2 0 NULL NULL
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_timestamp WHERE g = 3 GROUP BY g ORDER BY g
+----
+3 2 0 NULL NULL
+
+query ?
+SELECT count(*), count(v), min(v), max(v) FROM agg_timestamp WHERE g = 4
+----
+0 0 NULL NULL
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_timestamp WHERE g = 4 GROUP BY g ORDER BY g
+----
+
+query ?
+SELECT count(*), count(v), min(v), max(v) FROM agg_timestamp WHERE v IS NOT NULL
+----
+9 9 "0001-01-01 00:00:00" "9999-12-31 23:59:59.999999"
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_timestamp WHERE v IS NOT NULL GROUP BY g ORDER BY g
+----
+1 5 5 "0001-01-01 00:00:00" "9999-12-31 23:59:59.999999"
+2 3 3 "1969-12-31 23:59:59.999999" "1969-12-31 23:59:59.999999"
+NULL 1 1 "1969-12-31 23:59:59.999999" "1969-12-31 23:59:59.999999"
+
+query ?
+SELECT g IS NULL, count(v) FROM agg_timestamp GROUP BY g IS NULL ORDER BY 1
+----
+f 8
+t 1
+
+query ?
+SELECT v, count(*) FROM agg_timestamp GROUP BY v ORDER BY v
+----
+"0001-01-01 00:00:00" 1
+"1969-12-31 23:59:59.999999" 5
+"1970-01-01 00:00:00" 1
+"2000-02-29 12:00:00.5" 1
+"9999-12-31 23:59:59.999999" 1
+NULL 4
+
+query ?
+SELECT g FROM agg_timestamp GROUP BY g HAVING count(v) > 1 ORDER BY g
+----
+1
+2
+
+statement ok
+CREATE TABLE agg_time (k integer PRIMARY KEY, g integer, v time)
+
+statement ok
+INSERT INTO agg_time VALUES (0, 1, CAST('00:00:00' AS time)), (1, 1, CAST('00:00:00.000001' AS time)), (2, 1, CAST('12:30:00.5' AS time)), (3, 1, CAST('23:59:59.999999' AS time)), (4, 1, CAST('24:00:00' AS time)), (5, 1, CAST(NULL AS time)), (100, 2, CAST('00:00:00.000001' AS time)), (101, 2, CAST('00:00:00.000001' AS time)), (102, 2, CAST('00:00:00.000001' AS time)), (200, 3, NULL), (201, 3, NULL), (300, NULL, CAST('00:00:00.000001' AS time)), (301, NULL, NULL)
+
+query ?
+SELECT count(*), count(v), min(v), max(v) FROM agg_time
+----
+13 9 00:00:00 24:00:00
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_time  GROUP BY g ORDER BY g
+----
+1 6 5 00:00:00 24:00:00
+2 3 3 00:00:00.000001 00:00:00.000001
+3 2 0 NULL NULL
+NULL 2 1 00:00:00.000001 00:00:00.000001
+
+query ?
+SELECT count(*), count(v), min(v), max(v) FROM agg_time WHERE g = 2
+----
+3 3 00:00:00.000001 00:00:00.000001
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_time WHERE g = 2 GROUP BY g ORDER BY g
+----
+2 3 3 00:00:00.000001 00:00:00.000001
+
+query ?
+SELECT count(*), count(v), min(v), max(v) FROM agg_time WHERE g = 3
+----
+2 0 NULL NULL
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_time WHERE g = 3 GROUP BY g ORDER BY g
+----
+3 2 0 NULL NULL
+
+query ?
+SELECT count(*), count(v), min(v), max(v) FROM agg_time WHERE g = 4
+----
+0 0 NULL NULL
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_time WHERE g = 4 GROUP BY g ORDER BY g
+----
+
+query ?
+SELECT count(*), count(v), min(v), max(v) FROM agg_time WHERE v IS NOT NULL
+----
+9 9 00:00:00 24:00:00
+
+query ?
+SELECT g, count(*), count(v), min(v), max(v) FROM agg_time WHERE v IS NOT NULL GROUP BY g ORDER BY g
+----
+1 5 5 00:00:00 24:00:00
+2 3 3 00:00:00.000001 00:00:00.000001
+NULL 1 1 00:00:00.000001 00:00:00.000001
+
+query ?
+SELECT g IS NULL, count(v) FROM agg_time GROUP BY g IS NULL ORDER BY 1
+----
+f 8
+t 1
+
+query ?
+SELECT v, count(*) FROM agg_time GROUP BY v ORDER BY v
+----
+00:00:00 1
+00:00:00.000001 5
+12:30:00.5 1
+23:59:59.999999 1
+24:00:00 1
+NULL 4
+
+query ?
+SELECT g FROM agg_time GROUP BY g HAVING count(v) > 1 ORDER BY g
+----
+1
+2
+
+statement ok
+CREATE TABLE agg_bytea (k integer PRIMARY KEY, g integer, v bytea)
+
+statement ok
+INSERT INTO agg_bytea VALUES (0, 1, CAST('\x' AS bytea)), (1, 1, CAST('\x00' AS bytea)), (2, 1, CAST('\x0000' AS bytea)), (3, 1, CAST('\x00ff' AS bytea)), (4, 1, CAST('\x01' AS bytea)), (5, 1, CAST('\x61' AS bytea)), (6, 1, CAST('\xff' AS bytea)), (7, 1, CAST(NULL AS bytea)), (100, 2, CAST('\x00' AS bytea)), (101, 2, CAST('\x00' AS bytea)), (102, 2, CAST('\x00' AS bytea)), (200, 3, NULL), (201, 3, NULL), (300, NULL, CAST('\x00' AS bytea)), (301, NULL, NULL)
+
+query ?
+SELECT count(*), count(v) FROM agg_bytea
+----
+15 11
+
+query ?
+SELECT g, count(*), count(v) FROM agg_bytea  GROUP BY g ORDER BY g
+----
+1 8 7
+2 3 3
+3 2 0
+NULL 2 1
+
+query ?
+SELECT count(*), count(v) FROM agg_bytea WHERE g = 2
+----
+3 3
+
+query ?
+SELECT g, count(*), count(v) FROM agg_bytea WHERE g = 2 GROUP BY g ORDER BY g
+----
+2 3 3
+
+query ?
+SELECT count(*), count(v) FROM agg_bytea WHERE g = 3
+----
+2 0
+
+query ?
+SELECT g, count(*), count(v) FROM agg_bytea WHERE g = 3 GROUP BY g ORDER BY g
+----
+3 2 0
+
+query ?
+SELECT count(*), count(v) FROM agg_bytea WHERE g = 4
+----
+0 0
+
+query ?
+SELECT g, count(*), count(v) FROM agg_bytea WHERE g = 4 GROUP BY g ORDER BY g
+----
+
+query ?
+SELECT count(*), count(v) FROM agg_bytea WHERE v IS NOT NULL
+----
+11 11
+
+query ?
+SELECT g, count(*), count(v) FROM agg_bytea WHERE v IS NOT NULL GROUP BY g ORDER BY g
+----
+1 7 7
+2 3 3
+NULL 1 1
+
+query ?
+SELECT g IS NULL, count(v) FROM agg_bytea GROUP BY g IS NULL ORDER BY 1
+----
+f 10
+t 1
+
+query ?
+SELECT v, count(*) FROM agg_bytea GROUP BY v ORDER BY v
+----
+\x 1
+\x00 5
+\x0000 1
+\x00ff 1
+\x01 1
+\x61 1
+\xff 1
+NULL 4
+
+query ?
+SELECT g FROM agg_bytea GROUP BY g HAVING count(v) > 1 ORDER BY g
+----
+1
+2
+
 query ?
 SELECT count(*), sum(v) FROM agg_integer HAVING count(*) > 1000
 ----
