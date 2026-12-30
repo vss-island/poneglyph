@@ -447,8 +447,8 @@ pub(super) fn default_value(table: &Table, index: usize) -> Expr {
         Some(Default::Now) => {
             let now = Expr::Call(Function::Now, Vec::new());
             match column.ty {
-                Type::Date => Expr::Cast(now.into(), Type::Timestamptz, Type::Date),
-                _ => now,
+                Type::Timestamptz => now,
+                ty => Expr::Cast(now.into(), Type::Timestamptz, ty),
             }
         }
         Some(Default::UuidV7) => Expr::Call(Function::UuidV7, Vec::new()),

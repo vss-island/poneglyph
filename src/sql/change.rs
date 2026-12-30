@@ -372,6 +372,7 @@ pub(super) const MAX_WORK: usize = 4 << 20;
 fn length(value: &Value) -> usize {
     match value {
         Value::Text(text) => text.len(),
+        Value::Bytea(bytes) => bytes.len(),
         Value::Numeric(n) => n.as_bigint_and_scale().0.bits() as usize / 8,
         _ => 0,
     }

@@ -1,6 +1,7 @@
 //! Groups and sorts the rows of one shard, and puts the results of all shards together.
 
 use super::*;
+use crate::sql::float::{Double, Real};
 
 /// An output row with the values that it is sorted by. If the output can't be computed, that only
 /// matters if the row is in the result.
@@ -414,6 +415,7 @@ struct Total {
     integer: i128,
     #[serde(with = "numeric")]
     numeric: BigDecimal,
+    float: FloatSum,
     /// The smallest or largest value.
     best: Option<Value>,
     /// With `DISTINCT`, all values so far. They are only added up at the end.
@@ -482,6 +484,52 @@ fn put_together(mut list: Vec<Listed>, aggregate: &Aggregate) -> Result<Value, S
     Ok(Value::Text(result))
 }
 
+/// A sum of floating point numbers.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub(super) struct FloatSum {
+    /// Of those that are finite. It is only infinite or NaN if it became too large.
+    finite: f64,
+    /// Of the others. They decide alone, or a sum that is too large on one shard could change what they give.
+    special: f64,
+}
+
+impl FloatSum {
+    /// Of nothing. A 0 would make 0 of -0.
+    pub const EMPTY: Self = Self {
+        finite: -0.0,
+        special: 0.0,
+    };
+
+    pub fn add(&mut self, n: f64) {
+        match n.is_finite() {
+            true => self.finite += n,
+            false => self.special += n,
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.finite += other.finite;
+        self.special += other.special;
+    }
+
+    /// The sum as a value of this type, or the average if there is a `count`.
+    pub fn total(self, count: Option<u64>, ty: Type) -> Result<Value, SqlError> {
+        let sum = match self.special {
+            0.0 if !self.finite.is_finite() => Double::checked(f64::INFINITY, false, true)?.0,
+            0.0 => self.finite,
+            special => special,
+        };
+        let result = match count {
+            Some(count) => (sum + 0.0) / count as f64, // An average is never -0.
+            None => sum,
+        };
+        Ok(match ty {
+            Type::Real => Value::Real(Real::checked(result as f32, sum.is_infinite(), true)?),
+            _ => Value::Double(Double(result)),
+        })
+    }
+}
+
 /// Sends a [`BigDecimal`] as a [`Value`].
 mod numeric {
     use super::{BigDecimal, Deserialize, Serialize, Value};
@@ -505,6 +553,7 @@ impl Total {
             count: 0,
             integer: 0,
             numeric: BigDecimal::default(),
+            float: FloatSum::EMPTY,
             best: None,
             values: (aggregate.distinct && aggregate.listing.is_none()).then(HashSet::new),
             list: Vec::new(),
@@ -535,6 +584,12 @@ impl Total {
                 self.numeric = check_numeric(add(std::mem::take(&mut self.numeric), n))?;
             }
             (AggregateKind::Min | AggregateKind::Max, value) => self.keep_best(value),
+            (AggregateKind::Sum | AggregateKind::Avg, Value::Real(n)) => {
+                self.float.add(n.0.into());
+            }
+            (AggregateKind::Sum | AggregateKind::Avg, Value::Double(n)) => {
+                self.float.add(n.0);
+            }
             (kind, value) => unreachable!("{kind:?} of {value:?}"),
         }
         Ok(())
@@ -609,6 +664,7 @@ impl Total {
         }
         self.count += other.count;
         self.integer += other.integer;
+        self.float.merge(other.float);
         self.numeric = check_numeric(add(std::mem::take(&mut self.numeric), other.numeric))?;
         if let Some(value) = other.best {
             self.keep_best(value);
@@ -628,9 +684,41 @@ impl Total {
                 let sum = i64::try_from(self.integer);
                 integer(sum.map_err(|_| out_of_range(Type::Int8))?, Type::Int8)?
             }
+            AggregateKind::Sum | AggregateKind::Avg if aggregate.ty.is_float() => {
+                let count = (self.kind == AggregateKind::Avg).then_some(self.count);
+                self.float.total(count, aggregate.ty)?
+            }
             AggregateKind::Sum => Value::Numeric(self.numeric),
             AggregateKind::Avg => Value::Numeric(divide(&self.numeric, &self.count.into())),
             AggregateKind::Min | AggregateKind::Max => self.best.unwrap_or(Value::Null),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The sum of what two shards have.
+    fn sum(a: &[f64], b: &[f64]) -> Option<String> {
+        let [mut a, b] = [a, b].map(|list| {
+            let mut sum = FloatSum::EMPTY;
+            list.iter().for_each(|n| sum.add(*n));
+            sum
+        });
+        a.merge(b);
+        Some(a.total(None, Type::Double).ok()?.to_string())
+    }
+
+    #[test]
+    fn too_large_sums_of_two_shards_are_errors() {
+        const INF: f64 = f64::INFINITY;
+        assert_eq!(sum(&[1e308, 1e308], &[-1e308, -1e308]), None);
+        assert_eq!(sum(&[1e308], &[1e308]), None);
+        assert_eq!(sum(&[1e308, 1e308], &[-INF]).unwrap(), "-Infinity");
+        assert_eq!(sum(&[INF], &[-INF]).unwrap(), "NaN");
+        assert_eq!(sum(&[f64::NAN, 1e308], &[1e308]).unwrap(), "NaN");
+        assert_eq!(sum(&[-0.0], &[-0.0]).unwrap(), "-0");
+        assert_eq!(sum(&[1.5], &[]).unwrap(), "1.5");
     }
 }

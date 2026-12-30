@@ -1260,6 +1260,8 @@ fn is_wider(old: (Type, Limit), new: (Type, Limit)) -> bool {
     old.0 == new.0
         && match (old.1, new.1) {
             (_, Limit::None) => true,
+            (Limit::None, Limit::Seconds(6)) => true,
+            (Limit::Seconds(old), Limit::Seconds(new)) => new >= old,
             (Limit::Length(old), Limit::Length(new)) => new >= old,
             // All numbers have the same number of decimal places.
             (Limit::Digits(old, scale), Limit::Digits(new, other)) => new >= old && scale == other,

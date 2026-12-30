@@ -311,7 +311,12 @@ fn a_new_constraint_holds_for_all_rows() {
             ),
         ];
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            for round in 0..90 * common::scale() as usize {
+            let rounds = 90 * common::scale() as usize;
+            // On a busy machine, few of the foreign keys can be added, so there can be more rounds.
+            for round in 0..10 * rounds {
+                if round >= rounds && added.iter().all(|n| *n > 2) {
+                    break;
+                }
                 let kind = round % 3;
                 let (clean, add, drop, search) = kinds[kind];
                 let _ = run(&mut connection, &[clean]);

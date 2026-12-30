@@ -141,6 +141,7 @@ const fn type_row(
 
 const TYPES: &[TypeRow] = &[
     type_row((16, 1000), ("bool", "boolean"), 1, "B", "c"),
+    type_row((17, 1001), ("bytea", "bytea"), -1, "U", "i"),
     type_row((18, 1002), ("char", "\"char\""), 1, "Z", "c"),
     type_row((19, 1003), ("name", "name"), 64, "S", "c"),
     type_row((20, 1016), ("int8", "bigint"), 8, "N", "d"),
@@ -151,8 +152,24 @@ const TYPES: &[TypeRow] = &[
     type_row((26, 1028), ("oid", "oid"), 4, "N", "i"),
     type_row((30, 1013), ("oidvector", "oidvector"), -1, "A", "i"),
     type_row((114, 199), ("json", "json"), -1, "U", "i"),
+    type_row((700, 1021), ("float4", "real"), 4, "N", "i"),
+    type_row((701, 1022), ("float8", "double precision"), 8, "N", "d"),
     type_row((1043, 1015), ("varchar", "character varying"), -1, "S", "i"),
     type_row((1082, 1182), ("date", "date"), 4, "D", "i"),
+    type_row(
+        (1083, 1183),
+        ("time", "time without time zone"),
+        8,
+        "D",
+        "d",
+    ),
+    type_row(
+        (1114, 1115),
+        ("timestamp", "timestamp without time zone"),
+        8,
+        "D",
+        "d",
+    ),
     type_row(
         (1184, 1185),
         ("timestamptz", "timestamp with time zone"),
@@ -1002,6 +1019,7 @@ fn modifier(limit: Limit) -> i64 {
         Limit::None => -1,
         Limit::Length(n) => i64::from(n) + 4,
         Limit::Digits(precision, scale) => i64::from(precision << 16 | scale) + 4,
+        Limit::Seconds(digits) => digits.into(),
     }
 }
 
@@ -1010,7 +1028,7 @@ fn is_by_value(ty: &TypeRow) -> bool {
 }
 
 /// How indexes compare this type, as in `pg_opclass`. Each has its name, its number and that of its family.
-const CLASSES: [(&str, i64, i64); 9] = [
+const CLASSES: [(&str, i64, i64); 14] = [
     ("int4", 1978, 1976),
     ("int2", 1979, 1976),
     ("date", 3122, 434),
@@ -1018,7 +1036,12 @@ const CLASSES: [(&str, i64, i64); 9] = [
     ("numeric", 3125, 1988),
     ("text", 3126, 1994),
     ("timestamptz", 3127, 434),
+    ("float8", 3123, 1970),
+    ("timestamp", 3128, 434),
     ("bool", 10003, 424),
+    ("bytea", 10006, 428),
+    ("float4", 10012, 1970),
+    ("time", 10038, 1996),
     ("uuid", 10065, 2968),
 ];
 
@@ -1068,12 +1091,16 @@ fn default_sql(table: &Table, index: usize, default: &Default) -> String {
             Value::Null => format!("NULL::{ty}"),
             Value::Bool(b) => b.to_string(),
             // A whole number is a constant of its own type, whatever the column has.
-            Value::Int(_) | Value::Numeric(_) => match value.to_string() {
-                number if !number.starts_with('-') => number,
-                number if number.parse::<i32>().is_ok() => format!("'{number}'::integer"),
-                number if number.parse::<i64>().is_ok() => format!("'{number}'::bigint"),
-                number => format!("'{number}'::numeric"),
-            },
+            Value::Real(n) if !n.0.is_finite() => quoted(value),
+            Value::Double(n) if !n.0.is_finite() => quoted(value),
+            Value::Int(_) | Value::Numeric(_) | Value::Real(_) | Value::Double(_) => {
+                match value.to_string() {
+                    number if !number.starts_with('-') => number,
+                    number if number.parse::<i32>().is_ok() => format!("'{number}'::integer"),
+                    number if number.parse::<i64>().is_ok() => format!("'{number}'::bigint"),
+                    number => format!("'{number}'::numeric"),
+                }
+            }
             value => quoted(value),
         },
     }

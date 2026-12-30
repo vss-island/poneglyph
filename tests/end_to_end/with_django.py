@@ -3,7 +3,7 @@ The argument is the port."""
 
 import io
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, time, timezone
 from decimal import Decimal
 
 import django
@@ -51,6 +51,7 @@ settings.configure(
             },
         }
     ],
+    TIME_ZONE="America/Chicago",
     USE_TZ=True,
 )
 sys.modules["with_django"] = sys.modules["__main__"]
@@ -61,9 +62,11 @@ from django.contrib.auth.models import Group, Permission, User
 from django.core import serializers
 from django.core.management import call_command
 from django.db import IntegrityError, connection, models, transaction
+from django.db.models import functions
 from django.test import Client
 from django.urls import path
-from shop.models import Author, Book, Tag
+from django.utils.timezone import localtime
+from shop.models import Author, Book, Reading, Tag
 
 admin.site.register([Author, Book, Tag])
 urlpatterns = [path("admin/", admin.site.urls)]
@@ -130,6 +133,38 @@ def use_models():
     assert by_model == {"shop.Book_tags": 2, "shop.Book": 20, "shop.Author": 1} and deleted == 23
 
 
+def use_types():
+    photo = bytes(range(256))
+    first = Reading.objects.create(at=time(8, 30, 0, 5), photo=photo)
+    Reading.objects.create(at=time(17), weight=0.1 + 0.2)
+    first.refresh_from_db()
+    assert (first.weight, first.at, bytes(first.photo)) == (0.5, time(8, 30, 0, 5), photo)
+    late = Reading.objects.get(at__gte=time(12))
+    assert (late.weight, late.photo) == (0.30000000000000004, None)
+    Reading.objects.update(weight=models.F("weight") * 2)
+    found = Reading.objects.aggregate(models.Sum("weight"), models.Avg("weight"), models.Min("at"))
+    assert found == {"weight__sum": 1.6, "weight__avg": 0.8, "at__min": time(8, 30, 0, 5)}
+    assert Reading.objects.filter(photo=photo, weight__lt=1.5).count() == 1
+    today = localtime(first.made)
+    assert Reading.objects.filter(made__year=today.year, made__month=today.month, made__date=today.date()).count() == 2
+    by_hour = Reading.objects.annotate(hour=functions.ExtractHour("at"), day=functions.TruncDay("made"))
+    midnight = today.replace(hour=0, minute=0, second=0, microsecond=0)
+    assert list(by_hour.order_by("at").values_list("hour", "day")) == [(8, midnight), (17, midnight)]
+    books = Book.objects.annotate(
+        short=functions.Concat(
+            functions.Left("title", 2), models.Value("."), functions.Length("title"), output_field=models.TextField()
+        ),
+        cost=functions.Round("price"),
+        most=functions.Greatest("price", models.Value(Decimal(3))),
+        third=functions.Substr("title", 2, 2),
+        plain=functions.Trim(functions.Lower("title")),
+        code=functions.LPad(functions.Right("title", 1), 3, models.Value("0")),
+        where=functions.StrIndex("title", models.Value("d")),
+    )
+    found = books.values_list("short", "cost", "most", "third", "plain", "code", "where")
+    assert found.get(title="Old") == ("Ol.3", Decimal(10), Decimal("9.5"), "ld", "old", "00d", 3)
+
+
 def use_numbers():
     """Rows with numbers of their own, as from `loaddata`, and what Django does so that others don't get the same."""
     text = serializers.serialize("json", [Author(pk=500, name="loaded", joined=datetime(2026, 1, 2, tzinfo=timezone.utc))])
@@ -172,7 +207,7 @@ def use_admin():
 
 
 if __name__ == "__main__":
-    for step in (migrate, use_models, use_numbers, use_admin):
+    for step in (migrate, use_models, use_types, use_numbers, use_admin):
         step()
         print(step.__name__.replace("_", " "), "works")
     # The last one can't be undone, because columns only get wider.

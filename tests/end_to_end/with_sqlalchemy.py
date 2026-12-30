@@ -43,6 +43,15 @@ class Note(Base):
     words: orm.Mapped[str]
 
 
+class Reading(Base):
+    __tablename__ = "readings"
+    at: orm.Mapped[datetime.datetime] = orm.mapped_column(primary_key=True)
+    weight: orm.Mapped[float]
+    small: orm.Mapped[float] = orm.mapped_column(sa.REAL)
+    time: orm.Mapped[datetime.time]
+    photo: orm.Mapped[bytes]
+
+
 def check(found, expected):
     assert found == expected, f"{found!r} is not {expected!r}"
 
@@ -50,7 +59,7 @@ def check(found, expected):
 def inspect(engine):
     """What tools such as Alembic ask."""
     found = sa.inspect(engine)
-    check(sorted(found.get_table_names()), ["accounts", "entries", "notes"])
+    check(sorted(found.get_table_names()), ["accounts", "entries", "notes", "readings"])
     check([found.has_table("entries"), found.has_table("nope")], [True, False])
     columns = [(c["name"], str(c["type"]), c["nullable"], c["default"]) for c in found.get_columns("entries")]
     check(
@@ -63,6 +72,8 @@ def inspect(engine):
             ("note", "TEXT", True, None),
         ],
     )
+    types = [str(c["type"]) for c in found.get_columns("readings")]
+    check(types, ["TIMESTAMP", "DOUBLE PRECISION", "REAL", "TIME", "BYTEA"])
     check(found.get_pk_constraint("entries")["constrained_columns"], ["account_id", "number"])
     [key] = found.get_foreign_keys("entries")
     check([key["constrained_columns"], key["referred_table"], key["referred_columns"]], [["account_id"], "accounts", ["id"]])
@@ -78,7 +89,7 @@ def inspect(engine):
     # The tables as objects, which can make the same tables again.
     tables = sa.MetaData()
     tables.reflect(engine)
-    check([t.name for t in tables.sorted_tables if t.name != "notes"], ["accounts", "entries"])
+    check([t.name for t in tables.sorted_tables if t.name in ("accounts", "entries")], ["accounts", "entries"])
     with engine.begin() as connection:
         Base.metadata.drop_all(connection)
     tables.create_all(engine)
@@ -118,6 +129,12 @@ def use(engine):
         check([tuple(row) for row in session.execute(query)], [("ann", 25), ("bob", 0), ("cid", 0)])
         query = sa.select(Account).options(orm.selectinload(Account.entries)).order_by(Account.owner)
         check([len(a.entries) for a in session.scalars(query)], [5, 0, 0])
+        at = datetime.datetime(2026, 12, 30, 1, 2, 3, 456789)
+        values = dict(at=at, weight=0.1, small=1.5, time=at.time(), photo=b"\0\\'\xff")
+        session.add(Reading(**values))
+        session.commit()
+        read = session.scalars(sa.select(Reading).where(Reading.weight == 0.1, Reading.at == at)).one()
+        check({name: getattr(read, name) for name in values}, values)
         rounded = sa.select(sa.cast(Entry.amount / 3, sa.Numeric(10, 1))).order_by(Entry.number)
         check(session.scalars(rounded).all()[:2], [decimal.Decimal("3.7"), decimal.Decimal("0.7")])
 

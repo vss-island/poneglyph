@@ -708,6 +708,147 @@ SELECT length(CAST('1969-12-31' AS date))
 query error (42883)
 SELECT abs(CAST('1969-12-31' AS date))
 
+query ?
+SELECT coalesce(CAST('-3.4028235e38' AS real)), coalesce(CAST(NULL AS real), CAST('-3.4028235e38' AS real)), coalesce(CAST(NULL AS real), CAST(NULL AS real))
+----
+-3.4028235e+38 -3.4028235e+38 NULL
+
+query ?
+SELECT coalesce(CAST('-3.4028235e38' AS real), CAST(NULL AS real)) IS NULL
+----
+f
+
+query ?
+SELECT CAST('-3.4028235e38' AS real) || 'x'
+----
+-3.4028235e+38x
+
+query error (42883)
+SELECT lower(CAST('-3.4028235e38' AS real))
+
+query error (42883)
+SELECT upper(CAST('-3.4028235e38' AS real))
+
+query error (42883)
+SELECT length(CAST('-3.4028235e38' AS real))
+
+query ?
+SELECT abs(CAST('-3.4028235e38' AS real))
+----
+3.4028235e+38
+
+query ?
+SELECT coalesce(CAST('-1.7976931348623157e308' AS double precision)), coalesce(CAST(NULL AS double precision), CAST('-1.7976931348623157e308' AS double precision)), coalesce(CAST(NULL AS double precision), CAST(NULL AS double precision))
+----
+-1.7976931348623157e+308 -1.7976931348623157e+308 NULL
+
+query ?
+SELECT coalesce(CAST('-1.7976931348623157e308' AS double precision), CAST(NULL AS double precision)) IS NULL
+----
+f
+
+query ?
+SELECT CAST('-1.7976931348623157e308' AS double precision) || 'x'
+----
+-1.7976931348623157e+308x
+
+query error (42883)
+SELECT lower(CAST('-1.7976931348623157e308' AS double precision))
+
+query error (42883)
+SELECT upper(CAST('-1.7976931348623157e308' AS double precision))
+
+query error (42883)
+SELECT length(CAST('-1.7976931348623157e308' AS double precision))
+
+query ?
+SELECT abs(CAST('-1.7976931348623157e308' AS double precision))
+----
+1.7976931348623157e+308
+
+query ?
+SELECT coalesce(CAST('1969-12-31 23:59:59.999999' AS timestamp)), coalesce(CAST(NULL AS timestamp), CAST('1969-12-31 23:59:59.999999' AS timestamp)), coalesce(CAST(NULL AS timestamp), CAST(NULL AS timestamp))
+----
+"1969-12-31 23:59:59.999999" "1969-12-31 23:59:59.999999" NULL
+
+query ?
+SELECT coalesce(CAST('1969-12-31 23:59:59.999999' AS timestamp), CAST(NULL AS timestamp)) IS NULL
+----
+f
+
+query ?
+SELECT CAST('1969-12-31 23:59:59.999999' AS timestamp) || 'x'
+----
+"1969-12-31 23:59:59.999999x"
+
+query error (42883)
+SELECT lower(CAST('1969-12-31 23:59:59.999999' AS timestamp))
+
+query error (42883)
+SELECT upper(CAST('1969-12-31 23:59:59.999999' AS timestamp))
+
+query error (42883)
+SELECT length(CAST('1969-12-31 23:59:59.999999' AS timestamp))
+
+query error (42883)
+SELECT abs(CAST('1969-12-31 23:59:59.999999' AS timestamp))
+
+query ?
+SELECT coalesce(CAST('00:00:00.000001' AS time)), coalesce(CAST(NULL AS time), CAST('00:00:00.000001' AS time)), coalesce(CAST(NULL AS time), CAST(NULL AS time))
+----
+00:00:00.000001 00:00:00.000001 NULL
+
+query ?
+SELECT coalesce(CAST('00:00:00.000001' AS time), CAST(NULL AS time)) IS NULL
+----
+f
+
+query ?
+SELECT CAST('00:00:00.000001' AS time) || 'x'
+----
+00:00:00.000001x
+
+query error (42883)
+SELECT lower(CAST('00:00:00.000001' AS time))
+
+query error (42883)
+SELECT upper(CAST('00:00:00.000001' AS time))
+
+query error (42883)
+SELECT length(CAST('00:00:00.000001' AS time))
+
+query error (42883)
+SELECT abs(CAST('00:00:00.000001' AS time))
+
+query ?
+SELECT coalesce(CAST('\x00' AS bytea)), coalesce(CAST(NULL AS bytea), CAST('\x00' AS bytea)), coalesce(CAST(NULL AS bytea), CAST(NULL AS bytea))
+----
+\x00 \x00 NULL
+
+query ?
+SELECT coalesce(CAST('\x00' AS bytea), CAST(NULL AS bytea)) IS NULL
+----
+f
+
+query ?
+SELECT CAST('\x00' AS bytea) || 'x'
+----
+\x0078
+
+query error (42883)
+SELECT lower(CAST('\x00' AS bytea))
+
+query error (42883)
+SELECT upper(CAST('\x00' AS bytea))
+
+query ?
+SELECT length(CAST('\x00' AS bytea))
+----
+1
+
+query error (42883)
+SELECT abs(CAST('\x00' AS bytea))
+
 query error (42883)
 SELECT abs()
 

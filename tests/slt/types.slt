@@ -1,0 +1,776 @@
+# Floating point numbers, timestamps without a time zone, times and binary data
+
+query ?
+CREATE TABLE f (id int PRIMARY KEY, r real, d double precision, ts timestamp, t time, b bytea, ts3 timestamp(3), tz0 timestamptz(0), t2 time(2))
+----
+
+query ?
+INSERT INTO f VALUES (1, 1.5, 2.25, '2026-12-30 10:11:12.345678', '10:11:12.5', '\x00ff10', '2026-12-30 10:11:12.3456', '2026-12-30 10:11:12.5+02', '23:59:59.999')
+----
+
+query ?
+INSERT INTO f VALUES (2, -0.0, '-0', '1969-12-31 23:59:59.9999', '00:00', 'ab\\c\001', '1969-12-31 23:59:59.9996', '1969-12-31 23:59:59.5', '24:00')
+----
+
+query ?
+INSERT INTO f VALUES (3, 'NaN', 'nan', '0001-01-01', '24:00:00', '', '2026-01-01', '2026-01-01', '12:00:00.005')
+----
+
+query ?
+INSERT INTO f VALUES (4, 'Infinity', '-inf', '2026-12-30T10:11:12Z', '10:11', '\x', null, null, null)
+----
+
+query ?
+INSERT INTO f VALUES (5, 0, 0, '2026-12-30 10:11:12+05', '10:11:12+05', '\x 00 01', null, null, null)
+----
+
+query ?
+INSERT INTO f VALUES (6, null, null, null, null, null, null, null, null)
+----
+
+query ?
+SELECT * FROM f ORDER BY id
+----
+1 1.5 2.25 "2026-12-30 10:11:12.345678" 10:11:12.5 \x00ff10 "2026-12-30 10:11:12.346" 2026-12-30 08:11:13+00 24:00:00
+2 0 -0 "1969-12-31 23:59:59.9999" 00:00:00 \x61625c6301 "1970-01-01 00:00:00" 1969-12-31 23:59:59+00 24:00:00
+3 NaN NaN "0001-01-01 00:00:00" 24:00:00 \x "2026-01-01 00:00:00" 2026-01-01 00:00:00+00 12:00:00.01
+4 Infinity -Infinity "2026-12-30 10:11:12" 10:11:00 \x NULL NULL NULL
+5 0 0 "2026-12-30 10:11:12" 10:11:12 \x0001 NULL NULL NULL
+6 NULL NULL NULL NULL NULL NULL NULL NULL
+
+query ?
+SELECT id, r FROM f ORDER BY r, id
+----
+2 0
+5 0
+1 1.5
+4 Infinity
+3 NaN
+6 NULL
+
+query ?
+SELECT id, d FROM f ORDER BY d DESC, id
+----
+6 NULL
+3 NaN
+1 2.25
+2 -0
+5 0
+4 -Infinity
+
+query ?
+SELECT id, b FROM f ORDER BY b, id
+----
+3 \x
+4 \x
+5 \x0001
+1 \x00ff10
+2 \x61625c6301
+6 NULL
+
+query ?
+SELECT id, ts FROM f ORDER BY ts, id
+----
+3 "0001-01-01 00:00:00"
+2 "1969-12-31 23:59:59.9999"
+4 "2026-12-30 10:11:12"
+5 "2026-12-30 10:11:12"
+1 "2026-12-30 10:11:12.345678"
+6 NULL
+
+query ?
+SELECT id, t FROM f ORDER BY t DESC, id
+----
+6 NULL
+3 24:00:00
+1 10:11:12.5
+5 10:11:12
+4 10:11:00
+2 00:00:00
+
+query ?
+SELECT count(DISTINCT r), count(DISTINCT d), min(r), max(r), min(d), max(d), min(ts), max(ts), min(t), max(t) FROM f
+----
+4 4 0 NaN -Infinity NaN "0001-01-01 00:00:00" "2026-12-30 10:11:12.345678" 00:00:00 24:00:00
+
+query ?
+SELECT r, count(*) FROM f WHERE r = 0 GROUP BY r
+----
+0 2
+
+query ?
+SELECT 0.1::real, 0.1::real::double precision, 0.1::float8, 0.1::float8 + 0.2::float8, 0.1::real + 0.2::real, 0.1::real + 0.2
+----
+0.1 0.10000000149011612 0.1 0.30000000000000004 0.3 0.30000000149011613
+
+query ?
+SELECT 1e15::float8, 1e14::float8, 123456789012345678::float8, 1e-4::float8, 1e-5::float8, 0.00012345::float8, 1e300::float8*1e5::float8
+----
+1e+15 100000000000000 1.2345678901234568e+17 0.0001 1e-05 0.00012345 1.0000000000000001e+305
+
+query ?
+SELECT 100000::real, 1000000::real, 123456::real, 1234567::real, 1e-4::real, 1e-5::real, 16777217::real, 3.4e38::real
+----
+100000 1e+06 123456 1.234567e+06 0.0001 1e-05 1.6777216e+07 3.4e+38
+
+query ?
+SELECT 1e23::float8, 5e-324::float8, 1.7976931348623157e308::float8, 2.2250738585072014e-308::float8, 9007199254740993::float8, 1.17549435e-38::real
+----
+9.999999999999999e+22 5e-324 1.7976931348623157e+308 2.2250738585072014e-308 9.007199254740992e+15 1.1754944e-38
+
+query ?
+SELECT 5e22::float8, 9.5367431640625e-07::float8, 4503599627370496.5::float8, 1e22::float8, 1e21::float8
+----
+4.9999999999999996e+22 9.5367431640625e-07 4.503599627370496e+15 1e+22 1e+21
+
+query error (22003)
+SELECT 1e309::float8
+
+query error (22003)
+SELECT 1e-400::float8
+
+query error (22003)
+SELECT 1e39::real
+
+query error (22003)
+SELECT 1e39::float8::real
+
+query error (22003)
+SELECT 1e-50::float8::real
+
+query error (22003)
+SELECT '1e39'::real
+
+query error (22003)
+SELECT 1e300::float8 * 1e300::float8
+
+query error (22003)
+SELECT 1e-300::float8 * 1e-300::float8
+
+query error (22003)
+SELECT 1e300::float8 / 1e-300::float8
+
+query error (22003)
+SELECT 1e-300::float8 / 1e300::float8
+
+query error (22012)
+SELECT 1::float8 / 0
+
+query error (22012)
+SELECT 0::float8 / 0
+
+query ?
+SELECT 'NaN'::float8 / 0
+----
+NaN
+
+query ?
+SELECT 'inf'::float8 - 'inf'::float8, 'inf'::float8 * 0, 1 / 'inf'::float8, 'inf'::float8 / 'inf'::float8
+----
+NaN NaN 0 NaN
+
+query ?
+SELECT 'NaN'::float8 = 'NaN'::float8, 'NaN'::float8 > 'inf'::float8, 0::float8 = '-0'::float8, '-0'::float8
+----
+t t t -0
+
+query error (42883)
+SELECT 5::float8 % 2
+
+query error (42883)
+SELECT 5::float8 & 2
+
+query ?
+SELECT - 1.5::float8, -(0::float8), -('-0'::real), +(1.5::real), abs(-1.5::real), abs('-0'::float8)
+----
+-1.5 -0 0 1.5 1.5 0
+
+query ?
+SELECT 2.5::float8::int, 3.5::float8::int, -2.5::float8::int, 0.5::real::int, 1.5::real::bigint, 2.5::real::smallint
+----
+2 4 -2 0 2 2
+
+query error (22003)
+SELECT 3e9::float8::int
+
+query error (22003)
+SELECT 9223372036854775807::float8::bigint
+
+query error (22003)
+SELECT -9223372036854775808::float8::bigint
+
+query error (22003)
+SELECT 'NaN'::float8::int
+
+query error (22003)
+SELECT 40000::real::smallint
+
+query ?
+SELECT 0.1::float8::numeric, 1e20::float8::numeric, 123456.789::real::numeric, 1e-10::float8::numeric, 1234567890.123456789::float8::numeric, 100::float8::numeric, 0::float8::numeric, 1.10::float8::numeric(10,3)
+----
+0.1 100000000000000000000 123457 0.0000000001 1234567890.12346 100 0 1.100
+
+query ?
+SELECT 1::int + 1.5::real, 1::smallint * 2::real, 1.5::numeric + 1::real, 1::bigint / 4::float8, 1::real / 3::real, 1::real / 3
+----
+2.5 2 2.5 0.25 0.33333334 0.3333333333333333
+
+query ?
+SELECT 1.1::real = 1.1, 1.1::real = 1.1::real, 1.1::real IN (1.1), 1.1::real IN (1.1, 2.2), 1.1::real BETWEEN 1.1 AND 1.1, 1.1::real = '1.1'
+----
+f t f t f t
+
+query ?
+SELECT id FROM f WHERE r IN (1.5, 0) ORDER BY id
+----
+1
+2
+5
+
+query ?
+SELECT id FROM f WHERE d = ANY(ARRAY[2.25, 0]) ORDER BY id
+----
+1
+2
+5
+
+query ?
+SELECT coalesce(null, 1::real, 2), coalesce(1::int, 2::real), coalesce(1.5, 2::float8), coalesce(1, 2.5, 3::real)
+----
+1 1 1.5 1
+
+query ?
+SELECT 1::real UNION ALL SELECT 2 UNION ALL SELECT 3.5
+----
+1
+2
+3.5
+
+query ?
+SELECT 1 UNION SELECT 1::float8
+----
+1
+
+query ?
+SELECT sum(r), avg(r), sum(d), avg(d) FROM f WHERE id IN (1, 2, 5)
+----
+1.5 0.5 2.25 0.75
+
+query ?
+SELECT sum(r), avg(r), sum(d), avg(d) FROM f
+----
+NaN NaN NaN NaN
+
+query ?
+SELECT sum(x), avg(x) FROM (VALUES (0.1::float8), (0.2), (0.3)) t(x)
+----
+0.6000000000000001 0.20000000000000004
+
+query ?
+SELECT sum(x), avg(x) FROM (VALUES (0.1::real), (0.2::real), (0.3::real)) t(x)
+----
+0.6 0.2000000054637591
+
+query error (22003)
+SELECT sum(x) FROM (VALUES (1e308::float8), (1e308::float8)) t(x)
+
+query error (22003)
+SELECT sum(x) FROM (VALUES (3e38::real), (3e38::real)) t(x)
+
+query error (22003)
+SELECT avg(x) FROM (VALUES (1e308::float8), (1e308::float8)) t(x)
+
+query ?
+SELECT sum(DISTINCT x) FROM (VALUES (1.5::float8), (1.5), (2)) t(x)
+----
+3.5
+
+query ?
+SELECT n, sum(n::float8 / 10) OVER (ORDER BY n ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), avg(n::real) OVER (ORDER BY n ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM generate_series(1, 6) n
+----
+1 0.1 1.5
+2 0.30000000000000004 2
+3 0.6000000000000001 3
+4 0.9 4
+5 1.2 5
+6 1.5 5.5
+
+query error (22003)
+SELECT n, sum(1e308::float8) OVER (ORDER BY n ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM generate_series(1, 2) n
+
+query ?
+SELECT n, sum(CASE WHEN n = 2 THEN 'inf'::float8 ELSE 1 END) OVER (ORDER BY n ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM generate_series(1, 5) n
+----
+1 1
+2 Infinity
+3 Infinity
+4 2
+5 2
+
+query ?
+SELECT string_agg(x::text, ' ') FROM (VALUES (1.5::float8), (1e20)) t(x)
+----
+"1.5 1e+20"
+
+query ?
+SELECT array_agg(d ORDER BY id), array_agg(r ORDER BY id), array_agg(ts ORDER BY id), array_agg(t ORDER BY id), array_agg(b ORDER BY id) FROM f
+----
+{2.25,-0,NaN,-Infinity,0,NULL} {1.5,0,NaN,Infinity,0,NULL} "{\"2026-12-30 10:11:12.345678\",\"1969-12-31 23:59:59.9999\",\"0001-01-01 00:00:00\",\"2026-12-30 10:11:12\",\"2026-12-30 10:11:12\",NULL}" {10:11:12.5,00:00:00,24:00:00,10:11:00,10:11:12,NULL} {"\\x00ff10","\\x61625c6301","\\x","\\x","\\x0001",NULL}
+
+query ?
+SELECT ARRAY[1.5::real, 2], ARRAY[1, 2.5::float8], '{1.5,NaN}'::float8[], '{"2026-01-01 10:00","2026-01-01"}'::timestamp[], '{"\\x00","\\xff"}'::bytea[]
+----
+{1.5,2} {1,2.5} {1.5,NaN} "{\"2026-01-01 10:00:00\",\"2026-01-01 00:00:00\"}" {"\\x00","\\xff"}
+
+query error (22P02)
+SELECT 'x'::float8
+
+query error (22P02)
+SELECT ''::float8
+
+query error (22P02)
+SELECT '1.5x'::real
+
+query ?
+SELECT ' 1.5 '::real, '+1.5'::float8, '.5'::float8, '5.'::float8, '1e5'::float8, 'infinity'::real, '-Infinity'::float8, '+inf'::float8
+----
+1.5 1.5 0.5 5 100000 Infinity -Infinity Infinity
+
+query error (22P02)
+SELECT '1e'::float8
+
+query ?
+SELECT '+nan'::float8
+----
+NaN
+
+query error (42846)
+SELECT true::float8
+
+query error (42846)
+SELECT 1.5::float8::bool
+
+query ?
+SELECT 1.5::float8::text, 'NaN'::real::text, 1e20::float8::text || 'x', 1.5::real || 'x'
+----
+1.5 NaN 1e+20x 1.5x
+
+query ?
+SELECT '2026-12-30 10:11:12.5'::timestamp, '2026-12-30 10:11:12.5'::timestamp::timestamptz, '2026-12-30 10:11:12.5+02'::timestamptz::timestamp, '2026-12-30 10:11'::timestamp::date, '2026-12-30 10:11'::timestamp::time, '2026-12-30'::date::timestamp, '2026-12-30 10:00+02'::timestamptz::time
+----
+"2026-12-30 10:11:12.5" 2026-12-30 10:11:12.5+00 "2026-12-30 08:11:12.5" 2026-12-30 10:11:00 "2026-12-30 00:00:00" 08:00:00
+
+query ?
+SELECT timestamp '2026-12-30 10:11:12', time '10:11', date '2026-12-30' + time '10:11', time '10:11' + date '2026-12-30'
+----
+"2026-12-30 10:11:12" 10:11:00 "2026-12-30 10:11:00" "2026-12-30 10:11:00"
+
+query ?
+SELECT '2026-12-30'::date = '2026-12-30 00:00'::timestamp, '2026-12-30 10:00'::timestamp < '2026-12-30 10:00:01+00'::timestamptz, '2026-12-30'::date < '2026-12-30 10:00'::timestamp
+----
+t t t
+
+query ?
+SELECT coalesce('2026-12-30'::date, now()::timestamp), coalesce('2026-12-30'::timestamp, now())
+----
+"2026-12-30 00:00:00" 2026-12-30 00:00:00+00
+
+query error (22008)
+SELECT '2026-13-01'::timestamp
+
+query error (22007)
+SELECT 'yesterdayx'::timestamp
+
+query error (22008)
+SELECT '25:00'::time
+
+query error (22008)
+SELECT '10:60'::time
+
+query error (22007)
+SELECT 'x'::time
+
+query error (22008)
+SELECT '24:00:01'::time
+
+query error (22007)
+SELECT '10'::time
+
+query ?
+SELECT '2026-12-30 10:11:12'::time, '10:11:12.1234567'::time, '23:59:59.9999999'::time, '10:11:12Z'::time, 'T10:11'::time
+----
+10:11:12 10:11:12.123457 24:00:00 10:11:12 10:11:00
+
+query error (22007)
+SELECT '2026-12-30'::time
+
+query error (42846)
+SELECT '10:00'::time::timestamp
+
+query error (42846)
+SELECT '2026-12-30'::date::time
+
+query ?
+SELECT '10:00'::time < '11:00'::time, '10:00'::time = '10:00:00', '10:00'::time IN ('10:00', '11:00')
+----
+t t t
+
+query error (42883)
+SELECT '10:00'::time = '2026-01-01'::date
+
+query ?
+SELECT '2026-12-30 10:11:12.3456789'::timestamp(3), '2026-12-30 10:11:12.5'::timestamp(0), '10:11:12.555'::time(2), '2026-12-30 23:59:59.99'::timestamptz(1)
+----
+"2026-12-30 10:11:12.346" "2026-12-30 10:11:13" 10:11:12.56 2026-12-31 00:00:00+00
+
+query ?
+SELECT '2026-12-30 10:11:12.34'::timestamp(9)
+----
+"2026-12-30 10:11:12.34"
+
+query ?
+SELECT '2026-12-30 10:00'::timestamp AT TIME ZONE 'UTC', '2026-12-30 10:00+02'::timestamptz AT TIME ZONE 'UTC', '2026-12-30'::date AT TIME ZONE 'utc'
+----
+2026-12-30 10:00:00+00 "2026-12-30 08:00:00" "2026-12-30 00:00:00"
+
+query ?
+SELECT now() AT TIME ZONE 'UTC' = localtimestamp, localtimestamp::time = localtime, now()::timestamp = localtimestamp
+----
+t t t
+
+query ?
+SELECT '\x0A0b'::bytea, 'abc'::bytea, '\\'::bytea, '\101'::bytea, '\x0a'::bytea::text, ''::bytea, '\x00'::bytea < '\x0001'::bytea, '\xff'::bytea > '\x00ff'::bytea
+----
+\x0a0b \x616263 \x5c \x41 \x0a \x t t
+
+query error (22023)
+SELECT '\x0'::bytea
+
+query error (22023)
+SELECT '\xzz'::bytea
+
+query error (22P02)
+SELECT '\9'::bytea
+
+query ?
+SELECT 'ä'::bytea
+----
+\xc3a4
+
+query ?
+SELECT '\x6162'::bytea || '\x63'::bytea
+----
+\x616263
+
+query ?
+SELECT length('\x6162'::bytea), octet_length('\x6162'::bytea)
+----
+2 2
+
+query ?
+SELECT 1.5::float, 1.5::float(24), 1.5::float(25)
+----
+1.5 1.5 1.5
+
+query error (22023)
+SELECT 1.5::float(54)
+
+query error (22023)
+SELECT 1.5::float(0)
+
+query ?
+SELECT json_build_object('a', 1.5::float8, 'b', 'NaN'::float8, 'c', '10:00'::time, 'd', '\x00'::bytea, 'e', '-inf'::real)
+----
+"{\"a\" : 1.5, \"b\" : \"NaN\", \"c\" : \"10:00:00\", \"d\" : \"\\\\x00\", \"e\" : \"-Infinity\"}"
+
+query ?
+SELECT id FROM f WHERE r > 1 ORDER BY id
+----
+1
+3
+4
+
+query ?
+SELECT id FROM f WHERE d > r ORDER BY id
+----
+1
+
+query ?
+SELECT id FROM f WHERE ts >= '2026-12-30' ORDER BY id
+----
+1
+4
+5
+
+query ?
+SELECT id FROM f WHERE ts >= '2026-12-30'::date AND ts < '2026-12-31'::date ORDER BY id
+----
+1
+4
+5
+
+query ?
+SELECT id FROM f WHERE ts = '2026-12-30 10:11:12+00'::timestamptz ORDER BY id
+----
+4
+5
+
+query ?
+UPDATE f SET r = r + 1, d = d * 2 WHERE id = 1 RETURNING r, d
+----
+2.5 4.5
+
+query ?
+UPDATE f SET r = 1.7::float8, ts = now(), t = now(), tz0 = now() WHERE id = 6 RETURNING r
+----
+1.7
+
+query error (42804)
+UPDATE f SET t = '2026-01-01'::date WHERE id = 6
+
+query error (22003)
+UPDATE f SET r = 1e300::float8 WHERE id = 6
+
+query error (23505)
+UPDATE f SET id = 1.5::float8 WHERE id = 6 RETURNING id
+
+query ?
+CREATE TABLE k (d float8 PRIMARY KEY, x int)
+----
+
+query ?
+INSERT INTO k VALUES (0, 1), (1.5, 2), ('NaN', 3), ('inf', 4), (-3, 5)
+----
+
+query error (23505)
+INSERT INTO k VALUES ('-0', 9)
+
+query error (23505)
+INSERT INTO k VALUES ('nan', 9)
+
+query ?
+SELECT * FROM k WHERE d = '-0'
+----
+0 1
+
+query ?
+SELECT * FROM k WHERE d > -1 ORDER BY d
+----
+0 1
+1.5 2
+Infinity 4
+NaN 3
+
+query ?
+SELECT * FROM k WHERE d >= 'inf' ORDER BY d DESC
+----
+NaN 3
+Infinity 4
+
+query ?
+SELECT * FROM k WHERE d = 1.5
+----
+1.5 2
+
+query ?
+SELECT * FROM k JOIN f ON k.d = f.r ORDER BY id
+----
+0 1 2 0 -0 "1969-12-31 23:59:59.9999" 00:00:00 \x61625c6301 "1970-01-01 00:00:00" 1969-12-31 23:59:59+00 24:00:00
+NaN 3 3 NaN NaN "0001-01-01 00:00:00" 24:00:00 \x "2026-01-01 00:00:00" 2026-01-01 00:00:00+00 12:00:00.01
+Infinity 4 4 Infinity -Infinity "2026-12-30 10:11:12" 10:11:00 \x NULL NULL NULL
+0 1 5 0 0 "2026-12-30 10:11:12" 10:11:12 \x0001 NULL NULL NULL
+
+query ?
+SELECT * FROM k JOIN f USING (d) ORDER BY id
+----
+0 1 2 0 "1969-12-31 23:59:59.9999" 00:00:00 \x61625c6301 "1970-01-01 00:00:00" 1969-12-31 23:59:59+00 24:00:00
+NaN 3 3 NaN "0001-01-01 00:00:00" 24:00:00 \x "2026-01-01 00:00:00" 2026-01-01 00:00:00+00 12:00:00.01
+0 1 5 0 "2026-12-30 10:11:12" 10:11:12 \x0001 NULL NULL NULL
+
+query ?
+CREATE TABLE k2 (t timestamp, b bytea, tm time, r real, PRIMARY KEY (t, b, tm, r))
+----
+
+query ?
+INSERT INTO k2 VALUES ('2026-01-01', '\x00', '10:00', 1.1), ('2026-01-01', '\x', '10:00', 1.1), ('2026-01-01', '\x0000', '10:00', 1.1)
+----
+
+query error (23505)
+INSERT INTO k2 VALUES ('2026-01-01', '\x00', '10:00', 1.1)
+
+query ?
+SELECT * FROM k2 ORDER BY t, b
+----
+"2026-01-01 00:00:00" \x 10:00:00 1.1
+"2026-01-01 00:00:00" \x00 10:00:00 1.1
+"2026-01-01 00:00:00" \x0000 10:00:00 1.1
+
+query ?
+SELECT * FROM k2 WHERE t = '2026-01-01'::date AND b > '\x' ORDER BY b
+----
+"2026-01-01 00:00:00" \x00 10:00:00 1.1
+"2026-01-01 00:00:00" \x0000 10:00:00 1.1
+
+query ?
+CREATE TABLE dd (id int PRIMARY KEY, a timestamp DEFAULT now(), b time DEFAULT localtime, c float8 DEFAULT 1.5, d real DEFAULT -1, e bytea DEFAULT '\x01', f timestamp DEFAULT '2026-01-01', g time(3) DEFAULT '10:00', h timestamp DEFAULT localtimestamp, i float8 DEFAULT 'NaN')
+----
+
+query ?
+INSERT INTO dd (id) VALUES (1) RETURNING c, d, e, f, g, i, a = h
+----
+1.5 -1 \x01 "2026-01-01 00:00:00" 10:00:00 NaN t
+
+query ?
+SELECT attname, format_type(atttypid, atttypmod), atttypmod, attlen FROM pg_attribute WHERE attrelid = 'f'::regclass AND attnum > 0 ORDER BY attnum
+----
+id integer -1 4
+r real -1 4
+d "double precision" -1 8
+ts "timestamp without time zone" -1 8
+t "time without time zone" -1 8
+b bytea -1 -1
+ts3 "timestamp(3) without time zone" 3 8
+tz0 "timestamp(0) with time zone" 0 8
+t2 "time(2) without time zone" 2 8
+
+query ?
+CREATE TABLE ck (id int PRIMARY KEY, p float8 CHECK (p >= 0 AND p <= 1), q float8 CHECK (q > 0.5))
+----
+
+query ?
+INSERT INTO ck VALUES (1, 0.5, 0.6)
+----
+
+query error (23514)
+INSERT INTO ck VALUES (2, 1.5, 0.6)
+
+query ?
+INSERT INTO ck VALUES (2, 1, 'NaN')
+----
+
+query error (42883)
+SELECT * FROM generate_series(1.5::float8, 3)
+
+query ?
+SELECT encode('\x00ff5c61'::bytea, 'escape'), encode('\x00ff5c61', 'base64'), encode('', 'base64'), encode(decode(repeat, 'hex'), 'base64') FROM (VALUES ('00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff')) t(repeat)
+----
+\000\377\\a AP9cYQ== "" "ABEiM0RVZneImaq7zN3u/wARIjNEVWZ3iJmqu8zd7v8AESIzRFVmd4iZqrvM3e7/ABEiM0RVZneI\nmaq7zN3u/w=="
+
+query ?
+SELECT decode('YWI=', 'base64'), decode('YQ==', 'base64'), decode(' Y W I j', 'base64'), decode('a\\b\001', 'escape')
+----
+\x6162 \x61 \x616223 \x615c6201
+
+query error (22023)
+SELECT decode('YWI', 'base64')
+
+query error (22023)
+SELECT decode('Y=WI', 'base64')
+
+query error (22023)
+SELECT decode('Y$WI', 'base64')
+
+query ?
+SELECT decode('YWI=YWI=', 'base64')
+----
+\x61626162
+
+query error (22023)
+SELECT decode('1', 'hex')
+
+query error (22023)
+SELECT decode('1', 'hexx')
+
+query ?
+SELECT encode('\x01', 'HEX')
+----
+01
+
+query ?
+SELECT '\x01'::bytea || 'a', 'a' || '\x01'::bytea, octet_length('äb')
+----
+\x0161 \x6101 3
+
+query error (42883)
+SELECT '\x01'::bytea || 1
+
+query ?
+SELECT '-6.647128420400007e-36'::real, '0.3'::real, '0.3'::real, '600905.0'::real, '0.3'::real, '0.3'::real, '0.3'::real, '657840.0976'::real, '-613128.764'::real, '-9.744604979191065e-23'::real, '697058.55668'::real, '0.3'::real, '2.5622264128351533e+23'::real, '9.68e+19'::real, '-985577.3314'::real, '2.183442723e+22'::real, '614628295500000.0'::real, '0.3'::real, '-837849.0798723'::real, '5.57134664e+25'::real, '2866366173300.0'::real, '740130200000000.0'::real, '-0.00036065244020994975'::real, '5428004000.0'::real, '416324.9765'::real, '230864.15'::real, '0.3'::real, '0.3'::real, '0.3'::real, '-428627.74827'::real, '0.3'::real, '550478.87045'::real, '739013.1'::real, '0.3'::real, '3.2775e+16'::real, '3.47401e+23'::real, '0.3'::real, '0.3'::real, '0.3'::real, '0.3'::real, '19061980.0'::real, '0.3'::real, '794980.0'::real, '431420010.0'::real, '0.3'::real, '-181357.538'::real, '5.8896644e+20'::real, '5.6535321e+21'::real, '0.3'::real, '-2841.0'::real
+----
+-6.6471285e-36 0.3 0.3 600905 0.3 0.3 0.3 657840.1 -613128.75 -9.744605e-23 697058.56 0.3 2.5622265e+23 9.68e+19 -985577.3 2.1834428e+22 6.146283e+14 0.3 -837849.06 5.5713465e+25 2.866366e+12 7.401302e+14 -0.00036065243 5.428004e+09 416324.97 230864.16 0.3 0.3 0.3 -428627.75 0.3 550478.9 739013.1 0.3 3.2775e+16 3.47401e+23 0.3 0.3 0.3 0.3 1.906198e+07 0.3 794980 4.3142e+08 0.3 -181357.53 5.8896644e+20 5.653532e+21 0.3 -2841
+
+query ?
+SELECT '-6.647128420400007e-36'::real::numeric, '0.3'::real::numeric, '0.3'::real::numeric, '600905.0'::real::numeric, '0.3'::real::numeric, '0.3'::real::numeric, '0.3'::real::numeric, '657840.0976'::real::numeric, '-613128.764'::real::numeric, '-9.744604979191065e-23'::real::numeric, '697058.55668'::real::numeric, '0.3'::real::numeric, '-985577.3314'::real::numeric, '614628295500000.0'::real::numeric, '0.3'::real::numeric, '-837849.0798723'::real::numeric, '2866366173300.0'::real::numeric, '740130200000000.0'::real::numeric, '-0.00036065244020994975'::real::numeric, '5428004000.0'::real::numeric, '416324.9765'::real::numeric, '230864.15'::real::numeric, '0.3'::real::numeric, '0.3'::real::numeric, '0.3'::real::numeric, '-428627.74827'::real::numeric, '0.3'::real::numeric, '550478.87045'::real::numeric, '739013.1'::real::numeric, '0.3'::real::numeric, '0.3'::real::numeric, '0.3'::real::numeric, '0.3'::real::numeric, '0.3'::real::numeric, '19061980.0'::real::numeric, '0.3'::real::numeric, '794980.0'::real::numeric, '431420010.0'::real::numeric, '0.3'::real::numeric, '-181357.538'::real::numeric, '0.3'::real::numeric, '-2841.0'::real::numeric
+----
+-0.00000000000000000000000000000000000664713 0.3 0.3 600905 0.3 0.3 0.3 657840 -613129 -0.0000000000000000000000974461 697059 0.3 -985577 614628000000000 0.3 -837849 2866370000000 740130000000000 -0.000360652 5428000000 416325 230864 0.3 0.3 0.3 -428628 0.3 550479 739013 0.3 0.3 0.3 0.3 0.3 19062000 0.3 794980 431420000 0.3 -181358 0.3 -2841
+
+query ?
+SELECT '8.502315533342496e-10'::float8, '5598687400000000.0'::float8, '-1.6229218273753122e+174'::float8, '130688.400818'::float8, '305935.0'::float8, '441000000.0'::float8, '144609.69'::float8, '1.2487981487974708e+273'::float8, '284987.841771'::float8, '3.63494478e+20'::float8, '-851238.8638'::float8, '336704.0'::float8, '2.7248474203538376e-151'::float8, '-461117.0'::float8, '375705.4751395'::float8, '6.871636206637e+18'::float8, '-577609.5'::float8, '2278004482.9155045'::float8, '-4.776119856695894e+24'::float8, '755755.74073695'::float8, '5.167990999495619e-60'::float8, '5.74900330112588e+99'::float8, '124744.024479'::float8, '-120715.3'::float8, '1.9950762030796943e-169'::float8, '6529694020000.0'::float8, '-9.497263669575881e+21'::float8, '810071.3791'::float8, '655123.0'::float8, '-92460.433'::float8, '-377661.252'::float8, '710949.316118'::float8, '-4.8511816650038025e+204'::float8, '4.57130348408e+33'::float8, '-866164.258'::float8, '2.128806649700676e+32'::float8, '6.517375755660238e-108'::float8, '5.2347596128652516e+94'::float8, '74125170163.0'::float8, '-988875.752'::float8, '8.639040577270791e+291'::float8, '201992.81698837'::float8, '1.129441523735769e+199'::float8, '-286418.87'::float8, '253401.0'::float8, '6.4034318665e+28'::float8, '-1.916919809081166e-300'::float8, '225999.0217903'::float8, '-1.8392971839766575e+26'::float8, '5640689963500.0'::float8
+----
+8.502315533342496e-10 5.5986874e+15 -1.6229218273753122e+174 130688.400818 305935 441000000 144609.69 1.2487981487974708e+273 284987.841771 3.63494478e+20 -851238.8638 336704 2.7248474203538376e-151 -461117 375705.4751395 6.871636206637e+18 -577609.5 2278004482.9155045 -4.776119856695894e+24 755755.74073695 5.167990999495619e-60 5.74900330112588e+99 124744.024479 -120715.3 1.9950762030796943e-169 6529694020000 -9.497263669575881e+21 810071.3791 655123 -92460.433 -377661.252 710949.316118 -4.8511816650038025e+204 4.57130348408e+33 -866164.258 2.128806649700676e+32 6.517375755660238e-108 5.2347596128652516e+94 74125170163 -988875.752 8.639040577270791e+291 201992.81698837 1.129441523735769e+199 -286418.87 253401 6.4034318665e+28 -1.916919809081166e-300 225999.0217903 -1.8392971839766575e+26 5640689963500
+
+query ?
+SELECT '8.502315533342496e-10'::float8::numeric, '5598687400000000.0'::float8::numeric, '130688.400818'::float8::numeric, '305935.0'::float8::numeric, '441000000.0'::float8::numeric, '144609.69'::float8::numeric, '284987.841771'::float8::numeric, '-851238.8638'::float8::numeric, '336704.0'::float8::numeric, '2.7248474203538376e-151'::float8::numeric, '-461117.0'::float8::numeric, '375705.4751395'::float8::numeric, '-577609.5'::float8::numeric, '2278004482.9155045'::float8::numeric, '755755.74073695'::float8::numeric, '5.167990999495619e-60'::float8::numeric, '5.74900330112588e+99'::float8::numeric, '124744.024479'::float8::numeric, '-120715.3'::float8::numeric, '1.9950762030796943e-169'::float8::numeric, '6529694020000.0'::float8::numeric, '810071.3791'::float8::numeric, '655123.0'::float8::numeric, '-92460.433'::float8::numeric, '-377661.252'::float8::numeric, '710949.316118'::float8::numeric, '-866164.258'::float8::numeric, '6.517375755660238e-108'::float8::numeric, '5.2347596128652516e+94'::float8::numeric, '74125170163.0'::float8::numeric, '-988875.752'::float8::numeric, '201992.81698837'::float8::numeric, '-286418.87'::float8::numeric, '253401.0'::float8::numeric, '-1.916919809081166e-300'::float8::numeric, '225999.0217903'::float8::numeric, '5640689963500.0'::float8::numeric
+----
+0.00000000085023155333425 5598687400000000 130688.400818 305935 441000000 144609.69 284987.841771 -851238.8638 336704 0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000272484742035384 -461117 375705.4751395 -577609.5 2278004482.9155 755755.74073695 0.00000000000000000000000000000000000000000000000000000000000516799099949562 5749003301125880000000000000000000000000000000000000000000000000000000000000000000000000000000000000 124744.024479 -120715.3 0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000199507620307969 6529694020000 810071.3791 655123 -92460.433 -377661.252 710949.316118 -866164.258 0.00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000651737575566024 52347596128652500000000000000000000000000000000000000000000000000000000000000000000000000000000 74125170163 -988875.752 201992.81698837 -286418.87 253401 -0.00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000191691980908117 225999.0217903 5640689963500
+
+# A half is rounded away from the year 2000.
+query ?
+SELECT '1985-01-01 00:00:00.5'::timestamp(0), '1999-12-31 23:59:59.95'::timestamptz(1), '2000-01-01 00:00:00.05'::timestamp(1), '1969-12-31 23:59:59.5'::timestamp(0), '1985-06-01 00:00:00.25+00'::timestamptz(1), '2026-01-01 00:00:00.5'::timestamp(0)
+----
+"1985-01-01 00:00:00" 1999-12-31 23:59:59.9+00 "2000-01-01 00:00:00.1" "1969-12-31 23:59:59" 1985-06-01 00:00:00.2+00 "2026-01-01 00:00:01"
+
+query ?
+SELECT sum(x), avg(x), sum(x::real), avg(x::real) FROM (VALUES ('-0'::float8), ('-0')) t(x)
+----
+-0 0 -0 0
+
+query ?
+SELECT sum(x) OVER (ORDER BY n ROWS 1 PRECEDING), avg(x) OVER (ORDER BY n ROWS 1 PRECEDING) FROM (VALUES (1, '-0'::float8), (2, '-0'), (3, '-0'), (4, 1)) t(n, x)
+----
+-0 0
+-0 0
+-0 0
+1 0.5
+
+query ?
+SELECT '2026-12-30 24:00'::time, '2026-12-30 24:00+05'::time, '2026-12-30 23:59:59.9999999'::time, '2026-12-30 10:00Z'::time, '24:00'::time
+----
+24:00:00 24:00:00 24:00:00 10:00:00 24:00:00
+
+query error (22008)
+SELECT '2026-02-30 10:00'::time
+
+# Exact numbers are compared as such, even if there is a floating point number too.
+query ?
+SELECT CASE 9007199254740992::numeric WHEN 9007199254740993::numeric THEN 1 WHEN 0::double precision THEN 2 ELSE 3 END, 9007199254740993::numeric BETWEEN 9007199254740994 AND 1e300::float8, 9007199254740993 NOT BETWEEN 0::real AND 9007199254740992, CASE 1 WHEN 2 THEN 'a' WHEN 1::real THEN 'b' END, CASE null::int WHEN 2 THEN 'a' WHEN 1::real THEN 'b' END, null::int BETWEEN 1 AND 2.5::real
+----
+3 f t b NULL NULL
+
+query ?
+CREATE TABLE u1 (x real, k int PRIMARY KEY)
+----
+
+query ?
+CREATE TABLE u2 (x int, l int PRIMARY KEY)
+----
+
+query ?
+INSERT INTO u1 VALUES (16777216, 1), (3, 2)
+----
+
+query ?
+INSERT INTO u2 VALUES (16777217, 1), (3, 2)
+----
+
+query ?
+SELECT * FROM u1 JOIN u2 USING (x)
+----
+3 2 2
+
+query ?
+SELECT * FROM u1 FULL JOIN u2 USING (x) ORDER BY 1, 2, 3
+----
+3 2 2
+1.6777216e+07 1 NULL
+1.6777216e+07 NULL 1

@@ -124,7 +124,7 @@ impl Numbers {
     fn of(table: &Table, index: usize) -> Option<Self> {
         let column = table.columns.get(index)?;
         // No UPDATE that gets here can change a key.
-        if !column.ty.is_number() || table.key.contains(&index) {
+        if !column.ty.is_exact() || table.key.contains(&index) {
             return None;
         }
         let (scale, digits) = match column.limit {
@@ -374,9 +374,7 @@ impl Sums<'_> {
                     offset: BigDecimal::zero(),
                 });
             }
-            Expr::Cast(e, from, to) if from.is_integer() && to.is_number() => {
-                (self.linear(e)?, *to)
-            }
+            Expr::Cast(e, from, to) if from.is_integer() && to.is_exact() => (self.linear(e)?, *to),
             Expr::Arith(op @ (ArithOp::Add | ArithOp::Subtract), a, b, ty) => {
                 let (n, is_right) = if let Some(n) = self.constant(b) {
                     (n, true)

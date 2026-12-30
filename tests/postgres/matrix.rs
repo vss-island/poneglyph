@@ -73,6 +73,52 @@ const DATE: &[&str] = &[
     "10000-01-01",
 ];
 
+const REAL: &[&str] = &[
+    "-Infinity",
+    "-3.4028235e38",
+    "-1.5",
+    "-1e-45",
+    "-0",
+    "0",
+    "0.1",
+    "1",
+    "16777216",
+    "3.4028235e38",
+    "Infinity",
+    "NaN",
+];
+const DOUBLE: &[&str] = &[
+    "-Infinity",
+    "-1.7976931348623157e308",
+    "-1.5",
+    "-5e-324",
+    "-0",
+    "0",
+    "0.1",
+    "1",
+    "9007199254740992",
+    "1.7976931348623157e308",
+    "Infinity",
+    "NaN",
+];
+const TIMESTAMP: &[&str] = &[
+    "0001-01-01 00:00:00",
+    "1969-12-31 23:59:59.999999",
+    "1970-01-01 00:00:00",
+    "2000-02-29 12:00:00.5",
+    "9999-12-31 23:59:59.999999",
+];
+const TIME: &[&str] = &[
+    "00:00:00",
+    "00:00:00.000001",
+    "12:30:00.5",
+    "23:59:59.999999",
+    "24:00:00",
+];
+const BYTEA: &[&str] = &[
+    "\\x", "\\x00", "\\x0000", "\\x00ff", "\\x01", "\\x61", "\\xff",
+];
+
 const TYPES: &[(&str, &[&str])] = &[
     ("boolean", &["false", "true"]),
     ("smallint", INT2),
@@ -83,10 +129,22 @@ const TYPES: &[(&str, &[&str])] = &[
     ("uuid", UUID),
     ("timestamptz", TIMESTAMPTZ),
     ("date", DATE),
+    ("real", REAL),
+    ("double precision", DOUBLE),
+    ("timestamp", TIMESTAMP),
+    ("time", TIME),
+    ("bytea", BYTEA),
 ];
 
 fn numbers() -> impl Iterator<Item = &'static (&'static str, &'static [&'static str])> {
-    let names = ["smallint", "integer", "bigint", "numeric"];
+    let names = [
+        "smallint",
+        "integer",
+        "bigint",
+        "numeric",
+        "real",
+        "double precision",
+    ];
     TYPES.iter().filter(move |(name, _)| names.contains(name))
 }
 
@@ -431,6 +489,10 @@ fn casts() -> Group {
     for (from, values) in TYPES {
         for (to, _) in TYPES {
             for value in all(from, values) {
+                // Poneglyph has no such numerics.
+                if *to == "numeric" && (value.contains("NaN") || value.contains("Infinity")) {
+                    continue;
+                }
                 statements.push(format!("SELECT CAST({value} AS {to})"));
             }
         }
@@ -605,8 +667,11 @@ fn aggregates() -> Group {
             "CREATE TABLE {table} (k integer PRIMARY KEY, g integer, v {ty})"
         ));
         // Four groups: every value, one value several times, only nulls, and nulls with a value.
+        // Which one of 0 and -0 stands for both is not defined.
+        let is_one = |value: &&str| !numbers().any(|(name, _)| name == ty) || **value != *"-0";
+        let values: Vec<_> = values.iter().copied().filter(is_one).collect();
         let mut rows: Vec<String> = (0..)
-            .zip(all(ty, values))
+            .zip(all(ty, &values))
             .map(|(k, v)| format!("({k}, 1, {v})"))
             .collect();
         let one = cast(values[1], ty);
@@ -617,13 +682,14 @@ fn aggregates() -> Group {
         statements.push(format!("INSERT INTO {table} VALUES {}", rows.join(", ")));
 
         let mut calls = vec!["count(*)", "count(v)"];
-        // Postgres 16 has no min and max of these two.
-        if !["boolean", "uuid"].contains(ty) {
+        // Postgres 16 has no min and max of these.
+        if !["boolean", "uuid", "bytea"].contains(ty) {
             calls.extend(["min(v)", "max(v)"]);
         }
         if number {
             calls.extend(["sum(v)", "avg(v)"]);
-        } else if index % 2 == 0 {
+        // Postgres makes an interval of the sum of times.
+        } else if index % 2 == 0 && *ty != "time" {
             statements.push(format!("SELECT sum(v) FROM {table}"));
         }
         let calls = calls.join(", ");
@@ -706,7 +772,7 @@ fn sorting() -> Group {
             "SELECT a FROM s GROUP BY a ORDER BY count(*){a}, a"
         ));
         for (ty, values) in TYPES {
-            let table = format!("sort_{ty}");
+            let table = format!("sort_{}", ty.replace(' ', "_"));
             if a.is_empty() {
                 statements.push(format!(
                     "CREATE TABLE {table} (k integer PRIMARY KEY, v {ty})"

@@ -298,9 +298,11 @@ fn plan_join(
         binder.scope = Scope::new(vec![both]);
         let sides = vec![binder.bind(&left)?, binder.bind(&right)?];
         let types = [sides[0].ty, sides[1].ty];
-        let (sides, ty) = binder.unify(sides, "JOIN/USING")?;
-        let [a, b] = <[Expr; 2]>::try_from(sides).expect("two went in");
-        let same = Expr::Compare(CompareOp::Equal, Box::new(a), Box::new(b));
+        let ty = Binder::common_type(types, "JOIN/USING")?;
+        // Not always as that type: a `real` and an `integer` are compared as `double precision`.
+        let [a, b] = <[_; 2]>::try_from(sides).expect("two went in");
+        let (a, b) = binder.pair("=", a, b)?;
+        let same = Expr::Compare(CompareOp::Equal, a, b);
         on = Some(match on {
             None => same,
             Some(on) => Expr::And(Box::new(on), Box::new(same)),
@@ -348,6 +350,9 @@ fn cast_to(e: Ast, ty: Type) -> Ast {
             Type::Int8 => ast::DataType::BigInt(None),
             Type::Numeric => ast::DataType::Numeric(ast::ExactNumberInfo::None),
             Type::Timestamptz => ast::DataType::Timestamp(None, ast::TimezoneInfo::Tz),
+            Type::Timestamp => ast::DataType::Timestamp(None, ast::TimezoneInfo::None),
+            Type::Real => ast::DataType::Real,
+            Type::Double => ast::DataType::DoublePrecision,
             Type::Oid => ast::DataType::Custom(vec![Ident::new("oid")].into(), Vec::new()),
             ty => unreachable!("nothing is converted to {ty}"),
         },

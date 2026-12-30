@@ -3,9 +3,11 @@
 use super::*;
 use crate::sim::Rng;
 
-const COLUMNS: [&str; 10] = ["id", "s", "i", "b", "n", "p", "v", "t", "d", "o"];
+const COLUMNS: [&str; 15] = [
+    "id", "s", "i", "b", "n", "p", "v", "t", "d", "o", "r", "f", "ts", "tm", "y",
+];
 /// What each column but the first can be set to in most cases, besides sums.
-const LITERALS: [&str; 34] = [
+const LITERALS: [&str; 41] = [
     "1",
     "2",
     "3",
@@ -37,6 +39,13 @@ const LITERALS: [&str; 34] = [
     "'toolong'",
     "'2024-02-29'",
     "'2024-13-01'",
+    "'2024-02-29 12:34:56.789'",
+    "'12:34:56.789'",
+    "'\\x00ff'",
+    "'-0'",
+    "'NaN'",
+    "'1e400'",
+    "16777217",
     "'t'",
     "true",
     "NULL",
@@ -83,11 +92,24 @@ impl Generator {
                 self.literal()
             ),
             8 => {
-                let types = ["int", "bigint", "text", "numeric", "date", "varchar(3)"];
+                let types = [
+                    "int",
+                    "bigint",
+                    "text",
+                    "numeric",
+                    "date",
+                    "varchar(3)",
+                    "real",
+                    "float8",
+                    "timestamp(0)",
+                ];
                 format!("CAST({a} AS {})", self.pick(&types))
             }
             9 => {
-                let types = ["int", "bigint", "text", "numeric", "date", "uuid"];
+                let types = [
+                    "int", "bigint", "text", "numeric", "date", "uuid", "real", "float8", "time",
+                    "bytea",
+                ];
                 format!("{}::{}", self.literal(), self.pick(&types))
             }
             _ => format!("- {a}"),
@@ -133,8 +155,22 @@ impl Generator {
             (_, 0) => self.expression(2),
             ("o", _) => self.pick(&["1", "2", "9", "NULL"]).into(),
             ("d", 1..4) => self.pick(&["'2024-01-01'", "d + 1"]).into(),
-            ("s" | "i" | "b" | "n" | "p", 1..3) => format!("{column} + {}", self.below(4)),
-            ("s" | "i" | "b" | "n" | "p", 3) => format!("{column} - {}", self.below(60)),
+            ("ts", 1..4) => self
+                .pick(&[
+                    "'2024-01-01 10:00:00.5'",
+                    "d",
+                    "'2024-12-31 23:59:59.96'",
+                    "d + tm",
+                ])
+                .into(),
+            ("tm", 1..4) => self.pick(&["'10:00:00.125'", "ts::time"]).into(),
+            ("y", 1..4) => self.pick(&["'\\x01'", "y || '\\xff'"]).into(),
+            ("s" | "i" | "b" | "n" | "p" | "r" | "f", 1..3) => {
+                format!("{column} + {}", self.below(4))
+            }
+            ("s" | "i" | "b" | "n" | "p" | "r" | "f", 3) => {
+                format!("{column} - {}", self.below(60))
+            }
             _ => self.literal().into(),
         };
         format!("{column} = {value}")
@@ -190,7 +226,8 @@ fn quick_ways_do_the_same_as_the_slow_one() {
         for (table, limit) in [("a", "REFERENCES r"), ("c", "UNIQUE")] {
             client.ok(&format!(
                 "CREATE TABLE {table} (id int PRIMARY KEY, s smallint, i int CHECK (i > -100), b bigint, n numeric, \
-                 p numeric(8, 2), v varchar(5), t text, d date, o int {limit})"
+                 p numeric(8, 2), v varchar(5), t text, d date, o int {limit}, \
+                 r real, f double precision, ts timestamp(1), tm time, y bytea)"
             ));
         }
         client.ok("CREATE INDEX ON a (i)");

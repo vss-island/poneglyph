@@ -19,6 +19,16 @@ class Migration(migrations.Migration):
             fields=[("word", models.SlugField(primary_key=True, serialize=False))],
         ),
         migrations.CreateModel(
+            name="Reading",
+            fields=[
+                ("id", models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name="ID")),
+                ("weight", models.FloatField(default=0.5)),
+                ("at", models.TimeField(db_index=True)),
+                ("made", models.DateTimeField(auto_now=True)),
+                ("photo", models.BinaryField(null=True)),
+            ],
+        ),
+        migrations.CreateModel(
             name="Book",
             fields=[
                 ("id", models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name="ID")),
