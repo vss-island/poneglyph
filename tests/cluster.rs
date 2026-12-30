@@ -417,13 +417,43 @@ fn insert(payment: &Payment) -> String {
     )
 }
 
+/// When a test with broken nodes ends: after some time, but not before enough has happened. How much gets done depends on
+/// luck and on the machine.
+struct End {
+    soonest: Instant,
+    latest: Instant,
+    audits: AtomicUsize,
+    backups: AtomicUsize,
+}
+
+impl End {
+    fn after(time: Duration) -> Self {
+        let start = Instant::now();
+        Self {
+            soonest: start + time,
+            latest: start + 4 * time,
+            audits: AtomicUsize::new(0),
+            backups: AtomicUsize::new(0),
+        }
+    }
+
+    fn has_enough(&self) -> bool {
+        self.audits.load(Ordering::Relaxed) > 10 && self.backups.load(Ordering::Relaxed) > 1
+    }
+
+    fn is_there(&self) -> bool {
+        let now = Instant::now();
+        now >= self.latest || now >= self.soonest && self.has_enough()
+    }
+}
+
 /// Makes payments through any node until the time is over. Each one is sent again until a node has
 /// confirmed it.
-async fn pay(servers: Arc<Servers>, accounts: Vec<Uuid>, seed: u64, end: Instant) -> Vec<Payment> {
+async fn pay(servers: Arc<Servers>, accounts: Vec<Uuid>, seed: u64, end: Arc<End>) -> Vec<Payment> {
     let mut random = Random(seed);
     let mut done = Vec::new();
     let mut client = None;
-    while Instant::now() < end {
+    while !end.is_there() {
         let first = random.below(accounts.len());
         let path = [0, 1, 2].map(|i| accounts[(first + i * (1 + seed as usize % 2)) % 6]);
         let transfers = path.windows(2).map(|pair| {
@@ -497,10 +527,10 @@ async fn connect_anywhere(servers: &Servers, random: &mut Random) -> Option<Clie
 
 /// Whatever happens, no query sees a payment that is only partly there. Returns how many got an
 /// answer.
-async fn audit(servers: Arc<Servers>, seed: u64, end: Instant) -> usize {
+async fn audit(servers: Arc<Servers>, seed: u64, end: Arc<End>) {
     let mut random = Random(seed);
     let (mut answers, mut last) = (0, 0);
-    while Instant::now() < end {
+    while !end.is_there() {
         let Some(client) = connect_anywhere(&servers, &mut random).await else {
             continue;
         };
@@ -527,6 +557,7 @@ async fn audit(servers: Arc<Servers>, seed: u64, end: Instant) -> usize {
             // Without any payment there is no sum.
             assert!(["0", "null"].contains(&&*balance), "{balance}");
             answers += 1;
+            end.audits.fetch_add(1, Ordering::Relaxed);
         }
         if let Ok(count) = count {
             let count: u64 = count.parse().unwrap();
@@ -534,7 +565,6 @@ async fn audit(servers: Arc<Servers>, seed: u64, end: Instant) -> usize {
             last = count;
         }
     }
-    answers
 }
 
 /// Ends the server even if the test fails.
@@ -549,11 +579,10 @@ impl Drop for Running {
 
 /// Makes backups through any node, always in the same folder, and restores each one on one machine.
 /// Returns how many there were.
-async fn back_up(servers: Arc<Servers>, end: Instant) -> usize {
+async fn back_up(servers: Arc<Servers>, end: Arc<End>) {
     let mut random = Random(5);
     let folder = servers.dir.path().join("backup");
-    let mut backups = 0;
-    while Instant::now() < end {
+    while !end.is_there() {
         sleep(Duration::from_millis(random.below(500) as u64)).await;
         let Some(client) = connect_anywhere(&servers, &mut random).await else {
             continue;
@@ -601,9 +630,8 @@ async fn back_up(servers: Arc<Servers>, end: Instant) -> usize {
         let purses = text(&client, "SELECT sum(n), count(*) FROM purses").await;
         assert_eq!(purses.unwrap(), "600|6");
         drop(process);
-        backups += 1;
+        end.backups.fetch_add(1, Ordering::Relaxed);
     }
-    backups
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -639,21 +667,21 @@ async fn make_trouble(count: usize, copies: u16, with_moves: bool) {
     client.batch_execute(sql).await.unwrap();
 
     let scale = std::env::var("PONEGLYPH_TEST_SCALE").map_or(1, |s| s.parse().unwrap());
-    let end = Instant::now() + Duration::from_secs(25) * scale;
+    let end = Arc::new(End::after(Duration::from_secs(25) * scale));
     let workers: Vec<_> = (0..6)
-        .map(|n| tokio::spawn(pay(servers.clone(), accounts.clone(), n, end)))
+        .map(|n| tokio::spawn(pay(servers.clone(), accounts.clone(), n, end.clone())))
         .collect();
     // An audit needs all shards, so one client alone sometimes gets only a few answers.
-    let auditors = [98, 99].map(|seed| tokio::spawn(audit(servers.clone(), seed, end)));
+    let auditors = [98, 99].map(|seed| tokio::spawn(audit(servers.clone(), seed, end.clone())));
 
-    let backups = tokio::spawn(back_up(servers.clone(), end));
+    let backups = tokio::spawn(back_up(servers.clone(), end.clone()));
 
     let mover = tokio::spawn({
-        let servers = servers.clone();
+        let (servers, end) = (servers.clone(), end.clone());
         async move {
             let mut random = Random(7);
             let mut moved = 0;
-            while with_moves && Instant::now() < end {
+            while with_moves && !end.is_there() {
                 let shard = random.below(SHARDS.into()) as u16;
                 let (from, to) = (random.below(count), random.below(count));
                 let result = match copies > 1 && random.below(3) > 0 {
@@ -672,7 +700,7 @@ async fn make_trouble(count: usize, copies: u16, with_moves: bool) {
 
     let mut random = Random(Uuid::now_v7().as_u128() as u64);
     let (mut trouble, mut damaged) = (0, 0);
-    while Instant::now() < end {
+    while !end.is_there() {
         // Node 1 also gets damaged, always the same one, because the others must have everything.
         let is_first = copies > 1 && trouble % 4 == 0 && random.below(2) == 0;
         let node = if is_first { 0 } else { random.below(count) };
@@ -723,19 +751,20 @@ async fn make_trouble(count: usize, copies: u16, with_moves: bool) {
     for worker in workers {
         payments.extend(worker.await.unwrap());
     }
-    let mut audits = 0;
     for auditor in auditors {
-        audits += auditor.await.unwrap();
+        auditor.await.unwrap();
     }
     let moved = mover.await.unwrap();
-    let backups = backups.await.unwrap();
+    backups.await.unwrap();
     assert!(!with_moves || moved > 10, "only {moved} moves worked");
     println!(
-        "{} payments, {audits} audits, {backups} backups, {moved} moves, {trouble} times trouble, \
+        "{} payments, {:?} audits, {:?} backups, {moved} moves, {trouble} times trouble, \
          {damaged} logs damaged",
-        payments.len()
+        payments.len(),
+        end.audits,
+        end.backups
     );
-    assert!(payments.len() > 50 && audits > 10 && backups > 1);
+    assert!(payments.len() > 50 && end.has_enough());
 
     let mut balances: HashMap<_, _> = accounts.iter().map(|id| (*id, 0)).collect();
     let mut transfers = Vec::new();
