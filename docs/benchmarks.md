@@ -142,8 +142,9 @@ One thread that commits for all could be a limit on a machine with many CPUs. Th
 
 ### Cheaper rows, and a program optimized as a whole
 
-Noting a changed row now takes fewer copies and faster hash tables. And a release is compiled as a whole, together with its
-libraries (`lto = "fat"` in `Cargo.toml`), which takes about twice as long to compile. Before and after ran by turns:
+Noting a changed row now takes fewer copies, and its hash tables reserve their space at once. And a release is compiled as a
+whole, together with its libraries (`lto = "fat"` in `Cargo.toml`), which takes about twice as long to compile. Before and
+after ran by turns:
 
 | | Clients | Before | After | Postgres |
 | --- | ---: | ---: | ---: | ---: |
@@ -157,6 +158,9 @@ libraries (`lto = "fat"` in `Cargo.toml`), which takes about twice as long to co
 | `COPY` of 100,000 rows | 1 | 242 ms | 195 ms | 86 ms |
 
 Searches by the primary key became 7% to 14% faster, and those by an index stayed the same with 4 clients and lost 5% with 32.
+
+These numbers were taken with a faster hash function for the keys of rows. It was given up again, because a client that finds
+out its secrets could choose keys that collide and stall a shard. That costs up to 3% of the batches and of `COPY`.
 
 ### Totals that may not be there yet
 
