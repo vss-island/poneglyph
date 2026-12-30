@@ -364,7 +364,7 @@ impl QueryParser for Connection {
         };
         let prepared = run(sql.len(), prepare).await?;
         Ok(Some(Statement {
-            prepared: Arc::new(prepared.map_err(user_error)?),
+            prepared: prepared.map_err(user_error)?,
             len: sql.len(),
         }))
     }

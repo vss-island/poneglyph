@@ -1111,13 +1111,7 @@ impl<'a> Binder<'a> {
             ast::Value::Null => null(),
             ast::Value::Boolean(b) => Typed::new(Expr::Const(Value::Bool(*b)), Type::Bool),
             ast::Value::Number(text, false) => {
-                let integer = [Type::Int4, Type::Int8]
-                    .into_iter()
-                    .find_map(|ty| Some((Value::parse(text, ty).ok()?, ty)));
-                let (value, ty) = match integer {
-                    Some(found) => found,
-                    None => (Value::parse(text, Type::Numeric)?, Type::Numeric),
-                };
+                let (value, ty) = Value::of_number(text)?;
                 Typed::new(Expr::Const(value), ty)
             }
             ast::Value::SingleQuotedString(text) | ast::Value::EscapedStringLiteral(text) => {

@@ -14,7 +14,9 @@ use sqlparser::ast::Statement;
 use tokio::task::block_in_place;
 
 use super::addition::load_row;
-use super::catalog::{Catalog, Edition, NewIndex, Pending, Reference, Relation, Table, encode_row};
+use super::catalog::{
+    Catalog, Column, Edition, Limit, NewIndex, Pending, Reference, Relation, Table, encode_row,
+};
 use super::change::{self, Found, MAX_WORK, OwnRow, OwnRows, Step, Version};
 use super::error::{SqlError, code};
 use super::expr::Expr;
@@ -28,6 +30,7 @@ use super::plan::{
 use super::select::subquery::Answers;
 use super::sequence::{NewSequence, Numbers};
 use super::system::{CatalogFunction, Known};
+use super::templates::{Search, StatementSearch, can_repeat};
 use super::value::{Type, Value};
 use super::{Database, ledger_error, read_error, select};
 use crate::actor::now;
@@ -45,9 +48,19 @@ const MAX_RETRY: Duration = Duration::from_secs(10);
 /// How often to look at the old rows for a new constraint while others keep altering the table.
 const MAX_CHECKS: usize = 10;
 
+/// How many rows a transaction can change without having read them, and how many if they can be long.
+const MAX_UNREAD: usize = 1_000;
+const MAX_UNREAD_LONG: usize = 16;
+/// The most characters of a value that isn't long.
+const MAX_SHORT: u32 = 1_000;
+
 pub(crate) struct Session {
     db: Arc<Database>,
     transaction: Option<Open>,
+    /// Whether the statement can run again if a guess of [`Open::change_unread`] was wrong.
+    can_guess: bool,
+    /// Whether it has done so since.
+    has_guessed: bool,
     numbers: Arc<Numbers>,
 }
 
@@ -69,6 +82,10 @@ struct Open {
     sources: Vec<Source>,
     /// The tables that it can't read any more, because the result of its writes isn't known yet.
     written: HashSet<TableNumber>,
+    /// The rows that it changes without having read them, with the place of their write.
+    unread: HashMap<RowKey, usize>,
+    /// The tables of these. They are among `written` too, but no other statement has put them there.
+    unread_tables: HashSet<TableNumber>,
     /// Its rows in all tables.
     own: OwnRows,
     /// The rows that must be the same at the commit, because of `SELECT … FOR UPDATE`. It can have changed
@@ -163,6 +180,13 @@ pub(crate) enum Status {
     Failed,
 }
 
+/// A statement of a script.
+enum Part<'a> {
+    Parsed(Arc<Statement>),
+    /// With the values of its parameters.
+    Planned(&'a Prepared, &'a [Value]),
+}
+
 /// A statement that is ready to run with parameters.
 #[derive(Debug)]
 pub(crate) struct Prepared {
@@ -195,6 +219,15 @@ pub(crate) enum Outcome {
 }
 
 impl Prepared {
+    pub fn plan(&self) -> Option<&Plan> {
+        self.plan.as_ref()
+    }
+
+    /// Whether the plan was made for these tables.
+    pub fn is_for(&self, catalog: &Catalog) -> bool {
+        self.edition == Some(catalog.edition)
+    }
+
     fn without_params(plan: Plan) -> Self {
         Self {
             plan: Some(plan),
@@ -277,6 +310,8 @@ impl Open {
             writes: Transaction::new(),
             sources: Vec::new(),
             written: HashSet::new(),
+            unread: HashMap::new(),
+            unread_tables: HashSet::new(),
             own: OwnRows::with(numbers),
             fixed: BTreeMap::new(),
             expects_free: HashMap::new(),
@@ -297,6 +332,8 @@ impl Open {
             writes: self.writes.clone(),
             sources: self.sources.clone(),
             written: self.written.clone(),
+            unread: self.unread.clone(),
+            unread_tables: self.unread_tables.clone(),
             own: self.own.clone(),
             fixed: self.fixed.clone(),
             expects_free: self.expects_free.clone(),
@@ -375,6 +412,8 @@ impl Session {
             numbers: Arc::new(Numbers::new(db.clone())),
             db,
             transaction: None,
+            can_guess: false,
+            has_guessed: false,
         }
     }
 
@@ -428,19 +467,93 @@ impl Session {
             outcomes.push(self.run(&Prepared::without_params(plan?), &[]).await?);
             return Ok(());
         }
+        let catalog = self.catalog();
+        let mut unknown = None;
+        // After an error, most statements are refused before anybody looks at them.
+        if self.status() != Status::Failed && catalog.edition.is_shared() {
+            match self.db.templates.find(sql, &catalog) {
+                Search::Found(script, values) => {
+                    let mut params = &values[..];
+                    let statements = script.statements.iter().map(|prepared| {
+                        let (own, rest) = params.split_at(prepared.params.len());
+                        params = rest;
+                        Part::Planned(prepared, own)
+                    });
+                    let statements: Vec<_> = statements.collect();
+                    return self.run_all(&statements, script.can_repeat, outcomes).await;
+                }
+                Search::Again(split) => unknown = Some(split),
+                Search::New | Search::Unusual => {}
+            }
+        }
         let statements = plan::parse(sql)?;
-        let several = statements.len() > 1;
+        if let Some(split) = unknown {
+            let prepare =
+                |statement, types: &[_]| self.prepare_parsed(Some(&statement), types).ok();
+            self.db.templates.learn(split, &catalog, prepare);
+        }
+        let can_repeat = can_repeat(&statements);
+        let statements = statements.into_iter().map(|s| Part::Parsed(Arc::new(s)));
+        let statements: Vec<_> = statements.collect();
+        self.run_all(&statements, can_repeat, outcomes).await
+    }
+
+    /// Runs the statements of a script. `can_repeat` is as in [`Script`](super::templates::Script).
+    async fn run_all(
+        &mut self,
+        statements: &[Part<'_>],
+        can_repeat: bool,
+        outcomes: &mut Vec<Outcome>,
+    ) -> Result<(), SqlError> {
+        // The client gets all results together after the commit, so what they say only has to be right then.
+        self.can_guess = can_repeat && statements.len() > 1 && self.transaction.is_none();
+        self.has_guessed = false;
+        let last_numbers = self.can_guess.then(|| self.numbers.last());
+        let result = self.run_each(statements, outcomes).await;
+        self.can_guess = false;
+        match result {
+            Err(e) if self.has_guessed && may_be_wrong_guess(&e) => {
+                self.transaction = None;
+                outcomes.clear();
+                if let Some(last_numbers) = last_numbers {
+                    self.numbers.set_last(last_numbers);
+                }
+                self.run_each(statements, outcomes).await
+            }
+            result => result,
+        }
+    }
+
+    async fn run_each(
+        &mut self,
+        statements: &[Part<'_>],
+        outcomes: &mut Vec<Outcome>,
+    ) -> Result<(), SqlError> {
         for statement in statements {
-            let statement = Arc::new(statement);
-            if several && self.transaction.is_none() {
+            if statements.len() > 1 && self.transaction.is_none() {
                 self.transaction = Some(Open::new(true, &self.numbers));
             }
-            let prepared = self.prepare_parsed(Some(&statement), &[])?;
-            if !prepared.params.is_empty() {
-                let message = "there is no parameter $1";
-                return Err(SqlError::new(code::NO_PARAMETER, message));
-            }
-            outcomes.push(self.run(&prepared, &[]).await?);
+            let outcome = match statement {
+                Part::Planned(prepared, params) => {
+                    if prepared.is_for(&self.catalog()) {
+                        self.run(prepared, params).await?
+                    } else {
+                        // The client hasn't prepared it, so its result can have other columns now.
+                        let types: Vec<_> = prepared.params.iter().copied().map(Some).collect();
+                        let newer = self.prepare_parsed(prepared.statement.as_ref(), &types)?;
+                        self.run(&newer, params).await?
+                    }
+                }
+                Part::Parsed(statement) => {
+                    let prepared = self.prepare_parsed(Some(statement), &[])?;
+                    if !prepared.params.is_empty() {
+                        let message = "there is no parameter $1";
+                        return Err(SqlError::new(code::NO_PARAMETER, message));
+                    }
+                    self.run(&prepared, &[]).await?
+                }
+            };
+            outcomes.push(outcome);
         }
         if self.transaction.as_ref().is_some_and(|t| t.implicit) {
             self.commit().await?;
@@ -449,9 +562,22 @@ impl Session {
     }
 
     /// Prepares one statement. `types` are the parameter types that the client knows.
-    pub fn prepare(&mut self, sql: &str, types: &[Option<Type>]) -> Result<Prepared, SqlError> {
+    pub fn prepare(
+        &mut self,
+        sql: &str,
+        types: &[Option<Type>],
+    ) -> Result<Arc<Prepared>, SqlError> {
         if let Some(plan) = plan::backup(sql) {
-            return self.guard(plan.map(Prepared::without_params));
+            return self.guard(plan.map(|plan| Arc::new(Prepared::without_params(plan))));
+        }
+        let catalog = self.catalog();
+        let mut unknown = None;
+        if self.status() != Status::Failed && catalog.edition.is_shared() {
+            match self.db.templates.statement(sql, types, &catalog) {
+                StatementSearch::Found(prepared) => return Ok(prepared),
+                StatementSearch::Again(key) => unknown = Some(key),
+                StatementSearch::New => {}
+            }
         }
         let prepared = plan::parse(sql).and_then(|statements| {
             if statements.len() > 1 {
@@ -461,7 +587,11 @@ impl Session {
             let statement = statements.into_iter().next().map(Arc::new);
             self.prepare_parsed(statement.as_ref(), types)
         });
-        self.guard(prepared)
+        let prepared = Arc::new(self.guard(prepared)?);
+        if let Some(key) = unknown {
+            self.db.templates.learn_statement(key, &prepared);
+        }
+        Ok(prepared)
     }
 
     fn prepare_parsed(
@@ -1305,6 +1435,9 @@ impl Session {
                 changed.push((None, values.clone()));
             }
             let source = Source::Row(insert.table.clone(), values.into());
+            if open.unread.contains_key(&key) {
+                return Err(row_changed(&source.describe()));
+            }
             let own = open.own.get(&key);
             let is_there = match own {
                 Some(own) => own.value.is_some(),
@@ -1319,6 +1452,7 @@ impl Session {
                 continue;
             }
             open.written.insert(insert.table.number);
+            open.unread_tables.remove(&insert.table.number);
             open.writes
                 .writes
                 .push(Write::InsertRow { key, value: stored });
@@ -1405,10 +1539,38 @@ impl Session {
 
     async fn change(&mut self, change: &Change, params: &[Value]) -> Result<Outcome, SqlError> {
         self.check_writable(change.command())?;
-        self.check_all_readable(&change.rows)?;
+        let number = change.table.number;
+        // Another one without a look can follow, because the shards make both in their order.
+        let open = self.transaction.as_ref();
+        let is_unread = open.is_some_and(|open| open.unread_tables.contains(&number));
+        if !(self.can_guess && is_unread) {
+            self.check_all_readable(&change.rows)?;
+        }
         let now = self.now();
         let alone = self.transaction.is_none();
         let started = Instant::now();
+        if alone || self.can_guess {
+            let open = self
+                .transaction
+                .get_or_insert_with(|| Open::new(true, &self.numbers));
+            if let Some(count) = open.change_unread(change, params, &now) {
+                self.has_guessed = true;
+                let result = match alone {
+                    true => self.commit().await.map(|_| ()),
+                    false => Ok(()),
+                };
+                match result {
+                    Err(e) if may_be_wrong_guess(&e) => {}
+                    result => {
+                        let tag = change.command();
+                        return result.map(|()| Outcome::Changed { tag, count });
+                    }
+                }
+            }
+        }
+        if is_unread {
+            self.check_all_readable(&change.rows)?;
+        }
         loop {
             // Like Postgres, a statement by itself then changes the rows that are there now.
             match self.try_change(change, params, &now, alone).await {
@@ -1480,7 +1642,9 @@ impl Session {
         let Some(mut open) = self.transaction.take() else {
             return Ok(nothing);
         };
-        block_in_place(|| open.check_deferred(&self.db))?;
+        if open.deferred.has_deleted() {
+            block_in_place(|| open.check_deferred(&self.db))?;
+        }
         open.keep_fixed_rows()?;
         open.finish_new_tables(&self.db);
         open.keep_unique_values(&self.db)?;
@@ -2262,6 +2426,74 @@ impl Open {
         last.map_or(StepNumber::new(0), |(number, _)| number.next())
     }
 
+    /// Lets the shards make an UPDATE that names the complete keys of its rows, without looking at these first. Returns
+    /// how many rows there are if the guess is right that all of them are there and meet the condition. If it isn't, the
+    /// commit fails, and the statement has to run again without this.
+    ///
+    /// `None` if it has to look anyway. Then nothing has changed.
+    fn change_unread(&mut self, change: &Change, params: &[Value], now: &Value) -> Option<usize> {
+        let table = &change.table;
+        let select = &change.rows;
+        // The entries of a UNIQUE constraint need the old values, and savepoints need checks at once.
+        if change.set.is_none()
+            || change.returning.is_some()
+            || !(select.subqueries.is_empty() && select.with.is_empty())
+            || table.is_new
+            || table.uniques().next().is_some()
+            || self.own.has_altered(table)
+            || self.has_savepoints()
+        {
+            return None;
+        }
+        // Nobody knows how much work long values are for the shard.
+        let is_long = |column: &Column| match column.limit {
+            Limit::None => matches!(column.ty, Type::Text | Type::Numeric),
+            Limit::Length(most) => most > MAX_SHORT,
+            Limit::Digits(..) => false,
+        };
+        let most = match table.columns.iter().any(is_long) {
+            true => MAX_UNREAD_LONG,
+            false => MAX_UNREAD,
+        };
+        let step = Step::new(change, params, now, &Answers::default())?;
+        let rows = select::complete_keys(table, step.filter(), most)?;
+        let is_known = |key| self.own.get(key).is_some() || self.fixed.contains_key(key);
+        if rows.is_empty() || self.unread.len() + rows.len() > most || rows.keys().any(is_known) {
+            return None;
+        }
+        let len = step.len()?;
+        // Each row can go through all of the step.
+        if !self
+            .own
+            .leave_to_shard(rows.len() * (len + 8 * table.columns.len()))
+        {
+            return None;
+        }
+        let number = self.next_step();
+        self.writes.steps.insert(number, Arc::new(step));
+        self.written.insert(table.number);
+        self.unread_tables.insert(table.number);
+        let count = rows.len();
+        for (key, values) in rows {
+            if let Some(write) = self.unread.get(&key) {
+                let Write::Update { steps, .. } = &mut self.writes.writes[*write] else {
+                    unreachable!("it was one");
+                };
+                steps.push(number);
+                continue;
+            }
+            self.unread.insert(key.clone(), self.writes.len());
+            self.writes.writes.push(Write::Update {
+                key,
+                steps: vec![number],
+                otherwise: None,
+            });
+            let source = Source::Row(table.clone(), values.into());
+            self.sources.push(source);
+        }
+        Some(count)
+    }
+
     /// Notes what a statement does to the rows that it has found. If a row has a step among `steps`, the shards
     /// can do it again at the commit.
     fn change_rows(
@@ -2508,6 +2740,17 @@ fn still_referred(
 /// Whether a statement without BEGIN runs again after this error.
 fn can_try_again(e: &SqlError, started: Instant) -> bool {
     e.code == code::SERIALIZATION && started.elapsed() < MAX_RETRY
+}
+
+/// Whether a statement failed perhaps only because of [`Open::change_unread`], or would have another error without it.
+/// Then nothing was written.
+fn may_be_wrong_guess(e: &SqlError) -> bool {
+    // The second one is for reading a table after that. The classes are those of a value, a constraint, and a name or
+    // type: with several mistakes, the client learns of the first one.
+    let classes = ["21", "22", "23", "42"];
+    e.code == code::SERIALIZATION
+        || e.code == code::UNSUPPORTED
+        || classes.iter().any(|class| e.code.starts_with(class))
 }
 
 /// The row that is there after a write if there was none before, or if the transaction knows it.

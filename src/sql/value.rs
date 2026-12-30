@@ -306,6 +306,17 @@ impl Value {
         Ok(Self::Array(items.into()))
     }
 
+    /// Reads a number in SQL, which has the smallest type with room for it.
+    pub(super) fn of_number(text: &str) -> Result<(Self, Type), SqlError> {
+        let integer = [Type::Int4, Type::Int8]
+            .into_iter()
+            .find_map(|ty| Some((Self::parse(text, ty).ok()?, ty)));
+        match integer {
+            Some(found) => Ok(found),
+            None => Ok((Self::parse(text, Type::Numeric)?, Type::Numeric)),
+        }
+    }
+
     /// Reads the text form of a value.
     pub(crate) fn parse(text: &str, ty: Type) -> Result<Self, SqlError> {
         let invalid = || {
